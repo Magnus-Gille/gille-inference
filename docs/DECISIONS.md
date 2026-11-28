@@ -110,3 +110,25 @@ that deserves its own ticket if a real incident needs it.
 diagnostic (`tests/m5-network-doctor.test.ts`) and the mixed-health sequence "discovery ok, ask
 connector timeout, retry busy" (`tests/m5-mcp-bridge.test.ts`); each failure names a distinct
 layer and none leaks a locator or credential.
+
+## ADR-008: concurrent model starts reserve their budget (INFER-352)
+
+**Decision:** Host-memory admission debits the full declared budget of every other model start that
+has not reached `ready`: models `/running` shows `starting`, and starts this gateway admitted that
+the snapshot does not yet show. Reservations are process-local and end on `ready`, after 60 s of
+absence, or after 10 minutes.
+
+**Why:** with `HOMESERVER_MAX_INFLIGHT=2`, two requests for different non-resident models could both
+be admitted against one snapshot, and a `starting` model had consumed only part of its budget. Each
+decision alone fitted; together they could exhaust the host — a false allow, the dangerous
+direction. Found in the Sprint 2 review of the offline budget proposal.
+
+**Why not:** (a) *serialize all model starts behind one lock* — blocks a fitting small start behind
+a slow large one and still misses starts the snapshot already shows; (b) *debit only the
+not-yet-allocated part* — the allocated part is not observable per model, so any split is a guess
+in the unsafe direction; double-counting the allocated part only refuses more; (c) *persist
+reservations in SQLite* — a restart also drops the requests that made them, and a stale persisted
+reservation would block starts after a crash.
+
+**Consequence:** enforce can be validated without a concurrent-start race. Shadow logs
+`inFlightDebitBytes` so the ≥3-day comparison can see how often concurrency changes a decision.

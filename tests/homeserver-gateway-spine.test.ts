@@ -337,7 +337,10 @@ afterAll(async () => {
   delete process.env["HOMESERVER_ORIN_MODEL"];
 });
 
-beforeEach(() => {
+beforeEach(async () => {
+  // The memory mock never shows a started model as resident, so a start reservation (INFER-352)
+  // would otherwise carry into the next test as an in-flight debit.
+  (await import("../src/homeserver/host-memory-admission.js")).resetHostMemoryStartReservations();
   mockMode = "ok";
   releaseStall = null;
   upstreamInferenceRequestCount = 0;
@@ -2894,6 +2897,9 @@ describe("gateway spine — HTTP integration", () => {
 
   it("grants Clef to an existing open guest key without taking away ordinary chat", async () => {
     mockMode = "systemone-list";
+    // The residency mock never reports m1 ready after its chat, so its start reservation stays an
+    // in-flight debit (INFER-352); leave room for both starts.
+    hostMemoryAvailableGib = 100;
     const key = mintKey({ alias: `clef-open-${randomUUID()}`, tier: "guest", creditLimit: 1_000_000 }, DEFAULTS);
     const adminGrant = (aliases: string[]) => fetch(url("/admin/keys/systemone-grants"), {
       method: "POST",

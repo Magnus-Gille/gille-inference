@@ -71,6 +71,12 @@ export interface HostMemoryDecision {
   /** max(0, MemAvailable - CmaFree): the figure the decision actually uses. */
   usableAvailableBytes: number | null;
   evictionCreditBytes: number | null;
+  /**
+   * Budget held by OTHER model starts that have not reached `ready` yet: models the snapshot shows
+   * `starting`, plus starts this gateway admitted that the snapshot does not show ready (INFER-352).
+   * Their memory is not yet fully allocated, so it must not count as available.
+   */
+  inFlightDebitBytes: number | null;
   projectedAvailableBytes: number | null;
   gttUsedBytes: number | null;
   gttTotalBytes: number | null;
@@ -159,8 +165,11 @@ export function decideHostMemoryAdmission(input: {
   running: Array<{ model: string; state: string }> | null;
   memory: HostMemorySnapshot | null;
   config: Pick<HostMemoryAdmissionConfig, "modelBudgetBytes" | "modelReclaimBytes" | "reserveBytes">;
+  /** Budgets reserved by starts this gateway admitted that are not yet observed ready. */
+  pendingStarts?: ReadonlyMap<string, number>;
 }): HostMemoryDecision {
   const { requestedModel, running, memory, config } = input;
+  const pendingStarts = input.pendingStarts ?? new Map<string, number>();
   const budget = config.modelBudgetBytes.get(requestedModel) ?? null;
   const base = {
     budgetBytes: budget,
@@ -170,6 +179,7 @@ export function decideHostMemoryAdmission(input: {
     cmaFreeBytes: memory?.cmaFreeBytes ?? null,
     usableAvailableBytes: memory === null ? null : usableAvailable(memory),
     evictionCreditBytes: null,
+    inFlightDebitBytes: null,
     projectedAvailableBytes: null,
     gttUsedBytes: memory?.gttUsedBytes ?? null,
     gttTotalBytes: memory?.gttTotalBytes ?? null,
@@ -197,12 +207,29 @@ export function decideHostMemoryAdmission(input: {
   // Eviction cannot release more than is in use. Free CMA pages are not in use, so the cap is taken
   // on raw MemAvailable; subtracting CMA here would hand that unusable memory back as credit.
   credit = Math.min(credit, Math.max(0, memory.memTotalBytes - memory.memAvailableBytes));
-  const projected = usable + credit;
+  // Concurrent starts (INFER-352): debit the full budget of every other start that has not reached
+  // ready. Part of it may already be allocated (and so already missing from `usable`); counting it
+  // twice is the conservative direction. A start without a declared budget cannot be debited and
+  // is a documented gap: in enforce mode the gateway itself never starts such a model.
+  const inFlight = new Map<string, number>();
+  for (const r of running ?? []) {
+    if (r.model !== requestedModel && r.state === "starting") {
+      inFlight.set(r.model, config.modelBudgetBytes.get(r.model) ?? 0);
+    }
+  }
+  for (const [model, bytes] of pendingStarts) {
+    if (model === requestedModel || residentStartState(running, model) === "ready") continue;
+    inFlight.set(model, Math.max(inFlight.get(model) ?? 0, bytes));
+  }
+  let debit = 0;
+  for (const bytes of inFlight.values()) debit += bytes;
+  const projected = usable + credit - debit;
   const required = budget + config.reserveBytes;
   return {
     ...base,
     requiredBytes: required,
     evictionCreditBytes: credit,
+    inFlightDebitBytes: debit,
     projectedAvailableBytes: projected,
     outcome: projected >= required ? "allow" : "refuse",
     reason: projected >= required ? "fits" : "insufficient_memory",
@@ -302,6 +329,8 @@ export interface HostMemoryAdmissionDeps {
   log?: (record: Record<string, unknown>) => void;
   /** Total deadline shared by both observations (residency, then host memory). Defaults to 750 ms. */
   observationTimeoutMs?: number;
+  /** Clock for start reservations. Defaults to Date.now. */
+  now?: () => number;
 }
 
 /**
@@ -383,6 +412,36 @@ function defaultLog(record: Record<string, unknown>): void {
  * configuration, else "unknown"); only that label reaches the shared log, because a raw model
  * string is caller-controlled text.
  */
+/**
+ * Starts this gateway admitted that have not been observed `ready` yet (INFER-352). With more than
+ * one GPU slot, two requests for different non-resident models could otherwise both be admitted
+ * against the same snapshot. A reservation ends when a later snapshot shows the model ready, or
+ * after `START_RESERVATION_TTL_MS` (a failed or abandoned start must not hold memory forever).
+ * Process-local by design: the gateway is the only component that starts models through
+ * llama-swap, and a restart drops reservations together with the requests that made them.
+ */
+const START_RESERVATION_TTL_MS = 10 * 60 * 1000;
+/** A reserved start that the snapshot still does not show after this long has failed or was never sent. */
+const START_RESERVATION_ABSENT_GRACE_MS = 60 * 1000;
+const pendingStartReservations = new Map<string, { bytes: number; createdAtMs: number; expiresAtMs: number }>();
+
+/** Test hook: forget every reservation. */
+export function resetHostMemoryStartReservations(): void {
+  pendingStartReservations.clear();
+}
+
+function livePendingStarts(running: Array<{ model: string; state: string }> | null, nowMs: number): Map<string, number> {
+  for (const [model, reservation] of pendingStartReservations) {
+    const state = residentStartState(running, model);
+    const absentTooLong = running !== null && state === null &&
+      nowMs - reservation.createdAtMs >= START_RESERVATION_ABSENT_GRACE_MS;
+    if (reservation.expiresAtMs <= nowMs || state === "ready" || absentTooLong) {
+      pendingStartReservations.delete(model);
+    }
+  }
+  return new Map([...pendingStartReservations].map(([model, reservation]) => [model, reservation.bytes]));
+}
+
 export async function admitHostMemory(
   config: HostMemoryAdmissionConfig,
   model: string,
@@ -420,8 +479,20 @@ export async function admitHostMemory(
     memoryError = errorText(err);
   }
 
-  const decision = decideHostMemoryAdmission({ requestedModel: model, running, memory, config });
+  const nowMs = (deps.now ?? Date.now)();
+  const pendingStarts = livePendingStarts(running, nowMs);
+  const decision = decideHostMemoryAdmission({ requestedModel: model, running, memory, config, pendingStarts });
   const enforced = config.mode === "enforce";
+  // Reserve the budget of every start that will actually proceed: an allow in either mode, and in
+  // shadow also a refusal (shadow never stops the start, and its later decisions must see it).
+  const startProceeds = decision.outcome === "allow" || (!enforced && decision.outcome === "refuse");
+  if (startProceeds && decision.budgetBytes !== null) {
+    pendingStartReservations.set(model, {
+      bytes: decision.budgetBytes,
+      createdAtMs: nowMs,
+      expiresAtMs: nowMs + START_RESERVATION_TTL_MS,
+    });
+  }
   bestEffort(() =>
     (deps.log ?? defaultLog)({
       event: "host_memory_admission",
