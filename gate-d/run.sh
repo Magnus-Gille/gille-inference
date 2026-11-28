@@ -125,6 +125,19 @@ fi
 if [ "${1:-}" = "--list-tasks" ]; then gd_corpus tasks; exit $?; fi
 CORPUS_REVISION="$(gd_corpus revision)" || exit 3
 TASK_IDS="$(gd_corpus tasks)" || { rc=$?; [ "$rc" = 9 ] || rc=3; exit "$rc"; }  # 9: a task failed its digest check
+if [ "$EXTERNAL" = 1 ]; then
+  # Sealed material never sits within reach of a local arm without an OS boundary (Codex reviews,
+  # INFER-521). Every arm here runs as the operator and could read any task's oracle/ and solution/
+  # in the root, the selected one or a sibling, and no digest check can see a read. Nothing provides
+  # that boundary yet, so a root holding any sealed task is refused, whatever is selected, unless
+  # the owner explicitly accepts an unisolated run (GATE_D_ACCEPT_UNISOLATED_SEALED=1).
+  SEALED_COUNT="$(gd_corpus sealed-count)" || { rc=$?; [ "$rc" = 9 ] || rc=3; exit "$rc"; }
+  if [ "$SEALED_COUNT" != 0 ] && [ "${GATE_D_ACCEPT_UNISOLATED_SEALED:-}" != 1 ]; then
+    echo "error: $TASKS_DIR holds $SEALED_COUNT sealed task(s), and a local arm could read the sealed corpus (no OS isolation is available)." >&2
+    echo "       Use a root with no sealed tasks; set GATE_D_ACCEPT_UNISOLATED_SEALED=1 only on an explicit owner decision (gate-d/CORPUS.md)." >&2
+    exit 3
+  fi
+fi
 
 ARM="${1:?usage: run.sh <pi|aider|opencode|qwen-code> <task-id|all>}"
 SEL="${2:?usage: run.sh <pi|aider|opencode|qwen-code> <task-id|all>}"
@@ -148,18 +161,37 @@ CAP_S="${CAP_S:-600}"
 TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || true)"
 # check.sh, hardened for external corpora (see gate R3-io below): no code generation from strings
 # and no tsx cache in any node process it starts.
-# No network either: fetch and WebSocket are globals, reachable without an import or a name the
-# R3-io gate bans (Codex review, INFER-521).
-GRADING_NODE_OPTIONS="--disallow-code-generation-from-strings --no-experimental-fetch --no-experimental-websocket"
+# No network either: fetch, WebSocket and EventSource are globals, reachable without an import or
+# a name the R3-io gate bans, so a preload removes them (Node 24 rejects --no-experimental-fetch;
+# Codex reviews, INFER-521). The preload's path goes into NODE_OPTIONS unquoted, so it must be free
+# of whitespace and quotes; the probe below fails closed before any arm runs otherwise.
+GRADING_NODE_OPTIONS="--disallow-code-generation-from-strings --import=$ROOT/grading-no-network.mjs"
+# External grading of check.sh is bounded too: a candidate function the hidden oracle calls could
+# otherwise loop forever and stall a sequential sweep. GNU timeout kills the whole process group.
+GRADE_CAP_S="${GATE_D_GRADE_CAP_S:-600}"
+# check.sh's output goes to $3. External runs pass a runner-owned file outside the work dir, so an
+# arm cannot plant a FIFO where the grader writes; r1/r2 keep the work-dir .check.log.
 run_check(){
   if [ "$EXTERNAL" = 1 ]; then
     NODE_OPTIONS="$GRADING_NODE_OPTIONS${NODE_OPTIONS:+ $NODE_OPTIONS}" TSX_DISABLE_CACHE=1 \
-      bash "$ROOT/check.sh" "$1" "$2" >"$2/.check.log" 2>&1
+      "$TIMEOUT_BIN" -k 10 "$GRADE_CAP_S" bash "$ROOT/check.sh" "$1" "$2" >"$3" 2>&1 </dev/null
   else
-    bash "$ROOT/check.sh" "$1" "$2" >"$2/.check.log" 2>&1
+    bash "$ROOT/check.sh" "$1" "$2" >"$3" 2>&1
   fi
 }
 [ -n "$TIMEOUT_BIN" ] || { echo "error: need GNU 'timeout' (Linux) or 'gtimeout' (macOS: brew install coreutils) on PATH" >&2; exit 3; }
+if [ "$EXTERNAL" = 1 ]; then
+  # Fail closed before any arm runs if the grading hardening cannot be enabled on this Node.
+  case "$ROOT" in *[[:space:]\'\"]*)
+    echo "error: $ROOT contains whitespace or quotes, so the grading preload cannot go into NODE_OPTIONS" >&2; exit 3;;
+  esac
+  if ! NODE_OPTIONS="$GRADING_NODE_OPTIONS" node -e '
+let codegen = true; try { new Function("return 1"); } catch { codegen = false; }
+process.exit(codegen || typeof fetch !== "undefined" || typeof WebSocket !== "undefined" ? 1 : 0);' </dev/null >/dev/null 2>&1; then
+    echo "error: the grading hardening (no code generation from strings, no network globals) does not take effect with $(node --version 2>/dev/null || echo 'this node'); refusing to run" >&2
+    exit 3
+  fi
+fi
 OUT="${GATE_D_OUT:-$REPO_ROOT/data/gate-d-results.jsonl}"; mkdir -p "$(dirname "$OUT")"
 # Optional pi-only system-prompt variant (INFER-519). GATE_D_PI_APPEND_SYSTEM names a committed file
 # under gate-d/prompts/; see prompt-identity.sh. Its blob is snapshotted once from HEAD into a
@@ -235,16 +267,6 @@ run_one() {
       exit 9
     fi
     task_revision=""; holdout=""   # taken from $identity when the row is written
-    # Sealed tasks never run through a local arm without an OS boundary (Codex review, INFER-521).
-    # A local arm runs as the operator, so it could read the task root's oracle/ and solution/ and
-    # no digest check can see a read. Nothing here provides that boundary yet, so a sealed run is
-    # refused unless the owner explicitly accepts an unisolated one for this invocation.
-    if [ "$(printf %s "$identity" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("holdout") is True)')" = True ] \
-       && [ "${GATE_D_ACCEPT_UNISOLATED_SEALED:-}" != 1 ]; then
-      echo "error: $id is sealed, and a local arm could read the sealed corpus (no OS isolation is available)." >&2
-      echo "       Sealed external tasks are refused; set GATE_D_ACCEPT_UNISOLATED_SEALED=1 only on an explicit owner decision (gate-d/CORPUS.md)." >&2
-      exit 3
-    fi
   else
     task_revision="$(metaget "$T/meta.json" corpusRevision)"; task_revision="${task_revision:-gate-d-r1}"
     holdout="$(metaget "$T/meta.json" holdout)"; holdout="${holdout:-false}"
@@ -482,12 +504,22 @@ PY
   # processes or the module loader is never executed. Every node process that then runs candidate
   # code (at-stop and check.sh) runs with code generation from strings disabled, which closes
   # `(() => {}).constructor("…")`, and without the tsx cache. r1/r2 grading is unchanged.
-  local io_failed=""
+  # The non-executing scope check runs before anything opens a path inside $W: it also refuses
+  # FIFOs, sockets and devices (exit 3), which would block any later read or redirect.
+  local io_failed="" special_file="" scope_rc=0 CHECK_LOG="$W/.check.log"
   if [ "$EXTERNAL" = 1 ]; then
+    python3 "$CORPUS_TOOL" scope-check "$T" --work "$W" 2>/dev/null || scope_rc=$?
+    [ "$scope_rc" = 3 ] && special_file=1
+    if ! CHECK_LOG="$(mktemp "$WORKROOT/${id}-check-XXXXXXXX")"; then
+      echo "FATAL[$ARM/$id]: could not create the grader log; no row written" >&2
+      rm -rf "$W"; exit 3
+    fi
+  fi
+  if [ "$EXTERNAL" = 1 ] && [ -z "$special_file" ]; then
     local io_rc=0
-    node "$REPO_ROOT/vendor/code-battle-gate-d-r3/io-gate.mjs" "$REPO_ROOT/node_modules" "$T/repo" "$W" >"$W/.check.log" 2>&1 || io_rc=$?
+    node "$REPO_ROOT/vendor/code-battle-gate-d-r3/io-gate.mjs" "$REPO_ROOT/node_modules" "$T/repo" "$W" >"$CHECK_LOG" 2>&1 </dev/null || io_rc=$?
     if [ "$io_rc" -ne 0 ]; then
-      if [ "$io_rc" = 1 ] && grep -q '^FAIL\[R3-io\]' "$W/.check.log"; then io_failed="R3-io"
+      if [ "$io_rc" = 1 ] && grep -q '^FAIL\[R3-io\]' "$CHECK_LOG"; then io_failed="R3-io"
       else
         io_failed="R3-io-error"
         echo "  [warn] $id: the R3-io gate could not run (exit $io_rc); the row is a runner failure, not a model result" >&2
@@ -506,13 +538,11 @@ PY
   # allowlist as check.sh's G0-files gate. A workspace that grading will reject anyway (for example
   # a rewritten package.json test script) is never executed; its at-stop fields stay null. Then the
   # copy runs with a minimal environment: no inherited credentials or tokens, and a throwaway HOME.
-  local AT_STOP_JSON="{}" AT_STOP_W="" AT_STOP_HOME="" at_stop_skip="" special_file="" scope_rc=0
+  local AT_STOP_JSON="{}" AT_STOP_W="" AT_STOP_HOME="" at_stop_skip=""
   if [ "$EXTERNAL" = 1 ]; then
-    python3 "$CORPUS_TOOL" scope-check "$T" --work "$W" 2>/dev/null || scope_rc=$?
-    if [ "$scope_rc" = 3 ]; then
+    if [ -n "$special_file" ]; then
       # A FIFO, socket or device in the workspace: neither at-stop nor check.sh may read it, since
       # a read could block outside every timeout. The run fails G0-files without being graded.
-      special_file=1
       at_stop_skip="the workspace holds a special file, so it is not graded"
     elif [ -n "$io_failed" ]; then
       at_stop_skip="gate $io_failed failed, so no candidate code is executed"
@@ -548,20 +578,30 @@ PY
     if [ "$status" = "arm-error" ]; then exitclass="arm-error"; else exitclass="G0-files"; fi
   elif [ -n "$io_failed" ]; then
     if [ "$status" = "arm-error" ]; then exitclass="arm-error"; else exitclass="$io_failed"; fi
-  elif run_check "$T" "$W"; then pass="true"; exitclass="pass"
-  elif [ "$status" = "arm-error" ]; then exitclass="arm-error"
   else
-    # Extract the gate id from the `FAIL[G3-tsc]: ...` line (check.sh prints `--- tsc ---`
-    # headers BEFORE it, so head -1 would grab the wrong line).
-    exitclass="$(grep -m1 -oE 'FAIL\[[^]]+\]' "$W/.check.log" | sed 's/^FAIL\[//; s/\]$//')"
-    [ -n "$exitclass" ] || exitclass="check-fail"
+    local check_rc=0
+    run_check "$T" "$W" "$CHECK_LOG" || check_rc=$?
+    if [ "$check_rc" = 0 ]; then pass="true"; exitclass="pass"
+    elif [ "$status" = "arm-error" ]; then exitclass="arm-error"
+    elif [ "$EXTERNAL" = 1 ] && { [ "$check_rc" = 124 ] || [ "$check_rc" = 137 ]; }; then
+      # The submission kept check.sh (in practice the oracle calling candidate code) busy past
+      # GATE_D_GRADE_CAP_S: a failed run, recorded as such rather than as a gate.
+      exitclass="grade-timeout"
+    else
+      # Extract the gate id from the `FAIL[G3-tsc]: ...` line (check.sh prints `--- tsc ---`
+      # headers BEFORE it, so head -1 would grab the wrong line).
+      exitclass="$(grep -m1 -oE 'FAIL\[[^]]+\]' "$CHECK_LOG" | sed 's/^FAIL\[//; s/\]$//')"
+      [ -n "$exitclass" ] || exitclass="check-fail"
+    fi
   fi
+  # External runs keep the grader log beside the work dir (runner-owned); KEEP_WORK keeps it too.
+  if [ "$EXTERNAL" = 1 ] && [ -z "${KEEP_WORK:-}" ]; then rm -f "$CHECK_LOG"; fi
   # Grading reads the task directory (hidden oracle, structural check) and at-stop.sh ran candidate
   # code: re-verify, so a verdict is never recorded against a task that changed underneath it.
   if [ "$EXTERNAL" = 1 ] && ! still_verified "$id" "$identity"; then
     echo "FATAL[$ARM/$id]: the external task changed on disk during grading; no row written (INFER-521)" >&2
     echo "$EXTERNAL_HINT" >&2
-    rm -rf "$W"; [ -n "$TRANSCRIPT" ] && rm -f "$TRANSCRIPT"; exit 9
+    rm -rf "$W" "$CHECK_LOG"; [ -n "$TRANSCRIPT" ] && rm -f "$TRANSCRIPT"; exit 9
   fi
   # Emit the result row via env vars (not shell-interpolation into the Python source): the prior
   # form injected the bash bareword `true`/`false` as a Python name → NameError, dropping the row.

@@ -221,3 +221,32 @@ test("separators inside shell comments do not create checks", () => {
   assert.deepEqual(classifyCommand("echo a#b && npm test").kinds, ["tests"]);
   assert.deepEqual(classifyCommand("# note\nnpm test").kinds, ["tests"]);
 });
+
+test("conditional segments after a skipped && do not count (Codex round 4)", () => {
+  // `false && npm test; echo done` exits 0 without running the test.
+  const s = run(turn, start("1", "edit"), end("1", "edit", true),
+    start("2", "bash", "false && npm test; echo done"), end("2", "bash", true));
+  assert.equal(s.testRuns, 0);
+  assert.equal(s.verificationClass, "never-checked");
+  assert.equal(s.ambiguousCheckOutcomes, 1);
+  // A check after `;` runs unconditionally and is counted, with an unknown outcome.
+  const t = run(turn, start("1", "edit"), end("1", "edit", true),
+    start("2", "bash", "cd /nowhere && echo x; npm test"), end("2", "bash", true));
+  assert.equal(t.testRuns, 1);
+  assert.equal(t.lastTestOutcome, "unknown");
+});
+
+test("conditional mutation after a skipped && is not an edit", () => {
+  const s = run(turn, start("1", "bash", "false && sed -i 's/a/b/' src/x.ts; echo done"), end("1", "bash", true));
+  assert.equal(s.edits, 0);
+  assert.equal(s.verificationClass, "no-edit");
+  const t = run(turn, start("1", "bash", "sed -i 's/a/b/' src/x.ts; npm test"), end("1", "bash", false));
+  assert.equal(t.edits, 1);
+  assert.equal(t.testRuns, 1);
+});
+
+test("quoted mutation words are not mutations (Codex round 4)", () => {
+  assert.equal(classifyCommand('echo "rm stale cache"').mutates, false);
+  assert.equal(classifyCommand("echo 'sed -i x'").mutates, false);
+  assert.equal(classifyCommand("rm -f stale.log").mutates, true);
+});

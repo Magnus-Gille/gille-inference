@@ -82,7 +82,9 @@ Contract:
   out of `all` without it, and are refused by name. **Local arms cannot run sealed tasks yet:** an
   arm runs as the operator and could read the task root's `oracle/` and `solution/`, which no digest
   check can detect. Until an OS boundary exists (a separate user or container that sees only the
-  seed), `run.sh` and `sweep.sh` refuse sealed external tasks even with the opt-in;
+  seed), `run.sh` and `sweep.sh` refuse any task root that holds a sealed task, even with the opt-in
+  and even when only validation tasks are selected (the arm could read the sealed tasks next to its
+  own, so a mixed root is not safer than a sealed one);
   `GATE_D_ACCEPT_UNISOLATED_SEALED=1` overrides that only on an explicit owner decision, and such
   rows must be reported as unisolated. The code-loop runner is not affected: its arm runs remotely
   and receives only the seed files.
@@ -111,14 +113,22 @@ Contract:
   incapability: resume and summaries skip it, so a repaired sweep re-runs that seed). The gate runs
   first, before any candidate code executes, at-stop's visible tests included. `check.sh` then runs
   with `NODE_OPTIONS=--disallow-code-generation-from-strings` and `TSX_DISABLE_CACHE=1`, which
-  closes `(() => {}).constructor("…")`, the one escape a static gate cannot see, and with
-  `--no-experimental-fetch --no-experimental-websocket`, since the network globals need no import
-  or banned name. Why not run the
+  closes `(() => {}).constructor("…")`, the one escape a static gate cannot see, and with the
+  preload `gate-d/grading-no-network.mjs` (`--import`), which deletes `fetch`, `WebSocket` and
+  `EventSource` from the global object, since the network globals need no import or banned name.
+  Why a preload and not `--no-experimental-fetch`: Node 24 rejects that flag as an invalid
+  negation (fetch is stable there), so every node process would fail to start. code-battle#15
+  makes the same change upstream (`no-net.mjs`). Both runners probe the hardening at startup and
+  refuse to run (exit 3) if code generation or a network global still works. `check.sh` is capped
+  at `GATE_D_GRADE_CAP_S` (default 600 s; the process group is killed), and a hung oracle records
+  `exitClass: "grade-timeout"`. Its log lives in the runner's work root, not in the work dir, where
+  the arm could have planted a FIFO. Why not run the
   gate for r1/r2 too: their recorded results were graded without it, and adding it there would
   change what an r1 pass means. Code-loop rows record it as `io_gate` (`pass`, `R3-io`,
   `R3-io-error`).
-- **Special files.** A FIFO, socket or device in the work dir is never read: the run fails
-  `G0-files` without at-stop or `check.sh` (a read could block outside every timeout), and the pi
+- **Special files.** A FIFO, socket or device in the work dir is never read: the scope check runs
+  first, and the run fails `G0-files` without R3-io, at-stop or `check.sh` (a read could block
+  outside every timeout), and the pi
   telemetry recorder runs from the checkout rather than the work dir.
 - **Executing candidate code.** at-stop runs only after R3-io passes and after a non-executing scope
   check (the same write allowlist as `check.sh`'s G0-files gate) passes, so a workspace grading will
@@ -141,7 +151,8 @@ Contract:
   sealing, digest and identity rules (manifest read once, held in memory) and records the at-stop
   fields, but no transcript fields. It grades inside the checkout as before, since its arm runs
   remotely; it now links `node_modules` into the grading dir, which `check.sh`'s G0-toolchain gate
-  requires.
+  requires. A refused start still writes a row, so the task is re-verified before that row is
+  written, as after a normal run.
 
 The three corpus scripts the runners use are pinned copies of code-battle main `88b1a8e` in this
 repository rather than code loaded from the task root, because the manifest pins task directories,
@@ -151,7 +162,7 @@ not scripts. Re-copy them when CBATTLE-14 changes the originals; tests check eac
 | --- | --- | --- |
 | `vendor/code-battle-gate-d-r3/io-gate.mjs` | `gate-d-r3/io-gate.mjs`, sha256 `b9525b680f1c7a1c3082a7c6fa4ff437e68552d9b43e18e7b67c0f494f279437` | none (byte-identical) |
 | `gate-d/at-stop.sh` | `gate-d-r3/at-stop.sh` (sha256 in its header) | lines marked `# INFER-521-local`: a check that hits the cap is unmeasured, not red |
-| `scripts/pi-verification-telemetry.ts` | `gate-d-r3/telemetry/verification-telemetry.ts` | checks match the invoked program only (`command -v tsc` is not a check run); separators count only outside quotes, and an unsegmentable command credits no check; each check keeps its own position in the command; a failed `&&` chain counts only its first segment; `#` comments and `--version`/`--help` are not checks; no CLI block |
+| `scripts/pi-verification-telemetry.ts` | `gate-d-r3/telemetry/verification-telemetry.ts` | checks match the invoked program only (`command -v tsc` is not a check run); separators count only outside quotes, and an unsegmentable command credits no check; each check keeps its own position in the command; a check or mutation counts only if its segment surely ran (a green exact or `&&` command, or a segment that runs unconditionally: first, or after `;`, `&`, newline), so `false && npm test; echo done` records no test run; quoted words are never mutations; `#` comments and `--version`/`--help` are not checks; no CLI block |
 
 `io-gate.mjs` lives under `vendor/` rather than `gate-d/` because it is third-party code kept
 byte-identical: it loads `typescript` from the toolchain through `createRequire`, which the

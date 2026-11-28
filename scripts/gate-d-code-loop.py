@@ -194,7 +194,40 @@ IO_GATE = os.path.join(REPO, "vendor", "code-battle-gate-d-r3", "io-gate.mjs")
 # check.sh for external corpora, as gate-d/run.sh runs it (INFER-521): no code generation from
 # strings and no tsx cache in any node process it starts.
 # No network either: fetch and WebSocket are globals the R3-io gate cannot ban (Codex review).
-GRADING_NODE_OPTIONS = "--disallow-code-generation-from-strings --no-experimental-fetch --no-experimental-websocket"
+# A preload removes fetch/WebSocket/EventSource (Node 24 rejects --no-experimental-fetch); see
+# gate-d/grading-no-network.mjs. hardening_works() probes it before any task runs.
+GRADING_NODE_OPTIONS = ("--disallow-code-generation-from-strings --import="
+                        + os.path.join(REPO, "gate-d", "grading-no-network.mjs"))
+GRADE_CAP_S = int(os.environ.get("GATE_D_GRADE_CAP_S", "600"))
+
+
+def hardening_works():
+    """True when the grading NODE_OPTIONS take effect on this node (codegen and network off)."""
+    if re.search(r"[\s'\"]", REPO):
+        return False
+    probe = ('let c=true;try{new Function("return 1")}catch{c=false}'
+             'process.exit(c||typeof fetch!=="undefined"||typeof WebSocket!=="undefined"?1:0)')
+    try:
+        return subprocess.run(["node", "-e", probe], env=dict(CHILD_ENV, NODE_OPTIONS=GRADING_NODE_OPTIONS),
+                              capture_output=True, timeout=60, stdin=subprocess.DEVNULL).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def run_capped(argv, env, cap):
+    """Run in its own session and kill the whole process group at the cap: (rc or None, output)."""
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                            text=True, env=env, start_new_session=True)
+    try:
+        out, _ = proc.communicate(timeout=cap)
+        return proc.returncode, out or ""
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, 9)
+        except OSError:
+            pass
+        out, _ = proc.communicate()
+        return None, out or ""
 HARDENED_ENV = dict(CHILD_ENV, TSX_DISABLE_CACHE="1", NODE_OPTIONS=" ".join(
     x for x in (GRADING_NODE_OPTIONS, CHILD_ENV.get("NODE_OPTIONS", "")) if x))
 
@@ -279,6 +312,12 @@ def seed_files(repo_dir):
                         "content": open(p, encoding="utf-8").read()})
     return out
 
+if external and not hardening_works():
+    # Fail closed before any task: grading candidate code needs codegen and network globals off.
+    print("error: the grading hardening (no code generation from strings, no network globals) does not "
+          "take effect on this node, or the checkout path holds whitespace or quotes; refusing to run",
+          file=sys.stderr)
+    raise SystemExit(3)
 done = set()
 if os.path.exists(RESULTS):
     with open(RESULTS) as f:
@@ -327,6 +366,15 @@ for tid in task_ids:
     except Exception as e:
         start = {"refusal": "transport", "message": str(e)[:200]}
     if "work_id" not in start:
+        if external:
+            # Even a refused start writes a row under this digest: re-verify first (Codex review).
+            try:
+                if verify_external_task(Path(TASKS), ext_manifest, tid, include_holdout) != task_meta:
+                    raise ExternalCorpusError("its identity differs from the one recorded before submission")
+            except (ExternalCorpusError, OSError) as error:
+                print(f"FATAL[{tid}]: the external task changed during a refused start; no row written: {error}",
+                      file=sys.stderr)
+                raise SystemExit(9)
         row.update(status="start-refused", detail=json.dumps(start)[:300],
                    passed=False, wall_s=round(time.time() - t0, 1))
         print(f"[{tid}] START REFUSED: {row['detail']}", flush=True)
@@ -393,11 +441,14 @@ for tid in task_ids:
         row["check_tail"] = io_out[-300:]
         row["passed"] = False
     else:
-        chk = subprocess.run(["bash", CHECK, tdir, wdir], capture_output=True, text=True, timeout=300,
-                             env=HARDENED_ENV if external else CHILD_ENV)
-        row["check_exit"] = chk.returncode
-        row["check_tail"] = ((chk.stdout or "") + (chk.stderr or ""))[-300:]
-        row["passed"] = row.get("applied", False) and chk.returncode == 0
+        # Bounded per process group: an oracle stuck in candidate code cannot stall the run.
+        rc, out = run_capped(["bash", CHECK, tdir, wdir], HARDENED_ENV if external else CHILD_ENV,
+                             GRADE_CAP_S if external else 300)
+        row["check_exit"] = rc
+        if rc is None:
+            row["check_timeout"] = True
+        row["check_tail"] = out[-300:]
+        row["passed"] = row.get("applied", False) and rc == 0
     row["wall_s"] = round(time.time() - t0, 1)
     if external:
         try:

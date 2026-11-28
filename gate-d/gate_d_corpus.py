@@ -378,6 +378,10 @@ def external_main(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
         print(root)
     elif args.command == "revision":
         print(manifest["corpusRevision"])
+    elif args.command == "sealed-count":
+        # How many tasks in the whole root are sealed (digest-verified), selected or not: a local
+        # arm can read every sibling task in the root, not only the one it runs.
+        print(sum(1 for t in manifest["tasks"] if t["id"] not in external_tasks(root, manifest, False)))
     elif args.command in ("tasks", "describe"):
         tasks = external_tasks(root, manifest, include)
         if not tasks:
@@ -432,7 +436,8 @@ def describe(include_holdout: bool) -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("describe", "revision", "tasks", "contains", "task-metadata",
-                                            "verify-task", "root", "manifest-sha256", "scope-check"))
+                                            "verify-task", "root", "manifest-sha256", "scope-check",
+                                            "sealed-count"))
     parser.add_argument("task_id", nargs="?")
     parser.add_argument("--include-holdout", action="store_true")
     parser.add_argument("--revision")
@@ -465,7 +470,7 @@ def main() -> int:
             print(f"{len(bad)} file(s) changed outside the declared edit targets", file=sys.stderr)
             return 1
         return 0
-    if args.command in ("verify-task", "root", "manifest-sha256"):
+    if args.command in ("verify-task", "root", "manifest-sha256", "sealed-count"):
         parser.error(f"{args.command} requires --tasks-root")
     try:
         manifest = load_manifest()

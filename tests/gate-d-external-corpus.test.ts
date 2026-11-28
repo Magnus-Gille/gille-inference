@@ -656,6 +656,63 @@ sys.exit(1)
     expect(res.stderr).toContain("collides");
   });
 
+  it("refuses a validation task from a root that also holds sealed tasks (Codex round 4)", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const metaPath = join(root, TASK_B, "meta.json");
+    const meta = JSON.parse(readFileSync(metaPath, "utf8"));
+    writeFileSync(metaPath, JSON.stringify({ ...meta, holdout: true, split: "sealed" }, null, 2) + "\n");
+    writeManifest(root);
+    const { bin, log } = fakeBin(root);
+    let r = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(r.res.status).toBe(3);
+    expect(r.res.stderr).toContain("1 sealed task(s)");
+    expect(calls(log)).toEqual([]);
+    r = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_ACCEPT_UNISOLATED_SEALED: "1" }, ["pi", TASK_A]);
+    expect(r.res.status, r.res.stderr).toBe(0);
+    expect(rows(r.out)[0]).toMatchObject({ task: TASK_A, pass: true });
+  });
+
+  it("keeps check.sh's log out of the workspace, so a FIFO there cannot block grading", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const { bin } = fakeBin(root, `if (task === ${JSON.stringify(TASK_A)})
+  require("child_process").execFileSync("mkfifo", [path.join(cwd, ".check.log")]);`);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(rows(out)[0]).toMatchObject({ task: TASK_A, pass: false, exitClass: "G0-files" });
+  });
+
+  it("caps check.sh and records a hung oracle as grade-timeout", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const { bin } = fakeBin(root, `if (task === ${JSON.stringify(TASK_A)}) fs.writeFileSync(path.join(cwd, "src", "sum.ts"),
+  'export function sum(xs: number[]): number { const end = Date.now() + 60_000; while (Date.now() < end) {} return xs.length; }\\n');`);
+    const t0 = Date.now();
+    const { res, out } = runGateD(repo, bin,
+      { GATE_D_TASKS_ROOT: root, GATE_D_GRADE_CAP_S: "8", AT_STOP_CAP_S: "2" }, ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(rows(out)[0]).toMatchObject({ task: TASK_A, pass: false, exitClass: "grade-timeout" });
+    expect(Date.now() - t0).toBeLessThan(55_000);
+  });
+
+  it("removes network globals in the grading preload", () => {
+    const r = spawnSync(process.execPath, ["--import=" + join(REAL_ROOT, "gate-d", "grading-no-network.mjs"), "-e",
+      "console.log([typeof fetch, typeof WebSocket, typeof EventSource].join(','))"], { encoding: "utf8" });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout.trim()).toBe("undefined,undefined,undefined");
+  });
+
+  it.skipIf(!existsSync("/opt/node24/bin/node"))("grades on Node 24, where --no-experimental-fetch is rejected", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const { bin } = fakeBin(root);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, PATH: `${bin}:/opt/node24/bin:${process.env.PATH}` },
+      ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(rows(out)[0]).toMatchObject({ task: TASK_A, pass: true });
+  });
+
   it("refuses sealed tasks without the holdout opt-in and runs them with it", () => {
     const repo = fixtureRepo();
     const root = corpus({ split: "sealed" });
@@ -763,6 +820,45 @@ describe("scripts/gate-d-code-loop.py external task root (INFER-521)", { timeout
     });
     expect(r.status, r.stderr).toBe(0);
     expect(JSON.parse(r.stdout)).toMatchObject({ tasks: [TASK_A, TASK_B] });
+  });
+
+  it("re-verifies the task before writing a start-refused row (Codex round 4)", async () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const home = tmp("gd-ext-home-");
+    writeFileSync(join(home, ".scout-maintenance.env"), "KEY=hs_owner_test\n");
+    // A stub gateway that edits the task while refusing the start.
+    const server = join(home, "gw.py");
+    writeFileSync(server, `import http.server, json, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        with open(sys.argv[2], "a") as f: f.write("tampered\\n")
+        body = json.dumps({"result": {"content": [{"text": json.dumps({"refusal": "busy"})}]}}).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(("127.0.0.1", 0), H)
+print(s.server_address[1], flush=True)
+s.serve_forever()
+`);
+    const { spawn } = await import("node:child_process");
+    const gw = spawn("python3", [server, "x", join(root, TASK_A, "INSTRUCTION.md")], { stdio: ["ignore", "pipe", "inherit"] });
+    try {
+      const port = await new Promise<string>((resolve) => gw.stdout!.once("data", (d) => resolve(String(d).trim())));
+      const results = join(tmp("gd-ext-cl-"), "cl.jsonl");
+      cpSync(join(REAL_ROOT, "scripts", "gate-d-code-loop.py"), join(repo, "scripts", "gate-d-code-loop.py"));
+      const r = spawnSync("python3", [join(repo, "scripts", "gate-d-code-loop.py"), "--tasks-root", root, TASK_A], {
+        encoding: "utf8",
+        env: cleanEnv({ HOME: home, GATE_D_CL_REPO: repo, GATE_D_CL_RESULTS: results,
+          GATE_D_CL_GATEWAY: `http://127.0.0.1:${port}/mcp` }),
+        timeout: 60_000,
+      });
+      expect(r.status, r.stderr).toBe(9);
+      expect(r.stderr).toContain("changed during a refused start");
+      expect(existsSync(results) ? readFileSync(results, "utf8").trim() : "").toBe("");
+    } finally {
+      gw.kill();
+    }
   });
 
   it("refuses sealed tasks without the opt-in and a root inside the checkout", () => {

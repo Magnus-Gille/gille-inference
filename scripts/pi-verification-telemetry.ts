@@ -9,8 +9,11 @@
  *    (unbalanced quotes, heredoc, command substitution) credits no check;
  *  - each check and mutation inside one command keeps its own segment position, so
  *    `tsc && sed -i ... && npm test` does not count the typecheck as after the edit;
- *  - a failed `&&` chain counts only its first segment as executed (`false && npm test` is no test
- *    run), unquoted `#` comments are ignored, and `--version`/`--help` queries are not checks.
+ *  - a check or mutation counts only when its segment surely ran: every segment of a green exact
+ *    or `&&` command, otherwise only segments that run unconditionally (the first, or after `;`,
+ *    `&`, newline), so `false && npm test; echo done` is no test run;
+ *  - mutation words inside quotes (`echo "rm stale cache"`) are not mutations, unquoted `#`
+ *    comments are ignored, and `--version`/`--help` queries are not checks.
  * The CLI block is dropped.
  * gate-d/run.sh feeds pi's NDJSON stream to it through scripts/pi-benchmark-telemetry.ts, so the
  * runner never executes code from an external task root. Re-port it when the corpus changes it, and
@@ -78,16 +81,28 @@ interface PendingCheck {
   /** Segment index of each check (parallel to kinds). */
   segments: number[];
   attribution: Attribution;
+  /** Per segment: it runs whatever the earlier segments did (first, or after `;`, `&`, newline). */
+  unconditional: boolean[];
 }
 
 interface PendingMutation {
-  /** Position of the command's last mutating segment, from segmentPosition. */
-  position: number;
-  /** Position of the first segment if that segment mutates (the only one a failed `&&` chain surely ran). */
-  firstSegmentPosition: number | null;
+  /** Segment index and position of each mutating segment. */
+  segments: number[];
+  positions: number[];
+  segmentCount: number;
   attribution: Attribution;
-  /** The command also runs a check, so a non-zero exit does not show that the mutation failed. */
-  withChecks: boolean;
+  /** Per segment, as in PendingCheck. */
+  unconditional: boolean[];
+}
+
+/**
+ * Whether segment i surely ran. A zero exit of an exact command or of a pure `&&` chain shows that
+ * every segment ran; otherwise only segments that run unconditionally are known to have run
+ * (`false && npm test; echo done` exits 0 without running the test: Codex review).
+ */
+function segmentRan(i: number, unconditional: boolean[], attribution: Attribution, isError: unknown): boolean {
+  if (isError === false && attribution !== "none") return true;
+  return unconditional[i] === true;
 }
 
 interface CheckRecord {
@@ -103,13 +118,24 @@ interface CheckRecord {
  * hidden. A command it cannot reliably segment (unbalanced quotes, a heredoc, command
  * substitution) is unparseable: no checks are attributed to it.
  */
-function splitShell(command: string): { segments: string[]; separators: Set<string>; parseable: boolean } {
+function splitShell(command: string): {
+  segments: string[];
+  /** The separator before each segment ("" for the first). */
+  before: string[];
+  separators: Set<string>;
+  parseable: boolean;
+} {
   const segments: string[] = [];
+  const before: string[] = [];
   const separators = new Set<string>();
   let current = "";
+  let lastSep = "";
   let quote: "'" | '"' | null = null;
   let parseable = true;
-  const cut = () => { if (current.trim() !== "") segments.push(current.trim()); current = ""; };
+  const cut = () => {
+    if (current.trim() !== "") { segments.push(current.trim()); before.push(segments.length === 1 ? "" : lastSep); }
+    current = "";
+  };
   for (let i = 0; i < command.length; i++) {
     const c = command[i]!;
     const next = command[i + 1];
@@ -127,15 +153,20 @@ function splitShell(command: string): { segments: string[]; separators: Set<stri
       while (i + 1 < command.length && command[i + 1] !== "\n") i++;
       continue;
     }
-    if ((c === "&" && next === "&") || (c === "|" && next === "|")) { separators.add(c + next); cut(); i++; continue; }
+    if ((c === "&" && next === "&") || (c === "|" && next === "|")) { separators.add(c + next); cut(); lastSep = c + next; i++; continue; }
     if (c === "|") { separators.add("|"); current += c; continue; }
-    if (c === "&" && command[i - 1] !== ">" && next !== ">") { separators.add("&"); cut(); continue; } // background
-    if (c === ";" || c === "\n") { separators.add(c); cut(); continue; }
+    if (c === "&" && command[i - 1] !== ">" && next !== ">") { separators.add("&"); cut(); lastSep = "&"; continue; } // background
+    if (c === ";" || c === "\n") { separators.add(c); cut(); lastSep = c; continue; }
     current += c;
   }
   if (quote !== null) parseable = false;
   cut();
-  return { segments, separators, parseable };
+  return { segments, before, separators, parseable };
+}
+
+/** Quoted text is data, not syntax: `echo "rm stale cache"` mutates nothing (Codex review). */
+function unquoted(segment: string): string {
+  return segment.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, "''");
 }
 
 /**
@@ -198,6 +229,8 @@ export function classifyCommand(command: string): {
   mutationSegment: number | null;
   /** Every mutating segment's index, in order. */
   mutationSegments: number[];
+  /** Per segment: whether it runs whatever earlier segments returned. */
+  unconditional: boolean[];
   /** Where the last mutating segment sits relative to the check segments (null when nothing mutates). */
   mutationPosition: "before-checks" | "after-checks" | null;
 } {
@@ -208,7 +241,7 @@ export function classifyCommand(command: string): {
     const mutates = MUTATING_BASH.some((re) => re.test(command));
     return { kinds: [], checkSegments: [], segmentCount: 1, attribution: "none", mutates,
       mutationSegment: mutates ? 0 : null, mutationSegments: mutates ? [0] : [],
-      mutationPosition: mutates ? "after-checks" : null };
+      mutationPosition: mutates ? "after-checks" : null, unconditional: [true] };
   }
   const segments = split.segments;
   const kinds: CheckKind[] = []; // one entry per check segment, so `npm test && … && npm test` counts twice
@@ -226,7 +259,7 @@ export function classifyCommand(command: string): {
     if (hit) {
       checkSegmentCount++;
       lastCheck = i;
-    } else if (!CHECK_TOOL.test(seg) && MUTATING_BASH.some((re) => re.test(seg))) {
+    } else if (!CHECK_TOOL.test(seg) && MUTATING_BASH.some((re) => re.test(unquoted(seg)))) {
       lastMutation = i; // `echo x > src/a.ts` mutates; `npm test > log` is a check, not an edit
       mutationSegments.push(i);
     }
@@ -239,8 +272,11 @@ export function classifyCommand(command: string): {
   // "before-checks": some check runs after the last mutation (`sed && test`, `sed && test && sed && test`);
   // "after-checks": nothing re-checks after it (`test && sed`, or a mutation with no check at all).
   const mutationPosition = !mutates ? null : lastCheck > lastMutation ? "before-checks" : "after-checks";
+  // A segment surely runs when it starts the command or follows `;`, `&` or a newline; one after
+  // `&&` or `||` runs only conditionally (Codex review).
+  const unconditional = split.before.map((sep, i) => i === 0 || sep === ";" || sep === "&" || sep === "\n");
   return { kinds, checkSegments, segmentCount: segments.length, attribution, mutates,
-    mutationSegment: mutates ? lastMutation : null, mutationSegments, mutationPosition };
+    mutationSegment: mutates ? lastMutation : null, mutationSegments, mutationPosition, unconditional };
 }
 
 /** Outcome of a finished pi bash tool call; pi appends `Command exited with code N` on failure. */
@@ -295,11 +331,11 @@ export function createVerificationTelemetry() {
             const at = (i: number) => segmentPosition(seq, i, c.segmentCount);
             if (c.kinds.length > 0) {
               pending.set(id, { kinds: c.kinds, positions: c.checkSegments.map(at), segments: c.checkSegments,
-                attribution: c.attribution });
+                attribution: c.attribution, unconditional: c.unconditional });
             }
             if (c.mutationSegment !== null) {
-              pendingMutations.set(id, { position: at(c.mutationSegment), withChecks: c.kinds.length > 0,
-                firstSegmentPosition: c.mutationSegments[0] === 0 ? at(0) : null, attribution: c.attribution });
+              pendingMutations.set(id, { segments: c.mutationSegments, positions: c.mutationSegments.map(at),
+                segmentCount: c.segmentCount, attribution: c.attribution, unconditional: c.unconditional });
             }
           }
         }
@@ -309,20 +345,17 @@ export function createVerificationTelemetry() {
         const m = pendingMutations.get(id);
         if (m !== undefined) {
           pendingMutations.delete(id);
-          if (ev["isError"] === false) {
+          // Count a mutating segment only when it surely ran. A failed command whose last segment is
+          // the mutation is taken as the mutation failing; earlier mutating segments that ran stand.
+          let at: number | null = null;
+          for (const [i, segment] of m.segments.entries()) {
+            if (!segmentRan(segment, m.unconditional, m.attribution, ev["isError"])) continue;
+            if (ev["isError"] !== false && segment === m.segmentCount - 1) continue;
+            at = m.positions[i]!;
+          }
+          if (at !== null) {
             bashMutations++;
-            noteEdit(m.position);
-          } else if (m.attribution === "and-chain") {
-            // A failed `a && b && c` surely ran only `a`; later segments may have been skipped
-            // (Codex review). Count the edit only when the first segment is the mutation.
-            if (m.firstSegmentPosition !== null) {
-              bashMutations++;
-              noteEdit(m.firstSegmentPosition);
-            }
-          } else if (m.withChecks) {
-            // `;`, `||` or pipes: the non-zero status may come from the check; assume the edit ran.
-            bashMutations++;
-            noteEdit(m.position);
+            noteEdit(at);
           }
         }
         const p = pending.get(id);
@@ -330,15 +363,17 @@ export function createVerificationTelemetry() {
           pending.delete(id);
           const raw = outcomeOf(ev);
           let outcome: Outcome = raw === "error" ? "unknown" : raw;
-          // A failed `&&` chain surely ran only its first segment: checks after it may never have
-          // run, so they are not counted as runs (Codex review).
-          const unconfirmed = p.attribution === "and-chain" && ev["isError"] !== false;
-          if (p.attribution === "none" || unconfirmed) {
+          const ran = p.segments.map((segment) => segmentRan(segment, p.unconditional, p.attribution, ev["isError"]));
+          // Exact status only for an exact command or a green `&&` chain; a red chain only shows
+          // that something failed, and `;`, `||` or pipes say nothing about any check.
+          const exact = p.attribution === "exact" || (p.attribution === "and-chain" && ev["isError"] === false);
+          if (!exact || ran.some((r) => !r)) {
             ambiguousCheckOutcomes++;
-            outcome = "unknown";
+            if (!exact) outcome = "unknown";
           }
           p.kinds.forEach((kind, i) => {
-            if (unconfirmed && p.segments[i] !== 0) return;
+            // A check that may never have run is not counted as a run (Codex review).
+            if (!ran[i]) return;
             checks.push({ kind, seq: p.positions[i]!, outcome });
           });
         }
