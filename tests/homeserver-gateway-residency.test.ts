@@ -15,6 +15,7 @@ let upstreamRequests: string[] = [];
 /** 1-based /running call that sends headers and then stalls its body (INFER-355 round 2). */
 let stallRunningCall: number | null = null;
 let runningCalls = 0;
+const servingCardsRead: string[] = [];
 /** Delay before the first /running answer, to exhaust the attribution budget. */
 let slowFirstRunningMs = 0;
 /** Status for the stalled call; a non-2xx status returns to the caller before its body is read. */
@@ -95,6 +96,7 @@ beforeAll(async () => {
   process.env["HOMESERVER_ADMIN_API_KEYS"] = "residency-admin-static";
   process.env["HOMESERVER_MONITOR_API_KEYS"] = monitorKey;
   process.env["HOMESERVER_API_KEYS"] = "residency-user-static";
+  process.env["HOMESERVER_GPU_SERVING_DRM_CARD"] = "card1";
 
   const keystore = await import("../src/homeserver/keystore.js");
   const requestLog = await import("../src/homeserver/request-log.js");
@@ -112,6 +114,11 @@ beforeAll(async () => {
     readOomKillCount: async () => {
       if (oomKillCount instanceof Error) throw oomKillCount;
       return oomKillCount;
+    },
+    // The serving card's counter mirrors the mocked host pair; only the bound card is read.
+    readServingGttUsed: async (card: string) => {
+      servingCardsRead.push(card);
+      return hostMemory instanceof Error || !hostMemory.ok ? null : hostMemory.memory.gttUsedBytes;
     },
   } });
   gatewayPort = handle.port;
@@ -279,6 +286,12 @@ describe("GET /models/residency", () => {
     const response = await getResidency(monitorKey);
     const body = await response.json() as { gpuAttribution: Record<string, unknown> };
     expect(body.gpuAttribution).toMatchObject({ status: "unknown", reason: "gtt_unavailable", unattributedGpuBytes: null });
+  });
+
+  it("reads GTT for attribution only from the configured serving card", async () => {
+    servingCardsRead.length = 0;
+    await getResidency(monitorKey);
+    expect(servingCardsRead).toEqual(["card1"]);
   });
 
   it("returns the safe diagnostic and narrow last-use shape to an admin", async () => {

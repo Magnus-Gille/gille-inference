@@ -74,7 +74,7 @@ import {
 } from "./maintenance-window.js";
 import { makeError, sendError, classifyUpstreamError, projectUpstreamError } from "./errors.js";
 import { createAccessLogger, setDefaultLogger, defaultLogger } from "./access-log.js";
-import { admitHostMemory, createModelStartAdmission, HostMemoryAdmissionError, readHostMemory, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission } from "./host-memory-admission.js";
+import { admitHostMemory, createModelStartAdmission, HostMemoryAdmissionError, readDrmCardGttUsed, readHostMemory, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission } from "./host-memory-admission.js";
 import { handleMcpPost, isAdoptionEvidenceToolCall, isCodeLoopOwner } from "./mcp.js";
 import { sweepCodeLoopSandboxes } from "./code-loop.js";
 import { gatewayRelease } from "./gateway-release.js";
@@ -721,20 +721,14 @@ function narrowHostMemory(result: HostMemoryReadResult): HostMemoryResponse {
   };
 }
 
-async function readHostMemoryForResidency(
-  reader: () => Promise<HostMemoryReadResult>,
-): Promise<{ response: HostMemoryResponse; gttDeviceCount: number | null }> {
+async function readHostMemoryForResidency(reader: () => Promise<HostMemoryReadResult>): Promise<HostMemoryResponse> {
   try {
-    const result = await reader();
-    return {
-      response: narrowHostMemory(result),
-      gttDeviceCount: result.ok ? (result.memory.gttDeviceCount ?? null) : null,
-    };
+    return narrowHostMemory(await reader());
   } catch (err) {
     // Diagnostics must remain content-blind and available even if the best-effort reader throws.
     const name = err instanceof Error ? err.name : typeof err;
     console.warn("[model-residency] host memory reader failed", /^[A-Za-z]{1,40}$/.test(name) ? name : "unknown");
-    return { response: narrowHostMemory({ ok: false, error: "host memory reader failed" }), gttDeviceCount: null };
+    return narrowHostMemory({ ok: false, error: "host memory reader failed" });
   }
 }
 
@@ -756,6 +750,9 @@ async function readResourceEvidence(
   return { admissionMode, oom: { status: "unknown", oomKillCount: null, observedAt: null } };
 }
 
+/** Bound on the serving-card GTT read for attribution (INFER-355); a sysfs read is normally µs. */
+const SERVING_GTT_READ_TIMEOUT_MS = 250;
+
 /** Bound on the second residency snapshot around the GTT read (INFER-355), body parsing included. */
 const RESIDENCY_REOBSERVATION_TIMEOUT_MS = 2_000;
 
@@ -773,7 +770,13 @@ async function readModelResidency(
   admissionMode: HostMemoryAdmissionMode,
   readOom: () => Promise<number | null>,
   readAdmission: () => AdmissionState,
-  attribution: { peakBytesByModel: ReadonlyMap<string, number>; gttMinBytesByModel: ReadonlyMap<string, number>; baselineBytes?: number },
+  attribution: {
+    peakBytesByModel: ReadonlyMap<string, number>;
+    gttMinBytesByModel: ReadonlyMap<string, number>;
+    baselineBytes?: number;
+    servingCard?: string;
+    readServingGttUsed: (card: string) => Promise<number | null>;
+  },
 ): Promise<ModelResidencyResponse> {
   const handlerStartedAtMs = performance.now(); // monotonic: a clock rewind must not extend the budget
   const resourceEvidence = await readResourceEvidence(admissionMode, readOom);
@@ -820,14 +823,33 @@ async function readModelResidency(
             : { ts: use.ts, route: use.route, outcome: use.outcome },
     };
   });
-  const { response: hostMemory, gttDeviceCount } = await readHostMemoryForResidency(readMemory);
+  const hostMemory = await readHostMemoryForResidency(readMemory);
+  // GPU attribution reads only the configured serving card: the host-memory pair is the first
+  // readable card, which on a multi-GPU host need not be the one serving the models.
+  let servingGttUsed: number | null = null;
+  if (attribution.servingCard !== undefined) {
+    let gttTimer: NodeJS.Timeout | undefined;
+    try {
+      servingGttUsed = await Promise.race([
+        attribution.readServingGttUsed(attribution.servingCard),
+        new Promise<null>((resolve) => {
+          gttTimer = setTimeout(() => resolve(null), SERVING_GTT_READ_TIMEOUT_MS);
+          gttTimer.unref?.();
+        }),
+      ]);
+    } catch {
+      servingGttUsed = null;
+    } finally {
+      if (gttTimer !== undefined) clearTimeout(gttTimer);
+    }
+  }
   // Re-observe residency after the counter read so a swap during the read is not attributed.
   let runningAfter: Awaited<ReturnType<typeof getRunningSnapshot>> | null = null;
   const probeBudgetMs = Math.min(
     RESIDENCY_REOBSERVATION_TIMEOUT_MS,
     RESIDENCY_ATTRIBUTION_BUDGET_MS - (performance.now() - handlerStartedAtMs),
   );
-  if (hostMemory.gttUsedBytes !== null && probeBudgetMs > 0) {
+  if (servingGttUsed !== null && probeBudgetMs > 0) {
     // The deadline covers the whole call including body parsing: fetchWithTimeout stops timing
     // once headers arrive, and a stalled body must not withhold the diagnostic already gathered.
     const probe = new AbortController();
@@ -852,8 +874,8 @@ async function readModelResidency(
     }
   }
   const gpuAttribution = attributeGpuMemory({
-    ...(gttDeviceCount === null ? {} : { gttDeviceCount }),
-    gttUsedBytes: hostMemory.gttUsedBytes,
+    servingDeviceBound: attribution.servingCard !== undefined,
+    gttUsedBytes: servingGttUsed,
     residentBefore: running,
     residentAfter: runningAfter,
     peakBytesByModel: attribution.peakBytesByModel,
@@ -6024,6 +6046,10 @@ export async function handleRequest(
           peakBytesByModel: cfg.hostMemoryAdmission.modelBudgetBytes,
           gttMinBytesByModel: cfg.hostMemoryAdmission.gpuModelGttMinBytes ?? new Map(),
           baselineBytes: cfg.hostMemoryAdmission.gpuUnattributedBaselineBytes,
+          ...(cfg.hostMemoryAdmission.gpuServingDrmCard === undefined
+            ? {}
+            : { servingCard: cfg.hostMemoryAdmission.gpuServingDrmCard }),
+          readServingGttUsed: hostMemoryDeps.readServingGttUsed ?? ((card) => readDrmCardGttUsed(card)),
         },
       );
       const status = residency.status === "unavailable" ? 503 : 200;

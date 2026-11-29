@@ -291,9 +291,11 @@ brackets the device-wide GTT counter against what the resident models can hold:
   llama-swap exposes no residency generation, so a reload under the same model id, or a model
   that starts and exits between the two snapshots, is not detected
   (`residencyCheck: "model_ids_only"`): the bounds are estimates conditional on stable residency
-  between the snapshots, and a single flag is a reason to look, not proof. When more than one DRM
-  card exposes GTT counters the result is `gtt_device_ambiguous`, because the serving card is not
-  identified; raw `hostMemory` still reports the first card's pair. Until the INFER-352
+  between the snapshots, and a single flag is a reason to look, not proof. Attribution reads GTT
+  only from the card named in `HOMESERVER_GPU_SERVING_DRM_CARD`; unset, the result is
+  `gtt_device_unbound`, because the first readable card need not be the one serving the models.
+  Raw `hostMemory` still reports the first readable pair, and the admission path never reads more
+  cards than it did before. Until the INFER-352
   budgets are declared, any resident model makes attribution unknown.
 
 The allowance is `HOMESERVER_GPU_UNATTRIBUTED_BASELINE_GIB` (default 4 GiB: above the idle

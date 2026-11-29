@@ -37,7 +37,7 @@ export type GpuAttributionReason =
   | "residency_transition"
   | "estimate_missing"
   | "estimate_inconsistent"
-  | "gtt_device_ambiguous";
+  | "gtt_device_unbound";
 
 export interface GpuAttribution {
   status: GpuAttributionStatus;
@@ -64,8 +64,7 @@ export interface GpuAttribution {
    * What "residency did not change around the counter read" rests on: identical ready model ids in
    * both snapshots. llama-swap exposes no residency generation, so a reload under the same id or a
    * model that starts and exits between the snapshots is not detected; the bounds are estimates
-   * conditional on stable residency. With more than one GTT-capable card the result is
-   * `gtt_device_ambiguous`, because the serving card is not identified.
+   * conditional on stable residency. The counter comes only from the configured serving card.
    */
   residencyCheck: "model_ids_only";
 }
@@ -84,8 +83,11 @@ export interface GpuAttributionInput {
   peakBytesByModel: ReadonlyMap<string, number>;
   gttMinBytesByModel: ReadonlyMap<string, number>;
   baselineBytes?: number;
-  /** DRM cards exposing a GTT pair; more than one means the serving card's counter is not known. */
-  gttDeviceCount?: number;
+  /**
+   * True when `gttUsedBytes` was read from the configured serving card. Without that binding the
+   * counter may belong to another GPU, so no bound is reported. Defaults to true for direct callers.
+   */
+  servingDeviceBound?: boolean;
 }
 
 function unknown(reason: GpuAttributionReason, baselineBytes: number, residentWithoutEstimate: number | null = null): GpuAttribution {
@@ -125,15 +127,15 @@ export function attributeGpuMemory(input: GpuAttributionInput): GpuAttribution {
     input.baselineBytes !== undefined && Number.isSafeInteger(input.baselineBytes) && input.baselineBytes >= 0
       ? input.baselineBytes
       : DEFAULT_GPU_UNATTRIBUTED_BASELINE_BYTES;
+  if (input.servingDeviceBound === false) return unknown("gtt_device_unbound", baselineBytes);
   const used = input.gttUsedBytes;
   if (used === null || !Number.isSafeInteger(used) || used < 0) return unknown("gtt_unavailable", baselineBytes);
-  if (input.gttDeviceCount !== undefined && input.gttDeviceCount > 1) return unknown("gtt_device_ambiguous", baselineBytes);
   if (input.residentBefore === null || input.residentAfter === null) return unknown("residency_unknown", baselineBytes);
   const before = settledReady(input.residentBefore);
   const after = settledReady(input.residentAfter);
   // A starting model has not reached its footprint and a stopping one may already have released
   // it; either makes a subtraction meaningless. So does residency changing around the read.
-  if (before === null || after === null || before.join("\n") !== after.join("\n")) {
+  if (before === null || after === null || before.length !== after.length || before.some((m, i) => m !== after[i])) {
     return unknown("residency_transition", baselineBytes);
   }
   if (before.length === 0) {
@@ -225,7 +227,8 @@ export function parseGpuModelGttMinBytes(raw: string | undefined): { gttMin: Map
       continue;
     }
     if (seen.has(name)) {
-      gttMin.delete(name);
+      // Both entries are discarded, so both are counted (the first may have been accepted).
+      if (gttMin.delete(name)) invalid.push(name);
       invalid.push(name);
       continue;
     }

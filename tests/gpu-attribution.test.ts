@@ -82,20 +82,27 @@ describe("attributeGpuMemory (INFER-355)", () => {
     expect(result).toMatchObject({ status: "unknown", reason: "estimate_inconsistent", mayExceedBaseline: null });
   });
 
-  it("is unknown when more than one card exposes GTT counters", () => {
+  it("is unknown when the counter is not bound to the serving card", () => {
     const result = attributeGpuMemory({
-      gttUsedBytes: 11 * GIB, residentBefore: [], residentAfter: [], ...est, gttDeviceCount: 2,
+      gttUsedBytes: 11 * GIB, residentBefore: [], residentAfter: [], ...est, servingDeviceBound: false,
     });
-    expect(result).toMatchObject({ status: "unknown", reason: "gtt_device_ambiguous" });
-    expect(attributeGpuMemory({ gttUsedBytes: 11 * GIB, residentBefore: [], residentAfter: [], ...est, gttDeviceCount: 1 }).status)
-      .toBe("nothing_resident");
+    expect(result).toMatchObject({ status: "unknown", reason: "gtt_device_unbound" });
+  });
+
+  it("compares model ids element by element, so a delimiter cannot hide a change", () => {
+    const peaks = new Map([["a", 10 * GIB], ["b", 10 * GIB], ["a\nb", 10 * GIB]]);
+    const result = attributeGpuMemory({
+      gttUsedBytes: 30 * GIB, residentBefore: ready("a", "b"), residentAfter: ready("a\nb"),
+      peakBytesByModel: peaks, gttMinBytesByModel: new Map(),
+    });
+    expect(result).toMatchObject({ status: "unknown", reason: "residency_transition" });
   });
 
   it("discards a GTT minimum when a duplicate entry omits its value, in either order", () => {
     for (const raw of ["a=8,a", "a,a=8"]) {
       const { gttMin, invalid } = parseGpuModelGttMinBytes(raw);
       expect(gttMin.has("a"), raw).toBe(false);
-      expect(invalid.length, raw).toBeGreaterThan(0);
+      expect(invalid.length, raw).toBe(2);
     }
   });
 

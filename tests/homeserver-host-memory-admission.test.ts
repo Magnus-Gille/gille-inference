@@ -6,6 +6,7 @@ import {
   parseHostMemoryMode,
   parseOomKillCount,
   readOomKillCount,
+  readDrmCardGttUsed,
   readHostMemory,
   type HostMemoryAdmissionConfig,
   type HostMemorySnapshot,
@@ -336,19 +337,30 @@ describe("readHostMemory", () => {
     }));
     expect(r).toEqual({
       ok: true,
-      memory: { memTotalBytes: 1024 ** 3, memAvailableBytes: 512 * 1024 ** 2, cmaFreeBytes: 1024 * 1024, gttUsedBytes: 1234, gttTotalBytes: 5678, gttDeviceCount: 1 },
+      memory: { memTotalBytes: 1024 ** 3, memAvailableBytes: 512 * 1024 ** 2, cmaFreeBytes: 1024 * 1024, gttUsedBytes: 1234, gttTotalBytes: 5678 },
     });
   });
 
-  it("reports the first GTT pair and counts every card that exposes one", async () => {
-    const r = await readHostMemory(files({
-      "/proc/meminfo": meminfo,
-      "/sys/class/drm/card0/device/mem_info_gtt_used": "1\n",
-      "/sys/class/drm/card0/device/mem_info_gtt_total": "2\n",
-      "/sys/class/drm/card2/device/mem_info_gtt_used": "1234\n",
-      "/sys/class/drm/card2/device/mem_info_gtt_total": "5678\n",
-    }));
-    expect(r.ok && r.memory).toMatchObject({ gttUsedBytes: 1, gttTotalBytes: 2, gttDeviceCount: 2 });
+  it("stops at the first readable GTT pair so a later card cannot stall admission", async () => {
+    const reads: string[] = [];
+    const r = await readHostMemory(async (path: string) => {
+      reads.push(path);
+      if (path === "/proc/meminfo") return meminfo;
+      if (path.startsWith("/sys/class/drm/card0/")) return "1\n";
+      return new Promise<string>(() => {}); // a later card would hang
+    });
+    expect(r.ok && r.memory).toMatchObject({ gttUsedBytes: 1, gttTotalBytes: 1 });
+    expect(reads.some((path) => path.includes("card1"))).toBe(false);
+  });
+
+  it("reads one named card's GTT for attribution and rejects other names", async () => {
+    const read = async (path: string) => {
+      if (path === "/sys/class/drm/card1/device/mem_info_gtt_used") return "4096\n";
+      throw new Error("absent");
+    };
+    expect(await readDrmCardGttUsed("card1", read)).toBe(4096);
+    expect(await readDrmCardGttUsed("card0", read)).toBeNull();
+    expect(await readDrmCardGttUsed("../card1", read)).toBeNull();
   });
 
   it("absent CmaFree line gives null", async () => {

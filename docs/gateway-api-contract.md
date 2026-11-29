@@ -509,7 +509,7 @@ array as evidence that no models are resident.
 ```ts
 interface GpuAttribution {
   status: "nothing_resident" | "attributed" | "unknown";
-  reason: "gtt_unavailable" | "residency_unknown" | "residency_transition" | "estimate_missing" | "estimate_inconsistent" | "gtt_device_ambiguous" | null;
+  reason: "gtt_unavailable" | "residency_unknown" | "residency_transition" | "estimate_missing" | "estimate_inconsistent" | "gtt_device_unbound" | null;
   unattributedGpuBytes: number | null;    // upper bound (GTT used − declared GTT lower bounds)
   unattributedGpuBytesMin: number | null; // lower bound (GTT used − declared peaks)
   residentGttMinBytes: number | null;     // sum of declared GTT lower bounds (0 when undeclared)

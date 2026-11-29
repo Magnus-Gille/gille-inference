@@ -19,6 +19,7 @@ import {
   type ServedModelIdentityMode,
 } from "./served-model-identity.js";
 import {
+  DRM_CARD_NAME,
   parseHostMemoryBudgets,
   parseHostMemoryMode,
   type HostMemoryAdmissionConfig,
@@ -623,6 +624,7 @@ function envNum(name: string, fallback: number): number {
 
 let hostMemoryBudgetsWarned = false;
 let gpuGttMinWarned = false;
+let gpuServingCardWarned = false;
 
 function loadHostMemoryAdmissionConfig(): HostMemoryAdmissionConfig {
   const { budgets, reclaim, invalid } = parseHostMemoryBudgets(process.env["HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB"]);
@@ -638,6 +640,12 @@ function loadHostMemoryAdmissionConfig(): HostMemoryAdmissionConfig {
     gpuGttMinWarned = true;
     console.warn(`[gpu-attribution] ignoring ${invalidGttMin.length} invalid HOMESERVER_GPU_MODEL_GTT_MIN_GIB entries`);
   }
+  const servingCardRaw = process.env["HOMESERVER_GPU_SERVING_DRM_CARD"]?.trim();
+  const servingCard = servingCardRaw !== undefined && DRM_CARD_NAME.test(servingCardRaw) ? servingCardRaw : undefined;
+  if (servingCardRaw !== undefined && servingCardRaw !== "" && servingCard === undefined && !gpuServingCardWarned) {
+    gpuServingCardWarned = true;
+    console.warn("[gpu-attribution] ignoring HOMESERVER_GPU_SERVING_DRM_CARD: expected a name like card1");
+  }
   const reserveGib = envNum("HOMESERVER_HOST_MEMORY_RESERVE_GIB", 12);
   const retryAfter = envNum("HOMESERVER_HOST_MEMORY_RETRY_AFTER_SECONDS", 30);
   return {
@@ -648,6 +656,7 @@ function loadHostMemoryAdmissionConfig(): HostMemoryAdmissionConfig {
     retryAfterSeconds: Math.max(1, Math.round(retryAfter)),
     gpuUnattributedBaselineBytes: parseGpuUnattributedBaselineBytes(process.env["HOMESERVER_GPU_UNATTRIBUTED_BASELINE_GIB"]),
     gpuModelGttMinBytes: gttMin,
+    ...(servingCard === undefined ? {} : { gpuServingDrmCard: servingCard }),
   };
 }
 

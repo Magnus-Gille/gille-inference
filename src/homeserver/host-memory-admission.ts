@@ -39,6 +39,11 @@ export interface HostMemoryAdmissionConfig {
   gpuUnattributedBaselineBytes?: number;
   /** Declared GTT lower bound per settled resident model, diagnostics only (INFER-355). */
   gpuModelGttMinBytes?: ReadonlyMap<string, number>;
+  /**
+   * DRM card that serves the models (`HOMESERVER_GPU_SERVING_DRM_CARD`, e.g. `card1`). GPU
+   * attribution reads only this card; without it attribution stays `gtt_device_unbound`.
+   */
+  gpuServingDrmCard?: string;
 }
 
 export type HostMemoryOutcome = "not_needed" | "allow" | "refuse";
@@ -57,11 +62,6 @@ export interface HostMemorySnapshot {
   cmaFreeBytes: number | null;
   gttUsedBytes: number | null;
   gttTotalBytes: number | null;
-  /**
-   * How many DRM cards expose a readable GTT pair (INFER-355). The reported pair is the first;
-   * with more than one, which card serves the models is unknown. Absent from injected readers.
-   */
-  gttDeviceCount?: number;
 }
 
 export interface HostMemoryDecision {
@@ -295,29 +295,40 @@ export async function readHostMemory(
   const cmaFreeBytes = meminfoBytes(meminfo, "CmaFree");
   let gttUsedBytes: number | null = null;
   let gttTotalBytes: number | null = null;
-  let gttDeviceCount = 0;
-  // Scan every card: the first readable pair is reported, and the count tells GPU attribution
-  // whether that pair is unambiguously the serving device.
   for (let card = 0; card < MAX_DRM_CARDS; card++) {
     const dir = `/sys/class/drm/card${card}/device`;
     try {
       const used = parseByteInteger(await readFile(`${dir}/mem_info_gtt_used`));
       const total = parseByteInteger(await readFile(`${dir}/mem_info_gtt_total`));
       if (used !== null && total !== null) {
-        gttDeviceCount += 1;
-        if (gttUsedBytes === null) {
-          gttUsedBytes = used;
-          gttTotalBytes = total;
-        }
+        gttUsedBytes = used;
+        gttTotalBytes = total;
+        break;
       }
     } catch {
       // Absent card or GTT file: GTT is calibration evidence only, so keep scanning.
     }
   }
-  return {
-    ok: true,
-    memory: { memTotalBytes, memAvailableBytes, cmaFreeBytes, gttUsedBytes, gttTotalBytes, gttDeviceCount },
-  };
+  return { ok: true, memory: { memTotalBytes, memAvailableBytes, cmaFreeBytes, gttUsedBytes, gttTotalBytes } };
+}
+
+/** DRM card names accepted for the serving-GPU binding (INFER-355), e.g. `card1`. */
+export const DRM_CARD_NAME = /^card[0-9]{1,2}$/;
+
+/**
+ * GTT bytes in use on one named DRM card, for GPU attribution only (never the admission path).
+ * Returns null when the name is invalid or the counter is unreadable.
+ */
+export async function readDrmCardGttUsed(
+  card: string,
+  readFile: ReadTextFile = (p) => fsReadFile(p, "utf8"),
+): Promise<number | null> {
+  if (!DRM_CARD_NAME.test(card)) return null;
+  try {
+    return parseByteInteger(await readFile(`/sys/class/drm/${card}/device/mem_info_gtt_used`));
+  } catch {
+    return null;
+  }
 }
 
 // ─── Orchestration ───────────────────────────────────────────────────────────────────
@@ -330,6 +341,8 @@ export interface HostMemoryAdmissionDeps {
   getRunning: (signal: AbortSignal) => Promise<RunningSnapshotEntry[]>;
   /** Defaults to readHostMemory() against the real host files. */
   readMemory?: () => Promise<HostMemoryReadResult>;
+  /** GTT used on the named serving card, for GPU attribution only. Defaults to readDrmCardGttUsed. */
+  readServingGttUsed?: (card: string) => Promise<number | null>;
   /** Defaults to the cumulative host-wide oom_kill counter in /proc/vmstat. */
   readOomKillCount?: () => Promise<number | null>;
   /** Structured-log sink. Defaults to one JSON line on stdout. */
