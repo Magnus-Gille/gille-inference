@@ -263,10 +263,11 @@ checkout, the range, that `origin` has exactly one raw URL naming the listed rep
 `insteadOf` rewrite), that the base is contained in a local `refs/remotes/origin/*` ref (this trusts
 the checkout's own tracking refs and does not verify where they were fetched from), the secret path
 denylist on every changed path
-(both sides of a rename), a token and private-key scan on every hunk, and size (at most 200 files).
+(both sides of a rename), a token and private-key scan on every hunk (gateway keys, OAuth tokens and invite codes included), a private-key marker search over each changed file's whole base and head blob, and size (at most 200 files).
 Git is run by absolute path from fixed system directories (`/opt/homebrew/bin`, `/usr/local/bin`,
 `/usr/bin`, `/bin`), never via `PATH`, with system/global config ignored, every transport blocked
-(an empty `GIT_ALLOW_PROTOCOL` plus `protocol.allow=never`), lazy fetch,
+(an empty `GIT_ALLOW_PROTOCOL` plus `protocol.allow=never`), Git 2.24 or newer, a 30 s deadline
+per call, `HOME` isolated, diff order files ignored, lazy fetch,
 credential helpers, prompts, pagers, fsmonitor, external diff and textconv disabled, and always
 diffs the whole repository from its root (`--no-relative`, submodules shown as commit ids). A
 failure prints `{"status":"denied","terminal":true,"denials":[{"code":"review_secret_path",

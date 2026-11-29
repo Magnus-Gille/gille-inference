@@ -60,17 +60,23 @@ const SENSITIVE_FILE_PATTERNS = [
 ];
 // The .env family applies to every path component, so files under a `.env.local/` directory count.
 const ENV_FAMILY = /^\.env/s;
+// A private key can be edited far from its PEM header, so changed files' full base and head blobs
+// are searched for this marker too, not only the hunks (git grep -E syntax).
+const PRIVATE_KEY_MARKER_ERE = "-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY( BLOCK)?-----";
 const SENSITIVE_CONTENT_PATTERNS = [
   /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/,
   // Every gateway-issued credential: tier keys, OAuth access/refresh tokens, auth and consent codes.
   // No leading word boundary: a token glued to a word character (x_hs_oat_...) is still a token.
   /hs_(?:owner|guest|oat|ort|oac|ocn)_[A-Za-z0-9_-]{20,}/,
-  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}/,
-  /\bgithub_pat_[A-Za-z0-9_]{30,}/,
-  /\bsk-(?:proj-|ant-|or-)?[A-Za-z0-9_-]{24,}/,
-  /\bxox[abpr]-[A-Za-z0-9-]{10,}/,
-  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
-  /\bAIza[0-9A-Za-z_-]{35}\b/,
+  // Gateway invite codes (`inv_<base64url(32)>`, keystore.ts) are exchangeable for a key.
+  /inv_[A-Za-z0-9_-]{40,}/,
+  // Provider tokens: the prefix and shape identify them, so no leading word boundary either.
+  /(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}/,
+  /github_pat_[A-Za-z0-9_]{30,}/,
+  /sk-(?:proj-|ant-|or-)?[A-Za-z0-9_-]{24,}/,
+  /xox[abpr]-[A-Za-z0-9-]{10,}/,
+  /(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Z])/,
+  /AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])/,
 ];
 
 export const REVIEW_VERDICT_SCHEMA = Object.freeze({
@@ -267,7 +273,10 @@ export function splitHunks(diff) {
 // prompts. Also no pager, external diff, textconv or fsmonitor hook, and no system/global config.
 // A missing object therefore fails the command, which fails the review closed.
 export const REVIEW_GIT_CONFIG = Object.freeze([
-  "core.fsmonitor=false",
+  // Empty, not "false": Git up to 2.35 reads core.fsmonitor as a hook path, and every version
+  // treats the empty value as off.
+  "core.fsmonitor=",
+  "diff.orderFile=",
   "core.quotePath=false",
   "protocol.allow=never",
   "credential.helper=",
@@ -278,6 +287,11 @@ export const REVIEW_GIT_CONFIG = Object.freeze([
 export const REVIEW_GIT_ENV = Object.freeze({
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_CONFIG_GLOBAL: "/dev/null",
+  // Git before 2.32 ignores GIT_CONFIG_GLOBAL; pointing HOME and XDG_CONFIG_HOME at a path that
+  // does not exist isolates the user's global config on those versions too.
+  HOME: "/nonexistent-m5-review-home",
+  XDG_CONFIG_HOME: "/nonexistent-m5-review-home",
+  GIT_LITERAL_PATHSPECS: "1",
   // An empty allowlist forbids every transport and overrides any repository protocol.<name>.allow
   // on every Git version, so a partial clone cannot lazily fetch even where GIT_NO_LAZY_FETCH (Git
   // 2.45+) is not understood.
@@ -318,7 +332,28 @@ function defaultCanExecute(path) {
   }
 }
 
-export function runGit(cwd, args) {
+// Oldest Git whose behaviour this helper relies on (`rev-parse --end-of-options`, 2.24).
+export const REVIEW_MIN_GIT_VERSION = Object.freeze([2, 24]);
+// Each git call has a deadline, so a blocking checkout setting cannot hang preflight.
+export const REVIEW_GIT_TIMEOUT_MS = 30_000;
+
+export function parseGitVersion(text) {
+  const match = /^git version (\d+)\.(\d+)/.exec(String(text).trim());
+  return match ? [Number(match[1]), Number(match[2])] : null;
+}
+
+export function gitVersionSupported(version) {
+  if (version === null) return false;
+  const [major, minor] = version;
+  const [minMajor, minMinor] = REVIEW_MIN_GIT_VERSION;
+  return major > minMajor || (major === minMajor && minor >= minMinor);
+}
+
+/**
+ * Run hardened git. `okExitCodes` lists non-zero exits that are answers rather than failures
+ * (git grep exits 1 when nothing matches).
+ */
+export function runGit(cwd, args, { okExitCodes = [] } = {}) {
   return new Promise((resolve, reject) => {
     const gitBinary = resolveGitBinary();
     if (gitBinary === null) return reject(new Error("git not found"));
@@ -329,10 +364,13 @@ export function runGit(cwd, args) {
         cwd,
         maxBuffer: GIT_OUTPUT_CAP_BYTES,
         encoding: "utf8",
-        env: { PATH: REVIEW_GIT_DIRS.join(":"), HOME: process.env.HOME ?? "", ...REVIEW_GIT_ENV },
+        timeout: REVIEW_GIT_TIMEOUT_MS,
+        killSignal: "SIGKILL",
+        env: { PATH: REVIEW_GIT_DIRS.join(":"), ...REVIEW_GIT_ENV },
       },
       (error, stdout) => {
         if (!error) return resolve(stdout);
+        if (typeof error.code === "number" && okExitCodes.includes(error.code)) return resolve(stdout);
         // Never surface git's stderr: it can name paths. Callers map failures to closed codes.
         reject(error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? new GitOutputTooLarge() : new Error("git failed"));
       },
@@ -347,6 +385,15 @@ export function runGit(cwd, args) {
 export async function prepareReview({ cwd, base, head, config, git = runGit, resolvePath = realpath }) {
   if (!config) throw new ReviewDenied([{ code: "review_feature_disabled" }]);
   const denials = [];
+
+  // A Git too old for the hardening above fails closed before it reads the checkout.
+  let version = null;
+  try {
+    version = parseGitVersion(await git("/", ["version"]));
+  } catch {
+    version = null;
+  }
+  if (!gitVersionSupported(version)) throw new ReviewDenied([{ code: "review_git_failed" }]);
 
   // Provenance 1: the checkout itself must be one the owner listed, resolved from the repository
   // root (never a subdirectory), so a cloned lookalike elsewhere cannot borrow the opt-in.
@@ -407,7 +454,9 @@ export async function prepareReview({ cwd, base, head, config, git = runGit, res
     denials.push({ code: "review_base_untrusted" });
   }
 
-  const diffFlags = ["--no-ext-diff", "--no-textconv", "--no-relative", "--submodule=short", "--ignore-submodules=none", "-M"];
+  const diffFlags = [
+    "--no-ext-diff", "--no-textconv", "--no-relative", "--submodule=short", "--ignore-submodules=none", "-M", "-O/dev/null",
+  ];
   let entries;
   let diff;
   try {
@@ -423,6 +472,34 @@ export async function prepareReview({ cwd, base, head, config, git = runGit, res
   splitHunks(diff).forEach((hunk, index) => {
     if (containsSensitiveContent(hunk)) denials.push({ code: "review_secret_content", ref: `hunk#${index + 1}` });
   });
+
+  // Whole-blob private-key check: old paths at the base, new paths at the head.
+  if (entries.length > 0 && entries.length <= REVIEW_MAX_FILES) {
+    try {
+      const sides = [
+        [baseSha, entries.map((entry) => entry.paths[0])],
+        [headSha, entries.map((entry) => entry.paths[entry.paths.length - 1])],
+      ];
+      const flagged = new Set();
+      for (const [sha, paths] of sides) {
+        const out = await git(
+          root,
+          ["grep", "-I", "-l", "-z", "--no-color", "-E", "-e", PRIVATE_KEY_MARKER_ERE, sha, "--", ...new Set(paths)],
+          { okExitCodes: [1] },
+        );
+        for (const hit of out.split("\0")) {
+          if (hit.startsWith(`${sha}:`)) flagged.add(hit.slice(sha.length + 1));
+        }
+      }
+      entries.forEach((entry, index) => {
+        if (entry.paths.some((path) => flagged.has(path))) {
+          denials.push({ code: "review_secret_content", ref: `file#${index + 1}` });
+        }
+      });
+    } catch (error) {
+      denials.push({ code: error instanceof GitOutputTooLarge ? "review_size_exceeded" : "review_git_failed" });
+    }
+  }
 
   const diffBytes = Buffer.byteLength(diff, "utf8");
   if (entries.length > REVIEW_MAX_FILES || diffBytes > config.maxDiffBytes) {

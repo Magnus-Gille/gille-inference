@@ -15,6 +15,8 @@ import {
   isSensitivePath,
   loadReviewConfig,
   resolveGitBinary,
+  gitVersionSupported,
+  parseGitVersion,
   parseNameStatusZ,
   parseVerdict,
   prepareReview,
@@ -106,7 +108,7 @@ describe("m5 review checks (INFER-249)", () => {
 
   it("runs git with transports, lazy fetch, credential helpers and relative diffs disabled", () => {
     expect(REVIEW_GIT_ENV).toMatchObject({ GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1" });
-    for (const entry of ["protocol.allow=never", "credential.helper=", "diff.relative=false", "core.fsmonitor=false"]) {
+    for (const entry of ["protocol.allow=never", "credential.helper=", "diff.relative=false", "core.fsmonitor=", "diff.orderFile="]) {
       expect(REVIEW_GIT_CONFIG).toContain(entry);
     }
   });
@@ -124,6 +126,11 @@ describe("m5 review checks (INFER-249)", () => {
       expect(containsSensitiveContent(`x ${prefix}${"a".repeat(24)}`), prefix).toBe(true);
       expect(containsSensitiveContent(`x_${prefix}${"a".repeat(24)}`), `glued ${prefix}`).toBe(true);
       expect(containsSensitiveContent(`key9${prefix}${"a".repeat(24)}`), `glued ${prefix}`).toBe(true);
+    }
+    const invite = ["inv", "_", "Ab9-_".repeat(9)].join("");
+    for (const token of [FAKE_TOKEN, invite, ["sk", "-proj-", "b".repeat(30)].join(""), ["AKIA", "Q".repeat(16)].join("")]) {
+      expect(containsSensitiveContent(token), "alone").toBe(true);
+      expect(containsSensitiveContent(`x_${token}`), "glued").toBe(true);
     }
   });
 
@@ -164,7 +171,10 @@ describe("m5 review checks (INFER-249)", () => {
       "review_secret_path",
       "review_secret_content",
       "review_secret_content",
+      "review_secret_content",
     ]);
+    // The private key is also caught by the whole-blob check, by file index.
+    expect(denials[4]).toEqual({ code: "review_secret_content", ref: "file#3" });
     expect(denials[1]).toEqual({ code: "review_secret_path", ref: "file#1" });
     const serialized = JSON.stringify(new ReviewDenied(denials).toJSON());
     expect(serialized).not.toContain(".env");
@@ -204,9 +214,9 @@ describe("m5 review checks (INFER-249)", () => {
     const { dir, base, config } = repo();
     const head = commit(dir, { "src/a.ts": "export const a = 2;\n" });
     const real = (await import("../client/m5-review.mjs")).runGit;
-    const failingDiff = async (cwd: string, args: string[]) => {
+    const failingDiff = async (cwd: string, args: string[], opts?: { okExitCodes?: number[] }) => {
       if (args[0] === "diff") throw new Error("fatal: path/.env secret-ish stderr");
-      return real(cwd, args);
+      return real(cwd, args, opts);
     };
     const denials = await denialsOf(prepareReview({ cwd: dir, base, head, config, git: failingDiff }));
     expect(denials).toEqual([{ code: "review_git_failed" }]);
@@ -257,12 +267,14 @@ describe("m5 review checks (INFER-249)", () => {
     expect(denials).toEqual([{ code: "review_git_failed" }]);
     // The empty allowlist alone (no GIT_NO_LAZY_FETCH, as on Git before 2.45) still blocks the
     // fetch although the repository sets protocol.file.allow=always.
-    const plainEnv = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+    const { GIT_NO_LAZY_FETCH: _omit, GIT_ALLOW_PROTOCOL: _omit2, ...inherited } = process.env;
+    const plainEnv = { ...inherited, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
     expect(() => execFileSync("git", [...REVIEW_GIT_CONFIG.flatMap((e: string) => ["-c", e]), "diff", upstream.base, head],
       { cwd: clone, stdio: "pipe", env: { ...plainEnv, GIT_ALLOW_PROTOCOL: REVIEW_GIT_ENV.GIT_ALLOW_PROTOCOL } })).toThrow();
-    // Without the helper's environment the same diff does fetch, so the test exercises a real fetch path.
+    // Positive control, still offline: allowing only `file` lets the same diff fetch from the local
+    // fixture (the GitHub `origin` promisor is refused), so the test exercises a real fetch path.
     expect(() => execFileSync("git", ["diff", upstream.base, head], { cwd: clone, stdio: "pipe",
-      env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } })).not.toThrow();
+      env: { ...plainEnv, GIT_ALLOW_PROTOCOL: "file" } })).not.toThrow();
   });
 
   it("shows a changed submodule as commit ids, never its contents", async () => {
@@ -289,6 +301,35 @@ describe("m5 review checks (INFER-249)", () => {
     expect(prepared.diff).toContain("Subproject commit");
     expect(prepared.diff).not.toContain("inner-content");
     expect(base).not.toBe(mid);
+  });
+
+  it("finds a private key whose PEM header lies outside the diff context", async () => {
+    const body = Array.from({ length: 40 }, (_, i) => `QUJD${String(i).padStart(4, "0")}`).join("\n");
+    const { dir, base, config } = repo();
+    git(dir, "update-ref", "-d", "refs/remotes/origin/main");
+    const mid = commit(dir, { "src/notes.txt": `${PRIVATE_KEY_LINE}\n${body}\n` });
+    git(dir, "update-ref", "refs/remotes/origin/main", mid);
+    const head = commit(dir, { "src/notes.txt": `${PRIVATE_KEY_LINE}\n${body.replace("QUJD0035", "QUJDxxxx")}\n` });
+    const prepared = await denialsOf(prepareReview({ cwd: dir, base: mid, head, config }));
+    expect(prepared).toEqual([{ code: "review_secret_content", ref: "file#1" }]);
+    expect(base).not.toBe(mid);
+  });
+
+  it("ignores a checkout diff.orderFile and fails closed on an unsupported git", async () => {
+    const { dir, base, config } = repo();
+    const head = commit(dir, { "src/a.ts": "export const a = 2;\n" });
+    git(dir, "config", "diff.orderFile", join(dir, "missing-order-file"));
+    expect((await prepareReview({ cwd: dir, base, head, config })).fileCount).toBe(1);
+    expect(gitVersionSupported(parseGitVersion("git version 2.23.4"))).toBe(false);
+    expect(gitVersionSupported(parseGitVersion("git version 2.24.0"))).toBe(true);
+    expect(gitVersionSupported(parseGitVersion("git version 3.0.0 (Apple Git-1)"))).toBe(true);
+    expect(gitVersionSupported(parseGitVersion("nonsense"))).toBe(false);
+    const oldGit = async (cwd: string, args: string[]) => {
+      if (args[0] === "version") return "git version 2.20.1\n";
+      throw new Error("must not read the checkout");
+    };
+    expect(await denialsOf(prepareReview({ cwd: dir, base, head, config, git: oldGit })))
+      .toEqual([{ code: "review_git_failed" }]);
   });
 
   it("checks both sides of a rename", async () => {

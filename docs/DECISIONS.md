@@ -159,9 +159,13 @@ same GitHub repository and not rewritten by `insteadOf`, and the base must be co
 not prove they were fetched from the listed repository. Git is run by absolute path from fixed
 system directories, never via the inherited `PATH`, and hardened: system/global config ignored, an
 empty `GIT_ALLOW_PROTOCOL` (no transport on any Git version, overriding repository
-`protocol.<name>.allow`), no lazy fetch, credential helper, prompt, pager, fsmonitor, external diff
-or textconv, and diffs always from the root with submodules as commit ids. The helper applies the INFER-524 secret denylist to every path
-on both sides of a rename and a token/private-key scan to every hunk, caps size, and sends one `ask`
+`protocol.<name>.allow`), no lazy fetch, credential helper, prompt, pager, fsmonitor, diff order
+file, external diff or textconv, `HOME`/`XDG_CONFIG_HOME` pointed at a nonexistent path so older Git
+cannot read global config either, a 30 s deadline per call, Git 2.24 or newer, and diffs always from
+the root with submodules as commit ids. The helper applies the INFER-524 secret denylist to every path
+on both sides of a rename, a token/private-key scan (gateway keys, OAuth tokens and invite codes
+included) to every hunk, and a private-key marker search over every changed file's whole base and
+head blob, caps size, and sends one `ask`
 with `content_capture:"none"` and a JSON-schema verdict that it re-validates in full (lengths in
 code points); a token-limited answer is reported as `truncated`, never as a review. Every failing
 check is returned as a closed code with an index (`file#N`, `hunk#N`), never the path, content or
@@ -183,14 +187,15 @@ GitHub:** it needs repository credentials and widens gateway authority. **Why no
 nothing would enforce the secret exclusions or size limits. **Why not an owner allowlist
 (`reviewOwners`, the first draft):** a remote URL is local text anyone can set, so an owner match
 alone let any clone, fork or unrelated checkout borrow the opt-in; listing exact checkouts and
-requiring a fetched base ties the review to repositories the owner actually works in. **Why not in
+requiring the base to be contained in a local origin-tracking ref ties the review to repositories the owner actually works in. **Why not in
 the m5 profile:** the profile schema is deliberately limited to two non-secret URLs; a separate
 file, like `build.json`, keeps review an explicit opt-in. **Why not bind the base to a fetched snapshot recorded
 outside the checkout:** it needs an owner-maintained record of approved tips per repository, a new
 moving part for little gain, since the checkout is one the owner listed by path and its refs are
 the owner's own; the contract states the weaker guarantee instead. **Why not require Git 2.45+ for
-`GIT_NO_LAZY_FETCH`:** the empty protocol allowlist already blocks every transport on all supported
-Git versions, and a version gate would refuse working installs. **Why the denylist is duplicated in
+`GIT_NO_LAZY_FETCH`:** the empty protocol allowlist already blocks every transport, and the HOME and
+empty-fsmonitor settings isolate older versions, so a 2.45 gate would refuse working installs (Apple
+Git on macOS lags behind) for no added guarantee. **Why the denylist is duplicated in
 the client:** the npm client is dependency-free and cannot import gateway TypeScript.
 
 **Consequence:** no gateway change and no new key scope. The first validation is reproducing the
