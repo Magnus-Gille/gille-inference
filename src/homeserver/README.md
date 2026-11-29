@@ -651,10 +651,13 @@ the key's effective roots are its granted roots that realpath-resolve to a direc
 resolved `HOMESERVER_BLIND_CONTEXT_ROOTS` entry — a grant can only narrow the server allowlist,
 never widen it, and a granted root inside a denylisted subtree of any containing server root
 (for example `<mirror>/.git`) is ignored. **Stable-tree requirement:** an ask key reads only where
-every directory from the parent of the containing server root down to the file's directory is a
-real directory (no symlink) owned by root or the gateway's own account and not group- or
-world-writable. No other local account can then rename, replace or recreate a directory on the
-path, which closes directory-swap and inode-recycling races without `openat2`. Keep mirrors owned
+every directory from `/` down to the file's directory is a real directory (no symlink) owned by
+root or the gateway's own account; the file's directory must not be group- or world-writable, and
+an ancestor may be only if it is sticky (like `/tmp`). No other local account can then rename,
+replace or recreate a directory on the path, which closes directory-swap and inode-recycling races
+without `openat2`. **Trust model:** root and the gateway account are trusted writers (both can
+already read everything the gateway reads); a mirror rebuilt by the gateway account at the same
+path may keep its grant. Group-writable shared trees fail closed by design. Keep mirrors owned
 by the gateway account (for example under `/var/lib/gille-inference/blind-context/`). An ask key
 also needs Linux descriptor attestation (`/proc/self/fd`); elsewhere discovery reports
 `no_resolved_roots` and reads fail closed. `keys files` prints whether the stored grant is

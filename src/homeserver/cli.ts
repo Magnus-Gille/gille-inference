@@ -600,6 +600,9 @@ export function cmdKeys(args: ParsedArgs): void {
     }
     const roots = clear ? [] : (rootsFlag as string).split(":").filter((root) => root.length > 0);
     if (!clear && roots.length === 0) throw new Error(usage);
+    // Load (and validate) configuration BEFORE writing, so a config error can never leave a stored,
+    // already-effective grant behind a failed command.
+    const blindContextRoots = clear ? [] : loadConfig().blindContextRoots;
     const granted = setKeyFileRoots(alias, roots);
     const applied = granted.map((root) => root.path);
     if (applied.length === 0) {
@@ -608,10 +611,11 @@ export function cmdKeys(args: ParsedArgs): void {
     }
     // Report what the gateway will actually enforce: roots outside HOMESERVER_BLIND_CONTEXT_ROOTS,
     // inside a denylisted subtree, or in a tree other accounts can write to are ignored.
-    const effective = describeKeyScopedBlindContextAvailability(loadConfig().blindContextRoots, granted);
+    const effective = describeKeyScopedBlindContextAvailability(blindContextRoots, granted);
     console.log(`✓ stored the file-root grant for '${alias}':\n  ${applied.join("\n  ")}` + sharedNote);
     console.log(effective.enabled
-      ? `  effective now: ${effective.resolvedRootCount} of ${applied.length} root(s)`
+      ? `  effective now for this CLI's account: ${effective.resolvedRootCount} of ${applied.length} root(s) ` +
+        "(run it as the gateway account, as for every keys command, for the service's view)"
       : `  ⚠ not effective now (${effective.reason}): every granted root must be inside HOMESERVER_BLIND_CONTEXT_ROOTS, ` +
         "outside denylisted directories, and in a tree owned by root or the gateway account and not group/world-writable.");
     return;

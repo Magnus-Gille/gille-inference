@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import { clampMaxTokensForModel, type HomeserverConfig } from "./config.js";
 import { getRunningSnapshot, listModels } from "./model-admin.js";
 import { admitHostMemory, type HostMemoryAdmissionDeps } from "./host-memory-admission.js";
-import { AdmissionController, AdmissionRejected, type Lane } from "./admission.js";
+import { AdmissionCancelled, AdmissionController, AdmissionRejected, type Lane } from "./admission.js";
 import { checkQuota, recordUsage, type QuotaReservation } from "./quota.js";
 import { quotaScopeForPrincipal, describeQuotaFailure, type QuotaFailureDetail } from "./quota-error.js";
 import { reserveCredits, reconcileCredits, recordUsage as recordCreditUsage } from "./keystore.js";
@@ -794,8 +794,10 @@ export interface RunChatArgs {
   trafficPurpose?: ExecutionTrafficPurpose;
   /** #487: "suppressed" records metadata only in the owner log and capability ledger. */
   contentCapture?: ContentCapture;
-  /** ask_batch: aborted when the client has gone; checked after admission, before dispatch. */
+  /** ask_batch: aborted when the client has gone; passed to admission and re-checked before dispatch. */
   abortSignal?: AbortSignal;
+  /** ask_batch: re-checked after admission, before dispatch; false rolls the item back unbilled. */
+  stillAuthorized?: () => boolean;
 }
 
 export type RunChatResult =
@@ -823,7 +825,8 @@ export type RunChatResult =
         | "memory_admission_unavailable"
         | "model_not_allowed"
         | "upstream_error"
-        | "client_closed";
+        | "client_closed"
+        | "invalid_api_key";
       message: string;
       /** Present when the gateway knows how long the caller should wait before retrying. */
       retryAfterSeconds?: number;
@@ -857,6 +860,7 @@ const ASK_FAILURE_RETRYABLE: Partial<Record<Extract<RunChatResult, { ok: false }
   credits_exhausted: false,
   model_not_allowed: false,
   client_closed: true,
+  invalid_api_key: false,
 };
 
 export function askFailureMeta(failure: Extract<RunChatResult, { ok: false }>): Record<string, unknown> {
@@ -1124,8 +1128,23 @@ export async function runChatCompletion(
       keyMaxParallel: principal.maxParallel,
       keyInflight: inflight.current(principal.alias),
       keyId: principal.alias,
-    });
+    }, args.abortSignal);
   } catch (err) {
+    if (err instanceof AdmissionCancelled) {
+      // INFER-525: the batch's client left while this item queued — drop the queue entry and
+      // roll back every reservation, exactly like a busy refusal; nothing ran or is billed.
+      releaseReserve();
+      recordUsage(principal.alias, 0, Date.now(), reservation);
+      logInferenceFailure(499, "client_closed", "client_closed", "n/a");
+      return {
+        ok: false,
+        requestId: inferenceRequestId,
+        code: "client_closed",
+        message: "Not run: the client disconnected while this task waited for admission.",
+        traceOutcome: "client_closed",
+        traceErrorClass: "client_closed",
+      };
+    }
     releaseReserve();
     // M1: roll back the daily reservation the quota check already debited — this request never
     // ran, so it must not consume the caller's daily budget.
@@ -1187,6 +1206,26 @@ export async function runChatCompletion(
 
   // INFER-525 review: a batch item that waited in the admission queue must not reach the backend
   // (or bill) once its client has disconnected. Roll back exactly like a busy refusal.
+  let authorizedNow = true;
+  try {
+    authorizedNow = args.stillAuthorized === undefined || args.stillAuthorized();
+  } catch {
+    authorizedNow = false;
+  }
+  if (!authorizedNow) {
+    release();
+    releaseReserve();
+    recordUsage(principal.alias, 0, Date.now(), reservation);
+    logInferenceFailure(401, "auth_failed", "invalid_api_key", "admitted");
+    return {
+      ok: false,
+      requestId: inferenceRequestId,
+      code: "invalid_api_key",
+      message: "Not run: this key, its scope or its file grant changed while this task waited for admission.",
+      traceOutcome: "auth_failed",
+      traceErrorClass: "invalid_api_key",
+    };
+  }
   if (args.abortSignal?.aborted === true) {
     release();
     releaseReserve();
@@ -1788,7 +1827,12 @@ async function callTool(
       topK,
       minP,
       ...(contentCapture === "suppressed" ? { contentCapture } : {}),
-      ...(ctx.signal === undefined ? {} : { abortSignal: ctx.signal }),
+      ...(ctx.signal === undefined ? {} : {
+        abortSignal: ctx.signal,
+        stillAuthorized: () => safeCredentialCheck(ctx.principal)
+          && (filesAccess?.mode !== "key" || files === undefined || files.length === 0
+            || JSON.stringify(getKeyFileRootsByHash(ctx.principal.keyHash)) === JSON.stringify(filesAccess.roots)),
+      }),
       reasoningEffort:
         outputProfile === COMPLETE_WITHIN_BUDGET_PROFILE && supportsReasoningEffort(model)
           ? "low"
@@ -1928,6 +1972,16 @@ function askBatchCredentialStillValid(principal: McpPrincipal): boolean {
   return true;
 }
 
+/** A lookup error fails only this item closed (logged without content), never the whole batch. */
+function safeCredentialCheck(principal: McpPrincipal): boolean {
+  try {
+    return askBatchCredentialStillValid(principal);
+  } catch (error) {
+    console.warn("ask_batch credential re-check failed", { reason: error instanceof Error ? error.name : "unknown" });
+    return false;
+  }
+}
+
 /**
  * INFER-525: run several independent `ask` tasks in one tool call. Every task is dispatched through
  * callTool("ask") itself, so authorization, model allow-lists, files grants, credits, quotas,
@@ -1961,6 +2015,7 @@ async function runAskBatch(args: Record<string, unknown>, ctx: ToolCallContext):
   const traces: Array<McpTraceOverride | undefined> = new Array(tasks.length);
   const concurrency = Math.max(1, Math.min(ctx.principal.maxParallel > 0 ? ctx.principal.maxParallel : 1, ASK_BATCH_MAX_CONCURRENCY, tasks.length));
   let next = 0;
+  let suppressionAcknowledged = false;
   const worker = async (): Promise<void> => {
     while (next < tasks.length) {
       const index = next++;
@@ -1971,7 +2026,7 @@ async function runAskBatch(args: Record<string, unknown>, ctx: ToolCallContext):
         // The client is gone: never START another billable task for a response nobody reads.
         out = { text: "Not started: the client disconnected before this task began.", isError: true,
           meta: { m5_code: "client_closed", retryable: true }, trace: { traceOutcome: "client_closed" } };
-      } else if (!askBatchCredentialStillValid(ctx.principal)) {
+      } else if (!safeCredentialCheck(ctx.principal)) {
         out = { text: "Not started: this key or its grant was revoked or expired during the batch.", isError: true,
           meta: { m5_code: "invalid_api_key", retryable: false },
           trace: { traceOutcome: "auth_failed", traceErrorClass: "invalid_api_key" } };
@@ -1988,6 +2043,7 @@ async function runAskBatch(args: Record<string, unknown>, ctx: ToolCallContext):
             meta: { m5_code: "upstream_error", retryable: false }, trace: genericToolErrorTrace() };
         }
       }
+      if (out.meta?.["content_capture"] === CONTENT_CAPTURE_SUPPRESSED) suppressionAcknowledged = true;
       results[index] = askBatchEntry(index, out);
       traces[index] = out.trace ?? (out.isError ? genericToolErrorTrace() : undefined);
     }
@@ -2001,7 +2057,7 @@ async function runAskBatch(args: Record<string, unknown>, ctx: ToolCallContext):
     text: renderAskBatchText(results),
     isError: succeeded === 0,
     structuredContent,
-    ...(batchCapture === CONTENT_CAPTURE_NONE && succeeded > 0 ? { meta: { content_capture: CONTENT_CAPTURE_SUPPRESSED } } : {}),
+    ...(batchCapture === CONTENT_CAPTURE_NONE && suppressionAcknowledged ? { meta: { content_capture: CONTENT_CAPTURE_SUPPRESSED } } : {}),
     ...(succeeded === 0 ? { trace: traces.find((trace) => trace !== undefined) ?? genericToolErrorTrace() } : {}),
   };
 }

@@ -330,3 +330,23 @@ describe("INFER-524 review round 2", () => {
     expect(JSON.stringify(body)).not.toMatch(/CANARY/);
   });
 });
+
+describe("INFER-524 review round 3", () => {
+  it("refuses when ANY ancestor is writable by others and not sticky", async () => {
+    const { chmodSync } = await import("node:fs");
+    const { expandBlindContext, identifyKeyFileRoot } = await import("../src/homeserver/blind-context.js");
+    const base = mkdtempSync(join(tmpdir(), "hs-ancestor-"));
+    const shared = join(base, "shared");
+    const g = join(shared, "global");
+    const repo = join(g, "repo");
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(join(repo, "a.txt"), "ANCESTOR");
+    const cfg = () => ({ roots: [g], maxFileBytes: 1 << 20, maxTotalBytes: 1 << 20, keyRoots: [identifyKeyFileRoot(repo)!] });
+    expect(expandBlindContext([join(repo, "a.txt")], cfg()).ok).toBe(true);
+    chmodSync(shared, 0o777); // two levels above the key root, above the global root
+    expect(expandBlindContext([join(repo, "a.txt")], cfg()).ok).toBe(false);
+    chmodSync(shared, 0o1777); // sticky: others cannot rename trusted-owned children
+    expect(expandBlindContext([join(repo, "a.txt")], cfg()).ok).toBe(true);
+    chmodSync(shared, 0o755);
+  });
+});

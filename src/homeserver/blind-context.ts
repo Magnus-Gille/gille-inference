@@ -505,37 +505,42 @@ function inspectBlindContextAvailabilityWithRootStates(
  * resolved global root. The result never contains a directory the operator did not already allow.
  */
 /**
- * INFER-524 review round 2 (H1/M1): key mode only reads from a STABLE tree. Every directory from
- * the parent of the containing global root down to `dir` must be a real directory (no symlink)
- * owned by root or the gateway's own account and not group/world-writable. Then no other local
- * account can rename, replace or recreate a directory on the path between the identity check and
- * the open, which closes the directory-swap and inode-recycling races without openat2.
+ * INFER-524 stable-tree requirement (Codex rounds 2–3, H1/M1). Key mode reads only when EVERY
+ * directory from `/` down to `dir` is a real directory (lstat, no symlink) owned by root or the
+ * gateway's own account, and every directory above `dir` is either not group/world-writable or
+ * sticky (a sticky parent cannot have a trusted-owned child renamed away by another account).
+ * `dir` itself must not be group/world-writable. Then only root and the gateway account can swap,
+ * replace or recreate any directory on the path — and both can already read everything the
+ * gateway reads, so they are trusted writers by construction. This closes directory-swap and
+ * inode-recycling races by other local accounts without a beneath-root open (Node has no openat2).
+ * Mount changes need root. Shared group-writable repos fail closed by design.
  */
-function isStableDirectory(path: string, uid: number | null): boolean {
-  try {
-    const st = lstatSync(path);
-    if (!st.isDirectory()) return false;
-    if (uid !== null && st.uid !== 0 && st.uid !== uid) return false;
-    return (st.mode & 0o022) === 0;
-  } catch {
-    return false;
-  }
+function trustedOwner(st: { uid: number }, uid: number | null): boolean {
+  return uid === null || st.uid === 0 || st.uid === uid;
 }
 
-function stableTree(dir: string, globalRoots: readonly string[]): boolean {
+function stableTree(dir: string, _globalRoots: readonly string[]): boolean {
   const uid = typeof process.getuid === "function" ? process.getuid() : null;
-  const global = globalRoots.filter((root) => isUnderRoot(dir, root)).sort((a, b) => a.length - b.length)[0];
-  if (global === undefined) return false;
-  const stop = dirname(global);
-  if (!isStableDirectory(stop, uid)) return false;
-  let current = dir;
-  while (true) {
-    if (!isStableDirectory(current, uid)) return false;
-    if (current === global) return true;
-    const parent = dirname(current);
-    if (parent === current) return false;
-    current = parent;
+  if (!isAbsolute(dir)) return false;
+  const chain: string[] = [];
+  for (let current = dir; ; current = dirname(current)) {
+    chain.push(current);
+    if (dirname(current) === current) break;
   }
+  for (const [i, path] of chain.entries()) {
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(path);
+    } catch {
+      return false;
+    }
+    if (!st.isDirectory() || !trustedOwner(st, uid)) return false;
+    const othersMayWrite = (st.mode & 0o022) !== 0;
+    if (!othersMayWrite) continue;
+    // Only an ANCESTOR may be shared-writable, and only when sticky (like /tmp).
+    if (i === 0 || (st.mode & 0o1000) === 0) return false;
+  }
+  return true;
 }
 
 /** Key mode needs the kernel to attest an open descriptor's path (Linux /proc). */
