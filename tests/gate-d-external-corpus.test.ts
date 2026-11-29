@@ -73,7 +73,6 @@ function git(cwd: string, ...args: string[]): string {
 function fixtureRepo(): string {
   const repo = tmp("gd-ext-fixture-");
   cpSync(join(REAL_ROOT, "gate-d"), join(repo, "gate-d"), { recursive: true });
-  cpSync(join(REAL_ROOT, "vendor"), join(repo, "vendor"), { recursive: true });
   mkdirSync(join(repo, "scripts"));
   for (const f of ["pi-benchmark-telemetry.ts", "pi-verification-telemetry.ts"]) {
     cpSync(join(REAL_ROOT, "scripts", f), join(repo, "scripts", f));
@@ -472,7 +471,7 @@ fs.writeFileSync(manifestPath, JSON.stringify(m, null, 2) + "\\n");`);
 
   it("records an io gate that cannot run as a runner failure, not a model failure", () => {
     const repo = fixtureRepo();
-    writeFileSync(join(repo, "vendor", "code-battle-gate-d-r3", "io-gate.mjs"), "throw new Error('broken gate');\n");
+    writeFileSync(join(repo, "gate-d", "io-gate.mjs"), "throw new Error('broken gate');\n");
     const root = corpus();
     const { bin } = fakeBin(root);
     const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
@@ -570,7 +569,7 @@ sys.exit(1)
 
   it("records a grader failure over an arm error", () => {
     const repo = fixtureRepo();
-    writeFileSync(join(repo, "vendor", "code-battle-gate-d-r3", "io-gate.mjs"), "throw new Error('broken gate');\n");
+    writeFileSync(join(repo, "gate-d", "io-gate.mjs"), "throw new Error('broken gate');\n");
     const root = corpus();
     const { bin } = fakeBin(root, "process.exit(1);");
     const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
@@ -697,7 +696,7 @@ sys.exit(1)
   });
 
   it("removes network globals in the grading preload", () => {
-    const r = spawnSync(process.execPath, ["--import=" + join(REAL_ROOT, "vendor", "code-battle-gate-d-r3", "no-net.mjs"), "-e",
+    const r = spawnSync(process.execPath, ["--import=" + join(REAL_ROOT, "gate-d", "no-net.mjs"), "-e",
       "console.log([typeof fetch, typeof WebSocket, typeof EventSource].join(','))"], { encoding: "utf8" });
     expect(r.status, r.stderr).toBe(0);
     expect(r.stdout.trim()).toBe("undefined,undefined,undefined");
@@ -847,27 +846,13 @@ sys.exit(1)
   });
 });
 
-describe("vendored at-stop.sh provenance (INFER-521)", () => {
-  it("is the corpus original plus only lines marked INFER-521-local", () => {
-    const text = readFileSync(join(REAL_ROOT, "gate-d", "at-stop.sh"), "utf8");
-    const lines = text.split("\n");
-    const recorded = /sha256 of the source\n# file ([0-9a-f]{64})/.exec(text)?.[1];
-    expect(recorded).toMatch(/^[0-9a-f]{64}$/);
-    const bodyStart = lines.findIndex((l) => l.startsWith("# Grader-derived"));
-    expect(bodyStart).toBeGreaterThan(0);
-    const original = [lines[0], ...lines.slice(bodyStart).filter((l) => !l.endsWith("# INFER-521-local"))].join("\n");
-    expect(createHash("sha256").update(original).digest("hex")).toBe(recorded);
+it("requires the I/O gate's own TypeScript installation", () => {
+  const wrongToolchain = tmp("gd-ext-unused-toolchain-");
+  const r = spawnSync(process.execPath, [join(REAL_ROOT, "gate-d", "io-gate.mjs"), wrongToolchain, ".", "."], {
+    encoding: "utf8",
   });
-});
-
-describe("vendored io-gate.mjs provenance (INFER-521)", () => {
-  it("is byte-identical to the corpus original recorded in CORPUS.md", () => {
-    const doc = readFileSync(join(REAL_ROOT, "gate-d", "CORPUS.md"), "utf8");
-    const recorded = /`gate-d-r3\/io-gate\.mjs`, sha256 `([0-9a-f]{64})`/.exec(doc)?.[1];
-    expect(recorded).toBeDefined();
-    const actual = createHash("sha256").update(readFileSync(join(REAL_ROOT, "vendor", "code-battle-gate-d-r3", "io-gate.mjs"))).digest("hex");
-    expect(actual).toBe(recorded);
-  });
+  expect(r.status, r.stderr).toBe(2);
+  expect(r.stderr).toContain("toolchain must match the verifier installation");
 });
 
 describe("scripts/gate-d-code-loop.py external task root (INFER-521)", { timeout: 60_000 }, () => {
@@ -1018,7 +1003,7 @@ describe("gate-d/sweep.sh external task root (INFER-521)", { timeout: 240_000 },
       GATE_D_TASKS_ROOT: root, ARMS: "pi", SEEDS: "1",
       GATE_D_OUT: join(work, "rows.jsonl"), GATE_D_LOG: join(work, "sweep.log"),
     };
-    const gate = join(repo, "vendor", "code-battle-gate-d-r3", "io-gate.mjs");
+    const gate = join(repo, "gate-d", "io-gate.mjs");
     const original = readFileSync(gate);
     writeFileSync(gate, "throw new Error('broken gate');\n");
     let r = runGateD(repo, bin, env, [], "sweep.sh");

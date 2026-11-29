@@ -192,14 +192,14 @@ def sh(argv, cwd=None):
     return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=300, env=CHILD_ENV)
 
 AT_STOP = os.path.join(REPO, "gate-d", "at-stop.sh")
-IO_GATE = os.path.join(REPO, "vendor", "code-battle-gate-d-r3", "io-gate.mjs")
+IO_GATE = os.path.join(REPO, "gate-d", "io-gate.mjs")
 # check.sh for external corpora, as gate-d/run.sh runs it (INFER-521): no code generation from
 # strings and no tsx cache in any node process it starts.
 # No network either: fetch and WebSocket are globals the R3-io gate cannot ban (Codex review).
 # A preload removes fetch/WebSocket/EventSource (Node 24 rejects --no-experimental-fetch); see
-# vendor/code-battle-gate-d-r3/no-net.mjs (code-battle main aae56ca). hardening_works() probes it before any task runs.
+# gate-d/no-net.mjs. hardening_works() probes it before any task runs.
 GRADING_NODE_OPTIONS = ("--disallow-code-generation-from-strings --import="
-                        + os.path.join(REPO, "vendor", "code-battle-gate-d-r3", "no-net.mjs"))
+                        + os.path.join(REPO, "gate-d", "no-net.mjs"))
 # A malformed or zero cap would crash the run or disable the bound: refuse it up front (Codex review).
 _cap = os.environ.get("GATE_D_GRADE_CAP_S", "600")
 if not re.fullmatch(r"[0-9]+", _cap) or int(_cap) <= 0:

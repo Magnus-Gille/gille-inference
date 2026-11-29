@@ -14,16 +14,22 @@
 //
 // Usage: node io-gate.mjs <TOOLCHAIN_NODE_MODULES> <SEED_REPO> <WORKDIR>
 // Exit 0 = clean, 1 = violations (printed), 2 = bad arguments.
-import { readFileSync, readdirSync, lstatSync, existsSync } from "node:fs";
-import { createRequire } from "node:module";
+import { readFileSync, readdirSync, lstatSync, existsSync, realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
+import ts from "typescript";
 
 const [toolchain, seed, work] = process.argv.slice(2);
 if (!toolchain || !seed || !work) {
   console.error("usage: io-gate.mjs <toolchain-node_modules> <seed-repo> <workdir>");
   process.exit(2);
 }
-const ts = createRequire(path.join(toolchain, "noop.js"))("typescript");
+// Resolve TypeScript from the same trusted installation as check.sh's static helpers.
+const localToolchain = fileURLToPath(new URL("../node_modules", import.meta.url));
+if (realpathSync(toolchain) !== realpathSync(localToolchain)) {
+  console.error("io-gate.mjs: toolchain must match the verifier installation");
+  process.exit(2);
+}
 
 const TEST_BUILTINS = new Set(["node:test", "node:assert", "node:assert/strict"]);
 const BANNED_IDENTIFIERS = new Set(["process", "globalThis", "global", "require", "module", "eval", "Function",
