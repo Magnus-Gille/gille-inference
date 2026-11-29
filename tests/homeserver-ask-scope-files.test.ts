@@ -50,6 +50,10 @@ beforeAll(async () => {
   symlinkSync(join(outside, "passwd"), join(repoA, "src", "escape.txt"));
   writeFileSync(join(repoA, "src", "token.txt"), "auth = ghp_abcdefghijklmnopqrstuvwxyz0123456789AB\n");
   writeFileSync(join(repoA, ".env-production"), "SECRET-CANARY");
+  writeFileSync(join(repoA, "src", "oauth-urlencoded.log"), "body=%7B%22access_token%22%3A%22hs_oat_abcdefghijklmnopqrstuvwxyz0123456789ABCD%22%7D\n");
+  writeFileSync(join(repoA, "src", "settings.txt"), "db_password=SECRET-CANARY\n");
+  symlinkSync(join(repoA, "src", "settings.txt"), join(repoA, "src", "runtime.env"));
+  writeFileSync(join(repoA, "src", "credentialsBackup.json"), '{"password":"SECRET-CANARY"}');
   writeFileSync(join(repoA, "src", "oauth-debug.md"), '{"access_token":"hs_oat_abcdefghijklmnopqrstuvwxyz0123456789ABCD","refresh_token":"hs_ort_abcdefghijklmnopqrstuvwxyz0123456789ABCD"}\n');
   linkSync(join(repoA, ".env"), join(repoA, "src", "innocent.txt"));
   mkdirSync(join(globalRoot, "mirror", ".git"), { recursive: true });
@@ -113,6 +117,7 @@ beforeAll(async () => {
   keys["gitgrant"] = mint("ask-gitgrant", "owner", "ask");
   keys["moving"] = mint("ask-moving", "owner", "ask");
   keys["queued"] = mint("ask-queued", "owner", "ask");
+  keys["admin"] = mint("files-admin", "owner", "admin");
   keystore.setKeyFileRoots("ask-granted", [repoA]);
   keystore.setKeyFileRoots("ask-escaping", [outside]);
   keystore.setKeyFileRoots("ask-gitgrant", [join(globalRoot, "mirror", ".git")]);
@@ -200,6 +205,9 @@ describe("INFER-524 enforcement", () => {
     ["private-key content", () => join(repoA, "src", "fixture.txt"), /private key or credential token/],
     ["a bearer token in content", () => join(repoA, "src", "token.txt"), /private key or credential token/],
     ["the gateway's own OAuth tokens in content", () => join(repoA, "src", "oauth-debug.md"), /private key or credential token/],
+    ["URL-encoded OAuth tokens in content", () => join(repoA, "src", "oauth-urlencoded.log"), /private key or credential token/],
+    ["a symlink with a denied name to an innocuous target", () => join(repoA, "src", "runtime.env"), /never attached/],
+    ["a credentials* prefix without punctuation", () => join(repoA, "src", "credentialsBackup.json"), /never attached/],
     [".env-production", () => join(repoA, ".env-production"), /never attached/],
     ["a hard link to a secret", () => join(repoA, "src", "innocent.txt"), /hard link/],
     ["a nonexistent path (same message as outside)", () => join(repoA, "src", "missing.txt"), /not an attachable file/],
@@ -230,21 +238,38 @@ describe("INFER-524 enforcement", () => {
 });
 
 describe("INFER-524 grant lifecycle", () => {
-  it("a standalone ask queued for admission is refused if its key is revoked while waiting (Codex round 7)", async () => {
+  it("a standalone ask queued for admission is refused if its key is revoked while waiting (Codex rounds 7–8)", async () => {
     const holder = rpc(keys["agent"]!, "tools/call", { name: "ask", arguments: { model: "mellum", prompt: "HOLD-UPSTREAM" } });
     for (let i = 0; i < 100 && releaseHeld === null; i++) await new Promise((r) => setTimeout(r, 20));
     expect(releaseHeld).not.toBeNull();
     const hitsWhileHeld = upstreamHits;
     const queued = ask(keys["queued"]!, [join(repoA, "src", "main.ts")]);
-    await new Promise((r) => setTimeout(r, 300));
+    // Synchronize on the ask actually parking in the owner admission queue, not on a sleep.
+    let parked = false;
+    for (let i = 0; i < 200 && !parked; i++) {
+      const res = await fetch(`http://127.0.0.1:${gatewayPort}/admin/maintenance`, {
+        headers: { authorization: `Bearer ${keys["admin"]!}` },
+      });
+      parked = ((await res.json()) as { ownerQueued: number }).ownerQueued >= 1;
+      if (!parked) await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(parked).toBe(true);
     expect(keystore.revokeKey("ask-queued")).toBe(true);
     releaseHeld!();
     releaseHeld = null;
     await holder;
     const body = await queued;
     expect(body.result.isError).toBe(true);
+    expect(JSON.stringify(body.result)).toMatch(/invalid_api_key/);
     expect(upstreamHits).toBe(hitsWhileHeld);
     expect(JSON.stringify(body)).not.toMatch(/CANARY/);
+  });
+
+  it("labels an attached block with the verified target, not the caller's spelling (Codex round 8)", async () => {
+    const body = await ask(keys["granted"]!, [`${repoA}/src/../src/main.ts`]);
+    expect(body.result.isError).toBe(false);
+    expect(lastUpstreamBody).toContain(`===== FILE: ${join(repoA, "src", "main.ts")} =====`);
+    expect(lastUpstreamBody).not.toContain("/src/../src/");
   });
 
   it("rejects relative roots, guests and unknown aliases", () => {

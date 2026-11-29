@@ -1,5 +1,5 @@
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readlinkSync, readSync, realpathSync, statSync } from "node:fs";
-import { dirname, isAbsolute, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 /**
  * Blind-context delegation (issue #128): the MCP `ask` tool accepts an OWNER-ONLY optional
@@ -607,7 +607,8 @@ const SENSITIVE_FILE_PATTERNS: readonly RegExp[] = [
   /^id_(rsa|dsa|ecdsa|ed25519)([._-].*)?$/,
   /^(authorized_keys|known_hosts)$/,
   /^\.(npmrc|pypirc|netrc|pgpass|git-credentials|htpasswd|dockercfg)$/,
-  /^(credentials?|secrets?)([._-].*)?$/,
+  // Codex round 8: a plain prefix, as documented (credentialsBackup.json, secrets2.yaml, …).
+  /^(credentials?|secrets?)/,
   /[._-]credentials?([._-].*)?$/,
   /\.(tfstate|tfvars)([._-].*)?$/,
   /^kubeconfig/,
@@ -620,15 +621,17 @@ const SENSITIVE_FILE_PATTERNS: readonly RegExp[] = [
  * gateway's own `hs_owner_` / `hs_guest_` keys and its OAuth access/refresh/code tokens
  * (`hs_oat_`, `hs_ort_`, `hs_oac_`, `hs_ocn_`). Not exhaustive — roots must still be clean mirrors.
  */
+// Codex round 8: token shapes are anchored by "no letter before" rather than \b, so an encoded
+// prefix such as `%22hs_oat_…` (a digit before the token) is still caught.
 const SENSITIVE_CONTENT_PATTERNS: readonly RegExp[] = [
   /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/,
-  /\bhs_(?:owner|guest|oat|ort|oac|ocn)_[A-Za-z0-9_-]{20,}/,
-  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}/,
-  /\bgithub_pat_[A-Za-z0-9_]{30,}/,
-  /\bsk-(?:proj-|ant-|or-)?[A-Za-z0-9_-]{24,}/,
-  /\bxox[abpr]-[A-Za-z0-9-]{10,}/,
-  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
-  /\bAIza[0-9A-Za-z_-]{35}\b/,
+  /(?<![A-Za-z])hs_(?:owner|guest|oat|ort|oac|ocn)_[A-Za-z0-9_-]{20,}/,
+  /(?<![A-Za-z])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}/,
+  /(?<![A-Za-z])github_pat_[A-Za-z0-9_]{30,}/,
+  /(?<![A-Za-z])sk-(?:proj-|ant-|or-)?[A-Za-z0-9_-]{24,}/,
+  /(?<![A-Za-z])xox[abpr]-[A-Za-z0-9-]{10,}/,
+  /(?<![A-Za-z])(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
+  /(?<![A-Za-z])AIza[0-9A-Za-z_-]{35}\b/,
 ];
 
 /** True when any directory component (and, with `withFile`, the file name) of `rel` is sensitive. */
@@ -641,6 +644,20 @@ function sensitiveComponents(rel: string, withFile: boolean): boolean {
   const fileName = parts[parts.length - 1]!;
   if (SENSITIVE_DIR_NAMES.has(fileName) && fileName.startsWith(".")) return true;
   return SENSITIVE_FILE_PATTERNS.some((pattern) => pattern.test(fileName));
+}
+
+/**
+ * Codex round 8: the denylist also applies to the name the caller REQUESTED, so a symlink with a
+ * denied name (e.g. `runtime.env` → `settings.txt`) cannot launder a secret through its target.
+ * The file name is always checked; directory components are checked relative to every global
+ * root that lexically contains the requested path.
+ */
+function sensitiveRequestedPath(rawPath: string, globalRoots: readonly string[]): boolean {
+  const lexical = resolve(rawPath);
+  if (sensitiveComponents(basename(lexical), true)) return true;
+  return globalRoots
+    .filter((root) => isUnderRoot(lexical, root))
+    .some((root) => sensitiveComponents(relative(root, lexical), true));
 }
 
 /**
@@ -778,7 +795,7 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
       };
     }
     if (keyMode && !stableTree(dirname(resolved), globalRoots)) return keyPathRefusal(rawPath);
-    if (sensitivePathReason(resolved, globalRoots)) {
+    if (sensitivePathReason(resolved, globalRoots) || sensitiveRequestedPath(rawPath, globalRoots)) {
       return {
         ok: false,
         error: {
@@ -910,7 +927,8 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
     }
 
     totalBytes += buf.length;
-    blocks.push(`${FILE_HEADER(rawPath)}\n${text}\n${FILE_FOOTER}`);
+    // Codex round 8: label the block with the verified target, never the caller's spelling.
+    blocks.push(`${FILE_HEADER(resolved)}\n${text}\n${FILE_FOOTER}`);
   }
 
   return {
