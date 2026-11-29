@@ -231,8 +231,14 @@ Admin output may also contain `lastUse.alias`; monitor output deliberately omits
 `hostMemory` object reports total RAM, `MemAvailable`, free CMA, and best-effort DRM GTT used/total
 bytes. GTT counters are device-wide and always marked `unattributed` when present; they cannot say
 which model or process owns the allocation, even with resident models. Missing DRM counters are
-explicit `null` values and `gttAccounting:"unknown"`. If the memory snapshot itself cannot be read,
-the object reports `status:"unknown"` and null values. If the model snapshot is unavailable, the
+explicit `null` values and `gttAccounting:"unknown"`. A separate `gpuAttribution` object (INFER-355)
+brackets GTT memory not attributable to settled resident models between declared peak budgets
+(`unattributedGpuBytesMin`) and declared GTT lower bounds (`unattributedGpuBytes`), with `inUseWhileNothingResident`,
+`exceedsBaseline` (certain) and `mayExceedBaseline` (possible) flags, or `status:"unknown"` with a fixed
+reason when GTT, residency, or a peak budget is missing or a model is in transition. Attribution
+reads GTT only from the GPU at `HOMESERVER_GPU_SERVING_PCI_ADDRESS`, never from the `hostMemory`
+pair; see `docs/observability.md`. If `/proc/meminfo` cannot be read, `hostMemory` reports
+`status:"unknown"` and null values; `gpuAttribution` is independent of it. If the model snapshot is unavailable, the
 safe response remains `503 {status:"unavailable",resourceEvidence:{...}}` with no `models` array. This endpoint is
 read-only and content-blind: it does not expose prompts, responses, token counts, keys, key hashes,
 raw backend commands, backend addresses/IPs, or other unsafe fields. `resourceEvidence` reports the
@@ -934,13 +940,16 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    host. Before a gateway model start, the gateway checks
    `GET /running`: a model that is `ready` or `starting` is forwarded untouched; any other state is
    checked like an absent model. Otherwise it needs a declared budget and a readable `/proc/meminfo`, and the request is
-   allowed only if `usable available memory + eviction credit >= budget + reserve`. Usable available
+   allowed only if `usable available memory + eviction credit - in-flight debit >= budget + reserve`. Usable available
    memory is `MemAvailable` minus `CmaFree` (free CMA pages are counted in `MemAvailable` but ordinary
    allocations cannot use them). Eviction credit is the summed declared *reclaim estimates* of the
    other models that are `ready` (llama-swap would evict them), capped at the host memory currently in
    use (`MemTotal - MemAvailable`). A reclaim estimate is a conservative lower bound on what evicting
    that model releases; a peak start budget is not such a bound, so an unknown residency or a resident
-   model without a declared reclaim estimate gives no credit. The two observations (residency,
+   model without a declared reclaim estimate gives no credit. Concurrent starts (INFER-352): the full
+   budget of every *other* model the snapshot shows `starting` is debited (`inFlightDebitBytes`).
+   Starts admitted concurrently or queued, which `/running` does not show yet, are not covered until
+   the start-lease follow-up lands (ADR-008). The two observations (residency,
    then host memory) share one 750 ms deadline, because the check runs while the request holds an
    admission slot; an expired observation is cancelled and counts as unavailable. A caller that
    disconnects during the observation is not forwarded. The shared log carries only the gateway's canonical
@@ -1236,8 +1245,11 @@ HOMESERVER_MAX_INFLIGHT=2                      # GPU slot budget (concurrent req
 HOMESERVER_OWNER_QUEUE_MAX_MS=5000            # how long an owner may queue for a slot
 HOMESERVER_BUSY_RETRY_AFTER_S=2               # Retry-After on a guest 503 at capacity
 HOMESERVER_HOST_MEMORY_ADMISSION=off          # whole-host memory check before a model start (#350): off (default) | shadow (log only, never rejects) | enforce
-HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB=     # comma-separated modelId=peakGiB[:reclaimGiB] (decimals ok): peak host memory a start may need, and optionally a conservative lower bound on what evicting the model releases (<= peak; absent = no eviction credit); invalid entries, and every entry for a model id listed twice, are dropped and named at startup; uncalibrated
+HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB=     # comma-separated modelId=peakGiB[:reclaimGiB] (decimals ok): peak host memory a start may need, and optionally a conservative lower bound on what evicting the model releases (<= peak; absent = no eviction credit); invalid entries, and every entry for a model id listed twice, are dropped and counted (never named, so pasted secret text cannot reach shared logs) at startup; check the local env file to find them; uncalibrated
 HOMESERVER_HOST_MEMORY_RESERVE_GIB=12         # host memory that must remain free after a start
+HOMESERVER_GPU_UNATTRIBUTED_BASELINE_GIB=4    # INFER-355: GTT not attributed to resident models before /models/residency flags gpuAttribution.exceedsBaseline (diagnostic only; never affects admission)
+HOMESERVER_GPU_MODEL_GTT_MIN_GIB=             # INFER-355: optional modelId=gttMinGiB lower bounds on GTT a settled resident model holds; tighten the gpuAttribution upper bound (diagnostic only; undeclared = 0 credit)
+HOMESERVER_GPU_SERVING_PCI_ADDRESS=           # INFER-355: PCI address of the GPU that serves the models (e.g. 0000:c1:00.0; stable across reboots, unlike cardN). GPU attribution reads GTT only from /sys/bus/pci/devices/<address>/mem_info_gtt_used; unset = gpuAttribution stays unknown (gtt_device_unbound). First identify the DRM device llama-swap's runtime actually uses (e.g. the card/render node in its backend config or the /dev/dri node it holds open), then copy only the final PCI component of readlink -f /sys/class/drm/<that node>/device. On a single-GPU host every DRM node resolves to the same address.
 HOMESERVER_HOST_MEMORY_RETRY_AFTER_SECONDS=30 # Retry-After on 503 insufficient_memory
 HOMESERVER_MAINTENANCE_MODE=off               # boot in bench/maintenance mode (guests refused) — #108
 # HOMESERVER_STARTUP_EXCLUSIVE_UNTIL=<canonical UTC ISO timestamp, at most 30 minutes ahead>

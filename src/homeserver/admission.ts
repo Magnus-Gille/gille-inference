@@ -247,7 +247,11 @@ export class AdmissionController {
       }
     }
     if (signal?.aborted) throw new AdmissionCancelled();
-    const decision = admit(this.state(), req, {
+    // INFER-528: the caller's per-key count is incremented only after its own async work (host
+    // memory admission) completes, so it can lag behind slots this controller already granted.
+    // Decide on the larger of the two, as queued admission already does via drainQueue.
+    const ownKeyInflight = req.keyId !== undefined ? (this.keyInflight.get(req.keyId) ?? 0) : 0;
+    const decision = admit(this.state(), { ...req, keyInflight: Math.max(req.keyInflight, ownKeyInflight) }, {
       ownerQueueMaxMs: this.ownerQueueMaxMs,
       retryAfterAtCapSeconds: this.retryAfterAtCapSeconds,
       maintenanceRetryAfterSeconds: this.maintenanceRetryAfterSeconds,

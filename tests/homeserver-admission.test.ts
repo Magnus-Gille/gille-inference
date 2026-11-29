@@ -263,6 +263,22 @@ describe("AdmissionController", () => {
     ).rejects.toBeInstanceOf(AdmissionRejected);
   });
 
+  it("INFER-528: a stale caller per-key count cannot exceed max_parallel", async () => {
+    const ctrl = new AdmissionController({ maxInflight: 4, ownerQueueMaxMs: 1000, retryAfterAtCapSeconds: 2 });
+    // Both callers snapshot keyInflight=0 because the gateway increments its own counter only
+    // after the async host-memory check; the controller's own count must still hold the cap.
+    const first = await ctrl.acquire(reqFor("owner", { keyId: "k1", keyMaxParallel: 1, keyInflight: 0 }));
+    await expect(
+      ctrl.acquire(reqFor("owner", { keyId: "k1", keyMaxParallel: 1, keyInflight: 0 }))
+    ).rejects.toBeInstanceOf(AdmissionRejected);
+    // Another key is unaffected, and the first key regains capacity on release.
+    const other = await ctrl.acquire(reqFor("owner", { keyId: "k2", keyMaxParallel: 1, keyInflight: 0 }));
+    first();
+    const again = await ctrl.acquire(reqFor("owner", { keyId: "k1", keyMaxParallel: 1, keyInflight: 0 }));
+    again();
+    other();
+  });
+
   it("setActiveModel updates the snapshot (the intentionally-unwired model-swap hook)", () => {
     const ctrl = new AdmissionController({
       maxInflight: 2,

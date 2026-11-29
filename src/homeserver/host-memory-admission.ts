@@ -35,6 +35,15 @@ export interface HostMemoryAdmissionConfig {
   modelReclaimBytes: ReadonlyMap<string, number>;
   reserveBytes: number;
   retryAfterSeconds: number;
+  /** GTT allowance not attributed to resident models before an out-of-band tenant is flagged (INFER-355). */
+  gpuUnattributedBaselineBytes?: number;
+  /** Declared GTT lower bound per settled resident model, diagnostics only (INFER-355). */
+  gpuModelGttMinBytes?: ReadonlyMap<string, number>;
+  /**
+   * PCI address of the GPU that serves the models (`HOMESERVER_GPU_SERVING_PCI_ADDRESS`). GPU
+   * attribution reads only this device; without it attribution stays `gtt_device_unbound`.
+   */
+  gpuServingPciAddress?: string;
 }
 
 export type HostMemoryOutcome = "not_needed" | "allow" | "refuse";
@@ -67,6 +76,12 @@ export interface HostMemoryDecision {
   /** max(0, MemAvailable - CmaFree): the figure the decision actually uses. */
   usableAvailableBytes: number | null;
   evictionCreditBytes: number | null;
+  /**
+   * Budget held by OTHER model starts the snapshot shows `starting` (INFER-352). Their memory is not
+   * yet fully allocated, so it must not count as available. Starts this gateway admitted that the
+   * snapshot does not show yet are not covered here; per-request start leases are a follow-up.
+   */
+  inFlightDebitBytes: number | null;
   projectedAvailableBytes: number | null;
   gttUsedBytes: number | null;
   gttTotalBytes: number | null;
@@ -166,6 +181,7 @@ export function decideHostMemoryAdmission(input: {
     cmaFreeBytes: memory?.cmaFreeBytes ?? null,
     usableAvailableBytes: memory === null ? null : usableAvailable(memory),
     evictionCreditBytes: null,
+    inFlightDebitBytes: null,
     projectedAvailableBytes: null,
     gttUsedBytes: memory?.gttUsedBytes ?? null,
     gttTotalBytes: memory?.gttTotalBytes ?? null,
@@ -193,12 +209,26 @@ export function decideHostMemoryAdmission(input: {
   // Eviction cannot release more than is in use. Free CMA pages are not in use, so the cap is taken
   // on raw MemAvailable; subtracting CMA here would hand that unusable memory back as credit.
   credit = Math.min(credit, Math.max(0, memory.memTotalBytes - memory.memAvailableBytes));
-  const projected = usable + credit;
+  // Concurrent starts (INFER-352): debit the full budget of every other start that has not reached
+  // ready. Part of it may already be allocated (and so already missing from `usable`); counting it
+  // twice is the conservative direction. A start without a declared budget cannot be debited and
+  // is a documented gap: in enforce mode the gateway itself never starts such a model. Starts that
+  // /running does not show yet (admitted concurrently, or queued) need the follow-up start leases.
+  const inFlight = new Map<string, number>();
+  for (const r of running ?? []) {
+    if (r.model !== requestedModel && r.state === "starting") {
+      inFlight.set(r.model, config.modelBudgetBytes.get(r.model) ?? 0);
+    }
+  }
+  let debit = 0;
+  for (const bytes of inFlight.values()) debit += bytes;
+  const projected = usable + credit - debit;
   const required = budget + config.reserveBytes;
   return {
     ...base,
     requiredBytes: required,
     evictionCreditBytes: credit,
+    inFlightDebitBytes: debit,
     projectedAvailableBytes: projected,
     outcome: projected >= required ? "allow" : "refuse",
     reason: projected >= required ? "fits" : "insufficient_memory",
@@ -282,6 +312,28 @@ export async function readHostMemory(
   return { ok: true, memory: { memTotalBytes, memAvailableBytes, cmaFreeBytes, gttUsedBytes, gttTotalBytes } };
 }
 
+/**
+ * PCI address of the serving GPU (INFER-355), e.g. `0000:c1:00.0`. DRM `cardN` names are assigned
+ * at registration and can change across reboots or driver rebinds; the PCI address is stable.
+ */
+export const PCI_ADDRESS = /^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/;
+
+/**
+ * GTT bytes in use on the GPU at one PCI address, for GPU attribution only (never the admission
+ * path). Returns null when the address is invalid or the counter is unreadable.
+ */
+export async function readPciDeviceGttUsed(
+  address: string,
+  readFile: ReadTextFile = (p) => fsReadFile(p, "utf8"),
+): Promise<number | null> {
+  if (!PCI_ADDRESS.test(address)) return null;
+  try {
+    return parseByteInteger(await readFile(`/sys/bus/pci/devices/${address}/mem_info_gtt_used`));
+  } catch {
+    return null;
+  }
+}
+
 // ─── Orchestration ───────────────────────────────────────────────────────────────────
 
 export interface HostMemoryAdmissionDeps {
@@ -292,6 +344,8 @@ export interface HostMemoryAdmissionDeps {
   getRunning: (signal: AbortSignal) => Promise<RunningSnapshotEntry[]>;
   /** Defaults to readHostMemory() against the real host files. */
   readMemory?: () => Promise<HostMemoryReadResult>;
+  /** GTT used on the serving GPU, for GPU attribution only. Defaults to readPciDeviceGttUsed. */
+  readServingGttUsed?: (pciAddress: string) => Promise<number | null>;
   /** Defaults to the cumulative host-wide oom_kill counter in /proc/vmstat. */
   readOomKillCount?: () => Promise<number | null>;
   /** Structured-log sink. Defaults to one JSON line on stdout. */

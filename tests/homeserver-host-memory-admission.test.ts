@@ -6,6 +6,7 @@ import {
   parseHostMemoryMode,
   parseOomKillCount,
   readOomKillCount,
+  readPciDeviceGttUsed,
   readHostMemory,
   type HostMemoryAdmissionConfig,
   type HostMemorySnapshot,
@@ -340,6 +341,32 @@ describe("readHostMemory", () => {
     });
   });
 
+  it("stops at the first readable GTT pair so a later card cannot stall admission", async () => {
+    const reads: string[] = [];
+    const r = await readHostMemory(async (path: string) => {
+      reads.push(path);
+      if (path === "/proc/meminfo") return meminfo;
+      if (path.startsWith("/sys/class/drm/card0/")) return "1\n";
+      return new Promise<string>(() => {}); // a later card would hang
+    });
+    expect(r.ok && r.memory).toMatchObject({ gttUsedBytes: 1, gttTotalBytes: 1 });
+    expect(reads.some((path) => path.includes("card1"))).toBe(false);
+  });
+
+  it("reads the serving GPU's GTT by PCI address and rejects anything else", async () => {
+    const read = async (path: string) => {
+      if (path === "/sys/bus/pci/devices/0000:c1:00.0/mem_info_gtt_used") return "4096\n";
+      throw new Error("absent");
+    };
+    expect(await readPciDeviceGttUsed("0000:c1:00.0", read)).toBe(4096);
+    expect(await readPciDeviceGttUsed("0000:c2:00.0", read)).toBeNull();
+    const spy = vi.fn(read);
+    for (const invalid of ["card0", "../0000:c1:00.0", "0000:c1:00.0/../x", "0000:C1:00.0 "]) {
+      expect(await readPciDeviceGttUsed(invalid, spy)).toBeNull();
+    }
+    expect(spy).not.toHaveBeenCalled();
+  });
+
   it("absent CmaFree line gives null", async () => {
     const r = await readHostMemory(files({ "/proc/meminfo": "MemTotal: 1048576 kB\nMemAvailable: 524288 kB\n" }));
     expect(r.ok && r.memory.cmaFreeBytes).toBe(null);
@@ -549,5 +576,29 @@ describe("admitHostMemory orchestration", () => {
     }, "big");
     expect(enforce).toMatchObject({ code: "memory_admission_unavailable", reason: "host_memory_unknown" });
     expect(Date.now() - started).toBeLessThan(2000);
+  });
+});
+
+describe("concurrent model starts (INFER-352)", () => {
+  it("debits another model's start that has not reached ready", () => {
+    const d = decideHostMemoryAdmission({
+      requestedModel: "b",
+      running: [{ model: "a", state: "starting" }],
+      memory: mem(128, 80),
+      config: cfg({ a: 40, b: 40 }),
+    });
+    // 80 usable - 40 in flight = 40 < 40 + 12 reserve.
+    expect([d.outcome, d.reason, d.inFlightDebitBytes]).toEqual(["refuse", "insufficient_memory", 40 * GIB]);
+  });
+
+  it("debits each starting model once and never the requested model itself", () => {
+    const d = decideHostMemoryAdmission({
+      requestedModel: "b",
+      running: [{ model: "a", state: "starting" }, { model: "a", state: "starting" }, { model: "b", state: "stopped" }],
+      memory: mem(128, 100),
+      config: cfg({ a: 40, b: 40 }),
+    });
+    expect(d.inFlightDebitBytes).toBe(40 * GIB);
+    expect(d.outcome).toBe("allow");
   });
 });

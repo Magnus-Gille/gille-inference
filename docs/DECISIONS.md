@@ -82,3 +82,68 @@ current real usage is too light to justify the maintenance surface by intent alo
 
 **Consequence:** No manufactured traffic and no forced Hugin path for direct inference. Governing
 criteria: [`hugin-role-validation.md`](./hugin-role-validation.md).
+
+## ADR-007: connector diagnostics stop at the client boundary (INFER-242)
+
+**Decision:** The standalone `m5 doctor` and `bin/m5-network-doctor.mjs` deliberately do not
+inspect the interactive host connector session (Claude Code / Codex MCP host state); they keep
+reporting `connector.status=unsupported` / `connector_session: not_inspected`. A transport failure
+before any response carries no `request_id`; only gateway answers (such as the `server_busy`
+refusal of a retry) carry the gateway's own `request_id`, and that id belongs to the retry alone.
+
+**Why:** The host connector session lives inside the L1 host process, which exposes no stable,
+content-free API to a separate CLI; reading its state would mean scraping host-private files or
+logs, which can contain credentials and prompts. A gateway `request_id` names a server-side
+record. A timeout before any HTTP response does not prove the gateway never received the request
+(it may have assigned an id and logged it while the response was lost), so delivery is *unknown*;
+but the client has no id to report, and copying the retry's id onto the first failure would point
+the operator at the wrong record.
+
+**Why not:** (a) *Install the authenticated `list_models` route monitor in production* — useful,
+but it observes the gateway route, not the host connector, and installing it is an
+owner-attended production step outside this ticket. (b) *Client-generated correlation id sent on
+every call* — the prescribed retry is a new tool call issued by the L1, so the client cannot
+know two calls belong together without trusting caller-supplied ids; that is a protocol change
+that deserves its own ticket if a real incident needs it.
+
+**Consequence:** Regression tests cover the "public base unconfigured + tailnet stopped" local
+diagnostic (`tests/m5-network-doctor.test.ts`) and the mixed-health sequence "discovery ok, ask
+connector timeout, retry busy" (`tests/m5-mcp-bridge.test.ts`); each failure names a distinct
+layer and none leaks a locator or credential.
+
+## ADR-008: concurrent model starts are debited; start leases are a separate change (INFER-352)
+
+**Decision:** Host-memory admission debits the full declared budget of every *other* model that
+`/running` shows `starting` (`inFlightDebitBytes`). Starts this gateway admitted that `/running`
+does not show yet, because they were admitted concurrently or are queued in llama-swap, are not
+debited in this change. They get a separate start-lease design:
+- a short decision mutex that linearizes the snapshot, the memory read and lease creation;
+- one lease token per request instead of one entry per model;
+- release only on proven pre-dispatch cancel, an upstream HTTP response, a `ready` observation
+  made under the mutex after the lease, or a per-call deadline.
+
+**Why:** with `HOMESERVER_MAX_INFLIGHT=2`, a `starting` model has consumed only part of its budget,
+so counting it as free is a false allow. The stateless debit fixes that part with no lifecycle
+state. The process-local reservation store first tried for the rest failed three consecutive Codex
+rounds on PR #541:
+- stale snapshots retired newer reservations;
+- same-model holders overwrote each other;
+- HTTP close and fetch timeouts were treated as backend settlement;
+- a fixed TTL was shorter than the configurable call timeout;
+- a cancelled background review was still charged.
+
+Each patch added edge cases. A design review traced the cause to unlinearized decisions plus
+per-model state, so the replacement is redesigned rather than patched.
+
+**Why not:**
+- *(a) Serialize every start behind one lock held for the whole start.* A lease stranded by a
+  client abort after dispatch would block every cold start until the deadline, where a debit blocks
+  only starts that do not fit.
+- *(b) Debit only the not-yet-allocated part.* The allocated part is not observable per model.
+- *(c) Persist reservations in SQLite.* A restart also drops the requests that made them.
+- *(d) Keep the patched store in this PR.* Admission is shadow-only, and enforce needs gate C anyway.
+
+**Consequence:** shadow logs `inFlightDebitBytes`. Concurrent cold starts that `/running` does not
+yet show are still under-counted, so the ≥3-day shadow comparison for gate C starts only after the
+start-lease change lands. A `starting` model without a declared budget debits 0; the lease change
+also refuses in enforce while such a row exists.
