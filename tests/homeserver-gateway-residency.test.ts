@@ -187,6 +187,7 @@ const UNKNOWN_ESTIMATE_ATTRIBUTION = {
   exceedsBaseline: null,
   mayExceedBaseline: null,
   estimateBasis: "declared_peak_and_gtt_min",
+  residencyCheck: "model_ids_and_lifecycle_epochs",
 };
 
 describe("GET /models/residency", () => {
@@ -208,6 +209,7 @@ describe("GET /models/residency", () => {
       exceedsBaseline: true,
       mayExceedBaseline: true,
       estimateBasis: "declared_peak_and_gtt_min",
+      residencyCheck: "model_ids_and_lifecycle_epochs",
     });
   });
 

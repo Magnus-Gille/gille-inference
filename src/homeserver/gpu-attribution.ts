@@ -59,6 +59,13 @@ export interface GpuAttribution {
   /** The upper bound is above the baseline: an out-of-band tenant is possible, not proven. */
   mayExceedBaseline: boolean | null;
   estimateBasis: "declared_peak_and_gtt_min";
+  /**
+   * What "residency did not change around the counter read" rests on: identical ready model ids
+   * and gateway-recorded lifecycle epochs in both snapshots. llama-swap exposes no residency
+   * generation, so an unrecorded unload and reload under the same id is not detected; the bounds
+   * are estimates conditional on stable residency.
+   */
+  residencyCheck: "model_ids_and_lifecycle_epochs";
 }
 
 export interface ResidencyEntry {
@@ -75,6 +82,8 @@ export interface GpuAttributionInput {
   peakBytesByModel: ReadonlyMap<string, number>;
   gttMinBytesByModel: ReadonlyMap<string, number>;
   baselineBytes?: number;
+  /** True when a gateway-recorded load/ready epoch of a resident model changed between snapshots. */
+  lifecycleEpochChanged?: boolean;
 }
 
 function unknown(reason: GpuAttributionReason, baselineBytes: number, residentWithoutEstimate: number | null = null): GpuAttribution {
@@ -91,6 +100,7 @@ function unknown(reason: GpuAttributionReason, baselineBytes: number, residentWi
     exceedsBaseline: null,
     mayExceedBaseline: null,
     estimateBasis: "declared_peak_and_gtt_min",
+    residencyCheck: "model_ids_and_lifecycle_epochs",
   };
 }
 
@@ -120,7 +130,7 @@ export function attributeGpuMemory(input: GpuAttributionInput): GpuAttribution {
   const after = settledReady(input.residentAfter);
   // A starting model has not reached its footprint and a stopping one may already have released
   // it; either makes a subtraction meaningless. So does residency changing around the read.
-  if (before === null || after === null || before.join("\n") !== after.join("\n")) {
+  if (before === null || after === null || before.join("\n") !== after.join("\n") || input.lifecycleEpochChanged === true) {
     return unknown("residency_transition", baselineBytes);
   }
   if (before.length === 0) {
@@ -137,6 +147,7 @@ export function attributeGpuMemory(input: GpuAttributionInput): GpuAttribution {
       exceedsBaseline: used > baselineBytes,
       mayExceedBaseline: used > baselineBytes,
       estimateBasis: "declared_peak_and_gtt_min",
+      residencyCheck: "model_ids_and_lifecycle_epochs",
     };
   }
   let gttMinSum = 0;
@@ -176,6 +187,7 @@ export function attributeGpuMemory(input: GpuAttributionInput): GpuAttribution {
     exceedsBaseline: lower > baselineBytes,
     mayExceedBaseline: upper > baselineBytes,
     estimateBasis: "declared_peak_and_gtt_min",
+    residencyCheck: "model_ids_and_lifecycle_epochs",
   };
 }
 

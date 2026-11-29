@@ -285,8 +285,13 @@ brackets the device-wide GTT counter against what the resident models can hold:
   no declared peak; `residentWithoutEstimate` counts them, never names them), or
   `estimate_inconsistent` (the residents' declared GTT minimum exceeds the GTT in use, or a model
   declares a GTT minimum above its peak; a wrong declaration must not produce a falsely clean
-  upper bound). A second residency snapshot that does not finish within 2 s, body included, gives
-  `residency_unknown`. Until the INFER-352
+  upper bound). The second residency snapshot runs only within a 2.5 s attribution budget for
+  the whole handler and at most 2 s, body included; otherwise the result is `residency_unknown`,
+  so a slow first snapshot never pushes the readiness check past its deadline.
+  `residency_transition` also covers a changed gateway-recorded load/ready epoch. llama-swap
+  exposes no residency generation, so an unrecorded unload and reload under the same model id is
+  not detected (`residencyCheck: "model_ids_and_lifecycle_epochs"`): the bounds are estimates
+  conditional on stable residency between the snapshots. Until the INFER-352
   budgets are declared, any resident model makes attribution unknown.
 
 The allowance is `HOMESERVER_GPU_UNATTRIBUTED_BASELINE_GIB` (default 4 GiB: above the idle

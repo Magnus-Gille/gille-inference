@@ -766,6 +766,13 @@ function responseSettledSignal(res: ServerResponse): AbortSignal {
 const RESIDENCY_REOBSERVATION_TIMEOUT_MS = 2_000;
 
 /** Read and narrow the content-blind model-residency diagnostic for the HTTP surface. */
+/**
+ * The optional attribution probe must not push a successful residency read past a caller's
+ * deadline (the readiness journey allows 5 s for the whole request). It runs only while the
+ * handler is inside this budget, and never longer than RESIDENCY_REOBSERVATION_TIMEOUT_MS.
+ */
+const RESIDENCY_ATTRIBUTION_BUDGET_MS = 2_500;
+
 async function readModelResidency(
   includeAlias: boolean,
   readMemory: () => Promise<HostMemoryReadResult>,
@@ -774,6 +781,7 @@ async function readModelResidency(
   readAdmission: () => AdmissionState,
   attribution: { peakBytesByModel: ReadonlyMap<string, number>; gttMinBytesByModel: ReadonlyMap<string, number>; baselineBytes?: number },
 ): Promise<ModelResidencyResponse> {
+  const handlerStartedAtMs = Date.now();
   const resourceEvidence = await readResourceEvidence(admissionMode, readOom);
   let running: Awaited<ReturnType<typeof getRunningSnapshot>>;
   try {
@@ -821,7 +829,11 @@ async function readModelResidency(
   const hostMemory = await readHostMemoryForResidency(readMemory);
   // Re-observe residency after the counter read so a swap during the read is not attributed.
   let runningAfter: Awaited<ReturnType<typeof getRunningSnapshot>> | null = null;
-  if (hostMemory.gttUsedBytes !== null) {
+  const probeBudgetMs = Math.min(
+    RESIDENCY_REOBSERVATION_TIMEOUT_MS,
+    RESIDENCY_ATTRIBUTION_BUDGET_MS - (Date.now() - handlerStartedAtMs),
+  );
+  if (hostMemory.gttUsedBytes !== null && probeBudgetMs > 0) {
     // The deadline covers the whole call including body parsing: fetchWithTimeout stops timing
     // once headers arrive, and a stalled body must not withhold the diagnostic already gathered.
     const probe = new AbortController();
@@ -833,7 +845,7 @@ async function readModelResidency(
           timer = setTimeout(() => {
             probe.abort();
             reject(new Error("residency re-observation timed out"));
-          }, RESIDENCY_REOBSERVATION_TIMEOUT_MS);
+          }, probeBudgetMs);
           timer.unref?.();
         }),
       ]);
@@ -843,7 +855,12 @@ async function readModelResidency(
       if (timer !== undefined) clearTimeout(timer);
     }
   }
+  // A reload under the same id is invisible in /running; a changed gateway-recorded epoch is not.
+  const lifecycleAfter = runningAfter === null ? null : getCurrentModelLifecycleStartAtMsByModel(models);
+  const lifecycleEpochChanged =
+    lifecycleAfter !== null && models.some((model) => lifecycleAfter[model] !== lifecycleStartAtMsByModel[model]);
   const gpuAttribution = attributeGpuMemory({
+    lifecycleEpochChanged,
     gttUsedBytes: hostMemory.gttUsedBytes,
     residentBefore: running,
     residentAfter: runningAfter,
