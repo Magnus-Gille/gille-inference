@@ -147,3 +147,31 @@ per-model state, so the replacement is redesigned rather than patched.
 yet show are still under-counted, so the ≥3-day shadow comparison for gate C starts only after the
 start-lease change lands. A `starting` model without a declared budget debits 0; the lease change
 also refuses in enforce while such a row exists.
+
+## ADR-009: owner diff review goes through a client-side `m5 review` helper (INFER-249)
+
+**Decision:** Read-only review of a diff from an owner repository reaches the M5 only through
+`m5 review --base <rev> --head <rev>`. The helper takes provenance from `git remote get-url origin`
+(GitHub owner checked against `reviewOwners` in a separate opt-in `~/.config/m5/review.json`),
+produces the diff itself with external diff drivers and textconv disabled, applies the INFER-524
+secret denylist to every path on both sides of a rename and a token/private-key scan to every hunk,
+caps size, and sends one `ask` with `content_capture:"none"` and a JSON-schema verdict. Every
+failing check is returned as a closed code with an index (`file#N`, `hunk#N`), never the path or
+content, and exits 3 before any credential lookup or network call. A denial is terminal for that
+content. A standing L1 clause in the owner's global instructions authorises this path.
+
+**Why:** the 2026-09-02 refusal came from the delegating L1's own data policy, not the gateway. The
+L1 needs a deterministic, inspectable route whose safety it can rely on without re-judging each diff.
+
+**Why not a gateway `review_envelope` (sketch v1):** the gateway cannot verify the repository,
+operation or input classes, so the envelope would be a self-attested label that an L1 could omit;
+it would record "allowed" for any prompt carrying it. **Why not a gateway that fetches the diff from
+GitHub:** it needs repository credentials and widens gateway authority. **Why not the clause alone:**
+nothing would enforce the secret exclusions or size limits. **Why not `reviewOwners` in the m5
+profile:** the profile schema is deliberately limited to two non-secret URLs; a separate file,
+like `build.json`, keeps review an explicit opt-in. **Why the denylist is duplicated in the
+client:** the npm client is dependency-free and cannot import gateway TypeScript.
+
+**Consequence:** no gateway change and no new key scope. The first validation is reproducing the
+original refusal with the clause in place; if the L1 vendor policy still refuses, the helper alone
+does not satisfy acceptance criterion 1.

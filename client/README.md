@@ -240,6 +240,26 @@ retryable, otherwise to follow that error's remediation. Structured `unknown wor
 `terminal result unavailable after restart` responses are returned unchanged and are never
 treated as transport failures.
 
+### Owner diff review (`m5 review`, INFER-249)
+
+`m5 --profile <name> review --base <rev> --head <rev> [--model <id>]` sends a read-only review of an
+owner repository's diff to the M5. It is off until `~/.config/m5/review.json` exists:
+
+```json
+{ "version": 1, "reviewOwners": ["Magnus-Gille"], "model": "qwen3-coder-next-80b" }
+```
+
+Optional `maxDiffBytes` (1 KiB to 2 MiB, default 256 KiB). Before any credential or network access
+the helper checks the range, that `origin` is a GitHub repository owned by a listed owner, the
+secret path denylist on every changed path (both sides of a rename), a token and private-key scan
+on every hunk, and size (at most 200 files). A failure prints `{"status":"denied","terminal":true,
+"denials":[{"code":"review_secret_path","ref":"file#2"}, ...]}` and exits 3. The codes are
+`review_feature_disabled`, `review_range_invalid`, `review_remote_unknown`,
+`review_repo_owner_not_allowed`, `review_secret_path`, `review_secret_content` and
+`review_size_exceeded`. A denial is final for that content. A successful run sends one `ask` with
+`content_capture:"none"` and returns `{"status":"reviewed","verdict":{...},"untrusted_output":true}`;
+the verdict is model output and must be treated as data. See ADR-009 in `docs/DECISIONS.md`.
+
 ### Memory refusals and `build_run` errors (1.5.1)
 
 `m5 ask` reports the gateway's host-memory refusals with stable codes in its error object:
