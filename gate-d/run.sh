@@ -595,6 +595,10 @@ PY
     # A grader failure wins over the arm status: the row is ungraded whatever the arm did, and
     # sweep.sh both resets the model after it and leaves the seed open (Codex review, INFER-521).
     exitclass="R3-io-error"
+  elif [ "$EXTERNAL" = 1 ] && [ "$scope_rc" != 0 ] && [ "$scope_rc" != 1 ] && [ "$scope_rc" != 3 ]; then
+    # A scope check that could not run is a runner failure and wins over every model outcome.
+    exitclass="grade-error"
+    echo "  [warn] $id: the scope check could not run (exit $scope_rc); the row is a runner failure, not a model result" >&2
   elif [ -n "$special_file" ]; then
     if [ "$status" = "arm-error" ]; then exitclass="arm-error"; else exitclass="G0-files"; fi
   elif [ -n "$io_failed" ]; then
@@ -603,25 +607,20 @@ PY
     # The scope check is authoritative for external tasks (Codex review): check.sh's own G0-files
     # gate reads a newline-delimited file list and can miss paths this check rejects. A violation
     # (1) is a model outcome; a check that could not run (2) is a runner failure, never scored.
-    if [ "$scope_rc" = 1 ]; then
-      if [ "$status" = "arm-error" ]; then exitclass="arm-error"; else exitclass="G0-files"; fi
-    else
-      exitclass="grade-error"
-      echo "  [warn] $id: the scope check could not run (exit $scope_rc); the row is a runner failure, not a model result" >&2
-    fi
+    if [ "$status" = "arm-error" ]; then exitclass="arm-error"; else exitclass="G0-files"; fi
   else
     local check_rc=0
     run_check "$T" "$W" "$CHECK_LOG" || check_rc=$?
     if [ "$check_rc" = 0 ]; then pass="true"; exitclass="pass"
+    elif [ "$EXTERNAL" = 1 ] && [ "$check_rc" -ge 125 ] && [ "$check_rc" -le 127 ]; then
+      # timeout or bash could not start the grader: a runner failure, ahead of any arm status.
+      exitclass="grade-error"
+      echo "  [warn] $id: the grader could not start (exit $check_rc); the row is a runner failure" >&2
     elif [ "$status" = "arm-error" ]; then exitclass="arm-error"
     elif [ "$EXTERNAL" = 1 ] && { [ "$check_rc" = 124 ] || [ "$check_rc" = 137 ]; }; then
       # The submission kept check.sh (in practice the oracle calling candidate code) busy past
       # GATE_D_GRADE_CAP_S: a failed run, recorded as such rather than as a gate.
       exitclass="grade-timeout"
-    elif [ "$EXTERNAL" = 1 ] && [ "$check_rc" -ge 125 ] && [ "$check_rc" -le 127 ]; then
-      # timeout or bash could not start the grader: a runner failure, never a model result.
-      exitclass="grade-error"
-      echo "  [warn] $id: the grader could not start (exit $check_rc); the row is a runner failure" >&2
     else
       # Extract the gate id from the `FAIL[G3-tsc]: ...` line (check.sh prints `--- tsc ---`
       # headers BEFORE it, so head -1 would grab the wrong line).

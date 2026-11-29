@@ -286,3 +286,11 @@ test("a check overlapping another call's edit is not after that edit (Codex roun
     start("2", "bash", "npm test"), end("2", "bash", true));
   assert.equal(t.verificationClass, "checked-green-after-last-edit");
 });
+
+test("verification follow-ups: substitution payloads and in-flight edits", () => {
+  assert.deepEqual(classifyCommand("npx -c 'npm test $(echo --help)'").kinds, []);
+  // The transcript ends while an edit call is still running: a later green test is not after it.
+  const s = run(turn, start("1", "bash", "sed -i 's/a/b/' src/x.ts"), end("1", "bash", true),
+    start("2", "edit"), start("3", "bash", "npm test"), end("3", "bash", true));
+  assert.equal(s.testsAfterLastEdit, false);
+});

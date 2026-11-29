@@ -475,6 +475,9 @@ for tid in task_ids:
         row["check_exit"] = rc
         if rc is None:
             row["check_timeout"] = True
+        elif external and 125 <= rc <= 127:
+            # timeout or bash could not start the grader: a runner failure, not a completed task.
+            row["scope"] = "grade-error"
         if external:
             # Content-blind: only the failing gate id, never candidate-controlled test output.
             gate = re.search(r"FAIL\[([^\]]+)\]", out)

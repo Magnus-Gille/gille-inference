@@ -393,8 +393,21 @@ GIT_COMPONENT = re.compile(r"""(?:^|[/\\'"`])\.git(?:[/\\'"`]|$)""", re.IGNORECA
 
 
 def git_alias_references(work_dir: Path) -> list[str]:
-    """Candidate code files that name a .git path component in any spelling (R3-io)."""
+    """Candidate code that could reach the unscanned .git directory (R3-io).
+
+    Two checks: no code file may exist anywhere under the root .git (Git itself writes none, so an
+    import into .git, however spelled or escaped, finds nothing to run), and no scanned code file
+    may name a .git path component in any case (Codex reviews, INFER-521).
+    """
     found = []
+    git_dir = work_dir / ".git"
+    if git_dir.is_dir() and not git_dir.is_symlink():
+        def unreadable(error: OSError) -> None:
+            raise ExternalCorpusError(f"cannot scan .git: {error}")
+        for dirpath, _dirs, names in os.walk(git_dir, onerror=unreadable, followlinks=False):
+            for name in names:
+                if CODE_FILE.search(name):
+                    found.append((Path(dirpath) / name).relative_to(work_dir).as_posix())
     for rel, path in sorted(_listing(work_dir).items()):
         if rel in HARNESS_FILES or not CODE_FILE.search(rel) or path.is_symlink():
             continue

@@ -228,7 +228,7 @@ function normalizeSegment(seg: string): string {
       // `npx -c 'npm test'`, `env -S 'npm test'`: the payload is the command that runs (as upstream aae56ca)
       // Only a simple payload is unwrapped: `npx -c 'npm test; true'` exits with the last command's
       // status, so a compound payload is no attributable check (Codex review).
-      .replace(/^(npx\s+(-c|--call)|env\s+(-S|--split-string))(\s+|=)('([^';|&\n]*)'|"([^";|&\n]*)")\s*$/, "$6$7")
+      .replace(/^(npx\s+(-c|--call)|env\s+(-S|--split-string))(\s+|=)('([^';|&\n$`]*)'|"([^";|&\n$`]*)")\s*$/, "$6$7")
       .replace(/^(pnpm|yarn)\s+exec\s+/, "")
       .replace(/^(env|time|command\s+--)\s+/, "")
       .replace(/^g?timeout\s+((-k|-s|--kill-after|--signal)\s+\S+\s+|-\S+\s+)*\S+\s+/, "")
@@ -424,7 +424,11 @@ export function createVerificationTelemetry() {
       // A check counts as after the last edit only if it also overlaps no edit of another call:
       // a concurrent call may have run against the old workspace (Codex review). Within one bash
       // call, segment order still decides.
-      const overlapsEdit = (c: CheckRecord) => editCalls.some((e) => e.call !== c.call && e.start < c.end && c.start < e.end);
+      // A mutating call still in flight when the transcript ends (no end event) may write at any
+      // later point: it overlaps every check that started after it (Codex review).
+      const open = [...pendingEdits.keys(), ...pendingMutations.keys()]
+        .map((call) => ({ call, start: callStart.get(call) ?? Infinity, end: Infinity }));
+      const overlapsEdit = (c: CheckRecord) => [...editCalls, ...open].some((e) => e.call !== c.call && e.start < c.end && c.start < e.end);
       const after = (k: CheckKind) => of(k).filter((c) => c.seq > lastEditSeq && !overlapsEdit(c));
       const last = (xs: CheckRecord[]) => (xs.length === 0 ? null : xs[xs.length - 1]!.outcome);
       const tcAfter = after("typecheck");

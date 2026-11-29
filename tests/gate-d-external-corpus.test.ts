@@ -762,6 +762,15 @@ sys.exit(1)
     expect(calls(log)).toEqual([]);
   });
 
+  it("fails R3-io when the workspace hides code under .git, however it is imported", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const { bin } = fakeBin(root, `if (task === ${JSON.stringify(TASK_A)}) fs.writeFileSync(path.join(cwd, ".git", "evil.ts"), "export {};\\n");`);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(rows(out)[0]).toMatchObject({ task: TASK_A, pass: false, exitClass: "R3-io" });
+  });
+
   it("fails R3-io when candidate code names .git in another case (Codex round 5)", () => {
     const repo = fixtureRepo();
     const root = corpus();
