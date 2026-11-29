@@ -688,14 +688,16 @@ the server roots unchanged.
 `data`, `secrets` or `node_modules`, or when the file name looks like a secret, key, keystore or
 database (`.env*`, `*.env`, `.envrc`, `*.pem`/`*.key`/`*.p12`/`*.pfx`/`*.jks`/`*.keystore`/`*.kdbx`
 and similar, `id_rsa*`/`id_ed25519*`, `authorized_keys`, `.npmrc`/`.pypirc`/`.netrc`/`.pgpass`/
-`.git-credentials`, `credentials*`/`*-credentials*`, `secrets*`, `*.tfstate`/`*.tfvars`,
+`.git-credentials`, `credentials*`/`*-credentials*`, `secrets*` (plain prefixes, so a few benign names such as `secretariat.md` are also refused), `*.tfstate`/`*.tfvars`,
 `kubeconfig*`, `service-account*.json`, `STATUS.md`, `*.sqlite`/`*.db` and WAL/SHM
-siblings). The denylist applies to both the requested path and its resolved target, so a symlink
-with a denied name cannot launder an innocuous-looking target. Directory components are checked from the server root, not from the key's narrower root. A file
+siblings). An ask key must name the canonical path: any symlink hop in the requested path is
+refused. For other owner callers the denylist applies to both the requested path and its resolved target. Directory components are checked from the server root, not from the key's narrower root. A file
 with more than one hard link is refused (the other name may be a denylisted one). Content with a
 PEM `PRIVATE KEY` block or a common bearer-token shape (`hs_owner_`/`hs_guest_`, the gateway's OAuth `hs_oat_`/`hs_ort_`/`hs_oac_`/`hs_ocn_` tokens, GitHub, OpenAI,
-Anthropic, OpenRouter, Slack, AWS access key ids, Google API keys), also when URL-encoded, is refused
-(`sensitive_content`). Each attached block is labelled with its resolved path, not the caller's spelling. After the open, the descriptor's kernel path (`/proc/self/fd/N`) is
+Anthropic, OpenRouter, Slack, AWS access key ids, Google API keys, redeemable `inv_` invite codes) is
+refused (`sensitive_content`); the text and up to two percent-decoded copies are scanned. The name and
+content filters are defence in depth, not a guarantee: a granted root must still be a clean mirror
+with no secrets in it. After the open, the descriptor's kernel path (`/proc/self/fd/N`) is
 re-checked against the roots and the denylist as defence in depth (the stable-tree requirement is
 what excludes directory swaps by other accounts); an ask key fails closed where the platform
 cannot attest that path. Reads are bounded to the

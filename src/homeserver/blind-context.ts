@@ -609,7 +609,7 @@ const SENSITIVE_FILE_PATTERNS: readonly RegExp[] = [
   /^\.(npmrc|pypirc|netrc|pgpass|git-credentials|htpasswd|dockercfg)$/,
   // Codex round 8: a plain prefix, as documented (credentialsBackup.json, secrets2.yaml, …).
   /^(credentials?|secrets?)/,
-  /[._-]credentials?([._-].*)?$/,
+  /[._-]credentials?/,
   /\.(tfstate|tfvars)([._-].*)?$/,
   /^kubeconfig/,
   /^service[-_]?account.*\.json$/,
@@ -625,7 +625,10 @@ const SENSITIVE_FILE_PATTERNS: readonly RegExp[] = [
 // prefix such as `%22hs_oat_…` (a digit before the token) is still caught.
 const SENSITIVE_CONTENT_PATTERNS: readonly RegExp[] = [
   /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/,
-  /(?<![A-Za-z])hs_(?:owner|guest|oat|ort|oac|ocn)_[A-Za-z0-9_-]{20,}/,
+  /(?<![A-Za-z])hs_(?:owner|guest)_[A-Za-z0-9_-]{20,}/,
+  /(?<![A-Za-z])hs_(?:oat|ort|oac|ocn)_[A-Za-z0-9_-]{40,}/,
+  // Redeemable invite codes mint keys (keystore createInvite).
+  /(?<![A-Za-z])inv_[A-Za-z0-9_-]{40,}/,
   /(?<![A-Za-z])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}/,
   /(?<![A-Za-z])github_pat_[A-Za-z0-9_]{30,}/,
   /(?<![A-Za-z])sk-(?:proj-|ant-|or-)?[A-Za-z0-9_-]{24,}/,
@@ -634,9 +637,24 @@ const SENSITIVE_CONTENT_PATTERNS: readonly RegExp[] = [
   /(?<![A-Za-z])AIza[0-9A-Za-z_-]{35}\b/,
 ];
 
+/**
+ * Codex round 9: scan the text and up to two percent-decoded copies, so URL-encoded delimiters
+ * (`%3D`, `%7B`) or escaped characters inside a token cannot hide it. Defence in depth only.
+ */
+function containsSensitiveContent(text: string): boolean {
+  let current = text;
+  for (let pass = 0; pass < 3; pass++) {
+    if (SENSITIVE_CONTENT_PATTERNS.some((pattern) => pattern.test(current))) return true;
+    const decoded = current.replace(/%([0-9A-Fa-f]{2})/g, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+    if (decoded === current) return false;
+    current = decoded;
+  }
+  return false;
+}
+
 /** True when any directory component (and, with `withFile`, the file name) of `rel` is sensitive. */
 function sensitiveComponents(rel: string, withFile: boolean): boolean {
-  if (rel === "" || rel.startsWith("..")) return true;
+  if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`)) return true;
   const parts = rel.split(sep).map((part) => part.toLowerCase());
   const dirs = withFile ? parts.slice(0, -1) : parts;
   if (dirs.some((dir) => SENSITIVE_DIR_NAMES.has(dir))) return true;
@@ -794,6 +812,9 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
         },
       };
     }
+    // Codex round 9: a key may only name the canonical path. Any symlink hop (whose names the
+    // denylist could not see, or whose target name could leak into the label) is refused.
+    if (keyMode && resolve(rawPath) !== resolved) return keyPathRefusal(rawPath);
     if (keyMode && !stableTree(dirname(resolved), globalRoots)) return keyPathRefusal(rawPath);
     if (sensitivePathReason(resolved, globalRoots) || sensitiveRequestedPath(rawPath, globalRoots)) {
       return {
@@ -919,7 +940,7 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
     }
 
     const text = buf.toString("utf-8");
-    if (SENSITIVE_CONTENT_PATTERNS.some((pattern) => pattern.test(text))) {
+    if (containsSensitiveContent(text)) {
       return {
         ok: false,
         error: { code: "sensitive_content", path: rawPath, message: `'${rawPath}' contains a private key or credential token and was rejected.` },
@@ -927,8 +948,9 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
     }
 
     totalBytes += buf.length;
-    // Codex round 8: label the block with the verified target, never the caller's spelling.
-    blocks.push(`${FILE_HEADER(resolved)}\n${text}\n${FILE_FOOTER}`);
+    // Label with the caller's own (normalized) spelling: in key mode that IS the verified
+    // canonical target (symlinks are refused above), and it never exposes a target's name.
+    blocks.push(`${FILE_HEADER(resolve(rawPath))}\n${text}\n${FILE_FOOTER}`);
   }
 
   return {

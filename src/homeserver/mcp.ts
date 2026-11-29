@@ -1100,7 +1100,14 @@ export async function runChatCompletion(
 
   // (3) Quota (RPM / TPM / daily). On success this returns a reservation handle (M1) so
   // recordUsage() reconciles the exact admitted event + daily delta — correct under concurrency.
-  const q = checkQuota(principal.alias, principal.limits, estTokens);
+  let q: ReturnType<typeof checkQuota>;
+  try {
+    q = checkQuota(principal.alias, principal.limits, estTokens);
+  } catch (error) {
+    // Codex round 9: a quota-store fault must not keep the credit reservation made above.
+    releaseReserve();
+    throw error;
+  }
   if (!q.ok) {
     releaseReserve();
     recordRateLimited("quota");

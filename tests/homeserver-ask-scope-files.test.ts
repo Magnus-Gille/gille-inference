@@ -14,6 +14,9 @@ let upstream: Server;
 let upstreamHits = 0;
 let lastUpstreamBody = "";
 let releaseHeld: (() => void) | null = null;
+// Key-mode reads need the /proc/self/fd attestation and fail closed without it (e.g. macOS), so
+// these end-to-end cases are Linux-only (Codex round 9).
+const describeLinux = process.platform === "linux" ? describe : describe.skip;
 let gatewayPort = 0;
 let stopGateway: (() => Promise<void>) | null = null;
 let keystore: typeof import("../src/homeserver/keystore.js");
@@ -54,6 +57,13 @@ beforeAll(async () => {
   writeFileSync(join(repoA, "src", "settings.txt"), "db_password=SECRET-CANARY\n");
   symlinkSync(join(repoA, "src", "settings.txt"), join(repoA, "src", "runtime.env"));
   writeFileSync(join(repoA, "src", "credentialsBackup.json"), '{"password":"SECRET-CANARY"}');
+  writeFileSync(join(repoA, "src", "aws-credentialsBackup.json"), '{"password":"SECRET-CANARY"}');
+  writeFileSync(join(repoA, "src", "oauth-form.log"), "access_token%3Dhs_oat_abcdefghijklmnopqrstuvwxyz0123456789ABCD%26x=1\n");
+  writeFileSync(join(repoA, "src", "onboarding.md"), "Your invite: inv_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG\n");
+  writeFileSync(join(repoA, "src", "..notes.txt"), "DOTDOT-OK");
+  mkdirSync(join(repoA, "src", "metadata"));
+  writeFileSync(join(repoA, "src", "metadata", "config"), "[remote] url=https://user:SECRET-CANARY@x");
+  symlinkSync(join(repoA, "src", "metadata"), join(repoA, "src", "alias"));
   writeFileSync(join(repoA, "src", "oauth-debug.md"), '{"access_token":"hs_oat_abcdefghijklmnopqrstuvwxyz0123456789ABCD","refresh_token":"hs_ort_abcdefghijklmnopqrstuvwxyz0123456789ABCD"}\n');
   linkSync(join(repoA, ".env"), join(repoA, "src", "innocent.txt"));
   mkdirSync(join(globalRoot, "mirror", ".git"), { recursive: true });
@@ -149,7 +159,7 @@ async function rpc(key: string, method: string, params?: unknown): Promise<any> 
 const ask = (key: string, files: string[]) =>
   rpc(key, "tools/call", { name: "ask", arguments: { model: "mellum", prompt: "summarize", files } });
 
-describe("INFER-524 discovery", () => {
+describeLinux("INFER-524 discovery", () => {
   it("an ungranted ask key keeps today's discovery and schema", async () => {
     const list = await rpc(keys["ungranted"]!, "tools/call", { name: "list_models", arguments: {} });
     expect(list.result.structuredContent.ask_capabilities).toEqual({ files_enabled: false, files_reason: "owner_tier_required", resolved_root_count: null });
@@ -175,7 +185,7 @@ describe("INFER-524 discovery", () => {
   });
 });
 
-describe("INFER-524 enforcement", () => {
+describeLinux("INFER-524 enforcement", () => {
   it("a granted ask key reads a file under its root", async () => {
     const before = upstreamHits;
     const body = await ask(keys["granted"]!, [join(repoA, "src", "main.ts")]);
@@ -206,7 +216,11 @@ describe("INFER-524 enforcement", () => {
     ["a bearer token in content", () => join(repoA, "src", "token.txt"), /private key or credential token/],
     ["the gateway's own OAuth tokens in content", () => join(repoA, "src", "oauth-debug.md"), /private key or credential token/],
     ["URL-encoded OAuth tokens in content", () => join(repoA, "src", "oauth-urlencoded.log"), /private key or credential token/],
-    ["a symlink with a denied name to an innocuous target", () => join(repoA, "src", "runtime.env"), /never attached/],
+    ["a symlink with a denied name to an innocuous target", () => join(repoA, "src", "runtime.env"), /granted to this key/],
+    ["any symlink hop, even one inside the grant", () => join(repoA, "src", "alias", "config"), /granted to this key/],
+    ["a *-credentials* name without trailing punctuation", () => join(repoA, "src", "aws-credentialsBackup.json"), /never attached/],
+    ["an OAuth token behind an encoded = delimiter", () => join(repoA, "src", "oauth-form.log"), /private key or credential token/],
+    ["a redeemable invite code", () => join(repoA, "src", "onboarding.md"), /private key or credential token/],
     ["a credentials* prefix without punctuation", () => join(repoA, "src", "credentialsBackup.json"), /never attached/],
     [".env-production", () => join(repoA, ".env-production"), /never attached/],
     ["a hard link to a secret", () => join(repoA, "src", "innocent.txt"), /hard link/],
@@ -237,7 +251,7 @@ describe("INFER-524 enforcement", () => {
   });
 });
 
-describe("INFER-524 grant lifecycle", () => {
+describeLinux("INFER-524 grant lifecycle", () => {
   it("a standalone ask queued for admission is refused if its key is revoked while waiting (Codex rounds 7–8)", async () => {
     const holder = rpc(keys["agent"]!, "tools/call", { name: "ask", arguments: { model: "mellum", prompt: "HOLD-UPSTREAM" } });
     for (let i = 0; i < 100 && releaseHeld === null; i++) await new Promise((r) => setTimeout(r, 20));
@@ -245,7 +259,9 @@ describe("INFER-524 grant lifecycle", () => {
     const hitsWhileHeld = upstreamHits;
     const queued = ask(keys["queued"]!, [join(repoA, "src", "main.ts")]);
     // Synchronize on the ask actually parking in the owner admission queue, not on a sleep.
+    // The finally always releases the held upstream, so a failure here cannot stall teardown.
     let parked = false;
+    try {
     for (let i = 0; i < 200 && !parked; i++) {
       const res = await fetch(`http://127.0.0.1:${gatewayPort}/admin/maintenance`, {
         headers: { authorization: `Bearer ${keys["admin"]!}` },
@@ -255,14 +271,22 @@ describe("INFER-524 grant lifecycle", () => {
     }
     expect(parked).toBe(true);
     expect(keystore.revokeKey("ask-queued")).toBe(true);
-    releaseHeld!();
-    releaseHeld = null;
+    } finally {
+      releaseHeld?.();
+      releaseHeld = null;
+    }
     await holder;
     const body = await queued;
     expect(body.result.isError).toBe(true);
     expect(JSON.stringify(body.result)).toMatch(/invalid_api_key/);
     expect(upstreamHits).toBe(hitsWhileHeld);
     expect(JSON.stringify(body)).not.toMatch(/CANARY/);
+  });
+
+  it("a file whose name merely starts with two dots is not treated as traversal", async () => {
+    const body = await ask(keys["granted"]!, [join(repoA, "src", "..notes.txt")]);
+    expect(body.result.isError).toBe(false);
+    expect(lastUpstreamBody).toContain("DOTDOT-OK");
   });
 
   it("labels an attached block with the verified target, not the caller's spelling (Codex round 8)", async () => {
@@ -296,7 +320,7 @@ describe("INFER-524 grant lifecycle", () => {
   });
 });
 
-describe("INFER-524 review hardening", () => {
+describeLinux("INFER-524 review hardening", () => {
   it("a grant pointing into a denylisted subtree of the server root is ignored", async () => {
     const list = await rpc(keys["gitgrant"]!, "tools/call", { name: "list_models", arguments: {} });
     expect(list.result.structuredContent.ask_capabilities).toMatchObject({ files_enabled: false, files_reason: "no_resolved_roots" });
@@ -329,7 +353,7 @@ describe("INFER-524 review hardening", () => {
   });
 });
 
-describe("INFER-524 descriptor attestation (review H1)", () => {
+describeLinux("INFER-524 descriptor attestation (review H1)", () => {
   it("refuses when the kernel says the open descriptor lies outside the key's roots", async () => {
     const { expandBlindContext, identifyKeyFileRoot } = await import("../src/homeserver/blind-context.js");
     const root = identifyKeyFileRoot(repoA)!;
@@ -350,7 +374,7 @@ describe("INFER-524 descriptor attestation (review H1)", () => {
   });
 });
 
-describe("INFER-524 review round 2", () => {
+describeLinux("INFER-524 review round 2", () => {
   it("refuses files in a group/world-writable directory (stable-tree requirement)", async () => {
     const { chmodSync } = await import("node:fs");
     const loose = join(repoA, "loose");
@@ -386,7 +410,7 @@ describe("INFER-524 review round 2", () => {
   });
 });
 
-describe("INFER-524 review round 3", () => {
+describeLinux("INFER-524 review round 3", () => {
   it("refuses when ANY ancestor is writable by others and not sticky", async () => {
     const { chmodSync } = await import("node:fs");
     const { expandBlindContext, identifyKeyFileRoot } = await import("../src/homeserver/blind-context.js");
