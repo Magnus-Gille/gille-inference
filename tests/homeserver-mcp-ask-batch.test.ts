@@ -19,6 +19,7 @@ let stopGateway: (() => Promise<void>) | null = null;
 const keys: Record<string, string> = {};
 let blindFile = "";
 let revokeDoomed: () => void = () => {};
+let narrowKey: () => unknown = () => {};
 
 beforeAll(async () => {
   const dir = mkdtempSync(join(tmpdir(), "hs-ask-batch-"));
@@ -48,6 +49,7 @@ beforeAll(async () => {
       const body = JSON.parse(Buffer.concat(chunks).toString()) as { messages: Array<{ content: string }> };
       const user = body.messages[body.messages.length - 1]!.content;
       if (user.includes("REVOKE-NOW")) revokeDoomed();
+      if (user.includes("NARROW-NOW")) narrowKey();
       setTimeout(() => {
         inflight--;
         if (user.includes("UPSTREAM-FAIL")) {
@@ -89,6 +91,8 @@ beforeAll(async () => {
   keys["guest"] = mint("batch-guest", "guest", "inference", 2);
   keys["doomed"] = mint("batch-doomed", "owner", "agent", 1);
   revokeDoomed = () => keystore.revokeKey("batch-doomed");
+  keys["narrowed"] = mint("batch-narrowed", "owner", "inference", 1);
+  narrowKey = () => keystore.restrictKey("batch-narrowed", { scope: "ask" });
 
   const gw = await import("../src/homeserver/gateway.js");
   const handle = await gw.startGateway();
@@ -224,5 +228,14 @@ describe("ask_batch", () => {
     expect(body.result.isError).toBe(true);
     expect(body.result._meta?.content_capture).toBeUndefined();
     expect(upstreamHits).toBe(before);
+  });
+
+  it("stops when the key's scope is narrowed in place mid-batch (review round 2)", async () => {
+    const before = upstreamHits;
+    const body = await batch(keys["narrowed"]!, { tasks: [task(0, { prompt: "TASK-0 NARROW-NOW" }), task(1)] });
+    const r = body.result.structuredContent.results;
+    expect(r[0].ok).toBe(true);
+    expect(r[1]).toMatchObject({ ok: false, error: { m5_code: "invalid_api_key" } });
+    expect(upstreamHits - before).toBe(1);
   });
 });

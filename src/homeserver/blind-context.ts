@@ -1,5 +1,5 @@
-import { closeSync, constants, fstatSync, openSync, readlinkSync, readSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, relative, sep } from "node:path";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readlinkSync, readSync, realpathSync, statSync } from "node:fs";
+import { dirname, isAbsolute, relative, sep } from "node:path";
 
 /**
  * Blind-context delegation (issue #128): the MCP `ask` tool accepts an OWNER-ONLY optional
@@ -504,6 +504,45 @@ function inspectBlindContextAvailabilityWithRootStates(
  * like a global root (absolute directory, realpath, deduped) and kept only when it lies inside a
  * resolved global root. The result never contains a directory the operator did not already allow.
  */
+/**
+ * INFER-524 review round 2 (H1/M1): key mode only reads from a STABLE tree. Every directory from
+ * the parent of the containing global root down to `dir` must be a real directory (no symlink)
+ * owned by root or the gateway's own account and not group/world-writable. Then no other local
+ * account can rename, replace or recreate a directory on the path between the identity check and
+ * the open, which closes the directory-swap and inode-recycling races without openat2.
+ */
+function isStableDirectory(path: string, uid: number | null): boolean {
+  try {
+    const st = lstatSync(path);
+    if (!st.isDirectory()) return false;
+    if (uid !== null && st.uid !== 0 && st.uid !== uid) return false;
+    return (st.mode & 0o022) === 0;
+  } catch {
+    return false;
+  }
+}
+
+function stableTree(dir: string, globalRoots: readonly string[]): boolean {
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  const global = globalRoots.filter((root) => isUnderRoot(dir, root)).sort((a, b) => a.length - b.length)[0];
+  if (global === undefined) return false;
+  const stop = dirname(global);
+  if (!isStableDirectory(stop, uid)) return false;
+  let current = dir;
+  while (true) {
+    if (!isStableDirectory(current, uid)) return false;
+    if (current === global) return true;
+    const parent = dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
+}
+
+/** Key mode needs the kernel to attest an open descriptor's path (Linux /proc). */
+export function descriptorAttestationAvailable(): boolean {
+  return existsSync("/proc/self/fd");
+}
+
 function narrowRoots(globalResolved: readonly string[], keyRoots: readonly KeyFileRoot[]): string[] {
   if (globalResolved.length === 0 || keyRoots.length === 0) return [];
   const effective = new Set<string>();
@@ -511,10 +550,12 @@ function narrowRoots(globalResolved: readonly string[], keyRoots: readonly KeyFi
     const now = identifyKeyFileRoot(root.path);
     // Identity binding: the stored path must still be canonical and the same directory inode.
     if (now === null || now.path !== root.path || now.dev !== root.dev || now.ino !== root.ino) continue;
-    const global = globalResolved.find((candidate) => isUnderRoot(now.path, candidate));
-    if (global === undefined) continue;
-    // A grant can never point INTO a denylisted subtree of the global root (e.g. /mirror/.git).
-    if (now.path !== global && sensitiveComponents(relative(global, now.path), false)) continue;
+    const globals = globalResolved.filter((candidate) => isUnderRoot(now.path, candidate));
+    if (globals.length === 0) continue;
+    // A grant can never point INTO a denylisted subtree of ANY containing global root (e.g.
+    // /mirror/.git), whatever order overlapping global roots were configured in.
+    if (globals.some((global) => now.path !== global && sensitiveComponents(relative(global, now.path), false))) continue;
+    if (!stableTree(now.path, globalResolved)) continue;
     effective.add(now.path);
   }
   return [...effective];
@@ -530,7 +571,9 @@ export function describeKeyScopedBlindContextAvailability(
 ): BlindContextAvailability {
   const global = describeBlindContextAvailability(globalRoots);
   if (!global.enabled) return global;
-  const effective = narrowRoots(inspectBlindContextAvailability(globalRoots).resolvedRoots, keyRoots);
+  const effective = descriptorAttestationAvailable()
+    ? narrowRoots(inspectBlindContextAvailability(globalRoots).resolvedRoots, keyRoots)
+    : [];
   return effective.length === 0
     ? { enabled: false, reason: "no_resolved_roots", resolvedRootCount: 0 }
     : { enabled: true, reason: "enabled", resolvedRootCount: effective.length };
@@ -548,7 +591,7 @@ const SENSITIVE_DIR_NAMES: ReadonlySet<string> = new Set([
   ".config", ".password-store", ".terraform", "data", "secrets", "node_modules",
 ]);
 const SENSITIVE_FILE_PATTERNS: readonly RegExp[] = [
-  /^\.env([._-].*)?$/,
+  /^\.env/,
   /\.env$/,
   /^\.?envrc$/,
   /\.(pem|key|crt|cer|der|p8|p12|pfx|jks|keystore|kdbx|gpg|asc|ovpn)$/,
@@ -595,9 +638,9 @@ function sensitiveComponents(rel: string, withFile: boolean): boolean {
  * deep inside a blocked subtree cannot hide the blocked component from the check.
  */
 function sensitivePathReason(resolvedPath: string, globalRoots: readonly string[]): boolean {
-  const global = globalRoots.find((root) => isUnderRoot(resolvedPath, root));
-  if (global === undefined) return true;
-  return sensitiveComponents(relative(global, resolvedPath), true);
+  const globals = globalRoots.filter((root) => isUnderRoot(resolvedPath, root));
+  if (globals.length === 0) return true;
+  return globals.some((global) => sensitiveComponents(relative(global, resolvedPath), true));
 }
 
 /** Read at most `limit` bytes from `fd` (so a growing file cannot force an unbounded allocation). */
@@ -724,6 +767,7 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
         },
       };
     }
+    if (keyMode && !stableTree(dirname(resolved), globalRoots)) return keyPathRefusal(rawPath);
     if (sensitivePathReason(resolved, globalRoots)) {
       return {
         ok: false,

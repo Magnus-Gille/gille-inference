@@ -1,4 +1,5 @@
 import { loadConfig } from "./config.js";
+import { describeKeyScopedBlindContextAvailability } from "./blind-context.js";
 import * as modelAdmin from "./model-admin.js";
 import { listModels, loadModel, unloadModel, downloadModel, ensureLoaded, getLoaded } from "./model-admin.js";
 import { getLatestSuccessfulModelUse, type LatestSuccessfulModelUse } from "./request-log.js";
@@ -599,10 +600,20 @@ export function cmdKeys(args: ParsedArgs): void {
     }
     const roots = clear ? [] : (rootsFlag as string).split(":").filter((root) => root.length > 0);
     if (!clear && roots.length === 0) throw new Error(usage);
-    const applied = setKeyFileRoots(alias, roots).map((root) => root.path);
-    console.log((applied.length === 0
-      ? `✓ cleared the file-root grant for '${alias}'`
-      : `✓ '${alias}' may now attach files under:\n  ${applied.join("\n  ")}`) + sharedNote);
+    const granted = setKeyFileRoots(alias, roots);
+    const applied = granted.map((root) => root.path);
+    if (applied.length === 0) {
+      console.log(`✓ cleared the file-root grant for '${alias}'` + sharedNote);
+      return;
+    }
+    // Report what the gateway will actually enforce: roots outside HOMESERVER_BLIND_CONTEXT_ROOTS,
+    // inside a denylisted subtree, or in a tree other accounts can write to are ignored.
+    const effective = describeKeyScopedBlindContextAvailability(loadConfig().blindContextRoots, granted);
+    console.log(`✓ stored the file-root grant for '${alias}':\n  ${applied.join("\n  ")}` + sharedNote);
+    console.log(effective.enabled
+      ? `  effective now: ${effective.resolvedRootCount} of ${applied.length} root(s)`
+      : `  ⚠ not effective now (${effective.reason}): every granted root must be inside HOMESERVER_BLIND_CONTEXT_ROOTS, ` +
+        "outside denylisted directories, and in a tree owned by root or the gateway account and not group/world-writable.");
     return;
   }
 

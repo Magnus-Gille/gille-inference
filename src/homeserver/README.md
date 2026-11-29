@@ -539,7 +539,10 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   top-level `content_capture: "none"` applies to every task that has none of its own, is refused
   up front when the gateway cannot honour it, and is echoed as `_meta.content_capture:
   "suppressed"`. Before each task the gateway re-checks that the key (and OAuth grant) is still
-  active, and it stops starting tasks once the client has disconnected (`client_closed`).
+  active: the exact presented credential (minted key or OAuth access token, including expiry and
+  refresh) is re-resolved, and a scope change in place stops later tasks. It stops starting tasks
+  once the client has disconnected, and a task that waited in the admission queue is rolled back
+  unbilled if the client left meanwhile (`client_closed`).
   `system` must be a string and `max_tokens` a positive number per task. Owner
   `include_reasoning` fields are passed through per result.
 - `tokenize` — `{model, text}` returns exact raw-text `{model, count, tokens, pieces,
@@ -646,8 +649,16 @@ its backing key's hash, so every OAuth client bound to that key shares its file 
 prints how many active OAuth grants that is. At request time
 the key's effective roots are its granted roots that realpath-resolve to a directory **inside** a
 resolved `HOMESERVER_BLIND_CONTEXT_ROOTS` entry — a grant can only narrow the server allowlist,
-never widen it, and a granted root inside a denylisted subtree of the server root (for example
-`<mirror>/.git`) is ignored. Every per-path refusal before the read (missing, unreadable, outside
+never widen it, and a granted root inside a denylisted subtree of any containing server root
+(for example `<mirror>/.git`) is ignored. **Stable-tree requirement:** an ask key reads only where
+every directory from the parent of the containing server root down to the file's directory is a
+real directory (no symlink) owned by root or the gateway's own account and not group- or
+world-writable. No other local account can then rename, replace or recreate a directory on the
+path, which closes directory-swap and inode-recycling races without `openat2`. Keep mirrors owned
+by the gateway account (for example under `/var/lib/gille-inference/blind-context/`). An ask key
+also needs Linux descriptor attestation (`/proc/self/fd`); elsewhere discovery reports
+`no_resolved_roots` and reads fail closed. `keys files` prints whether the stored grant is
+effective now. Every per-path refusal before the read (missing, unreadable, outside
 the roots) gets one message for an ask key, so the key cannot probe for paths outside its roots.
 Discovery reports `files_reason: "enabled"` with the key's own effective root count,
 `no_resolved_roots` when no granted root survives narrowing, and keeps the stable

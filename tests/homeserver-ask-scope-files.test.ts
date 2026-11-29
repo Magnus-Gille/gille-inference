@@ -294,3 +294,39 @@ describe("INFER-524 descriptor attestation (review H1)", () => {
     if (!r.ok) expect(r.error.code).toBe("file_too_large");
   });
 });
+
+describe("INFER-524 review round 2", () => {
+  it("refuses files in a group/world-writable directory (stable-tree requirement)", async () => {
+    const { chmodSync } = await import("node:fs");
+    const loose = join(repoA, "loose");
+    mkdirSync(loose);
+    writeFileSync(join(loose, "x.txt"), "LOOSE-CANARY");
+    chmodSync(loose, 0o777);
+    const before = upstreamHits;
+    const body = await ask(keys["granted"]!, [join(loose, "x.txt")]);
+    expect(body.result.isError).toBe(true);
+    expect(JSON.stringify(body)).not.toMatch(/CANARY/);
+    expect(upstreamHits).toBe(before);
+    chmodSync(loose, 0o755);
+    const ok = await ask(keys["granted"]!, [join(loose, "x.txt")]);
+    expect(ok.result.isError).toBe(false);
+  });
+
+  it("applies the denylist across every overlapping global root, in any order", async () => {
+    const { expandBlindContext, identifyKeyFileRoot } = await import("../src/homeserver/blind-context.js");
+    const gitDir = join(globalRoot, "mirror", ".git");
+    for (const roots of [[gitDir, globalRoot], [globalRoot, gitDir]]) {
+      const r = expandBlindContext([join(gitDir, "config")], {
+        roots, maxFileBytes: 1 << 20, maxTotalBytes: 1 << 20, keyRoots: [identifyKeyFileRoot(gitDir)!],
+      });
+      expect(r.ok).toBe(false);
+    }
+  });
+
+  it("refuses .envProduction-style names", async () => {
+    writeFileSync(join(repoA, ".envProduction"), "SECRET-CANARY");
+    const body = await ask(keys["granted"]!, [join(repoA, ".envProduction")]);
+    expect(body.result.isError).toBe(true);
+    expect(JSON.stringify(body)).not.toMatch(/CANARY/);
+  });
+});

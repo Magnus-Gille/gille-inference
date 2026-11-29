@@ -104,6 +104,11 @@ export interface McpPrincipal {
   creditLimit: number;
   /** Set when the credential is an OAuth access token (INFER-518); re-checked between batch items. */
   oauthGrantId?: string;
+  /**
+   * Re-resolves the EXACT presented credential (minted key or OAuth access token) to its current
+   * scope and hash, or null when it no longer authenticates. ask_batch calls it before each item.
+   */
+  revalidate?: () => { scope: KeyScope; keyHash: string | null } | null;
 }
 
 interface McpTraceOverride {
@@ -340,6 +345,8 @@ const ASK_BATCH_OUTPUT_SCHEMA = {
           finish_reason: { type: ["string", "null"] },
           truncated: { type: ["boolean", "null"] },
           usage: { oneOf: [ASK_USAGE_OUTPUT_SCHEMA, { type: "null" }] },
+          reasoning_content: { type: ["string", "null"] },
+          reasoning_truncated: { type: ["boolean", "null"] },
           error: {
             oneOf: [
               { type: "null" },
@@ -787,6 +794,8 @@ export interface RunChatArgs {
   trafficPurpose?: ExecutionTrafficPurpose;
   /** #487: "suppressed" records metadata only in the owner log and capability ledger. */
   contentCapture?: ContentCapture;
+  /** ask_batch: aborted when the client has gone; checked after admission, before dispatch. */
+  abortSignal?: AbortSignal;
 }
 
 export type RunChatResult =
@@ -813,7 +822,8 @@ export type RunChatResult =
         | "insufficient_memory"
         | "memory_admission_unavailable"
         | "model_not_allowed"
-        | "upstream_error";
+        | "upstream_error"
+        | "client_closed";
       message: string;
       /** Present when the gateway knows how long the caller should wait before retrying. */
       retryAfterSeconds?: number;
@@ -846,6 +856,7 @@ const ASK_FAILURE_RETRYABLE: Partial<Record<Extract<RunChatResult, { ok: false }
   memory_admission_unavailable: false,
   credits_exhausted: false,
   model_not_allowed: false,
+  client_closed: true,
 };
 
 export function askFailureMeta(failure: Extract<RunChatResult, { ok: false }>): Record<string, unknown> {
@@ -1172,6 +1183,23 @@ export async function runChatCompletion(
         traceErrorClass: memoryRejection.code,
       };
     }
+  }
+
+  // INFER-525 review: a batch item that waited in the admission queue must not reach the backend
+  // (or bill) once its client has disconnected. Roll back exactly like a busy refusal.
+  if (args.abortSignal?.aborted === true) {
+    release();
+    releaseReserve();
+    recordUsage(principal.alias, 0, Date.now(), reservation);
+    logInferenceFailure(499, "client_closed", "client_closed", "admitted");
+    return {
+      ok: false,
+      requestId: inferenceRequestId,
+      code: "client_closed",
+      message: "Not run: the client disconnected while this task waited for admission.",
+      traceOutcome: "client_closed",
+      traceErrorClass: "client_closed",
+    };
   }
 
   // OWNER-ONLY full request log. Strictly owner-tier AND a real minted key (keyHash !== null) —
@@ -1760,6 +1788,7 @@ async function callTool(
       topK,
       minP,
       ...(contentCapture === "suppressed" ? { contentCapture } : {}),
+      ...(ctx.signal === undefined ? {} : { abortSignal: ctx.signal }),
       reasoningEffort:
         outputProfile === COMPLETE_WITHIN_BUDGET_PROFILE && supportsReasoningEffort(model)
           ? "low"
@@ -1890,6 +1919,12 @@ function askBatchItemProblem(task: unknown): string | null {
 function askBatchCredentialStillValid(principal: McpPrincipal): boolean {
   if (principal.oauthGrantId !== undefined && !isOAuthGrantActive(principal.oauthGrantId)) return false;
   if (principal.keyHash !== null && !isKeyHashActive(principal.keyHash)) return false;
+  if (principal.revalidate !== undefined) {
+    // Exact presented token (expiry/refresh) and current scope: a key narrowed in place mid-batch
+    // must not keep using its old, wider scope for later items.
+    const current = principal.revalidate();
+    if (current === null || current.scope !== principal.scope || current.keyHash !== principal.keyHash) return false;
+  }
   return true;
 }
 
@@ -1966,7 +2001,7 @@ async function runAskBatch(args: Record<string, unknown>, ctx: ToolCallContext):
     text: renderAskBatchText(results),
     isError: succeeded === 0,
     structuredContent,
-    ...(batchCapture === CONTENT_CAPTURE_NONE ? { meta: { content_capture: CONTENT_CAPTURE_SUPPRESSED } } : {}),
+    ...(batchCapture === CONTENT_CAPTURE_NONE && succeeded > 0 ? { meta: { content_capture: CONTENT_CAPTURE_SUPPRESSED } } : {}),
     ...(succeeded === 0 ? { trace: traces.find((trace) => trace !== undefined) ?? genericToolErrorTrace() } : {}),
   };
 }
