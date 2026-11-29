@@ -52,6 +52,7 @@ const EXPECTED_ENTRY = [
   "      /r/9b05354ec/bin/llama-server",
   "      --host 127.0.0.1 --port ${PORT}",
   "      -m /m/manual-35b.Q4_K_M.gguf",
+  "      --alias manual-35b",
   "      -mm /m/mmproj-BF16.gguf",
   "      --image-min-tokens 1024",
   "      -ngl 999 -ub 512 -c 65536 -np 1 --jinja -fa on",
@@ -109,6 +110,12 @@ describe("manual-promotion spec contract (#217)", () => {
       reasoning: "auto",
       ttl: 1800,
     });
+  });
+
+  it("serves the roster key as the backend model identity (--alias)", () => {
+    const spec = parseManualSpec(FULL_SPEC_TEXT);
+    const entry = renderManualEntry(spec);
+    expect(entry).toContain(`      -m ${spec.gguf}\n      --alias ${spec.key}\n`);
   });
 
   it("parses and renders an optional LoRA adapter next to the model artifacts", () => {
@@ -197,6 +204,26 @@ describe("manual-promotion spec contract (#217)", () => {
     });
     // Placeholder paths must never be mistaken for applied operator paths.
     expect(renderManualEntry(spec)).toContain("/operator-resolve/");
+    expect(manualWarmupRequest(spec, spec.key).path).toBe("/v1/chat/completions");
+  });
+
+  it("keeps the Inkling 2 Mini candidate on its pinned inkling2 runtime with no draft model", () => {
+    const fixture = readFileSync(new URL("../deploy/specs/inkling-2-mini.yaml", import.meta.url), "utf8");
+    const spec = parseManualSpec(fixture);
+    expect(spec).toMatchObject({
+      key: "inkling-2-mini",
+      api: "chat",
+      ctx: 65536,
+      np: 1,
+      ctk: "q8_0",
+      ctv: "q8_0",
+      mmproj: "/operator-resolve/models/inkling-2-mini/mmproj-Inkling-2-Mini-BF16.gguf",
+      specType: null,
+      lora: null,
+    });
+    const entry = renderManualEntry(spec);
+    expect(entry).toContain("/releases/29b52d398b294509746ec0a3f28948a3107c0213/bin/llama-server");
+    expect(entry).not.toContain("--lora");
     expect(manualWarmupRequest(spec, spec.key).path).toBe("/v1/chat/completions");
   });
 

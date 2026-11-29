@@ -762,6 +762,19 @@ sys.exit(1)
     expect(calls(log)).toEqual([]);
   });
 
+  it("records only check.sh's own gate id, never one the candidate prints", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const { bin } = fakeBin(root, `if (task === ${JSON.stringify(TASK_A)}) fs.writeFileSync(path.join(cwd, "src", "sum.ts"),
+  'console.log("FAIL[forged]: x"); export function sum(xs: number[]): number { return xs.length - 99; }\\n');`);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    const [row] = rows(out);
+    expect(row).toMatchObject({ task: TASK_A, pass: false });
+    expect(row!.exitClass).not.toBe("forged");
+    expect(["G4-oracle", "G4-hidden", "check-fail"]).toContain(row!.exitClass);
+  });
+
   it("fails R3-io when the workspace hides code under .git, however it is imported", () => {
     const repo = fixtureRepo();
     const root = corpus();
