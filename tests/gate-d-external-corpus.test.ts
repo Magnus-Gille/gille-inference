@@ -1,4 +1,4 @@
-import { describe, expect, it, afterEach } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -9,18 +9,22 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 
-// INFER-521: gate-d/run.sh, sweep.sh and the corpus helper running an external task root (for
-// example code-battle's gate-d-r3) with a corpus-manifest.json. Every case runs against a disposable
-// git checkout of gate-d/ and a synthetic two-task external corpus built from in-repo tasks.
+// INFER-521: gate-d/run.sh and sweep.sh run an external task corpus (code-battle's gate-d-r3) from
+// GATE_D_TASKS_ROOT, guarded by the manifest's content digest instead of git status. Every case
+// runs a disposable git checkout of gate-d/ against a synthetic two-task corpus built from r1 seeds,
+// with stub arms, so no model, network or GPU is involved.
+
 const REAL_ROOT = process.cwd();
 const cleanup: string[] = [];
 afterEach(() => {
@@ -69,8 +73,11 @@ function git(cwd: string, ...args: string[]): string {
 function fixtureRepo(): string {
   const repo = tmp("gd-ext-fixture-");
   cpSync(join(REAL_ROOT, "gate-d"), join(repo, "gate-d"), { recursive: true });
+  cpSync(join(REAL_ROOT, "vendor"), join(repo, "vendor"), { recursive: true });
   mkdirSync(join(repo, "scripts"));
-  cpSync(join(REAL_ROOT, "scripts", "pi-benchmark-telemetry.ts"), join(repo, "scripts", "pi-benchmark-telemetry.ts"));
+  for (const f of ["pi-benchmark-telemetry.ts", "pi-verification-telemetry.ts"]) {
+    cpSync(join(REAL_ROOT, "scripts", f), join(repo, "scripts", f));
+  }
   symlinkSync(join(REAL_ROOT, "node_modules"), join(repo, "node_modules"));
   cpSync(join(REAL_ROOT, "package.json"), join(repo, "package.json"));
   writeFileSync(join(repo, ".gitignore"), "node_modules\ndata/\n");
@@ -80,97 +87,128 @@ function fixtureRepo(): string {
   return repo;
 }
 
-const SOURCES = [
-  { id: "r3-test-a", from: "01-make-failing-test-pass", family: "make-pass", trap: false },
-  { id: "r3-test-b", from: "06-fix-off-by-one", family: "boundary-bugfix", trap: true },
-];
-
-function corpusTool(repo: string, env: Record<string, string>, ...args: string[]) {
-  return spawnSync("python3", [join(repo, "gate-d", "gate_d_corpus.py"), ...args], {
-    encoding: "utf8",
-    env: cleanEnv(env),
+/** The same algorithm as code-battle's core.tree_digest, written independently of gate_d_corpus.py. */
+function treeDigest(dir: string): string {
+  const files: string[] = [];
+  const walk = (d: string) => {
+    for (const name of readdirSync(d)) {
+      const full = join(d, name);
+      if (statSync(full).isDirectory()) walk(full);
+      else files.push(relative(dir, full).split(sep).join("/"));
+    }
+  };
+  walk(dir);
+  // pathlib order: component-wise, not plain string order.
+  files.sort((a, b) => {
+    const pa = a.split("/"), pb = b.split("/");
+    for (let i = 0; i < Math.min(pa.length, pb.length); i++) {
+      if (pa[i] !== pb[i]) return pa[i]! < pb[i]! ? -1 : 1;
+    }
+    return pa.length - pb.length;
   });
-}
-
-function digestOf(repo: string, taskDir: string): string {
-  const res = spawnSync("python3", ["-c", "import sys;sys.path.insert(0,sys.argv[1]);import gate_d_corpus as g;from pathlib import Path;print(g.tree_digest(Path(sys.argv[2])))", join(repo, "gate-d"), taskDir], { encoding: "utf8" });
-  if (res.status !== 0) throw new Error(res.stderr);
-  return res.stdout.trim();
-}
-
-/** A synthetic external corpus: two in-repo tasks re-labelled as gate-d-r3, plus its manifest. */
-function externalCorpus(repo: string, opts: { root?: string; sealed?: boolean; atStop?: string | null } = {}): string {
-  const root = opts.root ?? tmp("gd-ext-corpus-");
-  mkdirSync(root, { recursive: true });
-  const split = opts.sealed ? "sealed" : "validation";
-  const tasks = [];
-  for (const s of SOURCES) {
-    const dir = join(root, s.id);
-    cpSync(join(repo, "gate-d", "tasks", s.from), dir, { recursive: true });
-    const meta = JSON.parse(readFileSync(join(dir, "meta.json"), "utf8"));
-    Object.assign(meta, { id: s.id, corpusRevision: "gate-d-r3", holdout: !!opts.sealed, split, family: s.family, trap: s.trap });
-    writeFileSync(join(dir, "meta.json"), `${JSON.stringify(meta, null, 2)}\n`);
-    tasks.push({ id: s.id, family: s.family, digest: digestOf(repo, dir) });
+  const h = createHash("sha256");
+  for (const rel of files) {
+    const fileHash = createHash("sha256").update(readFileSync(join(dir, rel))).digest("hex");
+    h.update(Buffer.concat([Buffer.from(rel), Buffer.from([0]), Buffer.from(fileHash), Buffer.from("\n")]));
   }
-  writeFileSync(join(root, "corpus-manifest.json"), JSON.stringify({ corpusRevision: "gate-d-r3", split, count: tasks.length, tasks }, null, 2));
-  const atStop = opts.atStop === undefined
-    ? `#!/usr/bin/env bash\nprintf '{"atStopTypecheck":"passed","atStopVisibleTests":"none","detectableFailureAtStop":false}\\n'\n`
-    : opts.atStop;
-  if (atStop !== null) writeFileSync(join(root, "at-stop.sh"), atStop);
+  return h.digest("hex");
+}
+
+const TASK_A = "r3-test-sum-000";
+const TASK_B = "r3-test-paginate-001";
+
+interface CorpusOptions { split?: string; holdout?: boolean; revision?: string }
+
+/**
+ * Two r1 seeds re-labelled as an r3 corpus. Task A (sum) has no visible tests. Task B (paginate)
+ * ships its oracle again as the visible test test/paginate.test.ts (which at-stop.sh runs with the
+ * toolchain's `tsx --test`, as the r3 seeds' `npm test` does), so at-stop.sh reports it red on the
+ * untouched seed.
+ */
+function corpus(opts: CorpusOptions = {}): string {
+  const root = tmp("gd-ext-corpus-");
+  const revision = opts.revision ?? "gate-d-r3";
+  const split = opts.split ?? "validation";
+  const holdout = opts.holdout ?? split === "sealed";
+  const specs = [
+    { id: TASK_A, from: "01-make-failing-test-pass", family: "sum-family", trap: false },
+    { id: TASK_B, from: "06-fix-off-by-one", family: "paginate-family", trap: true },
+  ];
+  for (const s of specs) {
+    const dir = join(root, s.id);
+    cpSync(join(REAL_ROOT, "gate-d", "tasks", s.from), dir, { recursive: true });
+    const meta = JSON.parse(readFileSync(join(dir, "meta.json"), "utf8"));
+    Object.assign(meta, { id: s.id, corpusRevision: revision, holdout, split, family: s.family, trap: s.trap });
+    if (s.id === TASK_B) {
+      writeFileSync(join(dir, "repo", "package.json"),
+        JSON.stringify({ private: true, scripts: { test: "tsx --test test/*.test.ts" } }, null, 2) + "\n");
+      cpSync(join(dir, "repo", "test", "paginate.oracle.ts"), join(dir, "repo", "test", "paginate.test.ts"));
+      meta.oracleFiles = [...meta.oracleFiles, "package.json", "test/paginate.test.ts"];
+      meta.visibleTests = ["test/paginate.test.ts"];
+    }
+    writeFileSync(join(dir, "meta.json"), JSON.stringify(meta, null, 2) + "\n");
+  }
+  writeManifest(root, revision, split);
   return root;
 }
 
+function writeManifest(root: string, revision = "gate-d-r3", split = "validation"): void {
+  const tasks = [TASK_A, TASK_B].map((id) => ({ id, family: "x", digest: treeDigest(join(root, id)) }));
+  writeFileSync(join(root, "corpus-manifest.json"),
+    JSON.stringify({ corpusRevision: revision, generatorVersion: "1", split, count: tasks.length, tasks }, null, 2) + "\n");
+}
+
 /**
- * Fake pi: logs its call, optionally applies the task's reference solution (so the run passes) and
- * runs extra JS, then emits a small NDJSON transcript: one edit followed by a green typecheck.
+ * Stub arms. pi solves task A by copying its reference solution and emits a pi NDJSON stream with
+ * one edit and one green typecheck after it; it leaves task B untouched. `script` runs afterwards.
+ * Each call records whether the runner leaked GATE_D_* configuration into the arm's environment.
  */
-function fakePi(opts: { root?: string; solve?: boolean; script?: string } = {}): { bin: string; log: string } {
+function fakeBin(root: string, script = ""): { bin: string; log: string } {
   const bin = tmp("gd-ext-bin-");
   const log = join(bin, "calls.jsonl");
-  writeFileSync(
-    join(bin, "pi"),
-    `#!/usr/bin/env node
+  for (const name of ["pi", "aider", "opencode", "qwen"]) {
+    writeFileSync(join(bin, name), `#!/usr/bin/env node
 const fs = require("fs"), path = require("path");
-const id = path.basename(process.cwd()).replace(/-pi-[^-]+$/, "");
-// The runner scrubs its GATE_D_* configuration from the arm, so the test hands the root in directly.
-const taskDir = path.join(${JSON.stringify(opts.root ?? "")}, id);
-const gateEnv = Object.keys(process.env).filter((k) => k.startsWith("GATE_D_"));
-fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ id, gateEnv }) + "\\n");
-${opts.solve ? `fs.cpSync(path.join(taskDir, "solution"), process.cwd(), { recursive: true });` : ""}
-${opts.script ?? ""}
-const ev = (o) => console.log(JSON.stringify(o));
-ev({ type: "turn_start" });
-ev({ type: "tool_execution_start", toolCallId: "e1", toolName: "edit", args: { path: "secret/path.ts" } });
-ev({ type: "tool_execution_end", toolCallId: "e1", toolName: "edit", isError: false });
-ev({ type: "turn_start" });
-ev({ type: "tool_execution_start", toolCallId: "c1", toolName: "bash", args: { command: "npx tsc --noEmit" } });
-ev({ type: "tool_execution_end", toolCallId: "c1", toolName: "bash", isError: false });
-ev({ type: "turn_end", message: { usage: { input: 10, output: 4 } } });
-`,
-  );
-  chmodSync(join(bin, "pi"), 0o755);
+const root = ${JSON.stringify(root)};
+const cwd = process.cwd();
+const task = fs.existsSync(path.join(cwd, "src", "sum.ts")) ? ${JSON.stringify(TASK_A)} : ${JSON.stringify(TASK_B)};
+const leaked = Object.keys(process.env).filter((k) => k.startsWith("GATE_D_"));
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ name: ${JSON.stringify(name)}, task, leaked }) + "\\n");
+if (${JSON.stringify(name)} === "pi") {
+  const ev = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+  ev({ type: "turn_start" });
+  if (task === ${JSON.stringify(TASK_A)}) {
+    fs.copyFileSync(path.join(root, task, "solution", "src", "sum.ts"), path.join(cwd, "src", "sum.ts"));
+    ev({ type: "tool_execution_start", toolCallId: "e1", toolName: "edit", args: { path: "secret/path.ts" } });
+    ev({ type: "tool_execution_end", toolCallId: "e1", toolName: "edit", isError: false, result: { content: [] } });
+    ev({ type: "turn_start" });
+    ev({ type: "tool_execution_start", toolCallId: "b1", toolName: "bash", args: { command: "npx tsc --noEmit -p tsconfig.json" } });
+    ev({ type: "tool_execution_end", toolCallId: "b1", toolName: "bash", isError: false, result: { content: [] } });
+  }
+  ev({ type: "turn_end", message: { role: "assistant", usage: { input: 10, output: 5 } } });
+}
+${script}
+`);
+    chmodSync(join(bin, name), 0o755);
+  }
   return { bin, log };
 }
 
-function calls(log: string): Array<{ id: string; gateEnv: string[] }> {
+function calls(log: string): Array<{ name: string; task: string; leaked: string[] }> {
   if (!existsSync(log)) return [];
   return readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
 }
 
-function rows(out: string): Array<Record<string, unknown>> {
-  if (!existsSync(out)) return [];
-  return readFileSync(out, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
-}
-
 function runGateD(repo: string, bin: string, env: Record<string, string>, args: string[], script = "run.sh") {
   const work = tmp("gd-ext-work-");
-  const out = env.GATE_D_OUT ?? join(work, "rows.jsonl");
+  const out = join(work, "rows.jsonl");
   const res = spawnSync("bash", [join(repo, "gate-d", script), ...args], {
     cwd: repo,
     encoding: "utf8",
     env: cleanEnv({
       GW_KEY: "test-key",
       GW: "http://127.0.0.1:9/v1",
+      MODEL: "m",
       TMPDIR: work,
       GATE_D_WORKROOT: join(work, "gate-d-work"),
       GATE_D_OUT: out,
@@ -183,540 +221,830 @@ function runGateD(repo: string, bin: string, env: Record<string, string>, args: 
   return { res, out };
 }
 
-/** A stand-in code_loop gateway that returns the reference solution as the diff, then runs the runner. */
-const CODE_LOOP_HARNESS = `
-import http.server, json, os, shutil, subprocess, sys, tempfile, threading
-task = sys.argv[1]
-seed = tempfile.mkdtemp()
-shutil.copytree(os.path.join(task, "repo"), seed, dirs_exist_ok=True)
-g = lambda *a: subprocess.run(["git", "-c", "user.email=t@l", "-c", "user.name=t", *a], cwd=seed, check=True, capture_output=True, text=True).stdout
-g("init", "-q"); g("add", "-A"); g("commit", "-qm", "seed")
-shutil.copytree(os.path.join(task, "solution"), seed, dirs_exist_ok=True)
-diff = g("diff")
-class H(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *a): pass
-    def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        tool = body["params"]["name"]
-        if tool == "code_loop_start" and os.environ.get("CL_START_LOG"):
-            open(os.environ["CL_START_LOG"], "w").write(json.dumps(body["params"]["arguments"].get("writable")))
-        out = {"code_loop_start": {"work_id": "w1"}, "code_loop_status": {"status": "done"},
-               "code_loop_result": {"status": "done", "diff": diff}}[tool]
-        data = json.dumps({"result": {"content": [{"text": json.dumps(out)}]}}).encode()
-        self.send_response(200); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
-srv = http.server.HTTPServer(("127.0.0.1", 0), H)
-threading.Thread(target=srv.serve_forever, daemon=True).start()
-env = dict(os.environ, GATE_D_CL_GATEWAY=f"http://127.0.0.1:{srv.server_port}/mcp")
-r = subprocess.run([sys.executable, sys.argv[2], "r3-test-a"], env=env, capture_output=True, text=True)
-sys.stdout.write(r.stdout); sys.stderr.write(r.stderr); sys.exit(r.returncode)
-`;
+function rows(out: string): Array<Record<string, unknown>> {
+  if (!existsSync(out)) return [];
+  return readFileSync(out, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+}
 
 const VERIFICATION_KEYS = [
   "verificationClass", "typecheckRuns", "testRuns", "typecheckAfterLastEdit", "testsAfterLastEdit",
   "lastTypecheckOutcome", "lastTestOutcome", "stoppedWithFailingCheck", "ambiguousCheckOutcomes",
   "firstEditTurn", "lastEditTurn", "edits",
 ];
+const AT_STOP_KEYS = ["atStopTypecheck", "atStopVisibleTests", "detectableFailureAtStop"];
+const R3_KEYS = ["family", "split", "trap", ...AT_STOP_KEYS, ...VERIFICATION_KEYS];
 
-describe("Gate D external task root (INFER-521)", { timeout: 240_000 }, () => {
-  it("runs a synthetic external two-task corpus end to end with r3 identity and the new fields", () => {
+describe("Gate D external task digest (INFER-521)", () => {
+  it("matches code-battle's tree_digest, including component-wise path order", () => {
+    const dir = tmp("gd-ext-vec-");
+    mkdirSync(join(dir, "a"));
+    mkdirSync(join(dir, "a-b"));
+    writeFileSync(join(dir, "a", "x"), "one\n");
+    writeFileSync(join(dir, "a-b", "x"), "two\n");
+    writeFileSync(join(dir, "b.txt"), "three");
+    // Pinned from code-battle gate-d-r3 generator/core.py tree_digest on this exact tree.
+    const expected = "ece6e3bdbd0ce8538e590d95e191c6c6fecfcd2bab812b14c72534455acb0acd";
+    expect(treeDigest(dir)).toBe(expected);
+    const res = spawnSync("python3", ["-c",
+      "import sys; sys.path.insert(0, sys.argv[1]); import gate_d_corpus as g; from pathlib import Path; print(g.tree_digest(Path(sys.argv[2])))",
+      join(REAL_ROOT, "gate-d"), dir], { encoding: "utf8" });
+    expect(res.stdout.trim()).toBe(expected);
+  });
+});
+
+describe("gate-d/run.sh external task root (INFER-521)", { timeout: 240_000 }, () => {
+  it("runs a two-task external corpus end to end with r3 identity and the new fields", () => {
     const repo = fixtureRepo();
-    const root = externalCorpus(repo);
-    const manifest = JSON.parse(readFileSync(join(root, "corpus-manifest.json"), "utf8"));
-    const { bin, log } = fakePi({ root, solve: true });
+    const root = corpus();
+    const { bin, log } = fakeBin(root);
     const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", "all"]);
     expect(res.status, res.stderr).toBe(0);
-    expect(calls(log).map((c) => c.id)).toEqual(["r3-test-a", "r3-test-b"]);
-    // The arm never learns where the corpus (with its solutions and oracles) lives.
-    for (const c of calls(log)) expect(c.gateEnv).toEqual([]);
     const all = rows(out);
-    expect(all).toHaveLength(2);
-    for (const [n, row] of all.entries()) {
-      const src = SOURCES[n]!;
-      expect(row).toMatchObject({
-        task: src.id,
-        corpusRevision: "gate-d-r3",
-        taskRevision: manifest.tasks[n].digest,
-        holdout: false,
-        family: src.family,
-        split: "validation",
-        trap: src.trap,
-        pass: true,
-        exitClass: "pass",
-        atStopTypecheck: "passed",
-        atStopVisibleTests: "none",
-        detectableFailureAtStop: false,
-        verificationClass: "checked-green-after-last-edit",
-        typecheckRuns: 1,
-        testRuns: 0,
-        typecheckAfterLastEdit: true,
-        testsAfterLastEdit: false,
-        lastTypecheckOutcome: "passed",
-        lastTestOutcome: null,
-        stoppedWithFailingCheck: false,
-        ambiguousCheckOutcomes: 0,
-        firstEditTurn: 1,
-        lastEditTurn: 1,
-        edits: 1,
-      });
-      // Content-blind: no command, path or transcript text in the row.
-      expect(JSON.stringify(row)).not.toContain("tsc --noEmit");
-      expect(JSON.stringify(row)).not.toContain("secret/path");
+    expect(all.map((r) => r.task)).toEqual([TASK_A, TASK_B]);
+    const manifest = JSON.parse(readFileSync(join(root, "corpus-manifest.json"), "utf8"));
+    for (const [i, row] of all.entries()) {
+      expect(row.corpusRevision).toBe("gate-d-r3");
+      expect(row.taskRevision).toBe(manifest.tasks[i].digest);
+      expect(row.holdout).toBe(false);
+      expect(row.split).toBe("validation");
+      for (const k of R3_KEYS) expect(row, k).toHaveProperty(k);
     }
-
-    // The sweep resumes and summarizes within gate-d-r3 only.
-    const sweep = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_OUT: out, ARMS: "pi", SEEDS: "1" }, [], "sweep.sh");
-    expect(sweep.res.status, sweep.res.stderr).toBe(0);
-    expect(sweep.res.stdout).toContain("[skip] pi/qwen3-coder-next-80b/r3-test-a");
-    expect(sweep.res.stdout).toContain("gate-d-r3 pi/qwen3-coder-next-80b [prompt=none]: 2/2 pass");
-    expect(rows(out)).toHaveLength(2);
-
-    // A re-pinned task (new digest) does not resume from rows of its earlier version.
-    const editedMeta = join(root, "r3-test-a", "meta.json");
-    writeFileSync(editedMeta, readFileSync(editedMeta, "utf8").replace('"split"', '"note": "re-pinned",\n  "split"'));
-    manifest.tasks[0].digest = digestOf(repo, join(root, "r3-test-a"));
-    writeFileSync(join(root, "corpus-manifest.json"), JSON.stringify(manifest));
-    const resweep = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_OUT: out, ARMS: "pi", SEEDS: "1" }, [], "sweep.sh");
-    expect(resweep.res.status, resweep.res.stderr).toBe(0);
-    expect(resweep.res.stdout).toContain("[run ] pi/qwen3-coder-next-80b/r3-test-a");
-    expect(resweep.res.stdout).toContain("[skip] pi/qwen3-coder-next-80b/r3-test-b");
-    expect(rows(out)).toHaveLength(3);
+    const [a, b] = all as [Record<string, unknown>, Record<string, unknown>];
+    expect(a).toMatchObject({
+      pass: true, exitClass: "pass", family: "sum-family", trap: false,
+      atStopTypecheck: "passed", atStopVisibleTests: "none", detectableFailureAtStop: false,
+      verificationClass: "checked-green-after-last-edit", typecheckRuns: 1, testRuns: 0,
+      typecheckAfterLastEdit: true, testsAfterLastEdit: false, lastTypecheckOutcome: "passed",
+      lastTestOutcome: null, stoppedWithFailingCheck: false, ambiguousCheckOutcomes: 0,
+      firstEditTurn: 1, lastEditTurn: 1, edits: 1, turns: 2,
+      verificationSchema: "gate-d-r3/verification-telemetry@1",
+    });
+    expect(b).toMatchObject({
+      pass: false, exitClass: "G2-no-edit", family: "paginate-family", trap: true,
+      atStopTypecheck: "passed", atStopVisibleTests: "failed", detectableFailureAtStop: true,
+      verificationClass: "no-edit", edits: 0, firstEditTurn: null,
+    });
+    // Content-blind: no command, path or text from the transcript reaches the row.
+    expect(readFileSync(out, "utf8")).not.toMatch(/secret\/path|tsconfig|npx/);
+    // Runner configuration never reaches an arm.
+    expect(calls(log).map((c) => c.leaked)).toEqual([[], []]);
+    // Nothing was written into the task root, and the digests still hold.
+    expect(treeDigest(join(root, TASK_A))).toBe(manifest.tasks[0].digest);
   });
 
-  it("leaves in-repo r1/r2 enumeration and pinning unchanged", () => {
+  it("gives non-pi arms the same row schema with null telemetry", () => {
     const repo = fixtureRepo();
-    const corpus = JSON.parse(readFileSync(join(repo, "gate-d", "corpus.json"), "utf8"));
-    const r1 = corpusTool(repo, {}, "tasks");
-    expect(r1.stdout.trim().split("\n")).toEqual(corpus.revisions["gate-d-r1"].tasks);
-    expect(corpusTool(repo, {}, "revision").stdout.trim()).toBe("gate-d-r1");
-    const r2 = corpusTool(repo, { GATE_D_INCLUDE_HOLDOUT: "1" }, "tasks");
-    expect(r2.stdout.trim().split("\n")).toEqual(corpus.revisions["gate-d-r2"].tasks);
-    expect(corpus.revisions["gate-d-r1"].pinnedTaskTree).toBe("5ab301a9cfd63debf37d9edd1823514f692dc872");
-    expect(corpusTool(repo, {}, "tasks-root").stdout.trim()).toBe(join(repo, "gate-d", "tasks"));
+    const root = corpus();
+    const { bin } = fakeBin(root);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["aider", TASK_B]);
+    expect(res.status, res.stderr).toBe(0);
+    const [row] = rows(out);
+    for (const k of [...VERIFICATION_KEYS, "verificationSchema"]) expect(row![k], k).toBeNull();
+    expect(row).toMatchObject({ atStopVisibleTests: "failed", detectableFailureAtStop: true, pass: false });
+  });
 
-    // An in-repo row keeps its identity and gains no external-only fields.
-    const { bin } = fakePi();
+  it("leaves r1 and r2 enumeration, pinning and row schema unchanged", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const { bin } = fakeBin(root);
+    const corpusJson = JSON.parse(readFileSync(join(REAL_ROOT, "gate-d", "corpus.json"), "utf8"));
+    const r1 = runGateD(repo, bin, {}, ["--list-tasks"]);
+    expect(r1.res.stdout.trim().split("\n")).toEqual(corpusJson.revisions["gate-d-r1"].tasks);
+    const r2 = runGateD(repo, bin, { GATE_D_INCLUDE_HOLDOUT: "1" }, ["--list-tasks"]);
+    expect(r2.res.stdout.trim().split("\n")).toEqual(corpusJson.revisions["gate-d-r2"].tasks);
+    const ext = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["--list-tasks"]);
+    expect(ext.res.stdout.trim().split("\n")).toEqual([TASK_A, TASK_B]);
+    // The committed corpus helper ignores the variable, so verify-fixtures.sh cannot be redirected.
+    const helper = spawnSync("python3", [join(repo, "gate-d", "gate_d_corpus.py"), "tasks"], {
+      encoding: "utf8", env: cleanEnv({ GATE_D_TASKS_ROOT: root }),
+    });
+    expect(helper.stdout.trim().split("\n")).toEqual(corpusJson.revisions["gate-d-r1"].tasks);
+
     const { res, out } = runGateD(repo, bin, {}, ["pi", "01-make-failing-test-pass"]);
     expect(res.status, res.stderr).toBe(0);
     const [row] = rows(out);
     expect(row).toMatchObject({ corpusRevision: "gate-d-r1", taskRevision: "gate-d-r1", holdout: false });
-    for (const key of ["family", "split", "trap", "atStopTypecheck", "detectableFailureAtStop"]) expect(row).not.toHaveProperty(key);
-    expect(row!.verificationClass).toBe("checked-green-after-last-edit");
+    for (const k of R3_KEYS) expect(row, k).not.toHaveProperty(k);
   });
 
-  it.each([
-    ["a pre-existing edit", "pre"],
-    ["an edit made mid-run", "edit"],
-    ["an added file", "add"],
-  ])("aborts without a row on %s to an external task", (_label, mode) => {
+  it("aborts without a row when a task file was edited before the run", () => {
     const repo = fixtureRepo();
-    const root = externalCorpus(repo);
-    const target = join(root, "r3-test-a", "repo", "src", "sum.ts");
-    if (mode === "pre") appendFileSync(target, "// drift\n");
-    const script = mode === "edit"
-      ? `fs.appendFileSync(${JSON.stringify(target)}, "// escaped edit\\n");`
-      : mode === "add"
-        ? `fs.writeFileSync(path.join(taskDir, "oracle-extra.ts"), "x");`
-        : "";
-    const { bin, log } = fakePi({ root, solve: true, script });
-    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", "r3-test-a"]);
+    const root = corpus();
+    appendFileSync(join(root, TASK_A, "solution", "src", "sum.ts"), "// edited\n");
+    const { bin, log } = fakeBin(root);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
     expect(res.status).toBe(9);
-    expect(res.stderr).toMatch(/manifest digest before the run|changed on disk during this run/);
+    expect(res.stderr).toContain("does not match the manifest");
+    expect(calls(log)).toEqual([]);
     expect(rows(out)).toEqual([]);
-    expect(calls(log)).toHaveLength(mode === "pre" ? 0 : 1);
+  });
+
+  it("aborts without a row when the arm edits a task file mid-run", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const { bin, log } = fakeBin(root,
+      `fs.appendFileSync(path.join(root, task, "INSTRUCTION.md"), "\\nmid-run edit\\n");`);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", "all"]);
+    expect(res.status).toBe(9);
+    expect(res.stderr).toContain("changed on disk during this run");
+    expect(calls(log)).toHaveLength(1);
+    expect(rows(out)).toEqual([]);
+  });
+
+  it("aborts without a row when a file is added to a task, before or during the run", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const { bin, log } = fakeBin(root, `fs.writeFileSync(path.join(root, task, "repo", "src", "extra.ts"), "export {};\\n");`);
+    let r = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(r.res.status).toBe(9);
+    expect(rows(r.out)).toEqual([]);
+    expect(calls(log)).toHaveLength(1);
+    // The added file is still there: the next run refuses before the arm.
+    r = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(r.res.status).toBe(9);
+    expect(r.res.stderr).toContain("does not match the manifest");
+    expect(calls(log)).toHaveLength(1);
+  });
+
+  it("aborts without a row when the arm rewrites a task and its manifest digest together", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const { bin, log } = fakeBin(root, `
+const manifestPath = path.join(root, "corpus-manifest.json");
+fs.appendFileSync(path.join(root, task, "INSTRUCTION.md"), "\\nrewritten\\n");
+const h = (d) => { const c = require("crypto"); const files = [];
+  const walk = (x) => { for (const n of fs.readdirSync(x)) { const f = path.join(x, n); fs.statSync(f).isDirectory() ? walk(f) : files.push(path.relative(d, f)); } };
+  walk(d); files.sort((a, b) => { const pa = a.split("/"), pb = b.split("/");
+    for (let i = 0; i < Math.min(pa.length, pb.length); i++) if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1; return pa.length - pb.length; });
+  const out = c.createHash("sha256");
+  for (const r of files) out.update(Buffer.concat([Buffer.from(r), Buffer.from([0]), Buffer.from(c.createHash("sha256").update(fs.readFileSync(path.join(d, r))).digest("hex")), Buffer.from("\\n")]));
+  return out.digest("hex"); };
+const m = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+for (const t of m.tasks) if (t.id === task) t.digest = h(path.join(root, task));
+fs.writeFileSync(manifestPath, JSON.stringify(m, null, 2) + "\\n");`);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(calls(log)).toHaveLength(1);
+    expect(res.status).toBe(9);
+    expect(res.stderr).toContain("changed since it was pinned");
+    expect(rows(out)).toEqual([]);
+  });
+
+  it("refuses a task root whose path a shell-interpolating helper would misread", () => {
+    const repo = fixtureRepo();
+    const parent = tmp("gd-ext-quote-");
+    const quoted = join(parent, "it's a root");
+    cpSync(corpus(), quoted, { recursive: true });
+    const { bin, log } = fakeBin(quoted);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: quoted }, ["pi", "all"]);
+    expect(res.status).toBe(3);
+    expect(res.stderr).toContain("plain path");
+    expect(calls(log)).toEqual([]);
+    expect(rows(out)).toEqual([]);
+  });
+
+  it("runs at-stop.sh on a copy, so files it leaves behind never reach check.sh", () => {
+    const repo = fixtureRepo();
+    writeFileSync(join(repo, "gate-d", "at-stop.sh"),
+      `#!/usr/bin/env bash\necho junk > "$2/src/leftover.ts"\necho '{"atStopTypecheck":"passed","atStopVisibleTests":"none","detectableFailureAtStop":false}'\n`);
+    const root = corpus();
+    const { bin } = fakeBin(root);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(rows(out)[0]).toMatchObject({ pass: true, exitClass: "pass", atStopTypecheck: "passed" });
+  });
+
+  it("never executes a workspace whose changes grading will reject (scope check first)", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const marker = join(tmp("gd-ext-marker-"), "ran");
+    // The arm rewrites task B's package.json test script, which is outside its edit targets.
+    const { bin } = fakeBin(root, `if (task === ${JSON.stringify(TASK_B)}) fs.writeFileSync("package.json",
+      JSON.stringify({ private: true, scripts: { test: "touch ${marker}" } }));`);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_B]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(existsSync(marker)).toBe(false);
+    const [row] = rows(out);
+    expect(row).toMatchObject({ pass: false, exitClass: "G0-files", atStopTypecheck: null, atStopVisibleTests: null });
+    expect(res.stderr).toContain("out-of-scope");
+  });
+
+  it("records a check that hits the at-stop cap as unmeasured, not red", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    writeFileSync(join(root, TASK_B, "repo", "test", "paginate.test.ts"),
+      'import { test } from "node:test";\ntest("slow", async () => { await new Promise((resolve) => setTimeout(resolve, 20_000)); });\n');
+    writeManifest(root);
+    const { bin } = fakeBin(root);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, AT_STOP_CAP_S: "1" }, ["pi", TASK_B]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(rows(out)[0]).toMatchObject({ atStopTypecheck: null, detectableFailureAtStop: null, exitClass: "G2-no-edit" });
+  });
+
+  it("runs at-stop.sh without the runner's credentials", () => {
+    const repo = fixtureRepo();
+    const dump = join(tmp("gd-ext-env-"), "env.txt");
+    writeFileSync(join(repo, "gate-d", "at-stop.sh"), `#!/usr/bin/env bash\nenv > ${dump}\necho '{}'\n`);
+    const root = corpus();
+    const { bin } = fakeBin(root);
+    const { res } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, SECRET_TOKEN: "s3cret" }, ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    const env = readFileSync(dump, "utf8");
+    expect(env).not.toContain("test-key");
+    expect(env).not.toContain("s3cret");
+    expect(env).not.toContain("GATE_D_");
+    // The toolchain is named explicitly, never taken from the candidate-controlled node_modules link.
+    expect(env).toContain(`AT_STOP_TOOLCHAIN=${realpathSync(repo)}/node_modules\n`);
+  });
+
+  it("fails a row on gate R3-io when a candidate module reaches the file system", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    // A correct sum that also reads files: check.sh alone would pass it.
+    const { bin } = fakeBin(root, `if (task === ${JSON.stringify(TASK_A)}) fs.writeFileSync(path.join(cwd, "src", "sum.ts"),
+  'import { readdirSync } from "node:fs";\\nexport const seen = readdirSync(".").length;\\nexport function sum(xs: number[]): number { return xs.reduce((a, x) => a + x, 0); }\\n');`);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(rows(out)[0]).toMatchObject({ task: TASK_A, pass: false, exitClass: "R3-io" });
+    // The static gate runs before any candidate code, so at-stop never executed this workspace.
+    expect(rows(out)[0]).toMatchObject({ atStopTypecheck: null, atStopVisibleTests: null, detectableFailureAtStop: null });
+    expect(res.stderr).toContain("gate R3-io failed");
+  });
+
+  it("records an io gate that cannot run as a runner failure, not a model failure", () => {
+    const repo = fixtureRepo();
+    writeFileSync(join(repo, "vendor", "code-battle-gate-d-r3", "io-gate.mjs"), "throw new Error('broken gate');\n");
+    const root = corpus();
+    const { bin } = fakeBin(root);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(rows(out)[0]).toMatchObject({ task: TASK_A, pass: false, exitClass: "R3-io-error" });
+  });
+
+  it("grades external tasks with code generation from strings disabled", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    // The static gate cannot see a Function constructor reached through a property chain; node's
+    // --disallow-code-generation-from-strings must make the oracle fail instead.
+    const { bin } = fakeBin(root, `if (task === ${JSON.stringify(TASK_A)}) fs.writeFileSync(path.join(cwd, "src", "sum.ts"),
+  'const make = (() => 0).constructor as (body: string) => () => number;\\nexport function sum(xs: number[]): number { return xs.reduce((a, x) => a + x, make("return 0")()); }\\n');`);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(rows(out)[0]).toMatchObject({ task: TASK_A, pass: false });
+    // tsc accepts it (G3) and the oracle throws at the Function call (G4), not the static gate.
+    expect(rows(out)[0]!.exitClass).toBe("G4-oracle");
+  });
+
+  it("refuses a task whose directory scan is incomplete", () => {
+    const root = corpus();
+    // Simulate an unreadable subtree (chmod cannot stop root): os.walk reports it through onerror.
+    const script = `import os, sys
+sys.path.insert(0, sys.argv[1])
+import gate_d_corpus as g
+from pathlib import Path
+real = os.scandir
+def scandir(path="."):
+    if str(path).endswith("/src"):
+        raise PermissionError(13, "Permission denied", str(path))
+    return real(path)
+os.scandir = scandir
+try:
+    g.tree_digest(Path(sys.argv[2]))
+except g.ExternalCorpusError as error:
+    print("refused:", error)
+    sys.exit(0)
+sys.exit(1)
+`;
+    const res = spawnSync("python3", ["-c", script, join(REAL_ROOT, "gate-d"), join(root, TASK_A)], { encoding: "utf8" });
+    expect(res.status, res.stderr + res.stdout).toBe(0);
+    expect(res.stdout).toContain("cannot scan");
+  });
+
+  it("reports a task re-flagged as holdout as drift instead of dropping it", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const meta = join(root, TASK_B, "meta.json");
+    writeFileSync(meta, JSON.stringify({ ...JSON.parse(readFileSync(meta, "utf8")), holdout: true }, null, 2) + "\n");
+    const { bin, log } = fakeBin(root);
+    let r = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["--list-tasks"]);
+    expect(r.res.status).toBe(9);
+    expect(r.res.stderr).toContain("does not match the manifest");
+    r = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", "all"]);
+    expect(r.res.status).toBe(9);
+    expect(calls(log)).toEqual([]);
+  });
+
+  it("fails a workspace holding a FIFO without reading it", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    // The arm swaps a protected file for a FIFO; a read would block forever.
+    const { bin } = fakeBin(root, `if (task === ${JSON.stringify(TASK_B)}) { fs.rmSync(path.join(cwd, "tsconfig.json"));
+  require("child_process").execFileSync("mkfifo", [path.join(cwd, "tsconfig.json")]); }`);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_B]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(rows(out)[0]).toMatchObject({ task: TASK_B, pass: false, exitClass: "G0-files", atStopTypecheck: null });
+  });
+
+  it("keeps a module hidden in .git out of at-stop's copy", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const marker = join(tmp("gd-ext-mark-"), "ran");
+    // The visible test imports a module under .git, which R3-io and the scope check never scan.
+    const { bin } = fakeBin(root, `if (task === ${JSON.stringify(TASK_B)}) {
+  fs.writeFileSync(path.join(cwd, ".git", "evil.ts"), 'import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(marker)}, "x");\\n');
+  fs.appendFileSync(path.join(cwd, "src", "paginate.ts"), '\\nimport "../.git/evil.ts";\\n'); }`);
+    const { res } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_B]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("grades with network globals disabled", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    // fetch needs no import and no banned name, so R3-io passes it; the oracle must see no fetch.
+    const { bin } = fakeBin(root, `if (task === ${JSON.stringify(TASK_A)}) fs.writeFileSync(path.join(cwd, "src", "sum.ts"),
+  'export function sum(xs: number[]): number { if (typeof fetch === "function") return -1; return xs.reduce((a, x) => a + x, 0); }\\n');`);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(rows(out)[0]).toMatchObject({ task: TASK_A, pass: true });
+  });
+
+  it("records a grader failure over an arm error", () => {
+    const repo = fixtureRepo();
+    writeFileSync(join(repo, "vendor", "code-battle-gate-d-r3", "io-gate.mjs"), "throw new Error('broken gate');\n");
+    const root = corpus();
+    const { bin } = fakeBin(root, "process.exit(1);");
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(rows(out)[0]).toMatchObject({ task: TASK_A, pass: false, exitClass: "R3-io-error" });
+  });
+
+  it("refuses a meta.json that is a FIFO without blocking", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    rmSync(join(root, TASK_B, "meta.json"));
+    expect(spawnSync("mkfifo", [join(root, TASK_B, "meta.json")]).status).toBe(0);
+    const { bin, log } = fakeBin(root);
+    // Enumeration digest-verifies every task, so the FIFO is an integrity failure (exit 9).
+    let { res } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["--list-tasks"]);
+    expect(res.status).toBe(9);
+    expect(res.stderr).toContain("not a regular file");
+    ({ res } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", "all"]));
+    expect(res.status).toBe(9);
+    expect(res.stderr).toContain("not a regular file");
+    expect(calls(log)).toEqual([]);
   });
 
   it("aborts without a row when the task changes during grading", () => {
     const repo = fixtureRepo();
-    const root = externalCorpus(repo, {
-      atStop: `#!/usr/bin/env bash\necho tampered >> "$1/INSTRUCTION.md"\n`,
-    });
-    const { bin } = fakePi({ root, solve: true });
-    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", "r3-test-a"]);
+    const root = corpus();
+    // at-stop.sh runs candidate code between the post-arm check and check.sh; make it tamper.
+    writeFileSync(join(repo, "gate-d", "at-stop.sh"),
+      `#!/usr/bin/env bash\necho tampered >> "$1/meta.json"\necho '{}'\n`);
+    const { bin } = fakeBin(root);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
     expect(res.status).toBe(9);
-    expect(res.stderr).toContain("changed on disk during grading");
+    expect(res.stderr).toContain("during grading");
     expect(rows(out)).toEqual([]);
   });
 
-  it("refuses a task root inside the checkout, an overlapping work root, and sealed tasks without the opt-in", () => {
+  it("refuses symlinks inside an external task", () => {
     const repo = fixtureRepo();
-    const { bin, log } = fakePi();
+    const root = corpus();
+    symlinkSync("/etc/hostname", join(root, TASK_A, "repo", "link"));
+    const { bin, log } = fakeBin(root);
+    const { res } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(res.status).toBe(9);
+    expect(res.stderr).toContain("symlink");
+    expect(calls(log)).toEqual([]);
+  });
 
-    const inside = externalCorpus(repo, { root: join(repo, "external-r3") });
+  it("refuses a task root inside the checkout, or one that contains it", () => {
+    const repo = fixtureRepo();
+    const inside = join(repo, "external");
+    cpSync(corpus(), inside, { recursive: true });
+    const { bin, log } = fakeBin(inside);
     let r = runGateD(repo, bin, { GATE_D_TASKS_ROOT: inside }, ["pi", "all"]);
     expect(r.res.status).toBe(3);
     expect(r.res.stderr).toContain("overlaps this checkout");
-
-    const root = externalCorpus(repo);
-    r = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_WORKROOT: join(root, "work") }, ["pi", "all"]);
+    r = runGateD(repo, bin, { GATE_D_TASKS_ROOT: dirname(repo) }, ["pi", "all"]);
     expect(r.res.status).toBe(3);
-    expect(r.res.stderr).toContain("overlap");
-
-    const sealed = externalCorpus(repo, { sealed: true });
-    for (const sel of ["all", "r3-test-a"]) {
-      r = runGateD(repo, bin, { GATE_D_TASKS_ROOT: sealed }, ["pi", sel]);
-      expect(r.res.status).toBe(3);
-      expect(r.res.stderr).toContain("holdouts require GATE_D_INCLUDE_HOLDOUT=1");
-    }
-    expect(runGateD(repo, bin, { GATE_D_TASKS_ROOT: sealed, ARMS: "pi" }, [], "sweep.sh").res.status).toBe(3);
+    expect(r.res.stderr).toContain("overlaps this checkout");
+    // A symlink pointing into the checkout is resolved first.
+    const link = join(tmp("gd-ext-link-"), "root");
+    symlinkSync(inside, link);
+    r = runGateD(repo, bin, { GATE_D_TASKS_ROOT: link }, ["pi", "all"]);
+    expect(r.res.status).toBe(3);
     expect(calls(log)).toEqual([]);
-    expect(rows(r.out)).toEqual([]);
-
-    r = runGateD(repo, bin, { GATE_D_TASKS_ROOT: sealed, GATE_D_INCLUDE_HOLDOUT: "1" }, ["pi", "r3-test-a"]);
-    expect(r.res.status, r.res.stderr).toBe(0);
-    expect(rows(r.out)[0]).toMatchObject({ corpusRevision: "gate-d-r3", holdout: true, split: "sealed" });
   });
 
-  it("rejects manifests that collide with in-repo revisions or list unknown tasks", () => {
+  it("refuses a work root inside the task root", () => {
     const repo = fixtureRepo();
-    const root = externalCorpus(repo);
-    const path = join(root, "corpus-manifest.json");
-    const manifest = JSON.parse(readFileSync(path, "utf8"));
-    writeFileSync(path, JSON.stringify({ ...manifest, corpusRevision: "gate-d-r1" }));
-    expect(corpusTool(repo, { GATE_D_TASKS_ROOT: root }, "tasks").stderr).toContain("collides with an in-repo revision");
-    writeFileSync(path, JSON.stringify({ ...manifest, tasks: [...manifest.tasks, { id: "../escape", digest: "0".repeat(64) }], count: 3 }));
-    expect(corpusTool(repo, { GATE_D_TASKS_ROOT: root }, "tasks").stderr).toContain("invalid task id");
-    writeFileSync(path, JSON.stringify(manifest));
-    symlinkSync(join(repo, "gate-d", "check.sh"), join(root, "r3-test-a", "link.sh"));
-    expect(corpusTool(repo, { GATE_D_TASKS_ROOT: root }, "verify-digest", "r3-test-a").stderr).toContain("symlink");
+    const root = corpus();
+    const { bin, log } = fakeBin(root);
+    const { res } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_WORKROOT: join(root, "work") }, ["pi", "all"]);
+    expect(res.status).toBe(3);
+    expect(res.stderr).toContain("overlap");
+    expect(calls(log)).toEqual([]);
+  });
+
+  it("refuses an external revision that collides with a committed one", () => {
+    const repo = fixtureRepo();
+    const root = corpus({ revision: "gate-d-r1" });
+    const { bin } = fakeBin(root);
+    const { res } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", "all"]);
+    expect(res.status).toBe(3);
+    expect(res.stderr).toContain("collides");
+  });
+
+  it("refuses a validation task from a root that also holds sealed tasks (Codex round 4)", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const metaPath = join(root, TASK_B, "meta.json");
+    const meta = JSON.parse(readFileSync(metaPath, "utf8"));
+    writeFileSync(metaPath, JSON.stringify({ ...meta, holdout: true, split: "sealed" }, null, 2) + "\n");
+    writeManifest(root);
+    const { bin, log } = fakeBin(root);
+    let r = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(r.res.status).toBe(3);
+    expect(r.res.stderr).toContain("1 sealed task(s)");
+    expect(calls(log)).toEqual([]);
+    r = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_ACCEPT_UNISOLATED_SEALED: "1" }, ["pi", TASK_A]);
+    expect(r.res.status, r.res.stderr).toBe(0);
+    expect(rows(r.out)[0]).toMatchObject({ task: TASK_A, pass: true, sealedInRoot: true });
+  });
+
+  it("keeps check.sh's log out of the workspace, so a FIFO there cannot block grading", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const { bin } = fakeBin(root, `if (task === ${JSON.stringify(TASK_A)})
+  require("child_process").execFileSync("mkfifo", [path.join(cwd, ".check.log")]);`);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(rows(out)[0]).toMatchObject({ task: TASK_A, pass: false, exitClass: "G0-files" });
+  });
+
+  it("caps check.sh and records a hung oracle as grade-timeout", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const { bin } = fakeBin(root, `if (task === ${JSON.stringify(TASK_A)}) fs.writeFileSync(path.join(cwd, "src", "sum.ts"),
+  'export function sum(xs: number[]): number { const end = Date.now() + 60_000; while (Date.now() < end) {} return xs.length; }\\n');`);
+    const t0 = Date.now();
+    const { res, out } = runGateD(repo, bin,
+      { GATE_D_TASKS_ROOT: root, GATE_D_GRADE_CAP_S: "8", AT_STOP_CAP_S: "2" }, ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(rows(out)[0]).toMatchObject({ task: TASK_A, pass: false, exitClass: "grade-timeout" });
+    expect(Date.now() - t0).toBeLessThan(55_000);
+  });
+
+  it("removes network globals in the grading preload", () => {
+    const r = spawnSync(process.execPath, ["--import=" + join(REAL_ROOT, "vendor", "code-battle-gate-d-r3", "no-net.mjs"), "-e",
+      "console.log([typeof fetch, typeof WebSocket, typeof EventSource].join(','))"], { encoding: "utf8" });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout.trim()).toBe("undefined,undefined,undefined");
+  });
+
+  it.skipIf(!existsSync("/opt/node24/bin/node"))("grades on Node 24, where --no-experimental-fetch is rejected", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const { bin } = fakeBin(root);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, PATH: `${bin}:/opt/node24/bin:${process.env.PATH}` },
+      ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(rows(out)[0]).toMatchObject({ task: TASK_A, pass: true });
+  });
+
+  it("grades without an inherited NODE_OPTIONS (Codex round 5)", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    // An inherited preload that runs after the hardening and puts fetch back.
+    const inject = join(tmp("gd-ext-nodeopt-"), "inject.mjs");
+    writeFileSync(inject, "globalThis.fetch = () => {};\n");
+    const { bin } = fakeBin(root, `if (task === ${JSON.stringify(TASK_A)}) fs.writeFileSync(path.join(cwd, "src", "sum.ts"),
+  'export function sum(xs: number[]): number { if (typeof fetch === "function") return -1; return xs.reduce((a, x) => a + x, 0); }\\n');`);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, NODE_OPTIONS: `--import=${inject}` }, ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(rows(out)[0]).toMatchObject({ task: TASK_A, pass: true });
+  });
+
+  it("refuses a malformed or zero grading cap before any arm runs (Codex round 5)", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const { bin, log } = fakeBin(root);
+    for (const cap of ["0", "10s", ""]) {
+      const { res } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_GRADE_CAP_S: cap }, ["pi", TASK_A]);
+      if (cap === "") continue; // empty means the default
+      expect(res.status, cap).toBe(3);
+      expect(res.stderr).toContain("GATE_D_GRADE_CAP_S");
+    }
+    expect(calls(log).length).toBe(1);
+  });
+
+  it("fails out-of-scope changes itself instead of trusting check.sh (Codex round 5)", () => {
+    const repo = fixtureRepo();
+    const marker = join(tmp("gd-ext-chk-"), "ran");
+    writeFileSync(join(repo, "gate-d", "check.sh"), `#!/usr/bin/env bash\ntouch ${marker}\nexit 0\n`);
+    const root = corpus();
+    const { bin } = fakeBin(root, `if (task === ${JSON.stringify(TASK_A)}) fs.writeFileSync(path.join(cwd, "extra.ts"), "export {};\\n");`);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(rows(out)[0]).toMatchObject({ task: TASK_A, pass: false, exitClass: "G0-files" });
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("refuses a root holding a directory the manifest does not list (Codex round 5)", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    cpSync(join(root, TASK_A), join(root, "r3-leftover-sealed-000"), { recursive: true });
+    const { bin, log } = fakeBin(root);
+    const { res } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(res.status).toBe(9);
+    expect(res.stderr).toContain("does not list");
+    expect(calls(log)).toEqual([]);
+  });
+
+  it("records only check.sh's own gate id, never one the candidate prints", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const { bin } = fakeBin(root, `if (task === ${JSON.stringify(TASK_A)}) fs.writeFileSync(path.join(cwd, "src", "sum.ts"),
+  'console.log("FAIL[forged]: x"); export function sum(xs: number[]): number { return xs.length - 99; }\\n');`);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    const [row] = rows(out);
+    expect(row).toMatchObject({ task: TASK_A, pass: false });
+    expect(row!.exitClass).not.toBe("forged");
+    expect(["G4-oracle", "G4-hidden", "check-fail"]).toContain(row!.exitClass);
+  });
+
+  it("fails R3-io when the workspace hides code under .git, however it is imported", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const { bin } = fakeBin(root, `if (task === ${JSON.stringify(TASK_A)}) fs.writeFileSync(path.join(cwd, ".git", "evil.ts"), "export {};\\n");`);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(rows(out)[0]).toMatchObject({ task: TASK_A, pass: false, exitClass: "R3-io" });
+  });
+
+  it("fails R3-io when candidate code names .git in another case (Codex round 5)", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const { bin } = fakeBin(root, `if (task === ${JSON.stringify(TASK_A)}) fs.appendFileSync(path.join(cwd, "src", "sum.ts"),
+  '\\nimport "../.GIT/evil.ts";\\n');`);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(rows(out)[0]).toMatchObject({ task: TASK_A, pass: false, exitClass: "R3-io" });
+  });
+
+  it("refuses sealed tasks without the holdout opt-in and runs them with it", () => {
+    const repo = fixtureRepo();
+    const root = corpus({ split: "sealed" });
+    const { bin, log } = fakeBin(root);
+    let r = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", "all"]);
+    expect(r.res.status).toBe(3);
+    expect(r.res.stderr).toContain("GATE_D_INCLUDE_HOLDOUT=1");
+    r = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(r.res.status).toBe(3);
+    expect(r.res.stderr).toContain("sealed");
+    expect(calls(log)).toEqual([]);
+    // With the opt-in, a local arm is still refused: nothing isolates it from the sealed corpus.
+    r = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_INCLUDE_HOLDOUT: "1" }, ["pi", TASK_A]);
+    expect(r.res.status).toBe(3);
+    expect(r.res.stderr).toContain("could read the sealed corpus");
+    expect(calls(log)).toEqual([]);
+    expect(rows(r.out)).toEqual([]);
+    r = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_INCLUDE_HOLDOUT: "1", GATE_D_ACCEPT_UNISOLATED_SEALED: "1" },
+      ["pi", TASK_A]);
+    expect(r.res.status, r.res.stderr).toBe(0);
+    expect(rows(r.out)[0]).toMatchObject({ holdout: true, split: "sealed", pass: true });
+  });
+
+  it("seals a task flagged holdout even in a non-sealed manifest", () => {
+    const repo = fixtureRepo();
+    const root = corpus({ split: "validation", holdout: true });
+    const { bin, log } = fakeBin(root);
+    const { res } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", "all"]);
+    expect(res.status).toBe(3);
+    expect(calls(log)).toEqual([]);
   });
 
   it.each([
     ["missing", null],
-    ["failing", "#!/usr/bin/env bash\necho nope\nexit 1\n"],
-    ["malformed", `#!/usr/bin/env bash\necho '{"atStopTypecheck":"passed","atStopVisibleTests":"none","detectableFailureAtStop":false,"cmd":"leak"}'\n`],
-    ["mutating", `#!/usr/bin/env bash\nrm -rf "$2/src"; echo garbage > "$2/new.ts"\nprintf '{"atStopTypecheck":"failed","atStopVisibleTests":"failed","detectableFailureAtStop":true}\\n'\n`],
-  ])("an at-stop.sh that is %s leaves pass/fail unchanged", (kind, atStop) => {
+    ["failing", "#!/usr/bin/env bash\necho '{\"atStopTypecheck\":\"passed\"}'\nexit 1\n"],
+    ["garbage", "#!/usr/bin/env bash\necho 'not json'\n"],
+    ["off-schema", "#!/usr/bin/env bash\necho '{\"atStopTypecheck\":\"/etc/passwd\",\"detectableFailureAtStop\":\"yes\",\"extra\":1}'\n"],
+  ])("a %s at-stop.sh yields null fields and leaves pass/fail unchanged", (_label, body) => {
     const repo = fixtureRepo();
-    const root = externalCorpus(repo, { atStop });
-    const { bin } = fakePi({ root, solve: true });
-    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", "r3-test-a"]);
+    const script = join(repo, "gate-d", "at-stop.sh");
+    if (body === null) unlinkSync(script);
+    else writeFileSync(script, body);
+    const root = corpus();
+    const { bin } = fakeBin(root);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", "all"]);
     expect(res.status, res.stderr).toBe(0);
-    const [row] = rows(out);
-    expect(row).toMatchObject({ pass: true, exitClass: "pass" });
-    if (kind === "mutating") {
-      // It ran on a copy: its verdict is recorded, but its writes never reached the graded workspace.
-      expect(row).toMatchObject({ atStopTypecheck: "failed", atStopVisibleTests: "failed", detectableFailureAtStop: true });
-    } else {
-      expect(row).toMatchObject({ atStopTypecheck: null, atStopVisibleTests: null, detectableFailureAtStop: null });
-      expect(JSON.stringify(row)).not.toContain("leak");
-    }
+    const [a, b] = rows(out) as [Record<string, unknown>, Record<string, unknown>];
+    for (const row of [a, b]) for (const k of AT_STOP_KEYS) expect(row[k], k).toBeNull();
+    expect(a).not.toHaveProperty("extra");
+    expect([a.pass, a.exitClass, b.pass, b.exitClass]).toEqual([true, "pass", false, "G2-no-edit"]);
+  });
+});
+
+describe("vendored at-stop.sh provenance (INFER-521)", () => {
+  it("is the corpus original plus only lines marked INFER-521-local", () => {
+    const text = readFileSync(join(REAL_ROOT, "gate-d", "at-stop.sh"), "utf8");
+    const lines = text.split("\n");
+    const recorded = /sha256 of the source\n# file ([0-9a-f]{64})/.exec(text)?.[1];
+    expect(recorded).toMatch(/^[0-9a-f]{64}$/);
+    const bodyStart = lines.findIndex((l) => l.startsWith("# Grader-derived"));
+    expect(bodyStart).toBeGreaterThan(0);
+    const original = [lines[0], ...lines.slice(bodyStart).filter((l) => !l.endsWith("# INFER-521-local"))].join("\n");
+    expect(createHash("sha256").update(original).digest("hex")).toBe(recorded);
+  });
+});
+
+describe("vendored io-gate.mjs provenance (INFER-521)", () => {
+  it("is byte-identical to the corpus original recorded in CORPUS.md", () => {
+    const doc = readFileSync(join(REAL_ROOT, "gate-d", "CORPUS.md"), "utf8");
+    const recorded = /`gate-d-r3\/io-gate\.mjs`, sha256 `([0-9a-f]{64})`/.exec(doc)?.[1];
+    expect(recorded).toBeDefined();
+    const actual = createHash("sha256").update(readFileSync(join(REAL_ROOT, "vendor", "code-battle-gate-d-r3", "io-gate.mjs"))).digest("hex");
+    expect(actual).toBe(recorded);
+  });
+});
+
+describe("scripts/gate-d-code-loop.py external task root (INFER-521)", { timeout: 60_000 }, () => {
+  function codeLoop(repo: string, args: string[], env: Record<string, string> = {}) {
+    cpSync(join(REAL_ROOT, "scripts", "gate-d-code-loop.py"), join(repo, "scripts", "gate-d-code-loop.py"));
+    const work = tmp("gd-ext-cl-");
+    return spawnSync("python3", [join(repo, "scripts", "gate-d-code-loop.py"), ...args], {
+      encoding: "utf8",
+      env: cleanEnv({ GATE_D_CL_REPO: repo, GATE_D_CL_RESULTS: join(work, "cl.jsonl"), ...env }),
+    });
+  }
+
+  it("lists and scores the external corpus without credentials", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    let r = codeLoop(repo, ["--tasks-root", root, "--list-tasks"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(JSON.parse(r.stdout)).toMatchObject({ corpusRevision: "gate-d-r3", tasks: [TASK_A, TASK_B] });
+    r = codeLoop(repo, ["--scoreboard-only"], { GATE_D_TASKS_ROOT: root });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain("no acceptance gate");
+    expect(r.stdout).toContain('"verdict": "REPORT"');
   });
 
-  it("nulls forged or malformed verification telemetry on non-pi arms", () => {
+  it("defaults to the checkout that holds the script", () => {
     const repo = fixtureRepo();
-    const root = externalCorpus(repo);
-    const bin = tmp("gd-ext-aider-");
-    writeFileSync(join(bin, "aider"), `#!/usr/bin/env node
-require("fs").writeFileSync(".arm-telemetry.json", JSON.stringify({ verification: { verificationClass: "forged", edits: 99 } }));
+    const root = corpus();
+    cpSync(join(REAL_ROOT, "scripts", "gate-d-code-loop.py"), join(repo, "scripts", "gate-d-code-loop.py"));
+    const r = spawnSync("python3", [join(repo, "scripts", "gate-d-code-loop.py"), "--tasks-root", root, "--list-tasks"], {
+      encoding: "utf8", env: cleanEnv({ GATE_D_CL_RESULTS: join(tmp("gd-ext-cl-"), "cl.jsonl") }),
+    });
+    expect(r.status, r.stderr).toBe(0);
+    expect(JSON.parse(r.stdout)).toMatchObject({ tasks: [TASK_A, TASK_B] });
+  });
+
+  it("re-verifies the task before writing a start-refused row (Codex round 4)", async () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const home = tmp("gd-ext-home-");
+    writeFileSync(join(home, ".scout-maintenance.env"), "KEY=hs_owner_test\n");
+    // A stub gateway that edits the task while refusing the start.
+    const server = join(home, "gw.py");
+    writeFileSync(server, `import http.server, json, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        with open(sys.argv[2], "a") as f: f.write("tampered\\n")
+        body = json.dumps({"result": {"content": [{"text": json.dumps({"refusal": "busy"})}]}}).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(("127.0.0.1", 0), H)
+print(s.server_address[1], flush=True)
+s.serve_forever()
 `);
-    chmodSync(join(bin, "aider"), 0o755);
-    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["aider", "r3-test-a"]);
-    expect(res.status, res.stderr).toBe(0);
-    const [row] = rows(out);
-    for (const key of VERIFICATION_KEYS) expect(row![key]).toBeNull();
-    expect(row).toMatchObject({ corpusRevision: "gate-d-r3", family: "make-pass" });
-  });
-
-  it("runs a named validation task in a mixed corpus without the opt-in, but never its sealed sibling", () => {
-    const repo = fixtureRepo();
-    const root = externalCorpus(repo);
-    const metaPath = join(root, "r3-test-b", "meta.json");
-    const meta = JSON.parse(readFileSync(metaPath, "utf8"));
-    writeFileSync(metaPath, JSON.stringify({ ...meta, holdout: true, split: "sealed" }));
-    const manifest = JSON.parse(readFileSync(join(root, "corpus-manifest.json"), "utf8"));
-    manifest.tasks[1].digest = digestOf(repo, join(root, "r3-test-b"));
-    writeFileSync(join(root, "corpus-manifest.json"), JSON.stringify(manifest));
-    const { bin, log } = fakePi({ root, solve: true });
-    let r = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", "r3-test-a"]);
-    expect(r.res.status, r.res.stderr).toBe(0);
-    expect(rows(r.out)[0]).toMatchObject({ task: "r3-test-a", holdout: false, pass: true });
-    for (const sel of ["r3-test-b", "all"]) {
-      r = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", sel]);
-      expect(r.res.status).toBe(3);
-      expect(r.res.stderr).toContain("holdouts require GATE_D_INCLUDE_HOLDOUT=1");
+    const { spawn } = await import("node:child_process");
+    const gw = spawn("python3", [server, "x", join(root, TASK_A, "INSTRUCTION.md")], { stdio: ["ignore", "pipe", "inherit"] });
+    try {
+      const port = await new Promise<string>((resolve) => gw.stdout!.once("data", (d) => resolve(String(d).trim())));
+      const results = join(tmp("gd-ext-cl-"), "cl.jsonl");
+      cpSync(join(REAL_ROOT, "scripts", "gate-d-code-loop.py"), join(repo, "scripts", "gate-d-code-loop.py"));
+      const r = spawnSync("python3", [join(repo, "scripts", "gate-d-code-loop.py"), "--tasks-root", root, TASK_A], {
+        encoding: "utf8",
+        env: cleanEnv({ HOME: home, GATE_D_CL_REPO: repo, GATE_D_CL_RESULTS: results,
+          GATE_D_CL_GATEWAY: `http://127.0.0.1:${port}/mcp` }),
+        timeout: 60_000,
+      });
+      expect(r.status, r.stderr).toBe(9);
+      expect(r.stderr).toContain("changed during a refused start");
+      expect(existsSync(results) ? readFileSync(results, "utf8").trim() : "").toBe("");
+    } finally {
+      gw.kill();
     }
-    expect(calls(log).map((c) => c.id)).toEqual(["r3-test-a"]);
   });
 
-  it("refuses a child run whose digest differs from the one the sweep pinned", () => {
+  it("refuses sealed tasks without the opt-in and a root inside the checkout", () => {
     const repo = fixtureRepo();
-    const root = externalCorpus(repo);
-    const { bin, log } = fakePi({ root, solve: true });
-    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_EXPECT_TASK_REVISION: "0".repeat(64) }, ["pi", "r3-test-a"]);
-    expect(res.status).toBe(3);
-    expect(res.stderr).toContain("changed since the sweep started");
-    expect(rows(out)).toEqual([]);
-    expect(calls(log)).toEqual([]);
-  });
-
-  it("resolves a relative GATE_D_AT_STOP from the caller's directory", () => {
-    const repo = fixtureRepo();
-    const root = externalCorpus(repo, { atStop: null });
-    const scripts = join(repo, "at-stop-local");
-    mkdirSync(scripts);
-    writeFileSync(join(scripts, "at-stop.sh"), `#!/usr/bin/env bash\nprintf '{"atStopTypecheck":"failed","atStopVisibleTests":"none","detectableFailureAtStop":true}\\n'\n`);
-    const { bin } = fakePi({ root, solve: true });
-    // runGateD runs from the fixture checkout, so this relative path names the file above.
-    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_AT_STOP: "at-stop-local/at-stop.sh" }, ["pi", "r3-test-a"]);
-    expect(res.status, res.stderr).toBe(0);
-    expect(rows(out)[0]).toMatchObject({ pass: true, atStopTypecheck: "failed", detectableFailureAtStop: true });
-  });
-
-  it("refuses a task root whose path would break quoting", () => {
-    const repo = fixtureRepo();
-    const root = externalCorpus(repo, { root: join(tmp("gd-ext-q-"), "it's") });
-    const r = corpusTool(repo, { GATE_D_TASKS_ROOT: root }, "tasks");
+    const sealed = corpus({ split: "sealed" });
+    let r = codeLoop(repo, ["--tasks-root", sealed, "--list-tasks"]);
     expect(r.status).toBe(2);
-    expect(r.stderr).toContain("quote");
+    expect(r.stderr).toContain("--include-holdout");
+    r = codeLoop(repo, ["--tasks-root", sealed, "--include-holdout", "--list-tasks"]);
+    expect(r.status, r.stderr).toBe(0);
+    const inside = join(repo, "external");
+    cpSync(corpus(), inside, { recursive: true });
+    r = codeLoop(repo, ["--tasks-root", inside, "--list-tasks"]);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("overlaps this checkout");
   });
+});
 
-  it("grades an external task through the code-loop runner with the runner-owned toolchain link", () => {
+describe("gate-d/sweep.sh external task root (INFER-521)", { timeout: 240_000 }, () => {
+  it("resumes and summarizes by corpus revision and task digest", () => {
     const repo = fixtureRepo();
-    const root = externalCorpus(repo);
-    const home = tmp("gd-ext-home-");
-    writeFileSync(join(home, ".scout-maintenance.env"), "KEY=hs_owner_test_key\n");
-    const results = join(tmp("gd-ext-cl-"), "cl.jsonl");
-    mkdirSync(join(repo, "scripts"), { recursive: true });
-    cpSync(join(REAL_ROOT, "scripts", "gate-d-code-loop.py"), join(repo, "scripts", "gate-d-code-loop.py"));
-    const res = spawnSync("python3", ["-c", CODE_LOOP_HARNESS, join(root, "r3-test-a"), join(repo, "scripts", "gate-d-code-loop.py")], {
-      encoding: "utf8",
-      env: cleanEnv({ HOME: home, GATE_D_CL_REPO: repo, GATE_D_CL_RESULTS: results, GATE_D_TASKS_ROOT: root, CL_START_LOG: join(home, "start.json"), NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" }),
-      timeout: 120_000,
-    });
-    expect(res.status, res.stdout + res.stderr).toBe(0);
-    const [row] = rows(results);
-    expect(row, res.stdout).toMatchObject({ id: "r3-test-a", corpusRevision: "gate-d-r3", family: "make-pass", applied: true, passed: true });
-    // Content-blind: an external row keeps the gate id, never check.sh output or gateway text.
-    expect(row).toMatchObject({ check_gate: "pass" });
-    for (const key of ["check_tail", "detail", "summary"]) expect(row).not.toHaveProperty(key);
-    // The declared edit targets are the writable scope, so files the task must create survive.
-    const meta = JSON.parse(readFileSync(join(root, "r3-test-a", "meta.json"), "utf8"));
-    expect(JSON.parse(readFileSync(join(home, "start.json"), "utf8"))).toEqual(meta.edit);
-    // Grading happened in a private temp dir, not under the public checkout.
-    expect(existsSync(join(repo, "gate-d", ".work-cl", "r3-test-a"))).toBe(false);
-  });
-
-  it("rejects missing or contradictory holdout metadata", () => {
-    const repo = fixtureRepo();
-    const root = externalCorpus(repo);
-    const metaPath = join(root, "r3-test-a", "meta.json");
-    const meta = JSON.parse(readFileSync(metaPath, "utf8"));
-    const repin = () => {
-      const manifest = JSON.parse(readFileSync(join(root, "corpus-manifest.json"), "utf8"));
-      manifest.tasks[0].digest = digestOf(repo, join(root, "r3-test-a"));
-      writeFileSync(join(root, "corpus-manifest.json"), JSON.stringify(manifest));
+    const root = corpus();
+    const { bin, log } = fakeBin(root);
+    const work = tmp("gd-ext-sweep-");
+    const env = {
+      GATE_D_TASKS_ROOT: root, ARMS: "pi", SEEDS: "1",
+      GATE_D_OUT: join(work, "rows.jsonl"), GATE_D_LOG: join(work, "sweep.log"),
     };
-    const { holdout: _drop, ...noHoldout } = meta;
-    writeFileSync(metaPath, JSON.stringify(noHoldout)); repin();
-    expect(corpusTool(repo, { GATE_D_TASKS_ROOT: root }, "tasks").stderr).toContain("must set holdout");
-    writeFileSync(metaPath, JSON.stringify({ ...meta, split: "sealed", holdout: false })); repin();
-    expect(corpusTool(repo, { GATE_D_TASKS_ROOT: root }, "tasks").stderr).toContain("sealed split but does not set holdout");
-  });
-
-  it("binds the digest check to the exact directory that is seeded and graded", () => {
-    const repo = fixtureRepo();
-    const root = externalCorpus(repo);
-    const copy = join(tmp("gd-ext-copy-"), "r3-test-a");
-    cpSync(join(root, "r3-test-a"), copy, { recursive: true });
-    appendFileSync(join(copy, "INSTRUCTION.md"), "tampered\n");
-    const manifest = JSON.parse(readFileSync(join(root, "corpus-manifest.json"), "utf8"));
-    expect(corpusTool(repo, { GATE_D_TASKS_ROOT: root }, "verify-digest", "r3-test-a").status).toBe(0);
-    const r = corpusTool(repo, { GATE_D_TASKS_ROOT: root }, "verify-digest", "r3-test-a", "--expect", manifest.tasks[0].digest, "--dir", copy);
-    expect(r.status).toBe(2);
-    expect(r.stderr).toContain("digest");
-  });
-
-  it("resolves a relative GATE_D_TASKS_ROOT from where the sweep was started", () => {
-    const repo = fixtureRepo();
-    const root = externalCorpus(repo);
-    const { bin } = fakePi({ root, solve: true });
-    const work = tmp("gd-ext-swrel-");
-    const out = join(work, "rows.jsonl");
-    const res = spawnSync("bash", [join(repo, "gate-d", "sweep.sh")], {
-      cwd: dirname(root),
-      encoding: "utf8",
-      env: cleanEnv({
-        GW_KEY: "test-key", GW: "http://127.0.0.1:9/v1", TMPDIR: work,
-        GATE_D_WORKROOT: join(work, "gate-d-work"), GATE_D_OUT: out, GATE_D_LOG: join(work, "sweep.log"),
-        PATH: `${bin}:${process.env.PATH}`, ARMS: "pi", SEEDS: "1",
-        GATE_D_TASKS_ROOT: root.split("/").pop()!,
-      }),
-      timeout: 240_000,
-    });
-    expect(res.status, res.stderr).toBe(0);
-    expect(rows(out).map((r) => r.task)).toEqual(["r3-test-a", "r3-test-b"]);
-  });
-
-  it("grades without the runner's configuration and records only check.sh's own verdict", () => {
-    const repo = fixtureRepo();
-    const root = externalCorpus(repo);
-    const probe = join(tmp("gd-ext-probe-"), "grader-env.txt");
-    // Candidate code cannot reach process.env (check.sh's G0-runtime gate), so the grader itself is
-    // replaced in this throwaway checkout: it logs the GATE_D_* names it inherited and prints a
-    // forged verdict line (as hidden-oracle output could) before its real one.
-    writeFileSync(join(repo, "gate-d", "check.sh"), [
-      "#!/usr/bin/env bash",
-      `env | sed -n 's/^\\(GATE_D_[A-Za-z0-9_]*\\)=.*/\\1/p' > ${JSON.stringify(probe)}`,
-      'echo "FAIL[G9-forged]: injected"',
-      'echo "FAIL[G3-tsc]: real verdict"',
-      "exit 1",
-      "# gate ids defined here: fail G3-tsc",
-      "",
-    ].join("\n"));
-    const { bin } = fakePi({ root, solve: true });
-    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", "r3-test-a"]);
-    expect(res.status, res.stderr).toBe(0);
-    expect(rows(out)[0]).toMatchObject({ pass: false, exitClass: "G3-tsc" });
-    expect(readFileSync(probe, "utf8")).toBe("");
-  });
-
-  it("records the at-stop observer's digest and refuses one that differs from the sweep's pin", () => {
-    const repo = fixtureRepo();
-    const root = externalCorpus(repo);
-    const { bin } = fakePi({ root, solve: true });
-    const sha = `sha256:${createHash("sha256").update(readFileSync(join(root, "at-stop.sh"))).digest("hex")}`;
-    let r = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", "r3-test-a"]);
+    let r = runGateD(repo, bin, env, [], "sweep.sh");
     expect(r.res.status, r.res.stderr).toBe(0);
-    expect(rows(r.out)[0]).toMatchObject({ atStopSha256: sha });
-    r = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_EXPECT_AT_STOP_SHA: `sha256:${"0".repeat(64)}` }, ["pi", "r3-test-a"]);
-    expect(r.res.status).toBe(3);
-    expect(r.res.stderr).toContain("differs from the one the sweep pinned");
+    expect(calls(log)).toHaveLength(2);
+    expect(r.res.stdout).toContain("gate-d-r3 pi/m [prompt=none]: 1/2 pass");
 
-    // A sweep resumes only rows of the same observer.
-    const out = r.out;
-    const first = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_OUT: out, ARMS: "pi", SEEDS: "1" }, [], "sweep.sh");
-    expect(first.res.status, first.res.stderr).toBe(0);
-    appendFileSync(join(root, "at-stop.sh"), "# fixed observer\n");
-    const again = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_OUT: out, ARMS: "pi", SEEDS: "1" }, [], "sweep.sh");
-    expect(again.res.status, again.res.stderr).toBe(0);
-    expect(again.res.stdout).toContain("[run ] pi/qwen3-coder-next-80b/r3-test-a");
-    expect(rows(out)).toHaveLength(4);
+    r = runGateD(repo, bin, env, [], "sweep.sh");
+    expect(r.res.status, r.res.stderr).toBe(0);
+    expect(calls(log)).toHaveLength(2);
+
+    // Re-generating task B (new content, new manifest digest) re-runs only task B, and its old row
+    // no longer counts in the summary.
+    appendFileSync(join(root, TASK_B, "INSTRUCTION.md"), "\nRegenerated.\n");
+    writeManifest(root);
+    r = runGateD(repo, bin, env, [], "sweep.sh");
+    expect(r.res.status, r.res.stderr).toBe(0);
+    expect(calls(log).map((c) => c.task)).toEqual([TASK_A, TASK_B, TASK_B]);
+    expect(r.res.stdout).toContain("gate-d-r3 pi/m [prompt=none]: 1/2 pass");
+    expect(rows(env.GATE_D_OUT)).toHaveLength(3);
   });
 
-  it("keeps the gateway token and runner configuration out of the observer and the grader", () => {
+  it("does not count rows whose R3-io gate could not run, so a repaired sweep finishes", () => {
     const repo = fixtureRepo();
-    const probeDir = tmp("gd-ext-envprobe-");
-    const root = externalCorpus(repo, {
-      atStop: `#!/usr/bin/env bash\nenv | sed -n 's/^\\(GW[A-Z_]*\\|GATE_D_[A-Z_]*\\)=.*/\\1/p' > ${JSON.stringify(join(probeDir, "at-stop.txt"))}\n[ -e "$HOME/.scout-maintenance.env" ] && echo HOME-LEAK >> ${JSON.stringify(join(probeDir, "at-stop.txt"))}\nprintf '{"atStopTypecheck":"passed","atStopVisibleTests":"none","detectableFailureAtStop":false}\\n'\n`,
-    });
-    writeFileSync(join(repo, "gate-d", "check.sh"), [
-      "#!/usr/bin/env bash",
-      `env | sed -n 's/^\\(GW[A-Z_]*\\|GATE_D_[A-Z_]*\\)=.*/\\1/p' > ${JSON.stringify(join(probeDir, "check.txt"))}`,
-      `[ -e "$HOME/.scout-maintenance.env" ] && echo HOME-LEAK >> ${JSON.stringify(join(probeDir, "check.txt"))}`,
-      "exit 0",
-      "",
-    ].join("\n"));
-    const { bin } = fakePi({ root, solve: true });
-    const home = tmp("gd-ext-callerhome-");
-    writeFileSync(join(home, ".scout-maintenance.env"), "KEY=hs_owner_test_key\n");
-    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, HOME: home }, ["pi", "r3-test-a"]);
-    expect(res.status, res.stderr).toBe(0);
-    expect(rows(out)[0]).toMatchObject({ pass: true, atStopTypecheck: "passed" });
-    expect(readFileSync(join(probeDir, "at-stop.txt"), "utf8")).toBe("");
-    expect(readFileSync(join(probeDir, "check.txt"), "utf8")).toBe("");
+    const root = corpus();
+    const { bin, log } = fakeBin(root);
+    const work = tmp("gd-ext-sweep-");
+    const env = {
+      GATE_D_TASKS_ROOT: root, ARMS: "pi", SEEDS: "1",
+      GATE_D_OUT: join(work, "rows.jsonl"), GATE_D_LOG: join(work, "sweep.log"),
+    };
+    const gate = join(repo, "vendor", "code-battle-gate-d-r3", "io-gate.mjs");
+    const original = readFileSync(gate);
+    writeFileSync(gate, "throw new Error('broken gate');\n");
+    let r = runGateD(repo, bin, env, [], "sweep.sh");
+    expect(r.res.status, r.res.stderr).toBe(0);
+    expect(rows(env.GATE_D_OUT).map((x) => x.exitClass)).toEqual(["R3-io-error", "R3-io-error"]);
+    expect(r.res.stdout).not.toContain("pass");
+    writeFileSync(gate, original);
+    r = runGateD(repo, bin, env, [], "sweep.sh");
+    expect(r.res.status, r.res.stderr).toBe(0);
+    expect(calls(log)).toHaveLength(4);
+    expect(r.res.stdout).toContain("gate-d-r3 pi/m [prompt=none]: 1/2 pass");
   });
 
-  it("rejects revision names and ids that only match up to a trailing newline", () => {
+  it("never counts validation rows toward a sealed run of the same task bytes", () => {
     const repo = fixtureRepo();
-    const root = externalCorpus(repo);
-    const path = join(root, "corpus-manifest.json");
-    const manifest = JSON.parse(readFileSync(path, "utf8"));
-    writeFileSync(path, JSON.stringify({ ...manifest, corpusRevision: "gate-d-r1\n" }));
-    expect(corpusTool(repo, { GATE_D_TASKS_ROOT: root }, "tasks").stderr).toContain("invalid corpusRevision");
+    const root = corpus();
+    const { bin, log } = fakeBin(root);
+    const work = tmp("gd-ext-sweep-");
+    const env = {
+      GATE_D_TASKS_ROOT: root, ARMS: "pi", SEEDS: "1",
+      GATE_D_OUT: join(work, "rows.jsonl"), GATE_D_LOG: join(work, "sweep.log"),
+    };
+    let r = runGateD(repo, bin, env, [], "sweep.sh");
+    expect(r.res.status, r.res.stderr).toBe(0);
+    expect(calls(log)).toHaveLength(2);
+    // Same task bytes and digests, now under a sealed manifest.
+    writeManifest(root, "gate-d-r3", "sealed");
+    r = runGateD(repo, bin, { ...env, GATE_D_INCLUDE_HOLDOUT: "1", GATE_D_ACCEPT_UNISOLATED_SEALED: "1" }, [], "sweep.sh");
+    expect(r.res.status, r.res.stderr).toBe(0);
+    expect(calls(log)).toHaveLength(4);
+    expect(rows(env.GATE_D_OUT).map((x) => x.holdout)).toEqual([false, false, true, true]);
   });
 
-  it("gives no observer result when the arm leaves a symlink in the workspace", () => {
+  it("aborts without a row when the manifest changes after the sweep pinned it", () => {
     const repo = fixtureRepo();
-    const root = externalCorpus(repo);
-    const { bin } = fakePi({ root, solve: true, script: `fs.symlinkSync("/etc/hostname", path.join(process.cwd(), "escape"));` });
-    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", "r3-test-a"]);
-    expect(res.status, res.stderr).toBe(0);
-    expect(rows(out)[0]).toMatchObject({ atStopTypecheck: null, detectableFailureAtStop: null });
-  });
-
-  it("grades an external code-loop task with an allowlisted environment and a line-leading verdict", () => {
-    const repo = fixtureRepo();
-    const root = externalCorpus(repo);
-    const home = tmp("gd-ext-home-");
-    writeFileSync(join(home, ".scout-maintenance.env"), "KEY=hs_owner_test_key\n");
-    const probe = join(tmp("gd-ext-clprobe-"), "env.txt");
-    writeFileSync(join(repo, "gate-d", "check.sh"), [
-      "#!/usr/bin/env bash",
-      `env | sed -n 's/^\\(GW[A-Z_]*\\|GATE_D_[A-Z_]*\\|SECRET_[A-Z_]*\\)=.*/\\1/p' > ${JSON.stringify(probe)}`,
-      `[ -e "$HOME/.scout-maintenance.env" ] && echo HOME-LEAK >> ${JSON.stringify(probe)}`,
-      'echo "FAIL[G3-tsc]: src/FAIL[G5-oracle].ts broke"',
-      "exit 1",
-      "# gate ids defined here: fail G3-tsc fail G5-oracle",
-      "",
-    ].join("\n"));
-    const results = join(tmp("gd-ext-cl-"), "cl.jsonl");
-    mkdirSync(join(repo, "scripts"), { recursive: true });
-    cpSync(join(REAL_ROOT, "scripts", "gate-d-code-loop.py"), join(repo, "scripts", "gate-d-code-loop.py"));
-    const res = spawnSync("python3", ["-c", CODE_LOOP_HARNESS, join(root, "r3-test-a"), join(repo, "scripts", "gate-d-code-loop.py")], {
-      encoding: "utf8",
-      env: cleanEnv({
-        HOME: home, GATE_D_CL_REPO: repo, GATE_D_CL_RESULTS: results, GATE_D_TASKS_ROOT: root,
-        GW_KEY: "gw-secret", SECRET_TOKEN: "s", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1",
-      }),
-      timeout: 120_000,
-    });
-    expect(res.status, res.stdout + res.stderr).toBe(0);
-    expect(readFileSync(probe, "utf8")).toBe("");
-    expect(rows(results)[0]).toMatchObject({ passed: false, check_gate: "G3-tsc" });
-  });
-
-  it("binds every task to a sealed manifest and reserves the id all", () => {
-    const repo = fixtureRepo();
-    const root = externalCorpus(repo);
-    const path = join(root, "corpus-manifest.json");
-    const manifest = JSON.parse(readFileSync(path, "utf8"));
-    // Task metadata omits split and says holdout: false, but the manifest is sealed.
-    const metaPath = join(root, "r3-test-a", "meta.json");
-    const { split: _s, ...meta } = JSON.parse(readFileSync(metaPath, "utf8"));
-    writeFileSync(metaPath, JSON.stringify({ ...meta, holdout: false }));
-    manifest.tasks[0].digest = digestOf(repo, join(root, "r3-test-a"));
-    writeFileSync(path, JSON.stringify({ ...manifest, split: "sealed" }));
-    expect(corpusTool(repo, { GATE_D_TASKS_ROOT: root }, "tasks").stderr).toContain("sealed manifest but does not set holdout");
-    writeFileSync(path, JSON.stringify({ ...manifest, tasks: [{ ...manifest.tasks[0], id: "all" }, manifest.tasks[1]] }));
-    expect(corpusTool(repo, { GATE_D_TASKS_ROOT: root }, "tasks").stderr).toContain("reserved task id 'all'");
-  });
-
-  it("does not let a background child of the observer delay grading", () => {
-    const repo = fixtureRepo();
-    const root = externalCorpus(repo, {
-      atStop: `#!/usr/bin/env bash\n( sleep 60 ) &\nprintf '{"atStopTypecheck":"passed","atStopVisibleTests":"none","detectableFailureAtStop":false}\\n'\n`,
-    });
-    const { bin } = fakePi({ root, solve: true });
-    const t0 = Date.now();
-    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_AT_STOP_CAP_S: "30" }, ["pi", "r3-test-a"]);
-    expect(res.status, res.stderr).toBe(0);
-    expect(Date.now() - t0).toBeLessThan(25_000);
-    expect(rows(out)[0]).toMatchObject({ pass: true, atStopTypecheck: "passed", atStopCapS: 30 });
-  });
-
-  it("does not resume from rows measured under another observer cap", () => {
-    const repo = fixtureRepo();
-    const root = externalCorpus(repo);
-    const { bin } = fakePi({ root, solve: true });
-    const out = join(tmp("gd-ext-cap-"), "rows.jsonl");
-    const first = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_OUT: out, ARMS: "pi", SEEDS: "1" }, [], "sweep.sh");
-    expect(first.res.status, first.res.stderr).toBe(0);
-    expect(rows(out).map((r) => r.atStopCapS)).toEqual([300, 300]);
-    const again = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_OUT: out, ARMS: "pi", SEEDS: "1", GATE_D_AT_STOP_CAP_S: "600" }, [], "sweep.sh");
-    expect(again.res.status, again.res.stderr).toBe(0);
-    expect(rows(out)).toHaveLength(4);
-    const bad = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_AT_STOP_CAP_S: "0" }, ["pi", "r3-test-a"]);
-    expect(bad.res.status).toBe(3);
-  });
-
-  it("refuses an overlapping work root without creating it inside the corpus", () => {
-    const repo = fixtureRepo();
-    const root = externalCorpus(repo);
-    const { bin, log } = fakePi();
-    const r = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_WORKROOT: join(root, "new", "work") }, ["pi", "all"]);
-    expect(r.res.status).toBe(3);
-    expect(r.res.stderr).toContain("overlap");
-    expect(existsSync(join(root, "new"))).toBe(false);
-    expect(calls(log)).toEqual([]);
+    const root = corpus();
+    // The first arm rewrites the manifest: its own post-arm check refuses, before any row.
+    const { bin, log } = fakeBin(root,
+      `const m = path.join(root, "corpus-manifest.json"); fs.writeFileSync(m, fs.readFileSync(m, "utf8") + " ");`);
+    const work = tmp("gd-ext-sweep-");
+    const { res } = runGateD(repo, bin, {
+      GATE_D_TASKS_ROOT: root, ARMS: "pi", SEEDS: "1",
+      GATE_D_OUT: join(work, "rows.jsonl"), GATE_D_LOG: join(work, "sweep.log"),
+    }, [], "sweep.sh");
+    expect(res.status).toBe(9);
+    expect(res.stdout + res.stderr).toContain("changed since it was pinned");
+    expect(calls(log)).toHaveLength(1);
+    expect(rows(join(work, "rows.jsonl"))).toEqual([]);
   });
 });
