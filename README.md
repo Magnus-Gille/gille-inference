@@ -102,6 +102,10 @@ The original TypeScript/SQLite benchmark runner, cross-family judging, analysis 
 capacity work, and migration gates remain part of the repository. They provide the evidence behind
 the production architecture and allow it to be re-tested as models and harnesses improve.
 
+[`gate-d/`](gate-d/) contains the public Gate D tasks, the task format, the grader, and the M5
+runner. The runner can consume an external corpus under the same [task contract](gate-d/CORPUS.md).
+External suites own their tasks and study analysis, while the gateway and runner live here.
+
 ## Architectural boundaries
 
 | Concern | Owner |
