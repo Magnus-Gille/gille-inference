@@ -360,8 +360,11 @@ describe("readHostMemory", () => {
     };
     expect(await readPciDeviceGttUsed("0000:c1:00.0", read)).toBe(4096);
     expect(await readPciDeviceGttUsed("0000:c2:00.0", read)).toBeNull();
-    expect(await readPciDeviceGttUsed("card0", read)).toBeNull();
-    expect(await readPciDeviceGttUsed("../0000:c1:00.0", read)).toBeNull();
+    const spy = vi.fn(read);
+    for (const invalid of ["card0", "../0000:c1:00.0", "0000:c1:00.0/../x", "0000:C1:00.0 "]) {
+      expect(await readPciDeviceGttUsed(invalid, spy)).toBeNull();
+    }
+    expect(spy).not.toHaveBeenCalled();
   });
 
   it("absent CmaFree line gives null", async () => {

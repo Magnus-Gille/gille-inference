@@ -100,6 +100,10 @@ beforeAll(async () => {
   process.env["HOMESERVER_MONITOR_API_KEYS"] = monitorKey;
   process.env["HOMESERVER_API_KEYS"] = "residency-user-static";
   process.env["HOMESERVER_GPU_SERVING_PCI_ADDRESS"] = "0000:C1:00.0";
+  // Pin attribution settings so a local .env cannot change the expected bounds.
+  process.env["HOMESERVER_GPU_UNATTRIBUTED_BASELINE_GIB"] = "4";
+  process.env["HOMESERVER_GPU_MODEL_GTT_MIN_GIB"] = "";
+  process.env["HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB"] = "";
 
   const keystore = await import("../src/homeserver/keystore.js");
   const requestLog = await import("../src/homeserver/request-log.js");
@@ -297,6 +301,26 @@ describe("GET /models/residency", () => {
     const body = await response.json() as { gpuAttribution: Record<string, unknown> };
     expect(body.gpuAttribution).toMatchObject({ status: "unknown", reason: "gtt_unavailable", unattributedGpuBytes: null });
   });
+
+  it("caps a stalled GTT read by the little budget that is left", async () => {
+    runningModels = [];
+    slowFirstRunningMs = 2_450; // about 50 ms of the 2.5 s budget remain
+    let release!: () => void;
+    servingGttHang = new Promise<null>((resolve) => { release = () => resolve(null); });
+    try {
+      const started = Date.now();
+      const body = await (await getResidency(monitorKey)).json() as { gpuAttribution: Record<string, unknown> };
+      const elapsed = Date.now() - started;
+      expect(servingCardsRead).toHaveLength(1);
+      expect(body.gpuAttribution).toMatchObject({ status: "unknown", reason: "gtt_unavailable" });
+      // A fixed 250 ms timeout would answer at about 2.7 s.
+      expect(elapsed).toBeLessThan(2_640);
+    } finally {
+      release();
+      servingGttHang = null;
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  }, 10_000);
 
   it("keeps at most one serving-GPU read outstanding while sysfs stalls", async () => {
     runningModels = [];

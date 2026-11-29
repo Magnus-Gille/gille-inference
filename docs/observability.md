@@ -295,7 +295,10 @@ brackets the device-wide GTT counter against what the resident models can hold:
   only from the GPU at `HOMESERVER_GPU_SERVING_PCI_ADDRESS` (a PCI address, because DRM `cardN`
   names can change across reboots); unset, the result is `gtt_device_unbound`, because the first
   readable card need not be the one serving the models. That read is capped by the remaining
-  attribution budget and at most one is outstanding at a time.
+  attribution budget and at most one is outstanding at a time. When a slow first snapshot has
+  already used the budget, neither the GTT read nor the second snapshot is attempted and the
+  reason is `gtt_unavailable`; `residency_unknown` means the counter was read but the second
+  snapshot failed or timed out.
   Raw `hostMemory` still reports the first readable pair, and the admission path never reads more
   cards than it did before. Until the INFER-352
   budgets are declared, any resident model makes attribution unknown.
