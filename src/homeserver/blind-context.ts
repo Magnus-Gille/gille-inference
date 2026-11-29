@@ -604,7 +604,7 @@ const SENSITIVE_FILE_PATTERNS: readonly RegExp[] = [
   /\.env$/,
   /^\.?envrc$/,
   /\.(pem|key|crt|cer|der|p8|p12|pfx|jks|keystore|kdbx|gpg|asc|ovpn)$/,
-  /^id_(rsa|dsa|ecdsa|ed25519)([._-].*)?$/,
+  /^id_(rsa|dsa|ecdsa|ed25519)/,
   /^(authorized_keys|known_hosts)$/,
   /^\.(npmrc|pypirc|netrc|pgpass|git-credentials|htpasswd|dockercfg)$/,
   // Codex round 8: a plain prefix, as documented (credentialsBackup.json, secrets2.yaml, …).
@@ -814,7 +814,8 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
     }
     // Codex round 9: a key may only name the canonical path. Any symlink hop (whose names the
     // denylist could not see, or whose target name could leak into the label) is refused.
-    if (keyMode && resolve(rawPath) !== resolved) return keyPathRefusal(rawPath);
+    // A `..` segment could cancel a symlink hop before either check sees it, so key mode refuses it.
+    if (keyMode && (rawPath.split(sep).includes("..") || resolve(rawPath) !== resolved)) return keyPathRefusal(rawPath);
     if (keyMode && !stableTree(dirname(resolved), globalRoots)) return keyPathRefusal(rawPath);
     if (sensitivePathReason(resolved, globalRoots) || sensitiveRequestedPath(rawPath, globalRoots)) {
       return {
@@ -948,9 +949,15 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
     }
 
     totalBytes += buf.length;
-    // Label with the caller's own (normalized) spelling: in key mode that IS the verified
-    // canonical target (symlinks are refused above), and it never exposes a target's name.
-    blocks.push(`${FILE_HEADER(resolve(rawPath))}\n${text}\n${FILE_FOOTER}`);
+    // Codex round 10: label with the verified in-root target (in key mode identical to the
+    // request), and refuse a path whose name itself is credential-shaped.
+    if (containsSensitiveContent(resolved)) {
+      return {
+        ok: false,
+        error: { code: "sensitive_path", path: rawPath, message: `'${rawPath}' looks like a secret, credential, VCS-internal or state file and is never attached.` },
+      };
+    }
+    blocks.push(`${FILE_HEADER(resolved)}\n${text}\n${FILE_FOOTER}`);
   }
 
   return {

@@ -61,6 +61,8 @@ beforeAll(async () => {
   writeFileSync(join(repoA, "src", "oauth-form.log"), "access_token%3Dhs_oat_abcdefghijklmnopqrstuvwxyz0123456789ABCD%26x=1\n");
   writeFileSync(join(repoA, "src", "onboarding.md"), "Your invite: inv_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG\n");
   writeFileSync(join(repoA, "src", "..notes.txt"), "DOTDOT-OK");
+  writeFileSync(join(repoA, "src", "id_rsaBackup"), "SECRET-CANARY");
+  writeFileSync(join(repoA, "src", "hs_oat_abcdefghijklmnopqrstuvwxyz0123456789ABCD.txt"), "NAME-CANARY");
   mkdirSync(join(repoA, "src", "metadata"));
   writeFileSync(join(repoA, "src", "metadata", "config"), "[remote] url=https://user:SECRET-CANARY@x");
   symlinkSync(join(repoA, "src", "metadata"), join(repoA, "src", "alias"));
@@ -221,6 +223,9 @@ describeLinux("INFER-524 enforcement", () => {
     ["a *-credentials* name without trailing punctuation", () => join(repoA, "src", "aws-credentialsBackup.json"), /never attached/],
     ["an OAuth token behind an encoded = delimiter", () => join(repoA, "src", "oauth-form.log"), /private key or credential token/],
     ["a redeemable invite code", () => join(repoA, "src", "onboarding.md"), /private key or credential token/],
+    ["a .. segment that could cancel a symlink hop", () => `${repoA}/src/alias/../main.ts`, /granted to this key/],
+    ["an id_rsa* name without punctuation", () => join(repoA, "src", "id_rsaBackup"), /never attached/],
+    ["a credential-shaped file name", () => join(repoA, "src", "hs_oat_abcdefghijklmnopqrstuvwxyz0123456789ABCD.txt"), /never attached/],
     ["a credentials* prefix without punctuation", () => join(repoA, "src", "credentialsBackup.json"), /never attached/],
     [".env-production", () => join(repoA, ".env-production"), /never attached/],
     ["a hard link to a secret", () => join(repoA, "src", "innocent.txt"), /hard link/],
@@ -290,10 +295,11 @@ describeLinux("INFER-524 grant lifecycle", () => {
   });
 
   it("labels an attached block with the verified target, not the caller's spelling (Codex round 8)", async () => {
-    const body = await ask(keys["granted"]!, [`${repoA}/src/../src/main.ts`]);
+    // An owner (global-mode) key may follow an in-root symlink; the label is the verified target.
+    const body = await ask(keys["agent"]!, [join(repoA, "link-to-b", "notes.md")]);
     expect(body.result.isError).toBe(false);
-    expect(lastUpstreamBody).toContain(`===== FILE: ${join(repoA, "src", "main.ts")} =====`);
-    expect(lastUpstreamBody).not.toContain("/src/../src/");
+    expect(lastUpstreamBody).toContain(`===== FILE: ${join(repoB, "notes.md")} =====`);
+    expect(lastUpstreamBody).not.toContain("link-to-b");
   });
 
   it("rejects relative roots, guests and unknown aliases", () => {

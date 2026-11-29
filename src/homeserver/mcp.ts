@@ -164,8 +164,8 @@ const ASK_DESCRIPTION =
   "SERVER-SIDE into the prompt as local context, so this tool can orchestrate over local data it " +
   "never ingests — only the box reads the file and the local model sees its content. Requires " +
   "HOMESERVER_BLIND_CONTEXT_ROOTS to be configured (disabled by default); an ask-scope key also " +
-  "needs an explicit per-key file-root grant, and secret, credential, VCS-internal and database " +
-  "files are always refused. A guest key supplying `files` is always rejected, never silently ignored.";
+  "needs an explicit per-key file-root grant. Secret, credential, VCS-internal and database " +
+  "files are refused by a best-effort name and content backstop, so granted roots must be clean mirrors. A guest key supplying `files` is always rejected, never silently ignored.";
 
 /** INFER-525: one MCP call carrying several independent `ask` tasks. */
 export const ASK_BATCH_MAX_TASKS = 16;
@@ -1104,8 +1104,19 @@ export async function runChatCompletion(
   try {
     q = checkQuota(principal.alias, principal.limits, estTokens);
   } catch (error) {
-    // Codex round 9: a quota-store fault must not keep the credit reservation made above.
-    releaseReserve();
+    // Codex round 9: a quota-store fault must not keep the credit reservation made above. If the
+    // refund itself fails, log the exact debit (content-free) for reconciliation and keep the
+    // original error (durable reconciliation of a double store fault is a separate ticket).
+    try {
+      releaseReserve();
+    } catch (refundError) {
+      console.error("ask credit refund failed after quota fault", {
+        request_id: inferenceRequestId,
+        alias: principal.alias,
+        reserved_tokens: estTokens,
+        reason: refundError instanceof Error ? refundError.name : "unknown",
+      });
+    }
     throw error;
   }
   if (!q.ok) {
