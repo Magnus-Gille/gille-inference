@@ -111,36 +111,39 @@ diagnostic (`tests/m5-network-doctor.test.ts`) and the mixed-health sequence "di
 connector timeout, retry busy" (`tests/m5-mcp-bridge.test.ts`); each failure names a distinct
 layer and none leaks a locator or credential.
 
-## ADR-008: concurrent model starts reserve their budget (INFER-352)
+## ADR-008: concurrent model starts are debited; start leases are a separate change (INFER-352)
 
-**Decision:** Host-memory admission debits the full declared budget of every other model start that
-has not reached `ready`: models `/running` shows `starting`, and starts this gateway admitted that
-the snapshot does not yet show. Reservations are process-local. One ends when (a) a residency
-snapshot requested *after* the reservation was made shows the model `ready` (ordered by a sequence
-number, so an older snapshot can never retire a newer reservation), (b) its holder signal aborts
-because the request that would start the model was cancelled before dispatch or has settled, or
-(c) after 11 minutes, above the 600 s default upstream timeout. A model with a live reservation
-earns no eviction credit, because its `ready` row in that snapshot is stale. Codex round 2 on
-PR #541 found the earlier rule (end on any `ready` row or after 60 s of absence) unsafe: a
-concurrent stale snapshot could delete a newer reservation, a request queued in llama-swap has no
-`starting` row, and a preempted background review was still charged.
+**Decision:** Host-memory admission debits the full declared budget of every *other* model that
+`/running` shows `starting` (`inFlightDebitBytes`). Starts this gateway admitted that `/running`
+does not show yet, because they were admitted concurrently or are queued in llama-swap, are not
+debited in this change. They get a separate start-lease design:
+- a short decision mutex that linearizes the snapshot, the memory read and lease creation;
+- one lease token per request instead of one entry per model;
+- release only on proven pre-dispatch cancel, an upstream HTTP response, a `ready` observation
+  made under the mutex after the lease, or a per-call deadline.
 
-**Why:** with `HOMESERVER_MAX_INFLIGHT=2`, two requests for different non-resident models could both
-be admitted against one snapshot, and a `starting` model had consumed only part of its budget. Each
-decision alone fitted; together they could exhaust the host — a false allow, the dangerous
-direction. Found in the Sprint 2 review of the offline budget proposal.
+**Why:** with `HOMESERVER_MAX_INFLIGHT=2`, a `starting` model has consumed only part of its budget,
+so counting it as free is a false allow. The stateless debit fixes that part with no lifecycle
+state. The process-local reservation store first tried for the rest failed three consecutive Codex
+rounds on PR #541:
+- stale snapshots retired newer reservations;
+- same-model holders overwrote each other;
+- HTTP close and fetch timeouts were treated as backend settlement;
+- a fixed TTL was shorter than the configurable call timeout;
+- a cancelled background review was still charged.
 
-**Why not:** (a) *serialize all model starts behind one lock* — blocks a fitting small start behind
-a slow large one and still misses starts the snapshot already shows; (b) *debit only the
-not-yet-allocated part* — the allocated part is not observable per model, so any split is a guess
-in the unsafe direction; double-counting the allocated part only refuses more; (c) *persist
-reservations in SQLite* — a restart also drops the requests that made them, and a stale persisted
-reservation would block starts after a crash.
+Each patch added edge cases. A design review traced the cause to unlinearized decisions plus
+per-model state, so the replacement is redesigned rather than patched.
 
-**Why no absence rule:** absence from `/running` does not prove that a dispatched start will not
-happen. **Known gap before enforce:** `/v1/tokenize` and internal starts that pass no signal (the
-orchestrator and code-loop callers) fall back to rule (a) or the TTL, so a failed start there can
-cause conservative refusals for up to 11 minutes. Wire holders there before gate C.
+**Why not:**
+- *(a) Serialize every start behind one lock held for the whole start.* A lease stranded by a
+  client abort after dispatch would block every cold start until the deadline, where a debit blocks
+  only starts that do not fit.
+- *(b) Debit only the not-yet-allocated part.* The allocated part is not observable per model.
+- *(c) Persist reservations in SQLite.* A restart also drops the requests that made them.
+- *(d) Keep the patched store in this PR.* Admission is shadow-only, and enforce needs gate C anyway.
 
-**Consequence:** enforce can be validated without a concurrent-start race. Shadow logs
-`inFlightDebitBytes` so the ≥3-day comparison can see how often concurrency changes a decision.
+**Consequence:** shadow logs `inFlightDebitBytes`. Concurrent cold starts that `/running` does not
+yet show are still under-counted, so the ≥3-day shadow comparison for gate C starts only after the
+start-lease change lands. A `starting` model without a declared budget debits 0; the lease change
+also refuses in enforce while such a row exists.

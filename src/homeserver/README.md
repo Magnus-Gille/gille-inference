@@ -945,12 +945,9 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    use (`MemTotal - MemAvailable`). A reclaim estimate is a conservative lower bound on what evicting
    that model releases; a peak start budget is not such a bound, so an unknown residency or a resident
    model without a declared reclaim estimate gives no credit. Concurrent starts (INFER-352): the full
-   budget of every *other* start that has not reached `ready` is debited (`inFlightDebitBytes`), both
-   models the snapshot shows `starting` and starts this gateway admitted that the snapshot does not
-   yet show. Such a reservation ends when a snapshot requested after it shows the model ready, when
-   the request that would start the model is cancelled before dispatch or has settled, or after 11
-   minutes; it is process-local, and a reserved model earns no eviction credit (ADR-008). Shadow
-   reserves a start it would have refused, because shadow never stops it. The two observations (residency,
+   budget of every *other* model the snapshot shows `starting` is debited (`inFlightDebitBytes`).
+   Starts admitted concurrently or queued, which `/running` does not show yet, are not covered until
+   the start-lease follow-up lands (ADR-008). The two observations (residency,
    then host memory) share one 750 ms deadline, because the check runs while the request holds an
    admission slot; an expired observation is cancelled and counts as unavailable. A caller that
    disconnects during the observation is not forwarded. The shared log carries only the gateway's canonical

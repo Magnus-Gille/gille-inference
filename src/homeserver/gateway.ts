@@ -750,18 +750,6 @@ async function readResourceEvidence(
   return { admissionMode, oom: { status: "unknown", oomKillCount: null, observedAt: null } };
 }
 
-/**
- * Aborts once the response has closed for any reason (finished, failed or client gone). By then
- * the upstream call that could start a model has settled, so its start reservation can go
- * (INFER-352): the model is either visible as ready or its start did not happen.
- */
-function responseSettledSignal(res: ServerResponse): AbortSignal {
-  const settled = new AbortController();
-  if (res.closed || res.destroyed) settled.abort();
-  else res.once("close", () => settled.abort());
-  return settled.signal;
-}
-
 /** Bound on the second residency snapshot around the GTT read (INFER-355), body parsing included. */
 const RESIDENCY_REOBSERVATION_TIMEOUT_MS = 2_000;
 
@@ -1741,9 +1729,7 @@ async function handleSystemOneProxy(
     sendError(res, makeError("model_not_found", { param: "model" }));
     return modelNotFoundResult();
   }
-  const memoryRejection = await admitHostMemory(cfg.hostMemoryAdmission, req.model, memoryDeps, req.model, {
-    holder: responseSettledSignal(res),
-  });
+  const memoryRejection = await admitHostMemory(cfg.hostMemoryAdmission, req.model, memoryDeps, req.model);
   if (memoryRejection !== null) {
     lctx.status = 503;
     lctx.outcome = "memory_refused";
@@ -2074,9 +2060,7 @@ async function handleChatProxy(
   // the spine releases the admission slot and reconciles credits/quota to 0 like any failed call.
   // The raw requested model string is what llama-swap would start, so it is what we check.
   if (parsed.model !== null) {
-    const memoryRejection = await admitHostMemory(cfg.hostMemoryAdmission, parsed.model, memoryDeps, lctx.model, {
-      holder: responseSettledSignal(res),
-    });
+    const memoryRejection = await admitHostMemory(cfg.hostMemoryAdmission, parsed.model, memoryDeps, lctx.model);
     // The disconnect listener below is registered after this wait and a missed 'close' is not
     // replayed, so a caller that left during the observation is detected here. Nothing reached
     // upstream, so there is no model start and no recurrent state to clear. (In `off` mode the
@@ -3173,9 +3157,7 @@ function scheduleReviewCascadeAfterDelegate(
       infer: async (modelId, prompt, cascadeCfg, signal) => {
         if (signal.aborted) return { ok: false, cancelled: true };
         try {
-          // The signal releases this start's memory reservation if a foreground request preempts
-          // the review before dispatch (Codex round 2, P2: owner preemption must not be charged).
-          await beforeModelStart(modelId, { signal });
+          await beforeModelStart(modelId);
         } catch (error) {
           if (error instanceof HostMemoryAdmissionError) return { ok: false, resourceRefused: true };
           throw error;

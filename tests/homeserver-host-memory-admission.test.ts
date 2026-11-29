@@ -7,7 +7,6 @@ import {
   parseOomKillCount,
   readOomKillCount,
   readHostMemory,
-  resetHostMemoryStartReservations,
   type HostMemoryAdmissionConfig,
   type HostMemorySnapshot,
 } from "../src/homeserver/host-memory-admission.js";
@@ -394,7 +393,6 @@ describe("OOM kill counter", () => {
 });
 
 describe("admitHostMemory orchestration", () => {
-  afterEach(() => resetHostMemoryStartReservations());
   const base = (mode: HostMemoryAdmissionConfig["mode"]): HostMemoryAdmissionConfig => ({
     mode,
     ...cfg({ big: 60 }),
@@ -555,8 +553,6 @@ describe("admitHostMemory orchestration", () => {
 });
 
 describe("concurrent model starts (INFER-352)", () => {
-  afterEach(() => resetHostMemoryStartReservations());
-
   it("debits another model's start that has not reached ready", () => {
     const d = decideHostMemoryAdmission({
       requestedModel: "b",
@@ -568,121 +564,14 @@ describe("concurrent model starts (INFER-352)", () => {
     expect([d.outcome, d.reason, d.inFlightDebitBytes]).toEqual(["refuse", "insufficient_memory", 40 * GIB]);
   });
 
-  it("debits a pending reservation once, even when the snapshot also shows it starting", () => {
+  it("debits each starting model once and never the requested model itself", () => {
     const d = decideHostMemoryAdmission({
       requestedModel: "b",
-      running: [{ model: "a", state: "starting" }],
+      running: [{ model: "a", state: "starting" }, { model: "a", state: "starting" }, { model: "b", state: "stopped" }],
       memory: mem(128, 100),
       config: cfg({ a: 40, b: 40 }),
-      pendingStarts: gibMap({ a: 40 }),
     });
     expect(d.inFlightDebitBytes).toBe(40 * GIB);
     expect(d.outcome).toBe("allow");
-  });
-
-  it("debits a reservation the snapshot shows ready (a stale snapshot) without eviction credit, and ignores the requested model's own", () => {
-    const d = decideHostMemoryAdmission({
-      requestedModel: "b",
-      running: [{ model: "a", state: "ready" }],
-      memory: mem(128, 60),
-      config: cfg({ a: 40, b: 40 }),
-      pendingStarts: gibMap({ a: 40, b: 40 }),
-    });
-    expect(d.inFlightDebitBytes).toBe(40 * GIB);
-    expect(d.evictionCreditBytes).toBe(0);
-    expect(d.outcome).toBe("refuse");
-  });
-
-  function deps(running: Array<{ model: string; state: string }>, availableGib: number, clock: { now: number }) {
-    return {
-      getRunning: async () => running,
-      readMemory: async () => ({ ok: true as const, memory: mem(128, availableGib) }),
-      log: () => {},
-      now: () => clock.now,
-    };
-  }
-
-  it("refuses the second of two concurrent starts admitted against the same snapshot", async () => {
-    const config: HostMemoryAdmissionConfig = { mode: "enforce", ...cfg({ a: 40, b: 40 }), retryAfterSeconds: 30 };
-    const clock = { now: 1_000_000 };
-    const running: Array<{ model: string; state: string }> = [];
-    expect(await admitHostMemory(config, "a", deps(running, 90, clock))).toBeNull();
-    // Same snapshot: "a" is not visible yet, but its reservation is.
-    const second = await admitHostMemory(config, "b", deps(running, 90, clock));
-    expect(second?.code).toBe("insufficient_memory");
-  });
-
-  it("releases a reservation when a later snapshot shows the model ready, or at the TTL", async () => {
-    const config: HostMemoryAdmissionConfig = { mode: "enforce", ...cfg({ a: 40, b: 40 }), retryAfterSeconds: 30 };
-    const clock = { now: 2_000_000 };
-    expect(await admitHostMemory(config, "a", deps([], 90, clock))).toBeNull();
-    // Ready: the memory is now visible in MemAvailable instead (here 50 left), no double debit.
-    expect(await admitHostMemory(config, "b", deps([{ model: "a", state: "ready" }], 90, clock))).toBeNull();
-
-    resetHostMemoryStartReservations();
-    expect(await admitHostMemory(config, "a", deps([{ model: "a", state: "starting" }], 90, clock))).toBeNull();
-    clock.now += 11 * 60 * 1000;
-    expect(await admitHostMemory(config, "b", deps([], 90, clock))).toBeNull();
-  });
-
-  it("keeps a reservation while the start may still be queued without a starting row", async () => {
-    const config: HostMemoryAdmissionConfig = { mode: "enforce", ...cfg({ a: 40, b: 40 }), retryAfterSeconds: 30 };
-    const clock = { now: 2_500_000 };
-    expect(await admitHostMemory(config, "a", deps([], 90, clock))).toBeNull();
-    clock.now += 5 * 60 * 1000; // absent from /running, but within the upstream timeout
-    expect((await admitHostMemory(config, "b", deps([], 90, clock)))?.code).toBe("insufficient_memory");
-  });
-
-  it("never lets an older snapshot retire a newer reservation", async () => {
-    const config: HostMemoryAdmissionConfig = { mode: "enforce", ...cfg({ a: 40, b: 40 }), retryAfterSeconds: 30 };
-    const clock = { now: 2_700_000 };
-    // B observes A ready, then waits on the host read while A is unloaded and a cold start of A
-    // is reserved by another request.
-    let releaseRead!: () => void;
-    const readGate = new Promise<void>((resolve) => { releaseRead = resolve; });
-    const slowB = admitHostMemory(config, "b", {
-      ...deps([{ model: "a", state: "ready" }], 90, clock),
-      readMemory: async () => { await readGate; return { ok: true as const, memory: mem(128, 90) }; },
-    });
-    await new Promise((resolve) => setImmediate(resolve));
-    expect(await admitHostMemory(config, "a", deps([], 90, clock))).toBeNull();
-    releaseRead();
-    // 90 usable - 40 (A's new start) = 50 < 40 + 12: B must be refused, A's reservation kept.
-    expect((await slowB)?.code).toBe("insufficient_memory");
-    expect((await admitHostMemory(config, "b", deps([], 90, clock)))?.code).toBe("insufficient_memory");
-  });
-
-  it("retires a settled reservation on the resident fast path", async () => {
-    const config: HostMemoryAdmissionConfig = { mode: "enforce", ...cfg({ a: 40, b: 40 }), retryAfterSeconds: 30 };
-    const clock = { now: 2_800_000 };
-    expect(await admitHostMemory(config, "a", deps([], 90, clock))).toBeNull();
-    // A request for A itself observes it ready and needs no start.
-    expect(await admitHostMemory(config, "a", deps([{ model: "a", state: "ready" }], 90, clock))).toBeNull();
-    // An admin unloads A; the next cold start must not be charged for it.
-    expect(await admitHostMemory(config, "b", deps([], 90, clock))).toBeNull();
-  });
-
-  it("releases the reservation of a start cancelled before dispatch", async () => {
-    const config: HostMemoryAdmissionConfig = { mode: "enforce", ...cfg({ a: 40, b: 40 }), retryAfterSeconds: 30 };
-    const clock = { now: 2_900_000 };
-    const background = new AbortController();
-    expect(await admitHostMemory(config, "a", deps([], 90, clock), null, { holder: background.signal })).toBeNull();
-    background.abort(); // preempted by a foreground request before the backend call
-    expect(await admitHostMemory(config, "b", deps([], 90, clock))).toBeNull();
-
-    const gone = new AbortController();
-    gone.abort();
-    expect(await admitHostMemory(config, "a", deps([], 100, clock), null, { holder: gone.signal })).toBeNull();
-    expect(await admitHostMemory(config, "b", deps([], 60, clock))).toBeNull();
-  });
-
-  it("shadow reserves even a refused start, because shadow never stops it", async () => {
-    const shadow: HostMemoryAdmissionConfig = { mode: "shadow", ...cfg({ a: 80, b: 40 }), retryAfterSeconds: 30 };
-    const records: Array<Record<string, unknown>> = [];
-    const clock = { now: 3_000_000 };
-    const d = { ...deps([], 70, clock), log: (r: Record<string, unknown>) => records.push(r) };
-    expect(await admitHostMemory(shadow, "a", d)).toBeNull(); // refuse, not enforced
-    expect(await admitHostMemory(shadow, "b", d)).toBeNull();
-    expect(records[1]).toMatchObject({ outcome: "refuse", reason: "insufficient_memory", inFlightDebitBytes: 80 * GIB });
   });
 });

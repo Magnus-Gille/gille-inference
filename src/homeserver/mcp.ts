@@ -1041,22 +1041,15 @@ export async function runChatCompletion(
   // #350: whole-host memory admission before anything that could make llama-swap start a model.
   // A refusal releases the slot and rolls back the credit/quota reservations exactly like the
   // server_busy path above; the call never ran, so it is not billed or recorded as a delegation.
-  // INFER-352: the start reservation lives until this call settles (the finally below), not
-  // until the TTL, because by then the model is either ready or its start did not happen.
-  const startSettled = new AbortController();
   if (hostMemoryAdmission !== undefined) {
-    const memoryRejection = await admitHostMemory(cfg.hostMemoryAdmission, args.model, hostMemoryAdmission, canonModel, {
-      holder: startSettled.signal,
-    })
+    const memoryRejection = await admitHostMemory(cfg.hostMemoryAdmission, args.model, hostMemoryAdmission, canonModel)
       .catch((err: unknown) => {
-        startSettled.abort();
         release();
         releaseReserve();
         recordUsage(principal.alias, 0, Date.now(), reservation);
         throw err;
       });
     if (memoryRejection !== null) {
-      startSettled.abort();
       release();
       releaseReserve();
       recordUsage(principal.alias, 0, Date.now(), reservation);
@@ -1283,7 +1276,6 @@ export async function runChatCompletion(
     }
     throw err;
   } finally {
-    startSettled.abort();
     release();
     inflight.dec(principal.alias);
     inflightDec(principal.tier);
