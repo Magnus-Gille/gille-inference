@@ -151,14 +151,23 @@ also refuses in enforce while such a row exists.
 ## ADR-009: owner diff review goes through a client-side `m5 review` helper (INFER-249)
 
 **Decision:** Read-only review of a diff from an owner repository reaches the M5 only through
-`m5 review --base <rev> --head <rev>`. The helper takes provenance from `git remote get-url origin`
-(GitHub owner checked against `reviewOwners` in a separate opt-in `~/.config/m5/review.json`),
-produces the diff itself with external diff drivers and textconv disabled, applies the INFER-524
-secret denylist to every path on both sides of a rename and a token/private-key scan to every hunk,
-caps size, and sends one `ask` with `content_capture:"none"` and a JSON-schema verdict. Every
-failing check is returned as a closed code with an index (`file#N`, `hunk#N`), never the path or
-content, and exits 3 before any credential lookup or network call. A denial is terminal for that
-content. A standing L1 clause in the owner's global instructions authorises this path.
+`m5 review --base <rev> --head <rev>`. Provenance is three checks: the repository root (realpath)
+must be a checkout listed in a separate opt-in `~/.config/m5/review.json`
+(`repositories: {"<checkout>": "Owner/repo"}`), its raw `remote.origin.url` must name that same
+GitHub repository, and the base must be contained in a fetched `refs/remotes/origin/*` branch. Git
+runs hardened: system/global config ignored, no transport (`protocol.allow=never`), no lazy fetch,
+credential helper, prompt, pager, fsmonitor, external diff or textconv, and diffs always from the
+root with submodules as commit ids. The helper applies the INFER-524 secret denylist to every path
+on both sides of a rename and a token/private-key scan to every hunk, caps size, and sends one `ask`
+with `content_capture:"none"` and a JSON-schema verdict that it re-validates in full. Every failing
+check is returned as a closed code with an index (`file#N`, `hunk#N`), never the path, content or
+git's error output, and exits 3 before any credential lookup or network call. A denial is terminal
+for that content.
+
+**Authority:** `review.json` is a feature opt-in and a provenance allowlist, not a grant of
+authority. Whether an L1 may send owner content to the M5 at all comes from the owner's standing L1
+clause, once the owner installs it; without the clause an L1 should not invoke the helper on its
+own initiative.
 
 **Why:** the 2026-09-02 refusal came from the delegating L1's own data policy, not the gateway. The
 L1 needs a deterministic, inspectable route whose safety it can rely on without re-judging each diff.
@@ -167,9 +176,12 @@ L1 needs a deterministic, inspectable route whose safety it can rely on without 
 operation or input classes, so the envelope would be a self-attested label that an L1 could omit;
 it would record "allowed" for any prompt carrying it. **Why not a gateway that fetches the diff from
 GitHub:** it needs repository credentials and widens gateway authority. **Why not the clause alone:**
-nothing would enforce the secret exclusions or size limits. **Why not `reviewOwners` in the m5
-profile:** the profile schema is deliberately limited to two non-secret URLs; a separate file,
-like `build.json`, keeps review an explicit opt-in. **Why the denylist is duplicated in the
+nothing would enforce the secret exclusions or size limits. **Why not an owner allowlist
+(`reviewOwners`, the first draft):** a remote URL is local text anyone can set, so an owner match
+alone let any clone, fork or unrelated checkout borrow the opt-in; listing exact checkouts and
+requiring a fetched base ties the review to repositories the owner actually works in. **Why not in
+the m5 profile:** the profile schema is deliberately limited to two non-secret URLs; a separate
+file, like `build.json`, keeps review an explicit opt-in. **Why the denylist is duplicated in the
 client:** the npm client is dependency-free and cannot import gateway TypeScript.
 
 **Consequence:** no gateway change and no new key scope. The first validation is reproducing the

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
@@ -8,8 +8,12 @@ import { main } from "../client/m5.mjs";
 import {
   REVIEW_DENIAL_CODES,
   ReviewDenied,
-  githubOwnerFromRemote,
+  REVIEW_GIT_CONFIG,
+  REVIEW_GIT_ENV,
+  containsSensitiveContent,
+  githubRepoFromRemote,
   isSensitivePath,
+  loadReviewConfig,
   parseNameStatusZ,
   parseVerdict,
   prepareReview,
@@ -17,7 +21,10 @@ import {
   validateReviewConfig,
 } from "../client/m5-review.mjs";
 
-const OWNER_CONFIG = validateReviewConfig({ version: 1, reviewOwners: ["Magnus-Gille"], model: "qwen3-coder-next-80b" });
+const REPO_ID = "Magnus-Gille/gille-inference";
+function configFor(dir: string, extra: Record<string, unknown> = {}) {
+  return validateReviewConfig({ version: 1, repositories: { [dir]: REPO_ID }, model: "qwen3-coder-next-80b", ...extra })!;
+}
 const PRIVATE_KEY_LINE = ["-----BEGIN", "OPENSSH", "PRIVATE", "KEY-----"].join(" ");
 const FAKE_TOKEN = ["ghp", "_", "A".repeat(36)].join("");
 
@@ -34,8 +41,8 @@ function git(cwd: string, ...args: string[]) {
   }).trim();
 }
 
-function repo(remote = "git@github.com:Magnus-Gille/gille-inference.git") {
-  const dir = mkdtempSync(join(tmpdir(), "m5-review-"));
+function repo(remote = "git@github.com:Magnus-Gille/gille-inference.git", trackBase = true) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "m5-review-")));
   dirs.push(dir);
   git(dir, "init", "-q", "-b", "main");
   git(dir, "config", "user.email", "test@example.invalid");
@@ -44,7 +51,10 @@ function repo(remote = "git@github.com:Magnus-Gille/gille-inference.git") {
   write(dir, "src/a.ts", "export const a = 1;\n");
   git(dir, "add", "-A");
   git(dir, "commit", "-q", "-m", "base");
-  return { dir, base: git(dir, "rev-parse", "HEAD") };
+  const base = git(dir, "rev-parse", "HEAD");
+  // A fetched base: present on a remote-tracking branch of origin.
+  if (trackBase) git(dir, "update-ref", "refs/remotes/origin/main", base);
+  return { dir, base, config: configFor(dir) };
 }
 
 function write(dir: string, path: string, content: string) {
@@ -70,22 +80,47 @@ async function denialsOf(promise: Promise<unknown>) {
 }
 
 describe("m5 review checks (INFER-249)", () => {
-  it("parses GitHub remotes and rejects lookalikes", () => {
-    expect(githubOwnerFromRemote("git@github.com:Magnus-Gille/x.git")).toBe("magnus-gille");
-    expect(githubOwnerFromRemote("https://github.com/Magnus-Gille/x")).toBe("magnus-gille");
-    expect(githubOwnerFromRemote("ssh://git@github.com/Magnus-Gille/x.git")).toBe("magnus-gille");
-    expect(githubOwnerFromRemote("https://github.com.evil.invalid/Magnus-Gille/x")).toBeNull();
-    expect(githubOwnerFromRemote("https://user@github.com/Magnus-Gille/x")).toBeNull();
-    expect(githubOwnerFromRemote("/local/path/x.git")).toBeNull();
+  it("parses GitHub remotes to owner/repo and rejects lookalikes", () => {
+    expect(githubRepoFromRemote("git@github.com:Magnus-Gille/x.git")).toBe("magnus-gille/x");
+    expect(githubRepoFromRemote("https://github.com/Magnus-Gille/x")).toBe("magnus-gille/x");
+    expect(githubRepoFromRemote("ssh://git@github.com/Magnus-Gille/x.git\n")).toBe("magnus-gille/x");
+    expect(githubRepoFromRemote("https://github.com.evil.invalid/Magnus-Gille/x")).toBeNull();
+    expect(githubRepoFromRemote("https://user@github.com/Magnus-Gille/x")).toBeNull();
+    expect(githubRepoFromRemote("/local/path/x.git")).toBeNull();
+  });
+
+  it("validates review.json strictly and canonicalizes checkout paths", async () => {
+    expect(validateReviewConfig({ version: 1, reviewOwners: ["Magnus-Gille"] })).toBeNull();
+    expect(validateReviewConfig({ version: 1, repositories: {} })).toBeNull();
+    expect(validateReviewConfig({ version: 1, repositories: { "relative/x": REPO_ID } })).toBeNull();
+    expect(validateReviewConfig({ version: 1, repositories: { "/x": "Magnus-Gille" } })).toBeNull();
+    const { dir } = repo();
+    const link = join(realpathSync(tmpdir()), `m5-review-link-${process.pid}-${Date.now()}`);
+    symlinkSync(dir, link);
+    dirs.push(link);
+    const loaded = await loadReviewConfig("/ignored", (async () =>
+      JSON.stringify({ version: 1, repositories: { [link]: REPO_ID, "/does/not/exist": REPO_ID } })) as never);
+    expect([...loaded!.repositories]).toEqual([[dir, "magnus-gille/gille-inference"]]);
+  });
+
+  it("runs git with transports, lazy fetch, credential helpers and relative diffs disabled", () => {
+    expect(REVIEW_GIT_ENV).toMatchObject({ GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1" });
+    for (const entry of ["protocol.allow=never", "credential.helper=", "diff.relative=false", "core.fsmonitor=false"]) {
+      expect(REVIEW_GIT_CONFIG).toContain(entry);
+    }
   });
 
   it("matches the shared secret denylist on real paths", () => {
     for (const path of [".env", "deploy/.env.production", "a/.git/config", "data/x.json", "k/id_ed25519",
-      "x/server.pem", "STATUS.md", "db/prod.sqlite", "aws-credentials.json", "secrets/a.txt"]) {
+      "x/server.pem", "STATUS.md", "db/prod.sqlite", "aws-credentials.json", "secrets/a.txt",
+      ".env~", "a/.env.bak", ".envrc", "src/bad\nname.ts"]) {
       expect(isSensitivePath(path), path).toBe(true);
     }
     for (const path of ["src/a.ts", "docs/observability.md", "tests/env.test.ts"]) {
       expect(isSensitivePath(path), path).toBe(false);
+    }
+    for (const prefix of ["hs_owner_", "hs_guest_", "hs_oat_", "hs_ort_"]) {
+      expect(containsSensitiveContent(`x ${prefix}${"a".repeat(24)}`), prefix).toBe(true);
     }
   });
 
@@ -97,7 +132,7 @@ describe("m5 review checks (INFER-249)", () => {
   });
 
   it("refuses everything when review.json is absent", async () => {
-    const { dir, base } = repo();
+    const { dir, base, config } = repo();
     const head = commit(dir, { "src/a.ts": "export const a = 2;\n" });
     expect(await denialsOf(prepareReview({ cwd: dir, base, head, config: null }))).toEqual([
       { code: "review_feature_disabled" },
@@ -105,24 +140,24 @@ describe("m5 review checks (INFER-249)", () => {
   });
 
   it("prepares a clean owner diff", async () => {
-    const { dir, base } = repo();
+    const { dir, base, config } = repo();
     const head = commit(dir, { "src/a.ts": "export const a = 2;\n" });
-    const prepared = await prepareReview({ cwd: dir, base, head, config: OWNER_CONFIG });
+    const prepared = await prepareReview({ cwd: dir, base, head, config });
     expect(prepared.fileCount).toBe(1);
     expect(prepared.diff).toContain("+export const a = 2;");
     expect(prepared.headSha).toBe(head);
   });
 
   it("names every failing check by index, never by path or content", async () => {
-    const { dir, base } = repo("https://github.com/someone-else/fork.git");
+    const { dir, base, config } = repo("https://github.com/someone-else/fork.git");
     const head = commit(dir, {
       "deploy/.env": "X=1\n",
       "src/b.ts": `// ${FAKE_TOKEN}\n`,
       "src/c.ts": `${PRIVATE_KEY_LINE}\n`,
     });
-    const denials = await denialsOf(prepareReview({ cwd: dir, base, head, config: OWNER_CONFIG }));
+    const denials = await denialsOf(prepareReview({ cwd: dir, base, head, config }));
     expect(denials.map((d: { code: string }) => d.code)).toEqual([
-      "review_repo_owner_not_allowed",
+      "review_repo_not_allowed",
       "review_secret_path",
       "review_secret_content",
       "review_secret_content",
@@ -135,12 +170,51 @@ describe("m5 review checks (INFER-249)", () => {
     for (const denial of denials) expect(REVIEW_DENIAL_CODES).toContain(denial.code);
   });
 
+  it("refuses a checkout the owner did not list, even with the right remote", async () => {
+    const listed = repo();
+    const clone = repo();
+    const head = commit(clone.dir, { "src/a.ts": "export const a = 2;\n" });
+    expect(await denialsOf(prepareReview({ cwd: clone.dir, base: clone.base, head, config: listed.config })))
+      .toEqual([{ code: "review_checkout_not_allowed" }]);
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), "m5-review-nogit-")));
+    dirs.push(outside);
+    expect(await denialsOf(prepareReview({ cwd: outside, base: clone.base, head, config: listed.config })))
+      .toEqual([{ code: "review_checkout_not_allowed" }]);
+  });
+
+  it("refuses a base that is not on a fetched origin branch", async () => {
+    const { dir, base, config } = repo(undefined, false);
+    const head = commit(dir, { "src/a.ts": "export const a = 2;\n" });
+    expect(await denialsOf(prepareReview({ cwd: dir, base, head, config })))
+      .toEqual([{ code: "review_base_untrusted" }]);
+  });
+
+  it("diffs the whole repository from a subdirectory, even with diff.relative set", async () => {
+    const { dir, base, config } = repo();
+    git(dir, "config", "diff.relative", "true");
+    const head = commit(dir, { "src/a.ts": "export const a = 2;\n", ".env": "X=1\n" });
+    expect(await denialsOf(prepareReview({ cwd: join(dir, "src"), base, head, config })))
+      .toEqual([{ code: "review_secret_path", ref: "file#1" }]);
+  });
+
+  it("maps a git failure during diffing to a closed code without git's message", async () => {
+    const { dir, base, config } = repo();
+    const head = commit(dir, { "src/a.ts": "export const a = 2;\n" });
+    const real = (await import("../client/m5-review.mjs")).runGit;
+    const failingDiff = async (cwd: string, args: string[]) => {
+      if (args[0] === "diff") throw new Error("fatal: path/.env secret-ish stderr");
+      return real(cwd, args);
+    };
+    const denials = await denialsOf(prepareReview({ cwd: dir, base, head, config, git: failingDiff }));
+    expect(denials).toEqual([{ code: "review_git_failed" }]);
+  });
+
   it("checks both sides of a rename", async () => {
-    const { dir, base } = repo();
+    const { dir, base, config } = repo();
     git(dir, "mv", "src/a.ts", "src/credentials.ts");
     git(dir, "commit", "-q", "-m", "rename");
     const head = git(dir, "rev-parse", "HEAD");
-    expect(await denialsOf(prepareReview({ cwd: dir, base, head, config: OWNER_CONFIG }))).toEqual([
+    expect(await denialsOf(prepareReview({ cwd: dir, base, head, config }))).toEqual([
       { code: "review_secret_path", ref: "file#1" },
     ]);
   });
@@ -148,30 +222,30 @@ describe("m5 review checks (INFER-249)", () => {
   it("refuses an unknown remote, an invalid range and an oversized diff", async () => {
     const noRemote = repo("");
     const head1 = commit(noRemote.dir, { "src/a.ts": "export const a = 3;\n" });
-    expect(await denialsOf(prepareReview({ cwd: noRemote.dir, base: noRemote.base, head: head1, config: OWNER_CONFIG })))
+    expect(await denialsOf(prepareReview({ cwd: noRemote.dir, base: noRemote.base, head: head1, config: noRemote.config })))
       .toEqual([{ code: "review_remote_unknown" }]);
 
-    const { dir, base } = repo();
-    expect(await denialsOf(prepareReview({ cwd: dir, base, head: "deadbeef", config: OWNER_CONFIG })))
+    const { dir, base, config } = repo();
+    expect(await denialsOf(prepareReview({ cwd: dir, base, head: "deadbeef", config })))
       .toEqual([{ code: "review_range_invalid" }]);
-    expect(await denialsOf(prepareReview({ cwd: dir, base: "--output=/tmp/x", head: base, config: OWNER_CONFIG })))
+    expect(await denialsOf(prepareReview({ cwd: dir, base: "--output=/tmp/x", head: base, config })))
       .toEqual([{ code: "review_range_invalid" }]);
 
     const head2 = commit(dir, { "src/big.ts": "x\n".repeat(4000) });
-    const small = { ...OWNER_CONFIG!, maxDiffBytes: 1024 };
+    const small = { ...config, maxDiffBytes: 1024 };
     expect(await denialsOf(prepareReview({ cwd: dir, base, head: head2, config: small })))
       .toEqual([{ code: "review_size_exceeded" }]);
   });
 
   it("sends one capture-suppressed, schema-bound ask and returns the verdict as untrusted data", async () => {
-    const { dir, base } = repo();
+    const { dir, base, config } = repo();
     const head = commit(dir, { "src/a.ts": "export const a = 2;\n" });
     const verdict = { verdict: "comment", summary: "ok", findings: [{ severity: "P3", file: "src/a.ts", line: 1, summary: "nit" }] };
     const ask = vi.fn(async () => ({ model: "m", text: JSON.stringify(verdict), content_capture: "suppressed" }));
     const result = await runReview({
       cwd: dir,
       args: ["--base", base, "--head", head],
-      config: OWNER_CONFIG,
+      config,
       createClient: async () => ({ ask }),
     });
     expect(result).toMatchObject({ status: "reviewed", verdict, untrusted_output: true, file_count: 1 });
@@ -186,10 +260,15 @@ describe("m5 review checks (INFER-249)", () => {
     expect(parseVerdict('{"verdict":"approve","summary":"x","findings":[],"extra":1}')).toBeNull();
     expect(parseVerdict('{"verdict":"ship it","summary":"x","findings":[]}')).toBeNull();
     expect(parseVerdict("not json")).toBeNull();
+    expect(parseVerdict(JSON.stringify({ verdict: "comment", summary: "x".repeat(100_000), findings: [] }))).toBeNull();
+    expect(parseVerdict(JSON.stringify({ verdict: "comment", summary: "x",
+      findings: [{ severity: "P1", file: "a", summary: "s", line: 0 }] }))).toBeNull();
+    expect(parseVerdict(JSON.stringify({ verdict: "comment", summary: "x",
+      findings: [{ severity: "P1", file: "a", summary: "s", extra: true }] }))).toBeNull();
   });
 
   it("CLI: a denial exits 3 before any credential lookup or network call", async () => {
-    const { dir, base } = repo();
+    const { dir, base, config } = repo();
     const head = commit(dir, { ".env": "X=1\n" });
     let out = "";
     const resolve = vi.fn(async () => "hs_owner_never");
@@ -201,7 +280,7 @@ describe("m5 review checks (INFER-249)", () => {
       configLoader: () => ({ version: 1, profiles: { codex: { publicGatewayUrl: "https://gw.invalid" } } }),
       credentialStore: { resolve },
       fetch: fetchSpy,
-      reviewConfigLoader: async () => OWNER_CONFIG,
+      reviewConfigLoader: async () => config,
       cwd: dir,
     });
     expect(code).toBe(3);

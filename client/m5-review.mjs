@@ -1,23 +1,26 @@
 // INFER-249: `m5 review` — a deterministic, LLM-free preparer that sends a read-only diff review of
 // an owner repository to the M5 with content capture disabled.
 //
-// Design (docs/m5-review.md): provenance comes from `git remote get-url origin`, never from task
-// text; the helper produces the diff itself; every path and hunk passes a secret denylist; size is
+// Design (ADR-009): provenance comes from an owner-listed checkout and its configured origin, never
+// from task text; the helper produces the diff itself; every path and hunk passes a secret denylist; size is
 // capped; any failed check is a terminal, closed-code denial that names an index (file#N, hunk#N),
 // never the path or content. No network call happens before every check passes.
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 
 export const REVIEW_DENIAL_CODES = Object.freeze([
   "review_feature_disabled",
   "review_range_invalid",
+  "review_checkout_not_allowed",
   "review_remote_unknown",
-  "review_repo_owner_not_allowed",
+  "review_repo_not_allowed",
+  "review_base_untrusted",
   "review_secret_path",
   "review_secret_content",
   "review_size_exceeded",
+  "review_git_failed",
 ]);
 
 export const REVIEW_DEFAULT_MAX_DIFF_BYTES = 256 * 1024;
@@ -26,6 +29,8 @@ const REVIEW_CONTEXT_LINES = 10;
 const GIT_OUTPUT_CAP_BYTES = 8 * 1024 * 1024;
 const SHA_OR_REF = /^(?:[0-9a-f]{7,64}|[A-Za-z0-9][A-Za-z0-9._/-]{0,199})$/;
 const OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+const REPO_NAME = /^[A-Za-z0-9._-]{1,100}$/;
+const REPO_ID = /^([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]{1,100})$/;
 const MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 
 // Mirrors the INFER-524 gateway denylist (src/homeserver/blind-context.ts, PR #539). The client
@@ -36,7 +41,8 @@ const SENSITIVE_DIR_NAMES = new Set([
   ".config", ".password-store", ".terraform", "data", "secrets", "node_modules",
 ]);
 const SENSITIVE_FILE_PATTERNS = [
-  /^\.env([._-].*)?$/,
+  // The whole .env family, including editor backups (.env~, .env.swp) and odd suffixes.
+  /^\.env/s,
   /\.env$/,
   /^\.?envrc$/,
   /\.(pem|key|crt|cer|der|p8|p12|pfx|jks|keystore|kdbx|gpg|asc|ovpn)$/,
@@ -53,7 +59,8 @@ const SENSITIVE_FILE_PATTERNS = [
 ];
 const SENSITIVE_CONTENT_PATTERNS = [
   /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/,
-  /\bhs_(?:owner|guest)_[A-Za-z0-9_-]{20,}/,
+  // Every gateway-issued credential: tier keys, OAuth access/refresh tokens, auth and consent codes.
+  /\bhs_(?:owner|guest|oat|ort|oac|ocn)_[A-Za-z0-9_-]{20,}/,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}/,
   /\bgithub_pat_[A-Za-z0-9_]{30,}/,
   /\bsk-(?:proj-|ant-|or-)?[A-Za-z0-9_-]{24,}/,
@@ -106,7 +113,12 @@ export function defaultReviewConfigPath() {
   return join(homedir(), ".config", "m5", "review.json");
 }
 
-/** `~/.config/m5/review.json`: `{version:1, reviewOwners:[...], model?, maxDiffBytes?}`. */
+/**
+ * `~/.config/m5/review.json`:
+ * `{version:1, repositories:{"<absolute checkout path>":"Owner/repo"}, model?, maxDiffBytes?}`.
+ * It is a feature opt-in naming which local checkouts may be reviewed and which GitHub repository
+ * each must point at; it is not itself an authorization for an L1 to send content.
+ */
 export async function loadReviewConfig(path = defaultReviewConfigPath(), read = readFile) {
   let text;
   try {
@@ -120,15 +132,34 @@ export async function loadReviewConfig(path = defaultReviewConfigPath(), read = 
   } catch {
     return null;
   }
-  return validateReviewConfig(value);
+  const config = validateReviewConfig(value);
+  if (config === null) return null;
+  // Canonicalize checkout paths so a symlinked spelling cannot match a different directory.
+  const repositories = new Map();
+  for (const [checkout, repo] of config.repositories) {
+    try {
+      repositories.set(await realpath(checkout), repo);
+    } catch {
+      // A configured checkout that does not exist simply cannot be reviewed.
+    }
+  }
+  return { ...config, repositories };
 }
 
 export function validateReviewConfig(value) {
-  const allowed = new Set(["version", "reviewOwners", "model", "maxDiffBytes"]);
+  const allowed = new Set(["version", "repositories", "model", "maxDiffBytes"]);
   if (!value || typeof value !== "object" || Array.isArray(value) || value.version !== 1) return null;
   if (Object.keys(value).some((key) => !allowed.has(key))) return null;
-  if (!Array.isArray(value.reviewOwners) || value.reviewOwners.length === 0) return null;
-  if (!value.reviewOwners.every((owner) => typeof owner === "string" && OWNER.test(owner))) return null;
+  const repos = value.repositories;
+  if (!repos || typeof repos !== "object" || Array.isArray(repos)) return null;
+  const entries = Object.entries(repos);
+  if (entries.length === 0) return null;
+  const repositories = new Map();
+  for (const [checkout, repo] of entries) {
+    if (!isAbsolute(checkout) || checkout.includes("\0")) return null;
+    if (typeof repo !== "string" || !REPO_ID.test(repo)) return null;
+    repositories.set(checkout, repo.toLowerCase());
+  }
   if (value.model !== undefined && (typeof value.model !== "string" || !MODEL.test(value.model))) return null;
   if (
     value.maxDiffBytes !== undefined &&
@@ -137,7 +168,7 @@ export function validateReviewConfig(value) {
     return null;
   }
   return {
-    reviewOwners: value.reviewOwners.map((owner) => owner.toLowerCase()),
+    repositories,
     model: value.model,
     maxDiffBytes: value.maxDiffBytes ?? REVIEW_DEFAULT_MAX_DIFF_BYTES,
   };
@@ -164,24 +195,25 @@ export function parseReviewArgs(args) {
   return parsed;
 }
 
-/** Owner of a GitHub remote URL, or null when the remote is not a recognizable GitHub repository. */
-export function githubOwnerFromRemote(url) {
+/** `owner/repo` (lower case) of a GitHub remote URL, or null when it is not a recognizable one. */
+export function githubRepoFromRemote(url) {
   if (typeof url !== "string") return null;
   const trimmed = url.trim();
   const patterns = [
-    /^git@github\.com:([^/\s]+)\/[^/\s]+?(?:\.git)?\/?$/,
-    /^ssh:\/\/git@github\.com(?::22)?\/([^/\s]+)\/[^/\s]+?(?:\.git)?\/?$/,
-    /^https:\/\/github\.com\/([^/\s@]+)\/[^/\s]+?(?:\.git)?\/?$/,
+    /^git@github\.com:([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/,
+    /^ssh:\/\/git@github\.com(?::22)?\/([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/,
+    /^https:\/\/github\.com\/([^/\s@]+)\/([^/\s]+?)(?:\.git)?\/?$/,
   ];
   for (const pattern of patterns) {
     const match = pattern.exec(trimmed);
-    if (match && OWNER.test(match[1])) return match[1].toLowerCase();
+    if (match && OWNER.test(match[1]) && REPO_NAME.test(match[2])) return `${match[1]}/${match[2]}`.toLowerCase();
   }
   return null;
 }
 
 export function isSensitivePath(path) {
-  if (typeof path !== "string" || path.length === 0 || path.includes("\0")) return true;
+  // eslint-disable-next-line no-control-regex
+  if (typeof path !== "string" || path.length === 0 || /[\u0000-\u001f\u007f]/.test(path)) return true;
   const parts = path.split("/").map((part) => part.toLowerCase());
   if (parts.some((part) => part === "" || part === "." || part === "..")) return true;
   const dirs = parts.slice(0, -1);
@@ -226,11 +258,36 @@ export function splitHunks(diff) {
   return hunks;
 }
 
-// Hardened git invocation: no pager, no external diff drivers or textconv, no fsmonitor hook, no
-// system/global config. A repository's own config still applies, but diff tools are disabled.
+// Hardened git invocation. Preflight must not reach the network or a credential helper: no lazy
+// fetch of missing objects in a partial clone, no transport at all, no credential helper, no
+// prompts. Also no pager, external diff, textconv or fsmonitor hook, and no system/global config.
+// A missing object therefore fails the command, which fails the review closed.
+export const REVIEW_GIT_CONFIG = Object.freeze([
+  "core.fsmonitor=false",
+  "core.quotePath=false",
+  "protocol.allow=never",
+  "credential.helper=",
+  "diff.relative=false",
+  "diff.submodule=short",
+]);
+
+export const REVIEW_GIT_ENV = Object.freeze({
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_NO_LAZY_FETCH: "1",
+  GIT_NO_REPLACE_OBJECTS: "1",
+  GIT_TERMINAL_PROMPT: "0",
+  GIT_ASKPASS: "",
+  SSH_ASKPASS: "",
+  GIT_PAGER: "cat",
+  LC_ALL: "C",
+});
+
 function gitArgs(args) {
-  return ["-c", "core.fsmonitor=false", "-c", "core.quotePath=false", ...args];
+  return [...REVIEW_GIT_CONFIG.flatMap((entry) => ["-c", entry]), ...args];
 }
+
+export class GitOutputTooLarge extends Error {}
 
 export function runGit(cwd, args) {
   return new Promise((resolve, reject) => {
@@ -241,28 +298,35 @@ export function runGit(cwd, args) {
         cwd,
         maxBuffer: GIT_OUTPUT_CAP_BYTES,
         encoding: "utf8",
-        env: {
-          PATH: process.env.PATH ?? "/usr/bin:/bin",
-          HOME: process.env.HOME ?? "",
-          GIT_CONFIG_NOSYSTEM: "1",
-          GIT_CONFIG_GLOBAL: "/dev/null",
-          GIT_PAGER: "cat",
-          GIT_TERMINAL_PROMPT: "0",
-          LC_ALL: "C",
-        },
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? "", ...REVIEW_GIT_ENV },
       },
-      (error, stdout) => (error ? reject(error) : resolve(stdout)),
+      (error, stdout) => {
+        if (!error) return resolve(stdout);
+        // Never surface git's stderr: it can name paths. Callers map failures to closed codes.
+        reject(error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? new GitOutputTooLarge() : new Error("git failed"));
+      },
     );
   });
 }
 
 /**
  * Run every check and either return the review payload or throw ReviewDenied with all failing
- * checks in a fixed order. Never touches the network.
+ * checks in a fixed order. Never touches the network: git runs with transports and lazy fetch off.
  */
-export async function prepareReview({ cwd, base, head, config, git = runGit }) {
+export async function prepareReview({ cwd, base, head, config, git = runGit, resolvePath = realpath }) {
   if (!config) throw new ReviewDenied([{ code: "review_feature_disabled" }]);
   const denials = [];
+
+  // Provenance 1: the checkout itself must be one the owner listed, resolved from the repository
+  // root (never a subdirectory), so a cloned lookalike elsewhere cannot borrow the opt-in.
+  let root = null;
+  try {
+    root = await resolvePath((await git(cwd, ["rev-parse", "--show-toplevel"])).replace(/\n$/, ""));
+  } catch {
+    root = null;
+  }
+  const expectedRepo = root === null ? undefined : config.repositories.get(root);
+  if (expectedRepo === undefined) throw new ReviewDenied([{ code: "review_checkout_not_allowed" }]);
 
   let baseSha;
   let headSha;
@@ -270,8 +334,8 @@ export async function prepareReview({ cwd, base, head, config, git = runGit }) {
     denials.push({ code: "review_range_invalid" });
   } else {
     try {
-      baseSha = (await git(cwd, ["rev-parse", "--verify", "--end-of-options", `${base}^{commit}`])).trim();
-      headSha = (await git(cwd, ["rev-parse", "--verify", "--end-of-options", `${head}^{commit}`])).trim();
+      baseSha = (await git(root, ["rev-parse", "--verify", "--end-of-options", `${base}^{commit}`])).trim();
+      headSha = (await git(root, ["rev-parse", "--verify", "--end-of-options", `${head}^{commit}`])).trim();
       if (!/^[0-9a-f]{40,64}$/.test(baseSha) || !/^[0-9a-f]{40,64}$/.test(headSha) || baseSha === headSha) {
         denials.push({ code: "review_range_invalid" });
       }
@@ -280,29 +344,42 @@ export async function prepareReview({ cwd, base, head, config, git = runGit }) {
     }
   }
 
-  let owner = null;
+  // Provenance 2: the raw configured origin (no insteadOf rewriting) must name the listed repository.
+  let repo = null;
   try {
-    owner = githubOwnerFromRemote(await git(cwd, ["remote", "get-url", "origin"]));
+    repo = githubRepoFromRemote(await git(root, ["config", "--get", "remote.origin.url"]));
   } catch {
-    owner = null;
+    repo = null;
   }
-  if (owner === null) denials.push({ code: "review_remote_unknown" });
-  else if (!config.reviewOwners.includes(owner)) denials.push({ code: "review_repo_owner_not_allowed" });
+  if (repo === null) denials.push({ code: "review_remote_unknown" });
+  else if (repo !== expectedRepo) denials.push({ code: "review_repo_not_allowed" });
 
-  // Content is only read for a valid range; provenance failures still stop before any send.
   if (denials.some((denial) => denial.code === "review_range_invalid")) throw new ReviewDenied(denials);
 
-  const entries = parseNameStatusZ(
-    await git(cwd, ["diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "-M", baseSha, headSha, "--"]),
-  );
+  // Provenance 3: the base must already be on a remote-tracking branch of origin, so the reviewed
+  // change is measured against fetched history; the head may be unpushed.
+  try {
+    const containing = await git(root, [
+      "for-each-ref", "--count=1", "--format=%(refname)", `--contains=${baseSha}`, "refs/remotes/origin/",
+    ]);
+    if (containing.trim() === "") denials.push({ code: "review_base_untrusted" });
+  } catch {
+    denials.push({ code: "review_base_untrusted" });
+  }
+
+  const diffFlags = ["--no-ext-diff", "--no-textconv", "--no-relative", "--submodule=short", "--ignore-submodules=none", "-M"];
+  let entries;
+  let diff;
+  try {
+    entries = parseNameStatusZ(await git(root, ["diff", ...diffFlags, "--name-status", "-z", baseSha, headSha, "--"]));
+    diff = await git(root, ["diff", "--no-color", ...diffFlags, `--unified=${REVIEW_CONTEXT_LINES}`, baseSha, headSha, "--"]);
+  } catch (error) {
+    denials.push({ code: error instanceof GitOutputTooLarge ? "review_size_exceeded" : "review_git_failed" });
+    throw new ReviewDenied(denials);
+  }
   entries.forEach((entry, index) => {
     if (entry.paths.some(isSensitivePath)) denials.push({ code: "review_secret_path", ref: `file#${index + 1}` });
   });
-
-  const diff = await git(cwd, [
-    "diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", `--unified=${REVIEW_CONTEXT_LINES}`,
-    baseSha, headSha, "--",
-  ]);
   splitHunks(diff).forEach((hunk, index) => {
     if (containsSensitiveContent(hunk)) denials.push({ code: "review_secret_content", ref: `hunk#${index + 1}` });
   });
@@ -332,6 +409,15 @@ export function buildReviewPrompt(diff) {
   ].join("\n");
 }
 
+function ownKeysWithin(value, allowed) {
+  return Object.keys(value).every((key) => Object.prototype.hasOwnProperty.call(allowed, key));
+}
+
+function boundedString(value, max) {
+  return typeof value === "string" && value.length <= max;
+}
+
+/** Validate a verdict against the full declared schema, including length limits. */
 export function parseVerdict(text) {
   let value;
   try {
@@ -341,15 +427,16 @@ export function parseVerdict(text) {
   }
   const schema = REVIEW_VERDICT_SCHEMA.properties;
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  if (Object.keys(value).some((key) => !(key in schema))) return null;
-  if (!schema.verdict.enum.includes(value.verdict) || typeof value.summary !== "string") return null;
+  if (!ownKeysWithin(value, schema)) return null;
+  if (!schema.verdict.enum.includes(value.verdict)) return null;
+  if (!boundedString(value.summary, schema.summary.maxLength)) return null;
   if (!Array.isArray(value.findings) || value.findings.length > schema.findings.maxItems) return null;
   const item = schema.findings.items.properties;
   for (const finding of value.findings) {
     if (!finding || typeof finding !== "object" || Array.isArray(finding)) return null;
-    if (Object.keys(finding).some((key) => !(key in item))) return null;
+    if (!ownKeysWithin(finding, item)) return null;
     if (!item.severity.enum.includes(finding.severity)) return null;
-    if (typeof finding.file !== "string" || typeof finding.summary !== "string") return null;
+    if (!boundedString(finding.file, item.file.maxLength) || !boundedString(finding.summary, item.summary.maxLength)) return null;
     if (finding.line !== undefined && (!Number.isInteger(finding.line) || finding.line < 1)) return null;
   }
   return value;
