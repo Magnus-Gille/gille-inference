@@ -1,18 +1,7 @@
-// Ported from code-battle gate-d-r3 `telemetry/verification-telemetry.test.ts` (INFER-521), so the
-// copy of the observer in scripts/pi-benchmark-telemetry.ts keeps the r3 classifier's behaviour.
+// Ported from code-battle gate-d-r3/telemetry/verification-telemetry.test.ts (main 88b1a8e), INFER-521.
 import { test } from "vitest";
 import { strict as assert } from "node:assert";
-import {
-  classifyCommand,
-  createVerificationTelemetry,
-  observeVerificationLine,
-} from "../scripts/pi-benchmark-telemetry.js";
-
-function summarizeNdjson(text: string) {
-  const t = createVerificationTelemetry();
-  for (const line of text.split("\n")) observeVerificationLine(t, line);
-  return t.summary();
-}
+import { classifyCommand, summarizeNdjson } from "../scripts/pi-verification-telemetry.js";
 
 const start = (id: string, tool: string, command?: string) =>
   JSON.stringify({ type: "tool_execution_start", toolCallId: id, toolName: tool, args: command === undefined ? {} : { command } });
@@ -114,68 +103,194 @@ test("summary is content-blind", () => {
   assert.ok(!JSON.stringify(s).includes("SECRET"));
 });
 
-// INFER-521 review: a command that tests and then edits must not count as verifying the final state.
-test("a command that checks and mutates is never credited as a green check after the last edit", () => {
-  const s = run(turn, start("1", "edit"), end("1", "edit", true), turn,
-    start("2", "bash", "npm test && sed -i 's/a/b/' src/x.ts"), end("2", "bash", true));
-  assert.notEqual(s.verificationClass, "checked-green-after-last-edit");
-  assert.equal(s.testsAfterLastEdit, false);
-  assert.equal(s.bashMutations, 1);
+test("edit-and-check in one command records the edit before the check (Codex review)", () => {
+  const g = run(start("1", "bash", "sed -i 's/x/y/' src/a.ts && npm test"), end("1", "bash", true));
+  assert.equal(g.bashMutations, 1);
+  assert.equal(g.testsAfterLastEdit, true);
+  assert.equal(g.verificationClass, "checked-green-after-last-edit");
+  // The chain failed: the edit (first segment) surely ran, the test may have been skipped. INFER-521
+  // deviation (third Codex review): an unconfirmed check is not counted as a run.
+  const r = run(start("1", "bash", "sed -i 's/x/y/' src/a.ts && npm test"), end("1", "bash", false));
+  assert.equal(r.edits, 1);
+  assert.equal(r.testRuns, 0);
+  assert.equal(r.verificationClass, "never-checked");
+  // Check first, then edit: the check is before the last edit.
+  const a = run(start("1", "bash", "npm test && sed -i 's/x/y/' src/a.ts"), end("1", "bash", true));
+  assert.equal(a.verificationClass, "checked-before-last-edit-only");
+  assert.deepEqual(classifyCommand("npm test > out.log").mutationPosition, null);
+  // Interleaved: the final test follows the final edit (second Codex review).
+  const i = run(start("1", "bash", "sed -i 's/a/b/' src/a.ts && npm test && sed -i 's/b/c/' src/a.ts && npm test"),
+    end("1", "bash", true));
+  assert.equal(i.verificationClass, "checked-green-after-last-edit");
+  assert.equal(i.testRuns, 2); // repeated checks in one command are each counted (third Codex review)
+  assert.equal(i.bashMutations, 1); // one tool call, one recorded edit
+  assert.equal(classifyCommand("sed -i x a.ts").mutationPosition, "after-checks");
+});
+
+// INFER-521 Codex review: deviations from the code-battle original, pinned here.
+test("classifier: only an invoked check counts", () => {
+  assert.deepEqual(classifyCommand("command -v tsc").kinds, []);
+  assert.deepEqual(classifyCommand("which vitest").kinds, []);
+  assert.deepEqual(classifyCommand("grep -r 'npm test' README.md").kinds, []);
+  assert.deepEqual(classifyCommand("./node_modules/.bin/tsc --noEmit").kinds, ["typecheck"]);
+  assert.deepEqual(classifyCommand("CI=1 npm test").kinds, ["tests"]);
+  assert.deepEqual(classifyCommand("timeout 60 npx --no-install tsc -p .").kinds, ["typecheck"]);
+  assert.deepEqual(classifyCommand("cd /w && npx tsc --noEmit").kinds, ["typecheck"]);
   assert.equal(classifyCommand("npm test && sed -i 's/a/b/' src/x.ts").mutates, true);
   assert.equal(classifyCommand("npm test > out.log").mutates, false);
 });
 
-test("a failed shell call that mutated still counts as a possible edit", () => {
-  const s = run(turn, start("1", "edit"), end("1", "edit", true), start("2", "bash", "npm test"), end("2", "bash", true),
-    turn, start("3", "bash", "sed -i 's/a/b/' src/x.ts && false"), end("3", "bash", false));
-  assert.equal(s.bashMutations, 1);
-  assert.notEqual(s.verificationClass, "checked-green-after-last-edit");
+test("check then edit in one command: the check is before the last edit (upstream semantics)", () => {
+  const s = run(
+    turn, start("e1", "edit"), end("e1", "edit", true),
+    start("b1", "bash", "npm test && sed -i 's/a/b/' src/x.ts"), end("b1", "bash", true),
+  );
+  assert.equal(s.edits, 2);
+  assert.equal(s.testsAfterLastEdit, false);
+  assert.equal(s.verificationClass, "checked-before-last-edit-only");
 });
 
-test("a known failure stays flagged when the retry is unattributable", () => {
-  const s = run(turn, start("1", "edit"), end("1", "edit", true), start("2", "bash", "npm test"), end("2", "bash", false),
-    start("3", "bash", "npm test | tail -5"), end("3", "bash", true));
-  assert.equal(s.stoppedWithFailingCheck, true);
-  assert.equal(s.verificationClass, "stopped-on-red");
-  assert.equal(s.lastTestOutcome, "unknown");
+test("an anchored check with an env prefix still orders against the edit", () => {
+  const s = run(start("1", "bash", "sed -i 's/x/y/' src/a.ts && CI=1 npx --no-install tsc --noEmit"), end("1", "bash", true));
+  assert.equal(s.typecheckAfterLastEdit, true);
+  assert.equal(s.verificationClass, "checked-green-after-last-edit");
 });
 
-test("negated and backgrounded checks are unattributable", () => {
-  assert.equal(classifyCommand("! npm test").attribution, "none");
-  assert.equal(classifyCommand("npm test &").attribution, "none");
+test("`command -v tsc` after an edit is not verification", () => {
+  const s = run(turn, start("e1", "edit"), end("e1", "edit", true), start("b1", "bash", "command -v tsc"), end("b1", "bash", true));
+  assert.equal(s.verificationClass, "never-checked");
+  assert.equal(s.typecheckRuns, 0);
+});
+
+test("a check's own log plumbing is not an edit", () => {
+  assert.equal(classifyCommand("npm test 2>&1 | tee test.log").mutates, false);
+  assert.equal(classifyCommand("echo x > src/a.ts").mutates, true);
+});
+
+// Second Codex review of INFER-521.
+test("each check in one command is ordered against that command's edit", () => {
+  const s = run(start("1", "bash", "npx tsc --noEmit && sed -i 's/x/y/' src/a.ts && npm test"), end("1", "bash", true));
+  assert.equal(s.typecheckAfterLastEdit, false);
+  assert.equal(s.testsAfterLastEdit, true);
+  assert.equal(s.verificationClass, "checked-green-after-last-edit");
+  assert.equal(s.edits, 1);
+});
+
+test("separators inside quotes do not create checks", () => {
+  assert.deepEqual(classifyCommand('echo "Example: build && npm test && deploy"').kinds, []);
+  assert.deepEqual(classifyCommand("echo 'a; npx tsc'").kinds, []);
+  assert.equal(classifyCommand('npm test -- --grep "a|b"').attribution, "exact");
   assert.equal(classifyCommand("npm test 2>&1").attribution, "exact");
-  assert.equal(classifyCommand("npx tsc --noEmit && npm test").attribution, "and-chain");
-  const s = run(turn, start("1", "edit"), end("1", "edit", true), start("2", "bash", "! npm test"), end("2", "bash", true));
-  assert.notEqual(s.verificationClass, "checked-green-after-last-edit");
-  assert.equal(s.lastTestOutcome, "unknown");
-});
-
-test("informational modes of check tools are not checks", () => {
-  for (const cmd of ["npx tsc --version", "npx tsc --showConfig", "npx vitest --help"]) {
-    assert.deepEqual(classifyCommand(cmd).kinds, [], cmd);
-  }
-  const s = run(turn, start("1", "edit"), end("1", "edit", true), start("2", "bash", "npx tsc --version"), end("2", "bash", true));
+  assert.equal(classifyCommand("npm test &").attribution, "none");
+  const s = run(start("e", "edit"), end("e", "edit", true), start("1", "bash", 'echo "build && npm test && deploy"'), end("1", "bash", true));
   assert.equal(s.verificationClass, "never-checked");
 });
 
-test("vitest and jest count only as the command, not as an argument or filename", () => {
-  for (const cmd of ["npx vitest run", "vitest", "pnpm exec vitest run x", "./node_modules/.bin/jest --ci", "CI=1 npx vitest run", "yarn jest"]) {
-    assert.deepEqual(classifyCommand(cmd).kinds, ["tests"], cmd);
-  }
-  for (const cmd of ["git diff -- test/vitest.config.ts", "head vitest.config.ts", "git log -- jest.setup.js"]) {
-    assert.deepEqual(classifyCommand(cmd).kinds, [], cmd);
-  }
-  const s = run(turn, start("1", "edit"), end("1", "edit", true), start("2", "bash", "git diff -- test/vitest.config.ts"), end("2", "bash", true));
+test("a command that cannot be segmented credits no check but still counts its edit", () => {
+  assert.deepEqual(classifyCommand('echo "unterminated && npm test').kinds, []);
+  assert.deepEqual(classifyCommand("npm test $(echo x)").kinds, []);
+  const h = classifyCommand("cat > src/a.ts <<'EOF'\nexport const a = 1;\nEOF\nnpm test");
+  assert.deepEqual(h.kinds, []);
+  assert.equal(h.mutates, true);
+});
+
+// Third Codex review of INFER-521.
+test("a failed && chain counts only its first segment as executed", () => {
+  const f = run(start("e", "edit"), end("e", "edit", true), start("1", "bash", "false && npm test"), end("1", "bash", false));
+  assert.equal(f.testRuns, 0);
+  assert.equal(f.ambiguousCheckOutcomes, 1);
+  // The test ran first and failed; the sed after it never ran, so the run stopped on red-or-unknown
+  // after the last edit rather than "checked before the last edit".
+  const t = run(start("e", "edit"), end("e", "edit", true), start("1", "bash", "npm test && sed -i 's/a/b/' src/x.ts"), end("1", "bash", false));
+  assert.equal(t.edits, 1);
+  assert.equal(t.testsAfterLastEdit, true);
+  assert.equal(t.lastTestOutcome, "unknown");
+});
+
+test("version and help queries are not verification", () => {
+  assert.deepEqual(classifyCommand("npx tsc --version").kinds, []);
+  assert.deepEqual(classifyCommand("npm test --help").kinds, []);
+  assert.deepEqual(classifyCommand("tsc -v").kinds, []);
+  const s = run(start("e", "edit"), end("e", "edit", true), start("1", "bash", "npx tsc --version"), end("1", "bash", true));
   assert.equal(s.verificationClass, "never-checked");
 });
 
-test("only the command a segment runs counts as a check, never text that names one", () => {
-  for (const cmd of ["which tsc", 'git grep "npm test"', "grep -r tsc .", "man jest", "git log --grep='npm test'", "find . -name tsc"]) {
-    assert.deepEqual(classifyCommand(cmd).kinds, [], cmd);
-  }
-  for (const [cmd, kind] of [["timeout 60 npm test", "tests"], ["(npx tsc --noEmit)", "typecheck"], ["time npx --yes tsc -p .", "typecheck"], ["NODE_ENV=test npm run typecheck", "typecheck"]] as const) {
-    assert.deepEqual(classifyCommand(cmd).kinds, [kind], cmd);
-  }
-  const s = run(turn, start("1", "edit"), end("1", "edit", true), start("2", "bash", "which tsc"), end("2", "bash", true));
+test("separators inside shell comments do not create checks", () => {
+  assert.deepEqual(classifyCommand("true # tests skipped; npm test").kinds, []);
+  assert.deepEqual(classifyCommand("npx tsc --noEmit # then; npm test").kinds, ["typecheck"]);
+  assert.deepEqual(classifyCommand("echo a#b && npm test").kinds, ["tests"]);
+  assert.deepEqual(classifyCommand("# note\nnpm test").kinds, ["tests"]);
+});
+
+test("conditional segments after a skipped && do not count (Codex round 4)", () => {
+  // `false && npm test; echo done` exits 0 without running the test.
+  const s = run(turn, start("1", "edit"), end("1", "edit", true),
+    start("2", "bash", "false && npm test; echo done"), end("2", "bash", true));
+  assert.equal(s.testRuns, 0);
   assert.equal(s.verificationClass, "never-checked");
+  assert.equal(s.ambiguousCheckOutcomes, 1);
+  // A check after `;` runs unconditionally and is counted, with an unknown outcome.
+  const t = run(turn, start("1", "edit"), end("1", "edit", true),
+    start("2", "bash", "cd /nowhere && echo x; npm test"), end("2", "bash", true));
+  assert.equal(t.testRuns, 1);
+  assert.equal(t.lastTestOutcome, "unknown");
+});
+
+test("conditional mutation after a skipped && is not an edit", () => {
+  const s = run(turn, start("1", "bash", "false && sed -i 's/a/b/' src/x.ts; echo done"), end("1", "bash", true));
+  assert.equal(s.edits, 0);
+  assert.equal(s.verificationClass, "no-edit");
+  const t = run(turn, start("1", "bash", "sed -i 's/a/b/' src/x.ts; npm test"), end("1", "bash", false));
+  assert.equal(t.edits, 1);
+  assert.equal(t.testRuns, 1);
+});
+
+test("quoted mutation words are not mutations (Codex round 4)", () => {
+  assert.equal(classifyCommand('echo "rm stale cache"').mutates, false);
+  assert.equal(classifyCommand("echo 'sed -i x'").mutates, false);
+  assert.equal(classifyCommand("rm -f stale.log").mutates, true);
+});
+
+test("wrappers from upstream aae56ca: payloads, exec and timeout options", () => {
+  assert.deepEqual(classifyCommand("npx -c 'npm test'").kinds, ["tests"]);
+  assert.deepEqual(classifyCommand('env -S "npx tsc --noEmit"').kinds, ["typecheck"]);
+  assert.deepEqual(classifyCommand("/usr/bin/env npm test").kinds, ["tests"]);
+  assert.deepEqual(classifyCommand("pnpm exec tsc --noEmit").kinds, ["typecheck"]);
+  assert.deepEqual(classifyCommand("timeout -k 5 60 npm test").kinds, ["tests"]);
+  assert.deepEqual(classifyCommand("command -pv tsc").kinds, []);
+  assert.deepEqual(classifyCommand("npx -c 'echo npm test'").kinds, []);
+});
+
+test("a newline after && keeps the condition (Codex round 5)", () => {
+  const c = classifyCommand("false &&\nnpm test");
+  assert.deepEqual(c.unconditional, [true, false]);
+  const s = run(turn, start("1", "edit"), end("1", "edit", true), start("2", "bash", "false &&\nnpm test"), end("2", "bash", false));
+  assert.equal(s.testRuns, 0);
+  assert.equal(classifyCommand("npm test |\ntail -5").segmentCount, 1);
+});
+
+test("a compound npx -c payload is no attributable check (Codex round 5)", () => {
+  assert.deepEqual(classifyCommand("npx -c 'npm test; true'").kinds, []);
+  assert.deepEqual(classifyCommand("npx -c 'npm test'").kinds, ["tests"]);
+});
+
+test("a check overlapping another call's edit is not after that edit (Codex round 5)", () => {
+  // The edit call starts first, the test call starts and ends inside it, then the edit lands.
+  const s = run(turn, start("1", "bash", "sed -i 's/a/b/' src/x.ts"), start("2", "bash", "npm test"),
+    end("2", "bash", true), end("1", "bash", true));
+  assert.equal(s.testRuns, 1);
+  assert.equal(s.testsAfterLastEdit, false);
+  assert.equal(s.verificationClass, "checked-before-last-edit-only");
+  // Sequential calls still order normally.
+  const t = run(turn, start("1", "bash", "sed -i 's/a/b/' src/x.ts"), end("1", "bash", true),
+    start("2", "bash", "npm test"), end("2", "bash", true));
+  assert.equal(t.verificationClass, "checked-green-after-last-edit");
+});
+
+test("verification follow-ups: substitution payloads and in-flight edits", () => {
+  assert.deepEqual(classifyCommand("npx -c 'npm test $(echo --help)'").kinds, []);
+  // The transcript ends while an edit call is still running: a later green test is not after it.
+  const s = run(turn, start("1", "bash", "sed -i 's/a/b/' src/x.ts"), end("1", "bash", true),
+    start("2", "edit"), start("3", "bash", "npm test"), end("3", "bash", true));
+  assert.equal(s.testsAfterLastEdit, false);
 });
