@@ -24,6 +24,7 @@ import {
 import { provisionProfile } from "./m5-provision.mjs";
 import { createMcpStdioBridge, runMcpStdioBridge } from "./m5-stdio-bridge.mjs";
 import { getBuildStatus, loadBuildConfig, parseBuildArgs, runBuild } from "./m5-build.mjs";
+import { ReviewDenied, loadReviewConfig, runReview } from "./m5-review.mjs";
 
 const MAX_STDIN_BYTES = 3 * 1024 * 1024;
 
@@ -278,6 +279,7 @@ function help() {
       "printf '%s' '<json>' | m5 --profile <claude|codex> [--content-capture none] code run",
       "m5 --profile <claude|codex> code status <work_id>",
       "m5 --profile <claude|codex> code result <work_id>",
+      "m5 --profile <claude|codex> [--timeout-ms <1000-600000>] review --base <rev> --head <rev> [--model <id>]",
       "m5 --profile <name> --public-gateway-url <https-url> --m5-host <user@host> provision",
     ],
     credential_source: "macOS Keychain or protected Linux profile file (internal only)",
@@ -317,6 +319,9 @@ export async function main(
     provisioner = provisionProfile,
     buildRunner = runBuild,
     buildStatusRunner = getBuildStatus,
+    reviewConfigLoader = loadReviewConfig,
+    reviewGit,
+    cwd = process.cwd(),
   } = {},
 ) {
   let selectedProfileName;
@@ -363,10 +368,10 @@ export async function main(
     };
     // Scope before value: the flag is meaningless outside a direct ask, and both
     // rejections must land before config loading, credential lookup, or any I/O.
-    if (timeoutMsRaw !== undefined && command !== "ask") {
+    if (timeoutMsRaw !== undefined && command !== "ask" && command !== "review") {
       throw new M5ClientError(
         "invalid_args",
-        "--timeout-ms is only valid with ask.",
+        "--timeout-ms is only valid with ask and review.",
       );
     }
     if (checkLatest && command !== "doctor") {
@@ -488,14 +493,40 @@ export async function main(
         },
       );
     }
-    const client = await createM5Client({
-      gatewayUrl,
-      endpoint,
-      profile,
-      credentialStore,
-      fetch: fetchImpl,
-      timeoutMs: askTimeoutMs,
-    });
+    const createClient = () =>
+      createM5Client({
+        gatewayUrl,
+        endpoint,
+        profile,
+        credentialStore,
+        fetch: fetchImpl,
+        timeoutMs: askTimeoutMs,
+      });
+
+    // INFER-249: every review check runs before the credential lookup or any network call; a
+    // denial is terminal and exits 3 so a harness can tell it apart from a transport failure.
+    if (command === "review") {
+      try {
+        const result = await runReview({
+          cwd,
+          args: positional.slice(1),
+          config: await reviewConfigLoader(),
+          createClient,
+          ...(reviewGit ? { git: reviewGit } : {}),
+        });
+        writeJson(output, result);
+        return result.status === "reviewed" ? 0 : 1;
+      } catch (caught) {
+        if (caught instanceof ReviewDenied) {
+          writeJson(output, caught.toJSON());
+          return 3;
+        }
+        if (caught instanceof M5ClientError) throw caught;
+        throw new M5ClientError("invalid_args", redactText(caught instanceof Error ? caught.message : "m5 review failed."));
+      }
+    }
+
+    const client = await createClient();
 
     if (command === "mcp") {
       let buildConfig;
