@@ -12,10 +12,10 @@ i det privata driftsspåret.
 | --- | --- | --- | --- |
 | INFER-242 | Done | #541 | Valfritt: klientfixen i PR #540 (se 2.1). |
 | INFER-528 | Done | #541 | — |
-| INFER-524 | Done | #539 | Endast live-utrullning (se ticketen). |
-| INFER-525 | Done | #539 | Endast live-utrullning (se INFER-524). |
-| INFER-355 | In Progress | #541 | Endast deploy och verifiering (se ticketen). |
-| INFER-352 | In Progress | Tillståndslös del i #541 | Lease-PR enligt ADR-008 (se 2.3), sedan skuggjämförelse och kalibrering. |
+| INFER-524 | Done | #539 | — (övrigt i ticketen) |
+| INFER-525 | Done | #539 | — (övrigt i ticketen) |
+| INFER-355 | In Progress | #541 | Ingen kod kvar; övrigt i ticketen. |
+| INFER-352 | In Progress | Tillståndslös del i #541 | Lease-PR enligt ADR-008 (se 2.3); övrigt i ticketen. |
 | INFER-249 | In Progress | PR #542 öppen | Codex runda 4 åtgärdas, runda 5 (se 2.2). |
 
 Följdtickets: **INFER-531** (dubbelt SQLite-fel lämnar krediter debiterade), **INFER-532**
@@ -57,10 +57,9 @@ Följdtickets: **INFER-531** (dubbelt SQLite-fel lämnar krediter debiterade), *
 
 - **INFER-352:** vilken av de två föreslagna budgettabellerna i ticketen som gäller (de skiljer sig
   i reclaim-regeln).
-- **INFER-352:** fönster för de levande kalibrerings- och enforce-stegen.
 - **INFER-249:** installation av L1-klausulen efter merge av #542.
 - **PR #540:** trimma och merga, eller stäng.
-- Alla live-steg och all borttagning av grenar kräver ägarens uttryckliga bekräftelse.
+- All borttagning av grenar och allt som rör drift kräver ägarens uttryckliga bekräftelse.
 
 ## 4. Arbetsregler
 
