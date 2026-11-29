@@ -1,10 +1,5 @@
 #!/usr/bin/env bash
-# Derived from code-battle gate-d-r3/at-stop.sh (CBATTLE-14, main aae56ca, sha256 of the source
-# file 3418ae0e9961c5b4ab3da1eb79fc33c065421bfbde6796e019a931ef0db77d88). Apart from this header,
-# the only changes are whole lines ending in "# INFER-521-local" (none at present); drop them and
-# the rest is byte-identical to the source (a test checks this). It is vendored rather than run from
-# the external task root because the runner executes only code it ships: the corpus manifest pins
-# task directories, not this script. Re-copy it when the corpus changes it (INFER-521).
+# Originally imported from Code Battle (CBATTLE-14). Gate D maintains this verifier here.
 # Grader-derived verification metric (CBATTLE-14 §3, DECISIONS.md D7).
 # Usage: at-stop.sh <TASKDIR> <WORKDIR>   (run BEFORE check.sh, which stages the hidden oracle)
 #

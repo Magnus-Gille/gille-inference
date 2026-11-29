@@ -102,6 +102,10 @@ The original TypeScript/SQLite benchmark runner, cross-family judging, analysis 
 capacity work, and migration gates remain part of the repository. They provide the evidence behind
 the production architecture and allow it to be re-tested as models and harnesses improve.
 
+[`gate-d/`](gate-d/) owns the public tasks, task format, M5 runner and shared verification tools.
+External corpora use the [task contract](gate-d/CORPUS.md) and can pin a verifier revision for
+their own grading. The telemetry parser serves both the runner and standalone transcript analysis.
+
 ## Architectural boundaries
 
 | Concern | Owner |

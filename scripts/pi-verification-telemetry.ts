@@ -1,27 +1,8 @@
-/**
- * Port of code-battle gate-d-r3/telemetry/verification-telemetry.ts (CBATTLE-14, main 88b1a8e,
- * sha256 of the source file d97ece1edacfbf24c2d1fa11994e0ca4fc3b8fb65911d0fbadc081124fcbd5b0),
- * INFER-521. Deviations, all from Codex reviews of INFER-521 and offered back to CBATTLE-14 so the
- * two classifiers converge:
- *  - check patterns match the INVOKED executable of a normalized segment rather than any
- *    occurrence of a tool name, so `command -v tsc` or `grep 'npm test' README.md` is not a check;
- *  - segments are split outside quotes only, and a command that cannot be segmented reliably
- *    (unbalanced quotes, heredoc, command substitution) credits no check;
- *  - each check and mutation inside one command keeps its own segment position, so
- *    `tsc && sed -i ... && npm test` does not count the typecheck as after the edit;
- *  - a check or mutation counts only when its segment surely ran: every segment of a green exact
- *    or `&&` command, otherwise only segments that run unconditionally (the first, or after `;`,
- *    `&`, newline), so `false && npm test; echo done` is no test run;
- *  - mutation words inside quotes (`echo "rm stale cache"`) are not mutations, unquoted `#`
- *    comments are ignored, and `--version`/`--help` queries are not checks.
- * Upstream main aae56ca (code-battle#15) adopted invoked-program matching with its own wrapper table;
- * this port takes its new cases (`npx -c`/`env -S` payloads, `pnpm exec`, `timeout -k 5`, basename
- * lookup, `command -pv` as a lookup) and keeps its own parser until the two converge upstream.
- * The CLI block is dropped.
- * gate-d/run.sh feeds pi's NDJSON stream to it through scripts/pi-benchmark-telemetry.ts, so the
- * runner never executes code from an external task root. Re-port it when the corpus changes it, and
- * keep the schema string so rows say which classifier produced them.
- */
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+// Gate D's canonical transcript classifier. The runner and standalone CLI share this module.
+// Originally derived from Code Battle's verification telemetry (CBATTLE-14, INFER-521).
 /**
  * Content-blind verification-behaviour telemetry for one pi run (CBATTLE-14 §3).
  *
@@ -153,6 +134,12 @@ function splitShell(command: string): {
     const c = command[i]!;
     const next = command[i + 1];
     if (quote === "'") { current += c; if (c === "'") quote = null; continue; }
+    if (c === "\\" && next === "\n") {
+      // A shell backslash-newline is line continuation, not a literal token. Dropping it also
+      // leaves an empty conditional segment empty across following blank lines.
+      i++;
+      continue;
+    }
     if (c === "\\") { current += c + (next ?? ""); i++; continue; }
     if (quote === '"') {
       if (c === "`" || (c === "$" && next === "(")) parseable = false;
@@ -217,25 +204,112 @@ const INFO_ONLY = /(^|\s)(--version|-v|-V|--help|-h)(\s|$)/;
 // Checkers and runtimes whose own redirects (`npm test > out.log`) are not source edits.
 const CHECK_TOOL = /^(npm|npx|pnpm|yarn|tsc|node|tsx|vitest|jest)(\s|$)/;
 
-/** Strip env assignments, `env`/`time`/`timeout [opts] N`, `npx`/`pnpm exec` flags, quoted
- * `npx -c`/`env -S` payloads and a directory prefix. */
-function normalizeSegment(seg: string): string {
-  let s = seg.trim();
-  for (let previous = ""; previous !== s; ) {
-    previous = s;
-    s = s
-      .replace(/^[A-Za-z_][A-Za-z0-9_]*=\S*\s+/, "")
-      // `npx -c 'npm test'`, `env -S 'npm test'`: the payload is the command that runs (as upstream aae56ca)
-      // Only a simple payload is unwrapped: `npx -c 'npm test; true'` exits with the last command's
-      // status, so a compound payload is no attributable check (Codex review).
-      .replace(/^(npx\s+(-c|--call)|env\s+(-S|--split-string))(\s+|=)('([^';|&\n$`]*)'|"([^";|&\n$`]*)")\s*$/, "$6$7")
-      .replace(/^(pnpm|yarn)\s+exec\s+/, "")
-      .replace(/^(env|time|command\s+--)\s+/, "")
-      .replace(/^g?timeout\s+((-k|-s|--kill-after|--signal)\s+\S+\s+|-\S+\s+)*\S+\s+/, "")
-      .replace(/^npx\s+((--no-install|--yes|-y)\s+)*/, "")
-      .replace(/^\S*\/(?=[A-Za-z0-9_.-]+(\s|$))/, ""); // ./node_modules/.bin/tsc -> tsc
+/** Tokenize one already-segmented shell command without evaluating expansions. */
+function shellWords(input: string): string[] | null {
+  const words: string[] = [];
+  let word = "";
+  let started = false;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < input.length; i++) {
+    const c = input[i]!;
+    const next = input[i + 1];
+    if (c === "\\" && next === "\n") { i++; continue; }
+    if (quote === "'") { if (c === "'") quote = null; else word += c; started = true; continue; }
+    if (c === "\\" && quote !== '"') { word += next ?? ""; i++; started = true; continue; }
+    if (quote === '"') {
+      if (c === '"') quote = null;
+      else if (c === "`" || (c === "$" && next === "(")) return null;
+      else word += c;
+      started = true;
+      continue;
+    }
+    if (c === "'" || c === '"') { quote = c; started = true; continue; }
+    if (c === "`" || (c === "$" && next === "(")) return null;
+    if (/\s/.test(c)) {
+      if (started) { words.push(word); word = ""; started = false; }
+      continue;
+    }
+    word += c;
+    started = true;
   }
-  return s;
+  if (quote !== null) return null;
+  if (started) words.push(word);
+  return words;
+}
+
+interface Wrapper {
+  flags?: readonly string[];
+  values?: readonly string[];
+  payloads?: readonly string[];
+  duration?: boolean;
+}
+
+const TIMEOUT: Wrapper = {
+  flags: ["--preserve-status", "--foreground", "--verbose", "-v"],
+  values: ["-k", "--kill-after", "-s", "--signal"],
+  duration: true,
+};
+const WRAPPERS = new Map<string, Wrapper>([
+  ["command", { flags: ["-p"] }],
+  ["env", {
+    flags: ["-i", "--ignore-environment"],
+    values: ["-u", "--unset", "-C", "--chdir"],
+    payloads: ["-S", "--split-string"],
+  }],
+  ["nice", { values: ["-n", "--adjustment"] }],
+  ["time", { flags: ["-p", "--portability", "-v", "--verbose", "-a", "--append"],
+    values: ["-f", "--format", "-o", "--output"] }],
+  ["timeout", TIMEOUT],
+  ["gtimeout", TIMEOUT],
+  ["npx", {
+    flags: ["--no-install", "--yes", "-y", "--quiet", "-q"],
+    values: ["-p", "--package", "-w", "--workspace"],
+    payloads: ["-c", "--call"],
+  }],
+]);
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+/** Remove known wrappers and their operands without interpreting a shell. */
+function normalizeSegment(seg: string): string {
+  let words = shellWords(seg) ?? [];
+  while (words.length > 0) {
+    let i = 0;
+    while (i < words.length && ASSIGNMENT.test(words[i]!)) i++;
+    const program = words[i++] ?? "";
+    const name = program.slice(program.lastIndexOf("/") + 1);
+    if (!name || /\s/.test(name)) return "";
+    if ((name === "pnpm" || name === "yarn") && words[i] === "exec") {
+      words = words.slice(i + 1);
+      continue;
+    }
+
+    const wrapper = WRAPPERS.get(name);
+    if (!wrapper) return [name, ...words.slice(i)].join(" ");
+
+    let payload: string | undefined;
+    while (i < words.length && words[i]!.startsWith("-")) {
+      const token = words[i++]!;
+      if (token === "--") break;
+      if (wrapper.flags?.includes(token)) continue;
+      const match = (opt: string) => token === opt
+        || (opt.startsWith("--") ? token.startsWith(`${opt}=`) : token.startsWith(opt));
+      const payloadOption = wrapper.payloads?.find(match);
+      const option = payloadOption ?? wrapper.values?.find(match);
+      if (!option) return ""; // Includes command -v/-V and wrapper help/version queries.
+      const value = token === option ? words[i++] : token.slice(option.length + (option.startsWith("--") ? 1 : 0));
+      if (!value) return "";
+      if (payloadOption) { payload = value; break; }
+    }
+
+    if (payload !== undefined) {
+      if (/[;&|\n$`<>]/.test(payload) || i !== words.length) return "";
+      words = shellWords(payload) ?? [];
+    } else {
+      if (wrapper.duration && !/^\d+(?:\.\d+)?[smhd]?$/.test(words[i++] ?? "")) return "";
+      words = words.slice(i);
+    }
+  }
+  return "";
 }
 
 function object(v: unknown): JsonObject | null {
@@ -284,7 +358,7 @@ export function classifyCommand(command: string): {
     if (hit) {
       checkSegmentCount++;
       lastCheck = i;
-    } else if (!CHECK_TOOL.test(seg) && MUTATING_BASH.some((re) => re.test(unquoted(seg)))) {
+    } else if (!CHECK_TOOL.test(seg) && MUTATING_BASH.some((re) => re.test(unquoted(raw)))) {
       lastMutation = i; // `echo x > src/a.ts` mutates; `npm test > log` is a check, not an edit
       mutationSegments.push(i);
     }
@@ -472,4 +546,20 @@ export function summarizeNdjson(text: string): VerificationSummary {
     }
   }
   return t.summary();
+}
+
+// Standalone compatibility entry point: tsx verification-telemetry.ts <pi-events.ndjson>
+if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const args = process.argv.slice(2);
+  if (args.length !== 1) {
+    console.error("usage: pi-verification-telemetry.ts <pi-events.ndjson>");
+    process.exitCode = 2;
+  } else {
+    try {
+      console.log(JSON.stringify(summarizeNdjson(readFileSync(args[0]!, "utf8"))));
+    } catch (error) {
+      console.error(`could not read transcript: ${error instanceof Error ? error.message : String(error)}`);
+      process.exitCode = 1;
+    }
+  }
 }
