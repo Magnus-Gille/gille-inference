@@ -517,7 +517,8 @@ export function exchangeToken(form: URLSearchParams, cfg: OAuthConfig, now: Date
  */
 export function resolveAccessToken(
   token: string,
-  now: Date = new Date()
+  now: Date = new Date(),
+  opts: { touch?: boolean } = {}
 ): { grantId: string; key: ApiKeyRecord } | null {
   if (!isOAuthAccessToken(token)) return null;
   const db = oauthDb();
@@ -529,7 +530,10 @@ export function resolveAccessToken(
   if (!grant) return null;
   const key = lookupActiveKeyByAlias(grant.key_alias, now);
   if (!key || !OAUTH_BINDABLE_SCOPES.has(key.scope)) return null;
-  db.prepare(`UPDATE oauth_grants SET last_used_at = ? WHERE grant_id = ?`).run(now.toISOString(), grant.grant_id);
+  // `touch: false` is the read-only re-check ask_batch runs right before dispatch.
+  if (opts.touch !== false) {
+    db.prepare(`UPDATE oauth_grants SET last_used_at = ? WHERE grant_id = ?`).run(now.toISOString(), grant.grant_id);
+  }
   return { grantId: grant.grant_id, key };
 }
 

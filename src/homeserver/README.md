@@ -540,7 +540,9 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   up front when the gateway cannot honour it, and is echoed as `_meta.content_capture:
   "suppressed"`. Before each task the gateway re-checks that the key (and OAuth grant) is still
   active: the exact presented credential (minted key or OAuth access token, including expiry and
-  refresh) is re-resolved, and a scope change in place stops later tasks. It stops starting tasks
+  refresh) is re-resolved read-only, and a scope change in place stops later tasks. The same check
+  (plus the key's file grant) runs again after admission and the exposure write, immediately
+  before dispatch; a change rolls the task back unbilled. It stops starting tasks
   once the client has disconnected, and a task that waited in the admission queue is rolled back
   unbilled if the client left meanwhile (`client_closed`).
   `system` must be a string and `max_tokens` a positive number per task. Owner
@@ -652,12 +654,14 @@ resolved `HOMESERVER_BLIND_CONTEXT_ROOTS` entry — a grant can only narrow the 
 never widen it, and a granted root inside a denylisted subtree of any containing server root
 (for example `<mirror>/.git`) is ignored. **Stable-tree requirement:** an ask key reads only where
 every directory from `/` down to the file's directory is a real directory (no symlink) owned by
-root or the gateway's own account; the file's directory must not be group- or world-writable, and
-an ancestor may be only if it is sticky (like `/tmp`). No other local account can then rename,
-replace or recreate a directory on the path, which closes directory-swap and inode-recycling races
-without `openat2`. **Trust model:** root and the gateway account are trusted writers (both can
-already read everything the gateway reads); a mirror rebuilt by the gateway account at the same
-path may keep its grant. Group-writable shared trees fail closed by design. Keep mirrors owned
+root or the gateway's own account and not group- or world-writable — sticky shared directories
+such as `/tmp` are refused too. The chain is validated before the granted root's identity is
+compared. No other local account can then rename, replace or recreate a directory on the path,
+which closes directory-swap and inode-recycling races without `openat2`. **Trust model:** root
+and the gateway account are trusted writers (both can already read everything the gateway reads):
+swaps, inode reuse or mirror rebuilds by them, and mount changes (root only), are accepted, and a
+mirror rebuilt by the gateway account at the same path may keep its grant. Group-writable shared
+trees fail closed by design. A grant on a parent directory covers every repo below it. Keep mirrors owned
 by the gateway account (for example under `/var/lib/gille-inference/blind-context/`). An ask key
 also needs Linux descriptor attestation (`/proc/self/fd`); elsewhere discovery reports
 `no_resolved_roots` and reads fail closed. `keys files` prints whether the stored grant is
@@ -682,8 +686,9 @@ with more than one hard link is refused (the other name may be a denylisted one)
 PEM `PRIVATE KEY` block or a common bearer-token shape (`hs_owner_`/`hs_guest_`, GitHub, OpenAI,
 Anthropic, OpenRouter, Slack, AWS access key ids, Google API keys) is refused
 (`sensitive_content`). After the open, the descriptor's kernel path (`/proc/self/fd/N`) is
-re-checked against the roots and the denylist, which closes the intermediate-directory swap race;
-an ask key fails closed where the platform cannot attest that path. Reads are bounded to the
+re-checked against the roots and the denylist as defence in depth (the stable-tree requirement is
+what excludes directory swaps by other accounts); an ask key fails closed where the platform
+cannot attest that path. Reads are bounded to the
 remaining cap plus one byte. The
 denylist is a backstop: roots should still be clean repo mirrors, never the live gateway tree
 (which holds `.env`, `data/` and keystores).

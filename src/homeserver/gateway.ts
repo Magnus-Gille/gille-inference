@@ -299,7 +299,7 @@ function resolvePrincipal(
       creditsUsed: key.creditsUsed,
       oauthGrantId: resolved.grantId,
       revalidate: () => {
-        const again = cfg.oauth.enabled === "on" ? resolveAccessToken(token) : null;
+        const again = cfg.oauth.enabled === "on" ? resolveAccessToken(token, new Date(), { touch: false }) : null;
         return again === null || again.grantId !== resolved.grantId ? null : { scope: again.key.scope, keyHash: again.key.keyHash };
       },
     };

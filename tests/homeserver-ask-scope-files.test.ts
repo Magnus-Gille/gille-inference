@@ -1,7 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { linkSync, mkdirSync, mkdtempSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initDb } from "../src/db.js";
 
@@ -20,6 +19,11 @@ let keystore: typeof import("../src/homeserver/keystore.js");
 const keys: Record<string, string> = {};
 const DEFAULTS = { rpm: 1000, tpm: 1_000_000, dailyTokenBudget: 0, maxParallel: 2 };
 let globalRoot = "";
+// Key mode refuses any group/world-writable ancestor, sticky /tmp included, so these fixtures
+// live under the (non-shared) checkout instead of the OS temp directory.
+const SAFE_TMP = join(process.cwd(), ".test-tmp");
+mkdirSync(SAFE_TMP, { recursive: true, mode: 0o755 });
+const tmpdir = (): string => SAFE_TMP;
 let repoA = "";
 let repoB = "";
 let outside = "";
@@ -345,8 +349,8 @@ describe("INFER-524 review round 3", () => {
     expect(expandBlindContext([join(repo, "a.txt")], cfg()).ok).toBe(true);
     chmodSync(shared, 0o777); // two levels above the key root, above the global root
     expect(expandBlindContext([join(repo, "a.txt")], cfg()).ok).toBe(false);
-    chmodSync(shared, 0o1777); // sticky: others cannot rename trusted-owned children
-    expect(expandBlindContext([join(repo, "a.txt")], cfg()).ok).toBe(true);
+    chmodSync(shared, 0o1777); // sticky shared directories are refused too (Codex round 4)
+    expect(expandBlindContext([join(repo, "a.txt")], cfg()).ok).toBe(false);
     chmodSync(shared, 0o755);
   });
 });

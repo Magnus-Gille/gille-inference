@@ -24,3 +24,4 @@ deep-research.md
 # Enforced by tests/public-host-identifiers.test.ts.
 docs/m5-build-journal.md
 docs/holistic-infra-analysis-2026-06-16.md
+.test-tmp/

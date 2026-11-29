@@ -507,9 +507,10 @@ function inspectBlindContextAvailabilityWithRootStates(
 /**
  * INFER-524 stable-tree requirement (Codex rounds 2–3, H1/M1). Key mode reads only when EVERY
  * directory from `/` down to `dir` is a real directory (lstat, no symlink) owned by root or the
- * gateway's own account, and every directory above `dir` is either not group/world-writable or
- * sticky (a sticky parent cannot have a trusted-owned child renamed away by another account).
- * `dir` itself must not be group/world-writable. Then only root and the gateway account can swap,
+ * gateway's own account and not group/world-writable — sticky shared directories such as /tmp
+ * included (Codex round 4: an untrusted entry inside one can be renamed between checks). Nothing
+ * on the path can then be changed by another account at all, so the order of the identity and
+ * stability checks no longer matters (stability is still checked first). Then only root and the gateway account can swap,
  * replace or recreate any directory on the path — and both can already read everything the
  * gateway reads, so they are trusted writers by construction. This closes directory-swap and
  * inode-recycling races by other local accounts without a beneath-root open (Node has no openat2).
@@ -527,7 +528,7 @@ function stableTree(dir: string, _globalRoots: readonly string[]): boolean {
     chain.push(current);
     if (dirname(current) === current) break;
   }
-  for (const [i, path] of chain.entries()) {
+  for (const path of chain) {
     let st: ReturnType<typeof lstatSync>;
     try {
       st = lstatSync(path);
@@ -535,10 +536,7 @@ function stableTree(dir: string, _globalRoots: readonly string[]): boolean {
       return false;
     }
     if (!st.isDirectory() || !trustedOwner(st, uid)) return false;
-    const othersMayWrite = (st.mode & 0o022) !== 0;
-    if (!othersMayWrite) continue;
-    // Only an ANCESTOR may be shared-writable, and only when sticky (like /tmp).
-    if (i === 0 || (st.mode & 0o1000) === 0) return false;
+    if ((st.mode & 0o022) !== 0) return false;
   }
   return true;
 }
@@ -552,6 +550,8 @@ function narrowRoots(globalResolved: readonly string[], keyRoots: readonly KeyFi
   if (globalResolved.length === 0 || keyRoots.length === 0) return [];
   const effective = new Set<string>();
   for (const root of keyRoots) {
+    // Validate the whole chain BEFORE comparing identity (Codex round 4 H1 ordering).
+    if (!stableTree(root.path, globalResolved)) continue;
     const now = identifyKeyFileRoot(root.path);
     // Identity binding: the stored path must still be canonical and the same directory inode.
     if (now === null || now.path !== root.path || now.dev !== root.dev || now.ino !== root.ino) continue;
@@ -560,7 +560,6 @@ function narrowRoots(globalResolved: readonly string[], keyRoots: readonly KeyFi
     // A grant can never point INTO a denylisted subtree of ANY containing global root (e.g.
     // /mirror/.git), whatever order overlapping global roots were configured in.
     if (globals.some((global) => now.path !== global && sensitiveComponents(relative(global, now.path), false))) continue;
-    if (!stableTree(now.path, globalResolved)) continue;
     effective.add(now.path);
   }
   return [...effective];

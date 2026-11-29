@@ -1119,6 +1119,21 @@ export async function runChatCompletion(
   }
   const reservation: QuotaReservation = q.reservation;
 
+  // INFER-525: one rollback for an item that never ran. Attempts BOTH reconciliations even if
+  // the first throws (e.g. SQLITE_BUSY) and records a failed refund without content.
+  const rollbackUnrun = (): void => {
+    try {
+      releaseReserve();
+    } catch (error) {
+      console.warn("ask rollback: credit refund failed", { reason: error instanceof Error ? error.name : "unknown" });
+    }
+    try {
+      recordUsage(principal.alias, 0, Date.now(), reservation);
+    } catch (error) {
+      console.warn("ask rollback: quota reconciliation failed", { reason: error instanceof Error ? error.name : "unknown" });
+    }
+  };
+
   // (4) Admission (owner preempts guest on the serial GPU).
   let release: () => void;
   try {
@@ -1133,8 +1148,7 @@ export async function runChatCompletion(
     if (err instanceof AdmissionCancelled) {
       // INFER-525: the batch's client left while this item queued — drop the queue entry and
       // roll back every reservation, exactly like a busy refusal; nothing ran or is billed.
-      releaseReserve();
-      recordUsage(principal.alias, 0, Date.now(), reservation);
+      rollbackUnrun();
       logInferenceFailure(499, "client_closed", "client_closed", "n/a");
       return {
         ok: false,
@@ -1206,30 +1220,9 @@ export async function runChatCompletion(
 
   // INFER-525 review: a batch item that waited in the admission queue must not reach the backend
   // (or bill) once its client has disconnected. Roll back exactly like a busy refusal.
-  let authorizedNow = true;
-  try {
-    authorizedNow = args.stillAuthorized === undefined || args.stillAuthorized();
-  } catch {
-    authorizedNow = false;
-  }
-  if (!authorizedNow) {
-    release();
-    releaseReserve();
-    recordUsage(principal.alias, 0, Date.now(), reservation);
-    logInferenceFailure(401, "auth_failed", "invalid_api_key", "admitted");
-    return {
-      ok: false,
-      requestId: inferenceRequestId,
-      code: "invalid_api_key",
-      message: "Not run: this key, its scope or its file grant changed while this task waited for admission.",
-      traceOutcome: "auth_failed",
-      traceErrorClass: "invalid_api_key",
-    };
-  }
   if (args.abortSignal?.aborted === true) {
     release();
-    releaseReserve();
-    recordUsage(principal.alias, 0, Date.now(), reservation);
+    rollbackUnrun();
     logInferenceFailure(499, "client_closed", "client_closed", "admitted");
     return {
       ok: false,
@@ -1266,6 +1259,25 @@ export async function runChatCompletion(
     });
   }
 
+  let authorizedNow = true;
+  try {
+    authorizedNow = args.stillAuthorized === undefined || args.stillAuthorized();
+  } catch {
+    authorizedNow = false;
+  }
+  if (!authorizedNow) {
+    release();
+    rollbackUnrun();
+    logInferenceFailure(401, "auth_failed", "invalid_api_key", "admitted");
+    return {
+      ok: false,
+      requestId: inferenceRequestId,
+      code: "invalid_api_key",
+      message: "Not run: this key, its scope or its file grant changed while this task waited for admission.",
+      traceOutcome: "auth_failed",
+      traceErrorClass: "invalid_api_key",
+    };
+  }
   inflight.inc(principal.alias);
   // Content-blind concurrency gauge: increment on admission acquire, decrement on release (finally).
   inflightInc(principal.tier);
