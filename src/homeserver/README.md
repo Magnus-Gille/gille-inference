@@ -235,8 +235,10 @@ explicit `null` values and `gttAccounting:"unknown"`. A separate `gpuAttribution
 brackets GTT memory not attributable to settled resident models between declared peak budgets
 (`unattributedGpuBytesMin`) and declared GTT lower bounds (`unattributedGpuBytes`), with `inUseWhileNothingResident`,
 `exceedsBaseline` (certain) and `mayExceedBaseline` (possible) flags, or `status:"unknown"` with a fixed
-reason when GTT, residency, or a peak budget is missing or a model is in transition; see `docs/observability.md`. If the memory snapshot itself cannot be read,
-the object reports `status:"unknown"` and null values. If the model snapshot is unavailable, the
+reason when GTT, residency, or a peak budget is missing or a model is in transition. Attribution
+reads GTT only from the GPU at `HOMESERVER_GPU_SERVING_PCI_ADDRESS`, never from the `hostMemory`
+pair; see `docs/observability.md`. If `/proc/meminfo` cannot be read, `hostMemory` reports
+`status:"unknown"` and null values; `gpuAttribution` is independent of it. If the model snapshot is unavailable, the
 safe response remains `503 {status:"unavailable",resourceEvidence:{...}}` with no `models` array. This endpoint is
 read-only and content-blind: it does not expose prompts, responses, token counts, keys, key hashes,
 raw backend commands, backend addresses/IPs, or other unsafe fields. `resourceEvidence` reports the
@@ -1247,7 +1249,7 @@ HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB=     # comma-separated modelId=peakGiB[
 HOMESERVER_HOST_MEMORY_RESERVE_GIB=12         # host memory that must remain free after a start
 HOMESERVER_GPU_UNATTRIBUTED_BASELINE_GIB=4    # INFER-355: GTT not attributed to resident models before /models/residency flags gpuAttribution.exceedsBaseline (diagnostic only; never affects admission)
 HOMESERVER_GPU_MODEL_GTT_MIN_GIB=             # INFER-355: optional modelId=gttMinGiB lower bounds on GTT a settled resident model holds; tighten the gpuAttribution upper bound (diagnostic only; undeclared = 0 credit)
-HOMESERVER_GPU_SERVING_DRM_CARD=              # INFER-355: DRM card that serves the models (e.g. card1). GPU attribution reads GTT only from this card; unset = gpuAttribution stays unknown (gtt_device_unbound). Find it with ls /sys/class/drm/*/device/mem_info_gtt_used on the box.
+HOMESERVER_GPU_SERVING_PCI_ADDRESS=           # INFER-355: PCI address of the GPU that serves the models (e.g. 0000:c1:00.0; stable across reboots, unlike cardN). GPU attribution reads GTT only from /sys/bus/pci/devices/<address>/mem_info_gtt_used; unset = gpuAttribution stays unknown (gtt_device_unbound). Find it with readlink -f /sys/class/drm/card0/device on the box.
 HOMESERVER_HOST_MEMORY_RETRY_AFTER_SECONDS=30 # Retry-After on 503 insufficient_memory
 HOMESERVER_MAINTENANCE_MODE=off               # boot in bench/maintenance mode (guests refused) — #108
 # HOMESERVER_STARTUP_EXCLUSIVE_UNTIL=<canonical UTC ISO timestamp, at most 30 minutes ahead>

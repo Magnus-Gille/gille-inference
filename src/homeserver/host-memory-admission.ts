@@ -40,10 +40,10 @@ export interface HostMemoryAdmissionConfig {
   /** Declared GTT lower bound per settled resident model, diagnostics only (INFER-355). */
   gpuModelGttMinBytes?: ReadonlyMap<string, number>;
   /**
-   * DRM card that serves the models (`HOMESERVER_GPU_SERVING_DRM_CARD`, e.g. `card1`). GPU
-   * attribution reads only this card; without it attribution stays `gtt_device_unbound`.
+   * PCI address of the GPU that serves the models (`HOMESERVER_GPU_SERVING_PCI_ADDRESS`). GPU
+   * attribution reads only this device; without it attribution stays `gtt_device_unbound`.
    */
-  gpuServingDrmCard?: string;
+  gpuServingPciAddress?: string;
 }
 
 export type HostMemoryOutcome = "not_needed" | "allow" | "refuse";
@@ -312,20 +312,23 @@ export async function readHostMemory(
   return { ok: true, memory: { memTotalBytes, memAvailableBytes, cmaFreeBytes, gttUsedBytes, gttTotalBytes } };
 }
 
-/** DRM card names accepted for the serving-GPU binding (INFER-355), e.g. `card1`. */
-export const DRM_CARD_NAME = /^card[0-9]{1,2}$/;
+/**
+ * PCI address of the serving GPU (INFER-355), e.g. `0000:c1:00.0`. DRM `cardN` names are assigned
+ * at registration and can change across reboots or driver rebinds; the PCI address is stable.
+ */
+export const PCI_ADDRESS = /^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/;
 
 /**
- * GTT bytes in use on one named DRM card, for GPU attribution only (never the admission path).
- * Returns null when the name is invalid or the counter is unreadable.
+ * GTT bytes in use on the GPU at one PCI address, for GPU attribution only (never the admission
+ * path). Returns null when the address is invalid or the counter is unreadable.
  */
-export async function readDrmCardGttUsed(
-  card: string,
+export async function readPciDeviceGttUsed(
+  address: string,
   readFile: ReadTextFile = (p) => fsReadFile(p, "utf8"),
 ): Promise<number | null> {
-  if (!DRM_CARD_NAME.test(card)) return null;
+  if (!PCI_ADDRESS.test(address)) return null;
   try {
-    return parseByteInteger(await readFile(`/sys/class/drm/${card}/device/mem_info_gtt_used`));
+    return parseByteInteger(await readFile(`/sys/bus/pci/devices/${address}/mem_info_gtt_used`));
   } catch {
     return null;
   }
@@ -341,8 +344,8 @@ export interface HostMemoryAdmissionDeps {
   getRunning: (signal: AbortSignal) => Promise<RunningSnapshotEntry[]>;
   /** Defaults to readHostMemory() against the real host files. */
   readMemory?: () => Promise<HostMemoryReadResult>;
-  /** GTT used on the named serving card, for GPU attribution only. Defaults to readDrmCardGttUsed. */
-  readServingGttUsed?: (card: string) => Promise<number | null>;
+  /** GTT used on the serving GPU, for GPU attribution only. Defaults to readPciDeviceGttUsed. */
+  readServingGttUsed?: (pciAddress: string) => Promise<number | null>;
   /** Defaults to the cumulative host-wide oom_kill counter in /proc/vmstat. */
   readOomKillCount?: () => Promise<number | null>;
   /** Structured-log sink. Defaults to one JSON line on stdout. */

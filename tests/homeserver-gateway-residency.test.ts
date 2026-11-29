@@ -16,6 +16,9 @@ let upstreamRequests: string[] = [];
 let stallRunningCall: number | null = null;
 let runningCalls = 0;
 const servingCardsRead: string[] = [];
+let servingGttOverride: number | null | undefined;
+/** When set, the serving-GPU read never settles until released (a stalled sysfs read). */
+let servingGttHang: Promise<null> | null = null;
 /** Delay before the first /running answer, to exhaust the attribution budget. */
 let slowFirstRunningMs = 0;
 /** Status for the stalled call; a non-2xx status returns to the caller before its body is read. */
@@ -96,7 +99,7 @@ beforeAll(async () => {
   process.env["HOMESERVER_ADMIN_API_KEYS"] = "residency-admin-static";
   process.env["HOMESERVER_MONITOR_API_KEYS"] = monitorKey;
   process.env["HOMESERVER_API_KEYS"] = "residency-user-static";
-  process.env["HOMESERVER_GPU_SERVING_DRM_CARD"] = "card1";
+  process.env["HOMESERVER_GPU_SERVING_PCI_ADDRESS"] = "0000:C1:00.0";
 
   const keystore = await import("../src/homeserver/keystore.js");
   const requestLog = await import("../src/homeserver/request-log.js");
@@ -115,9 +118,11 @@ beforeAll(async () => {
       if (oomKillCount instanceof Error) throw oomKillCount;
       return oomKillCount;
     },
-    // The serving card's counter mirrors the mocked host pair; only the bound card is read.
-    readServingGttUsed: async (card: string) => {
-      servingCardsRead.push(card);
+    // The serving GPU's counter defaults to the mocked host pair; tests can give it its own value.
+    readServingGttUsed: async (address: string) => {
+      servingCardsRead.push(address);
+      if (servingGttHang !== null) return servingGttHang;
+      if (servingGttOverride !== undefined) return servingGttOverride;
       return hostMemory instanceof Error || !hostMemory.ok ? null : hostMemory.memory.gttUsedBytes;
     },
   } });
@@ -134,6 +139,8 @@ beforeEach(() => {
   stallRunningCall = null;
   runningCalls = 0;
   slowFirstRunningMs = 0;
+  servingGttOverride = undefined;
+  servingCardsRead.length = 0;
   stallRunningStatus = 200;
   stalledConnectionClosed = false;
   runningStatus = 200;
@@ -260,7 +267,7 @@ describe("GET /models/residency", () => {
     expect(stalledConnectionClosed).toBe(true);
   }, 10_000);
 
-  it("skips the second snapshot when a slow first one used the attribution budget", async () => {
+  it("skips the optional GTT and second-snapshot reads when a slow first snapshot used the budget", async () => {
     runningModels = [];
     slowFirstRunningMs = 2_600;
     stallRunningCall = 2; // would hang for the full probe timeout if it were attempted
@@ -270,8 +277,11 @@ describe("GET /models/residency", () => {
     expect(response.status).toBe(200);
     const body = await response.json() as { models: unknown[]; gpuAttribution: Record<string, unknown> };
     expect(body.models).toEqual([]);
-    expect(body.gpuAttribution).toMatchObject({ status: "unknown", reason: "residency_unknown" });
+    // Neither optional read was attempted, so there is no counter to attribute.
+    expect(body.gpuAttribution).toMatchObject({ status: "unknown", reason: "gtt_unavailable" });
     expect(runningCalls).toBe(1);
+    // The budget was spent before the GTT read could start, so it was not attempted either.
+    expect(servingCardsRead).toEqual([]);
     expect(elapsed).toBeLessThan(3_500);
   }, 10_000);
 
@@ -288,10 +298,33 @@ describe("GET /models/residency", () => {
     expect(body.gpuAttribution).toMatchObject({ status: "unknown", reason: "gtt_unavailable", unattributedGpuBytes: null });
   });
 
-  it("reads GTT for attribution only from the configured serving card", async () => {
-    servingCardsRead.length = 0;
+  it("keeps at most one serving-GPU read outstanding while sysfs stalls", async () => {
+    runningModels = [];
+    let release!: () => void;
+    servingGttHang = new Promise<null>((resolve) => { release = () => resolve(null); });
+    try {
+      for (let i = 0; i < 3; i++) {
+        const body = await (await getResidency(monitorKey)).json() as { gpuAttribution: Record<string, unknown> };
+        expect(body.gpuAttribution).toMatchObject({ status: "unknown", reason: "gtt_unavailable" });
+      }
+      expect(servingCardsRead).toHaveLength(1);
+    } finally {
+      release();
+      servingGttHang = null;
+      await new Promise((resolve) => setImmediate(resolve));
+    }
     await getResidency(monitorKey);
-    expect(servingCardsRead).toEqual(["card1"]);
+    expect(servingCardsRead).toHaveLength(2); // a settled read frees the slot
+  });
+
+  it("attributes the serving GPU's counter, not the first readable card's", async () => {
+    runningModels = [];
+    servingGttOverride = 6 * 1024 ** 3; // the host pair (first card) reports 18 GiB
+    const response = await getResidency(monitorKey);
+    const body = await response.json() as { hostMemory: Record<string, unknown>; gpuAttribution: Record<string, unknown> };
+    expect(servingCardsRead).toEqual(["0000:c1:00.0"]);
+    expect(body.hostMemory.gttUsedBytes).toBe(18 * 1024 ** 3);
+    expect(body.gpuAttribution).toMatchObject({ status: "nothing_resident", unattributedGpuBytes: 6 * 1024 ** 3 });
   });
 
   it("returns the safe diagnostic and narrow last-use shape to an admin", async () => {

@@ -6,7 +6,7 @@ import {
   parseHostMemoryMode,
   parseOomKillCount,
   readOomKillCount,
-  readDrmCardGttUsed,
+  readPciDeviceGttUsed,
   readHostMemory,
   type HostMemoryAdmissionConfig,
   type HostMemorySnapshot,
@@ -353,14 +353,15 @@ describe("readHostMemory", () => {
     expect(reads.some((path) => path.includes("card1"))).toBe(false);
   });
 
-  it("reads one named card's GTT for attribution and rejects other names", async () => {
+  it("reads the serving GPU's GTT by PCI address and rejects anything else", async () => {
     const read = async (path: string) => {
-      if (path === "/sys/class/drm/card1/device/mem_info_gtt_used") return "4096\n";
+      if (path === "/sys/bus/pci/devices/0000:c1:00.0/mem_info_gtt_used") return "4096\n";
       throw new Error("absent");
     };
-    expect(await readDrmCardGttUsed("card1", read)).toBe(4096);
-    expect(await readDrmCardGttUsed("card0", read)).toBeNull();
-    expect(await readDrmCardGttUsed("../card1", read)).toBeNull();
+    expect(await readPciDeviceGttUsed("0000:c1:00.0", read)).toBe(4096);
+    expect(await readPciDeviceGttUsed("0000:c2:00.0", read)).toBeNull();
+    expect(await readPciDeviceGttUsed("card0", read)).toBeNull();
+    expect(await readPciDeviceGttUsed("../0000:c1:00.0", read)).toBeNull();
   });
 
   it("absent CmaFree line gives null", async () => {

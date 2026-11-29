@@ -292,8 +292,10 @@ brackets the device-wide GTT counter against what the resident models can hold:
   that starts and exits between the two snapshots, is not detected
   (`residencyCheck: "model_ids_only"`): the bounds are estimates conditional on stable residency
   between the snapshots, and a single flag is a reason to look, not proof. Attribution reads GTT
-  only from the card named in `HOMESERVER_GPU_SERVING_DRM_CARD`; unset, the result is
-  `gtt_device_unbound`, because the first readable card need not be the one serving the models.
+  only from the GPU at `HOMESERVER_GPU_SERVING_PCI_ADDRESS` (a PCI address, because DRM `cardN`
+  names can change across reboots); unset, the result is `gtt_device_unbound`, because the first
+  readable card need not be the one serving the models. That read is capped by the remaining
+  attribution budget and at most one is outstanding at a time.
   Raw `hostMemory` still reports the first readable pair, and the admission path never reads more
   cards than it did before. Until the INFER-352
   budgets are declared, any resident model makes attribution unknown.

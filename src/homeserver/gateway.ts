@@ -74,7 +74,7 @@ import {
 } from "./maintenance-window.js";
 import { makeError, sendError, classifyUpstreamError, projectUpstreamError } from "./errors.js";
 import { createAccessLogger, setDefaultLogger, defaultLogger } from "./access-log.js";
-import { admitHostMemory, createModelStartAdmission, HostMemoryAdmissionError, readDrmCardGttUsed, readHostMemory, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission } from "./host-memory-admission.js";
+import { admitHostMemory, createModelStartAdmission, HostMemoryAdmissionError, readHostMemory, readPciDeviceGttUsed, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission } from "./host-memory-admission.js";
 import { handleMcpPost, isAdoptionEvidenceToolCall, isCodeLoopOwner } from "./mcp.js";
 import { sweepCodeLoopSandboxes } from "./code-loop.js";
 import { gatewayRelease } from "./gateway-release.js";
@@ -750,8 +750,10 @@ async function readResourceEvidence(
   return { admissionMode, oom: { status: "unknown", oomKillCount: null, observedAt: null } };
 }
 
-/** Bound on the serving-card GTT read for attribution (INFER-355); a sysfs read is normally µs. */
+/** Bound on the serving-GPU GTT read for attribution (INFER-355); a sysfs read is normally µs. */
 const SERVING_GTT_READ_TIMEOUT_MS = 250;
+/** The one outstanding serving-GPU GTT read, if any (it may outlive the request that started it). */
+let servingGttReadInFlight: Promise<number | null> | null = null;
 
 /** Bound on the second residency snapshot around the GTT read (INFER-355), body parsing included. */
 const RESIDENCY_REOBSERVATION_TIMEOUT_MS = 2_000;
@@ -774,8 +776,8 @@ async function readModelResidency(
     peakBytesByModel: ReadonlyMap<string, number>;
     gttMinBytesByModel: ReadonlyMap<string, number>;
     baselineBytes?: number;
-    servingCard?: string;
-    readServingGttUsed: (card: string) => Promise<number | null>;
+    servingPciAddress?: string;
+    readServingGttUsed: (pciAddress: string) => Promise<number | null>;
   },
 ): Promise<ModelResidencyResponse> {
   const handlerStartedAtMs = performance.now(); // monotonic: a clock rewind must not extend the budget
@@ -824,21 +826,33 @@ async function readModelResidency(
     };
   });
   const hostMemory = await readHostMemoryForResidency(readMemory);
-  // GPU attribution reads only the configured serving card: the host-memory pair is the first
-  // readable card, which on a multi-GPU host need not be the one serving the models.
+  // GPU attribution reads only the configured serving GPU: the host-memory pair is the first
+  // readable card, which on a multi-GPU host need not be the one serving the models. The read is
+  // capped by what is left of the attribution budget, and at most one is outstanding: a stalled
+  // sysfs read keeps its filesystem worker until it settles, so overlapping callers get unknown
+  // instead of starting another blocked read.
   let servingGttUsed: number | null = null;
-  if (attribution.servingCard !== undefined) {
+  const gttBudgetMs = Math.min(
+    SERVING_GTT_READ_TIMEOUT_MS,
+    RESIDENCY_ATTRIBUTION_BUDGET_MS - (performance.now() - handlerStartedAtMs),
+  );
+  if (attribution.servingPciAddress !== undefined && gttBudgetMs > 0 && servingGttReadInFlight === null) {
+    const read = Promise.resolve()
+      .then(() => attribution.readServingGttUsed(attribution.servingPciAddress!))
+      .catch(() => null);
+    servingGttReadInFlight = read;
+    void read.finally(() => {
+      if (servingGttReadInFlight === read) servingGttReadInFlight = null;
+    });
     let gttTimer: NodeJS.Timeout | undefined;
     try {
       servingGttUsed = await Promise.race([
-        attribution.readServingGttUsed(attribution.servingCard),
+        read,
         new Promise<null>((resolve) => {
-          gttTimer = setTimeout(() => resolve(null), SERVING_GTT_READ_TIMEOUT_MS);
+          gttTimer = setTimeout(() => resolve(null), gttBudgetMs);
           gttTimer.unref?.();
         }),
       ]);
-    } catch {
-      servingGttUsed = null;
     } finally {
       if (gttTimer !== undefined) clearTimeout(gttTimer);
     }
@@ -874,7 +888,7 @@ async function readModelResidency(
     }
   }
   const gpuAttribution = attributeGpuMemory({
-    servingDeviceBound: attribution.servingCard !== undefined,
+    servingDeviceBound: attribution.servingPciAddress !== undefined,
     gttUsedBytes: servingGttUsed,
     residentBefore: running,
     residentAfter: runningAfter,
@@ -6046,10 +6060,10 @@ export async function handleRequest(
           peakBytesByModel: cfg.hostMemoryAdmission.modelBudgetBytes,
           gttMinBytesByModel: cfg.hostMemoryAdmission.gpuModelGttMinBytes ?? new Map(),
           baselineBytes: cfg.hostMemoryAdmission.gpuUnattributedBaselineBytes,
-          ...(cfg.hostMemoryAdmission.gpuServingDrmCard === undefined
+          ...(cfg.hostMemoryAdmission.gpuServingPciAddress === undefined
             ? {}
-            : { servingCard: cfg.hostMemoryAdmission.gpuServingDrmCard }),
-          readServingGttUsed: hostMemoryDeps.readServingGttUsed ?? ((card) => readDrmCardGttUsed(card)),
+            : { servingPciAddress: cfg.hostMemoryAdmission.gpuServingPciAddress }),
+          readServingGttUsed: hostMemoryDeps.readServingGttUsed ?? ((address) => readPciDeviceGttUsed(address)),
         },
       );
       const status = residency.status === "unavailable" ? 503 : 200;
