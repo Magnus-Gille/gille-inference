@@ -892,6 +892,27 @@ describe("scripts/gate-d-code-loop.py external task root (INFER-521)", { timeout
     expect(r.stdout).toContain('"verdict": "REPORT"');
   });
 
+  it.each([125, 126, 127])("excludes legacy external grader exit %i from completed results (INFER-529)", (checkExit) => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const results = join(tmp("gd-ext-cl-"), "cl.jsonl");
+    const rows = [TASK_A, TASK_B].map((id, index) => JSON.stringify({
+      id,
+      corpusRevision: "gate-d-r3",
+      taskRevision: treeDigest(join(root, id)),
+      holdout: false,
+      passed: false,
+      check_exit: index === 0 ? checkExit : 1,
+    }));
+    writeFileSync(results, rows.join("\n") + "\n");
+
+    const r = codeLoop(repo, ["--tasks-root", root, "--scoreboard-only"], { GATE_D_CL_RESULTS: results });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain(`${TASK_A}: MISSING`);
+    expect(r.stdout).toContain('"completed": 1');
+    expect(r.stdout).toContain('"passed": 0');
+  });
+
   it("defaults to the checkout that holds the script", () => {
     const repo = fixtureRepo();
     const root = corpus();

@@ -30,6 +30,7 @@ CHECK = os.path.join(REPO, "gate-d", "check.sh")
 WORKROOT = os.path.join(REPO, "gate-d", ".work-cl")  # INSIDE the repo: check.sh npx --no-install walks up to node_modules (run.sh lesson)
 RESULTS = os.environ.get("GATE_D_CL_RESULTS", os.path.join(REPO, "data", "gate-d-cl-results.jsonl"))
 POLL_S, DEADLINE_S, WALL_S = 10, 720, 600
+GRADER_START_FAILURES = (125, 126, 127)
 
 sys.path.insert(0, os.path.join(REPO, "gate-d"))
 from gate_d_corpus import (  # noqa: E402
@@ -108,6 +109,9 @@ def current_row(row):
     # A gate that could not run is a runner failure: keep the row as a diagnostic, but it neither
     # completes the task for resume nor enters the score (as gate-d/sweep.sh does for R3-io-error).
     if row.get("io_gate") == "R3-io-error" or row.get("scope") == "grade-error":
+        return False
+    # External rows written before #537 carry the exit code without a grade-error marker.
+    if external and row.get("check_exit") in GRADER_START_FAILURES:
         return False
     return not external or (row.get("taskRevision") == task_revisions.get(row.get("id"))
                             and row.get("holdout") == task_holdout.get(row.get("id")))
@@ -475,7 +479,7 @@ for tid in task_ids:
         row["check_exit"] = rc
         if rc is None:
             row["check_timeout"] = True
-        elif external and 125 <= rc <= 127:
+        elif external and rc in GRADER_START_FAILURES:
             # timeout or bash could not start the grader: a runner failure, not a completed task.
             row["scope"] = "grade-error"
         if external:
