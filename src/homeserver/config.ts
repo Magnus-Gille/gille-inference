@@ -1,3 +1,4 @@
+import { parseGpuModelGttMinBytes, parseGpuUnattributedBaselineBytes } from "./gpu-attribution.js";
 import { loadEnv } from "../env.js";
 import { loadOAuthConfig, type OAuthConfig } from "./oauth-config.js";
 import { parseStaticKeyKillSwitch, type StaticKeyKillSwitch } from "./static-keys.js";
@@ -18,6 +19,7 @@ import {
   type ServedModelIdentityMode,
 } from "./served-model-identity.js";
 import {
+  PCI_ADDRESS,
   parseHostMemoryBudgets,
   parseHostMemoryMode,
   type HostMemoryAdmissionConfig,
@@ -621,14 +623,28 @@ function envNum(name: string, fallback: number): number {
 }
 
 let hostMemoryBudgetsWarned = false;
+let gpuGttMinWarned = false;
+let gpuServingCardWarned = false;
 
 function loadHostMemoryAdmissionConfig(): HostMemoryAdmissionConfig {
   const { budgets, reclaim, invalid } = parseHostMemoryBudgets(process.env["HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB"]);
   if (invalid.length > 0 && !hostMemoryBudgetsWarned) {
     hostMemoryBudgetsWarned = true;
     console.warn(
-      `[host-memory-admission] ignoring invalid HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB entries: ${invalid.join(", ")}`,
+      // Count only: a malformed entry may contain pasted secret text, which must not reach shared logs.
+      `[host-memory-admission] ignoring ${invalid.length} invalid HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB entries`,
     );
+  }
+  const { gttMin, invalid: invalidGttMin } = parseGpuModelGttMinBytes(process.env["HOMESERVER_GPU_MODEL_GTT_MIN_GIB"]);
+  if (invalidGttMin.length > 0 && !gpuGttMinWarned) {
+    gpuGttMinWarned = true;
+    console.warn(`[gpu-attribution] ignoring ${invalidGttMin.length} invalid HOMESERVER_GPU_MODEL_GTT_MIN_GIB entries`);
+  }
+  const servingPciRaw = process.env["HOMESERVER_GPU_SERVING_PCI_ADDRESS"]?.trim().toLowerCase();
+  const servingPci = servingPciRaw !== undefined && PCI_ADDRESS.test(servingPciRaw) ? servingPciRaw : undefined;
+  if (servingPciRaw !== undefined && servingPciRaw !== "" && servingPci === undefined && !gpuServingCardWarned) {
+    gpuServingCardWarned = true;
+    console.warn("[gpu-attribution] ignoring HOMESERVER_GPU_SERVING_PCI_ADDRESS: expected a PCI address like 0000:c1:00.0");
   }
   const reserveGib = envNum("HOMESERVER_HOST_MEMORY_RESERVE_GIB", 12);
   const retryAfter = envNum("HOMESERVER_HOST_MEMORY_RETRY_AFTER_SECONDS", 30);
@@ -638,6 +654,9 @@ function loadHostMemoryAdmissionConfig(): HostMemoryAdmissionConfig {
     modelReclaimBytes: reclaim,
     reserveBytes: Math.round(Math.max(0, reserveGib) * 1024 ** 3),
     retryAfterSeconds: Math.max(1, Math.round(retryAfter)),
+    gpuUnattributedBaselineBytes: parseGpuUnattributedBaselineBytes(process.env["HOMESERVER_GPU_UNATTRIBUTED_BASELINE_GIB"]),
+    gpuModelGttMinBytes: gttMin,
+    ...(servingPci === undefined ? {} : { gpuServingPciAddress: servingPci }),
   };
 }
 

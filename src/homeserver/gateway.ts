@@ -1,4 +1,5 @@
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
+import { attributeGpuMemory, type GpuAttribution } from "./gpu-attribution.js";
 import { timingSafeEqual, createHash, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import {
@@ -73,7 +74,7 @@ import {
 } from "./maintenance-window.js";
 import { makeError, sendError, classifyUpstreamError, projectUpstreamError } from "./errors.js";
 import { createAccessLogger, setDefaultLogger, defaultLogger } from "./access-log.js";
-import { admitHostMemory, createModelStartAdmission, HostMemoryAdmissionError, readHostMemory, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission } from "./host-memory-admission.js";
+import { admitHostMemory, createModelStartAdmission, HostMemoryAdmissionError, readHostMemory, readPciDeviceGttUsed, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission } from "./host-memory-admission.js";
 import { handleMcpPost, isAdoptionEvidenceToolCall, isCodeLoopOwner } from "./mcp.js";
 import { sweepCodeLoopSandboxes } from "./code-loop.js";
 import { gatewayRelease } from "./gateway-release.js";
@@ -664,7 +665,7 @@ interface ModelResidencyResponseRow {
 }
 
 type ModelResidencyResponse =
-  | { models: ModelResidencyResponseRow[]; hostMemory: HostMemoryResponse; resourceEvidence: ResourceEvidence; activityEvidence: ActivityEvidence; status?: never }
+  | { models: ModelResidencyResponseRow[]; hostMemory: HostMemoryResponse; gpuAttribution: GpuAttribution; resourceEvidence: ResourceEvidence; activityEvidence: ActivityEvidence; status?: never }
   | { status: "unavailable"; resourceEvidence: ResourceEvidence; models?: never };
 
 /**
@@ -759,14 +760,37 @@ async function readResourceEvidence(
   return { admissionMode, oom: { status: "unknown", oomKillCount: null, observedAt: null } };
 }
 
+/** Bound on the serving-GPU GTT read for attribution (INFER-355); a sysfs read is normally µs. */
+const SERVING_GTT_READ_TIMEOUT_MS = 250;
+/** The one outstanding serving-GPU GTT read, if any (it may outlive the request that started it). */
+let servingGttReadInFlight: Promise<number | null> | null = null;
+
+/** Bound on the second residency snapshot around the GTT read (INFER-355), body parsing included. */
+const RESIDENCY_REOBSERVATION_TIMEOUT_MS = 2_000;
+
 /** Read and narrow the content-blind model-residency diagnostic for the HTTP surface. */
+/**
+ * The optional attribution probe must not push a successful residency read past a caller's
+ * deadline (the readiness journey allows 5 s for the whole request). It runs only while the
+ * handler is inside this budget, and never longer than RESIDENCY_REOBSERVATION_TIMEOUT_MS.
+ */
+const RESIDENCY_ATTRIBUTION_BUDGET_MS = 2_500;
+
 async function readModelResidency(
   includeAlias: boolean,
   readMemory: () => Promise<HostMemoryReadResult>,
   admissionMode: HostMemoryAdmissionMode,
   readOom: () => Promise<number | null>,
   readAdmission: () => AdmissionState,
+  attribution: {
+    peakBytesByModel: ReadonlyMap<string, number>;
+    gttMinBytesByModel: ReadonlyMap<string, number>;
+    baselineBytes?: number;
+    servingPciAddress?: string;
+    readServingGttUsed: (pciAddress: string) => Promise<number | null>;
+  },
 ): Promise<ModelResidencyResponse> {
+  const handlerStartedAtMs = performance.now(); // monotonic: a clock rewind must not extend the budget
   const resourceEvidence = await readResourceEvidence(admissionMode, readOom);
   let running: Awaited<ReturnType<typeof getRunningSnapshot>>;
   try {
@@ -812,6 +836,76 @@ async function readModelResidency(
     };
   });
   const hostMemory = await readHostMemoryForResidency(readMemory);
+  // GPU attribution reads only the configured serving GPU: the host-memory pair is the first
+  // readable card, which on a multi-GPU host need not be the one serving the models. The read is
+  // capped by what is left of the attribution budget, and at most one is outstanding: a stalled
+  // sysfs read keeps its filesystem worker until it settles, so overlapping callers get unknown
+  // instead of starting another blocked read.
+  let servingGttUsed: number | null = null;
+  const gttBudgetMs = Math.min(
+    SERVING_GTT_READ_TIMEOUT_MS,
+    RESIDENCY_ATTRIBUTION_BUDGET_MS - (performance.now() - handlerStartedAtMs),
+  );
+  if (attribution.servingPciAddress !== undefined && gttBudgetMs > 0 && servingGttReadInFlight === null) {
+    const read = Promise.resolve()
+      .then(() => attribution.readServingGttUsed(attribution.servingPciAddress!))
+      .catch(() => null);
+    servingGttReadInFlight = read;
+    void read.finally(() => {
+      if (servingGttReadInFlight === read) servingGttReadInFlight = null;
+    });
+    let gttTimer: NodeJS.Timeout | undefined;
+    try {
+      servingGttUsed = await Promise.race([
+        read,
+        new Promise<null>((resolve) => {
+          gttTimer = setTimeout(() => resolve(null), gttBudgetMs);
+          gttTimer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (gttTimer !== undefined) clearTimeout(gttTimer);
+    }
+  }
+  // Re-observe residency after the counter read so a swap during the read is not attributed.
+  let runningAfter: Awaited<ReturnType<typeof getRunningSnapshot>> | null = null;
+  const probeBudgetMs = Math.min(
+    RESIDENCY_REOBSERVATION_TIMEOUT_MS,
+    RESIDENCY_ATTRIBUTION_BUDGET_MS - (performance.now() - handlerStartedAtMs),
+  );
+  if (servingGttUsed !== null && probeBudgetMs > 0) {
+    // The deadline covers the whole call including body parsing: fetchWithTimeout stops timing
+    // once headers arrive, and a stalled body must not withhold the diagnostic already gathered.
+    const probe = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      runningAfter = await Promise.race([
+        getRunningSnapshot(probe.signal),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            probe.abort();
+            reject(new Error("residency re-observation timed out"));
+          }, probeBudgetMs);
+          timer.unref?.();
+        }),
+      ]);
+    } catch {
+      runningAfter = null;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      // A non-2xx answer returns before its body is read; abort so no connection is left open.
+      probe.abort();
+    }
+  }
+  const gpuAttribution = attributeGpuMemory({
+    servingDeviceBound: attribution.servingPciAddress !== undefined,
+    gttUsedBytes: servingGttUsed,
+    residentBefore: running,
+    residentAfter: runningAfter,
+    peakBytesByModel: attribution.peakBytesByModel,
+    gttMinBytesByModel: attribution.gttMinBytesByModel,
+    ...(attribution.baselineBytes === undefined ? {} : { baselineBytes: attribution.baselineBytes }),
+  });
   const admission = readAdmission();
   const activityEvidence: ActivityEvidence = {
     gateway: {
@@ -824,7 +918,7 @@ async function readModelResidency(
     },
     backend: { status: "not_probed" },
   };
-  return { models: modelsOutput, hostMemory, resourceEvidence, activityEvidence };
+  return { models: modelsOutput, hostMemory, gpuAttribution, resourceEvidence, activityEvidence };
 }
 
 // ─── Portal HTML (self-service invite → key page) ──────────────────────────────────
@@ -5972,6 +6066,15 @@ export async function handleRequest(
         cfg.hostMemoryAdmission.mode,
         hostMemoryDeps.readOomKillCount ?? readOomKillCount,
         () => controller.snapshot(),
+        {
+          peakBytesByModel: cfg.hostMemoryAdmission.modelBudgetBytes,
+          gttMinBytesByModel: cfg.hostMemoryAdmission.gpuModelGttMinBytes ?? new Map(),
+          baselineBytes: cfg.hostMemoryAdmission.gpuUnattributedBaselineBytes,
+          ...(cfg.hostMemoryAdmission.gpuServingPciAddress === undefined
+            ? {}
+            : { servingPciAddress: cfg.hostMemoryAdmission.gpuServingPciAddress }),
+          readServingGttUsed: hostMemoryDeps.readServingGttUsed ?? ((address) => readPciDeviceGttUsed(address)),
+        },
       );
       const status = residency.status === "unavailable" ? 503 : 200;
       sendJson(res, status, residency);
