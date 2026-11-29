@@ -41,7 +41,8 @@ Följdtickets: **INFER-531** (dubbelt SQLite-fel lämnar krediter debiterade), *
 - **Runda 4 är inte åtgärdad** (exakt lista i INFER-249): 1×P1 icke-UTF-8-filnamn, 4×P2
   (Git ≥ 2.30, AWS/Google-lookaheads, `--inter-hunk-context=0`, isolerad env i
   partial-clone-fixturen), 1×P3 (`git grep -a`).
-- Efter merge återstår ägarsteg (L1-klausul och lokal opt-in-fil) och acceptanskriterium 1.
+- Funktionen är avstängd tills ägaren uttryckligen aktiverar den (opt-in, se ADR-009). Återstående
+  steg efter merge står i INFER-249.
 
 ### 2.3 INFER-352 lease-PR, inte påbörjad
 
@@ -55,9 +56,7 @@ Följdtickets: **INFER-531** (dubbelt SQLite-fel lämnar krediter debiterade), *
 
 ## 3. Öppna frågor som kräver ägaren
 
-- **INFER-352:** vilken av de två föreslagna budgettabellerna i ticketen som gäller (de skiljer sig
-  i reclaim-regeln).
-- **INFER-249:** installation av L1-klausulen efter merge av #542.
+- Öppna ägarbeslut står i respektive ticket (INFER-352, INFER-249) och i den privata överlämningen.
 - **PR #540:** trimma och merga, eller stäng.
 - All borttagning av grenar och allt som rör drift kräver ägarens uttryckliga bekräftelse.
 
