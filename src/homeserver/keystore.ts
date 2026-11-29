@@ -1,4 +1,4 @@
-import { identifyKeyFileRoot, type KeyFileRoot } from "./blind-context.js";
+import { identifyKeyFileRoot, isStableKeyFileTree, type KeyFileRoot } from "./blind-context.js";
 import { randomBytes, createHash, timingSafeEqual } from "node:crypto";
 import type Database from "better-sqlite3";
 import { closeReadOnlyDb, getDb, openReadOnlyDb } from "../db.js";
@@ -1904,6 +1904,16 @@ export function setKeyFileRoots(alias: string, roots: readonly string[], now: Da
   for (const root of roots) {
     const id = identifyKeyFileRoot(root);
     if (id === null) throw new InvalidFileGrantError(`'${root}' is not an existing directory`);
+    // Codex round 6: never follow a symlink or `..` the operator typed — another account could
+    // retarget it between typing and resolving. Require the canonical path on a stable tree.
+    if (id.path !== root.replace(/\/+$/, "")) {
+      throw new InvalidFileGrantError(`'${root}' is not canonical; pass the real path '${id.path}' after checking it`);
+    }
+    if (!isStableKeyFileTree(id.path)) {
+      throw new InvalidFileGrantError(
+        `'${root}' is not on a stable tree (every directory from / must be owned by root or the gateway account and not group/world-writable)`
+      );
+    }
     if (!identified.some((existing) => existing.path === id.path)) identified.push(id);
   }
   db.prepare(

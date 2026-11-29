@@ -541,6 +541,11 @@ function stableTree(dir: string, _globalRoots: readonly string[]): boolean {
   return true;
 }
 
+/** Grant-time check (keys files): the same stable-tree rule the gateway enforces at read time. */
+export function isStableKeyFileTree(dir: string): boolean {
+  return stableTree(dir, []);
+}
+
 /** Key mode needs the kernel to attest an open descriptor's path (Linux /proc). */
 export function descriptorAttestationAvailable(): boolean {
   return existsSync("/proc/self/fd");

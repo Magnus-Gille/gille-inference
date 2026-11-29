@@ -110,7 +110,7 @@ beforeAll(async () => {
   keystore.setKeyFileRoots("ask-granted", [repoA]);
   keystore.setKeyFileRoots("ask-escaping", [outside]);
   keystore.setKeyFileRoots("ask-gitgrant", [join(globalRoot, "mirror", ".git")]);
-  keystore.setKeyFileRoots("ask-moving", [join(globalRoot, "current")]);
+  keystore.setKeyFileRoots("ask-moving", [join(globalRoot, "real-1")]);
 
   const gw = await import("../src/homeserver/gateway.js");
   const handle = await gw.startGateway();
@@ -258,7 +258,8 @@ describe("INFER-524 review hardening", () => {
   });
 
   it("a granted root is bound to its directory identity: a retargeted symlink is dropped", async () => {
-    // Granted through the symlink: stored as the canonical real-1 directory.
+    // A grant through a symlink is refused outright (Codex round 6); grant the canonical path.
+    expect(() => keystore.setKeyFileRoots("ask-moving", [join(globalRoot, "current")])).toThrow(/not canonical/);
     const ok = await ask(keys["moving"]!, [join(globalRoot, "real-1", "a.txt")]);
     expect(ok.result.isError).toBe(false);
     // Replace real-1 with a different directory at the same path: identity changes, grant drops.

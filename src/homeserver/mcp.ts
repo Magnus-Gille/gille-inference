@@ -1317,7 +1317,13 @@ export async function runChatCompletion(
     });
     // Dispatch has been initiated: record the exposure before awaiting the result, so it is
     // still recorded when the upstream call later fails.
-    recordExposure();
+    try {
+      recordExposure();
+    } catch (error) {
+      // Never orphan the in-flight request: the recorder is best-effort and handles its own
+      // SQLite errors; anything escaping it is logged content-free and the call proceeds.
+      console.warn("ask exposure record failed", { request_id: inferenceRequestId, reason: error instanceof Error ? error.name : "unknown" });
+    }
     const upstream = await upstreamPromise;
     const text = await upstream.text();
 
@@ -1846,12 +1852,14 @@ async function callTool(
       topK,
       minP,
       ...(contentCapture === "suppressed" ? { contentCapture } : {}),
-      ...(ctx.signal === undefined ? {} : {
-        abortSignal: ctx.signal,
-        stillAuthorized: () => safeCredentialCheck(ctx.principal)
+      ...(ctx.signal === undefined ? {} : { abortSignal: ctx.signal }),
+      // Final pre-dispatch check for EVERY ask (Codex round 6): a batch item re-checks its
+      // credential, and any ask carrying key-granted attachments re-checks that the grant is unchanged.
+      ...(ctx.signal !== undefined || (filesAccess?.mode === "key" && files !== undefined && files.length > 0) ? {
+        stillAuthorized: () => (ctx.signal === undefined || safeCredentialCheck(ctx.principal))
           && (filesAccess?.mode !== "key" || files === undefined || files.length === 0
             || JSON.stringify(getKeyFileRootsByHash(ctx.principal.keyHash)) === JSON.stringify(filesAccess.roots)),
-      }),
+      } : {}),
       reasoningEffort:
         outputProfile === COMPLETE_WITHIN_BUDGET_PROFILE && supportsReasoningEffort(model)
           ? "low"

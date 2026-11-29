@@ -541,8 +541,10 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   "suppressed"`. Before each task the gateway re-checks that the key (and OAuth grant) is still
   active: the exact presented credential (minted key or OAuth access token, including expiry and
   refresh) is re-resolved read-only, and a scope change in place stops later tasks. The same check
-  (plus the key's file grant) runs again after admission and the exposure write, immediately
-  before dispatch; a change rolls the task back unbilled. It stops starting tasks
+  (plus the key's file grant) runs again after admission, immediately before dispatch; a change
+  rolls the task back unbilled and leaves no task-exposure row (the exposure fingerprint is
+  recorded only once dispatch has started). A standalone `ask` with key-granted attachments gets
+  the same final grant check. It stops starting tasks
   once the client has disconnected, and a task that waited in the admission queue is rolled back
   unbilled if the client left meanwhile (`client_closed`).
   `system` must be a string and `max_tokens` a positive number per task. Owner
@@ -642,7 +644,8 @@ real backend response are required before claiming the current serving stack emi
 **Per-key grant for `ask` scope (INFER-524).** An `ask`-scope key reads no files by default
 (INFER-450: the gateway's service account does the reading, so an on-box agent account must not get
 a confused deputy). The operator can grant ONE exact `ask`-scope credential a list of existing
-directories with `keys files --alias A --roots /abs/a:/abs/b` (`--clear` removes it; no flag shows
+directories with `keys files --alias A --roots /abs/a:/abs/b` (canonical paths only — no symlink
+or `..` — on a stable tree, both checked before anything is stored) (`--clear` removes it; no flag shows
 it; other scopes are refused because they already use the server roots). Each root is stored as its
 canonical path plus directory identity (dev, ino); a root whose path or identity changes later (a
 retargeted symlink, a replaced directory) is dropped, never followed. The grant is stored by
