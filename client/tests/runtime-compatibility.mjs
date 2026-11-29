@@ -16,6 +16,7 @@ const bundledFiles = [
   "m5-build.mjs",
   "m5-build-files.py",
   "m5-provision.mjs",
+  "m5-review.mjs",
   "m5-stdio-bridge.mjs",
   "m5.mjs",
   "package.json",
