@@ -12,6 +12,9 @@ let upstreamPort = 0;
 let runningStatus = 200;
 let runningModels: unknown[] = [];
 let upstreamRequests: string[] = [];
+/** 1-based /running call that sends headers and then stalls its body (INFER-355 round 2). */
+let stallRunningCall: number | null = null;
+let runningCalls = 0;
 let gatewayPort = 0;
 let stopGateway: (() => Promise<void>) | null = null;
 let adminKey = "";
@@ -36,6 +39,12 @@ function startUpstream(): Promise<void> {
     upstreamRequests.push(`${req.method ?? ""} ${req.url ?? ""}`);
     const path = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
     if (path === "/running" && req.method === "GET") {
+      runningCalls += 1;
+      if (stallRunningCall === runningCalls) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.write('{"running":[');
+        return;
+      }
       res.writeHead(runningStatus, { "content-type": "application/json" });
       res.end(runningStatus === 200 ? JSON.stringify({ running: runningModels }) : "unavailable");
       return;
@@ -102,6 +111,8 @@ afterAll(async () => {
 });
 
 beforeEach(() => {
+  stallRunningCall = null;
+  runningCalls = 0;
   runningStatus = 200;
   runningModels = [];
   hostMemory = {
@@ -199,6 +210,19 @@ describe("GET /models/residency", () => {
       estimateBasis: "declared_peak_and_gtt_min",
     });
   });
+
+  it("returns the diagnostic with unknown attribution when the second snapshot stalls mid-body", async () => {
+    runningModels = [];
+    stallRunningCall = 2;
+    const started = Date.now();
+    const response = await getResidency(monitorKey);
+    expect(response.status).toBe(200);
+    const body = await response.json() as { models: unknown[]; hostMemory: unknown; gpuAttribution: Record<string, unknown> };
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(body.models).toEqual([]);
+    expect(body.hostMemory).toBeDefined();
+    expect(body.gpuAttribution).toMatchObject({ status: "unknown", reason: "residency_unknown" });
+  }, 10_000);
 
   it("keeps GPU attribution unknown when DRM counters are missing (INFER-355)", async () => {
     hostMemory = { ok: true, memory: {

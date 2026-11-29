@@ -115,8 +115,15 @@ layer and none leaks a locator or credential.
 
 **Decision:** Host-memory admission debits the full declared budget of every other model start that
 has not reached `ready`: models `/running` shows `starting`, and starts this gateway admitted that
-the snapshot does not yet show. Reservations are process-local and end on `ready`, after 60 s of
-absence, or after 10 minutes.
+the snapshot does not yet show. Reservations are process-local. One ends when (a) a residency
+snapshot requested *after* the reservation was made shows the model `ready` (ordered by a sequence
+number, so an older snapshot can never retire a newer reservation), (b) its holder signal aborts
+because the request that would start the model was cancelled before dispatch or has settled, or
+(c) after 11 minutes, above the 600 s default upstream timeout. A model with a live reservation
+earns no eviction credit, because its `ready` row in that snapshot is stale. Codex round 2 on
+PR #541 found the earlier rule (end on any `ready` row or after 60 s of absence) unsafe: a
+concurrent stale snapshot could delete a newer reservation, a request queued in llama-swap has no
+`starting` row, and a preempted background review was still charged.
 
 **Why:** with `HOMESERVER_MAX_INFLIGHT=2`, two requests for different non-resident models could both
 be admitted against one snapshot, and a `starting` model had consumed only part of its budget. Each
@@ -129,6 +136,11 @@ not-yet-allocated part* — the allocated part is not observable per model, so a
 in the unsafe direction; double-counting the allocated part only refuses more; (c) *persist
 reservations in SQLite* — a restart also drops the requests that made them, and a stale persisted
 reservation would block starts after a crash.
+
+**Why no absence rule:** absence from `/running` does not prove that a dispatched start will not
+happen. **Known gap before enforce:** `/v1/tokenize` and internal starts that pass no signal (the
+orchestrator and code-loop callers) fall back to rule (a) or the TTL, so a failed start there can
+cause conservative refusals for up to 11 minutes. Wire holders there before gate C.
 
 **Consequence:** enforce can be validated without a concurrent-start race. Shadow logs
 `inFlightDebitBytes` so the ≥3-day comparison can see how often concurrency changes a decision.

@@ -282,7 +282,11 @@ brackets the device-wide GTT counter against what the resident models can hold:
 - `status:"unknown"` with a fixed `reason`: `gtt_unavailable`, `residency_unknown`,
   `residency_transition` (a model is starting or stopping, or residency changed between the
   snapshots taken before and after the counter read), or `estimate_missing` (a resident model has
-  no declared peak; `residentWithoutEstimate` counts them, never names them). Until the INFER-352
+  no declared peak; `residentWithoutEstimate` counts them, never names them), or
+  `estimate_inconsistent` (the residents' declared GTT minimum exceeds the GTT in use, or a model
+  declares a GTT minimum above its peak; a wrong declaration must not produce a falsely clean
+  upper bound). A second residency snapshot that does not finish within 2 s, body included, gives
+  `residency_unknown`. Until the INFER-352
   budgets are declared, any resident model makes attribution unknown.
 
 The allowance is `HOMESERVER_GPU_UNATTRIBUTED_BASELINE_GIB` (default 4 GiB: above the idle

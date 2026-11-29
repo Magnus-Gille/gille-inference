@@ -165,7 +165,10 @@ export function decideHostMemoryAdmission(input: {
   running: Array<{ model: string; state: string }> | null;
   memory: HostMemorySnapshot | null;
   config: Pick<HostMemoryAdmissionConfig, "modelBudgetBytes" | "modelReclaimBytes" | "reserveBytes">;
-  /** Budgets reserved by starts this gateway admitted that are not yet observed ready. */
+  /**
+   * Budgets reserved by starts this gateway admitted that this snapshot cannot account for: not
+   * observed ready by a snapshot taken after the reservation was made.
+   */
   pendingStarts?: ReadonlyMap<string, number>;
 }): HostMemoryDecision {
   const { requestedModel, running, memory, config } = input;
@@ -201,7 +204,11 @@ export function decideHostMemoryAdmission(input: {
 
   let credit = 0;
   for (const r of running ?? []) {
-    if (r.model !== requestedModel && r.state === "ready") credit += config.modelReclaimBytes.get(r.model) ?? 0;
+    // A model with a live reservation is being (re)started after this snapshot was taken, so its
+    // `ready` row is stale: it has no memory to give back (Codex round 2, P1).
+    if (r.model !== requestedModel && r.state === "ready" && !pendingStarts.has(r.model)) {
+      credit += config.modelReclaimBytes.get(r.model) ?? 0;
+    }
   }
   const usable = usableAvailable(memory);
   // Eviction cannot release more than is in use. Free CMA pages are not in use, so the cap is taken
@@ -217,8 +224,10 @@ export function decideHostMemoryAdmission(input: {
       inFlight.set(r.model, config.modelBudgetBytes.get(r.model) ?? 0);
     }
   }
+  // `pendingStarts` holds only reservations this snapshot cannot account for (see
+  // livePendingStarts), so each is debited even when the stale snapshot still shows it ready.
   for (const [model, bytes] of pendingStarts) {
-    if (model === requestedModel || residentStartState(running, model) === "ready") continue;
+    if (model === requestedModel) continue;
     inFlight.set(model, Math.max(inFlight.get(model) ?? 0, bytes));
   }
   let debit = 0;
@@ -413,33 +422,81 @@ function defaultLog(record: Record<string, unknown>): void {
  * string is caller-controlled text.
  */
 /**
- * Starts this gateway admitted that have not been observed `ready` yet (INFER-352). With more than
- * one GPU slot, two requests for different non-resident models could otherwise both be admitted
- * against the same snapshot. A reservation ends when a later snapshot shows the model ready, or
- * after `START_RESERVATION_TTL_MS` (a failed or abandoned start must not hold memory forever).
- * Process-local by design: the gateway is the only component that starts models through
- * llama-swap, and a restart drops reservations together with the requests that made them.
+ * Starts this gateway admitted that have not been observed `ready` yet (INFER-352, ADR-008). With
+ * more than one GPU slot, two requests for different non-resident models could otherwise both be
+ * admitted against the same snapshot. Process-local by design: the gateway is the only component
+ * that starts models through llama-swap, and a restart drops reservations together with the
+ * requests that made them.
+ *
+ * A reservation ends when (a) a residency snapshot taken AFTER it was made shows the model ready,
+ * (b) its holder signal aborts (the request that would start the model was cancelled or has
+ * settled), or (c) the TTL passes. Ordering uses a sequence number, not wall-clock time, so an
+ * older snapshot can never retire a newer reservation. There is deliberately no "absent for a
+ * while" rule: a request can wait in llama-swap's queue without a `starting` row for as long as
+ * the upstream timeout allows, and absence alone does not prove the start will not happen.
  */
-const START_RESERVATION_TTL_MS = 10 * 60 * 1000;
-/** A reserved start that the snapshot still does not show after this long has failed or was never sent. */
-const START_RESERVATION_ABSENT_GRACE_MS = 60 * 1000;
-const pendingStartReservations = new Map<string, { bytes: number; createdAtMs: number; expiresAtMs: number }>();
+const START_RESERVATION_TTL_MS = 11 * 60 * 1000; // > the 600 s default upstream timeout
+interface StartReservation {
+  bytes: number;
+  seq: number;
+  expiresAtMs: number;
+  holder: AbortSignal | undefined;
+}
+const pendingStartReservations = new Map<string, StartReservation>();
+let reservationSeq = 0;
 
 /** Test hook: forget every reservation. */
 export function resetHostMemoryStartReservations(): void {
   pendingStartReservations.clear();
 }
 
-function livePendingStarts(running: Array<{ model: string; state: string }> | null, nowMs: number): Map<string, number> {
+/** Sequence number for a residency observation that is about to be taken. */
+function nextObservationSeq(): number {
+  reservationSeq += 1;
+  return reservationSeq;
+}
+
+/**
+ * Retire reservations this snapshot can account for, and return the rest. `observedSeq` is the
+ * sequence number taken immediately before the snapshot was requested.
+ */
+function livePendingStarts(
+  running: Array<{ model: string; state: string }> | null,
+  observedSeq: number,
+  nowMs: number,
+): Map<string, number> {
   for (const [model, reservation] of pendingStartReservations) {
-    const state = residentStartState(running, model);
-    const absentTooLong = running !== null && state === null &&
-      nowMs - reservation.createdAtMs >= START_RESERVATION_ABSENT_GRACE_MS;
-    if (reservation.expiresAtMs <= nowMs || state === "ready" || absentTooLong) {
+    const observedReadyAfter =
+      running !== null && observedSeq > reservation.seq && residentStartState(running, model) === "ready";
+    if (reservation.expiresAtMs <= nowMs || reservation.holder?.aborted === true || observedReadyAfter) {
       pendingStartReservations.delete(model);
     }
   }
   return new Map([...pendingStartReservations].map(([model, reservation]) => [model, reservation.bytes]));
+}
+
+function reserveStart(model: string, bytes: number, nowMs: number, holder: AbortSignal | undefined): void {
+  // A start whose request is already cancelled will never be dispatched.
+  if (holder?.aborted === true) return;
+  reservationSeq += 1;
+  const reservation: StartReservation = { bytes, seq: reservationSeq, expiresAtMs: nowMs + START_RESERVATION_TTL_MS, holder };
+  pendingStartReservations.set(model, reservation);
+  holder?.addEventListener(
+    "abort",
+    () => {
+      if (pendingStartReservations.get(model) === reservation) pendingStartReservations.delete(model);
+    },
+    { once: true },
+  );
+}
+
+/** Optional per-call context for admitHostMemory. */
+export interface HostMemoryAdmissionCallOptions {
+  /**
+   * Aborts when the request that would start the model is cancelled before dispatch or has
+   * settled. Its reservation is released at that point instead of waiting for the TTL.
+   */
+  holder?: AbortSignal;
 }
 
 export async function admitHostMemory(
@@ -447,6 +504,7 @@ export async function admitHostMemory(
   model: string,
   deps: HostMemoryAdmissionDeps,
   logLabel: string | null = null,
+  callOptions: HostMemoryAdmissionCallOptions = {},
 ): Promise<HostMemoryRejection | null> {
   if (config.mode === "off") return null;
   const deadlineAt = Date.now() + (deps.observationTimeoutMs ?? DEFAULT_OBSERVATION_TIMEOUT_MS);
@@ -454,6 +512,7 @@ export async function admitHostMemory(
 
   let running: RunningSnapshotEntry[] | null = null;
   let residencyError: string | undefined;
+  const observedSeq = nextObservationSeq();
   try {
     running = await withDeadline((signal) => deps.getRunning(signal), remainingMs(), "residency observation");
   } catch (err) {
@@ -464,6 +523,9 @@ export async function admitHostMemory(
   // A resident (or already starting) model needs no start. Count it, but skip the host reads and
   // the log line so steady-state traffic adds no per-request log volume.
   if (residentStartState(running, model) !== null) {
+    // Still reconcile: a ready observation must retire settled reservations here too, or a later
+    // unload would leave a phantom debit behind (Codex round 2, P2).
+    livePendingStarts(running, observedSeq, (deps.now ?? Date.now)());
     const notNeeded = decideHostMemoryAdmission({ requestedModel: model, running, memory: null, config });
     bestEffort(() => recordHostMemoryAdmission(config.mode, notNeeded.outcome, notNeeded.reason));
     return null;
@@ -480,18 +542,14 @@ export async function admitHostMemory(
   }
 
   const nowMs = (deps.now ?? Date.now)();
-  const pendingStarts = livePendingStarts(running, nowMs);
+  const pendingStarts = livePendingStarts(running, observedSeq, nowMs);
   const decision = decideHostMemoryAdmission({ requestedModel: model, running, memory, config, pendingStarts });
   const enforced = config.mode === "enforce";
   // Reserve the budget of every start that will actually proceed: an allow in either mode, and in
   // shadow also a refusal (shadow never stops the start, and its later decisions must see it).
   const startProceeds = decision.outcome === "allow" || (!enforced && decision.outcome === "refuse");
   if (startProceeds && decision.budgetBytes !== null) {
-    pendingStartReservations.set(model, {
-      bytes: decision.budgetBytes,
-      createdAtMs: nowMs,
-      expiresAtMs: nowMs + START_RESERVATION_TTL_MS,
-    });
+    reserveStart(model, decision.budgetBytes, nowMs, callOptions.holder);
   }
   bestEffort(() =>
     (deps.log ?? defaultLog)({
@@ -534,7 +592,10 @@ export class HostMemoryAdmissionError extends Error {
 }
 
 /** Called immediately before any operation that could start the selected local model. */
-export type ModelStartAdmission = (model: string, options?: { forceStart?: boolean }) => Promise<void>;
+export type ModelStartAdmission = (
+  model: string,
+  options?: { forceStart?: boolean; signal?: AbortSignal },
+) => Promise<void>;
 
 /**
  * Adapt the existing content-blind decision to internal model-start callers. The caller supplies
@@ -559,7 +620,13 @@ export function createModelStartAdmission(
     try { label = logLabel(model); } catch {
       console.warn("[host_memory_admission] trusted model label unavailable");
     }
-    const rejection = await admitHostMemory(config, model, observationDeps, label);
+    const rejection = await admitHostMemory(
+      config,
+      model,
+      observationDeps,
+      label,
+      options?.signal === undefined ? {} : { holder: options.signal },
+    );
     if (rejection !== null) throw new HostMemoryAdmissionError(rejection);
   };
 }

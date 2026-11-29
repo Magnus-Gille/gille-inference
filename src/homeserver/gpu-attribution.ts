@@ -35,7 +35,8 @@ export type GpuAttributionReason =
   | "gtt_unavailable"
   | "residency_unknown"
   | "residency_transition"
-  | "estimate_missing";
+  | "estimate_missing"
+  | "estimate_inconsistent";
 
 export interface GpuAttribution {
   status: GpuAttributionStatus;
@@ -141,6 +142,7 @@ export function attributeGpuMemory(input: GpuAttributionInput): GpuAttribution {
   let gttMinSum = 0;
   let peakSum = 0;
   let missing = 0;
+  let inconsistent = false;
   for (const model of before) {
     const peak = positiveBytes(input.peakBytesByModel.get(model));
     if (peak === null) {
@@ -148,11 +150,18 @@ export function attributeGpuMemory(input: GpuAttributionInput): GpuAttribution {
       continue;
     }
     peakSum += peak;
-    // A GTT lower bound above the peak cannot be a lower bound; cap it rather than trust it.
-    gttMinSum += Math.min(peak, positiveBytes(input.gttMinBytesByModel.get(model)) ?? 0);
+    const gttMin = positiveBytes(input.gttMinBytesByModel.get(model)) ?? 0;
+    // A declared GTT minimum above the declared peak means one declaration is wrong; neither can
+    // be trusted as a bound, so the estimate is reported as inconsistent instead of capped.
+    if (gttMin > peak) inconsistent = true;
+    gttMinSum += gttMin;
   }
   if (missing > 0) return unknown("estimate_missing", baselineBytes, missing);
-  const upper = Math.max(0, used - gttMinSum);
+  // The residents' declared GTT minimum cannot exceed what the device reports in use. When it
+  // does, the declarations or the counter are wrong, and clamping to zero would hide an
+  // out-of-band tenant behind a falsely clean upper bound (Codex round 2, P2).
+  if (inconsistent || gttMinSum > used) return unknown("estimate_inconsistent", baselineBytes);
+  const upper = used - gttMinSum;
   const lower = Math.max(0, used - peakSum);
   return {
     status: "attributed",

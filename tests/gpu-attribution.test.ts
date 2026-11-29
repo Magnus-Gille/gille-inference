@@ -69,11 +69,28 @@ describe("attributeGpuMemory (INFER-355)", () => {
     });
   });
 
-  it("clamps at zero when estimates exceed the counter", () => {
-    const result = attribute(7 * GIB, ready("mellum"));
+  it("clamps only the lower bound when declared peaks exceed the counter", () => {
+    // mellum: gttMin 8 GiB <= 10 GiB used <= peak 12 GiB, a consistent observation.
+    const result = attribute(10 * GIB, ready("mellum"));
+    expect(result.status).toBe("attributed");
     expect(result.unattributedGpuBytesMin).toBe(0);
-    expect(result.unattributedGpuBytes).toBe(0);
-    expect(result.exceedsBaseline).toBe(false);
+    expect(result.unattributedGpuBytes).toBe(2 * GIB);
+  });
+
+  it("is inconsistent, never a clean zero, when the declared GTT minimum exceeds the counter", () => {
+    const result = attribute(7 * GIB, ready("mellum"));
+    expect(result).toMatchObject({ status: "unknown", reason: "estimate_inconsistent", mayExceedBaseline: null });
+  });
+
+  it("is inconsistent when a model declares a GTT minimum above its peak", () => {
+    const result = attributeGpuMemory({
+      gttUsedBytes: 40 * GIB,
+      residentBefore: ready("mellum"),
+      residentAfter: ready("mellum"),
+      peakBytesByModel: peak,
+      gttMinBytesByModel: new Map([["mellum", 20 * GIB]]),
+    });
+    expect(result).toMatchObject({ status: "unknown", reason: "estimate_inconsistent" });
   });
 
   it("is unknown, never guessed, when a resident model has no declared peak", () => {
