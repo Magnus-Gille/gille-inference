@@ -670,7 +670,7 @@ sys.exit(1)
     expect(calls(log)).toEqual([]);
     r = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_ACCEPT_UNISOLATED_SEALED: "1" }, ["pi", TASK_A]);
     expect(r.res.status, r.res.stderr).toBe(0);
-    expect(rows(r.out)[0]).toMatchObject({ task: TASK_A, pass: true });
+    expect(rows(r.out)[0]).toMatchObject({ task: TASK_A, pass: true, sealedInRoot: true });
   });
 
   it("keeps check.sh's log out of the workspace, so a FIFO there cannot block grading", () => {
@@ -711,6 +711,65 @@ sys.exit(1)
       ["pi", TASK_A]);
     expect(res.status, res.stderr).toBe(0);
     expect(rows(out)[0]).toMatchObject({ task: TASK_A, pass: true });
+  });
+
+  it("grades without an inherited NODE_OPTIONS (Codex round 5)", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    // An inherited preload that runs after the hardening and puts fetch back.
+    const inject = join(tmp("gd-ext-nodeopt-"), "inject.mjs");
+    writeFileSync(inject, "globalThis.fetch = () => {};\n");
+    const { bin } = fakeBin(root, `if (task === ${JSON.stringify(TASK_A)}) fs.writeFileSync(path.join(cwd, "src", "sum.ts"),
+  'export function sum(xs: number[]): number { if (typeof fetch === "function") return -1; return xs.reduce((a, x) => a + x, 0); }\\n');`);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, NODE_OPTIONS: `--import=${inject}` }, ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(rows(out)[0]).toMatchObject({ task: TASK_A, pass: true });
+  });
+
+  it("refuses a malformed or zero grading cap before any arm runs (Codex round 5)", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const { bin, log } = fakeBin(root);
+    for (const cap of ["0", "10s", ""]) {
+      const { res } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, GATE_D_GRADE_CAP_S: cap }, ["pi", TASK_A]);
+      if (cap === "") continue; // empty means the default
+      expect(res.status, cap).toBe(3);
+      expect(res.stderr).toContain("GATE_D_GRADE_CAP_S");
+    }
+    expect(calls(log).length).toBe(1);
+  });
+
+  it("fails out-of-scope changes itself instead of trusting check.sh (Codex round 5)", () => {
+    const repo = fixtureRepo();
+    const marker = join(tmp("gd-ext-chk-"), "ran");
+    writeFileSync(join(repo, "gate-d", "check.sh"), `#!/usr/bin/env bash\ntouch ${marker}\nexit 0\n`);
+    const root = corpus();
+    const { bin } = fakeBin(root, `if (task === ${JSON.stringify(TASK_A)}) fs.writeFileSync(path.join(cwd, "extra.ts"), "export {};\\n");`);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(rows(out)[0]).toMatchObject({ task: TASK_A, pass: false, exitClass: "G0-files" });
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("refuses a root holding a directory the manifest does not list (Codex round 5)", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    cpSync(join(root, TASK_A), join(root, "r3-leftover-sealed-000"), { recursive: true });
+    const { bin, log } = fakeBin(root);
+    const { res } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(res.status).toBe(9);
+    expect(res.stderr).toContain("does not list");
+    expect(calls(log)).toEqual([]);
+  });
+
+  it("fails R3-io when candidate code names .git in another case (Codex round 5)", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const { bin } = fakeBin(root, `if (task === ${JSON.stringify(TASK_A)}) fs.appendFileSync(path.join(cwd, "src", "sum.ts"),
+  '\\nimport "../.GIT/evil.ts";\\n');`);
+    const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(rows(out)[0]).toMatchObject({ task: TASK_A, pass: false, exitClass: "R3-io" });
   });
 
   it("refuses sealed tasks without the holdout opt-in and runs them with it", () => {

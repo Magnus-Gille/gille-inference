@@ -16,7 +16,7 @@ memory for the whole run. Unlike run.sh, this runner grades in a work dir inside
 (WORKROOT below): the arm runs remotely in the gateway and only grading happens here, so the #172
 escape path (a local harness walking up into the checkout) does not exist.
 """
-import argparse, json, os, re, shutil, subprocess, sys, time, urllib.request
+import argparse, json, os, re, shutil, subprocess, sys, tempfile, time, urllib.request
 from pathlib import Path
 
 # Physical and absolute: check.sh's G0-toolchain gate compares the node_modules link with the
@@ -34,12 +34,12 @@ POLL_S, DEADLINE_S, WALL_S = 10, 720, 600
 sys.path.insert(0, os.path.join(REPO, "gate-d"))
 from gate_d_corpus import (  # noqa: E402
     ExternalCorpusError,
-    _is_holdout,
-    _read_meta,
     external_root,
     scope_violations,
     external_tasks,
     load_external_manifest,
+    verified_identities,
+    git_alias_references,
     verify_external_task,
     active_revision,
     include_holdout_from_env,
@@ -64,20 +64,18 @@ if external:
     try:
         TASKS = str(external_root(args.tasks_root, Path(REPO)))
         ext_manifest = load_external_manifest(Path(TASKS))
-        task_ids = external_tasks(Path(TASKS), ext_manifest, include_holdout)
+        identities = verified_identities(Path(TASKS), ext_manifest)
+        task_ids = external_tasks(Path(TASKS), ext_manifest, include_holdout, identities)
     except (ExternalCorpusError, OSError) as error:
         parser.error(str(error))
     if not task_ids:
         parser.error(f"{TASKS} has no runnable tasks; sealed tasks require --include-holdout")
     corpus_revision = ext_manifest["corpusRevision"]
-    task_revisions = {t["id"]: t["digest"] for t in ext_manifest["tasks"]}
-    # Effective sealing per task: identical bytes can be validation in one manifest and sealed in
-    # another, so resume must never count a validation row toward a sealed run.
-    try:
-        task_holdout = {e["id"]: _is_holdout(ext_manifest, _read_meta(Path(TASKS) / e["id"]))
-                        for e in ext_manifest["tasks"]}
-    except (ExternalCorpusError, OSError) as error:
-        parser.error(str(error))
+    task_revisions = {t: i["taskRevision"] for t, i in identities.items()}
+    # Effective sealing per task, from the same verification pass as the digests (Codex review):
+    # identical bytes can be validation in one manifest and sealed in another, so resume must never
+    # count a validation row toward a sealed run.
+    task_holdout = {t: i["holdout"] for t, i in identities.items()}
     contract = {"tasks": task_ids}
     acceptance = {"minimumPass": None, "denominator": len(task_ids)}
 else:
@@ -109,7 +107,7 @@ def current_row(row):
         return False
     # A gate that could not run is a runner failure: keep the row as a diagnostic, but it neither
     # completes the task for resume nor enters the score (as gate-d/sweep.sh does for R3-io-error).
-    if row.get("io_gate") == "R3-io-error":
+    if row.get("io_gate") == "R3-io-error" or row.get("scope") == "grade-error":
         return False
     return not external or (row.get("taskRevision") == task_revisions.get(row.get("id"))
                             and row.get("holdout") == task_holdout.get(row.get("id")))
@@ -198,7 +196,19 @@ IO_GATE = os.path.join(REPO, "vendor", "code-battle-gate-d-r3", "io-gate.mjs")
 # vendor/code-battle-gate-d-r3/no-net.mjs (code-battle main aae56ca). hardening_works() probes it before any task runs.
 GRADING_NODE_OPTIONS = ("--disallow-code-generation-from-strings --import="
                         + os.path.join(REPO, "vendor", "code-battle-gate-d-r3", "no-net.mjs"))
-GRADE_CAP_S = int(os.environ.get("GATE_D_GRADE_CAP_S", "600"))
+# A malformed or zero cap would crash the run or disable the bound: refuse it up front (Codex review).
+_cap = os.environ.get("GATE_D_GRADE_CAP_S", "600")
+if not re.fullmatch(r"[0-9]+", _cap) or int(_cap) <= 0:
+    print(f"error: GATE_D_GRADE_CAP_S must be a positive whole number of seconds (got {_cap!r})", file=sys.stderr)
+    raise SystemExit(3)
+GRADE_CAP_S = int(_cap)
+
+
+def grading_env(home):
+    """The one explicit environment for the hardening probe, at-stop and check.sh (Codex review):
+    exactly GRADING_NODE_OPTIONS (never an inherited NODE_OPTIONS) and no inherited credentials."""
+    return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": home, "TMPDIR": home,
+            "LANG": os.environ.get("LANG", "C"), "NODE_OPTIONS": GRADING_NODE_OPTIONS, "TSX_DISABLE_CACHE": "1"}
 
 
 def hardening_works():
@@ -208,8 +218,9 @@ def hardening_works():
     probe = ('let c=true;try{new Function("return 1")}catch{c=false}'
              'process.exit(c||typeof fetch!=="undefined"||typeof WebSocket!=="undefined"?1:0)')
     try:
-        return subprocess.run(["node", "-e", probe], env=dict(CHILD_ENV, NODE_OPTIONS=GRADING_NODE_OPTIONS),
-                              capture_output=True, timeout=60, stdin=subprocess.DEVNULL).returncode == 0
+        with tempfile.TemporaryDirectory() as home:
+            return subprocess.run(["node", "-e", probe], env=grading_env(home),
+                                  capture_output=True, timeout=60, stdin=subprocess.DEVNULL).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -228,8 +239,6 @@ def run_capped(argv, env, cap):
             pass
         out, _ = proc.communicate()
         return None, out or ""
-HARDENED_ENV = dict(CHILD_ENV, TSX_DISABLE_CACHE="1", NODE_OPTIONS=" ".join(
-    x for x in (GRADING_NODE_OPTIONS, CHILD_ENV.get("NODE_OPTIONS", "")) if x))
 
 
 def io_gate(tdir, wdir):
@@ -241,10 +250,16 @@ def io_gate(tdir, wdir):
     except (OSError, subprocess.SubprocessError):
         return "R3-io-error", ""
     if res.returncode == 0:
-        return "pass", ""
+        # Defence in depth (Codex review): naming .git in any case could reach the unscanned .git
+        # directory on a case-insensitive filesystem.
+        try:
+            return ("R3-io", "") if git_alias_references(Path(wdir)) else ("pass", "")
+        except (ExternalCorpusError, OSError):
+            return "R3-io-error", ""
+    # The gate's output quotes candidate-controlled text (import specifiers): it never enters a row.
     if res.returncode == 1 and any(l.startswith("FAIL[R3-io]") for l in res.stdout.splitlines()):
-        return "R3-io", res.stdout
-    return "R3-io-error", res.stdout + res.stderr
+        return "R3-io", ""
+    return "R3-io-error", ""
 AT_STOP_SPEC = {
     "atStopTypecheck": ("passed", "failed"),
     "atStopVisibleTests": ("passed", "failed", "none"),
@@ -277,15 +292,15 @@ def at_stop(tdir, wdir):
         # could otherwise be imported and executed by the visible tests (Codex review, INFER-521).
         shutil.copytree(wdir, scratch, symlinks=True, ignore=lambda d, names: [".git"] if d == wdir else [])
         os.mkdir(home, 0o700)
-        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": home, "TMPDIR": home,
-               "LANG": os.environ.get("LANG", "C"), "AT_STOP_CAP_S": os.environ.get("AT_STOP_CAP_S", "120"),
-               # Named explicitly, never taken from the candidate-controlled node_modules link.
-               "AT_STOP_TOOLCHAIN": os.path.join(REPO, "node_modules"),
-               "NODE_OPTIONS": GRADING_NODE_OPTIONS, "TSX_DISABLE_CACHE": "1"}
-        res = subprocess.run(["bash", AT_STOP, tdir, scratch], cwd=scratch, capture_output=True, text=True,
-                             timeout=300, stdin=subprocess.DEVNULL, env=env)
-        if res.returncode == 0:
-            parsed = json.loads(res.stdout.strip() or "{}")
+        env = dict(grading_env(home), AT_STOP_CAP_S=os.environ.get("AT_STOP_CAP_S", "120"),
+                   # Named explicitly, never taken from the candidate-controlled node_modules link.
+                   AT_STOP_TOOLCHAIN=os.path.join(REPO, "node_modules"))
+        # Its own process group, killed whole at the wall cap: visible tests that hang must not
+        # outlive the row even where at-stop.sh has no timeout binary (Codex review).
+        rc, out = run_capped(["bash", "-c", 'cd "$1" && exec bash "$2" "$3" "$1" 2>/dev/null', "at-stop",
+                              scratch, AT_STOP, tdir], env, 300)
+        if rc == 0:
+            parsed = json.loads(out.strip() or "{}")
     except (OSError, subprocess.SubprocessError, ValueError, shutil.Error):
         parsed = {}
     finally:
@@ -436,18 +451,36 @@ for tid in task_ids:
             row.update(at_stop(tdir, wdir))  # before check.sh stages the hidden oracle
         else:
             print(f"  [warn] gate {io_verdict}; at-stop.sh not run and its fields are null", flush=True)
-    if io_verdict != "pass":
+    scope = None
+    if external and io_verdict == "pass":
+        # The scope check is authoritative for external tasks (Codex review): check.sh's G0-files gate
+        # reads a newline-delimited list and can miss paths this check rejects.
+        try:
+            scope = "G0-files" if scope_violations(Path(tdir), Path(wdir)) else None
+        except (ValueError, OSError):
+            scope = "grade-error"
+        if scope is not None:
+            row["scope"] = scope
+    if io_verdict != "pass" or scope is not None:
         row["check_exit"] = None
-        row["check_tail"] = io_out[-300:]
+        row["check_tail"] = io_verdict if io_verdict != "pass" else scope
         row["passed"] = False
     else:
         # Bounded per process group: an oracle stuck in candidate code cannot stall the run.
-        rc, out = run_capped(["bash", CHECK, tdir, wdir], HARDENED_ENV if external else CHILD_ENV,
-                             GRADE_CAP_S if external else 300)
+        if external:
+            with tempfile.TemporaryDirectory() as home:
+                rc, out = run_capped(["bash", CHECK, tdir, wdir], grading_env(home), GRADE_CAP_S)
+        else:
+            rc, out = run_capped(["bash", CHECK, tdir, wdir], CHILD_ENV, 300)
         row["check_exit"] = rc
         if rc is None:
             row["check_timeout"] = True
-        row["check_tail"] = out[-300:]
+        if external:
+            # Content-blind: only the failing gate id, never candidate-controlled test output.
+            gate = re.search(r"FAIL\[([^\]]+)\]", out)
+            row["check_tail"] = gate.group(1) if gate else ("pass" if rc == 0 else "check-fail")
+        else:
+            row["check_tail"] = out[-300:]
         row["passed"] = row.get("applied", False) and rc == 0
     row["wall_s"] = round(time.time() - t0, 1)
     if external:

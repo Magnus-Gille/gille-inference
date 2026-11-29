@@ -54,10 +54,12 @@ CORPUS_REVISION="$(gd_corpus revision)" || exit 3
 TASKS="$(gd_corpus tasks)" || { rc=$?; [ "$rc" = 9 ] || rc=3; exit "$rc"; }  # 9: a task failed its digest check
 if [ "$EXTERNAL" = 1 ]; then
   GATE_D_EXPECT_MANIFEST_SHA="$MANIFEST_SHA"; export GATE_D_EXPECT_MANIFEST_SHA
-  # id -> [digest, holdout]: the same task bytes can be validation in one manifest and sealed in
-  # another, so a validation row must never count as (or toward) a sealed result.
+  # id -> [digest, holdout, sealedInRoot]: the same task bytes can be validation in one manifest
+  # and sealed in another, so a validation row must never count as (or toward) a sealed result; and
+  # a row whose arm could read sealed siblings (an owner-accepted unisolated run) never pools with
+  # rows from a root that held none (Codex review, INFER-521).
   TASK_REVISIONS="$(gd_corpus describe | python3 -c 'import json,sys
-d=json.load(sys.stdin);print(json.dumps({t:[v,d["taskHoldout"][t]] for t,v in d["taskRevisions"].items()}))')" || exit 3
+d=json.load(sys.stdin);print(json.dumps({t:[v,d["taskHoldout"][t],d["sealedInRoot"]>0] for t,v in d["taskRevisions"].items()}))')" || exit 3
 else
   unset GATE_D_EXPECT_MANIFEST_SHA
 fi
@@ -97,8 +99,8 @@ for l in open(os.environ['GD_OUT']):
     if not isinstance(r,dict): continue
     rowrev=r.get('corpusRevision','gate-d-r1')
     variant=(r.get('promptVariant','none'), r.get('promptSha256'))
-    if digest is not None and [r.get('taskRevision'),r.get('holdout')]!=digest: continue
-    if r.get('exitClass')=='R3-io-error': continue  # runner failure: a diagnostic row, not a seed
+    if digest is not None and [r.get('taskRevision'),r.get('holdout'),r.get('sealedInRoot')]!=digest: continue
+    if r.get('exitClass') in ('R3-io-error','grade-error'): continue  # runner failure: a diagnostic row, not a seed
     if rowrev==rev and r.get('arm')==a and r.get('model')==m and r.get('task')==t and variant==want: n+=1
 print(n)"
 }
@@ -125,8 +127,9 @@ for arm in $ARMS; do
       # A failed runner wrote no row for this invocation, so the last row belongs to an earlier run:
       # stop before consulting it rather than acting on stale state.
       if [ "$rc" -ne 0 ]; then echo "=== SWEEP aborted: run.sh exited $rc on $arm/$MODEL/$t ===" | tee -a "$LOG"; exit "$rc"; fi
-      # R3-io-error rows can hide an arm-error (the grader failure wins in the row), so reset then too.
-      case "$(last_exit)" in arm-error|R3-io-error) reset_model;; esac
+      # Runner-failure rows (R3-io-error, grade-error) can hide an arm-error (the grader failure wins
+      # in the row), so reset then too.
+      case "$(last_exit)" in arm-error|R3-io-error|grade-error) reset_model;; esac
     done
   done
 done
@@ -138,8 +141,8 @@ for l in open(os.environ['GD_OUT']):
     try: r=json.loads(l)
     except: continue
     if r.get('corpusRevision','gate-d-r1') != rev or r.get('task') not in allowed: continue
-    if r.get('task') in digests and [r.get('taskRevision'),r.get('holdout')] != digests[r.get('task')]: continue
-    if r.get('exitClass') == 'R3-io-error': continue
+    if r.get('task') in digests and [r.get('taskRevision'),r.get('holdout'),r.get('sealedInRoot')] != digests[r.get('task')]: continue
+    if r.get('exitClass') in ('R3-io-error', 'grade-error'): continue
     digest=r.get('promptSha256') or ''
     k=(r.get('arm') or '',r.get('model') or '',r.get('promptVariant','none') or 'none',digest)
     c[k]+=1; p[k]+= 1 if r.get('pass') else 0

@@ -168,13 +168,29 @@ TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || true)"
 GRADING_NODE_OPTIONS="--disallow-code-generation-from-strings --import=$REPO_ROOT/vendor/code-battle-gate-d-r3/no-net.mjs"
 # External grading of check.sh is bounded too: a candidate function the hidden oracle calls could
 # otherwise loop forever and stall a sequential sweep. GNU timeout kills the whole process group.
+# A malformed or zero cap would make timeout fail (125, recorded as a model failure) or disable the
+# cap: refuse it before any arm runs (Codex review).
 GRADE_CAP_S="${GATE_D_GRADE_CAP_S:-600}"
+if ! [[ "$GRADE_CAP_S" =~ ^[0-9]+$ ]] || [ "$((10#$GRADE_CAP_S))" -le 0 ]; then
+  echo "error: GATE_D_GRADE_CAP_S must be a positive whole number of seconds (got '$GRADE_CAP_S')" >&2; exit 3
+fi
 # check.sh's output goes to $3. External runs pass a runner-owned file outside the work dir, so an
 # arm cannot plant a FIFO where the grader writes; r1/r2 keep the work-dir .check.log.
+# External grading runs in the same explicit environment the startup probe verified: exactly
+# GRADING_NODE_OPTIONS (an inherited NODE_OPTIONS could add a preload or re-enable what the probe
+# checked) and no inherited credentials such as GW_KEY (Codex review, INFER-521).
+grading_env(){ # <home> -- command...
+  local home="$1"; shift
+  env -i PATH="$PATH" HOME="$home" TMPDIR="$home" LANG="${LANG:-C}" GIT_CEILING_DIRECTORIES="$WORKROOT" \
+    NODE_OPTIONS="$GRADING_NODE_OPTIONS" TSX_DISABLE_CACHE=1 "$@"
+}
 run_check(){
   if [ "$EXTERNAL" = 1 ]; then
-    NODE_OPTIONS="$GRADING_NODE_OPTIONS${NODE_OPTIONS:+ $NODE_OPTIONS}" TSX_DISABLE_CACHE=1 \
-      "$TIMEOUT_BIN" -k 10 "$GRADE_CAP_S" bash "$ROOT/check.sh" "$1" "$2" >"$3" 2>&1 </dev/null
+    local home rc=0
+    home="$(mktemp -d "$WORKROOT/grade-home-XXXXXXXX")" || return 125
+    grading_env "$home" "$TIMEOUT_BIN" -k 10 "$GRADE_CAP_S" bash "$ROOT/check.sh" "$1" "$2" >"$3" 2>&1 </dev/null || rc=$?
+    rm -rf "$home"
+    return "$rc"
   else
     bash "$ROOT/check.sh" "$1" "$2" >"$3" 2>&1
   fi
@@ -185,12 +201,14 @@ if [ "$EXTERNAL" = 1 ]; then
   case "$ROOT" in *[[:space:]\'\"]*)
     echo "error: $ROOT contains whitespace or quotes, so the grading preload cannot go into NODE_OPTIONS" >&2; exit 3;;
   esac
-  if ! NODE_OPTIONS="$GRADING_NODE_OPTIONS" node -e '
+  PROBE_HOME="$(mktemp -d)" || exit 3
+  if ! grading_env "$PROBE_HOME" node -e '
 let codegen = true; try { new Function("return 1"); } catch { codegen = false; }
 process.exit(codegen || typeof fetch !== "undefined" || typeof WebSocket !== "undefined" ? 1 : 0);' </dev/null >/dev/null 2>&1; then
     echo "error: the grading hardening (no code generation from strings, no network globals) does not take effect with $(node --version 2>/dev/null || echo 'this node'); refusing to run" >&2
-    exit 3
+    rm -rf "$PROBE_HOME"; exit 3
   fi
+  rm -rf "$PROBE_HOME"
 fi
 OUT="${GATE_D_OUT:-$REPO_ROOT/data/gate-d-results.jsonl}"; mkdir -p "$(dirname "$OUT")"
 # Optional pi-only system-prompt variant (INFER-519). GATE_D_PI_APPEND_SYSTEM names a committed file
@@ -518,6 +536,11 @@ PY
   if [ "$EXTERNAL" = 1 ] && [ -z "$special_file" ]; then
     local io_rc=0
     node "$REPO_ROOT/vendor/code-battle-gate-d-r3/io-gate.mjs" "$REPO_ROOT/node_modules" "$T/repo" "$W" >"$CHECK_LOG" 2>&1 </dev/null || io_rc=$?
+    # Defence in depth (Codex review): candidate code naming .git in any case could reach the
+    # unscanned .git directory on a case-insensitive filesystem, so it fails R3-io as well.
+    if [ "$io_rc" = 0 ]; then
+      python3 "$CORPUS_TOOL" git-alias-check --work "$W" >"$CHECK_LOG" 2>&1 </dev/null || io_rc=$?
+    fi
     if [ "$io_rc" -ne 0 ]; then
       if [ "$io_rc" = 1 ] && grep -q '^FAIL\[R3-io\]' "$CHECK_LOG"; then io_failed="R3-io"
       else
@@ -555,11 +578,9 @@ PY
          && cp -R "$W/." "$AT_STOP_W/" && rm -rf "$AT_STOP_W/.git"; then
       # No .git in the copy: R3-io and the scope check never inspect it, so a module placed there
       # could otherwise be imported and executed by the visible tests (Codex review, INFER-521).
-      AT_STOP_JSON="$( cd "$AT_STOP_W" && env -i PATH="$PATH" HOME="$AT_STOP_HOME" TMPDIR="$AT_STOP_HOME" \
-          LANG="${LANG:-C}" GIT_CEILING_DIRECTORIES="$WORKROOT" AT_STOP_CAP_S="${AT_STOP_CAP_S:-120}" \
-          AT_STOP_TOOLCHAIN="$REPO_ROOT/node_modules" TSX_DISABLE_CACHE=1 \
-          NODE_OPTIONS="$GRADING_NODE_OPTIONS" \
-          "$TIMEOUT_BIN" "${AT_STOP_WALL_S:-300}" bash "$ROOT/at-stop.sh" "$T" "$AT_STOP_W" </dev/null 2>/dev/null )" \
+      AT_STOP_JSON="$( cd "$AT_STOP_W" && grading_env "$AT_STOP_HOME" \
+          env AT_STOP_CAP_S="${AT_STOP_CAP_S:-120}" AT_STOP_TOOLCHAIN="$REPO_ROOT/node_modules" \
+          "$TIMEOUT_BIN" -k 10 "${AT_STOP_WALL_S:-300}" bash "$ROOT/at-stop.sh" "$T" "$AT_STOP_W" </dev/null 2>/dev/null )" \
         || AT_STOP_JSON="{}"
     fi
     [ -n "$AT_STOP_W" ] && rm -rf "$AT_STOP_W"
@@ -578,6 +599,16 @@ PY
     if [ "$status" = "arm-error" ]; then exitclass="arm-error"; else exitclass="G0-files"; fi
   elif [ -n "$io_failed" ]; then
     if [ "$status" = "arm-error" ]; then exitclass="arm-error"; else exitclass="$io_failed"; fi
+  elif [ "$EXTERNAL" = 1 ] && [ "$scope_rc" != 0 ]; then
+    # The scope check is authoritative for external tasks (Codex review): check.sh's own G0-files
+    # gate reads a newline-delimited file list and can miss paths this check rejects. A violation
+    # (1) is a model outcome; a check that could not run (2) is a runner failure, never scored.
+    if [ "$scope_rc" = 1 ]; then
+      if [ "$status" = "arm-error" ]; then exitclass="arm-error"; else exitclass="G0-files"; fi
+    else
+      exitclass="grade-error"
+      echo "  [warn] $id: the scope check could not run (exit $scope_rc); the row is a runner failure, not a model result" >&2
+    fi
   else
     local check_rc=0
     run_check "$T" "$W" "$CHECK_LOG" || check_rc=$?
@@ -587,6 +618,10 @@ PY
       # The submission kept check.sh (in practice the oracle calling candidate code) busy past
       # GATE_D_GRADE_CAP_S: a failed run, recorded as such rather than as a gate.
       exitclass="grade-timeout"
+    elif [ "$EXTERNAL" = 1 ] && [ "$check_rc" -ge 125 ] && [ "$check_rc" -le 127 ]; then
+      # timeout or bash could not start the grader: a runner failure, never a model result.
+      exitclass="grade-error"
+      echo "  [warn] $id: the grader could not start (exit $check_rc); the row is a runner failure" >&2
     else
       # Extract the gate id from the `FAIL[G3-tsc]: ...` line (check.sh prints `--- tsc ---`
       # headers BEFORE it, so head -1 would grab the wrong line).
@@ -609,7 +644,7 @@ PY
     GD_CORPUS_REVISION="$CORPUS_REVISION" GD_TASK_REVISION="$task_revision" GD_HOLDOUT="$holdout" \
     GD_TELEMETRY="$([ "$ARM" = pi ] && printf %s "$W/.arm-telemetry.json")" \
     GD_PEEK="$PEEK_JSON" GD_PROMPT_VARIANT="$PROMPT_VARIANT" GD_PROMPT_SHA="$PROMPT_SHA" \
-    GD_EXTERNAL="$EXTERNAL" GD_IDENTITY="$identity" GD_AT_STOP="$AT_STOP_JSON" \
+    GD_EXTERNAL="$EXTERNAL" GD_IDENTITY="$identity" GD_AT_STOP="$AT_STOP_JSON" GD_SEALED_IN_ROOT="${SEALED_COUNT:-0}" \
     python3 -c "import json,os
 row={'arm':os.environ['GD_ARM'],'model':os.environ['GD_MODEL'],'task':os.environ['GD_TASK'],'corpusRevision':os.environ['GD_CORPUS_REVISION'],'taskRevision':os.environ['GD_TASK_REVISION'],'holdout':os.environ['GD_HOLDOUT']=='true','pass':os.environ['GD_PASS']=='true','exitClass':os.environ['GD_EXIT'],'wallS':int(os.environ['GD_WALL'])}
 keys=('turns','toolCalls','promptTokens','completionTokens','modelTurnMs','timedModelTurns','assistantStreamMs','timedAssistantMessages','unparseableLines')
@@ -632,6 +667,8 @@ if os.environ.get('GD_EXTERNAL')=='1':
     # enums, counters and booleans are copied, so the row stays content-blind.
     ident=json.loads(os.environ['GD_IDENTITY'])
     for k in ('corpusRevision','taskRevision','holdout','family','split','trap'): row[k]=ident.get(k)
+    # True only on an owner-accepted unisolated run: the arm could read sealed tasks in the root.
+    row['sealedInRoot']=os.environ.get('GD_SEALED_IN_ROOT','0')!='0'
     def pick(src,spec):
         out={}
         for k,allowed in spec.items():

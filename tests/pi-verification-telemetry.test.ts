@@ -260,3 +260,29 @@ test("wrappers from upstream aae56ca: payloads, exec and timeout options", () =>
   assert.deepEqual(classifyCommand("command -pv tsc").kinds, []);
   assert.deepEqual(classifyCommand("npx -c 'echo npm test'").kinds, []);
 });
+
+test("a newline after && keeps the condition (Codex round 5)", () => {
+  const c = classifyCommand("false &&\nnpm test");
+  assert.deepEqual(c.unconditional, [true, false]);
+  const s = run(turn, start("1", "edit"), end("1", "edit", true), start("2", "bash", "false &&\nnpm test"), end("2", "bash", false));
+  assert.equal(s.testRuns, 0);
+  assert.equal(classifyCommand("npm test |\ntail -5").segmentCount, 1);
+});
+
+test("a compound npx -c payload is no attributable check (Codex round 5)", () => {
+  assert.deepEqual(classifyCommand("npx -c 'npm test; true'").kinds, []);
+  assert.deepEqual(classifyCommand("npx -c 'npm test'").kinds, ["tests"]);
+});
+
+test("a check overlapping another call's edit is not after that edit (Codex round 5)", () => {
+  // The edit call starts first, the test call starts and ends inside it, then the edit lands.
+  const s = run(turn, start("1", "bash", "sed -i 's/a/b/' src/x.ts"), start("2", "bash", "npm test"),
+    end("2", "bash", true), end("1", "bash", true));
+  assert.equal(s.testRuns, 1);
+  assert.equal(s.testsAfterLastEdit, false);
+  assert.equal(s.verificationClass, "checked-before-last-edit-only");
+  // Sequential calls still order normally.
+  const t = run(turn, start("1", "bash", "sed -i 's/a/b/' src/x.ts"), end("1", "bash", true),
+    start("2", "bash", "npm test"), end("2", "bash", true));
+  assert.equal(t.verificationClass, "checked-green-after-last-edit");
+});

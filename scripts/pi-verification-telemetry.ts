@@ -112,6 +112,16 @@ interface CheckRecord {
   kind: CheckKind;
   seq: number;
   outcome: Outcome;
+  /** The tool call and its [start, end] on the event clock, for overlap tests. */
+  call: string;
+  start: number;
+  end: number;
+}
+
+interface EditRecord {
+  call: string;
+  start: number;
+  end: number;
 }
 
 /**
@@ -159,6 +169,12 @@ function splitShell(command: string): {
     if ((c === "&" && next === "&") || (c === "|" && next === "|")) { separators.add(c + next); cut(); lastSep = c + next; i++; continue; }
     if (c === "|") { separators.add("|"); current += c; continue; }
     if (c === "&" && command[i - 1] !== ">" && next !== ">") { separators.add("&"); cut(); lastSep = "&"; continue; } // background
+    if (c === "\n") {
+      // A newline right after `&&`, `||` or `|` continues the command: the condition still holds
+      // for the next line (Codex review).
+      if (current.trim() === "" && (lastSep === "&&" || lastSep === "||")) continue;
+      if (/\|\s*$/.test(current)) { current += " "; continue; }
+    }
     if (c === ";" || c === "\n") { separators.add(c); cut(); lastSep = c; continue; }
     current += c;
   }
@@ -210,7 +226,9 @@ function normalizeSegment(seg: string): string {
     s = s
       .replace(/^[A-Za-z_][A-Za-z0-9_]*=\S*\s+/, "")
       // `npx -c 'npm test'`, `env -S 'npm test'`: the payload is the command that runs (as upstream aae56ca)
-      .replace(/^(npx\s+(-c|--call)|env\s+(-S|--split-string))(\s+|=)('([^']*)'|"([^"]*)")\s*$/, "$6$7")
+      // Only a simple payload is unwrapped: `npx -c 'npm test; true'` exits with the last command's
+      // status, so a compound payload is no attributable check (Codex review).
+      .replace(/^(npx\s+(-c|--call)|env\s+(-S|--split-string))(\s+|=)('([^';|&\n]*)'|"([^";|&\n]*)")\s*$/, "$6$7")
       .replace(/^(pnpm|yarn)\s+exec\s+/, "")
       .replace(/^(env|time|command\s+--)\s+/, "")
       .replace(/^g?timeout\s+((-k|-s|--kill-after|--signal)\s+\S+\s+|-\S+\s+)*\S+\s+/, "")
@@ -312,10 +330,16 @@ export function createVerificationTelemetry() {
   let ambiguousCheckOutcomes = 0;
   const pending = new Map<string, PendingCheck>();
   const pendingMutations = new Map<string, PendingMutation>();
-  const pendingEdits = new Map<string, true>();
+  const pendingEdits = new Map<string, number>();
+  // Event clock: pi can run sibling tool calls concurrently, so a call's start position alone does not
+  // order it against another call that overlaps it (Codex review). Every start and end ticks it.
+  let clock = 0;
+  const callStart = new Map<string, number>();
+  const editCalls: EditRecord[] = [];
   const checks: CheckRecord[] = [];
 
-  function noteEdit(at: number = seq) {
+  function noteEdit(at: number, call: string, start: number, end: number) {
+    editCalls.push({ call, start, end });
     edits++;
     lastEditSeq = Math.max(lastEditSeq, at);
     lastEditTurn = turns;
@@ -330,7 +354,8 @@ export function createVerificationTelemetry() {
       if (type === "turn_start") turns++;
       if (type === "tool_execution_start" && id !== null) {
         seq++;
-        if (tool === "edit" || tool === "write") pendingEdits.set(id, true);
+        callStart.set(id, ++clock);
+        if (tool === "edit" || tool === "write") pendingEdits.set(id, seq);
         if (tool === "bash") {
           const command = object(ev["args"])?.["command"];
           if (typeof command === "string") {
@@ -348,7 +373,12 @@ export function createVerificationTelemetry() {
         }
       }
       if (type === "tool_execution_end" && id !== null) {
-        if (pendingEdits.delete(id) && ev["isError"] === false) noteEdit();
+        const end = ++clock;
+        const start = callStart.get(id) ?? end;
+        callStart.delete(id);
+        const editAt = pendingEdits.get(id);
+        pendingEdits.delete(id);
+        if (editAt !== undefined && ev["isError"] === false) noteEdit(editAt, id, start, end);
         const m = pendingMutations.get(id);
         if (m !== undefined) {
           pendingMutations.delete(id);
@@ -362,7 +392,7 @@ export function createVerificationTelemetry() {
           }
           if (at !== null) {
             bashMutations++;
-            noteEdit(at);
+            noteEdit(at, id, start, end);
           }
         }
         const p = pending.get(id);
@@ -381,7 +411,7 @@ export function createVerificationTelemetry() {
           p.kinds.forEach((kind, i) => {
             // A check that may never have run is not counted as a run (Codex review).
             if (!ran[i]) return;
-            checks.push({ kind, seq: p.positions[i]!, outcome });
+            checks.push({ kind, seq: p.positions[i]!, outcome, call: id, start, end });
           });
         }
       }
@@ -391,7 +421,11 @@ export function createVerificationTelemetry() {
     },
     summary(): VerificationSummary {
       const of = (k: CheckKind) => checks.filter((c) => c.kind === k);
-      const after = (k: CheckKind) => of(k).filter((c) => c.seq > lastEditSeq);
+      // A check counts as after the last edit only if it also overlaps no edit of another call:
+      // a concurrent call may have run against the old workspace (Codex review). Within one bash
+      // call, segment order still decides.
+      const overlapsEdit = (c: CheckRecord) => editCalls.some((e) => e.call !== c.call && e.start < c.end && c.start < e.end);
+      const after = (k: CheckKind) => of(k).filter((c) => c.seq > lastEditSeq && !overlapsEdit(c));
       const last = (xs: CheckRecord[]) => (xs.length === 0 ? null : xs[xs.length - 1]!.outcome);
       const tcAfter = after("typecheck");
       const tsAfter = after("tests");

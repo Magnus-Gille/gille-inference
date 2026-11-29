@@ -249,22 +249,43 @@ class TaskIntegrityError(ExternalCorpusError):
     """A task failed its digest or metadata check while the corpus was enumerated (exit 9)."""
 
 
-def external_tasks(root: Path, manifest: dict[str, Any], include_holdout: bool) -> list[str]:
+def verified_identities(root: Path, manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Digest-verify every listed task once and return its identity, in manifest order.
+
+    The root may hold nothing but the manifest and the listed task directories: a local arm can
+    read every entry in it, so a leftover unlisted (possibly sealed) task would be exposed without
+    being counted (Codex review, INFER-521).
+    """
+    listed = {entry["id"] for entry in manifest["tasks"]}
+    try:
+        names = sorted(os.listdir(root))
+    except OSError as error:
+        raise TaskIntegrityError(f"cannot list {root}: {error}") from error
+    unlisted = [n for n in names if n != EXTERNAL_MANIFEST and n not in listed]
+    if unlisted:
+        raise TaskIntegrityError(
+            f"{root} holds entries the manifest does not list ({', '.join(unlisted[:5])}); "
+            "a local arm could read them, so the root must hold only the listed tasks")
+    out: dict[str, dict[str, Any]] = {}
+    for entry in manifest["tasks"]:
+        try:
+            out[entry["id"]] = verify_external_task(root, manifest, entry["id"], include_holdout=True)
+        except ExternalCorpusError as error:
+            raise TaskIntegrityError(str(error)) from error
+    return out
+
+
+def external_tasks(root: Path, manifest: dict[str, Any], include_holdout: bool,
+                   identities: dict[str, dict[str, Any]] | None = None) -> list[str]:
     """Runnable task ids in manifest order; sealed tasks only with the holdout opt-in.
 
     Every task is digest-verified first and its holdout status read from the verified bytes, so a
     tampered meta.json (for example a validation task re-flagged `holdout: true`) aborts the whole
     enumeration instead of silently shrinking the corpus (Codex review, INFER-521).
     """
-    selected = []
-    for entry in manifest["tasks"]:
-        try:
-            identity = verify_external_task(root, manifest, entry["id"], include_holdout=True)
-        except ExternalCorpusError as error:
-            raise TaskIntegrityError(str(error)) from error
-        if include_holdout or not identity["holdout"]:
-            selected.append(entry["id"])
-    return selected
+    if identities is None:
+        identities = verified_identities(root, manifest)
+    return [t for t, identity in identities.items() if include_holdout or not identity["holdout"]]
 
 
 def verify_external_task(root: Path, manifest: dict[str, Any], task_id: str,
@@ -363,6 +384,29 @@ def scope_violations(task_dir: Path, work_dir: Path) -> list[str]:
     return bad
 
 
+CODE_FILE = re.compile(r"\.(?:[cm]?[jt]s|tsx|jsx)$")
+# A path component spelled .git in any case, inside a string or after a slash. io-gate.mjs (code-battle
+# main aae56ca) skips the root .git by exact name, so on a case-insensitive filesystem `../.GIT/x.ts`
+# would resolve to code it never scanned (Codex review, INFER-521). Defence in depth until the
+# upstream fix (resolved-path allowlist) is re-vendored.
+GIT_COMPONENT = re.compile(r"""(?:^|[/\\'"`])\.git(?:[/\\'"`]|$)""", re.IGNORECASE)
+
+
+def git_alias_references(work_dir: Path) -> list[str]:
+    """Candidate code files that name a .git path component in any spelling (R3-io)."""
+    found = []
+    for rel, path in sorted(_listing(work_dir).items()):
+        if rel in HARNESS_FILES or not CODE_FILE.search(rel) or path.is_symlink():
+            continue
+        try:
+            text = path.read_bytes().decode("utf-8", errors="replace")
+        except OSError as error:
+            raise ExternalCorpusError(f"cannot read {rel}: {error}") from error
+        if any(GIT_COMPONENT.search(line) for line in text.splitlines()):
+            found.append(rel)
+    return found
+
+
 def manifest_sha256(root: Path) -> str:
     return "sha256:" + hashlib.sha256((root / EXTERNAL_MANIFEST).read_bytes()).hexdigest()
 
@@ -381,9 +425,10 @@ def external_main(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
     elif args.command == "sealed-count":
         # How many tasks in the whole root are sealed (digest-verified), selected or not: a local
         # arm can read every sibling task in the root, not only the one it runs.
-        print(sum(1 for t in manifest["tasks"] if t["id"] not in external_tasks(root, manifest, False)))
+        print(sum(1 for identity in verified_identities(root, manifest).values() if identity["holdout"]))
     elif args.command in ("tasks", "describe"):
-        tasks = external_tasks(root, manifest, include)
+        identities = verified_identities(root, manifest)
+        tasks = external_tasks(root, manifest, include, identities)
         if not tasks:
             raise ExternalCorpusError(
                 f"{root} has no runnable tasks; sealed tasks require GATE_D_INCLUDE_HOLDOUT=1")
@@ -397,10 +442,14 @@ def external_main(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
                 "manifestSha256": manifest_sha256(root),
                 "split": manifest.get("split"),
                 "tasks": tasks,
-                "taskRevisions": {t["id"]: t["digest"] for t in manifest["tasks"] if t["id"] in tasks},
+                # Both from the one verification pass, never from a second read of meta.json
+                # (Codex review): resume pairs each digest with the holdout flag of the same bytes.
+                "taskRevisions": {t: identities[t]["taskRevision"] for t in tasks},
                 # Effective sealing per task: the same bytes can be validation in one manifest and
                 # sealed in another, so resume must match this too, not only the digest.
-                "taskHoldout": {t: _is_holdout(manifest, _read_meta(root / t)) for t in tasks},
+                "taskHoldout": {t: identities[t]["holdout"] for t in tasks},
+                # Whether any task in the root is sealed: a local arm could read it (rows record it).
+                "sealedInRoot": sum(1 for i in identities.values() if i["holdout"]),
             }, sort_keys=True))
     elif args.command == "contains":
         if args.task_id is None:
@@ -437,7 +486,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("describe", "revision", "tasks", "contains", "task-metadata",
                                             "verify-task", "root", "manifest-sha256", "scope-check",
-                                            "sealed-count"))
+                                            "sealed-count", "git-alias-check"))
     parser.add_argument("task_id", nargs="?")
     parser.add_argument("--include-holdout", action="store_true")
     parser.add_argument("--revision")
@@ -455,6 +504,17 @@ def main() -> int:
             parser.exit(9, f"error: {error}\n")
         except (ValueError, OSError) as error:
             parser.exit(2, f"error: {error}\n")
+    if args.command == "git-alias-check":
+        # git-alias-check --work <WORKDIR>: exit 1 (FAIL[R3-io]) when candidate code names .git.
+        if args.work is None:
+            parser.error("git-alias-check requires --work")
+        try:
+            bad = git_alias_references(Path(args.work))
+        except (ValueError, OSError) as error:
+            parser.exit(2, f"error: {error}\n")
+        for rel in bad:
+            print(f"FAIL[R3-io]: {rel} names a .git path (never scanned by the gate)")
+        return 1 if bad else 0
     if args.command == "scope-check":
         # scope-check <TASKDIR> --work <WORKDIR>: exit 0 when only declared targets changed.
         if args.task_id is None or args.work is None:

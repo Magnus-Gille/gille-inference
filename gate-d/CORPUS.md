@@ -74,8 +74,10 @@ Contract:
   aborts. The post-run checks must reproduce the pre-run identity exactly. Empty directories and file
   modes are outside the digest, as in the generator. There is no automatic restore for an external
   root: regenerate it (`generate.py --check-manifest` shows drift).
-- **Enumeration.** Listing the corpus digest-verifies every task first and reads its holdout
-  status from the verified bytes, so a tampered `meta.json` (for example a validation task
+- **Enumeration.** The root may hold only `corpus-manifest.json` and the listed task directories;
+  anything else (for example a leftover sealed task) aborts with exit 9, since a local arm could read
+  it. Listing the corpus digest-verifies every task once and takes each digest and holdout status
+  from that one pass, so a tampered `meta.json` (for example a validation task
   re-flagged `holdout: true`) aborts with exit 9 instead of silently shrinking the corpus.
 - **Sealing.** A task is sealed when its `meta.json` says `holdout: true` or the manifest's split is
   `sealed`. Sealed tasks need `GATE_D_INCLUDE_HOLDOUT=1` (code-loop: `--include-holdout`), are left
@@ -85,8 +87,9 @@ Contract:
   seed), `run.sh` and `sweep.sh` refuse any task root that holds a sealed task, even with the opt-in
   and even when only validation tasks are selected (the arm could read the sealed tasks next to its
   own, so a mixed root is not safer than a sealed one);
-  `GATE_D_ACCEPT_UNISOLATED_SEALED=1` overrides that only on an explicit owner decision, and such
-  rows must be reported as unisolated. The code-loop runner is not affected: its arm runs remotely
+  `GATE_D_ACCEPT_UNISOLATED_SEALED=1` overrides that only on an explicit owner decision. Such
+  rows carry `sealedInRoot: true` (every external row has the field), and resume and summaries
+  key on it, so they never pool with rows from a root that held no sealed task. The code-loop runner is not affected: its arm runs remotely
   and receives only the seed files.
 - **Identity.** Rows take `corpusRevision`, `holdout`, `family`, `split` and `trap` from the
   digest-verified `meta.json`, and record the manifest digest as `taskRevision`. The external
@@ -119,13 +122,24 @@ Contract:
   Why a preload and not `--no-experimental-fetch`: Node 24 rejects that flag as an invalid
   negation (fetch is stable there), so every node process would fail to start; the preload is
   the corpus's own (code-battle#15). Both runners probe the hardening at startup and
-  refuse to run (exit 3) if code generation or a network global still works. `check.sh` is capped
+  refuse to run (exit 3) if code generation or a network global still works. The probe, at-stop
+  and `check.sh` all run in one explicit environment (`PATH`, a throwaway `HOME`/`TMPDIR`, `LANG`,
+  exactly these `NODE_OPTIONS`): an inherited `NODE_OPTIONS` could add a preload that undoes the
+  hardening, and no runner credential reaches candidate code. `GATE_D_GRADE_CAP_S` must be a
+  positive whole number, checked before any arm runs. Until code-battle#16 (a resolved-path
+  allowlist in io-gate.mjs) is re-vendored, R3-io also fails candidate code that names a `.git`
+  path component in any case (`git-alias-check`), since a case-insensitive filesystem would
+  resolve `../.GIT/x.ts` to the directory the gate skips. `check.sh` is capped
   at `GATE_D_GRADE_CAP_S` (default 600 s; the process group is killed), and a hung oracle records
   `exitClass: "grade-timeout"`. Its log lives in the runner's work root, not in the work dir, where
   the arm could have planted a FIFO. Why not run the
   gate for r1/r2 too: their recorded results were graded without it, and adding it there would
   change what an r1 pass means. Code-loop rows record it as `io_gate` (`pass`, `R3-io`,
   `R3-io-error`).
+- **Scope.** For external tasks the runner's own scope check decides `G0-files`, and `check.sh` is
+  not run on a violation: `check.sh` reads a newline-delimited file list and can miss paths this
+  check rejects. A scope check or grader that cannot run records `grade-error`, a runner failure
+  that resume and summaries skip, like `R3-io-error`.
 - **Special files.** A FIFO, socket or device in the work dir is never read: the scope check runs
   first, and the run fails `G0-files` without R3-io, at-stop or `check.sh` (a read could block
   outside every timeout), and the pi
