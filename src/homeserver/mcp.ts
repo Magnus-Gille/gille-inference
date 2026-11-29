@@ -1122,15 +1122,17 @@ export async function runChatCompletion(
   // INFER-525: one rollback for an item that never ran. Attempts BOTH reconciliations even if
   // the first throws (e.g. SQLITE_BUSY) and records a failed refund without content.
   const rollbackUnrun = (): void => {
+    // Content-free recovery detail: request id, key alias and the reserved token estimate.
+    const detail = { request_id: inferenceRequestId, alias: principal.alias, reserved_tokens: estTokens };
     try {
       releaseReserve();
     } catch (error) {
-      console.warn("ask rollback: credit refund failed", { reason: error instanceof Error ? error.name : "unknown" });
+      console.warn("ask rollback: credit refund failed", { ...detail, reason: error instanceof Error ? error.name : "unknown" });
     }
     try {
       recordUsage(principal.alias, 0, Date.now(), reservation);
     } catch (error) {
-      console.warn("ask rollback: quota reconciliation failed", { reason: error instanceof Error ? error.name : "unknown" });
+      console.warn("ask rollback: quota reconciliation failed", { ...detail, reason: error instanceof Error ? error.name : "unknown" });
     }
   };
 
@@ -1159,10 +1161,9 @@ export async function runChatCompletion(
         traceErrorClass: "client_closed",
       };
     }
-    releaseReserve();
-    // M1: roll back the daily reservation the quota check already debited — this request never
-    // ran, so it must not consume the caller's daily budget.
-    recordUsage(principal.alias, 0, Date.now(), reservation);
+    // M1: roll back the credit and daily reservations — this request never ran, so it must not
+    // consume the caller's budget (both attempted even if one write fails).
+    rollbackUnrun();
     if (err instanceof AdmissionRejected) {
       // Mirror the HTTP path: an admission reject (503 busy) increments the per-lane rejection
       // counter and logs a content-blind "/mcp/ask" busy row.
@@ -1188,14 +1189,12 @@ export async function runChatCompletion(
     const memoryRejection = await admitHostMemory(cfg.hostMemoryAdmission, args.model, hostMemoryAdmission, canonModel)
       .catch((err: unknown) => {
         release();
-        releaseReserve();
-        recordUsage(principal.alias, 0, Date.now(), reservation);
+        rollbackUnrun();
         throw err;
       });
     if (memoryRejection !== null) {
       release();
-      releaseReserve();
-      recordUsage(principal.alias, 0, Date.now(), reservation);
+      rollbackUnrun();
       recordRequest({
         model: canonModel,
         outcome: "memory_refused",
@@ -1246,7 +1245,11 @@ export async function runChatCompletion(
   const ownerLog = shouldCaptureOwnerContent(cfg.ownerRequestLog, principal);
   const callStart = Date.now();
 
-  if (isOwnerExposure) {
+  // INFER-525 (Codex round 5): the exposure fingerprint is recorded only once dispatch has
+  // started (below), so an item refused by the final authorization check leaves no exposure row,
+  // and no database write sits between that check and dispatch.
+  const recordExposure = (): void => {
+    if (!isOwnerExposure) return;
     recordMessageTaskExposuresBestEffort({
       messages: args.exposureTaskText !== undefined
         ? [{ role: "user", content: args.exposureTaskText }]
@@ -1257,7 +1260,7 @@ export async function runChatCompletion(
       // #487: a suppressed call records only a keyed fingerprint (never an unkeyed digest).
       ...(args.contentCapture === "suppressed" ? { contentCapture: "suppressed" as const } : {}),
     });
-  }
+  };
 
   let authorizedNow = true;
   try {
@@ -1294,7 +1297,7 @@ export async function runChatCompletion(
   let metricPrompt: number | null = null;
   let metricCompletion: number | null = null;
   try {
-    const upstream = await fetch(`${cfg.lmStudioBaseUrl}/chat/completions`, {
+    const upstreamPromise = fetch(`${cfg.lmStudioBaseUrl}/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json", ...currentTraceHeaders() },
       // #8: a single completion only — the MCP path never forwards an `n` parameter, so it cannot
@@ -1312,6 +1315,10 @@ export async function runChatCompletion(
       }),
       signal: AbortSignal.timeout(cfg.callTimeoutMs),
     });
+    // Dispatch has been initiated: record the exposure before awaiting the result, so it is
+    // still recorded when the upstream call later fails.
+    recordExposure();
+    const upstream = await upstreamPromise;
     const text = await upstream.text();
 
     if (upstream.status >= 500) failureBackoff?.recordFailure(args.model, "upstream_http_error");
