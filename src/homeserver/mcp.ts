@@ -48,7 +48,7 @@ import {
 } from "./blind-context.js";
 import { codeLoopToolDefs, isCodeLoopToolName } from "./code-loop.js";
 import { handleCodeLoopTool } from "./code-loop-runtime.js";
-import { recordMessageTaskExposuresBestEffort } from "./task-exposure.js";
+import { noteTaskExposureCaptureFailure, recordMessageTaskExposuresBestEffort } from "./task-exposure.js";
 import {
   allowAdoptionEvidenceReportForPrincipal,
   parseAdoptionEvidence,
@@ -1323,6 +1323,8 @@ export async function runChatCompletion(
       // Never orphan the in-flight request: the recorder is best-effort and handles its own
       // SQLite errors; anything escaping it is logged content-free and the call proceeds.
       console.warn("ask exposure record failed", { request_id: inferenceRequestId, reason: error instanceof Error ? error.name : "unknown" });
+      // Codex round 7: a dispatched task must never look covered when its capture did not land.
+      noteTaskExposureCaptureFailure();
     }
     const upstream = await upstreamPromise;
     const text = await upstream.text();
@@ -1471,12 +1473,22 @@ export async function runChatCompletion(
     inflight.dec(principal.alias);
     inflightDec(principal.tier);
     // M1: reconcile the exact admitted quota event + daily delta via the reservation handle.
-    recordUsage(principal.alias, actualTokens, Date.now(), reservation);
+    // Codex round 7: quota and credit reconciliation are attempted independently, so a failed
+    // quota write never skips the credit reconciliation (and vice versa).
+    try {
+      recordUsage(principal.alias, actualTokens, Date.now(), reservation);
+    } catch (error) {
+      console.error("ask quota reconciliation failed", { request_id: inferenceRequestId, alias: principal.alias, reason: error instanceof Error ? error.name : "unknown" });
+    }
     let creditsCharged = 0;
     if (principal.keyHash !== null) {
-      if (creditReserved) reconcileCredits(principal.keyHash, estTokens, actualTokens);
-      else recordCreditUsage(principal.keyHash, actualTokens);
-      creditsCharged = actualTokens;
+      try {
+        if (creditReserved) reconcileCredits(principal.keyHash, estTokens, actualTokens);
+        else recordCreditUsage(principal.keyHash, actualTokens);
+        creditsCharged = actualTokens;
+      } catch (error) {
+        console.error("ask credit reconciliation failed", { request_id: inferenceRequestId, alias: principal.alias, reason: error instanceof Error ? error.name : "unknown" });
+      }
     }
     const totalMs = Date.now() - callStart;
     const ok = actualTokens > 0;
@@ -1853,10 +1865,10 @@ async function callTool(
       minP,
       ...(contentCapture === "suppressed" ? { contentCapture } : {}),
       ...(ctx.signal === undefined ? {} : { abortSignal: ctx.signal }),
-      // Final pre-dispatch check for EVERY ask (Codex round 6): a batch item re-checks its
-      // credential, and any ask carrying key-granted attachments re-checks that the grant is unchanged.
+      // Final pre-dispatch check (Codex rounds 6–7): a batch item, and any ask carrying key-granted
+      // attachments, re-checks its exact credential; the latter also re-checks the grant is unchanged.
       ...(ctx.signal !== undefined || (filesAccess?.mode === "key" && files !== undefined && files.length > 0) ? {
-        stillAuthorized: () => (ctx.signal === undefined || safeCredentialCheck(ctx.principal))
+        stillAuthorized: () => safeCredentialCheck(ctx.principal)
           && (filesAccess?.mode !== "key" || files === undefined || files.length === 0
             || JSON.stringify(getKeyFileRootsByHash(ctx.principal.keyHash)) === JSON.stringify(filesAccess.roots)),
       } : {}),

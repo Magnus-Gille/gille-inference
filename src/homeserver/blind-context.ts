@@ -617,11 +617,12 @@ const SENSITIVE_FILE_PATTERNS: readonly RegExp[] = [
 ];
 /**
  * Content backstop: private-key blocks and the most common bearer-token shapes, including this
- * gateway's own `hs_owner_` / `hs_guest_` keys. Not exhaustive — roots must still be clean mirrors.
+ * gateway's own `hs_owner_` / `hs_guest_` keys and its OAuth access/refresh/code tokens
+ * (`hs_oat_`, `hs_ort_`, `hs_oac_`, `hs_ocn_`). Not exhaustive — roots must still be clean mirrors.
  */
 const SENSITIVE_CONTENT_PATTERNS: readonly RegExp[] = [
   /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/,
-  /\bhs_(?:owner|guest)_[A-Za-z0-9_-]{20,}/,
+  /\bhs_(?:owner|guest|oat|ort|oac|ocn)_[A-Za-z0-9_-]{20,}/,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}/,
   /\bgithub_pat_[A-Za-z0-9_]{30,}/,
   /\bsk-(?:proj-|ant-|or-)?[A-Za-z0-9_-]{24,}/,

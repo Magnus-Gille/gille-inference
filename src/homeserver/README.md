@@ -686,7 +686,7 @@ and similar, `id_rsa*`/`id_ed25519*`, `authorized_keys`, `.npmrc`/`.pypirc`/`.ne
 `kubeconfig*`, `service-account*.json`, `STATUS.md`, `*.sqlite`/`*.db` and WAL/SHM
 siblings). Directory components are checked from the server root, not from the key's narrower root. A file
 with more than one hard link is refused (the other name may be a denylisted one). Content with a
-PEM `PRIVATE KEY` block or a common bearer-token shape (`hs_owner_`/`hs_guest_`, GitHub, OpenAI,
+PEM `PRIVATE KEY` block or a common bearer-token shape (`hs_owner_`/`hs_guest_`, the gateway's OAuth `hs_oat_`/`hs_ort_`/`hs_oac_`/`hs_ocn_` tokens, GitHub, OpenAI,
 Anthropic, OpenRouter, Slack, AWS access key ids, Google API keys) is refused
 (`sensitive_content`). After the open, the descriptor's kernel path (`/proc/self/fd/N`) is
 re-checked against the roots and the denylist as defence in depth (the stable-tree requirement is

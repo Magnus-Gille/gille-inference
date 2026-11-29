@@ -13,6 +13,7 @@ import { initDb } from "../src/db.js";
 let upstream: Server;
 let upstreamHits = 0;
 let lastUpstreamBody = "";
+let releaseHeld: (() => void) | null = null;
 let gatewayPort = 0;
 let stopGateway: (() => Promise<void>) | null = null;
 let keystore: typeof import("../src/homeserver/keystore.js");
@@ -49,6 +50,7 @@ beforeAll(async () => {
   symlinkSync(join(outside, "passwd"), join(repoA, "src", "escape.txt"));
   writeFileSync(join(repoA, "src", "token.txt"), "auth = ghp_abcdefghijklmnopqrstuvwxyz0123456789AB\n");
   writeFileSync(join(repoA, ".env-production"), "SECRET-CANARY");
+  writeFileSync(join(repoA, "src", "oauth-debug.md"), '{"access_token":"hs_oat_abcdefghijklmnopqrstuvwxyz0123456789ABCD","refresh_token":"hs_ort_abcdefghijklmnopqrstuvwxyz0123456789ABCD"}\n');
   linkSync(join(repoA, ".env"), join(repoA, "src", "innocent.txt"));
   mkdirSync(join(globalRoot, "mirror", ".git"), { recursive: true });
   writeFileSync(join(globalRoot, "mirror", ".git", "config"), "SECRET-CANARY");
@@ -72,9 +74,12 @@ beforeAll(async () => {
     }
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
-    req.on("end", () => {
+    req.on("end", async () => {
       upstreamHits++;
       lastUpstreamBody = Buffer.concat(chunks).toString();
+      if (lastUpstreamBody.includes("HOLD-UPSTREAM")) {
+        await new Promise<void>((resolve) => { releaseHeld = resolve; });
+      }
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({
         id: "cmpl-1",
@@ -89,7 +94,7 @@ beforeAll(async () => {
   process.env["LMSTUDIO_BASE_URL"] = `http://127.0.0.1:${upstreamPort}/v1`;
   process.env["HOMESERVER_HOST"] = "127.0.0.1";
   process.env["HOMESERVER_PORT"] = "0";
-  process.env["HOMESERVER_MAX_INFLIGHT"] = "2";
+  process.env["HOMESERVER_MAX_INFLIGHT"] = "1";
   process.env["HOMESERVER_PER_REQUEST_MAX_TOKENS"] = "256";
   process.env["HOMESERVER_BLIND_CONTEXT_ROOTS"] = globalRoot;
   process.env["HOMESERVER_REQUEST_LOG"] = "off";
@@ -107,10 +112,12 @@ beforeAll(async () => {
   keys["guest"] = mint("guest-inference", "guest", "inference");
   keys["gitgrant"] = mint("ask-gitgrant", "owner", "ask");
   keys["moving"] = mint("ask-moving", "owner", "ask");
+  keys["queued"] = mint("ask-queued", "owner", "ask");
   keystore.setKeyFileRoots("ask-granted", [repoA]);
   keystore.setKeyFileRoots("ask-escaping", [outside]);
   keystore.setKeyFileRoots("ask-gitgrant", [join(globalRoot, "mirror", ".git")]);
   keystore.setKeyFileRoots("ask-moving", [join(globalRoot, "real-1")]);
+  keystore.setKeyFileRoots("ask-queued", [repoA]);
 
   const gw = await import("../src/homeserver/gateway.js");
   const handle = await gw.startGateway();
@@ -192,6 +199,7 @@ describe("INFER-524 enforcement", () => {
     ["terraform state", () => join(repoA, "src", "prod.tfstate"), /never attached/],
     ["private-key content", () => join(repoA, "src", "fixture.txt"), /private key or credential token/],
     ["a bearer token in content", () => join(repoA, "src", "token.txt"), /private key or credential token/],
+    ["the gateway's own OAuth tokens in content", () => join(repoA, "src", "oauth-debug.md"), /private key or credential token/],
     [".env-production", () => join(repoA, ".env-production"), /never attached/],
     ["a hard link to a secret", () => join(repoA, "src", "innocent.txt"), /hard link/],
     ["a nonexistent path (same message as outside)", () => join(repoA, "src", "missing.txt"), /not an attachable file/],
@@ -222,6 +230,23 @@ describe("INFER-524 enforcement", () => {
 });
 
 describe("INFER-524 grant lifecycle", () => {
+  it("a standalone ask queued for admission is refused if its key is revoked while waiting (Codex round 7)", async () => {
+    const holder = rpc(keys["agent"]!, "tools/call", { name: "ask", arguments: { model: "mellum", prompt: "HOLD-UPSTREAM" } });
+    for (let i = 0; i < 100 && releaseHeld === null; i++) await new Promise((r) => setTimeout(r, 20));
+    expect(releaseHeld).not.toBeNull();
+    const hitsWhileHeld = upstreamHits;
+    const queued = ask(keys["queued"]!, [join(repoA, "src", "main.ts")]);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(keystore.revokeKey("ask-queued")).toBe(true);
+    releaseHeld!();
+    releaseHeld = null;
+    await holder;
+    const body = await queued;
+    expect(body.result.isError).toBe(true);
+    expect(upstreamHits).toBe(hitsWhileHeld);
+    expect(JSON.stringify(body)).not.toMatch(/CANARY/);
+  });
+
   it("rejects relative roots, guests and unknown aliases", () => {
     expect(() => keystore.setKeyFileRoots("ask-granted", ["relative/path"])).toThrow(/absolute/);
     expect(() => keystore.setKeyFileRoots("guest-inference", [repoA])).toThrow(/owner-tier/);
