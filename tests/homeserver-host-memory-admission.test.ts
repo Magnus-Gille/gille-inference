@@ -336,8 +336,19 @@ describe("readHostMemory", () => {
     }));
     expect(r).toEqual({
       ok: true,
-      memory: { memTotalBytes: 1024 ** 3, memAvailableBytes: 512 * 1024 ** 2, cmaFreeBytes: 1024 * 1024, gttUsedBytes: 1234, gttTotalBytes: 5678 },
+      memory: { memTotalBytes: 1024 ** 3, memAvailableBytes: 512 * 1024 ** 2, cmaFreeBytes: 1024 * 1024, gttUsedBytes: 1234, gttTotalBytes: 5678, gttDeviceCount: 1 },
     });
+  });
+
+  it("reports the first GTT pair and counts every card that exposes one", async () => {
+    const r = await readHostMemory(files({
+      "/proc/meminfo": meminfo,
+      "/sys/class/drm/card0/device/mem_info_gtt_used": "1\n",
+      "/sys/class/drm/card0/device/mem_info_gtt_total": "2\n",
+      "/sys/class/drm/card2/device/mem_info_gtt_used": "1234\n",
+      "/sys/class/drm/card2/device/mem_info_gtt_total": "5678\n",
+    }));
+    expect(r.ok && r.memory).toMatchObject({ gttUsedBytes: 1, gttTotalBytes: 2, gttDeviceCount: 2 });
   });
 
   it("absent CmaFree line gives null", async () => {

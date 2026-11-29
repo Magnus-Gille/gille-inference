@@ -57,6 +57,11 @@ export interface HostMemorySnapshot {
   cmaFreeBytes: number | null;
   gttUsedBytes: number | null;
   gttTotalBytes: number | null;
+  /**
+   * How many DRM cards expose a readable GTT pair (INFER-355). The reported pair is the first;
+   * with more than one, which card serves the models is unknown. Absent from injected readers.
+   */
+  gttDeviceCount?: number;
 }
 
 export interface HostMemoryDecision {
@@ -290,21 +295,29 @@ export async function readHostMemory(
   const cmaFreeBytes = meminfoBytes(meminfo, "CmaFree");
   let gttUsedBytes: number | null = null;
   let gttTotalBytes: number | null = null;
+  let gttDeviceCount = 0;
+  // Scan every card: the first readable pair is reported, and the count tells GPU attribution
+  // whether that pair is unambiguously the serving device.
   for (let card = 0; card < MAX_DRM_CARDS; card++) {
     const dir = `/sys/class/drm/card${card}/device`;
     try {
       const used = parseByteInteger(await readFile(`${dir}/mem_info_gtt_used`));
       const total = parseByteInteger(await readFile(`${dir}/mem_info_gtt_total`));
       if (used !== null && total !== null) {
-        gttUsedBytes = used;
-        gttTotalBytes = total;
-        break;
+        gttDeviceCount += 1;
+        if (gttUsedBytes === null) {
+          gttUsedBytes = used;
+          gttTotalBytes = total;
+        }
       }
     } catch {
       // Absent card or GTT file: GTT is calibration evidence only, so keep scanning.
     }
   }
-  return { ok: true, memory: { memTotalBytes, memAvailableBytes, cmaFreeBytes, gttUsedBytes, gttTotalBytes } };
+  return {
+    ok: true,
+    memory: { memTotalBytes, memAvailableBytes, cmaFreeBytes, gttUsedBytes, gttTotalBytes, gttDeviceCount },
+  };
 }
 
 // ─── Orchestration ───────────────────────────────────────────────────────────────────

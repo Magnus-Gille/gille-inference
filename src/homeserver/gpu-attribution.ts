@@ -36,7 +36,8 @@ export type GpuAttributionReason =
   | "residency_unknown"
   | "residency_transition"
   | "estimate_missing"
-  | "estimate_inconsistent";
+  | "estimate_inconsistent"
+  | "gtt_device_ambiguous";
 
 export interface GpuAttribution {
   status: GpuAttributionStatus;
@@ -63,8 +64,8 @@ export interface GpuAttribution {
    * What "residency did not change around the counter read" rests on: identical ready model ids in
    * both snapshots. llama-swap exposes no residency generation, so a reload under the same id or a
    * model that starts and exits between the snapshots is not detected; the bounds are estimates
-   * conditional on stable residency. The counter is the first DRM card exposing GTT, which assumes
-   * a single serving GPU (true on the M5).
+   * conditional on stable residency. With more than one GTT-capable card the result is
+   * `gtt_device_ambiguous`, because the serving card is not identified.
    */
   residencyCheck: "model_ids_only";
 }
@@ -83,6 +84,8 @@ export interface GpuAttributionInput {
   peakBytesByModel: ReadonlyMap<string, number>;
   gttMinBytesByModel: ReadonlyMap<string, number>;
   baselineBytes?: number;
+  /** DRM cards exposing a GTT pair; more than one means the serving card's counter is not known. */
+  gttDeviceCount?: number;
 }
 
 function unknown(reason: GpuAttributionReason, baselineBytes: number, residentWithoutEstimate: number | null = null): GpuAttribution {
@@ -124,6 +127,7 @@ export function attributeGpuMemory(input: GpuAttributionInput): GpuAttribution {
       : DEFAULT_GPU_UNATTRIBUTED_BASELINE_BYTES;
   const used = input.gttUsedBytes;
   if (used === null || !Number.isSafeInteger(used) || used < 0) return unknown("gtt_unavailable", baselineBytes);
+  if (input.gttDeviceCount !== undefined && input.gttDeviceCount > 1) return unknown("gtt_device_ambiguous", baselineBytes);
   if (input.residentBefore === null || input.residentAfter === null) return unknown("residency_unknown", baselineBytes);
   const before = settledReady(input.residentBefore);
   const after = settledReady(input.residentAfter);
@@ -213,7 +217,9 @@ export function parseGpuModelGttMinBytes(raw: string | undefined): { gttMin: Map
     const trimmed = entry.trim();
     if (trimmed === "") continue;
     const eq = trimmed.lastIndexOf("=");
-    const name = eq > 0 ? trimmed.slice(0, eq).trim() : "";
+    // A bare id (no "=") still names a model: it counts as an invalid entry for that id, so a
+    // duplicate like "a=8,a" discards both instead of keeping the first value.
+    const name = eq > 0 ? trimmed.slice(0, eq).trim() : eq === -1 ? trimmed : "";
     if (name === "") {
       invalid.push("(unnamed)");
       continue;
@@ -224,7 +230,7 @@ export function parseGpuModelGttMinBytes(raw: string | undefined): { gttMin: Map
       continue;
     }
     seen.add(name);
-    const text = trimmed.slice(eq + 1).trim();
+    const text = eq === -1 ? "" : trimmed.slice(eq + 1).trim();
     const bytes = text === "" ? NaN : Math.round(Number(text) * GIB);
     if (!Number.isSafeInteger(bytes) || bytes <= 0) {
       invalid.push(name);

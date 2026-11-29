@@ -721,14 +721,20 @@ function narrowHostMemory(result: HostMemoryReadResult): HostMemoryResponse {
   };
 }
 
-async function readHostMemoryForResidency(reader: () => Promise<HostMemoryReadResult>): Promise<HostMemoryResponse> {
+async function readHostMemoryForResidency(
+  reader: () => Promise<HostMemoryReadResult>,
+): Promise<{ response: HostMemoryResponse; gttDeviceCount: number | null }> {
   try {
-    return narrowHostMemory(await reader());
+    const result = await reader();
+    return {
+      response: narrowHostMemory(result),
+      gttDeviceCount: result.ok ? (result.memory.gttDeviceCount ?? null) : null,
+    };
   } catch (err) {
     // Diagnostics must remain content-blind and available even if the best-effort reader throws.
     const name = err instanceof Error ? err.name : typeof err;
     console.warn("[model-residency] host memory reader failed", /^[A-Za-z]{1,40}$/.test(name) ? name : "unknown");
-    return narrowHostMemory({ ok: false, error: "host memory reader failed" });
+    return { response: narrowHostMemory({ ok: false, error: "host memory reader failed" }), gttDeviceCount: null };
   }
 }
 
@@ -769,7 +775,7 @@ async function readModelResidency(
   readAdmission: () => AdmissionState,
   attribution: { peakBytesByModel: ReadonlyMap<string, number>; gttMinBytesByModel: ReadonlyMap<string, number>; baselineBytes?: number },
 ): Promise<ModelResidencyResponse> {
-  const handlerStartedAtMs = Date.now();
+  const handlerStartedAtMs = performance.now(); // monotonic: a clock rewind must not extend the budget
   const resourceEvidence = await readResourceEvidence(admissionMode, readOom);
   let running: Awaited<ReturnType<typeof getRunningSnapshot>>;
   try {
@@ -814,12 +820,12 @@ async function readModelResidency(
             : { ts: use.ts, route: use.route, outcome: use.outcome },
     };
   });
-  const hostMemory = await readHostMemoryForResidency(readMemory);
+  const { response: hostMemory, gttDeviceCount } = await readHostMemoryForResidency(readMemory);
   // Re-observe residency after the counter read so a swap during the read is not attributed.
   let runningAfter: Awaited<ReturnType<typeof getRunningSnapshot>> | null = null;
   const probeBudgetMs = Math.min(
     RESIDENCY_REOBSERVATION_TIMEOUT_MS,
-    RESIDENCY_ATTRIBUTION_BUDGET_MS - (Date.now() - handlerStartedAtMs),
+    RESIDENCY_ATTRIBUTION_BUDGET_MS - (performance.now() - handlerStartedAtMs),
   );
   if (hostMemory.gttUsedBytes !== null && probeBudgetMs > 0) {
     // The deadline covers the whole call including body parsing: fetchWithTimeout stops timing
@@ -841,9 +847,12 @@ async function readModelResidency(
       runningAfter = null;
     } finally {
       if (timer !== undefined) clearTimeout(timer);
+      // A non-2xx answer returns before its body is read; abort so no connection is left open.
+      probe.abort();
     }
   }
   const gpuAttribution = attributeGpuMemory({
+    ...(gttDeviceCount === null ? {} : { gttDeviceCount }),
     gttUsedBytes: hostMemory.gttUsedBytes,
     residentBefore: running,
     residentAfter: runningAfter,

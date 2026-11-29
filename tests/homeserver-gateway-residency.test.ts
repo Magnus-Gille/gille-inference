@@ -17,6 +17,9 @@ let stallRunningCall: number | null = null;
 let runningCalls = 0;
 /** Delay before the first /running answer, to exhaust the attribution budget. */
 let slowFirstRunningMs = 0;
+/** Status for the stalled call; a non-2xx status returns to the caller before its body is read. */
+let stallRunningStatus = 200;
+let stalledConnectionClosed = false;
 let gatewayPort = 0;
 let stopGateway: (() => Promise<void>) | null = null;
 let adminKey = "";
@@ -50,7 +53,8 @@ function startUpstream(): Promise<void> {
         return;
       }
       if (stallRunningCall === runningCalls) {
-        res.writeHead(200, { "content-type": "application/json" });
+        res.on("close", () => { stalledConnectionClosed = true; });
+        res.writeHead(stallRunningStatus, { "content-type": "application/json" });
         res.write('{"running":[');
         return;
       }
@@ -123,6 +127,8 @@ beforeEach(() => {
   stallRunningCall = null;
   runningCalls = 0;
   slowFirstRunningMs = 0;
+  stallRunningStatus = 200;
+  stalledConnectionClosed = false;
   runningStatus = 200;
   runningModels = [];
   hostMemory = {
@@ -234,6 +240,17 @@ describe("GET /models/residency", () => {
     expect(body.models).toEqual([]);
     expect(body.hostMemory).toBeDefined();
     expect(body.gpuAttribution).toMatchObject({ status: "unknown", reason: "residency_unknown" });
+  }, 10_000);
+
+  it("closes a second probe whose non-2xx body stalls", async () => {
+    runningModels = [];
+    stallRunningCall = 2;
+    stallRunningStatus = 503;
+    const response = await getResidency(monitorKey);
+    const body = await response.json() as { gpuAttribution: Record<string, unknown> };
+    expect(body.gpuAttribution).toMatchObject({ status: "unknown", reason: "residency_unknown" });
+    for (let i = 0; i < 50 && !stalledConnectionClosed; i++) await new Promise((r) => setTimeout(r, 20));
+    expect(stalledConnectionClosed).toBe(true);
   }, 10_000);
 
   it("skips the second snapshot when a slow first one used the attribution budget", async () => {
