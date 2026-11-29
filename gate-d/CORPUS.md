@@ -126,10 +126,11 @@ Contract:
   and `check.sh` all run in one explicit environment (`PATH`, a throwaway `HOME`/`TMPDIR`, `LANG`,
   exactly these `NODE_OPTIONS`): an inherited `NODE_OPTIONS` could add a preload that undoes the
   hardening, and no runner credential reaches candidate code. `GATE_D_GRADE_CAP_S` must be a
-  positive whole number, checked before any arm runs. Until code-battle#16 (a resolved-path
-  allowlist in io-gate.mjs) is re-vendored, R3-io also fails candidate code that names a `.git`
-  path component in any case (`git-alias-check`), since a case-insensitive filesystem would
-  resolve `../.GIT/x.ts` to the directory the gate skips. `check.sh` is capped
+  positive whole number, checked before any arm runs. io-gate.mjs (code-battle `c4c3373`, #16)
+  accepts an import only when it resolves exactly to a file it scanned, so a case, Unicode or 8.3
+  alias of the skipped `.git` is refused. As defence in depth the runner's `git-alias-check` also
+  fails R3-io when any code file sits under the work dir's `.git` or candidate code names a `.git`
+  path component in any case. `check.sh` is capped
   at `GATE_D_GRADE_CAP_S` (default 600 s; the process group is killed), and a hung oracle records
   `exitClass: "grade-timeout"`. Its log lives in the runner's work root, not in the work dir, where
   the arm could have planted a FIFO. Why not run the
@@ -168,13 +169,13 @@ Contract:
   requires. A refused start still writes a row, so the task is re-verified before that row is
   written, as after a normal run.
 
-The corpus scripts the runners use are pinned copies of code-battle main `aae56ca` in this
+The corpus scripts the runners use are pinned copies of code-battle main `c4c3373` (io-gate.mjs) and `aae56ca` (at-stop.sh, no-net.mjs; unchanged since) in this
 repository rather than code loaded from the task root, because the manifest pins task directories,
 not scripts. Re-copy them when CBATTLE-14 changes the originals; tests check each provenance claim.
 
 | Copy | Original | Local changes |
 | --- | --- | --- |
-| `vendor/code-battle-gate-d-r3/io-gate.mjs` | `gate-d-r3/io-gate.mjs`, sha256 `7858ef61bef62d40ac9a57d193c3a206836d6982fa8c101801cfd09e4dc36030` | none (byte-identical) |
+| `vendor/code-battle-gate-d-r3/io-gate.mjs` | `gate-d-r3/io-gate.mjs`, sha256 `09f4c0f69642673b2cec0408545529428272ca352c2eee2b85a95e7cf4cecffa` | none (byte-identical) |
 | `vendor/code-battle-gate-d-r3/no-net.mjs` | `gate-d-r3/no-net.mjs`, sha256 `ee7410f7bd6d618335e497e491634b5eca0d635e6aca5c4ba7ed38d846bfd428` | none (byte-identical) |
 | `gate-d/at-stop.sh` | `gate-d-r3/at-stop.sh` (sha256 in its header) | none: upstream now records a capped check as unmeasured (exit 3), which was the only local change |
 | `scripts/pi-verification-telemetry.ts` | `gate-d-r3/telemetry/verification-telemetry.ts` | checks match the invoked program only (`command -v tsc` is not a check run); separators count only outside quotes, and an unsegmentable command credits no check; each check keeps its own position in the command; a check or mutation counts only if its segment surely ran (a green exact or `&&` command, or a segment that runs unconditionally: first, or after `;`, `&`, newline), so `false && npm test; echo done` records no test run; quoted words are never mutations; `#` comments and `--version`/`--help` are not checks; no CLI block. Wrapper cases from `aae56ca` (`npx -c`/`env -S` payloads, `pnpm exec`, `timeout` options) are ported; the parsers converge in a later upstream PR |

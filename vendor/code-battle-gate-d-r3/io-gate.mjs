@@ -37,8 +37,11 @@ function allowed(spec, rel) {
   if (!spec.endsWith(".ts") || /oracle/i.test(spec) || /(^|[\\/])node_modules([\\/]|$)/.test(spec)) return false;
   const target = path.resolve(WORK_ROOT, path.dirname(rel), spec);
   if (!target.startsWith(WORK_ROOT + path.sep)) return false;
-  // Code under the skipped root .git is never scanned, so it can never be imported (Codex review on #15).
-  return path.relative(WORK_ROOT, target).split(path.sep)[0] !== ".git";
+  // The target must be, byte for byte, one of the files this gate scanned (or a trusted seed file
+  // it walked). A lexical in-workspace test is not enough: on a case-insensitive filesystem
+  // "../.GIT/x.ts" opens the skipped .git (INFER-521 Codex review). Symlinks are rejected below, so
+  // an exact path match is the file's identity.
+  return SCANNED.has(path.relative(WORK_ROOT, target).split(path.sep).join("/"));
 }
 
 const symlinks = [];
@@ -109,8 +112,9 @@ function violations(rel, text) {
   return out;
 }
 
+const SCANNED = new Set(files(work));
 const found = [];
-for (const rel of files(work)) {
+for (const rel of SCANNED) {
   const text = readFileSync(path.join(work, rel), "utf8");
   const pristine = path.join(seed, rel);
   if (existsSync(pristine) && readFileSync(pristine, "utf8") === text) continue; // seed files are trusted

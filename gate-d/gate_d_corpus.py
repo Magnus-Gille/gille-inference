@@ -387,8 +387,8 @@ def scope_violations(task_dir: Path, work_dir: Path) -> list[str]:
 CODE_FILE = re.compile(r"\.(?:[cm]?[jt]s|tsx|jsx)$")
 # A path component spelled .git in any case, inside a string or after a slash. io-gate.mjs (code-battle
 # main aae56ca) skips the root .git by exact name, so on a case-insensitive filesystem `../.GIT/x.ts`
-# would resolve to code it never scanned (Codex review, INFER-521). Defence in depth until the
-# upstream fix (resolved-path allowlist) is re-vendored.
+# would resolve to code it never scanned (Codex review, INFER-521). Upstream c4c3373 (#16) now
+# allows only imports that resolve to a scanned file; this stays as defence in depth.
 GIT_COMPONENT = re.compile(r"""(?:^|[/\\'"`])\.git(?:[/\\'"`]|$)""", re.IGNORECASE)
 
 
