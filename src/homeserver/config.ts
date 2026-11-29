@@ -629,13 +629,14 @@ function loadHostMemoryAdmissionConfig(): HostMemoryAdmissionConfig {
   if (invalid.length > 0 && !hostMemoryBudgetsWarned) {
     hostMemoryBudgetsWarned = true;
     console.warn(
-      `[host-memory-admission] ignoring invalid HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB entries: ${invalid.join(", ")}`,
+      // Count only: a malformed entry may contain pasted secret text, which must not reach shared logs.
+      `[host-memory-admission] ignoring ${invalid.length} invalid HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB entries`,
     );
   }
   const { gttMin, invalid: invalidGttMin } = parseGpuModelGttMinBytes(process.env["HOMESERVER_GPU_MODEL_GTT_MIN_GIB"]);
   if (invalidGttMin.length > 0 && !gpuGttMinWarned) {
     gpuGttMinWarned = true;
-    console.warn(`[gpu-attribution] ignoring invalid HOMESERVER_GPU_MODEL_GTT_MIN_GIB entries: ${invalidGttMin.join(", ")}`);
+    console.warn(`[gpu-attribution] ignoring ${invalidGttMin.length} invalid HOMESERVER_GPU_MODEL_GTT_MIN_GIB entries`);
   }
   const reserveGib = envNum("HOMESERVER_HOST_MEMORY_RESERVE_GIB", 12);
   const retryAfter = envNum("HOMESERVER_HOST_MEMORY_RETRY_AFTER_SECONDS", 30);

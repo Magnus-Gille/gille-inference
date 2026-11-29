@@ -15,6 +15,8 @@ let upstreamRequests: string[] = [];
 /** 1-based /running call that sends headers and then stalls its body (INFER-355 round 2). */
 let stallRunningCall: number | null = null;
 let runningCalls = 0;
+/** Delay before the first /running answer, to exhaust the attribution budget. */
+let slowFirstRunningMs = 0;
 let gatewayPort = 0;
 let stopGateway: (() => Promise<void>) | null = null;
 let adminKey = "";
@@ -40,6 +42,13 @@ function startUpstream(): Promise<void> {
     const path = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
     if (path === "/running" && req.method === "GET") {
       runningCalls += 1;
+      if (runningCalls === 1 && slowFirstRunningMs > 0) {
+        setTimeout(() => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ running: runningModels }));
+        }, slowFirstRunningMs);
+        return;
+      }
       if (stallRunningCall === runningCalls) {
         res.writeHead(200, { "content-type": "application/json" });
         res.write('{"running":[');
@@ -113,6 +122,7 @@ afterAll(async () => {
 beforeEach(() => {
   stallRunningCall = null;
   runningCalls = 0;
+  slowFirstRunningMs = 0;
   runningStatus = 200;
   runningModels = [];
   hostMemory = {
@@ -187,7 +197,7 @@ const UNKNOWN_ESTIMATE_ATTRIBUTION = {
   exceedsBaseline: null,
   mayExceedBaseline: null,
   estimateBasis: "declared_peak_and_gtt_min",
-  residencyCheck: "model_ids_and_lifecycle_epochs",
+  residencyCheck: "model_ids_only",
 };
 
 describe("GET /models/residency", () => {
@@ -209,7 +219,7 @@ describe("GET /models/residency", () => {
       exceedsBaseline: true,
       mayExceedBaseline: true,
       estimateBasis: "declared_peak_and_gtt_min",
-      residencyCheck: "model_ids_and_lifecycle_epochs",
+      residencyCheck: "model_ids_only",
     });
   });
 
@@ -224,6 +234,21 @@ describe("GET /models/residency", () => {
     expect(body.models).toEqual([]);
     expect(body.hostMemory).toBeDefined();
     expect(body.gpuAttribution).toMatchObject({ status: "unknown", reason: "residency_unknown" });
+  }, 10_000);
+
+  it("skips the second snapshot when a slow first one used the attribution budget", async () => {
+    runningModels = [];
+    slowFirstRunningMs = 2_600;
+    stallRunningCall = 2; // would hang for the full probe timeout if it were attempted
+    const started = Date.now();
+    const response = await getResidency(monitorKey);
+    const elapsed = Date.now() - started;
+    expect(response.status).toBe(200);
+    const body = await response.json() as { models: unknown[]; gpuAttribution: Record<string, unknown> };
+    expect(body.models).toEqual([]);
+    expect(body.gpuAttribution).toMatchObject({ status: "unknown", reason: "residency_unknown" });
+    expect(runningCalls).toBe(1);
+    expect(elapsed).toBeLessThan(3_500);
   }, 10_000);
 
   it("keeps GPU attribution unknown when DRM counters are missing (INFER-355)", async () => {

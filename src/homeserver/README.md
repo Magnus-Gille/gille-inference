@@ -938,7 +938,7 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    host. Before a gateway model start, the gateway checks
    `GET /running`: a model that is `ready` or `starting` is forwarded untouched; any other state is
    checked like an absent model. Otherwise it needs a declared budget and a readable `/proc/meminfo`, and the request is
-   allowed only if `usable available memory + eviction credit >= budget + reserve`. Usable available
+   allowed only if `usable available memory + eviction credit - in-flight debit >= budget + reserve`. Usable available
    memory is `MemAvailable` minus `CmaFree` (free CMA pages are counted in `MemAvailable` but ordinary
    allocations cannot use them). Eviction credit is the summed declared *reclaim estimates* of the
    other models that are `ready` (llama-swap would evict them), capped at the host memory currently in

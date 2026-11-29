@@ -520,7 +520,7 @@ interface GpuAttribution {
   exceedsBaseline: boolean | null;        // lower bound above baseline: certain
   mayExceedBaseline: boolean | null;      // upper bound above baseline: possible
   estimateBasis: "declared_peak_and_gtt_min";
-  residencyCheck: "model_ids_and_lifecycle_epochs";
+  residencyCheck: "model_ids_only";
 }
 
 interface ResidencyModel {

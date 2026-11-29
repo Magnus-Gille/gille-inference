@@ -1110,8 +1110,14 @@ describe("mixed-health connector regression (#242)", () => {
     const retry = JSON.parse((await bridge.handleLine(ASK(33)))!);
     const retryText = JSON.stringify(retry);
     // The busy refusal is an admission answer from a reachable gateway, not a transport fault.
-    expect(retryText).toContain("server_busy");
-    expect(retryText).toContain(BUSY_REQUEST_ID);
+    expect(retry.error).toBeUndefined();
+    expect(retry.result.isError).toBe(true);
+    expect(retry.result._meta).toMatchObject({
+      m5_code: "server_busy",
+      request_id: BUSY_REQUEST_ID,
+      retryable: true,
+      retry_after_seconds: 5,
+    });
     expect(retryText).not.toContain("connector_transport");
     expect(asks()).toBe(2);
 

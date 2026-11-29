@@ -288,10 +288,11 @@ brackets the device-wide GTT counter against what the resident models can hold:
   upper bound). The second residency snapshot runs only within a 2.5 s attribution budget for
   the whole handler and at most 2 s, body included; otherwise the result is `residency_unknown`,
   so a slow first snapshot never pushes the readiness check past its deadline.
-  `residency_transition` also covers a changed gateway-recorded load/ready epoch. llama-swap
-  exposes no residency generation, so an unrecorded unload and reload under the same model id is
-  not detected (`residencyCheck: "model_ids_and_lifecycle_epochs"`): the bounds are estimates
-  conditional on stable residency between the snapshots. Until the INFER-352
+  llama-swap exposes no residency generation, so a reload under the same model id, or a model
+  that starts and exits between the two snapshots, is not detected
+  (`residencyCheck: "model_ids_only"`): the bounds are estimates conditional on stable residency
+  between the snapshots, and a single flag is a reason to look, not proof. The GTT counter is the
+  first DRM card that exposes one, which assumes a single serving GPU (true on the M5). Until the INFER-352
   budgets are declared, any resident model makes attribution unknown.
 
 The allowance is `HOMESERVER_GPU_UNATTRIBUTED_BASELINE_GIB` (default 4 GiB: above the idle

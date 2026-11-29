@@ -843,12 +843,7 @@ async function readModelResidency(
       if (timer !== undefined) clearTimeout(timer);
     }
   }
-  // A reload under the same id is invisible in /running; a changed gateway-recorded epoch is not.
-  const lifecycleAfter = runningAfter === null ? null : getCurrentModelLifecycleStartAtMsByModel(models);
-  const lifecycleEpochChanged =
-    lifecycleAfter !== null && models.some((model) => lifecycleAfter[model] !== lifecycleStartAtMsByModel[model]);
   const gpuAttribution = attributeGpuMemory({
-    lifecycleEpochChanged,
     gttUsedBytes: hostMemory.gttUsedBytes,
     residentBefore: running,
     residentAfter: runningAfter,
