@@ -14,6 +14,7 @@ import {
   githubRepoFromRemote,
   isSensitivePath,
   loadReviewConfig,
+  resolveGitBinary,
   parseNameStatusZ,
   parseVerdict,
   prepareReview,
@@ -104,7 +105,7 @@ describe("m5 review checks (INFER-249)", () => {
   });
 
   it("runs git with transports, lazy fetch, credential helpers and relative diffs disabled", () => {
-    expect(REVIEW_GIT_ENV).toMatchObject({ GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1" });
+    expect(REVIEW_GIT_ENV).toMatchObject({ GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1" });
     for (const entry of ["protocol.allow=never", "credential.helper=", "diff.relative=false", "core.fsmonitor=false"]) {
       expect(REVIEW_GIT_CONFIG).toContain(entry);
     }
@@ -113,7 +114,7 @@ describe("m5 review checks (INFER-249)", () => {
   it("matches the shared secret denylist on real paths", () => {
     for (const path of [".env", "deploy/.env.production", "a/.git/config", "data/x.json", "k/id_ed25519",
       "x/server.pem", "STATUS.md", "db/prod.sqlite", "aws-credentials.json", "secrets/a.txt",
-      ".env~", "a/.env.bak", ".envrc", "src/bad\nname.ts"]) {
+      ".env~", "a/.env.bak", ".envrc", "src/bad\nname.ts", ".env.local/settings.txt", "a/.env/x.txt"]) {
       expect(isSensitivePath(path), path).toBe(true);
     }
     for (const path of ["src/a.ts", "docs/observability.md", "tests/env.test.ts"]) {
@@ -121,6 +122,8 @@ describe("m5 review checks (INFER-249)", () => {
     }
     for (const prefix of ["hs_owner_", "hs_guest_", "hs_oat_", "hs_ort_"]) {
       expect(containsSensitiveContent(`x ${prefix}${"a".repeat(24)}`), prefix).toBe(true);
+      expect(containsSensitiveContent(`x_${prefix}${"a".repeat(24)}`), `glued ${prefix}`).toBe(true);
+      expect(containsSensitiveContent(`key9${prefix}${"a".repeat(24)}`), `glued ${prefix}`).toBe(true);
     }
   });
 
@@ -209,6 +212,85 @@ describe("m5 review checks (INFER-249)", () => {
     expect(denials).toEqual([{ code: "review_git_failed" }]);
   });
 
+  it("resolves git only from fixed absolute directories", () => {
+    const seen: string[] = [];
+    const found = resolveGitBinary(["", ".", "bin", "/trusted"], (path: string) => (seen.push(path), true));
+    expect(found).toBe("/trusted/git");
+    expect(seen).toEqual(["/trusted/git"]);
+    expect(resolveGitBinary(["/nowhere"], () => false)).toBeNull();
+  });
+
+  it("refuses an ambiguous or rewritten origin URL", async () => {
+    const { dir, base, config } = repo();
+    const head = commit(dir, { "src/a.ts": "export const a = 2;\n" });
+    git(dir, "config", "--add", "remote.origin.url", "https://github.com/someone-else/fork.git");
+    expect(await denialsOf(prepareReview({ cwd: dir, base, head, config })))
+      .toEqual([{ code: "review_remote_unknown" }]);
+
+    const other = repo();
+    const head2 = commit(other.dir, { "src/a.ts": "export const a = 2;\n" });
+    git(other.dir, "config", "url.https://example.invalid/.insteadOf", "git@github.com:");
+    expect(await denialsOf(prepareReview({ cwd: other.dir, base: other.base, head: head2, config: other.config })))
+      .toEqual([{ code: "review_remote_unknown" }]);
+  });
+
+  it("never lazily fetches a missing blob from a partial clone's promisor remote", async () => {
+    const upstream = repo();
+    const head = commit(upstream.dir, { "src/a.ts": "export const a = 2;\n" });
+    git(upstream.dir, "config", "uploadpack.allowFilter", "true");
+    const clone = realpathSync(mkdtempSync(join(tmpdir(), "m5-review-partial-")));
+    dirs.push(clone);
+    execFileSync("git", ["-c", "protocol.file.allow=always", "clone", "-q", "--no-checkout", "--filter=blob:none",
+      `file://${upstream.dir}`, clone], { env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
+    // The repository itself allows the file transport; the helper's empty allowlist must still win.
+    git(clone, "config", "protocol.file.allow", "always");
+    git(clone, "remote", "set-url", "origin", "git@github.com:Magnus-Gille/gille-inference.git");
+    git(clone, "remote", "set-url", "--push", "origin", "git@github.com:Magnus-Gille/gille-inference.git");
+    git(clone, "config", "remote.origin.promisor", "true");
+    git(clone, "config", "remote.origin.partialclonefilter", "blob:none");
+    // Point the promisor at the local upstream through a second, allowed remote name.
+    git(clone, "remote", "add", "promisor", `file://${upstream.dir}`);
+    git(clone, "config", "remote.promisor.promisor", "true");
+    git(clone, "update-ref", "refs/remotes/origin/main", upstream.base);
+    const config = configFor(clone);
+    const denials = await denialsOf(prepareReview({ cwd: clone, base: upstream.base, head, config }));
+    expect(denials).toEqual([{ code: "review_git_failed" }]);
+    // The empty allowlist alone (no GIT_NO_LAZY_FETCH, as on Git before 2.45) still blocks the
+    // fetch although the repository sets protocol.file.allow=always.
+    const plainEnv = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+    expect(() => execFileSync("git", [...REVIEW_GIT_CONFIG.flatMap((e: string) => ["-c", e]), "diff", upstream.base, head],
+      { cwd: clone, stdio: "pipe", env: { ...plainEnv, GIT_ALLOW_PROTOCOL: REVIEW_GIT_ENV.GIT_ALLOW_PROTOCOL } })).toThrow();
+    // Without the helper's environment the same diff does fetch, so the test exercises a real fetch path.
+    expect(() => execFileSync("git", ["diff", upstream.base, head], { cwd: clone, stdio: "pipe",
+      env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } })).not.toThrow();
+  });
+
+  it("shows a changed submodule as commit ids, never its contents", async () => {
+    const { dir, base, config } = repo();
+    const sub = join(dir, "vendor/sub");
+    mkdirSync(sub, { recursive: true });
+    git(sub, "init", "-q", "-b", "main");
+    git(sub, "config", "user.email", "test@example.invalid");
+    git(sub, "config", "user.name", "test");
+    write(sub, "inner.txt", "inner-content-one\n");
+    git(sub, "add", "-A");
+    git(sub, "commit", "-q", "-m", "one");
+    git(dir, "add", "vendor/sub");
+    git(dir, "commit", "-q", "-m", "add gitlink");
+    git(dir, "update-ref", "refs/remotes/origin/main", git(dir, "rev-parse", "HEAD"));
+    const mid = git(dir, "rev-parse", "HEAD");
+    write(sub, "inner.txt", "inner-content-two\n");
+    git(sub, "commit", "-qam", "two");
+    git(dir, "add", "vendor/sub");
+    git(dir, "commit", "-q", "-m", "bump gitlink");
+    git(dir, "config", "diff.submodule", "diff");
+    const head = git(dir, "rev-parse", "HEAD");
+    const prepared = await prepareReview({ cwd: dir, base: mid, head, config });
+    expect(prepared.diff).toContain("Subproject commit");
+    expect(prepared.diff).not.toContain("inner-content");
+    expect(base).not.toBe(mid);
+  });
+
   it("checks both sides of a rename", async () => {
     const { dir, base, config } = repo();
     git(dir, "mv", "src/a.ts", "src/credentials.ts");
@@ -256,6 +338,16 @@ describe("m5 review checks (INFER-249)", () => {
     expect(String(sent.prompt)).toContain("BEGIN UNTRUSTED DIFF");
   });
 
+  it("never reports a token-limited answer as a completed review", async () => {
+    const { dir, base, config } = repo();
+    const head = commit(dir, { "src/a.ts": "export const a = 2;\n" });
+    const text = JSON.stringify({ verdict: "comment", summary: "ok", findings: [] });
+    const ask = vi.fn(async () => ({ model: "m", text, truncated: true, finish_reason: "length", content_capture: "suppressed" }));
+    const result = await runReview({ cwd: dir, args: ["--base", base, "--head", head], config, createClient: async () => ({ ask }) });
+    expect(result.status).toBe("truncated");
+    expect(result).not.toHaveProperty("verdict");
+  });
+
   it("rejects a verdict outside the schema", () => {
     expect(parseVerdict('{"verdict":"approve","summary":"x","findings":[],"extra":1}')).toBeNull();
     expect(parseVerdict('{"verdict":"ship it","summary":"x","findings":[]}')).toBeNull();
@@ -265,6 +357,9 @@ describe("m5 review checks (INFER-249)", () => {
       findings: [{ severity: "P1", file: "a", summary: "s", line: 0 }] }))).toBeNull();
     expect(parseVerdict(JSON.stringify({ verdict: "comment", summary: "x",
       findings: [{ severity: "P1", file: "a", summary: "s", extra: true }] }))).toBeNull();
+    // maxLength counts code points: 2,000 astral characters fit, 2,001 do not.
+    expect(parseVerdict(JSON.stringify({ verdict: "comment", summary: "😀".repeat(2000), findings: [] }))).not.toBeNull();
+    expect(parseVerdict(JSON.stringify({ verdict: "comment", summary: "😀".repeat(2001), findings: [] }))).toBeNull();
   });
 
   it("CLI: a denial exits 3 before any credential lookup or network call", async () => {

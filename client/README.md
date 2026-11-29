@@ -259,10 +259,14 @@ ignored. Optional `maxDiffBytes` (1 KiB to 2 MiB, default 256 KiB). The file is 
 not an authorization: whether an L1 may use the path at all comes from the owner's L1 instructions.
 
 Before any credential or network access the helper checks that the repository root is a listed
-checkout, the range, that the raw `remote.origin.url` names the listed repository, that the base is
-contained in a fetched `refs/remotes/origin/*` branch, the secret path denylist on every changed path
+checkout, the range, that `origin` has exactly one raw URL naming the listed repository (and no
+`insteadOf` rewrite), that the base is contained in a local `refs/remotes/origin/*` ref (this trusts
+the checkout's own tracking refs and does not verify where they were fetched from), the secret path
+denylist on every changed path
 (both sides of a rename), a token and private-key scan on every hunk, and size (at most 200 files).
-Git runs with system/global config ignored, transports (`protocol.allow=never`), lazy fetch,
+Git is run by absolute path from fixed system directories (`/opt/homebrew/bin`, `/usr/local/bin`,
+`/usr/bin`, `/bin`), never via `PATH`, with system/global config ignored, every transport blocked
+(an empty `GIT_ALLOW_PROTOCOL` plus `protocol.allow=never`), lazy fetch,
 credential helpers, prompts, pagers, fsmonitor, external diff and textconv disabled, and always
 diffs the whole repository from its root (`--no-relative`, submodules shown as commit ids). A
 failure prints `{"status":"denied","terminal":true,"denials":[{"code":"review_secret_path",
@@ -272,7 +276,9 @@ failure prints `{"status":"denied","terminal":true,"denials":[{"code":"review_se
 `review_size_exceeded` and `review_git_failed`; git's own error output is never shown. A denial is
 final for that content. A successful run sends one `ask` with `content_capture:"none"` and returns
 `{"status":"reviewed","verdict":{...},"untrusted_output":true}`; the verdict is validated against
-the full schema (including length limits) and is model output to be treated as data. See ADR-009 in
+the full schema (including length limits, counted in code points) and is model output to be
+treated as data. A token-limited answer returns `{"status":"truncated"}` without a verdict and
+exits 1. See ADR-009 in
 `docs/DECISIONS.md`.
 
 ### Memory refusals and `build_run` errors (1.5.1)

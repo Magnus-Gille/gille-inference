@@ -6,6 +6,7 @@
 // capped; any failed check is a terminal, closed-code denial that names an index (file#N, hunk#N),
 // never the path or content. No network call happens before every check passes.
 import { execFile } from "node:child_process";
+import { accessSync, constants as fsConstants } from "node:fs";
 import { readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -57,10 +58,13 @@ const SENSITIVE_FILE_PATTERNS = [
   /^status\.md$/,
   /\.(sqlite3?|db|db-wal|db-shm|sqlite-wal|sqlite-shm)$/,
 ];
+// The .env family applies to every path component, so files under a `.env.local/` directory count.
+const ENV_FAMILY = /^\.env/s;
 const SENSITIVE_CONTENT_PATTERNS = [
   /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/,
   // Every gateway-issued credential: tier keys, OAuth access/refresh tokens, auth and consent codes.
-  /\bhs_(?:owner|guest|oat|ort|oac|ocn)_[A-Za-z0-9_-]{20,}/,
+  // No leading word boundary: a token glued to a word character (x_hs_oat_...) is still a token.
+  /hs_(?:owner|guest|oat|ort|oac|ocn)_[A-Za-z0-9_-]{20,}/,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}/,
   /\bgithub_pat_[A-Za-z0-9_]{30,}/,
   /\bsk-(?:proj-|ant-|or-)?[A-Za-z0-9_-]{24,}/,
@@ -217,7 +221,7 @@ export function isSensitivePath(path) {
   const parts = path.split("/").map((part) => part.toLowerCase());
   if (parts.some((part) => part === "" || part === "." || part === "..")) return true;
   const dirs = parts.slice(0, -1);
-  if (dirs.some((dir) => SENSITIVE_DIR_NAMES.has(dir))) return true;
+  if (dirs.some((dir) => SENSITIVE_DIR_NAMES.has(dir) || ENV_FAMILY.test(dir))) return true;
   const fileName = parts[parts.length - 1];
   if (SENSITIVE_DIR_NAMES.has(fileName) && fileName.startsWith(".")) return true;
   return SENSITIVE_FILE_PATTERNS.some((pattern) => pattern.test(fileName));
@@ -274,6 +278,10 @@ export const REVIEW_GIT_CONFIG = Object.freeze([
 export const REVIEW_GIT_ENV = Object.freeze({
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_CONFIG_GLOBAL: "/dev/null",
+  // An empty allowlist forbids every transport and overrides any repository protocol.<name>.allow
+  // on every Git version, so a partial clone cannot lazily fetch even where GIT_NO_LAZY_FETCH (Git
+  // 2.45+) is not understood.
+  GIT_ALLOW_PROTOCOL: "",
   GIT_NO_LAZY_FETCH: "1",
   GIT_NO_REPLACE_OBJECTS: "1",
   GIT_TERMINAL_PROMPT: "0",
@@ -289,16 +297,39 @@ function gitArgs(args) {
 
 export class GitOutputTooLarge extends Error {}
 
+// Git is resolved from fixed system directories, never from the inherited PATH: a relative or
+// empty PATH entry would let a file in the checkout run before any check.
+export const REVIEW_GIT_DIRS = Object.freeze(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]);
+
+export function resolveGitBinary(dirs = REVIEW_GIT_DIRS, canExecute = defaultCanExecute) {
+  for (const dir of dirs) {
+    const candidate = join(dir, "git");
+    if (isAbsolute(candidate) && canExecute(candidate)) return candidate;
+  }
+  return null;
+}
+
+function defaultCanExecute(path) {
+  try {
+    accessSync(path, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function runGit(cwd, args) {
   return new Promise((resolve, reject) => {
+    const gitBinary = resolveGitBinary();
+    if (gitBinary === null) return reject(new Error("git not found"));
     execFile(
-      "git",
+      gitBinary,
       gitArgs(args),
       {
         cwd,
         maxBuffer: GIT_OUTPUT_CAP_BYTES,
         encoding: "utf8",
-        env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? "", ...REVIEW_GIT_ENV },
+        env: { PATH: REVIEW_GIT_DIRS.join(":"), HOME: process.env.HOME ?? "", ...REVIEW_GIT_ENV },
       },
       (error, stdout) => {
         if (!error) return resolve(stdout);
@@ -344,10 +375,17 @@ export async function prepareReview({ cwd, base, head, config, git = runGit, res
     }
   }
 
-  // Provenance 2: the raw configured origin (no insteadOf rewriting) must name the listed repository.
+  // Provenance 2: origin must have exactly one raw URL (git fetches from the first of several while
+  // `config --get` reports the last), it must name the listed repository, and the effective fetch
+  // URL after any local insteadOf rewriting must be that same raw URL.
   let repo = null;
   try {
-    repo = githubRepoFromRemote(await git(root, ["config", "--get", "remote.origin.url"]));
+    const raw = (await git(root, ["config", "--null", "--get-all", "remote.origin.url"])).split("\0");
+    if (raw[raw.length - 1] === "") raw.pop();
+    if (raw.length === 1) {
+      const effective = (await git(root, ["remote", "get-url", "origin"])).replace(/\n$/, "");
+      if (effective === raw[0]) repo = githubRepoFromRemote(raw[0]);
+    }
   } catch {
     repo = null;
   }
@@ -356,8 +394,10 @@ export async function prepareReview({ cwd, base, head, config, git = runGit, res
 
   if (denials.some((denial) => denial.code === "review_range_invalid")) throw new ReviewDenied(denials);
 
-  // Provenance 3: the base must already be on a remote-tracking branch of origin, so the reviewed
-  // change is measured against fetched history; the head may be unpushed.
+  // Provenance 3: the base must be contained in a local remote-tracking ref under
+  // refs/remotes/origin/, so the change is measured against history the owner's checkout tracks;
+  // the head may be unpushed. This trusts the listed checkout's own tracking refs: it does not
+  // prove those refs were fetched from the listed repository (ADR-009).
   try {
     const containing = await git(root, [
       "for-each-ref", "--count=1", "--format=%(refname)", `--contains=${baseSha}`, "refs/remotes/origin/",
@@ -414,7 +454,14 @@ function ownKeysWithin(value, allowed) {
 }
 
 function boundedString(value, max) {
-  return typeof value === "string" && value.length <= max;
+  // JSON Schema maxLength counts code points, not UTF-16 code units.
+  if (typeof value !== "string") return false;
+  let count = 0;
+  for (const _ of value) {
+    count += 1;
+    if (count > max) return false;
+  }
+  return true;
 }
 
 /** Validate a verdict against the full declared schema, including length limits. */
@@ -458,9 +505,11 @@ export async function runReview({ cwd, args, config, createClient, git = runGit 
       json_schema: { name: "m5_review_verdict", schema: REVIEW_VERDICT_SCHEMA, strict: true },
     },
   });
-  const verdict = parseVerdict(answer?.text);
+  // A token-limited answer is never a completed review, even when its JSON happens to parse.
+  const truncated = answer?.truncated === true || answer?.finish_reason === "length";
+  const verdict = truncated ? null : parseVerdict(answer?.text);
   return {
-    status: verdict === null ? "malformed_verdict" : "reviewed",
+    status: truncated ? "truncated" : verdict === null ? "malformed_verdict" : "reviewed",
     base: prepared.baseSha,
     head: prepared.headSha,
     model: answer?.model ?? model,
