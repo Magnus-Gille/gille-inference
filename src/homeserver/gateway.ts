@@ -241,6 +241,8 @@ interface PrincipalContext {
    * grant's backing key, and the gateway accepts it on POST /mcp only.
    */
   oauthGrantId?: string;
+  /** INFER-525: re-resolve the exact presented credential (see McpPrincipal.revalidate). */
+  revalidate?: () => { scope: KeyScope; keyHash: string | null } | null;
 }
 
 /** Closed route allow-list for scope `ask` (INFER-450). Keys are `${METHOD} ${pathname}`. */
@@ -297,6 +299,10 @@ function resolvePrincipal(
       creditLimit: key.creditLimit,
       creditsUsed: key.creditsUsed,
       oauthGrantId: resolved.grantId,
+      revalidate: () => {
+        const again = cfg.oauth.enabled === "on" ? resolveAccessToken(token, new Date(), { touch: false }) : null;
+        return again === null || again.grantId !== resolved.grantId ? null : { scope: again.key.scope, keyHash: again.key.keyHash };
+      },
     };
   }
 
@@ -318,6 +324,10 @@ function resolvePrincipal(
       keyHash: rec.keyHash,
       creditLimit: rec.creditLimit,
       creditsUsed: rec.creditsUsed,
+      revalidate: () => {
+        const again = lookupKey(token);
+        return again === null ? null : { scope: again.scope, keyHash: again.keyHash };
+      },
     };
   }
 

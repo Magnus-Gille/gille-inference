@@ -533,6 +533,28 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   and described by an exact `outputSchema`: `files_enabled`, stable `files_reason`, and
   `resolved_root_count` (guest-safe `null`). The published `m5-cli/1.2.0` user-agent keeps its
   text-only wire contract; `m5-cli/1.2.1+` and non-`m5` callers may receive the structured object.
+- `ask_batch` (INFER-525) — `{tasks: [<ask arguments>, …], content_capture?}` runs 1–16
+  independent `ask` tasks in one call. Every task is dispatched through the `ask` handler itself,
+  so authorization, model allow-list, `files` grants, credits, quotas, admission, logging and
+  metering are exactly those of a single ask; the batch adds no authority and is advertised to
+  every key that sees `ask` (including `ask` scope). At most `min(key max_parallel, 4)` tasks run
+  concurrently. One task's failure never aborts the others. `structuredContent` is
+  `{results: [{index, ok, model, text, finish_reason, truncated, usage, error}], succeeded,
+  failed}` in input order (`error` = `{message, m5_code, retryable, retry_after_seconds}`), the
+  text content is a delimited rendering, and `isError` is true only when every task failed. A
+  top-level `content_capture: "none"` applies to every task that has none of its own, is refused
+  up front when the gateway cannot honour it, and is echoed as `_meta.content_capture:
+  "suppressed"`. Before each task the gateway re-checks that the key (and OAuth grant) is still
+  active: the exact presented credential (minted key or OAuth access token, including expiry and
+  refresh) is re-resolved read-only, and a scope change in place stops later tasks. The same check
+  (plus the key's file grant) runs again after admission, immediately before dispatch; a change
+  rolls the task back unbilled and leaves no task-exposure row (the exposure fingerprint is
+  recorded only once dispatch has started). A standalone `ask` with key-granted attachments gets
+  the same final grant check. It stops starting tasks
+  once the client has disconnected, and a task that waited in the admission queue is rolled back
+  unbilled if the client left meanwhile (`client_closed`).
+  `system` must be a string and `max_tokens` a positive number per task. Owner
+  `include_reasoning` fields are passed through per result.
 - `tokenize` — `{model, text}` returns exact raw-text `{model, count, tokens, pieces,
   add_special:false, parse_special:false}` in both `structuredContent` and JSON text. This is a
   tool, not a separate model in `list_models`. It calls the selected llama.cpp runtime's native
@@ -624,6 +646,65 @@ for a synthetic owner call. Source tests use fixtures; a successful approved dep
 real backend response are required before claiming the current serving stack emits reasoning.
 
 #### Blind-context delegation (`files`, issue #128) — OWNER-TIER ONLY
+
+**Per-key grant for `ask` scope (INFER-524).** An `ask`-scope key reads no files by default
+(INFER-450: the gateway's service account does the reading, so an on-box agent account must not get
+a confused deputy). The operator can grant ONE exact `ask`-scope credential a list of existing
+directories with `keys files --alias A --roots /abs/a:/abs/b` (canonical paths only — no symlink
+or `..` — on a stable tree, both checked before anything is stored) (`--clear` removes it; no flag shows
+it; other scopes are refused because they already use the server roots). Each root is stored as its
+canonical path plus directory identity (dev, ino); a root whose path or identity changes later (a
+retargeted symlink, a replaced directory) is dropped, never followed. The grant is stored by
+credential hash, so `keys rotate` drops it; re-grant after rotating. An OAuth grant resolves to
+its backing key's hash, so every OAuth client bound to that key shares its file grant; `keys files`
+prints how many active OAuth grants that is. At request time
+the key's effective roots are its granted roots that realpath-resolve to a directory **inside** a
+resolved `HOMESERVER_BLIND_CONTEXT_ROOTS` entry — a grant can only narrow the server allowlist,
+never widen it, and a granted root inside a denylisted subtree of any containing server root
+(for example `<mirror>/.git`) is ignored. **Stable-tree requirement:** an ask key reads only where
+every directory from `/` down to the file's directory is a real directory (no symlink) owned by
+root or the gateway's own account and not group- or world-writable — sticky shared directories
+such as `/tmp` are refused too. The chain is validated before the granted root's identity is
+compared. No other local account can then rename, replace or recreate a directory on the path,
+which closes directory-swap and inode-recycling races without `openat2`. **Trust model:** root
+and the gateway account are trusted writers (both can already read everything the gateway reads):
+swaps, inode reuse or mirror rebuilds by them, and mount changes (root only), are accepted, and a
+mirror rebuilt by the gateway account at the same path may keep its grant. Group-writable shared
+trees fail closed by design. A grant on a parent directory covers every repo below it. Keep mirrors owned
+by the gateway account (for example under `/var/lib/gille-inference/blind-context/`). An ask key
+also needs Linux descriptor attestation (`/proc/self/fd`); elsewhere discovery reports
+`no_resolved_roots` and reads fail closed. `keys files` prints whether the stored grant is
+effective now. Every per-path refusal before the read (missing, unreadable, outside
+the roots) gets one message for an ask key, so the key cannot probe for paths outside its roots.
+Discovery reports `files_reason: "enabled"` with the key's own effective root count,
+`no_resolved_roots` when no granted root survives narrowing, and keeps the stable
+`owner_tier_required` (count `null`) for an ungranted ask key so deployed clients keep parsing.
+The `files` input is advertised to an ask key only while its grant is effective. Agent/admin/inference owner keys keep
+the server roots unchanged.
+
+**Secret denylist (every caller, INFER-524).** Independent of tier, a path is refused
+(`sensitive_path`) when a directory below its root is `.git`, `.hg`, `.svn`, `.ssh`, `.gnupg`,
+`.aws`, `.azure`, `.gcloud`, `.kube`, `.docker`, `.config`, `.password-store`, `.terraform`,
+`data`, `secrets` or `node_modules`, or when the file name looks like a secret, key, keystore or
+database (`.env*`, `*.env`, `.envrc`, `*.pem`/`*.key`/`*.p12`/`*.pfx`/`*.jks`/`*.keystore`/`*.kdbx`
+and similar, `id_rsa*`/`id_ed25519*`, `authorized_keys`, `.npmrc`/`.pypirc`/`.netrc`/`.pgpass`/
+`.git-credentials`, `credentials*`/`*-credentials*`, `secrets*` (plain prefixes, so a few benign names such as `secretariat.md` are also refused), `*.tfstate`/`*.tfvars`,
+`kubeconfig*`, `service-account*.json`, `STATUS.md`, `*.sqlite`/`*.db` and WAL/SHM
+siblings). An ask key must name the canonical path: any symlink hop or `..` segment in the
+requested path is refused. A path whose name is itself credential-shaped is refused, and each block
+is labelled with its verified target path. For other owner callers the denylist applies to both the requested path and its resolved target. Directory components are checked from the server root, not from the key's narrower root. A file
+with more than one hard link is refused (the other name may be a denylisted one). Content with a
+PEM `PRIVATE KEY` block or a common bearer-token shape (`hs_owner_`/`hs_guest_`, the gateway's OAuth `hs_oat_`/`hs_ort_`/`hs_oac_`/`hs_ocn_` tokens, GitHub, OpenAI,
+Anthropic, OpenRouter, Slack, AWS access key ids, Google API keys, redeemable `inv_` invite codes) is
+refused (`sensitive_content`); the text and up to two percent-decoded copies are scanned. The name and
+content filters are defence in depth, not a guarantee: a granted root must still be a clean mirror
+with no secrets in it. After the open, the descriptor's kernel path (`/proc/self/fd/N`) is
+re-checked against the roots and the denylist as defence in depth (the stable-tree requirement is
+what excludes directory swaps by other accounts); an ask key fails closed where the platform
+cannot attest that path. Reads are bounded to the
+remaining cap plus one byte. The
+denylist is a backstop: roots should still be clean repo mirrors, never the live gateway tree
+(which holds `.env`, `data/` and keystores).
 
 `ask` accepts an optional `files: string[]` of **absolute paths on the box**. When present, the
 gateway expands each file **server-side** into a clearly-delimited context block and prepends it
