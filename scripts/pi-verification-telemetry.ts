@@ -14,6 +14,9 @@
  *    `&`, newline), so `false && npm test; echo done` is no test run;
  *  - mutation words inside quotes (`echo "rm stale cache"`) are not mutations, unquoted `#`
  *    comments are ignored, and `--version`/`--help` queries are not checks.
+ * Upstream main aae56ca (code-battle#15) adopted invoked-program matching with its own wrapper table;
+ * this port takes its new cases (`npx -c`/`env -S` payloads, `pnpm exec`, `timeout -k 5`, basename
+ * lookup, `command -pv` as a lookup) and keeps its own parser until the two converge upstream.
  * The CLI block is dropped.
  * gate-d/run.sh feeds pi's NDJSON stream to it through scripts/pi-benchmark-telemetry.ts, so the
  * runner never executes code from an external task root. Re-port it when the corpus changes it, and
@@ -198,15 +201,19 @@ const INFO_ONLY = /(^|\s)(--version|-v|-V|--help|-h)(\s|$)/;
 // Checkers and runtimes whose own redirects (`npm test > out.log`) are not source edits.
 const CHECK_TOOL = /^(npm|npx|pnpm|yarn|tsc|node|tsx|vitest|jest)(\s|$)/;
 
-/** Strip env assignments, `env`/`time`/`timeout N`, `npx` flags and a directory prefix. */
+/** Strip env assignments, `env`/`time`/`timeout [opts] N`, `npx`/`pnpm exec` flags, quoted
+ * `npx -c`/`env -S` payloads and a directory prefix. */
 function normalizeSegment(seg: string): string {
   let s = seg.trim();
   for (let previous = ""; previous !== s; ) {
     previous = s;
     s = s
       .replace(/^[A-Za-z_][A-Za-z0-9_]*=\S*\s+/, "")
+      // `npx -c 'npm test'`, `env -S 'npm test'`: the payload is the command that runs (as upstream aae56ca)
+      .replace(/^(npx\s+(-c|--call)|env\s+(-S|--split-string))(\s+|=)('([^']*)'|"([^"]*)")\s*$/, "$6$7")
+      .replace(/^(pnpm|yarn)\s+exec\s+/, "")
       .replace(/^(env|time|command\s+--)\s+/, "")
-      .replace(/^timeout\s+\S+\s+/, "")
+      .replace(/^g?timeout\s+((-k|-s|--kill-after|--signal)\s+\S+\s+|-\S+\s+)*\S+\s+/, "")
       .replace(/^npx\s+((--no-install|--yes|-y)\s+)*/, "")
       .replace(/^\S*\/(?=[A-Za-z0-9_.-]+(\s|$))/, ""); // ./node_modules/.bin/tsc -> tsc
   }

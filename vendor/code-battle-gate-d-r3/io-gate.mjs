@@ -14,7 +14,7 @@
 //
 // Usage: node io-gate.mjs <TOOLCHAIN_NODE_MODULES> <SEED_REPO> <WORKDIR>
 // Exit 0 = clean, 1 = violations (printed), 2 = bad arguments.
-import { readFileSync, readdirSync, statSync, existsSync } from "node:fs";
+import { readFileSync, readdirSync, lstatSync, existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 
@@ -36,16 +36,24 @@ function allowed(spec, rel) {
   if (!spec.startsWith("./") && !spec.startsWith("../")) return false;
   if (!spec.endsWith(".ts") || /oracle/i.test(spec) || /(^|[\\/])node_modules([\\/]|$)/.test(spec)) return false;
   const target = path.resolve(WORK_ROOT, path.dirname(rel), spec);
-  return target.startsWith(WORK_ROOT + path.sep);
+  if (!target.startsWith(WORK_ROOT + path.sep)) return false;
+  // Code under the skipped root .git is never scanned, so it can never be imported (Codex review on #15).
+  return path.relative(WORK_ROOT, target).split(path.sep)[0] !== ".git";
 }
 
-function* files(dir, rel = "") {
+const symlinks = [];
+function* files(dir, rel = "", inGit = false) {
   for (const name of readdirSync(path.join(dir, rel))) {
-    if (rel === "" && (name === "node_modules" || name === ".git")) continue;
+    if (rel === "" && name === "node_modules") continue;
     const r = rel === "" ? name : `${rel}/${name}`;
-    const st = statSync(path.join(dir, r), { throwIfNoEntry: false });
-    if (st?.isDirectory()) yield* files(dir, r);
-    else if (st?.isFile() && CODE.test(name)) yield r;
+    const git = inGit || (rel === "" && name === ".git");
+    const st = lstatSync(path.join(dir, r), { throwIfNoEntry: false });
+    // Any symlink is rejected, dangling or not: an in-workspace spelling could alias the oracle that
+    // check.sh stages later (Codex review on #14). The harness-owned root node_modules is skipped above.
+    // The root .git is walked for symlinks too, but its files are not code (Codex review on #15).
+    if (st?.isSymbolicLink()) symlinks.push(r);
+    else if (st?.isDirectory()) yield* files(dir, r, git);
+    else if (!git && st?.isFile() && CODE.test(name)) yield r;
   }
 }
 
@@ -108,6 +116,7 @@ for (const rel of files(work)) {
   if (existsSync(pristine) && readFileSync(pristine, "utf8") === text) continue; // seed files are trusted
   found.push(...violations(rel, text));
 }
+for (const r of symlinks) found.push(`${r} is a symlink (not allowed in the workspace)`);
 if (found.length > 0) {
   for (const v of found) console.log(`FAIL[R3-io]: ${v}`);
   process.exit(1);

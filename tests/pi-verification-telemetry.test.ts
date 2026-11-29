@@ -250,3 +250,13 @@ test("quoted mutation words are not mutations (Codex round 4)", () => {
   assert.equal(classifyCommand("echo 'sed -i x'").mutates, false);
   assert.equal(classifyCommand("rm -f stale.log").mutates, true);
 });
+
+test("wrappers from upstream aae56ca: payloads, exec and timeout options", () => {
+  assert.deepEqual(classifyCommand("npx -c 'npm test'").kinds, ["tests"]);
+  assert.deepEqual(classifyCommand('env -S "npx tsc --noEmit"').kinds, ["typecheck"]);
+  assert.deepEqual(classifyCommand("/usr/bin/env npm test").kinds, ["tests"]);
+  assert.deepEqual(classifyCommand("pnpm exec tsc --noEmit").kinds, ["typecheck"]);
+  assert.deepEqual(classifyCommand("timeout -k 5 60 npm test").kinds, ["tests"]);
+  assert.deepEqual(classifyCommand("command -pv tsc").kinds, []);
+  assert.deepEqual(classifyCommand("npx -c 'echo npm test'").kinds, []);
+});

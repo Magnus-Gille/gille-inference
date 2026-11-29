@@ -195,9 +195,9 @@ IO_GATE = os.path.join(REPO, "vendor", "code-battle-gate-d-r3", "io-gate.mjs")
 # strings and no tsx cache in any node process it starts.
 # No network either: fetch and WebSocket are globals the R3-io gate cannot ban (Codex review).
 # A preload removes fetch/WebSocket/EventSource (Node 24 rejects --no-experimental-fetch); see
-# gate-d/grading-no-network.mjs. hardening_works() probes it before any task runs.
+# vendor/code-battle-gate-d-r3/no-net.mjs (code-battle main aae56ca). hardening_works() probes it before any task runs.
 GRADING_NODE_OPTIONS = ("--disallow-code-generation-from-strings --import="
-                        + os.path.join(REPO, "gate-d", "grading-no-network.mjs"))
+                        + os.path.join(REPO, "vendor", "code-battle-gate-d-r3", "no-net.mjs"))
 GRADE_CAP_S = int(os.environ.get("GATE_D_GRADE_CAP_S", "600"))
 
 

@@ -697,7 +697,7 @@ sys.exit(1)
   });
 
   it("removes network globals in the grading preload", () => {
-    const r = spawnSync(process.execPath, ["--import=" + join(REAL_ROOT, "gate-d", "grading-no-network.mjs"), "-e",
+    const r = spawnSync(process.execPath, ["--import=" + join(REAL_ROOT, "vendor", "code-battle-gate-d-r3", "no-net.mjs"), "-e",
       "console.log([typeof fetch, typeof WebSocket, typeof EventSource].join(','))"], { encoding: "utf8" });
     expect(r.status, r.stderr).toBe(0);
     expect(r.stdout.trim()).toBe("undefined,undefined,undefined");

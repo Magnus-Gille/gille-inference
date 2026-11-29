@@ -114,11 +114,11 @@ Contract:
   first, before any candidate code executes, at-stop's visible tests included. `check.sh` then runs
   with `NODE_OPTIONS=--disallow-code-generation-from-strings` and `TSX_DISABLE_CACHE=1`, which
   closes `(() => {}).constructor("…")`, the one escape a static gate cannot see, and with the
-  preload `gate-d/grading-no-network.mjs` (`--import`), which deletes `fetch`, `WebSocket` and
+  preload `vendor/code-battle-gate-d-r3/no-net.mjs` (`--import`), which deletes `fetch`, `WebSocket` and
   `EventSource` from the global object, since the network globals need no import or banned name.
   Why a preload and not `--no-experimental-fetch`: Node 24 rejects that flag as an invalid
-  negation (fetch is stable there), so every node process would fail to start. code-battle#15
-  makes the same change upstream (`no-net.mjs`). Both runners probe the hardening at startup and
+  negation (fetch is stable there), so every node process would fail to start; the preload is
+  the corpus's own (code-battle#15). Both runners probe the hardening at startup and
   refuse to run (exit 3) if code generation or a network global still works. `check.sh` is capped
   at `GATE_D_GRADE_CAP_S` (default 600 s; the process group is killed), and a hung oracle records
   `exitClass: "grade-timeout"`. Its log lives in the runner's work root, not in the work dir, where
@@ -154,15 +154,16 @@ Contract:
   requires. A refused start still writes a row, so the task is re-verified before that row is
   written, as after a normal run.
 
-The three corpus scripts the runners use are pinned copies of code-battle main `88b1a8e` in this
+The corpus scripts the runners use are pinned copies of code-battle main `aae56ca` in this
 repository rather than code loaded from the task root, because the manifest pins task directories,
 not scripts. Re-copy them when CBATTLE-14 changes the originals; tests check each provenance claim.
 
 | Copy | Original | Local changes |
 | --- | --- | --- |
-| `vendor/code-battle-gate-d-r3/io-gate.mjs` | `gate-d-r3/io-gate.mjs`, sha256 `b9525b680f1c7a1c3082a7c6fa4ff437e68552d9b43e18e7b67c0f494f279437` | none (byte-identical) |
-| `gate-d/at-stop.sh` | `gate-d-r3/at-stop.sh` (sha256 in its header) | lines marked `# INFER-521-local`: a check that hits the cap is unmeasured, not red |
-| `scripts/pi-verification-telemetry.ts` | `gate-d-r3/telemetry/verification-telemetry.ts` | checks match the invoked program only (`command -v tsc` is not a check run); separators count only outside quotes, and an unsegmentable command credits no check; each check keeps its own position in the command; a check or mutation counts only if its segment surely ran (a green exact or `&&` command, or a segment that runs unconditionally: first, or after `;`, `&`, newline), so `false && npm test; echo done` records no test run; quoted words are never mutations; `#` comments and `--version`/`--help` are not checks; no CLI block |
+| `vendor/code-battle-gate-d-r3/io-gate.mjs` | `gate-d-r3/io-gate.mjs`, sha256 `7858ef61bef62d40ac9a57d193c3a206836d6982fa8c101801cfd09e4dc36030` | none (byte-identical) |
+| `vendor/code-battle-gate-d-r3/no-net.mjs` | `gate-d-r3/no-net.mjs`, sha256 `ee7410f7bd6d618335e497e491634b5eca0d635e6aca5c4ba7ed38d846bfd428` | none (byte-identical) |
+| `gate-d/at-stop.sh` | `gate-d-r3/at-stop.sh` (sha256 in its header) | none: upstream now records a capped check as unmeasured (exit 3), which was the only local change |
+| `scripts/pi-verification-telemetry.ts` | `gate-d-r3/telemetry/verification-telemetry.ts` | checks match the invoked program only (`command -v tsc` is not a check run); separators count only outside quotes, and an unsegmentable command credits no check; each check keeps its own position in the command; a check or mutation counts only if its segment surely ran (a green exact or `&&` command, or a segment that runs unconditionally: first, or after `;`, `&`, newline), so `false && npm test; echo done` records no test run; quoted words are never mutations; `#` comments and `--version`/`--help` are not checks; no CLI block. Wrapper cases from `aae56ca` (`npx -c`/`env -S` payloads, `pnpm exec`, `timeout` options) are ported; the parsers converge in a later upstream PR |
 
 `io-gate.mjs` lives under `vendor/` rather than `gate-d/` because it is third-party code kept
 byte-identical: it loads `typescript` from the toolchain through `createRequire`, which the
