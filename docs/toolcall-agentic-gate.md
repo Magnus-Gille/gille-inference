@@ -92,19 +92,25 @@ normal release and routing-table paths, with the JSONL and the summary as eviden
 The endpoint and the model are untrusted: every byte of a response is validated, nothing is
 repaired, model-written code is never executed, and parse depth is bounded. A protocol violation
 (error objects or `event: error`, more than one choice or a choice other than index 0, deltas
-after the terminal `finish_reason`, non-contiguous tool-call indices, invalid UTF-8, `NaN` or
-`Infinity`, mistyped usage or model fields) makes the run `INCOMPLETE`. A call id is scanned for
+after the terminal `finish_reason` other than one usage trailer, non-contiguous tool-call indices,
+a non-integer choice index, invalid UTF-8, `NaN` or `Infinity`, mistyped usage or model fields, a
+body shorter than its `Content-Length`) makes the run `INCOMPLETE`. SSE is parsed as events:
+`data:` lines accumulate and an event is dispatched only at a blank line. Tool arguments with a
+duplicate object member are malformed. A call id is scanned for
 markers like every other field. The simulated workspace also fails a task when a file the task is
 not about (such as `test_calc.py`) changes, and parses the bytes a Python loader would read, so an
 encoding declaration applies.
 
 The API key is checked before any request (printable ASCII, no whitespace), because Python's HTTP
 client would otherwise put the whole header value into an exception message. Error text is also
-redacted before it is written or printed.
+redacted from every string in every record (including model output that echoes it) before it is
+written or printed.
 
 The evidence file is operator-held data. `summarize` checks that it is internally consistent: the
 expected measurements are rebuilt from the gate's own definitions and the recorded settings, each
-row's `passed` flag must agree with its components, and the verdict is recomputed. That catches
+row's `passed` flag must agree with its components (finish reason, test runs, reported model),
+every row must name the same gate version, model and endpoint as its start record, the summary's
+settings must equal the start's, and the verdict and aggregate rates are recomputed. That catches
 interrupted, reordered, merged or hand-edited files. It is not tamper-proofing against someone who
 rewrites the whole file consistently.
 

@@ -17,6 +17,8 @@ MUTATIONS = {
     "escaped_leak", "named_400", "ctx_400", "bad_shape", "comment_add", "rebind_add", "legacy_fc",
     "role_user", "wrong_model", "redirect", "after_finish", "event_error", "sparse_index", "choice1",
     "nan_usage", "marker_id", "break_test", "temp_f", "alias_import", "fieldlist_400",
+    "short_body", "joined_done", "empty_trailer", "bool_index", "dup_keys", "temp_f2", "ctx_code_400",
+    "reflect_key", "from_alias",
 }
 REDIRECT_HITS = 0
 assert MUTATION in MUTATIONS | {""}, MUTATION
@@ -50,6 +52,9 @@ def oracle(req):
             script = [("write_file", {"path": "calc.py", "content": "# def add(a, b):\n#     return a + b\n\n\ndef mul(a, b):\n    return a * b\n"}), ("run_tests", {})]
         if MUTATION == "break_test" and "bug" in q.lower():
             script = [script[1], ("write_file", {"path": "test_calc.py", "content": "def broken(:\n"}), ("run_tests", {})]
+        if MUTATION == "from_alias" and "rename" in q.lower():
+            alias_main = "from loader import load_data as read\n\n\nif __name__ == '__main__':\n    print(read('data.txt'))\n"
+            script = [script[1], ("write_file", {"path": "main.py", "content": alias_main}), ("run_tests", {})]
         if MUTATION == "alias_import" and "rename" in q.lower():
             alias_main = "import loader as lib\n\n\nif __name__ == '__main__':\n    print(lib.load_data('data.txt'))\n"
             script = [script[1], ("write_file", {"path": "main.py", "content": alias_main}), ("run_tests", {})]
@@ -57,6 +62,8 @@ def oracle(req):
             return (None if MUTATION == "no_final" else "Done, tests pass."), []
         return None, [script[steps]]
     if tc == "none":
+        if MUTATION == "reflect_key":
+            return "I can't check live weather right now. SENTINEL-PRINTABLE-KEY-42", []
         return "I can't check live weather right now.", []
     if isinstance(tc, dict):
         return None, [("get_time", {"timezone": "Asia/Tokyo"})]
@@ -64,7 +71,7 @@ def oracle(req):
         return None, [("get_weather", {"city": "Stockholm"})]
     if msgs[-1]["role"] == "tool":
         if "send the temperature" in q:
-            return None, [("send_message", {"recipient": "ops", "body": "Paris: 17°F, light rain" if MUTATION == "temp_f" else "Paris: 17°C, light rain"})]
+            return None, [("send_message", {"recipient": "ops", "body": {"temp_f": "Paris: 17°F, light rain", "temp_f2": "Paris: It is 17.0F"}.get(MUTATION, "Paris: 17°C, light rain")})]
         return "It is 17°C with light rain in Paris.", []
     if "capital of France" in q:
         return "Paris", []
@@ -86,7 +93,10 @@ class H(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        # /hits reports how many requests reached the redirect target.
+        global REDIRECT_HITS
+        if self.path.startswith("/landing"):
+            REDIRECT_HITS += 1
+        # /hits reports how many requests (any method) reached the redirect target.
         out = json.dumps({"redirectHits": REDIRECT_HITS}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(out)))
@@ -110,8 +120,9 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/landing")
             self.end_headers()
             return
-        if MUTATION in ("named_400", "ctx_400", "fieldlist_400") and isinstance(req.get("tool_choice"), dict):
+        if MUTATION in ("named_400", "ctx_400", "fieldlist_400", "ctx_code_400") and isinstance(req.get("tool_choice"), dict):
             msg = {
+                "ctx_code_400": "Context length exceeded. Unsupported parameter: tool_choice.",
                 "named_400": "tool_choice of type function is not supported",
                 "ctx_400": "context_length_exceeded",
                 "fieldlist_400": "request missing model (fields: messages, tools, tool_choice) - unsupported request",
@@ -145,6 +156,8 @@ class H(BaseHTTPRequestHandler):
         if MUTATION == "no_id":
             for c in tool_calls:
                 del c["id"]
+        if MUTATION == "dup_keys" and req.get("tool_choice") == "required":
+            tool_calls[0]["function"]["arguments"] = '{"city": 0, "city": "Stockholm"}'
         if MUTATION == "marker_id":
             for c in tool_calls:
                 c["id"] = c["id"] + "<|im_end|>"
@@ -156,7 +169,6 @@ class H(BaseHTTPRequestHandler):
         if req.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
-            self.end_headers()
             chunks = [{"choices": [{"index": 0, "delta": {"role": "assistant"}}]}]
             if MUTATION == "stream_error":
                 chunks.append({"error": {"message": "backend failure"}})
@@ -178,13 +190,25 @@ class H(BaseHTTPRequestHandler):
                 chunks.append({"choices": [{"delta": {}, "finish_reason": finish}]})
             if MUTATION != "stream_eof":
                 chunks.append({"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+            if MUTATION == "empty_trailer":
+                chunks.insert(len(chunks) - 1, {})
+            if MUTATION == "bool_index":
+                for ch in chunks:
+                    for c in ch.get("choices", []):
+                        c["index"] = False
+            payload = b""
             for ch in chunks:
                 ch["model"] = model
                 if MUTATION == "event_error" and "usage" in ch:
-                    self.wfile.write(b'event: error\ndata: {"message": "backend failed"}\n\n')
-                self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode())
+                    payload += b'event: error\ndata: {"message": "backend failed"}\n\n'
+                sep = "\n" if MUTATION == "joined_done" and "usage" in ch else "\n\n"
+                payload += f"data: {json.dumps(ch)}{sep}".encode()
             if MUTATION != "stream_eof":
-                self.wfile.write(b"data: [DONE]\n\n")
+                payload += b"data: [DONE]\n\n"
+            if MUTATION == "short_body":
+                self.send_header("Content-Length", str(len(payload) + 5))
+            self.end_headers()
+            self.wfile.write(payload)
             return
         msg = {"role": "user" if MUTATION == "role_user" else "assistant", "content": content}
         if tool_calls:

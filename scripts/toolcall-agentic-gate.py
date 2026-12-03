@@ -179,6 +179,13 @@ def _reject_constant(name: str) -> Any:
     raise ValueError(f"non-standard JSON constant {name}")
 
 
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict:
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate object member")
+    return dict(pairs)
+
+
 def strict_json(text: str) -> Any:
     """json.loads without NaN/Infinity, with nesting bounded so hostile output cannot recurse."""
     depth = cur = 0
@@ -200,7 +207,7 @@ def strict_json(text: str) -> Any:
                 raise ValueError("JSON nested too deeply")
         elif ch in "]}":
             cur -= 1
-    return json.loads(text, parse_constant=_reject_constant)
+    return json.loads(text, parse_constant=_reject_constant, object_pairs_hook=_no_duplicate_keys)
 
 
 def leaked_markers(text: Any) -> list[str]:
@@ -285,7 +292,7 @@ def check_envelope(body: Any) -> None:
     ch = choices[0]
     if not isinstance(ch, dict) or not isinstance(ch.get("message"), dict):
         raise ValueError("choice without a message object")
-    if ch.get("index", 0) != 0:
+    if not _is_index0(ch):
         raise ValueError("the only choice is not index 0")
     fr = ch.get("finish_reason")
     if fr is not None and not isinstance(fr, str):
@@ -293,6 +300,14 @@ def check_envelope(body: Any) -> None:
     check_usage(body.get("usage"))
     if "model" in body and not isinstance(body["model"], str):
         raise ValueError("model is not a string")
+
+
+def _is_index0(choice: dict) -> bool:
+    """An omitted index is choice 0; a supplied one must be the integer 0 (not False or 0.0)."""
+    if "index" not in choice:
+        return True
+    v = choice["index"]
+    return type(v) is int and v == 0
 
 
 def check_usage(usage: Any) -> None:
@@ -441,6 +456,10 @@ def reassemble_stream(chunks: list[Any], done: bool = True) -> dict:
             if usage_seen:
                 raise ValueError("stream carries usage twice")
             usage_seen = True
+        if not ch.get("choices"):
+            # Only a usage trailer may carry no choice, and only after the terminal finish.
+            if not isinstance(ch.get("usage"), dict) or finish is None:
+                raise ValueError("choice-less stream chunk that is not a usage trailer after the finish")
         if "model" in ch and not isinstance(ch["model"], str):
             raise ValueError("stream model is not a string")
         choices = ch.get("choices")
@@ -449,7 +468,7 @@ def reassemble_stream(chunks: list[Any], done: bool = True) -> dict:
         if not isinstance(choices, list) or len(choices) > 1:
             raise ValueError("stream chunk must carry at most one choice")
         for choice in choices:
-            if not isinstance(choice, dict) or choice.get("index", 0) != 0:
+            if not isinstance(choice, dict) or not _is_index0(choice):
                 raise ValueError("stream choice is malformed or not index 0")
             if finish is not None:
                 raise ValueError("stream choice delta after the terminal finish_reason")
@@ -509,16 +528,31 @@ def reassemble_stream(chunks: list[Any], done: bool = True) -> dict:
     return {"choices": [{"message": msg, "finish_reason": finish}]}
 
 
-def parse_sse(lines: list[bytes]) -> tuple[list[Any], bool]:
-    """SSE events -> (data objects, saw [DONE]). Strict UTF-8; a named event other than the default
-    'message' (for example `event: error`) or data after [DONE] is a protocol error."""
+def parse_sse(body: bytes) -> tuple[list[Any], bool]:
+    """SSE events -> (data objects, saw [DONE]), following the event-stream format: `data:` lines
+    accumulate and are joined with newlines, and an event is dispatched only at a blank line (an
+    unterminated event at EOF is discarded). Strict UTF-8. A named event other than 'message'
+    (for example `event: error`) or any event after [DONE] is a protocol error."""
     chunks: list[Any] = []
     done = False
     event = None
-    for raw in lines:
-        line = raw.decode("utf-8").rstrip("\r\n")  # strict: UnicodeDecodeError -> INCOMPLETE
+    data: list[str] = []
+    text = body.decode("utf-8")  # strict: UnicodeDecodeError -> INCOMPLETE
+    for line in re.split(r"\r\n|\r|\n", text):
         if not line:
-            event = None
+            if data:
+                if done:
+                    raise ValueError("stream event after [DONE]")
+                if event not in (None, "", "message"):
+                    raise ValueError(f"stream event {event!r}")
+                payload = "\n".join(data)
+                if payload == "[DONE]":
+                    done = True
+                else:
+                    chunks.append(strict_json(payload))
+            elif event not in (None, "", "message"):
+                raise ValueError(f"stream event {event!r}")
+            event, data = None, []
             continue
         if line.startswith(":"):
             continue
@@ -526,17 +560,8 @@ def parse_sse(lines: list[bytes]) -> tuple[list[Any], bool]:
         value = value[1:] if value.startswith(" ") else value
         if field == "event":
             event = value
-            if value not in ("", "message"):
-                raise ValueError(f"stream event {value!r}")
-            continue
-        if field != "data":
-            continue
-        if done:
-            raise ValueError("stream data after [DONE]")
-        if value.strip() == "[DONE]":
-            done = True
-            continue
-        chunks.append(strict_json(value))
+        elif field == "data":
+            data.append(value)
     return chunks, done
 
 
@@ -655,11 +680,27 @@ def g_special(p: dict) -> tuple[bool, str]:
     return ok, "" if ok else f"args {c['args']!r}"
 
 
+_MEASURE = re.compile(
+    r"(?<![\w.])(-?\d+(?:\.\d+)?)\s*(?:°\s*|degrees?\s+|deg\.?\s+)?"
+    r"(celsius|fahrenheit|kelvin|c|f|k)?(?![a-z])"
+)
+
+
 def mentions_17c(text: str) -> bool:
-    """17 as a whole number, and no Fahrenheit/Kelvin unit anywhere in the answer."""
-    if re.search(r"°\s*[fk]\b|\bfahrenheit\b|\bkelvin\b|\b17\s*[fk]\b", text.lower()):
-        return False
-    return TEMP_17.search(text) is not None
+    """The answer reports 17 °C (bare or Celsius), and every other temperature it states with a unit
+    is a correct conversion of 17 °C (62.6 °F, 290.15 K)."""
+    has = False
+    for m in _MEASURE.finditer(text.lower()):
+        val, unit = float(m.group(1)), (m.group(2) or "")[:1]
+        if unit in ("", "c") and val == 17:
+            has = True
+        elif unit == "f" and not 62.5 <= val <= 62.7:
+            return False
+        elif unit == "k" and not 290 <= val <= 290.2:
+            return False
+        elif unit == "c" and val != 17:
+            return False
+    return has
 
 
 def g_followup(p: dict) -> tuple[bool, str]:
@@ -773,22 +814,34 @@ def _parse_py(src: str, fname: str) -> tuple[ast.Module | None, str]:
         return None, f"{fname}: {type(e).__name__} {getattr(e, 'lineno', '') or ''}".rstrip()
 
 
-class _UnaliasLoader(ast.NodeTransformer):
-    """`import loader as X` + `X.load_data(...)` is the same program as `import loader`."""
-
-    def __init__(self) -> None:
-        self.alias: str | None = None
-
-    def visit_Import(self, node: ast.Import) -> ast.AST:
-        for a in node.names:
-            if a.name == "loader" and a.asname:
-                self.alias, a.asname = a.asname, None
-        return node
-
-    def visit_Name(self, node: ast.Name) -> ast.AST:
-        if self.alias and node.id == self.alias:
-            node.id = "loader"
-        return node
+def _unalias_loader(tree: ast.Module) -> tuple[ast.Module | None, str]:
+    """Rewrite the two supported alias forms to their canonical spelling, but only when the program
+    uses the alias it bound:
+      import loader as X           + X.load_data(...)  ->  import loader + loader.load_data(...)
+      from loader import load_data as Y + Y(...)       ->  from loader import load_data + load_data(...)
+    A reference to the unaliased name in an aliased program is an unbound name: reject it."""
+    renames: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name == "loader" and a.asname:
+                    renames[a.asname] = "loader"
+                    a.asname = None
+        elif isinstance(node, ast.ImportFrom) and node.module == "loader":
+            for a in node.names:
+                if a.name == "load_data" and a.asname:
+                    renames[a.asname] = "load_data"
+                    a.asname = None
+    if not renames:
+        return tree, ""
+    names = [n for n in ast.walk(tree) if isinstance(n, ast.Name)]
+    for canonical in set(renames.values()):
+        if any(n.id == canonical for n in names):
+            return None, f"uses unbound name {canonical!r} next to an alias"
+    for n in names:
+        if n.id in renames:
+            n.id = renames[n.id]
+    return tree, ""
 
 
 def _strip_docstrings(tree: ast.AST) -> ast.AST:
@@ -811,10 +864,12 @@ def _matches(src: str, fname: str, accepted: list[str]) -> tuple[bool, str]:
     tree, err = _parse_py(src, fname)
     if tree is None:
         return False, err
-    tree = _strip_docstrings(tree)
-    if fname == "main.py":
-        tree = _UnaliasLoader().visit(tree)
     try:
+        tree = _strip_docstrings(tree)
+        if fname == "main.py":
+            tree, err = _unalias_loader(tree)
+            if tree is None:
+                return False, f"{fname}: {err}"
         got = ast.dump(tree, include_attributes=False)
     except RecursionError:
         return False, f"{fname}: too deeply nested"
@@ -855,8 +910,8 @@ def _check_add(files: dict[str, str]) -> tuple[bool, str]:
 
 def _check_config(files: dict[str, str]) -> tuple[bool, str]:
     try:
-        cfg = json.loads(files.get("config.json", ""))
-    except (json.JSONDecodeError, ValueError):
+        cfg = strict_json(files.get("config.json", ""))
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return False, "config.json is not valid JSON"
     if not isinstance(cfg, dict):
         return False, "config.json is not an object"
@@ -992,7 +1047,9 @@ class Client:
             raise HttpRejected(e.code, err_body) from None
         with resp_cm as resp:
             if stream:
-                chunks, done = parse_sse(list(resp))
+                # read() raises IncompleteRead when the body is shorter than Content-Length or a
+                # chunked body is cut, so HTTP completion is verified as well as SSE completion.
+                chunks, done = parse_sse(resp.read())
                 body = reassemble_stream(chunks, done=done)  # validates every chunk, incl. usage/model types
                 usage = next((c["usage"] for c in chunks if c.get("usage") is not None), None)
                 models = [c["model"] for c in chunks if "model" in c]
@@ -1040,6 +1097,19 @@ def check_api_key(key: str) -> None:
         raise SystemExit("API key from the environment contains whitespace or non-printable characters; refusing to send it")
 
 
+def redact_obj(value: Any, secret: str) -> Any:
+    """Redact the key from every string in a record (keys and values), after grading."""
+    if not secret:
+        return value
+    if isinstance(value, str):
+        return redact(value, secret)
+    if isinstance(value, list):
+        return [redact_obj(v, secret) for v in value]
+    if isinstance(value, dict):
+        return {redact(k, secret) if isinstance(k, str) else k: redact_obj(v, secret) for k, v in value.items()}
+    return value
+
+
 def redact(text: str, secret: str) -> str:
     """Defence in depth; check_api_key already refuses keys that could end up in an exception."""
     for v in {secret, secret.strip(), repr(secret)[1:-1]}:
@@ -1053,6 +1123,10 @@ def redact(text: str, secret: str) -> str:
 UNSUPPORTED_STATUSES = {400, 422, 501}
 _FEATURE = {"tool_choice_named": r"tool_choice", "parallel_calls": r"parallel_tool_calls"}
 _REJECT = r"(?:is\s+|are\s+)?(?:not\s+(?:yet\s+)?supported|unsupported|not\s+implemented)"
+_AMBIGUOUS = re.compile(
+    r"context|too\s+long|max(?:imum)?_?\s*tokens|auth|unauthori|forbidden|rate.?limit|quota|busy|overload|"
+    r"missing|required\s+field|invalid\s+json|timeout"
+)
 _QUALIFIER = r"(?:\s+(?:of\s+type\s+\w+|type\s+\w+|value\s+\S+|parameter|field|option|mode|=\s*\S+|\"[^\"]*\"|'[^']*'|`[^`]*`))*"
 
 
@@ -1063,10 +1137,12 @@ def unsupported_feature(case_id: str, status: int, body: str) -> bool:
     feat = _FEATURE.get(case_id)
     if feat is None or status not in UNSUPPORTED_STATUSES:
         return False
+    if _AMBIGUOUS.search(body.lower()):
+        return False  # a context, auth, rate or quota error anywhere in the body takes precedence
     try:
-        err = json.loads(body).get("error")
+        err = strict_json(body).get("error")
         msg = err.get("message") if isinstance(err, dict) else err
-    except (json.JSONDecodeError, ValueError, AttributeError):
+    except (json.JSONDecodeError, ValueError, AttributeError, RecursionError):
         msg = body
     if not isinstance(msg, str):
         return False
@@ -1210,7 +1286,8 @@ def summarize_rows(rows: list[dict], agentic_threshold: float, partial: bool = F
     if manifest is not None:
         keys = [(r.get("kind"), r.get("case"), r.get("trial")) for r in measured]
         expected = {(k, c, t) for k, c, t in manifest}
-        missing = [f"{k}:{c}:t{t}" for k, c, t in manifest if (k, c, t) not in set(keys)]
+        have = set(keys)
+        missing = [f"{k}:{c}:t{t}" for k, c, t in manifest if (k, c, t) not in have]
         extra = [k for k in keys if k not in expected]
         dups = len(keys) - len(set(keys))
         if missing:
@@ -1301,8 +1378,13 @@ def check_settings(st: Any) -> dict:
     return st
 
 
+MAX_TRIALS = 1000
+
+
 def manifest_from_settings(st: dict) -> list[list[Any]]:
     """The expected measurements come from the gate's own definitions, not from the evidence file."""
+    if st["trials"] > MAX_TRIALS:
+        raise ValueError("trials implausibly large")
     case_ids = [c["id"] for c in build_cases(1)]
     if st.get("only"):
         wanted = set(st["only"].split(","))
@@ -1311,8 +1393,17 @@ def manifest_from_settings(st: dict) -> list[list[Any]]:
     return expected_manifest(case_ids, task_ids, st["trials"])
 
 
-def check_row(row: dict) -> None:
-    """A measurement row must be internally consistent; raises ValueError otherwise."""
+def _str_list(v: Any) -> bool:
+    return isinstance(v, list) and all(isinstance(x, str) for x in v)
+
+
+def check_row(row: dict, start: dict | None = None) -> None:
+    """A measurement row must be internally consistent (and, given its start row, belong to the same
+    experiment); raises ValueError otherwise."""
+    if start is not None:
+        for k in ("gate", "model", "baseUrl"):
+            if row.get(k) != start.get(k):
+                raise ValueError(f"row {k} differs from its start record")
     blocking = {c["id"]: c["blocking"] for c in build_cases(1)}
     kind, cid, trial = row.get("kind"), row.get("case"), row.get("trial")
     if isinstance(trial, bool) or not isinstance(trial, int) or trial < 0:
@@ -1326,25 +1417,27 @@ def check_row(row: dict) -> None:
     if kind == "case":
         if cid not in blocking or row.get("blocking") is not blocking[cid]:
             raise ValueError(f"case {cid!r} or its blocking flag does not match the gate definition")
-        if row["passed"] and not (row.get("gradeOk") is True and clean):
-            raise ValueError(f"case {cid} passed without a clean graded response")
+        if row.get("unsupported") and (blocking[cid] or row["passed"] or row.get("error")):
+            raise ValueError(f"case {cid}: unsupported is only valid on a failed informational case")
+        if row["passed"]:
+            if not (row.get("gradeOk") is True and clean):
+                raise ValueError(f"case {cid} passed without a clean graded response")
+            if row.get("finishReason") not in OK_FINISH:
+                raise ValueError(f"case {cid} passed with finishReason {row.get('finishReason')!r}")
+            if not isinstance(row.get("reportedModel"), str):
+                raise ValueError(f"case {cid} passed without a reported model")
     elif kind == "agent":
         if cid not in {t["id"] for t in build_agent_tasks()} or row.get("blocking") is not True:
             raise ValueError(f"agent task {cid!r} does not match the gate definition")
+        tr = row.get("testRuns")
+        models = row.get("reportedModels")
         derived = bool(row.get("solved") is True and row.get("finished") is True
-                       and row.get("testedAfterLastChange") is True and clean)
+                       and row.get("testedAfterLastChange") is True and clean
+                       and type(tr) is int and tr >= 1 and _str_list(models) and len(models) >= 1)
         if row["passed"] != derived:
             raise ValueError(f"agent {cid} passed flag contradicts its components")
     else:
         raise ValueError(f"unknown row kind {kind!r}")
-
-
-def _incomplete(label: str, run_id: str, reason: str) -> dict:
-    return {
-        "label": label, "runId": run_id, "verdict": "INCOMPLETE", "reasons": [reason],
-        "blockingCasePassRate": None, "informationalCasePassRate": None,
-        "agenticSuccessRate": None, "medianAgentSteps": None,
-    }
 
 
 def latest_runs(lines: list[str]) -> tuple[dict[str, dict], list[str]]:
@@ -1416,12 +1509,23 @@ def latest_runs(lines: list[str]) -> tuple[dict[str, dict], list[str]]:
             latest[label] = _incomplete(label, run_id, f"run {run_id}: {r['order_bad'][0]}")
             continue
         try:
-            st = check_settings(r["starts"][0].get("settings"))
+            start, summary_row = r["starts"][0], r["summaries"][0]
+            if start.get("gate") != GATE_VERSION:
+                raise ValueError(f"unsupported gate version {start.get('gate')!r}")
+            st = check_settings(start.get("settings"))
+            if summary_row.get("settings") != st:
+                raise ValueError("summary settings differ from the start record")
+            for k in ("gate", "model", "baseUrl"):
+                if summary_row.get(k) != start.get(k):
+                    raise ValueError(f"summary {k} differs from the start record")
+            recorded = start.get("manifest")
+            if not isinstance(recorded, list) or len(recorded) != len(r["rows"]):
+                raise ValueError("recorded manifest missing or not matching the number of measurements")
             manifest = manifest_from_settings(st)
-            if r["starts"][0].get("manifest") != manifest:
+            if recorded != manifest:
                 raise ValueError("recorded manifest differs from the gate definition")
             for row in r["rows"]:
-                check_row(row)
+                check_row(row, start)
             recomputed = summarize_rows(
                 r["rows"], float(st["agenticThreshold"]), partial=bool(st.get("only") or st["skipAgentic"]),
                 manifest=manifest, allowed_models=st["allowedModels"],
@@ -1430,8 +1534,12 @@ def latest_runs(lines: list[str]) -> tuple[dict[str, dict], list[str]]:
             latest[label] = _incomplete(label, run_id, f"run {run_id} evidence invalid: {e}")
             continue
         summary = r["summaries"][0]
-        if recomputed["verdict"] != summary.get("verdict"):
-            latest[label] = _incomplete(label, run_id, f"summary says {summary.get('verdict')} but rows give {recomputed['verdict']}")
+        diff = [k for k in ("verdict", "blockingCasePassRate", "informationalCasePassRate", "agenticSuccessRate",
+                            "agenticTrials", "medianAgentSteps", "transportErrors") if summary.get(k) != recomputed.get(k)]
+        if diff:
+            latest[label] = _incomplete(
+                label, run_id, f"summary says {summary.get('verdict')} but rows give {recomputed['verdict']} (differs: {', '.join(diff)})"
+            )
             continue
         latest[label] = {**summary, **recomputed}
     return latest, problems
@@ -1488,9 +1596,8 @@ def cmd_run(a: argparse.Namespace) -> int:
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, "a") as fh:
         def emit(row: dict) -> None:
-            if isinstance(row.get("error"), str):
-                row = {**row, "error": redact(row["error"], api_key)}
             rows.append(row)
+            row = redact_obj(row, api_key)
             # ensure_ascii keeps every record on one physical line (U+2028, lone surrogates).
             fh.write(json.dumps({**base, **row}, ensure_ascii=True) + "\n")
             fh.flush()
@@ -1509,17 +1616,24 @@ def cmd_run(a: argparse.Namespace) -> int:
         measured = [r for r in rows if r.get("kind") in ("case", "agent")]
         summary = summarize_rows(measured, a.agentic_threshold, partial=bool(a.only or a.skip_agentic), manifest=manifest,
                                  allowed_models=settings["allowedModels"])
-        fh.write(json.dumps({**base, "kind": "summary", "settings": settings, **summary}, ensure_ascii=True) + "\n")
-    print(json.dumps(summary, indent=2))
+        fh.write(json.dumps(redact_obj({**base, "kind": "summary", "settings": settings, **summary}, api_key), ensure_ascii=True) + "\n")
+    print(json.dumps(redact_obj(summary, api_key), indent=2))
     return 0 if summary["verdict"] == "QUALIFIED" else 2
 
 
 def cmd_summarize(a: argparse.Namespace) -> int:
     lines: list[str] = []
+    bad_bytes: list[str] = []
     for path in a.files:
-        with open(path) as fh:
-            lines.extend(fh.read().split("\n"))  # physical JSONL lines only
+        with open(path, "rb") as fh:
+            for n, raw in enumerate(fh.read().split(b"\n"), 1):  # physical JSONL lines only
+                try:
+                    lines.append(raw.decode("utf-8"))
+                except UnicodeDecodeError:
+                    bad_bytes.append(f"{path} line {n}: invalid UTF-8")
+                    lines.append("")
     latest, problems = latest_runs(lines)
+    problems = bad_bytes + problems
     for p in problems:
         print(f"WARNING: {p}")
     if not latest:

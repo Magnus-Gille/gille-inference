@@ -241,6 +241,9 @@ describe("graders and simulated tests", () => {
     expect(grade("g_no_call", P([], "P a r i s"))).toBe(false);
     expect(grade("g_followup", P([], "It is 17°F."))).toBe(false);
     expect(grade("g_followup", P([], "It is 17 degrees Fahrenheit."))).toBe(false);
+    expect(grade("g_followup", P([], "It is 17.0F"))).toBe(false);
+    expect(grade("g_followup", P([], "17 degrees F"))).toBe(false);
+    expect(grade("g_followup", P([], "17°C (62.6°F)"))).toBe(true);
     expect(grade("g_single", P([["get_weather", { city: "Stockholmsvägen", unit: "celsius" }]]))).toBe(false);
   });
   it("simulated tests parse Python instead of matching text", () => {
@@ -262,6 +265,13 @@ describe("graders and simulated tests", () => {
     ).toBe(true);
     expect(check("_check_rename", { "loader.py": loader, "main.py": "# from loader import load_data\n# load_data('d')\n" })).toBe(false);
     expect(check("_check_rename", { "loader.py": loader.replace("helper(line)", "helper()"), "main.py": main })).toBe(false);
+    const qualified = "import loader as lib\n\n\nif __name__ == '__main__':\n    print(loader.load_data('data.txt'))\n";
+    expect(check("_check_rename", { "loader.py": loader, "main.py": qualified })).toBe(false); // unbound `loader`
+    const fromAlias = "from loader import load_data as read\n\n\nif __name__ == '__main__':\n    print(read('data.txt'))\n";
+    expect(check("_check_rename", { "loader.py": loader, "main.py": fromAlias })).toBe(true);
+    expect(check("_check_rename", { "loader.py": loader, "main.py": fromAlias.replace("read('", "load_data('") })).toBe(false);
+    const deep = "import loader\n\nx = " + "1 + ".repeat(20000) + "1\n";
+    expect(check("_check_rename", { "loader.py": loader, "main.py": deep })).toBe(false);
     expect(check("_check_add", { "calc.py": "def add(a, b):\n    return a + b" + mul, "test_calc.py": "def broken(:\n" })).toBe(false);
     expect(check("_check_add", { "calc.py": "# -*- coding: bogus -*-\ndef add(a, b):\n    return a + b" + mul })).toBe(false);
     expect(check("_check_add", { "calc.py": "def add(a, b):\n    return " + "(".repeat(5000) + "a" + ")".repeat(5000) + " + b" + mul })).toBe(false);
@@ -395,6 +405,13 @@ describe("end to end against a scripted stub", () => {
     ["oracle:marker_id", "NOT_QUALIFIED"],
     ["oracle:break_test", "NOT_QUALIFIED"],
     ["oracle:temp_f", "NOT_QUALIFIED"],
+    ["oracle:temp_f2", "NOT_QUALIFIED"],
+    ["oracle:dup_keys", "NOT_QUALIFIED"],
+    ["oracle:short_body", "INCOMPLETE"],
+    ["oracle:joined_done", "INCOMPLETE"],
+    ["oracle:empty_trailer", "INCOMPLETE"],
+    ["oracle:bool_index", "INCOMPLETE"],
+    ["oracle:ctx_code_400", "INCOMPLETE"],
   ])("one defect on an otherwise correct lane: %s -> %s", async (mode, want) => {
     const { status, summary, rows, port } = await runGate(mode);
     expect(summary.verdict).toBe(want);
@@ -456,6 +473,21 @@ describe("end to end against a scripted stub", () => {
     expect(summarize([...lines.slice(1), lines[0]].join("\n") + "\n").status).toBe(2);
     expect(summarize([...lines.slice(0, -1), JSON.stringify({ ...JSON.parse(lines[1]), kind: "note" }), lines[lines.length - 1]].join("\n") + "\n").status).toBe(2);
     expect(summarize(lines.join("\n").replace(/"startedAtEpoch": [0-9.e+]+/, '"startedAtEpoch": 1e400') + "\n").status).toBe(2);
+    // One contradictory field: finish, test runs, model identity, gate version, model, summary settings.
+    expect(summarize(mutate((r) => (r.case === "single_call" ? { ...r, finishReason: "length" } : r))).status).toBe(2);
+    expect(summarize(mutate((r) => (r.case === "agent_fix_bug" ? { ...r, testRuns: 0 } : r))).status).toBe(2);
+    expect(summarize(mutate((r) => (r.case === "agent_fix_bug" ? { ...r, reportedModels: [] } : r))).status).toBe(2);
+    expect(summarize(mutate((r) => (r.case === "single_call" ? { ...r, gate: "toolcall-agentic-gate-v1" } : r))).status).toBe(2);
+    expect(summarize(mutate((r) => (r.case === "single_call" ? { ...r, model: "other" } : r))).status).toBe(2);
+    expect(summarize(mutate((r) => (r.kind === "summary" ? { ...r, settings: { ...(r.settings as object), trials: 10 } } : r))).status).toBe(2);
+    expect(summarize(mutate((r) => (r.kind === "summary" ? { ...r, agenticSuccessRate: 0.5 } : r))).status).toBe(2);
+    // Invalid UTF-8 is reported, not a traceback.
+    const f8 = join(tempDir(), "bad.jsonl");
+    writeFileSync(f8, Buffer.concat([Buffer.from(lines.join("\n") + "\n"), Buffer.from([0xff, 0x0a])]));
+    const r8 = spawnSync("python3", [GATE, "summarize", f8], { encoding: "utf8" });
+    expect(r8.stdout).toContain("invalid UTF-8");
+    expect(r8.stderr).not.toContain("Traceback");
+    expect(r8.status).toBe(2);
     // A newer run that started but never finished hides the older qualification.
     const start = JSON.parse(lines[0]);
     const newer = JSON.stringify({ ...start, runId: "newer", startedAtEpoch: start.startedAtEpoch + 10 });
@@ -464,10 +496,23 @@ describe("end to end against a scripted stub", () => {
     expect(r.status).toBe(2);
   }, 30_000);
 
-  it("accepts an aliased import as a correct rename", async () => {
-    const { summary, status } = await runGate("oracle:alias_import");
+  it.each(["oracle:alias_import", "oracle:from_alias"])("accepts an aliased import as a correct rename: %s", async (mode) => {
+    const { summary, status } = await runGate(mode);
     expect(summary.verdict).toBe("QUALIFIED");
     expect(status).toBe(0);
+  }, 30_000);
+
+  it("redacts a printable API key that the endpoint reflects in a response", async () => {
+    const port = await startStub("oracle:reflect_key");
+    const out = join(tempDir(), "r.jsonl");
+    const r = spawnSync("python3", [GATE, "run", "--base-url", `http://127.0.0.1:${port}/v1`, "--model", "m", "--label", "k", "--out", out, "--trials", "1"], {
+      encoding: "utf8",
+      env: { ...process.env, M5_GATE_API_KEY: "SENTINEL-PRINTABLE-KEY-42" },
+    });
+    expect(r.status).toBe(0);
+    expect(readFileSync(out, "utf8")).not.toContain("SENTINEL-PRINTABLE-KEY-42");
+    expect(r.stdout + r.stderr).not.toContain("SENTINEL-PRINTABLE-KEY-42");
+    expect(readFileSync(out, "utf8")).toContain("[REDACTED]");
   }, 30_000);
 
   it("an informational feature the endpoint rejects with HTTP 400 is a capability miss, not INCOMPLETE", async () => {
@@ -503,6 +548,7 @@ describe("CLI boundaries", () => {
     expect(u("parallel_calls", "unsupported keyword parallel_tool_calls")).toBe(true);
     expect(u("tool_choice_named", "request missing model (fields: messages, tools, tool_choice) - unsupported request")).toBe(false);
     expect(u("tool_choice_named", "context_length_exceeded")).toBe(false);
+    expect(u("tool_choice_named", "Context length exceeded. Unsupported parameter: tool_choice.")).toBe(false);
   });
 
   it.each([["--agentic-threshold", "nan"], ["--agentic-threshold", "1.5"], ["--trials", "0"], ["--max-steps", "-1"], ["--timeout", "0"]])(
