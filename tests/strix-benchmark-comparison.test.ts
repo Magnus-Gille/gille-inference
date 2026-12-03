@@ -89,6 +89,7 @@ describe("Strix benchmark comparison", () => {
         draftDepth: 3,
         draftArtifactSha256: "2".repeat(64),
         draftSettingsSha256: "4".repeat(64),
+        speculationThresholdsSha256: "c".repeat(64),
       },
     });
     expect(compareStrixServerReports(control, candidate, "speculation").axis).toBe("speculation");
@@ -111,6 +112,17 @@ describe("Strix benchmark comparison", () => {
       report({ provenance: { ...runtimeCandidate.provenance, draftArtifactSha256: "2".repeat(64), speculationThresholdsSha256: "b".repeat(64) } }),
       "runtime",
     )).toThrow(/speculationThresholdsSha256/);
+    // With both threshold digests absent, a speculative runtime comparison cannot prove thresholds held.
+    const { speculationThresholdsSha256: _t1, ...noThresholdControl } = runtimeControl.provenance as any;
+    expect(() => compareStrixServerReports(
+      report({ provenance: noThresholdControl }),
+      report({ provenance: { ...noThresholdControl, runtimeCommit: "8".repeat(40), runtimeBinarySha256: "8".repeat(64) } }),
+      "runtime",
+    )).toThrow(/requires speculationThresholdsSha256 on both reports/);
+    // Direct-only comparisons keep working without the digest.
+    expect(compareStrixServerReports(report(), report({
+      provenance: { ...provenance, runtimeCommit: "8".repeat(40), runtimeBinarySha256: "8".repeat(64), serverArgsSha256: "1".repeat(64) },
+    }), "runtime").axis).toBe("runtime");
     // An unknown (e.g. misspelled) mode cannot bypass the drafter digest rules.
     const { draftArtifactSha256: _a, draftSettingsSha256: _s, ...bare } = candidate.provenance;
     expect(() => compareStrixServerReports(control, report({ provenance: { ...bare, speculation: "draft-dpsark" } }), "speculation"))

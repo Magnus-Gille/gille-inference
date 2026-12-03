@@ -166,6 +166,10 @@ function assertControlledProvenance(control: StrixServerProvenance, candidate: S
     if (control.serverArgsInvariantSha256 !== candidate.serverArgsInvariantSha256) {
       throw new Error("server arguments changed outside the permitted speculation flags");
     }
+  } else if ((control.speculation !== "none" || candidate.speculation !== "none") &&
+      (control.speculationThresholdsSha256 === undefined || candidate.speculationThresholdsSha256 === undefined)) {
+    // Without both digests, a changed draft threshold would hide inside the changed argv hash.
+    throw new Error(`comparison axis ${axis} with speculation enabled requires speculationThresholdsSha256 on both reports; recapture provenance`);
   }
   const keys = new Set<keyof StrixServerProvenance>([
     ...(Object.keys(control) as Array<keyof StrixServerProvenance>),

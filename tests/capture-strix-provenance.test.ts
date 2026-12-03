@@ -52,6 +52,7 @@ describe("capture Strix provenance", () => {
     const exit = await runCaptureStrixProvenance(ARGV, {
       hashFile: async (path) => path.includes("models") ? "a".repeat(64) : "c".repeat(64),
       readProcExe: () => "/opt/llama-server",
+      readProcIdentity: () => "server-start-1",
       readProcArgs: () => Buffer.from("llama-server\0--model\0/private/model.gguf\0"),
       kernel: () => "6.14.0",
       mesa: () => "25.2.0",
@@ -80,6 +81,7 @@ describe("capture Strix provenance", () => {
     const exit = await runCaptureStrixProvenance(candidateArgv, {
       hashFile: async (path) => path.includes("models") ? "a".repeat(64) : "c".repeat(64),
       readProcExe: () => "/opt/llama-server",
+      readProcIdentity: () => "server-start-1",
       readProcArgs: () => Buffer.from([
         "llama-server", "--spec-type", "draft-mtp", "--spec-draft-n-max", "15", "",
       ].join("\0")),
@@ -107,6 +109,7 @@ describe("capture Strix provenance", () => {
       sameFilesystemView: () => sameView,
       hashFile: async (path: string) => path.includes("dspark") ? "2".repeat(64) : path.includes("models") ? "a".repeat(64) : "c".repeat(64),
       readProcExe: () => "/opt/llama-server",
+      readProcIdentity: () => "server-start-1",
       readProcArgs: () => Buffer.from([...proc, ""].join("\0")),
       kernel: () => "6.14.0", mesa: () => "25.2.0", rocm: () => null,
       write, stdout: vi.fn(), stderr,
@@ -143,6 +146,13 @@ describe("capture Strix provenance", () => {
       readProcArgs: () => Buffer.from([...(++reads === 1 ? spec : [...spec, "--spec-draft-p-min", "0.9"]), ""].join("\0")) };
     expect(await runCaptureStrixProvenance([...draftArgv, "--draft-artifact", "/models/dspark.gguf"], swapped)).toBe(1);
     expect(respawned).toHaveBeenCalledWith(expect.stringMatching(/changed during capture/));
+
+    // A replaced process (PID reuse, new exe or start time) with identical argv and view is refused.
+    const replaced = vi.fn();
+    let identities = 0;
+    const reused = { ...deps(spec, vi.fn(), replaced), readProcIdentity: () => `start-${++identities}` };
+    expect(await runCaptureStrixProvenance([...draftArgv, "--draft-artifact", "/models/dspark.gguf"], reused)).toBe(1);
+    expect(replaced).toHaveBeenCalledWith(expect.stringMatching(/identity, argv or filesystem view changed/));
 
     const otherView = vi.fn();
     expect(await runCaptureStrixProvenance([...draftArgv, "--draft-artifact", "/models/dspark.gguf"], deps(spec, vi.fn(), otherView, false))).toBe(1);

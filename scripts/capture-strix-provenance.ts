@@ -49,6 +49,20 @@ interface Dependencies {
   stderr: (line: string) => void;
   /** True when capture sees the same mount namespace and root as the server process. */
   sameFilesystemView?: (pid: number) => boolean;
+  /** Start time, executable identity, mount namespace and root of the process; must not change during capture. */
+  readProcIdentity?: (pid: number) => string;
+}
+
+function readProcIdentity(pid: number): string {
+  // Field 22 of /proc/<pid>/stat (after the parenthesised comm) is the start time in clock ticks.
+  const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+  const startTime = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+  const exe = statSync(`/proc/${pid}/exe`, { bigint: true });
+  const root = statSync(`/proc/${pid}/root`, { bigint: true });
+  return JSON.stringify([
+    startTime, readlinkSync(`/proc/${pid}/exe`, "utf8"), `${exe.dev}:${exe.ino}`,
+    readlinkSync(`/proc/${pid}/ns/mnt`, "utf8"), `${root.dev}:${root.ino}`,
+  ]);
 }
 
 function sameFilesystemView(pid: number): boolean {
@@ -268,6 +282,7 @@ const DEFAULT_DEPS: Dependencies = {
 export async function runCaptureStrixProvenance(argv: string[], deps: Dependencies = DEFAULT_DEPS): Promise<number> {
   try {
     const args = parseCaptureArgs(argv);
+    const identity = (deps.readProcIdentity ?? readProcIdentity)(args.pid);
     const runtimeBinary = deps.readProcExe(args.pid);
     const procArgs = deps.readProcArgs(args.pid);
     if (procArgs.byteLength === 0) throw new Error("server process has an empty command line");
@@ -332,9 +347,10 @@ export async function runCaptureStrixProvenance(argv: string[], deps: Dependenci
       cacheIdleSlots: args.cacheIdleSlots,
     });
     // Hashing is asynchronous: the process must still have the same argv and filesystem view now.
-    if (!deps.readProcArgs(args.pid).equals(procArgs) ||
+    if ((deps.readProcIdentity ?? readProcIdentity)(args.pid) !== identity ||
+        !deps.readProcArgs(args.pid).equals(procArgs) ||
         (args.draftArtifact !== null && !(deps.sameFilesystemView ?? sameFilesystemView)(args.pid))) {
-      throw new Error("server process argv or filesystem view changed during capture");
+      throw new Error("server process identity, argv or filesystem view changed during capture");
     }
     deps.write(args.outPath, `${JSON.stringify(provenance, null, 2)}\n`);
     deps.stdout(JSON.stringify({ status: "complete", outPath: resolve(args.outPath), pid: args.pid }));
