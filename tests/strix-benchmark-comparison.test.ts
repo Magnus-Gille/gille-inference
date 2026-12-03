@@ -127,6 +127,12 @@ describe("Strix benchmark comparison", () => {
     expect(() => compareStrixServerReports(report(), report({
       provenance: { ...fresh, speculationThresholdsSha256: hashDraftSettings([["--spec-draft-p-min", "0.8"]]) },
     }), "runtime")).toThrow(/speculationThresholdsSha256/);
+    // Exactly one speculative report missing its threshold digest is still refused.
+    expect(() => compareStrixServerReports(
+      report({ provenance: noThresholdControl }),
+      report({ provenance: { ...runtimeControl.provenance, runtimeCommit: "8".repeat(40), runtimeBinarySha256: "8".repeat(64) } }),
+      "runtime",
+    )).toThrow(/requires speculationThresholdsSha256 on both reports/);
     // Direct-only comparisons keep working without the digest.
     expect(compareStrixServerReports(report(), report({
       provenance: { ...provenance, runtimeCommit: "8".repeat(40), runtimeBinarySha256: "8".repeat(64), serverArgsSha256: "1".repeat(64) },

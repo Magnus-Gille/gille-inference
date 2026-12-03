@@ -154,6 +154,12 @@ describe("capture Strix provenance", () => {
     expect(await runCaptureStrixProvenance([...draftArgv, "--draft-artifact", "/models/dspark.gguf"], reused)).toBe(1);
     expect(replaced).toHaveBeenCalledWith(expect.stringMatching(/identity, argv or filesystem view changed/));
 
+    const malformed = vi.fn();
+    const badBytes = { ...deps(spec, vi.fn(), malformed),
+      readProcArgs: () => Buffer.concat([Buffer.from([...spec, ""].join("\0")), Buffer.from([0x2f, 0xff, 0x00])]) };
+    expect(await runCaptureStrixProvenance([...draftArgv, "--draft-artifact", "/models/dspark.gguf"], badBytes)).toBe(1);
+    expect(malformed).toHaveBeenCalledWith(expect.stringMatching(/not valid UTF-8/));
+
     const otherView = vi.fn();
     expect(await runCaptureStrixProvenance([...draftArgv, "--draft-artifact", "/models/dspark.gguf"], deps(spec, vi.fn(), otherView, false))).toBe(1);
     expect(otherView).toHaveBeenCalledWith(expect.stringMatching(/mount namespace/));

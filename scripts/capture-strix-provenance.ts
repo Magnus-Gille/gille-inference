@@ -195,7 +195,14 @@ interface ObservedSpeculationArgs {
 const THRESHOLD_FLAGS = ["--spec-draft-n-min", "--spec-draft-p-min", "--spec-draft-p-split"] as const;
 
 function analyzeServerArgs(procArgs: Buffer): ObservedSpeculationArgs {
-  const argv = procArgs.toString("utf8").split("\0");
+  let decoded: string;
+  try {
+    // Lossy decoding would map distinct byte paths onto one U+FFFD spelling and hash the wrong file.
+    decoded = new TextDecoder("utf-8", { fatal: true }).decode(procArgs);
+  } catch {
+    throw new Error("server process argv is not valid UTF-8");
+  }
+  const argv = decoded.split("\0");
   if (argv.at(-1) === "") argv.pop();
   const invariant: string[] = [];
   const speculationValues = new Map<string, string>();
