@@ -93,6 +93,7 @@ function report(
       serverArgsSha256: speculation === "none" ? "d".repeat(64) : "f".repeat(64 - String(draftDepth).length) + String(draftDepth),
       speculation,
       draftDepth,
+      ...(speculation.startsWith("draft-") && speculation !== "draft-mtp" ? { draftArtifactSha256: "7".repeat(64) } : {}),
     },
     batches,
     summaries,

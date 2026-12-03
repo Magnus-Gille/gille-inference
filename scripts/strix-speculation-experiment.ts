@@ -170,6 +170,16 @@ export async function preflightStrixSpeculationArtifacts(
   ];
   if (config.model.mmprojPath !== null) artifacts.push(["mmproj", config.model.mmprojPath, config.model.mmprojSha256!]);
   if (config.draft.modelPath !== null) artifacts.push(["draftModel", config.draft.modelPath, config.draft.modelSha256!]);
+  // Lexical aliases, symlinks and hard links of one file must not count as separate model artifacts.
+  const modelFiles = new Map<string, string>();
+  for (const [label, path] of artifacts) {
+    if (label !== "model" && label !== "mmproj" && label !== "draftModel") continue;
+    const stat = statSync(path);
+    const identity = `${stat.dev}:${stat.ino}`;
+    const previous = modelFiles.get(identity);
+    if (previous !== undefined) throw new Error(`${label} is the same file as ${previous}`);
+    modelFiles.set(identity, label);
+  }
   const hashes: Record<string, string> = {};
   for (const [label, path, expected] of artifacts) {
     checkBudget();

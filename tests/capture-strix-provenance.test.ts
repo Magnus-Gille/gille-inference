@@ -124,6 +124,11 @@ describe("capture Strix provenance", () => {
     expect(await runCaptureStrixProvenance(ARGV, deps([...base, "-md", "/models/dspark.gguf"], vi.fn(), directWithDrafter))).toBe(1);
     expect(directWithDrafter).toHaveBeenCalledWith(expect.stringMatching(/drafter without an enabled speculative arm/));
 
+    const relative = vi.fn();
+    const relativeSpec = spec.map((value) => value === "/models/dspark.gguf" ? "dspark.gguf" : value);
+    expect(await runCaptureStrixProvenance([...draftArgv, "--draft-artifact", "dspark.gguf"], deps(relativeSpec, vi.fn(), relative))).toBe(1);
+    expect(relative).toHaveBeenCalledWith(expect.stringMatching(/relative path/));
+
     expect(() => hashServerArgsInvariant(Buffer.from([...spec, "--model-draft", "/x.gguf", ""].join("\0"))))
       .toThrow(/duplicate speculation argument/);
   });

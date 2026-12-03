@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import type { ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -76,7 +76,7 @@ function fixture(): Record<string, unknown> {
   };
 }
 
-function cycleReport(serverArgsSha256: string, speculation: "none" | "draft-mtp", draftDepth: number | null, wallMs: number, serverArgsInvariantSha256: string): Record<string, unknown> {
+function cycleReport(serverArgsSha256: string, speculation: "none" | "draft-mtp" | "draft-dspark", draftDepth: number | null, wallMs: number, serverArgsInvariantSha256: string): Record<string, unknown> {
   const request = {
     ok: true, oraclePass: true, ttftMs: 10, totalMs: wallMs,
     promptTokens: 10, completionTokens: 10, promptTokensPerSecond: 100,
@@ -301,6 +301,15 @@ describe("Strix speculation experiment contract", () => {
       raw.draft.modelSha256 = "0".repeat(64);
       await expect(preflightStrixSpeculationArtifacts(validateStrixSpeculationExperimentConfig(raw), probes))
         .rejects.toThrow(/draftModel hash differs/);
+      // Lexical aliases and symlinks of the target are one file, not a separate drafter.
+      raw.draft.modelSha256 = digest("model");
+      raw.draft.modelPath = `${root}/./model`;
+      await expect(preflightStrixSpeculationArtifacts(validateStrixSpeculationExperimentConfig(raw), probes))
+        .rejects.toThrow(/draftModel is the same file as model/);
+      symlinkSync(files["model"]!, join(root, "draft-link"));
+      raw.draft.modelPath = join(root, "draft-link");
+      await expect(preflightStrixSpeculationArtifacts(validateStrixSpeculationExperimentConfig(raw), probes))
+        .rejects.toThrow(/draftModel is the same file as model/);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -393,6 +402,31 @@ describe("Strix speculation experiment contract", () => {
     expect(merged.batches.map((batch) => batch.repetition)).toEqual([0, 1, 2]);
     expect(merged.summaries[0]).toMatchObject({ batches: 3, requests: 3, oraclePasses: 3, acceptanceRate: 0.8 });
     expect(merged.measurementLimits.at(-1)).toMatch(/does not authorize deployment/i);
+  });
+
+  it("merges an external-drafter arm only when every cycle carries the reviewed drafter digest", () => {
+    const raw = fixture() as any;
+    raw.draft = { type: "draft-dspark", modelPath: "/models/dspark.gguf", modelSha256: "1".repeat(64), gpuLayers: 99 };
+    const config = validateStrixSpeculationExperimentConfig(raw);
+    const plans = buildStrixSpeculationRunPlans(config, "/evidence");
+    const plan = plans.find((item) => item.arm.id === "draft-dspark-1")!;
+    const cycles = (digest: string | undefined) => [0, 1, 2].map((cycle) => {
+      const report = cycleReport(plan.serverArgsSha256, "draft-dspark", 1, 1_000, plan.serverArgsInvariantSha256) as any;
+      if (digest === undefined) delete report.provenance.draftArtifactSha256;
+      else report.provenance.draftArtifactSha256 = digest;
+      return { cycle, armId: plan.arm.id, report };
+    });
+    expect(mergeStrixSpeculationCycleReports(config, plan.arm, cycles("1".repeat(64))).provenance.draftArtifactSha256).toBe("1".repeat(64));
+    // The same wrong digest on every cycle is self-consistent but not the reviewed drafter.
+    expect(() => mergeStrixSpeculationCycleReports(config, plan.arm, cycles("2".repeat(64)))).toThrow(/provenance or fixture digest/);
+    expect(() => mergeStrixSpeculationCycleReports(config, plan.arm, cycles(undefined))).toThrow(/draftArtifactSha256 is required/);
+    const direct = plans[0]!;
+    const directCycles = [0, 1, 2].map((cycle) => {
+      const report = cycleReport(direct.serverArgsSha256, "none", null, 1_000, direct.serverArgsInvariantSha256) as any;
+      report.provenance.draftArtifactSha256 = "1".repeat(64);
+      return { cycle, armId: direct.arm.id, report };
+    });
+    expect(() => mergeStrixSpeculationCycleReports(config, direct.arm, directCycles)).toThrow(/separate drafter/);
   });
 
   it("rejects incomplete, duplicated, or provenance-mismatched cycle evidence", () => {

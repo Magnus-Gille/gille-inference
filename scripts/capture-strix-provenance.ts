@@ -250,6 +250,10 @@ export async function runCaptureStrixProvenance(argv: string[], deps: Dependenci
     if (observedSpeculation.draftModel !== null && (declaredDirect || observedSpeculation.speculation === null)) {
       throw new Error("captured process loads a drafter without an enabled speculative arm");
     }
+    if (observedSpeculation.draftModel !== null && !observedSpeculation.draftModel.startsWith("/")) {
+      // A relative -md resolves against the server's cwd, not ours; refuse rather than hash another file.
+      throw new Error("captured process loads its drafter from a relative path; restart it with an absolute -md");
+    }
     if (args.draftArtifact !== observedSpeculation.draftModel) {
       throw new Error("declared --draft-artifact does not match the drafter in the captured process argv");
     }

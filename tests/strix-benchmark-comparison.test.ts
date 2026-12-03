@@ -91,10 +91,24 @@ describe("Strix benchmark comparison", () => {
       },
     });
     expect(compareStrixServerReports(control, candidate, "speculation").axis).toBe("speculation");
-    expect(() => compareStrixServerReports(control, candidate, "runtime")).toThrow(/speculation|draft/);
+    // Runtime axis with the same external drafter mode on both sides: only the digest is disallowed.
+    const runtimeControl = report({ provenance: { ...candidate.provenance } });
+    const runtimeCandidate = report({
+      provenance: { ...candidate.provenance, runtimeCommit: "8".repeat(40), runtimeBinarySha256: "8".repeat(64), draftArtifactSha256: "3".repeat(64) },
+    });
+    expect(() => compareStrixServerReports(runtimeControl, runtimeCandidate, "runtime")).toThrow(/draftArtifactSha256/);
+    expect(compareStrixServerReports(runtimeControl, report({
+      provenance: { ...runtimeCandidate.provenance, draftArtifactSha256: "2".repeat(64) },
+    }), "runtime").axis).toBe("runtime");
     expect(() => compareStrixServerReports(report({
       provenance: { ...provenance, draftArtifactSha256: "2".repeat(64) },
     }), candidate, "speculation")).toThrow(/requires an enabled speculative arm/);
+    const { draftArtifactSha256: _omitted, ...withoutDigest } = candidate.provenance;
+    expect(() => compareStrixServerReports(control, report({ provenance: withoutDigest }), "speculation"))
+      .toThrow(/draftArtifactSha256 is required for draft-dspark/);
+    expect(() => compareStrixServerReports(control, report({
+      provenance: { ...candidate.provenance, speculation: "draft-mtp" },
+    }), "speculation")).toThrow(/separate drafter/);
     expect(() => compareStrixServerReports(control, report({
       provenance: { ...candidate.provenance, draftArtifactSha256: "XYZ" },
     }), "speculation")).toThrow(/draftArtifactSha256/);

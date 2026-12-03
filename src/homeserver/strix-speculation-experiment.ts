@@ -536,7 +536,10 @@ export function mergeStrixSpeculationCycleReports(
         comparable.provenance.serverArgsSha256 !== expectedArgvSha ||
         comparable.provenance.serverArgsInvariantSha256 !== expectedInvariantSha ||
         comparable.provenance.speculation !== arm.speculation ||
-        comparable.provenance.draftDepth !== arm.draftDepth) {
+        comparable.provenance.draftDepth !== arm.draftDepth ||
+        // Each report must carry exactly the reviewed drafter, not merely agree with its siblings.
+        comparable.provenance.draftArtifactSha256 !==
+          (arm.speculation === "none" || config.draft.modelSha256 === null ? undefined : config.draft.modelSha256)) {
       throw new Error(`${arm.id} report provenance or fixture digest does not match its reviewed arm`);
     }
     if (canonical !== null && (

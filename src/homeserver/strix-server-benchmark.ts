@@ -65,6 +65,11 @@ export interface StrixServerProvenance {
   cacheIdleSlots: "on" | "off";
 }
 
+/** Speculation types that load a separate drafter artifact and therefore must bind its digest. */
+export const EXTERNAL_DRAFTER_SPECULATION: ReadonlySet<string> = new Set([
+  "draft-simple", "draft-eagle3", "draft-dflash", "draft-dspark", "draft-dflash2", "draft-lilicorr",
+]);
+
 export interface SpeculationSnapshot {
   draftTokens: number;
   acceptedTokens: number;
@@ -265,13 +270,16 @@ export function validateServerProvenance(value: unknown): StrixServerProvenance 
     throw new Error("provenance.serverArgsInvariantSha256 must be a lowercase SHA-256 when present");
   }
   const draftArtifactSha256 = record["draftArtifactSha256"];
+  const externalDrafter = EXTERNAL_DRAFTER_SPECULATION.has(String(record["speculation"]));
   if (draftArtifactSha256 !== undefined) {
     if (typeof draftArtifactSha256 !== "string" || !/^[a-f0-9]{64}$/.test(draftArtifactSha256)) {
       throw new Error("provenance.draftArtifactSha256 must be a lowercase SHA-256 when present");
     }
-    if (record["speculation"] === "none" || draftDepth === null) {
-      throw new Error("provenance.draftArtifactSha256 requires an enabled speculative arm");
+    if (!externalDrafter || draftDepth === null) {
+      throw new Error("provenance.draftArtifactSha256 requires an enabled speculative arm with a separate drafter");
     }
+  } else if (externalDrafter) {
+    throw new Error(`provenance.draftArtifactSha256 is required for ${String(record["speculation"])}`);
   }
   return {
     schemaVersion: 1,
