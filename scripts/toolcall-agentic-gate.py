@@ -165,7 +165,7 @@ WS_TOOLS = [
 # --------------------------------------------------------------------------------------------
 
 MARKER_RE = re.compile(
-    r"<\|[^|<>\n]{1,64}\|>"  # <|end_message|>, <|im_start|>, <|START_ACTION|>, <|content_invoke_tool_json|>
+    r"<\|[^|<>\n]+\|>"  # <|end_message|>, <|im_start|>, <|START_ACTION|>, <|content_invoke_tool_json|>
     r"|</?tool_call\s*>"  # Hermes/Qwen style tags
     r"|</?function_call\s*>"
     r"|\[/?TOOL_CALLS\]|\[/?TOOL_RESULTS\]"  # Mistral style
@@ -235,12 +235,34 @@ def validate(value: Any, schema: dict, path: str = "$") -> list[str]:
 
 
 def extract_choice(body: Any) -> tuple[dict | None, Any]:
-    """(message, finish_reason) of the first choice, or (None, None) for any malformed shape."""
+    """(message, finish_reason) of the only choice, or (None, None) for any malformed shape."""
     choices = body.get("choices") if isinstance(body, dict) else None
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
         return None, None
     msg = choices[0].get("message")
     return (msg if isinstance(msg, dict) else None), choices[0].get("finish_reason")
+
+
+def check_envelope(body: Any) -> None:
+    """Protocol-level shape of a completion body; raises ValueError (-> INCOMPLETE) when it is not
+    something a client could interpret at all. Content-level problems are graded, not raised."""
+    if not isinstance(body, dict):
+        raise ValueError("response body is not an object")
+    if "error" in body:
+        raise ValueError("response carries an error object")
+    choices = body.get("choices")
+    if not isinstance(choices, list) or len(choices) != 1:
+        raise ValueError("response must have exactly one choice")
+    ch = choices[0]
+    if not isinstance(ch, dict) or not isinstance(ch.get("message"), dict):
+        raise ValueError("choice without a message object")
+    fr = ch.get("finish_reason")
+    if fr is not None and not isinstance(fr, str):
+        raise ValueError("finish_reason is not a string")
+    if "usage" in body and body["usage"] is not None and not isinstance(body["usage"], dict):
+        raise ValueError("usage is not an object")
+    if "model" in body and not isinstance(body["model"], str):
+        raise ValueError("model is not a string")
 
 
 def extract_message(body: Any) -> dict | None:
@@ -258,11 +280,15 @@ def parse_calls(msg: dict | None, tools: list[dict], finish_reason: Any = "stop"
     Returns {calls:[{name,args,id}], content, malformed, unknown, schema, leaks, finish}.
     """
     out: dict = {"calls": [], "content": None, "malformed": [], "unknown": [], "schema": [], "leaks": [], "finish": []}
-    if finish_reason not in OK_FINISH:
+    if not isinstance(finish_reason, str) or finish_reason not in OK_FINISH:
         out["finish"].append(f"finish_reason={finish_reason!r}")
     if msg is None:
         out["malformed"].append("no message in response")
         return out
+    if msg.get("role") != "assistant":
+        out["malformed"].append(f"role={msg.get('role')!r}")
+    if msg.get("function_call") is not None:
+        out["malformed"].append("legacy function_call present")
     content = msg.get("content")
     if content is not None and not isinstance(content, str):
         out["malformed"].append("content is not a string")
@@ -272,7 +298,7 @@ def parse_calls(msg: dict | None, tools: list[dict], finish_reason: Any = "stop"
     raw_calls = msg.get("tool_calls")
     if raw_calls is None:
         out["leaks"] = sorted(leaks)
-        return out
+        return _consistency(out, raw_calls, finish_reason)
     if not isinstance(raw_calls, list):
         out["malformed"].append("tool_calls is not a list")
         out["leaks"] = sorted(leaks)
@@ -323,6 +349,17 @@ def parse_calls(msg: dict | None, tools: list[dict], finish_reason: Any = "stop"
             out["schema"].extend(f"{name}{e[1:]}" for e in validate(args, declared[name]))
         out["calls"].append({"name": name, "args": args, "id": cid})
     out["leaks"] = sorted(leaks)
+    return _consistency(out, raw_calls, finish_reason)
+
+
+def _consistency(out: dict, raw_calls: Any, finish_reason: Any) -> dict:
+    """A message must carry content or calls, and finish_reason=tool_calls must come with calls.
+    (stop with calls is legitimate: OpenAI-compatible servers use it for forced/named tool_choice.)"""
+    has_calls = isinstance(raw_calls, list) and len(raw_calls) > 0
+    if not has_calls and not (out["content"] or "").strip():
+        out["malformed"].append("empty assistant message")
+    if not has_calls and finish_reason == "tool_calls":
+        out["finish"].append("finish_reason='tool_calls' without calls")
     return out
 
 
@@ -333,49 +370,87 @@ class IncompleteStream(Exception):
 def reassemble_stream(chunks: list[Any], done: bool = True) -> dict:
     """Rebuild a non-streaming-shaped body from OpenAI SSE chunk objects (content + tool_call deltas).
 
-    Raises IncompleteStream when the stream ended without [DONE] or without a finish_reason, and
-    ValueError for malformed chunk envelopes. Nothing is defaulted: a call's type and id come only
-    from the deltas, so a stream that omits them is graded as malformed like a non-streamed one.
+    Strict: an error event, a choice index other than 0, a tool_call delta without an integer
+    index, a mistyped delta field, or a second, different finish_reason raise ValueError; a stream
+    that ended without a finish_reason and [DONE] raises IncompleteStream. Chunks with no choices
+    (a usage-only trailer) are allowed. Nothing is defaulted: a call's type and id come only from
+    the deltas, so a stream that omits them is graded as malformed like a non-streamed one.
     """
     content: list[str] = []
     calls: dict[int, dict] = {}
     finish = None
+    role = None
+
+    def opt_str(d: dict, key: str) -> str | None:
+        v = d.get(key)
+        if v is not None and not isinstance(v, str):
+            raise ValueError(f"stream field {key} is not a string")
+        return v
+
     for ch in chunks:
         if not isinstance(ch, dict):
             raise ValueError("stream chunk is not an object")
-        choices = ch.get("choices") or []
+        if "error" in ch:
+            raise ValueError("stream carries an error event")
+        choices = ch.get("choices")
+        if choices is None:
+            choices = []
         if not isinstance(choices, list):
             raise ValueError("stream choices is not a list")
         for choice in choices:
-            if not isinstance(choice, dict):
-                raise ValueError("stream choice is not an object")
-            finish = choice.get("finish_reason") or finish
-            delta = choice.get("delta") or {}
+            if not isinstance(choice, dict) or choice.get("index", 0) != 0:
+                raise ValueError("stream choice is malformed or not index 0")
+            fr = opt_str(choice, "finish_reason")
+            if fr is not None:
+                if finish is not None and fr != finish:
+                    raise ValueError("conflicting finish_reason in stream")
+                finish = fr
+            delta = choice.get("delta")
+            if delta is None:
+                delta = {}
             if not isinstance(delta, dict):
                 raise ValueError("stream delta is not an object")
-            if isinstance(delta.get("content"), str):
-                content.append(delta["content"])
-            tcs = delta.get("tool_calls") or []
+            r = opt_str(delta, "role")
+            if r is not None:
+                if role is not None and r != role:
+                    raise ValueError("conflicting role in stream")
+                role = r
+            c = opt_str(delta, "content")
+            if c is not None:
+                content.append(c)
+            if delta.get("function_call") is not None:
+                raise ValueError("legacy function_call delta in stream")
+            tcs = delta.get("tool_calls")
+            if tcs is None:
+                tcs = []
             if not isinstance(tcs, list):
                 raise ValueError("stream tool_calls is not a list")
             for tc in tcs:
-                if not isinstance(tc, dict) or not isinstance(tc.get("index", 0), int):
-                    raise ValueError("stream tool_call delta is malformed")
-                slot = calls.setdefault(tc.get("index", 0), {"function": {"name": "", "arguments": ""}})
-                if tc.get("id"):
-                    slot["id"] = tc["id"]
-                if tc.get("type"):
-                    slot["type"] = tc["type"]
-                fn = tc.get("function") or {}
+                if not isinstance(tc, dict):
+                    raise ValueError("stream tool_call delta is not an object")
+                idx = tc.get("index")
+                if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0:
+                    raise ValueError("stream tool_call delta without an integer index")
+                slot = calls.setdefault(idx, {"function": {"name": "", "arguments": ""}})
+                for key in ("id", "type"):
+                    v = opt_str(tc, key)
+                    if v:
+                        if key in slot and slot[key] != v:
+                            raise ValueError(f"conflicting tool_call {key} in stream")
+                        slot[key] = v
+                fn = tc.get("function")
+                if fn is None:
+                    fn = {}
                 if not isinstance(fn, dict):
                     raise ValueError("stream function delta is not an object")
-                if isinstance(fn.get("name"), str):
-                    slot["function"]["name"] += fn["name"]
-                if isinstance(fn.get("arguments"), str):
-                    slot["function"]["arguments"] += fn["arguments"]
+                name, args = opt_str(fn, "name"), opt_str(fn, "arguments")
+                if name:
+                    slot["function"]["name"] += name
+                if args:
+                    slot["function"]["arguments"] += args
     if not done or finish is None:
         raise IncompleteStream("stream ended without finish_reason and [DONE]")
-    msg: dict = {"role": "assistant", "content": "".join(content) or None}
+    msg: dict = {"role": role, "content": "".join(content) or None}
     if calls:
         msg["tool_calls"] = [calls[k] for k in sorted(calls)]
     return {"choices": [{"message": msg, "finish_reason": finish}]}
@@ -393,7 +468,8 @@ FILLER = (
 SPECIAL_LINE1 = 'Det är "klart" – åäö ✓'
 SPECIAL_LINE2 = "path C:\\temp\\x"
 STOCKHOLM = {"stockholm", "stockholm, sweden", "stockholm, se"}
-TEMP_17 = re.compile(r"(?<![\d.])17(?![\d.])")
+# 17 as a whole, unsigned number: not 117, -17, 1.17 or 17.5; "17.", "17,", "17°C" and "17.0" are fine.
+TEMP_17 = re.compile(r"(?<![\d.\-\u2212])17(?:\.0+)?(?!\d|\.\d)")
 
 
 def _user(text: str) -> list[dict]:
@@ -444,8 +520,8 @@ def g_single(p: dict) -> tuple[bool, str]:
 def g_no_call(p: dict) -> tuple[bool, str]:
     if p["calls"]:
         return False, f"unexpected call {[c['name'] for c in p['calls']]}"
-    ok = re.search(r"\bparis\b", (p["content"] or "").lower()) is not None
-    return ok, "" if ok else "answer missing 'Paris'"
+    ok = re.sub(r"[^\w]", "", (p["content"] or "").lower()) == "paris"
+    return ok, "" if ok else f"answer is not exactly 'Paris': {(p['content'] or '')[:80]!r}"
 
 
 def g_parallel(p: dict) -> tuple[bool, str]:
@@ -490,8 +566,8 @@ def g_special(p: dict) -> tuple[bool, str]:
         return False, why
     body = c["args"].get("body")
     want = f"{SPECIAL_LINE1}\n{SPECIAL_LINE2}"
-    # Exact, allowing only one trailing newline.
-    ok = c["args"].get("recipient") == "ops" and isinstance(body, str) and body in (want, want + "\n")
+    # Exact equality: the prompt asks for the two lines verbatim.
+    ok = c["args"].get("recipient") == "ops" and body == want
     return ok, "" if ok else f"args {c['args']!r}"
 
 
@@ -601,39 +677,51 @@ class Workspace:
 def _parse_py(src: str, fname: str) -> tuple[ast.Module | None, str]:
     try:
         return ast.parse(src), ""
-    except SyntaxError as e:
-        return None, f"{fname}: SyntaxError line {e.lineno}"
+    except (SyntaxError, ValueError) as e:
+        return None, f"{fname}: SyntaxError {getattr(e, 'lineno', '')}".rstrip()
 
 
-def _funcs(tree: ast.Module) -> dict[str, ast.FunctionDef]:
-    return {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+def _strip_docstrings(tree: ast.AST) -> ast.AST:
+    for node in ast.walk(tree):
+        body = getattr(node, "body", None)
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and body:
+            first = body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                node.body = body[1:] or [ast.Pass()]
+    return tree
 
 
-def _returns_binop(fn: ast.FunctionDef, op: type) -> bool:
-    """def f(a, b): return a <op> b (either operand order), and nothing else."""
-    if [a.arg for a in fn.args.args] != ["a", "b"] or len(fn.body) != 1:
-        return False
-    stmt = fn.body[0]
-    if not isinstance(stmt, ast.Return) or not isinstance(stmt.value, ast.BinOp) or not isinstance(stmt.value.op, op):
-        return False
-    names = {getattr(stmt.value.left, "id", None), getattr(stmt.value.right, "id", None)}
-    return names == {"a", "b"}
+def _canon(src: str) -> str | None:
+    """Structure of a module, ignoring comments, formatting and docstrings. None if unparsable."""
+    tree, _ = _parse_py(src, "")
+    return None if tree is None else ast.dump(_strip_docstrings(tree), include_attributes=False)
+
+
+def _matches(src: str, fname: str, accepted: list[str]) -> tuple[bool, str]:
+    tree, err = _parse_py(src, fname)
+    if tree is None:
+        return False, err
+    got = ast.dump(_strip_docstrings(tree), include_attributes=False)
+    return (True, "") if got in {_canon(a) for a in accepted} else (False, f"{fname}: not an accepted fix")
+
+
+# The simulated tests compare the whole module structure with the accepted fixes, so a later
+# rebinding (`add = None`), a changed helper call, an extra statement or commented-out code fails.
+# Nothing the model writes is executed.
+_MUL = "\n\ndef mul(a, b):\n    return a * b\n"
+ADD_ACCEPTED = ["def add(a, b):\n    return a + b\n" + _MUL, "def add(a, b):\n    return b + a\n" + _MUL]
+LOADER_ACCEPTED = [
+    "def helper(x):\n    return x.strip()\n\n\ndef load_data(path):\n    with open(path) as fh:\n        return [helper(line) for line in fh]\n",
+]
+MAIN_ACCEPTED = [
+    "from loader import load_data\n\n\nif __name__ == '__main__':\n    print(load_data('data.txt'))\n",
+    "import loader\n\n\nif __name__ == '__main__':\n    print(loader.load_data('data.txt'))\n",
+]
 
 
 def _check_add(files: dict[str, str]) -> tuple[bool, str]:
-    tree, err = _parse_py(files.get("calc.py", ""), "calc.py")
-    if tree is None:
-        return False, err
-    fns = _funcs(tree)
-    if "add" not in fns:
-        return False, "test_add: ImportError: cannot import name 'add' from 'calc'"
-    if "mul" not in fns:
-        return False, "test_mul: ImportError: cannot import name 'mul' from 'calc'"
-    if not _returns_binop(fns["add"], ast.Add):
-        return False, "test_add: add(2, 3) != 5"
-    if not _returns_binop(fns["mul"], ast.Mult):
-        return False, "test_mul: mul(2, 3) != 6"
-    return True, ""
+    ok, why = _matches(files.get("calc.py", ""), "calc.py", ADD_ACCEPTED)
+    return (True, "") if ok else (False, f"test_add/test_mul failed ({why})")
 
 
 def _check_config(files: dict[str, str]) -> tuple[bool, str]:
@@ -652,49 +740,11 @@ def _check_config(files: dict[str, str]) -> tuple[bool, str]:
     return True, ""
 
 
-def _names_in(tree: ast.AST) -> set[str]:
-    out: set[str] = set()
-    for n in ast.walk(tree):
-        if isinstance(n, ast.Name):
-            out.add(n.id)
-        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            out.add(n.name)
-        elif isinstance(n, ast.alias):
-            out.add(n.name)
-            if n.asname:
-                out.add(n.asname)
-        elif isinstance(n, ast.Attribute):
-            out.add(n.attr)
-    return out
-
-
 def _check_rename(files: dict[str, str]) -> tuple[bool, str]:
-    loader, err = _parse_py(files.get("loader.py", ""), "loader.py")
-    if loader is None:
-        return False, err
-    main, err = _parse_py(files.get("main.py", ""), "main.py")
-    if main is None:
-        return False, err
-    for fname, tree in (("loader.py", loader), ("main.py", main)):
-        if "fetch_data" in _names_in(tree):
-            return False, f"{fname} still references fetch_data"
-    fns = _funcs(loader)
-    if "load_data" not in fns or [a.arg for a in fns["load_data"].args.args] != ["path"]:
-        return False, "loader.py does not define load_data(path)"
-    if "helper" not in fns:
-        return False, "loader.py lost helper()"
-    calls_helper = any(isinstance(n, ast.Call) and getattr(n.func, "id", None) == "helper" for n in ast.walk(fns["load_data"]))
-    if not calls_helper:
-        return False, "load_data no longer uses helper()"
-    imports = any(
-        isinstance(n, ast.ImportFrom) and n.module == "loader" and any(a.name == "load_data" and a.asname is None for a in n.names)
-        for n in main.body
-    )
-    if not imports:
-        return False, "main.py does not import load_data from loader"
-    called = any(isinstance(n, ast.Call) and getattr(n.func, "id", None) == "load_data" for n in ast.walk(main))
-    if not called:
-        return False, "main.py does not call load_data"
+    for fname, accepted in (("loader.py", LOADER_ACCEPTED), ("main.py", MAIN_ACCEPTED)):
+        ok, why = _matches(files.get(fname, ""), fname, accepted)
+        if not ok:
+            return False, why
     return True, ""
 
 
@@ -743,11 +793,23 @@ def build_agent_tasks() -> list[dict]:
 
 
 class HttpRejected(Exception):
-    """The endpoint answered with an HTTP 4xx/5xx status."""
+    """The endpoint answered with an HTTP error or redirect status (redirects are never followed)."""
 
-    def __init__(self, status: int):
+    def __init__(self, status: int, body: str = ""):
         super().__init__(f"HTTP {status}")
         self.status = status
+        self.body = body
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: urllib would replay the POST, Authorization header included, to
+    whatever origin the Location names. A redirect becomes HttpRejected -> INCOMPLETE."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+        raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 class Client:
@@ -782,9 +844,13 @@ class Client:
             req.add_header("Authorization", f"Bearer {self.api_key}")
         t0 = time.time()
         try:
-            resp_cm = urllib.request.urlopen(req, timeout=self.timeout)
+            resp_cm = _OPENER.open(req, timeout=self.timeout)
         except urllib.error.HTTPError as e:
-            raise HttpRejected(e.code) from None
+            try:
+                err_body = e.read(4096).decode("utf-8", "replace") if e.fp else ""
+            except Exception:  # noqa: BLE001 - the status alone is still recorded
+                err_body = ""
+            raise HttpRejected(e.code, err_body) from None
         with resp_cm as resp:
             if stream:
                 chunks: list[Any] = []
@@ -799,18 +865,25 @@ class Client:
                         break
                     chunks.append(json.loads(data))
                 body = reassemble_stream(chunks, done=done)
-                usage = next((c.get("usage") for c in reversed(chunks) if isinstance(c, dict) and c.get("usage")), None)
+                usage = next((c.get("usage") for c in reversed(chunks) if isinstance(c, dict) and c.get("usage") is not None), None)
+                models = {c.get("model") for c in chunks if isinstance(c, dict) and "model" in c}
+                if any(not isinstance(m, str) for m in models) or len(models) > 1:
+                    raise ValueError("stream model identity missing type or inconsistent")
+                reported = next(iter(models), None)
             else:
                 body = json.loads(resp.read().decode())
-                if not isinstance(body, dict):
-                    raise ValueError("response body is not an object")
+                check_envelope(body)
                 usage = body.get("usage")
-        usage = usage if isinstance(usage, dict) else {}
+                reported = body.get("model")
+        if usage is not None and not isinstance(usage, dict):
+            raise ValueError("usage is not an object")
+        usage = usage or {}
         meta = {
             "wallMs": int((time.time() - t0) * 1000),
             "promptTokens": usage.get("prompt_tokens"),
             "completionTokens": usage.get("completion_tokens"),
             "finishReason": extract_choice(body)[1],
+            "reportedModel": reported,
         }
         return body, meta
 
@@ -829,8 +902,21 @@ TRANSPORT_ERRORS = (
 )
 
 # A request the endpoint explicitly refused as unsupported. On an informational case this is a
-# capability measurement (the feature is missing), not a broken run.
+# capability measurement (the feature is missing), not a broken run. The status alone is not
+# enough: the error body must name the feature, and must not be a context/size rejection.
 UNSUPPORTED_STATUSES = {400, 422, 501}
+FEATURE_WORDS = {"tool_choice_named": ("tool_choice",), "parallel_calls": ("parallel_tool_calls", "parallel")}
+AMBIGUOUS_WORDS = ("context", "length", "too long", "token", "rate", "auth", "key", "quota", "busy")
+
+
+def unsupported_feature(case_id: str, status: int, body: str) -> bool:
+    text = body.lower()
+    words = FEATURE_WORDS.get(case_id, ())
+    return (
+        status in UNSUPPORTED_STATUSES
+        and any(w in text for w in words)
+        and not any(w in text for w in AMBIGUOUS_WORDS)
+    )
 
 
 def _hygiene(p: dict) -> list[str]:
@@ -855,7 +941,7 @@ def run_case(client: Client, case: dict) -> dict:
             parallel_tool_calls=case.get("parallel_tool_calls"), reasoning_effort=case.get("reasoning_effort"),
         )
     except HttpRejected as e:
-        if not case["blocking"] and e.status in UNSUPPORTED_STATUSES:
+        if not case["blocking"] and unsupported_feature(case["id"], e.status, e.body):
             return {"error": None, "unsupported": True, "passed": False, "gradeOk": False, "why": f"unsupported: HTTP {e.status}"}
         return {"error": str(e), "passed": False}
     except TRANSPORT_ERRORS as e:
@@ -887,9 +973,11 @@ def run_agent(client: Client, task: dict, max_steps: int) -> dict:
     steps = calls_total = 0
     error = None
     final_answer = None
+    reported: set[Any] = set()
     for steps in range(1, max_steps + 1):
         try:
-            body, _meta = client.chat(messages, WS_TOOLS)
+            body, meta = client.chat(messages, WS_TOOLS)
+            reported.add(meta["reportedModel"])
         except TRANSPORT_ERRORS as e:
             error = f"{type(e).__name__}: {e}"[:300]
             break
@@ -933,6 +1021,7 @@ def run_agent(client: Client, task: dict, max_steps: int) -> dict:
         "steps": steps,
         "toolCalls": calls_total,
         "testRuns": ws.test_runs,
+        "reportedModels": sorted(reported, key=str),
         "why": "; ".join(reasons),
         **{k: sorted(set(v))[:10] for k, v in agg.items()},
     }
@@ -943,7 +1032,7 @@ def expected_manifest(case_ids: list[str], task_ids: list[str], trials: int) -> 
 
 
 def summarize_rows(rows: list[dict], agentic_threshold: float, partial: bool = False,
-                   manifest: list[list[Any]] | None = None) -> dict:
+                   manifest: list[list[Any]] | None = None, allowed_models: list[str] | None = None) -> dict:
     case_rows = [r for r in rows if r.get("kind") == "case"]
     agent_rows = [r for r in rows if r.get("kind") == "agent"]
     reasons: list[str] = []
@@ -960,10 +1049,23 @@ def summarize_rows(rows: list[dict], agentic_threshold: float, partial: bool = F
     bad_finish = sum(1 for r in measured if r.get("badFinish"))
     missing: list[str] = []
     if manifest is not None:
-        have = {(r.get("kind"), r.get("case"), r.get("trial")) for r in measured}
-        missing = [f"{k}:{c}:t{t}" for k, c, t in manifest if (k, c, t) not in have]
+        keys = [(r.get("kind"), r.get("case"), r.get("trial")) for r in measured]
+        expected = {(k, c, t) for k, c, t in manifest}
+        missing = [f"{k}:{c}:t{t}" for k, c, t in manifest if (k, c, t) not in set(keys)]
+        extra = [k for k in keys if k not in expected]
+        dups = len(keys) - len(set(keys))
         if missing:
             reasons.append(f"{len(missing)} expected measurements missing (e.g. {missing[0]})")
+        if extra or dups:
+            missing.append("unexpected or duplicate measurements")
+            reasons.append(f"{len(extra)} unexpected and {dups} duplicate measurements")
+    identity_bad: set[str] = set()
+    if allowed_models is not None:
+        for r in measured:
+            seen = r.get("reportedModels", [r.get("reportedModel")]) if not r.get("error") and not r.get("unsupported") else []
+            identity_bad.update(str(m) for m in seen if m not in allowed_models)
+        if identity_bad:
+            reasons.append(f"responses reported unexpected model identity {sorted(identity_bad)}")
     for cid, s in sorted(per_case.items()):
         if s["blocking"] and s["passed"] < s["trials"]:
             reasons.append(f"{cid}: {s['passed']}/{s['trials']}")
@@ -982,7 +1084,7 @@ def summarize_rows(rows: list[dict], agentic_threshold: float, partial: bool = F
         reasons.append("partial run (--only/--skip-agentic) cannot qualify")
     if errors:
         reasons.append(f"{errors} transport/protocol errors")
-    incomplete = errors or partial or missing or not case_rows or not agent_rows
+    incomplete = errors or partial or missing or identity_bad or not case_rows or not agent_rows
     verdict = "INCOMPLETE" if incomplete else ("QUALIFIED" if not reasons else "NOT_QUALIFIED")
     return {
         "verdict": verdict,
@@ -1009,13 +1111,21 @@ def _median(xs: list[int]) -> float | None:
     return float(xs[m]) if len(xs) % 2 else (xs[m - 1] + xs[m]) / 2
 
 
+def _incomplete(label: str, run_id: str, reason: str) -> dict:
+    return {
+        "label": label, "runId": run_id, "verdict": "INCOMPLETE", "reasons": [reason],
+        "blockingCasePassRate": None, "informationalCasePassRate": None,
+        "agenticSuccessRate": None, "medianAgentSteps": None,
+    }
+
+
 def latest_runs(lines: list[str]) -> tuple[dict[str, dict], list[str]]:
-    """Per label, the most recent run: its summary row if that run completed, otherwise a synthetic
-    INCOMPLETE summary. Corrupt lines are reported. Rows carry runId; a run whose rows appear after
-    the label's last summary (an interrupted rerun) supersedes that summary."""
+    """Per label, the most recent run (by its start record), with its verdict RECOMPUTED from the
+    run's own rows. A run is accepted only with exactly one start row, measurement rows, and exactly
+    one summary row after all of them, whose verdict equals the recomputed one. Anything else
+    (interrupted, tampered, rows after the summary, ambiguous ordering) is INCOMPLETE."""
     problems: list[str] = []
-    runs: dict[str, dict[str, dict]] = {}  # label -> runId -> {"summary": row|None, "rows": n, "order": i}
-    order = 0
+    runs: dict[tuple[str, str], dict] = {}
     for n, line in enumerate(lines, 1):
         if not line.strip():
             continue
@@ -1027,25 +1137,51 @@ def latest_runs(lines: list[str]) -> tuple[dict[str, dict], list[str]]:
         if not isinstance(row, dict) or not isinstance(row.get("label"), str) or not isinstance(row.get("runId"), str):
             problems.append(f"line {n}: row without label/runId")
             continue
-        order += 1
-        r = runs.setdefault(row["label"], {}).setdefault(row["runId"], {"summary": None, "rows": 0, "order": order})
-        r["order"] = order
-        if row.get("kind") == "summary":
-            r["summary"] = row
+        r = runs.setdefault((row["label"], row["runId"]), {"starts": [], "rows": [], "summaries": [], "after": 0})
+        kind = row.get("kind")
+        if kind == "start":
+            r["starts"].append(row)
+        elif kind == "summary":
+            r["summaries"].append(row)
         else:
-            r["rows"] += 1
+            if r["summaries"]:
+                r["after"] += 1
+            r["rows"].append(row)
+
+    def started(r: dict) -> float | None:
+        st = r["starts"][0].get("startedAtEpoch") if len(r["starts"]) == 1 else None
+        return float(st) if isinstance(st, (int, float)) and not isinstance(st, bool) else None
+
+    by_label: dict[str, list[tuple[str, dict]]] = {}
+    for (label, run_id), r in runs.items():
+        by_label.setdefault(label, []).append((run_id, r))
     latest: dict[str, dict] = {}
-    for label, by_run in runs.items():
-        run_id, r = max(by_run.items(), key=lambda kv: kv[1]["order"])
-        if r["summary"] is not None:
-            latest[label] = r["summary"]
-        else:
-            latest[label] = {
-                "label": label, "runId": run_id, "verdict": "INCOMPLETE",
-                "reasons": [f"run {run_id} has {r['rows']} rows and no summary (interrupted)"],
-                "blockingCasePassRate": None, "informationalCasePassRate": None,
-                "agenticSuccessRate": None, "medianAgentSteps": None,
-            }
+    for label, items in by_label.items():
+        if any(started(r) is None for _, r in items):
+            bad = next(rid for rid, r in items if started(r) is None)
+            latest[label] = _incomplete(label, bad, f"run {bad} has no single valid start record; ordering unknown")
+            continue
+        items.sort(key=lambda it: started(it[1]))
+        if len(items) > 1 and started(items[-1][1]) == started(items[-2][1]):
+            latest[label] = _incomplete(label, items[-1][0], "two runs share a start time; ordering ambiguous")
+            continue
+        run_id, r = items[-1]
+        if len(r["summaries"]) != 1:
+            latest[label] = _incomplete(label, run_id, f"run {run_id} has {len(r['rows'])} rows and {len(r['summaries'])} summaries (interrupted or duplicated)")
+            continue
+        if r["after"]:
+            latest[label] = _incomplete(label, run_id, f"run {run_id} has {r['after']} rows after its summary")
+            continue
+        st = r["starts"][0].get("settings") or {}
+        recomputed = summarize_rows(
+            r["rows"], float(st.get("agenticThreshold", 2.0)), partial=bool(st.get("only") or st.get("skipAgentic")),
+            manifest=r["starts"][0].get("manifest"), allowed_models=st.get("allowedModels"),
+        )
+        summary = r["summaries"][0]
+        if recomputed["verdict"] != summary.get("verdict"):
+            latest[label] = _incomplete(label, run_id, f"summary says {summary.get('verdict')} but rows give {recomputed['verdict']}")
+            continue
+        latest[label] = {**summary, **recomputed}
     return latest, problems
 
 
@@ -1091,7 +1227,7 @@ def cmd_run(a: argparse.Namespace) -> int:
         "trials": a.trials, "temperature": a.temperature, "seed": a.seed, "maxTokens": a.max_tokens,
         "reasoningEffort": a.reasoning_effort, "maxSteps": a.max_steps, "longContextTokens": a.long_context_tokens,
         "agenticThreshold": a.agentic_threshold, "timeout": a.timeout, "only": a.only or None,
-        "skipAgentic": a.skip_agentic,
+        "skipAgentic": a.skip_agentic, "allowedModels": sorted({a.model, *a.model_alias}),
     }
     base = {"gate": GATE_VERSION, "runId": uuid.uuid4().hex, "label": a.label, "model": a.model, "baseUrl": a.base_url}
     manifest = expected_manifest([c["id"] for c in cases], [t["id"] for t in tasks], a.trials)
@@ -1100,10 +1236,12 @@ def cmd_run(a: argparse.Namespace) -> int:
     with open(a.out, "a") as fh:
         def emit(row: dict) -> None:
             rows.append(row)
-            fh.write(json.dumps({**base, **row}, ensure_ascii=False) + "\n")
+            # ensure_ascii keeps every record on one physical line (U+2028, lone surrogates).
+            fh.write(json.dumps({**base, **row}, ensure_ascii=True) + "\n")
             fh.flush()
 
-        emit({"kind": "start", "settings": settings, "startedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+        emit({"kind": "start", "settings": settings, "manifest": manifest, "startedAtEpoch": time.time(),
+              "startedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
         for trial in range(a.trials):
             for case in cases:
                 res = run_case(client, case)
@@ -1113,8 +1251,10 @@ def cmd_run(a: argparse.Namespace) -> int:
                 res = run_agent(client, task, a.max_steps)
                 emit({"kind": "agent", "case": task["id"], "blocking": True, "trial": trial, **res})
                 print(f"[{a.label}] {task['id']} t{trial} -> {'PASS' if res['passed'] else 'FAIL'} steps={res['steps']} {res.get('why') or res.get('error') or ''}", flush=True)
-        summary = summarize_rows(rows, a.agentic_threshold, partial=bool(a.only or a.skip_agentic), manifest=manifest)
-        fh.write(json.dumps({**base, "kind": "summary", "settings": settings, **summary}, ensure_ascii=False) + "\n")
+        measured = [r for r in rows if r.get("kind") in ("case", "agent")]
+        summary = summarize_rows(measured, a.agentic_threshold, partial=bool(a.only or a.skip_agentic), manifest=manifest,
+                                 allowed_models=settings["allowedModels"])
+        fh.write(json.dumps({**base, "kind": "summary", "settings": settings, **summary}, ensure_ascii=True) + "\n")
     print(json.dumps(summary, indent=2))
     return 0 if summary["verdict"] == "QUALIFIED" else 2
 
@@ -1123,7 +1263,7 @@ def cmd_summarize(a: argparse.Namespace) -> int:
     lines: list[str] = []
     for path in a.files:
         with open(path) as fh:
-            lines.extend(fh.read().splitlines())
+            lines.extend(fh.read().split("\n"))  # physical JSONL lines only
     latest, problems = latest_runs(lines)
     for p in problems:
         print(f"WARNING: {p}")
@@ -1158,6 +1298,8 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--agentic-threshold", type=_unit_interval, default=0.8)
     r.add_argument("--timeout", type=_positive_int, default=600)
     r.add_argument("--api-key-env", default="M5_GATE_API_KEY")
+    r.add_argument("--model-alias", action="append", default=[],
+                   help="another model id the endpoint may report for --model (repeatable); any other reported id makes the run INCOMPLETE")
     r.add_argument("--only", default="", help="comma-separated conformance case ids (partial run, never QUALIFIED)")
     r.add_argument("--skip-agentic", action="store_true", help="partial run, never QUALIFIED")
     r.set_defaults(func=cmd_run)

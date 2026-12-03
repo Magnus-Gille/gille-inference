@@ -32,13 +32,18 @@ The gate is lane-agnostic. Inkling 2 Mini motivated it, and the same command wit
 **Agentic tasks**: three multi-step tasks against a simulated workspace (`list_files`,
 `read_file`, `write_file`, `run_tests`): fix a bug, edit a JSON config without dropping keys, and
 rename a function across two files. Nothing the model writes is executed. The simulated
-`run_tests` parses Python with `ast` (and JSON with `json`) and checks definitions, bodies, imports
-and call sites, so commented-out or syntactically broken code fails. Paths must be flat file names.
+`run_tests` parses Python with `ast` and compares the whole module structure (ignoring comments,
+formatting and docstrings) with the accepted fixes, so commented-out code, a later rebinding such
+as `add = None`, a changed helper call or broken syntax fails. The rename accepts both
+`from loader import load_data` and `import loader` with `loader.load_data(...)`. JSON is checked
+with `json`. Paths must be flat file names.
 A task passes only if the final state is correct, `run_tests` passed after the last write, the
 model ended with a non-blank answer and no call within `--max-steps` (12), and every response was
 clean. The loop echoes the model's own call ids and argument strings back; nothing is synthesized.
 
-**Hygiene on every response, on the wire form, with nothing repaired**: each call has
+**Hygiene on every response, on the wire form, with nothing repaired**: exactly one choice; the
+message has role `assistant` and carries content or calls; no legacy `function_call`;
+`finish_reason: tool_calls` only with calls. Each call has
 `type: "function"`, a nonempty id unique within the turn, and `arguments` as a nonblank JSON
 string that decodes to an object and validates against the declared schema (type, enum, required,
 pattern, minimum, nested properties, `additionalProperties: false`). Calls to undeclared tools
@@ -54,18 +59,30 @@ one call in total, because an extra call is an action a client would execute.
   trial, no response anywhere fails hygiene, and agentic success is at least
   `--agentic-threshold` (0.8, inclusive).
 - `NOT_QUALIFIED`: a complete run that misses any of these. The summary row lists the reasons.
-- `INCOMPLETE`: any transport or protocol error (HTTP error, short read, a stream without
-  `finish_reason` and `[DONE]`), a missing measurement, or a partial run (`--only`,
-  `--skip-agentic`). It is never read as qualified. An informational case that the endpoint
-  rejects as unsupported (HTTP 400, 422 or 501) is recorded as a failed capability measurement
-  instead, so an older pin without named `tool_choice` can still be measured.
+- `INCOMPLETE`: any transport or protocol error (HTTP error or redirect, short read, an error
+  object or error event, a malformed envelope, a stream with conflicting choices or unindexed
+  deltas, a stream without `finish_reason` and `[DONE]`), a missing, duplicate or unexpected
+  measurement, a response reporting a model id other than `--model` or a `--model-alias`, or a
+  partial run (`--only`, `--skip-agentic`). It is never read as qualified. An informational case
+  that the endpoint rejects as unsupported is recorded as a failed capability measurement instead,
+  so an older pin without named `tool_choice` can still be measured. That needs HTTP 400, 422 or
+  501 and an error body naming the feature; a context, token, auth, rate or quota rejection stays
+  `INCOMPLETE`.
+
+Redirects are never followed, because urllib would replay the POST and its `Authorization` header
+to the new origin.
 
 `run` exits 0 only for `QUALIFIED`. Threshold, counts and timeouts are validated before any request
-(the threshold must be a finite number in [0, 1]). Every row carries a `runId`; the first row of a
-run records the effective settings, and the summary repeats them. `summarize` reports the latest
-run per label: a run with rows but no summary (interrupted) shows as `INCOMPLETE` even if an
-older run of that label qualified. It exits 0 only when every label's latest run is `QUALIFIED`
-and no line is corrupt, and non-zero on empty input.
+(the threshold must be a finite number in [0, 1]). Every row carries a `runId`; the `start` row
+records the effective settings, the expected measurement manifest and the start time, and the
+summary repeats the settings. Records are written ASCII-escaped, one per physical line.
+
+`summarize` picks the latest run per label by its start time and recomputes the verdict from that
+run's own rows. A run is `INCOMPLETE` unless it has exactly one start row, exactly one summary
+after all its measurements, and a recorded verdict equal to the recomputed one; ambiguous
+ordering is `INCOMPLETE` too. An interrupted newer run therefore hides an older qualification.
+`summarize` exits 0 only when every label's latest run is `QUALIFIED` and no line is corrupt, and
+non-zero on empty input.
 
 The gate does not change routing. A lane's ledger entry and the portal change only through the
 normal release and routing-table paths, with the JSONL and the summary as evidence.

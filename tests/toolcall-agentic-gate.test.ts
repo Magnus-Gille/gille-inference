@@ -30,6 +30,7 @@ function msg(calls: Array<[string, unknown]>, content: string | null = null) {
     choices: [
       {
         message: {
+          role: "assistant",
           content,
           tool_calls: calls.map(([name, args], i) => ({
             id: `c${i}`,
@@ -87,7 +88,7 @@ describe("parse_calls: fail-closed call hygiene", () => {
     const body = msg([["get_weather", { city: "Oslo" }]]) as { choices: Array<{ message: { tool_calls: Array<Record<string, unknown>> } }> };
     const call = body.choices[0].message.tool_calls[0];
     const variant = (patch: Record<string, unknown>, fnPatch: Record<string, unknown> = {}) => ({
-      choices: [{ message: { tool_calls: [{ ...call, ...patch, function: { ...(call.function as object), ...fnPatch } }] } }],
+      choices: [{ message: { role: "assistant", tool_calls: [{ ...call, ...patch, function: { ...(call.function as object), ...fnPatch } }] } }],
     });
     expect(parse(variant({ id: undefined })).malformed[0]).toContain("missing id");
     expect(parse(variant({ type: "tool" })).malformed[0]).toContain("type='tool'");
@@ -114,9 +115,22 @@ describe("parse_calls: fail-closed call hygiene", () => {
     expect(parse(msg([], "Paris"), "stop").finish).toEqual([]);
   });
 
+  it("rejects a non-assistant role, a legacy function_call, an empty message and tool_calls finish without calls", () => {
+    const base = msg([], "Paris");
+    const m = base.choices[0].message as Record<string, unknown>;
+    expect(parse({ choices: [{ message: { ...m, role: "user" } }] }, "stop").malformed).toEqual(["role='user'"]);
+    expect(parse({ choices: [{ message: { ...m, function_call: { name: "get_weather", arguments: "{}" } } }] }, "stop").malformed).toEqual([
+      "legacy function_call present",
+    ]);
+    expect(parse(msg([], null), "stop").malformed).toEqual(["empty assistant message"]);
+    expect(parse(msg([], "Paris"), "tool_calls").finish).toEqual(["finish_reason='tool_calls' without calls"]);
+    expect(parse(msg([["get_time", { timezone: "Asia/Tokyo" }]]), "stop").finish).toEqual([]);
+    expect((py("g.parse_calls(g.extract_message(x), g.ALL_TOOLS, [])", msg([], "Paris")) as Parsed).finish).toHaveLength(1);
+  });
+
   it("treats a response without a message as malformed instead of throwing", () => {
     expect(parse({ choices: null }).malformed).toEqual(["no message in response"]);
-    expect(parse({ choices: [{ message: { tool_calls: "x" } }] }).malformed).toEqual(["tool_calls is not a list"]);
+    expect(parse({ choices: [{ message: { role: "assistant", tool_calls: "x" } }] }).malformed).toEqual(["tool_calls is not a list"]);
   });
 });
 
@@ -150,6 +164,25 @@ except g.IncompleteStream:
     expect(code(`g.reassemble_stream([{"choices":[{"delta":{},"finish_reason":"stop"}]}], done=False)`)).toBe("incomplete");
     expect(code(`g.reassemble_stream([{"choices":[{"delta":{},"finish_reason":"stop"}]}], done=True)`)).toBe("ok");
   });
+
+  it("rejects error events, conflicting choices and unindexed or mistyped deltas", () => {
+    const run = (chunks: unknown[]) =>
+      spawnSync("python3", ["-c", `import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("g", ${JSON.stringify(GATE)})
+g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+try:
+    g.reassemble_stream(json.loads(sys.stdin.read()), done=True)
+    print("ok")
+except ValueError:
+    print("rejected")`], { input: JSON.stringify(chunks), encoding: "utf8" }).stdout.trim();
+    const fin = { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] };
+    expect(run([{ choices: [{ index: 0, delta: { role: "assistant", content: "x" } }] }, fin, { choices: [], usage: { prompt_tokens: 1 } }])).toBe("ok");
+    expect(run([{ error: { message: "boom" } }, fin])).toBe("rejected");
+    expect(run([{ choices: [{ index: 0, delta: {}, finish_reason: "length" }] }, fin])).toBe("rejected");
+    expect(run([{ choices: [{ index: 1, delta: { content: "x" } }] }, fin])).toBe("rejected");
+    expect(run([{ choices: [{ index: 0, delta: { tool_calls: [{ id: "a", function: { name: "f" } }] } }] }, fin])).toBe("rejected");
+    expect(run([{ choices: [{ index: 0, delta: { content: 5 } }] }, fin])).toBe("rejected");
+  });
 });
 
 describe("graders and simulated tests", () => {
@@ -170,8 +203,14 @@ describe("graders and simulated tests", () => {
     expect(grade("g_special", P([["send_message", { recipient: "ops", body }]]))).toBe(true);
     expect(grade("g_special", P([["send_message", { recipient: "dev", body }]]))).toBe(false);
     expect(grade("g_special", P([["send_message", { recipient: "ops", body: body.split("\n").reverse().join("\n") }]]))).toBe(false);
+    expect(grade("g_special", P([["send_message", { recipient: "ops", body: body + "\n" }]]))).toBe(false);
     expect(grade("g_followup", P([], "It is 17°C."))).toBe(true);
+    expect(grade("g_followup", P([], "The temperature in Celsius is 17."))).toBe(true);
     expect(grade("g_followup", P([], "It is 117°C."))).toBe(false);
+    expect(grade("g_followup", P([], "It is -17°C."))).toBe(false);
+    expect(grade("g_followup", P([], "It is 17.5°C."))).toBe(false);
+    expect(grade("g_no_call", P([], "Paris."))).toBe(true);
+    expect(grade("g_no_call", P([], "Lyon, not Paris."))).toBe(false);
     expect(grade("g_single", P([["get_weather", { city: "Stockholmsvägen", unit: "celsius" }]]))).toBe(false);
   });
   it("simulated tests parse Python instead of matching text", () => {
@@ -181,9 +220,17 @@ describe("graders and simulated tests", () => {
     expect(check("_check_add", { "calc.py": "def sub(a, b):\n    return a + b" + mul })).toBe(false);
     expect(check("_check_add", { "calc.py": "# def add(a, b):\n#     return a + b" + mul })).toBe(false);
     expect(check("_check_add", { "calc.py": "def add(a, b):\n    return a + b\n  oops" + mul })).toBe(false);
-    const loader = "def helper(x):\n    return x.strip()\n\n\ndef load_data(path):\n    return [helper(l) for l in open(path)]\n";
-    expect(check("_check_rename", { "loader.py": loader, "main.py": "from loader import load_data\nload_data('d')\n" })).toBe(true);
+    expect(check("_check_add", { "calc.py": "def add(a, b):\n    return a + b" + mul + "\nadd = None\n" })).toBe(false);
+    expect(check("_check_add", { "calc.py": '"""Calc."""\n\n\ndef add(a, b):\n    """Sum."""\n    return b + a  # fixed' + mul })).toBe(true);
+    const loader =
+      "def helper(x):\n    return x.strip()\n\n\ndef load_data(path):\n    with open(path) as fh:\n        return [helper(line) for line in fh]\n";
+    const main = "from loader import load_data\n\n\nif __name__ == '__main__':\n    print(load_data('data.txt'))\n";
+    expect(check("_check_rename", { "loader.py": loader, "main.py": main })).toBe(true);
+    expect(
+      check("_check_rename", { "loader.py": loader, "main.py": "import loader\n\nif __name__ == '__main__':\n    print(loader.load_data('data.txt'))\n" }),
+    ).toBe(true);
     expect(check("_check_rename", { "loader.py": loader, "main.py": "# from loader import load_data\n# load_data('d')\n" })).toBe(false);
+    expect(check("_check_rename", { "loader.py": loader.replace("helper(line)", "helper()"), "main.py": main })).toBe(false);
   });
   it("workspace paths must be flat file names", () => {
     expect(py("[g.ws_path(p) for p in x]", ["calc.py", "./calc.py", "../calc.py", "/etc/passwd", "a/b.py", ".env", ".//calc.py"])).toEqual([
@@ -198,8 +245,17 @@ describe("summarize_rows verdicts", () => {
   const verdict = (rows: unknown[], partial = false, threshold = 0.8) =>
     (py(`g.summarize_rows(x, ${threshold}, partial=${partial ? "True" : "False"})`, rows) as { verdict: string }).verdict;
 
-  it("qualifies only a complete, clean run", () => {
-    expect(verdict([ok, agent])).toBe("QUALIFIED");
+  it("qualifies only a complete, clean run that matches its manifest", () => {
+    const withManifest = (rows: unknown[]) =>
+      (py(`g.summarize_rows(x, 0.8, manifest=g.expected_manifest(["single_call"], ["agent_fix_bug"], 1), allowed_models=["m"])`, rows) as {
+        verdict: string;
+      }).verdict;
+    const okm = { ...ok, trial: 0, reportedModel: "m" };
+    const agm = { ...agent, trial: 0, reportedModels: ["m"] };
+    expect(withManifest([okm, agm])).toBe("QUALIFIED");
+    expect(withManifest([okm, okm, agm])).toBe("INCOMPLETE"); // duplicate
+    expect(withManifest([okm, { ...okm, case: "parallel_calls" }, agm])).toBe("INCOMPLETE"); // unexpected
+    expect(withManifest([{ ...okm, reportedModel: "other" }, agm])).toBe("INCOMPLETE"); // identity
   });
   it("a failing informational case does not block", () => {
     expect(verdict([ok, { ...ok, case: "parallel_calls", blocking: false, passed: false }, agent])).toBe("QUALIFIED");
@@ -256,7 +312,7 @@ describe("end to end against a scripted stub", () => {
       { encoding: "utf8" },
     );
     const rows = readFileSync(out, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    return { status: r.status, summary: rows[rows.length - 1], rows };
+    return { status: r.status, summary: rows[rows.length - 1], rows, out };
   }
 
   it("a correct lane reaches QUALIFIED (exit 0) with every expected measurement", async () => {
@@ -265,7 +321,9 @@ describe("end to end against a scripted stub", () => {
     expect(status).toBe(0);
     expect(rows[0]).toMatchObject({ kind: "start", settings: { agenticThreshold: 0.8, maxSteps: 12, trials: 1 } });
     expect(new Set(rows.map((r) => r.runId)).size).toBe(1);
-    expect(rows.filter((r) => r.kind === "case").map((r) => r.case).sort()).toHaveLength(14);
+    const cases = py("[c['id'] for c in g.build_cases(100)]") as string[];
+    expect(cases).toHaveLength(14);
+    expect(rows.filter((r) => r.kind === "case").map((r) => `${r.case}:t${r.trial}`)).toEqual(cases.map((c) => `${c}:t0`));
     const agents = rows.filter((r) => r.kind === "agent");
     expect(agents.map((r) => r.case).sort()).toEqual(["agent_edit_config", "agent_fix_bug", "agent_rename_across_files"]);
     expect(agents.every((r) => r.passed && r.testedAfterLastChange && r.finished)).toBe(true);
@@ -286,17 +344,58 @@ describe("end to end against a scripted stub", () => {
     ["oracle:no_final", "NOT_QUALIFIED"],
     ["oracle:no_tests", "NOT_QUALIFIED"],
     ["oracle:escaped_leak", "NOT_QUALIFIED"],
-    ["oracle:bad_shape", "NOT_QUALIFIED"],
+    ["oracle:bad_shape", "INCOMPLETE"],
     ["oracle:comment_add", "NOT_QUALIFIED"],
+    ["oracle:rebind_add", "NOT_QUALIFIED"],
+    ["oracle:legacy_fc", "NOT_QUALIFIED"],
+    ["oracle:role_user", "NOT_QUALIFIED"],
+    ["oracle:stream_error", "INCOMPLETE"],
+    ["oracle:ctx_400", "INCOMPLETE"],
+    ["oracle:wrong_model", "INCOMPLETE"],
+    ["oracle:redirect", "INCOMPLETE"],
   ])("one defect on an otherwise correct lane: %s -> %s", async (mode, want) => {
-    const { status, summary } = await runGate(mode);
+    const { status, summary, rows } = await runGate(mode);
     expect(summary.verdict).toBe(want);
     expect(status).toBe(2);
+    if (mode === "oracle:escaped_leak") {
+      expect(rows.find((r) => r.case === "tool_choice_required")).toMatchObject({ gradeOk: true, passed: false, leaks: ["<tool_call>"] });
+    }
+  }, 30_000);
+
+  it("summarize recomputes the verdict and refuses tampered, truncated or appended evidence", async () => {
+    const { out } = await runGate("oracle");
+    const lines = readFileSync(out, "utf8").trim().split("\n");
+    const summarize = (body: string) => {
+      const f = join(mkdtempSync(join(tmpdir(), "tcgate-")), "s.jsonl");
+      writeFileSync(f, body);
+      return spawnSync("python3", [GATE, "summarize", f], { encoding: "utf8" });
+    };
+    expect(summarize(lines.join("\n") + "\n").status).toBe(0);
+    // Only the summary row.
+    expect(summarize(lines[lines.length - 1] + "\n").status).toBe(2);
+    // A blocking measurement flipped to failed.
+    const flipped = lines.map((l) => {
+      const r = JSON.parse(l);
+      return r.case === "single_call" ? JSON.stringify({ ...r, passed: false }) : l;
+    });
+    const t = summarize(flipped.join("\n") + "\n");
+    expect(t.status).toBe(2);
+    expect(t.stdout).toContain("summary says QUALIFIED");
+    // A row appended after the summary under the same run.
+    const caseRow = lines.find((l) => JSON.parse(l).kind === "case")!;
+    expect(summarize([...lines, caseRow].join("\n") + "\n").status).toBe(2);
+    // A newer run that started but never finished hides the older qualification.
+    const start = JSON.parse(lines[0]);
+    const newer = JSON.stringify({ ...start, runId: "newer", startedAtEpoch: start.startedAtEpoch + 10 });
+    const r = summarize([...lines.slice(0, -1), newer, lines[lines.length - 1]].join("\n") + "\n");
+    expect(r.stdout).toContain("interrupted");
+    expect(r.status).toBe(2);
   }, 30_000);
 
   it("an informational feature the endpoint rejects with HTTP 400 is a capability miss, not INCOMPLETE", async () => {
-    const { summary, rows } = await runGate("oracle:named_400");
+    const { summary, rows, status } = await runGate("oracle:named_400");
     expect(summary.verdict).toBe("QUALIFIED");
+    expect(status).toBe(0);
     expect(rows.find((r) => r.case === "tool_choice_named")).toMatchObject({ unsupported: true, passed: false, error: null });
   }, 30_000);
 
@@ -320,22 +419,6 @@ describe("CLI boundaries", () => {
     },
   );
 
-  it("summarize reports an interrupted rerun as INCOMPLETE and exits non-zero", () => {
-    const dir = mkdtempSync(join(tmpdir(), "tcgate-"));
-    const f = join(dir, "r.jsonl");
-    const lines = [
-      { label: "a", runId: "r1", kind: "case" },
-      { label: "a", runId: "r1", kind: "summary", verdict: "QUALIFIED", reasons: [] },
-      { label: "a", runId: "r2", kind: "start" },
-      { label: "a", runId: "r2", kind: "case" },
-    ];
-    writeFileSync(f, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
-    const r = spawnSync("python3", [GATE, "summarize", f], { encoding: "utf8" });
-    expect(r.stdout).toContain("INCOMPLETE");
-    expect(r.stdout).toContain("interrupted");
-    expect(r.status).toBe(2);
-  });
-
   it("summarize exits non-zero on empty evidence or a non-qualified latest run", () => {
     const dir = mkdtempSync(join(tmpdir(), "tcgate-"));
     const empty = join(dir, "e.jsonl");
@@ -344,5 +427,8 @@ describe("CLI boundaries", () => {
     const nq = join(dir, "n.jsonl");
     writeFileSync(nq, JSON.stringify({ label: "a", runId: "r1", kind: "summary", verdict: "NOT_QUALIFIED", reasons: ["x"] }) + "\n");
     expect(spawnSync("python3", [GATE, "summarize", nq], { encoding: "utf8" }).status).toBe(2);
+    const sep = join(dir, "u.jsonl");
+    writeFileSync(sep, JSON.stringify({ label: "a", runId: "r1", kind: "case", contentHead: "a\u2028b" }) + "\n");
+    expect(spawnSync("python3", [GATE, "summarize", sep], { encoding: "utf8" }).stdout).not.toContain("corrupt");
   });
 });

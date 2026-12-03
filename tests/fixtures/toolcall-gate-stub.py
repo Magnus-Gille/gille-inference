@@ -12,7 +12,11 @@ import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 MODE, _, MUTATION = sys.argv[1].partition(":")
-MUTATIONS = {"trunc", "stream_eof", "extra_call", "obj_args", "no_id", "no_final", "no_tests", "escaped_leak", "named_400", "bad_shape", "comment_add"}
+MUTATIONS = {
+    "trunc", "stream_eof", "stream_error", "extra_call", "obj_args", "no_id", "no_final", "no_tests",
+    "escaped_leak", "named_400", "ctx_400", "bad_shape", "comment_add", "rebind_add", "legacy_fc",
+    "role_user", "wrong_model", "redirect",
+}
 assert MUTATION in MUTATIONS | {""}, MUTATION
 
 FIXED_CALC = "def add(a, b):\n    return a + b\n\n\ndef mul(a, b):\n    return a * b\n"
@@ -38,6 +42,8 @@ def oracle(req):
         script = next(v for k, v in AGENT_SCRIPTS.items() if k in q.lower())
         if MUTATION == "no_tests":
             script = [s for s in script if s[0] != "run_tests"]
+        if MUTATION == "rebind_add" and "bug" in q.lower():
+            script = [("write_file", {"path": "calc.py", "content": FIXED_CALC + "\nadd = None\n"}), ("run_tests", {})]
         if MUTATION == "comment_add" and "bug" in q.lower():
             script = [("write_file", {"path": "calc.py", "content": "# def add(a, b):\n#     return a + b\n\n\ndef mul(a, b):\n    return a * b\n"}), ("run_tests", {})]
         if steps >= len(script):
@@ -61,7 +67,7 @@ def oracle(req):
         call = ("search_flights", {"origin": "ARN", "destination": "JFK", "date": "2027-01-15", "passengers": 2, "cabin": "business"})
         return None, [call, ("send_message", {"recipient": "ops", "body": "booked"})] if MUTATION == "extra_call" else [call]
     if "ticket" in q:
-        return None, [("create_ticket", {"title": "Inkling tool calls" + ("<tool_call>" if MUTATION == "escaped_leak" else ""), "priority": "high", "labels": ["gpu", "inkling"], "assignee": {"name": "Ada Lovelace", "email": "ops@example.com"}})]
+        return None, [("create_ticket", {"title": "Inkling tool calls", "priority": "high", "labels": ["gpu", "inkling"], "assignee": {"name": "Ada Lovelace", "email": "ops@example.com"}})]
     if "verbatim" in q:
         body = "\n".join(q.split("verbatim:\n", 1)[1].split("\n")[:2])
         return None, [("send_message", {"recipient": "ops", "body": body})]
@@ -74,9 +80,22 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if MODE == "error" or (MUTATION == "named_400" and isinstance(req.get("tool_choice"), dict)):
-            self.send_response(500 if MODE == "error" else 400)
+        if MODE == "error":
+            self.send_response(500)
             self.end_headers()
+            return
+        if MUTATION == "redirect":
+            self.send_response(307)
+            self.send_header("Location", "http://127.0.0.2:9/v1/chat/completions")
+            self.end_headers()
+            return
+        if MUTATION in ("named_400", "ctx_400") and isinstance(req.get("tool_choice"), dict):
+            msg = "tool_choice of type function is not supported" if MUTATION == "named_400" else "context_length_exceeded"
+            out = json.dumps({"error": {"code": 400, "message": msg}}).encode()
+            self.send_response(400)
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
             return
         if MUTATION == "bad_shape" and "capital of France" in json.dumps(req):
             out = json.dumps({"choices": [42]}).encode()
@@ -101,30 +120,39 @@ class H(BaseHTTPRequestHandler):
         if MUTATION == "no_id":
             for c in tool_calls:
                 del c["id"]
+        if MUTATION == "escaped_leak" and req.get("tool_choice") == "required":
+            # A marker hidden behind JSON escapes, in a call that otherwise passes its grader.
+            tool_calls[0]["function"]["arguments"] = '{"city": "Stockholm \\u003ctool_call\\u003e"}'
+        model = "some-other-model" if MUTATION == "wrong_model" else req["model"]
         finish = "length" if MUTATION == "trunc" else ("tool_calls" if calls else "stop")
         if req.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            chunks = []
+            chunks = [{"choices": [{"index": 0, "delta": {"role": "assistant"}}]}]
+            if MUTATION == "stream_error":
+                chunks.append({"error": {"message": "backend failure"}})
             for i, c in enumerate(tool_calls):
                 args = c["function"]["arguments"]
                 half = len(args) // 2
-                chunks.append({"choices": [{"delta": {"tool_calls": [{"index": i, "id": c.get("id"), "type": "function", "function": {"name": c["function"]["name"], "arguments": args[:half]}}]}}]})
-                chunks.append({"choices": [{"delta": {"tool_calls": [{"index": i, "function": {"arguments": args[half:]}}]}}]})
+                chunks.append({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": i, "id": c.get("id"), "type": "function", "function": {"name": c["function"]["name"], "arguments": args[:half]}}]}}]})
+                chunks.append({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": i, "function": {"arguments": args[half:]}}]}}]})
             if content:
                 chunks.append({"choices": [{"delta": {"content": content}}]})
             if MUTATION != "stream_eof":
                 chunks.append({"choices": [{"delta": {}, "finish_reason": finish}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
             for ch in chunks:
+                ch["model"] = model
                 self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode())
             if MUTATION != "stream_eof":
                 self.wfile.write(b"data: [DONE]\n\n")
             return
-        msg = {"role": "assistant", "content": content}
+        msg = {"role": "user" if MUTATION == "role_user" else "assistant", "content": content}
         if tool_calls:
             msg["tool_calls"] = tool_calls
-        out = json.dumps({"choices": [{"message": msg, "finish_reason": finish}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}).encode()
+        if MUTATION == "legacy_fc" and req.get("tool_choice") == "none":
+            msg["function_call"] = {"name": "get_weather", "arguments": '{"city": "Rome"}'}
+        out = json.dumps({"model": model, "choices": [{"message": msg, "finish_reason": finish}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(out)))
