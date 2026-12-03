@@ -140,13 +140,18 @@ so the session settings Remote Control applies come from a file `claude-op` cann
 
 Without it, `claude-op` can open TCP connections to loopback services, including the model backend
 the gateway fronts, bypassing gateway admission and the durable GPU lease; deny rules on `curl`
-only cover the obvious command. The rule lives in the host's persistent nftables configuration, so
-a reboot or an `nftables` reload (whose default configuration starts with `flush ruleset`) loads it
-again, and the service refuses to start unless the table is present.
+only cover the obvious command. The service loads its own table from a root-owned file as root
+before every start and verifies the rule, so a reboot or a flushed ruleset never leaves Remote
+Control running unconfined after its next start. Nothing else in the host's firewall is touched:
+do **not** restart or reload `nftables.service` for this, because its default configuration
+flushes the whole ruleset, including Tailscale's and containers' dynamic rules.
 
-`/etc/claude-op/firewall.nft` (`root:root 0644`; adjust the gateway port):
+`/etc/claude-op/firewall.nft` (`root:root 0644`; adjust the gateway port). The first two lines
+make loading idempotent:
 
 ```
+table inet claude_op
+delete table inet claude_op
 table inet claude_op {
   chain out {
     type filter hook output priority 0; policy accept;
@@ -155,15 +160,19 @@ table inet claude_op {
 }
 ```
 
+`/etc/claude-op/check-firewall.sh` (`root:root 0755`), run as root by the unit before start:
+
 ```sh
-grep -qxF 'include "/etc/claude-op/firewall.nft"' /etc/nftables.conf \
-  || echo 'include "/etc/claude-op/firewall.nft"' | sudo tee -a /etc/nftables.conf
-sudo systemctl enable nftables && sudo systemctl restart nftables
-sudo nft list table inet claude_op >/dev/null && echo "rule loaded"
+#!/bin/sh
+set -eu
+/usr/sbin/nft -f /etc/claude-op/firewall.nft
+/usr/sbin/nft list chain inet claude_op out \
+  | grep -q 'meta skuid "claude-op" oifname "lo" tcp dport != 8080 reject'
 ```
 
-Removing the rule while the service runs (deleting the table, or editing it out of the
-configuration) is an operator error: stop `claude-rc` first.
+Deleting the table while the service runs (for example `nft flush ruleset` or an `nftables`
+restart) removes the rule until the next start of `claude-rc`; restart `claude-rc` after any
+such firewall maintenance.
 
 Verify without sending an inference request. The admin identity must be able to connect to the
 backend port (this proves it is listening, so a refusal for `claude-op` means the rule and not a
@@ -179,9 +188,12 @@ BACKEND=8091
 : "${HEALTH_URL:?set HEALTH_URL to the gateway health URL}"
 timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$BACKEND" \
   || { echo "INCONCLUSIVE: backend not listening for the admin user"; exit 1; }
-# exit 10 = connected (bad), 20 = refused (good), anything else = inconclusive
-sudo -n -u claude-op /bin/bash -c \
-  'if timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$1" 2>/dev/null; then exit 10; else exit 20; fi' _ "$BACKEND"
+# exit 10 = connected (bad), 20 = refused (good), anything else (timeout, error) = inconclusive
+sudo -n -u claude-op /bin/bash -c '
+  err=$(timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$1" 2>&1); rc=$?
+  [ $rc = 0 ] && exit 10
+  case $err in *"Connection refused"*) exit 20 ;; esac
+  exit 30' _ "$BACKEND"
 case $? in
   20) ;;
   10) echo "ABORT: backend reachable as claude-op"; exit 1 ;;
@@ -221,8 +233,7 @@ A system unit (not a user unit) so that a root-run pre-start check can verify th
 ```ini
 [Unit]
 Description=Claude remote-control (m5)
-Requires=nftables.service
-After=nftables.service network-online.target
+After=network-online.target
 Wants=network-online.target
 [Service]
 Type=forking
@@ -230,7 +241,9 @@ User=claude-op
 Group=claude-op
 WorkingDirectory=/home/claude-op/work/gille-inference
 Environment=TERM=xterm-256color
-ExecStartPre=+/usr/sbin/nft list table inet claude_op
+ExecStartPre=+/etc/claude-op/check-firewall.sh
+ProtectProc=invisible
+ProcSubset=pid
 ExecStart=/usr/bin/tmux -L claude-rc new-session -d -s rc /home/claude-op/.local/bin/claude remote-control --settings /etc/claude-op/rc-settings.json --name m5 --spawn worktree --capacity 3 --no-create-session-in-dir --permission-mode default
 ExecStop=/usr/bin/tmux -L claude-rc kill-server
 Restart=always
@@ -239,8 +252,10 @@ RestartSec=30
 WantedBy=multi-user.target
 ```
 
-The `+` runs the pre-start check as root; if the `claude_op` table is missing the unit does not
-start. `Requires=nftables.service` also stops the server when `nftables` is stopped.
+The `+` runs the pre-start script as root; if loading or verifying the rule fails, the unit does
+not start. `ProtectProc=invisible` and `ProcSubset=pid` (systemd 247+) hide other users' processes
+and their command lines from the service, so a secret passed in another process's argv cannot be
+read with `ps` from a session.
 
 ```sh
 sudo systemctl daemon-reload && sudo systemctl enable --now claude-rc
@@ -263,9 +278,9 @@ keep the server alive and hide the exit from systemd.
 - **Network loss:** server mode exits after roughly ten minutes offline; the unit restarts it.
 - **Removal:** finish open sessions, then as the admin user:
   `sudo systemctl disable --now claude-rc`, `sudo rm /etc/systemd/system/claude-rc.service`,
-  remove the `include "/etc/claude-op/firewall.nft"` line from `/etc/nftables.conf`,
-  `sudo rm -r /etc/claude-op`, `sudo systemctl restart nftables`, restore the previous
-  `/etc/claude-code/managed-settings.json` (or remove it if this installation created it),
+  `sudo nft delete table inet claude_op`, `sudo rm -r /etc/claude-op`, remove only the keys this
+  installation added to `/etc/claude-code/managed-settings.json` (compare with the saved copy; if
+  the file was absent before, delete it unless other policy was added since),
   `sudo systemctl daemon-reload`, and finally `sudo userdel -r claude-op`. Remove the account last
   so no later account inherits the UID while the rule is loaded.
 
@@ -289,7 +304,9 @@ The installation is accepted only when all of these hold:
    project hook (for example one that touches a file under `/tmp`) does not run.
 5. `Bash(curl *localhost*)` and `Bash(curl *127.0.0.1*)` are refused by Claude Code.
 6. After `sudo systemctl restart claude-rc` the host reappears as a Remote Control environment.
-7. With the `claude_op` table deleted (`sudo nft delete table inet claude_op`), a restart of
-   `claude-rc` fails; after `sudo systemctl restart nftables` it starts again.
+7. Stop `claude-rc`, temporarily rename `/etc/claude-op/firewall.nft`, and confirm
+   `sudo systemctl start claude-rc` fails; restore the file and confirm it starts and
+   `sudo nft list table inet claude_op` shows the rule.
+8. As `claude-op` inside a session, `ps -eo user,args` lists only `claude-op` processes.
 
 Deployment status and dated evidence are recorded in the operations tracker, not here.
