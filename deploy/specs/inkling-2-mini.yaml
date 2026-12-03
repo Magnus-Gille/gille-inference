@@ -10,12 +10,15 @@
 #   llama.cpp #32704 (merged after this pin) for NVFP4 per-expert scales. IQ4_NL is requantized
 #   from BF16 and does not depend on #32704.
 # Runtime: upstream llama.cpp master 29b52d398b294509746ec0a3f28948a3107c0213 (Vulkan, production
-#   flags). No earlier pinned runtime contains the inkling2 architecture. Upstream PR
-#   ggml-org/llama.cpp#32268 (chat-template/tool-call parser, vision preprocessing and embedding-norm
-#   fixes) was still an unmerged draft at this pin: text chat is the supported surface; tool calls
-#   and image captions are unqualified until a runtime containing #32268 replaces this pin.
-# Serving: 64K context, one slot, Q8 KV, Flash Attention, no draft model. Reasoning depth is per
-#   request via `reasoning_effort`.
+#   flags). No earlier pinned runtime contains the inkling2 architecture. Text chat is the
+#   supported surface; tool calls and image captions are unqualified. Correction (INFER-538,
+#   2026-12-03): this pin already contains the Inkling chat parser (#32381, 4ddf2b9). Draft PR
+#   #32268 never merged and was superseded; the parser/grammar improvement #32833 (dd53f70) landed
+#   after this pin. Tool calls are qualified or rejected per lane by
+#   scripts/toolcall-agentic-gate.py (docs/toolcall-agentic-gate.md), not by a PR number. That gate
+#   is text-only: image captions need separate image evidence.
+# Serving: 64K context, one slot, Q8 KV, Flash Attention, no draft model (the separate DSpark draft
+#   GGUF is not qualified). Reasoning depth is per request via `reasoning_effort`.
 # Speculation (INFER-535, checked 2026-12-03): this pin cannot run any drafter for Inkling. Its
 #   inkling2/inkling2_loop graphs never publish layer inputs (t_layer_inp), which DSpark/DFlash
 #   drafters read, so loading one aborts. Upstream added Inkling DSpark in llama.cpp #32218 (33aeb17)
@@ -24,7 +27,7 @@
 #   Unsloth's root-format drafter.
 # Measured at promotion (2026-11-21): ~25 GiB GTT while loaded (peak host use 32.9 GiB), cold load
 #   ~14 s with weights partly in page cache, decode ~22 tok/s on short prompts. One simple tool call
-#   and one small image test passed; complex tool/vision cases remain unqualified without #32268.
+#   and one small image test passed; complex tool cases remain unqualified until the gate passes, and vision until image evidence exists.
 # /operator-resolve/ paths must be replaced with stable non-scratch operator paths kept in the
 # private operations tracker.
 key: inkling-2-mini
