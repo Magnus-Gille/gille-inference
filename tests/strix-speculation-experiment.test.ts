@@ -234,6 +234,78 @@ describe("Strix speculation experiment contract", () => {
     expect(depthOne.outPrefix).toBe("/evidence/cycle-00-position-01-draft-mtp-1");
   });
 
+  it("drives one hashed external drafter only in speculative arms without moving the direct invariant", () => {
+    const raw = fixture() as any;
+    raw.draft = { type: "draft-dspark", modelPath: "/models/dspark.gguf", modelSha256: "1".repeat(64), gpuLayers: 99 };
+    const config = validateStrixSpeculationExperimentConfig(raw);
+    const plans = buildStrixSpeculationRunPlans(config, "/evidence");
+    expect(plans.slice(0, 3).map((plan) => plan.arm.id)).toEqual(["direct", "draft-dspark-1", "draft-dspark-2"]);
+    const direct = plans[0]!;
+    const depthTwo = plans[2]!;
+    expect(direct.serverArgv).not.toContain("-md");
+    expect(direct.serverArgv).not.toContain("-ngld");
+    expect(depthTwo.serverArgv.slice(depthTwo.serverArgv.indexOf("-md"))).toEqual([
+      "-md", "/models/dspark.gguf", "-ngld", "99", "--spec-type", "draft-dspark", "--spec-draft-n-max", "2",
+    ]);
+    // The drafter changes only speculative argv; the direct invariant matches the historical MTP plan.
+    const mtpDirect = buildStrixSpeculationRunPlans(validateStrixSpeculationExperimentConfig(fixture()), "/evidence")[0]!;
+    expect(new Set(plans.map((plan) => plan.serverArgsInvariantSha256))).toEqual(new Set([direct.serverArgsSha256]));
+    expect(direct.serverArgsSha256).toBe(mtpDirect.serverArgsSha256);
+    for (const plan of plans) {
+      expect(plan.serverArgsInvariantSha256).toBe(hashServerArgsInvariant(Buffer.from(plan.serverArgv.join("\0") + "\0")));
+    }
+  });
+
+  it("fails closed on an ambiguous or unhashed drafter", () => {
+    const withDraft = (draft: unknown): unknown => ({ ...fixture(), draft });
+    const valid = { type: "draft-dspark", modelPath: "/models/dspark.gguf", modelSha256: "1".repeat(64), gpuLayers: 99 };
+    expect(() => validateStrixSpeculationExperimentConfig(withDraft({ ...valid, modelSha256: null }))).toThrow(/SHA-256/);
+    expect(() => validateStrixSpeculationExperimentConfig(withDraft({ ...valid, modelPath: null, modelSha256: null }))).toThrow(/requires an exact hashed/);
+    expect(() => validateStrixSpeculationExperimentConfig(withDraft({ ...valid, modelPath: "dspark.gguf" }))).toThrow(/absolute/);
+    expect(() => validateStrixSpeculationExperimentConfig(withDraft({ ...valid, gpuLayers: 0 }))).toThrow(/gpuLayers/);
+    expect(() => validateStrixSpeculationExperimentConfig(withDraft({ ...valid, type: "ngram-simple" }))).toThrow(/draft.type/);
+    expect(() => validateStrixSpeculationExperimentConfig(withDraft({ ...valid, modelPath: "/models/qwen38.gguf" }))).toThrow(/separate artifact/);
+    expect(() => validateStrixSpeculationExperimentConfig(withDraft({ ...valid, type: "draft-mtp" }))).toThrow(/must be null/);
+    expect(validateStrixSpeculationExperimentConfig(withDraft({ type: "draft-mtp", modelPath: null, modelSha256: null, gpuLayers: null })).draft.type).toBe("draft-mtp");
+    for (const flag of ["-md", "--model-draft", "-ngld", "--gpu-layers-draft", "-devd", "-ctkd"]) {
+      const raw = fixture() as any;
+      raw.server.commonArgs.push(flag, "1");
+      expect(() => validateStrixSpeculationExperimentConfig(raw)).toThrow(/controlled flag/);
+    }
+  });
+
+  it("hashes the drafter in preflight before residency can be unloaded", async () => {
+    const root = mkdtempSync(join(tmpdir(), "strix-spec-draft-preflight-"));
+    try {
+      const raw = fixture() as any;
+      const digest = (text: string): string => createHash("sha256").update(text).digest("hex");
+      const files: Record<string, string> = {};
+      for (const label of ["binary", "vulkan", "model", "fixtures", "draft"]) {
+        files[label] = join(root, label);
+        writeFileSync(files[label]!, label);
+      }
+      chmodSync(files["binary"]!, 0o755);
+      raw.runtime.binaryPath = files["binary"]; raw.runtime.binarySha256 = digest("binary");
+      raw.runtime.vulkanLibraryPath = files["vulkan"]; raw.runtime.vulkanLibrarySha256 = digest("vulkan");
+      raw.model.path = files["model"]; raw.model.artifactSha256 = digest("model");
+      raw.model.mmprojPath = null; raw.model.mmprojSha256 = null;
+      raw.benchmark.fixturesPath = files["fixtures"]; raw.benchmark.fixturesSha256 = digest("fixtures");
+      raw.draft = { type: "draft-dspark", modelPath: files["draft"], modelSha256: digest("draft"), gpuLayers: 99 };
+      const probes = {
+        version: () => `llama.cpp ${raw.runtime.commit}`,
+        devices: () => "Vulkan0: AMD Radeon 8060S (Vulkan)",
+        kernel: () => "test", mesa: () => null, rocm: () => null,
+      };
+      await expect(preflightStrixSpeculationArtifacts(validateStrixSpeculationExperimentConfig(raw), probes))
+        .resolves.toMatchObject({ hashes: { draftModel: digest("draft") } });
+      raw.draft.modelSha256 = "0".repeat(64);
+      await expect(preflightStrixSpeculationArtifacts(validateStrixSpeculationExperimentConfig(raw), probes))
+        .rejects.toThrow(/draftModel hash differs/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("rejects every speculation flag in shared arguments so the invariant excludes only generated arm flags", () => {
     for (const flag of ["--spec-draft-n", "--spec-draft-n-min=1", "--spec-draft-p-min", "--spec-draft-p-split=0.5", "--spec-unknown"]) {
       const raw = fixture() as any;

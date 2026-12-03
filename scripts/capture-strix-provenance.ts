@@ -27,6 +27,8 @@ interface CaptureArgs {
   contextCheckpoints: number;
   checkpointMinStep: number;
   cacheIdleSlots: "on" | "off";
+  /** Separate drafter artifact the process must load with -md; null for direct or native MTP. */
+  draftArtifact: string | null;
   outPath: string;
 }
 
@@ -107,6 +109,7 @@ export function parseCaptureArgs(argv: string[]): CaptureArgs {
     contextCheckpoints: nonNegative(required("--ctx-checkpoints"), "--ctx-checkpoints"),
     checkpointMinStep: nonNegative(required("--checkpoint-min-step"), "--checkpoint-min-step"),
     cacheIdleSlots,
+    draftArtifact: values.get("--draft-artifact") ?? null,
     outPath: required("--out"),
   };
 }
@@ -131,11 +134,22 @@ const SPECULATION_VALUE_FLAGS = new Set([
   "--spec-draft-p-min",
   "--spec-draft-p-split",
 ]);
+// Drafter-only flags: like the --spec-* values they may differ only between speculative arms.
+const DRAFT_MODEL_FLAGS = new Set(["-md", "--model-draft", "--spec-draft-model"]);
+const DRAFT_VALUE_FLAGS = new Set([
+  ...DRAFT_MODEL_FLAGS,
+  "-ngld", "--gpu-layers-draft", "--n-gpu-layers-draft", "--spec-draft-ngl",
+  "-devd", "--device-draft", "--spec-draft-device",
+  "-ctkd", "--cache-type-k-draft", "--spec-draft-type-k",
+  "-ctvd", "--cache-type-v-draft", "--spec-draft-type-v",
+]);
+const ALL_SPECULATION_VALUE_FLAGS = new Set([...SPECULATION_VALUE_FLAGS, ...DRAFT_VALUE_FLAGS]);
 
 interface ObservedSpeculationArgs {
   invariantSha256: string;
   speculation: string | null;
   draftDepth: number | null;
+  draftModel: string | null;
 }
 
 function analyzeServerArgs(procArgs: Buffer): ObservedSpeculationArgs {
@@ -145,15 +159,16 @@ function analyzeServerArgs(procArgs: Buffer): ObservedSpeculationArgs {
   const speculationValues = new Map<string, string>();
   for (let index = 0; index < argv.length; index++) {
     const token = argv[index]!;
-    const inlineFlag = [...SPECULATION_VALUE_FLAGS].find((flag) => token.startsWith(`${flag}=`));
-    const flag = inlineFlag ?? (SPECULATION_VALUE_FLAGS.has(token) ? token : null);
+    const inlineFlag = [...ALL_SPECULATION_VALUE_FLAGS].find((flag) => token.startsWith(`${flag}=`));
+    const flag = inlineFlag ?? (ALL_SPECULATION_VALUE_FLAGS.has(token) ? token : null);
     if (flag !== null) {
-      if (speculationValues.has(flag)) throw new Error(`duplicate speculation argument: ${flag}`);
+      const alias = DRAFT_MODEL_FLAGS.has(flag) ? "-md" : flag;
+      if (speculationValues.has(alias)) throw new Error(`duplicate speculation argument: ${flag}`);
       const value = inlineFlag === undefined ? argv[index + 1] : token.slice(flag.length + 1);
       if (value === undefined || value === "" || (inlineFlag === undefined && value.startsWith("--"))) {
         throw new Error(`speculation argument requires a value: ${flag}`);
       }
-      speculationValues.set(flag, value);
+      speculationValues.set(alias, value);
       if (inlineFlag === undefined) index++;
       continue;
     }
@@ -171,6 +186,7 @@ function analyzeServerArgs(procArgs: Buffer): ObservedSpeculationArgs {
     invariantSha256: createHash("sha256").update(JSON.stringify(invariant)).digest("hex"),
     speculation: speculationValues.get("--spec-type") ?? null,
     draftDepth,
+    draftModel: speculationValues.get("-md") ?? null,
   };
 }
 
@@ -231,6 +247,12 @@ export async function runCaptureStrixProvenance(argv: string[], deps: Dependenci
     if (args.draftDepth !== observedSpeculation.draftDepth) {
       throw new Error("declared draft depth does not match the captured process argv");
     }
+    if (observedSpeculation.draftModel !== null && (declaredDirect || observedSpeculation.speculation === null)) {
+      throw new Error("captured process loads a drafter without an enabled speculative arm");
+    }
+    if (args.draftArtifact !== observedSpeculation.draftModel) {
+      throw new Error("declared --draft-artifact does not match the drafter in the captured process argv");
+    }
     const provenance: StrixServerProvenance = validateServerProvenance({
       schemaVersion: 1,
       modelArtifactSha256: await deps.hashFile(args.modelArtifact),
@@ -252,6 +274,7 @@ export async function runCaptureStrixProvenance(argv: string[], deps: Dependenci
       parallelism: args.parallelism,
       speculation: args.speculation,
       draftDepth: args.draftDepth,
+      ...(args.draftArtifact === null ? {} : { draftArtifactSha256: await deps.hashFile(args.draftArtifact) }),
       cacheRamMiB: args.cacheRamMiB,
       contextCheckpoints: args.contextCheckpoints,
       checkpointMinStep: args.checkpointMinStep,

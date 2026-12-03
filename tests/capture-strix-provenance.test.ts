@@ -93,4 +93,38 @@ describe("capture Strix provenance", () => {
       "llama-server", "--spec-type", "draft-mtp", "--spec-type", "draft-dflash", "",
     ].join("\0")))).toThrow(/duplicate speculation argument/i);
   });
+
+  it("binds a separate drafter to the captured argv and keeps it out of the invariant", async () => {
+    const draftArgv = ARGV.map((value, index) => {
+      if (ARGV[index - 1] === "--speculation") return "draft-dspark";
+      if (ARGV[index - 1] === "--draft-depth") return "3";
+      return value;
+    });
+    const base = ["llama-server", "-m", "/models/target.gguf", "-ngl", "999"];
+    const spec = [...base, "-md", "/models/dspark.gguf", "-ngld", "99", "--spec-type", "draft-dspark", "--spec-draft-n-max", "3"];
+    const deps = (proc: string[], write = vi.fn(), stderr = vi.fn()) => ({
+      hashFile: async (path: string) => path.includes("dspark") ? "2".repeat(64) : path.includes("models") ? "a".repeat(64) : "c".repeat(64),
+      readProcExe: () => "/opt/llama-server",
+      readProcArgs: () => Buffer.from([...proc, ""].join("\0")),
+      kernel: () => "6.14.0", mesa: () => "25.2.0", rocm: () => null,
+      write, stdout: vi.fn(), stderr,
+    });
+    expect(hashServerArgsInvariant(Buffer.from([...spec, ""].join("\0"))))
+      .toBe(hashServerArgsInvariant(Buffer.from([...base, ""].join("\0"))));
+
+    const write = vi.fn();
+    expect(await runCaptureStrixProvenance([...draftArgv, "--draft-artifact", "/models/dspark.gguf"], deps(spec, write))).toBe(0);
+    expect(write.mock.calls[0]![1] as string).toContain('"draftArtifactSha256": "' + "2".repeat(64));
+
+    const undeclared = vi.fn();
+    expect(await runCaptureStrixProvenance(draftArgv, deps(spec, vi.fn(), undeclared))).toBe(1);
+    expect(undeclared).toHaveBeenCalledWith(expect.stringMatching(/draft-artifact/));
+
+    const directWithDrafter = vi.fn();
+    expect(await runCaptureStrixProvenance(ARGV, deps([...base, "-md", "/models/dspark.gguf"], vi.fn(), directWithDrafter))).toBe(1);
+    expect(directWithDrafter).toHaveBeenCalledWith(expect.stringMatching(/drafter without an enabled speculative arm/));
+
+    expect(() => hashServerArgsInvariant(Buffer.from([...spec, "--model-draft", "/x.gguf", ""].join("\0"))))
+      .toThrow(/duplicate speculation argument/);
+  });
 });

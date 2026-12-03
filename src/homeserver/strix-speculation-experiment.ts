@@ -18,10 +18,24 @@ export interface StrixSpeculationExperimentArgs {
   ackExclusiveWindow: true;
 }
 
+/** Speculation backends this runner can drive. Only `draft-mtp` is self-contained. */
+export type StrixSpeculationType = "draft-mtp" | "draft-dspark" | "draft-dflash" | "draft-dflash2";
+
 export interface StrixSpeculationArm {
-  id: "direct" | `draft-mtp-${number}`;
-  speculation: "none" | "draft-mtp";
+  id: "direct" | `${StrixSpeculationType}-${number}`;
+  speculation: "none" | StrixSpeculationType;
   draftDepth: number | null;
+}
+
+/**
+ * The single speculation backend under test. `draft-mtp` uses the target's own head and
+ * must not name a drafter; every other type needs one exact, hashed drafter artifact.
+ */
+export interface StrixSpeculationDraftConfig {
+  type: StrixSpeculationType;
+  modelPath: string | null;
+  modelSha256: string | null;
+  gpuLayers: number | null;
 }
 
 export interface StrixSpeculationExperimentConfig {
@@ -60,6 +74,7 @@ export interface StrixSpeculationExperimentConfig {
     cacheIdleSlots: "on" | "off";
     commonArgs: string[];
   };
+  draft: StrixSpeculationDraftConfig;
   benchmark: {
     fixturesPath: string;
     fixturesSha256: string;
@@ -141,7 +156,11 @@ const CONTROLLED_FLAGS = new Set([
   "-fa", "--flash-attn", "-b", "--batch-size", "-ub", "--ubatch-size",
   "-np", "--parallel", "--cache-ram", "--spec-type", "--spec-draft-n-max",
   "--ctx-checkpoints", "--checkpoint-min-step",
+  "-md", "--model-draft", "-ngld", "--gpu-layers-draft", "--n-gpu-layers-draft",
+  "-devd", "--device-draft", "-ctkd", "--cache-type-k-draft", "-ctvd", "--cache-type-v-draft",
 ]);
+const SPECULATION_TYPES = new Set<StrixSpeculationType>(["draft-mtp", "draft-dspark", "draft-dflash", "draft-dflash2"]);
+const MTP_DRAFT: StrixSpeculationDraftConfig = { type: "draft-mtp", modelPath: null, modelSha256: null, gpuLayers: null };
 
 function object(value: unknown, label: string): Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label} must be an object`);
@@ -228,6 +247,30 @@ function commonArgs(record: Record<string, unknown>): string[] {
   });
 }
 
+function draftConfig(raw: unknown): StrixSpeculationDraftConfig {
+  // Absent means the historical native-MTP experiment, so existing configs keep their meaning.
+  if (raw === undefined) return MTP_DRAFT;
+  const draft = object(raw, "draft");
+  const type = draft["type"];
+  if (typeof type !== "string" || !SPECULATION_TYPES.has(type as StrixSpeculationType)) {
+    throw new Error(`draft.type must be one of ${[...SPECULATION_TYPES].join(", ")}`);
+  }
+  if (type === "draft-mtp") {
+    if (draft["modelPath"] !== null || draft["modelSha256"] !== null || draft["gpuLayers"] !== null) {
+      throw new Error("draft-mtp uses the target's own head; draft.modelPath, modelSha256 and gpuLayers must be null");
+    }
+    return MTP_DRAFT;
+  }
+  const [modelPath, modelSha256] = nullableArtifact(draft, "modelPath", "modelSha256", "draft");
+  if (modelPath === null || modelSha256 === null) throw new Error(`${type} requires an exact hashed draft.modelPath`);
+  return {
+    type: type as StrixSpeculationType,
+    modelPath,
+    modelSha256,
+    gpuLayers: positiveInteger(draft, "gpuLayers", "draft", 100_000),
+  };
+}
+
 export function validateStrixSpeculationExperimentConfig(value: unknown): StrixSpeculationExperimentConfig {
   const root = object(value, "config");
   if (root["schemaVersion"] !== 1) throw new Error("config.schemaVersion must be 1");
@@ -264,7 +307,7 @@ export function validateStrixSpeculationExperimentConfig(value: unknown): StrixS
   const device = boundedString(server, "device", "server", 32);
   if (device !== "Vulkan0") throw new Error("server.device must be Vulkan0 to match the isolated child visibility");
   if (server["flashAttention"] !== "on") throw new Error("server.flashAttention must be on");
-  if (server["parallelism"] !== 1) throw new Error("server.parallelism must be exactly 1 for native MTP qualification");
+  if (server["parallelism"] !== 1) throw new Error("server.parallelism must be exactly 1 for speculation qualification");
   const cacheRamMiB = nonNegativeInteger(server, "cacheRamMiB", "server", 1_048_576);
   const cacheIdleSlots = cacheRamMiB === 0 ? "off" as const : "on" as const;
   if (server["cacheIdleSlots"] !== cacheIdleSlots) {
@@ -289,6 +332,11 @@ export function validateStrixSpeculationExperimentConfig(value: unknown): StrixS
     commonArgs: commonArgs(server),
   };
   if (parsedServer.ubatch > parsedServer.batch) throw new Error("server.ubatch must not exceed server.batch");
+
+  const draft = draftConfig(root["draft"]);
+  if (draft.modelPath !== null && (draft.modelPath === parsedModel.path || draft.modelPath === parsedModel.mmprojPath)) {
+    throw new Error("draft.modelPath must be a separate artifact from the target model and mmproj");
+  }
 
   const benchmark = object(root["benchmark"], "benchmark");
   const concurrency = integerArray(benchmark, "concurrency", "benchmark", 2, 64);
@@ -322,6 +370,7 @@ export function validateStrixSpeculationExperimentConfig(value: unknown): StrixS
     runtime: parsedRuntime,
     model: parsedModel,
     server: parsedServer,
+    draft,
     benchmark: parsedBenchmark,
     promotionGate: { deploymentStatus: "not-authorized-by-evidence" },
   };
@@ -389,8 +438,8 @@ function arms(config: StrixSpeculationExperimentConfig): StrixSpeculationArm[] {
   return [
     { id: "direct", speculation: "none", draftDepth: null },
     ...config.benchmark.speculativeDepths.map((draftDepth): StrixSpeculationArm => ({
-      id: `draft-mtp-${draftDepth}`,
-      speculation: "draft-mtp",
+      id: `${config.draft.type}-${draftDepth}`,
+      speculation: config.draft.type,
       draftDepth,
     })),
   ];
@@ -416,7 +465,14 @@ function serverArgv(config: StrixSpeculationExperimentConfig, arm: StrixSpeculat
     ...config.server.commonArgs,
     "--metrics",
   );
-  if (arm.speculation !== "none") argv.push("--spec-type", arm.speculation, "--spec-draft-n-max", String(arm.draftDepth));
+  if (arm.speculation !== "none") {
+    // Drafter flags appear only in speculative arms, so the direct-argv invariant still
+    // proves that nothing outside the speculation flags changed between arms.
+    if (config.draft.modelPath !== null) {
+      argv.push("-md", config.draft.modelPath, "-ngld", String(config.draft.gpuLayers));
+    }
+    argv.push("--spec-type", arm.speculation, "--spec-draft-n-max", String(arm.draftDepth));
+  }
   return argv;
 }
 

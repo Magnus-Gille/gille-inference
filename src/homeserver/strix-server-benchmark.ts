@@ -57,6 +57,8 @@ export interface StrixServerProvenance {
   parallelism: number;
   speculation: string;
   draftDepth: number | null;
+  /** Present only for a speculative arm that loads a separate drafter artifact. */
+  draftArtifactSha256?: string;
   cacheRamMiB: number;
   contextCheckpoints: number;
   checkpointMinStep: number;
@@ -262,6 +264,15 @@ export function validateServerProvenance(value: unknown): StrixServerProvenance 
       (typeof serverArgsInvariantSha256 !== "string" || !/^[a-f0-9]{64}$/.test(serverArgsInvariantSha256))) {
     throw new Error("provenance.serverArgsInvariantSha256 must be a lowercase SHA-256 when present");
   }
+  const draftArtifactSha256 = record["draftArtifactSha256"];
+  if (draftArtifactSha256 !== undefined) {
+    if (typeof draftArtifactSha256 !== "string" || !/^[a-f0-9]{64}$/.test(draftArtifactSha256)) {
+      throw new Error("provenance.draftArtifactSha256 must be a lowercase SHA-256 when present");
+    }
+    if (record["speculation"] === "none" || draftDepth === null) {
+      throw new Error("provenance.draftArtifactSha256 requires an enabled speculative arm");
+    }
+  }
   return {
     schemaVersion: 1,
     modelArtifactSha256: requiredString(record, "modelArtifactSha256"),
@@ -283,6 +294,7 @@ export function validateServerProvenance(value: unknown): StrixServerProvenance 
     parallelism: positive("parallelism"),
     speculation: requiredString(record, "speculation"),
     draftDepth: draftDepth as number | null,
+    ...(draftArtifactSha256 === undefined ? {} : { draftArtifactSha256: draftArtifactSha256 as string }),
     cacheRamMiB: cacheRamMiB as number,
     contextCheckpoints: nonNegative("contextCheckpoints"),
     checkpointMinStep: nonNegative("checkpointMinStep"),

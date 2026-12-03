@@ -78,6 +78,28 @@ describe("Strix benchmark comparison", () => {
     }, "cache")).toThrow(/kvTypeK/);
   });
 
+  it("binds an external drafter artifact to speculative provenance only", () => {
+    const control = report({ provenance: { ...provenance, serverArgsInvariantSha256: "9".repeat(64) } });
+    const candidate = report({
+      provenance: {
+        ...provenance,
+        serverArgsInvariantSha256: "9".repeat(64),
+        serverArgsSha256: "1".repeat(64),
+        speculation: "draft-dspark",
+        draftDepth: 3,
+        draftArtifactSha256: "2".repeat(64),
+      },
+    });
+    expect(compareStrixServerReports(control, candidate, "speculation").axis).toBe("speculation");
+    expect(() => compareStrixServerReports(control, candidate, "runtime")).toThrow(/speculation|draft/);
+    expect(() => compareStrixServerReports(report({
+      provenance: { ...provenance, draftArtifactSha256: "2".repeat(64) },
+    }), candidate, "speculation")).toThrow(/requires an enabled speculative arm/);
+    expect(() => compareStrixServerReports(control, report({
+      provenance: { ...candidate.provenance, draftArtifactSha256: "XYZ" },
+    }), "speculation")).toThrow(/draftArtifactSha256/);
+  });
+
   it("compares identical workload cells and preserves quality as a separate gate", () => {
     const candidate = report({
       provenance: { ...provenance, backend: "hip", runtimeBinarySha256: "f".repeat(64), serverArgsSha256: "1".repeat(64) },
