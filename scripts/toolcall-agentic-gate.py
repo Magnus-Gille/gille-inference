@@ -172,6 +172,35 @@ MARKER_RE = re.compile(
 )
 
 OK_FINISH = {"stop", "tool_calls"}
+MAX_JSON_DEPTH = 64
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {name}")
+
+
+def strict_json(text: str) -> Any:
+    """json.loads without NaN/Infinity, with nesting bounded so hostile output cannot recurse."""
+    depth = cur = 0
+    in_str = esc = False
+    for ch in text:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch in "[{":
+            cur += 1
+            depth = max(depth, cur)
+            if depth > MAX_JSON_DEPTH:
+                raise ValueError("JSON nested too deeply")
+        elif ch in "]}":
+            cur -= 1
+    return json.loads(text, parse_constant=_reject_constant)
 
 
 def leaked_markers(text: Any) -> list[str]:
@@ -256,13 +285,25 @@ def check_envelope(body: Any) -> None:
     ch = choices[0]
     if not isinstance(ch, dict) or not isinstance(ch.get("message"), dict):
         raise ValueError("choice without a message object")
+    if ch.get("index", 0) != 0:
+        raise ValueError("the only choice is not index 0")
     fr = ch.get("finish_reason")
     if fr is not None and not isinstance(fr, str):
         raise ValueError("finish_reason is not a string")
-    if "usage" in body and body["usage"] is not None and not isinstance(body["usage"], dict):
-        raise ValueError("usage is not an object")
+    check_usage(body.get("usage"))
     if "model" in body and not isinstance(body["model"], str):
         raise ValueError("model is not a string")
+
+
+def check_usage(usage: Any) -> None:
+    if usage is None:
+        return
+    if not isinstance(usage, dict):
+        raise ValueError("usage is not an object")
+    for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        v = usage.get(k)
+        if v is not None and (not isinstance(v, int) or isinstance(v, bool) or v < 0):
+            raise ValueError(f"usage.{k} is not a non-negative integer")
 
 
 def extract_message(body: Any) -> dict | None:
@@ -318,6 +359,7 @@ def parse_calls(msg: dict | None, tools: list[dict], finish_reason: Any = "stop"
         if c.get("type") != "function":
             problems.append(f"type={c.get('type')!r}")
         cid = c.get("id")
+        leaks.update(leaked_markers(cid))
         if not isinstance(cid, str) or not cid.strip():
             problems.append("missing id")
         elif cid in seen_ids:
@@ -332,9 +374,9 @@ def parse_calls(msg: dict | None, tools: list[dict], finish_reason: Any = "stop"
         else:
             leaks.update(leaked_markers(raw))
             try:
-                args = json.loads(raw)
-            except (json.JSONDecodeError, ValueError):
-                problems.append("arguments not JSON")
+                args = strict_json(raw)
+            except (json.JSONDecodeError, ValueError, RecursionError):
+                problems.append("arguments not strict JSON")
             else:
                 if not isinstance(args, dict):
                     problems.append("arguments not an object")
@@ -370,16 +412,18 @@ class IncompleteStream(Exception):
 def reassemble_stream(chunks: list[Any], done: bool = True) -> dict:
     """Rebuild a non-streaming-shaped body from OpenAI SSE chunk objects (content + tool_call deltas).
 
-    Strict: an error event, a choice index other than 0, a tool_call delta without an integer
-    index, a mistyped delta field, or a second, different finish_reason raise ValueError; a stream
-    that ended without a finish_reason and [DONE] raises IncompleteStream. Chunks with no choices
-    (a usage-only trailer) are allowed. Nothing is defaulted: a call's type and id come only from
-    the deltas, so a stream that omits them is graded as malformed like a non-streamed one.
+    Strict: an error event, more than one choice in a chunk, a choice index other than 0, any
+    choice delta after the terminal finish_reason (only a choice-less usage trailer may follow),
+    a repeated finish_reason, a tool_call delta without an integer index, non-contiguous call
+    indices, or a mistyped delta field raise ValueError. A stream that ended without a
+    finish_reason and [DONE] raises IncompleteStream. Nothing is defaulted: a call's type and id
+    come only from the deltas, so a stream that omits them is graded as malformed.
     """
     content: list[str] = []
     calls: dict[int, dict] = {}
     finish = None
     role = None
+    usage_seen = False
 
     def opt_str(d: dict, key: str) -> str | None:
         v = d.get(key)
@@ -392,19 +436,24 @@ def reassemble_stream(chunks: list[Any], done: bool = True) -> dict:
             raise ValueError("stream chunk is not an object")
         if "error" in ch:
             raise ValueError("stream carries an error event")
+        if "usage" in ch and ch["usage"] is not None:
+            check_usage(ch["usage"])
+            if usage_seen:
+                raise ValueError("stream carries usage twice")
+            usage_seen = True
+        if "model" in ch and not isinstance(ch["model"], str):
+            raise ValueError("stream model is not a string")
         choices = ch.get("choices")
         if choices is None:
             choices = []
-        if not isinstance(choices, list):
-            raise ValueError("stream choices is not a list")
+        if not isinstance(choices, list) or len(choices) > 1:
+            raise ValueError("stream chunk must carry at most one choice")
         for choice in choices:
             if not isinstance(choice, dict) or choice.get("index", 0) != 0:
                 raise ValueError("stream choice is malformed or not index 0")
+            if finish is not None:
+                raise ValueError("stream choice delta after the terminal finish_reason")
             fr = opt_str(choice, "finish_reason")
-            if fr is not None:
-                if finish is not None and fr != finish:
-                    raise ValueError("conflicting finish_reason in stream")
-                finish = fr
             delta = choice.get("delta")
             if delta is None:
                 delta = {}
@@ -431,6 +480,8 @@ def reassemble_stream(chunks: list[Any], done: bool = True) -> dict:
                 idx = tc.get("index")
                 if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0:
                     raise ValueError("stream tool_call delta without an integer index")
+                if idx not in calls and idx != len(calls):
+                    raise ValueError("stream tool_call indices are not contiguous from 0")
                 slot = calls.setdefault(idx, {"function": {"name": "", "arguments": ""}})
                 for key in ("id", "type"):
                     v = opt_str(tc, key)
@@ -448,12 +499,45 @@ def reassemble_stream(chunks: list[Any], done: bool = True) -> dict:
                     slot["function"]["name"] += name
                 if args:
                     slot["function"]["arguments"] += args
+            if fr is not None:
+                finish = fr
     if not done or finish is None:
         raise IncompleteStream("stream ended without finish_reason and [DONE]")
     msg: dict = {"role": role, "content": "".join(content) or None}
     if calls:
         msg["tool_calls"] = [calls[k] for k in sorted(calls)]
     return {"choices": [{"message": msg, "finish_reason": finish}]}
+
+
+def parse_sse(lines: list[bytes]) -> tuple[list[Any], bool]:
+    """SSE events -> (data objects, saw [DONE]). Strict UTF-8; a named event other than the default
+    'message' (for example `event: error`) or data after [DONE] is a protocol error."""
+    chunks: list[Any] = []
+    done = False
+    event = None
+    for raw in lines:
+        line = raw.decode("utf-8").rstrip("\r\n")  # strict: UnicodeDecodeError -> INCOMPLETE
+        if not line:
+            event = None
+            continue
+        if line.startswith(":"):
+            continue
+        field, _, value = line.partition(":")
+        value = value[1:] if value.startswith(" ") else value
+        if field == "event":
+            event = value
+            if value not in ("", "message"):
+                raise ValueError(f"stream event {value!r}")
+            continue
+        if field != "data":
+            continue
+        if done:
+            raise ValueError("stream data after [DONE]")
+        if value.strip() == "[DONE]":
+            done = True
+            continue
+        chunks.append(strict_json(value))
+    return chunks, done
 
 
 # --------------------------------------------------------------------------------------------
@@ -520,7 +604,7 @@ def g_single(p: dict) -> tuple[bool, str]:
 def g_no_call(p: dict) -> tuple[bool, str]:
     if p["calls"]:
         return False, f"unexpected call {[c['name'] for c in p['calls']]}"
-    ok = re.sub(r"[^\w]", "", (p["content"] or "").lower()) == "paris"
+    ok = (p["content"] or "").strip().strip(".!\"'*").strip().lower() == "paris"
     return ok, "" if ok else f"answer is not exactly 'Paris': {(p['content'] or '')[:80]!r}"
 
 
@@ -571,11 +655,18 @@ def g_special(p: dict) -> tuple[bool, str]:
     return ok, "" if ok else f"args {c['args']!r}"
 
 
+def mentions_17c(text: str) -> bool:
+    """17 as a whole number, and no Fahrenheit/Kelvin unit anywhere in the answer."""
+    if re.search(r"°\s*[fk]\b|\bfahrenheit\b|\bkelvin\b|\b17\s*[fk]\b", text.lower()):
+        return False
+    return TEMP_17.search(text) is not None
+
+
 def g_followup(p: dict) -> tuple[bool, str]:
     if p["calls"]:
         return False, f"unexpected call {[c['name'] for c in p['calls']]}"
-    ok = TEMP_17.search(p["content"] or "") is not None
-    return ok, "" if ok else "answer does not use the tool result (17)"
+    ok = mentions_17c(p["content"] or "")
+    return ok, "" if ok else "answer does not use the tool result (17 °C)"
 
 
 def g_chain(p: dict) -> tuple[bool, str]:
@@ -583,7 +674,7 @@ def g_chain(p: dict) -> tuple[bool, str]:
     if c is None:
         return False, why
     body = c["args"].get("body")
-    ok = c["args"].get("recipient") == "ops" and isinstance(body, str) and TEMP_17.search(body) is not None
+    ok = c["args"].get("recipient") == "ops" and isinstance(body, str) and mentions_17c(body)
     return ok, "" if ok else f"args {c['args']}"
 
 
@@ -675,10 +766,29 @@ class Workspace:
 
 
 def _parse_py(src: str, fname: str) -> tuple[ast.Module | None, str]:
+    """Parse the UTF-8 bytes a Python loader would read (so encoding declarations apply)."""
     try:
-        return ast.parse(src), ""
-    except (SyntaxError, ValueError) as e:
-        return None, f"{fname}: SyntaxError {getattr(e, 'lineno', '')}".rstrip()
+        return ast.parse(src.encode("utf-8", "surrogatepass")), ""
+    except (SyntaxError, ValueError, UnicodeError, RecursionError, MemoryError) as e:
+        return None, f"{fname}: {type(e).__name__} {getattr(e, 'lineno', '') or ''}".rstrip()
+
+
+class _UnaliasLoader(ast.NodeTransformer):
+    """`import loader as X` + `X.load_data(...)` is the same program as `import loader`."""
+
+    def __init__(self) -> None:
+        self.alias: str | None = None
+
+    def visit_Import(self, node: ast.Import) -> ast.AST:
+        for a in node.names:
+            if a.name == "loader" and a.asname:
+                self.alias, a.asname = a.asname, None
+        return node
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        if self.alias and node.id == self.alias:
+            node.id = "loader"
+        return node
 
 
 def _strip_docstrings(tree: ast.AST) -> ast.AST:
@@ -701,7 +811,13 @@ def _matches(src: str, fname: str, accepted: list[str]) -> tuple[bool, str]:
     tree, err = _parse_py(src, fname)
     if tree is None:
         return False, err
-    got = ast.dump(_strip_docstrings(tree), include_attributes=False)
+    tree = _strip_docstrings(tree)
+    if fname == "main.py":
+        tree = _UnaliasLoader().visit(tree)
+    try:
+        got = ast.dump(tree, include_attributes=False)
+    except RecursionError:
+        return False, f"{fname}: too deeply nested"
     return (True, "") if got in {_canon(a) for a in accepted} else (False, f"{fname}: not an accepted fix")
 
 
@@ -719,7 +835,20 @@ MAIN_ACCEPTED = [
 ]
 
 
+def _unchanged(files: dict[str, str], original: dict[str, str], editable: set[str]) -> tuple[bool, str]:
+    """Only the files the task is about may change; no file may be added or removed."""
+    if set(files) != set(original):
+        return False, f"workspace files changed: {sorted(set(files) ^ set(original))}"
+    for f, text in original.items():
+        if f not in editable and files[f] != text:
+            return False, f"{f} must not be modified"
+    return True, ""
+
+
 def _check_add(files: dict[str, str]) -> tuple[bool, str]:
+    ok, why = _unchanged(files, ADD_FIXTURE, {"calc.py"})
+    if not ok:
+        return False, why
     ok, why = _matches(files.get("calc.py", ""), "calc.py", ADD_ACCEPTED)
     return (True, "") if ok else (False, f"test_add/test_mul failed ({why})")
 
@@ -731,6 +860,9 @@ def _check_config(files: dict[str, str]) -> tuple[bool, str]:
         return False, "config.json is not valid JSON"
     if not isinstance(cfg, dict):
         return False, "config.json is not an object"
+    ok, why = _unchanged(files, CONFIG_FIXTURE, {"config.json"})
+    if not ok:
+        return False, why
     want = {"model": "inkling-2-mini", "max_tokens": 1024, "temperature": 0.2, "stream": False}
     bad = {k: cfg.get(k) for k, v in want.items() if cfg.get(k) != v or type(cfg.get(k)) is not type(v)}
     if bad:
@@ -741,12 +873,28 @@ def _check_config(files: dict[str, str]) -> tuple[bool, str]:
 
 
 def _check_rename(files: dict[str, str]) -> tuple[bool, str]:
+    ok, why = _unchanged(files, RENAME_FIXTURE, {"loader.py", "main.py"})
+    if not ok:
+        return False, why
     for fname, accepted in (("loader.py", LOADER_ACCEPTED), ("main.py", MAIN_ACCEPTED)):
         ok, why = _matches(files.get(fname, ""), fname, accepted)
         if not ok:
             return False, why
     return True, ""
 
+
+ADD_FIXTURE = {
+    "calc.py": "def add(a, b):\n    return a - b\n\n\ndef mul(a, b):\n    return a * b\n",
+    "test_calc.py": "from calc import add, mul\n\n\ndef test_add():\n    assert add(2, 3) == 5\n\n\ndef test_mul():\n    assert mul(2, 3) == 6\n",
+}
+CONFIG_FIXTURE = {
+    "config.json": '{\n  "model": "inkling-2-mini",\n  "max_tokens": 256,\n  "stream": false\n}\n',
+    "README.md": "Settings live in config.json. Tests validate the expected configuration.\n",
+}
+RENAME_FIXTURE = {
+    "loader.py": "def helper(x):\n    return x.strip()\n\n\ndef fetch_data(path):\n    with open(path) as fh:\n        return [helper(line) for line in fh]\n",
+    "main.py": "from loader import fetch_data\n\n\nif __name__ == '__main__':\n    print(fetch_data('data.txt'))\n",
+}
 
 AGENT_SYSTEM = (
     "You are a careful coding agent working in a small workspace. Use the tools to inspect and "
@@ -760,28 +908,19 @@ def build_agent_tasks() -> list[dict]:
         {
             "id": "agent_fix_bug",
             "prompt": "The test suite fails. Find and fix the bug.",
-            "files": {
-                "calc.py": "def add(a, b):\n    return a - b\n\n\ndef mul(a, b):\n    return a * b\n",
-                "test_calc.py": "from calc import add, mul\n\n\ndef test_add():\n    assert add(2, 3) == 5\n\n\ndef test_mul():\n    assert mul(2, 3) == 6\n",
-            },
+            "files": ADD_FIXTURE,
             "check": _check_add,
         },
         {
             "id": "agent_edit_config",
             "prompt": "In config.json, set max_tokens to 1024 and add temperature 0.2. Keep every other setting unchanged.",
-            "files": {
-                "config.json": '{\n  "model": "inkling-2-mini",\n  "max_tokens": 256,\n  "stream": false\n}\n',
-                "README.md": "Settings live in config.json. Tests validate the expected configuration.\n",
-            },
+            "files": CONFIG_FIXTURE,
             "check": _check_config,
         },
         {
             "id": "agent_rename_across_files",
             "prompt": "Rename the function fetch_data to load_data everywhere in the workspace, then make sure the tests pass.",
-            "files": {
-                "loader.py": "def helper(x):\n    return x.strip()\n\n\ndef fetch_data(path):\n    with open(path) as fh:\n        return [helper(line) for line in fh]\n",
-                "main.py": "from loader import fetch_data\n\n\nif __name__ == '__main__':\n    print(fetch_data('data.txt'))\n",
-            },
+            "files": RENAME_FIXTURE,
             "check": _check_rename,
         },
     ]
@@ -838,7 +977,7 @@ class Client:
         effort = reasoning_effort or self.reasoning_effort
         if effort:
             payload["reasoning_effort"] = effort
-        req = urllib.request.Request(self.url, data=json.dumps(payload).encode(), method="POST")
+        req = urllib.request.Request(self.url, data=json.dumps(payload, allow_nan=False).encode(), method="POST")
         req.add_header("Content-Type", "application/json")
         if self.api_key:
             req.add_header("Authorization", f"Bearer {self.api_key}")
@@ -853,30 +992,19 @@ class Client:
             raise HttpRejected(e.code, err_body) from None
         with resp_cm as resp:
             if stream:
-                chunks: list[Any] = []
-                done = False
-                for raw in resp:
-                    line = raw.decode("utf-8", "replace").strip()
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        done = True
-                        break
-                    chunks.append(json.loads(data))
-                body = reassemble_stream(chunks, done=done)
-                usage = next((c.get("usage") for c in reversed(chunks) if isinstance(c, dict) and c.get("usage") is not None), None)
-                models = {c.get("model") for c in chunks if isinstance(c, dict) and "model" in c}
-                if any(not isinstance(m, str) for m in models) or len(models) > 1:
-                    raise ValueError("stream model identity missing type or inconsistent")
-                reported = next(iter(models), None)
+                chunks, done = parse_sse(list(resp))
+                body = reassemble_stream(chunks, done=done)  # validates every chunk, incl. usage/model types
+                usage = next((c["usage"] for c in chunks if c.get("usage") is not None), None)
+                models = [c["model"] for c in chunks if "model" in c]
+                if len(set(models)) > 1:
+                    raise ValueError("stream model identity inconsistent")
+                reported = models[0] if models else None
             else:
-                body = json.loads(resp.read().decode())
+                body = strict_json(resp.read().decode("utf-8"))
                 check_envelope(body)
                 usage = body.get("usage")
                 reported = body.get("model")
-        if usage is not None and not isinstance(usage, dict):
-            raise ValueError("usage is not an object")
+        check_usage(usage)
         usage = usage or {}
         meta = {
             "wallMs": int((time.time() - t0) * 1000),
@@ -899,23 +1027,54 @@ TRANSPORT_ERRORS = (
     json.JSONDecodeError,
     UnicodeDecodeError,
     ValueError,
+    RecursionError,
 )
+
+_KEY_RE = re.compile(r"^[\x21-\x7e]+$")
+
+
+def check_api_key(key: str) -> None:
+    """Refuse a key that cannot be sent as a header, before any request: http.client would put the
+    whole header value, key included, into its exception text."""
+    if key and not _KEY_RE.fullmatch(key):
+        raise SystemExit("API key from the environment contains whitespace or non-printable characters; refusing to send it")
+
+
+def redact(text: str, secret: str) -> str:
+    """Defence in depth; check_api_key already refuses keys that could end up in an exception."""
+    for v in {secret, secret.strip(), repr(secret)[1:-1]}:
+        if len(v) >= 4:
+            text = text.replace(v, "[REDACTED]")
+    return text
 
 # A request the endpoint explicitly refused as unsupported. On an informational case this is a
 # capability measurement (the feature is missing), not a broken run. The status alone is not
 # enough: the error body must name the feature, and must not be a context/size rejection.
 UNSUPPORTED_STATUSES = {400, 422, 501}
-FEATURE_WORDS = {"tool_choice_named": ("tool_choice",), "parallel_calls": ("parallel_tool_calls", "parallel")}
-AMBIGUOUS_WORDS = ("context", "length", "too long", "token", "rate", "auth", "key", "quota", "busy")
+_FEATURE = {"tool_choice_named": r"tool_choice", "parallel_calls": r"parallel_tool_calls"}
+_REJECT = r"(?:is\s+|are\s+)?(?:not\s+(?:yet\s+)?supported|unsupported|not\s+implemented)"
+_QUALIFIER = r"(?:\s+(?:of\s+type\s+\w+|type\s+\w+|value\s+\S+|parameter|field|option|mode|=\s*\S+|\"[^\"]*\"|'[^']*'|`[^`]*`))*"
 
 
 def unsupported_feature(case_id: str, status: int, body: str) -> bool:
-    text = body.lower()
-    words = FEATURE_WORDS.get(case_id, ())
-    return (
-        status in UNSUPPORTED_STATUSES
-        and any(w in text for w in words)
-        and not any(w in text for w in AMBIGUOUS_WORDS)
+    """True only for an error message that says the feature itself is unsupported, e.g.
+    "tool_choice of type function is not supported" or "unsupported parameter: tool_choice".
+    A message that merely lists the feature among other fields does not count."""
+    feat = _FEATURE.get(case_id)
+    if feat is None or status not in UNSUPPORTED_STATUSES:
+        return False
+    try:
+        err = json.loads(body).get("error")
+        msg = err.get("message") if isinstance(err, dict) else err
+    except (json.JSONDecodeError, ValueError, AttributeError):
+        msg = body
+    if not isinstance(msg, str):
+        return False
+    m = msg.strip().lower()
+    q = r"[\"'`]?"
+    return bool(
+        re.search(rf"(?:^|[\s:,(]){q}{feat}{q}{_QUALIFIER}\s*:?\s*{_REJECT}\b", m)
+        or re.search(rf"\b(?:unsupported|not\s+supported)\s*(?:parameter|field|option|value|keyword|argument)?s?\s*:?\s*{q}{feat}{q}(?:$|[\s.,;:)])", m)
     )
 
 
@@ -1119,47 +1278,131 @@ def _incomplete(label: str, run_id: str, reason: str) -> dict:
     }
 
 
+_HYGIENE_KEYS = ("malformed", "unknownTools", "schemaErrors", "leaks", "badFinish")
+
+
+def check_settings(st: Any) -> dict:
+    """Typed settings from a start row; raises ValueError when they cannot drive a recomputation."""
+    if not isinstance(st, dict):
+        raise ValueError("settings missing")
+    thr, trials = st.get("agenticThreshold"), st.get("trials")
+    if isinstance(thr, bool) or not isinstance(thr, (int, float)) or not math.isfinite(thr) or not 0 <= thr <= 1:
+        raise ValueError("agenticThreshold invalid")
+    if isinstance(trials, bool) or not isinstance(trials, int) or trials < 1:
+        raise ValueError("trials invalid")
+    models = st.get("allowedModels")
+    if not isinstance(models, list) or not models or not all(isinstance(m, str) and m for m in models):
+        raise ValueError("allowedModels invalid")
+    only = st.get("only")
+    if only is not None and not isinstance(only, str):
+        raise ValueError("only invalid")
+    if not isinstance(st.get("skipAgentic"), bool):
+        raise ValueError("skipAgentic invalid")
+    return st
+
+
+def manifest_from_settings(st: dict) -> list[list[Any]]:
+    """The expected measurements come from the gate's own definitions, not from the evidence file."""
+    case_ids = [c["id"] for c in build_cases(1)]
+    if st.get("only"):
+        wanted = set(st["only"].split(","))
+        case_ids = [c for c in case_ids if c in wanted]
+    task_ids = [] if st["skipAgentic"] else [t["id"] for t in build_agent_tasks()]
+    return expected_manifest(case_ids, task_ids, st["trials"])
+
+
+def check_row(row: dict) -> None:
+    """A measurement row must be internally consistent; raises ValueError otherwise."""
+    blocking = {c["id"]: c["blocking"] for c in build_cases(1)}
+    kind, cid, trial = row.get("kind"), row.get("case"), row.get("trial")
+    if isinstance(trial, bool) or not isinstance(trial, int) or trial < 0:
+        raise ValueError("trial invalid")
+    if not isinstance(row.get("passed"), bool):
+        raise ValueError("passed is not a boolean")
+    for k in _HYGIENE_KEYS:
+        if not isinstance(row.get(k, []), list):
+            raise ValueError(f"{k} is not a list")
+    clean = not any(row.get(k) for k in _HYGIENE_KEYS) and not row.get("error")
+    if kind == "case":
+        if cid not in blocking or row.get("blocking") is not blocking[cid]:
+            raise ValueError(f"case {cid!r} or its blocking flag does not match the gate definition")
+        if row["passed"] and not (row.get("gradeOk") is True and clean):
+            raise ValueError(f"case {cid} passed without a clean graded response")
+    elif kind == "agent":
+        if cid not in {t["id"] for t in build_agent_tasks()} or row.get("blocking") is not True:
+            raise ValueError(f"agent task {cid!r} does not match the gate definition")
+        derived = bool(row.get("solved") is True and row.get("finished") is True
+                       and row.get("testedAfterLastChange") is True and clean)
+        if row["passed"] != derived:
+            raise ValueError(f"agent {cid} passed flag contradicts its components")
+    else:
+        raise ValueError(f"unknown row kind {kind!r}")
+
+
+def _incomplete(label: str, run_id: str, reason: str) -> dict:
+    return {
+        "label": label, "runId": run_id, "verdict": "INCOMPLETE", "reasons": [reason],
+        "blockingCasePassRate": None, "informationalCasePassRate": None,
+        "agenticSuccessRate": None, "medianAgentSteps": None,
+    }
+
+
 def latest_runs(lines: list[str]) -> tuple[dict[str, dict], list[str]]:
-    """Per label, the most recent run (by its start record), with its verdict RECOMPUTED from the
-    run's own rows. A run is accepted only with exactly one start row, measurement rows, and exactly
-    one summary row after all of them, whose verdict equals the recomputed one. Anything else
-    (interrupted, tampered, rows after the summary, ambiguous ordering) is INCOMPLETE."""
+    """Per label, the most recent run (by a finite start time), with its verdict RECOMPUTED from the
+    run's own validated rows against the gate's own definitions. A run is accepted only as
+    start -> expected measurements -> one terminal summary whose verdict equals the recomputed one.
+    Anything else (interrupted, reordered, inconsistent, unknown rows, ambiguous ordering) is
+    INCOMPLETE. This is a consistency check on operator-held evidence, not tamper-proofing."""
     problems: list[str] = []
     runs: dict[tuple[str, str], dict] = {}
     for n, line in enumerate(lines, 1):
         if not line.strip():
             continue
         try:
-            row = json.loads(line)
-        except json.JSONDecodeError:
+            row = json.loads(line, parse_constant=_reject_constant)
+        except (json.JSONDecodeError, ValueError, RecursionError):
             problems.append(f"line {n}: corrupt JSON")
             continue
         if not isinstance(row, dict) or not isinstance(row.get("label"), str) or not isinstance(row.get("runId"), str):
             problems.append(f"line {n}: row without label/runId")
             continue
-        r = runs.setdefault((row["label"], row["runId"]), {"starts": [], "rows": [], "summaries": [], "after": 0})
+        r = runs.setdefault((row["label"], row["runId"]), {"starts": [], "rows": [], "summaries": [], "order_bad": []})
         kind = row.get("kind")
         if kind == "start":
+            if r["rows"] or r["summaries"] or r["starts"]:
+                r["order_bad"].append(f"line {n}: start is not the first record of its run")
             r["starts"].append(row)
         elif kind == "summary":
+            if not r["starts"]:
+                r["order_bad"].append(f"line {n}: summary before start")
             r["summaries"].append(row)
         else:
+            if not r["starts"]:
+                r["order_bad"].append(f"line {n}: measurement before start")
             if r["summaries"]:
-                r["after"] += 1
+                r["order_bad"].append(f"line {n}: measurement after summary")
             r["rows"].append(row)
 
     def started(r: dict) -> float | None:
-        st = r["starts"][0].get("startedAtEpoch") if len(r["starts"]) == 1 else None
-        return float(st) if isinstance(st, (int, float)) and not isinstance(st, bool) else None
+        if len(r["starts"]) != 1:
+            return None
+        st = r["starts"][0].get("startedAtEpoch")
+        if isinstance(st, bool) or not isinstance(st, (int, float)):
+            return None
+        try:
+            v = float(st)
+        except OverflowError:
+            return None
+        return v if math.isfinite(v) and 0 < v < 1e11 else None
 
     by_label: dict[str, list[tuple[str, dict]]] = {}
     for (label, run_id), r in runs.items():
         by_label.setdefault(label, []).append((run_id, r))
     latest: dict[str, dict] = {}
     for label, items in by_label.items():
-        if any(started(r) is None for _, r in items):
-            bad = next(rid for rid, r in items if started(r) is None)
-            latest[label] = _incomplete(label, bad, f"run {bad} has no single valid start record; ordering unknown")
+        bad = [rid for rid, r in items if started(r) is None]
+        if bad:
+            latest[label] = _incomplete(label, bad[0], f"run {bad[0]} has no single valid start record; ordering unknown")
             continue
         items.sort(key=lambda it: started(it[1]))
         if len(items) > 1 and started(items[-1][1]) == started(items[-2][1]):
@@ -1169,14 +1412,23 @@ def latest_runs(lines: list[str]) -> tuple[dict[str, dict], list[str]]:
         if len(r["summaries"]) != 1:
             latest[label] = _incomplete(label, run_id, f"run {run_id} has {len(r['rows'])} rows and {len(r['summaries'])} summaries (interrupted or duplicated)")
             continue
-        if r["after"]:
-            latest[label] = _incomplete(label, run_id, f"run {run_id} has {r['after']} rows after its summary")
+        if r["order_bad"]:
+            latest[label] = _incomplete(label, run_id, f"run {run_id}: {r['order_bad'][0]}")
             continue
-        st = r["starts"][0].get("settings") or {}
-        recomputed = summarize_rows(
-            r["rows"], float(st.get("agenticThreshold", 2.0)), partial=bool(st.get("only") or st.get("skipAgentic")),
-            manifest=r["starts"][0].get("manifest"), allowed_models=st.get("allowedModels"),
-        )
+        try:
+            st = check_settings(r["starts"][0].get("settings"))
+            manifest = manifest_from_settings(st)
+            if r["starts"][0].get("manifest") != manifest:
+                raise ValueError("recorded manifest differs from the gate definition")
+            for row in r["rows"]:
+                check_row(row)
+            recomputed = summarize_rows(
+                r["rows"], float(st["agenticThreshold"]), partial=bool(st.get("only") or st["skipAgentic"]),
+                manifest=manifest, allowed_models=st["allowedModels"],
+            )
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as e:
+            latest[label] = _incomplete(label, run_id, f"run {run_id} evidence invalid: {e}")
+            continue
         summary = r["summaries"][0]
         if recomputed["verdict"] != summary.get("verdict"):
             latest[label] = _incomplete(label, run_id, f"summary says {summary.get('verdict')} but rows give {recomputed['verdict']}")
@@ -1213,6 +1465,7 @@ def _temperature(s: str) -> float:
 
 def cmd_run(a: argparse.Namespace) -> int:
     api_key = os.environ.get(a.api_key_env, "")
+    check_api_key(api_key)
     client = Client(a.base_url, a.model, api_key, a.timeout, a.temperature, a.seed, a.max_tokens, a.reasoning_effort)
     cases = build_cases(a.long_context_tokens)
     if a.only:
@@ -1235,6 +1488,8 @@ def cmd_run(a: argparse.Namespace) -> int:
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, "a") as fh:
         def emit(row: dict) -> None:
+            if isinstance(row.get("error"), str):
+                row = {**row, "error": redact(row["error"], api_key)}
             rows.append(row)
             # ensure_ascii keeps every record on one physical line (U+2028, lone surrogates).
             fh.write(json.dumps({**base, **row}, ensure_ascii=True) + "\n")
@@ -1246,11 +1501,11 @@ def cmd_run(a: argparse.Namespace) -> int:
             for case in cases:
                 res = run_case(client, case)
                 emit({"kind": "case", "case": case["id"], "blocking": case["blocking"], "trial": trial, **res})
-                print(f"[{a.label}] {case['id']} t{trial} -> {'PASS' if res['passed'] else 'FAIL'} {res.get('why') or res.get('error') or ''}", flush=True)
+                print(redact(f"[{a.label}] {case['id']} t{trial} -> {'PASS' if res['passed'] else 'FAIL'} {res.get('why') or res.get('error') or ''}", api_key), flush=True)
             for task in tasks:
                 res = run_agent(client, task, a.max_steps)
                 emit({"kind": "agent", "case": task["id"], "blocking": True, "trial": trial, **res})
-                print(f"[{a.label}] {task['id']} t{trial} -> {'PASS' if res['passed'] else 'FAIL'} steps={res['steps']} {res.get('why') or res.get('error') or ''}", flush=True)
+                print(redact(f"[{a.label}] {task['id']} t{trial} -> {'PASS' if res['passed'] else 'FAIL'} steps={res['steps']} {res.get('why') or res.get('error') or ''}", api_key), flush=True)
         measured = [r for r in rows if r.get("kind") in ("case", "agent")]
         summary = summarize_rows(measured, a.agentic_threshold, partial=bool(a.only or a.skip_agentic), manifest=manifest,
                                  allowed_models=settings["allowedModels"])

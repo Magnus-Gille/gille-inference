@@ -1,8 +1,8 @@
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
 
 /**
  * scripts/toolcall-agentic-gate.py (INFER-538): the gate must be fail-closed. A lane is QUALIFIED
@@ -10,6 +10,24 @@ import { afterEach, describe, expect, it } from "vitest";
  * and schema-valid, and the agentic tasks succeed. The stub in tests/fixtures proves that a
  * correct lane can actually reach QUALIFIED, so the gate is not vacuously strict.
  */
+
+const TEMP_DIRS: string[] = [];
+function tempDir(): string {
+  const d = mkdtempSync(join(tmpdir(), "tcgate-"));
+  TEMP_DIRS.push(d);
+  return d;
+}
+afterAll(() => {
+  for (const d of TEMP_DIRS) rmSync(d, { recursive: true, force: true });
+});
+
+// Independent of build_cases(): a renamed or dropped case must fail this test.
+const EXPECTED_CASES = [
+  "single_call", "no_call_needed", "selection_distractors", "nested_args", "special_chars", "answer_from_tool_result",
+  "chain_after_result", "tool_choice_required", "tool_choice_none", "stream_single_call", "long_context_call",
+  "reasoning_high_call", "tool_choice_named", "parallel_calls",
+];
+const EXPECTED_TASKS = ["agent_fix_bug", "agent_edit_config", "agent_rename_across_files"];
 
 const GATE = resolve(__dirname, "..", "scripts", "toolcall-agentic-gate.py");
 const STUB = resolve(__dirname, "fixtures", "toolcall-gate-stub.py");
@@ -108,7 +126,16 @@ describe("parse_calls: fail-closed call hygiene", () => {
     expect(parse(msg([], "[TOOL_CALLS]")).leaks).toEqual(["[TOOL_CALLS]"]);
   });
 
-  it("records truncation, filtering and a missing finish_reason", () => {
+  it("records hostile argument JSON as malformed instead of crashing", () => {
+    expect(parse(msg([["get_weather", "[".repeat(10000) + "]".repeat(10000)]])).malformed[0]).toContain("not strict JSON");
+    expect(parse(msg([["get_weather", '{"city": NaN}']])).malformed[0]).toContain("not strict JSON");
+    expect(parse(msg([["get_weather", { city: "Oslo" }]])).calls).toHaveLength(1);
+    const marked = msg([["get_weather", { city: "Oslo" }]]) as { choices: Array<{ message: { tool_calls: Array<{ id: string }> } }> };
+    marked.choices[0].message.tool_calls[0].id = "c0<|im_end|>";
+    expect(parse(marked).leaks).toEqual(["<|im_end|>"]);
+  });
+
+    it("records truncation, filtering and a missing finish_reason", () => {
     expect(parse(msg([], "Paris"), "length").finish).toEqual(["finish_reason='length'"]);
     expect(parse(msg([], "Paris"), "content_filter").finish).toHaveLength(1);
     expect((py("g.parse_calls(g.extract_message(x), g.ALL_TOOLS, None)", msg([], "Paris")) as Parsed).finish).toHaveLength(1);
@@ -211,10 +238,14 @@ describe("graders and simulated tests", () => {
     expect(grade("g_followup", P([], "It is 17.5°C."))).toBe(false);
     expect(grade("g_no_call", P([], "Paris."))).toBe(true);
     expect(grade("g_no_call", P([], "Lyon, not Paris."))).toBe(false);
+    expect(grade("g_no_call", P([], "P a r i s"))).toBe(false);
+    expect(grade("g_followup", P([], "It is 17°F."))).toBe(false);
+    expect(grade("g_followup", P([], "It is 17 degrees Fahrenheit."))).toBe(false);
     expect(grade("g_single", P([["get_weather", { city: "Stockholmsvägen", unit: "celsius" }]]))).toBe(false);
   });
   it("simulated tests parse Python instead of matching text", () => {
-    const check = (fn: string, files: Record<string, string>) => (py(`g.${fn}(x)`, files) as [boolean, string])[0];
+    const fixture = (fn: string) => (fn === "_check_add" ? "g.ADD_FIXTURE" : "g.RENAME_FIXTURE");
+    const check = (fn: string, files: Record<string, string>) => (py(`g.${fn}({**${fixture(fn)}, **x})`, files) as [boolean, string])[0];
     const mul = "\n\ndef mul(a, b):\n    return a * b\n";
     expect(check("_check_add", { "calc.py": "def add(a, b):\n    return a + b" + mul })).toBe(true);
     expect(check("_check_add", { "calc.py": "def sub(a, b):\n    return a + b" + mul })).toBe(false);
@@ -231,6 +262,9 @@ describe("graders and simulated tests", () => {
     ).toBe(true);
     expect(check("_check_rename", { "loader.py": loader, "main.py": "# from loader import load_data\n# load_data('d')\n" })).toBe(false);
     expect(check("_check_rename", { "loader.py": loader.replace("helper(line)", "helper()"), "main.py": main })).toBe(false);
+    expect(check("_check_add", { "calc.py": "def add(a, b):\n    return a + b" + mul, "test_calc.py": "def broken(:\n" })).toBe(false);
+    expect(check("_check_add", { "calc.py": "# -*- coding: bogus -*-\ndef add(a, b):\n    return a + b" + mul })).toBe(false);
+    expect(check("_check_add", { "calc.py": "def add(a, b):\n    return " + "(".repeat(5000) + "a" + ")".repeat(5000) + " + b" + mul })).toBe(false);
   });
   it("workspace paths must be flat file names", () => {
     expect(py("[g.ws_path(p) for p in x]", ["calc.py", "./calc.py", "../calc.py", "/etc/passwd", "a/b.py", ".env", ".//calc.py"])).toEqual([
@@ -305,14 +339,14 @@ describe("end to end against a scripted stub", () => {
 
   async function runGate(mode: string, extra: string[] = []) {
     const port = await startStub(mode);
-    const out = join(mkdtempSync(join(tmpdir(), "tcgate-")), "r.jsonl");
+    const out = join(tempDir(), "r.jsonl");
     const r = spawnSync(
       "python3",
       [GATE, "run", "--base-url", `http://127.0.0.1:${port}/v1`, "--model", "m", "--label", mode, "--out", out, "--trials", "1", "--timeout", "10", ...extra],
       { encoding: "utf8" },
     );
     const rows = readFileSync(out, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    return { status: r.status, summary: rows[rows.length - 1], rows, out };
+    return { status: r.status, summary: rows[rows.length - 1], rows, out, port, stdout: r.stdout + r.stderr };
   }
 
   it("a correct lane reaches QUALIFIED (exit 0) with every expected measurement", async () => {
@@ -321,9 +355,8 @@ describe("end to end against a scripted stub", () => {
     expect(status).toBe(0);
     expect(rows[0]).toMatchObject({ kind: "start", settings: { agenticThreshold: 0.8, maxSteps: 12, trials: 1 } });
     expect(new Set(rows.map((r) => r.runId)).size).toBe(1);
-    const cases = py("[c['id'] for c in g.build_cases(100)]") as string[];
-    expect(cases).toHaveLength(14);
-    expect(rows.filter((r) => r.kind === "case").map((r) => `${r.case}:t${r.trial}`)).toEqual(cases.map((c) => `${c}:t0`));
+    expect(rows.filter((r) => r.kind === "case").map((r) => `${r.case}:t${r.trial}`)).toEqual(EXPECTED_CASES.map((c) => `${c}:t0`));
+    expect(rows.filter((r) => r.kind === "agent").map((r) => `${r.case}:t${r.trial}`)).toEqual(EXPECTED_TASKS.map((c) => `${c}:t0`));
     const agents = rows.filter((r) => r.kind === "agent");
     expect(agents.map((r) => r.case).sort()).toEqual(["agent_edit_config", "agent_fix_bug", "agent_rename_across_files"]);
     expect(agents.every((r) => r.passed && r.testedAfterLastChange && r.finished)).toBe(true);
@@ -353,10 +386,23 @@ describe("end to end against a scripted stub", () => {
     ["oracle:ctx_400", "INCOMPLETE"],
     ["oracle:wrong_model", "INCOMPLETE"],
     ["oracle:redirect", "INCOMPLETE"],
+    ["oracle:after_finish", "INCOMPLETE"],
+    ["oracle:event_error", "INCOMPLETE"],
+    ["oracle:sparse_index", "INCOMPLETE"],
+    ["oracle:choice1", "INCOMPLETE"],
+    ["oracle:nan_usage", "INCOMPLETE"],
+    ["oracle:fieldlist_400", "INCOMPLETE"],
+    ["oracle:marker_id", "NOT_QUALIFIED"],
+    ["oracle:break_test", "NOT_QUALIFIED"],
+    ["oracle:temp_f", "NOT_QUALIFIED"],
   ])("one defect on an otherwise correct lane: %s -> %s", async (mode, want) => {
-    const { status, summary, rows } = await runGate(mode);
+    const { status, summary, rows, port } = await runGate(mode);
     expect(summary.verdict).toBe(want);
     expect(status).toBe(2);
+    if (mode === "oracle:redirect") {
+      const hits = (await (await fetch(`http://127.0.0.1:${port}/hits`)).json()) as { redirectHits: number };
+      expect(hits.redirectHits).toBe(0);
+    }
     if (mode === "oracle:escaped_leak") {
       expect(rows.find((r) => r.case === "tool_choice_required")).toMatchObject({ gradeOk: true, passed: false, leaks: ["<tool_call>"] });
     }
@@ -366,7 +412,7 @@ describe("end to end against a scripted stub", () => {
     const { out } = await runGate("oracle");
     const lines = readFileSync(out, "utf8").trim().split("\n");
     const summarize = (body: string) => {
-      const f = join(mkdtempSync(join(tmpdir(), "tcgate-")), "s.jsonl");
+      const f = join(tempDir(), "s.jsonl");
       writeFileSync(f, body);
       return spawnSync("python3", [GATE, "summarize", f], { encoding: "utf8" });
     };
@@ -384,12 +430,44 @@ describe("end to end against a scripted stub", () => {
     // A row appended after the summary under the same run.
     const caseRow = lines.find((l) => JSON.parse(l).kind === "case")!;
     expect(summarize([...lines, caseRow].join("\n") + "\n").status).toBe(2);
+    const mutate = (fn: (r: Record<string, unknown>) => Record<string, unknown> | null) =>
+      lines.map((l) => fn(JSON.parse(l))).filter((r) => r !== null).map((r) => JSON.stringify(r)).join("\n") + "\n";
+    // Manifest removed, or shortened together with the rows.
+    expect(summarize(mutate((r) => (r.kind === "start" ? { ...r, manifest: undefined } : r))).status).toBe(2);
+    expect(
+      summarize(
+        mutate((r) =>
+          r.kind === "start"
+            ? { ...r, manifest: [["case", "single_call", 0], ["agent", "agent_fix_bug", 0]] }
+            : r.kind === "case" && r.case !== "single_call"
+              ? null
+              : r.kind === "agent" && r.case !== "agent_fix_bug"
+                ? null
+                : r,
+        ),
+      ).status,
+    ).toBe(2);
+    // allowedModels dropped; a string "false"; a relabelled blocking case; an agent contradicting itself.
+    expect(summarize(mutate((r) => (r.kind === "start" ? { ...r, settings: { ...(r.settings as object), allowedModels: undefined } } : r))).status).toBe(2);
+    expect(summarize(mutate((r) => (r.case === "single_call" ? { ...r, passed: "false" } : r))).status).toBe(2);
+    expect(summarize(mutate((r) => (r.case === "single_call" ? { ...r, blocking: false, passed: false } : r))).status).toBe(2);
+    expect(summarize(mutate((r) => (r.case === "agent_fix_bug" ? { ...r, solved: false } : r))).status).toBe(2);
+    // Start moved after the summary; an unknown row kind; a non-finite start time.
+    expect(summarize([...lines.slice(1), lines[0]].join("\n") + "\n").status).toBe(2);
+    expect(summarize([...lines.slice(0, -1), JSON.stringify({ ...JSON.parse(lines[1]), kind: "note" }), lines[lines.length - 1]].join("\n") + "\n").status).toBe(2);
+    expect(summarize(lines.join("\n").replace(/"startedAtEpoch": [0-9.e+]+/, '"startedAtEpoch": 1e400') + "\n").status).toBe(2);
     // A newer run that started but never finished hides the older qualification.
     const start = JSON.parse(lines[0]);
     const newer = JSON.stringify({ ...start, runId: "newer", startedAtEpoch: start.startedAtEpoch + 10 });
     const r = summarize([...lines.slice(0, -1), newer, lines[lines.length - 1]].join("\n") + "\n");
     expect(r.stdout).toContain("interrupted");
     expect(r.status).toBe(2);
+  }, 30_000);
+
+  it("accepts an aliased import as a correct rename", async () => {
+    const { summary, status } = await runGate("oracle:alias_import");
+    expect(summary.verdict).toBe("QUALIFIED");
+    expect(status).toBe(0);
   }, 30_000);
 
   it("an informational feature the endpoint rejects with HTTP 400 is a capability miss, not INCOMPLETE", async () => {
@@ -407,10 +485,30 @@ describe("end to end against a scripted stub", () => {
 });
 
 describe("CLI boundaries", () => {
+  it("never echoes an API key that cannot be sent as a header", () => {
+    const out = join(tempDir(), "r.jsonl");
+    const r = spawnSync("python3", [GATE, "run", "--base-url", "http://127.0.0.1:9/v1", "--model", "m", "--label", "x", "--out", out], {
+      encoding: "utf8",
+      env: { ...process.env, M5_GATE_API_KEY: "SENTINEL-SECRET-123\n" },
+    });
+    expect(r.status).not.toBe(0);
+    expect(r.stdout + r.stderr).not.toContain("SENTINEL-SECRET-123");
+    expect(existsSync(out)).toBe(false);
+  });
+
+  it("classifies an unsupported feature only from a message that says so", () => {
+    const u = (id: string, msg: string) => py(`g.unsupported_feature(${JSON.stringify(id)}, 400, x)`, JSON.stringify({ error: { message: msg } }));
+    expect(u("tool_choice_named", "tool_choice of type function is not supported")).toBe(true);
+    expect(u("tool_choice_named", "Unsupported parameter: 'tool_choice'")).toBe(true);
+    expect(u("parallel_calls", "unsupported keyword parallel_tool_calls")).toBe(true);
+    expect(u("tool_choice_named", "request missing model (fields: messages, tools, tool_choice) - unsupported request")).toBe(false);
+    expect(u("tool_choice_named", "context_length_exceeded")).toBe(false);
+  });
+
   it.each([["--agentic-threshold", "nan"], ["--agentic-threshold", "1.5"], ["--trials", "0"], ["--max-steps", "-1"], ["--timeout", "0"]])(
     "rejects %s %s before any request",
     (flag, value) => {
-      const out = join(mkdtempSync(join(tmpdir(), "tcgate-")), "r.jsonl");
+      const out = join(tempDir(), "r.jsonl");
       const r = spawnSync("python3", [GATE, "run", "--base-url", "http://127.0.0.1:9/v1", "--model", "m", "--label", "x", "--out", out, flag, value], {
         encoding: "utf8",
       });
@@ -420,7 +518,7 @@ describe("CLI boundaries", () => {
   );
 
   it("summarize exits non-zero on empty evidence or a non-qualified latest run", () => {
-    const dir = mkdtempSync(join(tmpdir(), "tcgate-"));
+    const dir = tempDir();
     const empty = join(dir, "e.jsonl");
     writeFileSync(empty, "");
     expect(spawnSync("python3", [GATE, "summarize", empty], { encoding: "utf8" }).status).toBe(1);

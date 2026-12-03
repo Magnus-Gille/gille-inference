@@ -15,8 +15,10 @@ MODE, _, MUTATION = sys.argv[1].partition(":")
 MUTATIONS = {
     "trunc", "stream_eof", "stream_error", "extra_call", "obj_args", "no_id", "no_final", "no_tests",
     "escaped_leak", "named_400", "ctx_400", "bad_shape", "comment_add", "rebind_add", "legacy_fc",
-    "role_user", "wrong_model", "redirect",
+    "role_user", "wrong_model", "redirect", "after_finish", "event_error", "sparse_index", "choice1",
+    "nan_usage", "marker_id", "break_test", "temp_f", "alias_import", "fieldlist_400",
 }
+REDIRECT_HITS = 0
 assert MUTATION in MUTATIONS | {""}, MUTATION
 
 FIXED_CALC = "def add(a, b):\n    return a + b\n\n\ndef mul(a, b):\n    return a * b\n"
@@ -46,6 +48,11 @@ def oracle(req):
             script = [("write_file", {"path": "calc.py", "content": FIXED_CALC + "\nadd = None\n"}), ("run_tests", {})]
         if MUTATION == "comment_add" and "bug" in q.lower():
             script = [("write_file", {"path": "calc.py", "content": "# def add(a, b):\n#     return a + b\n\n\ndef mul(a, b):\n    return a * b\n"}), ("run_tests", {})]
+        if MUTATION == "break_test" and "bug" in q.lower():
+            script = [script[1], ("write_file", {"path": "test_calc.py", "content": "def broken(:\n"}), ("run_tests", {})]
+        if MUTATION == "alias_import" and "rename" in q.lower():
+            alias_main = "import loader as lib\n\n\nif __name__ == '__main__':\n    print(lib.load_data('data.txt'))\n"
+            script = [script[1], ("write_file", {"path": "main.py", "content": alias_main}), ("run_tests", {})]
         if steps >= len(script):
             return (None if MUTATION == "no_final" else "Done, tests pass."), []
         return None, [script[steps]]
@@ -57,7 +64,7 @@ def oracle(req):
         return None, [("get_weather", {"city": "Stockholm"})]
     if msgs[-1]["role"] == "tool":
         if "send the temperature" in q:
-            return None, [("send_message", {"recipient": "ops", "body": "Paris: 17°C, light rain"})]
+            return None, [("send_message", {"recipient": "ops", "body": "Paris: 17°F, light rain" if MUTATION == "temp_f" else "Paris: 17°C, light rain"})]
         return "It is 17°C with light rain in Paris.", []
     if "capital of France" in q:
         return "Paris", []
@@ -78,19 +85,37 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def do_GET(self):
+        # /hits reports how many requests reached the redirect target.
+        out = json.dumps({"redirectHits": REDIRECT_HITS}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
     def do_POST(self):
+        global REDIRECT_HITS
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path.startswith("/landing"):
+            REDIRECT_HITS += 1
+            self.send_response(500)
+            self.end_headers()
+            return
         if MODE == "error":
             self.send_response(500)
             self.end_headers()
             return
         if MUTATION == "redirect":
-            self.send_response(307)
-            self.send_header("Location", "http://127.0.0.2:9/v1/chat/completions")
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/landing")
             self.end_headers()
             return
-        if MUTATION in ("named_400", "ctx_400") and isinstance(req.get("tool_choice"), dict):
-            msg = "tool_choice of type function is not supported" if MUTATION == "named_400" else "context_length_exceeded"
+        if MUTATION in ("named_400", "ctx_400", "fieldlist_400") and isinstance(req.get("tool_choice"), dict):
+            msg = {
+                "named_400": "tool_choice of type function is not supported",
+                "ctx_400": "context_length_exceeded",
+                "fieldlist_400": "request missing model (fields: messages, tools, tool_choice) - unsupported request",
+            }[MUTATION]
             out = json.dumps({"error": {"code": 400, "message": msg}}).encode()
             self.send_response(400)
             self.send_header("Content-Length", str(len(out)))
@@ -120,6 +145,9 @@ class H(BaseHTTPRequestHandler):
         if MUTATION == "no_id":
             for c in tool_calls:
                 del c["id"]
+        if MUTATION == "marker_id":
+            for c in tool_calls:
+                c["id"] = c["id"] + "<|im_end|>"
         if MUTATION == "escaped_leak" and req.get("tool_choice") == "required":
             # A marker hidden behind JSON escapes, in a call that otherwise passes its grader.
             tool_calls[0]["function"]["arguments"] = '{"city": "Stockholm \\u003ctool_call\\u003e"}'
@@ -132,17 +160,28 @@ class H(BaseHTTPRequestHandler):
             chunks = [{"choices": [{"index": 0, "delta": {"role": "assistant"}}]}]
             if MUTATION == "stream_error":
                 chunks.append({"error": {"message": "backend failure"}})
+            if MUTATION == "sparse_index":
+                for c in tool_calls:
+                    c["_index"] = 5
             for i, c in enumerate(tool_calls):
                 args = c["function"]["arguments"]
                 half = len(args) // 2
-                chunks.append({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": i, "id": c.get("id"), "type": "function", "function": {"name": c["function"]["name"], "arguments": args[:half]}}]}}]})
-                chunks.append({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": i, "function": {"arguments": args[half:]}}]}}]})
+                idx = c.get("_index", i)
+                chunks.append({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": idx, "id": c.get("id"), "type": "function", "function": {"name": c["function"]["name"], "arguments": args[:half]}}]}}]})
+                chunks.append({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": idx, "function": {"arguments": args[half:]}}]}}]})
             if content:
                 chunks.append({"choices": [{"delta": {"content": content}}]})
+            if MUTATION == "after_finish" and len(chunks) > 2:
+                # Move the terminal finish before the call deltas.
+                chunks.insert(1, {"choices": [{"delta": {}, "finish_reason": finish}]})
+            elif MUTATION != "stream_eof":
+                chunks.append({"choices": [{"delta": {}, "finish_reason": finish}]})
             if MUTATION != "stream_eof":
-                chunks.append({"choices": [{"delta": {}, "finish_reason": finish}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+                chunks.append({"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
             for ch in chunks:
                 ch["model"] = model
+                if MUTATION == "event_error" and "usage" in ch:
+                    self.wfile.write(b'event: error\ndata: {"message": "backend failed"}\n\n')
                 self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode())
             if MUTATION != "stream_eof":
                 self.wfile.write(b"data: [DONE]\n\n")
@@ -152,7 +191,12 @@ class H(BaseHTTPRequestHandler):
             msg["tool_calls"] = tool_calls
         if MUTATION == "legacy_fc" and req.get("tool_choice") == "none":
             msg["function_call"] = {"name": "get_weather", "arguments": '{"city": "Rome"}'}
-        out = json.dumps({"model": model, "choices": [{"message": msg, "finish_reason": finish}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}).encode()
+        choice = {"message": msg, "finish_reason": finish}
+        if MUTATION == "choice1":
+            choice["index"] = 1
+        out = json.dumps({"model": model, "choices": [choice], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}).encode()
+        if MUTATION == "nan_usage":
+            out = out.replace(b'"prompt_tokens": 1', b'"prompt_tokens": NaN')
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(out)))

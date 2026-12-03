@@ -87,6 +87,27 @@ non-zero on empty input.
 The gate does not change routing. A lane's ledger entry and the portal change only through the
 normal release and routing-table paths, with the JSONL and the summary as evidence.
 
+## Threat model
+
+The endpoint and the model are untrusted: every byte of a response is validated, nothing is
+repaired, model-written code is never executed, and parse depth is bounded. A protocol violation
+(error objects or `event: error`, more than one choice or a choice other than index 0, deltas
+after the terminal `finish_reason`, non-contiguous tool-call indices, invalid UTF-8, `NaN` or
+`Infinity`, mistyped usage or model fields) makes the run `INCOMPLETE`. A call id is scanned for
+markers like every other field. The simulated workspace also fails a task when a file the task is
+not about (such as `test_calc.py`) changes, and parses the bytes a Python loader would read, so an
+encoding declaration applies.
+
+The API key is checked before any request (printable ASCII, no whitespace), because Python's HTTP
+client would otherwise put the whole header value into an exception message. Error text is also
+redacted before it is written or printed.
+
+The evidence file is operator-held data. `summarize` checks that it is internally consistent: the
+expected measurements are rebuilt from the gate's own definitions and the recorded settings, each
+row's `passed` flag must agree with its components, and the verdict is recomputed. That catches
+interrupted, reordered, merged or hand-edited files. It is not tamper-proofing against someone who
+rewrites the whole file consistently.
+
 ## Running it
 
 The gate is plain Python 3 (standard library only) and talks to any OpenAI-compatible
