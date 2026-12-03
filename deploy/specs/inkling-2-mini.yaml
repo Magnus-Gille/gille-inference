@@ -19,6 +19,12 @@
 #   is text-only: image captions need separate image evidence.
 # Serving: 64K context, one slot, Q8 KV, Flash Attention, no draft model (the separate DSpark draft
 #   GGUF is not qualified). Reasoning depth is per request via `reasoning_effort`.
+# Speculation (INFER-535, checked 2026-12-03): this pin cannot run any drafter for Inkling. Its
+#   inkling2/inkling2_loop graphs never publish layer inputs (t_layer_inp), which DSpark/DFlash
+#   drafters read, so loading one aborts. Upstream added Inkling DSpark in llama.cpp #32218 (33aeb17)
+#   and DFlash2 in #33073 (55d4828); a drafter needs a runtime at or after those commits and must be
+#   in the merged mainline format (e.g. unsloth Mainline_Support/dspark-Inkling-2-Mini-Q8_0), not
+#   Unsloth's root-format drafter.
 # Measured at promotion (2026-11-21): ~25 GiB GTT while loaded (peak host use 32.9 GiB), cold load
 #   ~14 s with weights partly in page cache, decode ~22 tok/s on short prompts. One simple tool call
 #   and one small image test passed; complex tool cases remain unqualified until the gate passes, and vision until image evidence exists.
