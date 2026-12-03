@@ -61,13 +61,14 @@ one call in total, because an extra call is an action a client would execute.
 - `NOT_QUALIFIED`: a complete run that misses any of these. The summary row lists the reasons.
 - `INCOMPLETE`: any transport or protocol error (HTTP error or redirect, short read, an error
   object or error event, a malformed envelope, a stream with conflicting choices or unindexed
-  deltas, a stream without `finish_reason` and `[DONE]`), a missing, duplicate or unexpected
+  deltas, a stream without `finish_reason` and a blank-line-terminated `[DONE]`, a stream not served as
+  `text/event-stream`), a missing, duplicate or unexpected
   measurement, a response reporting a model id other than `--model` or a `--model-alias`, or a
   partial run (`--only`, `--skip-agentic`). It is never read as qualified. An informational case
   that the endpoint rejects as unsupported is recorded as a failed capability measurement instead,
   so an older pin without named `tool_choice` can still be measured. That needs HTTP 400, 422 or
-  501 and an error body naming the feature; a context, token, auth, rate or quota rejection stays
-  `INCOMPLETE`.
+  501 and a complete error body naming the feature; a truncated body, or a context, token, auth,
+  rate or quota rejection anywhere in the error's values, stays `INCOMPLETE`.
 
 Redirects are never followed, because urllib would replay the POST and its `Authorization` header
 to the new origin.
@@ -101,17 +102,19 @@ markers like every other field. The simulated workspace also fails a task when a
 not about (such as `test_calc.py`) changes, and parses the bytes a Python loader would read, so an
 encoding declaration applies.
 
-The API key is checked before any request (printable ASCII, no whitespace), because Python's HTTP
+The API key is checked before any request (printable ASCII, no whitespace, at least 8 characters,
+so that redacting it cannot corrupt ordinary text), because Python's HTTP
 client would otherwise put the whole header value into an exception message. Error text is also
 redacted from every string in every record (including model output that echoes it) before it is
-written or printed.
+written or printed. The gate's own record member names are never rewritten.
 
 The evidence file is operator-held data. `summarize` checks that it is internally consistent: the
 expected measurements are rebuilt from the gate's own definitions and the recorded settings, each
 row's `passed` flag must agree with its components (finish reason, test runs, reported model),
 every row must name the same gate version, model and endpoint as its start record, the summary's
 settings must equal the start's, and the verdict and aggregate rates are recomputed. That catches
-interrupted, reordered, merged or hand-edited files. It is not tamper-proofing against someone who
+interrupted, merged or hand-edited files, and a reordering that moves a row across its start or
+summary; a reordering of measurements within a run is not detected. It is not tamper-proofing against someone who
 rewrites the whole file consistently.
 
 ## Running it

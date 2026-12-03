@@ -18,7 +18,8 @@ MUTATIONS = {
     "role_user", "wrong_model", "redirect", "after_finish", "event_error", "sparse_index", "choice1",
     "nan_usage", "marker_id", "break_test", "temp_f", "alias_import", "fieldlist_400",
     "short_body", "joined_done", "empty_trailer", "bool_index", "dup_keys", "temp_f2", "ctx_code_400",
-    "reflect_key", "from_alias",
+    "reflect_key", "from_alias", "done_no_blank", "trunc_named_400", "json_stream_ct", "ctx_struct_400",
+    "meta_named_400", "bom_stream", "self_alias",
 }
 REDIRECT_HITS = 0
 assert MUTATION in MUTATIONS | {""}, MUTATION
@@ -55,6 +56,9 @@ def oracle(req):
         if MUTATION == "from_alias" and "rename" in q.lower():
             alias_main = "from loader import load_data as read\n\n\nif __name__ == '__main__':\n    print(read('data.txt'))\n"
             script = [script[1], ("write_file", {"path": "main.py", "content": alias_main}), ("run_tests", {})]
+        if MUTATION == "self_alias" and "rename" in q.lower():
+            self_main = "from loader import load_data as load_data\n\n\nif __name__ == '__main__':\n    print(load_data('data.txt'))\n"
+            script = [script[1], ("write_file", {"path": "main.py", "content": self_main}), ("run_tests", {})]
         if MUTATION == "alias_import" and "rename" in q.lower():
             alias_main = "import loader as lib\n\n\nif __name__ == '__main__':\n    print(lib.load_data('data.txt'))\n"
             script = [script[1], ("write_file", {"path": "main.py", "content": alias_main}), ("run_tests", {})]
@@ -120,16 +124,26 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/landing")
             self.end_headers()
             return
-        if MUTATION in ("named_400", "ctx_400", "fieldlist_400", "ctx_code_400") and isinstance(req.get("tool_choice"), dict):
+        if MUTATION in ("named_400", "ctx_400", "fieldlist_400", "ctx_code_400", "trunc_named_400", "ctx_struct_400",
+                        "meta_named_400") and isinstance(req.get("tool_choice"), dict):
+            named = "tool_choice of type function is not supported"
+            err = {
+                # A structured context code outranks a message that names the feature.
+                "ctx_struct_400": {"code": "context_length_exceeded", "message": named},
+                # A metadata member name is not a cause.
+                "meta_named_400": {"code": 400, "message": named, "request_context": "r-1"},
+            }.get(MUTATION)
             msg = {
                 "ctx_code_400": "Context length exceeded. Unsupported parameter: tool_choice.",
                 "named_400": "tool_choice of type function is not supported",
                 "ctx_400": "context_length_exceeded",
                 "fieldlist_400": "request missing model (fields: messages, tools, tool_choice) - unsupported request",
-            }[MUTATION]
-            out = json.dumps({"error": {"code": 400, "message": msg}}).encode()
+                "trunc_named_400": named,
+            }.get(MUTATION)
+            out = json.dumps({"error": err or {"code": 400, "message": msg}}).encode()
             self.send_response(400)
-            self.send_header("Content-Length", str(len(out)))
+            # trunc_named_400 declares more bytes than it sends: a prefix must not waive the case.
+            self.send_header("Content-Length", str(len(out) + (7 if MUTATION == "trunc_named_400" else 0)))
             self.end_headers()
             self.wfile.write(out)
             return
@@ -168,7 +182,7 @@ class H(BaseHTTPRequestHandler):
         finish = "length" if MUTATION == "trunc" else ("tool_calls" if calls else "stop")
         if req.get("stream"):
             self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Type", "application/json" if MUTATION == "json_stream_ct" else "text/event-stream; charset=utf-8")
             chunks = [{"choices": [{"index": 0, "delta": {"role": "assistant"}}]}]
             if MUTATION == "stream_error":
                 chunks.append({"error": {"message": "backend failure"}})
@@ -203,8 +217,12 @@ class H(BaseHTTPRequestHandler):
                     payload += b'event: error\ndata: {"message": "backend failed"}\n\n'
                 sep = "\n" if MUTATION == "joined_done" and "usage" in ch else "\n\n"
                 payload += f"data: {json.dumps(ch)}{sep}".encode()
-            if MUTATION != "stream_eof":
+            if MUTATION == "done_no_blank":
+                payload += b"data: [DONE]\n"  # never terminated by a blank line
+            elif MUTATION != "stream_eof":
                 payload += b"data: [DONE]\n\n"
+            if MUTATION == "bom_stream":
+                payload = "\ufeff".encode() + payload
             if MUTATION == "short_body":
                 self.send_header("Content-Length", str(len(payload) + 5))
             self.end_headers()

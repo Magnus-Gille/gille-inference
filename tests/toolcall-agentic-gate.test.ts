@@ -161,6 +161,18 @@ describe("parse_calls: fail-closed call hygiene", () => {
   });
 });
 
+describe("parse_sse", () => {
+  const sse = (text: string) => py("g.parse_sse(x.encode())", text) as [unknown[], boolean];
+  it.each([["LF", "\n"], ["CR", "\r"], ["CRLF", "\r\n"]])("dispatches [DONE] only at a blank line (%s)", (_n, nl) => {
+    expect(sse(`data: {"a": 1}${nl}${nl}data: [DONE]${nl}${nl}`)).toEqual([[{ a: 1 }], true]);
+    expect(sse(`data: {"a": 1}${nl}${nl}data: [DONE]${nl}`)).toEqual([[{ a: 1 }], false]);
+    expect(sse(`data: {"a": 1}${nl}${nl}data: [DONE]`)).toEqual([[{ a: 1 }], false]);
+  });
+  it("skips one leading BOM", () => {
+    expect(sse("\ufeffdata: [DONE]\n\n")).toEqual([[], true]);
+  });
+});
+
 describe("reassemble_stream", () => {
   it("concatenates split tool_call deltas by index", () => {
     const body = py("g.reassemble_stream(x)", [
@@ -236,6 +248,9 @@ describe("graders and simulated tests", () => {
     expect(grade("g_followup", P([], "It is 117°C."))).toBe(false);
     expect(grade("g_followup", P([], "It is -17°C."))).toBe(false);
     expect(grade("g_followup", P([], "It is 17.5°C."))).toBe(false);
+    expect(grade("g_followup", P([], "It is \u221217°C."))).toBe(false);
+    expect(grade("g_followup", P([], "It is 17°C (17\u2109)."))).toBe(false);
+    expect(grade("g_followup", P([], "It is 17\u2103 (62.6\u2109)."))).toBe(true);
     expect(grade("g_no_call", P([], "Paris."))).toBe(true);
     expect(grade("g_no_call", P([], "Lyon, not Paris."))).toBe(false);
     expect(grade("g_no_call", P([], "P a r i s"))).toBe(false);
@@ -412,6 +427,10 @@ describe("end to end against a scripted stub", () => {
     ["oracle:empty_trailer", "INCOMPLETE"],
     ["oracle:bool_index", "INCOMPLETE"],
     ["oracle:ctx_code_400", "INCOMPLETE"],
+    ["oracle:done_no_blank", "INCOMPLETE"],
+    ["oracle:trunc_named_400", "INCOMPLETE"],
+    ["oracle:json_stream_ct", "INCOMPLETE"],
+    ["oracle:ctx_struct_400", "INCOMPLETE"],
   ])("one defect on an otherwise correct lane: %s -> %s", async (mode, want) => {
     const { status, summary, rows, port } = await runGate(mode);
     expect(summary.verdict).toBe(want);
@@ -496,7 +515,7 @@ describe("end to end against a scripted stub", () => {
     expect(r.status).toBe(2);
   }, 30_000);
 
-  it.each(["oracle:alias_import", "oracle:from_alias"])("accepts an aliased import as a correct rename: %s", async (mode) => {
+  it.each(["oracle:alias_import", "oracle:from_alias", "oracle:self_alias", "oracle:bom_stream", "oracle:meta_named_400"])("accepts a correct lane variant: %s", async (mode) => {
     const { summary, status } = await runGate(mode);
     expect(summary.verdict).toBe("QUALIFIED");
     expect(status).toBe(0);
@@ -513,6 +532,17 @@ describe("end to end against a scripted stub", () => {
     expect(readFileSync(out, "utf8")).not.toContain("SENTINEL-PRINTABLE-KEY-42");
     expect(r.stdout + r.stderr).not.toContain("SENTINEL-PRINTABLE-KEY-42");
     expect(readFileSync(out, "utf8")).toContain("[REDACTED]");
+  }, 30_000);
+
+  it("redaction leaves the record schema intact, so summarize accepts the run", async () => {
+    const port = await startStub("oracle");
+    const out = join(tempDir(), "r.jsonl");
+    const r = spawnSync("python3", [GATE, "run", "--base-url", `http://127.0.0.1:${port}/v1`, "--model", "m", "--label", "k", "--out", out, "--trials", "1"], {
+      encoding: "utf8",
+      env: { ...process.env, M5_GATE_API_KEY: "testRuns" },
+    });
+    expect(r.status).toBe(0);
+    expect(spawnSync("python3", [GATE, "summarize", out], { encoding: "utf8" }).status).toBe(0);
   }, 30_000);
 
   it("an informational feature the endpoint rejects with HTTP 400 is a capability miss, not INCOMPLETE", async () => {
@@ -541,6 +571,17 @@ describe("CLI boundaries", () => {
     expect(existsSync(out)).toBe(false);
   });
 
+  it.each(["Z9!", "test"])("refuses a key too short to redact safely: %s", (key) => {
+    const out = join(tempDir(), "r.jsonl");
+    const r = spawnSync("python3", [GATE, "run", "--base-url", "http://127.0.0.1:9/v1", "--model", "m", "--label", "x", "--out", out], {
+      encoding: "utf8",
+      env: { ...process.env, M5_GATE_API_KEY: key },
+    });
+    expect(r.status).not.toBe(0);
+    expect(r.stdout + r.stderr).not.toContain("Traceback");
+    expect(existsSync(out)).toBe(false);
+  });
+
   it("classifies an unsupported feature only from a message that says so", () => {
     const u = (id: string, msg: string) => py(`g.unsupported_feature(${JSON.stringify(id)}, 400, x)`, JSON.stringify({ error: { message: msg } }));
     expect(u("tool_choice_named", "tool_choice of type function is not supported")).toBe(true);
@@ -551,7 +592,7 @@ describe("CLI boundaries", () => {
     expect(u("tool_choice_named", "Context length exceeded. Unsupported parameter: tool_choice.")).toBe(false);
   });
 
-  it.each([["--agentic-threshold", "nan"], ["--agentic-threshold", "1.5"], ["--trials", "0"], ["--max-steps", "-1"], ["--timeout", "0"]])(
+  it.each([["--agentic-threshold", "nan"], ["--agentic-threshold", "1.5"], ["--trials", "0"], ["--trials", "1001"], ["--max-steps", "-1"], ["--timeout", "0"]])(
     "rejects %s %s before any request",
     (flag, value) => {
       const out = join(tempDir(), "r.jsonl");

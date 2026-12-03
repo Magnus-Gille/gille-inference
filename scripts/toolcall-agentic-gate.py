@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import functools
 import http.client
 import json
 import math
@@ -538,7 +539,11 @@ def parse_sse(body: bytes) -> tuple[list[Any], bool]:
     event = None
     data: list[str] = []
     text = body.decode("utf-8")  # strict: UnicodeDecodeError -> INCOMPLETE
-    for line in re.split(r"\r\n|\r|\n", text):
+    if text.startswith("\ufeff"):
+        text = text[1:]  # the event-stream format allows one leading BOM
+    # The element after the last line terminator is not a line: empty when the body ends with a
+    # terminator, an unterminated line otherwise. Neither may dispatch an event.
+    for line in re.split(r"\r\n|\r|\n", text)[:-1]:
         if not line:
             if data:
                 if done:
@@ -690,7 +695,8 @@ def mentions_17c(text: str) -> bool:
     """The answer reports 17 °C (bare or Celsius), and every other temperature it states with a unit
     is a correct conversion of 17 °C (62.6 °F, 290.15 K)."""
     has = False
-    for m in _MEASURE.finditer(text.lower()):
+    norm = text.replace("\u2212", "-").replace("\u2109", "°f").replace("\u2103", "°c").replace("\u212a", "k")
+    for m in _MEASURE.finditer(norm.lower()):
         val, unit = float(m.group(1)), (m.group(2) or "")[:1]
         if unit in ("", "c") and val == 17:
             has = True
@@ -824,12 +830,16 @@ def _unalias_loader(tree: ast.Module) -> tuple[ast.Module | None, str]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
-                if a.name == "loader" and a.asname:
+                if a.name == "loader" and a.asname == "loader":
+                    a.asname = None  # `import loader as loader` is the plain import
+                elif a.name == "loader" and a.asname:
                     renames[a.asname] = "loader"
                     a.asname = None
         elif isinstance(node, ast.ImportFrom) and node.module == "loader":
             for a in node.names:
-                if a.name == "load_data" and a.asname:
+                if a.name == "load_data" and a.asname == "load_data":
+                    a.asname = None
+                elif a.name == "load_data" and a.asname:
                     renames[a.asname] = "load_data"
                     a.asname = None
     if not renames:
@@ -987,9 +997,10 @@ def build_agent_tasks() -> list[dict]:
 
 
 class HttpRejected(Exception):
-    """The endpoint answered with an HTTP error or redirect status (redirects are never followed)."""
+    """The endpoint answered with an HTTP error or redirect status (redirects are never followed).
+    `body` is None when the error body was not received completely, so it cannot waive a case."""
 
-    def __init__(self, status: int, body: str = ""):
+    def __init__(self, status: int, body: str | None = None):
         super().__init__(f"HTTP {status}")
         self.status = status
         self.body = body
@@ -1004,6 +1015,31 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 _OPENER = urllib.request.build_opener(_NoRedirect)
+MAX_ERROR_BODY = 65536
+
+
+def _read_error_body(e: urllib.error.HTTPError) -> str | None:
+    """The whole error body, or None when it is missing, oversized or verifiably short: a prefix of
+    a message must not be read as a complete "not supported" answer. A cut chunked body raises
+    IncompleteRead; a Content-Length body is checked against its declared length."""
+    if not e.fp:
+        return None
+    raw = b""
+    try:
+        while True:
+            part = e.read(MAX_ERROR_BODY)
+            if not part:
+                break
+            raw += part
+            if len(raw) > MAX_ERROR_BODY:
+                return None
+    except Exception:  # noqa: BLE001 - the status alone is still recorded
+        return None
+    declared = e.headers.get("Content-Length") if e.headers else None
+    if declared is not None and (not declared.strip().isdigit() or int(declared) != len(raw)):
+        return None
+    return raw.decode("utf-8", "replace")
+
 
 
 class Client:
@@ -1040,13 +1076,11 @@ class Client:
         try:
             resp_cm = _OPENER.open(req, timeout=self.timeout)
         except urllib.error.HTTPError as e:
-            try:
-                err_body = e.read(4096).decode("utf-8", "replace") if e.fp else ""
-            except Exception:  # noqa: BLE001 - the status alone is still recorded
-                err_body = ""
-            raise HttpRejected(e.code, err_body) from None
+            raise HttpRejected(e.code, _read_error_body(e)) from None
         with resp_cm as resp:
             if stream:
+                if resp.headers.get_content_type() != "text/event-stream":
+                    raise ValueError(f"stream Content-Type {resp.headers.get_content_type()!r}, not text/event-stream")
                 # read() raises IncompleteRead when the body is shorter than Content-Length or a
                 # chunked body is cut, so HTTP completion is verified as well as SSE completion.
                 chunks, done = parse_sse(resp.read())
@@ -1088,6 +1122,7 @@ TRANSPORT_ERRORS = (
 )
 
 _KEY_RE = re.compile(r"^[\x21-\x7e]+$")
+MIN_KEY_LEN = 8
 
 
 def check_api_key(key: str) -> None:
@@ -1095,10 +1130,32 @@ def check_api_key(key: str) -> None:
     whole header value, key included, into its exception text."""
     if key and not _KEY_RE.fullmatch(key):
         raise SystemExit("API key from the environment contains whitespace or non-printable characters; refusing to send it")
+    if key and len(key) < MIN_KEY_LEN:
+        # A key this short could not be redacted from records without corrupting ordinary text.
+        raise SystemExit(f"API key from the environment is shorter than {MIN_KEY_LEN} characters; refusing to use it")
+
+
+_RECORD_KEYS = frozenset("""
+agenticSuccessRate agenticThreshold agenticTrials allowedModels args badFinish baseUrl blocking
+blockingCasePassRate calls case completionTokens contentHead error finishReason gate gradeOk
+informationalCasePassRate kind label leaks longContextTokens malformed manifest maxSteps maxTokens
+medianAgentSteps model only passed perCase promptTokens reasoningEffort reasons reportedModel
+reportedModels runId schemaErrors seed settings skipAgentic solved startedAt startedAtEpoch steps
+temperature testRuns testedAfterLastChange timeout toolCalls trial trials unknownTools unsupported
+verdict wallMs why finished transportErrors
+""".split())
+
+
+@functools.lru_cache(maxsize=1)
+def _schema_keys() -> frozenset:
+    """Member names the gate itself writes; summarize reads them, so redaction must not touch them."""
+    ids = [c["id"] for c in build_cases(1)] + [t["id"] for t in build_agent_tasks()]
+    return _RECORD_KEYS | frozenset(ids)
 
 
 def redact_obj(value: Any, secret: str) -> Any:
-    """Redact the key from every string in a record (keys and values), after grading."""
+    """Redact the key from every string value in a record, after grading. Object keys are redacted
+    too, except the gate's own record schema keys, which must survive for summarize."""
     if not secret:
         return value
     if isinstance(value, str):
@@ -1106,14 +1163,15 @@ def redact_obj(value: Any, secret: str) -> Any:
     if isinstance(value, list):
         return [redact_obj(v, secret) for v in value]
     if isinstance(value, dict):
-        return {redact(k, secret) if isinstance(k, str) else k: redact_obj(v, secret) for k, v in value.items()}
+        return {redact(k, secret) if isinstance(k, str) and k not in _schema_keys() else k: redact_obj(v, secret)
+                for k, v in value.items()}
     return value
 
 
 def redact(text: str, secret: str) -> str:
     """Defence in depth; check_api_key already refuses keys that could end up in an exception."""
-    for v in {secret, secret.strip(), repr(secret)[1:-1]}:
-        if len(v) >= 4:
+    for v in sorted({secret, repr(secret)[1:-1]}, key=len, reverse=True):
+        if v:
             text = text.replace(v, "[REDACTED]")
     return text
 
@@ -1130,20 +1188,35 @@ _AMBIGUOUS = re.compile(
 _QUALIFIER = r"(?:\s+(?:of\s+type\s+\w+|type\s+\w+|value\s+\S+|parameter|field|option|mode|=\s*\S+|\"[^\"]*\"|'[^']*'|`[^`]*`))*"
 
 
-def unsupported_feature(case_id: str, status: int, body: str) -> bool:
+def _string_values(v: Any) -> list[str]:
+    if isinstance(v, str):
+        return [v]
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return [str(v)]
+    if isinstance(v, list):
+        return [s for x in v for s in _string_values(x)]
+    if isinstance(v, dict):
+        return [s for x in v.values() for s in _string_values(x)]
+    return []
+
+
+def unsupported_feature(case_id: str, status: int, body: str | None) -> bool:
     """True only for an error message that says the feature itself is unsupported, e.g.
     "tool_choice of type function is not supported" or "unsupported parameter: tool_choice".
     A message that merely lists the feature among other fields does not count."""
     feat = _FEATURE.get(case_id)
-    if feat is None or status not in UNSUPPORTED_STATUSES:
+    if feat is None or body is None or status not in UNSUPPORTED_STATUSES:
         return False
-    if _AMBIGUOUS.search(body.lower()):
-        return False  # a context, auth, rate or quota error anywhere in the body takes precedence
     try:
         err = strict_json(body).get("error")
         msg = err.get("message") if isinstance(err, dict) else err
+        # Cause text is every string value of the error object, not its member names, so a
+        # metadata key such as "request_context" does not count as a context error.
+        cause = " ".join(_string_values(err))
     except (json.JSONDecodeError, ValueError, AttributeError, RecursionError):
-        msg = body
+        msg = cause = body
+    if _AMBIGUOUS.search(cause.lower()):
+        return False  # a context, auth, rate or quota error anywhere in the error takes precedence
     if not isinstance(msg, str):
         return False
     m = msg.strip().lower()
@@ -1550,6 +1623,13 @@ def latest_runs(lines: list[str]) -> tuple[dict[str, dict], list[str]]:
 # --------------------------------------------------------------------------------------------
 
 
+def _trials(s: str) -> int:
+    v = _positive_int(s)
+    if v > MAX_TRIALS:
+        raise argparse.ArgumentTypeError(f"must be at most {MAX_TRIALS}")
+    return v
+
+
 def _positive_int(s: str) -> int:
     v = int(s)
     if v < 1:
@@ -1657,7 +1737,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--model", required=True)
     r.add_argument("--label", required=True, help="arm label recorded on every row, e.g. inkling-pin-29b52d39")
     r.add_argument("--out", required=True)
-    r.add_argument("--trials", type=_positive_int, default=3)
+    r.add_argument("--trials", type=_trials, default=3)
     r.add_argument("--temperature", type=_temperature, default=0.0)
     r.add_argument("--seed", type=int, default=20261203)
     r.add_argument("--max-tokens", type=_positive_int, default=4096)
