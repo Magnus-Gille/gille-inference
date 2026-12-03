@@ -32,26 +32,43 @@ The gate is lane-agnostic. Inkling 2 Mini motivated it, and the same command wit
 **Agentic tasks**: three multi-step tasks against a simulated workspace (`list_files`,
 `read_file`, `write_file`, `run_tests`): fix a bug, edit a JSON config without dropping keys, and
 rename a function across two files. Nothing the model writes is executed. The simulated
-`run_tests` checks file text deterministically. A task passes only if the final state is correct,
-the model ended with a non-call answer within `--max-steps` (12), and every call was well-formed.
+`run_tests` parses Python with `ast` (and JSON with `json`) and checks definitions, bodies, imports
+and call sites, so commented-out or syntactically broken code fails. Paths must be flat file names.
+A task passes only if the final state is correct, `run_tests` passed after the last write, the
+model ended with a non-blank answer and no call within `--max-steps` (12), and every response was
+clean. The loop echoes the model's own call ids and argument strings back; nothing is synthesized.
 
-**Hygiene on every response**: arguments must parse to a JSON object and validate against the
-declared schema (type, enum, required, pattern, minimum, nested properties,
-`additionalProperties: false`). Calls to undeclared tools and leaked markers (`<|...|>`,
-`<tool_call>`, `[TOOL_CALLS]`) in content, names or arguments fail the response even when the
-case grade passed.
+**Hygiene on every response, on the wire form, with nothing repaired**: each call has
+`type: "function"`, a nonempty id unique within the turn, and `arguments` as a nonblank JSON
+string that decodes to an object and validates against the declared schema (type, enum, required,
+pattern, minimum, nested properties, `additionalProperties: false`). Calls to undeclared tools
+fail. Template markers (`<|...|>` in any case, `<tool_call>`, `<function_call>`, `[TOOL_CALLS]`)
+fail wherever they appear: content, names, raw argument text, and decoded argument strings (a
+JSON escape such as `\u003c` does not hide one). `finish_reason` must be `stop` or `tool_calls`:
+truncation, filtering or a missing reason fails the response. Single-call cases require exactly
+one call in total, because an extra call is an action a client would execute.
 
 ## Verdict
 
-- `QUALIFIED`: every blocking case passes in every trial, no leaks, no malformed, unknown or
-  schema-invalid calls anywhere, and agentic success is at least `--agentic-threshold` (0.8).
+- `QUALIFIED`: every expected (case, trial) pair was measured, every blocking case passes in every
+  trial, no response anywhere fails hygiene, and agentic success is at least
+  `--agentic-threshold` (0.8, inclusive).
 - `NOT_QUALIFIED`: a complete run that misses any of these. The summary row lists the reasons.
-- `INCOMPLETE`: any transport error, or a partial run (`--only`, `--skip-agentic`). It is never
-  read as qualified.
+- `INCOMPLETE`: any transport or protocol error (HTTP error, short read, a stream without
+  `finish_reason` and `[DONE]`), a missing measurement, or a partial run (`--only`,
+  `--skip-agentic`). It is never read as qualified. An informational case that the endpoint
+  rejects as unsupported (HTTP 400, 422 or 501) is recorded as a failed capability measurement
+  instead, so an older pin without named `tool_choice` can still be measured.
 
-The exit code is 0 only for `QUALIFIED`. The gate does not change routing. A lane's ledger entry
-and the portal change only through the normal release and routing-table paths, with the JSONL
-and the summary as evidence.
+`run` exits 0 only for `QUALIFIED`. Threshold, counts and timeouts are validated before any request
+(the threshold must be a finite number in [0, 1]). Every row carries a `runId`; the first row of a
+run records the effective settings, and the summary repeats them. `summarize` reports the latest
+run per label: a run with rows but no summary (interrupted) shows as `INCOMPLETE` even if an
+older run of that label qualified. It exits 0 only when every label's latest run is `QUALIFIED`
+and no line is corrupt, and non-zero on empty input.
+
+The gate does not change routing. A lane's ledger entry and the portal change only through the
+normal release and routing-table paths, with the JSONL and the summary as evidence.
 
 ## Running it
 
@@ -74,8 +91,9 @@ same candidate runtime. Results are local data under `data/` and are not committ
 
 ## Interpreting results
 
-- Compare arms with identical flags. A difference between two runtimes on the same GGUF and
-  template is attributable to the runtime's parser or grammar.
+- Compare arms with identical settings (check the `settings` in each summary). A difference
+  between two runtimes on the same GGUF and template is attributable to the runtime as a whole;
+  it points at the parser or grammar only if that change was isolated.
 - An informational failure (`tool_choice_named`, `parallel_calls`) is a documented capability
   limit, not a rejection.
 - Synthetic tasks show call fidelity and short-horizon agent behavior. They are not a substitute

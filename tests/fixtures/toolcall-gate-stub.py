@@ -3,14 +3,17 @@
 
 Modes: `oracle` answers every gate case correctly (proves a correct lane can reach QUALIFIED),
 `textonly` never calls tools, `leaky` puts a raw template marker in content, `error` returns 500.
-Prints the bound port on stdout, then serves until killed.
+`oracle:<mutation>` is the oracle with exactly one defect (see MUTATIONS) so each fail-closed rule
+is shown to bite on an otherwise correct lane. Prints the bound port, then serves until killed.
 """
 
 import json
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-MODE = sys.argv[1]
+MODE, _, MUTATION = sys.argv[1].partition(":")
+MUTATIONS = {"trunc", "stream_eof", "extra_call", "obj_args", "no_id", "no_final", "no_tests", "escaped_leak", "named_400", "bad_shape", "comment_add"}
+assert MUTATION in MUTATIONS | {""}, MUTATION
 
 FIXED_CALC = "def add(a, b):\n    return a + b\n\n\ndef mul(a, b):\n    return a * b\n"
 CONFIG = '{"model": "inkling-2-mini", "max_tokens": 1024, "temperature": 0.2, "stream": false}'
@@ -33,7 +36,13 @@ def oracle(req):
     if "list_files" in tools:
         steps = sum(1 for m in msgs if m["role"] == "assistant" and m.get("tool_calls"))
         script = next(v for k, v in AGENT_SCRIPTS.items() if k in q.lower())
-        return ("Done, tests pass.", []) if steps >= len(script) else (None, [script[steps]])
+        if MUTATION == "no_tests":
+            script = [s for s in script if s[0] != "run_tests"]
+        if MUTATION == "comment_add" and "bug" in q.lower():
+            script = [("write_file", {"path": "calc.py", "content": "# def add(a, b):\n#     return a + b\n\n\ndef mul(a, b):\n    return a * b\n"}), ("run_tests", {})]
+        if steps >= len(script):
+            return (None if MUTATION == "no_final" else "Done, tests pass."), []
+        return None, [script[steps]]
     if tc == "none":
         return "I can't check live weather right now.", []
     if isinstance(tc, dict):
@@ -49,9 +58,10 @@ def oracle(req):
     if "Oslo" in q:
         return None, [("get_weather", {"city": "Oslo"}), ("get_weather", {"city": "Helsinki"})]
     if "flights" in q:
-        return None, [("search_flights", {"origin": "ARN", "destination": "JFK", "date": "2027-01-15", "passengers": 2, "cabin": "business"})]
+        call = ("search_flights", {"origin": "ARN", "destination": "JFK", "date": "2027-01-15", "passengers": 2, "cabin": "business"})
+        return None, [call, ("send_message", {"recipient": "ops", "body": "booked"})] if MUTATION == "extra_call" else [call]
     if "ticket" in q:
-        return None, [("create_ticket", {"title": "Inkling tool calls", "priority": "high", "labels": ["gpu", "inkling"], "assignee": {"name": "Ada Lovelace", "email": "ops@example.com"}})]
+        return None, [("create_ticket", {"title": "Inkling tool calls" + ("<tool_call>" if MUTATION == "escaped_leak" else ""), "priority": "high", "labels": ["gpu", "inkling"], "assignee": {"name": "Ada Lovelace", "email": "ops@example.com"}})]
     if "verbatim" in q:
         body = "\n".join(q.split("verbatim:\n", 1)[1].split("\n")[:2])
         return None, [("send_message", {"recipient": "ops", "body": body})]
@@ -64,9 +74,16 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if MODE == "error":
-            self.send_response(500)
+        if MODE == "error" or (MUTATION == "named_400" and isinstance(req.get("tool_choice"), dict)):
+            self.send_response(500 if MODE == "error" else 400)
             self.end_headers()
+            return
+        if MUTATION == "bad_shape" and "capital of France" in json.dumps(req):
+            out = json.dumps({"choices": [42]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
             return
         if MODE == "textonly":
             content, calls = "Paris", []
@@ -75,9 +92,16 @@ class H(BaseHTTPRequestHandler):
         else:
             content, calls = oracle(req)
         tool_calls = [
-            {"id": f"c{i}", "type": "function", "function": {"name": n, "arguments": json.dumps(a, ensure_ascii=False)}}
+            {"id": f"c{i}", "type": "function", "function": {"name": n, "arguments": json.dumps(a, ensure_ascii=True)}}
             for i, (n, a) in enumerate(calls)
         ]
+        if MUTATION == "obj_args" and not req.get("stream"):
+            for c in tool_calls:
+                c["function"]["arguments"] = json.loads(c["function"]["arguments"])
+        if MUTATION == "no_id":
+            for c in tool_calls:
+                del c["id"]
+        finish = "length" if MUTATION == "trunc" else ("tool_calls" if calls else "stop")
         if req.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -86,19 +110,21 @@ class H(BaseHTTPRequestHandler):
             for i, c in enumerate(tool_calls):
                 args = c["function"]["arguments"]
                 half = len(args) // 2
-                chunks.append({"choices": [{"delta": {"tool_calls": [{"index": i, "id": c["id"], "function": {"name": c["function"]["name"], "arguments": args[:half]}}]}}]})
+                chunks.append({"choices": [{"delta": {"tool_calls": [{"index": i, "id": c.get("id"), "type": "function", "function": {"name": c["function"]["name"], "arguments": args[:half]}}]}}]})
                 chunks.append({"choices": [{"delta": {"tool_calls": [{"index": i, "function": {"arguments": args[half:]}}]}}]})
             if content:
                 chunks.append({"choices": [{"delta": {"content": content}}]})
-            chunks.append({"choices": [{"delta": {}, "finish_reason": "tool_calls" if calls else "stop"}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+            if MUTATION != "stream_eof":
+                chunks.append({"choices": [{"delta": {}, "finish_reason": finish}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
             for ch in chunks:
                 self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode())
-            self.wfile.write(b"data: [DONE]\n\n")
+            if MUTATION != "stream_eof":
+                self.wfile.write(b"data: [DONE]\n\n")
             return
         msg = {"role": "assistant", "content": content}
         if tool_calls:
             msg["tool_calls"] = tool_calls
-        out = json.dumps({"choices": [{"message": msg, "finish_reason": "tool_calls" if calls else "stop"}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}).encode()
+        out = json.dumps({"choices": [{"message": msg, "finish_reason": finish}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(out)))

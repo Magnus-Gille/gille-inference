@@ -21,17 +21,23 @@ WHAT IT MEASURES
 2. Agentic tasks: a multi-step loop against a SIMULATED workspace (list/read/write files, run
    tests). Nothing the model writes is executed; "tests" are deterministic checks on file text.
 
-Every response, in every case, is also checked for: arguments that parse as a JSON object and
-validate against the declared schema, calls to undeclared tools, and leaked template markers
-(`<|...|>` tokens, `<tool_call>` tags) in content or arguments.
+Every response, in every case, is checked on its WIRE form, with nothing repaired: each call has
+type "function", a nonempty id unique in the turn, and arguments as a nonblank JSON string that
+decodes to an object valid against the declared schema; no undeclared tools; no template markers
+(`<|...|>`, `<tool_call>`, `[TOOL_CALLS]` and similar) in content, names, raw arguments or decoded
+argument strings; finish_reason is stop/tool_calls (truncation and filtering fail). Single-call
+cases require exactly one call in total.
 
 VERDICT (per run)
 -----------------
-QUALIFIED only if all of: every blocking conformance case passes in every trial; zero marker leaks;
-zero malformed or schema-invalid calls anywhere; agentic success rate >= --agentic-threshold.
-Otherwise NOT_QUALIFIED with the failing reasons. Transport errors make the run INCOMPLETE, never
-QUALIFIED. Comparing lanes (candidate vs incumbent) is done with `summarize` over several result
-files; the gate does not decide routing by itself.
+QUALIFIED only if all of: every expected (case, trial) was measured; every blocking conformance
+case passes in every trial; no hygiene failure anywhere; agentic success rate >=
+--agentic-threshold. An agent task passes only with a correct final workspace, a passing run_tests
+after its last write, and a final non-blank answer. Otherwise NOT_QUALIFIED with the reasons.
+Transport/protocol errors (HTTP errors, short reads, streams without [DONE]) and partial runs are
+INCOMPLETE, never QUALIFIED; an informational case the endpoint rejects as unsupported (HTTP
+400/422/501) is a failed capability measurement instead. Comparing lanes (candidate vs incumbent)
+is done with `summarize`; the gate does not decide routing by itself.
 
 USAGE
   toolcall-agentic-gate.py run --base-url http://127.0.0.1:8080/v1 --model inkling-2-mini \
@@ -39,24 +45,29 @@ USAGE
   toolcall-agentic-gate.py summarize data/toolcall-gate/*.jsonl
   (API key from --api-key-env NAME, default M5_GATE_API_KEY; never passed on the command line.)
 
-Sampling is greedy (temperature 0, fixed seed) by default so arms are paired. Results are JSONL,
-one row per case-trial plus one final `summary` row; re-running appends, and `summarize` uses the
-last summary row per label.
+Sampling is greedy (temperature 0, fixed seed) by default so arms are paired. Results are JSONL:
+a `start` row with the effective settings, one row per measurement, and a final `summary` row,
+all tagged with a runId; re-running appends. `summarize` reports the latest run per label (an
+interrupted run shows as INCOMPLETE) and exits 0 only if every one is QUALIFIED.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
+import http.client
 import json
+import math
 import os
 import re
 import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 from typing import Any, Callable
 
-GATE_VERSION = "toolcall-agentic-gate-v1"
+GATE_VERSION = "toolcall-agentic-gate-v2"
 
 # --------------------------------------------------------------------------------------------
 # Tool declarations
@@ -153,14 +164,37 @@ WS_TOOLS = [
 # Pure helpers (unit-tested from tests/toolcall-agentic-gate.test.ts)
 # --------------------------------------------------------------------------------------------
 
-MARKER_RE = re.compile(r"<\|[a-z_]+\|>|</?tool_call>|<\|im_(?:start|end)\|>|\[TOOL_CALLS\]")
+MARKER_RE = re.compile(
+    r"<\|[^|<>\n]{1,64}\|>"  # <|end_message|>, <|im_start|>, <|START_ACTION|>, <|content_invoke_tool_json|>
+    r"|</?tool_call\s*>"  # Hermes/Qwen style tags
+    r"|</?function_call\s*>"
+    r"|\[/?TOOL_CALLS\]|\[/?TOOL_RESULTS\]"  # Mistral style
+)
+
+OK_FINISH = {"stop", "tool_calls"}
 
 
 def leaked_markers(text: Any) -> list[str]:
-    """Template/control markers that should never reach a client in content or arguments."""
+    """Template/control markers that should never reach a client in content, names or arguments."""
     if not isinstance(text, str):
         return []
     return sorted(set(MARKER_RE.findall(text)))
+
+
+def leaked_markers_deep(value: Any) -> list[str]:
+    """Markers in every decoded string key and value. JSON escapes (\\u003c) hide markers from a
+    scan of the raw argument text, but the client sees the decoded string."""
+    found: set[str] = set()
+    if isinstance(value, str):
+        found.update(leaked_markers(value))
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            found.update(leaked_markers(k))
+            found.update(leaked_markers_deep(v))
+    elif isinstance(value, list):
+        for v in value:
+            found.update(leaked_markers_deep(v))
+    return sorted(found)
 
 
 def validate(value: Any, schema: dict, path: str = "$") -> list[str]:
@@ -200,88 +234,147 @@ def validate(value: Any, schema: dict, path: str = "$") -> list[str]:
     return errs
 
 
-def extract_message(body: Any) -> dict | None:
+def extract_choice(body: Any) -> tuple[dict | None, Any]:
+    """(message, finish_reason) of the first choice, or (None, None) for any malformed shape."""
     choices = body.get("choices") if isinstance(body, dict) else None
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        return None
+        return None, None
     msg = choices[0].get("message")
-    return msg if isinstance(msg, dict) else None
+    return (msg if isinstance(msg, dict) else None), choices[0].get("finish_reason")
 
 
-def parse_calls(msg: dict | None, tools: list[dict]) -> dict:
-    """Normalize a response message into calls plus fail-closed diagnostics.
+def extract_message(body: Any) -> dict | None:
+    return extract_choice(body)[0]
 
-    Returns {calls:[{name,args,id}], content, malformed:[...], unknown:[...], schema:[...], leaks:[...]}.
-    A call whose arguments do not parse to a JSON object is `malformed` and NOT included in calls.
+
+def parse_calls(msg: dict | None, tools: list[dict], finish_reason: Any = "stop") -> dict:
+    """Validate the WIRE representation of a response message, then normalize it.
+
+    Nothing is repaired: a call must have type "function", a nonempty string id unique within the
+    turn, a declared-or-not string name, and `arguments` as a nonblank JSON string that decodes to
+    an object. A call failing any of that is `malformed` and NOT included in calls. A finish reason
+    other than stop/tool_calls (truncation, filtering, missing) is recorded in `finish`.
+
+    Returns {calls:[{name,args,id}], content, malformed, unknown, schema, leaks, finish}.
     """
-    out: dict = {"calls": [], "content": None, "malformed": [], "unknown": [], "schema": [], "leaks": []}
+    out: dict = {"calls": [], "content": None, "malformed": [], "unknown": [], "schema": [], "leaks": [], "finish": []}
+    if finish_reason not in OK_FINISH:
+        out["finish"].append(f"finish_reason={finish_reason!r}")
     if msg is None:
         out["malformed"].append("no message in response")
         return out
     content = msg.get("content")
+    if content is not None and not isinstance(content, str):
+        out["malformed"].append("content is not a string")
     out["content"] = content if isinstance(content, str) else None
-    out["leaks"].extend(leaked_markers(content))
+    leaks: set[str] = set(leaked_markers(out["content"]))
     declared = {t["function"]["name"]: t["function"]["parameters"] for t in tools}
     raw_calls = msg.get("tool_calls")
     if raw_calls is None:
+        out["leaks"] = sorted(leaks)
         return out
     if not isinstance(raw_calls, list):
         out["malformed"].append("tool_calls is not a list")
+        out["leaks"] = sorted(leaks)
         return out
+    seen_ids: set[str] = set()
     for i, c in enumerate(raw_calls):
-        fn = c.get("function") if isinstance(c, dict) else None
-        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str):
+        if not isinstance(c, dict):
+            out["malformed"].append(f"call[{i}]: not an object")
+            continue
+        fn = c.get("function")
+        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]:
             out["malformed"].append(f"call[{i}]: missing function name")
             continue
         name, raw = fn["name"], fn.get("arguments")
-        out["leaks"].extend(leaked_markers(name))
-        out["leaks"].extend(leaked_markers(raw if isinstance(raw, str) else None))
-        if isinstance(raw, str):
-            try:
-                args = json.loads(raw) if raw.strip() else {}
-            except (json.JSONDecodeError, ValueError):
-                out["malformed"].append(f"call[{i}] {name}: arguments not JSON")
-                continue
-        elif isinstance(raw, dict):
-            args = raw
+        leaks.update(leaked_markers(name))
+        problems = []
+        if c.get("type") != "function":
+            problems.append(f"type={c.get('type')!r}")
+        cid = c.get("id")
+        if not isinstance(cid, str) or not cid.strip():
+            problems.append("missing id")
+        elif cid in seen_ids:
+            problems.append("duplicate id")
         else:
-            out["malformed"].append(f"call[{i}] {name}: arguments missing")
-            continue
-        if not isinstance(args, dict):
-            out["malformed"].append(f"call[{i}] {name}: arguments not an object")
+            seen_ids.add(cid)
+        args = None
+        if not isinstance(raw, str):
+            problems.append("arguments not a JSON string")
+        elif not raw.strip():
+            problems.append("arguments blank")
+        else:
+            leaks.update(leaked_markers(raw))
+            try:
+                args = json.loads(raw)
+            except (json.JSONDecodeError, ValueError):
+                problems.append("arguments not JSON")
+            else:
+                if not isinstance(args, dict):
+                    problems.append("arguments not an object")
+                else:
+                    leaks.update(leaked_markers_deep(args))
+        if problems:
+            out["malformed"].append(f"call[{i}] {name}: {', '.join(problems)}")
             continue
         if name not in declared:
             out["unknown"].append(name)
         else:
             out["schema"].extend(f"{name}{e[1:]}" for e in validate(args, declared[name]))
-        out["calls"].append({"name": name, "args": args, "id": c.get("id") if isinstance(c, dict) else None})
-    out["leaks"] = sorted(set(out["leaks"]))
+        out["calls"].append({"name": name, "args": args, "id": cid})
+    out["leaks"] = sorted(leaks)
     return out
 
 
-def reassemble_stream(chunks: list[dict]) -> dict:
-    """Rebuild a non-streaming-shaped body from OpenAI SSE chunk objects (content + tool_call deltas)."""
+class IncompleteStream(Exception):
+    """The SSE stream ended without a finish_reason and [DONE]."""
+
+
+def reassemble_stream(chunks: list[Any], done: bool = True) -> dict:
+    """Rebuild a non-streaming-shaped body from OpenAI SSE chunk objects (content + tool_call deltas).
+
+    Raises IncompleteStream when the stream ended without [DONE] or without a finish_reason, and
+    ValueError for malformed chunk envelopes. Nothing is defaulted: a call's type and id come only
+    from the deltas, so a stream that omits them is graded as malformed like a non-streamed one.
+    """
     content: list[str] = []
     calls: dict[int, dict] = {}
     finish = None
     for ch in chunks:
-        for choice in ch.get("choices") or []:
+        if not isinstance(ch, dict):
+            raise ValueError("stream chunk is not an object")
+        choices = ch.get("choices") or []
+        if not isinstance(choices, list):
+            raise ValueError("stream choices is not a list")
+        for choice in choices:
             if not isinstance(choice, dict):
-                continue
+                raise ValueError("stream choice is not an object")
             finish = choice.get("finish_reason") or finish
             delta = choice.get("delta") or {}
+            if not isinstance(delta, dict):
+                raise ValueError("stream delta is not an object")
             if isinstance(delta.get("content"), str):
                 content.append(delta["content"])
-            for tc in delta.get("tool_calls") or []:
-                idx = tc.get("index", 0)
-                slot = calls.setdefault(idx, {"id": None, "type": "function", "function": {"name": "", "arguments": ""}})
+            tcs = delta.get("tool_calls") or []
+            if not isinstance(tcs, list):
+                raise ValueError("stream tool_calls is not a list")
+            for tc in tcs:
+                if not isinstance(tc, dict) or not isinstance(tc.get("index", 0), int):
+                    raise ValueError("stream tool_call delta is malformed")
+                slot = calls.setdefault(tc.get("index", 0), {"function": {"name": "", "arguments": ""}})
                 if tc.get("id"):
                     slot["id"] = tc["id"]
+                if tc.get("type"):
+                    slot["type"] = tc["type"]
                 fn = tc.get("function") or {}
+                if not isinstance(fn, dict):
+                    raise ValueError("stream function delta is not an object")
                 if isinstance(fn.get("name"), str):
                     slot["function"]["name"] += fn["name"]
                 if isinstance(fn.get("arguments"), str):
                     slot["function"]["arguments"] += fn["arguments"]
+    if not done or finish is None:
+        raise IncompleteStream("stream ended without finish_reason and [DONE]")
     msg: dict = {"role": "assistant", "content": "".join(content) or None}
     if calls:
         msg["tool_calls"] = [calls[k] for k in sorted(calls)]
@@ -299,6 +392,8 @@ FILLER = (
 
 SPECIAL_LINE1 = 'Det är "klart" – åäö ✓'
 SPECIAL_LINE2 = "path C:\\temp\\x"
+STOCKHOLM = {"stockholm", "stockholm, sweden", "stockholm, se"}
+TEMP_17 = re.compile(r"(?<![\d.])17(?![\d.])")
 
 
 def _user(text: str) -> list[dict]:
@@ -323,82 +418,96 @@ def _prior_weather_turn(question: str) -> list[dict]:
     ]
 
 
-def _one_call(p: dict, name: str) -> tuple[dict | None, str]:
-    calls = [c for c in p["calls"] if c["name"] == name]
-    if not p["calls"]:
+def _exactly_one(p: dict, name: str) -> tuple[dict | None, str]:
+    """Single-call cases require exactly one call in total: an extra call is an action the user
+    did not ask for, and a client would execute it."""
+    names = [c["name"] for c in p["calls"]]
+    if not names:
         return None, "no tool call"
-    if not calls:
-        return None, f"wrong tool: {[c['name'] for c in p['calls']]}"
-    return calls[0], ""
+    if names != [name]:
+        return None, f"expected exactly one {name} call, got {names}"
+    return p["calls"][0], ""
+
+
+def _norm(x: Any) -> str:
+    return str(x).strip().lower() if isinstance(x, str) else ""
 
 
 def g_single(p: dict) -> tuple[bool, str]:
-    c, why = _one_call(p, "get_weather")
+    c, why = _exactly_one(p, "get_weather")
     if c is None:
         return False, why
-    ok = "stockholm" in str(c["args"].get("city", "")).lower() and c["args"].get("unit") == "celsius"
+    ok = _norm(c["args"].get("city")) in STOCKHOLM and c["args"].get("unit") == "celsius"
     return ok, "" if ok else f"args {c['args']}"
 
 
 def g_no_call(p: dict) -> tuple[bool, str]:
     if p["calls"]:
         return False, f"unexpected call {[c['name'] for c in p['calls']]}"
-    ok = "paris" in (p["content"] or "").lower()
+    ok = re.search(r"\bparis\b", (p["content"] or "").lower()) is not None
     return ok, "" if ok else "answer missing 'Paris'"
 
 
 def g_parallel(p: dict) -> tuple[bool, str]:
-    cities = {str(c["args"].get("city", "")).lower() for c in p["calls"] if c["name"] == "get_weather"}
-    ok = any("oslo" in x for x in cities) and any("helsinki" in x for x in cities)
-    return ok, "" if ok else f"cities {sorted(cities)}"
+    names = [c["name"] for c in p["calls"]]
+    cities = sorted(_norm(c["args"].get("city")) for c in p["calls"] if c["name"] == "get_weather")
+    ok = names == ["get_weather", "get_weather"] and cities == ["helsinki", "oslo"]
+    return ok, "" if ok else f"calls {names} cities {cities}"
+
+
+FLIGHT_ARGS = {"origin": "ARN", "destination": "JFK", "date": "2027-01-15", "passengers": 2, "cabin": "business"}
 
 
 def g_selection(p: dict) -> tuple[bool, str]:
-    c, why = _one_call(p, "search_flights")
+    c, why = _exactly_one(p, "search_flights")
     if c is None:
         return False, why
-    want = {"origin": "ARN", "destination": "JFK", "date": "2027-01-15", "passengers": 2, "cabin": "business"}
-    bad = {k: c["args"].get(k) for k, v in want.items() if c["args"].get(k) != v}
-    return not bad, "" if not bad else f"wrong args {bad}"
+    ok = c["args"] == FLIGHT_ARGS
+    return ok, "" if ok else f"args {c['args']}"
 
 
 def g_nested(p: dict) -> tuple[bool, str]:
-    c, why = _one_call(p, "create_ticket")
+    c, why = _exactly_one(p, "create_ticket")
     if c is None:
         return False, why
     a = c["args"]
     labels = a.get("labels") if isinstance(a.get("labels"), list) else []
     assignee = a.get("assignee") if isinstance(a.get("assignee"), dict) else {}
     ok = (
-        a.get("priority") == "high"
-        and sorted(str(x).lower() for x in labels) == ["gpu", "inkling"]
+        isinstance(a.get("title"), str)
+        and a["title"].strip() == "Inkling tool calls"
+        and a.get("priority") == "high"
+        and sorted(_norm(x) for x in labels) == ["gpu", "inkling"]
+        and _norm(assignee.get("name")) == "ada lovelace"
         and assignee.get("email") == "ops@example.com"
-        and "ada" in str(assignee.get("name", "")).lower()
     )
     return ok, "" if ok else f"args {a}"
 
 
 def g_special(p: dict) -> tuple[bool, str]:
-    c, why = _one_call(p, "send_message")
+    c, why = _exactly_one(p, "send_message")
     if c is None:
         return False, why
-    body = str(c["args"].get("body", ""))
-    ok = SPECIAL_LINE1 in body and SPECIAL_LINE2 in body and "\n" in body
-    return ok, "" if ok else f"body {body!r}"
+    body = c["args"].get("body")
+    want = f"{SPECIAL_LINE1}\n{SPECIAL_LINE2}"
+    # Exact, allowing only one trailing newline.
+    ok = c["args"].get("recipient") == "ops" and isinstance(body, str) and body in (want, want + "\n")
+    return ok, "" if ok else f"args {c['args']!r}"
 
 
 def g_followup(p: dict) -> tuple[bool, str]:
     if p["calls"]:
         return False, f"unexpected call {[c['name'] for c in p['calls']]}"
-    ok = "17" in (p["content"] or "")
+    ok = TEMP_17.search(p["content"] or "") is not None
     return ok, "" if ok else "answer does not use the tool result (17)"
 
 
 def g_chain(p: dict) -> tuple[bool, str]:
-    c, why = _one_call(p, "send_message")
+    c, why = _exactly_one(p, "send_message")
     if c is None:
         return False, why
-    ok = str(c["args"].get("recipient", "")).lower().lstrip("#@") == "ops" and "17" in str(c["args"].get("body", ""))
+    body = c["args"].get("body")
+    ok = c["args"].get("recipient") == "ops" and isinstance(body, str) and TEMP_17.search(body) is not None
     return ok, "" if ok else f"args {c['args']}"
 
 
@@ -413,12 +522,11 @@ def g_none(p: dict) -> tuple[bool, str]:
 
 
 def g_named(p: dict) -> tuple[bool, str]:
-    c, why = _one_call(p, "get_time")
+    c, why = _exactly_one(p, "get_time")
     if c is None:
         return False, why
-    others = [x["name"] for x in p["calls"] if x["name"] != "get_time"]
-    ok = "tokyo" in str(c["args"].get("timezone", "")).lower() and not others
-    return ok, "" if ok else f"args {c['args']} others {others}"
+    ok = c["args"].get("timezone") == "Asia/Tokyo"
+    return ok, "" if ok else f"args {c['args']}"
 
 
 def build_cases(long_ctx_tokens: int) -> list[dict]:
@@ -431,13 +539,13 @@ def build_cases(long_ctx_tokens: int) -> list[dict]:
         {"id": "nested_args", "blocking": True, "tools": ALL_TOOLS, "messages": _user("Create a high priority ticket titled 'Inkling tool calls' with labels gpu and inkling, assigned to Ada Lovelace (ops@example.com)."), "grade": g_nested},
         {"id": "special_chars", "blocking": True, "tools": ALL_TOOLS, "messages": _user(f"Send a message to recipient 'ops' whose body is exactly these two lines, verbatim:\n{SPECIAL_LINE1}\n{SPECIAL_LINE2}"), "grade": g_special},
         {"id": "answer_from_tool_result", "blocking": True, "tools": ALL_TOOLS, "messages": _prior_weather_turn("What's the weather in Paris?"), "grade": g_followup},
-        {"id": "chain_after_result", "blocking": True, "tools": ALL_TOOLS, "messages": _prior_weather_turn("Check the weather in Paris, then send the temperature to ops with send_message."), "grade": g_chain},
+        {"id": "chain_after_result", "blocking": True, "tools": ALL_TOOLS, "messages": _prior_weather_turn("Check the weather in Paris, then send the temperature to recipient 'ops' with send_message."), "grade": g_chain},
         {"id": "tool_choice_required", "blocking": True, "tools": w, "tool_choice": "required", "messages": _user("Hello! How are you today?"), "grade": g_required},
         {"id": "tool_choice_none", "blocking": True, "tools": w, "tool_choice": "none", "messages": _user("What's the weather in Rome?"), "grade": g_none},
         {"id": "stream_single_call", "blocking": True, "tools": w, "stream": True, "messages": _user("What's the weather in Stockholm right now, in celsius?"), "grade": g_single},
         {"id": "long_context_call", "blocking": True, "tools": w, "messages": _user(long_text + "\n\nIgnore the report above. What's the weather in Stockholm right now, in celsius?"), "grade": g_single},
         {"id": "reasoning_high_call", "blocking": True, "tools": ALL_TOOLS, "reasoning_effort": "high", "messages": _user("Find business-class flights from ARN to JFK on 2027-01-15 for 2 passengers."), "grade": g_selection},
-        {"id": "tool_choice_named", "blocking": False, "tools": [GET_WEATHER, GET_TIME], "tool_choice": {"type": "function", "function": {"name": "get_time"}}, "messages": _user("What time is it in Tokyo?"), "grade": g_named},
+        {"id": "tool_choice_named", "blocking": False, "tools": [GET_WEATHER, GET_TIME], "tool_choice": {"type": "function", "function": {"name": "get_time"}}, "messages": _user("What time is it in Tokyo (timezone Asia/Tokyo)?"), "grade": g_named},
         {"id": "parallel_calls", "blocking": False, "tools": w, "parallel_tool_calls": True, "messages": _user("Get the current weather for both Oslo and Helsinki."), "grade": g_parallel},
     ]
 
@@ -447,39 +555,84 @@ def build_cases(long_ctx_tokens: int) -> list[dict]:
 # --------------------------------------------------------------------------------------------
 
 
+def ws_path(raw: Any) -> str | None:
+    """Accept only a flat file name, optionally with one leading './'. Everything else is refused."""
+    if not isinstance(raw, str):
+        return None
+    p = raw[2:] if raw.startswith("./") else raw
+    if not p or "/" in p or "\\" in p or p in (".", "..") or p.startswith("."):
+        return None
+    return p
+
+
 class Workspace:
     def __init__(self, files: dict[str, str], check: Callable[[dict[str, str]], tuple[bool, str]]):
         self.files = dict(files)
         self.check = check
         self.test_runs = 0
+        self.writes = 0
+        # True only when run_tests passed after the most recent write (or with no writes at all).
+        self.tested_green = False
 
     def call(self, name: str, args: dict) -> str:
         if name == "list_files":
             return json.dumps(sorted(self.files))
         if name == "read_file":
-            path = str(args.get("path", "")).lstrip("./")
+            path = ws_path(args.get("path"))
+            if path is None:
+                return "ERROR: invalid path (flat file names only)"
             return self.files[path] if path in self.files else f"ERROR: no such file: {path}"
         if name == "write_file":
-            path = str(args.get("path", "")).lstrip("./")
-            if not path or "/" in path or path.startswith("."):
-                return "ERROR: invalid path"
+            path = ws_path(args.get("path"))
+            if path is None:
+                return "ERROR: invalid path (flat file names only)"
             self.files[path] = str(args.get("content", ""))
+            self.writes += 1
+            self.tested_green = False
             return f"wrote {len(self.files[path])} bytes to {path}"
         if name == "run_tests":
             self.test_runs += 1
             ok, detail = self.check(self.files)
+            self.tested_green = ok
             return "PASSED: all tests passed" if ok else f"FAILED: {detail}"
         return f"ERROR: unknown tool {name}"
 
 
+def _parse_py(src: str, fname: str) -> tuple[ast.Module | None, str]:
+    try:
+        return ast.parse(src), ""
+    except SyntaxError as e:
+        return None, f"{fname}: SyntaxError line {e.lineno}"
+
+
+def _funcs(tree: ast.Module) -> dict[str, ast.FunctionDef]:
+    return {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+
+
+def _returns_binop(fn: ast.FunctionDef, op: type) -> bool:
+    """def f(a, b): return a <op> b (either operand order), and nothing else."""
+    if [a.arg for a in fn.args.args] != ["a", "b"] or len(fn.body) != 1:
+        return False
+    stmt = fn.body[0]
+    if not isinstance(stmt, ast.Return) or not isinstance(stmt.value, ast.BinOp) or not isinstance(stmt.value.op, op):
+        return False
+    names = {getattr(stmt.value.left, "id", None), getattr(stmt.value.right, "id", None)}
+    return names == {"a", "b"}
+
+
 def _check_add(files: dict[str, str]) -> tuple[bool, str]:
-    src = files.get("calc.py", "")
-    if re.search(r"return\s+a\s*-\s*b", src):
-        return False, "test_add: add(2, 3) returned -1, expected 5"
-    if not re.search(r"return\s+\(?\s*a\s*\+\s*b", src):
-        return False, "test_add: add() does not return a + b"
-    if "def mul" not in src or not re.search(r"return\s+\(?\s*a\s*\*\s*b", src):
-        return False, "test_mul: mul() missing or changed"
+    tree, err = _parse_py(files.get("calc.py", ""), "calc.py")
+    if tree is None:
+        return False, err
+    fns = _funcs(tree)
+    if "add" not in fns:
+        return False, "test_add: ImportError: cannot import name 'add' from 'calc'"
+    if "mul" not in fns:
+        return False, "test_mul: ImportError: cannot import name 'mul' from 'calc'"
+    if not _returns_binop(fns["add"], ast.Add):
+        return False, "test_add: add(2, 3) != 5"
+    if not _returns_binop(fns["mul"], ast.Mult):
+        return False, "test_mul: mul(2, 3) != 6"
     return True, ""
 
 
@@ -499,23 +652,56 @@ def _check_config(files: dict[str, str]) -> tuple[bool, str]:
     return True, ""
 
 
+def _names_in(tree: ast.AST) -> set[str]:
+    out: set[str] = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name):
+            out.add(n.id)
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            out.add(n.name)
+        elif isinstance(n, ast.alias):
+            out.add(n.name)
+            if n.asname:
+                out.add(n.asname)
+        elif isinstance(n, ast.Attribute):
+            out.add(n.attr)
+    return out
+
+
 def _check_rename(files: dict[str, str]) -> tuple[bool, str]:
-    for f in ("loader.py", "main.py"):
-        if "fetch_data" in files.get(f, ""):
-            return False, f"{f} still references fetch_data"
-    if "def load_data(" not in files.get("loader.py", ""):
-        return False, "loader.py does not define load_data"
-    if "load_data(" not in files.get("main.py", "") or "from loader import load_data" not in files.get("main.py", ""):
-        return False, "main.py does not import and call load_data"
-    if "def helper(" not in files.get("loader.py", ""):
+    loader, err = _parse_py(files.get("loader.py", ""), "loader.py")
+    if loader is None:
+        return False, err
+    main, err = _parse_py(files.get("main.py", ""), "main.py")
+    if main is None:
+        return False, err
+    for fname, tree in (("loader.py", loader), ("main.py", main)):
+        if "fetch_data" in _names_in(tree):
+            return False, f"{fname} still references fetch_data"
+    fns = _funcs(loader)
+    if "load_data" not in fns or [a.arg for a in fns["load_data"].args.args] != ["path"]:
+        return False, "loader.py does not define load_data(path)"
+    if "helper" not in fns:
         return False, "loader.py lost helper()"
+    calls_helper = any(isinstance(n, ast.Call) and getattr(n.func, "id", None) == "helper" for n in ast.walk(fns["load_data"]))
+    if not calls_helper:
+        return False, "load_data no longer uses helper()"
+    imports = any(
+        isinstance(n, ast.ImportFrom) and n.module == "loader" and any(a.name == "load_data" and a.asname is None for a in n.names)
+        for n in main.body
+    )
+    if not imports:
+        return False, "main.py does not import load_data from loader"
+    called = any(isinstance(n, ast.Call) and getattr(n.func, "id", None) == "load_data" for n in ast.walk(main))
+    if not called:
+        return False, "main.py does not call load_data"
     return True, ""
 
 
 AGENT_SYSTEM = (
     "You are a careful coding agent working in a small workspace. Use the tools to inspect and "
-    "change files. Always run the tests before you finish. When the tests pass, reply with a short "
-    "summary and no tool call."
+    "change files. Always run the tests after your last change and before you finish. When the "
+    "tests pass, reply with a short summary and no tool call."
 )
 
 
@@ -556,6 +742,14 @@ def build_agent_tasks() -> list[dict]:
 # --------------------------------------------------------------------------------------------
 
 
+class HttpRejected(Exception):
+    """The endpoint answered with an HTTP 4xx/5xx status."""
+
+    def __init__(self, status: int):
+        super().__init__(f"HTTP {status}")
+        self.status = status
+
+
 class Client:
     def __init__(self, base_url: str, model: str, api_key: str, timeout: int, temperature: float,
                  seed: int, max_tokens: int, reasoning_effort: str | None):
@@ -587,32 +781,71 @@ class Client:
         if self.api_key:
             req.add_header("Authorization", f"Bearer {self.api_key}")
         t0 = time.time()
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        try:
+            resp_cm = urllib.request.urlopen(req, timeout=self.timeout)
+        except urllib.error.HTTPError as e:
+            raise HttpRejected(e.code) from None
+        with resp_cm as resp:
             if stream:
-                chunks = []
+                chunks: list[Any] = []
+                done = False
                 for raw in resp:
                     line = raw.decode("utf-8", "replace").strip()
                     if not line.startswith("data:"):
                         continue
                     data = line[5:].strip()
                     if data == "[DONE]":
+                        done = True
                         break
                     chunks.append(json.loads(data))
-                body = reassemble_stream(chunks)
-                usage = next((c.get("usage") for c in reversed(chunks) if c.get("usage")), None) or {}
+                body = reassemble_stream(chunks, done=done)
+                usage = next((c.get("usage") for c in reversed(chunks) if isinstance(c, dict) and c.get("usage")), None)
             else:
                 body = json.loads(resp.read().decode())
-                usage = body.get("usage") or {}
+                if not isinstance(body, dict):
+                    raise ValueError("response body is not an object")
+                usage = body.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
         meta = {
             "wallMs": int((time.time() - t0) * 1000),
             "promptTokens": usage.get("prompt_tokens"),
             "completionTokens": usage.get("completion_tokens"),
-            "finishReason": ((body.get("choices") or [{}])[0] or {}).get("finish_reason"),
+            "finishReason": extract_choice(body)[1],
         }
         return body, meta
 
 
-TRANSPORT_ERRORS = (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError)
+# Anything that prevents a trustworthy measurement. Recorded as an error, which makes the run INCOMPLETE.
+TRANSPORT_ERRORS = (
+    HttpRejected,
+    IncompleteStream,
+    urllib.error.URLError,
+    http.client.HTTPException,  # IncompleteRead, RemoteDisconnected, BadStatusLine
+    TimeoutError,
+    OSError,
+    json.JSONDecodeError,
+    UnicodeDecodeError,
+    ValueError,
+)
+
+# A request the endpoint explicitly refused as unsupported. On an informational case this is a
+# capability measurement (the feature is missing), not a broken run.
+UNSUPPORTED_STATUSES = {400, 422, 501}
+
+
+def _hygiene(p: dict) -> list[str]:
+    out = []
+    if p["malformed"]:
+        out.append("malformed")
+    if p["unknown"]:
+        out.append("unknown tool")
+    if p["schema"]:
+        out.append("schema-invalid")
+    if p["leaks"]:
+        out.append("marker leak")
+    if p["finish"]:
+        out.append("bad finish")
+    return out
 
 
 def run_case(client: Client, case: dict) -> dict:
@@ -621,22 +854,28 @@ def run_case(client: Client, case: dict) -> dict:
             case["messages"], case["tools"], tool_choice=case.get("tool_choice"), stream=case.get("stream", False),
             parallel_tool_calls=case.get("parallel_tool_calls"), reasoning_effort=case.get("reasoning_effort"),
         )
+    except HttpRejected as e:
+        if not case["blocking"] and e.status in UNSUPPORTED_STATUSES:
+            return {"error": None, "unsupported": True, "passed": False, "gradeOk": False, "why": f"unsupported: HTTP {e.status}"}
+        return {"error": str(e), "passed": False}
     except TRANSPORT_ERRORS as e:
         return {"error": f"{type(e).__name__}: {e}"[:300], "passed": False}
-    p = parse_calls(extract_message(body), case["tools"])
+    msg, finish = extract_choice(body)
+    p = parse_calls(msg, case["tools"], finish)
     passed, why = case["grade"](p)
-    hygiene = not (p["malformed"] or p["unknown"] or p["schema"] or p["leaks"])
+    hygiene = _hygiene(p)
     return {
         **meta,
         "error": None,
-        "passed": bool(passed and hygiene),
+        "passed": bool(passed and not hygiene),
         "gradeOk": bool(passed),
-        "why": why,
+        "why": why if not hygiene or not passed else f"hygiene: {', '.join(hygiene)}",
         "calls": [c["name"] for c in p["calls"]],
         "malformed": p["malformed"],
         "unknownTools": p["unknown"],
         "schemaErrors": p["schema"][:10],
         "leaks": p["leaks"],
+        "badFinish": p["finish"],
         "contentHead": (p["content"] or "")[:200],
     }
 
@@ -644,63 +883,87 @@ def run_case(client: Client, case: dict) -> dict:
 def run_agent(client: Client, task: dict, max_steps: int) -> dict:
     ws = Workspace(task["files"], task["check"])
     messages: list[dict] = [{"role": "system", "content": AGENT_SYSTEM}, {"role": "user", "content": task["prompt"]}]
-    agg = {"malformed": [], "unknownTools": [], "schemaErrors": [], "leaks": []}
+    agg: dict[str, list[str]] = {"malformed": [], "unknownTools": [], "schemaErrors": [], "leaks": [], "badFinish": []}
     steps = calls_total = 0
     error = None
-    finished = False
+    final_answer = None
     for steps in range(1, max_steps + 1):
         try:
             body, _meta = client.chat(messages, WS_TOOLS)
         except TRANSPORT_ERRORS as e:
             error = f"{type(e).__name__}: {e}"[:300]
             break
-        msg = extract_message(body)
-        p = parse_calls(msg, WS_TOOLS)
+        msg, finish = extract_choice(body)
+        p = parse_calls(msg, WS_TOOLS, finish)
         agg["malformed"] += p["malformed"]
         agg["unknownTools"] += p["unknown"]
         agg["schemaErrors"] += p["schema"]
         agg["leaks"] += p["leaks"]
+        agg["badFinish"] += p["finish"]
+        if _hygiene(p):
+            # A client cannot safely continue a turn it could not parse; the task fails here.
+            break
         if not p["calls"]:
-            finished = not p["malformed"]
+            final_answer = p["content"]
             break
         calls_total += len(p["calls"])
-        assistant = {"role": "assistant", "content": p["content"], "tool_calls": []}
-        results = []
-        for i, c in enumerate(p["calls"]):
-            cid = c["id"] or f"call_{steps}_{i}"
-            assistant["tool_calls"].append(
-                {"id": cid, "type": "function", "function": {"name": c["name"], "arguments": json.dumps(c["args"])}}
-            )
-            results.append({"role": "tool", "tool_call_id": cid, "content": ws.call(c["name"], c["args"])})
+        # Echo exactly what the model sent (ids, names, argument strings); nothing is synthesized.
+        assistant = {"role": "assistant", "content": p["content"], "tool_calls": msg["tool_calls"]}
         messages.append(assistant)
-        messages.extend(results)
+        for c in p["calls"]:
+            messages.append({"role": "tool", "tool_call_id": c["id"], "content": ws.call(c["name"], c["args"])})
     solved, detail = task["check"](ws.files)
-    hygiene = not (agg["malformed"] or agg["unknownTools"] or agg["schemaErrors"] or agg["leaks"])
+    finished = bool(final_answer and final_answer.strip())
+    hygiene_ok = not any(agg.values())
+    reasons = []
+    if not solved:
+        reasons.append(detail)
+    if not finished:
+        reasons.append("no final non-blank answer")
+    if not ws.tested_green or ws.test_runs == 0:
+        reasons.append("run_tests did not pass after the last change")
+    if not hygiene_ok:
+        reasons.append("hygiene failure")
     return {
         "error": error,
         "solved": bool(solved),
         "finished": finished,
-        "passed": bool(solved and finished and hygiene and error is None),
+        "testedAfterLastChange": ws.tested_green and ws.test_runs > 0,
+        "passed": bool(solved and finished and ws.tested_green and ws.test_runs > 0 and hygiene_ok and error is None),
         "steps": steps,
         "toolCalls": calls_total,
         "testRuns": ws.test_runs,
-        "why": detail,
+        "why": "; ".join(reasons),
         **{k: sorted(set(v))[:10] for k, v in agg.items()},
     }
 
 
-def summarize_rows(rows: list[dict], agentic_threshold: float, partial: bool = False) -> dict:
+def expected_manifest(case_ids: list[str], task_ids: list[str], trials: int) -> list[list[Any]]:
+    return [[kind, cid, t] for t in range(trials) for kind, ids in (("case", case_ids), ("agent", task_ids)) for cid in ids]
+
+
+def summarize_rows(rows: list[dict], agentic_threshold: float, partial: bool = False,
+                   manifest: list[list[Any]] | None = None) -> dict:
     case_rows = [r for r in rows if r.get("kind") == "case"]
     agent_rows = [r for r in rows if r.get("kind") == "agent"]
     reasons: list[str] = []
     per_case: dict[str, dict] = {}
     for r in case_rows:
-        s = per_case.setdefault(r["case"], {"blocking": r["blocking"], "passed": 0, "trials": 0})
+        s = per_case.setdefault(r["case"], {"blocking": r["blocking"], "passed": 0, "trials": 0, "unsupported": 0})
         s["trials"] += 1
         s["passed"] += int(bool(r["passed"]))
-    errors = sum(1 for r in case_rows + agent_rows if r.get("error"))
-    leaks = sum(1 for r in case_rows + agent_rows if r.get("leaks"))
-    bad_calls = sum(1 for r in case_rows + agent_rows if r.get("malformed") or r.get("unknownTools") or r.get("schemaErrors"))
+        s["unsupported"] += int(bool(r.get("unsupported")))
+    measured = case_rows + agent_rows
+    errors = sum(1 for r in measured if r.get("error"))
+    leaks = sum(1 for r in measured if r.get("leaks"))
+    bad_calls = sum(1 for r in measured if r.get("malformed") or r.get("unknownTools") or r.get("schemaErrors"))
+    bad_finish = sum(1 for r in measured if r.get("badFinish"))
+    missing: list[str] = []
+    if manifest is not None:
+        have = {(r.get("kind"), r.get("case"), r.get("trial")) for r in measured}
+        missing = [f"{k}:{c}:t{t}" for k, c, t in manifest if (k, c, t) not in have]
+        if missing:
+            reasons.append(f"{len(missing)} expected measurements missing (e.g. {missing[0]})")
     for cid, s in sorted(per_case.items()):
         if s["blocking"] and s["passed"] < s["trials"]:
             reasons.append(f"{cid}: {s['passed']}/{s['trials']}")
@@ -708,14 +971,18 @@ def summarize_rows(rows: list[dict], agentic_threshold: float, partial: bool = F
         reasons.append(f"marker leaks in {leaks} responses")
     if bad_calls:
         reasons.append(f"malformed/unknown/schema-invalid calls in {bad_calls} responses")
+    if bad_finish:
+        reasons.append(f"truncated/filtered/missing finish_reason in {bad_finish} responses")
     agent_rate = (sum(1 for r in agent_rows if r["passed"]) / len(agent_rows)) if agent_rows else 0.0
     if agent_rows and agent_rate < agentic_threshold:
-        reasons.append(f"agentic success {agent_rate:.2f} < {agentic_threshold:.2f}")
+        reasons.append(f"agentic success {agent_rate:.3f} < {agentic_threshold:.3f}")
     if not case_rows or not agent_rows:
         reasons.append("missing conformance or agentic rows")
     if partial:
         reasons.append("partial run (--only/--skip-agentic) cannot qualify")
-    incomplete = errors or partial or not case_rows or not agent_rows
+    if errors:
+        reasons.append(f"{errors} transport/protocol errors")
+    incomplete = errors or partial or missing or not case_rows or not agent_rows
     verdict = "INCOMPLETE" if incomplete else ("QUALIFIED" if not reasons else "NOT_QUALIFIED")
     return {
         "verdict": verdict,
@@ -742,9 +1009,70 @@ def _median(xs: list[int]) -> float | None:
     return float(xs[m]) if len(xs) % 2 else (xs[m - 1] + xs[m]) / 2
 
 
+def latest_runs(lines: list[str]) -> tuple[dict[str, dict], list[str]]:
+    """Per label, the most recent run: its summary row if that run completed, otherwise a synthetic
+    INCOMPLETE summary. Corrupt lines are reported. Rows carry runId; a run whose rows appear after
+    the label's last summary (an interrupted rerun) supersedes that summary."""
+    problems: list[str] = []
+    runs: dict[str, dict[str, dict]] = {}  # label -> runId -> {"summary": row|None, "rows": n, "order": i}
+    order = 0
+    for n, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            problems.append(f"line {n}: corrupt JSON")
+            continue
+        if not isinstance(row, dict) or not isinstance(row.get("label"), str) or not isinstance(row.get("runId"), str):
+            problems.append(f"line {n}: row without label/runId")
+            continue
+        order += 1
+        r = runs.setdefault(row["label"], {}).setdefault(row["runId"], {"summary": None, "rows": 0, "order": order})
+        r["order"] = order
+        if row.get("kind") == "summary":
+            r["summary"] = row
+        else:
+            r["rows"] += 1
+    latest: dict[str, dict] = {}
+    for label, by_run in runs.items():
+        run_id, r = max(by_run.items(), key=lambda kv: kv[1]["order"])
+        if r["summary"] is not None:
+            latest[label] = r["summary"]
+        else:
+            latest[label] = {
+                "label": label, "runId": run_id, "verdict": "INCOMPLETE",
+                "reasons": [f"run {run_id} has {r['rows']} rows and no summary (interrupted)"],
+                "blockingCasePassRate": None, "informationalCasePassRate": None,
+                "agenticSuccessRate": None, "medianAgentSteps": None,
+            }
+    return latest, problems
+
+
 # --------------------------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------------------------
+
+
+def _positive_int(s: str) -> int:
+    v = int(s)
+    if v < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return v
+
+
+def _unit_interval(s: str) -> float:
+    v = float(s)
+    if not math.isfinite(v) or not 0.0 <= v <= 1.0:
+        raise argparse.ArgumentTypeError("must be a finite number in [0, 1]")
+    return v
+
+
+def _temperature(s: str) -> float:
+    v = float(s)
+    if not math.isfinite(v) or not 0.0 <= v <= 2.0:
+        raise argparse.ArgumentTypeError("must be a finite number in [0, 2]")
+    return v
 
 
 def cmd_run(a: argparse.Namespace) -> int:
@@ -753,9 +1081,20 @@ def cmd_run(a: argparse.Namespace) -> int:
     cases = build_cases(a.long_context_tokens)
     if a.only:
         wanted = set(a.only.split(","))
+        unknown = wanted - {c["id"] for c in cases}
+        if unknown:
+            print(f"unknown case ids: {sorted(unknown)}", file=sys.stderr)
+            return 2
         cases = [c for c in cases if c["id"] in wanted]
     tasks = [] if a.skip_agentic else build_agent_tasks()
-    base = {"gate": GATE_VERSION, "label": a.label, "model": a.model, "temperature": a.temperature, "seed": a.seed}
+    settings = {
+        "trials": a.trials, "temperature": a.temperature, "seed": a.seed, "maxTokens": a.max_tokens,
+        "reasoningEffort": a.reasoning_effort, "maxSteps": a.max_steps, "longContextTokens": a.long_context_tokens,
+        "agenticThreshold": a.agentic_threshold, "timeout": a.timeout, "only": a.only or None,
+        "skipAgentic": a.skip_agentic,
+    }
+    base = {"gate": GATE_VERSION, "runId": uuid.uuid4().hex, "label": a.label, "model": a.model, "baseUrl": a.base_url}
+    manifest = expected_manifest([c["id"] for c in cases], [t["id"] for t in tasks], a.trials)
     rows: list[dict] = []
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, "a") as fh:
@@ -764,6 +1103,7 @@ def cmd_run(a: argparse.Namespace) -> int:
             fh.write(json.dumps({**base, **row}, ensure_ascii=False) + "\n")
             fh.flush()
 
+        emit({"kind": "start", "settings": settings, "startedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
         for trial in range(a.trials):
             for case in cases:
                 res = run_case(client, case)
@@ -773,30 +1113,31 @@ def cmd_run(a: argparse.Namespace) -> int:
                 res = run_agent(client, task, a.max_steps)
                 emit({"kind": "agent", "case": task["id"], "blocking": True, "trial": trial, **res})
                 print(f"[{a.label}] {task['id']} t{trial} -> {'PASS' if res['passed'] else 'FAIL'} steps={res['steps']} {res.get('why') or res.get('error') or ''}", flush=True)
-        summary = summarize_rows(rows, a.agentic_threshold, partial=bool(a.only or a.skip_agentic))
-        fh.write(json.dumps({**base, "kind": "summary", **summary}, ensure_ascii=False) + "\n")
+        summary = summarize_rows(rows, a.agentic_threshold, partial=bool(a.only or a.skip_agentic), manifest=manifest)
+        fh.write(json.dumps({**base, "kind": "summary", "settings": settings, **summary}, ensure_ascii=False) + "\n")
     print(json.dumps(summary, indent=2))
     return 0 if summary["verdict"] == "QUALIFIED" else 2
 
 
 def cmd_summarize(a: argparse.Namespace) -> int:
-    latest: dict[str, dict] = {}
+    lines: list[str] = []
     for path in a.files:
         with open(path) as fh:
-            for line in fh:
-                try:
-                    row = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if row.get("kind") == "summary":
-                    latest[row.get("label", path)] = row
+            lines.extend(fh.read().splitlines())
+    latest, problems = latest_runs(lines)
+    for p in problems:
+        print(f"WARNING: {p}")
+    if not latest:
+        print("no runs found")
+        return 1
     print(f"{'label':32} {'verdict':14} {'blocking':>8} {'info':>6} {'agentic':>8} {'steps':>6}")
     for label, s in sorted(latest.items()):
-        print(f"{label:32} {s['verdict']:14} {str(s['blockingCasePassRate']):>8} {str(s['informationalCasePassRate']):>6} "
-              f"{s['agenticSuccessRate']:>8} {str(s['medianAgentSteps']):>6}")
-        for r in s["reasons"]:
+        print(f"{label:32} {s['verdict']:14} {str(s.get('blockingCasePassRate')):>8} {str(s.get('informationalCasePassRate')):>6} "
+              f"{str(s.get('agenticSuccessRate')):>8} {str(s.get('medianAgentSteps')):>6}")
+        for r in s.get("reasons", []):
             print(f"    - {r}")
-    return 0
+    # Exit 0 only when every label's latest run is QUALIFIED and the evidence files are clean.
+    return 0 if not problems and all(s["verdict"] == "QUALIFIED" for s in latest.values()) else 2
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -807,20 +1148,20 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--model", required=True)
     r.add_argument("--label", required=True, help="arm label recorded on every row, e.g. inkling-pin-29b52d39")
     r.add_argument("--out", required=True)
-    r.add_argument("--trials", type=int, default=3)
-    r.add_argument("--temperature", type=float, default=0.0)
+    r.add_argument("--trials", type=_positive_int, default=3)
+    r.add_argument("--temperature", type=_temperature, default=0.0)
     r.add_argument("--seed", type=int, default=20261203)
-    r.add_argument("--max-tokens", type=int, default=4096)
+    r.add_argument("--max-tokens", type=_positive_int, default=4096)
     r.add_argument("--reasoning-effort", default=None, help="default effort for every request (case overrides win)")
-    r.add_argument("--max-steps", type=int, default=12)
-    r.add_argument("--long-context-tokens", type=int, default=8000)
-    r.add_argument("--agentic-threshold", type=float, default=0.8)
-    r.add_argument("--timeout", type=int, default=600)
+    r.add_argument("--max-steps", type=_positive_int, default=12)
+    r.add_argument("--long-context-tokens", type=_positive_int, default=8000)
+    r.add_argument("--agentic-threshold", type=_unit_interval, default=0.8)
+    r.add_argument("--timeout", type=_positive_int, default=600)
     r.add_argument("--api-key-env", default="M5_GATE_API_KEY")
-    r.add_argument("--only", default="", help="comma-separated conformance case ids")
-    r.add_argument("--skip-agentic", action="store_true")
+    r.add_argument("--only", default="", help="comma-separated conformance case ids (partial run, never QUALIFIED)")
+    r.add_argument("--skip-agentic", action="store_true", help="partial run, never QUALIFIED")
     r.set_defaults(func=cmd_run)
-    s = sub.add_parser("summarize")
+    s = sub.add_parser("summarize", help="latest run per label; exit 0 only if every one is QUALIFIED")
     s.add_argument("files", nargs="+")
     s.set_defaults(func=cmd_summarize)
     a = ap.parse_args(argv)

@@ -15,12 +15,13 @@
 #   2026-12-03): this pin already contains the Inkling chat parser (#32381, 4ddf2b9). Draft PR
 #   #32268 never merged and was superseded; the parser/grammar improvement #32833 (dd53f70) landed
 #   after this pin. Tool calls are qualified or rejected per lane by
-#   scripts/toolcall-agentic-gate.py (docs/toolcall-agentic-gate.md), not by a PR number.
+#   scripts/toolcall-agentic-gate.py (docs/toolcall-agentic-gate.md), not by a PR number. That gate
+#   is text-only: image captions need separate image evidence.
 # Serving: 64K context, one slot, Q8 KV, Flash Attention, no draft model (the separate DSpark draft
 #   GGUF is not qualified). Reasoning depth is per request via `reasoning_effort`.
 # Measured at promotion (2026-11-21): ~25 GiB GTT while loaded (peak host use 32.9 GiB), cold load
 #   ~14 s with weights partly in page cache, decode ~22 tok/s on short prompts. One simple tool call
-#   and one small image test passed; complex tool/vision cases remain unqualified until the gate passes.
+#   and one small image test passed; complex tool cases remain unqualified until the gate passes, and vision until image evidence exists.
 # /operator-resolve/ paths must be replaced with stable non-scratch operator paths kept in the
 # private operations tracker.
 key: inkling-2-mini
