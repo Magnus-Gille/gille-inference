@@ -20,6 +20,8 @@ export interface StrixSpeculationPolicyCell {
   speculation: string;
   draftDepth: number | null;
   serverArgsSha256: string;
+  /** The exact drafter that earned a speculative selection; absent for direct and native MTP. */
+  draftArtifactSha256?: string;
   evidenceSufficient: boolean;
   directBatches: number;
   directRequests: number;
@@ -42,6 +44,8 @@ export interface StrixSpeculationPolicy {
   minimumBatches: number;
   directServerArgsSha256: string;
   candidateServerArgsSha256: string[];
+  /** Drafter digest per candidate, aligned with candidateServerArgsSha256; null for native MTP. */
+  candidateDraftArtifactSha256: Array<string | null>;
   cells: StrixSpeculationPolicyCell[];
   limitations: string[];
 }
@@ -481,6 +485,9 @@ export function synthesizeStrixSpeculationPolicy(
       speculation: winner.candidate.provenance.speculation,
       draftDepth: winner.candidate.provenance.draftDepth,
       serverArgsSha256: winner.candidate.provenance.serverArgsSha256,
+      ...(winner.candidate.provenance.draftArtifactSha256 === undefined ? {} : {
+        draftArtifactSha256: winner.candidate.provenance.draftArtifactSha256,
+      }),
       evidenceSufficient: true,
       directBatches: directSummary.batches,
       directRequests: directSummary.requests,
@@ -504,6 +511,7 @@ export function synthesizeStrixSpeculationPolicy(
     minimumBatches,
     directServerArgsSha256: direct.provenance.serverArgsSha256,
     candidateServerArgsSha256: candidates.map((candidate) => candidate.provenance.serverArgsSha256),
+    candidateDraftArtifactSha256: candidates.map((candidate) => candidate.provenance.draftArtifactSha256 ?? null),
     cells,
     limitations: [
       "This is an offline policy synthesized from repeated benchmark summaries, not an online rolling controller.",

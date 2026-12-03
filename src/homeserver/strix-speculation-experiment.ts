@@ -5,6 +5,8 @@ import type { StrixResidentEntry } from "./strix-combined-experiment.js";
 import { validateComparableServerReport } from "./strix-benchmark-comparison.js";
 import {
   aggregateServerBatches,
+  hashDraftSettings,
+  SPLIT_GGUF_RE,
   type StrixServerBatch,
   type StrixServerProvenance,
 } from "./strix-server-benchmark.js";
@@ -263,6 +265,7 @@ function draftConfig(raw: unknown): StrixSpeculationDraftConfig {
   }
   const [modelPath, modelSha256] = nullableArtifact(draft, "modelPath", "modelSha256", "draft");
   if (modelPath === null || modelSha256 === null) throw new Error(`${type} requires an exact hashed draft.modelPath`);
+  if (SPLIT_GGUF_RE.test(modelPath)) throw new Error("draft.modelPath must be a single-file GGUF; split drafters are not pinned by one digest");
   return {
     type: type as StrixSpeculationType,
     modelPath,
@@ -476,6 +479,12 @@ function serverArgv(config: StrixSpeculationExperimentConfig, arm: StrixSpeculat
   return argv;
 }
 
+/** The drafter placement digest a speculative external-drafter arm must report; undefined otherwise. */
+export function strixDraftSettingsSha256(config: StrixSpeculationExperimentConfig, arm: StrixSpeculationArm): string | undefined {
+  if (arm.speculation === "none" || config.draft.modelPath === null) return undefined;
+  return hashDraftSettings([["-ngld", String(config.draft.gpuLayers)]]);
+}
+
 export function buildStrixSpeculationRunPlans(config: StrixSpeculationExperimentConfig, outDir: string): StrixSpeculationRunPlan[] {
   const experimentArms = arms(config);
   const outputRoot = resolve(outDir);
@@ -539,7 +548,8 @@ export function mergeStrixSpeculationCycleReports(
         comparable.provenance.draftDepth !== arm.draftDepth ||
         // Each report must carry exactly the reviewed drafter, not merely agree with its siblings.
         comparable.provenance.draftArtifactSha256 !==
-          (arm.speculation === "none" || config.draft.modelSha256 === null ? undefined : config.draft.modelSha256)) {
+          (arm.speculation === "none" || config.draft.modelSha256 === null ? undefined : config.draft.modelSha256) ||
+        comparable.provenance.draftSettingsSha256 !== strixDraftSettingsSha256(config, arm)) {
       throw new Error(`${arm.id} report provenance or fixture digest does not match its reviewed arm`);
     }
     if (canonical !== null && (

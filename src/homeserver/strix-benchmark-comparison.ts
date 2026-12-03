@@ -149,7 +149,7 @@ const ALLOWED_PROVENANCE_FIELDS: Record<StrixComparisonAxis, Set<keyof StrixServ
   quant: new Set(["quant", "modelArtifactSha256", "serverArgsSha256"]),
   kv: new Set(["kvTypeK", "kvTypeV", "serverArgsSha256"]),
   cache: new Set(["cacheRamMiB", "contextCheckpoints", "checkpointMinStep", "cacheIdleSlots", "serverArgsSha256"]),
-  speculation: new Set(["speculation", "draftDepth", "draftArtifactSha256", "serverArgsSha256"]),
+  speculation: new Set(["speculation", "draftDepth", "draftArtifactSha256", "draftSettingsSha256", "serverArgsSha256"]),
   runtime: new Set(["runtimeCommit", "runtimeBinarySha256", "serverArgsSha256"]),
   parallelism: new Set(["parallelism", "serverArgsSha256"]),
 };

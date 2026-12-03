@@ -59,6 +59,8 @@ export interface StrixServerProvenance {
   draftDepth: number | null;
   /** Present only for a speculative arm that loads a separate drafter artifact. */
   draftArtifactSha256?: string;
+  /** hashDraftSettings of the drafter placement flags; present exactly when draftArtifactSha256 is. */
+  draftSettingsSha256?: string;
   cacheRamMiB: number;
   contextCheckpoints: number;
   checkpointMinStep: number;
@@ -69,6 +71,19 @@ export interface StrixServerProvenance {
 export const EXTERNAL_DRAFTER_SPECULATION: ReadonlySet<string> = new Set([
   "draft-simple", "draft-eagle3", "draft-dflash", "draft-dspark", "draft-dflash2", "draft-lilicorr",
 ]);
+/** Every mode provenance may claim; an unknown label must not bypass the drafter rules. */
+export const KNOWN_SPECULATION: ReadonlySet<string> = new Set([
+  "none", "draft-mtp", ...EXTERNAL_DRAFTER_SPECULATION,
+  "ngram-simple", "ngram-map-k", "ngram-map-k4v", "ngram-mod", "ngram-cache",
+]);
+/** llama.cpp names a split GGUF `<stem>-NNNNN-of-NNNNN.gguf`; one digest cannot pin its other shards. */
+export const SPLIT_GGUF_RE = /-\d{5}-of-\d{5}\.gguf$/i;
+
+/** Canonical digest of drafter placement settings (-ngld, -devd, draft KV types), path excluded. */
+export function hashDraftSettings(settings: ReadonlyArray<readonly [string, string]>): string {
+  const canonical = settings.map(([flag, value]) => `${flag}=${value}`).sort();
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
 
 export interface SpeculationSnapshot {
   draftTokens: number;
@@ -269,7 +284,17 @@ export function validateServerProvenance(value: unknown): StrixServerProvenance 
       (typeof serverArgsInvariantSha256 !== "string" || !/^[a-f0-9]{64}$/.test(serverArgsInvariantSha256))) {
     throw new Error("provenance.serverArgsInvariantSha256 must be a lowercase SHA-256 when present");
   }
+  if (!KNOWN_SPECULATION.has(String(record["speculation"]))) {
+    throw new Error(`provenance.speculation must be one of ${[...KNOWN_SPECULATION].join(", ")}`);
+  }
   const draftArtifactSha256 = record["draftArtifactSha256"];
+  const draftSettingsSha256 = record["draftSettingsSha256"];
+  if ((draftArtifactSha256 === undefined) !== (draftSettingsSha256 === undefined)) {
+    throw new Error("provenance.draftArtifactSha256 and draftSettingsSha256 must be present together");
+  }
+  if (draftSettingsSha256 !== undefined && (typeof draftSettingsSha256 !== "string" || !/^[a-f0-9]{64}$/.test(draftSettingsSha256))) {
+    throw new Error("provenance.draftSettingsSha256 must be a lowercase SHA-256 when present");
+  }
   const externalDrafter = EXTERNAL_DRAFTER_SPECULATION.has(String(record["speculation"]));
   if (draftArtifactSha256 !== undefined) {
     if (typeof draftArtifactSha256 !== "string" || !/^[a-f0-9]{64}$/.test(draftArtifactSha256)) {
@@ -302,7 +327,10 @@ export function validateServerProvenance(value: unknown): StrixServerProvenance 
     parallelism: positive("parallelism"),
     speculation: requiredString(record, "speculation"),
     draftDepth: draftDepth as number | null,
-    ...(draftArtifactSha256 === undefined ? {} : { draftArtifactSha256: draftArtifactSha256 as string }),
+    ...(draftArtifactSha256 === undefined ? {} : {
+      draftArtifactSha256: draftArtifactSha256 as string,
+      draftSettingsSha256: draftSettingsSha256 as string,
+    }),
     cacheRamMiB: cacheRamMiB as number,
     contextCheckpoints: nonNegative("contextCheckpoints"),
     checkpointMinStep: nonNegative("checkpointMinStep"),

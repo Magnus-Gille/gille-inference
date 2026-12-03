@@ -93,7 +93,7 @@ function report(
       serverArgsSha256: speculation === "none" ? "d".repeat(64) : "f".repeat(64 - String(draftDepth).length) + String(draftDepth),
       speculation,
       draftDepth,
-      ...(speculation.startsWith("draft-") && speculation !== "draft-mtp" ? { draftArtifactSha256: "7".repeat(64) } : {}),
+      ...(speculation.startsWith("draft-") && speculation !== "draft-mtp" ? { draftArtifactSha256: "7".repeat(64), draftSettingsSha256: "6".repeat(64) } : {}),
     },
     batches,
     summaries,
@@ -166,6 +166,16 @@ describe("Strix speculation policy synthesis", () => {
     );
     expect(slower.cells[0]).toMatchObject({ selection: "direct", speculation: "none", draftDepth: null, serverArgsSha256: "d".repeat(64) });
     expect(slower.cells[0]?.reason).toMatch(/did not beat direct/i);
+  });
+
+  it("names the exact drafter that earned an external-drafter selection", () => {
+    const policy = synthesizeStrixSpeculationPolicy(report("none", null, [100]), [report("draft-dspark", 3, [140])], 0.03);
+    expect(policy.cells[0]).toMatchObject({ selection: "speculative", speculation: "draft-dspark", draftDepth: 3, draftArtifactSha256: "7".repeat(64) });
+    expect(policy.candidateDraftArtifactSha256).toEqual(["7".repeat(64)]);
+    const mtp = synthesizeStrixSpeculationPolicy(report("none", null, [100]), [report("draft-mtp", 2, [140])], 0.03);
+    expect(mtp.cells[0]).not.toHaveProperty("draftArtifactSha256");
+    expect(() => synthesizeStrixSpeculationPolicy(report("none", null, [100]), [report("draft-dpsark", 3, [140])], 0.03))
+      .toThrow(/speculation must be one of/);
   });
 
   it("fails closed when quality regresses or acceptance is unobservable", () => {

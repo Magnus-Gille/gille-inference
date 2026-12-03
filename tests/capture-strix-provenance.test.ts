@@ -1,3 +1,4 @@
+import { hashDraftSettings } from "../src/homeserver/strix-server-benchmark.js";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -102,7 +103,8 @@ describe("capture Strix provenance", () => {
     });
     const base = ["llama-server", "-m", "/models/target.gguf", "-ngl", "999"];
     const spec = [...base, "-md", "/models/dspark.gguf", "-ngld", "99", "--spec-type", "draft-dspark", "--spec-draft-n-max", "3"];
-    const deps = (proc: string[], write = vi.fn(), stderr = vi.fn()) => ({
+    const deps = (proc: string[], write = vi.fn(), stderr = vi.fn(), sameView = true) => ({
+      sameFilesystemView: () => sameView,
       hashFile: async (path: string) => path.includes("dspark") ? "2".repeat(64) : path.includes("models") ? "a".repeat(64) : "c".repeat(64),
       readProcExe: () => "/opt/llama-server",
       readProcArgs: () => Buffer.from([...proc, ""].join("\0")),
@@ -115,6 +117,21 @@ describe("capture Strix provenance", () => {
     const write = vi.fn();
     expect(await runCaptureStrixProvenance([...draftArgv, "--draft-artifact", "/models/dspark.gguf"], deps(spec, write))).toBe(0);
     expect(write.mock.calls[0]![1] as string).toContain('"draftArtifactSha256": "' + "2".repeat(64));
+    expect(write.mock.calls[0]![1] as string).toContain(`"draftSettingsSha256": "${hashDraftSettings([["-ngld", "99"]])}"`);
+    // Alias spellings of a drafter setting canonicalize to the same settings digest.
+    const aliasWrite = vi.fn();
+    const aliased = spec.map((value) => value === "-ngld" ? "--gpu-layers-draft" : value);
+    expect(await runCaptureStrixProvenance([...draftArgv, "--draft-artifact", "/models/dspark.gguf"], deps(aliased, aliasWrite))).toBe(0);
+    expect(JSON.parse(aliasWrite.mock.calls[0]![1] as string).draftSettingsSha256).toBe(hashDraftSettings([["-ngld", "99"]]));
+
+    const otherView = vi.fn();
+    expect(await runCaptureStrixProvenance([...draftArgv, "--draft-artifact", "/models/dspark.gguf"], deps(spec, vi.fn(), otherView, false))).toBe(1);
+    expect(otherView).toHaveBeenCalledWith(expect.stringMatching(/mount namespace/));
+
+    const split = vi.fn();
+    const splitSpec = spec.map((value) => value === "/models/dspark.gguf" ? "/models/dspark-00001-of-00002.gguf" : value);
+    expect(await runCaptureStrixProvenance([...draftArgv, "--draft-artifact", "/models/dspark-00001-of-00002.gguf"], deps(splitSpec, vi.fn(), split))).toBe(1);
+    expect(split).toHaveBeenCalledWith(expect.stringMatching(/split GGUF/));
 
     const undeclared = vi.fn();
     expect(await runCaptureStrixProvenance(draftArgv, deps(spec, vi.fn(), undeclared))).toBe(1);

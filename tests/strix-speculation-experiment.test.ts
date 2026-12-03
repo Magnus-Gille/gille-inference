@@ -23,6 +23,7 @@ import {
   executeStrixSpeculationExperiment,
   mergeStrixSpeculationCycleReports,
   parseStrixSpeculationExperimentArgs,
+  strixDraftSettingsSha256,
   validateStrixSpeculationExperimentConfig,
 } from "../src/homeserver/strix-speculation-experiment.js";
 
@@ -266,6 +267,7 @@ describe("Strix speculation experiment contract", () => {
     expect(() => validateStrixSpeculationExperimentConfig(withDraft({ ...valid, type: "ngram-simple" }))).toThrow(/draft.type/);
     expect(() => validateStrixSpeculationExperimentConfig(withDraft({ ...valid, modelPath: "/models/qwen38.gguf" }))).toThrow(/separate artifact/);
     expect(() => validateStrixSpeculationExperimentConfig(withDraft({ ...valid, type: "draft-mtp" }))).toThrow(/must be null/);
+    expect(() => validateStrixSpeculationExperimentConfig(withDraft({ ...valid, modelPath: "/models/dspark-00001-of-00002.gguf" }))).toThrow(/split drafters/);
     expect(validateStrixSpeculationExperimentConfig(withDraft({ type: "draft-mtp", modelPath: null, modelSha256: null, gpuLayers: null })).draft.type).toBe("draft-mtp");
     for (const flag of ["-md", "--model-draft", "-ngld", "--gpu-layers-draft", "-devd", "-ctkd"]) {
       const raw = fixture() as any;
@@ -414,6 +416,8 @@ describe("Strix speculation experiment contract", () => {
       const report = cycleReport(plan.serverArgsSha256, "draft-dspark", 1, 1_000, plan.serverArgsInvariantSha256) as any;
       if (digest === undefined) delete report.provenance.draftArtifactSha256;
       else report.provenance.draftArtifactSha256 = digest;
+      if (digest === undefined) delete report.provenance.draftSettingsSha256;
+      else report.provenance.draftSettingsSha256 = strixDraftSettingsSha256(config, plan.arm);
       return { cycle, armId: plan.arm.id, report };
     });
     expect(mergeStrixSpeculationCycleReports(config, plan.arm, cycles("1".repeat(64))).provenance.draftArtifactSha256).toBe("1".repeat(64));
@@ -424,6 +428,7 @@ describe("Strix speculation experiment contract", () => {
     const directCycles = [0, 1, 2].map((cycle) => {
       const report = cycleReport(direct.serverArgsSha256, "none", null, 1_000, direct.serverArgsInvariantSha256) as any;
       report.provenance.draftArtifactSha256 = "1".repeat(64);
+      report.provenance.draftSettingsSha256 = "4".repeat(64);
       return { cycle, armId: direct.arm.id, report };
     });
     expect(() => mergeStrixSpeculationCycleReports(config, direct.arm, directCycles)).toThrow(/separate drafter/);

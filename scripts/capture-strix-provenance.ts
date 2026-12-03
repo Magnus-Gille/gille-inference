@@ -6,7 +6,12 @@ import { release as kernelRelease } from "node:os";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { validateServerProvenance, type StrixServerProvenance } from "../src/homeserver/strix-server-benchmark.js";
+import {
+  hashDraftSettings,
+  SPLIT_GGUF_RE,
+  validateServerProvenance,
+  type StrixServerProvenance,
+} from "../src/homeserver/strix-server-benchmark.js";
 
 interface CaptureArgs {
   pid: number;
@@ -42,6 +47,19 @@ interface Dependencies {
   write: (path: string, content: string) => void;
   stdout: (line: string) => void;
   stderr: (line: string) => void;
+  /** True when capture sees the same mount namespace and root as the server process. */
+  sameFilesystemView?: (pid: number) => boolean;
+}
+
+function sameFilesystemView(pid: number): boolean {
+  try {
+    if (readlinkSync(`/proc/${pid}/ns/mnt`, "utf8") !== readlinkSync("/proc/self/ns/mnt", "utf8")) return false;
+    const target = statSync(`/proc/${pid}/root`, { bigint: true });
+    const self = statSync("/", { bigint: true });
+    return target.dev === self.dev && target.ino === self.ino;
+  } catch {
+    return false;
+  }
 }
 
 function nextValue(argv: string[], index: number, flag: string): string {
@@ -144,12 +162,19 @@ const DRAFT_VALUE_FLAGS = new Set([
   "-ctvd", "--cache-type-v-draft", "--spec-draft-type-v",
 ]);
 const ALL_SPECULATION_VALUE_FLAGS = new Set([...SPECULATION_VALUE_FLAGS, ...DRAFT_VALUE_FLAGS]);
+const DRAFT_SETTING_ALIASES = new Map<string, string>([
+  ["-ngld", "-ngld"], ["--gpu-layers-draft", "-ngld"], ["--n-gpu-layers-draft", "-ngld"], ["--spec-draft-ngl", "-ngld"],
+  ["-devd", "-devd"], ["--device-draft", "-devd"], ["--spec-draft-device", "-devd"],
+  ["-ctkd", "-ctkd"], ["--cache-type-k-draft", "-ctkd"], ["--spec-draft-type-k", "-ctkd"],
+  ["-ctvd", "-ctvd"], ["--cache-type-v-draft", "-ctvd"], ["--spec-draft-type-v", "-ctvd"],
+]);
 
 interface ObservedSpeculationArgs {
   invariantSha256: string;
   speculation: string | null;
   draftDepth: number | null;
   draftModel: string | null;
+  draftSettingsSha256: string;
 }
 
 function analyzeServerArgs(procArgs: Buffer): ObservedSpeculationArgs {
@@ -162,7 +187,7 @@ function analyzeServerArgs(procArgs: Buffer): ObservedSpeculationArgs {
     const inlineFlag = [...ALL_SPECULATION_VALUE_FLAGS].find((flag) => token.startsWith(`${flag}=`));
     const flag = inlineFlag ?? (ALL_SPECULATION_VALUE_FLAGS.has(token) ? token : null);
     if (flag !== null) {
-      const alias = DRAFT_MODEL_FLAGS.has(flag) ? "-md" : flag;
+      const alias = DRAFT_MODEL_FLAGS.has(flag) ? "-md" : DRAFT_SETTING_ALIASES.get(flag) ?? flag;
       if (speculationValues.has(alias)) throw new Error(`duplicate speculation argument: ${flag}`);
       const value = inlineFlag === undefined ? argv[index + 1] : token.slice(flag.length + 1);
       if (value === undefined || value === "" || (inlineFlag === undefined && value.startsWith("--"))) {
@@ -187,6 +212,9 @@ function analyzeServerArgs(procArgs: Buffer): ObservedSpeculationArgs {
     speculation: speculationValues.get("--spec-type") ?? null,
     draftDepth,
     draftModel: speculationValues.get("-md") ?? null,
+    draftSettingsSha256: hashDraftSettings([...new Set(DRAFT_SETTING_ALIASES.values())]
+      .filter((flag) => speculationValues.has(flag))
+      .map((flag) => [flag, speculationValues.get(flag)!] as const)),
   };
 }
 
@@ -257,6 +285,15 @@ export async function runCaptureStrixProvenance(argv: string[], deps: Dependenci
     if (args.draftArtifact !== observedSpeculation.draftModel) {
       throw new Error("declared --draft-artifact does not match the drafter in the captured process argv");
     }
+    if (args.draftArtifact !== null) {
+      if (SPLIT_GGUF_RE.test(args.draftArtifact)) {
+        throw new Error("captured drafter is a split GGUF; one digest cannot pin its other shards");
+      }
+      // An absolute path only names the same bytes when capture shares the server's mount view.
+      if (!(deps.sameFilesystemView ?? sameFilesystemView)(args.pid)) {
+        throw new Error("capture does not share the server's mount namespace and root; drafter path is ambiguous");
+      }
+    }
     const provenance: StrixServerProvenance = validateServerProvenance({
       schemaVersion: 1,
       modelArtifactSha256: await deps.hashFile(args.modelArtifact),
@@ -278,7 +315,10 @@ export async function runCaptureStrixProvenance(argv: string[], deps: Dependenci
       parallelism: args.parallelism,
       speculation: args.speculation,
       draftDepth: args.draftDepth,
-      ...(args.draftArtifact === null ? {} : { draftArtifactSha256: await deps.hashFile(args.draftArtifact) }),
+      ...(args.draftArtifact === null ? {} : {
+        draftArtifactSha256: await deps.hashFile(args.draftArtifact),
+        draftSettingsSha256: observedSpeculation.draftSettingsSha256,
+      }),
       cacheRamMiB: args.cacheRamMiB,
       contextCheckpoints: args.contextCheckpoints,
       checkpointMinStep: args.checkpointMinStep,

@@ -88,6 +88,7 @@ describe("Strix benchmark comparison", () => {
         speculation: "draft-dspark",
         draftDepth: 3,
         draftArtifactSha256: "2".repeat(64),
+        draftSettingsSha256: "4".repeat(64),
       },
     });
     expect(compareStrixServerReports(control, candidate, "speculation").axis).toBe("speculation");
@@ -100,10 +101,21 @@ describe("Strix benchmark comparison", () => {
     expect(compareStrixServerReports(runtimeControl, report({
       provenance: { ...runtimeCandidate.provenance, draftArtifactSha256: "2".repeat(64) },
     }), "runtime").axis).toBe("runtime");
+    // Same drafter bytes but different offload (-ngld) is not a runtime-only change.
+    expect(() => compareStrixServerReports(runtimeControl, report({
+      provenance: { ...runtimeCandidate.provenance, draftArtifactSha256: "2".repeat(64), draftSettingsSha256: "5".repeat(64) },
+    }), "runtime")).toThrow(/draftSettingsSha256/);
+    // An unknown (e.g. misspelled) mode cannot bypass the drafter digest rules.
+    const { draftArtifactSha256: _a, draftSettingsSha256: _s, ...bare } = candidate.provenance;
+    expect(() => compareStrixServerReports(control, report({ provenance: { ...bare, speculation: "draft-dpsark" } }), "speculation"))
+      .toThrow(/speculation must be one of/);
+    expect(() => compareStrixServerReports(control, report({
+      provenance: { ...candidate.provenance, draftSettingsSha256: undefined },
+    }), "speculation")).toThrow(/present together/);
     expect(() => compareStrixServerReports(report({
-      provenance: { ...provenance, draftArtifactSha256: "2".repeat(64) },
+      provenance: { ...provenance, draftArtifactSha256: "2".repeat(64), draftSettingsSha256: "4".repeat(64) },
     }), candidate, "speculation")).toThrow(/requires an enabled speculative arm/);
-    const { draftArtifactSha256: _omitted, ...withoutDigest } = candidate.provenance;
+    const { draftArtifactSha256: _omitted, draftSettingsSha256: _settings, ...withoutDigest } = candidate.provenance;
     expect(() => compareStrixServerReports(control, report({ provenance: withoutDigest }), "speculation"))
       .toThrow(/draftArtifactSha256 is required for draft-dspark/);
     expect(() => compareStrixServerReports(control, report({
