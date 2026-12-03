@@ -50,27 +50,40 @@ git clone https://github.com/Magnus-Gille/gille-inference.git ~/work/gille-infer
 
 ### OS boundary check
 
-Run as the admin user after creating the account. It tests access to the protected files and
-directories themselves, never prints contents, and fails closed: an unexpected access **or** an
-inconclusive result (missing identity, missing path, failing `sudo`) aborts the installation.
+Run as the admin user after creating the account. It asserts, under the service identity, that
+each protected path is **not** readable/traversable, never prints contents, and exits non-zero on
+an unexpected access **or** any inconclusive result (missing identity or path, `sudo` failure).
+Do not continue unless it prints `boundary OK` and exits 0.
 
 ```sh
+#!/bin/bash
 set -u
 fail=0
-[ "$(id -nG claude-op)" = "claude-op" ] || { echo "ABORT: claude-op has extra groups"; fail=1; }
-sudo -u claude-op true || { echo "ABORT: cannot run checks as claude-op"; fail=1; }
+probe() {  # $1 = test flag, $2 = path; exit 20 = denied (good), 10 = allowed, else inconclusive
+  sudo -n -u claude-op /bin/sh -c 'if test "$1" "$2"; then exit 10; else exit 20; fi' _ "$1" "$2"
+}
+check() {  # $1 = flag, $2 = path, $3 = label
+  probe "$1" "$2"; rc=$?
+  case $rc in
+    20) ;;
+    10) echo "ACCESSIBLE ($3): $2"; fail=1 ;;
+    *)  echo "INCONCLUSIVE (rc=$rc): $2"; fail=1 ;;
+  esac
+}
+[ "$(id -nG claude-op 2>/dev/null)" = "claude-op" ] || { echo "claude-op missing or has extra groups"; fail=1; }
 for f in /etc/gille-inference/gateway/gateway.env; do
-  sudo test -f "$f" || { echo "INCONCLUSIVE: $f missing"; fail=1; continue; }
-  sudo -u claude-op test -r "$f" && { echo "ACCESSIBLE: $f"; fail=1; }
+  sudo -n test -f "$f" || { echo "INCONCLUSIVE: $f missing"; fail=1; continue; }
+  check -r "$f" read
 done
 for d in /etc/gille-inference/gateway /var/lib/gille-inference/gateway/data \
          /var/lib/gille-inference/routing /var/lib/gille-inference-accounted \
          /home/magnus/home-server-eval; do
-  sudo test -d "$d" || { echo "INCONCLUSIVE: $d missing"; fail=1; continue; }
-  sudo -u claude-op test -r "$d" && { echo "LISTABLE: $d"; fail=1; }
-  sudo -u claude-op test -x "$d" && { echo "TRAVERSABLE: $d"; fail=1; }
+  sudo -n test -d "$d" || { echo "INCONCLUSIVE: $d missing"; fail=1; continue; }
+  check -r "$d" list
+  check -x "$d" traverse
 done
-[ "$fail" = 0 ] && echo "boundary OK" || echo "ABORT: do not continue"
+[ "$fail" = 0 ] || { echo "ABORT: do not continue"; exit 1; }
+echo "boundary OK"
 ```
 
 Adjust the path list to the host's actual layout (gateway env file and the state root written by
@@ -80,12 +93,15 @@ removed from the list deliberately, not skipped.
 ### Managed settings (root-owned)
 
 Put the policy in Claude Code's managed settings file, `/etc/claude-code/managed-settings.json`
-(`root:root 0644`), which takes precedence over user and project settings and cannot be edited by
-`claude-op`. Use the key that disables auto mode where the installed Claude Code version supports
-it (check its settings documentation); if none exists, record that and rely on the acceptance check.
+(`root:root 0644`). It takes precedence over user and project settings and `claude-op` cannot edit
+it. `allowManagedPermissionRulesOnly` makes Claude Code ignore allow/ask/deny rules from user,
+project or local settings, so a repository or session cannot add an `allow` rule that skips the
+prompt. If the installed version has a managed key that disables auto mode, set it too; acceptance
+check 4 is required either way.
 
 ```json
 {
+  "allowManagedPermissionRulesOnly": true,
   "permissions": {
     "defaultMode": "default",
     "disableBypassPermissionsMode": "disable",
@@ -104,25 +120,66 @@ it (check its settings documentation); if none exists, record that and rely on t
 }
 ```
 
-### Loopback isolation (prerequisite)
+### Loopback isolation (prerequisite, enforced at every start)
 
 Without it, `claude-op` can open TCP connections to loopback services, including the model backend
 the gateway fronts, bypassing gateway admission and the durable GPU lease; deny rules on `curl`
-only cover the obvious command. Install a UID-keyed rule **before** the first start. Example with
-nftables (persist it in the host's nftables configuration; adjust the gateway port):
+only cover the obvious command. The rule is loaded by a root system unit, and the user unit refuses
+to start unless that unit is active, so a reboot where the rule failed to load leaves Remote
+Control offline instead of unconfined.
 
-```sh
-sudo nft add table inet claude_op
-sudo nft add chain inet claude_op out '{ type filter hook output priority 0; policy accept; }'
-sudo nft add rule inet claude_op out meta skuid claude-op oifname lo tcp dport != 8080 reject
+`/etc/claude-op/firewall.nft` (`root:root 0644`; adjust the gateway port):
+
+```
+table inet claude_op
+delete table inet claude_op
+table inet claude_op {
+  chain out {
+    type filter hook output priority 0; policy accept;
+    meta skuid "claude-op" oifname "lo" tcp dport != 8080 reject
+  }
+}
 ```
 
-Verify under the service identity without sending an inference request: a TCP connect to the
-backend port must be refused, and the gateway health endpoint must still answer.
+`/etc/systemd/system/claude-op-firewall.service`:
+
+```ini
+[Unit]
+Description=Loopback isolation for claude-op
+After=nftables.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/claude-op/firewall.nft
+ExecStop=/usr/sbin/nft delete table inet claude_op
+[Install]
+WantedBy=multi-user.target
+```
 
 ```sh
-sudo -u claude-op bash -c 'exec 3<>/dev/tcp/127.0.0.1/8091' && echo "ABORT: backend reachable"
-sudo -u claude-op curl -fsS -o /dev/null http://127.0.0.1:8080/healthz && echo "gateway reachable"
+sudo systemctl daemon-reload && sudo systemctl enable --now claude-op-firewall
+```
+
+Verify without sending an inference request. The admin identity must be able to connect to the
+backend port (this proves it is listening, so a refusal for `claude-op` means the rule and not a
+dead backend), `claude-op` must be refused, and the gateway health URL must answer. Set
+`HEALTH_URL` to the gateway's configured health URL (the same value as `gateway_health_url` in
+`scripts/service-isolation.sh`; loopback `http://127.0.0.1:8080/healthz` only if the gateway binds
+it).
+
+```sh
+#!/bin/bash
+set -u
+BACKEND=8091
+: "${HEALTH_URL:?set HEALTH_URL to the gateway health URL}"
+timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$BACKEND" \
+  || { echo "INCONCLUSIVE: backend not listening for the admin user"; exit 1; }
+if sudo -n -u claude-op timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$BACKEND" 2>/dev/null; then
+  echo "ABORT: backend reachable as claude-op"; exit 1
+fi
+sudo -n -u claude-op curl -fsS -o /dev/null "$HEALTH_URL" \
+  || { echo "ABORT: gateway not reachable as claude-op"; exit 1; }
+echo "loopback OK"
 ```
 
 The gateway is reachable on purpose; requests through it still need a key and pass admission.
@@ -154,6 +211,7 @@ Description=Claude remote-control (m5)
 Type=forking
 WorkingDirectory=%h/work/gille-inference
 Environment=TERM=xterm-256color
+ExecStartPre=/usr/bin/systemctl is-active --quiet claude-op-firewall.service
 ExecStart=/usr/bin/tmux -L claude-rc new-session -d -s rc %h/.local/bin/claude remote-control --name m5 --spawn worktree --capacity 3 --no-create-session-in-dir --permission-mode default
 ExecStop=/usr/bin/tmux -L claude-rc kill-server
 Restart=always
@@ -183,7 +241,14 @@ keep the server alive and hide the exit from systemd.
 - **Re-login:** when the subscription login expires, run `claude auth login` as `claude-op`, then
   restart the unit.
 - **Network loss:** server mode exits after roughly ten minutes offline; the unit restarts it.
-- **Removal:** stop the unit, then `sudo loginctl disable-linger claude-op && sudo userdel -r claude-op`.
+- **Removal:** finish open sessions, then as `claude-op` run
+  `systemctl --user disable --now claude-rc`, and as the admin user:
+  `sudo loginctl disable-linger claude-op`,
+  `sudo systemctl disable --now claude-op-firewall` (its stop removes the nftables table),
+  `sudo rm /etc/systemd/system/claude-op-firewall.service /etc/claude-op/firewall.nft`,
+  `sudo rm /etc/claude-code/managed-settings.json` (host-wide; keep it if other Claude Code users
+  rely on it), `sudo systemctl daemon-reload`, and finally `sudo userdel -r claude-op`. Remove the
+  account last so no later account inherits the UID while the rule is loaded.
 
 ### Terminal type
 
@@ -197,14 +262,14 @@ change.)
 The installation is accepted only when all of these hold:
 
 1. OS boundary check prints `boundary OK`.
-2. Loopback check: backend connect refused, gateway reachable.
+2. Loopback check prints `loopback OK` and exits 0.
 3. Managed settings are `root:root 0644` and `claude-op` cannot write them.
 4. From a project thread, a session on the host asking to create a harmless file in its worktree
-   waits for approval in the app; a session cannot be started in an auto or bypass mode.
+   waits for approval in the app, also with a conflicting project-scope `allow` rule for `Edit`
+   present in the checkout; a session cannot be started in an auto or bypass mode.
 5. `Bash(curl *localhost*)` and `Bash(curl *127.0.0.1*)` are refused by Claude Code.
 6. After `systemctl --user restart claude-rc` the host reappears as a Remote Control environment.
+7. With `claude-op-firewall` stopped, `claude-rc` refuses to start (then start the firewall unit
+   again and confirm `claude-rc` recovers).
 
-Status on 2026-12-03: the host appeared as its own environment and a project-thread session ran as
-`claude-op` in an isolated worktree, with a read of the gateway env file refused by Claude Code (a
-defence-in-depth check only). No GPU, service or container was touched (an evaluation window was
-running). Checks 1–5 and the managed settings/loopback prerequisites are tracked in `INFER-540`.
+Deployment status and dated evidence are recorded in the operations tracker, not here.
