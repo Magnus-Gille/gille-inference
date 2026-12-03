@@ -21,10 +21,11 @@ stays content-blind" and "Secrets and live state never enter Git").
 | Account | Dedicated system user (here `claude-op`), only its own group. Not in `sudo`, `gille-gateway`, `render`, `video`, `docker` or `lxd`. Home `0750`. Lingering enabled. |
 | Authority | No sudo. Root operations (GPU lease, deploys, service restarts, user/package changes) stay on the owner route. |
 | Authentication | The owner's claude.ai subscription via `claude auth login`. Remote Control rejects API keys, `CLAUDE_CODE_OAUTH_TOKEN` and `setup-token`; do not set `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` or `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` for the account. |
-| Approvals | `--permission-mode default`: file edits and non-read-only shell commands are forwarded to the owner's app and wait for an answer. Reads/searches inside the working tree and Claude Code's built-in read-only commands run **without** a prompt. Approval is therefore not the boundary for reads; OS permissions are. |
+| Approvals | `--permission-mode default`, with deny rules and the disabled bypass/auto modes in a **root-owned managed settings file** that sessions cannot edit. File edits and non-read-only shell commands are forwarded to the owner's app and wait for an answer. Reads/searches inside the working tree and Claude Code's built-in read-only commands run **without** a prompt, so approval is not the boundary for reads; OS permissions are. A client that starts a session in an auto mode must be refused by the managed settings; this is an acceptance check, not an assumption. |
+| Subscription credential | Stored by `claude auth login` under `~/.claude` of `claude-op`, the same identity that runs session tools. Filesystem ownership therefore does not protect it from an approved command. Accepted residual risk: the token is the owner's revocable subscription login, it grants no gateway, owner-key or root authority, and a deny rule blocks the direct read path. Revoke it from claude.ai account settings if a session is suspected of misuse. |
 | Isolation between sessions | `--spawn worktree --capacity 3 --no-create-session-in-dir`: every session is created on demand in its own git worktree; no session runs in the base checkout. |
 | Secrets and live state | OS permissions are the boundary, verified under the service identity at install (see "OS boundary check"). Claude Code `permissions.deny` is defence in depth only. |
-| Network | The Remote Control transport is outbound HTTPS only, with no inbound port. Tools run as `claude-op` are **not** network-confined: they can reach loopback services, including the model backend behind the gateway, without gateway admission or the GPU lease. See "Known gap: loopback". |
+| Network | The Remote Control transport is outbound HTTPS only, with no inbound port. An OS firewall rule keyed on the `claude-op` UID rejects loopback TCP except the gateway port, so tools cannot reach the model backend around gateway admission or the GPU lease. This is a **prerequisite** for starting the service (see "Loopback isolation"). |
 | Supervision | systemd **user** unit that starts the server in a **dedicated** tmux socket, `Restart=always`. |
 
 All invariants in `AGENTS.md` still apply: the serial GPU and its lease, controlled-evaluation
@@ -49,23 +50,45 @@ git clone https://github.com/Magnus-Gille/gille-inference.git ~/work/gille-infer
 
 ### OS boundary check
 
-Run as the admin user after creating the account and **abort the installation if any command
-succeeds**. These test access only; they never print contents.
+Run as the admin user after creating the account. It tests access to the protected files and
+directories themselves, never prints contents, and fails closed: an unexpected access **or** an
+inconclusive result (missing identity, missing path, failing `sudo`) aborts the installation.
 
 ```sh
-for p in /etc/gille-inference/gateway /var/lib/gille-inference /var/lib/gille-inference-accounted \
-         /home/magnus/home-server-eval; do
-  sudo -u claude-op test -r "$p" -a -x "$p" && echo "ACCESSIBLE: $p"
+set -u
+fail=0
+[ "$(id -nG claude-op)" = "claude-op" ] || { echo "ABORT: claude-op has extra groups"; fail=1; }
+sudo -u claude-op true || { echo "ABORT: cannot run checks as claude-op"; fail=1; }
+for f in /etc/gille-inference/gateway/gateway.env; do
+  sudo test -f "$f" || { echo "INCONCLUSIVE: $f missing"; fail=1; continue; }
+  sudo -u claude-op test -r "$f" && { echo "ACCESSIBLE: $f"; fail=1; }
 done
-id claude-op   # must show only the claude-op group
+for d in /etc/gille-inference/gateway /var/lib/gille-inference/gateway/data \
+         /var/lib/gille-inference/routing /var/lib/gille-inference-accounted \
+         /home/magnus/home-server-eval; do
+  sudo test -d "$d" || { echo "INCONCLUSIVE: $d missing"; fail=1; continue; }
+  sudo -u claude-op test -r "$d" && { echo "LISTABLE: $d"; fail=1; }
+  sudo -u claude-op test -x "$d" && { echo "TRAVERSABLE: $d"; fail=1; }
+done
+[ "$fail" = 0 ] && echo "boundary OK" || echo "ABORT: do not continue"
 ```
 
-`~/.claude/settings.json` (mode `0600`):
+Adjust the path list to the host's actual layout (gateway env file and the state root written by
+`migrate_gateway_state` in `scripts/service-isolation.sh`); a path that does not exist must be
+removed from the list deliberately, not skipped.
+
+### Managed settings (root-owned)
+
+Put the policy in Claude Code's managed settings file, `/etc/claude-code/managed-settings.json`
+(`root:root 0644`), which takes precedence over user and project settings and cannot be edited by
+`claude-op`. Use the key that disables auto mode where the installed Claude Code version supports
+it (check its settings documentation); if none exists, record that and rely on the acceptance check.
 
 ```json
 {
   "permissions": {
     "defaultMode": "default",
+    "disableBypassPermissionsMode": "disable",
     "deny": [
       "Read(//etc/gille-inference/**)", "Edit(//etc/gille-inference/**)",
       "Read(//var/lib/gille-inference/**)", "Edit(//var/lib/gille-inference/**)",
@@ -73,12 +96,37 @@ id claude-op   # must show only the claude-op group
       "Read(//home/magnus/home-server-eval/**)", "Edit(//home/magnus/home-server-eval/**)",
       "Read(**/.env)", "Edit(**/.env)",
       "Read(**/*.key)", "Edit(**/*.key)",
-      "Bash(sudo:*)",
-      "Bash(curl:*127.0.0.1*)", "Bash(curl:*localhost*)"
+      "Read(~/.claude/.credentials.json)", "Edit(~/.claude/.credentials.json)",
+      "Bash(sudo *)",
+      "Bash(curl *127.0.0.1*)", "Bash(curl *localhost*)"
     ]
   }
 }
 ```
+
+### Loopback isolation (prerequisite)
+
+Without it, `claude-op` can open TCP connections to loopback services, including the model backend
+the gateway fronts, bypassing gateway admission and the durable GPU lease; deny rules on `curl`
+only cover the obvious command. Install a UID-keyed rule **before** the first start. Example with
+nftables (persist it in the host's nftables configuration; adjust the gateway port):
+
+```sh
+sudo nft add table inet claude_op
+sudo nft add chain inet claude_op out '{ type filter hook output priority 0; policy accept; }'
+sudo nft add rule inet claude_op out meta skuid claude-op oifname lo tcp dport != 8080 reject
+```
+
+Verify under the service identity without sending an inference request: a TCP connect to the
+backend port must be refused, and the gateway health endpoint must still answer.
+
+```sh
+sudo -u claude-op bash -c 'exec 3<>/dev/tcp/127.0.0.1/8091' && echo "ABORT: backend reachable"
+sudo -u claude-op curl -fsS -o /dev/null http://127.0.0.1:8080/health && echo "gateway reachable"
+```
+
+The gateway is reachable on purpose; requests through it still need a key and pass admission.
+`claude-op` holds no gateway key by default.
 
 ### First start and workspace trust
 
@@ -128,7 +176,9 @@ keep the server alive and hide the exit from systemd.
 ## Operation
 
 - **Status:** `systemctl --user status claude-rc` and `tmux -L claude-rc attach -t rc` as `claude-op`.
-- **Stop:** `systemctl --user disable --now claude-rc`. Sessions go offline; nothing else changes.
+- **Stop or reboot:** with `--no-create-session-in-dir`, stopping the server archives its sessions
+  and they are not resumed when it starts again. Finish or hand over work in open sessions before
+  `systemctl --user disable --now claude-rc`, a unit restart or a planned reboot.
 - **Update:** Claude Code auto-updates under `~/.local`; restart the unit after a major update.
 - **Re-login:** when the subscription login expires, run `claude auth login` as `claude-op`, then
   restart the unit.
@@ -142,20 +192,19 @@ refuses with `missing or unsuitable terminal`. Use `export TERM=xterm-256color` 
 unprivileged `tic` installs the entry only for the user who runs it; a system-wide entry is a root
 change.)
 
-## Known gap: loopback
+## Acceptance
 
-`claude-op` can open TCP connections to loopback services, including the model backend that the
-gateway fronts, which bypasses gateway admission and the durable GPU lease. The `curl` deny rules
-above only cover the obvious command and an approved shell command could still reach it. Until an
-OS-level rule (for example an nftables `meta skuid` drop for `claude-op` to loopback service
-ports) is installed and verified, sessions on this host must not issue inference or load requests
-directly; use the gateway with a scoped key, inside an approved envelope where the GPU is
-involved. Tracked as a follow-up to `INFER-540`.
+The installation is accepted only when all of these hold:
 
-## Acceptance (2026-12-03)
+1. OS boundary check prints `boundary OK`.
+2. Loopback check: backend connect refused, gateway reachable.
+3. Managed settings are `root:root 0644` and `claude-op` cannot write them.
+4. From a project thread, a session on the host asking to create a harmless file in its worktree
+   waits for approval in the app; a session cannot be started in an auto or bypass mode.
+5. `Bash(curl *localhost*)` and `Bash(curl *127.0.0.1*)` are refused by Claude Code.
+6. After `systemctl --user restart claude-rc` the host reappears as a Remote Control environment.
 
-- The host appears as its own Remote Control environment.
-- A project-thread session ran as `claude-op` in an isolated worktree.
-- A read of the gateway env file was denied by Claude Code before execution (defence in depth
-  only; the OS boundary check above is the acceptance criterion).
-- No GPU, service or container was touched during setup (an evaluation window was running).
+Status on 2026-12-03: the host appeared as its own environment and a project-thread session ran as
+`claude-op` in an isolated worktree, with a read of the gateway env file refused by Claude Code (a
+defence-in-depth check only). No GPU, service or container was touched (an evaluation window was
+running). Checks 1–5 and the managed settings/loopback prerequisites are tracked in `INFER-540`.
