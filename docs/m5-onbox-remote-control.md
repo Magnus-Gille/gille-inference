@@ -122,7 +122,7 @@ backend port must be refused, and the gateway health endpoint must still answer.
 
 ```sh
 sudo -u claude-op bash -c 'exec 3<>/dev/tcp/127.0.0.1/8091' && echo "ABORT: backend reachable"
-sudo -u claude-op curl -fsS -o /dev/null http://127.0.0.1:8080/health && echo "gateway reachable"
+sudo -u claude-op curl -fsS -o /dev/null http://127.0.0.1:8080/healthz && echo "gateway reachable"
 ```
 
 The gateway is reachable on purpose; requests through it still need a key and pass admission.
