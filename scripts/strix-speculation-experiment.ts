@@ -1,5 +1,5 @@
 #!/usr/bin/env tsx
-/** Exact-artifact, Latin-rotated direct/native-MTP qualification inside maintenance:run. */
+/** Exact-artifact, Latin-rotated direct/speculative (native MTP or one hashed drafter) qualification inside maintenance:run. */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
@@ -13,6 +13,8 @@ import {
   executeStrixSpeculationExperiment,
   mergeStrixSpeculationCycleReports,
   parseStrixSpeculationExperimentArgs,
+  STRIX_NO_THRESHOLDS_SHA256,
+  strixDraftSettingsSha256,
   validateStrixSpeculationExperimentConfig,
   type StrixMergedSpeculationReport,
   type StrixSpeculationExperimentConfig,
@@ -169,6 +171,17 @@ export async function preflightStrixSpeculationArtifacts(
     ["fixtures", config.benchmark.fixturesPath, config.benchmark.fixturesSha256],
   ];
   if (config.model.mmprojPath !== null) artifacts.push(["mmproj", config.model.mmprojPath, config.model.mmprojSha256!]);
+  if (config.draft.modelPath !== null) artifacts.push(["draftModel", config.draft.modelPath, config.draft.modelSha256!]);
+  // Lexical aliases, symlinks and hard links of one file must not count as separate model artifacts.
+  const modelFiles = new Map<string, string>();
+  for (const [label, path] of artifacts) {
+    if (label !== "model" && label !== "mmproj" && label !== "draftModel") continue;
+    const stat = statSync(path);
+    const identity = `${stat.dev}:${stat.ino}`;
+    const previous = modelFiles.get(identity);
+    if (previous !== undefined) throw new Error(`${label} is the same file as ${previous}`);
+    modelFiles.set(identity, label);
+  }
   const hashes: Record<string, string> = {};
   for (const [label, path, expected] of artifacts) {
     checkBudget();
@@ -301,6 +314,11 @@ function provenance(config: StrixSpeculationExperimentConfig, plan: StrixSpecula
     parallelism: config.server.parallelism,
     speculation: plan.arm.speculation,
     draftDepth: plan.arm.draftDepth,
+    ...(plan.arm.speculation === "none" || config.draft.modelSha256 === null ? {} : {
+      draftArtifactSha256: config.draft.modelSha256,
+      draftSettingsSha256: strixDraftSettingsSha256(config, plan.arm),
+    }),
+    speculationThresholdsSha256: STRIX_NO_THRESHOLDS_SHA256,
     cacheRamMiB: config.server.cacheRamMiB,
     contextCheckpoints: config.server.contextCheckpoints,
     checkpointMinStep: config.server.checkpointMinStep,
