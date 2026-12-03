@@ -165,14 +165,23 @@ table inet claude_op {
 ```sh
 #!/bin/sh
 set -eu
+GATEWAY_PORT=8080   # must match firewall.nft
+uid=$(id -u claude-op)
 /usr/sbin/nft -f /etc/claude-op/firewall.nft
+# nft prints skuid numerically by default; accept either form
 /usr/sbin/nft list chain inet claude_op out \
-  | grep -q 'meta skuid "claude-op" oifname "lo" tcp dport != 8080 reject'
+  | grep -Eq "meta skuid (\"claude-op\"|$uid) oifname \"lo\" tcp dport != $GATEWAY_PORT reject"
 ```
 
 Deleting the table while the service runs (for example `nft flush ruleset` or an `nftables`
-restart) removes the rule until the next start of `claude-rc`; restart `claude-rc` after any
-such firewall maintenance.
+restart) removes the rule until the next start of `claude-rc`. Stop `claude-rc` **before** such
+firewall maintenance and start it afterwards.
+
+Load the rule once now, before the verification below and before the first start:
+
+```sh
+sudo /etc/claude-op/check-firewall.sh && echo "rule loaded"
+```
 
 Verify without sending an inference request. The admin identity must be able to connect to the
 backend port (this proves it is listening, so a refusal for `claude-op` means the rule and not a
@@ -208,6 +217,10 @@ The gateway is reachable on purpose; requests through it still need a key and pa
 `claude-op` holds no gateway key by default.
 
 ### First start and workspace trust
+
+Run this only after the rule is loaded and both checks above passed. The bootstrap server runs
+outside the unit, so it has the firewall rule but not `ProtectProc`; keep it up only long enough
+to answer the prompts, start no sessions on it, and stop it before enabling the unit.
 
 Started without a terminal, `claude remote-control` exits with `Workspace not trusted`
 ([anthropics/claude-code#53606](https://github.com/anthropics/claude-code/issues/53606)). Start it
@@ -297,9 +310,11 @@ The installation is accepted only when all of these hold:
 
 1. OS boundary check prints `boundary OK`.
 2. Loopback check prints `loopback OK` and exits 0.
-3. Managed settings and `/etc/claude-op/*` are `root:root 0644` and `claude-op` cannot write them.
-4. From a project thread, a session on the host asking to create a harmless file in its worktree
-   waits for approval in the app, also with a conflicting project-scope `allow` rule for `Edit`
+3. `/etc/claude-code/managed-settings.json`, `/etc/claude-op/rc-settings.json` and
+   `/etc/claude-op/firewall.nft` are `root:root 0644`, `/etc/claude-op/check-firewall.sh` is
+   `root:root 0755`, and `claude-op` cannot write any of them.
+4. From a project thread, a session on the host asked to `Edit` an existing harmless file in its
+   worktree waits for approval in the app, also with a conflicting project-scope `allow` rule for `Edit`
    present in the checkout; a session cannot be started in an auto or bypass mode; a harmless
    project hook (for example one that touches a file under `/tmp`) does not run.
 5. `Bash(curl *localhost*)` and `Bash(curl *127.0.0.1*)` are refused by Claude Code.
@@ -307,6 +322,7 @@ The installation is accepted only when all of these hold:
 7. Stop `claude-rc`, temporarily rename `/etc/claude-op/firewall.nft`, and confirm
    `sudo systemctl start claude-rc` fails; restore the file and confirm it starts and
    `sudo nft list table inet claude_op` shows the rule.
-8. As `claude-op` inside a session, `ps -eo user,args` lists only `claude-op` processes.
+8. As `claude-op` inside a session, `ps -eo user= | sort -u` prints only `claude-op` (user names
+   only, never command lines).
 
 Deployment status and dated evidence are recorded in the operations tracker, not here.
