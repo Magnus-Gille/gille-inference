@@ -18,15 +18,15 @@ stays content-blind" and "Secrets and live state never enter Git").
 
 | Property | Setting |
 | --- | --- |
-| Account | Dedicated system user (here `claude-op`), only its own group. Not in `sudo`, `gille-gateway`, `render`, `video`, `docker` or `lxd`. Home `0750`. Lingering enabled. |
+| Account | Dedicated system user (here `claude-op`), only its own group. Not in `sudo`, `gille-gateway`, `render`, `video`, `docker` or `lxd`. Home `0750`. |
 | Authority | No sudo. Root operations (GPU lease, deploys, service restarts, user/package changes) stay on the owner route. |
 | Authentication | The owner's claude.ai subscription via `claude auth login`. Remote Control rejects API keys, `CLAUDE_CODE_OAUTH_TOKEN` and `setup-token`; do not set `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` or `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` for the account. |
-| Approvals | `--permission-mode default`, with deny rules and the disabled bypass/auto modes in a **root-owned managed settings file** that sessions cannot edit. File edits and non-read-only shell commands are forwarded to the owner's app and wait for an answer. Reads/searches inside the working tree and Claude Code's built-in read-only commands run **without** a prompt, so approval is not the boundary for reads; OS permissions are. A client that starts a session in an auto mode must be refused by the managed settings; this is an acceptance check, not an assumption. |
+| Approvals | `--permission-mode default`, with deny rules, managed-only permission rules and hooks, and disabled bypass and auto modes in a **root-owned managed settings file** that sessions cannot edit. The server is started with `--settings` pointing at a root-owned file, because sessions started from a project otherwise get auto mode from Remote Control ahead of the machine's own settings (`claude remote-control --help`). File edits and non-read-only shell commands are forwarded to the owner's app and wait for an answer. Reads/searches inside the working tree and Claude Code's built-in read-only commands run **without** a prompt, so approval is not the boundary for reads; OS permissions are. A client that starts a session in an auto mode must be refused by the managed settings; this is an acceptance check, not an assumption. |
 | Subscription credential | Stored by `claude auth login` under `~/.claude` of `claude-op`, the same identity that runs session tools. Filesystem ownership therefore does not protect it from an approved command. Accepted residual risk: the token is the owner's revocable subscription login, it grants no gateway, owner-key or root authority, and a deny rule blocks the direct read path. Revoke it from claude.ai account settings if a session is suspected of misuse. |
 | Isolation between sessions | `--spawn worktree --capacity 3 --no-create-session-in-dir`: every session is created on demand in its own git worktree; no session runs in the base checkout. |
 | Secrets and live state | OS permissions are the boundary, verified under the service identity at install (see "OS boundary check"). Claude Code `permissions.deny` is defence in depth only. |
 | Network | The Remote Control transport is outbound HTTPS only, with no inbound port. An OS firewall rule keyed on the `claude-op` UID rejects loopback TCP except the gateway port, so tools cannot reach the model backend around gateway admission or the GPU lease. This is a **prerequisite** for starting the service (see "Loopback isolation"). |
-| Supervision | systemd **user** unit that starts the server in a **dedicated** tmux socket, `Restart=always`. |
+| Supervision | systemd **system** unit running as `claude-op` in a **dedicated** tmux socket, `Restart=always`, refusing to start unless the loopback rule is loaded. |
 
 All invariants in `AGENTS.md` still apply: the serial GPU and its lease, controlled-evaluation
 envelopes, and "no production change without the owner's written yes".
@@ -39,7 +39,6 @@ Steps that create accounts or start the server are performed by the owner, not b
 # as the admin user
 sudo useradd --system --create-home --home-dir /home/claude-op --shell /bin/bash --user-group claude-op
 sudo chmod 750 /home/claude-op
-sudo loginctl enable-linger claude-op
 sudo -iu claude-op
 
 # as claude-op
@@ -71,13 +70,15 @@ check() {  # $1 = flag, $2 = path, $3 = label
   esac
 }
 [ "$(id -nG claude-op 2>/dev/null)" = "claude-op" ] || { echo "claude-op missing or has extra groups"; fail=1; }
+sudo -n -l -U claude-op 2>&1 | grep -q "is not allowed to run sudo" \
+  || { echo "claude-op has a sudoers entry or the check is inconclusive"; fail=1; }
 for f in /etc/gille-inference/gateway/gateway.env; do
   sudo -n test -f "$f" || { echo "INCONCLUSIVE: $f missing"; fail=1; continue; }
   check -r "$f" read
 done
 for d in /etc/gille-inference/gateway /var/lib/gille-inference/gateway/data \
          /var/lib/gille-inference/routing /var/lib/gille-inference-accounted \
-         /home/magnus/home-server-eval; do
+         /home/magnus /home/magnus/home-server-eval; do
   sudo -n test -d "$d" || { echo "INCONCLUSIVE: $d missing"; fail=1; continue; }
   check -r "$d" list
   check -x "$d" traverse
@@ -87,29 +88,37 @@ echo "boundary OK"
 ```
 
 Adjust the path list to the host's actual layout (gateway env file and the state root written by
-`migrate_gateway_state` in `scripts/service-isolation.sh`); a path that does not exist must be
+`migrate_gateway_state` in `scripts/service-isolation.sh`, and the admin user's home, which must
+not be traversable at all); a path that does not exist must be
 removed from the list deliberately, not skipped.
 
 ### Managed settings (root-owned)
 
-Put the policy in Claude Code's managed settings file, `/etc/claude-code/managed-settings.json`
-(`root:root 0644`). It takes precedence over user and project settings and `claude-op` cannot edit
-it. `allowManagedPermissionRulesOnly` makes Claude Code ignore allow/ask/deny rules from user,
-project or local settings, so a repository or session cannot add an `allow` rule that skips the
-prompt. If the installed version has a managed key that disables auto mode, set it too; acceptance
-check 4 is required either way.
+`/etc/claude-code/managed-settings.json` (`root:root 0644`) takes precedence over user and project
+settings and `claude-op` cannot edit it. It is **host-wide**: if the file already exists, merge
+these keys into it instead of replacing it, and keep a copy of the previous file for removal.
+
+- `allowManagedPermissionRulesOnly` ignores allow/ask/deny rules from user, project or local
+  settings, so a repository or session cannot add an `allow` rule that skips the prompt.
+- `allowManagedHooksOnly` ignores hooks from user and project settings, so a hook committed to a
+  branch cannot run as `claude-op` without approval.
+- `disableBypassPermissionsMode` and `disableAutoMode` remove the modes that run tools without a
+  prompt. Confirm the key names against the installed version's settings documentation; acceptance
+  check 4 is binding either way.
 
 ```json
 {
   "allowManagedPermissionRulesOnly": true,
+  "allowManagedHooksOnly": true,
   "permissions": {
     "defaultMode": "default",
     "disableBypassPermissionsMode": "disable",
+    "disableAutoMode": "disable",
     "deny": [
       "Read(//etc/gille-inference/**)", "Edit(//etc/gille-inference/**)",
       "Read(//var/lib/gille-inference/**)", "Edit(//var/lib/gille-inference/**)",
       "Read(//var/lib/gille-inference-accounted/**)", "Edit(//var/lib/gille-inference-accounted/**)",
-      "Read(//home/magnus/home-server-eval/**)", "Edit(//home/magnus/home-server-eval/**)",
+      "Read(//home/magnus/**)", "Edit(//home/magnus/**)",
       "Read(**/.env)", "Edit(**/.env)",
       "Read(**/*.key)", "Edit(**/*.key)",
       "Read(~/.claude/.credentials.json)", "Edit(~/.claude/.credentials.json)",
@@ -120,19 +129,24 @@ check 4 is required either way.
 }
 ```
 
+The server is also started with `--settings /etc/claude-op/rc-settings.json` (`root:root 0644`),
+so the session settings Remote Control applies come from a file `claude-op` cannot edit:
+
+```json
+{ "permissions": { "defaultMode": "default", "disableAutoMode": "disable" } }
+```
+
 ### Loopback isolation (prerequisite, enforced at every start)
 
 Without it, `claude-op` can open TCP connections to loopback services, including the model backend
 the gateway fronts, bypassing gateway admission and the durable GPU lease; deny rules on `curl`
-only cover the obvious command. The rule is loaded by a root system unit, and the user unit refuses
-to start unless that unit is active, so a reboot where the rule failed to load leaves Remote
-Control offline instead of unconfined.
+only cover the obvious command. The rule lives in the host's persistent nftables configuration, so
+a reboot or an `nftables` reload (whose default configuration starts with `flush ruleset`) loads it
+again, and the service refuses to start unless the table is present.
 
 `/etc/claude-op/firewall.nft` (`root:root 0644`; adjust the gateway port):
 
 ```
-table inet claude_op
-delete table inet claude_op
 table inet claude_op {
   chain out {
     type filter hook output priority 0; policy accept;
@@ -141,24 +155,15 @@ table inet claude_op {
 }
 ```
 
-`/etc/systemd/system/claude-op-firewall.service`:
-
-```ini
-[Unit]
-Description=Loopback isolation for claude-op
-After=nftables.service
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/usr/sbin/nft -f /etc/claude-op/firewall.nft
-ExecStop=/usr/sbin/nft delete table inet claude_op
-[Install]
-WantedBy=multi-user.target
-```
-
 ```sh
-sudo systemctl daemon-reload && sudo systemctl enable --now claude-op-firewall
+grep -qxF 'include "/etc/claude-op/firewall.nft"' /etc/nftables.conf \
+  || echo 'include "/etc/claude-op/firewall.nft"' | sudo tee -a /etc/nftables.conf
+sudo systemctl enable nftables && sudo systemctl restart nftables
+sudo nft list table inet claude_op >/dev/null && echo "rule loaded"
 ```
+
+Removing the rule while the service runs (deleting the table, or editing it out of the
+configuration) is an operator error: stop `claude-rc` first.
 
 Verify without sending an inference request. The admin identity must be able to connect to the
 backend port (this proves it is listening, so a refusal for `claude-op` means the rule and not a
@@ -174,9 +179,14 @@ BACKEND=8091
 : "${HEALTH_URL:?set HEALTH_URL to the gateway health URL}"
 timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$BACKEND" \
   || { echo "INCONCLUSIVE: backend not listening for the admin user"; exit 1; }
-if sudo -n -u claude-op timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$BACKEND" 2>/dev/null; then
-  echo "ABORT: backend reachable as claude-op"; exit 1
-fi
+# exit 10 = connected (bad), 20 = refused (good), anything else = inconclusive
+sudo -n -u claude-op /bin/bash -c \
+  'if timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$1" 2>/dev/null; then exit 10; else exit 20; fi' _ "$BACKEND"
+case $? in
+  20) ;;
+  10) echo "ABORT: backend reachable as claude-op"; exit 1 ;;
+  *)  echo "INCONCLUSIVE: probe did not run as claude-op"; exit 1 ;;
+esac
 sudo -n -u claude-op curl -fsS -o /dev/null "$HEALTH_URL" \
   || { echo "ABORT: gateway not reachable as claude-op"; exit 1; }
 echo "loopback OK"
@@ -193,38 +203,48 @@ once interactively in the working directory, answer `y` to the trust and "Enable
 prompts, then detach:
 
 ```sh
+sudo -iu claude-op
+[ "$(id -un)" = claude-op ] && cd ~/work/gille-inference || exit 1
 export TERM=xterm-256color   # see "Terminal type" below
-cd ~/work/gille-inference
 tmux -L claude-rc new -s rc
-~/.local/bin/claude remote-control --name m5 --spawn worktree --capacity 3 --no-create-session-in-dir --permission-mode default
-# Ctrl-b d
+~/.local/bin/claude remote-control --settings /etc/claude-op/rc-settings.json --name m5 --spawn worktree --capacity 3 --no-create-session-in-dir --permission-mode default
+# answer the prompts, then Ctrl-b d; stop it again before enabling the unit:
+tmux -L claude-rc kill-server
+exit
 ```
 
-### systemd user unit
+### systemd unit
 
-`~/.config/systemd/user/claude-rc.service`:
+A system unit (not a user unit) so that a root-run pre-start check can verify the loopback rule.
+`/etc/systemd/system/claude-rc.service`:
 
 ```ini
 [Unit]
 Description=Claude remote-control (m5)
+Requires=nftables.service
+After=nftables.service network-online.target
+Wants=network-online.target
 [Service]
 Type=forking
-WorkingDirectory=%h/work/gille-inference
+User=claude-op
+Group=claude-op
+WorkingDirectory=/home/claude-op/work/gille-inference
 Environment=TERM=xterm-256color
-ExecStartPre=/usr/bin/systemctl is-active --quiet claude-op-firewall.service
-ExecStart=/usr/bin/tmux -L claude-rc new-session -d -s rc %h/.local/bin/claude remote-control --name m5 --spawn worktree --capacity 3 --no-create-session-in-dir --permission-mode default
+ExecStartPre=+/usr/sbin/nft list table inet claude_op
+ExecStart=/usr/bin/tmux -L claude-rc new-session -d -s rc /home/claude-op/.local/bin/claude remote-control --settings /etc/claude-op/rc-settings.json --name m5 --spawn worktree --capacity 3 --no-create-session-in-dir --permission-mode default
 ExecStop=/usr/bin/tmux -L claude-rc kill-server
 Restart=always
 RestartSec=30
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target
 ```
 
+The `+` runs the pre-start check as root; if the `claude_op` table is missing the unit does not
+start. `Requires=nftables.service` also stops the server when `nftables` is stopped.
+
 ```sh
-export XDG_RUNTIME_DIR=/run/user/$(id -u)   # needed after sudo -iu
-tmux -L claude-rc kill-server                # stop the manual one
-systemctl --user daemon-reload && systemctl --user enable --now claude-rc
-tmux -L claude-rc attach -t rc               # should show "Connected"; Ctrl-b d
+sudo systemctl daemon-reload && sudo systemctl enable --now claude-rc
+sudo -u claude-op env TERM=xterm-256color tmux -L claude-rc attach -t rc   # "Connected"; Ctrl-b d
 ```
 
 The dedicated socket (`-L claude-rc`) holds only the `rc` session, so when the server exits the
@@ -233,22 +253,21 @@ keep the server alive and hide the exit from systemd.
 
 ## Operation
 
-- **Status:** `systemctl --user status claude-rc` and `tmux -L claude-rc attach -t rc` as `claude-op`.
+- **Status:** `systemctl status claude-rc`; console: `sudo -u claude-op env TERM=xterm-256color tmux -L claude-rc attach -t rc`.
 - **Stop or reboot:** with `--no-create-session-in-dir`, stopping the server archives its sessions
   and they are not resumed when it starts again. Finish or hand over work in open sessions before
-  `systemctl --user disable --now claude-rc`, a unit restart or a planned reboot.
+  `sudo systemctl disable --now claude-rc`, a unit restart or a planned reboot.
 - **Update:** Claude Code auto-updates under `~/.local`; restart the unit after a major update.
-- **Re-login:** when the subscription login expires, run `claude auth login` as `claude-op`, then
-  restart the unit.
+- **Re-login:** when the subscription login expires, run `~/.local/bin/claude auth login` as
+  `claude-op`, then `sudo systemctl restart claude-rc`.
 - **Network loss:** server mode exits after roughly ten minutes offline; the unit restarts it.
-- **Removal:** finish open sessions, then as `claude-op` run
-  `systemctl --user disable --now claude-rc`, and as the admin user:
-  `sudo loginctl disable-linger claude-op`,
-  `sudo systemctl disable --now claude-op-firewall` (its stop removes the nftables table),
-  `sudo rm /etc/systemd/system/claude-op-firewall.service /etc/claude-op/firewall.nft`,
-  `sudo rm /etc/claude-code/managed-settings.json` (host-wide; keep it if other Claude Code users
-  rely on it), `sudo systemctl daemon-reload`, and finally `sudo userdel -r claude-op`. Remove the
-  account last so no later account inherits the UID while the rule is loaded.
+- **Removal:** finish open sessions, then as the admin user:
+  `sudo systemctl disable --now claude-rc`, `sudo rm /etc/systemd/system/claude-rc.service`,
+  remove the `include "/etc/claude-op/firewall.nft"` line from `/etc/nftables.conf`,
+  `sudo rm -r /etc/claude-op`, `sudo systemctl restart nftables`, restore the previous
+  `/etc/claude-code/managed-settings.json` (or remove it if this installation created it),
+  `sudo systemctl daemon-reload`, and finally `sudo userdel -r claude-op`. Remove the account last
+  so no later account inherits the UID while the rule is loaded.
 
 ### Terminal type
 
@@ -263,13 +282,14 @@ The installation is accepted only when all of these hold:
 
 1. OS boundary check prints `boundary OK`.
 2. Loopback check prints `loopback OK` and exits 0.
-3. Managed settings are `root:root 0644` and `claude-op` cannot write them.
+3. Managed settings and `/etc/claude-op/*` are `root:root 0644` and `claude-op` cannot write them.
 4. From a project thread, a session on the host asking to create a harmless file in its worktree
    waits for approval in the app, also with a conflicting project-scope `allow` rule for `Edit`
-   present in the checkout; a session cannot be started in an auto or bypass mode.
+   present in the checkout; a session cannot be started in an auto or bypass mode; a harmless
+   project hook (for example one that touches a file under `/tmp`) does not run.
 5. `Bash(curl *localhost*)` and `Bash(curl *127.0.0.1*)` are refused by Claude Code.
-6. After `systemctl --user restart claude-rc` the host reappears as a Remote Control environment.
-7. With `claude-op-firewall` stopped, `claude-rc` refuses to start (then start the firewall unit
-   again and confirm `claude-rc` recovers).
+6. After `sudo systemctl restart claude-rc` the host reappears as a Remote Control environment.
+7. With the `claude_op` table deleted (`sudo nft delete table inet claude_op`), a restart of
+   `claude-rc` fails; after `sudo systemctl restart nftables` it starts again.
 
 Deployment status and dated evidence are recorded in the operations tracker, not here.
