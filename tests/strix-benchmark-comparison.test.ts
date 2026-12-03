@@ -5,6 +5,7 @@ import {
   parseStrixComparisonArgs,
   renderStrixComparisonMarkdown,
 } from "../src/homeserver/strix-benchmark-comparison.js";
+import { hashDraftSettings } from "../src/homeserver/strix-server-benchmark.js";
 
 const provenance = {
   schemaVersion: 1 as const,
@@ -119,6 +120,13 @@ describe("Strix benchmark comparison", () => {
       report({ provenance: { ...noThresholdControl, runtimeCommit: "8".repeat(40), runtimeBinarySha256: "8".repeat(64) } }),
       "runtime",
     )).toThrow(/requires speculationThresholdsSha256 on both reports/);
+    // An archived direct control (no digest) compares with a fresh direct capture (empty-set digest).
+    const fresh = { ...provenance, runtimeCommit: "8".repeat(40), runtimeBinarySha256: "8".repeat(64),
+      serverArgsSha256: "1".repeat(64), speculationThresholdsSha256: hashDraftSettings([]) };
+    expect(compareStrixServerReports(report(), report({ provenance: fresh }), "runtime").axis).toBe("runtime");
+    expect(() => compareStrixServerReports(report(), report({
+      provenance: { ...fresh, speculationThresholdsSha256: hashDraftSettings([["--spec-draft-p-min", "0.8"]]) },
+    }), "runtime")).toThrow(/speculationThresholdsSha256/);
     // Direct-only comparisons keep working without the digest.
     expect(compareStrixServerReports(report(), report({
       provenance: { ...provenance, runtimeCommit: "8".repeat(40), runtimeBinarySha256: "8".repeat(64), serverArgsSha256: "1".repeat(64) },
