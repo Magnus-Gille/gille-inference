@@ -175,7 +175,10 @@ interface ObservedSpeculationArgs {
   draftDepth: number | null;
   draftModel: string | null;
   draftSettingsSha256: string;
+  thresholdsSha256: string;
 }
+
+const THRESHOLD_FLAGS = ["--spec-draft-n-min", "--spec-draft-p-min", "--spec-draft-p-split"] as const;
 
 function analyzeServerArgs(procArgs: Buffer): ObservedSpeculationArgs {
   const argv = procArgs.toString("utf8").split("\0");
@@ -213,6 +216,9 @@ function analyzeServerArgs(procArgs: Buffer): ObservedSpeculationArgs {
     draftDepth,
     draftModel: speculationValues.get("-md") ?? null,
     draftSettingsSha256: hashDraftSettings([...new Set(DRAFT_SETTING_ALIASES.values())]
+      .filter((flag) => speculationValues.has(flag))
+      .map((flag) => [flag, speculationValues.get(flag)!] as const)),
+    thresholdsSha256: hashDraftSettings(THRESHOLD_FLAGS
       .filter((flag) => speculationValues.has(flag))
       .map((flag) => [flag, speculationValues.get(flag)!] as const)),
   };
@@ -319,11 +325,17 @@ export async function runCaptureStrixProvenance(argv: string[], deps: Dependenci
         draftArtifactSha256: await deps.hashFile(args.draftArtifact),
         draftSettingsSha256: observedSpeculation.draftSettingsSha256,
       }),
+      speculationThresholdsSha256: observedSpeculation.thresholdsSha256,
       cacheRamMiB: args.cacheRamMiB,
       contextCheckpoints: args.contextCheckpoints,
       checkpointMinStep: args.checkpointMinStep,
       cacheIdleSlots: args.cacheIdleSlots,
     });
+    // Hashing is asynchronous: the process must still have the same argv and filesystem view now.
+    if (!deps.readProcArgs(args.pid).equals(procArgs) ||
+        (args.draftArtifact !== null && !(deps.sameFilesystemView ?? sameFilesystemView)(args.pid))) {
+      throw new Error("server process argv or filesystem view changed during capture");
+    }
     deps.write(args.outPath, `${JSON.stringify(provenance, null, 2)}\n`);
     deps.stdout(JSON.stringify({ status: "complete", outPath: resolve(args.outPath), pid: args.pid }));
     return 0;

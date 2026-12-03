@@ -532,11 +532,11 @@ export function renderStrixSpeculationPolicyMarkdown(policy: StrixSpeculationPol
     `Minimum useful-work gain: ${(policy.minimumUsefulWorkGain * 100).toFixed(1)}%`,
     `Minimum repeated batches per cell: ${policy.minimumBatches}`,
     "",
-    "| Fixture | Task | N | Evidence | Selection | Method | Depth | Batches / requests | Aggregate useful ratio | Min repetition ratio | Acceptance | Reason |",
-    "|---|---|---:|:---:|---|---|---:|---:|---:|---:|---:|---|",
+    "| Fixture | Task | N | Evidence | Selection | Method | Depth | Drafter SHA-256 | Batches / requests | Aggregate useful ratio | Min repetition ratio | Acceptance | Reason |",
+    "|---|---|---:|:---:|---|---|---:|---|---:|---:|---:|---:|---|",
   ];
   for (const cell of policy.cells) {
-    lines.push(`| ${cell.fixtureId} | ${cell.taskType} | ${cell.concurrency} | ${cell.evidenceSufficient ? "sufficient" : "insufficient"} | ${cell.selection} | ${cell.speculation} | ${cell.draftDepth ?? "n/a"} | ${cell.selectedBatches} / ${cell.selectedRequests} | ${cell.usefulWorkRatio.toFixed(3)} | ${cell.minimumRepetitionUsefulWorkRatio === null ? "n/a" : cell.minimumRepetitionUsefulWorkRatio.toFixed(3)} | ${cell.acceptanceRate === null ? "n/a" : `${(cell.acceptanceRate * 100).toFixed(1)}%`} | ${cell.reason} |`);
+    lines.push(`| ${cell.fixtureId} | ${cell.taskType} | ${cell.concurrency} | ${cell.evidenceSufficient ? "sufficient" : "insufficient"} | ${cell.selection} | ${cell.speculation} | ${cell.draftDepth ?? "n/a"} | ${cell.draftArtifactSha256 === undefined ? "n/a" : `\`${cell.draftArtifactSha256}\``} | ${cell.selectedBatches} / ${cell.selectedRequests} | ${cell.usefulWorkRatio.toFixed(3)} | ${cell.minimumRepetitionUsefulWorkRatio === null ? "n/a" : cell.minimumRepetitionUsefulWorkRatio.toFixed(3)} | ${cell.acceptanceRate === null ? "n/a" : `${(cell.acceptanceRate * 100).toFixed(1)}%`} | ${cell.reason} |`);
   }
   lines.push("", "## Limits", "", ...policy.limitations.map((limit) => `- ${limit}`));
   return `${lines.join("\n")}\n`;

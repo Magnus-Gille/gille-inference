@@ -479,6 +479,9 @@ function serverArgv(config: StrixSpeculationExperimentConfig, arm: StrixSpeculat
   return argv;
 }
 
+/** The runner never passes draft thresholds, so every arm reports the empty threshold set. */
+export const STRIX_NO_THRESHOLDS_SHA256 = hashDraftSettings([]);
+
 /** The drafter placement digest a speculative external-drafter arm must report; undefined otherwise. */
 export function strixDraftSettingsSha256(config: StrixSpeculationExperimentConfig, arm: StrixSpeculationArm): string | undefined {
   if (arm.speculation === "none" || config.draft.modelPath === null) return undefined;
@@ -549,7 +552,8 @@ export function mergeStrixSpeculationCycleReports(
         // Each report must carry exactly the reviewed drafter, not merely agree with its siblings.
         comparable.provenance.draftArtifactSha256 !==
           (arm.speculation === "none" || config.draft.modelSha256 === null ? undefined : config.draft.modelSha256) ||
-        comparable.provenance.draftSettingsSha256 !== strixDraftSettingsSha256(config, arm)) {
+        comparable.provenance.draftSettingsSha256 !== strixDraftSettingsSha256(config, arm) ||
+        comparable.provenance.speculationThresholdsSha256 !== STRIX_NO_THRESHOLDS_SHA256) {
       throw new Error(`${arm.id} report provenance or fixture digest does not match its reviewed arm`);
     }
     if (canonical !== null && (

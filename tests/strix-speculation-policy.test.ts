@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   parseStrixSpeculationPolicyArgs,
+  renderStrixSpeculationPolicyMarkdown,
   synthesizeStrixSpeculationPolicy,
 } from "../src/homeserver/strix-speculation-policy.js";
 
@@ -172,6 +173,7 @@ describe("Strix speculation policy synthesis", () => {
     const policy = synthesizeStrixSpeculationPolicy(report("none", null, [100]), [report("draft-dspark", 3, [140])], 0.03);
     expect(policy.cells[0]).toMatchObject({ selection: "speculative", speculation: "draft-dspark", draftDepth: 3, draftArtifactSha256: "7".repeat(64) });
     expect(policy.candidateDraftArtifactSha256).toEqual(["7".repeat(64)]);
+    expect(renderStrixSpeculationPolicyMarkdown(policy)).toContain(`\`${"7".repeat(64)}\``);
     const mtp = synthesizeStrixSpeculationPolicy(report("none", null, [100]), [report("draft-mtp", 2, [140])], 0.03);
     expect(mtp.cells[0]).not.toHaveProperty("draftArtifactSha256");
     expect(() => synthesizeStrixSpeculationPolicy(report("none", null, [100]), [report("draft-dpsark", 3, [140])], 0.03))

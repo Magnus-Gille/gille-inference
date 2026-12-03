@@ -23,6 +23,7 @@ import {
   executeStrixSpeculationExperiment,
   mergeStrixSpeculationCycleReports,
   parseStrixSpeculationExperimentArgs,
+  STRIX_NO_THRESHOLDS_SHA256,
   strixDraftSettingsSha256,
   validateStrixSpeculationExperimentConfig,
 } from "../src/homeserver/strix-speculation-experiment.js";
@@ -97,6 +98,7 @@ function cycleReport(serverArgsSha256: string, speculation: "none" | "draft-mtp"
     provenance: {
       schemaVersion: 1, modelArtifactSha256: "d".repeat(64), runtimeCommit: "a".repeat(40),
       runtimeBinarySha256: "b".repeat(64), serverArgsSha256, serverArgsInvariantSha256, backend: "vulkan", quant: "Q4_K_M",
+      speculationThresholdsSha256: STRIX_NO_THRESHOLDS_SHA256,
       kernel: "test", mesaVersion: "test", rocmVersion: null, contextSize: 65_536,
       kvTypeK: "q8_0", kvTypeV: "q8_0", flashAttention: "on", batch: 2_048,
       ubatch: 512, parallelism: 1, speculation, draftDepth, cacheRamMiB: 2_048,

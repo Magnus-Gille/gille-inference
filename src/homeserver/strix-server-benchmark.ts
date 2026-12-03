@@ -61,6 +61,8 @@ export interface StrixServerProvenance {
   draftArtifactSha256?: string;
   /** hashDraftSettings of the drafter placement flags; present exactly when draftArtifactSha256 is. */
   draftSettingsSha256?: string;
+  /** hashDraftSettings of the draft acceptance thresholds (--spec-draft-n-min/-p-min/-p-split). */
+  speculationThresholdsSha256?: string;
   cacheRamMiB: number;
   contextCheckpoints: number;
   checkpointMinStep: number;
@@ -292,6 +294,11 @@ export function validateServerProvenance(value: unknown): StrixServerProvenance 
   if ((draftArtifactSha256 === undefined) !== (draftSettingsSha256 === undefined)) {
     throw new Error("provenance.draftArtifactSha256 and draftSettingsSha256 must be present together");
   }
+  const speculationThresholdsSha256 = record["speculationThresholdsSha256"];
+  if (speculationThresholdsSha256 !== undefined &&
+      (typeof speculationThresholdsSha256 !== "string" || !/^[a-f0-9]{64}$/.test(speculationThresholdsSha256))) {
+    throw new Error("provenance.speculationThresholdsSha256 must be a lowercase SHA-256 when present");
+  }
   if (draftSettingsSha256 !== undefined && (typeof draftSettingsSha256 !== "string" || !/^[a-f0-9]{64}$/.test(draftSettingsSha256))) {
     throw new Error("provenance.draftSettingsSha256 must be a lowercase SHA-256 when present");
   }
@@ -331,6 +338,7 @@ export function validateServerProvenance(value: unknown): StrixServerProvenance 
       draftArtifactSha256: draftArtifactSha256 as string,
       draftSettingsSha256: draftSettingsSha256 as string,
     }),
+    ...(speculationThresholdsSha256 === undefined ? {} : { speculationThresholdsSha256: speculationThresholdsSha256 as string }),
     cacheRamMiB: cacheRamMiB as number,
     contextCheckpoints: nonNegative("contextCheckpoints"),
     checkpointMinStep: nonNegative("checkpointMinStep"),

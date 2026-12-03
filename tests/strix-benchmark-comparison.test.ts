@@ -105,6 +105,12 @@ describe("Strix benchmark comparison", () => {
     expect(() => compareStrixServerReports(runtimeControl, report({
       provenance: { ...runtimeCandidate.provenance, draftArtifactSha256: "2".repeat(64), draftSettingsSha256: "5".repeat(64) },
     }), "runtime")).toThrow(/draftSettingsSha256/);
+    // Changed draft acceptance thresholds are a speculation change, not a runtime-only change.
+    expect(() => compareStrixServerReports(
+      report({ provenance: { ...runtimeControl.provenance, speculationThresholdsSha256: "a".repeat(64) } }),
+      report({ provenance: { ...runtimeCandidate.provenance, draftArtifactSha256: "2".repeat(64), speculationThresholdsSha256: "b".repeat(64) } }),
+      "runtime",
+    )).toThrow(/speculationThresholdsSha256/);
     // An unknown (e.g. misspelled) mode cannot bypass the drafter digest rules.
     const { draftArtifactSha256: _a, draftSettingsSha256: _s, ...bare } = candidate.provenance;
     expect(() => compareStrixServerReports(control, report({ provenance: { ...bare, speculation: "draft-dpsark" } }), "speculation"))

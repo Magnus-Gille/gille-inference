@@ -124,6 +124,26 @@ describe("capture Strix provenance", () => {
     expect(await runCaptureStrixProvenance([...draftArgv, "--draft-artifact", "/models/dspark.gguf"], deps(aliased, aliasWrite))).toBe(0);
     expect(JSON.parse(aliasWrite.mock.calls[0]![1] as string).draftSettingsSha256).toBe(hashDraftSettings([["-ngld", "99"]]));
 
+    expect(JSON.parse(write.mock.calls[0]![1] as string).speculationThresholdsSha256).toBe(hashDraftSettings([]));
+    const thresholdWrite = vi.fn();
+    expect(await runCaptureStrixProvenance([...draftArgv, "--draft-artifact", "/models/dspark.gguf"],
+      deps([...spec, "--spec-draft-n-min", "3"], thresholdWrite))).toBe(0);
+    expect(JSON.parse(thresholdWrite.mock.calls[0]![1] as string).speculationThresholdsSha256)
+      .toBe(hashDraftSettings([["--spec-draft-n-min", "3"]]));
+
+    // The process view or argv changing while hashes run must not publish mixed provenance.
+    const changed = vi.fn();
+    let views = 0;
+    const racing = { ...deps(spec, vi.fn(), changed), sameFilesystemView: () => ++views === 1 };
+    expect(await runCaptureStrixProvenance([...draftArgv, "--draft-artifact", "/models/dspark.gguf"], racing)).toBe(1);
+    expect(changed).toHaveBeenCalledWith(expect.stringMatching(/changed during capture/));
+    const respawned = vi.fn();
+    let reads = 0;
+    const swapped = { ...deps(spec, vi.fn(), respawned),
+      readProcArgs: () => Buffer.from([...(++reads === 1 ? spec : [...spec, "--spec-draft-p-min", "0.9"]), ""].join("\0")) };
+    expect(await runCaptureStrixProvenance([...draftArgv, "--draft-artifact", "/models/dspark.gguf"], swapped)).toBe(1);
+    expect(respawned).toHaveBeenCalledWith(expect.stringMatching(/changed during capture/));
+
     const otherView = vi.fn();
     expect(await runCaptureStrixProvenance([...draftArgv, "--draft-artifact", "/models/dspark.gguf"], deps(spec, vi.fn(), otherView, false))).toBe(1);
     expect(otherView).toHaveBeenCalledWith(expect.stringMatching(/mount namespace/));
