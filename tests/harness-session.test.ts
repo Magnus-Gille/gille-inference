@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -14,13 +14,15 @@ const KEY = "test-key-should-never-hit-disk-6b1f";
 const fakePiSource = (log: string) => `#!/usr/bin/env bash
 FAKE_PI_LOG='${log}'
 FAKE_PI_EXIT=$(cat "$FAKE_PI_LOG.exit" 2>/dev/null || echo 0)
+FAKE_STOP=$(cat "$FAKE_PI_LOG.stop" 2>/dev/null || echo stop)
 if [ "\${1:-}" = "--version" ]; then echo 9.9.9-fake; exit 0; fi
 printf '%s\\n' "$@" > "$FAKE_PI_LOG.args.$$"
+cat > "$FAKE_PI_LOG.stdin.$$"
 { echo "HOME=$HOME"; echo "PWD=$PWD"; echo "KEYSET=\${HS_API_KEY:+yes}"; echo "AGENT=$PI_CODING_AGENT_DIR"; \
   echo "CEIL=$GIT_CEILING_DIRECTORIES"; echo "LEAK=\${LEAK_ME:-}"; } > "$FAKE_PI_LOG.env.$$"
 echo '{"type":"session","version":3}'
 echo '{"type":"turn_start"}'
-echo '{"type":"turn_end","message":{"role":"assistant","content":[],"usage":{"input":120,"output":30}},"toolResults":[]}'
+echo '{"type":"turn_end","message":{"role":"assistant","content":[],"stopReason":"'"$FAKE_STOP"'","usage":{"input":120,"output":30}},"toolResults":[]}'
 echo '{"type":"agent_end","messages":[]}'
 exit $FAKE_PI_EXIT
 `;
@@ -55,7 +57,7 @@ function readAll(path: string): string {
   return out.join("\n");
 }
 
-function logs(kind: "args" | "env"): string[] {
+function logs(kind: "args" | "env" | "stdin"): string[] {
   return readdirSync(dir)
     .filter((f) => f.startsWith(`fake.${kind}.`))
     .map((f) => readFileSync(join(dir, f), "utf8"));
@@ -63,7 +65,7 @@ function logs(kind: "args" | "env"): string[] {
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "harness-session-test-"));
-  sessionsRoot = join(dir, "sessions");
+  sessionsRoot = join(realpathSync(dir), "sessions");
   fakePi = join(dir, "pi");
   fakeLog = join(dir, "fake");
   writeFileSync(fakePi, fakePiSource(fakeLog));
@@ -92,10 +94,16 @@ describe("scripts/harness-session.sh", () => {
     const args = logs("args").sort((a, b) => a.length - b.length);
     expect(args[0]).not.toContain("--continue");
     expect(args[1]).toContain("--continue");
-    for (const a of args) expect(a).toMatch(/--provider\nm5\n--model\nqwen4-35b-a3b\n/);
+    for (const a of args) {
+      expect(a).toMatch(/--provider\nm5\n--model\nqwen4-35b-a3b\n/);
+      expect(a).toContain("--no-context-files");
+      expect(a).not.toContain("island");
+    }
+    // The prompt reaches pi on stdin, not argv.
+    expect(logs("stdin").sort()).toEqual(["add a lighthouse\n", "build an island\n"]);
 
     const models = JSON.parse(readFileSync(join(session, "pi-agent", "models.json"), "utf8"));
-    expect(models.providers.m5.apiKey).toBe("HS_API_KEY");
+    expect(models.providers.m5.apiKey).toBe('!printf %s "$HS_API_KEY"');
     expect(models.providers.m5.baseUrl).toBe("https://gateway.invalid/v1");
 
     const show = run(["show", session]);
@@ -125,17 +133,64 @@ describe("scripts/harness-session.sh", () => {
     expect(meta.runs[0]).toMatchObject({ status: "error", exit: 3 });
   });
 
+  it("treats a zero exit after an errored turn as turn-error, not done", () => {
+    writeFileSync(`${fakeLog}.stop`, "error\n");
+    const start = run(["start", "--prompt", "hello"]);
+    expect(start.status).not.toBe(0);
+    const session = start.stdout.trim().split("\n").pop()!;
+    const meta = JSON.parse(readFileSync(join(session, "meta.json"), "utf8"));
+    expect(meta.runs[0]).toMatchObject({ status: "turn-error", exit: 0, last_stop_reason: "error" });
+  });
+
   it("refuses a session root inside the checkout", () => {
-    const r = run(["start", "--prompt", "hello"], { HARNESS_SESSION_ROOT: join(ROOT, "data", "harness-sessions-test") });
-    rmSync(join(ROOT, "data", "harness-sessions-test"), { recursive: true, force: true });
+    const fixture = mkdtempSync(join(ROOT, ".harness-session-test-"));
+    try {
+      const r = run(["start", "--prompt", "hello"], { HARNESS_SESSION_ROOT: join(fixture, "root") });
+      expect(r.status).toBe(2);
+      expect(r.stderr).toContain("is inside");
+    } finally {
+      rmSync(fixture, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to continue when the workspace now points into the checkout", () => {
+    const start = run(["start", "--prompt", "hello"]);
+    expect(start.status, start.stderr).toBe(0);
+    const session = start.stdout.trim().split("\n").pop()!;
+    const fixture = mkdtempSync(join(ROOT, ".harness-session-test-"));
+    try {
+      rmSync(join(session, "workspace"), { recursive: true, force: true });
+      symlinkSync(fixture, join(session, "workspace"));
+      const r = run(["continue", session, "--prompt", "again"]);
+      expect(r.status).toBe(2);
+      expect(r.stderr).toContain("workspace");
+      expect(logs("args")).toHaveLength(1);
+    } finally {
+      rmSync(fixture, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a second run while the session is locked", () => {
+    const start = run(["start", "--prompt", "hello"]);
+    const session = start.stdout.trim().split("\n").pop()!;
+    cpSync(join(session, "home"), join(session, ".lock"), { recursive: true });
+    const r = run(["continue", session, "--prompt", "again"]);
     expect(r.status).toBe(2);
-    expect(r.stderr).toContain("is inside");
+    expect(r.stderr).toContain(".lock");
+  });
+
+  it("resolves a relative PI_BIN before changing into the workspace", () => {
+    const r = spawnSync("bash", [SCRIPT, "start", "--prompt", "hello"], {
+      cwd: dir,
+      encoding: "utf8",
+      env: { PATH: process.env["PATH"] ?? "", HOME: dir, GW_KEY: KEY, HARNESS_SESSION_ROOT: sessionsRoot, PI_BIN: "./pi" },
+    });
+    expect(r.status, r.stderr).toBe(0);
   });
 
   it("refuses to start without a key, a prompt, or with a bad model id", () => {
     expect(run(["start", "--prompt", "x"], { GW_KEY: "" }).stderr).toContain("GW_KEY");
     expect(run(["start"]).stderr).toContain("--prompt");
     expect(run(["start", "--model", "a b", "--prompt", "x"]).stderr).toContain("invalid model");
-    expect(run(["start", "--prompt", "-rf"]).stderr).toContain("must not start");
   });
 });

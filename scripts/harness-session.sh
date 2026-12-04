@@ -56,11 +56,11 @@ read_prompt(){ # <kind> <value>
   esac
 }
 
-# Refuse a session root inside this checkout (Gate D #172: a harness walking up to the outer repo
-# once corrupted fixtures). Compares directory identities via gate-d/path-inside.py.
-check_root_outside_repo(){
+# Refuse a path inside this checkout (Gate D #172: a harness walking up to the outer repo once
+# corrupted fixtures). path-inside.py resolves symlinks and compares directory identities.
+check_outside_repo(){ # <path> <what>
   python3 "$REPO_ROOT/gate-d/path-inside.py" "$1" "$REPO_ROOT" \
-    || die "session root $1 is inside $REPO_ROOT (or could not be checked); set HARNESS_SESSION_ROOT elsewhere"
+    || die "$2 $1 is inside $REPO_ROOT (or could not be checked); keep sessions outside the checkout"
 }
 
 meta_get(){ python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1/meta.json" "$2"; }
@@ -68,16 +68,24 @@ meta_get(){ python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))[sys.a
 # Checks everything a run needs before any session state is created or changed.
 preflight(){
   [ -n "$PROMPT_TEXT" ] || die "give --prompt or --prompt-file"
-  case "$PROMPT_TEXT" in -*) die "a prompt must not start with '-' (pi would read it as a flag)";; esac
   [ -n "${GW_KEY:-}" ] || die "set GW_KEY to a real gateway key"
   [ -n "$TIMEOUT_BIN" ] || die "need GNU timeout (Linux) or gtimeout (macOS: brew install coreutils)"
-  command -v "$PI_BIN" >/dev/null || die "pi not found; npm i -g @mariozechner/pi-coding-agent or set PI_BIN"
+  PI_BIN="$(command -v "$PI_BIN")" || die "pi not found; npm i -g @mariozechner/pi-coding-agent or set PI_BIN"
+  # Absolute, so the path still resolves after the run changes into the workspace.
+  case "$PI_BIN" in /*) ;; *) PI_BIN="$(cd "$(dirname "$PI_BIN")" && pwd -P)/$(basename "$PI_BIN")" ;; esac
   [ -x "$REPO_ROOT/node_modules/.bin/tsx" ] || die "run npm install in $REPO_ROOT first (telemetry needs tsx)"
 }
 
-# Runs one pi turn-batch (a user prompt until pi stops) inside session dir $1.
+# Runs one pi turn-batch (a user prompt until pi stops) inside session dir $1. One run per session
+# at a time: a mkdir lock covers run allocation through the meta.json update.
 run_pi(){ # <session-dir> <cap-s> <continue:0|1>
   local s="$1" cap="$2" cont="$3" model runs n run t0 t1 rc=0 status
+  check_outside_repo "$s" "session"
+  check_outside_repo "$s/workspace" "workspace"
+  mkdir "$s/.lock" 2>/dev/null \
+    || die "another run holds $s/.lock (pid $(cat "$s/.lock/pid" 2>/dev/null || echo '?')); remove it only if no run is active"
+  LOCK_DIR="$s/.lock"; echo $$ > "$LOCK_DIR/pid"
+  trap 'rm -rf "$LOCK_DIR"' EXIT
   model="$(meta_get "$s" model)"
   runs="$s/runs"; mkdir -p "$runs"
   n=$(( $(find "$runs" -mindepth 1 -maxdepth 1 -type d | wc -l) + 1 ))
@@ -86,20 +94,26 @@ run_pi(){ # <session-dir> <cap-s> <continue:0|1>
   local cont_flag=""; [ "$cont" = 1 ] && cont_flag=--continue
   t0=$(date +%s)
   set +e
-  ( cd "$s/workspace" \
-      && env -i PATH="$PATH" HOME="$s/home" TMPDIR="$s/home/tmp" LANG="${LANG:-C.UTF-8}" TERM=dumb \
+  # pi gets an allowlisted environment built with shell builtins, so the key never appears in any
+  # process's argv. The prompt goes in on stdin: no argv exposure, no size limit, and no `@file`
+  # or `-flag` interpretation of the prompt text.
+  ( key="$GW_KEY" path="$PATH" lang="${LANG:-C.UTF-8}" pibin="$PI_BIN" tmo="$TIMEOUT_BIN"
+    unset GW_KEY
+    while IFS= read -r v; do unset "$v" 2>/dev/null || true; done < <(compgen -e)
+    export PATH="$path" HOME="$s/home" TMPDIR="$s/home/tmp" LANG="$lang" TERM=dumb \
            GIT_CEILING_DIRECTORIES="$s" PI_CODING_AGENT_DIR="$s/pi-agent" PI_OFFLINE=1 PI_TELEMETRY=0 \
-           HS_API_KEY="$GW_KEY" \
-         "$TIMEOUT_BIN" -k 15 "$cap" "$PI_BIN" --provider m5 --model "$model" \
-           --session-dir "$s/sessions" $cont_flag --no-extensions --no-skills \
-           --no-prompt-templates --print --mode json "$PROMPT_TEXT" </dev/null 2>"$run/stderr.log" \
+           HS_API_KEY="$key"
+    cd "$s/workspace" \
+      && exec "$tmo" -k 15 "$cap" "$pibin" --provider m5 --model "$model" \
+           --session-dir "$s/sessions" $cont_flag --no-extensions --no-skills --no-prompt-templates \
+           --no-context-files --print --mode json <"$run/prompt.md" 2>"$run/stderr.log" ) \
     | ( cd "$REPO_ROOT" && "$REPO_ROOT/node_modules/.bin/tsx" scripts/pi-benchmark-telemetry.ts \
-          --log "$run/events.ndjson" --summary "$run/telemetry.json" ) )
+          --log "$run/events.ndjson" --summary "$run/telemetry.json" )
   rc=$?
   set -e
   t1=$(date +%s)
   case "$rc" in 0) status=done ;; 124|137) status=wall-cap ;; *) status=error ;; esac
-  python3 - "$s/meta.json" "$run" "$n" "$status" "$rc" "$t0" "$t1" <<'PY'
+  status="$(python3 - "$s/meta.json" "$run" "$n" "$status" "$rc" "$t0" "$t1" <<'PY'
 import json, os, sys
 meta_path, run, n, status, rc, t0, t1 = sys.argv[1:]
 meta = json.load(open(meta_path))
@@ -108,15 +122,35 @@ try:
     tel = json.load(open(os.path.join(run, "telemetry.json")))
 except (OSError, ValueError):
     pass
+# pi can exit 0 after a mid-stream gateway abort; its last turn_end then carries stopReason
+# "error" (see turnErrorOf in src/homeserver/pi-engine.ts). That run is not done.
+last_stop = None
+try:
+    with open(os.path.join(run, "events.ndjson")) as f:
+        for line in f:
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(ev, dict) and ev.get("type") == "turn_end":
+                msg = ev.get("message")
+                last_stop = msg.get("stopReason") if isinstance(msg, dict) else None
+except OSError:
+    pass
+if status == "done" and last_stop in ("error", "aborted"):
+    status = "turn-error"
 meta["runs"].append({
     "run": int(n), "status": status, "exit": int(rc), "started": int(t0), "wall_s": int(t1) - int(t0),
+    "last_stop_reason": last_stop,
     "turns": tel.get("turns"), "tool_calls": tel.get("toolCalls"),
     "prompt_tokens": tel.get("promptTokens"), "completion_tokens": tel.get("completionTokens"),
 })
 tmp = meta_path + ".tmp"
 json.dump(meta, open(tmp, "w"), indent=2)
 os.replace(tmp, meta_path)
+print(status)
 PY
+)"
   echo "run $n: $status (exit $rc, $((t1 - t0)) s) — $s" >&2
   [ "$status" = done ]
 }
@@ -141,26 +175,28 @@ cmd_start(){
   positive_int --cap-s "$cap"; positive_int --context "$ctx"; positive_int --max-tokens "$maxtok"
   root="${HARNESS_SESSION_ROOT:-$HOME/harness-sessions}"
   mkdir -p "$root"; root="$(cd "$root" && pwd -P)"
-  check_root_outside_repo "$root"
+  check_outside_repo "$root" "session root"
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"
   s="$root/$stamp-$model${name:+-$name}"
   mkdir -m 700 "$s"
   mkdir -p "$s/workspace" "$s/home/tmp" "$s/pi-agent" "$s/sessions" "$s/runs"
   chmod 700 "$s/pi-agent"
   git -C "$s/workspace" init -q
-  # models.json names the env var (HS_API_KEY), so the key itself never lands on disk.
+  # models.json reads the key from the HS_API_KEY env var at request time ("!" = command form,
+  # which every pi release supports; bare-name and "$NAME" env references differ between releases).
+  # The key itself never lands on disk.
   python3 - "$s/pi-agent/models.json" "$GW" "$model" "$ctx" "$maxtok" <<'PY'
 import json, sys
 path, gw, model, ctx, maxtok = sys.argv[1:]
 cfg = {"providers": {"m5": {
-    "baseUrl": gw, "api": "openai-completions", "apiKey": "HS_API_KEY", "authHeader": True,
+    "baseUrl": gw, "api": "openai-completions", "apiKey": "!printf %s \"$HS_API_KEY\"", "authHeader": True,
     "compat": {"supportsDeveloperRole": False, "supportsReasoningEffort": False},
     "models": [{"id": model, "contextWindow": int(ctx), "maxTokens": int(maxtok)}],
 }}}
 json.dump(cfg, open(path, "w"), indent=2)
 PY
   chmod 600 "$s/pi-agent/models.json"
-  local piver; piver="$("$PI_BIN" --version 2>/dev/null || echo unknown)"
+  local piver; piver="$("$PI_BIN" --version 2>&1 | head -n 1)"; [ -n "$piver" ] || piver=unknown
   python3 - "$s/meta.json" "$model" "$GW" "$ctx" "$maxtok" "$piver" "$stamp" <<'PY'
 import json, sys
 path, model, gw, ctx, maxtok, piver, stamp = sys.argv[1:]
