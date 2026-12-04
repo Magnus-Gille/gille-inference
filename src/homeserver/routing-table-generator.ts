@@ -77,6 +77,11 @@ export const MODEL_META: Record<string, ModelMeta> = {
     role: "dense multimodal release candidate with native MTP; explicit use until task evidence qualifies routing.",
     unsafeFor: [],
   },
+  "qwen4-35b-a3b": {
+    thinking: true,
+    role: "Qwen 4 35B-A3B multimodal MoE with MTP sidecar; explicit use until task evidence qualifies routing.",
+    unsafeFor: [],
+  },
 };
 
 // ── Model family map (issue #48) ──────────────────────────────────────────────────
@@ -102,6 +107,7 @@ export const MODEL_FAMILY: Record<string, string> = {
   "qwen36-a3b": "qwen",
   "qwen35-122b-a10b": "qwen",
   "qwen38-27b": "qwen",
+  "qwen4-35b-a3b": "qwen",
   gemma4: "gemma",
   "gpt-oss-120b": "gpt-oss",
 };
