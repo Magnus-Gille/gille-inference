@@ -17,8 +17,14 @@ const fakePiSource = (log: string) => `#!/usr/bin/env bash
 FAKE_PI_LOG='${log}'
 FAKE_PI_EXIT=$(cat "$FAKE_PI_LOG.exit" 2>/dev/null || echo 0)
 FAKE_STOP=$(cat "$FAKE_PI_LOG.stop" 2>/dev/null || echo stop)
-if [ "\${1:-}" = "--version" ]; then echo 9.9.9-fake; exit 0; fi
+if [ "\${1:-}" = "--version" ]; then env > "$FAKE_PI_LOG.versionenv.$$"; echo 9.9.9-fake; exit 0; fi
 printf '%s\\n' "$@" > "$FAKE_PI_LOG.args.$$"
+# Like pi: --session <file> appends to that history; otherwise a new file appears in --session-dir.
+sdir=""; sfile=""; prev=""
+for a in "$@"; do
+  [ "$prev" = "--session-dir" ] && sdir="$a"; [ "$prev" = "--session" ] && sfile="$a"; prev="$a"
+done
+if [ -n "$sfile" ]; then echo turn >> "$sfile"; else mkdir -p "$sdir/--ws--"; echo turn > "$sdir/--ws--/fake-$$.jsonl"; fi
 cat > "$FAKE_PI_LOG.stdin.$$"
 { echo "HOME=$HOME"; echo "PWD=$PWD"; echo "KEYSET=\${HS_API_KEY:+yes}\${GW_KEY:+yes}"; \\
   echo "AGENT=$PI_CODING_AGENT_DIR"; echo "CEIL=$GIT_CEILING_DIRECTORIES"; echo "LEAK=\${LEAK_ME:-}"; \\
@@ -28,11 +34,15 @@ if [ -f "$FAKE_PI_LOG.call" ]; then
     const fs = require("fs");
     const cfg = JSON.parse(fs.readFileSync(process.env.PI_CODING_AGENT_DIR + "/models.json", "utf8"));
     const base = cfg.providers.m5.baseUrl;
+    const auth = { authorization: "Bearer " + cfg.providers.m5.apiKey };
     (async () => {
       const ok = await fetch(base + "/chat/completions", { method: "POST",
-        headers: { authorization: "Bearer from-pi", "content-type": "application/json" }, body: "{}" });
-      const denied = await fetch(base + "/admin/keys", { method: "POST", body: "{}" });
-      fs.writeFileSync(process.argv[1], JSON.stringify({ ok: ok.status, okBody: await ok.text(), denied: denied.status }));
+        headers: { ...auth, "content-type": "application/json" }, body: "{}" });
+      const denied = await fetch(base + "/admin/keys", { method: "POST", headers: auth, body: "{}" });
+      const noToken = await fetch(base + "/chat/completions", { method: "POST",
+        headers: { authorization: "Bearer stranger" }, body: "{}" });
+      fs.writeFileSync(process.argv[1], JSON.stringify({ ok: ok.status, okBody: await ok.text(),
+        denied: denied.status, noToken: noToken.status }));
     })();' "$FAKE_PI_LOG.relay"
 fi
 echo '{"type":"session","version":3}'
@@ -87,7 +97,7 @@ function readAll(path: string): string {
   return out.join("\n");
 }
 
-function logs(kind: "args" | "env" | "stdin"): string[] {
+function logs(kind: "args" | "env" | "stdin" | "versionenv"): string[] {
   return readdirSync(dir)
     .filter((f) => f.startsWith(`fake.${kind}.`))
     .map((f) => readFileSync(join(dir, f), "utf8"));
@@ -133,8 +143,11 @@ describe("scripts/harness-session.sh", () => {
     expect(meta.runs[0]).toMatchObject({ run: 1, status: "done", exit: 0, turns: 1, prompt_tokens: 120, completion_tokens: 30 });
 
     const args = logs("args").sort((a, b) => a.length - b.length);
-    expect(args[0]).not.toContain("--continue");
-    expect(args[1]).toContain("--continue");
+    // The follow-up resumes exactly the history file the first run created.
+    expect(args[0]).not.toContain("--session\n");
+    expect(meta.pi_session).toMatch(/^--ws--\/fake-\d+\.jsonl$/);
+    expect(args[1]).toContain(`--session\n${session}/sessions/${meta.pi_session}\n`);
+    expect(readFileSync(join(session, "sessions", meta.pi_session), "utf8")).toBe("turn\nturn\n");
     for (const a of args) {
       expect(a).toMatch(/--provider\nm5\n--model\nqwen4-35b-a3b\n/);
       expect(a).toContain("--no-context-files");
@@ -146,6 +159,8 @@ describe("scripts/harness-session.sh", () => {
     // pi's provider is the run's loopback relay: no gateway URL and no key in the file.
     const models = JSON.parse(readFileSync(join(session, "pi-agent", "models.json"), "utf8"));
     expect(models.providers.m5.baseUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/v1$/);
+    expect(models.providers.m5.compat.maxTokensField).toBe("max_tokens");
+    expect(models.providers.m5.apiKey).not.toBe(KEY);
     expect(JSON.stringify(models)).not.toContain("gateway.invalid");
 
     // Per-token message_update events are not retained.
@@ -168,6 +183,12 @@ describe("scripts/harness-session.sh", () => {
     expect(env).toContain("LEAK=\n");
     expect(env).toContain("FUNC=\n");
     expect(env).not.toContain(KEY);
+    expect(env).not.toContain("operator-secret");
+    // The version probe runs under the same clean launcher.
+    const versionEnv = logs("versionenv")[0]!;
+    expect(versionEnv).not.toContain(KEY);
+    expect(versionEnv).not.toContain("operator-secret");
+    expect(versionEnv).not.toContain("leakfn");
     expect(readAll(session)).not.toContain(KEY);
   });
 
@@ -178,7 +199,7 @@ describe("scripts/harness-session.sh", () => {
     const start = run(["start", "--prompt", "hello"], { GW: `http://127.0.0.1:${port}/v1` });
     expect(start.status, start.stderr).toBe(0);
     const relay = JSON.parse(readFileSync(`${fakeLog}.relay`, "utf8"));
-    expect(relay).toMatchObject({ ok: 200, okBody: '{"upstream":true}', denied: 404 });
+    expect(relay).toMatchObject({ ok: 200, okBody: '{"upstream":true}', denied: 404, noToken: 401 });
     const seen = readFileSync(upstreamLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
     expect(seen).toEqual([{ path: "/v1/chat/completions", auth: `Bearer ${KEY}` }]);
     expect(readAll(sessionOf(start))).not.toContain(KEY);
@@ -202,8 +223,25 @@ describe("scripts/harness-session.sh", () => {
     const start = run(["start", "--prompt", "hello"]);
     const r = run(["continue", sessionOf(start), "--prompt", "again"], { GW: "https://other.invalid/v1" });
     expect(r.status).toBe(2);
-    expect(r.stderr).toContain("refusing to continue against https://other.invalid/v1");
+    expect(r.stderr).toContain("refusing to continue");
+    expect(r.stderr).not.toContain("other.invalid");
     expect(logs("args")).toHaveLength(1);
+  });
+
+  it("refuses to continue without the saved pi history", () => {
+    const session = sessionOf(run(["start", "--prompt", "hello"]));
+    rmSync(join(session, "sessions"), { recursive: true, force: true });
+    const r = run(["continue", session, "--prompt", "again"]);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("no saved pi history");
+    expect(logs("args")).toHaveLength(1);
+  });
+
+  it("rejects a gateway URL carrying credentials without echoing it", () => {
+    const r = run(["start", "--prompt", "x"], { GW: "https://user:s3cret@gateway.invalid/v1?k=v" });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("plain http(s)");
+    expect(r.stderr).not.toContain("s3cret");
   });
 
   it("takes the context window from the model's spec and requires it otherwise", () => {

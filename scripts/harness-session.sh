@@ -13,10 +13,13 @@
 #   harness-session.sh show <session-dir>
 #
 # Environment:
-#   GW_KEY                 a real gateway key (required for start/continue). It goes only to a
-#                          loopback relay (scripts/harness-session-proxy.mjs) on its stdin; it is
-#                          never in argv, on disk, or in pi's environment, so pi's tools cannot print
-#                          it. They can still call the gateway through the relay while a run lasts.
+#   GW_KEY                 a real gateway key (required for start/continue). The runner stops
+#                          exporting it at once and hands it only to a loopback relay
+#                          (scripts/harness-session-proxy.mjs) on stdin. It is never in argv, on disk,
+#                          or in the environment of pi or any other child, so pi's tools cannot print
+#                          it. pi authenticates to the relay with a random per-run token. This is not
+#                          isolation from other processes of the same user, which may be able to read
+#                          the runner's own initial environment; use a short-lived key on shared hosts.
 #   GW                     gateway /v1 base, e.g. https://inference.example.com/v1 (required). A
 #                          session is bound to the gateway it started with; `continue` refuses another.
 #   HARNESS_SESSION_ROOT   where sessions live (default ~/harness-sessions); must be outside this
@@ -45,6 +48,10 @@ unset CDPATH GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRE
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 GW="${GW:-}"
 PI_BIN="${PI_BIN:-pi}"
+# Keep the key in an unexported shell variable: no child process inherits it.
+GW_KEY_VALUE="${GW_KEY:-}"
+export -n GW_KEY 2>/dev/null || true
+unset GW_KEY
 
 die(){ echo "harness-session: $*" >&2; exit 2; }
 usage(){ sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
@@ -68,13 +75,26 @@ check_outside_repo(){ # <path> <what>
     || die "$2 $1 is inside $REPO_ROOT (or could not be checked); keep sessions outside the checkout"
 }
 
-meta_get(){ python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1/meta.json" "$2"; }
+meta_get(){ python3 -c 'import json,sys;v=json.load(open(sys.argv[1]))[sys.argv[2]];print("" if v is None else v)' "$1/meta.json" "$2"; }
 
 # Checks everything a run needs before any session state is created or changed.
 preflight(){
   [ -n "$PROMPT_TEXT" ] || die "give --prompt or --prompt-file"
-  [ -n "${GW_KEY:-}" ] || die "set GW_KEY to a real gateway key"
-  [[ "$GW" =~ ^https?://[^[:space:]]+$ ]] || die "set GW to the gateway /v1 base URL"
+  [ -n "$GW_KEY_VALUE" ] || die "set GW_KEY to a real gateway key"
+  # A plain http(s) URL only: userinfo, query or fragment could carry a credential into meta.json
+  # or an error message, so the rejected value is never echoed.
+  python3 - "$GW" <<'PY' || die "set GW to a plain http(s) gateway /v1 base URL (no credentials, query or fragment)"
+import sys
+from urllib.parse import urlsplit
+try:
+    u = urlsplit(sys.argv[1])
+    ok = (u.scheme in ("http", "https") and u.hostname and not u.username and not u.password
+          and not u.query and not u.fragment and "@" not in u.netloc and not any(c.isspace() for c in sys.argv[1]))
+    u.port  # raises on a malformed port
+except ValueError:
+    ok = False
+sys.exit(0 if ok else 1)
+PY
   [ -n "$TIMEOUT_BIN" ] || die "need GNU timeout (Linux) or gtimeout (macOS: brew install coreutils)"
   PI_BIN="$(command -v "$PI_BIN")" || die "pi not found; npm i -g @mariozechner/pi-coding-agent or set PI_BIN"
   # Absolute, so the path still resolves after the run changes into the workspace.
@@ -83,13 +103,15 @@ preflight(){
   command -v node >/dev/null || die "node not found"
 }
 
-# Starts the loopback auth relay for one run and sets PROXY_PORT. The key reaches it on stdin
-# through a pipe from the printf builtin; the relay's own environment holds only PATH.
+# Starts the loopback auth relay for one run and sets PROXY_PORT and RELAY_TOKEN. The key and the
+# per-run token reach it on stdin through a pipe from the printf builtin; its environment holds only
+# PATH. It exits by itself if this runner disappears without running its EXIT trap.
 PROXY_PID=""
 start_proxy(){ # <run-dir>
   local run="$1" i
-  printf '%s\n' "$GW_KEY" \
-    | env -i PATH="$PATH" node "$REPO_ROOT/scripts/harness-session-proxy.mjs" "$GW" \
+  RELAY_TOKEN="$(python3 -c 'import secrets;print(secrets.token_urlsafe(32))')"
+  printf '%s\n%s\n' "$GW_KEY_VALUE" "$RELAY_TOKEN" \
+    | env -i PATH="$PATH" node "$REPO_ROOT/scripts/harness-session-proxy.mjs" "$GW" "$$" \
         >"$run/proxy.port" 2>"$run/proxy.log" &
   PROXY_PID=$!
   for i in $(seq 1 100); do
@@ -102,22 +124,49 @@ start_proxy(){ # <run-dir>
 }
 stop_proxy(){ [ -z "$PROXY_PID" ] || { kill "$PROXY_PID" 2>/dev/null || true; wait "$PROXY_PID" 2>/dev/null || true; PROXY_PID=""; }; }
 
-# pi's provider points at this run's relay; the file carries no gateway URL and no key.
+# pi's provider points at this run's relay with the run's relay token; the file carries no gateway
+# URL and no gateway key. The token goes to this one python child by environment, not argv.
 write_models_json(){ # <session-dir> <port>
-  python3 - "$1/pi-agent/models.json" "$1/meta.json" "$2" <<'PY'
+  RELAY_TOKEN="$RELAY_TOKEN" python3 - "$1/pi-agent/models.json" "$1/meta.json" "$2" <<'PY'
 import json, os, sys
 path, meta_path, port = sys.argv[1:]
+token = os.environ["RELAY_TOKEN"]
 meta = json.load(open(meta_path))
 cfg = {"providers": {"m5": {
     "baseUrl": f"http://127.0.0.1:{int(port)}/v1", "api": "openai-completions",
-    "apiKey": "added-by-harness-session-relay", "authHeader": True,
-    "compat": {"supportsDeveloperRole": False, "supportsReasoningEffort": False},
+    "apiKey": token, "authHeader": True,
+    # The gateway reads max_tokens; pi's default max_completion_tokens would be ignored.
+    "compat": {"supportsDeveloperRole": False, "supportsReasoningEffort": False, "maxTokensField": "max_tokens"},
     "models": [{"id": meta["model"], "contextWindow": meta["context"], "maxTokens": meta["max_tokens"]}],
 }}}
 tmp = path + ".tmp"
 with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
     json.dump(cfg, f, indent=2)
 os.replace(tmp, path)
+PY
+}
+
+# Runs a command with an empty environment plus an explicit allowlist: the same launcher for the
+# version probe and every run.
+pi_env(){ # <session-dir> <command...>
+  local s="$1"; shift
+  env -i PATH="$PATH" HOME="$s/home" TMPDIR="$s/home/tmp" LANG="${LANG:-C.UTF-8}" TERM=dumb \
+    GIT_CEILING_DIRECTORIES="$s" PI_CODING_AGENT_DIR="$s/pi-agent" PI_OFFLINE=1 PI_TELEMETRY=0 "$@"
+}
+
+# Records which pi session file the first run created, so `continue` resumes exactly that history.
+record_pi_session(){ # <session-dir>
+  python3 - "$1" <<'PY'
+import json, os, sys
+s = sys.argv[1]
+root = os.path.join(s, "sessions")
+files = [os.path.join(d, f) for d, _, fs in os.walk(root) for f in fs if f.endswith(".jsonl")]
+meta_path = os.path.join(s, "meta.json")
+meta = json.load(open(meta_path))
+meta["pi_session"] = os.path.relpath(max(files, key=os.path.getmtime), root) if files else None
+tmp = meta_path + ".tmp"
+json.dump(meta, open(tmp, "w"), indent=2)
+os.replace(tmp, meta_path)
 PY
 }
 
@@ -145,29 +194,32 @@ PY
 )"
   run="$runs/$(printf '%03d' "$n")"; mkdir -m 700 "$run"
   printf '%s\n' "$PROMPT_TEXT" > "$run/prompt.md"
-  local cont_flag=""; [ "$cont" = 1 ] && cont_flag=--continue
+  # Resume the exact pi session file recorded after the first run; never let pi start a fresh one.
+  local session_args=()
+  if [ "$cont" = 1 ]; then
+    local pi_session; pi_session="$(meta_get "$s" pi_session 2>/dev/null || true)"
+    [ -n "$pi_session" ] && [ -f "$s/sessions/$pi_session" ] \
+      || die "no saved pi history for this session (sessions/${pi_session:-?}); start a new session instead"
+    session_args=(--session "$s/sessions/$pi_session")
+  fi
   start_proxy "$run"
   write_models_json "$s" "$PROXY_PORT"
   t0=$(date +%s)
   set +e
-  # pi gets an allowlisted environment built with shell builtins: exported variables AND exported
-  # functions are cleared first. It holds no credential at all (the relay adds it). The prompt goes
-  # in on stdin: no argv exposure, no size limit, no `@file` or `-flag` interpretation.
-  ( path="$PATH" lang="${LANG:-C.UTF-8}" pibin="$PI_BIN" tmo="$TIMEOUT_BIN"
-    while IFS= read -r v; do unset "$v" 2>/dev/null || true; done < <(compgen -e)
-    while read -r _ _ f; do unset -f "$f" 2>/dev/null || true; done < <(declare -Fx)
-    export PATH="$path" HOME="$s/home" TMPDIR="$s/home/tmp" LANG="$lang" TERM=dumb \
-           GIT_CEILING_DIRECTORIES="$s" PI_CODING_AGENT_DIR="$s/pi-agent" PI_OFFLINE=1 PI_TELEMETRY=0
-    cd "$s/workspace" \
-      && exec "$tmo" -k 15 "$cap" "$pibin" --provider m5 --model "$model" \
-           --session-dir "$s/sessions" $cont_flag --no-extensions --no-skills --no-prompt-templates \
-           --no-context-files --print --mode json <"$run/prompt.md" 2>"$run/stderr.log" ) \
+  # pi runs under pi_env (an empty environment plus an explicit allowlist; no credential, since the
+  # relay adds it). The prompt goes in on stdin: no argv exposure, no size limit, no `@file` or
+  # `-flag` interpretation.
+  ( cd "$s/workspace" \
+      && pi_env "$s" "$TIMEOUT_BIN" -k 15 "$cap" "$PI_BIN" --provider m5 --model "$model" \
+           --session-dir "$s/sessions" ${session_args[@]+"${session_args[@]}"} --no-extensions --no-skills \
+           --no-prompt-templates --no-context-files --print --mode json <"$run/prompt.md" 2>"$run/stderr.log" ) \
     | awk 'index($0, "\"type\":\"message_update\"") == 0 { print; fflush() }' \
     | ( cd "$REPO_ROOT" && exec env -i PATH="$PATH" node --import tsx scripts/pi-benchmark-telemetry.ts \
           --log "$run/events.ndjson" --summary "$run/telemetry.json" )
   rc=$?
   set -e
   stop_proxy
+  if [ "$cont" = 0 ]; then record_pi_session "$s"; fi
   t1=$(date +%s)
   case "$rc" in 0) status=done ;; 124|137) status=wall-cap ;; *) status=error ;; esac
   status="$(python3 - "$s/meta.json" "$run" "$n" "$status" "$rc" "$t0" "$t1" <<'PY'
@@ -246,7 +298,7 @@ cmd_start(){
   mkdir -p "$s/workspace" "$s/home/tmp" "$s/pi-agent" "$s/sessions" "$s/runs"
   chmod 700 "$s/pi-agent"
   git -C "$s/workspace" init -q
-  local piver; piver="$("$PI_BIN" --version 2>&1 | head -n 1)"; [ -n "$piver" ] || piver=unknown
+  local piver; piver="$(pi_env "$s" "$PI_BIN" --version 2>&1 </dev/null | head -n 1)"; [ -n "$piver" ] || piver=unknown
   python3 - "$s/meta.json" "$model" "$GW" "$ctx" "$maxtok" "$piver" "$stamp" <<'PY'
 import json, sys
 path, model, gw, ctx, maxtok, piver, stamp = sys.argv[1:]
@@ -275,7 +327,7 @@ cmd_continue(){
   # A session stays bound to the gateway it started with: a key for another gateway must never be
   # paired with this session's history (destination eligibility).
   [ "$(meta_get "$s" gateway)" = "$GW" ] \
-    || die "session was started against $(meta_get "$s" gateway); refusing to continue against $GW"
+    || die "GW differs from the gateway this session started with (see meta.json); refusing to continue"
   run_pi "$s" "$cap" 1
 }
 
