@@ -183,7 +183,7 @@ describe("scripts/harness-session.sh", () => {
     const r = spawnSync("bash", [SCRIPT, "start", "--prompt", "hello"], {
       cwd: dir,
       encoding: "utf8",
-      env: { PATH: process.env["PATH"] ?? "", HOME: dir, GW_KEY: KEY, HARNESS_SESSION_ROOT: sessionsRoot, PI_BIN: "./pi" },
+      env: { PATH: process.env["PATH"] ?? "", HOME: dir, GW_KEY: KEY, GW: "https://gateway.invalid/v1", HARNESS_SESSION_ROOT: sessionsRoot, PI_BIN: "./pi" },
     });
     expect(r.status, r.stderr).toBe(0);
   });
@@ -191,6 +191,7 @@ describe("scripts/harness-session.sh", () => {
   it("refuses to start without a key, a prompt, or with a bad model id", () => {
     expect(run(["start", "--prompt", "x"], { GW_KEY: "" }).stderr).toContain("GW_KEY");
     expect(run(["start"]).stderr).toContain("--prompt");
+    expect(run(["start", "--prompt", "x"], { GW: "" }).stderr).toContain("set GW");
     expect(run(["start", "--model", "a b", "--prompt", "x"]).stderr).toContain("invalid model");
   });
 });

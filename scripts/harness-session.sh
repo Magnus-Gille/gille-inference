@@ -14,7 +14,7 @@
 # Environment:
 #   GW_KEY                 a real gateway key (required for start/continue; never written to disk).
 #                          Prefer a short-lived restricted key: the agent's bash tool can read it.
-#   GW                     gateway /v1 base (default https://inference.gille.ai/v1)
+#   GW                     gateway /v1 base, e.g. https://inference.example.com/v1 (required)
 #   HARNESS_SESSION_ROOT   where sessions live (default ~/harness-sessions); must be outside this
 #                          checkout so pi cannot discover the repository by walking up.
 #   PI_BIN                 pi executable (default: `pi` on PATH)
@@ -38,7 +38,7 @@ unset CDPATH GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRE
       GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
-GW="${GW:-https://inference.gille.ai/v1}"
+GW="${GW:-}"
 PI_BIN="${PI_BIN:-pi}"
 
 die(){ echo "harness-session: $*" >&2; exit 2; }
@@ -69,6 +69,7 @@ meta_get(){ python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))[sys.a
 preflight(){
   [ -n "$PROMPT_TEXT" ] || die "give --prompt or --prompt-file"
   [ -n "${GW_KEY:-}" ] || die "set GW_KEY to a real gateway key"
+  [[ "$GW" =~ ^https?://[^[:space:]]+$ ]] || die "set GW to the gateway /v1 base URL"
   [ -n "$TIMEOUT_BIN" ] || die "need GNU timeout (Linux) or gtimeout (macOS: brew install coreutils)"
   PI_BIN="$(command -v "$PI_BIN")" || die "pi not found; npm i -g @mariozechner/pi-coding-agent or set PI_BIN"
   # Absolute, so the path still resolves after the run changes into the workspace.
