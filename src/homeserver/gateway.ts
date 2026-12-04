@@ -2536,6 +2536,10 @@ async function handleChatProxy(
     if (usage !== null) {
       return { totalTokens: usage, promptTokens: prompt, completionTokens: completion, canonicalModel: servedModel, ttftMs };
     }
+    // A usage frame without total_tokens still carries both counts: bill what was reported.
+    if (prompt !== null && completion !== null) {
+      return { totalTokens: prompt + completion, promptTokens: prompt, completionTokens: completion, canonicalModel: servedModel, ttftMs };
+    }
     // No usage frame: fall back to a conservative estimate (prompt + capped completion). An
     // owner's uplifted allowance is headroom, not observed output: bill the ordinary ceiling.
     const fallbackCompletion = reservationMaxTokens(cfg, parsed.model, effectiveMax, maxTokensTier(principal));

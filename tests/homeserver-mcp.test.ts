@@ -170,6 +170,7 @@ beforeAll(async () => {
   process.env["HOMESERVER_PORT"] = "0";
   process.env["HOMESERVER_MAX_INFLIGHT"] = "2";
   process.env["HOMESERVER_PER_REQUEST_MAX_TOKENS"] = "256";
+  process.env["HOMESERVER_OWNER_MAX_TOKENS"] = "262144";
   process.env["HOMESERVER_KEY_DEFAULT_RPM"] = "1";
   process.env["HOMESERVER_KEY_DEFAULT_TPM"] = "1000000";
   process.env["HOMESERVER_REDEEM_RPM"] = "10000";

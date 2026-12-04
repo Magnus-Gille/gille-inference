@@ -819,7 +819,7 @@ for chunk in stream:
           omitting the field keeps the safer 12,288 default. Owner keys without a credit or daily
           budget may explicitly request up to the configured owner ceiling (262,144 by default) on
           chat completions and the MCP <span class="badge mono">ask</span> tool; the context window,
-          shared with the prompt, still bounds the output. Standard OpenAI clients understand
+          shared with the prompt, still bounds the output, and every call has a 10-minute deadline. Standard OpenAI clients understand
           <span class="badge mono">temperature</span> and <span class="badge mono">top_p</span>.
           Send llama.cpp extensions <span class="badge mono">top_k</span> and
           <span class="badge mono">min_p</span> as extra request-body fields, as above.
