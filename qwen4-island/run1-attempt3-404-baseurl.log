@@ -1,0 +1,4 @@
+[00-PLAN] attempt 1 failed: HTTPError: HTTP Error 404: Not Found
+[00-PLAN] attempt 2 failed: HTTPError: HTTP Error 404: Not Found
+[00-PLAN] attempt 3 failed: HTTPError: HTTP Error 404: Not Found
+[00-PLAN] failed 3 times

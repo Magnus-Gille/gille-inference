@@ -1,0 +1,14 @@
+{
+ "name": "04-VILLAGE",
+ "seconds": 205.4,
+ "first_content_s": 119.2454400062561,
+ "finish_reason": "stop",
+ "usage": {
+  "completion_tokens": 9385,
+  "prompt_tokens": 8052,
+  "total_tokens": 17437,
+  "prompt_tokens_details": {
+   "cached_tokens": 0
+  }
+ }
+}

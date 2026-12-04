@@ -1,0 +1,204 @@
+Write compact code. Need helper for jitter hash. Collect blocks into array of {pos, scale, rotY, color}, then one InstancedMesh.
+
+Let me write.
+
+Village: center (10,-2), w=40 (x), d=24 (z), y=8. So x in [-10,30], z in [-14,10].
+
+Walls: perimeter with two gaps. Inner rows of wall segments forming streets.
+
+Houses: 9, along rows.
+
+Temple near mountain side (west side of plateau, x near -10). Mountain at (-22,-20). So temple at maybe (-4, -8)? Place circular base radius 7 at (-2,-8) maybe. But keep inside plateau. Let's put temple at x=-2, z=-6.
+
+Stairs: 2 staircases down south edge z=10 toward terraces.
+
+Courtyard middle with tree.
+
+Let me code carefully but compactly.
+
+Blocks array: push {x,y,z,sx,sy,sz,ry,color}.
+
+buildWall(x1,z1,x2,z2,height,thickness, opts) - blocks stacked: each block ~0.9 wide, 0.55 high.
+
+Let me write:
+
+```js
+const blocks=[], roofs=[], extras=[];
+function h3(a,b,c){let h=Math.imul(a|0,374761393)+Math.imul(b|0,668265263)+Math.imul(c|0,2246822519);h=Math.imul(h^h>>>13,1274126177);return ((h^h>>>16)>>>0)/4294967296;}
+```
+
+Wall builder:
+```js
+function buildWall(x1,z1,x2,z2,height,thickness,ruin){
+  const dx=x2-x1,dz=z2-z1,len=Math.hypot(dx,dz),ry=Math.atan2(dx,dz); // rotation about Y so block length along wall
+  const rows=Math.max(1,Math.round(height/0.6));
+  const bw=1.1;
+  const n=Math.ceil(len/bw);
+  for(let i=0;i<n;i++){
+    const t=(i+0.5)/n;
+    const rowEnd = ... 
+  }
+}
+```
+Simpler: for each row r (0..rows-1), for each block i, skip if r >= rows-1 and h3() < ruin probability increasing with r. Also skip randomly.
+
+Position: x = x1+dx*t, z=z1+dz*t, y = ZONES.VILLAGE.y + r*0.6 + 0.3.
+
+Scale: sx = thickness, sy=0.55+jitter, sz = bw*0.95 (along wall direction). With rotation ry = atan2(dx,dz) — for a box, local z axis aligned with wall direction. rotation.y = Math.atan2(dx, dz) maps local +z to direction (sin, cos) = (dx,dz)/len. Yes.
+
+Color: grey lerp between #8d8b85 and #b7b3aa.
+
+Roofs: gable roofs — use a shape: could use a triangular prism via BufferGeometry or use a scaled box rotated? Simplest: build gable roof from two slanted boxes (two slabs) — that's fine and cheap, merged into roofs array with instanced mesh too. Actually easier: create a custom prism geometry (triangular) and use InstancedMesh. Let me build a prism geometry: vertices for a triangular prism of unit size, then instance with scale (w, h, d). That gives overhang easily. Let's do that.
+
+Prism geometry: base from (-0.5,0,-0.5) to (0.5,0,0.5), apex at (0,1,0) ridge along z. Build with BufferGeometry non-indexed flat shading.
+
+Vertices:
+- bottom quad corners: A(-0.5,0,-0.5) B(0.5,0,-0.5) C(0.5,0,0.5) D(-0.5,0,0.5)
+- ridge: E(0,1,-0.5) F(0,1,0.5)
+Faces: two slopes: left slope A,D,F,E ; right slope B,E,F,C. Gable ends: triangle A,B,E (at z=-0.5) and D,C,F (at z=0.5). Bottom optional (skip, hidden).
+
+Actually with overhang and no bottom, fine. Let's include bottom too for safety? Skip.
+
+Roof instances: position at house center, y = baseY + wallHeight, scale (5.6, 1.6, 4.6) roughly with overhang.
+
+Roof color: thatch gold or brown, two InstancedMeshes or one with setColorAt. Use one with per-instance color.
+
+Columns: InstancedMesh cylinder radius 0.45 height 5, 14 instances, 3 broken (scale y short).
+
+Temple base: CylinderGeometry(7,7.4,1.2,20) at y=8.
+
+Stairs: 2 staircases — steps as blocks. Add to blocks array.
+
+Tree: trunk cylinder + 3 icosahedrons.
+
+Rocks: a few icosahedrons — could add to blocks? Use separate InstancedMesh with icosahedron geometry. Let's make an "rocks" instanced mesh (say 14 rocks around island? no, village only, few rocks) — spec says "a few rocks". Include ~12 rocks in village area, plus maybe scatter. Keep to village.
+
+Let's write code.
+
+Ground y = ZONES.VILLAGE.y = 8.
+
+Perimeter walls: around plateau rectangle x[-10,30], z[-14,10]. Inset by 0.8. Two gaps: e.g., gap in north wall (z=-14) near x=10, and gap in east wall.
+
+Perimeter segments: north wall from (-9.2,-13.2) to (3.0,-13.2) and (13.0,-13.2) to (29.2,-13.2). South wall from (-9.2,9.2) to (29.2,9.2) but with gaps for stairs? Spec says perimeter with two gaps. Let's do gaps: north wall gap at x∈[6,14], east wall gap at z∈[-4,2].
+
+Inner rows: 3 rows of wall segments forming streets, e.g. walls along z=-8, z=-2, z=4 spanning partial x with gaps for doorways.
+
+Houses along rows: place 9 houses at specified positions.
+
+Let me define house positions array with rotation.
+
+Houses: rectangular stone walls ~5x4x2.6 with doorway gap. Build 4 walls per house: front (with doorway gap), back, two sides. Use buildWall with local coords.
+
+Helper:
+```js
+function house(cx,cz,ry,gable,colorIdx){
+  const w=5,d=4,h=2.6,t=0.45;
+  const cs=Math.cos(ry),sn=Math.sin(ry);
+  const P=(lx,lz)=>[cx+lx*cs+lz*sn, cz-lx*sn+lz*cs];
+  ...
+}
+```
+Rotation: local point (lx,lz) rotated by ry: world x = cx + lx*cos + lz*sin; world z = cz - lx*sin + lz*cos. That's standard rotation about Y (for y-up, rotation by angle θ: x' = x cosθ + z sinθ, z' = -x sinθ + z cosθ). Good.
+
+Walls: back wall at lz=-d/2 from lx=-w/2 to w/2; left wall lx=-w/2 from lz=-d/2 to d/2; right similarly; front wall at lz=+d/2 with doorway gap: two segments from -w/2 to -0.7 and 0.7 to w/2.
+
+Roof: instance at (cx, 8+h, cz) with rotation ry, scale (w+0.9, 1.7, d+0.9). But prism ridge along local z; house depth d along local z — ridge should run along the long axis (w=5 along x). Hmm. My prism has ridge along z (E and F at z=±0.5). So ridge runs along local z. For house with width 5 along x, depth 4 along z, we want ridge along x. So rotate roof instances by ry + PI/2 and scale (d+0.9, 1.7, w+0.9)? Let's think: instance scale (sx, sy, sz) applied to unit prism whose ridge runs along z. To have ridge along world-x-ish (house long axis), we set scale x = depth+overhang (4.9) and z = width+overhang (5.9), then rotate by ry + PI/2? If rotation ry maps local z to house's local +z direction (depth), then to make ridge run along house local x we need to rotate an extra 90°. So roof rotation = ry + Math.PI/2, scale = (w+0.9, 1.7, d+0.9) where now local z of prism (ridge direction) maps to house local x direction... Let's verify: with rotation ry+PI/2, local +z axis maps to direction: x' = sin(ry+π/2)=cos(ry), z' = -sin(ry+π/2) = -sin(ry). Hmm the house local x direction in world is (cos ry, -sin ry) in (x,z). Yes! So local +z of prism maps to house local x. Good. So scale sx applies to prism local x which maps to house local -z... direction (sin(ry+π/2), -cos(ry+π/2)) = (cos? ) let's compute: for rotation with x' = lx cosθ + lz sinθ, z' = -lx sinθ + lz cosθ, local x axis (1,0) maps to (cosθ, -sinθ). With θ=ry+π/2: (cos(ry+π/2), -sin(ry+π/2)) = (-sin ry, -cos ry). House local z axis (0,1) maps to (sin ry, cos ry). So local x maps to -(house local z). Fine — scale sx = depth+0.9 = 4.9, sz = width+0.9 = 5.9. Good.
+
+Now write compactly.
+
+Columns ring: 14 columns radius 6.2 around temple center, height 5 (cylinder unit height 1, scale y). Broken: scale y 1.2-2.
+
+Stairs: from south edge z=10 down toward terraces. Terrace starts at z=10. Two staircases at x=0 and x=20 maybe. Steps: 6 steps descending from y=8 to y=1.45 (terrace bottom). Actually terrace heights: 8 - (i+1)*1.1 for i=0..5 → 6.9 down to 1.4. Stairs from z=10 to z=10+? Let's do steps from z=9.5 going +z, each step 0.9 deep, dropping 1.1 each, 7 steps → ends at z=15.8, y=0.3. Hmm terraces occupy z 10..29.2. Stairs would collide with terrace crops. That's fine visually — but better to keep stairs short: 5 steps down to y=2.5 then... The spec just says "2 stone staircases going down from the south edge of the plateau toward the terraces." I'll make them descend from z=9.0 to z=13.5 with ~7 steps of 0.95 drop each reaching y≈1.4 at z≈15.6. Width 3.
+
+Actually terrace step tops would be at those heights anyway; the stairs will look like a stairway cut. Fine.
+
+Let me write the code now.
+
+Blocks count estimate: perimeter walls ~ (38+24)*2 ≈ 130 m length / 1.1 = 118 blocks per row × ~4 rows = 470. Inner rows 3 × ~30 m = 90 m → 82 blocks/row × 4 = 330. Houses 9 × (5+5+4+4+~3.4) ≈ 21 m each → 19 blocks/row × 4 rows = 78 each = 700. Stairs 2×7=14. Total ~1500 instances. Fine.
+
+Write code.
+
+For colors use THREE.Color lerp.
+
+Let me produce final code.
+
+InstancedMesh creation: count blocks.length.
+
+Also add slight random rotation jitter and scale jitter.
+
+Rocks: icosahedron instanced, ~12.
+
+Tree: trunk CylinderGeometry(0.45,0.6,4,6) at courtyard (10,-2)? But courtyard is middle of plateau and houses/rows there. Put courtyard tree at (10,-2) center — ensure inner wall rows avoid center. Let's design inner rows to leave center open: rows at z=-10.5 (x from -8 to 2 and 18 to 28), z=2.5 similar, and a couple short cross walls. Hmm "3 inner rows of wall segments forming streets". I'll do three walls running along x at z=-9, z=-1, z=7, each split into segments with gaps, but leave a gap in the middle row near center for courtyard.
+
+Simpler: 
+- Row A: z=-9.5, from x=-8 to x=26, with gaps at x∈[4,7] and [16,19].
+- Row B: z=-1.5, from x=-8 to x=2 (gap) and x=18 to 26 — leaving courtyard center open (x 2..18).
+- Row C: z=6.5, from x=-8 to x=26 with gaps.
+
+Houses placed between rows: at z=-6, z=2.5, z=... Let's place:
+Row of houses north: z=-6.2, x = -5, 1, 7, 13, 19, 25 (6 houses) — but row A wall at z=-9.5 behind them. Good.
+Row of houses south: z=2.8, x = -5, 1, 25 (3 houses) with courtyard center x 5..19 at z=2.8? Courtyard center at (10,-2)... hmm.
+
+Let me set courtyard at (10, 1) — center-south. Tree at (10,1). Houses south row at z=2.8 would overlap. Instead: houses south at z=6.0, x=-5,1,25. And row C at z=8.5? Plateau z max is 10, edge wall at 9.2. Let's simplify layout:
+
+Plateau: x∈[-10,30], z∈[-14,10]. Center (10,-2).
+
+- Perimeter walls inset 0.9: x from -9.1 to 29.1, z from -13.1 to 9.1.
+- Inner row A: z=-8.0, x -8..28 with gaps at [3,6] and [14,17].
+- Inner row B: z=-1.0, x -8..0 and x 20..28 (courtyard opening x 0..20 at z=-1). Hmm courtyard should be central.
+- Inner row C: z=5.0, x -8..28 with gaps at [8,12].
+
+Courtyard: open area around (10, 2) between rows B ends and C. Tree at (10,2.5)? Row C at z=5 passes through x=10 with gap 8..12 — good, tree at (10,2.5) sits between B (z=-1) and C (z=5). Nice.
+
+Houses: north row at z=-11 (between perimeter z=-13.1 and row A z=-8): x = -5, 1, 7, 13, 19, 25 — 6 houses, depth 4 → z from -13 to -9. Tight but ok; make z=-10.8.
+
+Hmm perimeter wall at z=-13.1 and house back at z=-12.8 — overlapping slightly. Move perimeter to inset 0.6 → z=-13.4, house center z=-11.0, back wall at -13.0. OK.
+
+South houses at z=7.5: x=-5, 1, 25 (3 houses), depth 4 → z 5.5..9.5, row C at z=5.0 in front. Perimeter at 9.4... house front at 9.5 overlaps. Move south houses to z=7.2 → front 9.2. Perimeter south wall at z=9.4. Tight but acceptable; actually let's just skip south perimeter wall where houses are? Simpler: put south perimeter wall only at x -9..-1 and 21..29? Eh. Let me instead place south houses at z=7.0 and move perimeter south wall to z=9.6 (inset 0.4). Fine — slight overlap of a wall behind a house is invisible-ish. Actually walls are 1.2-1.8 m high and houses 2.6 m, so overlap looks fine.
+
+Stairs at x=2 and x=18, from z=9.0 going south.
+
+Temple near mountain side (west): center (-3,-6)? That's inside row A (z=-8) region... temple radius 7 at (-3,-6) would overlap houses at x=-5,1 z=-11. Hmm. Let's put temple at (-4, 2) — west side, between rows B (which spans x -8..0 at z=-1) ... overlapping.
+
+Alternative: put temple on the north-west corner of plateau: center (-2,-9), radius 7 → covers x -9..5, z -16..-2. That overlaps north house row (x=-5,1 at z=-11) and row A.
+
+Better: shift house rows east. Let's put temple center at (-1, -3) radius 7 covering x -8..6, z -10..4. Then:
+- North house row: x = 8, 14, 20, 26 at z=-11 (4 houses).
+- Middle/south house row: x = 8, 14, 20, 26 at z=6.5 (4 houses) → total 8. Need 9. Add one at (26,-1)? Or place a 9th at x=26,z=2.5. Let's do: north row 4 (x=8,14,20,26 @ z=-11), south row 4 (x=8,14,20,26 @ z=6.8), plus one at (26, 2.0) rotated. Hmm 26,2 might collide with row B east segment (x 20..28 at z=-1) — no, different z. OK but house at (26,2) depth 4 → z 0..4, row B at z=-1 fine.
+
+Courtyard: center around (2,-3)? That's the temple. Let's put courtyard/tree in the open area between temple and rows: maybe at (10, 2)? Row B east segment x 20..28 at z=-1; open area x 6..20, z -1..5. Tree at (12,2). Fine.
+
+Inner rows: 
+- Row A: z=-13.4? no that's perimeter. Let's define:
+  - Row A (north street wall): z=-6.5, x from 4 to 28, gaps at [10,13] and [18,21]. But temple at (-1,-3) r=7 covers x up to 6 — slight overlap at x=4..6. Start row A at x=6.
+  - Row B: z=1.5, x from 6..28 with gaps at [11,14]. Hmm but houses at z=-11 and 6.8 are between rows A(z=-6.5) and B(z=1.5)? House at z=-11 is north of row A. House at z=6.8 is south of row B. Street between A and B (z -6.5..1.5) is where houses... no houses there. Let me put houses in the streets: north houses at z=-10 (north of row A), south houses at z=6.8 (south of row B), street between A and B is empty walkway with tree at (12,-2.5). And temple at (-1,-3) west.
+
+Good enough. Tree at (12,-2.5), rocks around it.
+
+Columns ring radius 6.2 around temple center (-1,-3): 14 columns.
+
+OK, write it.
+
+Also need "grey stone on village plateau edges" — that's terrain mesh, not mine.
+
+Let me write the code now, compact.
+
+Block instance helper:
+```js
+function block(x,y,z,sx,sy,sz,ry,col){blocks.push({x,y,z,sx,sy,sz,ry,c:col});}
+```
+Colors: create THREE.Color objects.
+
+Grey palette: c1=#8d8b85, c2=#b7b3aa. col = new THREE.Color().lerpColors? Use `new THREE.Color(0x8d8b85).lerp(new THREE.Color(0xb7b3aa), t)` — but that allocates; fine, ~1500 allocations at load.
+
+Actually to reduce, precompute 6 grey colors array and pick.
+
+Final code writing.
+
+For the InstancedMesh, need to set matrices after collecting.
+
+Also castShadow/receiveShadow true for meshes.
+
+Roof geometry prism - build non-indexed BufferGeometry with computed normals (flatShading material anyway, but need normals; use computeVertexNormals on non-indexed → flat normals).
+
+Write.

@@ -1,0 +1,5 @@
+The user asks for a concise art-direction and technical plan (max 400 words) before code. But the system prompt says answer with ONLY that module's code in one ```js block. Hmm. The user explicitly asks for plan only, no code yet. The system says "Each turn you will receive one module assignment. Answer with ONLY that module's code." But this turn isn't a module assignment — it's asking for a plan. So I should provide the plan (no code). I'll follow the user's explicit request: concise plan, max 400 words, no code.
+
+Let me write it well: palette, scale, module fit, premium diorama cues.
+
+Keep under 400 words.

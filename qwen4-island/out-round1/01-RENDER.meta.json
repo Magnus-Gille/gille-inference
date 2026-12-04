@@ -1,0 +1,14 @@
+{
+ "name": "01-RENDER",
+ "seconds": 97.2,
+ "first_content_s": 50.49862790107727,
+ "finish_reason": "stop",
+ "usage": {
+  "completion_tokens": 3852,
+  "prompt_tokens": 2337,
+  "total_tokens": 6189,
+  "prompt_tokens_details": {
+   "cached_tokens": 0
+  }
+ }
+}

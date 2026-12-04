@@ -1,0 +1,14 @@
+{
+ "name": "00-PLAN",
+ "seconds": 28.6,
+ "first_content_s": 14.357315063476562,
+ "finish_reason": "stop",
+ "usage": {
+  "completion_tokens": 903,
+  "prompt_tokens": 1106,
+  "total_tokens": 2009,
+  "prompt_tokens_details": {
+   "cached_tokens": 0
+  }
+ }
+}

@@ -1,0 +1,14 @@
+{
+ "name": "02-TERRAIN",
+ "seconds": 159.4,
+ "first_content_s": 115.75839591026306,
+ "finish_reason": "stop",
+ "usage": {
+  "completion_tokens": 6691,
+  "prompt_tokens": 5038,
+  "total_tokens": 11729,
+  "prompt_tokens_details": {
+   "cached_tokens": 0
+  }
+ }
+}

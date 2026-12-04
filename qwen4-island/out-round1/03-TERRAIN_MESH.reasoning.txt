@@ -1,0 +1,228 @@
+Write compact code.
+
+Top surface: PlaneGeometry(170,130,260,200) rotated flat. Need to handle vertices: plane geometry has 261*201 vertices. Set y = islandHeight. Collapse mask==0 vertices to rim: for mask==0, set position to nearest rim point — simpler: clamp x,z to the ellipse boundary (scale to q=1.0 in mask terms) and y = 0.5. Actually collapsing to rim: project point onto ellipse outline. Use direction from center scaled so that q = 1.0 (approximately). Since mask uses perturbed radius, just scale radially: for a vertex with mask 0, compute q; if q>0.66... hmm. Simplest: for mask<=0, push to the point where mask ≈ 0.02 by scaling x,z by factor. Let's compute q0 = sqrt((x/65)^2+(z/47)^2); if q0>1.0, scale to q0 = 1.02 and y = 0.4. But mask perturbation means mask could be 0 at q slightly < 1. Fine — approximate: if mask<=0, scale x,z by (1.0/q0) * 1.0 and y=0.45. That collapses outer verts to the ellipse rim. Good enough.
+
+Then non-indexed: geometry.toNonIndexed() after setting positions? Easier: create plane, modify positions, then toNonIndexed, then compute vertex colors per triangle centroid, and discard triangles fully outside island (mask==0 at all 3 verts... but we collapsed them). Hmm — "Discard triangles fully outside the island": if we collapse, we get degenerate/rim triangles. Better: keep original positions for mask>0, and for triangles where all three verts have mask<=0, skip. For partially outside, collapse the outside verts to rim.
+
+Plan: build plane, get position array, compute mask & height per vertex, store. Then toNonIndexed, iterate triangles: compute masks of 3 verts; if all <=0 skip (need to build new arrays). Otherwise for verts with mask<=0, set to rim position. Then compute colors.
+
+Let me implement with manual arrays.
+
+PlaneGeometry(170,130,260,200): vertices count 261*201 = 52461. Non-indexed: 260*200*2 tris = 104000 tris → 312000 verts. That's a lot but fine-ish. Vertex colors 312000*3 floats. OK.
+
+Actually toNonIndexed on 52k verts gives 312k verts — memory ~ 312000*3*4*2 = 7.5MB. Fine.
+
+Colors:
+- sand on beach (mask < 0.22)
+- grass varied by fbm-ish hash noise; darker green under forest flanks |x|>28
+- pale rock on steep slopes and mountain above y=18
+- brown soil on terrace step tops
+- grey stone on village plateau edges
+
+Slope from neighbouring heights: sample islandHeight at x±1, z±1.
+
+Terrace step tops: inside terrace rect and not on riser — check f within step and not near riser. Simpler: if within terrace rect (with margin) and slope low → soil.
+
+Village plateau edges: within village rect but near border (dist < 3 from edge) → grey stone.
+
+Underside cone: build from radial rings. Top ring follows island outline at y~0.5, tip 45 below. Use a parametric cone: rings from t=0 (top, radius = island outline) to t=1 (tip). Use ellipse with perturbed radius per angle (use fbm noise on angle). For each ring i (0..N), t = i/N, radius scale = (1-t)^0.85, y = 0.5 - 45*t^1.1, with noise displacement. Build as BufferGeometry with flat shading (non-indexed triangles) and vertex colors.
+
+Simplest: build a lathe-like grid: angle segments A=64, rings R=14. verts (R+1)*A. Then create non-indexed by iterating quads. Displacement: r *= 1 + noise(angle, t)*0.18; y += noise*3.
+
+Top ring should follow island outline: at t=0, radius = outline radius at that angle. Compute outline radius by ray-marching? Simpler: use the ellipse with the same perturbation as islandMask: perturb(θ) = 1 + (fbm2(x*0.0125...)-0.5)*0.30 ... but that depends on x,z. Instead, define a function rimRadius(θ) by solving: find r such that islandMask(r cosθ, r sinθ) ≈ 0.02. Do a quick bisection with ~20 iterations. That's 64 angles * 20 = cheap.
+
+Then top ring at that radius, y = 0.45.
+
+Colors: warm sand-brown near top (#a98a63) → grey rock (#6f6a61) at tip, with noise variation.
+
+10 hanging spikes: small cones (ConeGeometry) instanced or merged, placed under the island at random positions, pointing down.
+
+Let me write compactly.
+
+Helper: hash noise local.
+
+Code:
+
+```js
+function hnoise(x,y){ // hash-based value noise
+  let h = Math.imul(Math.floor(x)|0,374761393)+Math.imul(Math.floor(y)|0,668265263);
+  h = Math.imul(h^(h>>>13),1274126177); h^=h>>>16; return (h>>>0)/4294967296;
+}
+function vnoise(x,y){ const ix=Math.floor(x),iy=Math.floor(y),fx=x-ix,fy=y-iy;
+ const ux=fx*fx*(3-2*fx),uy=fy*fy*(3-2*fy);
+ const a=hnoise(ix,iy),b=hnoise(ix+1,iy),c=hnoise(ix,iy+1),d=hnoise(ix+1,iy+1);
+ return (a*(1-ux)+b*ux)*(1-uy)+(c*(1-ux)+d*ux)*uy;}
+function fbm(x,y,o){let s=0,a=.5,n=0,f=1;for(let i=0;i<o;i++){s+=a*vnoise(x*f,y*f);n+=a;a*=.5;f*=2.07;}return s/n;}
+```
+
+Colors as THREE.Color objects, lerp.
+
+Top surface code:
+
+```js
+const pg = new THREE.PlaneGeometry(170,130,260,200);
+pg.rotateX(-Math.PI/2);
+const pos = pg.attributes.position;
+const N = pos.count;
+const M = new Float32Array(N), PX=new Float32Array(N), PZ=new Float32Array(N);
+for(let i=0;i<N;i++){ const x=pos.getX(i), z=pos.getZ(i);
+  const m=islandMask(x,z); M[i]=m;
+  if(m>0){ pos.setY(i, islandHeight(x,z)); }
+  else { // collapse to rim
+    const q=Math.hypot(x/65,z/47);
+    const s = q>0.0001 ? (1.005/q) : 0;
+    pos.setX(i,x*s); pos.setZ(i,z*s); pos.setY(i,0.45);
+  }
+  PX[i]=pos.getX(i); PZ[i]=pos.getZ(i);
+}
+const geo = pg.toNonIndexed();
+geo.computeVertexNormals(); // will be overridden by flatShading? flatShading uses derivatives in shader, normals not needed. Skip.
+```
+
+Actually flatShading:true in material makes normals computed per-face in shader via derivatives — no need for normals. But shadows may use normals; three's flatShading works fine. Still, set normals to face normals? With flatShading true, three uses `normal = normalize(cross(dFdx(vViewPosition)...))`. Actually it uses derivatives of vViewPosition. So fine. But to be safe, computeVertexNormals on non-indexed gives face normals anyway. Skip for perf... it's cheap-ish. I'll skip.
+
+Now build triangle arrays:
+
+```js
+const src = geo.attributes.position.array;
+const triCount = src.length/9;
+const keep = [];
+for(let t=0;t<triCount;t++){
+  const o=t*9;
+  // mask per vertex: recompute from x,z
+  const m0=islandMask(src[o],src[o+2]), m1=islandMask(src[o+3],src[o+5]), m2=islandMask(src[o+6],src[o+8]);
+  if(m0<=0&&m1<=0&&m2<=0) continue;
+  keep.push(t);
+}
+```
+
+Then create arrays of size keep.length*9 for pos and color. For each kept triangle, copy verts; for verts with mask<=0, use rim collapse. But we already collapsed those in pos array (since we set x,z to rim). So just copy directly from src. 
+
+But we discarded triangles fully outside — good.
+
+Colors per triangle: use centroid.
+
+Compute slope: sample heights at centroid ±1.5.
+
+Let me write color function:
+
+```js
+function surfaceColor(cx,cy,cz,m,out){
+  // slope
+  const e=1.6;
+  const hx=(islandHeight(cx+e,cz)-islandHeight(cx-e,cz))/(2*e);
+  const hz=(islandHeight(cx,cz+e)-islandHeight(cx,cz-e))/(2*e);
+  const slope=Math.min(1,Math.hypot(hx,hz));
+  const n=fbm(cx*0.07+3.1,cz*0.07-2.4,3); // 0..1
+  ...
+}
+```
+
+But islandHeight calls for every triangle centroid: 104000*5 calls... too many? Each islandHeight call does fbm 4 octaves + noise etc. ~ maybe 1µs. 500k calls ~ 0.5s. Acceptable-ish but let's reduce: use e=2 and only compute slope via two extra samples (use cached centroid height). 3 extra calls per triangle → 300k calls. Fine.
+
+Actually we can compute slope from triangle geometry directly: normal from cross product of edges. That's free! Use face normal y component: slope = 1 - ny. 
+
+So compute normal from the triangle's own vertices. 
+
+Then:
+- rock if slope > 0.42 or cy > 18 (mountain) with blend.
+- beach sand if m < 0.22.
+- terrace soil: inside terrace rect.
+- village stone: near village rect border.
+- forest dark green if |x|>28.
+
+Let me write:
+
+```js
+function colAt(x,y,z,m,ny,out){
+  const slope=1-Math.max(0,Math.min(1,ny));
+  const n=fbm(x*0.06+3.1,z*0.06-2.4,3);
+  const n2=fbm(x*0.19-5.0,z*0.19+7.7,2);
+  if(m<ZONES.BEACH_MASK){ out.copy(SAND).offsetHSL(0,0,(n2-0.5)*0.06); return; }
+  // grass base
+  out.copy(GRASS_A).lerp(GRASS_B, n);
+  if(Math.abs(x)>28) out.lerp(FOREST, Math.min(1,(Math.abs(x)-28)/10)*0.85);
+  out.offsetHSL(0,0,(n2-0.5)*0.05);
+  // village edge stone
+  const V=ZONES.VILLAGE;
+  const ex=Math.max(Math.abs(x-V.x)-V.w*0.5,0), ez=Math.max(Math.abs(z-V.z)-V.d*0.5,0);
+  const ed=Math.hypot(ex,ez);
+  if(ed<3.0) out.lerp(STONE, 1-ed/3.0);
+  // terrace soil
+  const T=ZONES.TERRACES;
+  if(x>T.x-T.w*0.5-1 && x<T.x+T.w*0.5+1 && z>T.z-0.5 && z<T.z+T.steps*T.stepD+1){
+    const f=(z-T.z)%T.stepD;
+    const onRiser = f<0.7;
+    if(!onRiser) out.lerp(SOIL,0.75);
+    else out.lerp(STONE,0.6);
+  }
+  // rock
+  const rockAmt = Math.max(smoothstep(0.30,0.62,slope), smoothstep(16,26,y));
+  if(rockAmt>0){ out.lerp(ROCK_A.lerp(ROCK_B,n2), rockAmt); }
+}
+```
+
+Careful with lerp mutating ROCK_A — use a temp color.
+
+Note offsetHSL exists on Color. ok.
+
+Underside:
+
+```js
+function rimRadius(theta){
+  let lo=0, hi=1.35;
+  for(let i=0;i<24;i++){ const mid=(lo+hi)/2; const x=Math.cos(theta)*65*mid, z=Math.sin(theta)*47*mid;
+    if(islandMask(x,z)>0.02) lo=mid; else hi=mid; }
+  return (lo+hi)/2;
+}
+```
+
+Wait: mask>0.02 inside. bisection: if mask>0.02 at mid, the rim is farther → lo=mid. yes.
+
+Build cone geometry: A=72 angle segments, R=16 rings.
+
+```js
+const A=72,R=16;
+const verts=[]; // push triangles
+const grid=[];
+for(let i=0;i<=R;i++){
+  const t=i/R;
+  const rr=Math.pow(1-t,0.8);
+  for(let j=0;j<A;j++){
+    const th=j/A*Math.PI*2;
+    const r0=rimRadius(th);
+    const wob=(fbm(Math.cos(th)*2.2+5.0, Math.sin(th)*2.2+t*3.0,3)-0.5);
+    const rad=r0*rr*(1+wob*0.35);
+    const y=0.5-46*Math.pow(t,1.15)+wob*4.0*t;
+    grid.push([Math.cos(th)*rad, y, Math.sin(th)*rad]);
+  }
+}
+```
+
+Then triangles between ring i and i+1, j and j+1. Colors: lerp warm brown → grey by t plus noise.
+
+Tip: at t=1, rr=0 → all points at center; degenerate triangles at last ring — handle by skipping ring R (use R-1) and adding a tip point? Simpler: use rings i=0..R-1 for grid, and add tip vertex; last ring triangles connect to tip. Let's do: grid rings i=0..R-1 (t = i/(R-1) for i<R-1, plus tip). Easiest: build rings for i=0..R-1 with t=i/R (so last ring t=(R-1)/R, small radius), then tip vertex at (0, 0.5-46, 0). Connect last ring to tip.
+
+Spikes: 10 cones. Use ConeGeometry(1,1,6) instanced with random transforms pointing down (rotate PI). Position under island: pick random angle/radius within island, y around -5..-30, scale.
+
+Use InstancedMesh with 10 instances, MeshStandardMaterial flatShading, color grey-brown.
+
+Add all to scene with castShadow/receiveShadow.
+
+Write final code compactly.
+
+For the top surface material: MeshStandardMaterial({vertexColors:true, flatShading:true, roughness:1}).
+
+Let me write it.
+
+Also need smoothstep local — TERRAIN module defines smoothstep at top level (function declaration, hoisted, global within module script). It's a function declaration in TERRAIN module: `function smoothstep(e0,e1,x)`. Since all concatenated into one script, it's accessible. But risk of name collision if another module defines it — contract says only TERRAIN defines it. I'll define my own `ss` to be safe.
+
+Now code.
+
+Triangle color: compute centroid y from the three verts.
+
+Let me finalize.
+
+For normals: I'll call geo.computeVertexNormals() after building non-indexed geometry — gives per-face normals for non-indexed geometry. Good for shadows. But we need to build a new geometry from kept triangles anyway. I'll compute face normals manually while filling? Easier: build positions then computeVertexNormals() on non-indexed → per-face normals. Yes three computes normals per triangle for non-indexed. Good.
+
+Write it.

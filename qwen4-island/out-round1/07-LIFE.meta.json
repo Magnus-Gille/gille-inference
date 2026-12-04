@@ -1,0 +1,14 @@
+{
+ "name": "07-LIFE",
+ "seconds": 205.1,
+ "first_content_s": 104.5772430896759,
+ "finish_reason": "stop",
+ "usage": {
+  "completion_tokens": 7287,
+  "prompt_tokens": 25752,
+  "total_tokens": 33039,
+  "prompt_tokens_details": {
+   "cached_tokens": 0
+  }
+ }
+}

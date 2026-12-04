@@ -1,0 +1,136 @@
+Need to write LIFE module. Careful with names, no collisions.
+
+Let me write it.
+
+Animals: 14 goats + 8 llamas. Each with group, legs pivots, state machine.
+
+Constraints: village rectangle |x-V.x|<w/2, |z-V.z|<d/2, height y = V.y = 8. Terrace steps: z in [10, 10+6*3.2=29.2], height = 8 - (i+1)*1.1.
+
+I'll define zones for wandering: village box and each terrace step box.
+
+Waterfall: 120 instanced small white spheres falling, plus mist (a few transparent spheres), and a semi-transparent light-blue ribbon plane. Position: south-west edge of island. Let's compute an edge point: direction (-0.6, +0.6) normalized-ish... SW means -x, +z. Let's pick angle: x = -52, z = 28 roughly. Let's find a point on the rim: use ellipse semi-axes 65, 47. Direction angle for SW: cos = -0.72, sin = 0.69 → x = -46.8, z = 32.4. Use that direction scaled to mask ~0.22 maybe. Simpler: compute point where islandMask crosses ~0.1 along that direction. I can do a simple bisection using islandMask. That's allowed (islandMask is defined by TERRAIN which is earlier). Good.
+
+Waterfall: particles fall from island edge height (rim height ~0.5) down to -40, looping. Use instanced spheres with per-particle phase.
+
+Birds: 10 birds, each a Group with body + 2 wings (thin triangular planes / box). Circle radius 25-60, height 45-70, angular speed varies, flap wings via rotation.z.
+
+Let's write code with unique names: lf prefix.
+
+Careful: `animated` push functions use (t, dt).
+
+Animal implementation:
+
+```js
+function lfMakeQuadruped(kind){...}
+```
+
+Body: box. Goat: length 1.1, so body box (0.42 wide? ) Let's define in local space: x = forward? Let's make forward = +z? Simpler: build facing +x, then rotate group by yaw. Let's use forward along +Z for legs swinging around X axis. Legs swing rotation.x.
+
+Group structure:
+- root Group (position, rotation.y = heading)
+- bodyGroup (bob y)
+  - body mesh
+  - neckGroup pivot at front
+    - neck mesh
+    - headGroup pivot
+      - head, ears, horns
+  - tail
+  - legPivots[4] at corners, each with leg mesh offset downward.
+
+Goat dims: body length 1.1 (z), width 0.45 (x), height 0.5; body center y ~0.75 (legs 0.55 tall). Legs: box 0.1x0.55x0.1, pivot at top y=0.55 relative to ground, leg mesh translated -0.275.
+
+Llama: length 1.6, taller: legs 0.85, body height 0.55, neck long upright 0.9.
+
+State machine per animal:
+- state 'graze' timer; head lowered (neckGroup.rotation.x = -0.9 lerp), still.
+- state 'walk': target point (x,z) within its zone; speed 0.6-1.0; turn smoothly (lerp angle with wrap); legs swing sin(t*8 + phase) opposite diagonal pairs; body bob.
+
+Zone: assign each animal a home zone: either VILLAGE or a terrace step index. Target chosen within zone bounds, with margin.
+
+y from islandHeight(x,z). Note village is flat at 8 and terraces flat; islandHeight returns exact there. Good — but animals at terrace step edges may clip; keep margin 1.2 m from step edges.
+
+Also note the terrace west end has a 1 m path and crops; animals walking on crops is fine visually.
+
+Bird: body small elongated box/cone, two wings as thin flat triangles (use BufferGeometry triangle or PlaneGeometry rotated). Use a custom triangle geometry for wings, DoubleSide.
+
+Waterfall mist: a few transparent spheres at base, or a low cone. Keep simple: 8 instanced spheres with additive-ish transparency, animate scale pulsing.
+
+Also ribbon: "vertical ribbon of semi-transparent light-blue planes with animated vertical UV/offset (no texture: animate small white spheres falling instead)". So we can just do spheres + mist; maybe add a faint plane ribbon with opacity 0.18. I'll add a thin plane with transparency, no UV animation needed. Actually spec says animate spheres instead. I'll include a subtle ribbon plane too (semi-transparent light-blue) — fine.
+
+Let's write.
+
+Careful about shadow: animals castShadow true.
+
+Instanced spheres for waterfall: geometry IcosahedronGeometry(0.12,0) or SphereGeometry(0.1,4,3). 120 particles.
+
+Particle data: x offset spread, z offset, phase, speed, radius.
+
+Waterfall origin: at rim point (wx, wz), top y = islandHeight(wx,wz) ~0.5, fall to y = -42. Height ~42. Particle: y = topY - ((t*speed + phase) % 1) * fallH. Add slight outward drift.
+
+Also a small stream on top: skip.
+
+Mist: at bottom, a cluster of ~10 spheres pulsing opacity — use a single Mesh with transparent material, animate scale. I'll make a small group of 6 icosahedrons with opacity 0.25, animated scale/rotation.
+
+Let's now write code carefully.
+
+Angle smoothing: 
+```js
+function lfAngleLerp(a,b,t){ let d=((b-a+Math.PI)%(Math.PI*2)+Math.PI*2)%(Math.PI*2)-Math.PI; return a+d*t; }
+```
+Use turn rate: a += d * min(1, dt*turnRate).
+
+Legs: legPivots array; diagonal pairs: indices 0 (front-left), 1 (front-right), 2 (back-left), 3 (back-right). Swing: 0 & 3 together, 1 & 2 together, opposite phases.
+
+Body bob: bodyGroup.position.y = baseY + sin(t*8*2)*0.02*walkAmount.
+
+Head: graze → neckGroup.rotation.x = -1.0 (head down); walk → -0.05 plus slight bob.
+
+Let me define neck pivot at front top of body; rotation.x negative tilts forward if forward is +z? Let's set: neck group positioned at (0, bodyTop, +bodyLen*0.5). Neck mesh extends upward: translate +y. Rotating neckGroup.rotation.x by -0.5 tilts it toward +z (forward) if... rotation about X axis: a point at +y rotates toward +z for positive angle? Rotation about X: y' = y cos - z sin, z' = y sin + z cos. For point (0,1,0), angle θ: y'=cosθ, z'=sinθ. Positive θ moves toward +z. So forward is +z and positive rotation.x tilts forward. So graze: neckGroup.rotation.x = +1.1 (head down/forward). Walk idle: 0.15.
+
+Legs: pivot at hip, mesh below. rotation.x positive swings foot toward +z (forward). Good.
+
+Head group at top of neck: position (0, neckLen, 0) within neckGroup; head mesh offset.
+
+Horns for goat: two small cones angled. Ears: small boxes.
+
+Tail: small box at back.
+
+Now build geometry: reuse shared geometries where possible to keep counts sane. Use BoxGeometry(1,1,1) shared, scaled per mesh. That's fine.
+
+Materials: goatMat white, llamaMat tan (two variants), hornMat grey, darkMat for hooves maybe.
+
+Count: 22 animals × ~10 meshes = 220 meshes. That's a lot of draw calls but acceptable? 220 draw calls plus terrain etc. Might be heavy but OK for 60fps on desktop. Could reduce by merging body parts... but legs need pivots. Keep it; it's fine.
+
+Actually let's reduce meshes: body, neck, head, tail, 4 legs = 8, plus goat horns (2) and ears (2) → 12. 22*12 = 264. Hmm. Acceptable-ish. Could skip ears. I'll include ears only for goat? Spec asks ears. Keep them but small boxes — fine.
+
+Let's write final code.
+
+Birds: 10 birds. Each group: body (cone or box), 2 wings. Wing geometry: triangle via BufferGeometry with 3 verts, DoubleSide material.
+
+Bird animation: angle = t*speed + phase; pos = (cx + cos*r, y + sin(t*0.7)*2, cz + sin*r); heading tangent: rotation.y = -angle + something. For circle param (cos a, sin a) with a increasing, velocity direction = (-sin a, cos a). Group forward is +z in our convention? Let's set bird forward +z too. Then heading yaw = atan2(vx, vz) = atan2(-sin a, cos a) = -a... atan2(-sin a, cos a) = -a. So rotation.y = -a. Good, but let's just compute with atan2 for clarity.
+
+Wing flap: wingL.rotation.z = sin(t*flapSpeed)*0.7, wingR.rotation.z = -same.
+
+Wing geometry oriented so it extends along ±x, flap about z axis. Triangle verts: for left wing extending -x: (0,0,0.15),(0,0,-0.15),(-1,0,0) scaled by wing length. Place group at body, rotate about z.
+
+OK.
+
+Waterfall particles: also need them to be visible; use MeshStandardMaterial white with emissive? Use MeshBasicMaterial? Spec says semi-transparent light-blue planes for ribbon; particles white spheres. Use MeshStandardMaterial({color:0xffffff, transparent:true, opacity:0.85, flatShading:true}). Fine.
+
+Now write.
+
+One more: "Spawn 14 goats and 8 llamas inside the village courtyard and on the terrace steps". Zones: village rect (inset margin 2), and terrace steps (each step band inset in z by 0.9, x inset 2.5).
+
+Also avoid the temple base? Temple at (-2,-6) r 7 within village rect x -10..30, z -14..10. Animals may walk through columns; acceptable. Could add exclusion: keep animals out of temple radius 8. Let's add simple rejection when picking target: if within temple circle r 8.2, re-pick. Simple loop.
+
+Write code now.
+
+For y: islandHeight(x,z) each frame.
+
+Also add slight random idle head motion while grazing.
+
+Let me produce the code.
+
+Edge case: `animated` array functions get (t, dt).
+
+Final code.

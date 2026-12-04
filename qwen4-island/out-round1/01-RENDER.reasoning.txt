@@ -1,0 +1,92 @@
+Write RENDER module. Note: it must not touch rng/islandHeight at top level. Fine.
+
+Camera start angle: south-east means +x, +z. Position at angle... let's just compute.
+
+Let me write code carefully.
+
+Sky shader: use vWorldPosition or vNormal.y.
+
+Clouds: 12 clusters of 6-10 icosahedrons, use InstancedMesh? Simpler: create clusters as groups with merged geometry per cluster... Let's use one InstancedMesh with 12*8 = ~96 instances, updating matrices each frame — that's fine but requires per-instance matrix updates. Alternatively create a Group per cluster with a merged geometry of icosahedrons. Simpler approach: for each cluster, create a Group containing 6-10 Meshes sharing one geometry and material; then animate group position. 12 clusters * 8 = 96 meshes — that's ok but rule says prefer InstancedMesh for >30 repeated. Let's do InstancedMesh with 96 instances, and animate by storing base offsets and cluster centers, recomputing matrices each frame. That's fine perf-wise (96 matrix updates).
+
+Actually simpler: use InstancedMesh and store per-instance base local offset + cluster index; cluster center drifts with t. Compute matrix = translate(clusterCenter) * translate(offset) * scale. Use dummy Object3D.
+
+Cloud material: MeshStandardMaterial flatShading, transparent, opacity 0.85, white, depthWrite maybe true. Low opacity 0.75.
+
+Fog: FogExp2 density 0.0016 with horizon color.
+
+Shadow camera: ortho 150x150 → left -75, right 75, top 75, bottom -75, near 1 far 400.
+
+Sun direction from high south-east: position (120, 160, 90)? South = +z typically. "high south-east" → x positive, z positive, y high. Use (110, 150, 80) normalized * 220.
+
+Camera path: angle = startAngle + t * 2π/40. Start angle so first frame sees south-east: position x = R*cos(a), z = R*sin(a). South-east = +x, +z → a = π/4 ≈ 0.785. But "three-quarter overhead" height 70 → fine.
+
+Radius breathing: R = 132.5 + 17.5*sin(t*0.13) → between 115 and 150. Height: 57.5 + 12.5*sin(t*0.09 + 1.0) → 45..70.
+
+Target sway: (1.5*sin(t*0.11), 6 + 1.2*sin(t*0.07), 1.5*cos(t*0.09)).
+
+Also push camera update into animated? The spec says main loop updates camera. I'll do it in the loop directly.
+
+Resize handler.
+
+Sky sphere: radius 900, side: BackSide, depthWrite false, fog false. Set material.fog = false for ShaderMaterial anyway (no fog by default).
+
+Shader:
+varying vec3 vWorldPos; in vertex: vWorldPos = (modelMatrix*vec4(position,1.0)).xyz; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0);
+
+fragment: float h = normalize(vWorldPos).y; mix colors.
+
+Colors: horizon warm pale haze #f3e6cf-ish, above #6fa8dc, below lighter #dfeaf2.
+
+Implement: 
+vec3 col = mix(horizon, zenith, smoothstep(0.0, 0.55, h));
+below: mix(horizon, belowCol, smoothstep(0.0,-0.4,h));
+
+Also add slight sun glow? Keep simple.
+
+Tone mapping ACESFilmic, exposure ~1.05, outputColorSpace SRGBColorSpace.
+
+Also add renderer.shadowMap.type = PCFSoftShadowMap.
+
+Cloud drift: clusters at radius 250-600 from center, y between -80 and -160 (below island) plus a few around at similar height. Give each cluster velocity; wrap around when beyond radius.
+
+Let's write:
+
+const cloudGeo = new THREE.IcosahedronGeometry(1, 0);
+const cloudMat = new THREE.MeshStandardMaterial({color:0xffffff, flatShading:true, transparent:true, opacity:0.72, roughness:1, metalness:0, depthWrite:false});
+const CLOUDS = 12, PER = 8 (random 6-10 per cluster but instanced count fixed: compute total instances first).
+
+Build per cluster: count = 6 + floor(rng?...) — but rng is owned by TERRAIN and available at top level? RENDER runs first in concatenation order (RENDER, TERRAIN, ...). So rng is not defined at RENDER top level! Must not use rng. Use own local PRNG (mulberry32 with different seed) — allowed since I only need to not define shared names. I'll define a local `const rnd = mulberry32(4242)` as a non-shared local name... careful: name collision risk? Use `cloudRand`.
+
+Total instances: sum of counts.
+
+Animation: each cluster has center (x,y,z), drift velocity, and per-instance local offsets & scales. Update: center += vel*dt; wrap when |x|>R.
+
+Let me code it.
+
+Also add clouds receiving no shadow (castShadow false).
+
+Write final code.
+
+Also add renderer.setPixelRatio(Math.min(devicePixelRatio,2)).
+
+Also maybe add a subtle ambient? Hemisphere covers.
+
+Let me produce.
+
+For instanced cloud matrices: store arrays: clusterIdx per instance, local offset Vector3, scale Vector3, rotation (quaternion) maybe fixed. Then per frame compute.
+
+Performance: 12 clusters * ~8 = ~96 setMatrixAt per frame — fine.
+
+Code:
+
+const cloudClusters = [];
+for (let c=0;c<12;c++){ ... }
+Then instanceData array.
+
+Then animated.push((t,dt)=>{ update clusters, dummy... }).
+
+Also camera animation: push into animated? The loop updates camera itself; but I can push camera into animated too — spec says main loop update camera. I'll do it in loop.
+
+Edge: `animated` may receive functions; loop iterates a snapshot? Just iterate.
+
+Write it.

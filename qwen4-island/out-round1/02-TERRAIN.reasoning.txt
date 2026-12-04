@@ -1,0 +1,142 @@
+Write TERRAIN module. Need rng mulberry32 seed 1337, value noise fbm with own seed.
+
+Let me write carefully.
+
+islandMask: elliptical falloff with semi-axes 65 x, 47 z. Compute normalized elliptical radius: q = sqrt((x/65)^2 + (z/47)^2). Perturb by fbm: r_pert = q / (1 + fbm*0.18) or q * (1 + 0.18*fbm). Then mask = smoothstep(1.0, 0.72, r_pert) giving 0 outside, 1 inside.
+
+Actually "rising smoothly to 1 in the interior" — mask = smoothstep(1.02, 0.70, rp). At rp <= 0.70 mask=1, at rp >= 1.02 mask=0. Good.
+
+islandHeight: base = 2 + 5*mask + fbm hills amplitude 3 (scaled by mask). Mountain cone: peak height h at centre, smooth to 0 at radius r. So mountain contribution: d = dist/r; if d<1: mc = (1-d)^? Use smooth falloff: m = (1 - smoothstep(0,1,d)) maybe with pow for steep cone. Add ridged noise for ridges: ridge = 1 - |noise| ; multiply amplitude. Peak height should reach h at centre: height += h * cone(d) where cone(0)=1. But base already contributes; that's fine, "peak height h at its centre" approximately — maybe better to set the mountain region height to blend toward h. Let's do: mountain adds h * pow(1-d, 1.6) plus ridged detail scaled by (1-d)*d*something. Actually to guarantee peak ~h, we could do: target = base + h*cone; fine.
+
+But also we want mountain to not be flattened by village etc. Village is at (10,-2) 40x24, mountain at (-22,-20) r 30 — distance from village center to mountain center = sqrt(32^2 + 18^2) = 36.7, village half-diagonal ~ sqrt(20^2+12^2)=23.3. So mountain edge at radius 30 from (-22,-20) — village west edge at x = -10, distance from mountain center = 12 → inside mountain! Hmm, village rectangle x in [-10, 30], z in [-14, 10]. Mountain center (-22,-20), r=30. Distance from mountain center to village near corner (-10,-14) = sqrt(144+36)=13.4 < 30. So the village plateau would cut into the mountain cone. That's the contract; flattening village over 5m margin will produce a cliff on the mountain's east side. That's fine — it's what's specified. Apply village flattening after mountain so village stays flat.
+
+Terraces: exact flat steps inside rectangle x in [-8, 28], z in [10, 29.2], height = 8 - (i+1)*1.1. With short steep riser between steps. Implement: compute local z, step index i = floor((z-10)/stepD), frac within step. Height = villageY - (i+1)*stepH, with riser blending over ~0.5 m of z near the step boundary. Use smoothstep over a small band: e.g., transition width 0.6 m centered at boundary. So height = lerp(prevHeight, newHeight, smoothstep(0, 1, (zFrac*stepD)/riserWidth))... Let's define:
+
+zi = z - 10; if zi < 0 or zi >= steps*stepD → not in terrace. i = floor(zi/stepD); f = zi - i*stepD; riser = 0.55; blend = smoothstep(0, riser, f) — but that means at f<riser it's still previous height, giving a short steep riser. Actually with smoothstep over riser width the riser slope = stepH/riser = 1.1/0.55 = 2 → 63°, steep. Good. Also add x-edge falloff at rectangle sides? Contract says "inside the terrace rectangle" — add small margin blend on x edges (2 m) to avoid vertical walls at sides. I'll blend using a mask factor based on x distance to edges and z ends.
+
+Also terraces should be flat exactly; use weight w = smoothstep on x margins.
+
+Beach: mask < BEACH_MASK slopes gently down to ~0.5 at edge. Implement: compute base height, then beachFactor = smoothstep(BEACH_MASK, 0.0, mask) → 1 at edge. Then height = mix(height, 0.5 + small noise, beachFactor)... Actually "slopes gently down to ~0.5 at the edge". So at mask=BEACH_MASK keep base, at mask→0 height ≈ 0.5. Use t = clamp((BEACH_MASK - mask)/BEACH_MASK, 0, 1) → 0..1; height = mix(h, 0.5, smoothstep(0,1,t)). But careful: at mask=0 height would be 0.5, but the mesh only exists where mask>0. Fine.
+
+Also mask used to fade hills.
+
+Value noise: implement hash-based 2D value noise with smoothstep interpolation, fbm with 4 octaves. Own seed constant.
+
+Also need to ensure mountain doesn't get flattened weirdly by beach. Fine.
+
+Also should the mountain be excluded from village flattening? Village flatten blends over 5 m margin: weight = smoothstep over distance outside rect. Use rect SDF: dx = max(|x - cx| - w/2, 0), dz = max(|z - cz| - d/2, 0); d = sqrt(dx²+dz²); weight = 1 - smoothstep(0, 5, d) → 1 inside, 0 outside beyond 5 m. Then height = mix(h, VILLAGE.y, weight).
+
+Terraces: weight similar with margin 2.5 m, and also don't flatten where terrace height would be above... just apply.
+
+Also add slight noise to terrace floor? "exact flat steps" — keep flat, TERRACES module adds crop rows.
+
+Also maybe add a small amount of noise outside terraces.
+
+Let me also make mountain ridged noise: ridged = 1 - Math.abs(noise*2-1); amplitude scaled by cone profile so peak stays ~h at centre: mountainH = h * cone + ridgeAmp * cone * (ridged - 0.5) * something. Let's do:
+
+cone = pow(1 - d, 1.5) with d = dist/r clamped. Actually at d→1, cone→0 smoothly. Use smoothstep-based: cone = 1 - smoothstep(0,1,d) gives 0 at d=1 but derivative... fine. Use cone = Math.pow(1 - d*d, 1.2)? Let's just: t = clamp(1 - d, 0, 1); cone = t*t*(3-2*t) (smoothstep of t) → smooth to 0 at edge and flat-ish at peak. Hmm at peak derivative 0 → good plateau-ish peak. Maybe t^1.35 for steeper. Use cone = Math.pow(t, 1.25) * (0.35 + 0.65*t) ... keep simple: cone = t*t*(3-2*t).
+
+Ridged detail: ridge = 1 - Math.abs(2*noise2(x*0.06, z*0.06) - 1); add (ridge - 0.5) * 6 * t * (1-t)*4 → strongest mid-slope. Plus finer noise * 2 * t.
+
+Also expose nothing else.
+
+Write code.
+
+rng: mulberry32(1337) returns function returning [0,1).
+
+Noise functions: hash2(ix, iy) using seed 20240.
+
+const NOISE_SEED = 20240123;
+
+function hash2(x, y){ let h = x*374761393 + y*668265263 + NOISE_SEED; h = (h ^ (h>>>13)) * 1274126177; h = h ^ (h>>>16); return (h>>>0)/4294967295; }
+
+Careful with 32-bit ops in JS: use Math.imul.
+
+function hash2(ix, iy) {
+  let h = Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + 1337;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  h ^= h >>> 16;
+  return (h >>> 0) / 4294967296;
+}
+
+valueNoise(x,y): ix = Math.floor(x), fx = x-ix; u = fx*fx*(3-2fx); bilinear.
+
+fbm(x,y,oct=4): amplitude sum.
+
+islandMask: 
+const q = Math.hypot(x/65, z/47);
+const n = fbm(x*0.012 + 11.3, z*0.012 - 7.1, 4); // 0..1
+const perturb = 1 + (n - 0.5) * 0.34;
+const rp = q / perturb;  // dividing makes lobes
+mask = smoothstep(1.0, 0.68, rp) → but need 0 outside; smoothstep(edge0=1.0, edge1=0.68, x) with decreasing... implement smoothstep(a,b,x) generic that handles a>b.
+
+Let me write smoothstep(edge0, edge1, x) standard: t = clamp((x-e0)/(e1-e0),0,1); return t*t*(3-2t). Works with e1<e0.
+
+mask = smoothstep(1.0, 0.66, rp). At rp = 1.0 → 0; rp ≤0.66 → 1. Good.
+
+Also add slight angular lobes: maybe add a second fbm at higher freq for bays. Fine with two octaves combos.
+
+islandHeight:
+
+function islandHeight(x, z) {
+  const m = islandMask(x, z);
+  if (m <= 0) return 0;
+  // base
+  const hills = fbm(x*0.021 + 3.7, z*0.021 - 5.2, 4) - 0.5; // -0.5..0.5
+  let h = 2 + 5 * m + hills * 6 * m; // amplitude 3 → hills*6 gives ±3
+  ...
+}
+
+Hmm "gentle fbm hills (amplitude 3)" → ±3 maybe too much; use ±1.5? amplitude 3 total → use hills*3 where hills is -0.5..0.5 → ±1.5. I'll use *4 for ±2. Let's use amplitude 3 meaning range 3 → hills * 3.
+
+Mountain:
+const mdx = x - Z.M.x, mdz = z - Z.M.z; const d = Math.hypot(mdx,mdz)/Z.M.r;
+if (d < 1) { t = 1-d; cone = t*t*(3-2*t); ridge = 1 - Math.abs(2*noise(x*0.055, z*0.055)-1); h += Z.M.h * cone + (ridge-0.5)*7*t*(1-t)*4 ... }
+
+Wait, adding h*cone means at centre h = base + 46 ≈ 53. Contract says peak height h at its centre. Slight overshoot acceptable? Better: make mountain set the height towards peak: h = h*(1-cone) + (base? ) Hmm. Simpler: h += (Z.M.h - 4) * cone so peak ≈ base+... Let's just do h += Z.M.h * cone and accept ~50 at centre; but they said "peak height h". To be safe, blend: target = Z.M.h; h = mix(h, target + ridgeDetail, cone*0.9)? That would flatten the mountain top. Actually mixing toward a target with cone weight: at centre cone=1 → h = target + ridge detail. Good, that makes peak exactly h at centre. Let's do:
+
+const blend = cone; // 0..1
+h = h * (1 - blend) + (Z.M.h + ridgeDetail * blend) * blend;  hmm messy.
+
+Simpler: h = h + (Z.M.h + ridgeDetail - h) * blend, where ridgeDetail = (ridge-0.5)*8 * t*(1-t)*4 (zero at centre and edge). At centre blend=1 → h = Z.M.h exactly. At edge blend=0 → unchanged. Mid-slope gives cone shape. Good.
+
+But careful: blend = smoothstep of t gives broad plateau near peak? t = 1-d; blend = t*t*(3-2t). At d=0.5, t=0.5, blend=0.5. So half-way up, height halfway. That's a linear-ish cone. Steeper: blend = Math.pow(t, 0.8)? "steep rocky cone" → use blend = t^0.75 maybe. Let's use blend = Math.pow(t, 0.85) — near peak, t small, blend small... hmm pow with exponent <1 makes blend larger near edge → steeper near top? Let's think: cone profile height = h*blend. Steep cone means blend rises fast with t (near centre). blend = t^2 rises slowly → gentle. blend = sqrt(t) rises fast → steep near centre, flat top. Use blend = Math.pow(t, 0.7) for a steep, slightly domed peak. I'll use t^0.75.
+
+Also add rocky noise on mountain: h += (fbm(x*0.09, z*0.09, 3)-0.5)*3 * (1-blend)*? Keep simple: add small noise scaled by t*(1-t)*4.
+
+Village flatten: after mountain.
+
+Terraces: after village. Note terrace z starts at 10 = south edge of village (village z range [-14, 10]). Terrace flatten weight: rect x in [-8,28], z in [10, 29.2]. Use SDF with margin 2.0 for x sides and z ends, but at the north edge (z=10) it should meet the village smoothly — village already flat at 8, terrace step 0 is at 8-1.1=6.9. The riser handles it.
+
+Compute:
+const tz0 = Z.T.z, tSteps = Z.T.steps, tD = Z.T.stepD;
+if (z >= tz0 - 0.001 && z <= tz0 + tSteps*tD) { ... }
+zi = z - tz0; i = Math.floor(zi / tD); if i >= tSteps → i = tSteps-1; f = zi - i*tD; if f<0 f=0.
+riser = 0.6;
+stepBlend = smoothstep(0, riser, f);  // 0 at start of step (still previous height), 1 after riser
+prevH = ZONES.VILLAGE.y - i*Z.T.stepH; newH = prevH - stepH;
+hTerr = prevH + (newH - prevH) * stepBlend = ZONES.VILLAGE.y - (i + stepBlend)*stepH.
+
+Weight: wx = smoothstep over x margins: dxOut = distance outside rect in x = max(|x-cx| - w/2, 0); wx = 1 - smoothstep(0, 2.5, dxOut). Similarly z: for the north end (z < tz0) we want weight 0 quickly — but we already gate z >= tz0. For south end (z > tz0+steps*tD) weight falls to 0 over 3 m. Use dzOut = max(z - (tz0 + steps*tD), 0) → wZ = 1 - smoothstep(0, 3, dzOut). Also for z < tz0 gate: use wZn = smoothstep(tz0 - 0.6, tz0 + 0.2, z)? Since village is flat at 8 and terrace step0 at 6.9, the transition happens right at boundary. Let's include: wZn = smoothstep(tz0 - 1.0, tz0 + 0.8, z) so it ramps from village level. Hmm but the height formula at f near 0 gives prevH = village Y - 0 = 8 for i=0 — wait for i=0, prevH = 8, newH = 8 - 1.1 = 6.9. So at z slightly > 10 the height ramps from 8 down to 6.9 across the riser. So no extra north gating needed; just gate z >= tz0. But we need weight 0 for z<tz0. Use wZ = (z >= tz0) ? ... : 0. Simpler: wZn = smoothstep(tz0 - 0.01, tz0 + 0.01, z) — effectively a hard gate but with tiny blend. Actually the height formula is continuous at z=tz0 for i=0 (gives 8 = village height). Good, so hard gate is fine and continuous.
+
+Then h = mix(h, hTerr, w) where w = wx * wZs.
+
+Beach: after all, apply beach slope. But beach should not eat the village/terraces? Village is interior (mask high), terraces at z 10..29.2, x -8..28 — check mask there: z=29, x=28: q = hypot(28/65, 29/47) = hypot(0.43, 0.617) = 0.752 → perturb ~1 → mask = smoothstep(1.0,0.66,0.752) ≈ t = (1.0-0.752)/0.34 = 0.729 → smooth = 0.729²(3-2*0.729)= 0.531*1.542=0.819. OK >0.22, fine. Beach won't affect it much since beach factor = based on mask.
+
+Beach factor: bf = smoothstep(BEACH_MASK, 0.02, m) → 0 when m >= 0.22, 1 when m ≤ 0.02. Then h = mix(h, 0.5 + smallNoise, bf). But we also want the edge to slope gently. base = 2+5m at m=0.22 → 3.1; at edge 0.5. Good.
+
+Also ensure beach doesn't flatten village: village m is ~1 → bf=0. Good.
+
+Finally, return h.
+
+Also maybe expose nothing else. Keep functions self-contained.
+
+Also, terrace crop rows need flat ground — fine.
+
+Write the code.
+
+One more: "gentle fbm hills" should be suppressed near village/terraces (they get flattened anyway).
+
+Also the mountain should not be flattened by beach — mountain interior mask high.
+
+Code it.

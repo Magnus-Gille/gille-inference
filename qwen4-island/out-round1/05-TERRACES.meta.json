@@ -1,0 +1,14 @@
+{
+ "name": "05-TERRACES",
+ "seconds": 173.5,
+ "first_content_s": 91.70306706428528,
+ "finish_reason": "stop",
+ "usage": {
+  "completion_tokens": 6623,
+  "prompt_tokens": 15083,
+  "total_tokens": 21706,
+  "prompt_tokens_details": {
+   "cached_tokens": 0
+  }
+ }
+}

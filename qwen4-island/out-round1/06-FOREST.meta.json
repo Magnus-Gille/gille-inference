@@ -1,0 +1,14 @@
+{
+ "name": "06-FOREST",
+ "seconds": 231.0,
+ "first_content_s": 106.62641716003418,
+ "finish_reason": "stop",
+ "usage": {
+  "completion_tokens": 8943,
+  "prompt_tokens": 19439,
+  "total_tokens": 28382,
+  "prompt_tokens_details": {
+   "cached_tokens": 0
+  }
+ }
+}

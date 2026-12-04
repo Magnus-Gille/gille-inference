@@ -1,0 +1,14 @@
+{
+ "name": "03-TERRAIN_MESH",
+ "seconds": 161.4,
+ "first_content_s": 94.04564809799194,
+ "finish_reason": "stop",
+ "usage": {
+  "completion_tokens": 7261,
+  "prompt_tokens": 7610,
+  "total_tokens": 14871,
+  "prompt_tokens_details": {
+   "cached_tokens": 0
+  }
+ }
+}

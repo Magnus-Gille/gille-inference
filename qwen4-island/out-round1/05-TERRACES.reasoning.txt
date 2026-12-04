@@ -1,0 +1,125 @@
+Need to write TERRACES module. Note: previous modules' outputs got truncated but that's fine.
+
+Let me write carefully.
+
+ZONES.TERRACES = { x:10, z:10, w:36, steps:6, stepD:3.2, stepH:1.1 }.
+
+Step i occupies z in [10 + i*3.2, 10+(i+1)*3.2], height = 8 - (i+1)*1.1. x in [-8, 28].
+
+Retaining wall along south (+z) edge of each step: at z = 10+(i+1)*stepD, from step top down to next step height (step i+1 height = 8-(i+2)*1.1). For last step (i=5), down to islandHeight just beyond.
+
+Wall height = stepH = 1.1 for i<5. Blocks: BoxGeometry 1x1x1 scaled.
+
+Crop rows: rows parallel to x, 0.55 m apart. Step depth is 3.2 m, so about 5 rows per step. Each row a line of small plants. Alternate crops per step: step%3==0 cabbage, 1 wheat, 2 maize.
+
+Path 1 m free at one end — say west end x from -8 to -7 free.
+
+Stairway at east end: x around 26-27.5, running down all steps.
+
+Scarecrows: 3-4. Hay stacks: 4.
+
+InstancedMesh counts: crops. Let's compute: per step, rows = floor((3.2 - 0.6)/0.55) ≈ 5 rows. Plants per row: x from -7 to 25 → 32 m, spacing 0.7 → ~46 plants. 5*46 = 230 per step, 6 steps = 1380. That's fine for instanced. Maybe reduce spacing to 0.85 → 38 per row → 190 per step → 1140 total. Fine.
+
+Let's split into 3 InstancedMesh, one per crop type, with counts computed.
+
+Placement: y = step top height. Plants sit slightly above.
+
+Colors per type with setColorAt.
+
+Also need to ensure crops are placed on step tops which are flat at exact heights — good.
+
+Retaining wall blocks: along x from -8 to 28 = 36 m, block length ~1.1, so ~32 blocks per course, 2 courses per 1.1 m height... block height 0.55 → 2 courses. So 64 per wall × 6 = 384. Fine.
+
+Stairway: at east end x in [25.5, 27.5]. Steps: for each terrace step, a riser. Actually the stairway runs down all steps: from village y=8 down. Let's build steps: total drop from 8 to 8-6*1.1 = 1.4, then down to island height beyond. Build ~14 treads of width 2.2, depth 0.9 each? Actually the terrace steps are 3.2 deep each with 1.1 drop. A stairway at east end: place narrow stairs that cut through the retaining walls. Simplest: for each step, place a small flight of 3 treads in the z-range of the step near the south edge, plus a landing. Let's do: for each step i, at z from south edge - 1.2 to south edge, place 3 treads each 0.4 deep descending 1.1/3. Actually make treads: tread j (0..2) at z = zSouth - 1.05 + j*0.35, top y = stepY - (j+1)*0.3667. Hmm, better: descending steps descending toward +z.
+
+Let me define: stepTopY(i) = 8 - (i+1)*1.1. The wall at z = zEnd(i) = 10+(i+1)*3.2. Stairway occupies x in [25.2, 27.4]. For each step i, we place a flight of 3 treads just north of the wall: tread tops at stepTopY(i) - k*(1.1/3) for k=0,1,2? Actually the stair should descend from step i top to step i+1 top. Treads: tread k top y = stepTopY(i) - (k+1)*(1.1/3), z = zEnd(i) - 1.05 + k*0.35. That places them just before the wall. Then also a landing on step i+1 top. Hmm, but the wall would block. Let's leave a gap in the wall at the stairway x range: skip blocks whose x center is within [25.0, 27.6].
+
+Also add side kerb walls flanking the stairway.
+
+Let me also handle the last step: wall down to islandHeight just beyond.
+
+Now write the code.
+
+Hay stacks: 4 cones, tan color #c9a94f, placed on terrace tops near path end.
+
+Scarecrows: crossed sticks (two cylinders) + cloth box, placed on steps. 3 scarecrows.
+
+Let me write.
+
+Careful with unique variable names to avoid collisions with other modules. Use `ter` prefix.
+
+Code:
+
+```js
+const T = ZONES.TERRACES;
+const terrStepTop = i => ZONES.VILLAGE.y - (i+1)*T.stepH;
+const terrZ0 = T.z, terrZ1 = T.z + T.steps*T.stepD;
+const terrX0 = T.x - T.w/2, terrX1 = T.x + T.w/2;
+```
+
+Blocks array: terrBlocks = []; pushBlockT(x,y,z,sx,sy,sz,ry,color).
+
+Then build InstancedMesh.
+
+Crop geometry:
+- cabbage: IcosahedronGeometry(0.26, 0) scaled flat (y 0.7).
+- wheat: ConeGeometry(0.12, 0.75, 5) — thin cone.
+- maize: ConeGeometry(0.2, 1.5, 6) taller thin cone. Maybe add slight taper.
+
+Counts: compute per type.
+
+Let me compute rows: for each step, rows at z = zStart + 0.45 + r*0.55, while z <= zEnd - 0.35. zStart = 10+i*3.2. So rows from z+0.45 to z+2.85 → (2.85-0.45)/0.55 = 4.36 → 5 rows (0.45,1.0,1.55,2.1,2.65). Good.
+
+Plants per row: x from terrX0+1.0 (leave 1 m path at west end... "Leave a 1 m path free at one end of every step") to terrX1 - 3.0 (stairway at east end). So x from -7 to 25. Spacing 0.8 → 40 plants. Plus jitter.
+
+Total = 6*5*40 = 1200. Split by step type: steps 0,3 → cabbage; 1,4 → wheat; 2,5 → maize. Each type gets 2 steps → 400 instances. Good.
+
+Actually "Alternate crops per step: green cabbage, golden wheat, dark green maize" — cycle of 3.
+
+Let me count instances precisely: I'll precompute arrays of matrices then create InstancedMesh with exact count.
+
+Let me write it with a builder that collects {x,y,z,sx,sy,sz,ry,rx,rz,color} then creates InstancedMesh.
+
+Now the retaining wall: for step i, wall at z = zEnd(i) = 10+(i+1)*3.2. Top of wall at stepTopY(i), bottom at stepTopY(i+1) (for i<5) or islandHeight at z+1.5 for last.
+
+Wall blocks: courses of height 0.55, block length 1.05 with gap 0.06.
+
+For i<5: wall height 1.1 → 2 courses. For last: height = stepTopY(5) - min(islandHeight(x, zEnd+1.5), ...). Let's compute per-block: baseY = bottom, topY = stepTopY(i). Use courses from bottom.
+
+Simpler: for each block column position, compute bottomY = (i<5) ? stepTopY(i+1) : Math.min(islandHeight(x, zEnd+1.2)-0.3, stepTopY(5)-0.5). Then height = stepTopY(i) - bottomY. Then fill courses from bottomY up.
+
+Blocks per course: from terrX0 to terrX1, step 1.11. 36/1.11 ≈ 32.5 → 33. Courses: for i<5, 2 courses; last step maybe 3. Skip x in stairway gap [25.0, 27.6].
+
+Total blocks ≈ 6*33*2.2 ≈ 430. Fine.
+
+Also add a top capstone course slightly wider? Keep simple.
+
+Stairway: also add flanking kerbs.
+
+Scarecrows: 3, on steps 1, 3, 5 at x = -7.5 (path end) or in path. Place at x = terrX0 + 0.5 = -7.5, z middle of step.
+
+Hay stacks: 4 cones on step tops at the path end, x = terrX0 + 0.6, various steps. Hmm, that conflicts with scarecrows. Put hay stacks at east side near stairway landing, or on the path. Let's put hay stacks at x = terrX0 + 0.7 and z varying, and scarecrows at x = terrX0 + 2.5? Actually scarecrows should be in the fields. Put scarecrows at x = 20, 8, -2 on different steps. Hay stacks at path end x = terrX0+0.6.
+
+Let me write final code.
+
+For colors, use THREE.Color with lerp.
+
+Also need castShadow/receiveShadow = true.
+
+Let me write the crop plant detail: cabbage — icosahedron flattened, plus maybe slight scale. Wheat — thin cone. Maize — taller thin cone, maybe with a couple of leaves? Keep simple: cone with 5 radial segments, plus slight tilt.
+
+Write it.
+
+One thing: instanceColor requires setColorAt for all instances.
+
+Let me write out.
+
+Also the stairway should connect village plateau to terraces at east end — start at z = 10 (north edge of first step) at y=8. Add a landing at top.
+
+Final code below.
+
+For hay stack: ConeGeometry(0.9, 1.3, 8) with flatShading, color 0xc9a94f, plus a small cylinder base? Just cone.
+
+Scarecrow: two cylinders crossed (vertical post 1.8 m, horizontal arm 1.2 m), cloth box 0.5x0.6x0.35, plus a head sphere? Use a small icosahedron head in tan. Use InstancedMesh? Only 3 — just create meshes directly, or merge. 3 scarecrows × 3 parts = 9 meshes; under 30, fine to create directly. But better use small helper. I'll just create them directly with shared materials/geometries.
+
+Let me finalize.
