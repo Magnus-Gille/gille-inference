@@ -29,6 +29,8 @@ cat > "$FAKE_PI_LOG.stdin.$$"
 { echo "HOME=$HOME"; echo "PWD=$PWD"; echo "KEYSET=\${HS_API_KEY:+yes}\${GW_KEY:+yes}"; \\
   echo "AGENT=$PI_CODING_AGENT_DIR"; echo "CEIL=$GIT_CEILING_DIRECTORIES"; echo "LEAK=\${LEAK_ME:-}"; \\
   echo "FUNC=$(type -t leakfn || true)"; env; } > "$FAKE_PI_LOG.env.$$"
+if [ -f "$FAKE_PI_LOG.sleep" ]; then echo '{"type":"turn_start"}'; exec sleep 30; fi
+if [ -f "$FAKE_PI_LOG.nostream" ]; then exit 0; fi
 if [ -f "$FAKE_PI_LOG.call" ]; then
   node -e '
     const fs = require("fs");
@@ -41,8 +43,9 @@ if [ -f "$FAKE_PI_LOG.call" ]; then
       const denied = await fetch(base + "/admin/keys", { method: "POST", headers: auth, body: "{}" });
       const noToken = await fetch(base + "/chat/completions", { method: "POST",
         headers: { authorization: "Bearer stranger" }, body: "{}" });
+      const models = await fetch(base + "/models", { headers: auth, redirect: "manual" });
       fs.writeFileSync(process.argv[1], JSON.stringify({ ok: ok.status, okBody: await ok.text(),
-        denied: denied.status, noToken: noToken.status }));
+        denied: denied.status, noToken: noToken.status, redirect: models.status }));
     })();' "$FAKE_PI_LOG.relay"
 fi
 echo '{"type":"session","version":3}'
@@ -59,6 +62,7 @@ const http = require("http"); const fs = require("fs");
 const log = process.argv[2];
 const s = http.createServer((q, r) => { q.resume(); q.on("end", () => {
   fs.appendFileSync(log, JSON.stringify({ path: q.url, auth: q.headers.authorization ?? null }) + "\\n");
+  if (q.url.endsWith("/models")) { r.writeHead(307, { location: "https://elsewhere.invalid/v1/models" }); r.end(); return; }
   r.writeHead(200, { "content-type": "application/json" }); r.end('{"upstream":true}'); }); });
 s.listen(0, "127.0.0.1", () => process.stdout.write(String(s.address().port) + "\\n"));
 `;
@@ -199,9 +203,13 @@ describe("scripts/harness-session.sh", () => {
     const start = run(["start", "--prompt", "hello"], { GW: `http://127.0.0.1:${port}/v1` });
     expect(start.status, start.stderr).toBe(0);
     const relay = JSON.parse(readFileSync(`${fakeLog}.relay`, "utf8"));
-    expect(relay).toMatchObject({ ok: 200, okBody: '{"upstream":true}', denied: 404, noToken: 401 });
+    // An upstream redirect is refused, so pi can never follow it away from the session's gateway.
+    expect(relay).toMatchObject({ ok: 200, okBody: '{"upstream":true}', denied: 404, noToken: 401, redirect: 502 });
     const seen = readFileSync(upstreamLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    expect(seen).toEqual([{ path: "/v1/chat/completions", auth: `Bearer ${KEY}` }]);
+    expect(seen).toEqual([
+      { path: "/v1/chat/completions", auth: `Bearer ${KEY}` },
+      { path: "/v1/models", auth: `Bearer ${KEY}` },
+    ]);
     expect(readAll(sessionOf(start))).not.toContain(KEY);
   });
 
@@ -217,6 +225,66 @@ describe("scripts/harness-session.sh", () => {
     const start = run(["start", "--prompt", "hello"]);
     expect(start.status).not.toBe(0);
     expect(metaOf(sessionOf(start)).runs[0]).toMatchObject({ status: "turn-error", exit: 0, last_stop_reason: "error" });
+  });
+
+  it("does not count a truncated or missing final turn as done", () => {
+    writeFileSync(`${fakeLog}.stop`, "length\n");
+    const truncated = run(["start", "--prompt", "hello"]);
+    expect(truncated.status).not.toBe(0);
+    expect(metaOf(sessionOf(truncated)).runs[0]).toMatchObject({ status: "truncated", exit: 0 });
+    rmSync(`${fakeLog}.stop`);
+    writeFileSync(`${fakeLog}.nostream`, "");
+    const silent = run(["start", "--prompt", "hello"]);
+    expect(silent.status).not.toBe(0);
+    expect(metaOf(sessionOf(silent)).runs[0]).toMatchObject({ status: "no-turn", exit: 0 });
+  });
+
+  it("stops pi before releasing the lock when the runner is signalled", async () => {
+    writeFileSync(`${fakeLog}.sleep`, "");
+    const child = spawn("bash", [SCRIPT, "start", "--prompt", "hello"], {
+      cwd: ROOT,
+      env: { PATH: process.env["PATH"] ?? "", HOME: dir, GW_KEY: KEY, GW: "https://gateway.invalid/v1",
+        HARNESS_SESSION_ROOT: sessionsRoot, PI_BIN: fakePi },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    child.stdout!.on("data", (d: Buffer) => { out += d.toString(); });
+    const exited = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
+    let pidFile = "";
+    for (let i = 0; i < 100 && !pidFile; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      const session = out.trim().split("\n").pop();
+      if (session && existsSync(join(session, "runs", "001", "pi.pid"))) pidFile = join(session, "runs", "001", "pi.pid");
+    }
+    expect(pidFile).not.toBe("");
+    await new Promise((r) => setTimeout(r, 300));
+    const piPid = Number(readFileSync(pidFile, "utf8").trim());
+    child.kill("SIGTERM");
+    expect(await exited).toBe(143);
+    const session = out.trim().split("\n").pop()!;
+    expect(existsSync(join(session, ".lock"))).toBe(false);
+    expect(() => process.kill(piPid, 0)).toThrow();
+  }, 20000);
+
+  it("adopts the history of an interrupted first run when it is unambiguous", () => {
+    const session = sessionOf(run(["start", "--prompt", "hello"]));
+    const meta = metaOf(session);
+    writeFileSync(join(session, "meta.json"), JSON.stringify({ ...meta, pi_session: null }));
+    const r = run(["continue", session, "--prompt", "again"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(metaOf(session).pi_session).toBe(meta.pi_session);
+  });
+
+  it("sizes output and compaction budgets to the context window", () => {
+    const small = run(["start", "--model", "no-such-model", "--context", "8192", "--prompt", "hello"]);
+    expect(small.status, small.stderr).toBe(0);
+    const session = sessionOf(small);
+    expect(metaOf(session).max_tokens).toBe(2048);
+    const settings = JSON.parse(readFileSync(join(session, "pi-agent", "settings.json"), "utf8"));
+    expect(settings.compaction).toEqual({ enabled: true, reserveTokens: 2048, keepRecentTokens: 2048 });
+    const tooBig = run(["start", "--model", "no-such-model", "--context", "8192", "--max-tokens", "4096", "--prompt", "x"]);
+    expect(tooBig.status).toBe(2);
+    expect(tooBig.stderr).toContain("quarter");
   });
 
   it("binds a session to the gateway it started with", () => {

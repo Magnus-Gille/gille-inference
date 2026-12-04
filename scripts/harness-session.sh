@@ -45,13 +45,15 @@ set -euo pipefail
 unset CDPATH GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
       GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE
 
+# Before any external command runs: keep the key in an unexported shell variable so no child
+# process inherits it (builtins only up to here).
+unset GW_KEY_VALUE
+GW_KEY_VALUE="${GW_KEY:-}"
+unset GW_KEY
+
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 GW="${GW:-}"
 PI_BIN="${PI_BIN:-pi}"
-# Keep the key in an unexported shell variable: no child process inherits it.
-GW_KEY_VALUE="${GW_KEY:-}"
-export -n GW_KEY 2>/dev/null || true
-unset GW_KEY
 
 die(){ echo "harness-session: $*" >&2; exit 2; }
 usage(){ sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
@@ -83,18 +85,19 @@ preflight(){
   [ -n "$GW_KEY_VALUE" ] || die "set GW_KEY to a real gateway key"
   # A plain http(s) URL only: userinfo, query or fragment could carry a credential into meta.json
   # or an error message, so the rejected value is never echoed.
-  python3 - "$GW" <<'PY' || die "set GW to a plain http(s) gateway /v1 base URL (no credentials, query or fragment)"
+  # The unvalidated value goes in on stdin, never argv.
+  printf '%s' "$GW" | python3 -c '
 import sys
 from urllib.parse import urlsplit
+raw = sys.stdin.read()
 try:
-    u = urlsplit(sys.argv[1])
-    ok = (u.scheme in ("http", "https") and u.hostname and not u.username and not u.password
-          and not u.query and not u.fragment and "@" not in u.netloc and not any(c.isspace() for c in sys.argv[1]))
+    u = urlsplit(raw)
+    ok = (u.scheme in ("http", "https") and bool(u.hostname) and not u.username and not u.password
+          and not u.query and not u.fragment and "@" not in u.netloc and not any(c.isspace() for c in raw))
     u.port  # raises on a malformed port
 except ValueError:
     ok = False
-sys.exit(0 if ok else 1)
-PY
+sys.exit(0 if ok else 1)' || die "set GW to a plain http(s) gateway /v1 base URL (no credentials, query or fragment)"
   [ -n "$TIMEOUT_BIN" ] || die "need GNU timeout (Linux) or gtimeout (macOS: brew install coreutils)"
   PI_BIN="$(command -v "$PI_BIN")" || die "pi not found; npm i -g @mariozechner/pi-coding-agent or set PI_BIN"
   # Absolute, so the path still resolves after the run changes into the workspace.
@@ -122,6 +125,15 @@ start_proxy(){ # <run-dir>
   done
   die "auth relay did not start (see $run/proxy.log)"
 }
+# Stops the active pi run (timeout forwards TERM to pi, then KILLs it) and waits for the pipeline.
+PIPE_PID=""; PI_PID_FILE=""
+stop_pi(){
+  [ -n "$PIPE_PID" ] || return 0
+  local pid; pid="$(cat "$PI_PID_FILE" 2>/dev/null || true)"
+  [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
+  wait "$PIPE_PID" 2>/dev/null || true
+  PIPE_PID=""
+}
 stop_proxy(){ [ -z "$PROXY_PID" ] || { kill "$PROXY_PID" 2>/dev/null || true; wait "$PROXY_PID" 2>/dev/null || true; PROXY_PID=""; }; }
 
 # pi's provider points at this run's relay with the run's relay token; the file carries no gateway
@@ -143,15 +155,24 @@ tmp = path + ".tmp"
 with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
     json.dump(cfg, f, indent=2)
 os.replace(tmp, path)
+# Compaction sized to this window: reserve room for one full answer, keep a quarter as recent.
+settings = {"compaction": {"enabled": True, "reserveTokens": meta["max_tokens"],
+                           "keepRecentTokens": meta["context"] // 4}}
+spath = os.path.join(os.path.dirname(path), "settings.json")
+json.dump(settings, open(spath + ".tmp", "w"), indent=2)
+os.replace(spath + ".tmp", spath)
 PY
 }
 
 # Runs a command with an empty environment plus an explicit allowlist: the same launcher for the
 # version probe and every run.
+pi_env_vars(){ # <session-dir>  → PI_ENV
+  PI_ENV=(PATH="$PATH" HOME="$1/home" TMPDIR="$1/home/tmp" LANG="${LANG:-C.UTF-8}" TERM=dumb
+    GIT_CEILING_DIRECTORIES="$1" PI_CODING_AGENT_DIR="$1/pi-agent" PI_OFFLINE=1 PI_TELEMETRY=0)
+}
 pi_env(){ # <session-dir> <command...>
-  local s="$1"; shift
-  env -i PATH="$PATH" HOME="$s/home" TMPDIR="$s/home/tmp" LANG="${LANG:-C.UTF-8}" TERM=dumb \
-    GIT_CEILING_DIRECTORIES="$s" PI_CODING_AGENT_DIR="$s/pi-agent" PI_OFFLINE=1 PI_TELEMETRY=0 "$@"
+  pi_env_vars "$1"; shift
+  env -i "${PI_ENV[@]}" "$@"
 }
 
 # Records which pi session file the first run created, so `continue` resumes exactly that history.
@@ -163,7 +184,8 @@ root = os.path.join(s, "sessions")
 files = [os.path.join(d, f) for d, _, fs in os.walk(root) for f in fs if f.endswith(".jsonl")]
 meta_path = os.path.join(s, "meta.json")
 meta = json.load(open(meta_path))
-meta["pi_session"] = os.path.relpath(max(files, key=os.path.getmtime), root) if files else None
+# Bind only an unambiguous history: a fresh session has exactly one pi session file.
+meta["pi_session"] = os.path.relpath(files[0], root) if len(files) == 1 else None
 tmp = meta_path + ".tmp"
 json.dump(meta, open(tmp, "w"), indent=2)
 os.replace(tmp, meta_path)
@@ -179,7 +201,11 @@ run_pi(){ # <session-dir> <cap-s> <continue:0|1>
   mkdir "$s/.lock" 2>/dev/null \
     || die "another run holds $s/.lock (pid $(cat "$s/.lock/pid" 2>/dev/null || echo '?')); remove it only if no run is active"
   LOCK_DIR="$s/.lock"; echo $$ > "$LOCK_DIR/pid"
-  trap 'stop_proxy; rm -rf "$LOCK_DIR"' EXIT
+  trap 'stop_pi; stop_proxy; rm -rf "$LOCK_DIR"' EXIT
+  # A signal to the runner stops pi and waits for it before the lock is released (EXIT trap).
+  trap 'exit 143' TERM
+  trap 'exit 130' INT
+  trap 'exit 129' HUP
   model="$(meta_get "$s" model)"
   runs="$s/runs"; mkdir -p "$runs"
   # Next id above every id in meta.json and every remaining run directory, so deleting old run
@@ -198,6 +224,11 @@ PY
   local session_args=()
   if [ "$cont" = 1 ]; then
     local pi_session; pi_session="$(meta_get "$s" pi_session 2>/dev/null || true)"
+    if [ -z "$pi_session" ]; then
+      # An interrupted first run may have saved history before it could be recorded; adopt it
+      # (under the lock) when it is unambiguous.
+      record_pi_session "$s"; pi_session="$(meta_get "$s" pi_session 2>/dev/null || true)"
+    fi
     [ -n "$pi_session" ] && [ -f "$s/sessions/$pi_session" ] \
       || die "no saved pi history for this session (sessions/${pi_session:-?}); start a new session instead"
     session_args=(--session "$s/sessions/$pi_session")
@@ -206,20 +237,26 @@ PY
   write_models_json "$s" "$PROXY_PORT"
   t0=$(date +%s)
   set +e
-  # pi runs under pi_env (an empty environment plus an explicit allowlist; no credential, since the
+  # pi runs under env -i with PI_ENV (an explicit allowlist; no credential, since the
   # relay adds it). The prompt goes in on stdin: no argv exposure, no size limit, no `@file` or
   # `-flag` interpretation.
+  PI_PID_FILE="$run/pi.pid"; pi_env_vars "$s"
+  # sh records the pid that becomes timeout(pi) so a signal to the runner can stop it.
   ( cd "$s/workspace" \
-      && pi_env "$s" "$TIMEOUT_BIN" -k 15 "$cap" "$PI_BIN" --provider m5 --model "$model" \
+      && exec sh -c 'echo $$ > "$0"; exec "$@"' "$PI_PID_FILE" env -i "${PI_ENV[@]}" \
+           "$TIMEOUT_BIN" -k 15 "$cap" "$PI_BIN" --provider m5 --model "$model" \
            --session-dir "$s/sessions" ${session_args[@]+"${session_args[@]}"} --no-extensions --no-skills \
            --no-prompt-templates --no-context-files --print --mode json <"$run/prompt.md" 2>"$run/stderr.log" ) \
     | awk 'index($0, "\"type\":\"message_update\"") == 0 { print; fflush() }' \
     | ( cd "$REPO_ROOT" && exec env -i PATH="$PATH" node --import tsx scripts/pi-benchmark-telemetry.ts \
-          --log "$run/events.ndjson" --summary "$run/telemetry.json" )
-  rc=$?
+          --log "$run/events.ndjson" --summary "$run/telemetry.json" ) &
+  PIPE_PID=$!
+  # `wait` returns at once when a trapped signal arrives, so the trap can stop pi.
+  wait "$PIPE_PID"; rc=$?
+  PIPE_PID=""
   set -e
   stop_proxy
-  if [ "$cont" = 0 ]; then record_pi_session "$s"; fi
+  [ -n "$(meta_get "$s" pi_session 2>/dev/null || true)" ] || record_pi_session "$s"
   t1=$(date +%s)
   case "$rc" in 0) status=done ;; 124|137) status=wall-cap ;; *) status=error ;; esac
   status="$(python3 - "$s/meta.json" "$run" "$n" "$status" "$rc" "$t0" "$t1" <<'PY'
@@ -246,8 +283,14 @@ try:
                 last_stop = msg.get("stopReason") if isinstance(msg, dict) else None
 except OSError:
     pass
-if status == "done" and last_stop in ("error", "aborted"):
-    status = "turn-error"
+# A zero exit only counts as done when the last turn ended normally.
+if status == "done":
+    if last_stop in ("error", "aborted"):
+        status = "turn-error"
+    elif last_stop == "length":
+        status = "truncated"
+    elif last_stop is None:
+        status = "no-turn"
 meta["runs"].append({
     "run": int(n), "status": status, "exit": int(rc), "started": int(t0), "wall_s": int(t1) - int(t0),
     "last_stop_reason": last_stop,
@@ -265,7 +308,7 @@ PY
 }
 
 cmd_start(){
-  local model="qwen4-35b-a3b" name="" cap=3600 ctx="" maxtok=32768 root s stamp spec
+  local model="qwen4-35b-a3b" name="" cap=3600 ctx="" maxtok="" root s stamp spec
   PROMPT_TEXT=""
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -287,7 +330,12 @@ cmd_start(){
     [ -f "$spec" ] && ctx="$(sed -n 's/^ctx:[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p' "$spec" | head -n 1)"
     [ -n "$ctx" ] || die "no deploy/specs/$model.yaml with a ctx: line; pass --context <served window>"
   fi
-  positive_int --cap-s "$cap"; positive_int --context "$ctx"; positive_int --max-tokens "$maxtok"
+  positive_int --context "$ctx"
+  # Output budget defaults to a quarter of the window (at most 32768); a larger explicit budget
+  # would leave pi no room to compact before the server refuses the next turn.
+  [ -n "$maxtok" ] || maxtok=$(( ctx / 4 < 32768 ? ctx / 4 : 32768 ))
+  positive_int --cap-s "$cap"; positive_int --max-tokens "$maxtok"
+  [ "$maxtok" -le $(( ctx / 4 )) ] || die "--max-tokens must be at most a quarter of the context window ($(( ctx / 4 )))"
   root="${HARNESS_SESSION_ROOT:-$HOME/harness-sessions}"
   check_outside_repo "$root" "session root"   # before mkdir, so a refused root is never created
   mkdir -p "$root"; root="$(cd "$root" && pwd -P)"

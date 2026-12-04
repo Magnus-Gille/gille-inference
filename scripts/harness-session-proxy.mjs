@@ -95,6 +95,13 @@ const server = http.createServer((req, res) => {
       headers,
     },
     (upRes) => {
+      // Never let pi follow a redirect away from the session's gateway with the history in the body.
+      if ((upRes.statusCode ?? 0) >= 300 && (upRes.statusCode ?? 0) < 400) {
+        upRes.resume();
+        res.writeHead(502, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "upstream redirect refused by harness-session relay" } }));
+        return;
+      }
       const out = {};
       for (const [name, value] of Object.entries(upRes.headers)) {
         if (!DROP.has(name.toLowerCase()) && value !== undefined) out[name] = value;
