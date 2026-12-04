@@ -79,7 +79,7 @@ export const MODEL_META: Record<string, ModelMeta> = {
   },
   "qwen4-35b-a3b": {
     thinking: true,
-    role: "Qwen 4 35B-A3B multimodal MoE with MTP sidecar; explicit use until task evidence qualifies routing.",
+    role: "Qwen 4 35B-A3B multimodal MoE, served without MTP; explicit use until task evidence qualifies routing.",
     unsafeFor: [],
   },
 };

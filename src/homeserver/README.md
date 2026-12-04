@@ -1207,10 +1207,11 @@ The authenticated `GET /v1/models` response is the customer-facing availability 
 MTP; thinking is on by default and can be disabled per request with
 `chat_template_kwargs.enable_thinking=false`. `qwen35-122b-a10b` is a 32K reasoning-off precision
 specialist. `qwen4-35b-a3b` (Qwen4-35B-A3B, released 2026-12-04; spec
-[`deploy/specs/qwen4-35b-a3b.yaml`](../../deploy/specs/qwen4-35b-a3b.yaml)) is a 64K multimodal
+[`deploy/specs/qwen4-35b-a3b.yaml`](../../deploy/specs/qwen4-35b-a3b.yaml)) is a 128K multimodal
 Q4_K_M MoE on llama.cpp `74e7f446` with Q8 KV and no speculation (the vendor's MTP sidecar
-reached only ~25 % draft acceptance and slowed decode); thinking is on by default and is disabled
-per request the same way. Release canary: ~52 tok/s decode and 0.44 s TTFT on short prompts,
+reached only ~25 % draft acceptance and slowed decode); thinking is on by default, and
+`chat_template_kwargs.enable_thinking=false` requests a direct answer (observed to suppress
+visible reasoning; llama.cpp reports no reasoning-token count to verify it). Release canary: ~52 tok/s decode and 0.44 s TTFT on short prompts,
 ~48 tok/s at 16K; text, image and 100K needle checks pass. Tool calls are not qualified on this
 runtime (the INFER-538 gate fails on `tool_choice` handling, as for other llama.cpp lanes).
 `muse-glimmer-30b` and `nemotron-3.5-lightning-30b-a3b` remain reversible canaries;
