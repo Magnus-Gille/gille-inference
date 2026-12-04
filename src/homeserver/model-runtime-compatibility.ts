@@ -43,7 +43,60 @@ export interface ModelRuntimeCompatibilityReport {
 
 export interface SourcePattern {
   description: string;
-  pattern: RegExp;
+  test: (source: string) => boolean;
+}
+
+/** Remove C/C++ comments. String literals containing comment markers are not special-cased. */
+export function stripCppComments(source: string): string {
+  return source.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, "");
+}
+
+/** Remove Python `#` comments (line-based; a `#` inside a string literal is treated as a comment). */
+export function stripPythonComments(source: string): string {
+  return source.replace(/#[^\n]*/g, "");
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * The effective text-converter module for `architecture` in conversion/__init__.py: the LAST
+ * active literal `"Arch": "module"` entry (a Python dict literal keeps the last duplicate) inside
+ * the `TEXT_MODEL_MAP` literal only (other maps, such as the multimodal-projector map, name other
+ * modules for the same class), with comments removed and any quote style or spacing accepted.
+ * Returns null when the map or an active entry is absent.
+ */
+export function effectiveConverterModule(source: string, architecture: string): string | null {
+  const entry = new RegExp(
+    `(["'])${escapeRegExp(architecture)}\\1\\s*:\\s*(["'])([A-Za-z0-9_]+)\\2`,
+    "g"
+  );
+  const code = stripPythonComments(source);
+  const open = /^TEXT_MODEL_MAP\b[^\n=]*=\s*\{/m.exec(code);
+  if (open === null) return null;
+  const body = code.slice(open.index + open[0].length);
+  const close = /^\}/m.exec(body);
+  if (close === null) return null;
+  let module: string | null = null;
+  for (const match of body.slice(0, close.index).matchAll(entry)) module = match[3]!;
+  return module;
+}
+
+/**
+ * The executable bodies of every `case <label>:` arm (a label can appear in several switches):
+ * each runs from its label to the next peer `case`/`default` label, with comments removed.
+ */
+export function caseArmBodies(source: string, label: string): string[] {
+  const code = stripCppComments(source);
+  const start = new RegExp(`case\\s+${escapeRegExp(label)}\\s*:`, "g");
+  const arms: string[] = [];
+  for (const match of code.matchAll(start)) {
+    const rest = code.slice(match.index! + match[0].length);
+    const next = /\bcase\s+[A-Za-z_][A-Za-z0-9_:]*\s*:|\bdefault\s*:/.exec(rest);
+    arms.push(next === null ? rest : rest.slice(0, next.index));
+  }
+  return arms;
 }
 
 interface SourceRequirement {
@@ -93,15 +146,22 @@ export interface ArchitectureFamily {
 }
 
 /**
- * The arch-generic MTP drafter must be constructed inside the `COMMON_SPECULATIVE_TYPE_DRAFT_MTP`
- * case body itself: `case ...DRAFT_MTP: {` followed, with no brace in between, by the
- * make_unique of the MTP implementation. A case that breaks or falls through to another arm
- * that builds the drafter does not match.
+ * The arch-generic MTP drafter must be constructed by executable code in the
+ * `COMMON_SPECULATIVE_TYPE_DRAFT_MTP` arm itself, before that arm exits (`break`, `return`,
+ * `continue`, `throw`) and before the next peer label. Other switches on the same label (for
+ * example the type-to-name switch) are ignored unless they construct it. Comments are ignored, so
+ * a commented-out construction or a fall-through to another arm that builds the drafter does not
+ * count.
  */
 export const DRAFT_MTP_CASE_CONSTRUCTS_DRAFTER: SourcePattern = {
   description: "COMMON_SPECULATIVE_TYPE_DRAFT_MTP case body constructs common_speculative_impl_draft_mtp",
-  pattern:
-    /case\s+COMMON_SPECULATIVE_TYPE_DRAFT_MTP\s*:\s*\{[^{}]*?std::make_unique<common_speculative_impl_draft_mtp>/,
+  test: (source) => {
+    return caseArmBodies(source, "COMMON_SPECULATIVE_TYPE_DRAFT_MTP").some((arm) => {
+      const exit = /\b(?:break|return|continue|throw)\b/.exec(arm);
+      const live = exit === null ? arm : arm.slice(0, exit.index);
+      return /std::make_unique\s*<\s*common_speculative_impl_draft_mtp\s*>/.test(live);
+    });
+  },
 };
 
 function requirements(architecture: string, family: ArchitectureFamily): ArchitectureSupport {
@@ -116,9 +176,15 @@ function requirements(architecture: string, family: ArchitectureFamily): Archite
     requirements: [
       {
         path: "conversion/__init__.py",
-        // Key and module in one registry entry, so a different class mapped to the module (or this
-        // class mapped elsewhere) cannot satisfy the check with two unrelated strings.
-        tokenGroups: [[`"${architecture}": "${converterModule}"`]],
+        // The effective (last active) registry entry for this class must name the module, so an
+        // unrelated qwen4exp entry, a commented-out entry, or an overriding duplicate cannot pass.
+        tokenGroups: [],
+        patterns: [
+          {
+            description: `effective registry entry maps "${architecture}" to "${converterModule}"`,
+            test: (source) => effectiveConverterModule(source, architecture) === converterModule,
+          },
+        ],
       },
       {
         path: converterFile,
@@ -252,7 +318,7 @@ function inspectRequirement(
     })),
     ...(requirement.patterns ?? []).map((item) => ({
       description: item.description,
-      passed: item.pattern.test(source),
+      passed: item.test(source),
     })),
   ];
   return {

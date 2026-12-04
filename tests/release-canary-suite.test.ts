@@ -51,6 +51,10 @@ describe("release-canary-suite", () => {
   it("passes every group against a well-behaved endpoint", async () => {
     const url = await startStub("good");
     const run = runSuite(url, ["--creative-out", join(dir!, "tree.html")]);
+    expect(Object.keys(run.byName).sort()).toEqual(
+      ["creative", "image", "long-2k", "reasoning-high", "reasoning-off", "speed-50", "text-arith", "text-json",
+        "text-swedish"].sort()
+    );
     expect(Object.values(run.byName).filter((r) => !r.passed)).toEqual([]);
     expect(run.status).toBe(0);
     expect(run.byName["speed-50"]!.decode_tps_median).toBe(42);
@@ -65,6 +69,10 @@ describe("release-canary-suite", () => {
     ["reversed_image", "image"],
     ["constant_image", "image"],
     ["json_float", "text-json"],
+    ["spaced_word", "text-swedish"],
+    ["trailing_dots", "text-arith"],
+    ["extra_digit", "long-2k"],
+    ["no_timings", "speed-50"],
   ])("fails closed in mode %s on %s", async (mode, check) => {
     const url = await startStub(mode);
     const run = runSuite(url, ["--only", "text,reasoning,image,long,speed"]);
@@ -72,17 +80,62 @@ describe("release-canary-suite", () => {
     expect(run.status).toBe(1);
   });
 
-  it("fails the creative check when the HTML loads an external stylesheet", async () => {
-    const url = await startStub("external_html");
+  it("fails closed when the endpoint reports a speed prompt far below the requested size", async () => {
+    const url = await startStub("tiny_prompt");
+    const run = runSuite(url, ["--only", "speed", "--speed-prompts", "4000"]);
+    expect(run.byName["speed-4000"]?.passed).toBe(false);
+    expect(run.status).toBe(1);
+  });
+
+  it.each([
+    ["external_html", false],
+    ["relative_script", false],
+    ["data_url_html", true],
+  ])("screens generated HTML for second-file or network resources (%s -> %s)", async (mode, passes) => {
+    const url = await startStub(mode);
     const run = runSuite(url, ["--only", "creative", "--creative-out", join(dir!, "tree.html")]);
-    expect(run.byName.creative?.passed).toBe(false);
-    expect(run.byName.creative?.external_markers).toContain("<link");
+    expect(run.byName.creative?.passed).toBe(passes);
+  });
+
+  it("bounds long-context calibration when the endpoint reports an implausible prompt size", async () => {
+    const url = await startStub("tiny_prompt");
+    const started = Date.now();
+    const run = runSuite(url, ["--only", "long", "--long-k", "128"]);
+    expect(run.byName["long-128k"]?.passed).toBe(false);
+    expect(JSON.stringify(run.byName["long-128k"]?.attempts)).toMatch(/calibration/);
+    expect((run.byName["long-128k"]?.attempts as unknown[]).length).toBeLessThanOrEqual(2);
+    expect(Date.now() - started).toBeLessThan(15000);
+  });
+
+  it("never routes requests through an environment proxy, even for loopback", async () => {
+    const proxyUrl = await startStub("proxy");
+    const proxyPortFile = join(dir!, "port");
+    const proxyStub = stub;
+    stub = null;
+    const proxyDir = dir;
+    dir = null;
+    try {
+      const url = await startStub("good");
+      const run = runSuite(url, ["--only", "text"], {
+        CANARY_API_KEY: "secret",
+        HTTP_PROXY: proxyUrl,
+        http_proxy: proxyUrl,
+        NO_PROXY: "",
+        no_proxy: "",
+      });
+      expect(run.byName["text-arith"]?.passed).toBe(true);
+      expect(existsSync(`${proxyPortFile}.hits`)).toBe(false);
+    } finally {
+      proxyStub?.kill();
+      if (proxyDir) rmSync(proxyDir, { recursive: true, force: true });
+    }
   });
 
   it.each([
     [["--speed-reps", "0"]],
     [["--only", "text,speeed"]],
     [["--only", "creative"]],
+    [["--only", "text,reasoning,image,long,speed,creative"]],
     [["--long-k", "0"]],
   ])("rejects invalid arguments %j", async (args) => {
     const url = await startStub("good");

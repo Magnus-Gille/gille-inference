@@ -3,7 +3,8 @@
 
 argv: <port-file> <mode>. Binds an ephemeral loopback port and writes it to <port-file>.
 Modes: good, reversed_image, constant_image, no_reasoning, stream_error, no_done, tiny_prompt,
-json_float, external_html.
+json_float, external_html, relative_script, data_url_html, spaced_word, trailing_dots, extra_digit,
+no_timings. Mode "proxy" just records any request it receives to <port-file>.hits.
 """
 import base64
 import http.server
@@ -35,6 +36,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
+        if MODE == "proxy":
+            with open(sys.argv[1] + ".hits", "a") as fh:
+                fh.write(self.path + "\n")
+            self.send_response(502)
+            self.end_headers()
+            return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         content = body["messages"][-1]["content"]
         text = content if isinstance(content, str) else json.dumps(content)
@@ -46,9 +53,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if body.get("stream"):
             return self.stream(prompt_tokens)
         if "17 * 23" in text:
-            answer = "391"
+            answer = "391..." if MODE == "trailing_dots" else "391"
         elif "huvudstad" in text:
-            answer = "Stockholm"
+            answer = "Stock holm" if MODE == "spaced_word" else "Stockholm"
         elif "JSON object" in text:
             answer = '{"name": "Ada", "year": 1815.0}' if MODE == "json_float" else '{"name": "Ada", "year": 1815}'
         elif "train" in text:
@@ -64,9 +71,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 left_red = not left_red
             answer = "left: red, right: blue" if left_red else "left: blue, right: red"
         elif "secret code" in text:
-            answer = re.search(r"ORCHID-\d+", text).group(0)
+            answer = re.search(r"ORCHID-\d+", text).group(0) + ("7" if MODE == "extra_digit" else "")
         elif "Christmas" in text:
-            ext = '<link rel="stylesheet" href="x.css">' if MODE == "external_html" else ""
+            ext = {
+                "external_html": '<link rel="stylesheet" href="x.css">',
+                "relative_script": '<script src="tree.js"></script><img src="star.png">',
+                "data_url_html": "<style>body{background:url(\"data:image/png;base64,AAAA\")}</style>",
+            }.get(MODE, "")
             answer = f"```html\n<!doctype html><html>{ext}<canvas></canvas></html>\n```"
         else:
             answer = "ok"
@@ -88,6 +99,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
         tail = {"choices": [], "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 4},
                 "timings": {"predicted_per_second": 42.0, "prompt_per_second": 900.0, "draft_n": 10, "draft_n_accepted": 7}}
+        if MODE == "no_timings":
+            del tail["timings"]
         self.wfile.write(f"data: {json.dumps(tail)}\n\n".encode())
         if MODE != "no_done":
             self.wfile.write(b"data: [DONE]\n\n")

@@ -60,7 +60,9 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, f"refusing redirect to {newurl}", headers, fp)
 
 
-OPENER = urllib.request.build_opener(NoRedirect)
+# Direct connections only: an inherited HTTP(S) proxy would see the request (and any bearer token)
+# even for a loopback URL, so proxies from the environment are never used.
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
 
 
 def is_loopback(host: str) -> bool:
@@ -150,8 +152,10 @@ def run_check(results, name, fn):
         record(results, name, False, error=f"{type(exc).__name__}: {exc}"[:500])
 
 
-def normalise_word(text: str) -> str:
-    return re.sub(r"[^\w]", "", text.strip().lower())
+def whole(text: str, expected: str, ci: bool = False) -> bool:
+    """The whole answer is `expected`, allowing only surrounding whitespace and one final . or !"""
+    flags = re.IGNORECASE if ci else 0
+    return re.fullmatch(rf"\s*{re.escape(expected)}[.!]?\s*", text, flags) is not None
 
 
 def strict_json_ok(text: str) -> bool:
@@ -167,8 +171,8 @@ def strict_json_ok(text: str) -> bool:
 
 def text_checks(args, results):
     cases = [
-        ("text-arith", "What is 17 * 23? Reply with the number only.", lambda a: a.strip().rstrip(".") == "391"),
-        ("text-swedish", "Vad heter Sveriges huvudstad? Svara med ett ord.", lambda a: normalise_word(a) == "stockholm"),
+        ("text-arith", "What is 17 * 23? Reply with the number only.", lambda a: whole(a, "391")),
+        ("text-swedish", "Vad heter Sveriges huvudstad? Svara med ett ord.", lambda a: whole(a, "stockholm", ci=True)),
         (
             "text-json",
             'Return only a JSON object with exactly the keys "name" (string "Ada") and "year" '
@@ -202,7 +206,7 @@ def reasoning_checks(args, results):
             answer = (msg.get("content") or "").strip()
             thinking = msg.get("reasoning_content") or ""
             r_tokens = reasoning_tokens(data)
-            answer_ok = answer.rstrip(".") == "12:25"
+            answer_ok = whole(answer, "12:25")
             observed = len(thinking) > 0 or (r_tokens or 0) > 0
             if effort == "high":
                 mode = "conforms" if observed else "unverified"
@@ -254,6 +258,24 @@ def image_check(args, results):
     run_check(results, "image", fn)
 
 
+MAX_GROWTH = 4.0          # never scale the prompt by more than this per calibration step
+MAX_PROMPT_CHARS_PER_TOKEN = 12  # absolute prompt budget: target tokens x this many characters
+
+
+def calibrate_reps(reps: int, target: int, measured, budget_chars: int):
+    """Next filler repetition count from the endpoint's reported prompt size, or None if the
+    report is implausible or the next prompt would exceed the budget (fail calibration)."""
+    if not isinstance(measured, int) or measured <= 0:
+        return None
+    ratio = target / measured
+    if not 1 / MAX_GROWTH <= ratio <= MAX_GROWTH:
+        return None
+    nxt = max(1, round(reps * ratio))
+    if nxt * len(FILLER) > budget_chars:
+        return None
+    return nxt
+
+
 def long_checks(args, results):
     for k in args.long_sizes:
         def fn(k=k):
@@ -268,14 +290,18 @@ def long_checks(args, results):
                 data = chat(args, [{"role": "user", "content": prompt}], reasoning_effort="off", max_tokens=50)
                 measured = (data.get("usage") or {}).get("prompt_tokens")
                 answer = content_of(data)
-                attempts.append({"reps": reps, "prompt_tokens": measured, "answer": answer, "found": code in answer,
+                attempts.append({"reps": reps, "prompt_tokens": measured, "answer": answer, "found": whole(answer, code),
                                  "prompt_per_second": (data.get("timings") or {}).get("prompt_per_second")})
                 if not isinstance(measured, int) or measured <= 0:
                     break
                 if abs(measured - target) <= args.long_tolerance * target:
                     break
-                reps = max(1, round(reps * target / measured))  # calibrate on the endpoint's own count
-            last = attempts[-1]
+                nxt = calibrate_reps(reps, target, measured, target * MAX_PROMPT_CHARS_PER_TOKEN)
+                if nxt is None:
+                    attempts.append({"calibration": "refused: implausible prompt_tokens or prompt over budget"})
+                    break
+                reps = nxt
+            last = [a for a in attempts if "prompt_tokens" in a][-1]
             measured = last["prompt_tokens"]
             size_ok = isinstance(measured, int) and abs(measured - target) <= args.long_tolerance * target
             record(results, f"long-{k}k", bool(last["found"] and size_ok), size_verified=size_ok,
@@ -330,13 +356,15 @@ def stream_once(args, reps: int) -> dict:
         raise RuntimeError("stream produced no content")
     completion = usage.get("completion_tokens")
     span = (last - first) if last and last > first else None
+    # Decode tokens/s only from the server's own decode timing. Usage totals over a wall-clock span
+    # are skewed by multi-token first chunks and buffered delivery, so they are reported apart as an
+    # end-to-end rate (all completion tokens over request start to last content).
     server_tps = timings.get("predicted_per_second")
-    if isinstance(server_tps, (int, float)) and server_tps > 0:
+    if isinstance(server_tps, (int, float)) and math.isfinite(server_tps) and server_tps > 0:
         decode_tps, source = float(server_tps), "server-timings"
-    elif isinstance(completion, int) and completion > 1 and span:
-        decode_tps, source = (completion - 1) / span, "usage-tokens/wall"
     else:
         decode_tps, source = None, "unavailable"
+    e2e = completion / (last - t0) if isinstance(completion, int) and completion > 0 and last > t0 else None
     return {
         "prompt_tokens": usage.get("prompt_tokens") or timings.get("prompt_n"),
         "completion_tokens": completion,
@@ -344,6 +372,7 @@ def stream_once(args, reps: int) -> dict:
         "decode_tps": round(decode_tps, 2) if decode_tps else None,
         "decode_source": source,
         "chunks_per_s": round((chunks - 1) / span, 2) if span and chunks > 1 else None,
+        "end_to_end_tokens_per_s": round(e2e, 2) if e2e else None,
         "prefill_tps_server": timings.get("prompt_per_second"),
         "draft_n": timings.get("draft_n"),
         "draft_n_accepted": timings.get("draft_n_accepted"),
@@ -353,14 +382,33 @@ def stream_once(args, reps: int) -> dict:
 def speed_checks(args, results):
     for size in args.speed_sizes:
         def fn(size=size):
-            reps = max(1, (size * 4) // len(FILLER)) if size > 50 else 1
-            runs = [stream_once(args, reps) for _ in range(args.speed_reps)]
+            reps = max(1, (size * 4) // len(FILLER))
+            tolerance = max(args.long_tolerance * size, 64)
+            runs = []
+            for _ in range(3):  # calibrate on the endpoint's prompt_tokens, bounded like long-context
+                probe = stream_once(args, reps)
+                measured = probe["prompt_tokens"]
+                if isinstance(measured, int) and abs(measured - size) <= tolerance:
+                    runs.append(probe)
+                    break
+                nxt = calibrate_reps(reps, size, measured, max(size, 100) * MAX_PROMPT_CHARS_PER_TOKEN)
+                if nxt is None:
+                    runs.append(probe)
+                    break
+                reps = nxt
+            size_ok = bool(runs) and isinstance(runs[-1]["prompt_tokens"], int) and \
+                abs(runs[-1]["prompt_tokens"] - size) <= tolerance
+            if size_ok:
+                runs += [stream_once(args, reps) for _ in range(args.speed_reps - 1)]
 
             def med(key):
                 vals = [r[key] for r in runs if isinstance(r.get(key), (int, float))]
                 return round(statistics.median(vals), 3) if vals else None
 
-            valid = all(
+            sized = size_ok and all(
+                isinstance(r["prompt_tokens"], int) and abs(r["prompt_tokens"] - size) <= tolerance for r in runs
+            )
+            valid = sized and all(
                 isinstance(r["decode_tps"], (int, float)) and math.isfinite(r["decode_tps"]) and r["decode_tps"] > 0
                 and isinstance(r["ttft_s"], (int, float)) and r["ttft_s"] >= 0
                 for r in runs
@@ -371,11 +419,13 @@ def speed_checks(args, results):
                 results,
                 f"speed-{size}",
                 valid and len(runs) == args.speed_reps,
+                size_verified=sized,
                 prompt_tokens=med("prompt_tokens"),
                 ttft_s_median=med("ttft_s"),
                 decode_tps_median=med("decode_tps"),
                 decode_sources=sorted({r["decode_source"] for r in runs}),
                 chunks_per_s_median=med("chunks_per_s"),
+                end_to_end_tokens_per_s_median=med("end_to_end_tokens_per_s"),
                 prefill_tps_median=med("prefill_tps_server"),
                 draft_acceptance=acceptance,
                 runs=runs,
@@ -391,10 +441,26 @@ CREATIVE_PROMPT = (
     "(small cubes) that you project and draw yourself. Return only the HTML, starting with <!doctype html>."
 )
 EXTERNAL_MARKERS = re.compile(
-    r"https?://|(?<![\w:])//[\w.-]+\.[a-z]{2,}|@import|url\(\s*['\"]?(?!data:|#)|fetch\s*\(|xmlhttprequest|"
-    r"websocket|eventsource|import\s*\(|sendbeacon|<link\b|<iframe\b|<object\b|<embed\b",
+    r"https?://|(?<![\w:])//[\w.-]+\.[a-z]{2,}|@import|fetch\s*\(|xmlhttprequest|websocket|eventsource|"
+    r"import\s*\(|sendbeacon|<link\b|<iframe\b|<object\b|<embed\b|<base\b",
     re.IGNORECASE,
 )
+# Resource-bearing attributes and CSS url(): any value other than inline data or a fragment needs a
+# second file or the network. The value is captured whole, so a quoted data: URL never backtracks.
+RESOURCE_ATTR = re.compile(
+    r"\b(src|href|srcset|poster|background|data|action|formaction)\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)",
+    re.IGNORECASE,
+)
+CSS_URL = re.compile(r"url\(\s*(\"[^\"]*\"|'[^']*'|[^)]*?)\s*\)", re.IGNORECASE)
+
+
+def external_resources(html: str) -> list:
+    found = {m.group(0).lower() for m in EXTERNAL_MARKERS.finditer(html)}
+    for match in list(RESOURCE_ATTR.finditer(html)) + list(CSS_URL.finditer(html)):
+        value = match.group(match.lastindex).strip("\"'").strip().lower()
+        if value and not value.startswith(("data:", "#", "javascript:void")):
+            found.add(match.group(0)[:80].lower())
+    return sorted(found)
 
 
 def creative_check(args, results):
@@ -406,7 +472,7 @@ def creative_check(args, results):
             html = fence.group(1).strip()
         Path(args.creative_out).write_text(html, encoding="utf-8")
         low = html.lower()
-        markers = sorted({m.group(0).lower() for m in EXTERNAL_MARKERS.finditer(html)})
+        markers = external_resources(html)
         ok = low.startswith("<!doctype html") and "<canvas" in low and "</html>" in low and not markers
         record(
             results,
@@ -447,7 +513,7 @@ def parse_args(argv=None):
     ap.add_argument("--base-url", required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--only", default=",".join(GROUPS))
+    ap.add_argument("--only", default=None, help="default: every group (creative only with --creative-out)")
     ap.add_argument("--long-k", default="32,128")
     ap.add_argument("--long-tolerance", type=float, default=0.15)
     ap.add_argument("--speed-prompts", default="100,4000,16000")
@@ -456,15 +522,16 @@ def parse_args(argv=None):
     ap.add_argument("--timeout", type=float, default=900)
     ap.add_argument("--creative-out")
     args = ap.parse_args(argv)
-    groups = [g.strip() for g in args.only.split(",") if g.strip()]
-    unknown = sorted(set(groups) - set(GROUPS))
-    if not groups or unknown:
-        raise SystemExit(f"--only has unknown or no groups: {unknown}; valid: {','.join(GROUPS)}")
-    args.groups = set(groups)
-    if "creative" in args.groups and not args.creative_out:
-        if args.only != ",".join(GROUPS):
+    if args.only is None:
+        args.groups = set(GROUPS) if args.creative_out else set(GROUPS) - {"creative"}
+    else:
+        groups = [g.strip() for g in args.only.split(",") if g.strip()]
+        unknown = sorted(set(groups) - set(GROUPS))
+        if not groups or unknown:
+            raise SystemExit(f"--only has unknown or no groups: {unknown}; valid: {','.join(GROUPS)}")
+        args.groups = set(groups)
+        if "creative" in args.groups and not args.creative_out:
             raise SystemExit("--only creative requires --creative-out")
-        args.groups.discard("creative")
     if args.speed_reps < 1 or args.max_tokens < 2 or args.timeout <= 0:
         raise SystemExit("--speed-reps must be >= 1, --max-tokens >= 2, --timeout > 0")
     if not 0 < args.long_tolerance < 1:
