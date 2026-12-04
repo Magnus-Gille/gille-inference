@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { spawnSync } from "node:child_process";
-import { chmodSync, cpSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import {
+  chmodSync, cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -8,9 +10,9 @@ const ROOT = process.cwd();
 const SCRIPT = join(ROOT, "scripts", "harness-session.sh");
 const KEY = "test-key-should-never-hit-disk-6b1f";
 
-// A stand-in for pi: records its argv and the env it was given, then emits a minimal NDJSON stream
-// shaped like pi --mode json (turn_start / turn_end with usage). The script runs pi under env -i, so
-// the log path and exit code are baked into the fake rather than passed through the environment.
+// A stand-in for pi: records its argv, stdin and environment, optionally calls the gateway through
+// the configured provider (the run's relay), then emits a minimal pi --mode json stream. The script
+// runs pi with a cleared environment, so the fake's settings are baked in rather than passed via env.
 const fakePiSource = (log: string) => `#!/usr/bin/env bash
 FAKE_PI_LOG='${log}'
 FAKE_PI_EXIT=$(cat "$FAKE_PI_LOG.exit" 2>/dev/null || echo 0)
@@ -18,23 +20,48 @@ FAKE_STOP=$(cat "$FAKE_PI_LOG.stop" 2>/dev/null || echo stop)
 if [ "\${1:-}" = "--version" ]; then echo 9.9.9-fake; exit 0; fi
 printf '%s\\n' "$@" > "$FAKE_PI_LOG.args.$$"
 cat > "$FAKE_PI_LOG.stdin.$$"
-{ echo "HOME=$HOME"; echo "PWD=$PWD"; echo "KEYSET=\${HS_API_KEY:+yes}"; echo "AGENT=$PI_CODING_AGENT_DIR"; \
-  echo "CEIL=$GIT_CEILING_DIRECTORIES"; echo "LEAK=\${LEAK_ME:-}"; } > "$FAKE_PI_LOG.env.$$"
+{ echo "HOME=$HOME"; echo "PWD=$PWD"; echo "KEYSET=\${HS_API_KEY:+yes}\${GW_KEY:+yes}"; \\
+  echo "AGENT=$PI_CODING_AGENT_DIR"; echo "CEIL=$GIT_CEILING_DIRECTORIES"; echo "LEAK=\${LEAK_ME:-}"; \\
+  echo "FUNC=$(type -t leakfn || true)"; env; } > "$FAKE_PI_LOG.env.$$"
+if [ -f "$FAKE_PI_LOG.call" ]; then
+  node -e '
+    const fs = require("fs");
+    const cfg = JSON.parse(fs.readFileSync(process.env.PI_CODING_AGENT_DIR + "/models.json", "utf8"));
+    const base = cfg.providers.m5.baseUrl;
+    (async () => {
+      const ok = await fetch(base + "/chat/completions", { method: "POST",
+        headers: { authorization: "Bearer from-pi", "content-type": "application/json" }, body: "{}" });
+      const denied = await fetch(base + "/admin/keys", { method: "POST", body: "{}" });
+      fs.writeFileSync(process.argv[1], JSON.stringify({ ok: ok.status, okBody: await ok.text(), denied: denied.status }));
+    })();' "$FAKE_PI_LOG.relay"
+fi
 echo '{"type":"session","version":3}'
 echo '{"type":"turn_start"}'
+echo '{"type":"message_update","message":{"role":"assistant","content":[{"type":"text","text":"partial"}]}}'
 echo '{"type":"turn_end","message":{"role":"assistant","content":[],"stopReason":"'"$FAKE_STOP"'","usage":{"input":120,"output":30}},"toolResults":[]}'
 echo '{"type":"agent_end","messages":[]}'
 exit $FAKE_PI_EXIT
+`;
+
+// A stand-in gateway that records the Authorization header and path of each request.
+const UPSTREAM = `
+const http = require("http"); const fs = require("fs");
+const log = process.argv[2];
+const s = http.createServer((q, r) => { q.resume(); q.on("end", () => {
+  fs.appendFileSync(log, JSON.stringify({ path: q.url, auth: q.headers.authorization ?? null }) + "\\n");
+  r.writeHead(200, { "content-type": "application/json" }); r.end('{"upstream":true}'); }); });
+s.listen(0, "127.0.0.1", () => process.stdout.write(String(s.address().port) + "\\n"));
 `;
 
 let dir: string;
 let sessionsRoot: string;
 let fakePi: string;
 let fakeLog: string;
+let upstream: ChildProcess | null = null;
 
-function run(args: string[], extraEnv: Record<string, string> = {}) {
+function run(args: string[], extraEnv: Record<string, string> = {}, cwd = ROOT) {
   return spawnSync("bash", [SCRIPT, ...args], {
-    cwd: ROOT,
+    cwd,
     encoding: "utf8",
     env: {
       PATH: process.env["PATH"] ?? "",
@@ -48,6 +75,9 @@ function run(args: string[], extraEnv: Record<string, string> = {}) {
     },
   });
 }
+
+const sessionOf = (r: { stdout: string }) => r.stdout.trim().split("\n").pop()!;
+const metaOf = (session: string) => JSON.parse(readFileSync(join(session, "meta.json"), "utf8"));
 
 function readAll(path: string): string {
   const out: string[] = [];
@@ -63,6 +93,14 @@ function logs(kind: "args" | "env" | "stdin"): string[] {
     .map((f) => readFileSync(join(dir, f), "utf8"));
 }
 
+async function startUpstream(log: string): Promise<number> {
+  writeFileSync(join(dir, "upstream.cjs"), UPSTREAM);
+  upstream = spawn(process.execPath, [join(dir, "upstream.cjs"), log], { stdio: ["ignore", "pipe", "inherit"] });
+  return await new Promise<number>((resolve) => {
+    upstream!.stdout!.once("data", (d: Buffer) => resolve(Number(d.toString().trim())));
+  });
+}
+
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "harness-session-test-"));
   sessionsRoot = join(realpathSync(dir), "sessions");
@@ -72,22 +110,25 @@ beforeEach(() => {
   chmodSync(fakePi, 0o755);
 });
 
-afterEach(() => rmSync(dir, { recursive: true, force: true }));
+afterEach(() => {
+  upstream?.kill();
+  upstream = null;
+  rmSync(dir, { recursive: true, force: true });
+});
 
 describe("scripts/harness-session.sh", () => {
   it("starts a session, records token telemetry, and continues it", () => {
     const start = run(["start", "--model", "qwen4-35b-a3b", "--name", "smoke", "--prompt", "build an island"]);
     expect(start.status, start.stderr).toBe(0);
-    const session = start.stdout.trim().split("\n").pop()!;
+    const session = sessionOf(start);
     expect(session.startsWith(sessionsRoot)).toBe(true);
     expect(session.endsWith("-qwen4-35b-a3b-smoke")).toBe(true);
 
     const cont = run(["continue", session, "--prompt", "add a lighthouse"]);
     expect(cont.status, cont.stderr).toBe(0);
 
-    const meta = JSON.parse(readFileSync(join(session, "meta.json"), "utf8"));
-    expect(meta.model).toBe("qwen4-35b-a3b");
-    expect(meta.harness_version).toBe("9.9.9-fake");
+    const meta = metaOf(session);
+    expect(meta).toMatchObject({ model: "qwen4-35b-a3b", harness_version: "9.9.9-fake", context: 131072 });
     expect(meta.runs).toHaveLength(2);
     expect(meta.runs[0]).toMatchObject({ run: 1, status: "done", exit: 0, turns: 1, prompt_tokens: 120, completion_tokens: 30 });
 
@@ -102,52 +143,97 @@ describe("scripts/harness-session.sh", () => {
     // The prompt reaches pi on stdin, not argv.
     expect(logs("stdin").sort()).toEqual(["add a lighthouse\n", "build an island\n"]);
 
+    // pi's provider is the run's loopback relay: no gateway URL and no key in the file.
     const models = JSON.parse(readFileSync(join(session, "pi-agent", "models.json"), "utf8"));
-    expect(models.providers.m5.apiKey).toBe('!printf %s "$HS_API_KEY"');
-    expect(models.providers.m5.baseUrl).toBe("https://gateway.invalid/v1");
+    expect(models.providers.m5.baseUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/v1$/);
+    expect(JSON.stringify(models)).not.toContain("gateway.invalid");
+
+    // Per-token message_update events are not retained.
+    expect(readFileSync(join(session, "runs", "001", "events.ndjson"), "utf8")).not.toContain("message_update");
 
     const show = run(["show", session]);
     expect(show.status).toBe(0);
     expect(show.stdout).toContain("total tokens: in=240 out=60");
   });
 
-  it("isolates pi's environment and never writes the key to disk", () => {
-    const start = run(["start", "--prompt", "hello"]);
+  it("gives pi no key, no operator variables and no exported functions", () => {
+    const start = run(["start", "--prompt", "hello"], { "BASH_FUNC_leakfn%%": "() { echo leaked; }" });
     expect(start.status, start.stderr).toBe(0);
-    const session = start.stdout.trim().split("\n").pop()!;
+    const session = sessionOf(start);
     const env = logs("env")[0]!;
     expect(env).toContain(`HOME=${session}/home`);
     expect(env).toContain(`PWD=${session}/workspace`);
-    expect(env).toContain("KEYSET=yes");
+    expect(env).toContain("KEYSET=\n");
     expect(env).toContain(`CEIL=${session}`);
     expect(env).toContain("LEAK=\n");
+    expect(env).toContain("FUNC=\n");
+    expect(env).not.toContain(KEY);
     expect(readAll(session)).not.toContain(KEY);
+  });
+
+  it("relays only allowed gateway routes and adds the key itself", async () => {
+    const upstreamLog = join(dir, "upstream.log");
+    const port = await startUpstream(upstreamLog);
+    writeFileSync(`${fakeLog}.call`, "");
+    const start = run(["start", "--prompt", "hello"], { GW: `http://127.0.0.1:${port}/v1` });
+    expect(start.status, start.stderr).toBe(0);
+    const relay = JSON.parse(readFileSync(`${fakeLog}.relay`, "utf8"));
+    expect(relay).toMatchObject({ ok: 200, okBody: '{"upstream":true}', denied: 404 });
+    const seen = readFileSync(upstreamLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(seen).toEqual([{ path: "/v1/chat/completions", auth: `Bearer ${KEY}` }]);
+    expect(readAll(sessionOf(start))).not.toContain(KEY);
   });
 
   it("records a failing pi run as an error and exits non-zero", () => {
     writeFileSync(`${fakeLog}.exit`, "3\n");
     const start = run(["start", "--prompt", "hello"]);
     expect(start.status).not.toBe(0);
-    const session = start.stdout.trim().split("\n").pop()!;
-    const meta = JSON.parse(readFileSync(join(session, "meta.json"), "utf8"));
-    expect(meta.runs[0]).toMatchObject({ status: "error", exit: 3 });
+    expect(metaOf(sessionOf(start)).runs[0]).toMatchObject({ status: "error", exit: 3 });
   });
 
   it("treats a zero exit after an errored turn as turn-error, not done", () => {
     writeFileSync(`${fakeLog}.stop`, "error\n");
     const start = run(["start", "--prompt", "hello"]);
     expect(start.status).not.toBe(0);
-    const session = start.stdout.trim().split("\n").pop()!;
-    const meta = JSON.parse(readFileSync(join(session, "meta.json"), "utf8"));
-    expect(meta.runs[0]).toMatchObject({ status: "turn-error", exit: 0, last_stop_reason: "error" });
+    expect(metaOf(sessionOf(start)).runs[0]).toMatchObject({ status: "turn-error", exit: 0, last_stop_reason: "error" });
   });
 
-  it("refuses a session root inside the checkout", () => {
+  it("binds a session to the gateway it started with", () => {
+    const start = run(["start", "--prompt", "hello"]);
+    const r = run(["continue", sessionOf(start), "--prompt", "again"], { GW: "https://other.invalid/v1" });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("refusing to continue against https://other.invalid/v1");
+    expect(logs("args")).toHaveLength(1);
+  });
+
+  it("takes the context window from the model's spec and requires it otherwise", () => {
+    const inkling = run(["start", "--model", "inkling-2-mini", "--prompt", "hello"]);
+    expect(inkling.status, inkling.stderr).toBe(0);
+    expect(metaOf(sessionOf(inkling)).context).toBe(65536);
+    const unknown = run(["start", "--model", "no-such-model", "--prompt", "hello"]);
+    expect(unknown.status).toBe(2);
+    expect(unknown.stderr).toContain("--context");
+    const explicit = run(["start", "--model", "no-such-model", "--context", "8192", "--prompt", "hello"]);
+    expect(explicit.status, explicit.stderr).toBe(0);
+  });
+
+  it("allocates run ids above every recorded and retained run", () => {
+    const session = sessionOf(run(["start", "--prompt", "one"]));
+    expect(run(["continue", session, "--prompt", "two"]).status).toBe(0);
+    rmSync(join(session, "runs", "002"), { recursive: true });
+    expect(run(["continue", session, "--prompt", "three"]).status).toBe(0);
+    expect(metaOf(session).runs.map((r: { run: number }) => r.run)).toEqual([1, 2, 3]);
+    expect(existsSync(join(session, "runs", "003"))).toBe(true);
+  });
+
+  it("refuses a session root inside the checkout without creating it", () => {
     const fixture = mkdtempSync(join(ROOT, ".harness-session-test-"));
     try {
-      const r = run(["start", "--prompt", "hello"], { HARNESS_SESSION_ROOT: join(fixture, "root") });
+      const root = join(fixture, "root");
+      const r = run(["start", "--prompt", "hello"], { HARNESS_SESSION_ROOT: root });
       expect(r.status).toBe(2);
       expect(r.stderr).toContain("is inside");
+      expect(existsSync(root)).toBe(false);
     } finally {
       rmSync(fixture, { recursive: true, force: true });
     }
@@ -156,7 +242,7 @@ describe("scripts/harness-session.sh", () => {
   it("refuses to continue when the workspace now points into the checkout", () => {
     const start = run(["start", "--prompt", "hello"]);
     expect(start.status, start.stderr).toBe(0);
-    const session = start.stdout.trim().split("\n").pop()!;
+    const session = sessionOf(start);
     const fixture = mkdtempSync(join(ROOT, ".harness-session-test-"));
     try {
       rmSync(join(session, "workspace"), { recursive: true, force: true });
@@ -171,8 +257,7 @@ describe("scripts/harness-session.sh", () => {
   });
 
   it("refuses a second run while the session is locked", () => {
-    const start = run(["start", "--prompt", "hello"]);
-    const session = start.stdout.trim().split("\n").pop()!;
+    const session = sessionOf(run(["start", "--prompt", "hello"]));
     cpSync(join(session, "home"), join(session, ".lock"), { recursive: true });
     const r = run(["continue", session, "--prompt", "again"]);
     expect(r.status).toBe(2);
@@ -180,18 +265,14 @@ describe("scripts/harness-session.sh", () => {
   });
 
   it("resolves a relative PI_BIN before changing into the workspace", () => {
-    const r = spawnSync("bash", [SCRIPT, "start", "--prompt", "hello"], {
-      cwd: dir,
-      encoding: "utf8",
-      env: { PATH: process.env["PATH"] ?? "", HOME: dir, GW_KEY: KEY, GW: "https://gateway.invalid/v1", HARNESS_SESSION_ROOT: sessionsRoot, PI_BIN: "./pi" },
-    });
+    const r = run(["start", "--prompt", "hello"], { PI_BIN: "./pi" }, dir);
     expect(r.status, r.stderr).toBe(0);
   });
 
-  it("refuses to start without a key, a prompt, or with a bad model id", () => {
+  it("refuses to start without a key, a gateway, or a prompt, or with a bad model id", () => {
     expect(run(["start", "--prompt", "x"], { GW_KEY: "" }).stderr).toContain("GW_KEY");
-    expect(run(["start"]).stderr).toContain("--prompt");
     expect(run(["start", "--prompt", "x"], { GW: "" }).stderr).toContain("set GW");
+    expect(run(["start"]).stderr).toContain("--prompt");
     expect(run(["start", "--model", "a b", "--prompt", "x"]).stderr).toContain("invalid model");
   });
 });

@@ -7,14 +7,18 @@
 #
 # Usage:
 #   harness-session.sh start [--model ID] [--name NAME] [--cap-s N] [--context N] [--max-tokens N]
+#                            (--context defaults to ctx in deploy/specs/<model>.yaml; required otherwise)
 #                            (--prompt TEXT | --prompt-file FILE)
 #   harness-session.sh continue <session-dir> [--cap-s N] (--prompt TEXT | --prompt-file FILE)
 #   harness-session.sh show <session-dir>
 #
 # Environment:
-#   GW_KEY                 a real gateway key (required for start/continue; never written to disk).
-#                          Prefer a short-lived restricted key: the agent's bash tool can read it.
-#   GW                     gateway /v1 base, e.g. https://inference.example.com/v1 (required)
+#   GW_KEY                 a real gateway key (required for start/continue). It goes only to a
+#                          loopback relay (scripts/harness-session-proxy.mjs) on its stdin; it is
+#                          never in argv, on disk, or in pi's environment, so pi's tools cannot print
+#                          it. They can still call the gateway through the relay while a run lasts.
+#   GW                     gateway /v1 base, e.g. https://inference.example.com/v1 (required). A
+#                          session is bound to the gateway it started with; `continue` refuses another.
 #   HARNESS_SESSION_ROOT   where sessions live (default ~/harness-sessions); must be outside this
 #                          checkout so pi cannot discover the repository by walking up.
 #   PI_BIN                 pi executable (default: `pi` on PATH)
@@ -24,9 +28,10 @@
 # Session layout (<root>/<utc-stamp>-<model>[-<name>]/):
 #   workspace/   the agent's working directory (its own git repo; GIT_CEILING_DIRECTORIES applies)
 #   home/        HOME for the agent, so it does not pick up the operator's dotfiles
-#   pi-agent/    private pi config (models.json names the key's env var, not the key)
+#   pi-agent/    private pi config (models.json points at the run's loopback relay; no key)
 #   sessions/    pi session files; `continue` resumes the latest one
-#   runs/NNN/    prompt.md, events.ndjson (raw pi stream), stderr.log, telemetry.json (counters only)
+#   runs/NNN/    prompt.md, events.ndjson (pi stream without per-token message_update events),
+#                stderr.log, proxy.log, telemetry.json (counters only)
 #   meta.json    model, gateway, harness version, and one entry per run (status, exit, wall, tokens)
 #
 # This is NOT a security boundary. pi runs as the invoking user with read/write/edit/bash tools; the
@@ -42,7 +47,7 @@ GW="${GW:-}"
 PI_BIN="${PI_BIN:-pi}"
 
 die(){ echo "harness-session: $*" >&2; exit 2; }
-usage(){ sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage(){ sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || true)"
 
@@ -74,7 +79,46 @@ preflight(){
   PI_BIN="$(command -v "$PI_BIN")" || die "pi not found; npm i -g @mariozechner/pi-coding-agent or set PI_BIN"
   # Absolute, so the path still resolves after the run changes into the workspace.
   case "$PI_BIN" in /*) ;; *) PI_BIN="$(cd "$(dirname "$PI_BIN")" && pwd -P)/$(basename "$PI_BIN")" ;; esac
-  [ -x "$REPO_ROOT/node_modules/.bin/tsx" ] || die "run npm install in $REPO_ROOT first (telemetry needs tsx)"
+  [ -d "$REPO_ROOT/node_modules/tsx" ] || die "run npm install in $REPO_ROOT first (telemetry needs tsx)"
+  command -v node >/dev/null || die "node not found"
+}
+
+# Starts the loopback auth relay for one run and sets PROXY_PORT. The key reaches it on stdin
+# through a pipe from the printf builtin; the relay's own environment holds only PATH.
+PROXY_PID=""
+start_proxy(){ # <run-dir>
+  local run="$1" i
+  printf '%s\n' "$GW_KEY" \
+    | env -i PATH="$PATH" node "$REPO_ROOT/scripts/harness-session-proxy.mjs" "$GW" \
+        >"$run/proxy.port" 2>"$run/proxy.log" &
+  PROXY_PID=$!
+  for i in $(seq 1 100); do
+    PROXY_PORT="$(head -n 1 "$run/proxy.port" 2>/dev/null || true)"
+    [[ "$PROXY_PORT" =~ ^[0-9]+$ ]] && return 0
+    kill -0 "$PROXY_PID" 2>/dev/null || break
+    sleep 0.1
+  done
+  die "auth relay did not start (see $run/proxy.log)"
+}
+stop_proxy(){ [ -z "$PROXY_PID" ] || { kill "$PROXY_PID" 2>/dev/null || true; wait "$PROXY_PID" 2>/dev/null || true; PROXY_PID=""; }; }
+
+# pi's provider points at this run's relay; the file carries no gateway URL and no key.
+write_models_json(){ # <session-dir> <port>
+  python3 - "$1/pi-agent/models.json" "$1/meta.json" "$2" <<'PY'
+import json, os, sys
+path, meta_path, port = sys.argv[1:]
+meta = json.load(open(meta_path))
+cfg = {"providers": {"m5": {
+    "baseUrl": f"http://127.0.0.1:{int(port)}/v1", "api": "openai-completions",
+    "apiKey": "added-by-harness-session-relay", "authHeader": True,
+    "compat": {"supportsDeveloperRole": False, "supportsReasoningEffort": False},
+    "models": [{"id": meta["model"], "contextWindow": meta["context"], "maxTokens": meta["max_tokens"]}],
+}}}
+tmp = path + ".tmp"
+with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+    json.dump(cfg, f, indent=2)
+os.replace(tmp, path)
+PY
 }
 
 # Runs one pi turn-batch (a user prompt until pi stops) inside session dir $1. One run per session
@@ -86,32 +130,44 @@ run_pi(){ # <session-dir> <cap-s> <continue:0|1>
   mkdir "$s/.lock" 2>/dev/null \
     || die "another run holds $s/.lock (pid $(cat "$s/.lock/pid" 2>/dev/null || echo '?')); remove it only if no run is active"
   LOCK_DIR="$s/.lock"; echo $$ > "$LOCK_DIR/pid"
-  trap 'rm -rf "$LOCK_DIR"' EXIT
+  trap 'stop_proxy; rm -rf "$LOCK_DIR"' EXIT
   model="$(meta_get "$s" model)"
   runs="$s/runs"; mkdir -p "$runs"
-  n=$(( $(find "$runs" -mindepth 1 -maxdepth 1 -type d | wc -l) + 1 ))
+  # Next id above every id in meta.json and every remaining run directory, so deleting old run
+  # logs never makes an id collide or repeat.
+  n="$(python3 - "$s/meta.json" "$runs" <<'PY'
+import json, os, sys
+meta, runs = sys.argv[1:]
+ids = [r.get("run", 0) for r in json.load(open(meta)).get("runs", []) if isinstance(r.get("run"), int)]
+ids += [int(d) for d in os.listdir(runs) if d.isdigit()]
+print(max(ids, default=0) + 1)
+PY
+)"
   run="$runs/$(printf '%03d' "$n")"; mkdir -m 700 "$run"
   printf '%s\n' "$PROMPT_TEXT" > "$run/prompt.md"
   local cont_flag=""; [ "$cont" = 1 ] && cont_flag=--continue
+  start_proxy "$run"
+  write_models_json "$s" "$PROXY_PORT"
   t0=$(date +%s)
   set +e
-  # pi gets an allowlisted environment built with shell builtins, so the key never appears in any
-  # process's argv. The prompt goes in on stdin: no argv exposure, no size limit, and no `@file`
-  # or `-flag` interpretation of the prompt text.
-  ( key="$GW_KEY" path="$PATH" lang="${LANG:-C.UTF-8}" pibin="$PI_BIN" tmo="$TIMEOUT_BIN"
-    unset GW_KEY
+  # pi gets an allowlisted environment built with shell builtins: exported variables AND exported
+  # functions are cleared first. It holds no credential at all (the relay adds it). The prompt goes
+  # in on stdin: no argv exposure, no size limit, no `@file` or `-flag` interpretation.
+  ( path="$PATH" lang="${LANG:-C.UTF-8}" pibin="$PI_BIN" tmo="$TIMEOUT_BIN"
     while IFS= read -r v; do unset "$v" 2>/dev/null || true; done < <(compgen -e)
+    while read -r _ _ f; do unset -f "$f" 2>/dev/null || true; done < <(declare -Fx)
     export PATH="$path" HOME="$s/home" TMPDIR="$s/home/tmp" LANG="$lang" TERM=dumb \
-           GIT_CEILING_DIRECTORIES="$s" PI_CODING_AGENT_DIR="$s/pi-agent" PI_OFFLINE=1 PI_TELEMETRY=0 \
-           HS_API_KEY="$key"
+           GIT_CEILING_DIRECTORIES="$s" PI_CODING_AGENT_DIR="$s/pi-agent" PI_OFFLINE=1 PI_TELEMETRY=0
     cd "$s/workspace" \
       && exec "$tmo" -k 15 "$cap" "$pibin" --provider m5 --model "$model" \
            --session-dir "$s/sessions" $cont_flag --no-extensions --no-skills --no-prompt-templates \
            --no-context-files --print --mode json <"$run/prompt.md" 2>"$run/stderr.log" ) \
-    | ( cd "$REPO_ROOT" && "$REPO_ROOT/node_modules/.bin/tsx" scripts/pi-benchmark-telemetry.ts \
+    | awk 'index($0, "\"type\":\"message_update\"") == 0 { print; fflush() }' \
+    | ( cd "$REPO_ROOT" && exec env -i PATH="$PATH" node --import tsx scripts/pi-benchmark-telemetry.ts \
           --log "$run/events.ndjson" --summary "$run/telemetry.json" )
   rc=$?
   set -e
+  stop_proxy
   t1=$(date +%s)
   case "$rc" in 0) status=done ;; 124|137) status=wall-cap ;; *) status=error ;; esac
   status="$(python3 - "$s/meta.json" "$run" "$n" "$status" "$rc" "$t0" "$t1" <<'PY'
@@ -157,7 +213,7 @@ PY
 }
 
 cmd_start(){
-  local model="qwen4-35b-a3b" name="" cap=3600 ctx=131072 maxtok=32768 root s stamp
+  local model="qwen4-35b-a3b" name="" cap=3600 ctx="" maxtok=32768 root s stamp spec
   PROMPT_TEXT=""
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -173,8 +229,15 @@ cmd_start(){
   preflight
   [[ "$model" =~ ^[A-Za-z0-9._:-]+$ ]] || die "invalid model id '$model'"
   [[ -z "$name" || "$name" =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid name '$name'"
+  if [ -z "$ctx" ]; then
+    # The served context window from the model's spec, so pi compacts before the server refuses.
+    spec="$REPO_ROOT/deploy/specs/$model.yaml"
+    [ -f "$spec" ] && ctx="$(sed -n 's/^ctx:[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p' "$spec" | head -n 1)"
+    [ -n "$ctx" ] || die "no deploy/specs/$model.yaml with a ctx: line; pass --context <served window>"
+  fi
   positive_int --cap-s "$cap"; positive_int --context "$ctx"; positive_int --max-tokens "$maxtok"
   root="${HARNESS_SESSION_ROOT:-$HOME/harness-sessions}"
+  check_outside_repo "$root" "session root"   # before mkdir, so a refused root is never created
   mkdir -p "$root"; root="$(cd "$root" && pwd -P)"
   check_outside_repo "$root" "session root"
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -183,20 +246,6 @@ cmd_start(){
   mkdir -p "$s/workspace" "$s/home/tmp" "$s/pi-agent" "$s/sessions" "$s/runs"
   chmod 700 "$s/pi-agent"
   git -C "$s/workspace" init -q
-  # models.json reads the key from the HS_API_KEY env var at request time ("!" = command form,
-  # which every pi release supports; bare-name and "$NAME" env references differ between releases).
-  # The key itself never lands on disk.
-  python3 - "$s/pi-agent/models.json" "$GW" "$model" "$ctx" "$maxtok" <<'PY'
-import json, sys
-path, gw, model, ctx, maxtok = sys.argv[1:]
-cfg = {"providers": {"m5": {
-    "baseUrl": gw, "api": "openai-completions", "apiKey": "!printf %s \"$HS_API_KEY\"", "authHeader": True,
-    "compat": {"supportsDeveloperRole": False, "supportsReasoningEffort": False},
-    "models": [{"id": model, "contextWindow": int(ctx), "maxTokens": int(maxtok)}],
-}}}
-json.dump(cfg, open(path, "w"), indent=2)
-PY
-  chmod 600 "$s/pi-agent/models.json"
   local piver; piver="$("$PI_BIN" --version 2>&1 | head -n 1)"; [ -n "$piver" ] || piver=unknown
   python3 - "$s/meta.json" "$model" "$GW" "$ctx" "$maxtok" "$piver" "$stamp" <<'PY'
 import json, sys
@@ -223,6 +272,10 @@ cmd_continue(){
   done
   preflight
   positive_int --cap-s "$cap"
+  # A session stays bound to the gateway it started with: a key for another gateway must never be
+  # paired with this session's history (destination eligibility).
+  [ "$(meta_get "$s" gateway)" = "$GW" ] \
+    || die "session was started against $(meta_get "$s" gateway); refusing to continue against $GW"
   run_pi "$s" "$cap" 1
 }
 
