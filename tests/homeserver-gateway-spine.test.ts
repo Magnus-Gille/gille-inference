@@ -1771,6 +1771,29 @@ describe("gateway spine — HTTP integration", () => {
     expect(sent.max_tokens).toBe(256); // HOMESERVER_PER_REQUEST_MAX_TOKENS
   });
 
+  it("an explicit owner-tier max_tokens is not held to the fleet cap", async () => {
+    const owner = mintKey({ alias: "owner-cap", tier: "owner" }, DEFAULTS);
+    const res = await chat(owner.plaintextKey, { max_tokens: 99999 });
+    expect(res.status).toBe(200);
+    expect((JSON.parse(lastUpstreamBody) as { max_tokens?: number }).max_tokens).toBe(99999);
+  });
+
+  it("a long owner request is not refused by its own TPM window for asking for headroom", async () => {
+    const owner = mintKey({ alias: "owner-tpm", tier: "owner" }, { ...DEFAULTS, tpm: 20_000 });
+    const res = await chat(owner.plaintextKey, { max_tokens: 99999 });
+    expect(res.status).toBe(200);
+    expect((JSON.parse(lastUpstreamBody) as { max_tokens?: number }).max_tokens).toBe(99999);
+    const guest = mintKey({ alias: "guest-tpm", tier: "guest" }, { ...DEFAULTS, tpm: 200 });
+    expect((await chat(guest.plaintextKey, { max_tokens: 99999 })).status).toBe(429);
+  });
+
+  it("an owner-tier request that omits max_tokens keeps the fleet default", async () => {
+    const owner = mintKey({ alias: "owner-default", tier: "owner" }, DEFAULTS);
+    const res = await chat(owner.plaintextKey, {});
+    expect(res.status).toBe(200);
+    expect((JSON.parse(lastUpstreamBody) as { max_tokens?: number }).max_tokens).toBe(256);
+  });
+
   it("VibeThinker may explicitly use its larger model-specific max_tokens ceiling", async () => {
     const minted = mintKey({ alias: "vibe-cap", tier: "guest" }, DEFAULTS);
     const res = await chat(minted.plaintextKey, { model: "vibethinker-3b", max_tokens: 99999 });

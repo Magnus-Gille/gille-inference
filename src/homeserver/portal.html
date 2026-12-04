@@ -813,7 +813,8 @@ for chunk in stream:
           Both are set when your invite is created and shown on your dashboard above.
           Ordinary models cap <span class="badge mono">max_tokens</span> at 12,288.
           Explicit <span class="badge mono">vibethinker-3b</span> requests may use up to 32,768;
-          omitting the field keeps the safer 12,288 default. Standard OpenAI clients understand
+          omitting the field keeps the safer 12,288 default. The owner&rsquo;s own keys may request
+          more, up to the model&rsquo;s context window. Standard OpenAI clients understand
           <span class="badge mono">temperature</span> and <span class="badge mono">top_p</span>.
           Send llama.cpp extensions <span class="badge mono">top_k</span> and
           <span class="badge mono">min_p</span> as extra request-body fields, as above.

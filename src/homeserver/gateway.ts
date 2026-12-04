@@ -10,7 +10,7 @@ import {
   ServedIdentityMismatchError,
   unknownAliasRosterIds,
 } from "./served-model-identity.js";
-import { clampMaxTokensForModel, loadConfig, type HomeserverConfig } from "./config.js";
+import { clampMaxTokensForModel, loadConfig, reservationMaxTokens, type HomeserverConfig } from "./config.js";
 import { countOverlappingStaticValues, effectiveStaticCounts, staticKeyStartupLine } from "./static-keys.js";
 import {
   listModels,
@@ -5744,9 +5744,9 @@ export async function handleRequest(
         );
         return;
       }
-      // Floor at 1, ceiling at the per-request cap.
-      const effectiveMax = clampMaxTokensForModel(cfg, parsed.model, parsed.requestedMax);
-      const est = estimateTokens(raw, effectiveMax);
+      // Floor at 1, ceiling at the per-request cap (owner-tier explicit requests: ownerMaxTokens).
+      const effectiveMax = clampMaxTokensForModel(cfg, parsed.model, parsed.requestedMax, principal.tier);
+      const est = estimateTokens(raw, reservationMaxTokens(cfg, parsed.model, effectiveMax, principal.tier));
       // Backoff is keyed by authenticated caller and known model, never global.
       const failureBackoff = lctx.node === "m5" && parsed.model !== null &&
         (principal.modelAllowList.length === 0 || principal.modelAllowList.includes(parsed.model))
@@ -5928,9 +5928,13 @@ export async function handleRequest(
       const effectiveMax = clampMaxTokensForModel(
         cfg,
         parsed.params.modelId,
-        parsed.requestedMax
+        parsed.requestedMax,
+        principal.tier
       );
-      const est = estimateTokens(raw, effectiveMax);
+      const est = estimateTokens(
+        raw,
+        reservationMaxTokens(cfg, parsed.params.modelId, effectiveMax, principal.tier)
+      );
       await admitAndMeterLogged(res, controller, principal, null, est, lctx, () =>
         handleDelegate(
           parsed.params,

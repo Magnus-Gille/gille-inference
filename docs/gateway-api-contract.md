@@ -939,7 +939,7 @@ superseded, missing verifier, or differing overwrite → `409 reviewer_usefulnes
 
 OpenAI-compatible passthrough to LM Studio (micro-routed). `model` must be in the key's allow-list. Supports `stream: true` (SSE; the terminal frame carries `usage`).
 
-Sampling controls (`temperature`, `top_p`, plus llama.cpp extensions `top_k` and `min_p`) pass through. `max_tokens` is clamped to the fleet-wide ceiling, except exact models configured in `HOMESERVER_MODEL_MAX_TOKENS` may explicitly request their higher ceiling; omitting `max_tokens` always keeps the conservative fleet default.
+Sampling controls (`temperature`, `top_p`, plus llama.cpp extensions `top_k` and `min_p`) pass through. `max_tokens` is clamped to the fleet-wide ceiling, except exact models configured in `HOMESERVER_MODEL_MAX_TOKENS` may explicitly request their higher ceiling, and owner-tier keys may explicitly request up to `HOMESERVER_OWNER_MAX_TOKENS` (default 262,144; the model's context window still bounds generation); omitting `max_tokens` always keeps the conservative fleet default.
 
 **Response 200 (non-streaming):** standard OpenAI chat-completion body (`id`, `object`, `created`, `model`, `choices[].message`, `usage{prompt_tokens, completion_tokens, total_tokens}`).
 

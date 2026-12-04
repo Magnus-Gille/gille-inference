@@ -671,6 +671,24 @@ describe("MCP tools/call ask", () => {
     expect(sent).not.toHaveProperty("reasoning_effort");
   });
 
+  it("holds a guest ask to the VibeThinker token allowance", async () => {
+    const vibeGuest = mintKey(
+      { alias: "mcp-vibethinker-cap", tier: "guest", modelAllowList: ["vibethinker-3b"] },
+      DEFAULTS
+    ).plaintextKey;
+    const res = await rpc(
+      {
+        jsonrpc: "2.0",
+        id: 41,
+        method: "tools/call",
+        params: { name: "ask", arguments: { model: "vibethinker-3b", prompt: "solve", max_tokens: 99999 } },
+      },
+      vibeGuest
+    );
+    expect(res.status).toBe(200);
+    expect((JSON.parse(lastUpstreamBody) as Record<string, unknown>)["max_tokens"]).toBe(32768);
+  });
+
   it("forwards explicit sampler controls and the VibeThinker token allowance", async () => {
     const res = await rpc(
       {
@@ -696,7 +714,8 @@ describe("MCP tools/call ask", () => {
     const sent = JSON.parse(lastUpstreamBody) as Record<string, unknown>;
     expect(sent).toMatchObject({
       model: "vibethinker-3b",
-      max_tokens: 32768,
+      // openKey is owner-tier: an explicit request is bounded by ownerMaxTokens, not the model cap.
+      max_tokens: 99999,
       temperature: 1,
       top_p: 0.95,
       top_k: 0,
