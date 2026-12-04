@@ -44,6 +44,9 @@ const SPEC_FIELDS = new Set([
   "spec_draft_n_max",
   "reasoning_format",
   "reasoning",
+  "sessions",
+  "speculative",
+  "draft_model",
   "ttl",
 ]);
 
@@ -103,7 +106,26 @@ export interface NativeServingSpec {
   ttl: number;
 }
 
-export type ManualServingSpec = LlamaServingSpec | NativeServingSpec;
+/**
+ * Gufo (INFER-545): a Strix Halo-specific engine launched natively by a reviewed sibling
+ * launcher (`deploy/gufo-server.sh`) from a digest-pinned, read-only Nix closure. The launcher
+ * owns the engine environment and binds loopback; the spec owns only serving parameters.
+ */
+export interface GufoServingSpec {
+  runtimeKind: "gufo";
+  key: string;
+  api: "chat";
+  runtimeBin: string;
+  gguf: string;
+  mmproj: string | null;
+  ctx: number;
+  sessions: number;
+  speculative: "off" | "dspark";
+  draftModel: string | null;
+  ttl: number;
+}
+
+export type ManualServingSpec = LlamaServingSpec | NativeServingSpec | GufoServingSpec;
 
 export function manualWarmupRequest(spec: ManualServingSpec, modelId: string): {
   path: string;
@@ -208,8 +230,9 @@ export function parseManualSpec(text: string): ManualServingSpec {
     }
     raw.set(field, value);
   }
+  if (raw.get("runtime_kind") === "gufo") return parseGufoSpec(raw);
   const native = raw.get("runtime_kind") === "native";
-  if (raw.has("runtime_kind") && !native) fail("spec field 'runtime_kind' must be 'native'");
+  if (raw.has("runtime_kind") && !native) fail("spec field 'runtime_kind' must be 'native' or 'gufo'");
   if (native) {
     const nativeFields = new Set(["key", "api", "runtime_kind", "runtime_bin", "server_script", "checkpoint", "ttl"]);
     for (const field of raw.keys()) {
@@ -290,6 +313,67 @@ export function parseManualSpec(text: string): ManualServingSpec {
   };
 }
 
+const GUFO_FIELDS = new Set([
+  "key",
+  "api",
+  "runtime_kind",
+  "runtime_bin",
+  "gguf",
+  "mmproj",
+  "ctx",
+  "sessions",
+  "speculative",
+  "draft_model",
+  "ttl",
+]);
+
+function parseGufoSpec(raw: Map<string, string>): GufoServingSpec {
+  for (const field of raw.keys()) {
+    if (!GUFO_FIELDS.has(field)) fail(`field '${field}' is not supported by the gufo runtime`);
+  }
+  for (const field of ["key", "runtime_bin", "gguf", "ctx", "sessions", "speculative", "ttl"]) {
+    if (!raw.has(field)) fail(`missing required spec field '${field}'`);
+  }
+  if ((raw.get("api") ?? "chat") !== "chat") fail("gufo runtime serves the chat API only");
+  const speculative = raw.get("speculative");
+  if (speculative !== "off" && speculative !== "dspark") fail("spec field 'speculative' must be 'off' or 'dspark'");
+  const draft = raw.get("draft_model");
+  if ((speculative === "dspark") !== (draft !== undefined)) {
+    fail("spec field 'draft_model' is required with speculative: dspark and forbidden otherwise");
+  }
+  const mmproj = raw.get("mmproj");
+  return {
+    runtimeKind: "gufo",
+    key: flagToken(raw.get("key"), "key", /^[a-z0-9][a-z0-9.-]{0,63}$/),
+    api: "chat",
+    runtimeBin: commandPath(raw.get("runtime_bin"), "runtime_bin"),
+    gguf: commandPath(raw.get("gguf"), "gguf"),
+    mmproj: mmproj === undefined ? null : commandPath(mmproj, "mmproj"),
+    ctx: boundedInt(Number(raw.get("ctx")), "ctx", 1024, 1048576),
+    sessions: boundedInt(Number(raw.get("sessions")), "sessions", 1, 16),
+    speculative,
+    draftModel: draft === undefined ? null : commandPath(draft, "draft_model"),
+    ttl: boundedInt(Number(raw.get("ttl")), "ttl", 60, 86400),
+  };
+}
+
+/** Paths a spec requires on disk before the roster may be touched. */
+function requiredArtifacts(spec: ManualServingSpec): Array<readonly [string, string]> {
+  if ("runtimeKind" in spec && spec.runtimeKind === "native") {
+    return [["runtime binary", spec.runtimeBin], ["server script", spec.serverScript], ["checkpoint", spec.checkpoint]];
+  }
+  if ("runtimeKind" in spec) {
+    const paths: Array<readonly [string, string]> = [["runtime launcher", spec.runtimeBin], ["served GGUF", spec.gguf]];
+    if (spec.mmproj !== null) paths.push(["served mmproj", spec.mmproj]);
+    if (spec.draftModel !== null) paths.push(["draft model", spec.draftModel]);
+    return paths;
+  }
+  const paths: Array<readonly [string, string]> = [["served GGUF", spec.gguf]];
+  if (spec.mmproj !== null) paths.push(["served mmproj", spec.mmproj]);
+  if (spec.lora !== null) paths.push(["served LoRA adapter", spec.lora]);
+  return paths;
+}
+
 /**
  * Render one llama-swap model entry block in the exact house format (2-space key, `cmd: |`
  * stanza, `ttl:`), with the full modern flag set the retired minimal template could not
@@ -297,7 +381,26 @@ export function parseManualSpec(text: string): ManualServingSpec {
  * candidate diffs cleanly against reviewed stanzas. Pure and deterministic.
  */
 export function renderManualEntry(spec: ManualServingSpec): string {
-  if ("runtimeKind" in spec) {
+  if ("runtimeKind" in spec && spec.runtimeKind === "gufo") {
+    // Gufo answers 503 on every route until loaded and exposes /ready for exactly this check.
+    // --served-model-name keeps the INFER-343 served identity equal to the roster key.
+    const lines = [
+      `  "${spec.key}":`,
+      "    cmd: |",
+      `      ${spec.runtimeBin} --port \${PORT}`,
+      `      --model ${spec.gguf} --served-model-name ${spec.key}`,
+      `      --context ${spec.ctx} --sessions ${spec.sessions}`,
+    ];
+    if (spec.mmproj !== null) lines.push(`      --mmproj ${spec.mmproj}`);
+    lines.push(
+      spec.draftModel !== null
+        ? `      --speculative dspark --dspark-model ${spec.draftModel}`
+        : "      --speculative off",
+    );
+    lines.push("    checkEndpoint: /ready", `    ttl: ${spec.ttl}`, "");
+    return lines.join("\n");
+  }
+  if ("runtimeKind" in spec && spec.runtimeKind === "native") {
     return [
       `  "${spec.key}":`,
       "    cmd: |",
@@ -389,49 +492,78 @@ export interface ManualPromotionResult {
 }
 
 /**
+ * Replace exactly one existing `  "key":` entry block (up to the next model key, the next
+ * top-level key, or EOF) with `block`. Pure; fails unless the key occurs exactly once.
+ */
+export function replaceEntryBlock(configText: string, key: string, block: string): string {
+  const lines = configText.split("\n");
+  const header = `  "${key}":`;
+  const starts = lines.flatMap((line, index) => (line.trimEnd() === header ? [index] : []));
+  if (starts.length !== 1) fail(`expected exactly one entry '${key}' to replace, found ${starts.length}`);
+  const start = starts[0] as number;
+  let end = start + 1;
+  while (end < lines.length) {
+    const line = lines[end] as string;
+    if (/^\s{2}"[^"]+":\s*$/.test(line) || /^[A-Za-z][\w-]*:/.test(line)) break;
+    end += 1;
+  }
+  // Keep trailing blank lines that separate this entry from the next one.
+  while (end > start + 1 && (lines[end - 1] as string).trim() === "") end -= 1;
+  const replacement = block.endsWith("\n") ? block.slice(0, -1).split("\n") : block.split("\n");
+  return [...lines.slice(0, start), ...replacement, ...lines.slice(end)].join("\n");
+}
+
+export interface ManualPromotionOptions {
+  /**
+   * INFER-545: swap the runtime of an entry that is already served, under the same backup →
+   * apply → verify → restart → health → warm-up → restore-on-failure transaction. Without it
+   * promotion stays additive only.
+   */
+  replace?: boolean;
+}
+
+/**
  * Apply one hand-picked roster entry transactionally. Pre-write guards (existing key,
- * ceiling, structural safety, GGUF presence) fail before any backup is taken; once the
+ * ceiling, structural safety, artifact presence) fail before any backup is taken; once the
  * backup exists, ANY later failure restores the exact prior bytes and restarts the service
- * before the error surfaces. Never modifies an existing entry, never promotes two models.
+ * before the error surfaces. Never modifies an existing entry unless `replace` is set, and then
+ * only that one entry; never promotes two models.
  */
 export async function applyManualPromotion(
   spec: ManualServingSpec,
   deps: ManualPromotionDeps,
+  options: ManualPromotionOptions = {},
 ): Promise<ManualPromotionResult> {
   const maxServed = deps.maxServed ?? PROMOTION_DEFAULTS.maxServed;
   const restartCommand = deps.restartCommand ?? PROMOTION_DEFAULTS.restartCommand.split(" ");
   const listTimeoutMs = deps.listTimeoutMs ?? 60_000;
+  const replace = options.replace === true;
 
   const configText = deps.readConfig();
   const keys = existingKeys(configText);
-  if (keys.has(spec.key)) {
-    fail(`refusing to modify existing entry '${spec.key}' — promotion is additive only`);
-  }
-  if (keys.size >= maxServed) {
-    fail(`served-count ceiling reached (${keys.size}/${maxServed}) — prune the model list first`);
-  }
-  if (!modelsIsLastTopLevel(configText)) {
-    fail("config has a top-level key after `models:` — refusing to append (would corrupt)");
-  }
-  if ("runtimeKind" in spec) {
-    for (const [label, path] of [["runtime binary", spec.runtimeBin], ["server script", spec.serverScript],
-      ["checkpoint", spec.checkpoint]] as const) {
-      if (!deps.fileExists(path)) fail(`${label} not present on disk: ${path}`);
-    }
+  if (replace) {
+    if (!keys.has(spec.key)) fail(`refusing to replace missing entry '${spec.key}' — use an additive promotion`);
   } else {
-    if (!deps.fileExists(spec.gguf)) {
-      fail(`served GGUF not present on disk: ${spec.gguf}`);
+    if (keys.has(spec.key)) {
+      fail(`refusing to modify existing entry '${spec.key}' — promotion is additive only`);
     }
-    if (spec.mmproj !== null && !deps.fileExists(spec.mmproj)) {
-      fail(`served mmproj not present on disk: ${spec.mmproj}`);
+    if (keys.size >= maxServed) {
+      fail(`served-count ceiling reached (${keys.size}/${maxServed}) — prune the model list first`);
     }
-    if (spec.lora !== null && !deps.fileExists(spec.lora)) {
-      fail(`served LoRA adapter not present on disk: ${spec.lora}`);
+    if (!modelsIsLastTopLevel(configText)) {
+      fail("config has a top-level key after `models:` — refusing to append (would corrupt)");
     }
+  }
+  for (const [label, path] of requiredArtifacts(spec)) {
+    if (!deps.fileExists(path)) fail(`${label} not present on disk: ${path}`);
   }
 
   const entryBlock = renderManualEntry(spec);
-  const newText = configText.endsWith("\n") ? configText + entryBlock : configText + "\n" + entryBlock;
+  const newText = replace
+    ? replaceEntryBlock(configText, spec.key, entryBlock)
+    : configText.endsWith("\n")
+      ? configText + entryBlock
+      : configText + "\n" + entryBlock;
   const stamp = deps
     .now()
     .toISOString()

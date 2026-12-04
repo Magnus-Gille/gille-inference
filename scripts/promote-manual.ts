@@ -8,6 +8,10 @@
  *
  *   tsx scripts/promote-manual.ts --key ornith-1.5-35b --spec deploy/specs/ornith-1.5-35b.yaml --dry-run
  *   tsx scripts/promote-manual.ts --key ornith-1.5-35b --spec deploy/specs/ornith-1.5-35b.yaml
+ *   tsx scripts/promote-manual.ts --key inkling-2-mini --spec <private-spec> --replace
+ *
+ * --replace (INFER-545) swaps the serving contract of one entry that is already in the roster,
+ * under the same transaction; rolling back is the same command with the previous spec.
  *
  * Runs on the inference node. Production install/restart additionally requires the exact
  * release/target/action/verification/rollback approval per deploy/README.md; this tool never
@@ -43,7 +47,7 @@ const MAX_SERVED = Number(process.env["PROMOTE_MAX_SERVED"] ?? PROMOTION_DEFAULT
 const RESTART_CMD = (process.env["PROMOTE_RESTART_CMD"] ?? PROMOTION_DEFAULTS.restartCommand).split(/\s+/);
 
 function usage(): never {
-  console.error("usage: tsx scripts/promote-manual.ts --key <model-key> --spec <spec-yaml> [--dry-run]");
+  console.error("usage: tsx scripts/promote-manual.ts --key <model-key> --spec <spec-yaml> [--replace] [--dry-run]");
   process.exit(2);
 }
 
@@ -84,6 +88,7 @@ async function main(): Promise<void> {
   const key = args[keyIdx + 1] as string;
   const specPath = args[specIdx + 1] as string;
   const dryRun = args.includes("--dry-run");
+  const replace = args.includes("--replace");
 
   const spec = parseManualSpec(readFileSync(specPath, "utf8"));
   if (spec.key !== key) {
@@ -92,7 +97,9 @@ async function main(): Promise<void> {
   }
 
   if (dryRun) {
-    console.log(`[promote-manual] DRY-RUN — would serve '${key}' from '${specPath}':\n${renderManualEntry(spec)}`);
+    console.log(
+      `[promote-manual] DRY-RUN — would ${replace ? "replace" : "serve"} '${key}' from '${specPath}':\n${renderManualEntry(spec)}`,
+    );
     console.log("[promote-manual] DRY-RUN — would backup config, apply, verify bytes, restart, health-check.");
     return;
   }
@@ -158,8 +165,8 @@ async function main(): Promise<void> {
     now: () => new Date(),
     maxServed: MAX_SERVED,
     restartCommand: RESTART_CMD,
-  });
-  console.log(`[promote-manual] '${result.key}' is live and serves (backup: ${result.backupPath}).`);
+  }, { replace });
+  console.log(`[promote-manual] '${result.key}' ${replace ? "was replaced and" : "is live and"} serves (backup: ${result.backupPath}).`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

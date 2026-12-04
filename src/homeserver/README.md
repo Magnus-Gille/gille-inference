@@ -1210,11 +1210,17 @@ specialist. `muse-glimmer-30b` and `nemotron-3.5-lightning-30b-a3b` remain rever
 Glimmer delegation requires a grounded task plus an explicit deterministic verifier, and Nemotron
 is served reasoning-off. A model being present in this roster does not make it a default or an
 enforced route.
-`inkling-2-mini` (Thinking Machines Inkling 2 Mini, 26B-A3.4B looped MoE, ggml-org IQ4_NL plus
-BF16 projector; spec [`deploy/specs/inkling-2-mini.yaml`](../../deploy/specs/inkling-2-mini.yaml)) is a 64K Q8-KV entry on its own pinned llama.cpp runtime, without a draft model.
-Reasoning depth is set per request with `reasoning_effort`. Its runtime predates upstream fixes for
-tool-call parsing and vision preprocessing: text chat is the supported surface, and simple tool calls and
-images passed one canary each. Measured ~22 tok/s decode and ~25 GiB while loaded. It is not a route.
+`inkling-2-mini` (Thinking Machines Inkling 2 Mini, 26B-A3.4B looped MoE, Unsloth UD-Q4_K_XL plus
+BF16 projector; spec [`deploy/specs/inkling-2-mini.yaml`](../../deploy/specs/inkling-2-mini.yaml)) runs on the
+Gufo engine (INFER-545), not llama.cpp: a digest-pinned, read-only Nix closure under `/nix/store`, started
+natively by [`deploy/gufo-server.sh`](../../deploy/gufo-server.sh) on loopback with DSpark speculation,
+64K context per session and 4 sessions. INFER-541 measured it against llama.cpp on the same weights:
+~2,000 vs ~550 tok/s prefill and ~97 vs ~45 tok/s decode at 8K, quality within noise, and it passes the
+tool-call gate that the llama.cpp runtime fails. Reasoning depth is set per request with
+`reasoning_effort`. Rollback is the llama.cpp spec
+[`deploy/specs/inkling-2-mini-llama.yaml`](../../deploy/specs/inkling-2-mini-llama.yaml) applied with
+`promote-manual.ts --replace`. Never run Nix garbage collection on the M5: the store has no Nix database.
+It is not a route.
 
 ## Coordinating heavy GPU jobs — `gpu` (issue #88)
 

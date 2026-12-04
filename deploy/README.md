@@ -207,6 +207,22 @@ health-check sequence with automatic restore + restart on any failure:
 tsx scripts/promote-manual.ts --key <model-key> --spec deploy/specs/<model-key>.yaml --dry-run
 ```
 
+`--replace` (INFER-545) swaps the serving contract of one entry that is already served, under the
+same transaction; rolling back is the same command with the previous spec. Only that entry's block
+changes.
+
+**Gufo runtime (INFER-545).** The llama-swap unit cannot run rootless containers (NoNewPrivileges,
+no subuid/subgid, `ProtectHome=tmpfs`, no `AF_NETLINK`), and the isolation drop-in must not be
+weakened for one engine. Gufo instead runs natively from its digest-pinned Nix closure:
+`scripts/stage-gufo-runtime.sh prepare <image@sha256:…> <new-staging-dir>` (image owner, no root)
+exports `/nix/store` and writes a pinned `gufo-runtime.env` plus a content manifest;
+`sudo scripts/stage-gufo-runtime.sh install <staging-dir> <manifest-sha256> <runtime-root>/releases/gufo-<version>-<digest12>/bin deploy/gufo-server.sh`
+copies only missing store paths into a root-owned, read-only `/nix/store` (an existing path must be
+identical) and installs the launcher. `/nix` is readable under `ProtectSystem=strict`; the unit's
+existing `/dev/kfd` and render-node allow-list suffices; Gufo state lives under the unit's
+`ReadWritePaths`. Model files must sit under `<model-root>`, which the unit binds read-only. There is
+no Nix database on the host, so never run Nix garbage collection there.
+
 For a reviewed roster release:
 
 1. Review model identity, context, cache, KV, slot, reasoning, and runtime requirements in the

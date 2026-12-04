@@ -9,6 +9,7 @@ import {
   modelsIsLastTopLevel,
   parseManualSpec,
   renderManualEntry,
+  replaceEntryBlock,
   manualWarmupRequest,
   type ManualPromotionDeps,
   type ManualServingSpec,
@@ -207,8 +208,8 @@ describe("manual-promotion spec contract (#217)", () => {
     expect(manualWarmupRequest(spec, spec.key).path).toBe("/v1/chat/completions");
   });
 
-  it("keeps the Inkling 2 Mini candidate on its pinned inkling2 runtime with no draft model", () => {
-    const fixture = readFileSync(new URL("../deploy/specs/inkling-2-mini.yaml", import.meta.url), "utf8");
+  it("keeps the Inkling 2 Mini llama.cpp contract as the INFER-545 rollback spec", () => {
+    const fixture = readFileSync(new URL("../deploy/specs/inkling-2-mini-llama.yaml", import.meta.url), "utf8");
     const spec = parseManualSpec(fixture);
     expect(spec).toMatchObject({
       key: "inkling-2-mini",
@@ -223,8 +224,59 @@ describe("manual-promotion spec contract (#217)", () => {
     });
     const entry = renderManualEntry(spec);
     expect(entry).toContain("/releases/29b52d398b294509746ec0a3f28948a3107c0213/bin/llama-server");
-    expect(entry).not.toContain("--lora");
+    expect(entry).toContain("--alias inkling-2-mini");
     expect(manualWarmupRequest(spec, spec.key).path).toBe("/v1/chat/completions");
+  });
+
+  it("serves Inkling 2 Mini on Gufo + DSpark through the reviewed launcher (INFER-545)", () => {
+    const fixture = readFileSync(new URL("../deploy/specs/inkling-2-mini.yaml", import.meta.url), "utf8");
+    const spec = parseManualSpec(fixture);
+    expect(spec).toMatchObject({
+      runtimeKind: "gufo",
+      key: "inkling-2-mini",
+      api: "chat",
+      ctx: 65536,
+      sessions: 4,
+      speculative: "dspark",
+    });
+    expect(renderManualEntry(spec)).toBe(
+      [
+        '  "inkling-2-mini":',
+        "    cmd: |",
+        "      /operator-resolve/llama-runtime/releases/gufo-0.38.1-5a8127b92935/bin/gufo-server.sh --port ${PORT}",
+        "      --model /operator-resolve/models/inkling-2-mini-unsloth/Inkling-2-Mini-UD-Q4_K_XL.gguf --served-model-name inkling-2-mini",
+        "      --context 65536 --sessions 4",
+        "      --mmproj /operator-resolve/models/inkling-2-mini-unsloth/mmproj-BF16.gguf",
+        "      --speculative dspark --dspark-model /operator-resolve/models/inkling-2-mini-unsloth/dspark-Inkling-2-Mini-Q8_0.gguf",
+        "    checkEndpoint: /ready",
+        "    ttl: 1800",
+        "",
+      ].join("\n"),
+    );
+    expect(manualWarmupRequest(spec, spec.key).path).toBe("/v1/chat/completions");
+  });
+
+  it("rejects inconsistent or unsafe gufo specs", () => {
+    const base = [
+      "key: g",
+      "runtime_kind: gufo",
+      "runtime_bin: /r/bin/gufo-server.sh",
+      "gguf: /m/g.gguf",
+      "ctx: 65536",
+      "sessions: 1",
+      "ttl: 600",
+    ];
+    expect(() => parseManualSpec([...base, "speculative: dspark"].join("\n"))).toThrow(/draft_model/);
+    expect(() => parseManualSpec([...base, "speculative: off", "draft_model: /m/d.gguf"].join("\n"))).toThrow(/draft_model/);
+    expect(() => parseManualSpec([...base, "speculative: mtp"].join("\n"))).toThrow(/speculative/);
+    expect(() => parseManualSpec([...base, "speculative: off", "ctk: q8_0"].join("\n"))).toThrow(/not supported by the gufo/);
+    expect(() => parseManualSpec([...base, "speculative: off", "api: systemone"].join("\n"))).toThrow(/chat API/);
+    expect(() =>
+      parseManualSpec(base.map((l) => (l.startsWith("gguf") ? "gguf: /m/a b.gguf" : l)).concat("speculative: off").join("\n")),
+    ).toThrow(/command characters/);
+    const minimal = parseManualSpec([...base, "speculative: off"].join("\n"));
+    expect(renderManualEntry(minimal)).toContain("      --speculative off\n");
+    expect(renderManualEntry(minimal)).not.toContain("--mmproj");
   });
 
   it("keeps the pi-adapted Qwen3.8 evaluation placeholder text-only, thinking-off and LoRA-bound", () => {
@@ -413,6 +465,67 @@ describe("manual-promotion transaction (#217)", () => {
     ).rejects.toThrow(/additive only/);
     expect(calls.backups).toHaveLength(0);
     expect(calls.commands).toHaveLength(0);
+  });
+
+  describe("replace mode (INFER-545)", () => {
+    const TWO_ENTRY_CONFIG = [
+      "health: ok",
+      "models:",
+      '  "manual-35b":',
+      "    cmd: |",
+      "      /old/llama-server",
+      "      --alias manual-35b",
+      "    ttl: 600",
+      "",
+      '  "qwen38-27b":',
+      "    cmd: |",
+      "      /bin/llama-server",
+      "    ttl: 1800",
+      "",
+    ].join("\n");
+
+    it("swaps exactly the named entry and leaves every other byte unchanged", async () => {
+      const { deps, calls, live } = harness(TWO_ENTRY_CONFIG);
+      const result = await applyManualPromotion(spec(), { ...deps, maxServed: 1 }, { replace: true });
+      expect(result.restored).toBe(false);
+      expect(calls.backups).toHaveLength(1);
+      expect(live.text).toBe(
+        ["health: ok", "models:", EXPECTED_ENTRY.slice(0, -1), "", '  "qwen38-27b":', "    cmd: |",
+          "      /bin/llama-server", "    ttl: 1800", ""].join("\n"),
+      );
+      expect(existingKeys(live.text)).toEqual(new Set(["manual-35b", "qwen38-27b"]));
+    });
+
+    it("replaces the last entry up to EOF", () => {
+      const replaced = replaceEntryBlock(BASE_CONFIG, "qwen38-27b", '  "qwen38-27b":\n    cmd: |\n      /new\n    ttl: 5\n');
+      expect(replaced).toBe('health: ok\nmodels:\n  "qwen38-27b":\n    cmd: |\n      /new\n    ttl: 5\n');
+    });
+
+    it("refuses to replace a missing entry before any backup", async () => {
+      const { deps, calls } = harness(BASE_CONFIG);
+      await expect(applyManualPromotion(spec(), deps, { replace: true })).rejects.toThrow(/missing entry/);
+      expect(calls.backups).toHaveLength(0);
+    });
+
+    it("restores the prior bytes when the replacement never becomes healthy", async () => {
+      const { deps, calls, live } = harness(TWO_ENTRY_CONFIG, { listed: ["qwen38-27b"] });
+      await expect(
+        applyManualPromotion(spec(), { ...deps, listTimeoutMs: 0 }, { replace: true }),
+      ).rejects.toThrow(/restored backup/);
+      expect(calls.restores).toHaveLength(1);
+      expect(live.text).toBe(TWO_ENTRY_CONFIG);
+    });
+
+    it("refuses a gufo replacement whose launcher or draft model is missing", async () => {
+      const gufo = parseManualSpec(
+        readFileSync(new URL("../deploy/specs/inkling-2-mini.yaml", import.meta.url), "utf8"),
+      );
+      const { deps, calls } = harness('models:\n  "inkling-2-mini":\n    cmd: |\n      /x\n', {
+        files: new Set(["/operator-resolve/models/inkling-2-mini-unsloth/Inkling-2-Mini-UD-Q4_K_XL.gguf"]),
+      });
+      await expect(applyManualPromotion(gufo, deps, { replace: true })).rejects.toThrow(/runtime launcher/);
+      expect(calls.backups).toHaveLength(0);
+    });
   });
 
   it("refuses beyond the served-count ceiling before any backup", async () => {
