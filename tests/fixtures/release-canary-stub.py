@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Deterministic OpenAI-compatible stub for tests/release-canary-suite.test.ts.
+
+argv: <port-file> <mode>. Binds an ephemeral loopback port and writes it to <port-file>.
+Modes: good, reversed_image, constant_image, no_reasoning, stream_error, no_done, tiny_prompt,
+json_float, external_html.
+"""
+import base64
+import http.server
+import json
+import re
+import sys
+import zlib
+
+MODE = sys.argv[2]
+
+
+def png_left_is_red(data_url: str) -> bool:
+    raw = base64.b64decode(data_url.split(",", 1)[1])
+    idat = raw[raw.index(b"IDAT") + 4:]
+    pixels = zlib.decompressobj().decompress(idat)
+    return pixels[1:4] == bytes([255, 0, 0])
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send_json(self, obj):
+        data = json.dumps(obj).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        content = body["messages"][-1]["content"]
+        text = content if isinstance(content, str) else json.dumps(content)
+        prompt_tokens = max(1, len(text) // 4)
+        if MODE == "tiny_prompt":
+            prompt_tokens = 12
+        effort = body.get("reasoning_effort")
+        reasoning = ""
+        if body.get("stream"):
+            return self.stream(prompt_tokens)
+        if "17 * 23" in text:
+            answer = "391"
+        elif "huvudstad" in text:
+            answer = "Stockholm"
+        elif "JSON object" in text:
+            answer = '{"name": "Ada", "year": 1815.0}' if MODE == "json_float" else '{"name": "Ada", "year": 1815}'
+        elif "train" in text:
+            answer = "12:25"
+            if effort == "high" and MODE != "no_reasoning":
+                reasoning = "9:47 plus 2:38 is 12:25."
+        elif "image_url" in text:
+            url = content[0]["image_url"]["url"]
+            left_red = png_left_is_red(url)
+            if MODE == "constant_image":
+                left_red = True
+            if MODE == "reversed_image":
+                left_red = not left_red
+            answer = "left: red, right: blue" if left_red else "left: blue, right: red"
+        elif "secret code" in text:
+            answer = re.search(r"ORCHID-\d+", text).group(0)
+        elif "Christmas" in text:
+            ext = '<link rel="stylesheet" href="x.css">' if MODE == "external_html" else ""
+            answer = f"```html\n<!doctype html><html>{ext}<canvas></canvas></html>\n```"
+        else:
+            answer = "ok"
+        self.send_json({
+            "choices": [{"message": {"content": answer, "reasoning_content": reasoning}}],
+            "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 5},
+            "timings": {"prompt_per_second": 1000.0},
+        })
+
+    def stream(self, prompt_tokens):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for word in ["Once", " upon", " a", " time"]:
+            self.wfile.write(f"data: {json.dumps({'choices': [{'delta': {'content': word}}]})}\n\n".encode())
+            self.wfile.flush()
+            if MODE == "stream_error":
+                self.wfile.write(b'data: {"error": {"message": "slot died"}}\n\n')
+                return
+        tail = {"choices": [], "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 4},
+                "timings": {"predicted_per_second": 42.0, "prompt_per_second": 900.0, "draft_n": 10, "draft_n_accepted": 7}}
+        self.wfile.write(f"data: {json.dumps(tail)}\n\n".encode())
+        if MODE != "no_done":
+            self.wfile.write(b"data: [DONE]\n\n")
+
+
+server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+with open(sys.argv[1], "w") as fh:
+    fh.write(str(server.server_address[1]))
+server.serve_forever()

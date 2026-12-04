@@ -3,42 +3,84 @@
 
 Runs a fixed set of functional checks plus a latency/throughput measurement against one endpoint
 and writes `results.json` and `REPORT.md` to --out-dir. Standard library only. It never starts or
-stops a server: the operator runs this inside an owner-approved GPU window (maintenance:run) against
-a transient llama-server, or later through the gateway with a bearer token in $CANARY_API_KEY.
-Tool-call conformance is NOT covered here; run scripts/toolcall-agentic-gate.py for that.
+stops a server: the operator runs it inside an owner-approved GPU window (maintenance:run) against
+a transient loopback llama-server, or later through the gateway over HTTPS with a bearer token in
+$CANARY_API_KEY. Tool-call conformance is NOT covered here; run scripts/toolcall-agentic-gate.py.
 
-Checks (each PASS/FAIL with the raw answer kept in results.json):
-  text-*        short factual/format prompts with deterministic oracles
-  reasoning-*   the same arithmetic question with reasoning_effort off and high
-  image         a generated two-colour PNG (left red, right blue) sent as a data URL
-  long-<N>k     a needle (random code) at 50 % depth in about N thousand tokens of filler
-  speed-*       streamed requests at several prompt sizes: TTFT and decode tokens/s, using the
-                server's `timings` when present, else wall-clock
-  creative      optional (--creative-out): asks for a single-file HTML animation and saves it
+Every check is fail-closed: a transport error, an SSE error event, a stream without [DONE], or a
+measurement the endpoint does not expose is a FAIL (or an explicit "unverified" FAIL), never a
+silent PASS.
+
+Checks (PASS/FAIL, raw answers kept in results.json):
+  text-*         short prompts with whole-answer oracles (arithmetic, Swedish, strict JSON types)
+  reasoning-*    one arithmetic question with reasoning_effort off and high; the answer and the mode
+                 are scored separately, and high needs observable reasoning (text or token count)
+  image          two generated PNGs (red|blue and blue|red); both left/right answers must match
+  long-<N>k      a random needle at 50 % depth; the prompt is calibrated against the endpoint's
+                 reported prompt_tokens and the PASS requires the measured size within tolerance
+  speed-<N>      streamed requests: TTFT and decode tokens/s from server token counts (usage or
+                 llama.cpp `timings`); chunks/s is reported separately and never used as tokens/s
+  creative       only with --creative-out: a single-file HTML animation, saved as generated output
+                 and statically screened for external resources (render it in an isolated browser
+                 with network blocked before calling it self-contained)
 
 Usage:
   release-canary-suite.py --base-url http://127.0.0.1:5920 --model qwen4-35b-a3b --out-dir DIR
-    [--long-k 32,128] [--speed-prompts 100,4000,16000] [--speed-reps 3] [--max-tokens 256]
-    [--no-image] [--creative-out FILE] [--timeout 900]
+    [--only text,reasoning,image,long,speed,creative] [--long-k 32,128] [--long-tolerance 0.15]
+    [--speed-prompts 100,4000,16000] [--speed-reps 3] [--max-tokens 256] [--timeout 900]
+    [--creative-out FILE]
 """
 from __future__ import annotations
 
 import argparse
 import base64
+import ipaddress
 import json
+import math
 import os
 import random
+import re
 import statistics
 import struct
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 from pathlib import Path
 
+GROUPS = ("text", "reasoning", "image", "long", "speed", "creative")
 
-def post(base: str, body: dict, timeout: float, stream: bool = False):
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects: a redirect could change origin or downgrade transport."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401, PLR0913
+        raise urllib.error.HTTPError(req.full_url, code, f"refusing redirect to {newurl}", headers, fp)
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
+def is_loopback(host: str) -> bool:
+    if host in {"localhost"}:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_endpoint(base_url: str) -> None:
+    parsed = urllib.parse.urlparse(base_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise SystemExit(f"--base-url must be an http(s) URL, got {base_url!r}")
+    if os.environ.get("CANARY_API_KEY") and parsed.scheme != "https" and not is_loopback(parsed.hostname):
+        raise SystemExit("refusing to send CANARY_API_KEY over cleartext HTTP to a non-loopback host")
+
+
+def post(base: str, body: dict, timeout: float):
     headers = {"Content-Type": "application/json"}
     key = os.environ.get("CANARY_API_KEY")
     if key:
@@ -49,7 +91,7 @@ def post(base: str, body: dict, timeout: float, stream: bool = False):
         headers=headers,
         method="POST",
     )
-    return urllib.request.urlopen(req, timeout=timeout)
+    return OPENER.open(req, timeout=timeout)
 
 
 def chat(args, messages, **extra) -> dict:
@@ -58,23 +100,29 @@ def chat(args, messages, **extra) -> dict:
     t0 = time.monotonic()
     with post(args.base_url, body, args.timeout) as resp:
         data = json.loads(resp.read())
+    if "error" in data:
+        raise RuntimeError(f"endpoint error: {str(data['error'])[:300]}")
     data["_wall_s"] = time.monotonic() - t0
     return data
 
 
+def message_of(data: dict) -> dict:
+    return data["choices"][0]["message"]
+
+
 def content_of(data: dict) -> str:
-    msg = data["choices"][0]["message"]
-    return (msg.get("content") or "").strip()
+    return (message_of(data).get("content") or "").strip()
 
 
-def png_two_colour(width: int = 256, height: int = 128) -> bytes:
-    rows = b""
+def png_two_colour(left: tuple, right: tuple, width: int = 256, height: int = 128) -> bytes:
     half = width // 2
-    for _ in range(height):
-        rows += b"\x00" + bytes([255, 0, 0]) * half + bytes([0, 0, 255]) * (width - half)
-    chunk = lambda tag, payload: (  # noqa: E731
-        struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
-    )
+    row = b"\x00" + bytes(left) * half + bytes(right) * (width - half)
+    rows = row * height
+
+    def chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b"")
 
@@ -85,32 +133,47 @@ FILLER = (
 )
 
 
-def filler_tokens(approx_tokens: int) -> str:
-    # about 4 characters per token for this English filler
-    reps = max(1, (approx_tokens * 4) // len(FILLER))
-    return FILLER * reps
+def filler(reps: int) -> str:
+    return FILLER * max(1, reps)
 
 
 def record(results: list, name: str, passed: bool, **detail) -> None:
     results.append({"name": name, "passed": bool(passed), **detail})
-    print(f"{'PASS' if passed else 'FAIL'} {name} {json.dumps({k: v for k, v in detail.items() if k != 'answer'})[:300]}", flush=True)
+    shown = {k: v for k, v in detail.items() if k not in {"answer", "runs"}}
+    print(f"{'PASS' if passed else 'FAIL'} {name} {json.dumps(shown)[:300]}", flush=True)
 
 
 def run_check(results, name, fn):
     try:
         fn()
-    except Exception as exc:  # transport or protocol failure counts as FAIL, never skipped
+    except Exception as exc:  # transport or protocol failure is a FAIL, never a skip
         record(results, name, False, error=f"{type(exc).__name__}: {exc}"[:500])
+
+
+def normalise_word(text: str) -> str:
+    return re.sub(r"[^\w]", "", text.strip().lower())
+
+
+def strict_json_ok(text: str) -> bool:
+    try:
+        obj = json.loads(text.strip())
+    except ValueError:
+        return False
+    if not isinstance(obj, dict) or set(obj) != {"name", "year"}:
+        return False
+    year = obj["year"]
+    return obj["name"] == "Ada" and isinstance(year, int) and not isinstance(year, bool) and year == 1815
 
 
 def text_checks(args, results):
     cases = [
-        ("text-arith", "What is 17 * 23? Reply with the number only.", lambda a: "391" in a),
-        ("text-swedish", "Vad heter Sveriges huvudstad? Svara med ett ord.", lambda a: "stockholm" in a.lower()),
+        ("text-arith", "What is 17 * 23? Reply with the number only.", lambda a: a.strip().rstrip(".") == "391"),
+        ("text-swedish", "Vad heter Sveriges huvudstad? Svara med ett ord.", lambda a: normalise_word(a) == "stockholm"),
         (
             "text-json",
-            'Return only a JSON object with keys "name" (string "Ada") and "year" (integer 1815). No prose.',
-            lambda a: _json_ok(a),
+            'Return only a JSON object with exactly the keys "name" (string "Ada") and "year" '
+            "(integer 1815). No prose and no code fences.",
+            strict_json_ok,
         ),
     ]
     for name, prompt, oracle in cases:
@@ -121,82 +184,107 @@ def text_checks(args, results):
         run_check(results, name, fn)
 
 
-def _json_ok(text: str) -> bool:
-    text = text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-    try:
-        obj = json.loads(text)
-    except ValueError:
-        return False
-    return obj.get("name") == "Ada" and obj.get("year") == 1815
+def reasoning_tokens(data: dict):
+    details = (data.get("usage") or {}).get("completion_tokens_details") or {}
+    value = details.get("reasoning_tokens")
+    return value if isinstance(value, int) else None
 
 
 def reasoning_checks(args, results):
-    q = "A train leaves at 09:47 and the trip takes 2 hours 38 minutes. At what time does it arrive? Answer as HH:MM only."
+    question = (
+        "A train leaves at 09:47 and the trip takes 2 hours 38 minutes. "
+        "At what time does it arrive? Answer as HH:MM only."
+    )
     for effort in ("off", "high"):
         def fn(effort=effort):
-            data = chat(args, [{"role": "user", "content": q}], reasoning_effort=effort, max_tokens=4096)
-            msg = data["choices"][0]["message"]
+            data = chat(args, [{"role": "user", "content": question}], reasoning_effort=effort, max_tokens=4096)
+            msg = message_of(data)
             answer = (msg.get("content") or "").strip()
             thinking = msg.get("reasoning_content") or ""
-            usage = data.get("usage", {})
-            ok = "12:25" in answer and (effort == "high" or len(thinking) < 50)
+            r_tokens = reasoning_tokens(data)
+            answer_ok = answer.rstrip(".") == "12:25"
+            observed = len(thinking) > 0 or (r_tokens or 0) > 0
+            if effort == "high":
+                mode = "conforms" if observed else "unverified"
+            else:
+                mode = "conforms" if not observed else "violated"
             record(
                 results,
                 f"reasoning-{effort}",
-                ok,
+                answer_ok and mode == "conforms",
                 answer=answer[-200:],
+                answer_ok=answer_ok,
+                mode=mode,
                 reasoning_chars=len(thinking),
-                completion_tokens=usage.get("completion_tokens"),
+                reasoning_tokens=r_tokens,
                 wall_s=round(data["_wall_s"], 2),
             )
         run_check(results, f"reasoning-{effort}", fn)
 
 
+COLOURS = {"red": (255, 0, 0), "blue": (0, 0, 255)}
+LEFT_RIGHT = re.compile(r"left\s*[:=-]\s*(\w+)\W+right\s*[:=-]\s*(\w+)", re.IGNORECASE)
+
+
 def image_check(args, results):
     def fn():
-        url = "data:image/png;base64," + base64.b64encode(png_two_colour()).decode()
-        data = chat(
-            args,
-            [{
-                "role": "user",
-                "content": [
-                    {"type": "image_url", "image_url": {"url": url}},
-                    {"type": "text", "text": "The image has two halves. Name the colour of the left half and the right half, as 'left: X, right: Y'."},
-                ],
-            }],
-            reasoning_effort="off",
-            max_tokens=100,
-        )
-        answer = content_of(data).lower()
-        ok = "red" in answer.split("right")[0] and "blue" in answer.split("right")[-1]
-        record(results, "image", ok, answer=answer, wall_s=round(data["_wall_s"], 2))
+        answers = []
+        ok = True
+        for left, right in (("red", "blue"), ("blue", "red")):
+            url = "data:image/png;base64," + base64.b64encode(png_two_colour(COLOURS[left], COLOURS[right])).decode()
+            data = chat(
+                args,
+                [{
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": url}},
+                        {"type": "text", "text": "The image has a left half and a right half, each one solid colour. "
+                                                 "Reply exactly in the form 'left: <colour>, right: <colour>'."},
+                    ],
+                }],
+                reasoning_effort="off",
+                max_tokens=60,
+            )
+            answer = content_of(data)
+            match = LEFT_RIGHT.search(answer)
+            got = (match.group(1).lower(), match.group(2).lower()) if match else None
+            answers.append({"expected": [left, right], "answer": answer, "parsed": got})
+            ok = ok and got == (left, right)
+        record(results, "image", ok, answers=answers)
     run_check(results, "image", fn)
 
 
 def long_checks(args, results):
-    for k in [int(x) for x in args.long_k.split(",") if x]:
+    for k in args.long_sizes:
         def fn(k=k):
-            code = f"ORCHID-{random.randint(1000, 9999)}"
-            half = filler_tokens(k * 1000 // 2)
-            prompt = half + f"\nImportant: the secret code is {code}.\n" + half + "\nWhat is the secret code? Reply with the code only."
-            data = chat(args, [{"role": "user", "content": prompt}], reasoning_effort="off", max_tokens=50)
-            answer = content_of(data)
-            usage = data.get("usage", {})
-            timings = data.get("timings", {})
-            record(
-                results,
-                f"long-{k}k",
-                code in answer,
-                answer=answer,
-                prompt_tokens=usage.get("prompt_tokens"),
-                prompt_per_second=timings.get("prompt_per_second"),
-                wall_s=round(data["_wall_s"], 2),
-            )
+            target = k * 1000
+            reps = max(1, (target * 4) // len(FILLER))  # first guess: about 4 characters per token
+            attempts = []
+            for _ in range(3):
+                code = f"ORCHID-{random.randint(1000, 9999)}"
+                half = filler(reps // 2)
+                prompt = (half + f"\nImportant: the secret code is {code}.\n" + half +
+                          "\nWhat is the secret code? Reply with the code only.")
+                data = chat(args, [{"role": "user", "content": prompt}], reasoning_effort="off", max_tokens=50)
+                measured = (data.get("usage") or {}).get("prompt_tokens")
+                answer = content_of(data)
+                attempts.append({"reps": reps, "prompt_tokens": measured, "answer": answer, "found": code in answer,
+                                 "prompt_per_second": (data.get("timings") or {}).get("prompt_per_second")})
+                if not isinstance(measured, int) or measured <= 0:
+                    break
+                if abs(measured - target) <= args.long_tolerance * target:
+                    break
+                reps = max(1, round(reps * target / measured))  # calibrate on the endpoint's own count
+            last = attempts[-1]
+            measured = last["prompt_tokens"]
+            size_ok = isinstance(measured, int) and abs(measured - target) <= args.long_tolerance * target
+            record(results, f"long-{k}k", bool(last["found"] and size_ok), size_verified=size_ok,
+                   prompt_tokens=measured, target_tokens=target, attempts=attempts)
         run_check(results, f"long-{k}k", fn)
 
 
-def stream_once(args, prompt_tokens: int) -> dict:
-    prompt = filler_tokens(prompt_tokens) + "\nWrite a short story (about 200 words) about a lighthouse keeper."
+def stream_once(args, reps: int) -> dict:
+    prompt = filler(reps) + "\nWrite a short story (about 200 words) about a lighthouse keeper."
     body = {
         "model": args.model,
         "messages": [{"role": "user", "content": prompt}],
@@ -207,18 +295,24 @@ def stream_once(args, prompt_tokens: int) -> dict:
         "cache_prompt": False,
     }
     t0 = time.monotonic()
-    first = None
+    first = last = None
     usage, timings = {}, {}
-    n_chunks = 0
-    with post(args.base_url, body, args.timeout, stream=True) as resp:
+    chunks = 0
+    done = False
+    with post(args.base_url, body, args.timeout) as resp:
         for raw in resp:
             line = raw.decode("utf-8", "replace").strip()
+            if line.startswith("event:") and "error" in line:
+                raise RuntimeError(f"SSE error event: {line[:200]}")
             if not line.startswith("data:"):
                 continue
             payload = line[5:].strip()
             if payload == "[DONE]":
+                done = True
                 break
             obj = json.loads(payload)
+            if "error" in obj:
+                raise RuntimeError(f"SSE error: {str(obj['error'])[:200]}")
             if obj.get("usage"):
                 usage = obj["usage"]
             if obj.get("timings"):
@@ -226,18 +320,30 @@ def stream_once(args, prompt_tokens: int) -> dict:
             for choice in obj.get("choices", []):
                 delta = choice.get("delta", {})
                 if delta.get("content") or delta.get("reasoning_content"):
-                    n_chunks += 1
-                    if first is None:
-                        first = time.monotonic()
-    end = time.monotonic()
-    completion = usage.get("completion_tokens") or n_chunks
-    wall_decode = (completion - 1) / (end - first) if first and end > first and completion > 1 else None
+                    now = time.monotonic()
+                    chunks += 1
+                    first = first if first is not None else now
+                    last = now
+    if not done:
+        raise RuntimeError("stream ended without [DONE]")
+    if first is None:
+        raise RuntimeError("stream produced no content")
+    completion = usage.get("completion_tokens")
+    span = (last - first) if last and last > first else None
+    server_tps = timings.get("predicted_per_second")
+    if isinstance(server_tps, (int, float)) and server_tps > 0:
+        decode_tps, source = float(server_tps), "server-timings"
+    elif isinstance(completion, int) and completion > 1 and span:
+        decode_tps, source = (completion - 1) / span, "usage-tokens/wall"
+    else:
+        decode_tps, source = None, "unavailable"
     return {
-        "prompt_tokens": usage.get("prompt_tokens"),
+        "prompt_tokens": usage.get("prompt_tokens") or timings.get("prompt_n"),
         "completion_tokens": completion,
-        "ttft_s": round(first - t0, 3) if first else None,
-        "decode_tps_wall": round(wall_decode, 2) if wall_decode else None,
-        "decode_tps_server": timings.get("predicted_per_second"),
+        "ttft_s": round(first - t0, 4),
+        "decode_tps": round(decode_tps, 2) if decode_tps else None,
+        "decode_source": source,
+        "chunks_per_s": round((chunks - 1) / span, 2) if span and chunks > 1 else None,
         "prefill_tps_server": timings.get("prompt_per_second"),
         "draft_n": timings.get("draft_n"),
         "draft_n_accepted": timings.get("draft_n_accepted"),
@@ -245,26 +351,33 @@ def stream_once(args, prompt_tokens: int) -> dict:
 
 
 def speed_checks(args, results):
-    for size in [int(x) for x in args.speed_prompts.split(",") if x]:
+    for size in args.speed_sizes:
         def fn(size=size):
-            runs = [stream_once(args, size) for _ in range(args.speed_reps)]
+            reps = max(1, (size * 4) // len(FILLER)) if size > 50 else 1
+            runs = [stream_once(args, reps) for _ in range(args.speed_reps)]
+
             def med(key):
                 vals = [r[key] for r in runs if isinstance(r.get(key), (int, float))]
                 return round(statistics.median(vals), 3) if vals else None
-            acc = None
-            dn = sum(r.get("draft_n") or 0 for r in runs)
-            if dn:
-                acc = round(sum(r.get("draft_n_accepted") or 0 for r in runs) / dn, 3)
+
+            valid = all(
+                isinstance(r["decode_tps"], (int, float)) and math.isfinite(r["decode_tps"]) and r["decode_tps"] > 0
+                and isinstance(r["ttft_s"], (int, float)) and r["ttft_s"] >= 0
+                for r in runs
+            )
+            drafted = sum(r.get("draft_n") or 0 for r in runs)
+            acceptance = round(sum(r.get("draft_n_accepted") or 0 for r in runs) / drafted, 3) if drafted else None
             record(
                 results,
                 f"speed-{size}",
-                all(r["ttft_s"] is not None for r in runs),
+                valid and len(runs) == args.speed_reps,
                 prompt_tokens=med("prompt_tokens"),
                 ttft_s_median=med("ttft_s"),
-                decode_tps_median=med("decode_tps_server") or med("decode_tps_wall"),
-                decode_tps_wall_median=med("decode_tps_wall"),
+                decode_tps_median=med("decode_tps"),
+                decode_sources=sorted({r["decode_source"] for r in runs}),
+                chunks_per_s_median=med("chunks_per_s"),
                 prefill_tps_median=med("prefill_tps_server"),
-                draft_acceptance=acc,
+                draft_acceptance=acceptance,
                 runs=runs,
             )
         run_check(results, f"speed-{size}", fn)
@@ -272,10 +385,15 @@ def speed_checks(args, results):
 
 CREATIVE_PROMPT = (
     "Write one complete, self-contained HTML file (inline CSS and JavaScript, no external libraries, "
-    "no network requests) that shows a small Christmas tree in charming pixel art, rendered in 3D "
-    "and slowly rotating, on a dark night background with a few twinkling pixel stars and a glowing "
-    "star on top of the tree. Use a <canvas> and build the tree from voxels (small cubes) that you "
-    "project and draw yourself. Return only the HTML, starting with <!doctype html>."
+    "fonts, images or network requests of any kind) that shows a small Christmas tree in charming "
+    "pixel art, rendered in 3D and slowly rotating, on a dark night background with a few twinkling "
+    "pixel stars and a glowing star on top of the tree. Use a <canvas> and build the tree from voxels "
+    "(small cubes) that you project and draw yourself. Return only the HTML, starting with <!doctype html>."
+)
+EXTERNAL_MARKERS = re.compile(
+    r"https?://|(?<![\w:])//[\w.-]+\.[a-z]{2,}|@import|url\(\s*['\"]?(?!data:|#)|fetch\s*\(|xmlhttprequest|"
+    r"websocket|eventsource|import\s*\(|sendbeacon|<link\b|<iframe\b|<object\b|<embed\b",
+    re.IGNORECASE,
 )
 
 
@@ -283,16 +401,24 @@ def creative_check(args, results):
     def fn():
         data = chat(args, [{"role": "user", "content": CREATIVE_PROMPT}], reasoning_effort="high", max_tokens=16000)
         html = content_of(data)
-        if "```" in html:
-            parts = html.split("```")
-            html = max(parts, key=len).removeprefix("html").strip()
+        fence = re.search(r"```(?:html)?\s*(.*?)```", html, re.DOTALL | re.IGNORECASE)
+        if fence:
+            html = fence.group(1).strip()
         Path(args.creative_out).write_text(html, encoding="utf-8")
         low = html.lower()
-        external = any(marker in low for marker in ('src="http', "src='http", 'href="http', "fetch(", "import("))
-        ok = "<canvas" in low and "</html>" in low and not external
-        usage = data.get("usage", {})
-        record(results, "creative", ok, bytes=len(html), completion_tokens=usage.get("completion_tokens"),
-               wall_s=round(data["_wall_s"], 2), saved=args.creative_out)
+        markers = sorted({m.group(0).lower() for m in EXTERNAL_MARKERS.finditer(html)})
+        ok = low.startswith("<!doctype html") and "<canvas" in low and "</html>" in low and not markers
+        record(
+            results,
+            "creative",
+            ok,
+            bytes=len(html),
+            external_markers=markers,
+            note="generated output; static screen only, render with network blocked before treating as self-contained",
+            completion_tokens=(data.get("usage") or {}).get("completion_tokens"),
+            wall_s=round(data["_wall_s"], 2),
+            saved=args.creative_out,
+        )
     run_check(results, "creative", fn)
 
 
@@ -301,44 +427,68 @@ def report(args, results) -> str:
              f"- Passed: {sum(r['passed'] for r in results)}/{len(results)}", "",
              "| Check | Result | Key numbers |", "|---|---|---|"]
     for r in results:
-        keys = {k: v for k, v in r.items() if k not in {"name", "passed", "answer", "runs"}}
-        lines.append(f"| {r['name']} | {'PASS' if r['passed'] else 'FAIL'} | {json.dumps(keys)[:220]} |")
+        keys = {k: v for k, v in r.items() if k not in {"name", "passed", "answer", "runs", "attempts", "answers"}}
+        lines.append(f"| {r['name']} | {'PASS' if r['passed'] else 'FAIL'} | {json.dumps(keys)[:240]} |")
     return "\n".join(lines) + "\n"
 
 
-def main() -> int:
+def positive_ints(text: str, flag: str) -> list:
+    try:
+        values = [int(x) for x in text.split(",") if x.strip()]
+    except ValueError:
+        raise SystemExit(f"{flag} must be a comma list of positive integers")
+    if not values or any(v <= 0 for v in values):
+        raise SystemExit(f"{flag} must be a comma list of positive integers")
+    return values
+
+
+def parse_args(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-url", required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--only", default=",".join(GROUPS))
     ap.add_argument("--long-k", default="32,128")
+    ap.add_argument("--long-tolerance", type=float, default=0.15)
     ap.add_argument("--speed-prompts", default="100,4000,16000")
     ap.add_argument("--speed-reps", type=int, default=3)
     ap.add_argument("--max-tokens", type=int, default=256)
     ap.add_argument("--timeout", type=float, default=900)
-    ap.add_argument("--no-image", action="store_true")
-    ap.add_argument("--only", default="", help="comma list of groups: text,reasoning,image,long,speed,creative")
     ap.add_argument("--creative-out")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    groups = [g.strip() for g in args.only.split(",") if g.strip()]
+    unknown = sorted(set(groups) - set(GROUPS))
+    if not groups or unknown:
+        raise SystemExit(f"--only has unknown or no groups: {unknown}; valid: {','.join(GROUPS)}")
+    args.groups = set(groups)
+    if "creative" in args.groups and not args.creative_out:
+        if args.only != ",".join(GROUPS):
+            raise SystemExit("--only creative requires --creative-out")
+        args.groups.discard("creative")
+    if args.speed_reps < 1 or args.max_tokens < 2 or args.timeout <= 0:
+        raise SystemExit("--speed-reps must be >= 1, --max-tokens >= 2, --timeout > 0")
+    if not 0 < args.long_tolerance < 1:
+        raise SystemExit("--long-tolerance must be between 0 and 1")
+    args.long_sizes = positive_ints(args.long_k, "--long-k")
+    args.speed_sizes = positive_ints(args.speed_prompts, "--speed-prompts")
+    validate_endpoint(args.base_url)
+    return args
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    groups = set(args.only.split(",")) if args.only else {"text", "reasoning", "image", "long", "speed", "creative"}
     results: list = []
-    if "text" in groups:
-        text_checks(args, results)
-    if "reasoning" in groups:
-        reasoning_checks(args, results)
-    if "image" in groups and not args.no_image:
-        image_check(args, results)
-    if "long" in groups:
-        long_checks(args, results)
-    if "speed" in groups:
-        speed_checks(args, results)
-    if "creative" in groups and args.creative_out:
-        creative_check(args, results)
-    (out / "results.json").write_text(json.dumps({"model": args.model, "base_url": args.base_url, "results": results}, indent=1))
-    (out / "REPORT.md").write_text(report(args, results))
-    print(report(args, results))
+    for group, runner in (("text", text_checks), ("reasoning", reasoning_checks), ("image", image_check),
+                          ("long", long_checks), ("speed", speed_checks), ("creative", creative_check)):
+        if group in args.groups:
+            runner(args, results)
+    (out / "results.json").write_text(json.dumps({"model": args.model, "base_url": args.base_url,
+                                                  "groups": sorted(args.groups), "results": results}, indent=1))
+    text = report(args, results)
+    (out / "REPORT.md").write_text(text)
+    print(text)
     return 0 if results and all(r["passed"] for r in results) else 1
 
 

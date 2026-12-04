@@ -41,9 +41,16 @@ export interface ModelRuntimeCompatibilityReport {
   evidence: RuntimeCompatibilityEvidence[];
 }
 
+export interface SourcePattern {
+  description: string;
+  pattern: RegExp;
+}
+
 interface SourceRequirement {
   path: string;
   tokenGroups: string[][];
+  /** Structural checks a bag of independent tokens cannot express (for example, scope). */
+  patterns?: SourcePattern[];
 }
 
 interface ArchitectureSupport {
@@ -81,7 +88,21 @@ export interface ArchitectureFamily {
    * the arch-generic draft-mtp implementation and is therefore never named there.
    */
   mtpSpeculativeTokens?: readonly string[];
+  /** Extra structural checks on `common/speculative.cpp` for the same arch-generic MTP case. */
+  mtpSpeculativePatterns?: readonly SourcePattern[];
 }
+
+/**
+ * The arch-generic MTP drafter must be constructed inside the `COMMON_SPECULATIVE_TYPE_DRAFT_MTP`
+ * case body itself: `case ...DRAFT_MTP: {` followed, with no brace in between, by the
+ * make_unique of the MTP implementation. A case that breaks or falls through to another arm
+ * that builds the drafter does not match.
+ */
+export const DRAFT_MTP_CASE_CONSTRUCTS_DRAFTER: SourcePattern = {
+  description: "COMMON_SPECULATIVE_TYPE_DRAFT_MTP case body constructs common_speculative_impl_draft_mtp",
+  pattern:
+    /case\s+COMMON_SPECULATIVE_TYPE_DRAFT_MTP\s*:\s*\{[^{}]*?std::make_unique<common_speculative_impl_draft_mtp>/,
+};
 
 function requirements(architecture: string, family: ArchitectureFamily): ArchitectureSupport {
   const { ggufArch, runtimeName, converterClass, converterFile, runtimeClass, modelFile } = family;
@@ -135,6 +156,7 @@ function requirements(architecture: string, family: ArchitectureFamily): Archite
       {
         path: "common/speculative.cpp",
         tokenGroups: [[...mtpSpeculativeTokens]],
+        ...(family.mtpSpeculativePatterns ? { patterns: [...family.mtpSpeculativePatterns] } : {}),
       },
     ],
   };
@@ -176,13 +198,10 @@ export const FAMILIES: readonly ArchitectureFamily[] = [
     converterFile: "conversion/qwen4exp.py",
     runtimeClass: "llama_model_qwen4exp",
     modelFile: "src/models/qwen4exp.cpp",
-    // The `case ...: {` form appears only in the drafter-construction switch, and the make_unique
-    // proves that switch builds the MTP drafter; the layer-count query proves it reads the head.
-    mtpSpeculativeTokens: [
-      "case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {",
-      "std::make_unique<common_speculative_impl_draft_mtp>",
-      "llama_model_n_layer_nextn",
-    ],
+    // The pattern proves the draft-mtp case itself builds the drafter; the layer-count query
+    // proves the drafter reads the model's MTP head.
+    mtpSpeculativeTokens: ["common_speculative_impl_draft_mtp", "llama_model_n_layer_nextn"],
+    mtpSpeculativePatterns: [DRAFT_MTP_CASE_CONSTRUCTS_DRAFTER],
   },
 ];
 
@@ -226,10 +245,16 @@ function inspectRequirement(
       passed: false,
     };
   }
-  const checks = requirement.tokenGroups.map((tokens) => ({
-    description: `contains ${tokens.join(" + ")}`,
-    passed: tokens.every((token) => source.includes(token)),
-  }));
+  const checks = [
+    ...requirement.tokenGroups.map((tokens) => ({
+      description: `contains ${tokens.join(" + ")}`,
+      passed: tokens.every((token) => source.includes(token)),
+    })),
+    ...(requirement.patterns ?? []).map((item) => ({
+      description: item.description,
+      passed: item.pattern.test(source),
+    })),
+  ];
   return {
     path: requirement.path,
     sha256: sha256(source),

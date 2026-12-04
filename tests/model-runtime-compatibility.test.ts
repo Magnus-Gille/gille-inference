@@ -280,7 +280,7 @@ describe("architecture family table", () => {
         })
       );
       expect(result.supported).toBe(false);
-      expect(result.reasons.join(" ")).toMatch(/llama_model_n_layer_nextn/);
+      expect(result.reasons.join(" ")).toMatch(/llama_model_n_layer_nextn|DRAFT_MTP case body/);
     });
 
     it("fails closed when the drafter is declared but never constructed for draft-mtp", () => {
@@ -299,7 +299,33 @@ describe("architecture family table", () => {
         })
       );
       expect(result.supported).toBe(false);
-      expect(result.reasons.join(" ")).toMatch(/make_unique<common_speculative_impl_draft_mtp>/);
+      expect(result.reasons.join(" ")).toMatch(/DRAFT_MTP case body constructs/);
+    });
+
+    it("fails closed when the draft-mtp case breaks and another arm constructs the drafter", () => {
+      const wrongArm = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      wrongArm["common/speculative.cpp"] = wrongArm["common/speculative.cpp"]!.replace(
+        `            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {\n`,
+        `            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: break;\n            case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK: {\n`
+      );
+      const fallThrough = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      fallThrough["common/speculative.cpp"] = fallThrough["common/speculative.cpp"]!.replace(
+        `            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {\n`,
+        `            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: { break; }\n            case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK: {\n`
+      );
+      for (const variant of [wrongArm, fallThrough]) {
+        const result = inspectModelRuntimeCompatibility(
+          input({
+            release: {
+              ...input().release,
+              architecture: { architectures: ["Qwen4MoeForConditionalGeneration"] },
+            },
+            sources: variant,
+          })
+        );
+        expect(result.supported).toBe(false);
+        expect(result.reasons.join(" ")).toMatch(/DRAFT_MTP case body constructs/);
+      }
     });
 
     it("fails closed when the official class maps to another module beside an unrelated qwen4exp entry", () => {
