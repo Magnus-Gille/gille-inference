@@ -6,7 +6,9 @@
 # Runtime: Gufo 0.38.1 (512920a), Nix closure extracted read-only to /nix/store from
 #   ghcr.io/gufo-org/toolboxes/gufo-runtime@sha256:5a8127b92935f89954c87d0f394baf2d29bb2a84957baf2e3759da97503040f0
 #   by scripts/stage-gufo-runtime.sh, and launched natively by deploy/gufo-server.sh (loopback,
-#   no container, no network egress under the llama-swap unit's IPAddressDeny).
+#   no container, no network egress under the llama-swap unit's IPAddressDeny). The launcher
+#   lives in a root-owned release dir under /opt (readable under ProtectSystem=strict) so root
+#   never writes through a user-owned path.
 # Artifacts: unsloth/Inkling-2-Mini-GGUF revision 8078d149286eec7193795413b9e0643da6d11fa1
 #   Inkling-2-Mini-UD-Q4_K_XL.gguf   sha256 e64276656f07... (LFS oid; identical to Mainline_Support)
 #   dspark-Inkling-2-Mini-Q8_0.gguf  sha256 3da00cf7c31b...
@@ -16,7 +18,7 @@
 key: inkling-2-mini
 api: chat
 runtime_kind: gufo
-runtime_bin: /operator-resolve/llama-runtime/releases/gufo-0.38.1-5a8127b92935/bin/gufo-server.sh
+runtime_bin: /opt/gille-inference/gufo/0.38.1-5a8127b92935/bin/gufo-server.sh
 gguf: /operator-resolve/models/inkling-2-mini-unsloth/Inkling-2-Mini-UD-Q4_K_XL.gguf
 mmproj: /operator-resolve/models/inkling-2-mini-unsloth/mmproj-BF16.gguf
 ctx: 65536

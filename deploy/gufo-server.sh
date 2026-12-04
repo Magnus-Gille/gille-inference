@@ -46,7 +46,7 @@ in_store() {
   case "$1" in
     *'/../'*|*'/..'|*'/./'*) return 1 ;;
   esac
-  resolved=$(readlink -f -- "$1") || return 1
+  resolved=$(readlink -e -- "$1") || return 1
   case "$resolved" in
     /nix/store/*) ;;
     *) return 1 ;;
@@ -62,13 +62,17 @@ for required in "$gufo_bin" "$rocm_path" "$sdk_dir" ${locale_archive:+"$locale_a
     exit 66
   fi
 done
-gufo_real=$(readlink -f -- "$gufo_bin")
+gufo_real=$(readlink -e -- "$gufo_bin")
 if [ ! -f "$gufo_real" ] || [ ! -x "$gufo_real" ]; then
   echo "gufo-server: GUFO_BIN is not an executable regular file" >&2
   exit 66
 fi
 if [ ! -d "$rocm_path" ] || [ ! -d "$sdk_dir" ]; then
   echo "gufo-server: ROCM_PATH and GUFO_SDK_DIR must be directories" >&2
+  exit 66
+fi
+if [ -n "$locale_archive" ] && [ ! -f "$locale_archive" ]; then
+  echo "gufo-server: LOCALE_ARCHIVE must be a regular file" >&2
   exit 66
 fi
 

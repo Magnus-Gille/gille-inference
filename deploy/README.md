@@ -218,11 +218,13 @@ weakened for one engine. Gufo instead runs natively from its digest-pinned Nix c
 exports `/nix/store`, writes a pinned `gufo-runtime.env`, and prints the sha256 of a canonical
 inventory (type, mode, size, content hash, link target) of both. The owner approves that hash and the
 launcher's sha256; then
-`sudo scripts/stage-gufo-runtime.sh install <staging-dir> <manifest-sha256> deploy/gufo-server.sh <launcher-sha256> <runtime-root>/releases/gufo-<version>-<digest12>/bin`
+`sudo scripts/stage-gufo-runtime.sh install <staging-dir> <manifest-sha256> deploy/gufo-server.sh <launcher-sha256> /opt/gille-inference/gufo/<version>-<digest12>/bin`
 snapshots the staging tree into a root-only directory, verifies the snapshot (not the
 user-writable staging tree), and publishes each missing store path by atomic rename into a
 root-owned, read-only `/nix/store`. An existing path must be identical, root-owned and unwritable.
-Run the root step from a root-owned copy of the reviewed script. `/nix` is readable under `ProtectSystem=strict`; the unit's
+The release directory must be new and every existing ancestor root-owned and not group/other
+writable; it is published with one rename. Run the root step from a root-owned copy of the reviewed
+script. `/nix` is readable under `ProtectSystem=strict`; the unit's
 existing `/dev/kfd` and render-node allow-list suffices; Gufo state lives under the unit's
 `ReadWritePaths`. Model files must sit under `<model-root>`, which the unit binds read-only. There is
 no Nix database on the host, so never run Nix garbage collection there.

@@ -243,7 +243,7 @@ describe("manual-promotion spec contract (#217)", () => {
       [
         '  "inkling-2-mini":',
         "    cmd: |",
-        "      /operator-resolve/llama-runtime/releases/gufo-0.38.1-5a8127b92935/bin/gufo-server.sh --port ${PORT}",
+        "      /opt/gille-inference/gufo/0.38.1-5a8127b92935/bin/gufo-server.sh --port ${PORT}",
         "      --model /operator-resolve/models/inkling-2-mini-unsloth/Inkling-2-Mini-UD-Q4_K_XL.gguf --served-model-name inkling-2-mini",
         "      --context 65536 --sessions 4",
         "      --mmproj /operator-resolve/models/inkling-2-mini-unsloth/mmproj-BF16.gguf",
@@ -279,8 +279,8 @@ describe("manual-promotion spec contract (#217)", () => {
     expect(() =>
       parseManualSpec(base.filter((l) => !l.startsWith("cache_ram")).concat("speculative: off").join("\n")),
     ).toThrow(/cache_ram_mib/);
-    expect(() => parseManualSpec(`${FULL_SPEC_TEXT}\nsessions: 4`)).toThrow(/only supported by the gufo/);
-    expect(() => parseManualSpec(`${FULL_SPEC_TEXT}\ndraft_model: /m/d.gguf`)).toThrow(/only supported by the gufo/);
+    expect(() => parseManualSpec(`${FULL_SPEC_TEXT}\nsessions: 4`)).toThrow(/not supported by the llama.cpp runtime/);
+    expect(() => parseManualSpec(`${FULL_SPEC_TEXT}\ndraft_model: /m/d.gguf`)).toThrow(/not supported by the llama.cpp runtime/);
     const minimal = parseManualSpec([...base, "speculative: off"].join("\n"));
     expect(renderManualEntry(minimal)).toContain("      --speculative off\n");
     expect(renderManualEntry(minimal)).not.toContain("--mmproj");
@@ -510,7 +510,7 @@ describe("manual-promotion transaction (#217)", () => {
 
     it("refuses to replace a missing entry before any backup", async () => {
       const { deps, calls } = harness(BASE_CONFIG);
-      await expect(applyManualPromotion(spec(), deps, { replace: true })).rejects.toThrow(/missing entry/);
+      await expect(applyManualPromotion(spec(), deps, { replace: true })).rejects.toThrow(/exactly one entry/);
       expect(calls.backups).toHaveLength(0);
     });
 
@@ -553,6 +553,13 @@ describe("manual-promotion transaction (#217)", () => {
       expect(() => replaceEntryBlock(dup, "a", '  "a":\n')).toThrow(/outside|exactly one/);
     });
 
+    it("replaces a bare-key entry through the full transaction", async () => {
+      const text = "models:\n  manual-35b: # old\n    cmd: /old\n  other:\n    cmd: /o\n";
+      const { deps, live } = harness(text, { listed: ["manual-35b"] });
+      await applyManualPromotion(spec(), deps, { replace: true });
+      expect(live.text).toBe(`models:\n${EXPECTED_ENTRY}  other:\n    cmd: /o\n`);
+    });
+
     it("returns unchanged without backup or restart when the replacement is byte-identical", async () => {
       const current = `health: ok\nmodels:\n${EXPECTED_ENTRY}`;
       const { deps, calls } = harness(current);
@@ -569,7 +576,7 @@ describe("manual-promotion transaction (#217)", () => {
       const root = "/operator-resolve/";
       const { deps, calls } = harness('models:\n  "inkling-2-mini":\n    cmd: |\n      /x\n', {
         files: new Set([
-          `${root}llama-runtime/releases/gufo-0.38.1-5a8127b92935/bin/gufo-server.sh`,
+          "/opt/gille-inference/gufo/0.38.1-5a8127b92935/bin/gufo-server.sh",
           `${root}models/inkling-2-mini-unsloth/Inkling-2-Mini-UD-Q4_K_XL.gguf`,
           `${root}models/inkling-2-mini-unsloth/mmproj-BF16.gguf`,
         ]),

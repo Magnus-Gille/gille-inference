@@ -19,6 +19,8 @@
  * path above is unit-testable against temp dirs and stubbed commands.
  */
 
+import { randomBytes } from "node:crypto";
+
 const SPEC_FIELDS = new Set([
   "key",
   "api",
@@ -257,7 +259,7 @@ export function parseManualSpec(text: string): ManualServingSpec {
     };
   }
   for (const field of GUFO_ONLY_FIELDS) {
-    if (raw.has(field)) fail(`field '${field}' is only supported by the gufo runtime`);
+    if (raw.has(field)) fail(`field '${field}' is not supported by the llama.cpp runtime`);
   }
   for (const field of REQUIRED_SPEC_FIELDS) {
     if (!raw.has(field)) fail(`missing required spec field '${field}'`);
@@ -318,7 +320,7 @@ export function parseManualSpec(text: string): ManualServingSpec {
   };
 }
 
-const GUFO_ONLY_FIELDS = ["sessions", "speculative", "draft_model"] as const;
+const GUFO_ONLY_FIELDS = ["sessions", "speculative", "draft_model", "server_script", "checkpoint"] as const;
 
 const GUFO_FIELDS = new Set([
   "key",
@@ -341,6 +343,9 @@ function parseGufoSpec(raw: Map<string, string>): GufoServingSpec {
   }
   for (const field of ["key", "runtime_bin", "gguf", "ctx", "sessions", "speculative", "cache_ram_mib", "ttl"]) {
     if (!raw.has(field)) fail(`missing required spec field '${field}'`);
+  }
+  for (const [field, value] of raw) {
+    if (value === "") fail(`spec field '${field}' must not be empty`);
   }
   if ((raw.get("api") ?? "chat") !== "chat") fail("gufo runtime serves the chat API only");
   const speculative = raw.get("speculative");
@@ -575,7 +580,9 @@ export async function applyManualPromotion(
   const configText = deps.readConfig();
   const keys = existingKeys(configText);
   if (replace) {
-    if (!keys.has(spec.key)) fail(`refusing to replace missing entry '${spec.key}' — use an additive promotion`);
+    // The scoped scanner (inside `models:`, any key style) is the single authority for replace:
+    // it rejects a missing, duplicated or ambiguous key before any backup.
+    replaceEntryBlock(configText, spec.key, `  "${spec.key}":\n`);
   } else {
     if (keys.has(spec.key)) {
       fail(`refusing to modify existing entry '${spec.key}' — promotion is additive only`);
@@ -603,7 +610,7 @@ export async function applyManualPromotion(
     .toISOString()
     .replace(/[-:]/g, "")
     .replace(/\..+$/, "");
-  const backupPath = `manual-promotion-backup-${stamp}`;
+  const backupPath = `manual-promotion-backup-${stamp}-${randomBytes(4).toString("hex")}`;
 
   const rollback = async (cause: unknown): Promise<never> => {
     const msg = cause instanceof Error ? cause.message : String(cause);

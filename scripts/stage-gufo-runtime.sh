@@ -27,19 +27,22 @@
 # There is no Nix database on the host: never run nix-collect-garbage against this store.
 set -euo pipefail
 umask 022
+export LC_ALL=C
 
 die() { echo "stage-gufo-runtime: $*" >&2; exit 1; }
 
 store_value_re='^/nix/store/[a-z0-9]{32}-[A-Za-z0-9._+-]+(/[A-Za-z0-9._+-]+)*$'
 
-# Canonical inventory of <root>/nix/store plus <root>/gufo-runtime.env. One line per entry:
+# Canonical inventory of <root>/nix/store plus <root>/gufo-runtime.env, sorted in the C locale.
+# One line per entry (directory sizes are filesystem-dependent and therefore omitted):
 #   d <mode> <path> | f <mode> <size> <sha256> <path> | l <target> <path>
 # Anything else (device, fifo, socket) is printed as `x` so verification fails.
 inventory() {
-  local root=$1
+  local root=$1 scope=${2:-nix/store gufo-runtime.env}
   (
     cd "$root"
-    find nix/store gufo-runtime.env -printf '%y %m %s %p\0' | sort -z | while IFS= read -r -d '' entry; do
+    # shellcheck disable=SC2086
+    find $scope -printf '%y %m %s %p\0' | sort -z | while IFS= read -r -d '' entry; do
       type=${entry%% *}; rest=${entry#* }
       mode=${rest%% *}; rest=${rest#* }
       size=${rest%% *}; path=${rest#* }
@@ -107,6 +110,9 @@ case "$cmd" in
       printf 'LOCALE_ARCHIVE=%s\n' "$(pick LOCALE_ARCHIVE)"
     } > "$staging/gufo-runtime.env"
     check_env_file "$staging"
+    # Normalize to the published form (no write bits) so the manifest also describes the
+    # installed tree and can be re-checked after publishing.
+    chmod -R a-w -- "$staging/nix" "$staging/gufo-runtime.env"
     ! inventory "$staging" | grep -q '^x ' || die "special files in image store"
     printf '%s\n' "$(inventory "$staging")" > "$staging/MANIFEST"
     sha256sum < "$staging/MANIFEST" | cut -d' ' -f1
@@ -120,41 +126,70 @@ case "$cmd" in
     launcher_sha=${5:?launcher sha256}; release_bin=${6:?release bin dir}
     [[ $(id -u) -eq 0 ]] || die "install must run as root"
     [[ $launcher_sha =~ ^[0-9a-f]{64}$ ]] || die "launcher sha256 must be 64 hex characters"
-    [[ $release_bin = /* && $release_bin != *'/../'* ]] || die "release dir must be an absolute path"
+    [[ $release_bin = /* && $release_bin != *'/../'* && $release_bin != *'/./'* ]] \
+      || die "release dir must be a normalized absolute path"
     exec 9> /run/stage-gufo-runtime.lock
     flock -n 9 || die "another install is running"
+
+    # Root must never write through a path another user controls: every existing ancestor of
+    # the release directory must be a root-owned real directory without group/other write.
+    release_parent=${release_bin%/*}
+    walk=""
+    IFS=/ read -r -a parts <<< "${release_parent#/}"
+    for part in "${parts[@]}"; do
+      walk=$walk/$part
+      [[ -e $walk ]] || break
+      [[ ! -L $walk && -d $walk ]] || die "untrusted release ancestor (symlink or not a dir): $walk"
+      [[ $(stat -c %u "$walk") == 0 ]] || die "untrusted release ancestor (not root-owned): $walk"
+      [[ -z $(find "$walk" -maxdepth 0 -perm /022 -print) ]] || die "untrusted release ancestor (group/other writable): $walk"
+    done
+    [[ ! -e $release_bin && ! -L $release_bin ]] || die "release dir already exists: $release_bin"
 
     mkdir -p /nix/store
     chown root:root /nix /nix/store
     chmod 0755 /nix /nix/store
     snapshot=$(mktemp -d /nix/.gufo-import.XXXXXXXX)
-    trap 'rm -rf --one-file-system -- "$snapshot"' EXIT
+    trap 'chmod -R u+w -- "$snapshot" 2>/dev/null; rm -rf --one-file-system -- "$snapshot"' EXIT
+    [[ $(stat -c %d "$snapshot") == $(stat -c %d /nix/store) ]] || die "/nix/store is on another filesystem"
+    [[ -f $staging/gufo-runtime.env && ! -L $staging/gufo-runtime.env ]] || die "env file must be a regular file"
+    [[ -f $launcher && ! -L $launcher && $(stat -c %s "$launcher") -lt 65536 ]] || die "launcher must be a small regular file"
+    [[ -d $staging/nix/store && ! -L $staging/nix && ! -L $staging/nix/store ]] || die "staging store must be a real directory"
     # Snapshot first, verify the snapshot: later changes to the staging tree cannot reach root.
-    cp -a --no-dereference --no-preserve=ownership -- "$staging/nix" "$staging/gufo-runtime.env" "$snapshot/"
+    mkdir -m 0700 "$snapshot/nix"
+    cp -a --no-dereference --no-preserve=ownership -- "$staging/nix/store" "$snapshot/nix/store"
+    cp -a --no-dereference --no-preserve=ownership -- "$staging/gufo-runtime.env" "$snapshot/gufo-runtime.env"
+    chmod 0755 "$snapshot/nix"
     chown -R -h root:root -- "$snapshot"
     install -m 0644 -o root -g root -- "$launcher" "$snapshot/gufo-server.sh"
     [[ $(sha256sum < "$snapshot/gufo-server.sh" | cut -d' ' -f1) == "$launcher_sha" ]] \
       || die "launcher does not match the approved sha256"
     verify_tree "$snapshot" "$expected"
 
-    for path in "$snapshot"/nix/store/*; do
-      name=${path##*/}
-      target=/nix/store/$name
+    names=()
+    for path in "$snapshot"/nix/store/*; do names+=("nix/store/${path##*/}"); done
+    approved_store=$(inventory "$snapshot" "${names[*]}")
+    for rel in "${names[@]}"; do
+      path=$snapshot/$rel
+      target=/$rel
       if [[ -e $target || -L $target ]]; then
         [[ -z $(find "$target" ! -user root -print -quit) ]] || die "$target is not root-owned"
-        [[ -z $(find "$target" ! -type l -perm /222 -print -quit) ]] || die "$target has write bits"
-        diff -r --no-dereference -q -- "$path" "$target" >/dev/null || die "$target differs from the closure"
-        continue
+        continue  # contents, modes and exec bits are checked against the manifest below
       fi
-      chmod -R a-w,a+rX -- "$path"
-      # Same filesystem: one atomic rename publishes the whole store path.
+      # Same filesystem (checked above): one atomic rename publishes the whole store path.
       mv -T --no-clobber -- "$path" "$target"
       [[ -e $target && ! -e $path ]] || die "failed to publish $target"
     done
+    # Re-check what is now live, reused paths included, against the approved inventory.
+    live_store=$(inventory / "${names[*]}")
+    [[ $live_store == "$approved_store" ]] || die "published /nix/store paths differ from the approved manifest"
 
-    install -d -m 0755 -o root -g root -- "$release_bin"
-    install -m 0755 -o root -g root -- "$snapshot/gufo-server.sh" "$release_bin/gufo-server.sh"
-    install -m 0644 -o root -g root -- "$snapshot/gufo-runtime.env" "$release_bin/gufo-runtime.env"
+    # Publish the release directory with one rename.
+    install -d -m 0755 -o root -g root -- "$release_parent"
+    staged_release=$(mktemp -d "$release_parent/.gufo-release.XXXXXXXX")
+    install -m 0755 -o root -g root -- "$snapshot/gufo-server.sh" "$staged_release/gufo-server.sh"
+    install -m 0644 -o root -g root -- "$snapshot/gufo-runtime.env" "$staged_release/gufo-runtime.env"
+    chmod 0755 "$staged_release"
+    mv -T --no-clobber -- "$staged_release" "$release_bin"
     echo "installed closure $expected; launcher $launcher_sha in $release_bin"
     ;;
   *)
