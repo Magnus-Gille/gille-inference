@@ -171,6 +171,18 @@ function fail(message: string): never {
   throw new Error(`[manual-promotion] ${message}`);
 }
 
+/**
+ * Thrown only after a failed promotion restored the backup AND restarted the service: the live
+ * config and the running service are back on the pre-promotion state. Any other error after the
+ * backup was written leaves that state unknown (see recoverInterruptedPromotion).
+ */
+export class PromotionRolledBackError extends Error {
+  constructor(message: string) {
+    super(`[manual-promotion] ${message}`);
+    this.name = "PromotionRolledBackError";
+  }
+}
+
 function positiveInt(value: unknown, field: string): number {
   if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
     fail(`spec field '${field}' must be a positive integer`);
@@ -627,7 +639,7 @@ export async function applyManualPromotion(
       const detail = restartError instanceof Error ? restartError.message : String(restartError);
       fail(`FAILED (${msg}) and restart after rollback failed (${detail}) — inspect the service manually`);
     }
-    fail(`FAILED (${msg}) — restored backup and restarted the service`);
+    throw new PromotionRolledBackError(`FAILED (${msg}) — restored backup and restarted the service`);
   };
 
   await deps.writeBackup(backupPath, configText);
@@ -657,4 +669,42 @@ export async function applyManualPromotion(
     await rollback(error);
   }
   return { key: spec.key, backupPath, restored: false };
+}
+
+export interface PromotionRecoveryDeps {
+  readBackup: (backupPath: string) => string;
+  restoreBackup: (backupPath: string) => Promise<void>;
+  readBackConfig: () => string;
+  runCommand: (argv: string[]) => Promise<PromotionCommandResult>;
+  modelsListed: () => Promise<string[]>;
+  sleep: (ms: number) => Promise<void>;
+  restartCommand?: string[];
+  listTimeoutMs?: number;
+}
+
+/**
+ * Finish an interrupted promotion (INFER-545). A promotion that died after writing its backup may
+ * have left the new config on disk while the service still runs the old one, so a retry must not
+ * trust "unchanged". Recovery restores the recorded pre-promotion bytes, verifies them, restarts
+ * the service and waits until it lists models again; the operator then reruns the promotion.
+ */
+export async function recoverInterruptedPromotion(backupPath: string, deps: PromotionRecoveryDeps): Promise<void> {
+  const restartCommand = deps.restartCommand ?? PROMOTION_DEFAULTS.restartCommand.split(" ");
+  const listTimeoutMs = deps.listTimeoutMs ?? 60_000;
+  const expected = deps.readBackup(backupPath);
+  await deps.restoreBackup(backupPath);
+  if (deps.readBackConfig() !== expected) fail("recovery: restored bytes differ from the backup");
+  const restart = await deps.runCommand(restartCommand);
+  if (restart.code !== 0) fail(`recovery: restart command exited ${restart.code}`);
+  const deadline = Date.now() + listTimeoutMs;
+  do {
+    try {
+      await deps.modelsListed();
+      return;
+    } catch {
+      // Service still coming up after restart — retry until deadline.
+    }
+    await deps.sleep(2000);
+  } while (Date.now() < deadline);
+  fail("recovery: service did not answer /v1/models within timeout after restart");
 }

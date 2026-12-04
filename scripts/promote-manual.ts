@@ -13,6 +13,12 @@
  * --replace (INFER-545) swaps the serving contract of one entry that is already in the roster,
  * under the same transaction; rolling back is the same command with the previous spec.
  *
+ * Interrupted runs: once a backup is written, `<config>.promote.pending` records it until the
+ * promotion either succeeds or has rolled back and restarted. If the process dies in between, the
+ * disk may hold the new config while the service still runs the old one, so every later run
+ * refuses until `--recover` restores that backup, restarts the service and clears the record:
+ *   tsx scripts/promote-manual.ts --recover
+ *
  * Runs on the inference node. Production install/restart additionally requires the exact
  * release/target/action/verification/rollback approval per deploy/README.md; this tool never
  * replaces that authorization, it only makes the approved apply safe.
@@ -40,9 +46,11 @@ import { pathToFileURL } from "node:url";
 
 import {
   PROMOTION_DEFAULTS,
+  PromotionRolledBackError,
   applyManualPromotion,
   manualWarmupRequest,
   parseManualSpec,
+  recoverInterruptedPromotion,
   renderManualEntry,
   type PromotionCommandResult,
 } from "../src/homeserver/manual-promotion.js";
@@ -54,7 +62,9 @@ const MAX_SERVED = Number(process.env["PROMOTE_MAX_SERVED"] ?? PROMOTION_DEFAULT
 const RESTART_CMD = (process.env["PROMOTE_RESTART_CMD"] ?? PROMOTION_DEFAULTS.restartCommand).split(/\s+/);
 
 function usage(): never {
-  console.error("usage: tsx scripts/promote-manual.ts --key <model-key> --spec <spec-yaml> [--replace] [--dry-run]");
+  console.error(
+    "usage: tsx scripts/promote-manual.ts --key <model-key> --spec <spec-yaml> [--replace] [--dry-run] | --recover",
+  );
   process.exit(2);
 }
 
@@ -89,6 +99,7 @@ export function validateSystemOneWarmupResponse(
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
+  if (args.length === 1 && args[0] === "--recover") return recover();
   const keyIdx = args.indexOf("--key");
   const specIdx = args.indexOf("--spec");
   if (keyIdx < 0 || specIdx < 0 || !args[keyIdx + 1] || !args[specIdx + 1]) usage();
@@ -111,110 +122,61 @@ async function main(): Promise<void> {
     return;
   }
 
-  const backupFor = (backupId: string): string => join(dirname(CONFIG), `${backupId}.yaml`);
-  // Ownership/permissions preserved exactly like the reviewed manual ceremony: install(1) writes
-  // root:gille-llama-swap 0640 to a unique sibling, which is fsynced and then renamed over the
-  // live config, so an interruption leaves either the old or the new bytes, never a partial file.
-  const installBytes = async (content: string): Promise<void> => {
-    const nonce = `${process.pid}-${randomBytes(6).toString("hex")}`;
-    const temporary = `${CONFIG}.promote-${nonce}.tmp`;
-    const sibling = `${CONFIG}.promote-${nonce}.new`;
-    writeFileSync(temporary, content, { mode: 0o600, flag: "wx" });
-    try {
-      const installed = await runCommand([
-        "install",
-        "-o",
-        "root",
-        "-g",
-        "gille-llama-swap",
-        "-m",
-        "0640",
-        temporary,
-        sibling,
-      ]);
-      if (installed.code !== 0) throw new Error(`install exited ${installed.code}: ${installed.stderr.slice(0, 200)}`);
-      const fd = openSync(sibling, "r");
-      try {
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
-      renameSync(sibling, CONFIG);
-      const dirFd = openSync(dirname(CONFIG), "r");
-      try {
-        fsyncSync(dirFd);
-      } finally {
-        closeSync(dirFd);
-      }
-    } finally {
-      for (const leftover of [temporary, sibling]) {
-        try {
-          unlinkSync(leftover);
-        } catch {
-          // Already renamed or never created.
-        }
-      }
-    }
-  };
   // One promotion at a time: an exclusive lock spans read → apply → verify → rollback, so a
   // concurrent run cannot interleave or roll back someone else's promotion.
-  const lockPath = `${CONFIG}.promote.lock`;
-  let lockFd: number;
+  const lockFd = acquireLock();
   try {
-    lockFd = openSync(lockPath, "wx", 0o600);
-  } catch {
-    console.error(
-      `[promote-manual] another promotion holds ${lockPath} — refusing (remove it only if no promotion runs)`,
-    );
-    process.exit(1);
-  }
-  writeFileSync(lockFd, `${process.pid}\n`);
-  try {
-    const result = await applyManualPromotion(
-      spec,
-      {
-        readConfig: () => readFileSync(CONFIG, "utf8"),
-        fileExists: (path) => existsSync(path),
-        writeBackup: async (backupId, content) => {
-          // Exclusive create: a backup is never overwritten.
-          writeFileSync(backupFor(backupId), content, {
-            mode: 0o600,
-            flag: "wx",
-          });
+    refuseIfInterrupted();
+    let journalled = false;
+    let result;
+    try {
+      result = await applyManualPromotion(
+        spec,
+        {
+          readConfig: () => readFileSync(CONFIG, "utf8"),
+          fileExists: (path) => existsSync(path),
+          writeBackup: async (backupId, content) => {
+            // Exclusive create: a backup is never overwritten.
+            writeFileSync(backupFor(backupId), content, {
+              mode: 0o600,
+              flag: "wx",
+            });
+            writeDurably(JOURNAL, `${backupId}\n`);
+            journalled = true;
+          },
+          applyConfig: installConfigBytes,
+          readBackConfig: () => readFileSync(CONFIG, "utf8"),
+          restoreBackup: (backupId) => installConfigBytes(readFileSync(backupFor(backupId), "utf8")),
+          runCommand,
+          modelsListed,
+          warmupModel: async (modelId) => {
+            const systemOne = spec.api === "systemone";
+            const warmup = manualWarmupRequest(spec, modelId);
+            const resp = await fetch(`${LLAMASWAP_URL}${warmup.path}`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(warmup.body),
+              signal: AbortSignal.timeout(180_000),
+            });
+            if (!resp.ok) throw new Error(`warm-up HTTP ${resp.status}`);
+            if (systemOne) {
+              validateSystemOneWarmupResponse(await resp.json(), modelId, warmup.body);
+            }
+          },
+          sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+          now: () => new Date(),
+          maxServed: MAX_SERVED,
+          restartCommand: RESTART_CMD,
         },
-        applyConfig: installBytes,
-        readBackConfig: () => readFileSync(CONFIG, "utf8"),
-        restoreBackup: (backupId) => installBytes(readFileSync(backupFor(backupId), "utf8")),
-        runCommand,
-        modelsListed: async () => {
-          const resp = await fetch(`${LLAMASWAP_URL}/v1/models`, {
-            signal: AbortSignal.timeout(10_000),
-          });
-          if (!resp.ok) throw new Error(`/v1/models HTTP ${resp.status}`);
-          const data = (await resp.json()) as { data?: Array<{ id: string }> };
-          return (data.data ?? []).map((m) => m.id);
-        },
-        warmupModel: async (modelId) => {
-          const systemOne = spec.api === "systemone";
-          const warmup = manualWarmupRequest(spec, modelId);
-          const resp = await fetch(`${LLAMASWAP_URL}${warmup.path}`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(warmup.body),
-            signal: AbortSignal.timeout(180_000),
-          });
-          if (!resp.ok) throw new Error(`warm-up HTTP ${resp.status}`);
-          if (systemOne) {
-            validateSystemOneWarmupResponse(await resp.json(), modelId, warmup.body);
-          }
-        },
-        sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
-        now: () => new Date(),
-        maxServed: MAX_SERVED,
-        restartCommand: RESTART_CMD,
-      },
-      { replace },
-    );
+        { replace },
+      );
+    } catch (error) {
+      // Only a completed rollback (backup restored AND service restarted) returns to a known state.
+      if (journalled && error instanceof PromotionRolledBackError) unlinkSync(JOURNAL);
+      else if (journalled) console.error(`[promote-manual] state unknown — run with --recover before retrying`);
+      throw error;
+    }
+    if (journalled) unlinkSync(JOURNAL);
     if (result.unchanged) {
       console.log(`[promote-manual] '${result.key}' already matches the spec — nothing written, no restart.`);
     } else {
@@ -223,8 +185,154 @@ async function main(): Promise<void> {
       );
     }
   } finally {
-    closeSync(lockFd);
-    unlinkSync(lockPath);
+    releaseLock(lockFd);
+  }
+}
+
+const LOCK = `${CONFIG}.promote.lock`;
+const JOURNAL = `${CONFIG}.promote.pending`;
+
+function backupFor(backupId: string): string {
+  if (!/^manual-promotion-backup-[0-9TZ]+-[0-9a-f]{8}$/.test(backupId)) {
+    throw new Error(`[promote-manual] invalid backup id in ${JOURNAL}: ${JSON.stringify(backupId)}`);
+  }
+  return join(dirname(CONFIG), `${backupId}.yaml`);
+}
+
+function writeDurably(path: string, content: string): void {
+  const fd = openSync(path, "w", 0o600);
+  try {
+    writeFileSync(fd, content);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * Exclusive lock with stale-owner takeover: a lock whose recorded pid no longer runs belongs to
+ * a promotion that died, and the pending journal (not the lock) carries its recovery state.
+ */
+function acquireLock(): number {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = openSync(LOCK, "wx", 0o600);
+      writeFileSync(fd, `${process.pid}\n`);
+      return fd;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      const owner = Number.parseInt(readFileSync(LOCK, "utf8").trim(), 10);
+      if (attempt === 0 && Number.isInteger(owner) && owner > 0 && !pidAlive(owner)) {
+        console.error(`[promote-manual] removing stale lock of dead pid ${owner}`);
+        unlinkSync(LOCK);
+        continue;
+      }
+      console.error(`[promote-manual] another promotion holds ${LOCK} (pid ${owner}) — refusing`);
+      process.exit(1);
+    }
+  }
+  console.error(`[promote-manual] could not take ${LOCK} — refusing`);
+  process.exit(1);
+}
+
+function releaseLock(fd: number): void {
+  closeSync(fd);
+  unlinkSync(LOCK);
+}
+
+function refuseIfInterrupted(): void {
+  if (!existsSync(JOURNAL)) return;
+  const backupId = readFileSync(JOURNAL, "utf8").trim();
+  throw new Error(
+    `[promote-manual] an earlier promotion was interrupted (backup ${backupId}); the service may not run ` +
+      `the config on disk. Run 'tsx scripts/promote-manual.ts --recover' first — refusing`,
+  );
+}
+
+async function modelsListed(): Promise<string[]> {
+  const resp = await fetch(`${LLAMASWAP_URL}/v1/models`, {
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!resp.ok) throw new Error(`/v1/models HTTP ${resp.status}`);
+  const data = (await resp.json()) as { data?: Array<{ id: string }> };
+  return (data.data ?? []).map((m) => m.id);
+}
+
+async function recover(): Promise<void> {
+  const lockFd = acquireLock();
+  try {
+    if (!existsSync(JOURNAL)) {
+      console.log("[promote-manual] no interrupted promotion recorded — nothing to recover.");
+      return;
+    }
+    const backupId = readFileSync(JOURNAL, "utf8").trim();
+    await recoverInterruptedPromotion(backupId, {
+      readBackup: (id) => readFileSync(backupFor(id), "utf8"),
+      restoreBackup: (id) => installConfigBytes(readFileSync(backupFor(id), "utf8")),
+      readBackConfig: () => readFileSync(CONFIG, "utf8"),
+      runCommand,
+      modelsListed,
+      sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+      restartCommand: RESTART_CMD,
+    });
+    unlinkSync(JOURNAL);
+    console.log(`[promote-manual] restored ${backupId}, restarted and serving — rerun the promotion.`);
+  } finally {
+    releaseLock(lockFd);
+  }
+}
+
+// Ownership/permissions preserved exactly like the reviewed manual ceremony: install(1) writes
+// root:gille-llama-swap 0640 to a unique sibling, which is fsynced and then renamed over the
+// live config, so an interruption leaves either the old or the new bytes, never a partial file.
+async function installConfigBytes(content: string): Promise<void> {
+  const nonce = `${process.pid}-${randomBytes(6).toString("hex")}`;
+  const temporary = `${CONFIG}.promote-${nonce}.tmp`;
+  const sibling = `${CONFIG}.promote-${nonce}.new`;
+  writeFileSync(temporary, content, { mode: 0o600, flag: "wx" });
+  try {
+    const installed = await runCommand([
+      "install",
+      "-o",
+      "root",
+      "-g",
+      "gille-llama-swap",
+      "-m",
+      "0640",
+      temporary,
+      sibling,
+    ]);
+    if (installed.code !== 0) throw new Error(`install exited ${installed.code}: ${installed.stderr.slice(0, 200)}`);
+    const fd = openSync(sibling, "r");
+    try {
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(sibling, CONFIG);
+    const dirFd = openSync(dirname(CONFIG), "r");
+    try {
+      fsyncSync(dirFd);
+    } finally {
+      closeSync(dirFd);
+    }
+  } finally {
+    for (const leftover of [temporary, sibling]) {
+      try {
+        unlinkSync(leftover);
+      } catch {
+        // Already renamed or never created.
+      }
+    }
   }
 }
 

@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { spawnSync, execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, chmodSync, symlinkSync, unlinkSync } from "node:fs";
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync, chmodSync, symlinkSync, unlinkSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -64,13 +64,16 @@ describe("stage-gufo-runtime.sh verify", () => {
     expect(res.stdout.trim()).toBe("verified");
   });
 
-  it("ignores directory st_size when computing the manifest", () => {
+  it("ignores directory st_size when computing the manifest", (ctx) => {
     const a = makeTree();
     const b = makeTree();
     const lib = join(b, "nix", "store", `${HASH}-gufo`, "lib");
     const pads = Array.from({ length: 300 }, (_, i) => join(lib, `pad${i}-${"0".repeat(100)}`));
     for (const p of pads) writeFileSync(p, "");
     for (const p of pads) unlinkSync(p);
+    // Precondition: this filesystem keeps the grown directory size; otherwise the case is moot.
+    const sizeA = statSync(join(a, "nix", "store", `${HASH}-gufo`, "lib")).size;
+    if (statSync(lib).size === sizeA) ctx.skip();
     const res = verify(b, digestOf(a));
     expect(res.status, res.stderr).toBe(0);
   });

@@ -1,13 +1,18 @@
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { validateSystemOneWarmupResponse } from "../scripts/promote-manual.js";
 import {
   PROMOTION_DEFAULTS,
+  PromotionRolledBackError,
   applyManualPromotion,
   existingKeys,
   modelsIsLastTopLevel,
   parseManualSpec,
+  recoverInterruptedPromotion,
   renderManualEntry,
   replaceEntryBlock,
   manualWarmupRequest,
@@ -695,4 +700,93 @@ describe("manual-promotion transaction (#217)", () => {
     expect(calls.restores).toHaveLength(1);
     expect(calls.commands).toHaveLength(2);
   });
+});
+
+describe("interrupted promotion recovery (INFER-545)", () => {
+  it("marks only a completed rollback as PromotionRolledBackError", async () => {
+    const files = new Set(["/m/manual-35b.Q4_K_M.gguf", "/m/mmproj-BF16.gguf"]);
+    const live = { text: BASE_CONFIG };
+    const backups = new Map<string, string>();
+    const base: ManualPromotionDeps = {
+      readConfig: () => live.text,
+      fileExists: (path) => files.has(path),
+      writeBackup: async (id, content) => void backups.set(id, content),
+      applyConfig: async (content) => void (live.text = content),
+      readBackConfig: () => live.text,
+      restoreBackup: async (id) => void (live.text = backups.get(id) as string),
+      runCommand: async () => ({ code: 0, stdout: "", stderr: "" }),
+      modelsListed: async () => [],
+      warmupModel: async () => {},
+      sleep: async () => {},
+      now: () => new Date("2026-09-11T00:00:00.000Z"),
+      listTimeoutMs: 0,
+    };
+    const spec = parseManualSpec(FULL_SPEC_TEXT);
+    await expect(applyManualPromotion(spec, base)).rejects.toBeInstanceOf(PromotionRolledBackError);
+    const codes = [0, 1];
+    const failedRestart = { ...base, runCommand: async () => ({ code: codes.shift() ?? 1, stdout: "", stderr: "" }) };
+    const error = await applyManualPromotion(spec, failedRestart).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(PromotionRolledBackError);
+  });
+
+  it("restores the recorded backup, verifies it, restarts and waits for the service", async () => {
+    const live = { text: "new-config" };
+    const commands: string[][] = [];
+    let polls = 0;
+    await recoverInterruptedPromotion("b1", {
+      readBackup: () => "old-config",
+      restoreBackup: async () => void (live.text = "old-config"),
+      readBackConfig: () => live.text,
+      runCommand: async (argv) => (commands.push(argv), { code: 0, stdout: "", stderr: "" }),
+      modelsListed: async () => {
+        polls += 1;
+        if (polls < 2) throw new Error("starting");
+        return [];
+      },
+      sleep: async () => {},
+    });
+    expect(live.text).toBe("old-config");
+    expect(commands).toEqual([["sudo", "systemctl", "restart", "llama-swap"]]);
+    expect(polls).toBe(2);
+  });
+
+  it("fails recovery when the restart fails", async () => {
+    await expect(
+      recoverInterruptedPromotion("b1", {
+        readBackup: () => "old",
+        restoreBackup: async () => {},
+        readBackConfig: () => "old",
+        runCommand: async () => ({ code: 3, stdout: "", stderr: "" }),
+        modelsListed: async () => [],
+        sleep: async () => {},
+      }),
+    ).rejects.toThrow(/restart command exited 3/);
+  });
+
+  it("CLI refuses every promotion while an interrupted one is recorded, even behind a stale lock", () => {
+    const dir = mkdtempSync(join(tmpdir(), "promote-manual-"));
+    try {
+      const config = join(dir, "config.yaml");
+      const spec = join(dir, "spec.yaml");
+      writeFileSync(config, BASE_CONFIG);
+      writeFileSync(spec, FULL_SPEC_TEXT);
+      writeFileSync(`${config}.promote.pending`, "manual-promotion-backup-20261204T070000-0a1b2c3d\n");
+      const dead = spawnSync("true");
+      writeFileSync(`${config}.promote.lock`, `${dead.pid}\n`);
+      const res = spawnSync(
+        "npx",
+        ["tsx", join(__dirname, "..", "scripts", "promote-manual.ts"), "--key", "manual-35b", "--spec", spec],
+        { encoding: "utf8", env: { ...process.env, LLAMASWAP_CONFIG: config, PROMOTE_RESTART_CMD: "false" } },
+      );
+      expect(res.status).not.toBe(0);
+      expect(res.stderr).toMatch(/removing stale lock/);
+      expect(res.stderr).toMatch(/interrupted .*--recover/s);
+      expect(readFileSync(config, "utf8")).toBe(BASE_CONFIG);
+      expect(existsSync(`${config}.promote.pending`)).toBe(true);
+      expect(existsSync(`${config}.promote.lock`)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
