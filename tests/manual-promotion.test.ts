@@ -214,6 +214,30 @@ describe("manual-promotion spec contract (#217)", () => {
     expect(manualWarmupRequest(spec, spec.key).path).toBe("/v1/chat/completions");
   });
 
+  it("serves Qwen4-35B-A3B as measured: Q4_K_M + BF16 projector, 128K, one slot, Q8 KV, no draft", () => {
+    const fixture = readFileSync(new URL("../deploy/specs/qwen4-35b-a3b.yaml", import.meta.url), "utf8");
+    const spec = parseManualSpec(fixture);
+    expect(spec).toMatchObject({
+      key: "qwen4-35b-a3b",
+      api: "chat",
+      gguf: "/operator-resolve/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M.gguf",
+      mmproj: "/operator-resolve/models/qwen4-35b-a3b/mmproj-Qwen4-35B-A3B-BF16.gguf",
+      runtimeBin: "/operator-resolve/llama-runtime/releases/74e7f44650e264c311e777cd894e24f9847dc050/bin/llama-server",
+      ctx: 131072,
+      np: 1,
+      ctk: "q8_0",
+      ctv: "q8_0",
+      specType: null,
+      specDraftNMax: null,
+      lora: null,
+    });
+    const entry = renderManualEntry(spec);
+    expect(entry).toContain("      --alias qwen4-35b-a3b\n");
+    expect(entry).toContain(" -c 131072 -np 1 ");
+    expect(entry).not.toMatch(/--spec-|-md |--draft/);
+    expect(manualWarmupRequest(spec, spec.key).path).toBe("/v1/chat/completions");
+  });
+
   it("keeps the Inkling 2 Mini llama.cpp contract as the INFER-545 rollback spec", () => {
     const fixture = readFileSync(new URL("../deploy/specs/inkling-2-mini-llama.yaml", import.meta.url), "utf8");
     const spec = parseManualSpec(fixture);

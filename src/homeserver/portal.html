@@ -310,6 +310,12 @@
         <td>~21&#8211;25 MTP<br><span style="font-size:11px;color:var(--muted)">~13 direct</span></td>
       </tr>
       <tr>
+        <td><span class="badge mono">qwen4-35b-a3b</span></td>
+        <td>Qwen 4 35B-A3B — newest Qwen generation (Dec 2026), Q4_K_M MoE with 3B active, multimodal, thinking-capable</td>
+        <td>General chat, coding, reasoning and image understanding (tool calls not yet qualified); request a direct answer with <span class="badge mono">chat_template_kwargs.enable_thinking=false</span> (the canary showed no visible reasoning; reasoning-token usage was unverified)</td>
+        <td>~48&#8211;52<br><span style="font-size:11px;color:var(--muted)">served canary</span></td>
+      </tr>
+      <tr>
         <td><span class="badge mono">flint</span></td>
         <td>Recursive Flint 40B-A2.5B — official INT4/Q4_1</td>
         <td>Text, coding, tool use and reasoning</td>
@@ -418,8 +424,8 @@
     <p style="margin-top:4px;font-size:12.5px">
       Context window: 131,072 tokens for <span class="badge mono">mellum</span>,
       <span class="badge mono">gemma4</span>, <span class="badge mono">qwen36-a3b</span>,
-      <span class="badge mono">qwen3-30b-instruct</span>, and
-      <span class="badge mono">qwen3-coder-next-80b</span>; <span class="badge mono">vibethinker-3b</span>,
+      <span class="badge mono">qwen3-30b-instruct</span>,
+      <span class="badge mono">qwen3-coder-next-80b</span>, and <span class="badge mono">qwen4-35b-a3b</span>; <span class="badge mono">vibethinker-3b</span>,
       <span class="badge mono">gpt-oss-120b</span>, <span class="badge mono">qwen38-27b</span>,
       <span class="badge mono">ornith-1.5-35b</span>, and <span class="badge mono">inkling-2-mini</span> provide 65,536 per request;
       <span class="badge mono">qwen35-122b-a10b</span> provides 32,768. The
