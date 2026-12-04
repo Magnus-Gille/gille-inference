@@ -24,8 +24,13 @@ Checks (PASS/FAIL, raw answers kept in results.json):
                  end-to-end rates are reported separately; MTP draft acceptance only from complete
                  counter pairs
 
-Every request has a total-byte cap, an SSE line cap and a monotonic wall-clock deadline, so an
-endpoint that ignores max_tokens cannot exhaust memory or outlast the GPU window.
+  model-identity every response must name --model (or an --accept-model alias); a response
+                 without a model id makes it unverified, another id is a mismatch
+
+Every request has a total-byte cap, an SSE line cap and a wall-clock deadline (SIGALRM, so the
+script needs POSIX and the main thread), and the whole run has --suite-deadline: checks that would
+start after it are recorded as not run. Use a loopback or IP endpoint inside a GPU window: name
+resolution in the C library is not interruptible.
   creative       only with --creative-out: a single-file HTML animation, saved as generated output
                  and statically screened for external resources (render it in an isolated browser
                  with network blocked before calling it self-contained)
@@ -50,6 +55,8 @@ import os
 import random
 import re
 import signal
+import socket
+from html.parser import HTMLParser
 import statistics
 import struct
 import sys
@@ -164,21 +171,43 @@ def wall_clock(args, deadline: float):
     """Hard wall-clock limit for one whole HTTP exchange (connect, headers, body). SIGALRM
     interrupts any blocking socket call, so slow headers or a trickling body cannot hold the run
     past the deadline; the socket timeout alone only bounds inactivity."""
-    if not hasattr(signal, "setitimer") or threading.current_thread() is not threading.main_thread():
+    if not wall_clock_supported():
         raise RuntimeError("the request deadline needs SIGALRM on the main thread (POSIX)")
+    if signal.getitimer(signal.ITIMER_REAL)[0] > 0:
+        raise RuntimeError("ITIMER_REAL is already in use; the canary needs exclusive use of it")
+
+    def expired(why: str) -> ResponseLimit:
+        return ResponseLimit("deadline", why)
 
     def on_alarm(signum, frame):
-        raise ResponseLimit("deadline", f"request took longer than {args.request_deadline:g} s")
+        raise expired("request passed its deadline")
 
-    previous = signal.signal(signal.SIGALRM, on_alarm)
-    signal.setitimer(signal.ITIMER_REAL, max(0.001, deadline - time.monotonic()))
+    previous = signal.getsignal(signal.SIGALRM)
     try:
+        signal.signal(signal.SIGALRM, on_alarm)
+        signal.setitimer(signal.ITIMER_REAL, max(0.001, deadline - time.monotonic()))
         yield
+    except (TimeoutError, socket.timeout, urllib.error.URLError) as exc:
+        # The socket timeout is capped at the remaining time, so on some platforms (macOS) it fires
+        # just before the alarm; at the deadline that is the same limit, labelled the same way.
+        reason = getattr(exc, "reason", exc)
+        if isinstance(reason, (TimeoutError, socket.timeout)) and time.monotonic() >= deadline - 0.25:
+            raise expired("socket timed out at the request deadline") from exc
+        raise
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
     if time.monotonic() > deadline:
-        raise ResponseLimit("deadline", f"request took longer than {args.request_deadline:g} s")
+        raise expired("request finished after its deadline")
+
+
+def wall_clock_supported() -> bool:
+    return hasattr(signal, "setitimer") and threading.current_thread() is threading.main_thread()
+
+
+def request_deadline(args, t0: float) -> float:
+    """Per-request deadline, never past the suite-wide cutoff."""
+    return min(t0 + args.request_deadline, args.suite_end)
 
 
 def request_timeout(args, deadline: float) -> float:
@@ -189,11 +218,12 @@ def chat(args, messages, **extra) -> dict:
     body = {"model": args.model, "messages": messages, "max_tokens": extra.pop("max_tokens", 1024)}
     body.update(extra)
     t0 = time.monotonic()
-    deadline = t0 + args.request_deadline
+    deadline = request_deadline(args, t0)
     with wall_clock(args, deadline), post(args.base_url, body, request_timeout(args, deadline)) as resp:
         data = json.loads(read_body(resp, args, deadline))
     if "error" in data:
         raise RuntimeError(f"endpoint error: {str(data['error'])[:300]}")
+    note_model(args, data.get("model"))
     data["_wall_s"] = time.monotonic() - t0
     return data
 
@@ -229,13 +259,45 @@ def filler(reps: int) -> str:
     return FILLER * max(1, reps)
 
 
+class Results(list):
+    """The results list, carrying the suite-wide cutoff so every check can see it."""
+
+    suite_end = math.inf
+
+
+def results_suite_end(results) -> float:
+    return getattr(results, "suite_end", math.inf)
+
+
 def record(results: list, name: str, passed: bool, **detail) -> None:
     results.append({"name": name, "passed": bool(passed), **detail})
     shown = {k: v for k, v in detail.items() if k not in {"answer", "runs"}}
     print(f"{'PASS' if passed else 'FAIL'} {name} {json.dumps(shown)[:300]}", flush=True)
 
 
+def note_model(args, model) -> None:
+    """Record the model identity the endpoint reported for one response (None when it gave none)."""
+    key = model if isinstance(model, str) and model else None
+    args.observed_models[key] = args.observed_models.get(key, 0) + 1
+
+
+def model_identity_check(args, results) -> None:
+    observed = {k: v for k, v in args.observed_models.items() if k is not None}
+    missing = args.observed_models.get(None, 0)
+    accepted = {args.model, *args.accept_model}
+    unexpected = sorted(set(observed) - accepted)
+    if missing or not observed:
+        verdict = "unverified"
+    else:
+        verdict = "mismatch" if unexpected else "matches"
+    record(results, "model-identity", verdict == "matches", verdict=verdict, requested=args.model,
+           accepted=sorted(accepted), observed=observed, responses_without_model=missing, unexpected=unexpected)
+
+
 def run_check(results, name, fn):
+    if time.monotonic() >= results_suite_end(results):
+        record(results, name, False, error="not run: suite deadline reached", limit="suite_deadline")
+        return
     try:
         fn()
     except Exception as exc:  # transport or protocol failure is a FAIL, never a skip
@@ -440,8 +502,9 @@ def stream_once(args, chars: int) -> dict:
         "cache_prompt": False,
     }
     t0 = time.monotonic()
-    deadline = t0 + args.request_deadline
+    deadline = request_deadline(args, t0)
     first = last = None
+    models = set()
     usage, timings = {}, {}
     chunks = 0
     done = False
@@ -459,6 +522,8 @@ def stream_once(args, chars: int) -> dict:
             obj = json.loads(payload)
             if "error" in obj:
                 raise RuntimeError(f"SSE error: {str(obj['error'])[:200]}")
+            if obj.get("model") is not None:
+                models.add(obj.get("model") if isinstance(obj.get("model"), str) else repr(obj.get("model")))
             if obj.get("usage"):
                 usage = obj["usage"]
             if obj.get("timings"):
@@ -472,6 +537,8 @@ def stream_once(args, chars: int) -> dict:
                     last = now
     if not done:
         raise RuntimeError("stream ended without [DONE]")
+    for model in models or {None}:
+        note_model(args, model)
     if time.monotonic() > deadline:
         raise ResponseLimit("deadline", f"[DONE] arrived after {args.request_deadline:g} s")
     if first is None:
@@ -669,16 +736,52 @@ def inline_only(url: str) -> bool:
     return url.startswith(("data:", "#", "javascript:void"))
 
 
+RESOURCE_ATTRS = {"src", "href", "srcset", "poster", "background", "data", "action", "formaction"}
+
+
+class ResourceScanner(HTMLParser):
+    """Collects resource-bearing attributes of real tags (decoded by the parser, as a browser
+    does) and CSS text, so script text such as `const data = ...` is never read as an attribute."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.attrs: list = []
+        self.css: list = []
+        self._in_style = False
+
+    def handle_starttag(self, tag, attrs):
+        for name, value in attrs:
+            if name in RESOURCE_ATTRS and value is not None:
+                self.attrs.append((tag, name, value))
+            elif name == "style" and value:
+                self.css.append(value)
+        self._in_style = tag == "style"
+
+    handle_startendtag = handle_starttag
+
+    def handle_endtag(self, tag):
+        if tag == "style":
+            self._in_style = False
+
+    def handle_data(self, data):
+        if self._in_style:
+            self.css.append(data)
+
+
 def external_resources(html: str) -> list:
     found = {m.group(0).lower() for m in EXTERNAL_MARKERS.finditer(html)}
-    for match in list(RESOURCE_ATTR.finditer(html)) + list(CSS_URL.finditer(html)):
-        # Attribute values are HTML-decoded first, as the browser does (an encoded comma separates
-        # srcset candidates).
-        value = htmllib.unescape(match.group(match.lastindex).strip("\"'")).strip()
-        attr = match.group(1).lower() if match.re is RESOURCE_ATTR else "url"
+    scanner = ResourceScanner()
+    scanner.feed(html)
+    scanner.close()
+    for tag, attr, value in scanner.attrs:
         urls = srcset_urls(value) if attr == "srcset" else [value]
-        if any(u and not inline_only(u) for u in urls):
-            found.add(match.group(0)[:80].lower())
+        if any(u.strip() and not inline_only(u) for u in urls):
+            found.add(f"<{tag} {attr}={value[:60]!r}>".lower())
+    for css in scanner.css:
+        for match in CSS_URL.finditer(css):
+            value = htmllib.unescape(match.group(1).strip("\"'")).strip()
+            if value and not inline_only(value):
+                found.add(match.group(0)[:80].lower())
     return sorted(found)
 
 
@@ -742,6 +845,10 @@ def parse_args(argv=None):
     ap.add_argument("--request-deadline", type=float, default=None,
                     help="wall-clock limit per request, seconds (default: --timeout)")
     ap.add_argument("--max-response-bytes", type=int, default=16 * 1024 * 1024)
+    ap.add_argument("--suite-deadline", type=float, default=3600,
+                    help="wall-clock limit for the whole run, seconds; later checks are not started")
+    ap.add_argument("--accept-model", action="append", default=[],
+                    help="another model id the endpoint may report for --model (repeatable)")
     ap.add_argument("--max-line-bytes", type=int, default=1024 * 1024)
     ap.add_argument("--creative-out")
     args = ap.parse_args(argv)
@@ -759,6 +866,10 @@ def parse_args(argv=None):
         raise SystemExit("--speed-reps must be >= 1, --max-tokens >= 2, --timeout > 0")
     if args.request_deadline is None:
         args.request_deadline = args.timeout
+    if args.suite_deadline <= 0:
+        raise SystemExit("--suite-deadline must be > 0")
+    if not wall_clock_supported():
+        raise SystemExit("the canary needs SIGALRM on the main thread (POSIX) to enforce its deadlines")
     if args.request_deadline <= 0 or args.max_response_bytes < 1024 or args.max_line_bytes < 1024:
         raise SystemExit("--request-deadline must be > 0, --max-response-bytes and --max-line-bytes >= 1024")
     if not 0 < args.long_tolerance < 1:
@@ -775,11 +886,15 @@ def main(argv=None) -> int:
     args = parse_args(argv)
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    results: list = []
+    args.suite_end = time.monotonic() + args.suite_deadline
+    args.observed_models = {}
+    results = Results()
+    results.suite_end = args.suite_end
     for group, runner in (("text", text_checks), ("reasoning", reasoning_checks), ("image", image_check),
                           ("long", long_checks), ("speed", speed_checks), ("creative", creative_check)):
         if group in args.groups:
             runner(args, results)
+    model_identity_check(args, results)
     (out / "results.json").write_text(json.dumps({"model": args.model, "base_url": args.base_url,
                                                   "groups": sorted(args.groups), "results": results}, indent=1))
     text = report(args, results)

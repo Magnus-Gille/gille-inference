@@ -6,7 +6,7 @@ Modes: good, reversed_image, constant_image, no_reasoning, stream_error, no_done
 json_float, external_html, relative_script, data_url_html, spaced_word, trailing_dots, extra_digit,
 no_timings, no_reasoning_fields, blank_reasoning, huge_body, endless_stream, partial_draft,
 srcset_mixed, srcset_data, srcset_encoded, slow_headers, late_done, off_missing, bool_timings,
-long_line. Mode "proxy" just records any request it receives to <port-file>.hits.
+long_line, wrong_model, no_model, js_data. Mode "proxy" just records any request it receives to <port-file>.hits.
 """
 import base64
 import http.server
@@ -66,6 +66,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
             return
+        self.model = {"wrong_model": "fallback-model", "no_model": None}.get(MODE, body.get("model"))
         if body.get("stream"):
             return self.stream(prompt_tokens)
         if "17 * 23" in text:
@@ -96,6 +97,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "relative_script": '<script src="tree.js"></script><img src="star.png">',
                 "data_url_html": "<style>body{background:url(\"data:image/png;base64,AAAA\")}</style>",
                 "srcset_mixed": '<img srcset="data:image/png;base64,AA,BB 1x, star.png 2x">',
+                "js_data": "<script>const c=document.querySelector('canvas').getContext('2d');"
+                           "const data = c.getImageData(0, 0, 1, 1); let src = data;</script>",
                 "srcset_encoded": '<img srcset="data:image/png;base64,AA 1x&#44; star.png 2x">',
                 "srcset_data": '<img srcset="data:image/png;base64,AA,BB 1x, data:image/png;base64,CC 2x">',
             }.get(MODE, "")
@@ -106,6 +109,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if MODE == "no_reasoning_fields" or (MODE == "off_missing" and effort == "off"):
             del message["reasoning_content"]
         self.send_json({
+            **({"model": self.model} if self.model else {}),
             "choices": [{"message": message}],
             "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 5},
             "timings": {"prompt_per_second": 1000.0},
@@ -129,7 +133,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if MODE == "stream_error":
                 self.wfile.write(b'data: {"error": {"message": "slot died"}}\n\n')
                 return
-        tail = {"choices": [], "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 4},
+        tail = {**({"model": self.model} if self.model else {}), "choices": [], "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 4},
                 "timings": {"predicted_per_second": 42.0, "prompt_per_second": 900.0, "draft_n": 10, "draft_n_accepted": 7}}
         if MODE == "no_timings":
             del tail["timings"]

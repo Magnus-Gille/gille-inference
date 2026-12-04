@@ -470,6 +470,11 @@ describe("architecture family table", () => {
         textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
           `relevant_map = MMPROJ_MODEL_MAP if mmproj else TEXT_MODEL_MAP\nrelevant_map["Qwen4MoeForConditionalGeneration"] = "qwen"\n`,
       ],
+      [
+        "an in-place union through an annotated alias",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+          `m: dict[str, str] = TEXT_MODEL_MAP\nm |= {"Qwen4MoeForConditionalGeneration": "qwen"}\n`,
+      ],
     ])("fails closed on %s", (_label, registry) => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
       sources["conversion/__init__.py"] = registry;

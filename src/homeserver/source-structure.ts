@@ -417,13 +417,16 @@ export function pythonDictLiteralValue(source: string, name: string, key: string
           assignment = k;
           continue;
         }
-      } else if (start === k && (isAssignOp(next) || next?.text === ":")) {
+      } else if (start === k && (next?.text === "=" || next?.text === ":")) {
         continue; // rebinding an alias (not an item of it) is harmless
       }
-      if (writesThrough(tokens, k)) return null;
+      if (writesThrough(tokens, k) || isAssignOp(next)) return null; // e.g. `alias |= overrides`
       // `alias = <expression mentioning a tracked name>` makes the alias tracked too.
       const head = tokens[start];
-      if (head?.kind === "name" && tokens[start + 1]?.text === "=" && start !== k && !tracked.has(head.text)) {
+      const bindsHead =
+        tokens[start + 1]?.text === "=" ||
+        (tokens[start + 1]?.text === ":" && tokens.slice(start + 2, k).some((x) => x.text === "="));
+      if (head?.kind === "name" && bindsHead && start !== k && !tracked.has(head.text)) {
         tracked.add(head.text);
         changed = true;
       }

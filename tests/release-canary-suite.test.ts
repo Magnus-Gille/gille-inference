@@ -52,8 +52,8 @@ describe("release-canary-suite", () => {
     const url = await startStub("good");
     const run = runSuite(url, ["--creative-out", join(dir!, "tree.html")]);
     expect(Object.keys(run.byName).sort()).toEqual(
-      ["creative", "image", "long-2k", "reasoning-high", "reasoning-off", "speed-50", "text-arith", "text-json",
-        "text-swedish"].sort()
+      ["creative", "image", "long-2k", "model-identity", "reasoning-high", "reasoning-off", "speed-50", "text-arith",
+        "text-json", "text-swedish"].sort()
     );
     expect(Object.values(run.byName).filter((r) => !r.passed)).toEqual([]);
     expect(run.status).toBe(0);
@@ -142,6 +142,32 @@ describe("release-canary-suite", () => {
     expect(Date.now() - started).toBeLessThan(20000);
   });
 
+  it.each([
+    ["wrong_model", "mismatch"],
+    ["no_model", "unverified"],
+  ])("does not attribute results to the requested model when the endpoint reports %s", async (mode, verdict) => {
+    const url = await startStub(mode);
+    const run = runSuite(url, ["--only", "text,speed"]);
+    expect(run.byName["model-identity"]?.passed).toBe(false);
+    expect(run.byName["model-identity"]?.verdict).toBe(verdict);
+    expect(run.status).toBe(1);
+  });
+
+  it("accepts an explicitly allowed model alias", async () => {
+    const url = await startStub("wrong_model");
+    const run = runSuite(url, ["--only", "text", "--accept-model", "fallback-model"]);
+    expect(run.byName["model-identity"]?.passed).toBe(true);
+  });
+
+  it("stops scheduling checks at the suite deadline", async () => {
+    const url = await startStub("slow_headers");
+    const started = Date.now();
+    const run = runSuite(url, ["--only", "text", "--suite-deadline", "2"]);
+    expect(Object.values(run.byName).some((r) => r.limit === "suite_deadline")).toBe(true);
+    expect(Object.values(run.byName).filter((r) => r.name.startsWith("text-")).every((r) => !r.passed)).toBe(true);
+    expect(Date.now() - started).toBeLessThan(10000);
+  });
+
   it("caps a complete SSE line that crosses the limit in its final chunk", async () => {
     const url = await startStub("long_line");
     const run = runSuite(url, ["--only", "speed", "--speed-prompts", "100", "--max-line-bytes", "2048"]);
@@ -172,6 +198,7 @@ describe("release-canary-suite", () => {
     ["srcset_mixed", false],
     ["srcset_data", true],
     ["srcset_encoded", false],
+    ["js_data", true],
   ])("screens generated HTML for second-file or network resources (%s -> %s)", async (mode, passes) => {
     const url = await startStub(mode);
     const run = runSuite(url, ["--only", "creative", "--creative-out", join(dir!, "tree.html")]);
