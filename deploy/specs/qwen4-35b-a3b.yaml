@@ -4,10 +4,10 @@
 #   table (read lazily from disk) and a 2B MTP head; image input; hybrid Gated DeltaNet + sparse
 #   attention.
 # Artifact: ggml-org/Qwen4-35B-A3B-GGUF revision 139730111990ae9f6dee8c4660d15a3b7a127c95, every
-#   file verified against its LFS SHA-256 at download (SHA256SUMS beside the files on the box):
+#   files verified against their LFS SHA-256:
 #   Qwen4-35B-A3B-Q4_K_M.gguf       36,007,915,136 bytes (~22 GiB resident)
 #   mmproj-Qwen4-35B-A3B-BF16.gguf     902,822,368 bytes
-#   mtp-Qwen4-35B-A3B-Q8_0.gguf      2,018,664,448 bytes (MTP sidecar; downloaded, NOT served)
+#   mtp-Qwen4-35B-A3B-Q8_0.gguf      2,018,664,448 bytes (vendor MTP sidecar; not served)
 # Runtime: upstream llama.cpp 74e7f44650e264c311e777cd894e24f9847dc050 (#33626 "model: qwen4",
 #   Vulkan, production flags, relocatable). It maps Qwen4* onto the qwen4exp runtime; MTP uses the
 #   arch-generic draft-mtp drafter. Proven by scripts/check-model-runtime-compatibility.ts (PR #548).
@@ -21,8 +21,8 @@
 #   (draft-mtp, n-max 3) draft acceptance was only ~25 % and decode fell to ~41 tok/s, so MTP is
 #   off. Q8_0 + MTP: ~34 tok/s, no quality difference in the canary. Text, image, 32K and 100K
 #   needle retrieval, model identity and a self-contained HTML generation all passed. Without MTP
-#   at 131,072 context: peak host memory in use ~43 GiB and peak GTT ~25 GiB (the MTP and Q8
-#   arms peaked at 42.5 GiB GTT); no OOM, production services untouched.
+#   at 131,072 context: peak host memory in use ~43 GiB and peak GTT ~25 GiB (the Q8_0 + MTP
+#   arm peaked at 42.5 GiB GTT); no OOM, production services untouched.
 #   Tool calls: scripts/toolcall-agentic-gate.py is NOT_QUALIFIED on this runtime (tool_choice
 #   none/required, marker leaks, missing finish_reason), the same llama.cpp chat-template pattern
 #   as INFER-541. Agentic tasks passed. Tool calls are unqualified until a runtime passes the gate.

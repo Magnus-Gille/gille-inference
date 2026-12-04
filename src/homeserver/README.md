@@ -1124,7 +1124,8 @@ profile configuration, diagnostics, and transport behavior.
 
 ### Production text roster
 
-llama-swap serves one model at a time. The latest verified production roster has
+llama-swap serves one model at a time. The production roster, including `qwen4-35b-a3b` once its authenticated `GET /v1/models`
+readback confirms it (approved for serving 2026-12-04), has
 16 entries: the thirteen chat models below plus three separately gated System One entries. The chat roster IDs are `mellum`,
 `qwen3-30b-instruct`, `gemma4`, `qwen36-a3b`, `vibethinker-3b`,
 `qwen3-coder-next-80b`, `gpt-oss-120b`, `qwen35-122b-a10b`, `muse-glimmer-30b`,
