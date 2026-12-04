@@ -248,8 +248,10 @@ describe("architecture family table", () => {
           `{"draft-mtp", COMMON_SPECULATIVE_TYPE_DRAFT_MTP},\n` +
           `struct common_speculative_impl_draft_mtp : public common_speculative_impl {\n` +
           `n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n` +
+          `        switch (config.type) {\n` +
           `            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {\n` +
-          `                impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));\n`,
+          `                impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));\n` +
+          `                break;\n            }\n        }\n`,
       };
     }
 
@@ -394,6 +396,57 @@ describe("architecture family table", () => {
       expect(projectorOnly.supported).toBe(false);
     });
 
+    it.each([
+      [
+        "a one-line text map followed by a multiline projector map naming the expected module",
+        `TEXT_MODEL_MAP: dict[str, str] = {"Qwen4MoeForConditionalGeneration": "qwen"}\n\n` +
+          `MMPROJ_MODEL_MAP: dict[str, str] = {\n    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n}\n`,
+      ],
+      [
+        "a later item assignment that rebinds the entry",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `TEXT_MODEL_MAP["Qwen4MoeForConditionalGeneration"] = "qwen"\n`,
+      ],
+      [
+        "a later update() call",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `TEXT_MODEL_MAP.update({"Qwen4MoeForConditionalGeneration": "qwen"})\n`,
+      ],
+      [
+        "a rebinding of the map",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `TEXT_MODEL_MAP = {}\n`,
+      ],
+      [
+        "a non-literal entry in the map",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n    **EXTRA_MAP,\n`),
+      ],
+    ])("fails closed on %s", (_label, registry) => {
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["conversion/__init__.py"] = registry;
+      const result = inspectModelRuntimeCompatibility(
+        input({
+          release: { ...input().release, architecture: { architectures: ["Qwen4MoeForConditionalGeneration"] } },
+          sources,
+        })
+      );
+      expect(result.supported).toBe(false);
+      expect(result.reasons.join(" ")).toMatch(/effective registry entry/);
+    });
+
+    it("accepts a one-line text map, a '#' inside a string, and reads of the map elsewhere", () => {
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["conversion/__init__.py"] =
+        `NOTE = "# not a comment"\nTEXT_MODEL_MAP: dict[str, str] = {"Qwen4MoeForConditionalGeneration": "qwen4exp", "X#Y": "z"}\n` +
+        `MMPROJ_MODEL_MAP: dict[str, str] = {\n    "Qwen4MoeForConditionalGeneration": "qwen",\n}\n` +
+        `_TEXT_MODEL_MODULES = sorted(set(TEXT_MODEL_MAP.values()))\nrelevant_map = MMPROJ_MODEL_MAP if mmproj else TEXT_MODEL_MAP\n` +
+        `if TEXT_MODEL_MAP["Qwen4MoeForConditionalGeneration"] == "qwen4exp":\n    pass\n`;
+      const result = inspectModelRuntimeCompatibility(
+        input({
+          release: { ...input().release, architecture: { architectures: ["Qwen4MoeForConditionalGeneration"] } },
+          sources,
+        })
+      );
+      expect(result.reasons).toEqual([]);
+    });
+
     it("accepts a correct entry in another quote style and spacing", () => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
       sources["conversion/__init__.py"] = textMap(`    'Qwen4MoeForConditionalGeneration' :'qwen4exp',\n`);
@@ -413,9 +466,24 @@ describe("architecture family table", () => {
         `            {\n            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: break;\n            case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:\n`,
       ],
       [
+        "an empty final MTP arm followed by a construction after the switch",
+        `            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {\n                impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));\n                break;\n            }\n        }\n`,
+        `            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:\n        }\n        impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));\n`,
+      ],
+      [
+        "a template name without a constructor call",
+        `                impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));\n`,
+        `                auto make = &std::make_unique<common_speculative_impl_draft_mtp>; (void) make;\n`,
+      ],
+      [
+        "a construction inside a string literal",
+        `                impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));\n`,
+        `                LOG("std::make_unique<common_speculative_impl_draft_mtp>(config.params)");\n`,
+      ],
+      [
         "a commented-out construction",
         `                impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));\n`,
-        `                // impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));\n                break;\n            case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK: { impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));\n`,
+        `                // impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));\n                break;\n            }\n            case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK: { impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));\n`,
       ],
     ])("fails closed on %s", (_label, from, to) => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");

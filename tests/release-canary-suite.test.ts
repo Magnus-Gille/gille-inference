@@ -80,17 +80,70 @@ describe("release-canary-suite", () => {
     expect(run.status).toBe(1);
   });
 
-  it("fails closed when the endpoint reports a speed prompt far below the requested size", async () => {
-    const url = await startStub("tiny_prompt");
-    const run = runSuite(url, ["--only", "speed", "--speed-prompts", "4000"]);
-    expect(run.byName["speed-4000"]?.passed).toBe(false);
-    expect(run.status).toBe(1);
+  it.each(["50", "100", "4000"])(
+    "fails closed when the endpoint reports a speed prompt far below %s tokens, keeping the calibration",
+    async (size) => {
+      const url = await startStub("tiny_prompt");
+      const run = runSuite(url, ["--only", "speed", "--speed-prompts", size]);
+      const check = run.byName[`speed-${size}`]!;
+      expect(check.passed).toBe(false);
+      expect(check.size_verified).toBe(false);
+      expect(check.last_measured_prompt_tokens).toBe(12);
+      expect(JSON.stringify(check.calibration)).toMatch(/"prompt_tokens": ?12/);
+      expect(run.status).toBe(1);
+    }
+  );
+
+  it("calibrates small speed prompts within a tight tolerance", async () => {
+    const url = await startStub("good");
+    const run = runSuite(url, ["--only", "speed", "--speed-prompts", "50,100"]);
+    for (const size of [50, 100]) {
+      const check = run.byName[`speed-${size}`]!;
+      expect(check.passed).toBe(true);
+      expect(Math.abs((check.prompt_tokens as number) - size)).toBeLessThanOrEqual(size * 0.15 + 8);
+    }
+  });
+
+  it("reports MTP acceptance only from complete draft counter pairs", async () => {
+    const url = await startStub("partial_draft");
+    const run = runSuite(url, ["--only", "speed", "--speed-prompts", "100"]);
+    expect(run.byName["speed-100"]!.draft_acceptance).toBeNull();
+    expect(run.byName["speed-100"]!.draft_coverage).toMatch(/^0\/[1-9] runs$/);
+  });
+
+  it.each([
+    ["no_reasoning_fields", "reasoning-off"],
+    ["no_reasoning_fields", "reasoning-high"],
+    ["blank_reasoning", "reasoning-high"],
+  ])("does not certify a reasoning mode without evidence (%s -> %s)", async (mode, check) => {
+    const url = await startStub(mode);
+    const run = runSuite(url, ["--only", "reasoning"]);
+    expect(run.byName[check]?.passed).toBe(false);
+    expect(run.byName[check]?.mode).toBe("unverified");
+  });
+
+  it("bounds a non-streamed response body", async () => {
+    const url = await startStub("huge_body");
+    const run = runSuite(url, ["--only", "text", "--max-response-bytes", "1048576"]);
+    expect(run.byName["text-arith"]?.passed).toBe(false);
+    expect(run.byName["text-arith"]?.limit).toBe("total_bytes");
+  });
+
+  it("bounds an endless stream by the request deadline", async () => {
+    const url = await startStub("endless_stream");
+    const started = Date.now();
+    const run = runSuite(url, ["--only", "speed", "--speed-prompts", "100", "--request-deadline", "1"]);
+    expect(run.byName["speed-100"]?.passed).toBe(false);
+    expect(run.byName["speed-100"]?.limit).toBe("deadline");
+    expect(Date.now() - started).toBeLessThan(15000);
   });
 
   it.each([
     ["external_html", false],
     ["relative_script", false],
     ["data_url_html", true],
+    ["srcset_mixed", false],
+    ["srcset_data", true],
   ])("screens generated HTML for second-file or network resources (%s -> %s)", async (mode, passes) => {
     const url = await startStub(mode);
     const run = runSuite(url, ["--only", "creative", "--creative-out", join(dir!, "tree.html")]);

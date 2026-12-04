@@ -18,8 +18,13 @@ Checks (PASS/FAIL, raw answers kept in results.json):
   image          two generated PNGs (red|blue and blue|red); both left/right answers must match
   long-<N>k      a random needle at 50 % depth; the prompt is calibrated against the endpoint's
                  reported prompt_tokens and the PASS requires the measured size within tolerance
-  speed-<N>      streamed requests: TTFT and decode tokens/s from server token counts (usage or
-                 llama.cpp `timings`); chunks/s is reported separately and never used as tokens/s
+  speed-<N>      streamed requests at a calibrated prompt size (every run within max(tolerance x N,
+                 8) tokens): TTFT, and decode tokens/s only from llama.cpp `timings`; chunks/s and
+                 end-to-end rates are reported separately; MTP draft acceptance only from complete
+                 counter pairs
+
+Every request has a total-byte cap, an SSE line cap and a monotonic wall-clock deadline, so an
+endpoint that ignores max_tokens cannot exhaust memory or outlast the GPU window.
   creative       only with --creative-out: a single-file HTML animation, saved as generated output
                  and statically screened for external resources (render it in an isolated browser
                  with network blocked before calling it self-contained)
@@ -28,6 +33,7 @@ Usage:
   release-canary-suite.py --base-url http://127.0.0.1:5920 --model qwen4-35b-a3b --out-dir DIR
     [--only text,reasoning,image,long,speed,creative] [--long-k 32,128] [--long-tolerance 0.15]
     [--speed-prompts 100,4000,16000] [--speed-reps 3] [--max-tokens 256] [--timeout 900]
+    [--request-deadline S] [--max-response-bytes N] [--max-line-bytes N]
     [--creative-out FILE]
 """
 from __future__ import annotations
@@ -96,12 +102,64 @@ def post(base: str, body: dict, timeout: float):
     return OPENER.open(req, timeout=timeout)
 
 
+class ResponseLimit(RuntimeError):
+    """The endpoint exceeded a response bound; `limit` names which one."""
+
+    def __init__(self, limit: str, detail: str):
+        super().__init__(f"response limit '{limit}' exceeded: {detail}")
+        self.limit = limit
+
+
+def bounded_chunks(resp, args, deadline: float):
+    """Yield raw body chunks, failing on the total-byte cap or the request's monotonic deadline.
+    `read1` returns after one socket read, so a trickling endpoint cannot hold a read open past
+    the deadline by more than one socket timeout."""
+    total = 0
+    reader = getattr(resp, "read1", resp.read)
+    while True:
+        if time.monotonic() > deadline:
+            raise ResponseLimit("deadline", f"request took longer than {args.request_deadline:g} s")
+        chunk = reader(65536)
+        if not chunk:
+            return
+        total += len(chunk)
+        if total > args.max_response_bytes:
+            raise ResponseLimit("total_bytes", f"more than {args.max_response_bytes} bytes")
+        yield chunk
+
+
+def read_body(resp, args, deadline: float) -> bytes:
+    return b"".join(bounded_chunks(resp, args, deadline))
+
+
+def bounded_lines(resp, args, deadline: float):
+    """Yield complete lines of a streamed body, enforcing the per-line cap as well."""
+    buf = b""
+    for chunk in bounded_chunks(resp, args, deadline):
+        buf += chunk
+        while True:
+            nl = buf.find(b"\n")
+            if nl < 0:
+                break
+            yield buf[:nl + 1]
+            buf = buf[nl + 1:]
+        if len(buf) > args.max_line_bytes:
+            raise ResponseLimit("line_bytes", f"an SSE line longer than {args.max_line_bytes} bytes")
+    if buf:
+        yield buf
+
+
+def request_timeout(args, deadline: float) -> float:
+    return max(0.001, min(args.timeout, deadline - time.monotonic()))
+
+
 def chat(args, messages, **extra) -> dict:
     body = {"model": args.model, "messages": messages, "max_tokens": extra.pop("max_tokens", 1024)}
     body.update(extra)
     t0 = time.monotonic()
-    with post(args.base_url, body, args.timeout) as resp:
-        data = json.loads(resp.read())
+    deadline = t0 + args.request_deadline
+    with post(args.base_url, body, request_timeout(args, deadline)) as resp:
+        data = json.loads(read_body(resp, args, deadline))
     if "error" in data:
         raise RuntimeError(f"endpoint error: {str(data['error'])[:300]}")
     data["_wall_s"] = time.monotonic() - t0
@@ -149,7 +207,8 @@ def run_check(results, name, fn):
     try:
         fn()
     except Exception as exc:  # transport or protocol failure is a FAIL, never a skip
-        record(results, name, False, error=f"{type(exc).__name__}: {exc}"[:500])
+        extra = {"limit": exc.limit} if isinstance(exc, ResponseLimit) else {}
+        record(results, name, False, error=f"{type(exc).__name__}: {exc}"[:500], **extra)
 
 
 def whole(text: str, expected: str, ci: bool = False) -> bool:
@@ -191,7 +250,20 @@ def text_checks(args, results):
 def reasoning_tokens(data: dict):
     details = (data.get("usage") or {}).get("completion_tokens_details") or {}
     value = details.get("reasoning_tokens")
-    return value if isinstance(value, int) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def reasoning_evidence(data: dict) -> str:
+    """'present' (non-blank reasoning text or a positive token count), 'absent' (an explicit empty
+    reasoning field or a zero count), or 'missing' (the endpoint reported neither)."""
+    msg = message_of(data)
+    thinking = msg.get("reasoning_content")
+    r_tokens = reasoning_tokens(data)
+    if (isinstance(thinking, str) and thinking.strip()) or (r_tokens is not None and r_tokens > 0):
+        return "present"
+    if isinstance(thinking, str) or r_tokens == 0:
+        return "absent"
+    return "missing"
 
 
 def reasoning_checks(args, results):
@@ -199,19 +271,26 @@ def reasoning_checks(args, results):
         "A train leaves at 09:47 and the trip takes 2 hours 38 minutes. "
         "At what time does it arrive? Answer as HH:MM only."
     )
-    for effort in ("off", "high"):
+    channel = {"proven": False}  # set when the high run shows the endpoint reports reasoning at all
+    for effort in ("high", "off"):
         def fn(effort=effort):
             data = chat(args, [{"role": "user", "content": question}], reasoning_effort=effort, max_tokens=4096)
             msg = message_of(data)
             answer = (msg.get("content") or "").strip()
-            thinking = msg.get("reasoning_content") or ""
+            thinking = msg.get("reasoning_content") if isinstance(msg.get("reasoning_content"), str) else ""
             r_tokens = reasoning_tokens(data)
             answer_ok = whole(answer, "12:25")
-            observed = len(thinking) > 0 or (r_tokens or 0) > 0
+            evidence = reasoning_evidence(data)
             if effort == "high":
-                mode = "conforms" if observed else "unverified"
+                mode = "conforms" if evidence == "present" else "unverified"
+                channel["proven"] = evidence == "present"
+            elif evidence == "present" or "<think" in answer.lower():
+                mode = "violated"
+            elif evidence == "absent" or channel["proven"]:
+                # An explicit empty field/zero count, or silence from a channel the high run proved.
+                mode = "conforms"
             else:
-                mode = "conforms" if not observed else "violated"
+                mode = "unverified"
             record(
                 results,
                 f"reasoning-{effort}",
@@ -219,6 +298,7 @@ def reasoning_checks(args, results):
                 answer=answer[-200:],
                 answer_ok=answer_ok,
                 mode=mode,
+                evidence=evidence,
                 reasoning_chars=len(thinking),
                 reasoning_tokens=r_tokens,
                 wall_s=round(data["_wall_s"], 2),
@@ -309,8 +389,18 @@ def long_checks(args, results):
         run_check(results, f"long-{k}k", fn)
 
 
-def stream_once(args, reps: int) -> dict:
-    prompt = filler(reps) + "\nWrite a short story (about 200 words) about a lighthouse keeper."
+SPEED_INSTRUCTION = "\nWrite a short story (about 200 words) about a lighthouse keeper."
+
+
+def filler_chars(chars: int) -> str:
+    """Filler text of about `chars` characters, cut at a word boundary (fine-grained for short prompts)."""
+    text = FILLER * (chars // len(FILLER) + 1)
+    cut = text[:max(0, chars)]
+    return cut[:cut.rfind(" ")] if " " in cut and len(cut) < len(text) else cut
+
+
+def stream_once(args, chars: int) -> dict:
+    prompt = filler_chars(chars) + SPEED_INSTRUCTION
     body = {
         "model": args.model,
         "messages": [{"role": "user", "content": prompt}],
@@ -321,12 +411,13 @@ def stream_once(args, reps: int) -> dict:
         "cache_prompt": False,
     }
     t0 = time.monotonic()
+    deadline = t0 + args.request_deadline
     first = last = None
     usage, timings = {}, {}
     chunks = 0
     done = False
-    with post(args.base_url, body, args.timeout) as resp:
-        for raw in resp:
+    with post(args.base_url, body, request_timeout(args, deadline)) as resp:
+        for raw in bounded_lines(resp, args, deadline):
             line = raw.decode("utf-8", "replace").strip()
             if line.startswith("event:") and "error" in line:
                 raise RuntimeError(f"SSE error event: {line[:200]}")
@@ -365,8 +456,12 @@ def stream_once(args, reps: int) -> dict:
     else:
         decode_tps, source = None, "unavailable"
     e2e = completion / (last - t0) if isinstance(completion, int) and completion > 0 and last > t0 else None
+    prompt_tokens = usage.get("prompt_tokens")
+    if not is_count(prompt_tokens):
+        prompt_tokens = timings.get("prompt_n")
     return {
-        "prompt_tokens": usage.get("prompt_tokens") or timings.get("prompt_n"),
+        "filler_chars": chars,
+        "prompt_tokens": prompt_tokens if is_count(prompt_tokens) and prompt_tokens > 0 else None,
         "completion_tokens": completion,
         "ttft_s": round(first - t0, 4),
         "decode_tps": round(decode_tps, 2) if decode_tps else None,
@@ -379,47 +474,99 @@ def stream_once(args, reps: int) -> dict:
     }
 
 
+def is_count(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+SPEED_MIN_TOLERANCE = 8  # tokens; the relative tolerance applies above 8 / --long-tolerance tokens
+
+
+def speed_tolerance(args, size: int) -> float:
+    return max(args.long_tolerance * size, SPEED_MIN_TOLERANCE)
+
+
+def next_speed_chars(history: list, target: int, budget_chars: int):
+    """Next filler size from (chars, prompt_tokens) probes: secant over the last two (the chat
+    template adds a fixed overhead), proportional for the first. None when a report is implausible
+    (a non-positive count or more than MAX_PROMPT_CHARS_PER_TOKEN characters per token), the step
+    grows the prompt by more than MAX_GROWTH, or the next prompt is over budget."""
+    chars, measured = history[-1]
+    if not is_count(measured) or measured <= 0:
+        return None
+    if (chars + len(SPEED_INSTRUCTION)) / measured > MAX_PROMPT_CHARS_PER_TOKEN:
+        return None
+    if len(history) >= 2 and is_count(history[-2][1]) and history[-2][1] != measured:
+        c0, m0 = history[-2]
+        nxt = chars + (target - measured) * (chars - c0) / (measured - m0)
+    else:
+        nxt = (chars + len(SPEED_INSTRUCTION)) * target / measured - len(SPEED_INSTRUCTION)
+    nxt = max(0, round(nxt))
+    if nxt > max(chars, 1) * MAX_GROWTH or nxt + len(SPEED_INSTRUCTION) > budget_chars:
+        return None
+    return nxt
+
+
+def draft_pair(run: dict):
+    drafted, accepted = run.get("draft_n"), run.get("draft_n_accepted")
+    if is_count(drafted) and is_count(accepted) and accepted <= drafted:
+        return drafted, accepted
+    return None
+
+
 def speed_checks(args, results):
     for size in args.speed_sizes:
         def fn(size=size):
-            reps = max(1, (size * 4) // len(FILLER))
-            tolerance = max(args.long_tolerance * size, 64)
-            runs = []
-            for _ in range(3):  # calibrate on the endpoint's prompt_tokens, bounded like long-context
-                probe = stream_once(args, reps)
-                measured = probe["prompt_tokens"]
-                if isinstance(measured, int) and abs(measured - size) <= tolerance:
-                    runs.append(probe)
+            tolerance = speed_tolerance(args, size)
+            budget = max(size, 100) * MAX_PROMPT_CHARS_PER_TOKEN
+
+            def sized(run):
+                return is_count(run["prompt_tokens"]) and abs(run["prompt_tokens"] - size) <= tolerance
+
+            chars = max(0, size * 4 - len(SPEED_INSTRUCTION))  # first guess: about 4 characters per token
+            calibration, history = [], []
+            accepted = None
+            for _ in range(4):  # calibrate on the endpoint's prompt_tokens, bounded like long-context
+                probe = stream_once(args, chars)
+                calibration.append({"filler_chars": chars, "prompt_tokens": probe["prompt_tokens"]})
+                history.append((chars, probe["prompt_tokens"]))
+                if sized(probe):
+                    accepted = probe
                     break
-                nxt = calibrate_reps(reps, size, measured, max(size, 100) * MAX_PROMPT_CHARS_PER_TOKEN)
+                nxt = next_speed_chars(history, size, budget)
                 if nxt is None:
-                    runs.append(probe)
+                    calibration.append({"calibration": "refused: implausible prompt_tokens or prompt over budget"})
                     break
-                reps = nxt
-            size_ok = bool(runs) and isinstance(runs[-1]["prompt_tokens"], int) and \
-                abs(runs[-1]["prompt_tokens"] - size) <= tolerance
-            if size_ok:
-                runs += [stream_once(args, reps) for _ in range(args.speed_reps - 1)]
+                chars = nxt
+            runs = [accepted] if accepted else []
+            if accepted:
+                runs += [stream_once(args, chars) for _ in range(args.speed_reps - 1)]
 
             def med(key):
-                vals = [r[key] for r in runs if isinstance(r.get(key), (int, float))]
+                vals = [r[key] for r in runs if isinstance(r.get(key), (int, float)) and not isinstance(r.get(key), bool)]
                 return round(statistics.median(vals), 3) if vals else None
 
-            sized = size_ok and all(
-                isinstance(r["prompt_tokens"], int) and abs(r["prompt_tokens"] - size) <= tolerance for r in runs
-            )
-            valid = sized and all(
+            size_ok = bool(runs) and all(sized(r) for r in runs)
+            valid = size_ok and all(
                 isinstance(r["decode_tps"], (int, float)) and math.isfinite(r["decode_tps"]) and r["decode_tps"] > 0
                 and isinstance(r["ttft_s"], (int, float)) and r["ttft_s"] >= 0
                 for r in runs
             )
-            drafted = sum(r.get("draft_n") or 0 for r in runs)
-            acceptance = round(sum(r.get("draft_n_accepted") or 0 for r in runs) / drafted, 3) if drafted else None
+            # Acceptance only from complete, valid counter pairs in every run; partial telemetry is
+            # reported as coverage, never as a measured rate.
+            pairs = [draft_pair(r) for r in runs]
+            complete = bool(runs) and all(p is not None for p in pairs)
+            drafted = sum(p[0] for p in pairs if p) if complete else 0
+            acceptance = round(sum(p[1] for p in pairs if p) / drafted, 3) if complete and drafted else None
+            last_measured = calibration[-1].get("prompt_tokens") if "prompt_tokens" in calibration[-1] else \
+                calibration[-2].get("prompt_tokens")
             record(
                 results,
                 f"speed-{size}",
                 valid and len(runs) == args.speed_reps,
-                size_verified=sized,
+                size_verified=size_ok,
+                target_tokens=size,
+                tolerance_tokens=round(tolerance, 1),
+                last_measured_prompt_tokens=last_measured,
                 prompt_tokens=med("prompt_tokens"),
                 ttft_s_median=med("ttft_s"),
                 decode_tps_median=med("decode_tps"),
@@ -428,6 +575,8 @@ def speed_checks(args, results):
                 end_to_end_tokens_per_s_median=med("end_to_end_tokens_per_s"),
                 prefill_tps_median=med("prefill_tps_server"),
                 draft_acceptance=acceptance,
+                draft_coverage=f"{sum(p is not None for p in pairs)}/{len(runs)} runs",
+                calibration=calibration,
                 runs=runs,
             )
         run_check(results, f"speed-{size}", fn)
@@ -454,11 +603,41 @@ RESOURCE_ATTR = re.compile(
 CSS_URL = re.compile(r"url\(\s*(\"[^\"]*\"|'[^']*'|[^)]*?)\s*\)", re.IGNORECASE)
 
 
+def srcset_urls(value: str) -> list:
+    """Candidate URLs of a srcset value, per the HTML parsing rules: a URL runs to whitespace (so
+    commas inside a data: URL stay in it), trailing commas end it, and descriptors run to a comma."""
+    urls, i, n = [], 0, len(value)
+    while i < n:
+        while i < n and (value[i].isspace() or value[i] == ","):
+            i += 1
+        start = i
+        while i < n and not value[i].isspace():
+            i += 1
+        url = value[start:i]
+        if url.endswith(","):
+            url = url.rstrip(",")
+        else:
+            depth = 0
+            while i < n and not (value[i] == "," and depth == 0):
+                depth += {"(": 1, ")": -1}.get(value[i], 0)
+                i += 1
+        if url:
+            urls.append(url)
+    return urls
+
+
+def inline_only(url: str) -> bool:
+    url = url.strip().lower()
+    return url.startswith(("data:", "#", "javascript:void"))
+
+
 def external_resources(html: str) -> list:
     found = {m.group(0).lower() for m in EXTERNAL_MARKERS.finditer(html)}
     for match in list(RESOURCE_ATTR.finditer(html)) + list(CSS_URL.finditer(html)):
-        value = match.group(match.lastindex).strip("\"'").strip().lower()
-        if value and not value.startswith(("data:", "#", "javascript:void")):
+        value = match.group(match.lastindex).strip("\"'").strip()
+        attr = match.group(1).lower() if match.re is RESOURCE_ATTR else "url"
+        urls = srcset_urls(value) if attr == "srcset" else [value]
+        if any(u and not inline_only(u) for u in urls):
             found.add(match.group(0)[:80].lower())
     return sorted(found)
 
@@ -519,7 +698,11 @@ def parse_args(argv=None):
     ap.add_argument("--speed-prompts", default="100,4000,16000")
     ap.add_argument("--speed-reps", type=int, default=3)
     ap.add_argument("--max-tokens", type=int, default=256)
-    ap.add_argument("--timeout", type=float, default=900)
+    ap.add_argument("--timeout", type=float, default=900, help="socket timeout per read, seconds")
+    ap.add_argument("--request-deadline", type=float, default=None,
+                    help="wall-clock limit per request, seconds (default: --timeout)")
+    ap.add_argument("--max-response-bytes", type=int, default=16 * 1024 * 1024)
+    ap.add_argument("--max-line-bytes", type=int, default=1024 * 1024)
     ap.add_argument("--creative-out")
     args = ap.parse_args(argv)
     if args.only is None:
@@ -534,6 +717,10 @@ def parse_args(argv=None):
             raise SystemExit("--only creative requires --creative-out")
     if args.speed_reps < 1 or args.max_tokens < 2 or args.timeout <= 0:
         raise SystemExit("--speed-reps must be >= 1, --max-tokens >= 2, --timeout > 0")
+    if args.request_deadline is None:
+        args.request_deadline = args.timeout
+    if args.request_deadline <= 0 or args.max_response_bytes < 1024 or args.max_line_bytes < 1024:
+        raise SystemExit("--request-deadline must be > 0, --max-response-bytes and --max-line-bytes >= 1024")
     if not 0 < args.long_tolerance < 1:
         raise SystemExit("--long-tolerance must be between 0 and 1")
     args.long_sizes = positive_ints(args.long_k, "--long-k")

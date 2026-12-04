@@ -4,13 +4,15 @@
 argv: <port-file> <mode>. Binds an ephemeral loopback port and writes it to <port-file>.
 Modes: good, reversed_image, constant_image, no_reasoning, stream_error, no_done, tiny_prompt,
 json_float, external_html, relative_script, data_url_html, spaced_word, trailing_dots, extra_digit,
-no_timings. Mode "proxy" just records any request it receives to <port-file>.hits.
+no_timings, no_reasoning_fields, blank_reasoning, huge_body, endless_stream, partial_draft,
+srcset_mixed, srcset_data. Mode "proxy" just records any request it receives to <port-file>.hits.
 """
 import base64
 import http.server
 import json
 import re
 import sys
+import time
 import zlib
 
 MODE = sys.argv[2]
@@ -50,6 +52,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             prompt_tokens = 12
         effort = body.get("reasoning_effort")
         reasoning = ""
+        if MODE == "huge_body" and not body.get("stream"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            try:
+                self.wfile.write(b'{"choices": [{"message": {"content": "')
+                for _ in range(64):
+                    self.wfile.write(b"x" * 65536)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         if body.get("stream"):
             return self.stream(prompt_tokens)
         if "17 * 23" in text:
@@ -62,6 +75,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             answer = "12:25"
             if effort == "high" and MODE != "no_reasoning":
                 reasoning = "9:47 plus 2:38 is 12:25."
+            if effort == "high" and MODE == "blank_reasoning":
+                reasoning = "   \n "
         elif "image_url" in text:
             url = content[0]["image_url"]["url"]
             left_red = png_left_is_red(url)
@@ -77,12 +92,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "external_html": '<link rel="stylesheet" href="x.css">',
                 "relative_script": '<script src="tree.js"></script><img src="star.png">',
                 "data_url_html": "<style>body{background:url(\"data:image/png;base64,AAAA\")}</style>",
+                "srcset_mixed": '<img srcset="data:image/png;base64,AA,BB 1x, star.png 2x">',
+                "srcset_data": '<img srcset="data:image/png;base64,AA,BB 1x, data:image/png;base64,CC 2x">',
             }.get(MODE, "")
             answer = f"```html\n<!doctype html><html>{ext}<canvas></canvas></html>\n```"
         else:
             answer = "ok"
+        message = {"content": answer, "reasoning_content": reasoning}
+        if MODE == "no_reasoning_fields":
+            del message["reasoning_content"]
         self.send_json({
-            "choices": [{"message": {"content": answer, "reasoning_content": reasoning}}],
+            "choices": [{"message": message}],
             "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 5},
             "timings": {"prompt_per_second": 1000.0},
         })
@@ -91,6 +111,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        if MODE == "endless_stream":
+            try:
+                while True:
+                    self.wfile.write(f"data: {json.dumps({'choices': [{'delta': {'content': 'x'}}]})}\n\n".encode())
+                    self.wfile.flush()
+                    time.sleep(0.05)
+            except (BrokenPipeError, ConnectionResetError):
+                return
         for word in ["Once", " upon", " a", " time"]:
             self.wfile.write(f"data: {json.dumps({'choices': [{'delta': {'content': word}}]})}\n\n".encode())
             self.wfile.flush()
@@ -101,6 +129,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "timings": {"predicted_per_second": 42.0, "prompt_per_second": 900.0, "draft_n": 10, "draft_n_accepted": 7}}
         if MODE == "no_timings":
             del tail["timings"]
+        if MODE == "partial_draft":
+            del tail["timings"]["draft_n_accepted"]
         self.wfile.write(f"data: {json.dumps(tail)}\n\n".encode())
         if MODE != "no_done":
             self.wfile.write(b"data: [DONE]\n\n")
