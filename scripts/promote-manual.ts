@@ -24,7 +24,17 @@
  *   PROMOTE_RESTART_CMD  default "sudo systemctl restart llama-swap" (split on whitespace, no shell)
  */
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -36,10 +46,7 @@ import {
   renderManualEntry,
   type PromotionCommandResult,
 } from "../src/homeserver/manual-promotion.js";
-import {
-  validateSystemOneResponse,
-  type SystemOneRequest,
-} from "../src/homeserver/systemone-request.js";
+import { validateSystemOneResponse, type SystemOneRequest } from "../src/homeserver/systemone-request.js";
 
 const CONFIG = process.env["LLAMASWAP_CONFIG"] ?? PROMOTION_DEFAULTS.configPath;
 const LLAMASWAP_URL = (process.env["LLAMASWAP_URL"] ?? PROMOTION_DEFAULTS.llamaswapUrl).replace(/\/$/, "");
@@ -105,11 +112,14 @@ async function main(): Promise<void> {
   }
 
   const backupFor = (backupId: string): string => join(dirname(CONFIG), `${backupId}.yaml`);
-  // Ownership/permissions preserved exactly like the reviewed manual ceremony:
-  // install(1) sets root:gille-llama-swap 0640 atomically; a bare write never touches live config.
+  // Ownership/permissions preserved exactly like the reviewed manual ceremony: install(1) writes
+  // root:gille-llama-swap 0640 to a unique sibling, which is fsynced and then renamed over the
+  // live config, so an interruption leaves either the old or the new bytes, never a partial file.
   const installBytes = async (content: string): Promise<void> => {
-    const temporary = `${CONFIG}.promote-${process.pid}.tmp`;
-    writeFileSync(temporary, content, { mode: 0o600 });
+    const nonce = `${process.pid}-${randomBytes(6).toString("hex")}`;
+    const temporary = `${CONFIG}.promote-${nonce}.tmp`;
+    const sibling = `${CONFIG}.promote-${nonce}.new`;
+    writeFileSync(temporary, content, { mode: 0o600, flag: "wx" });
     try {
       const installed = await runCommand([
         "install",
@@ -120,53 +130,102 @@ async function main(): Promise<void> {
         "-m",
         "0640",
         temporary,
-        CONFIG,
+        sibling,
       ]);
       if (installed.code !== 0) throw new Error(`install exited ${installed.code}: ${installed.stderr.slice(0, 200)}`);
-    } finally {
+      const fd = openSync(sibling, "r");
       try {
-        unlinkSync(temporary);
-      } catch {
-        // Best-effort temp cleanup; a leftover tmp file next to the config is harmless.
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      renameSync(sibling, CONFIG);
+      const dirFd = openSync(dirname(CONFIG), "r");
+      try {
+        fsyncSync(dirFd);
+      } finally {
+        closeSync(dirFd);
+      }
+    } finally {
+      for (const leftover of [temporary, sibling]) {
+        try {
+          unlinkSync(leftover);
+        } catch {
+          // Already renamed or never created.
+        }
       }
     }
   };
-  const result = await applyManualPromotion(spec, {
-    readConfig: () => readFileSync(CONFIG, "utf8"),
-    fileExists: (path) => existsSync(path),
-    writeBackup: async (backupId, content) => {
-      writeFileSync(backupFor(backupId), content, { mode: 0o600 });
-    },
-    applyConfig: installBytes,
-    readBackConfig: () => readFileSync(CONFIG, "utf8"),
-    restoreBackup: (backupId) => installBytes(readFileSync(backupFor(backupId), "utf8")),
-    runCommand,
-    modelsListed: async () => {
-      const resp = await fetch(`${LLAMASWAP_URL}/v1/models`, { signal: AbortSignal.timeout(10_000) });
-      if (!resp.ok) throw new Error(`/v1/models HTTP ${resp.status}`);
-      const data = (await resp.json()) as { data?: Array<{ id: string }> };
-      return (data.data ?? []).map((m) => m.id);
-    },
-    warmupModel: async (modelId) => {
-      const systemOne = spec.api === "systemone";
-      const warmup = manualWarmupRequest(spec, modelId);
-      const resp = await fetch(`${LLAMASWAP_URL}${warmup.path}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(warmup.body),
-        signal: AbortSignal.timeout(180_000),
-      });
-      if (!resp.ok) throw new Error(`warm-up HTTP ${resp.status}`);
-      if (systemOne) {
-        validateSystemOneWarmupResponse(await resp.json(), modelId, warmup.body);
-      }
-    },
-    sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
-    now: () => new Date(),
-    maxServed: MAX_SERVED,
-    restartCommand: RESTART_CMD,
-  }, { replace });
-  console.log(`[promote-manual] '${result.key}' ${replace ? "was replaced and" : "is live and"} serves (backup: ${result.backupPath}).`);
+  // One promotion at a time: an exclusive lock spans read → apply → verify → rollback, so a
+  // concurrent run cannot interleave or roll back someone else's promotion.
+  const lockPath = `${CONFIG}.promote.lock`;
+  let lockFd: number;
+  try {
+    lockFd = openSync(lockPath, "wx", 0o600);
+  } catch {
+    console.error(
+      `[promote-manual] another promotion holds ${lockPath} — refusing (remove it only if no promotion runs)`,
+    );
+    process.exit(1);
+  }
+  writeFileSync(lockFd, `${process.pid}\n`);
+  try {
+    const result = await applyManualPromotion(
+      spec,
+      {
+        readConfig: () => readFileSync(CONFIG, "utf8"),
+        fileExists: (path) => existsSync(path),
+        writeBackup: async (backupId, content) => {
+          // Exclusive create: a backup is never overwritten.
+          writeFileSync(backupFor(backupId), content, {
+            mode: 0o600,
+            flag: "wx",
+          });
+        },
+        applyConfig: installBytes,
+        readBackConfig: () => readFileSync(CONFIG, "utf8"),
+        restoreBackup: (backupId) => installBytes(readFileSync(backupFor(backupId), "utf8")),
+        runCommand,
+        modelsListed: async () => {
+          const resp = await fetch(`${LLAMASWAP_URL}/v1/models`, {
+            signal: AbortSignal.timeout(10_000),
+          });
+          if (!resp.ok) throw new Error(`/v1/models HTTP ${resp.status}`);
+          const data = (await resp.json()) as { data?: Array<{ id: string }> };
+          return (data.data ?? []).map((m) => m.id);
+        },
+        warmupModel: async (modelId) => {
+          const systemOne = spec.api === "systemone";
+          const warmup = manualWarmupRequest(spec, modelId);
+          const resp = await fetch(`${LLAMASWAP_URL}${warmup.path}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(warmup.body),
+            signal: AbortSignal.timeout(180_000),
+          });
+          if (!resp.ok) throw new Error(`warm-up HTTP ${resp.status}`);
+          if (systemOne) {
+            validateSystemOneWarmupResponse(await resp.json(), modelId, warmup.body);
+          }
+        },
+        sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+        now: () => new Date(),
+        maxServed: MAX_SERVED,
+        restartCommand: RESTART_CMD,
+      },
+      { replace },
+    );
+    if (result.unchanged) {
+      console.log(`[promote-manual] '${result.key}' already matches the spec — nothing written, no restart.`);
+    } else {
+      console.log(
+        `[promote-manual] '${result.key}' ${replace ? "was replaced and" : "is live and"} serves (backup: ${result.backupPath}).`,
+      );
+    }
+  } finally {
+    closeSync(lockFd);
+    unlinkSync(lockPath);
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

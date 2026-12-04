@@ -8,42 +8,82 @@
 # lets llama-swap launch Gufo natively with the unit's existing /dev/kfd + render allow-list.
 #
 #   prepare (as the image owner, no root):
-#     stage-gufo-runtime.sh prepare <image@sha256:digest> <staging-dir>
-#       exports /nix/store from the pinned image into <staging-dir>/nix/store, writes
-#       <staging-dir>/gufo-runtime.env and <staging-dir>/MANIFEST.sha256; prints its sha256.
+#     stage-gufo-runtime.sh prepare <image@sha256:digest> <new-staging-dir>
+#       exports /nix/store from the pinned image, writes gufo-runtime.env, and prints the
+#       sha256 of MANIFEST, a canonical inventory (type, mode, size/target, content hash) of the
+#       store AND the env file. Only that hash, the launcher's sha256, and the image digest
+#       need owner approval.
 #   install (root, owner-approved):
-#     stage-gufo-runtime.sh install <staging-dir> <manifest-sha256> <release-bin-dir> <launcher>
-#       re-verifies the manifest, copies only missing store paths into /nix/store (an existing
-#       path must be byte-identical), makes them root-owned and read-only, and installs the
-#       launcher plus env file into <release-bin-dir>.
+#     stage-gufo-runtime.sh install <staging-dir> <manifest-sha256> <launcher> <launcher-sha256> <release-bin-dir>
+#       copies the staging tree (never following links) into a fresh root-only snapshot,
+#       verifies the SNAPSHOT against the approved manifest, rejects special files, checks that
+#       GUFO_BIN is an executable regular file inside the closure, and publishes only from the
+#       snapshot. A store path that already exists must match the manifest and be root-owned
+#       with no write bits. Store paths are published with unique temporary names and an atomic
+#       rename; the snapshot is always removed.
 #   verify:
-#     stage-gufo-runtime.sh verify <staging-dir> <manifest-sha256>
+#     stage-gufo-runtime.sh verify <tree> <manifest-sha256>
 #
 # There is no Nix database on the host: never run nix-collect-garbage against this store.
 set -euo pipefail
+umask 022
 
 die() { echo "stage-gufo-runtime: $*" >&2; exit 1; }
 
-manifest_of() {
-  # Content manifest: every regular file's sha256 and every symlink's target, sorted.
+store_value_re='^/nix/store/[a-z0-9]{32}-[A-Za-z0-9._+-]+(/[A-Za-z0-9._+-]+)*$'
+
+# Canonical inventory of <root>/nix/store plus <root>/gufo-runtime.env. One line per entry:
+#   d <mode> <path> | f <mode> <size> <sha256> <path> | l <target> <path>
+# Anything else (device, fifo, socket) is printed as `x` so verification fails.
+inventory() {
   local root=$1
   (
     cd "$root"
-    find nix/store -type f -print0 | sort -z | xargs -0 sha256sum
-    find nix/store -type l -print0 | sort -z | while IFS= read -r -d '' link; do
-      printf 'symlink %s -> %s\n' "$link" "$(readlink "$link")"
+    find nix/store gufo-runtime.env -printf '%y %m %s %p\0' | sort -z | while IFS= read -r -d '' entry; do
+      type=${entry%% *}; rest=${entry#* }
+      mode=${rest%% *}; rest=${rest#* }
+      size=${rest%% *}; path=${rest#* }
+      case "$type" in
+        d) printf 'd %s %s\n' "$mode" "$path" ;;
+        f) printf 'f %s %s %s %s\n' "$mode" "$size" "$(sha256sum < "$path" | cut -d' ' -f1)" "$path" ;;
+        l) printf 'l %s %s\n' "$(readlink -- "$path")" "$path" ;;
+        *) printf 'x %s %s\n' "$type" "$path" ;;
+      esac
     done
   )
 }
 
-verify_staging() {
-  local staging=$1 expected=$2
+check_env_file() {
+  local root=$1 name value
+  while IFS='=' read -r name value; do
+    case "$name" in GUFO_BIN|ROCM_PATH|GUFO_SDK_DIR|LOCALE_ARCHIVE) ;; *) die "unexpected env key: $name" ;; esac
+    [[ $value =~ $store_value_re ]] || die "unexpected env value for $name"
+    [[ $value != *'/../'* && $value != *'/./'* ]] || die "traversal in $name"
+    [[ -e "$root$value" || -L "$root$value" ]] || die "$name not in staged store: $value"
+  done < "$root/gufo-runtime.env"
+  local bin
+  bin=$(sed -n 's/^GUFO_BIN=//p' "$root/gufo-runtime.env")
+  [[ -n $bin ]] || die "GUFO_BIN missing"
+  # GUFO_BIN must name an executable regular file inside the closure with no symlink on the
+  # way: store symlinks are absolute and would otherwise resolve against the host.
+  local walk=$root part
+  local IFS=/
+  for part in ${bin#/}; do
+    walk=$walk/$part
+    [[ ! -L $walk ]] || die "GUFO_BIN path contains a symlink: $walk"
+  done
+  [[ -f $root$bin && -x $root$bin ]] || die "GUFO_BIN is not an executable regular file"
+}
+
+verify_tree() {
+  local root=$1 expected=$2
   [[ $expected =~ ^[0-9a-f]{64}$ ]] || die "manifest sha256 must be 64 hex characters"
-  local actual
-  actual=$(sha256sum "$staging/MANIFEST.sha256" | cut -d' ' -f1)
-  [[ $actual == "$expected" ]] || die "manifest hash mismatch: $actual"
-  diff -q <(manifest_of "$staging") "$staging/MANIFEST.sha256" >/dev/null \
-    || die "staged files differ from MANIFEST.sha256"
+  local listing actual
+  listing=$(inventory "$root")
+  actual=$(printf '%s\n' "$listing" | sha256sum | cut -d' ' -f1)
+  [[ $actual == "$expected" ]] || die "tree does not match the approved manifest ($actual)"
+  ! grep -q '^x ' <<< "$listing" || die "special files present"
+  check_env_file "$root"
 }
 
 cmd=${1:-}
@@ -57,7 +97,7 @@ case "$cmd" in
     trap 'podman rm -f "$cid" >/dev/null 2>&1 || true' EXIT
     podman export "$cid" | tar -x -C "$staging" nix/store bin/gufo
     gufo_link=$(readlink "$staging/bin/gufo")
-    rm -rf "$staging/bin"
+    rm -r -- "$staging/bin"
     env_json=$(podman image inspect --format '{{json .Config.Env}}' "$image")
     pick() { printf '%s' "$env_json" | tr ',' '\n' | sed -n "s/^.*\"$1=\\([^\"]*\\)\".*$/\\1/p" | head -n1; }
     {
@@ -66,43 +106,58 @@ case "$cmd" in
       printf 'GUFO_SDK_DIR=%s\n' "$(pick GUFO_SDK_DIR)"
       printf 'LOCALE_ARCHIVE=%s\n' "$(pick LOCALE_ARCHIVE)"
     } > "$staging/gufo-runtime.env"
-    while IFS='=' read -r _ value; do
-      [[ $value =~ ^/nix/store/[a-z0-9]{32}-[A-Za-z0-9._+-]+(/[A-Za-z0-9._+/-]*)?$ ]] \
-        || die "unexpected env value: $value"
-      [[ -e "$staging$value" ]] || die "env path not in staged store: $value"
-    done < "$staging/gufo-runtime.env"
-    manifest_of "$staging" > "$staging/MANIFEST.sha256"
-    sha256sum "$staging/MANIFEST.sha256" | cut -d' ' -f1
+    check_env_file "$staging"
+    ! inventory "$staging" | grep -q '^x ' || die "special files in image store"
+    printf '%s\n' "$(inventory "$staging")" > "$staging/MANIFEST"
+    sha256sum < "$staging/MANIFEST" | cut -d' ' -f1
     ;;
   verify)
-    verify_staging "${2:?staging dir}" "${3:?manifest sha256}"
+    verify_tree "${2:?tree}" "${3:?manifest sha256}"
     echo "verified"
     ;;
   install)
-    staging=${2:?staging dir}; expected=${3:?manifest sha256}; release_bin=${4:?release bin dir}
-    launcher=${5:?launcher path}
+    staging=${2:?staging dir}; expected=${3:?manifest sha256}; launcher=${4:?launcher}
+    launcher_sha=${5:?launcher sha256}; release_bin=${6:?release bin dir}
     [[ $(id -u) -eq 0 ]] || die "install must run as root"
-    verify_staging "$staging" "$expected"
+    [[ $launcher_sha =~ ^[0-9a-f]{64}$ ]] || die "launcher sha256 must be 64 hex characters"
+    [[ $release_bin = /* && $release_bin != *'/../'* ]] || die "release dir must be an absolute path"
+    exec 9> /run/stage-gufo-runtime.lock
+    flock -n 9 || die "another install is running"
+
     mkdir -p /nix/store
+    chown root:root /nix /nix/store
     chmod 0755 /nix /nix/store
-    for path in "$staging"/nix/store/*; do
+    snapshot=$(mktemp -d /nix/.gufo-import.XXXXXXXX)
+    trap 'rm -rf --one-file-system -- "$snapshot"' EXIT
+    # Snapshot first, verify the snapshot: later changes to the staging tree cannot reach root.
+    cp -a --no-dereference --no-preserve=ownership -- "$staging/nix" "$staging/gufo-runtime.env" "$snapshot/"
+    chown -R -h root:root -- "$snapshot"
+    install -m 0644 -o root -g root -- "$launcher" "$snapshot/gufo-server.sh"
+    [[ $(sha256sum < "$snapshot/gufo-server.sh" | cut -d' ' -f1) == "$launcher_sha" ]] \
+      || die "launcher does not match the approved sha256"
+    verify_tree "$snapshot" "$expected"
+
+    for path in "$snapshot"/nix/store/*; do
       name=${path##*/}
-      if [[ -e /nix/store/$name ]]; then
-        diff -rq --no-dereference "$path" "/nix/store/$name" >/dev/null \
-          || die "existing /nix/store/$name differs from the pinned closure"
+      target=/nix/store/$name
+      if [[ -e $target || -L $target ]]; then
+        [[ -z $(find "$target" ! -user root -print -quit) ]] || die "$target is not root-owned"
+        [[ -z $(find "$target" ! -type l -perm /222 -print -quit) ]] || die "$target has write bits"
+        diff -r --no-dereference -q -- "$path" "$target" >/dev/null || die "$target differs from the closure"
         continue
       fi
-      cp -a --no-preserve=ownership "$path" "/nix/store/$name.partial"
-      chown -R -h root:root "/nix/store/$name.partial"
-      chmod -R a-w,a+rX "/nix/store/$name.partial"
-      mv -T "/nix/store/$name.partial" "/nix/store/$name"
+      chmod -R a-w,a+rX -- "$path"
+      # Same filesystem: one atomic rename publishes the whole store path.
+      mv -T --no-clobber -- "$path" "$target"
+      [[ -e $target && ! -e $path ]] || die "failed to publish $target"
     done
-    install -d -m 0755 "$release_bin"
-    install -m 0755 "$launcher" "$release_bin/gufo-server.sh"
-    install -m 0644 "$staging/gufo-runtime.env" "$release_bin/gufo-runtime.env"
-    echo "installed $(wc -l < "$staging/MANIFEST.sha256") manifest entries; launcher in $release_bin"
+
+    install -d -m 0755 -o root -g root -- "$release_bin"
+    install -m 0755 -o root -g root -- "$snapshot/gufo-server.sh" "$release_bin/gufo-server.sh"
+    install -m 0644 -o root -g root -- "$snapshot/gufo-runtime.env" "$release_bin/gufo-runtime.env"
+    echo "installed closure $expected; launcher $launcher_sha in $release_bin"
     ;;
   *)
-    die "usage: prepare <image@sha256:...> <staging-dir> | verify <staging-dir> <sha> | install <staging-dir> <sha> <release-bin-dir> <launcher>"
+    die "usage: prepare <image@sha256:...> <staging-dir> | verify <tree> <sha> | install <staging-dir> <sha> <launcher> <launcher-sha> <release-bin-dir>"
     ;;
 esac

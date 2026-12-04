@@ -23,4 +23,5 @@ ctx: 65536
 sessions: 4
 speculative: dspark
 draft_model: /operator-resolve/models/inkling-2-mini-unsloth/dspark-Inkling-2-Mini-Q8_0.gguf
+cache_ram_mib: 2048
 ttl: 1800

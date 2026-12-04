@@ -40,12 +40,37 @@ while IFS='=' read -r name value; do
   esac
 done < "$env_file"
 
-for required in "$gufo_bin" "$rocm_path" "$sdk_dir"; do
-  if [ -z "$required" ] || [ ! -e "$required" ]; then
-    echo "gufo-server: pinned runtime path missing: ${required:-<unset>}" >&2
+# Resolve every pinned path and require it to stay inside /nix/store: a `..` component or a
+# symlink must not lead the exec (or the libraries it loads) outside the reviewed closure.
+in_store() {
+  case "$1" in
+    *'/../'*|*'/..'|*'/./'*) return 1 ;;
+  esac
+  resolved=$(readlink -f -- "$1") || return 1
+  case "$resolved" in
+    /nix/store/*) ;;
+    *) return 1 ;;
+  esac
+  case "$resolved" in
+    *'/../'*) return 1 ;;
+  esac
+  return 0
+}
+for required in "$gufo_bin" "$rocm_path" "$sdk_dir" ${locale_archive:+"$locale_archive"}; do
+  if [ -z "$required" ] || ! in_store "$required"; then
+    echo "gufo-server: pinned runtime path missing or outside /nix/store: ${required:-<unset>}" >&2
     exit 66
   fi
 done
+gufo_real=$(readlink -f -- "$gufo_bin")
+if [ ! -f "$gufo_real" ] || [ ! -x "$gufo_real" ]; then
+  echo "gufo-server: GUFO_BIN is not an executable regular file" >&2
+  exit 66
+fi
+if [ ! -d "$rocm_path" ] || [ ! -d "$sdk_dir" ]; then
+  echo "gufo-server: ROCM_PATH and GUFO_SDK_DIR must be directories" >&2
+  exit 66
+fi
 
 if [ "$#" -lt 2 ] || [ "$1" != "--port" ]; then
   echo "usage: gufo-server.sh --port <PORT> <gufo llm options...>" >&2
@@ -68,4 +93,4 @@ if [ -n "$locale_archive" ]; then
 fi
 export LANG=C.UTF-8
 
-exec "$gufo_bin" serve --host 127.0.0.1 --port "$port" llm "$@"
+exec "$gufo_real" serve --host 127.0.0.1 --port "$port" llm "$@"

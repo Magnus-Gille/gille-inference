@@ -215,10 +215,14 @@ changes.
 no subuid/subgid, `ProtectHome=tmpfs`, no `AF_NETLINK`), and the isolation drop-in must not be
 weakened for one engine. Gufo instead runs natively from its digest-pinned Nix closure:
 `scripts/stage-gufo-runtime.sh prepare <image@sha256:…> <new-staging-dir>` (image owner, no root)
-exports `/nix/store` and writes a pinned `gufo-runtime.env` plus a content manifest;
-`sudo scripts/stage-gufo-runtime.sh install <staging-dir> <manifest-sha256> <runtime-root>/releases/gufo-<version>-<digest12>/bin deploy/gufo-server.sh`
-copies only missing store paths into a root-owned, read-only `/nix/store` (an existing path must be
-identical) and installs the launcher. `/nix` is readable under `ProtectSystem=strict`; the unit's
+exports `/nix/store`, writes a pinned `gufo-runtime.env`, and prints the sha256 of a canonical
+inventory (type, mode, size, content hash, link target) of both. The owner approves that hash and the
+launcher's sha256; then
+`sudo scripts/stage-gufo-runtime.sh install <staging-dir> <manifest-sha256> deploy/gufo-server.sh <launcher-sha256> <runtime-root>/releases/gufo-<version>-<digest12>/bin`
+snapshots the staging tree into a root-only directory, verifies the snapshot (not the
+user-writable staging tree), and publishes each missing store path by atomic rename into a
+root-owned, read-only `/nix/store`. An existing path must be identical, root-owned and unwritable.
+Run the root step from a root-owned copy of the reviewed script. `/nix` is readable under `ProtectSystem=strict`; the unit's
 existing `/dev/kfd` and render-node allow-list suffices; Gufo state lives under the unit's
 `ReadWritePaths`. Model files must sit under `<model-root>`, which the unit binds read-only. There is
 no Nix database on the host, so never run Nix garbage collection there.

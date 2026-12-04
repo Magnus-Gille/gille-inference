@@ -122,6 +122,8 @@ export interface GufoServingSpec {
   sessions: number;
   speculative: "off" | "dspark";
   draftModel: string | null;
+  /** Prompt-cache RAM budget; 0 disables it. */
+  cacheRamMib: number;
   ttl: number;
 }
 
@@ -254,6 +256,9 @@ export function parseManualSpec(text: string): ManualServingSpec {
       ttl: boundedInt(Number(raw.get("ttl")), "ttl", 60, 86400),
     };
   }
+  for (const field of GUFO_ONLY_FIELDS) {
+    if (raw.has(field)) fail(`field '${field}' is only supported by the gufo runtime`);
+  }
   for (const field of REQUIRED_SPEC_FIELDS) {
     if (!raw.has(field)) fail(`missing required spec field '${field}'`);
   }
@@ -313,6 +318,8 @@ export function parseManualSpec(text: string): ManualServingSpec {
   };
 }
 
+const GUFO_ONLY_FIELDS = ["sessions", "speculative", "draft_model"] as const;
+
 const GUFO_FIELDS = new Set([
   "key",
   "api",
@@ -324,6 +331,7 @@ const GUFO_FIELDS = new Set([
   "sessions",
   "speculative",
   "draft_model",
+  "cache_ram_mib",
   "ttl",
 ]);
 
@@ -331,7 +339,7 @@ function parseGufoSpec(raw: Map<string, string>): GufoServingSpec {
   for (const field of raw.keys()) {
     if (!GUFO_FIELDS.has(field)) fail(`field '${field}' is not supported by the gufo runtime`);
   }
-  for (const field of ["key", "runtime_bin", "gguf", "ctx", "sessions", "speculative", "ttl"]) {
+  for (const field of ["key", "runtime_bin", "gguf", "ctx", "sessions", "speculative", "cache_ram_mib", "ttl"]) {
     if (!raw.has(field)) fail(`missing required spec field '${field}'`);
   }
   if ((raw.get("api") ?? "chat") !== "chat") fail("gufo runtime serves the chat API only");
@@ -353,6 +361,9 @@ function parseGufoSpec(raw: Map<string, string>): GufoServingSpec {
     sessions: boundedInt(Number(raw.get("sessions")), "sessions", 1, 16),
     speculative,
     draftModel: draft === undefined ? null : commandPath(draft, "draft_model"),
+    // Gufo's prompt cache otherwise defaults to half of free RAM (up to 32 GiB) inside the
+    // shared llama-swap cgroup; the reviewed contract always states it explicitly.
+    cacheRamMib: boundedInt(Number(raw.get("cache_ram_mib")), "cache_ram_mib", 0, 32768),
     ttl: boundedInt(Number(raw.get("ttl")), "ttl", 60, 86400),
   };
 }
@@ -397,6 +408,7 @@ export function renderManualEntry(spec: ManualServingSpec): string {
         ? `      --speculative dspark --dspark-model ${spec.draftModel}`
         : "      --speculative off",
     );
+    lines.push(`      --cache-ram-bytes ${spec.cacheRamMib * 1024 * 1024}`);
     lines.push("    checkEndpoint: /ready", `    ttl: ${spec.ttl}`, "");
     return lines.join("\n");
   }
@@ -489,28 +501,49 @@ export interface ManualPromotionResult {
   key: string;
   backupPath: string;
   restored: boolean;
+  /** True when a replacement rendered byte-identical config: nothing written or restarted. */
+  unchanged?: boolean;
 }
 
 /**
- * Replace exactly one existing `  "key":` entry block (up to the next model key, the next
- * top-level key, or EOF) with `block`. Pure; fails unless the key occurs exactly once.
+ * Replace exactly one entry block inside the top-level `models:` map with `block`. Pure.
+ *
+ * The entry is located only inside `models:` (which ends at the next top-level key), by its
+ * header line in either quoted or bare form, optionally followed by a comment. The block ends
+ * at the next line indented two spaces or less that is not blank or a comment, so a sibling in
+ * any key style or a following top-level section is never swallowed. Any ambiguity — the key
+ * absent, duplicated, or also present outside `models:` — fails before anything is written,
+ * and the result is checked to differ from the input only inside that entry.
  */
 export function replaceEntryBlock(configText: string, key: string, block: string): string {
   const lines = configText.split("\n");
-  const header = `  "${key}":`;
-  const starts = lines.flatMap((line, index) => (line.trimEnd() === header ? [index] : []));
+  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const headerRe = new RegExp(`^ {2}(?:"${escaped}"|'${escaped}'|${escaped}):\\s*(?:#.*)?$`);
+  const anywhereRe = new RegExp(`^\\s*(?:"${escaped}"|'${escaped}'|${escaped}):`);
+  const modelsStarts = lines.flatMap((line, index) => (/^models:\s*(?:#.*)?$/.test(line) ? [index] : []));
+  if (modelsStarts.length !== 1) fail("expected exactly one top-level 'models:' map");
+  const modelsStart = modelsStarts[0] as number;
+  let modelsEnd = modelsStart + 1;
+  while (modelsEnd < lines.length && !/^[^\s#]/.test(lines[modelsEnd] as string)) modelsEnd += 1;
+  const starts: number[] = [];
+  lines.forEach((line, index) => {
+    if (!anywhereRe.test(line)) return;
+    if (index > modelsStart && index < modelsEnd && headerRe.test(line)) starts.push(index);
+    else fail(`key '${key}' also appears outside a models entry header (line ${index + 1}) — refusing`);
+  });
   if (starts.length !== 1) fail(`expected exactly one entry '${key}' to replace, found ${starts.length}`);
   const start = starts[0] as number;
   let end = start + 1;
-  while (end < lines.length) {
-    const line = lines[end] as string;
-    if (/^\s{2}"[^"]+":\s*$/.test(line) || /^[A-Za-z][\w-]*:/.test(line)) break;
-    end += 1;
-  }
-  // Keep trailing blank lines that separate this entry from the next one.
-  while (end > start + 1 && (lines[end - 1] as string).trim() === "") end -= 1;
+  while (end < modelsEnd && !/^ {0,2}[^\s#]/.test(lines[end] as string)) end += 1;
+  // Keep trailing blank/comment lines that separate this entry from the next one.
+  while (end > start + 1 && /^\s*(?:#.*)?$/.test(lines[end - 1] as string)) end -= 1;
   const replacement = block.endsWith("\n") ? block.slice(0, -1).split("\n") : block.split("\n");
-  return [...lines.slice(0, start), ...replacement, ...lines.slice(end)].join("\n");
+  const result = [...lines.slice(0, start), ...replacement, ...lines.slice(end)];
+  const prefix = lines.slice(0, start).join("\n");
+  const suffix = lines.slice(end).join("\n");
+  const joined = result.join("\n");
+  if (!joined.startsWith(prefix) || !joined.endsWith(suffix)) fail("replacement changed bytes outside the entry");
+  return joined;
 }
 
 export interface ManualPromotionOptions {
@@ -564,6 +597,7 @@ export async function applyManualPromotion(
     : configText.endsWith("\n")
       ? configText + entryBlock
       : configText + "\n" + entryBlock;
+  if (newText === configText) return { key: spec.key, backupPath: "", restored: false, unchanged: true };
   const stamp = deps
     .now()
     .toISOString()

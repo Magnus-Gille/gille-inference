@@ -248,6 +248,7 @@ describe("manual-promotion spec contract (#217)", () => {
         "      --context 65536 --sessions 4",
         "      --mmproj /operator-resolve/models/inkling-2-mini-unsloth/mmproj-BF16.gguf",
         "      --speculative dspark --dspark-model /operator-resolve/models/inkling-2-mini-unsloth/dspark-Inkling-2-Mini-Q8_0.gguf",
+        "      --cache-ram-bytes 2147483648",
         "    checkEndpoint: /ready",
         "    ttl: 1800",
         "",
@@ -264,6 +265,7 @@ describe("manual-promotion spec contract (#217)", () => {
       "gguf: /m/g.gguf",
       "ctx: 65536",
       "sessions: 1",
+      "cache_ram_mib: 0",
       "ttl: 600",
     ];
     expect(() => parseManualSpec([...base, "speculative: dspark"].join("\n"))).toThrow(/draft_model/);
@@ -274,6 +276,11 @@ describe("manual-promotion spec contract (#217)", () => {
     expect(() =>
       parseManualSpec(base.map((l) => (l.startsWith("gguf") ? "gguf: /m/a b.gguf" : l)).concat("speculative: off").join("\n")),
     ).toThrow(/command characters/);
+    expect(() =>
+      parseManualSpec(base.filter((l) => !l.startsWith("cache_ram")).concat("speculative: off").join("\n")),
+    ).toThrow(/cache_ram_mib/);
+    expect(() => parseManualSpec(`${FULL_SPEC_TEXT}\nsessions: 4`)).toThrow(/only supported by the gufo/);
+    expect(() => parseManualSpec(`${FULL_SPEC_TEXT}\ndraft_model: /m/d.gguf`)).toThrow(/only supported by the gufo/);
     const minimal = parseManualSpec([...base, "speculative: off"].join("\n"));
     expect(renderManualEntry(minimal)).toContain("      --speculative off\n");
     expect(renderManualEntry(minimal)).not.toContain("--mmproj");
@@ -516,7 +523,62 @@ describe("manual-promotion transaction (#217)", () => {
       expect(live.text).toBe(TWO_ENTRY_CONFIG);
     });
 
-    it("refuses a gufo replacement whose launcher or draft model is missing", async () => {
+    it("never swallows siblings in other key styles or with comments", () => {
+      const text = [
+        "models:",
+        '  "a": # first',
+        "    cmd: |",
+        "      /a",
+        "",
+        "  # comment about b",
+        "  b:",
+        "    cmd: /b",
+        "  'c':",
+        "    cmd: /c",
+        "groups:",
+        "  g:",
+        "    members: [x]",
+        "",
+      ].join("\n");
+      const out = replaceEntryBlock(text, "a", '  "a":\n    cmd: /new\n');
+      expect(out).toBe(text.replace('  "a": # first\n    cmd: |\n      /a', '  "a":\n    cmd: /new'));
+      expect(replaceEntryBlock(text, "b", "  b:\n    cmd: /b2\n")).toContain("  b:\n    cmd: /b2\n  'c':");
+      expect(replaceEntryBlock(text, "c", "  'c':\n    cmd: /c2\n")).toContain("    cmd: /c2\ngroups:");
+    });
+
+    it("refuses a key that also appears outside its models entry", () => {
+      const text = 'models:\n  "a":\n    cmd: /a\ngroups:\n  a:\n    members: []\n';
+      expect(() => replaceEntryBlock(text, "a", '  "a":\n    cmd: /x\n')).toThrow(/outside a models entry/);
+      const dup = 'models:\n  "a":\n    cmd: /a\n  a:\n    cmd: /b\n';
+      expect(() => replaceEntryBlock(dup, "a", '  "a":\n')).toThrow(/outside|exactly one/);
+    });
+
+    it("returns unchanged without backup or restart when the replacement is byte-identical", async () => {
+      const current = `health: ok\nmodels:\n${EXPECTED_ENTRY}`;
+      const { deps, calls } = harness(current);
+      const result = await applyManualPromotion(spec(), deps, { replace: true });
+      expect(result.unchanged).toBe(true);
+      expect(calls.backups).toHaveLength(0);
+      expect(calls.commands).toHaveLength(0);
+    });
+
+    it("refuses a gufo replacement whose draft model is missing even when the launcher exists", async () => {
+      const gufo = parseManualSpec(
+        readFileSync(new URL("../deploy/specs/inkling-2-mini.yaml", import.meta.url), "utf8"),
+      );
+      const root = "/operator-resolve/";
+      const { deps, calls } = harness('models:\n  "inkling-2-mini":\n    cmd: |\n      /x\n', {
+        files: new Set([
+          `${root}llama-runtime/releases/gufo-0.38.1-5a8127b92935/bin/gufo-server.sh`,
+          `${root}models/inkling-2-mini-unsloth/Inkling-2-Mini-UD-Q4_K_XL.gguf`,
+          `${root}models/inkling-2-mini-unsloth/mmproj-BF16.gguf`,
+        ]),
+      });
+      await expect(applyManualPromotion(gufo, deps, { replace: true })).rejects.toThrow(/draft model/);
+      expect(calls.backups).toHaveLength(0);
+    });
+
+    it("refuses a gufo replacement whose launcher is missing", async () => {
       const gufo = parseManualSpec(
         readFileSync(new URL("../deploy/specs/inkling-2-mini.yaml", import.meta.url), "utf8"),
       );
