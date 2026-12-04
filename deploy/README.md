@@ -1035,6 +1035,7 @@ The ones that shape best-effort behaviour:
 | `HOMESERVER_BUSY_RETRY_AFTER_S` | `2` | `Retry-After` seconds on `503` |
 | `HOMESERVER_PER_REQUEST_MAX_TOKENS` | `12288` | fleet default and ordinary-model hard `max_tokens` cap |
 | `HOMESERVER_MODEL_MAX_TOKENS` | `vibethinker-3b=32768` | comma-separated exact-model explicit-request ceilings; omitted requests still use the fleet default |
+| `HOMESERVER_OWNER_MAX_TOKENS` | `262144` | explicit-request `max_tokens` ceiling for owner-tier keys with no credit cap or daily budget, on chat completions and MCP `ask` (never below a model ceiling); guests keep the fleet/model caps and omitted requests the fleet default |
 | `HOMESERVER_KEY_DEFAULT_{RPM,TPM,DAILY_TOKENS,MAX_PARALLEL}` | `60 / 60000 / 0 / 1` | quota defaults for newly-minted keys |
 | `HOMESERVER_OAUTH` / `HOMESERVER_OAUTH_ISSUER` | `off` / unset | OAuth 2.1 on `POST /mcp` for claude.ai connectors (INFER-518); issuer must be the bare public https origin |
 

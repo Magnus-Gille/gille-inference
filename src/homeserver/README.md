@@ -979,7 +979,17 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    its chat access. Existing keys that explicitly list Clef in `modelAllowList` retain
    that System One grant for compatibility.
 2. **`max_tokens` cap** — every request's `max_tokens` is clamped to
-   `min(request, HOMESERVER_PER_REQUEST_MAX_TOKENS)` before proxying.
+   `min(request, HOMESERVER_PER_REQUEST_MAX_TOKENS)` (or the model's
+   `HOMESERVER_MODEL_MAX_TOKENS` ceiling) before proxying. Owner-tier keys sending an explicit
+   `max_tokens` on chat completions or MCP `ask` are clamped to `HOMESERVER_OWNER_MAX_TOKENS`
+   instead (default 262,144, so in practice the model's context window), for long agentic and
+   generation runs. Only owner keys with no lifetime credit cap and no daily token budget get this;
+   budgeted owner keys and `/v1/delegate` keep the ordinary ceiling. Such a request reserves only the
+   ordinary ceiling against TPM up front and is reconciled to actual usage afterwards; a stream
+   without a usage frame is billed at the ordinary ceiling, not the uplifted allowance.
+   `HOMESERVER_CALL_TIMEOUT_MS` (default 600 s) still bounds every call, so a long completion at
+   ~30 tok/s needs a raised timeout or a streaming client that reaches it before the deadline. An omitted `max_tokens` uses the
+   fleet default for every caller, which keeps credit reservations for ordinary calls small.
 3. **Quota** — per-key sliding-window RPM/TPM (60s) + a persisted daily token budget.
    Over-budget → `429 rate_limit_exceeded` with a plain-language reason (requests per minute,
    tokens per minute, or tokens per UTC day), caller-key/shared-static scope, and retry or
@@ -1354,6 +1364,7 @@ HOMESERVER_MAINTENANCE_MODE=off               # boot in bench/maintenance mode (
 HOMESERVER_MAINTENANCE_RETRY_AFTER_S=30       # Retry-After on a guest 503 caused by maintenance mode
 HOMESERVER_PER_REQUEST_MAX_TOKENS=12288       # fleet default and ordinary-model cap
 HOMESERVER_MODEL_MAX_TOKENS=vibethinker-3b=32768 # exact-model explicit-request ceilings; empty disables
+HOMESERVER_OWNER_MAX_TOKENS=262144            # owner-tier explicit-request max_tokens ceiling; the model's context window still bounds generation
 HOMESERVER_RECURRENT_MODEL_IDS=qwen3-coder-next-80b  # recurrent models that poison-clear (unload) on abrupt disconnect; "" disables. Default qwen3-coder-next-80b.
 HOMESERVER_SERVED_MODEL_ALIASES=             # comma-separated roster-id=served-name pairs (INFER-343; split on the first "=", so served names cannot contain a comma; keys must be roster IDs, others are warned about at startup). A backend `model` that is neither the requested roster ID nor a declared alias of it is a mismatch, handled per HOMESERVER_SERVED_MODEL_IDENTITY. Prefer `--alias <roster-id>` on the backend; empty = no aliases. See docs/gateway-api-contract.md "Served model identity".
 HOMESERVER_SERVED_MODEL_IDENTITY=shadow       # off | shadow (default) | enforce. shadow: declared aliases rewritten, mismatches pass through and are counted in homeserver_served_model_mismatch_shadow_total; enforce: mismatch fails closed (502 upstream_model_mismatch, billed 0); off: no inspection. Rollout: shadow -> audit counter -> add --alias or HOMESERVER_SERVED_MODEL_ALIASES -> enforce. Invalid value aborts startup.

@@ -8,7 +8,7 @@ import {
 } from "./mcp-chat-response.js";
 import type { ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
-import { clampMaxTokensForModel, type HomeserverConfig } from "./config.js";
+import { clampMaxTokensForModel, maxTokensTier, reservationMaxTokens, type HomeserverConfig } from "./config.js";
 import { getRunningSnapshot, listModels } from "./model-admin.js";
 import { admitHostMemory, type HostMemoryAdmissionDeps } from "./host-memory-admission.js";
 import { AdmissionCancelled, AdmissionController, AdmissionRejected, type Lane } from "./admission.js";
@@ -1060,7 +1060,8 @@ export async function runChatCompletion(
 
   // Estimate cost: prompt chars/4 + the (capped) completion reservation.
   const promptChars = args.messages.reduce((s, m) => s + m.content.length, 0);
-  const estTokens = Math.ceil(promptChars / 4) + args.maxTokens;
+  const estTokens = Math.ceil(promptChars / 4)
+    + reservationMaxTokens(cfg, args.model, args.maxTokens, maxTokensTier(principal));
 
   // (2) Lifetime credit cap — atomic conditional reserve (same helper as the spine).
   let creditReserved = false;
@@ -1840,9 +1841,9 @@ async function callTool(
       };
     }
 
-    // Cap max_tokens at the per-request ceiling (floor at 1).
+    // Cap max_tokens at the per-request ceiling (floor at 1; owner-tier explicit: ownerMaxTokens).
     const requested = typeof args["max_tokens"] === "number" ? (args["max_tokens"] as number) : null;
-    const maxTokens = clampMaxTokensForModel(ctx.cfg, model, requested);
+    const maxTokens = clampMaxTokensForModel(ctx.cfg, model, requested, maxTokensTier(ctx.principal));
 
     let promptWithContext = prompt;
     if (files !== undefined && files.length > 0) {
