@@ -177,6 +177,25 @@ describe("release-canary-suite", () => {
     expect(run.byName["reasoning-high"]?.reasoning_tokens).toBe(11);
   });
 
+  it.each([
+    ["kwargs", true],
+    ["effort", false],
+  ])("selects thinking with --thinking-control %s on a gateway that rejects effort off", async (control, passes) => {
+    const url = await startStub("strict_effort");
+    const run = runSuite(url, ["--only", "text,reasoning", "--thinking-control", control]);
+    expect(run.byName["text-arith"]?.passed).toBe(passes);
+    expect(run.byName["reasoning-off"]?.passed).toBe(passes);
+    expect(run.byName["reasoning-high"]?.passed).toBe(true);
+  });
+
+  it("reports reasoning modes as unverified when no thinking control is sent", async () => {
+    const url = await startStub("good");
+    const run = runSuite(url, ["--only", "text,reasoning", "--thinking-control", "none"]);
+    expect(run.byName["text-arith"]?.passed).toBe(true);
+    expect(run.byName["reasoning-off"]?.mode).toBe("unverified");
+    expect(run.status).toBe(1);
+  });
+
   it("starts no request once the suite budget is spent", async () => {
     const url = await startStub("slow_image");
     const run = runSuite(url, ["--only", "image", "--suite-deadline", "1"]);

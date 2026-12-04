@@ -13,7 +13,7 @@ silent PASS.
 
 Checks (PASS/FAIL, raw answers kept in results.json):
   text-*         short prompts with whole-answer oracles (arithmetic, Swedish, strict JSON types)
-  reasoning-*    one arithmetic question with reasoning_effort off and high; the answer and the mode
+  reasoning-*    one arithmetic question with thinking off and on (--thinking-control); the answer and the mode
                  are scored separately; high needs observable reasoning (non-blank text or a
                  positive token count) and off needs an explicit empty field or zero count
   image          two generated PNGs (red|blue and blue|red); both left/right answers must match
@@ -100,7 +100,7 @@ def validate_endpoint(base_url: str) -> None:
         raise SystemExit("refusing to send CANARY_API_KEY over cleartext HTTP to a non-loopback host")
 
 
-def post(base: str, body: dict, timeout: float):
+def post(base: str, body: dict, timeout: float, suite_end: float = math.inf):
     headers = {"Content-Type": "application/json"}
     key = os.environ.get("CANARY_API_KEY")
     if key:
@@ -111,6 +111,9 @@ def post(base: str, body: dict, timeout: float):
         headers=headers,
         method="POST",
     )
+    # Last check before the transport opens, after serialization: never start a POST past cutoff.
+    if time.monotonic() >= suite_end:
+        raise ResponseLimit("suite_deadline", "suite deadline reached before the request was sent")
     return OPENER.open(req, timeout=timeout)
 
 
@@ -221,12 +224,24 @@ def request_timeout(args, deadline: float) -> float:
     return max(0.001, min(args.timeout, deadline - time.monotonic()))
 
 
+def thinking_fields(args, on: bool) -> dict:
+    """Request fields selecting thinking on/off for --thinking-control: `kwargs` (llama-server's
+    chat_template_kwargs.enable_thinking, the documented Qwen control), `effort` (OpenAI-style
+    reasoning_effort high/off; not every gateway accepts "off"), or `none` (send nothing; the
+    reasoning-* mode checks are then unverified)."""
+    if args.thinking_control == "kwargs":
+        return {"chat_template_kwargs": {"enable_thinking": on}}
+    if args.thinking_control == "effort":
+        return {"reasoning_effort": "high" if on else "off"}
+    return {}
+
+
 def chat(args, messages, **extra) -> dict:
     body = {"model": args.model, "messages": messages, "max_tokens": extra.pop("max_tokens", 1024)}
     body.update(extra)
     t0 = time.monotonic()
     deadline = request_deadline(args, t0)
-    with wall_clock(args, deadline), post(args.base_url, body, request_timeout(args, deadline)) as resp:
+    with wall_clock(args, deadline), post(args.base_url, body, request_timeout(args, deadline), args.suite_end) as resp:
         data = json.loads(read_body(resp, args, deadline))
     if "error" in data:
         raise RuntimeError(f"endpoint error: {str(data['error'])[:300]}")
@@ -342,7 +357,7 @@ def text_checks(args, results):
     ]
     for name, prompt, oracle in cases:
         def fn(name=name, prompt=prompt, oracle=oracle):
-            data = chat(args, [{"role": "user", "content": prompt}], reasoning_effort="off", max_tokens=200)
+            data = chat(args, [{"role": "user", "content": prompt}], **thinking_fields(args, False), max_tokens=200)
             answer = content_of(data)
             record(results, name, oracle(answer), answer=answer, wall_s=round(data["_wall_s"], 2))
         run_check(results, name, fn)
@@ -379,7 +394,12 @@ def reasoning_checks(args, results):
     )
     for effort in ("off", "high"):
         def fn(effort=effort):
-            data = chat(args, [{"role": "user", "content": question}], reasoning_effort=effort, max_tokens=4096)
+            if args.thinking_control == "none":
+                record(results, f"reasoning-{effort}", False, mode="unverified",
+                       error="--thinking-control none: the mode cannot be requested")
+                return
+            data = chat(args, [{"role": "user", "content": question}], **thinking_fields(args, effort == "high"),
+                        max_tokens=4096)
             msg = message_of(data)
             answer = (msg.get("content") or "").strip()
             thinking = msg.get("reasoning_content") if isinstance(msg.get("reasoning_content"), str) else ""
@@ -430,7 +450,7 @@ def image_check(args, results):
                                                  "Reply exactly in the form 'left: <colour>, right: <colour>'."},
                     ],
                 }],
-                reasoning_effort="off",
+                **thinking_fields(args, False),
                 max_tokens=60,
             )
             answer = content_of(data)
@@ -471,7 +491,7 @@ def long_checks(args, results):
                 half = filler(reps // 2)
                 prompt = (half + f"\nImportant: the secret code is {code}.\n" + half +
                           "\nWhat is the secret code? Reply with the code only.")
-                data = chat(args, [{"role": "user", "content": prompt}], reasoning_effort="off", max_tokens=50)
+                data = chat(args, [{"role": "user", "content": prompt}], **thinking_fields(args, False), max_tokens=50)
                 measured = (data.get("usage") or {}).get("prompt_tokens")
                 answer = content_of(data)
                 attempts.append({"reps": reps, "prompt_tokens": measured, "answer": answer, "found": whole(answer, code),
@@ -511,7 +531,7 @@ def stream_once(args, chars: int) -> dict:
         "max_tokens": args.max_tokens,
         "stream": True,
         "stream_options": {"include_usage": True},
-        "reasoning_effort": "off",
+        **thinking_fields(args, False),
         "cache_prompt": False,
     }
     t0 = time.monotonic()
@@ -521,7 +541,7 @@ def stream_once(args, chars: int) -> dict:
     usage, timings = {}, {}
     chunks = 0
     done = False
-    with wall_clock(args, deadline), post(args.base_url, body, request_timeout(args, deadline)) as resp:
+    with wall_clock(args, deadline), post(args.base_url, body, request_timeout(args, deadline), args.suite_end) as resp:
         for raw in bounded_lines(resp, args, deadline):
             line = raw.decode("utf-8", "replace").strip()
             if line.startswith("event:") and "error" in line:
@@ -805,7 +825,7 @@ def external_resources(html: str) -> list:
 
 def creative_check(args, results):
     def fn():
-        data = chat(args, [{"role": "user", "content": CREATIVE_PROMPT}], reasoning_effort="high", max_tokens=16000)
+        data = chat(args, [{"role": "user", "content": CREATIVE_PROMPT}], **thinking_fields(args, True), max_tokens=16000)
         html = content_of(data)
         fence = re.search(r"```(?:html)?\s*(.*?)```", html, re.DOTALL | re.IGNORECASE)
         if fence:
@@ -863,6 +883,9 @@ def parse_args(argv=None):
     ap.add_argument("--request-deadline", type=float, default=None,
                     help="wall-clock limit per request, seconds (default: --timeout)")
     ap.add_argument("--max-response-bytes", type=int, default=16 * 1024 * 1024)
+    ap.add_argument("--thinking-control", choices=("kwargs", "effort", "none"), default="kwargs",
+                    help="how to request thinking on/off: chat_template_kwargs.enable_thinking (llama-server, "
+                         "default), reasoning_effort high/off, or nothing")
     ap.add_argument("--suite-deadline", type=float, default=3600,
                     help="wall-clock limit for the whole run, seconds; later checks are not started")
     ap.add_argument("--accept-model", action="append", default=[],

@@ -7,7 +7,7 @@ json_float, external_html, relative_script, data_url_html, spaced_word, trailing
 no_timings, no_reasoning_fields, blank_reasoning, huge_body, endless_stream, partial_draft,
 srcset_mixed, srcset_data, srcset_encoded, slow_headers, late_done, off_missing, bool_timings,
 long_line, wrong_model, no_model, js_data, flat_reasoning_off, flat_reasoning_high, contradicted_image,
-svg_namespace, slow_image (appends each POST to <port-file>.posts). Mode "proxy" just records any request it receives to <port-file>.hits.
+svg_namespace, strict_effort (rejects reasoning_effort "off"), slow_image (appends each POST to <port-file>.posts). Mode "proxy" just records any request it receives to <port-file>.hits.
 """
 import base64
 import http.server
@@ -53,6 +53,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if MODE == "tiny_prompt":
             prompt_tokens = 12
         effort = body.get("reasoning_effort")
+        kwargs = body.get("chat_template_kwargs") or {}
+        if "enable_thinking" in kwargs:
+            effort = "high" if kwargs["enable_thinking"] else "off"
+        if MODE == "strict_effort" and body.get("reasoning_effort") == "off":
+            self.send_response(400)
+            self.end_headers()
+            return
         reasoning = ""
         if MODE == "slow_headers":
             time.sleep(5)
