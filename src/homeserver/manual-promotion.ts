@@ -639,6 +639,14 @@ export async function applyManualPromotion(
       const detail = restartError instanceof Error ? restartError.message : String(restartError);
       fail(`FAILED (${msg}) and restart after rollback failed (${detail}) — inspect the service manually`);
     }
+    // A rollback counts as complete only once the restored bytes are live on disk and the
+    // restarted service answers again; otherwise the caller must keep its recovery record.
+    if (deps.readBackConfig() !== configText) {
+      fail(`FAILED (${msg}) and the restored config differs from the backup — inspect the service manually`);
+    }
+    if (!(await serviceAnswers(deps, listTimeoutMs))) {
+      fail(`FAILED (${msg}) and the service did not answer after rollback — inspect the service manually`);
+    }
     throw new PromotionRolledBackError(`FAILED (${msg}) — restored backup and restarted the service`);
   };
 
@@ -696,15 +704,42 @@ export async function recoverInterruptedPromotion(backupPath: string, deps: Prom
   if (deps.readBackConfig() !== expected) fail("recovery: restored bytes differ from the backup");
   const restart = await deps.runCommand(restartCommand);
   if (restart.code !== 0) fail(`recovery: restart command exited ${restart.code}`);
-  const deadline = Date.now() + listTimeoutMs;
-  do {
+  if (!(await serviceAnswers(deps, listTimeoutMs))) {
+    fail("recovery: service did not answer /v1/models within timeout after restart");
+  }
+}
+
+/** Poll /v1/models until it answers (at least one attempt) or the deadline passes. */
+async function serviceAnswers(
+  deps: Pick<PromotionRecoveryDeps, "modelsListed" | "sleep">,
+  timeoutMs: number,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
     try {
       await deps.modelsListed();
-      return;
+      return true;
     } catch {
       // Service still coming up after restart — retry until deadline.
     }
+    if (Date.now() >= deadline) return false;
     await deps.sleep(2000);
-  } while (Date.now() < deadline);
-  fail("recovery: service did not answer /v1/models within timeout after restart");
+  }
+}
+
+/**
+ * A chat warm-up succeeds only on a complete, parsed completion: at least one choice, and when the
+ * response names a model it must be the requested one. HTTP 200 alone is not proof of serving.
+ */
+export function validateChatWarmupResponse(payload: unknown, modelId: string): void {
+  const body = payload as { model?: unknown; choices?: unknown } | null;
+  if (!body || typeof body !== "object") fail("chat warm-up returned no JSON object");
+  if (!Array.isArray(body.choices) || body.choices.length === 0) fail("chat warm-up returned no choices");
+  const first = body.choices[0] as { message?: unknown } | null;
+  if (!first || typeof first !== "object" || !first.message || typeof first.message !== "object") {
+    fail("chat warm-up choice has no message");
+  }
+  if (body.model !== undefined && body.model !== modelId) {
+    fail(`chat warm-up answered as '${String(body.model)}', expected '${modelId}'`);
+  }
 }

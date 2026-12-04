@@ -14,6 +14,7 @@ import {
   parseManualSpec,
   recoverInterruptedPromotion,
   renderManualEntry,
+  validateChatWarmupResponse,
   replaceEntryBlock,
   manualWarmupRequest,
   type ManualPromotionDeps,
@@ -679,7 +680,8 @@ describe("manual-promotion transaction (#217)", () => {
 
   it("restores and restarts when applied bytes differ from the candidate", async () => {
     const { deps, calls, live } = harness(BASE_CONFIG, { corruptReadback: true });
-    await expect(applyManualPromotion(spec(), deps)).rejects.toThrow(/restored backup and restarted/);
+    // The harness corrupts every readback, so the rollback cannot be confirmed either.
+    await expect(applyManualPromotion(spec(), deps)).rejects.toThrow(/restored config differs from the backup/);
     expect(live.text).toBe(BASE_CONFIG);
     expect(calls.commands).toHaveLength(1);
   });
@@ -728,6 +730,45 @@ describe("interrupted promotion recovery (INFER-545)", () => {
     const error = await applyManualPromotion(spec, failedRestart).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(Error);
     expect(error).not.toBeInstanceOf(PromotionRolledBackError);
+  });
+
+  it("keeps a rollback incomplete while the restarted service does not answer", async () => {
+    const files = new Set(["/m/manual-35b.Q4_K_M.gguf", "/m/mmproj-BF16.gguf"]);
+    const live = { text: BASE_CONFIG };
+    const backups = new Map<string, string>();
+    let polls = 0;
+    const deps: ManualPromotionDeps = {
+      readConfig: () => live.text,
+      fileExists: (path) => files.has(path),
+      writeBackup: async (id, content) => void backups.set(id, content),
+      applyConfig: async (content) => void (live.text = content),
+      readBackConfig: () => live.text,
+      restoreBackup: async (id) => void (live.text = backups.get(id) as string),
+      runCommand: async () => ({ code: 0, stdout: "", stderr: "" }),
+      modelsListed: async () => {
+        polls += 1;
+        throw new Error("connection refused");
+      },
+      warmupModel: async () => {},
+      sleep: async () => {},
+      now: () => new Date("2026-09-11T00:00:00.000Z"),
+      listTimeoutMs: 0,
+    };
+    const error = await applyManualPromotion(parseManualSpec(FULL_SPEC_TEXT), deps).catch((e: unknown) => e);
+    expect(error).not.toBeInstanceOf(PromotionRolledBackError);
+    expect(String(error)).toMatch(/did not answer after rollback/);
+    expect(live.text).toBe(BASE_CONFIG);
+    expect(polls).toBe(1);
+  });
+
+  it("accepts only a complete chat completion as a warm-up", () => {
+    const ok = { model: "inkling-2-mini", choices: [{ message: { role: "assistant", content: "hi" } }] };
+    expect(() => validateChatWarmupResponse(ok, "inkling-2-mini")).not.toThrow();
+    expect(() => validateChatWarmupResponse({ choices: [{ message: {} }] }, "inkling-2-mini")).not.toThrow();
+    expect(() => validateChatWarmupResponse(null, "inkling-2-mini")).toThrow(/no JSON object/);
+    expect(() => validateChatWarmupResponse({ choices: [] }, "inkling-2-mini")).toThrow(/no choices/);
+    expect(() => validateChatWarmupResponse({ choices: [{}] }, "inkling-2-mini")).toThrow(/no message/);
+    expect(() => validateChatWarmupResponse({ ...ok, model: "other" }, "inkling-2-mini")).toThrow(/answered as 'other'/);
   });
 
   it("restores the recorded backup, verifies it, restarts and waits for the service", async () => {

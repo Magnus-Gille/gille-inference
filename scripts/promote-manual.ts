@@ -37,6 +37,7 @@ import {
   openSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -52,6 +53,7 @@ import {
   parseManualSpec,
   recoverInterruptedPromotion,
   renderManualEntry,
+  validateChatWarmupResponse,
   type PromotionCommandResult,
 } from "../src/homeserver/manual-promotion.js";
 import { validateSystemOneResponse, type SystemOneRequest } from "../src/homeserver/systemone-request.js";
@@ -136,12 +138,10 @@ async function main(): Promise<void> {
           readConfig: () => readFileSync(CONFIG, "utf8"),
           fileExists: (path) => existsSync(path),
           writeBackup: async (backupId, content) => {
-            // Exclusive create: a backup is never overwritten.
-            writeFileSync(backupFor(backupId), content, {
-              mode: 0o600,
-              flag: "wx",
-            });
-            writeDurably(JOURNAL, `${backupId}\n`);
+            // Exclusive create: a backup is never overwritten. The backup and then the complete
+            // recovery record are durable before the candidate config is applied.
+            writeDurably(backupFor(backupId), content, "wx");
+            publishDurably(JOURNAL, `${backupId}\n`);
             journalled = true;
           },
           applyConfig: installConfigBytes,
@@ -159,8 +159,12 @@ async function main(): Promise<void> {
               signal: AbortSignal.timeout(180_000),
             });
             if (!resp.ok) throw new Error(`warm-up HTTP ${resp.status}`);
+            // Read the whole body under the same timeout: a 200 with a cut-off body is a failure.
+            const payload: unknown = await resp.json();
             if (systemOne) {
-              validateSystemOneWarmupResponse(await resp.json(), modelId, warmup.body);
+              validateSystemOneWarmupResponse(payload, modelId, warmup.body);
+            } else {
+              validateChatWarmupResponse(payload, modelId);
             }
           },
           sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
@@ -199,13 +203,34 @@ function backupFor(backupId: string): string {
   return join(dirname(CONFIG), `${backupId}.yaml`);
 }
 
-function writeDurably(path: string, content: string): void {
-  const fd = openSync(path, "w", 0o600);
+function writeDurably(path: string, content: string, flag: "w" | "wx"): void {
+  const fd = openSync(path, flag, 0o600);
   try {
     writeFileSync(fd, content);
     fsyncSync(fd);
   } finally {
     closeSync(fd);
+  }
+}
+
+/** Write a unique sibling, fsync, rename into place and fsync the directory: never a partial file. */
+function publishDurably(path: string, content: string): void {
+  const sibling = `${path}.${process.pid}-${randomBytes(6).toString("hex")}.new`;
+  try {
+    writeDurably(sibling, content, "wx");
+    renameSync(sibling, path);
+  } finally {
+    try {
+      unlinkSync(sibling);
+    } catch {
+      // Already renamed.
+    }
+  }
+  const dirFd = openSync(dirname(path), "r");
+  try {
+    fsyncSync(dirFd);
+  } finally {
+    closeSync(dirFd);
   }
 }
 
@@ -231,8 +256,11 @@ function acquireLock(): number {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       const owner = Number.parseInt(readFileSync(LOCK, "utf8").trim(), 10);
-      if (attempt === 0 && Number.isInteger(owner) && owner > 0 && !pidAlive(owner)) {
-        console.error(`[promote-manual] removing stale lock of dead pid ${owner}`);
+      const ownerless = !(Number.isInteger(owner) && owner > 0);
+      // A lock without a pid is stale once it is older than the instant between create and write.
+      const stale = ownerless ? Date.now() - statSync(LOCK).mtimeMs > 60_000 : !pidAlive(owner);
+      if (attempt === 0 && stale) {
+        console.error(`[promote-manual] removing stale lock${ownerless ? " without a pid" : ` of dead pid ${owner}`}`);
         unlinkSync(LOCK);
         continue;
       }
