@@ -94,10 +94,13 @@ try:
     u = urlsplit(raw)
     ok = (u.scheme in ("http", "https") and bool(u.hostname) and not u.username and not u.password
           and not u.query and not u.fragment and "@" not in u.netloc and not any(c.isspace() for c in raw))
+    # The relay sends the real key upstream: plaintext http only to a loopback gateway or tunnel.
+    if ok and u.scheme == "http" and u.hostname not in ("127.0.0.1", "localhost", "::1"):
+        ok = False
     u.port  # raises on a malformed port
 except ValueError:
     ok = False
-sys.exit(0 if ok else 1)' || die "set GW to a plain http(s) gateway /v1 base URL (no credentials, query or fragment)"
+sys.exit(0 if ok else 1)' || die "set GW to a plain gateway /v1 base URL: https, or http only on loopback (no credentials, query or fragment)"
   [ -n "$TIMEOUT_BIN" ] || die "need GNU timeout (Linux) or gtimeout (macOS: brew install coreutils)"
   PI_BIN="$(command -v "$PI_BIN")" || die "pi not found; npm i -g @mariozechner/pi-coding-agent or set PI_BIN"
   # Absolute, so the path still resolves after the run changes into the workspace.
@@ -278,12 +281,14 @@ try:
                 ev = json.loads(line)
             except ValueError:
                 continue
+            if isinstance(ev, dict) and ev.get("type") == "turn_start":
+                last_stop = None  # a turn that never closes leaves no stop reason
             if isinstance(ev, dict) and ev.get("type") == "turn_end":
                 msg = ev.get("message")
                 last_stop = msg.get("stopReason") if isinstance(msg, dict) else None
 except OSError:
     pass
-# A zero exit only counts as done when the last turn ended normally.
+# A zero exit only counts as done when the last turn closed with a final answer ("stop").
 if status == "done":
     if last_stop in ("error", "aborted"):
         status = "turn-error"
@@ -291,6 +296,8 @@ if status == "done":
         status = "truncated"
     elif last_stop is None:
         status = "no-turn"
+    elif last_stop != "stop":
+        status = "unfinished"
 meta["runs"].append({
     "run": int(n), "status": status, "exit": int(rc), "started": int(t0), "wall_s": int(t1) - int(t0),
     "last_stop_reason": last_stop,
@@ -341,8 +348,13 @@ cmd_start(){
   mkdir -p "$root"; root="$(cd "$root" && pwd -P)"
   check_outside_repo "$root" "session root"
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  # Atomic, unique allocation: a second start in the same second gets a numeric suffix.
   s="$root/$stamp-$model${name:+-$name}"
-  mkdir -m 700 "$s"
+  local base="$s" i=1
+  until mkdir -m 700 "$s" 2>/dev/null; do
+    i=$((i + 1)); [ "$i" -le 100 ] || die "could not allocate a session directory under $root"
+    s="$base-$i"
+  done
   mkdir -p "$s/workspace" "$s/home/tmp" "$s/pi-agent" "$s/sessions" "$s/runs"
   chmod 700 "$s/pi-agent"
   git -C "$s/workspace" init -q

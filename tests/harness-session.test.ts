@@ -239,6 +239,15 @@ describe("scripts/harness-session.sh", () => {
     expect(metaOf(sessionOf(silent)).runs[0]).toMatchObject({ status: "no-turn", exit: 0 });
   });
 
+  it("treats a final tool-use turn as unfinished and allocates distinct same-second sessions", () => {
+    writeFileSync(`${fakeLog}.stop`, "toolUse\n");
+    const a = run(["start", "--prompt", "hello"]);
+    const b = run(["start", "--prompt", "hello"]);
+    expect(metaOf(sessionOf(a)).runs[0]).toMatchObject({ status: "unfinished", exit: 0 });
+    expect(sessionOf(a)).not.toBe(sessionOf(b));
+    expect(metaOf(sessionOf(b)).runs).toHaveLength(1);
+  });
+
   it("stops pi before releasing the lock when the runner is signalled", async () => {
     writeFileSync(`${fakeLog}.sleep`, "");
     const child = spawn("bash", [SCRIPT, "start", "--prompt", "hello"], {
@@ -308,7 +317,7 @@ describe("scripts/harness-session.sh", () => {
   it("rejects a gateway URL carrying credentials without echoing it", () => {
     const r = run(["start", "--prompt", "x"], { GW: "https://user:s3cret@gateway.invalid/v1?k=v" });
     expect(r.status).toBe(2);
-    expect(r.stderr).toContain("plain http(s)");
+    expect(r.stderr).toContain("plain gateway");
     expect(r.stderr).not.toContain("s3cret");
   });
 
@@ -378,6 +387,7 @@ describe("scripts/harness-session.sh", () => {
   it("refuses to start without a key, a gateway, or a prompt, or with a bad model id", () => {
     expect(run(["start", "--prompt", "x"], { GW_KEY: "" }).stderr).toContain("GW_KEY");
     expect(run(["start", "--prompt", "x"], { GW: "" }).stderr).toContain("set GW");
+    expect(run(["start", "--prompt", "x"], { GW: "http://gateway.invalid/v1" }).stderr).toContain("loopback");
     expect(run(["start"]).stderr).toContain("--prompt");
     expect(run(["start", "--model", "a b", "--prompt", "x"]).stderr).toContain("invalid model");
   });

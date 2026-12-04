@@ -29,6 +29,10 @@ try {
 if (!/^https?:$/.test(upstream.protocol) || upstream.username || upstream.password || upstream.search || upstream.hash) {
   fail("upstream must be a plain http(s) URL");
 }
+// The real key goes upstream: refuse plaintext http to anything but loopback.
+if (upstream.protocol === "http:" && !["127.0.0.1", "localhost", "[::1]"].includes(upstream.hostname)) {
+  fail("plain http is only allowed to a loopback gateway; use https");
+}
 const runnerPid = Number(process.argv[3]);
 if (!Number.isInteger(runnerPid) || runnerPid <= 1) fail("a runner pid is required");
 
