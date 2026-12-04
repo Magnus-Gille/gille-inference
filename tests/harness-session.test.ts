@@ -17,6 +17,7 @@ const fakePiSource = (log: string) => `#!/usr/bin/env bash
 FAKE_PI_LOG='${log}'
 FAKE_PI_EXIT=$(cat "$FAKE_PI_LOG.exit" 2>/dev/null || echo 0)
 FAKE_STOP=$(cat "$FAKE_PI_LOG.stop" 2>/dev/null || echo stop)
+FAKE_TEXT=$(cat "$FAKE_PI_LOG.text" 2>/dev/null || true)
 if [ "\${1:-}" = "--version" ]; then env > "$FAKE_PI_LOG.versionenv.$$"; echo 9.9.9-fake; exit 0; fi
 printf '%s\\n' "$@" > "$FAKE_PI_LOG.args.$$"
 # Like pi: --session <file> appends to that history; otherwise a new file appears in --session-dir.
@@ -31,6 +32,13 @@ cat > "$FAKE_PI_LOG.stdin.$$"
   echo "FUNC=$(type -t leakfn || true)"; env; } > "$FAKE_PI_LOG.env.$$"
 if [ -f "$FAKE_PI_LOG.sleep" ]; then echo '{"type":"turn_start"}'; exec sleep 30; fi
 if [ -f "$FAKE_PI_LOG.nostream" ]; then exit 0; fi
+if [ -f "$FAKE_PI_LOG.turns" ]; then
+  for i in $(seq 1 "$(cat "$FAKE_PI_LOG.turns")"); do
+    echo '{"type":"turn_start"}'
+    echo '{"type":"turn_end","message":{"role":"assistant","content":[],"stopReason":"toolUse","usage":{"input":1,"output":1}},"toolResults":[]}'
+  done
+  exec sleep 30
+fi
 if [ -f "$FAKE_PI_LOG.call" ]; then
   node -e '
     const fs = require("fs");
@@ -51,7 +59,7 @@ fi
 echo '{"type":"session","version":3}'
 echo '{"type":"turn_start"}'
 echo '{"type":"message_update","message":{"role":"assistant","content":[{"type":"text","text":"partial"}]}}'
-echo '{"type":"turn_end","message":{"role":"assistant","content":[],"stopReason":"'"$FAKE_STOP"'","usage":{"input":120,"output":30}},"toolResults":[]}'
+echo '{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"'"$FAKE_TEXT"'"}],"stopReason":"'"$FAKE_STOP"'","usage":{"input":120,"output":30}},"toolResults":[]}'
 echo '{"type":"agent_end","messages":[]}'
 exit $FAKE_PI_EXIT
 `;
@@ -211,6 +219,38 @@ describe("scripts/harness-session.sh", () => {
       { path: "/v1/models", auth: `Bearer ${KEY}` },
     ]);
     expect(readAll(sessionOf(start))).not.toContain(KEY);
+  });
+
+  it("long profile: needs a done criterion, appends it to every prompt, and checks the DONE: answer", () => {
+    expect(run(["start", "--profile", "long", "--prompt", "hello"]).status).not.toBe(0);
+    expect(run(["start", "--done", "tests pass", "--prompt", "hello"]).status).not.toBe(0);
+    expect(run(["start", "--profile", "short", "--done", "x", "--prompt", "hello"]).status).not.toBe(0);
+    writeFileSync(`${fakeLog}.text`, "DONE: ran npm test, all green");
+    const start = run(["start", "--profile", "long", "--done", "npm test passes", "--prompt", "build it"]);
+    expect(start.status, start.stderr).toBe(0);
+    const session = sessionOf(start);
+    expect(metaOf(session)).toMatchObject({ profile: "long", done_criterion: "npm test passes", cap_s: 43200, max_turns: 600 });
+    expect(metaOf(session).runs[0]).toMatchObject({ status: "done" });
+    const prompt = readFileSync(join(session, "runs", "001", "prompt.md"), "utf8");
+    expect(prompt).toContain("build it");
+    expect(prompt).toContain("Done criterion for this task: npm test passes");
+    writeFileSync(`${fakeLog}.text`, "BLOCKED: no network");
+    const blocked = run(["continue", session, "--prompt", "go on"]);
+    expect(blocked.status).not.toBe(0);
+    expect(metaOf(session).runs[1]).toMatchObject({ status: "blocked" });
+    expect(readFileSync(join(session, "runs", "002", "prompt.md"), "utf8")).toContain("npm test passes");
+    writeFileSync(`${fakeLog}.text`, "I think it is fine");
+    expect(run(["continue", session, "--prompt", "again"]).status).not.toBe(0);
+    expect(metaOf(session).runs[2]).toMatchObject({ status: "unverified" });
+  });
+
+  it("stops pi after --max-turns closed turns", () => {
+    writeFileSync(`${fakeLog}.turns`, "5\n");
+    const start = run(["start", "--max-turns", "3", "--prompt", "loop"]);
+    expect(start.status).not.toBe(0);
+    const session = sessionOf(start);
+    expect(metaOf(session).runs[0]).toMatchObject({ status: "turn-cap", turns: 5 });
+    expect(metaOf(session)).toMatchObject({ max_turns: 3, cap_s: 3600 });
   });
 
   it("records a failing pi run as an error and exits non-zero", () => {

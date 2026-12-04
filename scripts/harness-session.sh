@@ -6,11 +6,21 @@
 # pi session, any served model (for example qwen4-35b-a3b), a fresh workspace, and follow-up turns.
 #
 # Usage:
-#   harness-session.sh start [--model ID] [--name NAME] [--cap-s N] [--context N] [--max-tokens N]
+#   harness-session.sh start [--model ID] [--name NAME] [--profile long --done TEXT] [--cap-s N]
+#                            [--max-turns N] [--context N] [--max-tokens N]
 #                            (--context defaults to ctx in deploy/specs/<model>.yaml; required otherwise)
 #                            (--prompt TEXT | --prompt-file FILE)
-#   harness-session.sh continue <session-dir> [--cap-s N] (--prompt TEXT | --prompt-file FILE)
+#   harness-session.sh continue <session-dir> [--cap-s N] [--max-turns N] (--prompt TEXT | --prompt-file FILE)
 #   harness-session.sh show <session-dir>
+#
+# --cap-s bounds one run's wall time (default 3600 s); --max-turns stops pi after N model turns
+# (default unlimited). --profile long is for unattended, overnight tasks: a 12-hour cap per run,
+# at most 600 turns, and a required --done criterion. The criterion is stored in meta.json and
+# appended to every prompt of the session, with an instruction to verify it and end with "DONE:"
+# (status done) or "BLOCKED:" (status blocked); a final answer with neither is "unverified".
+# A `continue` of a long session keeps those defaults. pi streams every model response, so a long
+# turn keeps bytes flowing through proxies; the gateway's own per-call deadline is
+# HOMESERVER_CALL_TIMEOUT_MS.
 #
 # Environment:
 #   GW_KEY                 a real gateway key (required for start/continue). The runner stops
@@ -56,7 +66,7 @@ GW="${GW:-}"
 PI_BIN="${PI_BIN:-pi}"
 
 die(){ echo "harness-session: $*" >&2; exit 2; }
-usage(){ sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage(){ sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || true)"
 
@@ -195,10 +205,32 @@ os.replace(tmp, meta_path)
 PY
 }
 
+# Line filter between pi and the telemetry reader (unbuffered, so it sees events as they arrive):
+# drops per-token message_update events, and after the Nth closed turn (argv[1] > 0) leaves the
+# turn-cap marker and stops pi through its recorded timeout pid.
+EVENT_FILTER='
+import os, signal, sys
+cap, mark, pidfile = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+turns, hit = 0, False
+for line in iter(sys.stdin.readline, ""):
+    if "\"type\":\"message_update\"" in line:
+        continue
+    sys.stdout.write(line); sys.stdout.flush()
+    if cap > 0 and not hit and "\"type\":\"turn_end\"" in line:
+        turns += 1
+        if turns >= cap:
+            hit = True
+            open(mark, "w").close()
+            try:
+                os.kill(int(open(pidfile).read().strip()), signal.SIGTERM)
+            except (OSError, ValueError):
+                pass
+'
+
 # Runs one pi turn-batch (a user prompt until pi stops) inside session dir $1. One run per session
 # at a time: a mkdir lock covers run allocation through the meta.json update.
-run_pi(){ # <session-dir> <cap-s> <continue:0|1>
-  local s="$1" cap="$2" cont="$3" model runs n run t0 t1 rc=0 status
+run_pi(){ # <session-dir> <cap-s> <continue:0|1> <max-turns, 0 = unlimited>
+  local s="$1" cap="$2" cont="$3" maxturns="$4" model runs n run t0 t1 rc=0 status done_text
   check_outside_repo "$s" "session"
   check_outside_repo "$s/workspace" "workspace"
   mkdir "$s/.lock" 2>/dev/null \
@@ -223,6 +255,11 @@ PY
 )"
   run="$runs/$(printf '%03d' "$n")"; mkdir -m 700 "$run"
   printf '%s\n' "$PROMPT_TEXT" > "$run/prompt.md"
+  done_text="$(meta_get "$s" done_criterion 2>/dev/null || true)"
+  if [ -n "$done_text" ]; then
+    printf '\n---\nDone criterion for this task: %s\nKeep working until the criterion is met, check it yourself (run the tests or open the result), then stop with a final message that starts with "DONE:" and says how you verified it. If it cannot be met, stop with a final message that starts with "BLOCKED:" and says why.\n' \
+      "$done_text" >> "$run/prompt.md"
+  fi
   # Resume the exact pi session file recorded after the first run; never let pi start a fresh one.
   local session_args=()
   if [ "$cont" = 1 ]; then
@@ -250,7 +287,7 @@ PY
            "$TIMEOUT_BIN" -k 15 "$cap" "$PI_BIN" --provider m5 --model "$model" \
            --session-dir "$s/sessions" ${session_args[@]+"${session_args[@]}"} --no-extensions --no-skills \
            --no-prompt-templates --no-context-files --print --mode json <"$run/prompt.md" 2>"$run/stderr.log" ) \
-    | awk 'index($0, "\"type\":\"message_update\"") == 0 { print; fflush() }' \
+    | python3 -u -c "$EVENT_FILTER" "$maxturns" "$run/turn-cap" "$PI_PID_FILE" \
     | ( cd "$REPO_ROOT" && exec env -i PATH="$PATH" node --import tsx scripts/pi-benchmark-telemetry.ts \
           --log "$run/events.ndjson" --summary "$run/telemetry.json" ) &
   PIPE_PID=$!
@@ -262,9 +299,11 @@ PY
   [ -n "$(meta_get "$s" pi_session 2>/dev/null || true)" ] || record_pi_session "$s"
   t1=$(date +%s)
   case "$rc" in 0) status=done ;; 124|137) status=wall-cap ;; *) status=error ;; esac
+  [ -e "$run/turn-cap" ] && status=turn-cap
   status="$(python3 - "$s/meta.json" "$run" "$n" "$status" "$rc" "$t0" "$t1" <<'PY'
 import json, os, sys
 meta_path, run, n, status, rc, t0, t1 = sys.argv[1:]
+last_text = ""
 meta = json.load(open(meta_path))
 tel = {}
 try:
@@ -286,6 +325,10 @@ try:
             if isinstance(ev, dict) and ev.get("type") == "turn_end":
                 msg = ev.get("message")
                 last_stop = msg.get("stopReason") if isinstance(msg, dict) else None
+                content = msg.get("content") if isinstance(msg, dict) else None
+                last_text = "".join(b.get("text", "") for b in content
+                                    if isinstance(b, dict) and b.get("type") == "text"
+                                    and isinstance(b.get("text"), str)) if isinstance(content, list) else ""
 except OSError:
     pass
 # A zero exit only counts as done when the last turn closed with a final answer ("stop").
@@ -298,6 +341,13 @@ if status == "done":
         status = "no-turn"
     elif last_stop != "stop":
         status = "unfinished"
+    elif meta.get("done_criterion"):
+        # A session with a done criterion is done only when the agent says it verified it.
+        final = last_text.lstrip()
+        if final.startswith("BLOCKED:"):
+            status = "blocked"
+        elif not final.startswith("DONE:"):
+            status = "unverified"
 meta["runs"].append({
     "run": int(n), "status": status, "exit": int(rc), "started": int(t0), "wall_s": int(t1) - int(t0),
     "last_stop_reason": last_stop,
@@ -315,19 +365,29 @@ PY
 }
 
 cmd_start(){
-  local model="qwen4-35b-a3b" name="" cap=3600 ctx="" maxtok="" root s stamp spec
+  local model="qwen4-35b-a3b" name="" cap="" maxturns="" profile="" done_text="" ctx="" maxtok="" root s stamp spec
   PROMPT_TEXT=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --model) model="${2:?}"; shift 2 ;;
       --name) name="${2:?}"; shift 2 ;;
+      --profile) profile="${2:?}"; shift 2 ;;
+      --done) done_text="${2:?}"; shift 2 ;;
       --cap-s) cap="${2:?}"; shift 2 ;;
+      --max-turns) maxturns="${2:?}"; shift 2 ;;
       --context) ctx="${2:?}"; shift 2 ;;
       --max-tokens) maxtok="${2:?}"; shift 2 ;;
       --prompt|--prompt-file) read_prompt "$1" "${2:?}"; shift 2 ;;
       *) usage ;;
     esac
   done
+  case "$profile" in
+    "") [ -z "$done_text" ] || die "--done needs --profile long" ;;
+    long) [ -n "$done_text" ] || die "--profile long needs --done <criterion>: how the agent can tell it is finished" ;;
+    *) die "unknown profile '$profile' (known: long)" ;;
+  esac
+  [ -n "$cap" ] || { [ "$profile" = long ] && cap=43200 || cap=3600; }
+  [ -n "$maxturns" ] || { [ "$profile" = long ] && maxturns=600 || maxturns=0; }
   preflight
   [[ "$model" =~ ^[A-Za-z0-9._:-]+$ ]] || die "invalid model id '$model'"
   [[ -z "$name" || "$name" =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid name '$name'"
@@ -342,6 +402,7 @@ cmd_start(){
   # would leave pi no room to compact before the server refuses the next turn.
   [ -n "$maxtok" ] || maxtok=$(( ctx / 4 < 32768 ? ctx / 4 : 32768 ))
   positive_int --cap-s "$cap"; positive_int --max-tokens "$maxtok"
+  [ "$maxturns" = 0 ] || positive_int --max-turns "$maxturns"
   [ "$maxtok" -le $(( ctx / 4 )) ] || die "--max-tokens must be at most a quarter of the context window ($(( ctx / 4 )))"
   root="${HARNESS_SESSION_ROOT:-$HOME/harness-sessions}"
   check_outside_repo "$root" "session root"   # before mkdir, so a refused root is never created
@@ -359,36 +420,43 @@ cmd_start(){
   chmod 700 "$s/pi-agent"
   git -C "$s/workspace" init -q
   local piver; piver="$(pi_env "$s" "$PI_BIN" --version 2>&1 </dev/null | head -n 1)"; [ -n "$piver" ] || piver=unknown
-  python3 - "$s/meta.json" "$model" "$GW" "$ctx" "$maxtok" "$piver" "$stamp" <<'PY'
+  python3 - "$s/meta.json" "$model" "$GW" "$ctx" "$maxtok" "$piver" "$stamp" "$profile" "$done_text" "$cap" "$maxturns" <<'PY'
 import json, sys
-path, model, gw, ctx, maxtok, piver, stamp = sys.argv[1:]
+path, model, gw, ctx, maxtok, piver, stamp, profile, done, cap, maxturns = sys.argv[1:]
 json.dump({"schema": 1, "harness": "pi", "harness_version": piver, "model": model, "gateway": gw,
            "context": int(ctx), "max_tokens": int(maxtok), "created": stamp,
+           "profile": profile or None, "done_criterion": done or None,
+           "cap_s": int(cap), "max_turns": int(maxturns),
            "runs": []}, open(path, "w"), indent=2)
 PY
   echo "$s"
-  run_pi "$s" "$cap" 0
+  run_pi "$s" "$cap" 0 "$maxturns"
 }
 
 cmd_continue(){
-  local s="${1:-}" cap=3600; [ -n "$s" ] || usage; shift
+  local s="${1:-}" cap="" maxturns=""; [ -n "$s" ] || usage; shift
   [ -f "$s/meta.json" ] || die "not a session directory: $s"
   s="$(cd "$s" && pwd -P)"
   PROMPT_TEXT=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --cap-s) cap="${2:?}"; shift 2 ;;
+      --max-turns) maxturns="${2:?}"; shift 2 ;;
       --prompt|--prompt-file) read_prompt "$1" "${2:?}"; shift 2 ;;
       *) usage ;;
     esac
   done
   preflight
+  # Defaults come from the session (a long session stays long); older sessions have none.
+  [ -n "$cap" ] || cap="$(meta_get "$s" cap_s 2>/dev/null || true)"; [ -n "$cap" ] || cap=3600
+  [ -n "$maxturns" ] || maxturns="$(meta_get "$s" max_turns 2>/dev/null || true)"; [ -n "$maxturns" ] || maxturns=0
   positive_int --cap-s "$cap"
+  [ "$maxturns" = 0 ] || positive_int --max-turns "$maxturns"
   # A session stays bound to the gateway it started with: a key for another gateway must never be
   # paired with this session's history (destination eligibility).
   [ "$(meta_get "$s" gateway)" = "$GW" ] \
     || die "GW differs from the gateway this session started with (see meta.json); refusing to continue"
-  run_pi "$s" "$cap" 1
+  run_pi "$s" "$cap" 1 "$maxturns"
 }
 
 cmd_show(){
@@ -396,7 +464,10 @@ cmd_show(){
   python3 - "$s/meta.json" <<'PY'
 import json, sys
 m = json.load(open(sys.argv[1]))
-print(f"{m['harness']} {m['harness_version']}  model={m['model']}")
+print(f"{m['harness']} {m['harness_version']}  model={m['model']}"
+      + (f"  profile={m['profile']}" if m.get("profile") else ""))
+if m.get("done_criterion"):
+    print(f"  done when: {m['done_criterion']}")
 tot_p = tot_c = 0
 for r in m["runs"]:
     tot_p += r.get("prompt_tokens") or 0; tot_c += r.get("completion_tokens") or 0
