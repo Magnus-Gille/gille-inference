@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-import { armConstructs, cppCaseArms, lexCpp, pythonDictLiteralValue } from "./source-structure.js";
+import { armConstructs, cppCaseArms, cppClassBodies, hasCall, lexCpp, pythonDictLiteralValue } from "./source-structure.js";
 
 interface ArchivedReleaseInspection {
   schemaVersion: number;
@@ -123,6 +123,15 @@ export const DRAFT_MTP_CASE_CONSTRUCTS_DRAFTER: SourcePattern = {
     ),
 };
 
+/** The draft-mtp drafter's own definition calls `llama_model_n_layer_nextn(...)` (reads the MTP head). */
+export const DRAFT_MTP_READS_NEXTN_LAYERS: SourcePattern = {
+  description: "common_speculative_impl_draft_mtp calls llama_model_n_layer_nextn",
+  test: (source) =>
+    cppClassBodies(lexCpp(source), "common_speculative_impl_draft_mtp").some((body) =>
+      hasCall(body, "llama_model_n_layer_nextn")
+    ),
+};
+
 function requirements(architecture: string, family: ArchitectureFamily): ArchitectureSupport {
   const { ggufArch, runtimeName, converterClass, converterFile, runtimeClass, modelFile } = family;
   const mtpSpeculativeTokens = family.mtpSpeculativeTokens ?? [
@@ -223,10 +232,10 @@ export const FAMILIES: readonly ArchitectureFamily[] = [
     converterFile: "conversion/qwen4exp.py",
     runtimeClass: "llama_model_qwen4exp",
     modelFile: "src/models/qwen4exp.cpp",
-    // The pattern proves the draft-mtp case itself builds the drafter; the layer-count query
-    // proves the drafter reads the model's MTP head.
-    mtpSpeculativeTokens: ["common_speculative_impl_draft_mtp", "llama_model_n_layer_nextn"],
-    mtpSpeculativePatterns: [DRAFT_MTP_CASE_CONSTRUCTS_DRAFTER],
+    // The patterns prove the draft-mtp case itself builds the drafter and that the drafter's own
+    // definition queries the model's MTP layer count.
+    mtpSpeculativeTokens: ["common_speculative_impl_draft_mtp"],
+    mtpSpeculativePatterns: [DRAFT_MTP_CASE_CONSTRUCTS_DRAFTER, DRAFT_MTP_READS_NEXTN_LAYERS],
   },
 ];
 

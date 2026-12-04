@@ -115,6 +115,7 @@ describe("release-canary-suite", () => {
     ["no_reasoning_fields", "reasoning-off"],
     ["no_reasoning_fields", "reasoning-high"],
     ["blank_reasoning", "reasoning-high"],
+    ["off_missing", "reasoning-off"],
   ])("does not certify a reasoning mode without evidence (%s -> %s)", async (mode, check) => {
     const url = await startStub(mode);
     const run = runSuite(url, ["--only", "reasoning"]);
@@ -127,6 +128,32 @@ describe("release-canary-suite", () => {
     const run = runSuite(url, ["--only", "text", "--max-response-bytes", "1048576"]);
     expect(run.byName["text-arith"]?.passed).toBe(false);
     expect(run.byName["text-arith"]?.limit).toBe("total_bytes");
+  });
+
+  it.each([
+    ["slow_headers", ["--only", "text"], "text-arith"],
+    ["late_done", ["--only", "speed", "--speed-prompts", "100"], "speed-100"],
+  ])("enforces the wall-clock deadline across the whole exchange (%s)", async (mode, flags, check) => {
+    const url = await startStub(mode);
+    const started = Date.now();
+    const run = runSuite(url, [...flags, "--request-deadline", "1"]);
+    expect(run.byName[check]?.passed).toBe(false);
+    expect(run.byName[check]?.limit).toBe("deadline");
+    expect(Date.now() - started).toBeLessThan(20000);
+  });
+
+  it("caps a complete SSE line that crosses the limit in its final chunk", async () => {
+    const url = await startStub("long_line");
+    const run = runSuite(url, ["--only", "speed", "--speed-prompts", "100", "--max-line-bytes", "2048"]);
+    expect(run.byName["speed-100"]?.passed).toBe(false);
+    expect(run.byName["speed-100"]?.limit).toBe("line_bytes");
+  });
+
+  it("rejects boolean throughput telemetry", async () => {
+    const url = await startStub("bool_timings");
+    const run = runSuite(url, ["--only", "speed", "--speed-prompts", "100"]);
+    expect(run.byName["speed-100"]?.passed).toBe(false);
+    expect(run.byName["speed-100"]?.decode_tps_median).toBeNull();
   });
 
   it("bounds an endless stream by the request deadline", async () => {
@@ -144,6 +171,7 @@ describe("release-canary-suite", () => {
     ["data_url_html", true],
     ["srcset_mixed", false],
     ["srcset_data", true],
+    ["srcset_encoded", false],
   ])("screens generated HTML for second-file or network resources (%s -> %s)", async (mode, passes) => {
     const url = await startStub(mode);
     const run = runSuite(url, ["--only", "creative", "--creative-out", join(dir!, "tree.html")]);
@@ -186,6 +214,7 @@ describe("release-canary-suite", () => {
 
   it.each([
     [["--speed-reps", "0"]],
+    [["--speed-prompts", "8"]],
     [["--only", "text,speeed"]],
     [["--only", "creative"]],
     [["--only", "text,reasoning,image,long,speed,creative"]],

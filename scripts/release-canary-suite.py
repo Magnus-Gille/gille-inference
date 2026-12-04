@@ -14,7 +14,8 @@ silent PASS.
 Checks (PASS/FAIL, raw answers kept in results.json):
   text-*         short prompts with whole-answer oracles (arithmetic, Swedish, strict JSON types)
   reasoning-*    one arithmetic question with reasoning_effort off and high; the answer and the mode
-                 are scored separately, and high needs observable reasoning (text or token count)
+                 are scored separately; high needs observable reasoning (non-blank text or a
+                 positive token count) and off needs an explicit empty field or zero count
   image          two generated PNGs (red|blue and blue|red); both left/right answers must match
   long-<N>k      a random needle at 50 % depth; the prompt is calibrated against the endpoint's
                  reported prompt_tokens and the PASS requires the measured size within tolerance
@@ -40,15 +41,19 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
+import html as htmllib
 import ipaddress
 import json
 import math
 import os
 import random
 import re
+import signal
 import statistics
 import struct
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -133,20 +138,47 @@ def read_body(resp, args, deadline: float) -> bytes:
 
 
 def bounded_lines(resp, args, deadline: float):
-    """Yield complete lines of a streamed body, enforcing the per-line cap as well."""
+    """Yield complete lines of a streamed body; every line, complete or partial, is held to the cap."""
     buf = b""
+
+    def checked(line: bytes) -> bytes:
+        if len(line.rstrip(b"\r\n")) > args.max_line_bytes:
+            raise ResponseLimit("line_bytes", f"an SSE line longer than {args.max_line_bytes} bytes")
+        return line
+
     for chunk in bounded_chunks(resp, args, deadline):
         buf += chunk
         while True:
             nl = buf.find(b"\n")
             if nl < 0:
                 break
-            yield buf[:nl + 1]
+            yield checked(buf[:nl + 1])
             buf = buf[nl + 1:]
-        if len(buf) > args.max_line_bytes:
-            raise ResponseLimit("line_bytes", f"an SSE line longer than {args.max_line_bytes} bytes")
+        checked(buf)
     if buf:
-        yield buf
+        yield checked(buf)
+
+
+@contextlib.contextmanager
+def wall_clock(args, deadline: float):
+    """Hard wall-clock limit for one whole HTTP exchange (connect, headers, body). SIGALRM
+    interrupts any blocking socket call, so slow headers or a trickling body cannot hold the run
+    past the deadline; the socket timeout alone only bounds inactivity."""
+    if not hasattr(signal, "setitimer") or threading.current_thread() is not threading.main_thread():
+        raise RuntimeError("the request deadline needs SIGALRM on the main thread (POSIX)")
+
+    def on_alarm(signum, frame):
+        raise ResponseLimit("deadline", f"request took longer than {args.request_deadline:g} s")
+
+    previous = signal.signal(signal.SIGALRM, on_alarm)
+    signal.setitimer(signal.ITIMER_REAL, max(0.001, deadline - time.monotonic()))
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    if time.monotonic() > deadline:
+        raise ResponseLimit("deadline", f"request took longer than {args.request_deadline:g} s")
 
 
 def request_timeout(args, deadline: float) -> float:
@@ -158,7 +190,7 @@ def chat(args, messages, **extra) -> dict:
     body.update(extra)
     t0 = time.monotonic()
     deadline = t0 + args.request_deadline
-    with post(args.base_url, body, request_timeout(args, deadline)) as resp:
+    with wall_clock(args, deadline), post(args.base_url, body, request_timeout(args, deadline)) as resp:
         data = json.loads(read_body(resp, args, deadline))
     if "error" in data:
         raise RuntimeError(f"endpoint error: {str(data['error'])[:300]}")
@@ -271,8 +303,7 @@ def reasoning_checks(args, results):
         "A train leaves at 09:47 and the trip takes 2 hours 38 minutes. "
         "At what time does it arrive? Answer as HH:MM only."
     )
-    channel = {"proven": False}  # set when the high run shows the endpoint reports reasoning at all
-    for effort in ("high", "off"):
+    for effort in ("off", "high"):
         def fn(effort=effort):
             data = chat(args, [{"role": "user", "content": question}], reasoning_effort=effort, max_tokens=4096)
             msg = message_of(data)
@@ -283,14 +314,12 @@ def reasoning_checks(args, results):
             evidence = reasoning_evidence(data)
             if effort == "high":
                 mode = "conforms" if evidence == "present" else "unverified"
-                channel["proven"] = evidence == "present"
             elif evidence == "present" or "<think" in answer.lower():
                 mode = "violated"
-            elif evidence == "absent" or channel["proven"]:
-                # An explicit empty field/zero count, or silence from a channel the high run proved.
-                mode = "conforms"
             else:
-                mode = "unverified"
+                # Off needs this response's own explicit evidence: an empty reasoning field or a
+                # zero reasoning-token count. Missing telemetry is unverified, never conforming.
+                mode = "conforms" if evidence == "absent" else "unverified"
             record(
                 results,
                 f"reasoning-{effort}",
@@ -416,7 +445,7 @@ def stream_once(args, chars: int) -> dict:
     usage, timings = {}, {}
     chunks = 0
     done = False
-    with post(args.base_url, body, request_timeout(args, deadline)) as resp:
+    with wall_clock(args, deadline), post(args.base_url, body, request_timeout(args, deadline)) as resp:
         for raw in bounded_lines(resp, args, deadline):
             line = raw.decode("utf-8", "replace").strip()
             if line.startswith("event:") and "error" in line:
@@ -443,6 +472,8 @@ def stream_once(args, chars: int) -> dict:
                     last = now
     if not done:
         raise RuntimeError("stream ended without [DONE]")
+    if time.monotonic() > deadline:
+        raise ResponseLimit("deadline", f"[DONE] arrived after {args.request_deadline:g} s")
     if first is None:
         raise RuntimeError("stream produced no content")
     completion = usage.get("completion_tokens")
@@ -451,7 +482,8 @@ def stream_once(args, chars: int) -> dict:
     # are skewed by multi-token first chunks and buffered delivery, so they are reported apart as an
     # end-to-end rate (all completion tokens over request start to last content).
     server_tps = timings.get("predicted_per_second")
-    if isinstance(server_tps, (int, float)) and math.isfinite(server_tps) and server_tps > 0:
+    if isinstance(server_tps, (int, float)) and not isinstance(server_tps, bool) and math.isfinite(server_tps) \
+            and server_tps > 0:
         decode_tps, source = float(server_tps), "server-timings"
     else:
         decode_tps, source = None, "unavailable"
@@ -468,10 +500,15 @@ def stream_once(args, chars: int) -> dict:
         "decode_source": source,
         "chunks_per_s": round((chunks - 1) / span, 2) if span and chunks > 1 else None,
         "end_to_end_tokens_per_s": round(e2e, 2) if e2e else None,
-        "prefill_tps_server": timings.get("prompt_per_second"),
+        "prefill_tps_server": number_or_none(timings.get("prompt_per_second")),
         "draft_n": timings.get("draft_n"),
         "draft_n_accepted": timings.get("draft_n_accepted"),
     }
+
+
+def number_or_none(value):
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    return value if ok else None
 
 
 def is_count(value) -> bool:
@@ -479,6 +516,7 @@ def is_count(value) -> bool:
 
 
 SPEED_MIN_TOLERANCE = 8  # tokens; the relative tolerance applies above 8 / --long-tolerance tokens
+SPEED_MIN_SIZE = 32      # smallest speed bucket: the 8-token floor stays within 25 % of the target
 
 
 def speed_tolerance(args, size: int) -> float:
@@ -634,7 +672,9 @@ def inline_only(url: str) -> bool:
 def external_resources(html: str) -> list:
     found = {m.group(0).lower() for m in EXTERNAL_MARKERS.finditer(html)}
     for match in list(RESOURCE_ATTR.finditer(html)) + list(CSS_URL.finditer(html)):
-        value = match.group(match.lastindex).strip("\"'").strip()
+        # Attribute values are HTML-decoded first, as the browser does (an encoded comma separates
+        # srcset candidates).
+        value = htmllib.unescape(match.group(match.lastindex).strip("\"'")).strip()
         attr = match.group(1).lower() if match.re is RESOURCE_ATTR else "url"
         urls = srcset_urls(value) if attr == "srcset" else [value]
         if any(u and not inline_only(u) for u in urls):
@@ -725,6 +765,8 @@ def parse_args(argv=None):
         raise SystemExit("--long-tolerance must be between 0 and 1")
     args.long_sizes = positive_ints(args.long_k, "--long-k")
     args.speed_sizes = positive_ints(args.speed_prompts, "--speed-prompts")
+    if min(args.speed_sizes) < SPEED_MIN_SIZE:
+        raise SystemExit(f"--speed-prompts sizes must be >= {SPEED_MIN_SIZE} tokens")
     validate_endpoint(args.base_url)
     return args
 

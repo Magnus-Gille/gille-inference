@@ -5,7 +5,8 @@ argv: <port-file> <mode>. Binds an ephemeral loopback port and writes it to <por
 Modes: good, reversed_image, constant_image, no_reasoning, stream_error, no_done, tiny_prompt,
 json_float, external_html, relative_script, data_url_html, spaced_word, trailing_dots, extra_digit,
 no_timings, no_reasoning_fields, blank_reasoning, huge_body, endless_stream, partial_draft,
-srcset_mixed, srcset_data. Mode "proxy" just records any request it receives to <port-file>.hits.
+srcset_mixed, srcset_data, srcset_encoded, slow_headers, late_done, off_missing, bool_timings,
+long_line. Mode "proxy" just records any request it receives to <port-file>.hits.
 """
 import base64
 import http.server
@@ -52,6 +53,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             prompt_tokens = 12
         effort = body.get("reasoning_effort")
         reasoning = ""
+        if MODE == "slow_headers":
+            time.sleep(5)
         if MODE == "huge_body" and not body.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -93,13 +96,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "relative_script": '<script src="tree.js"></script><img src="star.png">',
                 "data_url_html": "<style>body{background:url(\"data:image/png;base64,AAAA\")}</style>",
                 "srcset_mixed": '<img srcset="data:image/png;base64,AA,BB 1x, star.png 2x">',
+                "srcset_encoded": '<img srcset="data:image/png;base64,AA 1x&#44; star.png 2x">',
                 "srcset_data": '<img srcset="data:image/png;base64,AA,BB 1x, data:image/png;base64,CC 2x">',
             }.get(MODE, "")
             answer = f"```html\n<!doctype html><html>{ext}<canvas></canvas></html>\n```"
         else:
             answer = "ok"
         message = {"content": answer, "reasoning_content": reasoning}
-        if MODE == "no_reasoning_fields":
+        if MODE == "no_reasoning_fields" or (MODE == "off_missing" and effort == "off"):
             del message["reasoning_content"]
         self.send_json({
             "choices": [{"message": message}],
@@ -131,6 +135,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             del tail["timings"]
         if MODE == "partial_draft":
             del tail["timings"]["draft_n_accepted"]
+        if MODE == "bool_timings":
+            tail["timings"]["predicted_per_second"] = True
+        if MODE == "long_line":
+            tail["pad"] = "x" * 3000
+        if MODE == "late_done":
+            self.wfile.write(f"data: {json.dumps(tail)}\n\n".encode())
+            self.wfile.flush()
+            time.sleep(3)
+            self.wfile.write(b"data: [DONE]\n\n")
+            return
         self.wfile.write(f"data: {json.dumps(tail)}\n\n".encode())
         if MODE != "no_done":
             self.wfile.write(b"data: [DONE]\n\n")

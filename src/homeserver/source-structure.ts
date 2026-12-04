@@ -9,16 +9,31 @@ export interface Token {
   text: string;
   /** For Python string tokens: the literal's value when it is a plain (non-f, non-bytes) string. */
   value?: string;
+  /** C++: inside a preprocessor conditional. */
+  conditional?: boolean;
+  /** Python: the first token of a logical line that starts in column 0 (module scope). */
+  col0?: boolean;
 }
 
 const CPP_PUNCT = ["::", "->", "<<=", ">>=", "...", "&&", "||", "==", "!=", "<=", ">=", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="];
 
-/** Tokenise C++: comments, string/char literals (including raw strings) and preprocessor lines are not code. */
+/**
+ * Tokenise C++: comments, string/char literals (including raw strings) and preprocessor lines are
+ * not code. Code inside `#if 0` (up to its `#else`/`#elif`/`#endif`) is dropped; any other code
+ * under a preprocessor conditional is kept but marked `conditional`, so a check can refuse to
+ * count it as unconditional evidence.
+ */
 export function lexCpp(source: string): Token[] {
   const tokens: Token[] = [];
+  // One entry per open #if: whether the current branch is compiled out.
+  const conditionals: { inactive: boolean }[] = [];
+  const inactive = () => conditionals.some((c) => c.inactive);
   let i = 0;
   let lineStart = true;
   const n = source.length;
+  const push = (t: Token) => {
+    if (!inactive()) tokens.push(conditionals.length > 0 ? { ...t, conditional: true } : t);
+  };
   while (i < n) {
     const c = source[i]!;
     if (c === "\n") {
@@ -32,9 +47,22 @@ export function lexCpp(source: string): Token[] {
     }
     if (lineStart && c === "#") {
       // Preprocessor directive, including backslash continuations.
+      const start = i;
       while (i < n && source[i] !== "\n") {
         if (source[i] === "\\" && source[i + 1] === "\n") i += 2;
         else i++;
+      }
+      const directive = source.slice(start + 1, i).replace(/\/\/.*$|\/\*.*?\*\//g, "").trim();
+      const word = /^(\w+)\s*(.*)$/s.exec(directive);
+      const kind = word?.[1] ?? "";
+      if (kind === "if" || kind === "ifdef" || kind === "ifndef") {
+        conditionals.push({ inactive: kind === "if" && /^0+$/.test(word![2]!.trim()) });
+      } else if ((kind === "else" || kind === "elif" || kind === "elifdef" || kind === "elifndef") && conditionals.length) {
+        const top = conditionals[conditionals.length - 1]!;
+        // The branch after `#if 0` may compile; it stays conditional.
+        top.inactive = false;
+      } else if (kind === "endif") {
+        conditionals.pop();
       }
       continue;
     }
@@ -53,7 +81,7 @@ export function lexCpp(source: string): Token[] {
       const close = `)${raw[1]}"`;
       const end = source.indexOf(close, i + raw[0].length);
       i = end < 0 ? n : end + close.length;
-      tokens.push({ kind: "str", text: '""' });
+      push({ kind: "str", text: '""' });
       continue;
     }
     const prefixed = /^(?:u8|u|U|L)(?=["'])/.exec(source.slice(i, i + 3));
@@ -63,122 +91,220 @@ export function lexCpp(source: string): Token[] {
       let j = start + 1;
       while (j < n && source[j] !== quote && source[j] !== "\n") j += source[j] === "\\" ? 2 : 1;
       i = j + 1;
-      tokens.push({ kind: quote === '"' ? "str" : "num", text: quote === '"' ? '""' : "'c'" });
+      push({ kind: quote === '"' ? "str" : "num", text: quote === '"' ? '""' : "'c'" });
       continue;
     }
     const name = /^[A-Za-z_][A-Za-z0-9_]*/.exec(source.slice(i, i + 256));
     if (name) {
-      tokens.push({ kind: "name", text: name[0] });
+      push({ kind: "name", text: name[0] });
       i += name[0].length;
       continue;
     }
     const num = /^\.?[0-9](?:[0-9A-Za-z_.']|[eEpP][+-])*/.exec(source.slice(i, i + 128));
     if (num) {
-      tokens.push({ kind: "num", text: num[0] });
+      push({ kind: "num", text: num[0] });
       i += num[0].length;
       continue;
     }
     const punct = CPP_PUNCT.find((p) => source.startsWith(p, i)) ?? c;
-    tokens.push({ kind: "op", text: punct });
+    push({ kind: "op", text: punct });
     i += punct.length;
   }
   return tokens;
 }
 
-function matching(tokens: Token[], open: number): number {
-  const pairs: Record<string, string> = { "(": ")", "[": "]", "{": "}" };
-  const closeText = pairs[tokens[open]!.text]!;
-  const openText = tokens[open]!.text;
-  let depth = 0;
-  for (let k = open; k < tokens.length; k++) {
-    const t = tokens[k]!;
-    if (t.kind !== "op") continue;
-    if (t.text === openText) depth++;
-    else if (t.text === closeText && --depth === 0) return k;
+const OPENERS = new Set(["(", "[", "{"]);
+const CLOSERS = new Set([")", "]", "}"]);
+
+/** The whole case expression is one identifier, optionally qualified (`a::b::LABEL`). */
+function isQualifiedLabel(expr: Token[], label: string): boolean {
+  if (expr.length === 0 || expr[expr.length - 1]!.text !== label) return false;
+  let k = expr[0]!.text === "::" ? 1 : 0;
+  for (; k < expr.length; k += 2) {
+    if (expr[k]!.kind !== "name") return false;
+    if (k + 1 < expr.length && expr[k + 1]!.text !== "::") return false;
   }
-  return -1;
+  return true;
 }
 
 /**
- * Token ranges of every arm labelled `case <label>:` in every `switch` statement. An arm runs
- * from its label to the next label of the same switch (at the switch body's own brace depth) or
- * to the switch's closing brace, so code after the switch never belongs to its last arm. Labels
- * of nested switches are not peers. An unbalanced switch yields no arms (fail closed).
+ * Token ranges of every arm labelled `case <label>:` in every `switch` statement, found in one
+ * linear pass. An arm runs from its label to the next label of the same switch (at the switch
+ * body's own depth) or to the switch's closing brace, so code after the switch never belongs to
+ * its last arm, and labels of nested switches are not peers. The case expression must be exactly
+ * the (optionally qualified) enumerator. Unbalanced input yields only the arms that closed.
  */
 export function cppCaseArms(tokens: Token[], label: string): Token[][] {
   const arms: Token[][] = [];
-  for (let s = 0; s < tokens.length; s++) {
-    if (tokens[s]!.kind !== "name" || tokens[s]!.text !== "switch" || tokens[s + 1]?.text !== "(") continue;
-    const condEnd = matching(tokens, s + 1);
-    if (condEnd < 0 || tokens[condEnd + 1]?.text !== "{") continue;
-    const bodyStart = condEnd + 1;
-    const bodyEnd = matching(tokens, bodyStart);
-    if (bodyEnd < 0) continue;
-    // Peer labels: `case ... :` / `default :` at relative depth 0, skipping nested switch bodies.
-    const labels: { at: number; after: number; isTarget: boolean }[] = [];
-    let depth = 0;
-    for (let k = bodyStart + 1; k < bodyEnd; k++) {
-      const t = tokens[k]!;
-      if (t.kind === "op" && (t.text === "{" || t.text === "(" || t.text === "[")) depth++;
-      else if (t.kind === "op" && (t.text === "}" || t.text === ")" || t.text === "]")) depth--;
-      else if (depth === 0 && t.kind === "name" && (t.text === "case" || t.text === "default")) {
-        let colon = k + 1;
-        while (colon < bodyEnd && !(tokens[colon]!.kind === "op" && tokens[colon]!.text === ":")) colon++;
-        const labelTokens = tokens.slice(k + 1, colon).map((x) => x.text);
-        const isTarget =
-          t.text === "case" &&
-          (labelTokens.join("") === label || labelTokens.join("").endsWith(`::${label}`));
-        labels.push({ at: k, after: colon + 1, isTarget });
-        k = colon;
+  interface Frame {
+    bodyDepth: number;
+    labels: { at: number; after: number; isTarget: boolean }[];
+  }
+  const frames: Frame[] = [];
+  let depth = 0;
+  let pendingSwitch: number | null = null; // depth of a `switch` keyword awaiting its body
+  for (let k = 0; k < tokens.length; k++) {
+    const t = tokens[k]!;
+    if (t.kind === "op" && OPENERS.has(t.text)) {
+      if (t.text === "{" && pendingSwitch === depth) {
+        frames.push({ bodyDepth: depth + 1, labels: [] });
+        pendingSwitch = null;
       }
+      depth++;
+      continue;
     }
-    labels.forEach((l, idx) => {
-      if (!l.isTarget) return;
-      const end = idx + 1 < labels.length ? labels[idx + 1]!.at : bodyEnd;
-      arms.push(tokens.slice(l.after, end));
-    });
+    if (t.kind === "op" && CLOSERS.has(t.text)) {
+      depth--;
+      const top = frames[frames.length - 1];
+      if (t.text === "}" && top && depth === top.bodyDepth - 1) {
+        frames.pop();
+        top.labels.forEach((l, idx) => {
+          if (!l.isTarget) return;
+          const end = idx + 1 < top.labels.length ? top.labels[idx + 1]!.at : k;
+          arms.push(tokens.slice(l.after, end));
+        });
+      }
+      continue;
+    }
+    if (t.kind === "op" && t.text === ";" && pendingSwitch === depth) pendingSwitch = null;
+    if (t.kind !== "name") continue;
+    if (t.text === "switch") {
+      pendingSwitch = depth;
+      continue;
+    }
+    const top = frames[frames.length - 1];
+    if ((t.text === "case" || t.text === "default") && top && depth === top.bodyDepth) {
+      let colon = k + 1;
+      while (colon < tokens.length && !(tokens[colon]!.kind === "op" && tokens[colon]!.text === ":")) colon++;
+      const isTarget = t.text === "case" && isQualifiedLabel(tokens.slice(k + 1, colon), label);
+      top.labels.push({ at: k, after: colon + 1, isTarget });
+      k = colon;
+    }
   }
   return arms;
 }
 
 const EXIT_KEYWORDS = new Set(["break", "return", "continue", "throw", "goto", "co_return"]);
+const UNEVALUATED = new Set(["decltype", "sizeof", "noexcept", "typeid", "alignof", "requires", "static_assert"]);
 
-/**
- * True when the arm, before its first exit keyword (any `break`/`return`/`continue`/`throw`/
- * `goto`, conservatively including nested ones), contains the call
- * `std::make_unique<className>(`.
- */
-export function armConstructs(arm: Token[], className: string): boolean {
+function constructionAt(tokens: Token[], k: number, className: string): boolean {
   const want = ["std", "::", "make_unique", "<", className, ">", "("];
-  for (let k = 0; k < arm.length; k++) {
-    if (arm[k]!.kind === "name" && EXIT_KEYWORDS.has(arm[k]!.text)) return false;
-    if (want.every((w, off) => arm[k + off]?.text === w)) return true;
+  return want.every((w, off) => tokens[k + off]?.text === w) && want.every((_, off) => !tokens[k + off]!.conditional);
+}
+
+/** True when token `k` sits inside an unevaluated operand such as `decltype(...)` or `sizeof(...)`. */
+function unevaluated(tokens: Token[], k: number): boolean {
+  let depth = 0;
+  for (let j = k - 1; j >= 0; j--) {
+    const t = tokens[j]!.text;
+    if (t === ")") depth++;
+    else if (t === "(") {
+      if (depth === 0) {
+        if (UNEVALUATED.has(tokens[j - 1]?.text ?? "")) return true;
+      } else depth--;
+    } else if (t === "{" || t === "}" || t === ";") return false;
   }
   return false;
 }
 
-/** Tokenise Python enough to read literals: comments, strings (all prefixes, triple quotes), brackets. */
+/**
+ * True when the arm evaluates `std::make_unique<className>(...)` unconditionally before it exits:
+ * in a statement before the first exit keyword (any `break`/`continue`/`throw`/`goto`, including
+ * nested ones), or as the operand of the first `return`. Constructions inside unevaluated operands
+ * (`decltype`, `sizeof`, ...) or under a preprocessor conditional do not count.
+ */
+export function armConstructs(arm: Token[], className: string): boolean {
+  for (let k = 0; k < arm.length; k++) {
+    const t = arm[k]!;
+    if (t.kind === "name" && EXIT_KEYWORDS.has(t.text)) {
+      if (t.text !== "return" && t.text !== "co_return") return false;
+      // `return <expr>;` constructs if the expression does, before its terminating `;`.
+      for (let j = k + 1; j < arm.length && arm[j]!.text !== ";"; j++) {
+        if (constructionAt(arm, j, className) && !unevaluated(arm, j)) return true;
+      }
+      return false;
+    }
+    if (constructionAt(arm, k, className) && !unevaluated(arm, k)) return true;
+  }
+  return false;
+}
+
+/**
+ * Body tokens of `struct|class <name> ... { ... }` definitions (not forward declarations).
+ */
+export function cppClassBodies(tokens: Token[], name: string): Token[][] {
+  const bodies: Token[][] = [];
+  for (let k = 0; k + 1 < tokens.length; k++) {
+    if (!(tokens[k]!.text === "struct" || tokens[k]!.text === "class") || tokens[k + 1]!.text !== name) continue;
+    let open = k + 2;
+    while (open < tokens.length && tokens[open]!.text !== "{" && tokens[open]!.text !== ";") open++;
+    if (tokens[open]?.text !== "{") continue;
+    let depth = 0;
+    for (let j = open; j < tokens.length; j++) {
+      if (OPENERS.has(tokens[j]!.text)) depth++;
+      else if (CLOSERS.has(tokens[j]!.text) && --depth === 0) {
+        bodies.push(tokens.slice(open + 1, j));
+        break;
+      }
+    }
+  }
+  return bodies;
+}
+
+/** True when `tokens` contain an unconditional, evaluated call `callee(`. */
+export function hasCall(tokens: Token[], callee: string): boolean {
+  return tokens.some(
+    (t, k) =>
+      t.kind === "name" && t.text === callee && !t.conditional && tokens[k + 1]?.text === "(" &&
+      tokens[k - 1]?.text !== "::" && tokens[k - 1]?.text !== "." && tokens[k - 1]?.text !== "->" &&
+      !unevaluated(tokens, k)
+  );
+}
+
+/**
+ * Tokenise Python enough to read literals: comments, strings (all prefixes, triple quotes),
+ * brackets, and logical lines. A `"\n"` op token ends each logical line outside brackets; the first
+ * token of a logical line that starts in column 0 is marked `col0` (module scope).
+ */
 export function lexPython(source: string): Token[] {
   const tokens: Token[] = [];
   let i = 0;
   const n = source.length;
+  let depth = 0;
+  let atLineStart = true;
+  let lineIndented = false;
+  const push = (t: Token) => {
+    if (atLineStart) {
+      tokens.push(lineIndented ? t : { ...t, col0: true });
+      atLineStart = false;
+    } else tokens.push(t);
+  };
   while (i < n) {
     const c = source[i]!;
     if (c === "#") {
       while (i < n && source[i] !== "\n") i++;
       continue;
     }
+    if (c === "\\" && (source[i + 1] === "\n" || (source[i + 1] === "\r" && source[i + 2] === "\n"))) {
+      i += source[i + 1] === "\n" ? 2 : 3;
+      continue;
+    }
     if (c === "\n") {
-      tokens.push({ kind: "op", text: "\n" });
+      if (depth === 0) {
+        if (!atLineStart) tokens.push({ kind: "op", text: "\n" });
+        atLineStart = true;
+        lineIndented = false;
+      }
       i++;
       continue;
     }
-    if (c === " " || c === "\t" || c === "\r" || c === "\f" || c === "\\") {
+    if (c === " " || c === "\t" || c === "\r" || c === "\f") {
+      if (atLineStart) lineIndented = true;
       i++;
       continue;
     }
     const str = /^([rRbBuUfFtT]{0,2})('''|"""|'|")/.exec(source.slice(i, i + 5));
-    if (str && (str[1] === "" || /^[A-Za-z]/.test(c))) {
+    if (str) {
       const prefix = str[1]!.toLowerCase();
       const quote = str[2]!;
       let j = i + str[0].length;
@@ -199,67 +325,108 @@ export function lexPython(source: string): Token[] {
         j++;
       }
       i = ok ? j + quote.length : j;
-      const plain = ok && prefix === "" && !body.includes("\\");
-      tokens.push({ kind: "str", text: "str", ...(plain || (ok && prefix === "r") ? { value: body } : {}) });
+      const plain = ok && (prefix === "r" || (prefix === "" && !body.includes("\\")));
+      push({ kind: "str", text: "str", ...(plain ? { value: body } : {}) });
       continue;
     }
     const name = /^[A-Za-z_][A-Za-z0-9_]*/.exec(source.slice(i, i + 256));
     if (name) {
-      tokens.push({ kind: "name", text: name[0] });
+      push({ kind: "name", text: name[0] });
       i += name[0].length;
       continue;
     }
     const num = /^\.?[0-9][0-9A-Za-z_.]*/.exec(source.slice(i, i + 128));
     if (num) {
-      tokens.push({ kind: "num", text: num[0] });
+      push({ kind: "num", text: num[0] });
       i += num[0].length;
       continue;
     }
-    const op = ["**=", "//=", ">>=", "<<=", "**", "//", "==", "!=", "<=", ">=", "->", ":=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "@="].find((p) => source.startsWith(p, i)) ?? c;
-    tokens.push({ kind: "op", text: op });
+    const op =
+      ["**=", "//=", ">>=", "<<=", "**", "//", "==", "!=", "<=", ">=", "->", ":=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "@="].find(
+        (p) => source.startsWith(p, i)
+      ) ?? c;
+    if (op === "(" || op === "[" || op === "{") depth++;
+    else if ((op === ")" || op === "]" || op === "}") && depth > 0) depth--;
+    push({ kind: "op", text: op });
     i += op.length;
   }
   return tokens;
 }
 
 const MUTATING_METHODS = new Set(["update", "pop", "popitem", "setdefault", "clear", "__setitem__", "__delitem__", "__ior__"]);
+const COMPARISONS = new Set(["==", "!=", "<=", ">="]);
+
+function isAssignOp(t: Token | undefined): boolean {
+  return t?.kind === "op" && t.text.endsWith("=") && !COMPARISONS.has(t.text);
+}
+
+/** Index of the first token of the logical line containing `k`. */
+function lineStartOf(tokens: Token[], k: number): number {
+  let j = k;
+  while (j > 0 && tokens[j - 1]!.text !== "\n") j--;
+  return j;
+}
+
+/** True when the use of a name at `k` writes through it (item assignment, del, mutating method). */
+function writesThrough(tokens: Token[], k: number): boolean {
+  const prev = tokens[k - 1]?.text;
+  if (prev === "del" || prev === "global" || prev === "nonlocal") return true;
+  if (tokens[lineStartOf(tokens, k)]?.text === "del") return true;
+  const next = tokens[k + 1];
+  if (next?.text === "." && MUTATING_METHODS.has(tokens[k + 2]?.text ?? "")) return true;
+  if (next?.text === "[") {
+    let close = k + 1;
+    let d = 0;
+    for (; close < tokens.length; close++) {
+      if (tokens[close]!.text === "[") d++;
+      else if (tokens[close]!.text === "]" && --d === 0) break;
+    }
+    if (isAssignOp(tokens[close + 1])) return true;
+  }
+  return false;
+}
 
 /**
- * The value `name[key]` takes from the module-level dict literal `name = {...}` (optionally
- * annotated), reading the literal without executing it. Python keeps the last duplicate key, so
- * the last entry wins. Returns null (fail closed) when the assignment is missing or repeated, when
- * the literal holds anything other than plain string keys and values, or when the module mutates
- * or rebinds the name anywhere else.
+ * The value `name[key]` takes from the unconditional module-scope dict literal `name = {...}`
+ * (optionally annotated), reading the literal without executing it. Python keeps the last
+ * duplicate key, so the last entry wins. Returns null (fail closed) when:
+ * - the column-0 assignment is missing, or the name is bound anywhere else (any scope, any form);
+ * - the literal holds anything other than plain string keys and values;
+ * - the module writes through the name, or through an alias bound from a logical line that
+ *   mentions it (`alias = ... name ...`), by item assignment, `del`, or a mutating method.
  */
 export function pythonDictLiteralValue(source: string, name: string, key: string): string | null {
   const tokens = lexPython(source);
   let assignment = -1;
-  let depth = 0;
-  for (let k = 0; k < tokens.length; k++) {
-    const t = tokens[k]!;
-    if (t.kind === "op" && "([{".includes(t.text) && t.text.length === 1) depth++;
-    else if (t.kind === "op" && ")]}".includes(t.text) && t.text.length === 1) depth--;
-    if (t.kind !== "name" || t.text !== name) continue;
-    const atStatementStart = depth === 0 && (k === 0 || tokens[k - 1]!.text === "\n");
-    const next = tokens[k + 1];
-    if (atStatementStart && (next?.text === "=" || next?.text === ":")) {
-      if (assignment >= 0) return null; // rebinding
-      assignment = k;
-      continue;
-    }
-    // Any other use must be a read: no item/augmented assignment, deletion, or mutating method.
-    if (tokens[k - 1]?.text === "del" || tokens[k - 1]?.text === "global") return null;
-    if (next?.text === "=" || (next?.kind === "op" && next.text.endsWith("=") && !["==", "!=", "<=", ">="].includes(next.text))) return null;
-    if (next?.text === "." && MUTATING_METHODS.has(tokens[k + 2]?.text ?? "")) return null;
-    if (next?.text === "[") {
-      let close = k + 1;
-      let d = 0;
-      for (; close < tokens.length; close++) {
-        if (tokens[close]!.text === "[") d++;
-        else if (tokens[close]!.text === "]" && --d === 0) break;
+  const tracked = new Set([name]);
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (let k = 0; k < tokens.length; k++) {
+      const t = tokens[k]!;
+      if (t.kind !== "name" || !tracked.has(t.text)) continue;
+      if (tokens[k - 1]?.text === ".") continue; // attribute of something else
+      const start = lineStartOf(tokens, k);
+      const next = tokens[k + 1];
+      if (t.text === name) {
+        const isBinding =
+          isAssignOp(next) || (start === k && next?.text === ":") || next?.text === ":=" ||
+          ["as", "for", "import", "def", "class"].includes(tokens[k - 1]?.text ?? "");
+        if (isBinding) {
+          if (start !== k || !t.col0 || !(next?.text === "=" || next?.text === ":")) return null;
+          if (assignment >= 0 && assignment !== k) return null;
+          assignment = k;
+          continue;
+        }
+      } else if (start === k && (isAssignOp(next) || next?.text === ":")) {
+        continue; // rebinding an alias (not an item of it) is harmless
       }
-      const after = tokens[close + 1];
-      if (after?.kind === "op" && after.text.endsWith("=") && !["==", "!=", "<=", ">="].includes(after.text)) return null;
+      if (writesThrough(tokens, k)) return null;
+      // `alias = <expression mentioning a tracked name>` makes the alias tracked too.
+      const head = tokens[start];
+      if (head?.kind === "name" && tokens[start + 1]?.text === "=" && start !== k && !tracked.has(head.text)) {
+        tracked.add(head.text);
+        changed = true;
+      }
     }
   }
   if (assignment < 0) return null;
@@ -268,36 +435,28 @@ export function pythonDictLiteralValue(source: string, name: string, key: string
   let d = 0;
   for (; k < tokens.length; k++) {
     const t = tokens[k]!.text;
-    if (t === "\n" && d === 0) return null;
-    if ("([{".includes(t) && t.length === 1) d++;
-    else if (")]}".includes(t) && t.length === 1) d--;
+    if (t === "\n") return null;
+    if (t === "(" || t === "[" || t === "{") d++;
+    else if (t === ")" || t === "]" || t === "}") d--;
     else if (t === "=" && d === 0) break;
   }
   if (tokens[k + 1]?.text !== "{") return null;
   // Parse `{ "k": "v", ... }` strictly.
   let value: string | null = null;
   let p = k + 2;
-  const skipNewlines = () => {
-    while (tokens[p]?.text === "\n") p++;
-  };
   for (;;) {
-    skipNewlines();
     if (tokens[p]?.text === "}") break;
     const kTok = tokens[p];
     const colon = tokens[p + 1];
+    const vTok = tokens[p + 2];
     if (kTok?.kind !== "str" || kTok.value === undefined || colon?.text !== ":") return null;
-    p += 2;
-    skipNewlines();
-    const vTok = tokens[p];
     if (vTok?.kind !== "str" || vTok.value === undefined) return null;
-    p++;
-    skipNewlines();
+    p += 3;
     if (kTok.value === key) value = vTok.value;
     if (tokens[p]?.text === ",") {
       p++;
       continue;
     }
-    skipNewlines();
     if (tokens[p]?.text === "}") break;
     return null;
   }
