@@ -171,22 +171,28 @@ describe("inspectModelRuntimeCompatibility", () => {
 });
 
 describe("architecture family table", () => {
-  it("keeps the reviewed Qwen3.5 source surface unchanged", () => {
+  it("keeps the reviewed Qwen3.5 and Qwen 4 source surface explicit", () => {
     expect(runtimeCompatibilitySourcePaths()).toEqual([
       "common/speculative.cpp",
       "conversion/__init__.py",
       "conversion/qwen.py",
+      "conversion/qwen4exp.py",
       "gguf-py/gguf/constants.py",
       "src/llama-arch.cpp",
       "src/llama-model.cpp",
       "src/models/qwen35.cpp",
       "src/models/qwen35moe.cpp",
+      "src/models/qwen4exp.cpp",
     ]);
     expect(FAMILIES.flatMap((family) => family.architectures)).toEqual([
       "Qwen3_5ForConditionalGeneration",
       "Qwen3_5ForCausalLM",
       "Qwen3_5MoeForConditionalGeneration",
       "Qwen3_5MoeForCausalLM",
+      "Qwen4MoeForConditionalGeneration",
+      "Qwen4MoeForCausalLM",
+      "Qwen4ForConditionalGeneration",
+      "Qwen4ForCausalLM",
     ]);
   });
 
@@ -212,5 +218,89 @@ describe("architecture family table", () => {
   it("rejects an architecture claimed by two families", () => {
     const family = FAMILIES[0]!;
     expect(() => buildSupport([family, family])).toThrow(/duplicate architecture family/);
+  });
+
+  describe("Qwen 4 on the qwen4exp runtime", () => {
+    // Token shapes copied from llama.cpp 74e7f44650e264c311e777cd894e24f9847dc050 (#33626).
+    function qwen4Sources(architecture: string): Record<string, string> {
+      return {
+        "conversion/__init__.py": `    "${architecture}": "qwen4exp",\n`,
+        "conversion/qwen4exp.py":
+          `@ModelBase.register("${architecture}")\nclass Qwen4ExpTextModel(_Qwen35MRopeMixin):\n` +
+          `    model_arch = gguf.MODEL_ARCH.QWEN4EXP\n`,
+        "gguf-py/gguf/constants.py": `    QWEN4EXP         = auto()\n    MODEL_ARCH.QWEN4EXP:         "qwen4exp",\n`,
+        "src/llama-arch.cpp": `    { LLM_ARCH_QWEN4EXP,         "qwen4exp"         },\n`,
+        "src/llama-model.cpp": `        case LLM_ARCH_QWEN4EXP:\n            return new llama_model_qwen4exp(params);\n`,
+        "src/models/qwen4exp.cpp":
+          `void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {}\n` +
+          `std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const llm_graph_params & params) const {\n` +
+          `    if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {}\n}\n` +
+          `llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) {}\n`,
+        "common/speculative.cpp":
+          `{"draft-mtp", COMMON_SPECULATIVE_TYPE_DRAFT_MTP},\n` +
+          `struct common_speculative_impl_draft_mtp : public common_speculative_impl {\n` +
+          `n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n`,
+      };
+    }
+
+    it.each([
+      "Qwen4MoeForConditionalGeneration",
+      "Qwen4MoeForCausalLM",
+      "Qwen4ForConditionalGeneration",
+      "Qwen4ForCausalLM",
+    ])("proves %s, including native MTP through the arch-generic drafter", (architecture) => {
+      const result = inspectModelRuntimeCompatibility(
+        input({
+          release: {
+            ...input().release,
+            model: { id: "Qwen/Qwen4-35B-A3B", revision: REVISION },
+            architecture: { architectures: [architecture] },
+          },
+          sources: qwen4Sources(architecture),
+        })
+      );
+      expect(result.reasons).toEqual([]);
+      expect(result.supported).toBe(true);
+      expect(result.selectedArchitecture).toBe(architecture);
+      expect(result.evidence.map((item) => item.path)).toContain("src/models/qwen4exp.cpp");
+    });
+
+    it("fails closed when the runtime predates the generic MTP drafter", () => {
+      const old = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      old["common/speculative.cpp"] = "qwen35 qwen35moe MTP common_speculative_impl_draft_mtp\n";
+      const result = inspectModelRuntimeCompatibility(
+        input({
+          release: {
+            ...input().release,
+            architecture: { architectures: ["Qwen4MoeForConditionalGeneration"] },
+          },
+          sources: old,
+        })
+      );
+      expect(result.supported).toBe(false);
+      expect(result.reasons.join(" ")).toMatch(/llama_model_n_layer_nextn/);
+    });
+
+    it("fails closed when the converter does not map the official Qwen4 class", () => {
+      const missing = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      missing["conversion/__init__.py"] = `    "Qwen4ExpForConditionalGeneration": "qwen4exp",\n`;
+      const result = inspectModelRuntimeCompatibility(
+        input({
+          release: {
+            ...input().release,
+            architecture: { architectures: ["Qwen4MoeForConditionalGeneration"] },
+          },
+          sources: missing,
+        })
+      );
+      expect(result.supported).toBe(false);
+      expect(result.reasons.join(" ")).toMatch(/conversion\/__init__\.py/);
+    });
+  });
+
+  it("keeps the arch-named MTP check as the default for families without an override", () => {
+    const support = buildSupport([FAMILIES[0]!]).get("Qwen3_5ForConditionalGeneration")!;
+    const speculative = support.mtpRequirements.find((item) => item.path === "common/speculative.cpp")!;
+    expect(speculative.tokenGroups).toEqual([["qwen35", "MTP", "common_speculative_impl_draft_mtp"]]);
   });
 });

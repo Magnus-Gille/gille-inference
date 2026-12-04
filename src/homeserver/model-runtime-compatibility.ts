@@ -75,10 +75,21 @@ export interface ArchitectureFamily {
   runtimeClass: string;
   /** Runtime model source path relative to the llama.cpp checkout. */
   modelFile: string;
+  /**
+   * Tokens that must all appear in `common/speculative.cpp` to prove native-MTP drafting. Defaults
+   * to the arch-named check used for Qwen3.5. Set it only for a family whose MTP head is driven by
+   * the arch-generic draft-mtp implementation and is therefore never named there.
+   */
+  mtpSpeculativeTokens?: readonly string[];
 }
 
 function requirements(architecture: string, family: ArchitectureFamily): ArchitectureSupport {
   const { ggufArch, runtimeName, converterClass, converterFile, runtimeClass, modelFile } = family;
+  const mtpSpeculativeTokens = family.mtpSpeculativeTokens ?? [
+    runtimeName,
+    "MTP",
+    "common_speculative_impl_draft_mtp",
+  ];
   const converterModule = converterFile.replace(/^conversion\//, "").replace(/\.py$/, "");
   return {
     requirements: [
@@ -121,7 +132,7 @@ function requirements(architecture: string, family: ArchitectureFamily): Archite
       },
       {
         path: "common/speculative.cpp",
-        tokenGroups: [[runtimeName, "MTP", "common_speculative_impl_draft_mtp"]],
+        tokenGroups: [[...mtpSpeculativeTokens]],
       },
     ],
   };
@@ -146,8 +157,29 @@ export const FAMILIES: readonly ArchitectureFamily[] = [
     runtimeClass: "llama_model_qwen35moe",
     modelFile: "src/models/qwen35moe.cpp",
   },
-  // Qwen 4: add its family here on release day from the official config.json `architectures`
-  // and the pinned llama.cpp source. Do not guess names before the release is public.
+  {
+    // Qwen 4 (Qwen/Qwen4-35B-A3B, 2026-12-04). Upstream llama.cpp 74e7f446 ("model: qwen4", #33626)
+    // maps the official Qwen4 and Qwen4Moe classes onto the existing qwen4exp runtime
+    // (Qwen3.8-Flash-Next). The MTP head ships as a separate sidecar GGUF and is drafted by the
+    // arch-generic draft-mtp implementation, which never names the architecture.
+    architectures: [
+      "Qwen4MoeForConditionalGeneration",
+      "Qwen4MoeForCausalLM",
+      "Qwen4ForConditionalGeneration",
+      "Qwen4ForCausalLM",
+    ],
+    ggufArch: "QWEN4EXP",
+    runtimeName: "qwen4exp",
+    converterClass: "Qwen4ExpTextModel",
+    converterFile: "conversion/qwen4exp.py",
+    runtimeClass: "llama_model_qwen4exp",
+    modelFile: "src/models/qwen4exp.cpp",
+    mtpSpeculativeTokens: [
+      "COMMON_SPECULATIVE_TYPE_DRAFT_MTP",
+      "common_speculative_impl_draft_mtp",
+      "llama_model_n_layer_nextn",
+    ],
+  },
 ];
 
 export function buildSupport(families: readonly ArchitectureFamily[]): Map<string, ArchitectureSupport> {
