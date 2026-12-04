@@ -68,6 +68,8 @@ describe("release-canary-suite", () => {
     ["no_reasoning", "reasoning-high"],
     ["reversed_image", "image"],
     ["constant_image", "image"],
+    ["contradicted_image", "image"],
+    ["flat_reasoning_off", "reasoning-off"],
     ["json_float", "text-json"],
     ["spaced_word", "text-swedish"],
     ["trailing_dots", "text-arith"],
@@ -168,6 +170,21 @@ describe("release-canary-suite", () => {
     expect(Date.now() - started).toBeLessThan(10000);
   });
 
+  it("reads a flat usage.reasoning_tokens count as reasoning evidence", async () => {
+    const url = await startStub("flat_reasoning_high");
+    const run = runSuite(url, ["--only", "reasoning"]);
+    expect(run.byName["reasoning-high"]?.passed).toBe(true);
+    expect(run.byName["reasoning-high"]?.reasoning_tokens).toBe(11);
+  });
+
+  it("starts no request once the suite budget is spent", async () => {
+    const url = await startStub("slow_image");
+    const run = runSuite(url, ["--only", "image", "--suite-deadline", "1"]);
+    expect(run.byName.image?.passed).toBe(false);
+    const posts = readFileSync(join(dir!, "port.posts"), "utf8").trim().split("\n");
+    expect(posts).toHaveLength(1);
+  });
+
   it("caps a complete SSE line that crosses the limit in its final chunk", async () => {
     const url = await startStub("long_line");
     const run = runSuite(url, ["--only", "speed", "--speed-prompts", "100", "--max-line-bytes", "2048"]);
@@ -199,6 +216,7 @@ describe("release-canary-suite", () => {
     ["srcset_data", true],
     ["srcset_encoded", false],
     ["js_data", true],
+    ["svg_namespace", true],
   ])("screens generated HTML for second-file or network resources (%s -> %s)", async (mode, passes) => {
     const url = await startStub(mode);
     const run = runSuite(url, ["--only", "creative", "--creative-out", join(dir!, "tree.html")]);
@@ -242,6 +260,9 @@ describe("release-canary-suite", () => {
   it.each([
     [["--speed-reps", "0"]],
     [["--speed-prompts", "8"]],
+    [["--suite-deadline", "nan"]],
+    [["--suite-deadline", "inf"]],
+    [["--timeout", "inf"]],
     [["--only", "text,speeed"]],
     [["--only", "creative"]],
     [["--only", "text,reasoning,image,long,speed,creative"]],

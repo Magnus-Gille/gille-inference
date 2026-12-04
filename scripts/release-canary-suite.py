@@ -179,6 +179,10 @@ def wall_clock(args, deadline: float):
     def expired(why: str) -> ResponseLimit:
         return ResponseLimit("deadline", why)
 
+    # The socket timeout is min(--timeout, remaining); only when the remaining time set it is a
+    # socket timeout the deadline itself.
+    capped = deadline - time.monotonic() <= args.timeout
+
     def on_alarm(signum, frame):
         raise expired("request passed its deadline")
 
@@ -191,7 +195,7 @@ def wall_clock(args, deadline: float):
         # The socket timeout is capped at the remaining time, so on some platforms (macOS) it fires
         # just before the alarm; at the deadline that is the same limit, labelled the same way.
         reason = getattr(exc, "reason", exc)
-        if isinstance(reason, (TimeoutError, socket.timeout)) and time.monotonic() >= deadline - 0.25:
+        if capped and isinstance(reason, (TimeoutError, socket.timeout)) and time.monotonic() >= deadline - 0.25:
             raise expired("socket timed out at the request deadline") from exc
         raise
     finally:
@@ -206,7 +210,10 @@ def wall_clock_supported() -> bool:
 
 
 def request_deadline(args, t0: float) -> float:
-    """Per-request deadline, never past the suite-wide cutoff."""
+    """Per-request deadline, never past the suite-wide cutoff. Called before every exchange opens
+    its transport, so no request starts once the suite budget is spent."""
+    if t0 >= args.suite_end:
+        raise ResponseLimit("suite_deadline", "suite deadline reached before this request started")
     return min(t0 + args.request_deadline, args.suite_end)
 
 
@@ -342,9 +349,14 @@ def text_checks(args, results):
 
 
 def reasoning_tokens(data: dict):
-    details = (data.get("usage") or {}).get("completion_tokens_details") or {}
-    value = details.get("reasoning_tokens")
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+    """Reasoning-token count from either usage location (OpenAI nested
+    `completion_tokens_details.reasoning_tokens`, or the flat `reasoning_tokens` the gateway also
+    reads). Any valid positive count wins; None when neither location holds a valid count."""
+    usage = data.get("usage") or {}
+    details = usage.get("completion_tokens_details") or {}
+    values = [v for v in (details.get("reasoning_tokens"), usage.get("reasoning_tokens"))
+              if isinstance(v, int) and not isinstance(v, bool) and v >= 0]
+    return max(values) if values else None
 
 
 def reasoning_evidence(data: dict) -> str:
@@ -398,7 +410,8 @@ def reasoning_checks(args, results):
 
 
 COLOURS = {"red": (255, 0, 0), "blue": (0, 0, 255)}
-LEFT_RIGHT = re.compile(r"left\s*[:=-]\s*(\w+)\W+right\s*[:=-]\s*(\w+)", re.IGNORECASE)
+# The whole answer must be the requested two-field form (surrounding whitespace and one final . or !).
+LEFT_RIGHT = re.compile(r"\s*left\s*:\s*(\w+)\s*,\s*right\s*:\s*(\w+)\s*[.!]?\s*", re.IGNORECASE)
 
 
 def image_check(args, results):
@@ -421,7 +434,7 @@ def image_check(args, results):
                 max_tokens=60,
             )
             answer = content_of(data)
-            match = LEFT_RIGHT.search(answer)
+            match = LEFT_RIGHT.fullmatch(answer)
             got = (match.group(1).lower(), match.group(2).lower()) if match else None
             answers.append({"expected": [left, right], "answer": answer, "parsed": got})
             ok = ok and got == (left, right)
@@ -696,7 +709,7 @@ CREATIVE_PROMPT = (
 )
 EXTERNAL_MARKERS = re.compile(
     r"https?://|(?<![\w:])//[\w.-]+\.[a-z]{2,}|@import|fetch\s*\(|xmlhttprequest|websocket|eventsource|"
-    r"import\s*\(|sendbeacon|<link\b|<iframe\b|<object\b|<embed\b|<base\b",
+    r"import\s*\(|sendbeacon|<iframe\b|<object\b|<embed\b|<base\b",
     re.IGNORECASE,
 )
 # Resource-bearing attributes and CSS url(): any value other than inline data or a fragment needs a
@@ -768,8 +781,13 @@ class ResourceScanner(HTMLParser):
             self.css.append(data)
 
 
+# XML namespace identifiers (inline SVG/MathML) are names, not fetched resources.
+NAMESPACE_URI = re.compile(r"https?://www\.w3\.org/[\w./-]*", re.IGNORECASE)
+
+
 def external_resources(html: str) -> list:
-    found = {m.group(0).lower() for m in EXTERNAL_MARKERS.finditer(html)}
+    # <link> is judged by its parsed href (a data: icon is inline; a stylesheet URL is not).
+    found = {m.group(0).lower() for m in EXTERNAL_MARKERS.finditer(NAMESPACE_URI.sub("", html))}
     scanner = ResourceScanner()
     scanner.feed(html)
     scanner.close()
@@ -866,8 +884,10 @@ def parse_args(argv=None):
         raise SystemExit("--speed-reps must be >= 1, --max-tokens >= 2, --timeout > 0")
     if args.request_deadline is None:
         args.request_deadline = args.timeout
-    if args.suite_deadline <= 0:
-        raise SystemExit("--suite-deadline must be > 0")
+    for flag, value in (("--timeout", args.timeout), ("--suite-deadline", args.suite_deadline),
+                        ("--request-deadline", args.request_deadline)):
+        if value is not None and not (math.isfinite(value) and value > 0):
+            raise SystemExit(f"{flag} must be a finite number > 0")
     if not wall_clock_supported():
         raise SystemExit("the canary needs SIGALRM on the main thread (POSIX) to enforce its deadlines")
     if args.request_deadline <= 0 or args.max_response_bytes < 1024 or args.max_line_bytes < 1024:

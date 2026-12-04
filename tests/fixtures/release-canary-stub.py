@@ -6,7 +6,8 @@ Modes: good, reversed_image, constant_image, no_reasoning, stream_error, no_done
 json_float, external_html, relative_script, data_url_html, spaced_word, trailing_dots, extra_digit,
 no_timings, no_reasoning_fields, blank_reasoning, huge_body, endless_stream, partial_draft,
 srcset_mixed, srcset_data, srcset_encoded, slow_headers, late_done, off_missing, bool_timings,
-long_line, wrong_model, no_model, js_data. Mode "proxy" just records any request it receives to <port-file>.hits.
+long_line, wrong_model, no_model, js_data, flat_reasoning_off, flat_reasoning_high, contradicted_image,
+svg_namespace, slow_image (appends each POST to <port-file>.posts). Mode "proxy" just records any request it receives to <port-file>.hits.
 """
 import base64
 import http.server
@@ -55,6 +56,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         reasoning = ""
         if MODE == "slow_headers":
             time.sleep(5)
+        if MODE == "slow_image" and "image_url" in text:
+            with open(sys.argv[1] + ".posts", "a") as fh:
+                fh.write("image\n")
+            time.sleep(1.5)
         if MODE == "huge_body" and not body.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -89,6 +94,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if MODE == "reversed_image":
                 left_red = not left_red
             answer = "left: red, right: blue" if left_red else "left: blue, right: red"
+            if MODE == "contradicted_image" and not left_red:
+                answer = "It is not left: blue, right: red. The reverse is correct."
         elif "secret code" in text:
             answer = re.search(r"ORCHID-\d+", text).group(0) + ("7" if MODE == "extra_digit" else "")
         elif "Christmas" in text:
@@ -97,6 +104,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "relative_script": '<script src="tree.js"></script><img src="star.png">',
                 "data_url_html": "<style>body{background:url(\"data:image/png;base64,AAAA\")}</style>",
                 "srcset_mixed": '<img srcset="data:image/png;base64,AA,BB 1x, star.png 2x">',
+                "svg_namespace": '<link rel="icon" href="data:,"><svg xmlns="http://www.w3.org/2000/svg"></svg>',
                 "js_data": "<script>const c=document.querySelector('canvas').getContext('2d');"
                            "const data = c.getImageData(0, 0, 1, 1); let src = data;</script>",
                 "srcset_encoded": '<img srcset="data:image/png;base64,AA 1x&#44; star.png 2x">',
@@ -108,10 +116,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         message = {"content": answer, "reasoning_content": reasoning}
         if MODE == "no_reasoning_fields" or (MODE == "off_missing" and effort == "off"):
             del message["reasoning_content"]
+        usage = {"prompt_tokens": prompt_tokens, "completion_tokens": 5}
+        if MODE == "flat_reasoning_off":
+            usage["reasoning_tokens"] = 11  # reasoning happened although the text field is empty
+        if MODE == "flat_reasoning_high" and effort == "high":
+            del message["reasoning_content"]
+            usage["reasoning_tokens"] = 11
         self.send_json({
             **({"model": self.model} if self.model else {}),
             "choices": [{"message": message}],
-            "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 5},
+            "usage": usage,
             "timings": {"prompt_per_second": 1000.0},
         })
 
