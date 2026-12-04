@@ -981,10 +981,12 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
 2. **`max_tokens` cap** — every request's `max_tokens` is clamped to
    `min(request, HOMESERVER_PER_REQUEST_MAX_TOKENS)` (or the model's
    `HOMESERVER_MODEL_MAX_TOKENS` ceiling) before proxying. Owner-tier keys sending an explicit
-   `max_tokens` are clamped to `HOMESERVER_OWNER_MAX_TOKENS` instead (default 262,144, so in
-   practice the model's context window), for long agentic and generation runs; their own key
-   quota and the degeneracy watchdog still apply; such a request reserves only the ordinary
-   ceiling up front and is reconciled to actual usage afterwards. An omitted `max_tokens` uses the
+   `max_tokens` on chat completions or MCP `ask` are clamped to `HOMESERVER_OWNER_MAX_TOKENS`
+   instead (default 262,144, so in practice the model's context window), for long agentic and
+   generation runs. Only owner keys with no lifetime credit cap and no daily token budget get this;
+   budgeted owner keys and `/v1/delegate` keep the ordinary ceiling. Such a request reserves only the
+   ordinary ceiling against TPM up front and is reconciled to actual usage afterwards; a stream
+   without a usage frame is billed at the ordinary ceiling, not the uplifted allowance. An omitted `max_tokens` uses the
    fleet default for every caller, which keeps credit reservations for ordinary calls small.
 3. **Quota** — per-key sliding-window RPM/TPM (60s) + a persisted daily token budget.
    Over-budget → `429 rate_limit_exceeded` with a plain-language reason (requests per minute,

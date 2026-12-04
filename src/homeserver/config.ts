@@ -722,6 +722,20 @@ export function reservationMaxTokens(
   return tier === "owner" ? Math.min(effectiveMax, maxTokensLimitForModel(cfg, model)) : effectiveMax;
 }
 
+/**
+ * The tier to pass to clampMaxTokensForModel/reservationMaxTokens for a caller. Only an owner key
+ * with no finite lifetime credit cap and no daily token budget gets the owner max_tokens uplift:
+ * a budgeted owner key (for example an agent key) keeps the ordinary ceiling, because its
+ * reservation would otherwise understate what it can spend against those budgets.
+ */
+export function maxTokensTier(p: {
+  tier: "owner" | "guest";
+  creditLimit: number;
+  limits: { dailyTokenBudget: number };
+}): "owner" | "guest" {
+  return p.tier === "owner" && !(p.creditLimit > 0) && !(p.limits.dailyTokenBudget > 0) ? "owner" : "guest";
+}
+
 function clamp(n: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, n));
 }

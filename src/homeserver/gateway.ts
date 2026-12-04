@@ -10,7 +10,7 @@ import {
   ServedIdentityMismatchError,
   unknownAliasRosterIds,
 } from "./served-model-identity.js";
-import { clampMaxTokensForModel, loadConfig, reservationMaxTokens, type HomeserverConfig } from "./config.js";
+import { clampMaxTokensForModel, loadConfig, maxTokensTier, reservationMaxTokens, type HomeserverConfig } from "./config.js";
 import { countOverlappingStaticValues, effectiveStaticCounts, staticKeyStartupLine } from "./static-keys.js";
 import {
   listModels,
@@ -2536,11 +2536,13 @@ async function handleChatProxy(
     if (usage !== null) {
       return { totalTokens: usage, promptTokens: prompt, completionTokens: completion, canonicalModel: servedModel, ttftMs };
     }
-    // No usage frame: fall back to a conservative estimate (prompt + capped completion).
+    // No usage frame: fall back to a conservative estimate (prompt + capped completion). An
+    // owner's uplifted allowance is headroom, not observed output: bill the ordinary ceiling.
+    const fallbackCompletion = reservationMaxTokens(cfg, parsed.model, effectiveMax, maxTokensTier(principal));
     return {
-      totalTokens: estimatePromptTokens(rawBody) + effectiveMax,
+      totalTokens: estimatePromptTokens(rawBody) + fallbackCompletion,
       promptTokens: estimatePromptTokens(rawBody),
-      completionTokens: effectiveMax,
+      completionTokens: fallbackCompletion,
       canonicalModel: servedModel,
       ttftMs,
     };
@@ -5745,8 +5747,8 @@ export async function handleRequest(
         return;
       }
       // Floor at 1, ceiling at the per-request cap (owner-tier explicit requests: ownerMaxTokens).
-      const effectiveMax = clampMaxTokensForModel(cfg, parsed.model, parsed.requestedMax, principal.tier);
-      const est = estimateTokens(raw, reservationMaxTokens(cfg, parsed.model, effectiveMax, principal.tier));
+      const effectiveMax = clampMaxTokensForModel(cfg, parsed.model, parsed.requestedMax, maxTokensTier(principal));
+      const est = estimateTokens(raw, reservationMaxTokens(cfg, parsed.model, effectiveMax, maxTokensTier(principal)));
       // Backoff is keyed by authenticated caller and known model, never global.
       const failureBackoff = lctx.node === "m5" && parsed.model !== null &&
         (principal.modelAllowList.length === 0 || principal.modelAllowList.includes(parsed.model))
@@ -5928,13 +5930,11 @@ export async function handleRequest(
       const effectiveMax = clampMaxTokensForModel(
         cfg,
         parsed.params.modelId,
-        parsed.requestedMax,
-        principal.tier
+        parsed.requestedMax
       );
-      const est = estimateTokens(
-        raw,
-        reservationMaxTokens(cfg, parsed.params.modelId, effectiveMax, principal.tier)
-      );
+      // /delegate keeps the ordinary ceiling for every tier: its escalation can reach a paid
+      // frontier fallback, and its no-inference outcomes are billed at the requested allowance.
+      const est = estimateTokens(raw, effectiveMax);
       await admitAndMeterLogged(res, controller, principal, null, est, lctx, () =>
         handleDelegate(
           parsed.params,

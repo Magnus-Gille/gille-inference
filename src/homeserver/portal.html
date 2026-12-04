@@ -435,6 +435,9 @@
       <span class="badge mono">top_p: 0.95</span>, <span class="badge mono">top_k: 0</span>, and
       <span class="badge mono">min_p: 0</span>. Explicit VibeThinker requests may ask for up to
       32,768 completion tokens; omitted <span class="badge mono">max_tokens</span> keeps the safer fleet default.
+      Guest keys keep these output limits. The owner&rsquo;s unbudgeted keys may explicitly request up to the
+      configured owner ceiling (262,144 by default) on any model; the context window, shared with the prompt,
+      still bounds what is generated.
       Qwen3.8 thinking is on by default; callers can request a direct answer with
       <span class="badge mono">chat_template_kwargs: {"enable_thinking": false}</span>.
     </p>
@@ -813,8 +816,10 @@ for chunk in stream:
           Both are set when your invite is created and shown on your dashboard above.
           Ordinary models cap <span class="badge mono">max_tokens</span> at 12,288.
           Explicit <span class="badge mono">vibethinker-3b</span> requests may use up to 32,768;
-          omitting the field keeps the safer 12,288 default. The owner&rsquo;s own keys may request
-          more, up to the model&rsquo;s context window. Standard OpenAI clients understand
+          omitting the field keeps the safer 12,288 default. Owner keys without a credit or daily
+          budget may explicitly request up to the configured owner ceiling (262,144 by default) on
+          chat completions and the MCP <span class="badge mono">ask</span> tool; the context window,
+          shared with the prompt, still bounds the output. Standard OpenAI clients understand
           <span class="badge mono">temperature</span> and <span class="badge mono">top_p</span>.
           Send llama.cpp extensions <span class="badge mono">top_k</span> and
           <span class="badge mono">min_p</span> as extra request-body fields, as above.

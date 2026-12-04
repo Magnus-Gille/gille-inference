@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   clampMaxTokensForModel,
+  maxTokensTier,
   parseModelMaxTokens,
   reservationMaxTokens,
   type HomeserverConfig,
@@ -50,6 +51,13 @@ describe("per-model max_tokens ceilings", () => {
     expect(reservationMaxTokens(cfg, "qwen4-35b-a3b", 4_000, "owner")).toBe(4_000);
     expect(reservationMaxTokens(cfg, "vibethinker-3b", 100_000, "owner")).toBe(32_768);
     expect(reservationMaxTokens(cfg, "qwen4-35b-a3b", 12_288, "guest")).toBe(12_288);
+  });
+
+  it("grants the owner uplift only to owner keys with no credit cap or daily budget", () => {
+    expect(maxTokensTier({ tier: "owner", creditLimit: 0, limits: { dailyTokenBudget: 0 } })).toBe("owner");
+    expect(maxTokensTier({ tier: "owner", creditLimit: 1_000, limits: { dailyTokenBudget: 0 } })).toBe("guest");
+    expect(maxTokensTier({ tier: "owner", creditLimit: 0, limits: { dailyTokenBudget: 1_000 } })).toBe("guest");
+    expect(maxTokensTier({ tier: "guest", creditLimit: 0, limits: { dailyTokenBudget: 0 } })).toBe("guest");
   });
 
   it("never lowers a model ceiling for the owner", () => {

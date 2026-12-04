@@ -1787,6 +1787,15 @@ describe("gateway spine — HTTP integration", () => {
     expect((await chat(guest.plaintextKey, { max_tokens: 99999 })).status).toBe(429);
   });
 
+  it("a budgeted owner key keeps the ordinary max_tokens ceiling", async () => {
+    const daily = mintKey({ alias: "owner-daily", tier: "owner" }, { ...DEFAULTS, dailyTokenBudget: 500_000 });
+    expect((await chat(daily.plaintextKey, { max_tokens: 99999 })).status).toBe(200);
+    expect((JSON.parse(lastUpstreamBody) as { max_tokens?: number }).max_tokens).toBe(256);
+    const credited = mintKey({ alias: "owner-credit", tier: "owner", creditLimit: 500_000 }, DEFAULTS);
+    expect((await chat(credited.plaintextKey, { max_tokens: 99999 })).status).toBe(200);
+    expect((JSON.parse(lastUpstreamBody) as { max_tokens?: number }).max_tokens).toBe(256);
+  });
+
   it("an owner-tier request that omits max_tokens keeps the fleet default", async () => {
     const owner = mintKey({ alias: "owner-default", tier: "owner" }, DEFAULTS);
     const res = await chat(owner.plaintextKey, {});
