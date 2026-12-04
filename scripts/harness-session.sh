@@ -13,11 +13,13 @@
 #   harness-session.sh continue <session-dir> [--cap-s N] [--max-turns N] (--prompt TEXT | --prompt-file FILE)
 #   harness-session.sh show <session-dir>
 #
-# --cap-s bounds one run's wall time (default 3600 s); --max-turns stops pi after N model turns
-# (default unlimited). --profile long is for unattended, overnight tasks: a 12-hour cap per run,
-# at most 600 turns, and a required --done criterion. The criterion is stored in meta.json and
-# appended to every prompt of the session, with an instruction to verify it and end with "DONE:"
-# (status done) or "BLOCKED:" (status blocked); a final answer with neither is "unverified".
+# --cap-s bounds one run's wall time (default 3600 s). --max-turns N lets a run make at most N
+# model calls: the relay refuses call N+1 before it reaches the gateway (status turn-cap); a run
+# that finishes on call N is not capped. --profile long is for unattended, overnight tasks: a
+# 12-hour cap per run, at most 600 model calls, and a required --done criterion. The criterion is
+# stored in meta.json and appended to every prompt of the session, asking the model to check it
+# and end with "DONE:" (status done) or "BLOCKED:" (status blocked); a final answer with neither
+# is "unverified". DONE is the model's own claim, not an independent check.
 # A `continue` of a long session keeps those defaults. pi streams every model response, so a long
 # turn keeps bytes flowing through proxies; the gateway's own per-call deadline is
 # HOMESERVER_CALL_TIMEOUT_MS.
@@ -66,7 +68,7 @@ GW="${GW:-}"
 PI_BIN="${PI_BIN:-pi}"
 
 die(){ echo "harness-session: $*" >&2; exit 2; }
-usage(){ sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage(){ sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || true)"
 
@@ -123,11 +125,11 @@ sys.exit(0 if ok else 1)' || die "set GW to a plain gateway /v1 base URL: https,
 # per-run token reach it on stdin through a pipe from the printf builtin; its environment holds only
 # PATH. It exits by itself if this runner disappears without running its EXIT trap.
 PROXY_PID=""
-start_proxy(){ # <run-dir>
-  local run="$1" i
+start_proxy(){ # <run-dir> <model> <max model calls, 0 = unlimited>
+  local run="$1" model="$2" calls="$3" i
   RELAY_TOKEN="$(python3 -c 'import secrets;print(secrets.token_urlsafe(32))')"
   printf '%s\n%s\n' "$GW_KEY_VALUE" "$RELAY_TOKEN" \
-    | env -i PATH="$PATH" node "$REPO_ROOT/scripts/harness-session-proxy.mjs" "$GW" "$$" \
+    | env -i PATH="$PATH" node "$REPO_ROOT/scripts/harness-session-proxy.mjs" "$GW" "$$" "$model" "$calls" "$run/turn-cap" \
         >"$run/proxy.port" 2>"$run/proxy.log" &
   PROXY_PID=$!
   for i in $(seq 1 100); do
@@ -205,102 +207,23 @@ os.replace(tmp, meta_path)
 PY
 }
 
-# Line filter between pi and the telemetry reader (unbuffered, so it sees events as they arrive):
-# drops per-token message_update events, and after the Nth closed turn (argv[1] > 0) leaves the
-# turn-cap marker and stops pi through its recorded timeout pid.
+# Line filter between pi and the telemetry reader (unbuffered, so events pass as they arrive):
+# drops per-token message_update events. The turn budget is enforced by the relay instead, before
+# a request reaches the gateway.
 EVENT_FILTER='
-import os, signal, sys
-cap, mark, pidfile = int(sys.argv[1]), sys.argv[2], sys.argv[3]
-turns, hit = 0, False
+import sys
 for line in iter(sys.stdin.readline, ""):
-    if "\"type\":\"message_update\"" in line:
-        continue
-    sys.stdout.write(line); sys.stdout.flush()
-    if cap > 0 and not hit and "\"type\":\"turn_end\"" in line:
-        turns += 1
-        if turns >= cap:
-            hit = True
-            open(mark, "w").close()
-            try:
-                os.kill(int(open(pidfile).read().strip()), signal.SIGTERM)
-            except (OSError, ValueError):
-                pass
+    if "\"type\":\"message_update\"" not in line:
+        sys.stdout.write(line); sys.stdout.flush()
 '
 
-# Runs one pi turn-batch (a user prompt until pi stops) inside session dir $1. One run per session
-# at a time: a mkdir lock covers run allocation through the meta.json update.
-run_pi(){ # <session-dir> <cap-s> <continue:0|1> <max-turns, 0 = unlimited>
-  local s="$1" cap="$2" cont="$3" maxturns="$4" model runs n run t0 t1 rc=0 status done_text
-  check_outside_repo "$s" "session"
-  check_outside_repo "$s/workspace" "workspace"
-  mkdir "$s/.lock" 2>/dev/null \
-    || die "another run holds $s/.lock (pid $(cat "$s/.lock/pid" 2>/dev/null || echo '?')); remove it only if no run is active"
-  LOCK_DIR="$s/.lock"; echo $$ > "$LOCK_DIR/pid"
-  trap 'stop_pi; stop_proxy; rm -rf "$LOCK_DIR"' EXIT
-  # A signal to the runner stops pi and waits for it before the lock is released (EXIT trap).
-  trap 'exit 143' TERM
-  trap 'exit 130' INT
-  trap 'exit 129' HUP
-  model="$(meta_get "$s" model)"
-  runs="$s/runs"; mkdir -p "$runs"
-  # Next id above every id in meta.json and every remaining run directory, so deleting old run
-  # logs never makes an id collide or repeat.
-  n="$(python3 - "$s/meta.json" "$runs" <<'PY'
-import json, os, sys
-meta, runs = sys.argv[1:]
-ids = [r.get("run", 0) for r in json.load(open(meta)).get("runs", []) if isinstance(r.get("run"), int)]
-ids += [int(d) for d in os.listdir(runs) if d.isdigit()]
-print(max(ids, default=0) + 1)
-PY
-)"
-  run="$runs/$(printf '%03d' "$n")"; mkdir -m 700 "$run"
-  printf '%s\n' "$PROMPT_TEXT" > "$run/prompt.md"
-  done_text="$(meta_get "$s" done_criterion 2>/dev/null || true)"
-  if [ -n "$done_text" ]; then
-    printf '\n---\nDone criterion for this task: %s\nKeep working until the criterion is met, check it yourself (run the tests or open the result), then stop with a final message that starts with "DONE:" and says how you verified it. If it cannot be met, stop with a final message that starts with "BLOCKED:" and says why.\n' \
-      "$done_text" >> "$run/prompt.md"
-  fi
-  # Resume the exact pi session file recorded after the first run; never let pi start a fresh one.
-  local session_args=()
-  if [ "$cont" = 1 ]; then
-    local pi_session; pi_session="$(meta_get "$s" pi_session 2>/dev/null || true)"
-    if [ -z "$pi_session" ]; then
-      # An interrupted first run may have saved history before it could be recorded; adopt it
-      # (under the lock) when it is unambiguous.
-      record_pi_session "$s"; pi_session="$(meta_get "$s" pi_session 2>/dev/null || true)"
-    fi
-    [ -n "$pi_session" ] && [ -f "$s/sessions/$pi_session" ] \
-      || die "no saved pi history for this session (sessions/${pi_session:-?}); start a new session instead"
-    session_args=(--session "$s/sessions/$pi_session")
-  fi
-  start_proxy "$run"
-  write_models_json "$s" "$PROXY_PORT"
-  t0=$(date +%s)
-  set +e
-  # pi runs under env -i with PI_ENV (an explicit allowlist; no credential, since the
-  # relay adds it). The prompt goes in on stdin: no argv exposure, no size limit, no `@file` or
-  # `-flag` interpretation.
-  PI_PID_FILE="$run/pi.pid"; pi_env_vars "$s"
-  # sh records the pid that becomes timeout(pi) so a signal to the runner can stop it.
-  ( cd "$s/workspace" \
-      && exec sh -c 'echo $$ > "$0"; exec "$@"' "$PI_PID_FILE" env -i "${PI_ENV[@]}" \
-           "$TIMEOUT_BIN" -k 15 "$cap" "$PI_BIN" --provider m5 --model "$model" \
-           --session-dir "$s/sessions" ${session_args[@]+"${session_args[@]}"} --no-extensions --no-skills \
-           --no-prompt-templates --no-context-files --print --mode json <"$run/prompt.md" 2>"$run/stderr.log" ) \
-    | python3 -u -c "$EVENT_FILTER" "$maxturns" "$run/turn-cap" "$PI_PID_FILE" \
-    | ( cd "$REPO_ROOT" && exec env -i PATH="$PATH" node --import tsx scripts/pi-benchmark-telemetry.ts \
-          --log "$run/events.ndjson" --summary "$run/telemetry.json" ) &
-  PIPE_PID=$!
-  # `wait` returns at once when a trapped signal arrives, so the trap can stop pi.
-  wait "$PIPE_PID"; rc=$?
-  PIPE_PID=""
-  set -e
-  stop_proxy
+# Appends run <n> to meta.json under the lock and prints its final status.
+finalize_run(){ # <session-dir> <run-dir> <n> <status> <exit> <t0>
+  local s="$1" run="$2" n="$3" status="$4" rc="$5" t0="$6" t1
   [ -n "$(meta_get "$s" pi_session 2>/dev/null || true)" ] || record_pi_session "$s"
   t1=$(date +%s)
-  case "$rc" in 0) status=done ;; 124|137) status=wall-cap ;; *) status=error ;; esac
   [ -e "$run/turn-cap" ] && status=turn-cap
-  status="$(python3 - "$s/meta.json" "$run" "$n" "$status" "$rc" "$t0" "$t1" <<'PY'
+  python3 - "$s/meta.json" "$run" "$n" "$status" "$rc" "$t0" "$t1" <<'PY'
 import json, os, sys
 meta_path, run, n, status, rc, t0, t1 = sys.argv[1:]
 last_text = ""
@@ -359,7 +282,88 @@ json.dump(meta, open(tmp, "w"), indent=2)
 os.replace(tmp, meta_path)
 print(status)
 PY
+}
+# EXIT path: a run that a signal interrupted is still recorded, after pi has stopped.
+RUN_PENDING=()
+finalize_interrupted(){ # <exit code>
+  [ "${#RUN_PENDING[@]}" -gt 0 ] || return 0
+  finalize_run "${RUN_PENDING[@]}" interrupted "$1" "$RUN_T0" >/dev/null 2>&1 || true
+}
+
+# Runs one pi turn-batch (a user prompt until pi stops) inside session dir $1. One run per session
+# at a time: a mkdir lock covers run allocation through the meta.json update.
+run_pi(){ # <session-dir> <cap-s> <continue:0|1> <max-turns, 0 = unlimited>
+  local s="$1" cap="$2" cont="$3" maxturns="$4" model runs n run t0 t1 rc=0 status done_text
+  check_outside_repo "$s" "session"
+  check_outside_repo "$s/workspace" "workspace"
+  mkdir "$s/.lock" 2>/dev/null \
+    || die "another run holds $s/.lock (pid $(cat "$s/.lock/pid" 2>/dev/null || echo '?')); remove it only if no run is active"
+  LOCK_DIR="$s/.lock"; echo $$ > "$LOCK_DIR/pid"
+  trap 'rc=$?; stop_pi; stop_proxy; finalize_interrupted "$rc"; rm -rf "$LOCK_DIR"; exit $rc' EXIT
+  # A signal to the runner stops pi and waits for it before the lock is released (EXIT trap).
+  trap 'exit 143' TERM
+  trap 'exit 130' INT
+  trap 'exit 129' HUP
+  model="$(meta_get "$s" model)"
+  runs="$s/runs"; mkdir -p "$runs"
+  # Next id above every id in meta.json and every remaining run directory, so deleting old run
+  # logs never makes an id collide or repeat.
+  n="$(python3 - "$s/meta.json" "$runs" <<'PY'
+import json, os, sys
+meta, runs = sys.argv[1:]
+ids = [r.get("run", 0) for r in json.load(open(meta)).get("runs", []) if isinstance(r.get("run"), int)]
+ids += [int(d) for d in os.listdir(runs) if d.isdigit()]
+print(max(ids, default=0) + 1)
+PY
 )"
+  run="$runs/$(printf '%03d' "$n")"; mkdir -m 700 "$run"
+  printf '%s\n' "$PROMPT_TEXT" > "$run/prompt.md"
+  done_text="$(meta_get "$s" done_criterion 2>/dev/null || true)"
+  if [ -n "$done_text" ]; then
+    printf '\n---\nDone criterion for this task: %s\nKeep working until the criterion is met, check it yourself (run the tests or open the result), then stop with a final message that starts with "DONE:" and says how you verified it. If it cannot be met, stop with a final message that starts with "BLOCKED:" and says why.\n' \
+      "$done_text" >> "$run/prompt.md"
+  fi
+  # Resume the exact pi session file recorded after the first run; never let pi start a fresh one.
+  local session_args=()
+  if [ "$cont" = 1 ]; then
+    local pi_session; pi_session="$(meta_get "$s" pi_session 2>/dev/null || true)"
+    if [ -z "$pi_session" ]; then
+      # An interrupted first run may have saved history before it could be recorded; adopt it
+      # (under the lock) when it is unambiguous.
+      record_pi_session "$s"; pi_session="$(meta_get "$s" pi_session 2>/dev/null || true)"
+    fi
+    [ -n "$pi_session" ] && [ -f "$s/sessions/$pi_session" ] \
+      || die "no saved pi history for this session (sessions/${pi_session:-?}); start a new session instead"
+    session_args=(--session "$s/sessions/$pi_session")
+  fi
+  start_proxy "$run" "$model" "$maxturns"
+  write_models_json "$s" "$PROXY_PORT"
+  t0=$(date +%s)
+  RUN_PENDING=("$s" "$run" "$n"); RUN_T0="$t0"
+  set +e
+  # pi runs under env -i with PI_ENV (an explicit allowlist; no credential, since the
+  # relay adds it). The prompt goes in on stdin: no argv exposure, no size limit, no `@file` or
+  # `-flag` interpretation.
+  PI_PID_FILE="$run/pi.pid"; pi_env_vars "$s"
+  # sh records the pid that becomes timeout(pi) so a signal to the runner can stop it.
+  ( cd "$s/workspace" \
+      && exec sh -c 'echo $$ > "$0"; exec "$@"' "$PI_PID_FILE" env -i "${PI_ENV[@]}" \
+           "$TIMEOUT_BIN" -k 15 "$cap" "$PI_BIN" --provider m5 --model "$model" \
+           --session-dir "$s/sessions" ${session_args[@]+"${session_args[@]}"} --no-extensions --no-skills \
+           --no-prompt-templates --no-context-files --print --mode json <"$run/prompt.md" 2>"$run/stderr.log" ) \
+    | python3 -u -c "$EVENT_FILTER" \
+    | ( cd "$REPO_ROOT" && exec env -i PATH="$PATH" node --import tsx scripts/pi-benchmark-telemetry.ts \
+          --log "$run/events.ndjson" --summary "$run/telemetry.json" ) &
+  PIPE_PID=$!
+  # `wait` returns at once when a trapped signal arrives, so the trap can stop pi.
+  wait "$PIPE_PID"; rc=$?
+  PIPE_PID=""
+  set -e
+  stop_proxy
+  case "$rc" in 0) status=done ;; 124|137) status=wall-cap ;; *) status=error ;; esac
+  RUN_PENDING=()   # recorded below; the EXIT trap must not record it again
+  status="$(finalize_run "$s" "$run" "$n" "$status" "$rc" "$t0")"
+  t1=$(date +%s)
   echo "run $n: $status (exit $rc, $((t1 - t0)) s) — $s" >&2
   [ "$status" = done ]
 }
@@ -391,9 +395,15 @@ cmd_start(){
   preflight
   [[ "$model" =~ ^[A-Za-z0-9._:-]+$ ]] || die "invalid model id '$model'"
   [[ -z "$name" || "$name" =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid name '$name'"
+  spec="$REPO_ROOT/deploy/specs/$model.yaml"
+  # pi talks streaming chat completions; a spec that declares another API (for example a
+  # systemone decision model) cannot serve this session.
+  if [ -f "$spec" ]; then
+    local api; api="$(sed -n 's/^api:[[:space:]]*\([A-Za-z0-9_-]*\)[[:space:]]*$/\1/p' "$spec" | head -n 1)"
+    [ -z "$api" ] || [ "$api" = chat ] || die "model '$model' is served as api: $api; harness sessions need a chat model"
+  fi
   if [ -z "$ctx" ]; then
     # The served context window from the model's spec, so pi compacts before the server refuses.
-    spec="$REPO_ROOT/deploy/specs/$model.yaml"
     [ -f "$spec" ] && ctx="$(sed -n 's/^ctx:[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p' "$spec" | head -n 1)"
     [ -n "$ctx" ] || die "no deploy/specs/$model.yaml with a ctx: line; pass --context <served window>"
   fi
@@ -473,7 +483,7 @@ for r in m["runs"]:
     tot_p += r.get("prompt_tokens") or 0; tot_c += r.get("completion_tokens") or 0
     print(f"  run {r['run']:>3}: {r['status']:<8} {r['wall_s']:>6}s  turns={r['turns']} tools={r['tool_calls']}"
           f"  in={r['prompt_tokens']} out={r['completion_tokens']}")
-print(f"total tokens: in={tot_p} out={tot_c}")
+print(f"turn tokens (uncached input/output reported on turn_end; excludes cache reads and compaction calls): in={tot_p} out={tot_c}")
 PY
 }
 

@@ -6,11 +6,14 @@
 // first two lines of stdin, so neither is in argv or in pi's environment, and the gateway key is
 // never on disk. Only POST /v1/chat/completions and GET /v1/models are forwarded. A tool inside
 // pi's run can read the relay token from pi's config and call those routes while the run lasts;
-// that spends the same metered key but does not disclose it.
+// that spends the same metered key but does not disclose it. Chat requests must name the session's
+// model, and with a call budget > 0 the relay refuses (429) every chat request after that many,
+// before anything reaches the gateway, and creates <cap marker> once.
 //
-// Usage: node harness-session-proxy.mjs <upstream /v1 base> <runner pid>
+// Usage: node harness-session-proxy.mjs <upstream /v1 base> <runner pid> <model> <call budget, 0 = none> <cap marker>
 //        (stdin: key, newline, relay token; prints the listening port on stdout)
 import { timingSafeEqual } from "node:crypto";
+import { closeSync, openSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import { pipeline } from "node:stream";
@@ -35,6 +38,15 @@ if (upstream.protocol === "http:" && !["127.0.0.1", "localhost", "[::1]"].includ
 }
 const runnerPid = Number(process.argv[3]);
 if (!Number.isInteger(runnerPid) || runnerPid <= 1) fail("a runner pid is required");
+const sessionModel = process.argv[4] ?? "";
+if (!sessionModel) fail("a session model is required");
+const callBudget = Number(process.argv[5] ?? "0");
+if (!Number.isInteger(callBudget) || callBudget < 0) fail("call budget must be a whole number");
+const capMarker = process.argv[6] ?? "";
+if (callBudget > 0 && !capMarker) fail("a cap marker path is required with a call budget");
+let chatCalls = 0;
+let capHit = false;
+const MAX_BODY = 64 * 1024 * 1024;
 
 const basePath = upstream.pathname.replace(/\/+$/, "");
 const client = upstream.protocol === "https:" ? https : http;
@@ -80,10 +92,48 @@ function reject(res, req, status, message) {
   req.resume();
 }
 
-const server = http.createServer((req, res) => {
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", (c) => {
+      size += c.length;
+      if (size > MAX_BODY) { reject(new Error("too large")); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
   const path = (req.url ?? "").split("?")[0];
   if (!authorized(req.headers.authorization)) return reject(res, req, 401, "harness-session relay token required");
   if (ALLOWED.get(path) !== req.method) return reject(res, req, 404, "not forwarded by harness-session relay");
+  let body = null;
+  if (path === "/v1/chat/completions") {
+    try {
+      body = await readBody(req);
+    } catch {
+      if (!res.headersSent) { res.writeHead(413, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "request too large for harness-session relay" } })); }
+      return;
+    }
+    let model;
+    try { model = JSON.parse(body.toString("utf8"))?.model; } catch { model = undefined; }
+    if (model !== sessionModel) {
+      res.writeHead(403, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "harness-session relay only forwards the session's model" } }));
+      return;
+    }
+    // Synchronous call budget: checked before anything is sent upstream.
+    if (callBudget > 0 && chatCalls >= callBudget) {
+      if (!capHit) { capHit = true; try { closeSync(openSync(capMarker, "w")); } catch { /* marker is best effort */ } }
+      res.writeHead(429, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: `harness-session turn budget (${callBudget} model calls) reached` } }));
+      return;
+    }
+    chatCalls += 1;
+  }
   const headers = {};
   for (const [name, value] of Object.entries(req.headers)) {
     if (!DROP.has(name.toLowerCase()) && value !== undefined) headers[name] = value;
@@ -128,7 +178,11 @@ const server = http.createServer((req, res) => {
   res.on("close", () => {
     if (!res.writableFinished) up.destroy();
   });
-  pipeline(req, up, () => {});
+  if (body !== null) {
+    up.end(body);
+  } else {
+    pipeline(req, up, () => {});
+  }
 });
 
 server.listen(0, "127.0.0.1", () => {

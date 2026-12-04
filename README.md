@@ -93,7 +93,9 @@ Munin Memory, Mimir, and Heimdall are optional consumers or peers.
   session from an operator machine against any served model through the metered gateway. It
   isolates the workspace and HOME but is not a security boundary, and its results are not
   capability evidence. `--profile long --done <criterion>` sets up unattended overnight runs: a
-  12-hour cap per run, a 600-turn cap, and a verified `DONE:` answer before a run counts as done.
+  12-hour cap per run, a 600-model-call cap enforced by the relay, and a run counts as done only
+  when the model's final answer claims completion with `DONE:` (a self-report, not an
+  independent check).
 - The optional offline-first `m5 build` client runs bounded Linux build checks on a dedicated
   remote worker; it is separate from gateway inference. See [`docs/m5-remote-build.md`](./docs/m5-remote-build.md).
 - The deep-research harness uses code-defined stages, pluggable search/read adapters, and a

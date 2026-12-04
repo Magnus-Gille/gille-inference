@@ -33,11 +33,21 @@ cat > "$FAKE_PI_LOG.stdin.$$"
 if [ -f "$FAKE_PI_LOG.sleep" ]; then echo '{"type":"turn_start"}'; exec sleep 30; fi
 if [ -f "$FAKE_PI_LOG.nostream" ]; then exit 0; fi
 if [ -f "$FAKE_PI_LOG.turns" ]; then
-  for i in $(seq 1 "$(cat "$FAKE_PI_LOG.turns")"); do
-    echo '{"type":"turn_start"}'
-    echo '{"type":"turn_end","message":{"role":"assistant","content":[],"stopReason":"toolUse","usage":{"input":1,"output":1}},"toolResults":[]}'
-  done
-  exec sleep 30
+  # One relay chat call per turn; statuses go to $FAKE_PI_LOG.calls.
+  node -e '
+    const fs = require("fs");
+    const cfg = JSON.parse(fs.readFileSync(process.env.PI_CODING_AGENT_DIR + "/models.json", "utf8"));
+    const base = cfg.providers.m5.baseUrl;
+    const headers = { authorization: "Bearer " + cfg.providers.m5.apiKey, "content-type": "application/json" };
+    (async () => {
+      const out = [];
+      for (let i = 0; i < Number(process.argv[2]); i++) {
+        const r = await fetch(base + "/chat/completions", { method: "POST", headers,
+          body: JSON.stringify({ model: cfg.providers.m5.models[0].id }) });
+        out.push(r.status); await r.text();
+      }
+      fs.writeFileSync(process.argv[1], JSON.stringify(out));
+    })();' "$FAKE_PI_LOG.calls" "$(cat "$FAKE_PI_LOG.turns")"
 fi
 if [ -f "$FAKE_PI_LOG.call" ]; then
   node -e '
@@ -47,12 +57,15 @@ if [ -f "$FAKE_PI_LOG.call" ]; then
     const auth = { authorization: "Bearer " + cfg.providers.m5.apiKey };
     (async () => {
       const ok = await fetch(base + "/chat/completions", { method: "POST",
-        headers: { ...auth, "content-type": "application/json" }, body: "{}" });
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ model: cfg.providers.m5.models[0].id }) });
+      const otherModel = await fetch(base + "/chat/completions", { method: "POST",
+        headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ model: "gpt-oss-120b" }) });
       const denied = await fetch(base + "/admin/keys", { method: "POST", headers: auth, body: "{}" });
       const noToken = await fetch(base + "/chat/completions", { method: "POST",
         headers: { authorization: "Bearer stranger" }, body: "{}" });
       const models = await fetch(base + "/models", { headers: auth, redirect: "manual" });
-      fs.writeFileSync(process.argv[1], JSON.stringify({ ok: ok.status, okBody: await ok.text(),
+      fs.writeFileSync(process.argv[1], JSON.stringify({ ok: ok.status, okBody: await ok.text(), otherModel: otherModel.status,
         denied: denied.status, noToken: noToken.status, redirect: models.status }));
     })();' "$FAKE_PI_LOG.relay"
 fi
@@ -180,7 +193,7 @@ describe("scripts/harness-session.sh", () => {
 
     const show = run(["show", session]);
     expect(show.status).toBe(0);
-    expect(show.stdout).toContain("total tokens: in=240 out=60");
+    expect(show.stdout).toContain("in=240 out=60");
   });
 
   it("gives pi no key, no operator variables and no exported functions", () => {
@@ -212,7 +225,7 @@ describe("scripts/harness-session.sh", () => {
     expect(start.status, start.stderr).toBe(0);
     const relay = JSON.parse(readFileSync(`${fakeLog}.relay`, "utf8"));
     // An upstream redirect is refused, so pi can never follow it away from the session's gateway.
-    expect(relay).toMatchObject({ ok: 200, okBody: '{"upstream":true}', denied: 404, noToken: 401, redirect: 502 });
+    expect(relay).toMatchObject({ ok: 200, okBody: '{"upstream":true}', otherModel: 403, denied: 404, noToken: 401, redirect: 502 });
     const seen = readFileSync(upstreamLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
     expect(seen).toEqual([
       { path: "/v1/chat/completions", auth: `Bearer ${KEY}` },
@@ -244,13 +257,48 @@ describe("scripts/harness-session.sh", () => {
     expect(metaOf(session).runs[2]).toMatchObject({ status: "unverified" });
   });
 
-  it("stops pi after --max-turns closed turns", () => {
+  it("refuses model calls beyond --max-turns before they reach the gateway", async () => {
+    const upstreamLog = join(dir, "upstream.log");
+    const port = await startUpstream(upstreamLog);
     writeFileSync(`${fakeLog}.turns`, "5\n");
-    const start = run(["start", "--max-turns", "3", "--prompt", "loop"]);
+    const start = run(["start", "--max-turns", "3", "--prompt", "loop"], { GW: `http://127.0.0.1:${port}/v1` });
     expect(start.status).not.toBe(0);
     const session = sessionOf(start);
-    expect(metaOf(session).runs[0]).toMatchObject({ status: "turn-cap", turns: 5 });
+    expect(JSON.parse(readFileSync(`${fakeLog}.calls`, "utf8"))).toEqual([200, 200, 200, 429, 429]);
+    expect(readFileSync(upstreamLog, "utf8").trim().split("\n")).toHaveLength(3);
+    expect(metaOf(session).runs[0]).toMatchObject({ status: "turn-cap" });
     expect(metaOf(session)).toMatchObject({ max_turns: 3, cap_s: 3600 });
+  });
+
+  it("does not cap a run that finishes on its last allowed model call", async () => {
+    const port = await startUpstream(join(dir, "upstream.log"));
+    writeFileSync(`${fakeLog}.turns`, "1\n");
+    const start = run(["start", "--max-turns", "1", "--prompt", "once"], { GW: `http://127.0.0.1:${port}/v1` });
+    expect(start.status, start.stderr).toBe(0);
+    expect(metaOf(sessionOf(start)).runs[0]).toMatchObject({ status: "done" });
+  });
+
+  it("records a run interrupted by a signal before releasing the lock", async () => {
+    writeFileSync(`${fakeLog}.sleep`, "");
+    const child = spawn("bash", [SCRIPT, "start", "--prompt", "long"], { cwd: ROOT,
+      env: { PATH: process.env["PATH"] ?? "", HOME: dir, GW_KEY: KEY, GW: "https://gateway.invalid/v1",
+        HARNESS_SESSION_ROOT: sessionsRoot, PI_BIN: fakePi } });
+    let out = "";
+    child.stdout!.on("data", (d: Buffer) => { out += d.toString(); });
+    for (let i = 0; i < 100 && !readdirSync(dir).some((f) => f.startsWith("fake.stdin.")); i++) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    await new Promise((r) => setTimeout(r, 300));
+    child.kill("SIGTERM");
+    await new Promise((r) => child.once("exit", r));
+    const session = out.trim().split("\n").pop()!;
+    expect(metaOf(session).runs).toEqual([expect.objectContaining({ run: 1, status: "interrupted", exit: 143 })]);
+  });
+
+  it("refuses a model whose spec is not a chat model", () => {
+    const r = run(["start", "--model", "clef-flash", "--prompt", "hi"]);
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("api: systemone");
   });
 
   it("records a failing pi run as an error and exits non-zero", () => {
