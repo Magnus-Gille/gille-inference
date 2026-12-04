@@ -212,7 +212,7 @@ describe("architecture family table", () => {
     const paths = entry.requirements.map((requirement) => requirement.path);
     expect(paths).toContain("conversion/newfam.py");
     expect(paths).toContain("src/models/newarch.cpp");
-    expect(entry.requirements[0]!.tokenGroups).toEqual([['"NewForCausalLM"', '"newfam"']]);
+    expect(entry.requirements[0]!.tokenGroups).toEqual([['"NewForCausalLM": "newfam"']]);
   });
 
   it("rejects an architecture claimed by two families", () => {
@@ -239,7 +239,9 @@ describe("architecture family table", () => {
         "common/speculative.cpp":
           `{"draft-mtp", COMMON_SPECULATIVE_TYPE_DRAFT_MTP},\n` +
           `struct common_speculative_impl_draft_mtp : public common_speculative_impl {\n` +
-          `n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n`,
+          `n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n` +
+          `            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {\n` +
+          `                impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));\n`,
       };
     }
 
@@ -279,6 +281,42 @@ describe("architecture family table", () => {
       );
       expect(result.supported).toBe(false);
       expect(result.reasons.join(" ")).toMatch(/llama_model_n_layer_nextn/);
+    });
+
+    it("fails closed when the drafter is declared but never constructed for draft-mtp", () => {
+      const disconnected = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      disconnected["common/speculative.cpp"] = disconnected["common/speculative.cpp"]!.replace(
+        "impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));",
+        "impls.push_back(nullptr);"
+      );
+      const result = inspectModelRuntimeCompatibility(
+        input({
+          release: {
+            ...input().release,
+            architecture: { architectures: ["Qwen4MoeForConditionalGeneration"] },
+          },
+          sources: disconnected,
+        })
+      );
+      expect(result.supported).toBe(false);
+      expect(result.reasons.join(" ")).toMatch(/make_unique<common_speculative_impl_draft_mtp>/);
+    });
+
+    it("fails closed when the official class maps to another module beside an unrelated qwen4exp entry", () => {
+      const crossed = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      crossed["conversion/__init__.py"] =
+        `    "Qwen4MoeForConditionalGeneration": "qwen",\n    "Qwen4ExpForConditionalGeneration": "qwen4exp",\n`;
+      const result = inspectModelRuntimeCompatibility(
+        input({
+          release: {
+            ...input().release,
+            architecture: { architectures: ["Qwen4MoeForConditionalGeneration"] },
+          },
+          sources: crossed,
+        })
+      );
+      expect(result.supported).toBe(false);
+      expect(result.reasons.join(" ")).toMatch(/conversion\/__init__\.py/);
     });
 
     it("fails closed when the converter does not map the official Qwen4 class", () => {

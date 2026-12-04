@@ -95,7 +95,9 @@ function requirements(architecture: string, family: ArchitectureFamily): Archite
     requirements: [
       {
         path: "conversion/__init__.py",
-        tokenGroups: [[`"${architecture}"`, `"${converterModule}"`]],
+        // Key and module in one registry entry, so a different class mapped to the module (or this
+        // class mapped elsewhere) cannot satisfy the check with two unrelated strings.
+        tokenGroups: [[`"${architecture}": "${converterModule}"`]],
       },
       {
         path: converterFile,
@@ -174,9 +176,11 @@ export const FAMILIES: readonly ArchitectureFamily[] = [
     converterFile: "conversion/qwen4exp.py",
     runtimeClass: "llama_model_qwen4exp",
     modelFile: "src/models/qwen4exp.cpp",
+    // The `case ...: {` form appears only in the drafter-construction switch, and the make_unique
+    // proves that switch builds the MTP drafter; the layer-count query proves it reads the head.
     mtpSpeculativeTokens: [
-      "COMMON_SPECULATIVE_TYPE_DRAFT_MTP",
-      "common_speculative_impl_draft_mtp",
+      "case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {",
+      "std::make_unique<common_speculative_impl_draft_mtp>",
       "llama_model_n_layer_nextn",
     ],
   },
