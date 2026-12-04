@@ -41,17 +41,19 @@ inventory() {
   local root=$1 scope=${2:-nix/store gufo-runtime.env}
   (
     cd "$root"
+    # Sort by path alone, then read metadata per path: sorting whole records would let a
+    # filesystem-dependent field (directory st_size) change the order and hence the digest.
     # shellcheck disable=SC2086
-    find $scope -printf '%y %m %s %p\0' | sort -z | while IFS= read -r -d '' entry; do
-      type=${entry%% *}; rest=${entry#* }
-      mode=${rest%% *}; rest=${rest#* }
-      size=${rest%% *}; path=${rest#* }
-      case "$type" in
-        d) printf 'd %s %s\n' "$mode" "$path" ;;
-        f) printf 'f %s %s %s %s\n' "$mode" "$size" "$(sha256sum < "$path" | cut -d' ' -f1)" "$path" ;;
-        l) printf 'l %s %s\n' "$(readlink -- "$path")" "$path" ;;
-        *) printf 'x %s %s\n' "$type" "$path" ;;
-      esac
+    find $scope -print0 | sort -z | while IFS= read -r -d '' path; do
+      if [[ -L $path ]]; then
+        printf 'l %s %s\n' "$(readlink -- "$path")" "$path"
+      elif [[ -d $path ]]; then
+        printf 'd %s %s\n' "$(stat -c %a -- "$path")" "$path"
+      elif [[ -f $path ]]; then
+        printf 'f %s %s %s\n' "$(stat -c '%a %s' -- "$path")" "$(sha256sum < "$path" | cut -d' ' -f1)" "$path"
+      else
+        printf 'x %s %s\n' "$(stat -c %F -- "$path")" "$path"
+      fi
     done
   )
 }
@@ -177,7 +179,7 @@ case "$cmd" in
       fi
       # Same filesystem (checked above): one atomic rename publishes the whole store path.
       mv -T --no-clobber -- "$path" "$target"
-      [[ -e $target && ! -e $path ]] || die "failed to publish $target"
+      [[ ( -e $target || -L $target ) && ! ( -e $path || -L $path ) ]] || die "failed to publish $target"
     done
     # Re-check what is now live, reused paths included, against the approved inventory.
     live_store=$(inventory / "${names[*]}")
