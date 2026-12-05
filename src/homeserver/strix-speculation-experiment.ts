@@ -150,6 +150,25 @@ export interface StrixSpeculationExecutionDependencies {
 const HASH_RE = /^[a-f0-9]{64}$/;
 const COMMIT_RE = /^[a-f0-9]{40}$/;
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._+:/-]*$/;
+const MIN_VERSION_COMMIT_PREFIX = 7;
+const VERSION_HEX_TOKEN_RE = /(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])/g;
+
+/**
+ * Whether `--version` output names the configured commit (INFER-544). Stock llama.cpp prints only
+ * the abbreviated hash (`git rev-parse --short`, e.g. `version: 7254 (f727eab)`), so an exact
+ * standalone hex token of at least seven characters that is a prefix of the configured full commit
+ * is accepted alongside the full commit. Callers must already have bound the binary to its reviewed
+ * SHA-256 digest: the digest proves identity, and this check only refuses a binary that names a
+ * different commit or none.
+ */
+export function runtimeVersionProvesCommit(versionText: string, commit: string): boolean {
+  if (!COMMIT_RE.test(commit)) return false;
+  for (const match of versionText.matchAll(VERSION_HEX_TOKEN_RE)) {
+    const token = match[0];
+    if (token.length >= MIN_VERSION_COMMIT_PREFIX && commit.startsWith(token)) return true;
+  }
+  return false;
+}
 const CONTROLLED_FLAGS = new Set([
   "-m", "--model", "-mm", "--mmproj", "--host", "--port", "--metrics",
   "--device", "-ngl", "--gpu-layers", "--n-gpu-layers", "--main-gpu",

@@ -23,6 +23,7 @@ import {
   executeStrixSpeculationExperiment,
   mergeStrixSpeculationCycleReports,
   parseStrixSpeculationExperimentArgs,
+  runtimeVersionProvesCommit,
   STRIX_NO_THRESHOLDS_SHA256,
   strixDraftSettingsSha256,
   validateStrixSpeculationExperimentConfig,
@@ -117,6 +118,23 @@ function cycleReport(serverArgsSha256: string, speculation: "none" | "draft-mtp"
   };
 }
 
+describe("runtimeVersionProvesCommit (INFER-544)", () => {
+  const commit = "f727eab1c0ffee0123456789abcdef0123456789";
+  it("accepts the full commit or a standalone prefix of at least seven characters", () => {
+    expect(runtimeVersionProvesCommit(`llama.cpp ${commit}`, commit)).toBe(true);
+    expect(runtimeVersionProvesCommit("version: 7254 (f727eab)\nbuilt with cc", commit)).toBe(true);
+    expect(runtimeVersionProvesCommit("commit f727eab1c", commit)).toBe(true);
+  });
+  it("refuses a different, too-short, embedded or missing commit", () => {
+    expect(runtimeVersionProvesCommit("version: 7254 (f727eac)", commit)).toBe(false);
+    expect(runtimeVersionProvesCommit("version: 7254 (f727ea)", commit)).toBe(false);
+    expect(runtimeVersionProvesCommit("version: 7254 (0f727eab)", commit)).toBe(false);
+    expect(runtimeVersionProvesCommit("version: 7254 (f727eab0)", commit)).toBe(false);
+    expect(runtimeVersionProvesCommit("version: 7254", commit)).toBe(false);
+    expect(runtimeVersionProvesCommit("version: 7254 (f727eab)", "f727eab")).toBe(false);
+  });
+});
+
 describe("Strix speculation experiment contract", () => {
   it("preflights every exact artifact before residency can be unloaded", async () => {
     const root = mkdtempSync(join(tmpdir(), "strix-spec-preflight-"));
@@ -164,11 +182,27 @@ describe("Strix speculation experiment contract", () => {
         kernel: () => "test", mesa: () => null, rocm: () => null,
       })).rejects.toThrow(/model hash differs/i);
       raw.model.artifactSha256 = digest("model");
+      // Stock llama.cpp prints only the short hash: accepted because the binary digest matched (INFER-544).
+      const stockVersion = `version: 7254 (${config.runtime.commit.slice(0, 7)})\nbuilt with cc (GCC) 13.2.0 for x86_64-linux-gnu`;
       await expect(preflightStrixSpeculationArtifacts(validateStrixSpeculationExperimentConfig(raw), {
-        version: () => `llama.cpp ${config.runtime.commit.slice(0, 8)}`,
+        version: () => stockVersion,
+        devices: () => "Vulkan0: AMD Radeon 8060S (Vulkan)",
+        kernel: () => "test", mesa: () => null, rocm: () => null,
+      })).resolves.toMatchObject({ runtimeVersion: stockVersion });
+      const otherCommit = (config.runtime.commit[0] === "a" ? "b" : "a") + config.runtime.commit.slice(1);
+      await expect(preflightStrixSpeculationArtifacts(validateStrixSpeculationExperimentConfig(raw), {
+        version: () => `version: 7254 (${otherCommit.slice(0, 7)})`,
         devices: () => "Vulkan0: AMD Radeon 8060S (Vulkan)",
         kernel: () => "test", mesa: () => null, rocm: () => null,
       })).rejects.toThrow(/immutable commit/i);
+      // A short hash never stands in for a binary whose digest differs from the reviewed config.
+      raw.runtime.binarySha256 = "0".repeat(64);
+      await expect(preflightStrixSpeculationArtifacts(validateStrixSpeculationExperimentConfig(raw), {
+        version: () => stockVersion,
+        devices: () => "Vulkan0: AMD Radeon 8060S (Vulkan)",
+        kernel: () => "test", mesa: () => null, rocm: () => null,
+      })).rejects.toThrow(/runtimeBinary hash differs/i);
+      raw.runtime.binarySha256 = digest("binary");
       await expect(preflightStrixSpeculationArtifacts(validateStrixSpeculationExperimentConfig(raw), {
         version: () => `llama.cpp ${config.runtime.commit}`,
         devices: () => "CPU",

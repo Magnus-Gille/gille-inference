@@ -13,6 +13,7 @@ import {
   executeStrixSpeculationExperiment,
   mergeStrixSpeculationCycleReports,
   parseStrixSpeculationExperimentArgs,
+  runtimeVersionProvesCommit,
   STRIX_NO_THRESHOLDS_SHA256,
   strixDraftSettingsSha256,
   validateStrixSpeculationExperimentConfig,
@@ -191,8 +192,10 @@ export async function preflightStrixSpeculationArtifacts(
     hashes[label] = observed;
   }
   checkBudget();
+  // The runtime binary's SHA-256 was checked against the reviewed config above, so an abbreviated
+  // stock `--version` hash is accepted only as a consistency check on that digest (INFER-544).
   const runtimeVersion = probes.version(config.runtime.binaryPath);
-  if (runtimeVersion === null || !runtimeVersion.includes(config.runtime.commit)) {
+  if (runtimeVersion === null || !runtimeVersionProvesCommit(runtimeVersion, config.runtime.commit)) {
     throw new Error("runtime --version does not prove the configured immutable commit");
   }
   checkBudget();
