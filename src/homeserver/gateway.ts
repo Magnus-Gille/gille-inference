@@ -59,6 +59,7 @@ import {
 } from "./keystore.js";
 import { checkQuota, recordUsage, checkRateWindow, snapshotQuota, type QuotaLimits, type QuotaReservation } from "./quota.js";
 import { describeQuotaFailure, quotaScopeForPrincipal } from "./quota-error.js";
+import { estimateChatPromptTokens } from "./token-estimate.js";
 import { describeCreditBalance } from "./account-balance.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -1218,9 +1219,12 @@ async function readBuffer(
   });
 }
 
-/** Estimate request token cost: prompt chars/4 + the (capped) max_tokens reservation. */
-function estimateTokens(rawBody: string, effectiveMax: number): number {
-  return Math.ceil(rawBody.length / 4) + effectiveMax;
+/**
+ * Estimate request token cost: the prompt estimate (chars/4, with image parts at a fixed per-image
+ * budget instead of their base64 payload; INFER-548) + the (capped) max_tokens reservation.
+ */
+function estimateTokens(rawBody: string, effectiveMax: number, parsed?: unknown): number {
+  return estimateChatPromptTokens(rawBody, parsed) + effectiveMax;
 }
 
 interface ParsedChatBody {
@@ -1589,7 +1593,7 @@ function traceErrorClassForOutcome(outcome: string, errorClass: string | null): 
 
 /** Estimate prompt tokens from the raw body when no usage frame is available. */
 function estimatePromptTokens(rawBody: string): number {
-  return Math.ceil(rawBody.length / 4);
+  return estimateChatPromptTokens(rawBody);
 }
 
 /** A metered result that charges nothing (errored / non-2xx upstream). */
@@ -2543,9 +2547,10 @@ async function handleChatProxy(
     // No usage frame: fall back to a conservative estimate (prompt + capped completion). An
     // owner's uplifted allowance is headroom, not observed output: bill the ordinary ceiling.
     const fallbackCompletion = reservationMaxTokens(cfg, parsed.model, effectiveMax, maxTokensTier(principal));
+    const promptEstimate = estimatePromptTokens(rawBody);
     return {
-      totalTokens: estimatePromptTokens(rawBody) + fallbackCompletion,
-      promptTokens: estimatePromptTokens(rawBody),
+      totalTokens: promptEstimate + fallbackCompletion,
+      promptTokens: promptEstimate,
       completionTokens: fallbackCompletion,
       canonicalModel: servedModel,
       ttftMs,
@@ -2698,9 +2703,10 @@ async function handleChatProxy(
     // which would over-bill an unmetered response).
     emitInferenceTrace("ok");
     emitResponseTrace("ok");
+    const promptEstimate = estimatePromptTokens(rawBody);
     return {
-      totalTokens: estimatePromptTokens(rawBody),
-      promptTokens: estimatePromptTokens(rawBody),
+      totalTokens: promptEstimate,
+      promptTokens: promptEstimate,
       completionTokens: null,
       canonicalModel: servedModel,
       ttftMs: null,
@@ -2709,9 +2715,10 @@ async function handleChatProxy(
     // 2xx JSON without a usage frame — fall back to the prompt-only estimate as well.
     emitInferenceTrace("ok");
     emitResponseTrace("ok");
+    const promptEstimate = estimatePromptTokens(rawBody);
     return {
-      totalTokens: estimatePromptTokens(rawBody),
-      promptTokens: estimatePromptTokens(rawBody),
+      totalTokens: promptEstimate,
+      promptTokens: promptEstimate,
       completionTokens: null,
       canonicalModel: servedModel,
       ttftMs: null,
@@ -5752,7 +5759,11 @@ export async function handleRequest(
       }
       // Floor at 1, ceiling at the per-request cap (owner-tier explicit requests: ownerMaxTokens).
       const effectiveMax = clampMaxTokensForModel(cfg, parsed.model, parsed.requestedMax, maxTokensTier(principal));
-      const est = estimateTokens(raw, reservationMaxTokens(cfg, parsed.model, effectiveMax, maxTokensTier(principal)));
+      const est = estimateTokens(
+        raw,
+        reservationMaxTokens(cfg, parsed.model, effectiveMax, maxTokensTier(principal)),
+        parsed.obj
+      );
       // Backoff is keyed by authenticated caller and known model, never global.
       const failureBackoff = lctx.node === "m5" && parsed.model !== null &&
         (principal.modelAllowList.length === 0 || principal.modelAllowList.includes(parsed.model))

@@ -782,6 +782,14 @@ EOF</pre>
         </p>
 
         <p>
+          <strong>Images:</strong> models that accept images take OpenAI-style
+          <span class="badge mono">image_url</span> content parts, including base64
+          <span class="badge mono">data:image/…;base64,…</span> URLs. Before admission, each image
+          part counts as 4,096 tokens against your TPM and daily limits, not its base64 size; the
+          charge is then reconciled to the tokens the model reports.
+        </p>
+
+        <p>
           <strong>Flint:</strong> <span class="badge mono">flint</span> is the
           official Recursive Flint 40B-A2.5B INT4/Q4_1 model, intended for text, tool use and reasoning.
           Its configured context is 262,144 tokens and speed is currently unmeasured. Check availability with your key: when an authenticated <span class="badge mono">/v1/models</span>
