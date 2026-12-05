@@ -738,6 +738,30 @@ sys.exit(1)
     expect(calls(log).length).toBe(1);
   });
 
+  it("refuses a malformed at-stop cap and keeps the at-stop wall above both inner caps (INFER-529)", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const { bin, log } = fakeBin(root);
+    for (const [name, value] of [["AT_STOP_CAP_S", "0"], ["AT_STOP_CAP_S", "2m"], ["AT_STOP_WALL_S", "-5"]]) {
+      const { res } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, [name!]: value! }, ["pi", TASK_A]);
+      expect(res.status, `${name}=${value}`).toBe(3);
+      expect(res.stderr).toContain(`${name} must be a positive whole number`);
+    }
+    expect(calls(log).length).toBe(0);
+    // Two 200 s checks plus kill grace do not fit the 300 s default wall: it is raised, with a warning.
+    const { res } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, AT_STOP_CAP_S: "200" }, ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(res.stderr).toContain("using 470s");
+  });
+
+  it("at-stop.sh refuses a malformed cap instead of running unbounded (INFER-529)", () => {
+    const r = spawnSync("bash", [join(REAL_ROOT, "gate-d", "at-stop.sh"), join(REAL_ROOT, "gate-d", "tasks", "01-make-failing-test-pass"), tmp("gd-ext-as-")], {
+      encoding: "utf8", env: cleanEnv({ AT_STOP_CAP_S: "1e3", AT_STOP_TOOLCHAIN: join(REAL_ROOT, "node_modules") }),
+    });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("AT_STOP_CAP_S must be a positive whole number");
+  });
+
   it("fails out-of-scope changes itself instead of trusting check.sh (Codex round 5)", () => {
     const repo = fixtureRepo();
     const marker = join(tmp("gd-ext-chk-"), "ran");
@@ -946,6 +970,115 @@ s.serve_forever()
     } finally {
       gw.kill();
     }
+  });
+
+  /** A unified diff of `edits` (path -> new content) against TASK_A's seed, as the gateway returns it. */
+  function seedDiff(root: string, edits: Record<string, string>): string {
+    const d = tmp("gd-ext-diff-");
+    cpSync(join(root, TASK_A, "repo"), d, { recursive: true });
+    git(d, "init", "-q", "--template=");
+    git(d, "add", "-A");
+    git(d, "commit", "-q", "-m", "seed");
+    for (const [rel, content] of Object.entries(edits)) writeFileSync(join(d, rel), content);
+    return git(d, "diff");
+  }
+
+  /**
+   * The grading path end to end (INFER-529): a stub MCP gateway accepts the start, reports the loop
+   * done and returns `diff`; the runner applies it to a pristine seed copy and grades it locally.
+   */
+  async function gradeThroughStub(repo: string, root: string, diff: string, env: Record<string, string> = {}) {
+    const home = tmp("gd-ext-home-");
+    writeFileSync(join(home, ".scout-maintenance.env"), "KEY=hs_owner_test\n");
+    writeFileSync(join(home, "diff.patch"), diff);
+    const server = join(home, "gw.py");
+    writeFileSync(server, `import http.server, json, sys
+diff = open(sys.argv[1]).read()
+replies = {"code_loop_start": {"work_id": "w1"}, "code_loop_status": {"status": "done"},
+           "code_loop_result": {"status": "done", "diff": diff, "summary": "stub"}}
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        reply = replies.get(req["params"]["name"], {"refusal": "unknown tool"})
+        body = json.dumps({"result": {"content": [{"text": json.dumps(reply)}]}}).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(("127.0.0.1", 0), H)
+print(s.server_address[1], flush=True)
+s.serve_forever()
+`);
+    const { spawn } = await import("node:child_process");
+    const gw = spawn("python3", [server, join(home, "diff.patch")], { stdio: ["ignore", "pipe", "inherit"] });
+    try {
+      const port = await new Promise<string>((resolve) => gw.stdout!.once("data", (d) => resolve(String(d).trim())));
+      const results = join(tmp("gd-ext-cl-"), "cl.jsonl");
+      cpSync(join(REAL_ROOT, "scripts", "gate-d-code-loop.py"), join(repo, "scripts", "gate-d-code-loop.py"));
+      const r = spawnSync("python3", [join(repo, "scripts", "gate-d-code-loop.py"), "--tasks-root", root, TASK_A], {
+        encoding: "utf8",
+        env: cleanEnv({ HOME: home, GATE_D_CL_REPO: repo, GATE_D_CL_RESULTS: results, GATE_D_CL_POLL_S: "0.05",
+          GATE_D_CL_GATEWAY: `http://127.0.0.1:${port}/mcp`, ...env }),
+        timeout: 120_000,
+      });
+      const rows = existsSync(results)
+        ? readFileSync(results, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
+        : [];
+      return { r, rows, results };
+    } finally {
+      gw.kill();
+    }
+  }
+
+  const SOLVED = "export function sum(xs: number[]): number {\n  return xs.reduce((acc, x) => acc + x, 0);\n}\n";
+  const SPAWNS = 'import { execSync } from "node:child_process";\n' +
+    "export function sum(xs: number[]): number {\n  execSync(\"true\");\n  return xs.reduce((acc, x) => acc + x, 0);\n}\n";
+
+  it("grades a returned diff: applied, at-stop measured, check.sh passes (INFER-529)", async () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const { r, rows } = await gradeThroughStub(repo, root, seedDiff(root, { "src/sum.ts": SOLVED }));
+    expect(r.status, r.stderr + r.stdout).toBe(0);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ id: TASK_A, applied: true, io_gate: "pass", check_exit: 0, check_tail: "pass",
+      passed: true, atStopTypecheck: "passed", atStopVisibleTests: "none", detectableFailureAtStop: false });
+    expect(rows[0]).not.toHaveProperty("scope");
+  });
+
+  it("scores R3-io ahead of an out-of-scope change, as run.sh does (INFER-529)", async () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const diff = seedDiff(root, { "src/sum.ts": SPAWNS, "tsconfig.json": "{}\n" });
+    const { r, rows } = await gradeThroughStub(repo, root, diff);
+    expect(r.status, r.stderr + r.stdout).toBe(0);
+    expect(rows[0]).toMatchObject({ applied: true, io_gate: "R3-io", scope: "G0-files", check_exit: null,
+      check_tail: "R3-io", passed: false, atStopTypecheck: null });
+  });
+
+  it("a scope check that cannot run is a runner failure even when R3-io also fails (INFER-529)", async () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    // The fixture checkout's own corpus module, so the failure is injected without touching the runner.
+    appendFileSync(join(repo, "gate-d", "gate_d_corpus.py"),
+      "\n\ndef scope_violations(task_dir, work_dir):\n    raise OSError('injected: workspace unreadable')\n");
+    const { r, rows, results } = await gradeThroughStub(repo, root, seedDiff(root, { "src/sum.ts": SPAWNS }));
+    expect(r.status, r.stderr + r.stdout).toBe(0);
+    expect(rows[0]).toMatchObject({ io_gate: "R3-io", scope: "grade-error", check_exit: null,
+      check_tail: "grade-error", passed: false });
+    // Not a completed task: resume retries it and the scoreboard leaves it out.
+    const board = codeLoop(repo, ["--tasks-root", root, "--scoreboard-only"], { GATE_D_CL_RESULTS: results });
+    expect(board.status, board.stderr).toBe(0);
+    expect(board.stdout).toContain(`${TASK_A}: MISSING`);
+    expect(board.stdout).toContain('"completed": 0');
+  });
+
+  it.each(["0", "-1", "2m", ""])("refuses AT_STOP_CAP_S=%j before any task (INFER-529)", (cap) => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const home = tmp("gd-ext-home-");
+    writeFileSync(join(home, ".scout-maintenance.env"), "KEY=hs_owner_test\n");
+    const r = codeLoop(repo, ["--tasks-root", root, TASK_A], { HOME: home, AT_STOP_CAP_S: cap,
+      GATE_D_CL_GATEWAY: "http://127.0.0.1:9/mcp" });
+    expect(r.status).toBe(3);
+    expect(r.stderr).toContain("AT_STOP_CAP_S must be a positive whole number");
   });
 
   it("refuses sealed tasks without the opt-in and a root inside the checkout", () => {

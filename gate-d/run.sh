@@ -164,6 +164,24 @@ GRADE_CAP_S="${GATE_D_GRADE_CAP_S:-600}"
 if ! [[ "$GRADE_CAP_S" =~ ^[0-9]+$ ]] || [ "$((10#$GRADE_CAP_S))" -le 0 ]; then
   echo "error: GATE_D_GRADE_CAP_S must be a positive whole number of seconds (got '$GRADE_CAP_S')" >&2; exit 3
 fi
+# at-stop.sh runs up to two checks (tsc, visible tests), each under its own GNU timeout of
+# AT_STOP_CAP_S. timeout starts a new process group, which the outer wall's kill does not reach, so
+# a check's descendants could outlive the row if the outer wall fired first. The outer wall
+# therefore always outlasts both inner caps plus their kill grace and the copy (INFER-529). Why not
+# kill the inner groups from outside: the runner never learns their process-group ids, and GNU
+# timeout has no option to stay in its caller's group while still killing its child's descendants.
+AT_STOP_CAP_S="${AT_STOP_CAP_S:-120}"
+AT_STOP_WALL_S="${AT_STOP_WALL_S:-300}"
+for v in AT_STOP_CAP_S AT_STOP_WALL_S; do
+  if ! [[ "${!v}" =~ ^[0-9]+$ ]] || [ "$((10#${!v}))" -le 0 ]; then
+    echo "error: $v must be a positive whole number of seconds (got '${!v}')" >&2; exit 3
+  fi
+done
+AT_STOP_MIN_WALL_S=$(( 2 * (10#$AT_STOP_CAP_S + 5) + 60 ))
+if [ "$((10#$AT_STOP_WALL_S))" -lt "$AT_STOP_MIN_WALL_S" ]; then
+  echo "  [warn] AT_STOP_WALL_S=$AT_STOP_WALL_S is below two AT_STOP_CAP_S checks; using ${AT_STOP_MIN_WALL_S}s" >&2
+  AT_STOP_WALL_S="$AT_STOP_MIN_WALL_S"
+fi
 # check.sh's output goes to $3. External runs pass a runner-owned file outside the work dir, so an
 # arm cannot plant a FIFO where the grader writes; r1/r2 keep the work-dir .check.log.
 # External grading runs in the same explicit environment the startup probe verified: exactly
@@ -569,8 +587,8 @@ PY
       # No .git in the copy: R3-io and the scope check never inspect it, so a module placed there
       # could otherwise be imported and executed by the visible tests (Codex review, INFER-521).
       AT_STOP_JSON="$( cd "$AT_STOP_W" && grading_env "$AT_STOP_HOME" \
-          env AT_STOP_CAP_S="${AT_STOP_CAP_S:-120}" AT_STOP_TOOLCHAIN="$REPO_ROOT/node_modules" \
-          "$TIMEOUT_BIN" -k 10 "${AT_STOP_WALL_S:-300}" bash "$ROOT/at-stop.sh" "$T" "$AT_STOP_W" </dev/null 2>/dev/null )" \
+          env AT_STOP_CAP_S="$((10#$AT_STOP_CAP_S))" AT_STOP_TOOLCHAIN="$REPO_ROOT/node_modules" \
+          "$TIMEOUT_BIN" -k 10 "$AT_STOP_WALL_S" bash "$ROOT/at-stop.sh" "$T" "$AT_STOP_W" </dev/null 2>/dev/null )" \
         || AT_STOP_JSON="{}"
     fi
     [ -n "$AT_STOP_W" ] && rm -rf "$AT_STOP_W"

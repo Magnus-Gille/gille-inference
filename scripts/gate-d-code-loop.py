@@ -30,11 +30,19 @@ CHECK = os.path.join(REPO, "gate-d", "check.sh")
 WORKROOT = os.path.join(REPO, "gate-d", ".work-cl")  # INSIDE the repo: check.sh npx --no-install walks up to node_modules (run.sh lesson)
 RESULTS = os.environ.get("GATE_D_CL_RESULTS", os.path.join(REPO, "data", "gate-d-cl-results.jsonl"))
 POLL_S, DEADLINE_S, WALL_S = 10, 720, 600
+# Tests point the runner at a local stub gateway and need no 10 s poll; production keeps the default.
+_poll = os.environ.get("GATE_D_CL_POLL_S", "")
+if _poll:
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", _poll) or float(_poll) <= 0:
+        print(f"error: GATE_D_CL_POLL_S must be a positive number of seconds (got {_poll!r})", file=sys.stderr)
+        raise SystemExit(3)
+    POLL_S = float(_poll)
 GRADER_START_FAILURES = (125, 126, 127)
 
 sys.path.insert(0, os.path.join(REPO, "gate-d"))
 from gate_d_corpus import (  # noqa: E402
     ExternalCorpusError,
+    SpecialWorkspaceFile,
     external_root,
     scope_violations,
     external_tasks,
@@ -206,6 +214,15 @@ if not re.fullmatch(r"[0-9]+", _cap) or int(_cap) <= 0:
     print(f"error: GATE_D_GRADE_CAP_S must be a positive whole number of seconds (got {_cap!r})", file=sys.stderr)
     raise SystemExit(3)
 GRADE_CAP_S = int(_cap)
+# at-stop.sh runs up to two checks, each under its own GNU timeout of AT_STOP_CAP_S; timeout starts
+# a new process group that run_capped's killpg does not reach, so the outer wall must outlast both
+# inner caps plus kill grace (INFER-529, the same rule as gate-d/run.sh).
+_at_cap = os.environ.get("AT_STOP_CAP_S", "120")
+if not re.fullmatch(r"[0-9]+", _at_cap) or int(_at_cap) <= 0:
+    print(f"error: AT_STOP_CAP_S must be a positive whole number of seconds (got {_at_cap!r})", file=sys.stderr)
+    raise SystemExit(3)
+AT_STOP_CAP_S = int(_at_cap)
+AT_STOP_WALL_S = max(300, 2 * (AT_STOP_CAP_S + 5) + 60)
 
 
 def grading_env(home):
@@ -296,13 +313,13 @@ def at_stop(tdir, wdir):
         # could otherwise be imported and executed by the visible tests (Codex review, INFER-521).
         shutil.copytree(wdir, scratch, symlinks=True, ignore=lambda d, names: [".git"] if d == wdir else [])
         os.mkdir(home, 0o700)
-        env = dict(grading_env(home), AT_STOP_CAP_S=os.environ.get("AT_STOP_CAP_S", "120"),
+        env = dict(grading_env(home), AT_STOP_CAP_S=str(AT_STOP_CAP_S),
                    # Named explicitly, never taken from the candidate-controlled node_modules link.
                    AT_STOP_TOOLCHAIN=os.path.join(REPO, "node_modules"))
         # Its own process group, killed whole at the wall cap: visible tests that hang must not
         # outlive the row even where at-stop.sh has no timeout binary (Codex review).
         rc, out = run_capped(["bash", "-c", 'cd "$1" && exec bash "$2" "$3" "$1" 2>/dev/null', "at-stop",
-                              scratch, AT_STOP, tdir], env, 300)
+                              scratch, AT_STOP, tdir], env, AT_STOP_WALL_S)
         if rc == 0:
             parsed = json.loads(out.strip() or "{}")
     except (OSError, subprocess.SubprocessError, ValueError, shutil.Error):
@@ -445,29 +462,41 @@ for tid in task_ids:
     else:
         row["applied"] = False
         row["apply_err"] = "empty diff"
-    # External corpora: a row passes only if gate R3-io AND check.sh pass (see gate-d/run.sh). The
-    # static gate runs first, so no candidate code (at-stop's visible tests included) executes for a
-    # workspace whose modules could reach files, processes or the module loader.
-    io_verdict, io_out = io_gate(tdir, wdir) if external else ("pass", "")
+    # External corpora: a row passes only if the scope check, gate R3-io AND check.sh pass, in the
+    # order and precedence of gate-d/run.sh (INFER-529). The non-executing scope check runs first: a
+    # FIFO, socket or device in the workspace (SpecialWorkspaceFile) would block any later read, so it
+    # is a G0-files model outcome and nothing else inspects the workspace; a scope check that cannot
+    # run is a runner failure (grade-error) that wins over every model outcome, R3-io included.
+    # Why not keep R3-io first (the #537 order): a row whose scope check could not run was then
+    # scored as an R3-io model failure, which run.sh never does.
+    scope, special_file = None, False
     if external:
-        row["io_gate"] = io_verdict
-        if io_verdict == "pass":
-            row.update(at_stop(tdir, wdir))  # before check.sh stages the hidden oracle
-        else:
-            print(f"  [warn] gate {io_verdict}; at-stop.sh not run and its fields are null", flush=True)
-    scope = None
-    if external and io_verdict == "pass":
-        # The scope check is authoritative for external tasks (Codex review): check.sh's G0-files gate
-        # reads a newline-delimited list and can miss paths this check rejects.
         try:
             scope = "G0-files" if scope_violations(Path(tdir), Path(wdir)) else None
+        except SpecialWorkspaceFile:
+            scope, special_file = "G0-files", True
         except (ValueError, OSError):
             scope = "grade-error"
         if scope is not None:
             row["scope"] = scope
+    # The static gate runs before any candidate code (at-stop's visible tests included) executes, so
+    # nothing runs for a workspace whose modules could reach files, processes or the module loader.
+    io_verdict = "pass"
+    if external and not special_file:
+        io_verdict, _ = io_gate(tdir, wdir)
+        row["io_gate"] = io_verdict
+    if external:
+        if io_verdict == "pass" and scope is None:
+            row.update(at_stop(tdir, wdir))  # before check.sh stages the hidden oracle
+        else:
+            print(f"  [warn] {'scope ' + scope if scope else 'gate ' + io_verdict}; at-stop.sh not run and its fields are null", flush=True)
     if io_verdict != "pass" or scope is not None:
         row["check_exit"] = None
-        row["check_tail"] = io_verdict if io_verdict != "pass" else scope
+        # Precedence as in run.sh: R3-io-error > grade-error > special file > R3-io > G0-files.
+        if io_verdict == "R3-io-error" or scope == "grade-error" or special_file:
+            row["check_tail"] = "R3-io-error" if io_verdict == "R3-io-error" else scope
+        else:
+            row["check_tail"] = io_verdict if io_verdict != "pass" else scope
         row["passed"] = False
     else:
         # Bounded per process group: an oracle stuck in candidate code cannot stall the run.

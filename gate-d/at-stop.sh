@@ -28,6 +28,9 @@ TC="${AT_STOP_TOOLCHAIN:-$(readlink -f "$WORK/node_modules" 2>/dev/null || true)
 VISIBLE="$(python3 -c "import json,sys;print(1 if json.load(open(sys.argv[1])).get('visibleTests') else 0)" "$TASKDIR/meta.json")" \
   || { echo "at-stop: unreadable meta.json" >&2; exit 2; }
 CAP="${AT_STOP_CAP_S:-120}"
+[[ "$CAP" =~ ^[0-9]+$ ]] && [ "$((10#$CAP))" -gt 0 ] \
+  || { echo "at-stop: AT_STOP_CAP_S must be a positive whole number of seconds" >&2; exit 2; }
+CAP="$((10#$CAP))"
 TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || true)"
 run_capped(){ if [ -n "$TIMEOUT_BIN" ]; then "$TIMEOUT_BIN" -k 5 "$CAP" "$@"; else "$@"; fi; }
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/at-stop.XXXXXX")" || { echo "at-stop: mktemp failed" >&2; exit 2; }
