@@ -36,12 +36,20 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
+// Fixture git runs with an explicit environment allowlist: no inherited config, URL rewrites or
+// transports other than the local `file` one.
+const FIXTURE_GIT_ENV = {
+  PATH: process.env.PATH ?? "/usr/bin:/bin",
+  HOME: "/nonexistent-m5-review-test-home",
+  XDG_CONFIG_HOME: "/nonexistent-m5-review-test-home",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_ALLOW_PROTOCOL: "file",
+  GIT_TERMINAL_PROMPT: "0",
+};
+
 function git(cwd: string, ...args: string[]) {
-  return execFileSync("git", args, {
-    cwd,
-    encoding: "utf8",
-    env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
-  }).trim();
+  return execFileSync("git", args, { cwd, encoding: "utf8", env: FIXTURE_GIT_ENV }).trim();
 }
 
 function repo(remote = "git@github.com:Magnus-Gille/gille-inference.git", trackBase = true) {
@@ -128,9 +136,11 @@ describe("m5 review checks (INFER-249)", () => {
       expect(containsSensitiveContent(`key9${prefix}${"a".repeat(24)}`), `glued ${prefix}`).toBe(true);
     }
     const invite = ["inv", "_", "Ab9-_".repeat(9)].join("");
-    for (const token of [FAKE_TOKEN, invite, ["sk", "-proj-", "b".repeat(30)].join(""), ["AKIA", "Q".repeat(16)].join("")]) {
+    for (const token of [FAKE_TOKEN, invite, ["sk", "-proj-", "b".repeat(30)].join(""), ["AKIA", "Q".repeat(16)].join(""),
+      ["AI", "za", "c".repeat(35)].join("")]) {
       expect(containsSensitiveContent(token), "alone").toBe(true);
       expect(containsSensitiveContent(`x_${token}`), "glued").toBe(true);
+      expect(containsSensitiveContent(`${token}Z9_more`), "suffixed").toBe(true);
     }
   });
 
@@ -251,7 +261,7 @@ describe("m5 review checks (INFER-249)", () => {
     const clone = realpathSync(mkdtempSync(join(tmpdir(), "m5-review-partial-")));
     dirs.push(clone);
     execFileSync("git", ["-c", "protocol.file.allow=always", "clone", "-q", "--no-checkout", "--filter=blob:none",
-      `file://${upstream.dir}`, clone], { env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
+      `file://${upstream.dir}`, clone], { env: FIXTURE_GIT_ENV });
     // The repository itself allows the file transport; the helper's empty allowlist must still win.
     git(clone, "config", "protocol.file.allow", "always");
     git(clone, "remote", "set-url", "origin", "git@github.com:Magnus-Gille/gille-inference.git");
@@ -267,8 +277,7 @@ describe("m5 review checks (INFER-249)", () => {
     expect(denials).toEqual([{ code: "review_git_failed" }]);
     // The empty allowlist alone (no GIT_NO_LAZY_FETCH, as on Git before 2.45) still blocks the
     // fetch although the repository sets protocol.file.allow=always.
-    const { GIT_NO_LAZY_FETCH: _omit, GIT_ALLOW_PROTOCOL: _omit2, ...inherited } = process.env;
-    const plainEnv = { ...inherited, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+    const { GIT_ALLOW_PROTOCOL: _omit, ...plainEnv } = FIXTURE_GIT_ENV;
     expect(() => execFileSync("git", [...REVIEW_GIT_CONFIG.flatMap((e: string) => ["-c", e]), "diff", upstream.base, head],
       { cwd: clone, stdio: "pipe", env: { ...plainEnv, GIT_ALLOW_PROTOCOL: REVIEW_GIT_ENV.GIT_ALLOW_PROTOCOL } })).toThrow();
     // Positive control, still offline: allowing only `file` lets the same diff fetch from the local
@@ -320,8 +329,8 @@ describe("m5 review checks (INFER-249)", () => {
     const head = commit(dir, { "src/a.ts": "export const a = 2;\n" });
     git(dir, "config", "diff.orderFile", join(dir, "missing-order-file"));
     expect((await prepareReview({ cwd: dir, base, head, config })).fileCount).toBe(1);
-    expect(gitVersionSupported(parseGitVersion("git version 2.23.4"))).toBe(false);
-    expect(gitVersionSupported(parseGitVersion("git version 2.24.0"))).toBe(true);
+    expect(gitVersionSupported(parseGitVersion("git version 2.29.3"))).toBe(false);
+    expect(gitVersionSupported(parseGitVersion("git version 2.30.0"))).toBe(true);
     expect(gitVersionSupported(parseGitVersion("git version 3.0.0 (Apple Git-1)"))).toBe(true);
     expect(gitVersionSupported(parseGitVersion("nonsense"))).toBe(false);
     const oldGit = async (cwd: string, args: string[]) => {
@@ -330,6 +339,50 @@ describe("m5 review checks (INFER-249)", () => {
     };
     expect(await denialsOf(prepareReview({ cwd: dir, base, head, config, git: oldGit })))
       .toEqual([{ code: "review_git_failed" }]);
+  });
+
+  it("fails closed on a filename that is not valid UTF-8", async () => {
+    const { dir, base, config } = repo();
+    writeFileSync(Buffer.concat([Buffer.from(join(dir, "src/")), Buffer.from([0x6b, 0xff, 0x2e, 0x74, 0x78, 0x74])]), "x\n");
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", "odd name");
+    const head = git(dir, "rev-parse", "HEAD");
+    expect(await denialsOf(prepareReview({ cwd: dir, base, head, config })))
+      .toEqual([{ code: "review_secret_path", ref: "file#1" }]);
+  });
+
+  it("finds a private key inside a binary blob whose diff shows no content", async () => {
+    const { dir, base, config } = repo();
+    git(dir, "update-ref", "-d", "refs/remotes/origin/main");
+    const blob = (tail: string) => Buffer.concat([Buffer.from([0, 1, 2, 0]), Buffer.from(`${PRIVATE_KEY_LINE}\n${"Q".repeat(64)}${tail}`)]);
+    write(dir, "assets/x.bin", "");
+    writeFileSync(join(dir, "assets/x.bin"), blob("A"));
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", "bin");
+    const mid = git(dir, "rev-parse", "HEAD");
+    git(dir, "update-ref", "refs/remotes/origin/main", mid);
+    writeFileSync(join(dir, "assets/x.bin"), blob("B"));
+    git(dir, "commit", "-qam", "bin2");
+    const head = git(dir, "rev-parse", "HEAD");
+    expect(await denialsOf(prepareReview({ cwd: dir, base: mid, head, config })))
+      .toEqual([{ code: "review_secret_content", ref: "file#1" }]);
+    expect(base).not.toBe(mid);
+  });
+
+  it("keeps hunks separate even when the checkout sets diff.interHunkContext", async () => {
+    const lines = Array.from({ length: 80 }, (_, i) => `line ${i}`);
+    const { dir, config } = repo();
+    git(dir, "update-ref", "-d", "refs/remotes/origin/main");
+    const mid = commit(dir, { "src/long.txt": `${lines.join("\n")}\n` });
+    git(dir, "update-ref", "refs/remotes/origin/main", mid);
+    const changed = [...lines];
+    changed[5] = "changed 5";
+    changed[60] = "changed 60";
+    const head = commit(dir, { "src/long.txt": `${changed.join("\n")}\n` });
+    git(dir, "config", "diff.interHunkContext", "100");
+    const prepared = await prepareReview({ cwd: dir, base: mid, head, config });
+    expect(prepared.diff.match(/^@@/gm)).toHaveLength(2);
+    expect(prepared.diff).not.toContain("line 35");
   });
 
   it("checks both sides of a rename", async () => {

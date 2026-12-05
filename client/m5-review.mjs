@@ -60,9 +60,12 @@ const SENSITIVE_FILE_PATTERNS = [
 ];
 // The .env family applies to every path component, so files under a `.env.local/` directory count.
 const ENV_FAMILY = /^\.env/s;
-// A private key can be edited far from its PEM header, so changed files' full base and head blobs
-// are searched for this marker too, not only the hunks (git grep -E syntax).
-const PRIVATE_KEY_MARKER_ERE = "-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY( BLOCK)?-----";
+// A private key can be edited far from its PEM header, so every changed file's full base and head
+// blob is searched for this marker too, not only the hunks. Blobs are read by object id, so
+// filenames never matter and binary blobs are searched as well.
+const PRIVATE_KEY_MARKER = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/;
+// Total bytes of whole blobs read for that search; beyond it the review is refused as too large.
+const REVIEW_MAX_BLOB_SCAN_BYTES = 64 * 1024 * 1024;
 const SENSITIVE_CONTENT_PATTERNS = [
   /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/,
   // Every gateway-issued credential: tier keys, OAuth access/refresh tokens, auth and consent codes.
@@ -75,8 +78,9 @@ const SENSITIVE_CONTENT_PATTERNS = [
   /github_pat_[A-Za-z0-9_]{30,}/,
   /sk-(?:proj-|ant-|or-)?[A-Za-z0-9_-]{24,}/,
   /xox[abpr]-[A-Za-z0-9-]{10,}/,
-  /(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Z])/,
-  /AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])/,
+  // No trailing guard either: a complete fixed-width key followed by more characters is still a key.
+  /(?:AKIA|ASIA)[0-9A-Z]{16}/,
+  /AIza[0-9A-Za-z_-]{35}/,
 ];
 
 export const REVIEW_VERDICT_SCHEMA = Object.freeze({
@@ -223,7 +227,9 @@ export function githubRepoFromRemote(url) {
 
 export function isSensitivePath(path) {
   // eslint-disable-next-line no-control-regex
-  if (typeof path !== "string" || path.length === 0 || /[\u0000-\u001f\u007f]/.test(path)) return true;
+  // U+FFFD marks a filename that was not valid UTF-8 and was decoded lossily; such a name cannot be
+  // checked faithfully, so it fails closed.
+  if (typeof path !== "string" || path.length === 0 || /[\u0000-\u001f\u007f\ufffd]/.test(path)) return true;
   const parts = path.split("/").map((part) => part.toLowerCase());
   if (parts.some((part) => part === "" || part === "." || part === "..")) return true;
   const dirs = parts.slice(0, -1);
@@ -251,6 +257,29 @@ export function parseNameStatusZ(output) {
     index += 1 + paths.length;
   }
   return entries;
+}
+
+/**
+ * Parse `git diff --raw --no-abbrev -z` into the regular-file blob ids of each entry (base side,
+ * head side). Gitlinks (mode 160000) and absent sides (all-zero id) carry no blob.
+ */
+export function parseRawZ(output) {
+  const fields = output.split("\0");
+  if (fields[fields.length - 1] === "") fields.pop();
+  const items = [];
+  for (let index = 0; index < fields.length; ) {
+    const header = /^:([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40,64}) ([0-9a-f]{40,64}) ([ACDMRTUXB])[0-9]*$/.exec(fields[index]);
+    if (!header) throw new Error("Unexpected git raw output.");
+    const pathCount = header[5] === "R" || header[5] === "C" ? 2 : 1;
+    if (index + pathCount >= fields.length) throw new Error("Truncated git raw output.");
+    const blobs = [];
+    for (const [mode, id] of [[header[1], header[3]], [header[2], header[4]]]) {
+      if (mode !== "160000" && mode !== "000000" && !/^0+$/.test(id)) blobs.push(id);
+    }
+    items.push({ blobs: [...new Set(blobs)] });
+    index += 1 + pathCount;
+  }
+  return items;
 }
 
 /** Split a unified diff into hunks; each file header starts a new segment so headers are scanned too. */
@@ -332,8 +361,8 @@ function defaultCanExecute(path) {
   }
 }
 
-// Oldest Git whose behaviour this helper relies on (`rev-parse --end-of-options`, 2.24).
-export const REVIEW_MIN_GIT_VERSION = Object.freeze([2, 24]);
+// Oldest Git whose behaviour this helper relies on: `rev-parse --end-of-options` arrived in 2.30.
+export const REVIEW_MIN_GIT_VERSION = Object.freeze([2, 30]);
 // Each git call has a deadline, so a blocking checkout setting cannot hang preflight.
 export const REVIEW_GIT_TIMEOUT_MS = 30_000;
 
@@ -349,11 +378,8 @@ export function gitVersionSupported(version) {
   return major > minMajor || (major === minMajor && minor >= minMinor);
 }
 
-/**
- * Run hardened git. `okExitCodes` lists non-zero exits that are answers rather than failures
- * (git grep exits 1 when nothing matches).
- */
-export function runGit(cwd, args, { okExitCodes = [] } = {}) {
+/** Run hardened git; any failure rejects without git's own output. */
+export function runGit(cwd, args) {
   return new Promise((resolve, reject) => {
     const gitBinary = resolveGitBinary();
     if (gitBinary === null) return reject(new Error("git not found"));
@@ -370,7 +396,6 @@ export function runGit(cwd, args, { okExitCodes = [] } = {}) {
       },
       (error, stdout) => {
         if (!error) return resolve(stdout);
-        if (typeof error.code === "number" && okExitCodes.includes(error.code)) return resolve(stdout);
         // Never surface git's stderr: it can name paths. Callers map failures to closed codes.
         reject(error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? new GitOutputTooLarge() : new Error("git failed"));
       },
@@ -456,6 +481,8 @@ export async function prepareReview({ cwd, base, head, config, git = runGit, res
 
   const diffFlags = [
     "--no-ext-diff", "--no-textconv", "--no-relative", "--submodule=short", "--ignore-submodules=none", "-M", "-O/dev/null",
+    // Pin inter-hunk context too, so a checkout's diff.interHunkContext cannot widen the patch.
+    "--inter-hunk-context=0",
   ];
   let entries;
   let diff;
@@ -473,29 +500,22 @@ export async function prepareReview({ cwd, base, head, config, git = runGit, res
     if (containsSensitiveContent(hunk)) denials.push({ code: "review_secret_content", ref: `hunk#${index + 1}` });
   });
 
-  // Whole-blob private-key check: old paths at the base, new paths at the head.
+  // Whole-blob private-key check over each changed file's base and head blob, by object id.
   if (entries.length > 0 && entries.length <= REVIEW_MAX_FILES) {
     try {
-      const sides = [
-        [baseSha, entries.map((entry) => entry.paths[0])],
-        [headSha, entries.map((entry) => entry.paths[entry.paths.length - 1])],
-      ];
-      const flagged = new Set();
-      for (const [sha, paths] of sides) {
-        const out = await git(
-          root,
-          ["grep", "-I", "-l", "-z", "--no-color", "-E", "-e", PRIVATE_KEY_MARKER_ERE, sha, "--", ...new Set(paths)],
-          { okExitCodes: [1] },
-        );
-        for (const hit of out.split("\0")) {
-          if (hit.startsWith(`${sha}:`)) flagged.add(hit.slice(sha.length + 1));
+      const raw = parseRawZ(await git(root, ["diff", ...diffFlags, "--raw", "--no-abbrev", "-z", baseSha, headSha, "--"]));
+      if (raw.length !== entries.length) throw new Error("raw and name-status disagree");
+      let scanned = 0;
+      for (const [index, item] of raw.entries()) {
+        let flagged = false;
+        for (const blob of item.blobs) {
+          const content = await git(root, ["cat-file", "blob", blob]);
+          scanned += Buffer.byteLength(content, "utf8");
+          if (scanned > REVIEW_MAX_BLOB_SCAN_BYTES) throw new GitOutputTooLarge();
+          if (PRIVATE_KEY_MARKER.test(content)) flagged = true;
         }
+        if (flagged) denials.push({ code: "review_secret_content", ref: `file#${index + 1}` });
       }
-      entries.forEach((entry, index) => {
-        if (entry.paths.some((path) => flagged.has(path))) {
-          denials.push({ code: "review_secret_content", ref: `file#${index + 1}` });
-        }
-      });
     } catch (error) {
       denials.push({ code: error instanceof GitOutputTooLarge ? "review_size_exceeded" : "review_git_failed" });
     }
