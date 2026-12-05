@@ -17,9 +17,12 @@ chat=$(grep "^RATATOSKR_OWNER_CHAT_ID=" "$ENV_FILE" | cut -d= -f2-)
 payload=$(head -c 3000)
 text="AUTONOMY[gille]: $payload"
 
+# The bearer key never enters a process argv (/proc/*/cmdline is readable by other local users,
+# INFER-543): the bash builtin printf feeds it to curl through a process-substitution file
+# descriptor, read with `-H @file`.
 jq -n --arg t "$text" --argjson c "$chat" "{chat_id:\$c,text:\$t}" |
   curl -s -m 10 -X POST \
-    -H "Authorization: Bearer $key" \
+    -H @<(printf 'Authorization: Bearer %s\n' "$key") \
     -H "content-type: application/json" \
     --data-binary @- \
     http://huginmunin:3034/api/send
