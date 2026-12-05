@@ -1039,8 +1039,14 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    that model releases; a peak start budget is not such a bound, so an unknown residency or a resident
    model without a declared reclaim estimate gives no credit. Concurrent starts (INFER-352): the full
    budget of every *other* model the snapshot shows `starting` is debited (`inFlightDebitBytes`).
-   Starts admitted concurrently or queued, which `/running` does not show yet, are not covered until
-   the start-lease follow-up lands (ADR-008). The two observations (residency,
+   Starts this gateway admitted that `/running` does not show yet hold a per-request *start lease*
+   whose model budget is debited too (`leaseDebitBytes`, part of `inFlightDebitBytes`; ADR-008). One
+   decision mutex covers the observations, the decision and lease creation. A lease ends when the
+   backend answers the request (or the request leaves before dispatch), when a later decision sees
+   its model `ready`, or at the call timeout plus 30 s. Internal starters (code loop, orchestrator,
+   review cascade, admin model load) take no lease yet. In `enforce`, a concurrent start of a model without
+   a declared budget refuses with `503 insufficient_memory` (`inflight_budget_unknown`) until it
+   finishes. The two observations (residency,
    then host memory) share one 750 ms deadline, because the check runs while the request holds an
    admission slot; an expired observation is cancelled and counts as unavailable. A caller that
    disconnects during the observation is not forwarded. The shared log carries only the gateway's canonical

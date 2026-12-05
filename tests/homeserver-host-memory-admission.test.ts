@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   admitHostMemory,
+  admitHostMemoryWithLease,
+  StartLeaseRegistry,
   decideHostMemoryAdmission,
   parseHostMemoryBudgets,
   parseHostMemoryMode,
@@ -428,7 +430,7 @@ describe("admitHostMemory orchestration", () => {
 
   it("off performs no I/O", async () => {
     let calls = 0;
-    const r = await admitHostMemory(base("off"), "big", {
+    const r = await admitHostMemory(base("off"), "big", { leases: new StartLeaseRegistry(),
       getRunning: async () => { calls++; return []; },
       readMemory: async () => { calls++; return { ok: false, error: "x" }; },
       log: () => { calls++; },
@@ -439,7 +441,7 @@ describe("admitHostMemory orchestration", () => {
 
   it("shadow logs one content-free record and never rejects", async () => {
     const logs: Record<string, unknown>[] = [];
-    const r = await admitHostMemory(base("shadow"), "big", {
+    const r = await admitHostMemory(base("shadow"), "big", { leases: new StartLeaseRegistry(),
       getRunning: async () => [],
       readMemory: async () => ({ ok: true, memory: mem(100, 10) }),
       log: (rec) => logs.push(rec),
@@ -450,7 +452,7 @@ describe("admitHostMemory orchestration", () => {
   });
 
   it("enforce rejects with the right code, without byte numbers in the message", async () => {
-    const r = await admitHostMemory(base("enforce"), "big", {
+    const r = await admitHostMemory(base("enforce"), "big", { leases: new StartLeaseRegistry(),
       getRunning: async () => [],
       readMemory: async () => ({ ok: true, memory: mem(100, 10) }),
       log: () => {},
@@ -462,7 +464,7 @@ describe("admitHostMemory orchestration", () => {
 
   it("residency failure and memory failure are recorded, not swallowed", async () => {
     const logs: Record<string, unknown>[] = [];
-    const r = await admitHostMemory(base("enforce"), "big", {
+    const r = await admitHostMemory(base("enforce"), "big", { leases: new StartLeaseRegistry(),
       getRunning: async () => { throw new Error("running down"); },
       readMemory: async () => ({ ok: false, error: "meminfo gone" }),
       log: (rec) => logs.push(rec),
@@ -475,7 +477,7 @@ describe("admitHostMemory orchestration", () => {
     const logs: Record<string, unknown>[] = [];
     const secretShaped = "sk-live-0123456789abcdef-not-a-model";
     for (const label of [null, "unknown"]) {
-      const r = await admitHostMemory(base("enforce"), secretShaped, {
+      const r = await admitHostMemory(base("enforce"), secretShaped, { leases: new StartLeaseRegistry(),
         getRunning: async () => [],
         readMemory: async () => ({ ok: true, memory: mem(100, 90) }),
         log: (rec) => logs.push(rec),
@@ -491,7 +493,7 @@ describe("admitHostMemory orchestration", () => {
 
   it("a resident model in a non-start state is still checked and logged", async () => {
     const logs: Record<string, unknown>[] = [];
-    const r = await admitHostMemory(base("enforce"), "big", {
+    const r = await admitHostMemory(base("enforce"), "big", { leases: new StartLeaseRegistry(),
       getRunning: async () => [{ model: "big", state: "stopping", ttlSeconds: null }],
       readMemory: async () => ({ ok: true, memory: mem(100, 10) }),
       log: (rec) => logs.push(rec),
@@ -501,7 +503,7 @@ describe("admitHostMemory orchestration", () => {
   });
 
   it("shadow never fails a request: throwing log sink, non-Error rejections", async () => {
-    const r = await admitHostMemory(base("shadow"), "big", {
+    const r = await admitHostMemory(base("shadow"), "big", { leases: new StartLeaseRegistry(),
       getRunning: () => Promise.reject(undefined),
       readMemory: () => Promise.reject(null),
       log: () => { throw new Error("sink down"); },
@@ -509,7 +511,7 @@ describe("admitHostMemory orchestration", () => {
     expect(r).toBeNull();
     // A rejection value that cannot be converted to a string, and a getter that throws synchronously.
     const logs: Record<string, unknown>[] = [];
-    const unprintable = await admitHostMemory(base("shadow"), "big", {
+    const unprintable = await admitHostMemory(base("shadow"), "big", { leases: new StartLeaseRegistry(),
       getRunning: () => Promise.reject(Object.create(null)),
       readMemory: () => { throw Object.create(null); },
       log: (rec) => logs.push(rec),
@@ -521,7 +523,7 @@ describe("admitHostMemory orchestration", () => {
   it("an expired residency observation is cancelled, and both observations share one deadline", async () => {
     let seen: AbortSignal | undefined;
     const started = Date.now();
-    const r = await admitHostMemory(base("enforce"), "big", {
+    const r = await admitHostMemory(base("enforce"), "big", { leases: new StartLeaseRegistry(),
       getRunning: (signal) => { seen = signal; return new Promise(() => {}); },
       readMemory: () => new Promise(() => {}),
       log: () => {},
@@ -536,7 +538,7 @@ describe("admitHostMemory orchestration", () => {
 
   it("a completed observation is not aborted", async () => {
     let seen: AbortSignal | undefined;
-    await admitHostMemory(base("shadow"), "big", {
+    await admitHostMemory(base("shadow"), "big", { leases: new StartLeaseRegistry(),
       getRunning: async (signal) => { seen = signal; return []; },
       readMemory: async () => ({ ok: true, memory: mem(100, 90) }),
       log: () => {},
@@ -545,7 +547,7 @@ describe("admitHostMemory orchestration", () => {
   });
 
   it("a throwing log sink does not turn an enforce allow into a failure", async () => {
-    const r = await admitHostMemory(base("enforce"), "big", {
+    const r = await admitHostMemory(base("enforce"), "big", { leases: new StartLeaseRegistry(),
       getRunning: async () => [],
       readMemory: async () => ({ ok: true, memory: mem(100, 90) }),
       log: () => { throw new Error("sink down"); },
@@ -557,7 +559,7 @@ describe("admitHostMemory orchestration", () => {
     const never = <T>(): Promise<T> => new Promise<T>(() => {});
     const logs: Record<string, unknown>[] = [];
     const started = Date.now();
-    const shadow = await admitHostMemory(base("shadow"), "big", {
+    const shadow = await admitHostMemory(base("shadow"), "big", { leases: new StartLeaseRegistry(),
       getRunning: () => never(),
       readMemory: () => never(),
       log: (rec) => logs.push(rec),
@@ -568,7 +570,7 @@ describe("admitHostMemory orchestration", () => {
     expect(String(logs[0]!["residencyError"])).toContain("timed out");
     expect(String(logs[0]!["memoryError"])).toContain("timed out");
     // Enforce fails closed on the same condition instead of hanging.
-    const enforce = await admitHostMemory(base("enforce"), "big", {
+    const enforce = await admitHostMemory(base("enforce"), "big", { leases: new StartLeaseRegistry(),
       getRunning: () => never(),
       readMemory: () => never(),
       log: () => {},
@@ -600,5 +602,114 @@ describe("concurrent model starts (INFER-352)", () => {
     });
     expect(d.inFlightDebitBytes).toBe(40 * GIB);
     expect(d.outcome).toBe("allow");
+  });
+});
+
+describe("start leases (INFER-352, ADR-008)", () => {
+  const conf = (mode: HostMemoryAdmissionConfig["mode"], budgets: Record<string, number> = { a: 40, b: 40 }): HostMemoryAdmissionConfig => ({
+    mode,
+    ...cfg(budgets, 10),
+    retryAfterSeconds: 30,
+  });
+  const deps = (leases: StartLeaseRegistry, running: () => Array<{ model: string; state: string }> = () => [], availableGib = 100) => ({
+    leases,
+    getRunning: async () => running() as never,
+    readMemory: async () => ({ ok: true as const, memory: mem(128, availableGib) }),
+    log: () => {},
+  });
+
+  it("debits a concurrent admitted start that /running does not show yet, until it is released", async () => {
+    const leases = new StartLeaseRegistry();
+    // 100 GiB free; each start needs 40 + 10 reserve. Both fit alone, not together.
+    const first = await admitHostMemoryWithLease(conf("enforce"), "a", deps(leases, () => [], 85));
+    expect(first).toMatchObject({ rejection: null });
+    expect(first.lease).not.toBeNull();
+    const second = await admitHostMemoryWithLease(conf("enforce"), "b", deps(leases, () => [], 85));
+    expect(second.rejection).toMatchObject({ code: "insufficient_memory", reason: "insufficient_memory" });
+    expect(second.lease).toBeNull();
+    first.lease!.release();
+    first.lease!.release(); // idempotent
+    const third = await admitHostMemoryWithLease(conf("enforce"), "b", deps(leases, () => [], 85));
+    expect(third.rejection).toBeNull();
+  });
+
+  it("linearizes concurrent decisions: the second sees the first's lease", async () => {
+    const leases = new StartLeaseRegistry();
+    const slowRunning = async () => { await new Promise((r) => setTimeout(r, 20)); return []; };
+    const d = (model: string) => ({ ...deps(leases, () => [], 85), getRunning: slowRunning as never });
+    const [x, y] = await Promise.all([
+      admitHostMemoryWithLease(conf("enforce"), "a", d("a")),
+      admitHostMemoryWithLease(conf("enforce"), "b", d("b")),
+    ]);
+    expect([x.rejection === null, y.rejection === null]).toEqual([true, false]);
+  });
+
+  it("checks a second request for an already-leased model normally, with its own lease", async () => {
+    const leases = new StartLeaseRegistry();
+    const logs: Record<string, unknown>[] = [];
+    const first = await admitHostMemoryWithLease(conf("enforce"), "a", deps(leases, () => [], 85));
+    const second = await admitHostMemoryWithLease(conf("enforce"), "a", { ...deps(leases, () => [], 85), log: (r) => logs.push(r) });
+    // Its own model's lease is not debited, so it fits; a stranded lease never skips the check.
+    expect(second.rejection).toBeNull();
+    expect(logs[0]).toMatchObject({ outcome: "allow", reason: "fits", leaseDebitBytes: 0 });
+    first.lease!.release();
+    // The second holder still covers the start: b is still refused.
+    const b = await admitHostMemoryWithLease(conf("enforce"), "b", deps(leases, () => [], 85));
+    expect(b.rejection).not.toBeNull();
+    second.lease!.release();
+    expect(leases.size).toBe(0);
+  });
+
+  it("admitHostMemory (internal starters) never leaves a lease behind", async () => {
+    const leases = new StartLeaseRegistry();
+    expect(await admitHostMemory(conf("enforce"), "a", deps(leases, () => [], 85))).toBeNull();
+    expect(leases.size).toBe(0);
+  });
+
+  it("retires leases of a model a later snapshot shows ready, and never double-counts a visible start", async () => {
+    const leases = new StartLeaseRegistry();
+    const first = await admitHostMemoryWithLease(conf("enforce"), "a", deps(leases, () => [], 85));
+    expect(first.lease).not.toBeNull();
+    // /running now shows a starting: only the stateless debit applies, once.
+    const logs: Record<string, unknown>[] = [];
+    await admitHostMemoryWithLease(conf("shadow"), "b", { ...deps(leases, () => [{ model: "a", state: "starting" }], 85), log: (r) => logs.push(r) });
+    expect(logs[0]).toMatchObject({ inFlightDebitBytes: 40 * GIB, leaseDebitBytes: 0 });
+    // a is ready: its lease is retired, and its memory is already out of MemAvailable.
+    await admitHostMemoryWithLease(conf("shadow"), "b", deps(leases, () => [{ model: "a", state: "ready" }], 85));
+    expect(leases.active().map((l) => l.model)).toEqual(["b", "b"]);
+  });
+
+  it("drops a lease nobody released at its deadline", async () => {
+    let now = 0;
+    const leases = new StartLeaseRegistry(() => now);
+    const first = await admitHostMemoryWithLease(conf("enforce"), "a", { ...deps(leases, () => [], 85), leaseTtlMs: 1000 });
+    expect(first.lease).not.toBeNull();
+    now = 999;
+    expect((await admitHostMemoryWithLease(conf("enforce"), "b", deps(leases, () => [], 85))).rejection).not.toBeNull();
+    now = 1000;
+    expect((await admitHostMemoryWithLease(conf("enforce"), "b", deps(leases, () => [], 85))).rejection).toBeNull();
+  });
+
+  it("enforce refuses while a concurrent start of undeclared size is in progress; shadow only logs it", async () => {
+    const running = () => [{ model: "mystery", state: "starting" }];
+    const enforce = await admitHostMemoryWithLease(conf("enforce"), "a", deps(new StartLeaseRegistry(), running));
+    expect(enforce.rejection).toMatchObject({ code: "insufficient_memory", reason: "inflight_budget_unknown", retryAfterSeconds: 30 });
+    const logs: Record<string, unknown>[] = [];
+    const shadow = await admitHostMemoryWithLease(conf("shadow"), "a", { ...deps(new StartLeaseRegistry(), running), log: (r) => logs.push(r) });
+    expect(shadow.rejection).toBeNull();
+    expect(shadow.lease).not.toBeNull();
+    expect(logs[0]).toMatchObject({ outcome: "refuse", reason: "inflight_budget_unknown", enforced: false });
+  });
+
+  it("shadow leases every start it lets through, even a refused one; off leases nothing", async () => {
+    const leases = new StartLeaseRegistry();
+    const refusedInShadow = await admitHostMemoryWithLease(conf("shadow"), "a", deps(leases, () => [], 5));
+    expect(refusedInShadow).toMatchObject({ rejection: null });
+    expect(refusedInShadow.lease).not.toBeNull();
+    const off = await admitHostMemoryWithLease(conf("off"), "a", deps(leases));
+    expect(off).toEqual({ rejection: null, lease: null });
+    // A resident model needs no start and takes no lease.
+    const resident = await admitHostMemoryWithLease(conf("enforce"), "b", deps(leases, () => [{ model: "b", state: "ready" }]));
+    expect(resident.lease).toBeNull();
   });
 });

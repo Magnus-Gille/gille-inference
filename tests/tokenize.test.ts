@@ -3,7 +3,7 @@ import { AdmissionController } from "../src/homeserver/admission.js";
 import { loadConfig, type HomeserverConfig } from "../src/homeserver/config.js";
 import type { McpPrincipal } from "../src/homeserver/mcp.js";
 import { TOKENIZE_MAX_TEXT_BYTES, runTokenize } from "../src/homeserver/tokenize.js";
-import { admitHostMemory } from "../src/homeserver/host-memory-admission.js";
+import { admitHostMemory, admitHostMemoryWithLease } from "../src/homeserver/host-memory-admission.js";
 import { checkQuota, recordUsage } from "../src/homeserver/quota.js";
 
 vi.mock("../src/homeserver/quota.js", () => ({
@@ -14,11 +14,13 @@ vi.mock("../src/homeserver/quota.js", () => ({
 vi.mock("../src/homeserver/host-memory-admission.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/homeserver/host-memory-admission.js")>()),
   admitHostMemory: vi.fn(),
+  admitHostMemoryWithLease: vi.fn(),
 }));
 
 const mockedCheckQuota = vi.mocked(checkQuota);
 const mockedRecordUsage = vi.mocked(recordUsage);
-const mockedAdmitHostMemory = vi.mocked(admitHostMemory);
+const mockedAdmitHostMemory = vi.mocked(admitHostMemoryWithLease);
+void admitHostMemory;
 
 const BASE_URL = "http://127.0.0.1:4321/v1";
 const MODEL = "org/team/model:v1";
@@ -113,7 +115,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mockedCheckQuota.mockReturnValue(allowedQuota());
   mockedRecordUsage.mockImplementation(() => undefined);
-  mockedAdmitHostMemory.mockResolvedValue(null);
+  mockedAdmitHostMemory.mockResolvedValue({ rejection: null, lease: null });
   vi.stubGlobal("fetch", vi.fn());
 });
 
@@ -182,7 +184,7 @@ describe("runTokenize request boundaries", () => {
   });
 
   it("rejects host-memory refusal before fetch and releases admission", async () => {
-    mockedAdmitHostMemory.mockResolvedValue({ code: "insufficient_memory", message: "refused", retryAfterSeconds: 4, reason: "insufficient_memory" });
+    mockedAdmitHostMemory.mockResolvedValue({ rejection: { code: "insufficient_memory", message: "refused", retryAfterSeconds: 4, reason: "insufficient_memory" }, lease: null });
     const inflight = makeInflight();
     const { result, controller } = await call(undefined, {
       inflight,

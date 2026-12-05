@@ -10,7 +10,7 @@ import type { ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { clampMaxTokensForModel, maxTokensTier, reservationMaxTokens, type HomeserverConfig } from "./config.js";
 import { getRunningSnapshot, listModels } from "./model-admin.js";
-import { admitHostMemory, type HostMemoryAdmissionDeps } from "./host-memory-admission.js";
+import { admitHostMemoryWithLease, type HostMemoryAdmissionDeps, type StartLease } from "./host-memory-admission.js";
 import { AdmissionCancelled, AdmissionController, AdmissionRejected, type Lane } from "./admission.js";
 import { checkQuota, recordUsage, type QuotaReservation } from "./quota.js";
 import { quotaScopeForPrincipal, describeQuotaFailure, type QuotaFailureDetail } from "./quota-error.js";
@@ -1204,13 +1204,15 @@ export async function runChatCompletion(
   // #350: whole-host memory admission before anything that could make llama-swap start a model.
   // A refusal releases the slot and rolls back the credit/quota reservations exactly like the
   // server_busy path above; the call never ran, so it is not billed or recorded as a delegation.
+  let startLease: StartLease | null = null;
   if (hostMemoryAdmission !== undefined) {
-    const memoryRejection = await admitHostMemory(cfg.hostMemoryAdmission, args.model, hostMemoryAdmission, canonModel)
+    const { rejection: memoryRejection, lease } = await admitHostMemoryWithLease(cfg.hostMemoryAdmission, args.model, hostMemoryAdmission, canonModel)
       .catch((err: unknown) => {
         release();
         rollbackUnrun();
         throw err;
       });
+    startLease = lease;
     if (memoryRejection !== null) {
       release();
       rollbackUnrun();
@@ -1239,6 +1241,7 @@ export async function runChatCompletion(
   // INFER-525 review: a batch item that waited in the admission queue must not reach the backend
   // (or bill) once its client has disconnected. Roll back exactly like a busy refusal.
   if (args.abortSignal?.aborted === true) {
+    startLease?.release();
     release();
     rollbackUnrun();
     logInferenceFailure(499, "client_closed", "client_closed", "admitted");
@@ -1288,6 +1291,7 @@ export async function runChatCompletion(
     authorizedNow = false;
   }
   if (!authorizedNow) {
+    startLease?.release();
     release();
     rollbackUnrun();
     logInferenceFailure(401, "auth_failed", "invalid_api_key", "admitted");
@@ -1334,6 +1338,8 @@ export async function runChatCompletion(
       }),
       signal: AbortSignal.timeout(cfg.callTimeoutMs),
     });
+    // INFER-352: the backend's HTTP answer (or the call's failure) ends the start lease.
+    upstreamPromise.then(() => startLease?.release(), () => startLease?.release());
     // Dispatch has been initiated: record the exposure before awaiting the result, so it is
     // still recorded when the upstream call later fails.
     try {

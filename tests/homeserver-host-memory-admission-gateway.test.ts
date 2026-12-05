@@ -261,6 +261,37 @@ describe("HTTP chat host-memory admission (#350)", () => {
     });
   });
 
+  it("debits a start in flight until the backend answers it (INFER-352 start lease)", async () => {
+    // 110 GiB usable: big (60 + 12 reserve) fits, other (40 + 12) fits, both together do not.
+    memory = { ok: true, memory: snapshot(200, 110) };
+    holdNextChat = true;
+    await withGateway({ HOMESERVER_HOST_MEMORY_ADMISSION: "enforce", ...BUDGETS }, async (port) => {
+      const first = chat(port, "big");
+      await firstChatForwarded;
+      // /running does not show big yet; only its lease says a start is under way.
+      const second = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${adminKey}` },
+        body: JSON.stringify({ model: "other", messages: [{ role: "user", content: "hi" }], max_tokens: 8 }),
+      });
+      expect(second.status).toBe(503);
+      expect((await second.json() as { error: { code: string } }).error.code).toBe("insufficient_memory");
+      releaseHeldChat?.();
+      expect((await first).status).toBe(200);
+      // The backend answered big: its lease is released and other now fits.
+      const third = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${adminKey}` },
+        body: JSON.stringify({ model: "other", messages: [{ role: "user", content: "hi" }], max_tokens: 8 }),
+      });
+      expect(third.status).toBe(200);
+    });
+    expect(logs.find((r) => r["outcome"] === "refuse")).toMatchObject({
+      reason: "insufficient_memory",
+      leaseDebitBytes: 60 * 1024 ** 3,
+    });
+  });
+
   it("repeated refusals do not leak admission slots", async () => {
     await withGateway({ HOMESERVER_HOST_MEMORY_ADMISSION: "enforce", ...BUDGETS }, async (port) => {
       for (let i = 0; i < 6; i++) {

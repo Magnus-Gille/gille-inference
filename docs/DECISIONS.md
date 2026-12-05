@@ -147,3 +147,31 @@ per-model state, so the replacement is redesigned rather than patched.
 yet show are still under-counted, so the ≥3-day shadow comparison for gate C starts only after the
 start-lease change lands. A `starting` model without a declared budget debits 0; the lease change
 also refuses in enforce while such a row exists.
+
+**Update 2026-12-05 (INFER-352, start leases implemented):** the lease design above is now in
+`host-memory-admission.ts` (`StartLeaseRegistry`, `admitHostMemoryWithLease`). Details chosen in the
+implementation:
+- Every request the gateway lets through to a possible start holds a lease, including a request
+  shadow mode would have refused, because in shadow it still reaches the backend.
+- A request for a model that another request holds a lease on is checked like any other start
+  (its own model's leases are not debited) and takes its own lease. Treating it as `not_needed`
+  would let a stranded lease skip the check for that model.
+- The lease debit skips a model `/running` shows `starting` (already debited statelessly) or
+  `ready` (already allocated), and counts each model once.
+- Holders release on the backend's HTTP answer or on any exit before dispatch (chat, SystemOne,
+  MCP `ask`, tokenize). Internal starters (code loop, orchestrator, review cascade, admin model
+  load) use the older `ModelStartAdmission` interface, which cannot report the backend's answer,
+  so they take **no** lease: their starts are debited only once `/running` shows them `starting`.
+  This is the remaining gap before gate C.
+- The deadline is the gateway's `callTimeoutMs` plus 30 s, so it can never be shorter than the call
+  that holds it (the fixed-TTL bug of the first attempt).
+- In enforce, a concurrent start without a declared budget refuses as transient
+  `insufficient_memory` with reason `inflight_budget_unknown`.
+
+**Why not release on `/running` showing `starting`:** the stateless debit already covers that
+model, and keeping the lease until `ready` avoids a gap if the snapshot flickers. **Why internal starters
+hold no lease rather than one that expires:** a lease nobody releases outlives a failed start by up
+to the whole call timeout, and in enforce it would refuse unrelated starts all that time (fail
+closed for the wrong reason). Plumbing a release through every internal starter is a separate,
+mechanical change; admission is shadow-only until gate C. **Why not a lock held for the whole start:** see (a) above; the mutex is
+held only for the observations (≤750 ms) and the decision.
