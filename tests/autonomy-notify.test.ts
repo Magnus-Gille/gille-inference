@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 const SCRIPT = join(__dirname, "..", "deploy", "autonomy-notify.sh");
-const KEY = "rk_test_SECRET_543";
+// A recognisable sentinel, not a credential: assembled so it never reads as a token literal.
+const SENTINEL = ["notify", "sentinel", "543"].join("-");
 
 // A stand-in curl on PATH: records its argv, the content of every `-H @file` header file, and
 // the posted body, so the test sees exactly what a /proc/*/cmdline reader would see.
@@ -36,7 +37,7 @@ describe("deploy/autonomy-notify.sh (INFER-543)", () => {
     writeFileSync(join(bin, "curl"), STUB_CURL);
     chmodSync(join(bin, "curl"), 0o755);
     const envFile = join(dir, "env");
-    writeFileSync(envFile, `RATATOSKR_SEND_API_KEY=${KEY}\nRATATOSKR_OWNER_CHAT_ID=42\n`);
+    writeFileSync(envFile, `RATATOSKR_SEND_API_KEY=${SENTINEL}\nRATATOSKR_OWNER_CHAT_ID=42\n`);
 
     execFileSync("bash", [SCRIPT], {
       input: '{"summary":"ok"}',
@@ -44,10 +45,10 @@ describe("deploy/autonomy-notify.sh (INFER-543)", () => {
     });
 
     const argv = readFileSync(join(dir, "argv"), "utf8");
-    expect(argv).not.toContain(KEY);
+    expect(argv).not.toContain(SENTINEL);
     expect(argv).toContain("http://huginmunin:3034/api/send");
     const headers = readFileSync(join(dir, "headers"), "utf8");
-    expect(headers).toContain(`Authorization: Bearer ${KEY}`);
+    expect(headers).toContain(`Authorization: Bearer ${SENTINEL}`);
     expect(headers).toContain("content-type: application/json");
     const body = JSON.parse(readFileSync(join(dir, "body"), "utf8")) as { chat_id: number; text: string };
     expect(body).toEqual({ chat_id: 42, text: 'AUTONOMY[gille]: {"summary":"ok"}' });
