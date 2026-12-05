@@ -1,14 +1,21 @@
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { validateSystemOneWarmupResponse } from "../scripts/promote-manual.js";
 import {
   PROMOTION_DEFAULTS,
+  PromotionRolledBackError,
   applyManualPromotion,
   existingKeys,
   modelsIsLastTopLevel,
   parseManualSpec,
+  recoverInterruptedPromotion,
   renderManualEntry,
+  validateChatWarmupResponse,
+  replaceEntryBlock,
   manualWarmupRequest,
   type ManualPromotionDeps,
   type ManualServingSpec,
@@ -207,8 +214,32 @@ describe("manual-promotion spec contract (#217)", () => {
     expect(manualWarmupRequest(spec, spec.key).path).toBe("/v1/chat/completions");
   });
 
-  it("keeps the Inkling 2 Mini candidate on its pinned inkling2 runtime with no draft model", () => {
-    const fixture = readFileSync(new URL("../deploy/specs/inkling-2-mini.yaml", import.meta.url), "utf8");
+  it("serves Qwen4-35B-A3B as measured: Q4_K_M + BF16 projector, 128K, one slot, Q8 KV, no draft", () => {
+    const fixture = readFileSync(new URL("../deploy/specs/qwen4-35b-a3b.yaml", import.meta.url), "utf8");
+    const spec = parseManualSpec(fixture);
+    expect(spec).toMatchObject({
+      key: "qwen4-35b-a3b",
+      api: "chat",
+      gguf: "/operator-resolve/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M.gguf",
+      mmproj: "/operator-resolve/models/qwen4-35b-a3b/mmproj-Qwen4-35B-A3B-BF16.gguf",
+      runtimeBin: "/operator-resolve/llama-runtime/releases/74e7f44650e264c311e777cd894e24f9847dc050/bin/llama-server",
+      ctx: 131072,
+      np: 1,
+      ctk: "q8_0",
+      ctv: "q8_0",
+      specType: null,
+      specDraftNMax: null,
+      lora: null,
+    });
+    const entry = renderManualEntry(spec);
+    expect(entry).toContain("      --alias qwen4-35b-a3b\n");
+    expect(entry).toContain(" -c 131072 -np 1 ");
+    expect(entry).not.toMatch(/--spec-|-md |--draft/);
+    expect(manualWarmupRequest(spec, spec.key).path).toBe("/v1/chat/completions");
+  });
+
+  it("keeps the Inkling 2 Mini llama.cpp contract as the INFER-545 rollback spec", () => {
+    const fixture = readFileSync(new URL("../deploy/specs/inkling-2-mini-llama.yaml", import.meta.url), "utf8");
     const spec = parseManualSpec(fixture);
     expect(spec).toMatchObject({
       key: "inkling-2-mini",
@@ -223,8 +254,66 @@ describe("manual-promotion spec contract (#217)", () => {
     });
     const entry = renderManualEntry(spec);
     expect(entry).toContain("/releases/29b52d398b294509746ec0a3f28948a3107c0213/bin/llama-server");
-    expect(entry).not.toContain("--lora");
+    expect(entry).toContain("--alias inkling-2-mini");
     expect(manualWarmupRequest(spec, spec.key).path).toBe("/v1/chat/completions");
+  });
+
+  it("serves Inkling 2 Mini on Gufo + DSpark through the reviewed launcher (INFER-545)", () => {
+    const fixture = readFileSync(new URL("../deploy/specs/inkling-2-mini.yaml", import.meta.url), "utf8");
+    const spec = parseManualSpec(fixture);
+    expect(spec).toMatchObject({
+      runtimeKind: "gufo",
+      key: "inkling-2-mini",
+      api: "chat",
+      ctx: 65536,
+      sessions: 4,
+      speculative: "dspark",
+    });
+    expect(renderManualEntry(spec)).toBe(
+      [
+        '  "inkling-2-mini":',
+        "    cmd: |",
+        "      /opt/gille-inference/gufo/0.38.1-5a8127b92935/bin/gufo-server.sh --port ${PORT}",
+        "      --model /operator-resolve/models/inkling-2-mini-unsloth/Inkling-2-Mini-UD-Q4_K_XL.gguf --served-model-name inkling-2-mini",
+        "      --context 65536 --sessions 4",
+        "      --mmproj /operator-resolve/models/inkling-2-mini-unsloth/mmproj-BF16.gguf",
+        "      --speculative dspark --dspark-model /operator-resolve/models/inkling-2-mini-unsloth/dspark-Inkling-2-Mini-Q8_0.gguf",
+        "      --cache-ram-bytes 2147483648",
+        "    checkEndpoint: /ready",
+        "    ttl: 1800",
+        "",
+      ].join("\n"),
+    );
+    expect(manualWarmupRequest(spec, spec.key).path).toBe("/v1/chat/completions");
+  });
+
+  it("rejects inconsistent or unsafe gufo specs", () => {
+    const base = [
+      "key: g",
+      "runtime_kind: gufo",
+      "runtime_bin: /r/bin/gufo-server.sh",
+      "gguf: /m/g.gguf",
+      "ctx: 65536",
+      "sessions: 1",
+      "cache_ram_mib: 0",
+      "ttl: 600",
+    ];
+    expect(() => parseManualSpec([...base, "speculative: dspark"].join("\n"))).toThrow(/draft_model/);
+    expect(() => parseManualSpec([...base, "speculative: off", "draft_model: /m/d.gguf"].join("\n"))).toThrow(/draft_model/);
+    expect(() => parseManualSpec([...base, "speculative: mtp"].join("\n"))).toThrow(/speculative/);
+    expect(() => parseManualSpec([...base, "speculative: off", "ctk: q8_0"].join("\n"))).toThrow(/not supported by the gufo/);
+    expect(() => parseManualSpec([...base, "speculative: off", "api: systemone"].join("\n"))).toThrow(/chat API/);
+    expect(() =>
+      parseManualSpec(base.map((l) => (l.startsWith("gguf") ? "gguf: /m/a b.gguf" : l)).concat("speculative: off").join("\n")),
+    ).toThrow(/command characters/);
+    expect(() =>
+      parseManualSpec(base.filter((l) => !l.startsWith("cache_ram")).concat("speculative: off").join("\n")),
+    ).toThrow(/cache_ram_mib/);
+    expect(() => parseManualSpec(`${FULL_SPEC_TEXT}\nsessions: 4`)).toThrow(/not supported by the llama.cpp runtime/);
+    expect(() => parseManualSpec(`${FULL_SPEC_TEXT}\ndraft_model: /m/d.gguf`)).toThrow(/not supported by the llama.cpp runtime/);
+    const minimal = parseManualSpec([...base, "speculative: off"].join("\n"));
+    expect(renderManualEntry(minimal)).toContain("      --speculative off\n");
+    expect(renderManualEntry(minimal)).not.toContain("--mmproj");
   });
 
   it("keeps the pi-adapted Qwen3.8 evaluation placeholder text-only, thinking-off and LoRA-bound", () => {
@@ -415,6 +504,129 @@ describe("manual-promotion transaction (#217)", () => {
     expect(calls.commands).toHaveLength(0);
   });
 
+  describe("replace mode (INFER-545)", () => {
+    const TWO_ENTRY_CONFIG = [
+      "health: ok",
+      "models:",
+      '  "manual-35b":',
+      "    cmd: |",
+      "      /old/llama-server",
+      "      --alias manual-35b",
+      "    ttl: 600",
+      "",
+      '  "qwen38-27b":',
+      "    cmd: |",
+      "      /bin/llama-server",
+      "    ttl: 1800",
+      "",
+    ].join("\n");
+
+    it("swaps exactly the named entry and leaves every other byte unchanged", async () => {
+      const { deps, calls, live } = harness(TWO_ENTRY_CONFIG);
+      const result = await applyManualPromotion(spec(), { ...deps, maxServed: 1 }, { replace: true });
+      expect(result.restored).toBe(false);
+      expect(calls.backups).toHaveLength(1);
+      expect(live.text).toBe(
+        ["health: ok", "models:", EXPECTED_ENTRY.slice(0, -1), "", '  "qwen38-27b":', "    cmd: |",
+          "      /bin/llama-server", "    ttl: 1800", ""].join("\n"),
+      );
+      expect(existingKeys(live.text)).toEqual(new Set(["manual-35b", "qwen38-27b"]));
+    });
+
+    it("replaces the last entry up to EOF", () => {
+      const replaced = replaceEntryBlock(BASE_CONFIG, "qwen38-27b", '  "qwen38-27b":\n    cmd: |\n      /new\n    ttl: 5\n');
+      expect(replaced).toBe('health: ok\nmodels:\n  "qwen38-27b":\n    cmd: |\n      /new\n    ttl: 5\n');
+    });
+
+    it("refuses to replace a missing entry before any backup", async () => {
+      const { deps, calls } = harness(BASE_CONFIG);
+      await expect(applyManualPromotion(spec(), deps, { replace: true })).rejects.toThrow(/exactly one entry/);
+      expect(calls.backups).toHaveLength(0);
+    });
+
+    it("restores the prior bytes when the replacement never becomes healthy", async () => {
+      const { deps, calls, live } = harness(TWO_ENTRY_CONFIG, { listed: ["qwen38-27b"] });
+      await expect(
+        applyManualPromotion(spec(), { ...deps, listTimeoutMs: 0 }, { replace: true }),
+      ).rejects.toThrow(/restored backup/);
+      expect(calls.restores).toHaveLength(1);
+      expect(live.text).toBe(TWO_ENTRY_CONFIG);
+    });
+
+    it("never swallows siblings in other key styles or with comments", () => {
+      const text = [
+        "models:",
+        '  "a": # first',
+        "    cmd: |",
+        "      /a",
+        "",
+        "  # comment about b",
+        "  b:",
+        "    cmd: /b",
+        "  'c':",
+        "    cmd: /c",
+        "groups:",
+        "  g:",
+        "    members: [x]",
+        "",
+      ].join("\n");
+      const out = replaceEntryBlock(text, "a", '  "a":\n    cmd: /new\n');
+      expect(out).toBe(text.replace('  "a": # first\n    cmd: |\n      /a', '  "a":\n    cmd: /new'));
+      expect(replaceEntryBlock(text, "b", "  b:\n    cmd: /b2\n")).toContain("  b:\n    cmd: /b2\n  'c':");
+      expect(replaceEntryBlock(text, "c", "  'c':\n    cmd: /c2\n")).toContain("    cmd: /c2\ngroups:");
+    });
+
+    it("refuses a key that also appears outside its models entry", () => {
+      const text = 'models:\n  "a":\n    cmd: /a\ngroups:\n  a:\n    members: []\n';
+      expect(() => replaceEntryBlock(text, "a", '  "a":\n    cmd: /x\n')).toThrow(/outside a models entry/);
+      const dup = 'models:\n  "a":\n    cmd: /a\n  a:\n    cmd: /b\n';
+      expect(() => replaceEntryBlock(dup, "a", '  "a":\n')).toThrow(/outside|exactly one/);
+    });
+
+    it("replaces a bare-key entry through the full transaction", async () => {
+      const text = "models:\n  manual-35b: # old\n    cmd: /old\n  other:\n    cmd: /o\n";
+      const { deps, live } = harness(text, { listed: ["manual-35b"] });
+      await applyManualPromotion(spec(), deps, { replace: true });
+      expect(live.text).toBe(`models:\n${EXPECTED_ENTRY}  other:\n    cmd: /o\n`);
+    });
+
+    it("returns unchanged without backup or restart when the replacement is byte-identical", async () => {
+      const current = `health: ok\nmodels:\n${EXPECTED_ENTRY}`;
+      const { deps, calls } = harness(current);
+      const result = await applyManualPromotion(spec(), deps, { replace: true });
+      expect(result.unchanged).toBe(true);
+      expect(calls.backups).toHaveLength(0);
+      expect(calls.commands).toHaveLength(0);
+    });
+
+    it("refuses a gufo replacement whose draft model is missing even when the launcher exists", async () => {
+      const gufo = parseManualSpec(
+        readFileSync(new URL("../deploy/specs/inkling-2-mini.yaml", import.meta.url), "utf8"),
+      );
+      const root = "/operator-resolve/";
+      const { deps, calls } = harness('models:\n  "inkling-2-mini":\n    cmd: |\n      /x\n', {
+        files: new Set([
+          "/opt/gille-inference/gufo/0.38.1-5a8127b92935/bin/gufo-server.sh",
+          `${root}models/inkling-2-mini-unsloth/Inkling-2-Mini-UD-Q4_K_XL.gguf`,
+          `${root}models/inkling-2-mini-unsloth/mmproj-BF16.gguf`,
+        ]),
+      });
+      await expect(applyManualPromotion(gufo, deps, { replace: true })).rejects.toThrow(/draft model/);
+      expect(calls.backups).toHaveLength(0);
+    });
+
+    it("refuses a gufo replacement whose launcher is missing", async () => {
+      const gufo = parseManualSpec(
+        readFileSync(new URL("../deploy/specs/inkling-2-mini.yaml", import.meta.url), "utf8"),
+      );
+      const { deps, calls } = harness('models:\n  "inkling-2-mini":\n    cmd: |\n      /x\n', {
+        files: new Set(["/operator-resolve/models/inkling-2-mini-unsloth/Inkling-2-Mini-UD-Q4_K_XL.gguf"]),
+      });
+      await expect(applyManualPromotion(gufo, deps, { replace: true })).rejects.toThrow(/runtime launcher/);
+      expect(calls.backups).toHaveLength(0);
+    });
+  });
+
   it("refuses beyond the served-count ceiling before any backup", async () => {
     const { deps, calls } = harness(BASE_CONFIG);
     await expect(
@@ -492,7 +704,8 @@ describe("manual-promotion transaction (#217)", () => {
 
   it("restores and restarts when applied bytes differ from the candidate", async () => {
     const { deps, calls, live } = harness(BASE_CONFIG, { corruptReadback: true });
-    await expect(applyManualPromotion(spec(), deps)).rejects.toThrow(/restored backup and restarted/);
+    // The harness corrupts every readback, so the rollback cannot be confirmed either.
+    await expect(applyManualPromotion(spec(), deps)).rejects.toThrow(/restored config differs from the backup/);
     expect(live.text).toBe(BASE_CONFIG);
     expect(calls.commands).toHaveLength(1);
   });
@@ -513,4 +726,132 @@ describe("manual-promotion transaction (#217)", () => {
     expect(calls.restores).toHaveLength(1);
     expect(calls.commands).toHaveLength(2);
   });
+});
+
+describe("interrupted promotion recovery (INFER-545)", () => {
+  it("marks only a completed rollback as PromotionRolledBackError", async () => {
+    const files = new Set(["/m/manual-35b.Q4_K_M.gguf", "/m/mmproj-BF16.gguf"]);
+    const live = { text: BASE_CONFIG };
+    const backups = new Map<string, string>();
+    const base: ManualPromotionDeps = {
+      readConfig: () => live.text,
+      fileExists: (path) => files.has(path),
+      writeBackup: async (id, content) => void backups.set(id, content),
+      applyConfig: async (content) => void (live.text = content),
+      readBackConfig: () => live.text,
+      restoreBackup: async (id) => void (live.text = backups.get(id) as string),
+      runCommand: async () => ({ code: 0, stdout: "", stderr: "" }),
+      modelsListed: async () => [],
+      warmupModel: async () => {},
+      sleep: async () => {},
+      now: () => new Date("2026-09-11T00:00:00.000Z"),
+      listTimeoutMs: 0,
+    };
+    const spec = parseManualSpec(FULL_SPEC_TEXT);
+    await expect(applyManualPromotion(spec, base)).rejects.toBeInstanceOf(PromotionRolledBackError);
+    const codes = [0, 1];
+    const failedRestart = { ...base, runCommand: async () => ({ code: codes.shift() ?? 1, stdout: "", stderr: "" }) };
+    const error = await applyManualPromotion(spec, failedRestart).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(PromotionRolledBackError);
+  });
+
+  it("keeps a rollback incomplete while the restarted service does not answer", async () => {
+    const files = new Set(["/m/manual-35b.Q4_K_M.gguf", "/m/mmproj-BF16.gguf"]);
+    const live = { text: BASE_CONFIG };
+    const backups = new Map<string, string>();
+    let polls = 0;
+    const deps: ManualPromotionDeps = {
+      readConfig: () => live.text,
+      fileExists: (path) => files.has(path),
+      writeBackup: async (id, content) => void backups.set(id, content),
+      applyConfig: async (content) => void (live.text = content),
+      readBackConfig: () => live.text,
+      restoreBackup: async (id) => void (live.text = backups.get(id) as string),
+      runCommand: async () => ({ code: 0, stdout: "", stderr: "" }),
+      modelsListed: async () => {
+        polls += 1;
+        throw new Error("connection refused");
+      },
+      warmupModel: async () => {},
+      sleep: async () => {},
+      now: () => new Date("2026-09-11T00:00:00.000Z"),
+      listTimeoutMs: 0,
+    };
+    const error = await applyManualPromotion(parseManualSpec(FULL_SPEC_TEXT), deps).catch((e: unknown) => e);
+    expect(error).not.toBeInstanceOf(PromotionRolledBackError);
+    expect(String(error)).toMatch(/did not answer after rollback/);
+    expect(live.text).toBe(BASE_CONFIG);
+    expect(polls).toBe(1);
+  });
+
+  it("accepts only a complete chat completion as a warm-up", () => {
+    const ok = { model: "inkling-2-mini", choices: [{ message: { role: "assistant", content: "hi" } }] };
+    expect(() => validateChatWarmupResponse(ok, "inkling-2-mini")).not.toThrow();
+    expect(() => validateChatWarmupResponse({ choices: [{ message: {} }] }, "inkling-2-mini")).not.toThrow();
+    expect(() => validateChatWarmupResponse(null, "inkling-2-mini")).toThrow(/no JSON object/);
+    expect(() => validateChatWarmupResponse({ choices: [] }, "inkling-2-mini")).toThrow(/no choices/);
+    expect(() => validateChatWarmupResponse({ choices: [{}] }, "inkling-2-mini")).toThrow(/no message/);
+    expect(() => validateChatWarmupResponse({ ...ok, model: "other" }, "inkling-2-mini")).toThrow(/answered as 'other'/);
+  });
+
+  it("restores the recorded backup, verifies it, restarts and waits for the service", async () => {
+    const live = { text: "new-config" };
+    const commands: string[][] = [];
+    let polls = 0;
+    await recoverInterruptedPromotion("b1", {
+      readBackup: () => "old-config",
+      restoreBackup: async () => void (live.text = "old-config"),
+      readBackConfig: () => live.text,
+      runCommand: async (argv) => (commands.push(argv), { code: 0, stdout: "", stderr: "" }),
+      modelsListed: async () => {
+        polls += 1;
+        if (polls < 2) throw new Error("starting");
+        return [];
+      },
+      sleep: async () => {},
+    });
+    expect(live.text).toBe("old-config");
+    expect(commands).toEqual([["sudo", "systemctl", "restart", "llama-swap"]]);
+    expect(polls).toBe(2);
+  });
+
+  it("fails recovery when the restart fails", async () => {
+    await expect(
+      recoverInterruptedPromotion("b1", {
+        readBackup: () => "old",
+        restoreBackup: async () => {},
+        readBackConfig: () => "old",
+        runCommand: async () => ({ code: 3, stdout: "", stderr: "" }),
+        modelsListed: async () => [],
+        sleep: async () => {},
+      }),
+    ).rejects.toThrow(/restart command exited 3/);
+  });
+
+  it("CLI refuses every promotion while an interrupted one is recorded, even behind a stale lock", () => {
+    const dir = mkdtempSync(join(tmpdir(), "promote-manual-"));
+    try {
+      const config = join(dir, "config.yaml");
+      const spec = join(dir, "spec.yaml");
+      writeFileSync(config, BASE_CONFIG);
+      writeFileSync(spec, FULL_SPEC_TEXT);
+      writeFileSync(`${config}.promote.pending`, "manual-promotion-backup-20261204T070000-0a1b2c3d\n");
+      const dead = spawnSync("true");
+      writeFileSync(`${config}.promote.lock`, `${dead.pid}\n`);
+      const res = spawnSync(
+        "npx",
+        ["tsx", join(__dirname, "..", "scripts", "promote-manual.ts"), "--key", "manual-35b", "--spec", spec],
+        { encoding: "utf8", env: { ...process.env, LLAMASWAP_CONFIG: config, PROMOTE_RESTART_CMD: "false" } },
+      );
+      expect(res.status).not.toBe(0);
+      expect(res.stderr).toMatch(/removing stale lock/);
+      expect(res.stderr).toMatch(/interrupted .*--recover/s);
+      expect(readFileSync(config, "utf8")).toBe(BASE_CONFIG);
+      expect(existsSync(`${config}.promote.pending`)).toBe(true);
+      expect(existsSync(`${config}.promote.lock`)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

@@ -1,0 +1,950 @@
+#!/usr/bin/env python3
+"""Release canary suite for a new model on an OpenAI-compatible llama-server endpoint.
+
+Runs a fixed set of functional checks plus a latency/throughput measurement against one endpoint
+and writes `results.json` and `REPORT.md` to --out-dir. Standard library only. It never starts or
+stops a server: the operator runs it inside an owner-approved GPU window (maintenance:run) against
+a transient loopback llama-server, or later through the gateway over HTTPS with a bearer token in
+$CANARY_API_KEY. Tool-call conformance is NOT covered here; run scripts/toolcall-agentic-gate.py.
+
+Every check is fail-closed: a transport error, an SSE error event, a stream without [DONE], or a
+measurement the endpoint does not expose is a FAIL (or an explicit "unverified" FAIL), never a
+silent PASS.
+
+Checks (PASS/FAIL, raw answers kept in results.json):
+  text-*         short prompts with whole-answer oracles (arithmetic, Swedish, strict JSON types)
+  reasoning-*    one arithmetic question with thinking off and on (--thinking-control); the answer and the mode
+                 are scored separately; high needs observable reasoning (non-blank text or a
+                 positive token count) and off needs an explicit empty field or zero count
+  image          two generated PNGs (red|blue and blue|red); both left/right answers must match
+  long-<N>k      a random needle at 50 % depth; the prompt is calibrated against the endpoint's
+                 reported prompt_tokens and the PASS requires the measured size within tolerance
+  speed-<N>      streamed requests at a calibrated prompt size (every run within max(tolerance x N,
+                 8) tokens): TTFT, and decode tokens/s only from llama.cpp `timings`; chunks/s and
+                 end-to-end rates are reported separately; MTP draft acceptance only from complete
+                 counter pairs
+
+  model-identity every response must name --model (or an --accept-model alias); a response
+                 without a model id makes it unverified, another id is a mismatch
+
+Every request has a total-byte cap, an SSE line cap and a wall-clock deadline (SIGALRM, so the
+script needs POSIX and the main thread), and the whole run has --suite-deadline: checks that would
+start after it are recorded as not run. Use a loopback or IP endpoint inside a GPU window: name
+resolution in the C library is not interruptible.
+  creative       only with --creative-out: a single-file HTML animation, saved as generated output
+                 and statically screened for external resources (render it in an isolated browser
+                 with network blocked before calling it self-contained)
+
+Usage:
+  release-canary-suite.py --base-url http://127.0.0.1:5920 --model qwen4-35b-a3b --out-dir DIR
+    [--only text,reasoning,image,long,speed,creative] [--long-k 32,128] [--long-tolerance 0.15]
+    [--speed-prompts 100,4000,16000] [--speed-reps 3] [--max-tokens 256] [--timeout 900]
+    [--request-deadline S] [--max-response-bytes N] [--max-line-bytes N]
+    [--creative-out FILE]
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import html as htmllib
+import ipaddress
+import json
+import math
+import os
+import random
+import re
+import signal
+import socket
+from html.parser import HTMLParser
+import statistics
+import struct
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+from pathlib import Path
+
+GROUPS = ("text", "reasoning", "image", "long", "speed", "creative")
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects: a redirect could change origin or downgrade transport."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401, PLR0913
+        raise urllib.error.HTTPError(req.full_url, code, f"refusing redirect to {newurl}", headers, fp)
+
+
+# Direct connections only: an inherited HTTP(S) proxy would see the request (and any bearer token)
+# even for a loopback URL, so proxies from the environment are never used.
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+
+
+def is_loopback(host: str) -> bool:
+    if host in {"localhost"}:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_endpoint(base_url: str) -> None:
+    parsed = urllib.parse.urlparse(base_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise SystemExit(f"--base-url must be an http(s) URL, got {base_url!r}")
+    if os.environ.get("CANARY_API_KEY") and parsed.scheme != "https" and not is_loopback(parsed.hostname):
+        raise SystemExit("refusing to send CANARY_API_KEY over cleartext HTTP to a non-loopback host")
+
+
+def post(base: str, body: dict, timeout: float, suite_end: float = math.inf):
+    headers = {"Content-Type": "application/json"}
+    key = os.environ.get("CANARY_API_KEY")
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    req = urllib.request.Request(
+        base.rstrip("/") + "/v1/chat/completions",
+        data=json.dumps(body).encode(),
+        headers=headers,
+        method="POST",
+    )
+    # Last check before the transport opens, after serialization: never start a POST past cutoff.
+    if time.monotonic() >= suite_end:
+        raise ResponseLimit("suite_deadline", "suite deadline reached before the request was sent")
+    return OPENER.open(req, timeout=timeout)
+
+
+class ResponseLimit(RuntimeError):
+    """The endpoint exceeded a response bound; `limit` names which one."""
+
+    def __init__(self, limit: str, detail: str):
+        super().__init__(f"response limit '{limit}' exceeded: {detail}")
+        self.limit = limit
+
+
+def bounded_chunks(resp, args, deadline: float):
+    """Yield raw body chunks, failing on the total-byte cap or the request's monotonic deadline.
+    `read1` returns after one socket read, so a trickling endpoint cannot hold a read open past
+    the deadline by more than one socket timeout."""
+    total = 0
+    reader = getattr(resp, "read1", resp.read)
+    while True:
+        if time.monotonic() > deadline:
+            raise ResponseLimit("deadline", f"request took longer than {args.request_deadline:g} s")
+        chunk = reader(65536)
+        if not chunk:
+            return
+        total += len(chunk)
+        if total > args.max_response_bytes:
+            raise ResponseLimit("total_bytes", f"more than {args.max_response_bytes} bytes")
+        yield chunk
+
+
+def read_body(resp, args, deadline: float) -> bytes:
+    return b"".join(bounded_chunks(resp, args, deadline))
+
+
+def bounded_lines(resp, args, deadline: float):
+    """Yield complete lines of a streamed body; every line, complete or partial, is held to the cap."""
+    buf = b""
+
+    def checked(line: bytes) -> bytes:
+        if len(line.rstrip(b"\r\n")) > args.max_line_bytes:
+            raise ResponseLimit("line_bytes", f"an SSE line longer than {args.max_line_bytes} bytes")
+        return line
+
+    for chunk in bounded_chunks(resp, args, deadline):
+        buf += chunk
+        while True:
+            nl = buf.find(b"\n")
+            if nl < 0:
+                break
+            yield checked(buf[:nl + 1])
+            buf = buf[nl + 1:]
+        checked(buf)
+    if buf:
+        yield checked(buf)
+
+
+@contextlib.contextmanager
+def wall_clock(args, deadline: float):
+    """Hard wall-clock limit for one whole HTTP exchange (connect, headers, body). SIGALRM
+    interrupts any blocking socket call, so slow headers or a trickling body cannot hold the run
+    past the deadline; the socket timeout alone only bounds inactivity."""
+    if not wall_clock_supported():
+        raise RuntimeError("the request deadline needs SIGALRM on the main thread (POSIX)")
+    if signal.getitimer(signal.ITIMER_REAL)[0] > 0:
+        raise RuntimeError("ITIMER_REAL is already in use; the canary needs exclusive use of it")
+
+    def expired(why: str) -> ResponseLimit:
+        return ResponseLimit("deadline", why)
+
+    # The socket timeout is min(--timeout, remaining); only when the remaining time set it is a
+    # socket timeout the deadline itself.
+    capped = deadline - time.monotonic() <= args.timeout
+
+    def on_alarm(signum, frame):
+        raise expired("request passed its deadline")
+
+    previous = signal.getsignal(signal.SIGALRM)
+    try:
+        signal.signal(signal.SIGALRM, on_alarm)
+        signal.setitimer(signal.ITIMER_REAL, max(0.001, deadline - time.monotonic()))
+        yield
+    except (TimeoutError, socket.timeout, urllib.error.URLError) as exc:
+        # The socket timeout is capped at the remaining time, so on some platforms (macOS) it fires
+        # just before the alarm; at the deadline that is the same limit, labelled the same way.
+        reason = getattr(exc, "reason", exc)
+        if capped and isinstance(reason, (TimeoutError, socket.timeout)) and time.monotonic() >= deadline - 0.25:
+            raise expired("socket timed out at the request deadline") from exc
+        raise
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    if time.monotonic() > deadline:
+        raise expired("request finished after its deadline")
+
+
+def wall_clock_supported() -> bool:
+    return hasattr(signal, "setitimer") and threading.current_thread() is threading.main_thread()
+
+
+def request_deadline(args, t0: float) -> float:
+    """Per-request deadline, never past the suite-wide cutoff. Called before every exchange opens
+    its transport, so no request starts once the suite budget is spent."""
+    if t0 >= args.suite_end:
+        raise ResponseLimit("suite_deadline", "suite deadline reached before this request started")
+    return min(t0 + args.request_deadline, args.suite_end)
+
+
+def request_timeout(args, deadline: float) -> float:
+    return max(0.001, min(args.timeout, deadline - time.monotonic()))
+
+
+def thinking_fields(args, on: bool) -> dict:
+    """Request fields selecting thinking on/off for --thinking-control: `kwargs` (llama-server's
+    chat_template_kwargs.enable_thinking, the documented Qwen control), `effort` (OpenAI-style
+    reasoning_effort high/off; not every gateway accepts "off"), or `none` (send nothing; the
+    reasoning-* mode checks are then unverified)."""
+    if args.thinking_control == "kwargs":
+        return {"chat_template_kwargs": {"enable_thinking": on}}
+    if args.thinking_control == "effort":
+        return {"reasoning_effort": "high" if on else "off"}
+    return {}
+
+
+def chat(args, messages, **extra) -> dict:
+    body = {"model": args.model, "messages": messages, "max_tokens": extra.pop("max_tokens", 1024)}
+    body.update(extra)
+    t0 = time.monotonic()
+    deadline = request_deadline(args, t0)
+    with wall_clock(args, deadline), post(args.base_url, body, request_timeout(args, deadline), args.suite_end) as resp:
+        data = json.loads(read_body(resp, args, deadline))
+    if "error" in data:
+        raise RuntimeError(f"endpoint error: {str(data['error'])[:300]}")
+    note_model(args, data.get("model"))
+    data["_wall_s"] = time.monotonic() - t0
+    return data
+
+
+def message_of(data: dict) -> dict:
+    return data["choices"][0]["message"]
+
+
+def content_of(data: dict) -> str:
+    return (message_of(data).get("content") or "").strip()
+
+
+def png_two_colour(left: tuple, right: tuple, width: int = 256, height: int = 128) -> bytes:
+    half = width // 2
+    row = b"\x00" + bytes(left) * half + bytes(right) * (width - half)
+    rows = row * height
+
+    def chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b"")
+
+
+FILLER = (
+    "The archive room held ledgers about grain prices, river levels, and the slow repair of the "
+    "old bridge. Clerks copied each entry twice and filed the copies in separate cabinets. "
+)
+
+
+def filler(reps: int) -> str:
+    return FILLER * max(1, reps)
+
+
+class Results(list):
+    """The results list, carrying the suite-wide cutoff so every check can see it."""
+
+    suite_end = math.inf
+
+
+def results_suite_end(results) -> float:
+    return getattr(results, "suite_end", math.inf)
+
+
+def record(results: list, name: str, passed: bool, **detail) -> None:
+    results.append({"name": name, "passed": bool(passed), **detail})
+    shown = {k: v for k, v in detail.items() if k not in {"answer", "runs"}}
+    print(f"{'PASS' if passed else 'FAIL'} {name} {json.dumps(shown)[:300]}", flush=True)
+
+
+def note_model(args, model) -> None:
+    """Record the model identity the endpoint reported for one response (None when it gave none)."""
+    key = model if isinstance(model, str) and model else None
+    args.observed_models[key] = args.observed_models.get(key, 0) + 1
+
+
+def model_identity_check(args, results) -> None:
+    observed = {k: v for k, v in args.observed_models.items() if k is not None}
+    missing = args.observed_models.get(None, 0)
+    accepted = {args.model, *args.accept_model}
+    unexpected = sorted(set(observed) - accepted)
+    if missing or not observed:
+        verdict = "unverified"
+    else:
+        verdict = "mismatch" if unexpected else "matches"
+    record(results, "model-identity", verdict == "matches", verdict=verdict, requested=args.model,
+           accepted=sorted(accepted), observed=observed, responses_without_model=missing, unexpected=unexpected)
+
+
+def run_check(results, name, fn):
+    if time.monotonic() >= results_suite_end(results):
+        record(results, name, False, error="not run: suite deadline reached", limit="suite_deadline")
+        return
+    try:
+        fn()
+    except Exception as exc:  # transport or protocol failure is a FAIL, never a skip
+        extra = {"limit": exc.limit} if isinstance(exc, ResponseLimit) else {}
+        record(results, name, False, error=f"{type(exc).__name__}: {exc}"[:500], **extra)
+
+
+def whole(text: str, expected: str, ci: bool = False) -> bool:
+    """The whole answer is `expected`, allowing only surrounding whitespace and one final . or !"""
+    flags = re.IGNORECASE if ci else 0
+    return re.fullmatch(rf"\s*{re.escape(expected)}[.!]?\s*", text, flags) is not None
+
+
+def strict_json_ok(text: str) -> bool:
+    try:
+        obj = json.loads(text.strip())
+    except ValueError:
+        return False
+    if not isinstance(obj, dict) or set(obj) != {"name", "year"}:
+        return False
+    year = obj["year"]
+    return obj["name"] == "Ada" and isinstance(year, int) and not isinstance(year, bool) and year == 1815
+
+
+def text_checks(args, results):
+    cases = [
+        ("text-arith", "What is 17 * 23? Reply with the number only.", lambda a: whole(a, "391")),
+        ("text-swedish", "Vad heter Sveriges huvudstad? Svara med ett ord.", lambda a: whole(a, "stockholm", ci=True)),
+        (
+            "text-json",
+            'Return only a JSON object with exactly the keys "name" (string "Ada") and "year" '
+            "(integer 1815). No prose and no code fences.",
+            strict_json_ok,
+        ),
+    ]
+    for name, prompt, oracle in cases:
+        def fn(name=name, prompt=prompt, oracle=oracle):
+            data = chat(args, [{"role": "user", "content": prompt}], **thinking_fields(args, False), max_tokens=200)
+            answer = content_of(data)
+            record(results, name, oracle(answer), answer=answer, wall_s=round(data["_wall_s"], 2))
+        run_check(results, name, fn)
+
+
+def reasoning_tokens(data: dict):
+    """Reasoning-token count from either usage location (OpenAI nested
+    `completion_tokens_details.reasoning_tokens`, or the flat `reasoning_tokens` the gateway also
+    reads). Any valid positive count wins; None when neither location holds a valid count."""
+    usage = data.get("usage") or {}
+    details = usage.get("completion_tokens_details") or {}
+    values = [v for v in (details.get("reasoning_tokens"), usage.get("reasoning_tokens"))
+              if isinstance(v, int) and not isinstance(v, bool) and v >= 0]
+    return max(values) if values else None
+
+
+def reasoning_evidence(data: dict) -> str:
+    """'present' (non-blank reasoning text or a positive token count), 'absent' (an explicit empty
+    reasoning field or a zero count), or 'missing' (the endpoint reported neither)."""
+    msg = message_of(data)
+    thinking = msg.get("reasoning_content")
+    r_tokens = reasoning_tokens(data)
+    if (isinstance(thinking, str) and thinking.strip()) or (r_tokens is not None and r_tokens > 0):
+        return "present"
+    if isinstance(thinking, str) or r_tokens == 0:
+        return "absent"
+    return "missing"
+
+
+def reasoning_checks(args, results):
+    question = (
+        "A train leaves at 09:47 and the trip takes 2 hours 38 minutes. "
+        "At what time does it arrive? Answer as HH:MM only."
+    )
+    for effort in ("off", "high"):
+        def fn(effort=effort):
+            if args.thinking_control == "none":
+                record(results, f"reasoning-{effort}", False, mode="unverified",
+                       error="--thinking-control none: the mode cannot be requested")
+                return
+            data = chat(args, [{"role": "user", "content": question}], **thinking_fields(args, effort == "high"),
+                        max_tokens=4096)
+            msg = message_of(data)
+            answer = (msg.get("content") or "").strip()
+            thinking = msg.get("reasoning_content") if isinstance(msg.get("reasoning_content"), str) else ""
+            r_tokens = reasoning_tokens(data)
+            answer_ok = whole(answer, "12:25")
+            evidence = reasoning_evidence(data)
+            if effort == "high":
+                mode = "conforms" if evidence == "present" else "unverified"
+            elif evidence == "present" or "<think" in answer.lower():
+                mode = "violated"
+            else:
+                # Off needs this response's own explicit evidence: an empty reasoning field or a
+                # zero reasoning-token count. Missing telemetry is unverified, never conforming.
+                mode = "conforms" if evidence == "absent" else "unverified"
+            record(
+                results,
+                f"reasoning-{effort}",
+                answer_ok and mode == "conforms",
+                answer=answer[-200:],
+                answer_ok=answer_ok,
+                mode=mode,
+                evidence=evidence,
+                reasoning_chars=len(thinking),
+                reasoning_tokens=r_tokens,
+                wall_s=round(data["_wall_s"], 2),
+            )
+        run_check(results, f"reasoning-{effort}", fn)
+
+
+COLOURS = {"red": (255, 0, 0), "blue": (0, 0, 255)}
+# The whole answer must be the requested two-field form (surrounding whitespace and one final . or !).
+LEFT_RIGHT = re.compile(r"\s*left\s*:\s*(\w+)\s*,\s*right\s*:\s*(\w+)\s*[.!]?\s*", re.IGNORECASE)
+
+
+def image_check(args, results):
+    def fn():
+        answers = []
+        ok = True
+        for left, right in (("red", "blue"), ("blue", "red")):
+            url = "data:image/png;base64," + base64.b64encode(png_two_colour(COLOURS[left], COLOURS[right])).decode()
+            data = chat(
+                args,
+                [{
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": url}},
+                        {"type": "text", "text": "The image has a left half and a right half, each one solid colour. "
+                                                 "Reply exactly in the form 'left: <colour>, right: <colour>'."},
+                    ],
+                }],
+                **thinking_fields(args, False),
+                max_tokens=60,
+            )
+            answer = content_of(data)
+            match = LEFT_RIGHT.fullmatch(answer)
+            got = (match.group(1).lower(), match.group(2).lower()) if match else None
+            answers.append({"expected": [left, right], "answer": answer, "parsed": got})
+            ok = ok and got == (left, right)
+        record(results, "image", ok, answers=answers)
+    run_check(results, "image", fn)
+
+
+MAX_GROWTH = 4.0          # never scale the prompt by more than this per calibration step
+MAX_PROMPT_CHARS_PER_TOKEN = 12  # absolute prompt budget: target tokens x this many characters
+
+
+def calibrate_reps(reps: int, target: int, measured, budget_chars: int):
+    """Next filler repetition count from the endpoint's reported prompt size, or None if the
+    report is implausible or the next prompt would exceed the budget (fail calibration)."""
+    if not isinstance(measured, int) or measured <= 0:
+        return None
+    ratio = target / measured
+    if not 1 / MAX_GROWTH <= ratio <= MAX_GROWTH:
+        return None
+    nxt = max(1, round(reps * ratio))
+    if nxt * len(FILLER) > budget_chars:
+        return None
+    return nxt
+
+
+def long_checks(args, results):
+    for k in args.long_sizes:
+        def fn(k=k):
+            target = k * 1000
+            reps = max(1, (target * 4) // len(FILLER))  # first guess: about 4 characters per token
+            attempts = []
+            for _ in range(3):
+                code = f"ORCHID-{random.randint(1000, 9999)}"
+                half = filler(reps // 2)
+                prompt = (half + f"\nImportant: the secret code is {code}.\n" + half +
+                          "\nWhat is the secret code? Reply with the code only.")
+                data = chat(args, [{"role": "user", "content": prompt}], **thinking_fields(args, False), max_tokens=50)
+                measured = (data.get("usage") or {}).get("prompt_tokens")
+                answer = content_of(data)
+                attempts.append({"reps": reps, "prompt_tokens": measured, "answer": answer, "found": whole(answer, code),
+                                 "prompt_per_second": (data.get("timings") or {}).get("prompt_per_second")})
+                if not isinstance(measured, int) or measured <= 0:
+                    break
+                if abs(measured - target) <= args.long_tolerance * target:
+                    break
+                nxt = calibrate_reps(reps, target, measured, target * MAX_PROMPT_CHARS_PER_TOKEN)
+                if nxt is None:
+                    attempts.append({"calibration": "refused: implausible prompt_tokens or prompt over budget"})
+                    break
+                reps = nxt
+            last = [a for a in attempts if "prompt_tokens" in a][-1]
+            measured = last["prompt_tokens"]
+            size_ok = isinstance(measured, int) and abs(measured - target) <= args.long_tolerance * target
+            record(results, f"long-{k}k", bool(last["found"] and size_ok), size_verified=size_ok,
+                   prompt_tokens=measured, target_tokens=target, attempts=attempts)
+        run_check(results, f"long-{k}k", fn)
+
+
+SPEED_INSTRUCTION = "\nWrite a short story (about 200 words) about a lighthouse keeper."
+
+
+def filler_chars(chars: int) -> str:
+    """Filler text of about `chars` characters, cut at a word boundary (fine-grained for short prompts)."""
+    text = FILLER * (chars // len(FILLER) + 1)
+    cut = text[:max(0, chars)]
+    return cut[:cut.rfind(" ")] if " " in cut and len(cut) < len(text) else cut
+
+
+def stream_once(args, chars: int) -> dict:
+    prompt = filler_chars(chars) + SPEED_INSTRUCTION
+    body = {
+        "model": args.model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": args.max_tokens,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        **thinking_fields(args, False),
+        "cache_prompt": False,
+    }
+    t0 = time.monotonic()
+    deadline = request_deadline(args, t0)
+    first = last = None
+    models = set()
+    usage, timings = {}, {}
+    chunks = 0
+    done = False
+    with wall_clock(args, deadline), post(args.base_url, body, request_timeout(args, deadline), args.suite_end) as resp:
+        for raw in bounded_lines(resp, args, deadline):
+            line = raw.decode("utf-8", "replace").strip()
+            if line.startswith("event:") and "error" in line:
+                raise RuntimeError(f"SSE error event: {line[:200]}")
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                done = True
+                break
+            obj = json.loads(payload)
+            if "error" in obj:
+                raise RuntimeError(f"SSE error: {str(obj['error'])[:200]}")
+            if obj.get("model") is not None:
+                models.add(obj.get("model") if isinstance(obj.get("model"), str) else repr(obj.get("model")))
+            if obj.get("usage"):
+                usage = obj["usage"]
+            if obj.get("timings"):
+                timings = obj["timings"]
+            for choice in obj.get("choices", []):
+                delta = choice.get("delta", {})
+                if delta.get("content") or delta.get("reasoning_content"):
+                    now = time.monotonic()
+                    chunks += 1
+                    first = first if first is not None else now
+                    last = now
+    if not done:
+        raise RuntimeError("stream ended without [DONE]")
+    for model in models or {None}:
+        note_model(args, model)
+    if time.monotonic() > deadline:
+        raise ResponseLimit("deadline", f"[DONE] arrived after {args.request_deadline:g} s")
+    if first is None:
+        raise RuntimeError("stream produced no content")
+    completion = usage.get("completion_tokens")
+    span = (last - first) if last and last > first else None
+    # Decode tokens/s only from the server's own decode timing. Usage totals over a wall-clock span
+    # are skewed by multi-token first chunks and buffered delivery, so they are reported apart as an
+    # end-to-end rate (all completion tokens over request start to last content).
+    server_tps = timings.get("predicted_per_second")
+    if isinstance(server_tps, (int, float)) and not isinstance(server_tps, bool) and math.isfinite(server_tps) \
+            and server_tps > 0:
+        decode_tps, source = float(server_tps), "server-timings"
+    else:
+        decode_tps, source = None, "unavailable"
+    e2e = completion / (last - t0) if isinstance(completion, int) and completion > 0 and last > t0 else None
+    prompt_tokens = usage.get("prompt_tokens")
+    if not is_count(prompt_tokens):
+        prompt_tokens = timings.get("prompt_n")
+    return {
+        "filler_chars": chars,
+        "prompt_tokens": prompt_tokens if is_count(prompt_tokens) and prompt_tokens > 0 else None,
+        "completion_tokens": completion,
+        "ttft_s": round(first - t0, 4),
+        "decode_tps": round(decode_tps, 2) if decode_tps else None,
+        "decode_source": source,
+        "chunks_per_s": round((chunks - 1) / span, 2) if span and chunks > 1 else None,
+        "end_to_end_tokens_per_s": round(e2e, 2) if e2e else None,
+        "prefill_tps_server": number_or_none(timings.get("prompt_per_second")),
+        "draft_n": timings.get("draft_n"),
+        "draft_n_accepted": timings.get("draft_n_accepted"),
+    }
+
+
+def number_or_none(value):
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    return value if ok else None
+
+
+def is_count(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+SPEED_MIN_TOLERANCE = 8  # tokens; the relative tolerance applies above 8 / --long-tolerance tokens
+SPEED_MIN_SIZE = 32      # smallest speed bucket: the 8-token floor stays within 25 % of the target
+
+
+def speed_tolerance(args, size: int) -> float:
+    return max(args.long_tolerance * size, SPEED_MIN_TOLERANCE)
+
+
+def next_speed_chars(history: list, target: int, budget_chars: int):
+    """Next filler size from (chars, prompt_tokens) probes: secant over the last two (the chat
+    template adds a fixed overhead), proportional for the first. None when a report is implausible
+    (a non-positive count or more than MAX_PROMPT_CHARS_PER_TOKEN characters per token), the step
+    grows the prompt by more than MAX_GROWTH, or the next prompt is over budget."""
+    chars, measured = history[-1]
+    if not is_count(measured) or measured <= 0:
+        return None
+    if (chars + len(SPEED_INSTRUCTION)) / measured > MAX_PROMPT_CHARS_PER_TOKEN:
+        return None
+    if len(history) >= 2 and is_count(history[-2][1]) and history[-2][1] != measured:
+        c0, m0 = history[-2]
+        nxt = chars + (target - measured) * (chars - c0) / (measured - m0)
+    else:
+        nxt = (chars + len(SPEED_INSTRUCTION)) * target / measured - len(SPEED_INSTRUCTION)
+    nxt = max(0, round(nxt))
+    if nxt > max(chars, 1) * MAX_GROWTH or nxt + len(SPEED_INSTRUCTION) > budget_chars:
+        return None
+    return nxt
+
+
+def draft_pair(run: dict):
+    drafted, accepted = run.get("draft_n"), run.get("draft_n_accepted")
+    if is_count(drafted) and is_count(accepted) and accepted <= drafted:
+        return drafted, accepted
+    return None
+
+
+def speed_checks(args, results):
+    for size in args.speed_sizes:
+        def fn(size=size):
+            tolerance = speed_tolerance(args, size)
+            budget = max(size, 100) * MAX_PROMPT_CHARS_PER_TOKEN
+
+            def sized(run):
+                return is_count(run["prompt_tokens"]) and abs(run["prompt_tokens"] - size) <= tolerance
+
+            chars = max(0, size * 4 - len(SPEED_INSTRUCTION))  # first guess: about 4 characters per token
+            calibration, history = [], []
+            accepted = None
+            for _ in range(4):  # calibrate on the endpoint's prompt_tokens, bounded like long-context
+                probe = stream_once(args, chars)
+                calibration.append({"filler_chars": chars, "prompt_tokens": probe["prompt_tokens"]})
+                history.append((chars, probe["prompt_tokens"]))
+                if sized(probe):
+                    accepted = probe
+                    break
+                nxt = next_speed_chars(history, size, budget)
+                if nxt is None:
+                    calibration.append({"calibration": "refused: implausible prompt_tokens or prompt over budget"})
+                    break
+                chars = nxt
+            runs = [accepted] if accepted else []
+            if accepted:
+                runs += [stream_once(args, chars) for _ in range(args.speed_reps - 1)]
+
+            def med(key):
+                vals = [r[key] for r in runs if isinstance(r.get(key), (int, float)) and not isinstance(r.get(key), bool)]
+                return round(statistics.median(vals), 3) if vals else None
+
+            size_ok = bool(runs) and all(sized(r) for r in runs)
+            valid = size_ok and all(
+                isinstance(r["decode_tps"], (int, float)) and math.isfinite(r["decode_tps"]) and r["decode_tps"] > 0
+                and isinstance(r["ttft_s"], (int, float)) and r["ttft_s"] >= 0
+                for r in runs
+            )
+            # Acceptance only from complete, valid counter pairs in every run; partial telemetry is
+            # reported as coverage, never as a measured rate.
+            pairs = [draft_pair(r) for r in runs]
+            complete = bool(runs) and all(p is not None for p in pairs)
+            drafted = sum(p[0] for p in pairs if p) if complete else 0
+            acceptance = round(sum(p[1] for p in pairs if p) / drafted, 3) if complete and drafted else None
+            last_measured = calibration[-1].get("prompt_tokens") if "prompt_tokens" in calibration[-1] else \
+                calibration[-2].get("prompt_tokens")
+            record(
+                results,
+                f"speed-{size}",
+                valid and len(runs) == args.speed_reps,
+                size_verified=size_ok,
+                target_tokens=size,
+                tolerance_tokens=round(tolerance, 1),
+                last_measured_prompt_tokens=last_measured,
+                prompt_tokens=med("prompt_tokens"),
+                ttft_s_median=med("ttft_s"),
+                decode_tps_median=med("decode_tps"),
+                decode_sources=sorted({r["decode_source"] for r in runs}),
+                chunks_per_s_median=med("chunks_per_s"),
+                end_to_end_tokens_per_s_median=med("end_to_end_tokens_per_s"),
+                prefill_tps_median=med("prefill_tps_server"),
+                draft_acceptance=acceptance,
+                draft_coverage=f"{sum(p is not None for p in pairs)}/{len(runs)} runs",
+                calibration=calibration,
+                runs=runs,
+            )
+        run_check(results, f"speed-{size}", fn)
+
+
+CREATIVE_PROMPT = (
+    "Write one complete, self-contained HTML file (inline CSS and JavaScript, no external libraries, "
+    "fonts, images or network requests of any kind) that shows a small Christmas tree in charming "
+    "pixel art, rendered in 3D and slowly rotating, on a dark night background with a few twinkling "
+    "pixel stars and a glowing star on top of the tree. Use a <canvas> and build the tree from voxels "
+    "(small cubes) that you project and draw yourself. Return only the HTML, starting with <!doctype html>."
+)
+EXTERNAL_MARKERS = re.compile(
+    r"https?://|(?<![\w:])//[\w.-]+\.[a-z]{2,}|@import|fetch\s*\(|xmlhttprequest|websocket|eventsource|"
+    r"import\s*\(|sendbeacon|<iframe\b|<object\b|<embed\b|<base\b",
+    re.IGNORECASE,
+)
+# Resource-bearing attributes and CSS url(): any value other than inline data or a fragment needs a
+# second file or the network. The value is captured whole, so a quoted data: URL never backtracks.
+RESOURCE_ATTR = re.compile(
+    r"\b(src|href|srcset|poster|background|data|action|formaction)\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)",
+    re.IGNORECASE,
+)
+CSS_URL = re.compile(r"url\(\s*(\"[^\"]*\"|'[^']*'|[^)]*?)\s*\)", re.IGNORECASE)
+
+
+def srcset_urls(value: str) -> list:
+    """Candidate URLs of a srcset value, per the HTML parsing rules: a URL runs to whitespace (so
+    commas inside a data: URL stay in it), trailing commas end it, and descriptors run to a comma."""
+    urls, i, n = [], 0, len(value)
+    while i < n:
+        while i < n and (value[i].isspace() or value[i] == ","):
+            i += 1
+        start = i
+        while i < n and not value[i].isspace():
+            i += 1
+        url = value[start:i]
+        if url.endswith(","):
+            url = url.rstrip(",")
+        else:
+            depth = 0
+            while i < n and not (value[i] == "," and depth == 0):
+                depth += {"(": 1, ")": -1}.get(value[i], 0)
+                i += 1
+        if url:
+            urls.append(url)
+    return urls
+
+
+def inline_only(url: str) -> bool:
+    url = url.strip().lower()
+    return url.startswith(("data:", "#", "javascript:void"))
+
+
+RESOURCE_ATTRS = {"src", "href", "srcset", "poster", "background", "data", "action", "formaction"}
+
+
+class ResourceScanner(HTMLParser):
+    """Collects resource-bearing attributes of real tags (decoded by the parser, as a browser
+    does) and CSS text, so script text such as `const data = ...` is never read as an attribute."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.attrs: list = []
+        self.css: list = []
+        self._in_style = False
+
+    def handle_starttag(self, tag, attrs):
+        for name, value in attrs:
+            if name in RESOURCE_ATTRS and value is not None:
+                self.attrs.append((tag, name, value))
+            elif name == "style" and value:
+                self.css.append(value)
+        self._in_style = tag == "style"
+
+    handle_startendtag = handle_starttag
+
+    def handle_endtag(self, tag):
+        if tag == "style":
+            self._in_style = False
+
+    def handle_data(self, data):
+        if self._in_style:
+            self.css.append(data)
+
+
+# XML namespace identifiers (inline SVG/MathML) are names, not fetched resources.
+NAMESPACE_URI = re.compile(r"https?://www\.w3\.org/[\w./-]*", re.IGNORECASE)
+
+
+def external_resources(html: str) -> list:
+    # <link> is judged by its parsed href (a data: icon is inline; a stylesheet URL is not).
+    found = {m.group(0).lower() for m in EXTERNAL_MARKERS.finditer(NAMESPACE_URI.sub("", html))}
+    scanner = ResourceScanner()
+    scanner.feed(html)
+    scanner.close()
+    for tag, attr, value in scanner.attrs:
+        urls = srcset_urls(value) if attr == "srcset" else [value]
+        if any(u.strip() and not inline_only(u) for u in urls):
+            found.add(f"<{tag} {attr}={value[:60]!r}>".lower())
+    for css in scanner.css:
+        for match in CSS_URL.finditer(css):
+            value = htmllib.unescape(match.group(1).strip("\"'")).strip()
+            if value and not inline_only(value):
+                found.add(match.group(0)[:80].lower())
+    return sorted(found)
+
+
+def creative_check(args, results):
+    def fn():
+        data = chat(args, [{"role": "user", "content": CREATIVE_PROMPT}], **thinking_fields(args, True), max_tokens=16000)
+        html = content_of(data)
+        fence = re.search(r"```(?:html)?\s*(.*?)```", html, re.DOTALL | re.IGNORECASE)
+        if fence:
+            html = fence.group(1).strip()
+        Path(args.creative_out).write_text(html, encoding="utf-8")
+        low = html.lower()
+        markers = external_resources(html)
+        ok = low.startswith("<!doctype html") and "<canvas" in low and "</html>" in low and not markers
+        record(
+            results,
+            "creative",
+            ok,
+            bytes=len(html),
+            external_markers=markers,
+            note="generated output; static screen only, render with network blocked before treating as self-contained",
+            completion_tokens=(data.get("usage") or {}).get("completion_tokens"),
+            wall_s=round(data["_wall_s"], 2),
+            saved=args.creative_out,
+        )
+    run_check(results, "creative", fn)
+
+
+def report(args, results) -> str:
+    lines = [f"# Release canary: {args.model}", "", f"- Endpoint: `{args.base_url}`",
+             f"- Passed: {sum(r['passed'] for r in results)}/{len(results)}", "",
+             "| Check | Result | Key numbers |", "|---|---|---|"]
+    for r in results:
+        keys = {k: v for k, v in r.items() if k not in {"name", "passed", "answer", "runs", "attempts", "answers"}}
+        lines.append(f"| {r['name']} | {'PASS' if r['passed'] else 'FAIL'} | {json.dumps(keys)[:240]} |")
+    return "\n".join(lines) + "\n"
+
+
+def positive_ints(text: str, flag: str) -> list:
+    try:
+        values = [int(x) for x in text.split(",") if x.strip()]
+    except ValueError:
+        raise SystemExit(f"{flag} must be a comma list of positive integers")
+    if not values or any(v <= 0 for v in values):
+        raise SystemExit(f"{flag} must be a comma list of positive integers")
+    return values
+
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base-url", required=True)
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--only", default=None, help="default: every group (creative only with --creative-out)")
+    ap.add_argument("--long-k", default="32,128")
+    ap.add_argument("--long-tolerance", type=float, default=0.15)
+    ap.add_argument("--speed-prompts", default="100,4000,16000")
+    ap.add_argument("--speed-reps", type=int, default=3)
+    ap.add_argument("--max-tokens", type=int, default=256)
+    ap.add_argument("--timeout", type=float, default=900, help="socket timeout per read, seconds")
+    ap.add_argument("--request-deadline", type=float, default=None,
+                    help="wall-clock limit per request, seconds (default: --timeout)")
+    ap.add_argument("--max-response-bytes", type=int, default=16 * 1024 * 1024)
+    ap.add_argument("--thinking-control", choices=("kwargs", "effort", "none"), default="kwargs",
+                    help="how to request thinking on/off: chat_template_kwargs.enable_thinking (llama-server, "
+                         "default), reasoning_effort high/off, or nothing")
+    ap.add_argument("--suite-deadline", type=float, default=3600,
+                    help="wall-clock limit for the whole run, seconds; later checks are not started")
+    ap.add_argument("--accept-model", action="append", default=[],
+                    help="another model id the endpoint may report for --model (repeatable)")
+    ap.add_argument("--max-line-bytes", type=int, default=1024 * 1024)
+    ap.add_argument("--creative-out")
+    args = ap.parse_args(argv)
+    if args.only is None:
+        args.groups = set(GROUPS) if args.creative_out else set(GROUPS) - {"creative"}
+    else:
+        groups = [g.strip() for g in args.only.split(",") if g.strip()]
+        unknown = sorted(set(groups) - set(GROUPS))
+        if not groups or unknown:
+            raise SystemExit(f"--only has unknown or no groups: {unknown}; valid: {','.join(GROUPS)}")
+        args.groups = set(groups)
+        if "creative" in args.groups and not args.creative_out:
+            raise SystemExit("--only creative requires --creative-out")
+    if args.speed_reps < 1 or args.max_tokens < 2 or args.timeout <= 0:
+        raise SystemExit("--speed-reps must be >= 1, --max-tokens >= 2, --timeout > 0")
+    if args.request_deadline is None:
+        args.request_deadline = args.timeout
+    for flag, value in (("--timeout", args.timeout), ("--suite-deadline", args.suite_deadline),
+                        ("--request-deadline", args.request_deadline)):
+        if value is not None and not (math.isfinite(value) and value > 0):
+            raise SystemExit(f"{flag} must be a finite number > 0")
+    if not wall_clock_supported():
+        raise SystemExit("the canary needs SIGALRM on the main thread (POSIX) to enforce its deadlines")
+    if args.request_deadline <= 0 or args.max_response_bytes < 1024 or args.max_line_bytes < 1024:
+        raise SystemExit("--request-deadline must be > 0, --max-response-bytes and --max-line-bytes >= 1024")
+    if not 0 < args.long_tolerance < 1:
+        raise SystemExit("--long-tolerance must be between 0 and 1")
+    args.long_sizes = positive_ints(args.long_k, "--long-k")
+    args.speed_sizes = positive_ints(args.speed_prompts, "--speed-prompts")
+    if min(args.speed_sizes) < SPEED_MIN_SIZE:
+        raise SystemExit(f"--speed-prompts sizes must be >= {SPEED_MIN_SIZE} tokens")
+    validate_endpoint(args.base_url)
+    return args
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    out = Path(args.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    args.suite_end = time.monotonic() + args.suite_deadline
+    args.observed_models = {}
+    results = Results()
+    results.suite_end = args.suite_end
+    for group, runner in (("text", text_checks), ("reasoning", reasoning_checks), ("image", image_check),
+                          ("long", long_checks), ("speed", speed_checks), ("creative", creative_check)):
+        if group in args.groups:
+            runner(args, results)
+    model_identity_check(args, results)
+    (out / "results.json").write_text(json.dumps({"model": args.model, "base_url": args.base_url,
+                                                  "groups": sorted(args.groups), "results": results}, indent=1))
+    text = report(args, results)
+    (out / "REPORT.md").write_text(text)
+    print(text)
+    return 0 if results and all(r["passed"] for r in results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

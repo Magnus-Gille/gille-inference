@@ -6,7 +6,12 @@ import { release as kernelRelease } from "node:os";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { validateServerProvenance, type StrixServerProvenance } from "../src/homeserver/strix-server-benchmark.js";
+import {
+  hashDraftSettings,
+  SPLIT_GGUF_RE,
+  validateServerProvenance,
+  type StrixServerProvenance,
+} from "../src/homeserver/strix-server-benchmark.js";
 
 interface CaptureArgs {
   pid: number;
@@ -27,6 +32,8 @@ interface CaptureArgs {
   contextCheckpoints: number;
   checkpointMinStep: number;
   cacheIdleSlots: "on" | "off";
+  /** Separate drafter artifact the process must load with -md; null for direct or native MTP. */
+  draftArtifact: string | null;
   outPath: string;
 }
 
@@ -40,6 +47,33 @@ interface Dependencies {
   write: (path: string, content: string) => void;
   stdout: (line: string) => void;
   stderr: (line: string) => void;
+  /** True when capture sees the same mount namespace and root as the server process. */
+  sameFilesystemView?: (pid: number) => boolean;
+  /** Start time, executable identity, mount namespace and root of the process; must not change during capture. */
+  readProcIdentity?: (pid: number) => string;
+}
+
+function readProcIdentity(pid: number): string {
+  // Field 22 of /proc/<pid>/stat (after the parenthesised comm) is the start time in clock ticks.
+  const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+  const startTime = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+  const exe = statSync(`/proc/${pid}/exe`, { bigint: true });
+  const root = statSync(`/proc/${pid}/root`, { bigint: true });
+  return JSON.stringify([
+    startTime, readlinkSync(`/proc/${pid}/exe`, "utf8"), `${exe.dev}:${exe.ino}`,
+    readlinkSync(`/proc/${pid}/ns/mnt`, "utf8"), `${root.dev}:${root.ino}`,
+  ]);
+}
+
+function sameFilesystemView(pid: number): boolean {
+  try {
+    if (readlinkSync(`/proc/${pid}/ns/mnt`, "utf8") !== readlinkSync("/proc/self/ns/mnt", "utf8")) return false;
+    const target = statSync(`/proc/${pid}/root`, { bigint: true });
+    const self = statSync("/", { bigint: true });
+    return target.dev === self.dev && target.ino === self.ino;
+  } catch {
+    return false;
+  }
 }
 
 function nextValue(argv: string[], index: number, flag: string): string {
@@ -107,6 +141,7 @@ export function parseCaptureArgs(argv: string[]): CaptureArgs {
     contextCheckpoints: nonNegative(required("--ctx-checkpoints"), "--ctx-checkpoints"),
     checkpointMinStep: nonNegative(required("--checkpoint-min-step"), "--checkpoint-min-step"),
     cacheIdleSlots,
+    draftArtifact: values.get("--draft-artifact") ?? null,
     outPath: required("--out"),
   };
 }
@@ -131,29 +166,58 @@ const SPECULATION_VALUE_FLAGS = new Set([
   "--spec-draft-p-min",
   "--spec-draft-p-split",
 ]);
+// Drafter-only flags: like the --spec-* values they may differ only between speculative arms.
+const DRAFT_MODEL_FLAGS = new Set(["-md", "--model-draft", "--spec-draft-model"]);
+const DRAFT_VALUE_FLAGS = new Set([
+  ...DRAFT_MODEL_FLAGS,
+  "-ngld", "--gpu-layers-draft", "--n-gpu-layers-draft", "--spec-draft-ngl",
+  "-devd", "--device-draft", "--spec-draft-device",
+  "-ctkd", "--cache-type-k-draft", "--spec-draft-type-k",
+  "-ctvd", "--cache-type-v-draft", "--spec-draft-type-v",
+]);
+const ALL_SPECULATION_VALUE_FLAGS = new Set([...SPECULATION_VALUE_FLAGS, ...DRAFT_VALUE_FLAGS]);
+const DRAFT_SETTING_ALIASES = new Map<string, string>([
+  ["-ngld", "-ngld"], ["--gpu-layers-draft", "-ngld"], ["--n-gpu-layers-draft", "-ngld"], ["--spec-draft-ngl", "-ngld"],
+  ["-devd", "-devd"], ["--device-draft", "-devd"], ["--spec-draft-device", "-devd"],
+  ["-ctkd", "-ctkd"], ["--cache-type-k-draft", "-ctkd"], ["--spec-draft-type-k", "-ctkd"],
+  ["-ctvd", "-ctvd"], ["--cache-type-v-draft", "-ctvd"], ["--spec-draft-type-v", "-ctvd"],
+]);
 
 interface ObservedSpeculationArgs {
   invariantSha256: string;
   speculation: string | null;
   draftDepth: number | null;
+  draftModel: string | null;
+  draftSettingsSha256: string;
+  thresholdsSha256: string;
 }
 
+const THRESHOLD_FLAGS = ["--spec-draft-n-min", "--spec-draft-p-min", "--spec-draft-p-split"] as const;
+
 function analyzeServerArgs(procArgs: Buffer): ObservedSpeculationArgs {
-  const argv = procArgs.toString("utf8").split("\0");
+  let decoded: string;
+  try {
+    // Lossy decoding would map distinct byte paths onto one U+FFFD spelling and hash the wrong file.
+    decoded = new TextDecoder("utf-8", { fatal: true }).decode(procArgs);
+  } catch {
+    throw new Error("server process argv is not valid UTF-8");
+  }
+  const argv = decoded.split("\0");
   if (argv.at(-1) === "") argv.pop();
   const invariant: string[] = [];
   const speculationValues = new Map<string, string>();
   for (let index = 0; index < argv.length; index++) {
     const token = argv[index]!;
-    const inlineFlag = [...SPECULATION_VALUE_FLAGS].find((flag) => token.startsWith(`${flag}=`));
-    const flag = inlineFlag ?? (SPECULATION_VALUE_FLAGS.has(token) ? token : null);
+    const inlineFlag = [...ALL_SPECULATION_VALUE_FLAGS].find((flag) => token.startsWith(`${flag}=`));
+    const flag = inlineFlag ?? (ALL_SPECULATION_VALUE_FLAGS.has(token) ? token : null);
     if (flag !== null) {
-      if (speculationValues.has(flag)) throw new Error(`duplicate speculation argument: ${flag}`);
+      const alias = DRAFT_MODEL_FLAGS.has(flag) ? "-md" : DRAFT_SETTING_ALIASES.get(flag) ?? flag;
+      if (speculationValues.has(alias)) throw new Error(`duplicate speculation argument: ${flag}`);
       const value = inlineFlag === undefined ? argv[index + 1] : token.slice(flag.length + 1);
       if (value === undefined || value === "" || (inlineFlag === undefined && value.startsWith("--"))) {
         throw new Error(`speculation argument requires a value: ${flag}`);
       }
-      speculationValues.set(flag, value);
+      speculationValues.set(alias, value);
       if (inlineFlag === undefined) index++;
       continue;
     }
@@ -171,6 +235,13 @@ function analyzeServerArgs(procArgs: Buffer): ObservedSpeculationArgs {
     invariantSha256: createHash("sha256").update(JSON.stringify(invariant)).digest("hex"),
     speculation: speculationValues.get("--spec-type") ?? null,
     draftDepth,
+    draftModel: speculationValues.get("-md") ?? null,
+    draftSettingsSha256: hashDraftSettings([...new Set(DRAFT_SETTING_ALIASES.values())]
+      .filter((flag) => speculationValues.has(flag))
+      .map((flag) => [flag, speculationValues.get(flag)!] as const)),
+    thresholdsSha256: hashDraftSettings(THRESHOLD_FLAGS
+      .filter((flag) => speculationValues.has(flag))
+      .map((flag) => [flag, speculationValues.get(flag)!] as const)),
   };
 }
 
@@ -218,6 +289,7 @@ const DEFAULT_DEPS: Dependencies = {
 export async function runCaptureStrixProvenance(argv: string[], deps: Dependencies = DEFAULT_DEPS): Promise<number> {
   try {
     const args = parseCaptureArgs(argv);
+    const identity = (deps.readProcIdentity ?? readProcIdentity)(args.pid);
     const runtimeBinary = deps.readProcExe(args.pid);
     const procArgs = deps.readProcArgs(args.pid);
     if (procArgs.byteLength === 0) throw new Error("server process has an empty command line");
@@ -230,6 +302,25 @@ export async function runCaptureStrixProvenance(argv: string[], deps: Dependenci
     }
     if (args.draftDepth !== observedSpeculation.draftDepth) {
       throw new Error("declared draft depth does not match the captured process argv");
+    }
+    if (observedSpeculation.draftModel !== null && (declaredDirect || observedSpeculation.speculation === null)) {
+      throw new Error("captured process loads a drafter without an enabled speculative arm");
+    }
+    if (observedSpeculation.draftModel !== null && !observedSpeculation.draftModel.startsWith("/")) {
+      // A relative -md resolves against the server's cwd, not ours; refuse rather than hash another file.
+      throw new Error("captured process loads its drafter from a relative path; restart it with an absolute -md");
+    }
+    if (args.draftArtifact !== observedSpeculation.draftModel) {
+      throw new Error("declared --draft-artifact does not match the drafter in the captured process argv");
+    }
+    if (args.draftArtifact !== null) {
+      if (SPLIT_GGUF_RE.test(args.draftArtifact)) {
+        throw new Error("captured drafter is a split GGUF; one digest cannot pin its other shards");
+      }
+      // An absolute path only names the same bytes when capture shares the server's mount view.
+      if (!(deps.sameFilesystemView ?? sameFilesystemView)(args.pid)) {
+        throw new Error("capture does not share the server's mount namespace and root; drafter path is ambiguous");
+      }
     }
     const provenance: StrixServerProvenance = validateServerProvenance({
       schemaVersion: 1,
@@ -252,11 +343,22 @@ export async function runCaptureStrixProvenance(argv: string[], deps: Dependenci
       parallelism: args.parallelism,
       speculation: args.speculation,
       draftDepth: args.draftDepth,
+      ...(args.draftArtifact === null ? {} : {
+        draftArtifactSha256: await deps.hashFile(args.draftArtifact),
+        draftSettingsSha256: observedSpeculation.draftSettingsSha256,
+      }),
+      speculationThresholdsSha256: observedSpeculation.thresholdsSha256,
       cacheRamMiB: args.cacheRamMiB,
       contextCheckpoints: args.contextCheckpoints,
       checkpointMinStep: args.checkpointMinStep,
       cacheIdleSlots: args.cacheIdleSlots,
     });
+    // Hashing is asynchronous: the process must still have the same argv and filesystem view now.
+    if ((deps.readProcIdentity ?? readProcIdentity)(args.pid) !== identity ||
+        !deps.readProcArgs(args.pid).equals(procArgs) ||
+        (args.draftArtifact !== null && !(deps.sameFilesystemView ?? sameFilesystemView)(args.pid))) {
+      throw new Error("server process identity, argv or filesystem view changed during capture");
+    }
     deps.write(args.outPath, `${JSON.stringify(provenance, null, 2)}\n`);
     deps.stdout(JSON.stringify({ status: "complete", outPath: resolve(args.outPath), pid: args.pid }));
     return 0;

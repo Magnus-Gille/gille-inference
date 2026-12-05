@@ -779,6 +779,21 @@ function markCaptureGap(db: Database.Database): void {
   }
 }
 
+/**
+ * Mark live coverage incomplete after a capture attempt failed outside the recorder's own error
+ * handling (e.g. a caller-side exception). Never throws; coverage then reports unhealthy.
+ */
+export function noteTaskExposureCaptureFailure(): void {
+  let db: Database.Database | null = null;
+  try {
+    db = getDb();
+  } catch {
+    db = null;
+  }
+  if (db === null) unboundCaptureFailure = true;
+  else markCaptureGap(db);
+}
+
 /** Availability-safe live capture. A failed write makes coverage incomplete; it never logs text. */
 export function recordTaskExposureBestEffort(input: TaskExposureRecord): boolean {
   let db: Database.Database | null = null;

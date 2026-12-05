@@ -1,0 +1,302 @@
+/**
+ * scripts/release-canary-suite.py must be fail-closed: each regression below once produced a PASS
+ * for a broken endpoint (Codex review of #548). A deterministic stub stands in for llama-server.
+ */
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+const SUITE = resolve(__dirname, "..", "scripts", "release-canary-suite.py");
+const STUB = resolve(__dirname, "fixtures", "release-canary-stub.py");
+
+let stub: ChildProcess | null = null;
+let dir: string | null = null;
+
+afterEach(() => {
+  stub?.kill();
+  stub = null;
+  if (dir) rmSync(dir, { recursive: true, force: true });
+  dir = null;
+});
+
+async function startStub(mode: string): Promise<string> {
+  dir = mkdtempSync(join(tmpdir(), "canary-"));
+  const portFile = join(dir, "port");
+  stub = spawn("python3", [STUB, portFile, mode], { stdio: "ignore" });
+  for (let i = 0; i < 100 && !existsSync(portFile); i++) await new Promise((r) => setTimeout(r, 50));
+  for (let i = 0; i < 20 && readFileSync(portFile, "utf8") === ""; i++) await new Promise((r) => setTimeout(r, 50));
+  return `http://127.0.0.1:${readFileSync(portFile, "utf8")}`;
+}
+
+type Result = { name: string; passed: boolean; [key: string]: unknown };
+
+function runSuite(baseUrl: string, extra: string[], env: NodeJS.ProcessEnv = {}) {
+  const out = join(dir!, "out");
+  const proc = spawnSync(
+    "python3",
+    [SUITE, "--base-url", baseUrl, "--model", "m", "--out-dir", out, "--long-k", "2", "--speed-prompts", "50",
+      "--speed-reps", "2", "--timeout", "20", ...extra],
+    { encoding: "utf8", env: { ...process.env, CANARY_API_KEY: "", ...env } }
+  );
+  const results: Result[] = existsSync(join(out, "results.json"))
+    ? (JSON.parse(readFileSync(join(out, "results.json"), "utf8")).results as Result[])
+    : [];
+  return { status: proc.status, stderr: proc.stderr, byName: Object.fromEntries(results.map((r) => [r.name, r])) };
+}
+
+describe("release-canary-suite", () => {
+  it("passes every group against a well-behaved endpoint", async () => {
+    const url = await startStub("good");
+    const run = runSuite(url, ["--creative-out", join(dir!, "tree.html")]);
+    expect(Object.keys(run.byName).sort()).toEqual(
+      ["creative", "image", "long-2k", "model-identity", "reasoning-high", "reasoning-off", "speed-50", "text-arith",
+        "text-json", "text-swedish"].sort()
+    );
+    expect(Object.values(run.byName).filter((r) => !r.passed)).toEqual([]);
+    expect(run.status).toBe(0);
+    expect(run.byName["speed-50"]!.decode_tps_median).toBe(42);
+    expect(run.byName["speed-50"]!.draft_acceptance).toBe(0.7);
+  });
+
+  it.each([
+    ["stream_error", "speed-50"],
+    ["no_done", "speed-50"],
+    ["tiny_prompt", "long-2k"],
+    ["no_reasoning", "reasoning-high"],
+    ["reversed_image", "image"],
+    ["constant_image", "image"],
+    ["contradicted_image", "image"],
+    ["flat_reasoning_off", "reasoning-off"],
+    ["json_float", "text-json"],
+    ["spaced_word", "text-swedish"],
+    ["trailing_dots", "text-arith"],
+    ["extra_digit", "long-2k"],
+    ["no_timings", "speed-50"],
+  ])("fails closed in mode %s on %s", async (mode, check) => {
+    const url = await startStub(mode);
+    const run = runSuite(url, ["--only", "text,reasoning,image,long,speed"]);
+    expect(run.byName[check]?.passed).toBe(false);
+    expect(run.status).toBe(1);
+  });
+
+  it.each(["50", "100", "4000"])(
+    "fails closed when the endpoint reports a speed prompt far below %s tokens, keeping the calibration",
+    async (size) => {
+      const url = await startStub("tiny_prompt");
+      const run = runSuite(url, ["--only", "speed", "--speed-prompts", size]);
+      const check = run.byName[`speed-${size}`]!;
+      expect(check.passed).toBe(false);
+      expect(check.size_verified).toBe(false);
+      expect(check.last_measured_prompt_tokens).toBe(12);
+      expect(JSON.stringify(check.calibration)).toMatch(/"prompt_tokens": ?12/);
+      expect(run.status).toBe(1);
+    }
+  );
+
+  it("calibrates small speed prompts within a tight tolerance", async () => {
+    const url = await startStub("good");
+    const run = runSuite(url, ["--only", "speed", "--speed-prompts", "50,100"]);
+    for (const size of [50, 100]) {
+      const check = run.byName[`speed-${size}`]!;
+      expect(check.passed).toBe(true);
+      expect(Math.abs((check.prompt_tokens as number) - size)).toBeLessThanOrEqual(size * 0.15 + 8);
+    }
+  });
+
+  it("reports MTP acceptance only from complete draft counter pairs", async () => {
+    const url = await startStub("partial_draft");
+    const run = runSuite(url, ["--only", "speed", "--speed-prompts", "100"]);
+    expect(run.byName["speed-100"]!.draft_acceptance).toBeNull();
+    expect(run.byName["speed-100"]!.draft_coverage).toMatch(/^0\/[1-9] runs$/);
+  });
+
+  it.each([
+    ["no_reasoning_fields", "reasoning-off"],
+    ["no_reasoning_fields", "reasoning-high"],
+    ["blank_reasoning", "reasoning-high"],
+    ["off_missing", "reasoning-off"],
+  ])("does not certify a reasoning mode without evidence (%s -> %s)", async (mode, check) => {
+    const url = await startStub(mode);
+    const run = runSuite(url, ["--only", "reasoning"]);
+    expect(run.byName[check]?.passed).toBe(false);
+    expect(run.byName[check]?.mode).toBe("unverified");
+  });
+
+  it("bounds a non-streamed response body", async () => {
+    const url = await startStub("huge_body");
+    const run = runSuite(url, ["--only", "text", "--max-response-bytes", "1048576"]);
+    expect(run.byName["text-arith"]?.passed).toBe(false);
+    expect(run.byName["text-arith"]?.limit).toBe("total_bytes");
+  });
+
+  it.each([
+    ["slow_headers", ["--only", "text"], "text-arith"],
+    ["late_done", ["--only", "speed", "--speed-prompts", "100"], "speed-100"],
+  ])("enforces the wall-clock deadline across the whole exchange (%s)", async (mode, flags, check) => {
+    const url = await startStub(mode);
+    const started = Date.now();
+    const run = runSuite(url, [...flags, "--request-deadline", "1"]);
+    expect(run.byName[check]?.passed).toBe(false);
+    expect(run.byName[check]?.limit).toBe("deadline");
+    expect(Date.now() - started).toBeLessThan(20000);
+  });
+
+  it.each([
+    ["wrong_model", "mismatch"],
+    ["no_model", "unverified"],
+  ])("does not attribute results to the requested model when the endpoint reports %s", async (mode, verdict) => {
+    const url = await startStub(mode);
+    const run = runSuite(url, ["--only", "text,speed"]);
+    expect(run.byName["model-identity"]?.passed).toBe(false);
+    expect(run.byName["model-identity"]?.verdict).toBe(verdict);
+    expect(run.status).toBe(1);
+  });
+
+  it("accepts an explicitly allowed model alias", async () => {
+    const url = await startStub("wrong_model");
+    const run = runSuite(url, ["--only", "text", "--accept-model", "fallback-model"]);
+    expect(run.byName["model-identity"]?.passed).toBe(true);
+  });
+
+  it("stops scheduling checks at the suite deadline", async () => {
+    const url = await startStub("slow_headers");
+    const started = Date.now();
+    const run = runSuite(url, ["--only", "text", "--suite-deadline", "2"]);
+    expect(Object.values(run.byName).some((r) => r.limit === "suite_deadline")).toBe(true);
+    expect(Object.values(run.byName).filter((r) => r.name.startsWith("text-")).every((r) => !r.passed)).toBe(true);
+    expect(Date.now() - started).toBeLessThan(10000);
+  });
+
+  it("reads a flat usage.reasoning_tokens count as reasoning evidence", async () => {
+    const url = await startStub("flat_reasoning_high");
+    const run = runSuite(url, ["--only", "reasoning"]);
+    expect(run.byName["reasoning-high"]?.passed).toBe(true);
+    expect(run.byName["reasoning-high"]?.reasoning_tokens).toBe(11);
+  });
+
+  it.each([
+    ["kwargs", true],
+    ["effort", false],
+  ])("selects thinking with --thinking-control %s on a gateway that rejects effort off", async (control, passes) => {
+    const url = await startStub("strict_effort");
+    const run = runSuite(url, ["--only", "text,reasoning", "--thinking-control", control]);
+    expect(run.byName["text-arith"]?.passed).toBe(passes);
+    expect(run.byName["reasoning-off"]?.passed).toBe(passes);
+    expect(run.byName["reasoning-high"]?.passed).toBe(true);
+  });
+
+  it("reports reasoning modes as unverified when no thinking control is sent", async () => {
+    const url = await startStub("good");
+    const run = runSuite(url, ["--only", "text,reasoning", "--thinking-control", "none"]);
+    expect(run.byName["text-arith"]?.passed).toBe(true);
+    expect(run.byName["reasoning-off"]?.mode).toBe("unverified");
+    expect(run.status).toBe(1);
+  });
+
+  it("starts no request once the suite budget is spent", async () => {
+    const url = await startStub("slow_image");
+    const run = runSuite(url, ["--only", "image", "--suite-deadline", "1"]);
+    expect(run.byName.image?.passed).toBe(false);
+    const posts = readFileSync(join(dir!, "port.posts"), "utf8").trim().split("\n");
+    expect(posts).toHaveLength(1);
+  });
+
+  it("caps a complete SSE line that crosses the limit in its final chunk", async () => {
+    const url = await startStub("long_line");
+    const run = runSuite(url, ["--only", "speed", "--speed-prompts", "100", "--max-line-bytes", "2048"]);
+    expect(run.byName["speed-100"]?.passed).toBe(false);
+    expect(run.byName["speed-100"]?.limit).toBe("line_bytes");
+  });
+
+  it("rejects boolean throughput telemetry", async () => {
+    const url = await startStub("bool_timings");
+    const run = runSuite(url, ["--only", "speed", "--speed-prompts", "100"]);
+    expect(run.byName["speed-100"]?.passed).toBe(false);
+    expect(run.byName["speed-100"]?.decode_tps_median).toBeNull();
+  });
+
+  it("bounds an endless stream by the request deadline", async () => {
+    const url = await startStub("endless_stream");
+    const started = Date.now();
+    const run = runSuite(url, ["--only", "speed", "--speed-prompts", "100", "--request-deadline", "1"]);
+    expect(run.byName["speed-100"]?.passed).toBe(false);
+    expect(run.byName["speed-100"]?.limit).toBe("deadline");
+    expect(Date.now() - started).toBeLessThan(15000);
+  });
+
+  it.each([
+    ["external_html", false],
+    ["relative_script", false],
+    ["data_url_html", true],
+    ["srcset_mixed", false],
+    ["srcset_data", true],
+    ["srcset_encoded", false],
+    ["js_data", true],
+    ["svg_namespace", true],
+  ])("screens generated HTML for second-file or network resources (%s -> %s)", async (mode, passes) => {
+    const url = await startStub(mode);
+    const run = runSuite(url, ["--only", "creative", "--creative-out", join(dir!, "tree.html")]);
+    expect(run.byName.creative?.passed).toBe(passes);
+  });
+
+  it("bounds long-context calibration when the endpoint reports an implausible prompt size", async () => {
+    const url = await startStub("tiny_prompt");
+    const started = Date.now();
+    const run = runSuite(url, ["--only", "long", "--long-k", "128"]);
+    expect(run.byName["long-128k"]?.passed).toBe(false);
+    expect(JSON.stringify(run.byName["long-128k"]?.attempts)).toMatch(/calibration/);
+    expect((run.byName["long-128k"]?.attempts as unknown[]).length).toBeLessThanOrEqual(2);
+    expect(Date.now() - started).toBeLessThan(15000);
+  });
+
+  it("never routes requests through an environment proxy, even for loopback", async () => {
+    const proxyUrl = await startStub("proxy");
+    const proxyPortFile = join(dir!, "port");
+    const proxyStub = stub;
+    stub = null;
+    const proxyDir = dir;
+    dir = null;
+    try {
+      const url = await startStub("good");
+      const run = runSuite(url, ["--only", "text"], {
+        CANARY_API_KEY: "secret",
+        HTTP_PROXY: proxyUrl,
+        http_proxy: proxyUrl,
+        NO_PROXY: "",
+        no_proxy: "",
+      });
+      expect(run.byName["text-arith"]?.passed).toBe(true);
+      expect(existsSync(`${proxyPortFile}.hits`)).toBe(false);
+    } finally {
+      proxyStub?.kill();
+      if (proxyDir) rmSync(proxyDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    [["--speed-reps", "0"]],
+    [["--speed-prompts", "8"]],
+    [["--suite-deadline", "nan"]],
+    [["--suite-deadline", "inf"]],
+    [["--timeout", "inf"]],
+    [["--only", "text,speeed"]],
+    [["--only", "creative"]],
+    [["--only", "text,reasoning,image,long,speed,creative"]],
+    [["--long-k", "0"]],
+  ])("rejects invalid arguments %j", async (args) => {
+    const url = await startStub("good");
+    const run = runSuite(url, args);
+    expect(run.status).not.toBe(0);
+    expect(run.stderr.length).toBeGreaterThan(0);
+  });
+
+  it("refuses to send a bearer token over cleartext HTTP to a non-loopback host", async () => {
+    dir = mkdtempSync(join(tmpdir(), "canary-"));
+    const run = runSuite("http://gateway.example.net", ["--only", "text"], { CANARY_API_KEY: "secret" });
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).toMatch(/cleartext HTTP/);
+  });
+});

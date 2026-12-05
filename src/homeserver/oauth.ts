@@ -517,7 +517,8 @@ export function exchangeToken(form: URLSearchParams, cfg: OAuthConfig, now: Date
  */
 export function resolveAccessToken(
   token: string,
-  now: Date = new Date()
+  now: Date = new Date(),
+  opts: { touch?: boolean } = {}
 ): { grantId: string; key: ApiKeyRecord } | null {
   if (!isOAuthAccessToken(token)) return null;
   const db = oauthDb();
@@ -529,7 +530,10 @@ export function resolveAccessToken(
   if (!grant) return null;
   const key = lookupActiveKeyByAlias(grant.key_alias, now);
   if (!key || !OAUTH_BINDABLE_SCOPES.has(key.scope)) return null;
-  db.prepare(`UPDATE oauth_grants SET last_used_at = ? WHERE grant_id = ?`).run(now.toISOString(), grant.grant_id);
+  // `touch: false` is the read-only re-check ask_batch runs right before dispatch.
+  if (opts.touch !== false) {
+    db.prepare(`UPDATE oauth_grants SET last_used_at = ? WHERE grant_id = ?`).run(now.toISOString(), grant.grant_id);
+  }
   return { grantId: grant.grant_id, key };
 }
 
@@ -855,4 +859,17 @@ export async function handleOAuthRequest(
     throw err;
   }
   return null;
+}
+
+/** INFER-524/525: true while an OAuth grant (and its client and backing key) is still active. */
+export function isOAuthGrantActive(grantId: string, now: Date = new Date()): boolean {
+  return activeGrant(oauthDb(), grantId, now) !== null;
+}
+
+/** Active OAuth grants bound to one backing key — every one of them shares that key's file grant. */
+export function countActiveGrantsForKey(keyAlias: string): number {
+  const row = oauthDb()
+    .prepare(`SELECT COUNT(*) AS n FROM oauth_grants WHERE key_alias = ? AND revoked_at IS NULL`)
+    .get(keyAlias) as { n: number };
+  return row.n;
 }

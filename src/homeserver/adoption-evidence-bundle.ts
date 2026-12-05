@@ -301,7 +301,7 @@ const REQUIRED_TABLE_COLUMNS: Record<RequiredTable, readonly string[]> = {
   delegation_costs: REQUIRED_DELEGATION_COST_COLUMNS,
 };
 
-const KNOWN_MODEL_IDS = new Set(["mellum", "qwen3-30b-instruct", "gemma4", "vibethinker-3b", "qwen3-coder-next-80b", "gpt-oss-120b", "qwen35-122b-a10b", "muse-glimmer-30b", "nemotron-3.5-lightning-30b-a3b", "qwen38-27b", "ornith-1.5-35b", "image-fast", "image-balanced", "image-high"]);
+const KNOWN_MODEL_IDS = new Set(["mellum", "qwen3-30b-instruct", "gemma4", "vibethinker-3b", "qwen3-coder-next-80b", "gpt-oss-120b", "qwen35-122b-a10b", "muse-glimmer-30b", "nemotron-3.5-lightning-30b-a3b", "qwen38-27b", "qwen4-35b-a3b", "ornith-1.5-35b", "image-fast", "image-balanced", "image-high"]);
 const KNOWN_SOURCES = new Set(["gateway", "code-loop", "probe", "build-chunk", "cli", "mcp", "experiment-import", "harvest", "shadow-lane", "probe-import", "direct"]);
 
 function tableColumns(db: Database.Database, table: string): Set<string> { return new Set((db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((row) => row.name)); }

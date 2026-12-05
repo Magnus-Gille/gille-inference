@@ -1,5 +1,5 @@
-import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readlinkSync, readSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 /**
  * Blind-context delegation (issue #128): the MCP `ask` tool accepts an OWNER-ONLY optional
@@ -101,6 +101,50 @@ export interface BlindContextConfig {
   maxFileBytes: number;
   /** Cumulative byte cap across every file in one request. */
   maxTotalBytes: number;
+  /**
+   * INFER-524: a per-key grant that NARROWS `roots`. When present, the effective allowlist is the
+   * subset of these (realpath-resolved) directories that lie inside a resolved `roots` entry — a
+   * key grant can never widen the operator's global allowlist. Absent = use `roots` unchanged
+   * (agent/admin owner keys). Present but empty = disabled.
+   */
+  keyRoots?: readonly KeyFileRoot[];
+  /**
+   * Test seam: how to learn the kernel's path for an open descriptor. Defaults to
+   * readlink(/proc/self/fd/N), which exists on the Linux production host.
+   */
+  descriptorPath?: (fd: number) => string | null;
+}
+
+/**
+ * INFER-524 per-key grant root, bound to the directory's identity at grant time. A root whose
+ * canonical path or (dev, ino) changed since the grant — a symlink retargeted, a directory
+ * replaced — is dropped (fail closed), so a stored grant can never silently move.
+ */
+export interface KeyFileRoot {
+  path: string;
+  dev: number;
+  ino: number;
+}
+
+/** Resolve a directory into a grant-time identity, or null when it is not a usable directory. */
+export function identifyKeyFileRoot(path: string): KeyFileRoot | null {
+  if (!isAbsolute(path)) return null;
+  try {
+    const canonical = realpathSync(path);
+    const stat = statSync(canonical);
+    if (!stat.isDirectory()) return null;
+    return { path: canonical, dev: stat.dev, ino: stat.ino };
+  } catch {
+    return null;
+  }
+}
+
+function defaultDescriptorPath(fd: number): string | null {
+  try {
+    return readlinkSync(`/proc/self/fd/${fd}`);
+  } catch {
+    return null;
+  }
 }
 
 export type BlindContextErrorCode =
@@ -113,7 +157,9 @@ export type BlindContextErrorCode =
   | "binary"
   | "file_too_large"
   | "total_too_large"
-  | "too_many_files";
+  | "too_many_files"
+  | "sensitive_path"
+  | "sensitive_content";
 
 export interface BlindContextError {
   code: BlindContextErrorCode;
@@ -454,6 +500,207 @@ function inspectBlindContextAvailabilityWithRootStates(
 }
 
 /**
+ * INFER-524: effective allowlist for a key-scoped grant. Each granted root is resolved exactly
+ * like a global root (absolute directory, realpath, deduped) and kept only when it lies inside a
+ * resolved global root. The result never contains a directory the operator did not already allow.
+ */
+/**
+ * INFER-524 stable-tree requirement (Codex rounds 2–3, H1/M1). Key mode reads only when EVERY
+ * directory from `/` down to `dir` is a real directory (lstat, no symlink) owned by root or the
+ * gateway's own account and not group/world-writable — sticky shared directories such as /tmp
+ * included (Codex round 4: an untrusted entry inside one can be renamed between checks). Nothing
+ * on the path can then be changed by another account at all, so the order of the identity and
+ * stability checks no longer matters (stability is still checked first). Then only root and the gateway account can swap,
+ * replace or recreate any directory on the path — and both can already read everything the
+ * gateway reads, so they are trusted writers by construction. This closes directory-swap and
+ * inode-recycling races by other local accounts without a beneath-root open (Node has no openat2).
+ * Mount changes need root. Shared group-writable repos fail closed by design.
+ */
+function trustedOwner(st: { uid: number }, uid: number | null): boolean {
+  return uid === null || st.uid === 0 || st.uid === uid;
+}
+
+function stableTree(dir: string, _globalRoots: readonly string[]): boolean {
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  if (!isAbsolute(dir)) return false;
+  const chain: string[] = [];
+  for (let current = dir; ; current = dirname(current)) {
+    chain.push(current);
+    if (dirname(current) === current) break;
+  }
+  for (const path of chain) {
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(path);
+    } catch {
+      return false;
+    }
+    if (!st.isDirectory() || !trustedOwner(st, uid)) return false;
+    if ((st.mode & 0o022) !== 0) return false;
+  }
+  return true;
+}
+
+/** Grant-time check (keys files): the same stable-tree rule the gateway enforces at read time. */
+export function isStableKeyFileTree(dir: string): boolean {
+  return stableTree(dir, []);
+}
+
+/** Key mode needs the kernel to attest an open descriptor's path (Linux /proc). */
+export function descriptorAttestationAvailable(): boolean {
+  return existsSync("/proc/self/fd");
+}
+
+function narrowRoots(globalResolved: readonly string[], keyRoots: readonly KeyFileRoot[]): string[] {
+  if (globalResolved.length === 0 || keyRoots.length === 0) return [];
+  const effective = new Set<string>();
+  for (const root of keyRoots) {
+    // Validate the whole chain BEFORE comparing identity (Codex round 4 H1 ordering).
+    if (!stableTree(root.path, globalResolved)) continue;
+    const now = identifyKeyFileRoot(root.path);
+    // Identity binding: the stored path must still be canonical and the same directory inode.
+    if (now === null || now.path !== root.path || now.dev !== root.dev || now.ino !== root.ino) continue;
+    const globals = globalResolved.filter((candidate) => isUnderRoot(now.path, candidate));
+    if (globals.length === 0) continue;
+    // A grant can never point INTO a denylisted subtree of ANY containing global root (e.g.
+    // /mirror/.git), whatever order overlapping global roots were configured in.
+    if (globals.some((global) => now.path !== global && sensitiveComponents(relative(global, now.path), false))) continue;
+    effective.add(now.path);
+  }
+  return [...effective];
+}
+
+/**
+ * Content-blind availability for a key-scoped grant (INFER-524): `unconfigured` when the operator
+ * set no global roots, `no_resolved_roots` when none of the key's granted roots survive narrowing.
+ */
+export function describeKeyScopedBlindContextAvailability(
+  globalRoots: readonly string[],
+  keyRoots: readonly KeyFileRoot[]
+): BlindContextAvailability {
+  const global = describeBlindContextAvailability(globalRoots);
+  if (!global.enabled) return global;
+  const effective = descriptorAttestationAvailable()
+    ? narrowRoots(inspectBlindContextAvailability(globalRoots).resolvedRoots, keyRoots)
+    : [];
+  return effective.length === 0
+    ? { enabled: false, reason: "no_resolved_roots", resolvedRootCount: 0 }
+    : { enabled: true, reason: "enabled", resolvedRootCount: effective.length };
+}
+
+/**
+ * INFER-524 secret denylist. Applies to EVERY caller (owner keys included): a path is refused when
+ * any component BELOW its allowlist root is a credential/VCS/state directory, or when its file name
+ * looks like a secret, key, keystore or database. This is a deny-by-name guard on top of — never a
+ * replacement for — choosing clean roots (repo mirrors, never the live gateway tree). Matching is
+ * case-insensitive.
+ */
+const SENSITIVE_DIR_NAMES: ReadonlySet<string> = new Set([
+  ".git", ".hg", ".svn", ".ssh", ".gnupg", ".aws", ".azure", ".gcloud", ".kube", ".docker",
+  ".config", ".password-store", ".terraform", "data", "secrets", "node_modules",
+]);
+const SENSITIVE_FILE_PATTERNS: readonly RegExp[] = [
+  /^\.env/,
+  /\.env$/,
+  /^\.?envrc$/,
+  /\.(pem|key|crt|cer|der|p8|p12|pfx|jks|keystore|kdbx|gpg|asc|ovpn)$/,
+  /^id_(rsa|dsa|ecdsa|ed25519)/,
+  /^(authorized_keys|known_hosts)$/,
+  /^\.(npmrc|pypirc|netrc|pgpass|git-credentials|htpasswd|dockercfg)$/,
+  // Codex round 8: a plain prefix, as documented (credentialsBackup.json, secrets2.yaml, …).
+  /^(credentials?|secrets?)/,
+  /[._-]credentials?/,
+  /\.(tfstate|tfvars)([._-].*)?$/,
+  /^kubeconfig/,
+  /^service[-_]?account.*\.json$/,
+  /^status\.md$/,
+  /\.(sqlite3?|db|db-wal|db-shm|sqlite-wal|sqlite-shm)$/,
+];
+/**
+ * Content backstop: private-key blocks and the most common bearer-token shapes, including this
+ * gateway's own `hs_owner_` / `hs_guest_` keys and its OAuth access/refresh/code tokens
+ * (`hs_oat_`, `hs_ort_`, `hs_oac_`, `hs_ocn_`). Not exhaustive — roots must still be clean mirrors.
+ */
+// Codex round 8: token shapes are anchored by "no letter before" rather than \b, so an encoded
+// prefix such as `%22hs_oat_…` (a digit before the token) is still caught.
+const SENSITIVE_CONTENT_PATTERNS: readonly RegExp[] = [
+  /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/,
+  /(?<![A-Za-z])hs_(?:owner|guest)_[A-Za-z0-9_-]{20,}/,
+  /(?<![A-Za-z])hs_(?:oat|ort|oac|ocn)_[A-Za-z0-9_-]{40,}/,
+  // Redeemable invite codes mint keys (keystore createInvite).
+  /(?<![A-Za-z])inv_[A-Za-z0-9_-]{40,}/,
+  /(?<![A-Za-z])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}/,
+  /(?<![A-Za-z])github_pat_[A-Za-z0-9_]{30,}/,
+  /(?<![A-Za-z])sk-(?:proj-|ant-|or-)?[A-Za-z0-9_-]{24,}/,
+  /(?<![A-Za-z])xox[abpr]-[A-Za-z0-9-]{10,}/,
+  /(?<![A-Za-z])(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
+  /(?<![A-Za-z])AIza[0-9A-Za-z_-]{35}\b/,
+];
+
+/**
+ * Codex round 9: scan the text and up to two percent-decoded copies, so URL-encoded delimiters
+ * (`%3D`, `%7B`) or escaped characters inside a token cannot hide it. Defence in depth only.
+ */
+function containsSensitiveContent(text: string): boolean {
+  let current = text;
+  for (let pass = 0; pass < 3; pass++) {
+    if (SENSITIVE_CONTENT_PATTERNS.some((pattern) => pattern.test(current))) return true;
+    const decoded = current.replace(/%([0-9A-Fa-f]{2})/g, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+    if (decoded === current) return false;
+    current = decoded;
+  }
+  return false;
+}
+
+/** True when any directory component (and, with `withFile`, the file name) of `rel` is sensitive. */
+function sensitiveComponents(rel: string, withFile: boolean): boolean {
+  if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`)) return true;
+  const parts = rel.split(sep).map((part) => part.toLowerCase());
+  const dirs = withFile ? parts.slice(0, -1) : parts;
+  if (dirs.some((dir) => SENSITIVE_DIR_NAMES.has(dir))) return true;
+  if (!withFile) return false;
+  const fileName = parts[parts.length - 1]!;
+  if (SENSITIVE_DIR_NAMES.has(fileName) && fileName.startsWith(".")) return true;
+  return SENSITIVE_FILE_PATTERNS.some((pattern) => pattern.test(fileName));
+}
+
+/**
+ * Codex round 8: the denylist also applies to the name the caller REQUESTED, so a symlink with a
+ * denied name (e.g. `runtime.env` → `settings.txt`) cannot launder a secret through its target.
+ * The file name is always checked; directory components are checked relative to every global
+ * root that lexically contains the requested path.
+ */
+function sensitiveRequestedPath(rawPath: string, globalRoots: readonly string[]): boolean {
+  const lexical = resolve(rawPath);
+  if (sensitiveComponents(basename(lexical), true)) return true;
+  return globalRoots
+    .filter((root) => isUnderRoot(lexical, root))
+    .some((root) => sensitiveComponents(relative(root, lexical), true));
+}
+
+/**
+ * Denylist check measured from the GLOBAL root that contains the file, so a key root granted
+ * deep inside a blocked subtree cannot hide the blocked component from the check.
+ */
+function sensitivePathReason(resolvedPath: string, globalRoots: readonly string[]): boolean {
+  const globals = globalRoots.filter((root) => isUnderRoot(resolvedPath, root));
+  if (globals.length === 0) return true;
+  return globals.some((global) => sensitiveComponents(relative(global, resolvedPath), true));
+}
+
+/** Read at most `limit` bytes from `fd` (so a growing file cannot force an unbounded allocation). */
+function readBounded(fd: number, limit: number): Buffer {
+  const buf = Buffer.alloc(limit);
+  let filled = 0;
+  while (filled < limit) {
+    const n = readSync(fd, buf, filled, limit - filled, null);
+    if (n === 0) break;
+    filled += n;
+  }
+  return buf.subarray(0, filled);
+}
+
+/**
  * True iff `resolvedPath` is `root` itself or lies strictly under it. Deliberately NOT a bare
  * `startsWith(root)` — that would also admit an unrelated sibling like `${root}-evil`.
  */
@@ -493,7 +740,28 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
       },
     };
   }
-  const roots = availability.resolvedRoots;
+  const globalRoots = availability.resolvedRoots;
+  const keyMode = cfg.keyRoots !== undefined;
+  const roots = cfg.keyRoots === undefined
+    ? globalRoots
+    : narrowRoots(globalRoots, cfg.keyRoots);
+  const descriptorPath = cfg.descriptorPath ?? defaultDescriptorPath;
+  // Key mode answers every per-path refusal before the read with one message, so an ask-scope
+  // caller cannot probe whether a path outside its roots exists (no existence oracle).
+  const keyPathRefusal = (rawPath: string): BlindContextResult => ({
+    ok: false,
+    error: { code: "outside_roots", path: rawPath, message: `'${rawPath}' is not an attachable file under the file roots granted to this key.` },
+  });
+  if (roots.length === 0) {
+    return {
+      ok: false,
+      error: {
+        code: "disabled",
+        path: null,
+        message: "File attachments are not enabled for this key (no granted root resolves inside the server's allowed roots).",
+      },
+    };
+  }
 
   // Count cap — bounds the un-byte-metered delimiter/header overhead (see MAX_FILES_PER_REQUEST).
   if (filePaths.length > MAX_FILES_PER_REQUEST) {
@@ -519,6 +787,7 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
     try {
       resolved = realpathSync(rawPath);
     } catch (err) {
+      if (keyMode) return keyPathRefusal(rawPath);
       const code = (err as { code?: string }).code;
       if (code === "EACCES" || code === "EPERM") {
         return {
@@ -529,13 +798,32 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
       return { ok: false, error: { code: "not_found", path: rawPath, message: `'${rawPath}' does not exist.` } };
     }
 
-    if (!roots.some((root) => isUnderRoot(resolved, root))) {
+    const containingRoot = roots.find((root) => isUnderRoot(resolved, root));
+    if (containingRoot === undefined) {
+      if (keyMode) return keyPathRefusal(rawPath);
       return {
         ok: false,
         error: {
           code: "outside_roots",
           path: rawPath,
-          message: `'${rawPath}' resolves outside the allowed HOMESERVER_BLIND_CONTEXT_ROOTS.`,
+          message: cfg.keyRoots === undefined
+            ? `'${rawPath}' resolves outside the allowed HOMESERVER_BLIND_CONTEXT_ROOTS.`
+            : `'${rawPath}' resolves outside the file roots granted to this key.`,
+        },
+      };
+    }
+    // Codex round 9: a key may only name the canonical path. Any symlink hop (whose names the
+    // denylist could not see, or whose target name could leak into the label) is refused.
+    // A `..` segment could cancel a symlink hop before either check sees it, so key mode refuses it.
+    if (keyMode && (rawPath.split(sep).includes("..") || resolve(rawPath) !== resolved)) return keyPathRefusal(rawPath);
+    if (keyMode && !stableTree(dirname(resolved), globalRoots)) return keyPathRefusal(rawPath);
+    if (sensitivePathReason(resolved, globalRoots) || sensitiveRequestedPath(rawPath, globalRoots)) {
+      return {
+        ok: false,
+        error: {
+          code: "sensitive_path",
+          path: rawPath,
+          message: `'${rawPath}' looks like a secret, credential, VCS-internal or state file and is never attached.`,
         },
       };
     }
@@ -547,6 +835,7 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
     try {
       pathStat = statSync(resolved);
     } catch {
+      if (keyMode) return keyPathRefusal(rawPath);
       return { ok: false, error: { code: "unreadable", path: rawPath, message: `'${rawPath}' could not be read.` } };
     }
     if (!pathStat.isFile()) {
@@ -571,6 +860,25 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
       if (!stat.isFile()) {
         return { ok: false, error: { code: "not_a_file", path: rawPath, message: `'${rawPath}' is not a regular file.` } };
       }
+      // Kernel-attested location of the OPEN descriptor (INFER-524 review H1): an intermediate
+      // directory swapped between realpath and open cannot land the read outside the roots, because
+      // the check now runs on where the kernel actually opened the file. Key mode fails closed when
+      // the platform cannot attest the descriptor's path.
+      const opened = descriptorPath(fd);
+      if (opened === null ? keyMode
+        : (opened !== resolved && (!roots.some((root) => isUnderRoot(opened, root)) || sensitivePathReason(opened, globalRoots)))) {
+        return keyMode ? keyPathRefusal(rawPath) : {
+          ok: false,
+          error: { code: "outside_roots", path: rawPath, message: `'${rawPath}' resolves outside the allowed HOMESERVER_BLIND_CONTEXT_ROOTS.` },
+        };
+      }
+      // A hard link gives the inode another (possibly denylisted) name the path check never saw.
+      if (stat.nlink > 1) {
+        return {
+          ok: false,
+          error: { code: "sensitive_path", path: rawPath, message: `'${rawPath}' has more than one hard link and is never attached.` },
+        };
+      }
       if (stat.size > cfg.maxFileBytes) {
         return {
           ok: false,
@@ -593,7 +901,7 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
       }
 
       try {
-        buf = readFileSync(fd);
+        buf = readBounded(fd, Math.min(cfg.maxFileBytes, cfg.maxTotalBytes - totalBytes) + 1);
       } catch {
         return { ok: false, error: { code: "unreadable", path: rawPath, message: `'${rawPath}' could not be read.` } };
       }
@@ -632,8 +940,24 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
       };
     }
 
+    const text = buf.toString("utf-8");
+    if (containsSensitiveContent(text)) {
+      return {
+        ok: false,
+        error: { code: "sensitive_content", path: rawPath, message: `'${rawPath}' contains a private key or credential token and was rejected.` },
+      };
+    }
+
     totalBytes += buf.length;
-    blocks.push(`${FILE_HEADER(rawPath)}\n${buf.toString("utf-8")}\n${FILE_FOOTER}`);
+    // Codex round 10: label with the verified in-root target (in key mode identical to the
+    // request), and refuse a path whose name itself is credential-shaped.
+    if (containsSensitiveContent(resolved)) {
+      return {
+        ok: false,
+        error: { code: "sensitive_path", path: rawPath, message: `'${rawPath}' looks like a secret, credential, VCS-internal or state file and is never attached.` },
+      };
+    }
+    blocks.push(`${FILE_HEADER(resolved)}\n${text}\n${FILE_FOOTER}`);
   }
 
   return {

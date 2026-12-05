@@ -20,7 +20,7 @@ import { SYSTEMONE_MAX_BODY_BYTES } from "../src/homeserver/systemone-request.js
 
 let upstream: Server;
 let upstreamPort = 0;
-let mockMode: "systemone-llama-context" | "systemone-batch" | "systemone-context" | "systemone-busy" | "systemone-timeout" | "systemone-unsafe400" | "systemone-bad-billing" | "ok" | "stall" | "queued-disconnect" | "notfound" | "sse" | "error500" | "embedding-error500" | "embedding-error413" | "embedding-stall" | "format500" | "nonjson" | "reset" | "length" | "systemone-malformed" | "systemone-choice" | "systemone-choice-malformed" | "systemone-list" | "embedding-malformed" | "embedding-list" | "embedding-list-absent" | "clef-running" | "qwen-list" | "validrunning" = "ok";
+let mockMode: "systemone-llama-context" | "systemone-batch" | "systemone-context" | "systemone-busy" | "systemone-timeout" | "systemone-unsafe400" | "systemone-bad-billing" | "ok" | "stall" | "queued-disconnect" | "notfound" | "sse" | "error500" | "embedding-error500" | "embedding-error413" | "embedding-stall" | "format500" | "nonjson" | "sse-partial-usage" | "reset" | "length" | "systemone-malformed" | "systemone-choice" | "systemone-choice-malformed" | "systemone-list" | "embedding-malformed" | "embedding-list" | "embedding-list-absent" | "clef-running" | "qwen-list" | "validrunning" = "ok";
 let lastUpstreamBody = "";
 let upstreamInferenceRequestCount = 0;
 let upstreamModelRequestCount = 0;
@@ -117,6 +117,15 @@ function startUpstream(): Promise<void> {
         res.write('data: {"id":"x","choices":[{"delta":{"content":"he"}}]}\n\n');
         res.write('data: {"id":"x","choices":[{"delta":{"content":"llo"}}]}\n\n');
         res.write('data: {"id":"x","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}\n\n');
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      if (mockMode === "sse-partial-usage") {
+        // A usage frame with prompt/completion counts but no total_tokens.
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write('data: {"id":"x","choices":[{"delta":{"content":"hello"}}]}\n\n');
+        res.write('data: {"id":"x","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4}}\n\n');
         res.write("data: [DONE]\n\n");
         res.end();
         return;
@@ -286,6 +295,7 @@ beforeAll(async () => {
   process.env["HOMESERVER_OWNER_QUEUE_MAX_MS"] = "3000";
   process.env["HOMESERVER_BUSY_RETRY_AFTER_S"] = "2";
   process.env["HOMESERVER_PER_REQUEST_MAX_TOKENS"] = "256";
+  process.env["HOMESERVER_OWNER_MAX_TOKENS"] = "262144";
   process.env["HOMESERVER_SYSTEMONE_MODELS"] = "clef-flash,bespoke-nimble-9b";
   process.env["HOMESERVER_ORIN_URL"] = `http://127.0.0.1:${upstreamPort}`;
   process.env["HOMESERVER_ORIN_MODEL"] = "qwen2.5-coder:3b";
@@ -1771,6 +1781,38 @@ describe("gateway spine — HTTP integration", () => {
     expect(sent.max_tokens).toBe(256); // HOMESERVER_PER_REQUEST_MAX_TOKENS
   });
 
+  it("an explicit owner-tier max_tokens is not held to the fleet cap", async () => {
+    const owner = mintKey({ alias: "owner-cap", tier: "owner" }, DEFAULTS);
+    const res = await chat(owner.plaintextKey, { max_tokens: 99999 });
+    expect(res.status).toBe(200);
+    expect((JSON.parse(lastUpstreamBody) as { max_tokens?: number }).max_tokens).toBe(99999);
+  });
+
+  it("a long owner request is not refused by its own TPM window for asking for headroom", async () => {
+    const owner = mintKey({ alias: "owner-tpm", tier: "owner" }, { ...DEFAULTS, tpm: 20_000 });
+    const res = await chat(owner.plaintextKey, { max_tokens: 99999 });
+    expect(res.status).toBe(200);
+    expect((JSON.parse(lastUpstreamBody) as { max_tokens?: number }).max_tokens).toBe(99999);
+    const guest = mintKey({ alias: "guest-tpm", tier: "guest" }, { ...DEFAULTS, tpm: 200 });
+    expect((await chat(guest.plaintextKey, { max_tokens: 99999 })).status).toBe(429);
+  });
+
+  it("a budgeted owner key keeps the ordinary max_tokens ceiling", async () => {
+    const daily = mintKey({ alias: "owner-daily", tier: "owner" }, { ...DEFAULTS, dailyTokenBudget: 500_000 });
+    expect((await chat(daily.plaintextKey, { max_tokens: 99999 })).status).toBe(200);
+    expect((JSON.parse(lastUpstreamBody) as { max_tokens?: number }).max_tokens).toBe(256);
+    const credited = mintKey({ alias: "owner-credit", tier: "owner", creditLimit: 500_000 }, DEFAULTS);
+    expect((await chat(credited.plaintextKey, { max_tokens: 99999 })).status).toBe(200);
+    expect((JSON.parse(lastUpstreamBody) as { max_tokens?: number }).max_tokens).toBe(256);
+  });
+
+  it("an owner-tier request that omits max_tokens keeps the fleet default", async () => {
+    const owner = mintKey({ alias: "owner-default", tier: "owner" }, DEFAULTS);
+    const res = await chat(owner.plaintextKey, {});
+    expect(res.status).toBe(200);
+    expect((JSON.parse(lastUpstreamBody) as { max_tokens?: number }).max_tokens).toBe(256);
+  });
+
   it("VibeThinker may explicitly use its larger model-specific max_tokens ceiling", async () => {
     const minted = mintKey({ alias: "vibe-cap", tier: "guest" }, DEFAULTS);
     const res = await chat(minted.plaintextKey, { model: "vibethinker-3b", max_tokens: 99999 });
@@ -2353,6 +2395,16 @@ describe("gateway spine — HTTP integration", () => {
     expect(text).toContain("data:");
     expect(text).toContain('"delta"');
     expect(text).toContain("[DONE]");
+  });
+
+  it("a stream whose usage frame lacks total_tokens is billed from its reported counts", async () => {
+    mockMode = "sse-partial-usage";
+    const minted = mintKey({ alias: `partial-usage-${randomUUID()}`, tier: "guest", creditLimit: 100_000 }, DEFAULTS);
+    const res = await chat(minted.plaintextKey, { stream: true });
+    expect(res.status).toBe(200);
+    await res.text();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(lookupKey(minted.plaintextKey)!.creditsUsed).toBe(7);
   });
 
   it("legacy static keys still authenticate as guest tier", async () => {
