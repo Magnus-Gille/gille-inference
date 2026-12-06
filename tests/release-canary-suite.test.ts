@@ -211,6 +211,20 @@ describe("release-canary-suite", () => {
     expect(run.byName["speed-100"]?.limit).toBe("line_bytes");
   });
 
+  // INFER-546: CR, LF and CRLF each end an SSE line.
+  it.each(["cr_lines", "crlf_lines"])("reads an SSE stream whose lines end in %s", async (mode) => {
+    const url = await startStub(mode);
+    const run = runSuite(url, ["--only", "speed", "--speed-prompts", "100"]);
+    expect(run.byName["speed-100"]?.passed).toBe(true);
+    expect(run.byName["speed-100"]?.decode_tps_median).toBe(42);
+  });
+
+  it("resolves a host name through the bounded resolver", async () => {
+    const url = (await startStub("good")).replace("127.0.0.1", "localhost");
+    const run = runSuite(url, ["--only", "text"]);
+    expect(run.byName["text-arith"]?.passed).toBe(true);
+  });
+
   it("rejects boolean throughput telemetry", async () => {
     const url = await startStub("bool_timings");
     const run = runSuite(url, ["--only", "speed", "--speed-prompts", "100"]);
@@ -298,5 +312,55 @@ describe("release-canary-suite", () => {
     const run = runSuite("http://gateway.example.net", ["--only", "text"], { CANARY_API_KEY: "secret" });
     expect(run.status).not.toBe(0);
     expect(run.stderr).toMatch(/cleartext HTTP/);
+  });
+});
+
+/** Runs a snippet against the canary module loaded in-process (its file name is not importable). */
+function pythonUnit(snippet: string) {
+  const program = [
+    "import importlib.util, sys, types",
+    `spec = importlib.util.spec_from_file_location("canary", ${JSON.stringify(SUITE)})`,
+    "canary = importlib.util.module_from_spec(spec)",
+    "spec.loader.exec_module(canary)",
+    snippet,
+  ].join("\n");
+  return spawnSync("python3", ["-I", "-c", program], { encoding: "utf8" });
+}
+
+describe("release-canary-suite internals (INFER-546)", () => {
+  it("splits SSE lines on CR, LF and a CRLF split across reads, and caps the retained line", () => {
+    const run = pythonUnit([
+      "class Resp:",
+      "    def __init__(self, chunks): self.chunks = list(chunks)",
+      "    def read1(self, n): return self.chunks.pop(0) if self.chunks else b''",
+      "    read = read1",
+      "args = types.SimpleNamespace(max_line_bytes=8, max_response_bytes=10**9, request_deadline=60)",
+      "lines = list(canary.bounded_lines(Resp([b'data: a\\r', b'\\ndata: b\\r\\r', b'x\\ny']), args, float('inf')))",
+      "print(lines == [b'data: a', b'data: b', b'', b'x', b'y'])",
+      "try:",
+      "    list(canary.bounded_lines(Resp([b'123456789\\r']), args, float('inf')))",
+      "    print('no limit')",
+      "except canary.ResponseLimit as exc:",
+      "    print(exc.limit)",
+      "runs = list(canary.bounded_lines(Resp([b'\\r' * 100000]), args, float('inf')))",
+      "print(len(runs) == 100000 and all(line == b'' for line in runs))",
+    ].join("\n"));
+    expect(run.stderr).toBe("");
+    expect(run.stdout.trim().split("\n")).toEqual(["True", "line_bytes", "True"]);
+  });
+
+  it("abandons a name lookup that outlives the request's time", () => {
+    const run = pythonUnit([
+      "import socket, time",
+      "socket.getaddrinfo = lambda *a, **k: time.sleep(5)",
+      "started = time.monotonic()",
+      "try:",
+      "    canary.resolve_bounded('slow.invalid', 80, 0.3)",
+      "    print('resolved')",
+      "except canary.ResponseLimit as exc:",
+      "    print(exc.limit, time.monotonic() - started < 2)",
+    ].join("\n"));
+    expect(run.stderr).toBe("");
+    expect(run.stdout.trim()).toBe("deadline True");
   });
 });

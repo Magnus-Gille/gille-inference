@@ -29,8 +29,9 @@ Checks (PASS/FAIL, raw answers kept in results.json):
 
 Every request has a total-byte cap, an SSE line cap and a wall-clock deadline (SIGALRM, so the
 script needs POSIX and the main thread), and the whole run has --suite-deadline: checks that would
-start after it are recorded as not run. Use a loopback or IP endpoint inside a GPU window: name
-resolution in the C library is not interruptible.
+start after it are recorded as not run. Name resolution runs in a helper thread bounded by the
+request's remaining time, because the C library's resolver cannot be interrupted by SIGALRM; a
+loopback or IP endpoint inside a GPU window still avoids the lookup entirely.
   creative       only with --creative-out: a single-file HTML animation, saved as generated output
                  and statically screened for external resources (render it in an isolated browser
                  with network blocked before calling it self-contained)
@@ -47,6 +48,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import http.client
 import html as htmllib
 import ipaddress
 import json
@@ -78,9 +80,86 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, f"refusing redirect to {newurl}", headers, fp)
 
 
+def resolve_bounded(host: str, port: int, limit: float) -> list:
+    """getaddrinfo() bounded in time (INFER-546). The C library's name resolution cannot be
+    interrupted by SIGALRM, so it runs in a daemon helper thread; a lookup that outlives the limit
+    is abandoned (the thread ends with the process) and the request fails on its deadline."""
+    result: dict = {}
+
+    def lookup() -> None:
+        try:
+            result["infos"] = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+        except OSError as exc:
+            result["error"] = exc
+
+    worker = threading.Thread(target=lookup, name="canary-resolve", daemon=True)
+    worker.start()
+    worker.join(max(0.001, limit))
+    if worker.is_alive():
+        raise ResponseLimit("deadline", f"name resolution for {host!r} did not finish within {limit:.3g} s")
+    if "error" in result:
+        raise result["error"]
+    return result["infos"]
+
+
+def bounded_create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, **_kwargs):
+    """socket.create_connection() whose name resolution is bounded by the socket timeout (the
+    request's remaining time); an IP literal is connected directly."""
+    host, port = address
+    try:
+        ipaddress.ip_address(host)
+        return socket.create_connection(address, timeout, source_address)
+    except ValueError:
+        pass
+    limit = timeout if isinstance(timeout, (int, float)) else 30.0
+    last: OSError | None = None
+    for family, socktype, proto, _canonname, sockaddr in resolve_bounded(host, port, limit):
+        sock = None
+        try:
+            sock = socket.socket(family, socktype, proto)
+            if isinstance(timeout, (int, float)):
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            return sock
+        except OSError as exc:
+            last = exc
+            if sock is not None:
+                sock.close()
+    raise last if last is not None else OSError(f"no addresses for {host!r}")
+
+
+class BoundedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = bounded_create_connection
+
+
+class BoundedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = bounded_create_connection
+
+
+class BoundedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(BoundedHTTPConnection, req)
+
+
+class BoundedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        kwargs = {"context": self._context}
+        if hasattr(self, "_check_hostname"):
+            kwargs["check_hostname"] = self._check_hostname
+        return self.do_open(BoundedHTTPSConnection, req, **kwargs)
+
+
 # Direct connections only: an inherited HTTP(S) proxy would see the request (and any bearer token)
-# even for a loopback URL, so proxies from the environment are never used.
-OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+# even for a loopback URL, so proxies from the environment are never used. Name resolution is
+# bounded by each request's deadline (see resolve_bounded).
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect,
+                                     BoundedHTTPHandler, BoundedHTTPSHandler)
 
 
 def is_loopback(host: str) -> bool:
@@ -147,26 +226,46 @@ def read_body(resp, args, deadline: float) -> bytes:
     return b"".join(bounded_chunks(resp, args, deadline))
 
 
-def bounded_lines(resp, args, deadline: float):
-    """Yield complete lines of a streamed body; every line, complete or partial, is held to the cap."""
-    buf = b""
+SSE_TERMINATOR = re.compile(rb"[\r\n]")
 
-    def checked(line: bytes) -> bytes:
-        if len(line.rstrip(b"\r\n")) > args.max_line_bytes:
+
+def bounded_lines(resp, args, deadline: float):
+    """Yield the lines of a streamed body, without their terminators. As in the SSE format, CR, LF
+    and CRLF each end a line (a CRLF split across two reads is one terminator). The bytes kept
+    for the current line are capped as they arrive, so no run of bytes, CRs included, can grow
+    the retained line past --max-line-bytes."""
+    line = bytearray()
+    after_cr = False
+
+    def grow(segment: bytes) -> None:
+        if len(line) + len(segment) > args.max_line_bytes:
             raise ResponseLimit("line_bytes", f"an SSE line longer than {args.max_line_bytes} bytes")
-        return line
+        line.extend(segment)
 
     for chunk in bounded_chunks(resp, args, deadline):
-        buf += chunk
-        while True:
-            nl = buf.find(b"\n")
-            if nl < 0:
+        pos = 0
+        if after_cr and chunk[:1] == b"\n":
+            pos = 1
+        after_cr = False
+        while pos < len(chunk):
+            match = SSE_TERMINATOR.search(chunk, pos)
+            if match is None:
+                grow(chunk[pos:])
                 break
-            yield checked(buf[:nl + 1])
-            buf = buf[nl + 1:]
-        checked(buf)
-    if buf:
-        yield checked(buf)
+            end = match.start()
+            grow(chunk[pos:end])
+            yield bytes(line)
+            line.clear()
+            if chunk[end:end + 1] == b"\r":
+                if end + 1 < len(chunk):
+                    pos = end + 2 if chunk[end + 1:end + 2] == b"\n" else end + 1
+                else:
+                    after_cr = True
+                    pos = end + 1
+            else:
+                pos = end + 1
+    if line:
+        yield bytes(line)
 
 
 @contextlib.contextmanager
