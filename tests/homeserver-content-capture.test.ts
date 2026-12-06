@@ -413,6 +413,14 @@ describe("content_capture on MCP tools", () => {
     expect(JSON.stringify(out.body)).not.toContain(marker);
   });
 
+  it("ask_batch advertises the opt-out on the batch only, not on single tasks (INFER-533)", async () => {
+    const out = await mcp(ownerKey, "tools/list", {});
+    const batch = (out.body.result.tools as Array<{ name: string; inputSchema: any }>).find((t) => t.name === "ask_batch")!;
+    expect(batch.inputSchema.properties.content_capture).toMatchObject({ enum: ["none"] });
+    expect(batch.inputSchema.properties.tasks.items.properties).not.toHaveProperty("content_capture");
+    expect(batch.inputSchema.properties.tasks.items.properties).toHaveProperty("prompt");
+  });
+
   it("ask_batch marks a whole-batch argument refusal as not run (INFER-533)", async () => {
     const out = await mcp(ownerKey, "tools/call", { name: "ask_batch", arguments: { tasks: [], content_capture: "none" } });
     expect(out.body.result.isError).toBe(true);

@@ -882,8 +882,10 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
       // the check now runs on where the kernel actually opened the file. Key mode fails closed when
       // the platform cannot attest the descriptor's path.
       const opened = descriptorPath(fd);
+      // INFER-533: in key mode any change of path between lookup and open is refused uniformly, so
+      // a rename can never put a path the key did not name into the label.
       if (opened === null ? keyMode
-        : (opened !== resolved && (!roots.some((root) => isUnderRoot(opened, root)) || sensitivePathReason(opened, globalRoots)))) {
+        : (opened !== resolved && (keyMode || !roots.some((root) => isUnderRoot(opened, root)) || sensitivePathReason(opened, globalRoots)))) {
         return keyMode ? keyPathRefusal(rawPath) : {
           ok: false,
           error: { code: "outside_roots", path: rawPath, message: `'${rawPath}' resolves outside the allowed HOMESERVER_BLIND_CONTEXT_ROOTS.` },

@@ -691,8 +691,10 @@ function toolDefs(principal: McpPrincipal, cfg: HomeserverConfig): McpToolDef[] 
           type: "array",
           minItems: 1,
           maxItems: ASK_BATCH_MAX_TASKS,
-          description: `1–${ASK_BATCH_MAX_TASKS} independent ask calls; each item takes exactly the ask tool's arguments`,
-          items: askDef.inputSchema,
+          description: `1–${ASK_BATCH_MAX_TASKS} independent ask calls; each item takes the ask tool's arguments (set content_capture on the batch, not on single tasks)`,
+          // INFER-533: the opt-out is confirmed for the whole batch only, so the item schema does
+          // not advertise a per-task content_capture (the batch-level property below carries it).
+          items: withoutProperty(askDef.inputSchema, "content_capture"),
         },
         ...(isKeyedExposureFingerprintAvailable() ? {
           content_capture: {
@@ -2036,6 +2038,16 @@ function safeCredentialCheck(principal: McpPrincipal): boolean {
     console.warn("ask_batch credential re-check failed", { reason: error instanceof Error ? error.name : "unknown" });
     return false;
   }
+}
+
+/** A copy of an object schema without one property (and without it in `required`). */
+function withoutProperty<T extends { properties?: Record<string, unknown>; required?: readonly string[] }>(schema: T, name: string): T {
+  const { [name]: _dropped, ...properties } = schema.properties ?? {};
+  return {
+    ...schema,
+    ...(schema.properties ? { properties } : {}),
+    ...(schema.required ? { required: schema.required.filter((key) => key !== name) } : {}),
+  };
 }
 
 /** Marks a whole-batch refusal returned before any task ran (INFER-533). */

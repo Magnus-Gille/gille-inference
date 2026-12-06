@@ -120,4 +120,22 @@ describe.skipIf(process.platform !== "linux")("blind context in global mode (INF
     expect(new Set(refusals.map((r) => JSON.stringify(r))).size).toBe(1);
     expect(refusals[0]!.code).toBe("outside_roots");
   });
+
+  it("refuses a key's file uniformly when the descriptor path differs from the lookup, even inside its grant", () => {
+    const safe = join(process.cwd(), ".test-tmp");
+    mkdirSync(safe, { recursive: true, mode: 0o755 });
+    const root = realpathSync(mkdtempSync(join(safe, "bc-attested-rename-")));
+    dirs.push(root);
+    mkdirSync(join(root, "granted"));
+    writeFileSync(join(root, "granted", "named.txt"), "named");
+    writeFileSync(join(root, "granted", "renamed-elsewhere.txt"), "other");
+    const cfg = { roots: [root], ...CAPS, keyRoots: [identifyKeyFileRoot(join(root, "granted"))!] };
+    const file = join(root, "granted", "named.txt");
+    expect(expandBlindContext([file], cfg).ok).toBe(true);
+    const renamed = expandBlindContext([file], { ...cfg, descriptorPath: () => join(root, "granted", "renamed-elsewhere.txt") });
+    expect(renamed.ok).toBe(false);
+    if (renamed.ok) return;
+    expect(renamed.error.code).toBe("outside_roots");
+    expect(JSON.stringify(renamed.error)).not.toContain("renamed-elsewhere");
+  });
 });

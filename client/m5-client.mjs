@@ -1152,8 +1152,13 @@ const BATCH_NOT_RUN_CODES = new Set(["invalid_request", "content_capture_unavail
  * without the marker must not be presented as suppressed: its content may have been captured.
  */
 function assertContentSuppressionConfirmed(toolName, response) {
+  // A JSON-RPC error carries no content. A success envelope whose result is not an object
+  // (a string, null, missing) cannot carry the confirmation, so it is unconfirmed (INFER-533).
+  if (response && typeof response === "object" && "error" in response && response.error) return;
   const result = response?.result;
-  if (!result || typeof result !== "object") return;
+  if (!result || typeof result !== "object" || Array.isArray(result)) {
+    throw new M5ClientError("content_capture_unconfirmed", "The gateway did not confirm content_capture suppression.");
+  }
   if (toolName === "ask") {
     if (result.isError === true && result.structuredContent === undefined) return;
     if (result._meta?.content_capture === CONTENT_CAPTURE_SUPPRESSED) return;

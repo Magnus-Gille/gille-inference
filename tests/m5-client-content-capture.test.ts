@@ -28,7 +28,7 @@ interface Stub {
   fetch: (url: unknown, init?: RequestInit) => Promise<Response>;
 }
 
-function stub(opts: { advertised: boolean; echo: boolean; startResult?: Record<string, unknown>; batchOk?: boolean; batchTruncated?: boolean; batchCode?: string | null; batchRefusal?: string }): Stub {
+function stub(opts: { advertised: boolean; echo: boolean; startResult?: Record<string, unknown>; batchOk?: boolean; batchTruncated?: boolean; batchCode?: string | null; batchRefusal?: string; batchMalformed?: unknown }): Stub {
   const calls: string[] = [];
   const bodies: string[] = [];
   const capture = opts.advertised ? { content_capture: { type: "string", enum: ["none"] } } : {};
@@ -57,6 +57,7 @@ function stub(opts: { advertised: boolean; echo: boolean; startResult?: Record<s
         });
       }
       if (request.params.name === "ask_batch") {
+        if ("batchMalformed" in opts) return rpcResult(request.id, opts.batchMalformed);
         if (opts.batchRefusal !== undefined) {
           // A whole-batch refusal: text only, no results.
           return rpcResult(request.id, { content: [{ type: "text", text: "ask_batch: refused." }], isError: true,
@@ -284,6 +285,14 @@ describe("generic client entry points cannot bypass the guard", () => {
       const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
       const none = stub({ advertised: true, echo: false, batchOk: false, batchCode: code });
       await expect((await client(none)).rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ask_batch", arguments: args } }))
+        .rejects.toMatchObject({ code: "content_capture_unconfirmed" });
+    });
+
+  it.each([["a string", "done"], ["null", null], ["an array", []]])(
+    "refuses an opt-out batch whose success result is %s", async (_label, malformed) => {
+      const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
+      const bad = stub({ advertised: true, echo: false, batchMalformed: malformed });
+      await expect((await client(bad)).rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ask_batch", arguments: args } }))
         .rejects.toMatchObject({ code: "content_capture_unconfirmed" });
     });
 
