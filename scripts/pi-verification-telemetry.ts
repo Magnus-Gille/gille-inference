@@ -1,4 +1,5 @@
-import { readFileSync, realpathSync } from "node:fs";
+import { createReadStream, realpathSync } from "node:fs";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 /**
@@ -157,12 +158,6 @@ function splitShell(command: string): {
     const c = command[i]!;
     const next = command[i + 1];
     if (quote === "'") { current += c; if (c === "'") quote = null; continue; }
-    if (c === "\\" && next === "\n") {
-      // A shell backslash-newline is line continuation, not a literal token. Dropping it also
-      // leaves an empty conditional segment empty across following blank lines (INFER-529).
-      i++;
-      continue;
-    }
     if (c === "\\") { current += c + (next ?? ""); i++; continue; }
     if (quote === '"') {
       if (c === "`" || (c === "$" && next === "(")) parseable = false;
@@ -502,8 +497,20 @@ if (invokedDirectly()) {
     console.error("usage: pi-verification-telemetry.ts <pi-events.ndjson>");
     process.exitCode = 2;
   } else {
+    // Line by line, as the live recorder does: a transcript past V8's string limit still summarizes.
+    const t = createVerificationTelemetry();
     try {
-      console.log(JSON.stringify(summarizeNdjson(readFileSync(args[0]!, "utf8"))));
+      for await (const line of createInterface({ input: createReadStream(args[0]!), crlfDelay: Infinity })) {
+        if (line.trim() === "") continue;
+        try {
+          const ev = object(JSON.parse(line) as unknown);
+          if (ev === null) t.unparseable();
+          else t.observe(ev);
+        } catch {
+          t.unparseable();
+        }
+      }
+      console.log(JSON.stringify(t.summary()));
     } catch (error) {
       console.error(`could not read transcript: ${error instanceof Error ? error.message : String(error)}`);
       process.exitCode = 1;

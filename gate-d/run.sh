@@ -171,17 +171,21 @@ fi
 # kill the inner groups from outside: the runner never learns their process-group ids, and GNU
 # timeout has no option to stay in its caller's group while still killing its child's descendants.
 # The default applies only when unset: an explicitly empty value is refused, as in the code-loop runner.
-AT_STOP_CAP_S="${AT_STOP_CAP_S-120}"
-AT_STOP_WALL_S="${AT_STOP_WALL_S-300}"
-for v in AT_STOP_CAP_S AT_STOP_WALL_S; do
-  if ! [[ "${!v}" =~ ^[0-9]+$ ]] || [ "$((10#${!v}))" -le 0 ]; then
-    echo "error: $v must be a positive whole number of seconds (got '${!v}')" >&2; exit 3
+# Only external corpora run at-stop.sh, so only they validate its settings: a stray value must not
+# stop a bundled r1/r2 sweep from starting or resuming (Codex review of #552).
+if [ "$EXTERNAL" = 1 ]; then
+  AT_STOP_CAP_S="${AT_STOP_CAP_S-120}"
+  AT_STOP_WALL_S="${AT_STOP_WALL_S-300}"
+  for v in AT_STOP_CAP_S AT_STOP_WALL_S; do
+    if ! [[ "${!v}" =~ ^[0-9]+$ ]] || [ "$((10#${!v}))" -le 0 ]; then
+      echo "error: $v must be a positive whole number of seconds (got '${!v}')" >&2; exit 3
+    fi
+  done
+  AT_STOP_MIN_WALL_S=$(( 2 * (10#$AT_STOP_CAP_S + 5) + 60 ))
+  if [ "$((10#$AT_STOP_WALL_S))" -lt "$AT_STOP_MIN_WALL_S" ]; then
+    echo "  [warn] AT_STOP_WALL_S=$AT_STOP_WALL_S is below two AT_STOP_CAP_S checks; using ${AT_STOP_MIN_WALL_S}s" >&2
+    AT_STOP_WALL_S="$AT_STOP_MIN_WALL_S"
   fi
-done
-AT_STOP_MIN_WALL_S=$(( 2 * (10#$AT_STOP_CAP_S + 5) + 60 ))
-if [ "$((10#$AT_STOP_WALL_S))" -lt "$AT_STOP_MIN_WALL_S" ]; then
-  echo "  [warn] AT_STOP_WALL_S=$AT_STOP_WALL_S is below two AT_STOP_CAP_S checks; using ${AT_STOP_MIN_WALL_S}s" >&2
-  AT_STOP_WALL_S="$AT_STOP_MIN_WALL_S"
 fi
 # check.sh's output goes to $3. External runs pass a runner-owned file outside the work dir, so an
 # arm cannot plant a FIFO where the grader writes; r1/r2 keep the work-dir .check.log.

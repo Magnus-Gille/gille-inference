@@ -217,7 +217,8 @@ GRADE_CAP_S = int(_cap)
 # at-stop.sh runs up to two checks, each under its own GNU timeout of AT_STOP_CAP_S; timeout starts
 # a new process group that run_capped's killpg does not reach, so the outer wall must outlast both
 # inner caps plus kill grace (INFER-529, the same rule as gate-d/run.sh).
-_at_cap = os.environ.get("AT_STOP_CAP_S", "120")
+# Validated only for external corpora, the only ones that run at-stop.sh (Codex review of #552).
+_at_cap = os.environ.get("AT_STOP_CAP_S", "120") if external else "120"
 if not re.fullmatch(r"[0-9]+", _at_cap) or int(_at_cap) <= 0:
     print(f"error: AT_STOP_CAP_S must be a positive whole number of seconds (got {_at_cap!r})", file=sys.stderr)
     raise SystemExit(3)

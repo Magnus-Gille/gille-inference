@@ -319,7 +319,8 @@ describe("gate-d/run.sh external task root (INFER-521)", { timeout: 240_000 }, (
     });
     expect(helper.stdout.trim().split("\n")).toEqual(corpusJson.revisions["gate-d-r1"].tasks);
 
-    const { res, out } = runGateD(repo, bin, {}, ["pi", "01-make-failing-test-pass"]);
+    // at-stop settings are external-only: a stray value must not block a bundled run (Codex review of #552).
+    const { res, out } = runGateD(repo, bin, { AT_STOP_WALL_S: "5m", AT_STOP_CAP_S: "" }, ["pi", "01-make-failing-test-pass"]);
     expect(res.status, res.stderr).toBe(0);
     const [row] = rows(out);
     expect(row).toMatchObject({ corpusRevision: "gate-d-r1", taskRevision: "gate-d-r1", holdout: false });
@@ -769,10 +770,13 @@ sys.exit(1)
     cpSync(join(task, "repo"), work, { recursive: true });
     // A PATH with everything at-stop.sh needs except timeout/gtimeout.
     const bin = tmp("gd-ext-notimer-");
-    for (const tool of ["bash", "python3", "date", "mktemp", "find", "cp", "ln", "rm", "mkdir", "awk", "readlink", "dirname"]) {
+    for (const tool of ["bash", "date", "mktemp", "find", "cp", "ln", "rm", "mkdir", "awk", "readlink", "dirname"]) {
       const found = spawnSync("bash", ["-c", `command -v ${tool}`], { encoding: "utf8" }).stdout.trim();
       if (found) symlinkSync(found, join(bin, tool));
     }
+    // The real interpreter, not a pyenv-style shim that needs the rest of PATH (Codex review of #552).
+    const python = spawnSync("python3", ["-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).stdout.trim();
+    symlinkSync(python, join(bin, "python3"));
     const r = spawnSync(join(bin, "bash"), [join(REAL_ROOT, "gate-d", "at-stop.sh"), task, work], {
       encoding: "utf8", env: cleanEnv({ PATH: bin, AT_STOP_TOOLCHAIN: join(REAL_ROOT, "node_modules") }) });
     expect(r.status, r.stderr).toBe(3);
@@ -934,6 +938,16 @@ it("a verifier copied without its node_modules is a setup error (exit 2), not a 
   });
   expect(r.status, r.stderr).toBe(2);
   expect(r.stderr).toContain("toolchain must match the verifier installation");
+});
+
+it.each([["seed", 0], ["work", 1]])("a missing %s directory is an io-gate setup error (Codex review of #552)", (_label, which) => {
+  const seed = join(REAL_ROOT, "gate-d", "tasks", "01-make-failing-test-pass", "repo");
+  const dirs = [seed, seed];
+  dirs[which as number] = join(tmp("gd-ext-missing-"), "absent");
+  const r = spawnSync(process.execPath, [join(REAL_ROOT, "gate-d", "io-gate.mjs"), join(REAL_ROOT, "node_modules"), ...dirs], {
+    encoding: "utf8",
+  });
+  expect(r.status, r.stderr).toBe(2);
 });
 
 it("requires the I/O gate's own TypeScript installation", () => {

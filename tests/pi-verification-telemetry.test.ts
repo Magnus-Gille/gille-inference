@@ -299,15 +299,15 @@ test("verification follow-ups: substitution payloads and in-flight edits", () =>
   assert.equal(s.testsAfterLastEdit, false);
 });
 
-test("escaped newline followed by blank lines keeps the conditional segment conditional", () => {
-  const command = "false && \\\n\n\nnpm test";
-  const c = classifyCommand(command);
-  assert.deepEqual(c.kinds, ["tests"]);
-  assert.deepEqual(c.unconditional, [true, false]);
-  const s = run(turn, start("1", "edit"), end("1", "edit", true),
-    start("2", "bash", command), end("2", "bash", false));
-  assert.equal(s.testRuns, 0);
-  assert.equal(s.verificationClass, "never-checked");
+test("backslash-newline continuations earn no false green (Codex review of #552, INFER-550)", () => {
+  // `exit 0 && \` ends the shell before npm runs: no test may be credited after the edit.
+  let s = run(turn, start("1", "edit"), end("1", "edit", true),
+    start("2", "bash", "exit 0 && \\\nnpm test"), end("2", "bash", true));
+  assert.notEqual(s.verificationClass, "checked-green-after-last-edit");
+  // A conditional edit across a continuation and a blank line still counts after a green test.
+  s = run(turn, start("1", "bash", "npm test"), end("1", "bash", true),
+    start("2", "bash", "true && \\\n\nprintf changed > src/a.ts; :"), end("2", "bash", true));
+  assert.notEqual(s.verificationClass, "checked-green-after-last-edit");
 });
 
 test("the standalone CLI runs when invoked through a symlinked path (Codex review of #552)", () => {

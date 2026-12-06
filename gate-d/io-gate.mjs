@@ -14,7 +14,7 @@
 //
 // Usage: node io-gate.mjs <TOOLCHAIN_NODE_MODULES> <SEED_REPO> <WORKDIR>
 // Exit 0 = clean, 1 = violations (printed), 2 = bad arguments.
-import { readFileSync, readdirSync, lstatSync, existsSync, realpathSync } from "node:fs";
+import { readFileSync, readdirSync, lstatSync, statSync, existsSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
@@ -29,6 +29,15 @@ function setupError(message) {
   process.exit(2);
 }
 // Resolve TypeScript from the same trusted installation as check.sh's static helpers.
+// Missing seed or work directories are a setup error too: a missing seed would otherwise read as
+// "every file is new" and a missing workspace would crash with exit 1 (Codex review of #552).
+for (const [label, dir] of [["seed repo", seed], ["workdir", work]]) {
+  try {
+    if (!statSync(dir).isDirectory()) setupError(`${label} ${dir} is not a directory`);
+  } catch (error) {
+    setupError(`${label} ${dir} is unreadable (${error instanceof Error ? error.message : error})`);
+  }
+}
 let TOOLCHAIN;
 try {
   TOOLCHAIN = realpathSync(toolchain);
