@@ -15,7 +15,7 @@
 // Usage: node io-gate.mjs <TOOLCHAIN_NODE_MODULES> <SEED_REPO> <WORKDIR>
 // Exit 0 = clean, 1 = violations (printed), 2 = bad arguments.
 import { readFileSync, readdirSync, lstatSync, existsSync, realpathSync } from "node:fs";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 
 const [toolchain, seed, work] = process.argv.slice(2);
@@ -40,18 +40,21 @@ try {
 }
 // Load the compiler from that validated directory itself, never by bare package lookup from gate-d/:
 // a nested gate-d/node_modules/typescript would otherwise win while the check above accepts the root
-// installation (Codex review of #552). The entry comes from the package's own "main" and must stay
-// inside the toolchain. Why not createRequire: node:module is outside what the repository's
-// module-graph audit (tests/code-health-unused-graph.test.mjs) can resolve.
+// installation (Codex review of #552). The specifier is a literal path into ../node_modules, which the
+// check above proved is the caller's toolchain, so the repository's module-graph audit can resolve it
+// (tests/code-health-unused-graph.test.mjs). Why not createRequire or a computed file URL: the audit
+// cannot resolve either. The package's own "main" must name that same entry, or the setup is refused.
 let ts;
 try {
   const tsDir = path.join(TOOLCHAIN, "typescript");
   const main = JSON.parse(readFileSync(path.join(tsDir, "package.json"), "utf8")).main;
-  if (typeof main !== "string") throw new Error("typescript/package.json has no main");
-  const entry = realpathSync(path.resolve(tsDir, main));
-  if (!entry.startsWith(TOOLCHAIN + path.sep)) throw new Error(`${entry} is outside ${TOOLCHAIN}`);
-  ts = (await import(pathToFileURL(entry).href)).default;
-  if (typeof ts?.createSourceFile !== "function") throw new Error(`${entry} is not the TypeScript compiler`);
+  const expected = realpathSync(path.join(tsDir, "lib", "typescript.js"));
+  if (typeof main !== "string" || realpathSync(path.resolve(tsDir, main)) !== expected) {
+    throw new Error("typescript/package.json main is not lib/typescript.js");
+  }
+  if (!expected.startsWith(TOOLCHAIN + path.sep)) throw new Error(`${expected} is outside ${TOOLCHAIN}`);
+  ts = (await import("../node_modules/typescript/lib/typescript.js")).default;
+  if (typeof ts?.createSourceFile !== "function") throw new Error("lib/typescript.js is not the TypeScript compiler");
 } catch (error) {
   setupError(`cannot load typescript from the toolchain: ${error instanceof Error ? error.message : error}`);
 }

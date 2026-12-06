@@ -362,12 +362,15 @@ test("verification follow-ups: substitution payloads and in-flight edits", () =>
 });
 
 test("an executed wrapper payload's edit counts, a quoted data argument does not (Codex review of #552)", () => {
+  // Conditional edits inside a payload count: the outer exit status cannot tell which branch ran, and
+  // a possible edit must never let an earlier green check pass as verifying it.
   for (const command of ["npx -c 'cp src/a.ts src/b.ts'", "npx -c 'echo x > src/a.ts'", "env -S 'sed -i s/a/b/ src/x.ts'",
-    "npx -c 'cp -v a b'", "cp -v a b", "npx -c 'true; cp a b'"]) {
+    "npx -c 'cp -v a b'", "cp -v a b", "npx -c 'true; cp a b'", "npx -c 'true && cp a b'",
+    "npx -c 'false && cp a b; true'", "env -S 'cp source' dest", "CI=1>log true"]) {
     assert.equal(classifyCommand(command).mutates, true, command);
   }
-  for (const command of ["echo 'cp a b'", "env -S 'echo hello > result.txt'", "npx -c 'true || cp a b'",
-    "npx -c 'false && cp a b; true'", "npx -c 'npm test > log'", "TMPDIR=/tmp/patch echo ok", "cp --version"]) {
+  for (const command of ["echo 'cp a b'", "env -S 'echo hello > result.txt'", "npx -c 'npm test > log'",
+    "TMPDIR=/tmp/patch echo ok", "cp --version", "env -S 'cp --version'", "cp --help a b"]) {
     assert.equal(classifyCommand(command).mutates, false, command);
   }
   const s = run(turn, start("1", "bash", "npm test"), end("1", "bash", true),
@@ -381,14 +384,24 @@ test("one quoted shell word is one argument (Codex review of #552)", () => {
   assert.deepEqual(classifyCommand("npm test -- --grep 'two words'").kinds, ["tests"]);
   assert.deepEqual(classifyCommand("npm \"test something\"").kinds, []);
   assert.deepEqual(classifyCommand("npm 'test --help'").kinds, []);
-  assert.deepEqual(classifyCommand('npm test -- --grep "--help"').kinds, ["tests"]);
   assert.deepEqual(classifyCommand("npm test --help").kinds, []);
+  // Forwarded help prints the runner's usage and exits 0; a missed check is safe, a false one is not.
+  assert.deepEqual(classifyCommand("npm test -- --help").kinds, []);
+  // Whitespace inside a path operand does not hide a real check.
+  assert.deepEqual(classifyCommand("node --test 'test/sum cases.test.js'").kinds, ["tests"]);
+  assert.deepEqual(classifyCommand("tsc --project 'fixture files'").kinds, ["typecheck"]);
+  assert.deepEqual(classifyCommand("tsc -p 'my project' > log").kinds, ["typecheck"]);
+  assert.equal(classifyCommand("tsc -p 'my project' > log").mutates, false);
+  assert.deepEqual(classifyCommand("npm run test:unit").kinds, ["tests"]);
 });
 
 test("bare time is the Bash keyword; only a pathed time takes GNU options (Codex review of #552)", () => {
   assert.deepEqual(classifyCommand("time -f %e npm test").kinds, []);
   assert.deepEqual(classifyCommand("time -p npm test").kinds, ["tests"]);
   assert.deepEqual(classifyCommand("/usr/bin/time -f %e npm test").kinds, ["tests"]);
+  // After a wrapper, `time` is the external program again.
+  assert.deepEqual(classifyCommand("env time -f %e npm test").kinds, ["tests"]);
+  assert.deepEqual(classifyCommand("command time -f %e npm test").kinds, ["tests"]);
 });
 
 test("escapes inside double quotes and backslash-newline inside single quotes (Codex review of #552)", () => {
