@@ -302,17 +302,10 @@ NULL_AT_STOP = {key: None for key in AT_STOP_SPEC}
 def at_stop(tdir, wdir):
     """Grader-derived verification fields (INFER-521); fails open to nulls, never affects pass/fail."""
     parsed = {}
-    # First the non-executing scope check (check.sh's G0-files allowlist): a patch that grading will
-    # reject, such as a rewritten package.json test script, is never executed here. Then a
-    # throwaway copy, so files a candidate's visible tests leave behind never reach check.sh, run with a
-    # minimal environment: no inherited credentials and a throwaway HOME (Codex review, INFER-521).
-    try:
-        out_of_scope = scope_violations(Path(tdir), Path(wdir))
-    except (ValueError, OSError):
-        out_of_scope = ["<unreadable>"]
-    if out_of_scope:
-        print("  [warn] out-of-scope changes; at-stop.sh not run and its fields are null", flush=True)
-        return dict(NULL_AT_STOP)
+    # The caller runs it only after the decisive scope check passed (one scope check per row, so its
+    # verdict cannot diverge from a second one: Codex review of #552). A throwaway copy keeps files a
+    # candidate's visible tests leave behind away from check.sh; it runs with a minimal environment:
+    # no inherited credentials and a throwaway HOME (Codex review, INFER-521).
     scratch, home = f"{wdir}.atstop", f"{wdir}.atstop-home"
     try:
         for d in (scratch, home):
@@ -389,7 +382,7 @@ for tid in task_ids:
         try:
             # Also refuses a malformed `edit` list, on the digest-verified bytes, before remote work.
             task_meta = verify_external_task(Path(TASKS), ext_manifest, tid, include_holdout)
-        except (ExternalCorpusError, OSError) as error:
+        except (ExternalCorpusError, OSError, ValueError) as error:  # ValueError: e.g. an unencodable file name
             print(f"FATAL[{tid}]: the external task failed its manifest check; no row written: {error}", file=sys.stderr)
             raise SystemExit(9)
     else:

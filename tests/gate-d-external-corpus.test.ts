@@ -53,7 +53,7 @@ function tmp(prefix: string): string {
 function cleanEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) {
-    if (k.startsWith("GIT_") || k.startsWith("GATE_D_") || k === "KEEP_WORK") continue;
+    if (k.startsWith("GIT_") || k.startsWith("GATE_D_") || k.startsWith("AT_STOP_") || k === "KEEP_WORK") continue;
     env[k] = v;
   }
   return { ...env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_ATTR_NOSYSTEM: "1", ...extra };
@@ -1185,8 +1185,18 @@ s.serve_forever()
     expect(board.stdout).toContain('"completed": 0');
   });
 
-  // The runner refuses a checkout path holding whitespace before it reaches any task.
-  it.skipIf(/\s/.test(TMP_PARENT))("refuses a task whose edit list is malformed before any remote work (Codex review of #552)", () => {
+  it("a non-UTF-8 file name in a task is an integrity refusal, not a crash (Codex review of #552)", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    spawnSync("python3", ["-c", "import os,sys; open(os.path.join(os.fsencode(sys.argv[1]), b'bad\\xff.ts'), 'wb').close()",
+      join(root, TASK_A, "repo")]);
+    const r = codeLoop(repo, ["--tasks-root", root, "--list-tasks"]);
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).not.toContain("Traceback");
+    expect(r.stderr).toContain("not valid UTF-8");
+  });
+
+  it("refuses a task whose edit list is malformed before any remote work (Codex review of #552)", () => {
     const repo = fixtureRepo();
     const root = corpus();
     const meta = JSON.parse(readFileSync(join(root, TASK_A, "meta.json"), "utf8"));

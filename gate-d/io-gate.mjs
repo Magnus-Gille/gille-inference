@@ -155,13 +155,20 @@ function violations(rel, text) {
   return out;
 }
 
-const SCANNED = new Set(files(work));
+// Exit 1 is reserved for reported violations: an I/O failure while scanning is a setup error
+// (exit 2), never a candidate result (Codex review of #552).
 const found = [];
-for (const rel of SCANNED) {
-  const text = readFileSync(path.join(work, rel), "utf8");
-  const pristine = path.join(seed, rel);
-  if (existsSync(pristine) && readFileSync(pristine, "utf8") === text) continue; // seed files are trusted
-  found.push(...violations(rel, text));
+let SCANNED;
+try {
+  SCANNED = new Set(files(work));
+  for (const rel of SCANNED) {
+    const text = readFileSync(path.join(work, rel), "utf8");
+    const pristine = path.join(seed, rel);
+    if (existsSync(pristine) && readFileSync(pristine, "utf8") === text) continue; // seed files are trusted
+    found.push(...violations(rel, text));
+  }
+} catch (error) {
+  setupError(`cannot scan the workspace: ${error instanceof Error ? error.message : error}`);
 }
 for (const r of symlinks) found.push(`${r} is a symlink (not allowed in the workspace)`);
 if (found.length > 0) {

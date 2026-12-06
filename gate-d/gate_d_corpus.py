@@ -149,7 +149,11 @@ def tree_digest(task_dir: Path, capture: dict[str, bytes | None] | None = None) 
         data = full.read_bytes()
         if capture is not None and rel in capture:
             capture[rel] = data
-        digest.update(rel.encode() + b"\0" + hashlib.sha256(data).hexdigest().encode() + b"\n")
+        try:
+            name = rel.encode()
+        except UnicodeEncodeError as error:  # a non-UTF-8 file name: an integrity failure, not a crash
+            raise ExternalCorpusError(f"{full} has a file name that is not valid UTF-8") from error
+        digest.update(name + b"\0" + hashlib.sha256(data).hexdigest().encode() + b"\n")
     return digest.hexdigest()
 
 
