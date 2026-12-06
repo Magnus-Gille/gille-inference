@@ -431,6 +431,15 @@ describe("architecture family table", () => {
       expect(result.reasons.join(" ")).toMatch(/effective registry entry/);
     });
 
+    it("reads a long alias chain in linear time (Codex r3)", () => {
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      const chain = Array.from({ length: 20000 }, (_, i) => `a${i}`).join(" = ");
+      sources["conversion/__init__.py"] = textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `${chain} = TEXT_MODEL_MAP\n`;
+      const started = Date.now();
+      expect(qwen4Result(sources).reasons).toEqual([]);
+      expect(Date.now() - started).toBeLessThan(3000);
+    });
+
     it("accepts a read-only chained alias of the map (Codex r1)", () => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
       sources["conversion/__init__.py"] = textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
@@ -530,6 +539,9 @@ describe("architecture family table", () => {
       ["a construction after the alternative token 'and' (Codex r2)", GOOD_ARM.replace(CALL, "(void) (enabled and bool(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq)));")],
       ["a construction after the alternative token 'or' (Codex r2)", GOOD_ARM.replace(CALL, "(void) (disabled or bool(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq)));")],
       ["a break hidden by a raw string in a directive (Codex r2)", GOOD_ARM.replace(`${CALL}\n                break;`, `#define EXAMPLE R"("/*)"\n                break; /* note */\n                ${CALL}`)],
+      ["a construction in a lambda's default argument (Codex r3)", GOOD_ARM.replace(CALL, "auto factory = [](std::unique_ptr<common_speculative_impl_draft_mtp> p = std::make_unique<::common_speculative_impl_draft_mtp>()) {};")],
+      ["a spliced string in a directive (Codex r3)", GOOD_ARM.replace(CALL, `#define NOTE "x\\\\\n${CALL}"`)],
+      ["a digit separator and quote in a directive (Codex r3)", GOOD_ARM.replace(`${CALL}\n                break;`, `#define COST 1'000, "don't /*"\n                break; /* fallback */\n                ${CALL}`)],
       ["a case label under the preprocessor before an unguarded construction", GOOD_ARM.replace("case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {", "#ifdef GGML_USE_MTP\n            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:\n#endif\n            {")],
     ])("fails closed on %s", (_label, arm) => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");

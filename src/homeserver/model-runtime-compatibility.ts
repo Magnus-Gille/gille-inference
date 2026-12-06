@@ -119,6 +119,7 @@ export const DRAFT_MTP_CASE_CONSTRUCTS_DRAFTER: SourcePattern = {
   description: "COMMON_SPECULATIVE_TYPE_DRAFT_MTP case body constructs common_speculative_impl_draft_mtp",
   test: (source) => {
     const tokens = lexCpp(source);
+    if (tokens.opaque) return false;
     return cppCaseArms(tokens, "COMMON_SPECULATIVE_TYPE_DRAFT_MTP").some((arm) =>
       armConstructs(tokens, arm, "common_speculative_impl_draft_mtp")
     );
@@ -130,6 +131,7 @@ export const DRAFT_MTP_READS_NEXTN_LAYERS: SourcePattern = {
   description: "common_speculative_impl_draft_mtp calls llama_model_n_layer_nextn",
   test: (source) => {
     const tokens = lexCpp(source);
+    if (tokens.opaque) return false;
     return cppClassBodies(tokens, "common_speculative_impl_draft_mtp").some((body) =>
       hasCall(tokens, body, "llama_model_n_layer_nextn")
     );

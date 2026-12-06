@@ -7,8 +7,10 @@
  * real llama.cpp uses (a straight-line `std::make_unique<D>(...)` statement in a plain case arm, a
  * direct call in an expression context, a module-level dict literal read through plain-name
  * aliases) and refuses every other form, so an unusual but valid source fails the gate rather
- * than an unusual invalid one passing it. A refusal on real sources is fixed by widening the
- * accepted form deliberately, with a test.
+ * than an unusual invalid one passing it. The C++ lexer marks a whole source opaque (nothing is
+ * proven from it) on a backslash-newline splice anywhere, or an apostrophe or backslash in a
+ * directive; constructions count only in a call's argument list or at statement level. A refusal
+ * on real sources is fixed by widening the accepted form deliberately, with a test.
  */
 
 export interface Token {
@@ -23,6 +25,9 @@ export interface Token {
 }
 
 const CPP_PUNCT = ["::", "->", "<<=", ">>=", "...", "&&", "||", "==", "!=", "<=", ">=", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="];
+
+/** C++ tokens; `opaque` marks a source using a form the lexer does not model (fail closed). */
+export type CppTokens = Token[] & { opaque?: boolean };
 
 /**
  * End index (exclusive) of a raw string literal `[u8|u|U|L]R"delim(...)delim"` starting at `i`,
@@ -57,8 +62,13 @@ function lineCommentEnd(source: string, i: number): number {
  * under a preprocessor conditional is kept but marked `conditional`, so a check can refuse to
  * count it as unconditional evidence.
  */
-export function lexCpp(source: string): Token[] {
-  const tokens: Token[] = [];
+export function lexCpp(source: string): CppTokens {
+  const tokens: CppTokens = [];
+  // INFER-546: forms this lexer does not model fail closed instead of being guessed at. A
+  // backslash-newline splice anywhere (it can continue a comment or string onto code), or an
+  // apostrophe or backslash in a directive (char literals, digit separators, escapes), makes the
+  // whole source opaque: no structural check may be proven from it.
+  if (/\\\r?\n/.test(source)) tokens.opaque = true;
   // One entry per open #if: whether the current branch is compiled out.
   const conditionals: { inactive: boolean }[] = [];
   const inactive = () => conditionals.some((c) => c.inactive);
@@ -105,6 +115,10 @@ export function lexCpp(source: string): Token[] {
         } else if (source[i] === "/" && source[i + 1] === "/") {
           // A backslash-newline splice continues the comment, and with it the directive.
           i = lineCommentEnd(source, i);
+        } else if (source[i] === "'" || source[i] === "\\") {
+          tokens.opaque = true;
+          text += source[i];
+          i++;
         } else if (rawStringAt(source, i) !== null) {
           // A raw string is skipped whole (its body may hold quotes or comment markers).
           const end = rawStringAt(source, i)!;
@@ -377,7 +391,11 @@ export function armConstructs(tokens: Token[], arm: TokenRange, className: strin
         frames.push(frame);
         statementStart = true;
       } else {
-        const argumentList = t.text === "(" && !UNEVALUATED.has(prev);
+        // Only a call's argument list (after a callee name or a template's `>`) is an evaluated
+        // context; a lambda's or declaration's parameter list (default arguments) is not.
+        const prevToken = k > arm.start ? tokens[k - 1]! : undefined;
+        const argumentList = t.text === "(" && !UNEVALUATED.has(prev) && prevToken !== undefined
+          && ((prevToken.kind === "name" && !CONTROL_KEYWORDS.has(prev)) || prev === ">");
         frames.push({ block: false, ok: top.ok && argumentList && !t.conditional, tainted: false, inReturn: false, stmt: top.stmt });
         statementStart = false;
       }
@@ -599,30 +617,47 @@ function writesThrough(tokens: Token[], k: number): boolean {
   return false;
 }
 
-/**
- * Plain-name targets of the assignment chain that ends before token `k` on the logical line
- * starting at `start`: `a = b = ...` gives [a, b], `a: T = ...` gives [a]. An empty list means the
- * line assigns nothing before `k` at bracket depth 0; null means a target is not a plain name.
- */
-function assignmentTargets(tokens: Token[], start: number, k: number): string[] | null {
+interface AssignmentChain {
+  /** Top-level `=` positions on the logical line, in order. */
+  equals: number[];
+  /** For each `=` in order: the plain-name target before it, or null when that target is not plain. */
+  targets: Array<string | null>;
+}
+
+/** Parse the assignment chain of the logical line starting at `start` once (INFER-546). */
+function assignmentChain(tokens: Token[], start: number): AssignmentChain {
   const equals: number[] = [];
   let depth = 0;
-  for (let j = start; j < k; j++) {
+  for (let j = start; j < tokens.length && tokens[j]!.text !== "\n"; j++) {
     const t = tokens[j]!.text;
     if (t === "(" || t === "[" || t === "{") depth++;
     else if (t === ")" || t === "]" || t === "}") depth--;
     else if (t === "=" && depth === 0 && tokens[j]!.kind === "op") equals.push(j);
   }
-  const targets: string[] = [];
+  const targets: Array<string | null> = [];
   let from = start;
   for (const [index, eq] of equals.entries()) {
     const head = tokens[from];
     const plain = head?.kind === "name" && (eq === from + 1 || (index === 0 && tokens[from + 1]?.text === ":"));
-    if (!plain) return null;
-    targets.push(head.text);
+    targets.push(plain ? head.text : null);
     from = eq + 1;
   }
-  return targets;
+  return { equals, targets };
+}
+
+/**
+ * Plain-name targets of the assignment chain that ends before token `k`: `a = b = ...` gives
+ * [a, b], `a: T = ...` gives [a]. An empty list means nothing is assigned before `k` at bracket
+ * depth 0; null means a target before `k` is not a plain name.
+ */
+function chainTargetsBefore(chain: AssignmentChain, k: number): string[] | null {
+  const out: string[] = [];
+  for (let e = 0; e < chain.equals.length && chain.equals[e]! < k; e++) {
+    const target = chain.targets[e];
+    if (target === null || target === undefined) return null;
+    out.push(target);
+  }
+  return out;
 }
 
 /**
@@ -638,6 +673,15 @@ export function pythonDictLiteralValue(source: string, name: string, key: string
   const tokens = lexPython(source);
   let assignment = -1;
   const tracked = new Set([name]);
+  const chains = new Map<number, AssignmentChain>();
+  const chainAt = (start: number): AssignmentChain => {
+    let chain = chains.get(start);
+    if (chain === undefined) {
+      chain = assignmentChain(tokens, start);
+      chains.set(start, chain);
+    }
+    return chain;
+  };
   for (let changed = true; changed; ) {
     changed = false;
     for (let k = 0; k < tokens.length; k++) {
@@ -658,14 +702,14 @@ export function pythonDictLiteralValue(source: string, name: string, key: string
         }
       } else if (start === k && (next?.text === "=" || next?.text === ":")) {
         continue; // rebinding an alias (not an item of it) is harmless
-      } else if (next?.text === "=" && tokens[k - 1]?.text === "=" && assignmentTargets(tokens, start, k) !== null) {
+      } else if (next?.text === "=" && tokens[k - 1]?.text === "=" && chainTargetsBefore(chainAt(start), k) !== null) {
         continue; // a later target of a plain-name chain (`a = b = ...`): a rebinding, not a write
       }
       if (writesThrough(tokens, k) || isAssignOp(next)) return null; // e.g. `alias |= overrides`
       // `a = b = <expression mentioning a tracked name>` makes every target an alias (INFER-546).
       // A target that is not a plain name (subscript, attribute, tuple) cannot be followed: fail closed.
       if (start !== k) {
-        const targets = assignmentTargets(tokens, start, k);
+        const targets = chainTargetsBefore(chainAt(start), k);
         if (targets === null) return null;
         for (const target of targets) {
           if (!tracked.has(target)) {
