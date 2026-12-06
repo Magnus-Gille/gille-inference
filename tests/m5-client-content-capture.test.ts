@@ -296,6 +296,17 @@ describe("generic client entry points cannot bypass the guard", () => {
         .rejects.toMatchObject({ code: "content_capture_unconfirmed" });
     });
 
+  it("sends the snapshot it validated even if the caller changes its arguments during the preflight", async () => {
+    const s = stub({ advertised: true, echo: true });
+    const args: Record<string, unknown> = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
+    const c = await client(s);
+    const pending = c.rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ask_batch", arguments: args } });
+    delete args["content_capture"]; // mutated while tools/list is awaited
+    await pending;
+    expect(s.calls).toEqual(["tools/list", "ask_batch"]);
+    expect(JSON.parse(s.bodies[1]!).params.arguments.content_capture).toBe("none");
+  });
+
   it("an unconfirmed text-only batch error without a not-run code is refused", async () => {
     const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
     const unknown = stub({ advertised: true, echo: false, batchRefusal: "upstream_error" });

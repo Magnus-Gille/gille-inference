@@ -2050,7 +2050,10 @@ export async function createM5Client({
   // public entry point (ask, codeRun, tool, rpc, the stdio bridge) sent it: validate the value,
   // require the live schema to advertise the opt-out before any content leaves, and require the
   // gateway's confirmation before the result is returned.
-  async function guardedRequest(message, { preflighted = false } = {}) {
+  async function guardedRequest(original, { preflighted = false } = {}) {
+    // INFER-533: validate and send one snapshot taken before the first await, so a caller that
+    // reuses and changes its arguments object during the preflight cannot drop the opt-out.
+    const message = original?.method === "tools/call" ? JSON.parse(JSON.stringify(original)) : original;
     const captureTool = contentCaptureToolCall(message);
     if (captureTool !== null && !preflighted) await requireContentCaptureSupport(captureTool);
     const response = await request(message);

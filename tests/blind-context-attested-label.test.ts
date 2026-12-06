@@ -27,7 +27,7 @@ vi.mock("node:fs", async (importOriginal) => {
   };
 });
 
-const { expandBlindContext, identifyKeyFileRoot } = await import("../src/homeserver/blind-context.js");
+const { expandBlindContext, identifyKeyFileRoot, isStableKeyFileTree } = await import("../src/homeserver/blind-context.js");
 
 const CAPS = { maxFileBytes: 262_144, maxTotalBytes: 1_048_576 };
 const dirs: string[] = [];
@@ -95,11 +95,13 @@ describe.skipIf(process.platform !== "linux")("blind context in global mode (INF
     expect(JSON.stringify(result.error)).not.toContain(tokenName);
   });
 
-  it("gives a key the uniform refusal for a credential-named target outside its grant", () => {
+  it("gives a key the uniform refusal for a credential-named target outside its grant", (ctx) => {
     // Key mode refuses a group/world-writable ancestor (sticky /tmp included), so this fixture lives
     // under the checkout, like tests/homeserver-ask-scope-files.test.ts.
     const safe = join(process.cwd(), ".test-tmp");
     mkdirSync(safe, { recursive: true, mode: 0o755 });
+    // Key mode needs a stable (not group/world-writable) ancestry; a checkout under /tmp lacks it.
+    if (!isStableKeyFileTree(realpathSync(safe))) ctx.skip();
     const root = realpathSync(mkdtempSync(join(safe, "bc-attested-key-")));
     dirs.push(root);
     mkdirSync(join(root, "granted"));
@@ -121,9 +123,11 @@ describe.skipIf(process.platform !== "linux")("blind context in global mode (INF
     expect(refusals[0]!.code).toBe("outside_roots");
   });
 
-  it("refuses a key's file uniformly when the descriptor path differs from the lookup, even inside its grant", () => {
+  it("refuses a key's file uniformly when the descriptor path differs from the lookup, even inside its grant", (ctx) => {
     const safe = join(process.cwd(), ".test-tmp");
     mkdirSync(safe, { recursive: true, mode: 0o755 });
+    // Key mode needs a stable (not group/world-writable) ancestry; a checkout under /tmp lacks it.
+    if (!isStableKeyFileTree(realpathSync(safe))) ctx.skip();
     const root = realpathSync(mkdtempSync(join(safe, "bc-attested-rename-")));
     dirs.push(root);
     mkdirSync(join(root, "granted"));
