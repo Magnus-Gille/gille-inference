@@ -167,7 +167,7 @@ on both sides of a rename, a token/private-key scan (gateway keys, OAuth tokens 
 included, plus two percent-decoded passes, matching the gateway) to every hunk, and a private-key marker search over every changed file's whole base and
 head blob (read by object id, so filenames cannot misdirect it and binary blobs are included; a
 filename that is not valid UTF-8 is refused), caps size, and sends one `ask`
-with `content_capture:"none"` and a JSON-schema verdict that it re-validates in full (lengths in
+with `content_capture:"none"` (only a patch that is valid UTF-8, so no lossy decode can hide an edit) and a JSON-schema verdict that it re-validates in full (lengths in
 code points); a token-limited answer is reported as `truncated`, never as a review. Every failing
 check is returned as a closed code with an index (`file#N`, `hunk#N`), never the path, content or
 git's error output, and exits 3 before any credential lookup or network call. A denial is terminal

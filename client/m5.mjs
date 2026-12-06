@@ -321,7 +321,7 @@ export async function main(
     buildStatusRunner = getBuildStatus,
     reviewConfigLoader = loadReviewConfig,
     reviewGit,
-    cwd = process.cwd(),
+    cwd,
   } = {},
 ) {
   let selectedProfileName;
@@ -508,7 +508,8 @@ export async function main(
     if (command === "review") {
       try {
         const result = await runReview({
-          cwd,
+          // Resolved only here, so a vanished working directory cannot break other commands.
+          cwd: cwd ?? process.cwd(),
           args: positional.slice(1),
           config: await reviewConfigLoader(),
           createClient,

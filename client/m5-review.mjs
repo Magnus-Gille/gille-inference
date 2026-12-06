@@ -22,6 +22,7 @@ export const REVIEW_DENIAL_CODES = Object.freeze([
   "review_secret_content",
   "review_size_exceeded",
   "review_git_failed",
+  "review_encoding_invalid",
 ]);
 
 export const REVIEW_DEFAULT_MAX_DIFF_BYTES = 256 * 1024;
@@ -294,6 +295,14 @@ export function parseRawZ(output) {
   return items;
 }
 
+function decodeStrictUtf8(bytes) {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
 /** Split a unified diff into hunks; each file header starts a new segment so headers are scanned too. */
 export function splitHunks(diff) {
   const hunks = [];
@@ -500,7 +509,10 @@ export async function prepareReview({ cwd, base, head, config, git = runGit, res
   let diff;
   try {
     entries = parseNameStatusZ(await git(root, ["diff", ...diffFlags, "--name-status", "-z", baseSha, headSha, "--"]));
-    diff = await git(root, ["diff", "--no-color", ...diffFlags, `--unified=${REVIEW_CONTEXT_LINES}`, baseSha, headSha, "--"]);
+    // Raw bytes, then strict UTF-8: a lossy decode could make two different edits look identical
+    // to the reviewer (e.g. 0xff and 0xfe both become U+FFFD).
+    const patch = await git(root, ["diff", "--no-color", ...diffFlags, `--unified=${REVIEW_CONTEXT_LINES}`, baseSha, headSha, "--"], { binary: true });
+    diff = decodeStrictUtf8(Buffer.isBuffer(patch) ? patch : Buffer.from(String(patch), "utf8"));
   } catch (error) {
     denials.push({ code: error instanceof GitOutputTooLarge ? "review_size_exceeded" : "review_git_failed" });
     throw new ReviewDenied(denials);
@@ -508,7 +520,8 @@ export async function prepareReview({ cwd, base, head, config, git = runGit, res
   entries.forEach((entry, index) => {
     if (entry.paths.some(isSensitivePath)) denials.push({ code: "review_secret_path", ref: `file#${index + 1}` });
   });
-  splitHunks(diff).forEach((hunk, index) => {
+  if (diff === null) denials.push({ code: "review_encoding_invalid" });
+  splitHunks(diff ?? "").forEach((hunk, index) => {
     if (containsSensitiveContent(hunk)) denials.push({ code: "review_secret_content", ref: `hunk#${index + 1}` });
   });
 
@@ -536,7 +549,7 @@ export async function prepareReview({ cwd, base, head, config, git = runGit, res
     }
   }
 
-  const diffBytes = Buffer.byteLength(diff, "utf8");
+  const diffBytes = Buffer.byteLength(diff ?? "", "utf8");
   if (entries.length > REVIEW_MAX_FILES || diffBytes > config.maxDiffBytes) {
     denials.push({ code: "review_size_exceeded" });
   }

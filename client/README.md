@@ -274,7 +274,7 @@ failure prints `{"status":"denied","terminal":true,"denials":[{"code":"review_se
 "ref":"file#2"}, ...]}` and exits 3. The codes are `review_feature_disabled`,
 `review_range_invalid`, `review_checkout_not_allowed`, `review_remote_unknown`,
 `review_repo_not_allowed`, `review_base_untrusted`, `review_secret_path`, `review_secret_content`,
-`review_size_exceeded` and `review_git_failed`; git's own error output is never shown. A denial is
+`review_size_exceeded`, `review_git_failed` and `review_encoding_invalid` (the patch is not valid UTF-8, so a lossy decode could hide an edit); git's own error output is never shown. A denial is
 final for that content. A successful run sends one `ask` with `content_capture:"none"` and returns
 `{"status":"reviewed","verdict":{...},"untrusted_output":true}`; the verdict is validated against
 the full schema (including length limits, counted in code points) and is model output to be

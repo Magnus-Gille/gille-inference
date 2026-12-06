@@ -358,7 +358,7 @@ describe("m5 review checks (INFER-249)", () => {
     const root = run(["mktree", "-z"], Buffer.from(`040000 tree ${srcTree}\tsrc\0`));
     const head = run(["commit-tree", root, "-p", base, "-m", "odd name"]);
     expect(await denialsOf(prepareReview({ cwd: dir, base, head, config })))
-      .toEqual([{ code: "review_secret_path", ref: "file#1" }]);
+      .toEqual([{ code: "review_secret_path", ref: "file#1" }, { code: "review_encoding_invalid" }]);
   });
 
   it("counts binary blob bytes exactly when bounding the whole-blob scan", async () => {
@@ -382,7 +382,9 @@ describe("m5 review checks (INFER-249)", () => {
       }
       return out;
     };
-    expect((await prepareReview({ cwd: dir, base: mid, head, config, git: counting })).fileCount).toBe(1);
+    // Git treats the NUL-free runs as text; a lossy decode would hide the edit, so it is refused.
+    expect(await denialsOf(prepareReview({ cwd: dir, base: mid, head, config, git: counting })))
+      .toEqual([{ code: "review_encoding_invalid" }]);
     expect(catBytes).toBe(8192);
     expect(base).not.toBe(mid);
   });
