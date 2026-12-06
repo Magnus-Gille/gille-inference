@@ -514,17 +514,32 @@ const NOT_SENT_CODES: ReadonlySet<string> = new Set([
 function provenNotSent(err: unknown): boolean {
   // Walk the whole failure tree (cause chains and AggregateError.errors, e.g. one attempt per
   // address). Release only if every leaf is a proven pre-send failure; a mixed or unknown tree
-  // keeps the lease, because one of its attempts may have reached the backend.
-  const seen = new Set<unknown>();
+  // keeps the lease, because one of its attempts may have reached the backend. A node with both
+  // `errors` and `cause` must prove both. Only a node on the current path counts as a cycle; a
+  // shared reference visited before reuses its result.
+  const done = new Map<object, boolean>();
+  const onPath = new Set<object>();
   const visit = (node: unknown, depth: number): boolean => {
-    if (node === null || typeof node !== "object" || seen.has(node) || depth > 16) return false;
-    seen.add(node);
+    if (node === null || typeof node !== "object" || depth > 16) return false;
+    const known = done.get(node);
+    if (known !== undefined) return known;
+    if (onPath.has(node)) return false;
+    onPath.add(node);
     const errors = (node as { errors?: unknown }).errors;
-    if (Array.isArray(errors) && errors.length > 0) return errors.every((child) => visit(child, depth + 1));
     const cause = (node as { cause?: unknown }).cause;
-    if (cause !== undefined && cause !== null) return visit(cause, depth + 1);
-    const code = (node as { code?: unknown }).code;
-    return typeof code === "string" && NOT_SENT_CODES.has(code);
+    const hasErrors = Array.isArray(errors) && errors.length > 0;
+    const hasCause = cause !== undefined && cause !== null;
+    let proven: boolean;
+    if (hasErrors || hasCause) {
+      proven = (!hasErrors || (errors as unknown[]).every((child) => visit(child, depth + 1)))
+        && (!hasCause || visit(cause, depth + 1));
+    } else {
+      const code = (node as { code?: unknown }).code;
+      proven = typeof code === "string" && NOT_SENT_CODES.has(code);
+    }
+    onPath.delete(node);
+    done.set(node, proven);
+    return proven;
   };
   return visit(err, 0);
 }

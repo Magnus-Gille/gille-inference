@@ -744,10 +744,19 @@ describe("start leases (INFER-352, ADR-008)", () => {
     const nested = Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("wrap"), { cause: refused() }) });
     await expect(dispatchHoldingLease(take(), async () => { throw nested; })).rejects.toThrow("fetch failed");
     expect(registry.size).toBe(1);
+    const hiddenReset = Object.assign(new AggregateError([refused()], "agg"), {
+      cause: Object.assign(new Error("reset"), { code: "ECONNRESET" }),
+    });
+    await expect(dispatchHoldingLease(take(), async () => { throw hiddenReset; })).rejects.toThrow("agg");
+    expect(registry.size).toBe(2);
+    const shared = refused();
+    const twice = new AggregateError([shared, shared], "twice");
+    await expect(dispatchHoldingLease(take(), async () => { throw twice; })).rejects.toThrow("twice");
+    expect(registry.size).toBe(2);
     const cyclic: Record<string, unknown> = new Error("loop") as never;
     cyclic.cause = cyclic;
     await expect(dispatchHoldingLease(take(), async () => { throw cyclic; })).rejects.toThrow("loop");
-    expect(registry.size).toBe(2);
+    expect(registry.size).toBe(3);
   });
 
   it("dispatchHoldingLease releases on an answer or a pre-dispatch throw, never on a failed call", async () => {

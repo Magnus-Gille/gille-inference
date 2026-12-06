@@ -165,7 +165,8 @@ implementation:
   MCP `ask`, tokenize), through `dispatchHoldingLease`. A failure that proves nothing was sent releases too (refused or unreachable connection, DNS
   failure, connect timeout, invalid URL). The classifier walks cause chains and
   `AggregateError.errors` (one attempt per address) and releases only when every leaf is such a
-  failure; a mixed or unknown tree keeps the lease, since one attempt may have reached the backend. A tokenizer redirect is received as an HTTP answer
+  failure (a node with both `errors` and `cause` must prove both; a shared error object is not
+  mistaken for a cycle); a mixed or unknown tree keeps the lease, since one attempt may have reached the backend. A tokenizer redirect is received as an HTTP answer
   (`redirect: "manual"`, never followed) and releases. Plain MCP `ask` and `tokenize` now get
   the client-close signal, so a caller that left during admission is not dispatched. A call that fails after
   dispatch in any other way (client gone, timeout, reset) keeps its lease until `ready` or the deadline, because llama-swap may
