@@ -210,7 +210,9 @@ issued after a snapshot was requested (only a shadow `admission_busy` lease, gra
 mutex) are neither retired by that snapshot's `ready` rows nor hidden by them from the debit. Round 7: leases granted while the observations run are added to the decision's lease
 sample (union, so a release meanwhile cannot erase a debit), and any other model that is `starting`
 or already `ready` in the second snapshot but absent from the first is debited as an in-flight start,
-since it may have allocated after the memory sample.
+since it may have allocated after the memory sample. Round 8: every model granted a lease while a
+decision observes is recorded at acquisition (so one granted and released in between still counts),
+and every other model `starting` at the recheck is debited, including a resident that is reloading.
 **Known gap, blocks enforce (not shadow):** `/running` exposes no residency generation, so a
 resident evicted and reloaded under the same model id between the two reads looks continuously
 `ready` and its reclaim is credited against memory it no longer frees. Closing it needs a

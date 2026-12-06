@@ -435,6 +435,7 @@ interface LeaseEntry {
 export class StartLeaseRegistry {
   private readonly entries = new Map<number, LeaseEntry>();
   private nextToken = 1;
+  private readonly recorders = new Set<Set<string>>();
   private tail: Promise<void> = Promise.resolve();
 
   constructor(private readonly now: () => number = () => performance.now()) {}
@@ -503,8 +504,19 @@ export class StartLeaseRegistry {
     for (const [token, entry] of this.entries) if (token < cutoff && ready.has(entry.model)) this.entries.delete(token);
   }
 
-  /** Create a lease. Call with the mutex held. */
+  /**
+   * Record every model granted a lease from now until `stop`, even one released before the
+   * decision samples the leases again (a short start that finished during its observations).
+   */
+  record(): { granted: ReadonlySet<string>; stop: () => void } {
+    const granted = new Set<string>();
+    this.recorders.add(granted);
+    return { granted, stop: () => { this.recorders.delete(granted); } };
+  }
+
+  /** Create a lease. Call with the mutex held (a shadow `admission_busy` lease is the exception). */
   acquire(model: string, ttlMs: number): StartLease {
+    for (const granted of this.recorders) granted.add(model);
     const token = this.nextToken++;
     this.entries.set(token, { model, expiresAt: this.now() + Math.max(1, ttlMs) });
     const entries = this.entries;
@@ -738,125 +750,137 @@ export async function admitHostMemoryWithLease(
   };
   return registry.exclusive(async () => {
     const cutoff = registry.cutoff();
-    let running: RunningSnapshotEntry[] | null = null;
-    let residencyError: string | undefined;
+    const recording = registry.record();
     try {
-      running = await withDeadline((signal) => deps.getRunning(signal), remainingMs(), "residency observation");
-    } catch (err) {
-      // Unknown residency means no eviction credit (fail-conservative), never silently "empty".
-      residencyError = errorText(err);
-    }
-    registry.retireReady(running, cutoff);
-    const leases = registry.active(cutoff);
-
-    // A resident (or already starting) model needs no start. Count it, but skip the host reads and
-    // the log line so steady-state traffic adds no per-request log volume.
-    const residentState = residentStartState(running, model);
-    if (residentState !== null) {
-      const notNeeded = decideHostMemoryAdmission({ requestedModel: model, running, memory: null, config });
-      bestEffort(() => recordHostMemoryAdmission(config.mode, notNeeded.outcome, notNeeded.reason));
-      // Joining a visible start still holds a lease: if the next snapshot is unavailable, the
-      // start's budget must stay debited until it is observed ready (or the lease expires).
-      // A ready model needs none, so the steady-state fast path stays lease-free.
-      return { rejection: null, lease: residentState === "starting" ? registry.acquire(model, ttlMs) : null };
-    }
-
-    let memory: HostMemorySnapshot | null = null;
-    let memoryError: string | undefined;
-    try {
-      const read = await withDeadline(() => (deps.readMemory ?? readHostMemory)(), remainingMs(), "host memory read");
-      if (read.ok) memory = read.memory;
-      else memoryError = read.error;
-    } catch (err) {
-      memoryError = errorText(err);
-    }
-
-    // Revalidate eviction credit after the memory read: a resident evicted in between (by a start
-    // outside this decision) is already counted in MemAvailable. Only residents still `ready` in
-    // a second snapshot earn credit; if it cannot be taken, none do (fail-conservative).
-    // A start that appears only in the second snapshot (e.g. an internal starter, which holds no
-    // lease, that evicted a resident) is debited too: each model counts once across both
-    // snapshots and the leases.
-    let creditRunning: RunningSnapshotEntry[] | null | undefined;
-    let debitRunning = running;
-    const creditable = (running ?? []).filter((r) => r.model !== model && r.state === "ready");
-    if (memory !== null && creditable.length > 0) {
+      let running: RunningSnapshotEntry[] | null = null;
+      let residencyError: string | undefined;
       try {
-        const after = await withDeadline((signal) => deps.getRunning(signal), remainingMs(), "residency revalidation");
-        const stillReady = new Set(after.filter((r) => r.state === "ready").map((r) => r.model));
-        creditRunning = creditable.filter((r) => stillReady.has(r.model));
-        // A model that is starting, or already ready, in the second snapshot but was neither in the
-        // first may have allocated after the memory sample: debit it as an in-flight start.
-        const seenBefore = new Set((running ?? []).filter((r) => r.state === "starting" || r.state === "ready").map((r) => r.model));
-        const appeared = new Set(after
-          .filter((r) => (r.state === "starting" || r.state === "ready") && r.model !== model && !seenBefore.has(r.model))
-          .map((r) => r.model));
-        if (appeared.size > 0) {
-          debitRunning = [...(running ?? []), ...[...appeared].map((m) => ({ model: m, state: "starting" }) as RunningSnapshotEntry)];
-        }
-      } catch {
-        creditRunning = [];
+        running = await withDeadline((signal) => deps.getRunning(signal), remainingMs(), "residency observation");
+      } catch (err) {
+        // Unknown residency means no eviction credit (fail-conservative), never silently "empty".
+        residencyError = errorText(err);
       }
-    }
+      registry.retireReady(running, cutoff);
+      const leases = registry.active(cutoff);
 
-    // Leases granted while the observations ran (shadow `admission_busy` leases, issued outside the
-    // mutex) count too; the union keeps an earlier lease debited even if it was released meanwhile.
-    const decisionLeases = [...leases, ...registry.active(cutoff).filter((lease) => lease.afterSnapshot === true)];
-    const decision = decideHostMemoryAdmission({ requestedModel: model, running: debitRunning, memory, config, leases: decisionLeases, creditRunning });
-    const enforced = config.mode === "enforce";
-    const refused = enforced && decision.outcome === "refuse";
-    // Every request that goes on to the backend may start the model, so it holds a lease: in shadow
-    // that includes refused decisions, which are only logged.
-    const lease = refused ? null : registry.acquire(model, ttlMs);
-    bestEffort(() =>
-      (deps.log ?? defaultLog)({
-        event: "host_memory_admission",
-        ts: new Date().toISOString(),
-        mode: config.mode,
-        model: logLabel === null ? "unknown" : safeModelLabel(logLabel),
-        ...decision,
-        ...(residencyError !== undefined ? { residencyError } : {}),
-        ...(memoryError !== undefined ? { memoryError } : {}),
-        activeLeases: leases.length,
-        enforced,
-      }),
-    );
-    bestEffort(() => recordHostMemoryAdmission(config.mode, decision.outcome, decision.reason));
+      // A resident (or already starting) model needs no start. Count it, but skip the host reads and
+      // the log line so steady-state traffic adds no per-request log volume.
+      const residentState = residentStartState(running, model);
+      if (residentState !== null) {
+        const notNeeded = decideHostMemoryAdmission({ requestedModel: model, running, memory: null, config });
+        bestEffort(() => recordHostMemoryAdmission(config.mode, notNeeded.outcome, notNeeded.reason));
+        // Joining a visible start still holds a lease: if the next snapshot is unavailable, the
+        // start's budget must stay debited until it is observed ready (or the lease expires).
+        // A ready model needs none, so the steady-state fast path stays lease-free.
+        return { rejection: null, lease: residentState === "starting" ? registry.acquire(model, ttlMs) : null };
+      }
 
-    if (!refused) return { rejection: null, lease };
-    const label = safeModelLabel(model);
-    if (decision.reason === "insufficient_memory") {
+      let memory: HostMemorySnapshot | null = null;
+      let memoryError: string | undefined;
+      try {
+        const read = await withDeadline(() => (deps.readMemory ?? readHostMemory)(), remainingMs(), "host memory read");
+        if (read.ok) memory = read.memory;
+        else memoryError = read.error;
+      } catch (err) {
+        memoryError = errorText(err);
+      }
+
+      // Revalidate eviction credit after the memory read: a resident evicted in between (by a start
+      // outside this decision) is already counted in MemAvailable. Only residents still `ready` in
+      // a second snapshot earn credit; if it cannot be taken, none do (fail-conservative).
+      // A start that appears only in the second snapshot (e.g. an internal starter, which holds no
+      // lease, that evicted a resident) is debited too: each model counts once across both
+      // snapshots and the leases.
+      let creditRunning: RunningSnapshotEntry[] | null | undefined;
+      let debitRunning = running;
+      const creditable = (running ?? []).filter((r) => r.model !== model && r.state === "ready");
+      if (memory !== null && creditable.length > 0) {
+        try {
+          const after = await withDeadline((signal) => deps.getRunning(signal), remainingMs(), "residency revalidation");
+          const stillReady = new Set(after.filter((r) => r.state === "ready").map((r) => r.model));
+          creditRunning = creditable.filter((r) => stillReady.has(r.model));
+          // A model that is starting, or already ready, in the second snapshot but was neither in the
+          // first may have allocated after the memory sample: debit it as an in-flight start.
+          // Every other model `starting` now is debited (a ready-then-reloading model included); the
+          // decision counts each model once.
+          const seenBefore = new Set((running ?? []).filter((r) => r.state === "starting" || r.state === "ready").map((r) => r.model));
+          const appeared = new Set(after
+            .filter((r) => r.model !== model && (r.state === "starting" || (r.state === "ready" && !seenBefore.has(r.model))))
+            .map((r) => r.model));
+          if (appeared.size > 0) {
+            debitRunning = [...(running ?? []), ...[...appeared].map((m) => ({ model: m, state: "starting" }) as RunningSnapshotEntry)];
+          }
+        } catch {
+          creditRunning = [];
+        }
+      }
+
+      // Leases granted while the observations ran (shadow `admission_busy` leases, issued outside the
+      // mutex) count too; the union keeps an earlier lease debited even if it was released meanwhile.
+      const decisionLeases = [
+        ...leases,
+        ...registry.active(cutoff).filter((lease) => lease.afterSnapshot === true),
+        ...[...recording.granted].map((granted) => ({ model: granted, afterSnapshot: true })),
+      ];
+      const decision = decideHostMemoryAdmission({ requestedModel: model, running: debitRunning, memory, config, leases: decisionLeases, creditRunning });
+      const enforced = config.mode === "enforce";
+      const refused = enforced && decision.outcome === "refuse";
+      // Every request that goes on to the backend may start the model, so it holds a lease: in shadow
+      // that includes refused decisions, which are only logged.
+      const lease = refused ? null : registry.acquire(model, ttlMs);
+      bestEffort(() =>
+        (deps.log ?? defaultLog)({
+          event: "host_memory_admission",
+          ts: new Date().toISOString(),
+          mode: config.mode,
+          model: logLabel === null ? "unknown" : safeModelLabel(logLabel),
+          ...decision,
+          ...(residencyError !== undefined ? { residencyError } : {}),
+          ...(memoryError !== undefined ? { memoryError } : {}),
+          // Distinct leased models behind this decision (both samples plus leases granted meanwhile).
+          activeLeases: new Set(decisionLeases.map((lease) => lease.model)).size,
+          enforced,
+        }),
+      );
+      bestEffort(() => recordHostMemoryAdmission(config.mode, decision.outcome, decision.reason));
+
+      if (!refused) return { rejection: null, lease };
+      const label = safeModelLabel(model);
+      if (decision.reason === "insufficient_memory") {
+        return {
+          rejection: {
+            code: "insufficient_memory",
+            message: `There is not enough host memory to start the model '${label}' right now. Retry after ${config.retryAfterSeconds}s.`,
+            retryAfterSeconds: config.retryAfterSeconds,
+            reason: decision.reason,
+          },
+          lease: null,
+        };
+      }
+      if (decision.reason === "inflight_budget_unknown") {
+        // Transient: it clears when the concurrent start finishes.
+        return {
+          rejection: {
+            code: "insufficient_memory",
+            message: `Another model start of unknown size is in progress, so starting the model '${label}' cannot be approved yet. Retry after ${config.retryAfterSeconds}s.`,
+            retryAfterSeconds: config.retryAfterSeconds,
+            reason: decision.reason,
+          },
+          lease: null,
+        };
+      }
       return {
         rejection: {
-          code: "insufficient_memory",
-          message: `There is not enough host memory to start the model '${label}' right now. Retry after ${config.retryAfterSeconds}s.`,
-          retryAfterSeconds: config.retryAfterSeconds,
+          code: "memory_admission_unavailable",
+          message: `Memory admission cannot approve starting the model '${label}' (${decision.reason}). Retrying will not help until the operator fixes it.`,
+          retryAfterSeconds: null,
           reason: decision.reason,
         },
         lease: null,
       };
+    } finally {
+      recording.stop();
     }
-    if (decision.reason === "inflight_budget_unknown") {
-      // Transient: it clears when the concurrent start finishes.
-      return {
-        rejection: {
-          code: "insufficient_memory",
-          message: `Another model start of unknown size is in progress, so starting the model '${label}' cannot be approved yet. Retry after ${config.retryAfterSeconds}s.`,
-          retryAfterSeconds: config.retryAfterSeconds,
-          reason: decision.reason,
-        },
-        lease: null,
-      };
-    }
-    return {
-      rejection: {
-        code: "memory_admission_unavailable",
-        message: `Memory admission cannot approve starting the model '${label}' (${decision.reason}). Retrying will not help until the operator fixes it.`,
-        retryAfterSeconds: null,
-        reason: decision.reason,
-      },
-      lease: null,
-    };
   }, budgetMs, busy);
 }
 

@@ -801,6 +801,30 @@ describe("start leases (INFER-352, ADR-008)", () => {
     late!.release();
   });
 
+  it("debits a lease granted and released while the observations run", async () => {
+    const leases = new StartLeaseRegistry();
+    const c = conf("shadow", { a: 40, b: 40, r: 30 });
+    const logs: Record<string, unknown>[] = [];
+    const readMemory = async () => {
+      // A short shadow start: leased and already answered before the memory read returns.
+      leases.acquire("r", 60_000).release();
+      return { ok: true as const, memory: mem(128, 100) };
+    };
+    await admitHostMemoryWithLease(c, "b", { ...deps(leases), readMemory, log: (r) => logs.push(r) });
+    expect(logs[0]).toMatchObject({ leaseDebitBytes: 30 * GIB, activeLeases: 1 });
+  });
+
+  it("debits a resident that is reloading at revalidation", async () => {
+    // x was ready, was evicted before the memory sample, and is starting again at the recheck.
+    const c = { mode: "enforce" as const, ...cfg({ x: 50, b: 55 }, 10), retryAfterSeconds: 30 };
+    let calls = 0;
+    const getRunning = async () => (calls++ === 0 ? [{ model: "x", state: "ready" }] : [{ model: "x", state: "starting" }]) as never;
+    const logs: Record<string, unknown>[] = [];
+    const b = await admitHostMemoryWithLease(c, "b", { ...deps(new StartLeaseRegistry(), () => [], 90), getRunning, log: (r) => logs.push(r) });
+    expect(logs[0]).toMatchObject({ inFlightDebitBytes: 50 * GIB });
+    expect(b.rejection).toMatchObject({ reason: "insufficient_memory" });
+  });
+
   it("debits another model that is already ready at revalidation but was absent before", async () => {
     // x started (unleased) and allocated after the memory sample; r stays resident.
     const c = { mode: "enforce" as const, ...cfg({ x: 50, b: 75, r: 30 }, 10, { r: 30 }), retryAfterSeconds: 30 };
