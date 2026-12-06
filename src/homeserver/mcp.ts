@@ -348,6 +348,7 @@ const ASK_BATCH_OUTPUT_SCHEMA = {
           usage: { oneOf: [ASK_USAGE_OUTPUT_SCHEMA, { type: "null" }] },
           reasoning_content: { type: ["string", "null"] },
           reasoning_truncated: { type: ["boolean", "null"] },
+          feedback_handle: { type: "string" },
           error: {
             oneOf: [
               { type: "null" },
@@ -1126,10 +1127,12 @@ export async function runChatCompletion(
   const reservation: QuotaReservation = q.reservation;
 
   // INFER-525: one rollback for an item that never ran. Attempts BOTH reconciliations even if
-  // the first throws (e.g. SQLITE_BUSY) and records a failed refund without content.
-  const rollbackUnrun = (): void => {
-    // Content-free recovery detail: request id, key alias and the reserved token estimate.
-    const detail = { request_id: inferenceRequestId, alias: principal.alias, reserved_tokens: estTokens };
+  // the first throws (e.g. SQLITE_BUSY) and records a failed refund without content. INFER-533:
+  // a failed refund is logged with the safe class of the fault that made the item not run, under
+  // the same request id, so an operator can tie the two together.
+  const rollbackUnrun = (cause: string): void => {
+    // Content-free recovery detail: request id, key alias, the reserved token estimate and cause.
+    const detail = { request_id: inferenceRequestId, alias: principal.alias, reserved_tokens: estTokens, cause };
     try {
       releaseReserve();
     } catch (error) {
@@ -1156,7 +1159,7 @@ export async function runChatCompletion(
     if (err instanceof AdmissionCancelled) {
       // INFER-525: the batch's client left while this item queued — drop the queue entry and
       // roll back every reservation, exactly like a busy refusal; nothing ran or is billed.
-      rollbackUnrun();
+      rollbackUnrun("client_closed");
       logInferenceFailure(499, "client_closed", "client_closed", "n/a");
       return {
         ok: false,
@@ -1169,7 +1172,7 @@ export async function runChatCompletion(
     }
     // M1: roll back the credit and daily reservations — this request never ran, so it must not
     // consume the caller's budget (both attempted even if one write fails).
-    rollbackUnrun();
+    rollbackUnrun(err instanceof AdmissionRejected ? "server_busy" : faultClass(err));
     if (err instanceof AdmissionRejected) {
       // Mirror the HTTP path: an admission reject (503 busy) increments the per-lane rejection
       // counter and logs a content-blind "/mcp/ask" busy row.
@@ -1195,12 +1198,12 @@ export async function runChatCompletion(
     const memoryRejection = await admitHostMemory(cfg.hostMemoryAdmission, args.model, hostMemoryAdmission, canonModel)
       .catch((err: unknown) => {
         release();
-        rollbackUnrun();
+        rollbackUnrun(faultClass(err));
         throw err;
       });
     if (memoryRejection !== null) {
       release();
-      rollbackUnrun();
+      rollbackUnrun(memoryRejection.code);
       recordRequest({
         model: canonModel,
         outcome: "memory_refused",
@@ -1227,7 +1230,7 @@ export async function runChatCompletion(
   // (or bill) once its client has disconnected. Roll back exactly like a busy refusal.
   if (args.abortSignal?.aborted === true) {
     release();
-    rollbackUnrun();
+    rollbackUnrun("client_closed");
     logInferenceFailure(499, "client_closed", "client_closed", "admitted");
     return {
       ok: false,
@@ -1276,7 +1279,7 @@ export async function runChatCompletion(
   }
   if (!authorizedNow) {
     release();
-    rollbackUnrun();
+    rollbackUnrun("invalid_api_key");
     logInferenceFailure(401, "auth_failed", "invalid_api_key", "admitted");
     return {
       ok: false,
@@ -1943,7 +1946,13 @@ interface AskBatchEntry {
   finish_reason: string | null;
   truncated: boolean | null;
   usage: unknown;
+  feedback_handle?: string;
   error: { message: string; m5_code: string | null; retryable: boolean; retry_after_seconds: number | null } | null;
+}
+
+/** Content-free class of a thrown value for logs: the error's name, never its message. */
+function faultClass(error: unknown): string {
+  return error instanceof Error ? error.name : "unknown";
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -1966,6 +1975,8 @@ function askBatchEntry(index: number, out: ToolCallOutcome): AskBatchEntry {
       reasoning_content: (structured["reasoning_content"] as string | null | undefined) ?? null,
       reasoning_truncated: (structured["reasoning_truncated"] as boolean | null | undefined) ?? null,
     } : {}),
+    // INFER-533: keep the per-item feedback handle a single ask would have returned.
+    ...(typeof structured?.["feedback_handle"] === "string" ? { feedback_handle: structured["feedback_handle"] } : {}),
     error: out.isError
       ? {
           message: out.text,
@@ -2083,7 +2094,9 @@ async function runAskBatch(args: Record<string, unknown>, ctx: ToolCallContext):
         const taskArgs = batchCapture === undefined || "content_capture" in item ? item : { ...item, content_capture: batchCapture };
         try {
           out = await callTool("ask", taskArgs, ctx);
-        } catch {
+        } catch (error) {
+          // INFER-533: keep the cause (its class only, never content) of an item turned into an error.
+          console.warn("ask_batch: task failed inside the gateway", { index, reason: faultClass(error) });
           out = { text: "This task failed inside the gateway; other tasks were not affected.", isError: true,
             meta: { m5_code: "upstream_error", retryable: false }, trace: genericToolErrorTrace() };
         }

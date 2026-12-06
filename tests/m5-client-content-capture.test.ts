@@ -28,7 +28,7 @@ interface Stub {
   fetch: (url: unknown, init?: RequestInit) => Promise<Response>;
 }
 
-function stub(opts: { advertised: boolean; echo: boolean; startResult?: Record<string, unknown> }): Stub {
+function stub(opts: { advertised: boolean; echo: boolean; startResult?: Record<string, unknown>; batchOk?: boolean }): Stub {
   const calls: string[] = [];
   const bodies: string[] = [];
   const capture = opts.advertised ? { content_capture: { type: "string", enum: ["none"] } } : {};
@@ -43,6 +43,7 @@ function stub(opts: { advertised: boolean; echo: boolean; startResult?: Record<s
       if (request.method === "tools/list") {
         return rpcResult(request.id, { tools: [
           { name: "ask", inputSchema: { type: "object", properties: { model: { type: "string" }, ...capture } } },
+          { name: "ask_batch", inputSchema: { type: "object", properties: { tasks: { type: "array" }, ...capture } } },
           { name: "code_loop_start", inputSchema: { type: "object", properties: {
             instruction: { type: "string" }, ...capture,
             caps: { type: "object", properties: { total_wall_s: { type: "integer", minimum: 90, maximum: 900 } } },
@@ -52,6 +53,17 @@ function stub(opts: { advertised: boolean; echo: boolean; startResult?: Record<s
       if (request.params.name === "ask") {
         return rpcResult(request.id, {
           content: [{ type: "text", text: "answer" }], isError: false, structuredContent: ASK_STRUCTURED,
+          ...(opts.echo ? { _meta: { content_capture: "suppressed" } } : {}),
+        });
+      }
+      if (request.params.name === "ask_batch") {
+        const ok = opts.batchOk ?? true;
+        const entry = { index: 0, ok, model: ok ? "m1" : null, text: ok ? "answer" : null, finish_reason: ok ? "stop" : null,
+          truncated: ok ? false : null, usage: null,
+          error: ok ? null : { message: "Not started.", m5_code: "client_closed", retryable: true, retry_after_seconds: null } };
+        return rpcResult(request.id, {
+          content: [{ type: "text", text: "batch" }], isError: !ok,
+          structuredContent: { results: [entry], succeeded: ok ? 1 : 0, failed: ok ? 0 : 1 },
           ...(opts.echo ? { _meta: { content_capture: "suppressed" } } : {}),
         });
       }
@@ -234,5 +246,33 @@ describe("generic client entry points cannot bypass the guard", () => {
     await expect((await client(unconfirmed)).rpc(message)).rejects.toMatchObject({ code: "content_capture_unconfirmed" });
     const confirmed = stub({ advertised: true, echo: true });
     await expect((await client(confirmed)).rpc(message)).resolves.toMatchObject({ result: { structuredContent: { content_capture: "suppressed" } } });
+  });
+
+  // INFER-533: ask_batch carries the same opt-out as ask, so it takes the same preflight and
+  // confirmation instead of reaching an older gateway that would ignore the argument.
+  it("client.tool('ask_batch', …) with top-level content_capture is preflighted and confirmed", async () => {
+    const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
+    const unsupported = stub({ advertised: false, echo: false });
+    await expect((await client(unsupported)).tool("ask_batch", args)).rejects.toMatchObject({ code: "content_capture_unsupported" });
+    expect(unsupported.calls).toEqual(["tools/list"]);
+    expect(unsupported.bodies.join("\n")).not.toContain(CANARY);
+    const unconfirmed = stub({ advertised: true, echo: false });
+    await expect((await client(unconfirmed)).tool("ask_batch", args)).rejects.toMatchObject({ code: "content_capture_unconfirmed" });
+    const confirmed = stub({ advertised: true, echo: true });
+    await expect((await client(confirmed)).tool("ask_batch", args)).resolves.toBeDefined();
+    expect(confirmed.calls).toEqual(["tools/list", "ask_batch"]);
+  });
+
+  it("an unconfirmed ask_batch in which no task ran is returned as the failure it is", async () => {
+    const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
+    const none = stub({ advertised: true, echo: false, batchOk: false });
+    await expect((await client(none)).rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ask_batch", arguments: args } }))
+      .resolves.toMatchObject({ result: { isError: true } });
+  });
+
+  it("an ask_batch without content_capture is not preflighted", async () => {
+    const s = stub({ advertised: false, echo: false });
+    await (await client(s)).tool("ask_batch", { tasks: [{ model: "m1", prompt: "hi" }] });
+    expect(s.calls).toEqual(["ask_batch"]);
   });
 });

@@ -855,6 +855,9 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
     }
 
     let buf: Buffer;
+    // INFER-533: where the kernel says the descriptor was opened. It labels the block, so an
+    // intermediate directory swapped after realpath cannot make the label name another file.
+    let attested = resolved;
     try {
       const stat = fstatSync(fd);
       if (!stat.isFile()) {
@@ -872,6 +875,7 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
           error: { code: "outside_roots", path: rawPath, message: `'${rawPath}' resolves outside the allowed HOMESERVER_BLIND_CONTEXT_ROOTS.` },
         };
       }
+      if (opened !== null) attested = opened;
       // A hard link gives the inode another (possibly denylisted) name the path check never saw.
       if (stat.nlink > 1) {
         return {
@@ -950,14 +954,15 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
 
     totalBytes += buf.length;
     // Codex round 10: label with the verified in-root target (in key mode identical to the
-    // request), and refuse a path whose name itself is credential-shaped.
-    if (containsSensitiveContent(resolved)) {
+    // request), and refuse a path whose name itself is credential-shaped. INFER-533: in global
+    // mode the requested name may be a symlink alias, so scan it as well as the attested target.
+    if ([rawPath, resolved, attested].some((name) => containsSensitiveContent(name))) {
       return {
         ok: false,
         error: { code: "sensitive_path", path: rawPath, message: `'${rawPath}' looks like a secret, credential, VCS-internal or state file and is never attached.` },
       };
     }
-    blocks.push(`${FILE_HEADER(resolved)}\n${text}\n${FILE_FOOTER}`);
+    blocks.push(`${FILE_HEADER(attested)}\n${text}\n${FILE_FOOTER}`);
   }
 
   return {

@@ -1,0 +1,75 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+/**
+ * INFER-533: in global owner mode the attached block is labelled with the kernel-attested target of
+ * the open descriptor, not the realpath taken earlier, and a credential-shaped requested name is
+ * refused even when it is a symlink alias of an ordinarily named file. Key mode refuses symlinks
+ * and `..` already, so these cases only exist in global mode.
+ */
+
+const race = vi.hoisted(() => ({ onStat: null as ((path: string) => void) | null }));
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    // The pre-open path check runs between realpath and open: the hook swaps a directory there.
+    statSync: ((path: Parameters<typeof actual.statSync>[0], ...rest: unknown[]) => {
+      const hook = race.onStat;
+      if (hook !== null && typeof path === "string" && path.endsWith("/a/f.txt")) {
+        race.onStat = null;
+        hook(path);
+      }
+      return (actual.statSync as (...a: unknown[]) => unknown)(path, ...rest);
+    }) as typeof actual.statSync,
+  };
+});
+
+const { expandBlindContext } = await import("../src/homeserver/blind-context.js");
+
+const CAPS = { maxFileBytes: 262_144, maxTotalBytes: 1_048_576 };
+const dirs: string[] = [];
+
+function tmpRoot(): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "bc-attested-")));
+  dirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  race.onStat = null;
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+describe.skipIf(process.platform !== "linux")("blind context in global mode (INFER-533)", () => {
+  it("labels the block with the attested target when a directory is swapped before open", () => {
+    const root = tmpRoot();
+    mkdirSync(join(root, "a"));
+    mkdirSync(join(root, "b"));
+    writeFileSync(join(root, "a", "f.txt"), "from a");
+    writeFileSync(join(root, "b", "f.txt"), "from b");
+    race.onStat = () => {
+      renameSync(join(root, "a"), join(root, "a-old"));
+      symlinkSync(join(root, "b"), join(root, "a"));
+    };
+    const result = expandBlindContext([join(root, "a", "f.txt")], { roots: [root], ...CAPS });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.text).toContain("from b");
+    expect(result.text).toContain(`===== FILE: ${join(root, "b", "f.txt")} =====`);
+    expect(result.text).not.toContain(`===== FILE: ${join(root, "a", "f.txt")} =====`);
+  });
+
+  it("refuses a credential-shaped alias name that points to an ordinarily named file", () => {
+    const root = tmpRoot();
+    writeFileSync(join(root, "plain.txt"), "plain content");
+    const tokenName = ["ghp", "_", "A".repeat(36)].join("");
+    const alias = join(root, `${tokenName}.txt`);
+    symlinkSync(join(root, "plain.txt"), alias);
+    const result = expandBlindContext([alias], { roots: [root], ...CAPS });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.code).toBe("sensitive_path");
+  });
+});

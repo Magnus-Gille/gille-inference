@@ -1117,7 +1117,7 @@ function requestsContentSuppression(input) {
   return true;
 }
 
-const CONTENT_CAPTURE_TOOLS = new Set(["ask", "code_loop_start"]);
+const CONTENT_CAPTURE_TOOLS = new Set(["ask", "ask_batch", "code_loop_start"]);
 
 /** Returns the tool name for a tools/call that carries `content_capture`, after validating it. */
 function contentCaptureToolCall(message) {
@@ -1137,6 +1137,13 @@ function assertContentSuppressionConfirmed(toolName, response) {
   if (toolName === "ask") {
     if (result.isError === true && result.structuredContent === undefined) return;
     if (result._meta?.content_capture === CONTENT_CAPTURE_SUPPRESSED) return;
+  } else if (toolName === "ask_batch") {
+    // INFER-533: the batch confirms the opt-out once any task reached ask. Without that marker it
+    // may be returned only when no task succeeded, so no unconfirmed answer is presented.
+    if (result._meta?.content_capture === CONTENT_CAPTURE_SUPPRESSED) return;
+    const items = result.structuredContent?.results;
+    if (result.isError === true && (result.structuredContent === undefined
+      || (Array.isArray(items) && items.every((item) => item?.ok === false)))) return;
   } else {
     let started = result.structuredContent;
     if (started === undefined) {

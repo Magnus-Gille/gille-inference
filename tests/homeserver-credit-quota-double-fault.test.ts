@@ -200,6 +200,30 @@ describe("credit + quota reservation under store faults (INFER-531)", () => {
     expect(creditsUsed(alias)).toBe(0);
   });
 
+  it("ask_batch logs the content-free cause when a task fails inside the gateway (INFER-533)", async () => {
+    const { alias, key } = freshKey("ask");
+    fault.quota = true;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const res = await fetch(`http://127.0.0.1:${gatewayPort}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${key}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+          params: { name: "ask_batch", arguments: { tasks: [{ model: "mellum", prompt: "SECRET-BATCH-PROMPT" }] } } }),
+      });
+      const text = await res.text();
+      expect(text).toContain("upstream_error");
+      const logged = warn.mock.calls.find((call) => call[0] === "ask_batch: task failed inside the gateway");
+      expect(logged?.[1]).toEqual({ index: 0, reason: "Error" });
+      expect(JSON.stringify(warn.mock.calls)).not.toContain("SECRET-BATCH-PROMPT");
+      expect(JSON.stringify(warn.mock.calls)).not.toContain("database is locked");
+    } finally {
+      warn.mockRestore();
+    }
+    expect(fault.quotaCalls).toContain(alias);
+    expect(upstreamHits).toBe(0);
+  });
+
   it("HTTP chat: quota write and credit refund both fail, no debit and no dispatch", async () => {
     const { alias, key } = freshKey("chat");
     fault.quota = true;
