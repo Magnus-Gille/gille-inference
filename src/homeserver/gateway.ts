@@ -1219,11 +1219,17 @@ async function readBuffer(
   });
 }
 
+/** Estimate request token cost: prompt chars/4 + the (capped) max_tokens reservation. */
+function estimateTokens(rawBody: string, effectiveMax: number): number {
+  return Math.ceil(rawBody.length / 4) + effectiveMax;
+}
+
 /**
- * Estimate request token cost: the prompt estimate (chars/4, with image parts at a fixed per-image
- * budget instead of their base64 payload; INFER-548) + the (capped) max_tokens reservation.
+ * Chat-completions variant: image parts count a fixed per-image budget instead of their base64
+ * payload (INFER-548). Only `/v1/chat/completions` forwards `messages`, so `/delegate` keeps
+ * estimateTokens().
  */
-function estimateTokens(rawBody: string, effectiveMax: number, parsed?: unknown): number {
+function estimateChatTokens(rawBody: string, effectiveMax: number, parsed: unknown): number {
   return estimateChatPromptTokens(rawBody, parsed) + effectiveMax;
 }
 
@@ -1591,7 +1597,7 @@ function traceErrorClassForOutcome(outcome: string, errorClass: string | null): 
 // whereas canonicalizeModelTrusted() validates them against the resident catalogue → real id). No
 // HTTP path imported it; every record site now uses canonicalizeModelTrusted() (catalogue.ts).
 
-/** Estimate prompt tokens from the raw body when no usage frame is available. */
+/** Estimate chat prompt tokens from the raw body when no usage frame is available. */
 function estimatePromptTokens(rawBody: string): number {
   return estimateChatPromptTokens(rawBody);
 }
@@ -5759,7 +5765,7 @@ export async function handleRequest(
       }
       // Floor at 1, ceiling at the per-request cap (owner-tier explicit requests: ownerMaxTokens).
       const effectiveMax = clampMaxTokensForModel(cfg, parsed.model, parsed.requestedMax, maxTokensTier(principal));
-      const est = estimateTokens(
+      const est = estimateChatTokens(
         raw,
         reservationMaxTokens(cfg, parsed.model, effectiveMax, maxTokensTier(principal)),
         parsed.obj

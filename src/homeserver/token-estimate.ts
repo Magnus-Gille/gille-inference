@@ -8,10 +8,11 @@
  * encoder turns each image into a few hundred to a few thousand tokens.
  *
  * This estimator walks `messages[].content[]` and, for each `image_url` part, removes the data-URL
- * payload from the character count and adds a fixed per-image budget instead. Only a data URL with
+ * payload from the character count and adds a fixed per-image budget instead. It applies to
+ * `/v1/chat/completions` only; `/delegate` keeps raw chars/4. Only a data URL with
  * an `image/*` media type and base64 encoding is discounted, and only inside an `image_url` part, so
- * text disguised as a data URL in a text part is still counted as text. Every other byte of the
- * body, including the image part's JSON framing, still counts at chars/4. Post-hoc reconciliation to
+ * text disguised as a data URL in a text part is still counted as text. The rest of the body,
+ * including the image part's JSON framing, still counts at chars/4. Post-hoc reconciliation to
  * the model's reported usage is unchanged.
  */
 
@@ -24,22 +25,17 @@ export const IMAGE_TOKEN_ESTIMATE = 4096;
 const CHARS_PER_TOKEN = 4;
 const DATA_IMAGE_BASE64 = /^data:image\/[a-z0-9.+-]+(?:;[a-z0-9.+-]+=[^;,]*)*;base64,/i;
 
-function imageUrlOf(part: Record<string, unknown>): unknown {
-  const field = part["image_url"];
-  if (typeof field === "string") return field;
-  if (field !== null && typeof field === "object" && !Array.isArray(field)) {
-    return (field as Record<string, unknown>)["url"];
-  }
-  return undefined;
+interface ImageFootprint {
+  images: number;
+  /** Holder object and key of every discountable data-URL payload. */
+  payloads: Array<{ holder: Record<string, unknown>; key: string }>;
 }
 
-/** Image parts and the characters of their discountable data-URL payloads. */
-export function imageFootprint(body: unknown): { images: number; discountedChars: number } {
-  let images = 0;
-  let discountedChars = 0;
-  if (body === null || typeof body !== "object" || Array.isArray(body)) return { images, discountedChars };
+function footprint(body: unknown): ImageFootprint {
+  const result: ImageFootprint = { images: 0, payloads: [] };
+  if (body === null || typeof body !== "object" || Array.isArray(body)) return result;
   const messages = (body as Record<string, unknown>)["messages"];
-  if (!Array.isArray(messages)) return { images, discountedChars };
+  if (!Array.isArray(messages)) return result;
   for (const message of messages) {
     if (message === null || typeof message !== "object") continue;
     const content = (message as Record<string, unknown>)["content"];
@@ -48,17 +44,34 @@ export function imageFootprint(body: unknown): { images: number; discountedChars
       if (part === null || typeof part !== "object" || Array.isArray(part)) continue;
       const p = part as Record<string, unknown>;
       if (p["type"] !== "image_url") continue;
-      images += 1;
-      const url = imageUrlOf(p);
-      if (typeof url === "string" && DATA_IMAGE_BASE64.test(url)) discountedChars += url.length;
+      result.images += 1;
+      const field = p["image_url"];
+      if (typeof field === "string") {
+        if (DATA_IMAGE_BASE64.test(field)) result.payloads.push({ holder: p, key: "image_url" });
+      } else if (field !== null && typeof field === "object" && !Array.isArray(field)) {
+        const holder = field as Record<string, unknown>;
+        const url = holder["url"];
+        if (typeof url === "string" && DATA_IMAGE_BASE64.test(url)) result.payloads.push({ holder, key: "url" });
+      }
     }
   }
-  return { images, discountedChars };
+  return result;
+}
+
+/** Number of image parts and of discountable data-URL payloads (for diagnostics and tests). */
+export function imageFootprint(body: unknown): { images: number; dataUrls: number } {
+  const { images, payloads } = footprint(body);
+  return { images, dataUrls: payloads.length };
 }
 
 /**
  * Estimate prompt tokens for a chat body. Pass the already-parsed body when available; otherwise
  * the raw body is parsed here, and a body that is not JSON falls back to chars/4.
+ *
+ * A body without image parts keeps the raw chars/4 estimate. A body with image parts is measured
+ * in one canonical representation, JSON.stringify of the parsed body with each data-URL payload
+ * blanked, so the client's JSON serializer (for example escaping `/` as `\/` inside base64)
+ * cannot change the estimate.
  */
 export function estimateChatPromptTokens(rawBody: string, parsed?: unknown): number {
   let body = parsed;
@@ -69,7 +82,12 @@ export function estimateChatPromptTokens(rawBody: string, parsed?: unknown): num
       body = undefined;
     }
   }
-  const { images, discountedChars } = imageFootprint(body);
-  const textChars = Math.max(0, rawBody.length - discountedChars);
-  return Math.ceil(textChars / CHARS_PER_TOKEN) + images * IMAGE_TOKEN_ESTIMATE;
+  const { images, payloads } = footprint(body);
+  if (images === 0) return Math.ceil(rawBody.length / CHARS_PER_TOKEN);
+  const blanked = new Map<Record<string, unknown>, string>();
+  for (const { holder, key } of payloads) blanked.set(holder, key);
+  const canonical = JSON.stringify(body, function (this: unknown, key: string, value: unknown): unknown {
+    return blanked.get(this as Record<string, unknown>) === key ? "" : value;
+  });
+  return Math.ceil(canonical.length / CHARS_PER_TOKEN) + images * IMAGE_TOKEN_ESTIMATE;
 }

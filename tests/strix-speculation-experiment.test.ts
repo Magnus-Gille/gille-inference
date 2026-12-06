@@ -120,18 +120,25 @@ function cycleReport(serverArgsSha256: string, speculation: "none" | "draft-mtp"
 
 describe("runtimeVersionProvesCommit (INFER-544)", () => {
   const commit = "f727eab1c0ffee0123456789abcdef0123456789";
-  it("accepts the full commit or a standalone prefix of at least seven characters", () => {
+  it("accepts the stock revision line with a short prefix, or a full commit without one", () => {
+    expect(runtimeVersionProvesCommit("version: 7254 (f727eab)\nbuilt with cc (GCC) 13.2.0 for x86_64-linux-gnu", commit)).toBe(true);
+    expect(runtimeVersionProvesCommit(`version: 7254 (${commit})`, commit)).toBe(true);
     expect(runtimeVersionProvesCommit(`llama.cpp ${commit}`, commit)).toBe(true);
-    expect(runtimeVersionProvesCommit("version: 7254 (f727eab)\nbuilt with cc", commit)).toBe(true);
-    expect(runtimeVersionProvesCommit("commit f727eab1c", commit)).toBe(true);
   });
-  it("refuses a different, too-short, embedded or missing commit", () => {
+  it("refuses a different, too-short or missing revision", () => {
     expect(runtimeVersionProvesCommit("version: 7254 (f727eac)", commit)).toBe(false);
     expect(runtimeVersionProvesCommit("version: 7254 (f727ea)", commit)).toBe(false);
     expect(runtimeVersionProvesCommit("version: 7254 (0f727eab)", commit)).toBe(false);
-    expect(runtimeVersionProvesCommit("version: 7254 (f727eab0)", commit)).toBe(false);
     expect(runtimeVersionProvesCommit("version: 7254", commit)).toBe(false);
+    expect(runtimeVersionProvesCommit("llama.cpp f727eab", commit)).toBe(false);
     expect(runtimeVersionProvesCommit("version: 7254 (f727eab)", "f727eab")).toBe(false);
+  });
+  it("never takes hex text outside the revision field as evidence", () => {
+    // Conflicting revision with the expected prefix on the compiler line (Codex review of #554).
+    expect(runtimeVersionProvesCommit("version: 7254 (0123abc)\nbuilt with cc-f727eab for x86_64", commit)).toBe(false);
+    expect(runtimeVersionProvesCommit(`version: 7254 (0123abc)\nbuilt from ${commit}`, commit)).toBe(false);
+    const other = "0".repeat(40);
+    expect(runtimeVersionProvesCommit(`llama.cpp ${commit} ${other}`, commit)).toBe(false);
   });
 });
 

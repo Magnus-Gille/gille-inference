@@ -31,6 +31,16 @@ describe("chat prompt-token estimate (INFER-548)", () => {
     expect(estimateChatPromptTokens(raw)).toBeLessThan(3 * IMAGE_TOKEN_ESTIMATE + 200);
   });
 
+  it("is independent of the client's JSON escaping of the base64 payload (Codex review of #554)", () => {
+    const slashy = `data:image/png;base64,${"ab/+".repeat(250_000)}`;
+    const plain = body([{ type: "image_url", image_url: { url: slashy } }]);
+    const escaped = plain.replace(/\//g, "\\/");
+    expect(escaped.length).toBeGreaterThan(plain.length + 200_000);
+    expect(JSON.parse(escaped)).toEqual(JSON.parse(plain));
+    expect(estimateChatPromptTokens(escaped)).toBe(estimateChatPromptTokens(plain));
+    expect(estimateChatPromptTokens(plain)).toBeLessThan(IMAGE_TOKEN_ESTIMATE + 100);
+  });
+
   it("still counts a data URL placed in a text part as text", () => {
     const raw = body([{ type: "text", text: dataUrl }]);
     expect(estimateChatPromptTokens(raw)).toBe(Math.ceil(raw.length / 4));
