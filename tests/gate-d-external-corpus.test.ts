@@ -1188,8 +1188,10 @@ s.serve_forever()
   it("a non-UTF-8 file name in a task is an integrity refusal, not a crash (Codex review of #552)", () => {
     const repo = fixtureRepo();
     const root = corpus();
-    spawnSync("python3", ["-c", "import os,sys; open(os.path.join(os.fsencode(sys.argv[1]), b'bad\\xff.ts'), 'wb').close()",
-      join(root, TASK_A, "repo")]);
+    const made = spawnSync("python3", ["-c", "import os,sys; open(os.path.join(os.fsencode(sys.argv[1]), b'bad\\xff.ts'), 'wb').close()",
+      join(root, TASK_A, "repo")], { encoding: "utf8" });
+    // Some filesystems (macOS APFS) reject such a name outright; then there is nothing to test here.
+    if (made.status !== 0) return;
     const r = codeLoop(repo, ["--tasks-root", root, "--list-tasks"]);
     expect(r.status).not.toBe(0);
     expect(r.stderr).not.toContain("Traceback");

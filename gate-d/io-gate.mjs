@@ -14,7 +14,7 @@
 //
 // Usage: node io-gate.mjs <TOOLCHAIN_NODE_MODULES> <SEED_REPO> <WORKDIR>
 // Exit 0 = clean, 1 = violations (printed), 2 = bad arguments.
-import { readFileSync, readdirSync, lstatSync, statSync, existsSync, realpathSync } from "node:fs";
+import { readFileSync, readdirSync, lstatSync, statSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
@@ -163,8 +163,16 @@ try {
   SCANNED = new Set(files(work));
   for (const rel of SCANNED) {
     const text = readFileSync(path.join(work, rel), "utf8");
-    const pristine = path.join(seed, rel);
-    if (existsSync(pristine) && readFileSync(pristine, "utf8") === text) continue; // seed files are trusted
+    // Seed files are trusted. Read the seed directly: only a missing path means a new file; any other
+    // failure (an unreadable seed directory) is a setup error, never a scan of seed code as candidate
+    // code (Codex review of #552).
+    let pristine = null;
+    try {
+      pristine = readFileSync(path.join(seed, rel), "utf8");
+    } catch (error) {
+      if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
+    }
+    if (pristine === text) continue;
     found.push(...violations(rel, text));
   }
 } catch (error) {
