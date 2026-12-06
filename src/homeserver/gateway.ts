@@ -59,6 +59,7 @@ import {
 } from "./keystore.js";
 import { checkQuota, recordUsage, checkRateWindow, snapshotQuota, type QuotaLimits, type QuotaReservation } from "./quota.js";
 import { describeQuotaFailure, quotaScopeForPrincipal } from "./quota-error.js";
+import { estimateChatPromptTokens } from "./token-estimate.js";
 import { describeCreditBalance } from "./account-balance.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -1223,6 +1224,7 @@ function estimateTokens(rawBody: string, effectiveMax: number): number {
   return Math.ceil(rawBody.length / 4) + effectiveMax;
 }
 
+
 interface ParsedChatBody {
   obj: Record<string, unknown>;
   model: string | null;
@@ -1587,11 +1589,6 @@ function traceErrorClassForOutcome(outcome: string, errorClass: string | null): 
 // whereas canonicalizeModelTrusted() validates them against the resident catalogue → real id). No
 // HTTP path imported it; every record site now uses canonicalizeModelTrusted() (catalogue.ts).
 
-/** Estimate prompt tokens from the raw body when no usage frame is available. */
-function estimatePromptTokens(rawBody: string): number {
-  return Math.ceil(rawBody.length / 4);
-}
-
 /** A metered result that charges nothing (errored / non-2xx upstream). */
 const ZERO_RESULT: MeteredResult = { totalTokens: 0, promptTokens: null, completionTokens: null, canonicalModel: null, ttftMs: null };
 
@@ -1929,7 +1926,6 @@ const HANDLER_OWNED_OUTCOMES = new Set([
 ]);
 
 async function handleChatProxy(
-  rawBody: string,
   parsed: ParsedChatBody,
   res: ServerResponse,
   cfg: HomeserverConfig,
@@ -1937,6 +1933,8 @@ async function handleChatProxy(
   lctx: LogCtx,
   principal: PrincipalContext,
   memoryDeps: HostMemoryAdmissionDeps,
+  /** The admission prompt estimate, reused when the upstream reports no usage (INFER-548). */
+  promptEstimate: number,
   contentCapture: ContentCapture = "default",
 ): Promise<MeteredResult> {
   // C3: the model is safe to label only after upstream returns 2xx for it. We thread the
@@ -2544,8 +2542,8 @@ async function handleChatProxy(
     // owner's uplifted allowance is headroom, not observed output: bill the ordinary ceiling.
     const fallbackCompletion = reservationMaxTokens(cfg, parsed.model, effectiveMax, maxTokensTier(principal));
     return {
-      totalTokens: estimatePromptTokens(rawBody) + fallbackCompletion,
-      promptTokens: estimatePromptTokens(rawBody),
+      totalTokens: promptEstimate + fallbackCompletion,
+      promptTokens: promptEstimate,
       completionTokens: fallbackCompletion,
       canonicalModel: servedModel,
       ttftMs,
@@ -2699,8 +2697,8 @@ async function handleChatProxy(
     emitInferenceTrace("ok");
     emitResponseTrace("ok");
     return {
-      totalTokens: estimatePromptTokens(rawBody),
-      promptTokens: estimatePromptTokens(rawBody),
+      totalTokens: promptEstimate,
+      promptTokens: promptEstimate,
       completionTokens: null,
       canonicalModel: servedModel,
       ttftMs: null,
@@ -2710,8 +2708,8 @@ async function handleChatProxy(
     emitInferenceTrace("ok");
     emitResponseTrace("ok");
     return {
-      totalTokens: estimatePromptTokens(rawBody),
-      promptTokens: estimatePromptTokens(rawBody),
+      totalTokens: promptEstimate,
+      promptTokens: promptEstimate,
       completionTokens: null,
       canonicalModel: servedModel,
       ttftMs: null,
@@ -5752,7 +5750,10 @@ export async function handleRequest(
       }
       // Floor at 1, ceiling at the per-request cap (owner-tier explicit requests: ownerMaxTokens).
       const effectiveMax = clampMaxTokensForModel(cfg, parsed.model, parsed.requestedMax, maxTokensTier(principal));
-      const est = estimateTokens(raw, reservationMaxTokens(cfg, parsed.model, effectiveMax, maxTokensTier(principal)));
+      // INFER-548: one prompt estimate (image parts at a fixed budget) for both the admission
+      // reservation and the no-usage-frame billing fallback in handleChatProxy.
+      const promptEstimate = estimateChatPromptTokens(raw, parsed.obj);
+      const est = promptEstimate + reservationMaxTokens(cfg, parsed.model, effectiveMax, maxTokensTier(principal));
       // Backoff is keyed by authenticated caller and known model, never global.
       const failureBackoff = lctx.node === "m5" && parsed.model !== null &&
         (principal.modelAllowList.length === 0 || principal.modelAllowList.includes(parsed.model))
@@ -5768,7 +5769,7 @@ export async function handleRequest(
         return;
       }
       await admitAndMeterLogged(res, controller, principal, parsed.model, est, lctx, async () => {
-        const result = await handleChatProxy(raw, parsed, res, cfg, effectiveMax, lctx, principal, hostMemoryDeps, requestContentCapture);
+        const result = await handleChatProxy(parsed, res, cfg, effectiveMax, lctx, principal, hostMemoryDeps, promptEstimate, requestContentCapture);
         traceOutcomeOverride = result.traceOutcome ?? null;
         traceErrorClassOverride = result.traceErrorClass ?? null;
         return result;
