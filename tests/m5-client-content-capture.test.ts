@@ -28,7 +28,7 @@ interface Stub {
   fetch: (url: unknown, init?: RequestInit) => Promise<Response>;
 }
 
-function stub(opts: { advertised: boolean; echo: boolean; startResult?: Record<string, unknown>; batchOk?: boolean; batchTruncated?: boolean }): Stub {
+function stub(opts: { advertised: boolean; echo: boolean; startResult?: Record<string, unknown>; batchOk?: boolean; batchTruncated?: boolean; batchCode?: string | null }): Stub {
   const calls: string[] = [];
   const bodies: string[] = [];
   const capture = opts.advertised ? { content_capture: { type: "string", enum: ["none"] } } : {};
@@ -63,7 +63,7 @@ function stub(opts: { advertised: boolean; echo: boolean; startResult?: Record<s
             error: { message: "Stopped at the token limit.", m5_code: "token_limit", retryable: false, retry_after_seconds: null } }
           : { index: 0, ok, model: ok ? "m1" : null, text: ok ? "answer" : null, finish_reason: ok ? "stop" : null,
             truncated: ok ? false : null, usage: null,
-            error: ok ? null : { message: "Not started.", m5_code: "client_closed", retryable: true, retry_after_seconds: null } };
+            error: ok ? null : { message: "Not started.", m5_code: opts.batchCode === undefined ? "client_closed" : opts.batchCode, retryable: true, retry_after_seconds: null } };
         return rpcResult(request.id, {
           content: [{ type: "text", text: "batch" }], isError: !ok,
           structuredContent: { results: [entry], succeeded: ok ? 1 : 0, failed: ok ? 0 : 1 },
@@ -278,6 +278,22 @@ describe("generic client entry points cannot bypass the guard", () => {
     const truncated = stub({ advertised: true, echo: false, batchOk: false, batchTruncated: true });
     await expect((await client(truncated)).rpc({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "ask_batch", arguments: args } }))
       .rejects.toMatchObject({ code: "content_capture_unconfirmed" });
+  });
+
+  it("an unconfirmed ask_batch whose items failed after dispatch is refused", async () => {
+    const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
+    const upstream = stub({ advertised: true, echo: false, batchOk: false, batchCode: "upstream_error" });
+    await expect((await client(upstream)).rpc({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "ask_batch", arguments: args } }))
+      .rejects.toMatchObject({ code: "content_capture_unconfirmed" });
+  });
+
+  it("validates content_capture on every task, not only up to the first opt-out", async () => {
+    const s = stub({ advertised: true, echo: true });
+    await expect((await client(s)).tool("ask_batch", { content_capture: "none", tasks: [
+      { model: "m1", prompt: CANARY, content_capture: "none" },
+      { model: "m1", prompt: CANARY, content_capture: "all" },
+    ] })).rejects.toMatchObject({ code: "invalid_input" });
+    expect(s.calls).toEqual([]);
   });
 
   it("refuses an opt-out on a single task unless the batch carries it, before any network call", async () => {

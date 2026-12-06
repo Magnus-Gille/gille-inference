@@ -62,6 +62,24 @@ describe.skipIf(process.platform !== "linux")("blind context in global mode (INF
     expect(result.text).not.toContain(`===== FILE: ${join(root, "a", "f.txt")} =====`);
   });
 
+  it.each([
+    ["a dangling alias", (_root: string) => "/nonexistent-target.txt"],
+    ["an alias to an oversized file", (root: string) => {
+      writeFileSync(join(root, "big.txt"), "x".repeat(2048));
+      return join(root, "big.txt");
+    }],
+  ])("never echoes a credential-shaped name in an earlier refusal: %s", (_label, target) => {
+    const root = tmpRoot();
+    const tokenName = ["ghp", "_", "B".repeat(36)].join("");
+    const alias = join(root, `${tokenName}.txt`);
+    symlinkSync(target(root), alias);
+    const result = expandBlindContext([alias], { roots: [root], maxFileBytes: 1024, maxTotalBytes: 4096 });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error).toMatchObject({ code: "sensitive_path", path: null });
+    expect(JSON.stringify(result.error)).not.toContain(tokenName);
+  });
+
   it("refuses a credential-shaped alias name that points to an ordinarily named file", () => {
     const root = tmpRoot();
     writeFileSync(join(root, "plain.txt"), "plain content");

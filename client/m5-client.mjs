@@ -1128,8 +1128,11 @@ function contentCaptureToolCall(message) {
   if (message.params.name === "ask_batch" && Array.isArray(args.tasks)) {
     // INFER-533: the gateway confirms the opt-out only for the whole batch, so an opt-out on a
     // single task (which it could not confirm) is refused here unless the batch carries it too.
-    const perTask = args.tasks.some((task) => task && typeof task === "object" && !Array.isArray(task)
-      && requestsContentSuppression(task));
+    // Every task is validated (an invalid value anywhere is refused before anything is sent).
+    let perTask = false;
+    for (const task of args.tasks) {
+      if (task && typeof task === "object" && !Array.isArray(task) && requestsContentSuppression(task)) perTask = true;
+    }
     if (perTask && !batchLevel) {
       throw new M5ClientError("invalid_input",
         "ask_batch: set content_capture 'none' on the batch; an opt-out on single tasks cannot be confirmed.");
@@ -1138,11 +1141,23 @@ function contentCaptureToolCall(message) {
   return batchLevel ? message.params.name : null;
 }
 
-/** A batch item that carries no model output: no text and no reasoning. */
-function isUnansweredBatchItem(item) {
+/**
+ * Batch item outcomes the gateway produces without ever dispatching the task: not started because
+ * the client left or the key was revoked (m5_code client_closed / invalid_api_key), or refused by
+ * the batch's own argument check (no m5_code). Any other failure may have reached the model.
+ */
+const BATCH_NOT_DISPATCHED_CODES = new Set(["client_closed", "invalid_api_key", null]);
+
+/** A batch item that is identifiably a pre-dispatch refusal and carries no model output. */
+function isUndispatchedBatchItem(item) {
   return item?.ok === false && (item.text === null || item.text === undefined)
-    && (item.reasoning_content === null || item.reasoning_content === undefined);
+    && (item.reasoning_content === null || item.reasoning_content === undefined)
+    && item.error !== null && typeof item.error === "object"
+    && BATCH_NOT_DISPATCHED_CODES.has(item.error.m5_code ?? null);
 }
+
+/** Whole-batch refusals the gateway returns before running any task (text only, no results). */
+const BATCH_REFUSAL_CODES = new Set([undefined, "content_capture_unavailable"]);
 
 /**
  * A gateway that advertises the opt-out confirms it on every accepted call. An accepted call
@@ -1156,13 +1171,15 @@ function assertContentSuppressionConfirmed(toolName, response) {
     if (result._meta?.content_capture === CONTENT_CAPTURE_SUPPRESSED) return;
   } else if (toolName === "ask_batch") {
     // INFER-533: the batch confirms the opt-out once any task reached ask. Without that marker it
-    // may be returned only when no task succeeded, so no unconfirmed answer is presented.
-    // A failed item may still carry model output (a token-limit stop keeps its partial text), so
-    // the marker-free exception covers only a batch in which no item carries any answer content.
+    // is returned only when it is identifiably a refusal before any task was dispatched: a failed
+    // item may still have reached the model (a token-limit stop keeps partial text; an upstream
+    // failure leaves the capture status unknown), so those need the marker.
     if (result._meta?.content_capture === CONTENT_CAPTURE_SUPPRESSED) return;
     const items = result.structuredContent?.results;
-    if (result.isError === true && (result.structuredContent === undefined
-      || (Array.isArray(items) && items.every(isUnansweredBatchItem)))) return;
+    if (result.isError === true && result.structuredContent === undefined
+      && BATCH_REFUSAL_CODES.has(result._meta?.m5_code)) return;
+    if (result.isError === true && Array.isArray(items) && items.length > 0
+      && items.every(isUndispatchedBatchItem)) return;
   } else {
     let started = result.structuredContent;
     if (started === undefined) {
