@@ -1043,8 +1043,8 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    whose model budget is debited too (`leaseDebitBytes`, part of `inFlightDebitBytes`; ADR-008). One
    decision mutex covers the observations, the decision and lease creation. A lease ends when the
    backend answers the request (or the request leaves before dispatch; a call that fails after
-   dispatch keeps it, since the start may be queued), when a later decision sees
-   its model `ready`, or at the call timeout plus 30 s. Internal starters (code loop, orchestrator,
+   dispatch keeps it, since the start may be queued) or at the call timeout plus 30 s; a lease
+   is not debited while `/running` shows its model `starting` or `ready`. Internal starters (code loop, orchestrator,
    review cascade, admin model load) take no lease yet. In `enforce`, a concurrent start of a model without
    a declared budget refuses with `503 insufficient_memory` (`inflight_budget_unknown`) until it
    finishes. The wait for the decision mutex and the observations (residency, host memory, and a
@@ -1052,9 +1052,9 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    while the request holds an admission slot; an expired observation is cancelled and counts as
    unavailable, and a request that cannot get the mutex in time is refused in `enforce` with
    `503 insufficient_memory` (`admission_busy`, retry later) or let through with a lease in `shadow`.
-   Only residents still `ready` after the memory read earn eviction credit. A request for a model
-   already `ready` also holds a lease (not retired by later `ready` observations) until the backend
-   answers, so a reload after an eviction stays debited. A caller that
+   Only residents still `ready` after the memory read earn eviction credit. Every forwarded request
+   holds a lease, including one for a model already `ready`, so a reload after an eviction stays
+   debited. A caller that
    disconnects during the observation is not forwarded. The shared log carries only the gateway's canonical
    model label (`unknown` for an id the trusted catalogue does not list), never the raw requested
    string. GTT counters are

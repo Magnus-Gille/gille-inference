@@ -159,8 +159,8 @@ implementation:
 - The lease debit skips a model `/running` shows `starting` (already debited statelessly) or
   `ready` (already allocated), and counts each model once.
 - A request for a model `/running` already shows `starting` also takes a lease, so the start stays
-  debited if the next snapshot is unavailable (Codex round 3 on #553). A `ready` model needs no
-  start and takes none, which keeps the steady-state path lease-free.
+  debited if the next snapshot is unavailable (Codex round 3 on #553). (Round 11 extends this to
+  every request, see below.)
 - Holders release on the backend's HTTP answer or on any exit before dispatch (chat, SystemOne,
   MCP `ask`, tokenize), through `dispatchHoldingLease`. A failure that proves nothing was sent releases too (refused or unreachable connection, DNS
   failure, connect timeout, invalid URL). The classifier walks cause chains and
@@ -169,7 +169,7 @@ implementation:
   mistaken for a cycle); a mixed or unknown tree keeps the lease, since one attempt may have reached the backend. A tokenizer redirect is received as an HTTP answer
   (`redirect: "manual"`, never followed) and releases. Plain MCP `ask` and `tokenize` now get
   the client-close signal, so a caller that left during admission is not dispatched. A call that fails after
-  dispatch in any other way (client gone, timeout, reset) keeps its lease until `ready` or the deadline, because llama-swap may
+  dispatch in any other way (client gone, timeout, reset) keeps its lease until the deadline, because llama-swap may
   already have accepted the start (Codex round 1 on #553). A caller that leaves while admission is
   observing is not dispatched and releases at once. Internal starters (code loop, orchestrator, review cascade, admin model
   load) use the older `ModelStartAdmission` interface, which cannot report the backend's answer,
@@ -226,7 +226,16 @@ release during the observation, so its absence proves nothing; the cost is one i
 request until the backend answers. A shadow `admission_busy` lease is pinned too (its residency was
 never observed). A first-snapshot `ready` row that the recheck no longer shows (or a failed recheck)
 no longer hides that model's lease debit. A residency read that failed or timed out stays an
-observation failure even after a long queue wait.
+observation failure even after a long queue wait. **Round 11 (supersedes the retirement and pinning above):** a `ready`
+observation never ends a lease, because it cannot show that a particular unanswered request was
+served (a request that joined a start, or one whose residency read failed, could still reload the
+model after an eviction). Every forwarded request holds a lease until its own answer, a proven
+pre-send failure, or the deadline; a lease is simply not debited while `/running` shows its model
+`starting` or `ready`, and each model is debited once. WHY NOT keep retirement for the common
+case: every variant Codex reviewed (rounds 9–11) left an ordering where retirement erased an
+unanswered request. Cost: one in-memory entry per in-flight request; an ambiguous post-dispatch
+failure can over-debit its model for at most the call timeout plus 30 s, and only while that model
+is absent from `/running` (conservative).
 **Known gap, blocks enforce (not shadow):** `/running` exposes no residency generation, so a
 resident evicted and reloaded under the same model id between the two reads looks continuously
 `ready` and its reclaim is credited against memory it no longer frees. Closing it needs a

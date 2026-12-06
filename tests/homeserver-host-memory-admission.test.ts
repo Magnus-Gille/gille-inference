@@ -669,7 +669,7 @@ describe("start leases (INFER-352, ADR-008)", () => {
     expect(leases.size).toBe(0);
   });
 
-  it("retires leases of a model a later snapshot shows ready, and never double-counts a visible start", async () => {
+  it("does not debit leases of a model a snapshot shows starting or ready, and never double-counts", async () => {
     const leases = new StartLeaseRegistry();
     const first = await admitHostMemoryWithLease(conf("enforce"), "a", deps(leases, () => [], 85));
     expect(first.lease).not.toBeNull();
@@ -677,9 +677,11 @@ describe("start leases (INFER-352, ADR-008)", () => {
     const logs: Record<string, unknown>[] = [];
     await admitHostMemoryWithLease(conf("shadow"), "b", { ...deps(leases, () => [{ model: "a", state: "starting" }], 85), log: (r) => logs.push(r) });
     expect(logs[0]).toMatchObject({ inFlightDebitBytes: 40 * GIB, leaseDebitBytes: 0 });
-    // a is ready: its lease is retired, and its memory is already out of MemAvailable.
-    await admitHostMemoryWithLease(conf("shadow"), "b", deps(leases, () => [{ model: "a", state: "ready" }], 85));
-    expect(leases.active().map((l) => l.model)).toEqual(["b", "b"]);
+    // a is ready: its memory is already out of MemAvailable, so its lease is held but not debited.
+    const readyLogs: Record<string, unknown>[] = [];
+    await admitHostMemoryWithLease(conf("shadow"), "b", { ...deps(leases, () => [{ model: "a", state: "ready" }], 85), log: (r) => readyLogs.push(r) });
+    expect(readyLogs[0]).toMatchObject({ leaseDebitBytes: 0 });
+    expect(leases.active().map((l) => l.model)).toContain("a");
   });
 
   it("drops a lease nobody released at its deadline", async () => {
@@ -742,12 +744,29 @@ describe("start leases (INFER-352, ADR-008)", () => {
     forA.lease!.release();
   });
 
+  it("a ready observation never ends an unanswered request's lease", async () => {
+    const leases = new StartLeaseRegistry();
+    const c = { mode: "shadow" as const, ...cfg({ a: 50, b: 10, c: 55 }, 10), retryAfterSeconds: 30 };
+    const logs: Record<string, unknown>[] = [];
+    // A1 starts a; A2 joins the visible start; A1 is answered.
+    const a1 = await admitHostMemoryWithLease(c, "a", deps(leases, () => [], 200));
+    const a2 = await admitHostMemoryWithLease(c, "a", deps(leases, () => [{ model: "a", state: "starting" }], 200));
+    a1.lease!.release();
+    // B sees a ready; A2 is still unanswered, so its lease survives.
+    const b = await admitHostMemoryWithLease(c, "b", deps(leases, () => [{ model: "a", state: "ready" }], 200));
+    // B evicted a; A2's reload is queued and absent from /running.
+    await admitHostMemoryWithLease(c, "c", { ...deps(leases, () => [{ model: "b", state: "ready" }], 80), log: (r) => logs.push(r) });
+    expect(logs[0]).toMatchObject({ leaseDebitBytes: 50 * GIB, outcome: "refuse" });
+    a2.lease!.release();
+    b.lease!.release();
+  });
+
   it("a ready row the recheck no longer shows does not hide that model's lease", async () => {
     // a is pinned by an in-flight request; b's start (leased) evicts it between c's two reads.
     const leases = new StartLeaseRegistry();
     const c = { mode: "enforce" as const, ...cfg({ a: 50, b: 10, c: 55 }, 10), retryAfterSeconds: 30 };
     const forB = leases.acquire("b", 60_000);
-    const forA = leases.acquire("a", 60_000, { pinned: true });
+    const forA = leases.acquire("a", 60_000);
     let calls = 0;
     const getRunning = async () => (calls++ === 0 ? [{ model: "a", state: "ready" }] : [{ model: "b", state: "ready" }]) as never;
     const logs: Record<string, unknown>[] = [];
@@ -762,13 +781,23 @@ describe("start leases (INFER-352, ADR-008)", () => {
     const leases = new StartLeaseRegistry();
     let unblock!: () => void;
     const holder = leases.exclusive(() => new Promise<void>((resolve) => { unblock = resolve; }));
-    const pending = admitHostMemoryWithLease(conf("enforce"), "a", {
-      ...deps(leases), getRunning: () => new Promise<never>(() => {}), observationTimeoutMs: 60,
-    });
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    unblock();
-    await holder;
-    expect((await pending).rejection).toMatchObject({ code: "memory_admission_unavailable", reason: "host_memory_unknown" });
+    let readStarted!: () => void;
+    const started = new Promise<void>((resolve) => { readStarted = resolve; });
+    const getRunning = () => { readStarted(); return new Promise<never>(() => {}); };
+    // Fake time: 60 of 100 ms go to queueing, then the residency read starts and hangs until the
+    // deadline. No dependence on the runner's scheduling.
+    vi.useFakeTimers();
+    try {
+      const pending = admitHostMemoryWithLease(conf("enforce"), "a", { ...deps(leases), getRunning, observationTimeoutMs: 100 });
+      await vi.advanceTimersByTimeAsync(60);
+      unblock();
+      await holder;
+      await started;
+      await vi.advanceTimersByTimeAsync(100);
+      expect((await pending).rejection).toMatchObject({ code: "memory_admission_unavailable", reason: "host_memory_unknown" });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("budget used up by queueing before the memory read is a transient busy refusal", async () => {

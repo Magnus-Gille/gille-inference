@@ -423,16 +423,15 @@ export interface StartLease {
 interface LeaseEntry {
   model: string;
   expiresAt: number;
-  /** Held by a request for a model observed `ready`: no `ready` observation retires it. */
-  pinned: boolean;
 }
 
 /**
  * Process-local start leases plus the decision mutex that linearizes snapshot, memory read and
  * lease creation (ADR-008). One entry per request, never one per model, so concurrent requests for
  * the same model cannot overwrite each other. A lease ends when its holder releases it (pre-dispatch
- * exit or the backend's HTTP answer), when a decision made under the mutex after it was created
- * observes its model `ready`, or at its deadline.
+ * exit, the backend's HTTP answer, or a proven-not-sent failure) or at its deadline. A `ready`
+ * observation never ends a lease: it cannot show that this particular request was served, so it
+ * only keeps the lease from being debited while the model is visibly resident (round 11).
  */
 export class StartLeaseRegistry {
   private readonly entries = new Map<number, LeaseEntry>();
@@ -493,22 +492,6 @@ export class StartLeaseRegistry {
     return this.nextToken;
   }
 
-  /**
-   * Retire every lease of a model the snapshot shows `ready`. Call with the mutex held: every
-   * existing lease was then created before this snapshot was taken, so `ready` proves its start
-   * finished.
-   */
-  retireReady(running: ReadonlyArray<{ model: string; state: string }> | null, cutoff = Number.POSITIVE_INFINITY): void {
-    if (running === null) return;
-    const ready = new Set(running.filter((r) => r.state === "ready").map((r) => r.model));
-    // Only leases issued before the snapshot was requested: a newer one (a shadow lease granted
-    // outside the mutex) may belong to a restart the snapshot cannot have seen.
-    // A pinned lease covers a request for a model that was already `ready` and may be evicted
-    // before it is served; seeing that (possibly old) instance `ready` proves nothing about it.
-    for (const [token, entry] of this.entries) {
-      if (token < cutoff && !entry.pinned && ready.has(entry.model)) this.entries.delete(token);
-    }
-  }
 
   /**
    * Record every model granted a lease from now until `stop`, even one released before the
@@ -521,10 +504,10 @@ export class StartLeaseRegistry {
   }
 
   /** Create a lease. Call with the mutex held (a shadow `admission_busy` lease is the exception). */
-  acquire(model: string, ttlMs: number, options: { pinned?: boolean } = {}): StartLease {
+  acquire(model: string, ttlMs: number): StartLease {
     for (const granted of this.recorders) granted.add(model);
     const token = this.nextToken++;
-    this.entries.set(token, { model, expiresAt: this.now() + Math.max(1, ttlMs), pinned: options.pinned === true });
+    this.entries.set(token, { model, expiresAt: this.now() + Math.max(1, ttlMs) });
     const entries = this.entries;
     return {
       model,
@@ -742,10 +725,8 @@ export async function admitHostMemoryWithLease(
         enforced: config.mode === "enforce",
       }),
     );
-    // Shadow lets the request through, so it holds a lease like any other possible start. Its
-    // residency was never observed, so a `ready` row (possibly of an instance about to be
-    // evicted) must not retire it: it is pinned.
-    if (config.mode !== "enforce") return { rejection: null, lease: registry.acquire(model, ttlMs, { pinned: true }) };
+    // Shadow lets the request through, so it holds a lease like any other possible start.
+    if (config.mode !== "enforce") return { rejection: null, lease: registry.acquire(model, ttlMs) };
     return {
       rejection: {
         code: "insufficient_memory",
@@ -769,7 +750,6 @@ export async function admitHostMemoryWithLease(
         // Unknown residency means no eviction credit (fail-conservative), never silently "empty".
         residencyError = errorText(err);
       }
-      registry.retireReady(running, cutoff);
       const leases = registry.active(cutoff);
 
       // A resident (or already starting) model needs no start. Count it, but skip the host reads and
@@ -778,16 +758,11 @@ export async function admitHostMemoryWithLease(
       if (residentState !== null) {
         const notNeeded = decideHostMemoryAdmission({ requestedModel: model, running, memory: null, config });
         bestEffort(() => recordHostMemoryAdmission(config.mode, notNeeded.outcome, notNeeded.reason));
-        // Joining a visible start still holds a lease: if the next snapshot is unavailable, the
-        // start's budget must stay debited until it is observed ready (or the lease expires).
-        if (residentState === "starting") return { rejection: null, lease: registry.acquire(model, ttlMs) };
-        // A ready model needs no start, unless something evicts it before this request is served;
-        // then the request reloads it. So every such request holds a pinned lease that no `ready`
-        // observation retires: it is not debited while the model shows ready, and is debited once
-        // it is gone. WHY NOT only under a visible competing start: a competitor can finish (and
-        // release) during this decision's observation, so its absence proves nothing (Codex round
-        // 10). The cost is one in-memory map entry per request, released on the backend's answer.
-        return { rejection: null, lease: registry.acquire(model, ttlMs, { pinned: true }) };
+        // Every request that reaches the backend holds a lease until its own answer, joining a
+        // visible start or finding the model ready alike: the model can be evicted before this
+        // request is served, which then reloads it. A lease is not debited while its model shows
+        // `starting` or `ready`, and is debited once the model is gone (ADR-008, round 11).
+        return { rejection: null, lease: registry.acquire(model, ttlMs) };
       }
 
       // Contention used up the budget before host memory could be read: that is transient
