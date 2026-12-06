@@ -526,6 +526,11 @@ describe("architecture family table", () => {
         textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `globals()["TEXT_MODEL_MAP"] = {"Qwen4MoeForConditionalGeneration": "qwen"}\n`,
       ],
       [
+        "an alias bound by a walrus inside an f-string (Codex r7)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+          `note = f'{(active := TEXT_MODEL_MAP)}'\nactive.clear()\n`,
+      ],
+      [
         "the map stored under a subscript target (INFER-546)",
         textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `maps = {}\nmaps["text"] = TEXT_MODEL_MAP\n`,
       ],
@@ -644,6 +649,19 @@ describe("architecture family table", () => {
       const nested = "switch (a) { case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: ".repeat(depth) + "break; " + "}".repeat(depth);
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
       sources["common/speculative.cpp"] = nested + "\n" + sources["common/speculative.cpp"]!;
+      const started = Date.now();
+      expect(qwen4Result(sources).reasons).toEqual([]);
+      expect(Date.now() - started).toBeLessThan(2000);
+    });
+
+    it("classifies a long function body once, however many assignments it holds (Codex r7)", () => {
+      const n = 20000;
+      const params = Array.from({ length: n }, (_, i) => `int p${i}`).join(", ");
+      const assignments = Array.from({ length: n }, (_, i) => `a${i} = 0;`).join(" ");
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["common/speculative.cpp"] = sources["common/speculative.cpp"]!.replace(
+        "struct common_speculative_impl_draft_mtp : public common_speculative_impl {\n",
+        `struct common_speculative_impl_draft_mtp : public common_speculative_impl {\nvoid many(${params}) { ${assignments} }\n`);
       const started = Date.now();
       expect(qwen4Result(sources).reasons).toEqual([]);
       expect(Date.now() - started).toBeLessThan(2000);

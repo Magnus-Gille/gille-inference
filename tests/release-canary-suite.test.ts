@@ -364,6 +364,41 @@ describe("release-canary-suite internals (INFER-546)", () => {
     expect(run.stdout.trim()).toBe("timeout True");
   });
 
+  it("starts no second lookup while an abandoned one for the endpoint still runs (Codex r7)", () => {
+    const run = pythonUnit([
+      "import socket, threading, time",
+      "calls = []",
+      "def slow(*a, **k):",
+      "    calls.append(1); time.sleep(5)",
+      "socket.getaddrinfo = slow",
+      "outcomes = []",
+      "for _ in range(5):",
+      "    try:",
+      "        canary.resolve_bounded('slow.invalid', 80, 0.2)",
+      "    except TimeoutError:",
+      "        outcomes.append('timeout')",
+      "print(len(calls), outcomes.count('timeout'), threading.active_count() <= 2)",
+    ].join("\n"));
+    expect(run.stderr).toBe("");
+    expect(run.stdout.trim()).toBe("1 5 True");
+  });
+
+  it("imports and serves plain HTTP on a Python without ssl (Codex r7)", () => {
+    const program = [
+      "import sys, http.client, urllib.request",
+      "del http.client.HTTPSConnection",
+      "del urllib.request.HTTPSHandler",
+      "import importlib.util",
+      `spec = importlib.util.spec_from_file_location("canary", ${JSON.stringify(SUITE)})`,
+      "canary = importlib.util.module_from_spec(spec)",
+      "spec.loader.exec_module(canary)",
+      "print(len(canary.BOUNDED_HANDLERS))",
+    ].join("\n");
+    const run = spawnSync("python3", ["-I", "-c", program], { encoding: "utf8" });
+    expect(run.stderr).toBe("");
+    expect(run.stdout.trim()).toBe("1");
+  });
+
   it("hands a non-OS resolver error back to the caller", () => {
     const run = pythonUnit([
       "import socket",

@@ -80,10 +80,22 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, f"refusing redirect to {newurl}", headers, fp)
 
 
+_STALLED_LOOKUPS: dict = {}
+_STALLED_LOOKUPS_LOCK = threading.Lock()
+
+
 def resolve_bounded(host: str, port: int, limit: float) -> list:
     """getaddrinfo() bounded in time (INFER-546). The C library's name resolution cannot be
     interrupted by SIGALRM, so it runs in a daemon helper thread; a lookup that outlives the limit
-    is abandoned (the thread ends with the process) and the request fails on its deadline."""
+    is abandoned (the thread ends with the process) and the request fails on its deadline. While an
+    abandoned lookup for the same endpoint is still running, no new one is started: the request
+    fails at once, so a stalled resolver costs at most one thread per endpoint."""
+    key = (host, port)
+    with _STALLED_LOOKUPS_LOCK:
+        stalled = _STALLED_LOOKUPS.get(key)
+        if stalled is not None and stalled.is_alive():
+            raise TimeoutError(f"name resolution for {host!r} is still pending from an earlier request")
+        _STALLED_LOOKUPS.pop(key, None)
     result: dict = {}
 
     def lookup() -> None:
@@ -96,6 +108,8 @@ def resolve_bounded(host: str, port: int, limit: float) -> list:
     worker.start()
     worker.join(max(0.001, limit))
     if worker.is_alive():
+        with _STALLED_LOOKUPS_LOCK:
+            _STALLED_LOOKUPS[key] = worker
         # A socket-level timeout: wall_clock labels it "deadline" only when the request's wall-clock
         # budget, not the shorter --timeout, is what ran out.
         raise TimeoutError(f"name resolution for {host!r} did not finish within {limit:.3g} s")
@@ -148,30 +162,34 @@ class BoundedHTTPConnection(http.client.HTTPConnection):
         self._create_connection = bounded_create_connection
 
 
-class BoundedHTTPSConnection(http.client.HTTPSConnection):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._create_connection = bounded_create_connection
-
-
 class BoundedHTTPHandler(urllib.request.HTTPHandler):
     def http_open(self, req):
         return self.do_open(BoundedHTTPConnection, req)
 
 
-class BoundedHTTPSHandler(urllib.request.HTTPSHandler):
-    def https_open(self, req):
-        kwargs = {"context": self._context}
-        if hasattr(self, "_check_hostname"):
-            kwargs["check_hostname"] = self._check_hostname
-        return self.do_open(BoundedHTTPSConnection, req, **kwargs)
+# HTTPS exists only when Python was built with ssl. Without it, a plain-HTTP loopback run still
+# works and an https URL is refused by the opener ("unknown url type"), failing closed.
+BOUNDED_HANDLERS: list = [BoundedHTTPHandler]
+if hasattr(http.client, "HTTPSConnection") and hasattr(urllib.request, "HTTPSHandler"):
+    class BoundedHTTPSConnection(http.client.HTTPSConnection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._create_connection = bounded_create_connection
+
+    class BoundedHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            kwargs = {"context": self._context}
+            if hasattr(self, "_check_hostname"):
+                kwargs["check_hostname"] = self._check_hostname
+            return self.do_open(BoundedHTTPSConnection, req, **kwargs)
+
+    BOUNDED_HANDLERS.append(BoundedHTTPSHandler)
 
 
 # Direct connections only: an inherited HTTP(S) proxy would see the request (and any bearer token)
 # even for a loopback URL, so proxies from the environment are never used. Name resolution is
 # bounded by each request's deadline (see resolve_bounded).
-OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect,
-                                     BoundedHTTPHandler, BoundedHTTPSHandler)
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect, *BOUNDED_HANDLERS)
 
 
 def is_loopback(host: str) -> bool:

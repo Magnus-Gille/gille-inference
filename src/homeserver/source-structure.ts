@@ -24,6 +24,8 @@ export interface Token {
   conditional?: boolean;
   /** Python: the first token of a logical line that starts in column 0 (module scope). */
   col0?: boolean;
+  /** Python: an f-/t-string whose replacement fields hold code the lexer does not model. */
+  opaque?: boolean;
 }
 
 const CPP_PUNCT = ["::", "->", "<<=", ">>=", "...", "&&", "||", "==", "!=", "<=", ">=", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="];
@@ -484,6 +486,8 @@ function layerReadAt(tokens: Token[], j: number, end: number, callee: string, de
  */
 export function hasCall(tokens: CppTokens, body: TokenRange, callee: string): boolean {
   const stack: number[] = [];
+  // Each body's opening brace is classified once (a rescan per assignment is quadratic).
+  const bodies = new Map<number, boolean>();
   for (let k = body.start; k < body.end; k++) {
     const t = tokens[k]!;
     if (t.kind === "op" && OPENERS.has(t.text)) {
@@ -498,7 +502,12 @@ export function hasCall(tokens: CppTokens, body: TokenRange, callee: string): bo
     const open = stack[0]!;
     const prev = tokens[k - 1]!.text;
     if (tokens[open]!.text !== "{" || tokens[open]!.conditional || !(prev === ";" || prev === "{" || prev === "}")) continue;
-    if (!functionBody(tokens, open, body.start)) continue;
+    let isFunction = bodies.get(open);
+    if (isFunction === undefined) {
+      isFunction = functionBody(tokens, open, body.start);
+      bodies.set(open, isFunction);
+    }
+    if (!isFunction) continue;
     const end = layerReadAt(tokens, k + 2, body.end, callee);
     if (end < 0 || tokens[end]?.text !== ";") continue;
     // Any conditional token from the body's `{` through the statement could remove a `;` or `}`
@@ -506,6 +515,17 @@ export function hasCall(tokens: CppTokens, body: TokenRange, callee: string): bo
     if (!anyConditional(tokens, open, end + 1) && noMacros(tokens, k, end)) return true;
   }
   return false;
+}
+
+/**
+ * True when every replacement field of an f-/t-string body is a plain name or attribute chain,
+ * optionally with `!r`/`!s`/`!a` and a format spec without nested fields (`{{`/`}}` are literal).
+ */
+function simpleReplacementFields(body: string): boolean {
+  const stripped = body.replace(/\{\{|\}\}/g, "");
+  const fields = stripped.match(/\{[^{}]*\}/g) ?? [];
+  if (stripped.replace(/\{[^{}]*\}/g, "").includes("{") || stripped.replace(/\{[^{}]*\}/g, "").includes("}")) return false;
+  return fields.every((field) => /^\{\s*[A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*\s*(?:![rsa])?(?::[^{}]*)?\}$/.test(field));
 }
 
 /**
@@ -573,7 +593,11 @@ export function lexPython(source: string): Token[] {
       }
       i = ok ? j + quote.length : j;
       const plain = ok && (prefix === "r" || (prefix === "" && !body.includes("\\")));
-      push({ kind: "str", text: "str", ...(plain ? { value: body } : {}) });
+      // An f-/t-string's replacement fields are code. Only plain names and attribute chains (with an
+      // optional conversion and format spec) are modelled; anything else (a call, a walrus, a
+      // subscript) marks the token opaque so the module is not proven (INFER-546).
+      const interpolated = /[ft]/.test(prefix) && !simpleReplacementFields(body);
+      push({ kind: "str", text: "str", ...(plain ? { value: body } : {}), ...(interpolated ? { opaque: true } : {}) });
       continue;
     }
     const name = /^[A-Za-z_][A-Za-z0-9_]*/.exec(source.slice(i, i + 256));
@@ -705,15 +729,17 @@ function newChainTargetsBefore(chain: AssignmentChain, k: number): string[] | nu
  * - the literal holds anything other than plain string keys and values;
  * - the module writes through the name, or through an alias bound from a logical line that
  *   mentions it (`alias = ... name ...`), by item assignment, `del`, or a mutating method;
- * - the module uses an assignment expression (`:=`), `global`/`nonlocal`, or reflective access
- *   (`setattr`, `globals()`, `vars()`, `exec`, ...) anywhere.
+ * - the module uses an assignment expression (`:=`), `global`/`nonlocal`, reflective access
+ *   (`setattr`, `globals()`, `vars()`, `exec`, ...), or an f-/t-string replacement field other than
+ *   a plain name or attribute chain, anywhere.
  */
 export function pythonDictLiteralValue(source: string, name: string, key: string): string | null {
   const tokens = lexPython(source);
   // INFER-546: forms that can bind or mutate a name without a plain assignment the alias scan
   // models (an assignment expression, a global/nonlocal declaration, reflective access) make the
   // whole module "not proven".
-  if (tokens.some((t) => (t.kind === "op" && t.text === ":=") || (t.kind === "name" && PYTHON_REFLECTIVE.has(t.text)))) return null;
+  if (tokens.some((t) => t.opaque === true || (t.kind === "op" && t.text === ":=")
+    || (t.kind === "name" && PYTHON_REFLECTIVE.has(t.text)))) return null;
   let assignment = -1;
   const tracked = new Set([name]);
   // First token of each token's simple statement (a logical line, split at top-level `;`),
