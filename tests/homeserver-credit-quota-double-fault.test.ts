@@ -68,10 +68,10 @@ let gatewayPort = 0;
 let stopGateway: (() => Promise<void>) | null = null;
 let keystore: typeof import("../src/homeserver/keystore.js");
 let quota: typeof import("../src/homeserver/quota.js");
-let askKey = "";
-let chatKey = "";
-let limitedKey = "";
 let dbPath = "";
+let keyCounter = 0;
+
+const LIMITS = { rpm: 1000, tpm: 1_000_000, dailyTokenBudget: 0, maxParallel: 2 };
 
 beforeAll(async () => {
   dbPath = join(mkdtempSync(join(tmpdir(), "hs-double-fault-")), "test.db");
@@ -105,10 +105,6 @@ beforeAll(async () => {
   delete process.env["HOMESERVER_MONITOR_API_KEYS"];
   keystore = await import("../src/homeserver/keystore.js");
   quota = await import("../src/homeserver/quota.js");
-  const limits = { rpm: 1000, tpm: 1_000_000, dailyTokenBudget: 0, maxParallel: 2 };
-  askKey = keystore.mintKey({ alias: "df-ask", tier: "owner", scope: "ask", creditLimit: 100_000 }, limits).plaintextKey;
-  chatKey = keystore.mintKey({ alias: "df-chat", tier: "guest", creditLimit: 100_000 }, limits).plaintextKey;
-  limitedKey = keystore.mintKey({ alias: "df-rpm", tier: "guest", creditLimit: 100_000 }, { ...limits, rpm: 0 }).plaintextKey;
   const gw = await import("../src/homeserver/gateway.js");
   const handle = await gw.startGateway();
   gatewayPort = handle.port;
@@ -129,7 +125,17 @@ beforeEach(() => {
   upstreamHits = 0;
 });
 
+/** A fresh credit-capped key per case, so no test depends on another's persisted balance. */
+function freshKey(kind: "ask" | "chat", limits: Partial<typeof LIMITS> = {}): { alias: string; key: string } {
+  const alias = `df-${kind}-${++keyCounter}`;
+  const spec = kind === "ask"
+    ? { alias, tier: "owner" as const, scope: "ask" as const, creditLimit: 100_000 }
+    : { alias, tier: "guest" as const, creditLimit: 100_000 };
+  return { alias, key: keystore.mintKey(spec, { ...LIMITS, ...limits }).plaintextKey };
+}
+
 const creditsUsed = (alias: string): number => keystore.listKeys().find((k) => k.alias === alias)!.creditsUsed;
+const balances = (alias: string) => ({ credits: creditsUsed(alias), ...quota.snapshotQuota(alias, LIMITS) });
 
 async function ask(key: string): Promise<void> {
   const res = await fetch(`http://127.0.0.1:${gatewayPort}/mcp`, {
@@ -151,64 +157,80 @@ async function chat(key: string): Promise<number> {
   return res.status;
 }
 
-describe("double store fault: quota write and credit refund both fail (INFER-531)", () => {
-  it("MCP ask leaves no credit debit and never dispatches", async () => {
-    fault.quota = true;
-    fault.refund = true;
-    await ask(askKey);
-    expect(fault.quotaCalls).toContain("df-ask"); // the request reached the injected quota fault
-    expect(upstreamHits).toBe(0);
-    expect(creditsUsed("df-ask")).toBe(0);
-  });
-
-  it("HTTP chat leaves no credit debit and never dispatches", async () => {
-    fault.quota = true;
-    fault.refund = true;
-    expect(await chat(chatKey)).toBeGreaterThanOrEqual(500);
-    expect(fault.quotaCalls).toContain("df-chat");
-    expect(upstreamHits).toBe(0);
-    expect(creditsUsed("df-chat")).toBe(0);
-  });
-
-  it("a quota refusal needs no refund write on either path", async () => {
-    fault.refund = true;
-    expect(await chat(limitedKey)).toBe(429);
-    expect(creditsUsed("df-rpm")).toBe(0);
-    expect(upstreamHits).toBe(0);
-  });
-
+describe("credit + quota reservation under store faults (INFER-531)", () => {
+  // The fresh-store variant (no daily table yet) is in homeserver-credit-quota-fresh-store.test.ts.
   it("an over-RPM capped key gets 429 without waiting on another writer's lock", async () => {
+    const { alias, key } = freshKey("chat", { rpm: 0 });
     const other = new Database(dbPath);
     other.exec("BEGIN IMMEDIATE");
     try {
       const started = Date.now();
-      expect(await chat(limitedKey)).toBe(429);
+      expect(await chat(key)).toBe(429);
       expect(Date.now() - started).toBeLessThan(2_000);
     } finally {
       other.exec("ROLLBACK");
       other.close();
     }
-    expect(fault.quotaCalls).not.toContain("df-rpm"); // refused before the write path
-    expect(creditsUsed("df-rpm")).toBe(0);
+    expect(fault.quotaCalls).not.toContain(alias); // refused before the write path
+    expect(creditsUsed(alias)).toBe(0);
   });
 
-  it("an admitted request still reconciles credits to real usage", async () => {
-    expect(await chat(chatKey)).toBe(200);
+  it("MCP ask: quota write and credit refund both fail, no debit and no dispatch", async () => {
+    const { alias, key } = freshKey("ask");
+    fault.quota = true;
+    fault.refund = true;
+    await ask(key);
+    expect(fault.quotaCalls).toContain(alias); // the request reached the injected quota fault
+    expect(upstreamHits).toBe(0);
+    expect(creditsUsed(alias)).toBe(0);
+  });
+
+  it("HTTP chat: quota write and credit refund both fail, no debit and no dispatch", async () => {
+    const { alias, key } = freshKey("chat");
+    fault.quota = true;
+    fault.refund = true;
+    expect(await chat(key)).toBeGreaterThanOrEqual(500);
+    expect(fault.quotaCalls).toContain(alias);
+    expect(upstreamHits).toBe(0);
+    expect(creditsUsed(alias)).toBe(0);
+  });
+
+  it("a daily-budget refusal inside the transaction rolls back the credit debit, on both paths", async () => {
+    fault.refund = true;
+    for (const kind of ["chat", "ask"] as const) {
+      // Fits credits and RPM/TPM, but the estimate exceeds a 50-token daily budget.
+      const { alias, key } = freshKey(kind, { dailyTokenBudget: 50 });
+      const before = balances(alias);
+      if (kind === "chat") expect(await chat(key)).toBe(429);
+      else await ask(key);
+      expect(fault.quotaCalls).toContain(alias); // refused by checkQuota inside the transaction
+      const after = balances(alias);
+      expect(after.credits).toBe(before.credits);
+      expect(after.dailyUsed).toBe(before.dailyUsed);
+      expect(after.rpmUsed).toBe(before.rpmUsed);
+    }
+    expect(upstreamHits).toBe(0);
+  });
+
+  it("an admitted request reconciles credits to real usage", async () => {
+    const { alias, key } = freshKey("chat");
+    const before = creditsUsed(alias);
+    expect(await chat(key)).toBe(200);
     expect(upstreamHits).toBe(1);
-    expect(creditsUsed("df-chat")).toBe(10);
+    expect(creditsUsed(alias) - before).toBe(10);
   });
 
   it("a failed COMMIT after admission restores credits, daily, RPM and TPM to their prior values", async () => {
+    const { alias, key } = freshKey("chat");
     // Seed an earlier admitted request; its event is reconciled to 10 tokens, unlike the estimate.
-    expect(await chat(chatKey)).toBe(200);
-    const limits = { rpm: 1000, tpm: 1_000_000, dailyTokenBudget: 0 } as Parameters<typeof quota.snapshotQuota>[1];
-    const before = { credits: creditsUsed("df-chat"), ...quota.snapshotQuota("df-chat", limits) };
+    expect(await chat(key)).toBe(200);
+    const before = balances(alias);
     const hitsBefore = upstreamHits;
     fault.commit = true;
-    expect(await chat(chatKey)).toBeGreaterThanOrEqual(500);
+    expect(await chat(key)).toBeGreaterThanOrEqual(500);
     fault.commit = false;
-    expect(fault.quotaCalls.filter((alias) => alias === "df-chat").length).toBe(2);
-    const after = { credits: creditsUsed("df-chat"), ...quota.snapshotQuota("df-chat", limits) };
+    expect(fault.quotaCalls.filter((a) => a === alias).length).toBe(2);
+    const after = balances(alias);
     expect(upstreamHits).toBe(hitsBefore);
     expect(after.credits).toBe(before.credits);
     expect(after.dailyUsed).toBe(before.dailyUsed);

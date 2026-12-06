@@ -104,8 +104,19 @@ export function dayKey(nowMs: number): string {
   return new Date(nowMs).toISOString().slice(0, 10); // UTC YYYY-MM-DD
 }
 
+/**
+ * Read-only: never creates the table, so a read (for a snapshot or an RPM/TPM refusal) does not
+ * need SQLite's writer lock on a fresh database (INFER-531). A missing table means no usage yet.
+ */
 function dailyUsed(alias: string, nowMs: number): number {
-  const row = quotaDb()
+  const db = getDb();
+  if (!initializedDatabases.has(db)) {
+    const table = db
+      .prepare(`SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'key_usage_daily'`)
+      .get();
+    if (table === undefined) return 0;
+  }
+  const row = db
     .prepare(`SELECT tokens FROM key_usage_daily WHERE alias = ? AND day = ?`)
     .get(alias, dayKey(nowMs)) as { tokens: number } | undefined;
   return row?.tokens ?? 0;
