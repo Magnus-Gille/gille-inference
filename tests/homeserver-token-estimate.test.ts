@@ -41,6 +41,28 @@ describe("chat prompt-token estimate (INFER-548)", () => {
     expect(estimateChatPromptTokens(plain)).toBeLessThan(IMAGE_TOKEN_ESTIMATE + 100);
   });
 
+  it("adding a remote image never lowers the estimate of escaped text (Codex round 3 of #554)", () => {
+    const cjk = "漢".repeat(8000);
+    const escape = (raw: string): string => raw.replace(/漢/g, "\\u6f22");
+    const textOnly = escape(body([{ type: "text", text: cjk }]));
+    const withImage = escape(body([
+      { type: "text", text: cjk },
+      { type: "image_url", image_url: { url: "https://example.invalid/cat.png" } },
+    ]));
+    expect(textOnly.length).toBeGreaterThan(48_000);
+    expect(estimateChatPromptTokens(withImage)).toBeGreaterThanOrEqual(estimateChatPromptTokens(textOnly) + IMAGE_TOKEN_ESTIMATE);
+  });
+
+  it("discounts a duplicated data URL only once per image part", () => {
+    const raw = body([
+      { type: "text", text: dataUrl },
+      { type: "image_url", image_url: { url: dataUrl } },
+    ]);
+    const est = estimateChatPromptTokens(raw);
+    expect(est).toBeGreaterThan(Math.ceil(dataUrl.length / 4));
+    expect(est).toBeLessThan(Math.ceil(dataUrl.length / 4) + IMAGE_TOKEN_ESTIMATE + 200);
+  });
+
   it("still counts a data URL placed in a text part as text", () => {
     const raw = body([{ type: "text", text: dataUrl }]);
     expect(estimateChatPromptTokens(raw)).toBe(Math.ceil(raw.length / 4));

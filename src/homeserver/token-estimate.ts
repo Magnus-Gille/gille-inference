@@ -65,13 +65,47 @@ export function imageFootprint(body: unknown): { images: number; dataUrls: numbe
 }
 
 /**
+ * Raw (as-sent) JSON length of the string tokens in `rawBody` that decode to one of `payloads`,
+ * matching each payload occurrence at most once. Only string tokens that start with `"data:` are
+ * decoded; any other spelling is simply not discounted, which can only over-count.
+ */
+function rawPayloadChars(rawBody: string, payloads: string[]): number {
+  const remaining = new Map<string, number>();
+  for (const payload of payloads) remaining.set(payload, (remaining.get(payload) ?? 0) + 1);
+  let discounted = 0;
+  let i = 0;
+  while (i < rawBody.length && remaining.size > 0) {
+    if (rawBody.charCodeAt(i) !== 0x22) { i++; continue; } // outside a string token
+    let end = i + 1;
+    while (end < rawBody.length) {
+      const c = rawBody.charCodeAt(end);
+      if (c === 0x5c) { end += 2; continue; } // backslash escape
+      if (c === 0x22) break;
+      end++;
+    }
+    if (rawBody.startsWith('"data:', i)) {
+      const token = rawBody.slice(i, end + 1);
+      let value: unknown;
+      try { value = JSON.parse(token); } catch { value = undefined; }
+      const left = typeof value === "string" ? remaining.get(value) : undefined;
+      if (typeof value === "string" && left !== undefined) {
+        discounted += token.length - 2; // the quotes stay counted as framing
+        if (left === 1) remaining.delete(value); else remaining.set(value, left - 1);
+      }
+    }
+    i = end + 1;
+  }
+  return discounted;
+}
+
+/**
  * Estimate prompt tokens for a chat body. Pass the already-parsed body when available; otherwise
  * the raw body is parsed here, and a body that is not JSON falls back to chars/4.
  *
- * A body without image parts keeps the raw chars/4 estimate. A body with image parts is measured
- * in one canonical representation, JSON.stringify of the parsed body with each data-URL payload
- * blanked, so the client's JSON serializer (for example escaping `/` as `\/` inside base64)
- * cannot change the estimate.
+ * Text is always measured as raw (as-sent) characters, exactly as for a body without images, so
+ * adding an image can never lower the estimate of the rest. Each discountable data-URL payload
+ * is subtracted in its own raw spelling, so the client's escaping inside the base64 (for example
+ * `/` as `\/`) cannot change the estimate either.
  */
 export function estimateChatPromptTokens(rawBody: string, parsed?: unknown): number {
   let body = parsed;
@@ -84,10 +118,7 @@ export function estimateChatPromptTokens(rawBody: string, parsed?: unknown): num
   }
   const { images, payloads } = footprint(body);
   if (images === 0) return Math.ceil(rawBody.length / CHARS_PER_TOKEN);
-  const blanked = new Map<Record<string, unknown>, string>();
-  for (const { holder, key } of payloads) blanked.set(holder, key);
-  const canonical = JSON.stringify(body, function (this: unknown, key: string, value: unknown): unknown {
-    return blanked.get(this as Record<string, unknown>) === key ? "" : value;
-  });
-  return Math.ceil(canonical.length / CHARS_PER_TOKEN) + images * IMAGE_TOKEN_ESTIMATE;
+  const values = payloads.map(({ holder, key }) => holder[key] as string);
+  const textChars = Math.max(0, rawBody.length - rawPayloadChars(rawBody, values));
+  return Math.ceil(textChars / CHARS_PER_TOKEN) + images * IMAGE_TOKEN_ESTIMATE;
 }
