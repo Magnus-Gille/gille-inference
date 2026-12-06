@@ -62,39 +62,6 @@ describe.skipIf(process.platform !== "linux")("blind context in global mode (INF
     expect(result.text).not.toContain(`===== FILE: ${join(root, "a", "f.txt")} =====`);
   });
 
-  it.each([
-    ["a dangling alias", (_root: string) => "/nonexistent-target.txt"],
-    ["an alias to an oversized file", (root: string) => {
-      writeFileSync(join(root, "big.txt"), "x".repeat(2048));
-      return join(root, "big.txt");
-    }],
-  ])("never echoes a credential-shaped name in an earlier refusal: %s", (_label, target) => {
-    const root = tmpRoot();
-    const tokenName = ["ghp", "_", "B".repeat(36)].join("");
-    const alias = join(root, `${tokenName}.txt`);
-    symlinkSync(target(root), alias);
-    const result = expandBlindContext([alias], { roots: [root], maxFileBytes: 1024, maxTotalBytes: 4096 });
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.error).toMatchObject({ code: "sensitive_path", path: null });
-    expect(JSON.stringify(result.error)).not.toContain(tokenName);
-  });
-
-  it("refuses a credential-shaped alias name that points to an ordinarily named file", () => {
-    const root = tmpRoot();
-    writeFileSync(join(root, "plain.txt"), "plain content");
-    const tokenName = ["ghp", "_", "A".repeat(36)].join("");
-    const alias = join(root, `${tokenName}.txt`);
-    symlinkSync(join(root, "plain.txt"), alias);
-    const result = expandBlindContext([alias], { roots: [root], ...CAPS });
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.error.code).toBe("sensitive_path");
-    // The refusal never echoes the credential-shaped name.
-    expect(result.error.path).toBeNull();
-    expect(JSON.stringify(result.error)).not.toContain(tokenName);
-  });
-
   it("gives a key the uniform refusal for a credential-named target outside its grant", (ctx) => {
     // Key mode refuses a group/world-writable ancestor (sticky /tmp included), so this fixture lives
     // under the checkout, like tests/homeserver-ask-scope-files.test.ts.
@@ -141,5 +108,42 @@ describe.skipIf(process.platform !== "linux")("blind context in global mode (INF
     if (renamed.ok) return;
     expect(renamed.error.code).toBe("outside_roots");
     expect(JSON.stringify(renamed.error)).not.toContain("renamed-elsewhere");
+  });
+});
+
+// The credential-name refusal happens before any descriptor is opened, so it needs no /proc and runs
+// on every platform.
+describe("credential-shaped alias names in global mode (INFER-533)", () => {
+  it.each([
+    ["a dangling alias", (_root: string) => "/nonexistent-target.txt"],
+    ["an alias to an oversized file", (root: string) => {
+      writeFileSync(join(root, "big.txt"), "x".repeat(2048));
+      return join(root, "big.txt");
+    }],
+  ])("never echoes a credential-shaped name in an earlier refusal: %s", (_label, target) => {
+    const root = tmpRoot();
+    const tokenName = ["ghp", "_", "B".repeat(36)].join("");
+    const alias = join(root, `${tokenName}.txt`);
+    symlinkSync(target(root), alias);
+    const result = expandBlindContext([alias], { roots: [root], maxFileBytes: 1024, maxTotalBytes: 4096 });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error).toMatchObject({ code: "sensitive_path", path: null });
+    expect(JSON.stringify(result.error)).not.toContain(tokenName);
+  });
+
+  it("refuses a credential-shaped alias name that points to an ordinarily named file", () => {
+    const root = tmpRoot();
+    writeFileSync(join(root, "plain.txt"), "plain content");
+    const tokenName = ["ghp", "_", "A".repeat(36)].join("");
+    const alias = join(root, `${tokenName}.txt`);
+    symlinkSync(join(root, "plain.txt"), alias);
+    const result = expandBlindContext([alias], { roots: [root], ...CAPS });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.code).toBe("sensitive_path");
+    // The refusal never echoes the credential-shaped name.
+    expect(result.error.path).toBeNull();
+    expect(JSON.stringify(result.error)).not.toContain(tokenName);
   });
 });

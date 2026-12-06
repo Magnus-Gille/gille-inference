@@ -358,6 +358,8 @@ describe("generic client entry points cannot bypass the guard", () => {
   it.each([
     ["carries data", { code: -32603, message: "Internal error", data: { results: [{ index: 0, text: "partial answer" }] } }],
     ["has another field", { code: -32603, message: "Internal error", results: [] }],
+    ["is a bare internal error (Codex r9)", { code: -32603, message: "Internal error after: partial answer" }],
+    ["is a bare invalid-params error (Codex r9)", { code: -32602, message: "Invalid params" }],
   ])("refuses an opt-out batch whose JSON-RPC error %s", async (_label, error) => {
     const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
     const s = stub({ advertised: true, echo: false, batchRpcError: error });

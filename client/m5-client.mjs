@@ -1147,11 +1147,17 @@ function contentCaptureToolCall(message) {
  */
 const BATCH_NOT_RUN_CODES = new Set(["invalid_request", "content_capture_unavailable"]);
 
-/** A JSON-RPC error object with only a numeric code and a string message: no room for results. */
+/**
+ * JSON-RPC errors the gateway returns before dispatching any tool: parse error, invalid request,
+ * method not found. Anything else (an internal error in particular) may follow work that ran.
+ */
+const PRE_DISPATCH_RPC_CODES = new Set([-32700, -32600, -32601]);
+
+/** A pre-dispatch JSON-RPC error with only a code and a string message: no room for results. */
 function isBareRpcError(error) {
   if (!error || typeof error !== "object" || Array.isArray(error)) return false;
   return Object.keys(error).every((key) => key === "code" || key === "message")
-    && typeof error.code === "number" && typeof error.message === "string";
+    && PRE_DISPATCH_RPC_CODES.has(error.code) && typeof error.message === "string";
 }
 
 /**
@@ -1159,9 +1165,10 @@ function isBareRpcError(error) {
  * without the marker must not be presented as suppressed: its content may have been captured.
  */
 function assertContentSuppressionConfirmed(toolName, response) {
-  // A bare JSON-RPC error (only a code and a message, as the gateway sends them) carries no
-  // content. An error with anything else, such as `data`, could carry results of tasks that ran,
-  // so it is unconfirmed. A success envelope whose result is not an object (a string, null,
+  // A bare pre-dispatch JSON-RPC error (parse error, invalid request, method not found; only a code
+  // and a message, as the gateway sends them) carries no content. Any other error, or one with
+  // anything else such as `data`, could follow or carry results of tasks that ran, so it is
+  // unconfirmed. A success envelope whose result is not an object (a string, null,
   // missing) cannot carry the confirmation, so it is unconfirmed too (INFER-533).
   if (response && typeof response === "object" && "error" in response && response.error) {
     if (isBareRpcError(response.error)) return;
