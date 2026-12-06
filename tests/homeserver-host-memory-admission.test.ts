@@ -680,7 +680,7 @@ describe("start leases (INFER-352, ADR-008)", () => {
     // a is ready: its memory is already out of MemAvailable, so its lease is held but not debited.
     const readyLogs: Record<string, unknown>[] = [];
     await admitHostMemoryWithLease(conf("shadow"), "b", { ...deps(leases, () => [{ model: "a", state: "ready" }], 85), log: (r) => readyLogs.push(r) });
-    expect(readyLogs[0]).toMatchObject({ leaseDebitBytes: 0 });
+    expect(readyLogs[0]).toMatchObject({ leaseDebitBytes: 0, suppressedLeaseBytes: 40 * GIB });
     expect(leases.active().map((l) => l.model)).toContain("a");
   });
 
@@ -841,8 +841,10 @@ describe("start leases (INFER-352, ADR-008)", () => {
     };
     const evicted = { ...deps(await setup(), () => [], 90), getRunning: snapshots(() => []) };
     expect((await admitHostMemoryWithLease(c, "b", evicted)).rejection).toMatchObject({ reason: "insufficient_memory" });
-    const unknown = { ...deps(await setup(), () => [], 90), getRunning: snapshots(() => { throw new Error("down"); }) };
+    const unknownLogs: Record<string, unknown>[] = [];
+    const unknown = { ...deps(await setup(), () => [], 90), getRunning: snapshots(() => { throw new Error("down"); }), log: (r: Record<string, unknown>) => unknownLogs.push(r) };
     expect((await admitHostMemoryWithLease(c, "b", unknown)).rejection).toMatchObject({ reason: "insufficient_memory" });
+    expect(unknownLogs[0]).toMatchObject({ revalidation: "failed" });
     // Still ready after the read: its memory is still in use, so the credit stands.
     const stillReady = { ...deps(await setup(), () => [], 90), getRunning: snapshots(() => [{ model: "r", state: "ready" }]) };
     expect((await admitHostMemoryWithLease(c, "b", stillReady)).rejection).toBeNull();

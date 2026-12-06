@@ -89,6 +89,12 @@ export interface HostMemoryDecision {
    * the snapshot does not show as `starting` or `ready` yet.
    */
   leaseDebitBytes: number | null;
+  /**
+   * Budgets of held leases not debited because their model showed `ready` (each model once). An
+   * allow that would not fit with this added rests on residency continuity that `/running` cannot
+   * prove (the same-id reload gap): gate C counts such allows (ADR-008).
+   */
+  suppressedLeaseBytes: number | null;
   projectedAvailableBytes: number | null;
   gttUsedBytes: number | null;
   gttTotalBytes: number | null;
@@ -210,6 +216,7 @@ export function decideHostMemoryAdmission(input: {
     evictionCreditBytes: null,
     inFlightDebitBytes: null,
     leaseDebitBytes: null,
+    suppressedLeaseBytes: null,
     projectedAvailableBytes: null,
     gttUsedBytes: memory?.gttUsedBytes ?? null,
     gttTotalBytes: memory?.gttTotalBytes ?? null,
@@ -253,9 +260,13 @@ export function decideHostMemoryAdmission(input: {
   // neither is counted again. Each model counts once, however many leases name it.
   const visible = new Set((running ?? []).filter((r) => r.state === "starting" || r.state === "ready").map((r) => r.model));
   const leased = new Map<string, number>();
+  const suppressed = new Map<string, number>();
   for (const lease of leases) {
     if (lease.model === requestedModel || inFlight.has(lease.model)) continue;
-    if (visible.has(lease.model) && lease.afterSnapshot !== true) continue;
+    if (visible.has(lease.model) && lease.afterSnapshot !== true) {
+      suppressed.set(lease.model, config.modelBudgetBytes.get(lease.model) ?? 0);
+      continue;
+    }
     leased.set(lease.model, config.modelBudgetBytes.get(lease.model) ?? 0);
   }
   let leaseDebit = 0;
@@ -270,6 +281,7 @@ export function decideHostMemoryAdmission(input: {
     evictionCreditBytes: credit,
     inFlightDebitBytes: debit,
     leaseDebitBytes: leaseDebit,
+    suppressedLeaseBytes: [...suppressed.entries()].filter(([m]) => !leased.has(m)).reduce((sum, [, bytes]) => sum + bytes, 0),
     projectedAvailableBytes: projected,
   };
   // A concurrent start whose cost is undeclared cannot be debited, so nothing proves this start
@@ -793,10 +805,14 @@ export async function admitHostMemoryWithLease(
       // snapshots and the leases.
       let creditRunning: RunningSnapshotEntry[] | null | undefined;
       let debitRunning = running;
+      // Content-free status of the recheck, so calibration can tell a conservative refusal after a
+      // failed recheck from measured memory pressure (Codex round 12).
+      let revalidation: "ok" | "failed" | "not_needed" = "not_needed";
       const creditable = (running ?? []).filter((r) => r.model !== model && r.state === "ready");
       if (memory !== null && creditable.length > 0) {
         try {
           const after = await withDeadline((signal) => deps.getRunning(signal), remainingMs(), "residency revalidation");
+          revalidation = "ok";
           const stillReady = new Set(after.filter((r) => r.state === "ready").map((r) => r.model));
           creditRunning = creditable.filter((r) => stillReady.has(r.model));
           // A model that is starting, or already ready, in the second snapshot but was neither in the
@@ -812,6 +828,7 @@ export async function admitHostMemoryWithLease(
           const kept = (running ?? []).filter((r) => r.state !== "ready" || stillReady.has(r.model));
           debitRunning = [...kept, ...[...appeared].map((m) => ({ model: m, state: "starting" }) as RunningSnapshotEntry)];
         } catch {
+          revalidation = "failed";
           creditRunning = [];
           // Nothing proves the first snapshot's ready rows still hold.
           debitRunning = running === null ? null : running.filter((r) => r.state !== "ready");
@@ -840,6 +857,7 @@ export async function admitHostMemoryWithLease(
           ...decision,
           ...(residencyError !== undefined ? { residencyError } : {}),
           ...(memoryError !== undefined ? { memoryError } : {}),
+          revalidation,
           // Distinct leased models behind this decision (both samples plus leases granted meanwhile).
           activeLeases: new Set(decisionLeases.map((lease) => lease.model)).size,
           enforced,

@@ -1040,7 +1040,9 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    model without a declared reclaim estimate gives no credit. Concurrent starts (INFER-352): the full
    budget of every *other* model the snapshot shows `starting` is debited (`inFlightDebitBytes`).
    Starts this gateway admitted that `/running` does not show yet hold a per-request *start lease*
-   whose model budget is debited too (`leaseDebitBytes`, part of `inFlightDebitBytes`; ADR-008). One
+   whose model budget is debited too (`leaseDebitBytes`, part of `inFlightDebitBytes`; ADR-008;
+   held leases not debited because their model shows `ready` are logged as `suppressedLeaseBytes`,
+   and the residency recheck as `revalidation`). One
    decision mutex covers the observations, the decision and lease creation. A lease ends when the
    backend answers the request (or the request leaves before dispatch; a call that fails after
    dispatch keeps it, since the start may be queued) or at the call timeout plus 30 s; a lease

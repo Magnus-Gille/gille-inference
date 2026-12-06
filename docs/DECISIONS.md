@@ -230,12 +230,20 @@ observation failure even after a long queue wait. **Round 11 (supersedes the ret
 observation never ends a lease, because it cannot show that a particular unanswered request was
 served (a request that joined a start, or one whose residency read failed, could still reload the
 model after an eviction). Every forwarded request holds a lease until its own answer, a proven
-pre-send failure, or the deadline; a lease is simply not debited while `/running` shows its model
-`starting` or `ready`, and each model is debited once. WHY NOT keep retirement for the common
+pre-send failure, or the deadline; a lease is not debited while `/running` shows its model
+`starting` or `ready` (except a shadow lease issued after the snapshot was requested, which that
+snapshot cannot speak for), and each model is debited once. WHY NOT keep retirement for the common
 case: every variant Codex reviewed (rounds 9–11) left an ordering where retirement erased an
 unanswered request. Cost: one in-memory entry per in-flight request; an ambiguous post-dispatch
-failure can over-debit its model for at most the call timeout plus 30 s, and only while that model
-is absent from `/running` (conservative).
+failure can over-debit its model for at most the call timeout plus 30 s, while that model is
+absent from `/running` or the residency recheck fails (conservative; the log's `revalidation`
+field says `failed` in the second case, so calibration can tell it from measured pressure).
+**The same-id reload gap (above) also affects lease suppression, not only eviction credit
+(Codex round 12):** if both reads show a model `ready` but the memory sample fell between its
+eviction and reload, a held lease for it is suppressed and the decision can `fit` with zero eviction
+credit. Gate C evidence must therefore count allows that depended on suppressing a held lease for a
+`ready` model (logged as `suppressedLeaseBytes`), as well as allows decided by eviction credit; the residency generation remains the
+enforce prerequisite.
 **Known gap, blocks enforce (not shadow):** `/running` exposes no residency generation, so a
 resident evicted and reloaded under the same model id between the two reads looks continuously
 `ready` and its reclaim is credited against memory it no longer frees. Closing it needs a
