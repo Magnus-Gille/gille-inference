@@ -36,6 +36,7 @@ sys.path.insert(0, os.path.join(REPO, "gate-d"))
 from gate_d_corpus import (  # noqa: E402
     ExternalCorpusError,
     SpecialWorkspaceFile,
+    TaskIntegrityError,
     external_root,
     scope_violations,
     external_tasks,
@@ -68,6 +69,9 @@ if external:
         ext_manifest = load_external_manifest(Path(TASKS))
         identities = verified_identities(Path(TASKS), ext_manifest)
         task_ids = external_tasks(Path(TASKS), ext_manifest, include_holdout, identities)
+    except TaskIntegrityError as error:
+        # The same exit as run.sh for a corpus that fails its integrity check (Codex review of #552).
+        parser.exit(9, f"error: {error}\n")
     except (ExternalCorpusError, OSError) as error:
         parser.error(str(error))
     if not task_ids:

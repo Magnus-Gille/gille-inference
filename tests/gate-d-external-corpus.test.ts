@@ -935,7 +935,7 @@ sys.exit(1)
   });
 });
 
-it("loads TypeScript from the validated toolchain, never a nested gate-d/node_modules (Codex review of #552)", () => {
+it("refuses a nested gate-d/node_modules instead of loading it (Codex review of #552)", () => {
   // A verifier bundle whose gate-d/ holds its own typescript: a bare import would bind that one.
   const bundle = tmp("gd-ext-bundle-");
   mkdirSync(join(bundle, "gate-d", "node_modules", "typescript"), { recursive: true });
@@ -949,7 +949,9 @@ it("loads TypeScript from the validated toolchain, never a nested gate-d/node_mo
   const r = spawnSync(process.execPath, [join(bundle, "gate-d", "io-gate.mjs"), join(bundle, "node_modules"), seed, seed], {
     encoding: "utf8",
   });
-  expect(r.status, r.stderr).toBe(0);
+  // Exit 2 (setup error, a runner failure): check.sh's helpers would bind that nested compiler.
+  expect(r.status, r.stderr).toBe(2);
+  expect(r.stderr).toContain("shadow the pinned toolchain");
   expect(existsSync(marker)).toBe(false);
 });
 
@@ -1103,8 +1105,11 @@ s.serve_forever()
     const server = join(home, "gw.py");
     writeFileSync(server, `import http.server, json, sys
 diff = open(sys.argv[1]).read()
-replies = {"code_loop_start": {"work_id": "w1"}, "code_loop_status": {"status": "done"},
-           "code_loop_result": {"status": "done", "diff": diff, "summary": "stub"}}
+# Shaped like the gateway's real responses (CODE_LOOP_START_OUTPUT_SCHEMA): a cl- work id and the
+# terminal status "completed".
+replies = {"code_loop_start": {"work_id": "cl-stub-0001", "status": "running"},
+           "code_loop_status": {"status": "completed"},
+           "code_loop_result": {"status": "completed", "diff": diff, "summary": "stub"}}
 class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -1185,13 +1190,15 @@ s.serve_forever()
     expect(board.stdout).toContain('"completed": 0');
   });
 
-  it("a non-UTF-8 file name in a task is an integrity refusal, not a crash (Codex review of #552)", () => {
+  it("a non-UTF-8 file name in a task is an integrity refusal, not a crash (Codex review of #552)", (ctx) => {
     const repo = fixtureRepo();
     const root = corpus();
     const made = spawnSync("python3", ["-c", "import os,sys; open(os.path.join(os.fsencode(sys.argv[1]), b'bad\\xff.ts'), 'wb').close()",
       join(root, TASK_A, "repo")], { encoding: "utf8" });
-    // Some filesystems (macOS APFS) reject such a name outright; then there is nothing to test here.
-    if (made.status !== 0) return;
+    // Some filesystems (macOS APFS) reject such a name with EILSEQ: skip visibly there; any other
+    // setup failure fails the test.
+    if (made.status !== 0 && /Illegal byte sequence|Errno (84|92)/.test(made.stderr)) ctx.skip();
+    expect(made.status, made.stderr).toBe(0);
     const r = codeLoop(repo, ["--tasks-root", root, "--list-tasks"]);
     expect(r.status).not.toBe(0);
     expect(r.stderr).not.toContain("Traceback");
@@ -1209,13 +1216,13 @@ s.serve_forever()
     writeFileSync(join(home, ".scout-maintenance.env"), "KEY=hs_owner_test\n");
     // Port 9 (discard) is never reached: the task is refused first.
     const r = codeLoop(repo, ["--tasks-root", root, TASK_A], { HOME: home, GATE_D_CL_GATEWAY: "http://127.0.0.1:9/mcp" });
-    // Refused while the corpus is loaded at startup, before any task or remote work.
-    expect(r.status, r.stderr).not.toBe(0);
+    // Refused as an integrity failure (exit 9, as run.sh) while the corpus loads, before any work.
+    expect(r.status, r.stderr).toBe(9);
     expect(r.stderr).toContain("'edit' must be a list of paths");
     // run.sh refuses it through the same check, before the arm.
     const { bin, log } = fakeBin(root);
     const shell = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
-    expect(shell.res.status).not.toBe(0);
+    expect(shell.res.status).toBe(9);
     expect(shell.res.stderr).toContain("'edit' must be a list of paths");
     expect(calls(log).length).toBe(0);
   });

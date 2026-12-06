@@ -38,6 +38,15 @@ for (const [label, dir] of [["seed repo", seed], ["workdir", work]]) {
     setupError(`${label} ${dir} is unreadable (${error instanceof Error ? error.message : error})`);
   }
 }
+// A node_modules beside the verifier would give check.sh's helpers (bare `typescript` imports) a
+// different compiler than this gate loads: refuse that layout before any grading (Codex review of #552).
+try {
+  if (statSync(fileURLToPath(new URL("./node_modules", import.meta.url)), { throwIfNoEntry: false })) {
+    setupError("a node_modules beside the verifier would shadow the pinned toolchain for check.sh's helpers");
+  }
+} catch (error) {
+  setupError(`cannot inspect the verifier directory (${error instanceof Error ? error.message : error})`);
+}
 let TOOLCHAIN;
 try {
   TOOLCHAIN = realpathSync(toolchain);
