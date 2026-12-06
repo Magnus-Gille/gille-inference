@@ -89,6 +89,7 @@ async function call(
     controller?: AdmissionController;
     hostMemory?: Parameters<typeof runTokenize>[1]["hostMemoryAdmission"];
     inflight?: ReturnType<typeof makeInflight>;
+    clientClosed?: AbortSignal;
   } = {},
 ) {
   const inflight = options.inflight ?? makeInflight();
@@ -99,6 +100,7 @@ async function call(
     controller,
     hostMemoryAdmission: options.hostMemory,
     inflight,
+    ...(options.clientClosed ? { clientClosed: options.clientClosed } : {}),
   });
   return { result, controller, inflight };
 }
@@ -209,7 +211,7 @@ describe("runTokenize native backend contract", () => {
     } });
     expect(vi.mocked(fetch)).toHaveBeenCalledWith(
       `${BASE_URL.replace(/\/v1$/, "")}/upstream/${encodeURIComponent(MODEL)}/tokenize`,
-      expect.objectContaining({ method: "POST", redirect: "error", body: JSON.stringify({ content: "hello", add_special: false, parse_special: false, with_pieces: true }) }),
+      expect.objectContaining({ method: "POST", redirect: "manual", body: JSON.stringify({ content: "hello", add_special: false, parse_special: false, with_pieces: true }) }),
     );
     expect(mockedRecordUsage).toHaveBeenCalledWith(principal.alias, 0, expect.any(Number), expect.anything());
   });
@@ -325,6 +327,28 @@ describe("runTokenize native backend contract", () => {
     const { result } = await call();
     expect(result).toMatchObject({ isError: true, meta: { m5_code: "invalid_tokenizer_response" } });
     expect(result.text).not.toContain("x");
+  });
+
+  it("maps a redirect answer to an unavailable backend and releases the start lease (INFER-352)", async () => {
+    const release = vi.fn();
+    mockedAdmitHostMemory.mockResolvedValue({ rejection: null, lease: { model: MODEL, release } });
+    vi.mocked(fetch).mockResolvedValue(new Response(null, { status: 307, headers: { location: "http://internal-host/x" } }));
+    const { result } = await call();
+    expect(result).toMatchObject({ isError: true, meta: { m5_code: "upstream_unavailable" } });
+    expect(result.text).not.toContain("internal-host");
+    expect(release).toHaveBeenCalled();
+  });
+
+  it("does not dispatch for a caller that left during admission, and releases its lease (INFER-352)", async () => {
+    const release = vi.fn();
+    mockedAdmitHostMemory.mockResolvedValue({ rejection: null, lease: { model: MODEL, release } });
+    const gone = new AbortController();
+    gone.abort();
+    const { result, inflight } = await call(undefined, { clientClosed: gone.signal });
+    expect(result).toMatchObject({ isError: true, meta: { m5_code: "client_closed" } });
+    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalled();
+    expect(inflight.current("tokenize-test")).toBe(0);
   });
 
   it("maps rejected redirects to an unavailable backend without echoing details", async () => {

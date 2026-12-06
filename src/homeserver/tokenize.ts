@@ -43,6 +43,8 @@ interface TokenizeContext {
   controller: AdmissionController;
   hostMemoryAdmission?: HostMemoryAdmissionDeps;
   inflight: { inc(alias: string): void; dec(alias: string): void; current(alias: string): number };
+  /** INFER-352: aborted when the client has gone; checked after memory admission. */
+  clientClosed?: AbortSignal;
 }
 type ToolResult = { text: string; isError: boolean; structuredContent?: unknown; meta?: Record<string, unknown>; trace?: { traceOutcome: string; traceErrorClass?: string } };
 function failure(code: string, text: string, retryable = false, retryAfterSeconds?: number): ToolResult {
@@ -104,16 +106,24 @@ export async function runTokenize(args: Record<string, unknown>, ctx: TokenizeCo
     const memory = admission.rejection;
     startLease = admission.lease;
     if (memory !== null) return failure("server_busy", "Model memory admission refused tokenization.", true, memory.retryAfterSeconds ?? undefined);
+    // A caller that left during admission is not dispatched (the finally releases the lease).
+    if (ctx.clientClosed?.aborted === true) return failure("client_closed", "Not run: the client disconnected during admission.");
     const origin = (process.env["LLAMASWAP_BASE_URL"] || cfg.lmStudioBaseUrl.replace(/\/v1\/?$/, "")).replace(/\/$/, "");
     // The native endpoint may cold-load the model before returning tokens. Use the
     // configured upstream deadline rather than cutting healthy model starts short.
     timer = setTimeout(() => abort.abort(), cfg.callTimeoutMs);
     dispatched = true;
     const response = await dispatchHoldingLease(startLease, () => fetch(`${origin}/upstream/${encodeURIComponent(model)}/tokenize`, {
-      method: "POST", redirect: "error", signal: abort.signal,
+      // "manual": a redirect is still never followed, but it arrives as an HTTP answer, so the
+      // start lease is released and the 3xx is mapped below (INFER-352).
+      method: "POST", redirect: "manual", signal: abort.signal,
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ content: text, add_special: false, parse_special: false, with_pieces: true }),
     }));
+    if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+      await response.body?.cancel().catch(() => undefined);
+      return failure("upstream_unavailable", "The tokenizer backend is unavailable.", true);
+    }
     if (response.status === 404 || response.status === 405 || response.status === 501) {
       return failure("tokenizer_unsupported", "The selected model or its native tokenizer endpoint is unavailable. No token count was estimated.");
     }

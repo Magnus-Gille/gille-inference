@@ -477,7 +477,8 @@ const processStartLeases = new StartLeaseRegistry();
 /**
  * Dispatch the backend call that may start a leased model (INFER-352). The lease ends only when the
  * backend's HTTP answer arrives, when building the call throws before anything was sent, or when
- * the connection is refused. Any other rejected call (client gone, timeout, reset) keeps it: llama-swap may already have accepted the
+ * the call fails in a way that proves nothing was sent (refused or unreachable connection, invalid
+ * URL, connect timeout). Any other rejected call (client gone, timeout, reset) keeps it: llama-swap may already have accepted the
  * start, so the lease waits for `ready` or its deadline.
  */
 export function dispatchHoldingLease<T>(lease: StartLease | null, dispatch: () => Promise<T>): Promise<T> {
@@ -494,16 +495,29 @@ export function dispatchHoldingLease<T>(lease: StartLease | null, dispatch: () =
       return value;
     },
     (err: unknown) => {
-      // A refused connection proves nothing reached the backend.
-      if (connectionRefused(err)) lease?.release();
+      // A failure that proves nothing reached the backend ends the lease; ambiguous ones keep it.
+      if (provenNotSent(err)) lease?.release();
       throw err;
     },
   );
 }
 
-function connectionRefused(err: unknown): boolean {
-  const cause = (err as { cause?: { code?: unknown } } | null)?.cause;
-  return (cause?.code ?? (err as { code?: unknown } | null)?.code) === "ECONNREFUSED";
+/**
+ * Errors raised before a request byte could reach the backend: the connection was never made or
+ * the request could not even be formed. Resets, timeouts after connecting and aborts stay ambiguous.
+ */
+const NOT_SENT_CODES: ReadonlySet<string> = new Set([
+  "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "EADDRNOTAVAIL",
+  "UND_ERR_CONNECT_TIMEOUT", "ERR_INVALID_URL", "UND_ERR_INVALID_ARG",
+]);
+
+function provenNotSent(err: unknown): boolean {
+  const codeOf = (value: unknown): unknown => (value as { code?: unknown } | null)?.code;
+  const cause = (err as { cause?: unknown } | null)?.cause;
+  for (const code of [codeOf(err), codeOf(cause)]) {
+    if (typeof code === "string" && NOT_SENT_CODES.has(code)) return true;
+  }
+  return false;
 }
 
 /**

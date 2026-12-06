@@ -723,8 +723,13 @@ describe("start leases (INFER-352, ADR-008)", () => {
     expect(registry.size).toBe(0);
     await expect(dispatchHoldingLease(take(), async () => { throw new Error("aborted"); })).rejects.toThrow("aborted");
     expect(registry.size).toBe(1);
-    const refused = Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
-    await expect(dispatchHoldingLease(take(), async () => { throw refused; })).rejects.toThrow("fetch failed");
-    expect(registry.size).toBe(1);
+    for (const code of ["ECONNREFUSED", "ERR_INVALID_URL", "UND_ERR_CONNECT_TIMEOUT", "ENOTFOUND"]) {
+      const notSent = Object.assign(new TypeError("fetch failed"), { cause: { code } });
+      await expect(dispatchHoldingLease(take(), async () => { throw notSent; })).rejects.toThrow("fetch failed");
+      expect(registry.size, code).toBe(1);
+    }
+    const reset = Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } });
+    await expect(dispatchHoldingLease(take(), async () => { throw reset; })).rejects.toThrow("fetch failed");
+    expect(registry.size).toBe(2);
   });
 });

@@ -21,6 +21,8 @@ let runningModels: Array<{ model: string; state: string }> = [];
 let runningDelayMs = 0;
 let holdNextChat = false;
 let releaseHeldChat: (() => void) | null = null;
+let heldChatClosed: Promise<void> = Promise.resolve();
+let signalHeldChatClosed: (() => void) | null = null;
 let firstChatForwarded: Promise<void> = Promise.resolve();
 let signalFirstChatForwarded: (() => void) | null = null;
 let memory: HostMemoryReadResult = { ok: true, memory: snapshot(100, 10) };
@@ -59,6 +61,7 @@ function startUpstream(): Promise<void> {
         holdNextChat = false;
         signalFirstChatForwarded?.();
         signalFirstChatForwarded = null;
+        req.socket.once("close", () => signalHeldChatClosed?.());
         await new Promise<void>((resolve) => {
           releaseHeldChat = resolve;
         });
@@ -154,6 +157,9 @@ beforeEach(() => {
   runningDelayMs = 0;
   holdNextChat = false;
   releaseHeldChat = null;
+  heldChatClosed = new Promise<void>((resolve) => {
+    signalHeldChatClosed = resolve;
+  });
   firstChatForwarded = new Promise<void>((resolve) => {
     signalFirstChatForwarded = resolve;
   });
@@ -309,7 +315,10 @@ describe("HTTP chat host-memory admission (#350)", () => {
         // be starting big, so another model must still be refused.
         gone.abort();
         await first;
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        // Wait until the gateway's own upstream call has been torn down (the fake backend sees its
+        // request close), so the gateway has handled the rejection before the next admission.
+        await heldChatClosed;
+        await new Promise((resolve) => setImmediate(resolve));
         expect((await otherChat(port)).status).toBe(503);
         // Once /running shows big ready, its lease is retired and other fits again.
         runningModels = [{ model: "big", state: "ready" }];
@@ -368,6 +377,56 @@ describe("MCP ask host-memory admission (#350)", () => {
       }
       expect(chatCalls).toBe(0);
       expect(lookupKey(k.plaintextKey)!.creditsUsed).toBe(0);
+      expect(controller.snapshot().inflight).toBe(0);
+    } finally {
+      delete process.env["HOMESERVER_HOST_MEMORY_ADMISSION"];
+      delete process.env["HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB"];
+    }
+  });
+
+  it("a plain ask whose client left during admission is not dispatched and leaves no lease (INFER-352)", async () => {
+    process.env["HOMESERVER_HOST_MEMORY_ADMISSION"] = "enforce";
+    process.env["HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB"] = "big=60";
+    const { vi } = await import("vitest");
+    vi.resetModules();
+    const { loadConfig } = await import("../src/homeserver/config.js");
+    const { runChatCompletion } = await import("../src/homeserver/mcp.js");
+    const { AdmissionController } = await import("../src/homeserver/admission.js");
+    const { StartLeaseRegistry } = await import("../src/homeserver/host-memory-admission.js");
+    const { lookupKey, mintKey } = await import("../src/homeserver/keystore.js");
+    try {
+      memory = { ok: true, memory: snapshot(200, 190) };
+      const k = mintKey({ alias: "hostmem-mcp-gone", tier: "guest", creditLimit: 1_000_000 }, DEFAULTS);
+      const rec = lookupKey(k.plaintextKey)!;
+      const controller = new AdmissionController({ maxInflight: 2, ownerQueueMaxMs: 1000, retryAfterAtCapSeconds: 2 });
+      const leases = new StartLeaseRegistry();
+      const gone = new AbortController();
+      const r = await runChatCompletion(
+        {
+          alias: rec.alias,
+          tier: rec.tier,
+          modelAllowList: rec.modelAllowList,
+          limits: { rpm: rec.rpm, tpm: rec.tpm, dailyTokenBudget: rec.dailyTokenBudget },
+          maxParallel: rec.maxParallel,
+          keyHash: rec.keyHash,
+          creditLimit: rec.creditLimit,
+        },
+        loadConfig(),
+        controller,
+        { inc: () => {}, dec: () => {}, current: () => 0 },
+        { model: "big", messages: [{ role: "user", content: "hi" }], maxTokens: 8, clientClosed: gone.signal },
+        {
+          leases,
+          // The client leaves while residency is being observed.
+          getRunning: async () => { gone.abort(); return []; },
+          readMemory: async () => memory,
+          log: () => {},
+        },
+      );
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.code).toBe("client_closed");
+      expect(chatCalls).toBe(0);
+      expect(leases.size).toBe(0);
       expect(controller.snapshot().inflight).toBe(0);
     } finally {
       delete process.env["HOMESERVER_HOST_MEMORY_ADMISSION"];
