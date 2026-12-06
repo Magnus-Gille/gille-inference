@@ -204,12 +204,27 @@ export function snapshotQuota(
 
 // ─── Pre-admission check ─────────────────────────────────────────────────────────────
 
-export function checkQuota(
+/**
+ * The read-only part of checkQuota(): the RPM/TPM refusal it would return, or null when the
+ * in-memory windows admit the request. Writes nothing (pruning the window aside), so a caller can
+ * refuse an over-window request before taking SQLite's writer lock (INFER-531).
+ */
+export function quotaWindowRefusal(
   alias: string,
   limits: QuotaLimits,
   estTokens: number,
   now: number = Date.now()
-): QuotaDecision {
+): Extract<QuotaDecision, { ok: false }> | null {
+  const decision = windowDecision(alias, limits, estTokens, now);
+  return decision.refusal;
+}
+
+function windowDecision(
+  alias: string,
+  limits: QuotaLimits,
+  estTokens: number,
+  now: number,
+): { live: UsageEvent[]; snapshot: QuotaSnapshot; refusal: Extract<QuotaDecision, { ok: false }> | null } {
   const live = pruned(alias, now);
   const rpmUsed = live.length;
   const tpmUsed = live.reduce((s, e) => s + e.tokens, 0);
@@ -227,23 +242,24 @@ export function checkQuota(
 
   // RPM: 0 = block-all; otherwise this request must fit under the limit.
   if (limits.rpm === 0 || rpmUsed + 1 > limits.rpm) {
-    return {
-      ok: false,
-      reason: "rpm",
-      retryAfterSeconds: windowRetry(live, now),
-      snapshot,
-    };
+    return { live, snapshot, refusal: { ok: false, reason: "rpm", retryAfterSeconds: windowRetry(live, now), snapshot } };
   }
 
   // TPM: 0 = unlimited.
   if (limits.tpm > 0 && tpmUsed + estTokens > limits.tpm) {
-    return {
-      ok: false,
-      reason: "tpm",
-      retryAfterSeconds: windowRetry(live, now),
-      snapshot,
-    };
+    return { live, snapshot, refusal: { ok: false, reason: "tpm", retryAfterSeconds: windowRetry(live, now), snapshot } };
   }
+  return { live, snapshot, refusal: null };
+}
+
+export function checkQuota(
+  alias: string,
+  limits: QuotaLimits,
+  estTokens: number,
+  now: number = Date.now()
+): QuotaDecision {
+  const { snapshot, refusal } = windowDecision(alias, limits, estTokens, now);
+  if (refusal !== null) return refusal;
 
   // Daily (M1): reserve atomically, THEN check the post-reserve total. Reserving first closes the
   // check-then-act race two concurrent requests could otherwise win against a stale snapshot read.

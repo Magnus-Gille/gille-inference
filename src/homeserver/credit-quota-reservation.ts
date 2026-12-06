@@ -6,14 +6,24 @@
  * threw. If another writer held the lock through both the quota write and the refund, the refund
  * failed too and the key stayed debited for work that never ran.
  *
- * Here both happen inside one IMMEDIATE transaction. A quota refusal rolls the credit debit back
- * with the transaction, and a store fault anywhere (credit debit, daily reservation, commit)
+ * Refusals that need no write are decided first with read-only checks (credits that would not
+ * fit, then the in-memory RPM/TPM windows), so they never wait on SQLite's writer lock, and keys
+ * without a credit cap skip the transaction. Otherwise the credit debit and checkQuota() run
+ * inside one IMMEDIATE transaction. A daily-budget refusal rolls the credit debit back with the
+ * transaction, and a store fault anywhere (credit debit, daily reservation, commit)
  * leaves neither debit behind, because nothing was ever committed. No compensating write is
  * needed on any failure path.
  */
 import { getDb } from "../db.js";
-import { reserveCredits } from "./keystore.js";
-import { checkQuota, discardQuotaEvent, prepareQuotaStore, type QuotaDecision, type QuotaLimits } from "./quota.js";
+import { creditsWouldFit, reserveCredits } from "./keystore.js";
+import {
+  checkQuota,
+  discardQuotaEvent,
+  prepareQuotaStore,
+  quotaWindowRefusal,
+  type QuotaDecision,
+  type QuotaLimits,
+} from "./quota.js";
 
 type QuotaAdmitted = Extract<QuotaDecision, { ok: true }>;
 type QuotaRefused = Extract<QuotaDecision, { ok: false }>;
@@ -41,18 +51,30 @@ class Refused extends Error {
 }
 
 export function reserveCreditsAndQuota(request: CreditQuotaRequest): CreditQuotaOutcome {
+  const now = request.now ?? Date.now();
+  const chargeCredits = request.keyHash !== null && request.creditLimit > 0;
+  // Keep 402 ahead of 429, as before: a read-only credit probe (the debit itself is below).
+  if (chargeCredits && !creditsWouldFit(request.keyHash!, request.estTokens)) return { ok: false, reason: "credits" };
+  // RPM/TPM refusals are decided from the in-memory windows: refuse them before taking SQLite's
+  // writer lock, so an over-window request never waits on another writer (Codex review of #555).
+  const windowRefusal = quotaWindowRefusal(request.alias, request.limits, request.estTokens, now);
+  if (windowRefusal !== null) return { ok: false, reason: "quota", decision: windowRefusal };
+  // No credit debit to keep atomic: checkQuota() alone, exactly as before INFER-531.
+  if (!chargeCredits) {
+    const decision = checkQuota(request.alias, request.limits, request.estTokens, now);
+    return decision.ok ? { ok: true, creditReserved: false, decision } : { ok: false, reason: "quota", decision };
+  }
   const db = getDb();
   prepareQuotaStore();
   let admitted: QuotaAdmitted | null = null;
   const reserve = db.transaction((): CreditQuotaOutcome => {
-    const chargeCredits = request.keyHash !== null && request.creditLimit > 0;
-    if (chargeCredits && !reserveCredits(request.keyHash!, request.estTokens).ok) {
+    if (!reserveCredits(request.keyHash!, request.estTokens).ok) {
       throw new Refused({ ok: false, reason: "credits" });
     }
-    const decision = checkQuota(request.alias, request.limits, request.estTokens, request.now ?? Date.now());
+    const decision = checkQuota(request.alias, request.limits, request.estTokens, now);
     if (!decision.ok) throw new Refused({ ok: false, reason: "quota", decision });
     admitted = decision;
-    return { ok: true, creditReserved: chargeCredits, decision };
+    return { ok: true, creditReserved: true, decision };
   });
   try {
     return reserve.immediate();

@@ -3,6 +3,7 @@ import { createServer, type Server } from "node:http";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import Database from "better-sqlite3";
 import { initDb } from "../src/db.js";
 
 /**
@@ -11,14 +12,42 @@ import { initDb } from "../src/db.js";
  * (reconcileCredits) would also fail, on both MCP `ask` and HTTP chat.
  */
 
-const fault = vi.hoisted(() => ({ quota: false, refund: false }));
+const fault = vi.hoisted(() => ({ quota: false, refund: false, commit: false, quotaCalls: [] as string[] }));
 vi.mock("../src/homeserver/quota.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/homeserver/quota.js")>();
   return {
     ...actual,
     checkQuota: (...args: Parameters<typeof actual.checkQuota>) => {
+      fault.quotaCalls.push(args[0]);
       if (fault.quota) throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
       return actual.checkQuota(...args);
+    },
+  };
+});
+// Commit-time failure: the transaction body completes (credits debited, quota admitted), then the
+// transaction throws at its end exactly like a failed COMMIT, so better-sqlite3 rolls it back.
+// Only a transaction that called checkQuota() fails.
+vi.mock("../src/db.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/db.js")>();
+  return {
+    ...actual,
+    getDb: () => {
+      const db = actual.getDb();
+      return new Proxy(db, {
+        get(target, prop) {
+          if (prop === "transaction") {
+            return (fn: (...args: unknown[]) => unknown) => target.transaction((...args: unknown[]) => {
+              const quotaCallsBefore = fault.quotaCalls.length;
+              const result = fn(...args);
+              // Fail only the transaction that admitted quota, not unrelated gateway writes.
+              if (fault.commit && fault.quotaCalls.length > quotaCallsBefore) throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+              return result;
+            });
+          }
+          const value = Reflect.get(target, prop, target) as unknown;
+          return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+        },
+      });
     },
   };
 });
@@ -42,9 +71,11 @@ let quota: typeof import("../src/homeserver/quota.js");
 let askKey = "";
 let chatKey = "";
 let limitedKey = "";
+let dbPath = "";
 
 beforeAll(async () => {
-  initDb(join(mkdtempSync(join(tmpdir(), "hs-double-fault-")), "test.db"));
+  dbPath = join(mkdtempSync(join(tmpdir(), "hs-double-fault-")), "test.db");
+  initDb(dbPath);
   upstream = createServer((req, res) => {
     if (req.method === "GET") {
       res.writeHead(200, { "content-type": "application/json" });
@@ -93,6 +124,8 @@ afterAll(async () => {
 beforeEach(() => {
   fault.quota = false;
   fault.refund = false;
+  fault.commit = false;
+  fault.quotaCalls = [];
   upstreamHits = 0;
 });
 
@@ -123,6 +156,7 @@ describe("double store fault: quota write and credit refund both fail (INFER-531
     fault.quota = true;
     fault.refund = true;
     await ask(askKey);
+    expect(fault.quotaCalls).toContain("df-ask"); // the request reached the injected quota fault
     expect(upstreamHits).toBe(0);
     expect(creditsUsed("df-ask")).toBe(0);
   });
@@ -131,6 +165,7 @@ describe("double store fault: quota write and credit refund both fail (INFER-531
     fault.quota = true;
     fault.refund = true;
     expect(await chat(chatKey)).toBeGreaterThanOrEqual(500);
+    expect(fault.quotaCalls).toContain("df-chat");
     expect(upstreamHits).toBe(0);
     expect(creditsUsed("df-chat")).toBe(0);
   });
@@ -142,10 +177,43 @@ describe("double store fault: quota write and credit refund both fail (INFER-531
     expect(upstreamHits).toBe(0);
   });
 
+  it("an over-RPM capped key gets 429 without waiting on another writer's lock", async () => {
+    const other = new Database(dbPath);
+    other.exec("BEGIN IMMEDIATE");
+    try {
+      const started = Date.now();
+      expect(await chat(limitedKey)).toBe(429);
+      expect(Date.now() - started).toBeLessThan(2_000);
+    } finally {
+      other.exec("ROLLBACK");
+      other.close();
+    }
+    expect(fault.quotaCalls).not.toContain("df-rpm"); // refused before the write path
+    expect(creditsUsed("df-rpm")).toBe(0);
+  });
+
   it("an admitted request still reconciles credits to real usage", async () => {
     expect(await chat(chatKey)).toBe(200);
     expect(upstreamHits).toBe(1);
     expect(creditsUsed("df-chat")).toBe(10);
+  });
+
+  it("a failed COMMIT after admission restores credits, daily, RPM and TPM to their prior values", async () => {
+    // Seed an earlier admitted request; its event is reconciled to 10 tokens, unlike the estimate.
+    expect(await chat(chatKey)).toBe(200);
+    const limits = { rpm: 1000, tpm: 1_000_000, dailyTokenBudget: 0 } as Parameters<typeof quota.snapshotQuota>[1];
+    const before = { credits: creditsUsed("df-chat"), ...quota.snapshotQuota("df-chat", limits) };
+    const hitsBefore = upstreamHits;
+    fault.commit = true;
+    expect(await chat(chatKey)).toBeGreaterThanOrEqual(500);
+    fault.commit = false;
+    expect(fault.quotaCalls.filter((alias) => alias === "df-chat").length).toBe(2);
+    const after = { credits: creditsUsed("df-chat"), ...quota.snapshotQuota("df-chat", limits) };
+    expect(upstreamHits).toBe(hitsBefore);
+    expect(after.credits).toBe(before.credits);
+    expect(after.dailyUsed).toBe(before.dailyUsed);
+    expect(after.rpmUsed).toBe(before.rpmUsed);
+    expect(after.tpmUsed).toBe(before.tpmUsed);
   });
 
   it("discardQuotaEvent drops only the named in-memory event", () => {
