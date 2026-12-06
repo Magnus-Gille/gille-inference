@@ -84,7 +84,9 @@ function ensureSchema(db: Database.Database): void {
       PRIMARY KEY (alias, day)
     );
   `);
-  initializedDatabases.add(db);
+  // DDL run inside a caller's transaction is undone if that transaction rolls back (for example
+  // a refused reserveCreditsAndQuota), so only remember the schema once it is outside one.
+  if (!db.inTransaction) initializedDatabases.add(db);
 }
 
 function quotaDb(): Database.Database {
@@ -93,12 +95,28 @@ function quotaDb(): Database.Database {
   return db;
 }
 
+/** Create the daily quota table, if needed, before a caller opens a transaction (INFER-531). */
+export function prepareQuotaStore(): void {
+  quotaDb();
+}
+
 export function dayKey(nowMs: number): string {
   return new Date(nowMs).toISOString().slice(0, 10); // UTC YYYY-MM-DD
 }
 
+/**
+ * Read-only: never creates the table, so a read (for a snapshot or an RPM/TPM refusal) does not
+ * need SQLite's writer lock on a fresh database (INFER-531). A missing table means no usage yet.
+ */
 function dailyUsed(alias: string, nowMs: number): number {
-  const row = quotaDb()
+  const db = getDb();
+  if (!initializedDatabases.has(db)) {
+    const table = db
+      .prepare(`SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'key_usage_daily'`)
+      .get();
+    if (table === undefined) return 0;
+  }
+  const row = db
     .prepare(`SELECT tokens FROM key_usage_daily WHERE alias = ? AND day = ?`)
     .get(alias, dayKey(nowMs)) as { tokens: number } | undefined;
   return row?.tokens ?? 0;
@@ -197,12 +215,27 @@ export function snapshotQuota(
 
 // ─── Pre-admission check ─────────────────────────────────────────────────────────────
 
-export function checkQuota(
+/**
+ * The read-only part of checkQuota(): the RPM/TPM refusal it would return, or null when the
+ * in-memory windows admit the request. Writes nothing (pruning the window aside), so a caller can
+ * refuse an over-window request before taking SQLite's writer lock (INFER-531).
+ */
+export function quotaWindowRefusal(
   alias: string,
   limits: QuotaLimits,
   estTokens: number,
   now: number = Date.now()
-): QuotaDecision {
+): Extract<QuotaDecision, { ok: false }> | null {
+  const decision = windowDecision(alias, limits, estTokens, now);
+  return decision.refusal;
+}
+
+function windowDecision(
+  alias: string,
+  limits: QuotaLimits,
+  estTokens: number,
+  now: number,
+): { live: UsageEvent[]; snapshot: QuotaSnapshot; refusal: Extract<QuotaDecision, { ok: false }> | null } {
   const live = pruned(alias, now);
   const rpmUsed = live.length;
   const tpmUsed = live.reduce((s, e) => s + e.tokens, 0);
@@ -220,23 +253,24 @@ export function checkQuota(
 
   // RPM: 0 = block-all; otherwise this request must fit under the limit.
   if (limits.rpm === 0 || rpmUsed + 1 > limits.rpm) {
-    return {
-      ok: false,
-      reason: "rpm",
-      retryAfterSeconds: windowRetry(live, now),
-      snapshot,
-    };
+    return { live, snapshot, refusal: { ok: false, reason: "rpm", retryAfterSeconds: windowRetry(live, now), snapshot } };
   }
 
   // TPM: 0 = unlimited.
   if (limits.tpm > 0 && tpmUsed + estTokens > limits.tpm) {
-    return {
-      ok: false,
-      reason: "tpm",
-      retryAfterSeconds: windowRetry(live, now),
-      snapshot,
-    };
+    return { live, snapshot, refusal: { ok: false, reason: "tpm", retryAfterSeconds: windowRetry(live, now), snapshot } };
   }
+  return { live, snapshot, refusal: null };
+}
+
+export function checkQuota(
+  alias: string,
+  limits: QuotaLimits,
+  estTokens: number,
+  now: number = Date.now()
+): QuotaDecision {
+  const { snapshot, refusal } = windowDecision(alias, limits, estTokens, now);
+  if (refusal !== null) return refusal;
 
   // Daily (M1): reserve atomically, THEN check the post-reserve total. Reserving first closes the
   // check-then-act race two concurrent requests could otherwise win against a stale snapshot read.
@@ -310,6 +344,18 @@ export function recordUsage(
        ON CONFLICT(alias, day) DO UPDATE SET tokens = tokens + excluded.tokens`
     )
     .run({ alias, day: dayKey(now), tokens: actualTokens });
+}
+
+/**
+ * Drop an admitted event from the in-memory RPM/TPM ring without touching the daily table. Only
+ * for a caller whose enclosing SQLite transaction (which held this event's daily reservation)
+ * failed to commit, so the daily debit was already rolled back (INFER-531).
+ */
+export function discardQuotaEvent(reservation: QuotaReservation): void {
+  const ring = windows.get(reservation.alias);
+  if (!ring) return;
+  const index = ring.findIndex((e) => e.id === reservation.eventId);
+  if (index >= 0) ring.splice(index, 1);
 }
 
 /** Test/ops hook: wipe all in-memory windows (daily table untouched). */

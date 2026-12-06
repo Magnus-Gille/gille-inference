@@ -1800,6 +1800,23 @@ describe("gateway spine — HTTP integration", () => {
     expect((await chat(guest.plaintextKey, { max_tokens: 99999 })).status).toBe(429);
   });
 
+  it("a large data-URL image is reserved at the per-image budget, not its base64 size (INFER-548)", async () => {
+    const guest = mintKey({ alias: "guest-vision", tier: "guest" }, { ...DEFAULTS, tpm: 20_000 });
+    const image = `data:image/png;base64,${"A".repeat(1_000_000)}`;
+    const res = await chat(guest.plaintextKey, {
+      messages: [{ role: "user", content: [
+        { type: "text", text: "describe" },
+        { type: "image_url", image_url: { url: image } },
+      ] }],
+    });
+    expect(res.status).toBe(200);
+    // A data URL hidden in a text part is still text and still hits the same TPM limit.
+    const disguised = await chat(guest.plaintextKey, {
+      messages: [{ role: "user", content: [{ type: "text", text: image }] }],
+    });
+    expect(disguised.status).toBe(429);
+  });
+
   it("a budgeted owner key keeps the ordinary max_tokens ceiling", async () => {
     const daily = mintKey({ alias: "owner-daily", tier: "owner" }, { ...DEFAULTS, dailyTokenBudget: 500_000 });
     expect((await chat(daily.plaintextKey, { max_tokens: 99999 })).status).toBe(200);
