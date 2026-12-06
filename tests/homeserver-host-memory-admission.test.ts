@@ -714,6 +714,50 @@ describe("start leases (INFER-352, ADR-008)", () => {
     expect(resident.lease).toBeNull();
   });
 
+  it("credits eviction only for residents still ready after the memory read", async () => {
+    const c = { mode: "enforce" as const, ...cfg({ a: 50, b: 55, r: 30 }, 10, { r: 30 }), retryAfterSeconds: 30 };
+    const setup = async () => {
+      const leases = new StartLeaseRegistry();
+      const a = await admitHostMemoryWithLease(c, "a", deps(leases, () => [], 100));
+      expect(a.rejection).toBeNull();
+      return leases;
+    };
+    // r is ready in the first snapshot, then evicted by a's start before the memory read: 90 GiB
+    // free already includes r's memory. Crediting it again would project 90 + 30 - 50 = 70 >= 65.
+    const snapshots = (second: () => Array<{ model: string; state: string }>) => {
+      let calls = 0;
+      return async () => (calls++ === 0 ? [{ model: "r", state: "ready" }] : second()) as never;
+    };
+    const evicted = { ...deps(await setup(), () => [], 90), getRunning: snapshots(() => []) };
+    expect((await admitHostMemoryWithLease(c, "b", evicted)).rejection).toMatchObject({ reason: "insufficient_memory" });
+    const unknown = { ...deps(await setup(), () => [], 90), getRunning: snapshots(() => { throw new Error("down"); }) };
+    expect((await admitHostMemoryWithLease(c, "b", unknown)).rejection).toMatchObject({ reason: "insufficient_memory" });
+    // Still ready after the read: its memory is still in use, so the credit stands.
+    const stillReady = { ...deps(await setup(), () => [], 90), getRunning: snapshots(() => [{ model: "r", state: "ready" }]) };
+    expect((await admitHostMemoryWithLease(c, "b", stillReady)).rejection).toBeNull();
+  });
+
+  it("bounds the decision-mutex wait by the admission deadline and never runs an expired decision", async () => {
+    const leases = new StartLeaseRegistry();
+    let unblock!: () => void;
+    const holder = leases.exclusive(() => new Promise<void>((resolve) => { unblock = resolve; }));
+    const getRunning = vi.fn(async () => [] as never);
+    const logs: Record<string, unknown>[] = [];
+    const waiting = { ...deps(leases), getRunning, observationTimeoutMs: 20, log: (r: Record<string, unknown>) => logs.push(r) };
+    const enforce = await admitHostMemoryWithLease(conf("enforce"), "a", waiting);
+    expect(enforce).toMatchObject({ rejection: { code: "insufficient_memory", reason: "admission_busy", retryAfterSeconds: 30 }, lease: null });
+    const shadow = await admitHostMemoryWithLease(conf("shadow"), "a", waiting);
+    expect(shadow.rejection).toBeNull();
+    expect(shadow.lease).not.toBeNull();
+    expect(logs.map((r) => r.reason)).toEqual(["admission_busy", "admission_busy"]);
+    unblock();
+    await holder;
+    shadow.lease!.release();
+    // The queue still advances, and neither expired waiter ran its decision.
+    expect((await admitHostMemoryWithLease(conf("enforce"), "a", { ...deps(leases), getRunning })).rejection).toBeNull();
+    expect(getRunning).toHaveBeenCalledTimes(1);
+  });
+
   it("a request joining a visible start holds a lease that survives an unavailable snapshot", async () => {
     const leases = new StartLeaseRegistry();
     const joined = await admitHostMemoryWithLease(conf("enforce"), "a", deps(leases, () => [{ model: "a", state: "starting" }], 85));

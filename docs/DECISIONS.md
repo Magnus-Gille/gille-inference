@@ -190,4 +190,15 @@ held only for the observations (≤750 ms) and the decision. **Why not reconcile
 released during the memory read (Codex round 1, P2):** the lease set is sampled before the memory
 read, so a lease released while the read runs is still debited. The opposite order could miss a
 start whose answer arrived but whose memory the sample predates, which under-counts. The
-over-count is bounded to one decision and errs on the safe side.
+over-count is bounded to one decision and errs on the safe side. **Eviction credit is revalidated (Codex round 5, P2):** a
+resident counted as reclaimable in the first snapshot may be evicted by a concurrent start before
+the memory read, and its memory is then already in MemAvailable. A second `/running` read after the
+memory read keeps credit only for residents still `ready`; if that read fails, no credit is given.
+This costs one extra observation, only on decisions that need a start and have a ready resident;
+the resident fast path is unchanged. WHY NOT read memory first: the lease set and residency must be
+sampled under the same order the lease rules rely on (above). **The mutex wait counts against the
+admission deadline (Codex round 5, P2):** otherwise a queue of starts stretches how long each
+request holds its admission slot. A waiter that does not get the mutex within the 750 ms deadline
+never runs its (stale) decision: `enforce` refuses it transiently (`admission_busy`, retry), and
+`shadow` lets it through holding a lease. WHY NOT give the wait its own budget: that only doubles
+the worst case instead of bounding it.

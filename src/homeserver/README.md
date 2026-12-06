@@ -1047,9 +1047,12 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    its model `ready`, or at the call timeout plus 30 s. Internal starters (code loop, orchestrator,
    review cascade, admin model load) take no lease yet. In `enforce`, a concurrent start of a model without
    a declared budget refuses with `503 insufficient_memory` (`inflight_budget_unknown`) until it
-   finishes. The two observations (residency,
-   then host memory) share one 750 ms deadline, because the check runs while the request holds an
-   admission slot; an expired observation is cancelled and counts as unavailable. A caller that
+   finishes. The wait for the decision mutex and the observations (residency, host memory, and a
+   residency recheck before any eviction credit) share one 750 ms deadline, because the check runs
+   while the request holds an admission slot; an expired observation is cancelled and counts as
+   unavailable, and a request that cannot get the mutex in time is refused in `enforce` with
+   `503 insufficient_memory` (`admission_busy`, retry later) or let through with a lease in `shadow`.
+   Only residents still `ready` after the memory read earn eviction credit. A caller that
    disconnects during the observation is not forwarded. The shared log carries only the gateway's canonical
    model label (`unknown` for an id the trusted catalogue does not list), never the raw requested
    string. GTT counters are

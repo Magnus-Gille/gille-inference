@@ -54,6 +54,7 @@ export type HostMemoryReason =
   | "host_memory_unknown"
   | "insufficient_memory"
   | "inflight_budget_unknown"
+  | "admission_busy"
   | "fits";
 
 export interface HostMemorySnapshot {
@@ -183,6 +184,12 @@ export function decideHostMemoryAdmission(input: {
   config: Pick<HostMemoryAdmissionConfig, "modelBudgetBytes" | "modelReclaimBytes" | "reserveBytes">;
   /** Live start leases, own model included (INFER-352). */
   leases?: readonly ActiveStartLease[];
+  /**
+   * Residents that may earn eviction credit: those still `ready` in a snapshot taken after the
+   * memory read. Defaults to `running`. A resident evicted between the snapshot and the memory
+   * read is already back in MemAvailable and must not be credited twice.
+   */
+  creditRunning?: Array<{ model: string; state: string }> | null;
 }): HostMemoryDecision {
   const { requestedModel, running, memory, config } = input;
   const leases = input.leases ?? [];
@@ -217,7 +224,7 @@ export function decideHostMemoryAdmission(input: {
   if (memory === null) return { ...base, outcome: "refuse", reason: "host_memory_unknown" };
 
   let credit = 0;
-  for (const r of running ?? []) {
+  for (const r of (input.creditRunning !== undefined ? input.creditRunning : running) ?? []) {
     if (r.model !== requestedModel && r.state === "ready") credit += config.modelReclaimBytes.get(r.model) ?? 0;
   }
   const usable = usableAvailable(memory);
@@ -425,12 +432,29 @@ export class StartLeaseRegistry {
 
   constructor(private readonly now: () => number = () => performance.now()) {}
 
-  /** Run `critical` with the decision mutex held. Waiters run in arrival order. */
-  async exclusive<T>(critical: () => Promise<T>): Promise<T> {
+  /**
+   * Run `critical` with the decision mutex held. Waiters run in arrival order. With `waitMs`, a
+   * waiter that does not get the mutex in time runs `expired` instead and never runs `critical`
+   * later; the queue behind it still advances once its predecessor finishes.
+   */
+  async exclusive<T>(critical: () => Promise<T>, waitMs?: number, expired?: () => T): Promise<T> {
     const previous = this.tail;
     let unlock!: () => void;
     this.tail = new Promise<void>((resolve) => { unlock = resolve; });
-    await previous;
+    if (waitMs !== undefined && expired !== undefined) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const got = await Promise.race([
+        previous.then(() => true),
+        new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), Math.max(0, waitMs)); }),
+      ]);
+      clearTimeout(timer);
+      if (!got) {
+        void previous.then(unlock);
+        return expired();
+      }
+    } else {
+      await previous;
+    }
     try {
       return await critical();
     } finally {
@@ -657,9 +681,37 @@ export async function admitHostMemoryWithLease(
   if (config.mode === "off") return { rejection: null, lease: null };
   const registry = deps.leases ?? processStartLeases;
   const ttlMs = deps.leaseTtlMs ?? DEFAULT_START_LEASE_TTL_MS;
+  // One deadline covers the mutex wait and the observations, so a queue of concurrent starts
+  // cannot stretch how long a request holds its admission slot (Codex round 5 on #553).
+  const budgetMs = deps.observationTimeoutMs ?? DEFAULT_OBSERVATION_TIMEOUT_MS;
+  const deadlineAt = Date.now() + budgetMs;
+  const remainingMs = (): number => Math.max(1, deadlineAt - Date.now());
+  const busy = (): HostMemoryAdmission => {
+    bestEffort(() => recordHostMemoryAdmission(config.mode, "refuse", "admission_busy"));
+    bestEffort(() =>
+      (deps.log ?? defaultLog)({
+        event: "host_memory_admission",
+        ts: new Date().toISOString(),
+        mode: config.mode,
+        model: logLabel === null ? "unknown" : safeModelLabel(logLabel),
+        outcome: "refuse",
+        reason: "admission_busy",
+        enforced: config.mode === "enforce",
+      }),
+    );
+    // Shadow lets the request through, so it holds a lease like any other possible start.
+    if (config.mode !== "enforce") return { rejection: null, lease: registry.acquire(model, ttlMs) };
+    return {
+      rejection: {
+        code: "insufficient_memory",
+        message: `Memory admission is busy with other model starts, so starting the model '${safeModelLabel(model)}' cannot be approved yet. Retry after ${config.retryAfterSeconds}s.`,
+        retryAfterSeconds: config.retryAfterSeconds,
+        reason: "admission_busy",
+      },
+      lease: null,
+    };
+  };
   return registry.exclusive(async () => {
-    const deadlineAt = Date.now() + (deps.observationTimeoutMs ?? DEFAULT_OBSERVATION_TIMEOUT_MS);
-    const remainingMs = (): number => Math.max(1, deadlineAt - Date.now());
 
     let running: RunningSnapshotEntry[] | null = null;
     let residencyError: string | undefined;
@@ -694,7 +746,22 @@ export async function admitHostMemoryWithLease(
       memoryError = errorText(err);
     }
 
-    const decision = decideHostMemoryAdmission({ requestedModel: model, running, memory, config, leases });
+    // Revalidate eviction credit after the memory read: a resident evicted in between (by a start
+    // outside this decision) is already counted in MemAvailable. Only residents still `ready` in
+    // a second snapshot earn credit; if it cannot be taken, none do (fail-conservative).
+    let creditRunning: RunningSnapshotEntry[] | null | undefined;
+    const creditable = (running ?? []).filter((r) => r.model !== model && r.state === "ready");
+    if (memory !== null && creditable.length > 0) {
+      try {
+        const after = await withDeadline((signal) => deps.getRunning(signal), remainingMs(), "residency revalidation");
+        const stillReady = new Set(after.filter((r) => r.state === "ready").map((r) => r.model));
+        creditRunning = creditable.filter((r) => stillReady.has(r.model));
+      } catch {
+        creditRunning = [];
+      }
+    }
+
+    const decision = decideHostMemoryAdmission({ requestedModel: model, running, memory, config, leases, creditRunning });
     const enforced = config.mode === "enforce";
     const refused = enforced && decision.outcome === "refuse";
     // Every request that goes on to the backend may start the model, so it holds a lease: in shadow
@@ -749,7 +816,7 @@ export async function admitHostMemoryWithLease(
       },
       lease: null,
     };
-  });
+  }, budgetMs, busy);
 }
 
 /** A pre-inference refusal is a resource decision, never evidence of model quality. */
