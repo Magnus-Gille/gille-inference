@@ -1,10 +1,10 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createServer, type Server } from "node:http";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
-import { initDb } from "../src/db.js";
+import { closeDb, initDb } from "../src/db.js";
 
 /**
  * INFER-531: credits and quota are reserved in one SQLite transaction. A quota-store fault, or a
@@ -68,13 +68,15 @@ let gatewayPort = 0;
 let stopGateway: (() => Promise<void>) | null = null;
 let keystore: typeof import("../src/homeserver/keystore.js");
 let quota: typeof import("../src/homeserver/quota.js");
+let dbDir = "";
 let dbPath = "";
 let keyCounter = 0;
 
 const LIMITS = { rpm: 1000, tpm: 1_000_000, dailyTokenBudget: 0, maxParallel: 2 };
 
 beforeAll(async () => {
-  dbPath = join(mkdtempSync(join(tmpdir(), "hs-double-fault-")), "test.db");
+  dbDir = mkdtempSync(join(tmpdir(), "hs-double-fault-"));
+  dbPath = join(dbDir, "test.db");
   initDb(dbPath);
   upstream = createServer((req, res) => {
     if (req.method === "GET") {
@@ -115,6 +117,8 @@ afterAll(async () => {
   if (stopGateway) await stopGateway();
   await new Promise<void>((r) => upstream.close(() => r()));
   delete process.env["HOMESERVER_REQUEST_LOG"];
+  closeDb();
+  rmSync(dbDir, { recursive: true, force: true });
 });
 
 beforeEach(() => {

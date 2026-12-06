@@ -51,19 +51,19 @@ class Refused extends Error {
 }
 
 export function reserveCreditsAndQuota(request: CreditQuotaRequest): CreditQuotaOutcome {
-  const now = request.now ?? Date.now();
   const chargeCredits = request.keyHash !== null && request.creditLimit > 0;
-  // Keep 402 ahead of 429, as before: a read-only credit probe (the debit itself is below).
-  if (chargeCredits && !creditsWouldFit(request.keyHash!, request.estTokens)) return { ok: false, reason: "credits" };
-  // RPM/TPM refusals are decided from the in-memory windows: refuse them before taking SQLite's
-  // writer lock, so an over-window request never waits on another writer (Codex review of #555).
-  const windowRefusal = quotaWindowRefusal(request.alias, request.limits, request.estTokens, now);
-  if (windowRefusal !== null) return { ok: false, reason: "quota", decision: windowRefusal };
-  // No credit debit to keep atomic: checkQuota() alone, exactly as before INFER-531.
+  // No credit debit to keep atomic: checkQuota() alone, exactly as before INFER-531. It refuses
+  // RPM/TPM from the in-memory windows before it writes anything.
   if (!chargeCredits) {
-    const decision = checkQuota(request.alias, request.limits, request.estTokens, now);
+    const decision = checkQuota(request.alias, request.limits, request.estTokens, request.now ?? Date.now());
     return decision.ok ? { ok: true, creditReserved: false, decision } : { ok: false, reason: "quota", decision };
   }
+  // Keep 402 ahead of 429, as before: a read-only credit probe (the debit itself is below).
+  if (!creditsWouldFit(request.keyHash!, request.estTokens)) return { ok: false, reason: "credits" };
+  // RPM/TPM refusals are decided from the in-memory windows: refuse them before taking SQLite's
+  // writer lock, so an over-window request never waits on another writer (Codex review of #555).
+  const windowRefusal = quotaWindowRefusal(request.alias, request.limits, request.estTokens, request.now ?? Date.now());
+  if (windowRefusal !== null) return { ok: false, reason: "quota", decision: windowRefusal };
   const db = getDb();
   prepareQuotaStore();
   let admitted: QuotaAdmitted | null = null;
@@ -71,7 +71,9 @@ export function reserveCreditsAndQuota(request: CreditQuotaRequest): CreditQuota
     if (!reserveCredits(request.keyHash!, request.estTokens).ok) {
       throw new Refused({ ok: false, reason: "credits" });
     }
-    const decision = checkQuota(request.alias, request.limits, request.estTokens, now);
+    // Sample the clock only once the writer lock is held, so a lock wait across UTC midnight
+    // debits the right day and the RPM/TPM event is not backdated (Codex round 3 of #555).
+    const decision = checkQuota(request.alias, request.limits, request.estTokens, request.now ?? Date.now());
     if (!decision.ok) throw new Refused({ ok: false, reason: "quota", decision });
     admitted = decision;
     return { ok: true, creditReserved: true, decision };
