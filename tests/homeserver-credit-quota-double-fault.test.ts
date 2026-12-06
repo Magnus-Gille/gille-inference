@@ -141,14 +141,25 @@ function freshKey(kind: "ask" | "chat", limits: Partial<typeof LIMITS> = {}): { 
 const creditsUsed = (alias: string): number => keystore.listKeys().find((k) => k.alias === alias)!.creditsUsed;
 const balances = (alias: string) => ({ credits: creditsUsed(alias), ...quota.snapshotQuota(alias, LIMITS) });
 
-async function ask(key: string): Promise<void> {
+interface AskResult { isError?: boolean; _meta?: { m5_code?: string; quota?: { reason?: string } } }
+
+async function ask(key: string): Promise<AskResult | undefined> {
   const res = await fetch(`http://127.0.0.1:${gatewayPort}/mcp`, {
     method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${key}` },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
       params: { name: "ask", arguments: { model: "mellum", prompt: "hello" } } }),
   });
-  await res.text();
+  const text = await res.text();
+  const json = text.trimStart().startsWith("{")
+    ? text
+    : text.split("\n").find((line) => line.startsWith("data:"))?.slice(5);
+  if (json === undefined) return undefined;
+  try {
+    return (JSON.parse(json) as { result?: AskResult }).result;
+  } catch {
+    return undefined;
+  }
 }
 
 async function chat(key: string): Promise<number> {
@@ -205,8 +216,15 @@ describe("credit + quota reservation under store faults (INFER-531)", () => {
       // Fits credits and RPM/TPM, but the estimate exceeds a 50-token daily budget.
       const { alias, key } = freshKey(kind, { dailyTokenBudget: 50 });
       const before = balances(alias);
-      if (kind === "chat") expect(await chat(key)).toBe(429);
-      else await ask(key);
+      if (kind === "chat") {
+        expect(await chat(key)).toBe(429);
+      } else {
+        // A daily-quota refusal, not an internal error that would also leave balances unchanged.
+        const result = await ask(key);
+        expect(result?.isError).toBe(true);
+        expect(result?._meta?.m5_code).toBe("rate_limited");
+        expect(result?._meta?.quota?.reason).toBe("daily");
+      }
       expect(fault.quotaCalls).toContain(alias); // refused by checkQuota inside the transaction
       const after = balances(alias);
       expect(after.credits).toBe(before.credits);
