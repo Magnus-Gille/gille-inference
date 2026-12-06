@@ -742,7 +742,8 @@ sys.exit(1)
     const repo = fixtureRepo();
     const root = corpus();
     const { bin, log } = fakeBin(root);
-    for (const [name, value] of [["AT_STOP_CAP_S", "0"], ["AT_STOP_CAP_S", "2m"], ["AT_STOP_WALL_S", "-5"]]) {
+    for (const [name, value] of [["AT_STOP_CAP_S", "0"], ["AT_STOP_CAP_S", "2m"], ["AT_STOP_CAP_S", ""],
+      ["AT_STOP_WALL_S", "-5"], ["AT_STOP_WALL_S", ""]]) {
       const { res } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, [name!]: value! }, ["pi", TASK_A]);
       expect(res.status, `${name}=${value}`).toBe(3);
       expect(res.stderr).toContain(`${name} must be a positive whole number`);
@@ -754,12 +755,31 @@ sys.exit(1)
     expect(res.stderr).toContain("using 470s");
   });
 
-  it("at-stop.sh refuses a malformed cap instead of running unbounded (INFER-529)", () => {
+  it.each(["1e3", ""])("at-stop.sh refuses the cap %j instead of running unbounded (INFER-529)", (cap) => {
     const r = spawnSync("bash", [join(REAL_ROOT, "gate-d", "at-stop.sh"), join(REAL_ROOT, "gate-d", "tasks", "01-make-failing-test-pass"), tmp("gd-ext-as-")], {
-      encoding: "utf8", env: cleanEnv({ AT_STOP_CAP_S: "1e3", AT_STOP_TOOLCHAIN: join(REAL_ROOT, "node_modules") }),
+      encoding: "utf8", env: cleanEnv({ AT_STOP_CAP_S: cap, AT_STOP_TOOLCHAIN: join(REAL_ROOT, "node_modules") }),
     });
     expect(r.status).toBe(2);
     expect(r.stderr).toContain("AT_STOP_CAP_S must be a positive whole number");
+  });
+
+  it("at-stop.sh bounds each check by the caller's deadline, not only its cap (Codex review of #552)", () => {
+    const task = join(REAL_ROOT, "gate-d", "tasks", "01-make-failing-test-pass");
+    const work = tmp("gd-ext-as-");
+    cpSync(join(task, "repo"), work, { recursive: true });
+    const env = (deadline: number) => cleanEnv({ AT_STOP_CAP_S: "120", AT_STOP_DEADLINE: String(deadline),
+      AT_STOP_TOOLCHAIN: join(REAL_ROOT, "node_modules") });
+    // Less than the 10 s margin left: no check starts, the row is unmeasured (exit 3, no output).
+    let r = spawnSync("bash", [join(REAL_ROOT, "gate-d", "at-stop.sh"), task, work], {
+      encoding: "utf8", env: env(Math.floor(Date.now() / 1000) + 5) });
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stdout).toBe("");
+    expect(r.stderr).toContain("no time left");
+    // Enough time left: measured as usual.
+    r = spawnSync("bash", [join(REAL_ROOT, "gate-d", "at-stop.sh"), task, work], {
+      encoding: "utf8", env: env(Math.floor(Date.now() / 1000) + 300) });
+    expect(r.status, r.stderr).toBe(0);
+    expect(JSON.parse(r.stdout)).toMatchObject({ atStopTypecheck: "passed" });
   });
 
   it("fails out-of-scope changes itself instead of trusting check.sh (Codex round 5)", () => {
@@ -868,6 +888,24 @@ sys.exit(1)
     expect(a).not.toHaveProperty("extra");
     expect([a.pass, a.exitClass, b.pass, b.exitClass]).toEqual([true, "pass", false, "G2-no-edit"]);
   });
+});
+
+it("loads TypeScript from the validated toolchain, never a nested gate-d/node_modules (Codex review of #552)", () => {
+  // A verifier bundle whose gate-d/ holds its own typescript: a bare import would bind that one.
+  const bundle = tmp("gd-ext-bundle-");
+  mkdirSync(join(bundle, "gate-d", "node_modules", "typescript"), { recursive: true });
+  cpSync(join(REAL_ROOT, "gate-d", "io-gate.mjs"), join(bundle, "gate-d", "io-gate.mjs"));
+  const marker = join(bundle, "nested-loaded");
+  writeFileSync(join(bundle, "gate-d", "node_modules", "typescript", "package.json"), '{"name":"typescript","main":"index.js"}');
+  writeFileSync(join(bundle, "gate-d", "node_modules", "typescript", "index.js"),
+    `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "x"); module.exports = {};`);
+  symlinkSync(join(REAL_ROOT, "node_modules"), join(bundle, "node_modules"));
+  const seed = join(REAL_ROOT, "gate-d", "tasks", "01-make-failing-test-pass", "repo");
+  const r = spawnSync(process.execPath, [join(bundle, "gate-d", "io-gate.mjs"), join(bundle, "node_modules"), seed, seed], {
+    encoding: "utf8",
+  });
+  expect(r.status, r.stderr).toBe(0);
+  expect(existsSync(marker)).toBe(false);
 });
 
 it("requires the I/O gate's own TypeScript installation", () => {

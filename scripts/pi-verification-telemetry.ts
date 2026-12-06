@@ -1,5 +1,5 @@
-import { readFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { readFileSync, realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 // Gate D's canonical transcript classifier. The runner and standalone CLI share this module.
 // Originally derived from Code Battle's verification telemetry (CBATTLE-14, INFER-521).
@@ -213,11 +213,14 @@ function shellWords(input: string): string[] | null {
   for (let i = 0; i < input.length; i++) {
     const c = input[i]!;
     const next = input[i + 1];
-    if (c === "\\" && next === "\n") { i++; continue; }
+    // Inside single quotes every character is literal, a backslash-newline included (Codex review).
     if (quote === "'") { if (c === "'") quote = null; else word += c; started = true; continue; }
+    if (c === "\\" && next === "\n") { i++; continue; }
     if (c === "\\" && quote !== '"') { word += next ?? ""; i++; started = true; continue; }
     if (quote === '"') {
-      if (c === '"') quote = null;
+      // In double quotes a backslash escapes only " \\ $ and ` (POSIX); elsewhere it is literal.
+      if (c === "\\" && next !== undefined && '"\\$`'.includes(next)) { word += next; i++; }
+      else if (c === '"') quote = null;
       else if (c === "`" || (c === "$" && next === "(")) return null;
       else word += c;
       started = true;
@@ -270,7 +273,7 @@ const WRAPPERS = new Map<string, Wrapper>([
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 /** Remove known wrappers and their operands without interpreting a shell. */
-function normalizeSegment(seg: string): string {
+function normalizeSegment(seg: string, payloads: string[] = []): string {
   let words = shellWords(seg) ?? [];
   while (words.length > 0) {
     let i = 0;
@@ -284,7 +287,9 @@ function normalizeSegment(seg: string): string {
     }
 
     const wrapper = WRAPPERS.get(name);
-    if (!wrapper) return [name, ...words.slice(i)].join(" ");
+    // One shell word stays one token: `npm 'run typecheck'` passes a single argument and must not
+    // read as `npm run typecheck` (Codex review of #552). A NUL never matches the patterns' \s.
+    if (!wrapper) return [name, ...words.slice(i)].map((w) => w.replace(/\s/g, "\u0000")).join(" ");
 
     let payload: string | undefined;
     while (i < words.length && words[i]!.startsWith("-")) {
@@ -302,10 +307,11 @@ function normalizeSegment(seg: string): string {
     }
 
     if (payload !== undefined) {
+      payloads.push(payload); // executed code: its edits count even where its checks cannot
       if (/[;&|\n$`<>]/.test(payload) || i !== words.length) return "";
       words = shellWords(payload) ?? [];
     } else {
-      if (wrapper.duration && !/^\d+(?:\.\d+)?[smhd]?$/.test(words[i++] ?? "")) return "";
+      if (wrapper.duration && !/^(?:\d+(?:\.\d*)?|\.\d+)[smhd]?$/.test(words[i++] ?? "")) return "";
       words = words.slice(i);
     }
   }
@@ -350,7 +356,8 @@ export function classifyCommand(command: string): {
   let lastMutation = -1;
   const mutationSegments: number[] = [];
   segments.forEach((raw, i) => {
-    const seg = normalizeSegment(raw);
+    const payloads: string[] = [];
+    const seg = normalizeSegment(raw, payloads);
     let hit = false;
     if (INFO_ONLY.test(seg)) return; // neither a check nor an edit
     if (TYPECHECK.some((re) => re.test(seg))) { kinds.push("typecheck"); checkSegments.push(i); hit = true; }
@@ -358,7 +365,9 @@ export function classifyCommand(command: string): {
     if (hit) {
       checkSegmentCount++;
       lastCheck = i;
-    } else if (!CHECK_TOOL.test(seg) && MUTATING_BASH.some((re) => re.test(unquoted(raw)))) {
+    } else if (MUTATING_BASH.some((re) => (!CHECK_TOOL.test(seg) && re.test(unquoted(raw)))
+        // `npx -c 'cp a b'` executes its quoted payload, unlike `echo 'cp a b'` (Codex review of #552).
+        || payloads.some((p) => re.test(unquoted(p))))) {
       lastMutation = i; // `echo x > src/a.ts` mutates; `npm test > log` is a check, not an edit
       mutationSegments.push(i);
     }
@@ -549,7 +558,17 @@ export function summarizeNdjson(text: string): VerificationSummary {
 }
 
 // Standalone compatibility entry point: tsx verification-telemetry.ts <pi-events.ndjson>
-if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+function invokedDirectly(): boolean {
+  // Canonical paths: through a symlink (macOS /tmp -> /private/tmp) argv[1] keeps the invoked path
+  // while import.meta.url names the physical file (Codex review of #552).
+  if (process.argv[1] === undefined) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+if (invokedDirectly()) {
   const args = process.argv.slice(2);
   if (args.length !== 1) {
     console.error("usage: pi-verification-telemetry.ts <pi-events.ndjson>");

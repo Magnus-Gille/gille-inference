@@ -314,6 +314,8 @@ def at_stop(tdir, wdir):
         shutil.copytree(wdir, scratch, symlinks=True, ignore=lambda d, names: [".git"] if d == wdir else [])
         os.mkdir(home, 0o700)
         env = dict(grading_env(home), AT_STOP_CAP_S=str(AT_STOP_CAP_S),
+                   # at-stop.sh bounds each check by the time left before the wall below.
+                   AT_STOP_DEADLINE=str(int(time.time()) + AT_STOP_WALL_S),
                    # Named explicitly, never taken from the candidate-controlled node_modules link.
                    AT_STOP_TOOLCHAIN=os.path.join(REPO, "node_modules"))
         # Its own process group, killed whole at the wall cap: visible tests that hang must not
@@ -420,7 +422,8 @@ for tid in task_ids:
     wid = start["work_id"]
     status = "running"
     while time.time() - t0 < DEADLINE_S:
-        time.sleep(POLL_S)
+        # Never sleep past the deadline, whatever GATE_D_CL_POLL_S says (Codex review of #552).
+        time.sleep(max(0.0, min(POLL_S, DEADLINE_S - (time.time() - t0))))
         try:
             status = mcp("code_loop_status", {"work_id": wid}).get("status", "?")
         except Exception:

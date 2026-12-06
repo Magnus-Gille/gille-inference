@@ -2,6 +2,10 @@
 import { test } from "vitest";
 import { strict as assert } from "node:assert";
 import { classifyCommand, summarizeNdjson } from "../scripts/pi-verification-telemetry.js";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const start = (id: string, tool: string, command?: string) =>
   JSON.stringify({ type: "tool_execution_start", toolCallId: id, toolName: tool, args: command === undefined ? {} : { command } });
@@ -356,3 +360,47 @@ test("verification follow-ups: substitution payloads and in-flight edits", () =>
     start("2", "edit"), start("3", "bash", "npm test"), end("3", "bash", true));
   assert.equal(s.testsAfterLastEdit, false);
 });
+
+test("an executed wrapper payload's edit counts, a quoted data argument does not (Codex review of #552)", () => {
+  for (const command of ["npx -c 'cp src/a.ts src/b.ts'", "npx -c 'echo x > src/a.ts'", "env -S 'sed -i s/a/b/ src/x.ts'"]) {
+    assert.equal(classifyCommand(command).mutates, true, command);
+  }
+  assert.equal(classifyCommand("echo 'cp a b'").mutates, false);
+  const s = run(turn, start("1", "bash", "npm test"), end("1", "bash", true),
+    start("2", "bash", "npx -c 'cp src/a.ts src/b.ts'"), end("2", "bash", true));
+  assert.equal(s.testsAfterLastEdit, false);
+});
+
+test("one quoted shell word is one argument (Codex review of #552)", () => {
+  assert.deepEqual(classifyCommand("npm 'run typecheck'").kinds, []);
+  assert.deepEqual(classifyCommand("npm \"run test\"").kinds, []);
+  assert.deepEqual(classifyCommand("npm test -- --grep 'two words'").kinds, ["tests"]);
+});
+
+test("escapes inside double quotes and backslash-newline inside single quotes (Codex review of #552)", () => {
+  assert.deepEqual(classifyCommand('npm test -- --grep "returns \\"ok\\""').kinds, ["tests"]);
+  assert.deepEqual(classifyCommand("npm test -- --grep 'a\\\nb'").kinds, ["tests"]);
+});
+
+test("fractional GNU timeout durations (Codex review of #552)", () => {
+  for (const d of [".5", "1.", "1.5", "2s", "1.5m"]) {
+    assert.deepEqual(classifyCommand(`timeout ${d} npm test`).kinds, ["tests"], d);
+    assert.deepEqual(classifyCommand(`gtimeout ${d} npm test`).kinds, ["tests"], d);
+  }
+  assert.deepEqual(classifyCommand("timeout . npm test").kinds, []);
+});
+
+test("the standalone CLI runs when invoked through a symlinked path (Codex review of #552)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "telemetry-cli-"));
+  try {
+    const transcript = join(dir, "events.ndjson");
+    writeFileSync(transcript, [turn, start("1", "bash", "npm test"), end("1", "bash", true)].join("\n"));
+    const link = join(dir, "cli.ts");
+    symlinkSync(join(process.cwd(), "scripts", "pi-verification-telemetry.ts"), link);
+    const r = spawnSync(process.execPath, ["--import", "tsx", link, transcript], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(JSON.parse(r.stdout).testRuns, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 60_000);

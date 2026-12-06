@@ -170,8 +170,9 @@ fi
 # therefore always outlasts both inner caps plus their kill grace and the copy (INFER-529). Why not
 # kill the inner groups from outside: the runner never learns their process-group ids, and GNU
 # timeout has no option to stay in its caller's group while still killing its child's descendants.
-AT_STOP_CAP_S="${AT_STOP_CAP_S:-120}"
-AT_STOP_WALL_S="${AT_STOP_WALL_S:-300}"
+# The default applies only when unset: an explicitly empty value is refused, as in the code-loop runner.
+AT_STOP_CAP_S="${AT_STOP_CAP_S-120}"
+AT_STOP_WALL_S="${AT_STOP_WALL_S-300}"
 for v in AT_STOP_CAP_S AT_STOP_WALL_S; do
   if ! [[ "${!v}" =~ ^[0-9]+$ ]] || [ "$((10#${!v}))" -le 0 ]; then
     echo "error: $v must be a positive whole number of seconds (got '${!v}')" >&2; exit 3
@@ -588,6 +589,7 @@ PY
       # could otherwise be imported and executed by the visible tests (Codex review, INFER-521).
       AT_STOP_JSON="$( cd "$AT_STOP_W" && grading_env "$AT_STOP_HOME" \
           env AT_STOP_CAP_S="$((10#$AT_STOP_CAP_S))" AT_STOP_TOOLCHAIN="$REPO_ROOT/node_modules" \
+          AT_STOP_DEADLINE="$(( $(date +%s) + 10#$AT_STOP_WALL_S ))" \
           "$TIMEOUT_BIN" -k 10 "$AT_STOP_WALL_S" bash "$ROOT/at-stop.sh" "$T" "$AT_STOP_W" </dev/null 2>/dev/null )" \
         || AT_STOP_JSON="{}"
     fi

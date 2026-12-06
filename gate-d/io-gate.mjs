@@ -15,9 +15,9 @@
 // Usage: node io-gate.mjs <TOOLCHAIN_NODE_MODULES> <SEED_REPO> <WORKDIR>
 // Exit 0 = clean, 1 = violations (printed), 2 = bad arguments.
 import { readFileSync, readdirSync, lstatSync, existsSync, realpathSync } from "node:fs";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import ts from "typescript";
 
 const [toolchain, seed, work] = process.argv.slice(2);
 if (!toolchain || !seed || !work) {
@@ -28,6 +28,22 @@ if (!toolchain || !seed || !work) {
 const localToolchain = fileURLToPath(new URL("../node_modules", import.meta.url));
 if (realpathSync(toolchain) !== realpathSync(localToolchain)) {
   console.error("io-gate.mjs: toolchain must match the verifier installation");
+  process.exit(2);
+}
+// Load the compiler from that validated directory itself, never by bare package lookup from gate-d/:
+// a nested gate-d/node_modules/typescript would otherwise win while the check above accepts the root
+// installation (Codex review of #552). Why not keep `import ts from "typescript"` plus a resolve
+// check: a static import is bound before any check runs.
+const TOOLCHAIN = realpathSync(toolchain);
+const TS_DIR = path.join(TOOLCHAIN, "typescript");
+const loadCjs = createRequire(path.join(TS_DIR, "package.json"));
+let ts;
+try {
+  const entry = realpathSync(loadCjs.resolve(TS_DIR));
+  if (!entry.startsWith(TOOLCHAIN + path.sep)) throw new Error(`${entry} is outside ${TOOLCHAIN}`);
+  ts = loadCjs(entry);
+} catch (error) {
+  console.error(`io-gate.mjs: cannot load typescript from the toolchain: ${error instanceof Error ? error.message : error}`);
   process.exit(2);
 }
 
