@@ -279,6 +279,9 @@ function memoryComposition() {
         },
       }),
       log: () => {},
+      // INFER-352: a reset upstream call keeps its start lease until the deadline; these tests
+      // share one gateway and are not about leases, so leases expire at once here.
+      leaseTtlMs: 1,
     },
   };
 }
