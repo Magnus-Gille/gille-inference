@@ -1,3 +1,7 @@
+import { createReadStream, realpathSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+
 /**
  * Port of code-battle gate-d-r3/telemetry/verification-telemetry.ts (CBATTLE-14, main 88b1a8e,
  * sha256 of the source file d97ece1edacfbf24c2d1fa11994e0ca4fc3b8fb65911d0fbadc081124fcbd5b0),
@@ -17,7 +21,8 @@
  * Upstream main aae56ca (code-battle#15) adopted invoked-program matching with its own wrapper table;
  * this port takes its new cases (`npx -c`/`env -S` payloads, `pnpm exec`, `timeout -k 5`, basename
  * lookup, `command -pv` as a lookup) and keeps its own parser until the two converge upstream.
- * The CLI block is dropped.
+ * The upstream CLI is kept as a standalone entry point (ADR 0012: this repository owns the
+ * classifier; code-battle consumes it through `tsx scripts/pi-verification-telemetry.ts`).
  * gate-d/run.sh feeds pi's NDJSON stream to it through scripts/pi-benchmark-telemetry.ts, so the
  * runner never executes code from an external task root. Re-port it when the corpus changes it, and
  * keep the schema string so rows say which classifier produced them.
@@ -472,4 +477,48 @@ export function summarizeNdjson(text: string): VerificationSummary {
     }
   }
   return t.summary();
+}
+
+function invokedDirectly(): boolean {
+  // Canonical paths: through a symlink (macOS /tmp -> /private/tmp) argv[1] keeps the invoked path
+  // while import.meta.url names the physical file (Codex review of #552).
+  if (process.argv[1] === undefined) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+// Standalone entry point: tsx scripts/pi-verification-telemetry.ts <pi-events.ndjson>
+/** Line by line, as the live recorder does: a transcript past V8's string limit still summarizes. */
+async function cli(args: string[]): Promise<number> {
+  if (args.length !== 1) {
+    console.error("usage: pi-verification-telemetry.ts <pi-events.ndjson>");
+    return 2;
+  }
+  const t = createVerificationTelemetry();
+  try {
+    for await (const line of createInterface({ input: createReadStream(args[0]!), crlfDelay: Infinity })) {
+      if (line.trim() === "") continue;
+      try {
+        const ev = object(JSON.parse(line) as unknown);
+        if (ev === null) t.unparseable();
+        else t.observe(ev);
+      } catch {
+        t.unparseable();
+      }
+    }
+  } catch (error) {
+    console.error(`could not read transcript: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+  console.log(JSON.stringify(t.summary()));
+  return 0;
+}
+
+// No top-level await: a copied bundle without "type": "module" makes tsx compile this file as
+// CommonJS, which rejects it (Codex review of #552).
+if (invokedDirectly()) {
+  void cli(process.argv.slice(2)).then((code) => { process.exitCode = code; });
 }

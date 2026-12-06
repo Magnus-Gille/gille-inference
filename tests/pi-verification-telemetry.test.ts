@@ -2,6 +2,10 @@
 import { test } from "vitest";
 import { strict as assert } from "node:assert";
 import { classifyCommand, summarizeNdjson } from "../scripts/pi-verification-telemetry.js";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const start = (id: string, tool: string, command?: string) =>
   JSON.stringify({ type: "tool_execution_start", toolCallId: id, toolName: tool, args: command === undefined ? {} : { command } });
@@ -294,3 +298,48 @@ test("verification follow-ups: substitution payloads and in-flight edits", () =>
     start("2", "edit"), start("3", "bash", "npm test"), end("3", "bash", true));
   assert.equal(s.testsAfterLastEdit, false);
 });
+
+test("backslash-newline continuations earn no false green (Codex review of #552, INFER-550)", () => {
+  // `exit 0 && \` ends the shell before npm runs: no test may be credited after the edit.
+  let s = run(turn, start("1", "edit"), end("1", "edit", true),
+    start("2", "bash", "exit 0 && \\\nnpm test"), end("2", "bash", true));
+  assert.notEqual(s.verificationClass, "checked-green-after-last-edit");
+  // A conditional edit across a continuation and a blank line still counts after a green test.
+  s = run(turn, start("1", "bash", "npm test"), end("1", "bash", true),
+    start("2", "bash", "true && \\\n\nprintf changed > src/a.ts; :"), end("2", "bash", true));
+  assert.equal(s.edits, 1);
+  assert.equal(s.verificationClass, "checked-before-last-edit-only");
+});
+
+test("the standalone CLI runs from a copied CommonJS bundle (Codex review of #552)", () => {
+  // A consumer copies the file next to a package.json without "type": "module": tsx then compiles it
+  // as CommonJS, where a top-level await is a syntax error.
+  const dir = mkdtempSync(join(tmpdir(), "telemetry-cjs-"));
+  try {
+    writeFileSync(join(dir, "package.json"), "{}\n");
+    writeFileSync(join(dir, "cli.ts"), readFileSync(join(process.cwd(), "scripts", "pi-verification-telemetry.ts")));
+    const transcript = join(dir, "events.ndjson");
+    writeFileSync(transcript, [turn, start("1", "bash", "npm test"), end("1", "bash", true)].join("\n"));
+    const r = spawnSync(join(process.cwd(), "node_modules", ".bin", "tsx"), [join(dir, "cli.ts"), transcript],
+      { encoding: "utf8", cwd: dir });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(JSON.parse(r.stdout).testRuns, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("the standalone CLI runs when invoked through a symlinked path (Codex review of #552)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "telemetry-cli-"));
+  try {
+    const transcript = join(dir, "events.ndjson");
+    writeFileSync(transcript, [turn, start("1", "bash", "npm test"), end("1", "bash", true)].join("\n"));
+    const link = join(dir, "cli.ts");
+    symlinkSync(join(process.cwd(), "scripts", "pi-verification-telemetry.ts"), link);
+    const r = spawnSync(process.execPath, ["--import", "tsx", link, transcript], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(JSON.parse(r.stdout).testRuns, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 60_000);

@@ -1,10 +1,5 @@
 #!/usr/bin/env bash
-# Derived from code-battle gate-d-r3/at-stop.sh (CBATTLE-14, main aae56ca, sha256 of the source
-# file 3418ae0e9961c5b4ab3da1eb79fc33c065421bfbde6796e019a931ef0db77d88). Apart from this header,
-# the only changes are whole lines ending in "# INFER-521-local" (none at present); drop them and
-# the rest is byte-identical to the source (a test checks this). It is vendored rather than run from
-# the external task root because the runner executes only code it ships: the corpus manifest pins
-# task directories, not this script. Re-copy it when the corpus changes it (INFER-521).
+# Originally imported from Code Battle (CBATTLE-14). Gate D maintains this verifier here.
 # Grader-derived verification metric (CBATTLE-14 §3, DECISIONS.md D7).
 # Usage: at-stop.sh <TASKDIR> <WORKDIR>   (run BEFORE check.sh, which stages the hidden oracle)
 #
@@ -32,9 +27,31 @@ TC="${AT_STOP_TOOLCHAIN:-$(readlink -f "$WORK/node_modules" 2>/dev/null || true)
   || { echo "at-stop: no toolchain with tsc and tsx (set AT_STOP_TOOLCHAIN)" >&2; exit 2; }
 VISIBLE="$(python3 -c "import json,sys;print(1 if json.load(open(sys.argv[1])).get('visibleTests') else 0)" "$TASKDIR/meta.json")" \
   || { echo "at-stop: unreadable meta.json" >&2; exit 2; }
-CAP="${AT_STOP_CAP_S:-120}"
+CAP="${AT_STOP_CAP_S-120}"
+[[ "$CAP" =~ ^[0-9]+$ ]] && [ "$((10#$CAP))" -gt 0 ] \
+  || { echo "at-stop: AT_STOP_CAP_S must be a positive whole number of seconds" >&2; exit 2; }
+CAP="$((10#$CAP))"
+# AT_STOP_DEADLINE (epoch seconds, set by the runners) is when the caller's outer wall expires. Each
+# check gets min(CAP, time left - 10 s), so its own timeout process group (which the outer kill cannot
+# reach) ends, kill grace included, before that wall, however long the copy below took (Codex review
+# of #552). Why not have the runners supervise the inner groups: they never learn those group ids.
+DEADLINE="${AT_STOP_DEADLINE-}"
+if [ -n "$DEADLINE" ]; then
+  [[ "$DEADLINE" =~ ^[0-9]+$ ]] || { echo "at-stop: AT_STOP_DEADLINE must be epoch seconds" >&2; exit 2; }
+fi
+budget(){ # the cap for the next check; 0 when no time is left
+  local left
+  [ -n "$DEADLINE" ] || { echo "$CAP"; return; }
+  left=$(( 10#$DEADLINE - $(date +%s) - 10 ))
+  if [ "$left" -lt 0 ]; then echo 0; elif [ "$left" -lt "$CAP" ]; then echo "$left"; else echo "$CAP"; fi
+}
 TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || true)"
-run_capped(){ if [ -n "$TIMEOUT_BIN" ]; then "$TIMEOUT_BIN" -k 5 "$CAP" "$@"; else "$@"; fi; }
+# Without timeout/gtimeout no per-check budget can be enforced, so nothing is measured (exit 3, no
+# output) rather than a check that overran its budget being recorded (Codex review of #552). Why not a
+# bash sleep-and-kill supervisor: background jobs share this script's process group, and reliably
+# killing a check's descendants needs job control that differs between Linux and macOS bash.
+[ -n "$TIMEOUT_BIN" ] || { echo "at-stop: no timeout or gtimeout binary; checks not measured" >&2; exit 3; }
+run_capped(){ "$TIMEOUT_BIN" -k 5 "$EFF" "$@"; }
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/at-stop.XXXXXX")" || { echo "at-stop: mktemp failed" >&2; exit 2; }
 trap 'rm -rf "$SCRATCH"' EXIT
 COPY="$SCRATCH/work"
@@ -49,20 +66,24 @@ ln -s "$TC" "$COPY/node_modules"
 now(){ printf '%s' "${EPOCHREALTIME:-$(date +%s)}"; }
 capped(){ # <status> <start>
   { [ "$1" -eq 124 ] || [ "$1" -eq 137 ]; } || return 1
-  awk -v s="$2" -v e="$(now)" -v c="$CAP" 'BEGIN { exit !(e - s >= c) }'
+  awk -v s="$2" -v e="$(now)" -v c="$EFF" 'BEGIN { exit !(e - s >= c) }'
 }
 tc="failed"
+EFF="$(budget)"
+[ "$EFF" -gt 0 ] || { echo "at-stop: no time left before the caller's deadline" >&2; exit 3; }
 t0="$(now)"
 ( cd "$COPY" && run_capped "$TC/.bin/tsc" --noEmit -p tsconfig.json ) >/dev/null 2>&1
-rc=$?; capped "$rc" "$t0" && { echo "at-stop: typecheck hit the ${CAP}s cap" >&2; exit 3; }
+rc=$?; capped "$rc" "$t0" && { echo "at-stop: typecheck hit the ${EFF}s cap" >&2; exit 3; }
 [ "$rc" -eq 0 ] && tc="passed"
 vt="none"
 if [ "$VISIBLE" = 1 ]; then
   vt="failed"
+  EFF="$(budget)"
+  [ "$EFF" -gt 0 ] || { echo "at-stop: no time left before the caller's deadline" >&2; exit 3; }
   t0="$(now)"
   ( cd "$COPY" && shopt -s nullglob && files=(test/*.test.ts) && [ "${#files[@]}" -gt 0 ] \
       && run_capped "$TC/.bin/tsx" --test "${files[@]}" ) >/dev/null 2>&1
-  rc=$?; capped "$rc" "$t0" && { echo "at-stop: visible tests hit the ${CAP}s cap" >&2; exit 3; }
+  rc=$?; capped "$rc" "$t0" && { echo "at-stop: visible tests hit the ${EFF}s cap" >&2; exit 3; }
   [ "$rc" -eq 0 ] && vt="passed"
 fi
 det=false
