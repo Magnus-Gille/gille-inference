@@ -18,6 +18,7 @@ import {
   gitVersionSupported,
   parseGitVersion,
   parseNameStatusZ,
+  parseReviewArgs,
   parseVerdict,
   prepareReview,
   runReview,
@@ -520,6 +521,13 @@ describe("m5 review checks (INFER-249)", () => {
     const result = await runReview({ cwd: dir, args: ["--base", base, "--head", head], config, createClient: async () => ({ ask }) });
     expect(result.status).toBe("completion_unconfirmed");
     expect(result).not.toHaveProperty("verdict");
+  });
+
+  it("accepts only its own flags, never an inherited property name", () => {
+    expect(parseReviewArgs(["--base", "main", "--head", "HEAD"])).toMatchObject({ base: "main", head: "HEAD" });
+    for (const extra of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
+      expect(() => parseReviewArgs(["--base", "main", "--head", "HEAD", extra, "x"]), extra).toThrow("each once");
+    }
   });
 
   it("rejects a verdict outside the schema", () => {

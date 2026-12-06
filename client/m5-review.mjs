@@ -190,12 +190,15 @@ export function validateReviewConfig(value) {
   };
 }
 
+const REVIEW_FLAGS = new Map([["--base", "base"], ["--head", "head"], ["--model", "model"]]);
+
 export function parseReviewArgs(args) {
   const parsed = {};
   for (let index = 0; index < args.length; index += 1) {
     const flag = args[index];
     const value = args[index + 1];
-    const key = { "--base": "base", "--head": "head", "--model": "model" }[flag];
+    // A Map, not an object literal: an inherited name such as "constructor" must not count as a flag.
+    const key = REVIEW_FLAGS.get(flag);
     if (key === undefined || value === undefined || value.startsWith("-") || parsed[key] !== undefined) {
       throw new Error("m5 review requires --base <rev> --head <rev> [--model <id>], each once.");
     }
