@@ -431,3 +431,37 @@ test("the standalone CLI runs when invoked through a symlinked path (Codex revie
     rmSync(dir, { recursive: true, force: true });
   }
 }, 60_000);
+
+test("assignment stripping is linear on adversarial input (Codex review of #552)", () => {
+  const evil = "A=" + "b=".repeat(5000) + ">x true";
+  const t0 = Date.now();
+  assert.equal(classifyCommand(evil).mutates, true);
+  assert.ok(Date.now() - t0 < 1000, `took ${Date.now() - t0} ms`);
+});
+
+test("round-4 cases: lookups, failing wrapper scripts, redirects, assignments, env -S (Codex review of #552)", () => {
+  // A lookup is neither a check nor an edit.
+  assert.equal(classifyCommand("command -v patch").mutates, false);
+  // A wrapper script that edits and then fails still edited.
+  const s = run(turn, start("1", "bash", "npm test"), end("1", "bash", true),
+    start("2", "bash", "npx -c 'cp fixed.ts src/a.ts && npm test'"), end("2", "bash", false));
+  assert.equal(s.testsAfterLastEdit, false);
+  // A single redirected checker inside npx -c is still that check.
+  assert.deepEqual(classifyCommand("npx -c 'npm test > log'").kinds, ["tests"]);
+  assert.deepEqual(classifyCommand("npx -c 'tsc --noEmit 2>log'").kinds, ["typecheck"]);
+  // Assignments only where a shell or env reads them.
+  assert.deepEqual(classifyCommand("nice -n 5 CI=1 npm test").kinds, []);
+  assert.deepEqual(classifyCommand("CI=1 npm test").kinds, ["tests"]);
+  assert.deepEqual(classifyCommand("env CI=1 npm test").kinds, ["tests"]);
+  // A query's outer redirect still writes; a non-check program's redirect is an edit.
+  assert.equal(classifyCommand("env -S 'printf %s' --help > src/message.ts").mutates, true);
+  assert.equal(classifyCommand("env -S 'node -p' 42 > src/version.ts").mutates, true);
+  assert.deepEqual(classifyCommand("env -S 'node -p' 42 > src/version.ts").kinds, []);
+  // env -S expands ${NAME}: no credit for an unknown argument.
+  assert.deepEqual(classifyCommand("MODE=--help env -S 'node --test ${MODE}'").kinds, []);
+  // Configuration queries and --test-prefixed options are no checks.
+  assert.deepEqual(classifyCommand("env -S 'tsc' --showConfig").kinds, []);
+  assert.deepEqual(classifyCommand("tsc --init").kinds, []);
+  assert.deepEqual(classifyCommand("env -S 'node --test-reporter=spec' -e '0'").kinds, []);
+  assert.deepEqual(classifyCommand("node --test --test-reporter=spec").kinds, ["tests"]);
+});

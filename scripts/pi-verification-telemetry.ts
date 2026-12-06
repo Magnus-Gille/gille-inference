@@ -170,9 +170,40 @@ function splitShell(command: string): {
   return { segments, before, separators, parseable };
 }
 
-/** The segment without its leading `NAME=value` environment assignments. */
+/**
+ * The segment without its leading `NAME=value` environment assignments, in one linear pass (a regex
+ * with nested repetition backtracked exponentially on `A=b=c=…>x`: Codex review of #552). An
+ * assignment directly followed by a redirect (`CI=1>log true`) ends the scan, so the redirect stays.
+ */
 function withoutAssignments(segment: string): string {
-  return segment.replace(/^(?:\s*[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\<>;|&])*)+(?=\s|$)/, "");
+  const n = segment.length;
+  let i = 0;
+  for (;;) {
+    let j = i;
+    while (j < n && /\s/.test(segment[j]!)) j++;
+    let k = j;
+    if (k >= n || !/[A-Za-z_]/.test(segment[k]!)) return segment.slice(i);
+    while (k < n && /[A-Za-z0-9_]/.test(segment[k]!)) k++;
+    if (segment[k] !== "=") return segment.slice(i);
+    k++;
+    while (k < n && !/[\s<>;|&]/.test(segment[k]!)) {
+      const c = segment[k]!;
+      if (c === "'") {
+        const close = segment.indexOf("'", k + 1);
+        if (close < 0) return segment.slice(i);
+        k = close + 1;
+      } else if (c === '"') {
+        k++;
+        while (k < n && segment[k] !== '"') k += segment[k] === "\\" ? 2 : 1;
+        if (k >= n) return segment.slice(i);
+        k++;
+      } else {
+        k += c === "\\" ? 2 : 1;
+      }
+    }
+    if (k < n && !/\s/.test(segment[k]!)) return segment.slice(i);
+    i = k;
+  }
 }
 
 /** Quoted text is data, not syntax: `echo "rm stale cache"` mutates nothing (Codex review). */
@@ -200,17 +231,20 @@ const TYPECHECK = [
 ];
 const TESTS = [
   /^npm\s+(run\s+)?test(?![\w\u0000])/, /^npm\s+t(\s|$)/, /^(pnpm|yarn)\s+(run\s+)?test(?![\w\u0000])/,
-  /^tsx\s+--test(?![\w\u0000])/, /^node\s+(--import[\s=]+tsx\s+)?--test(?![\w\u0000])/,
+  // `--test` exactly: `node --test-reporter=spec -e 0` runs no tests.
+  /^tsx\s+--test(?=\s|$)/, /^node\s+(--import[\s=]+tsx\s+)?--test(?=\s|$)/,
   /^tsx\s+\S*test\S*\.ts(?![\w\u0000])/, // npx tsx test/foo.test.ts — running a test file directly
   /^(vitest|jest)(\s|$)/,
 ];
+const REDIRECT = 1; // index of the output-redirect pattern below
 const MUTATING_BASH = [/\bsed\s+-i/, /(^|[^>2&])>{1,2}\s*[^&\s]/, /\btee\b/, /\b(mv|cp|rm)\s/, /\bperl\s+-p?i/, /\bpatch\b/];
 
 // The program of an already-normalized segment that edits files when run without a shell.
 const ARGV_MUTATION = /^(sed\s+-i|perl\s+-p?i|(cp|mv|rm|tee|patch)(\s|$))/;
 
 // `tsc --version`, `npm test --help` and the like discover a tool; they check nothing (Codex review).
-const INFO_ONLY = /(^|\s)(--version|-v|-V|--help|-h)(\s|$)/;
+// So are tsc's configuration queries (`tsc --showConfig`, `tsc --init`).
+const INFO_ONLY = /(^|\s)(--version|-v|-V|--help|-h|--showConfig|--init)(\s|$)/;
 // Checkers and runtimes whose own redirects (`npm test > out.log`) are not source edits.
 const CHECK_TOOL = /^(npm|npx|pnpm|yarn|tsc|node|tsx|vitest|jest)(\s|$)/;
 
@@ -286,13 +320,15 @@ const WRAPPERS = new Map<string, Wrapper>([
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 /** Remove known wrappers and their operands without interpreting a shell. */
-interface Payloads { shell: string[]; argv: boolean }
-function normalizeSegment(seg: string, payloads: Payloads = { shell: [], argv: false }): string {
+interface Payloads { shell: string[]; argv: boolean; query: boolean }
+const newPayloads = (): Payloads => ({ shell: [], argv: false, query: false });
+function normalizeSegment(seg: string, payloads: Payloads = newPayloads()): string {
   let words = shellWords(seg) ?? [];
   let first = true; // only the segment's own first program can be the Bash `time` keyword
+  let assignments = true; // NAME=value words are environment only for the shell and for env
   while (words.length > 0) {
     let i = 0;
-    while (i < words.length && ASSIGNMENT.test(words[i]!)) i++;
+    while (assignments && i < words.length && ASSIGNMENT.test(words[i]!)) i++;
     const program = words[i++] ?? "";
     const name = program.slice(program.lastIndexOf("/") + 1);
     if (!name || /\s/.test(name)) return "";
@@ -305,6 +341,8 @@ function normalizeSegment(seg: string, payloads: Payloads = { shell: [], argv: f
     // runs `-f` and never npm. Only a pathed program is GNU time (Codex review of #552).
     const wrapper = first && name === "time" && program === "time" ? BASH_TIME : WRAPPERS.get(name);
     first = false;
+    // `nice -n 5 CI=1 npm test` asks nice to run a program named `CI=1` (Codex review of #552).
+    assignments = name === "env";
     // One shell word stays one token (Codex reviews of #552): whitespace inside a word becomes a NUL,
     // which neither \s nor the check patterns' word boundary accept, so `npm 'run typecheck'` is no
     // check while `node --test 'my test.mjs'` and `tsc -p 'my project'` still are.
@@ -319,7 +357,8 @@ function normalizeSegment(seg: string, payloads: Payloads = { shell: [], argv: f
         || (opt.startsWith("--") ? token.startsWith(`${opt}=`) : token.startsWith(opt));
       const payloadOption = wrapper.payloads?.find(match);
       const option = payloadOption ?? wrapper.values?.find(match);
-      if (!option) return ""; // Includes command -v/-V and wrapper help/version queries.
+      // Includes command -v/-V and wrapper help/version queries: a lookup, never a check or an edit.
+      if (!option) { payloads.query = true; return ""; }
       const value = token === option ? words[i++] : token.slice(option.length + (option.startsWith("--") ? 1 : 0));
       if (!value) return "";
       if (payloadOption) { payload = value; break; }
@@ -329,13 +368,17 @@ function normalizeSegment(seg: string, payloads: Payloads = { shell: [], argv: f
       // A script that runs (see classifyCommand), or argv words such as `env -S` where `>` is literal.
       if (SHELL_PAYLOAD.has(name)) {
         payloads.shell.push(payload);
-        if (/[;&|\n$`<>]/.test(payload) || i !== words.length) return "";
+        // A single command with plain redirects (`npx -c 'npm test > log'`, `tsc --noEmit 2>log`) is
+        // still that command; anything compound or expanding has no attributable outcome.
+        const bare = payload.replace(/\d*>{1,2}(?:&\d+|\s*[^\s;&|<>$`]+)/g, " ");
+        if (/[;&|\n$`<>]/.test(bare) || i !== words.length) return "";
         words = shellWords(payload) ?? [];
       } else {
         // `env -S 'cp source' dest` splits the payload into words and appends the rest; nothing in it
         // is shell syntax, so `>` there is a literal argument.
         payloads.argv = true;
-        const split = shellWords(payload);
+        // GNU env -S expands ${NAME}: an unknown argument earns no check.
+        const split = payload.includes("$") ? null : shellWords(payload);
         if (split === null) return "";
         words = [...split, ...words.slice(i)];
       }
@@ -363,6 +406,11 @@ export function classifyCommand(command: string): {
   mutationSegment: number | null;
   /** Every mutating segment's index, in order. */
   mutationSegments: number[];
+  /**
+   * Mutating segments whose edit may have happened even when the command failed: a wrapper script
+   * (`npx -c 'cp a b && npm test'`) can edit and then fail on a later inner step (Codex review of #552).
+   */
+  stickyMutations: number[];
   /** Per segment: whether it runs whatever earlier segments returned. */
   unconditional: boolean[];
   /** Where the last mutating segment sits relative to the check segments (null when nothing mutates). */
@@ -374,7 +422,7 @@ export function classifyCommand(command: string): {
     // still counts as an edit (`cat > src/a.ts <<EOF ...`), after anything it might have checked.
     const mutates = MUTATING_BASH.some((re) => re.test(command));
     return { kinds: [], checkSegments: [], segmentCount: 1, attribution: "none", mutates,
-      mutationSegment: mutates ? 0 : null, mutationSegments: mutates ? [0] : [],
+      mutationSegment: mutates ? 0 : null, mutationSegments: mutates ? [0] : [], stickyMutations: [],
       mutationPosition: mutates ? "after-checks" : null, unconditional: [true] };
   }
   const segments = split.segments;
@@ -384,9 +432,11 @@ export function classifyCommand(command: string): {
   let lastCheck = -1;
   let lastMutation = -1;
   const mutationSegments: number[] = [];
+  const stickyMutations: number[] = [];
   segments.forEach((raw, i) => {
-    const payloads: Payloads = { shell: [], argv: false };
+    const payloads = newPayloads();
     const seg = normalizeSegment(raw, payloads);
+    const shellText = unquoted(withoutAssignments(raw)); // what the outer shell itself interprets
     // A help or version flag anywhere makes a checker invocation a query, also after `--` (`npm test --
     // --help` prints vitest's usage and exits 0). The price is that `--grep --help` earns no check: a
     // missed check is safe, a credited one that never ran is not. Other programs are queries only with
@@ -398,20 +448,31 @@ export function classifyCommand(command: string): {
     // outer exit status cannot tell which inner branch ran, and an edit that may have happened must
     // never let an earlier green check pass as verifying it. `env -S 'sed -i …'` runs its words
     // directly: only the executed program can edit, and a `>` there is literal. Codex reviews of #552.
-    const payloadMutates = payloads.shell.some((p) => classifyCommand(p).mutates)
-      || (payloads.argv && !query && ARGV_MUTATION.test(seg));
+    const shellPayloadMutates = payloads.shell.some((p) => classifyCommand(p).mutates);
+    if (shellPayloadMutates) stickyMutations.push(i);
+    const mutation = (isMutation: boolean) => {
+      if (!isMutation) return;
+      lastMutation = i;
+      mutationSegments.push(i);
+    };
+    // A lookup (`command -v patch`) or query runs no check, and its operands are no edit; only the
+    // outer shell's own redirect can still write (`env -S 'printf %s' --help > src/m.ts`).
+    if (payloads.query || query) {
+      mutation(shellPayloadMutates || MUTATING_BASH[REDIRECT]!.test(shellText));
+      return;
+    }
+    const payloadMutates = shellPayloadMutates || (payloads.argv && ARGV_MUTATION.test(seg));
     let hit = false;
-    if (query && !payloadMutates) return; // neither a check nor an edit
     if (TYPECHECK.some((re) => re.test(seg))) { kinds.push("typecheck"); checkSegments.push(i); hit = true; }
     if (TESTS.some((re) => re.test(seg))) { kinds.push("tests"); checkSegments.push(i); hit = true; }
     if (hit) {
       checkSegmentCount++;
       lastCheck = i;
-    } else if (payloadMutates
-        // Leading assignments are environment, not commands: `TMPDIR=/tmp/patch echo ok` edits nothing.
-        || (!CHECK_TOOL.test(seg) && MUTATING_BASH.some((re) => re.test(unquoted(withoutAssignments(raw)))))) {
-      lastMutation = i; // `echo x > src/a.ts` mutates; `npm test > log` is a check, not an edit
-      mutationSegments.push(i);
+    } else {
+      // Only a recognized check's redirect is exempt (`npm test > log`); any other program writing
+      // through a redirect edits, checker binaries included (`env -S 'node -p' 42 > src/v.ts`).
+      // Leading assignments are environment, not commands: `TMPDIR=/tmp/patch echo ok` edits nothing.
+      mutation(payloadMutates || MUTATING_BASH.some((re) => re.test(shellText)));
     }
   });
   // A pipe hides the check's exit status (`npm test | tail` exits with tail's status); so do `;`,
@@ -426,7 +487,7 @@ export function classifyCommand(command: string): {
   // `&&` or `||` runs only conditionally (Codex review).
   const unconditional = split.before.map((sep, i) => i === 0 || sep === ";" || sep === "&" || sep === "\n");
   return { kinds, checkSegments, segmentCount: segments.length, attribution, mutates,
-    mutationSegment: mutates ? lastMutation : null, mutationSegments, mutationPosition, unconditional };
+    mutationSegment: mutates ? lastMutation : null, mutationSegments, stickyMutations, mutationPosition, unconditional };
 }
 
 /** Outcome of a finished pi bash tool call; pi appends `Command exited with code N` on failure. */
@@ -492,6 +553,7 @@ export function createVerificationTelemetry() {
             }
             if (c.mutationSegment !== null) {
               pendingMutations.set(id, { segments: c.mutationSegments, positions: c.mutationSegments.map(at),
+                sticky: c.stickyMutations,
                 segmentCount: c.segmentCount, attribution: c.attribution, unconditional: c.unconditional });
             }
           }
@@ -512,7 +574,7 @@ export function createVerificationTelemetry() {
           let at: number | null = null;
           for (const [i, segment] of m.segments.entries()) {
             if (!segmentRan(segment, m.unconditional, m.attribution, ev["isError"])) continue;
-            if (ev["isError"] !== false && segment === m.segmentCount - 1) continue;
+            if (ev["isError"] !== false && segment === m.segmentCount - 1 && !m.sticky.includes(segment)) continue;
             at = m.positions[i]!;
           }
           if (at !== null) {
