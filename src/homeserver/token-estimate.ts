@@ -25,10 +25,15 @@ export const IMAGE_TOKEN_ESTIMATE = 4096;
 const CHARS_PER_TOKEN = 4;
 const DATA_IMAGE_BASE64 = /^data:image\/[a-z0-9.+-]+(?:;[a-z0-9.+-]+=[^;,]*)*;base64,/i;
 
+/** Path of a discountable payload: message index, content-part index, and its field. */
+type PayloadPath = string;
+const payloadPath = (message: number, part: number, field: "image_url" | "url"): PayloadPath =>
+  `${message}/${part}/${field}`;
+
 interface ImageFootprint {
   images: number;
-  /** Holder object and key of every discountable data-URL payload. */
-  payloads: Array<{ holder: Record<string, unknown>; key: string }>;
+  /** Paths of the discountable data-URL payloads, classified on the decoded body. */
+  payloads: PayloadPath[];
 }
 
 function footprint(body: unknown): ImageFootprint {
@@ -36,25 +41,24 @@ function footprint(body: unknown): ImageFootprint {
   if (body === null || typeof body !== "object" || Array.isArray(body)) return result;
   const messages = (body as Record<string, unknown>)["messages"];
   if (!Array.isArray(messages)) return result;
-  for (const message of messages) {
-    if (message === null || typeof message !== "object") continue;
+  messages.forEach((message, m) => {
+    if (message === null || typeof message !== "object" || Array.isArray(message)) return;
     const content = (message as Record<string, unknown>)["content"];
-    if (!Array.isArray(content)) continue;
-    for (const part of content) {
-      if (part === null || typeof part !== "object" || Array.isArray(part)) continue;
+    if (!Array.isArray(content)) return;
+    content.forEach((part, c) => {
+      if (part === null || typeof part !== "object" || Array.isArray(part)) return;
       const p = part as Record<string, unknown>;
-      if (p["type"] !== "image_url") continue;
+      if (p["type"] !== "image_url") return;
       result.images += 1;
       const field = p["image_url"];
       if (typeof field === "string") {
-        if (DATA_IMAGE_BASE64.test(field)) result.payloads.push({ holder: p, key: "image_url" });
+        if (DATA_IMAGE_BASE64.test(field)) result.payloads.push(payloadPath(m, c, "image_url"));
       } else if (field !== null && typeof field === "object" && !Array.isArray(field)) {
-        const holder = field as Record<string, unknown>;
-        const url = holder["url"];
-        if (typeof url === "string" && DATA_IMAGE_BASE64.test(url)) result.payloads.push({ holder, key: "url" });
+        const url = (field as Record<string, unknown>)["url"];
+        if (typeof url === "string" && DATA_IMAGE_BASE64.test(url)) result.payloads.push(payloadPath(m, c, "url"));
       }
-    }
-  }
+    });
+  });
   return result;
 }
 
@@ -65,37 +69,95 @@ export function imageFootprint(body: unknown): { images: number; dataUrls: numbe
 }
 
 /**
- * Raw (as-sent) JSON length of the string tokens in `rawBody` that decode to one of `payloads`,
- * matching each payload occurrence at most once. Only string tokens that start with `"data:` are
- * decoded; any other spelling is simply not discounted, which can only over-count.
+ * Raw (as-sent) lengths, without the quotes, of the string tokens at the image payload paths
+ * `messages[m].content[c].image_url` and `messages[m].content[c].image_url.url`, read from the
+ * raw JSON by position. Duplicate object keys resolve like JSON.parse: the last one wins. The
+ * body is already known to be valid JSON. Throws on anything unexpected; the caller then
+ * discounts nothing, which can only over-count.
  */
-function rawPayloadChars(rawBody: string, payloads: string[]): number {
-  const remaining = new Map<string, number>();
-  for (const payload of payloads) remaining.set(payload, (remaining.get(payload) ?? 0) + 1);
-  let discounted = 0;
+function rawPayloadSpans(raw: string): Map<PayloadPath, number> {
+  const spans = new Map<PayloadPath, number>();
   let i = 0;
-  while (i < rawBody.length && remaining.size > 0) {
-    if (rawBody.charCodeAt(i) !== 0x22) { i++; continue; } // outside a string token
-    let end = i + 1;
-    while (end < rawBody.length) {
-      const c = rawBody.charCodeAt(end);
-      if (c === 0x5c) { end += 2; continue; } // backslash escape
-      if (c === 0x22) break;
-      end++;
+  const ws = (): void => {
+    while (i < raw.length) {
+      const c = raw.charCodeAt(i);
+      if (c === 0x20 || c === 0x0a || c === 0x0d || c === 0x09) i++; else break;
     }
-    if (rawBody.startsWith('"data:', i)) {
-      const token = rawBody.slice(i, end + 1);
-      let value: unknown;
-      try { value = JSON.parse(token); } catch { value = undefined; }
-      const left = typeof value === "string" ? remaining.get(value) : undefined;
-      if (typeof value === "string" && left !== undefined) {
-        discounted += token.length - 2; // the quotes stay counted as framing
-        if (left === 1) remaining.delete(value); else remaining.set(value, left - 1);
+  };
+  // Returns the raw token [start, end) of the string starting at i; leaves i after it.
+  const stringToken = (): [number, number] => {
+    if (raw.charCodeAt(i) !== 0x22) throw new Error("expected string");
+    const start = i;
+    i++;
+    while (i < raw.length) {
+      const c = raw.charCodeAt(i);
+      if (c === 0x5c) { i += 2; continue; }
+      if (c === 0x22) { i++; return [start, i]; }
+      i++;
+    }
+    throw new Error("unterminated string");
+  };
+  // path: the keys/indexes from the root, only tracked while it can still reach a payload.
+  const value = (path: Array<string | number> | null): void => {
+    ws();
+    const c = raw[i];
+    if (c === "{") {
+      i++;
+      ws();
+      if (raw[i] === "}") { i++; return; }
+      for (;;) {
+        ws();
+        const [ks, ke] = stringToken();
+        const key = JSON.parse(raw.slice(ks, ke)) as string;
+        ws();
+        if (raw[i] !== ":") throw new Error("expected colon");
+        i++;
+        value(childPath(path, key));
+        ws();
+        if (raw[i] === ",") { i++; continue; }
+        if (raw[i] === "}") { i++; return; }
+        throw new Error("expected , or }");
       }
     }
-    i = end + 1;
-  }
-  return discounted;
+    if (c === "[") {
+      i++;
+      ws();
+      if (raw[i] === "]") { i++; return; }
+      for (let index = 0; ; index++) {
+        value(childPath(path, index));
+        ws();
+        if (raw[i] === ",") { i++; continue; }
+        if (raw[i] === "]") { i++; return; }
+        throw new Error("expected , or ]");
+      }
+    }
+    if (c === '"') {
+      const [start, end] = stringToken();
+      const target = path === null ? null : payloadTarget(path);
+      if (target !== null) spans.set(target, end - start - 2);
+      return;
+    }
+    // number, true, false, null
+    while (i < raw.length && !",]} \n\r\t".includes(raw[i]!)) i++;
+  };
+  value([]);
+  return spans;
+}
+
+const PAYLOAD_PATH_SHAPE: Array<(step: string | number) => boolean> = [
+  (s) => s === "messages", (s) => typeof s === "number", (s) => s === "content",
+  (s) => typeof s === "number", (s) => s === "image_url", (s) => s === "url",
+];
+
+function childPath(path: Array<string | number> | null, step: string | number): Array<string | number> | null {
+  if (path === null || path.length >= PAYLOAD_PATH_SHAPE.length) return null;
+  return PAYLOAD_PATH_SHAPE[path.length]!(step) ? [...path, step] : null;
+}
+
+function payloadTarget(path: Array<string | number>): PayloadPath | null {
+  if (path.length === 5) return payloadPath(path[1] as number, path[3] as number, "image_url");
+  if (path.length === 6) return payloadPath(path[1] as number, path[3] as number, "url");
+  return null;
 }
 
 /**
@@ -103,9 +165,11 @@ function rawPayloadChars(rawBody: string, payloads: string[]): number {
  * the raw body is parsed here, and a body that is not JSON falls back to chars/4.
  *
  * Text is always measured as raw (as-sent) characters, exactly as for a body without images, so
- * adding an image can never lower the estimate of the rest. Each discountable data-URL payload
- * is subtracted in its own raw spelling, so the client's escaping inside the base64 (for example
- * `/` as `\/`) cannot change the estimate either.
+ * adding an image can never lower the estimate of the rest. Which fields are image payloads is
+ * decided on the decoded body; the discount for each is the raw length of that exact field,
+ * located by its JSON path, so the client's escaping (for example `/` as `\/`, or an escaped
+ * colon in `data:`) cannot change the estimate, and a copy of the URL in a text part is never
+ * discounted.
  */
 export function estimateChatPromptTokens(rawBody: string, parsed?: unknown): number {
   let body = parsed;
@@ -118,7 +182,15 @@ export function estimateChatPromptTokens(rawBody: string, parsed?: unknown): num
   }
   const { images, payloads } = footprint(body);
   if (images === 0) return Math.ceil(rawBody.length / CHARS_PER_TOKEN);
-  const values = payloads.map(({ holder, key }) => holder[key] as string);
-  const textChars = Math.max(0, rawBody.length - rawPayloadChars(rawBody, values));
+  let discounted = 0;
+  if (payloads.length > 0) {
+    try {
+      const spans = rawPayloadSpans(rawBody);
+      for (const path of payloads) discounted += spans.get(path) ?? 0;
+    } catch {
+      discounted = 0; // unexpected shape: discount nothing (over-counts, never under-counts)
+    }
+  }
+  const textChars = Math.max(0, rawBody.length - discounted);
   return Math.ceil(textChars / CHARS_PER_TOKEN) + images * IMAGE_TOKEN_ESTIMATE;
 }

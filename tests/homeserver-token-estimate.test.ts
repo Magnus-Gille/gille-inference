@@ -63,6 +63,31 @@ describe("chat prompt-token estimate (INFER-548)", () => {
     expect(est).toBeLessThan(Math.ceil(dataUrl.length / 4) + IMAGE_TOKEN_ESTIMATE + 200);
   });
 
+  it("discounts the image field itself, not an earlier text copy with other escaping (Codex round 4)", () => {
+    const slashy = `data:image/png;base64,${"ab/+".repeat(100_000)}`;
+    const plain = body([
+      { type: "text", text: slashy },
+      { type: "image_url", image_url: { url: slashy } },
+    ]);
+    // Escape only the text copy: it decodes identically but is longer on the wire.
+    const firstUrl = plain.indexOf(slashy);
+    const escapedText = plain.slice(0, firstUrl) + slashy.replace(/\//g, "\\/") + plain.slice(firstUrl + slashy.length);
+    expect(JSON.parse(escapedText)).toEqual(JSON.parse(plain));
+    expect(estimateChatPromptTokens(escapedText)).toBe(
+      Math.ceil((escapedText.length - slashy.length) / 4) + IMAGE_TOKEN_ESTIMATE);
+  });
+
+  it("recognises a data URL whose prefix is JSON-escaped (Codex round 4)", () => {
+    const raw = body([{ type: "image_url", image_url: { url: dataUrl } }]).replace("data:image", "data\\u003aimage");
+    expect(JSON.parse(raw)).toEqual(JSON.parse(body([{ type: "image_url", image_url: { url: dataUrl } }])));
+    expect(estimateChatPromptTokens(raw)).toBeLessThan(IMAGE_TOKEN_ESTIMATE + 100);
+  });
+
+  it("a duplicate image_url key is measured like JSON.parse reads it: the last one wins", () => {
+    const raw = `{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"${"x".repeat(40_000)}","url":"${dataUrl}"}}]}]}`;
+    expect(estimateChatPromptTokens(raw)).toBe(Math.ceil((raw.length - dataUrl.length) / 4) + IMAGE_TOKEN_ESTIMATE);
+  });
+
   it("still counts a data URL placed in a text part as text", () => {
     const raw = body([{ type: "text", text: dataUrl }]);
     expect(estimateChatPromptTokens(raw)).toBe(Math.ceil(raw.length / 4));
