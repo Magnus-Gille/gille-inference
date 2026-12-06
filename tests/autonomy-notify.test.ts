@@ -23,6 +23,14 @@ done
 cat > "$out/body"
 `;
 
+// A stand-in jq, so the test needs no jq on the developer's machine: it implements only the
+// script's `jq -n --arg t <text> --argjson c <chat> '{chat_id:$c,text:$t}'` call.
+const STUB_JQ = `#!${process.execPath}
+const args = process.argv.slice(2);
+const value = (flag, name) => { const i = args.findIndex((a, j) => a === flag && args[j + 1] === name); return args[i + 2]; };
+process.stdout.write(JSON.stringify({ chat_id: JSON.parse(value("--argjson", "c")), text: value("--arg", "t") }) + "\\n");
+`;
+
 let dir = "";
 afterEach(() => {
   if (dir) rmSync(dir, { recursive: true, force: true });
@@ -36,6 +44,8 @@ describe("deploy/autonomy-notify.sh (INFER-543)", () => {
     execFileSync("mkdir", ["-p", bin]);
     writeFileSync(join(bin, "curl"), STUB_CURL);
     chmodSync(join(bin, "curl"), 0o755);
+    writeFileSync(join(bin, "jq"), STUB_JQ);
+    chmodSync(join(bin, "jq"), 0o755);
     const envFile = join(dir, "env");
     writeFileSync(envFile, `RATATOSKR_SEND_API_KEY=${SENTINEL}\nRATATOSKR_OWNER_CHAT_ID=42\n`);
 

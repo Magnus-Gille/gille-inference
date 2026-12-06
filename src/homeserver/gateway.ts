@@ -1224,14 +1224,6 @@ function estimateTokens(rawBody: string, effectiveMax: number): number {
   return Math.ceil(rawBody.length / 4) + effectiveMax;
 }
 
-/**
- * Chat-completions variant: image parts count a fixed per-image budget instead of their base64
- * payload (INFER-548). Only `/v1/chat/completions` forwards `messages`, so `/delegate` keeps
- * estimateTokens().
- */
-function estimateChatTokens(rawBody: string, effectiveMax: number, parsed: unknown): number {
-  return estimateChatPromptTokens(rawBody, parsed) + effectiveMax;
-}
 
 interface ParsedChatBody {
   obj: Record<string, unknown>;
@@ -1597,11 +1589,6 @@ function traceErrorClassForOutcome(outcome: string, errorClass: string | null): 
 // whereas canonicalizeModelTrusted() validates them against the resident catalogue → real id). No
 // HTTP path imported it; every record site now uses canonicalizeModelTrusted() (catalogue.ts).
 
-/** Estimate chat prompt tokens from the raw body when no usage frame is available. */
-function estimatePromptTokens(rawBody: string): number {
-  return estimateChatPromptTokens(rawBody);
-}
-
 /** A metered result that charges nothing (errored / non-2xx upstream). */
 const ZERO_RESULT: MeteredResult = { totalTokens: 0, promptTokens: null, completionTokens: null, canonicalModel: null, ttftMs: null };
 
@@ -1939,7 +1926,6 @@ const HANDLER_OWNED_OUTCOMES = new Set([
 ]);
 
 async function handleChatProxy(
-  rawBody: string,
   parsed: ParsedChatBody,
   res: ServerResponse,
   cfg: HomeserverConfig,
@@ -1947,6 +1933,8 @@ async function handleChatProxy(
   lctx: LogCtx,
   principal: PrincipalContext,
   memoryDeps: HostMemoryAdmissionDeps,
+  /** The admission prompt estimate, reused when the upstream reports no usage (INFER-548). */
+  promptEstimate: number,
   contentCapture: ContentCapture = "default",
 ): Promise<MeteredResult> {
   // C3: the model is safe to label only after upstream returns 2xx for it. We thread the
@@ -2553,7 +2541,6 @@ async function handleChatProxy(
     // No usage frame: fall back to a conservative estimate (prompt + capped completion). An
     // owner's uplifted allowance is headroom, not observed output: bill the ordinary ceiling.
     const fallbackCompletion = reservationMaxTokens(cfg, parsed.model, effectiveMax, maxTokensTier(principal));
-    const promptEstimate = estimatePromptTokens(rawBody);
     return {
       totalTokens: promptEstimate + fallbackCompletion,
       promptTokens: promptEstimate,
@@ -2709,7 +2696,6 @@ async function handleChatProxy(
     // which would over-bill an unmetered response).
     emitInferenceTrace("ok");
     emitResponseTrace("ok");
-    const promptEstimate = estimatePromptTokens(rawBody);
     return {
       totalTokens: promptEstimate,
       promptTokens: promptEstimate,
@@ -2721,7 +2707,6 @@ async function handleChatProxy(
     // 2xx JSON without a usage frame — fall back to the prompt-only estimate as well.
     emitInferenceTrace("ok");
     emitResponseTrace("ok");
-    const promptEstimate = estimatePromptTokens(rawBody);
     return {
       totalTokens: promptEstimate,
       promptTokens: promptEstimate,
@@ -5765,11 +5750,10 @@ export async function handleRequest(
       }
       // Floor at 1, ceiling at the per-request cap (owner-tier explicit requests: ownerMaxTokens).
       const effectiveMax = clampMaxTokensForModel(cfg, parsed.model, parsed.requestedMax, maxTokensTier(principal));
-      const est = estimateChatTokens(
-        raw,
-        reservationMaxTokens(cfg, parsed.model, effectiveMax, maxTokensTier(principal)),
-        parsed.obj
-      );
+      // INFER-548: one prompt estimate (image parts at a fixed budget) for both the admission
+      // reservation and the no-usage-frame billing fallback in handleChatProxy.
+      const promptEstimate = estimateChatPromptTokens(raw, parsed.obj);
+      const est = promptEstimate + reservationMaxTokens(cfg, parsed.model, effectiveMax, maxTokensTier(principal));
       // Backoff is keyed by authenticated caller and known model, never global.
       const failureBackoff = lctx.node === "m5" && parsed.model !== null &&
         (principal.modelAllowList.length === 0 || principal.modelAllowList.includes(parsed.model))
@@ -5785,7 +5769,7 @@ export async function handleRequest(
         return;
       }
       await admitAndMeterLogged(res, controller, principal, parsed.model, est, lctx, async () => {
-        const result = await handleChatProxy(raw, parsed, res, cfg, effectiveMax, lctx, principal, hostMemoryDeps, requestContentCapture);
+        const result = await handleChatProxy(parsed, res, cfg, effectiveMax, lctx, principal, hostMemoryDeps, promptEstimate, requestContentCapture);
         traceOutcomeOverride = result.traceOutcome ?? null;
         traceErrorClassOverride = result.traceErrorClass ?? null;
         return result;

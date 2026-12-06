@@ -137,6 +137,10 @@ describe("runtimeVersionProvesCommit (INFER-544)", () => {
     // Conflicting revision with the expected prefix on the compiler line (Codex review of #554).
     expect(runtimeVersionProvesCommit("version: 7254 (0123abc)\nbuilt with cc-f727eab for x86_64", commit)).toBe(false);
     expect(runtimeVersionProvesCommit(`version: 7254 (0123abc)\nbuilt from ${commit}`, commit)).toBe(false);
+    // An unparseable revision line refuses, with or without a matching line or a full hash elsewhere.
+    expect(runtimeVersionProvesCommit("version: 7254 (f727eab)\nversion: 7254 (unknown)", commit)).toBe(false);
+    expect(runtimeVersionProvesCommit(`version: 7254 (unknown)\nbuilt from ${commit}`, commit)).toBe(false);
+    expect(runtimeVersionProvesCommit("version: 7254 (f727eab)\r\nbuilt with cc", commit)).toBe(true);
     const other = "0".repeat(40);
     expect(runtimeVersionProvesCommit(`llama.cpp ${commit} ${other}`, commit)).toBe(false);
   });
