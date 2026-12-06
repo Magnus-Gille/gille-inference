@@ -12,7 +12,13 @@ import { closeDb, initDb } from "../src/db.js";
  * (reconcileCredits) would also fail, on both MCP `ask` and HTTP chat.
  */
 
-const fault = vi.hoisted(() => ({ quota: false, refund: false, commit: false, quotaCalls: [] as string[] }));
+const fault = vi.hoisted(() => ({
+  quota: false, refund: false, commit: false, quotaCalls: [] as string[],
+  // Key-liveness checks from this call number on (1-based) report the key revoked; 0 = never.
+  revokeFromCheck: 0, activeChecks: 0,
+  // Key-liveness checks from this call number on (1-based) throw, like a failed lookup; 0 = never.
+  throwFromCheck: 0,
+}));
 vi.mock("../src/homeserver/quota.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/homeserver/quota.js")>();
   return {
@@ -55,6 +61,12 @@ vi.mock("../src/homeserver/keystore.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/homeserver/keystore.js")>();
   return {
     ...actual,
+    isKeyHashActive: (...args: Parameters<typeof actual.isKeyHashActive>) => {
+      fault.activeChecks++;
+      if (fault.revokeFromCheck > 0 && fault.activeChecks >= fault.revokeFromCheck) return false;
+      if (fault.throwFromCheck > 0 && fault.activeChecks >= fault.throwFromCheck) throw new Error("database is locked");
+      return actual.isKeyHashActive(...args);
+    },
     reconcileCredits: (...args: Parameters<typeof actual.reconcileCredits>) => {
       if (fault.refund) throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
       return actual.reconcileCredits(...args);
@@ -126,6 +138,9 @@ beforeEach(() => {
   fault.refund = false;
   fault.commit = false;
   fault.quotaCalls = [];
+  fault.revokeFromCheck = 0;
+  fault.throwFromCheck = 0;
+  fault.activeChecks = 0;
   upstreamHits = 0;
 });
 
@@ -198,6 +213,84 @@ describe("credit + quota reservation under store faults (INFER-531)", () => {
     expect(fault.quotaCalls).toContain(alias); // the request reached the injected quota fault
     expect(upstreamHits).toBe(0);
     expect(creditsUsed(alias)).toBe(0);
+  });
+
+  it("ask_batch logs the content-free cause when a task fails inside the gateway (INFER-533)", async () => {
+    const { alias, key } = freshKey("ask");
+    fault.quota = true;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const res = await fetch(`http://127.0.0.1:${gatewayPort}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${key}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+          params: { name: "ask_batch", arguments: { tasks: [{ model: "mellum", prompt: "SECRET-BATCH-PROMPT" }] } } }),
+      });
+      const text = await res.text();
+      expect(text).toContain("upstream_error");
+      const logged = warn.mock.calls.find((call) => call[0] === "ask_batch: task failed inside the gateway");
+      expect(logged?.[1]).toEqual({ index: 0, reason: "Error" });
+      expect(JSON.stringify(warn.mock.calls)).not.toContain("SECRET-BATCH-PROMPT");
+      expect(JSON.stringify(warn.mock.calls)).not.toContain("database is locked");
+    } finally {
+      warn.mockRestore();
+    }
+    expect(fault.quotaCalls).toContain(alias);
+    expect(upstreamHits).toBe(0);
+  });
+
+  it.each([
+    ["a revoked key", "revokeFromCheck", "invalid_api_key"],
+    ["a failed authorization lookup (Codex r10)", "throwFromCheck", "authorization_lookup_failed"],
+  ] as const)("a failed refund of an unrun batch item is logged with its cause and request id: %s (INFER-533)", async (_label, knob, cause) => {
+    const { key } = freshKey("ask");
+    fault.refund = true;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      // Reservation succeeds. Liveness check 1 is the batch's own pre-item check; from check 2 (the
+      // post-admission re-check) the key reads as revoked, or its lookup throws, so the item is
+      // rolled back unrun and the failing refund must name that cause.
+      fault[knob] = 2;
+      await fetch(`http://127.0.0.1:${gatewayPort}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${key}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+          params: { name: "ask_batch", arguments: { tasks: [{ model: "mellum", prompt: "hello" }] } } }),
+      }).then((res) => res.text());
+      const refund = warn.mock.calls.find((call) => call[0] === "ask rollback: credit refund failed");
+      expect(refund).toBeDefined();
+      const detail = refund![1] as Record<string, unknown>;
+      expect(detail["cause"]).toBe(cause);
+      expect(typeof detail["request_id"]).toBe("string");
+      expect(detail["reason"]).toBe("Error");
+    } finally {
+      warn.mockRestore();
+    }
+    expect(upstreamHits).toBe(0);
+  });
+
+  it("a failed authorization lookup is recorded with its request id even when the refund succeeds (Codex r11)", async () => {
+    const { key } = freshKey("ask");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      fault.throwFromCheck = 2;
+      await fetch(`http://127.0.0.1:${gatewayPort}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${key}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+          params: { name: "ask_batch", arguments: { tasks: [{ model: "mellum", prompt: "hello" }] } } }),
+      }).then((res) => res.text());
+      const recorded = warn.mock.calls.find((call) => call[0] === "ask authorization re-check failed");
+      expect(recorded).toBeDefined();
+      const detail = recorded![1] as Record<string, unknown>;
+      expect(detail).toMatchObject({ cause: "authorization_lookup_failed", reason: "Error" });
+      expect(typeof detail["request_id"]).toBe("string");
+      expect(JSON.stringify(recorded)).not.toContain("database is locked");
+      expect(warn.mock.calls.some((call) => call[0] === "ask rollback: credit refund failed")).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(upstreamHits).toBe(0);
   });
 
   it("HTTP chat: quota write and credit refund both fail, no debit and no dispatch", async () => {

@@ -544,7 +544,13 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   text content is a delimited rendering, and `isError` is true only when every task failed. A
   top-level `content_capture: "none"` applies to every task that has none of its own, is refused
   up front when the gateway cannot honour it, and is echoed as `_meta.content_capture:
-  "suppressed"`. Before each task the gateway re-checks that the key (and OAuth grant) is still
+  "suppressed"` on every accepted batch, whatever its tasks' outcomes. A whole-batch refusal
+  returned before any task ran carries `_meta.m5_code: "invalid_request"` (or
+  `"content_capture_unavailable"`); the bundled client hands such an unconfirmed refusal (or a
+  parse, invalid-request or method-not-found JSON-RPC error) on with a fixed message built from
+  its code, never the gateway's own text, and reports anything else unconfirmed as
+  `content_capture_unconfirmed`. Each result entry keeps the `feedback_handle` a single `ask`
+  would return. Before each task the gateway re-checks that the key (and OAuth grant) is still
   active: the exact presented credential (minted key or OAuth access token, including expiry and
   refresh) is re-resolved read-only, and a scope change in place stops later tasks. The same check
   (plus the key's file grant) runs again after admission, immediately before dispatch; a change
