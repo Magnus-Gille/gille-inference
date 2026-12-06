@@ -1151,7 +1151,7 @@ const BATCH_NOT_RUN_CODES = new Set(["invalid_request", "content_capture_unavail
  * JSON-RPC errors the gateway returns before dispatching any tool: parse error, invalid request,
  * method not found. Anything else (an internal error in particular) may follow work that ran.
  */
-const PRE_DISPATCH_RPC_CODES = new Set([-32700, -32600, -32601]);
+const PRE_DISPATCH_RPC_CODES = new Map([[-32700, "Parse error"], [-32600, "Invalid Request"], [-32601, "Method not found"]]);
 
 /** A pre-dispatch JSON-RPC error with only a code and a string message: no room for results. */
 function isBareRpcError(error) {
@@ -1175,7 +1175,8 @@ function assertContentSuppressionConfirmed(toolName, response) {
   // missing) cannot carry the confirmation, so it is unconfirmed too (INFER-533).
   if (response && typeof response === "object" && "error" in response && response.error) {
     if (isBareRpcError(response.error)) {
-      return { jsonrpc: "2.0", id: response.id, error: { code: response.error.code, message: response.error.message } };
+      // The message is fixed by code, never copied: the gateway's text is unconfirmed content.
+      return { jsonrpc: "2.0", id: response.id, error: { code: response.error.code, message: PRE_DISPATCH_RPC_CODES.get(response.error.code) } };
     }
     throw new M5ClientError("content_capture_unconfirmed", "The gateway did not confirm content_capture suppression.");
   }
@@ -1200,7 +1201,8 @@ function assertContentSuppressionConfirmed(toolName, response) {
         jsonrpc: "2.0",
         id: response.id,
         result: {
-          content: [{ type: "text", text: result.content[0].text }],
+          // Fixed text by code, never the gateway's own text (unconfirmed content).
+          content: [{ type: "text", text: `ask_batch was refused before any task ran (${result._meta.m5_code}).` }],
           isError: true,
           _meta: { m5_code: result._meta.m5_code, retryable: result._meta.retryable === true },
         },
@@ -2092,11 +2094,21 @@ export async function createM5Client({
     // reuses and changes its arguments object during the preflight cannot drop the opt-out.
     // The original is validated first: serialization would silently drop a supplied
     // `content_capture: undefined`, which must be refused, not sent under the default policy.
-    const requested = contentCaptureToolCall(original);
     // Every envelope is snapshotted, whatever its method: a reused envelope changed into an
-    // opt-out tools/call during an await must not reach the wire unchecked.
-    const message = original !== null && typeof original === "object" ? JSON.parse(JSON.stringify(original)) : original;
-    const captureTool = contentCaptureToolCall(message);
+    // opt-out tools/call during an await must not reach the wire unchecked. A failure while
+    // reading or serializing the caller's object (a throwing getter or toJSON, a cycle) gets a
+    // fixed diagnostic: its own message may carry request content.
+    let requested;
+    let message;
+    let captureTool;
+    try {
+      requested = contentCaptureToolCall(original);
+      message = original !== null && typeof original === "object" ? JSON.parse(JSON.stringify(original)) : original;
+      captureTool = contentCaptureToolCall(message);
+    } catch (error) {
+      if (error instanceof M5ClientError) throw error;
+      throw new M5ClientError("invalid_input", "The request could not be read or serialized; nothing was sent.");
+    }
     if (captureTool !== requested) {
       throw new M5ClientError("invalid_input", "content_capture did not survive serialization; nothing was sent.");
     }

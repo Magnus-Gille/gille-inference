@@ -1283,9 +1283,14 @@ export async function runChatCompletion(
   let unauthorizedCause = "invalid_api_key";
   try {
     authorizedNow = args.stillAuthorized === undefined || args.stillAuthorized();
-  } catch {
+  } catch (error) {
     authorizedNow = false;
     unauthorizedCause = "authorization_lookup_failed";
+    // Recorded whether or not the refund below succeeds; content-free (no exception text).
+    console.warn("ask authorization re-check failed", {
+      request_id: inferenceRequestId, alias: principal.alias, cause: unauthorizedCause,
+      reason: error instanceof Error ? error.name : "unknown",
+    });
   }
   if (!authorizedNow) {
     startLease?.release();

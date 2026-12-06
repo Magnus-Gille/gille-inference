@@ -65,7 +65,7 @@ function stub(opts: { advertised: boolean; echo: boolean; startResult?: Record<s
         if (opts.batchRefusal !== undefined) {
           // A whole-batch refusal: text only, no results.
           return new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id, ...opts.envelopeExtra,
-            result: { content: [{ type: "text", text: "ask_batch: refused." }], isError: true,
+            result: { content: [{ type: "text", text: `ask_batch: refused. ${CANARY}` }], isError: true,
               _meta: { m5_code: opts.batchRefusal, retryable: false, partial: "leftover" }, partial: [{ text: "leftover" }] } }),
             { status: 200, headers: { "content-type": "application/json" } });
         }
@@ -359,10 +359,11 @@ describe("generic client entry points cannot bypass the guard", () => {
 
   it("hands on only the validated fields of a pre-dispatch RPC error (Codex r10)", async () => {
     const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
-    const s = stub({ advertised: true, echo: false, batchRpcError: { code: -32601, message: "Method not found" },
+    const s = stub({ advertised: true, echo: false, batchRpcError: { code: -32601, message: `Method not found: ${CANARY}` },
       envelopeExtra: { data: { results: [{ index: 0, text: "partial answer" }] } } });
     const out = await (await client(s)).rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ask_batch", arguments: args } });
     expect(out).toEqual({ jsonrpc: "2.0", id: 7, error: { code: -32601, message: "Method not found" } });
+    expect(JSON.stringify(out)).not.toContain(CANARY);
   });
 
   it("hands on only the validated fields of a not-run batch refusal (Codex r10)", async () => {
@@ -370,8 +371,22 @@ describe("generic client entry points cannot bypass the guard", () => {
     const s = stub({ advertised: true, echo: false, batchRefusal: "invalid_request", envelopeExtra: { data: "leftover" } });
     const out = await (await client(s)).rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ask_batch", arguments: args } });
     expect(out).toEqual({ jsonrpc: "2.0", id: 7, result: {
-      content: [{ type: "text", text: "ask_batch: refused." }], isError: true, _meta: { m5_code: "invalid_request", retryable: false } } });
+      content: [{ type: "text", text: "ask_batch was refused before any task ran (invalid_request)." }], isError: true,
+      _meta: { m5_code: "invalid_request", retryable: false } } });
     expect(JSON.stringify(out)).not.toContain("leftover");
+    expect(JSON.stringify(out)).not.toContain(CANARY);
+  });
+
+  it.each([
+    ["a throwing toJSON", () => ({ tasks: [{ model: "m1", prompt: "x", toJSON: () => { throw new Error(CANARY); } }], content_capture: "none" })],
+    ["a cycle", () => { const task: Record<string, unknown> = { model: "m1", prompt: "x" }; task[CANARY] = task; return { tasks: [task], content_capture: "none" }; }],
+  ])("refuses arguments with %s with a fixed diagnostic and sends nothing (Codex r11)", async (_label, make) => {
+    const s = stub({ advertised: true, echo: true });
+    const error = await (await client(s)).rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ask_batch", arguments: make() } })
+      .then(() => null, (e: unknown) => e as { code?: string; message?: string });
+    expect(error).toMatchObject({ code: "invalid_input" });
+    expect(String(error?.message)).not.toContain(CANARY);
+    expect(s.calls).toEqual([]);
   });
 
   it.each([

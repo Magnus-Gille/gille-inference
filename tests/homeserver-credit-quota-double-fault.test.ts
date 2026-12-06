@@ -269,6 +269,30 @@ describe("credit + quota reservation under store faults (INFER-531)", () => {
     expect(upstreamHits).toBe(0);
   });
 
+  it("a failed authorization lookup is recorded with its request id even when the refund succeeds (Codex r11)", async () => {
+    const { key } = freshKey("ask");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      fault.throwFromCheck = 2;
+      await fetch(`http://127.0.0.1:${gatewayPort}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${key}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+          params: { name: "ask_batch", arguments: { tasks: [{ model: "mellum", prompt: "hello" }] } } }),
+      }).then((res) => res.text());
+      const recorded = warn.mock.calls.find((call) => call[0] === "ask authorization re-check failed");
+      expect(recorded).toBeDefined();
+      const detail = recorded![1] as Record<string, unknown>;
+      expect(detail).toMatchObject({ cause: "authorization_lookup_failed", reason: "Error" });
+      expect(typeof detail["request_id"]).toBe("string");
+      expect(JSON.stringify(recorded)).not.toContain("database is locked");
+      expect(warn.mock.calls.some((call) => call[0] === "ask rollback: credit refund failed")).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(upstreamHits).toBe(0);
+  });
+
   it("HTTP chat: quota write and credit refund both fail, no debit and no dispatch", async () => {
     const { alias, key } = freshKey("chat");
     fault.quota = true;
