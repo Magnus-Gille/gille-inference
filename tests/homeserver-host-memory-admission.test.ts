@@ -787,6 +787,33 @@ describe("start leases (INFER-352, ADR-008)", () => {
     late!.release();
   });
 
+  it("debits a lease granted while the memory read runs", async () => {
+    const leases = new StartLeaseRegistry();
+    const c = conf("shadow", { a: 40, b: 40, r: 30 });
+    let late: StartLease | null = null;
+    const logs: Record<string, unknown>[] = [];
+    const readMemory = async () => {
+      late ??= leases.acquire("r", 60_000);
+      return { ok: true as const, memory: mem(128, 100) };
+    };
+    await admitHostMemoryWithLease(c, "b", { ...deps(leases), readMemory, log: (r) => logs.push(r) });
+    expect(logs[0]).toMatchObject({ leaseDebitBytes: 30 * GIB });
+    late!.release();
+  });
+
+  it("debits another model that is already ready at revalidation but was absent before", async () => {
+    // x started (unleased) and allocated after the memory sample; r stays resident.
+    const c = { mode: "enforce" as const, ...cfg({ x: 50, b: 75, r: 30 }, 10, { r: 30 }), retryAfterSeconds: 30 };
+    let calls = 0;
+    const getRunning = async () => (calls++ === 0
+      ? [{ model: "r", state: "ready" }]
+      : [{ model: "r", state: "ready" }, { model: "x", state: "ready" }]) as never;
+    const logs: Record<string, unknown>[] = [];
+    const b = await admitHostMemoryWithLease(c, "b", { ...deps(new StartLeaseRegistry(), () => [], 90), getRunning, log: (r) => logs.push(r) });
+    expect(logs[0]).toMatchObject({ evictionCreditBytes: 30 * GIB, inFlightDebitBytes: 50 * GIB });
+    expect(b.rejection).toMatchObject({ reason: "insufficient_memory" });
+  });
+
   it("an expired waiter never runs its decision, even when the handoff beats its timer", async () => {
     const leases = new StartLeaseRegistry();
     const holder = leases.exclusive(async () => {

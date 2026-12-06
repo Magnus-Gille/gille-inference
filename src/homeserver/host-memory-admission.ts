@@ -785,15 +785,24 @@ export async function admitHostMemoryWithLease(
         const after = await withDeadline((signal) => deps.getRunning(signal), remainingMs(), "residency revalidation");
         const stillReady = new Set(after.filter((r) => r.state === "ready").map((r) => r.model));
         creditRunning = creditable.filter((r) => stillReady.has(r.model));
-        const alreadyStarting = new Set((running ?? []).filter((r) => r.state === "starting").map((r) => r.model));
-        const newlyStarting = after.filter((r) => r.state === "starting" && r.model !== model && !alreadyStarting.has(r.model));
-        if (newlyStarting.length > 0) debitRunning = [...(running ?? []), ...newlyStarting];
+        // A model that is starting, or already ready, in the second snapshot but was neither in the
+        // first may have allocated after the memory sample: debit it as an in-flight start.
+        const seenBefore = new Set((running ?? []).filter((r) => r.state === "starting" || r.state === "ready").map((r) => r.model));
+        const appeared = new Set(after
+          .filter((r) => (r.state === "starting" || r.state === "ready") && r.model !== model && !seenBefore.has(r.model))
+          .map((r) => r.model));
+        if (appeared.size > 0) {
+          debitRunning = [...(running ?? []), ...[...appeared].map((m) => ({ model: m, state: "starting" }) as RunningSnapshotEntry)];
+        }
       } catch {
         creditRunning = [];
       }
     }
 
-    const decision = decideHostMemoryAdmission({ requestedModel: model, running: debitRunning, memory, config, leases, creditRunning });
+    // Leases granted while the observations ran (shadow `admission_busy` leases, issued outside the
+    // mutex) count too; the union keeps an earlier lease debited even if it was released meanwhile.
+    const decisionLeases = [...leases, ...registry.active(cutoff).filter((lease) => lease.afterSnapshot === true)];
+    const decision = decideHostMemoryAdmission({ requestedModel: model, running: debitRunning, memory, config, leases: decisionLeases, creditRunning });
     const enforced = config.mode === "enforce";
     const refused = enforced && decision.outcome === "refuse";
     // Every request that goes on to the backend may start the model, so it holds a lease: in shadow
