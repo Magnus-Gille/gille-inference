@@ -175,6 +175,12 @@ function usableAvailable(memory: HostMemorySnapshot): number {
 /** A start lease as the decision sees it: a model this gateway admitted a start of. */
 export interface ActiveStartLease {
   model: string;
+  /**
+   * Issued after the residency snapshot this decision uses was requested (only a shadow lease
+   * granted outside the mutex can be). The snapshot cannot speak for it, so a `ready` row for its
+   * model does not stand in for its debit.
+   */
+  afterSnapshot?: boolean;
 }
 
 export function decideHostMemoryAdmission(input: {
@@ -248,7 +254,8 @@ export function decideHostMemoryAdmission(input: {
   const visible = new Set((running ?? []).filter((r) => r.state === "starting" || r.state === "ready").map((r) => r.model));
   const leased = new Map<string, number>();
   for (const lease of leases) {
-    if (lease.model === requestedModel || visible.has(lease.model) || inFlight.has(lease.model)) continue;
+    if (lease.model === requestedModel || inFlight.has(lease.model)) continue;
+    if (visible.has(lease.model) && lease.afterSnapshot !== true) continue;
     leased.set(lease.model, config.modelBudgetBytes.get(lease.model) ?? 0);
   }
   let leaseDebit = 0;
@@ -442,6 +449,7 @@ export class StartLeaseRegistry {
     let unlock!: () => void;
     this.tail = new Promise<void>((resolve) => { unlock = resolve; });
     if (waitMs !== undefined && expired !== undefined) {
+      const waitUntil = Date.now() + Math.max(0, waitMs);
       let timer: ReturnType<typeof setTimeout> | undefined;
       const got = await Promise.race([
         previous.then(() => true),
@@ -450,6 +458,12 @@ export class StartLeaseRegistry {
       clearTimeout(timer);
       if (!got) {
         void previous.then(unlock);
+        return expired();
+      }
+      // The handoff can win the race after the deadline when the event loop was delayed; the
+      // absolute deadline decides, so an expired waiter never runs its decision.
+      if (Date.now() >= waitUntil) {
+        unlock();
         return expired();
       }
     } else {
@@ -463,10 +477,17 @@ export class StartLeaseRegistry {
   }
 
   /** Live leases after dropping expired ones. Call with the mutex held. */
-  active(): ActiveStartLease[] {
+  active(cutoff = Number.POSITIVE_INFINITY): ActiveStartLease[] {
     const now = this.now();
     for (const [token, entry] of this.entries) if (entry.expiresAt <= now) this.entries.delete(token);
-    return [...this.entries.values()].map((entry) => ({ model: entry.model }));
+    return [...this.entries].map(([token, entry]) => (
+      token >= cutoff ? { model: entry.model, afterSnapshot: true } : { model: entry.model }
+    ));
+  }
+
+  /** The first token a lease issued from now on will get: tokens below it predate this call. */
+  cutoff(): number {
+    return this.nextToken;
   }
 
   /**
@@ -474,10 +495,12 @@ export class StartLeaseRegistry {
    * existing lease was then created before this snapshot was taken, so `ready` proves its start
    * finished.
    */
-  retireReady(running: ReadonlyArray<{ model: string; state: string }> | null): void {
+  retireReady(running: ReadonlyArray<{ model: string; state: string }> | null, cutoff = Number.POSITIVE_INFINITY): void {
     if (running === null) return;
     const ready = new Set(running.filter((r) => r.state === "ready").map((r) => r.model));
-    for (const [token, entry] of this.entries) if (ready.has(entry.model)) this.entries.delete(token);
+    // Only leases issued before the snapshot was requested: a newer one (a shadow lease granted
+    // outside the mutex) may belong to a restart the snapshot cannot have seen.
+    for (const [token, entry] of this.entries) if (token < cutoff && ready.has(entry.model)) this.entries.delete(token);
   }
 
   /** Create a lease. Call with the mutex held. */
@@ -590,6 +613,8 @@ function errorText(err: unknown): string {
  * unavailable. A late settlement of the cancelled work is consumed here, never left unhandled.
  */
 function withDeadline<T>(run: (signal: AbortSignal) => Promise<T>, ms: number, what: string): Promise<T> {
+  // An exhausted budget skips the observation instead of granting it another millisecond.
+  if (!(ms > 0)) return Promise.reject(new Error(`${what} skipped: admission deadline exhausted`));
   return new Promise<T>((resolve, reject) => {
     const controller = new AbortController();
     const timer = setTimeout(() => {
@@ -685,7 +710,7 @@ export async function admitHostMemoryWithLease(
   // cannot stretch how long a request holds its admission slot (Codex round 5 on #553).
   const budgetMs = deps.observationTimeoutMs ?? DEFAULT_OBSERVATION_TIMEOUT_MS;
   const deadlineAt = Date.now() + budgetMs;
-  const remainingMs = (): number => Math.max(1, deadlineAt - Date.now());
+  const remainingMs = (): number => deadlineAt - Date.now();
   const busy = (): HostMemoryAdmission => {
     bestEffort(() => recordHostMemoryAdmission(config.mode, "refuse", "admission_busy"));
     bestEffort(() =>
@@ -712,7 +737,7 @@ export async function admitHostMemoryWithLease(
     };
   };
   return registry.exclusive(async () => {
-
+    const cutoff = registry.cutoff();
     let running: RunningSnapshotEntry[] | null = null;
     let residencyError: string | undefined;
     try {
@@ -721,8 +746,8 @@ export async function admitHostMemoryWithLease(
       // Unknown residency means no eviction credit (fail-conservative), never silently "empty".
       residencyError = errorText(err);
     }
-    registry.retireReady(running);
-    const leases = registry.active();
+    registry.retireReady(running, cutoff);
+    const leases = registry.active(cutoff);
 
     // A resident (or already starting) model needs no start. Count it, but skip the host reads and
     // the log line so steady-state traffic adds no per-request log volume.
@@ -749,19 +774,26 @@ export async function admitHostMemoryWithLease(
     // Revalidate eviction credit after the memory read: a resident evicted in between (by a start
     // outside this decision) is already counted in MemAvailable. Only residents still `ready` in
     // a second snapshot earn credit; if it cannot be taken, none do (fail-conservative).
+    // A start that appears only in the second snapshot (e.g. an internal starter, which holds no
+    // lease, that evicted a resident) is debited too: each model counts once across both
+    // snapshots and the leases.
     let creditRunning: RunningSnapshotEntry[] | null | undefined;
+    let debitRunning = running;
     const creditable = (running ?? []).filter((r) => r.model !== model && r.state === "ready");
     if (memory !== null && creditable.length > 0) {
       try {
         const after = await withDeadline((signal) => deps.getRunning(signal), remainingMs(), "residency revalidation");
         const stillReady = new Set(after.filter((r) => r.state === "ready").map((r) => r.model));
         creditRunning = creditable.filter((r) => stillReady.has(r.model));
+        const alreadyStarting = new Set((running ?? []).filter((r) => r.state === "starting").map((r) => r.model));
+        const newlyStarting = after.filter((r) => r.state === "starting" && r.model !== model && !alreadyStarting.has(r.model));
+        if (newlyStarting.length > 0) debitRunning = [...(running ?? []), ...newlyStarting];
       } catch {
         creditRunning = [];
       }
     }
 
-    const decision = decideHostMemoryAdmission({ requestedModel: model, running, memory, config, leases, creditRunning });
+    const decision = decideHostMemoryAdmission({ requestedModel: model, running: debitRunning, memory, config, leases, creditRunning });
     const enforced = config.mode === "enforce";
     const refused = enforced && decision.outcome === "refuse";
     // Every request that goes on to the backend may start the model, so it holds a lease: in shadow

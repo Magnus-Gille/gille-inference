@@ -3,6 +3,7 @@ import {
   admitHostMemory,
   admitHostMemoryWithLease,
   StartLeaseRegistry,
+  type StartLease,
   dispatchHoldingLease,
   decideHostMemoryAdmission,
   parseHostMemoryBudgets,
@@ -569,7 +570,8 @@ describe("admitHostMemory orchestration", () => {
     expect(shadow).toBeNull();
     expect(logs[0]).toMatchObject({ residencyKnown: false, reason: "host_memory_unknown" });
     expect(String(logs[0]!["residencyError"])).toContain("timed out");
-    expect(String(logs[0]!["memoryError"])).toContain("timed out");
+    // The residency read used the whole budget, so the memory read is skipped, not granted more.
+    expect(String(logs[0]!["memoryError"])).toMatch(/timed out|deadline exhausted/);
     // Enforce fails closed on the same condition instead of hanging.
     const enforce = await admitHostMemory(base("enforce"), "big", { leases: new StartLeaseRegistry(),
       getRunning: () => never(),
@@ -756,6 +758,49 @@ describe("start leases (INFER-352, ADR-008)", () => {
     // The queue still advances, and neither expired waiter ran its decision.
     expect((await admitHostMemoryWithLease(conf("enforce"), "a", { ...deps(leases), getRunning })).rejection).toBeNull();
     expect(getRunning).toHaveBeenCalledTimes(1);
+  });
+
+  it("debits a start that appears only in the second snapshot", async () => {
+    // x is an internal starter (no lease) that evicted r between the two reads.
+    const c = { mode: "enforce" as const, ...cfg({ x: 50, b: 55, r: 30 }, 10, { r: 30 }), retryAfterSeconds: 30 };
+    let calls = 0;
+    const getRunning = async () => (calls++ === 0 ? [{ model: "r", state: "ready" }] : [{ model: "x", state: "starting" }]) as never;
+    const logs: Record<string, unknown>[] = [];
+    const b = await admitHostMemoryWithLease(c, "b", { ...deps(new StartLeaseRegistry(), () => [], 90), getRunning, log: (r) => logs.push(r) });
+    expect(b.rejection).toMatchObject({ reason: "insufficient_memory" });
+    expect(logs[0]).toMatchObject({ evictionCreditBytes: 0, inFlightDebitBytes: 50 * GIB });
+  });
+
+  it("an older snapshot never retires a lease issued after it was requested, and still debits it", async () => {
+    const leases = new StartLeaseRegistry();
+    const c = conf("shadow", { a: 40, b: 40, r: 30 });
+    let late: StartLease | null = null;
+    const logs: Record<string, unknown>[] = [];
+    const getRunning = async () => {
+      // A shadow lease for r is issued outside the mutex while this snapshot is in flight.
+      late ??= leases.acquire("r", 60_000);
+      return [{ model: "r", state: "ready" }] as never;
+    };
+    await admitHostMemoryWithLease(c, "b", { ...deps(leases, () => [], 100), getRunning, log: (r) => logs.push(r) });
+    expect(leases.active().map((l) => l.model).sort()).toEqual(["b", "r"]);
+    expect(logs[0]).toMatchObject({ leaseDebitBytes: 30 * GIB });
+    late!.release();
+  });
+
+  it("an expired waiter never runs its decision, even when the handoff beats its timer", async () => {
+    const leases = new StartLeaseRegistry();
+    const holder = leases.exclusive(async () => {
+      await Promise.resolve();
+      const until = Date.now() + 40;
+      while (Date.now() < until) { /* block timers past the waiter's deadline */ }
+    });
+    const critical = vi.fn(async () => "ran");
+    const waiter = leases.exclusive(critical, 10, () => "expired");
+    await holder;
+    expect(await waiter).toBe("expired");
+    expect(critical).not.toHaveBeenCalled();
+    // The queue still advances.
+    expect(await leases.exclusive(async () => "next")).toBe("next");
   });
 
   it("a request joining a visible start holds a lease that survives an unavailable snapshot", async () => {

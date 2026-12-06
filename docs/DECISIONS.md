@@ -201,4 +201,16 @@ admission deadline (Codex round 5, P2):** otherwise a queue of starts stretches 
 request holds its admission slot. A waiter that does not get the mutex within the 750 ms deadline
 never runs its (stale) decision: `enforce` refuses it transiently (`admission_busy`, retry), and
 `shadow` lets it through holding a lease. WHY NOT give the wait its own budget: that only doubles
-the worst case instead of bounding it.
+the worst case instead of bounding it. **Round 6 refinements (Codex on #553):** the mutex handoff
+checks the absolute deadline too, since a delayed event loop can let the handoff beat the timer, and
+an observation with no budget left is skipped rather than granted another millisecond. A start that
+appears `starting` only in the second snapshot (for example an internal starter, which holds no
+lease, evicting a resident) is debited, each model once across both snapshots and the leases. Leases
+issued after a snapshot was requested (only a shadow `admission_busy` lease, granted outside the
+mutex) are neither retired by that snapshot's `ready` rows nor hidden by them from the debit.
+**Known gap, blocks enforce (not shadow):** `/running` exposes no residency generation, so a
+resident evicted and reloaded under the same model id between the two reads looks continuously
+`ready` and its reclaim is credited against memory it no longer frees. Closing it needs a
+generation (or start time) per row from llama-swap; until then gate C must measure how often eviction
+credit decided an allow before enforce is turned on. WHY NOT drop eviction credit entirely: with
+the large models, almost every start needs an eviction, so enforce would refuse nearly all swaps.
