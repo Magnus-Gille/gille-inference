@@ -261,34 +261,63 @@ describe("HTTP chat host-memory admission (#350)", () => {
     });
   });
 
+  const otherChat = (port: number) => fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${adminKey}` },
+    body: JSON.stringify({ model: "other", messages: [{ role: "user", content: "hi" }], max_tokens: 8 }),
+  });
+
   it("debits a start in flight until the backend answers it (INFER-352 start lease)", async () => {
     // 110 GiB usable: big (60 + 12 reserve) fits, other (40 + 12) fits, both together do not.
     memory = { ok: true, memory: snapshot(200, 110) };
     holdNextChat = true;
     await withGateway({ HOMESERVER_HOST_MEMORY_ADMISSION: "enforce", ...BUDGETS }, async (port) => {
       const first = chat(port, "big");
-      await firstChatForwarded;
-      // /running does not show big yet; only its lease says a start is under way.
-      const second = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${adminKey}` },
-        body: JSON.stringify({ model: "other", messages: [{ role: "user", content: "hi" }], max_tokens: 8 }),
-      });
-      expect(second.status).toBe(503);
-      expect((await second.json() as { error: { code: string } }).error.code).toBe("insufficient_memory");
-      releaseHeldChat?.();
+      try {
+        await firstChatForwarded;
+        // /running does not show big yet; only its lease says a start is under way.
+        const second = await otherChat(port);
+        expect(second.status).toBe(503);
+        expect((await second.json() as { error: { code: string } }).error.code).toBe("insufficient_memory");
+      } finally {
+        releaseHeldChat?.();
+      }
       expect((await first).status).toBe(200);
       // The backend answered big: its lease is released and other now fits.
-      const third = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${adminKey}` },
-        body: JSON.stringify({ model: "other", messages: [{ role: "user", content: "hi" }], max_tokens: 8 }),
-      });
-      expect(third.status).toBe(200);
+      expect((await otherChat(port)).status).toBe(200);
     });
     expect(logs.find((r) => r["outcome"] === "refuse")).toMatchObject({
       reason: "insufficient_memory",
       leaseDebitBytes: 60 * 1024 ** 3,
+    });
+  });
+
+  it("keeps the lease when the call fails after dispatch, since the start may be queued (INFER-352)", async () => {
+    memory = { ok: true, memory: snapshot(200, 110) };
+    holdNextChat = true;
+    await withGateway({ HOMESERVER_HOST_MEMORY_ADMISSION: "enforce", ...BUDGETS }, async (port) => {
+      const gone = new AbortController();
+      const first = fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${ownerKey}` },
+        body: JSON.stringify({ model: "big", messages: [{ role: "user", content: "hi" }], max_tokens: 8 }),
+        signal: gone.signal,
+      }).catch(() => null);
+      try {
+        await firstChatForwarded;
+        // The client leaves after dispatch: the gateway aborts its fetch, but llama-swap may already
+        // be starting big, so another model must still be refused.
+        gone.abort();
+        await first;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect((await otherChat(port)).status).toBe(503);
+        // Once /running shows big ready, its lease is retired and other fits again.
+        runningModels = [{ model: "big", state: "ready" }];
+        memory = { ok: true, memory: snapshot(200, 110) };
+        expect((await otherChat(port)).status).toBe(200);
+      } finally {
+        releaseHeldChat?.();
+      }
     });
   });
 

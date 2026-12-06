@@ -475,6 +475,38 @@ export class StartLeaseRegistry {
 const processStartLeases = new StartLeaseRegistry();
 
 /**
+ * Dispatch the backend call that may start a leased model (INFER-352). The lease ends only when the
+ * backend's HTTP answer arrives, when building the call throws before anything was sent, or when
+ * the connection is refused. Any other rejected call (client gone, timeout, reset) keeps it: llama-swap may already have accepted the
+ * start, so the lease waits for `ready` or its deadline.
+ */
+export function dispatchHoldingLease<T>(lease: StartLease | null, dispatch: () => Promise<T>): Promise<T> {
+  let pending: Promise<T>;
+  try {
+    pending = dispatch();
+  } catch (err) {
+    lease?.release();
+    throw err;
+  }
+  return pending.then(
+    (value) => {
+      lease?.release();
+      return value;
+    },
+    (err: unknown) => {
+      // A refused connection proves nothing reached the backend.
+      if (connectionRefused(err)) lease?.release();
+      throw err;
+    },
+  );
+}
+
+function connectionRefused(err: unknown): boolean {
+  const cause = (err as { cause?: { code?: unknown } } | null)?.cause;
+  return (cause?.code ?? (err as { code?: unknown } | null)?.code) === "ECONNREFUSED";
+}
+
+/**
  * The check runs while the request holds an admission slot, and guests are rejected as soon as the
  * slots are full. Both observations are local (loopback HTTP, procfs) and normally take about a
  * millisecond, so the shared deadline is short: it only matters when the model backend is

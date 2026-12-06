@@ -2,7 +2,7 @@
 import type { HomeserverConfig } from "./config.js";
 import type { McpPrincipal } from "./mcp.js";
 import { AdmissionController, AdmissionRejected } from "./admission.js";
-import { admitHostMemoryWithLease, type HostMemoryAdmissionDeps, type StartLease } from "./host-memory-admission.js";
+import { admitHostMemoryWithLease, dispatchHoldingLease, type HostMemoryAdmissionDeps, type StartLease } from "./host-memory-admission.js";
 import { getRunningSnapshot } from "./model-admin.js";
 import { assertModelKey } from "./model-admin-contract.js";
 import { isSystemOneDecisionModel } from "./systemone-request.js";
@@ -92,6 +92,7 @@ export async function runTokenize(args: Record<string, unknown>, ctx: TokenizeCo
   if (!quota.ok) return failure("rate_limited", "Tokenization request quota exceeded.", true, quota.retryAfterSeconds);
   let release: (() => void) | undefined;
   let startLease: StartLease | null = null;
+  let dispatched = false;
   let counted = false;
   const abort = new AbortController();
   let timer: NodeJS.Timeout | undefined;
@@ -107,11 +108,12 @@ export async function runTokenize(args: Record<string, unknown>, ctx: TokenizeCo
     // The native endpoint may cold-load the model before returning tokens. Use the
     // configured upstream deadline rather than cutting healthy model starts short.
     timer = setTimeout(() => abort.abort(), cfg.callTimeoutMs);
-    const response = await fetch(`${origin}/upstream/${encodeURIComponent(model)}/tokenize`, {
+    dispatched = true;
+    const response = await dispatchHoldingLease(startLease, () => fetch(`${origin}/upstream/${encodeURIComponent(model)}/tokenize`, {
       method: "POST", redirect: "error", signal: abort.signal,
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ content: text, add_special: false, parse_special: false, with_pieces: true }),
-    }).finally(() => startLease?.release());
+    }));
     if (response.status === 404 || response.status === 405 || response.status === 501) {
       return failure("tokenizer_unsupported", "The selected model or its native tokenizer endpoint is unavailable. No token count was estimated.");
     }
@@ -127,7 +129,8 @@ export async function runTokenize(args: Record<string, unknown>, ctx: TokenizeCo
     if (kind !== null) return failure(kind, kind === "upstream_timeout" ? "The tokenizer request timed out." : "The tokenizer backend is unavailable.", true);
     throw error;
   } finally {
-    startLease?.release();
+    // Before dispatch nothing was sent, so the lease ends here; after dispatch dispatchHoldingLease owns it.
+    if (!dispatched) startLease?.release();
     if (timer !== undefined) clearTimeout(timer);
     abort.abort();
     if (counted) ctx.inflight.dec(principal.alias);

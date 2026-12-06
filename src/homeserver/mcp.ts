@@ -10,7 +10,7 @@ import type { ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { clampMaxTokensForModel, maxTokensTier, reservationMaxTokens, type HomeserverConfig } from "./config.js";
 import { getRunningSnapshot, listModels } from "./model-admin.js";
-import { admitHostMemoryWithLease, type HostMemoryAdmissionDeps, type StartLease } from "./host-memory-admission.js";
+import { admitHostMemoryWithLease, dispatchHoldingLease, type HostMemoryAdmissionDeps, type StartLease } from "./host-memory-admission.js";
 import { AdmissionCancelled, AdmissionController, AdmissionRejected, type Lane } from "./admission.js";
 import { checkQuota, recordUsage, type QuotaReservation } from "./quota.js";
 import { quotaScopeForPrincipal, describeQuotaFailure, type QuotaFailureDetail } from "./quota-error.js";
@@ -1320,7 +1320,7 @@ export async function runChatCompletion(
   let metricPrompt: number | null = null;
   let metricCompletion: number | null = null;
   try {
-    const upstreamPromise = fetch(`${cfg.lmStudioBaseUrl}/chat/completions`, {
+    const upstreamPromise = dispatchHoldingLease(startLease, () => fetch(`${cfg.lmStudioBaseUrl}/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json", ...currentTraceHeaders() },
       // #8: a single completion only — the MCP path never forwards an `n` parameter, so it cannot
@@ -1337,9 +1337,8 @@ export async function runChatCompletion(
         ...(args.responseFormat !== undefined ? { response_format: args.responseFormat } : {}),
       }),
       signal: AbortSignal.timeout(cfg.callTimeoutMs),
-    });
-    // INFER-352: the backend's HTTP answer (or the call's failure) ends the start lease.
-    upstreamPromise.then(() => startLease?.release(), () => startLease?.release());
+    }));
+    // INFER-352: dispatchHoldingLease ends the lease on the backend's HTTP answer; a failed call keeps it.
     // Dispatch has been initiated: record the exposure before awaiting the result, so it is
     // still recorded when the upstream call later fails.
     try {

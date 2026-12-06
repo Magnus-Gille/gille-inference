@@ -3,6 +3,7 @@ import {
   admitHostMemory,
   admitHostMemoryWithLease,
   StartLeaseRegistry,
+  dispatchHoldingLease,
   decideHostMemoryAdmission,
   parseHostMemoryBudgets,
   parseHostMemoryMode,
@@ -711,5 +712,19 @@ describe("start leases (INFER-352, ADR-008)", () => {
     // A resident model needs no start and takes no lease.
     const resident = await admitHostMemoryWithLease(conf("enforce"), "b", deps(leases, () => [{ model: "b", state: "ready" }]));
     expect(resident.lease).toBeNull();
+  });
+
+  it("dispatchHoldingLease releases on an answer or a pre-dispatch throw, never on a failed call", async () => {
+    const registry = new StartLeaseRegistry();
+    const take = () => registry.acquire("a", 60_000);
+    expect(await dispatchHoldingLease(take(), async () => "ok")).toBe("ok");
+    expect(registry.size).toBe(0);
+    expect(() => dispatchHoldingLease(take(), () => { throw new Error("stringify failed"); })).toThrow("stringify failed");
+    expect(registry.size).toBe(0);
+    await expect(dispatchHoldingLease(take(), async () => { throw new Error("aborted"); })).rejects.toThrow("aborted");
+    expect(registry.size).toBe(1);
+    const refused = Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
+    await expect(dispatchHoldingLease(take(), async () => { throw refused; })).rejects.toThrow("fetch failed");
+    expect(registry.size).toBe(1);
   });
 });

@@ -74,7 +74,7 @@ import {
 } from "./maintenance-window.js";
 import { makeError, sendError, classifyUpstreamError, projectUpstreamError } from "./errors.js";
 import { createAccessLogger, setDefaultLogger, defaultLogger } from "./access-log.js";
-import { admitHostMemoryWithLease, createModelStartAdmission, StartLeaseRegistry, HostMemoryAdmissionError, readHostMemory, readPciDeviceGttUsed, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission, type StartLease } from "./host-memory-admission.js";
+import { admitHostMemoryWithLease, dispatchHoldingLease, createModelStartAdmission, StartLeaseRegistry, HostMemoryAdmissionError, readHostMemory, readPciDeviceGttUsed, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission, type StartLease } from "./host-memory-admission.js";
 import { handleMcpPost, isAdoptionEvidenceToolCall, isCodeLoopOwner } from "./mcp.js";
 import { sweepCodeLoopSandboxes } from "./code-loop.js";
 import { gatewayRelease } from "./gateway-release.js";
@@ -1781,6 +1781,15 @@ async function handleSystemOneProxy(
   }
   const { rejection: memoryRejection, lease: startLease } =
     await admitHostMemoryWithLease(cfg.hostMemoryAdmission, req.model, memoryDeps, req.model);
+  // A caller that left during the observation is not dispatched (the close listener below is
+  // registered after this wait and a missed 'close' is not replayed).
+  if (cfg.hostMemoryAdmission.mode !== "off" && res.destroyed && !res.writableEnded) {
+    startLease?.release();
+    lctx.status = 499;
+    lctx.outcome = "client_closed";
+    lctx.errorClass = "client_closed";
+    return ZERO_RESULT;
+  }
   if (memoryRejection !== null) {
     lctx.status = 503;
     lctx.outcome = "memory_refused";
@@ -1803,13 +1812,13 @@ async function handleSystemOneProxy(
     }
   });
   try {
-    // INFER-352: the backend's HTTP answer (or the call's failure) ends this request's start lease.
-    const upstream = await fetch(`${cfg.lmStudioBaseUrl}/systemone`, {
+    // INFER-352: the backend's HTTP answer ends this request's start lease; a failed call keeps it.
+    const upstream = await dispatchHoldingLease(startLease, () => fetch(`${cfg.lmStudioBaseUrl}/systemone`, {
       method: "POST",
       headers: { "content-type": "application/json", ...currentTraceHeaders() },
       body: JSON.stringify(req.body),
       signal: AbortSignal.any([AbortSignal.timeout(cfg.callTimeoutMs), clientGone.signal]),
-    }).finally(() => startLease?.release());
+    }));
     // Project a closed code only; never forward upstream messages or HTML.
     if (!upstream.ok) {
       // Only Clef's reviewed template (ubatch = ctx = contract) gives a 500 that can mean "input too large".
@@ -2196,14 +2205,14 @@ async function handleChatProxy(
           ...(contentCapture === "suppressed" ? { contentCapture } : {}),
         });
       }
-      upstream = await fetch(`${cfg.lmStudioBaseUrl}/chat/completions`, {
+      // INFER-352: the backend's HTTP answer ends the start lease; a failed call keeps it.
+      upstream = await dispatchHoldingLease(startLease, () => fetch(`${cfg.lmStudioBaseUrl}/chat/completions`, {
         method: "POST",
         headers: { "content-type": "application/json", ...currentTraceHeaders() },
         body: JSON.stringify(body),
         // Abort on EITHER the call timeout OR a client disconnect (whichever fires first).
         signal: AbortSignal.any([AbortSignal.timeout(cfg.callTimeoutMs), clientGone.signal]),
-        // INFER-352: the backend's HTTP answer (or the call's failure) ends the start lease.
-      }).finally(() => startLease?.release());
+      }));
     } catch (err) {
     // #22: a client disconnect during the initial fetch — bill 0, record a distinct outcome, and
     // do NOT misclassify it as an upstream timeout. The client is gone, so the envelope is moot.

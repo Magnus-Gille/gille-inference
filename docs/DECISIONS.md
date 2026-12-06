@@ -159,7 +159,10 @@ implementation:
 - The lease debit skips a model `/running` shows `starting` (already debited statelessly) or
   `ready` (already allocated), and counts each model once.
 - Holders release on the backend's HTTP answer or on any exit before dispatch (chat, SystemOne,
-  MCP `ask`, tokenize). Internal starters (code loop, orchestrator, review cascade, admin model
+  MCP `ask`, tokenize), through `dispatchHoldingLease`. A refused connection releases too (nothing reached the backend). A call that fails after
+  dispatch in any other way (client gone, timeout, reset) keeps its lease until `ready` or the deadline, because llama-swap may
+  already have accepted the start (Codex round 1 on #553). A caller that leaves while admission is
+  observing is not dispatched and releases at once. Internal starters (code loop, orchestrator, review cascade, admin model
   load) use the older `ModelStartAdmission` interface, which cannot report the backend's answer,
   so they take **no** lease: their starts are debited only once `/running` shows them `starting`.
   This is the remaining gap before gate C.
@@ -174,4 +177,8 @@ hold no lease rather than one that expires:** a lease nobody releases outlives a
 to the whole call timeout, and in enforce it would refuse unrelated starts all that time (fail
 closed for the wrong reason). Plumbing a release through every internal starter is a separate,
 mechanical change; admission is shadow-only until gate C. **Why not a lock held for the whole start:** see (a) above; the mutex is
-held only for the observations (≤750 ms) and the decision.
+held only for the observations (≤750 ms) and the decision. **Why not reconcile leases
+released during the memory read (Codex round 1, P2):** the lease set is sampled before the memory
+read, so a lease released while the read runs is still debited. The opposite order could miss a
+start whose answer arrived but whose memory the sample predates, which under-counts. The
+over-count is bounded to one decision and errs on the safe side.

@@ -1042,7 +1042,8 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    Starts this gateway admitted that `/running` does not show yet hold a per-request *start lease*
    whose model budget is debited too (`leaseDebitBytes`, part of `inFlightDebitBytes`; ADR-008). One
    decision mutex covers the observations, the decision and lease creation. A lease ends when the
-   backend answers the request (or the request leaves before dispatch), when a later decision sees
+   backend answers the request (or the request leaves before dispatch; a call that fails after
+   dispatch keeps it, since the start may be queued), when a later decision sees
    its model `ready`, or at the call timeout plus 30 s. Internal starters (code loop, orchestrator,
    review cascade, admin model load) take no lease yet. In `enforce`, a concurrent start of a model without
    a declared budget refuses with `503 insufficient_memory` (`inflight_budget_unknown`) until it
