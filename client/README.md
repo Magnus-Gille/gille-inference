@@ -279,7 +279,8 @@ final for that content. A successful run sends one `ask` with `content_capture:"
 `{"status":"reviewed","verdict":{...},"untrusted_output":true}`; the verdict is validated against
 the full schema (including length limits, counted in code points) and is model output to be
 treated as data. A token-limited answer returns `{"status":"truncated"}` without a verdict and
-exits 1. See ADR-009 in
+exits 1; so does an answer whose completion the gateway did not confirm (`truncated` not `false`),
+as `{"status":"completion_unconfirmed"}`. See ADR-009 in
 `docs/DECISIONS.md`.
 
 ### Memory refusals and `build_run` errors (1.5.1)

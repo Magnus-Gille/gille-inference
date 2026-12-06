@@ -155,6 +155,23 @@ describe("m5 review checks (INFER-249)", () => {
     ]);
   });
 
+  it("decodes name-status bytes strictly per path", () => {
+    const valid = Buffer.from("M\0notes-\uFFFD.txt\0", "utf8");
+    expect(parseNameStatusZ(valid)).toEqual([{ status: "M", paths: ["notes-\uFFFD.txt"] }]);
+    expect(isSensitivePath("notes-\uFFFD.txt")).toBe(false);
+    const invalid = Buffer.concat([Buffer.from("M\0notes-"), Buffer.from([0xff]), Buffer.from(".txt\0")]);
+    const [entry] = parseNameStatusZ(invalid);
+    expect(isSensitivePath(entry!.paths[0]!)).toBe(true);
+  });
+
+  it("allows a validly encoded U+FFFD filename end to end", async () => {
+    const { dir, base, config } = repo();
+    const head = commit(dir, { "notes-\uFFFD.txt": "hello\n" });
+    const prepared = await prepareReview({ cwd: dir, base, head, config });
+    expect(prepared.fileCount).toBe(1);
+    expect(prepared.diff).toContain("notes-\uFFFD.txt");
+  });
+
   it("refuses everything when review.json is absent", async () => {
     const { dir, base, config } = repo();
     const head = commit(dir, { "src/a.ts": "export const a = 2;\n" });
@@ -455,7 +472,7 @@ describe("m5 review checks (INFER-249)", () => {
     const { dir, base, config } = repo();
     const head = commit(dir, { "src/a.ts": "export const a = 2;\n" });
     const verdict = { verdict: "comment", summary: "ok", findings: [{ severity: "P3", file: "src/a.ts", line: 1, summary: "nit" }] };
-    const ask = vi.fn(async () => ({ model: "m", text: JSON.stringify(verdict), content_capture: "suppressed" }));
+    const ask = vi.fn(async () => ({ model: "m", text: JSON.stringify(verdict), truncated: false, finish_reason: "stop", content_capture: "suppressed" }));
     const result = await runReview({
       cwd: dir,
       args: ["--base", base, "--head", head],
@@ -477,6 +494,16 @@ describe("m5 review checks (INFER-249)", () => {
     const ask = vi.fn(async () => ({ model: "m", text, truncated: true, finish_reason: "length", content_capture: "suppressed" }));
     const result = await runReview({ cwd: dir, args: ["--base", base, "--head", head], config, createClient: async () => ({ ask }) });
     expect(result.status).toBe("truncated");
+    expect(result).not.toHaveProperty("verdict");
+  });
+
+  it("does not publish a verdict when completion is unconfirmed", async () => {
+    const { dir, base, config } = repo();
+    const head = commit(dir, { "src/a.ts": "export const a = 2;\n" });
+    const text = JSON.stringify({ verdict: "comment", summary: "ok", findings: [] });
+    const ask = vi.fn(async () => ({ model: "m", text, truncated: null, finish_reason: null, content_capture: "suppressed" }));
+    const result = await runReview({ cwd: dir, args: ["--base", base, "--head", head], config, createClient: async () => ({ ask }) });
+    expect(result.status).toBe("completion_unconfirmed");
     expect(result).not.toHaveProperty("verdict");
   });
 

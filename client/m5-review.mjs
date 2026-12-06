@@ -229,9 +229,9 @@ export function githubRepoFromRemote(url) {
 
 export function isSensitivePath(path) {
   // eslint-disable-next-line no-control-regex
-  // U+FFFD marks a filename that was not valid UTF-8 and was decoded lossily; such a name cannot be
-  // checked faithfully, so it fails closed.
-  if (typeof path !== "string" || path.length === 0 || /[\u0000-\u001f\u007f\ufffd]/.test(path)) return true;
+  // A filename that is not valid UTF-8 reaches here as a control character (parseNameStatusZ), so it
+  // fails closed; a legitimately encoded U+FFFD is an ordinary character.
+  if (typeof path !== "string" || path.length === 0 || /[\u0000-\u001f\u007f]/.test(path)) return true;
   const parts = path.split("/").map((part) => part.toLowerCase());
   if (parts.some((part) => part === "" || part === "." || part === "..")) return true;
   const dirs = parts.slice(0, -1);
@@ -257,8 +257,12 @@ export function containsSensitiveContent(text) {
 }
 
 /** Parse `git diff --name-status -z -M` output into entries of one or two paths. */
+/** Stands in for a pathname that is not valid UTF-8; its control character makes it sensitive. */
+const UNDECODABLE_PATH = "\u0001undecodable";
+
 export function parseNameStatusZ(output) {
-  const fields = output.split("\0");
+  // Read as bytes and decode each field strictly, so only a real decode failure marks a path.
+  const fields = Buffer.isBuffer(output) ? splitNulStrict(output) : output.split("\0");
   if (fields[fields.length - 1] === "") fields.pop();
   const entries = [];
   for (let index = 0; index < fields.length; ) {
@@ -293,6 +297,18 @@ export function parseRawZ(output) {
     index += 1 + pathCount;
   }
   return items;
+}
+
+function splitNulStrict(bytes) {
+  const fields = [];
+  let start = 0;
+  for (let index = 0; index <= bytes.length; index += 1) {
+    if (index === bytes.length || bytes[index] === 0) {
+      fields.push(decodeStrictUtf8(bytes.subarray(start, index)) ?? UNDECODABLE_PATH);
+      start = index + 1;
+    }
+  }
+  return fields;
 }
 
 function decodeStrictUtf8(bytes) {
@@ -508,7 +524,7 @@ export async function prepareReview({ cwd, base, head, config, git = runGit, res
   let entries;
   let diff;
   try {
-    entries = parseNameStatusZ(await git(root, ["diff", ...diffFlags, "--name-status", "-z", baseSha, headSha, "--"]));
+    entries = parseNameStatusZ(await git(root, ["diff", ...diffFlags, "--name-status", "-z", baseSha, headSha, "--"], { binary: true }));
     // Raw bytes, then strict UTF-8: a lossy decode could make two different edits look identical
     // to the reviewer (e.g. 0xff and 0xfe both become U+FFFD).
     const patch = await git(root, ["diff", "--no-color", ...diffFlags, `--unified=${REVIEW_CONTEXT_LINES}`, baseSha, headSha, "--"], { binary: true });
@@ -632,9 +648,12 @@ export async function runReview({ cwd, args, config, createClient, git = runGit 
   });
   // A token-limited answer is never a completed review, even when its JSON happens to parse.
   const truncated = answer?.truncated === true || answer?.finish_reason === "length";
-  const verdict = truncated ? null : parseVerdict(answer?.text);
+  // A verdict is published only when the gateway confirms the answer completed; unknown
+  // completion (no finish_reason) is not a review either.
+  const confirmed = !truncated && answer?.truncated === false;
+  const verdict = confirmed ? parseVerdict(answer?.text) : null;
   return {
-    status: truncated ? "truncated" : verdict === null ? "malformed_verdict" : "reviewed",
+    status: truncated ? "truncated" : !confirmed ? "completion_unconfirmed" : verdict === null ? "malformed_verdict" : "reviewed",
     base: prepared.baseSha,
     head: prepared.headSha,
     model: answer?.model ?? model,
