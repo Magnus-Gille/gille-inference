@@ -1279,15 +1279,18 @@ export async function runChatCompletion(
   };
 
   let authorizedNow = true;
+  // INFER-533: a lookup fault is refused like a revoked key, but its refund cause says which it was.
+  let unauthorizedCause = "invalid_api_key";
   try {
     authorizedNow = args.stillAuthorized === undefined || args.stillAuthorized();
   } catch {
     authorizedNow = false;
+    unauthorizedCause = "authorization_lookup_failed";
   }
   if (!authorizedNow) {
     startLease?.release();
     release();
-    rollbackUnrun("invalid_api_key");
+    rollbackUnrun(unauthorizedCause);
     logInferenceFailure(401, "auth_failed", "invalid_api_key", "admitted");
     return {
       ok: false,
@@ -1892,7 +1895,8 @@ async function callTool(
       // Final pre-dispatch check (Codex rounds 6–7): a batch item, and any ask carrying key-granted
       // attachments, re-checks its exact credential; the latter also re-checks the grant is unchanged.
       ...(ctx.signal !== undefined || (filesAccess?.mode === "key" && files !== undefined && files.length > 0) ? {
-        stillAuthorized: () => safeCredentialCheck(ctx.principal)
+        // A lookup that throws propagates, so the refund cause can tell it from a revoked key.
+        stillAuthorized: () => askBatchCredentialStillValid(ctx.principal)
           && (filesAccess?.mode !== "key" || files === undefined || files.length === 0
             || JSON.stringify(getKeyFileRootsByHash(ctx.principal.keyHash)) === JSON.stringify(filesAccess.roots)),
       } : {}),

@@ -16,6 +16,8 @@ const fault = vi.hoisted(() => ({
   quota: false, refund: false, commit: false, quotaCalls: [] as string[],
   // Key-liveness checks from this call number on (1-based) report the key revoked; 0 = never.
   revokeFromCheck: 0, activeChecks: 0,
+  // Key-liveness checks from this call number on (1-based) throw, like a failed lookup; 0 = never.
+  throwFromCheck: 0,
 }));
 vi.mock("../src/homeserver/quota.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/homeserver/quota.js")>();
@@ -62,6 +64,7 @@ vi.mock("../src/homeserver/keystore.js", async (importOriginal) => {
     isKeyHashActive: (...args: Parameters<typeof actual.isKeyHashActive>) => {
       fault.activeChecks++;
       if (fault.revokeFromCheck > 0 && fault.activeChecks >= fault.revokeFromCheck) return false;
+      if (fault.throwFromCheck > 0 && fault.activeChecks >= fault.throwFromCheck) throw new Error("database is locked");
       return actual.isKeyHashActive(...args);
     },
     reconcileCredits: (...args: Parameters<typeof actual.reconcileCredits>) => {
@@ -136,6 +139,7 @@ beforeEach(() => {
   fault.commit = false;
   fault.quotaCalls = [];
   fault.revokeFromCheck = 0;
+  fault.throwFromCheck = 0;
   fault.activeChecks = 0;
   upstreamHits = 0;
 });
@@ -235,15 +239,18 @@ describe("credit + quota reservation under store faults (INFER-531)", () => {
     expect(upstreamHits).toBe(0);
   });
 
-  it("a failed refund of an unrun batch item is logged with its cause and request id (INFER-533)", async () => {
+  it.each([
+    ["a revoked key", "revokeFromCheck", "invalid_api_key"],
+    ["a failed authorization lookup (Codex r10)", "throwFromCheck", "authorization_lookup_failed"],
+  ] as const)("a failed refund of an unrun batch item is logged with its cause and request id: %s (INFER-533)", async (_label, knob, cause) => {
     const { key } = freshKey("ask");
     fault.refund = true;
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       // Reservation succeeds. Liveness check 1 is the batch's own pre-item check; from check 2 (the
-      // post-admission re-check) the key reads as revoked, so the item is rolled back unrun and the
-      // failing refund must name that cause.
-      fault.revokeFromCheck = 2;
+      // post-admission re-check) the key reads as revoked, or its lookup throws, so the item is
+      // rolled back unrun and the failing refund must name that cause.
+      fault[knob] = 2;
       await fetch(`http://127.0.0.1:${gatewayPort}/mcp`, {
         method: "POST",
         headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${key}` },
@@ -253,7 +260,7 @@ describe("credit + quota reservation under store faults (INFER-531)", () => {
       const refund = warn.mock.calls.find((call) => call[0] === "ask rollback: credit refund failed");
       expect(refund).toBeDefined();
       const detail = refund![1] as Record<string, unknown>;
-      expect(detail["cause"]).toBe("invalid_api_key");
+      expect(detail["cause"]).toBe(cause);
       expect(typeof detail["request_id"]).toBe("string");
       expect(detail["reason"]).toBe("Error");
     } finally {

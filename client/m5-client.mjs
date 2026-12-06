@@ -1163,6 +1163,9 @@ function isBareRpcError(error) {
 /**
  * A gateway that advertises the opt-out confirms it on every accepted call. An accepted call
  * without the marker must not be presented as suppressed: its content may have been captured.
+ * Returns the response to hand on. A confirmed response is returned as is. An unconfirmed one that
+ * is let through (a pre-dispatch refusal) is rebuilt from the validated fields only, so nothing
+ * else the gateway put in the envelope or result can come along (INFER-533).
  */
 function assertContentSuppressionConfirmed(toolName, response) {
   // A bare pre-dispatch JSON-RPC error (parse error, invalid request, method not found; only a code
@@ -1171,7 +1174,9 @@ function assertContentSuppressionConfirmed(toolName, response) {
   // unconfirmed. A success envelope whose result is not an object (a string, null,
   // missing) cannot carry the confirmation, so it is unconfirmed too (INFER-533).
   if (response && typeof response === "object" && "error" in response && response.error) {
-    if (isBareRpcError(response.error)) return;
+    if (isBareRpcError(response.error)) {
+      return { jsonrpc: "2.0", id: response.id, error: { code: response.error.code, message: response.error.message } };
+    }
     throw new M5ClientError("content_capture_unconfirmed", "The gateway did not confirm content_capture suppression.");
   }
   const result = response?.result;
@@ -1179,24 +1184,35 @@ function assertContentSuppressionConfirmed(toolName, response) {
     throw new M5ClientError("content_capture_unconfirmed", "The gateway did not confirm content_capture suppression.");
   }
   if (toolName === "ask") {
-    if (result.isError === true && result.structuredContent === undefined) return;
-    if (result._meta?.content_capture === CONTENT_CAPTURE_SUPPRESSED) return;
+    if (result._meta?.content_capture === CONTENT_CAPTURE_SUPPRESSED) return response;
+    if (result.isError === true && result.structuredContent === undefined) return response;
   } else if (toolName === "ask_batch") {
     // INFER-533: a gateway that accepts an opt-out batch confirms it on the whole result, whatever
     // its items' outcomes. Without the marker only a whole-batch refusal the gateway explicitly
-    // marks as returned before anything ran is passed through; anything else is unconfirmed.
-    if (result._meta?.content_capture === CONTENT_CAPTURE_SUPPRESSED) return;
+    // marks as returned before anything ran is passed through, rebuilt from its validated fields;
+    // anything else is unconfirmed.
+    if (result._meta?.content_capture === CONTENT_CAPTURE_SUPPRESSED) return response;
     if (result.isError === true && result.structuredContent === undefined
       && BATCH_NOT_RUN_CODES.has(result._meta?.m5_code)
       && Array.isArray(result.content) && result.content.length === 1 && result.content[0]?.type === "text"
-      && typeof result.content[0].text === "string") return;
+      && typeof result.content[0].text === "string") {
+      return {
+        jsonrpc: "2.0",
+        id: response.id,
+        result: {
+          content: [{ type: "text", text: result.content[0].text }],
+          isError: true,
+          _meta: { m5_code: result._meta.m5_code, retryable: result._meta.retryable === true },
+        },
+      };
+    }
   } else {
     let started = result.structuredContent;
     if (started === undefined) {
       try { started = JSON.parse(toolResultText(result) ?? ""); } catch { started = undefined; }
     }
-    if (result.isError === true || started?.refusal !== undefined) return;
-    if (started?.content_capture === CONTENT_CAPTURE_SUPPRESSED) return;
+    if (result.isError === true || started?.refusal !== undefined) return response;
+    if (started?.content_capture === CONTENT_CAPTURE_SUPPRESSED) return response;
   }
   throw new M5ClientError("content_capture_unconfirmed", "The gateway did not confirm content_capture suppression.");
 }
@@ -2086,8 +2102,7 @@ export async function createM5Client({
     }
     if (captureTool !== null && !preflighted) await requireContentCaptureSupport(captureTool);
     const response = await request(message);
-    if (captureTool !== null) assertContentSuppressionConfirmed(captureTool, response);
-    return response;
+    return captureTool === null ? response : assertContentSuppressionConfirmed(captureTool, response);
   }
 
   async function callToolResponse(name, args, options = {}) {
