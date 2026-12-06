@@ -213,8 +213,10 @@ export function parseReviewArgs(args) {
 
 /** `owner/repo` (lower case) of a GitHub remote URL, or null when it is not a recognizable one. */
 export function githubRepoFromRemote(url) {
-  if (typeof url !== "string") return null;
-  const trimmed = url.trim();
+  // No trimming: a quoted config value can keep surrounding whitespace in the path git fetches,
+  // so a URL that is not exactly a canonical remote is unrecognized (fail closed).
+  if (typeof url !== "string" || url !== url.trim()) return null;
+  const trimmed = url;
   const patterns = [
     /^git@github\.com:([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/,
     /^ssh:\/\/git@github\.com(?::22)?\/([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/,

@@ -154,7 +154,7 @@ also refuses in enforce while such a row exists.
 `m5 review --base <rev> --head <rev>`. Provenance is three checks: the repository root (realpath)
 must be a checkout listed in a separate opt-in `~/.config/m5/review.json`
 (`repositories: {"<checkout>": "Owner/repo"}`), `origin` must have exactly one raw URL, naming that
-same GitHub repository and not rewritten by `insteadOf`, and the base must be contained in a local
+same GitHub repository exactly (no surrounding whitespace) and not rewritten by `insteadOf`, and the base must be contained in a local
 `refs/remotes/origin/*` ref. That last check trusts the listed checkout's own tracking refs; it does
 not prove they were fetched from the listed repository. Git is run by absolute path from fixed
 system directories, never via the inherited `PATH`, and hardened: system/global config ignored, an

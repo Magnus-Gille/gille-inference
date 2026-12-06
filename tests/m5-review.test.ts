@@ -94,7 +94,11 @@ describe("m5 review checks (INFER-249)", () => {
   it("parses GitHub remotes to owner/repo and rejects lookalikes", () => {
     expect(githubRepoFromRemote("git@github.com:Magnus-Gille/x.git")).toBe("magnus-gille/x");
     expect(githubRepoFromRemote("https://github.com/Magnus-Gille/x")).toBe("magnus-gille/x");
-    expect(githubRepoFromRemote("ssh://git@github.com/Magnus-Gille/x.git\n")).toBe("magnus-gille/x");
+    expect(githubRepoFromRemote("ssh://git@github.com/Magnus-Gille/x.git")).toBe("magnus-gille/x");
+    // Surrounding whitespace is part of the path git would fetch, so it is never stripped.
+    expect(githubRepoFromRemote("ssh://git@github.com/Magnus-Gille/x.git\n")).toBeNull();
+    expect(githubRepoFromRemote("git@github.com:Magnus-Gille/x.git ")).toBeNull();
+    expect(githubRepoFromRemote(" https://github.com/Magnus-Gille/x")).toBeNull();
     expect(githubRepoFromRemote("https://github.com.evil.invalid/Magnus-Gille/x")).toBeNull();
     expect(githubRepoFromRemote("https://user@github.com/Magnus-Gille/x")).toBeNull();
     expect(githubRepoFromRemote("/local/path/x.git")).toBeNull();
@@ -275,6 +279,14 @@ describe("m5 review checks (INFER-249)", () => {
     const head2 = commit(other.dir, { "src/a.ts": "export const a = 2;\n" });
     git(other.dir, "config", "url.https://example.invalid/.insteadOf", "git@github.com:");
     expect(await denialsOf(prepareReview({ cwd: other.dir, base: other.base, head: head2, config: other.config })))
+      .toEqual([{ code: "review_remote_unknown" }]);
+
+    // A quoted value keeps a trailing space; raw and effective URL agree, but it is not canonical.
+    const spaced = repo();
+    const head3 = commit(spaced.dir, { "src/a.ts": "export const a = 2;\n" });
+    const url = git(spaced.dir, "config", "--get", "remote.origin.url").trim();
+    git(spaced.dir, "config", "remote.origin.url", `${url} `);
+    expect(await denialsOf(prepareReview({ cwd: spaced.dir, base: spaced.base, head: head3, config: spaced.config })))
       .toEqual([{ code: "review_remote_unknown" }]);
   });
 
