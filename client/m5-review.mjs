@@ -47,11 +47,12 @@ const SENSITIVE_FILE_PATTERNS = [
   /\.env$/,
   /^\.?envrc$/,
   /\.(pem|key|crt|cer|der|p8|p12|pfx|jks|keystore|kdbx|gpg|asc|ovpn)$/,
-  /^id_(rsa|dsa|ecdsa|ed25519)([._-].*)?$/,
+  /^id_(rsa|dsa|ecdsa|ed25519)/,
   /^(authorized_keys|known_hosts)$/,
   /^\.(npmrc|pypirc|netrc|pgpass|git-credentials|htpasswd|dockercfg)$/,
-  /^(credentials?|secrets?)([._-].*)?$/,
-  /[._-]credentials?([._-].*)?$/,
+  // A plain prefix, as in the gateway (credentialsBackup.json, secrets2.yaml, ...).
+  /^(credentials?|secrets?)/,
+  /[._-]credentials?/,
   /\.(tfstate|tfvars)([._-].*)?$/,
   /^kubeconfig/,
   /^service[-_]?account.*\.json$/,
@@ -239,8 +240,19 @@ export function isSensitivePath(path) {
   return SENSITIVE_FILE_PATTERNS.some((pattern) => pattern.test(fileName));
 }
 
+/**
+ * Scan the text and up to two percent-decoded copies, as the gateway does, so a URL-encoded token
+ * (`%68s_oat_...`, double-encoded `%2568...`) cannot hide.
+ */
 export function containsSensitiveContent(text) {
-  return SENSITIVE_CONTENT_PATTERNS.some((pattern) => pattern.test(text));
+  let current = text;
+  for (let pass = 0; pass < 3; pass += 1) {
+    if (SENSITIVE_CONTENT_PATTERNS.some((pattern) => pattern.test(current))) return true;
+    const decoded = current.replace(/%([0-9A-Fa-f]{2})/g, (_m, hex) => String.fromCharCode(parseInt(hex, 16)));
+    if (decoded === current) return false;
+    current = decoded;
+  }
+  return false;
 }
 
 /** Parse `git diff --name-status -z -M` output into entries of one or two paths. */
@@ -379,7 +391,7 @@ export function gitVersionSupported(version) {
 }
 
 /** Run hardened git; any failure rejects without git's own output. */
-export function runGit(cwd, args) {
+export function runGit(cwd, args, { binary = false } = {}) {
   return new Promise((resolve, reject) => {
     const gitBinary = resolveGitBinary();
     if (gitBinary === null) return reject(new Error("git not found"));
@@ -389,7 +401,7 @@ export function runGit(cwd, args) {
       {
         cwd,
         maxBuffer: GIT_OUTPUT_CAP_BYTES,
-        encoding: "utf8",
+        encoding: binary ? "buffer" : "utf8",
         timeout: REVIEW_GIT_TIMEOUT_MS,
         killSignal: "SIGKILL",
         env: { PATH: REVIEW_GIT_DIRS.join(":"), ...REVIEW_GIT_ENV },
@@ -509,10 +521,13 @@ export async function prepareReview({ cwd, base, head, config, git = runGit, res
       for (const [index, item] of raw.entries()) {
         let flagged = false;
         for (const blob of item.blobs) {
-          const content = await git(root, ["cat-file", "blob", blob]);
-          scanned += Buffer.byteLength(content, "utf8");
+          // Raw bytes: counted exactly, and scanned as latin1 so every byte maps to one character
+          // and the ASCII marker is found even inside binary data.
+          const content = await git(root, ["cat-file", "blob", blob], { binary: true });
+          const bytes = Buffer.isBuffer(content) ? content : Buffer.from(String(content), "utf8");
+          scanned += bytes.length;
           if (scanned > REVIEW_MAX_BLOB_SCAN_BYTES) throw new GitOutputTooLarge();
-          if (PRIVATE_KEY_MARKER.test(content)) flagged = true;
+          if (PRIVATE_KEY_MARKER.test(bytes.toString("latin1"))) flagged = true;
         }
         if (flagged) denials.push({ code: "review_secret_content", ref: `file#${index + 1}` });
       }

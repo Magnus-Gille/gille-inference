@@ -124,7 +124,8 @@ describe("m5 review checks (INFER-249)", () => {
   it("matches the shared secret denylist on real paths", () => {
     for (const path of [".env", "deploy/.env.production", "a/.git/config", "data/x.json", "k/id_ed25519",
       "x/server.pem", "STATUS.md", "db/prod.sqlite", "aws-credentials.json", "secrets/a.txt",
-      ".env~", "a/.env.bak", ".envrc", "src/bad\nname.ts", ".env.local/settings.txt", "a/.env/x.txt"]) {
+      ".env~", "a/.env.bak", ".envrc", "src/bad\nname.ts", ".env.local/settings.txt", "a/.env/x.txt",
+      "credentialsBackup.json", "secrets2.yaml", "k/id_rsa2", "app.credentialsStore.ts"]) {
       expect(isSensitivePath(path), path).toBe(true);
     }
     for (const path of ["src/a.ts", "docs/observability.md", "tests/env.test.ts"]) {
@@ -141,6 +142,9 @@ describe("m5 review checks (INFER-249)", () => {
       expect(containsSensitiveContent(token), "alone").toBe(true);
       expect(containsSensitiveContent(`x_${token}`), "glued").toBe(true);
       expect(containsSensitiveContent(`${token}Z9_more`), "suffixed").toBe(true);
+      const once = [...token].map((c) => `%${c.charCodeAt(0).toString(16).padStart(2, "0")}`).join("");
+      expect(containsSensitiveContent(`https://x.invalid/?t=${once}`), "percent-encoded").toBe(true);
+      expect(containsSensitiveContent(`https://x.invalid/?t=${once.replaceAll("%", "%25")}`), "double-encoded").toBe(true);
     }
   });
 
@@ -224,7 +228,7 @@ describe("m5 review checks (INFER-249)", () => {
     const { dir, base, config } = repo();
     const head = commit(dir, { "src/a.ts": "export const a = 2;\n" });
     const real = (await import("../client/m5-review.mjs")).runGit;
-    const failingDiff = async (cwd: string, args: string[], opts?: { okExitCodes?: number[] }) => {
+    const failingDiff = async (cwd: string, args: string[], opts?: { binary?: boolean }) => {
       if (args[0] === "diff") throw new Error("fatal: path/.env secret-ish stderr");
       return real(cwd, args, opts);
     };
@@ -343,12 +347,44 @@ describe("m5 review checks (INFER-249)", () => {
 
   it("fails closed on a filename that is not valid UTF-8", async () => {
     const { dir, base, config } = repo();
-    writeFileSync(Buffer.concat([Buffer.from(join(dir, "src/")), Buffer.from([0x6b, 0xff, 0x2e, 0x74, 0x78, 0x74])]), "x\n");
-    git(dir, "add", "-A");
-    git(dir, "commit", "-q", "-m", "odd name");
-    const head = git(dir, "rev-parse", "HEAD");
+    // Build the tree in Git directly, so the test does not depend on the filesystem accepting the name.
+    const run = (args: string[], input?: Buffer) =>
+      execFileSync("git", args, { cwd: dir, env: FIXTURE_GIT_ENV, ...(input ? { input } : {}) }).toString().trim();
+    const blob = run(["hash-object", "-w", "--stdin"], Buffer.from("x\n"));
+    const srcTree = run(["mktree", "-z"], Buffer.concat([
+      Buffer.from(`100644 blob ${git(dir, "rev-parse", `${base}:src/a.ts`)}\ta.ts\0`),
+      Buffer.from(`100644 blob ${blob}\tk`), Buffer.from([0xff]), Buffer.from(".txt\0"),
+    ]));
+    const root = run(["mktree", "-z"], Buffer.from(`040000 tree ${srcTree}\tsrc\0`));
+    const head = run(["commit-tree", root, "-p", base, "-m", "odd name"]);
     expect(await denialsOf(prepareReview({ cwd: dir, base, head, config })))
       .toEqual([{ code: "review_secret_path", ref: "file#1" }]);
+  });
+
+  it("counts binary blob bytes exactly when bounding the whole-blob scan", async () => {
+    const { dir, base, config } = repo();
+    git(dir, "update-ref", "-d", "refs/remotes/origin/main");
+    writeFileSync(join(dir, "src/bin.dat"), Buffer.alloc(4096, 0xff));
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", "bin");
+    const mid = git(dir, "rev-parse", "HEAD");
+    git(dir, "update-ref", "refs/remotes/origin/main", mid);
+    writeFileSync(join(dir, "src/bin.dat"), Buffer.alloc(4096, 0xfe));
+    git(dir, "commit", "-qam", "bin2");
+    const head = git(dir, "rev-parse", "HEAD");
+    const real = (await import("../client/m5-review.mjs")).runGit;
+    let catBytes = 0;
+    const counting = async (cwd: string, args: string[], opts?: { binary?: boolean }) => {
+      const out = await real(cwd, args, opts);
+      if (args[0] === "cat-file") {
+        expect(Buffer.isBuffer(out)).toBe(true);
+        catBytes += (out as Buffer).length;
+      }
+      return out;
+    };
+    expect((await prepareReview({ cwd: dir, base: mid, head, config, git: counting })).fileCount).toBe(1);
+    expect(catBytes).toBe(8192);
+    expect(base).not.toBe(mid);
   });
 
   it("finds a private key inside a binary blob whose diff shows no content", async () => {

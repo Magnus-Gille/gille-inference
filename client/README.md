@@ -263,7 +263,7 @@ checkout, the range, that `origin` has exactly one raw URL naming the listed rep
 `insteadOf` rewrite), that the base is contained in a local `refs/remotes/origin/*` ref (this trusts
 the checkout's own tracking refs and does not verify where they were fetched from), the secret path
 denylist on every changed path
-(both sides of a rename), a token and private-key scan on every hunk (gateway keys, OAuth tokens and invite codes included), a private-key marker search over each changed file's whole base and head blob (read by object id, binary blobs included; a filename that is not valid UTF-8 is refused), and size (at most 200 files).
+(both sides of a rename), a token and private-key scan on every hunk, also after up to two percent-decoding passes as in the gateway (gateway keys, OAuth tokens and invite codes included), a private-key marker search over each changed file's whole base and head blob (read by object id, binary blobs included; a filename that is not valid UTF-8 is refused), and size (at most 200 files).
 Git is run by absolute path from fixed system directories (`/opt/homebrew/bin`, `/usr/local/bin`,
 `/usr/bin`, `/bin`), never via `PATH`, with system/global config ignored, every transport blocked
 (an empty `GIT_ALLOW_PROTOCOL` plus `protocol.allow=never`), Git 2.30 or newer, a 30 s deadline

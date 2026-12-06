@@ -164,7 +164,7 @@ file, external diff or textconv, `HOME`/`XDG_CONFIG_HOME` pointed at a nonexiste
 cannot read global config either, a 30 s deadline per call, inter-hunk context pinned to 0, Git 2.30 or newer, and diffs always from
 the root with submodules as commit ids. The helper applies the INFER-524 secret denylist to every path
 on both sides of a rename, a token/private-key scan (gateway keys, OAuth tokens and invite codes
-included) to every hunk, and a private-key marker search over every changed file's whole base and
+included, plus two percent-decoded passes, matching the gateway) to every hunk, and a private-key marker search over every changed file's whole base and
 head blob (read by object id, so filenames cannot misdirect it and binary blobs are included; a
 filename that is not valid UTF-8 is refused), caps size, and sends one `ask`
 with `content_capture:"none"` and a JSON-schema verdict that it re-validates in full (lengths in
