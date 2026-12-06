@@ -1147,14 +1147,26 @@ function contentCaptureToolCall(message) {
  */
 const BATCH_NOT_RUN_CODES = new Set(["invalid_request", "content_capture_unavailable"]);
 
+/** A JSON-RPC error object with only a numeric code and a string message: no room for results. */
+function isBareRpcError(error) {
+  if (!error || typeof error !== "object" || Array.isArray(error)) return false;
+  return Object.keys(error).every((key) => key === "code" || key === "message")
+    && typeof error.code === "number" && typeof error.message === "string";
+}
+
 /**
  * A gateway that advertises the opt-out confirms it on every accepted call. An accepted call
  * without the marker must not be presented as suppressed: its content may have been captured.
  */
 function assertContentSuppressionConfirmed(toolName, response) {
-  // A JSON-RPC error carries no content. A success envelope whose result is not an object
-  // (a string, null, missing) cannot carry the confirmation, so it is unconfirmed (INFER-533).
-  if (response && typeof response === "object" && "error" in response && response.error) return;
+  // A bare JSON-RPC error (only a code and a message, as the gateway sends them) carries no
+  // content. An error with anything else, such as `data`, could carry results of tasks that ran,
+  // so it is unconfirmed. A success envelope whose result is not an object (a string, null,
+  // missing) cannot carry the confirmation, so it is unconfirmed too (INFER-533).
+  if (response && typeof response === "object" && "error" in response && response.error) {
+    if (isBareRpcError(response.error)) return;
+    throw new M5ClientError("content_capture_unconfirmed", "The gateway did not confirm content_capture suppression.");
+  }
   const result = response?.result;
   if (!result || typeof result !== "object" || Array.isArray(result)) {
     throw new M5ClientError("content_capture_unconfirmed", "The gateway did not confirm content_capture suppression.");

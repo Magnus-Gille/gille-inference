@@ -28,7 +28,7 @@ interface Stub {
   fetch: (url: unknown, init?: RequestInit) => Promise<Response>;
 }
 
-function stub(opts: { advertised: boolean; echo: boolean; startResult?: Record<string, unknown>; batchOk?: boolean; batchTruncated?: boolean; batchCode?: string | null; batchRefusal?: string; batchMalformed?: unknown }): Stub {
+function stub(opts: { advertised: boolean; echo: boolean; startResult?: Record<string, unknown>; batchOk?: boolean; batchTruncated?: boolean; batchCode?: string | null; batchRefusal?: string; batchMalformed?: unknown; batchRpcError?: unknown }): Stub {
   const calls: string[] = [];
   const bodies: string[] = [];
   const capture = opts.advertised ? { content_capture: { type: "string", enum: ["none"] } } : {};
@@ -58,6 +58,10 @@ function stub(opts: { advertised: boolean; echo: boolean; startResult?: Record<s
       }
       if (request.params.name === "ask_batch") {
         if ("batchMalformed" in opts) return rpcResult(request.id, opts.batchMalformed);
+        if ("batchRpcError" in opts) {
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id, error: opts.batchRpcError }),
+            { status: 200, headers: { "content-type": "application/json" } });
+        }
         if (opts.batchRefusal !== undefined) {
           // A whole-batch refusal: text only, no results.
           return rpcResult(request.id, { content: [{ type: "text", text: "ask_batch: refused." }], isError: true,
@@ -341,6 +345,23 @@ describe("generic client entry points cannot bypass the guard", () => {
     const odd = stub({ advertised: true, echo: false, batchMalformed: {
       content: [{ type: "resource", resource: { uri: "x", text: "y" } }], isError: true, _meta: { m5_code: "invalid_request" } } });
     await expect((await client(odd)).rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ask_batch", arguments: args } }))
+      .rejects.toMatchObject({ code: "content_capture_unconfirmed" });
+  });
+
+  it("passes through a bare JSON-RPC error for an opt-out batch", async () => {
+    const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
+    const bare = stub({ advertised: true, echo: false, batchRpcError: { code: -32601, message: "Method not found" } });
+    await expect((await client(bare)).rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ask_batch", arguments: args } }))
+      .resolves.toMatchObject({ error: { code: -32601 } });
+  });
+
+  it.each([
+    ["carries data", { code: -32603, message: "Internal error", data: { results: [{ index: 0, text: "partial answer" }] } }],
+    ["has another field", { code: -32603, message: "Internal error", results: [] }],
+  ])("refuses an opt-out batch whose JSON-RPC error %s", async (_label, error) => {
+    const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
+    const s = stub({ advertised: true, echo: false, batchRpcError: error });
+    await expect((await client(s)).rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ask_batch", arguments: args } }))
       .rejects.toMatchObject({ code: "content_capture_unconfirmed" });
   });
 
