@@ -357,10 +357,37 @@ describe("release-canary-suite internals (INFER-546)", () => {
       "try:",
       "    canary.resolve_bounded('slow.invalid', 80, 0.3)",
       "    print('resolved')",
-      "except canary.ResponseLimit as exc:",
-      "    print(exc.limit, time.monotonic() - started < 2)",
+      "except TimeoutError:",
+      "    print('timeout', time.monotonic() - started < 2)",
     ].join("\n"));
     expect(run.stderr).toBe("");
-    expect(run.stdout.trim()).toBe("deadline True");
+    expect(run.stdout.trim()).toBe("timeout True");
+  });
+
+  it("hands a non-OS resolver error back to the caller", () => {
+    const run = pythonUnit([
+      "import socket",
+      "def bad(*a, **k): raise UnicodeError('label too long')",
+      "socket.getaddrinfo = bad",
+      "try:",
+      "    canary.resolve_bounded('x' * 64 + '.invalid', 80, 2)",
+      "except UnicodeError as exc:",
+      "    print('unicode', exc)",
+    ].join("\n"));
+    expect(run.stderr).toBe("");
+    expect(run.stdout.trim()).toBe("unicode label too long");
+  });
+
+  it("connects to an IP literal without calling the resolver", () => {
+    const run = pythonUnit([
+      "import socket",
+      "server = socket.socket(); server.bind(('127.0.0.1', 0)); server.listen(1)",
+      "def stuck(*a, **k): raise AssertionError('resolver called')",
+      "socket.getaddrinfo = stuck",
+      "sock = canary.bounded_create_connection(server.getsockname(), 2)",
+      "print('connected', sock.getpeername() == server.getsockname())",
+    ].join("\n"));
+    expect(run.stderr).toBe("");
+    expect(run.stdout.trim()).toBe("connected True");
   });
 });

@@ -2,6 +2,13 @@
  * Small, non-executing lexers for the structural source checks in
  * `model-runtime-compatibility.ts`. They recognise only what those checks need (C++ switch/case
  * arms and a Python dict-literal assignment) and fail closed on anything they cannot classify.
+ *
+ * Scope (INFER-546): these are not C++ or Python parsers. A check accepts only the narrow forms
+ * real llama.cpp uses (a straight-line `std::make_unique<D>(...)` statement in a plain case arm, a
+ * direct call in an expression context, a module-level dict literal read through plain-name
+ * aliases) and refuses every other form, so an unusual but valid source fails the gate rather
+ * than an unusual invalid one passing it. A refusal on real sources is fixed by widening the
+ * accepted form deliberately, with a test.
  */
 
 export interface Token {
@@ -16,6 +23,20 @@ export interface Token {
 }
 
 const CPP_PUNCT = ["::", "->", "<<=", ">>=", "...", "&&", "||", "==", "!=", "<=", ">=", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="];
+
+/**
+ * Index of the newline that ends the `//` comment starting at `i` (or the source length). A
+ * backslash-newline splice (translation phase 2) continues the comment onto the next line.
+ */
+function lineCommentEnd(source: string, i: number): number {
+  const n = source.length;
+  while (i < n && source[i] !== "\n") {
+    if (source[i] === "\\" && source[i + 1] === "\n") i += 2;
+    else if (source[i] === "\\" && source[i + 1] === "\r" && source[i + 2] === "\n") i += 3;
+    else i++;
+  }
+  return i;
+}
 
 /**
  * Tokenise C++: comments, string/char literals (including raw strings) and preprocessor lines are
@@ -48,7 +69,7 @@ export function lexCpp(source: string): Token[] {
     // Comments are whitespace to the preprocessor (INFER-546): a block comment, even one that
     // spans lines, leaves a directive that follows it at the start of its line.
     if (c === "/" && source[i + 1] === "/") {
-      while (i < n && source[i] !== "\n") i++;
+      i = lineCommentEnd(source, i);
       continue;
     }
     if (c === "/" && source[i + 1] === "*") {
@@ -69,7 +90,8 @@ export function lexCpp(source: string): Token[] {
           i = end < 0 ? n : end + 2;
           text += " ";
         } else if (source[i] === "/" && source[i + 1] === "/") {
-          while (i < n && source[i] !== "\n") i++;
+          // A backslash-newline splice continues the comment, and with it the directive.
+          i = lineCommentEnd(source, i);
         } else if (source[i] === '"' || source[i] === "'") {
           const quote = source[i]!;
           let j = i + 1;
@@ -219,6 +241,8 @@ const EXIT_KEYWORDS = new Set(["break", "return", "continue", "throw", "goto", "
 const UNEVALUATED = new Set(["decltype", "sizeof", "noexcept", "typeid", "alignof", "requires", "static_assert"]);
 /** Keywords that make the rest of their statement conditional or repeated. */
 const CONTROL_KEYWORDS = new Set(["if", "else", "while", "for", "do", "switch", "try", "catch", "co_await", "co_yield"]);
+/** Keywords after which an expression starts (not declaration specifiers such as `decltype`). */
+const EXPRESSION_INTRODUCERS = new Set(["return", "co_return", "co_await", "co_yield", "throw", "case", "else", "do"]);
 /** Operators after which the right operand is evaluated only conditionally. */
 const CONDITIONAL_OPS = new Set(["?", "&&", "||"]);
 /** Tokens after which a `{` opens a statement block (not a braced initializer). */
@@ -232,9 +256,15 @@ const PLAIN_BLOCK_AFTER = new Set([";", "{", "}", ":"]);
  */
 function constructionAt(tokens: Token[], k: number, className: string): number {
   let j = k;
-  const prev = tokens[k - 1]?.text;
+  const prevToken = tokens[k - 1];
+  const prev = prevToken?.text;
   if (prev === "::" || prev === "." || prev === "->") return 0;
-  if (tokens[j]?.text === "::") j++;
+  if (tokens[j]?.text === "::") {
+    // A leading global qualifier only at an expression start: `vendor::std::...` is another namespace.
+    if (prevToken !== undefined && ((prevToken.kind === "name" && !EXPRESSION_INTRODUCERS.has(prevToken.text))
+      || prev === ">" || prev === ")" || prev === "]")) return 0;
+    j++;
+  }
   const head = ["std", "::", "make_unique", "<"];
   if (!head.every((w, off) => tokens[j + off]?.text === w)) return 0;
   j += head.length;
@@ -357,7 +387,10 @@ export function armConstructs(tokens: Token[], arm: TokenRange, className: strin
       stmt.inReturn = true;
       continue;
     }
-    if ((t.kind === "name" && CONTROL_KEYWORDS.has(t.text)) || (t.kind === "op" && CONDITIONAL_OPS.has(t.text))) {
+    // An unevaluated operator (`sizeof x`, `decltype(...)`) anywhere earlier in the statement makes
+    // the rest of it suspect too, parenthesised or not.
+    if ((t.kind === "name" && (CONTROL_KEYWORDS.has(t.text) || UNEVALUATED.has(t.text)))
+      || (t.kind === "op" && CONDITIONAL_OPS.has(t.text))) {
       stmt.tainted = true;
       continue;
     }
@@ -412,7 +445,8 @@ export function hasCall(tokens: Token[], range: TokenRange, callee: string): boo
       // `(int) f(x)` and `if (c) f(x)` are calls; `decltype(x) f(...)` declares f.
       const open = matchingOpener(tokens, k - 1, range.start);
       const before = open > range.start ? tokens[open - 1]! : undefined;
-      if (open < 0 || (before !== undefined && before.kind === "name" && !CONTROL_KEYWORDS.has(before.text))) continue;
+      if (open < 0 || (before !== undefined && before.kind === "name"
+        && !CONTROL_KEYWORDS.has(before.text) && !EXPRESSION_INTRODUCERS.has(before.text))) continue;
     } else if (!CALL_CONTEXT.has(prev.text)) continue;
     if (!unevaluated(tokens, k, range.start)) return true;
   }
@@ -603,6 +637,8 @@ export function pythonDictLiteralValue(source: string, name: string, key: string
         }
       } else if (start === k && (next?.text === "=" || next?.text === ":")) {
         continue; // rebinding an alias (not an item of it) is harmless
+      } else if (next?.text === "=" && tokens[k - 1]?.text === "=" && assignmentTargets(tokens, start, k) !== null) {
+        continue; // a later target of a plain-name chain (`a = b = ...`): a rebinding, not a write
       }
       if (writesThrough(tokens, k) || isAssignOp(next)) return null; // e.g. `alias |= overrides`
       // `a = b = <expression mentioning a tracked name>` makes every target an alias (INFER-546).

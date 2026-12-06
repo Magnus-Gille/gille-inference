@@ -89,16 +89,20 @@ def resolve_bounded(host: str, port: int, limit: float) -> list:
     def lookup() -> None:
         try:
             result["infos"] = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
-        except OSError as exc:
+        except Exception as exc:  # noqa: BLE001 - handed back to the caller (e.g. UnicodeError from IDNA)
             result["error"] = exc
 
     worker = threading.Thread(target=lookup, name="canary-resolve", daemon=True)
     worker.start()
     worker.join(max(0.001, limit))
     if worker.is_alive():
-        raise ResponseLimit("deadline", f"name resolution for {host!r} did not finish within {limit:.3g} s")
+        # A socket-level timeout: wall_clock labels it "deadline" only when the request's wall-clock
+        # budget, not the shorter --timeout, is what ran out.
+        raise TimeoutError(f"name resolution for {host!r} did not finish within {limit:.3g} s")
     if "error" in result:
         raise result["error"]
+    if "infos" not in result:
+        raise OSError(f"name resolution for {host!r} returned nothing")
     return result["infos"]
 
 
@@ -107,13 +111,20 @@ def bounded_create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, s
     request's remaining time); an IP literal is connected directly."""
     host, port = address
     try:
-        ipaddress.ip_address(host)
-        return socket.create_connection(address, timeout, source_address)
+        literal = ipaddress.ip_address(host)
     except ValueError:
-        pass
-    limit = timeout if isinstance(timeout, (int, float)) else 30.0
+        literal = None
+    if literal is not None:
+        # An IP literal never goes through getaddrinfo (socket.create_connection would call it on
+        # this thread): connect directly with the address's own family.
+        family = socket.AF_INET6 if literal.version == 6 else socket.AF_INET
+        sockaddr = (host, port, 0, 0) if literal.version == 6 else (host, port)
+        targets = [(family, socket.SOCK_STREAM, 0, "", sockaddr)]
+    else:
+        limit = timeout if isinstance(timeout, (int, float)) else 30.0
+        targets = resolve_bounded(host, port, limit)
     last: OSError | None = None
-    for family, socktype, proto, _canonname, sockaddr in resolve_bounded(host, port, limit):
+    for family, socktype, proto, _canonname, sockaddr in targets:
         sock = None
         try:
             sock = socket.socket(family, socktype, proto)

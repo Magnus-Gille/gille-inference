@@ -431,6 +431,21 @@ describe("architecture family table", () => {
       expect(result.reasons.join(" ")).toMatch(/effective registry entry/);
     });
 
+    it("accepts a read-only chained alias of the map (Codex r1)", () => {
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["conversion/__init__.py"] = textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+        `first = second = TEXT_MODEL_MAP\nnames = sorted(second.keys())\n`;
+      expect(qwen4Result(sources).reasons).toEqual([]);
+    });
+
+    it("accepts a casted layer-count read after return (Codex r1)", () => {
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["common/speculative.cpp"] = sources["common/speculative.cpp"]!.replace(
+        "n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));",
+        "int layers() const { return (int) llama_model_n_layer_nextn(model); }");
+      expect(qwen4Result(sources).reasons).toEqual([]);
+    });
+
     it("accepts a one-line text map, a '#' inside a string, and reads of the map elsewhere", () => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
       sources["conversion/__init__.py"] =
@@ -508,6 +523,10 @@ describe("architecture family table", () => {
       ["a construction in an if block", GOOD_ARM.replace(CALL, `if (enabled) { ${CALL} }`)],
       ["a construction after a conditional operator", GOOD_ARM.replace(CALL, "impls.push_back(enabled ? std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq) : nullptr);")],
       ["a construction in a lambda that is never called", GOOD_ARM.replace(CALL, `auto later = [&] { ${CALL} };`)],
+      ["a construction spliced into a directive's line comment (Codex r1)", GOOD_ARM.replace(CALL, `#define NOTE 1 // spliced \\\n${CALL}`)],
+      ["a construction spliced into a plain line comment (Codex r1)", GOOD_ARM.replace(CALL, `// spliced \\\n${CALL}`)],
+      ["a vendor factory with a nested std namespace (Codex r1)", GOOD_ARM.replace("std::make_unique<common_speculative_impl_draft_mtp>", "vendor::std::make_unique<::common_speculative_impl_draft_mtp>")],
+      ["an unparenthesized sizeof operand (Codex r1)", GOOD_ARM.replace(CALL, "(void) sizeof ::std::make_unique<::common_speculative_impl_draft_mtp>(config.params, n_seq);")],
       ["a case label under the preprocessor before an unguarded construction", GOOD_ARM.replace("case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {", "#ifdef GGML_USE_MTP\n            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:\n#endif\n            {")],
     ])("fails closed on %s", (_label, arm) => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
@@ -521,6 +540,7 @@ describe("architecture family table", () => {
     it.each([
       ["a factory arm that returns the drafter", GOOD_ARM.replace("impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));\n                break;", "return std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq);")],
       ["a qualified enumerator", GOOD_ARM.replace("case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:", "case common_speculative_type::COMMON_SPECULATIVE_TYPE_DRAFT_MTP:")],
+      ["a globally qualified return (Codex r1)", GOOD_ARM.replace(`${CALL}\n                break;`, "return ::std::make_unique<::common_speculative_impl_draft_mtp>(config.params, n_seq);")],
       ["a globally qualified std::make_unique (INFER-546)", GOOD_ARM.replace("std::make_unique<common_speculative_impl_draft_mtp>", "::std::make_unique<::common_speculative_impl_draft_mtp>")],
       ["an if statement that ends before the construction (INFER-546)", GOOD_ARM.replace(CALL, `if (verbose) { log_mtp(); }\n                ${CALL}`)],
       ["a construction in a plain nested block (INFER-546)", GOOD_ARM.replace(CALL, `{ ${CALL} }`)],
