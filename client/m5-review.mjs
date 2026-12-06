@@ -313,7 +313,8 @@ function splitNulStrict(bytes) {
 
 function decodeStrictUtf8(bytes) {
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    // ignoreBOM keeps a leading U+FEFF: a pathname or patch must decode to exactly its bytes.
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
     return null;
   }

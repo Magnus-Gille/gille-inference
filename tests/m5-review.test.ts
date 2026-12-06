@@ -159,6 +159,9 @@ describe("m5 review checks (INFER-249)", () => {
     const valid = Buffer.from("M\0notes-\uFFFD.txt\0", "utf8");
     expect(parseNameStatusZ(valid)).toEqual([{ status: "M", paths: ["notes-\uFFFD.txt"] }]);
     expect(isSensitivePath("notes-\uFFFD.txt")).toBe(false);
+    // A leading U+FEFF is part of the name, not a byte-order mark to strip.
+    expect(parseNameStatusZ(Buffer.from("M\0\uFEFF\0", "utf8"))).toEqual([{ status: "M", paths: ["\uFEFF"] }]);
+    expect(isSensitivePath("\uFEFF")).toBe(false);
     const invalid = Buffer.concat([Buffer.from("M\0notes-"), Buffer.from([0xff]), Buffer.from(".txt\0")]);
     const [entry] = parseNameStatusZ(invalid);
     expect(isSensitivePath(entry!.paths[0]!)).toBe(true);
