@@ -117,19 +117,23 @@ export interface ArchitectureFamily {
  */
 export const DRAFT_MTP_CASE_CONSTRUCTS_DRAFTER: SourcePattern = {
   description: "COMMON_SPECULATIVE_TYPE_DRAFT_MTP case body constructs common_speculative_impl_draft_mtp",
-  test: (source) =>
-    cppCaseArms(lexCpp(source), "COMMON_SPECULATIVE_TYPE_DRAFT_MTP").some((arm) =>
-      armConstructs(arm, "common_speculative_impl_draft_mtp")
-    ),
+  test: (source) => {
+    const tokens = lexCpp(source);
+    return cppCaseArms(tokens, "COMMON_SPECULATIVE_TYPE_DRAFT_MTP").some((arm) =>
+      armConstructs(tokens, arm, "common_speculative_impl_draft_mtp")
+    );
+  },
 };
 
 /** The draft-mtp drafter's own definition calls `llama_model_n_layer_nextn(...)` (reads the MTP head). */
 export const DRAFT_MTP_READS_NEXTN_LAYERS: SourcePattern = {
   description: "common_speculative_impl_draft_mtp calls llama_model_n_layer_nextn",
-  test: (source) =>
-    cppClassBodies(lexCpp(source), "common_speculative_impl_draft_mtp").some((body) =>
-      hasCall(body, "llama_model_n_layer_nextn")
-    ),
+  test: (source) => {
+    const tokens = lexCpp(source);
+    return cppClassBodies(tokens, "common_speculative_impl_draft_mtp").some((body) =>
+      hasCall(tokens, body, "llama_model_n_layer_nextn")
+    );
+  },
 };
 
 function requirements(architecture: string, family: ArchitectureFamily): ArchitectureSupport {

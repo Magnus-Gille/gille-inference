@@ -45,14 +45,44 @@ export function lexCpp(source: string): Token[] {
       i++;
       continue;
     }
+    // Comments are whitespace to the preprocessor (INFER-546): a block comment, even one that
+    // spans lines, leaves a directive that follows it at the start of its line.
+    if (c === "/" && source[i + 1] === "/") {
+      while (i < n && source[i] !== "\n") i++;
+      continue;
+    }
+    if (c === "/" && source[i + 1] === "*") {
+      const end = source.indexOf("*/", i + 2);
+      i = end < 0 ? n : end + 2;
+      continue;
+    }
     if (lineStart && c === "#") {
-      // Preprocessor directive, including backslash continuations.
-      const start = i;
+      // Preprocessor directive, including backslash continuations. Comments (a block comment may
+      // continue it past a newline) and string literals inside it are skipped as units.
+      let text = "";
+      i++;
       while (i < n && source[i] !== "\n") {
-        if (source[i] === "\\" && source[i + 1] === "\n") i += 2;
-        else i++;
+        if (source[i] === "\\" && source[i + 1] === "\n") {
+          i += 2;
+        } else if (source[i] === "/" && source[i + 1] === "*") {
+          const end = source.indexOf("*/", i + 2);
+          i = end < 0 ? n : end + 2;
+          text += " ";
+        } else if (source[i] === "/" && source[i + 1] === "/") {
+          while (i < n && source[i] !== "\n") i++;
+        } else if (source[i] === '"' || source[i] === "'") {
+          const quote = source[i]!;
+          let j = i + 1;
+          while (j < n && source[j] !== quote && source[j] !== "\n") j += source[j] === "\\" ? 2 : 1;
+          const closed = source[j] === quote;
+          text += source.slice(i, closed ? j + 1 : j);
+          i = closed ? j + 1 : j;
+        } else {
+          text += source[i];
+          i++;
+        }
       }
-      const directive = source.slice(start + 1, i).replace(/\/\/.*$|\/\*.*?\*\//g, "").trim();
+      const directive = text.trim();
       const word = /^(\w+)\s*(.*)$/s.exec(directive);
       const kind = word?.[1] ?? "";
       if (kind === "if" || kind === "ifdef" || kind === "ifndef") {
@@ -67,15 +97,6 @@ export function lexCpp(source: string): Token[] {
       continue;
     }
     lineStart = false;
-    if (c === "/" && source[i + 1] === "/") {
-      while (i < n && source[i] !== "\n") i++;
-      continue;
-    }
-    if (c === "/" && source[i + 1] === "*") {
-      const end = source.indexOf("*/", i + 2);
-      i = end < 0 ? n : end + 2;
-      continue;
-    }
     const raw = /^(?:u8|u|U|L)?R"([^()\\\s]{0,16})\(/.exec(source.slice(i, i + 24));
     if (raw) {
       const close = `)${raw[1]}"`;
@@ -127,15 +148,23 @@ function isQualifiedLabel(expr: Token[], label: string): boolean {
   return true;
 }
 
+/** A half-open token range `[start, end)` into one token array. */
+export interface TokenRange {
+  start: number;
+  end: number;
+}
+
 /**
  * Token ranges of every arm labelled `case <label>:` in every `switch` statement, found in one
  * linear pass. An arm runs from its label to the next label of the same switch (at the switch
  * body's own depth) or to the switch's closing brace, so code after the switch never belongs to
  * its last arm, and labels of nested switches are not peers. The case expression must be exactly
- * the (optionally qualified) enumerator. Unbalanced input yields only the arms that closed.
+ * the (optionally qualified) enumerator, and the label must not sit under a preprocessor
+ * conditional. Arms are returned as ranges, never copies, so nested matching arms cost nothing
+ * extra (INFER-546). Unbalanced input yields only the arms that closed.
  */
-export function cppCaseArms(tokens: Token[], label: string): Token[][] {
-  const arms: Token[][] = [];
+export function cppCaseArms(tokens: Token[], label: string): TokenRange[] {
+  const arms: TokenRange[] = [];
   interface Frame {
     bodyDepth: number;
     labels: { at: number; after: number; isTarget: boolean }[];
@@ -161,7 +190,7 @@ export function cppCaseArms(tokens: Token[], label: string): Token[][] {
         top.labels.forEach((l, idx) => {
           if (!l.isTarget) return;
           const end = idx + 1 < top.labels.length ? top.labels[idx + 1]!.at : k;
-          arms.push(tokens.slice(l.after, end));
+          arms.push({ start: l.after, end });
         });
       }
       continue;
@@ -176,7 +205,9 @@ export function cppCaseArms(tokens: Token[], label: string): Token[][] {
     if ((t.text === "case" || t.text === "default") && top && depth === top.bodyDepth) {
       let colon = k + 1;
       while (colon < tokens.length && !(tokens[colon]!.kind === "op" && tokens[colon]!.text === ":")) colon++;
-      const isTarget = t.text === "case" && isQualifiedLabel(tokens.slice(k + 1, colon), label);
+      const labelTokens = tokens.slice(k, Math.min(colon + 1, tokens.length));
+      const isTarget = t.text === "case" && isQualifiedLabel(tokens.slice(k + 1, colon), label)
+        && labelTokens.every((x) => !x.conditional);
       top.labels.push({ at: k, after: colon + 1, isTarget });
       k = colon;
     }
@@ -186,54 +217,161 @@ export function cppCaseArms(tokens: Token[], label: string): Token[][] {
 
 const EXIT_KEYWORDS = new Set(["break", "return", "continue", "throw", "goto", "co_return"]);
 const UNEVALUATED = new Set(["decltype", "sizeof", "noexcept", "typeid", "alignof", "requires", "static_assert"]);
+/** Keywords that make the rest of their statement conditional or repeated. */
+const CONTROL_KEYWORDS = new Set(["if", "else", "while", "for", "do", "switch", "try", "catch", "co_await", "co_yield"]);
+/** Operators after which the right operand is evaluated only conditionally. */
+const CONDITIONAL_OPS = new Set(["?", "&&", "||"]);
+/** Tokens after which a `{` opens a statement block (not a braced initializer). */
+const BLOCK_AFTER = new Set([";", "{", "}", ":", ")", "else", "do", "try"]);
+/** Tokens after which a `{` opens a plain, unconditional compound statement. */
+const PLAIN_BLOCK_AFTER = new Set([";", "{", "}", ":"]);
 
-function constructionAt(tokens: Token[], k: number, className: string): boolean {
-  const want = ["std", "::", "make_unique", "<", className, ">", "("];
-  return want.every((w, off) => tokens[k + off]?.text === w) && want.every((_, off) => !tokens[k + off]!.conditional);
+/**
+ * Length of `[::]std::make_unique<[::]className>(` at `k`, or 0. The template argument may carry a
+ * leading global qualifier; another namespace or a member access before `std` does not count.
+ */
+function constructionAt(tokens: Token[], k: number, className: string): number {
+  let j = k;
+  const prev = tokens[k - 1]?.text;
+  if (prev === "::" || prev === "." || prev === "->") return 0;
+  if (tokens[j]?.text === "::") j++;
+  const head = ["std", "::", "make_unique", "<"];
+  if (!head.every((w, off) => tokens[j + off]?.text === w)) return 0;
+  j += head.length;
+  if (tokens[j]?.text === "::") j++;
+  if (tokens[j]?.text !== className || tokens[j + 1]?.text !== ">" || tokens[j + 2]?.text !== "(") return 0;
+  j += 3;
+  for (let x = k; x < j; x++) if (tokens[x]!.conditional) return 0;
+  return j - k;
 }
 
-/** True when token `k` sits inside an unevaluated operand such as `decltype(...)` or `sizeof(...)`. */
-function unevaluated(tokens: Token[], k: number): boolean {
+/** Index of the opener matching the closer at `close`, scanning back no further than `lower`. */
+function matchingOpener(tokens: Token[], close: number, lower: number): number {
   let depth = 0;
-  for (let j = k - 1; j >= 0; j--) {
+  for (let j = close; j >= lower; j--) {
     const t = tokens[j]!.text;
-    if (t === ")") depth++;
-    else if (t === "(") {
-      if (depth === 0) {
-        if (UNEVALUATED.has(tokens[j - 1]?.text ?? "")) return true;
-      } else depth--;
-    } else if (t === "{" || t === "}" || t === ";") return false;
+    if (CLOSERS.has(t)) depth++;
+    else if (OPENERS.has(t) && --depth === 0) return j;
+  }
+  return -1;
+}
+
+/**
+ * True when token `k` sits inside an unevaluated operand: an enclosing `(` right after
+ * `decltype`, `sizeof`, ... at any depth, or an enclosing requires-expression body. Every enclosing
+ * bracket from `k` back to `lower` is examined, so braces or statements earlier in the same
+ * operand (a braced initializer, a lambda body) cannot hide the unevaluated context (INFER-546).
+ */
+function unevaluated(tokens: Token[], k: number, lower = 0): boolean {
+  let depth = 0;
+  for (let j = k - 1; j >= lower; j--) {
+    const t = tokens[j]!.text;
+    if (CLOSERS.has(t)) {
+      depth++;
+      continue;
+    }
+    if (!OPENERS.has(t)) continue;
+    if (depth > 0) {
+      depth--;
+      continue;
+    }
+    const before = tokens[j - 1]?.text ?? "";
+    if (t === "(" && UNEVALUATED.has(before)) return true;
+    if (t === "{") {
+      if (before === "requires") return true;
+      if (before === ")") {
+        const open = matchingOpener(tokens, j - 1, lower);
+        if (open > 0 && tokens[open - 1]!.text === "requires") return true;
+      }
+    }
   }
   return false;
 }
 
 /**
- * True when the arm evaluates `std::make_unique<className>(...)` unconditionally before it exits:
- * in a statement before the first exit keyword (any `break`/`continue`/`throw`/`goto`, including
- * nested ones), or as the operand of the first `return`. Constructions inside unevaluated operands
- * (`decltype`, `sizeof`, ...) or under a preprocessor conditional do not count.
+ * True when the arm evaluates `std::make_unique<className>(...)` unconditionally (INFER-546):
+ * - before the arm's first exit keyword (`break`, `continue`, `throw`, `goto`, including nested
+ *   ones), or inside the expression of its first `return`;
+ * - in a straight-line statement: no `if`/`else`/loop/`switch`/`try` keyword and no `?`, `&&` or
+ *   `||` earlier in that statement, and nested only in the statement's own parentheses (a call's
+ *   arguments) and in plain compound statements `{ ... }`, never in a lambda body, a control
+ *   statement's block, a subscript or an unevaluated operand;
+ * - with no preprocessor conditional on the construction or on any enclosing bracket.
  */
-export function armConstructs(arm: Token[], className: string): boolean {
-  for (let k = 0; k < arm.length; k++) {
-    const t = arm[k]!;
+export function armConstructs(tokens: Token[], arm: TokenRange, className: string): boolean {
+  interface Frame {
+    /** `{` of a statement block; statement state lives in these frames. */
+    block: boolean;
+    /** Every enclosing frame up to the arm admits an unconditional construction. */
+    ok: boolean;
+    /** The current statement in this block already saw a control keyword or conditional operator. */
+    tainted: boolean;
+    /** The current statement in this block is a `return`. */
+    inReturn: boolean;
+  }
+  const frames: Frame[] = [{ block: true, ok: true, tainted: false, inReturn: false }];
+  const blockFrame = (): Frame => {
+    for (let f = frames.length - 1; f >= 0; f--) if (frames[f]!.block) return frames[f]!;
+    return frames[0]!;
+  };
+  let statementStart = true;
+  for (let k = arm.start; k < arm.end; k++) {
+    const t = tokens[k]!;
+    const top = frames[frames.length - 1]!;
+    const stmt = blockFrame();
+    if (t.kind === "op" && OPENERS.has(t.text)) {
+      const prev = k > arm.start ? tokens[k - 1]!.text : ":";
+      if (t.text === "{" && top.block && BLOCK_AFTER.has(prev)) {
+        const plain = PLAIN_BLOCK_AFTER.has(prev) && statementStart;
+        frames.push({ block: true, ok: top.ok && plain && !t.conditional, tainted: false, inReturn: false });
+        statementStart = true;
+      } else {
+        const argumentList = t.text === "(" && !UNEVALUATED.has(prev);
+        frames.push({ block: false, ok: top.ok && argumentList && !t.conditional, tainted: false, inReturn: false });
+        statementStart = false;
+      }
+      continue;
+    }
+    if (t.kind === "op" && CLOSERS.has(t.text)) {
+      const closed = frames.length > 1 ? frames.pop()! : top;
+      if (closed.block) {
+        // A block ends the statement it belongs to.
+        const outer = blockFrame();
+        if (outer.inReturn) return false;
+        outer.tainted = false;
+        statementStart = true;
+      }
+      continue;
+    }
+    if (t.kind === "op" && t.text === ";" && top === stmt) {
+      if (stmt.inReturn) return false; // the first return ended without constructing
+      stmt.tainted = false;
+      statementStart = true;
+      continue;
+    }
+    if (t.kind === "op" && t.text === ":" && statementStart) continue; // a label stays at statement start
+    statementStart = false;
     if (t.kind === "name" && EXIT_KEYWORDS.has(t.text)) {
       if (t.text !== "return" && t.text !== "co_return") return false;
-      // `return <expr>;` constructs if the expression does, before its terminating `;`.
-      for (let j = k + 1; j < arm.length && arm[j]!.text !== ";"; j++) {
-        if (constructionAt(arm, j, className) && !unevaluated(arm, j)) return true;
-      }
-      return false;
+      if (stmt.inReturn) return false;
+      stmt.inReturn = true;
+      continue;
     }
-    if (constructionAt(arm, k, className) && !unevaluated(arm, k)) return true;
+    if ((t.kind === "name" && CONTROL_KEYWORDS.has(t.text)) || (t.kind === "op" && CONDITIONAL_OPS.has(t.text))) {
+      stmt.tainted = true;
+      continue;
+    }
+    const length = constructionAt(tokens, k, className);
+    if (length > 0 && top.ok && !stmt.tainted && !unevaluated(tokens, k, arm.start)) return true;
   }
   return false;
 }
 
 /**
- * Body tokens of `struct|class <name> ... { ... }` definitions (not forward declarations).
+ * Body ranges of `struct|class <name> ... { ... }` definitions (not forward declarations).
  */
-export function cppClassBodies(tokens: Token[], name: string): Token[][] {
-  const bodies: Token[][] = [];
+export function cppClassBodies(tokens: Token[], name: string): TokenRange[] {
+  const bodies: TokenRange[] = [];
   for (let k = 0; k + 1 < tokens.length; k++) {
     if (!(tokens[k]!.text === "struct" || tokens[k]!.text === "class") || tokens[k + 1]!.text !== name) continue;
     let open = k + 2;
@@ -243,7 +381,7 @@ export function cppClassBodies(tokens: Token[], name: string): Token[][] {
     for (let j = open; j < tokens.length; j++) {
       if (OPENERS.has(tokens[j]!.text)) depth++;
       else if (CLOSERS.has(tokens[j]!.text) && --depth === 0) {
-        bodies.push(tokens.slice(open + 1, j));
+        bodies.push({ start: open + 1, end: j });
         break;
       }
     }
@@ -251,14 +389,34 @@ export function cppClassBodies(tokens: Token[], name: string): Token[][] {
   return bodies;
 }
 
-/** True when `tokens` contain an unconditional, evaluated call `callee(`. */
-export function hasCall(tokens: Token[], callee: string): boolean {
-  return tokens.some(
-    (t, k) =>
-      t.kind === "name" && t.text === callee && !t.conditional && tokens[k + 1]?.text === "(" &&
-      tokens[k - 1]?.text !== "::" && tokens[k - 1]?.text !== "." && tokens[k - 1]?.text !== "->" &&
-      !unevaluated(tokens, k)
-  );
+/**
+ * Tokens that may directly precede a function call used as an expression (a `)` is checked
+ * separately). A type name, `*`, `&` or `>` before the callee reads as a declaration
+ * (`int f(const T *);`), so it is not a call (INFER-546); a few real expressions such as
+ * `a * f(x)` are refused with them, failing closed.
+ */
+const CALL_CONTEXT = new Set([
+  "(", "[", "{", "}", ";", ",", "=", "?", ":", "!", "~", "+", "-", "/", "%", "^", "|", "<<", ">>",
+  "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=",
+  "return", "co_return", "co_await", "throw",
+]);
+
+/** True when `range` of `tokens` contains an unconditional, evaluated call `callee(` used as an expression. */
+export function hasCall(tokens: Token[], range: TokenRange, callee: string): boolean {
+  for (let k = range.start; k < range.end; k++) {
+    const t = tokens[k]!;
+    if (t.kind !== "name" || t.text !== callee || t.conditional || tokens[k + 1]?.text !== "(") continue;
+    const prev = k > range.start ? tokens[k - 1]! : undefined;
+    if (prev === undefined || prev.kind === "str") continue;
+    if (prev.text === ")") {
+      // `(int) f(x)` and `if (c) f(x)` are calls; `decltype(x) f(...)` declares f.
+      const open = matchingOpener(tokens, k - 1, range.start);
+      const before = open > range.start ? tokens[open - 1]! : undefined;
+      if (open < 0 || (before !== undefined && before.kind === "name" && !CONTROL_KEYWORDS.has(before.text))) continue;
+    } else if (!CALL_CONTEXT.has(prev.text)) continue;
+    if (!unevaluated(tokens, k, range.start)) return true;
+  }
+  return false;
 }
 
 /**
@@ -387,6 +545,32 @@ function writesThrough(tokens: Token[], k: number): boolean {
 }
 
 /**
+ * Plain-name targets of the assignment chain that ends before token `k` on the logical line
+ * starting at `start`: `a = b = ...` gives [a, b], `a: T = ...` gives [a]. An empty list means the
+ * line assigns nothing before `k` at bracket depth 0; null means a target is not a plain name.
+ */
+function assignmentTargets(tokens: Token[], start: number, k: number): string[] | null {
+  const equals: number[] = [];
+  let depth = 0;
+  for (let j = start; j < k; j++) {
+    const t = tokens[j]!.text;
+    if (t === "(" || t === "[" || t === "{") depth++;
+    else if (t === ")" || t === "]" || t === "}") depth--;
+    else if (t === "=" && depth === 0 && tokens[j]!.kind === "op") equals.push(j);
+  }
+  const targets: string[] = [];
+  let from = start;
+  for (const [index, eq] of equals.entries()) {
+    const head = tokens[from];
+    const plain = head?.kind === "name" && (eq === from + 1 || (index === 0 && tokens[from + 1]?.text === ":"));
+    if (!plain) return null;
+    targets.push(head.text);
+    from = eq + 1;
+  }
+  return targets;
+}
+
+/**
  * The value `name[key]` takes from the unconditional module-scope dict literal `name = {...}`
  * (optionally annotated), reading the literal without executing it. Python keeps the last
  * duplicate key, so the last entry wins. Returns null (fail closed) when:
@@ -421,14 +605,17 @@ export function pythonDictLiteralValue(source: string, name: string, key: string
         continue; // rebinding an alias (not an item of it) is harmless
       }
       if (writesThrough(tokens, k) || isAssignOp(next)) return null; // e.g. `alias |= overrides`
-      // `alias = <expression mentioning a tracked name>` makes the alias tracked too.
-      const head = tokens[start];
-      const bindsHead =
-        tokens[start + 1]?.text === "=" ||
-        (tokens[start + 1]?.text === ":" && tokens.slice(start + 2, k).some((x) => x.text === "="));
-      if (head?.kind === "name" && bindsHead && start !== k && !tracked.has(head.text)) {
-        tracked.add(head.text);
-        changed = true;
+      // `a = b = <expression mentioning a tracked name>` makes every target an alias (INFER-546).
+      // A target that is not a plain name (subscript, attribute, tuple) cannot be followed: fail closed.
+      if (start !== k) {
+        const targets = assignmentTargets(tokens, start, k);
+        if (targets === null) return null;
+        for (const target of targets) {
+          if (!tracked.has(target)) {
+            tracked.add(target);
+            changed = true;
+          }
+        }
       }
     }
   }
