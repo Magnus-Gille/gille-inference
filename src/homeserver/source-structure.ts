@@ -591,18 +591,11 @@ function isAssignOp(t: Token | undefined): boolean {
   return t?.kind === "op" && t.text.endsWith("=") && !COMPARISONS.has(t.text);
 }
 
-/** Index of the first token of the logical line containing `k`. */
-function lineStartOf(tokens: Token[], k: number): number {
-  let j = k;
-  while (j > 0 && tokens[j - 1]!.text !== "\n") j--;
-  return j;
-}
-
 /** True when the use of a name at `k` writes through it (item assignment, del, mutating method). */
-function writesThrough(tokens: Token[], k: number): boolean {
+function writesThrough(tokens: Token[], k: number, start: number): boolean {
   const prev = tokens[k - 1]?.text;
   if (prev === "del" || prev === "global" || prev === "nonlocal") return true;
-  if (tokens[lineStartOf(tokens, k)]?.text === "del") return true;
+  if (tokens[start]?.text === "del") return true;
   const next = tokens[k + 1];
   if (next?.text === "." && MUTATING_METHODS.has(tokens[k + 2]?.text ?? "")) return true;
   if (next?.text === "[") {
@@ -622,6 +615,10 @@ interface AssignmentChain {
   equals: number[];
   /** For each `=` in order: the plain-name target before it, or null when that target is not plain. */
   targets: Array<string | null>;
+  /** Position of the first `=` whose target is not a plain name (Infinity when none). */
+  badAt: number;
+  /** How many leading targets have already been handed out by `newChainTargetsBefore`. */
+  consumed: number;
 }
 
 /** Parse the assignment chain of the logical line starting at `start` once (INFER-546). */
@@ -635,28 +632,34 @@ function assignmentChain(tokens: Token[], start: number): AssignmentChain {
     else if (t === "=" && depth === 0 && tokens[j]!.kind === "op") equals.push(j);
   }
   const targets: Array<string | null> = [];
+  let badAt = Infinity;
   let from = start;
   for (const [index, eq] of equals.entries()) {
     const head = tokens[from];
     const plain = head?.kind === "name" && (eq === from + 1 || (index === 0 && tokens[from + 1]?.text === ":"));
     targets.push(plain ? head.text : null);
+    if (!plain && badAt === Infinity) badAt = eq;
     from = eq + 1;
   }
-  return { equals, targets };
+  return { equals, targets, badAt, consumed: 0 };
+}
+
+/** True when every assignment target before token `k` on the chain's line is a plain name. */
+function plainTargetsBefore(chain: AssignmentChain, k: number): boolean {
+  return chain.badAt >= k;
 }
 
 /**
- * Plain-name targets of the assignment chain that ends before token `k`: `a = b = ...` gives
- * [a, b], `a: T = ...` gives [a]. An empty list means nothing is assigned before `k` at bracket
- * depth 0; null means a target before `k` is not a plain name.
+ * The plain-name targets before token `k` not handed out by an earlier call for the same line
+ * (`a = b = ...` gives a, b), so a long chain is walked once in total; null when a target before
+ * `k` is not a plain name.
  */
-function chainTargetsBefore(chain: AssignmentChain, k: number): string[] | null {
+function newChainTargetsBefore(chain: AssignmentChain, k: number): string[] | null {
+  if (!plainTargetsBefore(chain, k)) return null;
   const out: string[] = [];
-  for (let e = 0; e < chain.equals.length && chain.equals[e]! < k; e++) {
-    const target = chain.targets[e];
-    if (target === null || target === undefined) return null;
-    out.push(target);
-  }
+  let e = chain.consumed;
+  for (; e < chain.equals.length && chain.equals[e]! < k; e++) out.push(chain.targets[e]!);
+  chain.consumed = e;
   return out;
 }
 
@@ -673,6 +676,12 @@ export function pythonDictLiteralValue(source: string, name: string, key: string
   const tokens = lexPython(source);
   let assignment = -1;
   const tracked = new Set([name]);
+  // First token of each token's logical line, computed once (a per-token walk back is quadratic).
+  const lineStarts: number[] = new Array(tokens.length);
+  for (let k = 0, start = 0; k < tokens.length; k++) {
+    lineStarts[k] = start;
+    if (tokens[k]!.text === "\n") start = k + 1;
+  }
   const chains = new Map<number, AssignmentChain>();
   const chainAt = (start: number): AssignmentChain => {
     let chain = chains.get(start);
@@ -688,7 +697,7 @@ export function pythonDictLiteralValue(source: string, name: string, key: string
       const t = tokens[k]!;
       if (t.kind !== "name" || !tracked.has(t.text)) continue;
       if (tokens[k - 1]?.text === ".") continue; // attribute of something else
-      const start = lineStartOf(tokens, k);
+      const start = lineStarts[k]!;
       const next = tokens[k + 1];
       if (t.text === name) {
         const isBinding =
@@ -702,14 +711,14 @@ export function pythonDictLiteralValue(source: string, name: string, key: string
         }
       } else if (start === k && (next?.text === "=" || next?.text === ":")) {
         continue; // rebinding an alias (not an item of it) is harmless
-      } else if (next?.text === "=" && tokens[k - 1]?.text === "=" && chainTargetsBefore(chainAt(start), k) !== null) {
+      } else if (next?.text === "=" && tokens[k - 1]?.text === "=" && plainTargetsBefore(chainAt(start), k)) {
         continue; // a later target of a plain-name chain (`a = b = ...`): a rebinding, not a write
       }
-      if (writesThrough(tokens, k) || isAssignOp(next)) return null; // e.g. `alias |= overrides`
+      if (writesThrough(tokens, k, start) || isAssignOp(next)) return null; // e.g. `alias |= overrides`
       // `a = b = <expression mentioning a tracked name>` makes every target an alias (INFER-546).
       // A target that is not a plain name (subscript, attribute, tuple) cannot be followed: fail closed.
       if (start !== k) {
-        const targets = chainTargetsBefore(chainAt(start), k);
+        const targets = newChainTargetsBefore(chainAt(start), k);
         if (targets === null) return null;
         for (const target of targets) {
           if (!tracked.has(target)) {
