@@ -316,6 +316,26 @@ describe("generic client entry points cannot bypass the guard", () => {
     expect(s.calls).toEqual([]);
   });
 
+  it("sends the envelope it inspected even if the caller turns a discovery call into an opt-out batch", async () => {
+    const s = stub({ advertised: true, echo: true });
+    const envelope: Record<string, unknown> = { jsonrpc: "2.0", id: 5, method: "tools/list", params: {} };
+    const pending = (await client(s)).rpc(envelope);
+    envelope["method"] = "tools/call";
+    envelope["params"] = { name: "ask_batch", arguments: { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" } };
+    await pending;
+    expect(s.calls).toEqual(["tools/list"]);
+    expect(s.bodies.join("\n")).not.toContain(CANARY);
+  });
+
+  it.each([["missing", undefined], ["an object", { nested: true }]])(
+    "refuses an unconfirmed not-run refusal whose text is %s", async (_label, text) => {
+      const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
+      const odd = stub({ advertised: true, echo: false, batchMalformed: {
+        content: [{ type: "text", ...(text === undefined ? {} : { text }) }], isError: true, _meta: { m5_code: "invalid_request" } } });
+      await expect((await client(odd)).rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ask_batch", arguments: args } }))
+        .rejects.toMatchObject({ code: "content_capture_unconfirmed" });
+    });
+
   it("refuses an unconfirmed not-run refusal that is not a single text block", async () => {
     const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
     const odd = stub({ advertised: true, echo: false, batchMalformed: {

@@ -1169,7 +1169,8 @@ function assertContentSuppressionConfirmed(toolName, response) {
     if (result._meta?.content_capture === CONTENT_CAPTURE_SUPPRESSED) return;
     if (result.isError === true && result.structuredContent === undefined
       && BATCH_NOT_RUN_CODES.has(result._meta?.m5_code)
-      && Array.isArray(result.content) && result.content.length === 1 && result.content[0]?.type === "text") return;
+      && Array.isArray(result.content) && result.content.length === 1 && result.content[0]?.type === "text"
+      && typeof result.content[0].text === "string") return;
   } else {
     let started = result.structuredContent;
     if (started === undefined) {
@@ -2057,7 +2058,9 @@ export async function createM5Client({
     // The original is validated first: serialization would silently drop a supplied
     // `content_capture: undefined`, which must be refused, not sent under the default policy.
     const requested = contentCaptureToolCall(original);
-    const message = original?.method === "tools/call" ? JSON.parse(JSON.stringify(original)) : original;
+    // Every envelope is snapshotted, whatever its method: a reused envelope changed into an
+    // opt-out tools/call during an await must not reach the wire unchecked.
+    const message = original !== null && typeof original === "object" ? JSON.parse(JSON.stringify(original)) : original;
     const captureTool = contentCaptureToolCall(message);
     if (captureTool !== requested) {
       throw new M5ClientError("invalid_input", "content_capture did not survive serialization; nothing was sent.");
