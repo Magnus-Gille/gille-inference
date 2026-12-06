@@ -10,7 +10,7 @@ import type { ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { clampMaxTokensForModel, maxTokensTier, reservationMaxTokens, type HomeserverConfig } from "./config.js";
 import { getRunningSnapshot, listModels } from "./model-admin.js";
-import { admitHostMemory, type HostMemoryAdmissionDeps } from "./host-memory-admission.js";
+import { admitHostMemoryWithLease, dispatchHoldingLease, type HostMemoryAdmissionDeps, type StartLease } from "./host-memory-admission.js";
 import { AdmissionCancelled, AdmissionController, AdmissionRejected, type Lane } from "./admission.js";
 import { recordUsage, type QuotaReservation } from "./quota.js";
 import { quotaScopeForPrincipal, describeQuotaFailure, type QuotaFailureDetail } from "./quota-error.js";
@@ -800,6 +800,8 @@ export interface RunChatArgs {
   contentCapture?: ContentCapture;
   /** ask_batch: aborted when the client has gone; passed to admission and re-checked before dispatch. */
   abortSignal?: AbortSignal;
+  /** Plain ask (INFER-352): aborted when the client has gone; re-checked before dispatch only. */
+  clientClosed?: AbortSignal;
   /** ask_batch: re-checked after admission, before dispatch; false rolls the item back unbilled. */
   stillAuthorized?: () => boolean;
 }
@@ -1196,13 +1198,15 @@ export async function runChatCompletion(
   // #350: whole-host memory admission before anything that could make llama-swap start a model.
   // A refusal releases the slot and rolls back the credit/quota reservations exactly like the
   // server_busy path above; the call never ran, so it is not billed or recorded as a delegation.
+  let startLease: StartLease | null = null;
   if (hostMemoryAdmission !== undefined) {
-    const memoryRejection = await admitHostMemory(cfg.hostMemoryAdmission, args.model, hostMemoryAdmission, canonModel)
+    const { rejection: memoryRejection, lease } = await admitHostMemoryWithLease(cfg.hostMemoryAdmission, args.model, hostMemoryAdmission, canonModel)
       .catch((err: unknown) => {
         release();
         rollbackUnrun(faultClass(err));
         throw err;
       });
+    startLease = lease;
     if (memoryRejection !== null) {
       release();
       rollbackUnrun(memoryRejection.code);
@@ -1230,7 +1234,8 @@ export async function runChatCompletion(
 
   // INFER-525 review: a batch item that waited in the admission queue must not reach the backend
   // (or bill) once its client has disconnected. Roll back exactly like a busy refusal.
-  if (args.abortSignal?.aborted === true) {
+  if (args.abortSignal?.aborted === true || args.clientClosed?.aborted === true) {
+    startLease?.release();
     release();
     rollbackUnrun("client_closed");
     logInferenceFailure(499, "client_closed", "client_closed", "admitted");
@@ -1280,6 +1285,7 @@ export async function runChatCompletion(
     authorizedNow = false;
   }
   if (!authorizedNow) {
+    startLease?.release();
     release();
     rollbackUnrun("invalid_api_key");
     logInferenceFailure(401, "auth_failed", "invalid_api_key", "admitted");
@@ -1308,7 +1314,7 @@ export async function runChatCompletion(
   let metricPrompt: number | null = null;
   let metricCompletion: number | null = null;
   try {
-    const upstreamPromise = fetch(`${cfg.lmStudioBaseUrl}/chat/completions`, {
+    const upstreamPromise = dispatchHoldingLease(startLease, () => fetch(`${cfg.lmStudioBaseUrl}/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json", ...currentTraceHeaders() },
       // #8: a single completion only — the MCP path never forwards an `n` parameter, so it cannot
@@ -1325,7 +1331,8 @@ export async function runChatCompletion(
         ...(args.responseFormat !== undefined ? { response_format: args.responseFormat } : {}),
       }),
       signal: AbortSignal.timeout(cfg.callTimeoutMs),
-    });
+    }));
+    // INFER-352: dispatchHoldingLease ends the lease on the backend's HTTP answer; a failed call keeps it.
     // Dispatch has been initiated: record the exposure before awaiting the result, so it is
     // still recorded when the upstream call later fails.
     try {
@@ -1664,6 +1671,11 @@ interface ToolCallContext {
   /** #350 whole-host memory admission readers; absent in tests that predate it (feature then inert). */
   hostMemoryAdmission?: HostMemoryAdmissionDeps;
   inflight: { inc: (alias: string) => void; dec: (alias: string) => void; current: (alias: string) => number };
+  /**
+   * INFER-352: aborted when this /mcp POST's client has gone. Checked after memory admission by
+   * `ask` and `tokenize`, so a departed caller never cold-starts a model.
+   */
+  clientClosed?: AbortSignal;
   /** #487: transport-level `X-Content-Capture: none` on this /mcp POST (validated by the gateway). */
   contentCapture?: ContentCapture;
   /** Aborted when the client connection closes before the response is written (ask_batch stops starting tasks). */
@@ -1876,6 +1888,7 @@ async function callTool(
       minP,
       ...(contentCapture === "suppressed" ? { contentCapture } : {}),
       ...(ctx.signal === undefined ? {} : { abortSignal: ctx.signal }),
+      ...(ctx.clientClosed === undefined ? {} : { clientClosed: ctx.clientClosed }),
       // Final pre-dispatch check (Codex rounds 6–7): a batch item, and any ask carrying key-granted
       // attachments, re-checks its exact credential; the latter also re-checks the grant is unchanged.
       ...(ctx.signal !== undefined || (filesAccess?.mode === "key" && files !== undefined && files.length > 0) ? {
@@ -2217,7 +2230,9 @@ export async function handleMcpPost(rawBody: string, res: ServerResponse, ctx: T
     if (canWatch) res.once("close", onClose);
     let out: Awaited<ReturnType<typeof callTool>>;
     try {
-      out = await callTool(name, toolArgs, name === "ask_batch" ? { ...ctx, signal: ctx.signal ?? abort.signal } : ctx);
+      out = await callTool(name, toolArgs, name === "ask_batch"
+        ? { ...ctx, signal: ctx.signal ?? abort.signal }
+        : { ...ctx, clientClosed: abort.signal });
     } finally {
       if (canWatch) res.off("close", onClose);
     }
