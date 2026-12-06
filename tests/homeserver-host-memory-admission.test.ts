@@ -711,9 +711,57 @@ describe("start leases (INFER-352, ADR-008)", () => {
     expect(refusedInShadow.lease).not.toBeNull();
     const off = await admitHostMemoryWithLease(conf("off"), "a", deps(leases));
     expect(off).toEqual({ rejection: null, lease: null });
-    // A resident model needs no start and takes no lease.
+    // A resident model needs no start and, with no competing start, takes no lease.
+    refusedInShadow.lease!.release();
     const resident = await admitHostMemoryWithLease(conf("enforce"), "b", deps(leases, () => [{ model: "b", state: "ready" }]));
     expect(resident.lease).toBeNull();
+  });
+
+  it("a request for a ready model holds a pinned lease while another start could evict it", async () => {
+    const leases = new StartLeaseRegistry();
+    const c = { mode: "enforce" as const, ...cfg({ a: 50, b: 30, c: 55 }, 10), retryAfterSeconds: 30 };
+    const competing = await admitHostMemoryWithLease(c, "b", deps(leases, () => [{ model: "a", state: "ready" }], 100));
+    expect(competing.lease).not.toBeNull();
+    // a is ready, but b's start may evict it before this request is served.
+    const forA = await admitHostMemoryWithLease(c, "a", deps(leases, () => [{ model: "a", state: "ready" }], 100));
+    expect(forA.rejection).toBeNull();
+    expect(forA.lease).not.toBeNull();
+    // An observation of the old a instance does not retire the pinned lease.
+    const other = await admitHostMemoryWithLease(c, "c", deps(leases, () => [{ model: "a", state: "ready" }], 100));
+    other.lease?.release();
+    expect(leases.active().map((l) => l.model).sort()).toEqual(["a", "b"]);
+    competing.lease!.release();
+    // a was evicted and its reload is queued, absent from /running: its lease debits it.
+    const logs: Record<string, unknown>[] = [];
+    const late = await admitHostMemoryWithLease(c, "c", { ...deps(leases, () => [], 80), log: (r) => logs.push(r) });
+    expect(logs[0]).toMatchObject({ leaseDebitBytes: 50 * GIB });
+    expect(late.rejection).toMatchObject({ reason: "insufficient_memory" });
+    forA.lease!.release();
+  });
+
+  it("budget used up by queueing before the memory read is a transient busy refusal", async () => {
+    const leases = new StartLeaseRegistry();
+    let unblock!: () => void;
+    const holder = leases.exclusive(() => new Promise<void>((resolve) => { unblock = resolve; }));
+    const readMemory = vi.fn(async () => ({ ok: true as const, memory: mem(128, 100) }));
+    let spy: { mockRestore: () => void } | null = null;
+    // The residency read "takes" 20 ms, after 45 ms of the 60 ms budget went to waiting.
+    const getRunning = async () => {
+      const after = Date.now() + 20;
+      spy = vi.spyOn(Date, "now").mockImplementation(() => after);
+      return [] as never;
+    };
+    try {
+      const pending = admitHostMemoryWithLease(conf("enforce"), "a", { ...deps(leases), getRunning, readMemory, observationTimeoutMs: 60 });
+      await new Promise((resolve) => setTimeout(resolve, 45));
+      unblock();
+      await holder;
+      const result = await pending;
+      expect(result.rejection).toMatchObject({ code: "insufficient_memory", reason: "admission_busy" });
+      expect(readMemory).not.toHaveBeenCalled();
+    } finally {
+      spy?.mockRestore();
+    }
   });
 
   it("credits eviction only for residents still ready after the memory read", async () => {

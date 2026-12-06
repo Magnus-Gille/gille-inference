@@ -212,7 +212,15 @@ sample (union, so a release meanwhile cannot erase a debit), and any other model
 or already `ready` in the second snapshot but absent from the first is debited as an in-flight start,
 since it may have allocated after the memory sample. Round 8: every model granted a lease while a
 decision observes is recorded at acquisition (so one granted and released in between still counts),
-and every other model `starting` at the recheck is debited, including a resident that is reloading.
+and every other model `starting` at the recheck is debited, including a resident that is reloading. Round 9: while another model's start is leased, a request for a model observed `ready` holds a
+*pinned* lease (released on the backend's answer like any other, never retired by a `ready`
+observation), because the competing start may evict that model before the request is served, which
+then reloads it outside `/running`. The lease is not debited while the model shows `ready` and is
+debited once it is gone. With no competing start the fast path stays lease-free. WHY NOT run the full
+memory check for such a request: the model is resident now, so a refusal would be wrong; the lease
+only has to keep a possible reload visible to later decisions. A budget used up by queueing (the
+mutex wait took at least as long as the residency read) before host memory is read is reported as
+transient `admission_busy`, not as the operator-fault `host_memory_unknown`.
 **Known gap, blocks enforce (not shadow):** `/running` exposes no residency generation, so a
 resident evicted and reloaded under the same model id between the two reads looks continuously
 `ready` and its reclaim is credited against memory it no longer frees. Closing it needs a
