@@ -1168,7 +1168,8 @@ function assertContentSuppressionConfirmed(toolName, response) {
     // marks as returned before anything ran is passed through; anything else is unconfirmed.
     if (result._meta?.content_capture === CONTENT_CAPTURE_SUPPRESSED) return;
     if (result.isError === true && result.structuredContent === undefined
-      && BATCH_NOT_RUN_CODES.has(result._meta?.m5_code)) return;
+      && BATCH_NOT_RUN_CODES.has(result._meta?.m5_code)
+      && Array.isArray(result.content) && result.content.length === 1 && result.content[0]?.type === "text") return;
   } else {
     let started = result.structuredContent;
     if (started === undefined) {
@@ -2053,8 +2054,14 @@ export async function createM5Client({
   async function guardedRequest(original, { preflighted = false } = {}) {
     // INFER-533: validate and send one snapshot taken before the first await, so a caller that
     // reuses and changes its arguments object during the preflight cannot drop the opt-out.
+    // The original is validated first: serialization would silently drop a supplied
+    // `content_capture: undefined`, which must be refused, not sent under the default policy.
+    const requested = contentCaptureToolCall(original);
     const message = original?.method === "tools/call" ? JSON.parse(JSON.stringify(original)) : original;
     const captureTool = contentCaptureToolCall(message);
+    if (captureTool !== requested) {
+      throw new M5ClientError("invalid_input", "content_capture did not survive serialization; nothing was sent.");
+    }
     if (captureTool !== null && !preflighted) await requireContentCaptureSupport(captureTool);
     const response = await request(message);
     if (captureTool !== null) assertContentSuppressionConfirmed(captureTool, response);

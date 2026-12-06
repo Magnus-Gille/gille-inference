@@ -307,6 +307,23 @@ describe("generic client entry points cannot bypass the guard", () => {
     expect(JSON.parse(s.bodies[1]!).params.arguments.content_capture).toBe("none");
   });
 
+  it.each([
+    ["on the batch", { tasks: [{ model: "m1", prompt: CANARY }], content_capture: undefined }],
+    ["on a task", { tasks: [{ model: "m1", prompt: CANARY, content_capture: undefined }], content_capture: "none" }],
+  ])("refuses an explicit undefined content_capture %s before anything is sent", async (_label, args) => {
+    const s = stub({ advertised: true, echo: true });
+    await expect((await client(s)).tool("ask_batch", args as Record<string, unknown>)).rejects.toMatchObject({ code: "invalid_input" });
+    expect(s.calls).toEqual([]);
+  });
+
+  it("refuses an unconfirmed not-run refusal that is not a single text block", async () => {
+    const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
+    const odd = stub({ advertised: true, echo: false, batchMalformed: {
+      content: [{ type: "resource", resource: { uri: "x", text: "y" } }], isError: true, _meta: { m5_code: "invalid_request" } } });
+    await expect((await client(odd)).rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ask_batch", arguments: args } }))
+      .rejects.toMatchObject({ code: "content_capture_unconfirmed" });
+  });
+
   it("an unconfirmed text-only batch error without a not-run code is refused", async () => {
     const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
     const unknown = stub({ advertised: true, echo: false, batchRefusal: "upstream_error" });
