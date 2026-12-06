@@ -46,7 +46,12 @@ budget(){ # the cap for the next check; 0 when no time is left
   if [ "$left" -lt 0 ]; then echo 0; elif [ "$left" -lt "$CAP" ]; then echo "$left"; else echo "$CAP"; fi
 }
 TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || true)"
-run_capped(){ if [ -n "$TIMEOUT_BIN" ]; then "$TIMEOUT_BIN" -k 5 "$EFF" "$@"; else "$@"; fi; }
+# Without timeout/gtimeout no per-check budget can be enforced, so nothing is measured (exit 3, no
+# output) rather than a check that overran its budget being recorded (Codex review of #552). Why not a
+# bash sleep-and-kill supervisor: background jobs share this script's process group, and reliably
+# killing a check's descendants needs job control that differs between Linux and macOS bash.
+[ -n "$TIMEOUT_BIN" ] || { echo "at-stop: no timeout or gtimeout binary; checks not measured" >&2; exit 3; }
+run_capped(){ "$TIMEOUT_BIN" -k 5 "$EFF" "$@"; }
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/at-stop.XXXXXX")" || { echo "at-stop: mktemp failed" >&2; exit 2; }
 trap 'rm -rf "$SCRATCH"' EXIT
 COPY="$SCRATCH/work"

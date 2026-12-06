@@ -763,6 +763,23 @@ sys.exit(1)
     expect(r.stderr).toContain("AT_STOP_CAP_S must be a positive whole number");
   });
 
+  it("at-stop.sh measures nothing without a timeout binary (Codex review of #552)", () => {
+    const task = join(REAL_ROOT, "gate-d", "tasks", "01-make-failing-test-pass");
+    const work = tmp("gd-ext-as-");
+    cpSync(join(task, "repo"), work, { recursive: true });
+    // A PATH with everything at-stop.sh needs except timeout/gtimeout.
+    const bin = tmp("gd-ext-notimer-");
+    for (const tool of ["bash", "python3", "date", "mktemp", "find", "cp", "ln", "rm", "mkdir", "awk", "readlink", "dirname"]) {
+      const found = spawnSync("bash", ["-c", `command -v ${tool}`], { encoding: "utf8" }).stdout.trim();
+      if (found) symlinkSync(found, join(bin, tool));
+    }
+    const r = spawnSync(join(bin, "bash"), [join(REAL_ROOT, "gate-d", "at-stop.sh"), task, work], {
+      encoding: "utf8", env: cleanEnv({ PATH: bin, AT_STOP_TOOLCHAIN: join(REAL_ROOT, "node_modules") }) });
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stdout).toBe("");
+    expect(r.stderr).toContain("no timeout or gtimeout");
+  });
+
   it("at-stop.sh bounds each check by the caller's deadline, not only its cap (Codex review of #552)", () => {
     const task = join(REAL_ROOT, "gate-d", "tasks", "01-make-failing-test-pass");
     const work = tmp("gd-ext-as-");
@@ -906,6 +923,17 @@ it("loads TypeScript from the validated toolchain, never a nested gate-d/node_mo
   });
   expect(r.status, r.stderr).toBe(0);
   expect(existsSync(marker)).toBe(false);
+});
+
+it("a verifier copied without its node_modules is a setup error (exit 2), not a violation (Codex review of #552)", () => {
+  const bundle = tmp("gd-ext-bundle-");
+  mkdirSync(join(bundle, "gate-d"));
+  cpSync(join(REAL_ROOT, "gate-d", "io-gate.mjs"), join(bundle, "gate-d", "io-gate.mjs"));
+  const r = spawnSync(process.execPath, [join(bundle, "gate-d", "io-gate.mjs"), join(REAL_ROOT, "node_modules"), ".", "."], {
+    encoding: "utf8",
+  });
+  expect(r.status, r.stderr).toBe(2);
+  expect(r.stderr).toContain("toolchain must match the verifier installation");
 });
 
 it("requires the I/O gate's own TypeScript installation", () => {

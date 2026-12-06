@@ -170,6 +170,11 @@ function splitShell(command: string): {
   return { segments, before, separators, parseable };
 }
 
+/** The segment without its leading `NAME=value` environment assignments. */
+function withoutAssignments(segment: string): string {
+  return segment.replace(/^(?:\s*[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\])*)+(?=\s|$)/, "");
+}
+
 /** Quoted text is data, not syntax: `echo "rm stale cache"` mutates nothing (Codex review). */
 function unquoted(segment: string): string {
   return segment.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, "''");
@@ -198,6 +203,9 @@ const TESTS = [
   /^(vitest|jest)(\s|$)/,
 ];
 const MUTATING_BASH = [/\bsed\s+-i/, /(^|[^>2&])>{1,2}\s*[^&\s]/, /\btee\b/, /\b(mv|cp|rm)\s/, /\bperl\s+-p?i/, /\bpatch\b/];
+
+// The program of an already-normalized segment that edits files when run without a shell.
+const ARGV_MUTATION = /^(sed\s+-i|perl\s+-p?i|(cp|mv|rm|tee|patch)(\s|$))/;
 
 // `tsc --version`, `npm test --help` and the like discover a tool; they check nothing (Codex review).
 const INFO_ONLY = /(^|\s)(--version|-v|-V|--help|-h)(\s|$)/;
@@ -252,6 +260,9 @@ const TIMEOUT: Wrapper = {
   values: ["-k", "--kill-after", "-s", "--signal"],
   duration: true,
 };
+// Wrappers whose payload is a shell script (`npx -c` runs it through sh); `env -S` only splits words.
+const SHELL_PAYLOAD = new Set(["npx"]);
+const BASH_TIME: Wrapper = { flags: ["-p"] }; // the Bash keyword: only -p, and no GNU options
 const WRAPPERS = new Map<string, Wrapper>([
   ["command", { flags: ["-p"] }],
   ["env", {
@@ -273,7 +284,8 @@ const WRAPPERS = new Map<string, Wrapper>([
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 /** Remove known wrappers and their operands without interpreting a shell. */
-function normalizeSegment(seg: string, payloads: string[] = []): string {
+interface Payloads { shell: string[]; argv: boolean }
+function normalizeSegment(seg: string, payloads: Payloads = { shell: [], argv: false }): string {
   let words = shellWords(seg) ?? [];
   while (words.length > 0) {
     let i = 0;
@@ -286,10 +298,18 @@ function normalizeSegment(seg: string, payloads: string[] = []): string {
       continue;
     }
 
-    const wrapper = WRAPPERS.get(name);
-    // One shell word stays one token: `npm 'run typecheck'` passes a single argument and must not
-    // read as `npm run typecheck` (Codex review of #552). A NUL never matches the patterns' \s.
-    if (!wrapper) return [name, ...words.slice(i)].map((w) => w.replace(/\s/g, "\u0000")).join(" ");
+    // A bare `time` in a Bash tool call is the shell keyword, which takes only -p: `time -f %e npm test`
+    // runs `-f` and never npm. Only a pathed program is GNU time (Codex review of #552).
+    const wrapper = name === "time" && program === "time" ? BASH_TIME : WRAPPERS.get(name);
+    if (!wrapper) {
+      const args = words.slice(i);
+      // Argument roles survive (Codex review of #552): a subcommand or script word holding whitespace
+      // (`npm 'run typecheck'`, `npm "test --help"`) is one unknown argument, so no check; later
+      // arguments keep their embedded whitespace as NUL, which no pattern's \s or \b boundary uses as
+      // a separator, and everything after `--` belongs to the command, not to the tool.
+      if (args.slice(0, 2).some((w) => /\s/.test(w))) return "";
+      return [name, ...args].map((w) => w.replace(/\s/g, "\u0000")).join(" ");
+    }
 
     let payload: string | undefined;
     while (i < words.length && words[i]!.startsWith("-")) {
@@ -307,11 +327,12 @@ function normalizeSegment(seg: string, payloads: string[] = []): string {
     }
 
     if (payload !== undefined) {
-      payloads.push(payload); // executed code: its edits count even where its checks cannot
+      // A script that runs (see classifyCommand), or argv words such as `env -S` where `>` is literal.
+      if (SHELL_PAYLOAD.has(name)) payloads.shell.push(payload); else payloads.argv = true;
       if (/[;&|\n$`<>]/.test(payload) || i !== words.length) return "";
       words = shellWords(payload) ?? [];
     } else {
-      if (wrapper.duration && !/^(?:\d+(?:\.\d*)?|\.\d+)[smhd]?$/.test(words[i++] ?? "")) return "";
+      if (wrapper.duration && !/^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[smhd]?$/.test(words[i++] ?? "")) return "";
       words = words.slice(i);
     }
   }
@@ -356,18 +377,31 @@ export function classifyCommand(command: string): {
   let lastMutation = -1;
   const mutationSegments: number[] = [];
   segments.forEach((raw, i) => {
-    const payloads: string[] = [];
+    const payloads: Payloads = { shell: [], argv: false };
     const seg = normalizeSegment(raw, payloads);
+    // `npx -c '<script>'` runs a shell script: classify it with the same redirect and conditional
+    // rules as a top-level command, and count an edit only if some mutation in it surely ran
+    // (`npx -c 'false && cp a b'` copies nothing). Codex reviews of #552.
+    // `env -S 'sed -i …'` runs its words directly: only the executed program can edit, and a `>` in
+    // them is a literal argument (`env -S 'echo hi > f'` prints it).
+    const payloadMutates = payloads.shell.some((p) => {
+      const inner = classifyCommand(p);
+      return inner.mutationSegments.some((s) => inner.unconditional[s] === true);
+    }) || (payloads.argv && ARGV_MUTATION.test(seg));
     let hit = false;
-    if (INFO_ONLY.test(seg)) return; // neither a check nor an edit
+    // Help and version flags count only before `--`: after it they belong to the command
+    // (`npm test -- --grep --help` still runs the tests).
+    // For other programs a flag is a query only alone (`cp --version`): `cp -v a b` still copies.
+    const query = INFO_ONLY.test(seg.split(" -- ")[0]!) && (CHECK_TOOL.test(seg) || /^\S+\s+\S+$/.test(seg));
+    if (query && !payloadMutates) return; // neither a check nor an edit
     if (TYPECHECK.some((re) => re.test(seg))) { kinds.push("typecheck"); checkSegments.push(i); hit = true; }
     if (TESTS.some((re) => re.test(seg))) { kinds.push("tests"); checkSegments.push(i); hit = true; }
     if (hit) {
       checkSegmentCount++;
       lastCheck = i;
-    } else if (MUTATING_BASH.some((re) => (!CHECK_TOOL.test(seg) && re.test(unquoted(raw)))
-        // `npx -c 'cp a b'` executes its quoted payload, unlike `echo 'cp a b'` (Codex review of #552).
-        || payloads.some((p) => re.test(unquoted(p))))) {
+    } else if (payloadMutates
+        // Leading assignments are environment, not commands: `TMPDIR=/tmp/patch echo ok` edits nothing.
+        || (!CHECK_TOOL.test(seg) && MUTATING_BASH.some((re) => re.test(unquoted(withoutAssignments(raw)))))) {
       lastMutation = i; // `echo x > src/a.ts` mutates; `npm test > log` is a check, not an edit
       mutationSegments.push(i);
     }

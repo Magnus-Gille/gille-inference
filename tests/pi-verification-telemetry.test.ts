@@ -362,10 +362,14 @@ test("verification follow-ups: substitution payloads and in-flight edits", () =>
 });
 
 test("an executed wrapper payload's edit counts, a quoted data argument does not (Codex review of #552)", () => {
-  for (const command of ["npx -c 'cp src/a.ts src/b.ts'", "npx -c 'echo x > src/a.ts'", "env -S 'sed -i s/a/b/ src/x.ts'"]) {
+  for (const command of ["npx -c 'cp src/a.ts src/b.ts'", "npx -c 'echo x > src/a.ts'", "env -S 'sed -i s/a/b/ src/x.ts'",
+    "npx -c 'cp -v a b'", "cp -v a b", "npx -c 'true; cp a b'"]) {
     assert.equal(classifyCommand(command).mutates, true, command);
   }
-  assert.equal(classifyCommand("echo 'cp a b'").mutates, false);
+  for (const command of ["echo 'cp a b'", "env -S 'echo hello > result.txt'", "npx -c 'true || cp a b'",
+    "npx -c 'false && cp a b; true'", "npx -c 'npm test > log'", "TMPDIR=/tmp/patch echo ok", "cp --version"]) {
+    assert.equal(classifyCommand(command).mutates, false, command);
+  }
   const s = run(turn, start("1", "bash", "npm test"), end("1", "bash", true),
     start("2", "bash", "npx -c 'cp src/a.ts src/b.ts'"), end("2", "bash", true));
   assert.equal(s.testsAfterLastEdit, false);
@@ -375,6 +379,16 @@ test("one quoted shell word is one argument (Codex review of #552)", () => {
   assert.deepEqual(classifyCommand("npm 'run typecheck'").kinds, []);
   assert.deepEqual(classifyCommand("npm \"run test\"").kinds, []);
   assert.deepEqual(classifyCommand("npm test -- --grep 'two words'").kinds, ["tests"]);
+  assert.deepEqual(classifyCommand("npm \"test something\"").kinds, []);
+  assert.deepEqual(classifyCommand("npm 'test --help'").kinds, []);
+  assert.deepEqual(classifyCommand('npm test -- --grep "--help"').kinds, ["tests"]);
+  assert.deepEqual(classifyCommand("npm test --help").kinds, []);
+});
+
+test("bare time is the Bash keyword; only a pathed time takes GNU options (Codex review of #552)", () => {
+  assert.deepEqual(classifyCommand("time -f %e npm test").kinds, []);
+  assert.deepEqual(classifyCommand("time -p npm test").kinds, ["tests"]);
+  assert.deepEqual(classifyCommand("/usr/bin/time -f %e npm test").kinds, ["tests"]);
 });
 
 test("escapes inside double quotes and backslash-newline inside single quotes (Codex review of #552)", () => {
@@ -383,11 +397,11 @@ test("escapes inside double quotes and backslash-newline inside single quotes (C
 });
 
 test("fractional GNU timeout durations (Codex review of #552)", () => {
-  for (const d of [".5", "1.", "1.5", "2s", "1.5m"]) {
+  for (const d of [".5", "1.", "1.5", "2s", "1.5m", "1e1", "2.5E-1s"]) {
     assert.deepEqual(classifyCommand(`timeout ${d} npm test`).kinds, ["tests"], d);
     assert.deepEqual(classifyCommand(`gtimeout ${d} npm test`).kinds, ["tests"], d);
   }
-  assert.deepEqual(classifyCommand("timeout . npm test").kinds, []);
+  for (const d of [".", "1e", "e1"]) assert.deepEqual(classifyCommand(`timeout ${d} npm test`).kinds, [], d);
 });
 
 test("the standalone CLI runs when invoked through a symlinked path (Codex review of #552)", () => {

@@ -15,8 +15,7 @@
 // Usage: node io-gate.mjs <TOOLCHAIN_NODE_MODULES> <SEED_REPO> <WORKDIR>
 // Exit 0 = clean, 1 = violations (printed), 2 = bad arguments.
 import { readFileSync, readdirSync, lstatSync, existsSync, realpathSync } from "node:fs";
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 
 const [toolchain, seed, work] = process.argv.slice(2);
@@ -24,27 +23,37 @@ if (!toolchain || !seed || !work) {
   console.error("usage: io-gate.mjs <toolchain-node_modules> <seed-repo> <workdir>");
   process.exit(2);
 }
-// Resolve TypeScript from the same trusted installation as check.sh's static helpers.
-const localToolchain = fileURLToPath(new URL("../node_modules", import.meta.url));
-if (realpathSync(toolchain) !== realpathSync(localToolchain)) {
-  console.error("io-gate.mjs: toolchain must match the verifier installation");
+// A broken setup exits 2, never 1: 1 is reserved for candidate violations (Codex review of #552).
+function setupError(message) {
+  console.error(`io-gate.mjs: ${message}`);
   process.exit(2);
+}
+// Resolve TypeScript from the same trusted installation as check.sh's static helpers.
+let TOOLCHAIN;
+try {
+  TOOLCHAIN = realpathSync(toolchain);
+  if (TOOLCHAIN !== realpathSync(fileURLToPath(new URL("../node_modules", import.meta.url)))) {
+    setupError("toolchain must match the verifier installation");
+  }
+} catch (error) {
+  setupError(`toolchain must match the verifier installation (${error instanceof Error ? error.message : error})`);
 }
 // Load the compiler from that validated directory itself, never by bare package lookup from gate-d/:
 // a nested gate-d/node_modules/typescript would otherwise win while the check above accepts the root
-// installation (Codex review of #552). Why not keep `import ts from "typescript"` plus a resolve
-// check: a static import is bound before any check runs.
-const TOOLCHAIN = realpathSync(toolchain);
-const TS_DIR = path.join(TOOLCHAIN, "typescript");
-const loadCjs = createRequire(path.join(TS_DIR, "package.json"));
+// installation (Codex review of #552). The entry comes from the package's own "main" and must stay
+// inside the toolchain. Why not createRequire: node:module is outside what the repository's
+// module-graph audit (tests/code-health-unused-graph.test.mjs) can resolve.
 let ts;
 try {
-  const entry = realpathSync(loadCjs.resolve(TS_DIR));
+  const tsDir = path.join(TOOLCHAIN, "typescript");
+  const main = JSON.parse(readFileSync(path.join(tsDir, "package.json"), "utf8")).main;
+  if (typeof main !== "string") throw new Error("typescript/package.json has no main");
+  const entry = realpathSync(path.resolve(tsDir, main));
   if (!entry.startsWith(TOOLCHAIN + path.sep)) throw new Error(`${entry} is outside ${TOOLCHAIN}`);
-  ts = loadCjs(entry);
+  ts = (await import(pathToFileURL(entry).href)).default;
+  if (typeof ts?.createSourceFile !== "function") throw new Error(`${entry} is not the TypeScript compiler`);
 } catch (error) {
-  console.error(`io-gate.mjs: cannot load typescript from the toolchain: ${error instanceof Error ? error.message : error}`);
-  process.exit(2);
+  setupError(`cannot load typescript from the toolchain: ${error instanceof Error ? error.message : error}`);
 }
 
 const TEST_BUILTINS = new Set(["node:test", "node:assert", "node:assert/strict"]);
