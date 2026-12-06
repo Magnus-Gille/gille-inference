@@ -400,6 +400,25 @@ describe("content_capture on MCP tools", () => {
     expectAbsent(marker);
   });
 
+  it("ask_batch with content_capture:'none' confirms suppression even when every task is refused (INFER-533)", async () => {
+    const marker = canary("BATCH_ALL_REFUSED");
+    // A guest may not request reasoning: every task is refused before dispatch.
+    const out = await mcp(guestKey, "tools/call", { name: "ask_batch", arguments: {
+      content_capture: "none",
+      tasks: [{ model: "m1", prompt: marker, include_reasoning: true }],
+    } });
+    expect(out.body.result.isError).toBe(true);
+    expect(out.body.result.structuredContent.results[0].error.m5_code).toBe("route_not_allowed");
+    expect(out.body.result._meta.content_capture).toBe("suppressed");
+    expect(JSON.stringify(out.body)).not.toContain(marker);
+  });
+
+  it("ask_batch marks a whole-batch argument refusal as not run (INFER-533)", async () => {
+    const out = await mcp(ownerKey, "tools/call", { name: "ask_batch", arguments: { tasks: [], content_capture: "none" } });
+    expect(out.body.result.isError).toBe(true);
+    expect(out.body.result._meta).toMatchObject({ m5_code: "invalid_request", retryable: false });
+  });
+
   it("the X-Content-Capture header on /mcp suppresses ask without the argument", async () => {
     const marker = canary("ASK_HEADER");
     const out = await mcp(agentKey, "tools/call", { name: "ask", arguments: { model: "m1", prompt: marker } }, "none");

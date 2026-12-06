@@ -27,7 +27,7 @@ vi.mock("node:fs", async (importOriginal) => {
   };
 });
 
-const { expandBlindContext } = await import("../src/homeserver/blind-context.js");
+const { expandBlindContext, identifyKeyFileRoot } = await import("../src/homeserver/blind-context.js");
 
 const CAPS = { maxFileBytes: 262_144, maxTotalBytes: 1_048_576 };
 const dirs: string[] = [];
@@ -93,5 +93,31 @@ describe.skipIf(process.platform !== "linux")("blind context in global mode (INF
     // The refusal never echoes the credential-shaped name.
     expect(result.error.path).toBeNull();
     expect(JSON.stringify(result.error)).not.toContain(tokenName);
+  });
+
+  it("gives a key the uniform refusal for a credential-named target outside its grant", () => {
+    // Key mode refuses a group/world-writable ancestor (sticky /tmp included), so this fixture lives
+    // under the checkout, like tests/homeserver-ask-scope-files.test.ts.
+    const safe = join(process.cwd(), ".test-tmp");
+    mkdirSync(safe, { recursive: true, mode: 0o755 });
+    const root = realpathSync(mkdtempSync(join(safe, "bc-attested-key-")));
+    dirs.push(root);
+    mkdirSync(join(root, "granted"));
+    mkdirSync(join(root, "other"));
+    const tokenName = ["ghp", "_", "C".repeat(36)].join("");
+    writeFileSync(join(root, "other", `${tokenName}.txt`), "secret-adjacent");
+    writeFileSync(join(root, "other", "plain.txt"), "plain");
+    const cfg = { roots: [root], ...CAPS, keyRoots: [identifyKeyFileRoot(join(root, "granted"))!] };
+    const refusals = ["missing.txt", `${tokenName}.txt`, "plain.txt"].map((name, index) => {
+      // An ordinary-looking requested name; only the target outside the grant differs.
+      const alias = join(root, "granted", `link-${index}.txt`);
+      symlinkSync(join(root, "other", name), alias);
+      const result = expandBlindContext([alias], cfg);
+      expect(result.ok).toBe(false);
+      return result.ok ? null : { code: result.error.code, message: result.error.message.replace(alias, "<path>") };
+    });
+    // The same refusal whatever lies outside the grant.
+    expect(new Set(refusals.map((r) => JSON.stringify(r))).size).toBe(1);
+    expect(refusals[0]!.code).toBe("outside_roots");
   });
 });

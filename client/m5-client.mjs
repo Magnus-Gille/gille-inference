@@ -1142,22 +1142,10 @@ function contentCaptureToolCall(message) {
 }
 
 /**
- * Batch item outcomes the gateway produces without ever dispatching the task: not started because
- * the client left or the key was revoked (m5_code client_closed / invalid_api_key), or refused by
- * the batch's own argument check (no m5_code). Any other failure may have reached the model.
+ * Whole-batch refusals the gateway marks as returned before any task ran (text only, no results):
+ * an invalid batch argument, or an opt-out the gateway cannot honour.
  */
-const BATCH_NOT_DISPATCHED_CODES = new Set(["client_closed", "invalid_api_key", null]);
-
-/** A batch item that is identifiably a pre-dispatch refusal and carries no model output. */
-function isUndispatchedBatchItem(item) {
-  return item?.ok === false && (item.text === null || item.text === undefined)
-    && (item.reasoning_content === null || item.reasoning_content === undefined)
-    && item.error !== null && typeof item.error === "object"
-    && BATCH_NOT_DISPATCHED_CODES.has(item.error.m5_code ?? null);
-}
-
-/** Whole-batch refusals the gateway returns before running any task (text only, no results). */
-const BATCH_REFUSAL_CODES = new Set([undefined, "content_capture_unavailable"]);
+const BATCH_NOT_RUN_CODES = new Set(["invalid_request", "content_capture_unavailable"]);
 
 /**
  * A gateway that advertises the opt-out confirms it on every accepted call. An accepted call
@@ -1170,16 +1158,12 @@ function assertContentSuppressionConfirmed(toolName, response) {
     if (result.isError === true && result.structuredContent === undefined) return;
     if (result._meta?.content_capture === CONTENT_CAPTURE_SUPPRESSED) return;
   } else if (toolName === "ask_batch") {
-    // INFER-533: the batch confirms the opt-out once any task reached ask. Without that marker it
-    // is returned only when it is identifiably a refusal before any task was dispatched: a failed
-    // item may still have reached the model (a token-limit stop keeps partial text; an upstream
-    // failure leaves the capture status unknown), so those need the marker.
+    // INFER-533: a gateway that accepts an opt-out batch confirms it on the whole result, whatever
+    // its items' outcomes. Without the marker only a whole-batch refusal the gateway explicitly
+    // marks as returned before anything ran is passed through; anything else is unconfirmed.
     if (result._meta?.content_capture === CONTENT_CAPTURE_SUPPRESSED) return;
-    const items = result.structuredContent?.results;
     if (result.isError === true && result.structuredContent === undefined
-      && BATCH_REFUSAL_CODES.has(result._meta?.m5_code)) return;
-    if (result.isError === true && Array.isArray(items) && items.length > 0
-      && items.every(isUndispatchedBatchItem)) return;
+      && BATCH_NOT_RUN_CODES.has(result._meta?.m5_code)) return;
   } else {
     let started = result.structuredContent;
     if (started === undefined) {

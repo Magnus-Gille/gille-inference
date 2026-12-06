@@ -2038,6 +2038,9 @@ function safeCredentialCheck(principal: McpPrincipal): boolean {
   }
 }
 
+/** Marks a whole-batch refusal returned before any task ran (INFER-533). */
+const ASK_BATCH_NOT_RUN_META = Object.freeze({ m5_code: "invalid_request", retryable: false });
+
 /**
  * INFER-525: run several independent `ask` tasks in one tool call. Every task is dispatched through
  * callTool("ask") itself, so authorization, model allow-lists, files grants, credits, quotas,
@@ -2048,15 +2051,15 @@ function safeCredentialCheck(principal: McpPrincipal): boolean {
 async function runAskBatch(args: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolCallOutcome> {
   const unknownKeys = Object.keys(args).filter((key) => key !== "tasks" && key !== "content_capture");
   if (unknownKeys.length > 0) {
-    return { text: `ask_batch: unknown argument '${unknownKeys[0]}'.`, isError: true, trace: badRequestTrace() };
+    return { text: `ask_batch: unknown argument '${unknownKeys[0]}'.`, isError: true, meta: ASK_BATCH_NOT_RUN_META, trace: badRequestTrace() };
   }
   const tasks = args["tasks"];
   if (!Array.isArray(tasks) || tasks.length === 0 || tasks.length > ASK_BATCH_MAX_TASKS) {
-    return { text: `ask_batch requires 'tasks': an array of 1–${ASK_BATCH_MAX_TASKS} ask argument objects.`, isError: true, trace: badRequestTrace() };
+    return { text: `ask_batch requires 'tasks': an array of 1–${ASK_BATCH_MAX_TASKS} ask argument objects.`, isError: true, meta: ASK_BATCH_NOT_RUN_META, trace: badRequestTrace() };
   }
   const batchCapture = args["content_capture"];
   if (batchCapture !== undefined && batchCapture !== CONTENT_CAPTURE_NONE) {
-    return { text: `ask_batch: 'content_capture' must be '${CONTENT_CAPTURE_NONE}' when given.`, isError: true, trace: badRequestTrace() };
+    return { text: `ask_batch: 'content_capture' must be '${CONTENT_CAPTURE_NONE}' when given.`, isError: true, meta: ASK_BATCH_NOT_RUN_META, trace: badRequestTrace() };
   }
   if (batchCapture === CONTENT_CAPTURE_NONE && !isKeyedExposureFingerprintAvailable()) {
     return {
@@ -2071,7 +2074,6 @@ async function runAskBatch(args: Record<string, unknown>, ctx: ToolCallContext):
   const traces: Array<McpTraceOverride | undefined> = new Array(tasks.length);
   const concurrency = Math.max(1, Math.min(ctx.principal.maxParallel > 0 ? ctx.principal.maxParallel : 1, ASK_BATCH_MAX_CONCURRENCY, tasks.length));
   let next = 0;
-  let suppressionAcknowledged = false;
   const worker = async (): Promise<void> => {
     while (next < tasks.length) {
       const index = next++;
@@ -2101,7 +2103,6 @@ async function runAskBatch(args: Record<string, unknown>, ctx: ToolCallContext):
             meta: { m5_code: "upstream_error", retryable: false }, trace: genericToolErrorTrace() };
         }
       }
-      if (out.meta?.["content_capture"] === CONTENT_CAPTURE_SUPPRESSED) suppressionAcknowledged = true;
       results[index] = askBatchEntry(index, out);
       traces[index] = out.trace ?? (out.isError ? genericToolErrorTrace() : undefined);
     }
@@ -2115,7 +2116,11 @@ async function runAskBatch(args: Record<string, unknown>, ctx: ToolCallContext):
     text: renderAskBatchText(results),
     isError: succeeded === 0,
     structuredContent,
-    ...(batchCapture === CONTENT_CAPTURE_NONE && suppressionAcknowledged ? { meta: { content_capture: CONTENT_CAPTURE_SUPPRESSED } } : {}),
+    // INFER-533: every task of an accepted opt-out batch runs, if at all, with content_capture
+    // "none" (a task's own value can only be "none"; anything else is refused before dispatch), so
+    // the batch confirms suppression whatever its items' outcomes. A client then needs no guess
+    // about which failed items never ran.
+    ...(batchCapture === CONTENT_CAPTURE_NONE ? { meta: { content_capture: CONTENT_CAPTURE_SUPPRESSED } } : {}),
     ...(succeeded === 0 ? { trace: traces.find((trace) => trace !== undefined) ?? genericToolErrorTrace() } : {}),
   };
 }

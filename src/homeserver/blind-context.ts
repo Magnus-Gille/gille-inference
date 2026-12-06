@@ -809,7 +809,6 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
       return { ok: false, error: { code: "not_found", path: rawPath, message: `'${rawPath}' does not exist.` } };
     }
 
-    if (containsSensitiveContent(resolved)) return credentialNameRefusal();
     const containingRoot = roots.find((root) => isUnderRoot(resolved, root));
     if (containingRoot === undefined) {
       if (keyMode) return keyPathRefusal(rawPath);
@@ -829,6 +828,9 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
     // A `..` segment could cancel a symlink hop before either check sees it, so key mode refuses it.
     if (keyMode && (rawPath.split(sep).includes("..") || resolve(rawPath) !== resolved)) return keyPathRefusal(rawPath);
     if (keyMode && !stableTree(dirname(resolved), globalRoots)) return keyPathRefusal(rawPath);
+    // After containment and the key-mode checks, so a key learns nothing about a path outside its
+    // grant from which refusal it gets (the uniform key-path refusal).
+    if (containsSensitiveContent(resolved)) return credentialNameRefusal();
     if (sensitivePathReason(resolved, globalRoots) || sensitiveRequestedPath(rawPath, globalRoots)) {
       return {
         ok: false,

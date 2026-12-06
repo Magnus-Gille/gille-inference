@@ -28,7 +28,7 @@ interface Stub {
   fetch: (url: unknown, init?: RequestInit) => Promise<Response>;
 }
 
-function stub(opts: { advertised: boolean; echo: boolean; startResult?: Record<string, unknown>; batchOk?: boolean; batchTruncated?: boolean; batchCode?: string | null }): Stub {
+function stub(opts: { advertised: boolean; echo: boolean; startResult?: Record<string, unknown>; batchOk?: boolean; batchTruncated?: boolean; batchCode?: string | null; batchRefusal?: string }): Stub {
   const calls: string[] = [];
   const bodies: string[] = [];
   const capture = opts.advertised ? { content_capture: { type: "string", enum: ["none"] } } : {};
@@ -57,6 +57,11 @@ function stub(opts: { advertised: boolean; echo: boolean; startResult?: Record<s
         });
       }
       if (request.params.name === "ask_batch") {
+        if (opts.batchRefusal !== undefined) {
+          // A whole-batch refusal: text only, no results.
+          return rpcResult(request.id, { content: [{ type: "text", text: "ask_batch: refused." }], isError: true,
+            _meta: { m5_code: opts.batchRefusal, retryable: false } });
+        }
         const ok = opts.batchOk ?? true;
         const entry = opts.batchTruncated
           ? { index: 0, ok: false, model: "m1", text: "partial answer", finish_reason: "length", truncated: true, usage: null,
@@ -266,11 +271,27 @@ describe("generic client entry points cannot bypass the guard", () => {
     expect(confirmed.calls).toEqual(["tools/list", "ask_batch"]);
   });
 
-  it("an unconfirmed ask_batch in which no task ran is returned as the failure it is", async () => {
+  it.each(["invalid_request", "content_capture_unavailable"])(
+    "passes through an unconfirmed whole-batch refusal the gateway marks as not run (%s)", async (code) => {
+      const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
+      const refused = stub({ advertised: true, echo: false, batchRefusal: code });
+      await expect((await client(refused)).rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ask_batch", arguments: args } }))
+        .resolves.toMatchObject({ result: { isError: true, _meta: { m5_code: code } } });
+    });
+
+  it.each([["not started", "client_closed"], ["refused by its own check", null], ["refused for an unmarked reason", "route_not_allowed"]])(
+    "an unconfirmed batch with item results is refused even when every item was %s", async (_label, code) => {
+      const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
+      const none = stub({ advertised: true, echo: false, batchOk: false, batchCode: code });
+      await expect((await client(none)).rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ask_batch", arguments: args } }))
+        .rejects.toMatchObject({ code: "content_capture_unconfirmed" });
+    });
+
+  it("an unconfirmed text-only batch error without a not-run code is refused", async () => {
     const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
-    const none = stub({ advertised: true, echo: false, batchOk: false });
-    await expect((await client(none)).rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ask_batch", arguments: args } }))
-      .resolves.toMatchObject({ result: { isError: true } });
+    const unknown = stub({ advertised: true, echo: false, batchRefusal: "upstream_error" });
+    await expect((await client(unknown)).rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ask_batch", arguments: args } }))
+      .rejects.toMatchObject({ code: "content_capture_unconfirmed" });
   });
 
   it("an unconfirmed ask_batch whose failed items carry partial answers is refused", async () => {
