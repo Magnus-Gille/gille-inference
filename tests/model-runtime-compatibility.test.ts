@@ -247,7 +247,9 @@ describe("architecture family table", () => {
         "common/speculative.cpp":
           `{"draft-mtp", COMMON_SPECULATIVE_TYPE_DRAFT_MTP},\n` +
           `struct common_speculative_impl_draft_mtp : public common_speculative_impl {\n` +
-          `n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n};\n` +
+          `common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)\n` +
+          `    : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)\n    , params(params.draft)\n{\n` +
+          `n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n}\n};\n` +
           `        switch (config.type) {\n` +
           `            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {\n` +
           `                impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));\n` +
@@ -447,11 +449,10 @@ describe("architecture family table", () => {
       expect(qwen4Result(sources).reasons).toEqual([]);
     });
 
-    it("accepts a casted layer-count read after return (Codex r1)", () => {
+    it("accepts a read-only alias on a line with two statements (Codex r5)", () => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
-      sources["common/speculative.cpp"] = sources["common/speculative.cpp"]!.replace(
-        "n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));",
-        "int layers() const { return (int) llama_model_n_layer_nextn(model); }");
+      sources["conversion/__init__.py"] = textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+        `a = TEXT_MODEL_MAP; b = a\nnames = sorted(b.keys())\n`;
       expect(qwen4Result(sources).reasons).toEqual([]);
     });
 
@@ -511,6 +512,11 @@ describe("architecture family table", () => {
           `maps = {}\nif False: pass\nelse: maps["text"] = TEXT_MODEL_MAP\nmaps["text"]["Qwen4MoeForConditionalGeneration"] = "qwen"\n`,
       ],
       [
+        "the map stored under a subscript target after an annotation and a semicolon (Codex r5)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+          `stash = {}\nmarker: int; stash["text"] = TEXT_MODEL_MAP\nstash["text"]["Qwen4MoeForConditionalGeneration"] = "qwen"\n`,
+      ],
+      [
         "the map stored under a subscript target (INFER-546)",
         textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `maps = {}\nmaps["text"] = TEXT_MODEL_MAP\n`,
       ],
@@ -550,6 +556,14 @@ describe("architecture family table", () => {
       ["a construction in a named function's default argument (Codex r4)", GOOD_ARM.replace(CALL, "void install(std::unique_ptr<common_speculative_impl_draft_mtp> p = std::make_unique<::common_speculative_impl_draft_mtp>());")],
       ["an if whose statement boundary is under #ifdef (Codex r4)", GOOD_ARM.replace(CALL, `if (enabled)\n#ifdef LOGGING\n                log();\n#endif\n                ${CALL}`)],
       ["a line comment spliced by a backslash before trailing whitespace (Codex r4)", GOOD_ARM.replace(CALL, `// spliced \\ \t\n${CALL}`)],
+      // Codex r5: only the upstream statement forms count, as the arm's first statement.
+      ["a construction inside assert, which NDEBUG removes (Codex r5)", GOOD_ARM.replace(CALL, "assert(std::make_unique<::common_speculative_impl_draft_mtp>(params, n_seq));")],
+      ["a default argument of a comma-separated function declarator (Codex r5)", GOOD_ARM.replace(CALL, "void unused(), install(std::unique_ptr<common_speculative_impl_draft_mtp> p = std::make_unique<::common_speculative_impl_draft_mtp>());")],
+      ["a push_back that a macro redefines (Codex r5)", GOOD_ARM.replace(CALL, `#define push_back(x) size()\n                ${CALL}`)],
+      ["an argument that throws before the construction (Codex r5)", GOOD_ARM.replace("(config.params, n_seq)", "(config.params, throw n_seq)")],
+      ["an argument that calls something first (Codex r5)", GOOD_ARM.replace("(config.params, n_seq)", "(config.params, std::abort())")],
+      ["an unguarded construction after an if statement (whitelist)", GOOD_ARM.replace(CALL, `if (verbose) { log_mtp(); }\n                ${CALL}`)],
+      ["a construction in a plain nested block (whitelist)", GOOD_ARM.replace(CALL, `{ ${CALL} }`)],
       ["a case label under the preprocessor before an unguarded construction", GOOD_ARM.replace("case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {", "#ifdef GGML_USE_MTP\n            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:\n#endif\n            {")],
     ])("fails closed on %s", (_label, arm) => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
@@ -565,8 +579,6 @@ describe("architecture family table", () => {
       ["a qualified enumerator", GOOD_ARM.replace("case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:", "case common_speculative_type::COMMON_SPECULATIVE_TYPE_DRAFT_MTP:")],
       ["a globally qualified return (Codex r1)", GOOD_ARM.replace(`${CALL}\n                break;`, "return ::std::make_unique<::common_speculative_impl_draft_mtp>(config.params, n_seq);")],
       ["a globally qualified std::make_unique (INFER-546)", GOOD_ARM.replace("std::make_unique<common_speculative_impl_draft_mtp>", "::std::make_unique<::common_speculative_impl_draft_mtp>")],
-      ["an if statement that ends before the construction (INFER-546)", GOOD_ARM.replace(CALL, `if (verbose) { log_mtp(); }\n                ${CALL}`)],
-      ["a construction in a plain nested block (INFER-546)", GOOD_ARM.replace(CALL, `{ ${CALL} }`)],
       ["a construction after a commented #if 0 block (INFER-546)", GOOD_ARM.replace(CALL, `/* x */ #if 0\n                broken();\n#endif\n                ${CALL}`)],
     ])("accepts %s", (_label, arm) => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
@@ -578,7 +590,13 @@ describe("architecture family table", () => {
       ["only a comment", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "// llama_model_n_layer_nextn(model)")],
       ["only a member declaration (INFER-546)", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "int llama_model_n_layer_nextn(const llama_model *);")],
       ["only a decltype-declared member (INFER-546)", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "decltype(auto) llama_model_n_layer_nextn(const llama_model *);")],
-      ["only another drafter", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n};\n", "};\nstruct other_drafter { int n = llama_model_n_layer_nextn(m); };\n")],
+      ["only a read in a return statement (whitelist)", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "return (int) llama_model_n_layer_nextn(model);")],
+      ["only a comma-separated function declarator (Codex r5)", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "int unused(), llama_model_n_layer_nextn(const llama_model *);")],
+      ["only a read inside assert (Codex r5)", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "assert(n_mtp_layers = llama_model_n_layer_nextn(model));")],
+      ["only a read in a lambda body", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "auto f = [&]() { n_mtp_layers = llama_model_n_layer_nextn(model); };")],
+      ["only a read whose target is a macro", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "#define n_mtp_layers (void) 0; int ignored\nn_mtp_layers = llama_model_n_layer_nextn(model);")],
+      ["only a read under #ifdef", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "#ifdef MTP\nn_mtp_layers = llama_model_n_layer_nextn(model);\n#endif")],
+      ["only another drafter", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n}\n};\n", "}\n};\nstruct other_drafter { int n = llama_model_n_layer_nextn(m); };\n")],
     ])("requires the MTP drafter itself to read the layer count, not %s", (_label, edit) => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
       sources["common/speculative.cpp"] = edit(sources["common/speculative.cpp"]!);
@@ -587,13 +605,15 @@ describe("architecture family table", () => {
       expect(result.reasons.join(" ")).toMatch(/calls llama_model_n_layer_nextn/);
     });
 
-    it("scans deeply nested parentheses in one arm in linear time (Codex r2)", () => {
-      const depth = 20000;
-      const arm = GOOD_ARM.replace(CALL, `(void) ${"(".repeat(depth)}0${")".repeat(depth)};\n                ${CALL}`);
+    it.each([
+      ["deeply nested parentheses (Codex r2)", `(void) ${"(".repeat(20000)}0${")".repeat(20000)};`],
+      ["many comparisons followed by parentheses (Codex r5)", `(void) (${Array.from({ length: 20000 }, () => "a > (b)").join(" | ")});`],
+    ])("refuses an arm that starts with %s in linear time", (_label, statement) => {
+      const arm = GOOD_ARM.replace(CALL, `${statement}\n                ${CALL}`);
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
       sources["common/speculative.cpp"] = sources["common/speculative.cpp"]!.replace(GOOD_ARM, arm);
       const started = Date.now();
-      expect(qwen4Result(sources).reasons).toEqual([]);
+      expect(qwen4Result(sources).reasons.join(" ")).toMatch(/DRAFT_MTP case body constructs/);
       expect(Date.now() - started).toBeLessThan(2000);
     });
 

@@ -3,16 +3,16 @@
  * `model-runtime-compatibility.ts`. They recognise only what those checks need (C++ switch/case
  * arms and a Python dict-literal assignment) and fail closed on anything they cannot classify.
  *
- * Scope (INFER-546): these are not C++ or Python parsers. A check accepts only the narrow forms
- * real llama.cpp uses (a straight-line `std::make_unique<D>(...)` statement in a plain case arm, a
- * direct call in an expression context, a module-level dict literal read through plain-name
- * aliases) and refuses every other form, so an unusual but valid source fails the gate rather
- * than an unusual invalid one passing it. The C++ lexer marks a whole source opaque (nothing is
- * proven from it) on a backslash-newline splice anywhere (whitespace before the newline included),
- * or an apostrophe or backslash in a directive. A case arm with any preprocessor-conditional code
- * proves nothing, and constructions count only at statement level or in the argument list of a
- * call that cannot be read as a declaration. A refusal
- * on real sources is fixed by widening the accepted form deliberately, with a test.
+ * Scope (INFER-546): these are not C++ or Python parsers, and the checks built on them are
+ * allowlists, not general analyses. A C++ check accepts only the statement forms upstream llama.cpp
+ * uses, token for token (the drafter construction as the first statement of its case arm, the
+ * layer-count read as `target = E;` at the top level of the drafter's own function body); a Python
+ * check reads a module-level dict literal through plain-name aliases. Every other form, however
+ * valid, is "not proven", so an unusual but valid source fails the gate rather than an unusual
+ * invalid one passing it. The C++ lexer marks a whole source opaque on a backslash-newline splice
+ * anywhere (whitespace before the newline included) or an apostrophe or backslash in a directive,
+ * and records every macro name it defines: evidence that names a macro does not count. A refusal on
+ * real sources is fixed by widening the accepted form deliberately, with a test.
  */
 
 export interface Token {
@@ -29,7 +29,7 @@ export interface Token {
 const CPP_PUNCT = ["::", "->", "<<=", ">>=", "...", "&&", "||", "==", "!=", "<=", ">=", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="];
 
 /** C++ tokens; `opaque` marks a source using a form the lexer does not model (fail closed). */
-export type CppTokens = Token[] & { opaque?: boolean };
+export type CppTokens = Token[] & { opaque?: boolean; defines?: Set<string> };
 
 /**
  * End index (exclusive) of a raw string literal `[u8|u|U|L]R"delim(...)delim"` starting at `i`,
@@ -142,7 +142,11 @@ export function lexCpp(source: string): CppTokens {
       const directive = text.trim();
       const word = /^(\w+)\s*(.*)$/s.exec(directive);
       const kind = word?.[1] ?? "";
-      if (kind === "if" || kind === "ifdef" || kind === "ifndef") {
+      if (kind === "define") {
+        // Every macro name, active or not: a check refuses evidence that names one (INFER-546).
+        const macro = /^[A-Za-z_]\w*/.exec(word![2]!);
+        if (macro) (tokens.defines ??= new Set()).add(macro[0]);
+      } else if (kind === "if" || kind === "ifdef" || kind === "ifndef") {
         conditionals.push({ inactive: kind === "if" && /^0+$/.test(word![2]!.trim()) });
       } else if ((kind === "else" || kind === "elif" || kind === "elifdef" || kind === "elifndef") && conditionals.length) {
         const top = conditionals[conditionals.length - 1]!;
@@ -270,219 +274,99 @@ export function cppCaseArms(tokens: Token[], label: string): TokenRange[] {
   return arms;
 }
 
-const EXIT_KEYWORDS = new Set(["break", "return", "continue", "throw", "goto", "co_return"]);
-const UNEVALUATED = new Set(["decltype", "sizeof", "noexcept", "typeid", "alignof", "requires", "static_assert"]);
-/** Keywords that make the rest of their statement conditional or repeated. */
-const CONTROL_KEYWORDS = new Set(["if", "else", "while", "for", "do", "switch", "try", "catch", "co_await", "co_yield"]);
-/** Keywords after which an expression starts (not declaration specifiers such as `decltype`). */
-const EXPRESSION_INTRODUCERS = new Set(["return", "co_return", "co_await", "co_yield", "throw", "case", "else", "do"]);
-/** Operators after which the right operand is evaluated only conditionally. */
-const CONDITIONAL_OPS = new Set(["?", "&&", "||"]);
-/** The alternative spellings of `&&` and `||` (lexed as names). */
-const CONDITIONAL_WORDS = new Set(["and", "or"]);
-/** Tokens after which a `{` opens a statement block (not a braced initializer). */
-const BLOCK_AFTER = new Set([";", "{", "}", ":", ")", "else", "do", "try"]);
-/** Tokens after which a `{` opens a plain, unconditional compound statement. */
-const PLAIN_BLOCK_AFTER = new Set([";", "{", "}", ":"]);
+/**
+ * C++ keywords and alternative tokens that may never stand where these checks expect an ordinary
+ * identifier (a receiver, an argument, an assignment target).
+ */
+const CPP_KEYWORDS = new Set([
+  "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break", "case", "catch", "char",
+  "class", "compl", "concept", "const", "consteval", "constexpr", "constinit", "const_cast", "continue", "co_await",
+  "co_return", "co_yield", "decltype", "default", "delete", "do", "double", "dynamic_cast", "else", "enum",
+  "explicit", "export", "extern", "float", "for", "friend", "goto", "if", "inline", "int", "long", "mutable",
+  "namespace", "new", "noexcept", "not", "not_eq", "operator", "or", "or_eq", "private", "protected", "public",
+  "register", "reinterpret_cast", "requires", "return", "short", "signed", "sizeof", "static", "static_assert",
+  "static_cast", "struct", "switch", "template", "this", "thread_local", "throw", "try", "typedef", "typeid",
+  "typename", "union", "unsigned", "using", "virtual", "void", "volatile", "while", "xor", "xor_eq",
+]);
 
 /**
- * Length of `[::]std::make_unique<[::]className>(` at `k`, or 0. The template argument may carry a
- * leading global qualifier; another namespace or a member access before `std` does not count.
+ * Length of `[::]std::make_unique<[::]className>(` at `k`, or 0.
  */
 function constructionAt(tokens: Token[], k: number, className: string): number {
   let j = k;
-  const prevToken = tokens[k - 1];
-  const prev = prevToken?.text;
-  if (prev === "::" || prev === "." || prev === "->") return 0;
-  if (tokens[j]?.text === "::") {
-    // A leading global qualifier only at an expression start: `vendor::std::...` is another namespace.
-    if (prevToken !== undefined && ((prevToken.kind === "name" && !EXPRESSION_INTRODUCERS.has(prevToken.text))
-      || prev === ">" || prev === ")" || prev === "]")) return 0;
-    j++;
-  }
+  if (tokens[j]?.text === "::") j++;
   const head = ["std", "::", "make_unique", "<"];
   if (!head.every((w, off) => tokens[j + off]?.text === w)) return 0;
   j += head.length;
   if (tokens[j]?.text === "::") j++;
   if (tokens[j]?.text !== className || tokens[j + 1]?.text !== ">" || tokens[j + 2]?.text !== "(") return 0;
-  j += 3;
-  for (let x = k; x < j; x++) if (tokens[x]!.conditional) return 0;
-  return j - k;
-}
-
-/** Index of the opener matching the closer at `close`, scanning back no further than `lower`. */
-function matchingOpener(tokens: Token[], close: number, lower: number): number {
-  let depth = 0;
-  for (let j = close; j >= lower; j--) {
-    const t = tokens[j]!.text;
-    if (CLOSERS.has(t)) depth++;
-    else if (OPENERS.has(t) && --depth === 0) return j;
-  }
-  return -1;
+  return j + 3 - k;
 }
 
 /**
- * For each token of `range`, whether it sits inside an unevaluated operand: an enclosing `(` right
- * after `decltype`, `sizeof`, ... at any depth, or an enclosing requires-expression body. Every
- * enclosing bracket counts, so braces or statements earlier in the same operand (a braced
- * initializer, a lambda body) cannot hide the unevaluated context. One forward pass keeps a check
- * linear in the range (INFER-546).
+ * End (exclusive) of a plain argument list starting at `j` and closed by the `)` it returns the
+ * index of, or -1: comma-separated operands, each a number or an identifier chain such as
+ * `config.params` or `a->b::c`, with no keyword, call, operator or nested bracket. Evaluating such
+ * operands cannot transfer control (INFER-546).
  */
-function unevaluatedFlags(tokens: Token[], range: TokenRange): Uint8Array {
-  const flags = new Uint8Array(Math.max(0, range.end - range.start));
-  const stack: Array<{ index: number; unevaluated: boolean }> = [];
-  /** Opener index of the bracket closed by the token at each index (only `)` is looked up). */
-  const openerOf = new Map<number, number>();
-  for (let k = range.start; k < range.end; k++) {
-    const inside = stack.length > 0 && stack[stack.length - 1]!.unevaluated;
-    flags[k - range.start] = inside ? 1 : 0;
-    const t = tokens[k]!.text;
-    if (OPENERS.has(t)) {
-      const before = k > range.start ? tokens[k - 1]!.text : "";
-      let own = t === "(" && UNEVALUATED.has(before);
-      if (t === "{") {
-        if (before === "requires") own = true;
-        else if (before === ")") {
-          const open = openerOf.get(k - 1);
-          if (open !== undefined && open > range.start && tokens[open - 1]!.text === "requires") own = true;
-        }
-      }
-      stack.push({ index: k, unevaluated: inside || own });
-    } else if (CLOSERS.has(t) && stack.length > 0) {
-      openerOf.set(k, stack.pop()!.index);
-    }
+function plainArguments(tokens: Token[], j: number, end: number): number {
+  if (tokens[j]?.text === ")") return j;
+  for (;;) {
+    const t = tokens[j];
+    if (j >= end || t === undefined) return -1;
+    if (t.kind === "num") j++;
+    else if (t.kind === "name" && !CPP_KEYWORDS.has(t.text)) {
+      j++;
+      while ([".", "->", "::"].includes(tokens[j]?.text ?? "") && tokens[j + 1]?.kind === "name"
+        && !CPP_KEYWORDS.has(tokens[j + 1]!.text)) j += 2;
+    } else return -1;
+    if (tokens[j]?.text === ")") return j;
+    if (tokens[j]?.text !== ",") return -1;
+    j++;
   }
-  return flags;
+}
+
+/** True when no identifier in `tokens[from..to]` is the name of a macro the source defines. */
+function noMacros(tokens: CppTokens, from: number, to: number): boolean {
+  const defined = tokens.defines;
+  if (defined === undefined) return true;
+  for (let x = from; x <= to; x++) if (tokens[x]!.kind === "name" && defined.has(tokens[x]!.text)) return false;
+  return true;
 }
 
 /**
- * True when the `(` at `k` opens the argument list of a call that cannot be read as a declaration
- * (INFER-546). The callee is a name, or a template-id `name<...>`, optionally qualified, reached
- * through `.`/`->` or standing where an expression starts. A type-like token before it (a name such
- * as `void`, `>`, `*`, `&`, `)`, `]`) could make the parentheses a parameter list, whose default
- * arguments are not evaluated, so those are refused (failing closed on a few real expressions).
+ * True when the arm's first statement constructs `className` in one of the forms upstream
+ * llama.cpp uses (INFER-546), token for token:
+ *   `return [::]std::make_unique<[::]className>(args);`
+ *   `receiver.push_back([::]std::make_unique<[::]className>(args));` (or `->push_back`)
+ * optionally as the first statement of a `{ ... }` block that opens the arm. `args` are plain
+ * operands (identifier chains and numbers). The arm must hold no preprocessor-conditional code, and
+ * no identifier in the statement may be a macro the source defines. Every other form, however
+ * valid, is "not proven": widening it is a deliberate change with a test.
  */
-function callArgumentList(tokens: Token[], k: number, lower: number): boolean {
-  let callee = k - 1;
-  if (callee < lower) return false;
-  if (tokens[callee]!.text === ">") {
-    let depth = 0;
-    for (; callee >= lower; callee--) {
-      const t = tokens[callee]!.text;
-      if (t === ">") depth++;
-      else if (t === "<" && --depth === 0) break;
-      else if (t === ";" || t === "{" || t === "}") return false;
-    }
-    callee--;
-  }
-  const name = tokens[callee];
-  if (callee < lower || name === undefined || name.kind !== "name"
-    || CONTROL_KEYWORDS.has(name.text) || UNEVALUATED.has(name.text) || EXPRESSION_INTRODUCERS.has(name.text)) return false;
-  let j = callee;
-  while (j - 2 >= lower && tokens[j - 1]!.text === "::" && tokens[j - 2]!.kind === "name") j -= 2;
-  if (j - 1 >= lower && tokens[j - 1]!.text === "::") j--;
-  if (j - 1 < lower) return true; // at the arm's start: a statement start
-  const before = tokens[j - 1]!;
-  if (before.text === "." || before.text === "->") return true;
-  if (before.kind === "name") return EXPRESSION_INTRODUCERS.has(before.text);
-  return !DECLARATOR_BEFORE.has(before.text);
-}
-
-/** Tokens that can end a type, so a name after them may be declared rather than called. */
-const DECLARATOR_BEFORE = new Set([">", "*", "&", "&&", ")", "]", "::"]);
-
-/**
- * True when the arm evaluates `std::make_unique<className>(...)` unconditionally (INFER-546):
- * - before the arm's first exit keyword (`break`, `continue`, `throw`, `goto`, including nested
- *   ones), or inside the expression of its first `return`;
- * - in a straight-line statement: no `if`/`else`/loop/`switch`/`try` keyword and no `?`, `&&` or
- *   `||` earlier in that statement, and nested only in the statement's own parentheses (a call's
- *   arguments) and in plain compound statements `{ ... }`, never in a lambda body, a control
- *   statement's block, a subscript or an unevaluated operand;
- * - with no preprocessor conditional on the construction or on any enclosing bracket.
- */
-export function armConstructs(tokens: Token[], arm: TokenRange, className: string): boolean {
-  interface Frame {
-    /** `{` of a statement block; statement state lives in these frames. */
-    block: boolean;
-    /** Every enclosing frame up to the arm admits an unconditional construction. */
-    ok: boolean;
-    /** The current statement in this block already saw a control keyword or conditional operator. */
-    tainted: boolean;
-    /** The current statement in this block is a `return`. */
-    inReturn: boolean;
-    /** The nearest enclosing block frame (itself for a block), cached so lookups are constant-time. */
-    stmt: Frame | null;
-  }
-  const root: Frame = { block: true, ok: true, tainted: false, inReturn: false, stmt: null };
-  root.stmt = root;
-  const frames: Frame[] = [root];
-  const blockFrame = (): Frame => frames[frames.length - 1]!.stmt!;
-  let statementStart = true;
-  // A preprocessor conditional anywhere in the arm can remove a `;` or `}` that the scan would
-  // read as a statement boundary, so such an arm proves nothing (INFER-546).
+export function armConstructs(tokens: CppTokens, arm: TokenRange, className: string): boolean {
   for (let k = arm.start; k < arm.end; k++) if (tokens[k]!.conditional) return false;
-  let flags: Uint8Array | null = null;
-  for (let k = arm.start; k < arm.end; k++) {
-    const t = tokens[k]!;
-    const top = frames[frames.length - 1]!;
-    const stmt = blockFrame();
-    if (t.kind === "op" && OPENERS.has(t.text)) {
-      const prev = k > arm.start ? tokens[k - 1]!.text : ":";
-      if (t.text === "{" && top.block && BLOCK_AFTER.has(prev)) {
-        const plain = PLAIN_BLOCK_AFTER.has(prev) && statementStart;
-        const frame: Frame = { block: true, ok: top.ok && plain && !t.conditional, tainted: false, inReturn: false, stmt: null };
-        frame.stmt = frame;
-        frames.push(frame);
-        statementStart = true;
-      } else {
-        // Only a call's argument list is an evaluated context; a lambda's or declaration's
-        // parameter list (default arguments) is not.
-        const argumentList = t.text === "(" && callArgumentList(tokens, k, arm.start);
-        frames.push({ block: false, ok: top.ok && argumentList && !t.conditional, tainted: false, inReturn: false, stmt: top.stmt });
-        statementStart = false;
-      }
-      continue;
-    }
-    if (t.kind === "op" && CLOSERS.has(t.text)) {
-      const closed = frames.length > 1 ? frames.pop()! : top;
-      if (closed.block) {
-        // A block ends the statement it belongs to.
-        const outer = blockFrame();
-        if (outer.inReturn) return false;
-        outer.tainted = false;
-        statementStart = true;
-      }
-      continue;
-    }
-    if (t.kind === "op" && t.text === ";" && top === stmt) {
-      if (stmt.inReturn) return false; // the first return ended without constructing
-      stmt.tainted = false;
-      statementStart = true;
-      continue;
-    }
-    if (t.kind === "op" && t.text === ":" && statementStart) continue; // a label stays at statement start
-    statementStart = false;
-    if (t.kind === "name" && EXIT_KEYWORDS.has(t.text)) {
-      if (t.text !== "return" && t.text !== "co_return") return false;
-      if (stmt.inReturn) return false;
-      stmt.inReturn = true;
-      continue;
-    }
-    // An unevaluated operator (`sizeof x`, `decltype(...)`) anywhere earlier in the statement makes
-    // the rest of it suspect too, parenthesised or not.
-    if ((t.kind === "name" && (CONTROL_KEYWORDS.has(t.text) || UNEVALUATED.has(t.text) || CONDITIONAL_WORDS.has(t.text)))
-      || (t.kind === "op" && CONDITIONAL_OPS.has(t.text))) {
-      stmt.tainted = true;
-      continue;
-    }
-    const length = constructionAt(tokens, k, className);
-    if (length > 0 && top.ok && !stmt.tainted) {
-      flags ??= unevaluatedFlags(tokens, arm);
-      if (flags[k - arm.start] === 0) return true;
-    }
+  const start = tokens[arm.start]?.text === "{" ? arm.start + 1 : arm.start;
+  const at = (j: number) => (j < arm.end ? tokens[j]?.text : undefined);
+  let j = start;
+  let pushBack = false;
+  if (at(j) === "return") {
+    j++;
+  } else if (tokens[j]?.kind === "name" && !CPP_KEYWORDS.has(at(j)!) && (at(j + 1) === "." || at(j + 1) === "->")
+    && at(j + 2) === "push_back" && at(j + 3) === "(") {
+    pushBack = true;
+    j += 4;
+  } else return false;
+  const length = constructionAt(tokens, j, className);
+  if (length === 0) return false;
+  j = plainArguments(tokens, j + length, arm.end);
+  if (j < 0) return false;
+  j++;
+  if (pushBack) {
+    if (at(j) !== ")") return false;
+    j++;
   }
-  return false;
+  return at(j) === ";" && noMacros(tokens, start, j);
 }
 
 /**
@@ -507,35 +391,96 @@ export function cppClassBodies(tokens: Token[], name: string): TokenRange[] {
   return bodies;
 }
 
-/**
- * Tokens that may directly precede a function call used as an expression (a `)` is checked
- * separately). A type name, `*`, `&` or `>` before the callee reads as a declaration
- * (`int f(const T *);`), so it is not a call (INFER-546); a few real expressions such as
- * `a * f(x)` are refused with them, failing closed.
- */
-const CALL_CONTEXT = new Set([
-  "(", "[", "{", "}", ";", ",", "=", "?", ":", "!", "~", "+", "-", "/", "%", "^", "|", "<<", ">>",
-  "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=",
-  "return", "co_return", "co_await", "throw",
-]);
+/** Index of the opener matching the closer at `close`, scanning back no further than `lower`. */
+function matchingOpener(tokens: Token[], close: number, lower: number): number {
+  let depth = 0;
+  for (let j = close; j >= lower; j--) {
+    const t = tokens[j]!.text;
+    if (CLOSERS.has(t)) depth++;
+    else if (OPENERS.has(t) && --depth === 0) return j;
+  }
+  return -1;
+}
 
-/** True when `range` of `tokens` contains an unconditional, evaluated call `callee(` used as an expression. */
-export function hasCall(tokens: Token[], range: TokenRange, callee: string): boolean {
-  let flags: Uint8Array | null = null;
-  for (let k = range.start; k < range.end; k++) {
+/**
+ * True when the `{` at `open` is the body of a function or constructor: it follows the `)` of a
+ * parameter or member-initializer list whose `(` follows an ordinary identifier (not a lambda's
+ * `]`, not `requires`, `if`, `decltype` or another keyword).
+ */
+function functionBody(tokens: Token[], open: number, lower: number): boolean {
+  if (tokens[open - 1]?.text !== ")") return false;
+  const paren = matchingOpener(tokens, open - 1, lower);
+  const name = paren > lower ? tokens[paren - 1] : undefined;
+  return name !== undefined && name.kind === "name" && !CPP_KEYWORDS.has(name.text);
+}
+
+/** Casts accepted around the layer-count read: `(int)` and the fixed-width integer types. */
+const INTEGER_CASTS = new Set(["int", "int32_t", "uint32_t", "int64_t", "uint64_t", "size_t"]);
+
+/**
+ * End (exclusive) of a layer-count expression at `j` that evaluates `callee(...)`, or -1:
+ *   E := callee(A) | (int) E | std::max(N, E) | std::max(E, N) | std::min(...) likewise
+ *   A := plain operands, or one `llama_get_model(plain operands)`
+ * where N is a number. Nothing else is accepted (INFER-546).
+ */
+function layerReadAt(tokens: Token[], j: number, end: number, callee: string): number {
+  const at = (x: number) => (x < end ? tokens[x]?.text : undefined);
+  if (at(j) === callee && at(j + 1) === "(") {
+    let k = j + 2;
+    if (at(k) === "llama_get_model" && at(k + 1) === "(") {
+      k = plainArguments(tokens, k + 2, end);
+      if (k < 0) return -1;
+      k++;
+      return at(k) === ")" ? k + 1 : -1;
+    }
+    k = plainArguments(tokens, k, end);
+    return k < 0 ? -1 : k + 1;
+  }
+  if (at(j) === "(" && INTEGER_CASTS.has(at(j + 1) ?? "") && at(j + 2) === ")") return layerReadAt(tokens, j + 3, end, callee);
+  if (at(j) === "std" && at(j + 1) === "::" && (at(j + 2) === "max" || at(j + 2) === "min") && at(j + 3) === "(") {
+    let k = j + 4;
+    if (tokens[k]?.kind === "num" && at(k + 1) === ",") {
+      k = layerReadAt(tokens, k + 2, end, callee);
+      if (k < 0) return -1;
+    } else {
+      k = layerReadAt(tokens, k, end, callee);
+      if (k < 0 || at(k) !== "," || tokens[k + 1]?.kind !== "num") return -1;
+      k += 2;
+    }
+    return at(k) === ")" ? k + 1 : -1;
+  }
+  return -1;
+}
+
+/**
+ * True when `body` (a class body) holds a statement `target = E;` that reads the layer count
+ * through `callee` (see `layerReadAt`), standing at the top level of one of the class's own
+ * function or constructor bodies (INFER-546). The statement starts after `;`, `{` or `}`, holds no
+ * preprocessor-conditional token, and none of its identifiers is a macro the source defines.
+ * Every other form, however valid, is "not proven".
+ */
+export function hasCall(tokens: CppTokens, body: TokenRange, callee: string): boolean {
+  const stack: number[] = [];
+  for (let k = body.start; k < body.end; k++) {
     const t = tokens[k]!;
-    if (t.kind !== "name" || t.text !== callee || t.conditional || tokens[k + 1]?.text !== "(") continue;
-    const prev = k > range.start ? tokens[k - 1]! : undefined;
-    if (prev === undefined || prev.kind === "str") continue;
-    if (prev.text === ")") {
-      // `(int) f(x)` and `if (c) f(x)` are calls; `decltype(x) f(...)` declares f.
-      const open = matchingOpener(tokens, k - 1, range.start);
-      const before = open > range.start ? tokens[open - 1]! : undefined;
-      if (open < 0 || (before !== undefined && before.kind === "name"
-        && !CONTROL_KEYWORDS.has(before.text) && !EXPRESSION_INTRODUCERS.has(before.text))) continue;
-    } else if (!CALL_CONTEXT.has(prev.text)) continue;
-    flags ??= unevaluatedFlags(tokens, range);
-    if (flags[k - range.start] === 0) return true;
+    if (t.kind === "op" && OPENERS.has(t.text)) {
+      stack.push(k);
+      continue;
+    }
+    if (t.kind === "op" && CLOSERS.has(t.text)) {
+      stack.pop();
+      continue;
+    }
+    if (stack.length !== 1 || t.kind !== "name" || CPP_KEYWORDS.has(t.text) || tokens[k + 1]?.text !== "=") continue;
+    const open = stack[0]!;
+    const prev = tokens[k - 1]!.text;
+    if (tokens[open]!.text !== "{" || tokens[open]!.conditional || !(prev === ";" || prev === "{" || prev === "}")) continue;
+    if (!functionBody(tokens, open, body.start)) continue;
+    const end = layerReadAt(tokens, k + 2, body.end, callee);
+    if (end < 0 || tokens[end]?.text !== ";") continue;
+    let conditional = false;
+    for (let x = k; x <= end; x++) if (tokens[x]!.conditional) conditional = true;
+    if (!conditional && noMacros(tokens, k, end)) return true;
   }
   return false;
 }
@@ -676,12 +621,16 @@ interface AssignmentChain {
   consumed: number;
 }
 
-/** Parse the assignment chain of the logical line starting at `start` once (INFER-546). */
+/**
+ * Parse the assignment chain of the simple statement starting at `start` once (INFER-546). The
+ * statement ends at the end of its logical line or at a top-level `;`.
+ */
 function assignmentChain(tokens: Token[], start: number): AssignmentChain {
   const equals: number[] = [];
   let depth = 0;
   for (let j = start; j < tokens.length && tokens[j]!.text !== "\n"; j++) {
     const t = tokens[j]!.text;
+    if (t === ";" && depth === 0) break;
     if (t === "(" || t === "[" || t === "{") depth++;
     else if (t === ")" || t === "]" || t === "}") depth--;
     else if (t === "=" && depth === 0 && tokens[j]!.kind === "op") equals.push(j);
@@ -733,11 +682,18 @@ export function pythonDictLiteralValue(source: string, name: string, key: string
   const tokens = lexPython(source);
   let assignment = -1;
   const tracked = new Set([name]);
-  // First token of each token's logical line, computed once (a per-token walk back is quadratic).
+  // First token of each token's simple statement (a logical line, split at top-level `;`),
+  // computed once: a per-token walk back is quadratic.
   const lineStarts: number[] = new Array(tokens.length);
-  for (let k = 0, start = 0; k < tokens.length; k++) {
+  for (let k = 0, start = 0, depth = 0; k < tokens.length; k++) {
     lineStarts[k] = start;
-    if (tokens[k]!.text === "\n") start = k + 1;
+    const t = tokens[k]!.text;
+    if (t === "(" || t === "[" || t === "{") depth++;
+    else if (t === ")" || t === "]" || t === "}") depth = Math.max(0, depth - 1);
+    if (t === "\n") {
+      start = k + 1;
+      depth = 0;
+    } else if (t === ";" && depth === 0) start = k + 1;
   }
   const chains = new Map<number, AssignmentChain>();
   const chainAt = (start: number): AssignmentChain => {
