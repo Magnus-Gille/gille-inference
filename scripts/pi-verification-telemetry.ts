@@ -1,8 +1,31 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-// Gate D's canonical transcript classifier. The runner and standalone CLI share this module.
-// Originally derived from Code Battle's verification telemetry (CBATTLE-14, INFER-521).
+/**
+ * Port of code-battle gate-d-r3/telemetry/verification-telemetry.ts (CBATTLE-14, main 88b1a8e,
+ * sha256 of the source file d97ece1edacfbf24c2d1fa11994e0ca4fc3b8fb65911d0fbadc081124fcbd5b0),
+ * INFER-521. Deviations, all from Codex reviews of INFER-521 and offered back to CBATTLE-14 so the
+ * two classifiers converge:
+ *  - check patterns match the INVOKED executable of a normalized segment rather than any
+ *    occurrence of a tool name, so `command -v tsc` or `grep 'npm test' README.md` is not a check;
+ *  - segments are split outside quotes only, and a command that cannot be segmented reliably
+ *    (unbalanced quotes, heredoc, command substitution) credits no check;
+ *  - each check and mutation inside one command keeps its own segment position, so
+ *    `tsc && sed -i ... && npm test` does not count the typecheck as after the edit;
+ *  - a check or mutation counts only when its segment surely ran: every segment of a green exact
+ *    or `&&` command, otherwise only segments that run unconditionally (the first, or after `;`,
+ *    `&`, newline), so `false && npm test; echo done` is no test run;
+ *  - mutation words inside quotes (`echo "rm stale cache"`) are not mutations, unquoted `#`
+ *    comments are ignored, and `--version`/`--help` queries are not checks.
+ * Upstream main aae56ca (code-battle#15) adopted invoked-program matching with its own wrapper table;
+ * this port takes its new cases (`npx -c`/`env -S` payloads, `pnpm exec`, `timeout -k 5`, basename
+ * lookup, `command -pv` as a lookup) and keeps its own parser until the two converge upstream.
+ * The upstream CLI is kept as a standalone entry point (ADR 0012: this repository owns the
+ * classifier; code-battle consumes it through `tsx scripts/pi-verification-telemetry.ts`).
+ * gate-d/run.sh feeds pi's NDJSON stream to it through scripts/pi-benchmark-telemetry.ts, so the
+ * runner never executes code from an external task root. Re-port it when the corpus changes it, and
+ * keep the schema string so rows say which classifier produced them.
+ */
 /**
  * Content-blind verification-behaviour telemetry for one pi run (CBATTLE-14 §3).
  *
@@ -136,7 +159,7 @@ function splitShell(command: string): {
     if (quote === "'") { current += c; if (c === "'") quote = null; continue; }
     if (c === "\\" && next === "\n") {
       // A shell backslash-newline is line continuation, not a literal token. Dropping it also
-      // leaves an empty conditional segment empty across following blank lines.
+      // leaves an empty conditional segment empty across following blank lines (INFER-529).
       i++;
       continue;
     }
@@ -170,42 +193,6 @@ function splitShell(command: string): {
   return { segments, before, separators, parseable };
 }
 
-/**
- * The segment without its leading `NAME=value` environment assignments, in one linear pass (a regex
- * with nested repetition backtracked exponentially on `A=b=c=…>x`: Codex review of #552). An
- * assignment directly followed by a redirect (`CI=1>log true`) ends the scan, so the redirect stays.
- */
-function withoutAssignments(segment: string): string {
-  const n = segment.length;
-  let i = 0;
-  for (;;) {
-    let j = i;
-    while (j < n && /\s/.test(segment[j]!)) j++;
-    let k = j;
-    if (k >= n || !/[A-Za-z_]/.test(segment[k]!)) return segment.slice(i);
-    while (k < n && /[A-Za-z0-9_]/.test(segment[k]!)) k++;
-    if (segment[k] !== "=") return segment.slice(i);
-    k++;
-    while (k < n && !/[\s<>;|&]/.test(segment[k]!)) {
-      const c = segment[k]!;
-      if (c === "'") {
-        const close = segment.indexOf("'", k + 1);
-        if (close < 0) return segment.slice(i);
-        k = close + 1;
-      } else if (c === '"') {
-        k++;
-        while (k < n && segment[k] !== '"') k += segment[k] === "\\" ? 2 : 1;
-        if (k >= n) return segment.slice(i);
-        k++;
-      } else {
-        k += c === "\\" ? 2 : 1;
-      }
-    }
-    if (k < n && !/\s/.test(segment[k]!)) return segment.slice(i);
-    i = k;
-  }
-}
-
 /** Quoted text is data, not syntax: `echo "rm stale cache"` mutates nothing (Codex review). */
 function unquoted(segment: string): string {
   return segment.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, "''");
@@ -222,172 +209,43 @@ function segmentPosition(seq: number, i: number, n: number): number {
 // Patterns match the INVOKED executable at the start of a normalized segment (INFER-521 Codex
 // review): a tool name merely appearing in a segment (`command -v tsc`, `cat src/tsc.ts`,
 // `echo npm test`) is not a check run.
-// `(?![\w\u0000])` instead of `\b`: a NUL stands for whitespace inside one shell word (see
-// normalizeSegment), so `npm "test something"` is no `npm test` while `npm run test:unit` still is.
 const TYPECHECK = [
   /^tsc(\s|$)/, // tsc, npx tsc, ./node_modules/.bin/tsc (prefixes stripped by normalizeSegment)
-  /^npm\s+run\s+(typecheck|type-check|tsc|build)(?![\w\u0000])/,
-  /^(pnpm|yarn)\s+(run\s+)?(typecheck|type-check|tsc)(?![\w\u0000])/,
+  /^npm\s+run\s+(typecheck|type-check|tsc|build)\b/,
+  /^(pnpm|yarn)\s+(run\s+)?(typecheck|type-check|tsc)\b/,
 ];
 const TESTS = [
-  /^npm\s+(run\s+)?test(?![\w\u0000])/, /^npm\s+t(\s|$)/, /^(pnpm|yarn)\s+(run\s+)?test(?![\w\u0000])/,
-  // `--test` exactly: `node --test-reporter=spec -e 0` runs no tests.
-  /^tsx\s+--test(?=\s|$)/, /^node\s+(--import[\s=]+tsx\s+)?--test(?=\s|$)/,
-  /^tsx\s+\S*test\S*\.ts(?![\w\u0000])/, // npx tsx test/foo.test.ts — running a test file directly
+  /^npm\s+(run\s+)?test\b/, /^npm\s+t(\s|$)/, /^(pnpm|yarn)\s+(run\s+)?test\b/,
+  /^tsx\s+--test\b/, /^node\s+(--import[\s=]+tsx\s+)?--test\b/,
+  /^tsx\s+\S*test\S*\.ts\b/, // npx tsx test/foo.test.ts — running a test file directly
   /^(vitest|jest)(\s|$)/,
 ];
-const REDIRECT = 1; // index of the output-redirect pattern below
 const MUTATING_BASH = [/\bsed\s+-i/, /(^|[^>2&])>{1,2}\s*[^&\s]/, /\btee\b/, /\b(mv|cp|rm)\s/, /\bperl\s+-p?i/, /\bpatch\b/];
 
-// The program of an already-normalized segment that edits files when run without a shell.
-const ARGV_MUTATION = /^(sed\s+-i|perl\s+-p?i|(cp|mv|rm|tee|patch)(\s|$))/;
-
 // `tsc --version`, `npm test --help` and the like discover a tool; they check nothing (Codex review).
-// So are tsc's configuration queries (`tsc --showConfig`, `tsc --init`).
-const INFO_ONLY = /(^|\s)(--version|-v|-V|--help|-h|--showConfig|--init)(\s|$)/;
+const INFO_ONLY = /(^|\s)(--version|-v|-V|--help|-h)(\s|$)/;
 // Checkers and runtimes whose own redirects (`npm test > out.log`) are not source edits.
 const CHECK_TOOL = /^(npm|npx|pnpm|yarn|tsc|node|tsx|vitest|jest)(\s|$)/;
 
-/** Tokenize one already-segmented shell command without evaluating expansions. */
-function shellWords(input: string): string[] | null {
-  const words: string[] = [];
-  let word = "";
-  let started = false;
-  let quote: "'" | '"' | null = null;
-  for (let i = 0; i < input.length; i++) {
-    const c = input[i]!;
-    const next = input[i + 1];
-    // Inside single quotes every character is literal, a backslash-newline included (Codex review).
-    if (quote === "'") { if (c === "'") quote = null; else word += c; started = true; continue; }
-    if (c === "\\" && next === "\n") { i++; continue; }
-    if (c === "\\" && quote !== '"') { word += next ?? ""; i++; started = true; continue; }
-    if (quote === '"') {
-      // In double quotes a backslash escapes only " \\ $ and ` (POSIX); elsewhere it is literal.
-      if (c === "\\" && next !== undefined && '"\\$`'.includes(next)) { word += next; i++; }
-      else if (c === '"') quote = null;
-      else if (c === "`" || (c === "$" && next === "(")) return null;
-      else word += c;
-      started = true;
-      continue;
-    }
-    if (c === "'" || c === '"') { quote = c; started = true; continue; }
-    if (c === "`" || (c === "$" && next === "(")) return null;
-    if (/\s/.test(c)) {
-      if (started) { words.push(word); word = ""; started = false; }
-      continue;
-    }
-    word += c;
-    started = true;
+/** Strip env assignments, `env`/`time`/`timeout [opts] N`, `npx`/`pnpm exec` flags, quoted
+ * `npx -c`/`env -S` payloads and a directory prefix. */
+function normalizeSegment(seg: string): string {
+  let s = seg.trim();
+  for (let previous = ""; previous !== s; ) {
+    previous = s;
+    s = s
+      .replace(/^[A-Za-z_][A-Za-z0-9_]*=\S*\s+/, "")
+      // `npx -c 'npm test'`, `env -S 'npm test'`: the payload is the command that runs (as upstream aae56ca)
+      // Only a simple payload is unwrapped: `npx -c 'npm test; true'` exits with the last command's
+      // status, so a compound payload is no attributable check (Codex review).
+      .replace(/^(npx\s+(-c|--call)|env\s+(-S|--split-string))(\s+|=)('([^';|&\n$`]*)'|"([^";|&\n$`]*)")\s*$/, "$6$7")
+      .replace(/^(pnpm|yarn)\s+exec\s+/, "")
+      .replace(/^(env|time|command\s+--)\s+/, "")
+      .replace(/^g?timeout\s+((-k|-s|--kill-after|--signal)\s+\S+\s+|-\S+\s+)*\S+\s+/, "")
+      .replace(/^npx\s+((--no-install|--yes|-y)\s+)*/, "")
+      .replace(/^\S*\/(?=[A-Za-z0-9_.-]+(\s|$))/, ""); // ./node_modules/.bin/tsc -> tsc
   }
-  if (quote !== null) return null;
-  if (started) words.push(word);
-  return words;
-}
-
-interface Wrapper {
-  flags?: readonly string[];
-  values?: readonly string[];
-  payloads?: readonly string[];
-  duration?: boolean;
-}
-
-const TIMEOUT: Wrapper = {
-  flags: ["--preserve-status", "--foreground", "--verbose", "-v"],
-  values: ["-k", "--kill-after", "-s", "--signal"],
-  duration: true,
-};
-// Wrappers whose payload is a shell script (`npx -c` runs it through sh); `env -S` only splits words.
-const SHELL_PAYLOAD = new Set(["npx"]);
-const BASH_TIME: Wrapper = { flags: ["-p"] }; // the Bash keyword: only -p, and no GNU options
-const WRAPPERS = new Map<string, Wrapper>([
-  ["command", { flags: ["-p"] }],
-  ["env", {
-    flags: ["-i", "--ignore-environment"],
-    values: ["-u", "--unset", "-C", "--chdir"],
-    payloads: ["-S", "--split-string"],
-  }],
-  ["nice", { values: ["-n", "--adjustment"] }],
-  ["time", { flags: ["-p", "--portability", "-v", "--verbose", "-a", "--append"],
-    values: ["-f", "--format", "-o", "--output"] }],
-  ["timeout", TIMEOUT],
-  ["gtimeout", TIMEOUT],
-  ["npx", {
-    flags: ["--no-install", "--yes", "-y", "--quiet", "-q"],
-    values: ["-p", "--package", "-w", "--workspace"],
-    payloads: ["-c", "--call"],
-  }],
-]);
-const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
-
-/** Remove known wrappers and their operands without interpreting a shell. */
-interface Payloads { shell: string[]; argv: boolean; query: boolean }
-const newPayloads = (): Payloads => ({ shell: [], argv: false, query: false });
-function normalizeSegment(seg: string, payloads: Payloads = newPayloads()): string {
-  let words = shellWords(seg) ?? [];
-  let first = true; // only the segment's own first program can be the Bash `time` keyword
-  let assignments = true; // NAME=value words are environment only for the shell and for env
-  while (words.length > 0) {
-    let i = 0;
-    while (assignments && i < words.length && ASSIGNMENT.test(words[i]!)) i++;
-    const program = words[i++] ?? "";
-    const name = program.slice(program.lastIndexOf("/") + 1);
-    if (!name || /\s/.test(name)) return "";
-    if ((name === "pnpm" || name === "yarn") && words[i] === "exec") {
-      words = words.slice(i + 1);
-      continue;
-    }
-
-    // A bare `time` in a Bash tool call is the shell keyword, which takes only -p: `time -f %e npm test`
-    // runs `-f` and never npm. Only a pathed program is GNU time (Codex review of #552).
-    const wrapper = first && name === "time" && program === "time" ? BASH_TIME : WRAPPERS.get(name);
-    first = false;
-    // `nice -n 5 CI=1 npm test` asks nice to run a program named `CI=1` (Codex review of #552).
-    assignments = name === "env";
-    // One shell word stays one token (Codex reviews of #552): whitespace inside a word becomes a NUL,
-    // which neither \s nor the check patterns' word boundary accept, so `npm 'run typecheck'` is no
-    // check while `node --test 'my test.mjs'` and `tsc -p 'my project'` still are.
-    if (!wrapper) return [name, ...words.slice(i)].map((w) => w.replace(/\s/g, "\u0000")).join(" ");
-
-    let payload: string | undefined;
-    while (i < words.length && words[i]!.startsWith("-")) {
-      const token = words[i++]!;
-      if (token === "--") break;
-      if (wrapper.flags?.includes(token)) continue;
-      const match = (opt: string) => token === opt
-        || (opt.startsWith("--") ? token.startsWith(`${opt}=`) : token.startsWith(opt));
-      const payloadOption = wrapper.payloads?.find(match);
-      const option = payloadOption ?? wrapper.values?.find(match);
-      // Includes command -v/-V and wrapper help/version queries: a lookup, never a check or an edit.
-      if (!option) { payloads.query = true; return ""; }
-      const value = token === option ? words[i++] : token.slice(option.length + (option.startsWith("--") ? 1 : 0));
-      if (!value) return "";
-      if (payloadOption) { payload = value; break; }
-    }
-
-    if (payload !== undefined) {
-      // A script that runs (see classifyCommand), or argv words such as `env -S` where `>` is literal.
-      if (SHELL_PAYLOAD.has(name)) {
-        payloads.shell.push(payload);
-        // A single command with plain redirects (`npx -c 'npm test > log'`, `tsc --noEmit 2>log`) is
-        // still that command; anything compound or expanding has no attributable outcome.
-        const bare = payload.replace(/\d*>{1,2}(?:&\d+|\s*[^\s;&|<>$`]+)/g, " ");
-        if (/[;&|\n$`<>]/.test(bare) || i !== words.length) return "";
-        words = shellWords(payload) ?? [];
-      } else {
-        // `env -S 'cp source' dest` splits the payload into words and appends the rest; nothing in it
-        // is shell syntax, so `>` there is a literal argument.
-        payloads.argv = true;
-        // GNU env -S expands ${NAME}: an unknown argument earns no check.
-        const split = payload.includes("$") ? null : shellWords(payload);
-        if (split === null) return "";
-        words = [...split, ...words.slice(i)];
-      }
-    } else {
-      if (wrapper.duration && !/^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[smhd]?$/.test(words[i++] ?? "")) return "";
-      words = words.slice(i);
-    }
-  }
-  return "";
+  return s;
 }
 
 function object(v: unknown): JsonObject | null {
@@ -406,11 +264,6 @@ export function classifyCommand(command: string): {
   mutationSegment: number | null;
   /** Every mutating segment's index, in order. */
   mutationSegments: number[];
-  /**
-   * Mutating segments whose edit may have happened even when the command failed: a wrapper script
-   * (`npx -c 'cp a b && npm test'`) can edit and then fail on a later inner step (Codex review of #552).
-   */
-  stickyMutations: number[];
   /** Per segment: whether it runs whatever earlier segments returned. */
   unconditional: boolean[];
   /** Where the last mutating segment sits relative to the check segments (null when nothing mutates). */
@@ -422,7 +275,7 @@ export function classifyCommand(command: string): {
     // still counts as an edit (`cat > src/a.ts <<EOF ...`), after anything it might have checked.
     const mutates = MUTATING_BASH.some((re) => re.test(command));
     return { kinds: [], checkSegments: [], segmentCount: 1, attribution: "none", mutates,
-      mutationSegment: mutates ? 0 : null, mutationSegments: mutates ? [0] : [], stickyMutations: [],
+      mutationSegment: mutates ? 0 : null, mutationSegments: mutates ? [0] : [],
       mutationPosition: mutates ? "after-checks" : null, unconditional: [true] };
   }
   const segments = split.segments;
@@ -432,47 +285,18 @@ export function classifyCommand(command: string): {
   let lastCheck = -1;
   let lastMutation = -1;
   const mutationSegments: number[] = [];
-  const stickyMutations: number[] = [];
   segments.forEach((raw, i) => {
-    const payloads = newPayloads();
-    const seg = normalizeSegment(raw, payloads);
-    const shellText = unquoted(withoutAssignments(raw)); // what the outer shell itself interprets
-    // A help or version flag anywhere makes a checker invocation a query, also after `--` (`npm test --
-    // --help` prints vitest's usage and exits 0). The price is that `--grep --help` earns no check: a
-    // missed check is safe, a credited one that never ran is not. Other programs are queries only with
-    // a long --help/--version anywhere or a lone short flag, so `cp -v a b` still copies.
-    const query = CHECK_TOOL.test(seg) ? INFO_ONLY.test(seg)
-      : /(^|\s)(--help|--version)(\s|$)/.test(seg) || /^\S+\s+(-v|-V|-h)$/.test(seg);
-    // `npx -c '<script>'` runs a shell script: classify it with the top-level redirect rules
-    // (`npx -c 'npm test > log'` edits nothing). Any edit in it counts, conditional ones included: the
-    // outer exit status cannot tell which inner branch ran, and an edit that may have happened must
-    // never let an earlier green check pass as verifying it. `env -S 'sed -i …'` runs its words
-    // directly: only the executed program can edit, and a `>` there is literal. Codex reviews of #552.
-    const shellPayloadMutates = payloads.shell.some((p) => classifyCommand(p).mutates);
-    if (shellPayloadMutates) stickyMutations.push(i);
-    const mutation = (isMutation: boolean) => {
-      if (!isMutation) return;
-      lastMutation = i;
-      mutationSegments.push(i);
-    };
-    // A lookup (`command -v patch`) or query runs no check, and its operands are no edit; only the
-    // outer shell's own redirect can still write (`env -S 'printf %s' --help > src/m.ts`).
-    if (payloads.query || query) {
-      mutation(shellPayloadMutates || MUTATING_BASH[REDIRECT]!.test(shellText));
-      return;
-    }
-    const payloadMutates = shellPayloadMutates || (payloads.argv && ARGV_MUTATION.test(seg));
+    const seg = normalizeSegment(raw);
     let hit = false;
+    if (INFO_ONLY.test(seg)) return; // neither a check nor an edit
     if (TYPECHECK.some((re) => re.test(seg))) { kinds.push("typecheck"); checkSegments.push(i); hit = true; }
     if (TESTS.some((re) => re.test(seg))) { kinds.push("tests"); checkSegments.push(i); hit = true; }
     if (hit) {
       checkSegmentCount++;
       lastCheck = i;
-    } else {
-      // Only a recognized check's redirect is exempt (`npm test > log`); any other program writing
-      // through a redirect edits, checker binaries included (`env -S 'node -p' 42 > src/v.ts`).
-      // Leading assignments are environment, not commands: `TMPDIR=/tmp/patch echo ok` edits nothing.
-      mutation(payloadMutates || MUTATING_BASH.some((re) => re.test(shellText)));
+    } else if (!CHECK_TOOL.test(seg) && MUTATING_BASH.some((re) => re.test(unquoted(seg)))) {
+      lastMutation = i; // `echo x > src/a.ts` mutates; `npm test > log` is a check, not an edit
+      mutationSegments.push(i);
     }
   });
   // A pipe hides the check's exit status (`npm test | tail` exits with tail's status); so do `;`,
@@ -487,7 +311,7 @@ export function classifyCommand(command: string): {
   // `&&` or `||` runs only conditionally (Codex review).
   const unconditional = split.before.map((sep, i) => i === 0 || sep === ";" || sep === "&" || sep === "\n");
   return { kinds, checkSegments, segmentCount: segments.length, attribution, mutates,
-    mutationSegment: mutates ? lastMutation : null, mutationSegments, stickyMutations, mutationPosition, unconditional };
+    mutationSegment: mutates ? lastMutation : null, mutationSegments, mutationPosition, unconditional };
 }
 
 /** Outcome of a finished pi bash tool call; pi appends `Command exited with code N` on failure. */
@@ -553,7 +377,6 @@ export function createVerificationTelemetry() {
             }
             if (c.mutationSegment !== null) {
               pendingMutations.set(id, { segments: c.mutationSegments, positions: c.mutationSegments.map(at),
-                sticky: c.stickyMutations,
                 segmentCount: c.segmentCount, attribution: c.attribution, unconditional: c.unconditional });
             }
           }
@@ -574,7 +397,7 @@ export function createVerificationTelemetry() {
           let at: number | null = null;
           for (const [i, segment] of m.segments.entries()) {
             if (!segmentRan(segment, m.unconditional, m.attribution, ev["isError"])) continue;
-            if (ev["isError"] !== false && segment === m.segmentCount - 1 && !m.sticky.includes(segment)) continue;
+            if (ev["isError"] !== false && segment === m.segmentCount - 1) continue;
             at = m.positions[i]!;
           }
           if (at !== null) {
@@ -661,7 +484,6 @@ export function summarizeNdjson(text: string): VerificationSummary {
   return t.summary();
 }
 
-// Standalone compatibility entry point: tsx verification-telemetry.ts <pi-events.ndjson>
 function invokedDirectly(): boolean {
   // Canonical paths: through a symlink (macOS /tmp -> /private/tmp) argv[1] keeps the invoked path
   // while import.meta.url names the physical file (Codex review of #552).
@@ -672,6 +494,8 @@ function invokedDirectly(): boolean {
     return false;
   }
 }
+
+// Standalone entry point: tsx scripts/pi-verification-telemetry.ts <pi-events.ndjson>
 if (invokedDirectly()) {
   const args = process.argv.slice(2);
   if (args.length !== 1) {
