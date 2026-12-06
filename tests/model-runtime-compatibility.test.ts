@@ -506,6 +506,11 @@ describe("architecture family table", () => {
           `first = second = TEXT_MODEL_MAP\nsecond["Qwen4MoeForConditionalGeneration"] = "qwen"\n`,
       ],
       [
+        "the map stored under a subscript target after an inline else (Codex r4)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+          `maps = {}\nif False: pass\nelse: maps["text"] = TEXT_MODEL_MAP\nmaps["text"]["Qwen4MoeForConditionalGeneration"] = "qwen"\n`,
+      ],
+      [
         "the map stored under a subscript target (INFER-546)",
         textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `maps = {}\nmaps["text"] = TEXT_MODEL_MAP\n`,
       ],
@@ -542,6 +547,9 @@ describe("architecture family table", () => {
       ["a construction in a lambda's default argument (Codex r3)", GOOD_ARM.replace(CALL, "auto factory = [](std::unique_ptr<common_speculative_impl_draft_mtp> p = std::make_unique<::common_speculative_impl_draft_mtp>()) {};")],
       ["a spliced string in a directive (Codex r3)", GOOD_ARM.replace(CALL, `#define NOTE "x\\\\\n${CALL}"`)],
       ["a digit separator and quote in a directive (Codex r3)", GOOD_ARM.replace(`${CALL}\n                break;`, `#define COST 1'000, "don't /*"\n                break; /* fallback */\n                ${CALL}`)],
+      ["a construction in a named function's default argument (Codex r4)", GOOD_ARM.replace(CALL, "void install(std::unique_ptr<common_speculative_impl_draft_mtp> p = std::make_unique<::common_speculative_impl_draft_mtp>());")],
+      ["an if whose statement boundary is under #ifdef (Codex r4)", GOOD_ARM.replace(CALL, `if (enabled)\n#ifdef LOGGING\n                log();\n#endif\n                ${CALL}`)],
+      ["a line comment spliced by a backslash before trailing whitespace (Codex r4)", GOOD_ARM.replace(CALL, `// spliced \\ \t\n${CALL}`)],
       ["a case label under the preprocessor before an unguarded construction", GOOD_ARM.replace("case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {", "#ifdef GGML_USE_MTP\n            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:\n#endif\n            {")],
     ])("fails closed on %s", (_label, arm) => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
@@ -584,6 +592,16 @@ describe("architecture family table", () => {
       const arm = GOOD_ARM.replace(CALL, `(void) ${"(".repeat(depth)}0${")".repeat(depth)};\n                ${CALL}`);
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
       sources["common/speculative.cpp"] = sources["common/speculative.cpp"]!.replace(GOOD_ARM, arm);
+      const started = Date.now();
+      expect(qwen4Result(sources).reasons).toEqual([]);
+      expect(Date.now() - started).toBeLessThan(2000);
+    });
+
+    it("checks many unevaluated layer queries in one requires body in linear time (Codex r4)", () => {
+      const read = "n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));";
+      const queries = "llama_model_n_layer_nextn(m); ".repeat(20000);
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["common/speculative.cpp"] = sources["common/speculative.cpp"]!.replace(read, `(void) requires { ${queries}};\n    ${read}`);
       const started = Date.now();
       expect(qwen4Result(sources).reasons).toEqual([]);
       expect(Date.now() - started).toBeLessThan(2000);

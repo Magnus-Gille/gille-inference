@@ -8,8 +8,10 @@
  * direct call in an expression context, a module-level dict literal read through plain-name
  * aliases) and refuses every other form, so an unusual but valid source fails the gate rather
  * than an unusual invalid one passing it. The C++ lexer marks a whole source opaque (nothing is
- * proven from it) on a backslash-newline splice anywhere, or an apostrophe or backslash in a
- * directive; constructions count only in a call's argument list or at statement level. A refusal
+ * proven from it) on a backslash-newline splice anywhere (whitespace before the newline included),
+ * or an apostrophe or backslash in a directive. A case arm with any preprocessor-conditional code
+ * proves nothing, and constructions count only at statement level or in the argument list of a
+ * call that cannot be read as a declaration. A refusal
  * on real sources is fixed by widening the accepted form deliberately, with a test.
  */
 
@@ -68,7 +70,8 @@ export function lexCpp(source: string): CppTokens {
   // backslash-newline splice anywhere (it can continue a comment or string onto code), or an
   // apostrophe or backslash in a directive (char literals, digit separators, escapes), makes the
   // whole source opaque: no structural check may be proven from it.
-  if (/\\\r?\n/.test(source)) tokens.opaque = true;
+  // Compilers also accept horizontal whitespace between the backslash and the newline.
+  if (/\\[ \t\f\v]*\r?\n/.test(source)) tokens.opaque = true;
   // One entry per open #if: whether the current branch is compiled out.
   const conditionals: { inactive: boolean }[] = [];
   const inactive = () => conditionals.some((c) => c.inactive);
@@ -319,36 +322,74 @@ function matchingOpener(tokens: Token[], close: number, lower: number): number {
 }
 
 /**
- * True when token `k` sits inside an unevaluated operand: an enclosing `(` right after
- * `decltype`, `sizeof`, ... at any depth, or an enclosing requires-expression body. Every enclosing
- * bracket from `k` back to `lower` is examined, so braces or statements earlier in the same
- * operand (a braced initializer, a lambda body) cannot hide the unevaluated context (INFER-546).
+ * For each token of `range`, whether it sits inside an unevaluated operand: an enclosing `(` right
+ * after `decltype`, `sizeof`, ... at any depth, or an enclosing requires-expression body. Every
+ * enclosing bracket counts, so braces or statements earlier in the same operand (a braced
+ * initializer, a lambda body) cannot hide the unevaluated context. One forward pass keeps a check
+ * linear in the range (INFER-546).
  */
-function unevaluated(tokens: Token[], k: number, lower = 0): boolean {
-  let depth = 0;
-  for (let j = k - 1; j >= lower; j--) {
-    const t = tokens[j]!.text;
-    if (CLOSERS.has(t)) {
-      depth++;
-      continue;
-    }
-    if (!OPENERS.has(t)) continue;
-    if (depth > 0) {
-      depth--;
-      continue;
-    }
-    const before = tokens[j - 1]?.text ?? "";
-    if (t === "(" && UNEVALUATED.has(before)) return true;
-    if (t === "{") {
-      if (before === "requires") return true;
-      if (before === ")") {
-        const open = matchingOpener(tokens, j - 1, lower);
-        if (open > 0 && tokens[open - 1]!.text === "requires") return true;
+function unevaluatedFlags(tokens: Token[], range: TokenRange): Uint8Array {
+  const flags = new Uint8Array(Math.max(0, range.end - range.start));
+  const stack: Array<{ index: number; unevaluated: boolean }> = [];
+  /** Opener index of the bracket closed by the token at each index (only `)` is looked up). */
+  const openerOf = new Map<number, number>();
+  for (let k = range.start; k < range.end; k++) {
+    const inside = stack.length > 0 && stack[stack.length - 1]!.unevaluated;
+    flags[k - range.start] = inside ? 1 : 0;
+    const t = tokens[k]!.text;
+    if (OPENERS.has(t)) {
+      const before = k > range.start ? tokens[k - 1]!.text : "";
+      let own = t === "(" && UNEVALUATED.has(before);
+      if (t === "{") {
+        if (before === "requires") own = true;
+        else if (before === ")") {
+          const open = openerOf.get(k - 1);
+          if (open !== undefined && open > range.start && tokens[open - 1]!.text === "requires") own = true;
+        }
       }
+      stack.push({ index: k, unevaluated: inside || own });
+    } else if (CLOSERS.has(t) && stack.length > 0) {
+      openerOf.set(k, stack.pop()!.index);
     }
   }
-  return false;
+  return flags;
 }
+
+/**
+ * True when the `(` at `k` opens the argument list of a call that cannot be read as a declaration
+ * (INFER-546). The callee is a name, or a template-id `name<...>`, optionally qualified, reached
+ * through `.`/`->` or standing where an expression starts. A type-like token before it (a name such
+ * as `void`, `>`, `*`, `&`, `)`, `]`) could make the parentheses a parameter list, whose default
+ * arguments are not evaluated, so those are refused (failing closed on a few real expressions).
+ */
+function callArgumentList(tokens: Token[], k: number, lower: number): boolean {
+  let callee = k - 1;
+  if (callee < lower) return false;
+  if (tokens[callee]!.text === ">") {
+    let depth = 0;
+    for (; callee >= lower; callee--) {
+      const t = tokens[callee]!.text;
+      if (t === ">") depth++;
+      else if (t === "<" && --depth === 0) break;
+      else if (t === ";" || t === "{" || t === "}") return false;
+    }
+    callee--;
+  }
+  const name = tokens[callee];
+  if (callee < lower || name === undefined || name.kind !== "name"
+    || CONTROL_KEYWORDS.has(name.text) || UNEVALUATED.has(name.text) || EXPRESSION_INTRODUCERS.has(name.text)) return false;
+  let j = callee;
+  while (j - 2 >= lower && tokens[j - 1]!.text === "::" && tokens[j - 2]!.kind === "name") j -= 2;
+  if (j - 1 >= lower && tokens[j - 1]!.text === "::") j--;
+  if (j - 1 < lower) return true; // at the arm's start: a statement start
+  const before = tokens[j - 1]!;
+  if (before.text === "." || before.text === "->") return true;
+  if (before.kind === "name") return EXPRESSION_INTRODUCERS.has(before.text);
+  return !DECLARATOR_BEFORE.has(before.text);
+}
+
+/** Tokens that can end a type, so a name after them may be declared rather than called. */
+const DECLARATOR_BEFORE = new Set([">", "*", "&", "&&", ")", "]", "::"]);
 
 /**
  * True when the arm evaluates `std::make_unique<className>(...)` unconditionally (INFER-546):
@@ -378,6 +419,10 @@ export function armConstructs(tokens: Token[], arm: TokenRange, className: strin
   const frames: Frame[] = [root];
   const blockFrame = (): Frame => frames[frames.length - 1]!.stmt!;
   let statementStart = true;
+  // A preprocessor conditional anywhere in the arm can remove a `;` or `}` that the scan would
+  // read as a statement boundary, so such an arm proves nothing (INFER-546).
+  for (let k = arm.start; k < arm.end; k++) if (tokens[k]!.conditional) return false;
+  let flags: Uint8Array | null = null;
   for (let k = arm.start; k < arm.end; k++) {
     const t = tokens[k]!;
     const top = frames[frames.length - 1]!;
@@ -391,11 +436,9 @@ export function armConstructs(tokens: Token[], arm: TokenRange, className: strin
         frames.push(frame);
         statementStart = true;
       } else {
-        // Only a call's argument list (after a callee name or a template's `>`) is an evaluated
-        // context; a lambda's or declaration's parameter list (default arguments) is not.
-        const prevToken = k > arm.start ? tokens[k - 1]! : undefined;
-        const argumentList = t.text === "(" && !UNEVALUATED.has(prev) && prevToken !== undefined
-          && ((prevToken.kind === "name" && !CONTROL_KEYWORDS.has(prev)) || prev === ">");
+        // Only a call's argument list is an evaluated context; a lambda's or declaration's
+        // parameter list (default arguments) is not.
+        const argumentList = t.text === "(" && callArgumentList(tokens, k, arm.start);
         frames.push({ block: false, ok: top.ok && argumentList && !t.conditional, tainted: false, inReturn: false, stmt: top.stmt });
         statementStart = false;
       }
@@ -434,7 +477,10 @@ export function armConstructs(tokens: Token[], arm: TokenRange, className: strin
       continue;
     }
     const length = constructionAt(tokens, k, className);
-    if (length > 0 && top.ok && !stmt.tainted && !unevaluated(tokens, k, arm.start)) return true;
+    if (length > 0 && top.ok && !stmt.tainted) {
+      flags ??= unevaluatedFlags(tokens, arm);
+      if (flags[k - arm.start] === 0) return true;
+    }
   }
   return false;
 }
@@ -475,6 +521,7 @@ const CALL_CONTEXT = new Set([
 
 /** True when `range` of `tokens` contains an unconditional, evaluated call `callee(` used as an expression. */
 export function hasCall(tokens: Token[], range: TokenRange, callee: string): boolean {
+  let flags: Uint8Array | null = null;
   for (let k = range.start; k < range.end; k++) {
     const t = tokens[k]!;
     if (t.kind !== "name" || t.text !== callee || t.conditional || tokens[k + 1]?.text !== "(") continue;
@@ -487,7 +534,8 @@ export function hasCall(tokens: Token[], range: TokenRange, callee: string): boo
       if (open < 0 || (before !== undefined && before.kind === "name"
         && !CONTROL_KEYWORDS.has(before.text) && !EXPRESSION_INTRODUCERS.has(before.text))) continue;
     } else if (!CALL_CONTEXT.has(prev.text)) continue;
-    if (!unevaluated(tokens, k, range.start)) return true;
+    flags ??= unevaluatedFlags(tokens, range);
+    if (flags[k - range.start] === 0) return true;
   }
   return false;
 }
@@ -610,6 +658,13 @@ function writesThrough(tokens: Token[], k: number, start: number): boolean {
   return false;
 }
 
+/** Python's hard keywords: never an assignment target. */
+const PYTHON_KEYWORDS = new Set([
+  "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del",
+  "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal",
+  "not", "or", "pass", "raise", "return", "try", "while", "with", "yield",
+]);
+
 interface AssignmentChain {
   /** Top-level `=` positions on the logical line, in order. */
   equals: number[];
@@ -636,7 +691,9 @@ function assignmentChain(tokens: Token[], start: number): AssignmentChain {
   let from = start;
   for (const [index, eq] of equals.entries()) {
     const head = tokens[from];
-    const plain = head?.kind === "name" && (eq === from + 1 || (index === 0 && tokens[from + 1]?.text === ":"));
+    // `else: x = ...` is a compound-statement header, not an annotated target (INFER-546).
+    const plain = head?.kind === "name" && !PYTHON_KEYWORDS.has(head.text)
+      && (eq === from + 1 || (index === 0 && tokens[from + 1]?.text === ":"));
     targets.push(plain ? head.text : null);
     if (!plain && badAt === Infinity) badAt = eq;
     from = eq + 1;
