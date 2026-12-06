@@ -21,6 +21,8 @@ let runningModels: Array<{ model: string; state: string }> = [];
 let runningDelayMs = 0;
 let holdNextChat = false;
 let releaseHeldChat: (() => void) | null = null;
+let heldChatClosed: Promise<void> = Promise.resolve();
+let signalHeldChatClosed: (() => void) | null = null;
 let firstChatForwarded: Promise<void> = Promise.resolve();
 let signalFirstChatForwarded: (() => void) | null = null;
 let memory: HostMemoryReadResult = { ok: true, memory: snapshot(100, 10) };
@@ -59,6 +61,10 @@ function startUpstream(): Promise<void> {
         holdNextChat = false;
         signalFirstChatForwarded?.();
         signalFirstChatForwarded = null;
+        // Bind this socket to the resolver of the test that held it, so a later test's promise
+        // cannot be resolved by an earlier socket closing.
+        const signalClosed = signalHeldChatClosed;
+        req.socket.once("close", () => signalClosed?.());
         await new Promise<void>((resolve) => {
           releaseHeldChat = resolve;
         });
@@ -154,6 +160,9 @@ beforeEach(() => {
   runningDelayMs = 0;
   holdNextChat = false;
   releaseHeldChat = null;
+  heldChatClosed = new Promise<void>((resolve) => {
+    signalHeldChatClosed = resolve;
+  });
   firstChatForwarded = new Promise<void>((resolve) => {
     signalFirstChatForwarded = resolve;
   });
@@ -261,6 +270,71 @@ describe("HTTP chat host-memory admission (#350)", () => {
     });
   });
 
+  const otherChat = (port: number) => fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${adminKey}` },
+    body: JSON.stringify({ model: "other", messages: [{ role: "user", content: "hi" }], max_tokens: 8 }),
+  });
+
+  it("debits a start in flight until the backend answers it (INFER-352 start lease)", async () => {
+    // 110 GiB usable: big (60 + 12 reserve) fits, other (40 + 12) fits, both together do not.
+    memory = { ok: true, memory: snapshot(200, 110) };
+    holdNextChat = true;
+    await withGateway({ HOMESERVER_HOST_MEMORY_ADMISSION: "enforce", ...BUDGETS }, async (port) => {
+      const first = chat(port, "big");
+      try {
+        await firstChatForwarded;
+        // /running does not show big yet; only its lease says a start is under way.
+        const second = await otherChat(port);
+        expect(second.status).toBe(503);
+        expect((await second.json() as { error: { code: string } }).error.code).toBe("insufficient_memory");
+      } finally {
+        releaseHeldChat?.();
+      }
+      expect((await first).status).toBe(200);
+      // The backend answered big: its lease is released and other now fits.
+      expect((await otherChat(port)).status).toBe(200);
+    });
+    expect(logs.find((r) => r["outcome"] === "refuse")).toMatchObject({
+      reason: "insufficient_memory",
+      leaseDebitBytes: 60 * 1024 ** 3,
+    });
+  });
+
+  it("keeps the lease when the call fails after dispatch, since the start may be queued (INFER-352)", async () => {
+    memory = { ok: true, memory: snapshot(200, 110) };
+    holdNextChat = true;
+    await withGateway({ HOMESERVER_HOST_MEMORY_ADMISSION: "enforce", ...BUDGETS }, async (port) => {
+      const gone = new AbortController();
+      const first = fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${ownerKey}` },
+        body: JSON.stringify({ model: "big", messages: [{ role: "user", content: "hi" }], max_tokens: 8 }),
+        signal: gone.signal,
+      }).catch(() => null);
+      try {
+        await firstChatForwarded;
+        // The client leaves after dispatch: the gateway aborts its fetch, but llama-swap may already
+        // be starting big, so another model must still be refused.
+        gone.abort();
+        await first;
+        // Wait until the gateway's own upstream call has been torn down (the fake backend sees its
+        // request close), so the gateway has handled the rejection before the next admission.
+        await heldChatClosed;
+        await new Promise((resolve) => setImmediate(resolve));
+        const refused = await otherChat(port);
+        expect(refused.status).toBe(503);
+        expect((await refused.json() as { error: { code: string } }).error.code).toBe("insufficient_memory");
+        // Once /running shows big ready, its lease is retired and other fits again.
+        runningModels = [{ model: "big", state: "ready" }];
+        memory = { ok: true, memory: snapshot(200, 110) };
+        expect((await otherChat(port)).status).toBe(200);
+      } finally {
+        releaseHeldChat?.();
+      }
+    });
+  });
+
   it("repeated refusals do not leak admission slots", async () => {
     await withGateway({ HOMESERVER_HOST_MEMORY_ADMISSION: "enforce", ...BUDGETS }, async (port) => {
       for (let i = 0; i < 6; i++) {
@@ -308,6 +382,56 @@ describe("MCP ask host-memory admission (#350)", () => {
       }
       expect(chatCalls).toBe(0);
       expect(lookupKey(k.plaintextKey)!.creditsUsed).toBe(0);
+      expect(controller.snapshot().inflight).toBe(0);
+    } finally {
+      delete process.env["HOMESERVER_HOST_MEMORY_ADMISSION"];
+      delete process.env["HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB"];
+    }
+  });
+
+  it("a plain ask whose client left during admission is not dispatched and leaves no lease (INFER-352)", async () => {
+    process.env["HOMESERVER_HOST_MEMORY_ADMISSION"] = "enforce";
+    process.env["HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB"] = "big=60";
+    const { vi } = await import("vitest");
+    vi.resetModules();
+    const { loadConfig } = await import("../src/homeserver/config.js");
+    const { runChatCompletion } = await import("../src/homeserver/mcp.js");
+    const { AdmissionController } = await import("../src/homeserver/admission.js");
+    const { StartLeaseRegistry } = await import("../src/homeserver/host-memory-admission.js");
+    const { lookupKey, mintKey } = await import("../src/homeserver/keystore.js");
+    try {
+      memory = { ok: true, memory: snapshot(200, 190) };
+      const k = mintKey({ alias: "hostmem-mcp-gone", tier: "guest", creditLimit: 1_000_000 }, DEFAULTS);
+      const rec = lookupKey(k.plaintextKey)!;
+      const controller = new AdmissionController({ maxInflight: 2, ownerQueueMaxMs: 1000, retryAfterAtCapSeconds: 2 });
+      const leases = new StartLeaseRegistry();
+      const gone = new AbortController();
+      const r = await runChatCompletion(
+        {
+          alias: rec.alias,
+          tier: rec.tier,
+          modelAllowList: rec.modelAllowList,
+          limits: { rpm: rec.rpm, tpm: rec.tpm, dailyTokenBudget: rec.dailyTokenBudget },
+          maxParallel: rec.maxParallel,
+          keyHash: rec.keyHash,
+          creditLimit: rec.creditLimit,
+        },
+        loadConfig(),
+        controller,
+        { inc: () => {}, dec: () => {}, current: () => 0 },
+        { model: "big", messages: [{ role: "user", content: "hi" }], maxTokens: 8, clientClosed: gone.signal },
+        {
+          leases,
+          // The client leaves while residency is being observed.
+          getRunning: async () => { gone.abort(); return []; },
+          readMemory: async () => memory,
+          log: () => {},
+        },
+      );
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.code).toBe("client_closed");
+      expect(chatCalls).toBe(0);
+      expect(leases.size).toBe(0);
       expect(controller.snapshot().inflight).toBe(0);
     } finally {
       delete process.env["HOMESERVER_HOST_MEMORY_ADMISSION"];

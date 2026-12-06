@@ -1039,10 +1039,24 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    that model releases; a peak start budget is not such a bound, so an unknown residency or a resident
    model without a declared reclaim estimate gives no credit. Concurrent starts (INFER-352): the full
    budget of every *other* model the snapshot shows `starting` is debited (`inFlightDebitBytes`).
-   Starts admitted concurrently or queued, which `/running` does not show yet, are not covered until
-   the start-lease follow-up lands (ADR-008). The two observations (residency,
-   then host memory) share one 750 ms deadline, because the check runs while the request holds an
-   admission slot; an expired observation is cancelled and counts as unavailable. A caller that
+   Starts this gateway admitted that `/running` does not show yet hold a per-request *start lease*
+   whose model budget is debited too (`leaseDebitBytes`, part of `inFlightDebitBytes`; ADR-008;
+   held leases not debited because their model shows `ready` are logged as `suppressedLeaseBytes`,
+   and the residency recheck as `revalidation`). One
+   decision mutex covers the observations, the decision and lease creation. A lease ends when the
+   backend answers the request (or the request leaves before dispatch; a call that fails after
+   dispatch keeps it, since the start may be queued) or at the call timeout plus 30 s; a lease
+   is not debited while `/running` shows its model `starting` or `ready`. Internal starters (code loop, orchestrator,
+   review cascade, admin model load) take no lease yet. In `enforce`, a concurrent start of a model without
+   a declared budget refuses with `503 insufficient_memory` (`inflight_budget_unknown`) until it
+   finishes. The wait for the decision mutex and the observations (residency, host memory, and a
+   residency recheck before any eviction credit) share one 750 ms deadline, because the check runs
+   while the request holds an admission slot; an expired observation is cancelled and counts as
+   unavailable, and a request that cannot get the mutex in time is refused in `enforce` with
+   `503 insufficient_memory` (`admission_busy`, retry later) or let through with a lease in `shadow`.
+   Only residents still `ready` after the memory read earn eviction credit. Every forwarded request
+   holds a lease, including one for a model already `ready`, so a reload after an eviction stays
+   debited. A caller that
    disconnects during the observation is not forwarded. The shared log carries only the gateway's canonical
    model label (`unknown` for an id the trusted catalogue does not list), never the raw requested
    string. GTT counters are
