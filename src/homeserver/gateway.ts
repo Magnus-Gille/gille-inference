@@ -43,6 +43,7 @@ import {
   grantExistingChatModelToCustomerKeys,
   redeemInvite,
   reserveCredits,
+  creditsWouldFit,
   reconcileCredits,
   recordUsage as recordCreditUsage,
   recordKeyUse,
@@ -60,6 +61,7 @@ import {
 import { checkQuota, recordUsage, checkRateWindow, snapshotQuota, type QuotaLimits, type QuotaReservation } from "./quota.js";
 import { describeQuotaFailure, quotaScopeForPrincipal } from "./quota-error.js";
 import { estimateChatPromptTokens } from "./token-estimate.js";
+import { reserveCreditsAndQuota } from "./credit-quota-reservation.js";
 import { describeCreditBalance } from "./account-balance.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -1272,18 +1274,23 @@ async function admitAndMeterLogged(
   // the key is still under its limit; SQLite serializes the writes, so the cap holds under
   // concurrency. We reconcile reserve→real after the call. keyHash null = no credit row
   // (legacy static keys) → skip; those are uncapped by design.
+  //
+  // INFER-531: this early step is a read-only probe that keeps 402 ahead of the allow-list checks.
+  // The authoritative debit is made together with the quota reservation in ONE SQLite transaction
+  // (reserveCreditsAndQuota, below), so a quota refusal or a store fault never leaves a credit
+  // debit that a second, possibly failing, refund write would have to undo.
   const creditReserve = estTokens;
   let creditReserved = false;
-  if (principal.keyHash !== null && principal.creditLimit > 0) {
-    if (!reserveCredits(principal.keyHash, creditReserve).ok) {
-      lctx.status = 402;
-      lctx.outcome = "credits_exhausted";
-      lctx.errorClass = "credits_exhausted";
-      lctx.admission = "n/a";
-      sendError(res, makeError("credits_exhausted"));
-      return;
-    }
-    creditReserved = true;
+  const creditsExhausted = (): void => {
+    lctx.status = 402;
+    lctx.outcome = "credits_exhausted";
+    lctx.errorClass = "credits_exhausted";
+    lctx.admission = "n/a";
+    sendError(res, makeError("credits_exhausted"));
+  };
+  if (principal.keyHash !== null && principal.creditLimit > 0 && !creditsWouldFit(principal.keyHash, creditReserve)) {
+    creditsExhausted();
+    return;
   }
 
   // Unwind the credit reservation on any pre-inference rejection below (allow-list / quota /
@@ -1374,11 +1381,24 @@ async function admitAndMeterLogged(
         }
       }
 
-      // Quota. On success this returns a reservation handle (M1): the daily budget is debited
-      // atomically here, and the handle lets recordUsage() reconcile the exact event + daily delta.
-      const q = checkQuota(principal.alias, principal.limits, estTokens);
-      if (!q.ok) {
-        releaseReserve();
+      // Credits + quota in one transaction (INFER-531). On success this returns the quota
+      // reservation handle (M1): the daily budget is debited atomically here, and the handle lets
+      // recordUsage() reconcile the exact event + daily delta. A refusal leaves nothing debited.
+      const reserved = reserveCreditsAndQuota({
+        keyHash: principal.keyHash,
+        creditLimit: principal.creditLimit,
+        alias: principal.alias,
+        limits: principal.limits,
+        estTokens: creditReserve,
+      });
+      if (!reserved.ok && reserved.reason === "credits") {
+        // A concurrent request spent the remaining credits after the early probe.
+        creditsExhausted();
+        finishAdmissionTrace(lctx.outcome);
+        return { admitted: false as const };
+      }
+      if (!reserved.ok) {
+        const q = reserved.decision;
         const failure = describeQuotaFailure(q, estTokens, principal);
         lctx.status = 429;
         lctx.outcome = "rate_limited";
@@ -1399,7 +1419,8 @@ async function admitAndMeterLogged(
         return { admitted: false as const };
       }
 
-      reservation = q.reservation;
+      creditReserved = reserved.creditReserved;
+      reservation = reserved.decision.reservation;
 
       // Admission.
       const admitStart = Date.now();

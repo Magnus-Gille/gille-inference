@@ -84,13 +84,20 @@ function ensureSchema(db: Database.Database): void {
       PRIMARY KEY (alias, day)
     );
   `);
-  initializedDatabases.add(db);
+  // DDL run inside a caller's transaction is undone if that transaction rolls back (for example
+  // a refused reserveCreditsAndQuota), so only remember the schema once it is outside one.
+  if (!db.inTransaction) initializedDatabases.add(db);
 }
 
 function quotaDb(): Database.Database {
   const db = getDb();
   ensureSchema(db);
   return db;
+}
+
+/** Create the daily quota table, if needed, before a caller opens a transaction (INFER-531). */
+export function prepareQuotaStore(): void {
+  quotaDb();
 }
 
 export function dayKey(nowMs: number): string {
@@ -310,6 +317,18 @@ export function recordUsage(
        ON CONFLICT(alias, day) DO UPDATE SET tokens = tokens + excluded.tokens`
     )
     .run({ alias, day: dayKey(now), tokens: actualTokens });
+}
+
+/**
+ * Drop an admitted event from the in-memory RPM/TPM ring without touching the daily table. Only
+ * for a caller whose enclosing SQLite transaction (which held this event's daily reservation)
+ * failed to commit, so the daily debit was already rolled back (INFER-531).
+ */
+export function discardQuotaEvent(reservation: QuotaReservation): void {
+  const ring = windows.get(reservation.alias);
+  if (!ring) return;
+  const index = ring.findIndex((e) => e.id === reservation.eventId);
+  if (index >= 0) ring.splice(index, 1);
 }
 
 /** Test/ops hook: wipe all in-memory windows (daily table untouched). */
