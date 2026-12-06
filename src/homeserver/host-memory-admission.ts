@@ -512,12 +512,21 @@ const NOT_SENT_CODES: ReadonlySet<string> = new Set([
 ]);
 
 function provenNotSent(err: unknown): boolean {
-  const codeOf = (value: unknown): unknown => (value as { code?: unknown } | null)?.code;
-  const cause = (err as { cause?: unknown } | null)?.cause;
-  for (const code of [codeOf(err), codeOf(cause)]) {
-    if (typeof code === "string" && NOT_SENT_CODES.has(code)) return true;
-  }
-  return false;
+  // Walk the whole failure tree (cause chains and AggregateError.errors, e.g. one attempt per
+  // address). Release only if every leaf is a proven pre-send failure; a mixed or unknown tree
+  // keeps the lease, because one of its attempts may have reached the backend.
+  const seen = new Set<unknown>();
+  const visit = (node: unknown, depth: number): boolean => {
+    if (node === null || typeof node !== "object" || seen.has(node) || depth > 16) return false;
+    seen.add(node);
+    const errors = (node as { errors?: unknown }).errors;
+    if (Array.isArray(errors) && errors.length > 0) return errors.every((child) => visit(child, depth + 1));
+    const cause = (node as { cause?: unknown }).cause;
+    if (cause !== undefined && cause !== null) return visit(cause, depth + 1);
+    const code = (node as { code?: unknown }).code;
+    return typeof code === "string" && NOT_SENT_CODES.has(code);
+  };
+  return visit(err, 0);
 }
 
 /**
@@ -650,10 +659,14 @@ export async function admitHostMemoryWithLease(
 
     // A resident (or already starting) model needs no start. Count it, but skip the host reads and
     // the log line so steady-state traffic adds no per-request log volume.
-    if (residentStartState(running, model) !== null) {
+    const residentState = residentStartState(running, model);
+    if (residentState !== null) {
       const notNeeded = decideHostMemoryAdmission({ requestedModel: model, running, memory: null, config });
       bestEffort(() => recordHostMemoryAdmission(config.mode, notNeeded.outcome, notNeeded.reason));
-      return { rejection: null, lease: null };
+      // Joining a visible start still holds a lease: if the next snapshot is unavailable, the
+      // start's budget must stay debited until it is observed ready (or the lease expires).
+      // A ready model needs none, so the steady-state fast path stays lease-free.
+      return { rejection: null, lease: residentState === "starting" ? registry.acquire(model, ttlMs) : null };
     }
 
     let memory: HostMemorySnapshot | null = null;

@@ -714,6 +714,42 @@ describe("start leases (INFER-352, ADR-008)", () => {
     expect(resident.lease).toBeNull();
   });
 
+  it("a request joining a visible start holds a lease that survives an unavailable snapshot", async () => {
+    const leases = new StartLeaseRegistry();
+    const joined = await admitHostMemoryWithLease(conf("enforce"), "a", deps(leases, () => [{ model: "a", state: "starting" }], 85));
+    expect(joined.rejection).toBeNull();
+    expect(joined.lease).not.toBeNull();
+    // The next snapshot fails: a's start is still debited through the lease, so b does not fit.
+    const unavailable = { ...deps(leases, () => [], 85), getRunning: async () => { throw new Error("down"); } };
+    const b = await admitHostMemoryWithLease(conf("enforce"), "b", unavailable);
+    expect(b.rejection).toMatchObject({ code: "insufficient_memory" });
+    joined.lease!.release();
+    expect((await admitHostMemoryWithLease(conf("enforce"), "b", unavailable)).rejection).toBeNull();
+  });
+
+  it("dispatchHoldingLease releases only when every nested or aggregated failure is proven not sent", async () => {
+    const registry = new StartLeaseRegistry();
+    const take = () => registry.acquire("a", 60_000);
+    const refused = (): Error => Object.assign(new Error("refused"), { code: "ECONNREFUSED" });
+    const allRefused = Object.assign(new TypeError("fetch failed"), {
+      cause: Object.assign(new AggregateError([refused(), refused()], "all"), { code: "ECONNREFUSED" }),
+    });
+    await expect(dispatchHoldingLease(take(), async () => { throw allRefused; })).rejects.toThrow("fetch failed");
+    expect(registry.size).toBe(0);
+    const mixed = Object.assign(new TypeError("fetch failed"), {
+      cause: Object.assign(new AggregateError([refused(), Object.assign(new Error("reset"), { code: "ECONNRESET" })], "mixed"), { code: "ECONNREFUSED" }),
+    });
+    await expect(dispatchHoldingLease(take(), async () => { throw mixed; })).rejects.toThrow("fetch failed");
+    expect(registry.size).toBe(1);
+    const nested = Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("wrap"), { cause: refused() }) });
+    await expect(dispatchHoldingLease(take(), async () => { throw nested; })).rejects.toThrow("fetch failed");
+    expect(registry.size).toBe(1);
+    const cyclic: Record<string, unknown> = new Error("loop") as never;
+    cyclic.cause = cyclic;
+    await expect(dispatchHoldingLease(take(), async () => { throw cyclic; })).rejects.toThrow("loop");
+    expect(registry.size).toBe(2);
+  });
+
   it("dispatchHoldingLease releases on an answer or a pre-dispatch throw, never on a failed call", async () => {
     const registry = new StartLeaseRegistry();
     const take = () => registry.acquire("a", 60_000);

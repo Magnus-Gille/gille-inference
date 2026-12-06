@@ -61,7 +61,10 @@ function startUpstream(): Promise<void> {
         holdNextChat = false;
         signalFirstChatForwarded?.();
         signalFirstChatForwarded = null;
-        req.socket.once("close", () => signalHeldChatClosed?.());
+        // Bind this socket to the resolver of the test that held it, so a later test's promise
+        // cannot be resolved by an earlier socket closing.
+        const signalClosed = signalHeldChatClosed;
+        req.socket.once("close", () => signalClosed?.());
         await new Promise<void>((resolve) => {
           releaseHeldChat = resolve;
         });
@@ -319,7 +322,9 @@ describe("HTTP chat host-memory admission (#350)", () => {
         // request close), so the gateway has handled the rejection before the next admission.
         await heldChatClosed;
         await new Promise((resolve) => setImmediate(resolve));
-        expect((await otherChat(port)).status).toBe(503);
+        const refused = await otherChat(port);
+        expect(refused.status).toBe(503);
+        expect((await refused.json() as { error: { code: string } }).error.code).toBe("insufficient_memory");
         // Once /running shows big ready, its lease is retired and other fits again.
         runningModels = [{ model: "big", state: "ready" }];
         memory = { ok: true, memory: snapshot(200, 110) };

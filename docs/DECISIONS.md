@@ -158,9 +158,14 @@ implementation:
   would let a stranded lease skip the check for that model.
 - The lease debit skips a model `/running` shows `starting` (already debited statelessly) or
   `ready` (already allocated), and counts each model once.
+- A request for a model `/running` already shows `starting` also takes a lease, so the start stays
+  debited if the next snapshot is unavailable (Codex round 3 on #553). A `ready` model needs no
+  start and takes none, which keeps the steady-state path lease-free.
 - Holders release on the backend's HTTP answer or on any exit before dispatch (chat, SystemOne,
   MCP `ask`, tokenize), through `dispatchHoldingLease`. A failure that proves nothing was sent releases too (refused or unreachable connection, DNS
-  failure, connect timeout, invalid URL). A tokenizer redirect is received as an HTTP answer
+  failure, connect timeout, invalid URL). The classifier walks cause chains and
+  `AggregateError.errors` (one attempt per address) and releases only when every leaf is such a
+  failure; a mixed or unknown tree keeps the lease, since one attempt may have reached the backend. A tokenizer redirect is received as an HTTP answer
   (`redirect: "manual"`, never followed) and releases. Plain MCP `ask` and `tokenize` now get
   the client-close signal, so a caller that left during admission is not dispatched. A call that fails after
   dispatch in any other way (client gone, timeout, reset) keeps its lease until `ready` or the deadline, because llama-swap may
