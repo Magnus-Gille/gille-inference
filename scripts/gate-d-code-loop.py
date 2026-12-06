@@ -387,14 +387,9 @@ for tid in task_ids:
     tdir = os.path.join(TASKS, tid)
     if external:
         try:
+            # Also refuses a malformed `edit` list, on the digest-verified bytes, before remote work.
             task_meta = verify_external_task(Path(TASKS), ext_manifest, tid, include_holdout)
-            # The scope check needs `edit` as a list of paths; check it before any remote work, so a
-            # malformed task cannot abort grading after the code loop ran (Codex review of #552).
-            with open(os.path.join(TASKS, tid, "meta.json"), encoding="utf-8") as handle:
-                edit_targets = json.load(handle).get("edit")
-            if not isinstance(edit_targets, list) or not all(isinstance(e, str) for e in edit_targets):
-                raise ExternalCorpusError("meta.json 'edit' must be a list of paths")
-        except (ExternalCorpusError, OSError, ValueError) as error:
+        except (ExternalCorpusError, OSError) as error:
             print(f"FATAL[{tid}]: the external task failed its manifest check; no row written: {error}", file=sys.stderr)
             raise SystemExit(9)
     else:

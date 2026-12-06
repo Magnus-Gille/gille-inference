@@ -1059,7 +1059,12 @@ s.serve_forever()
     const { spawn } = await import("node:child_process");
     const gw = spawn("python3", [server, "x", join(root, TASK_A, "INSTRUCTION.md")], { stdio: ["ignore", "pipe", "inherit"] });
     try {
-      const port = await new Promise<string>((resolve) => gw.stdout!.once("data", (d) => resolve(String(d).trim())));
+      const port = await new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("stub gateway did not start within 10 s")), 10_000);
+        gw.once("error", (e) => { clearTimeout(timer); reject(e); });
+        gw.once("exit", (code) => { clearTimeout(timer); reject(new Error(`stub gateway exited (${code})`)); });
+        gw.stdout!.once("data", (d) => { clearTimeout(timer); resolve(String(d).trim()); });
+      });
       const results = join(tmp("gd-ext-cl-"), "cl.jsonl");
       cpSync(join(REAL_ROOT, "scripts", "gate-d-code-loop.py"), join(repo, "scripts", "gate-d-code-loop.py"));
       const r = spawnSync("python3", [join(repo, "scripts", "gate-d-code-loop.py"), "--tasks-root", root, TASK_A], {
@@ -1180,7 +1185,8 @@ s.serve_forever()
     expect(board.stdout).toContain('"completed": 0');
   });
 
-  it("refuses a task whose edit list is malformed before any remote work (Codex review of #552)", () => {
+  // The runner refuses a checkout path holding whitespace before it reaches any task.
+  it.skipIf(/\s/.test(TMP_PARENT))("refuses a task whose edit list is malformed before any remote work (Codex review of #552)", () => {
     const repo = fixtureRepo();
     const root = corpus();
     const meta = JSON.parse(readFileSync(join(root, TASK_A, "meta.json"), "utf8"));
@@ -1191,8 +1197,15 @@ s.serve_forever()
     writeFileSync(join(home, ".scout-maintenance.env"), "KEY=hs_owner_test\n");
     // Port 9 (discard) is never reached: the task is refused first.
     const r = codeLoop(repo, ["--tasks-root", root, TASK_A], { HOME: home, GATE_D_CL_GATEWAY: "http://127.0.0.1:9/mcp" });
-    expect(r.status, r.stderr).toBe(9);
+    // Refused while the corpus is loaded at startup, before any task or remote work.
+    expect(r.status, r.stderr).not.toBe(0);
     expect(r.stderr).toContain("'edit' must be a list of paths");
+    // run.sh refuses it through the same check, before the arm.
+    const { bin, log } = fakeBin(root);
+    const shell = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(shell.res.status).not.toBe(0);
+    expect(shell.res.stderr).toContain("'edit' must be a list of paths");
+    expect(calls(log).length).toBe(0);
   });
 
   it("reports a bad poll setting as a configuration error even without credentials (Codex review of #552)", () => {

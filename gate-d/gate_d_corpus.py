@@ -312,6 +312,11 @@ def verify_external_task(root: Path, manifest: dict[str, Any], task_id: str,
         raise ExternalCorpusError(f"task {task_id} meta.json is not valid JSON: {error}") from error
     if not isinstance(meta, dict):
         raise ExternalCorpusError(f"task {task_id} meta.json must hold a JSON object")
+    # Grading's scope check needs the edit targets as paths: refuse a malformed list here, on the
+    # digest-verified bytes, before any arm or remote work runs (Codex review of #552).
+    edit_targets = meta.get("edit")
+    if not isinstance(edit_targets, list) or not all(isinstance(e, str) for e in edit_targets):
+        raise ExternalCorpusError(f"task {task_id} meta.json 'edit' must be a list of paths")
     if meta.get("corpusRevision") != manifest["corpusRevision"]:
         raise ExternalCorpusError(
             f"task {task_id} meta.json corpusRevision {meta.get('corpusRevision')!r} "
