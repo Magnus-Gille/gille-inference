@@ -742,8 +742,10 @@ export async function admitHostMemoryWithLease(
         enforced: config.mode === "enforce",
       }),
     );
-    // Shadow lets the request through, so it holds a lease like any other possible start.
-    if (config.mode !== "enforce") return { rejection: null, lease: registry.acquire(model, ttlMs) };
+    // Shadow lets the request through, so it holds a lease like any other possible start. Its
+    // residency was never observed, so a `ready` row (possibly of an instance about to be
+    // evicted) must not retire it: it is pinned.
+    if (config.mode !== "enforce") return { rejection: null, lease: registry.acquire(model, ttlMs, { pinned: true }) };
     return {
       rejection: {
         code: "insufficient_memory",
@@ -779,21 +781,24 @@ export async function admitHostMemoryWithLease(
         // Joining a visible start still holds a lease: if the next snapshot is unavailable, the
         // start's budget must stay debited until it is observed ready (or the lease expires).
         if (residentState === "starting") return { rejection: null, lease: registry.acquire(model, ttlMs) };
-        // A ready model needs no start, unless a competing start (another model's lease) evicts
-        // it before this request is served; then the request reloads it. So while another start
-        // is leased, it holds a pinned lease that no `ready` observation retires: it is not
-        // debited while the model shows ready, and is debited once it is gone. With no competing
-        // start, the steady-state fast path stays lease-free.
-        const competing = leases.some((lease) => lease.model !== model);
-        return { rejection: null, lease: competing ? registry.acquire(model, ttlMs, { pinned: true }) : null };
+        // A ready model needs no start, unless something evicts it before this request is served;
+        // then the request reloads it. So every such request holds a pinned lease that no `ready`
+        // observation retires: it is not debited while the model shows ready, and is debited once
+        // it is gone. WHY NOT only under a visible competing start: a competitor can finish (and
+        // release) during this decision's observation, so its absence proves nothing (Codex round
+        // 10). The cost is one in-memory map entry per request, released on the backend's answer.
+        return { rejection: null, lease: registry.acquire(model, ttlMs, { pinned: true }) };
       }
 
       // Contention used up the budget before host memory could be read: that is transient
       // (admission_busy, retry), not an operator fault.
       // Exhaustion counts as contention only when the queue wait used more of the budget than
       // the residency read did; a hung observation stays an observation failure.
+      // A residency read that failed or timed out is an observation failure, never `busy`.
       const observedMs = Date.now() - criticalStartedAt;
-      if (remainingMs() <= 0 && criticalStartedAt - (deadlineAt - budgetMs) >= observedMs) return busy();
+      if (residencyError === undefined && remainingMs() <= 0 && criticalStartedAt - (deadlineAt - budgetMs) >= observedMs) {
+        return busy();
+      }
 
       let memory: HostMemorySnapshot | null = null;
       let memoryError: string | undefined;
@@ -827,11 +832,14 @@ export async function admitHostMemoryWithLease(
           const appeared = new Set(after
             .filter((r) => r.model !== model && (r.state === "starting" || (r.state === "ready" && !seenBefore.has(r.model))))
             .map((r) => r.model));
-          if (appeared.size > 0) {
-            debitRunning = [...(running ?? []), ...[...appeared].map((m) => ({ model: m, state: "starting" }) as RunningSnapshotEntry)];
-          }
+          // A first-snapshot `ready` row stands for its model only if the recheck still shows it
+          // ready; otherwise it must not hide that model's lease debit (Codex round 10).
+          const kept = (running ?? []).filter((r) => r.state !== "ready" || stillReady.has(r.model));
+          debitRunning = [...kept, ...[...appeared].map((m) => ({ model: m, state: "starting" }) as RunningSnapshotEntry)];
         } catch {
           creditRunning = [];
+          // Nothing proves the first snapshot's ready rows still hold.
+          debitRunning = running === null ? null : running.filter((r) => r.state !== "ready");
         }
       }
 

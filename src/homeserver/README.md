@@ -1052,7 +1052,9 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    while the request holds an admission slot; an expired observation is cancelled and counts as
    unavailable, and a request that cannot get the mutex in time is refused in `enforce` with
    `503 insufficient_memory` (`admission_busy`, retry later) or let through with a lease in `shadow`.
-   Only residents still `ready` after the memory read earn eviction credit. A caller that
+   Only residents still `ready` after the memory read earn eviction credit. A request for a model
+   already `ready` also holds a lease (not retired by later `ready` observations) until the backend
+   answers, so a reload after an eviction stays debited. A caller that
    disconnects during the observation is not forwarded. The shared log carries only the gateway's canonical
    model label (`unknown` for an id the trusted catalogue does not list), never the raw requested
    string. GTT counters are

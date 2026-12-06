@@ -711,10 +711,13 @@ describe("start leases (INFER-352, ADR-008)", () => {
     expect(refusedInShadow.lease).not.toBeNull();
     const off = await admitHostMemoryWithLease(conf("off"), "a", deps(leases));
     expect(off).toEqual({ rejection: null, lease: null });
-    // A resident model needs no start and, with no competing start, takes no lease.
+    // A resident model needs no start, but its request holds a pinned lease in case it is evicted
+    // before it is served.
     refusedInShadow.lease!.release();
     const resident = await admitHostMemoryWithLease(conf("enforce"), "b", deps(leases, () => [{ model: "b", state: "ready" }]));
-    expect(resident.lease).toBeNull();
+    expect(resident.rejection).toBeNull();
+    expect(resident.lease).not.toBeNull();
+    resident.lease!.release();
   });
 
   it("a request for a ready model holds a pinned lease while another start could evict it", async () => {
@@ -737,6 +740,35 @@ describe("start leases (INFER-352, ADR-008)", () => {
     expect(logs[0]).toMatchObject({ leaseDebitBytes: 50 * GIB });
     expect(late.rejection).toMatchObject({ reason: "insufficient_memory" });
     forA.lease!.release();
+  });
+
+  it("a ready row the recheck no longer shows does not hide that model's lease", async () => {
+    // a is pinned by an in-flight request; b's start (leased) evicts it between c's two reads.
+    const leases = new StartLeaseRegistry();
+    const c = { mode: "enforce" as const, ...cfg({ a: 50, b: 10, c: 55 }, 10), retryAfterSeconds: 30 };
+    const forB = leases.acquire("b", 60_000);
+    const forA = leases.acquire("a", 60_000, { pinned: true });
+    let calls = 0;
+    const getRunning = async () => (calls++ === 0 ? [{ model: "a", state: "ready" }] : [{ model: "b", state: "ready" }]) as never;
+    const logs: Record<string, unknown>[] = [];
+    const result = await admitHostMemoryWithLease(c, "c", { ...deps(leases, () => [], 80), getRunning, log: (r) => logs.push(r) });
+    expect(logs[0]).toMatchObject({ inFlightDebitBytes: 60 * GIB });
+    expect(result.rejection).toMatchObject({ reason: "insufficient_memory" });
+    forA.release();
+    forB.release();
+  });
+
+  it("a residency read that hangs after a long queue wait stays an observation failure", async () => {
+    const leases = new StartLeaseRegistry();
+    let unblock!: () => void;
+    const holder = leases.exclusive(() => new Promise<void>((resolve) => { unblock = resolve; }));
+    const pending = admitHostMemoryWithLease(conf("enforce"), "a", {
+      ...deps(leases), getRunning: () => new Promise<never>(() => {}), observationTimeoutMs: 60,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    unblock();
+    await holder;
+    expect((await pending).rejection).toMatchObject({ code: "memory_admission_unavailable", reason: "host_memory_unknown" });
   });
 
   it("budget used up by queueing before the memory read is a transient busy refusal", async () => {
@@ -802,6 +834,9 @@ describe("start leases (INFER-352, ADR-008)", () => {
     expect(logs.map((r) => r.reason)).toEqual(["admission_busy", "admission_busy"]);
     unblock();
     await holder;
+    // The shadow busy lease never had its residency observed: a ready snapshot does not retire it.
+    (await admitHostMemoryWithLease(conf("shadow"), "b", { ...deps(leases, () => [{ model: "a", state: "ready" }]), log: () => {} })).lease?.release();
+    expect(leases.active().map((l) => l.model)).toContain("a");
     shadow.lease!.release();
     // The queue still advances, and neither expired waiter ran its decision.
     expect((await admitHostMemoryWithLease(conf("enforce"), "a", { ...deps(leases), getRunning })).rejection).toBeNull();

@@ -220,7 +220,13 @@ debited once it is gone. With no competing start the fast path stays lease-free.
 memory check for such a request: the model is resident now, so a refusal would be wrong; the lease
 only has to keep a possible reload visible to later decisions. A budget used up by queueing (the
 mutex wait took at least as long as the residency read) before host memory is read is reported as
-transient `admission_busy`, not as the operator-fault `host_memory_unknown`.
+transient `admission_busy`, not as the operator-fault `host_memory_unknown`. Round 10: the pinned lease is taken by *every* request for a
+`ready` model, not only under a visible competing start, because a competitor can finish and
+release during the observation, so its absence proves nothing; the cost is one in-memory entry per
+request until the backend answers. A shadow `admission_busy` lease is pinned too (its residency was
+never observed). A first-snapshot `ready` row that the recheck no longer shows (or a failed recheck)
+no longer hides that model's lease debit. A residency read that failed or timed out stays an
+observation failure even after a long queue wait.
 **Known gap, blocks enforce (not shadow):** `/running` exposes no residency generation, so a
 resident evicted and reloaded under the same model id between the two reads looks continuously
 `ready` and its reclaim is credited against memory it no longer frees. Closing it needs a
