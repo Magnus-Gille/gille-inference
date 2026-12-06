@@ -147,3 +147,60 @@ per-model state, so the replacement is redesigned rather than patched.
 yet show are still under-counted, so the ≥3-day shadow comparison for gate C starts only after the
 start-lease change lands. A `starting` model without a declared budget debits 0; the lease change
 also refuses in enforce while such a row exists.
+
+## ADR-009: owner diff review goes through a client-side `m5 review` helper (INFER-249)
+
+**Decision:** Read-only review of a diff from an owner repository reaches the M5 only through
+`m5 review --base <rev> --head <rev>`. Provenance is three checks: the repository root (realpath)
+must be a checkout listed in a separate opt-in `~/.config/m5/review.json`
+(`repositories: {"<checkout>": "Owner/repo"}`), `origin` must have exactly one raw URL, naming that
+same GitHub repository exactly (no surrounding whitespace) and not rewritten by `insteadOf`, and the base must be contained in a local
+`refs/remotes/origin/*` ref. That last check trusts the listed checkout's own tracking refs; it does
+not prove they were fetched from the listed repository. Git is run by absolute path from fixed
+system directories, never via the inherited `PATH`, and hardened: system/global config ignored, an
+empty `GIT_ALLOW_PROTOCOL` (no transport on any Git version, overriding repository
+`protocol.<name>.allow`), no lazy fetch, credential helper, prompt, pager, fsmonitor, diff order
+file, external diff or textconv, `HOME`/`XDG_CONFIG_HOME` pointed at a nonexistent path so older Git
+cannot read global config either, a 30 s deadline per call, inter-hunk context pinned to 0, Git 2.30 or newer, and diffs always from
+the root with submodules as commit ids. The helper applies the INFER-524 secret denylist to every path
+on both sides of a rename, a token/private-key scan (gateway keys, OAuth tokens and invite codes
+included, plus two percent-decoded passes, matching the gateway) to every hunk, and a private-key marker search over every changed file's whole base and
+head blob (read by object id, so filenames cannot misdirect it and binary blobs are included; a
+filename that is not valid UTF-8 is refused; name-status is read as bytes and each path decoded strictly, so a validly encoded U+FFFD is an ordinary character), caps size, and sends one `ask`
+with `content_capture:"none"` (only a patch that is valid UTF-8, so no lossy decode can hide an edit) and a JSON-schema verdict that it re-validates in full (lengths in
+code points); a token-limited answer is reported as `truncated`, and an answer without a confirmed
+`truncated:false` as `completion_unconfirmed`, never as a review (WHY: an unknown finish could be a
+cut-off JSON that still parses; WHY NOT accept a parseable verdict: parseability does not prove completion). Every failing
+check is returned as a closed code with an index (`file#N`, `hunk#N`), never the path, content or
+git's error output, and exits 3 before any credential lookup or network call. A denial is terminal
+for that content.
+
+**Authority:** `review.json` is a feature opt-in and a provenance allowlist, not a grant of
+authority. Whether an L1 may send owner content to the M5 at all comes from the owner's standing L1
+clause, once the owner installs it; without the clause an L1 should not invoke the helper on its
+own initiative.
+
+**Why:** the 2026-09-02 refusal came from the delegating L1's own data policy, not the gateway. The
+L1 needs a deterministic, inspectable route whose safety it can rely on without re-judging each diff.
+
+**Why not a gateway `review_envelope` (sketch v1):** the gateway cannot verify the repository,
+operation or input classes, so the envelope would be a self-attested label that an L1 could omit;
+it would record "allowed" for any prompt carrying it. **Why not a gateway that fetches the diff from
+GitHub:** it needs repository credentials and widens gateway authority. **Why not the clause alone:**
+nothing would enforce the secret exclusions or size limits. **Why not an owner allowlist
+(`reviewOwners`, the first draft):** a remote URL is local text anyone can set, so an owner match
+alone let any clone, fork or unrelated checkout borrow the opt-in; listing exact checkouts and
+requiring the base to be contained in a local origin-tracking ref ties the review to repositories the owner actually works in. **Why not in
+the m5 profile:** the profile schema is deliberately limited to two non-secret URLs; a separate
+file, like `build.json`, keeps review an explicit opt-in. **Why not bind the base to a fetched snapshot recorded
+outside the checkout:** it needs an owner-maintained record of approved tips per repository, a new
+moving part for little gain, since the checkout is one the owner listed by path and its refs are
+the owner's own; the contract states the weaker guarantee instead. **Why not require Git 2.45+ for
+`GIT_NO_LAZY_FETCH`:** the empty protocol allowlist already blocks every transport, and the HOME and
+empty-fsmonitor settings isolate older versions, so a 2.45 gate would refuse working installs (Apple
+Git on macOS lags behind) for no added guarantee. **Why the denylist is duplicated in
+the client:** the npm client is dependency-free and cannot import gateway TypeScript.
+
+**Consequence:** no gateway change and no new key scope. The first validation is reproducing the
+original refusal with the clause in place; if the L1 vendor policy still refuses, the helper alone
+does not satisfy acceptance criterion 1.

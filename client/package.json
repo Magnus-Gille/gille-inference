@@ -17,6 +17,7 @@
     "m5-stdio-bridge.mjs",
     "m5-build.mjs",
     "m5-build-files.py",
+    "m5-review.mjs",
     "README.md"
   ],
   "engines": {
