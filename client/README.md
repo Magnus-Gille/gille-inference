@@ -240,6 +240,49 @@ retryable, otherwise to follow that error's remediation. Structured `unknown wor
 `terminal result unavailable after restart` responses are returned unchanged and are never
 treated as transport failures.
 
+### Owner diff review (`m5 review`, INFER-249)
+
+`m5 --profile <name> review --base <rev> --head <rev> [--model <id>]` sends a read-only review of an
+owner repository's diff to the M5. It is off until `~/.config/m5/review.json` exists and lists the
+local checkouts that may be reviewed, each with the GitHub repository its `origin` must name:
+
+```json
+{
+  "version": 1,
+  "repositories": { "/Users/me/repos/gille-inference": "Magnus-Gille/gille-inference" },
+  "model": "qwen3-coder-next-80b"
+}
+```
+
+Checkout paths are absolute and canonicalized with `realpath`; a listed path that does not exist is
+ignored. Optional `maxDiffBytes` (1 KiB to 2 MiB, default 256 KiB). The file is a feature opt-in,
+not an authorization: whether an L1 may use the path at all comes from the owner's L1 instructions.
+
+Before any credential or network access the helper checks that the repository root is a listed
+checkout, the range, that `origin` has exactly one raw URL naming the listed repository (and no
+`insteadOf` rewrite), that the base is contained in a local `refs/remotes/origin/*` ref (this trusts
+the checkout's own tracking refs and does not verify where they were fetched from), the secret path
+denylist on every changed path
+(both sides of a rename), a token and private-key scan on every hunk, also after up to two percent-decoding passes as in the gateway (gateway keys, OAuth tokens and invite codes included), a private-key marker search over each changed file's whole base and head blob (read by object id, binary blobs included; a filename that is not valid UTF-8 is refused), and size (at most 200 files).
+Git is run by absolute path from fixed system directories (`/opt/homebrew/bin`, `/usr/local/bin`,
+`/usr/bin`, `/bin`), never via `PATH`, with system/global config ignored, every transport blocked
+(an empty `GIT_ALLOW_PROTOCOL` plus `protocol.allow=never`), Git 2.30 or newer, a 30 s deadline
+per call, `HOME` isolated, diff order files and inter-hunk context settings ignored, lazy fetch,
+credential helpers, prompts, pagers, fsmonitor, external diff and textconv disabled, and always
+diffs the whole repository from its root (`--no-relative`, submodules shown as commit ids). A
+failure prints `{"status":"denied","terminal":true,"denials":[{"code":"review_secret_path",
+"ref":"file#2"}, ...]}` and exits 3. The codes are `review_feature_disabled`,
+`review_range_invalid`, `review_checkout_not_allowed`, `review_remote_unknown`,
+`review_repo_not_allowed`, `review_base_untrusted`, `review_secret_path`, `review_secret_content`,
+`review_size_exceeded`, `review_git_failed` and `review_encoding_invalid` (the patch is not valid UTF-8, so a lossy decode could hide an edit); git's own error output is never shown. A denial is
+final for that content. A successful run sends one `ask` with `content_capture:"none"` and returns
+`{"status":"reviewed","verdict":{...},"untrusted_output":true}`; the verdict is validated against
+the full schema (including length limits, counted in code points) and is model output to be
+treated as data. A token-limited answer returns `{"status":"truncated"}` without a verdict and
+exits 1; so does an answer whose completion the gateway did not confirm (`truncated` not `false`),
+as `{"status":"completion_unconfirmed"}`. See ADR-009 in
+`docs/DECISIONS.md`.
+
 ### Memory refusals and `build_run` errors (1.5.1)
 
 `m5 ask` reports the gateway's host-memory refusals with stable codes in its error object:

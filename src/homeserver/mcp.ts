@@ -12,9 +12,10 @@ import { clampMaxTokensForModel, maxTokensTier, reservationMaxTokens, type Homes
 import { getRunningSnapshot, listModels } from "./model-admin.js";
 import { admitHostMemory, type HostMemoryAdmissionDeps } from "./host-memory-admission.js";
 import { AdmissionCancelled, AdmissionController, AdmissionRejected, type Lane } from "./admission.js";
-import { checkQuota, recordUsage, type QuotaReservation } from "./quota.js";
+import { recordUsage, type QuotaReservation } from "./quota.js";
 import { quotaScopeForPrincipal, describeQuotaFailure, type QuotaFailureDetail } from "./quota-error.js";
-import { reserveCredits, reconcileCredits, recordUsage as recordCreditUsage } from "./keystore.js";
+import { reconcileCredits, recordUsage as recordCreditUsage } from "./keystore.js";
+import { reserveCreditsAndQuota } from "./credit-quota-reservation.js";
 import { recordOwnerRequest, shouldCaptureOwnerContent } from "./owner-log.js";
 import { isKeyedExposureFingerprintAvailable } from "./task-exposure.js";
 import {
@@ -1063,65 +1064,43 @@ export async function runChatCompletion(
   const estTokens = Math.ceil(promptChars / 4)
     + reservationMaxTokens(cfg, args.model, args.maxTokens, maxTokensTier(principal));
 
-  // (2) Lifetime credit cap — atomic conditional reserve (same helper as the spine).
-  let creditReserved = false;
-  if (principal.keyHash !== null && principal.creditLimit > 0) {
-    if (!reserveCredits(principal.keyHash, estTokens).ok) {
-      // Mirror the HTTP path exactly: status=402, outcome="credits_exhausted"
-      // (gateway.ts ~371-373). The HTTP path does NOT call recordRateLimited here — it relies
-      // solely on recordRequest via the finally block. We emit both to match the intent: the
-      // metric surfaces as a named outcome in homeserver_requests_total.
-      recordRequest({
-        model: canonModel,
-        outcome: "credits_exhausted",
-        tier: principal.tier,
-        promptTokens: null,
-        completionTokens: null,
-        durationMs: Date.now() - attemptStart,
-        creditsCharged: null,
-      });
-      logInferenceFailure(402, "credits_exhausted", "credits_exhausted", "n/a");
-      return {
-        ok: false,
-        requestId: inferenceRequestId,
-        code: "credits_exhausted",
-        message: "Your credit budget is exhausted. Contact the operator for more credits.",
-        traceOutcome: "credits_exhausted",
-        traceErrorClass: "credits_exhausted",
-      };
-    }
-    creditReserved = true;
+  // (2)+(3) Lifetime credit cap and quota (RPM / TPM / daily), reserved together in one SQLite
+  // transaction (INFER-531): a quota refusal or a store fault never leaves a credit debit behind,
+  // so no compensating refund write is needed. On success the quota reservation handle (M1) lets
+  // recordUsage() reconcile the exact admitted event + daily delta, correct under concurrency.
+  const reserved = reserveCreditsAndQuota({
+    keyHash: principal.keyHash,
+    creditLimit: principal.creditLimit,
+    alias: principal.alias,
+    limits: principal.limits,
+    estTokens,
+  });
+  if (!reserved.ok && reserved.reason === "credits") {
+    // Mirror the HTTP path exactly: status=402, outcome="credits_exhausted"
+    // (gateway.ts ~371-373). The HTTP path does NOT call recordRateLimited here — it relies
+    // solely on recordRequest via the finally block. We emit both to match the intent: the
+    // metric surfaces as a named outcome in homeserver_requests_total.
+    recordRequest({
+      model: canonModel,
+      outcome: "credits_exhausted",
+      tier: principal.tier,
+      promptTokens: null,
+      completionTokens: null,
+      durationMs: Date.now() - attemptStart,
+      creditsCharged: null,
+    });
+    logInferenceFailure(402, "credits_exhausted", "credits_exhausted", "n/a");
+    return {
+      ok: false,
+      requestId: inferenceRequestId,
+      code: "credits_exhausted",
+      message: "Your credit budget is exhausted. Contact the operator for more credits.",
+      traceOutcome: "credits_exhausted",
+      traceErrorClass: "credits_exhausted",
+    };
   }
-  const releaseReserve = (): void => {
-    if (creditReserved) {
-      reconcileCredits(principal.keyHash!, estTokens, 0);
-      creditReserved = false;
-    }
-  };
-
-  // (3) Quota (RPM / TPM / daily). On success this returns a reservation handle (M1) so
-  // recordUsage() reconciles the exact admitted event + daily delta — correct under concurrency.
-  let q: ReturnType<typeof checkQuota>;
-  try {
-    q = checkQuota(principal.alias, principal.limits, estTokens);
-  } catch (error) {
-    // Codex round 9: a quota-store fault must not keep the credit reservation made above. If the
-    // refund itself fails, log the exact debit (content-free) for reconciliation and keep the
-    // original error (durable reconciliation of a double store fault is a separate ticket).
-    try {
-      releaseReserve();
-    } catch (refundError) {
-      console.error("ask credit refund failed after quota fault", {
-        request_id: inferenceRequestId,
-        alias: principal.alias,
-        reserved_tokens: estTokens,
-        reason: refundError instanceof Error ? refundError.name : "unknown",
-      });
-    }
-    throw error;
-  }
-  if (!q.ok) {
-    releaseReserve();
+  if (!reserved.ok) {
+    const q = reserved.decision;
     recordRateLimited("quota");
     logInferenceFailure(429, "rate_limited", "rate_limit_exceeded", "n/a");
     const failure = describeQuotaFailure(q, estTokens, principal);
@@ -1136,6 +1115,14 @@ export async function runChatCompletion(
       traceErrorClass: "rate_limit_exceeded",
     };
   }
+  let creditReserved = reserved.creditReserved;
+  const releaseReserve = (): void => {
+    if (creditReserved) {
+      reconcileCredits(principal.keyHash!, estTokens, 0);
+      creditReserved = false;
+    }
+  };
+  const q = reserved.decision;
   const reservation: QuotaReservation = q.reservation;
 
   // INFER-525: one rollback for an item that never ran. Attempts BOTH reconciliations even if

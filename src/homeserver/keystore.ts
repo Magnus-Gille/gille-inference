@@ -1654,6 +1654,24 @@ export function reserveCredits(keyHash: string, reserve: number): { ok: boolean 
 }
 
 /**
+ * Read-only probe: would reserveCredits(keyHash, reserve) succeed right now? Used only to keep
+ * the 402 credits_exhausted precedence ahead of later pre-admission checks; the authoritative,
+ * atomic debit happens later in reserveCreditsAndQuota() (INFER-531). Nothing is written.
+ */
+export function creditsWouldFit(keyHash: string, reserve: number): boolean {
+  const amount = reserve > 0 ? reserve : 0;
+  const row = ksDb()
+    .prepare(
+      `SELECT 1 AS fits FROM api_keys
+        WHERE key_hash = @keyHash
+          AND revoked_at IS NULL
+          AND (credit_limit = 0 OR credits_used + @amount <= credit_limit)`
+    )
+    .get({ keyHash, amount });
+  return row !== undefined;
+}
+
+/**
  * Reconcile a prior reserveCredits() against real usage: adjust credits_used by
  * (realTokens − reserved) so the net accrual equals real usage. delta may be negative (the
  * reservation over-estimated) — clamp at 0 so a key never goes below zero used. Mirrors the

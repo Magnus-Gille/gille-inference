@@ -206,6 +206,11 @@
       while the model loads.</p>
     <p><strong>Owner reasoning:</strong> MCP <span class="badge mono">ask</span> can optionally return
       native reasoning text separately from the answer. This is owner-only and off by default.</p>
+    <p><strong>Images in chat:</strong> on image-capable models, each
+      <span class="badge mono">image_url</span> part in a chat request reserves 4,096 tokens against
+      your TPM, daily and credit limits before admission, whatever its base64 size, on top of the
+      text and your <span class="badge mono">max_tokens</span> allowance. The charge is reconciled
+      to the tokens the model reports.</p>
     <p>
       <strong>Hardware:</strong> BosGame M5 &#8212; AMD Ryzen AI Max+ 395 &#8220;Strix Halo&#8221;,
       128&nbsp;GB unified LPDDR5X memory shared between CPU and GPU,
@@ -779,6 +784,15 @@ EOF</pre>
           <strong>Always use <span class="badge mono">stream: true</span></strong> for longer
           completions — non-streaming requests are cut off after ~100 seconds by the network
           layer. Streaming keeps the connection alive and tokens arrive as they are generated.
+        </p>
+
+        <p>
+          <strong>Images:</strong> models that accept images take OpenAI-style
+          <span class="badge mono">image_url</span> content parts, including base64
+          <span class="badge mono">data:image/…;base64,…</span> URLs. Before admission, each image
+          part counts as 4,096 tokens against your TPM, daily and credit limits, not its base64 size,
+          added to the text and your <span class="badge mono">max_tokens</span> allowance; the
+          charge is then reconciled to the tokens the model reports.
         </p>
 
         <p>

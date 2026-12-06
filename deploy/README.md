@@ -510,7 +510,8 @@ never reads credential values; the installed hook reads them from the box-local 
 notification actually fires. It preserves the live behavior: read at most 3000 bytes of
 content-blind summary JSON from stdin, prefix it with `AUTONOMY[gille]:`, and POST the owner message
 to Ratatoskr's authenticated tailnet-only `/api/send` endpoint via the resolvable `huginmunin`
-hostname.
+hostname. The bearer key reaches curl as a `-H @<fd>` header file from a bash builtin, never on a
+process command line (INFER-543).
 
 The box-local `.env` must set `AUTONOMY_NOTIFY_CMD` to the installed
 `$HOME/bin/autonomy-notify.sh` path so the tick invokes the managed hook. It must also contain the
