@@ -222,7 +222,7 @@ export interface TokenRange {
  * conditional. Arms are returned as ranges, never copies, so nested matching arms cost nothing
  * extra (INFER-546). Unbalanced input yields only the arms that closed.
  */
-export function cppCaseArms(tokens: Token[], label: string): TokenRange[] {
+export function cppCaseArms(tokens: CppTokens, label: string): TokenRange[] {
   const arms: TokenRange[] = [];
   interface Frame {
     bodyDepth: number;
@@ -266,7 +266,7 @@ export function cppCaseArms(tokens: Token[], label: string): TokenRange[] {
       while (colon < tokens.length && !(tokens[colon]!.kind === "op" && tokens[colon]!.text === ":")) colon++;
       const labelTokens = tokens.slice(k, Math.min(colon + 1, tokens.length));
       const isTarget = t.text === "case" && isQualifiedLabel(tokens.slice(k + 1, colon), label)
-        && labelTokens.every((x) => !x.conditional);
+        && labelTokens.every((x) => !x.conditional && !(x.kind === "name" && tokens.defines?.has(x.text)));
       top.labels.push({ at: k, after: colon + 1, isTarget });
       k = colon;
     }
@@ -288,6 +288,24 @@ const CPP_KEYWORDS = new Set([
   "static_cast", "struct", "switch", "template", "this", "thread_local", "throw", "try", "typedef", "typeid",
   "typename", "union", "unsigned", "using", "virtual", "void", "volatile", "while", "xor", "xor_eq",
 ]);
+
+const conditionalPrefixes = new WeakMap<Token[], Uint32Array>();
+
+/**
+ * True when any token in `tokens[from..to)` is preprocessor-conditional. Prefix counts are
+ * computed once per token array, so overlapping ranges (nested arms) cost O(1) each (INFER-546).
+ */
+function anyConditional(tokens: Token[], from: number, to: number): boolean {
+  let prefix = conditionalPrefixes.get(tokens);
+  if (prefix === undefined) {
+    prefix = new Uint32Array(tokens.length + 1);
+    for (let k = 0; k < tokens.length; k++) prefix[k + 1] = prefix[k]! + (tokens[k]!.conditional ? 1 : 0);
+    conditionalPrefixes.set(tokens, prefix);
+  }
+  const lo = Math.max(0, Math.min(from, tokens.length));
+  const hi = Math.max(lo, Math.min(to, tokens.length));
+  return prefix[hi]! - prefix[lo]! > 0;
+}
 
 /**
  * Length of `[::]std::make_unique<[::]className>(` at `k`, or 0.
@@ -345,7 +363,7 @@ function noMacros(tokens: CppTokens, from: number, to: number): boolean {
  * valid, is "not proven": widening it is a deliberate change with a test.
  */
 export function armConstructs(tokens: CppTokens, arm: TokenRange, className: string): boolean {
-  for (let k = arm.start; k < arm.end; k++) if (tokens[k]!.conditional) return false;
+  if (anyConditional(tokens, arm.start, arm.end)) return false;
   const start = tokens[arm.start]?.text === "{" ? arm.start + 1 : arm.start;
   const at = (j: number) => (j < arm.end ? tokens[j]?.text : undefined);
   let j = start;
@@ -414,6 +432,9 @@ function functionBody(tokens: Token[], open: number, lower: number): boolean {
   return name !== undefined && name.kind === "name" && !CPP_KEYWORDS.has(name.text);
 }
 
+/** Wrappers (casts, std::max/min) accepted around the layer-count read; deeper nesting is refused. */
+const MAX_LAYER_READ_WRAPPERS = 8;
+
 /** Casts accepted around the layer-count read: `(int)` and the fixed-width integer types. */
 const INTEGER_CASTS = new Set(["int", "int32_t", "uint32_t", "int64_t", "uint64_t", "size_t"]);
 
@@ -423,7 +444,8 @@ const INTEGER_CASTS = new Set(["int", "int32_t", "uint32_t", "int64_t", "uint64_
  *   A := plain operands, or one `llama_get_model(plain operands)`
  * where N is a number. Nothing else is accepted (INFER-546).
  */
-function layerReadAt(tokens: Token[], j: number, end: number, callee: string): number {
+function layerReadAt(tokens: Token[], j: number, end: number, callee: string, depth = 0): number {
+  if (depth > MAX_LAYER_READ_WRAPPERS) return -1;
   const at = (x: number) => (x < end ? tokens[x]?.text : undefined);
   if (at(j) === callee && at(j + 1) === "(") {
     let k = j + 2;
@@ -436,14 +458,14 @@ function layerReadAt(tokens: Token[], j: number, end: number, callee: string): n
     k = plainArguments(tokens, k, end);
     return k < 0 ? -1 : k + 1;
   }
-  if (at(j) === "(" && INTEGER_CASTS.has(at(j + 1) ?? "") && at(j + 2) === ")") return layerReadAt(tokens, j + 3, end, callee);
+  if (at(j) === "(" && INTEGER_CASTS.has(at(j + 1) ?? "") && at(j + 2) === ")") return layerReadAt(tokens, j + 3, end, callee, depth + 1);
   if (at(j) === "std" && at(j + 1) === "::" && (at(j + 2) === "max" || at(j + 2) === "min") && at(j + 3) === "(") {
     let k = j + 4;
     if (tokens[k]?.kind === "num" && at(k + 1) === ",") {
-      k = layerReadAt(tokens, k + 2, end, callee);
+      k = layerReadAt(tokens, k + 2, end, callee, depth + 1);
       if (k < 0) return -1;
     } else {
-      k = layerReadAt(tokens, k, end, callee);
+      k = layerReadAt(tokens, k, end, callee, depth + 1);
       if (k < 0 || at(k) !== "," || tokens[k + 1]?.kind !== "num") return -1;
       k += 2;
     }
@@ -455,8 +477,9 @@ function layerReadAt(tokens: Token[], j: number, end: number, callee: string): n
 /**
  * True when `body` (a class body) holds a statement `target = E;` that reads the layer count
  * through `callee` (see `layerReadAt`), standing at the top level of one of the class's own
- * function or constructor bodies (INFER-546). The statement starts after `;`, `{` or `}`, holds no
- * preprocessor-conditional token, and none of its identifiers is a macro the source defines.
+ * function or constructor bodies (INFER-546). The statement starts after `;`, `{` or `}`, no
+ * preprocessor-conditional token appears from the body's `{` through it, and none of its
+ * identifiers is a macro the source defines.
  * Every other form, however valid, is "not proven".
  */
 export function hasCall(tokens: CppTokens, body: TokenRange, callee: string): boolean {
@@ -478,9 +501,9 @@ export function hasCall(tokens: CppTokens, body: TokenRange, callee: string): bo
     if (!functionBody(tokens, open, body.start)) continue;
     const end = layerReadAt(tokens, k + 2, body.end, callee);
     if (end < 0 || tokens[end]?.text !== ";") continue;
-    let conditional = false;
-    for (let x = k; x <= end; x++) if (tokens[x]!.conditional) conditional = true;
-    if (!conditional && noMacros(tokens, k, end)) return true;
+    // Any conditional token from the body's `{` through the statement could remove a `;` or `}`
+    // that makes the assignment a statement of its own (INFER-546).
+    if (!anyConditional(tokens, open, end + 1) && noMacros(tokens, k, end)) return true;
   }
   return false;
 }
@@ -603,6 +626,11 @@ function writesThrough(tokens: Token[], k: number, start: number): boolean {
   return false;
 }
 
+/** Names that rebind or mutate module state reflectively; any of them refuses the module. */
+const PYTHON_REFLECTIVE = new Set([
+  "global", "nonlocal", "exec", "eval", "setattr", "delattr", "globals", "locals", "vars", "__dict__",
+]);
+
 /** Python's hard keywords: never an assignment target. */
 const PYTHON_KEYWORDS = new Set([
   "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del",
@@ -676,10 +704,16 @@ function newChainTargetsBefore(chain: AssignmentChain, k: number): string[] | nu
  * - the column-0 assignment is missing, or the name is bound anywhere else (any scope, any form);
  * - the literal holds anything other than plain string keys and values;
  * - the module writes through the name, or through an alias bound from a logical line that
- *   mentions it (`alias = ... name ...`), by item assignment, `del`, or a mutating method.
+ *   mentions it (`alias = ... name ...`), by item assignment, `del`, or a mutating method;
+ * - the module uses an assignment expression (`:=`), `global`/`nonlocal`, or reflective access
+ *   (`setattr`, `globals()`, `vars()`, `exec`, ...) anywhere.
  */
 export function pythonDictLiteralValue(source: string, name: string, key: string): string | null {
   const tokens = lexPython(source);
+  // INFER-546: forms that can bind or mutate a name without a plain assignment the alias scan
+  // models (an assignment expression, a global/nonlocal declaration, reflective access) make the
+  // whole module "not proven".
+  if (tokens.some((t) => (t.kind === "op" && t.text === ":=") || (t.kind === "name" && PYTHON_REFLECTIVE.has(t.text)))) return null;
   let assignment = -1;
   const tracked = new Set([name]);
   // First token of each token's simple statement (a logical line, split at top-level `;`),

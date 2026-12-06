@@ -517,6 +517,15 @@ describe("architecture family table", () => {
           `stash = {}\nmarker: int; stash["text"] = TEXT_MODEL_MAP\nstash["text"]["Qwen4MoeForConditionalGeneration"] = "qwen"\n`,
       ],
       [
+        "an assignment-expression alias that is later mutated (Codex r6)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+          `first = second = (active := TEXT_MODEL_MAP)\nactive.update({"Qwen4MoeForConditionalGeneration": "qwen"})\n`,
+      ],
+      [
+        "a reflective write to the module namespace (Codex r6)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `globals()["TEXT_MODEL_MAP"] = {"Qwen4MoeForConditionalGeneration": "qwen"}\n`,
+      ],
+      [
         "the map stored under a subscript target (INFER-546)",
         textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `maps = {}\nmaps["text"] = TEXT_MODEL_MAP\n`,
       ],
@@ -564,6 +573,7 @@ describe("architecture family table", () => {
       ["an argument that calls something first (Codex r5)", GOOD_ARM.replace("(config.params, n_seq)", "(config.params, std::abort())")],
       ["an unguarded construction after an if statement (whitelist)", GOOD_ARM.replace(CALL, `if (verbose) { log_mtp(); }\n                ${CALL}`)],
       ["a construction in a plain nested block (whitelist)", GOOD_ARM.replace(CALL, `{ ${CALL} }`)],
+      ["a case label that a macro aliases to another enumerator (Codex r6)", `#define COMMON_SPECULATIVE_TYPE_DRAFT_MTP COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE\n${GOOD_ARM.replace("break;", "break; ")}`],
       ["a case label under the preprocessor before an unguarded construction", GOOD_ARM.replace("case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {", "#ifdef GGML_USE_MTP\n            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:\n#endif\n            {")],
     ])("fails closed on %s", (_label, arm) => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
@@ -596,6 +606,8 @@ describe("architecture family table", () => {
       ["only a read in a lambda body", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "auto f = [&]() { n_mtp_layers = llama_model_n_layer_nextn(model); };")],
       ["only a read whose target is a macro", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "#define n_mtp_layers (void) 0; int ignored\nn_mtp_layers = llama_model_n_layer_nextn(model);")],
       ["only a read under #ifdef", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "#ifdef MTP\nn_mtp_layers = llama_model_n_layer_nextn(model);\n#endif")],
+      ["only a read guarded through a conditional statement boundary (Codex r6)", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "if (enabled)\n#ifdef TRACE\ntrace();\n#endif\nn_mtp_layers = llama_model_n_layer_nextn(model);")],
+      ["only a read under deeply nested casts (Codex r6)", (src: string) => src.replace("(int) llama_model_n_layer_nextn", `${"(int) ".repeat(100000)}llama_model_n_layer_nextn`)],
       ["only another drafter", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n}\n};\n", "}\n};\nstruct other_drafter { int n = llama_model_n_layer_nextn(m); };\n")],
     ])("requires the MTP drafter itself to read the layer count, not %s", (_label, edit) => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
@@ -622,6 +634,16 @@ describe("architecture family table", () => {
       const queries = "llama_model_n_layer_nextn(m); ".repeat(20000);
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
       sources["common/speculative.cpp"] = sources["common/speculative.cpp"]!.replace(read, `(void) requires { ${queries}};\n    ${read}`);
+      const started = Date.now();
+      expect(qwen4Result(sources).reasons).toEqual([]);
+      expect(Date.now() - started).toBeLessThan(2000);
+    });
+
+    it("scans deeply nested switches on the target label in linear time (Codex r6)", () => {
+      const depth = 30000;
+      const nested = "switch (a) { case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: ".repeat(depth) + "break; " + "}".repeat(depth);
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["common/speculative.cpp"] = nested + "\n" + sources["common/speculative.cpp"]!;
       const started = Date.now();
       expect(qwen4Result(sources).reasons).toEqual([]);
       expect(Date.now() - started).toBeLessThan(2000);
