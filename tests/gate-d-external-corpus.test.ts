@@ -771,10 +771,13 @@ sys.exit(1)
     // A recording timeout: logs its duration, then runs the check unbounded.
     const bin = tmp("gd-ext-rec-");
     const log = join(bin, "timeout.log");
-    writeFileSync(join(bin, "timeout"), `#!/usr/bin/env bash\necho "$3" >> ${log}\nshift 3\nexec "$@"\n`);
+    // It only records: the check itself is not run, so a stalled compiler cannot hang the test, and
+    // the log path travels in the environment, quoted (Codex review of #552).
+    writeFileSync(join(bin, "timeout"), '#!/usr/bin/env bash\necho "$3" >> "$REC_LOG"\n');
     chmodSync(join(bin, "timeout"), 0o755);
     const r = spawnSync("bash", [join(REAL_ROOT, "gate-d", "at-stop.sh"), task, work], {
-      encoding: "utf8", env: cleanEnv({ PATH: `${bin}:${process.env.PATH}`, AT_STOP_CAP_S: "120",
+      timeout: 60_000,
+      encoding: "utf8", env: cleanEnv({ PATH: `${bin}:${process.env.PATH}`, REC_LOG: log, AT_STOP_CAP_S: "120",
         AT_STOP_DEADLINE: String(Math.floor(Date.now() / 1000) + 40), AT_STOP_TOOLCHAIN: join(REAL_ROOT, "node_modules") }) });
     expect(r.status, r.stderr).toBe(0);
     const caps = readFileSync(log, "utf8").trim().split("\n").map(Number);
@@ -1111,7 +1114,13 @@ s.serve_forever()
     const { spawn } = await import("node:child_process");
     const gw = spawn("python3", [server, join(home, "diff.patch")], { stdio: ["ignore", "pipe", "inherit"] });
     try {
-      const port = await new Promise<string>((resolve) => gw.stdout!.once("data", (d) => resolve(String(d).trim())));
+      // Fail fast if the stub cannot start (for example, no loopback bind in a sandbox).
+      const port = await new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("stub gateway did not start within 10 s")), 10_000);
+        gw.once("error", (e) => { clearTimeout(timer); reject(e); });
+        gw.once("exit", (code) => { clearTimeout(timer); reject(new Error(`stub gateway exited (${code})`)); });
+        gw.stdout!.once("data", (d) => { clearTimeout(timer); resolve(String(d).trim()); });
+      });
       const results = join(tmp("gd-ext-cl-"), "cl.jsonl");
       cpSync(join(REAL_ROOT, "scripts", "gate-d-code-loop.py"), join(repo, "scripts", "gate-d-code-loop.py"));
       const r = spawnSync("python3", [join(repo, "scripts", "gate-d-code-loop.py"), "--tasks-root", root, TASK_A], {
@@ -1169,6 +1178,29 @@ s.serve_forever()
     expect(board.status, board.stderr).toBe(0);
     expect(board.stdout).toContain(`${TASK_A}: MISSING`);
     expect(board.stdout).toContain('"completed": 0');
+  });
+
+  it("refuses a task whose edit list is malformed before any remote work (Codex review of #552)", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const meta = JSON.parse(readFileSync(join(root, TASK_A, "meta.json"), "utf8"));
+    meta.edit = [{ path: "src/sum.ts" }];
+    writeFileSync(join(root, TASK_A, "meta.json"), JSON.stringify(meta, null, 2) + "\n");
+    writeManifest(root);
+    const home = tmp("gd-ext-home-");
+    writeFileSync(join(home, ".scout-maintenance.env"), "KEY=hs_owner_test\n");
+    // Port 9 (discard) is never reached: the task is refused first.
+    const r = codeLoop(repo, ["--tasks-root", root, TASK_A], { HOME: home, GATE_D_CL_GATEWAY: "http://127.0.0.1:9/mcp" });
+    expect(r.status, r.stderr).toBe(9);
+    expect(r.stderr).toContain("'edit' must be a list of paths");
+  });
+
+  it("reports a bad poll setting as a configuration error even without credentials (Codex review of #552)", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const r = codeLoop(repo, ["--tasks-root", root, TASK_A], { HOME: tmp("gd-ext-home-"), GATE_D_CL_POLL_S: "bad" });
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toContain("GATE_D_CL_POLL_S");
   });
 
   it.each(["0", "-1", "2m", "", "86401"])("refuses AT_STOP_CAP_S=%j before any task (INFER-529)", (cap) => {

@@ -172,8 +172,6 @@ def print_scoreboard():
 if args.scoreboard_only:
     raise SystemExit(print_scoreboard())
 
-with open(os.path.expanduser("~/.scout-maintenance.env")) as f:
-    KEY = re.search(r"hs_owner_[A-Za-z0-9_-]+", f.read()).group(0)
 
 def mcp(tool, args):
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -228,6 +226,11 @@ if _poll:
         print(f"error: GATE_D_CL_POLL_S must be a positive number of seconds (got {_poll!r})", file=sys.stderr)
         raise SystemExit(3)
     POLL_S = float(_poll)
+
+# Credentials last: every configuration error above is reported as such (exit 3) before a missing
+# credential file could surface as an uncaught exception (Codex review of #552).
+with open(os.path.expanduser("~/.scout-maintenance.env")) as f:
+    KEY = re.search(r"hs_owner_[A-Za-z0-9_-]+", f.read()).group(0)
 
 
 def grading_env(home):
@@ -385,7 +388,13 @@ for tid in task_ids:
     if external:
         try:
             task_meta = verify_external_task(Path(TASKS), ext_manifest, tid, include_holdout)
-        except (ExternalCorpusError, OSError) as error:
+            # The scope check needs `edit` as a list of paths; check it before any remote work, so a
+            # malformed task cannot abort grading after the code loop ran (Codex review of #552).
+            with open(os.path.join(TASKS, tid, "meta.json"), encoding="utf-8") as handle:
+                edit_targets = json.load(handle).get("edit")
+            if not isinstance(edit_targets, list) or not all(isinstance(e, str) for e in edit_targets):
+                raise ExternalCorpusError("meta.json 'edit' must be a list of paths")
+        except (ExternalCorpusError, OSError, ValueError) as error:
             print(f"FATAL[{tid}]: the external task failed its manifest check; no row written: {error}", file=sys.stderr)
             raise SystemExit(9)
     else:
@@ -483,7 +492,7 @@ for tid in task_ids:
             scope = "G0-files" if scope_violations(Path(tdir), Path(wdir)) else None
         except SpecialWorkspaceFile:
             scope, special_file = "G0-files", True
-        except (ValueError, OSError):
+        except (ValueError, OSError, TypeError):
             scope = "grade-error"
         if scope is not None:
             row["scope"] = scope
