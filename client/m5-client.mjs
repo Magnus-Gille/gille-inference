@@ -1124,7 +1124,24 @@ function contentCaptureToolCall(message) {
   if (message?.method !== "tools/call" || !CONTENT_CAPTURE_TOOLS.has(message?.params?.name)) return null;
   const args = message.params.arguments;
   if (!args || typeof args !== "object" || Array.isArray(args)) return null;
-  return requestsContentSuppression(args) ? message.params.name : null;
+  const batchLevel = requestsContentSuppression(args);
+  if (message.params.name === "ask_batch" && Array.isArray(args.tasks)) {
+    // INFER-533: the gateway confirms the opt-out only for the whole batch, so an opt-out on a
+    // single task (which it could not confirm) is refused here unless the batch carries it too.
+    const perTask = args.tasks.some((task) => task && typeof task === "object" && !Array.isArray(task)
+      && requestsContentSuppression(task));
+    if (perTask && !batchLevel) {
+      throw new M5ClientError("invalid_input",
+        "ask_batch: set content_capture 'none' on the batch; an opt-out on single tasks cannot be confirmed.");
+    }
+  }
+  return batchLevel ? message.params.name : null;
+}
+
+/** A batch item that carries no model output: no text and no reasoning. */
+function isUnansweredBatchItem(item) {
+  return item?.ok === false && (item.text === null || item.text === undefined)
+    && (item.reasoning_content === null || item.reasoning_content === undefined);
 }
 
 /**
@@ -1140,10 +1157,12 @@ function assertContentSuppressionConfirmed(toolName, response) {
   } else if (toolName === "ask_batch") {
     // INFER-533: the batch confirms the opt-out once any task reached ask. Without that marker it
     // may be returned only when no task succeeded, so no unconfirmed answer is presented.
+    // A failed item may still carry model output (a token-limit stop keeps its partial text), so
+    // the marker-free exception covers only a batch in which no item carries any answer content.
     if (result._meta?.content_capture === CONTENT_CAPTURE_SUPPRESSED) return;
     const items = result.structuredContent?.results;
     if (result.isError === true && (result.structuredContent === undefined
-      || (Array.isArray(items) && items.every((item) => item?.ok === false)))) return;
+      || (Array.isArray(items) && items.every(isUnansweredBatchItem)))) return;
   } else {
     let started = result.structuredContent;
     if (started === undefined) {

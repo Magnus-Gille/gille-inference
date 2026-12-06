@@ -163,7 +163,7 @@ export type BlindContextErrorCode =
 
 export interface BlindContextError {
   code: BlindContextErrorCode;
-  /** The offending input path, verbatim as supplied by the caller. null for the request-level codes ("disabled", "too_many_files"). */
+  /** The offending input path, verbatim as supplied by the caller. null for the request-level codes ("disabled", "too_many_files") and for a credential-shaped name, which is never echoed. */
   path: string | null;
   /** Human-readable, actionable message — safe to surface directly to the caller. */
   message: string;
@@ -956,10 +956,11 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
     // Codex round 10: label with the verified in-root target (in key mode identical to the
     // request), and refuse a path whose name itself is credential-shaped. INFER-533: in global
     // mode the requested name may be a symlink alias, so scan it as well as the attested target.
+    // The refusal names no path: the credential-shaped name would otherwise be echoed back.
     if ([rawPath, resolved, attested].some((name) => containsSensitiveContent(name))) {
       return {
         ok: false,
-        error: { code: "sensitive_path", path: rawPath, message: `'${rawPath}' looks like a secret, credential, VCS-internal or state file and is never attached.` },
+        error: { code: "sensitive_path", path: null, message: "A requested file name looks like a credential and is never attached." },
       };
     }
     blocks.push(`${FILE_HEADER(attested)}\n${text}\n${FILE_FOOTER}`);

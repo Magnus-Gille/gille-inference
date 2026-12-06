@@ -70,6 +70,10 @@ describe.skipIf(process.platform !== "linux")("blind context in global mode (INF
     symlinkSync(join(root, "plain.txt"), alias);
     const result = expandBlindContext([alias], { roots: [root], ...CAPS });
     expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.error.code).toBe("sensitive_path");
+    if (result.ok) return;
+    expect(result.error.code).toBe("sensitive_path");
+    // The refusal never echoes the credential-shaped name.
+    expect(result.error.path).toBeNull();
+    expect(JSON.stringify(result.error)).not.toContain(tokenName);
   });
 });

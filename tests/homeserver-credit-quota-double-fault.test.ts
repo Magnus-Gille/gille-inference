@@ -12,7 +12,11 @@ import { closeDb, initDb } from "../src/db.js";
  * (reconcileCredits) would also fail, on both MCP `ask` and HTTP chat.
  */
 
-const fault = vi.hoisted(() => ({ quota: false, refund: false, commit: false, quotaCalls: [] as string[] }));
+const fault = vi.hoisted(() => ({
+  quota: false, refund: false, commit: false, quotaCalls: [] as string[],
+  // Key-liveness checks from this call number on (1-based) report the key revoked; 0 = never.
+  revokeFromCheck: 0, activeChecks: 0,
+}));
 vi.mock("../src/homeserver/quota.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/homeserver/quota.js")>();
   return {
@@ -55,6 +59,11 @@ vi.mock("../src/homeserver/keystore.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/homeserver/keystore.js")>();
   return {
     ...actual,
+    isKeyHashActive: (...args: Parameters<typeof actual.isKeyHashActive>) => {
+      fault.activeChecks++;
+      if (fault.revokeFromCheck > 0 && fault.activeChecks >= fault.revokeFromCheck) return false;
+      return actual.isKeyHashActive(...args);
+    },
     reconcileCredits: (...args: Parameters<typeof actual.reconcileCredits>) => {
       if (fault.refund) throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
       return actual.reconcileCredits(...args);
@@ -126,6 +135,8 @@ beforeEach(() => {
   fault.refund = false;
   fault.commit = false;
   fault.quotaCalls = [];
+  fault.revokeFromCheck = 0;
+  fault.activeChecks = 0;
   upstreamHits = 0;
 });
 
@@ -221,6 +232,33 @@ describe("credit + quota reservation under store faults (INFER-531)", () => {
       warn.mockRestore();
     }
     expect(fault.quotaCalls).toContain(alias);
+    expect(upstreamHits).toBe(0);
+  });
+
+  it("a failed refund of an unrun batch item is logged with its cause and request id (INFER-533)", async () => {
+    const { key } = freshKey("ask");
+    fault.refund = true;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      // Reservation succeeds. Liveness check 1 is the batch's own pre-item check; from check 2 (the
+      // post-admission re-check) the key reads as revoked, so the item is rolled back unrun and the
+      // failing refund must name that cause.
+      fault.revokeFromCheck = 2;
+      await fetch(`http://127.0.0.1:${gatewayPort}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${key}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+          params: { name: "ask_batch", arguments: { tasks: [{ model: "mellum", prompt: "hello" }] } } }),
+      }).then((res) => res.text());
+      const refund = warn.mock.calls.find((call) => call[0] === "ask rollback: credit refund failed");
+      expect(refund).toBeDefined();
+      const detail = refund![1] as Record<string, unknown>;
+      expect(detail["cause"]).toBe("invalid_api_key");
+      expect(typeof detail["request_id"]).toBe("string");
+      expect(detail["reason"]).toBe("Error");
+    } finally {
+      warn.mockRestore();
+    }
     expect(upstreamHits).toBe(0);
   });
 
