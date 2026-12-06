@@ -177,8 +177,9 @@ if [ "$EXTERNAL" = 1 ]; then
   AT_STOP_CAP_S="${AT_STOP_CAP_S-120}"
   AT_STOP_WALL_S="${AT_STOP_WALL_S-300}"
   for v in AT_STOP_CAP_S AT_STOP_WALL_S; do
-    if ! [[ "${!v}" =~ ^[0-9]+$ ]] || [ "$((10#${!v}))" -le 0 ]; then
-      echo "error: $v must be a positive whole number of seconds (got '${!v}')" >&2; exit 3
+    # At most a day, as in the code-loop runner (Codex review of #552).
+    if ! [[ "${!v}" =~ ^[0-9]{1,6}$ ]] || [ "$((10#${!v}))" -le 0 ] || [ "$((10#${!v}))" -gt 86400 ]; then
+      echo "error: $v must be a positive whole number of seconds, at most 86400 (got '${!v}')" >&2; exit 3
     fi
   done
   AT_STOP_MIN_WALL_S=$(( 2 * (10#$AT_STOP_CAP_S + 5) + 60 ))

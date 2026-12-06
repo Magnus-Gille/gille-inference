@@ -30,13 +30,6 @@ CHECK = os.path.join(REPO, "gate-d", "check.sh")
 WORKROOT = os.path.join(REPO, "gate-d", ".work-cl")  # INSIDE the repo: check.sh npx --no-install walks up to node_modules (run.sh lesson)
 RESULTS = os.environ.get("GATE_D_CL_RESULTS", os.path.join(REPO, "data", "gate-d-cl-results.jsonl"))
 POLL_S, DEADLINE_S, WALL_S = 10, 720, 600
-# Tests point the runner at a local stub gateway and need no 10 s poll; production keeps the default.
-_poll = os.environ.get("GATE_D_CL_POLL_S", "")
-if _poll:
-    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", _poll) or float(_poll) <= 0:
-        print(f"error: GATE_D_CL_POLL_S must be a positive number of seconds (got {_poll!r})", file=sys.stderr)
-        raise SystemExit(3)
-    POLL_S = float(_poll)
 GRADER_START_FAILURES = (125, 126, 127)
 
 sys.path.insert(0, os.path.join(REPO, "gate-d"))
@@ -219,11 +212,22 @@ GRADE_CAP_S = int(_cap)
 # inner caps plus kill grace (INFER-529, the same rule as gate-d/run.sh).
 # Validated only for external corpora, the only ones that run at-stop.sh (Codex review of #552).
 _at_cap = os.environ.get("AT_STOP_CAP_S", "120") if external else "120"
-if not re.fullmatch(r"[0-9]+", _at_cap) or int(_at_cap) <= 0:
-    print(f"error: AT_STOP_CAP_S must be a positive whole number of seconds (got {_at_cap!r})", file=sys.stderr)
+# At most a day: the derived wall must stay a valid poll timeout everywhere (a 2,160,070 s wait
+# overflows PollSelector's 32-bit milliseconds, after the remote work is done: Codex review of #552).
+if not re.fullmatch(r"[0-9]+", _at_cap) or not 0 < int(_at_cap) <= 86400:
+    print(f"error: AT_STOP_CAP_S must be a positive whole number of seconds, at most 86400 (got {_at_cap!r})", file=sys.stderr)
     raise SystemExit(3)
 AT_STOP_CAP_S = int(_at_cap)
 AT_STOP_WALL_S = max(300, 2 * (AT_STOP_CAP_S + 5) + 60)
+# Validated here, after the reporting-only exits (--list-tasks, --scoreboard-only), before any
+# live submission (Codex review of #552).
+# Tests point the runner at a local stub gateway and need no 10 s poll; production keeps the default.
+_poll = os.environ.get("GATE_D_CL_POLL_S", "")
+if _poll:
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", _poll) or float(_poll) <= 0:
+        print(f"error: GATE_D_CL_POLL_S must be a positive number of seconds (got {_poll!r})", file=sys.stderr)
+        raise SystemExit(3)
+    POLL_S = float(_poll)
 
 
 def grading_env(home):

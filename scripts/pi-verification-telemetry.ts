@@ -491,29 +491,34 @@ function invokedDirectly(): boolean {
 }
 
 // Standalone entry point: tsx scripts/pi-verification-telemetry.ts <pi-events.ndjson>
-if (invokedDirectly()) {
-  const args = process.argv.slice(2);
+/** Line by line, as the live recorder does: a transcript past V8's string limit still summarizes. */
+async function cli(args: string[]): Promise<number> {
   if (args.length !== 1) {
     console.error("usage: pi-verification-telemetry.ts <pi-events.ndjson>");
-    process.exitCode = 2;
-  } else {
-    // Line by line, as the live recorder does: a transcript past V8's string limit still summarizes.
-    const t = createVerificationTelemetry();
-    try {
-      for await (const line of createInterface({ input: createReadStream(args[0]!), crlfDelay: Infinity })) {
-        if (line.trim() === "") continue;
-        try {
-          const ev = object(JSON.parse(line) as unknown);
-          if (ev === null) t.unparseable();
-          else t.observe(ev);
-        } catch {
-          t.unparseable();
-        }
-      }
-      console.log(JSON.stringify(t.summary()));
-    } catch (error) {
-      console.error(`could not read transcript: ${error instanceof Error ? error.message : String(error)}`);
-      process.exitCode = 1;
-    }
+    return 2;
   }
+  const t = createVerificationTelemetry();
+  try {
+    for await (const line of createInterface({ input: createReadStream(args[0]!), crlfDelay: Infinity })) {
+      if (line.trim() === "") continue;
+      try {
+        const ev = object(JSON.parse(line) as unknown);
+        if (ev === null) t.unparseable();
+        else t.observe(ev);
+      } catch {
+        t.unparseable();
+      }
+    }
+  } catch (error) {
+    console.error(`could not read transcript: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+  console.log(JSON.stringify(t.summary()));
+  return 0;
+}
+
+// No top-level await: a copied bundle without "type": "module" makes tsx compile this file as
+// CommonJS, which rejects it (Codex review of #552).
+if (invokedDirectly()) {
+  void cli(process.argv.slice(2)).then((code) => { process.exitCode = code; });
 }

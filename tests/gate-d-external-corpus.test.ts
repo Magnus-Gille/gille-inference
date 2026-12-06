@@ -764,6 +764,27 @@ sys.exit(1)
     expect(r.stderr).toContain("AT_STOP_CAP_S must be a positive whole number");
   });
 
+  it("at-stop.sh shortens a check's timeout to the time left before the deadline (Codex review of #552)", () => {
+    const task = join(REAL_ROOT, "gate-d", "tasks", "01-make-failing-test-pass");
+    const work = tmp("gd-ext-as-");
+    cpSync(join(task, "repo"), work, { recursive: true });
+    // A recording timeout: logs its duration, then runs the check unbounded.
+    const bin = tmp("gd-ext-rec-");
+    const log = join(bin, "timeout.log");
+    writeFileSync(join(bin, "timeout"), `#!/usr/bin/env bash\necho "$3" >> ${log}\nshift 3\nexec "$@"\n`);
+    chmodSync(join(bin, "timeout"), 0o755);
+    const r = spawnSync("bash", [join(REAL_ROOT, "gate-d", "at-stop.sh"), task, work], {
+      encoding: "utf8", env: cleanEnv({ PATH: `${bin}:${process.env.PATH}`, AT_STOP_CAP_S: "120",
+        AT_STOP_DEADLINE: String(Math.floor(Date.now() / 1000) + 40), AT_STOP_TOOLCHAIN: join(REAL_ROOT, "node_modules") }) });
+    expect(r.status, r.stderr).toBe(0);
+    const caps = readFileSync(log, "utf8").trim().split("\n").map(Number);
+    expect(caps.length).toBeGreaterThan(0);
+    for (const cap of caps) {
+      expect(cap).toBeGreaterThan(0);
+      expect(cap).toBeLessThanOrEqual(30); // 40 s left minus the 10 s margin, never the 120 s cap
+    }
+  });
+
   it("at-stop.sh measures nothing without a timeout binary (Codex review of #552)", () => {
     const task = join(REAL_ROOT, "gate-d", "tasks", "01-make-failing-test-pass");
     const work = tmp("gd-ext-as-");
@@ -1150,7 +1171,7 @@ s.serve_forever()
     expect(board.stdout).toContain('"completed": 0');
   });
 
-  it.each(["0", "-1", "2m", ""])("refuses AT_STOP_CAP_S=%j before any task (INFER-529)", (cap) => {
+  it.each(["0", "-1", "2m", "", "86401"])("refuses AT_STOP_CAP_S=%j before any task (INFER-529)", (cap) => {
     const repo = fixtureRepo();
     const root = corpus();
     const home = tmp("gd-ext-home-");
