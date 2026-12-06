@@ -108,28 +108,37 @@ export interface ArchitectureFamily {
 
 /**
  * The arch-generic MTP drafter must be constructed by executable code in a
- * `COMMON_SPECULATIVE_TYPE_DRAFT_MTP` arm of some `switch` itself: a
- * `std::make_unique<common_speculative_impl_draft_mtp>(...)` call before that arm's first exit
- * keyword and before the next peer label or the switch's closing brace. Arms are found with a C++
- * lexer that ignores comments, string literals and preprocessor lines and tracks brace depth, so a
- * commented-out construction, a fall-through to another arm, or code after the switch does not
- * count.
+ * `COMMON_SPECULATIVE_TYPE_DRAFT_MTP` arm of some `switch` itself: the arm's first statement is
+ * `X.push_back(std::make_unique<common_speculative_impl_draft_mtp>(args));` or
+ * `return std::make_unique<common_speculative_impl_draft_mtp>(args);`, exactly (see
+ * `armConstructs`). Arms are found with a C++ lexer that ignores comments, string literals and
+ * preprocessor lines and tracks brace depth, so a commented-out construction, a fall-through to
+ * another arm, or code after the switch does not count; any other form fails closed.
  */
 export const DRAFT_MTP_CASE_CONSTRUCTS_DRAFTER: SourcePattern = {
   description: "COMMON_SPECULATIVE_TYPE_DRAFT_MTP case body constructs common_speculative_impl_draft_mtp",
-  test: (source) =>
-    cppCaseArms(lexCpp(source), "COMMON_SPECULATIVE_TYPE_DRAFT_MTP").some((arm) =>
-      armConstructs(arm, "common_speculative_impl_draft_mtp")
-    ),
+  test: (source) => {
+    const tokens = lexCpp(source);
+    if (tokens.opaque) return false;
+    return cppCaseArms(tokens, "COMMON_SPECULATIVE_TYPE_DRAFT_MTP").some((arm) =>
+      armConstructs(tokens, arm, "common_speculative_impl_draft_mtp")
+    );
+  },
 };
 
-/** The draft-mtp drafter's own definition calls `llama_model_n_layer_nextn(...)` (reads the MTP head). */
+/**
+ * The draft-mtp drafter's own function body assigns the layer count read through
+ * `llama_model_n_layer_nextn(...)` (reads the MTP head), in the allowlisted form `hasCall` accepts.
+ */
 export const DRAFT_MTP_READS_NEXTN_LAYERS: SourcePattern = {
   description: "common_speculative_impl_draft_mtp calls llama_model_n_layer_nextn",
-  test: (source) =>
-    cppClassBodies(lexCpp(source), "common_speculative_impl_draft_mtp").some((body) =>
-      hasCall(body, "llama_model_n_layer_nextn")
-    ),
+  test: (source) => {
+    const tokens = lexCpp(source);
+    if (tokens.opaque) return false;
+    return cppClassBodies(tokens, "common_speculative_impl_draft_mtp").some((body) =>
+      hasCall(tokens, body, "llama_model_n_layer_nextn")
+    );
+  },
 };
 
 function requirements(architecture: string, family: ArchitectureFamily): ArchitectureSupport {

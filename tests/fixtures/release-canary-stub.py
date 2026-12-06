@@ -7,7 +7,7 @@ json_float, external_html, relative_script, data_url_html, spaced_word, trailing
 no_timings, no_reasoning_fields, blank_reasoning, huge_body, endless_stream, partial_draft,
 srcset_mixed, srcset_data, srcset_encoded, slow_headers, late_done, off_missing, bool_timings,
 long_line, wrong_model, no_model, js_data, flat_reasoning_off, flat_reasoning_high, contradicted_image,
-svg_namespace, strict_effort (rejects reasoning_effort "off"), slow_image (appends each POST to <port-file>.posts). Mode "proxy" just records any request it receives to <port-file>.hits.
+svg_namespace, cr_lines, crlf_lines, strict_effort (rejects reasoning_effort "off"), slow_image (appends each POST to <port-file>.posts). Mode "proxy" just records any request it receives to <port-file>.hits.
 """
 import base64
 import http.server
@@ -140,19 +140,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        real_write = self.wfile.write
+
+        def write(data: bytes):
+            # cr_lines: every line ends in CR alone; crlf_lines: in CRLF (both are valid SSE).
+            if MODE == "cr_lines":
+                data = data.replace(b"\n", b"\r")
+            elif MODE == "crlf_lines":
+                data = data.replace(b"\n", b"\r\n")
+            return real_write(data)
+
         if MODE == "endless_stream":
             try:
                 while True:
-                    self.wfile.write(f"data: {json.dumps({'choices': [{'delta': {'content': 'x'}}]})}\n\n".encode())
+                    write(f"data: {json.dumps({'choices': [{'delta': {'content': 'x'}}]})}\n\n".encode())
                     self.wfile.flush()
                     time.sleep(0.05)
             except (BrokenPipeError, ConnectionResetError):
                 return
         for word in ["Once", " upon", " a", " time"]:
-            self.wfile.write(f"data: {json.dumps({'choices': [{'delta': {'content': word}}]})}\n\n".encode())
+            write(f"data: {json.dumps({'choices': [{'delta': {'content': word}}]})}\n\n".encode())
             self.wfile.flush()
             if MODE == "stream_error":
-                self.wfile.write(b'data: {"error": {"message": "slot died"}}\n\n')
+                write(b'data: {"error": {"message": "slot died"}}\n\n')
                 return
         tail = {**({"model": self.model} if self.model else {}), "choices": [], "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 4},
                 "timings": {"predicted_per_second": 42.0, "prompt_per_second": 900.0, "draft_n": 10, "draft_n_accepted": 7}}
@@ -165,14 +175,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if MODE == "long_line":
             tail["pad"] = "x" * 3000
         if MODE == "late_done":
-            self.wfile.write(f"data: {json.dumps(tail)}\n\n".encode())
+            write(f"data: {json.dumps(tail)}\n\n".encode())
             self.wfile.flush()
             time.sleep(3)
-            self.wfile.write(b"data: [DONE]\n\n")
+            write(b"data: [DONE]\n\n")
             return
-        self.wfile.write(f"data: {json.dumps(tail)}\n\n".encode())
+        write(f"data: {json.dumps(tail)}\n\n".encode())
         if MODE != "no_done":
-            self.wfile.write(b"data: [DONE]\n\n")
+            write(b"data: [DONE]\n\n")
 
 
 server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
