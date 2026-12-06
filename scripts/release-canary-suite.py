@@ -111,7 +111,8 @@ def bounded_create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, s
     request's remaining time); an IP literal is connected directly."""
     host, port = address
     try:
-        literal = ipaddress.ip_address(host)
+        # A zone-scoped IPv6 literal (fe80::1%en0) needs the resolver's interface index.
+        literal = None if "%" in host else ipaddress.ip_address(host)
     except ValueError:
         literal = None
     if literal is not None:

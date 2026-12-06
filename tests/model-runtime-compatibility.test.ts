@@ -527,6 +527,9 @@ describe("architecture family table", () => {
       ["a construction spliced into a plain line comment (Codex r1)", GOOD_ARM.replace(CALL, `// spliced \\\n${CALL}`)],
       ["a vendor factory with a nested std namespace (Codex r1)", GOOD_ARM.replace("std::make_unique<common_speculative_impl_draft_mtp>", "vendor::std::make_unique<::common_speculative_impl_draft_mtp>")],
       ["an unparenthesized sizeof operand (Codex r1)", GOOD_ARM.replace(CALL, "(void) sizeof ::std::make_unique<::common_speculative_impl_draft_mtp>(config.params, n_seq);")],
+      ["a construction after the alternative token 'and' (Codex r2)", GOOD_ARM.replace(CALL, "(void) (enabled and bool(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq)));")],
+      ["a construction after the alternative token 'or' (Codex r2)", GOOD_ARM.replace(CALL, "(void) (disabled or bool(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq)));")],
+      ["a break hidden by a raw string in a directive (Codex r2)", GOOD_ARM.replace(`${CALL}\n                break;`, `#define EXAMPLE R"("/*)"\n                break; /* note */\n                ${CALL}`)],
       ["a case label under the preprocessor before an unguarded construction", GOOD_ARM.replace("case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {", "#ifdef GGML_USE_MTP\n            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:\n#endif\n            {")],
     ])("fails closed on %s", (_label, arm) => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
@@ -562,6 +565,16 @@ describe("architecture family table", () => {
       const result = qwen4Result(sources);
       expect(result.supported).toBe(false);
       expect(result.reasons.join(" ")).toMatch(/calls llama_model_n_layer_nextn/);
+    });
+
+    it("scans deeply nested parentheses in one arm in linear time (Codex r2)", () => {
+      const depth = 20000;
+      const arm = GOOD_ARM.replace(CALL, `(void) ${"(".repeat(depth)}0${")".repeat(depth)};\n                ${CALL}`);
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["common/speculative.cpp"] = sources["common/speculative.cpp"]!.replace(GOOD_ARM, arm);
+      const started = Date.now();
+      expect(qwen4Result(sources).reasons).toEqual([]);
+      expect(Date.now() - started).toBeLessThan(2000);
     });
 
     it("scans deeply nested switches in linear time", () => {

@@ -25,6 +25,19 @@ export interface Token {
 const CPP_PUNCT = ["::", "->", "<<=", ">>=", "...", "&&", "||", "==", "!=", "<=", ">=", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="];
 
 /**
+ * End index (exclusive) of a raw string literal `[u8|u|U|L]R"delim(...)delim"` starting at `i`,
+ * or null when none starts there. A raw string with no closing delimiter runs to the end.
+ */
+function rawStringAt(source: string, i: number): number | null {
+  if (i > 0 && /[A-Za-z0-9_]/.test(source[i - 1]!)) return null; // inside an identifier
+  const raw = /^(?:u8|u|U|L)?R"([^()\\\s]{0,16})\(/.exec(source.slice(i, i + 24));
+  if (!raw) return null;
+  const close = `)${raw[1]}"`;
+  const end = source.indexOf(close, i + raw[0].length);
+  return end < 0 ? source.length : end + close.length;
+}
+
+/**
  * Index of the newline that ends the `//` comment starting at `i` (or the source length). A
  * backslash-newline splice (translation phase 2) continues the comment onto the next line.
  */
@@ -92,6 +105,11 @@ export function lexCpp(source: string): Token[] {
         } else if (source[i] === "/" && source[i + 1] === "/") {
           // A backslash-newline splice continues the comment, and with it the directive.
           i = lineCommentEnd(source, i);
+        } else if (rawStringAt(source, i) !== null) {
+          // A raw string is skipped whole (its body may hold quotes or comment markers).
+          const end = rawStringAt(source, i)!;
+          text += '""';
+          i = end;
         } else if (source[i] === '"' || source[i] === "'") {
           const quote = source[i]!;
           let j = i + 1;
@@ -119,11 +137,9 @@ export function lexCpp(source: string): Token[] {
       continue;
     }
     lineStart = false;
-    const raw = /^(?:u8|u|U|L)?R"([^()\\\s]{0,16})\(/.exec(source.slice(i, i + 24));
-    if (raw) {
-      const close = `)${raw[1]}"`;
-      const end = source.indexOf(close, i + raw[0].length);
-      i = end < 0 ? n : end + close.length;
+    const rawEnd = rawStringAt(source, i);
+    if (rawEnd !== null) {
+      i = rawEnd;
       push({ kind: "str", text: '""' });
       continue;
     }
@@ -245,6 +261,8 @@ const CONTROL_KEYWORDS = new Set(["if", "else", "while", "for", "do", "switch", 
 const EXPRESSION_INTRODUCERS = new Set(["return", "co_return", "co_await", "co_yield", "throw", "case", "else", "do"]);
 /** Operators after which the right operand is evaluated only conditionally. */
 const CONDITIONAL_OPS = new Set(["?", "&&", "||"]);
+/** The alternative spellings of `&&` and `||` (lexed as names). */
+const CONDITIONAL_WORDS = new Set(["and", "or"]);
 /** Tokens after which a `{` opens a statement block (not a braced initializer). */
 const BLOCK_AFTER = new Set([";", "{", "}", ":", ")", "else", "do", "try"]);
 /** Tokens after which a `{` opens a plain, unconditional compound statement. */
@@ -338,12 +356,13 @@ export function armConstructs(tokens: Token[], arm: TokenRange, className: strin
     tainted: boolean;
     /** The current statement in this block is a `return`. */
     inReturn: boolean;
+    /** The nearest enclosing block frame (itself for a block), cached so lookups are constant-time. */
+    stmt: Frame | null;
   }
-  const frames: Frame[] = [{ block: true, ok: true, tainted: false, inReturn: false }];
-  const blockFrame = (): Frame => {
-    for (let f = frames.length - 1; f >= 0; f--) if (frames[f]!.block) return frames[f]!;
-    return frames[0]!;
-  };
+  const root: Frame = { block: true, ok: true, tainted: false, inReturn: false, stmt: null };
+  root.stmt = root;
+  const frames: Frame[] = [root];
+  const blockFrame = (): Frame => frames[frames.length - 1]!.stmt!;
   let statementStart = true;
   for (let k = arm.start; k < arm.end; k++) {
     const t = tokens[k]!;
@@ -353,11 +372,13 @@ export function armConstructs(tokens: Token[], arm: TokenRange, className: strin
       const prev = k > arm.start ? tokens[k - 1]!.text : ":";
       if (t.text === "{" && top.block && BLOCK_AFTER.has(prev)) {
         const plain = PLAIN_BLOCK_AFTER.has(prev) && statementStart;
-        frames.push({ block: true, ok: top.ok && plain && !t.conditional, tainted: false, inReturn: false });
+        const frame: Frame = { block: true, ok: top.ok && plain && !t.conditional, tainted: false, inReturn: false, stmt: null };
+        frame.stmt = frame;
+        frames.push(frame);
         statementStart = true;
       } else {
         const argumentList = t.text === "(" && !UNEVALUATED.has(prev);
-        frames.push({ block: false, ok: top.ok && argumentList && !t.conditional, tainted: false, inReturn: false });
+        frames.push({ block: false, ok: top.ok && argumentList && !t.conditional, tainted: false, inReturn: false, stmt: top.stmt });
         statementStart = false;
       }
       continue;
@@ -389,7 +410,7 @@ export function armConstructs(tokens: Token[], arm: TokenRange, className: strin
     }
     // An unevaluated operator (`sizeof x`, `decltype(...)`) anywhere earlier in the statement makes
     // the rest of it suspect too, parenthesised or not.
-    if ((t.kind === "name" && (CONTROL_KEYWORDS.has(t.text) || UNEVALUATED.has(t.text)))
+    if ((t.kind === "name" && (CONTROL_KEYWORDS.has(t.text) || UNEVALUATED.has(t.text) || CONDITIONAL_WORDS.has(t.text)))
       || (t.kind === "op" && CONDITIONAL_OPS.has(t.text))) {
       stmt.tainted = true;
       continue;

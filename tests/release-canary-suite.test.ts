@@ -378,6 +378,22 @@ describe("release-canary-suite internals (INFER-546)", () => {
     expect(run.stdout.trim()).toBe("unicode label too long");
   });
 
+  it("sends a zone-scoped IPv6 literal through the bounded resolver (Codex r2)", () => {
+    const run = pythonUnit([
+      "import socket",
+      "server = socket.socket(); server.bind(('127.0.0.1', 0)); server.listen(1)",
+      "calls = []",
+      "def fake(host, port, *a, **k):",
+      "    calls.append(host)",
+      "    return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', server.getsockname())]",
+      "socket.getaddrinfo = fake",
+      "sock = canary.bounded_create_connection(('fe80::1%lo', server.getsockname()[1]), 2)",
+      "print(calls, sock.getpeername() == server.getsockname())",
+    ].join("\n"));
+    expect(run.stderr).toBe("");
+    expect(run.stdout.trim()).toBe("['fe80::1%lo'] True");
+  });
+
   it("connects to an IP literal without calling the resolver", () => {
     const run = pythonUnit([
       "import socket",
