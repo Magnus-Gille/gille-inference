@@ -40,7 +40,7 @@ performs every root step in this runbook in order (boundary check, root-owned co
 rule and verification, system unit) and stops at the first failed or inconclusive check. It is
 idempotent and safe to re-run. The sections below explain what it does and why.
 
-Lessons from the first installation on the M5 (2026-12):
+Lessons from the first installation on the M5:
 
 - **Only one server per folder.** Another `claude remote-control` serving the same folder (for
   example one the owner started under their own account) makes the new server fail with

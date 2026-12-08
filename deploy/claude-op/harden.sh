@@ -14,6 +14,11 @@
 set -euo pipefail
 GATEWAY_PORT=${GATEWAY_PORT:-8080}
 BACKEND_PORT=${BACKEND_PORT:-8091}
+export LC_ALL=C
+for v in GATEWAY_PORT BACKEND_PORT; do
+  [[ ${!v} =~ ^[0-9]{1,5}$ ]] && [ "${!v}" -ge 1 ] && [ "${!v}" -le 65535 ] \
+    || { echo "ABORT: $v must be a port number"; exit 1; }
+done
 if [ -z "${HEALTH_URL:-}" ]; then
   ts_ip=$(tailscale ip -4 2>/dev/null | head -n1 || true)
   [ -n "$ts_ip" ] || { echo "Set HEALTH_URL (no Tailscale IPv4 found)"; exit 1; }
@@ -53,32 +58,15 @@ JSON
 
 echo "== 0. Preconditions"
 # Only one Remote Control server may serve the working folder ("folder already served").
-others=$(pgrep -a -f 'claude remote-control' || true)
-if [ -n "$others" ]; then
-  while read -r pid _; do
-    owner=$(ps -o user= -p "$pid" 2>/dev/null || true)
-    if [ -n "$owner" ] && [ "$owner" != claude-op ]; then
-      echo "ABORT: another Remote Control server runs as $owner (pid $pid); stop it first"; exit 1
-    fi
-  done <<<"$others"
-fi
+# Any server outside claude-op is treated as a conflict (pids and owners only, never argv).
+for pid in $(pgrep -f 'claude remote-control' || true); do
+  owner=$(ps -o user= -p "$pid" 2>/dev/null || true)
+  if [ -n "$owner" ] && [ "$owner" != claude-op ]; then
+    echo "ABORT: a Remote Control server runs as $owner (pid $pid); stop it first"; exit 1
+  fi
+done
 
-echo "== 1. Stop the earlier user-level or manual server"
-if [ -f "$CO_HOME/.config/systemd/user/claude-rc.service" ]; then
-  sudo -u claude-op XDG_RUNTIME_DIR=/run/user/$CO_UID systemctl --user disable --now claude-rc || true
-  sudo rm -f "$CO_HOME/.config/systemd/user/claude-rc.service"
-fi
-sudo systemctl stop claude-rc 2>/dev/null || true
-sudo -u claude-op env TERM=xterm-256color tmux kill-server 2>/dev/null || true
-sudo -u claude-op env TERM=xterm-256color tmux -L claude-rc kill-server 2>/dev/null || true
-sudo loginctl disable-linger claude-op 2>/dev/null || true
-# A bridge pointer left by an earlier manually started server makes the new server try to resume
-# that environment; move it aside (kept as .old for inspection).
-while IFS= read -r ptr; do
-  sudo mv -f "$ptr" "${ptr}.old" && echo "moved aside: $ptr"
-done < <(sudo find "$CO_HOME" -maxdepth 4 -name bridge-pointer.json 2>/dev/null)
-
-echo "== 2. OS boundary check"
+echo "== 1. OS boundary check"
 fail=0
 probe() { sudo -n -u claude-op /bin/sh -c 'if test "$1" "$2"; then exit 10; else exit 20; fi' _ "$1" "$2"; }
 check() { set +e; probe "$1" "$2"; rc=$?; set -e
@@ -86,20 +74,28 @@ check() { set +e; probe "$1" "$2"; rc=$?; set -e
 [ "$(id -nG claude-op)" = "claude-op" ] || { echo "claude-op has extra groups"; fail=1; }
 sudo -n -l -U claude-op 2>&1 | grep -q "is not allowed to run sudo" || { echo "claude-op sudoers check failed"; fail=1; }
 for f in "${REQUIRED_FILES[@]}"; do
-  if sudo -n test -f "$f"; then check -r "$f" read; else echo "INCONCLUSIVE: required $f missing"; fail=1; fi
+  set +e; sudo -n test -f "$f"; rc=$?; set -e
+  case $rc in 0) check -r "$f" read ;; 1) echo "INCONCLUSIVE: required $f missing"; fail=1 ;; *) echo "INCONCLUSIVE: sudo failed for $f"; fail=1 ;; esac
 done
+dir_state() { set +e; sudo -n test -d "$1"; local rc=$?; set -e; echo "$rc"; }
 for d in "${REQUIRED_DIRS[@]}"; do
-  if sudo -n test -d "$d"; then check -r "$d" list; check -x "$d" traverse
-  else echo "INCONCLUSIVE: required $d missing"; fail=1; fi
+  case $(dir_state "$d") in
+    0) check -r "$d" list; check -x "$d" traverse ;;
+    1) echo "INCONCLUSIVE: required $d missing"; fail=1 ;;
+    *) echo "INCONCLUSIVE: sudo failed for $d"; fail=1 ;;
+  esac
 done
 for d in "${OPTIONAL_DIRS[@]}"; do
-  if sudo -n test -d "$d"; then check -r "$d" list; check -x "$d" traverse
-  else echo "absent (nothing to protect): $d"; fi
+  case $(dir_state "$d") in
+    0) check -r "$d" list; check -x "$d" traverse ;;
+    1) echo "absent (nothing to protect): $d" ;;
+    *) echo "INCONCLUSIVE: sudo failed for $d"; fail=1 ;;
+  esac
 done
 [ "$fail" = 0 ] || { echo "ABORT: boundary check failed"; exit 1; }
 echo "boundary OK"
 
-echo "== 3. Root-owned config"
+echo "== 2. Root-owned config"
 sudo install -d -o root -g root -m 0755 /etc/claude-op /etc/claude-code
 sudo tee /etc/claude-op/firewall.nft >/dev/null <<NFT
 table inet claude_op
@@ -124,11 +120,17 @@ echo '{ "permissions": { "defaultMode": "default", "disableAutoMode": "disable" 
   | sudo tee /etc/claude-op/rc-settings.json >/dev/null
 MS=/etc/claude-code/managed-settings.json
 if sudo test -e "$MS"; then
-  if printf '%s\n' "$MANAGED_SETTINGS" | sudo cmp -s - "$MS"; then
-    echo "managed settings already in place"
-  else
-    echo "ABORT: $MS exists with other content; merge the keys from the runbook by hand"; exit 1
-  fi
+  # Accept an existing file (identical or hand-merged) only if it carries every required key.
+  sudo python3 -I - "$MS" "$MANAGED_SETTINGS" <<'PY' || { echo "ABORT: $MS lacks required keys; merge the keys from the runbook by hand"; exit 1; }
+import json, sys
+have = json.load(open(sys.argv[1])); want = json.loads(sys.argv[2])
+ok = all(have.get(k) == want[k] for k in ("allowManagedPermissionRulesOnly", "allowManagedHooksOnly"))
+hp, wp = have.get("permissions", {}), want["permissions"]
+ok = ok and all(hp.get(k) == wp[k] for k in ("defaultMode", "disableBypassPermissionsMode", "disableAutoMode"))
+ok = ok and set(wp["deny"]) <= set(hp.get("deny", []))
+sys.exit(0 if ok else 1)
+PY
+  echo "managed settings present with the required keys"
 else
   printf '%s\n' "$MANAGED_SETTINGS" | sudo tee "$MS" >/dev/null
 fi
@@ -136,8 +138,9 @@ sudo chown root:root /etc/claude-op/* "$MS"
 sudo chmod 0644 /etc/claude-op/firewall.nft /etc/claude-op/rc-settings.json "$MS"
 sudo chmod 0755 /etc/claude-op/check-firewall.sh
 
-echo "== 4. Load and verify the loopback rule"
-sudo /etc/claude-op/check-firewall.sh && echo "rule loaded"
+echo "== 3. Load and verify the loopback rule"
+sudo /etc/claude-op/check-firewall.sh
+echo "rule loaded"
 timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$BACKEND_PORT" \
   || { echo "INCONCLUSIVE: backend not listening on 127.0.0.1:$BACKEND_PORT"; exit 1; }
 set +e
@@ -152,9 +155,27 @@ case $rc in
   10) echo "ABORT: backend reachable as claude-op"; exit 1 ;;
   *)  echo "INCONCLUSIVE: probe rc=$rc"; exit 1 ;;
 esac
-sudo -n -u claude-op curl -fsS -o /dev/null "$HEALTH_URL" \
+sudo -n -u claude-op curl -fsS --max-time 5 -o /dev/null "$HEALTH_URL" \
   || { echo "ABORT: gateway not reachable as claude-op at $HEALTH_URL"; exit 1; }
 echo "loopback OK"
+
+echo "== 4. Stop the earlier user-level or manual server (all checks passed)"
+legacy=$CO_HOME/.config/systemd/user/claude-rc.service
+if sudo -u claude-op test -f "$legacy"; then
+  sudo -u claude-op XDG_RUNTIME_DIR=/run/user/$CO_UID systemctl --user disable --now claude-rc
+  sudo -u claude-op rm -f "$legacy"
+  sudo -u claude-op XDG_RUNTIME_DIR=/run/user/$CO_UID systemctl --user daemon-reload
+fi
+if sudo -u claude-op XDG_RUNTIME_DIR=/run/user/$CO_UID systemctl --user is-active --quiet claude-rc 2>/dev/null; then
+  echo "ABORT: legacy user unit still active"; exit 1
+fi
+# Only the known legacy tmux session on the default socket, never other sessions.
+sudo -u claude-op env TERM=xterm-256color tmux kill-session -t rc 2>/dev/null || true
+sudo loginctl disable-linger claude-op 2>/dev/null || true
+# A bridge pointer left by an earlier manually started server makes the new server try to resume
+# that environment; move it aside as claude-op (kept as .old for inspection).
+sudo -u claude-op find "$CO_HOME" -maxdepth 4 -name bridge-pointer.json \
+  -exec sh -c 'for p; do mv -f "$p" "$p.old" && echo "moved aside: $p"; done' _ {} +
 
 echo "== 5. System unit"
 sudo tee /etc/systemd/system/claude-rc.service >/dev/null <<'UNIT'
