@@ -64,7 +64,7 @@ sudo -n true || { echo "ABORT: passwordless sudo is required for the checks"; ex
 # Prints "pid uid cwd managed", managed=1 when inside the system claude-rc unit.
 rc_servers() {
   local pids rc
-  set +e; pids=$(pgrep -f 'claude remote-control'); rc=$?; set -e
+  set +e; pids=$(pgrep -f 'claude (remote-control|rc)( |$)'); rc=$?; set -e
   case $rc in 0|1) ;; *) echo "ABORT: pgrep failed (rc=$rc)" >&2; exit 1 ;; esac
   for pid in $pids; do
     uid=$(sudo stat -c %u "/proc/$pid" 2>/dev/null) || continue
@@ -125,6 +125,9 @@ snapshot() { sudo sha256sum /etc/claude-op/firewall.nft /etc/claude-op/check-fir
   /etc/claude-op/rc-settings.json /etc/claude-code/managed-settings.json \
   /etc/systemd/system/claude-rc.service; }
 applied=$(sudo cat "$APPLIED" 2>/dev/null || true)
+if sudo test -d /etc/systemd/system/claude-rc.service.d && [ -n "$(sudo ls -A /etc/systemd/system/claude-rc.service.d)" ]; then
+  echo "ABORT: drop-ins in /etc/systemd/system/claude-rc.service.d could change the unit; review them"; exit 1
+fi
 if sudo test -d /etc/claude-code/managed-settings.d && [ -n "$(sudo ls -A /etc/claude-code/managed-settings.d)" ]; then
   echo "ABORT: /etc/claude-code/managed-settings.d has drop-ins; review and merge them by hand"; exit 1
 fi
@@ -148,7 +151,9 @@ if ! sudo cmp -s /etc/claude-op/firewall.nft.new /etc/claude-op/firewall.nft; th
   fi
 fi
 sudo mv -f /etc/claude-op/firewall.nft.new /etc/claude-op/firewall.nft
-sudo tee /etc/claude-op/check-firewall.sh >/dev/null <<CHK
+sudo tee /etc/claude-op/check-firewall.sh.new >/dev/null <<CHK
+sudo chmod 0755 /etc/claude-op/check-firewall.sh.new
+sudo mv -f /etc/claude-op/check-firewall.sh.new /etc/claude-op/check-firewall.sh
 #!/bin/sh
 set -eu
 GATEWAY_PORT=${GATEWAY_PORT}
@@ -160,6 +165,9 @@ CHK
 echo '{ "permissions": { "defaultMode": "default", "disableAutoMode": "disable" } }' \
   | sudo tee /etc/claude-op/rc-settings.json >/dev/null
 MS=/etc/claude-code/managed-settings.json
+if sudo test -L "$MS" || { sudo test -e "$MS" && ! sudo test -f "$MS"; }; then
+  echo "ABORT: $MS must be a regular file, not a link or other type"; exit 1
+fi
 if sudo test -e "$MS"; then
   # Accept an existing file (identical or hand-merged) only if it carries every required key.
   sudo python3 -I - "$MS" "$MANAGED_SETTINGS" <<'PY' || { echo "ABORT: $MS lacks required keys; merge the keys from the runbook by hand"; exit 1; }
@@ -265,7 +273,6 @@ RestartSec=30
 WantedBy=multi-user.target
 UNIT
 sudo systemctl daemon-reload
-sudo systemctl enable claude-rc
 # Restarting archives open sessions; only restart when something changed or it is not running.
 # A tmux server on the unit's socket that systemd did not start (for example left over from the
 # interactive bootstrap) would be reused by ExecStart outside the unit's isolation.
@@ -285,6 +292,8 @@ else
   printf '%s\n' "$current" | sudo tee "$APPLIED" >/dev/null
 fi
 systemctl is-active claude-rc
+# Enable at boot only after every check and the start have succeeded.
+sudo systemctl enable claude-rc
 sudo -u claude-op env TERM=xterm-256color tmux -L claude-rc capture-pane -p -t rc | tail -8
 echo "== Done. If the lines above show a y/n question, answer it in:"
 echo "   sudo -u claude-op env TERM=xterm-256color tmux -L claude-rc attach -t rc   (then Ctrl-b d)"
