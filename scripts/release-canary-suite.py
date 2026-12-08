@@ -105,14 +105,19 @@ def resolve_bounded(host: str, port: int, limit: float) -> list:
             result["error"] = exc
 
     worker = threading.Thread(target=lookup, name="canary-resolve", daemon=True)
+    # Registered before the wait: the request deadline (SIGALRM) can interrupt join() itself, and
+    # the next request must still see this lookup as pending.
+    with _STALLED_LOOKUPS_LOCK:
+        _STALLED_LOOKUPS[key] = worker
     worker.start()
     worker.join(max(0.001, limit))
     if worker.is_alive():
-        with _STALLED_LOOKUPS_LOCK:
-            _STALLED_LOOKUPS[key] = worker
         # A socket-level timeout: wall_clock labels it "deadline" only when the request's wall-clock
         # budget, not the shorter --timeout, is what ran out.
         raise TimeoutError(f"name resolution for {host!r} did not finish within {limit:.3g} s")
+    with _STALLED_LOOKUPS_LOCK:
+        if _STALLED_LOOKUPS.get(key) is worker:
+            del _STALLED_LOOKUPS[key]
     if "error" in result:
         raise result["error"]
     if "infos" not in result:

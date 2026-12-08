@@ -383,11 +383,34 @@ describe("release-canary-suite internals (INFER-546)", () => {
     expect(run.stdout.trim()).toBe("1 5 True");
   });
 
+  it("keeps a lookup pending when the request deadline interrupts the wait (Codex r8)", () => {
+    const run = pythonUnit([
+      "import socket, threading, time, types",
+      "calls = []",
+      "def slow(*a, **k):",
+      "    calls.append(1); time.sleep(5)",
+      "socket.getaddrinfo = slow",
+      "args = types.SimpleNamespace(timeout=10)",
+      "outcomes = []",
+      "for _ in range(3):",
+      "    try:",
+      "        with canary.wall_clock(args, time.monotonic() + 1.0):",
+      "            canary.resolve_bounded('slow.invalid', 80, 10)",
+      "    except canary.ResponseLimit as exc:",
+      "        outcomes.append(exc.limit)",
+      "    except TimeoutError:",
+      "        outcomes.append('pending')",
+      "print(len(calls), outcomes)",
+    ].join("\n"));
+    expect(run.stderr).toBe("");
+    expect(run.stdout.trim()).toBe("1 ['deadline', 'pending', 'pending']");
+  });
+
   it("imports and serves plain HTTP on a Python without ssl (Codex r7)", () => {
     const program = [
       "import sys, http.client, urllib.request",
-      "del http.client.HTTPSConnection",
-      "del urllib.request.HTTPSHandler",
+      "for module, name in ((http.client, 'HTTPSConnection'), (urllib.request, 'HTTPSHandler')):",
+      "    if hasattr(module, name): delattr(module, name)",
       "import importlib.util",
       `spec = importlib.util.spec_from_file_location("canary", ${JSON.stringify(SUITE)})`,
       "canary = importlib.util.module_from_spec(spec)",

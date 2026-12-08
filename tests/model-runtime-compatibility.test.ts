@@ -531,6 +531,11 @@ describe("architecture family table", () => {
           `note = f'{(active := TEXT_MODEL_MAP)}'\nactive.clear()\n`,
       ],
       [
+        "a nested replacement field in a t-string format spec (Codex r8)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+          `m = TEXT_MODEL_MAP\nnote = t"{name:{{m.pop('Qwen4MoeForConditionalGeneration')}}}"\n`,
+      ],
+      [
         "the map stored under a subscript target (INFER-546)",
         textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `maps = {}\nmaps["text"] = TEXT_MODEL_MAP\n`,
       ],

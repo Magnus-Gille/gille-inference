@@ -519,13 +519,35 @@ export function hasCall(tokens: CppTokens, body: TokenRange, callee: string): bo
 
 /**
  * True when every replacement field of an f-/t-string body is a plain name or attribute chain,
- * optionally with `!r`/`!s`/`!a` and a format spec without nested fields (`{{`/`}}` are literal).
+ * optionally with `!r`/`!s`/`!a` and a format spec. `{{` and `}}` are literal only outside a
+ * field; any brace inside a field (a nested field in a format spec is evaluated code) refuses
+ * the string (INFER-546).
  */
 function simpleReplacementFields(body: string): boolean {
-  const stripped = body.replace(/\{\{|\}\}/g, "");
-  const fields = stripped.match(/\{[^{}]*\}/g) ?? [];
-  if (stripped.replace(/\{[^{}]*\}/g, "").includes("{") || stripped.replace(/\{[^{}]*\}/g, "").includes("}")) return false;
-  return fields.every((field) => /^\{\s*[A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*\s*(?:![rsa])?(?::[^{}]*)?\}$/.test(field));
+  let i = 0;
+  while (i < body.length) {
+    const c = body[i]!;
+    if (c === "}") {
+      if (body[i + 1] !== "}") return false;
+      i += 2;
+      continue;
+    }
+    if (c !== "{") {
+      i++;
+      continue;
+    }
+    if (body[i + 1] === "{") {
+      i += 2;
+      continue;
+    }
+    const close = body.indexOf("}", i + 1);
+    if (close < 0) return false;
+    const field = body.slice(i + 1, close);
+    if (field.includes("{")) return false;
+    if (!/^\s*[A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*\s*(?:![rsa])?(?::[^{}]*)?$/.test(field)) return false;
+    i = close + 1;
+  }
+  return true;
 }
 
 /**
