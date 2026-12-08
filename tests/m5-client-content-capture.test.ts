@@ -440,6 +440,28 @@ describe("generic client entry points cannot bypass the guard", () => {
     expect(JSON.stringify(out)).not.toContain(SECRET);
   });
 
+  it.each([["an object", { n: 1 }], ["an array", [1]], ["a non-finite number", Number.NaN]])(
+    "refuses an opt-out call whose id is %s before anything is sent (Codex r14)", async (_label, id) => {
+      const s = stub({ advertised: true, echo: true });
+      await expect((await client(s)).rpc({ jsonrpc: "2.0", id, method: "tools/call",
+        params: { name: "ask_batch", arguments: { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" } } }))
+        .rejects.toMatchObject({ code: "invalid_input" });
+      expect(s.calls).toEqual([]);
+    });
+
+  it("rethrows a fresh guard diagnostic, not a guard error the caller changed (Codex r14)", async () => {
+    const s = stub({ advertised: true, echo: true });
+    const c = await client(s);
+    const branded = await c.ask({ model: "m1", prompt: "x", content_capture: "bad" as "none" }).then(() => null, (e: unknown) => e as Error);
+    expect(branded).toMatchObject({ code: "invalid_input" });
+    branded!.message = `annotated ${CANARY}`;
+    const task = { model: "m1", get prompt(): string { throw branded; } };
+    const error = await c.rpc({ jsonrpc: "2.0", id: 7, method: "tools/call",
+      params: { name: "ask_batch", arguments: { tasks: [task], content_capture: "none" } } }).then(() => null, (e: unknown) => e as Error);
+    expect(error).toMatchObject({ code: "invalid_input" });
+    expect(String(error?.message)).not.toContain(CANARY);
+  });
+
   it("hands on only the validated fields of a not-run batch refusal (Codex r10)", async () => {
     const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
     const s = stub({ advertised: true, echo: false, batchRefusal: "invalid_request", envelopeExtra: { data: "leftover" } });

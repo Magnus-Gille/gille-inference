@@ -1122,10 +1122,12 @@ function requestsContentSuppression(input) {
  * the caller's objects (a getter, a toJSON) is replaced by a fixed diagnostic, whatever its class,
  * because its message may carry request content.
  */
-const GUARD_ERRORS = new WeakSet();
+const GUARD_ERRORS = new WeakMap();
 function guardError(message) {
   const error = new M5ClientError("invalid_input", message);
-  GUARD_ERRORS.add(error);
+  // The fixed message is kept privately: a caller may change the error object before it is
+  // rethrown, so a fresh error is built from this, never the object itself passed on.
+  GUARD_ERRORS.set(error, message);
   return error;
 }
 
@@ -2136,12 +2138,15 @@ export async function createM5Client({
       }
       captureTool = contentCaptureToolCall(message);
     } catch (error) {
-      if (GUARD_ERRORS.has(error)) throw error;
+      const fixed = error !== null && typeof error === "object" ? GUARD_ERRORS.get(error) : undefined;
+      if (fixed !== undefined) throw new M5ClientError("invalid_input", fixed);
       throw new M5ClientError("invalid_input", "The request could not be read or serialized; nothing was sent.");
     }
-    if (captureTool !== null && (message.id === undefined || message.id === null)) {
-      // A notification gets no response, so suppression could never be confirmed.
-      throw new M5ClientError("invalid_input", "An opt-out tools/call needs a request id; nothing was sent.");
+    if (captureTool !== null && !(typeof message.id === "string"
+      || (typeof message.id === "number" && Number.isFinite(message.id)))) {
+      // A notification gets no response, and an object or array id cannot be matched to the
+      // response, so suppression could never be confirmed: refuse before anything runs.
+      throw new M5ClientError("invalid_input", "An opt-out tools/call needs a string or numeric request id; nothing was sent.");
     }
     if (captureTool !== requested) {
       throw new M5ClientError("invalid_input", "content_capture did not survive serialization; nothing was sent.");
