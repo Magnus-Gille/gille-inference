@@ -1,4 +1,5 @@
 import OpenAI from 'openai';
+import { createOpenAIClient } from './openai-client.js';
 import { performance } from 'node:perf_hooks';
 import type { InferenceOptions } from './openrouter-client.js';
 import type { LocalInferenceResult } from './local-client.js';
@@ -21,9 +22,9 @@ function getBaseUrl(): string {
 }
 
 function createClient(): OpenAI {
-  return new OpenAI({
+  return createOpenAIClient({
     baseURL: getBaseUrl(),
-    apiKey: process.env['LMSTUDIO_API_KEY'] ?? 'lm-studio', // LM Studio ignores the key
+    apiKey: process.env['LMSTUDIO_API_KEY'] || 'lm-studio', // LM Studio ignores the key
   });
 }
 

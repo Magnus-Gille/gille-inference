@@ -12,6 +12,7 @@
  *   OPENROUTER_API_KEY=... tsx scripts/dr-final-benchmark.ts [--queries N]
  */
 import OpenAI from "openai";
+import { createOpenAIClient } from "../src/runner/openai-client.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -42,7 +43,7 @@ const QUERIES = [
   "How effective and safe are GLP-1 receptor agonists (e.g. semaglutide) for weight loss in adults without diabetes?",
 ];
 
-const or = new OpenAI({ baseURL: "https://openrouter.ai/api/v1", apiKey: KEY, timeout: 900_000, maxRetries: 2 });
+const or = createOpenAIClient({ baseURL: "https://openrouter.ai/api/v1", apiKey: KEY, timeout: 900_000, maxRetries: 2 });
 
 function baseCfg(over: Partial<DeepResearchConfig>): DeepResearchConfig {
   return {

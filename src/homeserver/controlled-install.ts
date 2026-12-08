@@ -1,5 +1,6 @@
 /** Operator-only CPU installation guard. Observations are evidence, never authorization. */
 import { z } from "zod";
+import { legacyUtcDatetime } from "./zod-compat.js";
 
 const count = z.number().int().nonnegative().safe();
 const positive = z.number().int().positive().safe();
@@ -14,7 +15,7 @@ export const controlledInstallPlanSchema = z.object({
   schemaVersion: z.literal(1),
   releaseSha: sha,
   inputsSha256: digest,
-  expiresAt: z.string().datetime(),
+  expiresAt: legacyUtcDatetime(),
   residency: z.enum(["preserve", "allow-idle-changes"]),
   resources: z.object({ ...limits, reserveBytes: count, minCpuIdlePercent: z.number().min(0).max(100) }).strict(),
   timing: z.object({
@@ -34,7 +35,7 @@ export type ControlledInstallPlan = z.infer<typeof controlledInstallPlanSchema>;
 
 /** Unrefined base shape; Zod 4 forbids `.omit()`/`.extend()` on refined objects, so derive from this. */
 export const controlledInstallObservationBaseSchema = z.object({
-  observedAt: z.string().datetime(), source: z.literal("host-probe-v1"),
+  observedAt: legacyUtcDatetime(), source: z.literal("host-probe-v1"),
   releaseSha: sha, inputsSha256: digest,
   residentModels: z.array(z.string().regex(/^[a-zA-Z0-9._/-]{1,128}$/)).max(256),
   gateway: z.object({ active: count.nullable(), queued: count.nullable(), leaseHeld: z.boolean().nullable() }).strict(),

@@ -14,6 +14,7 @@
  */
 
 import OpenAI from "openai";
+import { createOpenAIClient } from "../src/runner/openai-client.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -56,7 +57,7 @@ const DIMENSIONS = ["factual_accuracy", "depth_coverage", "citation_quality", "c
 const SYSTEMS = ["A_local", "B_claude", "C_perplexity"] as const;
 type SystemId = (typeof SYSTEMS)[number];
 
-const or = new OpenAI({ baseURL: "https://openrouter.ai/api/v1", apiKey: KEY, timeout: 900_000, maxRetries: 2 });
+const or = createOpenAIClient({ baseURL: "https://openrouter.ai/api/v1", apiKey: KEY, timeout: 900_000, maxRetries: 2 });
 
 function baseConfig(): DeepResearchConfig {
   return {

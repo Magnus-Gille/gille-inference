@@ -1,4 +1,5 @@
 import OpenAI from 'openai';
+import { createOpenAIClient } from './openai-client.js';
 import { performance } from 'node:perf_hooks';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -48,7 +49,7 @@ function createClient(): OpenAI {
     throw new Error('OPENROUTER_API_KEY environment variable is not set');
   }
 
-  return new OpenAI({
+  return createOpenAIClient({
     baseURL: 'https://openrouter.ai/api/v1',
     apiKey,
     defaultHeaders: {

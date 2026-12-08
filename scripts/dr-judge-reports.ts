@@ -6,7 +6,7 @@
  *   OPENROUTER_API_KEY=... tsx scripts/dr-judge-reports.ts <dir> [system1,system2,...]
  *   e.g. tsx scripts/dr-judge-reports.ts data/research/qualitymax-depth A_baseline,A_reground,B_claude
  */
-import OpenAI from "openai";
+import { createOpenAIClient } from "../src/runner/openai-client.js";
 import { readFileSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadEnv } from "../src/env.js";
@@ -26,7 +26,7 @@ const QUERIES = [
   "What are the leading proposed resolutions to the Fermi paradox, and how well-supported is each?",
   "How effective and safe are GLP-1 receptor agonists (e.g. semaglutide) for weight loss in adults without diabetes?",
 ];
-const or = new OpenAI({ baseURL: "https://openrouter.ai/api/v1", apiKey: KEY, timeout: 900_000, maxRetries: 2 });
+const or = createOpenAIClient({ baseURL: "https://openrouter.ai/api/v1", apiKey: KEY, timeout: 900_000, maxRetries: 2 });
 function shuffle<T>(a: T[]): T[] { const b = [...a]; for (let i = b.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [b[i], b[j]] = [b[j]!, b[i]!]; } return b; }
 
 async function judge(model: string, query: string, pres: { label: string; md: string }[]): Promise<Record<string, Record<string, number> & { rank: number }> | null> {

@@ -396,4 +396,14 @@ describe("served provenance", () => {
       expect(parsed.identities.quantization).toEqual({ source: "unknown", reason });
     }
   });
+
+  it("gives every parse that omits launchConfiguration its own unknown evidence objects", () => {
+    const { launchConfiguration: _omitted, ...withoutLaunch } = JSON.parse(JSON.stringify(collectServedProvenance(completeInput())));
+    const first = servedProvenanceSchema.parse(withoutLaunch);
+    const second = servedProvenanceSchema.parse(withoutLaunch);
+
+    expect(first.launchConfiguration.contextSize).toEqual(unknown<number>());
+    expect(first.launchConfiguration).not.toBe(second.launchConfiguration);
+    expect(first.launchConfiguration.contextSize).not.toBe(second.launchConfiguration.contextSize);
+  });
 });

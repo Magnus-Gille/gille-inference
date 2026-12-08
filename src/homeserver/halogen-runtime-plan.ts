@@ -63,7 +63,7 @@ export function verifyHalogenHealth(profile: unknown, health: unknown): string[]
     checkpoint_format: z.literal('hgn'),
     slots: z.number().int(), slot_ctx: z.number().int(), kv_pool_positions: z.number().int(),
     max_tokens_cap: z.number().int(), prompt_cache: z.object({ mode: z.number().int() }),
-    prompt_lookup: z.unknown(), drafter_default: z.string(), drafters_available: z.array(z.string()),
+    prompt_lookup: z.unknown().optional(), drafter_default: z.string(), drafters_available: z.array(z.string()),
     server_defaults: z.record(z.string(), z.unknown()),
   }).safeParse(health);
   if (!parsed.success) return ['malformed-or-wrong-runtime-health'];

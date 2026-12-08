@@ -20,7 +20,7 @@
  * laptop-side (the ~/.venvs/research venv); the OpenRouter key (judges) never leaves the laptop.
  */
 
-import OpenAI from "openai";
+import { createOpenAIClient } from "../src/runner/openai-client.js";
 import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -483,7 +483,7 @@ async function phaseSynth(): Promise<void> {
 }
 
 // ─── judging (blind, multi-way per query) ───────────────────────────────────────
-const or = () => new OpenAI({ baseURL: "https://openrouter.ai/api/v1", apiKey: KEY, timeout: 900_000, maxRetries: 2 });
+const or = () => createOpenAIClient({ baseURL: "https://openrouter.ai/api/v1", apiKey: KEY, timeout: 900_000, maxRetries: 2 });
 
 function shuffle<T>(arr: T[]): T[] {
   const a = [...arr];
