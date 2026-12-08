@@ -53,8 +53,10 @@ Lessons from the first installation on the M5:
 - **Optional state directories.** State directories that do not exist on the host hold nothing to
   protect; the script reports them as absent instead of failing. Do not create them only to
   satisfy the check.
-- **Re-runs.** An existing managed settings file with identical content is accepted; any other
-  content aborts and must be merged by hand.
+- **Re-runs.** An existing managed settings file is accepted only if it carries every required key
+  and no `allow`/`ask` rules; otherwise the script aborts and it must be merged by hand. The
+  service is restarted only when its configuration changed or it is not running, because a restart
+  archives open sessions; run a changing re-run in a quiet window.
 
 ```sh
 # as the admin user

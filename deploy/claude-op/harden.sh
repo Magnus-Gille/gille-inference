@@ -19,6 +19,7 @@ for v in GATEWAY_PORT BACKEND_PORT; do
   [[ ${!v} =~ ^[0-9]{1,5}$ ]] && [ "${!v}" -ge 1 ] && [ "${!v}" -le 65535 ] \
     || { echo "ABORT: $v must be a port number"; exit 1; }
 done
+[ "$GATEWAY_PORT" != "$BACKEND_PORT" ] || { echo "ABORT: GATEWAY_PORT and BACKEND_PORT must differ"; exit 1; }
 if [ -z "${HEALTH_URL:-}" ]; then
   ts_ip=$(tailscale ip -4 2>/dev/null | head -n1 || true)
   [ -n "$ts_ip" ] || { echo "Set HEALTH_URL (no Tailscale IPv4 found)"; exit 1; }
@@ -26,6 +27,7 @@ if [ -z "${HEALTH_URL:-}" ]; then
 fi
 CO_UID=$(id -u claude-op)
 CO_HOME=/home/claude-op
+WORKDIR=$CO_HOME/work/gille-inference
 
 # Protected paths. REQUIRED must exist; OPTIONAL are checked when present and reported when absent
 # (an absent directory holds nothing to protect; do not create it just to satisfy this script).
@@ -57,14 +59,24 @@ read -r -d '' MANAGED_SETTINGS <<'JSON' || true
 JSON
 
 echo "== 0. Preconditions"
-# Only one Remote Control server may serve the working folder ("folder already served").
-# Any server outside claude-op is treated as a conflict (pids and owners only, never argv).
-for pid in $(pgrep -f 'claude remote-control' || true); do
-  owner=$(ps -o user= -p "$pid" 2>/dev/null || true)
-  if [ -n "$owner" ] && [ "$owner" != claude-op ]; then
-    echo "ABORT: a Remote Control server runs as $owner (pid $pid); stop it first"; exit 1
+sudo -n true || { echo "ABORT: passwordless sudo is required for the checks"; exit 1; }
+# Remote Control servers by pid, uid, working folder and cgroup (never argv).
+# Prints "pid uid cwd managed", managed=1 when inside the system claude-rc unit.
+rc_servers() {
+  for pid in $(pgrep -f 'claude remote-control' || true); do
+    uid=$(sudo stat -c %u "/proc/$pid" 2>/dev/null) || continue
+    cwd=$(sudo readlink "/proc/$pid/cwd" 2>/dev/null || echo "?")
+    if sudo grep -q 'system.slice/claude-rc.service' "/proc/$pid/cgroup" 2>/dev/null; then m=1; else m=0; fi
+    echo "$pid $uid $cwd $m"
+  done
+}
+# Only one server may serve the working folder ("folder already served").
+while read -r pid uid cwd m; do
+  [ -n "$pid" ] || continue
+  if [ "$uid" != "$CO_UID" ] && [ "$cwd" = "$WORKDIR" -o "$cwd" = "?" ]; then
+    echo "ABORT: another account (uid $uid, pid $pid) serves $WORKDIR; stop it first"; exit 1
   fi
-done
+done < <(rc_servers)
 
 echo "== 1. OS boundary check"
 fail=0
@@ -96,6 +108,9 @@ done
 echo "boundary OK"
 
 echo "== 2. Root-owned config"
+snapshot() { sudo sha256sum /etc/claude-op/* /etc/claude-code/managed-settings.json \
+  /etc/systemd/system/claude-rc.service 2>/dev/null || true; }
+before=$(snapshot)
 sudo install -d -o root -g root -m 0755 /etc/claude-op /etc/claude-code
 sudo tee /etc/claude-op/firewall.nft >/dev/null <<NFT
 table inet claude_op
@@ -128,6 +143,7 @@ ok = all(have.get(k) == want[k] for k in ("allowManagedPermissionRulesOnly", "al
 hp, wp = have.get("permissions", {}), want["permissions"]
 ok = ok and all(hp.get(k) == wp[k] for k in ("defaultMode", "disableBypassPermissionsMode", "disableAutoMode"))
 ok = ok and set(wp["deny"]) <= set(hp.get("deny", []))
+ok = ok and not hp.get("allow") and not hp.get("ask")  # no rule may pre-approve tools
 sys.exit(0 if ok else 1)
 PY
   echo "managed settings present with the required keys"
@@ -170,12 +186,26 @@ if sudo -u claude-op XDG_RUNTIME_DIR=/run/user/$CO_UID systemctl --user is-activ
   echo "ABORT: legacy user unit still active"; exit 1
 fi
 # Only the known legacy tmux session on the default socket, never other sessions.
-sudo -u claude-op env TERM=xterm-256color tmux kill-session -t rc 2>/dev/null || true
+legacy_stopped=0
+if sudo -u claude-op env TERM=xterm-256color tmux has-session -t =rc 2>/dev/null; then
+  sudo -u claude-op env TERM=xterm-256color tmux kill-session -t =rc && legacy_stopped=1
+fi
 sudo loginctl disable-linger claude-op 2>/dev/null || true
+sleep 2
+# Any claude-op server still running outside the system unit is unmanaged: stop and abort.
+while read -r pid uid cwd m; do
+  [ -n "$pid" ] || continue
+  if [ "$uid" = "$CO_UID" ] && [ "$m" = 0 ]; then
+    echo "ABORT: unmanaged Remote Control server as claude-op (pid $pid); stop it first"; exit 1
+  fi
+done < <(rc_servers)
 # A bridge pointer left by an earlier manually started server makes the new server try to resume
-# that environment; move it aside as claude-op (kept as .old for inspection).
-sudo -u claude-op find "$CO_HOME" -maxdepth 4 -name bridge-pointer.json \
-  -exec sh -c 'for p; do mv -f "$p" "$p.old" && echo "moved aside: $p"; done' _ {} +
+# that environment. Look only in the account home and its Claude config, never the work tree;
+# move it aside as claude-op without overwriting an earlier copy.
+if [ "$legacy_stopped" = 1 ] || [ -z "$before" ]; then
+  sudo -u claude-op find "$CO_HOME" "$CO_HOME/.claude" -maxdepth 1 -name bridge-pointer.json \
+    -exec sh -c 'for p; do mv -n "$p" "$p.old.$(date +%s)" && echo "moved aside: $p"; done' _ {} +
+fi
 
 echo "== 5. System unit"
 sudo tee /etc/systemd/system/claude-rc.service >/dev/null <<'UNIT'
@@ -201,8 +231,14 @@ WantedBy=multi-user.target
 UNIT
 sudo systemctl daemon-reload
 sudo systemctl enable claude-rc
-sudo systemctl restart claude-rc
-sleep 15
+# Restarting archives open sessions; only restart when something changed or it is not running.
+if [ "$(snapshot)" = "$before" ] && [ "$legacy_stopped" = 0 ] && systemctl is-active --quiet claude-rc; then
+  echo "configuration unchanged and service healthy: not restarting (open sessions kept)"
+else
+  echo "restarting claude-rc: open sessions on the host will be archived"
+  sudo systemctl restart claude-rc
+  sleep 15
+fi
 systemctl is-active claude-rc
 sudo -u claude-op env TERM=xterm-256color tmux -L claude-rc capture-pane -p -t rc | tail -8
 echo "== Done. If the lines above show a y/n question, answer it in:"
