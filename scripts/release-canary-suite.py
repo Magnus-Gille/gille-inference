@@ -89,13 +89,20 @@ def resolve_bounded(host: str, port: int, limit: float) -> list:
     interrupted by SIGALRM, so it runs in a daemon helper thread; a lookup that outlives the limit
     is abandoned (the thread ends with the process) and the request fails on its deadline. While an
     abandoned lookup for the same endpoint is still running, no new one is started: the request
-    fails at once, so a stalled resolver costs at most one thread per endpoint."""
+    fails at once, so a stalled resolver costs at most one thread per endpoint.
+
+    Completion is tracked with an Event the resolver sets in `finally`, not Thread.is_alive(): on
+    some CPython versions a SIGALRM exception that interrupts join() leaves is_alive() false while
+    the lookup is still running."""
     key = (host, port)
     with _STALLED_LOOKUPS_LOCK:
-        stalled = _STALLED_LOOKUPS.get(key)
-        if stalled is not None and stalled.is_alive():
+        pending = _STALLED_LOOKUPS.get(key)
+        if pending is not None and not pending.is_set():
             raise TimeoutError(f"name resolution for {host!r} is still pending from an earlier request")
-        _STALLED_LOOKUPS.pop(key, None)
+        done = threading.Event()
+        # Registered before the wait: the request deadline can interrupt the wait itself, and the
+        # next request must still see this lookup as pending.
+        _STALLED_LOOKUPS[key] = done
     result: dict = {}
 
     def lookup() -> None:
@@ -103,21 +110,14 @@ def resolve_bounded(host: str, port: int, limit: float) -> list:
             result["infos"] = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
         except Exception as exc:  # noqa: BLE001 - handed back to the caller (e.g. UnicodeError from IDNA)
             result["error"] = exc
+        finally:
+            done.set()
 
-    worker = threading.Thread(target=lookup, name="canary-resolve", daemon=True)
-    # Registered before the wait: the request deadline (SIGALRM) can interrupt join() itself, and
-    # the next request must still see this lookup as pending.
-    with _STALLED_LOOKUPS_LOCK:
-        _STALLED_LOOKUPS[key] = worker
-    worker.start()
-    worker.join(max(0.001, limit))
-    if worker.is_alive():
+    threading.Thread(target=lookup, name="canary-resolve", daemon=True).start()
+    if not done.wait(max(0.001, limit)):
         # A socket-level timeout: wall_clock labels it "deadline" only when the request's wall-clock
         # budget, not the shorter --timeout, is what ran out.
         raise TimeoutError(f"name resolution for {host!r} did not finish within {limit:.3g} s")
-    with _STALLED_LOOKUPS_LOCK:
-        if _STALLED_LOOKUPS.get(key) is worker:
-            del _STALLED_LOOKUPS[key]
     if "error" in result:
         raise result["error"]
     if "infos" not in result:
