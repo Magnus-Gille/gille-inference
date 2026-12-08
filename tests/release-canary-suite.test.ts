@@ -406,6 +406,28 @@ describe("release-canary-suite internals (INFER-546)", () => {
     expect(run.stdout.trim()).toBe("1 ['deadline', 'pending', 'pending']");
   });
 
+  it("lets the next request retry after a lookup worker failed to start (Codex r10)", () => {
+    const run = pythonUnit([
+      "import socket, threading",
+      "socket.getaddrinfo = lambda *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', 80))]",
+      "real = threading.Thread.start",
+      "failures = [1]",
+      "def flaky(self):",
+      "    if failures:",
+      "        failures.pop()",
+      "        raise RuntimeError('can\\'t start new thread')",
+      "    return real(self)",
+      "threading.Thread.start = flaky",
+      "try:",
+      "    canary.resolve_bounded('host.invalid', 80, 2)",
+      "except RuntimeError:",
+      "    print('first failed')",
+      "print(len(canary.resolve_bounded('host.invalid', 80, 2)))",
+    ].join("\n"));
+    expect(run.stderr).toBe("");
+    expect(run.stdout.trim()).toBe("first failed\n1");
+  });
+
   it("imports and serves plain HTTP on a Python without ssl (Codex r7)", () => {
     const program = [
       "import sys, http.client, urllib.request",

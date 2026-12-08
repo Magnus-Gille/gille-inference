@@ -536,6 +536,11 @@ describe("architecture family table", () => {
           `m = TEXT_MODEL_MAP\nnote = t"{name:{{m.pop('Qwen4MoeForConditionalGeneration')}}}"\n`,
       ],
       [
+        "an unpacking write through a chained alias (Codex r10)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+          `a = TEXT_MODEL_MAP\nbackup = a = TEXT_MODEL_MAP\nbackup["Qwen4MoeForConditionalGeneration"], other = "qwen", 1\n`,
+      ],
+      [
         "the map stored under a subscript target (INFER-546)",
         textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `maps = {}\nmaps["text"] = TEXT_MODEL_MAP\n`,
       ],
@@ -618,6 +623,7 @@ describe("architecture family table", () => {
       ["only a read under #ifdef", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "#ifdef MTP\nn_mtp_layers = llama_model_n_layer_nextn(model);\n#endif")],
       ["only a read guarded through a conditional statement boundary (Codex r6)", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "if (enabled)\n#ifdef TRACE\ntrace();\n#endif\nn_mtp_layers = llama_model_n_layer_nextn(model);")],
       ["only a read under deeply nested casts (Codex r6)", (src: string) => src.replace("(int) llama_model_n_layer_nextn", `${"(int) ".repeat(100000)}llama_model_n_layer_nextn`)],
+      ["a second definition of the drafter type elsewhere (Codex r10)", (src: string) => `namespace other {\nstruct common_speculative_impl_draft_mtp { int unused; };\n}\n${src}`],
       ["only another drafter", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n}\n};\n", "}\n};\nstruct other_drafter { int n = llama_model_n_layer_nextn(m); };\n")],
     ])("requires the MTP drafter itself to read the layer count, not %s", (_label, edit) => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");

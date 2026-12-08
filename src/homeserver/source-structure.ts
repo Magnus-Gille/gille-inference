@@ -693,6 +693,8 @@ interface AssignmentChain {
   badAt: number;
   /** How many leading targets have already been handed out by `newChainTargetsBefore`. */
   consumed: number;
+  /** Position of the last top-level `=` when a top-level `,` precedes it (an unpacking target), else -1. */
+  unpackingBefore: number;
 }
 
 /**
@@ -702,9 +704,11 @@ interface AssignmentChain {
 function assignmentChain(tokens: Token[], start: number): AssignmentChain {
   const equals: number[] = [];
   let depth = 0;
+  let firstComma = -1;
   for (let j = start; j < tokens.length && tokens[j]!.text !== "\n"; j++) {
     const t = tokens[j]!.text;
     if (t === ";" && depth === 0) break;
+    if (t === "," && depth === 0 && firstComma < 0) firstComma = j;
     if (t === "(" || t === "[" || t === "{") depth++;
     else if (t === ")" || t === "]" || t === "}") depth--;
     else if (t === "=" && depth === 0 && tokens[j]!.kind === "op") equals.push(j);
@@ -721,7 +725,9 @@ function assignmentChain(tokens: Token[], start: number): AssignmentChain {
     if (!plain && badAt === Infinity) badAt = eq;
     from = eq + 1;
   }
-  return { equals, targets, badAt, consumed: 0 };
+  const last = equals.length > 0 ? equals[equals.length - 1]! : -1;
+  const unpackingBefore = firstComma >= 0 && firstComma < last ? last : -1;
+  return { equals, targets, badAt, consumed: 0, unpackingBefore };
 }
 
 /** True when every assignment target before token `k` on the chain's line is a plain name. */
@@ -794,6 +800,10 @@ export function pythonDictLiteralValue(source: string, name: string, key: string
       if (tokens[k - 1]?.text === ".") continue; // attribute of something else
       const start = lineStarts[k]!;
       const next = tokens[k + 1];
+      // A tracked name among unpacking targets (`alias["k"], other = ...`) may be written through
+      // in a form the scan does not model: not proven (INFER-546).
+      const unpacking = chainAt(start).unpackingBefore;
+      if (unpacking >= 0 && k < unpacking) return null;
       if (t.text === name) {
         const isBinding =
           isAssignOp(next) || (start === k && next?.text === ":") || next?.text === ":=" ||

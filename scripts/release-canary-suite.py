@@ -95,14 +95,7 @@ def resolve_bounded(host: str, port: int, limit: float) -> list:
     some CPython versions a SIGALRM exception that interrupts join() leaves is_alive() false while
     the lookup is still running."""
     key = (host, port)
-    with _STALLED_LOOKUPS_LOCK:
-        pending = _STALLED_LOOKUPS.get(key)
-        if pending is not None and not pending.is_set():
-            raise TimeoutError(f"name resolution for {host!r} is still pending from an earlier request")
-        done = threading.Event()
-        # Registered before the wait: the request deadline can interrupt the wait itself, and the
-        # next request must still see this lookup as pending.
-        _STALLED_LOOKUPS[key] = done
+    done = threading.Event()
     result: dict = {}
 
     def lookup() -> None:
@@ -113,7 +106,21 @@ def resolve_bounded(host: str, port: int, limit: float) -> list:
         finally:
             done.set()
 
-    threading.Thread(target=lookup, name="canary-resolve", daemon=True).start()
+    # Start and registration happen with SIGALRM blocked, so the request deadline cannot fall
+    # between them: a lookup is marked pending exactly when its worker really started. A failed
+    # start leaves no marker. The marker is set before the wait, which the deadline may interrupt.
+    masked = hasattr(signal, "pthread_sigmask")
+    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM}) if masked else None
+    try:
+        with _STALLED_LOOKUPS_LOCK:
+            pending = _STALLED_LOOKUPS.get(key)
+            if pending is not None and not pending.is_set():
+                raise TimeoutError(f"name resolution for {host!r} is still pending from an earlier request")
+            threading.Thread(target=lookup, name="canary-resolve", daemon=True).start()
+            _STALLED_LOOKUPS[key] = done
+    finally:
+        if masked:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
     if not done.wait(max(0.001, limit)):
         # A socket-level timeout: wall_clock labels it "deadline" only when the request's wall-clock
         # budget, not the shorter --timeout, is what ran out.

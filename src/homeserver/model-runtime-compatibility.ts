@@ -135,9 +135,10 @@ export const DRAFT_MTP_READS_NEXTN_LAYERS: SourcePattern = {
   test: (source) => {
     const tokens = lexCpp(source);
     if (tokens.opaque) return false;
-    return cppClassBodies(tokens, "common_speculative_impl_draft_mtp").some((body) =>
-      hasCall(tokens, body, "llama_model_n_layer_nextn")
-    );
+    // Exactly one definition (INFER-546): with two (say a global one and a namespaced one), the
+    // layer read could come from a different type than the one the switch arm constructs.
+    const bodies = cppClassBodies(tokens, "common_speculative_impl_draft_mtp");
+    return bodies.length === 1 && hasCall(tokens, bodies[0]!, "llama_model_n_layer_nextn");
   },
 };
 
