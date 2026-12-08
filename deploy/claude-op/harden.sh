@@ -88,7 +88,8 @@ probe() { sudo -n -u claude-op /bin/sh -c 'if test "$1" "$2"; then exit 10; else
 check() { set +e; probe "$1" "$2"; rc=$?; set -e
   case $rc in 20) ;; 10) echo "ACCESSIBLE ($3): $2"; fail=1 ;; *) echo "INCONCLUSIVE (rc=$rc): $2"; fail=1 ;; esac; }
 [ "$(id -nG claude-op)" = "claude-op" ] || { echo "claude-op has extra groups"; fail=1; }
-sudo -n -l -U claude-op 2>&1 | grep -q "is not allowed to run sudo" || { echo "claude-op sudoers check failed"; fail=1; }
+set +e; sudo_l=$(sudo -n -l -U claude-op 2>&1); set -e
+case $sudo_l in *"is not allowed to run sudo"*) ;; *) echo "claude-op sudoers check failed"; fail=1 ;; esac
 for f in "${REQUIRED_FILES[@]}"; do
   set +e; sudo -n test -f "$f"; rc=$?; set -e
   case $rc in 0) check -r "$f" read ;; 1) echo "INCONCLUSIVE: required $f missing"; fail=1 ;; *) echo "INCONCLUSIVE: sudo failed for $f"; fail=1 ;; esac
@@ -119,24 +120,16 @@ echo "boundary OK"
 
 echo "== 2. Root-owned config"
 APPLIED=/etc/claude-op/applied.sha256   # digest of the config the running service was started with
+# Strict: called only after every file is written; a hash error aborts (set -e).
 snapshot() { sudo sha256sum /etc/claude-op/firewall.nft /etc/claude-op/check-firewall.sh \
   /etc/claude-op/rc-settings.json /etc/claude-code/managed-settings.json \
-  /etc/systemd/system/claude-rc.service 2>/dev/null || true; }
+  /etc/systemd/system/claude-rc.service; }
 applied=$(sudo cat "$APPLIED" 2>/dev/null || true)
 if sudo test -d /etc/claude-code/managed-settings.d && [ -n "$(sudo ls -A /etc/claude-code/managed-settings.d)" ]; then
   echo "ABORT: /etc/claude-code/managed-settings.d has drop-ins; review and merge them by hand"; exit 1
 fi
 sudo install -d -o root -g root -m 0755 /etc/claude-op /etc/claude-code
 sudo tee /etc/claude-op/firewall.nft.new >/dev/null <<NFT
-# Replacing the rule under a running server would leave it unverified if the check fails:
-# stop the service first when the rule changes (it stays stopped until all checks pass).
-if ! sudo cmp -s /etc/claude-op/firewall.nft.new /etc/claude-op/firewall.nft; then
-  if systemctl is-active --quiet claude-rc; then
-    echo "firewall rule changes: stopping claude-rc (open sessions will be archived)"
-    sudo systemctl stop claude-rc
-  fi
-fi
-sudo mv -f /etc/claude-op/firewall.nft.new /etc/claude-op/firewall.nft
 table inet claude_op
 delete table inet claude_op
 table inet claude_op {
@@ -146,6 +139,15 @@ table inet claude_op {
   }
 }
 NFT
+# Replacing the rule under a running server would leave it unverified if the check fails:
+# stop the service first when the rule changes (it stays stopped until all checks pass).
+if ! sudo cmp -s /etc/claude-op/firewall.nft.new /etc/claude-op/firewall.nft; then
+  if systemctl is-active --quiet claude-rc; then
+    echo "firewall rule changes: stopping claude-rc (open sessions will be archived)"
+    sudo systemctl stop claude-rc
+  fi
+fi
+sudo mv -f /etc/claude-op/firewall.nft.new /etc/claude-op/firewall.nft
 sudo tee /etc/claude-op/check-firewall.sh >/dev/null <<CHK
 #!/bin/sh
 set -eu
@@ -163,10 +165,14 @@ if sudo test -e "$MS"; then
   sudo python3 -I - "$MS" "$MANAGED_SETTINGS" <<'PY' || { echo "ABORT: $MS lacks required keys; merge the keys from the runbook by hand"; exit 1; }
 import json, sys
 have = json.load(open(sys.argv[1])); want = json.loads(sys.argv[2])
-ok = all(have.get(k) == want[k] for k in ("allowManagedPermissionRulesOnly", "allowManagedHooksOnly"))
-hp, wp = have.get("permissions", {}), want["permissions"]
-ok = ok and all(hp.get(k) == wp[k] for k in ("defaultMode", "disableBypassPermissionsMode", "disableAutoMode"))
-ok = ok and set(wp["deny"]) <= set(hp.get("deny", []))
+ok = all(have.get(k) is True for k in ("allowManagedPermissionRulesOnly", "allowManagedHooksOnly"))
+hp, wp = have.get("permissions"), want["permissions"]
+ok = ok and isinstance(hp, dict)
+hp = hp if isinstance(hp, dict) else {}
+ok = ok and all(type(hp.get(k)) is str and hp.get(k) == wp[k]
+                for k in ("defaultMode", "disableBypassPermissionsMode", "disableAutoMode"))
+deny = hp.get("deny")
+ok = ok and isinstance(deny, list) and all(type(d) is str for d in deny) and set(wp["deny"]) <= set(deny)
 ok = ok and not hp.get("allow") and not hp.get("ask")  # no rule may pre-approve tools
 sys.exit(0 if ok else 1)
 PY
@@ -247,6 +253,8 @@ Group=claude-op
 WorkingDirectory=/home/claude-op/work/gille-inference
 Environment=TERM=xterm-256color
 ExecStartPre=+/etc/claude-op/check-firewall.sh
+# A tmux server on this socket not started by the unit would be reused outside its isolation.
+ExecStartPre=-/usr/bin/tmux -L claude-rc kill-server
 ProtectProc=invisible
 ProcSubset=pid
 ExecStart=/usr/bin/tmux -L claude-rc new-session -d -s rc /home/claude-op/.local/bin/claude remote-control --settings /etc/claude-op/rc-settings.json --name m5 --spawn worktree --capacity 3 --no-create-session-in-dir --permission-mode default

@@ -280,6 +280,7 @@ Group=claude-op
 WorkingDirectory=/home/claude-op/work/gille-inference
 Environment=TERM=xterm-256color
 ExecStartPre=+/etc/claude-op/check-firewall.sh
+ExecStartPre=-/usr/bin/tmux -L claude-rc kill-server
 ProtectProc=invisible
 ProcSubset=pid
 ExecStart=/usr/bin/tmux -L claude-rc new-session -d -s rc /home/claude-op/.local/bin/claude remote-control --settings /etc/claude-op/rc-settings.json --name m5 --spawn worktree --capacity 3 --no-create-session-in-dir --permission-mode default
