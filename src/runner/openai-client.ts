@@ -16,15 +16,31 @@ import { Agent, fetch as undiciFetch } from 'undici';
  * - Native fetch (undici) stops waiting for response headers after 300 s, below the SDK's own
  *   10-minute default and the 900 s some judges use. Non-streaming completions only send headers
  *   when generation finishes, so the transport timeouts are raised to the client timeout instead
- *   of letting the SDK retry and repeat the inference.
+ *   of letting the SDK retry and repeat the inference. The connect timeout follows too, so undici's
+ *   10 s default can't preempt the caller's deadline. Dispatchers are shared per timeout so the
+ *   per-call clients in the runners keep reusing keep-alive connections, as openai 4's agents did.
+ *   undici 6 keeps the Node 20 runtime floor (7.x needs 20.18.1+).
  */
 export const AMBIENT_HEADER_ENV = 'OPENAI_CUSTOM_HEADERS';
 const SDK_DEFAULT_TIMEOUT_MS = 600_000;
+const dispatchers = new Map<number, Agent>();
+
+function dispatcherFor(timeout: number): Agent {
+  let agent = dispatchers.get(timeout);
+  if (!agent) {
+    agent = new Agent({ headersTimeout: timeout, bodyTimeout: timeout, connect: { timeout } });
+    dispatchers.set(timeout, agent);
+  }
+  return agent;
+}
 
 export type OpenAIClientOptions = Omit<ClientOptions, 'baseURL' | 'apiKey' | 'fetch' | 'fetchOptions'> & {
   baseURL: string;
   apiKey: string;
 };
+
+/** @internal exposed for tests: the shared transport for a client timeout. */
+export const sharedDispatcherFor = dispatcherFor;
 
 export function createOpenAIClient(options: OpenAIClientOptions): OpenAI {
   if (process.env[AMBIENT_HEADER_ENV]) {
@@ -33,7 +49,7 @@ export function createOpenAIClient(options: OpenAIClientOptions): OpenAI {
     );
   }
   const timeout = options.timeout ?? SDK_DEFAULT_TIMEOUT_MS;
-  const dispatcher = new Agent({ headersTimeout: timeout, bodyTimeout: timeout });
+  const dispatcher = dispatcherFor(timeout);
   return new OpenAI({
     organization: null,
     project: null,

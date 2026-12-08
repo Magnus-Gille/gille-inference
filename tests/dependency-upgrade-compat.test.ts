@@ -1,9 +1,13 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { createOpenAIClient, AMBIENT_HEADER_ENV } from "../src/runner/openai-client.js";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createOpenAIClient, sharedDispatcherFor, AMBIENT_HEADER_ENV } from "../src/runner/openai-client.js";
 import { legacyUtcDatetime } from "../src/homeserver/zod-compat.js";
 import { controlledInstallObservationBaseSchema } from "../src/homeserver/controlled-install.js";
 
 const saved = { ...process.env };
+// A developer shell may already set these; every test starts from a clean SDK environment.
+beforeEach(() => {
+  for (const key of [AMBIENT_HEADER_ENV, "OPENAI_LOG", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"]) delete process.env[key];
+});
 afterEach(() => {
   for (const key of [AMBIENT_HEADER_ENV, "OPENAI_LOG", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"]) {
     if (saved[key] === undefined) delete process.env[key];
@@ -41,6 +45,11 @@ describe("createOpenAIClient isolates provider clients from ambient OpenAI env (
     expect(client.organization).toBeNull();
     expect(client.project).toBeNull();
     expect(client.timeout).toBe(600_000);
+  });
+
+  it("shares one keep-alive transport per timeout across per-call clients", () => {
+    expect(sharedDispatcherFor(600_000)).toBe(sharedDispatcherFor(600_000));
+    expect(sharedDispatcherFor(900_000)).not.toBe(sharedDispatcherFor(600_000));
   });
 
   it("sends only the destination's own credential", async () => {
