@@ -334,7 +334,7 @@ function plainArguments(tokens: Token[], j: number, end: number): number {
   for (;;) {
     const t = tokens[j];
     if (j >= end || t === undefined) return -1;
-    if (t.kind === "num") j++;
+    if (t.kind === "num" && PLAIN_INTEGER.test(t.text)) j++;
     else if (t.kind === "name" && !CPP_KEYWORDS.has(t.text)) {
       j++;
       while ([".", "->", "::"].includes(tokens[j]?.text ?? "") && tokens[j + 1]?.kind === "name"
@@ -345,6 +345,9 @@ function plainArguments(tokens: Token[], j: number, end: number): number {
     j++;
   }
 }
+
+/** A plain decimal integer literal: no suffix, so never a user-defined literal (`0_count`). */
+const PLAIN_INTEGER = /^[0-9]+$/;
 
 /** True when no identifier in `tokens[from..to]` is the name of a macro the source defines. */
 function noMacros(tokens: CppTokens, from: number, to: number): boolean {
@@ -392,12 +395,19 @@ export function armConstructs(tokens: CppTokens, arm: TokenRange, className: str
 /**
  * Body ranges of `struct|class <name> ... { ... }` definitions (not forward declarations).
  */
+const CLASS_HEAD_PRECEDERS = new Set([";", "{", "}", ">", ":"]);
+const CLASS_HEAD_BREAKERS = new Set(["(", ")", "&", "*", "=", "&&"]);
+
 export function cppClassBodies(tokens: Token[], name: string): TokenRange[] {
   const bodies: TokenRange[] = [];
   for (let k = 0; k + 1 < tokens.length; k++) {
     if (!(tokens[k]!.text === "struct" || tokens[k]!.text === "class") || tokens[k + 1]!.text !== name) continue;
+    // Only a real class head counts: an elaborated type in a parameter list, a cast or a
+    // declaration such as `const struct X &d) {` is not a class body.
+    const before = k > 0 ? tokens[k - 1]!.text : undefined;
+    if (before !== undefined && !CLASS_HEAD_PRECEDERS.has(before)) continue;
     let open = k + 2;
-    while (open < tokens.length && tokens[open]!.text !== "{" && tokens[open]!.text !== ";") open++;
+    while (open < tokens.length && tokens[open]!.text !== "{" && tokens[open]!.text !== ";" && !CLASS_HEAD_BREAKERS.has(tokens[open]!.text)) open++;
     if (tokens[open]?.text !== "{") continue;
     let depth = 0;
     for (let j = open; j < tokens.length; j++) {
@@ -463,12 +473,12 @@ function layerReadAt(tokens: Token[], j: number, end: number, callee: string, de
   if (at(j) === "(" && INTEGER_CASTS.has(at(j + 1) ?? "") && at(j + 2) === ")") return layerReadAt(tokens, j + 3, end, callee, depth + 1);
   if (at(j) === "std" && at(j + 1) === "::" && (at(j + 2) === "max" || at(j + 2) === "min") && at(j + 3) === "(") {
     let k = j + 4;
-    if (tokens[k]?.kind === "num" && at(k + 1) === ",") {
+    if (tokens[k]?.kind === "num" && PLAIN_INTEGER.test(tokens[k]!.text) && at(k + 1) === ",") {
       k = layerReadAt(tokens, k + 2, end, callee, depth + 1);
       if (k < 0) return -1;
     } else {
       k = layerReadAt(tokens, k, end, callee, depth + 1);
-      if (k < 0 || at(k) !== "," || tokens[k + 1]?.kind !== "num") return -1;
+      if (k < 0 || at(k) !== "," || tokens[k + 1]?.kind !== "num" || !PLAIN_INTEGER.test(tokens[k + 1]!.text)) return -1;
       k += 2;
     }
     return at(k) === ")" ? k + 1 : -1;
@@ -693,8 +703,6 @@ interface AssignmentChain {
   badAt: number;
   /** How many leading targets have already been handed out by `newChainTargetsBefore`. */
   consumed: number;
-  /** Position of the last top-level `=` when a top-level `,` precedes it (an unpacking target), else -1. */
-  unpackingBefore: number;
 }
 
 /**
@@ -704,11 +712,9 @@ interface AssignmentChain {
 function assignmentChain(tokens: Token[], start: number): AssignmentChain {
   const equals: number[] = [];
   let depth = 0;
-  let firstComma = -1;
   for (let j = start; j < tokens.length && tokens[j]!.text !== "\n"; j++) {
     const t = tokens[j]!.text;
     if (t === ";" && depth === 0) break;
-    if (t === "," && depth === 0 && firstComma < 0) firstComma = j;
     if (t === "(" || t === "[" || t === "{") depth++;
     else if (t === ")" || t === "]" || t === "}") depth--;
     else if (t === "=" && depth === 0 && tokens[j]!.kind === "op") equals.push(j);
@@ -725,9 +731,7 @@ function assignmentChain(tokens: Token[], start: number): AssignmentChain {
     if (!plain && badAt === Infinity) badAt = eq;
     from = eq + 1;
   }
-  const last = equals.length > 0 ? equals[equals.length - 1]! : -1;
-  const unpackingBefore = firstComma >= 0 && firstComma < last ? last : -1;
-  return { equals, targets, badAt, consumed: 0, unpackingBefore };
+  return { equals, targets, badAt, consumed: 0 };
 }
 
 /** True when every assignment target before token `k` on the chain's line is a plain name. */
@@ -800,10 +804,6 @@ export function pythonDictLiteralValue(source: string, name: string, key: string
       if (tokens[k - 1]?.text === ".") continue; // attribute of something else
       const start = lineStarts[k]!;
       const next = tokens[k + 1];
-      // A tracked name among unpacking targets (`alias["k"], other = ...`) may be written through
-      // in a form the scan does not model: not proven (INFER-546).
-      const unpacking = chainAt(start).unpackingBefore;
-      if (unpacking >= 0 && k < unpacking) return null;
       if (t.text === name) {
         const isBinding =
           isAssignOp(next) || (start === k && next?.text === ":") || next?.text === ":=" ||
@@ -819,6 +819,11 @@ export function pythonDictLiteralValue(source: string, name: string, key: string
       } else if (next?.text === "=" && tokens[k - 1]?.text === "=" && plainTargetsBefore(chainAt(start), k)) {
         continue; // a later target of a plain-name chain (`a = b = ...`): a rebinding, not a write
       }
+      // INFER-546: anywhere else on the left of a top-level `=` (inside a tuple, list or
+      // parenthesised target, a subscript, an annotation) the name may be written through in a
+      // form the scan does not model: not proven.
+      const equals = chainAt(start).equals;
+      if (equals.length > 0 && k < equals[equals.length - 1]!) return null;
       if (writesThrough(tokens, k, start) || isAssignOp(next)) return null; // e.g. `alias |= overrides`
       // `a = b = <expression mentioning a tracked name>` makes every target an alias (INFER-546).
       // A target that is not a plain name (subscript, attribute, tuple) cannot be followed: fail closed.
