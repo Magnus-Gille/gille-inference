@@ -97,4 +97,38 @@ describe("runLmStudioInference start lease", () => {
     expect(r.ok).toBe(false);
     expect(h.events).toEqual([]);
   });
+
+  it("does not follow a redirect: one POST per lease, answered at the 307", async () => {
+    let requests = 0;
+    await serve((_req, res) => {
+      requests += 1;
+      res.writeHead(307, { location: "/v1/chat/completions" });
+      res.end();
+    });
+    const h = hooks();
+    const r = await runLmStudioInference("m", "p", { startLease: h.lease });
+    expect(r.ok).toBe(false);
+    expect(requests).toBe(1);
+    expect(h.events).toEqual(["dispatched", "answered"]);
+  });
+
+  it("asks for an uncompressed answer, so headers are visible before any body", async () => {
+    let encoding: string | undefined;
+    await serve((req, res) => {
+      encoding = req.headers["accept-encoding"];
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end("{}");
+    });
+    const h = hooks();
+    await runLmStudioInference("m", "p", { startLease: h.lease });
+    expect(encoding).toBe("identity");
+  });
+
+  it("a non-HTTP backend URL is refused before dispatch", async () => {
+    process.env["LMSTUDIO_BASE_URL"] = "ftp://127.0.0.1/v1";
+    const h = hooks();
+    const r = await runLmStudioInference("m", "p", { startLease: h.lease });
+    expect(r.ok).toBe(false);
+    expect(h.events).toEqual([]);
+  });
 });

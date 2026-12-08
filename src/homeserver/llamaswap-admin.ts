@@ -293,6 +293,8 @@ export async function loadModel(
         `${origin}/v1/chat/completions`,
         {
           method: "POST",
+          // One warm-up POST per lease: a redirect would replay it (Codex round 2 on #562).
+          redirect: "manual",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
             model: modelKey,

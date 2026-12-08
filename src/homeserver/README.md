@@ -1052,8 +1052,11 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    decision mutex covers the observations, the decision and lease creation. A lease ends when the
    backend answers the request (or the request leaves before dispatch; a call that fails after
    dispatch keeps it, since the start may be queued) or at the call timeout plus 30 s; a lease
-   is not debited while `/running` shows its model `starting` or `ready`. Internal starters (code loop, orchestrator,
-   review cascade, admin model load) take no lease yet. In `enforce`, a concurrent start of a model without
+   is not debited while `/running` shows its model `starting` or `ready`. Internal starters hold a lease too
+   (INFER-556): the orchestrator's primary, shadow-lane and disagreement calls and the review cascade
+   release it when the response headers arrive (one attempt, no SDK retries or redirects), and admin
+   model load when its warm-up answers; the code loop takes the decision only, because each of its
+   engine turns is a forwarded request with its own lease. In `enforce`, a concurrent start of a model without
    a declared budget refuses with `503 insufficient_memory` (`inflight_budget_unknown`) until it
    finishes. The wait for the decision mutex and the observations (residency, host memory, and a
    residency recheck before any eviction credit) share one 750 ms deadline, because the check runs

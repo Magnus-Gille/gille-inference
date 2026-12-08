@@ -264,7 +264,10 @@ rules as a forwarded request's:
 - **One attempt per lease.** A leased call sets `maxRetries: 0`: an answer to an SDK retry says
   nothing about an earlier attempt that may have reached llama-swap. Callers that retry (the
   orchestrator's format retry) re-admit and take a fresh lease per attempt. Without a real lease
-  (admission off) the SDK keeps its retries.
+  (admission off) the SDK keeps its retries. For the same reason leased calls and the admin warm-up
+  do not follow redirects, and leased calls ask for `accept-encoding: identity`, because node-fetch
+  resolves a deflate response only after its first body chunk (Codex round 2). A non-HTTP(S) URL or
+  an invalid header fails before dispatch is marked.
 - **Released when nothing was dispatched.** `startLeaseGuard(lease).settle()` (in `finally`)
   releases unless the transport marked dispatch. That covers a cancel after admission, a thrown
   setup step, a request the SDK could not build, and the code-loop deadline wrapper.

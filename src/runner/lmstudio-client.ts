@@ -34,10 +34,23 @@ function createClient(lease?: StartLeaseHooks): OpenAI {
     // of an error body cannot shift them. fetchWithTimeout resolves when the headers arrive.
     const send = client.fetchWithTimeout.bind(client);
     client.fetchWithTimeout = async (url, init, ms, controller) => {
+      // Checks that fail without a socket happen before dispatch is marked, so `settle()` releases
+      // (Codex round 2 on #562): only HTTP(S), and headers a request can actually carry.
+      const protocol = new URL(String(url)).protocol;
+      if (protocol !== 'http:' && protocol !== 'https:') throw new Error(`unsupported backend URL scheme ${protocol}`);
+      new Headers(init?.headers as HeadersInit | undefined);
+      const leasedInit = {
+        ...init,
+        // One POST per lease: a redirect would replay it (Codex round 2 on #562).
+        redirect: 'manual' as const,
+        // An uncompressed answer is visible at its headers; node-fetch waits for the first body
+        // chunk before resolving a deflate response.
+        headers: { ...(init?.headers as Record<string, string> | undefined), 'accept-encoding': 'identity' },
+      };
       safeHook(() => lease.dispatched());
       let response: Awaited<ReturnType<typeof send>>;
       try {
-        response = await send(url, init, ms, controller);
+        response = await send(url, leasedInit as typeof init, ms, controller);
       } catch (err) {
         if (failedBeforeSend(err)) safeHook(() => lease.answered());
         throw err;
