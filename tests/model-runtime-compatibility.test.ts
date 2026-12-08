@@ -556,6 +556,19 @@ describe("architecture family table", () => {
           `a = TEXT_MODEL_MAP\nviews = a = [TEXT_MODEL_MAP]\nviews[0]["Qwen4MoeForConditionalGeneration"] += "_legacy"\n`,
       ],
       [
+        "a mutating method after subscripting a container alias (Codex r13)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+          `a = TEXT_MODEL_MAP\nviews = a = [TEXT_MODEL_MAP]\nviews[0].clear()\n`,
+      ],
+      [
+        "the map passed to an unknown function (allowlisted reads, Codex r13)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `patch_registry(TEXT_MODEL_MAP)\n`,
+      ],
+      [
+        "a method call on an entry read through an alias (allowlisted reads, Codex r13)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `m = TEXT_MODEL_MAP\nm["Qwen4MoeForConditionalGeneration"].strip()\n`,
+      ],
+      [
         "the map stored under a subscript target (INFER-546)",
         textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `maps = {}\nmaps["text"] = TEXT_MODEL_MAP\n`,
       ],
@@ -641,6 +654,10 @@ describe("architecture family table", () => {
       ["a second definition of the drafter type elsewhere (Codex r10)", (src: string) => `namespace other {\nstruct common_speculative_impl_draft_mtp { int unused; };\n}\n${src}`],
       ["a layer read under a digit-separated max bound (Codex r11)", (src: string) => src.replace("std::max(1, ", "std::max(0_count, ")],
       ["a typedef'd second definition of the drafter type (Codex r12)", (src: string) => `typedef struct common_speculative_impl_draft_mtp { int unused; } GlobalDrafter;\n${src}`],
+      ["a second definition with a templated base clause (Codex r13)", (src: string) => `namespace other {\nstruct common_speculative_impl_draft_mtp : Base<void()> { int unused; };\n}\n${src}`],
+      ["a second definition behind an attribute (Codex r13)", (src: string) => `struct [[maybe_unused]] common_speculative_impl_draft_mtp;\nstruct alignas(8) common_speculative_impl_draft_mtp { int unused; };\n${src}`],
+      ["a second, qualified out-of-line definition (Codex r13)", (src: string) => `${src}\nstruct other::common_speculative_impl_draft_mtp { int unused; };\n`],
+      ["the drafter defined only as a template specialization (Codex r13)", (src: string) => src.replace("struct common_speculative_impl_draft_mtp : public", "template <> struct common_speculative_impl_draft_mtp<int> : public")],
       ["only another drafter", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n}\n};\n", "}\n};\nstruct other_drafter { int n = llama_model_n_layer_nextn(m); };\n")],
     ])("requires the MTP drafter itself to read the layer count, not %s", (_label, edit) => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
@@ -648,6 +665,16 @@ describe("architecture family table", () => {
       const result = qwen4Result(sources);
       expect(result.supported).toBe(false);
       expect(result.reasons.join(" ")).toMatch(/calls llama_model_n_layer_nextn/);
+    });
+
+    it.each([
+      ["a final drafter", "struct common_speculative_impl_draft_mtp final : public common_speculative_impl {"],
+      ["a qualified, virtual base", "struct common_speculative_impl_draft_mtp : public virtual ::ns::common_speculative_impl {"],
+    ])("accepts %s head (Codex r13)", (_label, head) => {
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["common/speculative.cpp"] = sources["common/speculative.cpp"]!.replace(
+        "struct common_speculative_impl_draft_mtp : public common_speculative_impl {", head);
+      expect(qwen4Result(sources).reasons).toEqual([]);
     });
 
     it("does not take a helper's elaborated drafter parameter for a second class body (Codex r11)", () => {

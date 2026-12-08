@@ -393,28 +393,54 @@ export function armConstructs(tokens: CppTokens, arm: TokenRange, className: str
 }
 
 /**
- * Body ranges of `struct|class <name> ... { ... }` definitions (not forward declarations).
+ * Body ranges of `struct|class <name> ... { ... }` definitions (not forward declarations), or
+ * null when a head names the type in a form this allowlist cannot classify (Codex r13): a
+ * template specialization, or a base clause other than plain access specifiers and qualified
+ * names. Attributes and qualifiers before the name are skipped, so `struct [[x]] ns::X {` still
+ * counts as a definition. Any other `struct|class X` (`const struct X &d`, `struct X *p`,
+ * `struct X d{}`) is an elaborated type use, not a body.
  */
-const CLASS_HEAD_BREAKERS = new Set(["(", ")", "&", "*", "=", "&&"]);
+const CLASS_ATTRIBUTE_HEADS = new Set(["alignas", "__attribute__", "__declspec"]);
+const SIMPLE_BASE_TOKENS = new Set(["public", "protected", "private", "virtual", ",", "::"]);
 
-export function cppClassBodies(tokens: Token[], name: string): TokenRange[] {
+export function cppClassBodies(tokens: Token[], name: string): TokenRange[] | null {
   const bodies: TokenRange[] = [];
-  for (let k = 0; k + 1 < tokens.length; k++) {
-    if (!(tokens[k]!.text === "struct" || tokens[k]!.text === "class") || tokens[k + 1]!.text !== name) continue;
-    // An elaborated type in a parameter list or declaration (`const struct X &d) {`) reaches a
-    // breaker before any `{` and is not a body. Every other `struct|class X ... {` counts, whatever
-    // precedes it (`typedef struct X {`, Codex r12): an extra body makes the drafter "not proven".
-    let open = k + 2;
-    while (open < tokens.length && tokens[open]!.text !== "{" && tokens[open]!.text !== ";" && !CLASS_HEAD_BREAKERS.has(tokens[open]!.text)) open++;
-    if (tokens[open]?.text !== "{") continue;
+  const skipBalanced = (j: number): number => {
+    // tokens[j] is an opener; return the index after its matching closer.
     let depth = 0;
-    for (let j = open; j < tokens.length; j++) {
+    for (; j < tokens.length; j++) {
       if (OPENERS.has(tokens[j]!.text)) depth++;
-      else if (CLOSERS.has(tokens[j]!.text) && --depth === 0) {
-        bodies.push({ start: open + 1, end: j });
-        break;
-      }
+      else if (CLOSERS.has(tokens[j]!.text) && --depth === 0) return j + 1;
     }
+    return tokens.length;
+  };
+  for (let k = 0; k + 1 < tokens.length; k++) {
+    if (!(tokens[k]!.text === "struct" || tokens[k]!.text === "class")) continue;
+    let j = k + 1;
+    for (;;) {
+      const t = tokens[j]?.text;
+      if (t === "[" && tokens[j + 1]?.text === "[") j = skipBalanced(j);
+      else if (t !== undefined && CLASS_ATTRIBUTE_HEADS.has(t) && tokens[j + 1]?.text === "(") j = skipBalanced(j + 1);
+      else break;
+    }
+    if (tokens[j]?.text === "::") j++;
+    if (tokens[j]?.kind !== "name") continue;
+    while (tokens[j + 1]?.text === "::" && tokens[j + 2]?.kind === "name") j += 2;
+    if (tokens[j]!.text !== name) continue;
+    j++;
+    if (tokens[j]?.text === "final") j++;
+    const next = tokens[j]?.text;
+    if (next === "<") return null;
+    if (next === ":") {
+      j++;
+      while (j < tokens.length && tokens[j]!.text !== "{") {
+        if (tokens[j]!.kind !== "name" && !SIMPLE_BASE_TOKENS.has(tokens[j]!.text)) return null;
+        j++;
+      }
+    } else if (next !== "{") continue;
+    if (tokens[j]?.text !== "{") return null;
+    bodies.push({ start: j + 1, end: skipBalanced(j) - 1 });
+    if (bodies.length > 1) return bodies; // callers require exactly one; stop scanning early
   }
   return bodies;
 }
@@ -736,6 +762,49 @@ function assignmentChain(tokens: Token[], start: number): AssignmentChain {
   return { equals, targets, badAt, consumed: 0, augmented };
 }
 
+/** Methods that only read a mapping. */
+const PYTHON_READ_METHODS = new Set(["keys", "values", "items", "get", "copy"]);
+/** Builtins that only read their single argument. */
+const PYTHON_READ_BUILTINS = new Set(["len", "sorted", "set", "frozenset", "list", "tuple", "dict", "iter", "bool"]);
+
+function isStatementEnd(t: Token | undefined): boolean {
+  return t === undefined || t.text === "\n" || t.text === ";";
+}
+
+/**
+ * True when the tracked name at `k` is used in one of the read forms the scan models (Codex r13):
+ * `X.keys()`-style read methods; `X["key"]` or `X[name]` not followed by another subscript,
+ * attribute, call or assignment; membership or iteration (`in X`); the single argument of a reading
+ * builtin (`len(X)`); or the whole right-hand side of a plain binding (`a = X`, `a = B if c else X`),
+ * which the alias scan then follows.
+ */
+function classifyUse(tokens: Token[], k: number, chain: AssignmentChain): "read" | "alias" | null {
+  const read = isClassifiedRead(tokens, k);
+  if (read) return "read";
+  const prev = tokens[k - 1]?.text;
+  const lastEquals = chain.equals[chain.equals.length - 1];
+  if (lastEquals === undefined || k < lastEquals || !isStatementEnd(tokens[k + 1])) return null;
+  return (prev === "=" ? k - 1 === lastEquals : prev === "else") ? "alias" : null;
+}
+
+function isClassifiedRead(tokens: Token[], k: number): boolean {
+  const next = tokens[k + 1]?.text;
+  const prev = tokens[k - 1]?.text;
+  if (next === ".") return PYTHON_READ_METHODS.has(tokens[k + 2]?.text ?? "") && tokens[k + 3]?.text === "(";
+  if (next === "[") {
+    const inner = tokens[k + 2];
+    if (!(inner?.kind === "str" || inner?.kind === "name") || tokens[k + 3]?.text !== "]") return false;
+    const after = tokens[k + 4];
+    return !["[", ".", "("].includes(after?.text ?? "") && !isAssignOp(after);
+  }
+  if (next === "(") return false;
+  if (prev === "in") return true;
+  if (prev === "for" && next === "in") return true; // a loop target; its own later uses are tracked
+  if (next === "in" || (next === "not" && tokens[k + 2]?.text === "in")) return true; // membership operand
+  if (next === "==" || next === "!=" || prev === "==" || prev === "!=") return true; // equality operand
+  return prev === "(" && next === ")" && PYTHON_READ_BUILTINS.has(tokens[k - 2]?.text ?? "") && tokens[k - 3]?.text !== ".";
+}
+
 /** True when every assignment target before token `k` on the chain's line is a plain name. */
 function plainTargetsBefore(chain: AssignmentChain, k: number): boolean {
   return chain.badAt >= k;
@@ -761,8 +830,10 @@ function newChainTargetsBefore(chain: AssignmentChain, k: number): string[] | nu
  * duplicate key, so the last entry wins. Returns null (fail closed) when:
  * - the column-0 assignment is missing, or the name is bound anywhere else (any scope, any form);
  * - the literal holds anything other than plain string keys and values;
- * - the module writes through the name, or through an alias bound from a logical line that
- *   mentions it (`alias = ... name ...`), by item assignment, `del`, or a mutating method;
+ * - the name, or an alias bound to it as a whole right-hand side (`a = name`, `a = b = name`,
+ *   `a = B if c else name`), is used in any form other than an allowlisted read (see
+ *   `isClassifiedRead`): item assignment, `del`, a mutating or unknown method, an argument to an
+ *   unknown function, a container display, and so on;
  * - the module uses an assignment expression (`:=`), `global`/`nonlocal`, reflective access
  *   (`setattr`, `globals()`, `vars()`, `exec`, ...), or an f-/t-string replacement field other than
  *   a plain name or attribute chain, anywhere.
@@ -831,9 +902,16 @@ export function pythonDictLiteralValue(source: string, name: string, key: string
       // subscript depth.
       if (chain.augmented !== Infinity && k < chain.augmented) return null;
       if (writesThrough(tokens, k, start) || isAssignOp(next)) return null; // e.g. `alias |= overrides`
+      // Codex r13: every remaining use must be an allowlisted read or a whole-right-hand-side alias;
+      // anything else (a method call after a subscript, an argument to an unknown function, a
+      // container display) is not proven.
+      const use = classifyUse(tokens, k, chain);
+      if (use === null) return null;
       // `a = b = <expression mentioning a tracked name>` makes every target an alias (INFER-546).
       // A target that is not a plain name (subscript, attribute, tuple) cannot be followed: fail closed.
-      if (start !== k) {
+      // Only a whole right-hand side (`a = X`, `a = b = X`, `a = B if c else X`) binds new names to
+      // the map itself; a read yields a key, value or copy, which cannot write through to it.
+      if (use === "alias" && start !== k) {
         const targets = newChainTargetsBefore(chainAt(start), k);
         if (targets === null) return null;
         for (const target of targets) {
