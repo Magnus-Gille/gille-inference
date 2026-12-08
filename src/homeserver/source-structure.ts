@@ -74,6 +74,10 @@ export function lexCpp(source: string): CppTokens {
   // whole source opaque: no structural check may be proven from it.
   // Compilers also accept horizontal whitespace between the backslash and the newline.
   if (/\\[ \t\f\v]*\r?\n/.test(source)) tokens.opaque = true;
+  // Codex r15: a leading byte-order mark is not code (the directive after it is still a
+  // directive), and the digraph/trigraph spellings of `#` (`%:`, `??=`) are not modelled.
+  if (source.charCodeAt(0) === 0xfeff) source = source.slice(1);
+  if (source.includes("%:") || source.includes("??=")) tokens.opaque = true;
   // One entry per open #if: whether the current branch is compiled out.
   const conditionals: { inactive: boolean }[] = [];
   const inactive = () => conditionals.some((c) => c.inactive);
@@ -229,27 +233,32 @@ export function cppCaseArms(tokens: CppTokens, label: string): TokenRange[] {
   interface Frame {
     bodyDepth: number;
     labels: { at: number; after: number; isTarget: boolean }[];
+    /** Inside parentheses or brackets, such as a macro argument (Codex r15): never evidence. */
+    discarded: boolean;
   }
   const frames: Frame[] = [];
   let depth = 0;
+  let parenDepth = 0;
   let pendingSwitch: number | null = null; // depth of a `switch` keyword awaiting its body
   for (let k = 0; k < tokens.length; k++) {
     const t = tokens[k]!;
     if (t.kind === "op" && OPENERS.has(t.text)) {
       if (t.text === "{" && pendingSwitch === depth) {
-        frames.push({ bodyDepth: depth + 1, labels: [] });
+        frames.push({ bodyDepth: depth + 1, labels: [], discarded: parenDepth > 0 });
         pendingSwitch = null;
       }
+      if (t.text !== "{") parenDepth++;
       depth++;
       continue;
     }
     if (t.kind === "op" && CLOSERS.has(t.text)) {
       depth--;
+      if (t.text !== "}") parenDepth = Math.max(0, parenDepth - 1);
       const top = frames[frames.length - 1];
       if (t.text === "}" && top && depth === top.bodyDepth - 1) {
         frames.pop();
         top.labels.forEach((l, idx) => {
-          if (!l.isTarget) return;
+          if (!l.isTarget || top.discarded) return;
           const end = idx + 1 < top.labels.length ? top.labels[idx + 1]!.at : k;
           arms.push({ start: l.after, end });
         });
@@ -289,6 +298,8 @@ const CPP_KEYWORDS = new Set([
   "register", "reinterpret_cast", "requires", "return", "short", "signed", "sizeof", "static", "static_assert",
   "static_cast", "struct", "switch", "template", "this", "thread_local", "throw", "try", "typedef", "typeid",
   "typename", "union", "unsigned", "using", "virtual", "void", "volatile", "while", "xor", "xor_eq",
+  // Literals spelled as names (Codex r15): never an identifier chain.
+  "nullptr", "true", "false",
 ]);
 
 const conditionalPrefixes = new WeakMap<Token[], Uint32Array>();
@@ -432,7 +443,16 @@ export function cppClassBodies(tokens: Token[], name: string): TokenRange[] | nu
     if (tokens[j]?.text === "::") j++;
     if (tokens[j]?.kind !== "name") continue;
     while (tokens[j + 1]?.text === "::" && tokens[j + 2]?.kind === "name") j += 2;
-    if (tokens[j]!.text !== name) continue;
+    if (tokens[j]!.text !== name) {
+      // A head that names the type after something else (`struct API X {`, a macro-decorated
+      // head) is not classified (Codex r15).
+      for (let m = j + 1; m < tokens.length; m++) {
+        const t = tokens[m]!.text;
+        if (t === "{" || t === ";" || t === "(" || t === ")" || t === "=" || t === "," || t === "&" || t === "*") break;
+        if (t === name) return null;
+      }
+      continue;
+    }
     const qualified = j !== nameStart;
     j++;
     if (tokens[j]?.text === "final") j++;
@@ -450,6 +470,10 @@ export function cppClassBodies(tokens: Token[], name: string): TokenRange[] | nu
     // (`other::X` or a definition inside a namespace or function may be a different type), and only
     // a body whose closing brace exists is a definition.
     if (qualified || braceDepth !== 0) return null;
+    // The head itself must be unconditional and macro-free (Codex r15): under `#if`/`#else` the
+    // shared body may belong to another type.
+    if (anyConditional(tokens, k, j + 1)) return null;
+    for (let m = k; m <= j; m++) if (tokens[m]!.kind === "name" && (tokens as CppTokens).defines?.has(tokens[m]!.text)) return null;
     const after = skipBalanced(j);
     if (after < 0) return null;
     bodies.push({ start: j + 1, end: after - 1 });
@@ -478,7 +502,14 @@ function functionBody(tokens: Token[], open: number, lower: number): boolean {
   if (tokens[open - 1]?.text !== ")") return false;
   const paren = matchingOpener(tokens, open - 1, lower);
   const name = paren > lower ? tokens[paren - 1] : undefined;
-  return name !== undefined && name.kind === "name" && !CPP_KEYWORDS.has(name.text);
+  if (name === undefined || name.kind !== "name" || CPP_KEYWORDS.has(name.text)) return false;
+  // A `friend` function defined in the class is a free function, not a member (Codex r15).
+  for (let j = paren - 2; j > lower; j--) {
+    const t = tokens[j]!.text;
+    if (t === ";" || t === "{" || t === "}" || t === ":") break;
+    if (t === "friend") return false;
+  }
+  return true;
 }
 
 /** Wrappers (casts, std::max/min) accepted around the layer-count read; deeper nesting is refused. */
@@ -665,7 +696,10 @@ export function lexPython(source: string): Token[] {
       // An f-/t-string's replacement fields are code. Only plain names and attribute chains (with an
       // optional conversion and format spec) are modelled; anything else (a call, a walrus, a
       // subscript) marks the token opaque so the module is not proven (INFER-546).
-      const interpolated = /[ft]/.test(prefix) && !simpleReplacementFields(body);
+      // A t-string keeps its interpolated values as objects (Python 3.14+), so any replacement field
+      // in one could alias the map: not modelled (Codex r15).
+      const interpolated = (/[ft]/.test(prefix) && !simpleReplacementFields(body))
+        || (prefix.includes("t") && body.replace(/\{\{|\}\}/g, "").includes("{"));
       push({ kind: "str", text: "str", ...(plain ? { value: body } : {}), ...(interpolated ? { opaque: true } : {}) });
       continue;
     }
@@ -742,6 +776,8 @@ interface AssignmentChain {
   consumed: number;
   /** Position of the first top-level augmented assignment operator (`+=`, `|=`, ...), or Infinity. */
   augmented: number;
+  /** The line has `for`, `with` or `as`, whose targets bind without `=` (Codex r15). */
+  bindsTargets: boolean;
 }
 
 /**
@@ -751,10 +787,12 @@ interface AssignmentChain {
 function assignmentChain(tokens: Token[], start: number): AssignmentChain {
   const equals: number[] = [];
   let augmented = Infinity;
+  let bindsTargets = false;
   let depth = 0;
   for (let j = start; j < tokens.length && tokens[j]!.text !== "\n"; j++) {
     const t = tokens[j]!.text;
     if (t === ";" && depth === 0) break;
+    if (t === "for" || t === "with" || t === "as") bindsTargets = true;
     if (t === "(" || t === "[" || t === "{") depth++;
     else if (t === ")" || t === "]" || t === "}") depth--;
     else if (t === "=" && depth === 0 && tokens[j]!.kind === "op") equals.push(j);
@@ -772,7 +810,7 @@ function assignmentChain(tokens: Token[], start: number): AssignmentChain {
     if (!plain && badAt === Infinity) badAt = eq;
     from = eq + 1;
   }
-  return { equals, targets, badAt, consumed: 0, augmented };
+  return { equals, targets, badAt, consumed: 0, augmented, bindsTargets };
 }
 
 /** Methods that only read a mapping. */
@@ -790,7 +828,7 @@ function isStatementEnd(t: Token | undefined): boolean {
  * which the alias scan then follows.
  */
 function classifyUse(tokens: Token[], k: number, chain: AssignmentChain): "read" | "alias" | null {
-  const read = isClassifiedRead(tokens, k);
+  const read = isClassifiedRead(tokens, k, chain);
   if (read) return "read";
   const prev = tokens[k - 1]?.text;
   const lastEquals = chain.equals[chain.equals.length - 1];
@@ -798,7 +836,7 @@ function classifyUse(tokens: Token[], k: number, chain: AssignmentChain): "read"
   return (prev === "=" ? k - 1 === lastEquals : prev === "else") ? "alias" : null;
 }
 
-function isClassifiedRead(tokens: Token[], k: number): boolean {
+function isClassifiedRead(tokens: Token[], k: number, chain: AssignmentChain): boolean {
   const next = tokens[k + 1]?.text;
   const prev = tokens[k - 1]?.text;
   if (next === ".") return PYTHON_READ_METHODS.has(tokens[k + 2]?.text ?? "") && tokens[k + 3]?.text === "(";
@@ -806,13 +844,18 @@ function isClassifiedRead(tokens: Token[], k: number): boolean {
     const inner = tokens[k + 2];
     if (!(inner?.kind === "str" || inner?.kind === "name") || tokens[k + 3]?.text !== "]") return false;
     const after = tokens[k + 4];
-    return !["[", ".", "("].includes(after?.text ?? "") && !isAssignOp(after);
+    // On a line with `for`/`with`/`as`, the subscript may be a binding target (Codex r15).
+    return !chain.bindsTargets && !["[", ".", "("].includes(after?.text ?? "") && !isAssignOp(after);
   }
   // Membership or iteration (`k in X`, `for k in X`) runs the dict's own __contains__/__iter__.
   // Nothing else is a read (Codex r14): not a call argument (a builtin's name can be rebound), not a
   // comparison operand (__eq__ can return its operand), not the left of `in`.
-  return prev === "in" && next !== "(";
+  // The map must be the whole operand (Codex r15): `for r in X, Y:` iterates a tuple of maps.
+  return prev === "in" && IN_OPERAND_END.has(next ?? "\n");
 }
+
+/** Tokens that may follow the map when it is the whole right operand of `in`. */
+const IN_OPERAND_END = new Set([":", "\n", ";", ")", "]", "}", "and", "or", "if", "else", "for"]);
 
 /** True when every assignment target before token `k` on the chain's line is a plain name. */
 function plainTargetsBefore(chain: AssignmentChain, k: number): boolean {
@@ -852,8 +895,10 @@ export function pythonDictLiteralValue(source: string, name: string, key: string
   // INFER-546: forms that can bind or mutate a name without a plain assignment the alias scan
   // models (an assignment expression, a global/nonlocal declaration, reflective access) make the
   // whole module "not proven".
-  if (tokens.some((t) => t.opaque === true || (t.kind === "op" && t.text === ":=")
-    || (t.kind === "name" && PYTHON_REFLECTIVE.has(t.text)))) return null;
+  if (tokens.some((t, i) => t.opaque === true || (t.kind === "op" && t.text === ":=")
+    || (t.kind === "name" && PYTHON_REFLECTIVE.has(t.text))
+    // A wildcard import can rebind the map without naming it (Codex r15).
+    || (t.text === "*" && tokens[i - 1]?.text === "import"))) return null;
   let assignment = -1;
   const tracked = new Set([name]);
   // First token of each token's simple statement (a logical line, split at top-level `;`),
