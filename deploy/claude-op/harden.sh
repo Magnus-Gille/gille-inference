@@ -61,7 +61,7 @@ JSON
 echo "== 0. Preconditions"
 sudo -n true || { echo "ABORT: passwordless sudo is required for the checks"; exit 1; }
 # Remote Control servers by pid, uid, working folder and cgroup (never argv).
-# Prints "pid uid cwd managed", managed=1 when inside the system claude-rc unit.
+# Prints "pid uid managed cwd" (cwd last: it may contain spaces), managed=1 when inside the system claude-rc unit.
 rc_servers() {
   local pids rc
   set +e; pids=$(pgrep -f 'claude (remote-control|rc)( |$)'); rc=$?; set -e
@@ -70,12 +70,12 @@ rc_servers() {
     uid=$(sudo stat -c %u "/proc/$pid" 2>/dev/null) || continue
     cwd=$(sudo readlink "/proc/$pid/cwd" 2>/dev/null || echo "?")
     if sudo grep -q 'system.slice/claude-rc.service' "/proc/$pid/cgroup" 2>/dev/null; then m=1; else m=0; fi
-    echo "$pid $uid $cwd $m"
+    echo "$pid $uid $m $cwd"
   done
 }
 # Only one server may serve the working folder ("folder already served").
 servers=$(rc_servers)
-while read -r pid uid cwd m; do
+while read -r pid uid m cwd; do
   [ -n "$pid" ] || continue
   if [ "$uid" != "$CO_UID" ] && [ "$cwd" = "$WORKDIR" -o "$cwd" = "?" ]; then
     echo "ABORT: another account (uid $uid, pid $pid) serves $WORKDIR; stop it first"; exit 1
@@ -125,6 +125,7 @@ snapshot() { sudo sha256sum /etc/claude-op/firewall.nft /etc/claude-op/check-fir
   /etc/claude-op/rc-settings.json /etc/claude-code/managed-settings.json \
   /etc/systemd/system/claude-rc.service; }
 applied=$(sudo cat "$APPLIED" 2>/dev/null || true)
+pre=$(snapshot 2>/dev/null || true)   # what is on disk before this run, possibly hand-edited
 if sudo test -d /etc/systemd/system/claude-rc.service.d && [ -n "$(sudo ls -A /etc/systemd/system/claude-rc.service.d)" ]; then
   echo "ABORT: drop-ins in /etc/systemd/system/claude-rc.service.d could change the unit; review them"; exit 1
 fi
@@ -148,6 +149,10 @@ if ! sudo cmp -s /etc/claude-op/firewall.nft.new /etc/claude-op/firewall.nft; th
   if systemctl is-active --quiet claude-rc; then
     echo "firewall rule changes: stopping claude-rc (open sessions will be archived)"
     sudo systemctl stop claude-rc
+  fi
+  # Not started at boot again until the new rule has passed every check below.
+  if systemctl is-enabled --quiet claude-rc 2>/dev/null; then
+    sudo systemctl disable claude-rc
   fi
 fi
 sudo mv -f /etc/claude-op/firewall.nft.new /etc/claude-op/firewall.nft
@@ -234,7 +239,7 @@ sudo loginctl disable-linger claude-op 2>/dev/null || true
 sleep 2
 # Any claude-op server still running outside the system unit is unmanaged: stop and abort.
 servers=$(rc_servers)
-while read -r pid uid cwd m; do
+while read -r pid uid m cwd; do
   [ -n "$pid" ] || continue
   if [ "$uid" = "$CO_UID" ] && [ "$m" = 0 ]; then
     echo "ABORT: unmanaged Remote Control server as claude-op (pid $pid); stop it first"; exit 1
@@ -273,6 +278,8 @@ RestartSec=30
 WantedBy=multi-user.target
 UNIT
 sudo systemctl daemon-reload
+dropins=$(systemctl show -p DropInPaths --value claude-rc)
+[ -z "$dropins" ] || { echo "ABORT: claude-rc has drop-ins ($dropins); review them"; exit 1; }
 # Restarting archives open sessions; only restart when something changed or it is not running.
 # A tmux server on the unit's socket that systemd did not start (for example left over from the
 # interactive bootstrap) would be reused by ExecStart outside the unit's isolation.
@@ -282,7 +289,7 @@ if [ -n "$tmux_pid" ] && ! sudo grep -q 'system.slice/claude-rc.service' "/proc/
   echo "   sudo -u claude-op tmux -L claude-rc kill-server"; exit 1
 fi
 current=$(snapshot)
-if [ "$current" = "$applied" ] && [ "$legacy_stopped" = 0 ] && systemctl is-active --quiet claude-rc; then
+if [ "$current" = "$applied" ] && [ "$pre" = "$applied" ] && [ "$legacy_stopped" = 0 ] && systemctl is-active --quiet claude-rc; then
   echo "configuration unchanged and service healthy: not restarting (open sessions kept)"
 else
   echo "restarting claude-rc: open sessions on the host will be archived"

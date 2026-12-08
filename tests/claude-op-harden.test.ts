@@ -53,8 +53,10 @@ describe("claude-op harden.sh", () => {
   });
 
   it("enables the unit only after the verified start", () => {
-    expect(src.indexOf("sudo systemctl enable claude-rc")).toBeGreaterThan(
-      src.indexOf('echo "ABORT: claude-rc did not start"'),
-    );
+    const enable = src.lastIndexOf("sudo systemctl enable claude-rc");
+    const verify = src.indexOf('echo "ABORT: claude-rc did not start"');
+    expect(enable).toBeGreaterThanOrEqual(0);
+    expect(verify).toBeGreaterThanOrEqual(0);
+    expect(enable).toBeGreaterThan(verify);
   });
 });
