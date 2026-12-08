@@ -24,7 +24,7 @@ import { Agent, Headers as UndiciHeaders, Response as UndiciResponse, fetch as u
  *   the request timeout, and retries at once on a zero or past one. openai 4 only honoured waits
  *   strictly between 0 and 60 s. A wait of 60 s or more is now surfaced as the error itself
  *   (`x-should-retry: false`, even over a server hint), so a batch reports the 429 instead of
- *   hanging; a zero or expired wait is dropped so the SDK's jittered backoff applies.
+ *   hanging; a zero, expired or unparseable wait is dropped so the SDK's jittered backoff applies.
  */
 export const AMBIENT_HEADER_ENV = 'OPENAI_CUSTOM_HEADERS';
 const SDK_DEFAULT_TIMEOUT_MS = 600_000;
@@ -45,14 +45,15 @@ export function requestedRetryDelayMs(headers: Headers, nowMs = Date.now()): num
 const boundedRetryFetch = (async (input: Parameters<typeof undiciFetch>[0], init?: Parameters<typeof undiciFetch>[1]) => {
   const response = await undiciFetch(input, init);
   if (response.ok) return response;
+  if (!response.headers.has('retry-after-ms') && !response.headers.has('retry-after')) return response;
   const delay = requestedRetryDelayMs(response.headers as unknown as Headers);
-  if (delay === null || (delay > 0 && delay < MAX_HONOURED_RETRY_AFTER_MS)) return response;
+  if (delay !== null && delay > 0 && delay < MAX_HONOURED_RETRY_AFTER_MS) return response;
   // fetch responses have immutable headers, so re-wrap the same body stream.
   const headers = new UndiciHeaders(response.headers);
-  if (delay >= MAX_HONOURED_RETRY_AFTER_MS) {
+  if (delay !== null && delay >= MAX_HONOURED_RETRY_AFTER_MS) {
     headers.set('x-should-retry', 'false'); // overrides an affirmative server hint too
   } else {
-    headers.delete('retry-after-ms'); // zero/expired: let the SDK's jittered backoff apply
+    headers.delete('retry-after-ms'); // zero, expired or unparseable: let the SDK's jittered backoff apply
     headers.delete('retry-after');
   }
   return new UndiciResponse(response.body, { status: response.status, statusText: response.statusText, headers });

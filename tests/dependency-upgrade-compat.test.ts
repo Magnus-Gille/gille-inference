@@ -132,8 +132,12 @@ describe("createOpenAIClient isolates provider clients from ambient OpenAI env (
     expect(times).toHaveLength(1);
   });
 
-  it("backs off instead of retrying instantly on Retry-After: 0", async () => {
-    const { error, times } = await serveRetrying(503, { "retry-after": "0" });
+  it.each([
+    ["Retry-After: 0", { "retry-after": "0" }],
+    ["Retry-After-ms: 0", { "retry-after-ms": "0" }],
+    ["an unparseable Retry-After", { "retry-after": "soon" }],
+  ])("backs off instead of retrying instantly on %s", async (_label, hint) => {
+    const { error, times } = await serveRetrying(503, hint);
     expect(error?.status).toBe(503);
     expect(times).toHaveLength(3);
     // SDK default backoff: >= 0.375 s then >= 0.75 s (jitter takes up to 25 %).
