@@ -44,6 +44,12 @@ export interface HostMemoryAdmissionConfig {
    * attribution reads only this device; without it attribution stays `gtt_device_unbound`.
    */
   gpuServingPciAddress?: string;
+  /**
+   * Source of the residency generation (`HOMESERVER_HOST_MEMORY_RESIDENCY_GENERATION`, INFER-557).
+   * `procfs` binds eviction credit to the upstream process identity; `off` (default) keeps the
+   * same-id reload gap, which ADR-008 lists as blocking enforce.
+   */
+  residencyGeneration?: "off" | "procfs";
 }
 
 export type HostMemoryOutcome = "not_needed" | "allow" | "refuse";
@@ -202,6 +208,11 @@ export function decideHostMemoryAdmission(input: {
    * read is already back in MemAvailable and must not be credited twice.
    */
   creditRunning?: Array<{ model: string; state: string }> | null;
+  /**
+   * Models whose `ready` rows lack a proven residency generation (INFER-557). Their held leases are
+   * debited rather than suppressed: the row may stand for a reload the memory sample predates.
+   */
+  unprovenReady?: ReadonlySet<string>;
 }): HostMemoryDecision {
   const { requestedModel, running, memory, config } = input;
   const leases = input.leases ?? [];
@@ -258,7 +269,9 @@ export function decideHostMemoryAdmission(input: {
   // Start leases (INFER-352): admitted starts the snapshot does not show yet. A model the snapshot
   // shows `starting` is already debited above and one it shows `ready` is already allocated, so
   // neither is counted again. Each model counts once, however many leases name it.
-  const visible = new Set((running ?? []).filter((r) => r.state === "starting" || r.state === "ready").map((r) => r.model));
+  const visible = new Set((running ?? [])
+    .filter((r) => r.state === "starting" || (r.state === "ready" && input.unprovenReady?.has(r.model) !== true))
+    .map((r) => r.model));
   const leased = new Map<string, number>();
   const suppressed = new Map<string, number>();
   for (const lease of leases) {
@@ -419,6 +432,13 @@ export interface HostMemoryAdmissionDeps {
    * Defaults to DEFAULT_START_LEASE_TTL_MS.
    */
   leaseTtlMs?: number;
+  /**
+   * Residency generation (INFER-557): upstream port → kernel process identity, or null when
+   * ambiguous. Throws when unavailable. When set, eviction credit and lease suppression require a
+   * resident whose identity is the same before the first credit snapshot and after the revalidation
+   * snapshot; otherwise neither is granted. Unset keeps the earlier behaviour (no generation check).
+   */
+  readGenerations?: (signal: AbortSignal) => Promise<Map<number, string | null>>;
 }
 
 // ─── Start leases (INFER-352, ADR-008) ───────────────────────────────────────────────
@@ -787,6 +807,23 @@ export async function admitHostMemoryWithLease(
         return busy();
       }
 
+      // Residency generation, first bracket (INFER-557). Read only on the slow path, so the resident
+      // fast path stays free of procfs reads. The identity is taken before a fresh snapshot, so a
+      // reload after the identity read shows up as a different identity at the closing bracket.
+      const readGenerations = deps.readGenerations;
+      let generationsBefore: Map<number, string | null> | null = null;
+      let generationSnapshot: RunningSnapshotEntry[] | null = null;
+      const mayEarnCredit = (running ?? []).some((r) => r.model !== model && r.state === "ready");
+      if (readGenerations !== undefined && mayEarnCredit) {
+        try {
+          generationsBefore = await withDeadline((signal) => readGenerations(signal), remainingMs(), "residency generation");
+          generationSnapshot = await withDeadline((signal) => deps.getRunning(signal), remainingMs(), "residency generation snapshot");
+        } catch {
+          generationsBefore = null;
+          generationSnapshot = null;
+        }
+      }
+
       let memory: HostMemorySnapshot | null = null;
       let memoryError: string | undefined;
       try {
@@ -835,6 +872,48 @@ export async function admitHostMemoryWithLease(
         }
       }
 
+      // Residency generation, closing bracket (INFER-557). A resident keeps its credit, and its
+      // `ready` row may suppress a held lease, only if it was `ready` on the same port in the
+      // bracketing snapshot and its process identity is unchanged and unambiguous across both reads.
+      let creditGeneration: "proven" | "changed" | "unavailable" | "not_checked" = "not_checked";
+      let unprovenReady: Set<string> | undefined;
+      let creditDeniedBytes = 0;
+      if (readGenerations !== undefined && creditRunning !== undefined) {
+        const candidates = creditRunning ?? [];
+        let after: Map<number, string | null> | null = null;
+        if (generationsBefore !== null && generationSnapshot !== null && candidates.length > 0) {
+          try {
+            after = await withDeadline((signal) => readGenerations(signal), remainingMs(), "residency generation recheck");
+          } catch {
+            after = null;
+          }
+        }
+        const bracketRows = new Map((generationSnapshot ?? []).map((r) => [r.model, r]));
+        const proven: RunningSnapshotEntry[] = [];
+        let changed = false;
+        for (const r of candidates) {
+          const before = bracketRows.get(r.model);
+          const port = r.port ?? null;
+          const ok = after !== null && generationsBefore !== null && before !== undefined && before.state === "ready"
+            && port !== null && (before.port ?? null) === port;
+          const g0 = ok ? generationsBefore!.get(port!) ?? null : null;
+          const g3 = ok ? after!.get(port!) ?? null : null;
+          if (g0 !== null && g0 === g3) {
+            proven.push(r);
+          } else {
+            if (g0 !== null && g3 !== null) changed = true;
+            creditDeniedBytes += config.modelReclaimBytes.get(r.model) ?? 0;
+          }
+        }
+        creditGeneration = candidates.length === 0 ? "not_checked"
+          : proven.length === candidates.length ? "proven" : changed ? "changed" : "unavailable";
+        creditRunning = proven;
+        const provenModels = new Set(proven.map((r) => r.model));
+        unprovenReady = new Set((debitRunning ?? [])
+          .filter((r) => r.state === "ready" && !provenModels.has(r.model))
+          .map((r) => r.model));
+      }
+
       // Leases granted while the observations ran (shadow `admission_busy` leases, issued outside the
       // mutex) count too; the union keeps an earlier lease debited even if it was released meanwhile.
       const decisionLeases = [
@@ -842,7 +921,7 @@ export async function admitHostMemoryWithLease(
         ...registry.active(cutoff).filter((lease) => lease.afterSnapshot === true),
         ...[...recording.granted].map((granted) => ({ model: granted, afterSnapshot: true })),
       ];
-      const decision = decideHostMemoryAdmission({ requestedModel: model, running: debitRunning, memory, config, leases: decisionLeases, creditRunning });
+      const decision = decideHostMemoryAdmission({ requestedModel: model, running: debitRunning, memory, config, leases: decisionLeases, creditRunning, unprovenReady });
       const enforced = config.mode === "enforce";
       const refused = enforced && decision.outcome === "refuse";
       // Every request that goes on to the backend may start the model, so it holds a lease: in shadow
@@ -858,6 +937,7 @@ export async function admitHostMemoryWithLease(
           ...(residencyError !== undefined ? { residencyError } : {}),
           ...(memoryError !== undefined ? { memoryError } : {}),
           revalidation,
+          ...(readGenerations !== undefined ? { creditGeneration, creditDeniedBytes } : {}),
           // Distinct leased models behind this decision (both samples plus leases granted meanwhile).
           activeLeases: new Set(decisionLeases.map((lease) => lease.model)).size,
           enforced,

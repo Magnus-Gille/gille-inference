@@ -143,7 +143,7 @@ export function buildCodeLoopRuntime(
   const gatewayPort = cfg.gatewayPort;
   const workroot = resolve(cfg.codeLoopWorkroot);
   const hostMemoryAdmissionDependencies: HostMemoryAdmissionDeps = {
-    getRunning: getRunningSnapshot,
+    getRunning: (signal) => getRunningSnapshot(signal, { withPorts: true }),
     ...(gatewayContext?.hostMemoryAdmissionDependencies ?? {}),
   };
   const beforeModelStart = createModelStartAdmission(

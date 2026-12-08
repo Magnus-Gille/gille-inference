@@ -15,6 +15,7 @@
  */
 
 import { loadConfig } from "./config.js";
+import { portFromRunningRow } from "./residency-generation.js";
 import {
   assertModelKey,
   assertGpu,
@@ -195,14 +196,23 @@ export async function getRunningCmd(modelId: string): Promise<string | null> {
 }
 
 /** Return a sanitized read-only observation of all entries reported by /running. */
-export async function getRunningSnapshot(signal?: AbortSignal): Promise<RunningSnapshotEntry[]> {
+export async function getRunningSnapshot(
+  signal?: AbortSignal,
+  options: { withPorts?: boolean } = {},
+): Promise<RunningSnapshotEntry[]> {
   const origin = getOrigin();
   const running = await fetchRunning(origin, signal);
-  return running.map(({ model, state, ttl }) => ({
-    model,
-    state,
-    ttlSeconds: typeof ttl === "number" ? ttl : null,
-  }));
+  return running.map(({ model, state, ttl, proxy, cmd }) => {
+    // Host-memory admission alone asks for each row's upstream port, which binds the row to its
+    // process identity (INFER-557). Diagnostics keep the narrower model/state/TTL shape.
+    const port = options.withPorts === true ? portFromRunningRow({ proxy, cmd }) : null;
+    return {
+      model,
+      state,
+      ttlSeconds: typeof ttl === "number" ? ttl : null,
+      ...(port !== null ? { port } : {}),
+    };
+  });
 }
 
 /** Unload a model by key (POST /api/models/unload/:id), or unload all (POST /api/models/unload). */

@@ -251,6 +251,35 @@ generation (or start time) per row from llama-swap; until then gate C must measu
 credit decided an allow before enforce is turned on. WHY NOT drop eviction credit entirely: with
 the large models, almost every start needs an eviction, so enforce would refuse nearly all swaps.
 
+**Update 2026-12-08: residency generation from the process identity (INFER-557).** llama-swap's
+`/running` rows carry no generation, and `proxy`, the port, `ttl` and `cmd` survive a reload. The
+kernel identity of the upstream process does not: boot id + PID + start time (`/proc/<pid>/stat`
+field 22). With `HOMESERVER_HOST_MEMORY_RESIDENCY_GENERATION=procfs` the gateway maps each upstream
+port to that identity, from the processes in the `llama-swap.service` cgroup and the `--port` in
+their argv (a port claimed twice is ambiguous and maps to nothing). The reads bracket the decision:
+identity G0, then a fresh snapshot, then the memory read, the revalidation snapshot, identity G3. A
+resident earns eviction credit, and its `ready` row may suppress a held lease, only if it is `ready`
+on the same port in the bracketing and revalidation snapshots and G0 equals G3. Anything else (an
+identity that changed, could not be read, or is ambiguous; a row without a port) earns no credit
+and leaves the lease debited. The log adds `creditGeneration` (`proven`, `changed`, `unavailable`,
+`not_checked`) and `creditDeniedBytes`. The procfs reads and the extra snapshot happen only on
+decisions that have a creditable resident; the resident fast path is unchanged. The option defaults
+to `off`, so deploying the code does not change shadow decisions mid gate C; enforce must not be
+switched on without it (the gateway warns at startup).
+
+WHY the identity before a fresh snapshot rather than after the first one: a reload between the
+first snapshot and a later identity read would give two equal identities for a process that was
+still loading when memory was sampled. WHY NOT gateway-observed transitions: a stop and reload
+between polls is invisible, and llama-swap also evicts on TTL and for clients that bypass the
+gateway. WHY NOT a bare PID: PIDs are reused. WHY NOT `proxy`/port/`ttl`/`cmd`: stable across
+reloads. WHY NOT wait for an upstream llama-swap field: it blocks enforce on an external release;
+if llama-swap later adds a per-row start counter, it should replace the procfs source behind the
+same dependency. WHY NOT drop eviction credit: see above. **To check on the box before turning it
+on:** that `home-gateway.service` can read the llama-swap cgroup and `/proc/<pid>/{cmdline,stat}`
+(no `hidepid`/`ProtectProc` blocking it) and that each upstream is one process with one `--port`.
+If not, every slow-path decision logs `creditGeneration: unavailable`, which gate C shows at once.
+(Design reviewed with Fable.)
+
 ## ADR-009: owner diff review goes through a client-side `m5 review` helper (INFER-249)
 
 **Decision:** Read-only review of a diff from an owner repository reaches the M5 only through
