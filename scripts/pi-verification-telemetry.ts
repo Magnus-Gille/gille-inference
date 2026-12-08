@@ -392,6 +392,7 @@ function resolve(words: Word[]): Resolved {
       let payload: Word[] | null = null;
       for (; j < a.length; j++) {
         const f = a[j]!;
+        if (isAssignment(f) && UNSAFE_ASSIGNMENT.test(f.text)) return stuck(w);
         if (isAssignment(f) || f.text === "-i" || f.text === "--ignore-environment") continue;
         if (f.text === "-u" || f.text === "--unset") { j++; continue; }
         if (f.text === "-S" || f.text === "--split-string" || f.text.startsWith("--split-string=")) {
@@ -438,7 +439,7 @@ function resolve(words: Word[]): Resolved {
 // Compared case-insensitively and with single or double dashes (tsc accepts `-version`, `--Version`).
 const QUERY_FLAGS = new Set(["--version", "-version", "-v", "--help", "-help", "-h", "-?", "--showconfig", "--listfilesonly",
   "--init", "--dry-run", "--dry", "--clean", "--listtests", "--list", "--if-present", "--clearcache", "--all"]);
-const EVAL_FLAG = /^(?:-[A-Za-z]*[ecp]|--eval|--print)(?:=|$)/;
+const EVAL_FLAG = /^(?:-[A-Za-z]*[ecp]|--eval|--print|--check)(?:=|$)/;
 const TYPECHECK_SCRIPTS = new Set(["typecheck", "type-check", "tsc", "build"]);
 const TEST_FILE = /(?:^|\/)[^/]*\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)tests?\/[^\s]*\.[cm]?[jt]sx?$/;
 
@@ -464,11 +465,11 @@ function checkOf(argv: Word[]): { kind: CheckKind | null; info: boolean } {
   } else if (name === "vitest" || name === "jest") {
     kind = args[0]?.text === "list" ? null : "tests";
   } else if (name === "tsx") {
-    if (args.some((x) => x.text === "--test")) kind = "tests";
-    else {
-      const file = args.find((x) => !x.text.startsWith("-"));
-      if (file !== undefined && TEST_FILE.test(file.text)) kind = "tests";
-    }
+    // Only flags before the script are tsx's own: `tsx gen.ts --test` passes --test to the script.
+    const first = args.findIndex((x) => !x.text.startsWith("-"));
+    const own = first < 0 ? args : args.slice(0, first);
+    if (own.some((x) => x.text === "--test")) kind = "tests";
+    else if (first >= 0 && TEST_FILE.test(args[first]!.text)) kind = "tests";
   } else if (name === "node") {
     for (let j = 0; j < args.length; j++) {
       const f = args[j]!.text;
@@ -489,7 +490,11 @@ const ALWAYS_MUTATING = new Set(["mv", "cp", "rm", "patch", "touch", "ln", "mkdi
   "rsync", "truncate", "tar", "unzip", "install"]);
 // Programs that run an operand as code: they may have edited anything.
 const OPAQUE_RUNNERS = new Set(["eval", "exec", "xargs", "sudo", "doas", "find"]);
-const INTERPRETERS = new Set(["node", "python", "python3", "perl", "ruby", "php"]);
+const INTERPRETERS = new Set(["node", "tsx", "bun", "deno", "python", "python3", "perl", "ruby", "php"]);
+// Programs that only read or print: operands are never scanned for mutators.
+const READ_ONLY = new Set(["echo", "printf", "cat", "ls", "grep", "egrep", "rg", "head", "tail", "wc", "diff", "sort", "uniq", "pwd",
+  "cd", "which", "type", "true", "false", "date", "sleep", "stat", "file", "test", "[", "basename", "dirname", "realpath",
+  "tree", "du", "df", "ps", "whoami", "uname", "id", "env", "printenv", "less", "more", "jq", "cut", "tr", "nl", "column"]);
 const SHELLS = new Set(["sh", "bash", "zsh", "dash"]);
 const GIT_MUTATING = new Set(["apply", "checkout", "restore", "stash", "reset", "clean", "merge", "pull", "rebase",
   "mv", "rm", "cherry-pick", "revert", "switch", "am"]);
@@ -550,12 +555,15 @@ function programMutates(argv: Word[], depth: number): boolean {
   if (WRAPPERS.has(name)) return textMayMutate(args.join(" "));
   if (SHELLS.has(name)) {
     const ci = args.indexOf("-c");
-    if (ci < 0) return args.length > 0; // `sh script.sh` runs unknown code
+    if (ci < 0) return true; // `sh script.sh` or a bare `sh` reading stdin runs unknown code
     const payload = args[ci + 1];
     if (payload === undefined) return true;
     return depth >= MAX_PAYLOAD_DEPTH ? textMayMutate(payload) : classifyInner(payload, depth + 1).mutates;
   }
-  return false;
+  // An unrecognised program may be a wrapper (`docker exec c sed -i`, `unbuffer rm`): scan its
+  // unquoted operands for mutator names. Read-only programs and checkers are exempt.
+  if (READ_ONLY.has(name) || CHECK_TOOL.has(name)) return false;
+  return textMayMutate(argv.slice(1).filter((x) => !x.quoted).map((x) => x.text).join(" "));
 }
 
 // ---- classification --------------------------------------------------------------------------
@@ -577,18 +585,23 @@ type Classification = {
   mutationPosition: "before-checks" | "after-checks" | null;
 };
 
+function unparseableShape(command: string): Classification {
+  // No check is credited to a command the classifier cannot trust; a mutation anywhere in it
+  // still counts as an edit, after anything it might have checked.
+  const mutates = textMayMutate(command);
+  // Two segments, the mutation in the first: the observer drops a mutation that is the LAST
+  // segment of a failed command, and a command that cannot be parsed may have edited anyway.
+  return { kinds: [], checkSegments: [], segmentCount: 2, attribution: "none", mutates,
+    mutationSegment: mutates ? 0 : null, mutationSegments: mutates ? [0] : [],
+    mutationPosition: mutates ? "after-checks" : null, unconditional: [true, true] };
+}
+
 function classifyInner(command: string, depth: number): Classification {
   const split = scan(command);
-  if (!split.parseable) {
-    // No check is credited to a command the classifier cannot trust; a mutation anywhere in it
-    // still counts as an edit, after anything it might have checked.
-    const mutates = textMayMutate(command);
-    // Two segments, the mutation in the first: the observer drops a mutation that is the LAST
-    // segment of a failed command, and a command that cannot be parsed may have edited anyway.
-    return { kinds: [], checkSegments: [], segmentCount: 2, attribution: "none", mutates,
-      mutationSegment: mutates ? 0 : null, mutationSegments: mutates ? [0] : [],
-      mutationPosition: mutates ? "after-checks" : null, unconditional: [true, true] };
-  }
+  if (!split.parseable) return unparseableShape(command);
+  // `PATH=/x && tsc`: a standalone unsafe assignment changes what every later segment runs.
+  if (split.segments.some((st) => st[0]!.words.length > 0 && st[0]!.words.every(isAssignment)
+    && st[0]!.words.some((x) => UNSAFE_ASSIGNMENT.test(x.text)))) return unparseableShape(command);
   const kinds: CheckKind[] = []; // one entry per check segment, so `npm test && … && npm test` counts twice
   const checkSegments: number[] = [];
   let lastCheck = -1;

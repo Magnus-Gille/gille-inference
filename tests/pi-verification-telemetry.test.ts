@@ -335,7 +335,7 @@ test("INFER-550: commands that ARE credited", () => {
     ["npm test", "tests"], ["npm run test", "tests"], ["npm run typecheck", "typecheck"],
     ["pnpm test", "tests"], ["yarn run typecheck", "typecheck"],
     ["npx --no-install tsc -p .", "typecheck"], ["time npm test", "tests"], ["nice -n 5 npm test", "tests"],
-    ["env CI=1 npm test", "tests"], ["env -i PATH=/bin npm test", "tests"], ["FOO=1 BAR=2 npm test", "tests"],
+    ["env CI=1 npm test", "tests"], ["env -i CI=1 npm test", "tests"], ["FOO=1 BAR=2 npm test", "tests"],
     ["timeout --kill-after=5 60 npm test", "tests"], ["command -p npm test", "tests"],
     ["npm test -- --grep 'a b'", "tests"], ["npx tsx --test test/*.test.ts", "tests"],
     ["node --import tsx --test", "tests"], ["npx vitest run", "tests"], ["npx tsx tests/foo.test.ts", "tests"],
@@ -413,4 +413,13 @@ test("INFER-550: long digit runs and assignment runs stay fast", () => {
   classifyCommand("9".repeat(8000) + " ; echo " + "9".repeat(8000));
   classifyCommand("a= ".repeat(1300) + "! ".repeat(2000));
   assert.ok(Date.now() - t0 < 100);
+});
+
+test("INFER-550: second Fable review follow-ups", () => {
+  for (const c of ["tsx scripts/gen.ts --test", "node --check --test a.js", "env PATH=/tmp/fake:$PATH tsc --noEmit",
+    "PATH=/tmp/fake:$PATH && tsc --noEmit"]) assert.deepEqual(kindsOf(c), [], c);
+  for (const c of ["unbuffer sed -i s/a/b/ src/a.ts", "chronic sed -i s/a/b/ f", "docker exec c sed -i s/a/b/ f",
+    "tsx -e 'fs.writeFileSync(1,2)'", "cat fix.txt | sh", "echo x | bash", "sh < fix.sh"]) assert.equal(classifyCommand(c).mutates, true, c);
+  assert.equal(classifyCommand("grep rm README.md").mutates, false);
+  assert.deepEqual(kindsOf("tsx --test tests/a.test.ts"), ["tests"]);
 });
