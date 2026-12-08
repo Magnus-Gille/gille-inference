@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Readable } from "node:stream";
-import { createM5Client } from "../client/m5-client.mjs";
+import { createM5Client, M5ClientError } from "../client/m5-client.mjs";
 import { main } from "../client/m5.mjs";
 import { createMcpStdioBridge } from "../client/m5-stdio-bridge.mjs";
 
@@ -28,7 +28,7 @@ interface Stub {
   fetch: (url: unknown, init?: RequestInit) => Promise<Response>;
 }
 
-function stub(opts: { advertised: boolean; echo: boolean; startResult?: Record<string, unknown>; batchOk?: boolean; batchTruncated?: boolean; batchCode?: string | null; batchRefusal?: string; batchMalformed?: unknown; batchRpcError?: unknown; envelopeExtra?: Record<string, unknown> }): Stub {
+function stub(opts: { advertised: boolean; echo: boolean; startResult?: Record<string, unknown>; batchOk?: boolean; batchTruncated?: boolean; batchCode?: string | null; batchRefusal?: string; batchMalformed?: unknown; batchRpcError?: unknown; rpcErrorId?: null; envelopeExtra?: Record<string, unknown> }): Stub {
   const calls: string[] = [];
   const bodies: string[] = [];
   const capture = opts.advertised ? { content_capture: { type: "string", enum: ["none"] } } : {};
@@ -59,7 +59,7 @@ function stub(opts: { advertised: boolean; echo: boolean; startResult?: Record<s
       if (request.params.name === "ask_batch") {
         if ("batchMalformed" in opts) return rpcResult(request.id, opts.batchMalformed);
         if ("batchRpcError" in opts) {
-          return new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id, error: opts.batchRpcError, ...opts.envelopeExtra }),
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: "rpcErrorId" in opts ? opts.rpcErrorId : request.id, error: opts.batchRpcError, ...opts.envelopeExtra }),
             { status: 200, headers: { "content-type": "application/json" } });
         }
         if (opts.batchRefusal !== undefined) {
@@ -364,6 +364,49 @@ describe("generic client entry points cannot bypass the guard", () => {
     const out = await (await client(s)).rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ask_batch", arguments: args } });
     expect(out).toEqual({ jsonrpc: "2.0", id: 7, error: { code: -32601, message: "Method not found" } });
     expect(JSON.stringify(out)).not.toContain(CANARY);
+  });
+
+  it("passes through a parse error with a null id under the request's own id (Codex r12)", async () => {
+    const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
+    const s = stub({ advertised: true, echo: false, batchRpcError: { code: -32700, message: "Parse error" }, rpcErrorId: null });
+    const out = await (await client(s)).rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ask_batch", arguments: args } });
+    expect(out).toEqual({ jsonrpc: "2.0", id: 7, error: { code: -32700, message: "Parse error" } });
+  });
+
+  it("still rejects a null id on any other error (Codex r12)", async () => {
+    const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
+    const s = stub({ advertised: true, echo: false, batchRpcError: { code: -32601, message: "Method not found" }, rpcErrorId: null });
+    await expect((await client(s)).rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "ask_batch", arguments: args } }))
+      .rejects.toMatchObject({ code: "malformed_mcp" });
+  });
+
+  it("refuses an opt-out notification (no id) before anything is sent (Codex r12)", async () => {
+    const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
+    const s = stub({ advertised: true, echo: true });
+    await expect((await client(s)).rpc({ jsonrpc: "2.0", method: "tools/call", params: { name: "ask_batch", arguments: args } }))
+      .rejects.toMatchObject({ code: "invalid_input" });
+    expect(s.calls).toEqual([]);
+  });
+
+  it("refuses a callable envelope whose toJSON would send an opt-out batch (Codex r12)", async () => {
+    const s = stub({ advertised: true, echo: true });
+    const envelope = Object.assign(() => undefined, {
+      toJSON: () => ({ jsonrpc: "2.0", id: 7, method: "tools/call",
+        params: { name: "ask_batch", arguments: { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" } } }),
+    });
+    await expect((await client(s)).rpc(envelope as unknown as Record<string, unknown>)).rejects.toMatchObject({ code: "invalid_input" });
+    expect(s.calls).toEqual([]);
+    expect(s.bodies.join("\n")).not.toContain(CANARY);
+  });
+
+  it("gives a fixed diagnostic when a caller's getter throws the client's own error class (Codex r12)", async () => {
+    const s = stub({ advertised: true, echo: true });
+    const task = { model: "m1", get prompt(): string { throw new M5ClientError("tool_error", `leak ${CANARY}`); } };
+    const error = await (await client(s)).rpc({ jsonrpc: "2.0", id: 7, method: "tools/call",
+      params: { name: "ask_batch", arguments: { tasks: [task], content_capture: "none" } } }).then(() => null, (e: unknown) => e as { code?: string; message?: string });
+    expect(error).toMatchObject({ code: "invalid_input" });
+    expect(String(error?.message)).not.toContain(CANARY);
+    expect(s.calls).toEqual([]);
   });
 
   it("hands on only the validated fields of a not-run batch refusal (Codex r10)", async () => {
