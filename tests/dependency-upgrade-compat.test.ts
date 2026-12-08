@@ -104,4 +104,39 @@ describe("createOpenAIClient isolates provider clients from ambient OpenAI env (
     expect(requestedRetryDelayMs(new Headers({ "retry-after": "Thu, 01 Jan 2099 00:00:00 GMT" }), 0)).toBeGreaterThan(60_000);
     expect(requestedRetryDelayMs(new Headers())).toBeNull();
   });
+
+  async function serveRetrying(status: number, headers: Record<string, string>) {
+    const { createServer } = await import("node:http");
+    const times: number[] = [];
+    const server = createServer((_req, res) => {
+      times.push(Date.now());
+      res.statusCode = status;
+      for (const [k, v] of Object.entries(headers)) res.setHeader(k, v);
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ error: { message: "busy" } }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as { port: number };
+    const client = createOpenAIClient({ baseURL: `http://127.0.0.1:${port}/v1`, apiKey: "k", maxRetries: 2 });
+    const error = await client.models.list().then(() => null, (e: unknown) => e as { status?: number });
+    server.close();
+    return { error, times };
+  }
+
+  it.each([
+    ["exactly 60 s", { "retry-after": "60" }],
+    ["an hour with an affirmative x-should-retry", { "retry-after": "3600", "x-should-retry": "true" }],
+  ])("surfaces %s at once", async (_label, headers) => {
+    const { error, times } = await serveRetrying(429, headers);
+    expect(error?.status).toBe(429);
+    expect(times).toHaveLength(1);
+  });
+
+  it("backs off instead of retrying instantly on Retry-After: 0", async () => {
+    const { error, times } = await serveRetrying(503, { "retry-after": "0" });
+    expect(error?.status).toBe(503);
+    expect(times).toHaveLength(3);
+    // SDK default backoff: >= 0.375 s then >= 0.75 s (jitter takes up to 25 %).
+    expect(times[2]! - times[0]!).toBeGreaterThan(1_000);
+  });
 });
