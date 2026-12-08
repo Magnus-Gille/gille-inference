@@ -15,6 +15,7 @@
  */
 
 import { loadConfig } from "./config.js";
+import { dispatchHoldingLease } from "./host-memory-admission.js";
 import {
   assertModelKey,
   assertGpu,
@@ -284,9 +285,11 @@ export async function loadModel(
     // Warm-up: a minimal chat completion triggers llama-swap to spawn the model.
     const cfg = loadConfig();
     const timeoutMs = cfg.callTimeoutMs ?? 300_000;
-    await opts.beforeModelStart?.(modelKey);
+    const lease = await opts.beforeModelStart?.(modelKey, { callTimeoutMs: timeoutMs });
     try {
-      const res = await fetchWithTimeout(
+      // Hold the start lease until llama-swap answers (INFER-556): an HTTP answer or a proven
+      // pre-send failure releases it; a timeout or reset keeps it to its deadline.
+      const res = await dispatchHoldingLease(lease ?? null, () => fetchWithTimeout(
         `${origin}/v1/chat/completions`,
         {
           method: "POST",
@@ -298,7 +301,7 @@ export async function loadModel(
           }),
         },
         timeoutMs
-      );
+      ));
       const durationMs = Date.now() - start;
       if (!res.ok) {
         updateCurrentTraceSpan({ errorClass: "upstream_unavailable" });

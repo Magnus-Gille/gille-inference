@@ -251,6 +251,32 @@ generation (or start time) per row from llama-swap; until then gate C must measu
 credit decided an allow before enforce is turned on. WHY NOT drop eviction credit entirely: with
 the large models, almost every start needs an eviction, so enforce would refuse nearly all swaps.
 
+**Update 2026-12-08: internal starters hold a start lease (INFER-556).** This closes the "remaining
+gap" above. `ModelStartAdmission` now resolves to the `StartLease` (a shared no-op lease in off
+mode) and still throws `HostMemoryAdmissionError` on an enforced refusal. The lease follows the same
+rules as a forwarded request's:
+
+- **Released on the backend's HTTP answer.** `runLmStudioInference` takes an `onBackendAnswer`
+  hook, fired when the streaming response arrives or the call fails with an HTTP status. A
+  connection-level failure fires nothing and keeps the lease to its deadline, because with the SDK's
+  retries an earlier attempt may have reached llama-swap.
+- **Released when leaving before dispatch.** `startLeaseGuard` marks dispatch in the backend call's
+  own argument list; its `settle()` (in `finally`) releases only if nothing was sent. That covers a
+  cancel after admission, a thrown setup step and the code-loop deadline wrapper.
+- **The deadline is the caller's own timeout plus 30 s** (`callTimeoutMs` option): the shadow lane,
+  disagreement gate and review cascade have timeouts of their own, and a shared TTL shorter than the
+  call would bring back the fixed-TTL bug.
+- **Admin load** wraps its warm-up `fetch` in `dispatchHoldingLease`, like a forwarded request.
+- **The code loop takes the decision only and releases at once.** It never calls the backend itself:
+  every engine turn reaches the gateway through the relay and holds the forwarded request's lease.
+
+WHY NOT a lease that only expires: a failed start would then refuse unrelated starts for the whole
+timeout (rejected above). WHY NOT release on `ready`: round 11. WHY NOT a run-long code-loop lease:
+runs last far longer than one call, so it would either be suppressed (model `ready`) or falsely
+debit an evicted model, and it duplicates the per-turn leases. WHY NOT return the runner's raw error
+so callers can classify pre-send failures: unsound with SDK retries, and it would put error objects
+into result types that are logged. (Design reviewed with Fable.)
+
 ## ADR-009: owner diff review goes through a client-side `m5 review` helper (INFER-249)
 
 **Decision:** Read-only review of a diff from an owner repository reaches the M5 only through

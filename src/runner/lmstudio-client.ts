@@ -41,10 +41,24 @@ export async function listLmStudioModels(): Promise<string[]> {
   }
 }
 
+/** Never lets a hook failure change the inference result. */
+function notifyAnswer(hook: (() => void) | undefined): void {
+  if (!hook) return;
+  try { hook(); } catch { /* a lease release must not fail the call */ }
+}
+
 export async function runLmStudioInference(
   modelId: string,
   prompt: string,
-  options: InferenceOptions & { signal?: AbortSignal } = {}
+  options: InferenceOptions & {
+    signal?: AbortSignal;
+    /**
+     * Called once the backend has answered over HTTP: when the streaming response's headers
+     * arrive, or when the call fails with an HTTP status. Not called for connection-level
+     * failures, which stay ambiguous (a start lease is then kept to its deadline, INFER-556).
+     */
+    onBackendAnswer?: () => void;
+  } = {}
 ): Promise<LocalInferenceResult> {
   const { systemPrompt, maxTokens = 4096, temperature = 0.0, responseFormat } = options;
   // Sampler floor for reasoning/MoE models: greedy decoding (temp 0) sends models
@@ -94,6 +108,7 @@ export async function runLmStudioInference(
       options.signal || Object.keys(traceHeaders).length > 0
         ? { signal: options.signal, headers: traceHeaders }
         : undefined);
+    notifyAnswer(options.onBackendAnswer);
 
     let promptTokens = 0;
     let completionTokens = 0;
@@ -173,6 +188,8 @@ export async function runLmStudioInference(
       truncated: false,
     };
   } catch (err) {
+    // An HTTP status (APIError) proves the backend answered. A connection error has none.
+    if (typeof (err as { status?: unknown } | null)?.status === 'number') notifyAnswer(options.onBackendAnswer);
     if (err instanceof Error) return { ok: false, error: `LM Studio error: ${err.message}` };
     return { ok: false, error: String(err) };
   }

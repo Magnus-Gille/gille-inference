@@ -692,10 +692,8 @@ export async function admitHostMemory(
   logLabel: string | null = null,
 ): Promise<HostMemoryRejection | null> {
   const { rejection, lease } = await admitHostMemoryWithLease(config, model, deps, logLabel);
-  // Callers of this form (internal starters through createModelStartAdmission) cannot report the
-  // backend's answer. A lease they never release would refuse other starts until its deadline
-  // whenever their start fails, so they hold none: their starts are debited only once /running
-  // shows them `starting` (ADR-008 update, remaining gap).
+  // Decision only: callers of this form cannot report the backend's answer, so they hold no lease.
+  // Internal starters use createModelStartAdmission + holdModelStart instead (INFER-556).
   lease?.release();
   return rejection;
 }
@@ -913,8 +911,31 @@ export class HostMemoryAdmissionError extends Error {
   }
 }
 
-/** Called immediately before any operation that could start the selected local model. */
-export type ModelStartAdmission = (model: string, options?: { forceStart?: boolean }) => Promise<void>;
+/** Lease handed out when admission is off: there is nothing to release. */
+export const NO_START_LEASE: StartLease = Object.freeze({ model: "", release: () => {} });
+
+export interface ModelStartOptions {
+  /** A context-changing reload: the requested model's own residency earns no shortcut or credit. */
+  forceStart?: boolean;
+  /**
+   * The caller's own upstream call deadline in ms. The lease lives this long plus a grace period
+   * unless the caller releases it earlier, so a lane with a longer timeout than the gateway's call
+   * timeout is not under-debited (INFER-556).
+   */
+  callTimeoutMs?: number;
+}
+
+/** Grace added to a caller's call deadline, matching the forwarded-request lease (ADR-008). */
+export const START_LEASE_GRACE_MS = 30_000;
+
+/**
+ * Called immediately before any operation that could start the selected local model. Resolves to
+ * the start lease the caller must hold until the backend answers (INFER-556): release it on the
+ * backend's HTTP answer or when leaving before dispatch, and keep it on an ambiguous failure so it
+ * runs to its deadline. Throws HostMemoryAdmissionError on an enforced refusal. Never null: in off
+ * mode it returns NO_START_LEASE.
+ */
+export type ModelStartAdmission = (model: string, options?: ModelStartOptions) => Promise<StartLease>;
 
 /**
  * Adapt the existing content-blind decision to internal model-start callers. The caller supplies
@@ -927,19 +948,45 @@ export function createModelStartAdmission(
   logLabel: (model: string) => string | null = () => null,
 ): ModelStartAdmission {
   return async (model, options) => {
-    if (config.mode === "off") return;
+    if (config.mode === "off") return NO_START_LEASE;
     // A context-changing reload cannot use the requested model's resident shortcut or count its
     // own memory as eviction credit. Observe the other residents normally.
-    const observationDeps = options?.forceStart ? {
+    let observationDeps: HostMemoryAdmissionDeps = options?.forceStart ? {
       ...deps,
       getRunning: async (signal: AbortSignal) =>
         (await deps.getRunning(signal)).filter((entry) => entry.model !== model),
     } : deps;
+    const callTimeoutMs = options?.callTimeoutMs;
+    if (callTimeoutMs !== undefined && Number.isFinite(callTimeoutMs) && callTimeoutMs > 0) {
+      observationDeps = { ...observationDeps, leaseTtlMs: callTimeoutMs + START_LEASE_GRACE_MS };
+    }
     let label: string | null = null;
     try { label = logLabel(model); } catch {
       console.warn("[host_memory_admission] trusted model label unavailable");
     }
-    const rejection = await admitHostMemory(config, model, observationDeps, label);
+    const { rejection, lease } = await admitHostMemoryWithLease(config, model, observationDeps, label);
     if (rejection !== null) throw new HostMemoryAdmissionError(rejection);
+    return lease ?? NO_START_LEASE;
+  };
+}
+
+/**
+ * Lease handling for an internal start (INFER-556), the internal-caller counterpart of
+ * dispatchHoldingLease. Call `dispatch()` in the argument list of the backend call itself: it marks
+ * the request as sent and returns the hook to pass as the backend-answer callback, which releases
+ * the lease when the HTTP answer arrives. Call `settle()` in a `finally`: it releases the lease when
+ * the caller left before dispatch (cancel, refusal of a later check, thrown setup), and otherwise
+ * leaves it to the answer hook or to its deadline, because a sent request whose answer never came
+ * may already have started the model.
+ */
+export function startLeaseGuard(lease: StartLease | null | undefined): {
+  dispatch: () => () => void;
+  settle: () => void;
+} {
+  let dispatched = false;
+  const release = (): void => { lease?.release(); };
+  return {
+    dispatch: () => { dispatched = true; return release; },
+    settle: () => { if (!dispatched) release(); },
   };
 }
