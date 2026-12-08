@@ -778,7 +778,7 @@ sys.exit(1)
     const r = spawnSync("bash", [join(REAL_ROOT, "gate-d", "at-stop.sh"), task, work], {
       timeout: 60_000,
       encoding: "utf8", env: cleanEnv({ PATH: `${bin}:${process.env.PATH}`, REC_LOG: log, AT_STOP_CAP_S: "120",
-        AT_STOP_DEADLINE: String(Math.floor(Date.now() / 1000) + 40), AT_STOP_TOOLCHAIN: join(REAL_ROOT, "node_modules") }) });
+        AT_STOP_DEADLINE: String(Number(spawnSync("python3", ["-c", "import time; print(int(time.monotonic()))"], { encoding: "utf8" }).stdout.trim()) + 40), AT_STOP_TOOLCHAIN: join(REAL_ROOT, "node_modules") }) });
     expect(r.status, r.stderr).toBe(0);
     const caps = readFileSync(log, "utf8").trim().split("\n").map(Number);
     expect(caps.length).toBeGreaterThan(0);
@@ -816,13 +816,13 @@ sys.exit(1)
       AT_STOP_TOOLCHAIN: join(REAL_ROOT, "node_modules") });
     // Less than the 10 s margin left: no check starts, the row is unmeasured (exit 3, no output).
     let r = spawnSync("bash", [join(REAL_ROOT, "gate-d", "at-stop.sh"), task, work], {
-      encoding: "utf8", env: env(Math.floor(Date.now() / 1000) + 5) });
+      encoding: "utf8", env: env(Number(spawnSync("python3", ["-c", "import time; print(int(time.monotonic()))"], { encoding: "utf8" }).stdout.trim()) + 5) });
     expect(r.status, r.stderr).toBe(3);
     expect(r.stdout).toBe("");
     expect(r.stderr).toContain("no time left");
     // Enough time left: measured as usual.
     r = spawnSync("bash", [join(REAL_ROOT, "gate-d", "at-stop.sh"), task, work], {
-      encoding: "utf8", env: env(Math.floor(Date.now() / 1000) + 300) });
+      encoding: "utf8", env: env(Number(spawnSync("python3", ["-c", "import time; print(int(time.monotonic()))"], { encoding: "utf8" }).stdout.trim()) + 300) });
     expect(r.status, r.stderr).toBe(0);
     expect(JSON.parse(r.stdout)).toMatchObject({ atStopTypecheck: "passed" });
   });

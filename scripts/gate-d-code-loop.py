@@ -320,7 +320,7 @@ def at_stop(tdir, wdir):
         os.mkdir(home, 0o700)
         env = dict(grading_env(home), AT_STOP_CAP_S=str(AT_STOP_CAP_S),
                    # at-stop.sh bounds each check by the time left before the wall below.
-                   AT_STOP_DEADLINE=str(int(time.time()) + AT_STOP_WALL_S),
+                   AT_STOP_DEADLINE=str(int(time.monotonic()) + AT_STOP_WALL_S),
                    # Named explicitly, never taken from the candidate-controlled node_modules link.
                    AT_STOP_TOOLCHAIN=os.path.join(REPO, "node_modules"))
         # Its own process group, killed whole at the wall cap: visible tests that hang must not

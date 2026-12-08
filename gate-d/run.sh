@@ -600,7 +600,7 @@ PY
       # could otherwise be imported and executed by the visible tests (Codex review, INFER-521).
       AT_STOP_JSON="$( cd "$AT_STOP_W" && grading_env "$AT_STOP_HOME" \
           env AT_STOP_CAP_S="$((10#$AT_STOP_CAP_S))" AT_STOP_TOOLCHAIN="$REPO_ROOT/node_modules" \
-          AT_STOP_DEADLINE="$(( $(date +%s) + 10#$AT_STOP_WALL_S ))" \
+          AT_STOP_DEADLINE="$(python3 -c 'import sys, time; print(int(time.monotonic()) + int(sys.argv[1]))' "$((10#$AT_STOP_WALL_S))")" \
           "$TIMEOUT_BIN" -k 10 "$AT_STOP_WALL_S" bash "$ROOT/at-stop.sh" "$T" "$AT_STOP_W" </dev/null 2>/dev/null )" \
         || AT_STOP_JSON="{}"
     fi

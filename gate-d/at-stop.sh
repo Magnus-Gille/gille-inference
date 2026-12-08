@@ -31,18 +31,22 @@ CAP="${AT_STOP_CAP_S-120}"
 [[ "$CAP" =~ ^[0-9]+$ ]] && [ "$((10#$CAP))" -gt 0 ] \
   || { echo "at-stop: AT_STOP_CAP_S must be a positive whole number of seconds" >&2; exit 2; }
 CAP="$((10#$CAP))"
-# AT_STOP_DEADLINE (epoch seconds, set by the runners) is when the caller's outer wall expires. Each
+# AT_STOP_DEADLINE (whole seconds on the system-wide monotonic clock, Python's time.monotonic(), set by
+# the runners) is when the caller's outer wall expires; a wall-clock step cannot move it (Codex review
+# of #552). Each
 # check gets min(CAP, time left - 10 s), so its own timeout process group (which the outer kill cannot
 # reach) ends, kill grace included, before that wall, however long the copy below took (Codex review
 # of #552). Why not have the runners supervise the inner groups: they never learn those group ids.
 DEADLINE="${AT_STOP_DEADLINE-}"
 if [ -n "$DEADLINE" ]; then
-  [[ "$DEADLINE" =~ ^[0-9]+$ ]] || { echo "at-stop: AT_STOP_DEADLINE must be epoch seconds" >&2; exit 2; }
+  [[ "$DEADLINE" =~ ^[0-9]+$ ]] || { echo "at-stop: AT_STOP_DEADLINE must be whole monotonic seconds" >&2; exit 2; }
 fi
 budget(){ # the cap for the next check; 0 when no time is left
   local left
   [ -n "$DEADLINE" ] || { echo "$CAP"; return; }
-  left=$(( 10#$DEADLINE - $(date +%s) - 10 ))
+  local mono
+  mono="$(python3 -c 'import time; print(int(time.monotonic()))')" || { echo 0; return; }
+  left=$(( 10#$DEADLINE - mono - 10 ))
   if [ "$left" -lt 0 ]; then echo 0; elif [ "$left" -lt "$CAP" ]; then echo "$left"; else echo "$CAP"; fi
 }
 TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || true)"
