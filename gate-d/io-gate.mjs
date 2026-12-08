@@ -53,23 +53,18 @@ try {
 // check above proved is the caller's toolchain, so the repository's module-graph audit can resolve it
 // (tests/code-health-unused-graph.test.mjs). Why not createRequire or a computed file URL: the audit
 // cannot resolve either. The package's own "main" must name that same entry, or the setup is refused.
-// check.sh's helpers beside this file import `typescript` by bare name. Walk Node's lookup from here
-// (gate-d/node_modules, then each parent's) and require that the first typescript package found is the
-// validated one, so a nested compiler cannot grade differently, while an empty or unrelated nested
-// node_modules is harmless (Codex reviews of #552).
+// check.sh's helpers beside this file import `typescript` by bare name. Resolve that specifier from
+// here exactly as Node does for them and require the pinned compiler's entry, so a nested or partial
+// install cannot grade with a different compiler or crash a helper (scored as G0-runtime), while an
+// empty or unrelated nested node_modules stays harmless (Codex reviews of #552).
 try {
-  const wanted = realpathSync(path.join(TOOLCHAIN, "typescript"));
-  let found = null;
-  for (let dir = path.dirname(fileURLToPath(import.meta.url)); ; dir = path.dirname(dir)) {
-    const candidate = path.join(dir, "node_modules", "typescript");
-    if (statSync(path.join(candidate, "package.json"), { throwIfNoEntry: false })) { found = realpathSync(candidate); break; }
-    if (path.dirname(dir) === dir) break;
-  }
-  if (found !== wanted) {
-    setupError(`check.sh's helpers would load typescript from ${found ?? "nowhere"}, not the pinned ${wanted}`);
+  const helpersEntry = realpathSync(fileURLToPath(import.meta.resolve("typescript")));
+  const pinnedEntry = realpathSync(path.join(TOOLCHAIN, "typescript", "lib", "typescript.js"));
+  if (helpersEntry !== pinnedEntry) {
+    setupError(`check.sh's helpers would load typescript from ${helpersEntry}, not the pinned ${pinnedEntry}`);
   }
 } catch (error) {
-  setupError(`cannot resolve the helpers' typescript (${error instanceof Error ? error.message : error})`);
+  setupError(`check.sh's helpers cannot load the pinned typescript (${error instanceof Error ? error.message : error})`);
 }
 let ts;
 try {

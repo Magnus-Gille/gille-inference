@@ -953,6 +953,13 @@ it("refuses a nested gate-d/node_modules typescript instead of loading it (Codex
   expect(r.status, r.stderr).toBe(2);
   expect(r.stderr).toContain("helpers would load typescript");
   expect(existsSync(marker)).toBe(false);
+  // A partial install (no package.json) still shadows the pinned compiler for the helpers.
+  rmSync(join(bundle, "gate-d", "node_modules", "typescript", "package.json"));
+  const partial = spawnSync(process.execPath, [join(bundle, "gate-d", "io-gate.mjs"), join(bundle, "node_modules"), seed, seed], {
+    encoding: "utf8",
+  });
+  expect(partial.status, partial.stderr).toBe(2);
+  expect(existsSync(marker)).toBe(false);
   // An empty nested node_modules is harmless: the helpers still resolve the pinned compiler.
   rmSync(join(bundle, "gate-d", "node_modules", "typescript"), { recursive: true });
   const ok = spawnSync(process.execPath, [join(bundle, "gate-d", "io-gate.mjs"), join(bundle, "node_modules"), seed, seed], {
@@ -1206,12 +1213,14 @@ s.serve_forever()
     const repo = fixtureRepo();
     const root = corpus();
     const meta = JSON.parse(readFileSync(join(root, TASK_A, "meta.json"), "utf8"));
-    Object.assign(meta, { hiddenOracle: true, oracleCmd: ["test/sum.oracle.ts"] });
-    writeFileSync(join(root, TASK_A, "meta.json"), JSON.stringify(meta, null, 2) + "\n");
-    writeManifest(root);
-    const r = codeLoop(repo, ["--tasks-root", root, "--list-tasks"]);
-    expect(r.status, r.stderr).toBe(9);
-    expect(r.stderr).toContain("'oracleCmd' must be a path");
+    for (const bad of [["test/sum.oracle.ts"], [], null, "", undefined]) {
+      Object.assign(meta, { hiddenOracle: true, oracleCmd: bad });
+      writeFileSync(join(root, TASK_A, "meta.json"), JSON.stringify(meta, null, 2) + "\n");
+      writeManifest(root);
+      const r = codeLoop(repo, ["--tasks-root", root, "--list-tasks"]);
+      expect(r.status, `${JSON.stringify(bad)}: ${r.stderr}`).toBe(9);
+      expect(r.stderr).toContain("'oracleCmd' must be a path");
+    }
   });
 
   it("both runners refuse a nested gate-d typescript before any arm or remote work (Codex review of #552)", () => {
