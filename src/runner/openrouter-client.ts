@@ -63,8 +63,10 @@ function createClient(): OpenAI {
 
 const RETRY_DELAYS_MS = [1000, 2000, 4000];
 
-function isRetryableError(err: unknown): boolean {
+export function isRetryableError(err: unknown): boolean {
   if (err instanceof OpenAI.APIError) {
+    // createOpenAIClient marks a Retry-After of 60 s or more as terminal; don't retry it here either.
+    if (err.headers?.get('x-should-retry') === 'false') return false;
     return err.status === 429 || (err.status !== undefined && err.status >= 500);
   }
   return false;

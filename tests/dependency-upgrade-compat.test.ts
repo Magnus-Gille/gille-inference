@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createOpenAIClient, requestedRetryDelayMs, sharedDispatcherFor, AMBIENT_HEADER_ENV } from "../src/runner/openai-client.js";
+import OpenAI from "openai";
+import { isRetryableError } from "../src/runner/openrouter-client.js";
 import { legacyUtcDatetime } from "../src/homeserver/zod-compat.js";
 import { controlledInstallObservationBaseSchema } from "../src/homeserver/controlled-install.js";
 
@@ -142,5 +144,12 @@ describe("createOpenAIClient isolates provider clients from ambient OpenAI env (
     expect(times).toHaveLength(3);
     // SDK default backoff: >= 0.375 s then >= 0.75 s (jitter takes up to 25 %).
     expect(times[2]! - times[0]!).toBeGreaterThan(1_000);
+  });
+
+  it("the OpenRouter runner does not re-retry a response the client marked terminal", () => {
+    const terminal = OpenAI.APIError.generate(429, { error: { message: "quota" } }, undefined, new Headers({ "retry-after": "120", "x-should-retry": "false" }));
+    const transient = OpenAI.APIError.generate(429, { error: { message: "slow down" } }, undefined, new Headers({ "retry-after": "2" }));
+    expect(isRetryableError(terminal)).toBe(false);
+    expect(isRetryableError(transient)).toBe(true);
   });
 });
