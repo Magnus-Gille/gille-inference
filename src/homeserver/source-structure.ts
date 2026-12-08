@@ -78,6 +78,9 @@ export function lexCpp(source: string): CppTokens {
   // directive), and the digraph/trigraph spellings of `#` (`%:`, `??=`) are not modelled.
   if (source.charCodeAt(0) === 0xfeff) source = source.slice(1);
   if (source.includes("%:") || source.includes("??=")) tokens.opaque = true;
+  // Bracket digraphs (`<%` `%>` `<:` `:>`) are not tokenised as brackets (Codex r16). `<::` is not
+  // a digraph unless followed by `:` or `>` ([lex.pptoken]).
+  if (/<%|%>|:>|<:(?!:(?![:>]))/.test(source)) tokens.opaque = true;
   // One entry per open #if: whether the current branch is compiled out.
   const conditionals: { inactive: boolean }[] = [];
   const inactive = () => conditionals.some((c) => c.inactive);
@@ -426,10 +429,13 @@ export function cppClassBodies(tokens: Token[], name: string): TokenRange[] | nu
     return -1;
   };
   let braceDepth = 0;
+  let parenDepth = 0;
   for (let k = 0; k + 1 < tokens.length; k++) {
     const text = tokens[k]!.text;
     if (text === "{") braceDepth++;
     else if (text === "}") braceDepth--;
+    else if (text === "(" || text === "[") parenDepth++;
+    else if (text === ")" || text === "]") parenDepth = Math.max(0, parenDepth - 1);
     if (!(text === "struct" || text === "class")) continue;
     let j = k + 1;
     for (;;) {
@@ -446,9 +452,16 @@ export function cppClassBodies(tokens: Token[], name: string): TokenRange[] | nu
     if (tokens[j]!.text !== name) {
       // A head that names the type after something else (`struct API X {`, a macro-decorated
       // head) is not classified (Codex r15).
+      // A function-like decorator's arguments (`struct API(x) X {`) are skipped (Codex r16).
       for (let m = j + 1; m < tokens.length; m++) {
         const t = tokens[m]!.text;
-        if (t === "{" || t === ";" || t === "(" || t === ")" || t === "=" || t === "," || t === "&" || t === "*") break;
+        if (t === "(") {
+          const after = skipBalanced(m);
+          if (after < 0) return null;
+          m = after - 1;
+          continue;
+        }
+        if (t === "{" || t === ";" || t === ")" || t === "=" || t === "," || t === "&" || t === "*") break;
         if (t === name) return null;
       }
       continue;
@@ -469,7 +482,9 @@ export function cppClassBodies(tokens: Token[], name: string): TokenRange[] | nu
     // Codex r14: only an unqualified definition at file scope is the type the factory constructs
     // (`other::X` or a definition inside a namespace or function may be a different type), and only
     // a body whose closing brace exists is a definition.
-    if (qualified || braceDepth !== 0) return null;
+    // Inside parentheses or brackets (a macro argument such as `OMIT(struct X {...};)`) is not
+    // file scope either (Codex r16).
+    if (qualified || braceDepth !== 0 || parenDepth !== 0) return null;
     // The head itself must be unconditional and macro-free (Codex r15): under `#if`/`#else` the
     // shared body may belong to another type.
     if (anyConditional(tokens, k, j + 1)) return null;
@@ -504,8 +519,14 @@ function functionBody(tokens: Token[], open: number, lower: number): boolean {
   const name = paren > lower ? tokens[paren - 1] : undefined;
   if (name === undefined || name.kind !== "name" || CPP_KEYWORDS.has(name.text)) return false;
   // A `friend` function defined in the class is a free function, not a member (Codex r15).
+  // Balanced groups in the declaration (`decltype(int{})`) are skipped (Codex r16).
   for (let j = paren - 2; j > lower; j--) {
     const t = tokens[j]!.text;
+    if (t === ")" || t === "]") {
+      j = matchingOpener(tokens, j, lower);
+      if (j <= lower) return false;
+      continue;
+    }
     if (t === ";" || t === "{" || t === "}" || t === ":") break;
     if (t === "friend") return false;
   }
@@ -756,6 +777,8 @@ function writesThrough(tokens: Token[], k: number, start: number): boolean {
 /** Names that rebind or mutate module state reflectively; any of them refuses the module. */
 const PYTHON_REFLECTIVE = new Set([
   "global", "nonlocal", "exec", "eval", "setattr", "delattr", "globals", "locals", "vars", "__dict__",
+  // Object-graph access can recover the dict behind a view (Codex r16).
+  "gc", "ctypes", "get_referents", "get_referrers",
 ]);
 
 /** Python's hard keywords: never an assignment target. */
@@ -776,7 +799,7 @@ interface AssignmentChain {
   consumed: number;
   /** Position of the first top-level augmented assignment operator (`+=`, `|=`, ...), or Infinity. */
   augmented: number;
-  /** The line has `for`, `with` or `as`, whose targets bind without `=` (Codex r15). */
+  /** The line has `for`, `with`, `as` or `del`, whose targets bind or unbind without `=` (Codex r15, r16). */
   bindsTargets: boolean;
 }
 
@@ -792,7 +815,7 @@ function assignmentChain(tokens: Token[], start: number): AssignmentChain {
   for (let j = start; j < tokens.length && tokens[j]!.text !== "\n"; j++) {
     const t = tokens[j]!.text;
     if (t === ";" && depth === 0) break;
-    if (t === "for" || t === "with" || t === "as") bindsTargets = true;
+    if (t === "for" || t === "with" || t === "as" || t === "del") bindsTargets = true;
     if (t === "(" || t === "[" || t === "{") depth++;
     else if (t === ")" || t === "]" || t === "}") depth--;
     else if (t === "=" && depth === 0 && tokens[j]!.kind === "op") equals.push(j);
@@ -855,7 +878,7 @@ function isClassifiedRead(tokens: Token[], k: number, chain: AssignmentChain): b
 }
 
 /** Tokens that may follow the map when it is the whole right operand of `in`. */
-const IN_OPERAND_END = new Set([":", "\n", ";", ")", "]", "}", "and", "or", "if", "else", "for"]);
+const IN_OPERAND_END = new Set([":", "\n", ";", ")", "]", "}", "for"]);
 
 /** True when every assignment target before token `k` on the chain's line is a plain name. */
 function plainTargetsBefore(chain: AssignmentChain, k: number): boolean {
@@ -928,7 +951,13 @@ export function pythonDictLiteralValue(source: string, name: string, key: string
     for (let k = 0; k < tokens.length; k++) {
       const t = tokens[k]!;
       if (t.kind !== "name" || !tracked.has(t.text)) continue;
-      if (tokens[k - 1]?.text === ".") continue; // attribute of something else
+      // An attribute spelled like a tracked alias (`Converter.registry` after a class-body
+      // `registry = TEXT_MODEL_MAP`) may be that alias: not modelled (Codex r16). An attribute
+      // named like the map itself belongs to another object.
+      if (tokens[k - 1]?.text === ".") {
+        if (t.text !== name) return null;
+        continue;
+      }
       const start = lineStarts[k]!;
       const next = tokens[k + 1];
       if (t.text === name) {

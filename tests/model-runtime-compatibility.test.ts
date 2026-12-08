@@ -597,6 +597,22 @@ describe("architecture family table", () => {
         textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `from .overrides import *\n`,
       ],
       [
+        "a class-body alias mutated through its attribute (Codex r16)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `class Converter:\n    registry = TEXT_MODEL_MAP\nConverter.registry.clear()\n`,
+      ],
+      [
+        "a tuple of maps after or in a for header (Codex r16)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `MMPROJ_MODEL_MAP = {}\nfor registry in TEXT_MODEL_MAP or {}, MMPROJ_MODEL_MAP:\n    registry.clear()\n`,
+      ],
+      [
+        "a parenthesised del in an inline suite (Codex r16)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `if enabled: del (TEXT_MODEL_MAP["Qwen4MoeForConditionalGeneration"])\n`,
+      ],
+      [
+        "the dict recovered from a view through gc (Codex r16)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `import gc\nbacking = gc.get_referents(TEXT_MODEL_MAP.items())[0]\nbacking.clear()\n`,
+      ],
+      [
         "the map stored under a subscript target (INFER-546)",
         textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `maps = {}\nmaps["text"] = TEXT_MODEL_MAP\n`,
       ],
@@ -693,6 +709,10 @@ describe("architecture family table", () => {
       ["a layer read only in a friend function (Codex r15)", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n}\n", "}\nfriend void inspect(const llama_model *m) { int n; n = llama_model_n_layer_nextn(m); }\n")],
       ["a class head chosen by the preprocessor (Codex r15)", (src: string) => src.replace("struct common_speculative_impl_draft_mtp : public common_speculative_impl {", "#ifdef DIAG\nstruct Diagnostic : public common_speculative_impl {\n#else\nstruct common_speculative_impl_draft_mtp : public common_speculative_impl {\n#endif")],
       ["a second definition decorated with an API macro (Codex r15)", (src: string) => `#define API\nnamespace other { struct API common_speculative_impl_draft_mtp {}; }\n${src}`],
+      ["a drafter inside an empty macro's arguments (Codex r16)", (src: string) => src.replace("struct common_speculative_impl_draft_mtp : public common_speculative_impl {\n", "struct common_speculative_impl_draft_mtp : public common_speculative_impl { int n_mtp_layers; };\nOMIT(struct common_speculative_impl_draft_mtp : public common_speculative_impl {\n").replace("}\n};\n", "}\n};)\n")],
+      ["a layer read only in a friend with a braced return type (Codex r16)", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n}\n", "}\nfriend decltype(int{}) inspect(Model m) { int n; n = llama_model_n_layer_nextn(m); }\n")],
+      ["a layer read inside brace digraphs (Codex r16)", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "if (false) <% int unused; n_mtp_layers = llama_model_n_layer_nextn(m); %>")],
+      ["a second definition with a function-like decorator (Codex r16)", (src: string) => `#define API(x)\nnamespace other { struct API(exported) common_speculative_impl_draft_mtp {}; }\n${src}`],
       ["only another drafter", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n}\n};\n", "}\n};\nstruct other_drafter { int n = llama_model_n_layer_nextn(m); };\n")],
     ])("requires the MTP drafter itself to read the layer count, not %s", (_label, edit) => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
