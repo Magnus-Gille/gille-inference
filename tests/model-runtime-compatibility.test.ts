@@ -613,6 +613,18 @@ describe("architecture family table", () => {
         textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `import gc\nbacking = gc.get_referents(TEXT_MODEL_MAP.items())[0]\nbacking.clear()\n`,
       ],
       [
+        "a conditional alias that is really a yield (Codex r17)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `def select(flag):\n    value = yield None if flag else TEXT_MODEL_MAP\nnext(select(False)).clear()\n`,
+      ],
+      [
+        "a mutation through the module object (Codex r17)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `import sys\nsys.modules[__name__].TEXT_MODEL_MAP.clear()\n`,
+      ],
+      [
+        "a class attribute fetched with getattr (Codex r17)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `class Converter:\n    registry = TEXT_MODEL_MAP\ngetattr(Converter, "registry").clear()\n`,
+      ],
+      [
         "the map stored under a subscript target (INFER-546)",
         textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `maps = {}\nmaps["text"] = TEXT_MODEL_MAP\n`,
       ],
@@ -663,6 +675,7 @@ describe("architecture family table", () => {
       ["a case label that a macro aliases to another enumerator (Codex r6)", `#define COMMON_SPECULATIVE_TYPE_DRAFT_MTP COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE\n${GOOD_ARM.replace("break;", "break; ")}`],
       ["a switch inside an empty macro's arguments (Codex r15)", GOOD_ARM.replace("case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {", "case 999: {").replace("                break;\n            }\n", "                break;\n            }\n            TRACE_ONLY(switch (config.type) { case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: { " + CALL + " break; } });\n")],
       ["a null-pointer literal argument (Codex r15)", GOOD_ARM.replace("(config.params, n_seq)", "(nullptr)")],
+      ["an apostrophe inside a quoted string in a directive (Codex r17)", `#define NOTE "don't"\n${GOOD_ARM.replace("break;", "break; ")}`],
       ["a case label under the preprocessor before an unguarded construction", GOOD_ARM.replace("case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {", "#ifdef GGML_USE_MTP\n            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:\n#endif\n            {")],
     ])("fails closed on %s", (_label, arm) => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
@@ -713,6 +726,10 @@ describe("architecture family table", () => {
       ["a layer read only in a friend with a braced return type (Codex r16)", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n}\n", "}\nfriend decltype(int{}) inspect(Model m) { int n; n = llama_model_n_layer_nextn(m); }\n")],
       ["a layer read inside brace digraphs (Codex r16)", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "if (false) <% int unused; n_mtp_layers = llama_model_n_layer_nextn(m); %>")],
       ["a second definition with a function-like decorator (Codex r16)", (src: string) => `#define API(x)\nnamespace other { struct API(exported) common_speculative_impl_draft_mtp {}; }\n${src}`],
+      ["a layer read only in a friend that is the first member (Codex r17)", (src: string) => src.replace("struct common_speculative_impl_draft_mtp : public common_speculative_impl {\n", "struct common_speculative_impl_draft_mtp : public common_speculative_impl {\nfriend void inspect(Model m) { int n; n = llama_model_n_layer_nextn(m); }\n").replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n", "")],
+      ["a second definition with a macro after the name (Codex r17)", (src: string) => `#define API_FINAL final\nnamespace other { struct common_speculative_impl_draft_mtp API_FINAL {}; }\n${src}`],
+      ["a using alias of the drafter name (Codex r17)", (src: string) => `${src}\nvoid factory() { using common_speculative_impl_draft_mtp = fallback_drafter; }\n`],
+      ["a typedef of the drafter name (Codex r17)", (src: string) => `${src}\nnamespace other { typedef fallback_drafter common_speculative_impl_draft_mtp; }\n`],
       ["only another drafter", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n}\n};\n", "}\n};\nstruct other_drafter { int n = llama_model_n_layer_nextn(m); };\n")],
     ])("requires the MTP drafter itself to read the layer count, not %s", (_label, edit) => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");

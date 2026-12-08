@@ -141,6 +141,8 @@ export function lexCpp(source: string): CppTokens {
           let j = i + 1;
           while (j < n && source[j] !== quote && source[j] !== "\n") j += source[j] === "\\" ? 2 : 1;
           const closed = source[j] === quote;
+          // The opacity rule covers quoted text too (Codex r17).
+          if (/['\\]/.test(source.slice(i + 1, j))) tokens.opaque = true;
           text += source.slice(i, closed ? j + 1 : j);
           i = closed ? j + 1 : j;
         } else {
@@ -428,6 +430,17 @@ export function cppClassBodies(tokens: Token[], name: string): TokenRange[] | nu
     }
     return -1;
   };
+  // The drafter name must denote the class itself (Codex r17): a macro of that name, a `using`
+  // alias, or a typedef/declaration that ends at the name could make an unqualified construction
+  // name another type.
+  if ((tokens as CppTokens).defines?.has(name)) return null;
+  for (let k = 1; k < tokens.length; k++) {
+    if (tokens[k]!.text !== name) continue;
+    const prev = tokens[k - 1]!;
+    if (prev.text === "using") return null;
+    if (tokens[k + 1]?.text === ";" && (prev.kind === "name" || prev.text === ">" || prev.text === "*" || prev.text === "&")
+      && prev.text !== "struct" && prev.text !== "class") return null;
+  }
   let braceDepth = 0;
   let parenDepth = 0;
   for (let k = 0; k + 1 < tokens.length; k++) {
@@ -471,6 +484,9 @@ export function cppClassBodies(tokens: Token[], name: string): TokenRange[] | nu
     if (tokens[j]?.text === "final") j++;
     const next = tokens[j]?.text;
     if (next === "<") return null;
+    // A name after the class name that is a macro, or is followed by `{` (`struct X API_FINAL {}`),
+    // is not classified (Codex r17).
+    if (tokens[j]?.kind === "name" && ((tokens as CppTokens).defines?.has(next!) || tokens[j + 1]?.text === "{")) return null;
     if (next === ":") {
       j++;
       while (j < tokens.length && tokens[j]!.text !== "{") {
@@ -520,7 +536,7 @@ function functionBody(tokens: Token[], open: number, lower: number): boolean {
   if (name === undefined || name.kind !== "name" || CPP_KEYWORDS.has(name.text)) return false;
   // A `friend` function defined in the class is a free function, not a member (Codex r15).
   // Balanced groups in the declaration (`decltype(int{})`) are skipped (Codex r16).
-  for (let j = paren - 2; j > lower; j--) {
+  for (let j = paren - 2; j >= lower; j--) {
     const t = tokens[j]!.text;
     if (t === ")" || t === "]") {
       j = matchingOpener(tokens, j, lower);
@@ -779,6 +795,8 @@ const PYTHON_REFLECTIVE = new Set([
   "global", "nonlocal", "exec", "eval", "setattr", "delattr", "globals", "locals", "vars", "__dict__",
   // Object-graph access can recover the dict behind a view (Codex r16).
   "gc", "ctypes", "get_referents", "get_referrers",
+  // Attribute and module lookup by string (Codex r17).
+  "getattr", "__getattribute__", "modules",
 ]);
 
 /** Python's hard keywords: never an assignment target. */
@@ -856,7 +874,11 @@ function classifyUse(tokens: Token[], k: number, chain: AssignmentChain): "read"
   const prev = tokens[k - 1]?.text;
   const lastEquals = chain.equals[chain.equals.length - 1];
   if (lastEquals === undefined || k < lastEquals || !isStatementEnd(tokens[k + 1])) return null;
-  return (prev === "=" ? k - 1 === lastEquals : prev === "else") ? "alias" : null;
+  if (prev === "=") return k - 1 === lastEquals ? "alias" : null;
+  if (prev !== "else") return null;
+  // The conditional must be the whole right-hand side (Codex r17): no yield, await or lambda.
+  for (let j = lastEquals + 1; j < k; j++) if (["yield", "await", "lambda"].includes(tokens[j]!.text)) return null;
+  return "alias";
 }
 
 function isClassifiedRead(tokens: Token[], k: number, chain: AssignmentChain): boolean {
@@ -954,10 +976,9 @@ export function pythonDictLiteralValue(source: string, name: string, key: string
       // An attribute spelled like a tracked alias (`Converter.registry` after a class-body
       // `registry = TEXT_MODEL_MAP`) may be that alias: not modelled (Codex r16). An attribute
       // named like the map itself belongs to another object.
-      if (tokens[k - 1]?.text === ".") {
-        if (t.text !== name) return null;
-        continue;
-      }
+      // Codex r17: a dotted name spelled like the map may be the same binding
+      // (`sys.modules[__name__].TEXT_MODEL_MAP`), so any dotted use is not modelled either.
+      if (tokens[k - 1]?.text === ".") return null;
       const start = lineStarts[k]!;
       const next = tokens[k + 1];
       if (t.text === name) {
