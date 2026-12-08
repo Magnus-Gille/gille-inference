@@ -1880,7 +1880,8 @@ export async function createM5Client({
       }
       // A permitted id-null error answers this request: restore its id so the caller (the stdio
       // bridge in particular) can correlate it. Done before redaction, which covers the id too.
-      if (nullIdAllowed && message.id !== undefined && message.id !== null) parsed.id = message.id;
+      if (nullIdAllowed && (typeof message.id === "string"
+        || (typeof message.id === "number" && Number.isFinite(message.id)))) parsed.id = message.id;
       return redactValue(parsed, secrets);
     } catch (error) {
       // The tailnet layer applies only before response headers: a reset
@@ -2127,8 +2128,11 @@ export async function createM5Client({
     let message;
     let captureTool;
     try {
-      if (original === null || typeof original !== "object" || Array.isArray(original)
-        || ![Object.prototype, null].includes(Object.getPrototypeOf(original))) {
+      // Realm-independent plain-object check: the prototype is null or some realm's
+      // Object.prototype (whose own prototype is null), as for an object from a vm context.
+      const proto = original !== null && typeof original === "object" ? Object.getPrototypeOf(original) : undefined;
+      if (proto === undefined || Array.isArray(original)
+        || (proto !== null && Object.getPrototypeOf(proto) !== null)) {
         throw guardError("A JSON-RPC request must be a plain object; nothing was sent.");
       }
       requested = contentCaptureToolCall(original);

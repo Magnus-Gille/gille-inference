@@ -462,6 +462,21 @@ describe("generic client entry points cannot bypass the guard", () => {
     expect(String(error?.message)).not.toContain(CANARY);
   });
 
+  it("accepts a plain envelope created in another realm (Codex r15)", async () => {
+    const { runInNewContext } = await import("node:vm");
+    const s = stub({ advertised: true, echo: true });
+    const envelope = runInNewContext(`({ jsonrpc: "2.0", id: 4, method: "tools/list", params: {} })`) as Record<string, unknown>;
+    await expect((await client(s)).rpc(envelope)).resolves.toMatchObject({ id: 4 });
+    expect(s.calls).toEqual(["tools/list"]);
+  });
+
+  it("keeps a null id on an invalid-request error for a request whose id is not valid (Codex r15)", async () => {
+    const s = stub({ advertised: true, echo: false, batchRpcError: { code: -32600, message: "Invalid Request" }, rpcErrorId: null });
+    const out = await (await client(s)).rpc({ jsonrpc: "2.0", id: { bad: true }, method: "tools/call",
+      params: { name: "ask_batch", arguments: { tasks: [{ model: "m1", prompt: "x" }] } } });
+    expect(out).toMatchObject({ id: null, error: { code: -32600 } });
+  });
+
   it("hands on only the validated fields of a not-run batch refusal (Codex r10)", async () => {
     const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
     const s = stub({ advertised: true, echo: false, batchRefusal: "invalid_request", envelopeExtra: { data: "leftover" } });
