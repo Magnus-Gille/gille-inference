@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createOpenAIClient, sharedDispatcherFor, AMBIENT_HEADER_ENV } from "../src/runner/openai-client.js";
+import { createOpenAIClient, requestedRetryDelayMs, sharedDispatcherFor, AMBIENT_HEADER_ENV } from "../src/runner/openai-client.js";
 import { legacyUtcDatetime } from "../src/homeserver/zod-compat.js";
 import { controlledInstallObservationBaseSchema } from "../src/homeserver/controlled-install.js";
 
@@ -71,5 +71,37 @@ describe("createOpenAIClient isolates provider clients from ambient OpenAI env (
     } finally {
       server.close();
     }
+  });
+
+  it("surfaces a 429 whose Retry-After exceeds 60 s instead of sleeping until it (openai 4 parity)", async () => {
+    const { createServer } = await import("node:http");
+    let calls = 0;
+    const server = createServer((_req, res) => {
+      calls++;
+      res.statusCode = 429;
+      res.setHeader("retry-after", "3600");
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ error: { message: "daily quota exhausted" } }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const { port } = server.address() as { port: number };
+      const client = createOpenAIClient({ baseURL: `http://127.0.0.1:${port}/v1`, apiKey: "k", maxRetries: 2 });
+      const started = Date.now();
+      const error = await client.models.list().then(() => null, (e: unknown) => e as { status?: number; headers?: Headers });
+      expect(error?.status).toBe(429);
+      expect(error?.headers?.get("retry-after")).toBe("3600");
+      expect(calls).toBe(1);
+      expect(Date.now() - started).toBeLessThan(5_000);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("parses Retry-After the way the SDK does", () => {
+    expect(requestedRetryDelayMs(new Headers({ "retry-after": "3600" }))).toBe(3_600_000);
+    expect(requestedRetryDelayMs(new Headers({ "retry-after-ms": "250" }))).toBe(250);
+    expect(requestedRetryDelayMs(new Headers({ "retry-after": "Thu, 01 Jan 2099 00:00:00 GMT" }), 0)).toBeGreaterThan(60_000);
+    expect(requestedRetryDelayMs(new Headers())).toBeNull();
   });
 });

@@ -1,5 +1,5 @@
 import OpenAI, { type ClientOptions } from 'openai';
-import { Agent, fetch as undiciFetch } from 'undici';
+import { Agent, Headers as UndiciHeaders, Response as UndiciResponse, fetch as undiciFetch } from 'undici';
 
 /**
  * The one way this repository constructs an OpenAI SDK client.
@@ -20,10 +20,37 @@ import { Agent, fetch as undiciFetch } from 'undici';
  *   10 s default can't preempt the caller's deadline. Dispatchers are shared per timeout so the
  *   per-call clients in the runners keep reusing keep-alive connections, as openai 4's agents did.
  *   undici 6 keeps the Node 20 runtime floor (7.x needs 20.18.1+).
+ * - openai 6 sleeps for any `Retry-After`, e.g. until UTC midnight on a spent daily quota, outside
+ *   the request timeout. openai 4 only honoured waits under 60 s. A longer wait is now surfaced as
+ *   the error itself (`x-should-retry: false`), so a batch reports the 429 instead of hanging.
  */
 export const AMBIENT_HEADER_ENV = 'OPENAI_CUSTOM_HEADERS';
 const SDK_DEFAULT_TIMEOUT_MS = 600_000;
+const MAX_HONOURED_RETRY_AFTER_MS = 60_000;
 const dispatchers = new Map<number, Agent>();
+
+/** Milliseconds the response asks the client to wait, parsed as openai 6 does; null if none. */
+export function requestedRetryDelayMs(headers: Headers, nowMs = Date.now()): number | null {
+  const ms = parseFloat(headers.get('retry-after-ms') ?? '');
+  if (!Number.isNaN(ms) && ms) return ms;
+  const value = headers.get('retry-after');
+  if (!value) return null;
+  const seconds = parseFloat(value);
+  const delay = Number.isNaN(seconds) ? Date.parse(value) - nowMs : seconds * 1000;
+  return Number.isNaN(delay) ? null : delay;
+}
+
+const boundedRetryFetch = (async (input: Parameters<typeof undiciFetch>[0], init?: Parameters<typeof undiciFetch>[1]) => {
+  const response = await undiciFetch(input, init);
+  const delay = requestedRetryDelayMs(response.headers as unknown as Headers);
+  if (delay !== null && delay > MAX_HONOURED_RETRY_AFTER_MS && !response.headers.has('x-should-retry')) {
+    // fetch responses have immutable headers, so re-wrap the same body stream.
+    const headers = new UndiciHeaders(response.headers);
+    headers.set('x-should-retry', 'false');
+    return new UndiciResponse(response.body, { status: response.status, statusText: response.statusText, headers });
+  }
+  return response;
+}) as typeof undiciFetch;
 
 function dispatcherFor(timeout: number): Agent {
   let agent = dispatchers.get(timeout);
@@ -56,7 +83,7 @@ export function createOpenAIClient(options: OpenAIClientOptions): OpenAI {
     logLevel: 'off',
     ...options,
     timeout,
-    fetch: undiciFetch as unknown as NonNullable<ClientOptions['fetch']>,
+    fetch: boundedRetryFetch as unknown as NonNullable<ClientOptions['fetch']>,
     fetchOptions: { dispatcher } as NonNullable<ClientOptions['fetchOptions']>,
   });
 }
