@@ -1,0 +1,48 @@
+# Qwen4-35B-A3B (Qwen/Qwen4-35B-A3B, Apache-2.0, released 2026-12-04). Owner-approved for the
+# customer roster on 2026-12-04.
+# Model: Qwen4MoeForConditionalGeneration, 35B total / 3B active MoE plus a 20B n-gram embedding
+#   table (read lazily from disk) and a 2B MTP head; image input; hybrid Gated DeltaNet + sparse
+#   attention.
+# Artifact: ggml-org/Qwen4-35B-A3B-GGUF revision 139730111990ae9f6dee8c4660d15a3b7a127c95, every
+#   files verified against their LFS SHA-256:
+#   Qwen4-35B-A3B-Q4_K_M.gguf       36,007,915,136 bytes (~22 GiB resident)
+#   mmproj-Qwen4-35B-A3B-BF16.gguf     902,822,368 bytes
+#   mtp-Qwen4-35B-A3B-Q8_0.gguf      2,018,664,448 bytes (vendor MTP sidecar; not served)
+# Runtime: upstream llama.cpp 74e7f44650e264c311e777cd894e24f9847dc050 (#33626 "model: qwen4",
+#   Vulkan, production flags, relocatable). It maps Qwen4* onto the qwen4exp runtime; MTP uses the
+#   arch-generic draft-mtp drafter. Proven by scripts/check-model-runtime-compatibility.ts (PR #548).
+# Serving: 128K context (131,072, as measured), one slot, Q8 KV, Flash Attention, no speculation.
+#   Thinking is on by default. chat_template_kwargs.enable_thinking=false requests a direct
+#   answer: in the canary it suppressed visible reasoning content, but llama.cpp reports no
+#   reasoning-token count, so the off mode is observed, not verified.
+# Evidence (release canary 2026-12-04, scripts/release-canary-suite.py, medians of 3):
+#   Q4_K_M without MTP: TTFT 0.44 / 3.7 / 15.5 s and decode 52.5 / 51.0 / 47.6 tok/s at
+#   100 / 4,000 / 16,000 prompt tokens; prefill ~1,050 tok/s. With the MTP sidecar
+#   (draft-mtp, n-max 3) draft acceptance was only ~25 % and decode fell to ~41 tok/s, so MTP is
+#   off. Q8_0 + MTP: ~34 tok/s, no quality difference in the canary. Text, image, 32K and 100K
+#   needle retrieval, model identity and a self-contained HTML generation all passed. Without MTP
+#   at 131,072 context: peak host memory in use ~43 GiB and peak GTT ~25 GiB (the Q8_0 + MTP
+#   arm peaked at 42.5 GiB GTT); no OOM, production services untouched.
+#   Tool calls: scripts/toolcall-agentic-gate.py is NOT_QUALIFIED on this runtime (tool_choice
+#   none/required, marker leaks, missing finish_reason), the same llama.cpp chat-template pattern
+#   as INFER-541. Agentic tasks passed. Tool calls are unqualified until a runtime passes the gate.
+# /operator-resolve/ paths must be replaced with stable non-scratch operator paths kept in the
+# private operations tracker.
+key: qwen4-35b-a3b
+api: chat
+gguf: /operator-resolve/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M.gguf
+mmproj: /operator-resolve/models/qwen4-35b-a3b/mmproj-Qwen4-35B-A3B-BF16.gguf
+image_min_tokens: 1024
+runtime_bin: /operator-resolve/llama-runtime/releases/74e7f44650e264c311e777cd894e24f9847dc050/bin/llama-server
+ctx: 131072
+ngl: 999
+ubatch: 512
+np: 1
+jinja: true
+fa: on
+reasoning_format: auto
+reasoning: auto
+cache_ram_mib: 2048
+ctk: q8_0
+ctv: q8_0
+ttl: 1800

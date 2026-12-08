@@ -356,6 +356,13 @@ export interface HomeserverConfig {
   perRequestMaxTokens: number;
   /** Exact model id → explicit-request max_tokens ceiling; CSV env `model=limit,...`. */
   modelMaxTokens: Record<string, number>;
+  /**
+   * Explicit-request max_tokens ceiling for owner-tier principals (env HOMESERVER_OWNER_MAX_TOKENS,
+   * default 262144, the largest served context). The fleet cap protects guest credit budgets and
+   * guest GPU fairness; the owner's long agentic and generation runs are bounded instead by the
+   * model's context window, the owner key's own quota, and the degeneracy watchdog.
+   */
+  ownerMaxTokens: number;
   /** Defaults applied to newly-minted keys (and to legacy static keys). */
   keyDefaults: { rpm: number; tpm: number; dailyTokenBudget: number; maxParallel: number };
   /**
@@ -682,16 +689,51 @@ export function maxTokensLimitForModel(cfg: HomeserverConfig, model: string | nu
 }
 
 /**
- * Omitted max_tokens retains the conservative global default. An explicit request may use the
- * selected model's larger ceiling, but never exceed it.
+ * Omitted max_tokens retains the conservative global default for every caller. An explicit request
+ * may use the selected model's larger ceiling, but never exceed it; an explicit owner-tier request
+ * may go up to `ownerMaxTokens` (the model's context window still bounds the actual generation).
  */
 export function clampMaxTokensForModel(
   cfg: HomeserverConfig,
   model: string | null | undefined,
-  requested: number | null | undefined
+  requested: number | null | undefined,
+  tier?: "owner" | "guest"
 ): number {
   const wanted = requested ?? cfg.perRequestMaxTokens;
-  return Math.min(Math.max(Math.floor(wanted), 1), maxTokensLimitForModel(cfg, model));
+  const modelLimit = maxTokensLimitForModel(cfg, model);
+  const limit = tier === "owner" && requested !== null && requested !== undefined
+    ? Math.max(modelLimit, Number.isFinite(cfg.ownerMaxTokens) ? cfg.ownerMaxTokens : modelLimit)
+    : modelLimit;
+  return Math.min(Math.max(Math.floor(wanted), 1), limit);
+}
+
+/**
+ * Completion tokens to reserve against credits and the TPM/daily quota before admission. Guests
+ * reserve their whole effective max_tokens. An owner request above the ordinary ceiling reserves
+ * only that ceiling up front (actual usage is reconciled afterwards), so a long owner run is not
+ * refused by its own key's per-minute window merely for asking for headroom.
+ */
+export function reservationMaxTokens(
+  cfg: HomeserverConfig,
+  model: string | null | undefined,
+  effectiveMax: number,
+  tier?: "owner" | "guest"
+): number {
+  return tier === "owner" ? Math.min(effectiveMax, maxTokensLimitForModel(cfg, model)) : effectiveMax;
+}
+
+/**
+ * The tier to pass to clampMaxTokensForModel/reservationMaxTokens for a caller. Only an owner key
+ * with no finite lifetime credit cap and no daily token budget gets the owner max_tokens uplift:
+ * a budgeted owner key (for example an agent key) keeps the ordinary ceiling, because its
+ * reservation would otherwise understate what it can spend against those budgets.
+ */
+export function maxTokensTier(p: {
+  tier: "owner" | "guest";
+  creditLimit: number;
+  limits: { dailyTokenBudget: number };
+}): "owner" | "guest" {
+  return p.tier === "owner" && !(p.creditLimit > 0) && !(p.limits.dailyTokenBudget > 0) ? "owner" : "guest";
 }
 
 function clamp(n: number, min: number, max: number): number {
@@ -812,6 +854,7 @@ export function loadConfig(): HomeserverConfig {
     startupExclusiveUntilMs: startupExclusiveUntilMs(),
     perRequestMaxTokens: envNum("HOMESERVER_PER_REQUEST_MAX_TOKENS", envNum("HOMESERVER_MAX_TOKENS", 12288)),
     modelMaxTokens: parseModelMaxTokens(process.env["HOMESERVER_MODEL_MAX_TOKENS"]),
+    ownerMaxTokens: Math.max(1, Math.floor(envNum("HOMESERVER_OWNER_MAX_TOKENS", 262_144))),
     keyDefaults: {
       rpm: envNum("HOMESERVER_KEY_DEFAULT_RPM", 60),
       tpm: envNum("HOMESERVER_KEY_DEFAULT_TPM", 60_000),

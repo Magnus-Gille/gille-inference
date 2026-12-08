@@ -10,7 +10,7 @@ const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
 const MODEL_IDS = new Set([
   "mellum", "qwen3-30b-instruct", "gemma4", "qwen36-a3b", "vibethinker-3b",
   "qwen3-coder-next-80b", "gpt-oss-120b", "qwen35-122b-a10b",
-  "muse-glimmer-30b", "nemotron-3.5-lightning-30b-a3b", "qwen38-27b",
+  "muse-glimmer-30b", "nemotron-3.5-lightning-30b-a3b", "qwen38-27b", "qwen4-35b-a3b",
   "ornith-1.5-35b", "image-fast", "image-balanced", "image-high",
 ]);
 const SOURCE_NAMES = new Set([

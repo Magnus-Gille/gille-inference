@@ -1,0 +1,306 @@
+#!/bin/bash
+# Install or re-apply the hardening for on-box Claude Code Remote Control on the M5.
+# Runbook: docs/m5-onbox-remote-control.md (INFER-540).
+#
+# Run as the admin user on the host:  bash deploy/claude-op/harden.sh
+# Idempotent: safe to re-run. Touches no GPU, model, gateway process or container.
+# Stops at the first failed or inconclusive check.
+#
+# Environment overrides:
+#   GATEWAY_PORT   gateway listen port (default 8080)
+#   BACKEND_PORT   loopback model backend port that must be blocked (default 8091)
+#   HEALTH_URL     gateway health URL; default uses the host's Tailscale IPv4 address,
+#                  because the gateway binds the tailnet interface, not 127.0.0.1
+set -euo pipefail
+GATEWAY_PORT=${GATEWAY_PORT:-8080}
+BACKEND_PORT=${BACKEND_PORT:-8091}
+export LC_ALL=C
+for v in GATEWAY_PORT BACKEND_PORT; do
+  [[ ${!v} =~ ^[0-9]{1,5}$ ]] && [ "${!v}" -ge 1 ] && [ "${!v}" -le 65535 ] \
+    || { echo "ABORT: $v must be a port number"; exit 1; }
+done
+[ "$GATEWAY_PORT" != "$BACKEND_PORT" ] || { echo "ABORT: GATEWAY_PORT and BACKEND_PORT must differ"; exit 1; }
+if [ -z "${HEALTH_URL:-}" ]; then
+  ts_ip=$(tailscale ip -4 2>/dev/null | head -n1 || true)
+  [ -n "$ts_ip" ] || { echo "Set HEALTH_URL (no Tailscale IPv4 found)"; exit 1; }
+  HEALTH_URL="http://${ts_ip}:${GATEWAY_PORT}/healthz"
+fi
+CO_UID=$(id -u claude-op)
+CO_HOME=/home/claude-op
+WORKDIR=$CO_HOME/work/gille-inference
+
+# Protected paths. REQUIRED must exist; OPTIONAL are checked when present and reported when absent
+# (an absent directory holds nothing to protect; do not create it just to satisfy this script).
+REQUIRED_FILES=(/etc/gille-inference/gateway/gateway.env)
+REQUIRED_DIRS=(/etc/gille-inference/gateway /var/lib/gille-inference/gateway/data /home/magnus)
+OPTIONAL_DIRS=(/var/lib/gille-inference/routing /var/lib/gille-inference-accounted /home/magnus/home-server-eval)
+
+read -r -d '' MANAGED_SETTINGS <<'JSON' || true
+{
+  "allowManagedPermissionRulesOnly": true,
+  "allowManagedHooksOnly": true,
+  "permissions": {
+    "defaultMode": "default",
+    "disableBypassPermissionsMode": "disable",
+    "disableAutoMode": "disable",
+    "deny": [
+      "Read(//etc/gille-inference/**)", "Edit(//etc/gille-inference/**)",
+      "Read(//var/lib/gille-inference/**)", "Edit(//var/lib/gille-inference/**)",
+      "Read(//var/lib/gille-inference-accounted/**)", "Edit(//var/lib/gille-inference-accounted/**)",
+      "Read(//home/magnus/**)", "Edit(//home/magnus/**)",
+      "Read(**/.env)", "Edit(**/.env)",
+      "Read(**/*.key)", "Edit(**/*.key)",
+      "Read(~/.claude/.credentials.json)", "Edit(~/.claude/.credentials.json)",
+      "Bash(sudo *)",
+      "Bash(curl *127.0.0.1*)", "Bash(curl *localhost*)"
+    ]
+  }
+}
+JSON
+
+echo "== 0. Preconditions"
+sudo -n true || { echo "ABORT: passwordless sudo is required for the checks"; exit 1; }
+# Remote Control servers by pid, uid, working folder and cgroup (never argv).
+# Prints "pid uid managed cwd" (cwd last: it may contain spaces), managed=1 when inside the system claude-rc unit.
+rc_servers() {
+  local pids rc
+  set +e; pids=$(pgrep -f 'claude (remote-control|rc)( |$)'); rc=$?; set -e
+  case $rc in 0|1) ;; *) echo "ABORT: pgrep failed (rc=$rc)" >&2; exit 1 ;; esac
+  for pid in $pids; do
+    uid=$(sudo stat -c %u "/proc/$pid" 2>/dev/null) || continue
+    cwd=$(sudo readlink "/proc/$pid/cwd" 2>/dev/null || echo "?")
+    if sudo grep -q 'system.slice/claude-rc.service' "/proc/$pid/cgroup" 2>/dev/null; then m=1; else m=0; fi
+    echo "$pid $uid $m $cwd"
+  done
+}
+# Only one server may serve the working folder ("folder already served").
+servers=$(rc_servers)
+while read -r pid uid m cwd; do
+  [ -n "$pid" ] || continue
+  if [ "$uid" != "$CO_UID" ] && [ "$cwd" = "$WORKDIR" -o "$cwd" = "?" ]; then
+    echo "ABORT: another account (uid $uid, pid $pid) serves $WORKDIR; stop it first"; exit 1
+  fi
+done <<<"$servers"
+
+echo "== 1. OS boundary check"
+fail=0
+probe() { sudo -n -u claude-op /bin/sh -c 'if test "$1" "$2"; then exit 10; else exit 20; fi' _ "$1" "$2"; }
+check() { set +e; probe "$1" "$2"; rc=$?; set -e
+  case $rc in 20) ;; 10) echo "ACCESSIBLE ($3): $2"; fail=1 ;; *) echo "INCONCLUSIVE (rc=$rc): $2"; fail=1 ;; esac; }
+[ "$(id -nG claude-op)" = "claude-op" ] || { echo "claude-op has extra groups"; fail=1; }
+set +e; sudo_l=$(sudo -n -l -U claude-op 2>&1); set -e
+case $sudo_l in *"is not allowed to run sudo"*) ;; *) echo "claude-op sudoers check failed"; fail=1 ;; esac
+for f in "${REQUIRED_FILES[@]}"; do
+  set +e; sudo -n test -f "$f"; rc=$?; set -e
+  case $rc in 0) check -r "$f" read ;; 1) echo "INCONCLUSIVE: required $f missing"; fail=1 ;; *) echo "INCONCLUSIVE: sudo failed for $f"; fail=1 ;; esac
+done
+# 0 = directory, 1 = absent, 2 = exists but is not a directory, other = sudo failure
+dir_state() { set +e; sudo -n test -e "$1"; local rc=$?; set -e
+  [ "$rc" = 1 ] && { echo 1; return; }; [ "$rc" = 0 ] || { echo 9; return; }
+  set +e; sudo -n test -d "$1"; rc=$?; set -e
+  [ "$rc" = 0 ] && echo 0 || echo 2; }
+for d in "${REQUIRED_DIRS[@]}"; do
+  case $(dir_state "$d") in
+    0) check -r "$d" list; check -x "$d" traverse ;;
+    1) echo "INCONCLUSIVE: required $d missing"; fail=1 ;;
+    2) echo "INCONCLUSIVE: $d is not a directory"; fail=1 ;;
+    *) echo "INCONCLUSIVE: sudo failed for $d"; fail=1 ;;
+  esac
+done
+for d in "${OPTIONAL_DIRS[@]}"; do
+  case $(dir_state "$d") in
+    0) check -r "$d" list; check -x "$d" traverse ;;
+    1) echo "absent (nothing to protect): $d" ;;
+    2) echo "INCONCLUSIVE: $d is not a directory"; fail=1 ;;
+    *) echo "INCONCLUSIVE: sudo failed for $d"; fail=1 ;;
+  esac
+done
+[ "$fail" = 0 ] || { echo "ABORT: boundary check failed"; exit 1; }
+echo "boundary OK"
+
+echo "== 2. Root-owned config"
+APPLIED=/etc/claude-op/applied.sha256   # digest of the config the running service was started with
+# Strict: called only after every file is written; a hash error aborts (set -e).
+snapshot() { sudo sha256sum /etc/claude-op/firewall.nft /etc/claude-op/check-firewall.sh \
+  /etc/claude-op/rc-settings.json /etc/claude-code/managed-settings.json \
+  /etc/systemd/system/claude-rc.service; }
+applied=$(sudo cat "$APPLIED" 2>/dev/null || true)
+pre=$(snapshot 2>/dev/null || true)   # what is on disk before this run, possibly hand-edited
+if sudo test -d /etc/systemd/system/claude-rc.service.d && [ -n "$(sudo ls -A /etc/systemd/system/claude-rc.service.d)" ]; then
+  echo "ABORT: drop-ins in /etc/systemd/system/claude-rc.service.d could change the unit; review them"; exit 1
+fi
+if sudo test -d /etc/claude-code/managed-settings.d && [ -n "$(sudo ls -A /etc/claude-code/managed-settings.d)" ]; then
+  echo "ABORT: /etc/claude-code/managed-settings.d has drop-ins; review and merge them by hand"; exit 1
+fi
+sudo install -d -o root -g root -m 0755 /etc/claude-op /etc/claude-code
+sudo tee /etc/claude-op/firewall.nft.new >/dev/null <<NFT
+table inet claude_op
+delete table inet claude_op
+table inet claude_op {
+  chain out {
+    type filter hook output priority 0; policy accept;
+    meta skuid "claude-op" oifname "lo" tcp dport != ${GATEWAY_PORT} reject
+  }
+}
+NFT
+# Replacing the rule under a running server would leave it unverified if the check fails:
+# stop the service first when the rule changes (it stays stopped until all checks pass).
+if ! sudo cmp -s /etc/claude-op/firewall.nft.new /etc/claude-op/firewall.nft; then
+  if systemctl is-active --quiet claude-rc; then
+    echo "firewall rule changes: stopping claude-rc (open sessions will be archived)"
+    sudo systemctl stop claude-rc
+  fi
+  # Not started at boot again until the new rule has passed every check below.
+  if systemctl is-enabled --quiet claude-rc 2>/dev/null; then
+    sudo systemctl disable claude-rc
+  fi
+fi
+sudo mv -f /etc/claude-op/firewall.nft.new /etc/claude-op/firewall.nft
+sudo tee /etc/claude-op/check-firewall.sh.new >/dev/null <<CHK
+#!/bin/sh
+set -eu
+GATEWAY_PORT=${GATEWAY_PORT}
+uid=\$(id -u claude-op)
+/usr/sbin/nft -f /etc/claude-op/firewall.nft
+/usr/sbin/nft list chain inet claude_op out \\
+  | grep -Eq "meta skuid (\\"claude-op\\"|\$uid) oifname \\"lo\\" tcp dport != \$GATEWAY_PORT reject"
+CHK
+sudo chmod 0755 /etc/claude-op/check-firewall.sh.new
+sudo mv -f /etc/claude-op/check-firewall.sh.new /etc/claude-op/check-firewall.sh
+echo '{ "permissions": { "defaultMode": "default", "disableAutoMode": "disable" } }' \
+  | sudo tee /etc/claude-op/rc-settings.json >/dev/null
+MS=/etc/claude-code/managed-settings.json
+if sudo test -L "$MS" || { sudo test -e "$MS" && ! sudo test -f "$MS"; }; then
+  echo "ABORT: $MS must be a regular file, not a link or other type"; exit 1
+fi
+if sudo test -e "$MS"; then
+  # Accept an existing file (identical or hand-merged) only if it carries every required key.
+  sudo python3 -I - "$MS" "$MANAGED_SETTINGS" <<'PY' || { echo "ABORT: $MS lacks required keys; merge the keys from the runbook by hand"; exit 1; }
+import json, sys
+have = json.load(open(sys.argv[1])); want = json.loads(sys.argv[2])
+ok = all(have.get(k) is True for k in ("allowManagedPermissionRulesOnly", "allowManagedHooksOnly"))
+hp, wp = have.get("permissions"), want["permissions"]
+ok = ok and isinstance(hp, dict)
+hp = hp if isinstance(hp, dict) else {}
+ok = ok and all(type(hp.get(k)) is str and hp.get(k) == wp[k]
+                for k in ("defaultMode", "disableBypassPermissionsMode", "disableAutoMode"))
+deny = hp.get("deny")
+ok = ok and isinstance(deny, list) and all(type(d) is str for d in deny) and set(wp["deny"]) <= set(deny)
+ok = ok and not hp.get("allow") and not hp.get("ask")  # no rule may pre-approve tools
+sys.exit(0 if ok else 1)
+PY
+  echo "managed settings present with the required keys"
+else
+  printf '%s\n' "$MANAGED_SETTINGS" | sudo tee "$MS" >/dev/null
+fi
+sudo chown root:root /etc/claude-op/* "$MS"
+sudo chmod 0644 /etc/claude-op/firewall.nft /etc/claude-op/rc-settings.json "$MS"
+sudo chmod 0755 /etc/claude-op/check-firewall.sh
+
+echo "== 3. Load and verify the loopback rule"
+sudo /etc/claude-op/check-firewall.sh
+echo "rule loaded"
+timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$BACKEND_PORT" \
+  || { echo "INCONCLUSIVE: backend not listening on 127.0.0.1:$BACKEND_PORT"; exit 1; }
+set +e
+sudo -n -u claude-op /bin/bash -c '
+  err=$(timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$1" 2>&1); rc=$?
+  [ $rc = 0 ] && exit 10
+  case $err in *"Connection refused"*) exit 20 ;; esac
+  exit 30' _ "$BACKEND_PORT"
+rc=$?; set -e
+case $rc in
+  20) ;;
+  10) echo "ABORT: backend reachable as claude-op"; exit 1 ;;
+  *)  echo "INCONCLUSIVE: probe rc=$rc"; exit 1 ;;
+esac
+sudo -n -u claude-op curl -fsS --max-time 5 -o /dev/null "$HEALTH_URL" \
+  || { echo "ABORT: gateway not reachable as claude-op at $HEALTH_URL"; exit 1; }
+echo "loopback OK"
+
+echo "== 4. Stop the earlier user-level or manual server (all checks passed)"
+legacy=$CO_HOME/.config/systemd/user/claude-rc.service
+legacy_unit=0
+if sudo -u claude-op test -f "$legacy"; then
+  sudo -u claude-op XDG_RUNTIME_DIR=/run/user/$CO_UID systemctl --user disable --now claude-rc
+  legacy_unit=1
+  sudo -u claude-op rm -f "$legacy"
+  sudo -u claude-op XDG_RUNTIME_DIR=/run/user/$CO_UID systemctl --user daemon-reload
+fi
+if sudo -u claude-op XDG_RUNTIME_DIR=/run/user/$CO_UID systemctl --user is-active --quiet claude-rc 2>/dev/null; then
+  echo "ABORT: legacy user unit still active"; exit 1
+fi
+# Only the known legacy tmux session on the default socket, never other sessions.
+legacy_stopped=$legacy_unit
+if sudo -u claude-op env TERM=xterm-256color tmux has-session -t =rc 2>/dev/null; then
+  sudo -u claude-op env TERM=xterm-256color tmux kill-session -t =rc && legacy_stopped=1
+fi
+sudo loginctl disable-linger claude-op 2>/dev/null || true
+sleep 2
+# Any claude-op server still running outside the system unit is unmanaged: stop and abort.
+servers=$(rc_servers)
+while read -r pid uid m cwd; do
+  [ -n "$pid" ] || continue
+  if [ "$uid" = "$CO_UID" ] && [ "$m" = 0 ]; then
+    echo "ABORT: unmanaged Remote Control server as claude-op (pid $pid); stop it first"; exit 1
+  fi
+done <<<"$servers"
+# A bridge pointer left by an earlier manually started server makes the new server try to resume
+# that environment. Look only in the account home and its Claude config, never the work tree;
+# move it aside as claude-op without overwriting an earlier copy.
+if [ "$legacy_stopped" = 1 ] || [ -z "$applied" ]; then
+  sudo -u claude-op find "$CO_HOME" "$CO_HOME/.claude" -maxdepth 1 -name bridge-pointer.json \
+    -exec sh -c 'for p; do mv -n "$p" "$p.old.$(date +%s)" && echo "moved aside: $p"; done' _ {} +
+fi
+
+echo "== 5. System unit"
+sudo tee /etc/systemd/system/claude-rc.service >/dev/null <<'UNIT'
+[Unit]
+Description=Claude remote-control (m5)
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=forking
+User=claude-op
+Group=claude-op
+WorkingDirectory=/home/claude-op/work/gille-inference
+Environment=TERM=xterm-256color
+ExecStartPre=+/etc/claude-op/check-firewall.sh
+# A tmux server on this socket not started by the unit would be reused outside its isolation.
+ExecStartPre=-/usr/bin/tmux -L claude-rc kill-server
+ProtectProc=invisible
+ProcSubset=pid
+ExecStart=/usr/bin/tmux -L claude-rc new-session -d -s rc /home/claude-op/.local/bin/claude remote-control --settings /etc/claude-op/rc-settings.json --name m5 --spawn worktree --capacity 3 --no-create-session-in-dir --permission-mode default
+ExecStop=/usr/bin/tmux -L claude-rc kill-server
+Restart=always
+RestartSec=30
+[Install]
+WantedBy=multi-user.target
+UNIT
+sudo systemctl daemon-reload
+dropins=$(systemctl show -p DropInPaths --value claude-rc)
+[ -z "$dropins" ] || { echo "ABORT: claude-rc has drop-ins ($dropins); review them"; exit 1; }
+# Restarting archives open sessions; only restart when something changed or it is not running.
+# A tmux server on the unit's socket that systemd did not start (for example left over from the
+# interactive bootstrap) would be reused by ExecStart outside the unit's isolation.
+tmux_pid=$(sudo -u claude-op env TERM=xterm-256color tmux -L claude-rc display-message -p '#{pid}' 2>/dev/null || true)
+if [ -n "$tmux_pid" ] && ! sudo grep -q 'system.slice/claude-rc.service' "/proc/$tmux_pid/cgroup" 2>/dev/null; then
+  echo "ABORT: a tmux server outside the unit runs on socket claude-rc (pid $tmux_pid); stop it:"
+  echo "   sudo -u claude-op tmux -L claude-rc kill-server"; exit 1
+fi
+current=$(snapshot)
+if [ "$current" = "$applied" ] && [ "$pre" = "$applied" ] && [ "$legacy_stopped" = 0 ] && systemctl is-active --quiet claude-rc; then
+  echo "configuration unchanged and service healthy: not restarting (open sessions kept)"
+else
+  echo "restarting claude-rc: open sessions on the host will be archived"
+  sudo systemctl restart claude-rc
+  sleep 15
+  systemctl is-active --quiet claude-rc || { echo "ABORT: claude-rc did not start"; exit 1; }
+  printf '%s\n' "$current" | sudo tee "$APPLIED" >/dev/null
+fi
+systemctl is-active claude-rc
+# Enable at boot only after every check and the start have succeeded.
+sudo systemctl enable claude-rc
+sudo -u claude-op env TERM=xterm-256color tmux -L claude-rc capture-pane -p -t rc | tail -8
+echo "== Done. If the lines above show a y/n question, answer it in:"
+echo "   sudo -u claude-op env TERM=xterm-256color tmux -L claude-rc attach -t rc   (then Ctrl-b d)"

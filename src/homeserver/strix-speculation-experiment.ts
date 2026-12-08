@@ -5,6 +5,8 @@ import type { StrixResidentEntry } from "./strix-combined-experiment.js";
 import { validateComparableServerReport } from "./strix-benchmark-comparison.js";
 import {
   aggregateServerBatches,
+  hashDraftSettings,
+  SPLIT_GGUF_RE,
   type StrixServerBatch,
   type StrixServerProvenance,
 } from "./strix-server-benchmark.js";
@@ -18,10 +20,24 @@ export interface StrixSpeculationExperimentArgs {
   ackExclusiveWindow: true;
 }
 
+/** Speculation backends this runner can drive. Only `draft-mtp` is self-contained. */
+export type StrixSpeculationType = "draft-mtp" | "draft-dspark" | "draft-dflash" | "draft-dflash2";
+
 export interface StrixSpeculationArm {
-  id: "direct" | `draft-mtp-${number}`;
-  speculation: "none" | "draft-mtp";
+  id: "direct" | `${StrixSpeculationType}-${number}`;
+  speculation: "none" | StrixSpeculationType;
   draftDepth: number | null;
+}
+
+/**
+ * The single speculation backend under test. `draft-mtp` uses the target's own head and
+ * must not name a drafter; every other type needs one exact, hashed drafter artifact.
+ */
+export interface StrixSpeculationDraftConfig {
+  type: StrixSpeculationType;
+  modelPath: string | null;
+  modelSha256: string | null;
+  gpuLayers: number | null;
 }
 
 export interface StrixSpeculationExperimentConfig {
@@ -60,6 +76,7 @@ export interface StrixSpeculationExperimentConfig {
     cacheIdleSlots: "on" | "off";
     commonArgs: string[];
   };
+  draft: StrixSpeculationDraftConfig;
   benchmark: {
     fixturesPath: string;
     fixturesSha256: string;
@@ -133,6 +150,38 @@ export interface StrixSpeculationExecutionDependencies {
 const HASH_RE = /^[a-f0-9]{64}$/;
 const COMMIT_RE = /^[a-f0-9]{40}$/;
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._+:/-]*$/;
+const MIN_VERSION_COMMIT_PREFIX = 7;
+// llama.cpp `--version` revision line: `version: <build number> (<git commit>)`.
+const VERSION_LINE_START_RE = /^\s*version\s*:/i;
+const VERSION_REVISION_LINE_RE = /^version:\s*\d+\s*\(([0-9a-f]{7,40})\)\s*$/;
+const FULL_COMMIT_TOKEN_RE = /(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])/g;
+
+/**
+ * Whether `--version` output names the configured commit in its revision field (INFER-544).
+ *
+ * Stock llama.cpp prints `version: <build> (<commit>)` with the abbreviated hash from
+ * `git rev-parse --short`. When any `version:` line is present, every one of them must parse and
+ * name a prefix of at least seven characters of the configured full commit; hex text elsewhere
+ * (for example on the compiler line) is never evidence. Output without a revision line must carry the
+ * full 40-character commit as a standalone token, and no other full commit. Callers must already
+ * have bound the binary to its reviewed SHA-256 digest: the digest proves which artifact runs, and
+ * this check refuses one whose reported source revision disagrees with the configured commit.
+ */
+export function runtimeVersionProvesCommit(versionText: string, commit: string): boolean {
+  if (!COMMIT_RE.test(commit)) return false;
+  // Every line that starts like a revision line must parse and name the configured commit; an
+  // unparseable one such as `version: 7254 (unknown)` refuses, and never falls back to hex text
+  // found elsewhere in the output.
+  const versionLines = versionText.split(/\r?\n/).filter((line) => VERSION_LINE_START_RE.test(line));
+  if (versionLines.length > 0) {
+    return versionLines.every((line) => {
+      const revision = VERSION_REVISION_LINE_RE.exec(line.trim())?.[1];
+      return revision !== undefined && revision.length >= MIN_VERSION_COMMIT_PREFIX && commit.startsWith(revision);
+    });
+  }
+  const fullCommits = [...versionText.matchAll(FULL_COMMIT_TOKEN_RE)].map((match) => match[0]);
+  return fullCommits.length > 0 && fullCommits.every((token) => token === commit);
+}
 const CONTROLLED_FLAGS = new Set([
   "-m", "--model", "-mm", "--mmproj", "--host", "--port", "--metrics",
   "--device", "-ngl", "--gpu-layers", "--n-gpu-layers", "--main-gpu",
@@ -141,7 +190,11 @@ const CONTROLLED_FLAGS = new Set([
   "-fa", "--flash-attn", "-b", "--batch-size", "-ub", "--ubatch-size",
   "-np", "--parallel", "--cache-ram", "--spec-type", "--spec-draft-n-max",
   "--ctx-checkpoints", "--checkpoint-min-step",
+  "-md", "--model-draft", "-ngld", "--gpu-layers-draft", "--n-gpu-layers-draft",
+  "-devd", "--device-draft", "-ctkd", "--cache-type-k-draft", "-ctvd", "--cache-type-v-draft",
 ]);
+const SPECULATION_TYPES = new Set<StrixSpeculationType>(["draft-mtp", "draft-dspark", "draft-dflash", "draft-dflash2"]);
+const MTP_DRAFT: StrixSpeculationDraftConfig = { type: "draft-mtp", modelPath: null, modelSha256: null, gpuLayers: null };
 
 function object(value: unknown, label: string): Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label} must be an object`);
@@ -228,6 +281,31 @@ function commonArgs(record: Record<string, unknown>): string[] {
   });
 }
 
+function draftConfig(raw: unknown): StrixSpeculationDraftConfig {
+  // Absent means the historical native-MTP experiment, so existing configs keep their meaning.
+  if (raw === undefined) return MTP_DRAFT;
+  const draft = object(raw, "draft");
+  const type = draft["type"];
+  if (typeof type !== "string" || !SPECULATION_TYPES.has(type as StrixSpeculationType)) {
+    throw new Error(`draft.type must be one of ${[...SPECULATION_TYPES].join(", ")}`);
+  }
+  if (type === "draft-mtp") {
+    if (draft["modelPath"] !== null || draft["modelSha256"] !== null || draft["gpuLayers"] !== null) {
+      throw new Error("draft-mtp uses the target's own head; draft.modelPath, modelSha256 and gpuLayers must be null");
+    }
+    return MTP_DRAFT;
+  }
+  const [modelPath, modelSha256] = nullableArtifact(draft, "modelPath", "modelSha256", "draft");
+  if (modelPath === null || modelSha256 === null) throw new Error(`${type} requires an exact hashed draft.modelPath`);
+  if (SPLIT_GGUF_RE.test(modelPath)) throw new Error("draft.modelPath must be a single-file GGUF; split drafters are not pinned by one digest");
+  return {
+    type: type as StrixSpeculationType,
+    modelPath,
+    modelSha256,
+    gpuLayers: positiveInteger(draft, "gpuLayers", "draft", 100_000),
+  };
+}
+
 export function validateStrixSpeculationExperimentConfig(value: unknown): StrixSpeculationExperimentConfig {
   const root = object(value, "config");
   if (root["schemaVersion"] !== 1) throw new Error("config.schemaVersion must be 1");
@@ -264,7 +342,7 @@ export function validateStrixSpeculationExperimentConfig(value: unknown): StrixS
   const device = boundedString(server, "device", "server", 32);
   if (device !== "Vulkan0") throw new Error("server.device must be Vulkan0 to match the isolated child visibility");
   if (server["flashAttention"] !== "on") throw new Error("server.flashAttention must be on");
-  if (server["parallelism"] !== 1) throw new Error("server.parallelism must be exactly 1 for native MTP qualification");
+  if (server["parallelism"] !== 1) throw new Error("server.parallelism must be exactly 1 for speculation qualification");
   const cacheRamMiB = nonNegativeInteger(server, "cacheRamMiB", "server", 1_048_576);
   const cacheIdleSlots = cacheRamMiB === 0 ? "off" as const : "on" as const;
   if (server["cacheIdleSlots"] !== cacheIdleSlots) {
@@ -289,6 +367,11 @@ export function validateStrixSpeculationExperimentConfig(value: unknown): StrixS
     commonArgs: commonArgs(server),
   };
   if (parsedServer.ubatch > parsedServer.batch) throw new Error("server.ubatch must not exceed server.batch");
+
+  const draft = draftConfig(root["draft"]);
+  if (draft.modelPath !== null && (draft.modelPath === parsedModel.path || draft.modelPath === parsedModel.mmprojPath)) {
+    throw new Error("draft.modelPath must be a separate artifact from the target model and mmproj");
+  }
 
   const benchmark = object(root["benchmark"], "benchmark");
   const concurrency = integerArray(benchmark, "concurrency", "benchmark", 2, 64);
@@ -322,6 +405,7 @@ export function validateStrixSpeculationExperimentConfig(value: unknown): StrixS
     runtime: parsedRuntime,
     model: parsedModel,
     server: parsedServer,
+    draft,
     benchmark: parsedBenchmark,
     promotionGate: { deploymentStatus: "not-authorized-by-evidence" },
   };
@@ -389,8 +473,8 @@ function arms(config: StrixSpeculationExperimentConfig): StrixSpeculationArm[] {
   return [
     { id: "direct", speculation: "none", draftDepth: null },
     ...config.benchmark.speculativeDepths.map((draftDepth): StrixSpeculationArm => ({
-      id: `draft-mtp-${draftDepth}`,
-      speculation: "draft-mtp",
+      id: `${config.draft.type}-${draftDepth}`,
+      speculation: config.draft.type,
       draftDepth,
     })),
   ];
@@ -416,8 +500,24 @@ function serverArgv(config: StrixSpeculationExperimentConfig, arm: StrixSpeculat
     ...config.server.commonArgs,
     "--metrics",
   );
-  if (arm.speculation !== "none") argv.push("--spec-type", arm.speculation, "--spec-draft-n-max", String(arm.draftDepth));
+  if (arm.speculation !== "none") {
+    // Drafter flags appear only in speculative arms, so the direct-argv invariant still
+    // proves that nothing outside the speculation flags changed between arms.
+    if (config.draft.modelPath !== null) {
+      argv.push("-md", config.draft.modelPath, "-ngld", String(config.draft.gpuLayers));
+    }
+    argv.push("--spec-type", arm.speculation, "--spec-draft-n-max", String(arm.draftDepth));
+  }
   return argv;
+}
+
+/** The runner never passes draft thresholds, so every arm reports the empty threshold set. */
+export const STRIX_NO_THRESHOLDS_SHA256 = hashDraftSettings([]);
+
+/** The drafter placement digest a speculative external-drafter arm must report; undefined otherwise. */
+export function strixDraftSettingsSha256(config: StrixSpeculationExperimentConfig, arm: StrixSpeculationArm): string | undefined {
+  if (arm.speculation === "none" || config.draft.modelPath === null) return undefined;
+  return hashDraftSettings([["-ngld", String(config.draft.gpuLayers)]]);
 }
 
 export function buildStrixSpeculationRunPlans(config: StrixSpeculationExperimentConfig, outDir: string): StrixSpeculationRunPlan[] {
@@ -480,7 +580,12 @@ export function mergeStrixSpeculationCycleReports(
         comparable.provenance.serverArgsSha256 !== expectedArgvSha ||
         comparable.provenance.serverArgsInvariantSha256 !== expectedInvariantSha ||
         comparable.provenance.speculation !== arm.speculation ||
-        comparable.provenance.draftDepth !== arm.draftDepth) {
+        comparable.provenance.draftDepth !== arm.draftDepth ||
+        // Each report must carry exactly the reviewed drafter, not merely agree with its siblings.
+        comparable.provenance.draftArtifactSha256 !==
+          (arm.speculation === "none" || config.draft.modelSha256 === null ? undefined : config.draft.modelSha256) ||
+        comparable.provenance.draftSettingsSha256 !== strixDraftSettingsSha256(config, arm) ||
+        comparable.provenance.speculationThresholdsSha256 !== STRIX_NO_THRESHOLDS_SHA256) {
       throw new Error(`${arm.id} report provenance or fixture digest does not match its reviewed arm`);
     }
     if (canonical !== null && (

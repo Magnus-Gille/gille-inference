@@ -1,8 +1,13 @@
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-// Gate D's canonical transcript classifier. The runner and standalone CLI share this module.
-// Originally derived from Code Battle's verification telemetry (CBATTLE-14, INFER-521).
+// Gate D's canonical transcript classifier (evals ADR 0012: gille-inference owns Gate D mechanism).
+// The runner, analysis of saved pi transcripts and Code Battle (via its pinned revision) share this
+// module. Originally derived from Code Battle's verification telemetry (CBATTLE-14, INFER-521).
+// INFER-550 replaced the regex normalization with one linear tokenizer plus token-level
+// classification (see "Shell front end" below). The invariant is asymmetric: a check is credited
+// only when certain it ran, an edit is recorded whenever one may have happened. Keep the schema
+// string so rows say which classifier produced them.
 /**
  * Content-blind verification-behaviour telemetry for one pi run (CBATTLE-14 §3).
  *
@@ -105,219 +110,454 @@ interface EditRecord {
   end: number;
 }
 
-/**
- * Split a shell command into the segments between `&&`, `||`, `;`, `&` and newlines, honouring
- * quotes and backslash escapes, so `echo "build && npm test"` is one segment (INFER-521 Codex
- * review). Pipes are recorded but do not split: `npm test | tail` is one check whose status is
- * hidden. A command it cannot reliably segment (unbalanced quotes, a heredoc, command
- * substitution) is unparseable: no checks are attributed to it.
- */
-function splitShell(command: string): {
-  segments: string[];
+// ---------------------------------------------------------------------------------------------
+// Shell front end (INFER-550). One linear tokenizer keeps word boundaries, quoting, expansions,
+// redirects and assignment syntax; classification then works on tokens, never on re-joined text.
+//
+// Invariant: a check is credited only when the parser is CERTAIN the named checker ran with no
+// query flag; an edit is recorded whenever one MAY have happened. Anything the front end cannot
+// resolve (unknown wrapper flags, `$VAR` in a checker's argv, compound commands, over-length
+// input) therefore earns no check credit, and its mutation tokens still count as an edit.
+// Every scan below is a single pass or bounded by the token count: no nested-quantifier regexes
+// run on transcript text.
+// ---------------------------------------------------------------------------------------------
+
+/** A command longer than this is treated as unparseable (no check credit; edit if a mutation token appears). */
+const MAX_COMMAND_CHARS = 8192;
+const MAX_PAYLOAD_DEPTH = 3;
+
+interface Word {
+  text: string;
+  /** Any part of the word was quoted or escaped. */
+  quoted: boolean;
+  /** The word contains a `$` parameter expansion (its value is unknown). */
+  expands: boolean;
+}
+interface Redirect {
+  op: ">" | ">>" | ">|" | "&>" | "&>>" | ">&" | "<" | "<>";
+  target: Word | null;
+}
+interface Stage {
+  words: Word[];
+  redirects: Redirect[];
+}
+interface Scan {
+  /** Segments between `&&`, `||`, `;`, `&` and newlines; each holds its pipeline stages. */
+  segments: Stage[][];
   /** The separator before each segment ("" for the first). */
   before: string[];
   separators: Set<string>;
   parseable: boolean;
-} {
-  const segments: string[] = [];
+}
+
+// Compound-command keywords at command position: the body's execution is conditional or repeated,
+// so the whole command is unparseable (`while false; do npm test; done` ran no test).
+const RESERVED = new Set(["if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case",
+  "esac", "function", "select", "{", "}", "!", "[[", "]]", "coproc",
+  // Builtins that end or redirect the shell: what follows them may never run (`exit 0 && npm test`).
+  "exit", "return", "source", ".", "break", "continue", "trap"]);
+const isAssignment = (w: Word) => !w.quoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(w.text);
+
+/**
+ * Tokenize a shell command in one pass. Pipes split a segment into stages without cutting the
+ * segment, so `npm test | tail` stays one segment (its segment positions and attribution are part
+ * of the telemetry contract). Unparseable: heredoc/here-string, command substitution, backticks,
+ * `$'..'`, subshells/process substitution, unbalanced quotes, compound-command keywords, `{fd}>`.
+ */
+function scan(command: string): Scan {
+  const segments: Stage[][] = [];
   const before: string[] = [];
   const separators = new Set<string>();
-  let current = "";
+  let parseable = command.length <= MAX_COMMAND_CHARS;
+  let stages: Stage[] = [];
+  let stage: Stage = { words: [], redirects: [] };
   let lastSep = "";
-  let quote: "'" | '"' | null = null;
-  let parseable = true;
-  const cut = () => {
-    if (current.trim() !== "") { segments.push(current.trim()); before.push(segments.length === 1 ? "" : lastSep); }
-    current = "";
+  let afterPipe = false;
+  let pendingRedirect: Redirect | null = null;
+  let commandStarted = false; // a non-assignment word has begun the current stage's command
+  let word: string | null = null;
+  let quoted = false;
+  let expands = false;
+
+  const stageHasContent = () => stage.words.length > 0 || stage.redirects.length > 0;
+  const endWord = () => {
+    if (word === null) return;
+    const w: Word = { text: word, quoted, expands };
+    word = null; quoted = false; expands = false;
+    if (pendingRedirect !== null) { pendingRedirect.target = w; pendingRedirect = null; return; }
+    // A reserved word makes the command unparseable only where a command starts (after any
+    // leading assignments), never as an argument (`echo done`).
+    if (!commandStarted && !w.quoted && RESERVED.has(w.text)) parseable = false;
+    if (!isAssignment(w)) commandStarted = true;
+    stage.words.push(w);
   };
+  const endStage = () => {
+    endWord();
+    if (stageHasContent() || stages.length > 0) stages.push(stage);
+    stage = { words: [], redirects: [] };
+    commandStarted = false;
+  };
+  const cut = () => {
+    endStage();
+    const real = stages.filter((s) => s.words.length > 0 || s.redirects.length > 0);
+    if (real.length > 0) { segments.push(real); before.push(segments.length === 1 ? "" : lastSep); }
+    stages = [];
+  };
+  const startRedirect = (op: Redirect["op"]) => {
+    const r: Redirect = { op, target: null };
+    stage.redirects.push(r);
+    pendingRedirect = r;
+  };
+  if (!parseable) return { segments, before, separators, parseable };
+
   for (let i = 0; i < command.length; i++) {
     const c = command[i]!;
     const next = command[i + 1];
-    if (quote === "'") { current += c; if (c === "'") quote = null; continue; }
-    if (c === "\\" && next === "\n") {
-      // A shell backslash-newline is line continuation, not a literal token. Dropping it also
-      // leaves an empty conditional segment empty across following blank lines.
-      i++;
+    if (c === "'") {
+      const close = command.indexOf("'", i + 1);
+      if (close < 0) { parseable = false; break; }
+      word = (word ?? "") + command.slice(i + 1, close); quoted = true; i = close; continue;
+    }
+    if (c === '"') {
+      word = word ?? ""; quoted = true;
+      let j = i + 1;
+      for (; j < command.length && command[j] !== '"'; j++) {
+        const d = command[j]!;
+        if (d === "\\") { word += command[j + 1] ?? ""; j++; continue; }
+        if (d === "`" || (d === "$" && command[j + 1] === "(")) parseable = false;
+        if (d === "$" && /[A-Za-z_{0-9@*#?!$-]/.test(command[j + 1] ?? "")) expands = true;
+        word += d;
+      }
+      if (j >= command.length) { parseable = false; break; }
+      i = j; continue;
+    }
+    if (c === "\\") {
+      if (next === "\n") { i++; continue; } // line continuation
+      word = (word ?? "") + (next ?? ""); quoted = true; i++; continue;
+    }
+    if (c === "`" || (c === "$" && (next === "(" || next === "'" || next === '"')) || c === "(" || c === ")") {
+      parseable = false; word = (word ?? "") + c; continue;
+    }
+    if (c === "$" || c === "{") { expands = true; word = (word ?? "") + c; continue; }
+    if (c === " " || c === "\t" || c === "\r") { endWord(); continue; }
+    if (c === "#" && word === null) { while (i + 1 < command.length && command[i + 1] !== "\n") i++; continue; }
+    if (c === "<") {
+      if (next === "<") { parseable = false; i++; continue; } // heredoc or here-string
+      if (next === "(") { parseable = false; continue; }
+      // An all-digit unquoted word before a redirect operator is its fd number, not an argument.
+      if (word !== null && !quoted && /^\d+$/.test(word)) word = null; else endWord();
+      if (next === ">") { startRedirect("<>"); i++; } else startRedirect("<");
       continue;
     }
-    if (c === "\\") { current += c + (next ?? ""); i++; continue; }
-    if (quote === '"') {
-      if (c === "`" || (c === "$" && next === "(")) parseable = false;
-      current += c; if (c === '"') quote = null; continue;
-    }
-    if (c === "'" || c === '"') { quote = c; current += c; continue; }
-    if (c === "`" || (c === "$" && next === "(")) parseable = false;
-    if (c === "<" && next === "<") parseable = false; // heredoc or here-string
-    if (c === "#" && (current === "" || /\s$/.test(current))) {
-      // An unquoted comment runs to the end of the line: nothing in it executes (Codex review).
-      while (i + 1 < command.length && command[i + 1] !== "\n") i++;
+    if (c === ">" || (c === "&" && next === ">")) {
+      if (word !== null && /^\{[A-Za-z0-9_]+\}$/.test(word)) parseable = false; // {fd}> allocation
+      if (word !== null && !quoted && /^\d+$/.test(word)) word = null; else endWord();
+      let op: Redirect["op"];
+      if (c === "&") { // &> or &>>
+        op = command[i + 2] === ">" ? "&>>" : "&>"; i += op.length - 1;
+      } else if (next === ">") { op = ">>"; i++; }
+      else if (next === "|") { op = ">|"; i++; }
+      else if (next === "&") { op = ">&"; i++; }
+      else op = ">";
+      startRedirect(op);
       continue;
     }
-    if ((c === "&" && next === "&") || (c === "|" && next === "|")) { separators.add(c + next); cut(); lastSep = c + next; i++; continue; }
-    if (c === "|") { separators.add("|"); current += c; continue; }
-    if (c === "&" && command[i - 1] !== ">" && next !== ">") { separators.add("&"); cut(); lastSep = "&"; continue; } // background
+    if ((c === "&" && next === "&") || (c === "|" && next === "|")) {
+      separators.add(c + next); cut(); lastSep = c + next; afterPipe = false; i++; continue;
+    }
+    if (c === "|") {
+      separators.add("|");
+      if (word === null && !stageHasContent()) parseable = false; // `| cmd`: a syntax error
+      endStage(); if (next === "&") i++; afterPipe = true; continue;
+    }
+    if (c === "&") { separators.add("&"); cut(); lastSep = "&"; afterPipe = false; continue; }
     if (c === "\n") {
-      // A newline right after `&&`, `||` or `|` continues the command: the condition still holds
-      // for the next line (Codex review).
-      if (current.trim() === "" && (lastSep === "&&" || lastSep === "||")) continue;
-      if (/\|\s*$/.test(current)) { current += " "; continue; }
+      endWord();
+      // A newline right after `&&`, `||` or `|` continues the command: the condition still holds.
+      if (afterPipe && !stageHasContent()) continue;
+      if (!stageHasContent() && stages.length === 0 && (lastSep === "&&" || lastSep === "||")) continue;
+      separators.add("\n"); cut(); lastSep = "\n"; continue;
     }
-    if (c === ";" || c === "\n") { separators.add(c); cut(); lastSep = c; continue; }
-    current += c;
+    if (c === ";") { separators.add(";"); cut(); lastSep = ";"; afterPipe = false; if (next === ";" || next === "&") parseable = false; continue; }
+    if (afterPipe) afterPipe = false;
+    word = (word ?? "") + c;
   }
-  if (quote !== null) parseable = false;
+  endWord();
+  if (pendingRedirect !== null) parseable = false; // a redirect with no target
   cut();
   return { segments, before, separators, parseable };
 }
 
-/** Quoted text is data, not syntax: `echo "rm stale cache"` mutates nothing (Codex review). */
-function unquoted(segment: string): string {
-  return segment.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, "''");
+// ---- wrapper resolution ----------------------------------------------------------------------
+
+interface Resolved {
+  /** The invoked program and its arguments once wrappers are peeled. */
+  argv: Word[];
+  /** `command -v`-style lookup: the program is named, not run. */
+  lookup: boolean;
+  /** A wrapper or payload could not be peeled with certainty. */
+  unresolved: boolean;
+  /** Text of an unresolved payload, scanned conservatively for mutations. */
+  residual: string;
 }
 
-/**
- * Where segment i of n in the tool call numbered seq sits on the run's timeline: strictly inside
- * (seq - 0.5, seq + 0.5) and in segment order, so checks and mutations of one command are ordered
- * against each other and against every other tool call (edit/write tools sit at seq itself).
- */
-function segmentPosition(seq: number, i: number, n: number): number {
-  return seq - 0.45 + (0.9 * (i + 0.5)) / Math.max(n, 1);
+const UNSAFE_ASSIGNMENT = /^(?:PATH|NODE_OPTIONS|BASH_ENV|ENV|LD_[A-Z_]+|DYLD_[A-Z_]+|SHELL|IFS|NODE_PATH)=/;
+const SYSTEM_BIN = /^(?:\/usr\/local\/bin|\/usr\/bin|\/bin|\/opt\/homebrew\/bin)\//;
+/** The program's name: bare, a `node_modules/.bin/` entry, or a standard system bin path. */
+function programName(w: Word): string {
+  const t = w.text;
+  if (!t.includes("/")) return t;
+  if (/^\.\/[^/]+$/.test(t)) return t.slice(2);
+  const m = /^(?:\.{0,2}\/)?(?:[^/]+\/)*node_modules\/\.bin\/([A-Za-z0-9_.-]+)$/.exec(t);
+  if (m !== null) return m[1]!;
+  if (SYSTEM_BIN.test(t)) return t.slice(t.lastIndexOf("/") + 1);
+  return t; // `/tmp/tsc` is not tsc
 }
-// Patterns match the INVOKED executable at the start of a normalized segment (INFER-521 Codex
-// review): a tool name merely appearing in a segment (`command -v tsc`, `cat src/tsc.ts`,
-// `echo npm test`) is not a check run.
-const TYPECHECK = [
-  /^tsc(\s|$)/, // tsc, npx tsc, ./node_modules/.bin/tsc (prefixes stripped by normalizeSegment)
-  /^npm\s+run\s+(typecheck|type-check|tsc|build)\b/,
-  /^(pnpm|yarn)\s+(run\s+)?(typecheck|type-check|tsc)\b/,
-];
-const TESTS = [
-  /^npm\s+(run\s+)?test\b/, /^npm\s+t(\s|$)/, /^(pnpm|yarn)\s+(run\s+)?test\b/,
-  /^tsx\s+--test\b/, /^node\s+(--import[\s=]+tsx\s+)?--test\b/,
-  /^tsx\s+\S*test\S*\.ts\b/, // npx tsx test/foo.test.ts — running a test file directly
-  /^(vitest|jest)(\s|$)/,
-];
-const MUTATING_BASH = [/\bsed\s+-i/, /(^|[^>2&])>{1,2}\s*[^&\s]/, /\btee\b/, /\b(mv|cp|rm)\s/, /\bperl\s+-p?i/, /\bpatch\b/];
 
-// `tsc --version`, `npm test --help` and the like discover a tool; they check nothing (Codex review).
-const INFO_ONLY = /(^|\s)(--version|-v|-V|--help|-h)(\s|$)/;
-// Checkers and runtimes whose own redirects (`npm test > out.log`) are not source edits.
-const CHECK_TOOL = /^(npm|npx|pnpm|yarn|tsc|node|tsx|vitest|jest)(\s|$)/;
+/** A single simple command in a quoted payload (`npx -c`, `env -S`): else null. */
+function simplePayload(text: string): Word[] | null {
+  const s = scan(text);
+  if (!s.parseable || s.segments.length !== 1 || s.segments[0]!.length !== 1) return null;
+  const stage = s.segments[0]![0]!;
+  return stage.redirects.length === 0 && s.separators.size === 0 ? stage.words : null;
+}
 
-/** Tokenize one already-segmented shell command without evaluating expansions. */
-function shellWords(input: string): string[] | null {
-  const words: string[] = [];
-  let word = "";
-  let started = false;
-  let quote: "'" | '"' | null = null;
-  for (let i = 0; i < input.length; i++) {
-    const c = input[i]!;
-    const next = input[i + 1];
-    if (c === "\\" && next === "\n") { i++; continue; }
-    if (quote === "'") { if (c === "'") quote = null; else word += c; started = true; continue; }
-    if (c === "\\" && quote !== '"') { word += next ?? ""; i++; started = true; continue; }
-    if (quote === '"') {
-      if (c === '"') quote = null;
-      else if (c === "`" || (c === "$" && next === "(")) return null;
-      else word += c;
-      started = true;
+function resolve(words: Word[]): Resolved {
+  let w = words;
+  const out = (argv: Word[], over: Partial<Resolved> = {}): Resolved => ({ argv, lookup: false, unresolved: false, residual: "", ...over });
+  const stuck = (rest: Word[]): Resolved => out(rest, { unresolved: true, residual: rest.map((x) => x.text).join(" ") });
+  for (let guard = 0; guard < 16; guard++) {
+    let k = 0;
+    while (k < w.length && isAssignment(w[k]!)) {
+      // Assignments that change which program or code runs make the command unresolvable.
+      if (UNSAFE_ASSIGNMENT.test(w[k]!.text)) return stuck(w.slice(k));
+      k++;
+    }
+    w = w.slice(k);
+    if (w.length === 0) return out([]);
+    const head = w[0]!;
+    if (head.expands) return stuck(w);
+    const name = programName(head);
+    const a = w.slice(1);
+    if (name === "time") { w = a[0]?.text === "-p" ? a.slice(1) : a; continue; }
+    if (name === "nice") {
+      if ((a[0]?.text === "-n" || a[0]?.text === "--adjustment") && a.length >= 2) w = a.slice(2);
+      else if (a[0] !== undefined && /^(-n-?\d+|--adjustment=-?\d+)$/.test(a[0].text)) w = a.slice(1);
+      else if (a[0] !== undefined && /^-\d+$/.test(a[0].text)) w = a.slice(1);
+      else if (a[0] !== undefined && a[0].text.startsWith("-")) return stuck(w);
+      else w = a;
       continue;
     }
-    if (c === "'" || c === '"') { quote = c; started = true; continue; }
-    if (c === "`" || (c === "$" && next === "(")) return null;
-    if (/\s/.test(c)) {
-      if (started) { words.push(word); word = ""; started = false; }
+    if (name === "command") {
+      let j = 0;
+      while (j < a.length && a[j]!.text.startsWith("-")) {
+        const f = a[j]!.text;
+        if (f === "--") { j++; break; }
+        if (/^-[pvV]+$/.test(f)) { if (/[vV]/.test(f)) return out(a.slice(j + 1), { lookup: true }); j++; continue; }
+        return stuck(w);
+      }
+      w = a.slice(j); continue;
+    }
+    if (name === "timeout" || name === "gtimeout") {
+      let j = 0;
+      while (j < a.length && a[j]!.text.startsWith("-")) {
+        const f = a[j]!.text;
+        if (f === "-k" || f === "-s" || f === "--kill-after" || f === "--signal") j += 2;
+        else if (/^--(kill-after|signal)=/.test(f) || /^-[ks]\S+$/.test(f) || f === "--foreground" || f === "--preserve-status" || f === "-v" || f === "--verbose") j++;
+        else return stuck(w);
+      }
+      if (j >= a.length) return stuck(w);
+      w = a.slice(j + 1); continue; // skip the duration
+    }
+    if (name === "env") {
+      let j = 0;
+      let payload: Word[] | null = null;
+      for (; j < a.length; j++) {
+        const f = a[j]!;
+        if (isAssignment(f) && UNSAFE_ASSIGNMENT.test(f.text)) return stuck(w);
+        if (isAssignment(f) || f.text === "-i" || f.text === "--ignore-environment") continue;
+        if (f.text === "-u" || f.text === "--unset" || f.text === "-C" || f.text === "--chdir") { j++; continue; }
+        if (/^--(unset|chdir)=/.test(f.text)) continue;
+        if (f.text === "-S" || f.text === "--split-string" || f.text.startsWith("--split-string=")) {
+          const text = f.text.startsWith("--split-string=") ? f.text.slice("--split-string=".length) : a[++j]?.text;
+          const p = text === undefined ? null : simplePayload(text);
+          if (p === null) return stuck(w);
+          payload = p; j++; break;
+        }
+        if (f.text.startsWith("-")) return stuck(w);
+        break;
+      }
+      w = payload !== null ? payload.concat(a.slice(j)) : a.slice(j);
       continue;
     }
-    word += c;
-    started = true;
+    if (name === "npx") {
+      let j = 0;
+      let payload: Word[] | null = null;
+      for (; j < a.length; j++) {
+        const f = a[j]!.text;
+        if (f === "--no-install" || f === "--yes" || f === "-y" || f === "--no" || f === "-q" || f === "--quiet") continue;
+        if (f === "--") { j++; break; }
+        // Value options select what npx installs, not what runs: skip the option and its value.
+        if (f === "-p" || f === "--package" || f === "-w" || f === "--workspace") {
+          if (a[j + 1] === undefined) return stuck(w);
+          j++; continue;
+        }
+        if (f.startsWith("--package=") || f.startsWith("--workspace=")) continue;
+        if (f === "-c" || f === "--call" || f.startsWith("--call=")) {
+          const text = f.startsWith("--call=") ? f.slice("--call=".length) : a[++j]?.text;
+          const p = text === undefined ? null : simplePayload(text);
+          if (p === null) return stuck(w);
+          payload = p; j++; break;
+        }
+        if (f.startsWith("-")) return stuck(w);
+        break;
+      }
+      if (payload !== null) { w = payload; continue; }
+      w = a.slice(j); continue;
+    }
+    if ((name === "pnpm" || name === "yarn") && a[0]?.text === "exec") { w = a.slice(1); continue; }
+    return out(w);
   }
-  if (quote !== null) return null;
-  if (started) words.push(word);
-  return words;
+  return stuck(w);
 }
 
-interface Wrapper {
-  flags?: readonly string[];
-  values?: readonly string[];
-  payloads?: readonly string[];
-  duration?: boolean;
+// ---- check recognition -----------------------------------------------------------------------
+
+// Query flags make a tool discover rather than check. Scanned across ALL arguments, past `--`
+// (`npm test -- --help` prints help).
+// Compared case-insensitively and with single or double dashes (tsc accepts `-version`, `--Version`).
+const QUERY_FLAGS = new Set(["--version", "-version", "-v", "--help", "-help", "-h", "-?", "--showconfig", "--listfilesonly",
+  "--init", "--dry-run", "--dry", "--clean", "--listtests", "--list", "--if-present", "--clearcache", "--all"]);
+const EVAL_FLAG = /^(?:-[A-Za-z]*[ecp]|--eval|--print|--check)(?:=|$)/;
+const TYPECHECK_SCRIPTS = new Set(["typecheck", "type-check", "tsc", "build"]);
+const TEST_FILE = /(?:^|\/)[^/]*\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)tests?\/[^\s]*\.[cm]?[jt]sx?$/;
+
+function checkOf(argv: Word[]): { kind: CheckKind | null; info: boolean } {
+  const none = { kind: null, info: false };
+  if (argv.length === 0) return none;
+  const name = programName(argv[0]!);
+  const args = argv.slice(1);
+  // `$VAR` anywhere in a checker's argv: its structure is unknown, so no credit.
+  if (args.some((x) => x.expands)) return none;
+  let kind: CheckKind | null = null;
+  if (name === "tsc") kind = "typecheck";
+  else if (name === "npm") {
+    const run = args[0]?.text === "run" || args[0]?.text === "run-script";
+    const script = run ? args[1]?.text : args[0]?.text;
+    if (script === "test" || (!run && (script === "t" || script === "tst"))) kind = "tests";
+    else if (run && script !== undefined && TYPECHECK_SCRIPTS.has(script)) kind = "typecheck";
+  } else if (name === "pnpm" || name === "yarn") {
+    const run = args[0]?.text === "run";
+    const script = run ? args[1]?.text : args[0]?.text;
+    if (script === "test") kind = "tests";
+    else if (script === "typecheck" || script === "type-check" || script === "tsc") kind = "typecheck";
+  } else if (name === "vitest" || name === "jest") {
+    kind = args[0]?.text === "list" ? null : "tests";
+  } else if (name === "tsx") {
+    // Only flags before the script are tsx's own: `tsx gen.ts --test` passes --test to the script.
+    const first = args.findIndex((x) => !x.text.startsWith("-"));
+    const own = first < 0 ? args : args.slice(0, first);
+    if (own.some((x) => x.text === "--test")) kind = "tests";
+    else if (first >= 0 && TEST_FILE.test(args[first]!.text)) kind = "tests";
+  } else if (name === "node") {
+    for (let j = 0; j < args.length; j++) {
+      const f = args[j]!.text;
+      if (f === "--test") { kind = "tests"; break; }
+      if (f === "--import" || f === "-r" || f === "--require" || f === "--loader") { j++; continue; }
+      if (!f.startsWith("-")) break;
+    }
+  }
+  if (kind === null) return none;
+  if ((name === "tsx" || name === "node") && args.some((x) => EVAL_FLAG.test(x.text))) return none; // `tsx -e … --test`
+  return args.some((x) => QUERY_FLAGS.has(x.text.toLowerCase())) ? { kind: null, info: true } : { kind, info: false };
 }
 
-const TIMEOUT: Wrapper = {
-  flags: ["--preserve-status", "--foreground", "--verbose", "-v"],
-  values: ["-k", "--kill-after", "-s", "--signal"],
-  duration: true,
-};
-const WRAPPERS = new Map<string, Wrapper>([
-  ["command", { flags: ["-p"] }],
-  ["env", {
-    flags: ["-i", "--ignore-environment"],
-    values: ["-u", "--unset", "-C", "--chdir"],
-    payloads: ["-S", "--split-string"],
-  }],
-  ["nice", { values: ["-n", "--adjustment"] }],
-  ["time", { flags: ["-p", "--portability", "-v", "--verbose", "-a", "--append"],
-    values: ["-f", "--format", "-o", "--output"] }],
-  ["timeout", TIMEOUT],
-  ["gtimeout", TIMEOUT],
-  ["npx", {
-    flags: ["--no-install", "--yes", "-y", "--quiet", "-q"],
-    values: ["-p", "--package", "-w", "--workspace"],
-    payloads: ["-c", "--call"],
-  }],
-]);
-const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+// ---- mutation recognition --------------------------------------------------------------------
 
-/** Remove known wrappers and their operands without interpreting a shell. */
-function normalizeSegment(seg: string): string {
-  let words = shellWords(seg) ?? [];
-  while (words.length > 0) {
-    let i = 0;
-    while (i < words.length && ASSIGNMENT.test(words[i]!)) i++;
-    const program = words[i++] ?? "";
-    const name = program.slice(program.lastIndexOf("/") + 1);
-    if (!name || /\s/.test(name)) return "";
-    if ((name === "pnpm" || name === "yarn") && words[i] === "exec") {
-      words = words.slice(i + 1);
-      continue;
-    }
-
-    const wrapper = WRAPPERS.get(name);
-    if (!wrapper) return [name, ...words.slice(i)].join(" ");
-
-    let payload: string | undefined;
-    while (i < words.length && words[i]!.startsWith("-")) {
-      const token = words[i++]!;
-      if (token === "--") break;
-      if (wrapper.flags?.includes(token)) continue;
-      const match = (opt: string) => token === opt
-        || (opt.startsWith("--") ? token.startsWith(`${opt}=`) : token.startsWith(opt));
-      const payloadOption = wrapper.payloads?.find(match);
-      const option = payloadOption ?? wrapper.values?.find(match);
-      if (!option) return ""; // Includes command -v/-V and wrapper help/version queries.
-      const value = token === option ? words[i++] : token.slice(option.length + (option.startsWith("--") ? 1 : 0));
-      if (!value) return "";
-      if (payloadOption) { payload = value; break; }
-    }
-
-    if (payload !== undefined) {
-      if (/[;&|\n$`<>]/.test(payload) || i !== words.length) return "";
-      words = shellWords(payload) ?? [];
-    } else {
-      if (wrapper.duration && !/^\d+(?:\.\d+)?[smhd]?$/.test(words[i++] ?? "")) return "";
-      words = words.slice(i);
-    }
+const CHECK_TOOL = new Set(["npm", "npx", "pnpm", "yarn", "tsc", "node", "tsx", "vitest", "jest"]);
+const ALWAYS_MUTATING = new Set(["mv", "cp", "rm", "patch", "touch", "ln", "mkdir", "rmdir", "chmod", "chown",
+  "rsync", "truncate", "tar", "unzip", "install"]);
+// Programs that run an operand as code: they may have edited anything.
+const OPAQUE_RUNNERS = new Set(["eval", "exec", "xargs", "sudo", "doas", "find"]);
+const INTERPRETERS = new Set(["node", "tsx", "bun", "deno", "python", "python3", "perl", "ruby", "php"]);
+// Programs that only read or print: operands are never scanned for mutators.
+const READ_ONLY = new Set(["echo", "printf", "cat", "ls", "grep", "egrep", "rg", "head", "tail", "wc", "diff", "sort", "uniq", "pwd",
+  "cd", "which", "type", "true", "false", "date", "sleep", "stat", "file", "test", "[", "basename", "dirname", "realpath",
+  "pgrep", "pkill", "whereis", "hash", "man", "fd", "ag", "tree", "du", "df", "ps", "whoami", "uname", "id", "env", "printenv", "less", "more", "jq", "cut", "tr", "nl", "column"]);
+const SHELLS = new Set(["sh", "bash", "zsh", "dash"]);
+const GIT_MUTATING = new Set(["apply", "checkout", "restore", "stash", "reset", "clean", "merge", "pull", "rebase",
+  "mv", "rm", "cherry-pick", "revert", "switch", "am"]);
+// Wrappers whose operands are another command; peeled textually (their flags are not modelled).
+const WRAPPERS = new Set(["nohup", "stdbuf", "setsid", "flock", "ssh", "busybox", "builtin", "ionice", "taskset", "chroot", "script"]);
+/** The git subcommand, skipping `-C dir`, `-c k=v` and other global options. */
+function gitSubcommand(args: string[]): string {
+  for (let j = 0; j < args.length; j++) {
+    const f = args[j]!;
+    if (f === "-C" || f === "-c" || f === "--git-dir" || f === "--work-tree" || f === "--namespace") { j++; continue; }
+    if (!f.startsWith("-")) return f;
   }
   return "";
 }
+const SCRATCH = /^(?:\/dev\/(?:null|stdout|stderr)|\/tmp\/.*|.*\.(?:log|out))$/;
 
-function object(v: unknown): JsonObject | null {
-  return v !== null && typeof v === "object" && !Array.isArray(v) ? (v as JsonObject) : null;
+/** Conservative textual fallback for commands the tokenizer cannot trust. Linear: one regex over bounded text. */
+function textMayMutate(text: string): boolean {
+  const t = text.slice(0, MAX_COMMAND_CHARS * 2);
+  const words = /(?:^|[\s;&|(){}`])(?:sed|perl|tee|mv|cp|rm|patch|touch|ln|mkdir|rmdir|chmod|chown|rsync|truncate|dd|tar|unzip|curl|wget|prettier|eslint|git|install|awk|xargs|eval|exec|python|python3|node|ruby|sh|bash|zsh|nohup|stdbuf|setsid|flock|ssh|busybox)(?=\s|$)/;
+  if (words.test(t)) return true;
+  // A redirect that is not an fd dup or /dev/null.
+  const stripped = t.replace(/>&[0-9]+|>>?\s*\/dev\/null/g, " ");
+  return stripped.includes(">");
 }
 
-/** Which checks a shell command runs. Exported for the classifier tests. */
-export function classifyCommand(command: string): {
+const writes = (r: Redirect) => r.op !== "<";
+function redirectMutates(r: Redirect): boolean {
+  if (!writes(r)) return false;
+  const t = r.target;
+  if (t === null) return true;
+  if (r.op === ">&" && (/^\d+$/.test(t.text) || t.text === "-")) return false; // fd dup / close
+  if (!t.expands && /^\/dev\/(?:null|stdout|stderr)$/.test(t.text)) return false;
+  return true;
+}
+
+function programMutates(argv: Word[], depth: number): boolean {
+  if (argv.length === 0) return false;
+  const name = programName(argv[0]!);
+  const args = argv.slice(1).map((x) => x.text);
+  const flag = (re: RegExp) => args.some((x) => re.test(x));
+  if (ALWAYS_MUTATING.has(name)) return true;
+  switch (name) {
+    case "sed": return flag(/^(?:-[A-Za-z]*i|--in-place)/);
+    case "perl": case "ruby": return flag(/^-[A-Za-z]*i/) || flag(EVAL_FLAG);
+    case "awk": return flag(/^(?:-i|inplace)/);
+    case "tee": return args.some((x) => !x.startsWith("-") && !SCRATCH.test(x));
+    case "dd": return flag(/^of=/);
+    case "curl": return flag(/^(?:-o|-O|--output|--remote-name)/);
+    case "wget": return flag(/^(?:-O|--output-document)/) || !flag(/^--spider/);
+    case "prettier": return flag(/^(?:--write|-w)$/);
+    case "eslint": return flag(/^--fix/);
+    case "git": return GIT_MUTATING.has(gitSubcommand(args));
+    default: break;
+  }
+  if (OPAQUE_RUNNERS.has(name)) return name !== "find" || flag(/^(?:-exec|-execdir|-delete|-ok|-fprint)/);
+  if (INTERPRETERS.has(name) && flag(EVAL_FLAG)) return true;
+  if (WRAPPERS.has(name)) return textMayMutate(args.join(" "));
+  if (SHELLS.has(name)) {
+    const ci = args.indexOf("-c");
+    if (ci < 0) return true; // `sh script.sh` or a bare `sh` reading stdin runs unknown code
+    const payload = args[ci + 1];
+    if (payload === undefined) return true;
+    return depth >= MAX_PAYLOAD_DEPTH ? textMayMutate(payload) : classifyInner(payload, depth + 1).mutates;
+  }
+  // An unrecognised program may be a wrapper (`docker exec c sed -i`, `unbuffer rm`): scan its
+  // unquoted operands for mutator names. Read-only programs and checkers are exempt.
+  if (READ_ONLY.has(name) || CHECK_TOOL.has(name)) return false;
+  return textMayMutate(argv.slice(1).filter((x) => !x.quoted).map((x) => x.text).join(" "));
+}
+
+// ---- classification --------------------------------------------------------------------------
+
+type Classification = {
   kinds: CheckKind[];
   /** Segment index of each entry of kinds. */
   checkSegments: number[];
@@ -332,50 +572,85 @@ export function classifyCommand(command: string): {
   unconditional: boolean[];
   /** Where the last mutating segment sits relative to the check segments (null when nothing mutates). */
   mutationPosition: "before-checks" | "after-checks" | null;
-} {
-  const split = splitShell(command);
-  if (!split.parseable) {
-    // No check is credited to a command the classifier cannot segment; a mutation anywhere in it
-    // still counts as an edit (`cat > src/a.ts <<EOF ...`), after anything it might have checked.
-    const mutates = MUTATING_BASH.some((re) => re.test(command));
-    return { kinds: [], checkSegments: [], segmentCount: 1, attribution: "none", mutates,
-      mutationSegment: mutates ? 0 : null, mutationSegments: mutates ? [0] : [],
-      mutationPosition: mutates ? "after-checks" : null, unconditional: [true] };
+};
+
+function unparseableShape(command: string): Classification {
+  // No check is credited to a command the classifier cannot trust; a mutation anywhere in it
+  // still counts as an edit, after anything it might have checked.
+  const mutates = textMayMutate(command);
+  // Two segments, the mutation in the first: the observer drops a mutation that is the LAST
+  // segment of a failed command, and a command that cannot be parsed may have edited anyway.
+  return { kinds: [], checkSegments: [], segmentCount: 2, attribution: "none", mutates,
+    mutationSegment: mutates ? 0 : null, mutationSegments: mutates ? [0] : [],
+    mutationPosition: mutates ? "after-checks" : null, unconditional: [true, true] };
+}
+
+function classifyInner(command: string, depth: number): Classification {
+  const split = scan(command);
+  if (!split.parseable) return unparseableShape(command);
+  // `PATH=/x && tsc`: a standalone unsafe assignment changes what every later segment runs.
+  if (split.segments.some((st) => st[0]!.words.length > 0 && st[0]!.words.every(isAssignment)
+    && st[0]!.words.some((x) => UNSAFE_ASSIGNMENT.test(x.text)))
+    || split.segments.some((st) => st[0]!.words[0]?.text === "export" && st[0]!.words.some((x) => UNSAFE_ASSIGNMENT.test(x.text)))) {
+    return unparseableShape(command);
   }
-  const segments = split.segments;
   const kinds: CheckKind[] = []; // one entry per check segment, so `npm test && … && npm test` counts twice
   const checkSegments: number[] = [];
-  let checkSegmentCount = 0;
   let lastCheck = -1;
   let lastMutation = -1;
   const mutationSegments: number[] = [];
-  segments.forEach((raw, i) => {
-    const seg = normalizeSegment(raw);
-    let hit = false;
-    if (INFO_ONLY.test(seg)) return; // neither a check nor an edit
-    if (TYPECHECK.some((re) => re.test(seg))) { kinds.push("typecheck"); checkSegments.push(i); hit = true; }
-    if (TESTS.some((re) => re.test(seg))) { kinds.push("tests"); checkSegments.push(i); hit = true; }
-    if (hit) {
-      checkSegmentCount++;
-      lastCheck = i;
-    } else if (!CHECK_TOOL.test(seg) && MUTATING_BASH.some((re) => re.test(unquoted(raw)))) {
-      lastMutation = i; // `echo x > src/a.ts` mutates; `npm test > log` is a check, not an edit
-      mutationSegments.push(i);
+  split.segments.forEach((stages, i) => {
+    const head = resolve(stages[0]!.words);
+    const { kind, info } = head.unresolved || head.lookup ? { kind: null, info: false } : checkOf(head.argv);
+    if (info || head.lookup) return; // neither a check nor an edit
+    let mutates = false;
+    if (kind !== null) {
+      kinds.push(kind); checkSegments.push(i); lastCheck = i;
+    } else if (head.unresolved) {
+      mutates = textMayMutate(head.residual) || stages[0]!.redirects.some(redirectMutates);
+    } else {
+      const checkTool = head.argv.length > 0 && CHECK_TOOL.has(programName(head.argv[0]!)) && !programMutates(head.argv, depth);
+      // A checker's own redirects (`npm test > out.log`) are not source edits.
+      mutates = programMutates(head.argv, depth) || (!checkTool && stages[0]!.redirects.some(redirectMutates));
     }
+    // Later pipeline stages are separate programs: `npm test | tee src/a.ts` writes a source file.
+    for (const stage of stages.slice(1)) {
+      const r = resolve(stage.words);
+      if (r.lookup) continue;
+      if (r.unresolved ? textMayMutate(r.residual) : programMutates(r.argv, depth)) mutates = true;
+      if (stage.redirects.some(redirectMutates)) mutates = true;
+    }
+    if (mutates) { lastMutation = i; mutationSegments.push(i); }
   });
-  // A pipe hides the check's exit status (`npm test | tail` exits with tail's status); so do `;`,
-  // `||`, `&` and newlines. Only separators outside quotes count.
   const hidden = ["|", "||", ";", "&", "\n"].some((sep) => split.separators.has(sep));
-  const attribution: Attribution = hidden ? "none" : segments.length > 1 || checkSegmentCount > 1 ? "and-chain" : "exact";
+  const attribution: Attribution = hidden ? "none" : split.segments.length > 1 || kinds.length > 1 ? "and-chain" : "exact";
   const mutates = lastMutation >= 0;
   // "before-checks": some check runs after the last mutation (`sed && test`, `sed && test && sed && test`);
   // "after-checks": nothing re-checks after it (`test && sed`, or a mutation with no check at all).
   const mutationPosition = !mutates ? null : lastCheck > lastMutation ? "before-checks" : "after-checks";
   // A segment surely runs when it starts the command or follows `;`, `&` or a newline; one after
-  // `&&` or `||` runs only conditionally (Codex review).
+  // `&&` or `||` runs only conditionally.
   const unconditional = split.before.map((sep, i) => i === 0 || sep === ";" || sep === "&" || sep === "\n");
-  return { kinds, checkSegments, segmentCount: segments.length, attribution, mutates,
+  return { kinds, checkSegments, segmentCount: split.segments.length, attribution, mutates,
     mutationSegment: mutates ? lastMutation : null, mutationSegments, mutationPosition, unconditional };
+}
+
+/**
+ * Where segment i of n in the tool call numbered seq sits on the run's timeline: strictly inside
+ * (seq - 0.5, seq + 0.5) and in segment order, so checks and mutations of one command are ordered
+ * against each other and against every other tool call (edit/write tools sit at seq itself).
+ */
+function segmentPosition(seq: number, i: number, n: number): number {
+  return seq - 0.45 + (0.9 * (i + 0.5)) / Math.max(n, 1);
+}
+
+/** Which checks a shell command runs. Exported for the classifier tests. */
+export function classifyCommand(command: string): Classification {
+  return classifyInner(command, 0);
+}
+
+function object(v: unknown): JsonObject | null {
+  return v !== null && typeof v === "object" && !Array.isArray(v) ? (v as JsonObject) : null;
 }
 
 /** Outcome of a finished pi bash tool call; pi appends `Command exited with code N` on failure. */
@@ -548,7 +823,7 @@ export function summarizeNdjson(text: string): VerificationSummary {
   return t.summary();
 }
 
-// Standalone compatibility entry point: tsx verification-telemetry.ts <pi-events.ndjson>
+// Standalone compatibility entry point: tsx pi-verification-telemetry.ts <pi-events.ndjson>
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const args = process.argv.slice(2);
   if (args.length !== 1) {
