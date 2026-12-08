@@ -140,39 +140,3 @@ describe("runLmStudioInference — response_format forwarding (#166)", () => {
     }
   });
 });
-
-// INFER-556: the backend-answer hook releases an internal start lease only on an HTTP answer.
-describe("runLmStudioInference — backend answer hook", () => {
-  async function runFailing(error: unknown, onBackendAnswer: () => void) {
-    const createMock = vi.fn().mockRejectedValue(error);
-    vi.doMock("openai", () => ({
-      default: vi.fn().mockImplementation(function () {
-        return { chat: { completions: { create: createMock } } };
-      }),
-    }));
-    const { runLmStudioInference } = await import("../src/runner/lmstudio-client.js");
-    return runLmStudioInference("m", "p", { onBackendAnswer });
-  }
-  it("fires once the stream's response arrives", async () => {
-    const hook = vi.fn();
-    const { res } = await runWith({ onBackendAnswer: hook });
-    expect(res.ok).toBe(true);
-    expect(hook).toHaveBeenCalledTimes(1);
-  });
-  it("fires on an HTTP error status", async () => {
-    const hook = vi.fn();
-    const res = await runFailing(Object.assign(new Error("server error"), { status: 503 }), hook);
-    expect(res.ok).toBe(false);
-    expect(hook).toHaveBeenCalledTimes(1);
-  });
-  it("does not fire on a connection-level failure (ambiguous: the start may have been accepted)", async () => {
-    const hook = vi.fn();
-    const res = await runFailing(Object.assign(new Error("Connection error."), { status: undefined }), hook);
-    expect(res.ok).toBe(false);
-    expect(hook).not.toHaveBeenCalled();
-  });
-  it("a throwing hook cannot change the result", async () => {
-    const { res } = await runWith({ onBackendAnswer: () => { throw new Error("boom"); } });
-    expect(res.ok).toBe(true);
-  });
-});

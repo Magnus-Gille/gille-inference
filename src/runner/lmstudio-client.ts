@@ -3,6 +3,7 @@ import { performance } from 'node:perf_hooks';
 import type { InferenceOptions } from './openrouter-client.js';
 import type { LocalInferenceResult } from './local-client.js';
 import { currentTraceHeaders } from '../homeserver/tracing.js';
+import { failedBeforeSend, type StartLeaseHooks } from '../homeserver/host-memory-admission.js';
 
 /**
  * LM Studio inference client.
@@ -20,11 +21,32 @@ function getBaseUrl(): string {
   return process.env['LMSTUDIO_BASE_URL'] ?? DEFAULT_BASE_URL;
 }
 
-function createClient(): OpenAI {
-  return new OpenAI({
+function createClient(lease?: StartLeaseHooks): OpenAI {
+  const client = new OpenAI({
     baseURL: getBaseUrl(),
     apiKey: process.env['LMSTUDIO_API_KEY'] ?? 'lm-studio', // LM Studio ignores the key
+    // A leased call makes one attempt: an answer to a retry says nothing about an earlier attempt
+    // that may have reached llama-swap (Codex round 1 on #562). Explicit callers re-admit per retry.
+    ...(lease === undefined ? {} : { maxRetries: 0 }),
   });
+  if (lease !== undefined) {
+    // Report dispatch and answer at the transport, so the SDK's request construction and its read
+    // of an error body cannot shift them. fetchWithTimeout resolves when the headers arrive.
+    const send = client.fetchWithTimeout.bind(client);
+    client.fetchWithTimeout = async (url, init, ms, controller) => {
+      safeHook(() => lease.dispatched());
+      let response: Awaited<ReturnType<typeof send>>;
+      try {
+        response = await send(url, init, ms, controller);
+      } catch (err) {
+        if (failedBeforeSend(err)) safeHook(() => lease.answered());
+        throw err;
+      }
+      safeHook(() => lease.answered());
+      return response;
+    };
+  }
+  return client;
 }
 
 /** Check the LM Studio server is reachable and report the loaded model ids. */
@@ -41,10 +63,9 @@ export async function listLmStudioModels(): Promise<string[]> {
   }
 }
 
-/** Never lets a hook failure change the inference result. */
-function notifyAnswer(hook: (() => void) | undefined): void {
-  if (!hook) return;
-  try { hook(); } catch { /* a lease release must not fail the call */ }
+/** Never lets a lease hook failure change the inference result. */
+function safeHook(hook: () => void): void {
+  try { hook(); } catch { /* a lease hook must not fail the call */ }
 }
 
 export async function runLmStudioInference(
@@ -53,11 +74,13 @@ export async function runLmStudioInference(
   options: InferenceOptions & {
     signal?: AbortSignal;
     /**
-     * Called once the backend has answered over HTTP: when the streaming response's headers
-     * arrive, or when the call fails with an HTTP status. Not called for connection-level
-     * failures, which stay ambiguous (a start lease is then kept to its deadline, INFER-556).
+     * Start-lease hooks (INFER-556). When given, the call makes exactly one HTTP attempt (no SDK
+     * retries), marks dispatch immediately before the request leaves, and reports the answer when
+     * the response headers arrive (any status, before the body is read) or when the attempt failed
+     * before anything was sent. A connection that fails after sending stays ambiguous: the lease
+     * is then kept to its deadline.
      */
-    onBackendAnswer?: () => void;
+    startLease?: StartLeaseHooks;
   } = {}
 ): Promise<LocalInferenceResult> {
   const { systemPrompt, maxTokens = 4096, temperature = 0.0, responseFormat } = options;
@@ -69,7 +92,7 @@ export async function runLmStudioInference(
   const minP = options.minP;
   const effectiveTemp = temperature <= 0 ? 0.6 : temperature;
 
-  const client = createClient();
+  const client = createClient(options.startLease);
 
   const messages: OpenAI.Chat.ChatCompletionMessageParam[] = [];
   if (systemPrompt) {
@@ -108,7 +131,6 @@ export async function runLmStudioInference(
       options.signal || Object.keys(traceHeaders).length > 0
         ? { signal: options.signal, headers: traceHeaders }
         : undefined);
-    notifyAnswer(options.onBackendAnswer);
 
     let promptTokens = 0;
     let completionTokens = 0;
@@ -188,8 +210,6 @@ export async function runLmStudioInference(
       truncated: false,
     };
   } catch (err) {
-    // An HTTP status (APIError) proves the backend answered. A connection error has none.
-    if (typeof (err as { status?: unknown } | null)?.status === 'number') notifyAnswer(options.onBackendAnswer);
     if (err instanceof Error) return { ok: false, error: `LM Studio error: ${err.message}` };
     return { ok: false, error: String(err) };
   }

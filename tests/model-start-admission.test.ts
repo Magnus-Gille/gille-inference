@@ -149,23 +149,24 @@ describe("startLeaseGuard", () => {
     const leases = new StartLeaseRegistry();
     return { leases, lease: leases.acquire("a", 60_000) };
   }
-  it("settle before dispatch releases (cancel or throw between admission and the call)", () => {
+  it("settle before dispatch releases (cancel, thrown setup, or a request that was never built)", () => {
     const h = held();
     startLeaseGuard(h.lease).settle();
     expect(h.leases.size).toBe(0);
   });
-  it("after dispatch, settle keeps the lease and the backend answer releases it", () => {
+  it("after dispatch, settle keeps the lease and the answer releases it", () => {
     const h = held();
     const guard = startLeaseGuard(h.lease);
-    const answered = guard.dispatch();
+    guard.hooks!.dispatched();
     guard.settle();
     expect(h.leases.size).toBe(1);
-    answered();
+    guard.hooks!.answered();
     expect(h.leases.size).toBe(0);
   });
-  it("tolerates a missing lease (no admission wired)", () => {
-    const guard = startLeaseGuard(undefined);
-    guard.dispatch()();
-    guard.settle();
+  it("gives no hooks without a real lease, so the transport keeps its retries", () => {
+    expect(startLeaseGuard(undefined).hooks).toBeUndefined();
+    expect(startLeaseGuard(null).hooks).toBeUndefined();
+    expect(startLeaseGuard(NO_START_LEASE).hooks).toBeUndefined();
+    startLeaseGuard(undefined).settle();
   });
 });

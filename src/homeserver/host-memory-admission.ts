@@ -971,22 +971,43 @@ export function createModelStartAdmission(
 }
 
 /**
+ * Transport-level hooks for a leased backend call (INFER-556). The transport calls `dispatched()`
+ * immediately before a request can leave the process, and `answered()` when the backend's HTTP
+ * response headers arrive (any status) or when the attempt failed in a way that proves nothing was
+ * sent. A transport that receives these hooks must make at most one attempt: an answer to a retry
+ * says nothing about an earlier attempt that may have reached llama-swap (Codex round 1 on #562).
+ */
+export interface StartLeaseHooks {
+  dispatched(): void;
+  answered(): void;
+}
+
+/**
  * Lease handling for an internal start (INFER-556), the internal-caller counterpart of
- * dispatchHoldingLease. Call `dispatch()` in the argument list of the backend call itself: it marks
- * the request as sent and returns the hook to pass as the backend-answer callback, which releases
- * the lease when the HTTP answer arrives. Call `settle()` in a `finally`: it releases the lease when
- * the caller left before dispatch (cancel, refusal of a later check, thrown setup), and otherwise
- * leaves it to the answer hook or to its deadline, because a sent request whose answer never came
- * may already have started the model.
+ * dispatchHoldingLease. Pass `hooks` to the backend call's transport; it is undefined when there is
+ * no real lease (admission off or not wired), so the caller's transport keeps its normal retries.
+ * Call `settle()` in a `finally`: it releases the lease when nothing was dispatched (cancel, thrown
+ * setup, a request that could not even be built) and otherwise leaves it to `answered()` or to its
+ * deadline, because a sent request whose answer never came may already have started the model.
  */
 export function startLeaseGuard(lease: StartLease | null | undefined): {
-  dispatch: () => () => void;
+  hooks: StartLeaseHooks | undefined;
   settle: () => void;
 } {
+  if (lease === null || lease === undefined || lease === NO_START_LEASE) {
+    return { hooks: undefined, settle: () => {} };
+  }
   let dispatched = false;
-  const release = (): void => { lease?.release(); };
   return {
-    dispatch: () => { dispatched = true; return release; },
-    settle: () => { if (!dispatched) release(); },
+    hooks: {
+      dispatched: () => { dispatched = true; },
+      answered: () => { lease.release(); },
+    },
+    settle: () => { if (!dispatched) lease.release(); },
   };
+}
+
+/** True when a failed request provably never reached the backend (exported for transports). */
+export function failedBeforeSend(err: unknown): boolean {
+  return provenNotSent(err);
 }

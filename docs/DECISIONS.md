@@ -256,13 +256,18 @@ gap" above. `ModelStartAdmission` now resolves to the `StartLease` (a shared no-
 mode) and still throws `HostMemoryAdmissionError` on an enforced refusal. The lease follows the same
 rules as a forwarded request's:
 
-- **Released on the backend's HTTP answer.** `runLmStudioInference` takes an `onBackendAnswer`
-  hook, fired when the streaming response arrives or the call fails with an HTTP status. A
-  connection-level failure fires nothing and keeps the lease to its deadline, because with the SDK's
-  retries an earlier attempt may have reached llama-swap.
-- **Released when leaving before dispatch.** `startLeaseGuard` marks dispatch in the backend call's
-  own argument list; its `settle()` (in `finally`) releases only if nothing was sent. That covers a
-  cancel after admission, a thrown setup step and the code-loop deadline wrapper.
+- **Released on the backend's HTTP answer, reported at the transport.** `runLmStudioInference`
+  takes `startLease` hooks and wraps the SDK's `fetchWithTimeout`: `dispatched()` right before the
+  request leaves, `answered()` when the response headers arrive (any status, before the SDK reads an
+  error body) or when the attempt failed provably before sending. A connection that fails after
+  sending fires nothing and keeps the lease to its deadline.
+- **One attempt per lease.** A leased call sets `maxRetries: 0`: an answer to an SDK retry says
+  nothing about an earlier attempt that may have reached llama-swap. Callers that retry (the
+  orchestrator's format retry) re-admit and take a fresh lease per attempt. Without a real lease
+  (admission off) the SDK keeps its retries.
+- **Released when nothing was dispatched.** `startLeaseGuard(lease).settle()` (in `finally`)
+  releases unless the transport marked dispatch. That covers a cancel after admission, a thrown
+  setup step, a request the SDK could not build, and the code-loop deadline wrapper.
 - **The deadline is the caller's own timeout plus 30 s** (`callTimeoutMs` option): the shadow lane,
   disagreement gate and review cascade have timeouts of their own, and a shared TTL shorter than the
   call would bring back the fixed-TTL bug.
@@ -271,7 +276,11 @@ rules as a forwarded request's:
   every engine turn reaches the gateway through the relay and holds the forwarded request's lease.
 
 WHY NOT a lease that only expires: a failed start would then refuse unrelated starts for the whole
-timeout (rejected above). WHY NOT release on `ready`: round 11. WHY NOT a run-long code-loop lease:
+timeout (rejected above). WHY NOT keep SDK retries and release on any answer (Codex round 1 on
+#562): after a reset the retry's answer released the lease while the first attempt could still be
+starting its model, and a competing start reported `fits`. WHY NOT mark dispatch in the caller's
+argument list (first version): the SDK can fail before sending, which then held the lease to its
+deadline. WHY NOT release on `ready`: round 11. WHY NOT a run-long code-loop lease:
 runs last far longer than one call, so it would either be suppressed (model `ready`) or falsely
 debit an evicted model, and it duplicates the per-turn leases. WHY NOT return the runner's raw error
 so callers can classify pre-send failures: unsound with SDK retries, and it would put error objects

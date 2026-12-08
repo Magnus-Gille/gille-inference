@@ -3270,7 +3270,7 @@ function scheduleReviewCascadeAfterDelegate(
             temperature: 0,
             responseFormat: { type: "json_object" },
             signal: call.signal,
-            onBackendAnswer: guard.dispatch(),
+            startLease: guard.hooks,
           });
           if (signal.aborted) return { ok: false, cancelled: true, latencyMs: result.durationMs };
           return result.ok

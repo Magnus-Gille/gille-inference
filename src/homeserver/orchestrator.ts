@@ -334,7 +334,7 @@ function maybeScheduleEscalationShadow(
             ...sampling,
             responseFormat,
             signal: controller.signal,
-            onBackendAnswer: lease.dispatch(),
+            startLease: lease.hooks,
           });
           if (signal?.aborted) return { ok: false, cancelled: true };
           if (timedOut) return { ok: false, error: `timeout after ${laneCfg.timeoutMs}ms` };
@@ -517,7 +517,7 @@ async function runSecondaryInference(
       // itself trip the harmony 500, and should be graded on the same output shape.
       responseFormat,
       signal: controller.signal,
-      onBackendAnswer: lease.dispatch(),
+      startLease: lease.hooks,
     });
     // Mirror the primary path: a response that finished only because the abort raced its
     // completion is over-budget/possibly-truncated — never let it drive a gate decision.
@@ -936,7 +936,7 @@ async function delegateImpl(
                 ...sampling,
                 responseFormat,
                 signal: controller.signal,
-                onBackendAnswer: lease.dispatch(),
+                startLease: lease.hooks,
               });
         } catch (err) {
           // runLmStudioInference catches its own errors, but if an abort (or anything else)
