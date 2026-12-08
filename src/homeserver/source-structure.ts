@@ -396,8 +396,8 @@ export function armConstructs(tokens: CppTokens, arm: TokenRange, className: str
  * Body ranges of `struct|class <name> ... { ... }` definitions (not forward declarations), or
  * null when a head names the type in a form this allowlist cannot classify (Codex r13): a
  * template specialization, or a base clause other than plain access specifiers and qualified
- * names. Attributes and qualifiers before the name are skipped, so `struct [[x]] ns::X {` still
- * counts as a definition. Any other `struct|class X` (`const struct X &d`, `struct X *p`,
+ * names, a qualified name (`ns::X {`), a definition that is not at file scope, or a body that
+ * never closes. Attributes before the name are skipped. Any other `struct|class X` (`const struct X &d`, `struct X *p`,
  * `struct X d{}`) is an elaborated type use, not a body.
  */
 const CLASS_ATTRIBUTE_HEADS = new Set(["alignas", "__attribute__", "__declspec"]);
@@ -406,27 +406,34 @@ const SIMPLE_BASE_TOKENS = new Set(["public", "protected", "private", "virtual",
 export function cppClassBodies(tokens: Token[], name: string): TokenRange[] | null {
   const bodies: TokenRange[] = [];
   const skipBalanced = (j: number): number => {
-    // tokens[j] is an opener; return the index after its matching closer.
+    // tokens[j] is an opener; return the index after its matching closer, or -1 when it never closes.
     let depth = 0;
     for (; j < tokens.length; j++) {
       if (OPENERS.has(tokens[j]!.text)) depth++;
       else if (CLOSERS.has(tokens[j]!.text) && --depth === 0) return j + 1;
     }
-    return tokens.length;
+    return -1;
   };
+  let braceDepth = 0;
   for (let k = 0; k + 1 < tokens.length; k++) {
-    if (!(tokens[k]!.text === "struct" || tokens[k]!.text === "class")) continue;
+    const text = tokens[k]!.text;
+    if (text === "{") braceDepth++;
+    else if (text === "}") braceDepth--;
+    if (!(text === "struct" || text === "class")) continue;
     let j = k + 1;
     for (;;) {
       const t = tokens[j]?.text;
       if (t === "[" && tokens[j + 1]?.text === "[") j = skipBalanced(j);
       else if (t !== undefined && CLASS_ATTRIBUTE_HEADS.has(t) && tokens[j + 1]?.text === "(") j = skipBalanced(j + 1);
       else break;
+      if (j < 0) return null;
     }
+    const nameStart = j;
     if (tokens[j]?.text === "::") j++;
     if (tokens[j]?.kind !== "name") continue;
     while (tokens[j + 1]?.text === "::" && tokens[j + 2]?.kind === "name") j += 2;
     if (tokens[j]!.text !== name) continue;
+    const qualified = j !== nameStart;
     j++;
     if (tokens[j]?.text === "final") j++;
     const next = tokens[j]?.text;
@@ -439,7 +446,13 @@ export function cppClassBodies(tokens: Token[], name: string): TokenRange[] | nu
       }
     } else if (next !== "{") continue;
     if (tokens[j]?.text !== "{") return null;
-    bodies.push({ start: j + 1, end: skipBalanced(j) - 1 });
+    // Codex r14: only an unqualified definition at file scope is the type the factory constructs
+    // (`other::X` or a definition inside a namespace or function may be a different type), and only
+    // a body whose closing brace exists is a definition.
+    if (qualified || braceDepth !== 0) return null;
+    const after = skipBalanced(j);
+    if (after < 0) return null;
+    bodies.push({ start: j + 1, end: after - 1 });
     if (bodies.length > 1) return bodies; // callers require exactly one; stop scanning early
   }
   return bodies;
@@ -764,8 +777,6 @@ function assignmentChain(tokens: Token[], start: number): AssignmentChain {
 
 /** Methods that only read a mapping. */
 const PYTHON_READ_METHODS = new Set(["keys", "values", "items", "get", "copy"]);
-/** Builtins that only read their single argument. */
-const PYTHON_READ_BUILTINS = new Set(["len", "sorted", "set", "frozenset", "list", "tuple", "dict", "iter", "bool"]);
 
 function isStatementEnd(t: Token | undefined): boolean {
   return t === undefined || t.text === "\n" || t.text === ";";
@@ -797,12 +808,10 @@ function isClassifiedRead(tokens: Token[], k: number): boolean {
     const after = tokens[k + 4];
     return !["[", ".", "("].includes(after?.text ?? "") && !isAssignOp(after);
   }
-  if (next === "(") return false;
-  if (prev === "in") return true;
-  if (prev === "for" && next === "in") return true; // a loop target; its own later uses are tracked
-  if (next === "in" || (next === "not" && tokens[k + 2]?.text === "in")) return true; // membership operand
-  if (next === "==" || next === "!=" || prev === "==" || prev === "!=") return true; // equality operand
-  return prev === "(" && next === ")" && PYTHON_READ_BUILTINS.has(tokens[k - 2]?.text ?? "") && tokens[k - 3]?.text !== ".";
+  // Membership or iteration (`k in X`, `for k in X`) runs the dict's own __contains__/__iter__.
+  // Nothing else is a read (Codex r14): not a call argument (a builtin's name can be rebound), not a
+  // comparison operand (__eq__ can return its operand), not the left of `in`.
+  return prev === "in" && next !== "(";
 }
 
 /** True when every assignment target before token `k` on the chain's line is a plain name. */

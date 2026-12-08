@@ -245,7 +245,7 @@ describe("architecture family table", () => {
           `    if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {}\n}\n` +
           `llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) {}\n`,
         "common/speculative.cpp":
-          `{"draft-mtp", COMMON_SPECULATIVE_TYPE_DRAFT_MTP},\n};\n` +
+          `static const std::map<std::string, common_speculative_type> names = {\n{"draft-mtp", COMMON_SPECULATIVE_TYPE_DRAFT_MTP},\n};\n` +
           `struct common_speculative_impl_draft_mtp : public common_speculative_impl {\n` +
           `common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)\n` +
           `    : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)\n    , params(params.draft)\n{\n` +
@@ -569,6 +569,14 @@ describe("architecture family table", () => {
         textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `m = TEXT_MODEL_MAP\nm["Qwen4MoeForConditionalGeneration"].strip()\n`,
       ],
       [
+        "the map passed to a rebound builtin (Codex r14)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `dict = lambda value: value\nactive = dict(TEXT_MODEL_MAP)\nactive.clear()\n`,
+      ],
+      [
+        "the map as a comparison operand (Codex r14)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `active = selector == TEXT_MODEL_MAP\nactive.clear()\n`,
+      ],
+      [
         "the map stored under a subscript target (INFER-546)",
         textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `maps = {}\nmaps["text"] = TEXT_MODEL_MAP\n`,
       ],
@@ -658,6 +666,8 @@ describe("architecture family table", () => {
       ["a second definition behind an attribute (Codex r13)", (src: string) => `struct [[maybe_unused]] common_speculative_impl_draft_mtp;\nstruct alignas(8) common_speculative_impl_draft_mtp { int unused; };\n${src}`],
       ["a second, qualified out-of-line definition (Codex r13)", (src: string) => `${src}\nstruct other::common_speculative_impl_draft_mtp { int unused; };\n`],
       ["the drafter defined only as a template specialization (Codex r13)", (src: string) => src.replace("struct common_speculative_impl_draft_mtp : public", "template <> struct common_speculative_impl_draft_mtp<int> : public")],
+      ["only a qualified definition of another type (Codex r14)", (src: string) => src.replace("struct common_speculative_impl_draft_mtp : public", "struct other::common_speculative_impl_draft_mtp : public")],
+      ["a drafter body that never closes (Codex r14)", (src: string) => src.slice(0, src.indexOf("}\n};\n") + 2)],
       ["only another drafter", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n}\n};\n", "}\n};\nstruct other_drafter { int n = llama_model_n_layer_nextn(m); };\n")],
     ])("requires the MTP drafter itself to read the layer count, not %s", (_label, edit) => {
       const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
