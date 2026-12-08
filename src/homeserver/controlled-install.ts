@@ -32,7 +32,8 @@ export const controlledInstallPlanSchema = z.object({
 });
 export type ControlledInstallPlan = z.infer<typeof controlledInstallPlanSchema>;
 
-export const controlledInstallObservationSchema = z.object({
+/** Unrefined base shape; Zod 4 forbids `.omit()`/`.extend()` on refined objects, so derive from this. */
+export const controlledInstallObservationBaseSchema = z.object({
   observedAt: z.string().datetime(), source: z.literal("host-probe-v1"),
   releaseSha: sha, inputsSha256: digest,
   residentModels: z.array(z.string().regex(/^[a-zA-Z0-9._/-]{1,128}$/)).max(256),
@@ -48,7 +49,8 @@ export const controlledInstallObservationSchema = z.object({
     invocationId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/), restarts: count,
   }).strict()).min(1).max(128),
   maintenanceActive: z.boolean().nullable(),
-}).strict().superRefine((observation, ctx) => {
+}).strict();
+export const controlledInstallObservationSchema = controlledInstallObservationBaseSchema.superRefine((observation, ctx) => {
   for (const values of [observation.residentModels, observation.protectedServices.map(s => s.unit)]) {
     if (new Set(values).size !== values.length) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: "duplicate inventory item" });
