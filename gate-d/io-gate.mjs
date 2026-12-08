@@ -15,9 +15,8 @@
 // Usage: node io-gate.mjs <TOOLCHAIN_NODE_MODULES> <SEED_REPO> <WORKDIR>
 // Exit 0 = clean, 1 = violations (printed), 2 = bad arguments.
 import { readFileSync, readdirSync, lstatSync, existsSync, realpathSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
-import ts from "typescript";
 
 const [toolchain, seed, work] = process.argv.slice(2);
 if (!toolchain || !seed || !work) {
@@ -28,6 +27,19 @@ if (!toolchain || !seed || !work) {
 const localToolchain = fileURLToPath(new URL("../node_modules", import.meta.url));
 if (realpathSync(toolchain) !== realpathSync(localToolchain)) {
   console.error("io-gate.mjs: toolchain must match the verifier installation");
+  process.exit(2);
+}
+// Load the compiler from exactly that installation. A bare `import "typescript"` would resolve a
+// nearer copy first (e.g. gate-d/node_modules/typescript), which the check above would not see.
+const tsRoot = path.join(realpathSync(localToolchain), "typescript");
+let ts;
+try {
+  const pkg = JSON.parse(readFileSync(path.join(tsRoot, "package.json"), "utf8"));
+  const entry = realpathSync(path.resolve(tsRoot, typeof pkg.main === "string" ? pkg.main : "index.js"));
+  if (!entry.startsWith(realpathSync(tsRoot) + path.sep)) throw new Error("entry outside the package");
+  ts = (await import(pathToFileURL(entry).href)).default;
+} catch (error) {
+  console.error(`io-gate.mjs: cannot load typescript from the verifier installation: ${error instanceof Error ? error.message : String(error)}`);
   process.exit(2);
 }
 

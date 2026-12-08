@@ -490,3 +490,34 @@ test("INFER-550: export of an unsafe variable; read-only lookups are not edits",
   assert.deepEqual(kindsOf("export PATH=/tmp/fake:$PATH && tsc --noEmit"), []);
   for (const c of ["pgrep -f node", "man rm", "fd node"]) assert.equal(classifyCommand(c).mutates, false, c);
 });
+
+test("wrapper operands: expansions, --, attached values, validation and env option order (Codex on #565)", () => {
+  const cases: Array<[string, string[]]> = [
+    // An expanding operand can change what runs: no credit.
+    ["env -C $DEST npm test", []],
+    ["npx -p $PKG tsc --noEmit", []],
+    ["npx --package=$PKG tsc --noEmit", []],
+    ["timeout -k $K 60 npm test", []],
+    // `--` ends wrapper options.
+    ["env -C /tmp -- npm test", ["tests"]],
+    ["nice --adjustment 5 -- npm test", ["tests"]],
+    ["timeout -sKILL -- 60 npm test", ["tests"]],
+    // Attached values.
+    ["env -C/tmp npm test", ["tests"]],
+    ["npx -p=typescript tsc --noEmit", ["typecheck"]],
+    ["npx -w=pkg tsc --noEmit", ["typecheck"]],
+    ["nice -n5 npm test", ["tests"]],
+    ["nice -5 npm test", ["tests"]],
+    ["timeout --kill-after=5 --signal=TERM 60 npm test", ["tests"]],
+    // Invalid values make the wrapper exit before the command runs.
+    ["nice --adjustment nope npm test", []],
+    ["timeout -kbogus 60 npm test", []],
+    ["timeout -s KILL nope npm test", []],
+    ["timeout 60", []],
+    // env stops reading options at the first assignment.
+    ["env CI=1 -C /tmp npm test", []],
+    ["env -C /tmp CI=1 npm test", ["tests"]],
+    ["env -C /tmp NODE_OPTIONS=--x npm test", []],
+  ];
+  for (const [command, expected] of cases) assert.deepEqual(classifyCommand(command).kinds, expected, command);
+});

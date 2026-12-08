@@ -855,6 +855,25 @@ it("requires the I/O gate's own TypeScript installation", () => {
   expect(r.stderr).toContain("toolchain must match the verifier installation");
 });
 
+it("loads TypeScript from the validated toolchain, not a nearer shadowing copy (Codex on #565)", () => {
+  const repo = tmp("gd-ext-shadow-");
+  mkdirSync(join(repo, "gate-d", "node_modules", "typescript"), { recursive: true });
+  cpSync(join(REAL_ROOT, "gate-d", "io-gate.mjs"), join(repo, "gate-d", "io-gate.mjs"));
+  symlinkSync(join(REAL_ROOT, "node_modules"), join(repo, "node_modules"));
+  const shadow = join(repo, "gate-d", "node_modules", "typescript");
+  writeFileSync(join(shadow, "package.json"), JSON.stringify({ name: "typescript", main: "index.js", type: "commonjs" }));
+  writeFileSync(join(shadow, "index.js"), "throw new Error('shadowing typescript loaded');\n");
+  const seed = tmp("gd-ext-shadow-seed-");
+  const work = tmp("gd-ext-shadow-work-");
+  mkdirSync(join(work, "src"));
+  writeFileSync(join(work, "src", "a.ts"), "export const a = 1;\n");
+  const r = spawnSync(process.execPath, [join(repo, "gate-d", "io-gate.mjs"), join(repo, "node_modules"), seed, work], {
+    encoding: "utf8",
+  });
+  expect(r.stderr).not.toContain("shadowing typescript loaded");
+  expect(r.status, r.stderr).toBe(0);
+});
+
 describe("scripts/gate-d-code-loop.py external task root (INFER-521)", { timeout: 60_000 }, () => {
   function codeLoop(repo: string, args: string[], env: Record<string, string> = {}) {
     cpSync(join(REAL_ROOT, "scripts", "gate-d-code-loop.py"), join(repo, "scripts", "gate-d-code-loop.py"));
