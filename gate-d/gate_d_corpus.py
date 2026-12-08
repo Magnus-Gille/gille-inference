@@ -321,6 +321,9 @@ def verify_external_task(root: Path, manifest: dict[str, Any], task_id: str,
     edit_targets = meta.get("edit")
     if not isinstance(edit_targets, list) or not all(isinstance(e, str) for e in edit_targets):
         raise ExternalCorpusError(f"task {task_id} meta.json 'edit' must be a list of paths")
+    # A hidden oracle's destination joins the allowlist as one path (Codex review of #552).
+    if meta.get("hiddenOracle") and meta.get("oracleCmd") and not isinstance(meta.get("oracleCmd"), str):
+        raise ExternalCorpusError(f"task {task_id} meta.json 'oracleCmd' must be a path")
     if meta.get("corpusRevision") != manifest["corpusRevision"]:
         raise ExternalCorpusError(
             f"task {task_id} meta.json corpusRevision {meta.get('corpusRevision')!r} "

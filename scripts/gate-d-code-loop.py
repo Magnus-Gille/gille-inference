@@ -361,6 +361,18 @@ if external and not hardening_works():
           "take effect on this node, or the checkout path holds whitespace or quotes; refusing to run",
           file=sys.stderr)
     raise SystemExit(3)
+if external:
+    # The I/O gate's own setup checks once, before any remote work (Codex review of #552).
+    with tempfile.TemporaryDirectory() as empty:
+        try:
+            probe = subprocess.run(["node", IO_GATE, os.path.join(REPO, "node_modules"), empty, empty],
+                                   capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL, env=CHILD_ENV)
+            probe_error = None if probe.returncode == 0 else (probe.stderr or "")[:300]
+        except (OSError, subprocess.SubprocessError) as error:
+            probe_error = str(error)
+    if probe_error is not None:
+        print(f"error: the R3-io gate cannot run on this checkout: {probe_error}", file=sys.stderr)
+        raise SystemExit(3)
 done = set()
 if os.path.exists(RESULTS):
     with open(RESULTS) as f:

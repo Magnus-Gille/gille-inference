@@ -222,6 +222,12 @@ process.exit(codegen || typeof fetch !== "undefined" || typeof WebSocket !== "un
     echo "error: the grading hardening (no code generation from strings, no network globals) does not take effect with $(node --version 2>/dev/null || echo 'this node'); refusing to run" >&2
     rm -rf "$PROBE_HOME"; exit 3
   fi
+  # The I/O gate's own setup checks (pinned toolchain, the helpers' compiler) once, before any arm
+  # spends inference on tasks that could not be graded (Codex review of #552).
+  if ! node "$ROOT/io-gate.mjs" "$REPO_ROOT/node_modules" "$PROBE_HOME" "$PROBE_HOME" </dev/null >/dev/null 2>"$PROBE_HOME/io.err"; then
+    echo "error: the R3-io gate cannot run on this checkout: $(head -c 300 "$PROBE_HOME/io.err")" >&2
+    rm -rf "$PROBE_HOME"; exit 3
+  fi
   rm -rf "$PROBE_HOME"
 fi
 OUT="${GATE_D_OUT:-$REPO_ROOT/data/gate-d-results.jsonl}"; mkdir -p "$(dirname "$OUT")"

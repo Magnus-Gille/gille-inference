@@ -38,15 +38,6 @@ for (const [label, dir] of [["seed repo", seed], ["workdir", work]]) {
     setupError(`${label} ${dir} is unreadable (${error instanceof Error ? error.message : error})`);
   }
 }
-// A node_modules beside the verifier would give check.sh's helpers (bare `typescript` imports) a
-// different compiler than this gate loads: refuse that layout before any grading (Codex review of #552).
-try {
-  if (statSync(fileURLToPath(new URL("./node_modules", import.meta.url)), { throwIfNoEntry: false })) {
-    setupError("a node_modules beside the verifier would shadow the pinned toolchain for check.sh's helpers");
-  }
-} catch (error) {
-  setupError(`cannot inspect the verifier directory (${error instanceof Error ? error.message : error})`);
-}
 let TOOLCHAIN;
 try {
   TOOLCHAIN = realpathSync(toolchain);
@@ -62,6 +53,24 @@ try {
 // check above proved is the caller's toolchain, so the repository's module-graph audit can resolve it
 // (tests/code-health-unused-graph.test.mjs). Why not createRequire or a computed file URL: the audit
 // cannot resolve either. The package's own "main" must name that same entry, or the setup is refused.
+// check.sh's helpers beside this file import `typescript` by bare name. Walk Node's lookup from here
+// (gate-d/node_modules, then each parent's) and require that the first typescript package found is the
+// validated one, so a nested compiler cannot grade differently, while an empty or unrelated nested
+// node_modules is harmless (Codex reviews of #552).
+try {
+  const wanted = realpathSync(path.join(TOOLCHAIN, "typescript"));
+  let found = null;
+  for (let dir = path.dirname(fileURLToPath(import.meta.url)); ; dir = path.dirname(dir)) {
+    const candidate = path.join(dir, "node_modules", "typescript");
+    if (statSync(path.join(candidate, "package.json"), { throwIfNoEntry: false })) { found = realpathSync(candidate); break; }
+    if (path.dirname(dir) === dir) break;
+  }
+  if (found !== wanted) {
+    setupError(`check.sh's helpers would load typescript from ${found ?? "nowhere"}, not the pinned ${wanted}`);
+  }
+} catch (error) {
+  setupError(`cannot resolve the helpers' typescript (${error instanceof Error ? error.message : error})`);
+}
 let ts;
 try {
   const tsDir = path.join(TOOLCHAIN, "typescript");
