@@ -409,6 +409,37 @@ describe("generic client entry points cannot bypass the guard", () => {
     expect(s.calls).toEqual([]);
   });
 
+  it("refuses a plain wrapper whose toJSON turns it into a batch of calls (Codex r13)", async () => {
+    const s = stub({ advertised: true, echo: true });
+    const envelope = { toJSON: () => [{ jsonrpc: "2.0", id: 7, method: "tools/call",
+      params: { name: "ask_batch", arguments: { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" } } }] };
+    await expect((await client(s)).rpc(envelope as unknown as Record<string, unknown>)).rejects.toMatchObject({ code: "invalid_input" });
+    expect(s.calls).toEqual([]);
+  });
+
+  it("gives a fixed diagnostic when a proxy trap throws during the envelope check (Codex r13)", async () => {
+    const s = stub({ advertised: true, echo: true });
+    const envelope = new Proxy({}, { getPrototypeOf: () => { throw new Error(CANARY); } });
+    const error = await (await client(s)).rpc(envelope).then(() => null, (e: unknown) => e as { code?: string; message?: string });
+    expect(error).toMatchObject({ code: "invalid_input" });
+    expect(String(error?.message)).not.toContain(CANARY);
+    expect(s.calls).toEqual([]);
+  });
+
+  it("restores the request id on a null-id parse error for an ordinary call too (Codex r13)", async () => {
+    const s = stub({ advertised: true, echo: false, batchRpcError: { code: -32700, message: "Parse error" }, rpcErrorId: null });
+    const out = await (await client(s)).rpc({ jsonrpc: "2.0", id: 9, method: "tools/call",
+      params: { name: "ask_batch", arguments: { tasks: [{ model: "m1", prompt: "x" }] } } });
+    expect(out).toMatchObject({ id: 9, error: { code: -32700 } });
+  });
+
+  it("keeps a rebuilt refusal's id inside the redaction boundary (Codex r13)", async () => {
+    const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
+    const s = stub({ advertised: true, echo: false, batchRefusal: "invalid_request" });
+    const out = await (await client(s)).rpc({ jsonrpc: "2.0", id: `id-${SECRET}`, method: "tools/call", params: { name: "ask_batch", arguments: args } });
+    expect(JSON.stringify(out)).not.toContain(SECRET);
+  });
+
   it("hands on only the validated fields of a not-run batch refusal (Codex r10)", async () => {
     const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
     const s = stub({ advertised: true, echo: false, batchRefusal: "invalid_request", envelopeExtra: { data: "leftover" } });

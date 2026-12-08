@@ -1178,7 +1178,7 @@ function isBareRpcError(error) {
  * is let through (a pre-dispatch refusal) is rebuilt from the validated fields only, so nothing
  * else the gateway put in the envelope or result can come along (INFER-533).
  */
-function assertContentSuppressionConfirmed(toolName, response, requestId) {
+function assertContentSuppressionConfirmed(toolName, response) {
   // A bare pre-dispatch JSON-RPC error (parse error, invalid request, method not found; only a code
   // and a message, as the gateway sends them) carries no content. Any other error, or one with
   // anything else such as `data`, could follow or carry results of tasks that ran, so it is
@@ -1187,7 +1187,7 @@ function assertContentSuppressionConfirmed(toolName, response, requestId) {
   if (response && typeof response === "object" && "error" in response && response.error) {
     if (isBareRpcError(response.error)) {
       // The message is fixed by code, never copied: the gateway's text is unconfirmed content.
-      return { jsonrpc: "2.0", id: requestId, error: { code: response.error.code, message: PRE_DISPATCH_RPC_CODES.get(response.error.code) } };
+      return { jsonrpc: "2.0", id: response.id, error: { code: response.error.code, message: PRE_DISPATCH_RPC_CODES.get(response.error.code) } };
     }
     throw new M5ClientError("content_capture_unconfirmed", "The gateway did not confirm content_capture suppression.");
   }
@@ -1210,7 +1210,7 @@ function assertContentSuppressionConfirmed(toolName, response, requestId) {
       && typeof result.content[0].text === "string") {
       return {
         jsonrpc: "2.0",
-        id: requestId,
+        id: response.id,
         result: {
           // Fixed text by code, never the gateway's own text (unconfirmed content).
           content: [{ type: "text", text: `ask_batch was refused before any task ran (${result._meta.m5_code}).` }],
@@ -1876,6 +1876,9 @@ export async function createM5Client({
           "The MCP gateway returned a malformed JSON-RPC envelope.",
         );
       }
+      // A permitted id-null error answers this request: restore its id so the caller (the stdio
+      // bridge in particular) can correlate it. Done before redaction, which covers the id too.
+      if (nullIdAllowed && message.id !== undefined && message.id !== null) parsed.id = message.id;
       return redactValue(parsed, secrets);
     } catch (error) {
       // The tailnet layer applies only before response headers: a reset
@@ -2114,18 +2117,23 @@ export async function createM5Client({
     // opt-out tools/call during an await must not reach the wire unchecked. A failure while
     // reading or serializing the caller's object (a throwing getter or toJSON, a cycle) gets a
     // fixed diagnostic: its own message may carry request content.
-    // Only a plain object is accepted as an envelope: a function or class instance could
-    // serialize (toJSON) to a different message than the one inspected.
-    if (original === null || typeof original !== "object" || Array.isArray(original)
-      || ![Object.prototype, null].includes(Object.getPrototypeOf(original))) {
-      throw new M5ClientError("invalid_input", "A JSON-RPC request must be a plain object; nothing was sent.");
-    }
+    // One guarded boundary for everything read from the caller (INFER-533): the envelope must be
+    // a plain object, and so must its serialized snapshot (a toJSON may turn it into an array or
+    // another call). Anything thrown inside that is not the guard's own error, including from a
+    // proxy trap, a getter or a toJSON, becomes a fixed diagnostic.
     let requested;
     let message;
     let captureTool;
     try {
+      if (original === null || typeof original !== "object" || Array.isArray(original)
+        || ![Object.prototype, null].includes(Object.getPrototypeOf(original))) {
+        throw guardError("A JSON-RPC request must be a plain object; nothing was sent.");
+      }
       requested = contentCaptureToolCall(original);
       message = JSON.parse(JSON.stringify(original));
+      if (message === null || typeof message !== "object" || Array.isArray(message)) {
+        throw guardError("A JSON-RPC request must serialize to a single object; nothing was sent.");
+      }
       captureTool = contentCaptureToolCall(message);
     } catch (error) {
       if (GUARD_ERRORS.has(error)) throw error;
@@ -2140,7 +2148,7 @@ export async function createM5Client({
     }
     if (captureTool !== null && !preflighted) await requireContentCaptureSupport(captureTool);
     const response = await request(message);
-    return captureTool === null ? response : assertContentSuppressionConfirmed(captureTool, response, message.id);
+    return captureTool === null ? response : assertContentSuppressionConfirmed(captureTool, response);
   }
 
   async function callToolResponse(name, args, options = {}) {
