@@ -395,17 +395,15 @@ export function armConstructs(tokens: CppTokens, arm: TokenRange, className: str
 /**
  * Body ranges of `struct|class <name> ... { ... }` definitions (not forward declarations).
  */
-const CLASS_HEAD_PRECEDERS = new Set([";", "{", "}", ">", ":"]);
 const CLASS_HEAD_BREAKERS = new Set(["(", ")", "&", "*", "=", "&&"]);
 
 export function cppClassBodies(tokens: Token[], name: string): TokenRange[] {
   const bodies: TokenRange[] = [];
   for (let k = 0; k + 1 < tokens.length; k++) {
     if (!(tokens[k]!.text === "struct" || tokens[k]!.text === "class") || tokens[k + 1]!.text !== name) continue;
-    // Only a real class head counts: an elaborated type in a parameter list, a cast or a
-    // declaration such as `const struct X &d) {` is not a class body.
-    const before = k > 0 ? tokens[k - 1]!.text : undefined;
-    if (before !== undefined && !CLASS_HEAD_PRECEDERS.has(before)) continue;
+    // An elaborated type in a parameter list or declaration (`const struct X &d) {`) reaches a
+    // breaker before any `{` and is not a body. Every other `struct|class X ... {` counts, whatever
+    // precedes it (`typedef struct X {`, Codex r12): an extra body makes the drafter "not proven".
     let open = k + 2;
     while (open < tokens.length && tokens[open]!.text !== "{" && tokens[open]!.text !== ";" && !CLASS_HEAD_BREAKERS.has(tokens[open]!.text)) open++;
     if (tokens[open]?.text !== "{") continue;
@@ -703,6 +701,8 @@ interface AssignmentChain {
   badAt: number;
   /** How many leading targets have already been handed out by `newChainTargetsBefore`. */
   consumed: number;
+  /** Position of the first top-level augmented assignment operator (`+=`, `|=`, ...), or Infinity. */
+  augmented: number;
 }
 
 /**
@@ -711,6 +711,7 @@ interface AssignmentChain {
  */
 function assignmentChain(tokens: Token[], start: number): AssignmentChain {
   const equals: number[] = [];
+  let augmented = Infinity;
   let depth = 0;
   for (let j = start; j < tokens.length && tokens[j]!.text !== "\n"; j++) {
     const t = tokens[j]!.text;
@@ -718,6 +719,7 @@ function assignmentChain(tokens: Token[], start: number): AssignmentChain {
     if (t === "(" || t === "[" || t === "{") depth++;
     else if (t === ")" || t === "]" || t === "}") depth--;
     else if (t === "=" && depth === 0 && tokens[j]!.kind === "op") equals.push(j);
+    else if (depth === 0 && augmented === Infinity && isAssignOp(tokens[j])) augmented = j;
   }
   const targets: Array<string | null> = [];
   let badAt = Infinity;
@@ -731,7 +733,7 @@ function assignmentChain(tokens: Token[], start: number): AssignmentChain {
     if (!plain && badAt === Infinity) badAt = eq;
     from = eq + 1;
   }
-  return { equals, targets, badAt, consumed: 0 };
+  return { equals, targets, badAt, consumed: 0, augmented };
 }
 
 /** True when every assignment target before token `k` on the chain's line is a plain name. */
@@ -822,8 +824,12 @@ export function pythonDictLiteralValue(source: string, name: string, key: string
       // INFER-546: anywhere else on the left of a top-level `=` (inside a tuple, list or
       // parenthesised target, a subscript, an annotation) the name may be written through in a
       // form the scan does not model: not proven.
-      const equals = chainAt(start).equals;
+      const chain = chainAt(start);
+      const equals = chain.equals;
       if (equals.length > 0 && k < equals[equals.length - 1]!) return null;
+      // Codex r12: likewise anywhere left of an augmented assignment (`v[0]["k"] += ...`), at any
+      // subscript depth.
+      if (chain.augmented !== Infinity && k < chain.augmented) return null;
       if (writesThrough(tokens, k, start) || isAssignOp(next)) return null; // e.g. `alias |= overrides`
       // `a = b = <expression mentioning a tracked name>` makes every target an alias (INFER-546).
       // A target that is not a plain name (subscript, attribute, tuple) cannot be followed: fail closed.
