@@ -5,89 +5,119 @@
  * line, as the gateway writes them to stdout/journal) and aggregates what gate C needs before
  * enforce can be considered:
  *  - decisions by outcome and reason, per model;
- *  - allows that only fit because of eviction credit, and allows that only fit because a held lease
- *    for a `ready` model was suppressed (both rest on the same-id reload gap, INFER-557);
- *  - concurrency (decisions with a lease or in-flight debit);
+ *  - allows that only fit because of eviction credit, because a held lease for a `ready` model was
+ *    suppressed, or because of both together (all rest on the same-id reload gap, INFER-557);
+ *  - concurrency (decisions with a lease or in-flight debit, or refused for an unbudgeted concurrent
+ *    start) and mutex contention (`admission_busy`), counted separately;
  *  - the margin of allows (projected minus required);
  *  - shadow refusals, i.e. starts enforce would have blocked;
  *  - observation failures (residency/memory/revalidation), counted, never quoted.
  *
- * Pure and read-only: no host access, no model names beyond the gateway's own canonical labels,
- * and no prompt or key material (the records contain none). It cannot by itself prove "no false
- * allow": that needs the realised memory minimum after each allow, which the decision log does not
- * hold. The report says so and takes the host oom_kill counter delta as the outer check.
+ * Content-blind by construction (Codex round 1 on #563): only enumerated decision values and model
+ * labels of a fixed safe shape reach the output; anything else is counted as malformed or reported
+ * as the model `other`. Records are aggregated one line at a time, so memory stays bounded.
+ *
+ * It cannot by itself prove "no false allow": that needs the realised memory minimum after each
+ * allow, which the decision log does not hold. The report says so and takes the host oom_kill
+ * counter delta as the outer check.
  */
 
+const GIB = 1024 ** 3;
+
+/** Longest line considered; a longer line is counted as malformed and never parsed. */
+export const MAX_LINE_CHARS = 64 * 1024;
+
+const MODES = new Set(["off", "shadow", "enforce"]);
+const OUTCOMES = new Set(["not_needed", "allow", "refuse"]);
+const REASONS = new Set([
+  "already_resident", "start_in_progress", "budget_unknown", "host_memory_unknown",
+  "insufficient_memory", "inflight_budget_unknown", "admission_busy", "fits",
+]);
+/** The gateway logs trusted catalogue labels or "unknown"; anything else is reported as "other". */
+const MODEL_LABEL = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+
 export interface AdmissionRecord {
-  ts: string;
+  ts: number;
   mode: string;
   model: string;
   outcome: string;
   reason: string;
-  enforced?: boolean;
-  requiredBytes?: number | null;
-  projectedAvailableBytes?: number | null;
-  evictionCreditBytes?: number | null;
-  inFlightDebitBytes?: number | null;
-  leaseDebitBytes?: number | null;
-  suppressedLeaseBytes?: number | null;
-  usableAvailableBytes?: number | null;
-  revalidation?: unknown;
-  activeLeases?: number;
-  residencyError?: unknown;
-  memoryError?: unknown;
-}
-
-const GIB = 1024 ** 3;
-
-/**
- * Extract decision records from raw log text. Each line may carry a journal prefix before the JSON
- * object. Lines that are not admission decisions, or not valid JSON, are counted and skipped.
- */
-export function parseAdmissionLog(text: string): { records: AdmissionRecord[]; skippedLines: number } {
-  const records: AdmissionRecord[] = [];
-  let skippedLines = 0;
-  for (const line of text.split(/\r?\n/)) {
-    if (!line.includes("host_memory_admission")) continue;
-    const start = line.indexOf("{");
-    if (start < 0) { skippedLines += 1; continue; }
-    let value: unknown;
-    try {
-      value = JSON.parse(line.slice(start));
-    } catch {
-      skippedLines += 1;
-      continue;
-    }
-    if (!isRecord(value)) { skippedLines += 1; continue; }
-    records.push(value);
-  }
-  return { records, skippedLines };
-}
-
-function isRecord(value: unknown): value is AdmissionRecord {
-  if (value === null || typeof value !== "object") return false;
-  const v = value as Record<string, unknown>;
-  return v["event"] === "host_memory_admission"
-    && typeof v["ts"] === "string"
-    && typeof v["mode"] === "string"
-    && typeof v["model"] === "string"
-    && typeof v["outcome"] === "string"
-    && typeof v["reason"] === "string";
+  enforced: boolean | null;
+  requiredBytes: number | null;
+  projectedAvailableBytes: number | null;
+  evictionCreditBytes: number | null;
+  inFlightDebitBytes: number | null;
+  leaseDebitBytes: number | null;
+  suppressedLeaseBytes: number | null;
+  activeLeases: number | null;
+  revalidationFailed: boolean;
+  residencyError: boolean;
+  memoryError: boolean;
 }
 
 function num(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+/**
+ * Parse one log line. `skip` = not an admission decision; `malformed` = looks like one but fails
+ * validation (counted, never echoed).
+ */
+export function parseAdmissionLine(line: string): AdmissionRecord | "skip" | "malformed" {
+  if (!line.includes("host_memory_admission")) return "skip";
+  if (line.length > MAX_LINE_CHARS) return "malformed";
+  const start = line.indexOf("{");
+  if (start < 0) return "malformed";
+  let value: unknown;
+  try {
+    value = JSON.parse(line.slice(start));
+  } catch {
+    return "malformed";
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return "malformed";
+  const v = value as Record<string, unknown>;
+  if (v["event"] !== "host_memory_admission") return "skip";
+  const ts = typeof v["ts"] === "string" ? Date.parse(v["ts"]) : Number.NaN;
+  const mode = v["mode"];
+  const outcome = v["outcome"];
+  const reason = v["reason"];
+  if (Number.isNaN(ts)) return "malformed";
+  if (typeof mode !== "string" || !MODES.has(mode)) return "malformed";
+  if (typeof outcome !== "string" || !OUTCOMES.has(outcome)) return "malformed";
+  if (typeof reason !== "string" || !REASONS.has(reason)) return "malformed";
+  const rawModel = v["model"];
+  const model = typeof rawModel === "string" && MODEL_LABEL.test(rawModel) ? rawModel : "other";
+  const record: AdmissionRecord = {
+    ts,
+    mode,
+    model,
+    outcome,
+    reason,
+    enforced: typeof v["enforced"] === "boolean" ? v["enforced"] : null,
+    requiredBytes: num(v["requiredBytes"]),
+    projectedAvailableBytes: num(v["projectedAvailableBytes"]),
+    evictionCreditBytes: num(v["evictionCreditBytes"]),
+    inFlightDebitBytes: num(v["inFlightDebitBytes"]),
+    leaseDebitBytes: num(v["leaseDebitBytes"]),
+    suppressedLeaseBytes: num(v["suppressedLeaseBytes"]),
+    activeLeases: num(v["activeLeases"]),
+    revalidationFailed: v["revalidation"] === "failed",
+    residencyError: v["residencyError"] !== undefined,
+    memoryError: v["memoryError"] !== undefined,
+  };
+  // A checked allow must carry its measurements, or it would inflate the percentages' denominator.
+  if (reason === "fits" && (record.projectedAvailableBytes === null || record.requiredBytes === null)) return "malformed";
+  return record;
+}
+
 export interface ModelSummary {
   decisions: number;
   byReason: Record<string, number>;
-  /** Allows decided by the memory check (reason `fits`). */
   checkedAllows: number;
-  /** Shadow-mode refusals: starts enforce would have blocked. */
   wouldBlock: number;
   creditDependentAllows: number;
   suppressionDependentAllows: number;
+  residencyDependentAllows: number;
   /** Smallest projected-minus-required margin among checked allows, in GiB. */
   minAllowMarginGiB: number | null;
 }
@@ -95,15 +125,21 @@ export interface ModelSummary {
 export interface ShadowReport {
   window: { from: string | null; to: string | null; hours: number | null };
   records: number;
-  skippedLines: number;
+  malformedLines: number;
   modes: Record<string, number>;
   byOutcome: Record<string, number>;
   byReason: Record<string, number>;
+  /** Allows decided by the memory check (reason `fits`), all with their measurements. */
   checkedAllows: number;
   creditDependentAllows: number;
   suppressionDependentAllows: number;
-  /** Decisions with any lease or in-flight debit, or a held lease (concurrent starts). */
+  /** Allows that would not fit without credit and suppressed leases together (the INFER-557 risk). */
+  residencyDependentAllows: number;
+  /** Decisions with any lease, in-flight or suppressed debit, or refused for an unbudgeted concurrent start. */
   concurrentDecisions: number;
+  /** Decisions that could not get the decision mutex in time (`admission_busy`). */
+  contendedDecisions: number;
+  /** Shadow-mode refusals: starts enforce would have blocked. */
   wouldBlock: number;
   observationFailures: { residency: number; memory: number; revalidationFailed: number };
   oomKillDelta: number | null;
@@ -119,111 +155,167 @@ export interface ReportOptions {
   oomKillEnd?: number;
 }
 
-function bump(map: Record<string, number>, key: string): void {
-  map[key] = (map[key] ?? 0) + 1;
+function bump(map: Map<string, number>, key: string): void {
+  map.set(key, (map.get(key) ?? 0) + 1);
 }
 
-export function buildShadowReport(
-  records: AdmissionRecord[],
-  skippedLines: number,
-  options: ReportOptions = {},
-): ShadowReport {
-  const sinceMs = options.since === undefined ? null : Date.parse(options.since);
-  const untilMs = options.until === undefined ? null : Date.parse(options.until);
-  if (sinceMs !== null && Number.isNaN(sinceMs)) throw new Error("invalid --since timestamp");
-  if (untilMs !== null && Number.isNaN(untilMs)) throw new Error("invalid --until timestamp");
+function sorted(map: Map<string, number>): Record<string, number> {
+  return Object.fromEntries([...map].sort(([a], [b]) => a.localeCompare(b)));
+}
 
-  const inWindow = records.filter((r) => {
-    const t = Date.parse(r.ts);
-    if (Number.isNaN(t)) return false;
-    if (sinceMs !== null && t < sinceMs) return false;
-    if (untilMs !== null && t >= untilMs) return false;
-    return true;
-  });
+interface ModelAcc {
+  decisions: number;
+  byReason: Map<string, number>;
+  checkedAllows: number;
+  wouldBlock: number;
+  creditDependentAllows: number;
+  suppressionDependentAllows: number;
+  residencyDependentAllows: number;
+  minAllowMarginGiB: number | null;
+}
 
-  const report: ShadowReport = {
-    window: { from: null, to: null, hours: null },
-    records: inWindow.length,
-    skippedLines,
-    modes: {},
-    byOutcome: {},
-    byReason: {},
-    checkedAllows: 0,
-    creditDependentAllows: 0,
-    suppressionDependentAllows: 0,
-    concurrentDecisions: 0,
-    wouldBlock: 0,
-    observationFailures: { residency: 0, memory: 0, revalidationFailed: 0 },
-    oomKillDelta: options.oomKillStart !== undefined && options.oomKillEnd !== undefined
-      ? options.oomKillEnd - options.oomKillStart : null,
-    perModel: {},
-    caveats: [
-      "A false allow (an allow whose realised minimum usable memory fell below the reserve) is not visible in the decision log; use the oom_kill delta and host memory samples for that criterion.",
-      "Credit- and suppression-dependent allows rest on residency continuity that /running cannot prove (INFER-557); they are the allows enforce must not trust until a residency generation exists.",
-    ],
-  };
+/** Streaming aggregator: add one line at a time, then build the report. */
+export class ShadowReportBuilder {
+  private readonly sinceMs: number | null;
+  private readonly untilMs: number | null;
+  private records = 0;
+  private malformed = 0;
+  private first = Number.POSITIVE_INFINITY;
+  private last = Number.NEGATIVE_INFINITY;
+  private readonly modes = new Map<string, number>();
+  private readonly byOutcome = new Map<string, number>();
+  private readonly byReason = new Map<string, number>();
+  private readonly perModel = new Map<string, ModelAcc>();
+  private checkedAllows = 0;
+  private creditDependent = 0;
+  private suppressionDependent = 0;
+  private residencyDependent = 0;
+  private concurrent = 0;
+  private contended = 0;
+  private wouldBlock = 0;
+  private readonly failures = { residency: 0, memory: 0, revalidationFailed: 0 };
 
-  let first = Number.POSITIVE_INFINITY;
-  let last = Number.NEGATIVE_INFINITY;
-  for (const r of inWindow) {
-    const t = Date.parse(r.ts);
-    first = Math.min(first, t);
-    last = Math.max(last, t);
-    bump(report.modes, r.mode);
-    bump(report.byOutcome, r.outcome);
-    bump(report.byReason, r.reason);
-    const m = (report.perModel[r.model] ??= {
-      decisions: 0, byReason: {}, checkedAllows: 0, wouldBlock: 0,
-      creditDependentAllows: 0, suppressionDependentAllows: 0, minAllowMarginGiB: null,
-    });
+  constructor(private readonly options: ReportOptions = {}) {
+    this.sinceMs = options.since === undefined ? null : Date.parse(options.since);
+    this.untilMs = options.until === undefined ? null : Date.parse(options.until);
+    if (this.sinceMs !== null && Number.isNaN(this.sinceMs)) throw new Error("invalid --since timestamp");
+    if (this.untilMs !== null && Number.isNaN(this.untilMs)) throw new Error("invalid --until timestamp");
+    for (const value of [options.oomKillStart, options.oomKillEnd]) {
+      if (value !== undefined && !(Number.isSafeInteger(value) && value >= 0)) throw new Error("invalid oom_kill counter");
+    }
+  }
+
+  addLine(line: string): void {
+    const parsed = parseAdmissionLine(line);
+    if (parsed === "skip") return;
+    if (parsed === "malformed") { this.malformed += 1; return; }
+    this.add(parsed);
+  }
+
+  add(r: AdmissionRecord): void {
+    if (this.sinceMs !== null && r.ts < this.sinceMs) return;
+    if (this.untilMs !== null && r.ts >= this.untilMs) return;
+    this.records += 1;
+    this.first = Math.min(this.first, r.ts);
+    this.last = Math.max(this.last, r.ts);
+    bump(this.modes, r.mode);
+    bump(this.byOutcome, r.outcome);
+    bump(this.byReason, r.reason);
+    let m = this.perModel.get(r.model);
+    if (m === undefined) {
+      m = {
+        decisions: 0, byReason: new Map(), checkedAllows: 0, wouldBlock: 0, creditDependentAllows: 0,
+        suppressionDependentAllows: 0, residencyDependentAllows: 0, minAllowMarginGiB: null,
+      };
+      this.perModel.set(r.model, m);
+    }
     m.decisions += 1;
     bump(m.byReason, r.reason);
 
-    if (r.residencyError !== undefined) report.observationFailures.residency += 1;
-    if (r.memoryError !== undefined) report.observationFailures.memory += 1;
-    if (r.revalidation === "failed") report.observationFailures.revalidationFailed += 1;
+    if (r.residencyError) this.failures.residency += 1;
+    if (r.memoryError) this.failures.memory += 1;
+    if (r.revalidationFailed) this.failures.revalidationFailed += 1;
 
-    const leaseDebit = num(r.leaseDebitBytes) ?? 0;
-    const inFlight = num(r.inFlightDebitBytes) ?? 0;
-    const suppressed = num(r.suppressedLeaseBytes) ?? 0;
-    if (leaseDebit > 0 || inFlight > 0 || suppressed > 0 || (r.activeLeases ?? 0) > 0) report.concurrentDecisions += 1;
+    if (r.reason === "admission_busy") {
+      this.contended += 1;
+    } else if (
+      r.reason === "inflight_budget_unknown"
+      || (r.leaseDebitBytes ?? 0) > 0 || (r.inFlightDebitBytes ?? 0) > 0
+      || (r.suppressedLeaseBytes ?? 0) > 0 || (r.activeLeases ?? 0) > 0
+    ) {
+      this.concurrent += 1;
+    }
 
-    if (r.outcome === "refuse" && r.enforced !== true) {
-      report.wouldBlock += 1;
+    if (r.outcome === "refuse" && r.mode === "shadow" && r.enforced !== true) {
+      this.wouldBlock += 1;
       m.wouldBlock += 1;
     }
 
-    if (r.outcome === "allow" && r.reason === "fits") {
-      report.checkedAllows += 1;
+    if (r.outcome === "allow" && r.reason === "fits" && r.projectedAvailableBytes !== null && r.requiredBytes !== null) {
+      this.checkedAllows += 1;
       m.checkedAllows += 1;
-      const projected = num(r.projectedAvailableBytes);
-      const required = num(r.requiredBytes);
-      if (projected !== null && required !== null) {
-        const margin = (projected - required) / GIB;
-        m.minAllowMarginGiB = m.minAllowMarginGiB === null ? margin : Math.min(m.minAllowMarginGiB, margin);
-        const credit = num(r.evictionCreditBytes) ?? 0;
-        if (credit > 0 && projected - credit < required) {
-          report.creditDependentAllows += 1;
-          m.creditDependentAllows += 1;
-        }
-        if (suppressed > 0 && projected - suppressed < required) {
-          report.suppressionDependentAllows += 1;
-          m.suppressionDependentAllows += 1;
-        }
-      }
+      const projected = r.projectedAvailableBytes;
+      const required = r.requiredBytes;
+      const margin = (projected - required) / GIB;
+      m.minAllowMarginGiB = m.minAllowMarginGiB === null ? margin : Math.min(m.minAllowMarginGiB, margin);
+      const credit = Math.max(0, r.evictionCreditBytes ?? 0);
+      const suppressed = Math.max(0, r.suppressedLeaseBytes ?? 0);
+      if (credit > 0 && projected - credit < required) { this.creditDependent += 1; m.creditDependentAllows += 1; }
+      if (suppressed > 0 && projected - suppressed < required) { this.suppressionDependent += 1; m.suppressionDependentAllows += 1; }
+      if (credit + suppressed > 0 && projected - credit - suppressed < required) { this.residencyDependent += 1; m.residencyDependentAllows += 1; }
     }
   }
-  if (inWindow.length > 0) {
-    report.window = {
-      from: new Date(first).toISOString(),
-      to: new Date(last).toISOString(),
-      hours: Math.round(((last - first) / 3_600_000) * 10) / 10,
+
+  build(): ShadowReport {
+    const { oomKillStart, oomKillEnd } = this.options;
+    let oomKillDelta: number | null = null;
+    const caveats = [
+      "A false allow (an allow whose realised minimum usable memory fell below the reserve) is not visible in the decision log; use the oom_kill delta and host memory samples for that criterion.",
+      "Residency-dependent allows (credit and suppressed leases together) rest on residency continuity that /running cannot prove (INFER-557); enforce must not trust them until a residency generation exists. The count is a lower bound: a suppressed lease of a model without a declared budget logs no suppressed bytes.",
+    ];
+    if (oomKillStart !== undefined && oomKillEnd !== undefined) {
+      if (oomKillEnd >= oomKillStart) oomKillDelta = oomKillEnd - oomKillStart;
+      else caveats.push("The oom_kill counter went down (a reboot or reset in the window), so no delta is reported.");
+    }
+    if (this.modes.has("enforce")) caveats.push("The window contains enforce-mode decisions; wouldBlock counts shadow refusals only.");
+    const perModel: Record<string, ModelSummary> = {};
+    for (const [model, m] of [...this.perModel].sort(([a], [b]) => a.localeCompare(b))) {
+      perModel[model] = { ...m, byReason: sorted(m.byReason) };
+    }
+    const hasRecords = this.records > 0;
+    return {
+      window: hasRecords
+        ? {
+          from: new Date(this.first).toISOString(),
+          to: new Date(this.last).toISOString(),
+          hours: Math.round(((this.last - this.first) / 3_600_000) * 10) / 10,
+        }
+        : { from: null, to: null, hours: null },
+      records: this.records,
+      malformedLines: this.malformed,
+      modes: sorted(this.modes),
+      byOutcome: sorted(this.byOutcome),
+      byReason: sorted(this.byReason),
+      checkedAllows: this.checkedAllows,
+      creditDependentAllows: this.creditDependent,
+      suppressionDependentAllows: this.suppressionDependent,
+      residencyDependentAllows: this.residencyDependent,
+      concurrentDecisions: this.concurrent,
+      contendedDecisions: this.contended,
+      wouldBlock: this.wouldBlock,
+      observationFailures: { ...this.failures },
+      oomKillDelta,
+      perModel,
+      caveats,
     };
   }
-  if (report.modes["enforce"] !== undefined) {
-    report.caveats.push("The window contains enforce-mode decisions; wouldBlock counts shadow refusals only.");
-  }
-  return report;
+}
+
+/** Convenience for whole-text input (tests, small exports). */
+export function buildShadowReportFromText(text: string, options: ReportOptions = {}): ShadowReport {
+  const builder = new ShadowReportBuilder(options);
+  for (const line of text.split(/\r?\n/)) builder.addLine(line);
+  return builder.build();
 }
 
 /** Render the report as Markdown for a ticket comment (aggregate numbers only). */
@@ -232,23 +324,24 @@ export function renderShadowReport(report: ShadowReport): string {
   const pct = (n: number, d: number): string => (d === 0 ? "n/a" : `${((100 * n) / d).toFixed(1)} %`);
   lines.push(`## Host-memory admission shadow report`);
   lines.push("");
-  lines.push(`Window: ${report.window.from ?? "-"} to ${report.window.to ?? "-"} (${report.window.hours ?? 0} h), ${report.records} decisions, ${report.skippedLines} unparsable lines skipped.`);
+  lines.push(`Window: ${report.window.from ?? "-"} to ${report.window.to ?? "-"} (${report.window.hours ?? 0} h), ${report.records} decisions, ${report.malformedLines} malformed decision lines skipped.`);
   lines.push(`Modes: ${Object.entries(report.modes).map(([k, v]) => `${k} ${v}`).join(", ") || "-"}.`);
   lines.push("");
-  lines.push(`- Checked allows (\`fits\`): ${report.checkedAllows}`);
+  lines.push(`- Checked allows (\`fits\`, measured): ${report.checkedAllows}`);
   lines.push(`- Allows that need eviction credit: ${report.creditDependentAllows} (${pct(report.creditDependentAllows, report.checkedAllows)})`);
   lines.push(`- Allows that need a suppressed lease: ${report.suppressionDependentAllows} (${pct(report.suppressionDependentAllows, report.checkedAllows)})`);
+  lines.push(`- Allows that need credit and suppressed leases together (residency-dependent): ${report.residencyDependentAllows} (${pct(report.residencyDependentAllows, report.checkedAllows)})`);
   lines.push(`- Shadow refusals (enforce would block): ${report.wouldBlock}`);
-  lines.push(`- Decisions with concurrent starts: ${report.concurrentDecisions}`);
+  lines.push(`- Decisions with concurrent starts: ${report.concurrentDecisions}; mutex contention (\`admission_busy\`): ${report.contendedDecisions}`);
   lines.push(`- Observation failures: residency ${report.observationFailures.residency}, memory ${report.observationFailures.memory}, revalidation ${report.observationFailures.revalidationFailed}`);
-  lines.push(`- oom_kill delta: ${report.oomKillDelta ?? "not given"}`);
+  lines.push(`- oom_kill delta: ${report.oomKillDelta ?? "not available"}`);
   lines.push("");
-  lines.push(`| Model | Decisions | Checked allows | Would block | Credit-dependent | Suppression-dependent | Min allow margin (GiB) | Reasons |`);
-  lines.push(`| --- | --- | --- | --- | --- | --- | --- | --- |`);
-  for (const [model, m] of Object.entries(report.perModel).sort(([a], [b]) => a.localeCompare(b))) {
-    const reasons = Object.entries(m.byReason).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k} ${v}`).join(", ");
+  lines.push(`| Model | Decisions | Checked allows | Would block | Credit-dependent | Suppression-dependent | Residency-dependent | Min allow margin (GiB) | Reasons |`);
+  lines.push(`| --- | --- | --- | --- | --- | --- | --- | --- | --- |`);
+  for (const [model, m] of Object.entries(report.perModel)) {
+    const reasons = Object.entries(m.byReason).map(([k, v]) => `${k} ${v}`).join(", ");
     const margin = m.minAllowMarginGiB === null ? "-" : m.minAllowMarginGiB.toFixed(1);
-    lines.push(`| ${model} | ${m.decisions} | ${m.checkedAllows} | ${m.wouldBlock} | ${m.creditDependentAllows} | ${m.suppressionDependentAllows} | ${margin} | ${reasons} |`);
+    lines.push(`| ${model} | ${m.decisions} | ${m.checkedAllows} | ${m.wouldBlock} | ${m.creditDependentAllows} | ${m.suppressionDependentAllows} | ${m.residencyDependentAllows} | ${margin} | ${reasons} |`);
   }
   lines.push("");
   for (const caveat of report.caveats) lines.push(`> ${caveat}`);
