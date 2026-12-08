@@ -494,7 +494,7 @@ const INTERPRETERS = new Set(["node", "tsx", "bun", "deno", "python", "python3",
 // Programs that only read or print: operands are never scanned for mutators.
 const READ_ONLY = new Set(["echo", "printf", "cat", "ls", "grep", "egrep", "rg", "head", "tail", "wc", "diff", "sort", "uniq", "pwd",
   "cd", "which", "type", "true", "false", "date", "sleep", "stat", "file", "test", "[", "basename", "dirname", "realpath",
-  "tree", "du", "df", "ps", "whoami", "uname", "id", "env", "printenv", "less", "more", "jq", "cut", "tr", "nl", "column"]);
+  "pgrep", "pkill", "whereis", "hash", "man", "fd", "ag", "tree", "du", "df", "ps", "whoami", "uname", "id", "env", "printenv", "less", "more", "jq", "cut", "tr", "nl", "column"]);
 const SHELLS = new Set(["sh", "bash", "zsh", "dash"]);
 const GIT_MUTATING = new Set(["apply", "checkout", "restore", "stash", "reset", "clean", "merge", "pull", "rebase",
   "mv", "rm", "cherry-pick", "revert", "switch", "am"]);
@@ -601,7 +601,10 @@ function classifyInner(command: string, depth: number): Classification {
   if (!split.parseable) return unparseableShape(command);
   // `PATH=/x && tsc`: a standalone unsafe assignment changes what every later segment runs.
   if (split.segments.some((st) => st[0]!.words.length > 0 && st[0]!.words.every(isAssignment)
-    && st[0]!.words.some((x) => UNSAFE_ASSIGNMENT.test(x.text)))) return unparseableShape(command);
+    && st[0]!.words.some((x) => UNSAFE_ASSIGNMENT.test(x.text)))
+    || split.segments.some((st) => st[0]!.words[0]?.text === "export" && st[0]!.words.some((x) => UNSAFE_ASSIGNMENT.test(x.text)))) {
+    return unparseableShape(command);
+  }
   const kinds: CheckKind[] = []; // one entry per check segment, so `npm test && … && npm test` counts twice
   const checkSegments: number[] = [];
   let lastCheck = -1;

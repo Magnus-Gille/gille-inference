@@ -423,3 +423,8 @@ test("INFER-550: second Fable review follow-ups", () => {
   assert.equal(classifyCommand("grep rm README.md").mutates, false);
   assert.deepEqual(kindsOf("tsx --test tests/a.test.ts"), ["tests"]);
 });
+
+test("INFER-550: export of an unsafe variable; read-only lookups are not edits", () => {
+  assert.deepEqual(kindsOf("export PATH=/tmp/fake:$PATH && tsc --noEmit"), []);
+  for (const c of ["pgrep -f node", "man rm", "fd node"]) assert.equal(classifyCommand(c).mutates, false, c);
+});
