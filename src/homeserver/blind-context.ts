@@ -163,7 +163,7 @@ export type BlindContextErrorCode =
 
 export interface BlindContextError {
   code: BlindContextErrorCode;
-  /** The offending input path, verbatim as supplied by the caller. null for the request-level codes ("disabled", "too_many_files"). */
+  /** The offending input path, verbatim as supplied by the caller. null for the request-level codes ("disabled", "too_many_files") and for a credential-shaped name, which is never echoed. */
   path: string | null;
   /** Human-readable, actionable message — safe to surface directly to the caller. */
   message: string;
@@ -688,6 +688,14 @@ function sensitivePathReason(resolvedPath: string, globalRoots: readonly string[
   return globals.some((global) => sensitiveComponents(relative(global, resolvedPath), true));
 }
 
+/** Refusal for a credential-shaped file name; it never echoes the name. */
+function credentialNameRefusal(): { ok: false; error: BlindContextError } {
+  return {
+    ok: false,
+    error: { code: "sensitive_path", path: null, message: "A requested file name looks like a credential and is never attached." },
+  };
+}
+
 /** Read at most `limit` bytes from `fd` (so a growing file cannot force an unbounded allocation). */
 function readBounded(fd: number, limit: number): Buffer {
   const buf = Buffer.alloc(limit);
@@ -779,6 +787,9 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
   let totalBytes = 0;
 
   for (const rawPath of filePaths) {
+    // INFER-533: a credential-shaped name is refused before any error could echo it, and the
+    // refusal names no path. The realpath and the attested target are checked as they are known.
+    if (containsSensitiveContent(rawPath)) return credentialNameRefusal();
     if (!isAbsolute(rawPath)) {
       return { ok: false, error: { code: "not_absolute", path: rawPath, message: `'${rawPath}' is not an absolute path.` } };
     }
@@ -817,6 +828,9 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
     // A `..` segment could cancel a symlink hop before either check sees it, so key mode refuses it.
     if (keyMode && (rawPath.split(sep).includes("..") || resolve(rawPath) !== resolved)) return keyPathRefusal(rawPath);
     if (keyMode && !stableTree(dirname(resolved), globalRoots)) return keyPathRefusal(rawPath);
+    // After containment and the key-mode checks, so a key learns nothing about a path outside its
+    // grant from which refusal it gets (the uniform key-path refusal).
+    if (containsSensitiveContent(resolved)) return credentialNameRefusal();
     if (sensitivePathReason(resolved, globalRoots) || sensitiveRequestedPath(rawPath, globalRoots)) {
       return {
         ok: false,
@@ -855,6 +869,9 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
     }
 
     let buf: Buffer;
+    // INFER-533: where the kernel says the descriptor was opened. It labels the block, so an
+    // intermediate directory swapped after realpath cannot make the label name another file.
+    let attested = resolved;
     try {
       const stat = fstatSync(fd);
       if (!stat.isFile()) {
@@ -865,13 +882,17 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
       // the check now runs on where the kernel actually opened the file. Key mode fails closed when
       // the platform cannot attest the descriptor's path.
       const opened = descriptorPath(fd);
+      // INFER-533: in key mode any change of path between lookup and open is refused uniformly, so
+      // a rename can never put a path the key did not name into the label.
       if (opened === null ? keyMode
-        : (opened !== resolved && (!roots.some((root) => isUnderRoot(opened, root)) || sensitivePathReason(opened, globalRoots)))) {
+        : (opened !== resolved && (keyMode || !roots.some((root) => isUnderRoot(opened, root)) || sensitivePathReason(opened, globalRoots)))) {
         return keyMode ? keyPathRefusal(rawPath) : {
           ok: false,
           error: { code: "outside_roots", path: rawPath, message: `'${rawPath}' resolves outside the allowed HOMESERVER_BLIND_CONTEXT_ROOTS.` },
         };
       }
+      if (opened !== null) attested = opened;
+      if (containsSensitiveContent(attested)) return credentialNameRefusal();
       // A hard link gives the inode another (possibly denylisted) name the path check never saw.
       if (stat.nlink > 1) {
         return {
@@ -949,15 +970,9 @@ export function expandBlindContext(filePaths: readonly string[], cfg: BlindConte
     }
 
     totalBytes += buf.length;
-    // Codex round 10: label with the verified in-root target (in key mode identical to the
-    // request), and refuse a path whose name itself is credential-shaped.
-    if (containsSensitiveContent(resolved)) {
-      return {
-        ok: false,
-        error: { code: "sensitive_path", path: rawPath, message: `'${rawPath}' looks like a secret, credential, VCS-internal or state file and is never attached.` },
-      };
-    }
-    blocks.push(`${FILE_HEADER(resolved)}\n${text}\n${FILE_FOOTER}`);
+    // Codex round 10 / INFER-533: label with the kernel-attested in-root target (in key mode
+    // identical to the request). Credential-shaped names were refused above, before any error.
+    blocks.push(`${FILE_HEADER(attested)}\n${text}\n${FILE_FOOTER}`);
   }
 
   return {
