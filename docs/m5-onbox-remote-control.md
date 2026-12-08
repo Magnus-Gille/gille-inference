@@ -35,6 +35,27 @@ envelopes, and "no production change without the owner's written yes".
 
 Steps that create accounts or start the server are performed by the owner, not by an agent.
 
+After the account exists and is logged in (below), [`deploy/claude-op/harden.sh`](../deploy/claude-op/harden.sh)
+performs every root step in this runbook in order (boundary check, root-owned config, loopback
+rule and verification, system unit) and stops at the first failed or inconclusive check. It is
+idempotent and safe to re-run. The sections below explain what it does and why.
+
+Lessons from the first installation on the M5 (2026-12):
+
+- **Only one server per folder.** Another `claude remote-control` serving the same folder (for
+  example one the owner started under their own account) makes the new server fail with
+  "folder already served". The script aborts if one runs under another account.
+- **Stale bridge pointer.** A manually started server leaves a `bridge-pointer.json` in the
+  account's home that makes the unit try to resume that environment. The script moves it aside
+  as `bridge-pointer.json.old`.
+- **Gateway bind address.** The M5 gateway listens on its Tailscale address, not `127.0.0.1`, so
+  the health URL defaults to `http://$(tailscale ip -4):8080/healthz`. Override with `HEALTH_URL`.
+- **Optional state directories.** State directories that do not exist on the host hold nothing to
+  protect; the script reports them as absent instead of failing. Do not create them only to
+  satisfy the check.
+- **Re-runs.** An existing managed settings file with identical content is accepted; any other
+  content aborts and must be merged by hand.
+
 ```sh
 # as the admin user
 sudo useradd --system --create-home --home-dir /home/claude-op --shell /bin/bash --user-group claude-op
@@ -187,8 +208,9 @@ Verify without sending an inference request. The admin identity must be able to 
 backend port (this proves it is listening, so a refusal for `claude-op` means the rule and not a
 dead backend), `claude-op` must be refused, and the gateway health URL must answer. Set
 `HEALTH_URL` to the gateway's configured health URL (the same value as `gateway_health_url` in
-`scripts/service-isolation.sh`; loopback `http://127.0.0.1:8080/healthz` only if the gateway binds
-it).
+`scripts/service-isolation.sh`). On the M5 the gateway binds its Tailscale address, so use
+`http://$(tailscale ip -4):8080/healthz`; loopback only if the gateway binds it. Traffic to the
+host's own Tailscale address also leaves through `lo`, so the gateway-port exception covers it.
 
 ```sh
 #!/bin/bash
@@ -218,7 +240,8 @@ The gateway is reachable on purpose; requests through it still need a key and pa
 
 ### First start and workspace trust
 
-Run this only after the rule is loaded and both checks above passed. The bootstrap server runs
+Run this only after the rule is loaded and both checks above passed, and stop any other
+Remote Control server serving the same folder first. The bootstrap server runs
 outside the unit, so it has the firewall rule but not `ProtectProc`; keep it up only long enough
 to answer the prompts, start no sessions on it, and stop it before enabling the unit.
 
