@@ -2,6 +2,7 @@
 import { test } from "vitest";
 import { strict as assert } from "node:assert";
 import { classifyCommand, summarizeNdjson } from "../scripts/pi-verification-telemetry.js";
+type CheckKindName = "typecheck" | "tests";
 
 const start = (id: string, tool: string, command?: string) =>
   JSON.stringify({ type: "tool_execution_start", toolCallId: id, toolName: tool, args: command === undefined ? {} : { command } });
@@ -293,4 +294,123 @@ test("verification follow-ups: substitution payloads and in-flight edits", () =>
   const s = run(turn, start("1", "bash", "sed -i 's/a/b/' src/x.ts"), end("1", "bash", true),
     start("2", "edit"), start("3", "bash", "npm test"), end("3", "bash", true));
   assert.equal(s.testsAfterLastEdit, false);
+});
+
+// INFER-550: token-based classifier. Invariant: a check is credited only when certain it ran;
+// an edit is recorded whenever one may have happened.
+const kindsOf = (c: string) => classifyCommand(c).kinds;
+
+test("INFER-550: commands that must NOT be credited as checks", () => {
+  const notChecks = [
+    "npm 'run typecheck'", // one quoted word is not `npm run typecheck`
+    "npm run test:lint",
+    "npm run typecheck:fast",
+    "/tmp/tsc --noEmit",
+    "npx tsx scripts/latest.ts",
+    "while false; do\nnpm test\ndone",
+    "if false; then\nnpm test\nfi",
+    "! npm test",
+    "npm $SCRIPT test",
+    "npm test -- --help",
+    "npx tsc --showConfig",
+    "npx tsc --listFilesOnly",
+    "npm run build --if-present",
+    "npm test --dry-run",
+    "vitest list",
+    "jest --listTests",
+    '"CI=1" npm test', // a command named `CI=1`, not an assignment
+    "npx -c 'npm test; true'",
+    "npx -c 'npm test $(echo x)'",
+    "env -S 'npm test && true'",
+    "timeout npm test", // no duration word to peel: unresolved
+    "nice -x npm test",
+    "command -v npm test",
+    "npm test <<EOF\nx\nEOF",
+  ];
+  for (const c of notChecks) assert.deepEqual(kindsOf(c), [], c);
+});
+
+test("INFER-550: commands that ARE credited", () => {
+  const checks: [string, CheckKindName][] = [
+    ["npm test", "tests"], ["npm run test", "tests"], ["npm run typecheck", "typecheck"],
+    ["pnpm test", "tests"], ["yarn run typecheck", "typecheck"],
+    ["npx --no-install tsc -p .", "typecheck"], ["time npm test", "tests"], ["nice -n 5 npm test", "tests"],
+    ["env CI=1 npm test", "tests"], ["env -i PATH=/bin npm test", "tests"], ["FOO=1 BAR=2 npm test", "tests"],
+    ["timeout --kill-after=5 60 npm test", "tests"], ["command -p npm test", "tests"],
+    ["npm test -- --grep 'a b'", "tests"], ["npx tsx --test test/*.test.ts", "tests"],
+    ["node --import tsx --test", "tests"], ["npx vitest run", "tests"], ["npx tsx tests/foo.test.ts", "tests"],
+    ["./node_modules/.bin/tsc --noEmit", "typecheck"], ["npm test > out.log 2>&1", "tests"],
+  ];
+  for (const [c, k] of checks) assert.deepEqual(kindsOf(c), [k], c);
+});
+
+test("INFER-550: an edit is recorded whenever one may have happened", () => {
+  const edits = [
+    "npx -c 'sed -i s/a/b/ x.ts; npm test'", // edit inside an unattributable `npx -c`
+    "npm test | tee src/a.ts",
+    "echo x >> src/a.ts", "echo x >| src/a.ts", "echo x &> src/a.ts", "echo x >&src/a.ts",
+    "cat a > b", "sed --in-place s/a/b/ a.ts", "sed -i.bak s/a/b/ a.ts", "perl -pi -e 1 a.ts",
+    "touch src/new.ts", "git checkout -- src/a.ts", "git apply fix.patch",
+    "bash -c 'echo x > a.ts'", "sh -c \"sed -i s/a/b/ a.ts\"", "node -e \"require('fs').writeFileSync('a','b')\"",
+    "xargs rm < list", "find . -name x -delete", "python3 -c 'open(1).write()'",
+    "true; rm -rf build", "if true; then sed -i s/a/b/ a.ts; fi", // unparseable: textual fallback
+  ];
+  for (const c of edits) assert.equal(classifyCommand(c).mutates, true, c);
+  const quiet = ["echo 'x > y'", "echo done", "npm test 2>&1", "npm test > /dev/null", "ls > /dev/null 2>&1",
+    "echo x >&2", "git status", "git diff", "sed -n 1p a.ts", "npm test 2>&1 | tee test.log", "cat a.ts | grep x"];
+  for (const c of quiet) assert.equal(classifyCommand(c).mutates, false, c);
+});
+
+test("INFER-550: reserved words are only reserved at command position", () => {
+  assert.deepEqual(kindsOf("echo done && npm test"), ["tests"]);
+  assert.deepEqual(kindsOf("npm test -- --grep if"), ["tests"]);
+});
+
+test("INFER-550: segment shape is preserved for the observer", () => {
+  assert.equal(classifyCommand("npm test |\ntail -5").segmentCount, 1);
+  assert.equal(classifyCommand("npm test | tail -5").segmentCount, 1);
+  assert.equal(classifyCommand("a\\\n b && npm test").segmentCount, 2);
+  const c = classifyCommand("npx tsc && sed -i s/a/b/ x.ts && npm test");
+  assert.deepEqual(c.checkSegments, [0, 2]);
+  assert.deepEqual(c.mutationSegments, [1]);
+});
+
+test("INFER-550: pathological and oversized input stays linear and uncredited", () => {
+  const t0 = Date.now();
+  const long = "npm test " + "a".repeat(200_000);
+  assert.deepEqual(kindsOf(long), []);
+  for (const bad of ["a ".repeat(50_000) + "&&".repeat(1), "'".repeat(100_001), "\\".repeat(100_001),
+    "$(".repeat(30_000), ">".repeat(60_000), ("npm test && ".repeat(5_000)) + "x", `echo ${"\"a\" ".repeat(20_000)}`]) {
+    classifyCommand(bad);
+  }
+  assert.ok(Date.now() - t0 < 2000, "classifier must be linear");
+  // An over-cap command that contains a mutation token still counts as an edit.
+  assert.equal(classifyCommand("rm x " + "a".repeat(20_000)).mutates, true);
+});
+
+// INFER-550 Fable review follow-ups.
+test("INFER-550: a failed unparseable command keeps its edit", () => {
+  const s = run(start("e", "edit"), end("e", "edit", true), start("a", "bash", "npm test"), end("a", "bash", true),
+    start("1", "bash", "for f in a b; do sed -i s/a/b/ $f; done; npm test"), end("1", "bash", false));
+  assert.equal(s.edits, 2);
+  assert.notEqual(s.verificationClass, "checked-green-after-last-edit");
+});
+
+test("INFER-550: unknown wrappers, interpreters and git options may edit", () => {
+  for (const c of ["stdbuf -o0 sed -i s/a/b/ src/a.ts", "nohup rm x", "busybox rm x", "setsid rm x", "./rm x",
+    "ssh h rm x", "node -pe 1", "perl -pe 1", "node --eval=1", "git -C . checkout -- src/a.ts",
+    "python3 - <<'EOF'\nopen('a','w')\nEOF"]) assert.equal(classifyCommand(c).mutates, true, c);
+});
+
+test("INFER-550: query-like flags, braces and early exits earn no check credit", () => {
+  for (const c of ["tsx -e 'process.exit(0)' --test", "node --test --eval=1", "jest --clearCache", "tsc --all", "tsc -version",
+    "tsc --Version", "tsc -help", "tsc '-?'", "tsc {--version,}", "exit 0 && npm test", "PATH=/tmp npm test",
+    "NODE_OPTIONS=--require=x npm test", "| npm test"]) assert.deepEqual(kindsOf(c), [], c);
+});
+
+test("INFER-550: long digit runs and assignment runs stay fast", () => {
+  const t0 = Date.now();
+  classifyCommand("9".repeat(8000) + " ; echo " + "9".repeat(8000));
+  classifyCommand("a= ".repeat(1300) + "! ".repeat(2000));
+  assert.ok(Date.now() - t0 < 100);
 });
