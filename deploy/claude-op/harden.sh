@@ -152,8 +152,6 @@ if ! sudo cmp -s /etc/claude-op/firewall.nft.new /etc/claude-op/firewall.nft; th
 fi
 sudo mv -f /etc/claude-op/firewall.nft.new /etc/claude-op/firewall.nft
 sudo tee /etc/claude-op/check-firewall.sh.new >/dev/null <<CHK
-sudo chmod 0755 /etc/claude-op/check-firewall.sh.new
-sudo mv -f /etc/claude-op/check-firewall.sh.new /etc/claude-op/check-firewall.sh
 #!/bin/sh
 set -eu
 GATEWAY_PORT=${GATEWAY_PORT}
@@ -162,6 +160,8 @@ uid=\$(id -u claude-op)
 /usr/sbin/nft list chain inet claude_op out \\
   | grep -Eq "meta skuid (\\"claude-op\\"|\$uid) oifname \\"lo\\" tcp dport != \$GATEWAY_PORT reject"
 CHK
+sudo chmod 0755 /etc/claude-op/check-firewall.sh.new
+sudo mv -f /etc/claude-op/check-firewall.sh.new /etc/claude-op/check-firewall.sh
 echo '{ "permissions": { "defaultMode": "default", "disableAutoMode": "disable" } }' \
   | sudo tee /etc/claude-op/rc-settings.json >/dev/null
 MS=/etc/claude-code/managed-settings.json
