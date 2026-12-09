@@ -197,7 +197,8 @@ def fixture(work):
         assert effective["MemoryMax"] == "536870912" and effective["MemorySwapMax"] == "0", effective
         assert effective["ReadWritePaths"] == str(state), effective
         calls = effective["SystemCallFilter"]
-        assert calls.startswith("~") and {"socket", "socketpair", "connect"} <= set(calls[1:].split()), effective
+        blocked = {rule.partition(":")[0] for rule in calls[1:].split()}
+        assert calls.startswith("~") and {"socket", "socketpair", "connect"} <= blocked, effective
         pid = int(effective["MainPID"])
         assert pid > 1
         proc = Path("/proc") / str(pid)

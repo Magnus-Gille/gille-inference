@@ -19,7 +19,9 @@ PrivateDevices=yes
 PrivateNetwork=yes
 TemporaryFileSystem=/run:ro
 InaccessiblePaths=-/mnt -/media -/srv -/etc/gille-inference -/var/lib/gille-inference
-SystemCallFilter=~socket socketpair connect
+# libc's optional NSS probe must be able to fall back to local files.
+# Deny socket creation with EPERM, and keep the other network calls fatal.
+SystemCallFilter=~socket:EPERM socketpair connect
 RestrictNamespaces=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
