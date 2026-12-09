@@ -291,8 +291,10 @@ previous pair; an incomplete rollback is surfaced as a separate hard failure:
 The preferred hardware capture is the repository-owned exact-artifact runner. Its gitignored JSON
 config pins the full runtime revision and SHA-256 of `llama-server`, the Vulkan library, model,
 optional mmproj, and fixture file; it also declares every serving flag, candidate depth, and
-concurrency cell. The runtime must expose the full configured commit and the configured Vulkan
-device through `--version` and `--list-devices`. The runner hashes all artifacts before unloading
+concurrency cell. The runtime's `--version` must name the configured commit, and
+`--list-devices` the configured Vulkan device. Stock llama.cpp prints only the abbreviated hash, so
+a standalone hex prefix of at least seven characters is accepted; the binary's reviewed SHA-256,
+checked first, is what proves identity (INFER-544). No `core.abbrev 40` rebuild is needed. The runner hashes all artifacts before unloading
 anything and rehashes them after restoration before it can publish complete evidence,
 then Latin-rotates direct and every MTP depth so each arm occupies every execution position once.
 For direct plus depths 1 and 2 this is nine cold process/model launches, with one benchmark

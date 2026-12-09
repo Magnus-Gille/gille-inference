@@ -170,7 +170,9 @@ HOMESERVER_OWNER_KEY=… curl -sS http://100.64.0.10:8080/v1/chat/completions \
   -d '{"model":"ornith-1.5-35b","messages":[{"role":"user","content":"ping"}],"max_tokens":16}'
 ```
 
-Rollback (≈5 s, if needed):
+Rollback (≈5 s, if needed). **Historical record; blocked as written until `INFER-563`:** the
+restart below has no drain or admission fence, so do not run it until reconciled; a maintenance window alone is not sufficient while the gateway unit hard-requires llama-swap, because the restart also restarts the gateway and destroys its exclusive-window fence (see [`deploy/README.md`](../deploy/README.md) step 4) ([ADR-010](./adr-010-m5-host-security-ownership.md)). Incident
+containment covers stopping a service, not restoring configuration and restarting the backend.
 
 ```bash
 sudo install -o root -g gille-llama-swap -m 0640 \

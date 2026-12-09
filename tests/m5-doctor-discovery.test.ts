@@ -79,6 +79,7 @@ type DiagnoseOptions = {
   askTruncated?: boolean;
   askUnknownCompletion?: boolean;
   askTemporaryFailure?: boolean;
+  askBusy?: boolean;
   profileConfig?: { publicGatewayUrl: string; privateGatewayUrl?: string };
   visitedEndpoints?: string[];
   timeoutMs?: number;
@@ -110,6 +111,7 @@ async function diagnose({
   askTruncated = false,
   askUnknownCompletion = false,
   askTemporaryFailure = false,
+  askBusy = false,
   profileConfig = PROFILE,
   visitedEndpoints,
   timeoutMs = failure === "public_timeout" ? 1_000 : 10_000,
@@ -213,6 +215,18 @@ async function diagnose({
             },
           });
         }
+        if (askBusy) {
+          return rpcResult(request.id, {
+            isError: true,
+            content: [{ type: "text", text: `The server is busy. Retry after 5s. ${SECRET}` }],
+            _meta: {
+              m5_code: "server_busy",
+              request_id: "77777777-7777-4777-8777-777777777777",
+              retryable: true,
+              retry_after_seconds: 5,
+            },
+          });
+        }
         if (askTemporaryFailure) {
           return rpcResult(request.id, {
             isError: true,
@@ -293,9 +307,9 @@ async function diagnose({
     },
   });
   expect(askCalls).toBe(
-    askFailure || askSuccess || askTruncated || askUnknownCompletion || askTemporaryFailure ? 1 : 0,
+    askFailure || askSuccess || askTruncated || askUnknownCompletion || askTemporaryFailure || askBusy ? 1 : 0,
   );
-  if (askFailure || askSuccess || askTruncated || askUnknownCompletion || askTemporaryFailure) {
+  if (askFailure || askSuccess || askTruncated || askUnknownCompletion || askTemporaryFailure || askBusy) {
     expect(askEndpoints).toEqual([inferenceProbe?.route]);
   }
   return result;
@@ -445,6 +459,16 @@ describe("m5 doctor model-discovery diagnostics", () => {
       });
     });
 
+    it("accepts ask_batch (INFER-525) for an ask key without flagging it", async () => {
+      const result = await diagnose({
+        identityScope: "ask",
+        publicTools: [...ASK_TOOLS, "ask_batch"],
+        inferenceProbe: { route: "public", model: "safe-model" },
+        askSuccess: true,
+      });
+      expect(result).toMatchObject({ status: "mcp_reachable", inference_probe: { status: "succeeded" } });
+    });
+
     it("rejects an ask key without ask on the explicit probe path", async () => {
       const result = await diagnose({
         identityScope: "ask",
@@ -579,6 +603,23 @@ describe("m5 doctor model-discovery diagnostics", () => {
     expect(result.inference_probe).not.toHaveProperty("request_id");
     expect(JSON.stringify(result)).not.toContain("66666666-6666-4666-8666-666666666666");
     expect(JSON.stringify(result)).not.toContain("unavailable_until");
+    expectNoTaintedContent(result);
+  });
+
+  it("keeps the server_busy code in the inference probe without the request id (INFER-242)", async () => {
+    const result = await diagnose({
+      inferenceProbe: { route: "private", model: "safe-model" },
+      askBusy: true,
+    });
+    expect(result).toMatchObject({
+      status: "degraded",
+      inference: { public: "not_checked", private: "failed" },
+      inference_probe: {
+        status: "failed", route: "private", model: "safe-model", diagnostic_code: "server_busy",
+      },
+    });
+    expect(result.inference_probe).not.toHaveProperty("request_id");
+    expect(JSON.stringify(result)).not.toContain("77777777-7777-4777-8777-777777777777");
     expectNoTaintedContent(result);
   });
 

@@ -35,6 +35,16 @@ A newer llama.cpp revision also means a new relocatable runtime bundle (origin-r
 checksums, `readelf -d`/`ldd` with nothing resolving through `scratch`); see
 [`deploy/README.md`](../deploy/README.md#deploying-llama-swap-roster-changes).
 
+### Qwen4-35B-A3B release (2026-12-04)
+
+The first open Qwen 4 model is `Qwen/Qwen4-35B-A3B` (`Qwen4MoeForConditionalGeneration`). Upstream
+llama.cpp `74e7f44650e264c311e777cd894e24f9847dc050` ("model: qwen4", #33626) maps the official
+`Qwen4`/`Qwen4Moe` classes onto the existing `qwen4exp` runtime, and `FAMILIES` now carries that
+family. Its MTP head ships as a separate sidecar GGUF and is drafted by the arch-generic `draft-mtp`
+implementation, so the family overrides the arch-named MTP source check. The checker reports PASS
+for this architecture at that commit (source-level only). The 27B steps below still apply once a
+dense Qwen 4 release exists.
+
 ### Runtime candidate (noted 2026-11-13, not a pin)
 
 Start the runtime search at llama.cpp
@@ -106,7 +116,10 @@ npx tsx scripts/evaluate-model.ts --evaluation-id manual-eval-qwen4-27b-<yyyymmd
 
 Then the real run per [`model-evaluation-runbook.md`](./model-evaluation-runbook.md). Also run one
 short release canary of the exact serving profile (text, thinking off per request, image if
-multimodal, MTP acceptance) under the GPU lease.
+multimodal, MTP acceptance) under the GPU lease. **Blocked until `INFER-563`:** a lease-only
+canary does not exclude admitted traffic; do not run it until it runs inside a verified exclusive
+maintenance window held through cleanup and residency restoration
+([ADR-010](./adr-010-m5-host-security-ownership.md)).
 
 ## 6. Customer release
 
@@ -120,6 +133,9 @@ multimodal, MTP acceptance) under the GPU lease.
 4. Owner-confirmed roster transaction:
    `tsx scripts/promote-manual.ts --key qwen4-27b --spec <reviewed private spec> --dry-run`, then
    without `--dry-run` with `PROMOTE_MAX_SERVED` set to the current roster size plus one.
+   **Blocked until `INFER-563`:** the live (non-dry-run) step restarts llama-swap without a verified
+   drain and admission fence; do not run it until reconciled
+   ([ADR-010](./adr-010-m5-host-security-ownership.md)). The dry run remains allowed.
 5. Owner-confirmed gateway deploy with `scripts/deploy-gateway.sh deploy <accepted-full-sha>`, then
    authenticated private and public edge canaries against the new ID and a tested rollback.
 

@@ -345,7 +345,7 @@ export const servedProvenanceSchema = z.object({
   identities: identitiesSchema,
   effectiveConfiguration: effectiveConfigurationSchema,
   // Version 1 normalizes an omitted launchConfiguration to explicit per-field unknown evidence.
-  launchConfiguration: launchConfigurationSchema.default(unknownLaunchConfiguration()),
+  launchConfiguration: launchConfigurationSchema.default(unknownLaunchConfiguration),
   environment: evidenceSchema(environmentSchema),
   configurationIdentity: configurationIdentitySchema,
 }).strict();

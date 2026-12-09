@@ -5,3 +5,6 @@
 # INFER-519: the first PR commit asserted the served model ID inline in a toMatchObject literal.
 # The follow-up commit asserts it separately; this fingerprint covers only that historical line.
 a28449ce99522ee0e020659f376839b2ba243805:tests/manual-promotion.test.ts:generic-api-key:207
+# INFER-543: the first PR commit named the regression test's fake bearer value inline as a string
+# literal. The follow-up commit builds the sentinel from parts; this covers only that historical line.
+56e6b86d64c0785d126cb2eeedfe61aad35197ed:tests/autonomy-notify.test.ts:generic-api-key:8

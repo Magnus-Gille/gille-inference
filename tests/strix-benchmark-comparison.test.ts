@@ -5,6 +5,7 @@ import {
   parseStrixComparisonArgs,
   renderStrixComparisonMarkdown,
 } from "../src/homeserver/strix-benchmark-comparison.js";
+import { hashDraftSettings } from "../src/homeserver/strix-server-benchmark.js";
 
 const provenance = {
   schemaVersion: 1 as const,
@@ -76,6 +77,85 @@ describe("Strix benchmark comparison", () => {
       ...candidate,
       provenance: { ...candidate.provenance, kvTypeK: "f16" },
     }, "cache")).toThrow(/kvTypeK/);
+  });
+
+  it("binds an external drafter artifact to speculative provenance only", () => {
+    const control = report({ provenance: { ...provenance, serverArgsInvariantSha256: "9".repeat(64) } });
+    const candidate = report({
+      provenance: {
+        ...provenance,
+        serverArgsInvariantSha256: "9".repeat(64),
+        serverArgsSha256: "1".repeat(64),
+        speculation: "draft-dspark",
+        draftDepth: 3,
+        draftArtifactSha256: "2".repeat(64),
+        draftSettingsSha256: "4".repeat(64),
+        speculationThresholdsSha256: "c".repeat(64),
+      },
+    });
+    expect(compareStrixServerReports(control, candidate, "speculation").axis).toBe("speculation");
+    // Runtime axis with the same external drafter mode on both sides: only the digest is disallowed.
+    const runtimeControl = report({ provenance: { ...candidate.provenance } });
+    const runtimeCandidate = report({
+      provenance: { ...candidate.provenance, runtimeCommit: "8".repeat(40), runtimeBinarySha256: "8".repeat(64), draftArtifactSha256: "3".repeat(64) },
+    });
+    expect(() => compareStrixServerReports(runtimeControl, runtimeCandidate, "runtime")).toThrow(/draftArtifactSha256/);
+    expect(compareStrixServerReports(runtimeControl, report({
+      provenance: { ...runtimeCandidate.provenance, draftArtifactSha256: "2".repeat(64) },
+    }), "runtime").axis).toBe("runtime");
+    // Same drafter bytes but different offload (-ngld) is not a runtime-only change.
+    expect(() => compareStrixServerReports(runtimeControl, report({
+      provenance: { ...runtimeCandidate.provenance, draftArtifactSha256: "2".repeat(64), draftSettingsSha256: "5".repeat(64) },
+    }), "runtime")).toThrow(/draftSettingsSha256/);
+    // Changed draft acceptance thresholds are a speculation change, not a runtime-only change.
+    expect(() => compareStrixServerReports(
+      report({ provenance: { ...runtimeControl.provenance, speculationThresholdsSha256: "a".repeat(64) } }),
+      report({ provenance: { ...runtimeCandidate.provenance, draftArtifactSha256: "2".repeat(64), speculationThresholdsSha256: "b".repeat(64) } }),
+      "runtime",
+    )).toThrow(/speculationThresholdsSha256/);
+    // With both threshold digests absent, a speculative runtime comparison cannot prove thresholds held.
+    const { speculationThresholdsSha256: _t1, ...noThresholdControl } = runtimeControl.provenance as any;
+    expect(() => compareStrixServerReports(
+      report({ provenance: noThresholdControl }),
+      report({ provenance: { ...noThresholdControl, runtimeCommit: "8".repeat(40), runtimeBinarySha256: "8".repeat(64) } }),
+      "runtime",
+    )).toThrow(/requires speculationThresholdsSha256 on both reports/);
+    // An archived direct control (no digest) compares with a fresh direct capture (empty-set digest).
+    const fresh = { ...provenance, runtimeCommit: "8".repeat(40), runtimeBinarySha256: "8".repeat(64),
+      serverArgsSha256: "1".repeat(64), speculationThresholdsSha256: hashDraftSettings([]) };
+    expect(compareStrixServerReports(report(), report({ provenance: fresh }), "runtime").axis).toBe("runtime");
+    expect(() => compareStrixServerReports(report(), report({
+      provenance: { ...fresh, speculationThresholdsSha256: hashDraftSettings([["--spec-draft-p-min", "0.8"]]) },
+    }), "runtime")).toThrow(/speculationThresholdsSha256/);
+    // Exactly one speculative report missing its threshold digest is still refused.
+    expect(() => compareStrixServerReports(
+      report({ provenance: noThresholdControl }),
+      report({ provenance: { ...runtimeControl.provenance, runtimeCommit: "8".repeat(40), runtimeBinarySha256: "8".repeat(64) } }),
+      "runtime",
+    )).toThrow(/requires speculationThresholdsSha256 on both reports/);
+    // Direct-only comparisons keep working without the digest.
+    expect(compareStrixServerReports(report(), report({
+      provenance: { ...provenance, runtimeCommit: "8".repeat(40), runtimeBinarySha256: "8".repeat(64), serverArgsSha256: "1".repeat(64) },
+    }), "runtime").axis).toBe("runtime");
+    // An unknown (e.g. misspelled) mode cannot bypass the drafter digest rules.
+    const { draftArtifactSha256: _a, draftSettingsSha256: _s, ...bare } = candidate.provenance;
+    expect(() => compareStrixServerReports(control, report({ provenance: { ...bare, speculation: "draft-dpsark" } }), "speculation"))
+      .toThrow(/speculation must be one of/);
+    expect(() => compareStrixServerReports(control, report({
+      provenance: { ...candidate.provenance, draftSettingsSha256: undefined },
+    }), "speculation")).toThrow(/present together/);
+    expect(() => compareStrixServerReports(report({
+      provenance: { ...provenance, draftArtifactSha256: "2".repeat(64), draftSettingsSha256: "4".repeat(64) },
+    }), candidate, "speculation")).toThrow(/requires an enabled speculative arm/);
+    const { draftArtifactSha256: _omitted, draftSettingsSha256: _settings, ...withoutDigest } = candidate.provenance;
+    expect(() => compareStrixServerReports(control, report({ provenance: withoutDigest }), "speculation"))
+      .toThrow(/draftArtifactSha256 is required for draft-dspark/);
+    expect(() => compareStrixServerReports(control, report({
+      provenance: { ...candidate.provenance, speculation: "draft-mtp" },
+    }), "speculation")).toThrow(/separate drafter/);
+    expect(() => compareStrixServerReports(control, report({
+      provenance: { ...candidate.provenance, draftArtifactSha256: "XYZ" },
+    }), "speculation")).toThrow(/draftArtifactSha256/);
   });
 
   it("compares identical workload cells and preserves quality as a separate gate", () => {

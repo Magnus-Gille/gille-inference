@@ -1,4 +1,5 @@
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
+import { attributeGpuMemory, type GpuAttribution } from "./gpu-attribution.js";
 import { timingSafeEqual, createHash, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import {
@@ -9,7 +10,7 @@ import {
   ServedIdentityMismatchError,
   unknownAliasRosterIds,
 } from "./served-model-identity.js";
-import { clampMaxTokensForModel, loadConfig, type HomeserverConfig } from "./config.js";
+import { clampMaxTokensForModel, loadConfig, maxTokensTier, reservationMaxTokens, type HomeserverConfig } from "./config.js";
 import { countOverlappingStaticValues, effectiveStaticCounts, staticKeyStartupLine } from "./static-keys.js";
 import {
   listModels,
@@ -42,6 +43,7 @@ import {
   grantExistingChatModelToCustomerKeys,
   redeemInvite,
   reserveCredits,
+  creditsWouldFit,
   reconcileCredits,
   recordUsage as recordCreditUsage,
   recordKeyUse,
@@ -58,6 +60,8 @@ import {
 } from "./keystore.js";
 import { checkQuota, recordUsage, checkRateWindow, snapshotQuota, type QuotaLimits, type QuotaReservation } from "./quota.js";
 import { describeQuotaFailure, quotaScopeForPrincipal } from "./quota-error.js";
+import { estimateChatPromptTokens } from "./token-estimate.js";
+import { reserveCreditsAndQuota } from "./credit-quota-reservation.js";
 import { describeCreditBalance } from "./account-balance.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -73,7 +77,7 @@ import {
 } from "./maintenance-window.js";
 import { makeError, sendError, classifyUpstreamError, projectUpstreamError } from "./errors.js";
 import { createAccessLogger, setDefaultLogger, defaultLogger } from "./access-log.js";
-import { admitHostMemory, createModelStartAdmission, HostMemoryAdmissionError, readHostMemory, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission } from "./host-memory-admission.js";
+import { admitHostMemoryWithLease, dispatchHoldingLease, createModelStartAdmission, startLeaseGuard, StartLeaseRegistry, HostMemoryAdmissionError, readHostMemory, readPciDeviceGttUsed, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission, type StartLease } from "./host-memory-admission.js";
 import { handleMcpPost, isAdoptionEvidenceToolCall, isCodeLoopOwner } from "./mcp.js";
 import { sweepCodeLoopSandboxes } from "./code-loop.js";
 import { gatewayRelease } from "./gateway-release.js";
@@ -240,6 +244,8 @@ interface PrincipalContext {
    * grant's backing key, and the gateway accepts it on POST /mcp only.
    */
   oauthGrantId?: string;
+  /** INFER-525: re-resolve the exact presented credential (see McpPrincipal.revalidate). */
+  revalidate?: () => { scope: KeyScope; keyHash: string | null } | null;
 }
 
 /** Closed route allow-list for scope `ask` (INFER-450). Keys are `${METHOD} ${pathname}`. */
@@ -296,6 +302,10 @@ function resolvePrincipal(
       creditLimit: key.creditLimit,
       creditsUsed: key.creditsUsed,
       oauthGrantId: resolved.grantId,
+      revalidate: () => {
+        const again = cfg.oauth.enabled === "on" ? resolveAccessToken(token, new Date(), { touch: false }) : null;
+        return again === null || again.grantId !== resolved.grantId ? null : { scope: again.key.scope, keyHash: again.key.keyHash };
+      },
     };
   }
 
@@ -317,6 +327,10 @@ function resolvePrincipal(
       keyHash: rec.keyHash,
       creditLimit: rec.creditLimit,
       creditsUsed: rec.creditsUsed,
+      revalidate: () => {
+        const again = lookupKey(token);
+        return again === null ? null : { scope: again.scope, keyHash: again.keyHash };
+      },
     };
   }
 
@@ -654,7 +668,7 @@ interface ModelResidencyResponseRow {
 }
 
 type ModelResidencyResponse =
-  | { models: ModelResidencyResponseRow[]; hostMemory: HostMemoryResponse; resourceEvidence: ResourceEvidence; activityEvidence: ActivityEvidence; status?: never }
+  | { models: ModelResidencyResponseRow[]; hostMemory: HostMemoryResponse; gpuAttribution: GpuAttribution; resourceEvidence: ResourceEvidence; activityEvidence: ActivityEvidence; status?: never }
   | { status: "unavailable"; resourceEvidence: ResourceEvidence; models?: never };
 
 /**
@@ -749,14 +763,37 @@ async function readResourceEvidence(
   return { admissionMode, oom: { status: "unknown", oomKillCount: null, observedAt: null } };
 }
 
+/** Bound on the serving-GPU GTT read for attribution (INFER-355); a sysfs read is normally µs. */
+const SERVING_GTT_READ_TIMEOUT_MS = 250;
+/** The one outstanding serving-GPU GTT read, if any (it may outlive the request that started it). */
+let servingGttReadInFlight: Promise<number | null> | null = null;
+
+/** Bound on the second residency snapshot around the GTT read (INFER-355), body parsing included. */
+const RESIDENCY_REOBSERVATION_TIMEOUT_MS = 2_000;
+
 /** Read and narrow the content-blind model-residency diagnostic for the HTTP surface. */
+/**
+ * The optional attribution probe must not push a successful residency read past a caller's
+ * deadline (the readiness journey allows 5 s for the whole request). It runs only while the
+ * handler is inside this budget, and never longer than RESIDENCY_REOBSERVATION_TIMEOUT_MS.
+ */
+const RESIDENCY_ATTRIBUTION_BUDGET_MS = 2_500;
+
 async function readModelResidency(
   includeAlias: boolean,
   readMemory: () => Promise<HostMemoryReadResult>,
   admissionMode: HostMemoryAdmissionMode,
   readOom: () => Promise<number | null>,
   readAdmission: () => AdmissionState,
+  attribution: {
+    peakBytesByModel: ReadonlyMap<string, number>;
+    gttMinBytesByModel: ReadonlyMap<string, number>;
+    baselineBytes?: number;
+    servingPciAddress?: string;
+    readServingGttUsed: (pciAddress: string) => Promise<number | null>;
+  },
 ): Promise<ModelResidencyResponse> {
+  const handlerStartedAtMs = performance.now(); // monotonic: a clock rewind must not extend the budget
   const resourceEvidence = await readResourceEvidence(admissionMode, readOom);
   let running: Awaited<ReturnType<typeof getRunningSnapshot>>;
   try {
@@ -802,6 +839,76 @@ async function readModelResidency(
     };
   });
   const hostMemory = await readHostMemoryForResidency(readMemory);
+  // GPU attribution reads only the configured serving GPU: the host-memory pair is the first
+  // readable card, which on a multi-GPU host need not be the one serving the models. The read is
+  // capped by what is left of the attribution budget, and at most one is outstanding: a stalled
+  // sysfs read keeps its filesystem worker until it settles, so overlapping callers get unknown
+  // instead of starting another blocked read.
+  let servingGttUsed: number | null = null;
+  const gttBudgetMs = Math.min(
+    SERVING_GTT_READ_TIMEOUT_MS,
+    RESIDENCY_ATTRIBUTION_BUDGET_MS - (performance.now() - handlerStartedAtMs),
+  );
+  if (attribution.servingPciAddress !== undefined && gttBudgetMs > 0 && servingGttReadInFlight === null) {
+    const read = Promise.resolve()
+      .then(() => attribution.readServingGttUsed(attribution.servingPciAddress!))
+      .catch(() => null);
+    servingGttReadInFlight = read;
+    void read.finally(() => {
+      if (servingGttReadInFlight === read) servingGttReadInFlight = null;
+    });
+    let gttTimer: NodeJS.Timeout | undefined;
+    try {
+      servingGttUsed = await Promise.race([
+        read,
+        new Promise<null>((resolve) => {
+          gttTimer = setTimeout(() => resolve(null), gttBudgetMs);
+          gttTimer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (gttTimer !== undefined) clearTimeout(gttTimer);
+    }
+  }
+  // Re-observe residency after the counter read so a swap during the read is not attributed.
+  let runningAfter: Awaited<ReturnType<typeof getRunningSnapshot>> | null = null;
+  const probeBudgetMs = Math.min(
+    RESIDENCY_REOBSERVATION_TIMEOUT_MS,
+    RESIDENCY_ATTRIBUTION_BUDGET_MS - (performance.now() - handlerStartedAtMs),
+  );
+  if (servingGttUsed !== null && probeBudgetMs > 0) {
+    // The deadline covers the whole call including body parsing: fetchWithTimeout stops timing
+    // once headers arrive, and a stalled body must not withhold the diagnostic already gathered.
+    const probe = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      runningAfter = await Promise.race([
+        getRunningSnapshot(probe.signal),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            probe.abort();
+            reject(new Error("residency re-observation timed out"));
+          }, probeBudgetMs);
+          timer.unref?.();
+        }),
+      ]);
+    } catch {
+      runningAfter = null;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      // A non-2xx answer returns before its body is read; abort so no connection is left open.
+      probe.abort();
+    }
+  }
+  const gpuAttribution = attributeGpuMemory({
+    servingDeviceBound: attribution.servingPciAddress !== undefined,
+    gttUsedBytes: servingGttUsed,
+    residentBefore: running,
+    residentAfter: runningAfter,
+    peakBytesByModel: attribution.peakBytesByModel,
+    gttMinBytesByModel: attribution.gttMinBytesByModel,
+    ...(attribution.baselineBytes === undefined ? {} : { baselineBytes: attribution.baselineBytes }),
+  });
   const admission = readAdmission();
   const activityEvidence: ActivityEvidence = {
     gateway: {
@@ -814,7 +921,7 @@ async function readModelResidency(
     },
     backend: { status: "not_probed" },
   };
-  return { models: modelsOutput, hostMemory, resourceEvidence, activityEvidence };
+  return { models: modelsOutput, hostMemory, gpuAttribution, resourceEvidence, activityEvidence };
 }
 
 // ─── Portal HTML (self-service invite → key page) ──────────────────────────────────
@@ -1119,6 +1226,7 @@ function estimateTokens(rawBody: string, effectiveMax: number): number {
   return Math.ceil(rawBody.length / 4) + effectiveMax;
 }
 
+
 interface ParsedChatBody {
   obj: Record<string, unknown>;
   model: string | null;
@@ -1166,18 +1274,23 @@ async function admitAndMeterLogged(
   // the key is still under its limit; SQLite serializes the writes, so the cap holds under
   // concurrency. We reconcile reserve→real after the call. keyHash null = no credit row
   // (legacy static keys) → skip; those are uncapped by design.
+  //
+  // INFER-531: this early step is a read-only probe that keeps 402 ahead of the allow-list checks.
+  // The authoritative debit is made together with the quota reservation in ONE SQLite transaction
+  // (reserveCreditsAndQuota, below), so a quota refusal or a store fault never leaves a credit
+  // debit that a second, possibly failing, refund write would have to undo.
   const creditReserve = estTokens;
   let creditReserved = false;
-  if (principal.keyHash !== null && principal.creditLimit > 0) {
-    if (!reserveCredits(principal.keyHash, creditReserve).ok) {
-      lctx.status = 402;
-      lctx.outcome = "credits_exhausted";
-      lctx.errorClass = "credits_exhausted";
-      lctx.admission = "n/a";
-      sendError(res, makeError("credits_exhausted"));
-      return;
-    }
-    creditReserved = true;
+  const creditsExhausted = (): void => {
+    lctx.status = 402;
+    lctx.outcome = "credits_exhausted";
+    lctx.errorClass = "credits_exhausted";
+    lctx.admission = "n/a";
+    sendError(res, makeError("credits_exhausted"));
+  };
+  if (principal.keyHash !== null && principal.creditLimit > 0 && !creditsWouldFit(principal.keyHash, creditReserve)) {
+    creditsExhausted();
+    return;
   }
 
   // Unwind the credit reservation on any pre-inference rejection below (allow-list / quota /
@@ -1268,11 +1381,24 @@ async function admitAndMeterLogged(
         }
       }
 
-      // Quota. On success this returns a reservation handle (M1): the daily budget is debited
-      // atomically here, and the handle lets recordUsage() reconcile the exact event + daily delta.
-      const q = checkQuota(principal.alias, principal.limits, estTokens);
-      if (!q.ok) {
-        releaseReserve();
+      // Credits + quota in one transaction (INFER-531). On success this returns the quota
+      // reservation handle (M1): the daily budget is debited atomically here, and the handle lets
+      // recordUsage() reconcile the exact event + daily delta. A refusal leaves nothing debited.
+      const reserved = reserveCreditsAndQuota({
+        keyHash: principal.keyHash,
+        creditLimit: principal.creditLimit,
+        alias: principal.alias,
+        limits: principal.limits,
+        estTokens: creditReserve,
+      });
+      if (!reserved.ok && reserved.reason === "credits") {
+        // A concurrent request spent the remaining credits after the early probe.
+        creditsExhausted();
+        finishAdmissionTrace(lctx.outcome);
+        return { admitted: false as const };
+      }
+      if (!reserved.ok) {
+        const q = reserved.decision;
         const failure = describeQuotaFailure(q, estTokens, principal);
         lctx.status = 429;
         lctx.outcome = "rate_limited";
@@ -1293,7 +1419,8 @@ async function admitAndMeterLogged(
         return { admitted: false as const };
       }
 
-      reservation = q.reservation;
+      creditReserved = reserved.creditReserved;
+      reservation = reserved.decision.reservation;
 
       // Admission.
       const admitStart = Date.now();
@@ -1483,11 +1610,6 @@ function traceErrorClassForOutcome(outcome: string, errorClass: string | null): 
 // whereas canonicalizeModelTrusted() validates them against the resident catalogue → real id). No
 // HTTP path imported it; every record site now uses canonicalizeModelTrusted() (catalogue.ts).
 
-/** Estimate prompt tokens from the raw body when no usage frame is available. */
-function estimatePromptTokens(rawBody: string): number {
-  return Math.ceil(rawBody.length / 4);
-}
-
 /** A metered result that charges nothing (errored / non-2xx upstream). */
 const ZERO_RESULT: MeteredResult = { totalTokens: 0, promptTokens: null, completionTokens: null, canonicalModel: null, ttftMs: null };
 
@@ -1675,7 +1797,17 @@ async function handleSystemOneProxy(
     sendError(res, makeError("model_not_found", { param: "model" }));
     return modelNotFoundResult();
   }
-  const memoryRejection = await admitHostMemory(cfg.hostMemoryAdmission, req.model, memoryDeps, req.model);
+  const { rejection: memoryRejection, lease: startLease } =
+    await admitHostMemoryWithLease(cfg.hostMemoryAdmission, req.model, memoryDeps, req.model);
+  // A caller that left during the observation is not dispatched (the close listener below is
+  // registered after this wait and a missed 'close' is not replayed).
+  if (cfg.hostMemoryAdmission.mode !== "off" && res.destroyed && !res.writableEnded) {
+    startLease?.release();
+    lctx.status = 499;
+    lctx.outcome = "client_closed";
+    lctx.errorClass = "client_closed";
+    return ZERO_RESULT;
+  }
   if (memoryRejection !== null) {
     lctx.status = 503;
     lctx.outcome = "memory_refused";
@@ -1698,12 +1830,13 @@ async function handleSystemOneProxy(
     }
   });
   try {
-    const upstream = await fetch(`${cfg.lmStudioBaseUrl}/systemone`, {
+    // INFER-352: the backend's HTTP answer ends this request's start lease; a failed call keeps it.
+    const upstream = await dispatchHoldingLease(startLease, () => fetch(`${cfg.lmStudioBaseUrl}/systemone`, {
       method: "POST",
       headers: { "content-type": "application/json", ...currentTraceHeaders() },
       body: JSON.stringify(req.body),
       signal: AbortSignal.any([AbortSignal.timeout(cfg.callTimeoutMs), clientGone.signal]),
-    });
+    }));
     // Project a closed code only; never forward upstream messages or HTML.
     if (!upstream.ok) {
       // Only Clef's reviewed template (ubatch = ctx = contract) gives a 500 that can mean "input too large".
@@ -1825,7 +1958,6 @@ const HANDLER_OWNED_OUTCOMES = new Set([
 ]);
 
 async function handleChatProxy(
-  rawBody: string,
   parsed: ParsedChatBody,
   res: ServerResponse,
   cfg: HomeserverConfig,
@@ -1833,6 +1965,8 @@ async function handleChatProxy(
   lctx: LogCtx,
   principal: PrincipalContext,
   memoryDeps: HostMemoryAdmissionDeps,
+  /** The admission prompt estimate, reused when the upstream reports no usage (INFER-548). */
+  promptEstimate: number,
   contentCapture: ContentCapture = "default",
 ): Promise<MeteredResult> {
   // C3: the model is safe to label only after upstream returns 2xx for it. We thread the
@@ -2005,13 +2139,17 @@ async function handleChatProxy(
   // above never reaches llama-swap). A refusal never reaches upstream and returns ZERO_RESULT, so
   // the spine releases the admission slot and reconciles credits/quota to 0 like any failed call.
   // The raw requested model string is what llama-swap would start, so it is what we check.
+  let startLease: StartLease | null = null;
   if (parsed.model !== null) {
-    const memoryRejection = await admitHostMemory(cfg.hostMemoryAdmission, parsed.model, memoryDeps, lctx.model);
+    const admission = await admitHostMemoryWithLease(cfg.hostMemoryAdmission, parsed.model, memoryDeps, lctx.model);
+    const memoryRejection = admission.rejection;
+    startLease = admission.lease;
     // The disconnect listener below is registered after this wait and a missed 'close' is not
     // replayed, so a caller that left during the observation is detected here. Nothing reached
     // upstream, so there is no model start and no recurrent state to clear. (In `off` mode the
     // check does no I/O and cannot span a disconnect, so the existing flow is left untouched.)
     if (cfg.hostMemoryAdmission.mode !== "off" && res.destroyed && !res.writableEnded) {
+      startLease?.release();
       lctx.status = 499;
       lctx.outcome = "client_closed";
       lctx.errorClass = "client_closed";
@@ -2086,13 +2224,14 @@ async function handleChatProxy(
           ...(contentCapture === "suppressed" ? { contentCapture } : {}),
         });
       }
-      upstream = await fetch(`${cfg.lmStudioBaseUrl}/chat/completions`, {
+      // INFER-352: the backend's HTTP answer ends the start lease; a failed call keeps it.
+      upstream = await dispatchHoldingLease(startLease, () => fetch(`${cfg.lmStudioBaseUrl}/chat/completions`, {
         method: "POST",
         headers: { "content-type": "application/json", ...currentTraceHeaders() },
         body: JSON.stringify(body),
         // Abort on EITHER the call timeout OR a client disconnect (whichever fires first).
         signal: AbortSignal.any([AbortSignal.timeout(cfg.callTimeoutMs), clientGone.signal]),
-      });
+      }));
     } catch (err) {
     // #22: a client disconnect during the initial fetch — bill 0, record a distinct outcome, and
     // do NOT misclassify it as an upstream timeout. The client is gone, so the envelope is moot.
@@ -2432,11 +2571,17 @@ async function handleChatProxy(
     if (usage !== null) {
       return { totalTokens: usage, promptTokens: prompt, completionTokens: completion, canonicalModel: servedModel, ttftMs };
     }
-    // No usage frame: fall back to a conservative estimate (prompt + capped completion).
+    // A usage frame without total_tokens still carries both counts: bill what was reported.
+    if (prompt !== null && completion !== null) {
+      return { totalTokens: prompt + completion, promptTokens: prompt, completionTokens: completion, canonicalModel: servedModel, ttftMs };
+    }
+    // No usage frame: fall back to a conservative estimate (prompt + capped completion). An
+    // owner's uplifted allowance is headroom, not observed output: bill the ordinary ceiling.
+    const fallbackCompletion = reservationMaxTokens(cfg, parsed.model, effectiveMax, maxTokensTier(principal));
     return {
-      totalTokens: estimatePromptTokens(rawBody) + effectiveMax,
-      promptTokens: estimatePromptTokens(rawBody),
-      completionTokens: effectiveMax,
+      totalTokens: promptEstimate + fallbackCompletion,
+      promptTokens: promptEstimate,
+      completionTokens: fallbackCompletion,
       canonicalModel: servedModel,
       ttftMs,
     };
@@ -2589,8 +2734,8 @@ async function handleChatProxy(
     emitInferenceTrace("ok");
     emitResponseTrace("ok");
     return {
-      totalTokens: estimatePromptTokens(rawBody),
-      promptTokens: estimatePromptTokens(rawBody),
+      totalTokens: promptEstimate,
+      promptTokens: promptEstimate,
       completionTokens: null,
       canonicalModel: servedModel,
       ttftMs: null,
@@ -2600,8 +2745,8 @@ async function handleChatProxy(
     emitInferenceTrace("ok");
     emitResponseTrace("ok");
     return {
-      totalTokens: estimatePromptTokens(rawBody),
-      promptTokens: estimatePromptTokens(rawBody),
+      totalTokens: promptEstimate,
+      promptTokens: promptEstimate,
       completionTokens: null,
       canonicalModel: servedModel,
       ttftMs: null,
@@ -2988,10 +3133,11 @@ async function handleDelegate(
     acquireBackground: (abort) => controller.snapshot().maintenanceMode
       ? null : controller.tryAcquireBackground(abort),
     beforeModelStart: async (model, options) => {
-      await beforeModelStart(model, options);
+      const lease = await beforeModelStart(model, options);
       // From here an upstream attempt may occur. Preserve the stamped claim on any later
       // retry refusal; only a first pre-inference refusal proves replay remains safe.
       inferenceMayHaveStarted = true;
+      return lease;
     },
     prompt: params.prompt,
     taskType: params.taskType,
@@ -3108,13 +3254,18 @@ function scheduleReviewCascadeAfterDelegate(
         ? null : controller.tryAcquireBackground(abort),
       infer: async (modelId, prompt, cascadeCfg, signal) => {
         if (signal.aborted) return { ok: false, cancelled: true };
+        let lease: StartLease;
         try {
-          await beforeModelStart(modelId);
+          lease = await beforeModelStart(modelId, { callTimeoutMs: cascadeCfg.timeoutMs });
         } catch (error) {
           if (error instanceof HostMemoryAdmissionError) return { ok: false, resourceRefused: true };
           throw error;
         }
-        if (signal.aborted) return { ok: false, cancelled: true };
+        const guard = startLeaseGuard(lease);
+        if (signal.aborted) {
+          guard.settle();
+          return { ok: false, cancelled: true };
+        }
         const call = new AbortController();
         const propagate = () => call.abort();
         signal.addEventListener("abort", propagate, { once: true });
@@ -3125,6 +3276,7 @@ function scheduleReviewCascadeAfterDelegate(
             temperature: 0,
             responseFormat: { type: "json_object" },
             signal: call.signal,
+            startLease: guard.hooks,
           });
           if (signal.aborted) return { ok: false, cancelled: true, latencyMs: result.durationMs };
           return result.ok
@@ -3134,6 +3286,7 @@ function scheduleReviewCascadeAfterDelegate(
           if (signal.aborted) return { ok: false, cancelled: true };
           return { ok: false, error: error instanceof Error ? error.message : String(error) };
         } finally {
+          guard.settle();
           clearTimeout(timer);
           signal.removeEventListener("abort", propagate);
         }
@@ -4291,6 +4444,10 @@ export function startGateway(
 
   const hostMemoryDeps: HostMemoryAdmissionDeps = {
     getRunning: getRunningSnapshot,
+    // INFER-352: one start-lease registry for every admission path of this gateway. A lease the
+    // holder never releases ends with its call: the upstream call timeout plus a margin.
+    leases: new StartLeaseRegistry(),
+    leaseTtlMs: cfg.callTimeoutMs + 30_000,
     ...composition.hostMemoryAdmissionDependencies,
   };
   const controller = new AdmissionController({
@@ -5646,9 +5803,12 @@ export async function handleRequest(
         );
         return;
       }
-      // Floor at 1, ceiling at the per-request cap.
-      const effectiveMax = clampMaxTokensForModel(cfg, parsed.model, parsed.requestedMax);
-      const est = estimateTokens(raw, effectiveMax);
+      // Floor at 1, ceiling at the per-request cap (owner-tier explicit requests: ownerMaxTokens).
+      const effectiveMax = clampMaxTokensForModel(cfg, parsed.model, parsed.requestedMax, maxTokensTier(principal));
+      // INFER-548: one prompt estimate (image parts at a fixed budget) for both the admission
+      // reservation and the no-usage-frame billing fallback in handleChatProxy.
+      const promptEstimate = estimateChatPromptTokens(raw, parsed.obj);
+      const est = promptEstimate + reservationMaxTokens(cfg, parsed.model, effectiveMax, maxTokensTier(principal));
       // Backoff is keyed by authenticated caller and known model, never global.
       const failureBackoff = lctx.node === "m5" && parsed.model !== null &&
         (principal.modelAllowList.length === 0 || principal.modelAllowList.includes(parsed.model))
@@ -5664,7 +5824,7 @@ export async function handleRequest(
         return;
       }
       await admitAndMeterLogged(res, controller, principal, parsed.model, est, lctx, async () => {
-        const result = await handleChatProxy(raw, parsed, res, cfg, effectiveMax, lctx, principal, hostMemoryDeps, requestContentCapture);
+        const result = await handleChatProxy(parsed, res, cfg, effectiveMax, lctx, principal, hostMemoryDeps, promptEstimate, requestContentCapture);
         traceOutcomeOverride = result.traceOutcome ?? null;
         traceErrorClassOverride = result.traceErrorClass ?? null;
         return result;
@@ -5832,6 +5992,8 @@ export async function handleRequest(
         parsed.params.modelId,
         parsed.requestedMax
       );
+      // /delegate keeps the ordinary ceiling for every tier: its escalation can reach a paid
+      // frontier fallback, and its no-inference outcomes are billed at the requested allowance.
       const est = estimateTokens(raw, effectiveMax);
       await admitAndMeterLogged(res, controller, principal, null, est, lctx, () =>
         handleDelegate(
@@ -5968,6 +6130,15 @@ export async function handleRequest(
         cfg.hostMemoryAdmission.mode,
         hostMemoryDeps.readOomKillCount ?? readOomKillCount,
         () => controller.snapshot(),
+        {
+          peakBytesByModel: cfg.hostMemoryAdmission.modelBudgetBytes,
+          gttMinBytesByModel: cfg.hostMemoryAdmission.gpuModelGttMinBytes ?? new Map(),
+          baselineBytes: cfg.hostMemoryAdmission.gpuUnattributedBaselineBytes,
+          ...(cfg.hostMemoryAdmission.gpuServingPciAddress === undefined
+            ? {}
+            : { servingPciAddress: cfg.hostMemoryAdmission.gpuServingPciAddress }),
+          readServingGttUsed: hostMemoryDeps.readServingGttUsed ?? ((address) => readPciDeviceGttUsed(address)),
+        },
       );
       const status = residency.status === "unavailable" ? 503 : 200;
       sendJson(res, status, residency);

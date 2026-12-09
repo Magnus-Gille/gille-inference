@@ -1,4 +1,5 @@
 import { describe, expect, it, beforeEach, vi } from "vitest";
+import { StartLeaseRegistry } from "../src/homeserver/host-memory-admission.js";
 
 const lmInferenceMock = vi.fn();
 vi.mock("../src/runner/lmstudio-client.js", () => ({
@@ -85,5 +86,55 @@ describe("delegate() — model-start admission node boundary", () => {
     expect(orinInferenceMock).toHaveBeenCalledTimes(1);
     expect(lmInferenceMock).not.toHaveBeenCalled();
     expect(beforeModelStart).not.toHaveBeenCalled();
+  });
+});
+
+// INFER-556: the primary M5 call holds the internal start lease until the backend answers.
+describe("delegate() — internal start lease", () => {
+  function leased() {
+    const leases = new StartLeaseRegistry();
+    const beforeModelStart = vi.fn(async (model: string, options?: { callTimeoutMs?: number }) =>
+      leases.acquire(model, (options?.callTimeoutMs ?? 1_000) + 30_000));
+    return { leases, beforeModelStart };
+  }
+
+  it("passes the call timeout and releases on the backend answer", async () => {
+    const l = leased();
+    lmInferenceMock.mockImplementation(async (_m: string, _p: string, opts: { startLease?: { dispatched(): void; answered(): void } }) => {
+      expect(l.leases.size).toBe(1);
+      opts.startLease!.dispatched();
+      opts.startLease!.answered();
+      return lmOk("M5 ANSWER");
+    });
+    const out = await delegate({
+      nodeId: "m5", modelId: "m5-model", taskType: "extract", prompt: "extract the value",
+      beforeModelStart: l.beforeModelStart,
+    });
+    expect(out.output).toBe("M5 ANSWER");
+    expect(l.beforeModelStart).toHaveBeenCalledWith("m5-model", expect.objectContaining({ callTimeoutMs: expect.any(Number) }));
+    expect(l.leases.size).toBe(0);
+  });
+
+  it("keeps the lease when the call was sent but never answered (connection-level, ambiguous)", async () => {
+    const l = leased();
+    lmInferenceMock.mockImplementation(async (_m: string, _p: string, opts: { startLease?: { dispatched(): void } }) => {
+      opts.startLease!.dispatched();
+      return { ok: false, error: "LM Studio error: Connection error." };
+    });
+    await delegate({
+      nodeId: "m5", modelId: "m5-model", taskType: "extract", prompt: "extract the value",
+      beforeModelStart: l.beforeModelStart,
+    });
+    expect(l.leases.size).toBeGreaterThan(0);
+  });
+
+  it("releases the lease when the call left before dispatching anything", async () => {
+    const l = leased();
+    lmInferenceMock.mockResolvedValue({ ok: false, error: "LM Studio error: invalid URL" });
+    await delegate({
+      nodeId: "m5", modelId: "m5-model", taskType: "extract", prompt: "extract the value",
+      beforeModelStart: l.beforeModelStart,
+    });
+    expect(l.leases.size).toBe(0);
   });
 });

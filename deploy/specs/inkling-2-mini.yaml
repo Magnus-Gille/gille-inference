@@ -1,0 +1,29 @@
+# Thinking Machines Inkling 2 Mini on Gufo + DSpark (INFER-545). Replaces the llama.cpp entry
+# (rollback spec: deploy/specs/inkling-2-mini-llama.yaml, applied with promote-manual --replace).
+# Decision evidence: INFER-541 (same weights, preregistered rule): versus llama.cpp f727eab9 +
+#   DSpark, ~3.6x prefill and ~2x decode, GSM8K/HumanEval within noise, passes the INFER-538
+#   tool-call gate that llama.cpp fails, clean soak with flat RSS. Gufo DSpark is greedy-identical.
+# Runtime: Gufo 0.38.1 (512920a), Nix closure extracted read-only to /nix/store from
+#   ghcr.io/gufo-org/toolboxes/gufo-runtime@sha256:5a8127b92935f89954c87d0f394baf2d29bb2a84957baf2e3759da97503040f0
+#   by scripts/stage-gufo-runtime.sh, and launched natively by deploy/gufo-server.sh (loopback,
+#   no container, no network egress under the llama-swap unit's IPAddressDeny). The launcher
+#   lives in a root-owned release dir under /opt (readable under ProtectSystem=strict) so root
+#   never writes through a user-owned path.
+# Artifacts: unsloth/Inkling-2-Mini-GGUF revision 8078d149286eec7193795413b9e0643da6d11fa1
+#   Inkling-2-Mini-UD-Q4_K_XL.gguf   sha256 e64276656f07... (LFS oid; identical to Mainline_Support)
+#   dspark-Inkling-2-Mini-Q8_0.gguf  sha256 3da00cf7c31b...
+#   mmproj-BF16.gguf (vision sidecar; served only after the pre-promotion image check passes)
+# Serving: 64K context per session, 4 sessions, DSpark speculation, thinking per request.
+# /operator-resolve/ paths are replaced by stable operator paths in the private copy.
+key: inkling-2-mini
+api: chat
+runtime_kind: gufo
+runtime_bin: /opt/gille-inference/gufo/0.38.1-5a8127b92935/bin/gufo-server.sh
+gguf: /operator-resolve/models/inkling-2-mini-unsloth/Inkling-2-Mini-UD-Q4_K_XL.gguf
+mmproj: /operator-resolve/models/inkling-2-mini-unsloth/mmproj-BF16.gguf
+ctx: 65536
+sessions: 4
+speculative: dspark
+draft_model: /operator-resolve/models/inkling-2-mini-unsloth/dspark-Inkling-2-Mini-Q8_0.gguf
+cache_ram_mib: 2048
+ttl: 1800

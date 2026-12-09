@@ -207,6 +207,32 @@ health-check sequence with automatic restore + restart on any failure:
 tsx scripts/promote-manual.ts --key <model-key> --spec deploy/specs/<model-key>.yaml --dry-run
 ```
 
+`--replace` (INFER-545) swaps the serving contract of one entry that is already served, under the
+same transaction; rolling back is the same command with the previous spec. Only that entry's block
+changes.
+
+**Blocked until `INFER-563`:** live (non-`--dry-run`) roster changes, including `--replace`,
+restart llama-swap without a verified drain and admission fence, so they must not be run until a
+reconciled procedure exists ([ADR-010](../docs/adr-010-m5-host-security-ownership.md), `AGENTS.md`). Dry runs remain allowed.
+
+**Gufo runtime (INFER-545).** The llama-swap unit cannot run rootless containers (NoNewPrivileges,
+no subuid/subgid, `ProtectHome=tmpfs`, no `AF_NETLINK`), and the isolation drop-in must not be
+weakened for one engine. Gufo instead runs natively from its digest-pinned Nix closure:
+`scripts/stage-gufo-runtime.sh prepare <image@sha256:…> <new-staging-dir>` (image owner, no root)
+exports `/nix/store`, writes a pinned `gufo-runtime.env`, and prints the sha256 of a canonical
+inventory (type, mode, size, content hash, link target) of both. The owner approves that hash and the
+launcher's sha256; then
+`sudo scripts/stage-gufo-runtime.sh install <staging-dir> <manifest-sha256> deploy/gufo-server.sh <launcher-sha256> /opt/gille-inference/gufo/<version>-<digest12>/bin`
+snapshots the staging tree into a root-only directory, verifies the snapshot (not the
+user-writable staging tree), and publishes each missing store path by atomic rename into a
+root-owned, read-only `/nix/store`. An existing path must be identical, root-owned and unwritable.
+The release directory must be new and every existing ancestor root-owned and not group/other
+writable; it is published with one rename. Run the root step from a root-owned copy of the reviewed
+script. `/nix` is readable under `ProtectSystem=strict`; the unit's
+existing `/dev/kfd` and render-node allow-list suffices; Gufo state lives under the unit's
+`ReadWritePaths`. Model files must sit under `<model-root>`, which the unit binds read-only. There is
+no Nix database on the host, so never run Nix garbage collection there.
+
 For a reviewed roster release:
 
 1. Review model identity, context, cache, KV, slot, reasoning, and runtime requirements in the
@@ -247,7 +273,7 @@ For a reviewed roster release:
    after the restart. On rollback, restore the exact backed-up unit and dependency set before
    resuming normal service.
 5. Restart llama-swap, verify model readiness, then issue one explicit owner-only completion
-   against the new model. A roster addition is not an automatic route change.
+   against the new model. **Blocked until `INFER-563`:** a maintenance window alone is not sufficient while the gateway unit hard-requires llama-swap, because the restart also restarts the gateway and destroys its exclusive-window fence (see step 4 above; ADR-010). A roster addition is not an automatic route change.
 6. Apply only the non-secret shadow/canary routing settings from the accepted release, restart the
    gateway, and verify private-network health plus the authenticated model list.
 7. Roll back through the private ticket's recorded backups and re-run the same health checks.
@@ -488,7 +514,8 @@ never reads credential values; the installed hook reads them from the box-local 
 notification actually fires. It preserves the live behavior: read at most 3000 bytes of
 content-blind summary JSON from stdin, prefix it with `AUTONOMY[gille]:`, and POST the owner message
 to Ratatoskr's authenticated tailnet-only `/api/send` endpoint via the resolvable `huginmunin`
-hostname.
+hostname. The bearer key reaches curl as a `-H @<fd>` header file from a bash builtin, never on a
+process command line (INFER-543).
 
 The box-local `.env` must set `AUTONOMY_NOTIFY_CMD` to the installed
 `$HOME/bin/autonomy-notify.sh` path so the tick invokes the managed hook. It must also contain the
@@ -1013,6 +1040,7 @@ The ones that shape best-effort behaviour:
 | `HOMESERVER_BUSY_RETRY_AFTER_S` | `2` | `Retry-After` seconds on `503` |
 | `HOMESERVER_PER_REQUEST_MAX_TOKENS` | `12288` | fleet default and ordinary-model hard `max_tokens` cap |
 | `HOMESERVER_MODEL_MAX_TOKENS` | `vibethinker-3b=32768` | comma-separated exact-model explicit-request ceilings; omitted requests still use the fleet default |
+| `HOMESERVER_OWNER_MAX_TOKENS` | `262144` | explicit-request `max_tokens` ceiling for owner-tier keys with no credit cap or daily budget, on chat completions and MCP `ask` (never below a model ceiling); guests keep the fleet/model caps and omitted requests the fleet default |
 | `HOMESERVER_KEY_DEFAULT_{RPM,TPM,DAILY_TOKENS,MAX_PARALLEL}` | `60 / 60000 / 0 / 1` | quota defaults for newly-minted keys |
 | `HOMESERVER_OAUTH` / `HOMESERVER_OAUTH_ISSUER` | `off` / unset | OAuth 2.1 on `POST /mcp` for claude.ai connectors (INFER-518); issuer must be the bare public https origin |
 

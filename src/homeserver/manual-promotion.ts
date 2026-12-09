@@ -19,6 +19,8 @@
  * path above is unit-testable against temp dirs and stubbed commands.
  */
 
+import { randomBytes } from "node:crypto";
+
 const SPEC_FIELDS = new Set([
   "key",
   "api",
@@ -44,6 +46,9 @@ const SPEC_FIELDS = new Set([
   "spec_draft_n_max",
   "reasoning_format",
   "reasoning",
+  "sessions",
+  "speculative",
+  "draft_model",
   "ttl",
 ]);
 
@@ -103,7 +108,28 @@ export interface NativeServingSpec {
   ttl: number;
 }
 
-export type ManualServingSpec = LlamaServingSpec | NativeServingSpec;
+/**
+ * Gufo (INFER-545): a Strix Halo-specific engine launched natively by a reviewed sibling
+ * launcher (`deploy/gufo-server.sh`) from a digest-pinned, read-only Nix closure. The launcher
+ * owns the engine environment and binds loopback; the spec owns only serving parameters.
+ */
+export interface GufoServingSpec {
+  runtimeKind: "gufo";
+  key: string;
+  api: "chat";
+  runtimeBin: string;
+  gguf: string;
+  mmproj: string | null;
+  ctx: number;
+  sessions: number;
+  speculative: "off" | "dspark";
+  draftModel: string | null;
+  /** Prompt-cache RAM budget; 0 disables it. */
+  cacheRamMib: number;
+  ttl: number;
+}
+
+export type ManualServingSpec = LlamaServingSpec | NativeServingSpec | GufoServingSpec;
 
 export function manualWarmupRequest(spec: ManualServingSpec, modelId: string): {
   path: string;
@@ -143,6 +169,18 @@ export const PROMOTION_DEFAULTS: PromotionDefaults = {
 
 function fail(message: string): never {
   throw new Error(`[manual-promotion] ${message}`);
+}
+
+/**
+ * Thrown only after a failed promotion restored the backup AND restarted the service: the live
+ * config and the running service are back on the pre-promotion state. Any other error after the
+ * backup was written leaves that state unknown (see recoverInterruptedPromotion).
+ */
+export class PromotionRolledBackError extends Error {
+  constructor(message: string) {
+    super(`[manual-promotion] ${message}`);
+    this.name = "PromotionRolledBackError";
+  }
 }
 
 function positiveInt(value: unknown, field: string): number {
@@ -208,8 +246,9 @@ export function parseManualSpec(text: string): ManualServingSpec {
     }
     raw.set(field, value);
   }
+  if (raw.get("runtime_kind") === "gufo") return parseGufoSpec(raw);
   const native = raw.get("runtime_kind") === "native";
-  if (raw.has("runtime_kind") && !native) fail("spec field 'runtime_kind' must be 'native'");
+  if (raw.has("runtime_kind") && !native) fail("spec field 'runtime_kind' must be 'native' or 'gufo'");
   if (native) {
     const nativeFields = new Set(["key", "api", "runtime_kind", "runtime_bin", "server_script", "checkpoint", "ttl"]);
     for (const field of raw.keys()) {
@@ -230,6 +269,9 @@ export function parseManualSpec(text: string): ManualServingSpec {
       checkpoint: commandPath(raw.get("checkpoint"), "checkpoint"),
       ttl: boundedInt(Number(raw.get("ttl")), "ttl", 60, 86400),
     };
+  }
+  for (const field of GUFO_ONLY_FIELDS) {
+    if (raw.has(field)) fail(`field '${field}' is not supported by the llama.cpp runtime`);
   }
   for (const field of REQUIRED_SPEC_FIELDS) {
     if (!raw.has(field)) fail(`missing required spec field '${field}'`);
@@ -290,6 +332,76 @@ export function parseManualSpec(text: string): ManualServingSpec {
   };
 }
 
+const GUFO_ONLY_FIELDS = ["sessions", "speculative", "draft_model", "server_script", "checkpoint"] as const;
+
+const GUFO_FIELDS = new Set([
+  "key",
+  "api",
+  "runtime_kind",
+  "runtime_bin",
+  "gguf",
+  "mmproj",
+  "ctx",
+  "sessions",
+  "speculative",
+  "draft_model",
+  "cache_ram_mib",
+  "ttl",
+]);
+
+function parseGufoSpec(raw: Map<string, string>): GufoServingSpec {
+  for (const field of raw.keys()) {
+    if (!GUFO_FIELDS.has(field)) fail(`field '${field}' is not supported by the gufo runtime`);
+  }
+  for (const field of ["key", "runtime_bin", "gguf", "ctx", "sessions", "speculative", "cache_ram_mib", "ttl"]) {
+    if (!raw.has(field)) fail(`missing required spec field '${field}'`);
+  }
+  for (const [field, value] of raw) {
+    if (value === "") fail(`spec field '${field}' must not be empty`);
+  }
+  if ((raw.get("api") ?? "chat") !== "chat") fail("gufo runtime serves the chat API only");
+  const speculative = raw.get("speculative");
+  if (speculative !== "off" && speculative !== "dspark") fail("spec field 'speculative' must be 'off' or 'dspark'");
+  const draft = raw.get("draft_model");
+  if ((speculative === "dspark") !== (draft !== undefined)) {
+    fail("spec field 'draft_model' is required with speculative: dspark and forbidden otherwise");
+  }
+  const mmproj = raw.get("mmproj");
+  return {
+    runtimeKind: "gufo",
+    key: flagToken(raw.get("key"), "key", /^[a-z0-9][a-z0-9.-]{0,63}$/),
+    api: "chat",
+    runtimeBin: commandPath(raw.get("runtime_bin"), "runtime_bin"),
+    gguf: commandPath(raw.get("gguf"), "gguf"),
+    mmproj: mmproj === undefined ? null : commandPath(mmproj, "mmproj"),
+    ctx: boundedInt(Number(raw.get("ctx")), "ctx", 1024, 1048576),
+    sessions: boundedInt(Number(raw.get("sessions")), "sessions", 1, 16),
+    speculative,
+    draftModel: draft === undefined ? null : commandPath(draft, "draft_model"),
+    // Gufo's prompt cache otherwise defaults to half of free RAM (up to 32 GiB) inside the
+    // shared llama-swap cgroup; the reviewed contract always states it explicitly.
+    cacheRamMib: boundedInt(Number(raw.get("cache_ram_mib")), "cache_ram_mib", 0, 32768),
+    ttl: boundedInt(Number(raw.get("ttl")), "ttl", 60, 86400),
+  };
+}
+
+/** Paths a spec requires on disk before the roster may be touched. */
+function requiredArtifacts(spec: ManualServingSpec): Array<readonly [string, string]> {
+  if ("runtimeKind" in spec && spec.runtimeKind === "native") {
+    return [["runtime binary", spec.runtimeBin], ["server script", spec.serverScript], ["checkpoint", spec.checkpoint]];
+  }
+  if ("runtimeKind" in spec) {
+    const paths: Array<readonly [string, string]> = [["runtime launcher", spec.runtimeBin], ["served GGUF", spec.gguf]];
+    if (spec.mmproj !== null) paths.push(["served mmproj", spec.mmproj]);
+    if (spec.draftModel !== null) paths.push(["draft model", spec.draftModel]);
+    return paths;
+  }
+  const paths: Array<readonly [string, string]> = [["served GGUF", spec.gguf]];
+  if (spec.mmproj !== null) paths.push(["served mmproj", spec.mmproj]);
+  if (spec.lora !== null) paths.push(["served LoRA adapter", spec.lora]);
+  return paths;
+}
+
 /**
  * Render one llama-swap model entry block in the exact house format (2-space key, `cmd: |`
  * stanza, `ttl:`), with the full modern flag set the retired minimal template could not
@@ -297,7 +409,27 @@ export function parseManualSpec(text: string): ManualServingSpec {
  * candidate diffs cleanly against reviewed stanzas. Pure and deterministic.
  */
 export function renderManualEntry(spec: ManualServingSpec): string {
-  if ("runtimeKind" in spec) {
+  if ("runtimeKind" in spec && spec.runtimeKind === "gufo") {
+    // Gufo answers 503 on every route until loaded and exposes /ready for exactly this check.
+    // --served-model-name keeps the INFER-343 served identity equal to the roster key.
+    const lines = [
+      `  "${spec.key}":`,
+      "    cmd: |",
+      `      ${spec.runtimeBin} --port \${PORT}`,
+      `      --model ${spec.gguf} --served-model-name ${spec.key}`,
+      `      --context ${spec.ctx} --sessions ${spec.sessions}`,
+    ];
+    if (spec.mmproj !== null) lines.push(`      --mmproj ${spec.mmproj}`);
+    lines.push(
+      spec.draftModel !== null
+        ? `      --speculative dspark --dspark-model ${spec.draftModel}`
+        : "      --speculative off",
+    );
+    lines.push(`      --cache-ram-bytes ${spec.cacheRamMib * 1024 * 1024}`);
+    lines.push("    checkEndpoint: /ready", `    ttl: ${spec.ttl}`, "");
+    return lines.join("\n");
+  }
+  if ("runtimeKind" in spec && spec.runtimeKind === "native") {
     return [
       `  "${spec.key}":`,
       "    cmd: |",
@@ -313,6 +445,10 @@ export function renderManualEntry(spec: ManualServingSpec): string {
     `      ${spec.runtimeBin}`,
     `      --host 127.0.0.1 --port \${PORT}`,
     `      -m ${spec.gguf}`,
+    // INFER-343: llama-server reports the GGUF file name as `model` unless aliased; under
+    // HOMESERVER_SERVED_MODEL_IDENTITY=enforce that is a served-identity mismatch and every
+    // completion for the new roster entry is withheld. Serve the roster key as the identity.
+    `      --alias ${spec.key}`,
   ];
   if (spec.mmproj !== null) lines.push(`      -mm ${spec.mmproj}`);
   if (spec.imageMinTokens !== null) lines.push(`      --image-min-tokens ${spec.imageMinTokens}`);
@@ -382,58 +518,111 @@ export interface ManualPromotionResult {
   key: string;
   backupPath: string;
   restored: boolean;
+  /** True when a replacement rendered byte-identical config: nothing written or restarted. */
+  unchanged?: boolean;
+}
+
+/**
+ * Replace exactly one entry block inside the top-level `models:` map with `block`. Pure.
+ *
+ * The entry is located only inside `models:` (which ends at the next top-level key), by its
+ * header line in either quoted or bare form, optionally followed by a comment. The block ends
+ * at the next line indented two spaces or less that is not blank or a comment, so a sibling in
+ * any key style or a following top-level section is never swallowed. Any ambiguity — the key
+ * absent, duplicated, or also present outside `models:` — fails before anything is written,
+ * and the result is checked to differ from the input only inside that entry.
+ */
+export function replaceEntryBlock(configText: string, key: string, block: string): string {
+  const lines = configText.split("\n");
+  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const headerRe = new RegExp(`^ {2}(?:"${escaped}"|'${escaped}'|${escaped}):\\s*(?:#.*)?$`);
+  const anywhereRe = new RegExp(`^\\s*(?:"${escaped}"|'${escaped}'|${escaped}):`);
+  const modelsStarts = lines.flatMap((line, index) => (/^models:\s*(?:#.*)?$/.test(line) ? [index] : []));
+  if (modelsStarts.length !== 1) fail("expected exactly one top-level 'models:' map");
+  const modelsStart = modelsStarts[0] as number;
+  let modelsEnd = modelsStart + 1;
+  while (modelsEnd < lines.length && !/^[^\s#]/.test(lines[modelsEnd] as string)) modelsEnd += 1;
+  const starts: number[] = [];
+  lines.forEach((line, index) => {
+    if (!anywhereRe.test(line)) return;
+    if (index > modelsStart && index < modelsEnd && headerRe.test(line)) starts.push(index);
+    else fail(`key '${key}' also appears outside a models entry header (line ${index + 1}) — refusing`);
+  });
+  if (starts.length !== 1) fail(`expected exactly one entry '${key}' to replace, found ${starts.length}`);
+  const start = starts[0] as number;
+  let end = start + 1;
+  while (end < modelsEnd && !/^ {0,2}[^\s#]/.test(lines[end] as string)) end += 1;
+  // Keep trailing blank/comment lines that separate this entry from the next one.
+  while (end > start + 1 && /^\s*(?:#.*)?$/.test(lines[end - 1] as string)) end -= 1;
+  const replacement = block.endsWith("\n") ? block.slice(0, -1).split("\n") : block.split("\n");
+  const result = [...lines.slice(0, start), ...replacement, ...lines.slice(end)];
+  const prefix = lines.slice(0, start).join("\n");
+  const suffix = lines.slice(end).join("\n");
+  const joined = result.join("\n");
+  if (!joined.startsWith(prefix) || !joined.endsWith(suffix)) fail("replacement changed bytes outside the entry");
+  return joined;
+}
+
+export interface ManualPromotionOptions {
+  /**
+   * INFER-545: swap the runtime of an entry that is already served, under the same backup →
+   * apply → verify → restart → health → warm-up → restore-on-failure transaction. Without it
+   * promotion stays additive only.
+   */
+  replace?: boolean;
 }
 
 /**
  * Apply one hand-picked roster entry transactionally. Pre-write guards (existing key,
- * ceiling, structural safety, GGUF presence) fail before any backup is taken; once the
+ * ceiling, structural safety, artifact presence) fail before any backup is taken; once the
  * backup exists, ANY later failure restores the exact prior bytes and restarts the service
- * before the error surfaces. Never modifies an existing entry, never promotes two models.
+ * before the error surfaces. Never modifies an existing entry unless `replace` is set, and then
+ * only that one entry; never promotes two models.
  */
 export async function applyManualPromotion(
   spec: ManualServingSpec,
   deps: ManualPromotionDeps,
+  options: ManualPromotionOptions = {},
 ): Promise<ManualPromotionResult> {
   const maxServed = deps.maxServed ?? PROMOTION_DEFAULTS.maxServed;
   const restartCommand = deps.restartCommand ?? PROMOTION_DEFAULTS.restartCommand.split(" ");
   const listTimeoutMs = deps.listTimeoutMs ?? 60_000;
+  const replace = options.replace === true;
 
   const configText = deps.readConfig();
   const keys = existingKeys(configText);
-  if (keys.has(spec.key)) {
-    fail(`refusing to modify existing entry '${spec.key}' — promotion is additive only`);
-  }
-  if (keys.size >= maxServed) {
-    fail(`served-count ceiling reached (${keys.size}/${maxServed}) — prune the model list first`);
-  }
-  if (!modelsIsLastTopLevel(configText)) {
-    fail("config has a top-level key after `models:` — refusing to append (would corrupt)");
-  }
-  if ("runtimeKind" in spec) {
-    for (const [label, path] of [["runtime binary", spec.runtimeBin], ["server script", spec.serverScript],
-      ["checkpoint", spec.checkpoint]] as const) {
-      if (!deps.fileExists(path)) fail(`${label} not present on disk: ${path}`);
-    }
+  if (replace) {
+    // The scoped scanner (inside `models:`, any key style) is the single authority for replace:
+    // it rejects a missing, duplicated or ambiguous key before any backup.
+    replaceEntryBlock(configText, spec.key, `  "${spec.key}":\n`);
   } else {
-    if (!deps.fileExists(spec.gguf)) {
-      fail(`served GGUF not present on disk: ${spec.gguf}`);
+    if (keys.has(spec.key)) {
+      fail(`refusing to modify existing entry '${spec.key}' — promotion is additive only`);
     }
-    if (spec.mmproj !== null && !deps.fileExists(spec.mmproj)) {
-      fail(`served mmproj not present on disk: ${spec.mmproj}`);
+    if (keys.size >= maxServed) {
+      fail(`served-count ceiling reached (${keys.size}/${maxServed}) — prune the model list first`);
     }
-    if (spec.lora !== null && !deps.fileExists(spec.lora)) {
-      fail(`served LoRA adapter not present on disk: ${spec.lora}`);
+    if (!modelsIsLastTopLevel(configText)) {
+      fail("config has a top-level key after `models:` — refusing to append (would corrupt)");
     }
+  }
+  for (const [label, path] of requiredArtifacts(spec)) {
+    if (!deps.fileExists(path)) fail(`${label} not present on disk: ${path}`);
   }
 
   const entryBlock = renderManualEntry(spec);
-  const newText = configText.endsWith("\n") ? configText + entryBlock : configText + "\n" + entryBlock;
+  const newText = replace
+    ? replaceEntryBlock(configText, spec.key, entryBlock)
+    : configText.endsWith("\n")
+      ? configText + entryBlock
+      : configText + "\n" + entryBlock;
+  if (newText === configText) return { key: spec.key, backupPath: "", restored: false, unchanged: true };
   const stamp = deps
     .now()
     .toISOString()
     .replace(/[-:]/g, "")
     .replace(/\..+$/, "");
-  const backupPath = `manual-promotion-backup-${stamp}`;
+  const backupPath = `manual-promotion-backup-${stamp}-${randomBytes(4).toString("hex")}`;
 
   const rollback = async (cause: unknown): Promise<never> => {
     const msg = cause instanceof Error ? cause.message : String(cause);
@@ -450,7 +639,15 @@ export async function applyManualPromotion(
       const detail = restartError instanceof Error ? restartError.message : String(restartError);
       fail(`FAILED (${msg}) and restart after rollback failed (${detail}) — inspect the service manually`);
     }
-    fail(`FAILED (${msg}) — restored backup and restarted the service`);
+    // A rollback counts as complete only once the restored bytes are live on disk and the
+    // restarted service answers again; otherwise the caller must keep its recovery record.
+    if (deps.readBackConfig() !== configText) {
+      fail(`FAILED (${msg}) and the restored config differs from the backup — inspect the service manually`);
+    }
+    if (!(await serviceAnswers(deps, listTimeoutMs))) {
+      fail(`FAILED (${msg}) and the service did not answer after rollback — inspect the service manually`);
+    }
+    throw new PromotionRolledBackError(`FAILED (${msg}) — restored backup and restarted the service`);
   };
 
   await deps.writeBackup(backupPath, configText);
@@ -480,4 +677,69 @@ export async function applyManualPromotion(
     await rollback(error);
   }
   return { key: spec.key, backupPath, restored: false };
+}
+
+export interface PromotionRecoveryDeps {
+  readBackup: (backupPath: string) => string;
+  restoreBackup: (backupPath: string) => Promise<void>;
+  readBackConfig: () => string;
+  runCommand: (argv: string[]) => Promise<PromotionCommandResult>;
+  modelsListed: () => Promise<string[]>;
+  sleep: (ms: number) => Promise<void>;
+  restartCommand?: string[];
+  listTimeoutMs?: number;
+}
+
+/**
+ * Finish an interrupted promotion (INFER-545). A promotion that died after writing its backup may
+ * have left the new config on disk while the service still runs the old one, so a retry must not
+ * trust "unchanged". Recovery restores the recorded pre-promotion bytes, verifies them, restarts
+ * the service and waits until it lists models again; the operator then reruns the promotion.
+ */
+export async function recoverInterruptedPromotion(backupPath: string, deps: PromotionRecoveryDeps): Promise<void> {
+  const restartCommand = deps.restartCommand ?? PROMOTION_DEFAULTS.restartCommand.split(" ");
+  const listTimeoutMs = deps.listTimeoutMs ?? 60_000;
+  const expected = deps.readBackup(backupPath);
+  await deps.restoreBackup(backupPath);
+  if (deps.readBackConfig() !== expected) fail("recovery: restored bytes differ from the backup");
+  const restart = await deps.runCommand(restartCommand);
+  if (restart.code !== 0) fail(`recovery: restart command exited ${restart.code}`);
+  if (!(await serviceAnswers(deps, listTimeoutMs))) {
+    fail("recovery: service did not answer /v1/models within timeout after restart");
+  }
+}
+
+/** Poll /v1/models until it answers (at least one attempt) or the deadline passes. */
+async function serviceAnswers(
+  deps: Pick<PromotionRecoveryDeps, "modelsListed" | "sleep">,
+  timeoutMs: number,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      await deps.modelsListed();
+      return true;
+    } catch {
+      // Service still coming up after restart — retry until deadline.
+    }
+    if (Date.now() >= deadline) return false;
+    await deps.sleep(2000);
+  }
+}
+
+/**
+ * A chat warm-up succeeds only on a complete, parsed completion: at least one choice, and when the
+ * response names a model it must be the requested one. HTTP 200 alone is not proof of serving.
+ */
+export function validateChatWarmupResponse(payload: unknown, modelId: string): void {
+  const body = payload as { model?: unknown; choices?: unknown } | null;
+  if (!body || typeof body !== "object") fail("chat warm-up returned no JSON object");
+  if (!Array.isArray(body.choices) || body.choices.length === 0) fail("chat warm-up returned no choices");
+  const first = body.choices[0] as { message?: unknown } | null;
+  if (!first || typeof first !== "object" || !first.message || typeof first.message !== "object") {
+    fail("chat warm-up choice has no message");
+  }
+  if (body.model !== undefined && body.model !== modelId) {
+    fail(`chat warm-up answered as '${String(body.model)}', expected '${modelId}'`);
+  }
 }

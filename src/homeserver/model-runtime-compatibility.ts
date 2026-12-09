@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 
+import { armConstructs, cppCaseArms, cppClassBodies, hasCall, lexCpp, pythonDictLiteralValue } from "./source-structure.js";
+
 interface ArchivedReleaseInspection {
   schemaVersion: number;
   model: { id: string; revision: string };
@@ -41,9 +43,28 @@ export interface ModelRuntimeCompatibilityReport {
   evidence: RuntimeCompatibilityEvidence[];
 }
 
+export interface SourcePattern {
+  description: string;
+  test: (source: string) => boolean;
+}
+
+/**
+ * The effective text-converter module for `architecture` in conversion/__init__.py: the value of
+ * that key in the `TEXT_MODEL_MAP` dict literal (other maps, such as the multimodal-projector map,
+ * name other modules for the same class), read by a non-executing Python lexer. Comments, quote
+ * style, spacing and one-line or multiline layout do not matter; a duplicate key keeps its last
+ * value. Returns null when the map, a plain-string entry, or a single unmutated assignment is
+ * missing (fail closed).
+ */
+export function effectiveConverterModule(source: string, architecture: string): string | null {
+  return pythonDictLiteralValue(source, "TEXT_MODEL_MAP", architecture);
+}
+
 interface SourceRequirement {
   path: string;
   tokenGroups: string[][];
+  /** Structural checks a bag of independent tokens cannot express (for example, scope). */
+  patterns?: SourcePattern[];
 }
 
 interface ArchitectureSupport {
@@ -75,16 +96,73 @@ export interface ArchitectureFamily {
   runtimeClass: string;
   /** Runtime model source path relative to the llama.cpp checkout. */
   modelFile: string;
+  /**
+   * Tokens that must all appear in `common/speculative.cpp` to prove native-MTP drafting. Defaults
+   * to the arch-named check used for Qwen3.5. Set it only for a family whose MTP head is driven by
+   * the arch-generic draft-mtp implementation and is therefore never named there.
+   */
+  mtpSpeculativeTokens?: readonly string[];
+  /** Extra structural checks on `common/speculative.cpp` for the same arch-generic MTP case. */
+  mtpSpeculativePatterns?: readonly SourcePattern[];
 }
+
+/**
+ * The arch-generic MTP drafter must be constructed by executable code in a
+ * `COMMON_SPECULATIVE_TYPE_DRAFT_MTP` arm of some `switch` itself: the arm's first statement is
+ * `X.push_back(std::make_unique<common_speculative_impl_draft_mtp>(args));` or
+ * `return std::make_unique<common_speculative_impl_draft_mtp>(args);`, exactly (see
+ * `armConstructs`). Arms are found with a C++ lexer that ignores comments, string literals and
+ * preprocessor lines and tracks brace depth, so a commented-out construction, a fall-through to
+ * another arm, or code after the switch does not count; any other form fails closed.
+ */
+export const DRAFT_MTP_CASE_CONSTRUCTS_DRAFTER: SourcePattern = {
+  description: "COMMON_SPECULATIVE_TYPE_DRAFT_MTP case body constructs common_speculative_impl_draft_mtp",
+  test: (source) => {
+    const tokens = lexCpp(source);
+    if (tokens.opaque) return false;
+    return cppCaseArms(tokens, "COMMON_SPECULATIVE_TYPE_DRAFT_MTP").some((arm) =>
+      armConstructs(tokens, arm, "common_speculative_impl_draft_mtp")
+    );
+  },
+};
+
+/**
+ * The draft-mtp drafter's own function body assigns the layer count read through
+ * `llama_model_n_layer_nextn(...)` (reads the MTP head), in the allowlisted form `hasCall` accepts.
+ */
+export const DRAFT_MTP_READS_NEXTN_LAYERS: SourcePattern = {
+  description: "common_speculative_impl_draft_mtp calls llama_model_n_layer_nextn",
+  test: (source) => {
+    const tokens = lexCpp(source);
+    if (tokens.opaque) return false;
+    // Exactly one definition (INFER-546): with two (say a global one and a namespaced one), the
+    // layer read could come from a different type than the one the switch arm constructs.
+    const bodies = cppClassBodies(tokens, "common_speculative_impl_draft_mtp");
+    return bodies !== null && bodies.length === 1 && hasCall(tokens, bodies[0]!, "llama_model_n_layer_nextn");
+  },
+};
 
 function requirements(architecture: string, family: ArchitectureFamily): ArchitectureSupport {
   const { ggufArch, runtimeName, converterClass, converterFile, runtimeClass, modelFile } = family;
+  const mtpSpeculativeTokens = family.mtpSpeculativeTokens ?? [
+    runtimeName,
+    "MTP",
+    "common_speculative_impl_draft_mtp",
+  ];
   const converterModule = converterFile.replace(/^conversion\//, "").replace(/\.py$/, "");
   return {
     requirements: [
       {
         path: "conversion/__init__.py",
-        tokenGroups: [[`"${architecture}"`, `"${converterModule}"`]],
+        // The effective (last active) registry entry for this class must name the module, so an
+        // unrelated qwen4exp entry, a commented-out entry, or an overriding duplicate cannot pass.
+        tokenGroups: [],
+        patterns: [
+          {
+            description: `effective registry entry maps "${architecture}" to "${converterModule}"`,
+            test: (source) => effectiveConverterModule(source, architecture) === converterModule,
+          },
+        ],
       },
       {
         path: converterFile,
@@ -121,7 +199,8 @@ function requirements(architecture: string, family: ArchitectureFamily): Archite
       },
       {
         path: "common/speculative.cpp",
-        tokenGroups: [[runtimeName, "MTP", "common_speculative_impl_draft_mtp"]],
+        tokenGroups: [[...mtpSpeculativeTokens]],
+        ...(family.mtpSpeculativePatterns ? { patterns: [...family.mtpSpeculativePatterns] } : {}),
       },
     ],
   };
@@ -146,8 +225,28 @@ export const FAMILIES: readonly ArchitectureFamily[] = [
     runtimeClass: "llama_model_qwen35moe",
     modelFile: "src/models/qwen35moe.cpp",
   },
-  // Qwen 4: add its family here on release day from the official config.json `architectures`
-  // and the pinned llama.cpp source. Do not guess names before the release is public.
+  {
+    // Qwen 4 (Qwen/Qwen4-35B-A3B, 2026-12-04). Upstream llama.cpp 74e7f446 ("model: qwen4", #33626)
+    // maps the official Qwen4 and Qwen4Moe classes onto the existing qwen4exp runtime
+    // (Qwen3.8-Flash-Next). The MTP head ships as a separate sidecar GGUF and is drafted by the
+    // arch-generic draft-mtp implementation, which never names the architecture.
+    architectures: [
+      "Qwen4MoeForConditionalGeneration",
+      "Qwen4MoeForCausalLM",
+      "Qwen4ForConditionalGeneration",
+      "Qwen4ForCausalLM",
+    ],
+    ggufArch: "QWEN4EXP",
+    runtimeName: "qwen4exp",
+    converterClass: "Qwen4ExpTextModel",
+    converterFile: "conversion/qwen4exp.py",
+    runtimeClass: "llama_model_qwen4exp",
+    modelFile: "src/models/qwen4exp.cpp",
+    // The patterns prove the draft-mtp case itself builds the drafter and that the drafter's own
+    // definition queries the model's MTP layer count.
+    mtpSpeculativeTokens: ["common_speculative_impl_draft_mtp"],
+    mtpSpeculativePatterns: [DRAFT_MTP_CASE_CONSTRUCTS_DRAFTER, DRAFT_MTP_READS_NEXTN_LAYERS],
+  },
 ];
 
 export function buildSupport(families: readonly ArchitectureFamily[]): Map<string, ArchitectureSupport> {
@@ -190,10 +289,16 @@ function inspectRequirement(
       passed: false,
     };
   }
-  const checks = requirement.tokenGroups.map((tokens) => ({
-    description: `contains ${tokens.join(" + ")}`,
-    passed: tokens.every((token) => source.includes(token)),
-  }));
+  const checks = [
+    ...requirement.tokenGroups.map((tokens) => ({
+      description: `contains ${tokens.join(" + ")}`,
+      passed: tokens.every((token) => source.includes(token)),
+    })),
+    ...(requirement.patterns ?? []).map((item) => ({
+      description: item.description,
+      passed: item.test(source),
+    })),
+  ];
   return {
     path: requirement.path,
     sha256: sha256(source),

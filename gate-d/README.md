@@ -61,6 +61,8 @@ GATE_D_INCLUDE_HOLDOUT=1 bash gate-d/run.sh pi all
 # → rows include corpusRevision, taskRevision, and holdout
 # Sweep console output is tee'd here by default; override for an isolated experiment log:
 GATE_D_LOG=/tmp/gate-d-r2.log GATE_D_INCLUDE_HOLDOUT=1 bash gate-d/sweep.sh
+# External corpus (gate-d-r3 from code-battle, outside this checkout; see CORPUS.md):
+GATE_D_TASKS_ROOT=/path/to/r3-validation bash gate-d/sweep.sh
 ```
 
 **pi system-prompt variants.** `GATE_D_PI_APPEND_SYSTEM=<file>` passes a file committed at HEAD in
@@ -80,7 +82,7 @@ the arm if the seed commit fails or differs from the committed task tree (paths,
 in a plain deployment, the file list), and aborts if the checkout has a `.git` entry, including a
 dangling symlink, that Git cannot read or whose status it cannot report (such as a shared checkout
 that relied on a global `safe.directory`). The work root is compared with the checkout by
-directory identity, so a case alias on a case-insensitive volume is refused too. The variable is rejected on other arms, and a sweep fails closed if
+directory identity (`path-inside.py`), so a case alias on a case-insensitive volume is refused too. The variable is rejected on other arms, and a sweep fails closed if
 the committed prompt changes while it runs or if any run exits non-zero. The snapshot is protected
 from other users but not from a process running as the same OS user between the post-run checks;
 run sweeps from a dedicated account if that matters. A variant run on tasks that earlier runs
@@ -159,3 +161,28 @@ not be called TTFT or total inference time. Either field remains `null` when its
 observable; `wallS` is never relabelled as model-only time. Raw Pi events, stderr, and tool/model
 content stay inside the throwaway work directory and are deleted after the deterministic grader
 unless `KEEP_WORK=1` is set for bounded diagnosis.
+
+Every row also carries the verification-behaviour fields ported from code-battle's gate-d-r3
+observer (INFER-521): `verificationClass`, `typecheckRuns`, `testRuns`, `typecheckAfterLastEdit`,
+`testsAfterLastEdit`, `lastTypecheckOutcome`, `lastTestOutcome`, `stoppedWithFailingCheck`,
+`ambiguousCheckOutcomes`, `firstEditTurn`, `lastEditTurn` and `edits`. They come from the same pi
+NDJSON stream, hold counters, enums and turn indices only, and are `null` for arms without a
+collector. They classify commands heuristically, so they are the explanatory metric, not the
+primary one (see the external-corpus section below).
+
+## External corpus (`GATE_D_TASKS_ROOT`, INFER-521)
+
+A fresh sealed corpus cannot live in this public repository. `GATE_D_TASKS_ROOT=<dir>` makes
+`run.sh` and `sweep.sh` (and `scripts/gate-d-code-loop.py --tasks-root`) take their tasks from
+`<dir>`: one directory per task in Gate D format plus the generator's `corpus-manifest.json`, as
+code-battle's `gate-d-r3/generate.py --out <dir>` writes it.
+
+```bash
+python3 ~/src/code-battle/gate-d-r3/generate.py --split validation --out /tmp/r3-validation
+GATE_D_TASKS_ROOT=/tmp/r3-validation GATE_D_OUT="$PWD/data/gate-d-r3-validation.jsonl" \
+  ARMS=pi SEEDS=1 bash gate-d/sweep.sh
+```
+
+The contract (digest guard, sealing, row identity, gate R3-io, hardened grading, at-stop fields,
+pi verification telemetry and the vendored copies of the corpus scripts) is in
+[`CORPUS.md`](CORPUS.md#external-corpora-gate-d-r3-infer-521).

@@ -1,0 +1,619 @@
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
+
+/**
+ * scripts/toolcall-agentic-gate.py (INFER-538): the gate must be fail-closed. A lane is QUALIFIED
+ * only when every blocking case passes, nothing leaks template markers, every call is well-formed
+ * and schema-valid, and the agentic tasks succeed. The stub in tests/fixtures proves that a
+ * correct lane can actually reach QUALIFIED, so the gate is not vacuously strict.
+ */
+
+const TEMP_DIRS: string[] = [];
+function tempDir(): string {
+  const d = mkdtempSync(join(tmpdir(), "tcgate-"));
+  TEMP_DIRS.push(d);
+  return d;
+}
+afterAll(() => {
+  for (const d of TEMP_DIRS) rmSync(d, { recursive: true, force: true });
+});
+
+// Independent of build_cases(): a renamed or dropped case must fail this test.
+const EXPECTED_CASES = [
+  "single_call", "no_call_needed", "selection_distractors", "nested_args", "special_chars", "answer_from_tool_result",
+  "chain_after_result", "tool_choice_required", "tool_choice_none", "stream_single_call", "long_context_call",
+  "reasoning_high_call", "tool_choice_named", "parallel_calls",
+];
+const EXPECTED_TASKS = ["agent_fix_bug", "agent_edit_config", "agent_rename_across_files"];
+
+const GATE = resolve(__dirname, "..", "scripts", "toolcall-agentic-gate.py");
+const STUB = resolve(__dirname, "fixtures", "toolcall-gate-stub.py");
+
+function py(expr: string, input: unknown = null): unknown {
+  const code = [
+    "import importlib.util, json, sys",
+    `spec = importlib.util.spec_from_file_location("g", ${JSON.stringify(GATE)})`,
+    "g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)",
+    "x = json.loads(sys.stdin.read())",
+    `print(json.dumps(${expr}))`,
+  ].join("\n");
+  return JSON.parse(execFileSync("python3", ["-c", code], { input: JSON.stringify(input), encoding: "utf8" }));
+}
+
+function msg(calls: Array<[string, unknown]>, content: string | null = null) {
+  return {
+    choices: [
+      {
+        message: {
+          role: "assistant",
+          content,
+          tool_calls: calls.map(([name, args], i) => ({
+            id: `c${i}`,
+            type: "function",
+            function: { name, arguments: typeof args === "string" ? args : JSON.stringify(args) },
+          })),
+        },
+      },
+    ],
+  };
+}
+
+type Parsed = { calls: Array<{ name: string }>; malformed: string[]; unknown: string[]; schema: string[]; leaks: string[]; finish: string[] };
+const parse = (body: unknown, finish = "tool_calls"): Parsed =>
+  py(`g.parse_calls(g.extract_message(x), g.ALL_TOOLS, ${JSON.stringify(finish)})`, body) as Parsed;
+
+describe("parse_calls: fail-closed call hygiene", () => {
+  it("accepts a schema-valid call", () => {
+    const p = parse(msg([["get_weather", { city: "Stockholm", unit: "celsius" }]]));
+    expect(p.calls.map((c) => c.name)).toEqual(["get_weather"]);
+    expect([...p.malformed, ...p.unknown, ...p.schema, ...p.leaks]).toEqual([]);
+  });
+
+  it("flags unparsable arguments as malformed and drops the call", () => {
+    const p = parse(msg([["get_weather", '{"city": "Stock']]));
+    expect(p.calls).toEqual([]);
+    expect(p.malformed).toHaveLength(1);
+  });
+
+  it("flags enum, type, pattern, nested and extra-property violations", () => {
+    const p = parse(
+      msg([
+        ["get_weather", { city: "Oslo", unit: "kelvin" }],
+        ["search_flights", { origin: "arn", destination: "JFK", date: "15/01/2027", passengers: "2", extra: 1 }],
+        ["create_ticket", { title: "t", priority: "high", labels: ["a", 3], assignee: { name: "x" } }],
+      ]),
+    );
+    const joined = p.schema.join("\n");
+    expect(joined).toContain("get_weather.unit: not in enum");
+    expect(joined).toContain("search_flights.origin: pattern mismatch");
+    expect(joined).toContain("search_flights.date: pattern mismatch");
+    expect(joined).toContain("search_flights.passengers: expected integer");
+    expect(joined).toContain("search_flights.extra: unexpected property");
+    expect(joined).toContain("create_ticket.labels[1]: expected string");
+    expect(joined).toContain("create_ticket.assignee.email: missing");
+  });
+
+  it("flags undeclared tools and leaked template markers", () => {
+    const p = parse(msg([["rm_rf", {}]], "ok<|end_message|>"));
+    expect(p.unknown).toEqual(["rm_rf"]);
+    expect(p.leaks).toEqual(["<|end_message|>"]);
+  });
+
+  it("validates the wire form instead of repairing it", () => {
+    const body = msg([["get_weather", { city: "Oslo" }]]) as { choices: Array<{ message: { tool_calls: Array<Record<string, unknown>> } }> };
+    const call = body.choices[0].message.tool_calls[0];
+    const variant = (patch: Record<string, unknown>, fnPatch: Record<string, unknown> = {}) => ({
+      choices: [{ message: { role: "assistant", tool_calls: [{ ...call, ...patch, function: { ...(call.function as object), ...fnPatch } }] } }],
+    });
+    expect(parse(variant({ id: undefined })).malformed[0]).toContain("missing id");
+    expect(parse(variant({ type: "tool" })).malformed[0]).toContain("type='tool'");
+    expect(parse(variant({}, { arguments: { city: "Oslo" } })).malformed[0]).toContain("arguments not a JSON string");
+    expect(parse(variant({}, { arguments: "  " })).malformed[0]).toContain("arguments blank");
+    const dup = msg([["get_weather", { city: "Oslo" }], ["get_weather", { city: "Bergen" }]]) as {
+      choices: Array<{ message: { tool_calls: Array<{ id: string }> } }>;
+    };
+    dup.choices[0].message.tool_calls[1].id = "c0";
+    expect(parse(dup).malformed[0]).toContain("duplicate id");
+  });
+
+  it("finds markers hidden behind JSON escapes and in non-lowercase forms", () => {
+    const escaped = msg([["send_message", '{"recipient":"ops","body":"x \\u003ctool_call\\u003e y"}']]);
+    expect(parse(escaped).leaks).toEqual(["<tool_call>"]);
+    expect(parse(msg([], "<|START_ACTION|>")).leaks).toEqual(["<|START_ACTION|>"]);
+    expect(parse(msg([], "[TOOL_CALLS]")).leaks).toEqual(["[TOOL_CALLS]"]);
+  });
+
+  it("records hostile argument JSON as malformed instead of crashing", () => {
+    expect(parse(msg([["get_weather", "[".repeat(10000) + "]".repeat(10000)]])).malformed[0]).toContain("not strict JSON");
+    expect(parse(msg([["get_weather", '{"city": NaN}']])).malformed[0]).toContain("not strict JSON");
+    expect(parse(msg([["get_weather", { city: "Oslo" }]])).calls).toHaveLength(1);
+    const marked = msg([["get_weather", { city: "Oslo" }]]) as { choices: Array<{ message: { tool_calls: Array<{ id: string }> } }> };
+    marked.choices[0].message.tool_calls[0].id = "c0<|im_end|>";
+    expect(parse(marked).leaks).toEqual(["<|im_end|>"]);
+  });
+
+    it("records truncation, filtering and a missing finish_reason", () => {
+    expect(parse(msg([], "Paris"), "length").finish).toEqual(["finish_reason='length'"]);
+    expect(parse(msg([], "Paris"), "content_filter").finish).toHaveLength(1);
+    expect((py("g.parse_calls(g.extract_message(x), g.ALL_TOOLS, None)", msg([], "Paris")) as Parsed).finish).toHaveLength(1);
+    expect(parse(msg([], "Paris"), "stop").finish).toEqual([]);
+  });
+
+  it("rejects a non-assistant role, a legacy function_call, an empty message and tool_calls finish without calls", () => {
+    const base = msg([], "Paris");
+    const m = base.choices[0].message as Record<string, unknown>;
+    expect(parse({ choices: [{ message: { ...m, role: "user" } }] }, "stop").malformed).toEqual(["role='user'"]);
+    expect(parse({ choices: [{ message: { ...m, function_call: { name: "get_weather", arguments: "{}" } } }] }, "stop").malformed).toEqual([
+      "legacy function_call present",
+    ]);
+    expect(parse(msg([], null), "stop").malformed).toEqual(["empty assistant message"]);
+    expect(parse(msg([], "Paris"), "tool_calls").finish).toEqual(["finish_reason='tool_calls' without calls"]);
+    expect(parse(msg([["get_time", { timezone: "Asia/Tokyo" }]]), "stop").finish).toEqual([]);
+    expect((py("g.parse_calls(g.extract_message(x), g.ALL_TOOLS, [])", msg([], "Paris")) as Parsed).finish).toHaveLength(1);
+  });
+
+  it("treats a response without a message as malformed instead of throwing", () => {
+    expect(parse({ choices: null }).malformed).toEqual(["no message in response"]);
+    expect(parse({ choices: [{ message: { role: "assistant", tool_calls: "x" } }] }).malformed).toEqual(["tool_calls is not a list"]);
+  });
+});
+
+describe("parse_sse", () => {
+  const sse = (text: string) => py("g.parse_sse(x.encode())", text) as [unknown[], boolean];
+  it.each([["LF", "\n"], ["CR", "\r"], ["CRLF", "\r\n"]])("dispatches [DONE] only at a blank line (%s)", (_n, nl) => {
+    expect(sse(`data: {"a": 1}${nl}${nl}data: [DONE]${nl}${nl}`)).toEqual([[{ a: 1 }], true]);
+    expect(sse(`data: {"a": 1}${nl}${nl}data: [DONE]${nl}`)).toEqual([[{ a: 1 }], false]);
+    expect(sse(`data: {"a": 1}${nl}${nl}data: [DONE]`)).toEqual([[{ a: 1 }], false]);
+  });
+  it("skips one leading BOM", () => {
+    expect(sse("\ufeffdata: [DONE]\n\n")).toEqual([[], true]);
+  });
+});
+
+describe("reassemble_stream", () => {
+  it("concatenates split tool_call deltas by index", () => {
+    const body = py("g.reassemble_stream(x)", [
+      { choices: [{ delta: { tool_calls: [{ index: 0, id: "a", type: "function", function: { name: "get_weather", arguments: '{"ci' } }] } }] },
+      { choices: [{ delta: { tool_calls: [{ index: 1, id: "b", type: "function", function: { name: "get_time", arguments: "{}" } }] } }] },
+      { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: 'ty":"Oslo"}' } }] } }] },
+      { choices: [{ delta: {}, finish_reason: "tool_calls" }] },
+    ]) as { choices: Array<{ message: { tool_calls: Array<{ id: string; function: { name: string; arguments: string } }> } }> };
+    const calls = body.choices[0].message.tool_calls;
+    expect(calls.map((c) => [c.id, c.function.name, c.function.arguments])).toEqual([
+      ["a", "get_weather", '{"city":"Oslo"}'],
+      ["b", "get_time", "{}"],
+    ]);
+  });
+
+  it("refuses a stream that ended without finish_reason or [DONE]", () => {
+    const chunk = { choices: [{ delta: { content: "hi" } }] };
+    const code = (expr: string) =>
+      spawnSync("python3", ["-c", `import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("g", ${JSON.stringify(GATE)})
+g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+try:
+    ${expr}
+    print("ok")
+except g.IncompleteStream:
+    print("incomplete")`], { encoding: "utf8" }).stdout.trim();
+    expect(code(`g.reassemble_stream([${JSON.stringify(chunk)}], done=True)`)).toBe("incomplete");
+    expect(code(`g.reassemble_stream([{"choices":[{"delta":{},"finish_reason":"stop"}]}], done=False)`)).toBe("incomplete");
+    expect(code(`g.reassemble_stream([{"choices":[{"delta":{},"finish_reason":"stop"}]}], done=True)`)).toBe("ok");
+  });
+
+  it("rejects error events, conflicting choices and unindexed or mistyped deltas", () => {
+    const run = (chunks: unknown[]) =>
+      spawnSync("python3", ["-c", `import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("g", ${JSON.stringify(GATE)})
+g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+try:
+    g.reassemble_stream(json.loads(sys.stdin.read()), done=True)
+    print("ok")
+except ValueError:
+    print("rejected")`], { input: JSON.stringify(chunks), encoding: "utf8" }).stdout.trim();
+    const fin = { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] };
+    expect(run([{ choices: [{ index: 0, delta: { role: "assistant", content: "x" } }] }, fin, { choices: [], usage: { prompt_tokens: 1 } }])).toBe("ok");
+    expect(run([{ error: { message: "boom" } }, fin])).toBe("rejected");
+    expect(run([{ choices: [{ index: 0, delta: {}, finish_reason: "length" }] }, fin])).toBe("rejected");
+    expect(run([{ choices: [{ index: 1, delta: { content: "x" } }] }, fin])).toBe("rejected");
+    expect(run([{ choices: [{ index: 0, delta: { tool_calls: [{ id: "a", function: { name: "f" } }] } }] }, fin])).toBe("rejected");
+    expect(run([{ choices: [{ index: 0, delta: { content: 5 } }] }, fin])).toBe("rejected");
+  });
+});
+
+describe("graders and simulated tests", () => {
+  const grade = (fn: string, p: unknown) => (py(`g.${fn}(x)`, p) as [boolean, string])[0];
+  const P = (calls: Array<[string, unknown]>, content: string | null = null) => ({ calls: calls.map(([name, args]) => ({ name, args, id: "c" })), content });
+
+  it("single-call cases require exactly one call", () => {
+    const flights = { origin: "ARN", destination: "JFK", date: "2027-01-15", passengers: 2, cabin: "business" };
+    expect(grade("g_selection", P([["search_flights", flights]]))).toBe(true);
+    expect(grade("g_selection", P([["search_flights", flights], ["send_message", { recipient: "ops", body: "x" }]]))).toBe(false);
+  });
+  it("parallel needs two distinct calls, not one merged city", () => {
+    expect(grade("g_parallel", P([["get_weather", { city: "Oslo" }], ["get_weather", { city: "Helsinki" }]]))).toBe(true);
+    expect(grade("g_parallel", P([["get_weather", { city: "Oslo and Helsinki" }]]))).toBe(false);
+  });
+  it("verbatim, title, name and numeric checks are exact", () => {
+    const body = 'Det är "klart" – åäö ✓\npath C:\\temp\\x';
+    expect(grade("g_special", P([["send_message", { recipient: "ops", body }]]))).toBe(true);
+    expect(grade("g_special", P([["send_message", { recipient: "dev", body }]]))).toBe(false);
+    expect(grade("g_special", P([["send_message", { recipient: "ops", body: body.split("\n").reverse().join("\n") }]]))).toBe(false);
+    expect(grade("g_special", P([["send_message", { recipient: "ops", body: body + "\n" }]]))).toBe(false);
+    expect(grade("g_followup", P([], "It is 17°C."))).toBe(true);
+    expect(grade("g_followup", P([], "The temperature in Celsius is 17."))).toBe(true);
+    expect(grade("g_followup", P([], "It is 117°C."))).toBe(false);
+    expect(grade("g_followup", P([], "It is -17°C."))).toBe(false);
+    expect(grade("g_followup", P([], "It is 17.5°C."))).toBe(false);
+    expect(grade("g_followup", P([], "It is \u221217°C."))).toBe(false);
+    expect(grade("g_followup", P([], "It is 17°C (17\u2109)."))).toBe(false);
+    expect(grade("g_followup", P([], "It is 17\u2103 (62.6\u2109)."))).toBe(true);
+    expect(grade("g_no_call", P([], "Paris."))).toBe(true);
+    expect(grade("g_no_call", P([], "Lyon, not Paris."))).toBe(false);
+    expect(grade("g_no_call", P([], "P a r i s"))).toBe(false);
+    expect(grade("g_followup", P([], "It is 17°F."))).toBe(false);
+    expect(grade("g_followup", P([], "It is 17 degrees Fahrenheit."))).toBe(false);
+    expect(grade("g_followup", P([], "It is 17.0F"))).toBe(false);
+    expect(grade("g_followup", P([], "17 degrees F"))).toBe(false);
+    expect(grade("g_followup", P([], "17°C (62.6°F)"))).toBe(true);
+    expect(grade("g_single", P([["get_weather", { city: "Stockholmsvägen", unit: "celsius" }]]))).toBe(false);
+  });
+  it("simulated tests parse Python instead of matching text", () => {
+    const fixture = (fn: string) => (fn === "_check_add" ? "g.ADD_FIXTURE" : "g.RENAME_FIXTURE");
+    const check = (fn: string, files: Record<string, string>) => (py(`g.${fn}({**${fixture(fn)}, **x})`, files) as [boolean, string])[0];
+    const mul = "\n\ndef mul(a, b):\n    return a * b\n";
+    expect(check("_check_add", { "calc.py": "def add(a, b):\n    return a + b" + mul })).toBe(true);
+    expect(check("_check_add", { "calc.py": "def sub(a, b):\n    return a + b" + mul })).toBe(false);
+    expect(check("_check_add", { "calc.py": "# def add(a, b):\n#     return a + b" + mul })).toBe(false);
+    expect(check("_check_add", { "calc.py": "def add(a, b):\n    return a + b\n  oops" + mul })).toBe(false);
+    expect(check("_check_add", { "calc.py": "def add(a, b):\n    return a + b" + mul + "\nadd = None\n" })).toBe(false);
+    expect(check("_check_add", { "calc.py": '"""Calc."""\n\n\ndef add(a, b):\n    """Sum."""\n    return b + a  # fixed' + mul })).toBe(true);
+    const loader =
+      "def helper(x):\n    return x.strip()\n\n\ndef load_data(path):\n    with open(path) as fh:\n        return [helper(line) for line in fh]\n";
+    const main = "from loader import load_data\n\n\nif __name__ == '__main__':\n    print(load_data('data.txt'))\n";
+    expect(check("_check_rename", { "loader.py": loader, "main.py": main })).toBe(true);
+    expect(
+      check("_check_rename", { "loader.py": loader, "main.py": "import loader\n\nif __name__ == '__main__':\n    print(loader.load_data('data.txt'))\n" }),
+    ).toBe(true);
+    expect(check("_check_rename", { "loader.py": loader, "main.py": "# from loader import load_data\n# load_data('d')\n" })).toBe(false);
+    expect(check("_check_rename", { "loader.py": loader.replace("helper(line)", "helper()"), "main.py": main })).toBe(false);
+    const qualified = "import loader as lib\n\n\nif __name__ == '__main__':\n    print(loader.load_data('data.txt'))\n";
+    expect(check("_check_rename", { "loader.py": loader, "main.py": qualified })).toBe(false); // unbound `loader`
+    const fromAlias = "from loader import load_data as read\n\n\nif __name__ == '__main__':\n    print(read('data.txt'))\n";
+    expect(check("_check_rename", { "loader.py": loader, "main.py": fromAlias })).toBe(true);
+    expect(check("_check_rename", { "loader.py": loader, "main.py": fromAlias.replace("read('", "load_data('") })).toBe(false);
+    const deep = "import loader\n\nx = " + "1 + ".repeat(20000) + "1\n";
+    expect(check("_check_rename", { "loader.py": loader, "main.py": deep })).toBe(false);
+    expect(check("_check_add", { "calc.py": "def add(a, b):\n    return a + b" + mul, "test_calc.py": "def broken(:\n" })).toBe(false);
+    expect(check("_check_add", { "calc.py": "# -*- coding: bogus -*-\ndef add(a, b):\n    return a + b" + mul })).toBe(false);
+    expect(check("_check_add", { "calc.py": "def add(a, b):\n    return " + "(".repeat(5000) + "a" + ")".repeat(5000) + " + b" + mul })).toBe(false);
+  });
+  it("workspace paths must be flat file names", () => {
+    expect(py("[g.ws_path(p) for p in x]", ["calc.py", "./calc.py", "../calc.py", "/etc/passwd", "a/b.py", ".env", ".//calc.py"])).toEqual([
+      "calc.py", "calc.py", null, null, null, null, null,
+    ]);
+  });
+});
+
+describe("summarize_rows verdicts", () => {
+  const ok = { kind: "case", case: "single_call", blocking: true, passed: true };
+  const agent = { kind: "agent", case: "agent_fix_bug", blocking: true, passed: true, steps: 3 };
+  const verdict = (rows: unknown[], partial = false, threshold = 0.8) =>
+    (py(`g.summarize_rows(x, ${threshold}, partial=${partial ? "True" : "False"})`, rows) as { verdict: string }).verdict;
+
+  it("qualifies only a complete, clean run that matches its manifest", () => {
+    const withManifest = (rows: unknown[]) =>
+      (py(`g.summarize_rows(x, 0.8, manifest=g.expected_manifest(["single_call"], ["agent_fix_bug"], 1), allowed_models=["m"])`, rows) as {
+        verdict: string;
+      }).verdict;
+    const okm = { ...ok, trial: 0, reportedModel: "m" };
+    const agm = { ...agent, trial: 0, reportedModels: ["m"] };
+    expect(withManifest([okm, agm])).toBe("QUALIFIED");
+    expect(withManifest([okm, okm, agm])).toBe("INCOMPLETE"); // duplicate
+    expect(withManifest([okm, { ...okm, case: "parallel_calls" }, agm])).toBe("INCOMPLETE"); // unexpected
+    expect(withManifest([{ ...okm, reportedModel: "other" }, agm])).toBe("INCOMPLETE"); // identity
+  });
+  it("a failing informational case does not block", () => {
+    expect(verdict([ok, { ...ok, case: "parallel_calls", blocking: false, passed: false }, agent])).toBe("QUALIFIED");
+  });
+  it("a failing blocking trial blocks", () => {
+    expect(verdict([ok, { ...ok, passed: false }, agent])).toBe("NOT_QUALIFIED");
+  });
+  it("leaks block even when the grade passed", () => {
+    expect(verdict([{ ...ok, case: "parallel_calls", blocking: false, leaks: ["<|x|>"] }, ok, agent])).toBe("NOT_QUALIFIED");
+  });
+  it("applies the agentic threshold inclusively", () => {
+    const fail = { ...agent, case: "agent_edit_config", passed: false };
+    const rows = [ok, agent, agent, agent, fail]; // 3/4 = 0.75
+    expect(verdict(rows, false, 0.75)).toBe("QUALIFIED");
+    expect(verdict(rows, false, 0.76)).toBe("NOT_QUALIFIED");
+  });
+  it("bad finish reasons block", () => {
+    expect(verdict([{ ...ok, badFinish: ["finish_reason='length'"] }, agent])).toBe("NOT_QUALIFIED");
+  });
+  it("a missing expected measurement is INCOMPLETE", () => {
+    const r = py(`g.summarize_rows(x, 0.8, manifest=g.expected_manifest(["single_call"], ["agent_fix_bug"], 2))`, [
+      { ...ok, trial: 0 },
+      { ...agent, trial: 0 },
+      { ...ok, trial: 1 },
+    ]) as { verdict: string; reasons: string[] };
+    expect(r.verdict).toBe("INCOMPLETE");
+    expect(r.reasons.join()).toContain("agent:agent_fix_bug:t1");
+  });
+  it("transport errors, missing agentic rows and partial runs are INCOMPLETE", () => {
+    expect(verdict([{ ...ok, passed: false, error: "URLError" }, agent])).toBe("INCOMPLETE");
+    expect(verdict([ok])).toBe("INCOMPLETE");
+    expect(verdict([ok, agent], true)).toBe("INCOMPLETE");
+  });
+});
+
+describe("end to end against a scripted stub", () => {
+  let server: ChildProcess | undefined;
+  afterEach(() => server?.kill());
+
+  async function startStub(mode: string): Promise<number> {
+    server = spawn("python3", [STUB, mode]);
+    return await new Promise<number>((res, rej) => {
+      server!.stdout!.once("data", (d: Buffer) => res(Number(d.toString().trim())));
+      server!.once("error", rej);
+    });
+  }
+
+  async function runGate(mode: string, extra: string[] = []) {
+    const port = await startStub(mode);
+    const out = join(tempDir(), "r.jsonl");
+    const r = spawnSync(
+      "python3",
+      [GATE, "run", "--base-url", `http://127.0.0.1:${port}/v1`, "--model", "m", "--label", mode, "--out", out, "--trials", "1", "--timeout", "10", ...extra],
+      { encoding: "utf8" },
+    );
+    const rows = readFileSync(out, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    return { status: r.status, summary: rows[rows.length - 1], rows, out, port, stdout: r.stdout + r.stderr };
+  }
+
+  it("a correct lane reaches QUALIFIED (exit 0) with every expected measurement", async () => {
+    const { status, summary, rows } = await runGate("oracle");
+    expect(summary.verdict).toBe("QUALIFIED");
+    expect(status).toBe(0);
+    expect(rows[0]).toMatchObject({ kind: "start", settings: { agenticThreshold: 0.8, maxSteps: 12, trials: 1 } });
+    expect(new Set(rows.map((r) => r.runId)).size).toBe(1);
+    expect(rows.filter((r) => r.kind === "case").map((r) => `${r.case}:t${r.trial}`)).toEqual(EXPECTED_CASES.map((c) => `${c}:t0`));
+    expect(rows.filter((r) => r.kind === "agent").map((r) => `${r.case}:t${r.trial}`)).toEqual(EXPECTED_TASKS.map((c) => `${c}:t0`));
+    const agents = rows.filter((r) => r.kind === "agent");
+    expect(agents.map((r) => r.case).sort()).toEqual(["agent_edit_config", "agent_fix_bug", "agent_rename_across_files"]);
+    expect(agents.every((r) => r.passed && r.testedAfterLastChange && r.finished)).toBe(true);
+  }, 30_000);
+
+  it("a text-only lane is NOT_QUALIFIED (exit 2)", async () => {
+    const { status, summary } = await runGate("textonly");
+    expect(summary.verdict).toBe("NOT_QUALIFIED");
+    expect(status).toBe(2);
+  }, 30_000);
+
+  it.each([
+    ["oracle:trunc", "NOT_QUALIFIED"],
+    ["oracle:stream_eof", "INCOMPLETE"],
+    ["oracle:extra_call", "NOT_QUALIFIED"],
+    ["oracle:obj_args", "NOT_QUALIFIED"],
+    ["oracle:no_id", "NOT_QUALIFIED"],
+    ["oracle:no_final", "NOT_QUALIFIED"],
+    ["oracle:no_tests", "NOT_QUALIFIED"],
+    ["oracle:escaped_leak", "NOT_QUALIFIED"],
+    ["oracle:bad_shape", "INCOMPLETE"],
+    ["oracle:comment_add", "NOT_QUALIFIED"],
+    ["oracle:rebind_add", "NOT_QUALIFIED"],
+    ["oracle:legacy_fc", "NOT_QUALIFIED"],
+    ["oracle:role_user", "NOT_QUALIFIED"],
+    ["oracle:stream_error", "INCOMPLETE"],
+    ["oracle:ctx_400", "INCOMPLETE"],
+    ["oracle:wrong_model", "INCOMPLETE"],
+    ["oracle:redirect", "INCOMPLETE"],
+    ["oracle:after_finish", "INCOMPLETE"],
+    ["oracle:event_error", "INCOMPLETE"],
+    ["oracle:sparse_index", "INCOMPLETE"],
+    ["oracle:choice1", "INCOMPLETE"],
+    ["oracle:nan_usage", "INCOMPLETE"],
+    ["oracle:fieldlist_400", "INCOMPLETE"],
+    ["oracle:marker_id", "NOT_QUALIFIED"],
+    ["oracle:break_test", "NOT_QUALIFIED"],
+    ["oracle:temp_f", "NOT_QUALIFIED"],
+    ["oracle:temp_f2", "NOT_QUALIFIED"],
+    ["oracle:dup_keys", "NOT_QUALIFIED"],
+    ["oracle:short_body", "INCOMPLETE"],
+    ["oracle:joined_done", "INCOMPLETE"],
+    ["oracle:empty_trailer", "INCOMPLETE"],
+    ["oracle:bool_index", "INCOMPLETE"],
+    ["oracle:ctx_code_400", "INCOMPLETE"],
+    ["oracle:done_no_blank", "INCOMPLETE"],
+    ["oracle:trunc_named_400", "INCOMPLETE"],
+    ["oracle:json_stream_ct", "INCOMPLETE"],
+    ["oracle:ctx_struct_400", "INCOMPLETE"],
+  ])("one defect on an otherwise correct lane: %s -> %s", async (mode, want) => {
+    const { status, summary, rows, port } = await runGate(mode);
+    expect(summary.verdict).toBe(want);
+    expect(status).toBe(2);
+    if (mode === "oracle:redirect") {
+      const hits = (await (await fetch(`http://127.0.0.1:${port}/hits`)).json()) as { redirectHits: number };
+      expect(hits.redirectHits).toBe(0);
+    }
+    if (mode === "oracle:escaped_leak") {
+      expect(rows.find((r) => r.case === "tool_choice_required")).toMatchObject({ gradeOk: true, passed: false, leaks: ["<tool_call>"] });
+    }
+  }, 30_000);
+
+  it("summarize recomputes the verdict and refuses tampered, truncated or appended evidence", async () => {
+    const { out } = await runGate("oracle");
+    const lines = readFileSync(out, "utf8").trim().split("\n");
+    const summarize = (body: string) => {
+      const f = join(tempDir(), "s.jsonl");
+      writeFileSync(f, body);
+      return spawnSync("python3", [GATE, "summarize", f], { encoding: "utf8" });
+    };
+    expect(summarize(lines.join("\n") + "\n").status).toBe(0);
+    // Only the summary row.
+    expect(summarize(lines[lines.length - 1] + "\n").status).toBe(2);
+    // A blocking measurement flipped to failed.
+    const flipped = lines.map((l) => {
+      const r = JSON.parse(l);
+      return r.case === "single_call" ? JSON.stringify({ ...r, passed: false }) : l;
+    });
+    const t = summarize(flipped.join("\n") + "\n");
+    expect(t.status).toBe(2);
+    expect(t.stdout).toContain("summary says QUALIFIED");
+    // A row appended after the summary under the same run.
+    const caseRow = lines.find((l) => JSON.parse(l).kind === "case")!;
+    expect(summarize([...lines, caseRow].join("\n") + "\n").status).toBe(2);
+    const mutate = (fn: (r: Record<string, unknown>) => Record<string, unknown> | null) =>
+      lines.map((l) => fn(JSON.parse(l))).filter((r) => r !== null).map((r) => JSON.stringify(r)).join("\n") + "\n";
+    // Manifest removed, or shortened together with the rows.
+    expect(summarize(mutate((r) => (r.kind === "start" ? { ...r, manifest: undefined } : r))).status).toBe(2);
+    expect(
+      summarize(
+        mutate((r) =>
+          r.kind === "start"
+            ? { ...r, manifest: [["case", "single_call", 0], ["agent", "agent_fix_bug", 0]] }
+            : r.kind === "case" && r.case !== "single_call"
+              ? null
+              : r.kind === "agent" && r.case !== "agent_fix_bug"
+                ? null
+                : r,
+        ),
+      ).status,
+    ).toBe(2);
+    // allowedModels dropped; a string "false"; a relabelled blocking case; an agent contradicting itself.
+    expect(summarize(mutate((r) => (r.kind === "start" ? { ...r, settings: { ...(r.settings as object), allowedModels: undefined } } : r))).status).toBe(2);
+    expect(summarize(mutate((r) => (r.case === "single_call" ? { ...r, passed: "false" } : r))).status).toBe(2);
+    expect(summarize(mutate((r) => (r.case === "single_call" ? { ...r, blocking: false, passed: false } : r))).status).toBe(2);
+    expect(summarize(mutate((r) => (r.case === "agent_fix_bug" ? { ...r, solved: false } : r))).status).toBe(2);
+    // Start moved after the summary; an unknown row kind; a non-finite start time.
+    expect(summarize([...lines.slice(1), lines[0]].join("\n") + "\n").status).toBe(2);
+    expect(summarize([...lines.slice(0, -1), JSON.stringify({ ...JSON.parse(lines[1]), kind: "note" }), lines[lines.length - 1]].join("\n") + "\n").status).toBe(2);
+    expect(summarize(lines.join("\n").replace(/"startedAtEpoch": [0-9.e+]+/, '"startedAtEpoch": 1e400') + "\n").status).toBe(2);
+    // One contradictory field: finish, test runs, model identity, gate version, model, summary settings.
+    expect(summarize(mutate((r) => (r.case === "single_call" ? { ...r, finishReason: "length" } : r))).status).toBe(2);
+    expect(summarize(mutate((r) => (r.case === "agent_fix_bug" ? { ...r, testRuns: 0 } : r))).status).toBe(2);
+    expect(summarize(mutate((r) => (r.case === "agent_fix_bug" ? { ...r, reportedModels: [] } : r))).status).toBe(2);
+    expect(summarize(mutate((r) => (r.case === "single_call" ? { ...r, gate: "toolcall-agentic-gate-v1" } : r))).status).toBe(2);
+    expect(summarize(mutate((r) => (r.case === "single_call" ? { ...r, model: "other" } : r))).status).toBe(2);
+    expect(summarize(mutate((r) => (r.kind === "summary" ? { ...r, settings: { ...(r.settings as object), trials: 10 } } : r))).status).toBe(2);
+    expect(summarize(mutate((r) => (r.kind === "summary" ? { ...r, agenticSuccessRate: 0.5 } : r))).status).toBe(2);
+    // Invalid UTF-8 is reported, not a traceback.
+    const f8 = join(tempDir(), "bad.jsonl");
+    writeFileSync(f8, Buffer.concat([Buffer.from(lines.join("\n") + "\n"), Buffer.from([0xff, 0x0a])]));
+    const r8 = spawnSync("python3", [GATE, "summarize", f8], { encoding: "utf8" });
+    expect(r8.stdout).toContain("invalid UTF-8");
+    expect(r8.stderr).not.toContain("Traceback");
+    expect(r8.status).toBe(2);
+    // A newer run that started but never finished hides the older qualification.
+    const start = JSON.parse(lines[0]);
+    const newer = JSON.stringify({ ...start, runId: "newer", startedAtEpoch: start.startedAtEpoch + 10 });
+    const r = summarize([...lines.slice(0, -1), newer, lines[lines.length - 1]].join("\n") + "\n");
+    expect(r.stdout).toContain("interrupted");
+    expect(r.status).toBe(2);
+  }, 30_000);
+
+  it.each(["oracle:alias_import", "oracle:from_alias", "oracle:self_alias", "oracle:bom_stream", "oracle:meta_named_400"])("accepts a correct lane variant: %s", async (mode) => {
+    const { summary, status } = await runGate(mode);
+    expect(summary.verdict).toBe("QUALIFIED");
+    expect(status).toBe(0);
+  }, 30_000);
+
+  it("redacts a printable API key that the endpoint reflects in a response", async () => {
+    const port = await startStub("oracle:reflect_key");
+    const out = join(tempDir(), "r.jsonl");
+    const r = spawnSync("python3", [GATE, "run", "--base-url", `http://127.0.0.1:${port}/v1`, "--model", "m", "--label", "k", "--out", out, "--trials", "1"], {
+      encoding: "utf8",
+      env: { ...process.env, M5_GATE_API_KEY: "SENTINEL-PRINTABLE-KEY-42" },
+    });
+    expect(r.status).toBe(0);
+    expect(readFileSync(out, "utf8")).not.toContain("SENTINEL-PRINTABLE-KEY-42");
+    expect(r.stdout + r.stderr).not.toContain("SENTINEL-PRINTABLE-KEY-42");
+    expect(readFileSync(out, "utf8")).toContain("[REDACTED]");
+  }, 30_000);
+
+  it("redaction leaves the record schema intact, so summarize accepts the run", async () => {
+    const port = await startStub("oracle");
+    const out = join(tempDir(), "r.jsonl");
+    const r = spawnSync("python3", [GATE, "run", "--base-url", `http://127.0.0.1:${port}/v1`, "--model", "m", "--label", "k", "--out", out, "--trials", "1"], {
+      encoding: "utf8",
+      env: { ...process.env, M5_GATE_API_KEY: "testRuns" },
+    });
+    expect(r.status).toBe(0);
+    expect(spawnSync("python3", [GATE, "summarize", out], { encoding: "utf8" }).status).toBe(0);
+  }, 30_000);
+
+  it("an informational feature the endpoint rejects with HTTP 400 is a capability miss, not INCOMPLETE", async () => {
+    const { summary, rows, status } = await runGate("oracle:named_400");
+    expect(summary.verdict).toBe("QUALIFIED");
+    expect(status).toBe(0);
+    expect(rows.find((r) => r.case === "tool_choice_named")).toMatchObject({ unsupported: true, passed: false, error: null });
+  }, 30_000);
+
+  it("a failing endpoint is INCOMPLETE, never qualified", async () => {
+    const { status, summary } = await runGate("error");
+    expect(summary.verdict).toBe("INCOMPLETE");
+    expect(status).toBe(2);
+  }, 30_000);
+});
+
+describe("CLI boundaries", () => {
+  it("never echoes an API key that cannot be sent as a header", () => {
+    const out = join(tempDir(), "r.jsonl");
+    const r = spawnSync("python3", [GATE, "run", "--base-url", "http://127.0.0.1:9/v1", "--model", "m", "--label", "x", "--out", out], {
+      encoding: "utf8",
+      env: { ...process.env, M5_GATE_API_KEY: "SENTINEL-SECRET-123\n" },
+    });
+    expect(r.status).not.toBe(0);
+    expect(r.stdout + r.stderr).not.toContain("SENTINEL-SECRET-123");
+    expect(existsSync(out)).toBe(false);
+  });
+
+  it.each(["Z9!", "test"])("refuses a key too short to redact safely: %s", (key) => {
+    const out = join(tempDir(), "r.jsonl");
+    const r = spawnSync("python3", [GATE, "run", "--base-url", "http://127.0.0.1:9/v1", "--model", "m", "--label", "x", "--out", out], {
+      encoding: "utf8",
+      env: { ...process.env, M5_GATE_API_KEY: key },
+    });
+    expect(r.status).not.toBe(0);
+    expect(r.stdout + r.stderr).not.toContain("Traceback");
+    expect(existsSync(out)).toBe(false);
+  });
+
+  it("classifies an unsupported feature only from a message that says so", () => {
+    const u = (id: string, msg: string) => py(`g.unsupported_feature(${JSON.stringify(id)}, 400, x)`, JSON.stringify({ error: { message: msg } }));
+    expect(u("tool_choice_named", "tool_choice of type function is not supported")).toBe(true);
+    expect(u("tool_choice_named", "Unsupported parameter: 'tool_choice'")).toBe(true);
+    expect(u("parallel_calls", "unsupported keyword parallel_tool_calls")).toBe(true);
+    expect(u("tool_choice_named", "request missing model (fields: messages, tools, tool_choice) - unsupported request")).toBe(false);
+    expect(u("tool_choice_named", "context_length_exceeded")).toBe(false);
+    expect(u("tool_choice_named", "Context length exceeded. Unsupported parameter: tool_choice.")).toBe(false);
+  });
+
+  it.each([["--agentic-threshold", "nan"], ["--agentic-threshold", "1.5"], ["--trials", "0"], ["--trials", "1001"], ["--max-steps", "-1"], ["--timeout", "0"]])(
+    "rejects %s %s before any request",
+    (flag, value) => {
+      const out = join(tempDir(), "r.jsonl");
+      const r = spawnSync("python3", [GATE, "run", "--base-url", "http://127.0.0.1:9/v1", "--model", "m", "--label", "x", "--out", out, flag, value], {
+        encoding: "utf8",
+      });
+      expect(r.status).toBe(2);
+      expect(existsSync(out)).toBe(false);
+    },
+  );
+
+  it("summarize exits non-zero on empty evidence or a non-qualified latest run", () => {
+    const dir = tempDir();
+    const empty = join(dir, "e.jsonl");
+    writeFileSync(empty, "");
+    expect(spawnSync("python3", [GATE, "summarize", empty], { encoding: "utf8" }).status).toBe(1);
+    const nq = join(dir, "n.jsonl");
+    writeFileSync(nq, JSON.stringify({ label: "a", runId: "r1", kind: "summary", verdict: "NOT_QUALIFIED", reasons: ["x"] }) + "\n");
+    expect(spawnSync("python3", [GATE, "summarize", nq], { encoding: "utf8" }).status).toBe(2);
+    const sep = join(dir, "u.jsonl");
+    writeFileSync(sep, JSON.stringify({ label: "a", runId: "r1", kind: "case", contentHead: "a\u2028b" }) + "\n");
+    expect(spawnSync("python3", [GATE, "summarize", sep], { encoding: "utf8" }).stdout).not.toContain("corrupt");
+  });
+});
