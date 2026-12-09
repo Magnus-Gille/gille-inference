@@ -1,5 +1,6 @@
 import OpenAI from 'openai';
 import { performance } from 'node:perf_hooks';
+import { validateHeaderName, validateHeaderValue } from 'node:http';
 import type { InferenceOptions } from './openrouter-client.js';
 import type { LocalInferenceResult } from './local-client.js';
 import { currentTraceHeaders } from '../homeserver/tracing.js';
@@ -38,14 +39,23 @@ function createClient(lease?: StartLeaseHooks): OpenAI {
       // (Codex round 2 on #562): only HTTP(S), and headers a request can actually carry.
       const protocol = new URL(String(url)).protocol;
       if (protocol !== 'http:' && protocol !== 'https:') throw new Error(`unsupported backend URL scheme ${protocol}`);
-      new Headers(init?.headers as HeadersInit | undefined);
+      const headers: Record<string, string> = {
+        ...(init?.headers as Record<string, string> | undefined),
+        // An uncompressed answer is visible at its headers; node-fetch waits for the first body
+        // chunk before resolving a deflate response.
+        'accept-encoding': 'identity',
+      };
+      // Validate the exact names and raw values node-fetch will send: `new Headers()` trims a
+      // trailing newline that node-fetch then rejects without a socket (Codex round 3 on #562).
+      for (const [name, value] of Object.entries(headers)) {
+        validateHeaderName(name);
+        validateHeaderValue(name, value);
+      }
       const leasedInit = {
         ...init,
         // One POST per lease: a redirect would replay it (Codex round 2 on #562).
         redirect: 'manual' as const,
-        // An uncompressed answer is visible at its headers; node-fetch waits for the first body
-        // chunk before resolving a deflate response.
-        headers: { ...(init?.headers as Record<string, string> | undefined), 'accept-encoding': 'identity' },
+        headers,
       };
       safeHook(() => lease.dispatched());
       let response: Awaited<ReturnType<typeof send>>;

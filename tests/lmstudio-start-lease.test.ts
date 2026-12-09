@@ -131,4 +131,22 @@ describe("runLmStudioInference start lease", () => {
     expect(r.ok).toBe(false);
     expect(h.events).toEqual([]);
   });
+
+  it("a header value node-fetch would reject is refused before dispatch", async () => {
+    let requests = 0;
+    await serve((_req, res) => { requests += 1; res.writeHead(200); res.end(); });
+    const savedKey = process.env["LMSTUDIO_API_KEY"];
+    // `new Headers()` trims the trailing newline; node-fetch sends the raw value and rejects it.
+    process.env["LMSTUDIO_API_KEY"] = "synthetic-key\n";
+    try {
+      const h = hooks();
+      const r = await runLmStudioInference("m", "p", { startLease: h.lease });
+      expect(r.ok).toBe(false);
+      expect(h.events).toEqual([]);
+      expect(requests).toBe(0);
+    } finally {
+      if (savedKey === undefined) delete process.env["LMSTUDIO_API_KEY"];
+      else process.env["LMSTUDIO_API_KEY"] = savedKey;
+    }
+  });
 });
