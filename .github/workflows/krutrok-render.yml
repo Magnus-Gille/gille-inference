@@ -4,9 +4,7 @@ name: krutrok render runner
 on:
   push:
     branches: [main]
-    paths: ['deploy/krutrok-render/**', 'tests/krutrok_render_test.py', '.github/workflows/krutrok-render.yml']
   pull_request:
-    paths: ['deploy/krutrok-render/**', 'tests/krutrok_render_test.py', '.github/workflows/krutrok-render.yml']
 
 permissions:
   contents: read
