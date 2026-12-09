@@ -5,8 +5,9 @@ does not authorize an evaluation, take a lease, install a service, or accept RPC
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import fcntl
 import json
 import os
@@ -18,6 +19,8 @@ from typing import Protocol
 from .accounted_host_io import PinnedDirectory, boottime_ns, read_kernel_file, rename_noreplace
 
 WITNESS = "witness.json"
+START_EVIDENCE = "probe-start.json"
+MAX_START_EVIDENCE = 16_384
 LOCK = "supervisor.lock"
 RELEASE = "release"
 HOST_WITNESS = "/var/lib/gille-gpu-recovery"
@@ -40,8 +43,8 @@ class TrustedProbeOperations(Protocol):
     def prepare_unit(self) -> str:
         """Start the fixed waiting unit and return its systemd invocation ID."""
 
-    def verify_prepared_unit(self, invocation: str) -> None:
-        """Verify the owned window is live, the invocation, limits, device policy and slice."""
+    def verify_prepared_unit(self, invocation: str) -> Callable[[], None]:
+        """Verify the prepared unit and return the final deadline and cancellation check."""
 
     def observe_probe(self, invocation: str) -> object:
         """Observe this invocation with the approved deadline and host reserves."""
@@ -102,16 +105,16 @@ def check_file(metadata, directory, mode):
         raise ProbeRefused("untrusted probe control file")
 
 
-def read_record(directory: PinnedDirectory, name: str) -> bytes:
+def read_record(directory: PinnedDirectory, name: str, *, mode=0o644, maximum=512) -> bytes:
     directory.check()
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory.fd)
     try:
         before = os.fstat(fd)
-        check_file(before, directory, 0o644)
-        value = os.read(fd, 513)
+        check_file(before, directory, mode)
+        value = os.read(fd, maximum + 1)
         after = os.fstat(fd)
         path_stat = os.stat(name, dir_fd=directory.fd, follow_symlinks=False)
-        if (len(value) != before.st_size or len(value) > 512
+        if (len(value) != before.st_size or len(value) > maximum
                 or identity(before) != identity(after) or identity(after) != identity(path_stat)
                 or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
             raise ProbeRefused("probe control file changed while being read")
@@ -121,26 +124,28 @@ def read_record(directory: PinnedDirectory, name: str) -> bytes:
         os.close(fd)
 
 
-def publish(directory: PinnedDirectory, name: str, value: bytes, rename) -> None:
+def publish(directory: PinnedDirectory, name: str, value: bytes, rename, *, mode=0o644, maximum=512) -> None:
+    if not 0 < len(value) <= maximum:
+        raise ProbeRefused("probe record exceeds its publication bound")
     temporary = ".probe-" + secrets.token_hex(16)
     directory.check()
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                  0o600, dir_fd=directory.fd)
     try:
-        os.fchmod(fd, 0o644)
+        os.fchmod(fd, mode)
         with os.fdopen(fd, "wb", closefd=False) as stream:
             stream.write(value)
             stream.flush()
         os.fsync(fd)
         written = os.fstat(fd)
-        check_file(written, directory, 0o644)
+        check_file(written, directory, mode)
         if written.st_size != len(value) or identity(written) != identity(
                 os.stat(temporary, dir_fd=directory.fd, follow_symlinks=False)):
             raise ProbeRefused("prepared probe record changed")
         directory.check()
         rename(directory.fd, temporary, name)
         os.fsync(directory.fd)
-        if read_record(directory, name) != value:
+        if read_record(directory, name, mode=mode, maximum=maximum) != value:
             raise ProbeRefused("published probe record changed")
     finally:
         os.close(fd)
@@ -172,6 +177,7 @@ class DurableProbeGate:
         self.attempted_block = None
         self.recovery_only = False
         self.issued = None
+        self.start_evidence = None
 
     def require_unused(self) -> None:
         if self.used:
@@ -297,7 +303,35 @@ class DurableProbeGate:
         if self.run_id is None or read_record(self.witness, WITNESS) != self.blocked_record:
             raise ProbeRefused("lost the owned durable recovery block")
 
-    def release(self, invocation: str) -> None:
+    def seal_start_evidence(self, plan_digest, activation, slice_device, slice_inode, protected_host) -> None:
+        self.require_owned_block()
+        self.require_reserve(self.deadline_ns)
+        if (self.recovery_only or self.issued is not None or self.start_evidence is not None
+                or re.fullmatch(r"[0-9a-f]{64}", plan_digest) is None or ID.fullmatch(activation) is None
+                or protected_host.boot_id != self.boot_id
+                or type(slice_device) is not int or not 0 <= slice_device < 2**64
+                or type(slice_inode) is not int or not 0 < slice_inode < 2**64):
+            raise ProbeRefused("unbound or repeated probe start evidence")
+        evidence = {
+            "version": 1, "bootId": self.boot_id, "runId": self.run_id,
+            "deadlineNs": str(self.deadline_ns), "approvalSha256": plan_digest,
+            "activation": activation, "sliceDevice": slice_device, "sliceInode": slice_inode,
+            "protectedHost": asdict(protected_host),
+        }
+        value = (json.dumps(evidence, separators=(",", ":"), sort_keys=True) + "\n").encode("ascii")
+
+        def publish_before_deadline(directory_fd, source, destination):
+            self.require_owned_block()
+            self.require_reserve(self.deadline_ns)
+            replace(directory_fd, source, destination)
+
+        # The current closed run owns the one retained baseline slot. A future
+        # run may replace it only after that run has acquired its own block.
+        publish(self.witness, START_EVIDENCE, value, publish_before_deadline,
+                mode=0o600, maximum=MAX_START_EVIDENCE)
+        self.start_evidence = value
+
+    def release(self, invocation: str, check_release: Callable[[], None]) -> None:
         self.require_owned_block()
         if self.recovery_only or ID.fullmatch(invocation) is None or self.issued is not None:
             raise ProbeRefused("invalid or repeated probe release")
@@ -308,7 +342,11 @@ class DurableProbeGate:
 
         def publish_before_deadline(directory_fd, source, destination):
             self.require_owned_block()
+            if self.start_evidence is not None and read_record(
+                    self.witness, START_EVIDENCE, mode=0o600, maximum=MAX_START_EVIDENCE) != self.start_evidence:
+                raise ProbeRefused("sealed probe start evidence changed before release")
             self.require_reserve(self.deadline_ns)
+            check_release()
             self.publish_release(directory_fd, source, destination)
 
         publish(self.stage, RELEASE, value, publish_before_deadline)
@@ -399,8 +437,8 @@ def supervise_probe(operations: TrustedProbeOperations, gate: DurableProbeGate, 
     try:
         gate.require_reserve(deadline_ns)
         invocation = operations.prepare_unit()
-        operations.verify_prepared_unit(invocation)
-        gate.release(invocation)
+        check_release = operations.verify_prepared_unit(invocation)
+        gate.release(invocation, check_release)
         outcome = operations.observe_probe(invocation)
     except BaseException as error:
         work_error = error

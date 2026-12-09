@@ -1,10 +1,18 @@
 from contextlib import contextmanager, nullcontext
+from dataclasses import asdict
+import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from scripts.lib.krutrok_probe_supervisor import ProbeRefused, locked_gate, record, supervise_probe
+from scripts.lib import krutrok_probe_supervisor as supervisor
+
+from scripts.lib.krutrok_probe_supervisor import (
+    START_EVIDENCE, ProbeRefused, locked_gate, record, supervise_probe,
+)
 from scripts.lib.krutrok_probe_host import HostState, ProtectedHostPolicy, ProtectedService
 from scripts.lib.krutrok_probe_systemd import (
     ACTIVATION_PREFIX, ARTIFACTS, PROBE, SERVICE, SERVICE_GROUP, SLICE, SLICE_GROUP, TRANSIENT_FRAGMENT,
@@ -47,6 +55,10 @@ class FakeSystemd:
         self.drift_after_result = False
         self.protected_exited = False
         self.capture_blueprint = False
+        self.before_start = None
+        self.tamper_start_evidence = False
+        self.cancel_during_evidence_read = False
+        self.start_evidence_path = None
 
     def protected_state(self):
         self.events.append("protected-state")
@@ -65,6 +77,8 @@ class FakeSystemd:
         yield lambda: self._start(activation)
 
     def _start(self, activation):
+        if self.before_start is not None:
+            self.before_start(activation)
         self.events.append("start-transient")
         self.running = True
         tag = "9" * 32 if self.foreign_start else activation
@@ -77,6 +91,8 @@ class FakeSystemd:
 
     def verifier(self, check, *args):
         self.events.append((check, args))
+        if check == "verify-prepared-service" and self.tamper_start_evidence:
+            self.start_evidence_path.write_bytes(b"tampered\n")
         row = {"check": check, "sliceDevice": self.slice.device, "sliceInode": self.slice.inode}
         if self.capture_mismatch and check == "capture-empty-slice":
             row["sliceInode"] += 1
@@ -159,6 +175,8 @@ class ProtectedHost:
         self.case.io.events.append("preflight")
 
     def require_work_authorized(self):
+        if self.case.io.cancel_during_evidence_read:
+            raise ProbeRefused("owner cancelled the approved probe work")
         if self.failure == "owner-cancelled" and "sample" in self.case.io.events:
             raise ProbeRefused("owner cancelled the approved probe work")
         if self.failure == "cancel-during-slice-capture" and ("capture-empty-slice", ()) in self.case.io.events:
@@ -214,15 +232,45 @@ class SystemdProbeTest(unittest.TestCase):
         self.io = FakeSystemd()
         self.io.release = self.release
 
+    def _assert_start_evidence(self, activation):
+        path = self.witness_dir / START_EVIDENCE
+        metadata = path.stat()
+        self.assertEqual(stat.S_IMODE(metadata.st_mode), 0o600)
+        self.assertEqual(metadata.st_nlink, 1)
+        actual = json.loads(path.read_bytes())
+        expected = {
+            "version": 1,
+            "bootId": BOOT,
+            "runId": RUN,
+            "deadlineNs": str(DEADLINE),
+            "approvalSha256": "a" * 64,
+            "activation": activation,
+            "sliceDevice": MUTEX.device,
+            "sliceInode": MUTEX.inode,
+            "protectedHost": json.loads(json.dumps(asdict(HOST))),
+        }
+        self.assertEqual(actual, expected)
+
     def simulate(self, failure=None):
         self.io.replace_slice_on_observation = failure == "slice"
-        operations = SystemdProbeOperations(self.io, ProtectedHost(self, failure), DEADLINE)
-        try:
-            with locked_gate(self.witness_dir, self.stage, BOOT, owner_uid=os.geteuid(),
-                             clock=self.io.clock, publish_release=publish_exclusive) as gate:
+        self.io.tamper_start_evidence = failure == "tamper-start-evidence"
+        self.io.start_evidence_path = self.witness_dir / START_EVIDENCE
+        self.io.before_start = self._assert_start_evidence
+        with locked_gate(self.witness_dir, self.stage, BOOT, owner_uid=os.geteuid(),
+                         clock=self.io.clock, publish_release=publish_exclusive) as gate:
+            def seal_start_evidence(activation, slice_id, protected_host):
+                if failure == "start-evidence":
+                    raise ProbeRefused("start evidence write failed")
+                gate.seal_start_evidence("a" * 64, activation, slice_id.device, slice_id.inode,
+                                         protected_host)
+
+            operations = SystemdProbeOperations(
+                self.io, ProtectedHost(self, failure), DEADLINE, seal_start_evidence,
+            )
+            try:
                 return supervise_probe(operations, gate, run_id=RUN, deadline_ns=DEADLINE)
-        finally:
-            operations.close()
+            finally:
+                operations.close()
 
     def test_runs_prepared_probe_only_with_verified_window_and_cgroup(self):
         self.assertEqual(self.simulate(), 33554432)
@@ -370,6 +418,51 @@ class SystemdProbeTest(unittest.TestCase):
         self.assertNotIn("release-window", self.io.events)
         self.assertFalse(self.release.exists())
         self.assertIn(b'"state":"closed"', self.witness.read_bytes())
+        self._assert_start_evidence(json.loads((self.witness_dir / START_EVIDENCE).read_bytes())["activation"])
+
+    def test_start_evidence_write_failure_prevents_transient_start(self):
+        with self.assertRaisesRegex(ProbeRefused, "start evidence write failed"):
+            self.simulate("start-evidence")
+        self.assertNotIn("start-transient", self.io.events)
+        self.assertFalse((self.witness_dir / START_EVIDENCE).exists())
+        self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
+
+    def simulate_interrupted_evidence_read(self, interrupt):
+        original_read = supervisor.read_record
+
+        def read_record(directory, name, **options):
+            result = original_read(directory, name, **options)
+            if name == START_EVIDENCE and "window" in self.io.events:
+                interrupt()
+            return result
+
+        with patch.object(supervisor, "read_record", side_effect=read_record):
+            self.simulate()
+
+    def test_slow_evidence_read_blocks_release_after_final_host_proof(self):
+        def slow_read():
+            self.io.now += 500_000_001
+
+        with self.assertRaisesRegex(ProbeRefused, "final host revalidation exceeded"):
+            self.simulate_interrupted_evidence_read(slow_read)
+        self.assertNotIn("sample", self.io.events)
+        self.assertFalse(self.release.exists())
+
+    def test_owner_cancellation_during_evidence_read_blocks_release(self):
+        def cancel():
+            self.io.cancel_during_evidence_read = True
+
+        with self.assertRaisesRegex(ProbeRefused, "owner cancelled"):
+            self.simulate_interrupted_evidence_read(cancel)
+        self.assertNotIn("sample", self.io.events)
+        self.assertFalse(self.release.exists())
+
+    def test_tampered_start_evidence_prevents_release(self):
+        with self.assertRaisesRegex(ProbeRefused, "sealed probe start evidence changed"):
+            self.simulate("tamper-start-evidence")
+        self.assertIn("start-transient", self.io.events)
+        self.assertFalse(self.release.exists())
+        self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
 
     def test_cgroup_mismatch_never_starts_service(self):
         self.io.capture_mismatch = True

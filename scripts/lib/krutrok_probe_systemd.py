@@ -355,8 +355,9 @@ class ProtectedProbeHost(Protocol):
 
 
 class SystemdProbeOperations:
-    def __init__(self, io, host: ProtectedProbeHost, deadline_ns):
+    def __init__(self, io, host: ProtectedProbeHost, deadline_ns, seal_start_evidence):
         self.io, self.host, self.deadline_ns = io, host, deadline_ns
+        self.seal_start_evidence = seal_start_evidence
         self.original_service = None
         self.original_slice = None
         self.approved_files = None
@@ -410,9 +411,11 @@ class SystemdProbeOperations:
             if evidence != {"check": "capture-empty-slice", "sliceDevice": candidate.device, "sliceInode": candidate.inode}:
                 raise ProbeRefused("captured cgroup slice did not match the live directory")
             self.slice = candidate
-            if self.io.state(SERVICE) != self.original_service or self.io.clock() >= start_deadline:
-                raise ProbeRefused("approved systemd prepare state changed or expired")
             self.activation = secrets.token_hex(16)
+            self.seal_start_evidence(self.activation, candidate, self.protected_baseline)
+            if (self.io.state(SERVICE) != self.original_service or self.io.state(SLICE) != self.original_slice
+                    or self.io.cgroup(SLICE_GROUP) != candidate or self.io.clock() >= start_deadline):
+                raise ProbeRefused("approved systemd prepare state changed or expired")
             with self.io.prepared_start(self.activation) as start:
                 self.host.require_work_authorized()
                 self.service_uncertain = True
@@ -472,13 +475,18 @@ class SystemdProbeOperations:
                 self._still_prepared(process)
                 self.host.verify_owned_window()
                 refresh = min(self.deadline_ns - RESERVE_NS, self.io.clock() + RELEASE_REFRESH_NS)
+
+                def check_release():
+                    self.host.require_work_authorized()
+                    if self.io.clock() >= refresh:
+                        raise ProbeRefused("final host revalidation exceeded the release budget")
+
                 with self.io.until(refresh):
                     self._still_prepared(process)
                     self._verify_protected_baseline()
                     verify_current_devices()
-                    if self.io.clock() >= refresh:
-                        raise ProbeRefused("final host revalidation exceeded the release budget")
-                    self.host.require_work_authorized()
+                    check_release()
+                return check_release
 
     def observe_probe(self, invocation):
         process = self.process
@@ -543,12 +551,16 @@ class SystemdProbeOperations:
             self.io.close(self.protected_pidfds.pop())
 
 
-def run_systemd_probe(host: ProtectedProbeHost, gate, *, digests, device_policy_sha256,
+def run_systemd_probe(host: ProtectedProbeHost, gate, *, digests, device_policy_sha256, plan_digest,
                       protected_policy: ProtectedHostPolicy, run_id, deadline_ns):
     """Trusted entry from the approved host coordinator, with no arbitrary commands or paths."""
     if os.geteuid() != 0:
         raise ProbeRefused("the fixed systemd probe requires its privileged supervisor")
-    operations = SystemdProbeOperations(LinuxProbeIO(digests, device_policy_sha256, protected_policy), host, deadline_ns)
+    def seal_start_evidence(activation, slice_id, protected_host):
+        gate.seal_start_evidence(plan_digest, activation, slice_id.device, slice_id.inode, protected_host)
+
+    io = LinuxProbeIO(digests, device_policy_sha256, protected_policy)
+    operations = SystemdProbeOperations(io, host, deadline_ns, seal_start_evidence)
     try:
         return supervise_probe(operations, gate, run_id=run_id, deadline_ns=deadline_ns)
     finally:

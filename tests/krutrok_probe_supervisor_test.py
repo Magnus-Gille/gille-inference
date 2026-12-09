@@ -24,6 +24,10 @@ def publish_exclusive(fd, source, target):
     os.unlink(source, dir_fd=fd)
 
 
+def fixture_release_check():
+    pass
+
+
 class ProbeOperations:
     def __init__(self, case, fail_at=None, *, run_id=RUN):
         self.case = case
@@ -52,6 +56,7 @@ class ProbeOperations:
         self.case.assertEqual(invocation, INVOCATION)
         self.case.assertFalse(self.case.release.exists())
         self.event("verify")
+        return fixture_release_check
 
     def observe_probe(self, invocation):
         self.case.assertEqual(invocation, INVOCATION)
@@ -168,7 +173,7 @@ class SupervisorTest(unittest.TestCase):
     def test_gate_is_one_shot_after_closed_recovery(self):
         with self.gate() as owner:
             owner.block(RUN, DEADLINE)
-            owner.release(INVOCATION)
+            owner.release(INVOCATION, fixture_release_check)
         with self.gate() as replacement:
             recover_probe(RecoveryOperations(self), replacement, run_id=RUN)
             self.assert_refuses_second_run(replacement)
@@ -185,7 +190,7 @@ class SupervisorTest(unittest.TestCase):
     def test_recovery_reconciles_old_boot_before_publishing_new_readiness(self):
         with self.gate() as owner:
             owner.block(RUN, DEADLINE)
-            owner.release(INVOCATION)
+            owner.release(INVOCATION, fixture_release_check)
         self.release.unlink()
         self.stage.rmdir()
         self.stage.mkdir(mode=0o755)
@@ -203,7 +208,7 @@ class SupervisorTest(unittest.TestCase):
     def test_prior_boot_recovery_refuses_a_staged_release_even_with_the_same_deadline(self):
         with self.gate() as owner:
             owner.block(RUN, DEADLINE)
-            owner.release(INVOCATION)
+            owner.release(INVOCATION, fixture_release_check)
         closed = self.witness.read_bytes()
         staged = self.release.read_bytes()
         new_boot = "33333333-2222-4333-8444-555555555555"
@@ -219,13 +224,13 @@ class SupervisorTest(unittest.TestCase):
     def test_recovery_that_cannot_prove_stop_stays_closed_and_cannot_release(self):
         with self.gate() as owner:
             owner.block(RUN, DEADLINE)
-            owner.release(INVOCATION)
+            owner.release(INVOCATION, fixture_release_check)
         op = RecoveryOperations(self, fail=True)
         with self.gate() as replacement:
             with self.assertRaisesRegex(RuntimeError, "empty slice could not be proved"):
                 recover_probe(op, replacement, run_id=RUN)
             with self.assertRaisesRegex(ProbeRefused, "invalid or repeated"):
-                replacement.release("3" * 32)
+                replacement.release("3" * 32, fixture_release_check)
         self.assertEqual(op.events, ["reconcile"])
         self.assertTrue(self.release.exists())
         self.assertIn(b'"state":"closed"', self.witness.read_bytes())
@@ -296,15 +301,16 @@ class SupervisorTest(unittest.TestCase):
             gate.block(RUN, DEADLINE)
             self.now = DEADLINE
             with self.assertRaisesRegex(ProbeRefused, "insufficient work and stop reserve"):
-                gate.release(INVOCATION)
+                gate.release(INVOCATION, fixture_release_check)
         self.assertFalse(self.release.exists())
         self.assertIn(b'"state":"closed"', self.witness.read_bytes())
 
     def test_expiry_during_prepared_verification_stops_without_release(self):
         class ExpiresWhilePrepared(ProbeOperations):
             def verify_prepared_unit(self, invocation):
-                super().verify_prepared_unit(invocation)
+                check_release = super().verify_prepared_unit(invocation)
                 self.case.now = DEADLINE
+                return check_release
 
         op = ExpiresWhilePrepared(self)
         with self.gate() as gate:

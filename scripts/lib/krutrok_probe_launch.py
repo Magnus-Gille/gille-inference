@@ -255,6 +255,7 @@ def run_approved_probe(plan_digest, child_deadline_ms):
             with open_host_gate() as gate:
                 result = run_gateway_bound_probe(
                     host, gate, digests=plan.artifact_digests, device_policy_sha256=plan.device_policy_digest,
+                    plan_digest=plan_digest,
                     protected_policy=plan.protected_policy, run_id=plan.run, deadline_ns=deadline,
                 )
             return {"sourceRevision": plan.revision, "bootId": plan.boot, "runId": plan.run,

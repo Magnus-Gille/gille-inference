@@ -78,8 +78,19 @@ and recovery directories with an exclusive, root-owned mode-0600 `supervisor.loc
 context handles one lifecycle. The supervisor retains a
 closed witness before starting the waiting unit. It requires verified whole-slice emptiness,
 restored model/image/gateway health, and verified release of the exclusive maintenance window
-before publishing readiness. `recover_probe` reconciles a retained closed run without launching
-another probe. Recovery of a prior-boot run requires empty current staging.
+before publishing readiness. Before the systemd start, the supervisor also seals
+`/var/lib/gille-gpu-recovery/probe-start.json` as a root-owned mode-0600 file. It records
+the boot, closed run, deadline, approval digest, transient activation tag, slice identity
+and protected service and OOM baseline. The activation tag survives an unacknowledged
+start, when the invocation ID might not have been reported. A failed publication stops
+the start, and a change to the recorded evidence prevents release of the waiting unit.
+After rereading the evidence, the supervisor checks cancellation and the original
+final-proof freshness deadline immediately before publishing the release.
+Each new owned run can replace the last record after closing admission. The record
+preserves the comparison point for recovery and grants no permission to reopen admission.
+
+`recover_probe` reconciles a retained closed run without launching another probe.
+Recovery of a prior-boot run requires empty current staging.
 `reconcile_probe_boot` renews a clean prior-boot witness only after restaging
 `/run`, checking for prior probe or foreign maintenance activity, and checking current host health.
 `scripts/lib/krutrok_probe_systemd.py` is the systemd-side adapter. It requires Python 3.11 or
@@ -193,8 +204,8 @@ peer emits its measurement receipt to stdout. The operator adds the gateway reti
 line, with a successful exit only when the measurement also succeeds. If the private channel
 fails or the peer fails to retire the window, the operator waits for the bounded peer to exit and
 reports failure. It reaps a wedged peer five seconds after gateway expiry. That process exit
-provides no recovery evidence. Keep the durable fence closed until the existing owner recovery
-procedure proves the probe cgroup empty and protected services restored.
+provides no recovery evidence. Before reopening admission, an independently approved owner
+recovery must prove the probe cgroup is empty and the protected services have recovered.
 
 The probe emits separate JSON records for pre-driver, before allocation, allocation, allocated,
 and after release. It emits a completion record only after successful cleanup and the final
