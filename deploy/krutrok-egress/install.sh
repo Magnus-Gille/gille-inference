@@ -2,58 +2,47 @@
 # Network boundary for the krutrok account on the M5 (INFER-560). Runbook: docs/krutrok-on-m5.md.
 # Run as the admin user from a checkout of an accepted commit:
 #
-#   bash deploy/krutrok-egress/install.sh install   # load, persist and verify the rule
-#   bash deploy/krutrok-egress/install.sh verify    # re-run the checks
+#   bash deploy/krutrok-egress/install.sh install   # install, load and verify the rule
+#   bash deploy/krutrok-egress/install.sh verify    # re-run every check
 #   bash deploy/krutrok-egress/install.sh remove    # take the rule away again
 #
 # Policy for every socket owned by krutrok, new and existing connections alike:
 #   IPv4: DNS to the resolvers in /etc/resolv.conf; nothing to this host's own addresses
 #         (loopback, tailnet, LAN address); nothing to private, CGNAT/tailnet, link-local,
 #         multicast or broadcast ranges; everything else (the internet) allowed.
-#   IPv6: DNS to IPv6 resolvers only; everything else refused (no global-prefix LAN reach).
-# The install aborts if the host has an IPv4 on-link route outside the refused ranges, because
-# such a LAN would be reachable. It touches no gateway, model, GPU, container or Claude setting.
+#   IPv6: DNS to IPv6 resolvers only; everything else refused.
+#
+# Installed pieces (all root-owned):
+#   /etc/krutrok-egress/egress.nft       the rules, loaded as one atomic nft transaction
+#   /etc/krutrok-egress/expected.txt     the live listing right after a verified load
+#   /usr/local/sbin/krutrok-egress-check the gate: live rules equal expected.txt, no IPv4 route
+#                                        outside the refused ranges, resolvers unchanged
+#   krutrok-egress.service               loads the rules at boot and on nftables reloads
+#   krutrok-egress-check.timer           runs the gate every 2 minutes; on failure it stops
+#                                        every krutrok process (fail closed)
+#   /usr/local/sbin/krutrok-session      the only documented way to start a krutrok session:
+#                                        runs the gate first
+# It touches no gateway, model, GPU, container or Claude setting.
 set -euo pipefail
 export LC_ALL=C
 USER_NAME=krutrok
 ETC=/etc/krutrok-egress
-UNIT=krutrok-egress.service
+GATE=/usr/local/sbin/krutrok-egress-check
+LAUNCHER=/usr/local/sbin/krutrok-session
 GATEWAY_PORT=${GATEWAY_PORT:-8080}
 BACKEND_PORT=${BACKEND_PORT:-8091}
 BLOCKED_V4='10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255'
+UNITS=(krutrok-egress.service krutrok-egress-check.service krutrok-egress-check.timer)
 cmd=${1:-}
 
 die() { echo "ABORT: $*"; exit 1; }
 
-preflight() {
-  id "$USER_NAME" >/dev/null 2>&1 || die "user $USER_NAME does not exist"
-  sudo -n true || die "run 'sudo -v' first"
-  command -v nft >/dev/null || die "nft is not installed"
-  # Every IPv4 route that is not the default route must lie inside a refused range.
-  python3 -I - "$BLOCKED_V4" <<'PY' || die "an on-link IPv4 route is outside the refused ranges (see above)"
-import ipaddress, subprocess, sys
-blocked = [ipaddress.ip_network(n.strip()) for n in sys.argv[1].split(',')]
-bad = []
-for line in subprocess.run(['ip', '-4', 'route', 'show', 'table', 'all'], capture_output=True, text=True, check=True).stdout.splitlines():
-    words = line.split()
-    if not words or words[0] in ('default', 'broadcast', 'local', 'unreachable', 'blackhole', 'prohibit'):
-        continue
-    try:
-        net = ipaddress.ip_network(words[0], strict=False)
-    except ValueError:
-        continue
-    if net.is_loopback or any(net.subnet_of(b) for b in blocked):
-        continue
-    bad.append(line)
-for line in bad:
-    print('route not covered:', line)
-sys.exit(1 if bad else 0)
-PY
-}
+nameservers() { awk '$1 == "nameserver" {print $2}' /etc/resolv.conf | sort -u; }
 
 render_rules() {
   local v4="" v6="" n
-  for n in $(awk '$1 == "nameserver" {print $2}' /etc/resolv.conf); do
+  while read -r n; do
+    [ -n "$n" ] || continue
     if [[ $n =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
       v4+="    meta skuid \"$USER_NAME\" ip daddr $n meta l4proto { tcp, udp } th dport 53 accept"$'\n'
     elif [[ $n =~ ^[0-9a-fA-F:]+$ ]]; then
@@ -61,7 +50,7 @@ render_rules() {
     else
       die "unexpected nameserver $n"
     fi
-  done
+  done < <(nameservers)
   [ -n "$v4$v6" ] || die "no nameserver in /etc/resolv.conf"
   # One nft transaction: the table is replaced atomically, and a failed load keeps the old rules.
   cat <<NFT
@@ -76,6 +65,93 @@ ${v4}${v6}    meta skuid "$USER_NAME" fib daddr type local reject
   }
 }
 NFT
+}
+
+write_gate() {
+  sudo tee "$GATE.new" >/dev/null <<GATESCRIPT
+#!/bin/bash
+# INFER-560 gate for the krutrok egress boundary. Exit 0 only if the live rules are exactly the
+# verified ones, every IPv4 route other than the default lies inside a refused range, and the
+# resolvers are the ones the rules were generated for. Generated by deploy/krutrok-egress/install.sh.
+set -euo pipefail
+export LC_ALL=C
+fail() { echo "krutrok egress gate: \$*" >&2; exit 1; }
+live=\$(/usr/sbin/nft list table inet krutrok_egress 2>/dev/null) || fail "table is not loaded"
+[ "\$live" = "\$(cat $ETC/expected.txt)" ] || fail "live rules differ from the verified rules"
+want=\$(awk '\$1 == "nameserver" {print \$2}' /etc/resolv.conf | sort -u)
+[ "\$want" = "\$(cat $ETC/resolvers.txt)" ] || fail "resolvers changed; re-run install.sh install"
+/usr/bin/python3 -I - '$BLOCKED_V4' <<'PY' || fail "an IPv4 route lies outside the refused ranges"
+import ipaddress, subprocess, sys
+blocked = [ipaddress.ip_network(n.strip()) for n in sys.argv[1].split(',')]
+out = subprocess.run(['ip', '-4', 'route', 'show', 'table', 'all'], capture_output=True, text=True, check=True).stdout
+bad = []
+for line in out.splitlines():
+    w = line.split()
+    if not w or w[0] in ('default', 'broadcast', 'local', 'unreachable', 'blackhole', 'prohibit'):
+        continue
+    try:
+        net = ipaddress.ip_network(w[0], strict=False)
+    except ValueError:
+        bad.append(line)
+        continue
+    if not (net.is_loopback or any(net.subnet_of(b) for b in blocked)):
+        bad.append(line)
+for line in bad:
+    print('route not covered:', line, file=sys.stderr)
+sys.exit(1 if bad else 0)
+PY
+GATESCRIPT
+  sudo chown root:root "$GATE.new"; sudo chmod 0755 "$GATE.new"; sudo mv -f "$GATE.new" "$GATE"
+  sudo tee "$LAUNCHER.new" >/dev/null <<LAUNCH
+#!/bin/bash
+# INFER-560: start an interactive Claude session as krutrok only while the egress gate passes.
+# Usage (owner): sudo krutrok-session
+set -euo pipefail
+[ "\$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
+$GATE
+exec runuser -l $USER_NAME -c 'exec "\$HOME/.local/bin/claude"'
+LAUNCH
+  sudo chown root:root "$LAUNCHER.new"; sudo chmod 0755 "$LAUNCHER.new"; sudo mv -f "$LAUNCHER.new" "$LAUNCHER"
+}
+
+write_units() {
+  sudo tee /etc/systemd/system/krutrok-egress.service >/dev/null <<'UNITFILE'
+# INFER-560: krutrok may reach the internet and its DNS resolvers only. Loading is one atomic nft
+# transaction; there is deliberately no ExecStop, so a restart or a failed reload never leaves
+# the account without its last good rule. An nftables reload (which flushes the ruleset) reloads
+# this table too. Remove with deploy/krutrok-egress/install.sh remove.
+[Unit]
+Description=krutrok egress rule (internet only)
+After=nftables.service
+PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/krutrok-egress/egress.nft
+ExecReload=/usr/sbin/nft -f /etc/krutrok-egress/egress.nft
+[Install]
+WantedBy=multi-user.target
+UNITFILE
+  sudo tee /etc/systemd/system/krutrok-egress-check.service >/dev/null <<UNITFILE
+# INFER-560: fail closed. If the gate fails, no process may keep running as krutrok.
+[Unit]
+Description=krutrok egress gate
+After=krutrok-egress.service
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c '$GATE || { pkill -KILL -u $USER_NAME || true; echo "krutrok processes stopped: egress gate failed" >&2; exit 1; }'
+UNITFILE
+  sudo tee /etc/systemd/system/krutrok-egress-check.timer >/dev/null <<'UNITFILE'
+[Unit]
+Description=krutrok egress gate every 2 minutes
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+AccuracySec=10s
+[Install]
+WantedBy=timers.target
+UNITFILE
 }
 
 tcp_probe() {  # $1 = user, $2 = host, $3 = port. 0 connected, 20 refused or rejected, 30 other.
@@ -94,20 +170,23 @@ expect_blocked() {  # $1 = host, $2 = port, $3 = label
 }
 
 verify() {
-  local gw lan
-  sudo nft list chain inet krutrok_egress out | grep -Eq 'meta skuid ("krutrok"|[0-9]+) fib daddr type local reject' \
-    || die "rule is not loaded"
-  systemctl is-enabled --quiet "$UNIT" || die "$UNIT is not enabled (rule would be lost at reboot)"
+  local gw live u
+  for u in krutrok-egress.service krutrok-egress-check.timer; do
+    systemctl is-enabled --quiet "$u" || die "$u is not enabled"
+  done
+  sudo "$GATE" || die "egress gate failed"
+  # The gate compares the live table with expected.txt; check expected.txt itself holds the policy.
+  live=$(sudo cat "$ETC/expected.txt")
+  for rule in 'fib daddr type local reject' 'meta nfproto ipv6 reject' \
+              "ip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255 } reject"; do
+    grep -Fq "meta skuid \"$USER_NAME\" $rule" <<<"$live" || die "verified rules lack: $rule"
+  done
   expect_blocked 127.0.0.1 "$BACKEND_PORT" "model backend"
   gw=${GATEWAY_HOST:-$(tailscale ip -4 2>/dev/null | head -n1 || true)}
   [ -n "$gw" ] || die "INCONCLUSIVE: no gateway address (set GATEWAY_HOST)"
   expect_blocked "$gw" "$GATEWAY_PORT" "gateway"
-  # A LAN peer: the IPv4 default gateway (router) on any port it answers. Optional, set LAN_PROBE=host:port.
   if [ -n "${LAN_PROBE:-}" ]; then
-    lan=${LAN_PROBE%:*}
-    expect_blocked "$lan" "${LAN_PROBE##*:}" "LAN peer"
-  else
-    echo "LAN peer probe skipped (set LAN_PROBE=host:port, e.g. the router's web port, to include it)"
+    expect_blocked "${LAN_PROBE%:*}" "${LAN_PROBE##*:}" "LAN peer"
   fi
   sudo -n -u "$USER_NAME" timeout 15 curl -4 -fsS -o /dev/null https://api.github.com/zen \
     || die "$USER_NAME cannot reach the internet (DNS or rule too strict)"
@@ -116,41 +195,43 @@ verify() {
 
 case $cmd in
 install)
-  preflight
+  id "$USER_NAME" >/dev/null 2>&1 || die "user $USER_NAME does not exist"
+  sudo -n true || die "run 'sudo -v' first"
+  command -v nft >/dev/null || die "nft is not installed"
+  [ -z "$(pgrep -u "$USER_NAME" || true)" ] || die "processes run as $USER_NAME; stop them first (sudo pkill -u $USER_NAME)"
   sudo install -d -o root -g root -m 0755 "$ETC"
   render_rules | sudo tee "$ETC/egress.nft.new" >/dev/null
   sudo nft -c -f "$ETC/egress.nft.new" || die "generated rules do not parse; nothing changed"
   sudo chown root:root "$ETC/egress.nft.new"; sudo chmod 0644 "$ETC/egress.nft.new"
   sudo mv -f "$ETC/egress.nft.new" "$ETC/egress.nft"
-  sudo tee "/etc/systemd/system/$UNIT" >/dev/null <<'UNITFILE'
-# INFER-560: krutrok may reach the internet and its DNS resolvers only. Loading is one atomic nft
-# transaction; there is deliberately no ExecStop, so a restart or a failed reload never leaves
-# the account without its last good rule. Remove with deploy/krutrok-egress/install.sh remove.
-[Unit]
-Description=krutrok egress rule (internet only)
-After=nftables.service
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/usr/sbin/nft -f /etc/krutrok-egress/egress.nft
-[Install]
-WantedBy=multi-user.target
-UNITFILE
+  nameservers | sudo tee "$ETC/resolvers.txt" >/dev/null
+  write_gate
+  write_units
   sudo systemctl daemon-reload
-  sudo systemctl enable "$UNIT"
-  sudo systemctl restart "$UNIT"
+  sudo systemctl enable krutrok-egress.service
+  sudo systemctl restart krutrok-egress.service
+  # Snapshot the live listing of exactly what was just loaded from our file (one transaction).
+  sudo nft list table inet krutrok_egress | sudo tee "$ETC/expected.txt" >/dev/null
+  sudo chmod 0644 "$ETC"/*.txt "$ETC/egress.nft"
   verify
+  sudo systemctl enable --now krutrok-egress-check.timer
+  echo "installed. Start krutrok sessions only with: sudo $LAUNCHER"
   ;;
 verify)
   verify
   ;;
 remove)
-  sudo systemctl disable --now "$UNIT" 2>/dev/null || true
-  sudo rm -f "/etc/systemd/system/$UNIT"
+  sudo systemctl disable --now krutrok-egress-check.timer krutrok-egress.service 2>/dev/null || true
+  for u in "${UNITS[@]}"; do sudo rm -f "/etc/systemd/system/$u"; done
   sudo systemctl daemon-reload
-  sudo nft delete table inet krutrok_egress 2>/dev/null || true
-  sudo rm -rf "$ETC"
-  echo "removed: $USER_NAME has no egress restriction now"
+  if sudo nft list table inet krutrok_egress >/dev/null 2>&1; then
+    sudo nft delete table inet krutrok_egress
+  fi
+  if sudo nft list table inet krutrok_egress >/dev/null 2>&1; then
+    die "table inet krutrok_egress is still loaded"
+  fi
+  sudo rm -rf "$ETC" "$GATE" "$LAUNCHER"
+  echo "removed: $USER_NAME has no egress restriction now; do not start krutrok sessions"
   ;;
 *) die "usage: install.sh install|verify|remove" ;;
 esac

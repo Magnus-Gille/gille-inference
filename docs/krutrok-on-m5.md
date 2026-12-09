@@ -46,11 +46,20 @@ connections alike:
   broadcast ranges. The rest, the internet, is allowed.
 - **IPv6:** only DNS to IPv6 resolvers; everything else is refused, so a LAN with a global IPv6
   prefix is not reachable either.
-- The install aborts if the host has an IPv4 route other than the default route outside the
-  refused ranges, because such a LAN would otherwise be reachable.
+The policy is kept true over time, not only at install:
 
-The rule is loaded by `krutrok-egress.service` (root oneshot, enabled at boot) as one atomic nft
-transaction. The unit has no `ExecStop`: a restart or a failed reload keeps the last good rule.
+- `krutrok-egress.service` (root oneshot, enabled at boot) loads the rules as one atomic nft
+  transaction. It has no `ExecStop`, so a restart or a failed reload keeps the last good rule, and
+  it reloads with `nftables.service` (whose reload flushes the ruleset).
+- `/usr/local/sbin/krutrok-egress-check` is the gate. It passes only if the live table is exactly
+  the listing recorded right after the verified install (rules, order, user, DNS exceptions), the
+  resolvers in `/etc/resolv.conf` are still the ones the rules were generated for, and every IPv4
+  route other than the default lies inside a refused range (otherwise a LAN with a public prefix
+  would be reachable).
+- `krutrok-egress-check.timer` runs the gate every 2 minutes. If it fails, every process running
+  as `krutrok` is killed: work as `krutrok` stops until the owner re-runs the install.
+- `/usr/local/sbin/krutrok-session` is the way to start an interactive session: it runs the gate
+  first and refuses to start Claude as `krutrok` if it fails.
 
 ### Install (owner)
 
@@ -61,19 +70,25 @@ sudo -v
 bash deploy/krutrok-egress/install.sh install
 ```
 
-It checks the generated rules with `nft -c` before loading them, then verifies as `krutrok`:
-the model backend (`127.0.0.1:8091`) and the gateway (tailnet address, port 8080) are refused while
-root reaches both, and `https://api.github.com` is reachable. Set `GATEWAY_HOST` if
+It refuses to run while processes run as `krutrok`, checks the generated rules with `nft -c`
+before loading them, records the live listing, and verifies: the gate passes, the recorded rules
+contain the local, private-range and IPv6 rejects for `krutrok`, the model backend
+(`127.0.0.1:8091`) and the gateway (tailnet address, port 8080) are refused as `krutrok` while root
+reaches both, and `https://api.github.com` is reachable. Set `GATEWAY_HOST` if
 `tailscale ip -4` does not give the gateway address, and `LAN_PROBE=host:port` (for example the
 router's web port) to also prove a LAN peer is refused. `install.sh verify` re-runs the checks.
 
-**Rollback:** `bash deploy/krutrok-egress/install.sh remove` disables the unit and deletes the table
-and its file; nothing else on the host was changed.
+Re-run `install.sh install` after a change of DNS resolvers or routes; the gate stops `krutrok`
+work until then.
+
+**Rollback:** `bash deploy/krutrok-egress/install.sh remove` disables the units, deletes the table
+(and confirms it is gone), the gate, the launcher and the files; nothing else on the host was
+changed. Do not start `krutrok` sessions without the rule.
 
 ## Starting and stopping a krutrok session
 
-Interactive sessions as `krutrok` are started by the owner (for example `sudo -i -u krutrok`, then
-`claude`) and stopped with `sudo pkill -u krutrok claude`. A persistent Remote Control server as
+Interactive sessions as `krutrok` are started by the owner with `sudo krutrok-session` (never with
+`sudo -i -u krutrok` directly) and stopped with `sudo pkill -u krutrok claude`. A persistent Remote Control server as
 `krutrok`, so the krutrok project can open sessions itself, belongs with the runner follow-up: it
 must re-check the managed settings and the egress rule on every start, like `claude-rc.service`
 does for `claude-op` (`docs/m5-onbox-remote-control.md`).
