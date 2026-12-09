@@ -134,7 +134,13 @@ describe("runLmStudioInference start lease", () => {
 
   it("a header value with a trailing newline never leaves a stale lease", async () => {
     let requests = 0;
-    await serve((_req, res) => { requests += 1; res.writeHead(500, { "content-type": "application/json" }); res.end("{}"); });
+    let authorization: string | undefined;
+    await serve((req, res) => {
+      requests += 1;
+      authorization = req.headers.authorization;
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end("{}");
+    });
     const savedKey = process.env["LMSTUDIO_API_KEY"];
     // openai 4 + node-fetch rejected the raw value without a socket after dispatch was marked
     // (Codex round 3 on #562). openai 6 normalises it through Headers, so it is sent and answered.
@@ -144,9 +150,38 @@ describe("runLmStudioInference start lease", () => {
       await runLmStudioInference("m", "p", { startLease: h.lease });
       expect(requests).toBe(1);
       expect(h.events).toEqual(["dispatched", "answered"]);
+      // The header copy keeps the SDK's auth header (Codex round 4 on #562).
+      expect(authorization).toBe("Bearer synthetic-key");
     } finally {
       if (savedKey === undefined) delete process.env["LMSTUDIO_API_KEY"];
       else process.env["LMSTUDIO_API_KEY"] = savedKey;
+    }
+  });
+
+  it("a 421 answer is not replayed: one POST per lease", async () => {
+    let posts = 0;
+    let body = "";
+    await serve((req, res) => {
+      posts += 1;
+      req.setEncoding("utf8");
+      req.on("data", (chunk: string) => { body += chunk; });
+      req.on("end", () => { res.writeHead(421, { "content-type": "application/json" }); res.end("{}"); });
+    });
+    const h = hooks();
+    const r = await runLmStudioInference("m", "p", { startLease: h.lease });
+    expect(r.ok).toBe(false);
+    expect(posts).toBe(1);
+    expect(JSON.parse(body)).toMatchObject({ model: "m" });
+    expect(h.events).toEqual(["dispatched", "answered"]);
+  });
+
+  it("a URL fetch would refuse without a socket is refused before dispatch", async () => {
+    for (const base of ["http://user:pw@127.0.0.1:1234/v1", "http://127.0.0.1:6666/v1"]) {
+      process.env["LMSTUDIO_BASE_URL"] = base;
+      const h = hooks();
+      const r = await runLmStudioInference("m", "p", { startLease: h.lease });
+      expect(r.ok).toBe(false);
+      expect(h.events).toEqual([]);
     }
   });
 });
