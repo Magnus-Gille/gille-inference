@@ -13,7 +13,7 @@
  *
  * Usage: tsx scripts/gate-e-judge.ts <dir> [arms=a0,a1,a2,a3] [--out <dir>/judge.json]
  */
-import OpenAI from "openai";
+import { createOpenAIClient } from "../src/runner/openai-client.js";
 import { readFileSync, writeFileSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -115,7 +115,7 @@ async function main(): Promise<void> {
     console.error("OPENROUTER_API_KEY required for the o4-mini judge");
     process.exit(1);
   }
-  const or = new OpenAI({ baseURL: "https://openrouter.ai/api/v1", apiKey: key, timeout: 900_000, maxRetries: 2 });
+  const or = createOpenAIClient({ baseURL: "https://openrouter.ai/api/v1", apiKey: key, timeout: 900_000, maxRetries: 2 });
 
   const traces = new Map<ArmId, Map<string, OrchTrace>>();
   for (const arm of arms) traces.set(arm, loadArmTraces(dir, arm));

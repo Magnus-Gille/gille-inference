@@ -41,6 +41,7 @@ import {
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import OpenAI from "openai";
+import { createOpenAIClient } from "../src/runner/openai-client.js";
 import { looseAnswerMatch } from "./frames-grade.js";
 import { stripThink } from "../src/homeserver/deep-research.js";
 
@@ -58,7 +59,7 @@ const OUT_PATH = join(FRAMES_DIR, "numeric-rederive.jsonl");
 const GATEWAY_URL = (
   process.env["RESEARCH_GATEWAY_URL"] ?? "http://127.0.0.1:18091/v1"
 ).replace(/\/$/, "");
-const GATEWAY_KEY = process.env["RESEARCH_GATEWAY_API_KEY"] ?? "x";
+const GATEWAY_KEY = process.env["RESEARCH_GATEWAY_API_KEY"] || "x";
 
 /** Models to sweep: control first, then reasoning candidates. */
 const ALL_MODELS = [
@@ -308,7 +309,7 @@ async function main(): Promise<void> {
 
   // Verify gateway reachability before doing any work
   {
-    const testClient = new OpenAI({ baseURL: GATEWAY_URL, apiKey: GATEWAY_KEY });
+    const testClient = createOpenAIClient({ baseURL: GATEWAY_URL, apiKey: GATEWAY_KEY });
     try {
       await testClient.models.list();
     } catch (e) {
@@ -339,7 +340,7 @@ async function main(): Promise<void> {
     console.log(`[smoke] gold="${item.gold}"`);
     console.log(`[smoke] model=${smokeModel}\n`);
 
-    const client = new OpenAI({ baseURL: GATEWAY_URL, apiKey: GATEWAY_KEY });
+    const client = createOpenAIClient({ baseURL: GATEWAY_URL, apiKey: GATEWAY_KEY });
     const rec = await runOne(item, smokeModel, client);
 
     console.log(`[smoke] predicted="${rec.predicted}"`);
@@ -350,7 +351,7 @@ async function main(): Promise<void> {
 
   // Full sweep
   const done = loadDone();
-  const client = new OpenAI({ baseURL: GATEWAY_URL, apiKey: GATEWAY_KEY });
+  const client = createOpenAIClient({ baseURL: GATEWAY_URL, apiKey: GATEWAY_KEY });
 
   const allRecords: RederiveRecord[] = [];
 

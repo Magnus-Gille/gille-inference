@@ -8,7 +8,7 @@
  *   (then a Claude subagent scores each data/dr-ablation/judge/<q>/bundle.md -> <q>/opus.json)
  *   Phase 2: tsx scripts/dr-ablation-judge.ts <systems-csv> <queries-csv> --aggregate
  */
-import OpenAI from "openai";
+import { createOpenAIClient } from "../src/runner/openai-client.js";
 import { readFileSync, existsSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { loadEnv } from "../src/env.js";
@@ -74,7 +74,7 @@ function aggregate(): void {
 
 async function phase1(): Promise<void> {
   const KEY = process.env["OPENROUTER_API_KEY"] ?? ""; if (!KEY) throw new Error("OPENROUTER_API_KEY not set");
-  const or = new OpenAI({ baseURL: "https://openrouter.ai/api/v1", apiKey: KEY, timeout: 900_000, maxRetries: 2 });
+  const or = createOpenAIClient({ baseURL: "https://openrouter.ai/api/v1", apiKey: KEY, timeout: 900_000, maxRetries: 2 });
   for (const q of QS) {
     const avail = SYSTEMS.filter((s) => existsSync(rpath(q, s)));
     if (avail.length < 2) { console.error(`${q}: <2 systems, skip`); continue; }

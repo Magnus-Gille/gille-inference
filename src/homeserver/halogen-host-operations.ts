@@ -7,6 +7,7 @@ import { networkInterfaces } from 'node:os';
 import { dirname } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
+import { legacyUtcDatetime } from './zod-compat.js';
 import { HALOGEN_PILOT_PROFILE, halogenProfileHash } from './halogen-profile.js';
 import { buildHalogenLaunch, HALOGEN_MEMORY_BYTES, verifyHalogenHealth } from './halogen-runtime-plan.js';
 import { parseGatewayBaseUrl } from './halogen-gateway-url.js';
@@ -17,7 +18,7 @@ const hex = z.string().regex(/^[a-f0-9]{64}$/);
 const absolute = z.string().regex(/^\//).refine(p => !p.split('/').includes('..') && !/[\0\r\n]/.test(p));
 export const halogenHostPlanSchema = z.object({
   schemaVersion: z.literal(1), runnerCommit: z.string().regex(/^[a-f0-9]{40}$/),
-  expiresAt: z.string().datetime(), profileSha256: z.literal(halogenProfileHash(HALOGEN_PILOT_PROFILE)),
+  expiresAt: legacyUtcDatetime(), profileSha256: z.literal(halogenProfileHash(HALOGEN_PILOT_PROFILE)),
   name: z.string().regex(/^gille-317-halogen-[0-9]{2}$/),
   runId: z.string().regex(/^[a-f0-9]{32}$/),
   gatewayBaseUrl: z.string().refine((value) => {

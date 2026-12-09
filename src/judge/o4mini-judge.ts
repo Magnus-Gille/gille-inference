@@ -1,4 +1,5 @@
 import OpenAI from "openai";
+import { createOpenAIClient } from "../runner/openai-client.js";
 import type { TaskDefinition, ScoreLevel } from "../types.js";
 import { buildJudgePrompt, JUDGE_SYSTEM_PROMPT } from "./rubric.js";
 import type { JudgeResult } from "./opus-judge.js";
@@ -76,7 +77,7 @@ export async function judgeWithO4Mini(
   task: TaskDefinition,
   response: string
 ): Promise<JudgeResult> {
-  const client = new OpenAI({
+  const client = createOpenAIClient({
     baseURL: "https://openrouter.ai/api/v1",
     apiKey: process.env["OPENROUTER_API_KEY"] ?? "",
   });
