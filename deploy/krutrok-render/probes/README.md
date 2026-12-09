@@ -20,6 +20,15 @@ cc -std=c17 -O2 -Wall -Wextra -Werror -Wpedantic -Wformat=2 \
 sha256sum strix-allocation-accounting.c strix-allocation-accounting
 ```
 
+Build the read-only cgroup verifier from the repository root with the shared native readers.
+
+```sh
+cc -std=c17 -O2 -Wall -Wextra -Werror -Wpedantic -I native/launcher \
+  deploy/krutrok-render/probes/verify-probe-cgroup.c \
+  native/launcher/cgroup_state.c native/launcher/resource_limits.c \
+  native/observer/cgroup_events.c native/observer/cgroup_limits.c -o verify-probe-cgroup
+```
+
 ## Controlled evaluation
 
 An owner-approved controlled-evaluation envelope and reviewed launcher are required before
@@ -32,12 +41,36 @@ program to run.
 - Permit only the reviewed render node as a GPU device. Deny network and host sockets.
   Pass a clean environment with only required runtime settings. The unit receives no
   maintenance or model credentials.
-- The program alarms after eight seconds. Set a 15-second systemd runtime backstop,
-  `KillMode=control-group` and a three-second stop timeout. Stop and prove the cgroup empty
-  before restoring inference, even if a controller disconnects.
+- Use the supplied service and slice as the exact unit templates. The program waits up to five
+  seconds for a release belonging to its systemd invocation, then alarms after eight seconds
+  of work. The unit independently caps all work at 15 seconds, with a three-second stop timeout
+  and `KillMode=control-group`.
 - Record an independent exclusive drain and pre/post model, image and gateway health.
   Compare host OOM counters from outside the fixture and retain the startup, stop and restore receipts.
   Stop on missing evidence, unexpected device identity, allocation failure, timeout or health drift.
+
+The privileged supervisor must first hold the approved inference window, independently close
+the durable recovery witness, and bind the root-owned slice to the run. The read-only verifier
+has these operations.
+
+- `capture-empty-slice` captures the real cgroup-v2 slice device and inode while it is empty.
+- `verify-prepared-service SLICE_DEV SLICE_INODE SERVICE_DEV SERVICE_INODE MAIN_PID` opens the
+  fixed service cgroup beneath the captured slice. It verifies the bound cgroup identities,
+  sole prepared process, 512 MiB RAM, zero swap, 24 tasks, grouped OOM, and 50% CPU with zero
+  burst. The supervisor must match the systemd invocation, main PID and effective namespaces,
+  device and syscall policies before and after the check.
+- `verify-empty-slice SLICE_DEV SLICE_INODE` requires the original cgroup to be readable and
+  empty after the service has stopped. Keep the slice alive through this check. A missing or
+  replaced group is an unverified stop.
+
+Once those pre-start checks pass, the supervisor can atomically write precisely the current
+`InvocationID` followed by one newline to the root-owned `/run/krutrok-gpu-accounting/release`
+file. The directory is visible to the probe as a read-only mount. Both its staged executable
+and the release file must be root-owned and unwritable by the probe. A stale release for a
+different invocation fails closed. Keep the durable witness closed until whole-slice
+emptiness and model/image/gateway restoration have been verified. Keep the read-only verifier
+with the supervisor and outside the probe's mount namespace. The privileged supervisor and its
+approved live envelope still need to be bound before activation.
 
 The probe emits separate JSON lines for pre-driver, before allocation, allocated and after
 release. Compare the allocated sample with before allocation. The `ramBytes` counter is for

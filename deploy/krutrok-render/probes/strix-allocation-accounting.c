@@ -1,13 +1,18 @@
 #define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
 /* One fixed, write-only allocation. No shaders, queue submissions, or memory readback. */
+#define RELEASE_DIR "/run/krutrok-gpu-accounting"
 #define PROBE_BYTES UINT64_C(33554432)
 #define MAX_RAM_BYTES UINT64_C(536870912)
 #define GROUP "/krrenderprobe.slice/krutrok-gpu-accounting.service"
@@ -54,6 +59,47 @@ static bool probe_cgroup(void)
     uint64_t swap_max = 0;
     return ok && read_counter(CGROUP "memory.max", &ram_max) && ram_max == MAX_RAM_BYTES
         && read_counter(CGROUP "memory.swap.max", &swap_max) && swap_max == 0;
+}
+
+static bool invocation_id(const char *id)
+{
+    if (id == NULL || strlen(id) != 32) return false;
+    return strspn(id, "0123456789abcdef") == 32;
+}
+
+static bool wait_for_release(void)
+{
+    const char *id = getenv("INVOCATION_ID");
+    if (!invocation_id(id) || geteuid() == 0) return false;
+
+    const int stage = open(RELEASE_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (stage < 0) return false;
+    struct stat props;
+    bool released = false;
+    if (fstat(stage, &props) != 0 || !S_ISDIR(props.st_mode) || props.st_uid != 0
+        || (props.st_mode & 022u) != 0) {
+        close(stage);
+        return false;
+    }
+    const struct timespec delay = { .tv_sec = 0, .tv_nsec = 50000000L };
+    for (unsigned attempt = 0; attempt < 100; ++attempt) {
+        const int gate = openat(stage, "release", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (gate < 0) {
+            if (errno != ENOENT || nanosleep(&delay, NULL) != 0) break;
+            continue;
+        }
+        // The privileged supervisor publishes the exact invocation ID by rename.
+        if (fstat(gate, &props) == 0 && S_ISREG(props.st_mode) && props.st_uid == 0
+            && props.st_nlink == 1 && (props.st_mode & 022u) == 0 && props.st_size == 33) {
+            char record[34];
+            const ssize_t count = read(gate, record, sizeof(record));
+            released = count == 33 && record[32] == '\n' && memcmp(record, id, 32) == 0;
+        }
+        close(gate);
+        break;
+    }
+    close(stage);
+    return released;
 }
 
 static void field(const char *name, bool known, uint64_t value)
@@ -162,11 +208,16 @@ static bool vk_ok(VkResult result, const char *operation)
 
 int main(void)
 {
-    alarm(8);
+    alarm(14);
     if (!probe_cgroup()) {
         fputs("Expected dedicated probe cgroup, a 512 MiB RAM ceiling, and no swap\n", stderr);
         return 2;
     }
+    if (!wait_for_release()) {
+        fputs("No trusted release for this systemd invocation\n", stderr);
+        return 2;
+    }
+    alarm(8);
     if (!sample("beforeDriver")) {
         fputs("Required cgroup or device counters unavailable or already report OOM\n", stderr);
         return 2;
