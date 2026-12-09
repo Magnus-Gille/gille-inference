@@ -130,6 +130,9 @@ multimodal, MTP acceptance) under the GPU lease.
 4. Owner-confirmed roster transaction:
    `tsx scripts/promote-manual.ts --key qwen4-27b --spec <reviewed private spec> --dry-run`, then
    without `--dry-run` with `PROMOTE_MAX_SERVED` set to the current roster size plus one.
+   **Blocked:** the live (non-dry-run) step restarts llama-swap without a verified drain and
+   admission fence, so do not run it until `INFER-563` reconciles it (`AGENTS.md`, ADR-010). The
+   `--dry-run` is still fine.
 5. Owner-confirmed gateway deploy with `scripts/deploy-gateway.sh deploy <accepted-full-sha>`, then
    authenticated private and public edge canaries against the new ID and a tested rollback.
 
