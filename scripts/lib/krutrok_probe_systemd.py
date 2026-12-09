@@ -22,6 +22,7 @@ import time
 from typing import Protocol
 
 from .accounted_host_io import PinnedDirectory, boottime_ns
+from .krutrok_probe_isolation import verify_probe_isolation
 from .krutrok_probe_supervisor import HOST_STAGE, ID, RESERVE_NS, ProbeRefused, supervise_probe
 
 SERVICE = "krutrok-gpu-accounting.service"
@@ -45,8 +46,9 @@ PROPERTIES = (
 )
 ARTIFACTS = (f"{UNIT_DIR}/{SLICE}", BLUEPRINT, PROBE, VERIFIER)
 SERVICE_SETTINGS = frozenset("""
-Type Slice ExecStart DynamicUser SupplementaryGroups TemporaryFileSystem BindReadOnlyPaths
+Type Slice ExecStart StandardOutput StandardError DynamicUser SupplementaryGroups TemporaryFileSystem BindReadOnlyPaths
 DevicePolicy DeviceAllow PrivateNetwork UnsetEnvironment IPAddressDeny SystemCallFilter
+SystemCallArchitectures SystemCallErrorNumber
 NoNewPrivileges CapabilityBoundingSet AmbientCapabilities ProtectSystem ProtectHome PrivateTmp
 PrivateIPC ProtectKernelTunables ProtectKernelModules ProtectKernelLogs ProtectControlGroups
 RestrictNamespaces RestrictSUIDSGID LockPersonality UMask LimitCORE MemoryMax MemorySwapMax
@@ -140,6 +142,8 @@ def transient_argv(blueprint, activation):
         if (set(config.sections()) != {"Unit", "Service"} or config.defaults()
                 or set(config["Unit"]) != {"Description"} or set(service) != SERVICE_SETTINGS
                 or service.pop("Type") != "exec" or service.pop("Slice") != SLICE
+                or service["StandardOutput"] != "journal" or service["StandardError"] != "journal"
+                or service["SystemCallArchitectures"] != "native" or service["SystemCallErrorNumber"] != "EPERM"
                 or tuple(shlex.split(service.pop("ExecStart"))) != PROBE_COMMAND
                 or any(not value or "\n" in value for key, value in service.items()
                        if key not in ("AmbientCapabilities", "CapabilityBoundingSet"))):
@@ -227,12 +231,15 @@ class LinuxProbeIO:
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
                                     timeout=timeout, pass_fds=pass_fds)
         except (OSError, subprocess.SubprocessError) as error:
-            raise ProbeRefused("fixed systemd or cgroup command was not acknowledged") from error
+            raise ProbeRefused("fixed host verification command was not acknowledged") from error
         if self.deadline is not None and self.clock() >= self.deadline:
             raise ProbeRefused("fixed command acknowledgement arrived after the deadline")
         if len(result.stdout) > 4096:
             raise ProbeRefused("fixed command returned excess output")
         return result.stdout
+
+    def verify_isolation(self, process, deadline):
+        verify_probe_isolation(self, process, SERVICE, deadline)
 
     def state(self, unit):
         if unit not in (SLICE, SERVICE):
@@ -407,6 +414,7 @@ class SystemdProbeOperations:
             }
             if self.io.verifier("verify-prepared-service", *self.slice.args(), *process.cgroup.args(), str(process.pid)) != expected:
                 raise ProbeRefused("prepared cgroup receipt did not match the supervised process")
+            self.io.verify_isolation(process, self.deadline_ns - RESERVE_NS)
             self.host.verify_effective_isolation(process)
             if self.io.artifacts() != self.approved_files:
                 raise ProbeRefused("approved artifacts changed while the probe was prepared")

@@ -7,7 +7,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
@@ -103,6 +105,30 @@ static bool arm_work_deadline(uint64_t deadline)
     timer_t timer;
     return timer_create(CLOCK_BOOTTIME, &expiry, &timer) == 0
         && timer_settime(timer, TIMER_ABSTIME, &budget, NULL) == 0;
+}
+
+static bool restricted_syscalls(void)
+{
+    // Neither the unused socket nor the invalid calls contact an endpoint.
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd >= 0) {
+        close(fd);
+        return false;
+    }
+    if (errno != EPERM) return false;
+
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0) {
+        close(pair[0]);
+        close(pair[1]);
+        return false;
+    }
+    if (errno != EPERM) return false;
+
+    return connect(-1, NULL, 0) == -1 && errno == EPERM
+        && syscall(SYS_io_uring_setup, 0u, NULL) == -1 && errno == EPERM
+        && syscall(SYS_io_uring_enter, -1, 0u, 0u, 0u, NULL, 0u) == -1 && errno == EPERM
+        && syscall(SYS_io_uring_register, -1, 0u, NULL, 0u) == -1 && errno == EPERM;
 }
 
 static bool wait_for_release(uint64_t *deadline)
@@ -257,6 +283,10 @@ int main(void)
     alarm(14);
     if (!probe_cgroup()) {
         fputs("Expected dedicated probe cgroup, a 512 MiB RAM ceiling, and no swap\n", stderr);
+        return 2;
+    }
+    if (!restricted_syscalls()
+        || fputs("Krutrok probe syscall policy confirmed\n", stderr) == EOF || fflush(stderr) != 0) {
         return 2;
     }
     uint64_t deadline = 0;

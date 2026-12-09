@@ -89,10 +89,14 @@ verification. Stage the approved service blueprint and verifier under
 `/run/krutrok-gpu-supervisor`, outside the probe mount. Install and start the fixed slice
 separately under the owner-approved setup. The adapter verifies its emptiness before creating
 a transient service with a fresh activation identity and systemd collection on exit. It leaves
-the fixed slice in place. It pins the created process with a Linux pidfd, checks the exact
-invocation and cgroups, verifies the owned window as its last pre-release operation, and
-signals only the pinned descriptor during cleanup. Unacknowledged starts and late or ambiguous
-stop receipts require independent recovery.
+the fixed slice in place. It pins the created process with a Linux pidfd and checks the exact
+invocation and cgroups. Before release, it checks the live process identity, groups, capabilities,
+no-new-privileges, seccomp and network, mount and IPC namespaces. The waiting probe checks that
+the socket and io_uring calls in the fixed policy return EPERM. The supervisor requires the marker
+from that boot, unit, invocation, PID and UID in the system journal. The protected host still
+supplies the device policy and broader host evidence. The supervisor verifies the owned window as
+its last pre-release operation and signals only the pinned descriptor during cleanup.
+Unacknowledged starts and late or ambiguous stop receipts require independent recovery.
 
 The operator process uses `runKrutrokMaintenanceBridge` with a trusted launcher for the Python
 host peer. The peer uses `run_gateway_bound_probe` with inherited descriptors 3 (replies) and

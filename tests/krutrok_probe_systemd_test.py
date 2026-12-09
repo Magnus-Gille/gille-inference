@@ -32,6 +32,7 @@ class FakeSystemd:
         self.capture_mismatch = False
         self.foreign_start = False
         self.late_stop_proof = False
+        self.runtime_isolated = True
 
     def state(self, unit):
         return self.units[unit]
@@ -75,6 +76,11 @@ class FakeSystemd:
 
     def executable(self, pid):
         return self.files[PROBE]
+
+    def verify_isolation(self, process, deadline):
+        self.events.append("runtime-isolation")
+        if not self.runtime_isolated:
+            raise ProbeRefused("prepared process isolation could not be verified")
 
     def kill(self, fd):
         self.events.append(("kill", fd))
@@ -156,10 +162,20 @@ class SystemdProbeTest(unittest.TestCase):
         self.assertEqual(self.simulate(), 33554432)
         self.assertEqual(self.io.events, ["preflight", ("capture-empty-slice", ()),
             "start-transient", ("pin", 812), ("verify-prepared-service", ("14", "432", "14", "543", "812")),
-            "isolation", "window", "sample", ("kill", 123), ("verify-empty-slice", ("14", "432")),
+            "runtime-isolation", "isolation", "window", "sample", ("kill", 123), ("verify-empty-slice", ("14", "432")),
             "restoration", "release-window", ("close-fd", 123)])
         self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
         self.assertFalse(self.release.exists())
+
+    def test_unverified_process_isolation_refuses_release_and_proves_stop(self):
+        self.io.runtime_isolated = False
+        with self.assertRaisesRegex(ProbeRefused, "process isolation"):
+            self.simulate()
+        self.assertNotIn("isolation", self.io.events)
+        self.assertNotIn("window", self.io.events)
+        self.assertNotIn("sample", self.io.events)
+        self.assertIn(("kill", 123), self.io.events)
+        self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
 
     def test_lease_loss_refuses_release_but_proves_stop(self):
         with self.assertRaisesRegex(ProbeRefused, "lease no longer owned"):
@@ -242,10 +258,20 @@ class SystemdProbeTest(unittest.TestCase):
         self.assertIn(f"--description={ACTIVATION_PREFIX}{RUN}", argv)
         self.assertIn("--property=DevicePolicy=closed", argv)
         self.assertIn("--property=PrivateNetwork=yes", argv)
+        self.assertIn("--property=StandardOutput=journal", argv)
+        self.assertIn("--property=StandardError=journal", argv)
+        self.assertIn("--property=SystemCallArchitectures=native", argv)
+        self.assertIn("--property=SystemCallErrorNumber=EPERM", argv)
         self.assertIn("--property=ProtectControlGroups=yes", argv)
         self.assertIn("--collect", argv)
-        with self.assertRaises(ProbeRefused):
-            transient_argv(blueprint.replace(PROBE.encode(), b"/usr/bin/true"), RUN)
+        for before, after in (
+            (PROBE.encode(), b"/usr/bin/true"),
+            (b"StandardError=journal", b"StandardError=null"),
+            (b"SystemCallArchitectures=native", b"SystemCallArchitectures=x86-64 x86"),
+            (b"SystemCallErrorNumber=EPERM", b"SystemCallErrorNumber=ENOSYS"),
+        ):
+            with self.subTest(property=after), self.assertRaises(ProbeRefused):
+                transient_argv(blueprint.replace(before, after), RUN)
 
     def test_native_receipt_accepts_exact_wire_format_and_rejects_duplicate_fields(self):
         good = b'{"check":"verify-prepared-service","sliceDevice":14,"sliceInode":432,"serviceDevice":14,"serviceInode":543,"mainPid":812}\n'

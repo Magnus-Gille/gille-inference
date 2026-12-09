@@ -7,6 +7,8 @@ Slice=krrenderprobe.slice
 DynamicUser=yes
 SupplementaryGroups=render
 ExecStart=/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C HOME=/nonexistent INVOCATION_ID=${INVOCATION_ID} VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json VK_LOADER_LAYERS_DISABLE=~implicit~ /run/krutrok-gpu-accounting/probe
+StandardOutput=journal
+StandardError=journal
 TemporaryFileSystem=/run:ro
 BindReadOnlyPaths=/run/krutrok-gpu-accounting
 DevicePolicy=closed
@@ -14,6 +16,8 @@ DeviceAllow=/dev/dri/renderD128 rw
 PrivateNetwork=yes
 UnsetEnvironment=LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT LD_ORIGIN_PATH LD_PROFILE LD_PROFILE_OUTPUT LD_DEBUG LD_DEBUG_OUTPUT LD_TRACE_LOADED_OBJECTS GLIBC_TUNABLES GCONV_PATH LOCPATH MALLOC_TRACE
 IPAddressDeny=any
+SystemCallArchitectures=native
+SystemCallErrorNumber=EPERM
 SystemCallFilter=~socket socketpair connect io_uring_setup io_uring_enter io_uring_register
 NoNewPrivileges=yes
 CapabilityBoundingSet=
