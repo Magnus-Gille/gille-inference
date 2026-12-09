@@ -42,8 +42,10 @@ program to run.
   Pass a clean environment with only required runtime settings. The unit receives no
   maintenance or model credentials.
 - Use the supplied service and slice as the exact unit templates. The program waits up to five
-  seconds for a release belonging to its systemd invocation, then alarms after eight seconds
-  of work. The unit independently caps all work at 15 seconds, with a three-second stop timeout
+  seconds for a release belonging to its systemd invocation. The probe checks for at least 11
+  seconds until the approved deadline and enforces an eight-second work budget with a Linux
+  boot-time timer that includes suspend. The unit independently sets a 15-second runtime cap,
+  with a three-second stop timeout
   and `KillMode=control-group`.
 - Record an independent exclusive drain and pre/post model, image and gateway health.
   Compare host OOM counters from outside the fixture and retain the startup, stop and restore receipts.
@@ -63,14 +65,22 @@ has these operations.
   empty after the service has stopped. Keep the slice alive through this check. A missing or
   replaced group is an unverified stop.
 
-Once those pre-start checks pass, the supervisor can atomically write precisely the current
-`InvocationID` followed by one newline to the root-owned `/run/krutrok-gpu-accounting/release`
-file. The directory is visible to the probe as a read-only mount. Both its staged executable
-and the release file must be root-owned and unwritable by the probe. A stale release for a
-different invocation fails closed. Keep the durable witness closed until whole-slice
-emptiness and model/image/gateway restoration have been verified. Keep the read-only verifier
-with the supervisor and outside the probe's mount namespace. The privileged supervisor and its
-approved live envelope still need to be bound before activation.
+Once those pre-start checks pass, the supervisor can atomically publish a release containing
+exactly two newline-terminated lines. The first is the current `InvocationID`. The second is the
+absolute deadline in decimal nanoseconds on `CLOCK_BOOTTIME`. The fixed release path is
+`/run/krutrok-gpu-accounting/release`. The unit can read its release through a read-only mount.
+Both its executable and release file must be root-owned and unwritable by the probe. A stale
+invocation or deadline fails closed. Keep the read-only verifier outside the probe's mount namespace.
+
+The lifecycle in `scripts/lib/krutrok_probe_supervisor.py` uses pre-provisioned root-owned staging
+and recovery directories with an exclusive, root-owned mode-0600 `supervisor.lock`. It retains a
+closed witness before starting the waiting unit. It requires verified whole-slice emptiness,
+restored model/image/gateway health, and verified release of the exclusive maintenance window
+before publishing readiness. `recover_probe` reconciles a retained closed run without launching
+another probe. `reconcile_probe_boot` renews a clean prior-boot witness only after restaging
+`/run`, checking for prior probe or foreign maintenance activity, and checking current host health.
+A trusted live adapter must still bind the fixed systemd units, host verification and gateway
+maintenance operations to the approved evaluation envelope before activation.
 
 The probe emits separate JSON lines for pre-driver, before allocation, allocated and after
 release. Compare the allocated sample with before allocation. The `ramBytes` counter is for

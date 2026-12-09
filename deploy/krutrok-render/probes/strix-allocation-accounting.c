@@ -1,7 +1,8 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,6 +14,9 @@
 
 /* One fixed, write-only allocation. No shaders, queue submissions, or memory readback. */
 #define RELEASE_DIR "/run/krutrok-gpu-accounting"
+#define NS_PER_SECOND UINT64_C(1000000000)
+#define WORK_SECONDS UINT64_C(8)
+#define STOP_SECONDS UINT64_C(3)
 #define PROBE_BYTES UINT64_C(33554432)
 #define MAX_RAM_BYTES UINT64_C(536870912)
 #define GROUP "/krrenderprobe.slice/krutrok-gpu-accounting.service"
@@ -67,7 +71,41 @@ static bool invocation_id(const char *id)
     return strspn(id, "0123456789abcdef") == 32;
 }
 
-static bool wait_for_release(void)
+static bool release_deadline(const char *record, size_t count, const char *id, uint64_t *deadline)
+{
+    if (count < 35 || count > 54 || memcmp(record, id, 32) != 0 || record[32] != '\n'
+        || record[33] == '0' || record[count - 1] != '\n') return false;
+    uint64_t value = 0;
+    for (size_t i = 33; i < count - 1; ++i) {
+        if (record[i] < '0' || record[i] > '9') return false;
+        const uint64_t digit = (unsigned char)record[i] - '0';
+        if (value > (UINT64_MAX - digit) / 10) return false;
+        value = value * 10 + digit;
+    }
+    *deadline = value;
+    return true;
+}
+
+static bool arm_work_deadline(uint64_t deadline)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_BOOTTIME, &now) != 0 || now.tv_sec < 0
+        || (uint64_t)now.tv_sec >= UINT64_MAX / NS_PER_SECOND) return false;
+    const uint64_t ns = (uint64_t)now.tv_sec * NS_PER_SECOND + (uint64_t)now.tv_nsec;
+    if (deadline <= ns || deadline - ns < (WORK_SECONDS + STOP_SECONDS) * NS_PER_SECOND) {
+        return false;
+    }
+    const uint64_t stop_work = ns + WORK_SECONDS * NS_PER_SECOND;
+    const struct itimerspec budget = {
+        .it_value = { .tv_sec = (time_t)(stop_work / NS_PER_SECOND), .tv_nsec = (long)(stop_work % NS_PER_SECOND) },
+    };
+    struct sigevent expiry = { .sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGKILL };
+    timer_t timer;
+    return timer_create(CLOCK_BOOTTIME, &expiry, &timer) == 0
+        && timer_settime(timer, TIMER_ABSTIME, &budget, NULL) == 0;
+}
+
+static bool wait_for_release(uint64_t *deadline)
 {
     const char *id = getenv("INVOCATION_ID");
     if (!invocation_id(id) || geteuid() == 0) return false;
@@ -88,12 +126,13 @@ static bool wait_for_release(void)
             if (errno != ENOENT || nanosleep(&delay, NULL) != 0) break;
             continue;
         }
-        // The privileged supervisor publishes the exact invocation ID by rename.
+        // The privileged supervisor publishes invocation and expiry together.
         if (fstat(gate, &props) == 0 && S_ISREG(props.st_mode) && props.st_uid == 0
-            && props.st_nlink == 1 && (props.st_mode & 022u) == 0 && props.st_size == 33) {
-            char record[34];
+            && props.st_nlink == 1 && (props.st_mode & 022u) == 0
+            && props.st_size >= 35 && props.st_size <= 54) {
+            char record[55];
             const ssize_t count = read(gate, record, sizeof(record));
-            released = count == 33 && record[32] == '\n' && memcmp(record, id, 32) == 0;
+            released = count == props.st_size && release_deadline(record, (size_t)count, id, deadline);
         }
         close(gate);
         break;
@@ -208,16 +247,24 @@ static bool vk_ok(VkResult result, const char *operation)
 
 int main(void)
 {
+    struct sigaction action = { .sa_handler = SIG_DFL };
+    sigset_t timers;
+    if (sigemptyset(&action.sa_mask) != 0 || sigemptyset(&timers) != 0
+        || sigaddset(&timers, SIGALRM) != 0
+        || sigaction(SIGALRM, &action, NULL) != 0 || sigprocmask(SIG_UNBLOCK, &timers, NULL) != 0) {
+        return 2;
+    }
     alarm(14);
     if (!probe_cgroup()) {
         fputs("Expected dedicated probe cgroup, a 512 MiB RAM ceiling, and no swap\n", stderr);
         return 2;
     }
-    if (!wait_for_release()) {
-        fputs("No trusted release for this systemd invocation\n", stderr);
+    uint64_t deadline = 0;
+    if (!wait_for_release(&deadline) || !arm_work_deadline(deadline)) {
+        fputs("No live release with enough time left for this systemd invocation\n", stderr);
         return 2;
     }
-    alarm(8);
+    alarm(0);
     if (!sample("beforeDriver")) {
         fputs("Required cgroup or device counters unavailable or already report OOM\n", stderr);
         return 2;

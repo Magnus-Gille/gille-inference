@@ -45,8 +45,9 @@ job cleanup has passed, and model, image and gateway health have been checked. T
 check must exclude or account for direct llama-swap/Ollama clients and in-flight CLI `load`,
 `unload` and `ensure-ctx` calls, which do not participate in the gateway drain. Their witness check
 protects new calls after closure. The gateway counts HTTP unload operations in the drain. The
-current change installs the readers and tests their decisions. An approved writer, effective unit policy and
-renderer isolation proof are still required before activation.
+probe supervisor implements and tests the durable writer and restart recovery. A trusted live
+adapter, approved evaluation, effective unit policy and renderer isolation proof are still
+required before activation.
 
 A host RAM cap and reported VRAM capacity cover different resources. The Strix Halo GPU uses
 per-process virtual address spaces backed by shared memory. The release evidence must identify
