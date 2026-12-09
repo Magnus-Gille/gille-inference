@@ -37,9 +37,11 @@ offloadable. Pushes the trend to Heimdall.
 > **Blocked until `INFER-563`:** with eligible rows, `gate-chat-replay.ts` (both the nightly wrapper
 > and the smoke command below) sends completions straight to llama-swap under at most the batch
 > GPU lease, so it can load a model during admitted traffic. Do not install or run it outside a
-> verified exclusive maintenance window ([ADR-010](./adr-010-m5-host-security-ownership.md));
-> the owner should check whether the cron entry is installed. A `--count-only` smoke run sends no
-> request and stays allowed.
+> verified exclusive maintenance window ([ADR-010](./adr-010-m5-host-security-ownership.md)).
+> Rollout step for the owner: identify every enabled cron entry or timer that drives the backend
+> this way (this replay, and likewise the research sweep and harvest wrappers) and keep each one
+> paused until it uses gateway admission or holds the window through restoration (`INFER-563`).
+> A `--count-only` smoke run sends no request and stays allowed.
 
 ## On-box wrapper — `~/gate-chat-replay-nightly.sh`
 
@@ -99,8 +101,9 @@ Off-peak, ahead of the two weekly jobs (which run Sundays only):
 ## First-run / smoke test
 
 ```bash
-# From the deploy dir on the box — no backend request, no GPU lease, no Heimdall push:
-cd /srv/gille-inference && npx tsx scripts/gate-chat-replay.ts --n 10 --recent 24h --count-only
+# From the live deploy dir (see deploy/README.md "Live deployment"), with EVAL_DB_PATH pointing at
+# the approved read-only database — no backend request, no GPU lease, no Heimdall push:
+npx tsx scripts/gate-chat-replay.ts --n 10 --recent 24h --count-only
 # Panels dry-run (prints the Heimdall envelope without POSTing):
 npx tsx scripts/post-offloadability-panel.ts --trend-jsonl data/gate-chat-replay-trend.jsonl --dry-run
 ```
