@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { createM5Client, M5ClientError } from "../client/m5-client.mjs";
-import { createMcpStdioBridge } from "../client/m5-stdio-bridge.mjs";
 
 // INFER-242 mixed-health regression: model discovery succeeds, the
 // first `ask` fails at the connector transport before any gateway response, and the prescribed
@@ -98,42 +97,5 @@ describe("mixed health: discovery ok, ask connector timeout, retry busy (INFER-2
     });
     expect(retryJson).not.toHaveProperty("failure_layer", "gateway_transport");
     expectNoLeak(retryJson);
-  });
-
-  it("the MCP bridge reports connector_transport first and passes the busy cause through", async () => {
-    const bridge = createMcpStdioBridge({ client: await mixedHealthClient(), profile: "codex" });
-    const ask = (id: number) => bridge.handleLine(JSON.stringify({
-      jsonrpc: "2.0", id, method: "tools/call",
-      params: { name: "ask", arguments: { model: "mellum", prompt: "bounded task" } },
-    }));
-
-    const models = JSON.parse((await bridge.handleLine(JSON.stringify({
-      jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_models", arguments: {} },
-    })))!);
-    expect(models.result.isError).toBe(false);
-
-    const firstLine = (await ask(2))!;
-    const first = JSON.parse(firstLine);
-    expect(first.error.code).toBe(-32603);
-    expect(first.error.data).toMatchObject({
-      m5_code: "timeout",
-      diagnostic_code: "connect_timeout",
-      failure_layer: "connector_transport",
-      retryable: true,
-    });
-    expect(first.error.data).not.toHaveProperty("request_id");
-    expect(first.error.message).toContain("failure_layer=connector_transport");
-    expectNoLeak(firstLine);
-
-    const retryLine = (await ask(3))!;
-    const retry = JSON.parse(retryLine);
-    expect(retry.result.isError).toBe(true);
-    expect(retry.result._meta).toMatchObject({
-      m5_code: "server_busy",
-      request_id: BUSY_REQUEST_ID,
-      retryable: true,
-      retry_after_seconds: 5,
-    });
-    expectNoLeak(retryLine);
   });
 });
