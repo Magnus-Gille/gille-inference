@@ -84,10 +84,11 @@ claim by maturity. `docs/migration-go-no-go-verdict.md` holds the measured stead
   on the owner's explicit confirmation (never via an evaluation envelope), non-production
   evaluation by the owner or inside an owner-approved envelope; an agent does not run it on its
   own authority. Owner confirmation does not replace a verified drain and admission fence: every
-  existing runbook step that restarts the backend, loads a candidate or changes residency without
-  a verified exclusive maintenance window held through cleanup and restoration (for example live
+  existing operator step that controls the backend outside normal gateway admission (restarts it,
+  loads a candidate or changes residency directly) without a verified exclusive maintenance window held through cleanup and restoration (for example live
   `promote-manual.ts` additions or `--replace`, or a lease-only canary) is blocked until
-  reconciled under INFER-563, whatever that runbook still says; dry runs stay allowed. See `docs/adr-010-m5-host-security-ownership.md`.
+  reconciled under INFER-563, whatever that runbook still says; dry runs and admitted requests
+  through the gateway (such as the post-deploy `ask` smoke test) stay allowed. See `docs/adr-010-m5-host-security-ownership.md`.
 
 Canonical policy: `docs/trust-and-routing-policy.md`, `docs/task-delegation-contract.md`,
 `docs/task-exposure-contract.md`, `docs/observability.md`, and

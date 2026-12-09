@@ -83,9 +83,10 @@ operations tracker, not in this public repository.)
      owner-approved envelope, and needs fresh confirmation when credentials enter scope. No
      arbitrary backend request is covered, and owner confirmation does not replace a verified
      drain and admission fence for work that restarts the backend, loads a candidate or changes
-     residency. Every existing runbook step that does so without a verified exclusive
-     maintenance window held through cleanup and restoration is blocked until reconciled,
-     whatever the runbook still says; dry runs stay allowed. Reconciling each existing tool and runbook with this
+     residency outside normal gateway admission. Every existing operator step that does so
+     without a verified exclusive maintenance window held through cleanup and restoration is
+     blocked until reconciled, whatever the runbook still says; dry runs and admitted requests
+     through the gateway (for example a post-deploy smoke test) stay allowed. Reconciling each existing tool and runbook with this
      rule is tracked in `INFER-563`, not in this ADR;
    - no new account, sudo rule, listening service or firewall exception without a merged
      `INFER` change.
