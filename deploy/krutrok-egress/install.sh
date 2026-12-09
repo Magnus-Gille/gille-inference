@@ -54,6 +54,7 @@ LINGER=$P/var/lib/systemd/linger/krutrok
 CRONTAB=$P/var/spool/cron/crontabs/krutrok
 SUBID_FILES="$P/etc/subuid $P/etc/subgid"
 TS_RUN=$P/run/tailscale
+POLKIT_RULE=$P/etc/polkit-1/rules.d/49-krutrok-no-linger.rules
 TS_DROPIN=$P/etc/systemd/system/tailscaled.service.d/krutrok-no-localapi.conf
 CRON_ALLOW=$P/etc/cron.allow CRON_DENY=$P/etc/cron.deny AT_ALLOW=$P/etc/at.allow AT_DENY=$P/etc/at.deny
 RESOLV=${KRUTROK_RESOLV_CONF:-/etc/resolv.conf}
@@ -156,6 +157,7 @@ done
 sudo_out=\$(sudo -n -l -U $USER_NAME 2>&1) || true
 grep -q 'is not allowed to run sudo' <<<"\$sudo_out" || fail "$USER_NAME has a sudo rule"
 [ ! -e $LINGER ] || fail "$USER_NAME has a lingering user manager"
+[ -f $POLKIT_RULE ] || fail "the polkit rule that stops $USER_NAME enabling linger is missing"
 [ ! -e $CRONTAB ] || fail "$USER_NAME has a crontab"
 for pair in "$CRON_ALLOW $CRON_DENY" "$AT_ALLOW $AT_DENY"; do
   set -- \$pair
@@ -276,6 +278,7 @@ stop_all() {
   # A shutdown keeps admission; any other stop or failure closes it.
   [ "\$(systemctl is-system-running 2>/dev/null)" = stopping ] || rm -f $ETC/verified
   crontab -r -u $USER_NAME 2>/dev/null
+  rm -f $LINGER
   systemctl kill --signal=KILL $SLICE 2>/dev/null
   systemctl stop $SLICE 2>/dev/null
   # Kill by UID only while that UID still belongs to krutrok; never another account's processes.
@@ -417,17 +420,35 @@ deny_schedulers() {  # $1 = add|drop. krutrok may not schedule cron or at jobs.
 
 tailscale_socket() {  # $1 = add|drop. tailscaled's LocalAPI can open connections as root for any
   # local user (tailscale nc), outside the uid rules and the scope filter; krutrok may not reach it.
+  # ExecStartPre runs after systemd recreates RuntimeDirectory and before the socket exists.
   if [ "$1" = add ]; then
     if sudo test -e "$TS_RUN" || systemctl cat tailscaled.service >/dev/null 2>&1; then
       command -v setfacl >/dev/null || die "setfacl is missing (apt install acl)"
       sudo test -d "$(dirname "$TS_DROPIN")" || sudo install -d -m 0755 "$(dirname "$TS_DROPIN")"
       printf '%s\n' '# INFER-560: krutrok may not use the tailscaled LocalAPI (deploy/krutrok-egress/install.sh).' \
-        '[Service]' "ExecStartPost=$(command -v setfacl) -m u:$USER_NAME:--- $TS_RUN" | sudo tee "$TS_DROPIN" >/dev/null
+        '[Service]' "ExecStartPre=$(command -v setfacl) -m u:$USER_NAME:--- $TS_RUN" | sudo tee "$TS_DROPIN" >/dev/null
       if sudo test -e "$TS_RUN"; then sudo setfacl -m "u:$USER_NAME:---" "$TS_RUN"; fi
     fi
   else
     sudo rm -f "$TS_DROPIN"
     if sudo test -e "$TS_RUN"; then sudo setfacl -x "u:$USER_NAME" "$TS_RUN" 2>/dev/null || true; fi
+  fi
+}
+
+linger_rule() {  # $1 = add|drop. logind lets any user enable linger for itself by default.
+  if [ "$1" = add ]; then
+    sudo test -d "$(dirname "$POLKIT_RULE")" || sudo install -d -m 0755 "$(dirname "$POLKIT_RULE")"
+    sudo tee "$POLKIT_RULE" >/dev/null <<RULE
+// INFER-560: krutrok may not enable linger (a user manager outside its session scope).
+polkit.addRule(function(action, subject) {
+  if (action.id == "org.freedesktop.login1.set-self-linger" && subject.user == "$USER_NAME") {
+    return polkit.Result.NO;
+  }
+});
+RULE
+    sudo chmod 0644 "$POLKIT_RULE"
+  else
+    sudo rm -f "$POLKIT_RULE"
   fi
 }
 
@@ -602,6 +623,7 @@ install)
   id -u "$USER_NAME" | sudo tee "$ETC/uid.txt" >/dev/null
   edit_nftables_conf add
   deny_schedulers add
+  linger_rule add
   tailscale_socket add
   write_gate "$(paste -sd' ' - <<<"$resolvers")"
   write_units
@@ -642,6 +664,7 @@ remove)
   done
   edit_nftables_conf drop
   deny_schedulers drop
+  linger_rule drop
   tailscale_socket drop
   for u in "${UNITS[@]}"; do sudo rm -f "$UNIT_DIR/$u"; done
   sudo systemctl daemon-reload

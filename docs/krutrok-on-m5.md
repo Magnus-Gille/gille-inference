@@ -68,11 +68,12 @@ The policy is kept true over time, not only at install:
 - Unix-socket proxies are part of the boundary too: `tailscaled`'s LocalAPI socket lets any local
   user have the root daemon open TCP connections (`tailscale nc`), outside the UID rules and the
   scope filter. Install therefore denies `krutrok` the directory `/run/tailscale` with an ACL
-  (`setfacl -m u:krutrok:---`, re-applied by a `tailscaled.service` drop-in on every start), and
+  (`setfacl -m u:krutrok:---`, re-applied by a `tailscaled.service` drop-in as `ExecStartPre`, before the socket exists), and
   the gate fails if `krutrok` can reach the socket. Docker's socket is already closed by the
   group check. Install also puts `krutrok` in `/etc/cron.deny` (and `/etc/at.deny` where `at` is
-  installed, or refuses if an allow file lists it), and the watchdog removes any crontab when it
-  closes admission.
+  installed, or refuses if an allow file lists it), installs a polkit rule so `krutrok` cannot
+  enable linger for itself, and the watchdog removes any crontab and linger when it closes
+  admission.
 - Install and the launcher require `dev.tty.legacy_tiocsti=0`, so a session cannot inject
   keystrokes into the owner's terminal, which it shares.
 - `krutrok` must have no crontab, no lingering user manager and no subordinate UIDs or GIDs in
@@ -134,7 +135,8 @@ stub address. Every process of `krutrok`, however it was started (for example ov
 account had a key), is subject to the nft rules; the watchdog kills processes outside a session
 scope at its next tick, so launcher-only admission is enforced by that periodic cleanup, not
 before such a process starts. If the UID of `krutrok` is reassigned, the watchdog stops only the session scopes,
-never another account's processes.
+never another account's processes. The router's own public address and any port forwards it
+hairpins count as internet to the rules.
 
 What the boundary is, and what it is not: the security boundary is the `krutrok` UID itself (no
 extra group, no sudo, no crontab or linger) plus the kernel rules above, which hold whatever runs

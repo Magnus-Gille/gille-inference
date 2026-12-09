@@ -209,8 +209,11 @@ describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", () => {
     expect(run("install", { STUB_TIOCSTI: "1" }).stderr).toContain("dev.tty.legacy_tiocsti");
     expect(run("install").status).toBe(0);
     expect(readFileSync(join(prefix, "etc/cron.deny"), "utf8")).toBe("krutrok\n");
+    expect(readFileSync(join(prefix, "etc/polkit-1/rules.d/49-krutrok-no-linger.rules"), "utf8")).toContain(
+      'action.id == "org.freedesktop.login1.set-self-linger" && subject.user == "krutrok"',
+    );
     const dropin = readFileSync(join(prefix, "etc/systemd/system/tailscaled.service.d/krutrok-no-localapi.conf"), "utf8");
-    expect(dropin).toMatch(/ExecStartPost=\S*setfacl -m u:krutrok:--- \S*\/run\/tailscale\n/);
+    expect(dropin).toMatch(/ExecStartPre=\S*setfacl -m u:krutrok:--- \S*\/run\/tailscale\n/);
     expect(readFileSync(join(state, "log"), "utf8")).toContain(`setfacl -m u:krutrok:--- ${join(prefix, "run/tailscale")}`);
     const gate = join(prefix, "usr/local/sbin/krutrok-egress-check");
     const env = { ...process.env, PATH: `${join(dir, "bin")}:/usr/bin:/bin`, STUB_STATE: state };
@@ -223,6 +226,7 @@ describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", () => {
     expect(run("remove").status).toBe(0);
     expect(readFileSync(join(prefix, "etc/cron.deny"), "utf8")).toBe("");
     expect(existsSync(join(prefix, "etc/systemd/system/tailscaled.service.d/krutrok-no-localapi.conf"))).toBe(false);
+    expect(existsSync(join(prefix, "etc/polkit-1/rules.d/49-krutrok-no-linger.rules"))).toBe(false);
   });
 
   it("appends the include on its own line when nftables.conf lacks a final newline", () => {
