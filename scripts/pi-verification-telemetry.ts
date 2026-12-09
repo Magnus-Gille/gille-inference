@@ -1,32 +1,13 @@
-/**
- * Port of code-battle gate-d-r3/telemetry/verification-telemetry.ts (CBATTLE-14, main 88b1a8e,
- * sha256 of the source file d97ece1edacfbf24c2d1fa11994e0ca4fc3b8fb65911d0fbadc081124fcbd5b0),
- * INFER-521. Deviations, all from Codex reviews of INFER-521 and offered back to CBATTLE-14 so the
- * two classifiers converge:
- *  - check patterns match the INVOKED executable of a normalized segment rather than any
- *    occurrence of a tool name, so `command -v tsc` or `grep 'npm test' README.md` is not a check;
- *  - segments are split outside quotes only, and a command that cannot be segmented reliably
- *    (unbalanced quotes, heredoc, command substitution) credits no check;
- *  - each check and mutation inside one command keeps its own segment position, so
- *    `tsc && sed -i ... && npm test` does not count the typecheck as after the edit;
- *  - a check or mutation counts only when its segment surely ran: every segment of a green exact
- *    or `&&` command, otherwise only segments that run unconditionally (the first, or after `;`,
- *    `&`, newline), so `false && npm test; echo done` is no test run;
- *  - mutation words inside quotes (`echo "rm stale cache"`) are not mutations, unquoted `#`
- *    comments are ignored, and `--version`/`--help` queries are not checks.
- * Upstream main aae56ca (code-battle#15) adopted invoked-program matching with its own wrapper table;
- * this port takes its new cases (`npx -c`/`env -S` payloads, `pnpm exec`, `timeout -k 5`, basename
- * lookup, `command -pv` as a lookup) and keeps its own parser until the two converge upstream.
- * The CLI block is dropped.
- *
- * INFER-550: the regex/heuristic shell normalization is replaced by a single linear tokenizer plus
- * token-level classification (see "Shell front end" below). The invariant is asymmetric: a check is
- * credited only when certain it ran, an edit is recorded whenever one may have happened. The
- * exported classifyCommand shape and the observer are unchanged.
- * gate-d/run.sh feeds pi's NDJSON stream to it through scripts/pi-benchmark-telemetry.ts, so the
- * runner never executes code from an external task root. Re-port it when the corpus changes it, and
- * keep the schema string so rows say which classifier produced them.
- */
+import { readFileSync, realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+// Gate D's canonical transcript classifier (evals ADR 0012: gille-inference owns Gate D mechanism).
+// The runner, analysis of saved pi transcripts and Code Battle (via its pinned revision) share this
+// module. Originally derived from Code Battle's verification telemetry (CBATTLE-14, INFER-521).
+// INFER-550 replaced the regex normalization with one linear tokenizer plus token-level
+// classification (see "Shell front end" below). The invariant is asymmetric: a check is credited
+// only when certain it ran, an edit is recorded whenever one may have happened. Keep the schema
+// string so rows say which classifier produced them.
 /**
  * Content-blind verification-behaviour telemetry for one pi run (CBATTLE-14 §3).
  *
@@ -341,6 +322,29 @@ function simplePayload(text: string): Word[] | null {
   return stage.redirects.length === 0 && s.separators.size === 0 ? stage.words : null;
 }
 
+const NICE_ADJUSTMENT = /^[+-]?\d+$/;
+const DURATION = /^\d+(?:\.\d+)?[smhd]?$/;
+const SIGNAL = /^(?:\d+|(?:SIG)?[A-Z][A-Z0-9+-]*)$/;
+
+/**
+ * Match a value option at a[j] in the forms the tool accepts: `-x V`, `-xV`, `-x=V`, `--long V`,
+ * `--long=V`. Returns the value word (undefined when missing) and the index after it, or null when
+ * a[j] is not one of the options.
+ */
+function parseOption(a: Word[], j: number, options: readonly string[]): { value: Word | undefined; next: number } | null {
+  const f = a[j]!;
+  for (const opt of options) {
+    if (f.text === opt) return { value: a[j + 1], next: j + 2 };
+    if (opt.startsWith("--")) {
+      if (f.text.startsWith(`${opt}=`)) return { value: { ...f, text: f.text.slice(opt.length + 1) }, next: j + 1 };
+    } else if (f.text.startsWith(opt) && f.text.length > opt.length) {
+      const rest = f.text.slice(opt.length);
+      return { value: { ...f, text: rest.startsWith("=") ? rest.slice(1) : rest }, next: j + 1 };
+    }
+  }
+  return null;
+}
+
 function resolve(words: Word[]): Resolved {
   let w = words;
   const out = (argv: Word[], over: Partial<Resolved> = {}): Resolved => ({ argv, lookup: false, unresolved: false, residual: "", ...over });
@@ -360,11 +364,19 @@ function resolve(words: Word[]): Resolved {
     const a = w.slice(1);
     if (name === "time") { w = a[0]?.text === "-p" ? a.slice(1) : a; continue; }
     if (name === "nice") {
-      if (a[0]?.text === "-n" && a.length >= 2) w = a.slice(2);
-      else if (a[0] !== undefined && /^-\d+$/.test(a[0].text)) w = a.slice(1);
-      else if (a[0] !== undefined && a[0].text.startsWith("-")) return stuck(w);
-      else w = a;
-      continue;
+      // nice [-n N | -nN | --adjustment N | --adjustment=N | -N] [--] COMMAND
+      let j = 0;
+      const head0 = a[0];
+      if (head0 !== undefined && head0.text !== "--" && head0.text.startsWith("-")) {
+        const opt = parseOption(a, 0, ["-n", "--adjustment"]);
+        let value: Word | undefined;
+        if (opt) { value = opt.value; j = opt.next; }
+        else if (/^-\d+$/.test(head0.text)) { value = { ...head0, text: head0.text.slice(1) }; j = 1; }
+        else return stuck(w);
+        if (value === undefined || value.expands || !NICE_ADJUSTMENT.test(value.text)) return stuck(w);
+      }
+      if (a[j]?.text === "--") j++;
+      w = a.slice(j); continue;
     }
     if (name === "command") {
       let j = 0;
@@ -377,48 +389,81 @@ function resolve(words: Word[]): Resolved {
       w = a.slice(j); continue;
     }
     if (name === "timeout" || name === "gtimeout") {
+      // timeout [OPTION]... [--] DURATION COMMAND; an invalid value makes timeout exit before COMMAND.
       let j = 0;
       while (j < a.length && a[j]!.text.startsWith("-")) {
-        const f = a[j]!.text;
-        if (f === "-k" || f === "-s" || f === "--kill-after" || f === "--signal") j += 2;
-        else if (/^--(kill-after|signal)=/.test(f) || f === "--foreground" || f === "--preserve-status" || f === "-v" || f === "--verbose") j++;
-        else return stuck(w);
+        const f = a[j]!;
+        if (f.expands) return stuck(w);
+        if (f.text === "--") { j++; break; }
+        if (["--foreground", "--preserve-status", "-v", "--verbose"].includes(f.text)) { j++; continue; }
+        const kill = parseOption(a, j, ["-k", "--kill-after"]);
+        if (kill) {
+          if (kill.value === undefined || kill.value.expands || !DURATION.test(kill.value.text)) return stuck(w);
+          j = kill.next; continue;
+        }
+        const signal = parseOption(a, j, ["-s", "--signal"]);
+        if (signal) {
+          if (signal.value === undefined || signal.value.expands || !SIGNAL.test(signal.value.text)) return stuck(w);
+          j = signal.next; continue;
+        }
+        return stuck(w);
       }
-      if (j >= a.length) return stuck(w);
-      w = a.slice(j + 1); continue; // skip the duration
+      const duration = a[j];
+      if (duration === undefined || duration.expands || !DURATION.test(duration.text)) return stuck(w);
+      w = a.slice(j + 1); continue;
     }
     if (name === "env") {
+      // env [OPTION]... [--] [NAME=VALUE]... [COMMAND]: options end at the first non-option word,
+      // so an option after an assignment is the program name, not an option.
       let j = 0;
       let payload: Word[] | null = null;
-      for (; j < a.length; j++) {
+      while (j < a.length && a[j]!.text.startsWith("-") && !isAssignment(a[j]!)) {
         const f = a[j]!;
-        if (isAssignment(f) && UNSAFE_ASSIGNMENT.test(f.text)) return stuck(w);
-        if (isAssignment(f) || f.text === "-i" || f.text === "--ignore-environment") continue;
-        if (f.text === "-u" || f.text === "--unset") { j++; continue; }
-        if (f.text === "-S" || f.text === "--split-string" || f.text.startsWith("--split-string=")) {
-          const text = f.text.startsWith("--split-string=") ? f.text.slice("--split-string=".length) : a[++j]?.text;
-          const p = text === undefined ? null : simplePayload(text);
-          if (p === null) return stuck(w);
-          payload = p; j++; break;
+        if (f.expands) return stuck(w);
+        if (f.text === "--") { j++; break; }
+        if (f.text === "-i" || f.text === "--ignore-environment") { j++; continue; }
+        const valued = parseOption(a, j, ["-u", "--unset", "-C", "--chdir"]);
+        if (valued) {
+          if (valued.value === undefined || valued.value.expands) return stuck(w);
+          j = valued.next; continue;
         }
-        if (f.text.startsWith("-")) return stuck(w);
-        break;
+        const split = parseOption(a, j, ["-S", "--split-string"]);
+        if (split) {
+          const p = split.value === undefined || split.value.expands ? null : simplePayload(split.value.text);
+          if (p === null) return stuck(w);
+          payload = p; j = split.next; break;
+        }
+        return stuck(w);
       }
-      w = payload !== null ? payload.concat(a.slice(j)) : a.slice(j);
+      let rest = a.slice(j);
+      for (const f of rest) {
+        if (!isAssignment(f)) break;
+        if (UNSAFE_ASSIGNMENT.test(f.text)) return stuck(w);
+      }
+      if (payload !== null) rest = payload.concat(rest);
+      w = rest;
       continue;
     }
     if (name === "npx") {
       let j = 0;
       let payload: Word[] | null = null;
       for (; j < a.length; j++) {
-        const f = a[j]!.text;
+        const word = a[j]!;
+        const f = word.text;
+        if (word.expands && f.startsWith("-")) return stuck(w);
         if (f === "--no-install" || f === "--yes" || f === "-y" || f === "--no" || f === "-q" || f === "--quiet") continue;
         if (f === "--") { j++; break; }
-        if (f === "-c" || f === "--call" || f.startsWith("--call=")) {
-          const text = f.startsWith("--call=") ? f.slice("--call=".length) : a[++j]?.text;
-          const p = text === undefined ? null : simplePayload(text);
+        // Value options select what npx installs, not what runs: skip the option and its value.
+        const valued = parseOption(a, j, ["-p", "--package", "-w", "--workspace"]);
+        if (valued) {
+          if (valued.value === undefined || valued.value.expands) return stuck(w);
+          j = valued.next - 1; continue;
+        }
+        const call = parseOption(a, j, ["-c", "--call"]);
+        if (call) {
+          const p = call.value === undefined || call.value.expands ? null : simplePayload(call.value.text);
           if (p === null) return stuck(w);
-          payload = p; j++; break;
+          payload = p; j = call.next; break;
         }
         if (f.startsWith("-")) return stuck(w);
         break;
@@ -832,4 +877,29 @@ export function summarizeNdjson(text: string): VerificationSummary {
     }
   }
   return t.summary();
+}
+
+// Standalone compatibility entry point: tsx pi-verification-telemetry.ts <pi-events.ndjson>
+function isEntryPoint(): boolean {
+  const argv1 = process.argv[1];
+  if (argv1 === undefined) return false;
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(argv1);
+  } catch {
+    return false;
+  }
+}
+if (isEntryPoint()) {
+  const args = process.argv.slice(2);
+  if (args.length !== 1) {
+    console.error("usage: pi-verification-telemetry.ts <pi-events.ndjson>");
+    process.exitCode = 2;
+  } else {
+    try {
+      console.log(JSON.stringify(summarizeNdjson(readFileSync(args[0]!, "utf8"))));
+    } catch (error) {
+      console.error(`could not read transcript: ${error instanceof Error ? error.message : String(error)}`);
+      process.exitCode = 1;
+    }
+  }
 }

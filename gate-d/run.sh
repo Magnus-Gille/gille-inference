@@ -155,7 +155,7 @@ TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || true)"
 # a name the R3-io gate bans, so a preload removes them (Node 24 rejects --no-experimental-fetch;
 # Codex reviews, INFER-521). The preload's path goes into NODE_OPTIONS unquoted, so it must be free
 # of whitespace and quotes; the probe below fails closed before any arm runs otherwise.
-GRADING_NODE_OPTIONS="--disallow-code-generation-from-strings --import=$REPO_ROOT/vendor/code-battle-gate-d-r3/no-net.mjs"
+GRADING_NODE_OPTIONS="--disallow-code-generation-from-strings --import=$REPO_ROOT/gate-d/no-net.mjs"
 # External grading of check.sh is bounded too: a candidate function the hidden oracle calls could
 # otherwise loop forever and stall a sequential sweep. GNU timeout kills the whole process group.
 # A malformed or zero cap would make timeout fail (125, recorded as a model failure) or disable the
@@ -525,7 +525,7 @@ PY
   fi
   if [ "$EXTERNAL" = 1 ] && [ -z "$special_file" ]; then
     local io_rc=0
-    node "$REPO_ROOT/vendor/code-battle-gate-d-r3/io-gate.mjs" "$REPO_ROOT/node_modules" "$T/repo" "$W" >"$CHECK_LOG" 2>&1 </dev/null || io_rc=$?
+    node "$REPO_ROOT/gate-d/io-gate.mjs" "$REPO_ROOT/node_modules" "$T/repo" "$W" >"$CHECK_LOG" 2>&1 </dev/null || io_rc=$?
     # Defence in depth (Codex review): candidate code naming .git in any case could reach the
     # unscanned .git directory on a case-insensitive filesystem, so it fails R3-io as well.
     if [ "$io_rc" = 0 ]; then
