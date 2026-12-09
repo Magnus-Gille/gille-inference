@@ -6,15 +6,18 @@ Two subcommands, each run by its own systemd unit and identity:
   sync  (user krutrok, network to GitHub only): reads job files from the krutrok repository's
         queue branch, validates them, downloads the exact commit as a tarball and extracts it
         into the spool; publishes finished results as a GitHub prerelease; cleans the spool.
-  run   (user krutrok-job, no network, no devices, no home): executes at most one queued job
-        under host-memory and disk admission, a wall-clock limit and an output-size limit.
+  run   (user krutrok-job, no sockets, no devices, no home): executes at most one queued job
+        under host-memory admission, a wall-clock limit and a workspace-size limit.
 
-Job content (the krutrok repository and its Blender/Godot files and scripts) is untrusted code.
-The systemd sandbox and the OS identities are the boundary; this program adds admission,
-watchdogs and strict validation of everything it parses. Runbook: docs/krutrok-render-runner.md.
+Job content (the krutrok repository and its Blender/Godot files and scripts) is untrusted code,
+and everything it writes is untrusted data. The systemd sandbox, the OS identities and the
+fixed-size spool filesystem are the boundary; this program adds admission, watchdogs, strict
+validation of everything it parses, and a selfcheck that refuses to work outside its sandbox.
+Runbook: docs/krutrok-render-runner.md.
 """
 import argparse
 import base64
+import errno
 import json
 import os
 import re
@@ -26,10 +29,11 @@ import subprocess
 import sys
 import tarfile
 import time
-from pathlib import Path
 
 CONFIG_PATH = '/etc/krutrok-render/config.json'
 SPOOL = '/var/lib/krutrok-render'
+RUN_UNIT = 'krutrok-render-run.service'
+SYNC_UNIT = 'krutrok-render-sync.service'
 GIB = 1024 ** 3
 MIB = 1024 ** 2
 
@@ -43,15 +47,18 @@ MAX_JOB_FILE = 16 * 1024
 MAX_ARGS = 64
 MAX_ARG_LEN = 1024
 MAX_JOBS_PER_SYNC = 20
+MAX_QUEUE_LISTING = 1000  # the GitHub Contents API returns at most 1,000 directory entries
+LOG_CAP = 5 * MIB
 
 DEFAULT_LIMITS = {
     'max_timeout_minutes': 240,
     'max_source_bytes': 2 * GIB,
     'max_extracted_bytes': 4 * GIB,
     'max_extracted_members': 200_000,
+    'max_workspace_bytes': 16 * GIB,
     'max_output_bytes': 8 * GIB,
-    'max_spool_bytes': 40 * GIB,
-    'min_free_disk_bytes': 60 * GIB,
+    'asset_part_bytes': 1900 * MIB,  # below GitHub Releases' 2 GiB per-asset limit
+    'spool_reserve_bytes': 1 * GIB,
     'job_memory_bytes': 12 * GIB,
     'host_reserve_bytes': 16 * GIB,
     'kill_below_available_bytes': 8 * GIB,
@@ -60,6 +67,18 @@ DEFAULT_LIMITS = {
 
 class Reject(Exception):
     """A job that will not run; the reason is published back to the job author."""
+
+
+class Transient(Exception):
+    """A temporary failure; the same job id is retried on a later sync."""
+
+
+class Conflict(Exception):
+    """A release for this id already exists with different content; nothing is overwritten."""
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
 
 
 # ---------------------------------------------------------------- configuration and validation
@@ -88,6 +107,8 @@ def load_config(path=CONFIG_PATH, require_root_owned=True):
         if k not in DEFAULT_LIMITS or type(v) is not int or v <= 0:
             raise SystemExit(f'config: limit {k!r} is unknown or not a positive integer')
         limits[k] = v
+    if limits['asset_part_bytes'] > 2000 * MIB:
+        raise SystemExit('config: asset_part_bytes must stay below the 2 GiB release-asset limit')
     return {'repo': repo, 'queue_branch': branch, 'tools': dict(tools), 'limits': limits}
 
 
@@ -100,7 +121,7 @@ def validate_job(raw, cfg, expected_id=None):
         raise Reject('job file is not valid UTF-8 JSON')
     if not isinstance(job, dict) or set(job) != JOB_KEYS:
         raise Reject(f'job must have exactly the keys {sorted(JOB_KEYS)}')
-    if job['version'] != 1 or type(job['version']) is not int:
+    if type(job['version']) is not int or job['version'] != 1:
         raise Reject('version must be 1')
     jid = job['id']
     if not (isinstance(jid, str) and ID_RE.match(jid)):
@@ -109,7 +130,7 @@ def validate_job(raw, cfg, expected_id=None):
         raise Reject('id must equal the job file name')
     if not (isinstance(job['commit'], str) and SHA_RE.match(job['commit'])):
         raise Reject('commit must be a full 40-character lowercase SHA')
-    if job['tool'] not in cfg['tools']:
+    if not (isinstance(job['tool'], str) and job['tool'] in cfg['tools']):
         raise Reject(f'tool must be one of {sorted(cfg["tools"])}')
     args = job['args']
     if not (isinstance(args, list) and len(args) <= MAX_ARGS
@@ -158,31 +179,37 @@ def write_json_atomic(path, obj, mode=0o640):
     os.replace(tmp, path)
 
 
+def touch(path):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o640)
+    os.fsync(fd)
+    os.close(fd)
+
+
 def safe_extract(tar_path, dest, limits):
     """Extract a GitHub tarball, stripping its single top-level directory.
 
     Only regular files and directories are extracted; links, devices and anything that would leave
-    dest are refused, as are archives over the member-count or extracted-size limits.
+    dest are refused, as are archives over the member-count or extracted-size limits. Every member
+    header counts toward the member limit, including the ones that are skipped.
     """
     if not hasattr(tarfile, 'data_filter'):
         raise SystemExit('python tarfile extraction filters are required (Python 3.12+)')
     dest = os.path.realpath(dest)
-    members, total, top = [], 0, None
+    members, total, top, seen = [], 0, None, 0
     with tarfile.open(tar_path, 'r:gz') as tf:
         for m in tf:
-            if len(members) >= limits['max_extracted_members']:
+            seen += 1
+            if seen > limits['max_extracted_members']:
                 raise Reject('source archive has too many entries')
             if m.type == tarfile.XGLTYPE or m.name == 'pax_global_header':
                 continue
             parts = m.name.split('/')
             if top is None:
                 top = parts[0]
-            if parts[0] != top or any(p in ('..',) for p in parts) or m.name.startswith('/'):
+            if parts[0] != top or '..' in parts or m.name.startswith('/'):
                 raise Reject(f'source archive entry {m.name!r} is outside its root')
             rel = '/'.join(p for p in parts[1:] if p)
-            if not rel:
-                continue
-            if not (m.isreg() or m.isdir()):
+            if not rel or not (m.isreg() or m.isdir()):
                 continue  # symlinks and special files are dropped, never followed
             total += m.size
             if total > limits['max_extracted_bytes']:
@@ -195,6 +222,11 @@ def safe_extract(tar_path, dest, limits):
 
 # ---------------------------------------------------------------- sync (krutrok, network)
 
+def _definitive(stderr):
+    """gh api prints 'HTTP <code>' for API errors; 404/422 mean the request itself is invalid."""
+    return re.search(rb'HTTP (404|422)\b', stderr or b'') is not None
+
+
 class GitHub:
     """Thin wrapper around the gh CLI with the krutrok account's fine-grained token."""
 
@@ -206,18 +238,26 @@ class GitHub:
 
     def list_jobs(self, branch):
         try:
-            out = self._run(['api', '-H', 'Accept: application/vnd.github+json',
-                             f'repos/{self.repo}/contents/render-jobs?ref={branch}']).stdout
+            out = self._run(['api', f'repos/{self.repo}/contents/render-jobs?ref={branch}']).stdout
         except subprocess.CalledProcessError as e:
-            if b'404' in (e.stderr or b'') or b'Not Found' in (e.stderr or b''):
+            if _definitive(e.stderr):
                 return []
             raise
         entries = json.loads(out)
+        if not isinstance(entries, list):
+            raise SystemExit('render-jobs on the queue branch is not a directory')
+        if len(entries) >= MAX_QUEUE_LISTING:
+            raise SystemExit(f'render-jobs has {len(entries)} entries; the listing may be truncated. '
+                             'Delete job files whose results are published, then sync resumes.')
         return sorted(e['name'][:-5] for e in entries
-                      if e.get('type') == 'file' and e.get('name', '').endswith('.json'))
+                      if isinstance(e, dict) and e.get('type') == 'file'
+                      and isinstance(e.get('name'), str) and e['name'].endswith('.json'))
 
     def job_file(self, branch, jid):
-        out = self._run(['api', f'repos/{self.repo}/contents/render-jobs/{jid}.json?ref={branch}']).stdout
+        try:
+            out = self._run(['api', f'repos/{self.repo}/contents/render-jobs/{jid}.json?ref={branch}']).stdout
+        except subprocess.CalledProcessError as e:
+            raise (Reject('job file could not be read') if _definitive(e.stderr) else Transient('job file read failed'))
         meta = json.loads(out)
         if meta.get('size', MAX_JOB_FILE + 1) > MAX_JOB_FILE or meta.get('encoding') != 'base64':
             raise Reject('job file is larger than 16 KiB')
@@ -225,41 +265,93 @@ class GitHub:
 
     def tarball(self, commit, dest, max_bytes):
         p = subprocess.Popen([self.gh, 'api', f'repos/{self.repo}/tarball/{commit}'],
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        n = 0
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        n, too_big = 0, False
         try:
             with open(dest, 'wb') as f:
                 while chunk := p.stdout.read(MIB):
                     n += len(chunk)
                     if n > max_bytes:
-                        raise Reject('source tarball is larger than the source-size limit')
+                        too_big = True
+                        break
                     f.write(chunk)
         finally:
-            if n > max_bytes:
+            if too_big:
                 p.kill()
             p.stdout.close()
+            err = p.stderr.read(64 * 1024)
+            p.stderr.close()
             rc = p.wait(timeout=600)
+        if too_big:
+            raise Reject('source tarball is larger than the source-size limit')
         if rc != 0:
-            raise Reject('commit could not be downloaded from the repository')
+            if _definitive(err):
+                raise Reject('commit was not found in the repository')
+            raise Transient('tarball download failed')
+
+    def _release(self, tag):
+        try:
+            out = self._run(['release', 'view', tag, '--repo', self.repo,
+                             '--json', 'isDraft,isPrerelease,assets']).stdout
+        except subprocess.CalledProcessError as e:
+            if _definitive(e.stderr) or b'release not found' in (e.stderr or b''):
+                return None
+            raise Transient('release lookup failed')
+        return json.loads(out)
+
+    def _tag_commit(self, tag):
+        try:
+            out = self._run(['api', f'repos/{self.repo}/git/ref/tags/{tag}']).stdout
+        except subprocess.CalledProcessError as e:
+            if _definitive(e.stderr):
+                return None
+            raise Transient('tag lookup failed')
+        obj = json.loads(out).get('object', {})
+        return obj.get('sha') if obj.get('type') == 'commit' else ''
 
     def publish(self, jid, commit, notes, files):
         tag = f'render-{jid}'
+        names = {os.path.basename(f) for f in files}
         try:
             self._run(['release', 'create', tag, '--repo', self.repo, '--prerelease',
                        '--title', f'Render {jid}', '--notes', notes,
                        *(['--target', commit] if commit else []), *files])
         except subprocess.CalledProcessError:
-            self._run(['release', 'view', tag, '--repo', self.repo])
-            self._run(['release', 'upload', tag, '--repo', self.repo, '--clobber', *files])
+            pass  # reconciled below: an earlier interrupted attempt or a pre-existing release
+        rel = self._release(tag)
+        if rel is None:
+            raise Transient('release was not created')
+        tag_sha = self._tag_commit(tag)
+        if commit and tag_sha not in (None, commit):
+            raise Conflict(f'tag {tag} already exists for a different commit')
+        if not rel.get('isPrerelease'):
+            raise Conflict(f'release {tag} exists and is not a runner prerelease')
+        have = {a.get('name') for a in rel.get('assets', [])}
+        if not names <= have:
+            missing = [f for f in files if os.path.basename(f) not in have]
+            try:
+                self._run(['release', 'upload', tag, '--repo', self.repo, *missing])
+            except subprocess.CalledProcessError:
+                raise Transient('asset upload failed')
+        if rel.get('isDraft'):
+            self._run(['release', 'edit', tag, '--repo', self.repo, '--draft=false', '--prerelease'])
+        rel = self._release(tag)
+        if rel is None or rel.get('isDraft') or not names <= {a.get('name') for a in rel.get('assets', [])}:
+            raise Transient('release is incomplete after upload')
 
 
-def sync(cfg, spool=SPOOL, gh=None):
+def run_unit_active():
+    r = subprocess.run(['systemctl', 'is-active', RUN_UNIT], capture_output=True, text=True, timeout=30)
+    return r.stdout.strip() not in ('inactive', 'failed')
+
+
+def sync(cfg, spool=SPOOL, gh=None, run_active=run_unit_active):
     gh = gh or GitHub(cfg['repo'])
     lim = cfg['limits']
     queue, out, state = (os.path.join(spool, d) for d in ('queue', 'out', 'state'))
     seen = os.path.join(state, 'seen')
     os.makedirs(seen, exist_ok=True)
-    publish_finished(cfg, gh, queue, out, state)
+    publish_finished(cfg, gh, queue, out, state, run_active)
     cleanup(queue, out)
     fetched = 0
     for jid in gh.list_jobs(cfg['queue_branch']):
@@ -268,90 +360,131 @@ def sync(cfg, spool=SPOOL, gh=None):
         if not ID_RE.match(jid) or os.path.exists(os.path.join(seen, jid)):
             continue
         if os.path.exists(os.path.join(queue, jid)):  # accepted before an interrupted sync
-            open(os.path.join(seen, jid), 'w').close()
+            touch(os.path.join(seen, jid))
             continue
         fetched += 1
+        stage = os.path.join(queue, f'.{jid}.tmp')
+        tar_path = os.path.join(state, f'{jid}.tar.gz')
         try:
             job = validate_job(gh.job_file(cfg['queue_branch'], jid), cfg, expected_id=jid)
-            if tree_bytes(spool) + lim['max_source_bytes'] + lim['max_extracted_bytes'] > lim['max_spool_bytes']:
-                raise Reject('spool is full; resubmit under a new id later')
-            if free_disk(spool) - lim['max_source_bytes'] - lim['max_extracted_bytes'] < lim['min_free_disk_bytes']:
-                raise Reject('host disk reserve would be breached; resubmit under a new id later')
-            stage = os.path.join(queue, f'.{jid}.tmp')
+            need = lim['max_source_bytes'] + lim['max_extracted_bytes'] + lim['spool_reserve_bytes']
+            if free_disk(spool) < need:
+                raise Transient('spool is full')
             shutil.rmtree(stage, ignore_errors=True)
             os.makedirs(os.path.join(stage, 'src'), mode=0o750)
-            tar_path = os.path.join(state, f'{jid}.tar.gz')
-            try:
-                gh.tarball(job['commit'], tar_path, lim['max_source_bytes'])
-                safe_extract(tar_path, os.path.join(stage, 'src'), lim)
-            finally:
-                if os.path.exists(tar_path):
-                    os.unlink(tar_path)
+            gh.tarball(job['commit'], tar_path, lim['max_source_bytes'])
+            safe_extract(tar_path, os.path.join(stage, 'src'), lim)
             write_json_atomic(os.path.join(stage, 'job.json'), job)
             os.rename(stage, os.path.join(queue, jid))
+        except Transient as t:
+            log(f'{jid}: {t}; retrying on a later sync')
+            continue
         except Reject as r:
-            shutil.rmtree(os.path.join(queue, f'.{jid}.tmp'), ignore_errors=True)
             write_json_atomic(os.path.join(state, f'rejected-{jid}.json'),
                               {'id': jid, 'status': 'rejected', 'reason': str(r)})
-        # An id is decided once, accepted or rejected, and never fetched again. Transient errors
-        # (other exceptions) propagate before this line, so the next sync retries the same id.
-        open(os.path.join(seen, jid), 'w').close()
-    publish_finished(cfg, gh, queue, out, state)
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+            if os.path.exists(tar_path):
+                os.unlink(tar_path)
+        # An id is decided once, accepted or rejected, and never fetched again.
+        touch(os.path.join(seen, jid))
+    publish_finished(cfg, gh, queue, out, state, run_active)
 
 
-def publish_finished(cfg, gh, queue, out, state):
+def publish_finished(cfg, gh, queue, out, state, run_active):
     """Publish decided jobs. Everything under out/ was written by job code and is untrusted:
-    it is read only through O_NOFOLLOW descriptors into copies this identity owns."""
-    lim = cfg['limits']
+    it is read only through O_NOFOLLOW descriptors into copies this identity owns, and only
+    while the run unit is inactive, so no job process exists that could still change it."""
     for name in sorted(os.listdir(state)):
         if name.startswith('rejected-') and name.endswith('.json'):
             jid = name[len('rejected-'):-5]
-            with open(os.path.join(state, name), encoding='utf-8') as f:
+            path = os.path.join(state, name)
+            with open(path, encoding='utf-8') as f:
                 rec = json.load(f)
-            gh.publish(jid, None, f'status: rejected\nreason: {rec["reason"]}', [os.path.join(state, name)])
-            os.unlink(os.path.join(state, name))
+            try:
+                gh.publish(jid, None, f'status: rejected\nreason: {rec["reason"]}', [path])
+            except Transient as t:
+                log(f'{jid}: {t}; retrying on a later sync')
+                continue
+            except Conflict as c:
+                log(f'{jid}: {c}; rejection not published')
+            os.unlink(path)
+    if run_active():
+        return
     for jid in sorted(os.listdir(queue)):
-        jq, jo = os.path.join(queue, jid), os.path.join(out, jid)
-        if not ID_RE.match(jid) or not os.path.isfile(os.path.join(jq, 'job.json')):
+        jq = os.path.join(queue, jid)
+        if not ID_RE.match(jid) or os.path.exists(os.path.join(jq, 'PUBLISHED')) \
+                or not os.path.isfile(os.path.join(jq, 'job.json')):
             continue
         try:
-            dfd = os.open(jo, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            dfd = os.open(os.path.join(out, jid), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         except OSError:
-            continue  # not run yet (or the job replaced its directory: wait for the run unit)
+            continue  # not run yet
         try:
             raw = _read_regular(dfd, 'status.json', 64 * 1024)
             if raw is None:
-                continue  # still running
+                continue  # not finished (the run unit writes status.json last)
             with open(os.path.join(jq, 'job.json'), encoding='utf-8') as f:
                 commit = json.load(f)['commit']  # from our own record, never from job output
-            status = _sanitize_status(raw)
-            stage = os.path.join(state, f'publish-{jid}')
-            shutil.rmtree(stage, ignore_errors=True)
-            os.makedirs(stage, mode=0o700)
-            try:
-                write_json_atomic(os.path.join(stage, 'status.json'), {'id': jid, 'commit': commit, **status})
-                files = [os.path.join(stage, 'status.json')]
-                log = _read_regular(dfd, 'log.txt', 5 * MIB, truncate=True)
-                if log is not None:
-                    with open(os.path.join(stage, 'log.txt'), 'wb') as f:
-                        f.write(log)
-                    files.append(os.path.join(stage, 'log.txt'))
-                bundle = os.path.join(stage, 'result.tar.gz')
-                note = ''
-                try:
-                    if _bundle_result(dfd, bundle, lim['max_output_bytes']):
-                        files.append(bundle)
-                except (Reject, OSError) as r:
-                    note = f'\nresult not published: {r if isinstance(r, Reject) else "result changed while it was read"}'
-                gh.publish(jid, commit, f'status: {status["status"]}\nreason: {status["reason"]}{note}', files)
-            finally:
-                shutil.rmtree(stage, ignore_errors=True)
+            outcome = _publish_one(cfg, gh, jid, commit, dfd, raw, state)
         finally:
             os.close(dfd)
-        for name in ('src', 'job.json'):
-            p = os.path.join(jq, name)
-            shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else os.unlink(p)
-        open(os.path.join(jq, 'PUBLISHED'), 'w').close()
+        if outcome is None:
+            continue
+        # Record the decision durably first; removing the source is then resumable by cleanup().
+        with open(os.path.join(jq, 'PUBLISHED.tmp'), 'w', encoding='utf-8') as f:
+            f.write(outcome + '\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(os.path.join(jq, 'PUBLISHED.tmp'), os.path.join(jq, 'PUBLISHED'))
+        _drop_source(jq)
+
+
+def _publish_one(cfg, gh, jid, commit, dfd, raw, state):
+    lim = cfg['limits']
+    status = _sanitize_status(raw)
+    stage = os.path.join(state, f'publish-{jid}')
+    shutil.rmtree(stage, ignore_errors=True)
+    os.makedirs(stage, mode=0o700)
+    try:
+        write_json_atomic(os.path.join(stage, 'status.json'), {'id': jid, 'commit': commit, **status})
+        files = [os.path.join(stage, 'status.json')]
+        logdata = _read_regular(dfd, 'log.txt', LOG_CAP, truncate=True)
+        if logdata is not None:
+            with open(os.path.join(stage, 'log.txt'), 'wb') as f:
+                f.write(logdata)
+            files.append(os.path.join(stage, 'log.txt'))
+        note = ''
+        try:
+            parts, unreadable = _bundle_result(dfd, os.path.join(stage, 'result.tar.gz'),
+                                               lim['max_output_bytes'], lim['asset_part_bytes'])
+            files += parts
+            if unreadable:
+                note = f'\nresult INCOMPLETE: {unreadable} file(s) could not be read'
+        except Reject as r:
+            note = f'\nresult not published: {r}'
+        except OSError as e:
+            note = f'\nresult not published: {os.strerror(e.errno) if e.errno else "read error"}'
+        try:
+            gh.publish(jid, commit, f'status: {status["status"]}\nreason: {status["reason"]}{note}', files)
+        except Transient as t:
+            log(f'{jid}: {t}; retrying on a later sync')
+            return None
+        except Conflict as c:
+            log(f'{jid}: {c}; output discarded without publishing')
+            return 'conflict'
+        return 'published'
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def _drop_source(jq):
+    for name in ('src', 'job.json'):
+        p = os.path.join(jq, name)
+        if os.path.isdir(p) and not os.path.islink(p):
+            shutil.rmtree(p, ignore_errors=True)
+        elif os.path.lexists(p):
+            os.unlink(p)
 
 
 def _sanitize_status(raw):
@@ -373,10 +506,16 @@ def _read_regular(dfd, name, cap, truncate=False):
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
     except OSError:
         return None
-    with os.fdopen(fd, 'rb') as f:
+    try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return None
-        data = f.read(cap + 1)
+        chunks, n = [], 0
+        while n <= cap and (chunk := os.read(fd, min(MIB, cap + 1 - n))):
+            chunks.append(chunk)
+            n += len(chunk)
+    finally:
+        os.close(fd)
+    data = b''.join(chunks)
     if len(data) > cap:
         if not truncate:
             return None
@@ -384,23 +523,35 @@ def _read_regular(dfd, name, cap, truncate=False):
     return data
 
 
-def _bundle_result(dfd, bundle, cap):
-    """Tar out/<id>/result through directory descriptors: links and special files are skipped,
-    and a component swapped for a symlink fails to open instead of being followed."""
+def _bundle_result(dfd, bundle, cap, part_bytes):
+    """Tar out/<id>/result through directory descriptors, then split it into release assets.
+
+    Links and special files are skipped, and a component swapped for a symlink fails to open
+    instead of being followed. Returns (asset paths, number of unreadable regular files)."""
     try:
         rfd = os.open('result', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
     except OSError:
-        return False
-    total = [0]
+        return [], 0
+    counts = {'bytes': 0, 'unreadable': 0}
     try:
         with tarfile.open(bundle, 'w:gz', format=tarfile.PAX_FORMAT) as tf:
-            _add_dir(tf, rfd, 'result', total, cap)
+            _add_dir(tf, rfd, 'result', counts, cap)
     finally:
         os.close(rfd)
-    return True
+    if os.path.getsize(bundle) <= part_bytes:
+        return [bundle], counts['unreadable']
+    parts = []
+    with open(bundle, 'rb') as src:
+        while chunk := src.read(part_bytes):
+            part = f'{bundle}.part{len(parts):03d}'
+            with open(part, 'wb') as f:
+                f.write(chunk)
+            parts.append(part)
+    os.unlink(bundle)
+    return parts, counts['unreadable']
 
 
-def _add_dir(tf, dfd, arc, total, cap, depth=0):
+def _add_dir(tf, dfd, arc, counts, cap, depth=0):
     if depth > 64:
         raise Reject('result tree is too deep')
     ti = tarfile.TarInfo(arc)
@@ -408,16 +559,24 @@ def _add_dir(tf, dfd, arc, total, cap, depth=0):
     tf.addfile(ti)
     for name in sorted(os.listdir(dfd)):
         try:
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+            st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
         except OSError:
-            continue  # symlink (ELOOP), unreadable or vanished
+            continue  # vanished
+        if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+            continue  # symlinks and special files are excluded by design
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_DIRECTORY if stat.S_ISDIR(st.st_mode) else 0)
+        try:
+            fd = os.open(name, flags, dir_fd=dfd)
+        except OSError:
+            counts['unreadable'] += 1
+            continue
         try:
             st = os.fstat(fd)
             if stat.S_ISDIR(st.st_mode):
-                _add_dir(tf, fd, f'{arc}/{name}', total, cap, depth + 1)
+                _add_dir(tf, fd, f'{arc}/{name}', counts, cap, depth + 1)
             elif stat.S_ISREG(st.st_mode):
-                total[0] += st.st_size
-                if total[0] > cap:
+                counts['bytes'] += st.st_size
+                if counts['bytes'] > cap:
                     raise Reject('result is larger than the output-size limit')
                 ti = tarfile.TarInfo(f'{arc}/{name}')
                 ti.size, ti.mode, ti.mtime = st.st_size, 0o644, int(st.st_mtime)
@@ -428,33 +587,41 @@ def _add_dir(tf, dfd, arc, total, cap, depth=0):
 
 
 def cleanup(queue, out):
-    """Remove published jobs once the run identity has removed their output."""
+    """Finish interrupted publications and remove published jobs once their output is gone."""
     for jid in os.listdir(queue):
         jq = os.path.join(queue, jid)
         if jid.startswith('.') and jid.endswith('.tmp'):
             shutil.rmtree(jq, ignore_errors=True)
-        elif os.path.exists(os.path.join(jq, 'PUBLISHED')) and not os.path.exists(os.path.join(out, jid)):
-            shutil.rmtree(jq, ignore_errors=True)
+        elif os.path.exists(os.path.join(jq, 'PUBLISHED')):
+            _drop_source(jq)
+            if not os.path.lexists(os.path.join(out, jid)):
+                shutil.rmtree(jq, ignore_errors=True)
 
 
 # ---------------------------------------------------------------- run (krutrok-job, sandboxed)
 
 def run(cfg, spool=SPOOL, meminfo='/proc/meminfo', poll_seconds=2.0, now=time.time):
-    lim = cfg['limits']
     queue, out = os.path.join(spool, 'queue'), os.path.join(spool, 'out')
-    # Remove output of published jobs; mark interrupted runs as failed.
+    pending = False
     for jid in sorted(os.listdir(out)):
         jo = os.path.join(out, jid)
         if os.path.islink(jo) or not os.path.isdir(jo):
             os.unlink(jo)
         elif not os.path.isdir(os.path.join(queue, jid)) or os.path.exists(os.path.join(queue, jid, 'PUBLISHED')):
             shutil.rmtree(jo, ignore_errors=True)
-        elif not os.path.exists(os.path.join(jo, 'status.json')):
-            shutil.rmtree(os.path.join(jo, 'work'), ignore_errors=True)
-            _status(jo, jid, None, 'failed', 'run was interrupted (host restart or unit stop)')
+        else:
+            pending = True
+            if not os.path.exists(os.path.join(jo, 'status.json')):
+                shutil.rmtree(os.path.join(jo, 'work'), ignore_errors=True)
+                _status(jo, jid, 'failed', 'run was interrupted (host restart or unit stop)')
+    if pending:
+        # One job's files at a time: a job never shares the writable spool with another job's
+        # unpublished output, so it cannot alter or forge another job's result.
+        return 'waiting-for-publish'
     for jid in sorted(os.listdir(queue)):
         jq = os.path.join(queue, jid)
-        if ID_RE.match(jid) and os.path.isfile(os.path.join(jq, 'job.json')) and not os.path.exists(os.path.join(out, jid)):
+        if ID_RE.match(jid) and os.path.isfile(os.path.join(jq, 'job.json')) \
+                and not os.path.exists(os.path.join(jq, 'PUBLISHED')):
             return run_one(cfg, jid, jq, os.path.join(out, jid), meminfo, poll_seconds, now)
     return None
 
@@ -466,8 +633,8 @@ def run_one(cfg, jid, jq, jo, meminfo, poll_seconds, now):
     # Admission happens before the output directory exists, so a refused job is retried later.
     if mem_available(meminfo) < lim['job_memory_bytes'] + lim['host_reserve_bytes']:
         return 'deferred'
-    if free_disk(jo.rsplit('/', 1)[0]) < lim['max_output_bytes'] + lim['min_free_disk_bytes']:
-        return 'deferred'
+    if free_disk(os.path.dirname(jo)) < lim['max_workspace_bytes'] + lim['max_output_bytes'] + lim['spool_reserve_bytes']:
+        return 'deferred'  # room for the workspace plus the sync side's publication copy
     os.makedirs(jo, mode=0o750)
     work, result, home = (os.path.join(jo, d) for d in ('work', 'result', 'home'))
     for d in (result, home):
@@ -480,13 +647,13 @@ def run_one(cfg, jid, jq, jo, meminfo, poll_seconds, now):
            'TMPDIR': '/tmp', 'KRUTROK_JOB_ID': jid, 'KRUTROK_OUT': result}
     start = now()
     deadline = start + job['timeout_minutes'] * 60
-    reason, polls = None, 0
-    with open(os.path.join(jo, 'log.txt'), 'wb') as log:
+    reason, polls, p = None, 0, None
+    with open(os.path.join(jo, 'log.txt'), 'wb') as logf:
         try:
-            p = subprocess.Popen(argv, cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=log,
+            p = subprocess.Popen(argv, cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=logf,
                                  stderr=subprocess.STDOUT, start_new_session=True)
         except OSError as e:
-            p, reason = None, f'tool could not be started: {e.strerror}'
+            reason = f'tool could not be started: {e.strerror}'
         while p is not None and p.poll() is None:
             time.sleep(poll_seconds)
             polls += 1
@@ -494,21 +661,62 @@ def run_one(cfg, jid, jq, jo, meminfo, poll_seconds, now):
                 reason = 'timeout'
             elif mem_available(meminfo) < lim['kill_below_available_bytes']:
                 reason = 'host memory reserve reached'
-            elif free_disk(jo) < lim['min_free_disk_bytes']:
-                reason = 'host disk reserve reached'
-            elif polls % 15 == 0 and tree_bytes(jo) - tree_bytes(work) > lim['max_output_bytes'] + 64 * MIB:
-                reason = 'output size limit reached'
+            elif free_disk(jo) < lim['spool_reserve_bytes']:
+                reason = 'spool is full'
+            elif polls % 5 == 0 and tree_bytes(jo) > lim['max_workspace_bytes']:
+                reason = 'workspace size limit reached'
             if reason:
                 _kill_group(p)
                 break
+    if p is not None and p.poll() is None:
+        _kill_group(p)
     shutil.rmtree(work, ignore_errors=True)
+    _normalize(result)
     if reason is None and tree_bytes(result) > lim['max_output_bytes']:
         reason = 'output size limit reached'
     if reason is None and p.returncode != 0:
         reason = f'tool exited with status {p.returncode}'
     status = 'failed' if reason else 'succeeded'
-    _status(jo, jid, job['commit'], status, reason or '', round(now() - start))
+    _status(jo, jid, status, reason or '', round(now() - start))
     return status
+
+
+def _normalize(path):
+    """Give the result to the publishing group read-only, whatever modes the job chose."""
+    try:
+        gid = os.stat(os.path.dirname(path)).st_gid
+        root = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return
+    _normalize_fd(root, gid, 0)
+
+
+def _normalize_fd(dfd, gid, depth):
+    try:
+        os.fchmod(dfd, 0o750)
+        os.fchown(dfd, -1, gid)
+        if depth > 64:
+            return
+        for name in os.listdir(dfd):
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+            except OSError:
+                continue
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                _normalize_fd(fd, gid, depth + 1)
+                continue
+            try:
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    os.fchmod(fd, 0o640)
+                    os.fchown(fd, -1, gid)
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dfd)
 
 
 def _kill_group(p, grace=10):
@@ -524,50 +732,81 @@ def _kill_group(p, grace=10):
             continue
 
 
-def _status(jo, jid, commit, status, reason, seconds=0):
-    os.makedirs(jo, mode=0o750, exist_ok=True)
+def _status(jo, jid, status, reason, seconds=0):
     write_json_atomic(os.path.join(jo, 'status.json'),
-                      {'id': jid, 'commit': commit, 'status': status, 'reason': reason, 'seconds': seconds})
+                      {'id': jid, 'status': status, 'reason': reason, 'seconds': seconds})
 
+
+# ---------------------------------------------------------------- selfcheck
 
 PROTECTED_PATHS = ('/etc/gille-inference', '/var/lib/gille-inference', '/var/lib/gille-inference-accounted',
                    '/home/magnus', '/home/claude-op', '/etc/claude-op')
 
 
-def _connect_errno(host, port=9):
+def _own_cgroup(proc_cgroup='/proc/self/cgroup'):
+    with open(proc_cgroup, encoding='ascii') as f:
+        for line in f:
+            if line.startswith('0::'):
+                return line[3:].strip()
+    return ''
+
+
+def _loopback_filtered(port=9, timeout=3):
+    """True if a loopback connect is blocked by the unit IP filter.
+
+    Without a filter, loopback always answers at once: connected or ECONNREFUSED. With
+    IPAddressDeny= the kernel drops the packet, which reports EPERM or never completes."""
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.settimeout(3)
+    s.settimeout(timeout)
     try:
-        s.connect((host, port))
-        return 0
+        s.connect(('127.0.0.1', port))
+        return False
+    except socket.timeout:
+        return True
     except OSError as e:
-        return e.errno
+        return e.errno == errno.EPERM
     finally:
         s.close()
 
 
-def selfcheck(command):
-    """Fail closed unless the unit's sandbox is in force. A unit started without its hardening
-    (for example by hand, or after a drop-in removed a property) runs nothing."""
+def selfcheck(command, cfg, proc_cgroup='/proc/self/cgroup', cgroup_root='/sys/fs/cgroup'):
+    """Fail closed unless the unit's sandbox is in force. A process started outside its unit, or a
+    unit whose hardening was weakened by a drop-in, runs nothing."""
     problems = []
     if os.geteuid() == 0:
         problems.append('running as root')
+    unit = RUN_UNIT if command == 'run' else SYNC_UNIT
+    cg = _own_cgroup(proc_cgroup)
+    if not cg.endswith('/' + unit):
+        problems.append(f'not running in {unit}')
     for p in PROTECTED_PATHS:
         if os.path.exists(p) and os.access(p, os.R_OK | os.X_OK):
             problems.append(f'{p} is accessible')
     if command == 'run':
-        try:
-            socket.socket(socket.AF_INET, socket.SOCK_STREAM).close()
-            problems.append('IP sockets are available')
-        except OSError:
-            pass
+        for fam in (socket.AF_INET, socket.AF_INET6, socket.AF_UNIX):
+            try:
+                socket.socket(fam, socket.SOCK_STREAM).close()
+                problems.append(f'socket family {fam.name} is available')
+            except OSError:
+                pass
         if os.path.exists('/dev/dri') or os.path.exists('/dev/kfd'):
             problems.append('GPU devices are visible')
-    else:
-        import errno
-        for host in ('127.0.0.1', '100.64.0.1', '192.168.0.1'):
-            if _connect_errno(host) != errno.EPERM:
-                problems.append(f'{host} is not blocked by the unit IP filter')
+        if os.path.exists('/run/dbus') or os.path.exists('/run/systemd/private'):
+            problems.append('/run is not private')
+        try:
+            base = os.path.join(cgroup_root, cg.lstrip('/'))
+            with open(os.path.join(base, 'memory.max'), encoding='ascii') as f:
+                mmax = f.read().strip()
+            with open(os.path.join(base, 'memory.swap.max'), encoding='ascii') as f:
+                smax = f.read().strip()
+            if mmax == 'max' or int(mmax) > cfg['limits']['job_memory_bytes']:
+                problems.append(f'cgroup memory.max {mmax} exceeds job_memory_bytes')
+            if smax != '0':
+                problems.append(f'cgroup memory.swap.max is {smax}, not 0')
+        except (OSError, ValueError):
+            problems.append('cgroup memory limits could not be read')
+    elif not _loopback_filtered():
+        problems.append('loopback is not blocked by the unit IP filter')
     if problems:
         raise SystemExit('selfcheck failed: ' + '; '.join(problems))
 
@@ -579,7 +818,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     os.umask(0o027)
     cfg = load_config(a.config)
-    selfcheck(a.command)
+    selfcheck(a.command, cfg)
     if a.command == 'sync':
         sync(cfg)
     else:

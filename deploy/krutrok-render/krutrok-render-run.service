@@ -1,9 +1,12 @@
 # INFER-560. Runs at most one queued krutrok render job. Job content is untrusted code; this
-# sandbox is the boundary: own identity without a home or token, no network, no devices (CPU-only
-# rendering; the shared GPU is not reachable), capped memory and lowest CPU/IO priority.
-# The runner's selfcheck refuses to run anything if these properties are not in force.
+# sandbox is the boundary: own identity without a home or token, no sockets of any family (so no
+# network and no host services through pathname sockets), a private /run, no devices (CPU-only
+# rendering; the shared GPU is not reachable), capped memory, lowest CPU/IO priority, and a spool
+# on its own fixed-size filesystem. The runner's selfcheck refuses to run anything if these
+# properties are not in force.
 [Unit]
 Description=krutrok render runner: run one queued job (sandboxed, CPU only)
+RequiresMountsFor=/var/lib/krutrok-render
 
 [Service]
 Type=oneshot
@@ -17,13 +20,13 @@ TimeoutStartSec=255min
 
 PrivateNetwork=yes
 IPAddressDeny=any
-RestrictAddressFamilies=AF_UNIX
+RestrictAddressFamilies=none
 
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
 PrivateDevices=yes
-TemporaryFileSystem=/tmp:size=4G,mode=1777 /var/tmp:size=1G,mode=1777
+TemporaryFileSystem=/tmp:size=4G,mode=1777 /var/tmp:size=1G,mode=1777 /run:size=1M,mode=0755
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/var/lib/krutrok-render/out
@@ -46,7 +49,8 @@ RemoveIPC=yes
 
 # Unified memory: models use the same RAM. The runner also refuses to start a job unless
 # MemAvailable >= job_memory_bytes + host_reserve_bytes, and kills it below
-# kill_below_available_bytes. Keep MemoryMax equal to job_memory_bytes in config.json.
+# kill_below_available_bytes. MemoryMax must not exceed job_memory_bytes in config.json; the
+# selfcheck reads the effective cgroup limit and refuses to run if it does.
 MemoryMax=12G
 MemoryHigh=11G
 MemorySwapMax=0

@@ -54,7 +54,9 @@ class Base(unittest.TestCase):
         self.tool = self.root / 'tool.sh'
         self.cfg = {'repo': 'Magnus-Gille/krutrok', 'queue_branch': 'render-queue',
                     'tools': {'blender': str(self.tool)},
-                    'limits': dict(kr.DEFAULT_LIMITS, min_free_disk_bytes=1, max_output_bytes=1024 * 1024)}
+                    'limits': dict(kr.DEFAULT_LIMITS, spool_reserve_bytes=1, max_output_bytes=1024 * 1024,
+                                   max_workspace_bytes=4 * 1024 * 1024, max_source_bytes=1024 * 1024,
+                                   max_extracted_bytes=1024 * 1024)}
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -146,6 +148,14 @@ class ExtractTests(Base):
             with self.assertRaises(kr.Reject):
                 kr.safe_extract(str(t), str(dest), self.cfg['limits'])
 
+    def test_skipped_members_count_toward_member_limit(self):
+        t = self.root / 'links.tar.gz'
+        make_tar(t, [(f'l{i}', 'symlink', 'x') for i in range(10)])
+        dest = self.root / 'dl'
+        dest.mkdir()
+        with self.assertRaises(kr.Reject):
+            kr.safe_extract(str(t), str(dest), dict(self.cfg['limits'], max_extracted_members=5))
+
     def test_rejects_oversize(self):
         t = self.root / 'c.tar.gz'
         make_tar(t, [('big', 'file', b'x' * 2048)])
@@ -179,7 +189,7 @@ class RunTests(Base):
         self.assertIn(f'{res}/frame_####', (res / 'args.txt').read_text())
         self.assertFalse((self.spool / 'out' / 'scene-01' / 'work').exists())
         self.assertEqual(self.status()['status'], 'succeeded')
-        self.assertIsNone(self.run_once())  # nothing left to run
+        self.assertEqual(self.run_once(), 'waiting-for-publish')  # one job's files at a time
 
     def test_nonzero_exit_fails(self):
         self.write_tool('exit 3\n')
@@ -222,8 +232,33 @@ class RunTests(Base):
     def test_interrupted_run_is_marked_failed(self):
         self.queue_job()
         (self.spool / 'out' / 'scene-01' / 'work').mkdir(parents=True)
-        self.assertIsNone(self.run_once())
+        self.assertEqual(self.run_once(), 'waiting-for-publish')
         self.assertIn('interrupted', self.status()['reason'])
+
+    def test_no_second_job_while_output_is_unpublished(self):
+        self.write_tool('echo x > "$KRUTROK_OUT/a"\n')
+        self.queue_job('scene-01')
+        self.queue_job('scene-02')
+        self.assertEqual(self.run_once(), 'succeeded')
+        self.assertEqual(self.run_once(), 'waiting-for-publish')
+        self.assertFalse((self.spool / 'out' / 'scene-02').exists())
+        (self.spool / 'queue' / 'scene-01' / 'PUBLISHED').write_text('published')
+        self.assertEqual(self.run_once(), 'succeeded')
+        self.assertFalse((self.spool / 'out' / 'scene-01').exists())
+
+    def test_workspace_limit_counts_intermediates(self):
+        self.write_tool('head -c 5000000 /dev/zero > big.tmp\nsleep 30\n')
+        self.queue_job()
+        self.assertEqual(self.run_once(), 'failed')
+        self.assertEqual(self.status()['reason'], 'workspace size limit reached')
+
+    def test_result_modes_are_normalized_for_publishing(self):
+        self.write_tool('echo x > "$KRUTROK_OUT/a"\nchmod 000 "$KRUTROK_OUT/a"\nmkdir "$KRUTROK_OUT/d"\nchmod 000 "$KRUTROK_OUT/d"\n')
+        self.queue_job()
+        self.assertEqual(self.run_once(), 'succeeded')
+        res = self.spool / 'out' / 'scene-01' / 'result'
+        self.assertEqual((res / 'a').stat().st_mode & 0o777, 0o640)
+        self.assertEqual((res / 'd').stat().st_mode & 0o777, 0o750)
 
     def test_spool_job_is_revalidated(self):
         jq = self.queue_job()
@@ -235,9 +270,23 @@ class RunTests(Base):
 class SelfcheckTests(unittest.TestCase):
     def test_refuses_outside_sandbox(self):
         # This container has IP sockets and no unit IP filter, so both commands must refuse.
+        cfg = {'limits': dict(kr.DEFAULT_LIMITS)}
         for cmd in ('run', 'sync'):
             with self.subTest(cmd=cmd), self.assertRaises(SystemExit):
-                kr.selfcheck(cmd)
+                kr.selfcheck(cmd, cfg)
+
+    def test_run_checks_cgroup_memory_ceiling(self):
+        with tempfile.TemporaryDirectory() as d:
+            cg = Path(d) / 'system.slice' / kr.RUN_UNIT
+            cg.mkdir(parents=True)
+            (cg / 'memory.max').write_text('max\n')
+            (cg / 'memory.swap.max').write_text('0\n')
+            pc = Path(d) / 'cgroup'
+            pc.write_text(f'0::/system.slice/{kr.RUN_UNIT}\n')
+            with self.assertRaises(SystemExit) as e:
+                kr.selfcheck('run', {'limits': dict(kr.DEFAULT_LIMITS)}, proc_cgroup=str(pc), cgroup_root=d)
+            self.assertIn('memory.max max exceeds', str(e.exception))
+            self.assertNotIn('not running in', str(e.exception))
 
 
 class FakeGitHub:
@@ -262,23 +311,23 @@ class SyncTests(Base):
     def test_end_to_end_accept_run_publish_cleanup(self):
         gh = FakeGitHub({'scene-01': job(), 'bad-01': job(id='bad-01', tool='godot'), 'x': b'{}'},
                         [('scenes/a.blend', 'file', b'blend')])
-        kr.sync(self.cfg, spool=str(self.spool), gh=gh)
+        kr.sync(self.cfg, spool=str(self.spool), gh=gh, run_active=lambda: False)
         self.assertTrue((self.spool / 'queue' / 'scene-01' / 'src' / 'scenes' / 'a.blend').exists())
         self.assertEqual([p['id'] for p in gh.published], ['bad-01'])
         self.assertIn('rejected', gh.published[0]['notes'])
         self.write_tool('echo frame > "$KRUTROK_OUT/f1.png"\n')
         kr.run(self.cfg, spool=str(self.spool), meminfo=str(self.meminfo), poll_seconds=0.05)
-        kr.sync(self.cfg, spool=str(self.spool), gh=gh)
+        kr.sync(self.cfg, spool=str(self.spool), gh=gh, run_active=lambda: False)
         pub = gh.published[-1]
         self.assertEqual((pub['id'], pub['commit']), ('scene-01', SHA))
         with tarfile.open(fileobj=io.BytesIO(pub['files']['result.tar.gz'])) as tf:
             self.assertEqual(tf.extractfile('result/f1.png').read(), b'frame\n')
         self.assertTrue((self.spool / 'queue' / 'scene-01' / 'PUBLISHED').exists())
         n = len(gh.published)
-        kr.sync(self.cfg, spool=str(self.spool), gh=gh)
+        kr.sync(self.cfg, spool=str(self.spool), gh=gh, run_active=lambda: False)
         self.assertEqual(len(gh.published), n)  # not republished, not refetched
         kr.run(self.cfg, spool=str(self.spool), meminfo=str(self.meminfo))
-        kr.sync(self.cfg, spool=str(self.spool), gh=gh)
+        kr.sync(self.cfg, spool=str(self.spool), gh=gh, run_active=lambda: False)
         self.assertFalse((self.spool / 'out' / 'scene-01').exists())
         self.assertFalse((self.spool / 'queue' / 'scene-01').exists())
         self.assertEqual(len(gh.published), n)
@@ -296,7 +345,7 @@ class SyncTests(Base):
         (jo / 'status.json').write_text(json.dumps(
             {'status': 'succeeded', 'reason': 'ok', 'commit': '--repo=evil/repo'}))
         gh = FakeGitHub({}, [])
-        kr.sync(self.cfg, spool=str(self.spool), gh=gh)
+        kr.sync(self.cfg, spool=str(self.spool), gh=gh, run_active=lambda: False)
         pub = gh.published[0]
         self.assertEqual(pub['commit'], SHA)
         self.assertNotIn('log.txt', pub['files'])
@@ -318,7 +367,7 @@ class SyncTests(Base):
         os.symlink(secret_dir, jo / 'result')
         (jo / 'status.json').write_text('{"status": "succeeded", "reason": ""}')
         gh = FakeGitHub({}, [])
-        kr.sync(self.cfg, spool=str(self.spool), gh=gh)
+        kr.sync(self.cfg, spool=str(self.spool), gh=gh, run_active=lambda: False)
         self.assertNotIn('result.tar.gz', gh.published[0]['files'])
 
     def test_malformed_status_is_published_as_failed(self):
@@ -327,8 +376,81 @@ class SyncTests(Base):
         jo.mkdir()
         (jo / 'status.json').write_text('not json')
         gh = FakeGitHub({}, [])
-        kr.sync(self.cfg, spool=str(self.spool), gh=gh)
+        kr.sync(self.cfg, spool=str(self.spool), gh=gh, run_active=lambda: False)
         self.assertIn('status: failed', gh.published[0]['notes'])
+
+    def test_malformed_tool_does_not_block_later_jobs(self):
+        gh = FakeGitHub({'aaa-01': job(id='aaa-01', tool=['blender']), 'bbb-01': job(id='bbb-01')},
+                        [('a', 'file', b'x')])
+        kr.sync(self.cfg, spool=str(self.spool), gh=gh, run_active=lambda: False)
+        self.assertTrue((self.spool / 'queue' / 'bbb-01' / 'job.json').exists())
+        self.assertEqual([p['id'] for p in gh.published], ['aaa-01'])
+
+    def test_transient_tarball_failure_is_retried_not_rejected(self):
+        class Flaky(FakeGitHub):
+            fail = True
+
+            def tarball(self, commit, dest, max_bytes):
+                if Flaky.fail:
+                    Flaky.fail = False
+                    raise kr.Transient('503')
+                super().tarball(commit, dest, max_bytes)
+        gh = Flaky({'scene-01': job()}, [('a', 'file', b'x')])
+        kr.sync(self.cfg, spool=str(self.spool), gh=gh, run_active=lambda: False)
+        self.assertEqual(gh.published, [])
+        self.assertFalse((self.spool / 'state' / 'seen' / 'scene-01').exists())
+        kr.sync(self.cfg, spool=str(self.spool), gh=gh, run_active=lambda: False)
+        self.assertTrue((self.spool / 'queue' / 'scene-01' / 'job.json').exists())
+
+    def test_nothing_published_while_run_unit_is_active(self):
+        self.queue_job()
+        jo = self.spool / 'out' / 'scene-01'
+        jo.mkdir()
+        (jo / 'status.json').write_text('{"status": "succeeded", "reason": ""}')
+        gh = FakeGitHub({}, [])
+        kr.sync(self.cfg, spool=str(self.spool), gh=gh, run_active=lambda: True)
+        self.assertEqual(gh.published, [])
+
+    def test_directory_named_like_a_record_does_not_stop_publishing(self):
+        self.queue_job()
+        jo = self.spool / 'out' / 'scene-01'
+        (jo / 'log.txt').mkdir(parents=True)
+        (jo / 'status.json').write_text('{"status": "succeeded", "reason": ""}')
+        gh = FakeGitHub({}, [])
+        kr.sync(self.cfg, spool=str(self.spool), gh=gh, run_active=lambda: False)
+        self.assertNotIn('log.txt', gh.published[0]['files'])
+
+    def test_large_result_is_split_into_assets(self):
+        self.queue_job()
+        jo = self.spool / 'out' / 'scene-01'
+        (jo / 'result').mkdir(parents=True)
+        (jo / 'result' / 'r.bin').write_bytes(os.urandom(300 * 1024))
+        (jo / 'status.json').write_text('{"status": "succeeded", "reason": ""}')
+        self.cfg['limits']['asset_part_bytes'] = 100 * 1024
+        gh = FakeGitHub({}, [])
+        kr.sync(self.cfg, spool=str(self.spool), gh=gh, run_active=lambda: False)
+        parts = sorted(n for n in gh.published[0]['files'] if n.startswith('result.tar.gz.part'))
+        self.assertGreaterEqual(len(parts), 3)
+        blob = b''.join(gh.published[0]['files'][n] for n in parts)
+        with tarfile.open(fileobj=io.BytesIO(blob)) as tf:
+            self.assertEqual(len(tf.extractfile('result/r.bin').read()), 300 * 1024)
+
+    def test_interrupted_publication_cleanup_resumes(self):
+        jq = self.queue_job()
+        (jq / 'PUBLISHED').write_text('published')  # crash after the marker, before deleting
+        kr.cleanup(str(self.spool / 'queue'), str(self.spool / 'out'))
+        self.assertFalse(jq.exists())
+
+    def test_conflicting_release_is_not_retried_forever(self):
+        class Conflicting(FakeGitHub):
+            def publish(self, jid, commit, notes, files):
+                raise kr.Conflict('tag exists for a different commit')
+        self.queue_job()
+        jo = self.spool / 'out' / 'scene-01'
+        jo.mkdir()
+        (jo / 'status.json').write_text('{"status": "succeeded", "reason": ""}')
+        kr.sync(self.cfg, spool=str(self.spool), gh=Conflicting({}, []), run_active=lambda: False)
+        self.assertEqual((self.spool / 'queue' / 'scene-01' / 'PUBLISHED').read_text().strip(), 'conflict')
 
     def test_transient_error_retries_same_id(self):
         class Flaky(FakeGitHub):
@@ -337,12 +459,12 @@ class SyncTests(Base):
             def job_file(self, branch, jid):
                 Flaky.calls += 1
                 if Flaky.calls == 1:
-                    raise OSError('network')
+                    raise kr.Transient('network')
                 return super().job_file(branch, jid)
         gh = Flaky({'scene-01': job()}, [('a', 'file', b'x')])
-        with self.assertRaises(OSError):
-            kr.sync(self.cfg, spool=str(self.spool), gh=gh)
-        kr.sync(self.cfg, spool=str(self.spool), gh=gh)
+        kr.sync(self.cfg, spool=str(self.spool), gh=gh, run_active=lambda: False)
+        self.assertFalse((self.spool / 'queue' / 'scene-01').exists())
+        kr.sync(self.cfg, spool=str(self.spool), gh=gh, run_active=lambda: False)
         self.assertTrue((self.spool / 'queue' / 'scene-01' / 'job.json').exists())
 
 

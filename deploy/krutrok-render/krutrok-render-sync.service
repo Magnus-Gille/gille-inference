@@ -5,6 +5,7 @@
 Description=krutrok render runner: fetch jobs and publish results
 After=network-online.target
 Wants=network-online.target
+RequiresMountsFor=/var/lib/krutrok-render
 
 [Service]
 Type=oneshot
