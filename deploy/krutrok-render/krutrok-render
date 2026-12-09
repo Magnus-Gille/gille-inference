@@ -1,0 +1,67 @@
+#!/bin/bash
+# Client for the krutrok render runner (INFER-562), installed as /usr/local/bin/krutrok-render.
+# Usable by root and by members of the krutrok-render group (no members until the gateway lane of
+# INFER-562 step 2 is reviewed). It only writes into the queue and reads what the dispatcher wrote;
+# the dispatcher re-checks everything.
+#
+#   krutrok-render submit SPEC.json [PATCH]   queue a job; prints its id
+#   krutrok-render status ID                  status JSON (state: queued, waiting, preparing,
+#                                             running, packaging, done, failed, cancelled, rejected)
+#   krutrok-render log ID                     the job log so far (stdout and stderr of every step)
+#   krutrok-render cancel ID                  cancel a queued or running job
+#   krutrok-render result ID                  path of the result tar (contents of out/)
+set -euo pipefail
+export LC_ALL=C
+CONF=${KRUTROK_RENDER_CONF:-/etc/krutrok-render/render.conf}
+# shellcheck source=/dev/null
+. "$CONF"
+die() { echo "krutrok-render: $*" >&2; exit 1; }
+ID_RE='^[a-z0-9][a-z0-9-]{0,62}$'
+cmd=${1:-}
+if [ "$cmd" != submit ]; then
+  [ $# = 2 ] && [[ $2 =~ $ID_RE ]] || die "usage: krutrok-render $cmd ID"
+  id=$2
+fi
+queued() { [ -f "$INCOMING/$id.json" ]; }
+known() { queued || [ -f "$JOBS/$id/status.json" ]; }
+case $cmd in
+submit)
+  [ $# = 2 ] || [ $# = 3 ] || die "usage: krutrok-render submit SPEC.json [PATCH]"
+  [ -f "$2" ] || die "no such spec: $2"
+  [ "$(stat -c %s "$2")" -le "$SPEC_MAX" ] || die "the spec is larger than $SPEC_MAX bytes"
+  if [ $# = 3 ]; then
+    [ -f "$3" ] || die "no such patch: $3"
+    [ "$(stat -c %s "$3")" -le "$PATCH_MAX" ] || die "the patch is larger than $PATCH_MAX bytes"
+  fi
+  [ "$(find "$INCOMING" -mindepth 1 -maxdepth 1 -name '*.json' | wc -l)" -lt "$MAX_QUEUE" ] \
+    || die "the queue is full ($MAX_QUEUE jobs)"
+  id=$(date -u +%Y%m%d-%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+  umask 027
+  if [ $# = 3 ]; then
+    cp -- "$3" "$INCOMING/.$id.patch.tmp"
+    mv -- "$INCOMING/.$id.patch.tmp" "$INCOMING/$id.patch"
+  fi
+  # The spec goes last: its arrival is what starts the dispatcher.
+  cp -- "$2" "$INCOMING/.$id.json.tmp"
+  mv -- "$INCOMING/.$id.json.tmp" "$INCOMING/$id.json"
+  echo "$id"
+  ;;
+status)
+  if [ -f "$JOBS/$id/status.json" ]; then cat "$JOBS/$id/status.json"
+  elif queued; then printf '{"id": "%s", "state": "queued"}\n' "$id"
+  else die "unknown job $id"; fi
+  ;;
+log)
+  [ -f "$JOBS/$id/log" ] || { queued && exit 0; die "unknown job $id"; }
+  cat "$JOBS/$id/log"
+  ;;
+cancel)
+  known || die "unknown job $id"
+  : >"$INCOMING/$id.cancel"
+  ;;
+result)
+  [ -f "$JOBS/$id/result.tar" ] || die "no result for $id (yet)"
+  echo "$JOBS/$id/result.tar"
+  ;;
+*) die "usage: krutrok-render submit|status|log|cancel|result" ;;
+esac

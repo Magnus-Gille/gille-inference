@@ -1,0 +1,287 @@
+#!/bin/bash
+# krutrok render dispatcher (INFER-562), installed as /usr/local/sbin/krutrok-render-dispatch and
+# started by krutrok-render-dispatch.path whenever a job spec is waiting. Runs as root, one job at
+# a time, until the queue is empty. Runbook: docs/krutrok-on-m5.md.
+#
+# Root never runs job code and never parses job output. It copies the submitted spec and patch
+# without following links (job.py take), validates the spec (job.py validate), and starts every
+# piece of work as a transient unit:
+#   - as krutrok-mirror (internet only: no LAN, tailnet or local services): fetch the krutrok repo
+#     into the mirror and stream `git archive` of the commit;
+#   - as krutrok-job in the job sandbox (no network, no devices, no other users' files, read-only
+#     system, only its cache directory writable): unpack, apply the patch, run each step, package
+#     out/. Status, log, exit codes and the result tar are written by this script from what systemd
+#     reports, never by the job.
+# A job stops early when it is cancelled, runs past its time limit, or the host's free memory or
+# disk falls below the reserve (production comes first).
+set -euo pipefail
+export LC_ALL=C
+CONF=${KRUTROK_RENDER_CONF:-/etc/krutrok-render/render.conf}
+# shellcheck source=/dev/null
+. "$CONF"
+: "${STATE:?}" "${INCOMING:?}" "${JOBS:?}" "${SPOOL:?}" "${CACHES:?}" "${MIRROR:?}" "${LIB:?}" "${ETC:?}"
+umask 027
+exec 9>"$STATE/lock"
+flock -n 9 || exit 0
+ID_RE='^[a-z0-9][a-z0-9-]{0,62}$'
+HELPER=(/usr/bin/python3 -I "$LIB/job.py")
+log() { echo "krutrok-render: $*" >&2; }
+
+SANDBOX=(-p User="$JOB_USER" -p Group="$JOB_USER" -p PrivateNetwork=yes -p IPAddressDeny=any
+  -p RestrictAddressFamilies=AF_UNIX -p PrivateDevices=yes -p DevicePolicy=closed
+  -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes -p PrivateIPC=yes
+  -p TemporaryFileSystem=/run -p "InaccessiblePaths=-/mnt -/media -/srv" -p NoNewPrivileges=yes
+  -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes
+  -p ProtectControlGroups=yes -p ProtectClock=yes -p ProtectHostname=yes -p ProtectProc=invisible
+  -p RestrictNamespaces=yes -p RestrictSUIDSGID=yes -p LockPersonality=yes -p RestrictRealtime=yes
+  -p CapabilityBoundingSet= -p AmbientCapabilities= -p SystemCallArchitectures=native
+  -p SystemCallFilter=@system-service -p UMask=0077 -p LimitCORE=0 -p Nice=19 -p CPUWeight=10
+  -p IOWeight=10 -p IOSchedulingClass=idle -p OOMScoreAdjust=1000 -p MemoryMax="$MEMORY_MAX"
+  -p MemorySwapMax=0 -p TasksMax="$TASKS_MAX" -p LimitFSIZE="$FILE_MAX")
+MIRROR_SANDBOX=(-p User="$MIRROR_USER" -p Group="$MIRROR_USER" -p ProtectSystem=strict
+  -p ReadWritePaths="$MIRROR" -p ProtectHome=yes -p PrivateTmp=yes -p PrivateIPC=yes
+  -p PrivateDevices=yes -p DevicePolicy=closed -p TemporaryFileSystem=/run
+  -p BindReadOnlyPaths=/run/systemd/resolve -p "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX"
+  -p "IPAddressDeny=$MIRROR_DENY" -p "IPAddressAllow=$MIRROR_ALLOW"
+  -p "InaccessiblePaths=-/mnt -/media -/srv" -p NoNewPrivileges=yes -p ProtectKernelTunables=yes
+  -p ProtectKernelModules=yes -p ProtectKernelLogs=yes -p ProtectControlGroups=yes
+  -p ProtectClock=yes -p ProtectHostname=yes -p ProtectProc=invisible -p RestrictNamespaces=yes
+  -p RestrictSUIDSGID=yes -p LockPersonality=yes -p RestrictRealtime=yes -p CapabilityBoundingSet=
+  -p AmbientCapabilities= -p SystemCallArchitectures=native -p SystemCallFilter=@system-service
+  -p UMask=0077 -p LimitCORE=0 -p Nice=10 -p MemoryMax=4G -p MemorySwapMax=0 -p TasksMax=256)
+
+unit_run() {  # $1 unit name, $2 RuntimeMaxSec; the rest: properties, --, command. Waits; pipes.
+  local unit=$1 max=$2
+  shift 2
+  systemd-run --quiet --wait --pipe --collect --service-type=exec --slice="$SLICE" \
+    --unit="$unit" -p RuntimeMaxSec="$max" "$@"
+}
+job_unit() {  # $1 unit name suffix, $2 RuntimeMaxSec; the rest: --, command
+  local suffix=$1 max=$2
+  shift 2
+  unit_run "krutrok-render-$id-$suffix" "$max" "${SANDBOX[@]}" \
+    -p BindPaths="$CACHES/$CACHE_KEY:$MNT" -p BindReadOnlyPaths="$SPOOL/$id:$SPEC_MNT" "$@"
+}
+mirror_unit() {  # $1 unit name suffix, $2 RuntimeMaxSec; the rest: mirror.sh arguments
+  local suffix=$1 max=$2
+  shift 2
+  unit_run "krutrok-render-$id-$suffix" "$max" "${MIRROR_SANDBOX[@]}" -- \
+    "$LIB/mirror.sh" "$MIRROR" "$ETC/mirror" "$@"
+}
+
+mem_avail_kb() { awk '$1 == "MemAvailable:" {print $2}' "$MEMINFO"; }
+disk_free_kb() { df -Pk "$STATE" | awk 'NR == 2 {print $4}'; }
+kb() { numfmt --from=iec "$1" | awk '{print int($1 / 1024)}'; }
+
+set_status() {  # $1 state, $2 detail, $3 result bytes
+  "${HELPER[@]}" status "$jd/status.json" "$id" "$1" "${2:-}" "$commit" "$steps" "${3:-}"
+}
+append_log() {  # stdin to the job log, never more than LOG_MAX bytes in all
+  local left
+  left=$((LOG_MAX - $(stat -c %s "$jd/log")))
+  if [ "$left" -gt 0 ]; then head -c "$left" >>"$jd/log"; fi
+  cat >/dev/null
+}
+note() { printf '%s\n' "$*" | append_log; }
+guard() {  # prints why the running job must stop, or nothing
+  if [ -e "$INCOMING/$id.cancel" ]; then echo cancelled; return; fi
+  if [ "$(date +%s)" -ge "$deadline" ]; then echo "the job ran past timeout_s"; return; fi
+  if [ "$(mem_avail_kb)" -lt "$MEMORY_RESERVE_KB" ]; then echo "stopped: production needs the memory"; return; fi
+  if [ "$(disk_free_kb)" -lt "$DISK_RESERVE_KB" ]; then echo "stopped: free disk fell below the reserve"; return; fi
+}
+watched() {  # $1 unit suffix; the rest: the job_unit call. Polls guard() while it runs.
+  local suffix=$1 pid
+  shift
+  { job_unit "$suffix" "$@" </dev/null 2>&1 | append_log; } &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    [ -n "$stop_reason" ] || stop_reason=$(guard)
+    # Repeated until the unit is gone: a stop sent before systemd has created it does nothing.
+    if [ -n "$stop_reason" ]; then systemctl stop "krutrok-render-$id-$suffix.service" 2>/dev/null || true; fi
+    sleep "$POLL"
+  done
+  wait "$pid"
+}
+
+drop_incoming() {  # $@ suffixes
+  local s
+  for s in "$@"; do rm -f -- "${INCOMING:?}/${id:?}.$s"; done
+}
+finish() {  # $1 final state, $2 detail. Cleans the work tree and the spool; keeps the cache.
+  job_unit clean 300 -- "$LIB/sandbox.sh" clean "$MNT" </dev/null >/dev/null 2>&1 || log "$id: cannot clean the work tree"
+  rm -rf -- "${SPOOL:?}/${id:?}"
+  drop_incoming cancel
+  set_status "$1" "$2" "$result_bytes"
+  log "$id: $1 $2"
+}
+reject() {  # a job that never started: status only
+  set_status rejected "$1"
+  rm -rf -- "${SPOOL:?}/${id:?}"
+  drop_incoming json patch cancel
+  log "$id: rejected: $1"
+}
+
+run_job() {
+  local n tool t s0 rc out ref k v
+  jd=$JOBS/$id commit="" steps="" stop_reason="" result_bytes="" deadline=0
+  if [ -e "$jd" ] || [ -L "$jd" ]; then
+    drop_incoming json patch
+    log "$id: duplicate id ignored"
+    return
+  fi
+  install -d -o root -g "$GROUP" -m 2750 "$jd"
+  install -m 0640 -g "$GROUP" /dev/null "$jd/log"
+  rm -rf -- "${SPOOL:?}/${id:?}"
+  install -d -o root -g root -m 0755 "$SPOOL/$id"
+  if [ -e "$INCOMING/$id.cancel" ]; then reject cancelled; return; fi
+  if ! out=$("${HELPER[@]}" take "$INCOMING/$id.json" "$SPOOL/$id/job.json" "$SPEC_MAX" 2>&1); then
+    reject "$out"; return
+  fi
+  if [ -e "$INCOMING/$id.patch" ] || [ -L "$INCOMING/$id.patch" ]; then
+    if ! out=$("${HELPER[@]}" take "$INCOMING/$id.patch" "$SPOOL/$id/patch" "$PATCH_MAX" 2>&1); then
+      reject "$out"; return
+    fi
+  fi
+  drop_incoming json patch
+  if ! out=$("${HELPER[@]}" validate "$SPOOL/$id/job.json" "$SPOOL/$id" "$ETC/tools.json" 2>&1); then
+    reject "$out"; return
+  fi
+  declare -A META=()
+  while IFS='=' read -r k v; do META[$k]=$v; done <"$SPOOL/$id/meta"
+  local COMMIT=${META[COMMIT]} JOB_TIMEOUT=${META[JOB_TIMEOUT]} NSTEPS=${META[NSTEPS]}
+  CACHE_KEY=${META[CACHE_KEY]}
+
+  # Admission: wait (cancellable) until memory and disk allow the job.
+  set_status waiting "for free memory and disk"
+  local need_mem need_disk waited=0
+  need_mem=$(($(kb "$MEMORY_MAX") + MEMORY_RESERVE_KB))
+  need_disk=$((DISK_RESERVE_KB + RESULT_MAX / 1024 + SRC_MAX / 1024))
+  until [ "$(mem_avail_kb)" -ge "$need_mem" ] && [ "$(disk_free_kb)" -ge "$need_disk" ]; do
+    if [ -e "$INCOMING/$id.cancel" ]; then reject cancelled; return; fi
+    if [ "$waited" -ge "$ADMISSION_WAIT" ]; then reject "the host had too little free memory or disk for $ADMISSION_WAIT s"; return; fi
+    sleep 5
+    waited=$((waited + 5))
+  done
+  deadline=$(($(date +%s) + JOB_TIMEOUT))
+
+  # Source: resolve the commit in the mirror, fetching when it is a branch or an unknown SHA.
+  set_status preparing "fetching $COMMIT"
+  if [[ $COMMIT =~ ^[0-9a-f]{40}$ ]] && mirror_unit has 60 has "$COMMIT" </dev/null >/dev/null 2>&1; then
+    commit=$COMMIT
+  else
+    if ! { mirror_unit fetch 300 fetch </dev/null 2>&1 | append_log; }; then
+      finish failed "cannot fetch the krutrok repo"; return
+    fi
+    if [[ $COMMIT =~ ^[0-9a-f]{40}$ ]]; then
+      if ! mirror_unit has 60 has "$COMMIT" </dev/null >/dev/null 2>&1; then
+        finish failed "commit $COMMIT is not in the repo"; return
+      fi
+      commit=$COMMIT
+    else
+      ref=$(mirror_unit resolve 60 resolve "$COMMIT" </dev/null 2>/dev/null) || ref=""
+      if ! [[ $ref =~ ^[0-9a-f]{40}$ ]]; then finish failed "branch $COMMIT is not in the repo"; return; fi
+      commit=$ref
+    fi
+  fi
+  set_status preparing "unpacking $commit"
+  install -d -o "$JOB_USER" -g "$JOB_USER" -m 0700 "$CACHES/$CACHE_KEY"
+  touch "$CACHES/$CACHE_KEY"
+  if ! { mirror_unit archive 300 archive "$commit" </dev/null 2>/dev/null | head -c $((SRC_MAX + 1)) \
+      | job_unit prep 300 -- "$LIB/sandbox.sh" prep "$MNT" "$TEMPLATES" "$TEMPLATES_NAME" 2>&1 | append_log; }; then
+    finish failed "cannot unpack $commit (larger than $SRC_MAX bytes or unreadable)"; return
+  fi
+  if [ -e "$SPOOL/$id/patch" ]; then
+    set_status preparing "applying the patch"
+    if ! { job_unit patch 120 -- "$LIB/sandbox.sh" patch "$MNT" <"$SPOOL/$id/patch" 2>&1 | append_log; }; then
+      finish failed "the patch does not apply to $commit (see the log)"; return
+    fi
+  fi
+  if ! { job_unit restore 300 -- "$LIB/sandbox.sh" restore "$MNT" "$SPEC_MNT/persist.txt" </dev/null 2>&1 | append_log; }; then
+    finish failed "cannot restore the persisted paths"; return
+  fi
+
+  # Steps, in order, in the same work tree; the first failure ends the job.
+  local final="done" detail=""
+  for n in $(seq 1 "$NSTEPS"); do
+    tool=${META[STEP_TOOL_$n]} t=${META[STEP_TIMEOUT_$n]}
+    set_status running "step $n of $NSTEPS ($tool)"
+    note "=== step $n/$NSTEPS: $tool ==="
+    s0=$(date +%s) rc=0
+    watched "s$n" "$t" -- /usr/bin/python3 -I "$LIB/step.py" "$SPEC_MNT/step-$n.json" "$ETC/tools.json" \
+      "$MNT/work" "$MNT/home" "$BIN" || rc=$?
+    steps+="${steps:+,}$tool:$rc:$(($(date +%s) - s0))"
+    note "=== step $n exited with $rc ==="
+    if [ -n "$stop_reason" ]; then
+      final=failed detail=$stop_reason
+      [ "$stop_reason" != cancelled ] || final=cancelled
+      break
+    fi
+    if [ "$rc" != 0 ]; then final=failed detail="step $n ($tool) exited with $rc"; break; fi
+  done
+  [ "$(stat -c %s "$jd/log")" -lt "$LOG_MAX" ] || detail="${detail:+$detail; }log truncated at $LOG_MAX bytes"
+
+  # Result: out/ as a tar (also after a failure, for partial output), capped in bytes and entries.
+  set_status packaging "$detail"
+  local prc=0
+  job_unit pkg 600 -- "$LIB/sandbox.sh" package "$MNT" "$SPEC_MNT/persist.txt" "$MAX_ENTRIES" \
+    </dev/null 2>"$SPOOL/$id/pkg.err" | { head -c $((RESULT_MAX + 1)) >"$jd/result.tar.partial"; cat >/dev/null; } \
+    || prc=$?
+  head -c 2000 "$SPOOL/$id/pkg.err" | append_log
+  result_bytes=$(stat -c %s "$jd/result.tar.partial")
+  if [ "$prc" != 0 ] || [ "$result_bytes" -gt "$RESULT_MAX" ]; then
+    rm -f -- "${jd:?}/result.tar.partial"
+    result_bytes=""
+    final=failed detail="${detail:+$detail; }no result: out/ is over $RESULT_MAX bytes or $MAX_ENTRIES entries, or unreadable"
+  else
+    chmod 0640 "$jd/result.tar.partial"
+    mv -f "$jd/result.tar.partial" "$jd/result.tar"
+  fi
+  finish "$final" "$detail"
+}
+
+prune() {  # finished jobs after KEEP_HOURS, stale incoming files, the oldest caches beyond MAX_CACHES
+  local extra d
+  find "${JOBS:?}" -mindepth 1 -maxdepth 1 -type d -mmin +$((KEEP_HOURS * 60)) -exec rm -rf -- {} + 2>/dev/null || true
+  find "${INCOMING:?}" -mindepth 1 -maxdepth 1 \( -name '*.patch' -o -name '*.cancel' \) -mmin +1440 \
+    -delete 2>/dev/null || true
+  extra=$(($(find "$CACHES" -mindepth 1 -maxdepth 1 -type d | wc -l) - MAX_CACHES))
+  if [ "$extra" -gt 0 ]; then
+    find "$CACHES" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %f\n' | sort -n | head -n "$extra" \
+      | cut -d' ' -f2- | while IFS= read -r d; do rm -rf --one-file-system -- "${CACHES:?}/${d:?}"; done
+  fi
+}
+
+self_test() {  # the same sandbox as every job: it must leak nothing, and the tools must start
+  local out addrs
+  read -ra addrs <<<"$PROBE_ADDRS"
+  id=selftest-$$ CACHE_KEY=selftest
+  install -d -o root -g root -m 0755 "$SPOOL/$id"
+  install -d -o "$JOB_USER" -g "$JOB_USER" -m 0700 "$CACHES/$CACHE_KEY"
+  out=$(job_unit probe 600 -- "$LIB/sandbox.sh" probe "$MNT" "$BIN" "$STATE" </dev/null 2>&1) || true
+  out+=$'\n'$(mirror_unit mprobe 120 probe "${addrs[@]}" </dev/null 2>&1) || true
+  rm -rf -- "${SPOOL:?}/${id:?}" "${CACHES:?}/selftest"
+  printf '%s\n' "$out"
+  [ "$(grep -c '^probe-done' <<<"$out")" = 2 ] || { log "INCONCLUSIVE: a probe did not finish"; return 1; }
+  ! grep -Eq '^(LEAK|TOOL|NET) ' <<<"$out" || { log "self-test failed"; return 1; }
+  log "self-test passed"
+}
+
+POLL=${POLL:-1}
+# Nothing of ours runs while we hold the lock: units left by a stopped dispatcher are stopped and
+# their jobs marked failed.
+systemctl stop "$SLICE" 2>/dev/null || true
+"${HELPER[@]}" recover "$JOBS"
+if [ "${1:-}" = --self-test ]; then self_test; exit; fi
+VALID='.*/[a-z0-9][a-z0-9-]{0,62}\.(json|patch|cancel)'
+prune
+# Only well-formed names are ever picked up; anything else is left alone and pruned after a day.
+find "${INCOMING:?}" -mindepth 1 -maxdepth 1 -regextype posix-extended ! -regex "$VALID" -mmin +1440 \
+  -exec rm -rf -- {} + 2>/dev/null || true
+while :; do
+  id=$(find "$INCOMING" -mindepth 1 -maxdepth 1 -type f -regextype posix-extended \
+    -regex '.*/[a-z0-9][a-z0-9-]{0,62}\.json' -printf '%T@ %f\n' | sort -n | head -n1 | cut -d' ' -f2-)
+  [ -n "$id" ] || break
+  id=${id%.json}
+  [[ $id =~ $ID_RE ]] || { log "unexpected spec name"; break; }
+  run_job
+done

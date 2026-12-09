@@ -16,13 +16,13 @@ from outside this repository and is treated as untrusted input.
 3. **`krutrok` gets a network boundary first** (this change): internet and its DNS resolvers only.
    Without it, any process running as `krutrok` could reach the model backend directly, around
    gateway admission and the GPU lease, as well as the gateway and other LAN and tailnet hosts.
-4. **Heavy renders without per-command approval** are to run through a narrow sandboxed job runner
-   (fixed tools, no network, no GPU devices, capped memory/CPU/disk, CPU only), tracked as its own
-   follow-up ticket. A first implementation was reviewed three times; the review showed that
-   per-job isolation and result publication need a simpler design (a privileged dispatcher that
-   separates the supervisor from job code, and publication that does not reconcile against
-   existing releases) before it can be merged. Until then krutrok renders in the cloud or in an
-   attended session.
+4. **Heavy renders without per-command approval** run through a sandboxed job runner (INFER-562,
+   see [Render runner](#render-runner-infer-562) below). The first implementation failed review
+   (supervisor and job code shared a UID and cgroup); the runner here separates them with a root
+   dispatcher that never runs job code. Step 1 is CPU only; submission from the krutrok project's
+   cloud sessions is a reviewed gateway lane (step 2); GPU jobs (step 3, owner decision
+   2026-12-09: daytime, queued behind production under the GPU lease) wait for a VRAM isolation
+   test.
 
 ### Alternatives considered
 
@@ -32,7 +32,7 @@ from outside this repository and is treated as untrusted input.
 | Per-user managed settings for `krutrok` | Not available: Claude Code's managed settings apply to the whole machine. |
 | Unattended Claude as `krutrok` in a container or VM on the M5 | Rejected for now. It still puts an agent with arbitrary shell, the krutrok token and outbound network on the inference host, for a need (run Blender/Godot) that a fixed job runner meets. |
 | Stay entirely in the cloud | Default for everything that does not need the M5. |
-| Sandboxed job runner | Chosen for heavy renders; follow-up ticket. |
+| Sandboxed job runner | Chosen for heavy renders (INFER-562). |
 
 ## Network boundary for `krutrok`
 
@@ -192,3 +192,84 @@ sessions from outside: `sudo systemctl stop 'krutrok-session-*.scope'`, and
 `krutrok`, so the krutrok project can open sessions itself, belongs with the runner follow-up: it
 must re-check the managed settings and the egress rule on every start, like `claude-rc.service`
 does for `claude-op` (`docs/m5-onbox-remote-control.md`).
+
+## Render runner (INFER-562)
+
+Krutrök's requirements (TMRTS-17): any commit or branch plus an unpushed patch per job; free
+arguments to Godot 4.7.2, Python 3.13 with `bpy` 5.3.1, numpy, scipy and Pillow, ffmpeg and the
+repo's own scripts; several steps in one work tree; pick-up within seconds; status, log, exit code
+and cancel; results fetched directly; warm caches. Krutrök's project code (GDScript, `bpy`
+scripts) is arbitrary code, so the tool allowlist is a convenience and **the sandbox is the
+boundary**. Code: `deploy/krutrok-render/`; tests: `tests/krutrok-render.test.ts`.
+
+**Who runs what**
+
+| Piece | Runs as | Can |
+| --- | --- | --- |
+| `krutrok-render-dispatch.path` + `.service` | root | Starts within a second of a spec in `/var/lib/krutrok-render/incoming`. Copies spec and patch without following links, validates the spec, starts every piece of work as a transient unit, writes status, log and the result tar. Never runs job code and never parses job output. |
+| Mirror units | `krutrok-mirror` | Fetch the krutrok repo into a bare mirror and stream `git archive` of one commit. Internet only: cgroup filter denies loopback (except the resolver stub), private, CGNAT/tailnet, link-local and multicast; `/run` is a private tmpfs, so no local sockets (tailscaled, D-Bus). Optional read-only deploy key in `/etc/krutrok-render/mirror/`. |
+| Job units | `krutrok-job` | Unpack, apply the patch (`git apply`), run each step (`step.py` execs the validated argv, never through a shell or systemd's parsing), package `out/`. No network namespace access (`PrivateNetwork`, `IPAddressDeny=any`, only `AF_UNIX` sockets in a private `/run` and `/tmp`), no devices (no GPU), no home directories, read-only system, only its cache directory writable; no capabilities, `NoNewPrivileges`, `@system-service` syscalls; memory, swap, tasks and file size capped; lowest CPU and IO priority; first in line for the OOM killer. |
+| `krutrok-render` group | (no members in step 1) | Submit jobs and read status, log and results. The gateway lane (step 2) is its only intended member. |
+
+Every unit runs in `krutrok-render.slice` (CPU and IO weight 10, memory capped). A job is held
+until `MemAvailable` covers its memory limit plus a 16 GiB reserve and the disk keeps a 30 GiB
+reserve, and it is stopped as soon as either reserve is crossed, its time limit passes, or it is
+cancelled. The dispatcher stops leftover units and marks interrupted jobs failed when it starts.
+
+**Job spec** (`job.json`; unknown keys refused; see `deploy/krutrok-render/job.py`):
+
+```json
+{
+  "commit": "main",
+  "cache": "art",
+  "persist": [".godot"],
+  "timeout_s": 1800,
+  "steps": [
+    {"argv": ["python3", "proof_blender/anim_build.py"]},
+    {"argv": ["godot", "--headless", "--path", ".", "--import"]},
+    {"argv": ["xvfb-run", "-a", "godot", "--path", ".", "--resolution", "1280x800",
+              "res://game/play/battle.tscn", "--", "--record=/run/krutrok/work/out/frames"],
+     "timeout_s": 600},
+    {"argv": ["ffmpeg", "-i", "/run/krutrok/work/out/frames/%04d.png",
+              "/run/krutrok/work/out/battle.mp4"]}
+  ]
+}
+```
+
+Steps start in `/run/krutrok/work/src` (the commit plus the patch) with `HOME=/run/krutrok/home`
+(per cache key, kept between jobs; Godot's export templates are linked there) and
+`KRUTROK_OUT=/run/krutrok/work/out`; `out/` is returned as `result.tar`, also after a failed
+step. Paths in `persist` are moved back into the cache after the job and restored before the next
+job with the same cache key. Tools: `godot`, `python3` (with `bpy`), `ffmpeg`, `xvfb-run`
+(Godot rendering on CPU through lavapipe), `bash`, `sh`, `git`.
+
+**Client** (root, or a member of `krutrok-render`): `krutrok-render submit job.json [patch]`
+prints the job id; then `status ID`, `log ID`, `cancel ID`, `result ID`.
+
+### Install (owner)
+
+Every step is a host change under INFER-562. On the M5, one line at a time, with `sudo -v` first:
+
+1. `sudo apt install xvfb xauth ffmpeg mesa-vulkan-drivers git unzip curl`
+2. `sudo bash deploy/krutrok-render/install.sh toolchain` downloads Godot 4.7.2 and its export
+   templates, CPython 3.13 and the Python packages from the pinned URLs into
+   `/opt/krutrok-render`, and aborts on any digest mismatch (`toolchain.lock`,
+   `requirements.lock`).
+3. `sudo KRUTROK_REPO_URL=git@github.com:OWNER/REPO.git bash deploy/krutrok-render/install.sh install`
+   creates the accounts, the mirror and the units. For a private repo it stops at the self-test
+   (`NET origin cannot be reached`): add a read-only deploy key to the krutrok repo, install its
+   private half as `/etc/krutrok-render/mirror/deploy_key` (root:krutrok-mirror, 0640) and run the
+   same command again.
+4. Install runs the self-test and only then enables the path unit. The self-test runs a probe in
+   the exact job sandbox (no IP, netlink or packet sockets; no GPU devices; no home directories; no visible sockets; the mirror, spool, queue and
+   deploy key unreadable; the system read-only; Godot, `bpy`, ffmpeg and Xvfb start) and a probe
+   in the mirror sandbox (the gateway, backend and SSH ports on loopback and on every host address
+   and the LAN router refuse it; the repo is reachable). Any `LEAK`, `TOOL` or `NET` line fails it.
+5. `sudo bash deploy/krutrok-render/install.sh verify` re-runs the checks at any time.
+
+**Rollback:** `sudo bash deploy/krutrok-render/install.sh remove` stops and removes the units, the
+state (queue, results, caches, mirror), the accounts and the group; the toolchain in
+`/opt/krutrok-render` is kept for a later install.
+
+**Not in step 1:** submission from outside the box (gateway lane, step 2) and GPU (step 3). Until
+step 2 the owner can submit with `sudo krutrok-render submit`.

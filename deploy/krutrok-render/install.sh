@@ -1,0 +1,319 @@
+#!/bin/bash
+# Sandboxed render runner for krutrok on the M5 (INFER-562, step 1: CPU). Runbook:
+# docs/krutrok-on-m5.md. Run as root from a checkout of an accepted commit:
+#
+#   sudo bash deploy/krutrok-render/install.sh toolchain   # download and verify the pinned tools
+#   sudo KRUTROK_REPO_URL=... bash deploy/krutrok-render/install.sh install
+#   sudo bash deploy/krutrok-render/install.sh verify      # re-run the sandbox self-test
+#   sudo bash deploy/krutrok-render/install.sh remove      # stop and remove everything it added
+#
+# What runs where:
+#   krutrok-render-dispatch.path   starts the dispatcher (root) within a second of a job spec
+#                                  arriving in /var/lib/krutrok-render/incoming
+#   krutrok-render-dispatch        validates the spec, then starts each piece of work as a
+#                                  transient unit in krutrok-render.slice; writes status, log and
+#                                  the result tar (see dispatch.sh)
+#   krutrok-mirror (system user)   keeps a mirror of the krutrok repo; internet only
+#   krutrok-job (system user)      runs the job: no network, no devices (no GPU), no home
+#                                  directories, read-only system, only its cache writable
+#   krutrok-render (group)         may submit jobs and read results; no members in step 1
+#   /opt/krutrok-render            root-owned toolchain: Godot 4.7.2 with export templates,
+#                                  CPython 3.13 with bpy 5.3.1, numpy, scipy, Pillow (pinned hashes)
+# Nothing here touches the gateway, the models, the GPU, the krutrok account or Claude settings.
+#
+# KRUTROK_RENDER_PREFIX relocates every installed path; it exists only for the regression test.
+set -euo pipefail
+export LC_ALL=C
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+P=${KRUTROK_RENDER_PREFIX:-}
+JOB_USER=krutrok-job MIRROR_USER=krutrok-mirror GROUP=krutrok-render
+ETC=$P/etc/krutrok-render
+LIB=$P/usr/local/lib/krutrok-render
+DISPATCH=$P/usr/local/sbin/krutrok-render-dispatch
+CLIENT=$P/usr/local/bin/krutrok-render
+STATE=$P/var/lib/krutrok-render
+OPT=$P/opt/krutrok-render
+UNIT_DIR=$P/etc/systemd/system
+SLICE=krutrok-render.slice
+UNITS=(krutrok-render-dispatch.path krutrok-render-dispatch.service "$SLICE")
+TEMPLATES_NAME=4.7.2.stable
+# Limits; the owner may override any of them in the environment at install.
+MEMORY_MAX=${MEMORY_MAX:-8G}                      # per job step, no swap
+MEMORY_RESERVE_KB=${MEMORY_RESERVE_KB:-16777216}  # MemAvailable kept for production (16 GiB)
+DISK_RESERVE_KB=${DISK_RESERVE_KB:-31457280}      # free disk kept on /var/lib (30 GiB)
+TASKS_MAX=${TASKS_MAX:-2048}
+FILE_MAX=${FILE_MAX:-8G}                          # largest single file a job may write
+LOG_MAX=${LOG_MAX:-16777216}
+RESULT_MAX=${RESULT_MAX:-1073741824}
+MAX_ENTRIES=${MAX_ENTRIES:-10000}
+SRC_MAX=${SRC_MAX:-2147483648}
+PATCH_MAX=${PATCH_MAX:-67108864}
+SPEC_MAX=${SPEC_MAX:-262144}
+MAX_CACHES=${MAX_CACHES:-8}
+KEEP_HOURS=${KEEP_HOURS:-48}
+MAX_QUEUE=${MAX_QUEUE:-20}
+ADMISSION_WAIT=${ADMISSION_WAIT:-600}
+GATEWAY_PORT=${GATEWAY_PORT:-8080}
+BACKEND_PORT=${BACKEND_PORT:-8091}
+# GitHub's published SSH host key (https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints).
+GITHUB_HOSTKEY='github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
+REPO_RE='^(https://github\.com/|git@github\.com:)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
+cmd=${1:-}
+
+die() { echo "ABORT: $*" >&2; exit 1; }
+
+check_account() {  # $1 user: exists, own group only, no sudo, no subordinate IDs, no login shell
+  [ "$(id -nG "$1")" = "$1" ] || die "$1 must be in its own group only"
+  local out f
+  out=$(sudo -n -l -U "$1" 2>&1) || true
+  grep -q 'is not allowed to run sudo' <<<"$out" || die "$1 has a sudo rule"
+  for f in "$P/etc/subuid" "$P/etc/subgid"; do
+    [ ! -e "$f" ] || ! grep -Eq "^($1|$(id -u "$1")):" "$f" || die "$1 has subordinate IDs in $f"
+  done
+  case $(getent passwd "$1" | cut -d: -f7) in */nologin|*/false) ;; *) die "$1 has a login shell" ;; esac
+}
+
+make_account() {
+  if ! id "$1" >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$1"
+  fi
+  check_account "$1"
+}
+
+check_host_tools() {
+  local c
+  for c in Xvfb xvfb-run xauth ffmpeg git unzip curl python3 systemd-run flock numfmt; do
+    command -v "$c" >/dev/null || die "$c is missing (sudo apt install xvfb xauth ffmpeg mesa-vulkan-drivers git unzip curl)"
+  done
+  compgen -G "/usr/share/vulkan/icd.d/lvp_icd*.json" >/dev/null \
+    || die "the lavapipe Vulkan driver is missing (sudo apt install mesa-vulkan-drivers)"
+  [ -d /run/systemd/resolve ] || die "systemd-resolved is not running (the mirror resolves through it)"
+}
+
+check_toolchain() {  # every file root-owned and not group- or world-writable
+  [ -x "$OPT/bin/godot" ] && [ -x "$OPT/bin/python3" ] && [ -d "$OPT/godot/templates" ] \
+    || die "the toolchain is missing; run: sudo bash deploy/krutrok-render/install.sh toolchain"
+  [ -z "$(find "$OPT" \( ! -user root -o ! -group root -o \( ! -type l -perm /022 \) \) -print -quit)" ] \
+    || die "$OPT has a file that is not root-owned or is group- or world-writable"
+}
+
+toolchain() {  # downloads only from the pinned URLs; any digest mismatch aborts
+  local new=$OPT.new dl name alg digest url
+  rm -rf -- "${new:?}"
+  install -d -o root -g root -m 0755 "$new" "$new/bin" "$new/godot"
+  dl=$(mktemp -d)
+  trap 'rm -rf -- "${dl:?}"' EXIT
+  while read -r name alg digest url; do
+    case $name in ''|'#'*) continue ;; esac
+    echo "downloading $name"
+    curl -fsSL --proto '=https' --tlsv1.2 -o "$dl/$name" "$url"
+    echo "$digest  $dl/$name" | "${alg}sum" -c --quiet - || die "$name does not match its pinned $alg digest"
+  done <"$HERE/toolchain.lock"
+  tar -C "$new" -xzf "$dl/python"
+  [ -x "$new/python/bin/python3.13" ] || die "unexpected layout of the Python archive"
+  env -i PATH=/usr/bin:/bin HOME=/root PIP_CONFIG_FILE=/dev/null PYTHONNOUSERSITE=1 \
+    "$new/python/bin/python3.13" -I -m pip install --quiet --no-cache-dir --disable-pip-version-check \
+    --require-hashes --only-binary=:all: --no-deps -r "$HERE/requirements.lock"
+  unzip -q -d "$dl/godot.d" "$dl/godot"
+  install -o root -g root -m 0755 "$dl/godot.d/Godot_v4.7.2-stable_linux.x86_64" "$new/godot/godot"
+  unzip -q -d "$dl/templates.d" "$dl/templates"
+  [ -d "$dl/templates.d/templates" ] || die "unexpected layout of the export templates"
+  mv "$dl/templates.d/templates" "$new/godot/templates"
+  ln -s ../godot/godot "$new/bin/godot"
+  ln -s ../python/bin/python3.13 "$new/bin/python3"
+  chown -R root:root "$new"
+  chmod -R go-w "$new"
+  if [ -e "$OPT" ]; then rm -rf -- "${OPT:?}.old"; mv "$OPT" "$OPT.old"; fi
+  mv "$new" "$OPT"
+  rm -rf -- "${OPT:?}.old"
+  check_toolchain
+  echo "toolchain installed in $OPT"
+}
+
+write_tools() {  # tool names a job step may start, mapped to absolute paths
+  local name path json="{" sep=""
+  for name in godot python3 ffmpeg xvfb-run bash sh git; do
+    case $name in
+      godot) path=$OPT/godot/godot ;;
+      python3) path=$OPT/python/bin/python3.13 ;;
+      *) path=$(readlink -f "$(command -v "$name")") ;;
+    esac
+    [ -x "$path" ] && [ "$(stat -c %u "$path")" = 0 ] && [ $((0$(stat -c %a "$path") & 022)) = 0 ] \
+      || die "$path is not a root-owned, non-writable executable"
+    json+="$sep\"$name\": \"$path\""
+    sep=", "
+  done
+  install -m 0644 /dev/stdin "$ETC/tools.json" <<<"$json}"
+}
+
+probe_addrs() {  # local services and private networks the mirror must not reach
+  local a list="127.0.0.1:$GATEWAY_PORT 127.0.0.1:$BACKEND_PORT 127.0.0.1:22"
+  for a in $(ip -4 -o addr show scope global 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4}'); do
+    list+=" $a:$GATEWAY_PORT $a:$BACKEND_PORT $a:22"
+  done
+  for a in $(ip -4 route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "via") print $(i + 1)}'); do
+    list+=" $a:80 $a:443"
+  done
+  echo "$list"
+}
+
+write_conf() {
+  install -m 0644 /dev/stdin "$ETC/render.conf" <<CONF
+# Generated by deploy/krutrok-render/install.sh (INFER-562). Re-run install to change it.
+STATE=$STATE
+INCOMING=$STATE/incoming
+JOBS=$STATE/jobs
+SPOOL=$STATE/spool
+CACHES=$STATE/cache
+MIRROR=$STATE/mirror.git
+LIB=$LIB
+ETC=$ETC
+BIN=$OPT/bin
+TEMPLATES=$OPT/godot/templates
+TEMPLATES_NAME=$TEMPLATES_NAME
+JOB_USER=$JOB_USER
+MIRROR_USER=$MIRROR_USER
+GROUP=$GROUP
+SLICE=$SLICE
+MNT=/run/krutrok
+SPEC_MNT=/run/krutrok-spec
+MEMINFO=/proc/meminfo
+MEMORY_MAX=$MEMORY_MAX
+MEMORY_RESERVE_KB=$MEMORY_RESERVE_KB
+DISK_RESERVE_KB=$DISK_RESERVE_KB
+TASKS_MAX=$TASKS_MAX
+FILE_MAX=$FILE_MAX
+LOG_MAX=$LOG_MAX
+RESULT_MAX=$RESULT_MAX
+MAX_ENTRIES=$MAX_ENTRIES
+SRC_MAX=$SRC_MAX
+PATCH_MAX=$PATCH_MAX
+SPEC_MAX=$SPEC_MAX
+MAX_CACHES=$MAX_CACHES
+KEEP_HOURS=$KEEP_HOURS
+MAX_QUEUE=$MAX_QUEUE
+ADMISSION_WAIT=$ADMISSION_WAIT
+MIRROR_DENY='localhost link-local multicast 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16 fc00::/7'
+MIRROR_ALLOW='127.0.0.53 127.0.0.54'
+PROBE_ADDRS='$(probe_addrs)'
+CONF
+}
+
+write_units() {
+  install -m 0644 /dev/stdin "$UNIT_DIR/$SLICE" <<UNIT
+# INFER-562: every krutrok render job and mirror unit; never more than this in all.
+[Unit]
+Description=krutrok render jobs
+[Slice]
+CPUWeight=10
+IOWeight=10
+MemoryMax=$(($(numfmt --from=iec "$MEMORY_MAX") + 4294967296))
+MemorySwapMax=0
+TasksMax=$((TASKS_MAX + 256))
+UNIT
+  install -m 0644 /dev/stdin "$UNIT_DIR/krutrok-render-dispatch.service" <<UNIT
+# INFER-562: runs queued krutrok render jobs one at a time. Remove with install.sh remove.
+[Unit]
+Description=krutrok render dispatcher
+[Service]
+Type=oneshot
+ExecStart=$DISPATCH
+TimeoutStartSec=infinity
+ProtectHome=yes
+PrivateTmp=yes
+ProtectSystem=full
+UNIT
+  install -m 0644 /dev/stdin "$UNIT_DIR/krutrok-render-dispatch.path" <<UNIT
+[Unit]
+Description=Start the krutrok render dispatcher when a job is queued
+[Path]
+PathExistsGlob=$STATE/incoming/*.json
+[Install]
+WantedBy=paths.target
+UNIT
+}
+
+init_mirror() {
+  local url=${KRUTROK_REPO_URL:-}
+  if [ -d "$STATE/mirror.git" ]; then
+    [ -z "$url" ] || [ "$(git -C "$STATE/mirror.git" config remote.origin.url)" = "$url" ] \
+      || die "the mirror already points elsewhere; run remove first to change KRUTROK_REPO_URL"
+    return
+  fi
+  [[ $url =~ $REPO_RE ]] || die "set KRUTROK_REPO_URL to https://github.com/OWNER/REPO.git or git@github.com:OWNER/REPO.git"
+  install -d -o "$MIRROR_USER" -g "$MIRROR_USER" -m 0700 "$STATE/mirror.git"
+  local g=(runuser -u "$MIRROR_USER" -- env -i PATH=/usr/bin:/bin HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 git -C "$STATE/mirror.git")
+  "${g[@]}" init --quiet --bare
+  "${g[@]}" remote add origin "$url"
+  "${g[@]}" config transfer.fsckObjects true
+  "${g[@]}" config core.hooksPath /dev/null
+  "${g[@]}" config protocol.allow never
+  "${g[@]}" config protocol.https.allow always
+  "${g[@]}" config protocol.ssh.allow always
+}
+
+write_files() {
+  install -d -o root -g root -m 0755 "$ETC" "$LIB"
+  install -d -o root -g "$MIRROR_USER" -m 0750 "$ETC/mirror"
+  install -m 0644 /dev/stdin "$ETC/mirror/known_hosts" <<<"$GITHUB_HOSTKEY"
+  if [ -e "$ETC/mirror/deploy_key" ]; then
+    [ ! -L "$ETC/mirror/deploy_key" ] && [ "$(stat -c '%U:%G %a' "$ETC/mirror/deploy_key")" = "root:$MIRROR_USER 640" ] \
+      || die "$ETC/mirror/deploy_key must be a plain file, root:$MIRROR_USER, mode 0640"
+  fi
+  local f
+  for f in job.py step.py sandbox.sh mirror.sh; do install -o root -g root -m 0755 "$HERE/$f" "$LIB/$f"; done
+  install -o root -g root -m 0755 "$HERE/dispatch.sh" "$DISPATCH"
+  install -o root -g root -m 0755 "$HERE/krutrok-render" "$CLIENT"
+  install -d -o root -g root -m 0711 "$STATE" "$STATE/cache"
+  install -d -o root -g root -m 0700 "$STATE/spool"
+  install -d -o root -g "$GROUP" -m 1770 "$STATE/incoming"
+  install -d -o root -g "$GROUP" -m 0750 "$STATE/jobs"
+  install -o root -g root -m 0600 /dev/null "$STATE/lock"
+}
+
+case $cmd in toolchain|install|verify|remove) ;; *) die "usage: install.sh toolchain|install|verify|remove" ;; esac
+[ "$(id -u)" = 0 ] || die "run as root: sudo bash deploy/krutrok-render/install.sh $cmd"
+
+case $cmd in
+toolchain)
+  check_host_tools
+  toolchain
+  ;;
+install)
+  check_host_tools
+  check_toolchain
+  make_account "$JOB_USER"
+  make_account "$MIRROR_USER"
+  getent group "$GROUP" >/dev/null || groupadd --system "$GROUP"
+  write_files
+  write_tools
+  write_conf
+  init_mirror
+  write_units
+  systemctl daemon-reload
+  "$DISPATCH" --self-test || die "the self-test failed; the dispatcher is NOT enabled"
+  systemctl enable --now krutrok-render-dispatch.path
+  echo "installed. Submit a job with: sudo krutrok-render submit job.json [patch]"
+  ;;
+verify)
+  check_host_tools
+  check_toolchain
+  check_account "$JOB_USER"
+  check_account "$MIRROR_USER"
+  [ -z "$(getent group "$GROUP" | cut -d: -f4)" ] || echo "note: $GROUP has members: $(getent group "$GROUP" | cut -d: -f4)"
+  "$DISPATCH" --self-test || die "the self-test failed"
+  systemctl is-active --quiet krutrok-render-dispatch.path || die "krutrok-render-dispatch.path is not active"
+  echo "render runner OK"
+  ;;
+remove)
+  systemctl disable --now krutrok-render-dispatch.path 2>/dev/null || true
+  systemctl stop krutrok-render-dispatch.service "$SLICE" 2>/dev/null || true
+  for u in "${UNITS[@]}"; do rm -f -- "${UNIT_DIR:?}/$u"; done
+  systemctl daemon-reload
+  rm -rf -- "${STATE:?}" "${LIB:?}" "${DISPATCH:?}" "${CLIENT:?}" "${ETC:?}/render.conf" "${ETC:?}/tools.json" "${ETC:?}/mirror/known_hosts"
+  rmdir -- "$ETC/mirror" "$ETC" 2>/dev/null || echo "kept $ETC/mirror (it still holds the deploy key)"
+  for u in "$JOB_USER" "$MIRROR_USER"; do if id "$u" >/dev/null 2>&1; then userdel "$u"; fi; done
+  if getent group "$GROUP" >/dev/null; then groupdel "$GROUP"; fi
+  echo "removed. The toolchain in $OPT is kept; delete it with: sudo rm -r $OPT"
+  ;;
+esac
