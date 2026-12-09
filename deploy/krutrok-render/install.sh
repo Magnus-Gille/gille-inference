@@ -28,16 +28,29 @@ cmd=${1:-}
 
 die() { echo "ABORT: $*"; exit 1; }
 
+# Protected paths, as in deploy/claude-op/harden.sh: REQUIRED must exist; OPTIONAL are checked
+# when present and reported when absent.
+REQUIRED_PATHS=(/etc/gille-inference/gateway/gateway.env /etc/gille-inference/gateway
+                /var/lib/gille-inference/gateway/data /home/magnus)
+OPTIONAL_PATHS=(/var/lib/gille-inference/routing /var/lib/gille-inference-accounted
+                /home/magnus/home-server-eval /home/claude-op /etc/claude-op/applied.sha256)
+
 boundary_check() {  # $1 = user. Same contract as docs/m5-onbox-remote-control.md "OS boundary check".
   local u=$1 fail=0 rc out g p
+  sudo -n true || die "sudo is not usable non-interactively; run 'sudo -v' first"
   out=$(sudo -n -l -U "$u" 2>&1) || true
   grep -q "is not allowed to run sudo" <<<"$out" || { echo "$u has a sudoers entry or the check is inconclusive"; fail=1; }
   for g in $(id -nG "$u"); do
     case $g in "$u"|krutrok-render|users) ;; *) echo "$u is in unexpected group $g"; fail=1 ;; esac
   done
-  for p in /etc/gille-inference/gateway/gateway.env /etc/gille-inference/gateway /var/lib/gille-inference/gateway/data \
-           /var/lib/gille-inference/routing /var/lib/gille-inference-accounted /home/magnus /home/claude-op /etc/claude-op/applied.sha256; do
-    sudo -n test -e "$p" || continue
+  for p in "${REQUIRED_PATHS[@]}"; do
+    sudo -n test -e "$p" || { echo "INCONCLUSIVE: required path $p is missing"; fail=1; }
+  done
+  for p in "${REQUIRED_PATHS[@]}" "${OPTIONAL_PATHS[@]}"; do
+    if ! sudo -n test -e "$p"; then
+      case " ${OPTIONAL_PATHS[*]} " in *" $p "*) echo "absent (optional): $p" ;; esac
+      continue
+    fi
     if sudo -n -u "$u" /bin/sh -c 'if test -r "$1" || { test -d "$1" && test -x "$1"; }; then exit 10; else exit 20; fi' _ "$p"; then
       rc=0
     else
@@ -74,7 +87,6 @@ delete table inet krutrok_egress
 table inet krutrok_egress {
   chain out {
     type filter hook output priority 0; policy accept;
-    meta skuid "krutrok" ct state established,related accept
 ${ns_accept}    meta skuid "krutrok" fib daddr type local reject
     meta skuid "krutrok" ip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255 } reject
     meta skuid "krutrok" ip6 daddr { fc00::/7, fe80::/10, ff00::/8 } reject
@@ -116,12 +128,12 @@ verify_egress() {
   tcp_probe root 127.0.0.1 "$BACKEND_PORT" || die "INCONCLUSIVE: backend not listening on 127.0.0.1:$BACKEND_PORT"
   if tcp_probe krutrok 127.0.0.1 "$BACKEND_PORT"; then rc=0; else rc=$?; fi
   [ "$rc" = 20 ] || die "model backend reachable (or probe inconclusive, rc=$rc) as krutrok"
-  ts_ip=$(tailscale ip -4 2>/dev/null | head -n1 || true)
-  if [ -n "$ts_ip" ]; then
-    tcp_probe root "$ts_ip" "$GATEWAY_PORT" || die "INCONCLUSIVE: gateway not reachable at $ts_ip:$GATEWAY_PORT"
-    if tcp_probe krutrok "$ts_ip" "$GATEWAY_PORT"; then rc=0; else rc=$?; fi
-    [ "$rc" = 20 ] || die "gateway reachable (or probe inconclusive, rc=$rc) as krutrok"
-  fi
+  # The gateway listens on the tailnet address; GATEWAY_HOST overrides the lookup.
+  ts_ip=${GATEWAY_HOST:-$(tailscale ip -4 2>/dev/null | head -n1 || true)}
+  [ -n "$ts_ip" ] || die "INCONCLUSIVE: no gateway address (set GATEWAY_HOST)"
+  tcp_probe root "$ts_ip" "$GATEWAY_PORT" || die "INCONCLUSIVE: gateway not reachable at $ts_ip:$GATEWAY_PORT"
+  if tcp_probe krutrok "$ts_ip" "$GATEWAY_PORT"; then rc=0; else rc=$?; fi
+  [ "$rc" = 20 ] || die "gateway reachable (or probe inconclusive, rc=$rc) as krutrok"
   sudo -n -u krutrok curl -fsS --max-time 10 -o /dev/null https://api.github.com/zen \
     || die "krutrok cannot reach GitHub (DNS or egress rule too strict)"
   echo "egress OK for krutrok (internet only)"
@@ -245,12 +257,29 @@ rc)
   verify_egress
   boundary_check krutrok
   sudo test -f /etc/claude-op/rc-settings.json || die "/etc/claude-op/rc-settings.json missing (INFER-540 hardening)"
-  sudo "$PY" -I - /etc/claude-code/managed-settings.json <<'PY' || die "managed settings lack the INFER-540 keys"
+  sudo test -f /etc/claude-code/managed-settings.json && ! sudo test -L /etc/claude-code/managed-settings.json \
+    || die "/etc/claude-code/managed-settings.json must be a regular file"
+  ! sudo test -d /etc/claude-code/managed-settings.d || [ -z "$(sudo ls -A /etc/claude-code/managed-settings.d)" ] \
+    || die "/etc/claude-code/managed-settings.d has drop-ins; review them"
+  # Same required keys and deny set as deploy/claude-op/harden.sh (INFER-540), plus krutrok's home.
+  sudo "$PY" -I - /etc/claude-code/managed-settings.json <<'PY' || die "managed settings lack the INFER-540 keys or deny rules"
 import json, sys
-s = json.load(open(sys.argv[1])); p = s.get('permissions', {})
+s = json.load(open(sys.argv[1])); p = s.get('permissions')
+p = p if isinstance(p, dict) else {}
 ok = s.get('allowManagedPermissionRulesOnly') is True and s.get('allowManagedHooksOnly') is True
 ok = ok and p.get('defaultMode') == 'default' and p.get('disableBypassPermissionsMode') == 'disable'
 ok = ok and p.get('disableAutoMode') == 'disable' and not p.get('allow') and not p.get('ask')
+required = {
+    "Read(//etc/gille-inference/**)", "Edit(//etc/gille-inference/**)",
+    "Read(//var/lib/gille-inference/**)", "Edit(//var/lib/gille-inference/**)",
+    "Read(//var/lib/gille-inference-accounted/**)", "Edit(//var/lib/gille-inference-accounted/**)",
+    "Read(//home/magnus/**)", "Edit(//home/magnus/**)",
+    "Read(**/.env)", "Edit(**/.env)", "Read(**/*.key)", "Edit(**/*.key)",
+    "Read(~/.claude/.credentials.json)", "Edit(~/.claude/.credentials.json)",
+    "Bash(sudo *)", "Bash(curl *127.0.0.1*)", "Bash(curl *localhost*)",
+}
+deny = p.get('deny')
+ok = ok and isinstance(deny, list) and all(type(d) is str for d in deny) and required <= set(deny)
 sys.exit(0 if ok else 1)
 PY
   sudo -n -u krutrok test -x /home/krutrok/.local/bin/claude || die "claude is not installed for krutrok (~/.local/bin/claude)"

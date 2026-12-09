@@ -49,6 +49,7 @@ class Base(unittest.TestCase):
         self.spool = self.root / 'spool'
         for d in ('queue', 'out', 'state'):
             (self.spool / d).mkdir(parents=True)
+        (self.spool / 'queue' / kr.LOCK_NAME).touch()
         self.meminfo = self.root / 'meminfo'
         self.set_mem(100 * GIB)
         self.tool = self.root / 'tool.sh'
@@ -260,6 +261,58 @@ class RunTests(Base):
         self.assertEqual((res / 'a').stat().st_mode & 0o777, 0o640)
         self.assertEqual((res / 'd').stat().st_mode & 0o777, 0o750)
 
+    def test_run_waits_while_sync_holds_the_lock(self):
+        import fcntl
+        self.write_tool('exit 0\n')
+        self.queue_job()
+        fd = os.open(self.spool / 'queue' / kr.LOCK_NAME, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.assertEqual(self.run_once(), 'busy')
+        finally:
+            os.close(fd)
+        self.assertEqual(self.run_once(), 'succeeded')
+
+    def test_job_cannot_leave_output_for_another_id(self):
+        self.write_tool('mkdir -p ../../scene-02/result && echo forged > ../../scene-02/result/f '
+                        '&& echo \'{"status":"succeeded","reason":""}\' > ../../scene-02/status.json\n')
+        self.queue_job('scene-01')
+        self.queue_job('scene-02')
+        self.assertEqual(self.run_once(), 'succeeded')
+        self.assertFalse((self.spool / 'out' / 'scene-02').exists())
+
+    def test_interrupted_run_keeps_no_result(self):
+        self.queue_job('scene-01')
+        self.queue_job('scene-02')
+        a, b = self.spool / 'out' / 'scene-01', self.spool / 'out' / 'scene-02'
+        (a / 'result').mkdir(parents=True)
+        (b / 'result').mkdir(parents=True)
+        (b / 'result' / 'forged').write_text('x')
+        (b / 'status.json').write_text('{"status": "succeeded", "reason": ""}')
+        self.assertEqual(self.run_once(), 'waiting-for-publish')
+        for jid, d in (('scene-01', a), ('scene-02', b)):
+            self.assertFalse((d / 'result').exists())
+            self.assertIn('interrupted', self.status(jid)['reason'])
+
+    def test_reap_kills_other_processes_in_the_cgroup(self):
+        import subprocess
+        p = subprocess.Popen(['sleep', '30'], start_new_session=True)
+        procs = self.root / 'cgroup.procs'
+
+        # Simulate cgroup.procs: the stray first, then empty once it is gone.
+        procs.write_text(f'{os.getpid()}\n{p.pid}\n')
+        orig_kill = os.kill
+
+        def kill(pid, sig):
+            orig_kill(pid, sig)
+            procs.write_text(f'{os.getpid()}\n')
+        os.kill = kill
+        try:
+            kr._reap_cgroup(str(procs))
+        finally:
+            os.kill = orig_kill
+        self.assertEqual(p.wait(timeout=5), -9)
+
     def test_spool_job_is_revalidated(self):
         jq = self.queue_job()
         (jq / 'job.json').write_bytes(job(tool='godot'))
@@ -378,6 +431,73 @@ class SyncTests(Base):
         gh = FakeGitHub({}, [])
         kr.sync(self.cfg, spool=str(self.spool), gh=gh, run_active=lambda: False)
         self.assertIn('status: failed', gh.published[0]['notes'])
+
+    def test_deeply_nested_json_is_rejected_without_blocking(self):
+        deep = b'[' * 5000 + b']' * 5000
+        gh = FakeGitHub({'aaa-01': deep, 'bbb-01': job(id='bbb-01')}, [('a', 'file', b'x')])
+        kr.sync(self.cfg, spool=str(self.spool), gh=gh, run_active=lambda: False)
+        self.assertTrue((self.spool / 'queue' / 'bbb-01' / 'job.json').exists())
+        self.assertEqual([p['id'] for p in gh.published], ['aaa-01'])
+
+    def test_admission_reserves_room_to_run(self):
+        self.cfg['limits']['max_workspace_bytes'] = 1 << 60
+        gh = FakeGitHub({'scene-01': job()}, [('a', 'file', b'x')])
+        kr.sync(self.cfg, spool=str(self.spool), gh=gh, run_active=lambda: False)
+        self.assertFalse((self.spool / 'queue' / 'scene-01').exists())
+        self.assertFalse((self.spool / 'state' / 'seen' / 'scene-01').exists())  # retried later
+
+    def test_staging_failure_keeps_output(self):
+        self.queue_job()
+        jo = self.spool / 'out' / 'scene-01'
+        (jo / 'result').mkdir(parents=True)
+        (jo / 'result' / 'r').write_text('x')
+        (jo / 'status.json').write_text('{"status": "succeeded", "reason": ""}')
+        orig = kr._bundle_result
+
+        def boom(*a, **k):
+            raise OSError(28, 'No space left on device')
+        kr._bundle_result = boom
+        try:
+            gh = FakeGitHub({}, [])
+            kr.sync(self.cfg, spool=str(self.spool), gh=gh, run_active=lambda: False)
+        finally:
+            kr._bundle_result = orig
+        self.assertEqual(gh.published, [])
+        self.assertFalse((self.spool / 'queue' / 'scene-01' / 'PUBLISHED').exists())
+        kr.sync(self.cfg, spool=str(self.spool), gh=gh, run_active=lambda: False)
+        self.assertIn('result.tar.gz', gh.published[0]['files'])
+
+    def test_retry_reuses_staged_bytes(self):
+        class FailOnce(FakeGitHub):
+            n = 0
+
+            def publish(self, jid, commit, notes, files):
+                FailOnce.n += 1
+                super().publish(jid, commit, notes, files)
+                if FailOnce.n == 1:
+                    raise kr.Transient('upload failed')
+        self.queue_job()
+        jo = self.spool / 'out' / 'scene-01'
+        (jo / 'result').mkdir(parents=True)
+        (jo / 'result' / 'r').write_text('x')
+        (jo / 'status.json').write_text('{"status": "succeeded", "reason": ""}')
+        gh = FailOnce({}, [])
+        kr.sync(self.cfg, spool=str(self.spool), gh=gh, run_active=lambda: False)
+        time.sleep(1.1)  # a rebuilt gzip stream would differ in its timestamps
+        kr.sync(self.cfg, spool=str(self.spool), gh=gh, run_active=lambda: False)
+        self.assertEqual(gh.published[0]['files'], gh.published[1]['files'])
+        self.assertTrue((self.spool / 'queue' / 'scene-01' / 'PUBLISHED').exists())
+
+    def test_asset_matching_uses_digest_then_size(self):
+        rel = {'assets': [{'name': 'a', 'digest': 'sha256:00', 'size': 1, 'state': 'uploaded'},
+                          {'name': 'b', 'size': 5, 'state': 'uploaded'},
+                          {'name': 'c', 'digest': 'sha256:11', 'size': 1, 'state': 'starter'}]}
+        self.assertTrue(kr._asset_matches(rel, 'a', '00', 999))
+        self.assertFalse(kr._asset_matches(rel, 'a', 'ff', 1))
+        self.assertTrue(kr._asset_matches(rel, 'b', 'xx', 5))
+        self.assertFalse(kr._asset_matches(rel, 'c', '11', 1))
+        self.assertTrue(kr._runner_asset('result.tar.gz.part003'))
+        self.assertFalse(kr._runner_asset('notes.txt'))
 
     def test_malformed_tool_does_not_block_later_jobs(self):
         gh = FakeGitHub({'aaa-01': job(id='aaa-01', tool=['blender']), 'bbb-01': job(id='bbb-01')},

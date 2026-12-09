@@ -18,6 +18,8 @@ Runbook: docs/krutrok-render-runner.md.
 import argparse
 import base64
 import errno
+import fcntl
+import hashlib
 import json
 import os
 import re
@@ -49,6 +51,7 @@ MAX_ARG_LEN = 1024
 MAX_JOBS_PER_SYNC = 20
 MAX_QUEUE_LISTING = 1000  # the GitHub Contents API returns at most 1,000 directory entries
 LOG_CAP = 5 * MIB
+LOCK_NAME = '.lock'  # in queue/: run holds it for a whole run, sync while it reads finished output
 
 DEFAULT_LIMITS = {
     'max_timeout_minutes': 240,
@@ -117,7 +120,7 @@ def validate_job(raw, cfg, expected_id=None):
         raise Reject('job file is larger than 16 KiB')
     try:
         job = json.loads(raw.decode('utf-8'))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         raise Reject('job file is not valid UTF-8 JSON')
     if not isinstance(job, dict) or set(job) != JOB_KEYS:
         raise Reject(f'job must have exactly the keys {sorted(JOB_KEYS)}')
@@ -291,10 +294,9 @@ class GitHub:
 
     def _release(self, tag):
         try:
-            out = self._run(['release', 'view', tag, '--repo', self.repo,
-                             '--json', 'isDraft,isPrerelease,assets']).stdout
+            out = self._run(['api', f'repos/{self.repo}/releases/tags/{tag}']).stdout
         except subprocess.CalledProcessError as e:
-            if _definitive(e.stderr) or b'release not found' in (e.stderr or b''):
+            if _definitive(e.stderr):
                 return None
             raise Transient('release lookup failed')
         return json.loads(out)
@@ -310,34 +312,66 @@ class GitHub:
         return obj.get('sha') if obj.get('type') == 'commit' else ''
 
     def publish(self, jid, commit, notes, files):
+        """Create or reconcile prerelease render-<id> so that it holds exactly these bytes.
+
+        Assets are compared by SHA-256 digest (size where GitHub reports none); differing or
+        stale runner assets are replaced, a release for another commit is never touched."""
         tag = f'render-{jid}'
-        names = {os.path.basename(f) for f in files}
-        try:
-            self._run(['release', 'create', tag, '--repo', self.repo, '--prerelease',
-                       '--title', f'Render {jid}', '--notes', notes,
-                       *(['--target', commit] if commit else []), *files])
-        except subprocess.CalledProcessError:
-            pass  # reconciled below: an earlier interrupted attempt or a pre-existing release
+        want = {os.path.basename(f): (f, file_sha256(f), os.path.getsize(f)) for f in files}
         rel = self._release(tag)
         if rel is None:
-            raise Transient('release was not created')
+            try:
+                self._run(['release', 'create', tag, '--repo', self.repo, '--prerelease',
+                           '--title', f'Render {jid}', '--notes', notes,
+                           *(['--target', commit] if commit else []), *files])
+            except subprocess.CalledProcessError:
+                pass  # reconciled below
+            rel = self._release(tag)
+            if rel is None:
+                raise Transient('release was not created')
         tag_sha = self._tag_commit(tag)
         if commit and tag_sha not in (None, commit):
             raise Conflict(f'tag {tag} already exists for a different commit')
-        if not rel.get('isPrerelease'):
+        if not rel.get('prerelease'):
             raise Conflict(f'release {tag} exists and is not a runner prerelease')
-        have = {a.get('name') for a in rel.get('assets', [])}
-        if not names <= have:
-            missing = [f for f in files if os.path.basename(f) not in have]
+        for a in rel.get('assets', []):
+            name = a.get('name', '')
+            if name not in want and _runner_asset(name):
+                self._run(['api', '-X', 'DELETE', f'repos/{self.repo}/releases/assets/{a["id"]}'])
+        upload = [path for name, (path, digest, size) in want.items()
+                  if not _asset_matches(rel, name, digest, size)]
+        if upload:
             try:
-                self._run(['release', 'upload', tag, '--repo', self.repo, *missing])
+                self._run(['release', 'upload', tag, '--repo', self.repo, '--clobber', *upload])
             except subprocess.CalledProcessError:
                 raise Transient('asset upload failed')
-        if rel.get('isDraft'):
+        if rel.get('draft'):
             self._run(['release', 'edit', tag, '--repo', self.repo, '--draft=false', '--prerelease'])
         rel = self._release(tag)
-        if rel is None or rel.get('isDraft') or not names <= {a.get('name') for a in rel.get('assets', [])}:
-            raise Transient('release is incomplete after upload')
+        if rel is None or rel.get('draft') or not all(
+                _asset_matches(rel, name, digest, size) for name, (_, digest, size) in want.items()):
+            raise Transient('release does not hold the expected assets yet')
+
+
+def _runner_asset(name):
+    return name in ('status.json', 'log.txt', 'result.tar.gz') or re.fullmatch(r'result\.tar\.gz\.part\d{3}', name) \
+        or re.fullmatch(r'rejected-[a-z0-9-]+\.json', name)
+
+
+def _asset_matches(rel, name, digest, size):
+    for a in rel.get('assets', []):
+        if a.get('name') == name and a.get('state', 'uploaded') == 'uploaded':
+            d = a.get('digest')
+            return d == f'sha256:{digest}' if d else a.get('size') == size
+    return False
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        while chunk := f.read(MIB):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def run_unit_active():
@@ -351,6 +385,7 @@ def sync(cfg, spool=SPOOL, gh=None, run_active=run_unit_active):
     queue, out, state = (os.path.join(spool, d) for d in ('queue', 'out', 'state'))
     seen = os.path.join(state, 'seen')
     os.makedirs(seen, exist_ok=True)
+    _ensure_lock(queue)
     publish_finished(cfg, gh, queue, out, state, run_active)
     cleanup(queue, out)
     fetched = 0
@@ -367,7 +402,10 @@ def sync(cfg, spool=SPOOL, gh=None, run_active=run_unit_active):
         tar_path = os.path.join(state, f'{jid}.tar.gz')
         try:
             job = validate_job(gh.job_file(cfg['queue_branch'], jid), cfg, expected_id=jid)
-            need = lim['max_source_bytes'] + lim['max_extracted_bytes'] + lim['spool_reserve_bytes']
+            # Keep room for this source and for running and publishing one job, so accepted
+            # sources can never leave the spool too full for any of them to run.
+            need = (lim['max_source_bytes'] + lim['max_extracted_bytes'] + lim['max_workspace_bytes']
+                    + lim['max_output_bytes'] + 2 * lim['spool_reserve_bytes'])
             if free_disk(spool) < need:
                 raise Transient('spool is full')
             shutil.rmtree(stage, ignore_errors=True)
@@ -394,7 +432,8 @@ def sync(cfg, spool=SPOOL, gh=None, run_active=run_unit_active):
 def publish_finished(cfg, gh, queue, out, state, run_active):
     """Publish decided jobs. Everything under out/ was written by job code and is untrusted:
     it is read only through O_NOFOLLOW descriptors into copies this identity owns, and only
-    while the run unit is inactive, so no job process exists that could still change it."""
+    while this process holds the queue lock that the run unit holds for a whole run, so no job
+    process exists that could still change it."""
     for name in sorted(os.listdir(state)):
         if name.startswith('rejected-') and name.endswith('.json'):
             jid = name[len('rejected-'):-5]
@@ -411,6 +450,23 @@ def publish_finished(cfg, gh, queue, out, state, run_active):
             os.unlink(path)
     if run_active():
         return
+    lock = os.open(os.path.join(queue, LOCK_NAME), os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return  # a run is in progress
+        _publish_outputs(cfg, gh, queue, out, state)
+    finally:
+        os.close(lock)
+
+
+def _ensure_lock(queue):
+    fd = os.open(os.path.join(queue, LOCK_NAME), os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o640)
+    os.close(fd)
+
+
+def _publish_outputs(cfg, gh, queue, out, state):
     for jid in sorted(os.listdir(queue)):
         jq = os.path.join(queue, jid)
         if not ID_RE.match(jid) or os.path.exists(os.path.join(jq, 'PUBLISHED')) \
@@ -441,41 +497,54 @@ def publish_finished(cfg, gh, queue, out, state, run_active):
 
 
 def _publish_one(cfg, gh, jid, commit, dfd, raw, state):
+    """Stage the assets once and keep them until the release is verified, so a retry uploads the
+    same bytes. Staging failures (for example ENOSPC) are transient and keep the output."""
     lim = cfg['limits']
-    status = _sanitize_status(raw)
     stage = os.path.join(state, f'publish-{jid}')
-    shutil.rmtree(stage, ignore_errors=True)
-    os.makedirs(stage, mode=0o700)
-    try:
-        write_json_atomic(os.path.join(stage, 'status.json'), {'id': jid, 'commit': commit, **status})
-        files = [os.path.join(stage, 'status.json')]
-        logdata = _read_regular(dfd, 'log.txt', LOG_CAP, truncate=True)
-        if logdata is not None:
-            with open(os.path.join(stage, 'log.txt'), 'wb') as f:
-                f.write(logdata)
-            files.append(os.path.join(stage, 'log.txt'))
-        note = ''
-        try:
-            parts, unreadable = _bundle_result(dfd, os.path.join(stage, 'result.tar.gz'),
-                                               lim['max_output_bytes'], lim['asset_part_bytes'])
-            files += parts
-            if unreadable:
-                note = f'\nresult INCOMPLETE: {unreadable} file(s) could not be read'
-        except Reject as r:
-            note = f'\nresult not published: {r}'
-        except OSError as e:
-            note = f'\nresult not published: {os.strerror(e.errno) if e.errno else "read error"}'
-        try:
-            gh.publish(jid, commit, f'status: {status["status"]}\nreason: {status["reason"]}{note}', files)
-        except Transient as t:
-            log(f'{jid}: {t}; retrying on a later sync')
-            return None
-        except Conflict as c:
-            log(f'{jid}: {c}; output discarded without publishing')
-            return 'conflict'
-        return 'published'
-    finally:
+    manifest = os.path.join(stage, 'MANIFEST.json')
+    if not os.path.isfile(manifest):
         shutil.rmtree(stage, ignore_errors=True)
+        os.makedirs(stage, mode=0o700)
+        try:
+            status = _sanitize_status(raw)
+            write_json_atomic(os.path.join(stage, 'status.json'), {'id': jid, 'commit': commit, **status})
+            names = ['status.json']
+            logdata = _read_regular(dfd, 'log.txt', LOG_CAP, truncate=True)
+            if logdata is not None:
+                with open(os.path.join(stage, 'log.txt'), 'wb') as f:
+                    f.write(logdata)
+                names.append('log.txt')
+            note = ''
+            try:
+                parts, unreadable = _bundle_result(dfd, os.path.join(stage, 'result.tar.gz'),
+                                                   lim['max_output_bytes'], lim['asset_part_bytes'])
+                names += [os.path.basename(p) for p in parts]
+                if unreadable:
+                    note = f'\nresult INCOMPLETE: {unreadable} file(s) could not be read'
+            except Reject as r:
+                for n in os.listdir(stage):
+                    if n.startswith('result.tar.gz'):
+                        os.unlink(os.path.join(stage, n))
+                note = f'\nresult not published: {r}'
+            notes = f'status: {status["status"]}\nreason: {status["reason"]}{note}'
+            write_json_atomic(manifest, {'names': names, 'notes': notes})
+        except OSError as e:
+            shutil.rmtree(stage, ignore_errors=True)
+            log(f'{jid}: staging failed ({os.strerror(e.errno) if e.errno else e}); retrying on a later sync')
+            return None
+    with open(manifest, encoding='utf-8') as f:
+        m = json.load(f)
+    try:
+        gh.publish(jid, commit, m['notes'], [os.path.join(stage, n) for n in m['names']])
+    except Transient as t:
+        log(f'{jid}: {t}; retrying on a later sync')
+        return None
+    except Conflict as c:
+        log(f'{jid}: {c}; output discarded without publishing')
+        shutil.rmtree(stage, ignore_errors=True)
+        return 'conflict'
+    shutil.rmtree(stage, ignore_errors=True)
+    return 'published'
 
 
 def _drop_source(jq):
@@ -540,12 +609,15 @@ def _bundle_result(dfd, bundle, cap, part_bytes):
         os.close(rfd)
     if os.path.getsize(bundle) <= part_bytes:
         return [bundle], counts['unreadable']
-    parts = []
+    parts, size = [], os.path.getsize(bundle)
     with open(bundle, 'rb') as src:
-        while chunk := src.read(part_bytes):
+        while src.tell() < size:
             part = f'{bundle}.part{len(parts):03d}'
+            left = part_bytes
             with open(part, 'wb') as f:
-                f.write(chunk)
+                while left and (chunk := src.read(min(MIB, left))):
+                    f.write(chunk)
+                    left -= len(chunk)
             parts.append(part)
     os.unlink(bundle)
     return parts, counts['unreadable']
@@ -600,9 +672,24 @@ def cleanup(queue, out):
 
 # ---------------------------------------------------------------- run (krutrok-job, sandboxed)
 
-def run(cfg, spool=SPOOL, meminfo='/proc/meminfo', poll_seconds=2.0, now=time.time):
+def run(cfg, spool=SPOOL, meminfo='/proc/meminfo', poll_seconds=2.0, now=time.time, cgroup_procs=None):
     queue, out = os.path.join(spool, 'queue'), os.path.join(spool, 'out')
-    pending = False
+    try:
+        lock = os.open(os.path.join(queue, LOCK_NAME), os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return 'no-lock'  # sync creates the lock file; nothing has been fetched yet
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 'busy'  # sync is reading finished output
+        return _run_locked(cfg, queue, out, meminfo, poll_seconds, now, cgroup_procs)
+    finally:
+        os.close(lock)
+
+
+def _run_locked(cfg, queue, out, meminfo, poll_seconds, now, cgroup_procs):
+    pending, interrupted = [], False
     for jid in sorted(os.listdir(out)):
         jo = os.path.join(out, jid)
         if os.path.islink(jo) or not os.path.isdir(jo):
@@ -610,23 +697,49 @@ def run(cfg, spool=SPOOL, meminfo='/proc/meminfo', poll_seconds=2.0, now=time.ti
         elif not os.path.isdir(os.path.join(queue, jid)) or os.path.exists(os.path.join(queue, jid, 'PUBLISHED')):
             shutil.rmtree(jo, ignore_errors=True)
         else:
-            pending = True
-            if not os.path.exists(os.path.join(jo, 'status.json')):
-                shutil.rmtree(os.path.join(jo, 'work'), ignore_errors=True)
-                _status(jo, jid, 'failed', 'run was interrupted (host restart or unit stop)')
+            pending.append(jid)
+            interrupted |= not os.path.exists(os.path.join(jo, 'status.json'))
+    if interrupted:
+        # A run ended without its final cleanup, so job code may have written into any of these
+        # directories: keep no result from them, only a failure record.
+        for jid in pending:
+            jo = os.path.join(out, jid)
+            for name in os.listdir(jo):
+                p = os.path.join(jo, name)
+                shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) and not os.path.islink(p) else os.unlink(p)
+            _status(jo, jid, 'failed', 'run was interrupted (host restart or unit stop)')
     if pending:
-        # One job's files at a time: a job never shares the writable spool with another job's
-        # unpublished output, so it cannot alter or forge another job's result.
+        # One job's files at a time: the next job starts only after this output is published.
         return 'waiting-for-publish'
     for jid in sorted(os.listdir(queue)):
         jq = os.path.join(queue, jid)
         if ID_RE.match(jid) and os.path.isfile(os.path.join(jq, 'job.json')) \
                 and not os.path.exists(os.path.join(jq, 'PUBLISHED')):
-            return run_one(cfg, jid, jq, os.path.join(out, jid), meminfo, poll_seconds, now)
+            return run_one(cfg, jid, jq, os.path.join(out, jid), meminfo, poll_seconds, now, cgroup_procs)
     return None
 
 
-def run_one(cfg, jid, jq, jo, meminfo, poll_seconds, now):
+def _reap_cgroup(cgroup_procs):
+    """Kill every other process in this unit's cgroup (they all run as this identity), so no job
+    process survives into the completion step. Without a readable cgroup.procs (tests) it is a no-op."""
+    if not cgroup_procs or not os.path.exists(cgroup_procs):
+        return
+    me = os.getpid()
+    for _ in range(1000):
+        with open(cgroup_procs, encoding='ascii') as f:
+            others = [int(x) for x in f.read().split() if int(x) != me]
+        if not others:
+            return
+        for pid in others:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        time.sleep(0.05)
+    raise SystemExit('could not stop all job processes')
+
+
+def run_one(cfg, jid, jq, jo, meminfo, poll_seconds, now, cgroup_procs=None):
     lim = cfg['limits']
     with open(os.path.join(jq, 'job.json'), 'rb') as f:
         job = validate_job(f.read(), cfg, expected_id=jid)  # re-validate: the spool is not trusted
@@ -670,6 +783,13 @@ def run_one(cfg, jid, jq, jo, meminfo, poll_seconds, now):
                 break
     if p is not None and p.poll() is None:
         _kill_group(p)
+    _reap_cgroup(cgroup_procs)
+    # No job process is left. Remove anything the job created outside its own directory.
+    out = os.path.dirname(jo)
+    for other in os.listdir(out):
+        if other != jid:
+            po = os.path.join(out, other)
+            shutil.rmtree(po, ignore_errors=True) if os.path.isdir(po) and not os.path.islink(po) else os.unlink(po)
     shutil.rmtree(work, ignore_errors=True)
     _normalize(result)
     if reason is None and tree_bytes(result) > lim['max_output_bytes']:
@@ -824,7 +944,8 @@ def main(argv=None):
     if a.command == 'sync':
         sync(cfg)
     else:
-        print(run(cfg) or 'idle')
+        cg = _own_cgroup()
+        print(run(cfg, cgroup_procs=os.path.join('/sys/fs/cgroup', cg.lstrip('/'), 'cgroup.procs')) or 'idle')
 
 
 if __name__ == '__main__':

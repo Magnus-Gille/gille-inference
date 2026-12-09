@@ -16,9 +16,9 @@ Code managed settings.** Instead:
    limits.
 2. **Interactive work as `krutrok`** stays possible under the same approval policy as `claude-op`
    (every non-read-only command waits for the owner), optionally through a Remote Control server
-   the krutrok project can open sessions on. Before that, `krutrok` gets an egress rule: internet
-   and DNS only. The 2026-12-09 audit found `krutrok` without any such rule, able to reach the model
-   backend directly, around gateway admission and the GPU lease.
+   the krutrok project can open sessions on. Before that, `krutrok` must have an egress rule:
+   internet and the configured DNS resolvers only, so it can never reach the model backend around
+   gateway admission and the GPU lease, the gateway itself, or other hosts on the LAN or tailnet.
 
 `/etc/claude-code/managed-settings.json` (managed-only rules and hooks, auto and bypass modes
 disabled, deny rules) stays exactly as INFER-540 installed it.
@@ -44,7 +44,16 @@ disabled, deny rules) stays exactly as INFER-540 installed it.
   the run unit is inactive, only through `O_NOFOLLOW` descriptors, never follows links, caps sizes,
   takes the commit from its own record and sanitizes the status before it builds release notes.
 - At most one job's files exist in the writable output spool at a time: the next job starts only
-  after the previous result is published, so a job cannot alter or forge another job's result.
+  after the previous result is published. When a job ends, the runner kills every remaining
+  process in the unit's cgroup and then deletes anything the job created outside its own output
+  directory, before it writes the completion record. If a run ends without that step (host restart,
+  unit stop), the next run keeps no result from any unpublished directory, only a failure record.
+- The run holds a lock in the queue directory for its whole duration, and sync reads finished
+  output only while it holds the same lock, so output never changes while it is being published.
+- Publication stages the assets once and keeps them until GitHub reports every asset with the
+  same SHA-256 digest; a retry uploads the same bytes, stale runner assets are replaced, and a
+  release for another commit is never touched. Staging failures (for example a full spool) keep the
+  output for a later retry.
 - Nothing in the runner talks to the gateway, the model backend, the GPU lease or Claude Code.
 
 ## How it works
@@ -53,7 +62,7 @@ disabled, deny rules) stays exactly as INFER-540 installed it.
 | --- | --- | --- | --- |
 | `krutrok-render-sync` (every 5 min) | `krutrok` (fine-grained token for `Magnus-Gille/krutrok` only) | Lists `render-jobs/*.json` on the queue branch, validates each new id once, downloads the commit tarball, extracts regular files only, publishes finished or rejected jobs as prerelease `render-<id>`, cleans up | Unit IP filter denies loopback, link-local, private LANs and the tailnet (only the configured DNS resolvers are allowed), on top of the `krutrok` egress rule; home read-only; gateway, owner and `claude-op` paths inaccessible; 1 GiB memory |
 | `krutrok-render-run` (every minute) | `krutrok-job` (system user, no home, no shell, no token) | Runs at most one queued job with Blender (`--background`) or Godot (`--headless`) | `RestrictAddressFamilies=none` (no IP and no Unix sockets) and a private `/run`; `PrivateDevices` (no `/dev/dri`, `/dev/kfd`: CPU only); `ProtectHome=yes`; read-only system; writes only to the output spool; 4 GiB tmpfs `/tmp`; `MemoryMax=12G`, swap 0, `OOMScoreAdjust=1000`; `CPUWeight=idle`, idle I/O; 255 min hard stop |
-| `krutrok-egress` (boot) | root | Loads the nftables rule for `krutrok`: DNS to the configured resolvers, otherwise only non-local, non-private destinations | |
+| `krutrok-egress` (boot) | root | Loads the nftables rule for `krutrok`: DNS to the configured resolvers, otherwise only non-local, non-private destinations, for new and existing connections alike | `krutrok-render-sync` requires it |
 
 Before anything else each command runs a **selfcheck** and refuses to run unless it is inside its
 own unit, not root, and the protected paths are inaccessible. `run` additionally requires that no
@@ -63,7 +72,8 @@ loopback connect is blocked by the unit IP filter (unfiltered loopback always an
 
 The spool (`/var/lib/krutrok-render`) is its own 64 GiB ext4 image, so job output can never fill
 the host disk. Inside it, the watchdog stops a job whose whole workspace (copy of the source,
-intermediates, result, log) exceeds 16 GiB, and nothing is fetched or run without room for it.
+intermediates, result, log) exceeds 16 GiB. A source is fetched only if the spool still has room
+for it plus one run and its publication, so accepted sources can never block every run.
 
 ### Protecting inference
 
@@ -110,7 +120,8 @@ Owner steps, from a checkout of an accepted commit on the M5, in this order. Not
 gateway, a model, the GPU, a container or a Claude Code setting.
 
 1. Stop any Claude Code process running as `krutrok`, then load the egress rule and verify it
-   (backend and gateway refused as `krutrok`, GitHub reachable):
+   (backend and gateway refused as `krutrok`, GitHub reachable; set `GATEWAY_HOST` if
+   `tailscale ip -4` does not give the gateway address):
    ```sh
    bash deploy/krutrok-render/install.sh egress
    ```
@@ -126,7 +137,8 @@ gateway, a model, the GPU, a container or a Claude Code setting.
    ```
 4. Optional: a Remote Control server as `krutrok`, so the krutrok project can open sessions on
    demand. Sessions run in worktrees of `RC_DIR` (default `/home/krutrok/work`, a git checkout)
-   and every non-read-only command waits for the owner's approval:
+   and every non-read-only command waits for the owner's approval. It refuses to start unless the
+   managed settings carry the INFER-540 keys and deny rules:
    ```sh
    bash deploy/krutrok-render/install.sh rc
    ```
@@ -143,6 +155,9 @@ server with `sudo systemctl disable --now claude-rc-krutrok`.
 - Code in a job can use up to 12 GiB RAM, CPU at idle priority and the spool filesystem for up to
   four hours, and can read world-readable files on the host. It cannot reach the network, Unix
   sockets, the GPU, home directories or the gateway state.
+- Jobs from the same repository share one identity. A job cannot touch another job's published
+  or pending result (see the trust model), but isolation between jobs is not a security boundary:
+  everyone who can submit a job can already change what any other job renders.
 - A kernel or systemd sandbox escape is out of scope; keep the host patched.
 - The `krutrok` token is readable by the sync unit, which never executes job content, and by
   interactive `krutrok` sessions, which run under the owner's per-command approval.
