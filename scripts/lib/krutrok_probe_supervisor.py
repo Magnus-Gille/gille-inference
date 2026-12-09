@@ -24,7 +24,9 @@ HOST_WITNESS = "/var/lib/gille-gpu-recovery"
 HOST_STAGE = "/run/krutrok-gpu-accounting"
 BOOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 ID = re.compile(r"[0-9a-f]{32}")
-RESERVE_NS = 11_000_000_000  # Eight seconds of work plus the unit's three-second stop budget.
+WORK_NS = 8_000_000_000
+STOP_NS = 3_000_000_000
+RESERVE_NS = WORK_NS + STOP_NS
 
 
 class ProbeRefused(RuntimeError):

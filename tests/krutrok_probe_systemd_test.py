@@ -35,6 +35,9 @@ class FakeSystemd:
         self.runtime_isolated = True
         self.device_policy_approved = True
         self.device_refresh_ns = 0
+        self.fail_observation = False
+        self.replace_slice_on_observation = False
+        self.release = None
 
     def state(self, unit):
         return self.units[unit]
@@ -83,6 +86,18 @@ class FakeSystemd:
         self.events.append("runtime-isolation")
         if not self.runtime_isolated:
             raise ProbeRefused("prepared process isolation could not be verified")
+        return "61234"
+
+    def observe_result(self, process, uid, deadline):
+        self.events.append("sample")
+        if ((process.invocation, process.pid, uid, deadline) != (INVOCATION, 812, "61234", 27_000_000_000)
+                or self.release.read_bytes() != f"{INVOCATION}\n{DEADLINE}\n".encode()):
+            raise AssertionError("probe observation was not bound to the identity and release")
+        if self.replace_slice_on_observation:
+            self.slice = Identity(14, 999)
+        if self.fail_observation:
+            raise ProbeRefused("complete probe result did not arrive in the fixture")
+        return 32 * 1024 * 1024
 
     @contextmanager
     def verified_devices(self, process):
@@ -138,13 +153,6 @@ class ProtectedHost:
         if self.failure == "policy-after-lease":
             self.case.io.device_policy_approved = False
 
-    def observe_probe(self, invocation):
-        self.case.assertEqual(self.case.release.read_bytes(), f"{invocation}\n{DEADLINE}\n".encode())
-        self.case.io.events.append("sample")
-        if self.failure == "slice":
-            self.case.io.slice = Identity(14, 999)
-        return 32 * 1024 * 1024
-
     def verify_restoration(self):
         self.case.io.events.append("restoration")
 
@@ -166,8 +174,10 @@ class SystemdProbeTest(unittest.TestCase):
         self.witness.chmod(0o644)
         self.release = self.stage / "release"
         self.io = FakeSystemd()
+        self.io.release = self.release
 
     def simulate(self, failure=None):
+        self.io.replace_slice_on_observation = failure == "slice"
         operations = SystemdProbeOperations(self.io, ProtectedHost(self, failure), DEADLINE)
         try:
             with locked_gate(self.witness_dir, self.stage, BOOT, owner_uid=os.geteuid(),
@@ -195,6 +205,15 @@ class SystemdProbeTest(unittest.TestCase):
         self.assertNotIn("sample", self.io.events)
         self.assertIn(("kill", 123), self.io.events)
         self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
+
+    def test_missing_result_only_reopens_after_independent_stop_and_restoration(self):
+        self.io.fail_observation = True
+        with self.assertRaisesRegex(ProbeRefused, "complete probe result"):
+            self.simulate()
+        self.assertIn(("kill", 123), self.io.events)
+        self.assertEqual(self.io.events[-3:], ["restoration", "release-window", ("close-fd", 123)])
+        self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
+        self.assertFalse(self.release.exists())
 
     def test_lease_loss_refuses_release_but_proves_stop(self):
         with self.assertRaisesRegex(ProbeRefused, "lease no longer owned"):

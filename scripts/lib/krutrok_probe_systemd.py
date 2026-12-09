@@ -24,7 +24,8 @@ from typing import Protocol
 from .accounted_host_io import PinnedDirectory, boottime_ns
 from .krutrok_probe_device import BPFTOOL, verify_device_policy, verify_device_snapshot
 from .krutrok_probe_isolation import verify_probe_isolation
-from .krutrok_probe_supervisor import HOST_STAGE, ID, RESERVE_NS, ProbeRefused, supervise_probe
+from .krutrok_probe_result import observe_probe_result
+from .krutrok_probe_supervisor import HOST_STAGE, ID, RESERVE_NS, STOP_NS, ProbeRefused, supervise_probe
 
 SERVICE = "krutrok-gpu-accounting.service"
 SLICE = "krrenderprobe.slice"
@@ -247,7 +248,10 @@ class LinuxProbeIO:
         return result.stdout
 
     def verify_isolation(self, process, deadline):
-        verify_probe_isolation(self, process, SERVICE, deadline)
+        return verify_probe_isolation(self, process, SERVICE, deadline)
+
+    def observe_result(self, process, uid, deadline):
+        return observe_probe_result(self, process, SERVICE, uid, deadline)
 
     @contextmanager
     def verified_devices(self, process):
@@ -337,7 +341,6 @@ class ProtectedProbeHost(Protocol):
     def verify_window_and_host(self) -> None: ...
     def verify_effective_isolation(self, process: PreparedProbe) -> None: ...
     def verify_owned_window(self) -> None: ...
-    def observe_probe(self, invocation: str) -> object: ...
     def verify_restoration(self) -> None: ...
     def release_window_and_verify(self) -> None: ...
 
@@ -352,6 +355,7 @@ class SystemdProbeOperations:
         self.activation = None
         self.service_uncertain = False
         self.process = None
+        self.observed_uid = None
 
     def verify_window_and_host(self):
         self.host.verify_window_and_host()
@@ -440,7 +444,7 @@ class SystemdProbeOperations:
             }
             if self.io.verifier("verify-prepared-service", *self.slice.args(), *process.cgroup.args(), str(process.pid)) != expected:
                 raise ProbeRefused("prepared cgroup receipt did not match the supervised process")
-            self.io.verify_isolation(process, self.deadline_ns - RESERVE_NS)
+            self.observed_uid = self.io.verify_isolation(process, self.deadline_ns - RESERVE_NS)
             self.host.verify_effective_isolation(process)
             if self.io.artifacts() != self.approved_files:
                 raise ProbeRefused("approved artifacts changed while the probe was prepared")
@@ -455,7 +459,10 @@ class SystemdProbeOperations:
                         raise ProbeRefused("final device revalidation exceeded the release budget")
 
     def observe_probe(self, invocation):
-        return self.host.observe_probe(invocation)
+        process = self.process
+        if process is None or process.invocation != invocation or self.observed_uid is None:
+            raise ProbeRefused("probe result identity has not been verified")
+        return self.io.observe_result(process, self.observed_uid, self.deadline_ns - STOP_NS)
 
     def _service_idle(self):
         state = self.io.state(SERVICE)
@@ -472,7 +479,7 @@ class SystemdProbeOperations:
             raise ProbeRefused("refusing to stop an unowned invocation")
         if process is not None and self.io.alive(process.pidfd):
             self.io.kill(process.pidfd)  # Bound descriptor, never a PID number or a foreign job.
-        deadline = min(self.deadline_ns, self.io.clock() + 3_000_000_000)
+        deadline = min(self.deadline_ns, self.io.clock() + STOP_NS)
         with self.io.until(deadline):
             if self.slice is None:
                 if (self.io.state(SERVICE) != self.original_service or self.io.state(SLICE) != self.original_slice

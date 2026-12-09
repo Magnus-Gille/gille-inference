@@ -117,11 +117,17 @@ restoration has been verified. A malformed or lost acknowledgement does not auth
 The approved launcher and concrete protected host measurements must still be wired and verified
 against the evaluation envelope before activation.
 
-The probe emits separate JSON lines for pre-driver, before allocation, allocated and after
-release. Compare the allocated sample with before allocation. The `ramBytes` counter is for
-the probe cgroup. The `dmemVramBytes` counter is scoped to the VRAM region when available.
+The probe emits separate JSON records for pre-driver, before allocation, allocation, allocated,
+and after release. It emits a completion record only after successful cleanup and the final
+sample. The supervisor reads only the current boot and the verified unit, invocation, PID and
+UID's journal stream. It accepts the fixed sequence, an exact 32 MiB allocation, zero OOM events
+and bounded counters. It reserves three seconds for stop verification and fails the measurement
+if the journal evidence is missing, malformed, late or ambiguous. The independent stop and
+restoration checks apply whether the measurement succeeds or fails.
+
+Compare the allocated sample with before allocation. The `ramBytes` counter is for the probe
+cgroup. The `dmemVramBytes` counter is scoped to the VRAM region when available.
 The `deviceGttBytes` counter is device-wide and concurrent activity makes its delta inconclusive.
-A missing after-release sample requires an independent stop check.
 
 This measures accounting for this allocation path. Rendering eligibility still needs an enforced
 budget for the actual renderer, model-memory isolation, and a verified recovery path. An increase

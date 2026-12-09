@@ -406,5 +406,6 @@ done:
     if (device != VK_NULL_HANDLE) vkDestroyDevice(device, NULL);
     if (instance != VK_NULL_HANDLE) vkDestroyInstance(instance, NULL);
     if (!sample("afterRelease")) status = 1;
+    if (status == 0 && (puts("{\"complete\":true}") == EOF || fflush(stdout) != 0)) status = 1;
     return status;
 }

@@ -75,7 +75,6 @@ class WindowControl:
 class ProtectedHostEvidence(Protocol):
     def verify_host_preflight(self) -> None: ...
     def verify_effective_isolation(self, process: PreparedProbe) -> None: ...
-    def observe_probe(self, invocation: str) -> object: ...
     def verify_restoration(self) -> None: ...
 
 
@@ -93,9 +92,6 @@ class GatewayBoundProbeHost:
 
     def verify_owned_window(self):
         self.control.exchange(b"verify-release")
-
-    def observe_probe(self, invocation):
-        return self.host.observe_probe(invocation)
 
     def verify_restoration(self):
         self.host.verify_restoration()

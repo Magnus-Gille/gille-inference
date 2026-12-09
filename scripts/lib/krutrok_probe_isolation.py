@@ -69,6 +69,12 @@ def verify_process_status(raw, expected_render_gid):
     return fields["Uid"][0]
 
 
+def probe_journal_argv(process, service, uid, lines):
+    return [JOURNALCTL, "-b", "--no-pager", "--quiet", "-o", "cat", "-n", str(lines),
+            "_TRANSPORT=stdout", f"_SYSTEMD_UNIT={service}",
+            f"_SYSTEMD_INVOCATION_ID={process.invocation}", f"_PID={process.pid}", f"_UID={uid}"]
+
+
 def verify_probe_isolation(io, process, service, deadline):
     if not io.alive(process.pidfd):
         raise ProbeRefused("prepared probe exited before isolation verification")
@@ -80,9 +86,7 @@ def verify_probe_isolation(io, process, service, deadline):
     except (OSError, UnicodeError) as error:
         raise ProbeRefused("prepared probe isolation evidence could not be read") from error
 
-    argv = [JOURNALCTL, "-b", "--no-pager", "--quiet", "-o", "cat", "-n", "2",
-            f"_SYSTEMD_UNIT={service}", f"_SYSTEMD_INVOCATION_ID={process.invocation}",
-            f"_PID={process.pid}", f"_UID={uid}"]
+    argv = probe_journal_argv(process, service, uid, 2)
     # The binary can exec before journald receives its first line.
     proof_deadline = min(deadline, io.clock() + 1_000_000_000)
     with io.until(proof_deadline):
@@ -91,7 +95,7 @@ def verify_probe_isolation(io, process, service, deadline):
             if proof == SYSCALL_PROOF and io.clock() < proof_deadline:
                 if not io.alive(process.pidfd):
                     raise ProbeRefused("prepared probe exited during isolation verification")
-                return
+                return uid
             if proof:
                 break
             io.sleep(0.025)
