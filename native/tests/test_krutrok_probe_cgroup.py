@@ -30,12 +30,30 @@ def ready_check(verifier, original, process, check=True):
                    str(st.st_dev), str(st.st_ino), process, check=check)
 
 
+def require_unused_unit(name):
+    expected = {
+        "LoadState": "loaded" if name == SLICE else "not-found",
+        "ActiveState": "inactive",
+        "SubState": "dead",
+        "FragmentPath": "",
+        "SourcePath": "",
+        "DropInPaths": "",
+        "UnitFileState": "",
+        "Transient": "no",
+        "ControlGroup": "",
+        "Job": "",
+    }
+    status = command("systemctl", "show", name, *(f"--property={key}" for key in expected))
+    actual = dict(line.split("=", 1) for line in status.stdout.splitlines())
+    if actual != expected:
+        raise RuntimeError(f"refusing to reuse {name}: {actual}")
+
+
 def run(verifier):
-    # The fixture runs only inert sleeps, even when the real probe is available.
+    # systemd may synthesize a loaded slice from its name alone. Require
+    # every unit to be inactive and have no existing configuration or cgroup.
     for name in (SLICE, PROBE, SIBLING):
-        status = command("systemctl", "show", name, "-p", "LoadState", "--value", check=False)
-        if status.stdout.strip() != "not-found":
-            raise RuntimeError(f"refusing to reuse {name}")
+        require_unused_unit(name)
     assert not CGROUP.exists()
     with SLICE_FILE.open("x") as handle:
         handle.write("[Slice]\n")
