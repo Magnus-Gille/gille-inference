@@ -118,7 +118,7 @@ function classifyEnvelopeParseError(error: z.ZodError): ExposureReceiptRejection
   const fingerprintVersionIssue = issues.find((issue) => issue.path.length === 1 && issue.path[0] === "fingerprintVersion");
   if (fingerprintVersionIssue) return rejected("unsupported-fingerprint-version", fingerprintVersionIssue.message);
 
-  const tokenViolation = issues.find((issue) => issue.code === "invalid_string");
+  const tokenViolation = issues.find((issue) => issue.code === "invalid_format");
   if (tokenViolation) {
     return rejected(
       "non-content-blind",
