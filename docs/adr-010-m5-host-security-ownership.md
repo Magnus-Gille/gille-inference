@@ -15,20 +15,13 @@ Control server for operator work, service accounts for other projects, and reque
 projects' agents to run their own work there. Each project's agent sees only its own goal, so
 each one is tempted to make "just this one" host change for itself.
 
-On 2026-12-09 a read-only audit found two sessions that had been started by hand outside the
-hardened path:
-
-- an interactive Claude Code session started as another project's service account
-  (`sudo -i -u <account>`), with no loopback firewall rule for that account, user settings that
-  asked for `bypassPermissions`, and network reach to the model backend around the gateway;
-- a `claude remote-control` server started by hand as the operator account, without the
-  root-owned `--settings` file and without the firewall precondition that the supervised unit
-  checks before it starts.
-
-Both were stopped the same day. Neither was malicious, and each was locally reasonable. Together
-they bypassed gateway admission, the GPU lease, the managed approval policy and the reviewed
-install path. The cause was not a missing control but a missing owner: nobody was accountable for
-the host as a whole, so nobody was asked.
+A review of the host found agent sessions that had been started by hand outside the hardened
+path: one run interactively under another project's service account, and one Remote Control server
+started without the controls that the supervised unit enforces. Each was locally reasonable for
+the person or agent that started it. Together they could bypass gateway admission, the GPU lease,
+the managed approval policy and the reviewed install path. The cause was not a missing control but
+a missing owner: nobody was accountable for the host as a whole, so nobody was asked. (The
+incident record itself is kept in the private operations tracker, not in this public repository.)
 
 ## Decision
 
@@ -38,9 +31,11 @@ the host as a whole, so nobody was asked.
    the model backend and its access paths, and the GPU lease. The project owner keeps final
    authority; this project's L1 sessions act for the owner and are accountable for the design.
 
-2. **Change control.** Anyone else who wants anything changed on the M5 (another project, its
-   agents, Hugin, a scheduled job, or a human's helper agent working in another repository) files
-   an `INFER` ticket in Plane (`from:<repo>`) and does not make the change directly. "Anything"
+2. **Change control.** Every host change has an `INFER` ticket before it is made, including
+   changes this project initiates itself (for example updating a systemd timer). Anyone else who
+   wants anything changed on the M5 (another project, its agents, Hugin, a scheduled job, or a
+   human's helper agent working in another repository) files that ticket (`from:<repo>`) and does
+   not make the change directly. "Anything"
    includes starting a persistent or interactive process, an agent session, a Remote Control
    server, a new account, unit, port, firewall exception, package, cron job or managed-settings
    edit. An agent outside this project that finds itself about to change the M5 stops and files
@@ -64,8 +59,10 @@ the host as a whole, so nobody was asked.
      `m5-onbox-remote-control.md`, with its root-owned settings and firewall precondition;
    - no `bypassPermissions`, `--dangerously-skip-permissions` or auto modes, and no per-project
      relaxation of the host-wide managed settings;
-   - no direct access to the model backend ports; inference goes through the gateway, its
-     admission and the GPU lease;
+   - no inference sent to the model backend ports around the gateway; inference goes through the
+     gateway, its admission and the GPU lease. Reviewed, non-inference readiness probes in this
+     repository's installers and verifiers (for example the TCP positive control in
+     `deploy/claude-op/harden.sh`, run by the owner) are not inference and remain allowed;
    - no new account, sudo rule, listening service or firewall exception without a merged
      `INFER` change.
 

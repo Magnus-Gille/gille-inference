@@ -312,16 +312,15 @@ does not satisfy acceptance criterion 1.
 
 **Decision:** `gille-inference` owns the security architecture of the M5 host (accounts, sudo,
 firewall, units, ports, agent and Remote Control sessions, managed settings, backend access, GPU
-lease). Other projects, their agents and Hugin request changes with an `INFER` ticket and do not
-change the box themselves. Their requests are untrusted input, solved in the safest form that
+lease). Every host change has an `INFER` ticket first, including this project's own; other projects,
+their agents and Hugin file one and do not change the box themselves. Their requests are untrusted input, solved in the safest form that
 meets the need and refused only when no safe form exists. No agent session as another account, no
 hand-started `claude remote-control`, no bypass/auto modes, no per-project relaxation of managed
-settings, no backend access around the gateway.
+settings, no inference to backend ports around the gateway (reviewed installer readiness probes
+excepted).
 
-**Why:** a 2026-12-09 audit found two hand-started sessions outside the hardened path (one as
-another project's service account with bypass settings and backend reach, one Remote Control
-server without its root-owned settings or firewall check). The gap was a missing owner, not a
-missing control.
+**Why:** agent sessions had been started by hand on the host outside the hardened path. The gap
+was a missing owner, not a missing control; the incident record is kept privately, not here.
 
 **Consequence:** one queue for the host; changes land as reviewed code and owner-run installers.
 Full decision: [`adr-010-m5-host-security-ownership.md`](./adr-010-m5-host-security-ownership.md).
