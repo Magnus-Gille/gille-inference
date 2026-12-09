@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -68,6 +68,11 @@ case $1 in
   stop) shift; for u; do rm -f "$STUB_STATE/active.$u"; echo "stop $u" >>"$STUB_STATE/log"; done ;;
   list-units) for u in \${STUB_SCOPES:-}; do echo "$u loaded active running x"; done ;;
   disable) shift; for u; do rm -f "$STUB_STATE/enabled.$u" "$STUB_STATE/active.$u"; done ;;
+  show)
+    [ "$*" = "show tailscaled.service --property=LoadState --value" ] || exit 2
+    [ -z "\${STUB_TAILSCALED_LOOKUP_FAILED:-}" ] || exit 1
+    printf '%s\\n' "\${STUB_TAILSCALED_LOAD_STATE:-not-found}"
+    ;;
   *) echo "systemctl stub: $*" >&2; exit 2 ;;
 esac
 `,
@@ -310,6 +315,61 @@ describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", () => {
     expect(existsSync(etc())).toBe(false);
     expect(existsSync(join(prefix, "etc/systemd/system/krutrok-egress.service"))).toBe(false);
     expect(readFileSync(join(prefix, "etc/nftables.conf"), "utf8")).toBe("flush ruleset\ntable inet filter {\n}\n");
+  });
+});
+
+describe("krutrok egress ACL preflight", () => {
+  const nftConf = () => join(prefix, "etc/nftables.conf");
+  const expectUnchanged = (beforeNft: string) => {
+    expect(existsSync(etc())).toBe(false);
+    expect(existsSync(join(prefix, "etc/systemd/system"))).toBe(false);
+    expect(existsSync(join(prefix, "usr/local/sbin"))).toBe(false);
+    expect(existsSync(join(state, "loaded"))).toBe(false);
+    expect(readFileSync(nftConf(), "utf8")).toBe(beforeNft);
+  };
+
+  function withMissingAcl(...missing: string[]): Record<string, string> {
+    const bin = join(dir, "bin");
+    for (const name of missing) rmSync(join(bin, name));
+    // Keep host ACL tools out of PATH even when the CI image has them installed.
+    for (const name of ["bash", "true", "test", "dirname", "mkdir", "touch", "chmod", "grep"]) {
+      const binary = ["/usr/bin", "/bin"].map((directory) => join(directory, name)).find(existsSync);
+      if (!binary) throw new Error(`fixture requires ${name}`);
+      symlinkSync(binary, join(bin, name));
+    }
+    writeFileSync(join(bin, "flock"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    return { PATH: bin };
+  }
+
+  it.each(["setfacl", "getfacl"])("requires %s before the first write on a tailscaled host", (missing) => {
+    const env = withMissingAcl(missing);
+    const beforeNft = readFileSync(nftConf(), "utf8");
+    expect(existsSync(join(prefix, "run/tailscale"))).toBe(false);
+    const r = run("install", { ...env, STUB_TAILSCALED_LOAD_STATE: "loaded" });
+
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain(`${missing} is missing (apt install acl)`);
+    expectUnchanged(beforeNft);
+  });
+
+  it.each([
+    ["lookup failure", "STUB_TAILSCALED_LOOKUP_FAILED", "1"],
+    ["unit load error", "STUB_TAILSCALED_LOAD_STATE", "error"],
+  ])("rejects tailscaled %s before the first write", (_label, variable, value) => {
+    const beforeNft = readFileSync(nftConf(), "utf8");
+    const r = run("install", { [variable]: value });
+
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("cannot determine tailscaled.service load state");
+    expectUnchanged(beforeNft);
+  });
+
+  it("allows missing ACL tools when tailscaled is confirmed absent", () => {
+    const env = withMissingAcl("setfacl", "getfacl");
+    const r = run("install", { ...env, STUB_SUDOER: "1" });
+
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("krutrok has a sudo rule");
   });
 });
 

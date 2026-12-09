@@ -424,13 +424,32 @@ deny_schedulers() {  # $1 = add|drop. krutrok may not schedule cron or at jobs.
   fi
 }
 
+tailscale_acl_needed() {
+  local load_state
+  if sudo test -e "$TS_RUN"; then return 0; fi
+  load_state=$(systemctl show tailscaled.service --property=LoadState --value) \
+    || die "cannot determine tailscaled.service load state"
+  case $load_state in
+    loaded|masked|merged) return 0 ;;
+    not-found) return 1 ;;
+    *) die "cannot determine tailscaled.service load state" ;;
+  esac
+}
+
+check_tailscale_acl_tools() {
+  local tool
+  for tool in setfacl getfacl; do
+    command -v "$tool" >/dev/null || die "$tool is missing (apt install acl)"
+  done
+}
+
 tailscale_socket() {  # $1 = add|drop. tailscaled's LocalAPI can open connections as root for any
   # local user (tailscale nc), outside the uid rules and the scope filter; krutrok may not reach it.
   # ExecStartPre runs after systemd recreates RuntimeDirectory and before the socket exists; its
   # '-' keeps a failed ACL from stopping tailscaled (the gate then closes krutrok admission).
   if [ "$1" = add ]; then
-    if sudo test -e "$TS_RUN" || systemctl cat tailscaled.service >/dev/null 2>&1; then
-      command -v setfacl >/dev/null || die "setfacl is missing (apt install acl)"
+    if tailscale_acl_needed; then
+      check_tailscale_acl_tools
       sudo test -d "$(dirname "$TS_DROPIN")" || sudo install -d -m 0755 "$(dirname "$TS_DROPIN")"
       printf '%s\n' '# INFER-560: krutrok may not use the tailscaled LocalAPI (deploy/krutrok-egress/install.sh).' \
         '[Service]' "ExecStartPre=-$(command -v setfacl) -m u:$USER_NAME:--- $TS_RUN" | sudo tee "$TS_DROPIN" >/dev/null
@@ -606,6 +625,8 @@ install)
   id "$USER_NAME" >/dev/null 2>&1 || die "user $USER_NAME does not exist"
   sudo -n true || die "run 'sudo -v' first"
   command -v nft >/dev/null || die "nft is not installed"
+  # Both tools must be available before touching admission or any host policy.
+  if tailscale_acl_needed; then check_tailscale_acl_tools; fi
   for d in "$UNIT_DIR" "$(dirname "$GATE")"; do  # shared directories: create only if absent
     sudo test -d "$d" || sudo install -d -m 0755 "$d"
   done
