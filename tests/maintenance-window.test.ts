@@ -81,22 +81,27 @@ describe("ExclusiveMaintenanceWindow", () => {
     const ctrl = controller();
     let resolveOwnership!: (held: boolean) => void;
     const ownership = new Promise<boolean>((resolve) => { resolveOwnership = resolve; });
+    let resolveDigest!: (digest: string) => void;
+    const digest = new Promise<string>((resolve) => { resolveDigest = resolve; });
     let resolveRelease!: () => void;
     const release = new Promise<void>((resolve) => { resolveRelease = resolve; });
     const window = new ExclusiveMaintenanceWindow(ctrl, {
-      acquireLease: async () => ({ release: () => release, isHeld: () => ownership }),
+      acquireLease: async () => ({ release: () => release, isHeld: () => ownership, readRecoveryDigest: () => digest }),
       observeRunning: async () => [],
       sleep: async () => {},
     });
     const plan = { ttlMs: 60_000, drainTimeoutMs: 10, model: "m1", purpose: "test" };
     const { token } = await window.open(plan);
     const pending = window.verify(token);
+    const pendingProbe = window.verifyProbeLease(token);
     const closing = window.close(token);
     try {
       expect(window.isBusy()).toBe(true);
       await expect(window.open(plan)).rejects.toBeInstanceOf(MaintenanceWindowBusyError);
       resolveOwnership(true);
       await expect(pending).rejects.toBeInstanceOf(MaintenanceWindowTokenError);
+      resolveDigest("a".repeat(64));
+      await expect(pendingProbe).rejects.toBeInstanceOf(MaintenanceWindowTokenError);
       expect(ctrl.snapshot().maintenanceScope).toBe("exclusive");
     } finally {
       resolveRelease();

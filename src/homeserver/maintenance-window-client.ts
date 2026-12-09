@@ -49,7 +49,7 @@ export interface MaintenanceWindowClientDependencies {
     /** Retire after the trusted supervisor proves cleanup, before it publishes readiness. */
     retireWindow: (validateProbeHealth?: (health: KrutrokProbeHealth) => void) => Promise<void>,
     /** Read a fresh token-bound protected state without passing the owner credential to the child. */
-    verifyProbeHealth: () => Promise<KrutrokProbeHealth>,
+    verifyProbe: () => Promise<{ health: KrutrokProbeHealth; leaseDigest: string }>,
   ): Promise<number>;
   now?: () => number;
   /** A runtime supervisor may retain exclusion when shutdown/restoration cannot be proved.
@@ -216,7 +216,7 @@ export async function runMaintenanceWindowCommand(
         throw new Error("exclusive maintenance window is no longer live for this command");
       }
     };
-    const verifyProof = async (probeHealth: boolean): Promise<unknown> => {
+    const verifyProof = async (probeHealth: boolean) => {
       requireLiveChild();
       const response = await deps.fetch(url, {
         method: "POST",
@@ -227,17 +227,24 @@ export async function runMaintenanceWindowCommand(
         signal: AbortSignal.any([childAbort.signal, AbortSignal.timeout(RESTORE_REQUEST_TIMEOUT_MS)]),
       });
       const proof = await parseBoundedProof(response, "exclusive maintenance window verification") as {
-        verified?: boolean; evidence?: MaintenanceWindowOpeningEvidence; probeHealth?: unknown;
+        verified?: boolean; evidence?: MaintenanceWindowOpeningEvidence; probeHealth?: unknown; leaseDigest?: unknown;
       } | null;
       requireLiveChild();
       if (proof?.verified !== true || proof.evidence?.mode !== "exclusive"
         || proof.evidence.startedAt !== startedAt || proof.evidence.expiresAt !== expiresAt) {
         throw new Error("gateway did not verify the owned exclusive maintenance window");
       }
-      return proof.probeHealth;
+      return proof;
     };
     const verifyWindow = async (): Promise<void> => { await verifyProof(false); };
-    const verifyProbeHealth = async (): Promise<KrutrokProbeHealth> => parseProbeHealth(await verifyProof(true));
+    const verifyProbe = async () => {
+      const proof = await verifyProof(true);
+      if (typeof proof.leaseDigest !== "string" || proof.leaseDigest.length !== 64
+        || !/^[0-9a-f]{64}$/.test(proof.leaseDigest)) {
+        throw new Error("gateway did not verify the probe lease recovery identity");
+      }
+      return { health: parseProbeHealth(proof.probeHealth), leaseDigest: proof.leaseDigest };
+    };
     const retireWindow = async (validateProbeHealth?: (health: KrutrokProbeHealth) => void): Promise<void> => {
       if (!childRunning || deps.canReleaseWindow?.() !== true) {
         throw new Error("maintenance window retained: runtime cleanup is unverified");
@@ -246,7 +253,7 @@ export async function runMaintenanceWindowCommand(
     };
     try {
       childExitCode = await deps.runChild(plan.command, openedBody.evidence, childAbort.signal,
-        childDeadlineAt, verifyWindow, retireWindow, verifyProbeHealth);
+        childDeadlineAt, verifyWindow, retireWindow, verifyProbe);
     } finally {
       childRunning = false;
       clearTimeout(expiryTimer);

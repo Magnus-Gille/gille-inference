@@ -43,7 +43,7 @@ function reply(port: Writable, line: string): Promise<void> {
 /** Acknowledgements bind to the operation, so a delayed proof cannot acknowledge retirement. */
 async function serveControl(
   process: ProbeSupervisorProcess,
-  verify: () => Promise<void>,
+  verify: () => Promise<string>,
   retire: () => Promise<void>,
 ): Promise<void> {
   let phase: Request = "verify-prepare";
@@ -56,24 +56,28 @@ async function serveControl(
     const newline = partial.indexOf(10);
     if (newline < 0) continue;
     if (newline !== partial.length - 1) throw new Error("probe control requests must wait for acknowledgements");
-    const request = partial.subarray(0, newline).toString("latin1");
+    const frame = partial.subarray(0, newline).toString("latin1");
     partial = Buffer.alloc(0);
+    const parsed = /^(verify-prepare|verify-release|retire) [0-9a-f]{16}$/.exec(frame);
+    if (!parsed || parsed[0] !== frame) throw new Error("malformed probe control request");
+    const request = parsed[1];
     if (request === "retire" && phase !== "verify-prepare") {
       await retire();
-      await reply(process.replies, "retire ok\n");
+      await reply(process.replies, `${frame} ok\n`);
       return;
     }
     if (request !== phase || phase === "retire") throw new Error("probe control request was out of order");
+    let digest: string;
     try {
-      await verify();
+      digest = await verify();
     } catch {
       // A refused release still permits the supervisor to stop, prove restoration and ask to retire.
       phase = "retire";
-      await reply(process.replies, `${request} refused\n`);
+      await reply(process.replies, `${frame} refused\n`);
       continue;
     }
     phase = phase === "verify-prepare" ? "verify-release" : "retire";
-    await reply(process.replies, `${request} ok\n`);
+    await reply(process.replies, request === "verify-prepare" ? `${frame} ok ${digest}\n` : `${frame} ok\n`);
   }
   throw new Error("probe supervisor disconnected before verified retirement");
 }
@@ -101,7 +105,7 @@ export async function runKrutrokMaintenanceBridge(
     now,
     signal: deps.signal,
     canReleaseWindow: () => !launchAttempted || cleanupProved,
-    runChild: async (_command, opened, signal, deadlineAt, _verifyWindow, retireWindow, verifyProbeHealth) => {
+    runChild: async (_command, opened, signal, deadlineAt, _verifyWindow, retireWindow, verifyProbe) => {
       const serverExpiry = Date.parse(opened.expiresAt);
       const timeout = Math.floor(serverExpiry - now());
       if (serverExpiry > approvedExpiry || timeout < 1 || timeout > MAX_ABORT_MS) {
@@ -125,6 +129,7 @@ export async function runKrutrokMaintenanceBridge(
         if (deadlineAt - now() < PROBE_WORK_AND_STOP_MS) throw new Error("insufficient probe stop reserve");
       };
       let baselineOom: number | undefined;
+      let baselineLeaseDigest: string | undefined;
       const verifyProtectedState = (observed: KrutrokProbeHealth, captureBaseline: boolean): void => {
         const imagesMatch = observed.imageModels === null || inventory.imageModels === null
           ? observed.imageModels === inventory.imageModels
@@ -137,14 +142,22 @@ export async function runKrutrokMaintenanceBridge(
           throw new Error("Krutrök probe could not verify unchanged protected OOM state");
         }
       };
-      const verifyWithReserve = async (): Promise<void> => {
+      const verifyOwnedProbe = async (captureBaseline: boolean): Promise<string> => {
+        const { health, leaseDigest } = await verifyProbe();
+        verifyProtectedState(health, captureBaseline);
+        if (baselineLeaseDigest === undefined && captureBaseline) baselineLeaseDigest = leaseDigest;
+        if (leaseDigest !== baselineLeaseDigest) throw new Error("Krutrök probe lease recovery identity changed");
+        return leaseDigest;
+      };
+      const verifyWithReserve = async (): Promise<string> => {
         requireWorkReserve();
-        verifyProtectedState(await verifyProbeHealth(), true);
+        const digest = await verifyOwnedProbe(true);
         requireWorkReserve();
+        return digest;
       };
       const control = serveControl(process, verifyWithReserve, async () => {
         // The trusted host peer proves local cleanup. The operator verifies protected gateway state.
-        verifyProtectedState(await verifyProbeHealth(), false);
+        await verifyOwnedProbe(false);
         cleanupProved = true;
         await retireWindow((health) => verifyProtectedState(health, false));
       });

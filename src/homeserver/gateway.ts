@@ -4571,7 +4571,7 @@ export function startGateway(
   rosterProposalExpiryTimer.unref();
   const modelLifecycleObserver = startModelLifecycleObserver();
 
-  const dispatchRequest = (req: IncomingMessage, res: ServerResponse): void => {
+  const dispatchRequest = (req: IncomingMessage, res: ServerResponse, operatorSocket = false): void => {
     void handleRequest(
       req,
       res,
@@ -4583,6 +4583,7 @@ export function startGateway(
       hostMemoryDeps,
       composition.codeLoopTransportProbe,
       imageWorker !== null,
+      operatorSocket,
     ).catch((err) => {
       // Never leak raw error detail (SQLite internals, stack traces, etc.) to the client.
       // Log the detail server-side; return a generic uniform envelope.
@@ -4591,8 +4592,10 @@ export function startGateway(
       else res.end();
     });
   };
-  const server: Server = createServer(dispatchRequest);
-  const operatorServer = cfg.krutrokOperatorSocketEnabled ? createKrutrokOperatorServer(dispatchRequest) : undefined;
+  const server: Server = createServer((req, res) => dispatchRequest(req, res));
+  const operatorServer = cfg.krutrokOperatorSocketEnabled
+    ? createKrutrokOperatorServer((req, res) => dispatchRequest(req, res, true))
+    : undefined;
   const stop = async (): Promise<void> => {
     if (imageWorker) imageWorker.stop();
     if (codeLoopSweepTimer !== null) clearInterval(codeLoopSweepTimer);
@@ -4709,6 +4712,7 @@ export async function handleRequest(
   hostMemoryDeps: HostMemoryAdmissionDeps = { getRunning: getRunningSnapshot },
   codeLoopTransportProbe: () => Promise<boolean> = probeCodeLoopTransport,
   imageWorkerAvailable = false,
+  operatorSocket = false,
 ): Promise<void> {
   const startMs = Date.now();
   // Create lctx and logThis BEFORE any parsing — so a URL-parse failure is still logged.
@@ -6781,11 +6785,13 @@ export async function handleRequest(
           });
           if (body?.["probeHealth"] === true) res.setHeader("Cache-Control", "private, no-store");
           if (action === "verify") {
-            let evidence = await maintenanceWindow.verify(token);
+            const evidence = await maintenanceWindow.verify(token);
             if (body?.["probeHealth"] === true) {
               const probeHealth = await observeProbeHealth();
-              evidence = await maintenanceWindow.verify(token);
-              sendJson(res, 200, { verified: true, evidence, probeHealth });
+              const proof = operatorSocket
+                ? await maintenanceWindow.verifyProbeLease(token)
+                : { evidence: await maintenanceWindow.verify(token) };
+              sendJson(res, 200, { verified: true, probeHealth, ...proof });
             } else {
               sendJson(res, 200, { verified: true, evidence });
             }

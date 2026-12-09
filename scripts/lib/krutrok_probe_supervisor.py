@@ -303,11 +303,12 @@ class DurableProbeGate:
         if self.run_id is None or read_record(self.witness, WITNESS) != self.blocked_record:
             raise ProbeRefused("lost the owned durable recovery block")
 
-    def seal_start_evidence(self, plan_digest, activation, slice_device, slice_inode, protected_host) -> None:
+    def seal_start_evidence(self, plan_digest, activation, slice_device, slice_inode, protected_host, lease_digest) -> None:
         self.require_owned_block()
         self.require_reserve(self.deadline_ns)
         if (self.recovery_only or self.issued is not None or self.start_evidence is not None
                 or re.fullmatch(r"[0-9a-f]{64}", plan_digest) is None or ID.fullmatch(activation) is None
+                or type(lease_digest) is not str or re.fullmatch(r"[0-9a-f]{64}", lease_digest) is None
                 or protected_host.boot_id != self.boot_id
                 or type(slice_device) is not int or not 0 <= slice_device < 2**64
                 or type(slice_inode) is not int or not 0 < slice_inode < 2**64):
@@ -316,7 +317,7 @@ class DurableProbeGate:
             "version": 1, "bootId": self.boot_id, "runId": self.run_id,
             "deadlineNs": str(self.deadline_ns), "approvalSha256": plan_digest,
             "activation": activation, "sliceDevice": slice_device, "sliceInode": slice_inode,
-            "protectedHost": asdict(protected_host),
+            "protectedHost": asdict(protected_host), "leaseDigest": lease_digest,
         }
         value = (json.dumps(evidence, separators=(",", ":"), sort_keys=True) + "\n").encode("ascii")
 

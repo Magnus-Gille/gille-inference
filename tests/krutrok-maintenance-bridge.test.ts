@@ -8,6 +8,7 @@ const opened = { mode: "exclusive", startedAt: "1970-01-01T00:00:02.000Z",
   expiresAt: "1970-01-01T00:00:32.000Z", runningModels: [] };
 const approvedExpiresAt = "1970-01-01T00:01:00.000Z";
 const probeHealth = { residentModels: [], oomKills: 0, imageModels: null };
+const leaseDigest = "a".repeat(64);
 const peerSource = String.raw`
 import os, sys, time
 from scripts.lib.krutrok_probe_supervisor import ProbeRefused
@@ -20,6 +21,13 @@ class Host:
     def verify_restoration(self): pass
 
 assert 'M5_MAINTENANCE_KEY' not in os.environ
+# Use distinct, deterministic nonces so each response must echo the exact
+# request frame. WindowControl rejects stale or cross-operation acknowledgements.
+nonces = iter((b'nonce001', b'nonce002', b'nonce003'))
+def fixture_urandom(length):
+    assert length == 8
+    return next(nonces)
+os.urandom = fixture_urandom
 control = WindowControl(3, 4, time.monotonic_ns() + 10_000_000_000, clock=time.monotonic_ns)
 assert not os.get_inheritable(3) and not os.get_inheritable(4)
 if sys.argv[1] == 'early':
@@ -27,6 +35,7 @@ if sys.argv[1] == 'early':
     raise SystemExit('retirement must not be acknowledged out of order')
 host = GatewayBoundProbeHost(control, Host())
 host.verify_window_and_host()
+assert host.verified_lease_digest() == 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
 try:
     host.verify_owned_window()
     status = 0
@@ -57,7 +66,7 @@ function startPeer(mode: string) {
 }
 
 function gateway({ refuseRelease = false, rejectRetirement = false, retirementState = probeHealth,
-                   closedState = probeHealth } = {}) {
+                   closedState = probeHealth, missingLeaseDigest = false, changedLeaseDigest = false } = {}) {
   const actions: string[] = [];
   let proofs = 0;
   const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
@@ -73,7 +82,9 @@ function gateway({ refuseRelease = false, rejectRetirement = false, retirementSt
     if (body.action === "verify") {
       expect(body.probeHealth).toBe(true);
       if (++proofs === 2 && refuseRelease) return Response.json({}, { status: 503 });
-      return Response.json({ verified: true, evidence: opened, probeHealth: proofs === 3 ? retirementState : probeHealth });
+      const proof = { verified: true, evidence: opened, probeHealth: proofs === 3 ? retirementState : probeHealth } as Record<string, unknown>;
+      if (!missingLeaseDigest) proof.leaseDigest = changedLeaseDigest && proofs >= 3 ? "b".repeat(64) : leaseDigest;
+      return Response.json(proof);
     }
     return Response.json({ restored: !rejectRetirement,
       ...(body.probeHealth ? { active: false, probeHealth: closedState } : {}) });
@@ -170,6 +181,22 @@ describe("private Krutrök maintenance bridge", () => {
       ...dependencyDefaults, fetch, startSupervisor: startPeer("normal"),
     })).rejects.toThrow("inventory drift");
     expect(actions).toEqual(["open", "verify", "verify", "verify", "close"]);
+  });
+
+  it("refuses a probe when the gateway omits the lease recovery identity", async () => {
+    const { fetch, actions } = gateway({ missingLeaseDigest: true });
+    await expect(runKrutrokMaintenanceBridge(plan, {
+      ...dependencyDefaults, fetch, startSupervisor: startPeer("normal"),
+    })).rejects.toThrow("runtime cleanup is unverified");
+    expect(actions).toEqual(["open", "verify"]);
+  });
+
+  it("retains the window when the gateway changes the lease recovery identity", async () => {
+    const { fetch, actions } = gateway({ changedLeaseDigest: true });
+    await expect(runKrutrokMaintenanceBridge(plan, {
+      ...dependencyDefaults, fetch, startSupervisor: startPeer("normal"),
+    })).rejects.toThrow("runtime cleanup is unverified");
+    expect(actions).toEqual(["open", "verify", "verify", "verify"]);
   });
 
   it("never launches against a resident set outside the approved inventory", async () => {

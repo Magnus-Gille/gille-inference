@@ -80,8 +80,8 @@ closed witness before starting the waiting unit. It requires verified whole-slic
 restored model/image/gateway health, and verified release of the exclusive maintenance window
 before publishing readiness. Before the systemd start, the supervisor also seals
 `/var/lib/gille-gpu-recovery/probe-start.json` as a root-owned mode-0600 file. It records
-the boot, closed run, deadline, approval digest, transient activation tag, slice identity
-and protected service and OOM baseline. The activation tag survives an unacknowledged
+the boot, closed run, deadline, approval digest, canonical lease digest, transient
+activation tag, slice identity and protected service and OOM baseline. The activation tag survives an unacknowledged
 start, when the invocation ID might not have been reported. A failed publication stops
 the start, and a change to the recorded evidence prevents release of the waiting unit.
 After rereading the evidence, the supervisor checks cancellation and the original
@@ -148,8 +148,14 @@ private read-only `/run` without other submounts.
 
 The peer uses `run_gateway_bound_probe` with inherited descriptors 3 (replies) and
 4 (requests). Only the operator process holds the gateway credential and the window token.
-The descriptors carry fixed preflight, release and retirement messages with operation-bound
-acknowledgements. Owner cancellation refuses new work while keeping the channel available
+The descriptors carry fixed preflight, release and retirement messages. Each
+acknowledgement repeats the operation and its fresh random challenge. The peer rejects
+queued responses outside the exchange. The preflight acknowledgement includes the verified lease digest. The operator
+requires the same digest at release and retirement. The private gateway computes it from
+the canonical lease's verified owner marker and original mutex directory identity. The
+SHA-256 input is the compact ASCII JSON array
+`["gpu-lease-recovery-v1", ticketId, ownerPid, mutexDevice, mutexInode]`, with the last three
+fields represented as integers. Owner cancellation refuses new work while keeping the channel available
 for verified cleanup. The installed operator launcher uses `SIGUSR1` to request cancellation
 of probe work once the peer is running. The signal leaves the stop, restore and retirement
 checks available. The Python peer makes both descriptors non-inheritable before running the

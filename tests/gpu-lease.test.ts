@@ -5,7 +5,8 @@
  *     (exercised in-process against a temp lease directory with small timers).
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtemp, rm, writeFile, readdir, mkdir, rename, readFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdtemp, rm, writeFile, readdir, mkdir, rename, readFile, lstat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -92,8 +93,14 @@ describe("acquireGpuLease — FIFO ordering & lifecycle", () => {
     const lease = await acquireGpuLease({ model: "mellum", dir, now: () => now, heartbeatMs: 5_000 });
     try {
       await expect(lease.isHeld()).resolves.toBe(true);
+      const identity = await lstat(join(dir, ".holder"));
+      const digest = createHash("sha256").update(JSON.stringify([
+        "gpu-lease-recovery-v1", lease.ticket.id, process.pid, identity.dev, identity.ino,
+      ]), "ascii").digest("hex");
+      await expect(lease.readRecoveryDigest!()).resolves.toBe(digest);
       now += 30_001;
       await expect(lease.isHeld()).resolves.toBe(false);
+      await expect(lease.readRecoveryDigest!()).resolves.toBeNull();
       now = 1_000;
       await rm(join(dir, ".holder", "owner.json"));
       expect((await gpuLeaseStatus(dir, { now: () => now })).holder?.id).toBe(lease.ticket.id);
@@ -114,6 +121,7 @@ describe("acquireGpuLease — FIFO ordering & lifecycle", () => {
     await writeFile(marker, old);
     try {
       await expect(lease.isHeld()).resolves.toBe(false);
+      await expect(lease.readRecoveryDigest!()).resolves.toBeNull();
       await lease.release();
       await expect(readFile(marker)).resolves.toEqual(old);
       await expect(lease.isReleased()).resolves.toBe(false);

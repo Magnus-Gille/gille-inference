@@ -4,6 +4,7 @@ import type { AdmissionController } from "./admission.js";
 export interface MaintenanceGpuLease {
   /** Older injected implementations may omit proof. Verification then refuses. */
   isHeld?(): Promise<boolean>;
+  readRecoveryDigest?(): Promise<string | null>;
   isReleased?(): Promise<boolean>;
   release(): Promise<void>;
 }
@@ -187,6 +188,17 @@ export class ExclusiveMaintenanceWindow {
       throw new MaintenanceWindowLeaseLostError("GPU lease ownership could not be verified");
     }
     return active.evidence;
+  }
+
+  async verifyProbeLease(token: string): Promise<{ evidence: MaintenanceWindowEvidence; leaseDigest: string }> {
+    const active = this.requireToken(token);
+    this.requireLive(active);
+    const leaseDigest = await active.lease.readRecoveryDigest?.();
+    this.requireLive(active);
+    if (typeof leaseDigest !== "string" || leaseDigest.length !== 64 || !/^[0-9a-f]{64}$/.test(leaseDigest)) {
+      throw new MaintenanceWindowLeaseLostError("GPU lease recovery identity could not be verified");
+    }
+    return { evidence: active.evidence, leaseDigest };
   }
 
   async close(token: string): Promise<void> {

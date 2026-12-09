@@ -1,10 +1,28 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { createServer, request, type Server, type IncomingMessage, type ServerResponse } from "node:http";
 import { once } from "node:events";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initDb } from "../src/db.js";
+
+const operator = vi.hoisted(() => ({ port: 0 }));
+vi.mock("../src/homeserver/krutrok-operator-socket.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/homeserver/krutrok-operator-socket.js")>();
+  return {
+    ...actual,
+    // Preserve the private dispatch path without provisioning a real root-owned socket.
+    listenOnKrutrokOperatorSocket: async (server: Server) => {
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", resolve);
+      });
+      operator.port = (server.address() as { port: number }).port;
+    },
+  };
+});
+
+const FIXTURE_LEASE_DIGEST = "b".repeat(64);
 
 /**
  * Integration coverage for bench/maintenance mode (#108) over the live gateway:
@@ -57,6 +75,7 @@ beforeAll(async () => {
   process.env["LMSTUDIO_BASE_URL"] = `http://127.0.0.1:${upstreamPort}/v1`;
   process.env["HOMESERVER_HOST"] = "127.0.0.1";
   process.env["HOMESERVER_PORT"] = "0";
+  process.env["HOMESERVER_KRUTROK_OPERATOR_SOCKET"] = "on";
   process.env["HOMESERVER_MAX_INFLIGHT"] = "2";
   process.env["HOMESERVER_PER_REQUEST_MAX_TOKENS"] = "256";
   process.env["HOMESERVER_KEY_DEFAULT_RPM"] = "1000";
@@ -81,7 +100,11 @@ beforeAll(async () => {
       readOomKillCount: async () => probeOomKills,
     },
     maintenanceWindowDependencies: {
-      acquireLease: async () => ({ release: async () => { windowLeaseReleases++; }, isHeld: async () => true }),
+      acquireLease: async () => ({
+        release: async () => { windowLeaseReleases++; },
+        isHeld: async () => true,
+        readRecoveryDigest: async () => FIXTURE_LEASE_DIGEST,
+      }),
       observeRunning: async () => [{ model: "m1", state: "ready", ttlSeconds: 30 }],
     },
   });
@@ -284,6 +307,21 @@ describe("repository-owned exclusive window API couples the fence to the GPU lea
       expect(protectedProof.status).toBe(200);
       expect(await protectedProof.json()).toEqual({
         verified: true, evidence, probeHealth: { residentModels: ["m1"], oomKills: 0, imageModels: null },
+      });
+      expect(operator.port).toBeGreaterThan(0);
+      const operatorProof = (key: string, windowToken: string) => fetch(
+        `http://127.0.0.1:${operator.port}/admin/maintenance/window`, {
+          method: "POST", headers: auth(key),
+          body: JSON.stringify({ action: "verify", token: windowToken, probeHealth: true }),
+        },
+      );
+      expect((await operatorProof(guestKey, token)).status).toBe(403);
+      expect((await operatorProof(ownerKey, "foreign-token")).status).toBe(403);
+      const bound = await operatorProof(ownerKey, token);
+      expect(bound.status).toBe(200);
+      expect(await bound.json()).toEqual({
+        verified: true, evidence, probeHealth: { residentModels: ["m1"], oomKills: 0, imageModels: null },
+        leaseDigest: FIXTURE_LEASE_DIGEST,
       });
       probeOomKills = null;
       const unavailable = await request(ownerKey, { action: "verify", token, probeHealth: true });

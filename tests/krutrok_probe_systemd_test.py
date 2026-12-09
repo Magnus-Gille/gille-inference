@@ -23,6 +23,7 @@ from krutrok_probe_supervisor_test import publish_exclusive
 BOOT = "11111111-2222-4333-8444-555555555555"
 RUN = "1" * 32
 INVOCATION = "2" * 32
+LEASE_DIGEST = "b" * 64
 MUTEX = Identity(14, 432)
 WORK = Identity(14, 543)
 DEADLINE = 30_000_000_000
@@ -174,6 +175,9 @@ class ProtectedHost:
     def verify_window_and_host(self):
         self.case.io.events.append("preflight")
 
+    def verified_lease_digest(self):
+        return LEASE_DIGEST
+
     def require_work_authorized(self):
         if self.case.io.cancel_during_evidence_read:
             raise ProbeRefused("owner cancelled the approved probe work")
@@ -244,6 +248,7 @@ class SystemdProbeTest(unittest.TestCase):
             "runId": RUN,
             "deadlineNs": str(DEADLINE),
             "approvalSha256": "a" * 64,
+            "leaseDigest": LEASE_DIGEST,
             "activation": activation,
             "sliceDevice": MUTEX.device,
             "sliceInode": MUTEX.inode,
@@ -258,14 +263,16 @@ class SystemdProbeTest(unittest.TestCase):
         self.io.before_start = self._assert_start_evidence
         with locked_gate(self.witness_dir, self.stage, BOOT, owner_uid=os.geteuid(),
                          clock=self.io.clock, publish_release=publish_exclusive) as gate:
+            protected = ProtectedHost(self, failure)
+
             def seal_start_evidence(activation, slice_id, protected_host):
                 if failure == "start-evidence":
                     raise ProbeRefused("start evidence write failed")
                 gate.seal_start_evidence("a" * 64, activation, slice_id.device, slice_id.inode,
-                                         protected_host)
+                                         protected_host, protected.verified_lease_digest())
 
             operations = SystemdProbeOperations(
-                self.io, ProtectedHost(self, failure), DEADLINE, seal_start_evidence,
+                self.io, protected, DEADLINE, seal_start_evidence,
             )
             try:
                 return supervise_probe(operations, gate, run_id=RUN, deadline_ns=DEADLINE)
@@ -274,6 +281,7 @@ class SystemdProbeTest(unittest.TestCase):
 
     def test_runs_prepared_probe_only_with_verified_window_and_cgroup(self):
         self.assertEqual(self.simulate(), 33554432)
+        self.assertEqual(json.loads((self.witness_dir / START_EVIDENCE).read_bytes())["leaseDigest"], LEASE_DIGEST)
         self.assertEqual(self.io.events, ["protected-state", ("pin", 813), ("pin", 814), "protected-state",
             "preflight", ("capture-empty-slice", ()),
             "start-transient", ("pin", 812), ("verify-prepared-service", ("14", "432", "14", "543", "812")),

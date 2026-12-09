@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import os
+import re
 import select
 import socket
 import stat
@@ -17,7 +18,7 @@ from .krutrok_probe_supervisor import ProbeRefused
 from .krutrok_probe_systemd import PreparedProbe, run_systemd_probe
 from .krutrok_probe_host import ProtectedHostPolicy
 
-FRAME_LIMIT = 32
+LEASE_DIGEST_REPLY = re.compile(rb"([a-f0-9]{64})\n")
 
 
 class WindowControl:
@@ -50,27 +51,49 @@ class WindowControl:
         if not ready or not ready[0][1] & event or self.clock() >= self.deadline_ns:
             raise ProbeRefused("probe window control pipe is unavailable")
 
+    def _reject_queued_reply(self):
+        try:
+            trailing = os.read(self.replies, 1)
+        except BlockingIOError:
+            return
+        if trailing:
+            raise ProbeRefused("unsolicited probe window control acknowledgement")
+
     def exchange(self, operation):
         if self.broken or operation not in (b"verify-prepare", b"verify-release", b"retire"):
             raise ProbeRefused("probe window control cannot be reused")
         try:
             self._wait(self.requests, select.POLLOUT)
-            if os.write(self.requests, operation + b"\n") != len(operation) + 1:
+            self._reject_queued_reply()
+            frame = operation + b" " + os.urandom(8).hex().encode("ascii")
+            if os.write(self.requests, frame + b"\n") != len(frame) + 1:
                 raise ProbeRefused("probe window control request was truncated")
+            prepare = operation == b"verify-prepare"
+            refused_reply = frame + b" refused\n"
+            prepare_prefix = frame + b" ok "
+            # Read at most one byte past the largest valid response so a
+            # second frame in the same read cannot be ignored.
+            bound = (len(prepare_prefix) + 65 if prepare else len(refused_reply)) + 1
             response = bytearray()
-            while b"\n" not in response and len(response) < FRAME_LIMIT:
+            while b"\n" not in response and len(response) < bound:
                 self._wait(self.replies, select.POLLIN)
-                data = os.read(self.replies, FRAME_LIMIT - len(response))
+                data = os.read(self.replies, bound - len(response))
                 if not data:
                     raise ProbeRefused("probe window control peer disconnected")
                 response.extend(data)
-            if self.clock() >= self.deadline_ns or response not in (operation + b" ok\n", operation + b" refused\n"):
+            proof = (LEASE_DIGEST_REPLY.fullmatch(response[len(prepare_prefix):])
+                     if prepare and response.startswith(prepare_prefix) else None)
+            accepted = proof is not None if prepare else response == frame + b" ok\n"
+            refused = response == refused_reply
+            self._reject_queued_reply()
+            if self.clock() >= self.deadline_ns or not (accepted or refused):
                 raise ProbeRefused("probe window control acknowledgement was not bound to the request")
         except (OSError, ProbeRefused) as error:
             self.broken = True
             raise ProbeRefused("probe window control response could not be verified") from error
-        if response == operation + b" refused\n":
+        if refused:
             raise ProbeRefused("gateway did not verify the owned probe window")
+        return proof[1].decode("ascii") if proof else None
 
 
 class ProtectedHostEvidence(Protocol):
@@ -85,12 +108,18 @@ class GatewayBoundProbeHost:
     def __init__(self, control: WindowControl, host: ProtectedHostEvidence):
         self.control, self.host = control, host
         self.restored = False
+        self.lease_digest = None
 
     def verify_window_and_host(self):
         self.require_work_authorized()
         self.host.verify_host_preflight()
-        self.control.exchange(b"verify-prepare")
+        self.lease_digest = self.control.exchange(b"verify-prepare")
         self.host.claim_approved_run()
+
+    def verified_lease_digest(self) -> str:
+        if self.lease_digest is None:
+            raise ProbeRefused("the owned probe lease recovery identity is missing")
+        return self.lease_digest
 
     def require_work_authorized(self):
         self.host.require_work_authorized()
