@@ -121,6 +121,11 @@ export interface GateBRunOptions {
   prior: string | null;
   /** Absolute time by which recovery (unload, restore, verification) must be finished. */
   recoveryDeadlineAt: number;
+  /**
+   * Readings taken before the window opened. They stay the safety baseline: a change while the
+   * window opened (an OOM kill, a protected-service restart) stops the run before any mutation.
+   */
+  baseline?: { protectedUnits: ProtectedUnitState[]; oomKill: number };
 }
 
 export interface LoadResult {
@@ -187,8 +192,25 @@ function sameProtected(a: ProtectedUnitState[], b: ProtectedUnitState[]): boolea
   });
 }
 
-function errorText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+/**
+ * Content-free text for an error: our own stop rules keep their message; anything else is reduced
+ * to its class and code so a response excerpt, header value or key can never reach a log.
+ */
+export function errorText(err: unknown): string {
+  if (err instanceof GateBAbort) return err.message;
+  if (err instanceof Error) {
+    const code = (err as { code?: unknown }).code ?? (err.cause as { code?: unknown } | undefined)?.code;
+    return typeof code === "string" && /^[A-Z0-9_]{1,40}$/.test(code) ? `${err.name} ${code}` : err.name;
+  }
+  return "non-error failure";
+}
+
+/** Resolve `promise` or reject with a stop rule once `ms` passes; the timer never outlives it. */
+export function within<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(() => reject(new GateBAbort(`${what} did not finish in time`)), Math.max(0, ms));
+    promise.then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
+  });
 }
 
 /**
@@ -227,7 +249,7 @@ class Watch {
     };
     this.loops = [
       every(GATE_B_LIMITS.sampleIntervalMs, async () => {
-        const sample = await this.deps.readSample();
+        const sample = await within(this.deps.readSample(), 2_000, "a host sample");
         this.deps.writeSample(sample);
         this.samples.push(sample);
         if (sample.usableBytes < GATE_B_LIMITS.minUsableBytes) throw new GateBAbort("usable memory fell below 8 GiB");
@@ -236,14 +258,14 @@ class Watch {
       }),
       every(2_000, async () => {
         try {
-          await this.deps.checkWindow(signal);
+          await within(this.deps.checkWindow(signal), 6_000, "the window check");
         } catch (err) {
           if (signal.aborted) return;
           throw new GateBAbort(`the exclusive maintenance window could not be proved: ${errorText(err)}`);
         }
       }),
       every(10_000, async () => {
-        if (!sameProtected(this.protectedBefore, await this.deps.readProtected())) {
+        if (!sameProtected(this.protectedBefore, await within(this.deps.readProtected(), 30_000, "the protected-unit scan"))) {
           throw new GateBAbort("a protected service changed (state, PID, restarts or memory limits)");
         }
       }),
@@ -270,17 +292,29 @@ class Watch {
     this.samples.splice(0, i);
   }
 
-  async stop(): Promise<void> {
+  /** Stop the loops; a read still pending after `ms` is abandoned (and reported) rather than awaited. */
+  async stop(ms: number): Promise<boolean> {
     this.stopped = true;
-    await Promise.all(this.loops);
+    try {
+      await within(Promise.all(this.loops), ms, "stopping the host watch");
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** The newest sample, for the final check. */
+  latest(): HostSample | null {
+    return this.samples.at(-1) ?? null;
   }
 }
 
 /**
  * Run the plan inside an exclusive maintenance window the caller holds, then restore the opening
- * residency. Every exit path unloads what the run loaded. The prior model is reloaded only when no
- * host-safety rule fired, and the watch stays active through that reload. `safeToRelease` is true
- * only when the opening residency is proven again and every safety check still holds.
+ * residency. Every exit path unloads what the run loaded, unless residency cannot be explained, in
+ * which case nothing more is touched. The prior model is reloaded only when no host-safety rule
+ * fired, and the watch stays active through that reload. `safeToRelease` is true only when the
+ * last checks before return (host sample, protected units, oom_kill, then /running) all hold.
  */
 export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSignal, options: GateBRunOptions): Promise<GateBOutcome> {
   const work = new AbortController();
@@ -294,37 +328,45 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
   let safetyStop = false;
   let loadsUsed = 0;
   const allowed = new Set(plan.roster);
+  const untouched: GateBRecovery = { attempted: false, verified: true, error: null };
   const recovery: GateBRecovery = { attempted: false, verified: false, error: null };
-  const outcome = (extra: Partial<GateBOutcome>): GateBOutcome => ({
-    results, aborted, safetyStop, recovery, safeToRelease: false, loadsUsed,
+  const early = (extra: Partial<GateBOutcome>): GateBOutcome => ({
+    results, aborted, safetyStop: true, recovery: untouched, safeToRelease: false, loadsUsed,
     protectedBefore: [], protectedAfter: null, oomBefore: null, oomAfter: null, ...extra,
   });
 
   // Preflight: nothing is mutated until every starting condition holds.
   if (options.prior !== null && !allowed.has(options.prior)) {
-    return outcome({ aborted: "the resident at opening is not in the roster", safetyStop: true, recovery: { attempted: false, verified: true, error: null } });
+    return early({ aborted: "the resident at opening is not in the roster" });
   }
   if (plan.loads + (options.prior === null ? 0 : 1) > GATE_B_LIMITS.maxLoads) {
-    return outcome({ aborted: "the plan plus restoration exceeds the load ceiling", recovery: { attempted: false, verified: true, error: null }, safeToRelease: true });
+    return early({ aborted: "the plan plus restoration exceeds the load ceiling", safetyStop: false, safeToRelease: true });
   }
   let protectedBefore: ProtectedUnitState[];
   let first: HostSample;
+  let openingRows: Array<{ model: string; state: string }>;
   try {
-    protectedBefore = await deps.readProtected();
-    first = await deps.readSample();
-    await deps.checkWindow(signal);
+    protectedBefore = await within(deps.readProtected(), 30_000, "the protected-unit scan");
+    first = await within(deps.readSample(), 2_000, "a host sample");
+    openingRows = await deps.running(signal);
+    await within(deps.checkWindow(signal), 6_000, "the window check");
   } catch (err) {
-    return outcome({ aborted: `preflight failed: ${errorText(err)}`, safetyStop: true, recovery: { attempted: false, verified: true, error: null } });
+    return early({ aborted: `preflight failed: ${errorText(err)}` });
   }
+  const oomBaseline = options.baseline?.oomKill ?? first.oomKill;
   const preflightProblem =
     protectedBefore.some((u) => u.activeState !== "active") ? "a protected service is not active"
-    : first.oomKill === null ? "oom_kill counter unreadable before start"
+    : options.baseline !== undefined && !sameProtected(options.baseline.protectedUnits, protectedBefore) ? "a protected service changed while the window opened"
+    : first.oomKill === null || oomBaseline === null ? "oom_kill counter unreadable before start"
+    : first.oomKill > oomBaseline ? "oom_kill counter increased while the window opened"
     : first.usableBytes < GATE_B_LIMITS.minUsableBytes ? "usable memory is below 8 GiB before start"
+    : openingRows.length !== (options.prior === null ? 0 : 1) || (options.prior !== null && (openingRows[0]!.model !== options.prior || openingRows[0]!.state !== "ready"))
+      ? "llama-swap residency differs from the opening snapshot"
     : null;
   if (preflightProblem !== null) {
-    return outcome({ aborted: preflightProblem, safetyStop: true, protectedBefore, oomBefore: first.oomKill, recovery: { attempted: false, verified: true, error: null } });
+    return early({ aborted: preflightProblem, protectedBefore, oomBefore: first.oomKill });
   }
-  const oomBefore = first.oomKill!;
+  const oomBefore = oomBaseline!;
 
   const watch = new Watch(deps, oomBefore, protectedBefore);
   watch.onViolation = (reason) => stop(reason, true);
@@ -332,7 +374,11 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
   const overall = setTimeout(() => stop("the 3 hour window ceiling was reached", false), Math.max(0, GATE_B_LIMITS.maxWindowMs - (deps.now() - startedAt)));
   (overall as { unref?: () => void }).unref?.();
 
-  /** /running must hold exactly `expected` (all ready unless `allowFailed`). */
+  /** What /running may hold: the models the run believes resident plus a load in flight. */
+  let resident: Set<string> = new Set(options.prior === null ? [] : [options.prior]);
+  let inFlight: string | null = null;
+
+  /** /running must hold exactly `expected`, all ready. */
   const expectExactly = async (expected: ReadonlySet<string>, s: AbortSignal): Promise<Array<{ model: string; state: string }>> => {
     const rows = await deps.running(s);
     if (rows.some((r) => !allowed.has(r.model))) throw new GateBAbort("a model outside the plan became resident");
@@ -344,31 +390,50 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
     return rows;
   };
 
-  /** Every backend mutation first proves the window and the protected units. */
+  /**
+   * Every backend mutation first scans the protected units, then proves the window as the very last
+   * step before dispatch. Any failure to prove either is a safety stop.
+   */
   const guard = async (s: AbortSignal): Promise<void> => {
-    await deps.checkWindow(s);
-    if (!sameProtected(protectedBefore, await deps.readProtected())) throw new GateBAbort("a protected service changed (state, PID, restarts or memory limits)");
+    let units: ProtectedUnitState[];
+    try {
+      units = await within(deps.readProtected(), 30_000, "the protected-unit scan");
+    } catch (err) {
+      throw new GateBAbort(`the protected units could not be read: ${errorText(err)}`);
+    }
+    if (!sameProtected(protectedBefore, units)) throw new GateBAbort("a protected service changed (state, PID, restarts or memory limits)");
+    try {
+      await within(deps.checkWindow(s), 6_000, "the window check");
+    } catch (err) {
+      throw new GateBAbort(`the exclusive maintenance window could not be proved: ${errorText(err)}`);
+    }
   };
 
-  const warm = async (model: string, s: AbortSignal, timeoutMs: number): Promise<{ ok: boolean; status: number; ms: number }> => {
+  const warm = async (model: string, s: AbortSignal, timeoutMs: number): Promise<{ ok: boolean; status: number; ms: number; t0: number }> => {
     if (loadsUsed + 1 > GATE_B_LIMITS.maxLoads) throw new GateBAbort("the load ceiling was reached", false);
     await guard(s);
     loadsUsed += 1;
+    inFlight = model;
     const t0 = deps.now();
-    const timeout = AbortSignal.timeout(timeoutMs);
+    const timeout = AbortSignal.timeout(Math.max(1, timeoutMs));
+    let answer: { ok: boolean; status: number };
     try {
-      const answer = await deps.warm(model, AbortSignal.any([s, timeout]));
-      if (timeout.aborted) throw new GateBAbort("a load took longer than its deadline", false);
-      return { ...answer, ms: deps.now() - t0 };
+      answer = await deps.warm(model, AbortSignal.any([s, timeout]));
     } catch (err) {
       if (timeout.aborted) throw new GateBAbort("a load took longer than its deadline", false);
       throw err;
     }
+    const ms = deps.now() - t0;
+    // A late answer is not a success, even when the abort timer has not fired yet.
+    if (timeout.aborted || ms > timeoutMs) throw new GateBAbort("a load took longer than its deadline", false);
+    return { ...answer, ms, t0 };
   };
 
   const unload = async (s: AbortSignal): Promise<void> => {
     await guard(s);
     await deps.unloadAll(s);
+    resident = new Set();
+    inFlight = null;
   };
 
   const hold = async (): Promise<number> => {
@@ -379,19 +444,16 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
     return median(window);
   };
 
-  let resident: Set<string> = new Set(options.prior === null ? [] : [options.prior]);
-
   const measure = async (step: GateBStep): Promise<LoadResult> => {
     // The previous state must still hold before anything is unloaded, so an arrival is never erased unseen.
     await expectExactly(resident, signal);
     await unload(signal);
-    resident = new Set();
     const base = await hold();
     await expectExactly(resident, signal);
-    const loadStart = deps.now();
     const loaded = await warm(step.model, signal, GATE_B_LIMITS.loadTimeoutMs);
     if (!loaded.ok) throw new GateBAbort(`loading ${step.model} failed (HTTP ${loaded.status})`, false);
     resident = new Set([step.model]);
+    inFlight = null;
     await expectExactly(resident, signal);
     const settled = await hold();
     await expectExactly(resident, signal);
@@ -403,15 +465,16 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
       const rows = await deps.running(signal);
       const firstEvicted = !rows.some((r) => r.model === step.model);
       resident = new Set(firstEvicted ? [step.partner] : [step.model, step.partner]);
+      inFlight = null;
       await expectExactly(resident, signal);
       partner = { model: step.partner, status: second.status, ok: second.ok, loadMs: second.ms, firstEvicted };
       await hold();
       await expectExactly(resident, signal);
     }
-    const peak = watch.between(loadStart, firstEnd);
-    const settledBeforeUnload = step.kind === "pair" ? null : settled;
+    // The peak window starts at dispatch, after the guard, so its scan never counts as load.
+    const peak = watch.between(loaded.t0, firstEnd);
+    await expectExactly(resident, signal);
     await unload(signal);
-    resident = new Set();
     const after = await hold();
     await expectExactly(resident, signal);
     const gtt = peak.map((x) => x.gttUsedBytes).filter((v): v is number => v !== null);
@@ -420,13 +483,13 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
     return {
       step,
       model: step.model,
-      startedAt: new Date(loadStart).toISOString(),
+      startedAt: new Date(loaded.t0).toISOString(),
       loadMs: loaded.ms,
       status: loaded.status,
       ok: loaded.ok,
       baselineUsableBytes: base,
       minUsableBytes: Math.min(...peak.map((x) => x.usableBytes)),
-      settledUsableBytes: settledBeforeUnload,
+      settledUsableBytes: step.kind === "pair" ? null : settled,
       afterUnloadUsableBytes: step.kind === "pair" ? null : after,
       maxGttUsedBytes: gtt.length === 0 ? null : Math.max(...gtt),
       maxPsiFullAvg10: psi.length === 0 ? null : Math.max(...psi),
@@ -465,40 +528,60 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
   const bounded = (ms: number): AbortSignal => AbortSignal.any([recoveryAbort.signal, AbortSignal.timeout(Math.max(1, Math.min(ms, remaining())))]);
   recovery.attempted = true;
   try {
-    if (remaining() <= 0) throw new Error("no time left before the recovery deadline");
-    await unload(bounded(5 * 60_000));
+    if (remaining() <= 0) throw new GateBAbort("no time left before the recovery deadline");
+    // Only rows the run can explain may be unloaded; anything else is left for the owner.
+    const rows = await within(deps.running(bounded(10_000)), Math.max(0, Math.min(10_000, remaining())), "reading residency");
+    const explained = new Set([...resident, ...(inFlight === null ? [] : [inFlight])]);
+    if (rows.some((r) => !explained.has(r.model))) {
+      safetyStop = true;
+      aborted ??= "llama-swap holds a model the run cannot explain";
+      throw new GateBAbort("unexplained residency; nothing was unloaded");
+    }
+    await within(unload(bounded(5 * 60_000)), Math.max(0, Math.min(5 * 60_000, remaining())), "the recovery unload");
     if (options.prior !== null && !safetyStop) {
-      const restored = await warm(options.prior, bounded(8 * 60_000), Math.max(1, Math.min(8 * 60_000, remaining())));
-      if (!restored.ok) throw new Error(`restoring ${options.prior} failed (HTTP ${restored.status})`);
-      await expectExactly(new Set([options.prior]), bounded(10_000));
-      recovery.verified = true;
-    } else if (options.prior === null) {
-      await expectExactly(new Set(), bounded(10_000));
-      recovery.verified = true;
-    } else {
-      recovery.error = "the prior model was not reloaded after a safety stop";
+      const budget = Math.max(1, Math.min(8 * 60_000, remaining()));
+      const restored = await within(warm(options.prior, bounded(budget), budget), budget, "the restoration load");
+      if (!restored.ok) throw new GateBAbort(`restoring ${options.prior} failed (HTTP ${restored.status})`);
+      resident = new Set([options.prior]);
+      inFlight = null;
+    } else if (options.prior !== null) {
+      throw new GateBAbort("the prior model was not reloaded after a safety stop");
     }
   } catch (err) {
     recovery.error = errorText(recoveryAbort.signal.aborted ? recoveryAbort.signal.reason : err);
   }
   watchStop.abort();
-  await watch.stop();
+  const watchStopped = await watch.stop(Math.max(0, Math.min(10_000, remaining())));
+  if (!watchStopped) {
+    safetyStop = true;
+    aborted ??= "the host watch did not stop in time";
+  }
 
+  // Final checks, in this order, the last one immediately before the caller's release decision.
   let protectedAfter: ProtectedUnitState[] | null = null;
   let oomAfter: number | null = null;
   let finalOk = false;
   try {
-    protectedAfter = await deps.readProtected();
-    oomAfter = (await deps.readSample()).oomKill;
-    finalOk = sameProtected(protectedBefore, protectedAfter) && oomAfter !== null && oomAfter <= oomBefore;
-    if (!finalOk) {
+    if (recovery.error !== null || remaining() <= 0) throw new GateBAbort(recovery.error ?? "no time left for the final checks");
+    const budget = (): number => Math.max(0, remaining());
+    const sample = await within(deps.readSample(), Math.min(2_000, budget()), "the final host sample");
+    oomAfter = sample.oomKill;
+    protectedAfter = await within(deps.readProtected(), Math.min(30_000, budget()), "the final protected-unit scan");
+    if (!sameProtected(protectedBefore, protectedAfter)) throw new GateBAbort("a protected service changed by the end of the run");
+    if (oomAfter === null || oomAfter > oomBefore) throw new GateBAbort("the oom_kill counter changed by the end of the run");
+    if (sample.usableBytes < GATE_B_LIMITS.minUsableBytes) throw new GateBAbort("usable memory was below 8 GiB at the end of the run");
+    await within(expectExactly(new Set(options.prior === null ? [] : [options.prior]), AbortSignal.timeout(Math.max(1, Math.min(10_000, budget())))), Math.min(10_000, budget()), "the final residency check");
+    recovery.verified = true;
+    finalOk = true;
+  } catch (err) {
+    const reason = errorText(err);
+    recovery.error ??= reason;
+    if (err instanceof GateBAbort && err.safety && !/recovery deadline|final checks/.test(reason)) {
       safetyStop = true;
-      aborted ??= "a protected service or the oom_kill counter changed by the end of the run";
+      aborted ??= reason;
     }
-  } catch {
-    aborted ??= "post-run state could not be read";
   }
-  const safeToRelease = recovery.verified && finalOk && !safetyStop && watch.violation === null;
+  const safeToRelease = finalOk && !safetyStop && watch.violation === null;
   return { results, aborted, safetyStop, recovery, safeToRelease, loadsUsed, protectedBefore, protectedAfter, oomBefore, oomAfter };
 }
 
@@ -548,11 +631,13 @@ export function analyseGateB(results: readonly LoadResult[]): ModelCalibration[]
 }
 
 /** One line on how the run ended, for the summary. */
-export function gateBStatusLine(outcome: GateBOutcome | null, closeError: string | null): string {
+export function gateBStatusLine(outcome: GateBOutcome | null, closeError: string | null, closed = false): string {
   if (outcome === null) return `The calibration did not start${closeError === null ? "" : `: ${closeError}`}.`;
   const parts = [outcome.aborted === null ? "Run completed." : `Run aborted: ${outcome.aborted}.`];
   parts.push(outcome.recovery.verified ? "Opening residency restored and verified." : `Residency NOT verified: ${outcome.recovery.error ?? "unknown"}.`);
-  parts.push(outcome.safeToRelease ? "Window released." : "Window held until server expiry; owner check needed.");
+  parts.push(closed ? "Window released and verified closed."
+    : outcome.safeToRelease ? "Window release was allowed but not verified; owner check needed."
+    : "Window held until server expiry; owner check needed.");
   if (closeError !== null) parts.push(`Window close problem: ${closeError}.`);
   return parts.join(" ");
 }

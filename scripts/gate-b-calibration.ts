@@ -41,6 +41,7 @@ import {
   GateBAbort,
   analyseGateB,
   buildGateBPlan,
+  errorText,
   gateBStatusLine,
   parseHostSample,
   renderGateB,
@@ -66,8 +67,31 @@ export const DEFAULT_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ["gpt-oss-120b", "qwen35-122b-a10b"],
   ["qwen35-122b-a10b", "qwen3-coder-next-80b"],
 ];
-export const GATEWAY_ORIGIN = "http://127.0.0.1:8080";
 export const LLAMASWAP_ORIGIN = "http://127.0.0.1:8091";
+
+/**
+ * The gateway origin is the gateway's own configured listener (HOMESERVER_HOST/HOMESERVER_PORT in
+ * the owner snapshot; the gateway defaults to 127.0.0.1:8080). Only loopback or a Tailscale
+ * (100.64.0.0/10) IPv4 literal is accepted, so the maintenance key never leaves the box's own
+ * listeners. A wildcard bind is reached over loopback.
+ */
+export function gatewayOriginFromEnv(envText: string): string {
+  const rawHost = envFileValue(envText, "HOMESERVER_HOST") ?? "127.0.0.1";
+  const host = rawHost === "0.0.0.0" || rawHost === "::" ? "127.0.0.1" : rawHost;
+  const port = envFileValue(envText, "HOMESERVER_PORT") ?? "8080";
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  const octets = m === null ? null : m.slice(1).map(Number);
+  const loopback = host === "127.0.0.1";
+  const tailnet = octets !== null && octets.every((o) => o <= 255) && octets[0] === 100 && octets[1]! >= 64 && octets[1]! <= 127;
+  if (!loopback && !tailnet) throw new Error("HOMESERVER_HOST in the snapshot is not loopback or a Tailscale address");
+  if (!/^[0-9]{2,5}$/.test(port) || Number(port) > 65_535) throw new Error("HOMESERVER_PORT in the snapshot is not a port");
+  return `http://${host}:${port}`;
+}
+
+/** The key is used only as a bearer token; a malformed one fails with a fixed message. */
+export function assertKeyShape(key: string): void {
+  if (!/^[\x21-\x7e]{16,512}$/.test(key)) throw new Error("M5_MAINTENANCE_KEY is missing or malformed");
+}
 /** Drain the gateway for at most this long when the window opens. */
 export const DRAIN_TIMEOUT_S = 60;
 /** End of TTL reserved for recovery: unload (5 min) + restore (8 min) + verification and close. */
@@ -140,21 +164,22 @@ export function residentToRestore(opened: MaintenanceWindowOpeningEvidence): str
   return rows[0]!.model;
 }
 
-/** Fetch that never follows a redirect and only reaches the two approved loopback origins. */
-export const boundFetch: typeof fetch = (input, init) => {
-  const url = new URL(input instanceof Request ? input.url : String(input));
-  if (url.origin !== GATEWAY_ORIGIN && url.origin !== LLAMASWAP_ORIGIN) {
-    return Promise.reject(new Error(`refusing a request outside the approved origins: ${url.origin}`));
-  }
-  return fetch(url, { ...init, redirect: "error" });
-};
+/** Fetch that never follows a redirect and only reaches the gateway and llama-swap origins. */
+export function boundFetch(gatewayOrigin: string): typeof fetch {
+  return (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.origin !== gatewayOrigin && url.origin !== LLAMASWAP_ORIGIN) {
+      return Promise.reject(new Error("refusing a request outside the approved origins"));
+    }
+    return fetch(url, { ...init, redirect: "error" });
+  };
+}
 
-/** Overrides of the fixed origins are refused rather than silently ignored. */
+/** URL overrides are refused rather than silently ignored. */
 export function assertFixedOrigins(env: NodeJS.ProcessEnv): void {
-  for (const [key, origin] of [["GATE_B_GATEWAY_URL", GATEWAY_ORIGIN], ["LLAMASWAP_URL", LLAMASWAP_ORIGIN]] as const) {
-    const value = env[key];
-    if (value !== undefined && value.replace(/\/+$/, "") !== origin) throw new Error(`${key} must be ${origin} for gate B`);
-  }
+  if (env["GATE_B_GATEWAY_URL"] !== undefined) throw new Error("GATE_B_GATEWAY_URL is not supported; the gateway origin comes from the snapshot");
+  const swap = env["LLAMASWAP_URL"];
+  if (swap !== undefined && swap.replace(/\/+$/, "") !== LLAMASWAP_ORIGIN) throw new Error(`LLAMASWAP_URL must be ${LLAMASWAP_ORIGIN} for gate B`);
 }
 
 interface Inputs {
@@ -162,7 +187,8 @@ interface Inputs {
   configSha256: string;
   /** sha256sum line of the live config the owner snapshot came from, when present beside it. */
   liveConfigSha256: string | null;
-  gpuPci: string;
+  gpuPci: string | null;
+  gatewayOrigin: string;
   protectedUnits: string[];
   liveRelease: string | null;
   runnerRelease: string | null;
@@ -202,20 +228,22 @@ async function readInputs(args: string[]): Promise<Inputs> {
         return null;
       }
     })(),
-    gpuPci: envFileValue(envText, "HOMESERVER_GPU_SERVING_PCI_ADDRESS") ?? "0000:c5:00.0",
+    // Unset means unbound: GTT is reported as unavailable rather than read from a guessed device.
+    gpuPci: envFileValue(envText, "HOMESERVER_GPU_SERVING_PCI_ADDRESS") ?? null,
+    gatewayOrigin: gatewayOriginFromEnv(envText),
     protectedUnits: flags("--protected", args).length > 0 ? flags("--protected", args) : [...DEFAULT_PROTECTED_UNITS],
     liveRelease,
     runnerRelease,
   };
 }
 
-async function readSample(gpuPci: string): Promise<HostSample> {
+async function readSample(gpuPci: string | null): Promise<HostSample> {
   const optional = (p: string): Promise<string | null> => readFile(p, "utf8").catch(() => null);
   const [meminfo, psi, vmstat, gtt] = await Promise.all([
     readFile("/proc/meminfo", "utf8"),
     optional("/proc/pressure/memory"),
     optional("/proc/vmstat"),
-    readPciDeviceGttUsed(gpuPci),
+    gpuPci === null ? Promise.resolve(null) : readPciDeviceGttUsed(gpuPci),
   ]);
   return parseHostSample(Date.now(), meminfo, psi, vmstat, gtt);
 }
@@ -246,11 +274,17 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-export function llamaSwapDeps(base: string, fetchImpl: typeof fetch = boundFetch): Pick<GateBDeps, "running" | "warm" | "unloadAll"> {
+export function llamaSwapDeps(base: string, fetchImpl: typeof fetch): Pick<GateBDeps, "running" | "warm" | "unloadAll"> {
   const running = async (signal: AbortSignal): Promise<Array<{ model: string; state: string }>> => {
     const res = await fetchImpl(`${base}/running`, { signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]) });
     if (!res.ok) throw new Error(`llama-swap /running: HTTP ${res.status}`);
-    return parseRunning(await res.json());
+    let body: unknown;
+    try {
+      body = await res.json();
+    } catch {
+      throw new Error("llama-swap /running returned malformed JSON");
+    }
+    return parseRunning(body);
   };
   return {
     running,
@@ -280,9 +314,9 @@ export function llamaSwapDeps(base: string, fetchImpl: typeof fetch = boundFetch
 }
 
 /** Proves that the window opened at `startedAt` is still the gateway's active exclusive window. */
-export function windowChecker(apiKey: string, startedAt: string, fetchImpl: typeof fetch = boundFetch): GateBDeps["checkWindow"] {
+export function windowChecker(gatewayOrigin: string, apiKey: string, startedAt: string, fetchImpl: typeof fetch): GateBDeps["checkWindow"] {
   return async (signal) => {
-    const res = await fetchImpl(`${GATEWAY_ORIGIN}/admin/maintenance/window`, {
+    const res = await fetchImpl(`${gatewayOrigin}/admin/maintenance/window`, {
       headers: { authorization: `Bearer ${apiKey}` },
       signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
     });
@@ -311,6 +345,7 @@ async function main(): Promise<void> {
     liveRelease: inputs.liveRelease,
     runnerRelease: inputs.runnerRelease,
     gpuPci: inputs.gpuPci,
+    gatewayOrigin: inputs.gatewayOrigin,
     protected: protectedNow,
     usableGiB: Math.round((sample.usableBytes / 1024 ** 3) * 100) / 100,
     oomKill: sample.oomKill,
@@ -333,9 +368,13 @@ async function main(): Promise<void> {
   if (!windowEndRaw || !/Z$/.test(windowEndRaw) || !Number.isFinite(windowEnd)) throw new Error("--window-end <ISO-8601 UTC, ending in Z> is required");
   const ttlSeconds = windowTtlSeconds(Date.now(), windowEnd);
   const apiKey = process.env["M5_MAINTENANCE_KEY"] ?? "";
-  if (!apiKey.trim()) throw new Error("M5_MAINTENANCE_KEY is required");
-  const outDir = flag("--out-dir", args) ?? join(homedir(), "gate-b", new Date().toISOString().slice(0, 10));
-  mkdirSync(outDir, { recursive: true, mode: 0o700 });
+  assertKeyShape(apiKey);
+  const fetchImpl = boundFetch(inputs.gatewayOrigin);
+  // One fresh directory per attempt, so samples always pair with their own receipt.
+  const outRoot = flag("--out-root", args) ?? join(homedir(), "gate-b", "runs");
+  mkdirSync(outRoot, { recursive: true, mode: 0o700 });
+  const outDir = join(outRoot, new Date().toISOString().replace(/[:.]/g, "-"));
+  mkdirSync(outDir, { mode: 0o700 });
   const samplesPath = join(outDir, "samples.jsonl");
   writeFileSync(join(outDir, "plan.json"), `${JSON.stringify({ ...summary, ttlSeconds, windowEnd: windowEndRaw }, null, 2)}\n`, { mode: 0o600 });
 
@@ -347,11 +386,12 @@ async function main(): Promise<void> {
   let startError: string | null = null;
   let closeError: string | null = null;
   let restored: string | null = null;
+  let closed = false;
   try {
     const evidence = await runMaintenanceWindowCommand(
-      { baseUrl: GATEWAY_ORIGIN, ttlSeconds, drainTimeoutSeconds: DRAIN_TIMEOUT_S, abortBeforeExpirySeconds: CLEANUP_RESERVE_S, command: ["gate-b-calibration"] },
+      { baseUrl: inputs.gatewayOrigin, ttlSeconds, drainTimeoutSeconds: DRAIN_TIMEOUT_S, abortBeforeExpirySeconds: CLEANUP_RESERVE_S, command: ["gate-b-calibration"] },
       {
-        fetch: boundFetch,
+        fetch: fetchImpl,
         apiKey,
         signal: termination.signal,
         // Release only once the opening residency is proven again and no safety rule fired;
@@ -369,28 +409,30 @@ async function main(): Promise<void> {
             sleep,
             readSample: () => readSample(inputs.gpuPci),
             readProtected: () => readProtected(inputs.protectedUnits),
-            checkWindow: windowChecker(apiKey, opened.startedAt),
-            ...llamaSwapDeps(LLAMASWAP_ORIGIN),
+            checkWindow: windowChecker(inputs.gatewayOrigin, apiKey, opened.startedAt, fetchImpl),
+            ...llamaSwapDeps(LLAMASWAP_ORIGIN, fetchImpl),
             writeSample: (x) => appendFileSync(samplesPath, `${JSON.stringify(x)}\n`, { mode: 0o600 }),
             log,
           };
           outcome = await runGateB(inputs.plan, deps, AbortSignal.any([windowSignal, termination.signal]), {
             prior: restored,
+            baseline: { protectedUnits: protectedNow, oomKill: sample.oomKill! },
             recoveryDeadlineAt: childDeadlineAt + (CLEANUP_RESERVE_S - CLOSE_MARGIN_S) * 1000,
           });
           return outcome.aborted === null && outcome.safeToRelease ? 0 : 1;
         },
       },
     );
+    closed = evidence.restored === true;
     writeFileSync(join(outDir, "window.json"), `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600 });
   } catch (err) {
-    closeError = err instanceof Error ? err.message : String(err);
+    closeError = err instanceof Error && !(err instanceof TypeError) ? err.message.slice(0, 300) : errorText(err);
   } finally {
     for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.removeListener(s, onSignal);
   }
   const final = outcome as GateBOutcome | null;
   const calibration = final === null ? [] : analyseGateB(final.results);
-  const status = gateBStatusLine(final, startError ?? closeError);
+  const status = gateBStatusLine(final, startError ?? closeError, closed);
   writeFileSync(join(outDir, "receipt.json"), `${JSON.stringify({ ...summary, ttlSeconds, outcome: final, calibration, restored, startError, closeError }, null, 2)}\n`, { mode: 0o600 });
   writeFileSync(join(outDir, "summary.md"), renderGateB(calibration, status, final?.results ?? []), { mode: 0o600 });
   log(`${status} Receipt in ${outDir}`);
