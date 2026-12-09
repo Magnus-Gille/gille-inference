@@ -107,7 +107,7 @@ const DOCTOR_INFERENCE_PROBE_ERROR_CODES = new Set([
   "invalid_input", "malformed_mcp", "tool_error", "timeout", "network_failure",
   "upstream_error", "upstream_connection_failed", "upstream_timeout", "rate_limited",
   "quota_exhausted", "model_not_allowed", "model_unavailable", "model_temporarily_unavailable",
-  "budget_exceeded", "token_limit_reached", "completion_unconfirmed",
+  "budget_exceeded", "token_limit_reached", "completion_unconfirmed", "server_busy",
 ]);
 const DOCTOR_INFERENCE_PROBE_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 
@@ -1264,7 +1264,13 @@ export function classifyAskRefusal(text) {
 }
 
 // Retryability is part of each code's contract, so it is fixed here, not taken from the peer.
-const ASK_REFUSAL_RETRYABLE = new Map([["insufficient_memory", true], ["memory_admission_unavailable", false]]);
+// `server_busy` is gateway admission saturation (INFER-242): it must stay distinguishable from a
+// connector transport failure and keep the gateway's request id and delay.
+const ASK_REFUSAL_RETRYABLE = new Map([
+  ["insufficient_memory", true],
+  ["memory_admission_unavailable", false],
+  ["server_busy", true],
+]);
 /**
  * The gateway's own machine-readable cause, when it sends one in the result's `_meta` (newer
  * gateways). Preferred over reading the sentence. Returns null for anything else, so an older
