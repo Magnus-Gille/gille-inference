@@ -60,6 +60,8 @@ def unprivileged_submit(groups):
                     json.dump({"reply": submit()}, reply)
                 except PermissionError:
                     json.dump({"socketDenied": True}, reply)
+                except (OSError, http.client.HTTPException, ValueError) as error:
+                    json.dump({"clientError": type(error).__name__}, reply)
             os._exit(0)
         except Exception:
             os._exit(1)
@@ -208,6 +210,19 @@ def fixture(work):
         cgroup = Path("/sys/fs/cgroup") / effective["ControlGroup"].lstrip("/")
         assert (cgroup / "memory.max").read_text().strip() == "536870912"
         assert (cgroup / "memory.swap.max").read_text().strip() == "0"
+    except Exception:
+        # These random unit names contain only the disposable fixture's logs.
+        # Capture failures before teardown removes the invocation from systemd.
+        for unit in (socket_unit, service):
+            try:
+                status = command("systemctl", "show", unit, "-p", "ActiveState", "-p", "SubState",
+                                 "-p", "Result", "-p", "ExecMainCode", "-p", "ExecMainStatus", check=False)
+                print(f"{unit}:\n{status.stdout}", flush=True)
+                journal = command("journalctl", "--boot", "--unit", unit, "--no-pager", "-n", "25", check=False)
+                print(journal.stdout, flush=True)
+            except (OSError, subprocess.SubprocessError) as error:
+                print(f"Diagnostics unavailable for {unit}: {type(error).__name__}", flush=True)
+        raise
     finally:
         cleanup(written, service, socket_unit)
     print("Systemd broker socket activation, unprivileged access control, publication and stop verified")
