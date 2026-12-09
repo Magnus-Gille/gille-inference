@@ -107,7 +107,7 @@ const DOCTOR_INFERENCE_PROBE_ERROR_CODES = new Set([
   "invalid_input", "malformed_mcp", "tool_error", "timeout", "network_failure",
   "upstream_error", "upstream_connection_failed", "upstream_timeout", "rate_limited",
   "quota_exhausted", "model_not_allowed", "model_unavailable", "model_temporarily_unavailable",
-  "budget_exceeded", "token_limit_reached", "completion_unconfirmed",
+  "budget_exceeded", "token_limit_reached", "completion_unconfirmed", "server_busy",
 ]);
 const DOCTOR_INFERENCE_PROBE_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 
