@@ -60,7 +60,10 @@ operations tracker, not in this public repository.)
    owner or inside an owner-approved controlled-evaluation envelope (`AGENTS.md`). Prerequisites
    that a runbook in this repository tells the owner to perform by hand (for example creating the
    service account before `deploy/claude-op/harden.sh` runs) count as reviewed when they are
-   ticketed and run by the owner exactly as documented. Never as an ad-hoc command in somebody's
+   ticketed and run by the owner exactly as documented. That covers the documented procedure, not
+   code it downloads: a step that fetches mutable code (for example the vendor's Claude Code
+   installer) either verifies a reviewed artifact or is recorded in its ticket as explicit trust
+   in that vendor's installer. Never as an ad-hoc command in somebody's
    shell.
 
 5. **Standing prohibitions on the M5**, for every agent and project including this one:
