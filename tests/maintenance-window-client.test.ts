@@ -109,6 +109,63 @@ describe("maintenance window client", () => {
     expect(actions).toEqual(["open", "verify", "close"]);
   });
 
+  it("retires within the trusted child callback after cleanup and does not close twice", async () => {
+    const opened = { mode: "exclusive", startedAt: "1970-01-01T00:00:01.000Z",
+      expiresAt: "1970-01-01T00:01:00.000Z", runningModels: [] };
+    const actions: string[] = [];
+    let cleanup = false;
+    await expect(runMaintenanceWindowCommand({
+      baseUrl: "http://127.0.0.1:8080", ttlSeconds: 60, drainTimeoutSeconds: 5, command: ["true"],
+    }, {
+      apiKey: "fixture-admin", now: () => 2_000, canReleaseWindow: () => cleanup,
+      runChild: async (_command, _opened, _signal, _deadline, verifyWindow, retireWindow) => {
+        expect(typeof retireWindow).toBe("function");
+        await expect(retireWindow()).rejects.toThrow("cleanup is unverified");
+        expect(actions).toEqual(["open"]);
+        cleanup = true;
+        await Promise.all([retireWindow(), retireWindow()]);
+        await expect(verifyWindow()).rejects.toThrow("no longer live");
+        expect(actions).toEqual(["open", "close", "status"]);
+        return 0;
+      },
+      fetch: async (_url, init) => {
+        if (init?.method === "GET") {
+          actions.push("status");
+          return json(200, { active: false });
+        }
+        const body = JSON.parse(String(init?.body)) as { action: string; token?: string };
+        actions.push(body.action);
+        if (body.action === "open") return json(201, { token: "fixture-window", evidence: opened });
+        expect(body.token).toBe("fixture-window");
+        return json(200, { restored: true });
+      },
+    })).resolves.toMatchObject({ restored: true, childExitCode: 0 });
+    expect(actions).toEqual(["open", "close", "status"]);
+  });
+
+  it("does not retry or report an unproved early close", async () => {
+    const actions: string[] = [];
+    await expect(runMaintenanceWindowCommand({
+      baseUrl: "http://127.0.0.1:8080", ttlSeconds: 60, drainTimeoutSeconds: 5, command: ["true"],
+    }, {
+      apiKey: "fixture-admin", now: () => 2_000, canReleaseWindow: () => true,
+      runChild: async (_command, _opened, _signal, _deadline, _verify, retireWindow) => {
+        await retireWindow();
+        return 0;
+      },
+      fetch: async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as { action: string };
+        actions.push(body.action);
+        if (body.action === "open") return json(201, { token: "fixture-window", evidence: {
+          mode: "exclusive", startedAt: "1970-01-01T00:00:01.000Z",
+          expiresAt: "1970-01-01T00:01:00.000Z", runningModels: [],
+        } });
+        return json(200, { restored: false });
+      },
+    })).rejects.toThrow("gateway did not confirm retirement");
+    expect(actions).toEqual(["open", "close"]);
+  });
+
   it("restores even when the child fails", async () => {
     let restored = false;
     await expect(runMaintenanceWindowCommand(

@@ -43,6 +43,8 @@ export interface MaintenanceWindowClientDependencies {
     childDeadlineAt: number,
     /** Token-bound proof for the trusted supervisor, intentionally unavailable to subprocesses. */
     verifyWindow: () => Promise<void>,
+    /** Retire after the trusted supervisor proves cleanup, before it publishes readiness. */
+    retireWindow: () => Promise<void>,
   ): Promise<number>;
   now?: () => number;
   /** A runtime supervisor may retain exclusion when shutdown/restoration cannot be proved.
@@ -112,6 +114,7 @@ export async function runMaintenanceWindowCommand(
         drainTimeoutSeconds: plan.drainTimeoutSeconds,
       }),
       signal: deps.signal ? AbortSignal.any([deps.signal, openTimeout]) : openTimeout,
+      redirect: "error",
     }),
     "opening exclusive maintenance window",
   ) as Partial<OpenResponse>;
@@ -121,6 +124,37 @@ export async function runMaintenanceWindowCommand(
 
   let childExitCode = 1;
   let childError: unknown;
+  let closeAttempt: Promise<void> | undefined;
+  const closeAndReadback = (strictRetirement: boolean): Promise<void> => {
+    // In particular, never repeat a close with an unknown outcome in the outer finally.
+    closeAttempt ??= Promise.resolve().then(async () => {
+      const restored = await parseJsonResponse(
+        await deps.fetch(url, {
+          method: "POST",
+          headers: authHeaders(deps.apiKey),
+          body: JSON.stringify({ action: "close", token: openedBody.token }),
+          signal: AbortSignal.timeout(RESTORE_REQUEST_TIMEOUT_MS),
+          redirect: "error",
+        }),
+        "restoring exclusive maintenance window",
+      ) as { restored?: unknown } | null;
+      if (strictRetirement && restored?.restored !== true) {
+        throw new Error("gateway did not confirm retirement of the owned maintenance window");
+      }
+      const status = await parseJsonResponse(
+        await deps.fetch(url, {
+          method: "GET",
+          headers: authHeaders(deps.apiKey),
+          signal: AbortSignal.timeout(RESTORE_REQUEST_TIMEOUT_MS),
+          redirect: "error",
+          cache: "no-store",
+        }),
+        "verifying maintenance-window restore",
+      ) as { active?: unknown } | null;
+      if (status?.active !== false) throw new Error("gateway did not verify maintenance-window restore");
+    });
+    return closeAttempt;
+  };
   try {
     if (
       openedBody.evidence?.mode !== "exclusive" ||
@@ -148,7 +182,7 @@ export async function runMaintenanceWindowCommand(
     const { startedAt, expiresAt } = openedBody.evidence;
     let childRunning = true;
     const requireLiveChild = (): void => {
-      if (!childRunning || childAbort.signal.aborted || (deps.now ?? Date.now)() >= childDeadlineAt) {
+      if (!childRunning || closeAttempt || childAbort.signal.aborted || (deps.now ?? Date.now)() >= childDeadlineAt) {
         throw new Error("exclusive maintenance window is no longer live for this command");
       }
     };
@@ -171,9 +205,15 @@ export async function runMaintenanceWindowCommand(
         throw new Error("gateway did not verify the owned exclusive maintenance window");
       }
     };
+    const retireWindow = async (): Promise<void> => {
+      if (!childRunning || deps.canReleaseWindow?.() !== true) {
+        throw new Error("maintenance window retained: runtime cleanup is unverified");
+      }
+      await closeAndReadback(true);
+    };
     try {
       childExitCode = await deps.runChild(plan.command, openedBody.evidence, childAbort.signal,
-        childDeadlineAt, verifyWindow);
+        childDeadlineAt, verifyWindow, retireWindow);
     } finally {
       childRunning = false;
       clearTimeout(expiryTimer);
@@ -181,27 +221,14 @@ export async function runMaintenanceWindowCommand(
   } catch (error) {
     childError = error;
   } finally {
-    if (deps.canReleaseWindow && !deps.canReleaseWindow()) {
-      throw new Error("maintenance window retained until server expiry: runtime cleanup is unverified; operator intervention required", { cause: childError });
+    if (closeAttempt) {
+      await closeAttempt;
+    } else {
+      if (deps.canReleaseWindow && !deps.canReleaseWindow()) {
+        throw new Error("maintenance window retained until server expiry: runtime cleanup is unverified; operator intervention required", { cause: childError });
+      }
+      await closeAndReadback(false);
     }
-    await parseJsonResponse(
-      await deps.fetch(url, {
-        method: "POST",
-        headers: authHeaders(deps.apiKey),
-        body: JSON.stringify({ action: "close", token: openedBody.token }),
-        signal: AbortSignal.timeout(RESTORE_REQUEST_TIMEOUT_MS),
-      }),
-      "restoring exclusive maintenance window",
-    );
-    const status = await parseJsonResponse(
-      await deps.fetch(url, {
-        method: "GET",
-        headers: authHeaders(deps.apiKey),
-        signal: AbortSignal.timeout(RESTORE_REQUEST_TIMEOUT_MS),
-      }),
-      "verifying maintenance-window restore",
-    ) as { active?: unknown };
-    if (status.active !== false) throw new Error("gateway did not verify maintenance-window restore");
   }
   if (childError !== undefined) throw childError;
   const endedAt = new Date((deps.now ?? Date.now)()).toISOString();

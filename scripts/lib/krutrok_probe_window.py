@@ -1,0 +1,126 @@
+"""Private pipe peer for the trusted Krutrök host supervisor.
+
+The caller supplies inherited control descriptors and trusted host measurements. No
+operator credential or window token enters this module or its probe subprocess.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import os
+import select
+import socket
+import stat
+from typing import Protocol
+
+from .accounted_host_io import boottime_ns
+from .krutrok_probe_supervisor import ProbeRefused
+from .krutrok_probe_systemd import PreparedProbe, run_systemd_probe
+
+FRAME_LIMIT = 32
+
+
+class WindowControl:
+    def __init__(self, replies, requests, deadline_ns, *, clock=boottime_ns):
+        ack, req = os.fstat(replies), os.fstat(requests)
+        for fd, metadata in ((replies, ack), (requests, req)):
+            if stat.S_ISSOCK(metadata.st_mode):
+                with socket.socket(fileno=os.dup(fd)) as port:
+                    if (port.family != socket.AF_UNIX or port.type != socket.SOCK_STREAM
+                            or port.getsockname() or port.getpeername()):
+                        raise ProbeRefused("probe control socket is not an anonymous local pair")
+            elif not stat.S_ISFIFO(metadata.st_mode):
+                raise ProbeRefused("probe control descriptors must be inherited pipes")
+        if replies == requests or (ack.st_dev, ack.st_ino) == (req.st_dev, req.st_ino):
+            raise ProbeRefused("probe control descriptors must be distinct")
+        for fd in (replies, requests):
+            os.set_inheritable(fd, False)
+            os.set_blocking(fd, False)
+        self.replies, self.requests, self.deadline_ns = replies, requests, deadline_ns
+        self.clock = clock
+        self.broken = False
+
+    def _wait(self, fd, event):
+        remaining = self.deadline_ns - self.clock()
+        if remaining <= 0:
+            raise ProbeRefused("probe window control deadline expired")
+        poll = select.poll()
+        poll.register(fd, event)
+        ready = poll.poll(min(11_000, (remaining + 999_999) // 1_000_000))
+        if not ready or not ready[0][1] & event or self.clock() >= self.deadline_ns:
+            raise ProbeRefused("probe window control pipe is unavailable")
+
+    def exchange(self, operation):
+        if self.broken or operation not in (b"verify-prepare", b"verify-release", b"retire"):
+            raise ProbeRefused("probe window control cannot be reused")
+        try:
+            self._wait(self.requests, select.POLLOUT)
+            if os.write(self.requests, operation + b"\n") != len(operation) + 1:
+                raise ProbeRefused("probe window control request was truncated")
+            response = bytearray()
+            while b"\n" not in response and len(response) < FRAME_LIMIT:
+                self._wait(self.replies, select.POLLIN)
+                data = os.read(self.replies, FRAME_LIMIT - len(response))
+                if not data:
+                    raise ProbeRefused("probe window control peer disconnected")
+                response.extend(data)
+            if self.clock() >= self.deadline_ns or response not in (operation + b" ok\n", operation + b" refused\n"):
+                raise ProbeRefused("probe window control acknowledgement was not bound to the request")
+        except (OSError, ProbeRefused) as error:
+            self.broken = True
+            raise ProbeRefused("probe window control response could not be verified") from error
+        if response == operation + b" refused\n":
+            raise ProbeRefused("gateway did not verify the owned probe window")
+
+
+class ProtectedHostEvidence(Protocol):
+    def verify_host_preflight(self) -> None: ...
+    def verify_effective_isolation(self, process: PreparedProbe) -> None: ...
+    def observe_probe(self, invocation: str) -> object: ...
+    def verify_restoration(self) -> None: ...
+
+
+class GatewayBoundProbeHost:
+    def __init__(self, control: WindowControl, host: ProtectedHostEvidence):
+        self.control, self.host = control, host
+        self.restored = False
+
+    def verify_window_and_host(self):
+        self.host.verify_host_preflight()
+        self.control.exchange(b"verify-prepare")
+
+    def verify_effective_isolation(self, process):
+        self.host.verify_effective_isolation(process)
+
+    def verify_owned_window(self):
+        self.control.exchange(b"verify-release")
+
+    def observe_probe(self, invocation):
+        return self.host.observe_probe(invocation)
+
+    def verify_restoration(self):
+        self.host.verify_restoration()
+        self.restored = True
+
+    def release_window_and_verify(self):
+        if not self.restored:
+            raise ProbeRefused("protected host restoration was not established")
+        self.control.exchange(b"retire")
+        self.restored = False
+
+
+@contextmanager
+def inherited_control(deadline_ns):
+    replies, requests = 3, 4
+    control = WindowControl(replies, requests, deadline_ns)
+    try:
+        yield control
+    finally:
+        os.close(replies)
+        os.close(requests)
+
+
+def run_gateway_bound_probe(host: ProtectedHostEvidence, gate, *, digests, run_id, deadline_ns):
+    """Compose the private window channel with the fixed systemd adapter and durable gate."""
+    with inherited_control(deadline_ns) as control:
+        return run_systemd_probe(GatewayBoundProbeHost(control, host), gate, digests=digests,
+                                 run_id=run_id, deadline_ns=deadline_ns)

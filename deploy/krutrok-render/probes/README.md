@@ -92,8 +92,18 @@ a transient service with a fresh activation identity and systemd collection on e
 the fixed slice in place. It pins the created process with a Linux pidfd, checks the exact
 invocation and cgroups, verifies the owned window as its last pre-release operation, and
 signals only the pinned descriptor during cleanup. Unacknowledged starts and late or ambiguous
-stop receipts require independent recovery. The host coordinator and its evaluation envelope
-must be wired and verified before activation.
+stop receipts require independent recovery.
+
+The operator process uses `runKrutrokMaintenanceBridge` with a trusted launcher for the Python
+host peer. The peer uses `run_gateway_bound_probe` with inherited descriptors 3 (replies) and
+4 (requests). Only the operator process holds the gateway credential and the window token.
+The descriptors carry fixed preflight, release and retirement messages with operation-bound
+acknowledgements. Owner cancellation refuses new work while keeping the channel available
+for verified cleanup. The Python peer makes both descriptors non-inheritable before running the
+systemd adapter. It asks for retirement only after the cgroup has stopped and protected host
+restoration has been verified. A malformed or lost acknowledgement does not authorize readiness.
+The approved launcher and concrete protected host measurements must still be wired and verified
+against the evaluation envelope before activation.
 
 The probe emits separate JSON lines for pre-driver, before allocation, allocated and after
 release. Compare the allocated sample with before allocation. The `ramBytes` counter is for
