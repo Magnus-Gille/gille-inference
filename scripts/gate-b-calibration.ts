@@ -10,7 +10,7 @@
  *
  * USAGE
  *   npx tsx scripts/gate-b-calibration.ts --dry-run [--pair a:b ...] [--no-pairs]
- *   npx tsx scripts/gate-b-calibration.ts --window-end <ISO-8601 UTC> [--out-dir <dir>] [--pair a:b ...] [--no-pairs]
+ *   npx tsx scripts/gate-b-calibration.ts --window-end <ISO-8601 UTC> [--out-root <dir>] [--pair a:b ...] [--no-pairs]
  *
  * --dry-run sends no request to the gateway or llama-swap: it reads the llama-swap config, the
  * gateway env file, one host-memory sample and `systemctl show` of the protected units, and prints
@@ -55,6 +55,7 @@ import {
 import { parseHostMemoryBudgets, readPciDeviceGttUsed } from "../src/homeserver/host-memory-admission.js";
 import { existingKeys } from "../src/homeserver/manual-promotion.js";
 import {
+  childEnvironmentWithoutMaintenanceKey,
   runMaintenanceWindowCommand,
   type MaintenanceWindowOpeningEvidence,
 } from "../src/homeserver/maintenance-window-client.js";
@@ -216,7 +217,7 @@ async function readInputs(args: string[]): Promise<Inputs> {
   } catch { /* recorded as null */ }
   let runnerRelease: string | null = null;
   try {
-    runnerRelease = (await run("git", ["rev-parse", "HEAD"])).stdout.trim();
+    runnerRelease = (await run("git", ["rev-parse", "HEAD"], { env: childEnvironmentWithoutMaintenanceKey(process.env), timeout: 10_000 })).stdout.trim();
   } catch { /* recorded as null */ }
   return {
     plan,
@@ -251,7 +252,7 @@ async function readSample(gpuPci: string | null): Promise<HostSample> {
 async function readProtected(units: string[]): Promise<ProtectedUnitState[]> {
   const out: ProtectedUnitState[] = [];
   for (const unit of units) {
-    const { stdout } = await run("systemctl", ["show", unit, "-p", "LoadState,ActiveState,MainPID,NRestarts,MemoryMin,MemoryLow,MemoryHigh,MemoryMax"], { timeout: 10_000 });
+    const { stdout } = await run("systemctl", ["show", unit, "-p", "LoadState,ActiveState,MainPID,NRestarts,MemoryMin,MemoryLow,MemoryHigh,MemoryMax"], { timeout: 10_000, env: childEnvironmentWithoutMaintenanceKey(process.env) });
     const v = (k: string): string => envFileValue(stdout, k) ?? "";
     if (v("LoadState") !== "loaded") throw new Error(`protected unit ${unit} is not loaded`);
     out.push({
@@ -300,12 +301,16 @@ export function llamaSwapDeps(base: string, fetchImpl: typeof fetch): Pick<GateB
       signal.throwIfAborted();
       return { ok: res.ok, status: res.status };
     },
-    async unloadAll(signal) {
+    async unloadAll(signal, mayHold) {
       const res = await fetchImpl(`${base}/api/models/unload`, { method: "POST", signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]) });
       await res.arrayBuffer();
       if (!res.ok) throw new Error(`llama-swap unload: HTTP ${res.status}`);
       const deadline = Date.now() + 120_000;
-      while ((await running(signal)).length > 0) {
+      // Every snapshot read on the way is validated, so an arrival is never erased unseen.
+      while (true) {
+        const rows = await running(signal);
+        if (rows.some((r) => !mayHold.has(r.model))) throw new GateBAbort("llama-swap residency differs from what the step expects");
+        if (rows.length === 0) return;
         if (Date.now() >= deadline) throw new GateBAbort("models stayed resident 2 minutes after unload");
         await sleep(250, signal);
       }
@@ -366,7 +371,7 @@ async function main(): Promise<void> {
   const windowEndRaw = flag("--window-end", args);
   const windowEnd = windowEndRaw === undefined ? NaN : Date.parse(windowEndRaw);
   if (!windowEndRaw || !/Z$/.test(windowEndRaw) || !Number.isFinite(windowEnd)) throw new Error("--window-end <ISO-8601 UTC, ending in Z> is required");
-  const ttlSeconds = windowTtlSeconds(Date.now(), windowEnd);
+  windowTtlSeconds(Date.now(), windowEnd); // fail early when too little of the window is left
   const apiKey = process.env["M5_MAINTENANCE_KEY"] ?? "";
   assertKeyShape(apiKey);
   const fetchImpl = boundFetch(inputs.gatewayOrigin);
@@ -376,7 +381,7 @@ async function main(): Promise<void> {
   const outDir = join(outRoot, new Date().toISOString().replace(/[:.]/g, "-"));
   mkdirSync(outDir, { mode: 0o700 });
   const samplesPath = join(outDir, "samples.jsonl");
-  writeFileSync(join(outDir, "plan.json"), `${JSON.stringify({ ...summary, ttlSeconds, windowEnd: windowEndRaw }, null, 2)}\n`, { mode: 0o600 });
+  writeFileSync(join(outDir, "plan.json"), `${JSON.stringify({ ...summary, windowEnd: windowEndRaw }, null, 2)}\n`, { mode: 0o600 });
 
   const termination = new AbortController();
   const onSignal = (s: NodeJS.Signals): void => termination.abort(new Error(`interrupted by ${s}`));
@@ -387,6 +392,10 @@ async function main(): Promise<void> {
   let closeError: string | null = null;
   let restored: string | null = null;
   let closed = false;
+  // Computed immediately before opening, so a slow start can never push the window past its end.
+  const ttlSeconds = windowTtlSeconds(Date.now(), windowEnd);
+  /** Recovery must be done this long before the approved end, whatever the server reports. */
+  const recoveryEndCap = windowEnd - (END_MARGIN_S + CLOSE_MARGIN_S) * 1000;
   try {
     const evidence = await runMaintenanceWindowCommand(
       { baseUrl: inputs.gatewayOrigin, ttlSeconds, drainTimeoutSeconds: DRAIN_TIMEOUT_S, abortBeforeExpirySeconds: CLEANUP_RESERVE_S, command: ["gate-b-calibration"] },
@@ -396,7 +405,7 @@ async function main(): Promise<void> {
         signal: termination.signal,
         // Release only once the opening residency is proven again and no safety rule fired;
         // otherwise the server keeps the fence until its TTL and the owner checks the box.
-        canReleaseWindow: () => outcome === null ? startError !== null : outcome.safeToRelease,
+        canReleaseWindow: () => (outcome as GateBOutcome | null)?.safeToRelease === true,
         runChild: async (_command, opened, windowSignal, childDeadlineAt) => {
           try {
             restored = residentToRestore(opened);
@@ -414,10 +423,12 @@ async function main(): Promise<void> {
             writeSample: (x) => appendFileSync(samplesPath, `${JSON.stringify(x)}\n`, { mode: 0o600 }),
             log,
           };
-          outcome = await runGateB(inputs.plan, deps, AbortSignal.any([windowSignal, termination.signal]), {
+          const recoveryDeadlineAt = Math.min(childDeadlineAt + (CLEANUP_RESERVE_S - CLOSE_MARGIN_S) * 1000, recoveryEndCap);
+          const workEnd = AbortSignal.timeout(Math.max(1, recoveryDeadlineAt - (CLEANUP_RESERVE_S - CLOSE_MARGIN_S) * 1000 - Date.now()));
+          outcome = await runGateB(inputs.plan, deps, AbortSignal.any([windowSignal, termination.signal, workEnd]), {
             prior: restored,
             baseline: { protectedUnits: protectedNow, oomKill: sample.oomKill! },
-            recoveryDeadlineAt: childDeadlineAt + (CLEANUP_RESERVE_S - CLOSE_MARGIN_S) * 1000,
+            recoveryDeadlineAt,
           });
           return outcome.aborted === null && outcome.safeToRelease ? 0 : 1;
         },
@@ -426,7 +437,11 @@ async function main(): Promise<void> {
     closed = evidence.restored === true;
     writeFileSync(join(outDir, "window.json"), `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600 });
   } catch (err) {
-    closeError = err instanceof Error && !(err instanceof TypeError) ? err.message.slice(0, 300) : errorText(err);
+    // Only the window client's own fixed messages are kept; anything else is reduced to its class.
+    const message = err instanceof Error ? err.message : "";
+    closeError = /^(maintenance window retained until server expiry|exclusive maintenance window has insufficient TTL|gateway (returned malformed|did not verify)|(opening|restoring|verifying) (exclusive )?maintenance[- ]window[^:]*failed: HTTP \d{3}$)/.test(message)
+      ? message.split(":").slice(0, message.startsWith("maintenance window retained") ? 1 : 2).join(":")
+      : errorText(err);
   } finally {
     for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.removeListener(s, onSignal);
   }

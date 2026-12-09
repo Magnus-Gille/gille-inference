@@ -25,7 +25,9 @@ decision on INFER-352.
    3 hour cap. The last 15 minutes of TTL are reserved for recovery, which must finish one minute
    before expiry. It refuses to start unless the opening residency is empty or exactly one ready
    model, every protected unit is active, `oom_kill` is readable and usable memory is at least
-   8 GiB.
+   8 GiB. The TTL is computed immediately before opening, and recovery is capped to end before
+   `--window-end` whatever the server reports. A refused start touches nothing, but the window is
+   then held until its TTL rather than released on an unproven state.
 4. Every backend mutation (load or unload) first scans the protected units and then, as the last
    step before dispatch, proves that the window opened for this run is still the gateway's active
    window. An unreadable window counts as lost. The readings taken before opening stay the safety
@@ -41,9 +43,12 @@ decision on INFER-352.
    changing state, PID, restart count or memory limits, a lost or unprovable window, a resident
    the step did not expect, a failed or over-long load, the deadline, or a signal.
 7. Recovery, with the watch still running and one absolute deadline: read `/running`; if it holds
-   anything the run cannot explain, touch nothing. Otherwise unload, then reload the opening
+   anything the run cannot explain, touch nothing; if it already equals the opening residency,
+   keep it. Otherwise unload, then reload the opening
    resident unless a host-safety rule fired. Final checks, in order: host sample (all stop rules),
-   protected units, `oom_kill`, and `/running` last. The window is released only when all hold. Otherwise it stays
+   protected units, `oom_kill`, and `/running` last, with the watch still running. The window is
+   released only when all hold within the deadline. Once the window cannot be proved, no further
+   backend request is sent. Otherwise it stays
    held until the server TTL (05:58 Swedish time at the latest) and the run exits non-zero for an owner
    check.
 

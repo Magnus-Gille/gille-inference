@@ -108,6 +108,8 @@ interface HostOpts {
   usableAfter?: { t: number; bytes: number };
   /** The restored model silently exits once the run's work is done. */
   exitAfterRestore?: string;
+  /** oom_kill rises on this readSample call (1-based). */
+  oomOnSample?: number;
   /** Usable memory reads 7 GiB once this many unloads happened. */
   lowAfterUnloads?: number;
   /** warm resolves this much later than its own 1 s (event-loop delay). */
@@ -120,6 +122,7 @@ function fakeHost(opts: HostOpts = {}, initial: string[] = []) {
   const at = (t: number | undefined): boolean => t !== undefined && Date.now() - t0 >= t;
   let loading: string | null = null;
   let oom = 0;
+  let samples = 0;
   const calls: string[] = [];
   const unit: ProtectedUnitState = { unit: "llama-swap.service", activeState: "active", mainPid: "10", restarts: "0", memoryLimits: "x" };
   const deps: GateBDeps = {
@@ -130,6 +133,8 @@ function fakeHost(opts: HostOpts = {}, initial: string[] = []) {
       signal.addEventListener("abort", () => { clearTimeout(t); reject(signal.reason); }, { once: true });
     }),
     readSample: async (): Promise<HostSample> => {
+      samples += 1;
+      if (opts.oomOnSample !== undefined && samples >= opts.oomOnSample) oom = 1;
       if (opts.strayAt && at(opts.strayAt.t) && !calls.includes("stray")) { calls.push("stray"); resident.add(opts.strayAt.model); }
       if (at(opts.oomAt)) oom = 1;
       if (opts.oomWhileLoading !== undefined && loading === opts.oomWhileLoading) oom = 1;
@@ -378,11 +383,16 @@ describe("runGateB round-2 safety", () => {
     expect(out.safeToRelease).toBe(false);
   });
 
-  it("the final checks enforce the 8 GiB floor", async () => {
+  it("low memory at the end of the run blocks the release", async () => {
     const plan = buildGateBPlan({ roster: ["a"], budgeted: new Set(), big: [] });
-    const out = await run(plan, fakeHost({ lowAfterUnloads: 3 }), null);
-    expect(out.results).toHaveLength(1);
+    const host = fakeHost({});
+    const promise = runGateB(plan, host.deps, new AbortController().signal, { prior: null, recoveryDeadlineAt: 10 * 3600_000 });
+    await vi.advanceTimersByTimeAsync(30_990);
+    host.deps.readSample = async () => ({ t: Date.now(), usableBytes: 7 * GIB, memAvailableBytes: 7 * GIB, gttUsedBytes: null, psiFullAvg10: 0, oomKill: 0 });
+    await vi.advanceTimersByTimeAsync(600_000);
+    const out = await promise;
     expect(out.safeToRelease).toBe(false);
+    expect(out.aborted).toMatch(/8 GiB/);
   });
 
   it("recovery leaves an unexplained resident alone and holds the window", async () => {
@@ -412,6 +422,26 @@ describe("runGateB round-2 safety", () => {
     const out = await promise;
     expect(out.aborted).toBe("a load took longer than its deadline");
     expect(out.results).toHaveLength(0);
+  });
+
+  it("a stop before the first load keeps the healthy opening resident", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "p"], budgeted: new Set(["p"]), big: [] });
+    // The first sample is the preflight; the second is the watch's first, before any mutation.
+    const host = fakeHost({ oomOnSample: 2 }, ["p"]);
+    const out = await run(plan, host, "p");
+    expect(out.safetyStop).toBe(true);
+    expect(out.safeToRelease).toBe(false);
+    expect([...host.resident]).toEqual(["p"]);
+    expect(host.calls.filter((c) => c === "unload").length).toBeLessThanOrEqual(1);
+  });
+
+  it("a non-matching opening residency stops before any mutation", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "p"], budgeted: new Set(["p"]), big: [] });
+    const host = fakeHost({}, []);
+    const out = await run(plan, host, "p");
+    expect(out.aborted).toBe("llama-swap residency differs from the opening snapshot");
+    expect(host.calls).toEqual([]);
+    expect(out.safeToRelease).toBe(false);
   });
 
   it("errors are reduced to content-free text and bounded in time", async () => {
