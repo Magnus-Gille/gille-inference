@@ -43,6 +43,9 @@ USER_NAME=krutrok
 ETC=$P/etc/krutrok-egress
 GATE=$P/usr/local/sbin/krutrok-egress-check
 LAUNCHER=$P/usr/local/sbin/krutrok-session
+WATCHDOG=$P/usr/local/sbin/krutrok-egress-watchdog
+PROC=${KRUTROK_PROC:-/proc}
+SLICE=krutrok.slice
 UNIT_DIR=$P/etc/systemd/system
 MANAGED=$P/etc/claude-code/managed-settings.json
 MANAGED_D=$P/etc/claude-code/managed-settings.d
@@ -53,6 +56,8 @@ RESOLV=${KRUTROK_RESOLV_CONF:-/etc/resolv.conf}
 GATEWAY_PORT=${GATEWAY_PORT:-8080}
 BACKEND_PORT=${BACKEND_PORT:-8091}
 BLOCKED_V4='10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255'
+# cgroup BPF filter on every session scope, independent of nftables (allow wins over deny).
+SCOPE_DENY='localhost link-local multicast 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16 ::/0'
 UNITS=(krutrok-egress.service krutrok-egress-check.service krutrok-egress-check.timer)
 cmd=${1:-}
 
@@ -109,7 +114,7 @@ REQUIRED_DENY='["Read(//etc/gille-inference/**)", "Edit(//etc/gille-inference/**
  "Bash(sudo *)",
  "Bash(curl *127.0.0.1*)", "Bash(curl *localhost*)"]'
 
-write_gate() {
+write_gate() {  # $1 = IPAddressAllow list for the session scope (the resolvers)
   sudo tee "$GATE.new" >/dev/null <<GATESCRIPT
 #!/bin/bash
 # INFER-560 gate for the krutrok egress boundary. Exit 0 only if admission is open, the live rules
@@ -172,7 +177,7 @@ set -euo pipefail
 export LC_ALL=C
 die() { echo "krutrok-session: \$*" >&2; exit 1; }
 [ "\$(id -u)" = 0 ] || die "run with sudo"
-# Held shared for the whole session (inherited by runuser): install and remove cannot run meanwhile.
+# Held shared by this process for the whole session: install and remove cannot run meanwhile.
 exec 9<$ETC/lock || die "no lock file; the boundary is not installed"
 flock -s -n 9 || die "install or remove is running"
 for u in krutrok-egress.service krutrok-egress-check.timer; do
@@ -195,21 +200,63 @@ ok = ok and not p.get("allow") and not p.get("ask")
 ok = ok and all(type(d) is str for d in deny) and required <= set(deny)
 sys.exit(0 if ok else 1)
 ' $MANAGED '$(tr -d '\n' <<<"$REQUIRED_DENY")' || die "managed settings no longer hold the INFER-540 policy"
-# The session runs in its own scope bound to krutrok-egress.service: the scope cannot start unless
-# the rule service is active, and stopping that service (also when nftables.service stops) stops
-# the whole scope first. No login shell, no inherited environment.
-home=\$(getent passwd $USER_NAME | cut -d: -f6)
+# krutrok must be able to read the policy but not change or replace it.
+for f in $MANAGED $(dirname $MANAGED) $(dirname "$(dirname $MANAGED)"); do
+  [ "\$(stat -c %u "\$f")" = 0 ] || die "\$f is not owned by root"
+  [ \$(( 0\$(stat -c %a "\$f") & 022 )) = 0 ] || die "\$f is group- or world-writable"
+done
+[ \$(( 0\$(stat -c %a $MANAGED) & 04 )) != 0 ] || die "managed settings are not readable by $USER_NAME"
+# The session runs in its own scope in krutrok.slice, bound to krutrok-egress.service: it cannot
+# start unless the rule service is active, and stopping that service (also when nftables.service
+# stops) stops the whole scope first. The scope also carries a cgroup BPF address filter that does
+# not depend on nftables, so a flushed ruleset still leaves the backend, the gateway and the LAN
+# unreachable. setpriv (no PAM, no login shell, a fresh environment) keeps the process in the
+# scope; it starts in krutrok's home, never in the caller's directory.
 unit=krutrok-session-\$\$
 rc=0
-systemd-run --scope --quiet --unit="\$unit" \\
+cd /
+systemd-run --scope --quiet --slice=$SLICE --unit="\$unit" \\
   -p Requisite=krutrok-egress.service -p BindsTo=krutrok-egress.service -p After=krutrok-egress.service \\
-  runuser -u $USER_NAME -- env -i HOME="\$home" USER=$USER_NAME LOGNAME=$USER_NAME TERM="\${TERM:-xterm-256color}" \\
-  PATH="\$home/.local/bin:/usr/local/bin:/usr/bin:/bin" "\$home/.local/bin/claude" || rc=\$?
+  -p "IPAddressDeny=$SCOPE_DENY" -p "IPAddressAllow=$1" \\
+  setpriv --reuid=$USER_NAME --regid=$USER_NAME --init-groups --reset-env -- \\
+  /bin/sh -c 'cd "\$HOME" && exec "\$HOME/.local/bin/claude"' || rc=\$?
 # Whatever the session started in the background ends with it.
 systemctl stop "\$unit.scope" 2>/dev/null || true
 exit "\$rc"
 LAUNCH
   sudo chown root:root "$LAUNCHER.new"; sudo chmod 0755 "$LAUNCHER.new"; sudo mv -f "$LAUNCHER.new" "$LAUNCHER"
+  sudo tee "$WATCHDOG.new" >/dev/null <<WATCH
+#!/bin/bash
+# INFER-560 watchdog, run by krutrok-egress-check.timer every 2 minutes and by
+# krutrok-egress.service on stop (--stop-all). It skips while install or remove holds the lock
+# exclusively. If the gate fails it closes admission and stops every krutrok session scope and
+# every process of the verified UID. While the gate passes it kills any krutrok process that is
+# not inside a session scope (cron, ssh or anything else that did not come through the launcher).
+set -uo pipefail
+export LC_ALL=C
+uid=\$(cat $ETC/uid.txt 2>/dev/null || id -u $USER_NAME)
+stop_all() {
+  rm -f $ETC/verified
+  systemctl kill --signal=KILL $SLICE 2>/dev/null
+  systemctl stop $SLICE 2>/dev/null
+  pkill -KILL -u "\$uid"
+  pkill -KILL -u $USER_NAME
+  sleep 1
+  if pgrep -u "\$uid" >/dev/null; then echo "krutrok watchdog: processes of uid \$uid survived" >&2; fi
+  echo "krutrok watchdog: \$1; admission closed and krutrok work stopped" >&2
+  exit 1
+}
+[ "\${1:-}" = --stop-all ] && stop_all "krutrok-egress.service stopped"
+exec 9<$ETC/lock || stop_all "lock file missing"
+flock -s -n 9 || exit 0
+$GATE || stop_all "egress gate failed"
+for pid in \$(pgrep -u "\$uid"); do
+  grep -q '/$SLICE/krutrok-session-' $PROC/\$pid/cgroup 2>/dev/null && continue
+  kill -KILL "\$pid" 2>/dev/null && echo "krutrok watchdog: killed process \$pid outside a session" >&2
+done
+exit 0
+WATCH
+  sudo chown root:root "$WATCHDOG.new"; sudo chmod 0755 "$WATCHDOG.new"; sudo mv -f "$WATCHDOG.new" "$WATCHDOG"
 }
 
 write_units() {
@@ -228,18 +275,18 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=nft -f $ETC/egress.nft
 ExecReload=nft -f $ETC/egress.nft
-ExecStop=-pkill -KILL -u $USER_NAME
+ExecStop=-$WATCHDOG --stop-all
 [Install]
 WantedBy=multi-user.target
 UNITFILE
   sudo tee "$UNIT_DIR/krutrok-egress-check.service" >/dev/null <<UNITFILE
-# INFER-560: fail closed. If the gate fails, no process may keep running as krutrok.
+# INFER-560: fail closed. If the gate fails, admission closes and no krutrok process keeps running.
 [Unit]
 Description=krutrok egress gate
 After=krutrok-egress.service
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c '$GATE || { rm -f $ETC/verified; pkill -KILL -u $USER_NAME || true; echo "krutrok admission closed and processes stopped: egress gate failed" >&2; exit 1; }'
+ExecStart=$WATCHDOG
 UNITFILE
   sudo tee "$UNIT_DIR/krutrok-egress-check.timer" >/dev/null <<'UNITFILE'
 [Unit]
@@ -347,10 +394,29 @@ check_policy_listing() {  # the verified listing must carry every reject, whiche
   done
 }
 
+scope_allow() { sudo cat "$ETC/resolvers.txt" | paste -sd' ' -; }
+
+check_session_scope() {
+  local out
+  # The scope's BPF filter alone must refuse the backend: root is not subject to the nft rules.
+  if out=$(sudo systemd-run --scope --quiet --slice="$SLICE" -p "IPAddressDeny=$SCOPE_DENY" \
+      -p "IPAddressAllow=$(scope_allow)" timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ 127.0.0.1 "$BACKEND_PORT" 2>&1); then
+    die "the session scope's address filter does not refuse the model backend"
+  fi
+  grep -q 'Operation not permitted' <<<"$out" || die "INCONCLUSIVE: session scope probe failed otherwise: $out"
+  # A process started the launcher's way stays in its session scope (no PAM session moves it).
+  out=$(sudo systemd-run --scope --quiet --slice="$SLICE" --unit="krutrok-session-probe-$$" \
+    setpriv --reuid="$USER_NAME" --regid="$USER_NAME" --init-groups --reset-env -- cat /proc/self/cgroup) \
+    || die "cannot start a probe session scope"
+  grep -q "/$SLICE/krutrok-session-probe-$$" <<<"$out" || die "a session process left its scope: $out"
+  echo "session scope: address filter and placement verified"
+}
+
 verify_policy() {  # everything except the admission marker and the timer
   local gw
   sudo "$GATE" --structure-only || die "egress gate failed"
   check_policy_listing
+  check_session_scope
   expect_blocked 127.0.0.1 "$BACKEND_PORT" "model backend"
   gw=${GATEWAY_HOST:-$(tailscale ip -4 2>/dev/null | head -n1 || true)}
   [ -n "$gw" ] || die "INCONCLUSIVE: no gateway address (set GATEWAY_HOST)"
@@ -377,15 +443,22 @@ install)
   id "$USER_NAME" >/dev/null 2>&1 || die "user $USER_NAME does not exist"
   sudo -n true || die "run 'sudo -v' first"
   command -v nft >/dev/null || die "nft is not installed"
-  sudo install -d -o root -g root -m 0755 "$ETC" "$UNIT_DIR" "$(dirname "$GATE")"
+  for d in "$UNIT_DIR" "$(dirname "$GATE")"; do  # shared directories: create only if absent
+    sudo test -d "$d" || sudo install -d -m 0755 "$d"
+  done
+  sudo install -d -o root -g root -m 0755 "$ETC"
   lock_exclusive
-  close_admission
-  # The watchdog fails while admission is closed; keep it from killing the install's own probes.
-  if sudo test -e "$UNIT_DIR/krutrok-egress-check.timer"; then
-    sudo systemctl stop krutrok-egress-check.timer krutrok-egress-check.service
-  fi
   require_idle
   account_preflight
+  close_admission
+  # The watchdog also skips while this script holds the lock; stop it anyway for the duration and
+  # start it again if install fails (it then keeps admission closed and stops stray processes).
+  timer_was_active=0
+  if systemctl is-active --quiet krutrok-egress-check.timer; then
+    timer_was_active=1
+    sudo systemctl stop krutrok-egress-check.timer
+  fi
+  trap 'rc=$?; if [ "$rc" != 0 ] && [ "$timer_was_active" = 1 ]; then sudo systemctl start krutrok-egress-check.timer || true; fi' EXIT
   resolvers=$(nameservers)
   gateways=$(default_gateways)
   render_rules "$resolvers" "$gateways" | sudo tee "$ETC/egress.nft.new" >/dev/null
@@ -396,7 +469,7 @@ install)
   printf '%s\n' "$gateways" | sudo tee "$ETC/gateways.txt" >/dev/null
   id -u "$USER_NAME" | sudo tee "$ETC/uid.txt" >/dev/null
   edit_nftables_conf add
-  write_gate
+  write_gate "$(paste -sd' ' - <<<"$resolvers")"
   write_units
   sudo systemctl daemon-reload
   sudo systemctl enable krutrok-egress.service
@@ -413,6 +486,7 @@ install)
   ;;
 verify)
   sudo test -f "$ETC/verified" || die "admission is closed; run install"
+  lock_exclusive  # keeps the watchdog from killing the probes; refuses while a session runs
   verify_units
   verify_policy
   sudo "$GATE" || die "egress gate failed"
@@ -422,6 +496,7 @@ remove)
   sudo -n true || die "run 'sudo -v' first"
   if sudo test -d "$ETC"; then lock_exclusive; fi
   close_admission
+  sudo systemctl stop "$SLICE" 2>/dev/null || true
   require_idle
   for u in krutrok-egress-check.timer krutrok-egress-check.service krutrok-egress.service; do
     if sudo test -e "$UNIT_DIR/$u"; then
@@ -438,7 +513,7 @@ remove)
   fi
   tables=$(sudo nft list tables) || die "cannot list nft tables after delete"
   ! grep -qx 'table inet krutrok_egress' <<<"$tables" || die "table inet krutrok_egress is still loaded"
-  sudo rm -rf "$ETC" "$GATE" "$LAUNCHER"
+  sudo rm -rf "$ETC" "$GATE" "$LAUNCHER" "$WATCHDOG"
   echo "removed: $USER_NAME has no egress restriction now; do not start krutrok sessions"
   ;;
 *) die "usage: install.sh install|verify|remove" ;;

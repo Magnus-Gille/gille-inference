@@ -76,22 +76,37 @@ The policy is kept true over time, not only at install:
   and default gateways are still the ones the rules were generated for, the `nftables.conf`
   include is in place, every IPv4 route other than the default lies inside a refused range, and
   `krutrok` is in no group besides `krutrok` and `users` and has no sudo rule, crontab or linger.
-- `krutrok-egress-check.timer` runs the gate every 2 minutes. If it fails, admission is closed
-  (the marker is removed) and every process running as `krutrok` is killed: work as `krutrok`
-  stops until the owner re-runs the install, even if the condition goes away by itself. Install
-  stops the timer while it holds the lock, so it cannot kill the install's own probes, and starts
-  it again before opening admission.
+- `krutrok-egress-check.timer` runs `/usr/local/sbin/krutrok-egress-watchdog` every 2 minutes.
+  If the gate fails, it closes admission (removes the marker), stops every session scope in
+  `krutrok.slice` and kills every process of the verified UID: work as `krutrok` stops until the
+  owner re-runs the install, even if the condition goes away by itself. While the gate passes it
+  kills any `krutrok` process outside a session scope, so cron, SSH or anything else that did not
+  come through the launcher does not keep running. It skips a tick while install, verify or
+  remove holds the lock exclusively; install also stops the timer for its duration and starts it
+  again if it fails.
 - `/usr/local/sbin/krutrok-session` is the way to start an interactive session. It refuses unless
   the rule service and the timer are active, the gate passes, there are no
   `/etc/claude-code/managed-settings.d` drop-ins, and `/etc/claude-code/managed-settings.json`
   still holds the full INFER-540 policy exactly as `deploy/claude-op/harden.sh` requires
   (managed-only rules and hooks, default mode, bypass and auto mode disabled, no allow or ask
-  rules, all 17 deny rules; a test keeps the two lists equal). It then runs Claude in a transient
-  scope `krutrok-session-<pid>.scope` that requires and is bound to `krutrok-egress.service`: the
-  scope cannot start unless the rule service is active, and stopping that service (also when
-  `nftables.service` stops) stops the whole scope before the ruleset is flushed. Claude starts
-  through `runuser -u krutrok -- env -i …`, with no login shell and no inherited environment.
-  When Claude exits, the launcher stops the scope, so background work it started ends too.
+  rules, all 17 deny rules; a test keeps the two lists equal), with the file and its parent
+  directories owned by root, not group- or world-writable, and the file readable by `krutrok`.
+  It then runs Claude in a transient scope `krutrok.slice/krutrok-session-<pid>.scope` that
+  requires and is bound to `krutrok-egress.service`: the scope cannot start unless the rule
+  service is active, and stopping that service (also when `nftables.service` stops) stops the
+  whole scope before the ruleset is flushed. The scope also carries a cgroup BPF address filter
+  (`IPAddressDeny=` loopback, link-local, multicast, private and CGNAT ranges and all IPv6;
+  `IPAddressAllow=` the resolvers) that does not depend on nftables, so even a ruleset flushed
+  behind systemd's back leaves the backend, the gateway and the LAN unreachable from a session.
+  Claude starts through `setpriv --reset-env` (no PAM session that could move it out of the scope,
+  no login shell, a fresh environment) in `krutrok`'s home, never in the caller's directory. When
+  Claude exits, the launcher stops the scope, so background work it started ends too. Install
+  proves both properties on the host: the scope filter alone refuses the backend to root, and a
+  process started the launcher's way stays in its scope.
+
+Remaining risk, accepted: a ruleset flushed outside systemd removes the nft rules for processes
+outside a session scope until the next watchdog tick (at most about 2 minutes). Only root can do
+that, and the watchdog kills such processes anyway; sessions keep their scope filter.
 
 What the boundary is, and what it is not: the security boundary is the `krutrok` UID itself (no
 extra group, no sudo, no crontab or linger) plus the kernel rules above, which hold whatever runs

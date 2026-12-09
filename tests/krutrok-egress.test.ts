@@ -76,6 +76,15 @@ printf '%s\\n' "default via 10.0.0.1 dev eth0" "10.0.0.0/24 dev eth0 proto kerne
   "100.64.0.0/10 dev tailscale0" "local 127.0.0.1 dev lo table local" \${STUB_EXTRA_ROUTE:+"$STUB_EXTRA_ROUTE"}
 `,
   tailscale: "#!/bin/bash\necho 100.64.0.10\n",
+  "systemd-run": `#!/bin/bash
+unit=run-x
+while [ $# -gt 0 ]; do
+  case $1 in --scope|--quiet) shift ;; --slice=*) shift ;; --unit=*) unit=\${1#--unit=}; shift ;; -p) shift 2 ;; *) break ;; esac
+done
+[ "$1" = timeout ] && [ -z "\${STUB_LEAK:-}" ] && { echo "bash: connect: Operation not permitted" >&2; exit 1; }
+[ "$1" = setpriv ] && { echo "0::/krutrok.slice/$unit.scope"; exit 0; }
+exec "$@"
+`,
   timeout: `#!/bin/bash
 shift
 if [ "$1" = bash ] && [ "\${STUB_USER:-}" = krutrok ] && [ -z "\${STUB_LEAK:-}" ]; then
@@ -131,15 +140,18 @@ describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", () => {
     expect(existsSync(join(etc(), "verified"))).toBe(true);
     expect(existsSync(join(state, "active.krutrok-egress-check.timer"))).toBe(true);
     const unit = readFileSync(join(prefix, "etc/systemd/system/krutrok-egress.service"), "utf8");
-    expect(unit).toContain("ExecStop=-pkill -KILL -u krutrok");
+    expect(unit).toContain(`ExecStop=-${join(prefix, "usr/local/sbin/krutrok-egress-watchdog")} --stop-all`);
     const listing = readFileSync(join(etc(), "expected.txt"), "utf8");
     expect(listing).toMatch(/meta skuid 1002 oifname "eth0" rt ip nexthop 10\.0\.0\.1 accept\n\s*meta skuid 1002 reject\n/);
     const check = readFileSync(join(prefix, "etc/systemd/system/krutrok-egress-check.service"), "utf8");
-    expect(check).toContain(`rm -f ${join(etc(), "verified")}; pkill -KILL -u krutrok`);
+    expect(check).toContain(`ExecStart=${join(prefix, "usr/local/sbin/krutrok-egress-watchdog")}\n`);
     const launcher = readFileSync(join(prefix, "usr/local/sbin/krutrok-session"), "utf8");
     expect(launcher).toContain("-p Requisite=krutrok-egress.service -p BindsTo=krutrok-egress.service");
-    expect(launcher).toContain("runuser -u krutrok -- env -i");
-    expect(launcher).not.toContain("runuser -l");
+    expect(launcher).toContain("--slice=krutrok.slice");
+    expect(launcher).toContain('-p "IPAddressDeny=localhost link-local multicast 10.0.0.0/8');
+    expect(launcher).toContain('-p "IPAddressAllow=127.0.0.53"');
+    expect(launcher).toContain("setpriv --reuid=krutrok --regid=krutrok --init-groups --reset-env --");
+    expect(launcher).not.toMatch(/runuser/);
     expect(readFileSync(join(prefix, "etc/nftables.conf"), "utf8")).toBe(
       `flush ruleset\ntable inet filter {\n}\ninclude "${join(etc(), "egress.nft")}"\n`,
     );
@@ -184,6 +196,24 @@ describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", () => {
     rmSync(join(etc(), "verified"));
     expect(spawnSync(gate, [], { env }).status).not.toBe(0);
     expect(spawnSync(gate, ["--structure-only"], { env }).status).toBe(0);
+  });
+
+  it("watchdog skips during maintenance and latches admission closed on a failed gate", () => {
+    expect(run("install").status).toBe(0);
+    const watchdog = join(prefix, "usr/local/sbin/krutrok-egress-watchdog");
+    const env = { ...process.env, PATH: `${join(dir, "bin")}:/usr/bin:/bin`, STUB_STATE: state };
+    const lock = join(etc(), "lock");
+    const held = spawnSync("bash", ["-c", 'exec 9<"$1"; flock -x 9; "$2"; exit $?', "_", lock, watchdog], {
+      env: { ...env, STUB_EXTRA_ROUTE: "203.0.113.0/24 dev wg0" },
+    });
+    expect(held.status).toBe(0);
+    expect(existsSync(join(etc(), "verified"))).toBe(true);
+    expect(spawnSync(watchdog, [], { env }).status).toBe(0);
+    expect(spawnSync(watchdog, [], { env: { ...env, STUB_EXTRA_ROUTE: "203.0.113.0/24 dev wg0" } }).status).toBe(1);
+    expect(existsSync(join(etc(), "verified"))).toBe(false);
+    // The condition going away does not reopen admission.
+    expect(spawnSync(watchdog, [], { env }).status).toBe(1);
+    expect(existsSync(join(etc(), "verified"))).toBe(false);
   });
 
   it("removes the table, units and admission, but not while a session holds the lock", () => {
