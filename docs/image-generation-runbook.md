@@ -34,8 +34,7 @@ through unchanged. T2T tiers are llama-swap aliases. **This is a `config.yaml` e
 restart (a production blip) → gated.**
 
 **Blocked until `INFER-563`:** steps 1–2 edit the live roster and restart llama-swap without a
-verified drain and admission fence. Do not run them until they run inside a verified exclusive
-maintenance window ([ADR-010](./adr-010-m5-host-security-ownership.md), `AGENTS.md`).
+verified drain and admission fence. Do not run them until reconciled; a maintenance window alone is not sufficient while the gateway unit hard-requires llama-swap, because the restart also restarts the gateway and destroys its exclusive-window fence (see [`deploy/README.md`](../deploy/README.md) step 4) ([ADR-010](./adr-010-m5-host-security-ownership.md), `AGENTS.md`).
 
 1. Add the vision entries (`-m … --mmproj …`) and T2T `aliases:` to the box's llama-swap
    `config.yaml`.

@@ -273,8 +273,7 @@ For a reviewed roster release:
    after the restart. On rollback, restore the exact backed-up unit and dependency set before
    resuming normal service.
 5. Restart llama-swap, verify model readiness, then issue one explicit owner-only completion
-   against the new model. **Blocked until `INFER-563`** unless the restart runs inside a verified
-   exclusive maintenance window held through residency restoration (ADR-010). A roster addition is not an automatic route change.
+   against the new model. **Blocked until `INFER-563`:** a maintenance window alone is not sufficient while the gateway unit hard-requires llama-swap, because the restart also restarts the gateway and destroys its exclusive-window fence (see step 4 above; ADR-010). A roster addition is not an automatic route change.
 6. Apply only the non-secret shadow/canary routing settings from the accepted release, restart the
    gateway, and verify private-network health plus the authenticated model list.
 7. Roll back through the private ticket's recorded backups and re-run the same health checks.

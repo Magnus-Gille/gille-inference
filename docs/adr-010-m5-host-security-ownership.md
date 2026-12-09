@@ -69,7 +69,9 @@ operations tracker, not in this public repository.)
 
 5. **Standing prohibitions on the M5**, for every agent and project including this one:
    - no agent session (Claude Code, Codex, pi or another harness) run interactively as another
-     account (`sudo -i -u …`, `su`, `runuser`) or outside a supervised, hardened unit;
+     account (`sudo -i -u …`, `su`, `runuser`) or outside a supervised, hardened unit. The only
+     carve-out is the owner running the documented non-session install and `auth login` commands
+     as the unit's account (`m5-onbox-remote-control.md`), never an agent session;
    - no hand-started `claude remote-control`; the only on-box server is the supervised unit from
      `m5-onbox-remote-control.md`, with its root-owned settings and firewall precondition;
    - no `bypassPermissions`, `--dangerously-skip-permissions` or auto modes, and no per-project

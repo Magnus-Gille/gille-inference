@@ -42,7 +42,9 @@ offloadable. Pushes the trend to Heimdall.
 > gateway admission or own one window through restoration
 > ([ADR-010](./adr-010-m5-host-security-ownership.md)). Rollout step for the owner: identify every
 > enabled cron entry or timer that drives the backend this way (this replay, and likewise the
-> research sweep and harvest wrappers) and keep each one paused until reconciled. The
+> research sweep and harvest wrappers) and keep each one paused until reconciled. Pausing stops only
+> future launches: before declaring the pause complete, also confirm that no affected wrapper is
+> still running or waiting for the GPU lease, and stop any that is. The
 > `--count-only` smoke command below sends no request and stays allowed.
 
 ## On-box wrapper — `~/gate-chat-replay-nightly.sh`

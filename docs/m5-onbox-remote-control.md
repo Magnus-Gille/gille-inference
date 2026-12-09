@@ -29,11 +29,11 @@ stays content-blind" and "Secrets and live state never enter Git").
 | Supervision | systemd **system** unit running as `claude-op` in a **dedicated** tmux socket, `Restart=always`, refusing to start unless the loopback rule is loaded. |
 
 This supervised unit is the **only** sanctioned Remote Control server on the M5. Do not start
-`claude remote-control` by hand, and do not run agent sessions as other accounts; see
+`claude remote-control` by hand, and do not run agent sessions outside this unit; see
 [ADR-010](./adr-010-m5-host-security-ownership.md).
 
 All invariants in `AGENTS.md` still apply: the serial GPU and its lease, controlled-evaluation
-envelopes, and "no production change without the owner's explicit written confirmation".
+envelopes, and production changes only on the owner's explicit confirmation.
 
 ## Installation (owner, one time)
 
@@ -263,7 +263,9 @@ sudo -u claude-op env TERM=xterm-256color tmux -L claude-rc attach -t rc   # ans
 ```
 
 The session attached to is the unit's, with the unit's settings, firewall precondition and
-`ProtectProc`; no second server runs.
+`ProtectProc`; no second server runs. The unit is defined in the next section; when installing
+by hand, install it first. If the prompt cannot be answered inside the unit, stop and file an
+`INFER` ticket instead of starting a server another way.
 
 ### systemd unit
 
@@ -318,17 +320,22 @@ keep the server alive and hide the exit from systemd.
   `INFER-540`, not a separate host change. Because a new binary can interpret unchanged settings
   differently, re-run acceptance check 4 (and 5) against the updated binary after a restart and
   before resuming operator work; stop the unit if it fails. Because the unit restarts on its own
-  (`Restart=always`, boot), compare before each operator session the identity of the binary the
-  unit runs, without executing it outside the unit
-  (`sudo sha256sum "$(sudo readlink -f /home/claude-op/.local/bin/claude)"`), with the digest that
-  last passed these checks. If it differs, restart the unit at a session-safe moment and run the
-  behavioural checks inside the unit before recording the new digest. If the lookup fails or no
-  accepted digest is recorded, block operator work until the checks pass. Automatic detection (recording the accepted binary digest) is tracked in
-  `INFER-561`. Whether to pin the version between ticketed upgrades instead is an open
-  decision tracked in `INFER-561`. Any other change to the unit, its settings or the account is a
+  (`Restart=always`, boot), before each operator session hash, without executing anything outside
+  the unit, both the executable of the `claude` process running in the unit's cgroup
+  (`sudo sha256sum /proc/<pid>/exe`, pid from
+  `/sys/fs/cgroup/system.slice/claude-rc.service/cgroup.procs`) and the installed binary
+  (`sudo sha256sum "$(sudo readlink -f /home/claude-op/.local/bin/claude)"`). Both must equal the
+  digest that last passed these checks. If either differs, restart the unit at a session-safe
+  moment and run the behavioural checks inside the unit; record the new digest only if the same
+  process (same pid and `/proc/<pid>/exe` digest) ran the checks and still runs after them. If a
+  lookup fails or no accepted digest is recorded, block operator work until the checks pass.
+  Automatic detection, and whether to pin the version between ticketed upgrades instead, are open
+  items tracked in `INFER-561`. Any other change to the unit, its settings or the account is a
   ticketed host change.
-- **Re-login:** when the subscription login expires, run `~/.local/bin/claude auth login` as
-  `claude-op`, then `sudo systemctl restart claude-rc`.
+- **Re-login:** when the subscription login expires, the owner (not an agent) first checks that the
+  installed binary matches the accepted digest above, then runs only `~/.local/bin/claude auth login`
+  as `claude-op` (the ADR-010 owner carve-out for install and login; no session), then
+  `sudo systemctl restart claude-rc`.
 - **Network loss:** server mode exits after roughly ten minutes offline; the unit restarts it.
 - **Removal:** finish open sessions, then as the admin user:
   `sudo systemctl disable --now claude-rc`, `sudo rm /etc/systemd/system/claude-rc.service`,
