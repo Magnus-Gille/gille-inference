@@ -1286,7 +1286,10 @@ async function startCodeLoopInner(
   // await cannot reopen the start race), but before any cage, seed, GPU lease, or engine work.
   if (deps.beforeModelStart !== undefined) {
     try {
-      await deps.beforeModelStart(cfg.model);
+      // Decision only (INFER-556): the loop itself never calls the backend. Every engine turn
+      // reaches the gateway through the relay and takes its own start lease on the forwarded
+      // request, so a run-long lease here would only duplicate those or debit an evicted model.
+      (await deps.beforeModelStart(cfg.model))?.release();
     } catch (err) {
       rollbackAdmission();
       if (err instanceof HostMemoryAdmissionError) {

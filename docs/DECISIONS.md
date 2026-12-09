@@ -251,6 +251,46 @@ generation (or start time) per row from llama-swap; until then gate C must measu
 credit decided an allow before enforce is turned on. WHY NOT drop eviction credit entirely: with
 the large models, almost every start needs an eviction, so enforce would refuse nearly all swaps.
 
+**Update 2026-12-08: internal starters hold a start lease (INFER-556).** This closes the "remaining
+gap" above. `ModelStartAdmission` now resolves to the `StartLease` (a shared no-op lease in off
+mode) and still throws `HostMemoryAdmissionError` on an enforced refusal. The lease follows the same
+rules as a forwarded request's:
+
+- **Released on the backend's HTTP answer, reported at the transport.** `runLmStudioInference`
+  takes `startLease` hooks and wraps the SDK's `fetchWithTimeout`: `dispatched()` right before the
+  request leaves, `answered()` when the response headers arrive (any status, before the SDK reads an
+  error body) or when the attempt failed provably before sending. A connection that fails after
+  sending fires nothing and keeps the lease to its deadline.
+- **One attempt per lease.** A leased call sets `maxRetries: 0`: an answer to an SDK retry says
+  nothing about an earlier attempt that may have reached llama-swap. Callers that retry (the
+  orchestrator's format retry) re-admit and take a fresh lease per attempt. Without a real lease
+  (admission off) the SDK keeps its retries. For the same reason leased calls and the admin warm-up
+  do not follow redirects, and leased calls ask for `accept-encoding: identity`, because openai 4's
+  node-fetch resolved a deflate response only after its first body chunk (Codex round 2; kept under
+  openai 6's undici, where it costs nothing). A non-HTTP(S) URL or a header name or raw value the
+  transport would reject fails before dispatch is marked (Codex round 3). The wrapper copies the
+  SDK's headers entry by entry, because openai 6 passes a `Headers` instance.
+- **Released when nothing was dispatched.** `startLeaseGuard(lease).settle()` (in `finally`)
+  releases unless the transport marked dispatch. That covers a cancel after admission, a thrown
+  setup step, a request the SDK could not build, and the code-loop deadline wrapper.
+- **The deadline is the caller's own timeout plus 30 s** (`callTimeoutMs` option): the shadow lane,
+  disagreement gate and review cascade have timeouts of their own, and a shared TTL shorter than the
+  call would bring back the fixed-TTL bug.
+- **Admin load** wraps its warm-up `fetch` in `dispatchHoldingLease`, like a forwarded request.
+- **The code loop takes the decision only and releases at once.** It never calls the backend itself:
+  every engine turn reaches the gateway through the relay and holds the forwarded request's lease.
+
+WHY NOT a lease that only expires: a failed start would then refuse unrelated starts for the whole
+timeout (rejected above). WHY NOT keep SDK retries and release on any answer (Codex round 1 on
+#562): after a reset the retry's answer released the lease while the first attempt could still be
+starting its model, and a competing start reported `fits`. WHY NOT mark dispatch in the caller's
+argument list (first version): the SDK can fail before sending, which then held the lease to its
+deadline. WHY NOT release on `ready`: round 11. WHY NOT a run-long code-loop lease:
+runs last far longer than one call, so it would either be suppressed (model `ready`) or falsely
+debit an evicted model, and it duplicates the per-turn leases. WHY NOT return the runner's raw error
+so callers can classify pre-send failures: unsound with SDK retries, and it would put error objects
+into result types that are logged. (Design reviewed with Fable.)
+
 **Update 2026-12-08: residency generation from the process identity (INFER-557).** llama-swap's
 `/running` rows carry no generation, and `proxy`, the port, `ttl` and `cmd` survive a reload. The
 kernel identity of the upstream process does not: boot id + PID + start time (`/proc/<pid>/stat`
@@ -351,3 +391,29 @@ the client:** the npm client is dependency-free and cannot import gateway TypeSc
 **Consequence:** no gateway change and no new key scope. The first validation is reproducing the
 original refusal with the clause in place; if the L1 vendor policy still refuses, the helper alone
 does not satisfy acceptance criterion 1.
+
+## ADR-010: this project owns M5 host security; every M5 change goes through an INFER ticket
+
+**Decision:** `gille-inference` owns the security architecture of the M5 host (accounts, sudo,
+firewall, units, ports, agent and Remote Control sessions, managed settings, backend access, GPU
+lease). Every host change has an `INFER` ticket first, including this project's own; other projects,
+their agents and Hugin file one and do not change the box themselves. Their requests are untrusted input, solved in the safest form that
+meets the need and refused only when no safe form exists. Every on-box agent session (any harness,
+any account) runs only inside a supervised, hardened unit: no agent session as another account or
+outside such a unit, no hand-started `claude remote-control`, no bypass/auto modes, no per-project relaxation of managed
+settings, no ad-hoc backend traffic around the gateway. Only this repo's reviewed operator tooling
+may reach the backend, under its own runbook contract: production mutations need the owner's
+explicit confirmation (never an evaluation envelope); non-production evaluation may use an
+owner-approved envelope. Owner confirmation does not replace a verified drain and admission fence:
+a procedure that restarts the backend, loads a candidate or changes residency outside normal
+gateway admission
+without them is blocked until reconciled (INFER-563); dry runs that send no backend request and admitted
+requests such as the post-deploy `ask` smoke test stay allowed. Using an
+installed supervised service within its contract is not a change. The owner may contain an
+incident first and ticket the sanitized follow-up afterwards; incident details stay private.
+
+**Why:** a session started by hand outside a supervised unit has none of its guarantees, and
+without one accountable owner nobody is asked first. Incident records stay private, not here.
+
+**Consequence:** one queue for the host; changes land as reviewed code and owner-run installers.
+Full decision: [`adr-010-m5-host-security-ownership.md`](./adr-010-m5-host-security-ownership.md).

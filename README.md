@@ -89,6 +89,13 @@ Munin Memory, Mimir, and Heimdall are optional consumers or peers.
 ### Bounded agentic and research execution
 
 - pi-harness drives an accepted read/edit/run loop inside a tested cage.
+- [`scripts/harness-session.sh`](./scripts/harness-session.sh) runs an open-ended, multi-turn pi
+  session from an operator machine against any served model through the metered gateway. It
+  isolates the workspace and HOME but is not a security boundary, and its results are not
+  capability evidence. `--profile long --done <criterion>` sets up unattended overnight runs: a
+  12-hour cap per run, a 600-model-call cap enforced by the relay, and a run counts as done only
+  when the model's final answer claims completion with `DONE:` (a self-report, not an
+  independent check).
 - The optional offline-first `m5 build` client runs bounded Linux build checks on a dedicated
   remote worker; it is separate from gateway inference. See [`docs/m5-remote-build.md`](./docs/m5-remote-build.md).
 - The deep-research harness uses code-defined stages, pluggable search/read adapters, and a
@@ -174,6 +181,8 @@ See [`SECURITY.md`](./SECURITY.md),
   seam and the single-ledger decision.
 - [`docs/adr-005-hybrid-steady-state.md`](./docs/adr-005-hybrid-steady-state.md) — why the frontier
   Conductor plus evidence-gated local execution is the steady state.
+- [`docs/adr-010-m5-host-security-ownership.md`](./docs/adr-010-m5-host-security-ownership.md) — this
+  project owns M5 host security; every change on the box goes through an `INFER` ticket.
 - [`docs/hugin-role-validation.md`](./docs/hugin-role-validation.md) — dated trial that decides
   whether Hugin's implementation earns its maintenance surface.
 - [`docs/gateway-api-contract.md`](./docs/gateway-api-contract.md) — concrete gateway surfaces.

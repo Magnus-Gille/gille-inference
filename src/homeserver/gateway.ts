@@ -78,7 +78,7 @@ import {
 import { makeError, sendError, classifyUpstreamError, projectUpstreamError } from "./errors.js";
 import { createAccessLogger, setDefaultLogger, defaultLogger } from "./access-log.js";
 import { readUpstreamGenerations } from "./residency-generation.js";
-import { admitHostMemoryWithLease, dispatchHoldingLease, createModelStartAdmission, StartLeaseRegistry, HostMemoryAdmissionError, readHostMemory, readPciDeviceGttUsed, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission, type StartLease } from "./host-memory-admission.js";
+import { admitHostMemoryWithLease, dispatchHoldingLease, createModelStartAdmission, startLeaseGuard, StartLeaseRegistry, HostMemoryAdmissionError, readHostMemory, readPciDeviceGttUsed, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission, type StartLease } from "./host-memory-admission.js";
 import { handleMcpPost, isAdoptionEvidenceToolCall, isCodeLoopOwner } from "./mcp.js";
 import { sweepCodeLoopSandboxes } from "./code-loop.js";
 import { gatewayRelease } from "./gateway-release.js";
@@ -3129,10 +3129,11 @@ async function handleDelegate(
     acquireBackground: (abort) => controller.snapshot().maintenanceMode
       ? null : controller.tryAcquireBackground(abort),
     beforeModelStart: async (model, options) => {
-      await beforeModelStart(model, options);
+      const lease = await beforeModelStart(model, options);
       // From here an upstream attempt may occur. Preserve the stamped claim on any later
       // retry refusal; only a first pre-inference refusal proves replay remains safe.
       inferenceMayHaveStarted = true;
+      return lease;
     },
     prompt: params.prompt,
     taskType: params.taskType,
@@ -3248,13 +3249,18 @@ function scheduleReviewCascadeAfterDelegate(
         ? null : controller.tryAcquireBackground(abort),
       infer: async (modelId, prompt, cascadeCfg, signal) => {
         if (signal.aborted) return { ok: false, cancelled: true };
+        let lease: StartLease;
         try {
-          await beforeModelStart(modelId);
+          lease = await beforeModelStart(modelId, { callTimeoutMs: cascadeCfg.timeoutMs });
         } catch (error) {
           if (error instanceof HostMemoryAdmissionError) return { ok: false, resourceRefused: true };
           throw error;
         }
-        if (signal.aborted) return { ok: false, cancelled: true };
+        const guard = startLeaseGuard(lease);
+        if (signal.aborted) {
+          guard.settle();
+          return { ok: false, cancelled: true };
+        }
         const call = new AbortController();
         const propagate = () => call.abort();
         signal.addEventListener("abort", propagate, { once: true });
@@ -3265,6 +3271,7 @@ function scheduleReviewCascadeAfterDelegate(
             temperature: 0,
             responseFormat: { type: "json_object" },
             signal: call.signal,
+            startLease: guard.hooks,
           });
           if (signal.aborted) return { ok: false, cancelled: true, latencyMs: result.durationMs };
           return result.ok
@@ -3274,6 +3281,7 @@ function scheduleReviewCascadeAfterDelegate(
           if (signal.aborted) return { ok: false, cancelled: true };
           return { ok: false, error: error instanceof Error ? error.message : String(error) };
         } finally {
+          guard.settle();
           clearTimeout(timer);
           signal.removeEventListener("abort", propagate);
         }
