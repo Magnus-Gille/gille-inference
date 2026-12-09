@@ -255,6 +255,9 @@ UNIT
 # INFER-562: runs queued krutrok render jobs one at a time. Remove with install.sh remove.
 [Unit]
 Description=krutrok render dispatcher
+# A branch job fetches first: at boot, wait for the network instead of failing queued jobs.
+Wants=network-online.target
+After=network-online.target
 [Service]
 Type=oneshot
 ExecStart=$DISPATCH
