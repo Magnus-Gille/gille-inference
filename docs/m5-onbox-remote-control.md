@@ -28,6 +28,10 @@ stays content-blind" and "Secrets and live state never enter Git").
 | Network | The Remote Control transport is outbound HTTPS only, with no inbound port. An OS firewall rule keyed on the `claude-op` UID rejects loopback TCP except the gateway port, so tools cannot reach the model backend around gateway admission or the GPU lease. This is a **prerequisite** for starting the service (see "Loopback isolation"). |
 | Supervision | systemd **system** unit running as `claude-op` in a **dedicated** tmux socket, `Restart=always`, refusing to start unless the loopback rule is loaded. |
 
+This supervised unit is the **only** sanctioned Remote Control server on the M5. Do not start
+`claude remote-control` by hand, and do not run agent sessions as other accounts; see
+[ADR-010](./adr-010-m5-host-security-ownership.md).
+
 All invariants in `AGENTS.md` still apply: the serial GPU and its lease, controlled-evaluation
 envelopes, and "no production change without the owner's written yes".
 

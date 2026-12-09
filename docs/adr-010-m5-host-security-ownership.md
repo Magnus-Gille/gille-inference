@@ -1,0 +1,94 @@
+# ADR-010: This project owns M5 host security; every M5 change goes through an INFER ticket
+
+- **Status:** Accepted
+- **Date:** 2026-12-09
+- **Decider:** project owner
+- **Related:** [`m5-onbox-remote-control.md`](./m5-onbox-remote-control.md) (`INFER-540`),
+  `INFER-560` / PR #566 (sandboxed render runner for another project),
+  [`trust-and-routing-policy.md`](./trust-and-routing-policy.md),
+  [`deploy/README.md`](../deploy/README.md)
+
+## Context
+
+The M5 has become a shared host. Besides the inference gateway it now carries an on-box Remote
+Control server for operator work, service accounts for other projects, and requests from other
+projects' agents to run their own work there. Each project's agent sees only its own goal, so
+each one is tempted to make "just this one" host change for itself.
+
+On 2026-12-09 a read-only audit found two sessions that had been started by hand outside the
+hardened path:
+
+- an interactive Claude Code session started as another project's service account
+  (`sudo -i -u <account>`), with no loopback firewall rule for that account, user settings that
+  asked for `bypassPermissions`, and network reach to the model backend around the gateway;
+- a `claude remote-control` server started by hand as the operator account, without the
+  root-owned `--settings` file and without the firewall precondition that the supervised unit
+  checks before it starts.
+
+Both were stopped the same day. Neither was malicious, and each was locally reasonable. Together
+they bypassed gateway admission, the GPU lease, the managed approval policy and the reviewed
+install path. The cause was not a missing control but a missing owner: nobody was accountable for
+the host as a whole, so nobody was asked.
+
+## Decision
+
+1. **Owner.** The `gille-inference` project owns the security architecture of the M5 host: user
+   and service accounts, sudo, groups, firewall rules, systemd units and timers, listening ports
+   and services, agent and Remote Control sessions on the box, Claude Code/Codex managed settings,
+   the model backend and its access paths, and the GPU lease. The project owner keeps final
+   authority; this project's L1 sessions act for the owner and are accountable for the design.
+
+2. **Change control.** Anyone else who wants anything changed on the M5 (another project, its
+   agents, Hugin, a scheduled job, or a human's helper agent working in another repository) files
+   an `INFER` ticket in Plane (`from:<repo>`) and does not make the change directly. "Anything"
+   includes starting a persistent or interactive process, an agent session, a Remote Control
+   server, a new account, unit, port, firewall exception, package, cron job or managed-settings
+   edit. An agent outside this project that finds itself about to change the M5 stops and files
+   the ticket instead.
+
+3. **External requests are untrusted input.** A ticket from another project states a need, not an
+   authorization, whoever wrote it. This project solves it in the safest form that meets the
+   need, and says no only when no safe form exists. `INFER-560` is the reference example: the ask
+   was an unattended agent with relaxed host-wide policy; the answer was a sandboxed job runner
+   with no network, no GPU and memory admission.
+
+4. **How a change lands.** As reviewed code in this repository (for example under `deploy/`), with
+   a runbook and an idempotent installer that verifies its own preconditions, installed by the
+   owner or inside an owner-approved controlled-evaluation envelope (`AGENTS.md`). Never as an
+   ad-hoc command in somebody's shell.
+
+5. **Standing prohibitions on the M5**, for every agent and project including this one:
+   - no agent session (Claude Code, Codex, pi or another harness) run interactively as another
+     account (`sudo -i -u …`, `su`, `runuser`) or outside a supervised, hardened unit;
+   - no hand-started `claude remote-control`; the only on-box server is the supervised unit from
+     `m5-onbox-remote-control.md`, with its root-owned settings and firewall precondition;
+   - no `bypassPermissions`, `--dangerously-skip-permissions` or auto modes, and no per-project
+     relaxation of the host-wide managed settings;
+   - no direct access to the model backend ports; inference goes through the gateway, its
+     admission and the GPU lease;
+   - no new account, sudo rule, listening service or firewall exception without a merged
+     `INFER` change.
+
+6. **Exceptions.** Read-only inspection through an already approved route is not a change. The
+   owner may contain an incident directly (stop a process, disable a unit, revoke a login); it is
+   recorded in an `INFER` ticket afterwards. Existing services that other projects run on the M5
+   keep running; changing how they are installed or what they may reach goes through this rule.
+
+## Consequences
+
+- One accountable owner and one queue (`INFER`) for the host. Other projects get a predictable
+  path and an answer instead of improvising.
+- Some requests take longer, because a safe form usually means a runner, a unit and a reviewed
+  installer rather than a shell.
+- Every project's agent instructions must carry this rule, not just this repository's. The rule is
+  also recorded in the owner's shared agent memory so agents in other repositories see it before
+  they act.
+- This ADR does not change how the gateway's own clients authenticate or call inference; direct
+  authenticated API use stays as in ADR-004 and ADR-005.
+
+## Rejected alternatives
+
+- **Per-project self-service with guidelines.** That is what produced the two sessions above;
+  local reasonableness does not add up to host safety.
+- **Looser host-wide managed settings so other projects can run unattended agents.** It would
+  widen authority for every account on the box to serve one project's convenience.
