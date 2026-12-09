@@ -33,6 +33,9 @@ Vision already works via llama.cpp multimodal over Vulkan; the chat proxy passes
 through unchanged. T2T tiers are llama-swap aliases. **This is a `config.yaml` edit + a llama-swap
 restart (a production blip) → gated.**
 
+**Blocked until `INFER-563`:** steps 1–2 edit the live roster and restart llama-swap without a
+verified drain and admission fence. Do not run them until reconciled; a maintenance window alone is not sufficient while the gateway unit hard-requires llama-swap, because the restart also restarts the gateway and destroys its exclusive-window fence (see [`deploy/README.md`](../deploy/README.md) step 4) ([ADR-010](./adr-010-m5-host-security-ownership.md), `AGENTS.md`).
+
 1. Add the vision entries (`-m … --mmproj …`) and T2T `aliases:` to the box's llama-swap
    `config.yaml`.
 2. `ssh m5 'sudo systemctl restart llama-swap'` — verify `GET /v1/models` on `:8091` lists the new
@@ -48,7 +51,9 @@ restart (a production blip) → gated.**
    Prefer the kyuz0 strix-halo toolbox container for isolation + trivial rollback. Snapshot first:
    `dpkg -l | grep -E 'rocm|amdgpu|mesa'`.
 2. **Acceptance gate (do this BEFORE committing the tier):** generate a *real FLUX image*, not just
-   `rocminfo`. If #6182 reproduces → switch to the **Vulkan `sd-server` + `--vae-on-cpu`/tiled-VAE**
+   `rocminfo`. **Blocked until `INFER-563`:** this pre-wiring run loads a model on the shared GPU
+   outside gateway admission; run it only inside a verified exclusive maintenance window held
+   through cleanup ([ADR-010](./adr-010-m5-host-security-ownership.md)). If #6182 reproduces → switch to the **Vulkan `sd-server` + `--vae-on-cpu`/tiled-VAE**
    build; consider kernel 6.18.9+.
 3. **`sd-server`** (stable-diffusion.cpp; OpenAI-shaped `POST /v1/images/generations`) as
    `image-server.service` on `127.0.0.1:8093`, env `HSA_USE_SVM=0 HSA_ENABLE_SDMA=0`

@@ -211,6 +211,10 @@ tsx scripts/promote-manual.ts --key <model-key> --spec deploy/specs/<model-key>.
 same transaction; rolling back is the same command with the previous spec. Only that entry's block
 changes.
 
+**Blocked until `INFER-563`:** live (non-`--dry-run`) roster changes, including `--replace`,
+restart llama-swap without a verified drain and admission fence, so they must not be run until a
+reconciled procedure exists ([ADR-010](../docs/adr-010-m5-host-security-ownership.md), `AGENTS.md`). Dry runs remain allowed.
+
 **Gufo runtime (INFER-545).** The llama-swap unit cannot run rootless containers (NoNewPrivileges,
 no subuid/subgid, `ProtectHome=tmpfs`, no `AF_NETLINK`), and the isolation drop-in must not be
 weakened for one engine. Gufo instead runs natively from its digest-pinned Nix closure:
@@ -269,7 +273,7 @@ For a reviewed roster release:
    after the restart. On rollback, restore the exact backed-up unit and dependency set before
    resuming normal service.
 5. Restart llama-swap, verify model readiness, then issue one explicit owner-only completion
-   against the new model. A roster addition is not an automatic route change.
+   against the new model. **Blocked until `INFER-563`:** a maintenance window alone is not sufficient while the gateway unit hard-requires llama-swap, because the restart also restarts the gateway and destroys its exclusive-window fence (see step 4 above; ADR-010). A roster addition is not an automatic route change.
 6. Apply only the non-secret shadow/canary routing settings from the accepted release, restart the
    gateway, and verify private-network health plus the authenticated model list.
 7. Roll back through the private ticket's recorded backups and re-run the same health checks.

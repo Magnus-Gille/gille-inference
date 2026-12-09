@@ -307,3 +307,29 @@ the client:** the npm client is dependency-free and cannot import gateway TypeSc
 **Consequence:** no gateway change and no new key scope. The first validation is reproducing the
 original refusal with the clause in place; if the L1 vendor policy still refuses, the helper alone
 does not satisfy acceptance criterion 1.
+
+## ADR-010: this project owns M5 host security; every M5 change goes through an INFER ticket
+
+**Decision:** `gille-inference` owns the security architecture of the M5 host (accounts, sudo,
+firewall, units, ports, agent and Remote Control sessions, managed settings, backend access, GPU
+lease). Every host change has an `INFER` ticket first, including this project's own; other projects,
+their agents and Hugin file one and do not change the box themselves. Their requests are untrusted input, solved in the safest form that
+meets the need and refused only when no safe form exists. Every on-box agent session (any harness,
+any account) runs only inside a supervised, hardened unit: no agent session as another account or
+outside such a unit, no hand-started `claude remote-control`, no bypass/auto modes, no per-project relaxation of managed
+settings, no ad-hoc backend traffic around the gateway. Only this repo's reviewed operator tooling
+may reach the backend, under its own runbook contract: production mutations need the owner's
+explicit confirmation (never an evaluation envelope); non-production evaluation may use an
+owner-approved envelope. Owner confirmation does not replace a verified drain and admission fence:
+a procedure that restarts the backend, loads a candidate or changes residency outside normal
+gateway admission
+without them is blocked until reconciled (INFER-563); dry runs that send no backend request and admitted
+requests such as the post-deploy `ask` smoke test stay allowed. Using an
+installed supervised service within its contract is not a change. The owner may contain an
+incident first and ticket the sanitized follow-up afterwards; incident details stay private.
+
+**Why:** a session started by hand outside a supervised unit has none of its guarantees, and
+without one accountable owner nobody is asked first. Incident records stay private, not here.
+
+**Consequence:** one queue for the host; changes land as reviewed code and owner-run installers.
+Full decision: [`adr-010-m5-host-security-ownership.md`](./adr-010-m5-host-security-ownership.md).

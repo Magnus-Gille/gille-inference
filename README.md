@@ -181,6 +181,8 @@ See [`SECURITY.md`](./SECURITY.md),
   seam and the single-ledger decision.
 - [`docs/adr-005-hybrid-steady-state.md`](./docs/adr-005-hybrid-steady-state.md) — why the frontier
   Conductor plus evidence-gated local execution is the steady state.
+- [`docs/adr-010-m5-host-security-ownership.md`](./docs/adr-010-m5-host-security-ownership.md) — this
+  project owns M5 host security; every change on the box goes through an `INFER` ticket.
 - [`docs/hugin-role-validation.md`](./docs/hugin-role-validation.md) — dated trial that decides
   whether Hugin's implementation earns its maintenance surface.
 - [`docs/gateway-api-contract.md`](./docs/gateway-api-contract.md) — concrete gateway surfaces.
