@@ -60,10 +60,12 @@ Verify all seven pinned shards once. This reads the full 237 GiB artifact:
 bash scripts/achilles-glm52-m5.sh verify
 ```
 
-**Blocked until `INFER-563`:** the benchmark commands below that pass `--ack-live-traffic-risk`
-unload the resident model while holding only the batch GPU lease, with the gateway still admitting
-traffic. Do not run them until they run inside a verified exclusive maintenance window
-([ADR-010](./adr-010-m5-host-security-ownership.md), `AGENTS.md`). `verify` above stays allowed.
+**Blocked until `INFER-563`:** every non-`--dry-run` run of `baseline`, `probe-baseline`,
+`quality` and `sweep` unloads the resident model while holding only the batch GPU lease, with or
+without `--ack-live-traffic-risk` and whether or not the gateway is up. Do not run them until they
+hold a verified exclusive maintenance window through residency restoration
+([ADR-010](./adr-010-m5-host-security-ownership.md), `AGENTS.md`). `verify` and `--dry-run` stay
+allowed.
 
 Reproduce the measured raw 48-token throughput baseline at a 20 GiB expert-cache budget:
 
