@@ -15,7 +15,7 @@ while [ $# -gt 0 ]; do
   case $1 in
     -n) shift ;;
     -u) export STUB_USER=$2; shift 2 ;;
-    -l) [ "$2" = -U ] && { [ -n "\${STUB_SUDOER:-}" ] && echo "User $3 may run the following commands" || echo "User $3 is not allowed to run sudo on m5."; exit 0; }; shift ;;
+    -l) [ "$2" = -U ] && { if [ -n "\${STUB_SUDOER:-}" ]; then echo "User $3 may run the following commands"; exit 0; fi; echo "User $3 is not allowed to run sudo on m5."; exit 1; }; shift ;;
     *) break ;;
   esac
 done
@@ -25,7 +25,7 @@ exec "$@"
   id: `#!/bin/bash
 case "$*" in
   krutrok) echo "uid=1002(krutrok)" ;;
-  "-u krutrok") echo 1002 ;;
+  "-u krutrok") echo "\${STUB_UID:-1002}" ;;
   "-nG krutrok") echo "\${STUB_GROUPS:-krutrok users}" ;;
   -u) echo 0 ;;
   *) exit 1 ;;
@@ -45,7 +45,11 @@ case "$*" in
   "-f "*) cp "$2" "$STUB_STATE/loaded" ;;
   "list table inet krutrok_egress")
     [ -f "$STUB_STATE/loaded" ] || exit 1
-    sed -e '1,2d' -e 's/meta skuid "krutrok"/meta skuid 1002/' "$STUB_STATE/loaded" ;;
+    # Same shape as nft 1.0 lists it from a real kernel: numeric UID, implied ICMP types,
+    # nfproto folded into the IPv6 reject, single-element sets without braces.
+    sed -e '1,2d' -e 's/meta skuid "krutrok"/meta skuid 1002/' -e 's/priority 0;/priority filter;/' \\
+      -e 's/nexthop { \\([0-9.]*\\) }/nexthop \\1/' -e 's/} reject$/} reject with icmp port-unreachable/' \\
+      -e 's/meta nfproto ipv6 reject/reject with icmpv6 port-unreachable/' "$STUB_STATE/loaded" ;;
   "list tables") [ -f "$STUB_STATE/loaded" ] && echo "table inet krutrok_egress"; exit 0 ;;
   "delete table inet krutrok_egress") rm -f "$STUB_STATE/loaded" ;;
   *) echo "nft stub: $*" >&2; exit 2 ;;
@@ -55,7 +59,7 @@ esac
 [ "$1" = --quiet ] && shift
 case $1 in
   daemon-reload) ;;
-  enable) shift; now=0; for u; do case $u in --now) now=1 ;; *) touch "$STUB_STATE/enabled.$u"; if [ $now = 1 ]; then touch "$STUB_STATE/active.$u"; fi ;; esac; done ;;
+  enable) shift; [ "$1" = --now ] && [ -n "\${STUB_TIMER_FAIL:-}" ] && exit 1; now=0; for u; do case $u in --now) now=1 ;; *) touch "$STUB_STATE/enabled.$u"; if [ $now = 1 ]; then touch "$STUB_STATE/active.$u"; fi ;; esac; done ;;
   restart) touch "$STUB_STATE/active.$2"; nft -f "$KRUTROK_EGRESS_PREFIX/etc/krutrok-egress/egress.nft" ;;
   is-enabled) [ "$2" = --quiet ] && shift; [ -f "$STUB_STATE/enabled.$2" ] ;;
   is-active) [ "$2" = --quiet ] && shift; [ -f "$STUB_STATE/active.$2" ] ;;
@@ -64,6 +68,7 @@ case $1 in
 esac
 `,
   ip: `#!/bin/bash
+[ "$*" = "-4 route show default" ] && { echo "default via 10.0.0.1 dev eth0 proto dhcp"; exit 0; }
 printf '%s\\n' "default via 10.0.0.1 dev eth0" "10.0.0.0/24 dev eth0 proto kernel scope link" \\
   "100.64.0.0/10 dev tailscale0" "local 127.0.0.1 dev lo table local" \${STUB_EXTRA_ROUTE:+"$STUB_EXTRA_ROUTE"}
 `,
@@ -106,6 +111,8 @@ beforeEach(() => {
     chmodSync(join(dir, "bin", name), 0o755);
   }
   writeFileSync(join(dir, "resolv.conf"), "nameserver 127.0.0.53\noptions edns0\n");
+  mkdirSync(join(prefix, "etc"), { recursive: true });
+  writeFileSync(join(prefix, "etc/nftables.conf"), "flush ruleset\n");
 });
 
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
@@ -121,8 +128,15 @@ describe("krutrok egress install.sh", () => {
     expect(existsSync(join(etc(), "verified"))).toBe(true);
     expect(existsSync(join(state, "active.krutrok-egress-check.timer"))).toBe(true);
     const unit = readFileSync(join(prefix, "etc/systemd/system/krutrok-egress.service"), "utf8");
-    expect(unit).toMatch(/ExecReload=-pkill -KILL -u krutrok\nExecReload=nft -f /);
+    expect(unit).toContain("ExecStop=-pkill -KILL -u krutrok");
+    const listing = readFileSync(join(etc(), "expected.txt"), "utf8");
+    expect(listing).toMatch(/meta skuid 1002 rt ip nexthop 10\.0\.0\.1 accept\n\s*meta skuid 1002 reject\n/);
+    expect(readFileSync(join(prefix, "etc/nftables.conf"), "utf8")).toBe(
+      `flush ruleset\ninclude "${join(etc(), "egress.nft")}"\n`,
+    );
     expect(run("verify").status).toBe(0);
+    expect(run("install").status).toBe(0); // idempotent: the include line is not duplicated
+    expect(readFileSync(join(prefix, "etc/nftables.conf"), "utf8").split("include").length).toBe(2);
   });
 
   it("keeps admission closed when krutrok can reach the backend", () => {
@@ -131,6 +145,12 @@ describe("krutrok egress install.sh", () => {
     expect(r.stdout).toContain("model backend");
     expect(existsSync(join(etc(), "verified"))).toBe(false);
     expect(existsSync(join(state, "enabled.krutrok-egress-check.timer"))).toBe(false);
+  });
+
+  it("never opens admission when the timer cannot be started", () => {
+    const r = run("install", { STUB_TIMER_FAIL: "1" });
+    expect(r.status).not.toBe(0);
+    expect(existsSync(join(etc(), "verified"))).toBe(false);
   });
 
   it("refuses an account with an extra group or a sudo rule before loading anything", () => {
@@ -147,17 +167,41 @@ describe("krutrok egress install.sh", () => {
     const env = { ...process.env, PATH: `${join(dir, "bin")}:/usr/bin:/bin`, STUB_STATE: state };
     expect(spawnSync(gate, [], { env }).status).toBe(0);
     expect(spawnSync(gate, [], { env: { ...env, STUB_EXTRA_ROUTE: "203.0.113.0/24 dev wg0" } }).status).not.toBe(0);
+    expect(spawnSync(gate, [], { env: { ...env, STUB_UID: "1003" } }).status).not.toBe(0);
+    writeFileSync(join(prefix, "etc/nftables.conf"), "flush ruleset\n");
+    expect(spawnSync(gate, [], { env }).status).not.toBe(0);
+    writeFileSync(join(prefix, "etc/nftables.conf"), `flush ruleset\ninclude "${join(etc(), "egress.nft")}"\n`);
+    expect(spawnSync(gate, [], { env }).status).toBe(0);
     rmSync(join(etc(), "verified"));
     expect(spawnSync(gate, [], { env }).status).not.toBe(0);
     expect(spawnSync(gate, ["--structure-only"], { env }).status).toBe(0);
   });
 
-  it("removes the table, units and admission", () => {
+  it("removes the table, units and admission, but not while a session holds the lock", () => {
     expect(run("install").status).toBe(0);
+    const held = spawnSync("bash", ["-c", 'exec 9<"$1"; flock -s 9; bash "$2" remove; exit $?', "_", join(etc(), "lock"), SCRIPT], {
+      encoding: "utf8",
+      env: { PATH: `${join(dir, "bin")}:/usr/bin:/bin`, HOME: dir, KRUTROK_EGRESS_PREFIX: prefix, STUB_STATE: state },
+    });
+    expect(held.stdout).toContain("holds"); expect(held.status).not.toBe(0);
+    expect(existsSync(join(etc(), "verified"))).toBe(true);
     const r = run("remove");
     expect(r.status).toBe(0);
     expect(existsSync(join(state, "loaded"))).toBe(false);
     expect(existsSync(etc())).toBe(false);
     expect(existsSync(join(prefix, "etc/systemd/system/krutrok-egress.service"))).toBe(false);
+    expect(readFileSync(join(prefix, "etc/nftables.conf"), "utf8")).toBe("flush ruleset\n");
+  });
+
+  it("launcher requires the same deny rules as the INFER-540 hardener", () => {
+    const deny = (src: string, start: RegExp) => {
+      const from = src.search(start);
+      const block = src.slice(from, src.indexOf("]", from) + 1);
+      return [...block.matchAll(/"((?:Read|Edit|Bash)\([^"]*\))"/g)].map((m) => m[1]).sort();
+    };
+    const harden = deny(readFileSync("deploy/claude-op/harden.sh", "utf8"), /"deny": \[/);
+    const mine = deny(readFileSync(SCRIPT, "utf8"), /REQUIRED_DENY='\[/);
+    expect(harden.length).toBe(17);
+    expect(mine).toEqual(harden);
   });
 });

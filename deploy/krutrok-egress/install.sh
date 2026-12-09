@@ -9,22 +9,30 @@
 # Policy for every socket owned by krutrok, new and existing connections alike:
 #   IPv4: DNS to the resolvers in /etc/resolv.conf; nothing to this host's own addresses
 #         (loopback, tailnet, LAN address); nothing to private, CGNAT/tailnet, link-local,
-#         multicast or broadcast ranges; everything else (the internet) allowed.
+#         multicast or broadcast ranges; otherwise only packets the kernel routes via one of the
+#         default gateways recorded at install (the internet). A directly connected or VPN
+#         network, whatever its prefix, is refused at the packet level; anything else fails closed.
 #   IPv6: DNS to IPv6 resolvers only; everything else refused.
 #
 # Installed pieces (all root-owned):
 #   /etc/krutrok-egress/egress.nft       the rules, loaded as one atomic nft transaction
 #   /etc/krutrok-egress/expected.txt     the live listing right after the load
 #   /etc/krutrok-egress/verified         admission marker: written only after every check passed
+#   /etc/krutrok-egress/lock             launcher holds it shared for a whole session; install and
+#                                        remove take it exclusively, so they never race a launch
+#   include line in /etc/nftables.conf   (if that file exists) so an nftables reload loads this
+#                                        table in the same atomic transaction as its flush
 #   /usr/local/sbin/krutrok-egress-check the gate: admission marker present, live rules equal
-#                                        expected.txt, resolvers unchanged, no IPv4 route outside
-#                                        the refused ranges, krutrok has no extra group or sudo
-#   krutrok-egress.service               loads the rules at boot and on nftables reloads; stops
-#                                        every krutrok process before a reload and on stop
+#                                        expected.txt, resolvers, gateways and UID unchanged, the
+#                                        include line present, no IPv4 route outside the refused
+#                                        ranges, krutrok has no extra group, sudo, cron or linger
+#   krutrok-egress.service               loads the rules at boot; stopping it (also when
+#                                        nftables.service stops) stops every krutrok process
 #   krutrok-egress-check.timer           runs the gate every 2 minutes; on failure it stops
 #                                        every krutrok process (fail closed)
 #   /usr/local/sbin/krutrok-session      the only documented way to start a krutrok session:
-#                                        timer active, gate passes, managed settings intact
+#                                        service and timer active, gate passes, the full INFER-540
+#                                        managed settings in force, no settings drop-ins
 # It touches no gateway, model, GPU, container or Claude setting.
 #
 # KRUTROK_EGRESS_PREFIX relocates every installed path; it exists only for the regression test.
@@ -37,6 +45,10 @@ GATE=$P/usr/local/sbin/krutrok-egress-check
 LAUNCHER=$P/usr/local/sbin/krutrok-session
 UNIT_DIR=$P/etc/systemd/system
 MANAGED=$P/etc/claude-code/managed-settings.json
+MANAGED_D=$P/etc/claude-code/managed-settings.d
+NFTCONF=$P/etc/nftables.conf
+LINGER=$P/var/lib/systemd/linger/krutrok
+CRONTAB=$P/var/spool/cron/crontabs/krutrok
 RESOLV=${KRUTROK_RESOLV_CONF:-/etc/resolv.conf}
 GATEWAY_PORT=${GATEWAY_PORT:-8080}
 BACKEND_PORT=${BACKEND_PORT:-8091}
@@ -48,8 +60,12 @@ die() { echo "ABORT: $*"; exit 1; }
 
 nameservers() { awk '$1 == "nameserver" {print $2}' "$RESOLV" | sort -u; }
 
-render_rules() {  # $1 = resolver snapshot, one per line
-  local v4="" v6="" n
+default_gateways() {
+  ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "via") print $(i + 1)}' | sort -u
+}
+
+render_rules() {  # $1 = resolver snapshot, $2 = gateway snapshot, one per line each
+  local v4="" v6="" n gws
   while read -r n; do
     [ -n "$n" ] || continue
     if [[ $n =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -61,6 +77,11 @@ render_rules() {  # $1 = resolver snapshot, one per line
     fi
   done <<<"$1"
   [ -n "$v4$v6" ] || die "no nameserver in $RESOLV"
+  [ -n "$2" ] || die "no IPv4 default route via a gateway; refusing to guess the internet path"
+  while read -r n; do
+    [[ $n =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "unexpected gateway $n"
+  done <<<"$2"
+  gws=$(paste -sd, - <<<"$2" | sed 's/,/, /g')
   # One nft transaction: the table is replaced atomically, and a failed load keeps the old rules.
   cat <<NFT
 table inet krutrok_egress
@@ -71,34 +92,56 @@ table inet krutrok_egress {
 ${v4}${v6}    meta skuid "$USER_NAME" fib daddr type local reject
     meta skuid "$USER_NAME" ip daddr { $BLOCKED_V4 } reject
     meta skuid "$USER_NAME" meta nfproto ipv6 reject
+    meta skuid "$USER_NAME" rt ip nexthop { $gws } accept
+    meta skuid "$USER_NAME" reject
   }
 }
 NFT
 }
 
+REQUIRED_DENY='["Read(//etc/gille-inference/**)", "Edit(//etc/gille-inference/**)",
+ "Read(//var/lib/gille-inference/**)", "Edit(//var/lib/gille-inference/**)",
+ "Read(//var/lib/gille-inference-accounted/**)", "Edit(//var/lib/gille-inference-accounted/**)",
+ "Read(//home/magnus/**)", "Edit(//home/magnus/**)",
+ "Read(**/.env)", "Edit(**/.env)",
+ "Read(**/*.key)", "Edit(**/*.key)",
+ "Read(~/.claude/.credentials.json)", "Edit(~/.claude/.credentials.json)",
+ "Bash(sudo *)",
+ "Bash(curl *127.0.0.1*)", "Bash(curl *localhost*)"]'
+
 write_gate() {
   sudo tee "$GATE.new" >/dev/null <<GATESCRIPT
 #!/bin/bash
 # INFER-560 gate for the krutrok egress boundary. Exit 0 only if admission is open, the live rules
-# are exactly the verified ones, the resolvers are the ones the rules were generated for, every
-# IPv4 route other than the default lies inside a refused range, and krutrok has neither an
-# extra group nor sudo. --structure-only skips the admission marker (install uses it before
-# opening admission). Generated by deploy/krutrok-egress/install.sh.
+# are exactly the verified ones for the account's current UID, resolvers and default gateways are
+# the ones the rules were generated for, the nftables.conf include is in place, every IPv4 route
+# other than the default lies inside a refused range, and krutrok has no extra group, sudo rule,
+# crontab or lingering user manager. --structure-only skips the admission marker (install uses it
+# before opening admission). Generated by deploy/krutrok-egress/install.sh.
 set -euo pipefail
 export LC_ALL=C
 fail() { echo "krutrok egress gate: \$*" >&2; exit 1; }
 if [ "\${1:-}" != --structure-only ]; then
   [ -f $ETC/verified ] || fail "admission is closed (install has not verified the boundary)"
 fi
+[ "\$(id -u $USER_NAME)" = "\$(cat $ETC/uid.txt)" ] || fail "the UID of $USER_NAME changed"
 live=\$(nft list table inet krutrok_egress 2>/dev/null) || fail "table is not loaded"
 [ "\$live" = "\$(cat $ETC/expected.txt)" ] || fail "live rules differ from the verified rules"
 want=\$(awk '\$1 == "nameserver" {print \$2}' $RESOLV | sort -u)
 [ "\$want" = "\$(cat $ETC/resolvers.txt)" ] || fail "resolvers changed; re-run install.sh install"
+gws=\$(ip -4 route show default | awk '{for (i = 1; i < NF; i++) if (\$i == "via") print \$(i + 1)}' | sort -u)
+[ "\$gws" = "\$(cat $ETC/gateways.txt)" ] || fail "default gateways changed; re-run install.sh install"
+if [ -e $NFTCONF ]; then
+  grep -qxF 'include "$ETC/egress.nft"' $NFTCONF || fail "$NFTCONF lacks the krutrok include"
+fi
 groups=\$(id -nG $USER_NAME) || fail "cannot read the groups of $USER_NAME"
 for g in \$groups; do
   case \$g in $USER_NAME|users) ;; *) fail "$USER_NAME is in group \$g" ;; esac
 done
-sudo -n -l -U $USER_NAME 2>&1 | grep -q 'is not allowed to run sudo' || fail "$USER_NAME has a sudo rule"
+sudo_out=\$(sudo -n -l -U $USER_NAME 2>&1) || true
+grep -q 'is not allowed to run sudo' <<<"\$sudo_out" || fail "$USER_NAME has a sudo rule"
+[ ! -e $LINGER ] || fail "$USER_NAME has a lingering user manager"
+[ ! -e $CRONTAB ] || fail "$USER_NAME has a crontab"
 routes=\$(ip -4 route show table all) || fail "cannot list routes"
 python3 -I -c '
 import ipaddress, sys
@@ -127,25 +170,31 @@ GATESCRIPT
 # Usage (owner): sudo krutrok-session
 set -euo pipefail
 export LC_ALL=C
-[ "\$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
-systemctl is-active --quiet krutrok-egress-check.timer || { echo "egress timer is not active" >&2; exit 1; }
-$GATE
-# Host-wide Claude Code policy (INFER-540) must still be in force: no pre-approved tools, no
-# bypass or auto mode, managed-only rules and hooks, and the core deny rules.
-[ -f $MANAGED ] && [ ! -L $MANAGED ] || { echo "managed settings missing" >&2; exit 1; }
-[ "\$(stat -c %u $MANAGED)" = 0 ] || { echo "managed settings not owned by root" >&2; exit 1; }
+die() { echo "krutrok-session: \$*" >&2; exit 1; }
+[ "\$(id -u)" = 0 ] || die "run with sudo"
+# Held shared for the whole session (inherited by runuser): install and remove cannot run meanwhile.
+exec 9<$ETC/lock || die "no lock file; the boundary is not installed"
+flock -s -n 9 || die "install or remove is running"
+for u in krutrok-egress.service krutrok-egress-check.timer; do
+  systemctl is-active --quiet "\$u" || die "\$u is not active"
+done
+$GATE || die "egress gate failed"
+# Host-wide Claude Code policy (INFER-540) must still be in force exactly as harden.sh requires.
+[ -f $MANAGED ] && [ ! -L $MANAGED ] || die "managed settings missing"
+[ "\$(stat -c %u $MANAGED)" = 0 ] || die "managed settings not owned by root"
+if [ -d $MANAGED_D ] && [ -n "\$(ls -A $MANAGED_D)" ]; then die "unreviewed managed-settings.d drop-ins"; fi
 python3 -I -c '
 import json, sys
-s = json.load(open(sys.argv[1]))
+s = json.load(open(sys.argv[1])); required = set(json.loads(sys.argv[2]))
 p = s.get("permissions") if isinstance(s.get("permissions"), dict) else {}
 deny = p.get("deny") if isinstance(p.get("deny"), list) else []
 ok = s.get("allowManagedPermissionRulesOnly") is True and s.get("allowManagedHooksOnly") is True
 ok = ok and p.get("defaultMode") == "default"
 ok = ok and p.get("disableBypassPermissionsMode") == "disable" and p.get("disableAutoMode") == "disable"
 ok = ok and not p.get("allow") and not p.get("ask")
-ok = ok and {"Bash(sudo *)", "Read(//etc/gille-inference/**)", "Read(//home/magnus/**)"} <= set(deny)
+ok = ok and all(type(d) is str for d in deny) and required <= set(deny)
 sys.exit(0 if ok else 1)
-' $MANAGED || { echo "managed settings no longer hold the INFER-540 policy" >&2; exit 1; }
+' $MANAGED '$(tr -d '\n' <<<"$REQUIRED_DENY")' || die "managed settings no longer hold the INFER-540 policy"
 exec runuser -l $USER_NAME -c 'exec "\$HOME/.local/bin/claude"'
 LAUNCH
   sudo chown root:root "$LAUNCHER.new"; sudo chmod 0755 "$LAUNCHER.new"; sudo mv -f "$LAUNCHER.new" "$LAUNCHER"
@@ -154,19 +203,18 @@ LAUNCH
 write_units() {
   sudo tee "$UNIT_DIR/krutrok-egress.service" >/dev/null <<UNITFILE
 # INFER-560: krutrok may reach the internet and its DNS resolvers only. Loading is one atomic nft
-# transaction. Stopping this unit never deletes the table, but it stops every krutrok process.
-# An nftables reload flushes the whole ruleset before this unit reloads, so every krutrok
-# process is stopped before the table is loaded again. Remove with install.sh remove.
+# transaction. Where /etc/nftables.conf exists it includes the same file, so an nftables reload
+# replaces this table inside its own flush transaction. Stopping this unit (also when
+# nftables.service stops or restarts, which flushes the ruleset) never deletes the table, but it
+# stops every krutrok process first. Remove with deploy/krutrok-egress/install.sh remove.
 [Unit]
 Description=krutrok egress rule (internet only)
 After=nftables.service
 PartOf=nftables.service
-ReloadPropagatedFrom=nftables.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=nft -f $ETC/egress.nft
-ExecReload=-pkill -KILL -u $USER_NAME
 ExecReload=nft -f $ETC/egress.nft
 ExecStop=-pkill -KILL -u $USER_NAME
 [Install]
@@ -204,12 +252,38 @@ require_idle() {
 }
 
 account_preflight() {
-  local g groups
+  local g groups sudo_out
   groups=$(id -nG "$USER_NAME") || die "cannot read the groups of $USER_NAME"
   for g in $groups; do
     case $g in "$USER_NAME"|users) ;; *) die "$USER_NAME is in group $g; only $USER_NAME and users are allowed" ;; esac
   done
-  sudo -n -l -U "$USER_NAME" 2>&1 | grep -q 'is not allowed to run sudo' || die "$USER_NAME has a sudo rule"
+  # sudo exits non-zero when it denies; only its explicit denial is accepted.
+  sudo_out=$(sudo -n -l -U "$USER_NAME" 2>&1) || true
+  grep -q 'is not allowed to run sudo' <<<"$sudo_out" || die "$USER_NAME has a sudo rule"
+  ! sudo test -e "$LINGER" || die "$USER_NAME has a lingering user manager (loginctl disable-linger $USER_NAME)"
+  ! sudo test -e "$CRONTAB" || die "$USER_NAME has a crontab (crontab -r -u $USER_NAME)"
+}
+
+lock_exclusive() {  # held until this script exits; the launcher holds it shared for a whole session
+  sudo test -e "$ETC/lock" || { sudo touch "$ETC/lock"; sudo chmod 0644 "$ETC/lock"; }
+  exec 9<"$ETC/lock"
+  flock -x -n 9 || die "a krutrok session is starting or running (it holds $ETC/lock)"
+}
+
+include_line() { printf 'include "%s"\n' "$ETC/egress.nft"; }
+
+edit_nftables_conf() {  # $1 = add|drop. Rewrites a copy, checks it parses, then replaces the file.
+  sudo test -e "$NFTCONF" || return 0
+  if [ "$1" = add ] && sudo grep -qxF "$(include_line)" "$NFTCONF"; then return 0; fi
+  if [ "$1" = drop ] && ! sudo grep -qxF "$(include_line)" "$NFTCONF"; then return 0; fi
+  sudo cp -p "$NFTCONF" "$NFTCONF.krutrok-new"
+  if [ "$1" = add ]; then
+    include_line | sudo tee -a "$NFTCONF.krutrok-new" >/dev/null
+  else
+    sudo grep -vxF "$(include_line)" "$NFTCONF" | sudo tee "$NFTCONF.krutrok-new" >/dev/null || true
+  fi
+  sudo nft -c -f "$NFTCONF.krutrok-new" || { sudo rm -f "$NFTCONF.krutrok-new"; die "$NFTCONF would not parse; unchanged"; }
+  sudo mv -f "$NFTCONF.krutrok-new" "$NFTCONF"
 }
 
 tcp_probe() {  # $1 = user, $2 = host, $3 = port. 0 connected, 20 refused or rejected, 30 other.
@@ -228,13 +302,18 @@ expect_blocked() {  # $1 = host, $2 = port, $3 = label
 }
 
 check_policy_listing() {  # the verified listing must carry every reject, whichever way nft names the uid
-  local listing uid who line prefix prefixes
+  local listing uid who line prefix prefixes rj
   listing=$(sudo cat "$ETC/expected.txt")
   uid=$(id -u "$USER_NAME")
   who="meta skuid (\"?$USER_NAME\"?|$uid)"
-  grep -Eq "$who fib daddr type local reject\$" <<<"$listing" || die "verified rules lack the local-address reject"
-  grep -Eq "$who meta nfproto ipv6 reject\$" <<<"$listing" || die "verified rules lack the IPv6 reject"
-  line=$(grep -E "$who ip daddr \\{ .* \\} reject\$" <<<"$listing" || true)
+  # nft adds the implied ICMP type to a reject and folds "meta nfproto ipv6 reject" into
+  # "reject with icmpv6 ..."; accept both the written and the listed forms.
+  rj="reject( with icmp(v6|x)? [a-z-]+)?"
+  grep -Eq "$who fib daddr type local $rj\$" <<<"$listing" || die "verified rules lack the local-address reject"
+  grep -Eq "$who (meta nfproto ipv6 reject|reject with icmpv6 [a-z-]+)\$" <<<"$listing" || die "verified rules lack the IPv6 reject"
+  grep -Eq "$who rt ip nexthop [^ ].* accept\$" <<<"$listing" || die "verified rules lack the gateway-only accept"
+  grep -Eq "$who reject\$" <<<"$listing" || die "verified rules lack the final reject"
+  line=$(grep -E "$who ip daddr \\{ .* \\} $rj\$" <<<"$listing" || true)
   [ "$(grep -c . <<<"$line")" = 1 ] || die "verified rules lack one IPv4 range reject"
   IFS=, read -ra prefixes <<<"$BLOCKED_V4"
   for prefix in "${prefixes[@]}"; do
@@ -273,16 +352,21 @@ install)
   id "$USER_NAME" >/dev/null 2>&1 || die "user $USER_NAME does not exist"
   sudo -n true || die "run 'sudo -v' first"
   command -v nft >/dev/null || die "nft is not installed"
+  sudo install -d -o root -g root -m 0755 "$ETC" "$UNIT_DIR" "$(dirname "$GATE")"
+  lock_exclusive
+  close_admission
   require_idle
   account_preflight
-  sudo install -d -o root -g root -m 0755 "$ETC" "$UNIT_DIR" "$(dirname "$GATE")"
-  close_admission
   resolvers=$(nameservers)
-  render_rules "$resolvers" | sudo tee "$ETC/egress.nft.new" >/dev/null
+  gateways=$(default_gateways)
+  render_rules "$resolvers" "$gateways" | sudo tee "$ETC/egress.nft.new" >/dev/null
   sudo nft -c -f "$ETC/egress.nft.new" || die "generated rules do not parse; nothing changed"
   sudo chown root:root "$ETC/egress.nft.new"; sudo chmod 0644 "$ETC/egress.nft.new"
   sudo mv -f "$ETC/egress.nft.new" "$ETC/egress.nft"
   printf '%s\n' "$resolvers" | sudo tee "$ETC/resolvers.txt" >/dev/null
+  printf '%s\n' "$gateways" | sudo tee "$ETC/gateways.txt" >/dev/null
+  id -u "$USER_NAME" | sudo tee "$ETC/uid.txt" >/dev/null
+  edit_nftables_conf add
   write_gate
   write_units
   sudo systemctl daemon-reload
@@ -292,10 +376,10 @@ install)
   sudo nft list table inet krutrok_egress | sudo tee "$ETC/expected.txt" >/dev/null
   sudo chmod 0644 "$ETC"/*.txt "$ETC/egress.nft"
   verify_policy
-  # Admission opens only once the policy is verified; the launcher also needs the timer active.
-  date -u +%FT%TZ | sudo tee "$ETC/verified" >/dev/null
   sudo systemctl enable --now krutrok-egress-check.timer
-  (verify_units) || { close_admission; die "units are not enabled and active; admission closed"; }
+  verify_units
+  # Admission opens last: only after the policy, the units and the timer are all verified.
+  date -u +%FT%TZ | sudo tee "$ETC/verified" >/dev/null
   echo "installed and verified. Start krutrok sessions only with: sudo krutrok-session"
   ;;
 verify)
@@ -307,9 +391,16 @@ verify)
   ;;
 remove)
   sudo -n true || die "run 'sudo -v' first"
+  if sudo test -d "$ETC"; then lock_exclusive; fi
   close_admission
   require_idle
-  sudo systemctl disable --now krutrok-egress-check.timer krutrok-egress.service 2>/dev/null || true
+  for u in krutrok-egress-check.timer krutrok-egress-check.service krutrok-egress.service; do
+    if sudo test -e "$UNIT_DIR/$u"; then
+      sudo systemctl disable --now "$u" || die "cannot stop or disable $u; nothing else removed"
+    fi
+    ! systemctl is-active --quiet "$u" || die "$u is still active; nothing else removed"
+  done
+  edit_nftables_conf drop
   for u in "${UNITS[@]}"; do sudo rm -f "$UNIT_DIR/$u"; done
   sudo systemctl daemon-reload
   tables=$(sudo nft list tables) || die "cannot list nft tables; nothing deleted"
