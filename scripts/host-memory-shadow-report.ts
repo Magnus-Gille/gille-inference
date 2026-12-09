@@ -14,10 +14,9 @@
  * Errors are fixed messages: no path, argument or file content is echoed.
  */
 import { createReadStream } from "node:fs";
-import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
 import {
-  MAX_LINE_CHARS,
+  BoundedLineSplitter,
   ShadowReportBuilder,
   renderShadowReport,
   type ReportOptions,
@@ -52,16 +51,18 @@ function parseArgs(argv: string[]): { files: string[]; json: boolean; options: R
 }
 
 async function feed(builder: ShadowReportBuilder, input: Readable, label: string): Promise<void> {
-  input.on("error", () => { /* surfaced through the iterator below */ });
-  const lines = createInterface({ input, crlfDelay: Number.POSITIVE_INFINITY });
+  input.setEncoding("utf8");
+  // Lines are capped while the chunks are consumed, so one huge line never sits in memory whole.
+  const splitter = new BoundedLineSplitter((line, overlong) => {
+    if (overlong) builder.addOverlongLine(line);
+    else builder.addLine(line);
+  });
   try {
-    for await (const line of lines) {
-      // An overlong line is counted as malformed by the builder without being parsed.
-      builder.addLine(line.length > MAX_LINE_CHARS ? `host_memory_admission ${"x".repeat(MAX_LINE_CHARS)}` : line);
-    }
+    for await (const chunk of input) splitter.push(chunk as string);
   } catch {
     throw new UsageError(`${label} could not be read`);
   }
+  splitter.end();
 }
 
 async function main(): Promise<void> {

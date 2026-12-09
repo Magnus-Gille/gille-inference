@@ -61,9 +61,9 @@ function num(value: unknown): number | null {
 
 /**
  * Parse one log line. `skip` = not an admission decision; `malformed` = looks like one but fails
- * validation (counted, never echoed).
+ * validation (counted, never echoed); `legacy` = a decision from before start leases (counted apart).
  */
-export function parseAdmissionLine(line: string): AdmissionRecord | "skip" | "malformed" {
+export function parseAdmissionLine(line: string): AdmissionRecord | "skip" | "malformed" | "legacy" {
   if (!line.includes("host_memory_admission")) return "skip";
   if (line.length > MAX_LINE_CHARS) return "malformed";
   const start = line.indexOf("{");
@@ -77,6 +77,10 @@ export function parseAdmissionLine(line: string): AdmissionRecord | "skip" | "ma
   if (value === null || typeof value !== "object" || Array.isArray(value)) return "malformed";
   const v = value as Record<string, unknown>;
   if (v["event"] !== "host_memory_admission") return "skip";
+  // Decisions from before start leases (#553) carry no `suppressedLeaseBytes` field at all: their
+  // lease debit was never measured, so they must not count toward gate C (Codex round 2 on #563).
+  // The `admission_busy` short form never carries measurements and is lease-era by its reason.
+  if (!("suppressedLeaseBytes" in v) && v["reason"] !== "admission_busy") return "legacy";
   const ts = typeof v["ts"] === "string" ? Date.parse(v["ts"]) : Number.NaN;
   const mode = v["mode"];
   const outcome = v["outcome"];
@@ -106,7 +110,7 @@ export function parseAdmissionLine(line: string): AdmissionRecord | "skip" | "ma
     memoryError: v["memoryError"] !== undefined,
   };
   // A checked allow must carry its measurements, or it would inflate the percentages' denominator.
-  if (reason === "fits" && (record.projectedAvailableBytes === null || record.requiredBytes === null)) return "malformed";
+  if (reason === "fits" && (record.projectedAvailableBytes === null || record.requiredBytes === null || record.suppressedLeaseBytes === null)) return "malformed";
   return record;
 }
 
@@ -123,9 +127,15 @@ export interface ModelSummary {
 }
 
 export interface ShadowReport {
-  window: { from: string | null; to: string | null; hours: number | null };
+  /**
+   * Span of the eligible (lease-era, in-range) decisions. `durationMs` is exact; `hours` is rounded
+   * DOWN to 0.1 h, so a window never reads as reaching a threshold it has not reached.
+   */
+  window: { from: string | null; to: string | null; durationMs: number | null; hours: number | null };
   records: number;
   malformedLines: number;
+  /** Decisions from before start leases (#553): not measured, excluded from every gate C total. */
+  legacyRecords: number;
   modes: Record<string, number>;
   byOutcome: Record<string, number>;
   byReason: Record<string, number>;
@@ -180,6 +190,7 @@ export class ShadowReportBuilder {
   private readonly untilMs: number | null;
   private records = 0;
   private malformed = 0;
+  private legacy = 0;
   private first = Number.POSITIVE_INFINITY;
   private last = Number.NEGATIVE_INFINITY;
   private readonly modes = new Map<string, number>();
@@ -209,7 +220,16 @@ export class ShadowReportBuilder {
     const parsed = parseAdmissionLine(line);
     if (parsed === "skip") return;
     if (parsed === "malformed") { this.malformed += 1; return; }
+    if (parsed === "legacy") { this.legacy += 1; return; }
     this.add(parsed);
+  }
+
+  /**
+   * A line cut at MAX_LINE_CHARS by a bounded reader: counted as malformed only if its kept prefix
+   * shows it is an admission decision; any other overlong line is ignored like any unrelated line.
+   */
+  addOverlongLine(prefix: string): void {
+    if (prefix.includes("host_memory_admission")) this.malformed += 1;
   }
 
   add(r: AdmissionRecord): void {
@@ -288,11 +308,13 @@ export class ShadowReportBuilder {
         ? {
           from: new Date(this.first).toISOString(),
           to: new Date(this.last).toISOString(),
-          hours: Math.round(((this.last - this.first) / 3_600_000) * 10) / 10,
+          durationMs: this.last - this.first,
+          hours: Math.floor(((this.last - this.first) / 3_600_000) * 10) / 10,
         }
-        : { from: null, to: null, hours: null },
+        : { from: null, to: null, durationMs: null, hours: null },
       records: this.records,
       malformedLines: this.malformed,
+      legacyRecords: this.legacy,
       modes: sorted(this.modes),
       byOutcome: sorted(this.byOutcome),
       byReason: sorted(this.byReason),
@@ -311,6 +333,51 @@ export class ShadowReportBuilder {
   }
 }
 
+/**
+ * Splits a character stream into lines without ever holding more than MAX_LINE_CHARS of one line:
+ * the rest of an overlong line is discarded up to its newline (Codex round 2 on #563).
+ */
+export class BoundedLineSplitter {
+  private buffer = "";
+  private overlong = false;
+
+  constructor(private readonly onLine: (line: string, overlong: boolean) => void, private readonly cap = MAX_LINE_CHARS) {}
+
+  push(chunk: string): void {
+    let start = 0;
+    while (start < chunk.length) {
+      const nl = chunk.indexOf("\n", start);
+      const end = nl < 0 ? chunk.length : nl;
+      this.append(chunk.slice(start, end));
+      if (nl < 0) return;
+      this.emit();
+      start = nl + 1;
+    }
+  }
+
+  end(): void {
+    if (this.buffer !== "" || this.overlong) this.emit();
+  }
+
+  private append(part: string): void {
+    if (this.overlong) return;
+    if (this.buffer.length + part.length > this.cap) {
+      this.buffer += part.slice(0, this.cap - this.buffer.length);
+      this.overlong = true;
+      return;
+    }
+    this.buffer += part;
+  }
+
+  private emit(): void {
+    const line = this.buffer.endsWith("\r") ? this.buffer.slice(0, -1) : this.buffer;
+    const overlong = this.overlong;
+    this.buffer = "";
+    this.overlong = false;
+    this.onLine(line, overlong);
+  }
+}
+
 /** Convenience for whole-text input (tests, small exports). */
 export function buildShadowReportFromText(text: string, options: ReportOptions = {}): ShadowReport {
   const builder = new ShadowReportBuilder(options);
@@ -324,7 +391,7 @@ export function renderShadowReport(report: ShadowReport): string {
   const pct = (n: number, d: number): string => (d === 0 ? "n/a" : `${((100 * n) / d).toFixed(1)} %`);
   lines.push(`## Host-memory admission shadow report`);
   lines.push("");
-  lines.push(`Window: ${report.window.from ?? "-"} to ${report.window.to ?? "-"} (${report.window.hours ?? 0} h), ${report.records} decisions, ${report.malformedLines} malformed decision lines skipped.`);
+  lines.push(`Window: ${report.window.from ?? "-"} to ${report.window.to ?? "-"} (${report.window.hours ?? 0} h), ${report.records} decisions, ${report.malformedLines} malformed decision lines and ${report.legacyRecords} pre-lease decisions skipped.`);
   lines.push(`Modes: ${Object.entries(report.modes).map(([k, v]) => `${k} ${v}`).join(", ") || "-"}.`);
   lines.push("");
   lines.push(`- Checked allows (\`fits\`, measured): ${report.checkedAllows}`);

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  BoundedLineSplitter,
   MAX_LINE_CHARS,
   ShadowReportBuilder,
   buildShadowReportFromText,
@@ -19,6 +20,7 @@ function line(fields: Record<string, unknown>, prefix = "Dec 09 10:00:00 m5 node
     enforced: false,
     projectedAvailableBytes: 40 * GIB,
     requiredBytes: 36 * GIB,
+    suppressedLeaseBytes: 0,
     ...fields,
   });
 }
@@ -146,7 +148,57 @@ describe("shadow report", () => {
   it("handles an empty log", () => {
     const r = buildShadowReportFromText("");
     expect(r.records).toBe(0);
-    expect(r.window).toEqual({ from: null, to: null, hours: null });
+    expect(r.window).toEqual({ from: null, to: null, durationMs: null, hours: null });
     expect(renderShadowReport(r)).toContain("0 decisions");
+  });
+
+  it("keeps pre-lease decisions out of every gate C total and the window", () => {
+    const legacy = (ts: string) => line({ ts, suppressedLeaseBytes: undefined });
+    const r = buildShadowReportFromText([
+      legacy("2026-12-06T00:00:00.000Z"),
+      legacy("2026-12-07T00:00:00.000Z"),
+      line({ ts: "2026-12-09T00:00:00.000Z" }),
+      line({ outcome: "refuse", reason: "admission_busy", suppressedLeaseBytes: undefined, ts: "2026-12-09T01:00:00.000Z" }),
+    ].join("\n"));
+    expect(r.legacyRecords).toBe(2);
+    expect(r.records).toBe(2);
+    expect(r.checkedAllows).toBe(1);
+    expect(r.window.hours).toBe(1);
+    expect(parseAdmissionLine(line({ suppressedLeaseBytes: null }))).toBe("malformed");
+  });
+
+  it("never rounds the window up to a threshold it has not reached", () => {
+    const r = buildShadowReportFromText([
+      line({ ts: "2026-12-08T21:34:00.000Z" }),
+      line({ ts: "2026-12-11T21:32:00.000Z" }),
+    ].join("\n"));
+    expect(r.window.durationMs).toBe((71 * 60 + 58) * 60_000);
+    expect(r.window.hours).toBe(71.9);
+    expect(renderShadowReport(r)).toContain("(71.9 h)");
+  });
+});
+
+describe("BoundedLineSplitter", () => {
+  function split(chunks: string[], cap: number) {
+    const out: Array<[string, boolean]> = [];
+    const s = new BoundedLineSplitter((line, overlong) => out.push([line, overlong]), cap);
+    for (const c of chunks) s.push(c);
+    s.end();
+    return out;
+  }
+
+  it("splits across chunks and strips CR", () => {
+    expect(split(["ab", "c\r\nde", "f\n", "g"], 10)).toEqual([["abc", false], ["def", false], ["g", false]]);
+  });
+
+  it("caps an overlong line while reading and discards the rest through its newline", () => {
+    expect(split(["0123", "456789", "abc\nok\n"], 5)).toEqual([["01234", true], ["ok", false]]);
+  });
+
+  it("counts an overlong line as malformed only when it is an admission decision", () => {
+    const b = new ShadowReportBuilder();
+    b.addOverlongLine("unrelated text");
+    b.addOverlongLine('{"event":"host_memory_admission","pad":"xxx');
+    expect(b.build().malformedLines).toBe(1);
   });
 });
