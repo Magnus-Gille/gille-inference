@@ -40,9 +40,9 @@ envelopes, and "no production change without the owner's written yes".
 Steps that create accounts or start the server are performed by the owner, not by an agent.
 Before the first host mutation (installation, reinstall or reconfiguration), confirm that an
 `INFER` ticket covers the change ([ADR-010](./adr-010-m5-host-security-ownership.md)). Using the
-installed unit within this contract needs no ticket. The ticket must also record either a
-verified installer artifact or explicit trust in the vendor's Claude Code installer used below
-(`curl … | bash`); if it records neither, stop before running the installer.
+installed unit within this contract needs no ticket. Because the installer step below streams
+the vendor's current Claude Code installer into `bash` (`curl … | bash`), the ticket must also
+record explicit trust in that vendor installer; if it does not, stop before running it.
 
 After the account exists and is logged in (below), [`deploy/claude-op/harden.sh`](../deploy/claude-op/harden.sh)
 performs every root step in this runbook in order (boundary check, root-owned config, loopback
