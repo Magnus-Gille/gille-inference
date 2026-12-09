@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "repo": "Magnus-Gille/krutrok",
+  "queue_branch": "render-queue",
+  "tools": {
+    "blender": "/opt/blender/blender"
+  },
+  "limits": {
+    "max_timeout_minutes": 240,
+    "job_memory_bytes": 12884901888,
+    "host_reserve_bytes": 17179869184,
+    "kill_below_available_bytes": 8589934592
+  }
+}

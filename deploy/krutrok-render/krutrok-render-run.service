@@ -1,0 +1,59 @@
+# INFER-560. Runs at most one queued krutrok render job. Job content is untrusted code; this
+# sandbox is the boundary: own identity without a home or token, no network, no devices (CPU-only
+# rendering; the shared GPU is not reachable), capped memory and lowest CPU/IO priority.
+# The runner's selfcheck refuses to run anything if these properties are not in force.
+[Unit]
+Description=krutrok render runner: run one queued job (sandboxed, CPU only)
+
+[Service]
+Type=oneshot
+User=krutrok-job
+Group=krutrok-job
+SupplementaryGroups=krutrok-render
+UMask=0027
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/krutrok-render/krutrok_render.py run
+# max_timeout_minutes (240) plus margin; the runner kills the job at its own deadline first.
+TimeoutStartSec=255min
+
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=yes
+TemporaryFileSystem=/tmp:size=4G,mode=1777 /var/tmp:size=1G,mode=1777
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/krutrok-render/out
+InaccessiblePaths=-/etc/gille-inference -/var/lib/gille-inference -/var/lib/gille-inference-accounted -/etc/claude-op -/var/lib/krutrok-render/state
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+KeyringMode=private
+RemoveIPC=yes
+
+# Unified memory: models use the same RAM. The runner also refuses to start a job unless
+# MemAvailable >= job_memory_bytes + host_reserve_bytes, and kills it below
+# kill_below_available_bytes. Keep MemoryMax equal to job_memory_bytes in config.json.
+MemoryMax=12G
+MemoryHigh=11G
+MemorySwapMax=0
+OOMScoreAdjust=1000
+CPUWeight=idle
+CPUQuota=1600%
+IOWeight=10
+IOSchedulingClass=idle
+Nice=19
+TasksMax=1024
