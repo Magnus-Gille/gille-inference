@@ -8,6 +8,8 @@ import { spawnSync } from "node:child_process";
 // on PATH; installed paths are relocated under KRUTROK_EGRESS_PREFIX. The nft stub lists the
 // loaded table with the numeric UID, as nft does on the M5.
 const SCRIPT = resolve("deploy/krutrok-egress/install.sh");
+// The flows take a real flock(1) lock (util-linux); macOS has none, CI and the M5 run Linux.
+const HAS_FLOCK = spawnSync("flock", ["--version"]).status === 0;
 
 const STUBS: Record<string, string> = {
   sudo: `#!/bin/bash
@@ -63,6 +65,7 @@ case $1 in
   restart) touch "$STUB_STATE/active.$2"; nft -f "$KRUTROK_EGRESS_PREFIX/etc/krutrok-egress/egress.nft" ;;
   is-enabled) [ "$2" = --quiet ] && shift; [ -f "$STUB_STATE/enabled.$2" ] ;;
   is-active) [ "$2" = --quiet ] && shift; [ -f "$STUB_STATE/active.$2" ] ;;
+  stop) shift; for u; do rm -f "$STUB_STATE/active.$u"; done ;;
   disable) shift; for u; do rm -f "$STUB_STATE/enabled.$u" "$STUB_STATE/active.$u"; done ;;
   *) echo "systemctl stub: $*" >&2; exit 2 ;;
 esac
@@ -112,14 +115,14 @@ beforeEach(() => {
   }
   writeFileSync(join(dir, "resolv.conf"), "nameserver 127.0.0.53\noptions edns0\n");
   mkdirSync(join(prefix, "etc"), { recursive: true });
-  writeFileSync(join(prefix, "etc/nftables.conf"), "flush ruleset\n");
+  writeFileSync(join(prefix, "etc/nftables.conf"), "flush ruleset\ntable inet filter {\n}\n");
 });
 
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 const etc = () => join(prefix, "etc/krutrok-egress");
 
-describe("krutrok egress install.sh", () => {
+describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", () => {
   it("installs, verifies a numeric-uid listing and only then opens admission", () => {
     const r = run("install");
     expect(r.stdout + r.stderr).toContain("installed and verified");
@@ -130,9 +133,15 @@ describe("krutrok egress install.sh", () => {
     const unit = readFileSync(join(prefix, "etc/systemd/system/krutrok-egress.service"), "utf8");
     expect(unit).toContain("ExecStop=-pkill -KILL -u krutrok");
     const listing = readFileSync(join(etc(), "expected.txt"), "utf8");
-    expect(listing).toMatch(/meta skuid 1002 rt ip nexthop 10\.0\.0\.1 accept\n\s*meta skuid 1002 reject\n/);
+    expect(listing).toMatch(/meta skuid 1002 oifname "eth0" rt ip nexthop 10\.0\.0\.1 accept\n\s*meta skuid 1002 reject\n/);
+    const check = readFileSync(join(prefix, "etc/systemd/system/krutrok-egress-check.service"), "utf8");
+    expect(check).toContain(`rm -f ${join(etc(), "verified")}; pkill -KILL -u krutrok`);
+    const launcher = readFileSync(join(prefix, "usr/local/sbin/krutrok-session"), "utf8");
+    expect(launcher).toContain("-p Requisite=krutrok-egress.service -p BindsTo=krutrok-egress.service");
+    expect(launcher).toContain("runuser -u krutrok -- env -i");
+    expect(launcher).not.toContain("runuser -l");
     expect(readFileSync(join(prefix, "etc/nftables.conf"), "utf8")).toBe(
-      `flush ruleset\ninclude "${join(etc(), "egress.nft")}"\n`,
+      `flush ruleset\ntable inet filter {\n}\ninclude "${join(etc(), "egress.nft")}"\n`,
     );
     expect(run("verify").status).toBe(0);
     expect(run("install").status).toBe(0); // idempotent: the include line is not duplicated
@@ -168,9 +177,9 @@ describe("krutrok egress install.sh", () => {
     expect(spawnSync(gate, [], { env }).status).toBe(0);
     expect(spawnSync(gate, [], { env: { ...env, STUB_EXTRA_ROUTE: "203.0.113.0/24 dev wg0" } }).status).not.toBe(0);
     expect(spawnSync(gate, [], { env: { ...env, STUB_UID: "1003" } }).status).not.toBe(0);
-    writeFileSync(join(prefix, "etc/nftables.conf"), "flush ruleset\n");
+    writeFileSync(join(prefix, "etc/nftables.conf"), "flush ruleset\ntable inet filter {\n}\n");
     expect(spawnSync(gate, [], { env }).status).not.toBe(0);
-    writeFileSync(join(prefix, "etc/nftables.conf"), `flush ruleset\ninclude "${join(etc(), "egress.nft")}"\n`);
+    writeFileSync(join(prefix, "etc/nftables.conf"), `flush ruleset\ntable inet filter {\n}\ninclude "${join(etc(), "egress.nft")}"\n`);
     expect(spawnSync(gate, [], { env }).status).toBe(0);
     rmSync(join(etc(), "verified"));
     expect(spawnSync(gate, [], { env }).status).not.toBe(0);
@@ -190,10 +199,12 @@ describe("krutrok egress install.sh", () => {
     expect(existsSync(join(state, "loaded"))).toBe(false);
     expect(existsSync(etc())).toBe(false);
     expect(existsSync(join(prefix, "etc/systemd/system/krutrok-egress.service"))).toBe(false);
-    expect(readFileSync(join(prefix, "etc/nftables.conf"), "utf8")).toBe("flush ruleset\n");
+    expect(readFileSync(join(prefix, "etc/nftables.conf"), "utf8")).toBe("flush ruleset\ntable inet filter {\n}\n");
   });
+});
 
-  it("launcher requires the same deny rules as the INFER-540 hardener", () => {
+describe("krutrok egress launcher policy", () => {
+  it("requires the same deny rules as the INFER-540 hardener", () => {
     const deny = (src: string, start: RegExp) => {
       const from = src.search(start);
       const block = src.slice(from, src.indexOf("]", from) + 1);

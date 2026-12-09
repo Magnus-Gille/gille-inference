@@ -61,11 +61,11 @@ die() { echo "ABORT: $*"; exit 1; }
 nameservers() { awk '$1 == "nameserver" {print $2}' "$RESOLV" | sort -u; }
 
 default_gateways() {
-  ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "via") print $(i + 1)}' | sort -u
+  ip -4 route show default | awk '{g = d = ""; for (i = 1; i < NF; i++) { if ($i == "via") g = $(i + 1); if ($i == "dev") d = $(i + 1) }; print g, d}' | sort -u
 }
 
 render_rules() {  # $1 = resolver snapshot, $2 = gateway snapshot, one per line each
-  local v4="" v6="" n gws
+  local v4="" v6="" n gw dev nh=""
   while read -r n; do
     [ -n "$n" ] || continue
     if [[ $n =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -77,11 +77,12 @@ render_rules() {  # $1 = resolver snapshot, $2 = gateway snapshot, one per line 
     fi
   done <<<"$1"
   [ -n "$v4$v6" ] || die "no nameserver in $RESOLV"
-  [ -n "$2" ] || die "no IPv4 default route via a gateway; refusing to guess the internet path"
-  while read -r n; do
-    [[ $n =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "unexpected gateway $n"
+  [ -n "$2" ] || die "no IPv4 default route; refusing to guess the internet path"
+  while read -r gw dev; do
+    [[ $gw =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && $dev =~ ^[A-Za-z0-9_.:-]+$ ]] \
+      || die "default route without a gateway and device ($gw $dev); refusing to guess the internet path"
+    nh+="    meta skuid \"$USER_NAME\" oifname \"$dev\" rt ip nexthop $gw accept"$'\n'
   done <<<"$2"
-  gws=$(paste -sd, - <<<"$2" | sed 's/,/, /g')
   # One nft transaction: the table is replaced atomically, and a failed load keeps the old rules.
   cat <<NFT
 table inet krutrok_egress
@@ -92,8 +93,7 @@ table inet krutrok_egress {
 ${v4}${v6}    meta skuid "$USER_NAME" fib daddr type local reject
     meta skuid "$USER_NAME" ip daddr { $BLOCKED_V4 } reject
     meta skuid "$USER_NAME" meta nfproto ipv6 reject
-    meta skuid "$USER_NAME" rt ip nexthop { $gws } accept
-    meta skuid "$USER_NAME" reject
+${nh}    meta skuid "$USER_NAME" reject
   }
 }
 NFT
@@ -129,7 +129,7 @@ live=\$(nft list table inet krutrok_egress 2>/dev/null) || fail "table is not lo
 [ "\$live" = "\$(cat $ETC/expected.txt)" ] || fail "live rules differ from the verified rules"
 want=\$(awk '\$1 == "nameserver" {print \$2}' $RESOLV | sort -u)
 [ "\$want" = "\$(cat $ETC/resolvers.txt)" ] || fail "resolvers changed; re-run install.sh install"
-gws=\$(ip -4 route show default | awk '{for (i = 1; i < NF; i++) if (\$i == "via") print \$(i + 1)}' | sort -u)
+gws=\$(ip -4 route show default | awk '{g = d = ""; for (i = 1; i < NF; i++) { if (\$i == "via") g = \$(i + 1); if (\$i == "dev") d = \$(i + 1) }; print g, d}' | sort -u)
 [ "\$gws" = "\$(cat $ETC/gateways.txt)" ] || fail "default gateways changed; re-run install.sh install"
 if [ -e $NFTCONF ]; then
   grep -qxF 'include "$ETC/egress.nft"' $NFTCONF || fail "$NFTCONF lacks the krutrok include"
@@ -195,7 +195,19 @@ ok = ok and not p.get("allow") and not p.get("ask")
 ok = ok and all(type(d) is str for d in deny) and required <= set(deny)
 sys.exit(0 if ok else 1)
 ' $MANAGED '$(tr -d '\n' <<<"$REQUIRED_DENY")' || die "managed settings no longer hold the INFER-540 policy"
-exec runuser -l $USER_NAME -c 'exec "\$HOME/.local/bin/claude"'
+# The session runs in its own scope bound to krutrok-egress.service: the scope cannot start unless
+# the rule service is active, and stopping that service (also when nftables.service stops) stops
+# the whole scope first. No login shell, no inherited environment.
+home=\$(getent passwd $USER_NAME | cut -d: -f6)
+unit=krutrok-session-\$\$
+rc=0
+systemd-run --scope --quiet --unit="\$unit" \\
+  -p Requisite=krutrok-egress.service -p BindsTo=krutrok-egress.service -p After=krutrok-egress.service \\
+  runuser -u $USER_NAME -- env -i HOME="\$home" USER=$USER_NAME LOGNAME=$USER_NAME TERM="\${TERM:-xterm-256color}" \\
+  PATH="\$home/.local/bin:/usr/local/bin:/usr/bin:/bin" "\$home/.local/bin/claude" || rc=\$?
+# Whatever the session started in the background ends with it.
+systemctl stop "\$unit.scope" 2>/dev/null || true
+exit "\$rc"
 LAUNCH
   sudo chown root:root "$LAUNCHER.new"; sudo chmod 0755 "$LAUNCHER.new"; sudo mv -f "$LAUNCHER.new" "$LAUNCHER"
 }
@@ -227,7 +239,7 @@ Description=krutrok egress gate
 After=krutrok-egress.service
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c '$GATE || { pkill -KILL -u $USER_NAME || true; echo "krutrok processes stopped: egress gate failed" >&2; exit 1; }'
+ExecStart=/bin/sh -c '$GATE || { rm -f $ETC/verified; pkill -KILL -u $USER_NAME || true; echo "krutrok admission closed and processes stopped: egress gate failed" >&2; exit 1; }'
 UNITFILE
   sudo tee "$UNIT_DIR/krutrok-egress-check.timer" >/dev/null <<'UNITFILE'
 [Unit]
@@ -276,12 +288,25 @@ edit_nftables_conf() {  # $1 = add|drop. Rewrites a copy, checks it parses, then
   sudo test -e "$NFTCONF" || return 0
   if [ "$1" = add ] && sudo grep -qxF "$(include_line)" "$NFTCONF"; then return 0; fi
   if [ "$1" = drop ] && ! sudo grep -qxF "$(include_line)" "$NFTCONF"; then return 0; fi
+  local tmpconf
+  tmpconf=$(mktemp)
   sudo cp -p "$NFTCONF" "$NFTCONF.krutrok-new"
   if [ "$1" = add ]; then
-    include_line | sudo tee -a "$NFTCONF.krutrok-new" >/dev/null
+    include_line | sudo tee -a "$NFTCONF.krutrok-new" >/dev/null || die "cannot write $NFTCONF.krutrok-new; unchanged"
+    rm -f "$tmpconf"
   else
-    sudo grep -vxF "$(include_line)" "$NFTCONF" | sudo tee "$NFTCONF.krutrok-new" >/dev/null || true
+    local rc=0
+    # shellcheck disable=SC2024  # the copy goes to the admin's own temporary file on purpose
+    sudo grep -vxF "$(include_line)" "$NFTCONF" >"$tmpconf" || rc=$?
+    [ "$rc" -le 1 ] || { rm -f "$tmpconf"; die "cannot read $NFTCONF; unchanged"; }
+    sudo tee "$NFTCONF.krutrok-new" <"$tmpconf" >/dev/null || { rm -f "$tmpconf"; die "cannot write $NFTCONF.krutrok-new; unchanged"; }
+    rm -f "$tmpconf"
   fi
+  # Guard against a truncated copy: exactly the one include line may differ.
+  local before after
+  before=$(sudo cat "$NFTCONF" | wc -l) after=$(sudo cat "$NFTCONF.krutrok-new" | wc -l)
+  if [ "$1" = add ]; then [ "$after" = $((before + 1)) ]; else [ "$after" = $((before - 1)) ]; fi \
+    || { sudo rm -f "$NFTCONF.krutrok-new"; die "rewritten $NFTCONF has an unexpected length; unchanged"; }
   sudo nft -c -f "$NFTCONF.krutrok-new" || { sudo rm -f "$NFTCONF.krutrok-new"; die "$NFTCONF would not parse; unchanged"; }
   sudo mv -f "$NFTCONF.krutrok-new" "$NFTCONF"
 }
@@ -311,7 +336,7 @@ check_policy_listing() {  # the verified listing must carry every reject, whiche
   rj="reject( with icmp(v6|x)? [a-z-]+)?"
   grep -Eq "$who fib daddr type local $rj\$" <<<"$listing" || die "verified rules lack the local-address reject"
   grep -Eq "$who (meta nfproto ipv6 reject|reject with icmpv6 [a-z-]+)\$" <<<"$listing" || die "verified rules lack the IPv6 reject"
-  grep -Eq "$who rt ip nexthop [^ ].* accept\$" <<<"$listing" || die "verified rules lack the gateway-only accept"
+  grep -Eq "$who oifname \"[^\"]+\" rt ip nexthop [0-9.]+ accept\$" <<<"$listing" || die "verified rules lack the gateway-only accept"
   grep -Eq "$who reject\$" <<<"$listing" || die "verified rules lack the final reject"
   line=$(grep -E "$who ip daddr \\{ .* \\} $rj\$" <<<"$listing" || true)
   [ "$(grep -c . <<<"$line")" = 1 ] || die "verified rules lack one IPv4 range reject"
@@ -355,6 +380,10 @@ install)
   sudo install -d -o root -g root -m 0755 "$ETC" "$UNIT_DIR" "$(dirname "$GATE")"
   lock_exclusive
   close_admission
+  # The watchdog fails while admission is closed; keep it from killing the install's own probes.
+  if sudo test -e "$UNIT_DIR/krutrok-egress-check.timer"; then
+    sudo systemctl stop krutrok-egress-check.timer krutrok-egress-check.service
+  fi
   require_idle
   account_preflight
   resolvers=$(nameservers)

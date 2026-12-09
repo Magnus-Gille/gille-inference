@@ -43,11 +43,14 @@ connections alike:
 - **IPv4:** DNS (TCP/UDP 53) to the resolvers in `/etc/resolv.conf` is allowed. Everything to the
   host's own addresses (loopback, its tailnet and LAN addresses) is refused, and so is everything
   to private (10/8, 172.16/12, 192.168/16), CGNAT/tailnet (100.64/10), link-local, multicast and
-  broadcast ranges. Of the rest, only packets that the kernel routes via one of the default
-  gateways recorded at install are accepted (`rt ip nexthop`), and everything else is refused.
-  A directly connected or VPN network is therefore refused at the packet level whatever its
-  prefix, including one that appears while a session runs; if the default gateway changes,
-  `krutrok` loses the internet until the owner re-runs the install (fail closed).
+  broadcast ranges. Of the rest, only packets that the kernel sends out through the device of a
+  default route recorded at install, to that route's gateway (`oifname` plus `rt ip nexthop`),
+  are accepted; everything else is refused. A directly connected, point-to-point or VPN network
+  is therefore refused at the packet level whatever its prefix, including one that appears while
+  a session runs. A more specific route through the same gateway and device changes nothing: the
+  router receives exactly the packets it would receive through the default route, and what it
+  forwards is the internet path the boundary allows. If the default route changes, `krutrok`
+  loses the internet until the owner re-runs the install (fail closed).
 - **IPv6:** only DNS to IPv6 resolvers; everything else is refused, so a LAN with a global IPv6
   prefix is not reachable either.
 
@@ -73,14 +76,30 @@ The policy is kept true over time, not only at install:
   and default gateways are still the ones the rules were generated for, the `nftables.conf`
   include is in place, every IPv4 route other than the default lies inside a refused range, and
   `krutrok` is in no group besides `krutrok` and `users` and has no sudo rule, crontab or linger.
-- `krutrok-egress-check.timer` runs the gate every 2 minutes. If it fails, every process running
-  as `krutrok` is killed: work as `krutrok` stops until the owner re-runs the install.
+- `krutrok-egress-check.timer` runs the gate every 2 minutes. If it fails, admission is closed
+  (the marker is removed) and every process running as `krutrok` is killed: work as `krutrok`
+  stops until the owner re-runs the install, even if the condition goes away by itself. Install
+  stops the timer while it holds the lock, so it cannot kill the install's own probes, and starts
+  it again before opening admission.
 - `/usr/local/sbin/krutrok-session` is the way to start an interactive session. It refuses unless
   the rule service and the timer are active, the gate passes, there are no
   `/etc/claude-code/managed-settings.d` drop-ins, and `/etc/claude-code/managed-settings.json`
   still holds the full INFER-540 policy exactly as `deploy/claude-op/harden.sh` requires
   (managed-only rules and hooks, default mode, bypass and auto mode disabled, no allow or ask
-  rules, all 17 deny rules; a test keeps the two lists equal).
+  rules, all 17 deny rules; a test keeps the two lists equal). It then runs Claude in a transient
+  scope `krutrok-session-<pid>.scope` that requires and is bound to `krutrok-egress.service`: the
+  scope cannot start unless the rule service is active, and stopping that service (also when
+  `nftables.service` stops) stops the whole scope before the ruleset is flushed. Claude starts
+  through `runuser -u krutrok -- env -i …`, with no login shell and no inherited environment.
+  When Claude exits, the launcher stops the scope, so background work it started ends too.
+
+What the boundary is, and what it is not: the security boundary is the `krutrok` UID itself (no
+extra group, no sudo, no crontab or linger) plus the kernel rules above, which hold whatever runs
+as `krutrok`. The managed settings and per-command approval govern what the Claude client asks
+before it acts; they are not a boundary against the account, because `krutrok` owns its home
+(including the Claude binary) and any approved command runs with the account's full rights. That
+is why the network boundary, not the client policy, is what makes `krutrok` safe next to the
+gateway and the model backend.
 
 ### Install (owner)
 
@@ -116,7 +135,9 @@ nothing else on the host was changed. Do not start `krutrok` sessions without th
 ## Starting and stopping a krutrok session
 
 Interactive sessions as `krutrok` are started by the owner with `sudo krutrok-session` (never with
-`sudo -i -u krutrok` directly) and stopped with `sudo pkill -u krutrok claude`. A persistent Remote Control server as
+`sudo -i -u krutrok` directly). Ending Claude ends the session and everything it started. To stop
+sessions from outside: `sudo systemctl stop 'krutrok-session-*.scope'`, and
+`sudo pkill -KILL -u krutrok` for anything left. A persistent Remote Control server as
 `krutrok`, so the krutrok project can open sessions itself, belongs with the runner follow-up: it
 must re-check the managed settings and the egress rule on every start, like `claude-rc.service`
 does for `claude-op` (`docs/m5-onbox-remote-control.md`).
