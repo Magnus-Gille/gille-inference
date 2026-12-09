@@ -29,6 +29,7 @@ else
   flock -n 9 || exit 0
 fi
 ID_RE='^[a-z0-9][a-z0-9-]{0,62}$'
+BROKER_ID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
 HELPER=(/usr/bin/python3 -I "$LIB/job.py")
 log() { echo "krutrok-render: $*" >&2; }
 
@@ -144,25 +145,41 @@ reject() {  # a job that never started: status only. $1 detail, $2 state (defaul
 }
 
 run_job() {
-  local n tool t s0 rc out ref k v
-  jd=$JOBS/$id commit="" steps="" stop_reason="" result_bytes="" deadline=0
+  local n tool t s0 rc out ref k v result_dir="$JOBS/$id"
+  jd=$result_dir commit="" steps="" stop_reason="" result_bytes="" deadline=0
   if [ -e "$jd" ] || [ -L "$jd" ]; then
     drop_incoming json patch
     log "$id: duplicate id ignored"
     return
   fi
+  # Publish the directory and its acceptance status together. An interruption
+  # before this rename does not turn a queued job into a false duplicate.
+  jd=$(mktemp -d "$JOBS/.accept-$id.XXXXXX")
   install -d -o root -g "$GROUP" -m 2750 "$jd"
   install -m 0640 -g "$GROUP" /dev/null "$jd/log"
   set_status accepted ""
+  sync "$jd/status.json" "$jd"
+  mv -T -- "$jd" "$result_dir"
+  sync "$JOBS"
+  jd=$result_dir
   rm -rf -- "${SPOOL:?}/${id:?}"
   install -d -o root -g root -m 0755 "$SPOOL/$id"
   if [ -e "$INCOMING/$id.cancel" ]; then reject "cancelled before it started" cancelled; return; fi
-  if ! out=$("${HELPER[@]}" take "$INCOMING/$id.json" "$SPOOL/$id/job.json" "$SPEC_MAX" 2>&1); then
-    reject "$out"; return
-  fi
-  if [ -e "$INCOMING/$id.patch" ] || [ -L "$INCOMING/$id.patch" ]; then
-    if ! out=$("${HELPER[@]}" take "$INCOMING/$id.patch" "$SPOOL/$id/patch" "$PATCH_MAX" 2>&1); then
+  if [[ $id =~ $BROKER_ID_RE ]]; then
+    # Reserved broker IDs use a single atomic bundle. Legacy CLI IDs still use
+    # a plain spec and optional separate patch.
+    if ! out=$(/usr/bin/python3 -I "$LIB/render_broker_queue.py" "$INCOMING/$id.json" \
+      "$SPOOL/$id/job.json" "$SPOOL/$id/patch" "$SPEC_MAX" "$PATCH_MAX" 2>&1); then
       reject "$out"; return
+    fi
+  else
+    if ! out=$("${HELPER[@]}" take "$INCOMING/$id.json" "$SPOOL/$id/job.json" "$SPEC_MAX" 2>&1); then
+      reject "$out"; return
+    fi
+    if [ -e "$INCOMING/$id.patch" ] || [ -L "$INCOMING/$id.patch" ]; then
+      if ! out=$("${HELPER[@]}" take "$INCOMING/$id.patch" "$SPOOL/$id/patch" "$PATCH_MAX" 2>&1); then
+        reject "$out"; return
+      fi
     fi
   fi
   drop_incoming json patch
@@ -173,6 +190,9 @@ run_job() {
   while IFS='=' read -r k v; do [ -z "$k" ] || META[$k]=$v; done <"$SPOOL/$id/meta"
   local COMMIT=${META[COMMIT]} JOB_TIMEOUT=${META[JOB_TIMEOUT]} NSTEPS=${META[NSTEPS]}
   CACHE_KEY=${META[CACHE_KEY]}
+  # Leading underscore is reserved by the spec validator, so a legacy caller
+  # cannot select a broker workspace or its retained HOME.
+  if [[ $id =~ $BROKER_ID_RE ]]; then CACHE_KEY="_broker-$CACHE_KEY"; fi
 
   # Admission: wait (cancellable) until memory and disk allow the job.
   set_status waiting "for free memory and disk"
@@ -246,8 +266,18 @@ run_job() {
     result_bytes=""
     final=failed detail="${detail:+$detail; }no result: out/ is over $RESULT_MAX bytes or $MAX_ENTRIES entries, or unreadable"
   else
-    chmod 0640 "$jd/result.tar.partial"
-    mv -f "$jd/result.tar.partial" "$jd/result.tar"
+    local checksum
+    if checksum=$(sha256sum -- "$jd/result.tar.partial"); then
+      [ -n "$stop_reason" ] || stop_reason=$(guard)
+      if [ -n "$stop_reason" ]; then rm -f -- "${jd:?}/result.tar.partial"; stopped; return; fi
+      printf '%s\n' "${checksum%% *}" >"$jd/result.sha256"
+      chmod 0640 "$jd/result.tar.partial"
+      mv -f "$jd/result.tar.partial" "$jd/result.tar"
+    else
+      rm -f -- "${jd:?}/result.tar.partial"
+      result_bytes=""
+      final=failed detail="${detail:+$detail; }no result: could not hash the archive"
+    fi
   fi
   finish "$final" "$detail"
   prune
@@ -345,6 +375,9 @@ find "${SPOOL:?}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || tr
 if [ "${1:-}" = --self-test ]; then self_test; exit; fi
 # Admission: only after install or verify has passed every check (they remove the marker first).
 [ -f "$ETC/verified" ] || { log "admission is closed (not verified); queued jobs wait"; exit 0; }
+# We hold the dispatcher lock. Any staging directory still present is from
+# an earlier interrupted attempt and has never been published for readback.
+find "${JOBS:?}" -mindepth 1 -maxdepth 1 -type d -name '.accept-*' -exec rm -rf -- {} +
 prune
 # Only plain files with well-formed names are picked up. Badly named entries and *.json entries
 # that are not plain files are removed at once (the path unit matches every *.json and would keep

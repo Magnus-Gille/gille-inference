@@ -91,3 +91,6 @@ jobs:
 
       - name: Native System One adapter contract
         run: python3 tests/test_systemone_native_server.py -v
+
+      - name: Krutrök render broker contract
+        run: python3 -B tests/test_krutrok_render_broker_queue.py -v

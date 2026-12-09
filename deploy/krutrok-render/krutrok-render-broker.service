@@ -1,0 +1,37 @@
+[Unit]
+Description=Krutrök Unix-socket render broker
+PartOf=krutrok-render-broker.socket
+
+[Service]
+User=krutrok-render-broker
+Group=krutrok-render
+EnvironmentFile=/etc/krutrok-render/render.conf
+ExecStart=/usr/bin/python3 -EsB /usr/local/lib/krutrok-render/render_broker.py --state=/var/lib/krutrok-render/broker --incoming=${INCOMING} --jobs=${JOBS} --verified=/etc/krutrok-render/verified --spec-max=${SPEC_MAX} --patch-max=${PATCH_MAX} --max-queue=${MAX_QUEUE} --keep-hours=${KEEP_HOURS} --disk-reserve-kb=${DISK_RESERVE_KB} --log-max=${LOG_MAX} --result-max=${RESULT_MAX}
+# Keep inbox and journal in the same mount. DAC limits writes to the
+# broker-owned 0700 journal and to the group's incoming directory.
+ReadWritePaths=/var/lib/krutrok-render
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+TemporaryFileSystem=/run:ro
+InaccessiblePaths=-/mnt -/media -/srv -/etc/gille-inference -/var/lib/gille-inference
+SystemCallFilter=~socket socketpair connect
+RestrictNamespaces=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0027
+LimitCORE=0
+MemoryMax=512M
+MemorySwapMax=0
+CPUWeight=10
+IOWeight=10
+TasksMax=24
+Restart=on-failure

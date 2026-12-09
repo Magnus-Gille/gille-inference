@@ -35,6 +35,7 @@ import { mkdir, readdir, readFile, writeFile, unlink, rename, rmdir, stat } from
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
+import { GpuRecoveryPendingError, isGpuRecoveryFenced } from "./gpu-recovery-fence.js";
 
 /** One waiter's claim on the GPU. Persisted as a JSON file in the lease directory. */
 export interface Ticket {
@@ -157,8 +158,9 @@ export interface AcquireOptions {
   /** Fired if we HELD the lock but it was stolen (a stale-reclaim during an event-loop stall). The
    *  caller should abort its job immediately — the GPU now belongs to someone else. */
   onLeaseLost?: () => void;
-  /** Injectable clock (tests). Defaults to Date.now. */
+  /** Injectable clock and host recovery reader for isolated tests. */
   now?: () => number;
+  recoveryFenced?: () => boolean;
 }
 
 export interface GpuLease {
@@ -325,7 +327,9 @@ export async function acquireGpuLease(opts: AcquireOptions): Promise<GpuLease> {
   const lockGraceMs = Math.max(heartbeatMs * 3, 2_000);
   const pollMs = opts.pollMs ?? 1_000;
   const dir = opts.dir;
+  const recoveryFenced = opts.recoveryFenced ?? isGpuRecoveryFenced;
 
+  if (recoveryFenced()) throw new GpuRecoveryPendingError();
   await mkdir(dir, { recursive: true });
 
   const id = randomUUID();
@@ -413,6 +417,7 @@ export async function acquireGpuLease(opts: AcquireOptions): Promise<GpuLease> {
   try {
     for (;;) {
       if (opts.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      if (recoveryFenced()) throw new GpuRecoveryPendingError();
       const t = now();
       const sel = selectHolder(await readTickets(dir), t, staleMs);
       if (sel.stale.length) await reclaimStaleTickets(dir, sel.stale, t, staleMs);
@@ -433,6 +438,7 @@ export async function acquireGpuLease(opts: AcquireOptions): Promise<GpuLease> {
           // it down (even if the owner-marker write below fails, which must NOT orphan the lock).
           holding = true;
           await serialize(writeOwner).catch(() => undefined); // best-effort; the heartbeat backfills it
+          if (recoveryFenced()) throw new GpuRecoveryPendingError();
           return { ticket, release: cleanup };
         }
       }

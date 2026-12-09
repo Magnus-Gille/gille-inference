@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -205,6 +206,46 @@ describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
     expect(status(id).state).toBe("done");
     expect(sh(`krutrok-render log ${id}`)).toContain("patched");
     expect(units().map((u) => u[0])).toContain(`krutrok-render-${id}-patch`);
+  });
+
+  it("consumes the broker bundle and commits an independently checkable archive digest", () => {
+    const id = "12345678-4321-4000-8000-0123456789ab";
+    const state = join(T, "state");
+    const journal = join(state, "broker");
+    mkdirSync(journal, { mode: 0o700 });
+    const unpublished = join(state, "jobs", `.accept-${id}.previous`);
+    mkdirSync(unpublished);
+    const jobSpec = Buffer.from(JSON.stringify({
+      commit: head(), steps: [{ argv: ["sh", "-c", 'cp file.txt "$KRUTROK_OUT"/frame.txt'] }],
+    }));
+    const gitPatch = Buffer.from("diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-base\n+patched\n");
+    const prefix = Buffer.alloc(52);
+    prefix.write(id, 0, "ascii");
+    prefix.write("KRUTROK1", 36, "ascii");
+    prefix.writeUInt32BE(jobSpec.length, 44);
+    prefix.writeUInt32BE(gitPatch.length, 48);
+    const body = Buffer.concat([prefix, jobSpec, gitPatch]);
+    const prepare = spawnSync("python3", ["-c", [
+      "import sys",
+      "sys.path.insert(0, sys.argv[1])",
+      "from render_broker_queue import Queue",
+      "q = Queue(*sys.argv[2:], spec_max=100000, patch_max=100000, max_queue=20, keep_hours=48, disk_reserve_kb=1)",
+      "q.submit(sys.stdin.buffer.read())",
+    ].join("\n"), DIR, journal, join(state, "incoming"), join(state, "jobs"), join(T, "etc/verified")], {
+      env: { ...env, PYTHONDONTWRITEBYTECODE: "1" },
+      input: body, encoding: "utf8",
+    });
+    expect(prepare.status, prepare.stderr).toBe(0);
+    const run = dispatch();
+    expect(run.status, run.stderr).toBe(0);
+    expect(status(id).state).toBe("done");
+    expect(existsSync(unpublished)).toBe(false);
+    expect(existsSync(join(state, "cache", "_broker-default"))).toBe(true);
+    expect(existsSync(join(state, "cache", "default"))).toBe(false);
+    const archive = sh(`krutrok-render result ${id}`).trim();
+    expect(sh(`tar -xOf ${archive} ./frame.txt`).trim()).toBe("patched");
+    const digest = createHash("sha256").update(readFileSync(archive)).digest("hex");
+    expect(readFileSync(join(state, "jobs", id, "result.sha256"), "utf8").trim()).toBe(digest);
   });
 
   it("fails a job whose patch does not apply, without running any step", () => {

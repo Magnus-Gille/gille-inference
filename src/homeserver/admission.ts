@@ -162,6 +162,7 @@ export class AdmissionController {
   private maintenanceScope: MaintenanceScope = "guest";
   /** Separate from process-local window ownership: shutdown/close cannot clear this fence. */
   private readonly startupExclusiveUntilMs: number | null;
+  private readonly gpuRecoveryFenced: () => boolean;
   /**
    * Auto-expiry safety net (#105 follow-up): if a batch job that engaged maintenance mode dies
    * uncleanly (crash, OOM, SIGKILL) before turning it back off, a plain boolean would stay stuck
@@ -184,6 +185,7 @@ export class AdmissionController {
     maintenanceRetryAfterSeconds?: number;
     maintenanceMode?: boolean;
     startupExclusiveUntilMs?: number;
+    gpuRecoveryFenced?: () => boolean;
     /** Injectable clock (tests). Defaults to Date.now. */
     now?: () => number;
   }) {
@@ -198,6 +200,7 @@ export class AdmissionController {
       throw new Error("startupExclusiveUntilMs must be an integer epoch timestamp");
     }
     this.startupExclusiveUntilMs = cfg.startupExclusiveUntilMs ?? null;
+    this.gpuRecoveryFenced = cfg.gpuRecoveryFenced ?? (() => false);
   }
 
   /** The operator deadline survives process reconstruction without extending its duration. */
@@ -206,17 +209,14 @@ export class AdmissionController {
   }
 
   private effectiveMaintenanceMode(): boolean {
-    if (this.startupExclusiveActive()) return true;
-    if (!this.maintenanceMode) return false;
-    if (this.maintenanceExpiresAtMs !== null && this.now() > this.maintenanceExpiresAtMs) {
-      return false;
-    }
-    return true;
+    return this.effectiveMaintenanceScope() !== "off";
   }
 
   private effectiveMaintenanceScope(): MaintenanceScope | "off" {
-    if (this.startupExclusiveActive()) return "exclusive";
-    return this.effectiveMaintenanceMode() ? this.maintenanceScope : "off";
+    if (this.startupExclusiveActive() || this.gpuRecoveryFenced()) return "exclusive";
+    if (!this.maintenanceMode) return "off";
+    if (this.maintenanceExpiresAtMs !== null && this.now() > this.maintenanceExpiresAtMs) return "off";
+    return this.maintenanceScope;
   }
 
   /**
@@ -300,7 +300,8 @@ export class AdmissionController {
    * must run once the work settles. Every later normal acquire aborts and awaits that release.
    */
   tryAcquireBackground(abort: () => void): (() => void) | null {
-    if (this.background !== null || this.inflight !== 0 || this.ownerWaiters.length !== 0) return null;
+    if (this.background !== null || this.inflight !== 0 || this.ownerWaiters.length !== 0
+      || this.effectiveMaintenanceScope() === "exclusive") return null;
     this.inflight++;
     let released = false;
     let resolveDrained!: () => void;
@@ -315,6 +316,18 @@ export class AdmissionController {
     };
     this.background = { abort, drained, release };
     return release;
+  }
+
+  /**
+   * Model unload is an unmetered admin operation, including when slots are full.
+   * Count it in exclusive drains so it cannot change residency under a renderer.
+   */
+  beginHostModelMutation(): () => void {
+    if (this.effectiveMaintenanceScope() === "exclusive") {
+      throw new AdmissionRejected(this.maintenanceRetryAfterSeconds);
+    }
+    this.inflight++;
+    return this.makeRelease(undefined);
   }
 
   private incKeyInflight(keyId: string | undefined): void {

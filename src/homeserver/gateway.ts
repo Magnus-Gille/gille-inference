@@ -68,6 +68,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { AdmissionCancelled, AdmissionController, AdmissionRejected, type AdmissionState, type Lane } from "./admission.js";
 import { acquireGpuLease } from "./gpu-lease.js";
+import { GpuRecoveryPendingError, isGpuRecoveryFenced } from "./gpu-recovery-fence.js";
 import {
   ExclusiveMaintenanceWindow,
   MaintenanceWindowBusyError,
@@ -177,6 +178,11 @@ import {
   lookupLearningTaskAdmission,
   releaseLearningTaskAdmission,
 } from "./learning-task-admission-store.js";
+import {
+  admitRenderRequest,
+  forwardRenderRequest,
+  KRUTROK_RENDER_SOCKET,
+} from "./krutrok-render-gateway.js";
 import {
   ROSTER_PROPOSAL_PRINCIPAL,
   RosterProposalContractError,
@@ -4101,11 +4107,9 @@ async function handleAdminLoad(req: IncomingMessage, res: ServerResponse,
   } catch (err) {
     if (err instanceof HostMemoryAdmissionError) {
       sendModelStartRefusal(res, lctx, err);
-    } else if (err instanceof AdmissionRejected) {
-      lctx.status = 503; lctx.outcome = "busy"; lctx.errorClass = "server_busy";
-      lctx.admission = "busy"; lctx.retryAfterS = err.retryAfterSeconds;
-      sendError(res, makeError("server_busy", { retryAfterSeconds: err.retryAfterSeconds }));
-    } else throw err;
+    } else if (!sendHostModelBusy(err, res, lctx)) {
+      throw err;
+    }
   } finally {
     if (release !== undefined) {
       decInflight(principal.alias);
@@ -4114,10 +4118,32 @@ async function handleAdminLoad(req: IncomingMessage, res: ServerResponse,
   }
 }
 
-async function handleAdminUnload(req: IncomingMessage, res: ServerResponse): Promise<void> {
+function sendHostModelBusy(error: unknown, res: ServerResponse, lctx: LogCtx): boolean {
+  if (!(error instanceof AdmissionRejected || error instanceof GpuRecoveryPendingError)) return false;
+  const retryAfterSeconds = error instanceof AdmissionRejected ? error.retryAfterSeconds : 30;
+  lctx.status = 503;
+  lctx.outcome = "busy";
+  lctx.errorClass = "server_busy";
+  lctx.admission = "busy";
+  lctx.retryAfterS = retryAfterSeconds;
+  sendError(res, makeError("server_busy", { retryAfterSeconds }));
+  return true;
+}
+
+async function handleAdminUnload(
+  req: IncomingMessage, res: ServerResponse, controller: AdmissionController, lctx: LogCtx,
+): Promise<void> {
   const body = JSON.parse(await readBody(req)) as { modelKey?: string };
-  const r = await unloadModel(body.modelKey);
-  sendJson(res, r.ok ? 200 : 500, r);
+  let release: (() => void) | undefined;
+  try {
+    release = controller.beginHostModelMutation();
+    const r = await unloadModel(body.modelKey);
+    sendJson(res, r.ok ? 200 : 500, r);
+  } catch (error) {
+    if (!sendHostModelBusy(error, res, lctx)) throw error;
+  } finally {
+    release?.();
+  }
 }
 
 async function handleAdminDownload(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -4451,6 +4477,7 @@ export function startGateway(
     maintenanceRetryAfterSeconds: cfg.maintenanceRetryAfterSeconds,
     maintenanceMode: cfg.maintenanceModeAtStart,
     startupExclusiveUntilMs: cfg.startupExclusiveUntilMs,
+    gpuRecoveryFenced: isGpuRecoveryFenced,
   });
   const maintenanceWindow = new ExclusiveMaintenanceWindow(
     controller,
@@ -4714,6 +4741,36 @@ export async function handleRequest(
       lctx.tier = principal.tier;
       // keyHash is stored only in the owner-queryable request_log (never in the access log / metrics).
       lctx.keyHash = principal.keyHash;
+    }
+    // Reserve the service identity before any public, inference, operator or MCP dispatch.
+    // The local broker sees only the approved operation, never the caller's credential.
+    const render = admitRenderRequest(method, req.url ?? "/", path, principal);
+    if (render.kind !== "outside") {
+      lctx.route = "/v1/krutrok/render-jobs";
+      res.setHeader("Cache-Control", "no-store");
+      if (render.kind === "unauthenticated") {
+        lctx.status = 401;
+        lctx.outcome = "auth_failed";
+        lctx.errorClass = "invalid_api_key";
+        sendError(res, makeError("invalid_api_key"));
+      } else if (render.kind === "forbidden") {
+        lctx.status = 403;
+        lctx.outcome = "forbidden";
+        lctx.errorClass = "route_not_allowed";
+        sendError(res, makeError("route_not_allowed"));
+      } else if (render.kind === "accepted" && cfg.krutrokRenderEnabled === true) {
+        const result = await forwardRenderRequest(req, res, path, render.operation, KRUTROK_RENDER_SOCKET);
+        lctx.status = result.status;
+        lctx.outcome = result.outcome;
+        lctx.errorClass = result.errorClass;
+        authenticatedRouteReached = result.outcome === "ok";
+      } else {
+        lctx.status = 503;
+        lctx.outcome = "upstream_unavailable";
+        lctx.errorClass = "server_busy";
+        sendError(res, makeError("server_busy"));
+      }
+      return;
     }
     if (principal?.isMonitor) {
       const monitorOk =
@@ -6513,10 +6570,12 @@ export async function handleRequest(
     }
     if (path === "/admin/models/unload" && method === "POST") {
       if (!requireAdmin()) return;
-      await handleAdminUnload(req, res);
-      lctx.status = res.statusCode;
-      lctx.outcome = res.statusCode < 300 ? "ok" : "error";
-      lctx.admission = "n/a";
+      await handleAdminUnload(req, res, controller, lctx);
+      if (lctx.outcome !== "busy") {
+        lctx.status = res.statusCode;
+        lctx.outcome = res.statusCode < 300 ? "ok" : "error";
+        lctx.admission = "n/a";
+      }
       return;
     }
     if (path === "/admin/models/download" && method === "POST") {
