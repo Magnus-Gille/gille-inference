@@ -82,8 +82,10 @@ operations tracker, not in this public repository.)
      evaluation envelope; non-production evaluation may run by the owner or inside an
      owner-approved envelope, and needs fresh confirmation when credentials enter scope. No
      arbitrary backend request is covered, and owner confirmation does not replace a verified
-     drain and admission fence for work that restarts the backend or changes residency; a
-     runbook without them must not be used until reconciled. Reconciling each existing tool and runbook with this
+     drain and admission fence for work that restarts the backend, loads a candidate or changes
+     residency. Every existing runbook step that does so without a verified exclusive
+     maintenance window held through cleanup and restoration is blocked until reconciled,
+     whatever the runbook still says; dry runs stay allowed. Reconciling each existing tool and runbook with this
      rule is tracked in `INFER-563`, not in this ADR;
    - no new account, sudo rule, listening service or firewall exception without a merged
      `INFER` change.
