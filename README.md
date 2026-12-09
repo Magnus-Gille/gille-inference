@@ -189,6 +189,7 @@ See [`SECURITY.md`](./SECURITY.md),
 - [`docs/m5-remote-build.md`](./docs/m5-remote-build.md) — optional isolated remote builds, installation, and limits.
 - [`docs/m5-agent-client.md`](./docs/m5-agent-client.md) — owner-agent client and local MCP tools.
 - [`docs/m5-onbox-remote-control.md`](./docs/m5-onbox-remote-control.md) — on-box Claude Code Remote Control for operator work without the laptop.
+- [`docs/krutrok-on-m5.md`](./docs/krutrok-on-m5.md) — decision on krutrok work on the M5 and its network boundary (INFER-560).
 - [`docs/ox-alpha-pi.md`](./docs/ox-alpha-pi.md) — secret-safe headless Pi launcher for the external
   Nous `stealth/ox-alpha` agent and isolated subagents.
 - [`docs/observability.md`](./docs/observability.md) — content and telemetry boundaries.
