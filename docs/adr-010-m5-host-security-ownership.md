@@ -15,13 +15,13 @@ Control server for operator work, service accounts for other projects, and reque
 projects' agents to run their own work there. Each project's agent sees only its own goal, so
 each one is tempted to make "just this one" host change for itself.
 
-A review of the host found agent sessions that had been started by hand outside the hardened
-path: one run interactively under another project's service account, and one Remote Control server
-started without the controls that the supervised unit enforces. Each was locally reasonable for
-the person or agent that started it. Together they could bypass gateway admission, the GPU lease,
-the managed approval policy and the reviewed install path. The cause was not a missing control but
-a missing owner: nobody was accountable for the host as a whole, so nobody was asked. (The
-incident record itself is kept in the private operations tracker, not in this public repository.)
+An agent session started by hand on the host, outside a supervised unit, has none of that unit's
+guarantees: no root-owned approval policy, no firewall precondition, no process isolation, and no
+reviewed install path. It can therefore bypass gateway admission, the GPU lease and the managed
+approval policy even when the person or agent that started it acted reasonably. Such sessions are
+easy to start and each project's agent sees only its own goal, so the risk is structural: without
+one accountable owner for the host as a whole, nobody is asked before a change. (Any concrete
+incident is recorded in the private operations tracker, not in this public repository.)
 
 ## Decision
 
@@ -59,10 +59,14 @@ incident record itself is kept in the private operations tracker, not in this pu
      `m5-onbox-remote-control.md`, with its root-owned settings and firewall precondition;
    - no `bypassPermissions`, `--dangerously-skip-permissions` or auto modes, and no per-project
      relaxation of the host-wide managed settings;
-   - no inference sent to the model backend ports around the gateway; inference goes through the
-     gateway, its admission and the GPU lease. Reviewed, non-inference readiness probes in this
-     repository's installers and verifiers (for example the TCP positive control in
-     `deploy/claude-op/harden.sh`, run by the owner) are not inference and remain allowed;
+   - no ad-hoc traffic to the model backend ports around the gateway from agent sessions, shells
+     or other projects; inference goes through the gateway, its admission and the GPU lease. The
+     exception is this repository's reviewed operator tooling run by the owner or inside an
+     owner-approved envelope under the GPU lease: installer readiness probes (for example the TCP
+     positive control in `deploy/claude-op/harden.sh`), model promotion validation
+     (`scripts/promote-manual.ts`) and resident-model restoration
+     (`restoreRunningModels()` in `scripts/evaluate-model.ts`). Those paths stay allowed and
+     restoration remains mandatory;
    - no new account, sudo rule, listening service or firewall exception without a merged
      `INFER` change.
 

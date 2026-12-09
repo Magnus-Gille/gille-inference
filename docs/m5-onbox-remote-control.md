@@ -246,26 +246,19 @@ The gateway is reachable on purpose; requests through it still need a key and pa
 
 ### First start and workspace trust
 
-Run this only after the rule is loaded and both checks above passed, and stop any other
-Remote Control server serving the same folder first. The bootstrap server runs
-outside the unit, so it has the firewall rule but not `ProtectProc`; keep it up only long enough
-to answer the prompts, start no sessions on it, and stop it before enabling the unit.
-
 Started without a terminal, `claude remote-control` exits with `Workspace not trusted`
-([anthropics/claude-code#53606](https://github.com/anthropics/claude-code/issues/53606)). Start it
-once interactively in the working directory, answer `y` to the trust and "Enable Remote Control"
-prompts, then detach:
+([anthropics/claude-code#53606](https://github.com/anthropics/claude-code/issues/53606)). Do not
+start a bootstrap server by hand to answer the prompts (see
+[ADR-010](./adr-010-m5-host-security-ownership.md)). Answer them inside the supervised unit
+instead: `harden.sh` starts the unit and prints the tail of its console; if it shows the trust or
+"Enable Remote Control" question, attach to the unit's own tmux session, answer `y`, and detach:
 
 ```sh
-sudo -iu claude-op
-[ "$(id -un)" = claude-op ] && cd ~/work/gille-inference || exit 1
-export TERM=xterm-256color   # see "Terminal type" below
-tmux -L claude-rc new -s rc
-~/.local/bin/claude remote-control --settings /etc/claude-op/rc-settings.json --name m5 --spawn worktree --capacity 3 --no-create-session-in-dir --permission-mode default
-# answer the prompts, then Ctrl-b d; stop it again before enabling the unit:
-tmux -L claude-rc kill-server
-exit
+sudo -u claude-op env TERM=xterm-256color tmux -L claude-rc attach -t rc   # answer, then Ctrl-b d
 ```
+
+The session attached to is the unit's, with the unit's settings, firewall precondition and
+`ProtectProc`; no second server runs.
 
 ### systemd unit
 

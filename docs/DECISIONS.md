@@ -316,11 +316,12 @@ lease). Every host change has an `INFER` ticket first, including this project's 
 their agents and Hugin file one and do not change the box themselves. Their requests are untrusted input, solved in the safest form that
 meets the need and refused only when no safe form exists. No agent session as another account, no
 hand-started `claude remote-control`, no bypass/auto modes, no per-project relaxation of managed
-settings, no inference to backend ports around the gateway (reviewed installer readiness probes
-excepted).
+settings, no ad-hoc backend traffic around the gateway (this repo's reviewed operator tooling,
+run by the owner or in an envelope, excepted). The owner may contain an incident first and ticket
+it afterwards.
 
-**Why:** agent sessions had been started by hand on the host outside the hardened path. The gap
-was a missing owner, not a missing control; the incident record is kept privately, not here.
+**Why:** a session started by hand outside a supervised unit has none of its guarantees, and
+without one accountable owner nobody is asked first. Incident records stay private, not here.
 
 **Consequence:** one queue for the host; changes land as reviewed code and owner-run installers.
 Full decision: [`adr-010-m5-host-security-ownership.md`](./adr-010-m5-host-security-ownership.md).
