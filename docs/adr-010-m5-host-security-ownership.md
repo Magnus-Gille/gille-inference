@@ -15,13 +15,17 @@ Control server for operator work, service accounts for other projects, and reque
 projects' agents to run their own work there. Each project's agent sees only its own goal, so
 each one is tempted to make "just this one" host change for itself.
 
-An agent session started by hand on the host, outside a supervised unit, has none of that unit's
-guarantees: no root-owned approval policy, no firewall precondition, no process isolation, and no
-reviewed install path. It can therefore bypass gateway admission, the GPU lease and the managed
-approval policy even when the person or agent that started it acted reasonably. Such sessions are
-easy to start and each project's agent sees only its own goal, so the risk is structural: without
-one accountable owner for the host as a whole, nobody is asked before a change. (Any concrete
-incident is recorded in the private operations tracker, not in this public repository.)
+An agent session started by hand on the host, outside a supervised unit, loses the guarantees
+that only the unit provides: the firewall check before start (a session under an account without a
+loopback rule has no network boundary at all), the explicit root-owned `--settings` argument, process
+isolation such as `ProtectProc`, and a reviewed install path. Host-wide controls such as
+`/etc/claude-code/managed-settings.json` and an already-loaded firewall rule for that account still
+apply, so the exposure depends on the account; but the reviewer can no longer rely on the unit's
+contract, and under an account without those controls the session can reach the backend around
+gateway admission and the GPU lease. Such sessions are easy to start and each project's agent sees
+only its own goal, so the risk is structural: without one accountable owner for the host as a
+whole, nobody is asked before a change. (Any concrete incident is recorded in the private
+operations tracker, not in this public repository.)
 
 ## Decision
 
@@ -49,8 +53,11 @@ incident is recorded in the private operations tracker, not in this public repos
 
 4. **How a change lands.** As reviewed code in this repository (for example under `deploy/`), with
    a runbook and an idempotent installer that verifies its own preconditions, installed by the
-   owner or inside an owner-approved controlled-evaluation envelope (`AGENTS.md`). Never as an
-   ad-hoc command in somebody's shell.
+   owner or inside an owner-approved controlled-evaluation envelope (`AGENTS.md`). Prerequisites
+   that a runbook in this repository tells the owner to perform by hand (for example creating the
+   service account before `deploy/claude-op/harden.sh` runs) count as reviewed when they are
+   ticketed and run by the owner exactly as documented. Never as an ad-hoc command in somebody's
+   shell.
 
 5. **Standing prohibitions on the M5**, for every agent and project including this one:
    - no agent session (Claude Code, Codex, pi or another harness) run interactively as another
@@ -89,7 +96,7 @@ incident is recorded in the private operations tracker, not in this public repos
 
 ## Rejected alternatives
 
-- **Per-project self-service with guidelines.** That is what produced the two sessions above;
-  local reasonableness does not add up to host safety.
+- **Per-project self-service with guidelines.** It leaves no single owner accountable for host
+  changes; local reasonableness does not add up to host safety.
 - **Looser host-wide managed settings so other projects can run unattended agents.** It would
   widen authority for every account on the box to serve one project's convenience.
