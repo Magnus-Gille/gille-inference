@@ -25,6 +25,16 @@ resolve) git -C "$m" check-ref-format "refs/heads/$4" && git -C "$m" rev-parse -
 archive) [[ $4 =~ ^[0-9a-f]{40}$ ]] && git -C "$m" archive --format=tar "$4" ;;
 probe)
   shift 3
+  /usr/bin/python3 -I - <<'PY_PROBE'
+import errno
+import socket
+try:
+    with socket.socket(socket.AF_UNIX):
+        print("LEAK mirror can create AF_UNIX sockets")
+except OSError as error:
+    if error.errno not in {errno.EAFNOSUPPORT, errno.EPERM, errno.EACCES}:
+        print("NET unexpected socket restriction error")
+PY_PROBE
   for a in "$@"; do
     # shellcheck disable=SC2016  # expanded by the inner bash, from its own argument
     ! timeout 3 bash -c 'exec 3<>"/dev/tcp/${1%:*}/${1##*:}"' _ "$a" 2>/dev/null || echo "LEAK $a accepts connections"

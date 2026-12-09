@@ -190,7 +190,7 @@ describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
       expect(u.filter((p) => p.startsWith("ReadWritePaths"))).toEqual([]);
     }
     for (const u of mirror) {
-      for (const p of ["IPAddressDeny=localhost 10.0.0.0/8", "IPAddressAllow=127.0.0.53", "ProtectHome=yes", "PrivateDevices=yes", "TemporaryFileSystem=/run"]) {
+      for (const p of ["RestrictAddressFamilies=AF_INET", "IPAddressDeny=localhost 10.0.0.0/8", "IPAddressAllow=127.0.0.53", "ProtectHome=yes", "PrivateDevices=yes", "TemporaryFileSystem=/run"]) {
         expect(u, `${u[0]} ${p}`).toContain(p);
       }
     }
@@ -335,12 +335,17 @@ describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
     expect(existsSync(join(T, "state/jobs", id, "result.tar"))).toBe(false);
   });
 
-  it("marks a job left running by a stopped dispatcher as failed", () => {
-    mkdirSync(join(T, "state/jobs/old-job"));
-    writeFileSync(join(T, "state/jobs/old-job/status.json"), JSON.stringify({ id: "old-job", state: "running", commit: "abc", steps: [{ tool: "sh", exit: 0, seconds: 1 }] }));
+  it("discards interrupted output and marks the old job failed", () => {
+    const old = join(T, "state/jobs/old-job");
+    mkdirSync(old);
+    writeFileSync(join(old, "result.tar"), "uncommitted");
+    writeFileSync(join(old, "result.tar.partial"), "uncommitted");
+    writeFileSync(join(old, "status.json"), JSON.stringify({ id: "old-job", state: "packaging", commit: "abc", steps: [{ tool: "sh", exit: 0, seconds: 1 }] }));
     expect(dispatch().status).toBe(0);
     expect(status("old-job")).toMatchObject({ state: "failed", commit: "abc" });
     expect(status("old-job").detail).toContain("interrupted");
+    expect(existsSync(join(old, "result.tar"))).toBe(false);
+    expect(existsSync(join(old, "result.tar.partial"))).toBe(false);
     expect(readFileSync(join(T, "stub/log"), "utf8")).toContain("stop krrender.slice");
   });
 

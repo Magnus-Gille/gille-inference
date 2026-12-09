@@ -48,7 +48,7 @@ MIRROR_SANDBOX=(-p User="$MIRROR_USER" -p Group="$MIRROR_USER" -p ProtectSystem=
   -p ProtectHome=yes -p PrivateTmp=yes -p PrivateIPC=yes -p PrivateDevices=yes -p DevicePolicy=closed
   -p TemporaryFileSystem=/run -p BindPaths="$MIRROR:$MIRROR_MNT" -p BindReadOnlyPaths=/run/systemd/resolve
   -p "TemporaryFileSystem=/var:ro" -p "TemporaryFileSystem=/dev/shm:size=64M,mode=1777"
-  -p "RestrictAddressFamilies=AF_INET AF_UNIX" -p "IPAddressDeny=$MIRROR_DENY"
+  -p "RestrictAddressFamilies=AF_INET" -p "IPAddressDeny=$MIRROR_DENY"
   -p "IPAddressAllow=$MIRROR_ALLOW" -p "InaccessiblePaths=$HIDE" -p TimeoutStopSec=5 -p SendSIGKILL=yes
   -p NoNewPrivileges=yes -p ProtectKernelTunables=yes
   -p ProtectKernelModules=yes -p ProtectKernelLogs=yes -p ProtectControlGroups=yes
@@ -338,7 +338,7 @@ self_test() {  # the same sandboxes as every job: they must leak nothing, and th
 POLL=${POLL:-1}
 # Nothing of ours runs while we hold the lock: units left by a stopped dispatcher are stopped and
 # their jobs marked failed. Whatever happens to this script, no unit of ours outlives it unguarded.
-systemctl stop "$SLICE" 2>/dev/null || true
+systemctl stop "$SLICE" || { log "could not stop previous runner units"; exit 1; }
 trap 'systemctl stop "$SLICE" 2>/dev/null || true' EXIT
 "${HELPER[@]}" recover "$JOBS"
 find "${SPOOL:?}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
@@ -363,5 +363,6 @@ while :; do
   [ -n "$id" ] || break
   id=${id%.json}
   [[ $id =~ $ID_RE ]] || { log "unexpected spec name"; break; }
+  [ -f "$ETC/verified" ] || { log "admission closed while draining the queue"; break; }
   run_job
 done

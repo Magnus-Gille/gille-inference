@@ -115,10 +115,11 @@ check_host_tools() {
 }
 
 check_toolchain() {  # every file root-owned and not group- or world-writable
-  [ -x "$OPT/bin/godot" ] && [ -x "$OPT/bin/python3" ] && [ -d "$OPT/godot/templates" ] \
+  local toolchain=${1:-$OPT}
+  [ -x "$toolchain/bin/godot" ] && [ -x "$toolchain/bin/python3" ] && [ -d "$toolchain/godot/templates" ] \
     || die "the toolchain is missing; run: sudo bash deploy/krutrok-render/install.sh toolchain"
-  [ -z "$(find "$OPT" \( ! -user root -o ! -group root -o \( ! -type l -perm /022 \) \) -print -quit)" ] \
-    || die "$OPT has a file that is not root-owned or is group- or world-writable"
+  [ -z "$(find "$toolchain" \( ! -user root -o ! -group root -o \( ! -type l -perm /022 \) \) -print -quit)" ] \
+    || die "$toolchain has a file that is not root-owned or is group- or world-writable"
 }
 
 DL=""
@@ -149,10 +150,15 @@ toolchain() {  # downloads only from the pinned URLs; any digest mismatch aborts
   ln -s ../python/bin/python3.13 "$new/bin/python3"
   chown -R root:root "$new"
   chmod -R go-w "$new"
-  if [ -e "$OPT" ]; then rm -rf -- "${OPT:?}.old"; mv "$OPT" "$OPT.old"; fi
-  mv "$new" "$OPT"
-  rm -rf -- "${OPT:?}.old"
-  check_toolchain
+  check_toolchain "$new"
+  if [ -e "$OPT" ]; then
+    [ ! -e "$OPT.old" ] || die "previous toolchain retained at $OPT.old; verify or recover it first"
+    mv -- "$OPT" "$OPT.old"
+  fi
+  if ! mv -- "$new" "$OPT"; then
+    [ ! -e "$OPT.old" ] || mv -- "$OPT.old" "$OPT"
+    die "could not promote the staged toolchain"
+  fi
   echo "toolchain installed in $OPT"
 }
 
@@ -308,32 +314,71 @@ write_files() {
   install -d -o root -g root -m 0700 "$STATE/spool"
   install -d -o root -g "$GROUP" -m 1770 "$STATE/incoming"
   install -d -o root -g "$GROUP" -m 0750 "$STATE/jobs"
-  install -o root -g root -m 0600 /dev/null "$STATE/lock"
+  [ -e "$STATE/lock" ] || install -o root -g root -m 0600 /dev/null "$STATE/lock"
 }
 
 case $cmd in toolchain|install|verify|remove) ;; *) die "usage: install.sh toolchain|install|verify|remove" ;; esac
 [ "$(id -u)" = 0 ] || die "run as root: sudo bash deploy/krutrok-render/install.sh $cmd"
 
-case $cmd in
-toolchain)
-  check_host_tools
-  toolchain
-  ;;
-install)
-  check_host_tools
-  check_toolchain
-  check_routes
-  # Close admission and let a running job end before anything is replaced; reopen only after the
-  # self-test has passed.
-  systemctl disable --now krutrok-render-dispatch.path 2>/dev/null || true
+# Serialize maintenance across upgrades and removals, including on an empty installation.
+lock="$P/var/lib/krutrok-render-maintenance.lock"
+test -d "$P/var/lib" || die "the host state directory is missing"
+exec 8>>"$lock"
+flock -w 30 8 || die "another render-runner maintenance action is in progress"
+
+check_submission_group() {
+  local entry gid members primary
+  entry=$(getent group "$GROUP") || die "the submission group is missing"
+  IFS=: read -r _ _ gid members <<<"$entry"
+  [[ $gid =~ ^[0-9]+$ ]] || die "the submission group has an invalid GID"
+  primary=$(getent passwd | awk -F: -v gid="$gid" '$4 == gid { print $1 }')
+  [ -z "$members" ] && [ -z "$primary" ] || die "$GROUP must be empty until the gateway lane is approved"
+}
+
+close_admission() {
   rm -f -- "${ETC:?}/verified"
+  if [ -e "$UNIT_DIR/krutrok-render-dispatch.path" ]; then
+    systemctl disable --now krutrok-render-dispatch.path
+    require_inactive krutrok-render-dispatch.path
+  fi
+}
+
+require_inactive() {
+  local state
+  state=$(systemctl show -p ActiveState --value "$1") || die "cannot verify state of $1"
+  [ "$state" = inactive ] || die "$1 is still $state; runner state stays intact and admission stays closed"
+}
+
+drain_runner() {
   if [ -e "$STATE/lock" ]; then
     echo "waiting for a running job to finish (at most an hour)"
     flock -w 3600 "$STATE/lock" true || die "the runner stayed busy; admission is closed, try again later"
   fi
+  if [ -e "$UNIT_DIR/krutrok-render-dispatch.service" ]; then
+    require_inactive krutrok-render-dispatch.service
+  fi
+  if [ -e "$UNIT_DIR/$SLICE" ]; then
+    require_inactive "$SLICE"
+  fi
+}
+
+case $cmd in
+toolchain)
+  close_admission
+  drain_runner
+  check_host_tools
+  toolchain
+  ;;
+install)
+  close_admission
+  drain_runner
+  check_host_tools
+  check_toolchain
+  check_routes
   make_account "$JOB_USER"
   make_account "$MIRROR_USER"
   make_group "$GROUP"
+  check_submission_group
   write_files
   write_tools
   write_conf
@@ -342,28 +387,46 @@ install)
   systemctl daemon-reload
   "$DISPATCH" --self-test || die "the self-test failed; admission stays closed"
   install -m 0644 /dev/null "$ETC/verified"
-  systemctl enable krutrok-render-dispatch.service
-  systemctl enable --now krutrok-render-dispatch.path
+  if ! systemctl enable krutrok-render-dispatch.service; then
+    rm -f -- "${ETC:?}/verified"
+    die "could not enable startup recovery"
+  fi
+  if ! systemctl enable --now krutrok-render-dispatch.path; then
+    rm -f -- "${ETC:?}/verified"
+    die "could not enable the runner queue"
+  fi
+  rm -rf -- "${OPT:?}.old"
   echo "installed. Submit a job with: sudo krutrok-render submit job.json [patch]"
   ;;
 verify)
-  # Admission closes for the duration and reopens only if every check passes.
-  systemctl disable --now krutrok-render-dispatch.path 2>/dev/null || true
-  rm -f -- "${ETC:?}/verified"
+  close_admission
+  drain_runner
   check_host_tools
   check_toolchain
   check_account "$JOB_USER"
   check_account "$MIRROR_USER"
   check_routes
-  [ -z "$(getent group "$GROUP" | cut -d: -f4)" ] || echo "note: $GROUP has members: $(getent group "$GROUP" | cut -d: -f4)"
+  check_submission_group
   "$DISPATCH" --self-test || die "the self-test failed; admission stays closed"
   install -m 0644 /dev/null "$ETC/verified"
-  systemctl enable --now krutrok-render-dispatch.path
+  if ! systemctl enable --now krutrok-render-dispatch.path; then
+    rm -f -- "${ETC:?}/verified"
+    die "could not enable the runner queue"
+  fi
+  rm -rf -- "${OPT:?}.old"
   echo "render runner OK"
   ;;
 remove)
-  systemctl disable --now krutrok-render-dispatch.path krutrok-render-dispatch.service 2>/dev/null || true
-  systemctl stop krutrok-render-dispatch.service "$SLICE" 2>/dev/null || true
+  close_admission
+  if [ -e "$UNIT_DIR/krutrok-render-dispatch.service" ]; then
+    systemctl disable --now krutrok-render-dispatch.service
+    require_inactive krutrok-render-dispatch.service
+  fi
+  if [ -e "$UNIT_DIR/$SLICE" ]; then
+    systemctl stop "$SLICE"
+    require_inactive "$SLICE"
+  fi
+  drain_runner
   for u in "${UNITS[@]}"; do rm -f -- "${UNIT_DIR:?}/$u"; done
   systemctl daemon-reload
   rm -rf -- "${STATE:?}" "${LIB:?}" "${DISPATCH:?}" "${CLIENT:?}" "${ETC:?}/render.conf" "${ETC:?}/tools.json" "${ETC:?}/verified" "${ETC:?}/mirror/known_hosts"

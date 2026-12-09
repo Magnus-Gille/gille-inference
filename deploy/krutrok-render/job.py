@@ -142,7 +142,9 @@ def routes(nets):
     bad = []
     for line in out.splitlines():
         w = line.split()
-        if not w or w[0] in ("default", "broadcast", "local", "unreachable", "blackhole", "prohibit",
+        if w and w[0] == "local":
+            w = w[1:]
+        if not w or w[0] in ("default", "broadcast", "unreachable", "blackhole", "prohibit",
                              "throw", "multicast", "anycast", "nat"):
             continue
         try:
@@ -166,6 +168,11 @@ def recover(jobs):
         except (OSError, ValueError):
             continue
         if old.get("state") in ("accepted", "waiting", "preparing", "running", "packaging"):
+            for name in ("result.tar.partial", "result.tar"):
+                try:
+                    os.unlink(os.path.join(jobs, job_id, name))
+                except FileNotFoundError:
+                    pass
             steps = ",".join(f"{s['tool']}:{s['exit']}:{s['seconds']}" for s in old.get("steps", []))
             status(path, job_id, "failed", "interrupted: the dispatcher stopped during the job",
                    old.get("commit") or "", steps, "")

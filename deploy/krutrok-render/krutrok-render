@@ -69,7 +69,20 @@ cancel)
   (set -C; : >"$INCOMING/$id.cancel")
   ;;
 result)
-  [ -f "$JOBS/$id/result.tar" ] || die "no result for $id (yet)"
+  /usr/bin/python3 -I - "$JOBS/$id" <<'PY_RESULT' || die "no committed result for $id"
+import json
+from pathlib import Path
+import sys
+job = Path(sys.argv[1])
+try:
+    state = json.loads((job / "status.json").read_text())
+    size = state.get("result_bytes")
+    valid = (state.get("state") in {"done", "failed"} and type(size) is int
+             and size > 0 and (job / "result.tar").stat().st_size == size)
+except (OSError, ValueError, AttributeError):
+    valid = False
+sys.exit(not valid)
+PY_RESULT
   echo "$JOBS/$id/result.tar"
   ;;
 *) die "usage: krutrok-render submit|status|log|cancel|result" ;;
