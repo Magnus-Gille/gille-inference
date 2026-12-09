@@ -126,6 +126,14 @@ acknowledgements. Owner cancellation refuses new work while keeping the channel 
 for verified cleanup. The Python peer makes both descriptors non-inheritable before running the
 systemd adapter. It asks for retirement only after the cgroup has stopped and protected host
 restoration has been verified. A malformed or lost acknowledgement does not authorize readiness.
+The operator bridge also requires the approved model and image inventory. It requests a fresh
+admin- and token-bound gateway health receipt during preparation, before release and again before
+retirement. The owned close response includes another observation after lease retirement and
+confirms there is no active window. The gateway reports ready resident model IDs, the host OOM kill count and the image
+backend model inventory. An enabled image backend is checked with a bounded read of `/v1/models`
+on its configured literal loopback address. This proves model discovery availability. The GPU
+probe still requires the separate host continuity and isolation checks. Any change in the approved
+inventory or OOM count prevents the supervisor from accepting the retirement acknowledgement.
 The approved launcher and concrete protected host measurements must still be wired and verified
 against the evaluation envelope before activation.
 

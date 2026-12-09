@@ -1,3 +1,6 @@
+import { parseProbeHealth, type KrutrokProbeHealth } from "./krutrok-protected-state.js";
+import { readBounded } from "./strix-residency.js";
+
 export interface MaintenanceWindowClientPlan {
   baseUrl: string;
   ttlSeconds: number;
@@ -44,7 +47,9 @@ export interface MaintenanceWindowClientDependencies {
     /** Token-bound proof for the trusted supervisor, intentionally unavailable to subprocesses. */
     verifyWindow: () => Promise<void>,
     /** Retire after the trusted supervisor proves cleanup, before it publishes readiness. */
-    retireWindow: () => Promise<void>,
+    retireWindow: (validateProbeHealth?: (health: KrutrokProbeHealth) => void) => Promise<void>,
+    /** Read a fresh token-bound protected state without passing the owner credential to the child. */
+    verifyProbeHealth: () => Promise<KrutrokProbeHealth>,
   ): Promise<number>;
   now?: () => number;
   /** A runtime supervisor may retain exclusion when shutdown/restoration cannot be proved.
@@ -82,6 +87,19 @@ async function parseJsonResponse(response: Response, operation: string): Promise
 
 function authHeaders(apiKey: string): Record<string, string> {
   return { authorization: `Bearer ${apiKey}`, "content-type": "application/json" };
+}
+
+async function parseBoundedProof(response: Response, description: string): Promise<unknown> {
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(`${description} failed (HTTP ${response.status})`);
+  }
+  const raw = await readBounded(response, 64 * 1024);
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error(`gateway returned malformed ${description}`);
+  }
 }
 
 /**
@@ -125,21 +143,33 @@ export async function runMaintenanceWindowCommand(
   let childExitCode = 1;
   let childError: unknown;
   let closeAttempt: Promise<void> | undefined;
-  const closeAndReadback = (strictRetirement: boolean): Promise<void> => {
+  const closeAndReadback = (strictRetirement: boolean,
+                            validateProbeHealth?: (health: KrutrokProbeHealth) => void): Promise<void> => {
     // In particular, never repeat a close with an unknown outcome in the outer finally.
     closeAttempt ??= Promise.resolve().then(async () => {
-      const restored = await parseJsonResponse(
-        await deps.fetch(url, {
-          method: "POST",
-          headers: authHeaders(deps.apiKey),
-          body: JSON.stringify({ action: "close", token: openedBody.token }),
-          signal: AbortSignal.timeout(RESTORE_REQUEST_TIMEOUT_MS),
-          redirect: "error",
+      const response = await deps.fetch(url, {
+        method: "POST",
+        headers: authHeaders(deps.apiKey),
+        body: JSON.stringify({
+          action: "close",
+          token: openedBody.token,
+          ...(validateProbeHealth ? { probeHealth: true } : {}),
         }),
-        "restoring exclusive maintenance window",
-      ) as { restored?: unknown } | null;
+        signal: AbortSignal.timeout(RESTORE_REQUEST_TIMEOUT_MS),
+        redirect: "error",
+        cache: "no-store",
+      });
+      const restored = (validateProbeHealth
+        ? await parseBoundedProof(response, "exclusive maintenance retirement proof")
+        : await parseJsonResponse(response, "restoring exclusive maintenance window")
+      ) as { restored?: unknown; active?: unknown; probeHealth?: unknown } | null;
       if (strictRetirement && restored?.restored !== true) {
         throw new Error("gateway did not confirm retirement of the owned maintenance window");
+      }
+      if (validateProbeHealth) {
+        if (restored?.active !== false) throw new Error("gateway did not verify inactive maintenance after retirement");
+        validateProbeHealth(parseProbeHealth(restored.probeHealth));
+        return;
       }
       const status = await parseJsonResponse(
         await deps.fetch(url, {
@@ -186,34 +216,37 @@ export async function runMaintenanceWindowCommand(
         throw new Error("exclusive maintenance window is no longer live for this command");
       }
     };
-    const verifyWindow = async (): Promise<void> => {
+    const verifyProof = async (probeHealth: boolean): Promise<unknown> => {
       requireLiveChild();
       const response = await deps.fetch(url, {
         method: "POST",
         headers: authHeaders(deps.apiKey),
-        body: JSON.stringify({ action: "verify", token }),
+        body: JSON.stringify({ action: "verify", token, ...(probeHealth ? { probeHealth: true } : {}) }),
         redirect: "error",
+        cache: "no-store",
         signal: AbortSignal.any([childAbort.signal, AbortSignal.timeout(RESTORE_REQUEST_TIMEOUT_MS)]),
       });
-      if (!response.ok) throw new Error(`exclusive maintenance window verification failed (HTTP ${response.status})`);
-      const proof = await response.json().catch(() => null) as {
-        verified?: boolean; evidence?: MaintenanceWindowOpeningEvidence;
+      const proof = await parseBoundedProof(response, "exclusive maintenance window verification") as {
+        verified?: boolean; evidence?: MaintenanceWindowOpeningEvidence; probeHealth?: unknown;
       } | null;
       requireLiveChild();
       if (proof?.verified !== true || proof.evidence?.mode !== "exclusive"
         || proof.evidence.startedAt !== startedAt || proof.evidence.expiresAt !== expiresAt) {
         throw new Error("gateway did not verify the owned exclusive maintenance window");
       }
+      return proof.probeHealth;
     };
-    const retireWindow = async (): Promise<void> => {
+    const verifyWindow = async (): Promise<void> => { await verifyProof(false); };
+    const verifyProbeHealth = async (): Promise<KrutrokProbeHealth> => parseProbeHealth(await verifyProof(true));
+    const retireWindow = async (validateProbeHealth?: (health: KrutrokProbeHealth) => void): Promise<void> => {
       if (!childRunning || deps.canReleaseWindow?.() !== true) {
         throw new Error("maintenance window retained: runtime cleanup is unverified");
       }
-      await closeAndReadback(true);
+      await closeAndReadback(true, validateProbeHealth);
     };
     try {
       childExitCode = await deps.runChild(plan.command, openedBody.evidence, childAbort.signal,
-        childDeadlineAt, verifyWindow, retireWindow);
+        childDeadlineAt, verifyWindow, retireWindow, verifyProbeHealth);
     } finally {
       childRunning = false;
       clearTimeout(expiryTimer);

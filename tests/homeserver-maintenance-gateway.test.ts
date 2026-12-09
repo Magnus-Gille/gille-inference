@@ -47,6 +47,7 @@ let stopGateway: (() => Promise<void>) | null = null;
 let ownerKey = "";
 let guestKey = "";
 let windowLeaseReleases = 0;
+let probeOomKills: number | null = 0;
 
 beforeAll(async () => {
   const dir = mkdtempSync(join(tmpdir(), "hs-maint-test-"));
@@ -65,6 +66,7 @@ beforeAll(async () => {
   delete process.env["HOMESERVER_MAINTENANCE_MODE"];
   delete process.env["HOMESERVER_API_KEYS"];
   delete process.env["HOMESERVER_ADMIN_API_KEYS"];
+  delete process.env["HOMESERVER_IMAGE_URL"];
 
   const ks = await import("../src/homeserver/keystore.js");
   const defs = { rpm: 1000, tpm: 1_000_000, dailyTokenBudget: 0, maxParallel: 2 };
@@ -74,6 +76,10 @@ beforeAll(async () => {
 
   const gw = await import("../src/homeserver/gateway.js");
   const handle = await gw.startGateway({
+    hostMemoryAdmissionDependencies: {
+      getRunning: async () => [{ model: "m1", state: "ready", ttlSeconds: 30 }],
+      readOomKillCount: async () => probeOomKills,
+    },
     maintenanceWindowDependencies: {
       acquireLease: async () => ({ release: async () => { windowLeaseReleases++; }, isHeld: async () => true }),
       observeRunning: async () => [{ model: "m1", state: "ready", ttlSeconds: 30 }],
@@ -272,10 +278,39 @@ describe("repository-owned exclusive window API couples the fence to the GPU lea
       const verified = await request(ownerKey, { action: "verify", token });
       expect(verified.status).toBe(200);
       expect(await verified.json()).toEqual({ verified: true, evidence });
+      expect((await request(guestKey, { action: "verify", token, probeHealth: true })).status).toBe(403);
+      expect((await request(ownerKey, { action: "verify", token: "foreign-token", probeHealth: true })).status).toBe(403);
+      const protectedProof = await request(ownerKey, { action: "verify", token, probeHealth: true });
+      expect(protectedProof.status).toBe(200);
+      expect(await protectedProof.json()).toEqual({
+        verified: true, evidence, probeHealth: { residentModels: ["m1"], oomKills: 0, imageModels: null },
+      });
+      probeOomKills = null;
+      const unavailable = await request(ownerKey, { action: "verify", token, probeHealth: true });
+      expect(unavailable.status).toBe(503);
     } finally {
+      probeOomKills = 0;
       await request(ownerKey, { action: "close", token });
     }
     expect((await request(ownerKey, { action: "verify", token })).status).toBe(403);
+  });
+
+  it("returns fresh protected evidence after an authenticated owned close", async () => {
+    const windowRequest = (key: string, body: Record<string, unknown>) => fetch(url("/admin/maintenance/window"), {
+      method: "POST", headers: auth(key), body: JSON.stringify(body),
+    });
+    const opened = await windowRequest(ownerKey, { action: "open", ttlSeconds: 60, drainTimeoutSeconds: 2 });
+    expect(opened.status).toBe(201);
+    const { token } = await opened.json() as { token: string };
+    const close = { action: "close", token, probeHealth: true };
+    expect((await windowRequest(guestKey, close)).status).toBe(403);
+    expect((await windowRequest(ownerKey, { ...close, token: "foreign-token" })).status).toBe(403);
+    const retired = await windowRequest(ownerKey, close);
+    expect(retired.status).toBe(200);
+    expect(await retired.json()).toEqual({
+      restored: true, active: false, probeHealth: { residentModels: ["m1"], oomKills: 0, imageModels: null },
+    });
+    expect((await windowRequest(ownerKey, close)).status).toBe(403);
   });
 
   it("keeps the managed fence when an earlier legacy toggle finishes later", async () => {

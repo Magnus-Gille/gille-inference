@@ -1,6 +1,7 @@
 /** Operator-side transport. The privileged supervisor receives only pipe acknowledgements. */
 import type { Readable, Writable } from "node:stream";
 import { parseGatewayBaseUrl } from "./halogen-gateway-url.js";
+import { approvedInventory, readyModelIds, sameIds, type KrutrokProbeHealth, type KrutrokProtectedInventory } from "./krutrok-protected-state.js";
 import {
   runMaintenanceWindowCommand,
   type MaintenanceWindowClientPlan,
@@ -17,6 +18,7 @@ export interface KrutrokMaintenanceBridgeDependencies {
   apiKey: string;
   fetch: typeof fetch;
   approvedExpiresAt: string;
+  approvedInventory: KrutrokProtectedInventory;
   now?: () => number;
   signal?: AbortSignal;
   /** Trusted owner-controlled launcher. No credential, token or callable HTTP API is passed. */
@@ -84,6 +86,7 @@ export async function runKrutrokMaintenanceBridge(
   const now = deps.now ?? Date.now;
   const approvedExpiry = Date.parse(deps.approvedExpiresAt);
   const baseUrl = parseGatewayBaseUrl(plan.baseUrl);
+  const inventory = approvedInventory(deps.approvedInventory);
   const maximumWindowMs = (plan.ttlSeconds + plan.drainTimeoutSeconds + 10) * 1_000;
   if (!Number.isFinite(approvedExpiry) || !Number.isFinite(maximumWindowMs)
     || plan.ttlSeconds <= 0 || plan.ttlSeconds > 86_400 || plan.drainTimeoutSeconds <= 0
@@ -98,11 +101,14 @@ export async function runKrutrokMaintenanceBridge(
     now,
     signal: deps.signal,
     canReleaseWindow: () => !launchAttempted || cleanupProved,
-    runChild: async (_command, opened, signal, deadlineAt, verifyWindow, retireWindow) => {
+    runChild: async (_command, opened, signal, deadlineAt, _verifyWindow, retireWindow, verifyProbeHealth) => {
       const serverExpiry = Date.parse(opened.expiresAt);
       const timeout = Math.floor(serverExpiry - now());
       if (serverExpiry > approvedExpiry || timeout < 1 || timeout > MAX_ABORT_MS) {
         throw new Error("gateway returned a window outside the approved bounds");
+      }
+      if (!sameIds(readyModelIds(opened.runningModels), inventory.residentModels)) {
+        throw new Error("exclusive window did not preserve the approved resident models");
       }
       const workSignal = deps.signal ? AbortSignal.any([signal, deps.signal]) : signal;
       workSignal.throwIfAborted();
@@ -118,15 +124,29 @@ export async function runKrutrokMaintenanceBridge(
         workSignal.throwIfAborted();
         if (deadlineAt - now() < PROBE_WORK_AND_STOP_MS) throw new Error("insufficient probe stop reserve");
       };
+      let baselineOom: number | undefined;
+      const verifyProtectedState = (observed: KrutrokProbeHealth, captureBaseline: boolean): void => {
+        const imagesMatch = observed.imageModels === null || inventory.imageModels === null
+          ? observed.imageModels === inventory.imageModels
+          : sameIds(observed.imageModels, inventory.imageModels);
+        if (!sameIds(observed.residentModels, inventory.residentModels) || !imagesMatch) {
+          throw new Error("Krutrök probe observed protected model or image inventory drift");
+        }
+        if (baselineOom === undefined && captureBaseline) baselineOom = observed.oomKills;
+        if (observed.oomKills !== baselineOom) {
+          throw new Error("Krutrök probe could not verify unchanged protected OOM state");
+        }
+      };
       const verifyWithReserve = async (): Promise<void> => {
         requireWorkReserve();
-        await verifyWindow();
+        verifyProtectedState(await verifyProbeHealth(), true);
         requireWorkReserve();
       };
       const control = serveControl(process, verifyWithReserve, async () => {
-        // Only the trusted host peer on these inherited pipes can establish cleanup proof.
+        // The trusted host peer proves local cleanup. The operator verifies protected gateway state.
+        verifyProtectedState(await verifyProbeHealth(), false);
         cleanupProved = true;
-        await retireWindow();
+        await retireWindow((health) => verifyProtectedState(health, false));
       });
       try {
         const [, exitCode] = await Promise.race([Promise.all([control, process.completion]), expired]);

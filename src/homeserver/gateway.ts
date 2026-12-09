@@ -77,6 +77,7 @@ import {
   MaintenanceWindowTokenError,
   type MaintenanceWindowDependencies,
 } from "./maintenance-window.js";
+import { collectProbeHealth } from "./krutrok-protected-state.js";
 import { makeError, sendError, classifyUpstreamError, projectUpstreamError } from "./errors.js";
 import { createAccessLogger, setDefaultLogger, defaultLogger } from "./access-log.js";
 import { admitHostMemoryWithLease, dispatchHoldingLease, createModelStartAdmission, startLeaseGuard, StartLeaseRegistry, HostMemoryAdmissionError, readHostMemory, readPciDeviceGttUsed, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission, type StartLease } from "./host-memory-admission.js";
@@ -4580,6 +4581,7 @@ export function startGateway(
       maintenanceWindow,
       hostMemoryDeps,
       composition.codeLoopTransportProbe,
+      imageWorker !== null,
     ).catch((err) => {
       // Never leak raw error detail (SQLite internals, stack traces, etc.) to the client.
       // Log the detail server-side; return a generic uniform envelope.
@@ -4686,6 +4688,7 @@ export async function handleRequest(
   maintenanceWindow?: ExclusiveMaintenanceWindow,
   hostMemoryDeps: HostMemoryAdmissionDeps = { getRunning: getRunningSnapshot },
   codeLoopTransportProbe: () => Promise<boolean> = probeCodeLoopTransport,
+  imageWorkerAvailable = false,
 ): Promise<void> {
   const startMs = Date.now();
   // Create lctx and logThis BEFORE any parsing — so a URL-parse failure is still logged.
@@ -6749,11 +6752,34 @@ export async function handleRequest(
           if (typeof token !== "string" || token.length < 1 || token.length > 256) {
             throw new MaintenanceWindowTokenError("maintenance window token is missing");
           }
+          const observeProbeHealth = () => collectProbeHealth({
+            imageUrl: cfg.imageUrl,
+            imageWorkerAvailable,
+            observeRunning: hostMemoryDeps.getRunning,
+            observeOom: hostMemoryDeps.readOomKillCount ?? readOomKillCount,
+            fetch,
+          });
+          if (body?.["probeHealth"] === true) res.setHeader("Cache-Control", "private, no-store");
           if (action === "verify") {
-            sendJson(res, 200, { verified: true, evidence: await maintenanceWindow.verify(token) });
+            let evidence = await maintenanceWindow.verify(token);
+            if (body?.["probeHealth"] === true) {
+              const probeHealth = await observeProbeHealth();
+              evidence = await maintenanceWindow.verify(token);
+              sendJson(res, 200, { verified: true, evidence, probeHealth });
+            } else {
+              sendJson(res, 200, { verified: true, evidence });
+            }
           } else {
             await maintenanceWindow.close(token);
-            sendJson(res, 200, { restored: true });
+            if (body?.["probeHealth"] === true) {
+              const probeHealth = await observeProbeHealth();
+              if (maintenanceWindow.isBusy()) {
+                throw new MaintenanceWindowBusyError("an exclusive maintenance window became active during retirement");
+              }
+              sendJson(res, 200, { restored: true, active: false, probeHealth });
+            } else {
+              sendJson(res, 200, { restored: true });
+            }
           }
           lctx.status = 200;
           lctx.outcome = "ok";
