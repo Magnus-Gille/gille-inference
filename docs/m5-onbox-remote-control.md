@@ -29,7 +29,8 @@ stays content-blind" and "Secrets and live state never enter Git").
 | Supervision | systemd **system** unit running as `claude-op` in a **dedicated** tmux socket, `Restart=always`, refusing to start unless the loopback rule is loaded. |
 
 This supervised unit is the **only** sanctioned Remote Control server on the M5. Do not start
-`claude remote-control` by hand, and do not run agent sessions outside this unit; see
+`claude remote-control` by hand, and do not run Remote Control sessions outside this unit (other on-box agent workloads, such as
+the gateway's `code_loop` cage, use their own supervised, hardened units); see
 [ADR-010](./adr-010-m5-host-security-ownership.md).
 
 All invariants in `AGENTS.md` still apply: the serial GPU and its lease, controlled-evaluation
