@@ -224,7 +224,9 @@ process.exit(codegen || typeof fetch !== "undefined" || typeof WebSocket !== "un
   fi
   # The I/O gate's own setup checks (pinned toolchain, the helpers' compiler) once, before any arm
   # spends inference on tasks that could not be graded (Codex review of #552).
-  if ! "$TIMEOUT_BIN" -k 10 120 node "$ROOT/io-gate.mjs" "$REPO_ROOT/node_modules" "$PROBE_HOME" "$PROBE_HOME" </dev/null >/dev/null 2>"$PROBE_HOME/io.err"; then
+  # It runs in grading_env, as every gate call does, so it resolves the helpers' compiler with exactly
+  # the NODE_OPTIONS check.sh gets (Codex round 15 on #552). The probe dir is its own HOME.
+  if ! grading_env "$PROBE_HOME" "$TIMEOUT_BIN" -k 10 120 node "$ROOT/io-gate.mjs" "$REPO_ROOT/node_modules" "$PROBE_HOME" "$PROBE_HOME" </dev/null >/dev/null 2>"$PROBE_HOME/io.err"; then
     echo "error: the R3-io gate cannot run on this checkout: $(head -c 300 "$PROBE_HOME/io.err")" >&2
     rm -rf "$PROBE_HOME"; exit 3
   fi
@@ -554,8 +556,15 @@ PY
     fi
   fi
   if [ "$EXTERNAL" = 1 ] && [ -z "$special_file" ]; then
-    local io_rc=0
-    node "$REPO_ROOT/gate-d/io-gate.mjs" "$REPO_ROOT/node_modules" "$T/repo" "$W" >"$CHECK_LOG" 2>&1 </dev/null || io_rc=$?
+    local io_rc=0 io_home
+    # grading_env: the gate must resolve the helpers' compiler with the NODE_OPTIONS check.sh gets; an
+    # inherited --conditions could approve one entry here and load another there (Codex round 15 on #552).
+    if io_home="$(mktemp -d "$WORKROOT/${id}-io-home-XXXX")"; then
+      grading_env "$io_home" node "$REPO_ROOT/gate-d/io-gate.mjs" "$REPO_ROOT/node_modules" "$T/repo" "$W" >"$CHECK_LOG" 2>&1 </dev/null || io_rc=$?
+      rm -rf "$io_home"
+    else
+      io_rc=2
+    fi
     # Defence in depth (Codex review): candidate code naming .git in any case could reach the
     # unscanned .git directory on a case-insensitive filesystem, so it fails R3-io as well.
     if [ "$io_rc" = 0 ]; then
@@ -581,7 +590,7 @@ PY
   # allowlist as check.sh's G0-files gate. A workspace that grading will reject anyway (for example
   # a rewritten package.json test script) is never executed; its at-stop fields stay null. Then the
   # copy runs with a minimal environment: no inherited credentials or tokens, and a throwaway HOME.
-  local AT_STOP_JSON="{}" AT_STOP_W="" AT_STOP_HOME="" at_stop_skip=""
+  local AT_STOP_JSON="{}" AT_STOP_W="" AT_STOP_HOME="" at_stop_skip="" at_stop_deadline=""
   if [ "$EXTERNAL" = 1 ]; then
     if [ -n "$special_file" ]; then
       # A FIFO, socket or device in the workspace: neither at-stop nor check.sh may read it, since
@@ -598,11 +607,22 @@ PY
          && cp -R "$W/." "$AT_STOP_W/" && rm -rf "$AT_STOP_W/.git"; then
       # No .git in the copy: R3-io and the scope check never inspect it, so a module placed there
       # could otherwise be imported and executed by the visible tests (Codex review, INFER-521).
-      AT_STOP_JSON="$( cd "$AT_STOP_W" && grading_env "$AT_STOP_HOME" \
-          env AT_STOP_CAP_S="$((10#$AT_STOP_CAP_S))" AT_STOP_TOOLCHAIN="$REPO_ROOT/node_modules" \
-          AT_STOP_DEADLINE="$(python3 -c 'import sys, time; print(int(time.monotonic()) + int(sys.argv[1]))' "$((10#$AT_STOP_WALL_S))")" \
-          "$TIMEOUT_BIN" -k 10 "$AT_STOP_WALL_S" bash "$ROOT/at-stop.sh" "$T" "$AT_STOP_W" </dev/null 2>/dev/null )" \
-        || AT_STOP_JSON="{}"
+      # The deadline is read after the copy, right before the outer timeout starts, so the copy's
+      # time is not taken from the checks' budget (Codex round 16). It is its own checked, time-boxed
+      # assignment, not part of the at-stop command's arguments: there a failed read would pass an
+      # empty deadline and a stalled one would hang before any timeout starts (Codex round 15 on
+      # #552). System-wide CLOCK_MONOTONIC, not time.monotonic(), whose origin is per process on
+      # macOS Python 3.9. -I and the runner's directory: nothing is imported from the workspace.
+      if at_stop_deadline="$("$TIMEOUT_BIN" -k 5 30 python3 -I -c 'import sys, time; print(int(time.clock_gettime(time.CLOCK_MONOTONIC)) + int(sys.argv[1]))' "$((10#$AT_STOP_WALL_S))" </dev/null)" \
+         && [[ "$at_stop_deadline" =~ ^[0-9]+$ ]]; then
+        AT_STOP_JSON="$( cd "$AT_STOP_W" && grading_env "$AT_STOP_HOME" \
+            env AT_STOP_CAP_S="$((10#$AT_STOP_CAP_S))" AT_STOP_TOOLCHAIN="$REPO_ROOT/node_modules" \
+            AT_STOP_DEADLINE="$at_stop_deadline" \
+            "$TIMEOUT_BIN" -k 10 "$AT_STOP_WALL_S" bash "$ROOT/at-stop.sh" "$T" "$AT_STOP_W" </dev/null 2>/dev/null )" \
+          || AT_STOP_JSON="{}"
+      else
+        at_stop_skip="the monotonic clock could not be read"
+      fi
     fi
     [ -n "$AT_STOP_W" ] && rm -rf "$AT_STOP_W"
     [ -n "$AT_STOP_HOME" ] && rm -rf "$AT_STOP_HOME"

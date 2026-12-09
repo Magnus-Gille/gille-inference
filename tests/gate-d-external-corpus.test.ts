@@ -456,6 +456,25 @@ fs.writeFileSync(manifestPath, JSON.stringify(m, null, 2) + "\\n");`);
     expect(env).toContain(`AT_STOP_TOOLCHAIN=${realpathSync(repo)}/node_modules\n`);
   });
 
+  it("runs the I/O gate with the grading NODE_OPTIONS, never inherited ones (Codex round 15 on #552)", () => {
+    const repo = fixtureRepo();
+    const dump = join(tmp("gd-ext-io-env-"), "io-env.txt");
+    // A stub gate that records the environment of every call (startup probe and per-task gate).
+    writeFileSync(join(repo, "gate-d", "io-gate.mjs"), `import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(dump)}, JSON.stringify({ opts: process.env.NODE_OPTIONS ?? null, secret: process.env.SECRET_TOKEN ?? null }) + "\\n");
+`);
+    const root = corpus();
+    const { bin } = fakeBin(root);
+    const { res } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, SECRET_TOKEN: "s3cret" }, ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    const seen = readFileSync(dump, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(seen.length).toBe(2);
+    for (const call of seen) {
+      expect(call.opts).toMatch(/^--disallow-code-generation-from-strings --import=/);
+      expect(call.secret).toBeNull();
+    }
+  });
+
   it("fails a row on gate R3-io when a candidate module reaches the file system", () => {
     const repo = fixtureRepo();
     const root = corpus();
@@ -778,7 +797,7 @@ sys.exit(1)
     const r = spawnSync("bash", [join(REAL_ROOT, "gate-d", "at-stop.sh"), task, work], {
       timeout: 60_000,
       encoding: "utf8", env: cleanEnv({ PATH: `${bin}:${process.env.PATH}`, REC_LOG: log, AT_STOP_CAP_S: "120",
-        AT_STOP_DEADLINE: String(Number(spawnSync("python3", ["-c", "import time; print(int(time.monotonic()))"], { encoding: "utf8" }).stdout.trim()) + 40), AT_STOP_TOOLCHAIN: join(REAL_ROOT, "node_modules") }) });
+        AT_STOP_DEADLINE: String(Number(spawnSync("python3", ["-c", "import time; print(int(time.clock_gettime(time.CLOCK_MONOTONIC)))"], { encoding: "utf8" }).stdout.trim()) + 40), AT_STOP_TOOLCHAIN: join(REAL_ROOT, "node_modules") }) });
     expect(r.status, r.stderr).toBe(0);
     const caps = readFileSync(log, "utf8").trim().split("\n").map(Number);
     expect(caps.length).toBeGreaterThan(0);
@@ -808,6 +827,18 @@ sys.exit(1)
     expect(r.stderr).toContain("no timeout or gtimeout");
   });
 
+  it("at-stop.sh refuses a set but empty deadline instead of granting the full cap (Codex round 15 on #552)", () => {
+    const task = join(REAL_ROOT, "gate-d", "tasks", "01-make-failing-test-pass");
+    const work = tmp("gd-ext-as-");
+    cpSync(join(task, "repo"), work, { recursive: true });
+    const r = spawnSync("bash", [join(REAL_ROOT, "gate-d", "at-stop.sh"), task, work], {
+      encoding: "utf8", env: cleanEnv({ AT_STOP_CAP_S: "120", AT_STOP_DEADLINE: "",
+        AT_STOP_TOOLCHAIN: join(REAL_ROOT, "node_modules") }) });
+    expect(r.status, r.stderr).toBe(2);
+    expect(r.stdout).toBe("");
+    expect(r.stderr).toContain("AT_STOP_DEADLINE must be whole monotonic seconds");
+  });
+
   it("at-stop.sh bounds each check by the caller's deadline, not only its cap (Codex review of #552)", () => {
     const task = join(REAL_ROOT, "gate-d", "tasks", "01-make-failing-test-pass");
     const work = tmp("gd-ext-as-");
@@ -816,13 +847,13 @@ sys.exit(1)
       AT_STOP_TOOLCHAIN: join(REAL_ROOT, "node_modules") });
     // Less than the 10 s margin left: no check starts, the row is unmeasured (exit 3, no output).
     let r = spawnSync("bash", [join(REAL_ROOT, "gate-d", "at-stop.sh"), task, work], {
-      encoding: "utf8", env: env(Number(spawnSync("python3", ["-c", "import time; print(int(time.monotonic()))"], { encoding: "utf8" }).stdout.trim()) + 5) });
+      encoding: "utf8", env: env(Number(spawnSync("python3", ["-c", "import time; print(int(time.clock_gettime(time.CLOCK_MONOTONIC)))"], { encoding: "utf8" }).stdout.trim()) + 5) });
     expect(r.status, r.stderr).toBe(3);
     expect(r.stdout).toBe("");
     expect(r.stderr).toContain("no time left");
     // Enough time left: measured as usual.
     r = spawnSync("bash", [join(REAL_ROOT, "gate-d", "at-stop.sh"), task, work], {
-      encoding: "utf8", env: env(Number(spawnSync("python3", ["-c", "import time; print(int(time.monotonic()))"], { encoding: "utf8" }).stdout.trim()) + 300) });
+      encoding: "utf8", env: env(Number(spawnSync("python3", ["-c", "import time; print(int(time.clock_gettime(time.CLOCK_MONOTONIC)))"], { encoding: "utf8" }).stdout.trim()) + 300) });
     expect(r.status, r.stderr).toBe(0);
     expect(JSON.parse(r.stdout)).toMatchObject({ atStopTypecheck: "passed" });
   });
@@ -1238,6 +1269,23 @@ s.serve_forever()
     const r = codeLoop(repo, ["--tasks-root", root, TASK_A], { HOME: home, GATE_D_CL_GATEWAY: "http://127.0.0.1:9/mcp" });
     expect(r.status, r.stderr).toBe(3);
     expect(r.stderr).toContain("R3-io gate cannot run");
+  });
+
+  it("the code-loop runner probes the I/O gate with the grading NODE_OPTIONS (Codex round 15 on #552)", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const dump = join(tmp("gd-ext-io-env-"), "io-env.txt");
+    // A gate that cannot run stops the runner with exit 3; it must have seen the grading options.
+    writeFileSync(join(repo, "gate-d", "io-gate.mjs"), `import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(dump)}, JSON.stringify({ opts: process.env.NODE_OPTIONS ?? null }) + "\\n");
+process.exit(2);
+`);
+    const home = tmp("gd-ext-home-");
+    writeFileSync(join(home, ".scout-maintenance.env"), "KEY=hs_owner_test\n");
+    const r = codeLoop(repo, ["--tasks-root", root, TASK_A], { HOME: home, GATE_D_CL_GATEWAY: "http://127.0.0.1:9/mcp" });
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toContain("R3-io gate cannot run");
+    expect(JSON.parse(readFileSync(dump, "utf8").trim()).opts).toMatch(/^--disallow-code-generation-from-strings --import=/);
   });
 
   it("a non-UTF-8 file name in a task is an integrity refusal, not a crash (Codex review of #552)", (ctx) => {

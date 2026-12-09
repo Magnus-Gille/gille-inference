@@ -278,8 +278,13 @@ def io_gate(tdir, wdir):
     """Gate R3-io (code-battle gate-d-r3 io-gate.mjs), static and non-executing: "pass", "R3-io" for a
     violation (a model outcome) or "R3-io-error" when the gate itself cannot run (a runner failure)."""
     try:
-        res = subprocess.run(["node", IO_GATE, os.path.join(REPO, "node_modules"), os.path.join(tdir, "repo"), wdir],
-                             capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL, env=CHILD_ENV)
+        # The grading environment, so the gate resolves the helpers' compiler with exactly the
+        # NODE_OPTIONS check.sh gets: an inherited --conditions could otherwise approve one entry
+        # here while check.sh loads another (Codex round 15 on #552).
+        with tempfile.TemporaryDirectory() as home:
+            res = subprocess.run(["node", IO_GATE, os.path.join(REPO, "node_modules"), os.path.join(tdir, "repo"), wdir],
+                                 capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL,
+                                 env=grading_env(home))
     except (OSError, subprocess.SubprocessError):
         return "R3-io-error", ""
     if res.returncode == 0:
@@ -319,8 +324,10 @@ def at_stop(tdir, wdir):
         shutil.copytree(wdir, scratch, symlinks=True, ignore=lambda d, names: [".git"] if d == wdir else [])
         os.mkdir(home, 0o700)
         env = dict(grading_env(home), AT_STOP_CAP_S=str(AT_STOP_CAP_S),
-                   # at-stop.sh bounds each check by the time left before the wall below.
-                   AT_STOP_DEADLINE=str(int(time.monotonic()) + AT_STOP_WALL_S),
+                   # at-stop.sh bounds each check by the time left before the wall below. The
+                   # system-wide CLOCK_MONOTONIC, not time.monotonic(), whose origin is per process
+                   # on macOS Python 3.9 (Codex round 15 on #552).
+                   AT_STOP_DEADLINE=str(int(time.clock_gettime(time.CLOCK_MONOTONIC)) + AT_STOP_WALL_S),
                    # Named explicitly, never taken from the candidate-controlled node_modules link.
                    AT_STOP_TOOLCHAIN=os.path.join(REPO, "node_modules"))
         # Its own process group, killed whole at the wall cap: visible tests that hang must not
@@ -363,13 +370,16 @@ if external and not hardening_works():
     raise SystemExit(3)
 if external:
     # The I/O gate's own setup checks once, before any remote work (Codex review of #552).
-    with tempfile.TemporaryDirectory() as empty:
-        try:
+    # The probe dir is also its HOME, as in run.sh, and its setup is inside the handler: a failed
+    # allocation is a refusal (exit 3), not a traceback (Codex round 16).
+    try:
+        with tempfile.TemporaryDirectory() as empty:
             probe = subprocess.run(["node", IO_GATE, os.path.join(REPO, "node_modules"), empty, empty],
-                                   capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL, env=CHILD_ENV)
+                                   capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
+                                   env=grading_env(empty))
             probe_error = None if probe.returncode == 0 else (probe.stderr or "")[:300]
-        except (OSError, subprocess.SubprocessError) as error:
-            probe_error = str(error)
+    except (OSError, subprocess.SubprocessError) as error:
+        probe_error = str(error)
     if probe_error is not None:
         print(f"error: the R3-io gate cannot run on this checkout: {probe_error}", file=sys.stderr)
         raise SystemExit(3)
