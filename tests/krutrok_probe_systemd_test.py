@@ -46,6 +46,7 @@ class FakeSystemd:
         self.drift_before_release = False
         self.drift_after_result = False
         self.protected_exited = False
+        self.capture_blueprint = False
 
     def protected_state(self):
         self.events.append("protected-state")
@@ -57,7 +58,13 @@ class FakeSystemd:
     def artifacts(self):
         return self.files.copy()
 
-    def start(self, activation):
+    @contextmanager
+    def prepared_start(self, activation):
+        if self.capture_blueprint:
+            self.events.append("blueprint-open")
+        yield lambda: self._start(activation)
+
+    def _start(self, activation):
         self.events.append("start-transient")
         self.running = True
         tag = "9" * 32 if self.foreign_start else activation
@@ -100,7 +107,7 @@ class FakeSystemd:
             raise ProbeRefused("prepared process isolation could not be verified")
         return "61234"
 
-    def observe_result(self, process, uid, deadline):
+    def observe_result(self, process, uid, deadline, check_work):
         self.events.append("sample")
         if ((process.invocation, process.pid, uid, deadline) != (INVOCATION, 812, "61234", 27_000_000_000)
                 or self.release.read_bytes() != f"{INVOCATION}\n{DEADLINE}\n".encode()):
@@ -111,6 +118,7 @@ class FakeSystemd:
             self.host_state = "different-after-run"
         if self.fail_observation:
             raise ProbeRefused("complete probe result did not arrive in the fixture")
+        check_work()
         return 32 * 1024 * 1024
 
     @contextmanager
@@ -149,6 +157,14 @@ class ProtectedHost:
 
     def verify_window_and_host(self):
         self.case.io.events.append("preflight")
+
+    def require_work_authorized(self):
+        if self.failure == "owner-cancelled" and "sample" in self.case.io.events:
+            raise ProbeRefused("owner cancelled the approved probe work")
+        if self.failure == "cancel-during-slice-capture" and ("capture-empty-slice", ()) in self.case.io.events:
+            raise ProbeRefused("owner cancelled while capturing the slice")
+        if self.failure == "cancel-during-blueprint" and "blueprint-open" in self.case.io.events:
+            raise ProbeRefused("owner cancelled while verifying the service blueprint")
 
     def verify_effective_isolation(self, process):
         self.case.assertEqual((process.invocation, process.pid, process.pidfd), (INVOCATION, 812, 123))
@@ -240,6 +256,29 @@ class SystemdProbeTest(unittest.TestCase):
                                              ("close-fd", 123), ("close-fd", 125), ("close-fd", 124)])
         self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
         self.assertFalse(self.release.exists())
+
+    def test_owner_cancellation_preserves_verified_stop_and_retirement(self):
+        with self.assertRaisesRegex(ProbeRefused, "owner cancelled"):
+            self.simulate("owner-cancelled")
+        self.assertIn(("kill", 123), self.io.events)
+        self.assertIn("release-window", self.io.events)
+        self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
+
+    def test_cancellation_during_slice_capture_prevents_transient_start(self):
+        with self.assertRaisesRegex(ProbeRefused, "cancelled while capturing"):
+            self.simulate("cancel-during-slice-capture")
+        self.assertNotIn("start-transient", self.io.events)
+        self.assertIn("release-window", self.io.events)
+        self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
+
+    def test_cancellation_during_blueprint_verification_prevents_transient_start(self):
+        self.io.capture_blueprint = True
+        with self.assertRaisesRegex(ProbeRefused, "cancelled while verifying the service blueprint"):
+            self.simulate("cancel-during-blueprint")
+        self.assertIn("blueprint-open", self.io.events)
+        self.assertNotIn("start-transient", self.io.events)
+        self.assertIn("release-window", self.io.events)
+        self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
 
     def test_lease_loss_refuses_release_but_proves_stop(self):
         with self.assertRaisesRegex(ProbeRefused, "lease no longer owned"):

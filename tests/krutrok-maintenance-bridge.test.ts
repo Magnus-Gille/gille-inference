@@ -14,7 +14,9 @@ from scripts.lib.krutrok_probe_supervisor import ProbeRefused
 from scripts.lib.krutrok_probe_window import GatewayBoundProbeHost, WindowControl
 
 class Host:
+    def require_work_authorized(self): pass
     def verify_host_preflight(self): pass
+    def claim_approved_run(self): pass
     def verify_restoration(self): pass
 
 assert 'M5_MAINTENANCE_KEY' not in os.environ

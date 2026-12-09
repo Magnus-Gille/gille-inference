@@ -6,7 +6,7 @@ Type=exec
 Slice=krrenderprobe.slice
 DynamicUser=yes
 SupplementaryGroups=render
-ExecStart=/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C HOME=/nonexistent INVOCATION_ID=${INVOCATION_ID} VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json VK_LOADER_LAYERS_DISABLE=~implicit~ /run/krutrok-gpu-accounting/probe
+ExecStart=/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C HOME=/nonexistent INVOCATION_ID=${INVOCATION_ID} VK_DRIVER_FILES=/run/krutrok-gpu-accounting/radeon-icd.json VK_LOADER_LAYERS_DISABLE=~implicit~ /run/krutrok-gpu-accounting/probe
 StandardOutput=journal
 StandardError=journal
 TemporaryFileSystem=/run:ro

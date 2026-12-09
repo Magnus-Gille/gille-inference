@@ -119,11 +119,29 @@ keeps the durable fence closed after any attempted start. Separate observations 
 residency and image backend health are also required before production can resume.
 
 The operator process uses `runKrutrokMaintenanceBridge` with a trusted launcher for the Python
-host peer. The peer uses `run_gateway_bound_probe` with inherited descriptors 3 (replies) and
+host peer. Build the deterministic, single-file host peer with
+`python3 scripts/build-krutrok-probe-launcher.py OUTPUT.pyz` from the exact reviewed source.
+The installed launcher must verify the archive digest before starting Python in isolated mode
+with `-I -S -B` and the approved plan digest and bounded gateway deadline. No credentials enter
+its arguments, environment or inherited file descriptors.
+
+The root-owned mode-0700 supervisor stage holds an owner-approved mode-0600 `approval.json`.
+The plan fixes the source revision, boot ID, one run ID, wall and boot-time expiry, the probe
+artifact and runtime digests, the device-policy digest, protected unit inventory and host reserve.
+The host peer binds the earlier window/approval deadline to `CLOCK_BOOTTIME`. It claims the
+approval exclusively after a successful gateway preflight, before a probe can start. Stage the
+reviewed `radeon-icd.json` in the probe's release directory as a root-owned read-only file for
+the probe user. It names the approved Radeon driver by its absolute path. The launcher checks
+the approved Vulkan files, the loader mapped by the probe, the read-only staging bind and a
+private read-only `/run` without other submounts.
+
+The peer uses `run_gateway_bound_probe` with inherited descriptors 3 (replies) and
 4 (requests). Only the operator process holds the gateway credential and the window token.
 The descriptors carry fixed preflight, release and retirement messages with operation-bound
 acknowledgements. Owner cancellation refuses new work while keeping the channel available
-for verified cleanup. The Python peer makes both descriptors non-inheritable before running the
+for verified cleanup. The installed operator launcher uses `SIGUSR1` to request cancellation
+of probe work once the peer is running. The signal leaves the stop, restore and retirement
+checks available. The Python peer makes both descriptors non-inheritable before running the
 systemd adapter. It asks for retirement only after the cgroup has stopped and protected host
 restoration has been verified. A malformed or lost acknowledgement does not authorize readiness.
 The operator bridge also requires the approved model and image inventory. It requests a fresh
@@ -134,8 +152,8 @@ backend model inventory. An enabled image backend is checked with a bounded read
 on its configured literal loopback address. This proves model discovery availability. The GPU
 probe still requires the separate host continuity and isolation checks. Any change in the approved
 inventory or OOM count prevents the supervisor from accepting the retirement acknowledgement.
-The approved launcher and concrete protected host measurements must still be wired and verified
-against the evaluation envelope before activation.
+The operator launcher must be wired to the reviewed host archive and verified against the
+evaluation envelope before activation.
 
 The probe emits separate JSON records for pre-driver, before allocation, allocation, allocated,
 and after release. It emits a completion record only after successful cleanup and the final

@@ -1,6 +1,7 @@
 import os
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 from scripts.lib.krutrok_probe_supervisor import ProbeRefused
 from scripts.lib.krutrok_probe_window import GatewayBoundProbeHost, WindowControl
@@ -50,3 +51,19 @@ class WindowControlTest(unittest.TestCase):
         host = GatewayBoundProbeHost(self.control, object())
         with self.assertRaisesRegex(ProbeRefused, "restoration was not established"):
             host.release_window_and_verify()
+
+    def test_approval_is_claimed_after_gateway_preflight_acknowledgement(self):
+        control, local_host = Mock(), Mock()
+        events = []
+        local_host.verify_host_preflight.side_effect = lambda: events.append("host")
+        control.exchange.side_effect = lambda command: events.append(command)
+        local_host.claim_approved_run.side_effect = lambda: events.append("claim")
+        GatewayBoundProbeHost(control, local_host).verify_window_and_host()
+        self.assertEqual(events, ["host", b"verify-prepare", "claim"])
+
+    def test_gateway_refusal_does_not_consume_the_single_run_approval(self):
+        control, local_host = Mock(), Mock()
+        control.exchange.side_effect = ProbeRefused("refused")
+        with self.assertRaisesRegex(ProbeRefused, "refused"):
+            GatewayBoundProbeHost(control, local_host).verify_window_and_host()
+        local_host.claim_approved_run.assert_not_called()

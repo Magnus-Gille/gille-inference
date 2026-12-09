@@ -1,0 +1,134 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock
+
+from scripts.lib.accounted_host_io import PinnedDirectory, Refusal, boottime_ns
+
+from scripts.lib.krutrok_probe_launch import (
+    ApprovedProbeHost, RUNTIME_FILES, deadline_for, parse_plan, validate_icd, validate_run_mount, verify_mapped_loader,
+)
+from scripts.lib.krutrok_probe_supervisor import HOST_STAGE, ProbeRefused
+from scripts.lib.krutrok_probe_systemd import ARTIFACTS
+
+
+BOOT = "11111111-2222-4333-8444-555555555555"
+VULKAN_LOADER = "/usr/lib/x86_64-linux-gnu/libvulkan.so.1.4.341"
+EXPECTED = {
+    "version": 1, "bootId": BOOT, "runId": "1" * 32, "sourceRevision": "2" * 40,
+    "notAfterEpochMs": 40_000, "notAfterBoottimeNs": 36_000_000_000,
+    "artifactDigests": dict.fromkeys(ARTIFACTS, "4" * 64),
+    "runtimeDigests": dict.fromkeys(RUNTIME_FILES, "5" * 64),
+    "devicePolicyDigest": "6" * 64, "reserveBytes": 1 << 30,
+    "protectedUnits": ["home-gateway.service", "llama-swap.service"],
+}
+MOUNT_TABLE = (b"10 1 0:44 / / rw - ext4 /dev/mapper/root rw\n"
+               b"11 10 0:55 / /run ro - tmpfs tmpfs ro\n"
+               + f"12 11 0:29 {HOST_STAGE} {HOST_STAGE} ro - tmpfs tmpfs rw\n".encode())
+
+
+def plan(data=EXPECTED):
+    return parse_plan(json.dumps(data).encode("ascii"))
+
+
+class ProbeLaunchTest(unittest.TestCase):
+    def test_strict_approval_binds_both_time_domains_and_requires_stop_reserve(self):
+        approval = plan()
+        wall, before = 1_000_000_000, 1_000_000_000
+        self.assertEqual(deadline_for(approval, 39_000, BOOT, wall, before, before), 36_000_000_000)
+        self.assertEqual(deadline_for(approval, 25_000, BOOT, wall + 19, before, 9_000_000_000), 24_999_999_981)
+        for requested, boot in ((41_000, BOOT), (11_000, BOOT), (25_000, "another boot")):
+            with self.subTest(deadline=requested), self.assertRaises(ProbeRefused):
+                deadline_for(approval, requested, boot, wall, before, before)
+        with self.assertRaisesRegex(ProbeRefused, "insufficient"):
+            deadline_for(approval, 25_000, BOOT, wall, before, 15_000_000_000)
+
+    def test_refuses_duplicate_unknown_or_partial_approval_fields(self):
+        with self.assertRaises(ProbeRefused):
+            parse_plan(json.dumps(EXPECTED).replace('"version": 1', '"version": 1, "version": 1').encode())
+        for invalid in (
+            EXPECTED | {"argv": ["/usr/bin/true"]}, EXPECTED | {"version": True},
+            EXPECTED | {"runtimeDigests": {}}, EXPECTED | {"notAfterBoottimeNs": 2**64},
+            EXPECTED | {"artifactDigests": {}},
+        ):
+            with self.subTest(plan=invalid), self.assertRaises(ProbeRefused):
+                plan(invalid)
+
+    def test_one_run_claim_checks_the_approval_before_exclusive_publication(self):
+        directory = Mock()
+        approved = plan()
+        host = ApprovedProbeHost(directory, approved, "3" * 64, 30_000_000_000)
+        host.claim_approved_run()
+        directory.read_file.assert_called_once_with("approval.json", maximum=16384, expected_sha256="3" * 64)
+        directory.publish_once.assert_called_once_with("used-" + approved.run, ("3" * 64 + "\n").encode(),
+                                                       19_000_000_000)
+        directory.read_file.side_effect = ProbeRefused("approval changed")
+        with self.assertRaises(ProbeRefused):
+            host.claim_approved_run()
+        self.assertEqual(directory.publish_once.call_count, 1)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux exclusive rename")
+    def test_consumed_approval_cannot_be_claimed_again(self):
+        import hashlib
+        from contextlib import closing
+
+        with tempfile.TemporaryDirectory() as path:
+            raw = json.dumps(EXPECTED).encode()
+            approval = Path(path) / "approval.json"
+            approval.write_bytes(raw)
+            approval.chmod(0o600)
+            digest = hashlib.sha256(raw).hexdigest()
+            with closing(PinnedDirectory(path, owner_uid=os.geteuid())) as directory:
+                host = ApprovedProbeHost(directory, plan(), digest, boottime_ns() + 30_000_000_000)
+                host.claim_approved_run()
+                with self.assertRaises(Refusal):
+                    host.claim_approved_run()
+                self.assertEqual((Path(path) / f"used-{host.plan.run}").read_text(), digest + "\n")
+
+    def test_mount_proof_accepts_read_only_stage_and_private_run_only(self):
+        validate_run_mount(MOUNT_TABLE)
+        for raw in (
+            MOUNT_TABLE.replace(b"/run ro", b"/run rw"),
+            MOUNT_TABLE.replace(b"ro - tmpfs tmpfs rw\n", b"rw - tmpfs tmpfs rw\n"),
+            MOUNT_TABLE + b"13 11 0:33 / /run/extra ro - tmpfs tmpfs rw\n",
+            MOUNT_TABLE + MOUNT_TABLE.splitlines(keepends=True)[-1],
+        ):
+            with self.subTest(raw=raw), self.assertRaises(ProbeRefused):
+                validate_run_mount(raw)
+
+    def test_approved_loader_must_be_executable_and_match_mapped_kernel_identity(self):
+        identity = (os.makedev(6, 1), 22722, 420, 42)
+        raw = f"af90-a000 r-xp 00001000 06:01 22722 {VULKAN_LOADER}\n".encode()
+        verify_mapped_loader(raw, VULKAN_LOADER, identity)
+        for changed in (b"22723", b"00000"):
+            with self.subTest(inode=changed), self.assertRaises(ProbeRefused):
+                verify_mapped_loader(raw.replace(b"22722", changed), VULKAN_LOADER, identity)
+        with self.assertRaises(ProbeRefused):
+            verify_mapped_loader(raw.replace(b"r-xp", b"r--p"), VULKAN_LOADER, identity)
+
+    def test_icd_must_name_the_fixed_driver_with_an_absolute_path(self):
+        manifest = (Path(__file__).resolve().parents[1] / "deploy/krutrok-render/probes/radeon-icd.json").read_bytes()
+        validate_icd(manifest)
+        with self.assertRaisesRegex(ProbeRefused, "absolute driver"):
+            validate_icd(manifest.replace(b"/usr/lib/x86_64-linux-gnu/", b""))
+
+    def test_deterministic_launcher_imports_even_in_isolated_mode(self):
+        root = Path(__file__).resolve().parents[1]
+        builder = root / "scripts/build-krutrok-probe-launcher.py"
+        with tempfile.TemporaryDirectory() as directory:
+            first = Path(directory) / "one.pyz"
+            second = Path(directory) / "two.pyz"
+            for output in (first, second):
+                subprocess.run([sys.executable, "-I", "-S", "-B", str(builder), str(output)], check=True)
+            self.assertEqual(first.read_bytes(), second.read_bytes())
+            output = subprocess.run([sys.executable, "-I", "-S", "-B", str(first)], capture_output=True)
+            self.assertEqual(output.returncode, 2)
+            self.assertIn(b"APPROVAL_SHA256 WINDOW_DEADLINE_EPOCH_MS", output.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

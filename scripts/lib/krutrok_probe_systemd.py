@@ -34,6 +34,7 @@ SLICE_GROUP = f"/{SLICE}"
 SERVICE_GROUP = f"{SLICE_GROUP}/{SERVICE}"
 UNIT_DIR = "/etc/systemd/system"
 PROBE = f"{HOST_STAGE}/probe"
+RADEON_ICD = f"{HOST_STAGE}/radeon-icd.json"
 SUPERVISOR_STAGE = "/run/krutrok-gpu-supervisor"
 VERIFIER = f"{SUPERVISOR_STAGE}/verify-probe-cgroup"
 BLUEPRINT = f"{SUPERVISOR_STAGE}/{SERVICE}"
@@ -59,7 +60,7 @@ TimeoutStartSec RuntimeMaxSec TimeoutStopSec KillMode
 """.split())
 PROBE_COMMAND = (
     "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C", "HOME=/nonexistent",
-    "INVOCATION_ID=${INVOCATION_ID}", "VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json",
+    "INVOCATION_ID=${INVOCATION_ID}", f"VK_DRIVER_FILES={RADEON_ICD}",
     "VK_LOADER_LAYERS_DISABLE=~implicit~", PROBE,
 )
 
@@ -252,8 +253,8 @@ class LinuxProbeIO:
     def verify_isolation(self, process, deadline):
         return verify_probe_isolation(self, process, SERVICE, deadline)
 
-    def observe_result(self, process, uid, deadline):
-        return observe_probe_result(self, process, SERVICE, uid, deadline)
+    def observe_result(self, process, uid, deadline, check_work):
+        return observe_probe_result(self, process, SERVICE, uid, deadline, check_work)
 
     def protected_state(self):
         return read_host_state(self.command, self.protected_policy)
@@ -290,9 +291,11 @@ class LinuxProbeIO:
                 identities[path] = identity
         return identities
 
-    def start(self, activation):
+    @contextmanager
+    def prepared_start(self, activation):
         with verified_file(BLUEPRINT, self.digests[BLUEPRINT]) as (_, _, blueprint):
-            self.command(transient_argv(blueprint, activation))
+            argv = transient_argv(blueprint, activation)
+            yield lambda: self.command(argv)
 
     def verifier(self, check, *args):
         with verified_file(VERIFIER, self.digests[VERIFIER]) as (fd, _, _):
@@ -343,6 +346,7 @@ class PreparedProbe:
 
 
 class ProtectedProbeHost(Protocol):
+    def require_work_authorized(self) -> None: ...
     def verify_window_and_host(self) -> None: ...
     def verify_effective_isolation(self, process: PreparedProbe) -> None: ...
     def verify_owned_window(self) -> None: ...
@@ -395,6 +399,7 @@ class SystemdProbeOperations:
         return None
 
     def prepare_unit(self):
+        self.host.require_work_authorized()
         start_deadline = min(self.deadline_ns - RESERVE_NS, self.io.clock() + 4_000_000_000)
         with self.io.until(start_deadline):
             if (self.io.artifacts() != self.approved_files or self.io.state(SERVICE) != self.original_service
@@ -408,9 +413,11 @@ class SystemdProbeOperations:
             if self.io.state(SERVICE) != self.original_service or self.io.clock() >= start_deadline:
                 raise ProbeRefused("approved systemd prepare state changed or expired")
             self.activation = secrets.token_hex(16)
-            self.service_uncertain = True
-            self.io.start(self.activation)
-            self.service_uncertain = False
+            with self.io.prepared_start(self.activation) as start:
+                self.host.require_work_authorized()
+                self.service_uncertain = True
+                start()
+                self.service_uncertain = False
             self.process = self._wait(self._pin_waiting_process, start_deadline)
             return self.process.invocation
 
@@ -471,12 +478,14 @@ class SystemdProbeOperations:
                     verify_current_devices()
                     if self.io.clock() >= refresh:
                         raise ProbeRefused("final host revalidation exceeded the release budget")
+                    self.host.require_work_authorized()
 
     def observe_probe(self, invocation):
         process = self.process
         if process is None or process.invocation != invocation or self.observed_uid is None:
             raise ProbeRefused("probe result identity has not been verified")
-        return self.io.observe_result(process, self.observed_uid, self.deadline_ns - STOP_NS)
+        return self.io.observe_result(process, self.observed_uid, self.deadline_ns - STOP_NS,
+                                      self.host.require_work_authorized)
 
     def _service_idle(self):
         state = self.io.state(SERVICE)

@@ -74,7 +74,9 @@ class WindowControl:
 
 
 class ProtectedHostEvidence(Protocol):
+    def require_work_authorized(self) -> None: ...
     def verify_host_preflight(self) -> None: ...
+    def claim_approved_run(self) -> None: ...
     def verify_effective_isolation(self, process: PreparedProbe) -> None: ...
     def verify_restoration(self) -> None: ...
 
@@ -85,8 +87,13 @@ class GatewayBoundProbeHost:
         self.restored = False
 
     def verify_window_and_host(self):
+        self.require_work_authorized()
         self.host.verify_host_preflight()
         self.control.exchange(b"verify-prepare")
+        self.host.claim_approved_run()
+
+    def require_work_authorized(self):
+        self.host.require_work_authorized()
 
     def verify_effective_isolation(self, process):
         self.host.verify_effective_isolation(process)

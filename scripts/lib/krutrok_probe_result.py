@@ -94,11 +94,12 @@ def parse_probe_result(raw):
                             samples["allocated"], samples["afterRelease"])
 
 
-def observe_probe_result(io, process, service, uid, deadline):
+def observe_probe_result(io, process, service, uid, deadline, check_work=lambda: None):
     argv = probe_journal_argv(process, service, uid, len(ROWS) + 2)
     cutoff = min(deadline, io.clock() + WORK_NS)
     exited = False
     while io.clock() < cutoff:
+        check_work()
         if not exited and not io.alive(process.pidfd):
             exited = True
             cutoff = min(cutoff, io.clock() + EXIT_JOURNAL_GRACE_NS)
@@ -107,6 +108,7 @@ def observe_probe_result(io, process, service, uid, deadline):
         if io.clock() >= cutoff:
             break
         if result is not None:
+            check_work()
             return result
         io.sleep(0.05)
     raise ProbeRefused("complete probe result did not arrive within its observation budget")
