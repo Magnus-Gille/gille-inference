@@ -226,6 +226,11 @@ describe("owner provenance, binding and replay", () => {
   const r=evaluateAccountedHostPolicyAdapter(f.request,{},f.context,()=>({state:"verified",body,bodyDigest:digestAccountedOwnerEvidence(body)}));
   expect(r.compatible).toBe(false);expect(r.replayCommit).toBeNull();
  });
+ it("reports policy_input_invalid for a verified body without policyInput (INFER-554)", () => {
+  const f=fixture();const {policyInput:_absent,...body}=f.body;
+  const r=evaluateAccountedHostPolicyAdapter(f.request,{},f.context,()=>({state:"verified",body,bodyDigest:digestAccountedOwnerEvidence(body)}));
+  expect(r.compatible).toBe(false);expect(r.reasons).toContain("policy_input_invalid");expect(r.reasons).not.toContain("owner_evidence_unverified");
+ });
  it("rejects an owner-body digest mismatch", () => {
   const f=fixture();const r=evaluateAccountedHostPolicyAdapter(f.request,{},f.context,()=>({...f.verified(),bodyDigest:H("0")}));
   expect(r.reasons).toContain("evidence_digest_mismatch");

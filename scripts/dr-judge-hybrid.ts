@@ -12,7 +12,7 @@
  *   (then a Claude subagent judges <dir>/hybrid/q*.md, writing <dir>/hybrid/opus-sub.json)
  *   Phase 2: tsx scripts/dr-judge-hybrid.ts <dir> A_baseline,A_reground,B_claude --aggregate <dir>/hybrid/opus-sub.json
  */
-import OpenAI from "openai";
+import { createOpenAIClient } from "../src/runner/openai-client.js";
 import { readFileSync, existsSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { loadEnv } from "../src/env.js";
@@ -83,7 +83,7 @@ async function main(): Promise<void> {
     return;
   }
   const KEY = process.env["OPENROUTER_API_KEY"] ?? ""; if (!KEY) throw new Error("OPENROUTER_API_KEY not set");
-  const or = new OpenAI({ baseURL: "https://openrouter.ai/api/v1", apiKey: KEY, timeout: 900_000, maxRetries: 2 });
+  const or = createOpenAIClient({ baseURL: "https://openrouter.ai/api/v1", apiKey: KEY, timeout: 900_000, maxRetries: 2 });
   const mapping: Record<string, Record<string, string>> = {}, queriesOut: Record<string, string> = {}, o4out: Record<string, any> = {};
   for (let qi = 0; qi < QUERIES.length; qi++) {
     const avail = SYSTEMS.filter((s) => existsSync(join(DIR, `q${qi + 1}-${s}.md`)));

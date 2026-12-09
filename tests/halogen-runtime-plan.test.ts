@@ -174,6 +174,14 @@ describe("verifyHalogenHealth", () => {
     expect(verifyHalogenHealth(profile, validHealth(change))).toContain(expectedReason);
   });
 
+  it("reports specific mismatches when prompt_lookup is absent, as under zod 3 (INFER-554)", () => {
+    const { prompt_lookup: _absent, ...health } = validHealth({ slots: profile.slots + 1 }) as Record<string, unknown>;
+    expect(verifyHalogenHealth(profile, health)).toEqual(
+      expect.arrayContaining(["prompt-lookup-mismatch", "slot-count-mismatch"]),
+    );
+    expect(verifyHalogenHealth(profile, health)).not.toContain("malformed-or-wrong-runtime-health");
+  });
+
   it("rejects a missing or structurally invalid health report", () => {
     expect(verifyHalogenHealth(profile, {})).toEqual(["malformed-or-wrong-runtime-health"]);
     expect(verifyHalogenHealth(profile, { ...validHealth(), slots: "1" })).toEqual([

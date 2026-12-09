@@ -6,7 +6,7 @@
  *   OPENROUTER_API_KEY=... tsx scripts/dr-judge-reports.ts <dir> [system1,system2,...]
  *   e.g. tsx scripts/dr-judge-reports.ts data/research/qualitymax-depth A_baseline,A_reground,B_claude
  */
-import OpenAI from "openai";
+import { createOpenAIClient } from "../src/runner/openai-client.js";
 import { readFileSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadEnv } from "../src/env.js";
@@ -26,14 +26,16 @@ const QUERIES = [
   "What are the leading proposed resolutions to the Fermi paradox, and how well-supported is each?",
   "How effective and safe are GLP-1 receptor agonists (e.g. semaglutide) for weight loss in adults without diabetes?",
 ];
-const or = new OpenAI({ baseURL: "https://openrouter.ai/api/v1", apiKey: KEY, timeout: 900_000, maxRetries: 2 });
+// Built on first use, after main() has checked OPENROUTER_API_KEY (openai 6 throws on an empty key).
+let orClient: ReturnType<typeof createOpenAIClient> | undefined;
+const or = () => (orClient ??= createOpenAIClient({ baseURL: "https://openrouter.ai/api/v1", apiKey: KEY, timeout: 900_000, maxRetries: 2 }));
 function shuffle<T>(a: T[]): T[] { const b = [...a]; for (let i = b.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [b[i], b[j]] = [b[j]!, b[i]!]; } return b; }
 
 async function judge(model: string, query: string, pres: { label: string; md: string }[]): Promise<Record<string, Record<string, number> & { rank: number }> | null> {
   const body = pres.map((p) => `### ${p.label}\n\n${p.md.slice(0, 6000)}`).join("\n\n---\n\n");
   const prompt = `Impartial judge of research reports answering the same question. Judge content only.\n\nQUESTION: ${query}\n\n${body}\n\nScore EACH 1-5 on ${DIMS.join(", ")}, then overall rank (1=best). Penalise unsupported claims / missing citations. JSON keyed by label: {"${pres[0]!.label}":{${DIMS.map((d) => `"${d}":4`).join(",")},"rank":1}}`;
   try {
-    const r = await or.chat.completions.create({ model, messages: [{ role: "user", content: prompt }], max_tokens: 2000 });
+    const r = await or().chat.completions.create({ model, messages: [{ role: "user", content: prompt }], max_tokens: 2000 });
     const p = looseJson(r.choices[0]?.message?.content ?? "");
     return p && typeof p === "object" ? (p as never) : null;
   } catch (e) { console.error(`judge ${model}: ${(e as Error).message}`); return null; }

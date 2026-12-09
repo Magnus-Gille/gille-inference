@@ -4,6 +4,7 @@ import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import { legacyUtcDatetime } from "./zod-compat.js";
 import { jcsCanonicalize } from "./learning-task-contract.js";
 import { acceptedHostManifestSchema, type AcceptedHostManifest } from "./accepted-host-manifest.js";
 
@@ -27,7 +28,7 @@ const stoppingConditions = ["scope-change", "weaker-safeguards", "expired", "pro
 export const observerReviewPacketSchema = z.object({
   schemaVersion: z.literal(1), gate: z.literal("G1"), goal: z.literal("qualify-read-only-observer"),
   host: id, hostBootIdSha256: digest, releaseSha: sha,
-  createdAt: z.string().datetime(), expiresAt: z.string().datetime(),
+  createdAt: legacyUtcDatetime(), expiresAt: legacyUtcDatetime(),
   artifacts: z.object(artifactShape).strict(),
   target: z.object({
     unitPrefix: z.string().regex(/^gille-observer-eval-[a-z0-9-]+-$/).max(80),

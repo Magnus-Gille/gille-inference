@@ -5,7 +5,7 @@
  *
  *   tsx scripts/dr-thinking-budget-probe.ts
  */
-import OpenAI from "openai";
+import { createOpenAIClient } from "../src/runner/openai-client.js";
 import { readFileSync } from "node:fs";
 import { buildSynthPrompt } from "../src/homeserver/deep-research.js";
 import type { Source, DistilledNote, ClaimCluster, ResearchPlan } from "../src/homeserver/deep-research-types.js";
@@ -20,7 +20,7 @@ const c = JSON.parse(readFileSync("data/dr-exp/corpus/aiact.json", "utf-8")) as 
   query: string; plan: ResearchPlan; notes: DistilledNote[]; disputed: ClaimCluster[]; sources: Source[];
 };
 const req = buildSynthPrompt(c.query, c.plan.subQuestions, c.notes, c.disputed);
-const client = new OpenAI({ baseURL: GATEWAY, apiKey: "x", timeout: 900_000 });
+const client = createOpenAIClient({ baseURL: GATEWAY, apiKey: "x", timeout: 900_000 });
 const strip = (t: string) => t.replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/<\/?think>/gi, "").trim();
 
 console.log(`model=${MODEL} temp=${TEMP} prompt≈${Math.round(req.prompt.length / 4)} tok\n`);

@@ -21,7 +21,7 @@
 import { mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import OpenAI from "openai";
+import { createOpenAIClient } from "../src/runner/openai-client.js";
 import {
   runCli,
   makeChatFn,
@@ -54,7 +54,7 @@ const SAMPLE_PATH = join(FRAMES_DIR, "sample.jsonl");
 // ─── Config ───────────────────────────────────────────────────────────────────
 
 const GATEWAY_URL = (process.env["RESEARCH_GATEWAY_URL"] ?? "http://127.0.0.1:18091/v1").replace(/\/$/, "");
-const GATEWAY_KEY = process.env["RESEARCH_GATEWAY_API_KEY"] ?? "x";
+const GATEWAY_KEY = process.env["RESEARCH_GATEWAY_API_KEY"] || "x";
 const PLANNER_MODEL = "qwen3-coder-next-80b";
 const DISTILL_MODEL = "mellum";
 const SYNTH_MODEL = "qwen3-coder-next-80b";
@@ -167,7 +167,7 @@ function buildStubReader(sources: CorpusSource[]): Reader {
 
 /** Call mellum to extract a short factual answer from the report. */
 async function extractAnswer(question: string, reportMarkdown: string): Promise<string> {
-  const client = new OpenAI({ baseURL: GATEWAY_URL, apiKey: GATEWAY_KEY });
+  const client = createOpenAIClient({ baseURL: GATEWAY_URL, apiKey: GATEWAY_KEY });
   const body = reportMarkdown.slice(0, REPORT_TRUNC_CHARS);
   const resp = await client.chat.completions.create({
     model: ANSWER_EXTRACT_MODEL,
@@ -196,7 +196,7 @@ async function gradeAnswer(
   }
 
   // Tier 2: local LLM judge
-  const client = new OpenAI({ baseURL: GATEWAY_URL, apiKey: GATEWAY_KEY });
+  const client = createOpenAIClient({ baseURL: GATEWAY_URL, apiKey: GATEWAY_KEY });
   const resp = await client.chat.completions.create({
     model: JUDGE_MODEL,
     messages: [
