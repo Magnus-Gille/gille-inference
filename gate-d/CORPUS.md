@@ -105,7 +105,11 @@ Contract:
   also prints a warning). For the transcript fields use `verificationSchema`: it names the classifier
   when the fields were measured and is `null` otherwise (non-pi arms), because some of those fields
   are legitimately `null` when measured (no check ran, no edit). A check that hits `AT_STOP_CAP_S`
-  is unmeasured (`null`), not red. r1/r2 rows are unchanged.
+  is unmeasured (`null`), not red. `AT_STOP_CAP_S` (default 120) bounds each of at-stop's two
+  checks; the outer at-stop wall (`AT_STOP_WALL_S`, default 300, in the code-loop runner fixed at
+  300) is raised to at least `2 × (AT_STOP_CAP_S + 5) + 60` seconds, because each check runs in its
+  own `timeout` process group that the outer kill cannot reach (INFER-529). Both runners refuse a
+  cap that is not a positive whole number. r1/r2 rows are unchanged.
 - **Gate R3-io.** A row passes only if the repository's `io-gate.mjs` AND `check.sh` pass, as in the
   corpus's own Harbor verifier. `check.sh` runs the hidden oracle in the same process as the
   candidate's modules, so a module that can read files could read the oracle at import time and
@@ -186,5 +190,5 @@ The telemetry parser is also a standalone CLI for a local pi transcript:
 ./node_modules/.bin/tsx scripts/pi-verification-telemetry.ts path/to/pi.ndjson
 ```
 
-Its summary keeps the `gate-d-r3/verification-telemetry@1` fields and uses one quote-aware command
+Its summary keeps the `gate-d-r3/verification-telemetry@1` fields and uses one token-based command
 classifier for both the runner and the CLI.

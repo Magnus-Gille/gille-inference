@@ -164,6 +164,30 @@ GRADE_CAP_S="${GATE_D_GRADE_CAP_S:-600}"
 if ! [[ "$GRADE_CAP_S" =~ ^[0-9]+$ ]] || [ "$((10#$GRADE_CAP_S))" -le 0 ]; then
   echo "error: GATE_D_GRADE_CAP_S must be a positive whole number of seconds (got '$GRADE_CAP_S')" >&2; exit 3
 fi
+# at-stop.sh runs up to two checks (tsc, visible tests), each under its own GNU timeout of
+# AT_STOP_CAP_S. timeout starts a new process group, which the outer wall's kill does not reach, so
+# a check's descendants could outlive the row if the outer wall fired first. The outer wall
+# therefore always outlasts both inner caps plus their kill grace and the copy (INFER-529). Why not
+# kill the inner groups from outside: the runner never learns their process-group ids, and GNU
+# timeout has no option to stay in its caller's group while still killing its child's descendants.
+# The default applies only when unset: an explicitly empty value is refused, as in the code-loop runner.
+# Only external corpora run at-stop.sh, so only they validate its settings: a stray value must not
+# stop a bundled r1/r2 sweep from starting or resuming (Codex review of #552).
+if [ "$EXTERNAL" = 1 ]; then
+  AT_STOP_CAP_S="${AT_STOP_CAP_S-120}"
+  AT_STOP_WALL_S="${AT_STOP_WALL_S-300}"
+  for v in AT_STOP_CAP_S AT_STOP_WALL_S; do
+    # At most a day, as in the code-loop runner (Codex review of #552).
+    if ! [[ "${!v}" =~ ^[0-9]{1,6}$ ]] || [ "$((10#${!v}))" -le 0 ] || [ "$((10#${!v}))" -gt 86400 ]; then
+      echo "error: $v must be a positive whole number of seconds, at most 86400 (got '${!v}')" >&2; exit 3
+    fi
+  done
+  AT_STOP_MIN_WALL_S=$(( 2 * (10#$AT_STOP_CAP_S + 5) + 60 ))
+  if [ "$((10#$AT_STOP_WALL_S))" -lt "$AT_STOP_MIN_WALL_S" ]; then
+    echo "  [warn] AT_STOP_WALL_S=$AT_STOP_WALL_S is below two AT_STOP_CAP_S checks; using ${AT_STOP_MIN_WALL_S}s" >&2
+    AT_STOP_WALL_S="$AT_STOP_MIN_WALL_S"
+  fi
+fi
 # check.sh's output goes to $3. External runs pass a runner-owned file outside the work dir, so an
 # arm cannot plant a FIFO where the grader writes; r1/r2 keep the work-dir .check.log.
 # External grading runs in the same explicit environment the startup probe verified: exactly
@@ -196,6 +220,12 @@ if [ "$EXTERNAL" = 1 ]; then
 let codegen = true; try { new Function("return 1"); } catch { codegen = false; }
 process.exit(codegen || typeof fetch !== "undefined" || typeof WebSocket !== "undefined" ? 1 : 0);' </dev/null >/dev/null 2>&1; then
     echo "error: the grading hardening (no code generation from strings, no network globals) does not take effect with $(node --version 2>/dev/null || echo 'this node'); refusing to run" >&2
+    rm -rf "$PROBE_HOME"; exit 3
+  fi
+  # The I/O gate's own setup checks (pinned toolchain, the helpers' compiler) once, before any arm
+  # spends inference on tasks that could not be graded (Codex review of #552).
+  if ! "$TIMEOUT_BIN" -k 10 120 node "$ROOT/io-gate.mjs" "$REPO_ROOT/node_modules" "$PROBE_HOME" "$PROBE_HOME" </dev/null >/dev/null 2>"$PROBE_HOME/io.err"; then
+    echo "error: the R3-io gate cannot run on this checkout: $(head -c 300 "$PROBE_HOME/io.err")" >&2
     rm -rf "$PROBE_HOME"; exit 3
   fi
   rm -rf "$PROBE_HOME"
@@ -569,8 +599,9 @@ PY
       # No .git in the copy: R3-io and the scope check never inspect it, so a module placed there
       # could otherwise be imported and executed by the visible tests (Codex review, INFER-521).
       AT_STOP_JSON="$( cd "$AT_STOP_W" && grading_env "$AT_STOP_HOME" \
-          env AT_STOP_CAP_S="${AT_STOP_CAP_S:-120}" AT_STOP_TOOLCHAIN="$REPO_ROOT/node_modules" \
-          "$TIMEOUT_BIN" -k 10 "${AT_STOP_WALL_S:-300}" bash "$ROOT/at-stop.sh" "$T" "$AT_STOP_W" </dev/null 2>/dev/null )" \
+          env AT_STOP_CAP_S="$((10#$AT_STOP_CAP_S))" AT_STOP_TOOLCHAIN="$REPO_ROOT/node_modules" \
+          AT_STOP_DEADLINE="$(python3 -c 'import sys, time; print(int(time.monotonic()) + int(sys.argv[1]))' "$((10#$AT_STOP_WALL_S))")" \
+          "$TIMEOUT_BIN" -k 10 "$AT_STOP_WALL_S" bash "$ROOT/at-stop.sh" "$T" "$AT_STOP_W" </dev/null 2>/dev/null )" \
         || AT_STOP_JSON="{}"
     fi
     [ -n "$AT_STOP_W" ] && rm -rf "$AT_STOP_W"

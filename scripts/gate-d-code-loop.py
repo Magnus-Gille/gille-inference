@@ -30,10 +30,13 @@ CHECK = os.path.join(REPO, "gate-d", "check.sh")
 WORKROOT = os.path.join(REPO, "gate-d", ".work-cl")  # INSIDE the repo: check.sh npx --no-install walks up to node_modules (run.sh lesson)
 RESULTS = os.environ.get("GATE_D_CL_RESULTS", os.path.join(REPO, "data", "gate-d-cl-results.jsonl"))
 POLL_S, DEADLINE_S, WALL_S = 10, 720, 600
+GRADER_START_FAILURES = (125, 126, 127)
 
 sys.path.insert(0, os.path.join(REPO, "gate-d"))
 from gate_d_corpus import (  # noqa: E402
     ExternalCorpusError,
+    SpecialWorkspaceFile,
+    TaskIntegrityError,
     external_root,
     scope_violations,
     external_tasks,
@@ -66,6 +69,9 @@ if external:
         ext_manifest = load_external_manifest(Path(TASKS))
         identities = verified_identities(Path(TASKS), ext_manifest)
         task_ids = external_tasks(Path(TASKS), ext_manifest, include_holdout, identities)
+    except TaskIntegrityError as error:
+        # The same exit as run.sh for a corpus that fails its integrity check (Codex review of #552).
+        parser.exit(9, f"error: {error}\n")
     except (ExternalCorpusError, OSError) as error:
         parser.error(str(error))
     if not task_ids:
@@ -108,6 +114,9 @@ def current_row(row):
     # A gate that could not run is a runner failure: keep the row as a diagnostic, but it neither
     # completes the task for resume nor enters the score (as gate-d/sweep.sh does for R3-io-error).
     if row.get("io_gate") == "R3-io-error" or row.get("scope") == "grade-error":
+        return False
+    # External rows written before #537 carry the exit code without a grade-error marker.
+    if external and row.get("check_exit") in GRADER_START_FAILURES:
         return False
     return not external or (row.get("taskRevision") == task_revisions.get(row.get("id"))
                             and row.get("holdout") == task_holdout.get(row.get("id")))
@@ -167,8 +176,6 @@ def print_scoreboard():
 if args.scoreboard_only:
     raise SystemExit(print_scoreboard())
 
-with open(os.path.expanduser("~/.scout-maintenance.env")) as f:
-    KEY = re.search(r"hs_owner_[A-Za-z0-9_-]+", f.read()).group(0)
 
 def mcp(tool, args):
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -202,6 +209,32 @@ if not re.fullmatch(r"[0-9]+", _cap) or int(_cap) <= 0:
     print(f"error: GATE_D_GRADE_CAP_S must be a positive whole number of seconds (got {_cap!r})", file=sys.stderr)
     raise SystemExit(3)
 GRADE_CAP_S = int(_cap)
+# at-stop.sh runs up to two checks, each under its own GNU timeout of AT_STOP_CAP_S; timeout starts
+# a new process group that run_capped's killpg does not reach, so the outer wall must outlast both
+# inner caps plus kill grace (INFER-529, the same rule as gate-d/run.sh).
+# Validated only for external corpora, the only ones that run at-stop.sh (Codex review of #552).
+_at_cap = os.environ.get("AT_STOP_CAP_S", "120") if external else "120"
+# At most a day: the derived wall must stay a valid poll timeout everywhere (a 2,160,070 s wait
+# overflows PollSelector's 32-bit milliseconds, after the remote work is done: Codex review of #552).
+if not re.fullmatch(r"[0-9]+", _at_cap) or not 0 < int(_at_cap) <= 86400:
+    print(f"error: AT_STOP_CAP_S must be a positive whole number of seconds, at most 86400 (got {_at_cap!r})", file=sys.stderr)
+    raise SystemExit(3)
+AT_STOP_CAP_S = int(_at_cap)
+AT_STOP_WALL_S = max(300, 2 * (AT_STOP_CAP_S + 5) + 60)
+# Validated here, after the reporting-only exits (--list-tasks, --scoreboard-only), before any
+# live submission (Codex review of #552).
+# Tests point the runner at a local stub gateway and need no 10 s poll; production keeps the default.
+_poll = os.environ.get("GATE_D_CL_POLL_S", "")
+if _poll:
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", _poll) or float(_poll) <= 0:
+        print(f"error: GATE_D_CL_POLL_S must be a positive number of seconds (got {_poll!r})", file=sys.stderr)
+        raise SystemExit(3)
+    POLL_S = float(_poll)
+
+# Credentials last: every configuration error above is reported as such (exit 3) before a missing
+# credential file could surface as an uncaught exception (Codex review of #552).
+with open(os.path.expanduser("~/.scout-maintenance.env")) as f:
+    KEY = re.search(r"hs_owner_[A-Za-z0-9_-]+", f.read()).group(0)
 
 
 def grading_env(home):
@@ -273,17 +306,10 @@ NULL_AT_STOP = {key: None for key in AT_STOP_SPEC}
 def at_stop(tdir, wdir):
     """Grader-derived verification fields (INFER-521); fails open to nulls, never affects pass/fail."""
     parsed = {}
-    # First the non-executing scope check (check.sh's G0-files allowlist): a patch that grading will
-    # reject, such as a rewritten package.json test script, is never executed here. Then a
-    # throwaway copy, so files a candidate's visible tests leave behind never reach check.sh, run with a
-    # minimal environment: no inherited credentials and a throwaway HOME (Codex review, INFER-521).
-    try:
-        out_of_scope = scope_violations(Path(tdir), Path(wdir))
-    except (ValueError, OSError):
-        out_of_scope = ["<unreadable>"]
-    if out_of_scope:
-        print("  [warn] out-of-scope changes; at-stop.sh not run and its fields are null", flush=True)
-        return dict(NULL_AT_STOP)
+    # The caller runs it only after the decisive scope check passed (one scope check per row, so its
+    # verdict cannot diverge from a second one: Codex review of #552). A throwaway copy keeps files a
+    # candidate's visible tests leave behind away from check.sh; it runs with a minimal environment:
+    # no inherited credentials and a throwaway HOME (Codex review, INFER-521).
     scratch, home = f"{wdir}.atstop", f"{wdir}.atstop-home"
     try:
         for d in (scratch, home):
@@ -292,13 +318,15 @@ def at_stop(tdir, wdir):
         # could otherwise be imported and executed by the visible tests (Codex review, INFER-521).
         shutil.copytree(wdir, scratch, symlinks=True, ignore=lambda d, names: [".git"] if d == wdir else [])
         os.mkdir(home, 0o700)
-        env = dict(grading_env(home), AT_STOP_CAP_S=os.environ.get("AT_STOP_CAP_S", "120"),
+        env = dict(grading_env(home), AT_STOP_CAP_S=str(AT_STOP_CAP_S),
+                   # at-stop.sh bounds each check by the time left before the wall below.
+                   AT_STOP_DEADLINE=str(int(time.monotonic()) + AT_STOP_WALL_S),
                    # Named explicitly, never taken from the candidate-controlled node_modules link.
                    AT_STOP_TOOLCHAIN=os.path.join(REPO, "node_modules"))
         # Its own process group, killed whole at the wall cap: visible tests that hang must not
         # outlive the row even where at-stop.sh has no timeout binary (Codex review).
         rc, out = run_capped(["bash", "-c", 'cd "$1" && exec bash "$2" "$3" "$1" 2>/dev/null', "at-stop",
-                              scratch, AT_STOP, tdir], env, 300)
+                              scratch, AT_STOP, tdir], env, AT_STOP_WALL_S)
         if rc == 0:
             parsed = json.loads(out.strip() or "{}")
     except (OSError, subprocess.SubprocessError, ValueError, shutil.Error):
@@ -333,6 +361,18 @@ if external and not hardening_works():
           "take effect on this node, or the checkout path holds whitespace or quotes; refusing to run",
           file=sys.stderr)
     raise SystemExit(3)
+if external:
+    # The I/O gate's own setup checks once, before any remote work (Codex review of #552).
+    with tempfile.TemporaryDirectory() as empty:
+        try:
+            probe = subprocess.run(["node", IO_GATE, os.path.join(REPO, "node_modules"), empty, empty],
+                                   capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL, env=CHILD_ENV)
+            probe_error = None if probe.returncode == 0 else (probe.stderr or "")[:300]
+        except (OSError, subprocess.SubprocessError) as error:
+            probe_error = str(error)
+    if probe_error is not None:
+        print(f"error: the R3-io gate cannot run on this checkout: {probe_error}", file=sys.stderr)
+        raise SystemExit(3)
 done = set()
 if os.path.exists(RESULTS):
     with open(RESULTS) as f:
@@ -356,8 +396,9 @@ for tid in task_ids:
     tdir = os.path.join(TASKS, tid)
     if external:
         try:
+            # Also refuses a malformed `edit` list, on the digest-verified bytes, before remote work.
             task_meta = verify_external_task(Path(TASKS), ext_manifest, tid, include_holdout)
-        except (ExternalCorpusError, OSError) as error:
+        except (ExternalCorpusError, OSError, ValueError) as error:  # ValueError: e.g. an unencodable file name
             print(f"FATAL[{tid}]: the external task failed its manifest check; no row written: {error}", file=sys.stderr)
             raise SystemExit(9)
     else:
@@ -399,7 +440,8 @@ for tid in task_ids:
     wid = start["work_id"]
     status = "running"
     while time.time() - t0 < DEADLINE_S:
-        time.sleep(POLL_S)
+        # Never sleep past the deadline, whatever GATE_D_CL_POLL_S says (Codex review of #552).
+        time.sleep(max(0.0, min(POLL_S, DEADLINE_S - (time.time() - t0))))
         try:
             status = mcp("code_loop_status", {"work_id": wid}).get("status", "?")
         except Exception:
@@ -441,29 +483,41 @@ for tid in task_ids:
     else:
         row["applied"] = False
         row["apply_err"] = "empty diff"
-    # External corpora: a row passes only if gate R3-io AND check.sh pass (see gate-d/run.sh). The
-    # static gate runs first, so no candidate code (at-stop's visible tests included) executes for a
-    # workspace whose modules could reach files, processes or the module loader.
-    io_verdict, io_out = io_gate(tdir, wdir) if external else ("pass", "")
+    # External corpora: a row passes only if the scope check, gate R3-io AND check.sh pass, in the
+    # order and precedence of gate-d/run.sh (INFER-529). The non-executing scope check runs first: a
+    # FIFO, socket or device in the workspace (SpecialWorkspaceFile) would block any later read, so it
+    # is a G0-files model outcome and nothing else inspects the workspace; a scope check that cannot
+    # run is a runner failure (grade-error) that wins over every model outcome, R3-io included.
+    # Why not keep R3-io first (the #537 order): a row whose scope check could not run was then
+    # scored as an R3-io model failure, which run.sh never does.
+    scope, special_file = None, False
     if external:
-        row["io_gate"] = io_verdict
-        if io_verdict == "pass":
-            row.update(at_stop(tdir, wdir))  # before check.sh stages the hidden oracle
-        else:
-            print(f"  [warn] gate {io_verdict}; at-stop.sh not run and its fields are null", flush=True)
-    scope = None
-    if external and io_verdict == "pass":
-        # The scope check is authoritative for external tasks (Codex review): check.sh's G0-files gate
-        # reads a newline-delimited list and can miss paths this check rejects.
         try:
             scope = "G0-files" if scope_violations(Path(tdir), Path(wdir)) else None
-        except (ValueError, OSError):
+        except SpecialWorkspaceFile:
+            scope, special_file = "G0-files", True
+        except (ValueError, OSError, TypeError):
             scope = "grade-error"
         if scope is not None:
             row["scope"] = scope
+    # The static gate runs before any candidate code (at-stop's visible tests included) executes, so
+    # nothing runs for a workspace whose modules could reach files, processes or the module loader.
+    io_verdict = "pass"
+    if external and not special_file:
+        io_verdict, _ = io_gate(tdir, wdir)
+        row["io_gate"] = io_verdict
+    if external:
+        if io_verdict == "pass" and scope is None:
+            row.update(at_stop(tdir, wdir))  # before check.sh stages the hidden oracle
+        else:
+            print(f"  [warn] {'scope ' + scope if scope else 'gate ' + io_verdict}; at-stop.sh not run and its fields are null", flush=True)
     if io_verdict != "pass" or scope is not None:
         row["check_exit"] = None
-        row["check_tail"] = io_verdict if io_verdict != "pass" else scope
+        # Precedence as in run.sh: R3-io-error > grade-error > special file > R3-io > G0-files.
+        if io_verdict == "R3-io-error" or scope == "grade-error" or special_file:
+            row["check_tail"] = "R3-io-error" if io_verdict == "R3-io-error" else scope
+        else:
+            row["check_tail"] = io_verdict if io_verdict != "pass" else scope
         row["passed"] = False
     else:
         # Bounded per process group: an oracle stuck in candidate code cannot stall the run.
@@ -475,7 +529,7 @@ for tid in task_ids:
         row["check_exit"] = rc
         if rc is None:
             row["check_timeout"] = True
-        elif external and 125 <= rc <= 127:
+        elif external and rc in GRADER_START_FAILURES:
             # timeout or bash could not start the grader: a runner failure, not a completed task.
             row["scope"] = "grade-error"
         if external:

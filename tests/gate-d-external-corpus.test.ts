@@ -53,7 +53,7 @@ function tmp(prefix: string): string {
 function cleanEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) {
-    if (k.startsWith("GIT_") || k.startsWith("GATE_D_") || k === "KEEP_WORK") continue;
+    if (k.startsWith("GIT_") || k.startsWith("GATE_D_") || k.startsWith("AT_STOP_") || k === "KEEP_WORK") continue;
     env[k] = v;
   }
   return { ...env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_ATTR_NOSYSTEM: "1", ...extra };
@@ -319,7 +319,8 @@ describe("gate-d/run.sh external task root (INFER-521)", { timeout: 240_000 }, (
     });
     expect(helper.stdout.trim().split("\n")).toEqual(corpusJson.revisions["gate-d-r1"].tasks);
 
-    const { res, out } = runGateD(repo, bin, {}, ["pi", "01-make-failing-test-pass"]);
+    // at-stop settings are external-only: a stray value must not block a bundled run (Codex review of #552).
+    const { res, out } = runGateD(repo, bin, { AT_STOP_WALL_S: "5m", AT_STOP_CAP_S: "" }, ["pi", "01-make-failing-test-pass"]);
     expect(res.status, res.stderr).toBe(0);
     const [row] = rows(out);
     expect(row).toMatchObject({ corpusRevision: "gate-d-r1", taskRevision: "gate-d-r1", holdout: false });
@@ -471,7 +472,7 @@ fs.writeFileSync(manifestPath, JSON.stringify(m, null, 2) + "\\n");`);
 
   it("records an io gate that cannot run as a runner failure, not a model failure", () => {
     const repo = fixtureRepo();
-    writeFileSync(join(repo, "gate-d", "io-gate.mjs"), "throw new Error('broken gate');\n");
+    writeFileSync(join(repo, "gate-d", "io-gate.mjs"), "if (process.argv[3] === process.argv[4]) process.exit(0); // passes the startup probe\nthrow new Error('broken gate');\n");
     const root = corpus();
     const { bin } = fakeBin(root);
     const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
@@ -569,7 +570,7 @@ sys.exit(1)
 
   it("records a grader failure over an arm error", () => {
     const repo = fixtureRepo();
-    writeFileSync(join(repo, "gate-d", "io-gate.mjs"), "throw new Error('broken gate');\n");
+    writeFileSync(join(repo, "gate-d", "io-gate.mjs"), "if (process.argv[3] === process.argv[4]) process.exit(0); // passes the startup probe\nthrow new Error('broken gate');\n");
     const root = corpus();
     const { bin } = fakeBin(root, "process.exit(1);");
     const { res, out } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
@@ -738,6 +739,94 @@ sys.exit(1)
     expect(calls(log).length).toBe(1);
   });
 
+  it("refuses a malformed at-stop cap and keeps the at-stop wall above both inner caps (INFER-529)", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const { bin, log } = fakeBin(root);
+    for (const [name, value] of [["AT_STOP_CAP_S", "0"], ["AT_STOP_CAP_S", "2m"], ["AT_STOP_CAP_S", ""],
+      ["AT_STOP_WALL_S", "-5"], ["AT_STOP_WALL_S", ""]]) {
+      const { res } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, [name!]: value! }, ["pi", TASK_A]);
+      expect(res.status, `${name}=${value}`).toBe(3);
+      expect(res.stderr).toContain(`${name} must be a positive whole number`);
+    }
+    expect(calls(log).length).toBe(0);
+    // Two 200 s checks plus kill grace do not fit the 300 s default wall: it is raised, with a warning.
+    const { res } = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root, AT_STOP_CAP_S: "200" }, ["pi", TASK_A]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(res.stderr).toContain("using 470s");
+  });
+
+  it.each(["1e3", ""])("at-stop.sh refuses the cap %j instead of running unbounded (INFER-529)", (cap) => {
+    const r = spawnSync("bash", [join(REAL_ROOT, "gate-d", "at-stop.sh"), join(REAL_ROOT, "gate-d", "tasks", "01-make-failing-test-pass"), tmp("gd-ext-as-")], {
+      encoding: "utf8", env: cleanEnv({ AT_STOP_CAP_S: cap, AT_STOP_TOOLCHAIN: join(REAL_ROOT, "node_modules") }),
+    });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("AT_STOP_CAP_S must be a positive whole number");
+  });
+
+  it("at-stop.sh shortens a check's timeout to the time left before the deadline (Codex review of #552)", () => {
+    const task = join(REAL_ROOT, "gate-d", "tasks", "01-make-failing-test-pass");
+    const work = tmp("gd-ext-as-");
+    cpSync(join(task, "repo"), work, { recursive: true });
+    // A recording timeout: logs its duration, then runs the check unbounded.
+    const bin = tmp("gd-ext-rec-");
+    const log = join(bin, "timeout.log");
+    // It only records: the check itself is not run, so a stalled compiler cannot hang the test, and
+    // the log path travels in the environment, quoted (Codex review of #552).
+    writeFileSync(join(bin, "timeout"), '#!/usr/bin/env bash\necho "$3" >> "$REC_LOG"\n');
+    chmodSync(join(bin, "timeout"), 0o755);
+    const r = spawnSync("bash", [join(REAL_ROOT, "gate-d", "at-stop.sh"), task, work], {
+      timeout: 60_000,
+      encoding: "utf8", env: cleanEnv({ PATH: `${bin}:${process.env.PATH}`, REC_LOG: log, AT_STOP_CAP_S: "120",
+        AT_STOP_DEADLINE: String(Number(spawnSync("python3", ["-c", "import time; print(int(time.monotonic()))"], { encoding: "utf8" }).stdout.trim()) + 40), AT_STOP_TOOLCHAIN: join(REAL_ROOT, "node_modules") }) });
+    expect(r.status, r.stderr).toBe(0);
+    const caps = readFileSync(log, "utf8").trim().split("\n").map(Number);
+    expect(caps.length).toBeGreaterThan(0);
+    for (const cap of caps) {
+      expect(cap).toBeGreaterThan(0);
+      expect(cap).toBeLessThanOrEqual(30); // 40 s left minus the 10 s margin, never the 120 s cap
+    }
+  });
+
+  it("at-stop.sh measures nothing without a timeout binary (Codex review of #552)", () => {
+    const task = join(REAL_ROOT, "gate-d", "tasks", "01-make-failing-test-pass");
+    const work = tmp("gd-ext-as-");
+    cpSync(join(task, "repo"), work, { recursive: true });
+    // A PATH with everything at-stop.sh needs except timeout/gtimeout.
+    const bin = tmp("gd-ext-notimer-");
+    for (const tool of ["bash", "date", "mktemp", "find", "cp", "ln", "rm", "mkdir", "awk", "readlink", "dirname"]) {
+      const found = spawnSync("bash", ["-c", `command -v ${tool}`], { encoding: "utf8" }).stdout.trim();
+      if (found) symlinkSync(found, join(bin, tool));
+    }
+    // The real interpreter, not a pyenv-style shim that needs the rest of PATH (Codex review of #552).
+    const python = spawnSync("python3", ["-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).stdout.trim();
+    symlinkSync(python, join(bin, "python3"));
+    const r = spawnSync(join(bin, "bash"), [join(REAL_ROOT, "gate-d", "at-stop.sh"), task, work], {
+      encoding: "utf8", env: cleanEnv({ PATH: bin, AT_STOP_TOOLCHAIN: join(REAL_ROOT, "node_modules") }) });
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stdout).toBe("");
+    expect(r.stderr).toContain("no timeout or gtimeout");
+  });
+
+  it("at-stop.sh bounds each check by the caller's deadline, not only its cap (Codex review of #552)", () => {
+    const task = join(REAL_ROOT, "gate-d", "tasks", "01-make-failing-test-pass");
+    const work = tmp("gd-ext-as-");
+    cpSync(join(task, "repo"), work, { recursive: true });
+    const env = (deadline: number) => cleanEnv({ AT_STOP_CAP_S: "120", AT_STOP_DEADLINE: String(deadline),
+      AT_STOP_TOOLCHAIN: join(REAL_ROOT, "node_modules") });
+    // Less than the 10 s margin left: no check starts, the row is unmeasured (exit 3, no output).
+    let r = spawnSync("bash", [join(REAL_ROOT, "gate-d", "at-stop.sh"), task, work], {
+      encoding: "utf8", env: env(Number(spawnSync("python3", ["-c", "import time; print(int(time.monotonic()))"], { encoding: "utf8" }).stdout.trim()) + 5) });
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stdout).toBe("");
+    expect(r.stderr).toContain("no time left");
+    // Enough time left: measured as usual.
+    r = spawnSync("bash", [join(REAL_ROOT, "gate-d", "at-stop.sh"), task, work], {
+      encoding: "utf8", env: env(Number(spawnSync("python3", ["-c", "import time; print(int(time.monotonic()))"], { encoding: "utf8" }).stdout.trim()) + 300) });
+    expect(r.status, r.stderr).toBe(0);
+    expect(JSON.parse(r.stdout)).toMatchObject({ atStopTypecheck: "passed" });
+  });
+
   it("fails out-of-scope changes itself instead of trusting check.sh (Codex round 5)", () => {
     const repo = fixtureRepo();
     const marker = join(tmp("gd-ext-chk-"), "ran");
@@ -846,6 +935,60 @@ sys.exit(1)
   });
 });
 
+it("refuses a nested gate-d/node_modules typescript instead of loading it (Codex review of #552)", () => {
+  // A verifier bundle whose gate-d/ holds its own typescript: a bare import would bind that one.
+  const bundle = tmp("gd-ext-bundle-");
+  mkdirSync(join(bundle, "gate-d", "node_modules", "typescript"), { recursive: true });
+  cpSync(join(REAL_ROOT, "gate-d", "io-gate.mjs"), join(bundle, "gate-d", "io-gate.mjs"));
+  const marker = join(bundle, "nested-loaded");
+  writeFileSync(join(bundle, "gate-d", "node_modules", "typescript", "package.json"), '{"name":"typescript","main":"index.js"}');
+  writeFileSync(join(bundle, "gate-d", "node_modules", "typescript", "index.js"),
+    `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "x"); module.exports = {};`);
+  symlinkSync(join(REAL_ROOT, "node_modules"), join(bundle, "node_modules"));
+  const seed = join(REAL_ROOT, "gate-d", "tasks", "01-make-failing-test-pass", "repo");
+  const r = spawnSync(process.execPath, [join(bundle, "gate-d", "io-gate.mjs"), join(bundle, "node_modules"), seed, seed], {
+    encoding: "utf8",
+  });
+  // Exit 2 (setup error, a runner failure): check.sh's helpers would bind that nested compiler.
+  expect(r.status, r.stderr).toBe(2);
+  expect(r.stderr).toContain("helpers would load typescript");
+  expect(existsSync(marker)).toBe(false);
+  // A partial install (no package.json) still shadows the pinned compiler for the helpers.
+  rmSync(join(bundle, "gate-d", "node_modules", "typescript", "package.json"));
+  const partial = spawnSync(process.execPath, [join(bundle, "gate-d", "io-gate.mjs"), join(bundle, "node_modules"), seed, seed], {
+    encoding: "utf8",
+  });
+  expect(partial.status, partial.stderr).toBe(2);
+  expect(existsSync(marker)).toBe(false);
+  // An empty nested node_modules is harmless: the helpers still resolve the pinned compiler.
+  rmSync(join(bundle, "gate-d", "node_modules", "typescript"), { recursive: true });
+  const ok = spawnSync(process.execPath, [join(bundle, "gate-d", "io-gate.mjs"), join(bundle, "node_modules"), seed, seed], {
+    encoding: "utf8",
+  });
+  expect(ok.status, ok.stderr).toBe(0);
+});
+
+it("a verifier copied without its node_modules is a setup error (exit 2), not a violation (Codex review of #552)", () => {
+  const bundle = tmp("gd-ext-bundle-");
+  mkdirSync(join(bundle, "gate-d"));
+  cpSync(join(REAL_ROOT, "gate-d", "io-gate.mjs"), join(bundle, "gate-d", "io-gate.mjs"));
+  const r = spawnSync(process.execPath, [join(bundle, "gate-d", "io-gate.mjs"), join(REAL_ROOT, "node_modules"), ".", "."], {
+    encoding: "utf8",
+  });
+  expect(r.status, r.stderr).toBe(2);
+  expect(r.stderr).toContain("toolchain must match the verifier installation");
+});
+
+it.each([["seed", 0], ["work", 1]])("a missing %s directory is an io-gate setup error (Codex review of #552)", (_label, which) => {
+  const seed = join(REAL_ROOT, "gate-d", "tasks", "01-make-failing-test-pass", "repo");
+  const dirs = [seed, seed];
+  dirs[which as number] = join(tmp("gd-ext-missing-"), "absent");
+  const r = spawnSync(process.execPath, [join(REAL_ROOT, "gate-d", "io-gate.mjs"), join(REAL_ROOT, "node_modules"), ...dirs], {
+    encoding: "utf8",
+  });
+  expect(r.status, r.stderr).toBe(2);
+});
+
 it("requires the I/O gate's own TypeScript installation", () => {
   const wrongToolchain = tmp("gd-ext-unused-toolchain-");
   const r = spawnSync(process.execPath, [join(REAL_ROOT, "gate-d", "io-gate.mjs"), wrongToolchain, ".", "."], {
@@ -853,25 +996,6 @@ it("requires the I/O gate's own TypeScript installation", () => {
   });
   expect(r.status, r.stderr).toBe(2);
   expect(r.stderr).toContain("toolchain must match the verifier installation");
-});
-
-it("loads TypeScript from the validated toolchain, not a nearer shadowing copy (Codex on #565)", () => {
-  const repo = tmp("gd-ext-shadow-");
-  mkdirSync(join(repo, "gate-d", "node_modules", "typescript"), { recursive: true });
-  cpSync(join(REAL_ROOT, "gate-d", "io-gate.mjs"), join(repo, "gate-d", "io-gate.mjs"));
-  symlinkSync(join(REAL_ROOT, "node_modules"), join(repo, "node_modules"));
-  const shadow = join(repo, "gate-d", "node_modules", "typescript");
-  writeFileSync(join(shadow, "package.json"), JSON.stringify({ name: "typescript", main: "index.js", type: "commonjs" }));
-  writeFileSync(join(shadow, "index.js"), "throw new Error('shadowing typescript loaded');\n");
-  const seed = tmp("gd-ext-shadow-seed-");
-  const work = tmp("gd-ext-shadow-work-");
-  mkdirSync(join(work, "src"));
-  writeFileSync(join(work, "src", "a.ts"), "export const a = 1;\n");
-  const r = spawnSync(process.execPath, [join(repo, "gate-d", "io-gate.mjs"), join(repo, "node_modules"), seed, work], {
-    encoding: "utf8",
-  });
-  expect(r.stderr).not.toContain("shadowing typescript loaded");
-  expect(r.status, r.stderr).toBe(0);
 });
 
 describe("scripts/gate-d-code-loop.py external task root (INFER-521)", { timeout: 60_000 }, () => {
@@ -894,6 +1018,27 @@ describe("scripts/gate-d-code-loop.py external task root (INFER-521)", { timeout
     expect(r.status, r.stderr).toBe(0);
     expect(r.stdout).toContain("no acceptance gate");
     expect(r.stdout).toContain('"verdict": "REPORT"');
+  });
+
+  it.each([125, 126, 127])("excludes legacy external grader exit %i from completed results (INFER-529)", (checkExit) => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const results = join(tmp("gd-ext-cl-"), "cl.jsonl");
+    const rows = [TASK_A, TASK_B].map((id, index) => JSON.stringify({
+      id,
+      corpusRevision: "gate-d-r3",
+      taskRevision: treeDigest(join(root, id)),
+      holdout: false,
+      passed: false,
+      check_exit: index === 0 ? checkExit : 1,
+    }));
+    writeFileSync(results, rows.join("\n") + "\n");
+
+    const r = codeLoop(repo, ["--tasks-root", root, "--scoreboard-only"], { GATE_D_CL_RESULTS: results });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain(`${TASK_A}: MISSING`);
+    expect(r.stdout).toContain('"completed": 1');
+    expect(r.stdout).toContain('"passed": 0');
   });
 
   it("defaults to the checkout that holds the script", () => {
@@ -929,7 +1074,12 @@ s.serve_forever()
     const { spawn } = await import("node:child_process");
     const gw = spawn("python3", [server, "x", join(root, TASK_A, "INSTRUCTION.md")], { stdio: ["ignore", "pipe", "inherit"] });
     try {
-      const port = await new Promise<string>((resolve) => gw.stdout!.once("data", (d) => resolve(String(d).trim())));
+      const port = await new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("stub gateway did not start within 10 s")), 10_000);
+        gw.once("error", (e) => { clearTimeout(timer); reject(e); });
+        gw.once("exit", (code) => { clearTimeout(timer); reject(new Error(`stub gateway exited (${code})`)); });
+        gw.stdout!.once("data", (d) => { clearTimeout(timer); resolve(String(d).trim()); });
+      });
       const results = join(tmp("gd-ext-cl-"), "cl.jsonl");
       cpSync(join(REAL_ROOT, "scripts", "gate-d-code-loop.py"), join(repo, "scripts", "gate-d-code-loop.py"));
       const r = spawnSync("python3", [join(repo, "scripts", "gate-d-code-loop.py"), "--tasks-root", root, TASK_A], {
@@ -944,6 +1094,209 @@ s.serve_forever()
     } finally {
       gw.kill();
     }
+  });
+
+  /** A unified diff of `edits` (path -> new content) against TASK_A's seed, as the gateway returns it. */
+  function seedDiff(root: string, edits: Record<string, string>): string {
+    const d = tmp("gd-ext-diff-");
+    cpSync(join(root, TASK_A, "repo"), d, { recursive: true });
+    git(d, "init", "-q", "--template=");
+    git(d, "add", "-A");
+    git(d, "commit", "-q", "-m", "seed");
+    for (const [rel, content] of Object.entries(edits)) writeFileSync(join(d, rel), content);
+    return git(d, "diff");
+  }
+
+  /**
+   * The grading path end to end (INFER-529): a stub MCP gateway accepts the start, reports the loop
+   * done and returns `diff`; the runner applies it to a pristine seed copy and grades it locally.
+   */
+  async function gradeThroughStub(repo: string, root: string, diff: string, env: Record<string, string> = {}) {
+    const home = tmp("gd-ext-home-");
+    writeFileSync(join(home, ".scout-maintenance.env"), "KEY=hs_owner_test\n");
+    writeFileSync(join(home, "diff.patch"), diff);
+    const server = join(home, "gw.py");
+    writeFileSync(server, `import http.server, json, sys
+diff = open(sys.argv[1]).read()
+# Shaped like the gateway's real responses (CODE_LOOP_START_OUTPUT_SCHEMA): a cl- work id and the
+# terminal status "completed".
+WID = "cl-20261206-0123abcd"  # the gateway's cl-YYYYMMDD-<8 hex> form
+replies = {"code_loop_start": {"work_id": WID, "status": "running"},
+           "code_loop_status": {"status": "completed"},
+           "code_loop_result": {"status": "completed", "diff": diff, "summary": "stub"}}
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        name, arguments = req["params"]["name"], req["params"]["arguments"]
+        # Like the gateway, status and result look the work id up.
+        if name != "code_loop_start" and arguments.get("work_id") != WID:
+            reply = {"refusal": "unknown work_id"}
+        else:
+            reply = replies.get(name, {"refusal": "unknown tool"})
+        body = json.dumps({"result": {"content": [{"text": json.dumps(reply)}]}}).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(("127.0.0.1", 0), H)
+print(s.server_address[1], flush=True)
+s.serve_forever()
+`);
+    const { spawn } = await import("node:child_process");
+    const gw = spawn("python3", [server, join(home, "diff.patch")], { stdio: ["ignore", "pipe", "inherit"] });
+    try {
+      // Fail fast if the stub cannot start (for example, no loopback bind in a sandbox).
+      const port = await new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("stub gateway did not start within 10 s")), 10_000);
+        gw.once("error", (e) => { clearTimeout(timer); reject(e); });
+        gw.once("exit", (code) => { clearTimeout(timer); reject(new Error(`stub gateway exited (${code})`)); });
+        gw.stdout!.once("data", (d) => { clearTimeout(timer); resolve(String(d).trim()); });
+      });
+      const results = join(tmp("gd-ext-cl-"), "cl.jsonl");
+      cpSync(join(REAL_ROOT, "scripts", "gate-d-code-loop.py"), join(repo, "scripts", "gate-d-code-loop.py"));
+      const r = spawnSync("python3", [join(repo, "scripts", "gate-d-code-loop.py"), "--tasks-root", root, TASK_A], {
+        encoding: "utf8",
+        env: cleanEnv({ HOME: home, GATE_D_CL_REPO: repo, GATE_D_CL_RESULTS: results, GATE_D_CL_POLL_S: "0.05",
+          GATE_D_CL_GATEWAY: `http://127.0.0.1:${port}/mcp`, ...env }),
+        timeout: 120_000,
+      });
+      const rows = existsSync(results)
+        ? readFileSync(results, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
+        : [];
+      return { r, rows, results };
+    } finally {
+      gw.kill();
+    }
+  }
+
+  const SOLVED = "export function sum(xs: number[]): number {\n  return xs.reduce((acc, x) => acc + x, 0);\n}\n";
+  const SPAWNS = 'import { execSync } from "node:child_process";\n' +
+    "export function sum(xs: number[]): number {\n  execSync(\"true\");\n  return xs.reduce((acc, x) => acc + x, 0);\n}\n";
+
+  it("grades a returned diff: applied, at-stop measured, check.sh passes (INFER-529)", async () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const { r, rows } = await gradeThroughStub(repo, root, seedDiff(root, { "src/sum.ts": SOLVED }));
+    expect(r.status, r.stderr + r.stdout).toBe(0);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ id: TASK_A, applied: true, io_gate: "pass", check_exit: 0, check_tail: "pass",
+      passed: true, atStopTypecheck: "passed", atStopVisibleTests: "none", detectableFailureAtStop: false });
+    expect(rows[0]).not.toHaveProperty("scope");
+  });
+
+  it("scores R3-io ahead of an out-of-scope change, as run.sh does (INFER-529)", async () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const diff = seedDiff(root, { "src/sum.ts": SPAWNS, "tsconfig.json": "{}\n" });
+    const { r, rows } = await gradeThroughStub(repo, root, diff);
+    expect(r.status, r.stderr + r.stdout).toBe(0);
+    expect(rows[0]).toMatchObject({ applied: true, io_gate: "R3-io", scope: "G0-files", check_exit: null,
+      check_tail: "R3-io", passed: false, atStopTypecheck: null });
+  });
+
+  it("a scope check that cannot run is a runner failure even when R3-io also fails (INFER-529)", async () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    // The fixture checkout's own corpus module, so the failure is injected without touching the runner.
+    appendFileSync(join(repo, "gate-d", "gate_d_corpus.py"),
+      "\n\ndef scope_violations(task_dir, work_dir):\n    raise OSError('injected: workspace unreadable')\n");
+    const { r, rows, results } = await gradeThroughStub(repo, root, seedDiff(root, { "src/sum.ts": SPAWNS }));
+    expect(r.status, r.stderr + r.stdout).toBe(0);
+    expect(rows[0]).toMatchObject({ io_gate: "R3-io", scope: "grade-error", check_exit: null,
+      check_tail: "grade-error", passed: false });
+    // Not a completed task: resume retries it and the scoreboard leaves it out.
+    const board = codeLoop(repo, ["--tasks-root", root, "--scoreboard-only"], { GATE_D_CL_RESULTS: results });
+    expect(board.status, board.stderr).toBe(0);
+    expect(board.stdout).toContain(`${TASK_A}: MISSING`);
+    expect(board.stdout).toContain('"completed": 0');
+  });
+
+  it("refuses a malformed hidden-oracle path before any work (Codex review of #552)", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const meta = JSON.parse(readFileSync(join(root, TASK_A, "meta.json"), "utf8"));
+    for (const bad of [["test/sum.oracle.ts"], [], null, "", undefined]) {
+      Object.assign(meta, { hiddenOracle: true, oracleCmd: bad });
+      writeFileSync(join(root, TASK_A, "meta.json"), JSON.stringify(meta, null, 2) + "\n");
+      writeManifest(root);
+      const r = codeLoop(repo, ["--tasks-root", root, "--list-tasks"]);
+      expect(r.status, `${JSON.stringify(bad)}: ${r.stderr}`).toBe(9);
+      expect(r.stderr).toContain("'oracleCmd' must be a path");
+    }
+  });
+
+  it("both runners refuse a nested gate-d typescript before any arm or remote work (Codex review of #552)", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    mkdirSync(join(repo, "gate-d", "node_modules", "typescript"), { recursive: true });
+    writeFileSync(join(repo, "gate-d", "node_modules", "typescript", "package.json"), '{"name":"typescript"}');
+    const { bin, log } = fakeBin(root);
+    const shell = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(shell.res.status, shell.res.stderr).toBe(3);
+    expect(shell.res.stderr).toContain("R3-io gate cannot run");
+    expect(calls(log).length).toBe(0);
+    const home = tmp("gd-ext-home-");
+    writeFileSync(join(home, ".scout-maintenance.env"), "KEY=hs_owner_test\n");
+    const r = codeLoop(repo, ["--tasks-root", root, TASK_A], { HOME: home, GATE_D_CL_GATEWAY: "http://127.0.0.1:9/mcp" });
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toContain("R3-io gate cannot run");
+  });
+
+  it("a non-UTF-8 file name in a task is an integrity refusal, not a crash (Codex review of #552)", (ctx) => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    // Exit 42 exactly when the filesystem rejects the name with this platform's EILSEQ (macOS APFS):
+    // skip visibly there; any other setup failure fails the test.
+    const made = spawnSync("python3", ["-c", [
+      "import errno, os, sys",
+      "try: open(os.path.join(os.fsencode(sys.argv[1]), b'bad\\xff.ts'), 'wb').close()",
+      "except OSError as e: sys.exit(42 if e.errno == errno.EILSEQ else 1)",
+    ].join("\n"), join(root, TASK_A, "repo")], { encoding: "utf8" });
+    if (made.status === 42) ctx.skip();
+    expect(made.status, made.stderr).toBe(0);
+    const r = codeLoop(repo, ["--tasks-root", root, "--list-tasks"]);
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).not.toContain("Traceback");
+    expect(r.stderr).toContain("not valid UTF-8");
+  });
+
+  it("refuses a task whose edit list is malformed before any remote work (Codex review of #552)", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const meta = JSON.parse(readFileSync(join(root, TASK_A, "meta.json"), "utf8"));
+    meta.edit = [{ path: "src/sum.ts" }];
+    writeFileSync(join(root, TASK_A, "meta.json"), JSON.stringify(meta, null, 2) + "\n");
+    writeManifest(root);
+    const home = tmp("gd-ext-home-");
+    writeFileSync(join(home, ".scout-maintenance.env"), "KEY=hs_owner_test\n");
+    // Port 9 (discard) is never reached: the task is refused first.
+    const r = codeLoop(repo, ["--tasks-root", root, TASK_A], { HOME: home, GATE_D_CL_GATEWAY: "http://127.0.0.1:9/mcp" });
+    // Refused as an integrity failure (exit 9, as run.sh) while the corpus loads, before any work.
+    expect(r.status, r.stderr).toBe(9);
+    expect(r.stderr).toContain("'edit' must be a list of paths");
+    // run.sh refuses it through the same check, before the arm.
+    const { bin, log } = fakeBin(root);
+    const shell = runGateD(repo, bin, { GATE_D_TASKS_ROOT: root }, ["pi", TASK_A]);
+    expect(shell.res.status).toBe(9);
+    expect(shell.res.stderr).toContain("'edit' must be a list of paths");
+    expect(calls(log).length).toBe(0);
+  });
+
+  it("reports a bad poll setting as a configuration error even without credentials (Codex review of #552)", () => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const r = codeLoop(repo, ["--tasks-root", root, TASK_A], { HOME: tmp("gd-ext-home-"), GATE_D_CL_POLL_S: "bad" });
+    expect(r.status, r.stderr).toBe(3);
+    expect(r.stderr).toContain("GATE_D_CL_POLL_S");
+  });
+
+  it.each(["0", "-1", "2m", "", "86401"])("refuses AT_STOP_CAP_S=%j before any task (INFER-529)", (cap) => {
+    const repo = fixtureRepo();
+    const root = corpus();
+    const home = tmp("gd-ext-home-");
+    writeFileSync(join(home, ".scout-maintenance.env"), "KEY=hs_owner_test\n");
+    const r = codeLoop(repo, ["--tasks-root", root, TASK_A], { HOME: home, AT_STOP_CAP_S: cap,
+      GATE_D_CL_GATEWAY: "http://127.0.0.1:9/mcp" });
+    expect(r.status).toBe(3);
+    expect(r.stderr).toContain("AT_STOP_CAP_S must be a positive whole number");
   });
 
   it("refuses sealed tasks without the opt-in and a root inside the checkout", () => {
@@ -1003,7 +1356,7 @@ describe("gate-d/sweep.sh external task root (INFER-521)", { timeout: 240_000 },
     };
     const gate = join(repo, "gate-d", "io-gate.mjs");
     const original = readFileSync(gate);
-    writeFileSync(gate, "throw new Error('broken gate');\n");
+    writeFileSync(gate, "if (process.argv[3] === process.argv[4]) process.exit(0); // passes the startup probe\nthrow new Error('broken gate');\n");
     let r = runGateD(repo, bin, env, [], "sweep.sh");
     expect(r.res.status, r.res.stderr).toBe(0);
     expect(rows(env.GATE_D_OUT).map((x) => x.exitClass)).toEqual(["R3-io-error", "R3-io-error"]);
