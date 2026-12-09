@@ -276,13 +276,19 @@ stop_all() {
 exec 9<$ETC/lock || stop_all "lock file missing"
 flock -s -n 9 || exit 0
 $GATE || stop_all "egress gate failed"
-for scope in \$(systemctl list-units --plain --no-legend --all 'krutrok-session-*.scope' | awk '{print \$1}'); do
+scopes=\$(systemctl list-units --plain --no-legend --all 'krutrok-session-*.scope') || stop_all "cannot list session scopes"
+for scope in \$(awk '{print \$1}' <<<"\$scopes"); do
   owner=\${scope#krutrok-session-}; owner=\${owner%.scope}
   if [[ \$owner =~ ^[0-9]+\$ ]] && tr '\\0' ' ' <$PROC/\$owner/cmdline 2>/dev/null | grep -qF '$LAUNCHER'; then continue; fi
-  systemctl stop "\$scope" && echo "krutrok watchdog: stopped \$scope (its launcher is gone)" >&2
+  systemctl stop "\$scope" || stop_all "cannot stop \$scope"
+  echo "krutrok watchdog: stopped \$scope (its launcher is gone)" >&2
 done
-for pid in \$(pgrep -u "\$uid"); do
+pids=\$(pgrep -u "\$uid"); rc=\$?
+[ "\$rc" -le 1 ] || stop_all "pgrep failed (rc=\$rc)"
+for pid in \$pids; do
   grep -Eqx '0::/$SLICE/krutrok-session-(probe-)?[0-9]+\\.scope' $PROC/\$pid/cgroup 2>/dev/null && continue
+  # Re-check the owner right before the signal; a process that is gone is skipped.
+  awk -v u="\$uid" '\$1 == "Uid:" && \$2 == u {f = 1} END {exit !f}' $PROC/\$pid/status 2>/dev/null || continue
   kill -KILL "\$pid" 2>/dev/null && echo "krutrok watchdog: killed process \$pid outside a session" >&2
 done
 exit 0
@@ -372,6 +378,7 @@ lock_exclusive() {  # held until this script exits; the launcher holds it shared
 include_line() { printf 'include "%s"\n' "$ETC/egress.nft"; }
 
 edit_nftables_conf() {  # $1 = add|drop. Rewrites a copy, checks it parses, then replaces the file.
+  ! sudo test -L "$NFTCONF" || die "$NFTCONF is a symlink; refusing to replace it (add the include by hand)"
   sudo test -e "$NFTCONF" || return 0
   if [ "$1" = add ] && sudo grep -qxF "$(include_line)" "$NFTCONF"; then return 0; fi
   if [ "$1" = drop ] && ! sudo grep -qxF "$(include_line)" "$NFTCONF"; then return 0; fi
