@@ -401,18 +401,37 @@ describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
   });
 
   it("self-test fails when the probe runs outside a sandbox (negative control)", async () => {
-    const server = createServer().listen(0, "127.0.0.1");
-    await new Promise((ok) => server.once("listening", ok));
+    // The stub does not create mount namespaces. Keep the recursive socket scan inside its
+    // fixture, while leaving direct socket and tool probes running the same code.
+    const sandboxFind = join(T, "bin/find");
+    writeFileSync(sandboxFind, `#!/bin/bash
+if [ "$1" = / ]; then
+  shift
+  exec /usr/bin/find "$STUB_ROOT" "$@"
+fi
+exec /usr/bin/find "$@"
+`);
+    chmodSync(sandboxFind, 0o755);
+    const server = createServer((socket) => socket.destroy());
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
     const port = (server.address() as AddressInfo).port;
     conf({ PROBE_ADDRS: `'127.0.0.1:1 127.0.0.1:${port}'` });
-    const r = await new Promise<{ status: number | null; stdout: string; stderr: string }>((ok) => {
-      const c = spawn("bash", [join(DIR, "dispatch.sh"), "--self-test"], { env });
-      let stdout = "", stderr = "";
-      c.stdout.on("data", (d) => (stdout += d));
-      c.stderr.on("data", (d) => (stderr += d));
-      c.on("exit", (status) => ok({ status, stdout, stderr }));
-    });
-    server.close();
+    let r: { status: number | null; stdout: string; stderr: string };
+    try {
+      r = await new Promise<typeof r>((resolve, reject) => {
+        const c = spawn("bash", [join(DIR, "dispatch.sh"), "--self-test"], { env, timeout: 60_000 });
+        let stdout = "", stderr = "";
+        c.stdout.on("data", (d) => (stdout += d));
+        c.stderr.on("data", (d) => (stderr += d));
+        c.on("error", reject);
+        c.on("close", (status) => resolve({ status, stdout, stderr }));
+      });
+    } finally {
+      server.close();
+    }
     expect(r.stdout).toContain(`LEAK 127.0.0.1:${port} accepts connections`);
     expect(r.stdout).not.toContain("127.0.0.1:1 ");
     expect(r.status).not.toBe(0);
