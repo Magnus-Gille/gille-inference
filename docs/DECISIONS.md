@@ -269,7 +269,13 @@ rules as a forwarded request's:
   node-fetch resolved a deflate response only after its first body chunk (Codex round 2; kept under
   openai 6's undici, where it costs nothing). A non-HTTP(S) URL or a header name or raw value the
   transport would reject fails before dispatch is marked (Codex round 3). The wrapper copies the
-  SDK's headers entry by entry, because openai 6 passes a `Headers` instance.
+  SDK's headers entry by entry, because openai 6 passes a `Headers` instance. Under undici the body
+  goes as a one-shot stream, because fetch itself re-sends a replayable body on HTTP 421, and a URL
+  with credentials or a fetch "bad port" is refused before dispatch; TLS verification errors count
+  as unsent (Codex round 4, INFER-570). WHY NOT `undici.request` for leased calls: it would bypass
+  `createOpenAIClient`'s shared dispatcher and retry-after handling for one code path. The admin
+  warm-up sends its body the same way, both keep `Content-Length` (no chunked framing for the
+  backend), and `INVALID_PURPOSE` counts as a TLS pre-send failure (Codex round 1 on #568).
 - **Released when nothing was dispatched.** `startLeaseGuard(lease).settle()` (in `finally`)
   releases unless the transport marked dispatch. That covers a cancel after admission, a thrown
   setup step, a request the SDK could not build, and the code-loop deadline wrapper.

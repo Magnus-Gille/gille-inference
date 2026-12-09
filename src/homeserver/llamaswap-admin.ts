@@ -17,6 +17,7 @@
 import { loadConfig } from "./config.js";
 import { isLoopbackOrigin, portFromRunningRow } from "./residency-generation.js";
 import { dispatchHoldingLease } from "./host-memory-admission.js";
+import { oneShotBody } from "./one-shot-body.js";
 import {
   assertModelKey,
   assertGpu,
@@ -309,19 +310,22 @@ export async function loadModel(
     try {
       // Hold the start lease until llama-swap answers (INFER-556): an HTTP answer or a proven
       // pre-send failure releases it; a timeout or reset keeps it to its deadline.
+      // One warm-up POST per lease: neither a redirect nor a 421 may replay it (Codex round 2 on
+      // #562, round 1 on #568).
+      const once = oneShotBody(JSON.stringify({
+        model: modelKey,
+        messages: [{ role: "user", content: "." }],
+        max_tokens: 1,
+      }));
       const res = await dispatchHoldingLease(lease ?? null, () => fetchWithTimeout(
         `${origin}/v1/chat/completions`,
         {
           method: "POST",
-          // One warm-up POST per lease: a redirect would replay it (Codex round 2 on #562).
           redirect: "manual",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            model: modelKey,
-            messages: [{ role: "user", content: "." }],
-            max_tokens: 1,
-          }),
-        },
+          headers: { "content-type": "application/json", "content-length": once.contentLength },
+          body: once.body,
+          duplex: "half",
+        } as RequestInit,
         timeoutMs
       ));
       const durationMs = Date.now() - start;

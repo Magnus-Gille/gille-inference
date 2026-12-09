@@ -7,6 +7,7 @@ import type { LocalInferenceResult } from './local-client.js';
 import { currentTraceHeaders } from '../homeserver/tracing.js';
 import { lmStudioEffectiveSampling, warnTemperatureFloorOnce } from './sampling.js';
 import { failedBeforeSend, type StartLeaseHooks } from '../homeserver/host-memory-admission.js';
+import { oneShotBody } from '../homeserver/one-shot-body.js';
 
 /**
  * LM Studio inference client.
@@ -39,8 +40,11 @@ function createClient(lease?: StartLeaseHooks): OpenAI {
     client.fetchWithTimeout = async (url, init, ms, controller) => {
       // Checks that fail without a socket happen before dispatch is marked, so `settle()` releases
       // (Codex round 2 on #562): only HTTP(S), and headers a request can actually carry.
-      const protocol = new URL(String(url)).protocol;
-      if (protocol !== 'http:' && protocol !== 'https:') throw new Error(`unsupported backend URL scheme ${protocol}`);
+      const target = new URL(String(url));
+      if (target.protocol !== 'http:' && target.protocol !== 'https:') throw new Error(`unsupported backend URL scheme ${target.protocol}`);
+      // fetch refuses these without a socket, as errors that prove nothing by code (Codex round 4).
+      if (target.username !== '' || target.password !== '') throw new Error('backend URL must not carry credentials');
+      if (target.port !== '' && FETCH_BAD_PORTS.has(Number(target.port))) throw new Error('backend URL uses a port fetch blocks');
       // openai 6 hands over a Headers instance; copy every entry (a spread would drop them all).
       const headers: Record<string, string> = {};
       for (const [name, value] of new Headers(init?.headers as HeadersInit | undefined)) headers[name] = value;
@@ -53,11 +57,16 @@ function createClient(lease?: StartLeaseHooks): OpenAI {
         validateHeaderName(name);
         validateHeaderValue(name, value);
       }
+      // A body without a replayable source: fetch re-sends a replayable body on HTTP 421
+      // (misdirected request) by itself, whatever maxRetries says (Codex round 4 on #562).
+      const once = typeof init?.body === 'string' ? oneShotBody(init.body) : null;
+      if (once !== null) headers['content-length'] = once.contentLength;
       const leasedInit = {
         ...init,
         // One POST per lease: a redirect would replay it (Codex round 2 on #562).
         redirect: 'manual' as const,
         headers,
+        ...(once !== null ? { body: once.body, duplex: 'half' as const } : {}),
       };
       safeHook(() => lease.dispatched());
       let response: Awaited<ReturnType<typeof send>>;
@@ -73,6 +82,14 @@ function createClient(lease?: StartLeaseHooks): OpenAI {
   }
   return client;
 }
+
+/** Ports the fetch standard blocks (https://fetch.spec.whatwg.org/#bad-port). */
+const FETCH_BAD_PORTS: ReadonlySet<number> = new Set([
+  0, 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103,
+  104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513,
+  514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720,
+  1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+]);
 
 /** Check the LM Studio server is reachable and report the loaded model ids. */
 export async function listLmStudioModels(): Promise<string[]> {
