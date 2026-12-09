@@ -34,14 +34,16 @@ offloadable. Pushes the trend to Heimdall.
 - A real owner-tier API key already exists in the live keystore for the replay to have
   `owner_request_log` rows to sample from — this is just live traffic, no separate provisioning.
 
-> **Blocked until `INFER-563`:** with eligible rows, `gate-chat-replay.ts` (both the nightly wrapper
-> and the smoke command below) sends completions straight to llama-swap under at most the batch
-> GPU lease, so it can load a model during admitted traffic. Do not install or run it outside a
-> verified exclusive maintenance window ([ADR-010](./adr-010-m5-host-security-ownership.md)).
-> Rollout step for the owner: identify every enabled cron entry or timer that drives the backend
-> this way (this replay, and likewise the research sweep and harvest wrappers) and keep each one
-> paused until it uses gateway admission or holds the window through restoration (`INFER-563`).
-> A `--count-only` smoke run sends no request and stays allowed.
+> **Blocked until `INFER-563`:** with eligible rows, a non-`--count-only` `gate-chat-replay.ts`
+> run (including the nightly wrapper below) sends completions straight to llama-swap under at most
+> the batch GPU lease, so it can load a model during admitted traffic. Do not install or launch the
+> existing wrapper at all, not even during a maintenance window: its `gpu run` waits for the same
+> lease the window holds and can start right after the window closes. Its replacement must use
+> gateway admission or own one window through restoration
+> ([ADR-010](./adr-010-m5-host-security-ownership.md)). Rollout step for the owner: identify every
+> enabled cron entry or timer that drives the backend this way (this replay, and likewise the
+> research sweep and harvest wrappers) and keep each one paused until reconciled. The
+> `--count-only` smoke command below sends no request and stays allowed.
 
 ## On-box wrapper — `~/gate-chat-replay-nightly.sh`
 

@@ -33,7 +33,7 @@ This supervised unit is the **only** sanctioned Remote Control server on the M5.
 [ADR-010](./adr-010-m5-host-security-ownership.md).
 
 All invariants in `AGENTS.md` still apply: the serial GPU and its lease, controlled-evaluation
-envelopes, and "no production change without the owner's written yes".
+envelopes, and "no production change without the owner's explicit written confirmation".
 
 ## Installation (owner, one time)
 
@@ -71,7 +71,7 @@ Lessons from the first installation on the M5:
 # as the admin user
 sudo useradd --system --create-home --home-dir /home/claude-op --shell /bin/bash --user-group claude-op
 sudo chmod 750 /home/claude-op
-sudo -iu claude-op
+sudo -iu claude-op   # owner install/login only; start no agent session here
 
 # as claude-op
 curl -fsSL https://claude.ai/install.sh | bash
@@ -318,12 +318,12 @@ keep the server alive and hide the exit from systemd.
   `INFER-540`, not a separate host change. Because a new binary can interpret unchanged settings
   differently, re-run acceptance check 4 (and 5) against the updated binary after a restart and
   before resuming operator work; stop the unit if it fails. Because the unit restarts on its own
-  (`Restart=always`, boot), check before each operator session whether
-  `sudo -u claude-op /home/claude-op/.local/bin/claude --version` (the binary the unit starts)
-  differs from the version that last passed these checks; if it differs, restart the unit at a
-  session-safe moment so the running process is the new binary, then run the checks before
-  recording acceptance. If the lookup fails or no accepted version is recorded, block operator
-  work until the checks pass. Automatic detection (recording the accepted binary digest) is tracked in
+  (`Restart=always`, boot), compare before each operator session the identity of the binary the
+  unit runs, without executing it outside the unit
+  (`sudo sha256sum "$(sudo readlink -f /home/claude-op/.local/bin/claude)"`), with the digest that
+  last passed these checks. If it differs, restart the unit at a session-safe moment and run the
+  behavioural checks inside the unit before recording the new digest. If the lookup fails or no
+  accepted digest is recorded, block operator work until the checks pass. Automatic detection (recording the accepted binary digest) is tracked in
   `INFER-561`. Whether to pin the version between ticketed upgrades instead is an open
   decision tracked in `INFER-561`. Any other change to the unit, its settings or the account is a
   ticketed host change.

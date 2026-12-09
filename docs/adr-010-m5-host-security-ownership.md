@@ -56,8 +56,9 @@ operations tracker, not in this public repository.)
    with no network, no GPU and memory admission.
 
 4. **How a change lands.** As reviewed code in this repository (for example under `deploy/`), with
-   a runbook and an idempotent installer that verifies its own preconditions, installed by the
-   owner or inside an owner-approved controlled-evaluation envelope (`AGENTS.md`). Prerequisites
+   a runbook and an idempotent installer that verifies its own preconditions. Persistent changes
+   are installed by the owner; an owner-approved controlled-evaluation envelope (`AGENTS.md`)
+   covers only transient non-production units. Prerequisites
    that a runbook in this repository tells the owner to perform by hand (for example creating the
    service account before `deploy/claude-op/harden.sh` runs) count as reviewed when they are
    ticketed and run by the owner exactly as documented. That covers the documented procedure, not
