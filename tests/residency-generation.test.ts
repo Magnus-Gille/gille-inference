@@ -98,7 +98,9 @@ describe("eviction credit with a residency generation (INFER-557)", () => {
     modelReclaimBytes: new Map([["r", 30 * GIB]]),
     reserveBytes: 10 * GIB,
     retryAfterSeconds: 30,
+    residencyGeneration: "procfs",
   };
+  const off: HostMemoryAdmissionConfig = { ...conf, residencyGeneration: "off" };
   function setup(generations: Array<Map<number, string | null> | Error> | undefined, rows = [{ model: "r", state: "ready", ttlSeconds: null, port: 9001 }], availableGib = 60) {
     const logs: Record<string, unknown>[] = [];
     let call = 0;
@@ -153,7 +155,7 @@ describe("eviction credit with a residency generation (INFER-557)", () => {
 
   it("without a generation source the decision is unchanged and logs no generation fields", async () => {
     const s = setup(undefined);
-    const out = await admitHostMemoryWithLease(conf, "b", s.deps);
+    const out = await admitHostMemoryWithLease(off, "b", s.deps);
     expect(out.rejection).toBeNull();
     expect(s.logs[0]).not.toHaveProperty("creditGeneration");
     out.lease?.release();
@@ -228,7 +230,7 @@ describe("eviction credit with a residency generation (INFER-557)", () => {
       { model: "r", state: "ready", ttlSeconds: null, port: 9001 },
       { model: "r", state: "ready", ttlSeconds: null, port: 9001 },
     ]);
-    const out = await admitHostMemoryWithLease(conf, "b", s.deps);
+    const out = await admitHostMemoryWithLease(off, "b", s.deps);
     expect(s.logs[0]).toMatchObject({ evictionCreditBytes: 60 * GIB });
     out.lease?.release();
   });
@@ -272,7 +274,7 @@ describe("eviction credit with a residency generation (INFER-557)", () => {
 
   it("a configured procfs generation without a reader earns no credit", async () => {
     const s = setup(undefined);
-    const out = await admitHostMemoryWithLease({ ...conf, residencyGeneration: "procfs" }, "b", s.deps);
+    const out = await admitHostMemoryWithLease(conf, "b", s.deps);
     expect(out.rejection).toMatchObject({ reason: "insufficient_memory" });
     expect(s.logs[0]).toMatchObject({ creditGeneration: "unavailable", evictionCreditBytes: 0 });
   });
@@ -332,6 +334,29 @@ describe("eviction credit with a residency generation (INFER-557)", () => {
       else process.env["LLAMASWAP_BASE_URL"] = saved;
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it("an injected reader never overrides residencyGeneration off", async () => {
+    const s = setup([g("boot:10:100")]);
+    const out = await admitHostMemoryWithLease(off, "b", s.deps);
+    expect(s.readGenerations).not.toHaveBeenCalled();
+    expect(out.rejection).toBeNull();
+    expect(s.logs[0]).not.toHaveProperty("creditGeneration");
+    out.lease?.release();
+  });
+
+  it("a forced reload whose middle snapshot shares the port still debits a proven port change", async () => {
+    const s = setup([g("boot:10:100"), g("boot:10:100")], undefined, 90);
+    let call = 0;
+    s.deps.getRunning = vi.fn(async () => {
+      const n = call++;
+      if (n === 0) return [{ model: "r", state: "ready", ttlSeconds: null, port: 9001 }];
+      if (n === 1) return [{ model: "r", state: "ready", ttlSeconds: null, port: 9001 }, { model: "b", state: "ready", ttlSeconds: null, port: 9001 }];
+      return [{ model: "r", state: "ready", ttlSeconds: null, port: 9002 }];
+    });
+    const admit = createModelStartAdmission(conf, s.deps);
+    await expect(admit("b", { forceStart: true })).rejects.toThrow();
+    expect(s.logs[0]).toMatchObject({ creditGeneration: "changed", projectedAvailableBytes: 60 * GIB });
   });
 
   it("binds rows to local processes only for a local llama-swap", () => {

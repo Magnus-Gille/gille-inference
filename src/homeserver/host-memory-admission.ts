@@ -832,9 +832,10 @@ export async function admitHostMemoryWithLease(
       // eats into the time kept for the mandatory memory read and revalidation (Codex round 1 on #564).
       // A configured procfs generation always demands proof: a caller that wires no reader gets an
       // unavailable generation, never the unproven pre-INFER-557 behaviour (Codex on the #564 merge).
-      const readGenerations = deps.readGenerations ?? (config.residencyGeneration === "procfs"
-        ? async (): Promise<Map<number, string | null>> => { throw new Error("residency generation reader not wired"); }
-        : undefined);
+      // The config alone decides: an injected reader never overrides an explicit or default `off`
+      // (Codex check of c0d45ef on #564).
+      const readGenerations = config.residencyGeneration !== "procfs" ? undefined
+        : deps.readGenerations ?? (async (): Promise<Map<number, string | null>> => { throw new Error("residency generation reader not wired"); });
       let generationsBefore: Map<number, string | null> | null = null;
       let generationSnapshot: RunningSnapshotEntry[] | null = null;
       const heldModels = new Set(leases.map((lease) => lease.model));
