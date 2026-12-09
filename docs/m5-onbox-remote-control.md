@@ -317,7 +317,11 @@ keep the server alive and hide the exit from systemd.
   These vendor self-updates of the agent binary are part of the installed contract accepted under
   `INFER-540`, not a separate host change. Because a new binary can interpret unchanged settings
   differently, re-run acceptance check 4 (and 5) against the updated binary after a restart and
-  before resuming operator work; stop the unit if it fails. Whether to pin the version between ticketed upgrades instead is an open
+  before resuming operator work; stop the unit if it fails. Because the unit restarts on its own
+  (`Restart=always`, boot), check before each operator session whether
+  `~/.local/bin/claude --version` differs from the version that last passed these checks, and if
+  so run them first. Automatic detection (recording the accepted binary digest) is tracked in
+  `INFER-561`. Whether to pin the version between ticketed upgrades instead is an open
   decision tracked in `INFER-561`. Any other change to the unit, its settings or the account is a
   ticketed host change.
 - **Re-login:** when the subscription login expires, run `~/.local/bin/claude auth login` as
