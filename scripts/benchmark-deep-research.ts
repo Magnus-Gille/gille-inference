@@ -14,6 +14,7 @@
  */
 
 import OpenAI from "openai";
+import { createOpenAIClient } from "../src/runner/openai-client.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -56,7 +57,9 @@ const DIMENSIONS = ["factual_accuracy", "depth_coverage", "citation_quality", "c
 const SYSTEMS = ["A_local", "B_claude", "C_perplexity"] as const;
 type SystemId = (typeof SYSTEMS)[number];
 
-const or = new OpenAI({ baseURL: "https://openrouter.ai/api/v1", apiKey: KEY, timeout: 900_000, maxRetries: 2 });
+// Built on first use, after main() has checked OPENROUTER_API_KEY (openai 6 throws on an empty key).
+let orClient: ReturnType<typeof createOpenAIClient> | undefined;
+const or = () => (orClient ??= createOpenAIClient({ baseURL: "https://openrouter.ai/api/v1", apiKey: KEY, timeout: 900_000, maxRetries: 2 }));
 
 function baseConfig(): DeepResearchConfig {
   return {
@@ -140,7 +143,7 @@ async function runHarness(
 async function runPerplexity(query: string): Promise<RunOut> {
   const t0 = Date.now();
   try {
-    const resp = await or.chat.completions.create({
+    const resp = await or().chat.completions.create({
       model: PERPLEXITY,
       messages: [
         { role: "user", content: `${query}\n\nWrite a thorough, well-structured research report with inline source citations.` },
@@ -182,7 +185,7 @@ async function judge(
     `Respond ONLY with JSON keyed by the report label, e.g. ` +
     `{"${presented[0]!.label}":{"factual_accuracy":4,"depth_coverage":3,"citation_quality":5,"coherence":4,"usefulness":4,"rank":2,"note":"one-line rationale"}, ...}`;
   try {
-    const resp = await or.chat.completions.create({
+    const resp = await or().chat.completions.create({
       model: judgeModel,
       messages: [{ role: "user", content: prompt }],
       max_tokens: 2000,

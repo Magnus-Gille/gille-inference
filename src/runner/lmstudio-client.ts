@@ -1,8 +1,11 @@
 import OpenAI from 'openai';
+import { createOpenAIClient } from './openai-client.js';
 import { performance } from 'node:perf_hooks';
+import { validateHeaderName, validateHeaderValue } from 'node:http';
 import type { InferenceOptions } from './openrouter-client.js';
 import type { LocalInferenceResult } from './local-client.js';
 import { currentTraceHeaders } from '../homeserver/tracing.js';
+import { failedBeforeSend, type StartLeaseHooks } from '../homeserver/host-memory-admission.js';
 
 /**
  * LM Studio inference client.
@@ -20,11 +23,54 @@ function getBaseUrl(): string {
   return process.env['LMSTUDIO_BASE_URL'] ?? DEFAULT_BASE_URL;
 }
 
-function createClient(): OpenAI {
-  return new OpenAI({
+function createClient(lease?: StartLeaseHooks): OpenAI {
+  const client = createOpenAIClient({
     baseURL: getBaseUrl(),
-    apiKey: process.env['LMSTUDIO_API_KEY'] ?? 'lm-studio', // LM Studio ignores the key
+    apiKey: process.env['LMSTUDIO_API_KEY'] || 'lm-studio', // LM Studio ignores the key
+    // A leased call makes one attempt: an answer to a retry says nothing about an earlier attempt
+    // that may have reached llama-swap (Codex round 1 on #562). Explicit callers re-admit per retry.
+    ...(lease === undefined ? {} : { maxRetries: 0 }),
   });
+  if (lease !== undefined) {
+    // Report dispatch and answer at the transport, so the SDK's request construction and its read
+    // of an error body cannot shift them. fetchWithTimeout resolves when the headers arrive.
+    const send = client.fetchWithTimeout.bind(client);
+    client.fetchWithTimeout = async (url, init, ms, controller) => {
+      // Checks that fail without a socket happen before dispatch is marked, so `settle()` releases
+      // (Codex round 2 on #562): only HTTP(S), and headers a request can actually carry.
+      const protocol = new URL(String(url)).protocol;
+      if (protocol !== 'http:' && protocol !== 'https:') throw new Error(`unsupported backend URL scheme ${protocol}`);
+      // openai 6 hands over a Headers instance; copy every entry (a spread would drop them all).
+      const headers: Record<string, string> = {};
+      for (const [name, value] of new Headers(init?.headers as HeadersInit | undefined)) headers[name] = value;
+      // An uncompressed answer is visible at its headers, whatever the transport.
+      headers['accept-encoding'] = 'identity';
+      // Validate the exact names and values the transport will send, so a request it would reject
+      // without a socket is never marked dispatched (Codex round 3 on #562, found with openai 4 and
+      // node-fetch; openai 6 already normalises through Headers, so this is a defensive check).
+      for (const [name, value] of Object.entries(headers)) {
+        validateHeaderName(name);
+        validateHeaderValue(name, value);
+      }
+      const leasedInit = {
+        ...init,
+        // One POST per lease: a redirect would replay it (Codex round 2 on #562).
+        redirect: 'manual' as const,
+        headers,
+      };
+      safeHook(() => lease.dispatched());
+      let response: Awaited<ReturnType<typeof send>>;
+      try {
+        response = await send(url, leasedInit as typeof init, ms, controller);
+      } catch (err) {
+        if (failedBeforeSend(err)) safeHook(() => lease.answered());
+        throw err;
+      }
+      safeHook(() => lease.answered());
+      return response;
+    };
+  }
+  return client;
 }
 
 /** Check the LM Studio server is reachable and report the loaded model ids. */
@@ -41,10 +87,25 @@ export async function listLmStudioModels(): Promise<string[]> {
   }
 }
 
+/** Never lets a lease hook failure change the inference result. */
+function safeHook(hook: () => void): void {
+  try { hook(); } catch { /* a lease hook must not fail the call */ }
+}
+
 export async function runLmStudioInference(
   modelId: string,
   prompt: string,
-  options: InferenceOptions & { signal?: AbortSignal } = {}
+  options: InferenceOptions & {
+    signal?: AbortSignal;
+    /**
+     * Start-lease hooks (INFER-556). When given, the call makes exactly one HTTP attempt (no SDK
+     * retries), marks dispatch immediately before the request leaves, and reports the answer when
+     * the response headers arrive (any status, before the body is read) or when the attempt failed
+     * before anything was sent. A connection that fails after sending stays ambiguous: the lease
+     * is then kept to its deadline.
+     */
+    startLease?: StartLeaseHooks;
+  } = {}
 ): Promise<LocalInferenceResult> {
   const { systemPrompt, maxTokens = 4096, temperature = 0.0, responseFormat } = options;
   // Sampler floor for reasoning/MoE models: greedy decoding (temp 0) sends models
@@ -55,7 +116,7 @@ export async function runLmStudioInference(
   const minP = options.minP;
   const effectiveTemp = temperature <= 0 ? 0.6 : temperature;
 
-  const client = createClient();
+  const client = createClient(options.startLease);
 
   const messages: OpenAI.Chat.ChatCompletionMessageParam[] = [];
   if (systemPrompt) {

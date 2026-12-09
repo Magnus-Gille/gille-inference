@@ -34,6 +34,19 @@ offloadable. Pushes the trend to Heimdall.
 - A real owner-tier API key already exists in the live keystore for the replay to have
   `owner_request_log` rows to sample from — this is just live traffic, no separate provisioning.
 
+> **Blocked until `INFER-563`:** with eligible rows, a non-`--count-only` `gate-chat-replay.ts`
+> run (including the nightly wrapper below) sends completions straight to llama-swap under at most
+> the batch GPU lease, so it can load a model during admitted traffic. Do not install or launch the
+> existing wrapper at all, not even during a maintenance window: its `gpu run` waits for the same
+> lease the window holds and can start right after the window closes. Its replacement must use
+> gateway admission or own one window through restoration
+> ([ADR-010](./adr-010-m5-host-security-ownership.md)). Rollout step for the owner: identify every
+> enabled cron entry or timer that drives the backend this way (this replay, and likewise the
+> research sweep and harvest wrappers) and keep each one paused until reconciled. Pausing stops only
+> future launches: before declaring the pause complete, also confirm that no affected wrapper is
+> still running or waiting for the GPU lease, and stop any that is. The
+> `--count-only` smoke command below sends no request and stays allowed.
+
 ## On-box wrapper — `~/gate-chat-replay-nightly.sh`
 
 Verbatim from the box (2026-07-01) — this file lives directly in `/home/inference/`, NOT inside
@@ -92,8 +105,9 @@ Off-peak, ahead of the two weekly jobs (which run Sundays only):
 ## First-run / smoke test
 
 ```bash
-# From the deploy dir on the box — dry, no GPU lease, no Heimdall push, prints to stdout:
-cd /srv/gille-inference && npx tsx scripts/gate-chat-replay.ts --n 10 --recent 24h
+# From the live deploy dir (see deploy/README.md "Live deployment"), with EVAL_DB_PATH pointing at
+# the approved read-only database — no backend request, no GPU lease, no Heimdall push:
+npx tsx scripts/gate-chat-replay.ts --n 10 --recent 24h --count-only
 # Panels dry-run (prints the Heimdall envelope without POSTing):
 npx tsx scripts/post-offloadability-panel.ts --trend-jsonl data/gate-chat-replay-trend.jsonl --dry-run
 ```

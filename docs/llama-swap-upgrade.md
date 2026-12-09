@@ -212,6 +212,12 @@ dependency closure. Any such need requires a new approval and a new runbook.
 
 ## Apply and verify
 
+**Blocked until `INFER-563`:** live apply and rollback stop and start the backend; an idle check
+does not fence new requests, and restart propagation can destroy the gateway's process-local
+fence. Do not run them until a verified exclusive maintenance window survives the full operation
+([ADR-010](./adr-010-m5-host-security-ownership.md), `AGENTS.md`). Artifact and compatibility
+checks stay allowed.
+
 Using the approved operator procedure:
 
 1. Recheck the baseline, dependency impact inventory, precise propagation set,

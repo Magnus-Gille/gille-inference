@@ -26,6 +26,11 @@ ssh m5 'pip install --user ddgs'        # free, no API key; scripts/ddgs_search.
 #   READER_PROVIDER=jina        # https://r.jina.ai — HTTP, no install (trafilatura would need one)
 ```
 
+**Blocked until `INFER-563`:** the verify command and the on-box wrapper/cron below send research
+traffic straight to llama-swap `:8091` around gateway admission. Do not run or install them until
+reconciled ([ADR-010](./adr-010-m5-host-security-ownership.md), `AGENTS.md`); keep an installed
+cron entry paused.
+
 Verify: `ssh m5 'cd /srv/gille-inference && RESEARCH_GATEWAY_URL=http://127.0.0.1:8091/v1 \
   npx tsx src/homeserver/deep-research-cli.ts run --query "llama.cpp speculative decoding 2026" \
   --depth quick --brain local'` should write `data/research/<slug>/report.md`.
