@@ -6,6 +6,7 @@ import type { InferenceOptions } from './openrouter-client.js';
 import type { LocalInferenceResult } from './local-client.js';
 import { currentTraceHeaders } from '../homeserver/tracing.js';
 import { failedBeforeSend, type StartLeaseHooks } from '../homeserver/host-memory-admission.js';
+import { oneShotBody } from '../homeserver/one-shot-body.js';
 
 /**
  * LM Studio inference client.
@@ -55,14 +56,16 @@ function createClient(lease?: StartLeaseHooks): OpenAI {
         validateHeaderName(name);
         validateHeaderValue(name, value);
       }
+      // A body without a replayable source: fetch re-sends a replayable body on HTTP 421
+      // (misdirected request) by itself, whatever maxRetries says (Codex round 4 on #562).
+      const once = typeof init?.body === 'string' ? oneShotBody(init.body) : null;
+      if (once !== null) headers['content-length'] = once.contentLength;
       const leasedInit = {
         ...init,
         // One POST per lease: a redirect would replay it (Codex round 2 on #562).
         redirect: 'manual' as const,
         headers,
-        // A body without a replayable source: fetch re-sends a replayable body on HTTP 421
-        // (misdirected request) by itself, whatever maxRetries says (Codex round 4 on #562).
-        ...(typeof init?.body === 'string' ? { body: oneShotBody(init.body) } : {}),
+        ...(once !== null ? { body: once.body, duplex: 'half' as const } : {}),
       };
       safeHook(() => lease.dispatched());
       let response: Awaited<ReturnType<typeof send>>;
@@ -86,16 +89,6 @@ const FETCH_BAD_PORTS: ReadonlySet<number> = new Set([
   514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720,
   1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
 ]);
-
-function oneShotBody(text: string): ReadableStream<Uint8Array> {
-  const bytes = new TextEncoder().encode(text);
-  return new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(bytes);
-      controller.close();
-    },
-  });
-}
 
 /** Check the LM Studio server is reachable and report the loaded model ids. */
 export async function listLmStudioModels(): Promise<string[]> {

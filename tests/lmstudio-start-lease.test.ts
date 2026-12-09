@@ -161,8 +161,10 @@ describe("runLmStudioInference start lease", () => {
   it("a 421 answer is not replayed: one POST per lease", async () => {
     let posts = 0;
     let body = "";
+    let contentLength: string | undefined;
     await serve((req, res) => {
       posts += 1;
+      contentLength = req.headers["content-length"];
       req.setEncoding("utf8");
       req.on("data", (chunk: string) => { body += chunk; });
       req.on("end", () => { res.writeHead(421, { "content-type": "application/json" }); res.end("{}"); });
@@ -172,6 +174,8 @@ describe("runLmStudioInference start lease", () => {
     expect(r.ok).toBe(false);
     expect(posts).toBe(1);
     expect(JSON.parse(body)).toMatchObject({ model: "m" });
+    // Same framing as a string body: no chunked transfer-encoding for the backend to handle.
+    expect(contentLength).toBe(String(Buffer.byteLength(body)));
     expect(h.events).toEqual(["dispatched", "answered"]);
   });
 

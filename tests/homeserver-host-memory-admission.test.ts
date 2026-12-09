@@ -983,9 +983,11 @@ describe("start leases (INFER-352, ADR-008)", () => {
 
   it("a TLS verification failure is proven not sent", async () => {
     const registry = new StartLeaseRegistry();
-    const tls = Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("self-signed"), { code: "DEPTH_ZERO_SELF_SIGNED_CERT" }) });
-    await expect(dispatchHoldingLease(registry.acquire("a", 60_000), async () => { throw tls; })).rejects.toThrow("fetch failed");
-    expect(registry.size).toBe(0);
+    for (const code of ["DEPTH_ZERO_SELF_SIGNED_CERT", "INVALID_PURPOSE"]) {
+      const tls = Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("tls"), { code }) });
+      await expect(dispatchHoldingLease(registry.acquire("a", 60_000), async () => { throw tls; })).rejects.toThrow("fetch failed");
+      expect(registry.size).toBe(0);
+    }
   });
 
   it("dispatchHoldingLease releases only when every nested or aggregated failure is proven not sent", async () => {
