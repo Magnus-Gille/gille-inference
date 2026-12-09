@@ -1,0 +1,521 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import {
+  GATE_B_LIMITS,
+  analyseGateB,
+  buildGateBPlan,
+  errorText,
+  gateBStatusLine,
+  within,
+  parseHostSample,
+  renderGateB,
+  runGateB,
+  type GateBDeps,
+  type HostSample,
+  type LoadResult,
+  type ProtectedUnitState,
+} from "../src/homeserver/gate-b-calibration.js";
+import {
+  CLEANUP_RESERVE_S,
+  assertFixedOrigins,
+  assertKeyShape,
+  boundFetch,
+  envFileValue,
+  gatewayOriginFromEnv,
+  windowChecker,
+  parsePairs,
+  parseRunning,
+  residentToRestore,
+  windowTtlSeconds,
+} from "../scripts/gate-b-calibration.js";
+
+const GIB = 1024 ** 3;
+const BIG = ["qwen3-coder-next-80b", "gpt-oss-120b", "qwen35-122b-a10b"];
+
+describe("buildGateBPlan", () => {
+  it("orders unbudgeted models, five cycles per big model, then pairs", () => {
+    const plan = buildGateBPlan({
+      roster: [...BIG, "mellum", "new-model"],
+      budgeted: new Set([...BIG, "mellum"]),
+      pairs: [["gpt-oss-120b", "qwen35-122b-a10b"]],
+    });
+    expect(plan.unbudgeted).toEqual(["new-model"]);
+    expect(plan.steps[0]).toEqual({ kind: "unbudgeted", model: "new-model" });
+    expect(plan.steps.filter((s) => s.kind === "cycle")).toHaveLength(15);
+    expect(plan.steps.at(-1)).toEqual({ kind: "pair", model: "gpt-oss-120b", partner: "qwen35-122b-a10b" });
+    expect(plan.loads).toBe(1 + 15 + 2);
+    // One load is reserved for restoring the opening resident.
+    const exactly39 = Array.from({ length: 22 }, (_, i) => `m${i}`);
+    expect(buildGateBPlan({ roster: [...BIG, ...exactly39.slice(0, 20)], budgeted: new Set(BIG), pairs: [["gpt-oss-120b", "qwen35-122b-a10b"], ["gpt-oss-120b", "qwen35-122b-a10b"]] }).loads).toBe(39);
+    expect(() => buildGateBPlan({ roster: [...BIG, ...exactly39.slice(0, 21)], budgeted: new Set(BIG), pairs: [["gpt-oss-120b", "qwen35-122b-a10b"], ["gpt-oss-120b", "qwen35-122b-a10b"]] })).toThrow(/39 plus one restoration/);
+  });
+
+  it("fails closed outside the roster or the envelope", () => {
+    expect(() => buildGateBPlan({ roster: ["mellum"], budgeted: new Set() })).toThrow(/not in the live roster/);
+    expect(() => buildGateBPlan({ roster: BIG, budgeted: new Set(BIG), pairs: [["gpt-oss-120b", "nope"]] })).toThrow(/pair/);
+    expect(() => buildGateBPlan({ roster: BIG, budgeted: new Set(BIG), pairs: [["gpt-oss-120b", "gpt-oss-120b"]] })).toThrow(/two different/);
+    const seven = Array.from({ length: 7 }, () => ["gpt-oss-120b", "qwen35-122b-a10b"] as [string, string]);
+    expect(() => buildGateBPlan({ roster: BIG, budgeted: new Set(BIG), pairs: seven })).toThrow(/at most 6/);
+    const many = Array.from({ length: 30 }, (_, i) => `m${i}`);
+    expect(() => buildGateBPlan({ roster: [...BIG, ...many], budgeted: new Set(BIG) })).toThrow(/envelope allows 39/);
+    expect(() => buildGateBPlan({ roster: [...BIG, "bad id"], budgeted: new Set(BIG) })).toThrow(/unexpected shape/);
+  });
+});
+
+describe("parseHostSample", () => {
+  it("subtracts CmaFree and reads PSI and oom_kill", () => {
+    const s = parseHostSample(5, "MemTotal: 100 kB\nMemAvailable:   2048 kB\nCmaFree:  1024 kB\n", "some avg10=1.00\nfull avg10=0.50 avg60=0\n", "pgfault 1\noom_kill 3\n", 7);
+    expect(s).toEqual({ t: 5, usableBytes: 1024 * 1024, memAvailableBytes: 2048 * 1024, gttUsedBytes: 7, psiFullAvg10: 0.5, oomKill: 3 });
+    expect(parseHostSample(0, "MemAvailable: 1 kB\n", null, null, null).oomKill).toBeNull();
+    expect(() => parseHostSample(0, "MemTotal: 1 kB\n", null, null, null)).toThrow(/MemAvailable/);
+  });
+});
+
+describe("analyseGateB", () => {
+  it("applies the gate A rule; reclaim is settled-before to settled-after, pairs stay out", () => {
+    const base = { startedAt: "", loadMs: 1, status: 200, ok: true, maxGttUsedBytes: 30 * GIB, maxPsiFullAvg10: 0 };
+    const results: LoadResult[] = [
+      { ...base, step: { kind: "cycle", model: "a", cycle: 1 }, model: "a", baselineUsableBytes: 100 * GIB, minUsableBytes: 70 * GIB, settledUsableBytes: 80 * GIB, afterUnloadUsableBytes: 99 * GIB },
+      { ...base, step: { kind: "cycle", model: "a", cycle: 2 }, model: "a", baselineUsableBytes: 100 * GIB, minUsableBytes: 75 * GIB, settledUsableBytes: 79 * GIB, afterUnloadUsableBytes: 100 * GIB },
+      { ...base, step: { kind: "cycle", model: "a", cycle: 3 }, model: "a", ok: false, status: 500, baselineUsableBytes: 100 * GIB, minUsableBytes: 0, settledUsableBytes: null, afterUnloadUsableBytes: null },
+      { ...base, step: { kind: "pair", model: "a", partner: "b" }, model: "a", baselineUsableBytes: 100 * GIB, minUsableBytes: 1 * GIB, settledUsableBytes: null, afterUnloadUsableBytes: null, partner: { model: "b", status: 200, ok: true, loadMs: 1500, firstEvicted: true } },
+    ];
+    const [a] = analyseGateB(results);
+    expect(a).toMatchObject({ model: "a", loads: 2, maxDropGiB: 30, minReclaimGiB: 19, proposedPeakGiB: Math.ceil(30 + 4.5), proposedReclaimGiB: Math.floor(0.85 * 19), maxGttGiB: 30 });
+    const md = renderGateB(analyseGateB(results), "Run completed.", results);
+    expect(md).toContain("| a | 2 | 30 | 19 | 35 | 16 | 30 |");
+    expect(md).toContain("| a -> b | 200 | 1.5 | yes |");
+  });
+});
+
+interface HostOpts {
+  /** Extra usable-memory drop while a load is in flight. */
+  startupBytes?: number;
+  settledBytes?: number;
+  oomAt?: number;
+  /** Make a model appear at this time without a request. */
+  strayAt?: { t: number; model: string };
+  protectedChangeAt?: number;
+  windowLostAt?: number;
+  writeFailsAt?: number;
+  warmFails?: { model: string; status?: number; bodyError?: boolean };
+  /** OOM only while this model loads (for restoration). */
+  oomWhileLoading?: string;
+  noEvict?: boolean;
+  /** The window GET fails with a transport error from this time. */
+  windowErrorAt?: number;
+  /** Usable memory reported after this time (overrides the model). */
+  usableAfter?: { t: number; bytes: number };
+  /** The restored model silently exits once the run's work is done. */
+  exitAfterRestore?: string;
+  /** oom_kill rises on this readSample call (1-based). */
+  oomOnSample?: number;
+  /** Usable memory reads 7 GiB once this many unloads happened. */
+  lowAfterUnloads?: number;
+  /** warm resolves this much later than its own 1 s (event-loop delay). */
+  warmDelayMs?: number;
+}
+
+function fakeHost(opts: HostOpts = {}, initial: string[] = []) {
+  const resident = new Set<string>(initial);
+  const t0 = Date.now();
+  const at = (t: number | undefined): boolean => t !== undefined && Date.now() - t0 >= t;
+  let loading: string | null = null;
+  let oom = 0;
+  let samples = 0;
+  const calls: string[] = [];
+  const unit: ProtectedUnitState = { unit: "llama-swap.service", activeState: "active", mainPid: "10", restarts: "0", memoryLimits: "x" };
+  const deps: GateBDeps = {
+    now: () => Date.now(),
+    sleep: (ms, signal) => new Promise((resolve, reject) => {
+      if (signal.aborted) return reject(signal.reason);
+      const t = setTimeout(resolve, ms);
+      signal.addEventListener("abort", () => { clearTimeout(t); reject(signal.reason); }, { once: true });
+    }),
+    readSample: async (): Promise<HostSample> => {
+      samples += 1;
+      if (opts.oomOnSample !== undefined && samples >= opts.oomOnSample) oom = 1;
+      if (opts.strayAt && at(opts.strayAt.t) && !calls.includes("stray")) { calls.push("stray"); resident.add(opts.strayAt.model); }
+      if (at(opts.oomAt)) oom = 1;
+      if (opts.oomWhileLoading !== undefined && loading === opts.oomWhileLoading) oom = 1;
+      if (opts.lowAfterUnloads !== undefined && calls.filter((c) => c === "unload").length >= opts.lowAfterUnloads) {
+        return { t: Date.now(), usableBytes: 7 * GIB, memAvailableBytes: 7 * GIB, gttUsedBytes: null, psiFullAvg10: 0, oomKill: oom };
+      }
+      if (opts.usableAfter && at(opts.usableAfter.t)) {
+        return { t: Date.now(), usableBytes: opts.usableAfter.bytes, memAvailableBytes: 100 * GIB, gttUsedBytes: null, psiFullAvg10: 0, oomKill: oom };
+      }
+      return {
+        t: Date.now(),
+        usableBytes: 100 * GIB - resident.size * (opts.settledBytes ?? 20 * GIB) - (loading ? (opts.startupBytes ?? 10 * GIB) : 0),
+        memAvailableBytes: 100 * GIB,
+        gttUsedBytes: resident.size * GIB,
+        psiFullAvg10: 0,
+        oomKill: oom,
+      };
+    },
+    readProtected: async () => [at(opts.protectedChangeAt) ? { ...unit, mainPid: "11" } : unit],
+    checkWindow: async () => {
+      if (at(opts.windowLostAt)) throw new Error("window gone");
+      if (at(opts.windowErrorAt)) throw new TypeError("fetch failed");
+    },
+    running: async () => {
+      if (opts.exitAfterRestore && calls.includes(`warm ${opts.exitAfterRestore}`)) resident.delete(opts.exitAfterRestore);
+      return [...resident].map((model) => ({ model, state: "ready" }));
+    },
+    warm: async (model, signal) => {
+      calls.push(`warm ${model}`);
+      loading = model;
+      try {
+        await new Promise((r, j) => { const t = setTimeout(r, 1_000 + (opts.warmDelayMs ?? 0)); signal.addEventListener("abort", () => { clearTimeout(t); j(signal.reason); }, { once: true }); });
+      } finally {
+        loading = null;
+      }
+      if (opts.warmFails?.model === model) {
+        if (opts.warmFails.bodyError) throw new Error("body read failed");
+        return { ok: false, status: opts.warmFails.status ?? 503 };
+      }
+      if (!opts.noEvict) resident.clear();
+      resident.add(model);
+      return { ok: true, status: 200 };
+    },
+    unloadAll: async () => { calls.push("unload"); resident.clear(); },
+    writeSample: () => {
+      if (at(opts.writeFailsAt)) throw new Error("ENOSPC");
+    },
+    log: () => {},
+  };
+  return { deps, calls, resident };
+}
+
+describe("runGateB", () => {
+  beforeEach(() => vi.useFakeTimers({ now: 0 }));
+  afterEach(() => vi.useRealTimers());
+
+  const opts = (prior: string | null = null) => ({ prior, recoveryDeadlineAt: 10 * 3600_000 });
+  async function go(plan: ReturnType<typeof buildGateBPlan>, host: ReturnType<typeof fakeHost>, prior: string | null = null, signal = new AbortController().signal) {
+    const promise = runGateB(plan, host.deps, signal, opts(prior));
+    await vi.advanceTimersByTimeAsync(600_000);
+    return promise;
+  }
+
+  it("measures, restores the opening resident under watch and allows release", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "p"], budgeted: new Set(["p"]), big: [] });
+    const host = fakeHost({ startupBytes: 30 * GIB, settledBytes: 10 * GIB }, ["p"]);
+    const out = await go(plan, host, "p");
+    expect(out.aborted).toBeNull();
+    expect(out.recovery).toEqual({ attempted: true, verified: true, error: null });
+    expect(out.safeToRelease).toBe(true);
+    expect(out.loadsUsed).toBe(plan.loads + 1);
+    // Startup dip 30 GiB, settled 10 GiB: reclaim must be the 10 GiB the unload freed.
+    expect(out.results[0]).toMatchObject({ model: "a", baselineUsableBytes: 100 * GIB, minUsableBytes: 70 * GIB, settledUsableBytes: 90 * GIB, afterUnloadUsableBytes: 100 * GIB });
+    expect(analyseGateB(out.results)[0]).toMatchObject({ maxDropGiB: 30, minReclaimGiB: 10 });
+    expect([...host.resident]).toEqual(["p"]);
+    expect(host.calls.at(-1)).toBe("warm p");
+    expect(gateBStatusLine(out, null, true)).toBe("Run completed. Opening residency restored and verified. Window released and verified closed.");
+    expect(gateBStatusLine(out, "close failed", false)).toMatch(/release was allowed but not verified/);
+  });
+
+  it("an oom_kill increase stops the run, unloads, skips the restore and holds the window", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "b", "p"], budgeted: new Set(), big: [] });
+    const host = fakeHost({ oomAt: 15_000 }, ["p"]);
+    const out = await go(plan, host, "p");
+    expect(out.aborted).toBe("oom_kill counter increased");
+    expect(out.safetyStop).toBe(true);
+    expect(out.safeToRelease).toBe(false);
+    expect(out.recovery.verified).toBe(false);
+    expect(host.resident.size).toBe(0);
+    expect(host.calls.filter((c) => c === "warm p")).toHaveLength(0);
+  });
+
+  it("stops when usable memory falls below 8 GiB", async () => {
+    const plan = buildGateBPlan({ roster: ["a"], budgeted: new Set(), big: [] });
+    const host = fakeHost({ settledBytes: 95 * GIB });
+    const out = await go(plan, host);
+    expect(out.aborted).toBe("usable memory fell below 8 GiB");
+    expect(out.safeToRelease).toBe(false);
+    expect(host.resident.size).toBe(0);
+  });
+
+  it("an unplanned resident is caught before it can be unloaded unseen", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "b"], budgeted: new Set(), big: [] });
+    // b appears during the settled hold of a (load ends at 11 s).
+    const host = fakeHost({ noEvict: true, strayAt: { t: 15_000, model: "b" } });
+    const out = await go(plan, host);
+    expect(out.aborted).toBe("llama-swap residency differs from what the step expects");
+    expect(out.safetyStop).toBe(true);
+    expect(out.safeToRelease).toBe(false);
+  });
+
+  it("a model outside the roster is a safety stop", async () => {
+    const plan = buildGateBPlan({ roster: ["a"], budgeted: new Set(), big: [] });
+    const host = fakeHost({ noEvict: true, strayAt: { t: 5_000, model: "zz" } });
+    const out = await go(plan, host);
+    expect(out.aborted).toBe("a model outside the plan became resident");
+  });
+
+  it("a protected-unit change or a lost window stops all backend traffic", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "b"], budgeted: new Set(), big: [] });
+    const changed = fakeHost({ protectedChangeAt: 12_000 });
+    const out1 = await go(plan, changed);
+    expect(out1.aborted).toMatch(/protected service changed/);
+    expect(out1.safeToRelease).toBe(false);
+
+    const lost = fakeHost({ windowLostAt: 12_000 });
+    const out2 = await go(plan, lost);
+    expect(out2.aborted).toMatch(/maintenance window/);
+    expect(out2.safeToRelease).toBe(false);
+    // Nothing is loaded or unloaded once the window cannot be proved.
+    expect(lost.calls).toEqual(["unload", "warm a"]);
+  });
+
+  it("a sample-write failure is a controlled stop that still unloads", async () => {
+    const plan = buildGateBPlan({ roster: ["a"], budgeted: new Set(), big: [] });
+    const host = fakeHost({ writeFailsAt: 12_000 });
+    const out = await go(plan, host);
+    expect(out.aborted).toMatch(/host watch failed: Error$/);
+    expect(host.resident.size).toBe(0);
+    expect(out.safeToRelease).toBe(false);
+  });
+
+  it("a failed load or a body failure stops the run but still restores", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "p"], budgeted: new Set(["p"]), big: [] });
+    const bad = fakeHost({ warmFails: { model: "a", bodyError: true } }, ["p"]);
+    const out = await go(plan, bad, "p");
+    expect(out.aborted).toBe("the run failed: Error");
+    expect(out.safetyStop).toBe(false);
+    expect(out.recovery.verified).toBe(true);
+    expect(out.safeToRelease).toBe(true);
+    expect([...bad.resident]).toEqual(["p"]);
+  });
+
+  it("a pair whose partner answers 503 is not a success", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "b"], budgeted: new Set(["a", "b"]), big: [], pairs: [["a", "b"]] });
+    const host = fakeHost({ warmFails: { model: "b", status: 503 } });
+    const out = await go(plan, host);
+    expect(out.aborted).toBe("loading b failed (HTTP 503)");
+    expect(out.results).toHaveLength(0);
+  });
+
+  it("records a pair separately with its eviction", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "b"], budgeted: new Set(["a", "b"]), big: [], pairs: [["a", "b"]] });
+    const host = fakeHost();
+    const out = await go(plan, host);
+    expect(out.aborted).toBeNull();
+    expect(out.results[0]!.partner).toMatchObject({ model: "b", ok: true, status: 200, firstEvicted: true });
+    expect(analyseGateB(out.results)).toEqual([]);
+  });
+
+  it("the window ending stops work and recovery still restores", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "b", "p"], budgeted: new Set(), big: [] });
+    const host = fakeHost({}, ["p"]);
+    const window = new AbortController();
+    const promise = runGateB(plan, host.deps, window.signal, opts("p"));
+    await vi.advanceTimersByTimeAsync(5_000);
+    window.abort(new Error("window ending"));
+    await vi.advanceTimersByTimeAsync(60_000);
+    const out = await promise;
+    expect(out.aborted).toBe("the maintenance window is ending");
+    expect(out.recovery.verified).toBe(true);
+    expect([...host.resident]).toEqual(["p"]);
+  });
+
+  it("a safety violation during restoration fails recovery and holds the window", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "p"], budgeted: new Set(["p"]), big: [] });
+    const host = fakeHost({ oomWhileLoading: "p" }, ["p"]);
+    const out = await go(plan, host, "p");
+    expect(out.aborted).toBe("oom_kill counter increased");
+    expect(out.results).toHaveLength(1);
+    expect(out.recovery.verified).toBe(false);
+    expect(out.safeToRelease).toBe(false);
+  });
+
+  it("preflight failures touch nothing", async () => {
+    const plan = buildGateBPlan({ roster: ["a"], budgeted: new Set(), big: [] });
+    const host = fakeHost();
+    host.deps.readProtected = async () => [{ unit: "x", activeState: "inactive", mainPid: "0", restarts: "0", memoryLimits: "" }];
+    const out = await go(plan, host);
+    expect(out.aborted).toBe("a protected service is not active");
+    expect(host.calls).toEqual([]);
+    const outside = await go(plan, fakeHost(), "zz");
+    expect(outside.aborted).toMatch(/not in the roster/);
+  });
+
+  it("recovery respects the absolute deadline", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "p"], budgeted: new Set(["p"]), big: [] });
+    const host = fakeHost({}, ["p"]);
+    const window = new AbortController();
+    const promise = runGateB(plan, host.deps, window.signal, { prior: "p", recoveryDeadlineAt: 5_000 });
+    await vi.advanceTimersByTimeAsync(6_000);
+    window.abort(new Error("window ending"));
+    await vi.advanceTimersByTimeAsync(60_000);
+    const out = await promise;
+    expect(out.recovery.verified).toBe(false);
+    expect(out.recovery.error).toMatch(/recovery deadline/);
+    expect(out.safeToRelease).toBe(false);
+    expect(host.calls).not.toContain("warm p");
+  });
+});
+
+describe("runGateB round-2 safety", () => {
+  beforeEach(() => vi.useFakeTimers({ now: 0 }));
+  afterEach(() => vi.useRealTimers());
+  const run = async (plan: ReturnType<typeof buildGateBPlan>, host: ReturnType<typeof fakeHost>, prior: string | null, extra: Partial<Parameters<typeof runGateB>[3]> = {}) => {
+    const promise = runGateB(plan, host.deps, new AbortController().signal, { prior, recoveryDeadlineAt: 10 * 3600_000, ...extra });
+    await vi.advanceTimersByTimeAsync(600_000);
+    return promise;
+  };
+
+  it("an unreadable window is a safety stop: no restore, no release", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "p"], budgeted: new Set(["p"]), big: [] });
+    const host = fakeHost({ windowErrorAt: 12_000 }, ["p"]);
+    const out = await run(plan, host, "p");
+    expect(out.safetyStop).toBe(true);
+    expect(out.safeToRelease).toBe(false);
+    expect(host.calls.filter((c) => c === "warm p")).toHaveLength(0);
+    expect(out.aborted).toMatch(/could not be proved: TypeError$/);
+  });
+
+  it("residency is re-proved last: a restored model that exits blocks the release", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "p"], budgeted: new Set(["p"]), big: [] });
+    const host = fakeHost({ exitAfterRestore: "p" }, ["p"]);
+    const out = await run(plan, host, "p");
+    expect(out.recovery.verified).toBe(false);
+    expect(out.safeToRelease).toBe(false);
+  });
+
+  it("low memory at the end of the run blocks the release", async () => {
+    const plan = buildGateBPlan({ roster: ["a"], budgeted: new Set(), big: [] });
+    const host = fakeHost({});
+    const promise = runGateB(plan, host.deps, new AbortController().signal, { prior: null, recoveryDeadlineAt: 10 * 3600_000 });
+    await vi.advanceTimersByTimeAsync(30_990);
+    host.deps.readSample = async () => ({ t: Date.now(), usableBytes: 7 * GIB, memAvailableBytes: 7 * GIB, gttUsedBytes: null, psiFullAvg10: 0, oomKill: 0 });
+    await vi.advanceTimersByTimeAsync(600_000);
+    const out = await promise;
+    expect(out.safeToRelease).toBe(false);
+    expect(out.aborted).toMatch(/8 GiB/);
+  });
+
+  it("recovery leaves an unexplained resident alone and holds the window", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "b"], budgeted: new Set(), big: [] });
+    const host = fakeHost({ noEvict: true, strayAt: { t: 15_000, model: "b" } });
+    const out = await run(plan, host, null);
+    expect(out.recovery.error).toMatch(/unexplained residency/);
+    expect(out.safeToRelease).toBe(false);
+    expect(host.resident.has("b")).toBe(true);
+  });
+
+  it("a change while the window opened stops before any mutation", async () => {
+    const plan = buildGateBPlan({ roster: ["a"], budgeted: new Set(), big: [] });
+    const host = fakeHost({});
+    const out = await run(plan, host, null, { baseline: { protectedUnits: [{ unit: "llama-swap.service", activeState: "active", mainPid: "9", restarts: "0", memoryLimits: "x" }], oomKill: 0 } });
+    expect(out.aborted).toBe("a protected service changed while the window opened");
+    expect(host.calls).toEqual([]);
+    const oom = await run(plan, fakeHost({ oomAt: 0 }), null, { baseline: { protectedUnits: [{ unit: "llama-swap.service", activeState: "active", mainPid: "10", restarts: "0", memoryLimits: "x" }], oomKill: 0 } });
+    expect(oom.aborted).toBe("oom_kill counter increased while the window opened");
+  });
+
+  it("a late answer is not a successful load", async () => {
+    const plan = buildGateBPlan({ roster: ["a"], budgeted: new Set(), big: [] });
+    const host = fakeHost({ warmDelayMs: GATE_B_LIMITS.loadTimeoutMs });
+    const promise = runGateB(plan, host.deps, new AbortController().signal, { prior: null, recoveryDeadlineAt: 10 * 3600_000 });
+    await vi.advanceTimersByTimeAsync(GATE_B_LIMITS.loadTimeoutMs + 600_000);
+    const out = await promise;
+    expect(out.aborted).toBe("a load took longer than its deadline");
+    expect(out.results).toHaveLength(0);
+  });
+
+  it("a stop before the first load keeps the healthy opening resident", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "p"], budgeted: new Set(["p"]), big: [] });
+    // The first sample is the preflight; the second is the watch's first, before any mutation.
+    const host = fakeHost({ oomOnSample: 2 }, ["p"]);
+    const out = await run(plan, host, "p");
+    expect(out.safetyStop).toBe(true);
+    expect(out.safeToRelease).toBe(false);
+    expect([...host.resident]).toEqual(["p"]);
+    expect(host.calls.filter((c) => c === "unload").length).toBeLessThanOrEqual(1);
+  });
+
+  it("a non-matching opening residency stops before any mutation", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "p"], budgeted: new Set(["p"]), big: [] });
+    const host = fakeHost({}, []);
+    const out = await run(plan, host, "p");
+    expect(out.aborted).toBe("llama-swap residency differs from the opening snapshot");
+    expect(host.calls).toEqual([]);
+    expect(out.safeToRelease).toBe(false);
+  });
+
+  it("losing the window during recovery is a recorded safety stop and blocks the release", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "p"], budgeted: new Set(["p"]), big: [] });
+    for (const t of [31_050, 31_990]) {
+      const host = fakeHost({ windowErrorAt: t }, ["p"]);
+      const out = await run(plan, host, "p");
+      expect(out.results).toHaveLength(1);
+      expect(out.safetyStop).toBe(true);
+      expect(out.aborted).toMatch(/maintenance window/);
+      expect(out.safeToRelease).toBe(false);
+    }
+  });
+
+  it("errors are reduced to content-free text and bounded in time", async () => {
+    expect(errorText(new TypeError("Invalid header value: Bearer s3cret"))).toBe("TypeError");
+    expect(errorText(Object.assign(new Error("x"), { code: "ECONNREFUSED" }))).toBe("Error ECONNREFUSED");
+    const never = within(new Promise(() => {}), 1_000, "a read");
+    const settled = expect(never).rejects.toThrow(/did not finish in time/);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await settled;
+  });
+});
+
+describe("gate B CLI helpers", () => {
+  it("bounds the TTL by the approved window end and the 3 hour cap including the drain", () => {
+    const end = Date.parse("2026-12-10T05:00:00Z");
+    expect(windowTtlSeconds(Date.parse("2026-12-10T02:00:00Z"), end)).toBe(3 * 3600 - 60 - 120);
+    expect(windowTtlSeconds(Date.parse("2026-12-10T01:00:00Z"), end)).toBe(GATE_B_LIMITS.maxWindowMs / 1000 - 60 - 120);
+    expect(() => windowTtlSeconds(Date.parse("2026-12-10T04:30:00Z"), end)).toThrow(/30 minutes/);
+    expect(CLEANUP_RESERVE_S).toBeGreaterThanOrEqual(13 * 60 + 60);
+  });
+
+  it("parses env files, pairs and /running", () => {
+    expect(envFileValue("A=1\nexport HOMESERVER_X=\"a=1:2,b=3\"\n", "HOMESERVER_X")).toBe("a=1:2,b=3");
+    expect(envFileValue("A=1\n", "B")).toBeUndefined();
+    expect(parsePairs(["a:b"])).toEqual([["a", "b"]]);
+    expect(() => parsePairs(["a"])).toThrow(/a:b/);
+    expect(parseRunning({ running: [{ model: "a", state: "ready", cmd: "x" }] })).toEqual([{ model: "a", state: "ready" }]);
+    expect(() => parseRunning({})).toThrow(/malformed/);
+  });
+
+  it("accepts only an empty opening or exactly one ready model", () => {
+    const opened = (rows: Array<{ model: string; state: string }>) => ({ mode: "exclusive" as const, startedAt: "", expiresAt: "", runningModels: rows.map((r) => ({ ...r, ttlSeconds: null })) });
+    expect(residentToRestore(opened([]))).toBeNull();
+    expect(residentToRestore(opened([{ model: "a", state: "ready" }]))).toBe("a");
+    expect(() => residentToRestore(opened([{ model: "a", state: "ready" }, { model: "b", state: "stopping" }]))).toThrow(/ambiguous/);
+    expect(() => residentToRestore(opened([{ model: "a", state: "starting" }]))).toThrow(/ambiguous/);
+  });
+
+  it("binds requests to the gateway's own listener and llama-swap", async () => {
+    await expect(boundFetch("http://127.0.0.1:8080")("http://10.0.0.1:8080/admin/maintenance/window")).rejects.toThrow(/approved origins/);
+    expect(() => assertFixedOrigins({ GATE_B_GATEWAY_URL: "http://127.0.0.1:8080" })).toThrow(/not supported/);
+    expect(() => assertFixedOrigins({ LLAMASWAP_URL: "http://other:8091" })).toThrow(/must be/);
+    expect(() => assertFixedOrigins({ LLAMASWAP_URL: "http://127.0.0.1:8091/" })).not.toThrow();
+    expect(gatewayOriginFromEnv("")).toBe("http://127.0.0.1:8080");
+    expect(gatewayOriginFromEnv("HOMESERVER_HOST=100.64.1.2\nHOMESERVER_PORT=8080\n")).toBe("http://100.64.1.2:8080");
+    expect(gatewayOriginFromEnv("HOMESERVER_HOST=0.0.0.0\n")).toBe("http://127.0.0.1:8080");
+    expect(() => gatewayOriginFromEnv("HOMESERVER_HOST=8.8.8.8\n")).toThrow(/not loopback/);
+    expect(() => assertKeyShape("short")).toThrow(/^M5_MAINTENANCE_KEY is missing or malformed$/);
+    expect(() => assertKeyShape("a".repeat(20) + "\nX")).toThrow(/malformed/);
+    expect(() => assertKeyShape("k".repeat(32))).not.toThrow();
+  });
+
+  it("proves the window by its opening time", async () => {
+    const reply = (body: unknown) => (async () => new Response(JSON.stringify(body), { status: 200 })) as unknown as typeof fetch;
+    const signal = new AbortController().signal;
+    const g = "http://127.0.0.1:8080";
+    await expect(windowChecker(g, "k", "T0", reply({ active: true, evidence: { mode: "exclusive", startedAt: "T0" } }))(signal)).resolves.toBeUndefined();
+    await expect(windowChecker(g, "k", "T0", reply({ active: true, evidence: { mode: "exclusive", startedAt: "T1" } }))(signal)).rejects.toThrow(/no longer active/);
+    await expect(windowChecker(g, "k", "T0", reply({ active: false, evidence: null }))(signal)).rejects.toThrow(/no longer active/);
+  });
+
+  it("the summary distinguishes success from a run that never started", () => {
+    expect(gateBStatusLine(null, "x")).toBe("The calibration did not start: x.");
+  });
+});
