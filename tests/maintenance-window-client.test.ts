@@ -44,6 +44,71 @@ describe("maintenance window client", () => {
     expect(observedRunningModels).toEqual([]);
   });
 
+  it("gives the supervisor a bound verifier without handing it the opaque token", async () => {
+    const opened = {
+      mode: "exclusive", startedAt: "1970-01-01T00:00:01.000Z",
+      expiresAt: "1970-01-01T00:01:00.000Z", runningModels: [],
+    };
+    const actions: string[] = [];
+    let verifyLater: (() => Promise<void>) | undefined;
+    const evidence = await runMaintenanceWindowCommand({
+      baseUrl: "http://127.0.0.1:8080", ttlSeconds: 60, drainTimeoutSeconds: 5, command: ["true"],
+    }, {
+      apiKey: "fixture-admin", now: () => 2_000,
+      runChild: async (_command, _opened, _signal, _deadline, verifyWindow) => {
+        expect(typeof verifyWindow).toBe("function");
+        await verifyWindow();
+        verifyLater = verifyWindow;
+        return 0;
+      },
+      fetch: async (_url, init) => {
+        if (init?.method === "GET") return json(200, { active: false });
+        const body = JSON.parse(String(init?.body)) as { action: string; token?: string };
+        actions.push(body.action);
+        if (body.action === "open") return json(201, { token: "fixture-window", evidence: opened });
+        expect(body.token).toBe("fixture-window");
+        if (body.action === "verify") {
+          expect(init?.redirect).toBe("error");
+          return json(200, { verified: true, evidence: opened });
+        }
+        return json(200, { restored: true });
+      },
+    });
+    expect(evidence).toMatchObject({ restored: true, childExitCode: 0 });
+    expect(JSON.stringify(evidence)).not.toContain("fixture-window");
+    await expect(verifyLater!()).rejects.toThrow("no longer live");
+    expect(actions).toEqual(["open", "verify", "close"]);
+  });
+
+  it("rejects proof for a different window and restores the one it opened", async () => {
+    const opened = {
+      mode: "exclusive", startedAt: "1970-01-01T00:00:01.000Z",
+      expiresAt: "1970-01-01T00:01:00.000Z", runningModels: [],
+    };
+    const actions: string[] = [];
+    await expect(runMaintenanceWindowCommand({
+      baseUrl: "http://127.0.0.1:8080", ttlSeconds: 60, drainTimeoutSeconds: 5, command: ["true"],
+    }, {
+      apiKey: "fixture-admin", now: () => 2_000,
+      runChild: async (_command, _opened, _signal, _deadline, verifyWindow) => {
+        await verifyWindow();
+        throw new Error("must not launch after different proof");
+      },
+      fetch: async (_url, init) => {
+        if (init?.method === "GET") return json(200, { active: false });
+        const body = JSON.parse(String(init?.body)) as { action: string; token?: string };
+        actions.push(body.action);
+        if (body.action === "open") return json(201, { token: "fixture-window", evidence: opened });
+        if (body.action === "verify") {
+          return json(200, { verified: true, evidence: { ...opened, expiresAt: "1970-01-01T00:01:01.000Z" } });
+        }
+        expect(body.token).toBe("fixture-window");
+        return json(200, { restored: true });
+      },
+    })).rejects.toThrow("did not verify the owned exclusive maintenance window");
+    expect(actions).toEqual(["open", "verify", "close"]);
+  });
+
   it("restores even when the child fails", async () => {
     let restored = false;
     await expect(runMaintenanceWindowCommand(

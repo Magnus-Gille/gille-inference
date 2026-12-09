@@ -41,6 +41,8 @@ export interface MaintenanceWindowClientDependencies {
     signal: AbortSignal,
     /** Absolute deadline already clamped to both server expiry and requested TTL. */
     childDeadlineAt: number,
+    /** Token-bound proof for the trusted supervisor, intentionally unavailable to subprocesses. */
+    verifyWindow: () => Promise<void>,
   ): Promise<number>;
   now?: () => number;
   /** A runtime supervisor may retain exclusion when shutdown/restoration cannot be proved.
@@ -142,9 +144,38 @@ export async function runMaintenanceWindowCommand(
       remainingMs,
     );
     expiryTimer.unref();
+    const token = openedBody.token;
+    const { startedAt, expiresAt } = openedBody.evidence;
+    let childRunning = true;
+    const requireLiveChild = (): void => {
+      if (!childRunning || childAbort.signal.aborted || (deps.now ?? Date.now)() >= childDeadlineAt) {
+        throw new Error("exclusive maintenance window is no longer live for this command");
+      }
+    };
+    const verifyWindow = async (): Promise<void> => {
+      requireLiveChild();
+      const response = await deps.fetch(url, {
+        method: "POST",
+        headers: authHeaders(deps.apiKey),
+        body: JSON.stringify({ action: "verify", token }),
+        redirect: "error",
+        signal: AbortSignal.any([childAbort.signal, AbortSignal.timeout(RESTORE_REQUEST_TIMEOUT_MS)]),
+      });
+      if (!response.ok) throw new Error(`exclusive maintenance window verification failed (HTTP ${response.status})`);
+      const proof = await response.json().catch(() => null) as {
+        verified?: boolean; evidence?: MaintenanceWindowOpeningEvidence;
+      } | null;
+      requireLiveChild();
+      if (proof?.verified !== true || proof.evidence?.mode !== "exclusive"
+        || proof.evidence.startedAt !== startedAt || proof.evidence.expiresAt !== expiresAt) {
+        throw new Error("gateway did not verify the owned exclusive maintenance window");
+      }
+    };
     try {
-      childExitCode = await deps.runChild(plan.command, openedBody.evidence, childAbort.signal, childDeadlineAt);
+      childExitCode = await deps.runChild(plan.command, openedBody.evidence, childAbort.signal,
+        childDeadlineAt, verifyWindow);
     } finally {
+      childRunning = false;
       clearTimeout(expiryTimer);
     }
   } catch (error) {

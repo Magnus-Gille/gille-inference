@@ -5,7 +5,7 @@
  *     (exercised in-process against a temp lease directory with small timers).
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtemp, rm, writeFile, readdir, mkdir } from "node:fs/promises";
+import { mkdtemp, rm, writeFile, readdir, mkdir, rename, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -85,6 +85,56 @@ describe("acquireGpuLease — FIFO ordering & lifecycle", () => {
     expect(status.holder?.id).toBe(lease.ticket.id);
     await lease.release();
     expect((await readdir(dir)).filter((f) => f.endsWith(".json"))).toHaveLength(0);
+  });
+
+  it("verifies the live mutex owner rather than the queue's head ticket", async () => {
+    let now = 1_000;
+    const lease = await acquireGpuLease({ model: "mellum", dir, now: () => now, heartbeatMs: 5_000 });
+    try {
+      await expect(lease.isHeld()).resolves.toBe(true);
+      now += 30_001;
+      await expect(lease.isHeld()).resolves.toBe(false);
+      now = 1_000;
+      await rm(join(dir, ".holder", "owner.json"));
+      expect((await gpuLeaseStatus(dir, { now: () => now })).holder?.id).toBe(lease.ticket.id);
+      await expect(lease.isHeld()).resolves.toBe(false);
+    } finally {
+      await lease.release();
+    }
+    await expect(lease.isHeld()).resolves.toBe(false);
+  });
+
+  it("preserves a replacement mutex even if its marker still names the former owner", async () => {
+    const lease = await acquireGpuLease({ model: "mellum", dir });
+    const holder = join(dir, ".holder");
+    const marker = join(holder, "owner.json");
+    const old = await readFile(marker);
+    await rename(holder, join(dir, "former-holder"));
+    await mkdir(holder);
+    await writeFile(marker, old);
+    try {
+      await expect(lease.isHeld()).resolves.toBe(false);
+      await lease.release();
+      await expect(readFile(marker)).resolves.toEqual(old);
+      await expect(lease.isReleased()).resolves.toBe(false);
+    } finally {
+      await lease.release();
+    }
+  });
+
+  it("retries verified retirement when its own mutex cannot be removed immediately", async () => {
+    const lease = await acquireGpuLease({ model: "mellum", dir });
+    const remaining = join(dir, ".holder", "pending-fixture");
+    await writeFile(remaining, "fixture");
+    try {
+      await lease.release();
+      await expect(lease.isReleased()).resolves.toBe(false);
+      await rm(remaining);
+      await lease.release();
+      await expect(lease.isReleased()).resolves.toBe(true);
+    } finally {
+      await lease.release();
+    }
   });
 
   // Generous timeout: these use real timers + FS, so under heavy parallel CI load the event loop

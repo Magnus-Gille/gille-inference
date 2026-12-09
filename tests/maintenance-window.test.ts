@@ -45,6 +45,113 @@ describe("ExclusiveMaintenanceWindow", () => {
     releaseOwner();
   });
 
+  it("verifies only the held, drained and unexpired window for the exact token", async () => {
+    const ctrl = controller();
+    let now = 1_000;
+    let monotonicNow = 0;
+    let held = true;
+    const window = new ExclusiveMaintenanceWindow(ctrl, {
+      acquireLease: async () => ({ release: async () => {}, isHeld: async () => held }),
+      observeRunning: async () => [],
+      now: () => now,
+      monotonicNow: () => monotonicNow,
+      sleep: async () => {},
+    });
+    const opened = await window.open({ ttlMs: 1_000, drainTimeoutMs: 10, model: "m1", purpose: "test" });
+    try {
+      await expect(window.verify(opened.token)).resolves.toEqual(opened.evidence);
+      await expect(window.verify("another-token")).rejects.toBeInstanceOf(MaintenanceWindowTokenError);
+      held = false;
+      await expect(window.verify(opened.token)).rejects.toThrow("ownership could not be verified");
+      held = true;
+      ctrl.setMaintenanceMode(false);
+      await expect(window.verify(opened.token)).rejects.toThrow("exclusive admission fence is not drained");
+      ctrl.setMaintenanceMode(true, 1_000, "exclusive");
+      now = 2_000;
+      await expect(window.verify(opened.token)).rejects.toBeInstanceOf(MaintenanceWindowTokenError);
+      now = 1_000;
+      monotonicNow = 1_000;
+      await expect(window.verify(opened.token)).rejects.toBeInstanceOf(MaintenanceWindowTokenError);
+    } finally {
+      await window.close(opened.token);
+    }
+  });
+
+  it("keeps status busy during release and discards a pending proof if close has started", async () => {
+    const ctrl = controller();
+    let resolveOwnership!: (held: boolean) => void;
+    const ownership = new Promise<boolean>((resolve) => { resolveOwnership = resolve; });
+    let resolveRelease!: () => void;
+    const release = new Promise<void>((resolve) => { resolveRelease = resolve; });
+    const window = new ExclusiveMaintenanceWindow(ctrl, {
+      acquireLease: async () => ({ release: () => release, isHeld: () => ownership }),
+      observeRunning: async () => [],
+      sleep: async () => {},
+    });
+    const plan = { ttlMs: 60_000, drainTimeoutMs: 10, model: "m1", purpose: "test" };
+    const { token } = await window.open(plan);
+    const pending = window.verify(token);
+    const closing = window.close(token);
+    try {
+      expect(window.isBusy()).toBe(true);
+      await expect(window.open(plan)).rejects.toBeInstanceOf(MaintenanceWindowBusyError);
+      resolveOwnership(true);
+      await expect(pending).rejects.toBeInstanceOf(MaintenanceWindowTokenError);
+      expect(ctrl.snapshot().maintenanceScope).toBe("exclusive");
+    } finally {
+      resolveRelease();
+      await closing;
+    }
+    expect(window.isBusy()).toBe(false);
+    expect(ctrl.snapshot().maintenanceMode).toBe(false);
+  });
+
+  it("fences both lanes past the window TTL and retries an unverified close", async () => {
+    let now = 0;
+    const ctrl = new AdmissionController({ maxInflight: 1, ownerQueueMaxMs: 20,
+      retryAfterAtCapSeconds: 1, now: () => now });
+    let cleanupVerified = false;
+    let releases = 0;
+    const window = new ExclusiveMaintenanceWindow(ctrl, {
+      acquireLease: async () => ({ release: async () => { releases++; }, isHeld: async () => true,
+        isReleased: async () => cleanupVerified }),
+      observeRunning: async () => [],
+      now: () => now,
+      sleep: async () => {},
+    });
+    const plan = { ttlMs: 1_000, drainTimeoutMs: 10, model: "m1", purpose: "test" };
+    const { token } = await window.open(plan);
+    await expect(window.close(token)).rejects.toThrow("GPU lease retirement could not be verified");
+    now = 3_000;
+    expect(window.isBusy()).toBe(true);
+    await expect(window.open(plan)).rejects.toBeInstanceOf(MaintenanceWindowBusyError);
+    await expect(window.verify(token)).rejects.toBeInstanceOf(MaintenanceWindowTokenError);
+    await expect(ctrl.acquire(req("owner"))).rejects.toBeInstanceOf(AdmissionRejected);
+    await expect(ctrl.acquire(req("guest"))).rejects.toBeInstanceOf(AdmissionRejected);
+    cleanupVerified = true;
+    await window.close(token);
+    expect(releases).toBe(3);
+    expect(window.isBusy()).toBe(false);
+    expect(ctrl.snapshot().maintenanceMode).toBe(false);
+  });
+
+  it("retries a transient retirement observation without another command", async () => {
+    const ctrl = controller();
+    let releaseAttempts = 0;
+    let observations = 0;
+    const window = new ExclusiveMaintenanceWindow(ctrl, {
+      acquireLease: async () => ({ release: async () => { releaseAttempts++; },
+        isReleased: async () => ++observations === 2 }),
+      observeRunning: async () => [],
+      sleep: async () => {},
+    });
+    const { token } = await window.open({ ttlMs: 1_000, drainTimeoutMs: 10, model: "m1", purpose: "test" });
+    await window.close(token);
+    expect(releaseAttempts).toBe(2);
+    expect(window.isBusy()).toBe(false);
+    expect(ctrl.snapshot().maintenanceMode).toBe(false);
+  });
+
   it("fails closed and releases/restores when admitted work does not drain", async () => {
     const ctrl = controller();
     const activeRelease = await ctrl.acquire(req("owner"));

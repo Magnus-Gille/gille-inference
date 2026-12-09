@@ -25,6 +25,14 @@ The socket and service unit files are staged separately from CPU installation. T
 ## GPU admission and recovery
 
 Use the existing exclusive window (`maintenance-window.ts`) and canonical GPU lease (`gpu-lease.ts`). Before admitting a GPU unit, fence model admission, verify the drain, and require device and memory isolation evidence for this host. A cgroup memory cap accounts for host RAM. GPU access stays closed whenever isolation evidence is missing, and CPU remains available.
+The trusted host supervisor must revalidate the same window immediately before publishing a probe
+release. The authenticated maintenance endpoint accepts `POST /admin/maintenance/window`
+with `action: "verify"` and the opaque token from `open`. It checks the current window's
+expiry, admission drain and fresh canonical mutex ownership. The operator-side client offers
+a verification callback tied to that token and the command deadline. An open window remains
+busy and fenced through verified retirement of its lease. The same token can retry a close
+whose cleanup could not be verified. Neither the Krutrök principal nor a renderer subprocess
+receives the operator credential or window token.
 
 The deployment must prove the effective device allow-list, network isolation and lack of host sockets. Keep the exclusive window through renderer shutdown and restoration, verify that the renderer is gone before reopening admission, and compare model service health before and after the window. Test cancellation, renderer failure and interrupted supervision. The current maintenance window keeps process-local state. A surviving GPU job after gateway crash requires an independently supervised stop-and-restoration witness. Render jobs receive no owner credentials or maintenance tokens.
 

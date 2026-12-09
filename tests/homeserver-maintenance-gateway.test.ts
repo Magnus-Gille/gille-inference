@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer, request, type Server, type IncomingMessage, type ServerResponse } from "node:http";
+import { once } from "node:events";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -74,7 +75,7 @@ beforeAll(async () => {
   const gw = await import("../src/homeserver/gateway.js");
   const handle = await gw.startGateway({
     maintenanceWindowDependencies: {
-      acquireLease: async () => ({ release: async () => { windowLeaseReleases++; } }),
+      acquireLease: async () => ({ release: async () => { windowLeaseReleases++; }, isHeld: async () => true }),
       observeRunning: async () => [{ model: "m1", state: "ready", ttlSeconds: 30 }],
     },
   });
@@ -256,6 +257,59 @@ describe("repository-owned exclusive window API couples the fence to the GPU lea
     expect(windowLeaseReleases).toBeGreaterThan(0);
     expect((await chat(ownerKey)).status).toBe(200);
     expect((await chat(guestKey)).status).toBe(200);
+  });
+
+  it("restricts verification to the admin and the exact active window token", async () => {
+    const request = (key: string, body: Record<string, unknown>) => fetch(url("/admin/maintenance/window"), {
+      method: "POST", headers: auth(key), body: JSON.stringify(body),
+    });
+    const opened = await request(ownerKey, { action: "open", ttlSeconds: 60, drainTimeoutSeconds: 2 });
+    expect(opened.status).toBe(201);
+    const { token, evidence } = await opened.json() as { token: string; evidence: unknown };
+    try {
+      expect((await request(guestKey, { action: "verify", token })).status).toBe(403);
+      expect((await request(ownerKey, { action: "verify", token: "foreign-token" })).status).toBe(403);
+      const verified = await request(ownerKey, { action: "verify", token });
+      expect(verified.status).toBe(200);
+      expect(await verified.json()).toEqual({ verified: true, evidence });
+    } finally {
+      await request(ownerKey, { action: "close", token });
+    }
+    expect((await request(ownerKey, { action: "verify", token })).status).toBe(403);
+  });
+
+  it("keeps the managed fence when an earlier legacy toggle finishes later", async () => {
+    const body = JSON.stringify({ on: false });
+    const legacy = request(url("/admin/maintenance"), {
+      method: "POST",
+      headers: { ...auth(ownerKey), expect: "100-continue", "content-length": Buffer.byteLength(body) },
+    });
+    try {
+      const continued = once(legacy, "continue");
+      legacy.flushHeaders();
+      await continued;
+      const opened = await fetch(url("/admin/maintenance/window"), {
+        method: "POST", headers: auth(ownerKey),
+        body: JSON.stringify({ action: "open", ttlSeconds: 60, drainTimeoutSeconds: 2 }),
+      });
+      expect(opened.status).toBe(201);
+      const { token } = await opened.json() as { token: string };
+      try {
+        const finished = once(legacy, "response") as Promise<[IncomingMessage]>;
+        legacy.end(body);
+        const [response] = await finished;
+        response.resume();
+        expect(response.statusCode).toBe(503);
+        expect((await chat(ownerKey)).status).toBe(503);
+        expect((await chat(guestKey)).status).toBe(503);
+      } finally {
+        await fetch(url("/admin/maintenance/window"), {
+          method: "POST", headers: auth(ownerKey), body: JSON.stringify({ action: "close", token }),
+        });
+      }
+    } finally {
+      legacy.destroy();
+    }
   });
 
   it("fails closed for a wrong release token", async () => {

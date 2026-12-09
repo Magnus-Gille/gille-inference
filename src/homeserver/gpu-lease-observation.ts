@@ -3,6 +3,13 @@ import * as fs from "node:fs/promises";
 import { constants, type Stats } from "node:fs";
 import { join } from "node:path";
 
+interface GpuMutexObservationOptions {
+  now?: () => number;
+  staleMs?: number;
+  timeoutMs?: number;
+  expectedLock?: Pick<Stats, "dev" | "ino">;
+}
+
 export interface GpuMutexObservation {
   source: "gpu-mkdir-mutex-v1";
   observedAt: string;
@@ -24,7 +31,7 @@ const missing = (error: unknown): boolean => (error as NodeJS.ErrnoException)?.c
  * describes the lease's recorded owner, not OS process liveness. No host/model/purpose is returned.
  */
 async function readGpuLeaseMutex(
-  dir: string, opts: { now?: () => number; staleMs?: number } = {},
+  dir: string, opts: GpuMutexObservationOptions,
 ): Promise<GpuMutexObservation> {
   const now = (opts.now ?? Date.now)();
   const staleMs = opts.staleMs ?? 30_000;
@@ -49,6 +56,9 @@ async function readGpuLeaseMutex(
       return { ...base, state: "absent", held: false, reason: "mutex-absent" };
     }
     if (!directory(lockBefore)) return { ...base, reason: "mutex-not-directory" };
+    if (opts.expectedLock && (lockBefore.dev !== opts.expectedLock.dev || lockBefore.ino !== opts.expectedLock.ino)) {
+      return { ...base, reason: "mutex-identity-mismatch" };
+    }
     let owner: GpuMutexObservation["owner"] = null;
     let ownerState: GpuMutexObservation["ownerState"] = "invalid";
     let markerBefore: Stats | null = null;
@@ -103,7 +113,7 @@ async function readGpuLeaseMutex(
 
 /** Bound the caller's wait even if a filesystem operation stalls. Outstanding reads never mutate. */
 export async function observeGpuLeaseMutex(
-  dir: string, opts: { now?: () => number; staleMs?: number; timeoutMs?: number } = {},
+  dir: string, opts: GpuMutexObservationOptions = {},
 ): Promise<GpuMutexObservation> {
   const now = (opts.now ?? Date.now)();
   const timeoutMs = opts.timeoutMs ?? 2000;

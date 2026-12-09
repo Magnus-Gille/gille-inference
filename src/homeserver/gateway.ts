@@ -73,6 +73,7 @@ import {
   ExclusiveMaintenanceWindow,
   MaintenanceWindowBusyError,
   MaintenanceWindowDrainError,
+  MaintenanceWindowLeaseLostError,
   MaintenanceWindowTokenError,
   type MaintenanceWindowDependencies,
 } from "./maintenance-window.js";
@@ -6694,10 +6695,10 @@ export async function handleRequest(
           ? parsedBody as Record<string, unknown>
           : null;
       const action = body?.["action"];
-      if (action !== "open" && action !== "close") {
+      if (action !== "open" && action !== "verify" && action !== "close") {
         sendError(res, makeError("invalid_request_error", {
           param: "action",
-          message: "Field 'action' must be 'open' or 'close'.",
+          message: "Field 'action' must be 'open', 'verify', or 'close'.",
         }));
         lctx.status = 400;
         lctx.outcome = "bad_request";
@@ -6748,8 +6749,12 @@ export async function handleRequest(
           if (typeof token !== "string" || token.length < 1 || token.length > 256) {
             throw new MaintenanceWindowTokenError("maintenance window token is missing");
           }
-          await maintenanceWindow.close(token);
-          sendJson(res, 200, { restored: true });
+          if (action === "verify") {
+            sendJson(res, 200, { verified: true, evidence: await maintenanceWindow.verify(token) });
+          } else {
+            await maintenanceWindow.close(token);
+            sendJson(res, 200, { restored: true });
+          }
           lctx.status = 200;
           lctx.outcome = "ok";
         }
@@ -6764,7 +6769,8 @@ export async function handleRequest(
           lctx.status = 403;
           lctx.outcome = "forbidden";
           lctx.errorClass = "route_not_allowed";
-        } else if (error instanceof MaintenanceWindowBusyError || error instanceof MaintenanceWindowDrainError) {
+        } else if (error instanceof MaintenanceWindowBusyError || error instanceof MaintenanceWindowDrainError
+          || error instanceof MaintenanceWindowLeaseLostError) {
           sendError(res, makeError("server_busy", { message: error.message, retryAfterSeconds: 5 }));
           lctx.status = 503;
           lctx.outcome = "busy";
@@ -6803,6 +6809,8 @@ export async function handleRequest(
     }
     if (path === "/admin/maintenance" && method === "POST") {
       if (!requireAdmin()) return;
+      const rawBody = await readBody(req);
+      // The window can start while this request is waiting for its body.
       if (maintenanceWindow?.isBusy() === true) {
         sendError(res, makeError("server_busy", {
           message: "The server-owned exclusive maintenance window controls admission until it is restored.",
@@ -6817,7 +6825,7 @@ export async function handleRequest(
       // Parse to unknown and validate the container before reading `on`: a bare `null` (or a
       // JSON array/scalar) is valid JSON, so dereferencing it directly would throw a TypeError
       // and surface as a 500 instead of the documented 400.
-      const parsedBody = JSON.parse(await readBody(req)) as unknown;
+      const parsedBody = JSON.parse(rawBody) as unknown;
       const isPlainObject =
         typeof parsedBody === "object" && parsedBody !== null && !Array.isArray(parsedBody);
       const on = isPlainObject ? (parsedBody as { on?: unknown }).on : undefined;
