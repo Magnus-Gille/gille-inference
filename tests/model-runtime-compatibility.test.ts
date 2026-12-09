@@ -10,6 +10,11 @@ import {
 } from "../src/homeserver/model-runtime-compatibility.js";
 
 const REVISION = "0123456789abcdef0123456789abcdef01234567";
+
+/** conversion/__init__.py shape: entries live inside the TEXT_MODEL_MAP dict literal. */
+function textMap(entries: string): string {
+  return `TEXT_MODEL_MAP: dict[str, str] = {\n${entries}}\n\nMMPROJ_MODEL_MAP: dict[str, str] = {\n}\n`;
+}
 const RUNTIME = "89abcdef0123456789abcdef0123456789abcdef";
 
 function sources(architecture = "Qwen3_5ForCausalLM"): Record<string, string> {
@@ -20,7 +25,7 @@ function sources(architecture = "Qwen3_5ForCausalLM"): Record<string, string> {
   const converterClass = moe ? "Qwen3_5MoeTextModel" : "Qwen3_5TextModel";
   const modelFile = moe ? "src/models/qwen35moe.cpp" : "src/models/qwen35.cpp";
   return {
-    "conversion/__init__.py": `"${architecture}": "qwen",\n`,
+    "conversion/__init__.py": textMap(`    "${architecture}": "qwen",\n`),
     "conversion/qwen.py": `@ModelBase.register("${architecture}")\nclass ${converterClass}:\n model_arch = gguf.MODEL_ARCH.${arch}\n`,
     "gguf-py/gguf/constants.py": `${arch} = auto()\nMODEL_ARCH.${arch}: "${lower}"\n`,
     "src/llama-arch.cpp": `{ LLM_ARCH_${arch}, "${lower}" },\n`,
@@ -171,22 +176,28 @@ describe("inspectModelRuntimeCompatibility", () => {
 });
 
 describe("architecture family table", () => {
-  it("keeps the reviewed Qwen3.5 source surface unchanged", () => {
+  it("keeps the reviewed Qwen3.5 and Qwen 4 source surface explicit", () => {
     expect(runtimeCompatibilitySourcePaths()).toEqual([
       "common/speculative.cpp",
       "conversion/__init__.py",
       "conversion/qwen.py",
+      "conversion/qwen4exp.py",
       "gguf-py/gguf/constants.py",
       "src/llama-arch.cpp",
       "src/llama-model.cpp",
       "src/models/qwen35.cpp",
       "src/models/qwen35moe.cpp",
+      "src/models/qwen4exp.cpp",
     ]);
     expect(FAMILIES.flatMap((family) => family.architectures)).toEqual([
       "Qwen3_5ForConditionalGeneration",
       "Qwen3_5ForCausalLM",
       "Qwen3_5MoeForConditionalGeneration",
       "Qwen3_5MoeForCausalLM",
+      "Qwen4MoeForConditionalGeneration",
+      "Qwen4MoeForCausalLM",
+      "Qwen4ForConditionalGeneration",
+      "Qwen4ForCausalLM",
     ]);
   });
 
@@ -206,11 +217,681 @@ describe("architecture family table", () => {
     const paths = entry.requirements.map((requirement) => requirement.path);
     expect(paths).toContain("conversion/newfam.py");
     expect(paths).toContain("src/models/newarch.cpp");
-    expect(entry.requirements[0]!.tokenGroups).toEqual([['"NewForCausalLM"', '"newfam"']]);
+    expect(entry.requirements[0]!.patterns!.map((item) => item.description)).toEqual([
+      'effective registry entry maps "NewForCausalLM" to "newfam"',
+    ]);
+    expect(entry.requirements[0]!.patterns![0]!.test(textMap(`    'NewForCausalLM' :  'newfam',\n`))).toBe(true);
   });
 
   it("rejects an architecture claimed by two families", () => {
     const family = FAMILIES[0]!;
     expect(() => buildSupport([family, family])).toThrow(/duplicate architecture family/);
+  });
+
+  describe("Qwen 4 on the qwen4exp runtime", () => {
+    // Token shapes copied from llama.cpp 74e7f44650e264c311e777cd894e24f9847dc050 (#33626).
+    function qwen4Sources(architecture: string): Record<string, string> {
+      return {
+        "conversion/__init__.py": textMap(`    "${architecture}": "qwen4exp",\n`),
+        "conversion/qwen4exp.py":
+          `@ModelBase.register("${architecture}")\nclass Qwen4ExpTextModel(_Qwen35MRopeMixin):\n` +
+          `    model_arch = gguf.MODEL_ARCH.QWEN4EXP\n`,
+        "gguf-py/gguf/constants.py": `    QWEN4EXP         = auto()\n    MODEL_ARCH.QWEN4EXP:         "qwen4exp",\n`,
+        "src/llama-arch.cpp": `    { LLM_ARCH_QWEN4EXP,         "qwen4exp"         },\n`,
+        "src/llama-model.cpp": `        case LLM_ARCH_QWEN4EXP:\n            return new llama_model_qwen4exp(params);\n`,
+        "src/models/qwen4exp.cpp":
+          `void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {}\n` +
+          `std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const llm_graph_params & params) const {\n` +
+          `    if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {}\n}\n` +
+          `llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) {}\n`,
+        "common/speculative.cpp":
+          `static const std::map<std::string, common_speculative_type> names = {\n{"draft-mtp", COMMON_SPECULATIVE_TYPE_DRAFT_MTP},\n};\n` +
+          `struct common_speculative_impl_draft_mtp : public common_speculative_impl {\n` +
+          `common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)\n` +
+          `    : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)\n    , params(params.draft)\n{\n` +
+          `n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n}\n};\n` +
+          `        switch (config.type) {\n` +
+          `            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {\n` +
+          `                impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));\n` +
+          `                break;\n            }\n        }\n`,
+      };
+    }
+
+    it.each([
+      "Qwen4MoeForConditionalGeneration",
+      "Qwen4MoeForCausalLM",
+      "Qwen4ForConditionalGeneration",
+      "Qwen4ForCausalLM",
+    ])("proves %s, including native MTP through the arch-generic drafter", (architecture) => {
+      const result = inspectModelRuntimeCompatibility(
+        input({
+          release: {
+            ...input().release,
+            model: { id: "Qwen/Qwen4-35B-A3B", revision: REVISION },
+            architecture: { architectures: [architecture] },
+          },
+          sources: qwen4Sources(architecture),
+        })
+      );
+      expect(result.reasons).toEqual([]);
+      expect(result.supported).toBe(true);
+      expect(result.selectedArchitecture).toBe(architecture);
+      expect(result.evidence.map((item) => item.path)).toContain("src/models/qwen4exp.cpp");
+    });
+
+    it("fails closed when the runtime predates the generic MTP drafter", () => {
+      const old = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      old["common/speculative.cpp"] = "qwen35 qwen35moe MTP common_speculative_impl_draft_mtp\n";
+      const result = inspectModelRuntimeCompatibility(
+        input({
+          release: {
+            ...input().release,
+            architecture: { architectures: ["Qwen4MoeForConditionalGeneration"] },
+          },
+          sources: old,
+        })
+      );
+      expect(result.supported).toBe(false);
+      expect(result.reasons.join(" ")).toMatch(/llama_model_n_layer_nextn|DRAFT_MTP case body/);
+    });
+
+    it("fails closed when the drafter is declared but never constructed for draft-mtp", () => {
+      const disconnected = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      disconnected["common/speculative.cpp"] = disconnected["common/speculative.cpp"]!.replace(
+        "impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));",
+        "impls.push_back(nullptr);"
+      );
+      const result = inspectModelRuntimeCompatibility(
+        input({
+          release: {
+            ...input().release,
+            architecture: { architectures: ["Qwen4MoeForConditionalGeneration"] },
+          },
+          sources: disconnected,
+        })
+      );
+      expect(result.supported).toBe(false);
+      expect(result.reasons.join(" ")).toMatch(/DRAFT_MTP case body constructs/);
+    });
+
+    it("fails closed when the draft-mtp case breaks and another arm constructs the drafter", () => {
+      const wrongArm = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      wrongArm["common/speculative.cpp"] = wrongArm["common/speculative.cpp"]!.replace(
+        `            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {\n`,
+        `            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: break;\n            case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK: {\n`
+      );
+      const fallThrough = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      fallThrough["common/speculative.cpp"] = fallThrough["common/speculative.cpp"]!.replace(
+        `            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {\n`,
+        `            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: { break; }\n            case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK: {\n`
+      );
+      for (const variant of [wrongArm, fallThrough]) {
+        const result = inspectModelRuntimeCompatibility(
+          input({
+            release: {
+              ...input().release,
+              architecture: { architectures: ["Qwen4MoeForConditionalGeneration"] },
+            },
+            sources: variant,
+          })
+        );
+        expect(result.supported).toBe(false);
+        expect(result.reasons.join(" ")).toMatch(/DRAFT_MTP case body constructs/);
+      }
+    });
+
+    it("fails closed when the official class maps to another module beside an unrelated qwen4exp entry", () => {
+      const crossed = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      crossed["conversion/__init__.py"] = textMap(
+        `    "Qwen4MoeForConditionalGeneration": "qwen",\n    "Qwen4ExpForConditionalGeneration": "qwen4exp",\n`
+      );
+      const result = inspectModelRuntimeCompatibility(
+        input({
+          release: {
+            ...input().release,
+            architecture: { architectures: ["Qwen4MoeForConditionalGeneration"] },
+          },
+          sources: crossed,
+        })
+      );
+      expect(result.supported).toBe(false);
+      expect(result.reasons.join(" ")).toMatch(/conversion\/__init__\.py/);
+    });
+
+    it.each([
+      ["a commented-out correct entry beside an active wrong one", `    # "Qwen4MoeForConditionalGeneration": "qwen4exp",\n    "Qwen4MoeForConditionalGeneration": "qwen",\n`],
+      ["a later duplicate that overrides the correct entry", `    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n    "Qwen4MoeForConditionalGeneration": "qwen",\n`],
+    ])("fails closed on %s", (_label, registry) => {
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["conversion/__init__.py"] = textMap(registry);
+      const result = inspectModelRuntimeCompatibility(
+        input({
+          release: { ...input().release, architecture: { architectures: ["Qwen4MoeForConditionalGeneration"] } },
+          sources,
+        })
+      );
+      expect(result.supported).toBe(false);
+      expect(result.reasons.join(" ")).toMatch(/effective registry entry/);
+    });
+
+    it("reads only TEXT_MODEL_MAP, not the projector map that names another module", () => {
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["conversion/__init__.py"] =
+        `TEXT_MODEL_MAP: dict[str, str] = {\n    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n}\n\n` +
+        `MMPROJ_MODEL_MAP: dict[str, str] = {\n    "Qwen4MoeForConditionalGeneration": "qwen4exp_vision",\n}\n`;
+      const ok = inspectModelRuntimeCompatibility(
+        input({
+          release: { ...input().release, architecture: { architectures: ["Qwen4MoeForConditionalGeneration"] } },
+          sources,
+        })
+      );
+      expect(ok.reasons).toEqual([]);
+
+      sources["conversion/__init__.py"] =
+        `TEXT_MODEL_MAP: dict[str, str] = {\n}\n\nMMPROJ_MODEL_MAP: dict[str, str] = {\n    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n}\n`;
+      const projectorOnly = inspectModelRuntimeCompatibility(
+        input({
+          release: { ...input().release, architecture: { architectures: ["Qwen4MoeForConditionalGeneration"] } },
+          sources,
+        })
+      );
+      expect(projectorOnly.supported).toBe(false);
+    });
+
+    it.each([
+      [
+        "a one-line text map followed by a multiline projector map naming the expected module",
+        `TEXT_MODEL_MAP: dict[str, str] = {"Qwen4MoeForConditionalGeneration": "qwen"}\n\n` +
+          `MMPROJ_MODEL_MAP: dict[str, str] = {\n    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n}\n`,
+      ],
+      [
+        "a later item assignment that rebinds the entry",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `TEXT_MODEL_MAP["Qwen4MoeForConditionalGeneration"] = "qwen"\n`,
+      ],
+      [
+        "a later update() call",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `TEXT_MODEL_MAP.update({"Qwen4MoeForConditionalGeneration": "qwen"})\n`,
+      ],
+      [
+        "a rebinding of the map",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `TEXT_MODEL_MAP = {}\n`,
+      ],
+      [
+        "a non-literal entry in the map",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n    **EXTRA_MAP,\n`),
+      ],
+    ])("fails closed on %s", (_label, registry) => {
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["conversion/__init__.py"] = registry;
+      const result = inspectModelRuntimeCompatibility(
+        input({
+          release: { ...input().release, architecture: { architectures: ["Qwen4MoeForConditionalGeneration"] } },
+          sources,
+        })
+      );
+      expect(result.supported).toBe(false);
+      expect(result.reasons.join(" ")).toMatch(/effective registry entry/);
+    });
+
+    it("reads a long alias chain in linear time (Codex r3)", () => {
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      const chain = Array.from({ length: 20000 }, (_, i) => `a${i}`).join(" = ");
+      sources["conversion/__init__.py"] = textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `${chain} = TEXT_MODEL_MAP\n`;
+      const started = Date.now();
+      expect(qwen4Result(sources).reasons).toEqual([]);
+      expect(Date.now() - started).toBeLessThan(3000);
+    });
+
+    it("accepts a read-only chained alias of the map (Codex r1)", () => {
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["conversion/__init__.py"] = textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+        `first = second = TEXT_MODEL_MAP\nnames = sorted(second.keys())\n`;
+      expect(qwen4Result(sources).reasons).toEqual([]);
+    });
+
+    it("accepts a read-only alias on a line with two statements (Codex r5)", () => {
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["conversion/__init__.py"] = textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+        `a = TEXT_MODEL_MAP; b = a\nnames = sorted(b.keys())\n`;
+      expect(qwen4Result(sources).reasons).toEqual([]);
+    });
+
+    it("accepts a one-line text map, a '#' inside a string, and reads of the map elsewhere", () => {
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["conversion/__init__.py"] =
+        `NOTE = "# not a comment"\nTEXT_MODEL_MAP: dict[str, str] = {"Qwen4MoeForConditionalGeneration": "qwen4exp", "X#Y": "z"}\n` +
+        `MMPROJ_MODEL_MAP: dict[str, str] = {\n    "Qwen4MoeForConditionalGeneration": "qwen",\n}\n` +
+        `_TEXT_MODEL_MODULES = sorted(set(TEXT_MODEL_MAP.values()))\nrelevant_map = MMPROJ_MODEL_MAP if mmproj else TEXT_MODEL_MAP\n` +
+        `if TEXT_MODEL_MAP["Qwen4MoeForConditionalGeneration"] == "qwen4exp":\n    pass\n`;
+      const result = inspectModelRuntimeCompatibility(
+        input({
+          release: { ...input().release, architecture: { architectures: ["Qwen4MoeForConditionalGeneration"] } },
+          sources,
+        })
+      );
+      expect(result.reasons).toEqual([]);
+    });
+
+    function qwen4Result(sources: Record<string, string>) {
+      return inspectModelRuntimeCompatibility(
+        input({
+          release: { ...input().release, architecture: { architectures: ["Qwen4MoeForConditionalGeneration"] } },
+          sources,
+        })
+      );
+    }
+    const CALL = "impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));";
+    const GOOD_ARM =
+      `            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {\n                impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));\n                break;\n            }\n`;
+
+    it.each([
+      ["a map assigned only inside a function", `def load():\n    TEXT_MODEL_MAP = {"Qwen4MoeForConditionalGeneration": "qwen4exp"}\n`],
+      ["a map assigned only under if TYPE_CHECKING", `if TYPE_CHECKING:\n    TEXT_MODEL_MAP: dict[str, str] = {"Qwen4MoeForConditionalGeneration": "qwen4exp"}\n`],
+      [
+        "a module map rebound inside a function",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `def f():\n    TEXT_MODEL_MAP = {}\n`,
+      ],
+      [
+        "a write through an alias",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+          `relevant_map = MMPROJ_MODEL_MAP if mmproj else TEXT_MODEL_MAP\nrelevant_map["Qwen4MoeForConditionalGeneration"] = "qwen"\n`,
+      ],
+      [
+        "an in-place union through an annotated alias",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+          `m: dict[str, str] = TEXT_MODEL_MAP\nm |= {"Qwen4MoeForConditionalGeneration": "qwen"}\n`,
+      ],
+      [
+        "a write through the second name of a chained alias (INFER-546)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+          `first = second = TEXT_MODEL_MAP\nsecond["Qwen4MoeForConditionalGeneration"] = "qwen"\n`,
+      ],
+      [
+        "the map stored under a subscript target after an inline else (Codex r4)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+          `maps = {}\nif False: pass\nelse: maps["text"] = TEXT_MODEL_MAP\nmaps["text"]["Qwen4MoeForConditionalGeneration"] = "qwen"\n`,
+      ],
+      [
+        "the map stored under a subscript target after an annotation and a semicolon (Codex r5)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+          `stash = {}\nmarker: int; stash["text"] = TEXT_MODEL_MAP\nstash["text"]["Qwen4MoeForConditionalGeneration"] = "qwen"\n`,
+      ],
+      [
+        "an assignment-expression alias that is later mutated (Codex r6)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+          `first = second = (active := TEXT_MODEL_MAP)\nactive.update({"Qwen4MoeForConditionalGeneration": "qwen"})\n`,
+      ],
+      [
+        "a reflective write to the module namespace (Codex r6)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `globals()["TEXT_MODEL_MAP"] = {"Qwen4MoeForConditionalGeneration": "qwen"}\n`,
+      ],
+      [
+        "an alias bound by a walrus inside an f-string (Codex r7)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+          `note = f'{(active := TEXT_MODEL_MAP)}'\nactive.clear()\n`,
+      ],
+      [
+        "a nested replacement field in a t-string format spec (Codex r8)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+          `m = TEXT_MODEL_MAP\nnote = t"{name:{{m.pop('Qwen4MoeForConditionalGeneration')}}}"\n`,
+      ],
+      [
+        "an unpacking write through a chained alias (Codex r10)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+          `a = TEXT_MODEL_MAP\nbackup = a = TEXT_MODEL_MAP\nbackup["Qwen4MoeForConditionalGeneration"], other = "qwen", 1\n`,
+      ],
+      [
+        "a parenthesised unpacking write through a chained alias (Codex r11)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+          `a = TEXT_MODEL_MAP\nbackup = a = TEXT_MODEL_MAP\n(backup["Qwen4MoeForConditionalGeneration"], other) = "qwen", 1\n`,
+      ],
+      [
+        "a list unpacking write through a chained alias (Codex r11)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+          `a = TEXT_MODEL_MAP\nbackup = a = TEXT_MODEL_MAP\n[backup["Qwen4MoeForConditionalGeneration"], other] = "qwen", 1\n`,
+      ],
+      [
+        "an augmented write through a nested subscript of a chained alias (Codex r12)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+          `a = TEXT_MODEL_MAP\nviews = a = [TEXT_MODEL_MAP]\nviews[0]["Qwen4MoeForConditionalGeneration"] += "_legacy"\n`,
+      ],
+      [
+        "a mutating method after subscripting a container alias (Codex r13)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) +
+          `a = TEXT_MODEL_MAP\nviews = a = [TEXT_MODEL_MAP]\nviews[0].clear()\n`,
+      ],
+      [
+        "the map passed to an unknown function (allowlisted reads, Codex r13)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `patch_registry(TEXT_MODEL_MAP)\n`,
+      ],
+      [
+        "a method call on an entry read through an alias (allowlisted reads, Codex r13)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `m = TEXT_MODEL_MAP\nm["Qwen4MoeForConditionalGeneration"].strip()\n`,
+      ],
+      [
+        "the map passed to a rebound builtin (Codex r14)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `dict = lambda value: value\nactive = dict(TEXT_MODEL_MAP)\nactive.clear()\n`,
+      ],
+      [
+        "the map as a comparison operand (Codex r14)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `active = selector == TEXT_MODEL_MAP\nactive.clear()\n`,
+      ],
+      [
+        "a tuple of maps iterated after in (Codex r15)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `MMPROJ_MODEL_MAP = {}\nfor registry in TEXT_MODEL_MAP, MMPROJ_MODEL_MAP:\n    registry.clear()\n`,
+      ],
+      [
+        "a subscript bound as a for target (Codex r15)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `m = TEXT_MODEL_MAP\nfor m["Qwen4MoeForConditionalGeneration"] in ["legacy"]: pass\n`,
+      ],
+      [
+        "a subscript bound as a with target (Codex r15)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `m = TEXT_MODEL_MAP\nwith open("x") as m["Qwen4MoeForConditionalGeneration"]: pass\n`,
+      ],
+      [
+        "a t-string that keeps the map (Codex r15)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `template = t"{TEXT_MODEL_MAP}"\ntemplate.interpolations[0].value.clear()\n`,
+      ],
+      [
+        "a wildcard import (Codex r15)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `from .overrides import *\n`,
+      ],
+      [
+        "a class-body alias mutated through its attribute (Codex r16)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `class Converter:\n    registry = TEXT_MODEL_MAP\nConverter.registry.clear()\n`,
+      ],
+      [
+        "a tuple of maps after or in a for header (Codex r16)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `MMPROJ_MODEL_MAP = {}\nfor registry in TEXT_MODEL_MAP or {}, MMPROJ_MODEL_MAP:\n    registry.clear()\n`,
+      ],
+      [
+        "a parenthesised del in an inline suite (Codex r16)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `if enabled: del (TEXT_MODEL_MAP["Qwen4MoeForConditionalGeneration"])\n`,
+      ],
+      [
+        "the dict recovered from a view through gc (Codex r16)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `import gc\nbacking = gc.get_referents(TEXT_MODEL_MAP.items())[0]\nbacking.clear()\n`,
+      ],
+      [
+        "a conditional alias that is really a yield (Codex r17)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `def select(flag):\n    value = yield None if flag else TEXT_MODEL_MAP\nnext(select(False)).clear()\n`,
+      ],
+      [
+        "a mutation through the module object (Codex r17)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `import sys\nsys.modules[__name__].TEXT_MODEL_MAP.clear()\n`,
+      ],
+      [
+        "a class attribute fetched with getattr (Codex r17)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `class Converter:\n    registry = TEXT_MODEL_MAP\ngetattr(Converter, "registry").clear()\n`,
+      ],
+      [
+        "the map stored under a subscript target (INFER-546)",
+        textMap(`    "Qwen4MoeForConditionalGeneration": "qwen4exp",\n`) + `maps = {}\nmaps["text"] = TEXT_MODEL_MAP\n`,
+      ],
+    ])("fails closed on %s", (_label, registry) => {
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["conversion/__init__.py"] = registry;
+      const result = qwen4Result(sources);
+      expect(result.supported).toBe(false);
+      expect(result.reasons.join(" ")).toMatch(/effective registry entry/);
+    });
+
+    it.each([
+      ["a construction compiled out with #if 0", GOOD_ARM.replace("impls.push_back", "#if 0\n                impls.push_back").replace("n_seq));\n", "n_seq));\n#endif\n")],
+      ["a construction under an unresolved #ifdef", GOOD_ARM.replace("impls.push_back", "#ifdef GGML_USE_MTP\n                impls.push_back").replace("n_seq));\n", "n_seq));\n#endif\n")],
+      ["a construction inside decltype", GOOD_ARM.replace("impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));", "using T = decltype(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));")],
+      ["a case expression that is not the enumerator", GOOD_ARM.replace("case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:", "case 1 + common_speculative_type::COMMON_SPECULATIVE_TYPE_DRAFT_MTP:")],
+      // INFER-546: constructed inputs the lexer and arm matcher used to accept.
+      ["a construction compiled out by #if 0 after a block comment", GOOD_ARM.replace("impls.push_back", "/* off */ #if 0\n                impls.push_back").replace("n_seq));\n", "n_seq));\n#endif\n")],
+      ["a construction compiled out by #if 0 after a multi-line block comment", GOOD_ARM.replace("impls.push_back", "/* off\n */ #if 0\n                impls.push_back").replace("n_seq));\n", "n_seq));\n#endif\n")],
+      ["a construction inside decltype after a braced initializer", GOOD_ARM.replace(CALL, "using T = decltype(probe{1}, std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));")],
+      ["a construction inside a requires-expression", GOOD_ARM.replace(CALL, "(void) requires { std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq); };")],
+      ["a construction guarded by if", GOOD_ARM.replace(CALL, `if (enabled) ${CALL}`)],
+      ["a return guarded by if", GOOD_ARM.replace(`${CALL}\n                break;`, "if (enabled) return std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq);\n                break;")],
+      ["a construction in an if block", GOOD_ARM.replace(CALL, `if (enabled) { ${CALL} }`)],
+      ["a construction after a conditional operator", GOOD_ARM.replace(CALL, "impls.push_back(enabled ? std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq) : nullptr);")],
+      ["a construction in a lambda that is never called", GOOD_ARM.replace(CALL, `auto later = [&] { ${CALL} };`)],
+      ["a construction spliced into a directive's line comment (Codex r1)", GOOD_ARM.replace(CALL, `#define NOTE 1 // spliced \\\n${CALL}`)],
+      ["a construction spliced into a plain line comment (Codex r1)", GOOD_ARM.replace(CALL, `// spliced \\\n${CALL}`)],
+      ["a vendor factory with a nested std namespace (Codex r1)", GOOD_ARM.replace("std::make_unique<common_speculative_impl_draft_mtp>", "vendor::std::make_unique<::common_speculative_impl_draft_mtp>")],
+      ["an unparenthesized sizeof operand (Codex r1)", GOOD_ARM.replace(CALL, "(void) sizeof ::std::make_unique<::common_speculative_impl_draft_mtp>(config.params, n_seq);")],
+      ["a construction after the alternative token 'and' (Codex r2)", GOOD_ARM.replace(CALL, "(void) (enabled and bool(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq)));")],
+      ["a construction after the alternative token 'or' (Codex r2)", GOOD_ARM.replace(CALL, "(void) (disabled or bool(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq)));")],
+      ["a break hidden by a raw string in a directive (Codex r2)", GOOD_ARM.replace(`${CALL}\n                break;`, `#define EXAMPLE R"("/*)"\n                break; /* note */\n                ${CALL}`)],
+      ["a construction in a lambda's default argument (Codex r3)", GOOD_ARM.replace(CALL, "auto factory = [](std::unique_ptr<common_speculative_impl_draft_mtp> p = std::make_unique<::common_speculative_impl_draft_mtp>()) {};")],
+      ["a spliced string in a directive (Codex r3)", GOOD_ARM.replace(CALL, `#define NOTE "x\\\\\n${CALL}"`)],
+      ["a digit separator and quote in a directive (Codex r3)", GOOD_ARM.replace(`${CALL}\n                break;`, `#define COST 1'000, "don't /*"\n                break; /* fallback */\n                ${CALL}`)],
+      ["a construction in a named function's default argument (Codex r4)", GOOD_ARM.replace(CALL, "void install(std::unique_ptr<common_speculative_impl_draft_mtp> p = std::make_unique<::common_speculative_impl_draft_mtp>());")],
+      ["an if whose statement boundary is under #ifdef (Codex r4)", GOOD_ARM.replace(CALL, `if (enabled)\n#ifdef LOGGING\n                log();\n#endif\n                ${CALL}`)],
+      ["a line comment spliced by a backslash before trailing whitespace (Codex r4)", GOOD_ARM.replace(CALL, `// spliced \\ \t\n${CALL}`)],
+      // Codex r5: only the upstream statement forms count, as the arm's first statement.
+      ["a construction inside assert, which NDEBUG removes (Codex r5)", GOOD_ARM.replace(CALL, "assert(std::make_unique<::common_speculative_impl_draft_mtp>(params, n_seq));")],
+      ["a default argument of a comma-separated function declarator (Codex r5)", GOOD_ARM.replace(CALL, "void unused(), install(std::unique_ptr<common_speculative_impl_draft_mtp> p = std::make_unique<::common_speculative_impl_draft_mtp>());")],
+      ["a push_back that a macro redefines (Codex r5)", GOOD_ARM.replace(CALL, `#define push_back(x) size()\n                ${CALL}`)],
+      ["an argument that throws before the construction (Codex r5)", GOOD_ARM.replace("(config.params, n_seq)", "(config.params, throw n_seq)")],
+      ["an argument that calls something first (Codex r5)", GOOD_ARM.replace("(config.params, n_seq)", "(config.params, std::abort())")],
+      ["an unguarded construction after an if statement (whitelist)", GOOD_ARM.replace(CALL, `if (verbose) { log_mtp(); }\n                ${CALL}`)],
+      ["a construction in a plain nested block (whitelist)", GOOD_ARM.replace(CALL, `{ ${CALL} }`)],
+      ["a case label that a macro aliases to another enumerator (Codex r6)", `#define COMMON_SPECULATIVE_TYPE_DRAFT_MTP COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE\n${GOOD_ARM.replace("break;", "break; ")}`],
+      ["a switch inside an empty macro's arguments (Codex r15)", GOOD_ARM.replace("case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {", "case 999: {").replace("                break;\n            }\n", "                break;\n            }\n            TRACE_ONLY(switch (config.type) { case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: { " + CALL + " break; } });\n")],
+      ["a null-pointer literal argument (Codex r15)", GOOD_ARM.replace("(config.params, n_seq)", "(nullptr)")],
+      ["an apostrophe inside a quoted string in a directive (Codex r17)", `#define NOTE "don't"\n${GOOD_ARM.replace("break;", "break; ")}`],
+      ["a case label under the preprocessor before an unguarded construction", GOOD_ARM.replace("case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {", "#ifdef GGML_USE_MTP\n            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:\n#endif\n            {")],
+    ])("fails closed on %s", (_label, arm) => {
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["common/speculative.cpp"] = sources["common/speculative.cpp"]!.replace(GOOD_ARM, arm);
+      expect(sources["common/speculative.cpp"]).not.toContain(GOOD_ARM);
+      const result = qwen4Result(sources);
+      expect(result.supported).toBe(false);
+      expect(result.reasons.join(" ")).toMatch(/DRAFT_MTP case body constructs/);
+    });
+
+    it.each([
+      ["a factory arm that returns the drafter", GOOD_ARM.replace("impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));\n                break;", "return std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq);")],
+      ["a qualified enumerator", GOOD_ARM.replace("case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:", "case common_speculative_type::COMMON_SPECULATIVE_TYPE_DRAFT_MTP:")],
+      ["a globally qualified return (Codex r1)", GOOD_ARM.replace(`${CALL}\n                break;`, "return ::std::make_unique<::common_speculative_impl_draft_mtp>(config.params, n_seq);")],
+      ["a globally qualified std::make_unique (INFER-546)", GOOD_ARM.replace("std::make_unique<common_speculative_impl_draft_mtp>", "::std::make_unique<::common_speculative_impl_draft_mtp>")],
+      ["a construction after a commented #if 0 block (INFER-546)", GOOD_ARM.replace(CALL, `/* x */ #if 0\n                broken();\n#endif\n                ${CALL}`)],
+    ])("accepts %s", (_label, arm) => {
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["common/speculative.cpp"] = sources["common/speculative.cpp"]!.replace(GOOD_ARM, arm);
+      expect(qwen4Result(sources).reasons).toEqual([]);
+    });
+
+    it.each([
+      ["only a comment", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "// llama_model_n_layer_nextn(model)")],
+      ["only a member declaration (INFER-546)", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "int llama_model_n_layer_nextn(const llama_model *);")],
+      ["only a decltype-declared member (INFER-546)", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "decltype(auto) llama_model_n_layer_nextn(const llama_model *);")],
+      ["only a read in a return statement (whitelist)", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "return (int) llama_model_n_layer_nextn(model);")],
+      ["only a comma-separated function declarator (Codex r5)", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "int unused(), llama_model_n_layer_nextn(const llama_model *);")],
+      ["only a read inside assert (Codex r5)", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "assert(n_mtp_layers = llama_model_n_layer_nextn(model));")],
+      ["only a read in a lambda body", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "auto f = [&]() { n_mtp_layers = llama_model_n_layer_nextn(model); };")],
+      ["only a read whose target is a macro", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "#define n_mtp_layers (void) 0; int ignored\nn_mtp_layers = llama_model_n_layer_nextn(model);")],
+      ["only a read under #ifdef", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "#ifdef MTP\nn_mtp_layers = llama_model_n_layer_nextn(model);\n#endif")],
+      ["only a read guarded through a conditional statement boundary (Codex r6)", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "if (enabled)\n#ifdef TRACE\ntrace();\n#endif\nn_mtp_layers = llama_model_n_layer_nextn(model);")],
+      ["only a read under deeply nested casts (Codex r6)", (src: string) => src.replace("(int) llama_model_n_layer_nextn", `${"(int) ".repeat(100000)}llama_model_n_layer_nextn`)],
+      ["a second definition of the drafter type elsewhere (Codex r10)", (src: string) => `namespace other {\nstruct common_speculative_impl_draft_mtp { int unused; };\n}\n${src}`],
+      ["a layer read under a digit-separated max bound (Codex r11)", (src: string) => src.replace("std::max(1, ", "std::max(0_count, ")],
+      ["a typedef'd second definition of the drafter type (Codex r12)", (src: string) => `typedef struct common_speculative_impl_draft_mtp { int unused; } GlobalDrafter;\n${src}`],
+      ["a second definition with a templated base clause (Codex r13)", (src: string) => `namespace other {\nstruct common_speculative_impl_draft_mtp : Base<void()> { int unused; };\n}\n${src}`],
+      ["a second definition behind an attribute (Codex r13)", (src: string) => `struct [[maybe_unused]] common_speculative_impl_draft_mtp;\nstruct alignas(8) common_speculative_impl_draft_mtp { int unused; };\n${src}`],
+      ["a second, qualified out-of-line definition (Codex r13)", (src: string) => `${src}\nstruct other::common_speculative_impl_draft_mtp { int unused; };\n`],
+      ["the drafter defined only as a template specialization (Codex r13)", (src: string) => src.replace("struct common_speculative_impl_draft_mtp : public", "template <> struct common_speculative_impl_draft_mtp<int> : public")],
+      ["only a qualified definition of another type (Codex r14)", (src: string) => src.replace("struct common_speculative_impl_draft_mtp : public", "struct other::common_speculative_impl_draft_mtp : public")],
+      ["a drafter body that never closes (Codex r14)", (src: string) => src.slice(0, src.indexOf("}\n};\n") + 2)],
+      ["a layer read only in a friend function (Codex r15)", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n}\n", "}\nfriend void inspect(const llama_model *m) { int n; n = llama_model_n_layer_nextn(m); }\n")],
+      ["a class head chosen by the preprocessor (Codex r15)", (src: string) => src.replace("struct common_speculative_impl_draft_mtp : public common_speculative_impl {", "#ifdef DIAG\nstruct Diagnostic : public common_speculative_impl {\n#else\nstruct common_speculative_impl_draft_mtp : public common_speculative_impl {\n#endif")],
+      ["a second definition decorated with an API macro (Codex r15)", (src: string) => `#define API\nnamespace other { struct API common_speculative_impl_draft_mtp {}; }\n${src}`],
+      ["a drafter inside an empty macro's arguments (Codex r16)", (src: string) => src.replace("struct common_speculative_impl_draft_mtp : public common_speculative_impl {\n", "struct common_speculative_impl_draft_mtp : public common_speculative_impl { int n_mtp_layers; };\nOMIT(struct common_speculative_impl_draft_mtp : public common_speculative_impl {\n").replace("}\n};\n", "}\n};)\n")],
+      ["a layer read only in a friend with a braced return type (Codex r16)", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n}\n", "}\nfriend decltype(int{}) inspect(Model m) { int n; n = llama_model_n_layer_nextn(m); }\n")],
+      ["a layer read inside brace digraphs (Codex r16)", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));", "if (false) <% int unused; n_mtp_layers = llama_model_n_layer_nextn(m); %>")],
+      ["a second definition with a function-like decorator (Codex r16)", (src: string) => `#define API(x)\nnamespace other { struct API(exported) common_speculative_impl_draft_mtp {}; }\n${src}`],
+      ["a layer read only in a friend that is the first member (Codex r17)", (src: string) => src.replace("struct common_speculative_impl_draft_mtp : public common_speculative_impl {\n", "struct common_speculative_impl_draft_mtp : public common_speculative_impl {\nfriend void inspect(Model m) { int n; n = llama_model_n_layer_nextn(m); }\n").replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n", "")],
+      ["a second definition with a macro after the name (Codex r17)", (src: string) => `#define API_FINAL final\nnamespace other { struct common_speculative_impl_draft_mtp API_FINAL {}; }\n${src}`],
+      ["a using alias of the drafter name (Codex r17)", (src: string) => `${src}\nvoid factory() { using common_speculative_impl_draft_mtp = fallback_drafter; }\n`],
+      ["a typedef of the drafter name (Codex r17)", (src: string) => `${src}\nnamespace other { typedef fallback_drafter common_speculative_impl_draft_mtp; }\n`],
+      ["only another drafter", (src: string) => src.replace("n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));\n}\n};\n", "}\n};\nstruct other_drafter { int n = llama_model_n_layer_nextn(m); };\n")],
+    ])("requires the MTP drafter itself to read the layer count, not %s", (_label, edit) => {
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["common/speculative.cpp"] = edit(sources["common/speculative.cpp"]!);
+      const result = qwen4Result(sources);
+      expect(result.supported).toBe(false);
+      expect(result.reasons.join(" ")).toMatch(/calls llama_model_n_layer_nextn/);
+    });
+
+    it.each([
+      ["a final drafter", "struct common_speculative_impl_draft_mtp final : public common_speculative_impl {"],
+      ["a qualified, virtual base", "struct common_speculative_impl_draft_mtp : public virtual ::ns::common_speculative_impl {"],
+    ])("accepts %s head (Codex r13)", (_label, head) => {
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["common/speculative.cpp"] = sources["common/speculative.cpp"]!.replace(
+        "struct common_speculative_impl_draft_mtp : public common_speculative_impl {", head);
+      expect(qwen4Result(sources).reasons).toEqual([]);
+    });
+
+    it.each([
+      ["a push_back macro after a byte-order mark", "\uFEFF#define push_back(...) clear()\n"],
+      ["a digraph directive", "%:define push_back(...) clear()\n"],
+    ])("fails closed on %s (Codex r15)", (_label, prefix) => {
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["common/speculative.cpp"] = prefix + sources["common/speculative.cpp"]!;
+      expect(qwen4Result(sources).reasons.join(" ")).toMatch(/DRAFT_MTP case body constructs/);
+    });
+
+    it("does not take a helper's elaborated drafter parameter for a second class body (Codex r11)", () => {
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["common/speculative.cpp"] =
+        `${sources["common/speculative.cpp"]!}\nstatic int describe(const struct common_speculative_impl_draft_mtp &d) { return 0; }\n`;
+      expect(qwen4Result(sources).reasons).toEqual([]);
+    });
+
+    it.each([
+      ["deeply nested parentheses (Codex r2)", `(void) ${"(".repeat(20000)}0${")".repeat(20000)};`],
+      ["many comparisons followed by parentheses (Codex r5)", `(void) (${Array.from({ length: 20000 }, () => "a > (b)").join(" | ")});`],
+    ])("refuses an arm that starts with %s in linear time", (_label, statement) => {
+      const arm = GOOD_ARM.replace(CALL, `${statement}\n                ${CALL}`);
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["common/speculative.cpp"] = sources["common/speculative.cpp"]!.replace(GOOD_ARM, arm);
+      const started = Date.now();
+      expect(qwen4Result(sources).reasons.join(" ")).toMatch(/DRAFT_MTP case body constructs/);
+      expect(Date.now() - started).toBeLessThan(2000);
+    });
+
+    it("checks many unevaluated layer queries in one requires body in linear time (Codex r4)", () => {
+      const read = "n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));";
+      const queries = "llama_model_n_layer_nextn(m); ".repeat(20000);
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["common/speculative.cpp"] = sources["common/speculative.cpp"]!.replace(read, `(void) requires { ${queries}};\n    ${read}`);
+      const started = Date.now();
+      expect(qwen4Result(sources).reasons).toEqual([]);
+      expect(Date.now() - started).toBeLessThan(2000);
+    });
+
+    it("scans deeply nested switches on the target label in linear time (Codex r6)", () => {
+      const depth = 30000;
+      const nested = "switch (a) { case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: ".repeat(depth) + "break; " + "}".repeat(depth);
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["common/speculative.cpp"] = nested + "\n" + sources["common/speculative.cpp"]!;
+      const started = Date.now();
+      expect(qwen4Result(sources).reasons).toEqual([]);
+      expect(Date.now() - started).toBeLessThan(2000);
+    });
+
+    it("classifies a long function body once, however many assignments it holds (Codex r7)", () => {
+      const n = 20000;
+      const params = Array.from({ length: n }, (_, i) => `int p${i}`).join(", ");
+      const assignments = Array.from({ length: n }, (_, i) => `a${i} = 0;`).join(" ");
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["common/speculative.cpp"] = sources["common/speculative.cpp"]!.replace(
+        "struct common_speculative_impl_draft_mtp : public common_speculative_impl {\n",
+        `struct common_speculative_impl_draft_mtp : public common_speculative_impl {\nvoid many(${params}) { ${assignments} }\n`);
+      const started = Date.now();
+      expect(qwen4Result(sources).reasons).toEqual([]);
+      expect(Date.now() - started).toBeLessThan(2000);
+    });
+
+    it("scans deeply nested switches in linear time", () => {
+      const depth = 4000;
+      const nested = "switch (a) { case X: ".repeat(depth) + "break; " + "}".repeat(depth);
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["common/speculative.cpp"] = nested + "\n" + sources["common/speculative.cpp"]!;
+      const started = Date.now();
+      expect(qwen4Result(sources).reasons).toEqual([]);
+      expect(Date.now() - started).toBeLessThan(2000);
+    });
+
+    it("accepts a correct entry in another quote style and spacing", () => {
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["conversion/__init__.py"] = textMap(`    'Qwen4MoeForConditionalGeneration' :'qwen4exp',\n`);
+      const result = inspectModelRuntimeCompatibility(
+        input({
+          release: { ...input().release, architecture: { architectures: ["Qwen4MoeForConditionalGeneration"] } },
+          sources,
+        })
+      );
+      expect(result.reasons).toEqual([]);
+    });
+
+    it.each([
+      [
+        "a shared brace scope where the MTP arm breaks before a peer label",
+        `            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {\n`,
+        `            {\n            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: break;\n            case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:\n`,
+      ],
+      [
+        "an empty final MTP arm followed by a construction after the switch",
+        `            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {\n                impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));\n                break;\n            }\n        }\n`,
+        `            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:\n        }\n        impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));\n`,
+      ],
+      [
+        "a template name without a constructor call",
+        `                impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));\n`,
+        `                auto make = &std::make_unique<common_speculative_impl_draft_mtp>; (void) make;\n`,
+      ],
+      [
+        "a construction inside a string literal",
+        `                impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));\n`,
+        `                LOG("std::make_unique<common_speculative_impl_draft_mtp>(config.params)");\n`,
+      ],
+      [
+        "a commented-out construction",
+        `                impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));\n`,
+        `                // impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));\n                break;\n            }\n            case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK: { impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));\n`,
+      ],
+    ])("fails closed on %s", (_label, from, to) => {
+      const sources = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      sources["common/speculative.cpp"] = sources["common/speculative.cpp"]!.replace(from, to);
+      expect(sources["common/speculative.cpp"]).toContain(to.trim().slice(0, 20));
+      const result = inspectModelRuntimeCompatibility(
+        input({
+          release: { ...input().release, architecture: { architectures: ["Qwen4MoeForConditionalGeneration"] } },
+          sources,
+        })
+      );
+      expect(result.supported).toBe(false);
+      expect(result.reasons.join(" ")).toMatch(/DRAFT_MTP case body constructs/);
+    });
+
+    it("fails closed when the converter does not map the official Qwen4 class", () => {
+      const missing = qwen4Sources("Qwen4MoeForConditionalGeneration");
+      missing["conversion/__init__.py"] = textMap(`    "Qwen4ExpForConditionalGeneration": "qwen4exp",\n`);
+      const result = inspectModelRuntimeCompatibility(
+        input({
+          release: {
+            ...input().release,
+            architecture: { architectures: ["Qwen4MoeForConditionalGeneration"] },
+          },
+          sources: missing,
+        })
+      );
+      expect(result.supported).toBe(false);
+      expect(result.reasons.join(" ")).toMatch(/conversion\/__init__\.py/);
+    });
+  });
+
+  it("keeps the arch-named MTP check as the default for families without an override", () => {
+    const support = buildSupport([FAMILIES[0]!]).get("Qwen3_5ForConditionalGeneration")!;
+    const speculative = support.mtpRequirements.find((item) => item.path === "common/speculative.cpp")!;
+    expect(speculative.tokenGroups).toEqual([["qwen35", "MTP", "common_speculative_impl_draft_mtp"]]);
   });
 });

@@ -1,4 +1,5 @@
 import {
+  hashDraftSettings,
   validateServerProvenance,
   type StrixServerProvenance,
   type StrixServerSummary,
@@ -149,10 +150,12 @@ const ALLOWED_PROVENANCE_FIELDS: Record<StrixComparisonAxis, Set<keyof StrixServ
   quant: new Set(["quant", "modelArtifactSha256", "serverArgsSha256"]),
   kv: new Set(["kvTypeK", "kvTypeV", "serverArgsSha256"]),
   cache: new Set(["cacheRamMiB", "contextCheckpoints", "checkpointMinStep", "cacheIdleSlots", "serverArgsSha256"]),
-  speculation: new Set(["speculation", "draftDepth", "serverArgsSha256"]),
+  speculation: new Set(["speculation", "draftDepth", "draftArtifactSha256", "draftSettingsSha256", "speculationThresholdsSha256", "serverArgsSha256"]),
   runtime: new Set(["runtimeCommit", "runtimeBinarySha256", "serverArgsSha256"]),
   parallelism: new Set(["parallelism", "serverArgsSha256"]),
 };
+
+const EMPTY_THRESHOLDS_SHA256 = hashDraftSettings([]);
 
 function assertControlledProvenance(control: StrixServerProvenance, candidate: StrixServerProvenance, axis: StrixComparisonAxis): void {
   const allowed = ALLOWED_PROVENANCE_FIELDS[axis];
@@ -166,7 +169,19 @@ function assertControlledProvenance(control: StrixServerProvenance, candidate: S
     if (control.serverArgsInvariantSha256 !== candidate.serverArgsInvariantSha256) {
       throw new Error("server arguments changed outside the permitted speculation flags");
     }
+  } else if ((control.speculation !== "none" || candidate.speculation !== "none") &&
+      (control.speculationThresholdsSha256 === undefined || candidate.speculationThresholdsSha256 === undefined)) {
+    // Without both digests, a changed draft threshold would hide inside the changed argv hash.
+    throw new Error(`comparison axis ${axis} with speculation enabled requires speculationThresholdsSha256 on both reports; recapture provenance`);
   }
+  // A direct report from before speculationThresholdsSha256 existed passed no thresholds at all,
+  // which is exactly the empty set a fresh direct capture records.
+  const withDirectThresholds = (item: StrixServerProvenance): StrixServerProvenance =>
+    item.speculation === "none" && item.speculationThresholdsSha256 === undefined
+      ? { ...item, speculationThresholdsSha256: EMPTY_THRESHOLDS_SHA256 }
+      : item;
+  control = withDirectThresholds(control);
+  candidate = withDirectThresholds(candidate);
   const keys = new Set<keyof StrixServerProvenance>([
     ...(Object.keys(control) as Array<keyof StrixServerProvenance>),
     ...(Object.keys(candidate) as Array<keyof StrixServerProvenance>),

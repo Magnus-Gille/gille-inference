@@ -1,12 +1,13 @@
 /** Proof reconciliation for an explicitly accepted host boundary; never discovers or authorizes one. */
 import { z } from "zod";
+import { legacyUtcDatetime } from "./zod-compat.js";
 import { performance } from "node:perf_hooks";
 import { installBackendInventorySchema, hashInstallBackendInventory, type InstallBackendInventory } from "./install-backend-inventory.js";
 
 const id = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/);
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const count = z.number().int().nonnegative().safe();
-const timestamp = z.string().datetime();
+const timestamp = legacyUtcDatetime();
 export const installCoverageBindingSchema = z.object({
   schemaVersion: z.literal(1), inventorySha256: digest, boundaryIdentitySha256: digest,
   expiresAt: timestamp, maxObservationAgeMs: z.number().int().min(1).max(60_000),

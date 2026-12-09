@@ -206,6 +206,11 @@
       while the model loads.</p>
     <p><strong>Owner reasoning:</strong> MCP <span class="badge mono">ask</span> can optionally return
       native reasoning text separately from the answer. This is owner-only and off by default.</p>
+    <p><strong>Images in chat:</strong> on image-capable models, each
+      <span class="badge mono">image_url</span> part in a chat request reserves 4,096 tokens against
+      your TPM, daily and credit limits before admission, whatever its base64 size, on top of the
+      text and your <span class="badge mono">max_tokens</span> allowance. The charge is reconciled
+      to the tokens the model reports.</p>
     <p>
       <strong>Hardware:</strong> BosGame M5 &#8212; AMD Ryzen AI Max+ 395 &#8220;Strix Halo&#8221;,
       128&nbsp;GB unified LPDDR5X memory shared between CPU and GPU,
@@ -310,6 +315,12 @@
         <td>~21&#8211;25 MTP<br><span style="font-size:11px;color:var(--muted)">~13 direct</span></td>
       </tr>
       <tr>
+        <td><span class="badge mono">qwen4-35b-a3b</span></td>
+        <td>Qwen 4 35B-A3B — newest Qwen generation (Dec 2026), Q4_K_M MoE with 3B active, multimodal, thinking-capable</td>
+        <td>General chat, coding, reasoning and image understanding (tool calls not yet qualified); request a direct answer with <span class="badge mono">chat_template_kwargs.enable_thinking=false</span> (the canary showed no visible reasoning; reasoning-token usage was unverified)</td>
+        <td>~48&#8211;52<br><span style="font-size:11px;color:var(--muted)">served canary</span></td>
+      </tr>
+      <tr>
         <td><span class="badge mono">flint</span></td>
         <td>Recursive Flint 40B-A2.5B — official INT4/Q4_1</td>
         <td>Text, coding, tool use and reasoning</td>
@@ -323,9 +334,9 @@
       </tr>
       <tr>
         <td><span class="badge mono">inkling-2-mini</span></td>
-        <td>Thinking Machines Inkling 2 Mini — 26B-A3.4B looped MoE, IQ4_NL, multimodal</td>
-        <td>General chat, coding and reasoning (per-request <span class="badge mono">reasoning_effort</span>); complex tool calls and images not yet qualified</td>
-        <td>~22<br><span style="font-size:11px;color:var(--muted)">served canary</span></td>
+        <td>Thinking Machines Inkling 2 Mini — 26B-A3.4B looped MoE, UD-Q4_K_XL on the Gufo engine with DSpark speculation, multimodal</td>
+        <td>General chat, coding, reasoning (per-request <span class="badge mono">reasoning_effort</span>) and tool calls (passes the tool-call gate); fast long-context prefill</td>
+        <td>~70–95<br><span style="font-size:11px;color:var(--muted)">served canary</span></td>
       </tr>
     </table>
     </div>
@@ -418,8 +429,8 @@
     <p style="margin-top:4px;font-size:12.5px">
       Context window: 131,072 tokens for <span class="badge mono">mellum</span>,
       <span class="badge mono">gemma4</span>, <span class="badge mono">qwen36-a3b</span>,
-      <span class="badge mono">qwen3-30b-instruct</span>, and
-      <span class="badge mono">qwen3-coder-next-80b</span>; <span class="badge mono">vibethinker-3b</span>,
+      <span class="badge mono">qwen3-30b-instruct</span>,
+      <span class="badge mono">qwen3-coder-next-80b</span>, and <span class="badge mono">qwen4-35b-a3b</span>; <span class="badge mono">vibethinker-3b</span>,
       <span class="badge mono">gpt-oss-120b</span>, <span class="badge mono">qwen38-27b</span>,
       <span class="badge mono">ornith-1.5-35b</span>, and <span class="badge mono">inkling-2-mini</span> provide 65,536 per request;
       <span class="badge mono">qwen35-122b-a10b</span> provides 32,768. The
@@ -429,6 +440,9 @@
       <span class="badge mono">top_p: 0.95</span>, <span class="badge mono">top_k: 0</span>, and
       <span class="badge mono">min_p: 0</span>. Explicit VibeThinker requests may ask for up to
       32,768 completion tokens; omitted <span class="badge mono">max_tokens</span> keeps the safer fleet default.
+      Guest keys keep these output limits. The owner&rsquo;s unbudgeted keys may explicitly request up to the
+      configured owner ceiling (262,144 by default) on any model; the context window, shared with the prompt,
+      still bounds what is generated.
       Qwen3.8 thinking is on by default; callers can request a direct answer with
       <span class="badge mono">chat_template_kwargs: {"enable_thinking": false}</span>.
     </p>
@@ -773,6 +787,15 @@ EOF</pre>
         </p>
 
         <p>
+          <strong>Images:</strong> models that accept images take OpenAI-style
+          <span class="badge mono">image_url</span> content parts, including base64
+          <span class="badge mono">data:image/…;base64,…</span> URLs. Before admission, each image
+          part counts as 4,096 tokens against your TPM, daily and credit limits, not its base64 size,
+          added to the text and your <span class="badge mono">max_tokens</span> allowance; the
+          charge is then reconciled to the tokens the model reports.
+        </p>
+
+        <p>
           <strong>Flint:</strong> <span class="badge mono">flint</span> is the
           official Recursive Flint 40B-A2.5B INT4/Q4_1 model, intended for text, tool use and reasoning.
           Its configured context is 262,144 tokens and speed is currently unmeasured. Check availability with your key: when an authenticated <span class="badge mono">/v1/models</span>
@@ -807,7 +830,10 @@ for chunk in stream:
           Both are set when your invite is created and shown on your dashboard above.
           Ordinary models cap <span class="badge mono">max_tokens</span> at 12,288.
           Explicit <span class="badge mono">vibethinker-3b</span> requests may use up to 32,768;
-          omitting the field keeps the safer 12,288 default. Standard OpenAI clients understand
+          omitting the field keeps the safer 12,288 default. Owner keys without a credit or daily
+          budget may explicitly request up to the configured owner ceiling (262,144 by default) on
+          chat completions and the MCP <span class="badge mono">ask</span> tool; the context window,
+          shared with the prompt, still bounds the output, and every call has a 10-minute deadline. Standard OpenAI clients understand
           <span class="badge mono">temperature</span> and <span class="badge mono">top_p</span>.
           Send llama.cpp extensions <span class="badge mono">top_k</span> and
           <span class="badge mono">min_p</span> as extra request-body fields, as above.
@@ -924,6 +950,10 @@ for chunk in stream:
           <tr>
             <td><span class="badge mono">ask</span></td>
             <td>Runs a completion: <span class="badge mono">{model, prompt, system?, max_tokens?, output_profile?, temperature?, top_p?, top_k?, min_p?}</span> → returns the text. For bounded multi-section work, <span class="badge mono">output_profile: "complete-within-budget"</span> prioritizes finishing every required section within the token cap (and uses low reasoning effort on gpt-oss). A model outside your allow-list, exhausted credits, a quota hit, or a busy box come back as a tool error with a clear message.</td>
+          </tr>
+          <tr>
+            <td><span class="badge mono">ask_batch</span></td>
+            <td><span class="badge mono">{tasks: [ask arguments, &hellip;], content_capture?}</span> runs 1&ndash;16 independent <span class="badge mono">ask</span> tasks in one call, each with exactly the same allow-list, credits, quotas and admission as a single ask. At most min(your concurrency limit, 4) run at a time; one failing task never stops the others. Results keep input order in <span class="badge mono">structuredContent.results</span>. A large batch can take longer than the stock <span class="badge mono">m5 ... mcp</span> bridge&#8217;s 30-second limit; keep batches small there.</td>
           </tr>
           <tr>
             <td><span class="badge mono">tokenize</span></td>

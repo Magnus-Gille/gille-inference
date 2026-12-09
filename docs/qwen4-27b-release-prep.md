@@ -35,6 +35,16 @@ A newer llama.cpp revision also means a new relocatable runtime bundle (origin-r
 checksums, `readelf -d`/`ldd` with nothing resolving through `scratch`); see
 [`deploy/README.md`](../deploy/README.md#deploying-llama-swap-roster-changes).
 
+### Qwen4-35B-A3B release (2026-12-04)
+
+The first open Qwen 4 model is `Qwen/Qwen4-35B-A3B` (`Qwen4MoeForConditionalGeneration`). Upstream
+llama.cpp `74e7f44650e264c311e777cd894e24f9847dc050` ("model: qwen4", #33626) maps the official
+`Qwen4`/`Qwen4Moe` classes onto the existing `qwen4exp` runtime, and `FAMILIES` now carries that
+family. Its MTP head ships as a separate sidecar GGUF and is drafted by the arch-generic `draft-mtp`
+implementation, so the family overrides the arch-named MTP source check. The checker reports PASS
+for this architecture at that commit (source-level only). The 27B steps below still apply once a
+dense Qwen 4 release exists.
+
 ### Runtime candidate (noted 2026-11-13, not a pin)
 
 Start the runtime search at llama.cpp

@@ -12,6 +12,7 @@
  *   OPENROUTER_API_KEY=... tsx scripts/dr-final-benchmark.ts [--queries N]
  */
 import OpenAI from "openai";
+import { createOpenAIClient } from "../src/runner/openai-client.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -42,7 +43,9 @@ const QUERIES = [
   "How effective and safe are GLP-1 receptor agonists (e.g. semaglutide) for weight loss in adults without diabetes?",
 ];
 
-const or = new OpenAI({ baseURL: "https://openrouter.ai/api/v1", apiKey: KEY, timeout: 900_000, maxRetries: 2 });
+// Built on first use, after main() has checked OPENROUTER_API_KEY (openai 6 throws on an empty key).
+let orClient: ReturnType<typeof createOpenAIClient> | undefined;
+const or = () => (orClient ??= createOpenAIClient({ baseURL: "https://openrouter.ai/api/v1", apiKey: KEY, timeout: 900_000, maxRetries: 2 }));
 
 function baseCfg(over: Partial<DeepResearchConfig>): DeepResearchConfig {
   return {
@@ -150,7 +153,7 @@ async function judge(model: string, query: string, presented: { label: string; m
     `Penalise unsupported claims and missing/incorrect citations. Respond ONLY with JSON keyed by label, e.g. ` +
     `{"${presented[0]!.label}":{${DIMENSIONS.map((d) => `"${d}":4`).join(",")},"rank":1,"note":"one line"}}`;
   try {
-    const resp = await or.chat.completions.create({ model, messages: [{ role: "user", content: prompt }], max_tokens: 2500 });
+    const resp = await or().chat.completions.create({ model, messages: [{ role: "user", content: prompt }], max_tokens: 2500 });
     const p = looseJson(resp.choices[0]?.message?.content ?? "");
     return p && typeof p === "object" ? (p as never) : null;
   } catch (e) {

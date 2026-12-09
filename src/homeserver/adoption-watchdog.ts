@@ -731,7 +731,14 @@ function migrateLegacyQuarantineIfNeeded(db: Database.Database, dataDir: string)
 
   let parsed: QuarantineState;
   try {
-    parsed = quarantineStateSchema.parse(JSON.parse(readFileSync(quarantinePath, "utf8"))) as QuarantineState;
+    const raw: unknown = JSON.parse(readFileSync(quarantinePath, "utf8"));
+    parsed = quarantineStateSchema.parse(raw) as QuarantineState;
+    // Zod 4's record skips an own `__proto__` key instead of validating it; a dropped entry must not
+    // let the migration mark the source complete as if every task type had been imported.
+    const rawKeys = Object.keys((raw as { byTaskType: object }).byTaskType);
+    if (rawKeys.length !== Object.keys(parsed.byTaskType).length || rawKeys.some((key) => !Object.hasOwn(parsed.byTaskType, key))) {
+      throw new Error("byTaskType has a key the schema did not validate");
+    }
   } catch (err) {
     throw new Error(
       `adoption-watchdog: legacy quarantine file at ${quarantinePath} failed to migrate (${err instanceof Error ? err.message : String(err)}) — refusing to operate on silently-partial safety state; fix or remove the file, then retry.`

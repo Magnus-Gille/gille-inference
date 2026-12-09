@@ -35,6 +35,15 @@ export interface HostMemoryAdmissionConfig {
   modelReclaimBytes: ReadonlyMap<string, number>;
   reserveBytes: number;
   retryAfterSeconds: number;
+  /** GTT allowance not attributed to resident models before an out-of-band tenant is flagged (INFER-355). */
+  gpuUnattributedBaselineBytes?: number;
+  /** Declared GTT lower bound per settled resident model, diagnostics only (INFER-355). */
+  gpuModelGttMinBytes?: ReadonlyMap<string, number>;
+  /**
+   * PCI address of the GPU that serves the models (`HOMESERVER_GPU_SERVING_PCI_ADDRESS`). GPU
+   * attribution reads only this device; without it attribution stays `gtt_device_unbound`.
+   */
+  gpuServingPciAddress?: string;
 }
 
 export type HostMemoryOutcome = "not_needed" | "allow" | "refuse";
@@ -44,6 +53,8 @@ export type HostMemoryReason =
   | "budget_unknown"
   | "host_memory_unknown"
   | "insufficient_memory"
+  | "inflight_budget_unknown"
+  | "admission_busy"
   | "fits";
 
 export interface HostMemorySnapshot {
@@ -67,6 +78,23 @@ export interface HostMemoryDecision {
   /** max(0, MemAvailable - CmaFree): the figure the decision actually uses. */
   usableAvailableBytes: number | null;
   evictionCreditBytes: number | null;
+  /**
+   * Budget held by OTHER model starts the snapshot shows `starting` (INFER-352). Their memory is not
+   * yet fully allocated, so it must not count as available. Starts this gateway admitted that the
+   * snapshot does not show yet are not covered here; per-request start leases are a follow-up.
+   */
+  inFlightDebitBytes: number | null;
+  /**
+   * Part of `inFlightDebitBytes` held by start leases (INFER-352): starts this gateway admitted that
+   * the snapshot does not show as `starting` or `ready` yet.
+   */
+  leaseDebitBytes: number | null;
+  /**
+   * Budgets of held leases not debited because their model showed `ready` (each model once). An
+   * allow that would not fit with this added rests on residency continuity that `/running` cannot
+   * prove (the same-id reload gap): gate C counts such allows (ADR-008).
+   */
+  suppressedLeaseBytes: number | null;
   projectedAvailableBytes: number | null;
   gttUsedBytes: number | null;
   gttTotalBytes: number | null;
@@ -150,13 +178,33 @@ function usableAvailable(memory: HostMemorySnapshot): number {
   return Math.max(0, memory.memAvailableBytes - (memory.cmaFreeBytes ?? 0));
 }
 
+/** A start lease as the decision sees it: a model this gateway admitted a start of. */
+export interface ActiveStartLease {
+  model: string;
+  /**
+   * Issued after the residency snapshot this decision uses was requested (only a shadow lease
+   * granted outside the mutex can be). The snapshot cannot speak for it, so a `ready` row for its
+   * model does not stand in for its debit.
+   */
+  afterSnapshot?: boolean;
+}
+
 export function decideHostMemoryAdmission(input: {
   requestedModel: string;
   running: Array<{ model: string; state: string }> | null;
   memory: HostMemorySnapshot | null;
   config: Pick<HostMemoryAdmissionConfig, "modelBudgetBytes" | "modelReclaimBytes" | "reserveBytes">;
+  /** Live start leases, own model included (INFER-352). */
+  leases?: readonly ActiveStartLease[];
+  /**
+   * Residents that may earn eviction credit: those still `ready` in a snapshot taken after the
+   * memory read. Defaults to `running`. A resident evicted between the snapshot and the memory
+   * read is already back in MemAvailable and must not be credited twice.
+   */
+  creditRunning?: Array<{ model: string; state: string }> | null;
 }): HostMemoryDecision {
   const { requestedModel, running, memory, config } = input;
+  const leases = input.leases ?? [];
   const budget = config.modelBudgetBytes.get(requestedModel) ?? null;
   const base = {
     budgetBytes: budget,
@@ -166,6 +214,9 @@ export function decideHostMemoryAdmission(input: {
     cmaFreeBytes: memory?.cmaFreeBytes ?? null,
     usableAvailableBytes: memory === null ? null : usableAvailable(memory),
     evictionCreditBytes: null,
+    inFlightDebitBytes: null,
+    leaseDebitBytes: null,
+    suppressedLeaseBytes: null,
     projectedAvailableBytes: null,
     gttUsedBytes: memory?.gttUsedBytes ?? null,
     gttTotalBytes: memory?.gttTotalBytes ?? null,
@@ -186,20 +237,59 @@ export function decideHostMemoryAdmission(input: {
   if (memory === null) return { ...base, outcome: "refuse", reason: "host_memory_unknown" };
 
   let credit = 0;
-  for (const r of running ?? []) {
+  for (const r of (input.creditRunning !== undefined ? input.creditRunning : running) ?? []) {
     if (r.model !== requestedModel && r.state === "ready") credit += config.modelReclaimBytes.get(r.model) ?? 0;
   }
   const usable = usableAvailable(memory);
   // Eviction cannot release more than is in use. Free CMA pages are not in use, so the cap is taken
   // on raw MemAvailable; subtracting CMA here would hand that unusable memory back as credit.
   credit = Math.min(credit, Math.max(0, memory.memTotalBytes - memory.memAvailableBytes));
-  const projected = usable + credit;
+  // Concurrent starts (INFER-352): debit the full budget of every other start that has not reached
+  // ready. Part of it may already be allocated (and so already missing from `usable`); counting it
+  // twice is the conservative direction. A start without a declared budget cannot be debited and
+  // is a documented gap: in enforce mode the gateway itself never starts such a model. Starts that
+  // /running does not show yet (admitted concurrently, or queued) need the follow-up start leases.
+  const inFlight = new Map<string, number>();
+  for (const r of running ?? []) {
+    if (r.model !== requestedModel && r.state === "starting") {
+      inFlight.set(r.model, config.modelBudgetBytes.get(r.model) ?? 0);
+    }
+  }
+  // Start leases (INFER-352): admitted starts the snapshot does not show yet. A model the snapshot
+  // shows `starting` is already debited above and one it shows `ready` is already allocated, so
+  // neither is counted again. Each model counts once, however many leases name it.
+  const visible = new Set((running ?? []).filter((r) => r.state === "starting" || r.state === "ready").map((r) => r.model));
+  const leased = new Map<string, number>();
+  const suppressed = new Map<string, number>();
+  for (const lease of leases) {
+    if (lease.model === requestedModel || inFlight.has(lease.model)) continue;
+    if (visible.has(lease.model) && lease.afterSnapshot !== true) {
+      suppressed.set(lease.model, config.modelBudgetBytes.get(lease.model) ?? 0);
+      continue;
+    }
+    leased.set(lease.model, config.modelBudgetBytes.get(lease.model) ?? 0);
+  }
+  let leaseDebit = 0;
+  for (const bytes of leased.values()) leaseDebit += bytes;
+  let debit = leaseDebit;
+  for (const bytes of inFlight.values()) debit += bytes;
+  const projected = usable + credit - debit;
   const required = budget + config.reserveBytes;
-  return {
+  const numbers = {
     ...base,
     requiredBytes: required,
     evictionCreditBytes: credit,
+    inFlightDebitBytes: debit,
+    leaseDebitBytes: leaseDebit,
+    suppressedLeaseBytes: [...suppressed.entries()].filter(([m]) => !leased.has(m)).reduce((sum, [, bytes]) => sum + bytes, 0),
     projectedAvailableBytes: projected,
+  };
+  // A concurrent start whose cost is undeclared cannot be debited, so nothing proves this start
+  // fits; enforce refuses rather than under-count (ADR-008).
+  const undeclared = [...inFlight.keys(), ...leased.keys()].some((model) => !config.modelBudgetBytes.has(model));
+  if (undeclared) return { ...numbers, outcome: "refuse", reason: "inflight_budget_unknown" };
+  return {
+    ...numbers,
     outcome: projected >= required ? "allow" : "refuse",
     reason: projected >= required ? "fits" : "insufficient_memory",
   };
@@ -282,6 +372,28 @@ export async function readHostMemory(
   return { ok: true, memory: { memTotalBytes, memAvailableBytes, cmaFreeBytes, gttUsedBytes, gttTotalBytes } };
 }
 
+/**
+ * PCI address of the serving GPU (INFER-355), e.g. `0000:c1:00.0`. DRM `cardN` names are assigned
+ * at registration and can change across reboots or driver rebinds; the PCI address is stable.
+ */
+export const PCI_ADDRESS = /^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/;
+
+/**
+ * GTT bytes in use on the GPU at one PCI address, for GPU attribution only (never the admission
+ * path). Returns null when the address is invalid or the counter is unreadable.
+ */
+export async function readPciDeviceGttUsed(
+  address: string,
+  readFile: ReadTextFile = (p) => fsReadFile(p, "utf8"),
+): Promise<number | null> {
+  if (!PCI_ADDRESS.test(address)) return null;
+  try {
+    return parseByteInteger(await readFile(`/sys/bus/pci/devices/${address}/mem_info_gtt_used`));
+  } catch {
+    return null;
+  }
+}
+
 // ─── Orchestration ───────────────────────────────────────────────────────────────────
 
 export interface HostMemoryAdmissionDeps {
@@ -292,12 +404,204 @@ export interface HostMemoryAdmissionDeps {
   getRunning: (signal: AbortSignal) => Promise<RunningSnapshotEntry[]>;
   /** Defaults to readHostMemory() against the real host files. */
   readMemory?: () => Promise<HostMemoryReadResult>;
+  /** GTT used on the serving GPU, for GPU attribution only. Defaults to readPciDeviceGttUsed. */
+  readServingGttUsed?: (pciAddress: string) => Promise<number | null>;
   /** Defaults to the cumulative host-wide oom_kill counter in /proc/vmstat. */
   readOomKillCount?: () => Promise<number | null>;
   /** Structured-log sink. Defaults to one JSON line on stdout. */
   log?: (record: Record<string, unknown>) => void;
   /** Total deadline shared by both observations (residency, then host memory). Defaults to 750 ms. */
   observationTimeoutMs?: number;
+  /** Start-lease registry (INFER-352). Defaults to the process-wide registry. */
+  leases?: StartLeaseRegistry;
+  /**
+   * Lease lifetime when nothing releases it earlier: the caller's whole upstream call deadline.
+   * Defaults to DEFAULT_START_LEASE_TTL_MS.
+   */
+  leaseTtlMs?: number;
+}
+
+// ─── Start leases (INFER-352, ADR-008) ───────────────────────────────────────────────
+
+/** Fallback lease lifetime; gateway callers pass their configured call timeout instead. */
+export const DEFAULT_START_LEASE_TTL_MS = 10 * 60_000;
+
+/** Held by one request between an admitted start and the backend's answer. Release is idempotent. */
+export interface StartLease {
+  readonly model: string;
+  release(): void;
+}
+
+interface LeaseEntry {
+  model: string;
+  expiresAt: number;
+}
+
+/**
+ * Process-local start leases plus the decision mutex that linearizes snapshot, memory read and
+ * lease creation (ADR-008). One entry per request, never one per model, so concurrent requests for
+ * the same model cannot overwrite each other. A lease ends when its holder releases it (pre-dispatch
+ * exit, the backend's HTTP answer, or a proven-not-sent failure) or at its deadline. A `ready`
+ * observation never ends a lease: it cannot show that this particular request was served, so it
+ * only keeps the lease from being debited while the model is visibly resident (round 11).
+ */
+export class StartLeaseRegistry {
+  private readonly entries = new Map<number, LeaseEntry>();
+  private nextToken = 1;
+  private readonly recorders = new Set<Set<string>>();
+  private tail: Promise<void> = Promise.resolve();
+
+  constructor(private readonly now: () => number = () => performance.now()) {}
+
+  /**
+   * Run `critical` with the decision mutex held. Waiters run in arrival order. With `waitMs`, a
+   * waiter that does not get the mutex in time runs `expired` instead and never runs `critical`
+   * later; the queue behind it still advances once its predecessor finishes.
+   */
+  async exclusive<T>(critical: () => Promise<T>, waitMs?: number, expired?: () => T): Promise<T> {
+    const previous = this.tail;
+    let unlock!: () => void;
+    this.tail = new Promise<void>((resolve) => { unlock = resolve; });
+    if (waitMs !== undefined && expired !== undefined) {
+      const waitUntil = Date.now() + Math.max(0, waitMs);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const got = await Promise.race([
+        previous.then(() => true),
+        new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), Math.max(0, waitMs)); }),
+      ]);
+      clearTimeout(timer);
+      if (!got) {
+        void previous.then(unlock);
+        return expired();
+      }
+      // The handoff can win the race after the deadline when the event loop was delayed; the
+      // absolute deadline decides, so an expired waiter never runs its decision.
+      if (Date.now() >= waitUntil) {
+        unlock();
+        return expired();
+      }
+    } else {
+      await previous;
+    }
+    try {
+      return await critical();
+    } finally {
+      unlock();
+    }
+  }
+
+  /** Live leases after dropping expired ones. Call with the mutex held. */
+  active(cutoff = Number.POSITIVE_INFINITY): ActiveStartLease[] {
+    const now = this.now();
+    for (const [token, entry] of this.entries) if (entry.expiresAt <= now) this.entries.delete(token);
+    return [...this.entries].map(([token, entry]) => (
+      token >= cutoff ? { model: entry.model, afterSnapshot: true } : { model: entry.model }
+    ));
+  }
+
+  /** The first token a lease issued from now on will get: tokens below it predate this call. */
+  cutoff(): number {
+    return this.nextToken;
+  }
+
+
+  /**
+   * Record every model granted a lease from now until `stop`, even one released before the
+   * decision samples the leases again (a short start that finished during its observations).
+   */
+  record(): { granted: ReadonlySet<string>; stop: () => void } {
+    const granted = new Set<string>();
+    this.recorders.add(granted);
+    return { granted, stop: () => { this.recorders.delete(granted); } };
+  }
+
+  /** Create a lease. Call with the mutex held (a shadow `admission_busy` lease is the exception). */
+  acquire(model: string, ttlMs: number): StartLease {
+    for (const granted of this.recorders) granted.add(model);
+    const token = this.nextToken++;
+    this.entries.set(token, { model, expiresAt: this.now() + Math.max(1, ttlMs) });
+    const entries = this.entries;
+    return {
+      model,
+      release: () => { entries.delete(token); },
+    };
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+}
+
+const processStartLeases = new StartLeaseRegistry();
+
+/**
+ * Dispatch the backend call that may start a leased model (INFER-352). The lease ends only when the
+ * backend's HTTP answer arrives, when building the call throws before anything was sent, or when
+ * the call fails in a way that proves nothing was sent (refused or unreachable connection, invalid
+ * URL, connect timeout). Any other rejected call (client gone, timeout, reset) keeps it: llama-swap may already have accepted the
+ * start, so the lease waits for `ready` or its deadline.
+ */
+export function dispatchHoldingLease<T>(lease: StartLease | null, dispatch: () => Promise<T>): Promise<T> {
+  let pending: Promise<T>;
+  try {
+    pending = dispatch();
+  } catch (err) {
+    lease?.release();
+    throw err;
+  }
+  return pending.then(
+    (value) => {
+      lease?.release();
+      return value;
+    },
+    (err: unknown) => {
+      // A failure that proves nothing reached the backend ends the lease; ambiguous ones keep it.
+      if (provenNotSent(err)) lease?.release();
+      throw err;
+    },
+  );
+}
+
+/**
+ * Errors raised before a request byte could reach the backend: the connection was never made or
+ * the request could not even be formed. Resets, timeouts after connecting and aborts stay ambiguous.
+ */
+const NOT_SENT_CODES: ReadonlySet<string> = new Set([
+  "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "EADDRNOTAVAIL",
+  "UND_ERR_CONNECT_TIMEOUT", "ERR_INVALID_URL", "UND_ERR_INVALID_ARG",
+]);
+
+function provenNotSent(err: unknown): boolean {
+  // Walk the whole failure tree (cause chains and AggregateError.errors, e.g. one attempt per
+  // address). Release only if every leaf is a proven pre-send failure; a mixed or unknown tree
+  // keeps the lease, because one of its attempts may have reached the backend. A node with both
+  // `errors` and `cause` must prove both. Only a node on the current path counts as a cycle; a
+  // shared reference visited before reuses its result.
+  const done = new Map<object, boolean>();
+  const onPath = new Set<object>();
+  const visit = (node: unknown, depth: number): boolean => {
+    if (node === null || typeof node !== "object" || depth > 16) return false;
+    const known = done.get(node);
+    if (known !== undefined) return known;
+    if (onPath.has(node)) return false;
+    onPath.add(node);
+    const errors = (node as { errors?: unknown }).errors;
+    const cause = (node as { cause?: unknown }).cause;
+    const hasErrors = Array.isArray(errors) && errors.length > 0;
+    const hasCause = cause !== undefined && cause !== null;
+    let proven: boolean;
+    if (hasErrors || hasCause) {
+      proven = (!hasErrors || (errors as unknown[]).every((child) => visit(child, depth + 1)))
+        && (!hasCause || visit(cause, depth + 1));
+    } else {
+      const code = (node as { code?: unknown }).code;
+      proven = typeof code === "string" && NOT_SENT_CODES.has(code);
+    }
+    onPath.delete(node);
+    done.set(node, proven);
+    return proven;
+  };
+  return visit(err, 0);
 }
 
 /**
@@ -322,6 +626,8 @@ function errorText(err: unknown): string {
  * unavailable. A late settlement of the cancelled work is consumed here, never left unhandled.
  */
 function withDeadline<T>(run: (signal: AbortSignal) => Promise<T>, ms: number, what: string): Promise<T> {
+  // An exhausted budget skips the observation instead of granting it another millisecond.
+  if (!(ms > 0)) return Promise.reject(new Error(`${what} skipped: admission deadline exhausted`));
   return new Promise<T>((resolve, reject) => {
     const controller = new AbortController();
     const timer = setTimeout(() => {
@@ -385,69 +691,218 @@ export async function admitHostMemory(
   deps: HostMemoryAdmissionDeps,
   logLabel: string | null = null,
 ): Promise<HostMemoryRejection | null> {
-  if (config.mode === "off") return null;
-  const deadlineAt = Date.now() + (deps.observationTimeoutMs ?? DEFAULT_OBSERVATION_TIMEOUT_MS);
-  const remainingMs = (): number => Math.max(1, deadlineAt - Date.now());
+  const { rejection, lease } = await admitHostMemoryWithLease(config, model, deps, logLabel);
+  // Callers of this form (internal starters through createModelStartAdmission) cannot report the
+  // backend's answer. A lease they never release would refuse other starts until its deadline
+  // whenever their start fails, so they hold none: their starts are debited only once /running
+  // shows them `starting` (ADR-008 update, remaining gap).
+  lease?.release();
+  return rejection;
+}
 
-  let running: RunningSnapshotEntry[] | null = null;
-  let residencyError: string | undefined;
-  try {
-    running = await withDeadline((signal) => deps.getRunning(signal), remainingMs(), "residency observation");
-  } catch (err) {
-    // Unknown residency means no eviction credit (fail-conservative), never silently "empty".
-    residencyError = errorText(err);
-  }
+export interface HostMemoryAdmission {
+  rejection: HostMemoryRejection | null;
+  /**
+   * Non-null when this request may start the model: the caller releases it as soon as the backend
+   * answers (or when it leaves before dispatching). Always null in off mode and on a rejection.
+   */
+  lease: StartLease | null;
+}
 
-  // A resident (or already starting) model needs no start. Count it, but skip the host reads and
-  // the log line so steady-state traffic adds no per-request log volume.
-  if (residentStartState(running, model) !== null) {
-    const notNeeded = decideHostMemoryAdmission({ requestedModel: model, running, memory: null, config });
-    bestEffort(() => recordHostMemoryAdmission(config.mode, notNeeded.outcome, notNeeded.reason));
-    return null;
-  }
-
-  let memory: HostMemorySnapshot | null = null;
-  let memoryError: string | undefined;
-  try {
-    const read = await withDeadline(() => (deps.readMemory ?? readHostMemory)(), remainingMs(), "host memory read");
-    if (read.ok) memory = read.memory;
-    else memoryError = read.error;
-  } catch (err) {
-    memoryError = errorText(err);
-  }
-
-  const decision = decideHostMemoryAdmission({ requestedModel: model, running, memory, config });
-  const enforced = config.mode === "enforce";
-  bestEffort(() =>
-    (deps.log ?? defaultLog)({
-      event: "host_memory_admission",
-      ts: new Date().toISOString(),
-      mode: config.mode,
-      model: logLabel === null ? "unknown" : safeModelLabel(logLabel),
-      ...decision,
-      ...(residencyError !== undefined ? { residencyError } : {}),
-      ...(memoryError !== undefined ? { memoryError } : {}),
-      enforced,
-    }),
-  );
-  bestEffort(() => recordHostMemoryAdmission(config.mode, decision.outcome, decision.reason));
-
-  if (!enforced || decision.outcome !== "refuse") return null;
-  const label = safeModelLabel(model);
-  if (decision.reason === "insufficient_memory") {
+/** admitHostMemory plus the request's start lease (INFER-352). Never throws. */
+export async function admitHostMemoryWithLease(
+  config: HostMemoryAdmissionConfig,
+  model: string,
+  deps: HostMemoryAdmissionDeps,
+  logLabel: string | null = null,
+): Promise<HostMemoryAdmission> {
+  if (config.mode === "off") return { rejection: null, lease: null };
+  const registry = deps.leases ?? processStartLeases;
+  const ttlMs = deps.leaseTtlMs ?? DEFAULT_START_LEASE_TTL_MS;
+  // One deadline covers the mutex wait and the observations, so a queue of concurrent starts
+  // cannot stretch how long a request holds its admission slot (Codex round 5 on #553).
+  const budgetMs = deps.observationTimeoutMs ?? DEFAULT_OBSERVATION_TIMEOUT_MS;
+  const deadlineAt = Date.now() + budgetMs;
+  const remainingMs = (): number => deadlineAt - Date.now();
+  const busy = (): HostMemoryAdmission => {
+    bestEffort(() => recordHostMemoryAdmission(config.mode, "refuse", "admission_busy"));
+    bestEffort(() =>
+      (deps.log ?? defaultLog)({
+        event: "host_memory_admission",
+        ts: new Date().toISOString(),
+        mode: config.mode,
+        model: logLabel === null ? "unknown" : safeModelLabel(logLabel),
+        outcome: "refuse",
+        reason: "admission_busy",
+        enforced: config.mode === "enforce",
+      }),
+    );
+    // Shadow lets the request through, so it holds a lease like any other possible start.
+    if (config.mode !== "enforce") return { rejection: null, lease: registry.acquire(model, ttlMs) };
     return {
-      code: "insufficient_memory",
-      message: `There is not enough host memory to start the model '${label}' right now. Retry after ${config.retryAfterSeconds}s.`,
-      retryAfterSeconds: config.retryAfterSeconds,
-      reason: decision.reason,
+      rejection: {
+        code: "insufficient_memory",
+        message: `Memory admission is busy with other model starts, so starting the model '${safeModelLabel(model)}' cannot be approved yet. Retry after ${config.retryAfterSeconds}s.`,
+        retryAfterSeconds: config.retryAfterSeconds,
+        reason: "admission_busy",
+      },
+      lease: null,
     };
-  }
-  return {
-    code: "memory_admission_unavailable",
-    message: `Memory admission cannot approve starting the model '${label}' (${decision.reason}). Retrying will not help until the operator fixes it.`,
-    retryAfterSeconds: null,
-    reason: decision.reason,
   };
+  return registry.exclusive(async () => {
+    const criticalStartedAt = Date.now();
+    const cutoff = registry.cutoff();
+    const recording = registry.record();
+    try {
+      let running: RunningSnapshotEntry[] | null = null;
+      let residencyError: string | undefined;
+      try {
+        running = await withDeadline((signal) => deps.getRunning(signal), remainingMs(), "residency observation");
+      } catch (err) {
+        // Unknown residency means no eviction credit (fail-conservative), never silently "empty".
+        residencyError = errorText(err);
+      }
+      const leases = registry.active(cutoff);
+
+      // A resident (or already starting) model needs no start. Count it, but skip the host reads and
+      // the log line so steady-state traffic adds no per-request log volume.
+      const residentState = residentStartState(running, model);
+      if (residentState !== null) {
+        const notNeeded = decideHostMemoryAdmission({ requestedModel: model, running, memory: null, config });
+        bestEffort(() => recordHostMemoryAdmission(config.mode, notNeeded.outcome, notNeeded.reason));
+        // Every request that reaches the backend holds a lease until its own answer, joining a
+        // visible start or finding the model ready alike: the model can be evicted before this
+        // request is served, which then reloads it. A lease is not debited while its model shows
+        // `starting` or `ready`, and is debited once the model is gone (ADR-008, round 11).
+        return { rejection: null, lease: registry.acquire(model, ttlMs) };
+      }
+
+      // Contention used up the budget before host memory could be read: that is transient
+      // (admission_busy, retry), not an operator fault.
+      // Exhaustion counts as contention only when the queue wait used more of the budget than
+      // the residency read did; a hung observation stays an observation failure.
+      // A residency read that failed or timed out is an observation failure, never `busy`.
+      const observedMs = Date.now() - criticalStartedAt;
+      if (residencyError === undefined && remainingMs() <= 0 && criticalStartedAt - (deadlineAt - budgetMs) >= observedMs) {
+        return busy();
+      }
+
+      let memory: HostMemorySnapshot | null = null;
+      let memoryError: string | undefined;
+      try {
+        const read = await withDeadline(() => (deps.readMemory ?? readHostMemory)(), remainingMs(), "host memory read");
+        if (read.ok) memory = read.memory;
+        else memoryError = read.error;
+      } catch (err) {
+        memoryError = errorText(err);
+      }
+
+      // Revalidate eviction credit after the memory read: a resident evicted in between (by a start
+      // outside this decision) is already counted in MemAvailable. Only residents still `ready` in
+      // a second snapshot earn credit; if it cannot be taken, none do (fail-conservative).
+      // A start that appears only in the second snapshot (e.g. an internal starter, which holds no
+      // lease, that evicted a resident) is debited too: each model counts once across both
+      // snapshots and the leases.
+      let creditRunning: RunningSnapshotEntry[] | null | undefined;
+      let debitRunning = running;
+      // Content-free status of the recheck, so calibration can tell a conservative refusal after a
+      // failed recheck from measured memory pressure (Codex round 12).
+      let revalidation: "ok" | "failed" | "not_needed" = "not_needed";
+      const creditable = (running ?? []).filter((r) => r.model !== model && r.state === "ready");
+      if (memory !== null && creditable.length > 0) {
+        try {
+          const after = await withDeadline((signal) => deps.getRunning(signal), remainingMs(), "residency revalidation");
+          revalidation = "ok";
+          const stillReady = new Set(after.filter((r) => r.state === "ready").map((r) => r.model));
+          creditRunning = creditable.filter((r) => stillReady.has(r.model));
+          // A model that is starting, or already ready, in the second snapshot but was neither in the
+          // first may have allocated after the memory sample: debit it as an in-flight start.
+          // Every other model `starting` now is debited (a ready-then-reloading model included); the
+          // decision counts each model once.
+          const seenBefore = new Set((running ?? []).filter((r) => r.state === "starting" || r.state === "ready").map((r) => r.model));
+          const appeared = new Set(after
+            .filter((r) => r.model !== model && (r.state === "starting" || (r.state === "ready" && !seenBefore.has(r.model))))
+            .map((r) => r.model));
+          // A first-snapshot `ready` row stands for its model only if the recheck still shows it
+          // ready; otherwise it must not hide that model's lease debit (Codex round 10).
+          const kept = (running ?? []).filter((r) => r.state !== "ready" || stillReady.has(r.model));
+          debitRunning = [...kept, ...[...appeared].map((m) => ({ model: m, state: "starting" }) as RunningSnapshotEntry)];
+        } catch {
+          revalidation = "failed";
+          creditRunning = [];
+          // Nothing proves the first snapshot's ready rows still hold.
+          debitRunning = running === null ? null : running.filter((r) => r.state !== "ready");
+        }
+      }
+
+      // Leases granted while the observations ran (shadow `admission_busy` leases, issued outside the
+      // mutex) count too; the union keeps an earlier lease debited even if it was released meanwhile.
+      const decisionLeases = [
+        ...leases,
+        ...registry.active(cutoff).filter((lease) => lease.afterSnapshot === true),
+        ...[...recording.granted].map((granted) => ({ model: granted, afterSnapshot: true })),
+      ];
+      const decision = decideHostMemoryAdmission({ requestedModel: model, running: debitRunning, memory, config, leases: decisionLeases, creditRunning });
+      const enforced = config.mode === "enforce";
+      const refused = enforced && decision.outcome === "refuse";
+      // Every request that goes on to the backend may start the model, so it holds a lease: in shadow
+      // that includes refused decisions, which are only logged.
+      const lease = refused ? null : registry.acquire(model, ttlMs);
+      bestEffort(() =>
+        (deps.log ?? defaultLog)({
+          event: "host_memory_admission",
+          ts: new Date().toISOString(),
+          mode: config.mode,
+          model: logLabel === null ? "unknown" : safeModelLabel(logLabel),
+          ...decision,
+          ...(residencyError !== undefined ? { residencyError } : {}),
+          ...(memoryError !== undefined ? { memoryError } : {}),
+          revalidation,
+          // Distinct leased models behind this decision (both samples plus leases granted meanwhile).
+          activeLeases: new Set(decisionLeases.map((lease) => lease.model)).size,
+          enforced,
+        }),
+      );
+      bestEffort(() => recordHostMemoryAdmission(config.mode, decision.outcome, decision.reason));
+
+      if (!refused) return { rejection: null, lease };
+      const label = safeModelLabel(model);
+      if (decision.reason === "insufficient_memory") {
+        return {
+          rejection: {
+            code: "insufficient_memory",
+            message: `There is not enough host memory to start the model '${label}' right now. Retry after ${config.retryAfterSeconds}s.`,
+            retryAfterSeconds: config.retryAfterSeconds,
+            reason: decision.reason,
+          },
+          lease: null,
+        };
+      }
+      if (decision.reason === "inflight_budget_unknown") {
+        // Transient: it clears when the concurrent start finishes.
+        return {
+          rejection: {
+            code: "insufficient_memory",
+            message: `Another model start of unknown size is in progress, so starting the model '${label}' cannot be approved yet. Retry after ${config.retryAfterSeconds}s.`,
+            retryAfterSeconds: config.retryAfterSeconds,
+            reason: decision.reason,
+          },
+          lease: null,
+        };
+      }
+      return {
+        rejection: {
+          code: "memory_admission_unavailable",
+          message: `Memory admission cannot approve starting the model '${label}' (${decision.reason}). Retrying will not help until the operator fixes it.`,
+          retryAfterSeconds: null,
+          reason: decision.reason,
+        },
+        lease: null,
+      };
+    } finally {
+      recording.stop();
+    }
+  }, budgetMs, busy);
 }
 
 /** A pre-inference refusal is a resource decision, never evidence of model quality. */

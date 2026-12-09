@@ -3,7 +3,7 @@ import { AdmissionController } from "../src/homeserver/admission.js";
 import { loadConfig, type HomeserverConfig } from "../src/homeserver/config.js";
 import type { McpPrincipal } from "../src/homeserver/mcp.js";
 import { TOKENIZE_MAX_TEXT_BYTES, runTokenize } from "../src/homeserver/tokenize.js";
-import { admitHostMemory } from "../src/homeserver/host-memory-admission.js";
+import { admitHostMemory, admitHostMemoryWithLease } from "../src/homeserver/host-memory-admission.js";
 import { checkQuota, recordUsage } from "../src/homeserver/quota.js";
 
 vi.mock("../src/homeserver/quota.js", () => ({
@@ -14,11 +14,13 @@ vi.mock("../src/homeserver/quota.js", () => ({
 vi.mock("../src/homeserver/host-memory-admission.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/homeserver/host-memory-admission.js")>()),
   admitHostMemory: vi.fn(),
+  admitHostMemoryWithLease: vi.fn(),
 }));
 
 const mockedCheckQuota = vi.mocked(checkQuota);
 const mockedRecordUsage = vi.mocked(recordUsage);
-const mockedAdmitHostMemory = vi.mocked(admitHostMemory);
+const mockedAdmitHostMemory = vi.mocked(admitHostMemoryWithLease);
+void admitHostMemory;
 
 const BASE_URL = "http://127.0.0.1:4321/v1";
 const MODEL = "org/team/model:v1";
@@ -87,6 +89,7 @@ async function call(
     controller?: AdmissionController;
     hostMemory?: Parameters<typeof runTokenize>[1]["hostMemoryAdmission"];
     inflight?: ReturnType<typeof makeInflight>;
+    clientClosed?: AbortSignal;
   } = {},
 ) {
   const inflight = options.inflight ?? makeInflight();
@@ -97,6 +100,7 @@ async function call(
     controller,
     hostMemoryAdmission: options.hostMemory,
     inflight,
+    ...(options.clientClosed ? { clientClosed: options.clientClosed } : {}),
   });
   return { result, controller, inflight };
 }
@@ -113,7 +117,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mockedCheckQuota.mockReturnValue(allowedQuota());
   mockedRecordUsage.mockImplementation(() => undefined);
-  mockedAdmitHostMemory.mockResolvedValue(null);
+  mockedAdmitHostMemory.mockResolvedValue({ rejection: null, lease: null });
   vi.stubGlobal("fetch", vi.fn());
 });
 
@@ -182,7 +186,7 @@ describe("runTokenize request boundaries", () => {
   });
 
   it("rejects host-memory refusal before fetch and releases admission", async () => {
-    mockedAdmitHostMemory.mockResolvedValue({ code: "insufficient_memory", message: "refused", retryAfterSeconds: 4, reason: "insufficient_memory" });
+    mockedAdmitHostMemory.mockResolvedValue({ rejection: { code: "insufficient_memory", message: "refused", retryAfterSeconds: 4, reason: "insufficient_memory" }, lease: null });
     const inflight = makeInflight();
     const { result, controller } = await call(undefined, {
       inflight,
@@ -207,7 +211,7 @@ describe("runTokenize native backend contract", () => {
     } });
     expect(vi.mocked(fetch)).toHaveBeenCalledWith(
       `${BASE_URL.replace(/\/v1$/, "")}/upstream/${encodeURIComponent(MODEL)}/tokenize`,
-      expect.objectContaining({ method: "POST", redirect: "error", body: JSON.stringify({ content: "hello", add_special: false, parse_special: false, with_pieces: true }) }),
+      expect.objectContaining({ method: "POST", redirect: "manual", body: JSON.stringify({ content: "hello", add_special: false, parse_special: false, with_pieces: true }) }),
     );
     expect(mockedRecordUsage).toHaveBeenCalledWith(principal.alias, 0, expect.any(Number), expect.anything());
   });
@@ -323,6 +327,28 @@ describe("runTokenize native backend contract", () => {
     const { result } = await call();
     expect(result).toMatchObject({ isError: true, meta: { m5_code: "invalid_tokenizer_response" } });
     expect(result.text).not.toContain("x");
+  });
+
+  it("maps a redirect answer to an unavailable backend and releases the start lease (INFER-352)", async () => {
+    const release = vi.fn();
+    mockedAdmitHostMemory.mockResolvedValue({ rejection: null, lease: { model: MODEL, release } });
+    vi.mocked(fetch).mockResolvedValue(new Response(null, { status: 307, headers: { location: "http://internal-host/x" } }));
+    const { result } = await call();
+    expect(result).toMatchObject({ isError: true, meta: { m5_code: "upstream_unavailable" } });
+    expect(result.text).not.toContain("internal-host");
+    expect(release).toHaveBeenCalled();
+  });
+
+  it("does not dispatch for a caller that left during admission, and releases its lease (INFER-352)", async () => {
+    const release = vi.fn();
+    mockedAdmitHostMemory.mockResolvedValue({ rejection: null, lease: { model: MODEL, release } });
+    const gone = new AbortController();
+    gone.abort();
+    const { result, inflight } = await call(undefined, { clientClosed: gone.signal });
+    expect(result).toMatchObject({ isError: true, meta: { m5_code: "client_closed" } });
+    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalled();
+    expect(inflight.current("tokenize-test")).toBe(0);
   });
 
   it("maps rejected redirects to an unavailable backend without echoing details", async () => {

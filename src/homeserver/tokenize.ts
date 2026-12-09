@@ -2,7 +2,7 @@
 import type { HomeserverConfig } from "./config.js";
 import type { McpPrincipal } from "./mcp.js";
 import { AdmissionController, AdmissionRejected } from "./admission.js";
-import { admitHostMemory, type HostMemoryAdmissionDeps } from "./host-memory-admission.js";
+import { admitHostMemoryWithLease, dispatchHoldingLease, type HostMemoryAdmissionDeps, type StartLease } from "./host-memory-admission.js";
 import { getRunningSnapshot } from "./model-admin.js";
 import { assertModelKey } from "./model-admin-contract.js";
 import { isSystemOneDecisionModel } from "./systemone-request.js";
@@ -43,6 +43,8 @@ interface TokenizeContext {
   controller: AdmissionController;
   hostMemoryAdmission?: HostMemoryAdmissionDeps;
   inflight: { inc(alias: string): void; dec(alias: string): void; current(alias: string): number };
+  /** INFER-352: aborted when the client has gone; checked after memory admission. */
+  clientClosed?: AbortSignal;
 }
 type ToolResult = { text: string; isError: boolean; structuredContent?: unknown; meta?: Record<string, unknown>; trace?: { traceOutcome: string; traceErrorClass?: string } };
 function failure(code: string, text: string, retryable = false, retryAfterSeconds?: number): ToolResult {
@@ -91,6 +93,8 @@ export async function runTokenize(args: Record<string, unknown>, ctx: TokenizeCo
   const quota = checkQuota(principal.alias, principal.limits, 0);
   if (!quota.ok) return failure("rate_limited", "Tokenization request quota exceeded.", true, quota.retryAfterSeconds);
   let release: (() => void) | undefined;
+  let startLease: StartLease | null = null;
+  let dispatched = false;
   let counted = false;
   const abort = new AbortController();
   let timer: NodeJS.Timeout | undefined;
@@ -98,17 +102,28 @@ export async function runTokenize(args: Record<string, unknown>, ctx: TokenizeCo
     release = await ctx.controller.acquire({ lane: principal.tier, requestedModel: model, keyMaxParallel: principal.maxParallel,
       keyInflight: ctx.inflight.current(principal.alias), keyId: principal.alias });
     ctx.inflight.inc(principal.alias); counted = true;
-    const memory = await admitHostMemory(cfg.hostMemoryAdmission, model, ctx.hostMemoryAdmission ?? { getRunning: getRunningSnapshot });
+    const admission = await admitHostMemoryWithLease(cfg.hostMemoryAdmission, model, ctx.hostMemoryAdmission ?? { getRunning: getRunningSnapshot });
+    const memory = admission.rejection;
+    startLease = admission.lease;
     if (memory !== null) return failure("server_busy", "Model memory admission refused tokenization.", true, memory.retryAfterSeconds ?? undefined);
+    // A caller that left during admission is not dispatched (the finally releases the lease).
+    if (ctx.clientClosed?.aborted === true) return failure("client_closed", "Not run: the client disconnected during admission.");
     const origin = (process.env["LLAMASWAP_BASE_URL"] || cfg.lmStudioBaseUrl.replace(/\/v1\/?$/, "")).replace(/\/$/, "");
     // The native endpoint may cold-load the model before returning tokens. Use the
     // configured upstream deadline rather than cutting healthy model starts short.
     timer = setTimeout(() => abort.abort(), cfg.callTimeoutMs);
-    const response = await fetch(`${origin}/upstream/${encodeURIComponent(model)}/tokenize`, {
-      method: "POST", redirect: "error", signal: abort.signal,
+    dispatched = true;
+    const response = await dispatchHoldingLease(startLease, () => fetch(`${origin}/upstream/${encodeURIComponent(model)}/tokenize`, {
+      // "manual": a redirect is still never followed, but it arrives as an HTTP answer, so the
+      // start lease is released and the 3xx is mapped below (INFER-352).
+      method: "POST", redirect: "manual", signal: abort.signal,
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ content: text, add_special: false, parse_special: false, with_pieces: true }),
-    });
+    }));
+    if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+      await response.body?.cancel().catch(() => undefined);
+      return failure("upstream_unavailable", "The tokenizer backend is unavailable.", true);
+    }
     if (response.status === 404 || response.status === 405 || response.status === 501) {
       return failure("tokenizer_unsupported", "The selected model or its native tokenizer endpoint is unavailable. No token count was estimated.");
     }
@@ -124,6 +139,8 @@ export async function runTokenize(args: Record<string, unknown>, ctx: TokenizeCo
     if (kind !== null) return failure(kind, kind === "upstream_timeout" ? "The tokenizer request timed out." : "The tokenizer backend is unavailable.", true);
     throw error;
   } finally {
+    // Before dispatch nothing was sent, so the lease ends here; after dispatch dispatchHoldingLease owns it.
+    if (!dispatched) startLease?.release();
     if (timer !== undefined) clearTimeout(timer);
     abort.abort();
     if (counted) ctx.inflight.dec(principal.alias);

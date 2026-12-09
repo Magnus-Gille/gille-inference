@@ -174,7 +174,7 @@ NODE_OPTIONS=--no-deprecation tsx src/homeserver/cli.ts \
 | `GET /portal/capture-policy` | user | Effective content-capture preflight for the calling principal (INFER-344): per route class (`chat`, `ask`, `code_loop`, `delegate`, `embeddings`) `available`, `capture` (`content`/`metadata_only`/`none`), `retention` (`horizon_days` is `"unknown"` whenever data is persisted) and `per_call_opt_out`, plus `observed_at` and `policy_id`. Content-free, `no-store`, derived from `shouldCaptureOwnerContent`; see `docs/gateway-api-contract.md`. |
 | `GET /portal/stats` | none | **PUBLIC, content-blind grand aggregate** powering the portal's "Served so far" card → `200 {total_tokens, total_requests, since}` (`Cache-Control: public, max-age=30`). Summed from the **durable** `request_log` (survives restarts — the honest "served so far"), NOT the in-memory Prometheus counters. Exposes ONLY fleet-wide totals — never any per-user / per-key / per-alias / per-model / content dimension. Per-IP throttled (shares the redeem window). Deliberately distinct from authed `/metrics`. |
 | `GET /portal/model-evals.json` | none | **PUBLIC, content-blind** feed powering the portal's "New model evaluations" card → `200 {generatedAt, count, models: [{id, quant, sizeGB, passRate, tokPerSec, verdict, served, evaluatedAt}]}` (`Cache-Control: public, max-age=300`). Reads the historical manual model-evaluation registry (`model-registry.ts`) — no prompts, no request content, just per-model benchmark verdicts. A read failure degrades to an empty `{count:0, models:[]}` rather than an error. Per-IP throttled (shares the redeem window). |
-| `POST /v1/chat/completions` | user | OpenAI-compatible proxy to LM Studio/llama.cpp. `temperature`, `top_p`, and llama.cpp extensions `top_k`/`min_p` pass through. Prompt caching is server-owned and forced on for the ordinary exact-common-prefix path; client-supplied `id_slot` and `n_cache_reuse` are stripped so one principal cannot select a shared slot or alter the reviewed cache policy. A changed message/file prefix naturally diverges and its suffix is re-evaluated; the gateway stores no repository path or prompt cache. `max_tokens` uses the fleet cap unless an exact model has a higher configured ceiling. Refused with `402 credits_exhausted` when the key's lifetime credit budget is spent. |
+| `POST /v1/chat/completions` | user | OpenAI-compatible proxy to LM Studio/llama.cpp. `temperature`, `top_p`, and llama.cpp extensions `top_k`/`min_p` pass through. Prompt caching is server-owned and forced on for the ordinary exact-common-prefix path; client-supplied `id_slot` and `n_cache_reuse` are stripped so one principal cannot select a shared slot or alter the reviewed cache policy. A changed message/file prefix naturally diverges and its suffix is re-evaluated; the gateway stores no repository path or prompt cache. `max_tokens` uses the fleet cap unless an exact model has a higher configured ceiling. Before admission, TPM, daily budget and credits reserve a prompt estimate plus the capped completion allowance (`max_tokens`). The prompt estimate is raw body characters / 4, except that each `image_url` part counts a fixed 4,096 tokens and the raw length of its `data:image/*;base64,` field is not counted as text (INFER-548). The charge is reconciled to reported usage afterwards. Without a usage frame, a successful stream is billed the prompt estimate plus the capped completion allowance (the ordinary ceiling, never an owner's uplift), and a successful non-streaming response the prompt estimate alone. Refused with `402 credits_exhausted` when the key's lifetime credit budget is spent. |
 | `POST /v1/systemone` | user | Typed `noul`/`choice`/`score` decisions for explicitly configured llama-swap models (`HOMESERVER_SYSTEMONE_MODELS`); text or JSON-object state, 1–16 schema-valid questions, 256 KiB UTF-8 JSON body cap (262,144 bytes, including state, questions and formatting), no images/streaming/keep-alive. Nimble checks every complete prompt against its input bound before scoring. The default input bound is 8,192 tokens: Clef reserves one shared prompt, while Nimble and Decider reserve one bound per question. Nimble alone accepts optional `input_token_limit` from 1–8,192 (default 8,192). Eight default Nimble questions reserve 65,536 tokens and may receive `400 request_exceeds_quota` under a 60,000-token TPM limit; a smaller bound such as 2,048 can fit if prompts fit. Actual temporary TPM/daily quota hits return `429 rate_limit_exceeded`. Native context rejection is sanitized as `400 context_length_exceeded`; temporary backend busy is `503 server_busy` with `Retry-After`, and timeout is `504 upstream_timeout`. Native Nimble shared-prefix metadata changes billed input accounting only; legacy metadata omission and Decider use raw input billing. Failed calls charge zero. Do not automatically replay unknown outcomes or retry `402`. Decision models cannot be called through chat or MCP `ask`. See [customer contract](../../docs/systemone-customer-access.md). |
 | `POST /v1/embeddings` | user | OpenAI-shaped EmbeddingGemma 2 vectors for explicitly enabled `embeddinggemma-2` (`HOMESERVER_EMBEDDING_MODELS`). Text accepts one string or 1–16 strings and at most 32 KiB JSON. When `HOMESERVER_EMBEDDING_MEDIA_ENABLED=true` is activated with a verified projector, bounded wrapped text/image/audio/video inputs are also accepted (8 MiB JSON cap; contract below). `encoding_format` is `float` or `base64`; optional `user` and `dimensions` 128/256/512/768. Vectors are validated and L2-normalized after truncation. Guest keys require an explicit embedding grant or exact ID in their restricted ordinary allow-list. Shares admission, quotas and ordinary credits with chat; successful `usage.prompt_tokens` is charged, failures zero. Embedding models are excluded from chat, MCP `ask`, and automatic delegation. |
 | `GET /v1/capabilities/learning-task` | user | **LearningTaskContract v1 preflight.** Returns the closed four-feature capability advertisement, `service:gille-inference` identity, exact observation/expiry clocks, and an opaque advertisement ID bound to the current process/configuration epoch (`Cache-Control: private, max-age=900`). Hugin must carry this exact fresh response for every new stamped `/delegate` or `code_loop_start` claim; stale, downgraded, cross-principal, or cross-epoch new claims fail closed. Exact authenticated durable admission recovery remains available after expiry/restart without executing new work. |
@@ -231,8 +231,14 @@ Admin output may also contain `lastUse.alias`; monitor output deliberately omits
 `hostMemory` object reports total RAM, `MemAvailable`, free CMA, and best-effort DRM GTT used/total
 bytes. GTT counters are device-wide and always marked `unattributed` when present; they cannot say
 which model or process owns the allocation, even with resident models. Missing DRM counters are
-explicit `null` values and `gttAccounting:"unknown"`. If the memory snapshot itself cannot be read,
-the object reports `status:"unknown"` and null values. If the model snapshot is unavailable, the
+explicit `null` values and `gttAccounting:"unknown"`. A separate `gpuAttribution` object (INFER-355)
+brackets GTT memory not attributable to settled resident models between declared peak budgets
+(`unattributedGpuBytesMin`) and declared GTT lower bounds (`unattributedGpuBytes`), with `inUseWhileNothingResident`,
+`exceedsBaseline` (certain) and `mayExceedBaseline` (possible) flags, or `status:"unknown"` with a fixed
+reason when GTT, residency, or a peak budget is missing or a model is in transition. Attribution
+reads GTT only from the GPU at `HOMESERVER_GPU_SERVING_PCI_ADDRESS`, never from the `hostMemory`
+pair; see `docs/observability.md`. If `/proc/meminfo` cannot be read, `hostMemory` reports
+`status:"unknown"` and null values; `gpuAttribution` is independent of it. If the model snapshot is unavailable, the
 safe response remains `503 {status:"unavailable",resourceEvidence:{...}}` with no `models` array. This endpoint is
 read-only and content-blind: it does not expose prompts, responses, token counts, keys, key hashes,
 raw backend commands, backend addresses/IPs, or other unsafe fields. `resourceEvidence` reports the
@@ -527,6 +533,34 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   and described by an exact `outputSchema`: `files_enabled`, stable `files_reason`, and
   `resolved_root_count` (guest-safe `null`). The published `m5-cli/1.2.0` user-agent keeps its
   text-only wire contract; `m5-cli/1.2.1+` and non-`m5` callers may receive the structured object.
+- `ask_batch` (INFER-525) — `{tasks: [<ask arguments>, …], content_capture?}` runs 1–16
+  independent `ask` tasks in one call. Every task is dispatched through the `ask` handler itself,
+  so authorization, model allow-list, `files` grants, credits, quotas, admission, logging and
+  metering are exactly those of a single ask; the batch adds no authority and is advertised to
+  every key that sees `ask` (including `ask` scope). At most `min(key max_parallel, 4)` tasks run
+  concurrently. One task's failure never aborts the others. `structuredContent` is
+  `{results: [{index, ok, model, text, finish_reason, truncated, usage, error}], succeeded,
+  failed}` in input order (`error` = `{message, m5_code, retryable, retry_after_seconds}`), the
+  text content is a delimited rendering, and `isError` is true only when every task failed. A
+  top-level `content_capture: "none"` applies to every task that has none of its own, is refused
+  up front when the gateway cannot honour it, and is echoed as `_meta.content_capture:
+  "suppressed"` on every accepted batch, whatever its tasks' outcomes. A whole-batch refusal
+  returned before any task ran carries `_meta.m5_code: "invalid_request"` (or
+  `"content_capture_unavailable"`); the bundled client hands such an unconfirmed refusal (or a
+  parse, invalid-request or method-not-found JSON-RPC error) on with a fixed message built from
+  its code, never the gateway's own text, and reports anything else unconfirmed as
+  `content_capture_unconfirmed`. Each result entry keeps the `feedback_handle` a single `ask`
+  would return. Before each task the gateway re-checks that the key (and OAuth grant) is still
+  active: the exact presented credential (minted key or OAuth access token, including expiry and
+  refresh) is re-resolved read-only, and a scope change in place stops later tasks. The same check
+  (plus the key's file grant) runs again after admission, immediately before dispatch; a change
+  rolls the task back unbilled and leaves no task-exposure row (the exposure fingerprint is
+  recorded only once dispatch has started). A standalone `ask` with key-granted attachments gets
+  the same final grant check. It stops starting tasks
+  once the client has disconnected, and a task that waited in the admission queue is rolled back
+  unbilled if the client left meanwhile (`client_closed`).
+  `system` must be a string and `max_tokens` a positive number per task. Owner
+  `include_reasoning` fields are passed through per result.
 - `tokenize` — `{model, text}` returns exact raw-text `{model, count, tokens, pieces,
   add_special:false, parse_special:false}` in both `structuredContent` and JSON text. This is a
   tool, not a separate model in `list_models`. It calls the selected llama.cpp runtime's native
@@ -618,6 +652,65 @@ for a synthetic owner call. Source tests use fixtures; a successful approved dep
 real backend response are required before claiming the current serving stack emits reasoning.
 
 #### Blind-context delegation (`files`, issue #128) — OWNER-TIER ONLY
+
+**Per-key grant for `ask` scope (INFER-524).** An `ask`-scope key reads no files by default
+(INFER-450: the gateway's service account does the reading, so an on-box agent account must not get
+a confused deputy). The operator can grant ONE exact `ask`-scope credential a list of existing
+directories with `keys files --alias A --roots /abs/a:/abs/b` (canonical paths only — no symlink
+or `..` — on a stable tree, both checked before anything is stored) (`--clear` removes it; no flag shows
+it; other scopes are refused because they already use the server roots). Each root is stored as its
+canonical path plus directory identity (dev, ino); a root whose path or identity changes later (a
+retargeted symlink, a replaced directory) is dropped, never followed. The grant is stored by
+credential hash, so `keys rotate` drops it; re-grant after rotating. An OAuth grant resolves to
+its backing key's hash, so every OAuth client bound to that key shares its file grant; `keys files`
+prints how many active OAuth grants that is. At request time
+the key's effective roots are its granted roots that realpath-resolve to a directory **inside** a
+resolved `HOMESERVER_BLIND_CONTEXT_ROOTS` entry — a grant can only narrow the server allowlist,
+never widen it, and a granted root inside a denylisted subtree of any containing server root
+(for example `<mirror>/.git`) is ignored. **Stable-tree requirement:** an ask key reads only where
+every directory from `/` down to the file's directory is a real directory (no symlink) owned by
+root or the gateway's own account and not group- or world-writable — sticky shared directories
+such as `/tmp` are refused too. The chain is validated before the granted root's identity is
+compared. No other local account can then rename, replace or recreate a directory on the path,
+which closes directory-swap and inode-recycling races without `openat2`. **Trust model:** root
+and the gateway account are trusted writers (both can already read everything the gateway reads):
+swaps, inode reuse or mirror rebuilds by them, and mount changes (root only), are accepted, and a
+mirror rebuilt by the gateway account at the same path may keep its grant. Group-writable shared
+trees fail closed by design. A grant on a parent directory covers every repo below it. Keep mirrors owned
+by the gateway account (for example under `/var/lib/gille-inference/blind-context/`). An ask key
+also needs Linux descriptor attestation (`/proc/self/fd`); elsewhere discovery reports
+`no_resolved_roots` and reads fail closed. `keys files` prints whether the stored grant is
+effective now. Every per-path refusal before the read (missing, unreadable, outside
+the roots) gets one message for an ask key, so the key cannot probe for paths outside its roots.
+Discovery reports `files_reason: "enabled"` with the key's own effective root count,
+`no_resolved_roots` when no granted root survives narrowing, and keeps the stable
+`owner_tier_required` (count `null`) for an ungranted ask key so deployed clients keep parsing.
+The `files` input is advertised to an ask key only while its grant is effective. Agent/admin/inference owner keys keep
+the server roots unchanged.
+
+**Secret denylist (every caller, INFER-524).** Independent of tier, a path is refused
+(`sensitive_path`) when a directory below its root is `.git`, `.hg`, `.svn`, `.ssh`, `.gnupg`,
+`.aws`, `.azure`, `.gcloud`, `.kube`, `.docker`, `.config`, `.password-store`, `.terraform`,
+`data`, `secrets` or `node_modules`, or when the file name looks like a secret, key, keystore or
+database (`.env*`, `*.env`, `.envrc`, `*.pem`/`*.key`/`*.p12`/`*.pfx`/`*.jks`/`*.keystore`/`*.kdbx`
+and similar, `id_rsa*`/`id_ed25519*`, `authorized_keys`, `.npmrc`/`.pypirc`/`.netrc`/`.pgpass`/
+`.git-credentials`, `credentials*`/`*-credentials*`, `secrets*` (plain prefixes, so a few benign names such as `secretariat.md` are also refused), `*.tfstate`/`*.tfvars`,
+`kubeconfig*`, `service-account*.json`, `STATUS.md`, `*.sqlite`/`*.db` and WAL/SHM
+siblings). An ask key must name the canonical path: any symlink hop or `..` segment in the
+requested path is refused. A path whose name is itself credential-shaped is refused, and each block
+is labelled with its verified target path. For other owner callers the denylist applies to both the requested path and its resolved target. Directory components are checked from the server root, not from the key's narrower root. A file
+with more than one hard link is refused (the other name may be a denylisted one). Content with a
+PEM `PRIVATE KEY` block or a common bearer-token shape (`hs_owner_`/`hs_guest_`, the gateway's OAuth `hs_oat_`/`hs_ort_`/`hs_oac_`/`hs_ocn_` tokens, GitHub, OpenAI,
+Anthropic, OpenRouter, Slack, AWS access key ids, Google API keys, redeemable `inv_` invite codes) is
+refused (`sensitive_content`); the text and up to two percent-decoded copies are scanned. The name and
+content filters are defence in depth, not a guarantee: a granted root must still be a clean mirror
+with no secrets in it. After the open, the descriptor's kernel path (`/proc/self/fd/N`) is
+re-checked against the roots and the denylist as defence in depth (the stable-tree requirement is
+what excludes directory swaps by other accounts); an ask key fails closed where the platform
+cannot attest that path. Reads are bounded to the
+remaining cap plus one byte. The
+denylist is a backstop: roots should still be clean repo mirrors, never the live gateway tree
+(which holds `.env`, `data/` and keystores).
 
 `ask` accepts an optional `files: string[]` of **absolute paths on the box**. When present, the
 gateway expands each file **server-side** into a clearly-delimited context block and prepends it
@@ -892,7 +985,17 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    its chat access. Existing keys that explicitly list Clef in `modelAllowList` retain
    that System One grant for compatibility.
 2. **`max_tokens` cap** — every request's `max_tokens` is clamped to
-   `min(request, HOMESERVER_PER_REQUEST_MAX_TOKENS)` before proxying.
+   `min(request, HOMESERVER_PER_REQUEST_MAX_TOKENS)` (or the model's
+   `HOMESERVER_MODEL_MAX_TOKENS` ceiling) before proxying. Owner-tier keys sending an explicit
+   `max_tokens` on chat completions or MCP `ask` are clamped to `HOMESERVER_OWNER_MAX_TOKENS`
+   instead (default 262,144, so in practice the model's context window), for long agentic and
+   generation runs. Only owner keys with no lifetime credit cap and no daily token budget get this;
+   budgeted owner keys and `/v1/delegate` keep the ordinary ceiling. Such a request reserves only the
+   ordinary ceiling against TPM up front and is reconciled to actual usage afterwards; a stream
+   without a usage frame is billed at the ordinary ceiling, not the uplifted allowance.
+   `HOMESERVER_CALL_TIMEOUT_MS` (default 600 s) still bounds every call, so a long completion at
+   ~30 tok/s needs a raised timeout or a streaming client that reaches it before the deadline. An omitted `max_tokens` uses the
+   fleet default for every caller, which keeps credit reservations for ordinary calls small.
 3. **Quota** — per-key sliding-window RPM/TPM (60s) + a persisted daily token budget.
    Over-budget → `429 rate_limit_exceeded` with a plain-language reason (requests per minute,
    tokens per minute, or tokens per UTC day), caller-key/shared-static scope, and retry or
@@ -934,15 +1037,32 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    host. Before a gateway model start, the gateway checks
    `GET /running`: a model that is `ready` or `starting` is forwarded untouched; any other state is
    checked like an absent model. Otherwise it needs a declared budget and a readable `/proc/meminfo`, and the request is
-   allowed only if `usable available memory + eviction credit >= budget + reserve`. Usable available
+   allowed only if `usable available memory + eviction credit - in-flight debit >= budget + reserve`. Usable available
    memory is `MemAvailable` minus `CmaFree` (free CMA pages are counted in `MemAvailable` but ordinary
    allocations cannot use them). Eviction credit is the summed declared *reclaim estimates* of the
    other models that are `ready` (llama-swap would evict them), capped at the host memory currently in
    use (`MemTotal - MemAvailable`). A reclaim estimate is a conservative lower bound on what evicting
    that model releases; a peak start budget is not such a bound, so an unknown residency or a resident
-   model without a declared reclaim estimate gives no credit. The two observations (residency,
-   then host memory) share one 750 ms deadline, because the check runs while the request holds an
-   admission slot; an expired observation is cancelled and counts as unavailable. A caller that
+   model without a declared reclaim estimate gives no credit. Concurrent starts (INFER-352): the full
+   budget of every *other* model the snapshot shows `starting` is debited (`inFlightDebitBytes`).
+   Starts this gateway admitted that `/running` does not show yet hold a per-request *start lease*
+   whose model budget is debited too (`leaseDebitBytes`, part of `inFlightDebitBytes`; ADR-008;
+   held leases not debited because their model shows `ready` are logged as `suppressedLeaseBytes`,
+   and the residency recheck as `revalidation`). One
+   decision mutex covers the observations, the decision and lease creation. A lease ends when the
+   backend answers the request (or the request leaves before dispatch; a call that fails after
+   dispatch keeps it, since the start may be queued) or at the call timeout plus 30 s; a lease
+   is not debited while `/running` shows its model `starting` or `ready`. Internal starters (code loop, orchestrator,
+   review cascade, admin model load) take no lease yet. In `enforce`, a concurrent start of a model without
+   a declared budget refuses with `503 insufficient_memory` (`inflight_budget_unknown`) until it
+   finishes. The wait for the decision mutex and the observations (residency, host memory, and a
+   residency recheck before any eviction credit) share one 750 ms deadline, because the check runs
+   while the request holds an admission slot; an expired observation is cancelled and counts as
+   unavailable, and a request that cannot get the mutex in time is refused in `enforce` with
+   `503 insufficient_memory` (`admission_busy`, retry later) or let through with a lease in `shadow`.
+   Only residents still `ready` after the memory read earn eviction credit. Every forwarded request
+   holds a lease, including one for a model already `ready`, so a reload after an eviction stays
+   debited. A caller that
    disconnects during the observation is not forwarded. The shared log carries only the gateway's canonical
    model label (`unknown` for an id the trusted catalogue does not list), never the raw requested
    string. GTT counters are
@@ -1034,11 +1154,12 @@ profile configuration, diagnostics, and transport behavior.
 
 ### Production text roster
 
-llama-swap serves one model at a time. The latest verified production roster has
-15 entries: the twelve chat models below plus three separately gated System One entries. The chat roster IDs are `mellum`,
+llama-swap serves one model at a time. The production roster, including `qwen4-35b-a3b` once its authenticated `GET /v1/models`
+readback confirms it (approved for serving 2026-12-04), has
+16 entries: the thirteen chat models below plus three separately gated System One entries. The chat roster IDs are `mellum`,
 `qwen3-30b-instruct`, `gemma4`, `qwen36-a3b`, `vibethinker-3b`,
 `qwen3-coder-next-80b`, `gpt-oss-120b`, `qwen35-122b-a10b`, `muse-glimmer-30b`,
-`nemotron-3.5-lightning-30b-a3b`, `qwen38-27b`, and `ornith-1.5-35b`.
+`nemotron-3.5-lightning-30b-a3b`, `qwen38-27b`, `qwen4-35b-a3b`, and `ornith-1.5-35b`.
 The additional ordinary chat entry `flint` uses the official
 Recursive Flint 40B-A2.5B INT4/Q4_1 model at revision
 `9c47151036bc2c34331142dda04488bceab2bc9f` with GGUF SHA-256
@@ -1116,15 +1237,29 @@ The authenticated `GET /v1/models` response is the customer-facing availability 
 `qwen38-27b` and `ornith-1.5-35b` are 64K multimodal Q4_K_M models served with Q8 KV and native
 MTP; thinking is on by default and can be disabled per request with
 `chat_template_kwargs.enable_thinking=false`. `qwen35-122b-a10b` is a 32K reasoning-off precision
-specialist. `muse-glimmer-30b` and `nemotron-3.5-lightning-30b-a3b` remain reversible canaries;
+specialist. `qwen4-35b-a3b` (Qwen4-35B-A3B, released 2026-12-04; spec
+[`deploy/specs/qwen4-35b-a3b.yaml`](../../deploy/specs/qwen4-35b-a3b.yaml)) is a 128K multimodal
+Q4_K_M MoE on llama.cpp `74e7f446` with Q8 KV and no speculation (the vendor's MTP sidecar
+reached only ~25 % draft acceptance and slowed decode); thinking is on by default, and
+`chat_template_kwargs.enable_thinking=false` requests a direct answer (observed to suppress
+visible reasoning; llama.cpp reports no reasoning-token count to verify it). Release canary: ~52 tok/s decode and 0.44 s TTFT on short prompts,
+~48 tok/s at 16K; text, image and 100K needle checks pass. Tool calls are not qualified on this
+runtime (the INFER-538 gate fails on `tool_choice` handling, as for other llama.cpp lanes).
+`muse-glimmer-30b` and `nemotron-3.5-lightning-30b-a3b` remain reversible canaries;
 Glimmer delegation requires a grounded task plus an explicit deterministic verifier, and Nemotron
 is served reasoning-off. A model being present in this roster does not make it a default or an
 enforced route.
-`inkling-2-mini` (Thinking Machines Inkling 2 Mini, 26B-A3.4B looped MoE, ggml-org IQ4_NL plus
-BF16 projector; spec [`deploy/specs/inkling-2-mini.yaml`](../../deploy/specs/inkling-2-mini.yaml)) is a 64K Q8-KV entry on its own pinned llama.cpp runtime, without a draft model.
-Reasoning depth is set per request with `reasoning_effort`. Its runtime predates upstream fixes for
-tool-call parsing and vision preprocessing: text chat is the supported surface, and simple tool calls and
-images passed one canary each. Measured ~22 tok/s decode and ~25 GiB while loaded. It is not a route.
+`inkling-2-mini` (Thinking Machines Inkling 2 Mini, 26B-A3.4B looped MoE, Unsloth UD-Q4_K_XL plus
+BF16 projector; spec [`deploy/specs/inkling-2-mini.yaml`](../../deploy/specs/inkling-2-mini.yaml)) runs on the
+Gufo engine (INFER-545), not llama.cpp: a digest-pinned, read-only Nix closure under `/nix/store`, started
+natively by [`deploy/gufo-server.sh`](../../deploy/gufo-server.sh) on loopback with DSpark speculation,
+64K context per session and 4 sessions. INFER-541 measured it against llama.cpp on the same weights:
+~2,000 vs ~550 tok/s prefill and ~97 vs ~45 tok/s decode at 8K, quality within noise, and it passes the
+tool-call gate that the llama.cpp runtime fails. Reasoning depth is set per request with
+`reasoning_effort`. Rollback is the llama.cpp spec
+[`deploy/specs/inkling-2-mini-llama.yaml`](../../deploy/specs/inkling-2-mini-llama.yaml) applied with
+`promote-manual.ts --replace`. Never run Nix garbage collection on the M5: the store has no Nix database.
+It is not a route.
 
 ## Coordinating heavy GPU jobs — `gpu` (issue #88)
 
@@ -1236,8 +1371,11 @@ HOMESERVER_MAX_INFLIGHT=2                      # GPU slot budget (concurrent req
 HOMESERVER_OWNER_QUEUE_MAX_MS=5000            # how long an owner may queue for a slot
 HOMESERVER_BUSY_RETRY_AFTER_S=2               # Retry-After on a guest 503 at capacity
 HOMESERVER_HOST_MEMORY_ADMISSION=off          # whole-host memory check before a model start (#350): off (default) | shadow (log only, never rejects) | enforce
-HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB=     # comma-separated modelId=peakGiB[:reclaimGiB] (decimals ok): peak host memory a start may need, and optionally a conservative lower bound on what evicting the model releases (<= peak; absent = no eviction credit); invalid entries, and every entry for a model id listed twice, are dropped and named at startup; uncalibrated
+HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB=     # comma-separated modelId=peakGiB[:reclaimGiB] (decimals ok): peak host memory a start may need, and optionally a conservative lower bound on what evicting the model releases (<= peak; absent = no eviction credit); invalid entries, and every entry for a model id listed twice, are dropped and counted (never named, so pasted secret text cannot reach shared logs) at startup; check the local env file to find them; uncalibrated
 HOMESERVER_HOST_MEMORY_RESERVE_GIB=12         # host memory that must remain free after a start
+HOMESERVER_GPU_UNATTRIBUTED_BASELINE_GIB=4    # INFER-355: GTT not attributed to resident models before /models/residency flags gpuAttribution.exceedsBaseline (diagnostic only; never affects admission)
+HOMESERVER_GPU_MODEL_GTT_MIN_GIB=             # INFER-355: optional modelId=gttMinGiB lower bounds on GTT a settled resident model holds; tighten the gpuAttribution upper bound (diagnostic only; undeclared = 0 credit)
+HOMESERVER_GPU_SERVING_PCI_ADDRESS=           # INFER-355: PCI address of the GPU that serves the models (e.g. 0000:c1:00.0; stable across reboots, unlike cardN). GPU attribution reads GTT only from /sys/bus/pci/devices/<address>/mem_info_gtt_used; unset = gpuAttribution stays unknown (gtt_device_unbound). First identify the DRM device llama-swap's runtime actually uses (e.g. the card/render node in its backend config or the /dev/dri node it holds open), then copy only the final PCI component of readlink -f /sys/class/drm/<that node>/device. On a single-GPU host every DRM node resolves to the same address.
 HOMESERVER_HOST_MEMORY_RETRY_AFTER_SECONDS=30 # Retry-After on 503 insufficient_memory
 HOMESERVER_MAINTENANCE_MODE=off               # boot in bench/maintenance mode (guests refused) — #108
 # HOMESERVER_STARTUP_EXCLUSIVE_UNTIL=<canonical UTC ISO timestamp, at most 30 minutes ahead>
@@ -1246,6 +1384,7 @@ HOMESERVER_MAINTENANCE_MODE=off               # boot in bench/maintenance mode (
 HOMESERVER_MAINTENANCE_RETRY_AFTER_S=30       # Retry-After on a guest 503 caused by maintenance mode
 HOMESERVER_PER_REQUEST_MAX_TOKENS=12288       # fleet default and ordinary-model cap
 HOMESERVER_MODEL_MAX_TOKENS=vibethinker-3b=32768 # exact-model explicit-request ceilings; empty disables
+HOMESERVER_OWNER_MAX_TOKENS=262144            # owner-tier explicit-request max_tokens ceiling; the model's context window still bounds generation
 HOMESERVER_RECURRENT_MODEL_IDS=qwen3-coder-next-80b  # recurrent models that poison-clear (unload) on abrupt disconnect; "" disables. Default qwen3-coder-next-80b.
 HOMESERVER_SERVED_MODEL_ALIASES=             # comma-separated roster-id=served-name pairs (INFER-343; split on the first "=", so served names cannot contain a comma; keys must be roster IDs, others are warned about at startup). A backend `model` that is neither the requested roster ID nor a declared alias of it is a mismatch, handled per HOMESERVER_SERVED_MODEL_IDENTITY. Prefer `--alias <roster-id>` on the backend; empty = no aliases. See docs/gateway-api-contract.md "Served model identity".
 HOMESERVER_SERVED_MODEL_IDENTITY=shadow       # off | shadow (default) | enforce. shadow: declared aliases rewritten, mismatches pass through and are counted in homeserver_served_model_mismatch_shadow_total; enforce: mismatch fails closed (502 upstream_model_mismatch, billed 0); off: no inspection. Rollout: shadow -> audit counter -> add --alias or HOMESERVER_SERVED_MODEL_ALIASES -> enforce. Invalid value aborts startup.

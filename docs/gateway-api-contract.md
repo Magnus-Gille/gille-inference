@@ -34,7 +34,7 @@ privacy/admission tier, route scope, and model allow-list:
 | Tier | `guest` | Content-blind guest admission; cannot carry privileged scopes. |
 | Scope | `admin` | Operator routes plus agent/inference surfaces. Explicit for new keys; legacy null-scope owner rows retain it compatibly. |
 | Scope | `agent` | `ask` + `code_loop` and ordinary owner inference, but never `/delegate`, `/admin/*`, or `/ledger`. |
-| Scope | `ask` | Owner tier only (INFER-450). MCP `ask` plus its read-only helpers `list_models`, `model_status`, `tokenize`; and the preflight reads `GET /portal/me`, `GET /portal/capture-policy`, `GET /v1/models`, `GET /healthz`. Enforced as a closed route allow-list (every other route, including `/v1/chat/completions`, returns `403 route_not_allowed`), and per MCP tool: `tools/list` omits, and `tools/call` answers the unknown-tool error for, `code_loop_*` and `record_adoption_evidence`; `ask.files` is rejected and not advertised; no execution-feedback handle. Intended for an unprivileged on-box agent account. `ask` keys are owner tier: prompts enter the owner content log and get owner-priority admission, so always mint them with `--models` and credit/quota limits. A gateway older than this scope reads the stored value as owner `inference`; run `keys revoke --scope ask --confirm` before any rollback below this version. |
+| Scope | `ask` | Owner tier only (INFER-450). MCP `ask` and `ask_batch` plus the read-only helpers `list_models`, `model_status`, `tokenize`; and the preflight reads `GET /portal/me`, `GET /portal/capture-policy`, `GET /v1/models`, `GET /healthz`. Enforced as a closed route allow-list (every other route, including `/v1/chat/completions`, returns `403 route_not_allowed`), and per MCP tool: `tools/list` omits, and `tools/call` answers the unknown-tool error for, `code_loop_*` and `record_adoption_evidence`; `ask.files` is rejected and not advertised unless the operator granted that exact key file roots with `keys files` (INFER-524; the roots only narrow `HOMESERVER_BLIND_CONTEXT_ROOTS`, and rotation drops the grant); `ask_batch` (INFER-525) is available because every task runs through `ask`; no execution-feedback handle. Intended for an unprivileged on-box agent account. `ask` keys are owner tier: prompts enter the owner content log and get owner-priority admission, so always mint them with `--models` and credit/quota limits. A gateway older than this scope reads the stored value as owner `inference`; run `keys revoke --scope ask --confirm` before any rollback below this version. |
 | Scope | `inference` | Ordinary inference only. Legacy guest-key default. |
 | Scope | `monitor` | Read-only `GET /healthz`, `/models*`, `/metrics`, `/ledger*`, and `/ops/summary`; no inference or mutation. |
 
@@ -201,7 +201,7 @@ A few **protocol/admin** endpoints intentionally keep their own structured shape
 | 502 | `upstream_model_mismatch` | (`HOMESERVER_SERVED_MODEL_IDENTITY=enforce` only) The backend answered, but its reported `model` is neither the requested roster ID nor an operator-declared alias of it (INFER-343). Response withheld, billed `0`; `param:"model"`; the served identity is never echoed (it can be a private path). Retrying will not help until the operator fixes the served identity. See "Served model identity". |
 | 503 | `server_busy` (admission) | Owner preempted the serial GPU; client should retry after `Retry-After` seconds |
 | 503 | `model_temporarily_unavailable` | Three eligible backend failures for one minted key/known model within 60s opened a fixed 30s cooldown. `Retry-After` and `error.backoff {scope:"key_model", retry_after_seconds, unavailable_until}` identify the refusal; no new quota/credit reservation or backend call. Other keys/models and legacy static policy are unaffected; underlying cause remains unknown. |
-| 503 | `insufficient_memory` | Whole-host memory admission (opt-in, `enforce` mode only): the host cannot afford starting the requested non-resident model now; carries `Retry-After`; nothing reached the backend and nothing was billed |
+| 503 | `insufficient_memory` | Whole-host memory admission (opt-in, `enforce` mode only): the host cannot afford starting the requested non-resident model now, or another model start of undeclared size is in progress, or admission was busy deciding other starts and could not decide this one within its 750 ms deadline (no memory was measured; the message says so, and the log reason is `admission_busy`); carries `Retry-After`; nothing reached the backend and nothing was billed |
 | 503 | `memory_admission_unavailable` | Whole-host memory admission (opt-in, `enforce` mode only) cannot decide (no declared budget for the model, or host memory unreadable); no `Retry-After`, retrying will not help until the operator fixes it |
 | 504 | `upstream_timeout` | Backend exceeded the call timeout (often a cold model load); carries `Retry-After` |
 | 500 | `internal_error` | Uniform envelope; raw detail (SQLite/stack) is logged server-side, never leaked |
@@ -484,8 +484,9 @@ are `null` with `gttAccounting: "unknown"`; an unreadable host-memory snapshot r
 and `status: "unknown"`. The endpoint never returns prompts, responses, tokens, keys, key hashes,
 raw backend commands, backend addresses/IPs, or other content-bearing or credential-bearing fields.
 
-**Response 200:** `{ "models": ResidencyModel[], "hostMemory": HostMemory, "resourceEvidence": ResourceEvidence, "activityEvidence": ActivityEvidence }` when the model
-snapshot is available. `state: "ready"` means resident and able to accept work, **not** actively
+**Response 200:** `{ "models": ResidencyModel[], "hostMemory": HostMemory, "gpuAttribution": GpuAttribution, "resourceEvidence": ResourceEvidence, "activityEvidence": ActivityEvidence }` when the model
+snapshot is available. `gpuAttribution` (INFER-355) reports GTT memory not attributable to resident
+models, bracketed by declared peak budgets and GTT lower bounds; see `docs/observability.md`. `state: "ready"` means resident and able to accept work, **not** actively
 generating. Activity is reported separately per model and is never inferred: `idle` requires a fresh
 zero from a sample that covers all backend traffic, and anything weaker is `unknown` with a reason.
 No backend activity probe is wired yet, so rows currently report `unknown`/`not_probed`. Gateway
@@ -506,6 +507,22 @@ The unavailable response deliberately has no `models` array, so callers cannot i
 array as evidence that no models are resident.
 
 ```ts
+interface GpuAttribution {
+  status: "nothing_resident" | "attributed" | "unknown";
+  reason: "gtt_unavailable" | "residency_unknown" | "residency_transition" | "estimate_missing" | "estimate_inconsistent" | "gtt_device_unbound" | null;
+  unattributedGpuBytes: number | null;    // upper bound (GTT used − declared GTT lower bounds)
+  unattributedGpuBytesMin: number | null; // lower bound (GTT used − declared peaks)
+  residentGttMinBytes: number | null;     // sum of declared GTT lower bounds (0 when undeclared)
+  residentPeakBytes: number | null;       // sum of declared peak budgets
+  residentWithoutEstimate: number | null; // resident models without a peak; count only
+  baselineBytes: number;                  // HOMESERVER_GPU_UNATTRIBUTED_BASELINE_GIB
+  inUseWhileNothingResident: boolean | null;
+  exceedsBaseline: boolean | null;        // lower bound above baseline: certain
+  mayExceedBaseline: boolean | null;      // upper bound above baseline: possible
+  estimateBasis: "declared_peak_and_gtt_min";
+  residencyCheck: "model_ids_only";
+}
+
 interface ResidencyModel {
   model: string;
   state: string;
@@ -922,7 +939,7 @@ superseded, missing verifier, or differing overwrite → `409 reviewer_usefulnes
 
 OpenAI-compatible passthrough to LM Studio (micro-routed). `model` must be in the key's allow-list. Supports `stream: true` (SSE; the terminal frame carries `usage`).
 
-Sampling controls (`temperature`, `top_p`, plus llama.cpp extensions `top_k` and `min_p`) pass through. `max_tokens` is clamped to the fleet-wide ceiling, except exact models configured in `HOMESERVER_MODEL_MAX_TOKENS` may explicitly request their higher ceiling; omitting `max_tokens` always keeps the conservative fleet default.
+Sampling controls (`temperature`, `top_p`, plus llama.cpp extensions `top_k` and `min_p`) pass through. `max_tokens` is clamped to the fleet-wide ceiling, except exact models configured in `HOMESERVER_MODEL_MAX_TOKENS` may explicitly request their higher ceiling, and owner-tier keys with no credit cap or daily budget may explicitly request up to `HOMESERVER_OWNER_MAX_TOKENS` (default 262,144; the model's context window still bounds generation); omitting `max_tokens` always keeps the conservative fleet default.
 
 **Response 200 (non-streaming):** standard OpenAI chat-completion body (`id`, `object`, `created`, `model`, `choices[].message`, `usage{prompt_tokens, completion_tokens, total_tokens}`).
 

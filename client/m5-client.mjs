@@ -55,10 +55,16 @@ export const REQUIRED_AGENT_TOOLS = Object.freeze([
 /** Tools the gateway advertises to an owner `ask` key (src/homeserver/mcp.ts base catalogue). */
 export const REQUIRED_ASK_TOOLS = Object.freeze(["list_models", "ask", "model_status", "tokenize"]);
 
+/**
+ * Tools an ask key may additionally see without widening its authority: `ask_batch` dispatches
+ * every task through `ask` itself (INFER-525). Older gateways do not advertise it.
+ */
+export const OPTIONAL_ASK_TOOLS = Object.freeze(["ask_batch"]);
+
 /** Tools outside the closed ask-scope set; an ask key must never see more than that. */
 function unexpectedAskTools(identity, tools) {
   if (identity.scope !== "ask") return [];
-  return tools.filter((tool) => !REQUIRED_ASK_TOOLS.includes(tool));
+  return tools.filter((tool) => !REQUIRED_ASK_TOOLS.includes(tool) && !OPTIONAL_ASK_TOOLS.includes(tool));
 }
 
 /** Required tool set for an owner identity, or null when the tier/scope is not acceptable. */
@@ -1106,38 +1112,122 @@ export const CONTENT_CAPTURE_SUPPRESSED = "suppressed";
 function requestsContentSuppression(input) {
   if (!Object.prototype.hasOwnProperty.call(input, "content_capture")) return false;
   if (input.content_capture !== CONTENT_CAPTURE_NONE) {
-    throw new M5ClientError("invalid_input", "content_capture must be 'none' when supplied.");
+    throw guardError("content_capture must be 'none' when supplied.");
   }
   return true;
 }
 
-const CONTENT_CAPTURE_TOOLS = new Set(["ask", "code_loop_start"]);
+/**
+ * INFER-533: errors the opt-out guard raises itself. Anything else thrown while the guard reads
+ * the caller's objects (a getter, a toJSON) is replaced by a fixed diagnostic, whatever its class,
+ * because its message may carry request content.
+ */
+const GUARD_ERRORS = new WeakMap();
+function guardError(message) {
+  const error = new M5ClientError("invalid_input", message);
+  // The fixed message is kept privately: a caller may change the error object before it is
+  // rethrown, so a fresh error is built from this, never the object itself passed on.
+  GUARD_ERRORS.set(error, message);
+  return error;
+}
+
+const CONTENT_CAPTURE_TOOLS = new Set(["ask", "ask_batch", "code_loop_start"]);
 
 /** Returns the tool name for a tools/call that carries `content_capture`, after validating it. */
 function contentCaptureToolCall(message) {
   if (message?.method !== "tools/call" || !CONTENT_CAPTURE_TOOLS.has(message?.params?.name)) return null;
   const args = message.params.arguments;
   if (!args || typeof args !== "object" || Array.isArray(args)) return null;
-  return requestsContentSuppression(args) ? message.params.name : null;
+  const batchLevel = requestsContentSuppression(args);
+  if (message.params.name === "ask_batch" && Array.isArray(args.tasks)) {
+    // INFER-533: the gateway confirms the opt-out only for the whole batch, so an opt-out on a
+    // single task (which it could not confirm) is refused here unless the batch carries it too.
+    // Every task is validated (an invalid value anywhere is refused before anything is sent).
+    let perTask = false;
+    for (const task of args.tasks) {
+      if (task && typeof task === "object" && !Array.isArray(task) && requestsContentSuppression(task)) perTask = true;
+    }
+    if (perTask && !batchLevel) {
+      throw guardError("ask_batch: set content_capture 'none' on the batch; an opt-out on single tasks cannot be confirmed.");
+    }
+  }
+  return batchLevel ? message.params.name : null;
+}
+
+/**
+ * Whole-batch refusals the gateway marks as returned before any task ran (text only, no results):
+ * an invalid batch argument, or an opt-out the gateway cannot honour.
+ */
+const BATCH_NOT_RUN_CODES = new Set(["invalid_request", "content_capture_unavailable"]);
+
+/**
+ * JSON-RPC errors the gateway returns before dispatching any tool: parse error, invalid request,
+ * method not found. Anything else (an internal error in particular) may follow work that ran.
+ */
+const PRE_DISPATCH_RPC_CODES = new Map([[-32700, "Parse error"], [-32600, "Invalid Request"], [-32601, "Method not found"]]);
+
+/** A pre-dispatch JSON-RPC error with only a code and a string message: no room for results. */
+function isBareRpcError(error) {
+  if (!error || typeof error !== "object" || Array.isArray(error)) return false;
+  return Object.keys(error).every((key) => key === "code" || key === "message")
+    && PRE_DISPATCH_RPC_CODES.has(error.code) && typeof error.message === "string";
 }
 
 /**
  * A gateway that advertises the opt-out confirms it on every accepted call. An accepted call
  * without the marker must not be presented as suppressed: its content may have been captured.
+ * Returns the response to hand on. A confirmed response is returned as is. An unconfirmed one that
+ * is let through (a pre-dispatch refusal) is rebuilt from the validated fields only, so nothing
+ * else the gateway put in the envelope or result can come along (INFER-533).
  */
 function assertContentSuppressionConfirmed(toolName, response) {
+  // A bare pre-dispatch JSON-RPC error (parse error, invalid request, method not found; only a code
+  // and a message, as the gateway sends them) carries no content. Any other error, or one with
+  // anything else such as `data`, could follow or carry results of tasks that ran, so it is
+  // unconfirmed. A success envelope whose result is not an object (a string, null,
+  // missing) cannot carry the confirmation, so it is unconfirmed too (INFER-533).
+  if (response && typeof response === "object" && "error" in response && response.error) {
+    if (isBareRpcError(response.error)) {
+      // The message is fixed by code, never copied: the gateway's text is unconfirmed content.
+      return { jsonrpc: "2.0", id: response.id, error: { code: response.error.code, message: PRE_DISPATCH_RPC_CODES.get(response.error.code) } };
+    }
+    throw new M5ClientError("content_capture_unconfirmed", "The gateway did not confirm content_capture suppression.");
+  }
   const result = response?.result;
-  if (!result || typeof result !== "object") return;
+  if (!result || typeof result !== "object" || Array.isArray(result)) {
+    throw new M5ClientError("content_capture_unconfirmed", "The gateway did not confirm content_capture suppression.");
+  }
   if (toolName === "ask") {
-    if (result.isError === true && result.structuredContent === undefined) return;
-    if (result._meta?.content_capture === CONTENT_CAPTURE_SUPPRESSED) return;
+    if (result._meta?.content_capture === CONTENT_CAPTURE_SUPPRESSED) return response;
+    if (result.isError === true && result.structuredContent === undefined) return response;
+  } else if (toolName === "ask_batch") {
+    // INFER-533: a gateway that accepts an opt-out batch confirms it on the whole result, whatever
+    // its items' outcomes. Without the marker only a whole-batch refusal the gateway explicitly
+    // marks as returned before anything ran is passed through, rebuilt from its validated fields;
+    // anything else is unconfirmed.
+    if (result._meta?.content_capture === CONTENT_CAPTURE_SUPPRESSED) return response;
+    if (result.isError === true && result.structuredContent === undefined
+      && BATCH_NOT_RUN_CODES.has(result._meta?.m5_code)
+      && Array.isArray(result.content) && result.content.length === 1 && result.content[0]?.type === "text"
+      && typeof result.content[0].text === "string") {
+      return {
+        jsonrpc: "2.0",
+        id: response.id,
+        result: {
+          // Fixed text by code, never the gateway's own text (unconfirmed content).
+          content: [{ type: "text", text: `ask_batch was refused before any task ran (${result._meta.m5_code}).` }],
+          isError: true,
+          _meta: { m5_code: result._meta.m5_code, retryable: result._meta.retryable === true },
+        },
+      };
+    }
   } else {
     let started = result.structuredContent;
     if (started === undefined) {
       try { started = JSON.parse(toolResultText(result) ?? ""); } catch { started = undefined; }
     }
-    if (result.isError === true || started?.refusal !== undefined) return;
-    if (started?.content_capture === CONTENT_CAPTURE_SUPPRESSED) return;
+    if (result.isError === true || started?.refusal !== undefined) return response;
+    if (started?.content_capture === CONTENT_CAPTURE_SUPPRESSED) return response;
   }
   throw new M5ClientError("content_capture_unconfirmed", "The gateway did not confirm content_capture suppression.");
 }
@@ -1777,18 +1867,27 @@ export async function createM5Client({
           typeof parsed.error === "object" &&
           Number.isInteger(parsed.error.code) &&
           typeof parsed.error.message === "string");
+      // JSON-RPC 2.0: a parse error or an invalid request may carry id null, because the server
+      // could not read the request's id. Every other response must echo the request's id.
+      const nullIdAllowed = hasError && validError && parsed.id === null
+        && (parsed.error.code === -32700 || parsed.error.code === -32600);
       if (
         hasResult === hasError ||
         !validError ||
         (message.id !== undefined &&
           message.id !== null &&
-          parsed.id !== message.id)
+          parsed.id !== message.id &&
+          !nullIdAllowed)
       ) {
         throw new M5ClientError(
           "malformed_mcp",
           "The MCP gateway returned a malformed JSON-RPC envelope.",
         );
       }
+      // A permitted id-null error answers this request: restore its id so the caller (the stdio
+      // bridge in particular) can correlate it. Done before redaction, which covers the id too.
+      if (nullIdAllowed && (typeof message.id === "string"
+        || (typeof message.id === "number" && Number.isFinite(message.id)))) parsed.id = message.id;
       return redactValue(parsed, secrets);
     } catch (error) {
       // The tailnet layer applies only before response headers: a reset
@@ -2018,12 +2117,53 @@ export async function createM5Client({
   // public entry point (ask, codeRun, tool, rpc, the stdio bridge) sent it: validate the value,
   // require the live schema to advertise the opt-out before any content leaves, and require the
   // gateway's confirmation before the result is returned.
-  async function guardedRequest(message, { preflighted = false } = {}) {
-    const captureTool = contentCaptureToolCall(message);
+  async function guardedRequest(original, { preflighted = false } = {}) {
+    // INFER-533: validate and send one snapshot taken before the first await, so a caller that
+    // reuses and changes its arguments object during the preflight cannot drop the opt-out.
+    // The original is validated first: serialization would silently drop a supplied
+    // `content_capture: undefined`, which must be refused, not sent under the default policy.
+    // Every envelope is snapshotted, whatever its method: a reused envelope changed into an
+    // opt-out tools/call during an await must not reach the wire unchecked. A failure while
+    // reading or serializing the caller's object (a throwing getter or toJSON, a cycle) gets a
+    // fixed diagnostic: its own message may carry request content.
+    // One guarded boundary for everything read from the caller (INFER-533): the envelope must be
+    // a plain object, and so must its serialized snapshot (a toJSON may turn it into an array or
+    // another call). Anything thrown inside that is not the guard's own error, including from a
+    // proxy trap, a getter or a toJSON, becomes a fixed diagnostic.
+    let requested;
+    let message;
+    let captureTool;
+    try {
+      // Realm-independent plain-object check: the prototype is null or some realm's
+      // Object.prototype (whose own prototype is null), as for an object from a vm context.
+      const proto = original !== null && typeof original === "object" ? Object.getPrototypeOf(original) : undefined;
+      if (proto === undefined || Array.isArray(original)
+        || (proto !== null && Object.getPrototypeOf(proto) !== null)) {
+        throw guardError("A JSON-RPC request must be a plain object; nothing was sent.");
+      }
+      requested = contentCaptureToolCall(original);
+      message = JSON.parse(JSON.stringify(original));
+      if (message === null || typeof message !== "object" || Array.isArray(message)) {
+        throw guardError("A JSON-RPC request must serialize to a single object; nothing was sent.");
+      }
+      captureTool = contentCaptureToolCall(message);
+    } catch (error) {
+      const fixed = error !== null && typeof error === "object" ? GUARD_ERRORS.get(error) : undefined;
+      if (fixed !== undefined) throw new M5ClientError("invalid_input", fixed);
+      throw new M5ClientError("invalid_input", "The request could not be read or serialized; nothing was sent.");
+    }
+    if (captureTool !== null && !(typeof message.id === "string"
+      || (typeof message.id === "number" && Number.isFinite(message.id)))) {
+      // A notification gets no response, and an object or array id cannot be matched to the
+      // response, so suppression could never be confirmed: refuse before anything runs.
+      throw new M5ClientError("invalid_input", "An opt-out tools/call needs a string or numeric request id; nothing was sent.");
+    }
+    if (captureTool !== requested) {
+      throw new M5ClientError("invalid_input", "content_capture did not survive serialization; nothing was sent.");
+    }
     if (captureTool !== null && !preflighted) await requireContentCaptureSupport(captureTool);
     const response = await request(message);
-    if (captureTool !== null) assertContentSuppressionConfirmed(captureTool, response);
-    return response;
+    return captureTool === null ? response : assertContentSuppressionConfirmed(captureTool, response);
   }
 
   async function callToolResponse(name, args, options = {}) {

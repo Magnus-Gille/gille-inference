@@ -66,7 +66,7 @@ const bodySchema = z.object({
   schemaVersion: z.literal(1), source: z.literal("owner-issued-accounted-policy-v1"), phase,
   issuerId: id, hostId: host, actorUid: z.literal(1000), hostBootIdSha256: hex,
   observerInstanceSha256: hex, nonceSha256: hex, sequence: positive,
-  observedAt: stamp, observedMonotonicMicros: count, policyInput: z.unknown(),
+  observedAt: stamp, observedMonotonicMicros: count, policyInput: z.unknown().optional(),
 }).strict();
 const verifiedSchema = z.object({state: z.literal("verified"), body: bodySchema, bodyDigest: hex}).strict();
 const inputViewSchema = z.object({
