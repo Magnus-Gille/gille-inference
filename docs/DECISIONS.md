@@ -340,7 +340,10 @@ read fails. Residents left unproven are logged as `unprovenResidents`, so a relo
 same decision (`creditGeneration: changed`) cannot hide them. Ports are bound to local processes only
 when the effective llama-swap origin is loopback. WHY NOT count duplicate rows once in every mode
 here: with `procfs` off that changes shadow decisions mid gate C; the all-mode correction is a
-separate ticket, and with `procfs` on duplicates already earn nothing.
+separate ticket (INFER-569), and with `procfs` on duplicates already earn nothing. A forced reload
+keeps the requested model's rows (marked neither ready nor starting) so a port it shares stays
+ambiguous, and `residencyGeneration: procfs` without a wired reader counts as unavailable, never as
+the unproven behaviour.
 
 ## ADR-009: owner diff review goes through a client-side `m5 review` helper (INFER-249)
 

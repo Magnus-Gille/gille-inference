@@ -8,6 +8,7 @@ import {
 } from "../src/homeserver/residency-generation.js";
 import {
   admitHostMemoryWithLease,
+  createModelStartAdmission,
   StartLeaseRegistry,
   type HostMemoryAdmissionConfig,
 } from "../src/homeserver/host-memory-admission.js";
@@ -263,6 +264,24 @@ describe("eviction credit with a residency generation (INFER-557)", () => {
     const s = setup([gens("boot:10:100"), gens("boot:20:900")], rows, 100);
     await admitHostMemoryWithLease(c, "b", s.deps);
     expect(s.logs[0]).toMatchObject({ creditGeneration: "changed", unprovenResidents: 1, evictionCreditBytes: 0 });
+  });
+
+  it("a configured procfs generation without a reader earns no credit", async () => {
+    const s = setup(undefined);
+    const out = await admitHostMemoryWithLease({ ...conf, residencyGeneration: "procfs" }, "b", s.deps);
+    expect(out.rejection).toMatchObject({ reason: "insufficient_memory" });
+    expect(s.logs[0]).toMatchObject({ creditGeneration: "unavailable", evictionCreditBytes: 0 });
+  });
+
+  it("a forced reload keeps its row, so a port it shares stays ambiguous", async () => {
+    // b is resident and force-reloaded; r claims the same port, so r's identity proves nothing.
+    const s = setup([g("boot:10:100"), g("boot:10:100")], [
+      { model: "b", state: "ready", ttlSeconds: null, port: 9001 },
+      { model: "r", state: "ready", ttlSeconds: null, port: 9001 },
+    ]);
+    const admit = createModelStartAdmission(conf, s.deps);
+    await expect(admit("b", { forceStart: true })).rejects.toThrow();
+    expect(s.logs[0]).toMatchObject({ evictionCreditBytes: 0, creditGeneration: "unavailable" });
   });
 
   it("binds rows to local processes only for a local llama-swap", () => {

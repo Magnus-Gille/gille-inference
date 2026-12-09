@@ -830,7 +830,11 @@ export async function admitHostMemoryWithLease(
       // Proof is read only where it can change the decision: a ready resident with reclaim credit,
       // or a ready model with a held lease that its row could suppress. The opening bracket never
       // eats into the time kept for the mandatory memory read and revalidation (Codex round 1 on #564).
-      const readGenerations = deps.readGenerations;
+      // A configured procfs generation always demands proof: a caller that wires no reader gets an
+      // unavailable generation, never the unproven pre-INFER-557 behaviour (Codex on the #564 merge).
+      const readGenerations = deps.readGenerations ?? (config.residencyGeneration === "procfs"
+        ? async (): Promise<Map<number, string | null>> => { throw new Error("residency generation reader not wired"); }
+        : undefined);
       let generationsBefore: Map<number, string | null> | null = null;
       let generationSnapshot: RunningSnapshotEntry[] | null = null;
       const heldModels = new Set(leases.map((lease) => lease.model));
@@ -1092,8 +1096,10 @@ export function createModelStartAdmission(
     // own memory as eviction credit. Observe the other residents normally.
     let observationDeps: HostMemoryAdmissionDeps = options?.forceStart ? {
       ...deps,
+      // The rows stay (with a state that is neither ready nor starting), so a port they share with
+      // another resident still makes that port ambiguous (Codex on the #564 merge).
       getRunning: async (signal: AbortSignal) =>
-        (await deps.getRunning(signal)).filter((entry) => entry.model !== model),
+        (await deps.getRunning(signal)).map((entry) => (entry.model === model ? { ...entry, state: "force_reload" } : entry)),
     } : deps;
     const callTimeoutMs = options?.callTimeoutMs;
     if (callTimeoutMs !== undefined && Number.isFinite(callTimeoutMs) && callTimeoutMs > 0) {
