@@ -74,15 +74,17 @@ operations tracker, not in this public repository.)
      admitted inference does not take the durable GPU lease, so the lease alone does not exclude
      interactive traffic: work that must not overlap admitted requests uses the gateway's
      exclusive maintenance window (lease plus admission fence). The exception is this
-     repository's reviewed operator tooling, run by the owner or inside an owner-approved
-     envelope:
-     - inference-bearing tools (for example model promotion validation in
-       `scripts/promote-manual.ts`, resident-model restoration in `restoreRunningModels()` of
-       `scripts/evaluate-model.ts`, and the Strix benchmark runners) are eligible because they are
-       reviewed, owner-authorized, run under the GPU lease, and run inside the exclusive
-       maintenance window (`npm run maintenance:run -- … -- <command>`) whenever admitted traffic
-       must be excluded, for instance because they restart llama-swap or change residency.
-       Restoration remains mandatory;
+     repository's reviewed operator tooling, under these conditions:
+     - production mutations (for example live roster promotion with `scripts/promote-manual.ts`)
+       run only on the owner's explicit confirmation for that release, never on the strength of a
+       controlled-evaluation envelope, which covers non-production units only;
+     - inference-bearing evaluation tools (for example resident-model restoration in
+       `scripts/evaluate-model.ts` and the Strix benchmark runners) run by the owner or inside an
+       owner-approved envelope;
+     - both kinds run under the GPU lease, and inside the exclusive maintenance window whenever
+       admitted traffic must be excluded (for instance because they restart llama-swap or change
+       residency), meeting their own runbook's prerequisites; restoration remains mandatory.
+       Runbooks that do not yet meet this are fixed under their own `INFER` ticket;
      - connection-only readiness checks that open a TCP connection and send no request (for
        example the positive control in `deploy/claude-op/harden.sh`) use no GPU and need no lease;
    - no new account, sudo rule, listening service or firewall exception without a merged

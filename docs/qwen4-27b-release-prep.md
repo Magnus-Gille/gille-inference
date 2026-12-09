@@ -129,17 +129,7 @@ multimodal, MTP acceptance) under the GPU lease.
    `src/homeserver/README.md` in the same change.
 4. Owner-confirmed roster transaction:
    `tsx scripts/promote-manual.ts --key qwen4-27b --spec <reviewed private spec> --dry-run`, then
-   without `--dry-run` with `PROMOTE_MAX_SERVED` set to the current roster size plus one. The live
-   run restarts llama-swap and sends a warm-up request, and `promote-manual.ts` takes only a
-   config-file lock, so run it inside the exclusive maintenance window (GPU lease plus admission
-   fence; see [ADR-010](./adr-010-m5-host-security-ownership.md)):
-
-   ```bash
-   PROMOTE_MAX_SERVED=<current roster size + 1> npm run maintenance:run -- \
-     --base-url http://127.0.0.1:8080 --ttl-seconds 1800 --drain-timeout-seconds 60 \
-     --evidence data/maintenance/qwen4-27b-promotion.json \
-     -- npx tsx scripts/promote-manual.ts --key qwen4-27b --spec <reviewed private spec>
-   ```
+   without `--dry-run` with `PROMOTE_MAX_SERVED` set to the current roster size plus one.
 5. Owner-confirmed gateway deploy with `scripts/deploy-gateway.sh deploy <accepted-full-sha>`, then
    authenticated private and public edge canaries against the new ID and a tested rollback.
 
