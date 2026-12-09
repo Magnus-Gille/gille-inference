@@ -4430,14 +4430,15 @@ export function startGateway(
   }
 
   const hostMemoryDeps: HostMemoryAdmissionDeps = {
-    getRunning: (signal) => getRunningSnapshot(signal, { withPorts: true }),
+    // Ports are parsed only when the residency generation uses them (INFER-557).
+    getRunning: (signal) => getRunningSnapshot(signal, { withPorts: cfg.hostMemoryAdmission.residencyGeneration === "procfs" }),
     // INFER-352: one start-lease registry for every admission path of this gateway. A lease the
     // holder never releases ends with its call: the upstream call timeout plus a margin.
     leases: new StartLeaseRegistry(),
     leaseTtlMs: cfg.callTimeoutMs + 30_000,
     // INFER-557: bind eviction credit to the upstream process identity when the operator opts in.
     ...(cfg.hostMemoryAdmission.residencyGeneration === "procfs"
-      ? { readGenerations: () => readUpstreamGenerations() }
+      ? { readGenerations: (signal: AbortSignal) => readUpstreamGenerations({ signal }) }
       : {}),
     ...composition.hostMemoryAdmissionDependencies,
   };

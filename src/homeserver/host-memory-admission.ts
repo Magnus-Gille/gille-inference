@@ -248,8 +248,12 @@ export function decideHostMemoryAdmission(input: {
   if (memory === null) return { ...base, outcome: "refuse", reason: "host_memory_unknown" };
 
   let credit = 0;
+  // Each resident is credited once, however many rows name it.
+  const credited = new Set<string>();
   for (const r of (input.creditRunning !== undefined ? input.creditRunning : running) ?? []) {
-    if (r.model !== requestedModel && r.state === "ready") credit += config.modelReclaimBytes.get(r.model) ?? 0;
+    if (r.model === requestedModel || r.state !== "ready" || credited.has(r.model)) continue;
+    credited.add(r.model);
+    credit += config.modelReclaimBytes.get(r.model) ?? 0;
   }
   const usable = usableAvailable(memory);
   // Eviction cannot release more than is in use. Free CMA pages are not in use, so the cap is taken
@@ -670,6 +674,25 @@ function withDeadline<T>(run: (signal: AbortSignal) => Promise<T>, ms: number, w
   });
 }
 
+/**
+ * Share of the admission budget the optional residency-generation proof may not use, so the memory
+ * read and the revalidation snapshot always get time (Codex round 1 on #564).
+ */
+const GENERATION_MANDATORY_RESERVE_FRACTION = 0.4;
+
+/**
+ * The port of `model`'s only row in `rows`, if that row is `ready`, has a port, and no other row
+ * claims the same port. Anything else (no row, several rows, a shared port) is ambiguous: null.
+ */
+function soleReadyPort(rows: readonly RunningSnapshotEntry[] | null, model: string): number | null {
+  if (rows === null) return null;
+  const own = rows.filter((r) => r.model === model);
+  if (own.length !== 1 || own[0]!.state !== "ready") return null;
+  const port = own[0]!.port ?? null;
+  if (port === null) return null;
+  return rows.filter((r) => (r.port ?? null) === port).length === 1 ? port : null;
+}
+
 export type HostMemoryRejection =
   | { code: "insufficient_memory"; message: string; retryAfterSeconds: number; reason: HostMemoryReason }
   | { code: "memory_admission_unavailable"; message: string; retryAfterSeconds: null; reason: HostMemoryReason };
@@ -810,14 +833,20 @@ export async function admitHostMemoryWithLease(
       // Residency generation, first bracket (INFER-557). Read only on the slow path, so the resident
       // fast path stays free of procfs reads. The identity is taken before a fresh snapshot, so a
       // reload after the identity read shows up as a different identity at the closing bracket.
+      // Proof is read only where it can change the decision: a ready resident with reclaim credit,
+      // or a ready model with a held lease that its row could suppress. The opening bracket never
+      // eats into the time kept for the mandatory memory read and revalidation (Codex round 1 on #564).
       const readGenerations = deps.readGenerations;
       let generationsBefore: Map<number, string | null> | null = null;
       let generationSnapshot: RunningSnapshotEntry[] | null = null;
-      const mayEarnCredit = (running ?? []).some((r) => r.model !== model && r.state === "ready");
+      const heldModels = new Set(leases.map((lease) => lease.model));
+      const mayEarnCredit = (running ?? []).some((r) => r.model !== model && r.state === "ready"
+        && ((config.modelReclaimBytes.get(r.model) ?? 0) > 0 || heldModels.has(r.model)));
+      const mandatoryReserveMs = Math.floor(budgetMs * GENERATION_MANDATORY_RESERVE_FRACTION);
       if (readGenerations !== undefined && mayEarnCredit) {
         try {
-          generationsBefore = await withDeadline((signal) => readGenerations(signal), remainingMs(), "residency generation");
-          generationSnapshot = await withDeadline((signal) => deps.getRunning(signal), remainingMs(), "residency generation snapshot");
+          generationsBefore = await withDeadline((signal) => readGenerations(signal), remainingMs() - mandatoryReserveMs, "residency generation");
+          generationSnapshot = await withDeadline((signal) => deps.getRunning(signal), remainingMs() - mandatoryReserveMs, "residency generation snapshot");
         } catch {
           generationsBefore = null;
           generationSnapshot = null;
@@ -845,11 +874,13 @@ export async function admitHostMemoryWithLease(
       // Content-free status of the recheck, so calibration can tell a conservative refusal after a
       // failed recheck from measured memory pressure (Codex round 12).
       let revalidation: "ok" | "failed" | "not_needed" = "not_needed";
+      let revalidationSnapshot: RunningSnapshotEntry[] | null = null;
       const creditable = (running ?? []).filter((r) => r.model !== model && r.state === "ready");
       if (memory !== null && creditable.length > 0) {
         try {
           const after = await withDeadline((signal) => deps.getRunning(signal), remainingMs(), "residency revalidation");
           revalidation = "ok";
+          revalidationSnapshot = after;
           const stillReady = new Set(after.filter((r) => r.state === "ready").map((r) => r.model));
           creditRunning = creditable.filter((r) => stillReady.has(r.model));
           // A model that is starting, or already ready, in the second snapshot but was neither in the
@@ -873,41 +904,56 @@ export async function admitHostMemoryWithLease(
       }
 
       // Residency generation, closing bracket (INFER-557). A resident keeps its credit, and its
-      // `ready` row may suppress a held lease, only if it was `ready` on the same port in the
-      // bracketing snapshot and its process identity is unchanged and unambiguous across both reads.
+      // `ready` row may suppress a held lease, only if each of the three snapshots (first, bracketing,
+      // revalidation) shows exactly one `ready` row for it on the same port, no other row claims that
+      // port, and the process identity on that port is unchanged across both reads (Codex round 1 on
+      // #564: the closing port was unchecked and duplicate rows multiplied credit).
+      // A proven reload (identity or port changed) is debited as an in-flight start: the replacement
+      // may have allocated after the memory sample. An unproven one (identity unavailable) only loses
+      // credit and suppression, because nothing shows a reload happened.
       let creditGeneration: "proven" | "changed" | "unavailable" | "not_checked" = "not_checked";
       let unprovenReady: Set<string> | undefined;
       let creditDeniedBytes = 0;
-      if (readGenerations !== undefined && creditRunning !== undefined) {
-        const candidates = creditRunning ?? [];
+      // Without credit or a suppressible lease at stake the proof was not read and changes nothing.
+      if (readGenerations !== undefined && mayEarnCredit && creditRunning !== undefined) {
+        const candidates = [...new Map((creditRunning ?? []).map((r) => [r.model, r])).values()];
         let after: Map<number, string | null> | null = null;
-        if (generationsBefore !== null && generationSnapshot !== null && candidates.length > 0) {
+        if (generationsBefore !== null && generationSnapshot !== null && revalidationSnapshot !== null && candidates.length > 0) {
           try {
             after = await withDeadline((signal) => readGenerations(signal), remainingMs(), "residency generation recheck");
           } catch {
             after = null;
           }
         }
-        const bracketRows = new Map((generationSnapshot ?? []).map((r) => [r.model, r]));
         const proven: RunningSnapshotEntry[] = [];
-        let changed = false;
+        const reloaded = new Set<string>();
         for (const r of candidates) {
-          const before = bracketRows.get(r.model);
-          const port = r.port ?? null;
-          const ok = after !== null && generationsBefore !== null && before !== undefined && before.state === "ready"
-            && port !== null && (before.port ?? null) === port;
-          const g0 = ok ? generationsBefore!.get(port!) ?? null : null;
-          const g3 = ok ? after!.get(port!) ?? null : null;
-          if (g0 !== null && g0 === g3) {
-            proven.push(r);
-          } else {
-            if (g0 !== null && g3 !== null) changed = true;
-            creditDeniedBytes += config.modelReclaimBytes.get(r.model) ?? 0;
+          const ports = after === null ? null
+            : [running, generationSnapshot, revalidationSnapshot].map((rows) => soleReadyPort(rows, r.model));
+          let ok = false;
+          if (ports !== null && ports.every((p) => p !== null)) {
+            const port = ports[0]!;
+            if (ports.some((p) => p !== port)) {
+              reloaded.add(r.model);
+            } else {
+              const g0 = generationsBefore!.get(port) ?? null;
+              const g3 = after!.get(port) ?? null;
+              if (g0 !== null && g0 === g3) ok = true;
+              else if (g0 !== null && g3 !== null) reloaded.add(r.model);
+            }
           }
+          if (ok) proven.push(r);
+          else creditDeniedBytes += config.modelReclaimBytes.get(r.model) ?? 0;
         }
         creditGeneration = candidates.length === 0 ? "not_checked"
-          : proven.length === candidates.length ? "proven" : changed ? "changed" : "unavailable";
+          : proven.length === candidates.length ? "proven" : reloaded.size > 0 ? "changed" : "unavailable";
         creditRunning = proven;
+        if (reloaded.size > 0 && debitRunning !== null) {
+          debitRunning = [
+            ...debitRunning.filter((r) => !reloaded.has(r.model)),
+            ...[...reloaded].map((m) => ({ model: m, state: "starting" }) as RunningSnapshotEntry),
+          ];
+        }
         const provenModels = new Set(proven.map((r) => r.model));
         unprovenReady = new Set((debitRunning ?? [])
           .filter((r) => r.state === "ready" && !provenModels.has(r.model))
