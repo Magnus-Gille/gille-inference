@@ -56,8 +56,9 @@ connections alike:
 
 The policy is kept true over time, not only at install:
 
-- `krutrok-egress.service` (root oneshot, enabled at boot) loads the rules as one atomic nft
-  transaction, early in boot (before `network-pre.target`, cron, at and SSH). Where `/etc/nftables.conf` exists, install adds one line,
+- `krutrok-egress.service` (root oneshot, enabled at boot) loads the rules, written with the
+  numeric UID so the host-wide `nftables.conf` loads even if the name cannot be resolved, as one
+  atomic nft transaction, early in boot (before `network-pre.target`, cron, at and SSH). Where `/etc/nftables.conf` exists, install adds one line,
   `include "/etc/krutrok-egress/egress.nft"`, after checking that the result parses, so an
   nftables reload replaces this table inside the same transaction as its `flush ruleset`: there
   is no moment without the rule. Stopping or restarting `nftables.service` (whose stop flushes the
@@ -68,8 +69,8 @@ The policy is kept true over time, not only at install:
 - Unix-socket proxies are part of the boundary too: `tailscaled`'s LocalAPI socket lets any local
   user have the root daemon open TCP connections (`tailscale nc`), outside the UID rules and the
   scope filter. Install therefore denies `krutrok` the directory `/run/tailscale` with an ACL
-  (`setfacl -m u:krutrok:---`, re-applied by a `tailscaled.service` drop-in as `ExecStartPre`, before the socket exists), and
-  the gate fails if `krutrok` can reach the socket. Docker's socket is already closed by the
+  (`setfacl -m u:krutrok:---`, re-applied by a `tailscaled.service` drop-in as `ExecStartPre`, before the socket exists; a failure there never stops tailscaled, the gate closes `krutrok` admission instead), and
+  the gate fails if that ACL entry is missing. Docker's socket is already closed by the
   group check. Install also puts `krutrok` in `/etc/cron.deny` (and `/etc/at.deny` where `at` is
   installed, or refuses if an allow file lists it), installs a polkit rule so `krutrok` cannot
   enable linger for itself, and the watchdog removes any crontab and linger when it closes
@@ -170,6 +171,11 @@ and remove flows against stubbed root commands.
 
 Re-run `install.sh install` after a change of DNS resolvers, default gateway or routes; the gate
 stops `krutrok` work until then.
+
+`remove` takes out `krutrok`'s lines from `cron.deny` and `at.deny`, the polkit rule, the
+`tailscaled` drop-in and the ACL, whether or not they predated the install. The first watchdog
+tick after boot runs after `network-online.target` and at least 2 minutes after boot, so a slow
+DHCP does not close admission.
 
 **Rollback:** `sudo bash deploy/krutrok-egress/install.sh remove` takes the lock, closes admission,
 requires that no process runs as `krutrok`, stops and disables the units (and stops if any is

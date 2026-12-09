@@ -75,13 +75,17 @@ default_gateways() {
 }
 
 render_rules() {  # $1 = resolver snapshot, $2 = gateway snapshot, one per line each
-  local v4="" v6="" n gw dev nh=""
+  # Numeric UID: the rules are part of the host-wide nftables.conf, which must load even if the
+  # account name cannot be resolved (and must not follow a reassigned name).
+  local v4="" v6="" n gw dev nh="" uid
+  uid=$(id -u "$USER_NAME")
+  [[ $uid =~ ^[0-9]+$ ]] || die "cannot resolve the UID of $USER_NAME"
   while read -r n; do
     [ -n "$n" ] || continue
     if [[ $n =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-      v4+="    meta skuid \"$USER_NAME\" ip daddr $n meta l4proto { tcp, udp } th dport 53 accept"$'\n'
+      v4+="    meta skuid $uid ip daddr $n meta l4proto { tcp, udp } th dport 53 accept"$'\n'
     elif [[ $n =~ ^[0-9a-fA-F:]+$ ]]; then
-      v6+="    meta skuid \"$USER_NAME\" ip6 daddr $n meta l4proto { tcp, udp } th dport 53 accept"$'\n'
+      v6+="    meta skuid $uid ip6 daddr $n meta l4proto { tcp, udp } th dport 53 accept"$'\n'
     else
       die "unexpected nameserver $n"
     fi
@@ -96,7 +100,7 @@ render_rules() {  # $1 = resolver snapshot, $2 = gateway snapshot, one per line 
   while read -r gw dev; do
     [[ $gw =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && $dev =~ ^[A-Za-z0-9_.:-]+$ ]] \
       || die "default route without a gateway and device ($gw $dev); refusing to guess the internet path"
-    nh+="    meta skuid \"$USER_NAME\" oifname \"$dev\" rt ip nexthop $gw accept"$'\n'
+    nh+="    meta skuid $uid oifname \"$dev\" rt ip nexthop $gw accept"$'\n'
   done <<<"$2"
   # One nft transaction: the table is replaced atomically, and a failed load keeps the old rules.
   cat <<NFT
@@ -105,10 +109,10 @@ delete table inet krutrok_egress
 table inet krutrok_egress {
   chain out {
     type filter hook output priority 0; policy accept;
-${v4}${v6}    meta skuid "$USER_NAME" fib daddr type local reject
-    meta skuid "$USER_NAME" ip daddr { $BLOCKED_V4 } reject
-    meta skuid "$USER_NAME" meta nfproto ipv6 reject
-${nh}    meta skuid "$USER_NAME" reject
+${v4}${v6}    meta skuid $uid fib daddr type local reject
+    meta skuid $uid ip daddr { $BLOCKED_V4 } reject
+    meta skuid $uid meta nfproto ipv6 reject
+${nh}    meta skuid $uid reject
   }
 }
 NFT
@@ -165,8 +169,8 @@ for pair in "$CRON_ALLOW $CRON_DENY" "$AT_ALLOW $AT_DENY"; do
   elif [ -e "\$2" ] || [ "\$2" = $CRON_DENY ]; then grep -qx $USER_NAME "\$2" || fail "$USER_NAME is not denied in \$2"; fi
 done
 if [ -e $TS_RUN ]; then
-  ! setpriv --reuid=$USER_NAME --regid=$USER_NAME --init-groups --reset-env -- test -e $TS_RUN/tailscaled.sock \\
-    || fail "$USER_NAME can reach the tailscaled socket"
+  getfacl -p $TS_RUN 2>/dev/null | grep -qx "user:\$(cat $ETC/uid.txt):---\|user:$USER_NAME:---" \\
+    || fail "$TS_RUN lacks the ACL that denies $USER_NAME the tailscaled socket"
 fi
 [ "\$(sysctl -n dev.tty.legacy_tiocsti 2>/dev/null)" = 0 ] || fail "dev.tty.legacy_tiocsti is not 0"
 for f in $SUBID_FILES; do
@@ -277,12 +281,12 @@ uid=\$(cat $ETC/uid.txt 2>/dev/null || id -u $USER_NAME)
 stop_all() {
   # A shutdown keeps admission; any other stop or failure closes it.
   [ "\$(systemctl is-system-running 2>/dev/null)" = stopping ] || rm -f $ETC/verified
-  crontab -r -u $USER_NAME 2>/dev/null
-  rm -f $LINGER
   systemctl kill --signal=KILL $SLICE 2>/dev/null
   systemctl stop $SLICE 2>/dev/null
   # Kill by UID only while that UID still belongs to krutrok; never another account's processes.
   if [ "\$(id -u $USER_NAME 2>/dev/null)" = "\$uid" ]; then
+    crontab -r -u $USER_NAME 2>/dev/null
+    rm -f $LINGER
     pkill -KILL -u "\$uid"
     sleep 1
     if pgrep -u "\$uid" >/dev/null; then echo "krutrok watchdog: processes of uid \$uid survived" >&2; fi
@@ -344,6 +348,8 @@ UNITFILE
 # INFER-560: fail closed. If the gate fails, admission closes and no krutrok process keeps running.
 [Unit]
 Description=krutrok egress gate
+Wants=network-online.target
+After=network-online.target
 After=krutrok-egress.service
 [Service]
 Type=oneshot
@@ -353,7 +359,7 @@ UNITFILE
 [Unit]
 Description=krutrok egress gate every 2 minutes
 [Timer]
-OnBootSec=1min
+OnBootSec=2min
 OnUnitActiveSec=2min
 AccuracySec=10s
 [Install]
@@ -420,13 +426,14 @@ deny_schedulers() {  # $1 = add|drop. krutrok may not schedule cron or at jobs.
 
 tailscale_socket() {  # $1 = add|drop. tailscaled's LocalAPI can open connections as root for any
   # local user (tailscale nc), outside the uid rules and the scope filter; krutrok may not reach it.
-  # ExecStartPre runs after systemd recreates RuntimeDirectory and before the socket exists.
+  # ExecStartPre runs after systemd recreates RuntimeDirectory and before the socket exists; its
+  # '-' keeps a failed ACL from stopping tailscaled (the gate then closes krutrok admission).
   if [ "$1" = add ]; then
     if sudo test -e "$TS_RUN" || systemctl cat tailscaled.service >/dev/null 2>&1; then
       command -v setfacl >/dev/null || die "setfacl is missing (apt install acl)"
       sudo test -d "$(dirname "$TS_DROPIN")" || sudo install -d -m 0755 "$(dirname "$TS_DROPIN")"
       printf '%s\n' '# INFER-560: krutrok may not use the tailscaled LocalAPI (deploy/krutrok-egress/install.sh).' \
-        '[Service]' "ExecStartPre=$(command -v setfacl) -m u:$USER_NAME:--- $TS_RUN" | sudo tee "$TS_DROPIN" >/dev/null
+        '[Service]' "ExecStartPre=-$(command -v setfacl) -m u:$USER_NAME:--- $TS_RUN" | sudo tee "$TS_DROPIN" >/dev/null
       if sudo test -e "$TS_RUN"; then sudo setfacl -m "u:$USER_NAME:---" "$TS_RUN"; fi
     fi
   else
@@ -572,7 +579,11 @@ verify_policy() {  # everything except the admission marker and the timer
   if [ -n "${LAN_PROBE:-}" ]; then
     expect_blocked "${LAN_PROBE%:*}" "${LAN_PROBE##*:}" "LAN peer"
   fi
-  sudo -n -u "$USER_NAME" timeout 15 curl -4 -fsS -o /dev/null https://api.github.com/zen \
+  # Internet as krutrok, inside a scope with the launcher's properties.
+  sudo systemd-run --scope --quiet --slice="$SLICE" --unit="krutrok-session-probe-$$$RANDOM" \
+    -p "IPAddressDeny=$SCOPE_DENY" -p "IPAddressAllow=$(scope_allow)" \
+    setpriv --reuid="$USER_NAME" --regid="$USER_NAME" --init-groups --reset-env -- \
+    timeout 15 curl -4 -fsS -o /dev/null https://api.github.com/zen \
     || die "$USER_NAME cannot reach the internet (DNS or rule too strict)"
 }
 

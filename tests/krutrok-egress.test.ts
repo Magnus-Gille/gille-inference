@@ -79,11 +79,12 @@ printf '%s\\n' "default via 10.0.0.1 dev eth0" "10.0.0.0/24 dev eth0 proto kerne
   tailscale: "#!/bin/bash\necho 100.64.0.10\n",
   sysctl: '#!/bin/bash\necho "${STUB_TIOCSTI:-0}"\n',
   setfacl: '#!/bin/bash\necho "setfacl $*" >>"$STUB_STATE/log"\n',
+  getfacl: '#!/bin/bash\necho "# file: $2"\necho "user::rwx"\n[ -n "${STUB_TS_OPEN:-}" ] || echo "user:krutrok:---"\necho "other::r-x"\n',
   crontab: '#!/bin/bash\necho "crontab $*" >>"$STUB_STATE/log"\n',
   setpriv: `#!/bin/bash
 while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
 shift
-case "$*" in *tailscaled.sock*) [ -n "\${STUB_TS_OPEN:-}" ] ;; *) exec "$@" ;; esac
+exec "$@"
 `,
   "systemd-run": `#!/bin/bash
 unit=run-x; filtered=0
@@ -100,7 +101,7 @@ if [ "$1" = timeout ]; then
   if [ $filtered = 1 ] && [ -z "\${STUB_LEAK:-}" ]; then echo "bash: connect: Operation not permitted" >&2; exit 1; fi
   echo "probe connected"; exit 0
 fi
-[ "$1" = setpriv ] && { echo "0::/krutrok.slice/$unit.scope"; exit 0; }
+[ "$1" = setpriv ] && [ "\${*: -1}" = /proc/self/cgroup ] && { echo "0::/krutrok.slice/$unit.scope"; exit 0; }
 exec "$@"
 `,
   timeout: `#!/bin/bash
@@ -213,7 +214,7 @@ describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", () => {
       'action.id == "org.freedesktop.login1.set-self-linger" && subject.user == "krutrok"',
     );
     const dropin = readFileSync(join(prefix, "etc/systemd/system/tailscaled.service.d/krutrok-no-localapi.conf"), "utf8");
-    expect(dropin).toMatch(/ExecStartPre=\S*setfacl -m u:krutrok:--- \S*\/run\/tailscale\n/);
+    expect(dropin).toMatch(/ExecStartPre=-\S*setfacl -m u:krutrok:--- \S*\/run\/tailscale\n/);
     expect(readFileSync(join(state, "log"), "utf8")).toContain(`setfacl -m u:krutrok:--- ${join(prefix, "run/tailscale")}`);
     const gate = join(prefix, "usr/local/sbin/krutrok-egress-check");
     const env = { ...process.env, PATH: `${join(dir, "bin")}:/usr/bin:/bin`, STUB_STATE: state };
