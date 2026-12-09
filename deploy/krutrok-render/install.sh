@@ -362,6 +362,18 @@ drain_runner() {
   fi
 }
 
+activate_runner() {
+  local path=krutrok-render-dispatch.path service=krutrok-render-dispatch.service
+  systemctl enable "$service" "$path"
+  systemctl is-enabled --quiet "$service"
+  systemctl is-enabled --quiet "$path"
+  install -m 0644 /dev/null "$ETC/verified"
+  if ! systemctl start "$path" || ! systemctl is-active --quiet "$path"; then
+    rm -f -- "${ETC:?}/verified"
+    die "could not start the verified runner queue"
+  fi
+}
+
 case $cmd in
 toolchain)
   close_admission
@@ -386,15 +398,7 @@ install)
   write_units
   systemctl daemon-reload
   "$DISPATCH" --self-test || die "the self-test failed; admission stays closed"
-  install -m 0644 /dev/null "$ETC/verified"
-  if ! systemctl enable krutrok-render-dispatch.service; then
-    rm -f -- "${ETC:?}/verified"
-    die "could not enable startup recovery"
-  fi
-  if ! systemctl enable --now krutrok-render-dispatch.path; then
-    rm -f -- "${ETC:?}/verified"
-    die "could not enable the runner queue"
-  fi
+  activate_runner
   rm -rf -- "${OPT:?}.old"
   echo "installed. Submit a job with: sudo krutrok-render submit job.json [patch]"
   ;;
@@ -408,11 +412,7 @@ verify)
   check_routes
   check_submission_group
   "$DISPATCH" --self-test || die "the self-test failed; admission stays closed"
-  install -m 0644 /dev/null "$ETC/verified"
-  if ! systemctl enable --now krutrok-render-dispatch.path; then
-    rm -f -- "${ETC:?}/verified"
-    die "could not enable the runner queue"
-  fi
+  activate_runner
   rm -rf -- "${OPT:?}.old"
   echo "render runner OK"
   ;;
