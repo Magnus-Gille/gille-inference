@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -77,11 +77,20 @@ printf '%s\\n' "default via 10.0.0.1 dev eth0" "10.0.0.0/24 dev eth0 proto kerne
 `,
   tailscale: "#!/bin/bash\necho 100.64.0.10\n",
   "systemd-run": `#!/bin/bash
-unit=run-x
+unit=run-x; filtered=0
 while [ $# -gt 0 ]; do
-  case $1 in --scope|--quiet) shift ;; --slice=*) shift ;; --unit=*) unit=\${1#--unit=}; shift ;; -p) shift 2 ;; *) break ;; esac
+  case $1 in
+    --scope|--quiet|--slice=*) shift ;;
+    --unit=*) unit=\${1#--unit=}; shift ;;
+    -p) case $2 in IPAddressDeny=*) filtered=1 ;; esac; shift 2 ;;
+    *) break ;;
+  esac
 done
-[ "$1" = timeout ] && [ -z "\${STUB_LEAK:-}" ] && { echo "bash: connect: Operation not permitted" >&2; exit 1; }
+if [ "$1" = timeout ]; then
+  echo "probe started in 0::/krutrok.slice/$unit.scope"
+  if [ $filtered = 1 ] && [ -z "\${STUB_LEAK:-}" ]; then echo "bash: connect: Operation not permitted" >&2; exit 1; fi
+  echo "probe connected"; exit 0
+fi
 [ "$1" = setpriv ] && { echo "0::/krutrok.slice/$unit.scope"; exit 0; }
 exec "$@"
 `,
@@ -163,9 +172,27 @@ describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", () => {
   it("keeps admission closed when krutrok can reach the backend", () => {
     const r = run("install", { STUB_LEAK: "1" });
     expect(r.status).not.toBe(0);
-    expect(r.stdout).toContain("model backend");
+    expect(r.stdout + r.stderr).toContain("model backend");
     expect(existsSync(join(etc(), "verified"))).toBe(false);
     expect(existsSync(join(state, "enabled.krutrok-egress-check.timer"))).toBe(false);
+  });
+
+  it("closes admission when an explicit verify fails, and keeps the lock root-only", () => {
+    expect(run("install").status).toBe(0);
+    expect(statSync(join(etc(), "lock")).mode & 0o777).toBe(0o600);
+    expect(run("verify", { STUB_LEAK: "1" }).status).not.toBe(0);
+    expect(existsSync(join(etc(), "verified"))).toBe(false);
+    expect(run("verify").stderr).toContain("admission is closed; run install");
+    expect(run("install").status).toBe(0);
+    expect(run("verify").status).toBe(0);
+    expect(existsSync(join(etc(), "verified"))).toBe(true);
+  });
+
+  it("refuses a resolver that is not a local stub", () => {
+    writeFileSync(join(dir, "resolv.conf"), "nameserver 10.0.0.1\n");
+    const r = run("install");
+    expect(r.status).not.toBe(0);
+    expect(r.stdout + r.stderr).toContain("not a local stub");
   });
 
   it("never opens admission when the timer cannot be started", () => {
@@ -222,7 +249,7 @@ describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", () => {
       encoding: "utf8",
       env: { PATH: `${join(dir, "bin")}:/usr/bin:/bin`, HOME: dir, KRUTROK_EGRESS_PREFIX: prefix, STUB_STATE: state },
     });
-    expect(held.stdout).toContain("holds"); expect(held.status).not.toBe(0);
+    expect(held.stderr).toContain("holds"); expect(held.status).not.toBe(0);
     expect(existsSync(join(etc(), "verified"))).toBe(true);
     const r = run("remove");
     expect(r.status).toBe(0);

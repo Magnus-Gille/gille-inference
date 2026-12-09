@@ -67,9 +67,10 @@ The policy is kept true over time, not only at install:
   outside a session the owner started.
 - `/etc/krutrok-egress/verified` is the admission marker. Install removes it first and writes it
   last, after the policy, the units and the timer are all verified; `remove` removes it first.
-- `/etc/krutrok-egress/lock` serialises sessions with maintenance. The launcher holds it shared
-  for the whole session; install and remove take it exclusively and refuse while a session is
-  starting or running.
+- `/etc/krutrok-egress/lock` (root only, `0600`, so no other account can hold it) serialises
+  sessions with maintenance. The launcher holds it shared for the whole session without passing
+  it to the session; install, verify and remove (run as root) take it exclusively and refuse
+  while a session is starting or running.
 - `/usr/local/sbin/krutrok-egress-check` is the gate. It passes only if the admission marker is
   present, `krutrok` still has the UID the rules were verified for, the live table is exactly the
   listing recorded right after the install (rules, order, user, DNS exceptions), the resolvers
@@ -78,9 +79,10 @@ The policy is kept true over time, not only at install:
   `krutrok` is in no group besides `krutrok` and `users` and has no sudo rule, crontab or linger.
 - `krutrok-egress-check.timer` runs `/usr/local/sbin/krutrok-egress-watchdog` every 2 minutes.
   If the gate fails, it closes admission (removes the marker), stops every session scope in
-  `krutrok.slice` and kills every process of the verified UID: work as `krutrok` stops until the
+  `krutrok.slice` and kills every process of the verified UID while that UID still belongs to
+  `krutrok`: work as `krutrok` stops until the
   owner re-runs the install, even if the condition goes away by itself. While the gate passes it
-  kills any `krutrok` process outside a session scope, so cron, SSH or anything else that did not
+  kills any `krutrok` process whose cgroup is not exactly a launcher session scope, so cron, SSH or anything else that did not
   come through the launcher does not keep running. It skips a tick while install, verify or
   remove holds the lock exclusively; install also stops the timer for its duration and starts it
   again if it fails.
@@ -92,21 +94,27 @@ The policy is kept true over time, not only at install:
   rules, all 17 deny rules; a test keeps the two lists equal), with the file and its parent
   directories owned by root, not group- or world-writable, and the file readable by `krutrok`.
   It then runs Claude in a transient scope `krutrok.slice/krutrok-session-<pid>.scope` that
-  requires and is bound to `krutrok-egress.service`: the scope cannot start unless the rule
-  service is active, and stopping that service (also when `nftables.service` stops) stops the
-  whole scope before the ruleset is flushed. The scope also carries a cgroup BPF address filter
+  requires and is bound to `krutrok-egress.service` and the watchdog timer: the scope cannot start
+  unless both are active, and stopping either (also when `nftables.service` stops) stops the whole
+  scope, before the ruleset is flushed. The scope also carries a cgroup BPF address filter
   (`IPAddressDeny=` loopback, link-local, multicast, private and CGNAT ranges and all IPv6;
-  `IPAddressAllow=` the resolvers) that does not depend on nftables, so even a ruleset flushed
+  `IPAddressAllow=` the resolvers, which must be a local stub such as systemd-resolved at
+  `127.0.0.53`; install refuses any other resolver) that does not depend on nftables, so even a ruleset flushed
   behind systemd's back leaves the backend, the gateway and the LAN unreachable from a session.
   Claude starts through `setpriv --reset-env` (no PAM session that could move it out of the scope,
   no login shell, a fresh environment) in `krutrok`'s home, never in the caller's directory. When
   Claude exits, the launcher stops the scope, so background work it started ends too. Install
-  proves both properties on the host: the scope filter alone refuses the backend to root, and a
-  process started the launcher's way stays in its scope.
+  proves both properties on the host: a probe that demonstrably runs inside a filtered scope is
+  refused the backend as root while the same probe in an unfiltered scope connects, and a process
+  started the launcher's way stays in its scope.
 
-Remaining risk, accepted: a ruleset flushed outside systemd removes the nft rules for processes
-outside a session scope until the next watchdog tick (at most about 2 minutes). Only root can do
-that, and the watchdog kills such processes anyway; sessions keep their scope filter.
+Remaining risk, accepted: only root can flush the ruleset outside systemd. If that happens, the
+nft rules are gone until the next watchdog tick (at most about 2 minutes), which then closes
+admission and stops all `krutrok` work. In that window a session keeps its scope filter, which
+refuses the backend (bound to `127.0.0.1`), the gateway (tailnet address) and private ranges, but
+cannot restrict ports, so services listening on all addresses are reachable through the resolver
+stub address. If the UID of `krutrok` is reassigned, the watchdog stops only the session scopes,
+never another account's processes.
 
 What the boundary is, and what it is not: the security boundary is the `krutrok` UID itself (no
 extra group, no sudo, no crontab or linger) plus the kernel rules above, which hold whatever runs
@@ -121,8 +129,7 @@ gateway and the model backend.
 From a checkout of an accepted commit on the M5, with no process running as `krutrok`:
 
 ```sh
-sudo -v
-bash deploy/krutrok-egress/install.sh install
+sudo bash deploy/krutrok-egress/install.sh install
 ```
 
 It refuses to run while processes run as `krutrok`, or if `krutrok` has an extra group, a sudo
@@ -135,13 +142,14 @@ reaches both, and `https://api.github.com` is reachable. Only then does it start
 that the units are enabled and active, and open admission.
 Set `GATEWAY_HOST` if `tailscale ip -4` does not give the gateway address, and
 `LAN_PROBE=host:port` (for example the router's web port) to also prove a LAN peer is refused.
-`install.sh verify` re-runs every check. `tests/krutrok-egress.test.ts` runs the install, gate
+`install.sh verify` closes admission, re-runs every check and opens admission again only if all
+pass; after a failure, re-run the install. `tests/krutrok-egress.test.ts` runs the install, gate
 and remove flows against stubbed root commands.
 
 Re-run `install.sh install` after a change of DNS resolvers, default gateway or routes; the gate
 stops `krutrok` work until then.
 
-**Rollback:** `bash deploy/krutrok-egress/install.sh remove` takes the lock, closes admission,
+**Rollback:** `sudo bash deploy/krutrok-egress/install.sh remove` takes the lock, closes admission,
 requires that no process runs as `krutrok`, stops and disables the units (and stops if any is
 still active), removes the include line from `/etc/nftables.conf`, deletes the table (and confirms
 with a successful listing that it is gone), and removes the gate, the launcher and the files;

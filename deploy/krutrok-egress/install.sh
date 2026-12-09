@@ -1,10 +1,10 @@
 #!/bin/bash
 # Network boundary for the krutrok account on the M5 (INFER-560). Runbook: docs/krutrok-on-m5.md.
-# Run as the admin user from a checkout of an accepted commit, with no krutrok process running:
+# Run as root (sudo) from a checkout of an accepted commit, with no krutrok process running:
 #
-#   bash deploy/krutrok-egress/install.sh install   # install, load and verify; then open admission
-#   bash deploy/krutrok-egress/install.sh verify    # re-run every check
-#   bash deploy/krutrok-egress/install.sh remove    # close admission and take the rule away
+#   sudo bash deploy/krutrok-egress/install.sh install   # install, load and verify; then open admission
+#   sudo bash deploy/krutrok-egress/install.sh verify    # re-run every check
+#   sudo bash deploy/krutrok-egress/install.sh remove    # close admission and take the rule away
 #
 # Policy for every socket owned by krutrok, new and existing connections alike:
 #   IPv4: DNS to the resolvers in /etc/resolv.conf; nothing to this host's own addresses
@@ -61,7 +61,7 @@ SCOPE_DENY='localhost link-local multicast 10.0.0.0/8 100.64.0.0/10 172.16.0.0/1
 UNITS=(krutrok-egress.service krutrok-egress-check.service krutrok-egress-check.timer)
 cmd=${1:-}
 
-die() { echo "ABORT: $*"; exit 1; }
+die() { echo "ABORT: $*" >&2; exit 1; }
 
 nameservers() { awk '$1 == "nameserver" {print $2}' "$RESOLV" | sort -u; }
 
@@ -82,6 +82,11 @@ render_rules() {  # $1 = resolver snapshot, $2 = gateway snapshot, one per line 
     fi
   done <<<"$1"
   [ -n "$v4$v6" ] || die "no nameserver in $RESOLV"
+  # The session scope's address filter cannot restrict ports, so it may only allow a local stub.
+  while read -r n; do
+    [ -z "$n" ] || [[ $n =~ ^127\. || $n = ::1 ]] \
+      || die "resolver $n is not a local stub (for example systemd-resolved at 127.0.0.53)"
+  done <<<"$1"
   [ -n "$2" ] || die "no IPv4 default route; refusing to guess the internet path"
   while read -r gw dev; do
     [[ $gw =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && $dev =~ ^[A-Za-z0-9_.:-]+$ ]] \
@@ -179,7 +184,7 @@ die() { echo "krutrok-session: \$*" >&2; exit 1; }
 [ "\$(id -u)" = 0 ] || die "run with sudo"
 # Held shared by this process for the whole session: install and remove cannot run meanwhile.
 exec 9<$ETC/lock || die "no lock file; the boundary is not installed"
-flock -s -n 9 || die "install or remove is running"
+flock -s -n 9 || die "install, verify or remove is running"
 for u in krutrok-egress.service krutrok-egress-check.timer; do
   systemctl is-active --quiet "\$u" || die "\$u is not active"
 done
@@ -187,7 +192,12 @@ $GATE || die "egress gate failed"
 # Host-wide Claude Code policy (INFER-540) must still be in force exactly as harden.sh requires.
 [ -f $MANAGED ] && [ ! -L $MANAGED ] || die "managed settings missing"
 [ "\$(stat -c %u $MANAGED)" = 0 ] || die "managed settings not owned by root"
-if [ -d $MANAGED_D ] && [ -n "\$(ls -A $MANAGED_D)" ]; then die "unreviewed managed-settings.d drop-ins"; fi
+if [ -e $MANAGED_D ] || [ -L $MANAGED_D ]; then
+  [ -d $MANAGED_D ] && [ ! -L $MANAGED_D ] || die "$MANAGED_D is not a plain directory"
+  [ "\$(stat -c %u $MANAGED_D)" = 0 ] && [ \$(( 0\$(stat -c %a $MANAGED_D) & 022 )) = 0 ] \\
+    || die "$MANAGED_D is not root-owned or is group- or world-writable"
+  [ -z "\$(ls -A $MANAGED_D)" ] || die "unreviewed managed-settings.d drop-ins"
+fi
 python3 -I -c '
 import json, sys
 s = json.load(open(sys.argv[1])); required = set(json.loads(sys.argv[2]))
@@ -205,10 +215,11 @@ for f in $MANAGED $(dirname $MANAGED) $(dirname "$(dirname $MANAGED)"); do
   [ "\$(stat -c %u "\$f")" = 0 ] || die "\$f is not owned by root"
   [ \$(( 0\$(stat -c %a "\$f") & 022 )) = 0 ] || die "\$f is group- or world-writable"
 done
-[ \$(( 0\$(stat -c %a $MANAGED) & 04 )) != 0 ] || die "managed settings are not readable by $USER_NAME"
-# The session runs in its own scope in krutrok.slice, bound to krutrok-egress.service: it cannot
-# start unless the rule service is active, and stopping that service (also when nftables.service
-# stops) stops the whole scope first. The scope also carries a cgroup BPF address filter that does
+setpriv --reuid=$USER_NAME --regid=$USER_NAME --init-groups --reset-env -- cat $MANAGED >/dev/null \\
+  || die "managed settings are not readable by $USER_NAME"
+# The session runs in its own scope in krutrok.slice, bound to krutrok-egress.service and the
+# watchdog timer: it cannot start unless both are active, and stopping either (also when
+# nftables.service stops) stops the whole scope first. The session never inherits the lock. The scope also carries a cgroup BPF address filter that does
 # not depend on nftables, so a flushed ruleset still leaves the backend, the gateway and the LAN
 # unreachable. setpriv (no PAM, no login shell, a fresh environment) keeps the process in the
 # scope; it starts in krutrok's home, never in the caller's directory.
@@ -217,9 +228,10 @@ rc=0
 cd /
 systemd-run --scope --quiet --slice=$SLICE --unit="\$unit" \\
   -p Requisite=krutrok-egress.service -p BindsTo=krutrok-egress.service -p After=krutrok-egress.service \\
+  -p Requisite=krutrok-egress-check.timer -p BindsTo=krutrok-egress-check.timer \\
   -p "IPAddressDeny=$SCOPE_DENY" -p "IPAddressAllow=$1" \\
   setpriv --reuid=$USER_NAME --regid=$USER_NAME --init-groups --reset-env -- \\
-  /bin/sh -c 'cd "\$HOME" && exec "\$HOME/.local/bin/claude"' || rc=\$?
+  /bin/sh -c 'cd "\$HOME" && exec "\$HOME/.local/bin/claude"' 9<&- || rc=\$?
 # Whatever the session started in the background ends with it.
 systemctl stop "\$unit.scope" 2>/dev/null || true
 exit "\$rc"
@@ -239,10 +251,14 @@ stop_all() {
   rm -f $ETC/verified
   systemctl kill --signal=KILL $SLICE 2>/dev/null
   systemctl stop $SLICE 2>/dev/null
-  pkill -KILL -u "\$uid"
-  pkill -KILL -u $USER_NAME
-  sleep 1
-  if pgrep -u "\$uid" >/dev/null; then echo "krutrok watchdog: processes of uid \$uid survived" >&2; fi
+  # Kill by UID only while that UID still belongs to krutrok; never another account's processes.
+  if [ "\$(id -u $USER_NAME 2>/dev/null)" = "\$uid" ]; then
+    pkill -KILL -u "\$uid"
+    sleep 1
+    if pgrep -u "\$uid" >/dev/null; then echo "krutrok watchdog: processes of uid \$uid survived" >&2; fi
+  else
+    echo "krutrok watchdog: uid \$uid no longer belongs to $USER_NAME; stopped session scopes only" >&2
+  fi
   echo "krutrok watchdog: \$1; admission closed and krutrok work stopped" >&2
   exit 1
 }
@@ -251,7 +267,7 @@ exec 9<$ETC/lock || stop_all "lock file missing"
 flock -s -n 9 || exit 0
 $GATE || stop_all "egress gate failed"
 for pid in \$(pgrep -u "\$uid"); do
-  grep -q '/$SLICE/krutrok-session-' $PROC/\$pid/cgroup 2>/dev/null && continue
+  grep -Eqx '0::/$SLICE/krutrok-session-(probe-)?[0-9]+\\.scope' $PROC/\$pid/cgroup 2>/dev/null && continue
   kill -KILL "\$pid" 2>/dev/null && echo "krutrok watchdog: killed process \$pid outside a session" >&2
 done
 exit 0
@@ -324,7 +340,9 @@ account_preflight() {
 }
 
 lock_exclusive() {  # held until this script exits; the launcher holds it shared for a whole session
-  sudo test -e "$ETC/lock" || { sudo touch "$ETC/lock"; sudo chmod 0644 "$ETC/lock"; }
+  # Root-only (0600): no other account can open it, so none can hold off the watchdog.
+  sudo test -e "$ETC/lock" || sudo touch "$ETC/lock"
+  sudo chown root:root "$ETC/lock"; sudo chmod 0600 "$ETC/lock"
   exec 9<"$ETC/lock"
   flock -x -n 9 || die "a krutrok session is starting or running (it holds $ETC/lock)"
 }
@@ -396,19 +414,30 @@ check_policy_listing() {  # the verified listing must carry every reject, whiche
 
 scope_allow() { sudo cat "$ETC/resolvers.txt" | paste -sd' ' -; }
 
+scope_probe() {  # $1 = filtered|control. Prints the probe's own report; exit status is systemd-run's.
+  local props=()
+  [ "$1" = filtered ] && props=(-p "IPAddressDeny=$SCOPE_DENY" -p "IPAddressAllow=$(scope_allow)")
+  sudo systemd-run --scope --quiet --slice="$SLICE" --unit="krutrok-session-probe-$$$RANDOM" "${props[@]}" \
+    timeout 5 bash -c 'echo "probe started in $(cat /proc/self/cgroup)"
+      if exec 3<>"/dev/tcp/$1/$2"; then echo "probe connected"; fi' _ 127.0.0.1 "$BACKEND_PORT" 2>&1
+}
+
 check_session_scope() {
   local out
+  # Control: the same probe in a scope without the filter reaches the backend as root.
+  out=$(scope_probe control) || true
+  grep -q "probe connected" <<<"$out" || die "INCONCLUSIVE: control probe did not reach the backend: $out"
   # The scope's BPF filter alone must refuse the backend: root is not subject to the nft rules.
-  if out=$(sudo systemd-run --scope --quiet --slice="$SLICE" -p "IPAddressDeny=$SCOPE_DENY" \
-      -p "IPAddressAllow=$(scope_allow)" timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ 127.0.0.1 "$BACKEND_PORT" 2>&1); then
-    die "the session scope's address filter does not refuse the model backend"
-  fi
-  grep -q 'Operation not permitted' <<<"$out" || die "INCONCLUSIVE: session scope probe failed otherwise: $out"
+  out=$(scope_probe filtered) || true
+  grep -q "probe started in 0::/$SLICE/krutrok-session-probe-" <<<"$out" \
+    || die "INCONCLUSIVE: the filtered probe did not start in its scope: $out"
+  ! grep -q "probe connected" <<<"$out" || die "the session scope's address filter does not refuse the model backend"
+  grep -q 'Operation not permitted' <<<"$out" || die "INCONCLUSIVE: filtered probe failed otherwise: $out"
   # A process started the launcher's way stays in its session scope (no PAM session moves it).
   out=$(sudo systemd-run --scope --quiet --slice="$SLICE" --unit="krutrok-session-probe-$$" \
     setpriv --reuid="$USER_NAME" --regid="$USER_NAME" --init-groups --reset-env -- cat /proc/self/cgroup) \
     || die "cannot start a probe session scope"
-  grep -q "/$SLICE/krutrok-session-probe-$$" <<<"$out" || die "a session process left its scope: $out"
+  grep -qx "0::/$SLICE/krutrok-session-probe-$$.scope" <<<"$out" || die "a session process left its scope: $out"
   echo "session scope: address filter and placement verified"
 }
 
@@ -437,6 +466,10 @@ verify_units() {
 }
 
 close_admission() { sudo rm -f "$ETC/verified"; }
+
+# Runs as root (the lock is root-only); every command below still goes through sudo, which is a
+# no-op for root and lets the regression test stub the privileged commands.
+[ "$(id -u)" = 0 ] || die "run as root: sudo bash deploy/krutrok-egress/install.sh $cmd"
 
 case $cmd in
 install)
@@ -487,10 +520,12 @@ install)
 verify)
   sudo test -f "$ETC/verified" || die "admission is closed; run install"
   lock_exclusive  # keeps the watchdog from killing the probes; refuses while a session runs
+  close_admission  # reopened only if every check passes
   verify_units
   verify_policy
-  sudo "$GATE" || die "egress gate failed"
-  echo "egress OK for $USER_NAME: internet only"
+  sudo "$GATE" --structure-only || die "egress gate failed"
+  date -u +%FT%TZ | sudo tee "$ETC/verified" >/dev/null
+  echo "egress OK for $USER_NAME: internet only; admission open"
   ;;
 remove)
   sudo -n true || die "run 'sudo -v' first"
