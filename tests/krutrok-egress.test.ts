@@ -1,0 +1,163 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+
+// Behavioural test of deploy/krutrok-egress/install.sh (INFER-560). Root-only commands are stubs
+// on PATH; installed paths are relocated under KRUTROK_EGRESS_PREFIX. The nft stub lists the
+// loaded table with the numeric UID, as nft does on the M5.
+const SCRIPT = resolve("deploy/krutrok-egress/install.sh");
+
+const STUBS: Record<string, string> = {
+  sudo: `#!/bin/bash
+while [ $# -gt 0 ]; do
+  case $1 in
+    -n) shift ;;
+    -u) export STUB_USER=$2; shift 2 ;;
+    -l) [ "$2" = -U ] && { [ -n "\${STUB_SUDOER:-}" ] && echo "User $3 may run the following commands" || echo "User $3 is not allowed to run sudo on m5."; exit 0; }; shift ;;
+    *) break ;;
+  esac
+done
+[ $# -eq 0 ] && exit 0
+exec "$@"
+`,
+  id: `#!/bin/bash
+case "$*" in
+  krutrok) echo "uid=1002(krutrok)" ;;
+  "-u krutrok") echo 1002 ;;
+  "-nG krutrok") echo "\${STUB_GROUPS:-krutrok users}" ;;
+  -u) echo 0 ;;
+  *) exit 1 ;;
+esac
+`,
+  pgrep: "#!/bin/bash\nexit 1\n",
+  pkill: '#!/bin/bash\necho "pkill $*" >>"$STUB_STATE/log"\n',
+  chown: "#!/bin/bash\nexit 0\n",
+  install: `#!/bin/bash
+while [ $# -gt 0 ]; do
+  case $1 in -d) shift ;; -o|-g|-m) shift 2 ;; *) mkdir -p "$1"; shift ;; esac
+done
+`,
+  nft: `#!/bin/bash
+case "$*" in
+  "-c -f "*) exit 0 ;;
+  "-f "*) cp "$2" "$STUB_STATE/loaded" ;;
+  "list table inet krutrok_egress")
+    [ -f "$STUB_STATE/loaded" ] || exit 1
+    sed -e '1,2d' -e 's/meta skuid "krutrok"/meta skuid 1002/' "$STUB_STATE/loaded" ;;
+  "list tables") [ -f "$STUB_STATE/loaded" ] && echo "table inet krutrok_egress"; exit 0 ;;
+  "delete table inet krutrok_egress") rm -f "$STUB_STATE/loaded" ;;
+  *) echo "nft stub: $*" >&2; exit 2 ;;
+esac
+`,
+  systemctl: `#!/bin/bash
+[ "$1" = --quiet ] && shift
+case $1 in
+  daemon-reload) ;;
+  enable) shift; now=0; for u; do case $u in --now) now=1 ;; *) touch "$STUB_STATE/enabled.$u"; if [ $now = 1 ]; then touch "$STUB_STATE/active.$u"; fi ;; esac; done ;;
+  restart) touch "$STUB_STATE/active.$2"; nft -f "$KRUTROK_EGRESS_PREFIX/etc/krutrok-egress/egress.nft" ;;
+  is-enabled) [ "$2" = --quiet ] && shift; [ -f "$STUB_STATE/enabled.$2" ] ;;
+  is-active) [ "$2" = --quiet ] && shift; [ -f "$STUB_STATE/active.$2" ] ;;
+  disable) shift; for u; do rm -f "$STUB_STATE/enabled.$u" "$STUB_STATE/active.$u"; done ;;
+  *) echo "systemctl stub: $*" >&2; exit 2 ;;
+esac
+`,
+  ip: `#!/bin/bash
+printf '%s\\n' "default via 10.0.0.1 dev eth0" "10.0.0.0/24 dev eth0 proto kernel scope link" \\
+  "100.64.0.0/10 dev tailscale0" "local 127.0.0.1 dev lo table local" \${STUB_EXTRA_ROUTE:+"$STUB_EXTRA_ROUTE"}
+`,
+  tailscale: "#!/bin/bash\necho 100.64.0.10\n",
+  timeout: `#!/bin/bash
+shift
+if [ "$1" = bash ] && [ "\${STUB_USER:-}" = krutrok ] && [ -z "\${STUB_LEAK:-}" ]; then
+  echo "bash: connect: Connection refused" >&2; exit 1
+fi
+exit 0
+`,
+};
+
+let dir: string;
+let prefix: string;
+let state: string;
+
+function run(cmd: string, env: Record<string, string> = {}) {
+  return spawnSync("bash", [SCRIPT, cmd], {
+    encoding: "utf8",
+    env: {
+      PATH: `${join(dir, "bin")}:/usr/bin:/bin`,
+      HOME: dir,
+      KRUTROK_EGRESS_PREFIX: prefix,
+      KRUTROK_RESOLV_CONF: join(dir, "resolv.conf"),
+      STUB_STATE: state,
+      ...env,
+    },
+  });
+}
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "krutrok-egress-"));
+  prefix = join(dir, "root");
+  state = join(dir, "state");
+  mkdirSync(join(dir, "bin"));
+  mkdirSync(state);
+  for (const [name, body] of Object.entries(STUBS)) {
+    writeFileSync(join(dir, "bin", name), body);
+    chmodSync(join(dir, "bin", name), 0o755);
+  }
+  writeFileSync(join(dir, "resolv.conf"), "nameserver 127.0.0.53\noptions edns0\n");
+});
+
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+const etc = () => join(prefix, "etc/krutrok-egress");
+
+describe("krutrok egress install.sh", () => {
+  it("installs, verifies a numeric-uid listing and only then opens admission", () => {
+    const r = run("install");
+    expect(r.stdout + r.stderr).toContain("installed and verified");
+    expect(r.status).toBe(0);
+    expect(readFileSync(join(etc(), "expected.txt"), "utf8")).toContain("meta skuid 1002 fib daddr type local reject");
+    expect(existsSync(join(etc(), "verified"))).toBe(true);
+    expect(existsSync(join(state, "active.krutrok-egress-check.timer"))).toBe(true);
+    const unit = readFileSync(join(prefix, "etc/systemd/system/krutrok-egress.service"), "utf8");
+    expect(unit).toMatch(/ExecReload=-pkill -KILL -u krutrok\nExecReload=nft -f /);
+    expect(run("verify").status).toBe(0);
+  });
+
+  it("keeps admission closed when krutrok can reach the backend", () => {
+    const r = run("install", { STUB_LEAK: "1" });
+    expect(r.status).not.toBe(0);
+    expect(r.stdout).toContain("model backend");
+    expect(existsSync(join(etc(), "verified"))).toBe(false);
+    expect(existsSync(join(state, "enabled.krutrok-egress-check.timer"))).toBe(false);
+  });
+
+  it("refuses an account with an extra group or a sudo rule before loading anything", () => {
+    for (const env of [{ STUB_GROUPS: "krutrok users render" }, { STUB_SUDOER: "1" }]) {
+      const r = run("install", env);
+      expect(r.status).not.toBe(0);
+      expect(existsSync(join(state, "loaded"))).toBe(false);
+    }
+  });
+
+  it("gate fails closed on a closed admission or an uncovered route", () => {
+    expect(run("install").status).toBe(0);
+    const gate = join(prefix, "usr/local/sbin/krutrok-egress-check");
+    const env = { ...process.env, PATH: `${join(dir, "bin")}:/usr/bin:/bin`, STUB_STATE: state };
+    expect(spawnSync(gate, [], { env }).status).toBe(0);
+    expect(spawnSync(gate, [], { env: { ...env, STUB_EXTRA_ROUTE: "203.0.113.0/24 dev wg0" } }).status).not.toBe(0);
+    rmSync(join(etc(), "verified"));
+    expect(spawnSync(gate, [], { env }).status).not.toBe(0);
+    expect(spawnSync(gate, ["--structure-only"], { env }).status).toBe(0);
+  });
+
+  it("removes the table, units and admission", () => {
+    expect(run("install").status).toBe(0);
+    const r = run("remove");
+    expect(r.status).toBe(0);
+    expect(existsSync(join(state, "loaded"))).toBe(false);
+    expect(existsSync(etc())).toBe(false);
+    expect(existsSync(join(prefix, "etc/systemd/system/krutrok-egress.service"))).toBe(false);
+  });
+});
