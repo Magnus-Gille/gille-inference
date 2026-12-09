@@ -370,14 +370,16 @@ if external and not hardening_works():
     raise SystemExit(3)
 if external:
     # The I/O gate's own setup checks once, before any remote work (Codex review of #552).
-    with tempfile.TemporaryDirectory() as empty, tempfile.TemporaryDirectory() as home:
-        try:
+    # The probe dir is also its HOME, as in run.sh, and its setup is inside the handler: a failed
+    # allocation is a refusal (exit 3), not a traceback (Codex round 16).
+    try:
+        with tempfile.TemporaryDirectory() as empty:
             probe = subprocess.run(["node", IO_GATE, os.path.join(REPO, "node_modules"), empty, empty],
                                    capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
-                                   env=grading_env(home))
+                                   env=grading_env(empty))
             probe_error = None if probe.returncode == 0 else (probe.stderr or "")[:300]
-        except (OSError, subprocess.SubprocessError) as error:
-            probe_error = str(error)
+    except (OSError, subprocess.SubprocessError) as error:
+        probe_error = str(error)
     if probe_error is not None:
         print(f"error: the R3-io gate cannot run on this checkout: {probe_error}", file=sys.stderr)
         raise SystemExit(3)

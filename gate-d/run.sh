@@ -602,23 +602,27 @@ PY
       at_stop_skip="out-of-scope changes (grading will reject them)"
     elif [ ! -f "$ROOT/at-stop.sh" ]; then
       at_stop_skip="gate-d/at-stop.sh is missing"
-    # The deadline is read in its own checked, time-boxed assignment from the runner's directory, not
-    # inside the at-stop command's arguments: there a failed read would pass an empty deadline and
-    # a stalled one would hang before any timeout starts (Codex round 15 on #552). System-wide
-    # CLOCK_MONOTONIC, not time.monotonic(), whose origin is per process on macOS Python 3.9.
-    elif ! at_stop_deadline="$("$TIMEOUT_BIN" -k 5 30 python3 -I -c 'import sys, time; print(int(time.clock_gettime(time.CLOCK_MONOTONIC)) + int(sys.argv[1]))' "$((10#$AT_STOP_WALL_S))" </dev/null)" \
-         || ! [[ "$at_stop_deadline" =~ ^[0-9]+$ ]]; then
-      at_stop_skip="the monotonic clock could not be read"
     elif AT_STOP_W="$(mktemp -d "$WORKROOT/${id}-atstop-XXXX")" \
          && AT_STOP_HOME="$(mktemp -d "$WORKROOT/${id}-atstop-home-XXXX")" \
          && cp -R "$W/." "$AT_STOP_W/" && rm -rf "$AT_STOP_W/.git"; then
       # No .git in the copy: R3-io and the scope check never inspect it, so a module placed there
       # could otherwise be imported and executed by the visible tests (Codex review, INFER-521).
-      AT_STOP_JSON="$( cd "$AT_STOP_W" && grading_env "$AT_STOP_HOME" \
-          env AT_STOP_CAP_S="$((10#$AT_STOP_CAP_S))" AT_STOP_TOOLCHAIN="$REPO_ROOT/node_modules" \
-          AT_STOP_DEADLINE="$at_stop_deadline" \
-          "$TIMEOUT_BIN" -k 10 "$AT_STOP_WALL_S" bash "$ROOT/at-stop.sh" "$T" "$AT_STOP_W" </dev/null 2>/dev/null )" \
-        || AT_STOP_JSON="{}"
+      # The deadline is read after the copy, right before the outer timeout starts, so the copy's
+      # time is not taken from the checks' budget (Codex round 16). It is its own checked, time-boxed
+      # assignment, not part of the at-stop command's arguments: there a failed read would pass an
+      # empty deadline and a stalled one would hang before any timeout starts (Codex round 15 on
+      # #552). System-wide CLOCK_MONOTONIC, not time.monotonic(), whose origin is per process on
+      # macOS Python 3.9. -I and the runner's directory: nothing is imported from the workspace.
+      if at_stop_deadline="$("$TIMEOUT_BIN" -k 5 30 python3 -I -c 'import sys, time; print(int(time.clock_gettime(time.CLOCK_MONOTONIC)) + int(sys.argv[1]))' "$((10#$AT_STOP_WALL_S))" </dev/null)" \
+         && [[ "$at_stop_deadline" =~ ^[0-9]+$ ]]; then
+        AT_STOP_JSON="$( cd "$AT_STOP_W" && grading_env "$AT_STOP_HOME" \
+            env AT_STOP_CAP_S="$((10#$AT_STOP_CAP_S))" AT_STOP_TOOLCHAIN="$REPO_ROOT/node_modules" \
+            AT_STOP_DEADLINE="$at_stop_deadline" \
+            "$TIMEOUT_BIN" -k 10 "$AT_STOP_WALL_S" bash "$ROOT/at-stop.sh" "$T" "$AT_STOP_W" </dev/null 2>/dev/null )" \
+          || AT_STOP_JSON="{}"
+      else
+        at_stop_skip="the monotonic clock could not be read"
+      fi
     fi
     [ -n "$AT_STOP_W" ] && rm -rf "$AT_STOP_W"
     [ -n "$AT_STOP_HOME" ] && rm -rf "$AT_STOP_HOME"
