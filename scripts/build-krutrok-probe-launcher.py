@@ -15,7 +15,13 @@ MODULES = (
 
 def build(output):
     entries = {
-        "__main__.py": b"from scripts.lib.krutrok_probe_launch import main\nraise SystemExit(main())\n",
+        "__main__.py": (
+            b"import os, sys\n"
+            b"if sys.argv[0] == '/proc/self/fd/5':\n"
+            b"    os.set_inheritable(5, False)\n"
+            b"from scripts.lib.krutrok_probe_launch import main\n"
+            b"raise SystemExit(main())\n"
+        ),
         "scripts/__init__.py": b"",
         "scripts/lib/__init__.py": b"",
     }

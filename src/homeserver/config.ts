@@ -316,6 +316,8 @@ export interface HomeserverConfig {
   gatewayPort: number;
   /** Render capability route stays closed until its isolated broker is provisioned. */
   krutrokRenderEnabled?: boolean;
+  /** Dedicated mode-0700 runtime directory for the owner maintenance transport. */
+  krutrokOperatorSocketEnabled?: boolean;
   /** Bearer tokens accepted for normal (inference / delegate / ledger) endpoints. */
   apiKeys: string[];
   /** Bearer tokens additionally allowed to hit /admin/* (load/unload/download). */
@@ -839,6 +841,7 @@ export function loadConfig(): HomeserverConfig {
     gatewayHost: process.env["HOMESERVER_HOST"] ?? "127.0.0.1",
     gatewayPort: envNum("HOMESERVER_PORT", 8080),
     krutrokRenderEnabled: process.env["HOMESERVER_KRUTROK_RENDER"] === "on",
+    krutrokOperatorSocketEnabled: process.env["HOMESERVER_KRUTROK_OPERATOR_SOCKET"] === "on",
     apiKeys: envList("HOMESERVER_API_KEYS"),
     adminApiKeys: envList("HOMESERVER_ADMIN_API_KEYS"),
     monitorApiKeys: envList("HOMESERVER_MONITOR_API_KEYS"),

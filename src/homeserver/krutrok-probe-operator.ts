@@ -1,0 +1,192 @@
+/** Owner-invoked entry point for the approved, local Krutrök accounting probe. */
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import { Readable, Writable } from "node:stream";
+import { pathToFileURL } from "node:url";
+import { z } from "zod";
+import { createKrutrokOperatorFetch, KRUTROK_OPERATOR_ORIGIN } from "./krutrok-operator-socket.js";
+import { runKrutrokMaintenanceBridge, type KrutrokMaintenanceBridgeDependencies } from "./krutrok-maintenance-bridge.js";
+import { approvedInventory } from "./krutrok-protected-state.js";
+
+const STAGE = "/run/krutrok-gpu-supervisor";
+const DIGEST = z.string().regex(/^[0-9a-f]{64}$/);
+const INPUT_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+const SUPERVISOR_REAP_MS = 5_000;
+const operatorSchema = z.object({
+  version: z.literal(1),
+  launcherSha256: DIGEST,
+  approvalSha256: DIGEST,
+  gatewayUid: z.number().int().min(1).max(4_294_967_294),
+  ttlSeconds: z.number().int().min(1).max(86_400),
+  drainTimeoutSeconds: z.number().int().min(1).max(600),
+  abortBeforeExpirySeconds: z.number().int().min(1),
+  inventory: z.unknown(),
+}).strict();
+
+function checkStage(): void {
+  for (const path of ["/", "/run", STAGE]) {
+    const st = lstatSync(path);
+    if (!st.isDirectory() || st.uid !== 0 || (st.mode & 0o022) !== 0
+      || (path === STAGE && (st.mode & 0o777) !== 0o700)) {
+      throw new Error("unsafe Krutrök supervisor staging directory");
+    }
+  }
+}
+
+function verifiedBytes(fd: number, digest: string, maximum: number, mode: number): Buffer {
+  const before = fstatSync(fd, { bigint: true });
+  if (!before.isFile() || before.uid !== 0n || before.nlink !== 1n
+    || (before.mode & 0o7777n) !== BigInt(mode) || before.size <= 0n || before.size > BigInt(maximum)) {
+    throw new Error("unsafe Krutrök supervisor input");
+  }
+  const bytes = Buffer.alloc(Number(before.size));
+  let offset = 0;
+  while (offset < bytes.length) {
+    const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
+    if (count === 0) throw new Error("truncated Krutrök supervisor input");
+    offset += count;
+  }
+  const after = fstatSync(fd, { bigint: true });
+  if (before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs
+    || createHash("sha256").update(bytes).digest("hex") !== digest) {
+    throw new Error("Krutrök supervisor input does not match its approved digest");
+  }
+  return bytes;
+}
+
+function readApprovedJson(path: string, digest: string): unknown {
+  const fd = openSync(path, INPUT_FLAGS);
+  try {
+    return JSON.parse(verifiedBytes(fd, digest, 16_384, 0o600).toString("utf8")) as unknown;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function startSupervisor(archive: number, approvalDigest: string, expiresAt: number,
+                         deadlineAt: number, signal: AbortSignal): ReturnType<KrutrokMaintenanceBridgeDependencies["startSupervisor"]> {
+  signal.throwIfAborted();
+  const reapAfter = expiresAt - Date.now() + SUPERVISOR_REAP_MS;
+  if (!Number.isSafeInteger(deadlineAt) || deadlineAt <= Date.now() || deadlineAt >= expiresAt
+    || !Number.isSafeInteger(reapAfter) || reapAfter <= 0 || reapAfter > 86_405_000) {
+    throw new Error("invalid Krutrök supervisor deadline");
+  }
+  const child = spawn("/usr/bin/python3", ["-I", "-S", "-B", "/proc/self/fd/5", approvalDigest, String(deadlineAt)], {
+    // Terminal signals belong to the operator. The peer only receives cooperative cancellation.
+    detached: true,
+    cwd: "/",
+    env: { PATH: "/usr/bin:/bin", LC_ALL: "C", HOME: "/nonexistent" },
+    stdio: ["ignore", "inherit", "inherit", "pipe", "pipe", archive],
+  });
+  const replies = child.stdio[3];
+  const requests = child.stdio[4];
+  if (!(replies instanceof Writable) || !(requests instanceof Readable)) {
+    child.kill("SIGKILL");
+    throw new Error("Krutrök supervisor did not receive its control descriptors");
+  }
+
+  replies.on("error", (error) => requests.destroy(error));
+
+  let ready = false;
+  let cancelled = false;
+  const cancel = (): void => {
+    if (ready && signal.aborted && !cancelled) {
+      cancelled = true;
+      child.kill("SIGUSR1");
+    }
+  };
+  const observePeer = (): void => {
+    if (requests.readableLength === 0) return;
+    ready = true;
+    requests.removeListener("readable", observePeer);
+    cancel();
+  };
+  requests.on("readable", observePeer);
+  signal.addEventListener("abort", cancel, { once: true });
+  const reapTimer = setTimeout(() => child.kill("SIGKILL"), reapAfter);
+  reapTimer.unref();
+  const completion = new Promise<number>((resolve) => {
+    const finish = (code: number): void => {
+      clearTimeout(reapTimer);
+      signal.removeEventListener("abort", cancel);
+      requests.removeListener("readable", observePeer);
+      resolve(code);
+    };
+    child.once("error", () => finish(1));
+    child.once("exit", (code) => finish(code ?? 1));
+  });
+  return { requests, replies, completion };
+}
+
+export async function runApprovedKrutrokProbe(operatorDigest: string, apiKey: string, signal: AbortSignal) {
+  signal.throwIfAborted();
+  if (process.platform !== "linux" || process.getuid?.() !== 0 || process.geteuid?.() !== 0) {
+    throw new Error("Krutrök probe requires the approved Linux root operator");
+  }
+  if (!DIGEST.safeParse(operatorDigest).success || !apiKey || process.execArgv.length > 0
+    || Object.keys(process.env).some((key) => /^(?:NODE_OPTIONS|NODE_USE_ENV_PROXY|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY)$/i.test(key))) {
+    throw new Error("Krutrök probe requires an approved operator digest and a clean operator environment");
+  }
+  checkStage();
+  const plan = operatorSchema.parse(readApprovedJson(`${STAGE}/operator.json`, operatorDigest));
+  if (plan.abortBeforeExpirySeconds >= plan.ttlSeconds) {
+    throw new Error("Krutrök probe requires a bounded cleanup reserve");
+  }
+  const inventory = approvedInventory(plan.inventory);
+  const approval = z.object({ notAfterEpochMs: z.number().int().min(1).max(8_640_000_000_000_000) })
+    .parse(readApprovedJson(`${STAGE}/approval.json`, plan.approvalSha256));
+  const archive = openSync(`${STAGE}/krutrok-probe.pyz`, INPUT_FLAGS);
+  let completion: Promise<number> | undefined;
+  try {
+    verifiedBytes(archive, plan.launcherSha256, 512 * 1024, 0o400);
+    return await runKrutrokMaintenanceBridge({
+      baseUrl: KRUTROK_OPERATOR_ORIGIN, ttlSeconds: plan.ttlSeconds, drainTimeoutSeconds: plan.drainTimeoutSeconds,
+      abortBeforeExpirySeconds: plan.abortBeforeExpirySeconds,
+    }, {
+      apiKey,
+      fetch: createKrutrokOperatorFetch(plan.gatewayUid),
+      signal,
+      approvedInventory: inventory,
+      approvedExpiresAt: new Date(approval.notAfterEpochMs).toISOString(),
+      startSupervisor: (opened, workSignal, deadlineAt) => {
+        const peer = startSupervisor(archive, plan.approvalSha256, Date.parse(opened.expiresAt), deadlineAt, workSignal);
+        completion = peer.completion;
+        return peer;
+      },
+    });
+  } finally {
+    closeSync(archive);
+    // After any transport failure, wait for the bounded host peer. Its durable fence
+    // remains in place if peer exit occurs without verified retirement.
+    await completion;
+  }
+}
+
+async function main(): Promise<void> {
+  const [operatorDigest, ...extra] = process.argv.slice(2);
+  if (operatorDigest === undefined || extra.length !== 0) {
+    console.error("usage: node krutrok-probe-operator.js OPERATOR_SHA256");
+    process.exitCode = 2;
+    return;
+  }
+  const cancelled = new AbortController();
+  const requestCancel = (): void => cancelled.abort();
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+  for (const name of signals) process.on(name, requestCancel);
+  try {
+    const receipt = await runApprovedKrutrokProbe(operatorDigest, process.env.M5_MAINTENANCE_KEY ?? "", cancelled.signal);
+    console.log(JSON.stringify(receipt));
+    process.exitCode = receipt.childExitCode;
+  } catch {
+    // A gateway error body is not safe for the operator receipt or logs.
+    console.error("Krutrök probe failed. Check gateway and host recovery state before another attempt.");
+    process.exitCode = 1;
+  } finally {
+    for (const name of signals) process.removeListener(name, requestCancel);
+  }
+}
+
+if (process.argv[1] !== undefined && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  await main();
+}

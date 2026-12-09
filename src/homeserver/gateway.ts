@@ -1,4 +1,5 @@
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
+import { createKrutrokOperatorServer, listenOnKrutrokOperatorSocket } from "./krutrok-operator-socket.js";
 import { attributeGpuMemory, type GpuAttribution } from "./gpu-attribution.js";
 import { timingSafeEqual, createHash, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
@@ -4570,7 +4571,7 @@ export function startGateway(
   rosterProposalExpiryTimer.unref();
   const modelLifecycleObserver = startModelLifecycleObserver();
 
-  const server: Server = createServer((req, res) => {
+  const dispatchRequest = (req: IncomingMessage, res: ServerResponse): void => {
     void handleRequest(
       req,
       res,
@@ -4589,10 +4590,37 @@ export function startGateway(
       if (!res.headersSent) sendError(res, makeError("internal_error"));
       else res.end();
     });
-  });
+  };
+  const server: Server = createServer(dispatchRequest);
+  const operatorServer = cfg.krutrokOperatorSocketEnabled ? createKrutrokOperatorServer(dispatchRequest) : undefined;
+  const stop = async (): Promise<void> => {
+    if (imageWorker) imageWorker.stop();
+    if (codeLoopSweepTimer !== null) clearInterval(codeLoopSweepTimer);
+    clearInterval(rosterProposalExpiryTimer);
+    modelLifecycleObserver.stop();
+    const stopped = [server, operatorServer].filter((value) => value !== undefined)
+      .map((listener) => new Promise<void>((done) => listener.close(() => done())));
+    await maintenanceWindow.shutdown();
+    await Promise.all(stopped);
+  };
 
-  return new Promise((resolve) => {
-    server.listen(cfg.gatewayPort, cfg.gatewayHost, () => {
+  return (async () => {
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(cfg.gatewayPort, cfg.gatewayHost, () => {
+          server.removeListener("error", reject);
+          resolve();
+        });
+      });
+      if (operatorServer) {
+        try {
+          await listenOnKrutrokOperatorSocket(operatorServer);
+        } catch (error) {
+          await new Promise<void>((done) => operatorServer.close(() => done()));
+          console.error("[gateway] Krutrök operator socket unavailable:", error);
+        }
+      }
       const addr = server.address();
       const port = typeof addr === "object" && addr ? addr.port : cfg.gatewayPort;
       console.log(`home-server gateway on http://${cfg.gatewayHost}:${port}`);
@@ -4601,20 +4629,12 @@ export function startGateway(
           "⚠  No API keys configured (loopback only). Protected routes still require a bearer; mint the first key with the local CLI."
         );
       console.log(`   proxying inference upstream at ${cfg.lmStudioBaseUrl}`);
-      resolve({
-        port,
-        stop: async () => {
-            if (imageWorker) imageWorker.stop();
-            if (codeLoopSweepTimer !== null) clearInterval(codeLoopSweepTimer);
-            clearInterval(rosterProposalExpiryTimer);
-            modelLifecycleObserver.stop();
-            const stopped = new Promise<void>((r) => server.close(() => r()));
-            await maintenanceWindow.shutdown();
-            await stopped;
-          },
-      });
-    });
-  });
+      return { port, stop };
+    } catch (error) {
+      await stop();
+      throw error;
+    }
+  })();
 }
 
 // ─── Access-log context (accumulated per request, emitted once in finally) ─────────────

@@ -152,8 +152,49 @@ backend model inventory. An enabled image backend is checked with a bounded read
 on its configured literal loopback address. This proves model discovery availability. The GPU
 probe still requires the separate host continuity and isolation checks. Any change in the approved
 inventory or OOM count prevents the supervisor from accepting the retirement acknowledgement.
-The operator launcher must be wired to the reviewed host archive and verified against the
-evaluation envelope before activation.
+The compiled `dist/homeserver/krutrok-probe-operator.js` entry point is for an owner-run Linux
+root session after exact release and evaluation approval. Run only the installed, root-owned
+reviewed build and its locked runtime dependencies. The entry point takes exactly the SHA-256
+of `operator.json` as its sole argument. Supply the existing maintenance credential through
+the approved operator environment as `M5_MAINTENANCE_KEY`. The process checks that no proxy or
+Node option overrides are present. It sends its requests only through the dedicated Unix socket
+at `/run/krutrok-maintenance/gateway.sock`. The gateway UID must own the mode-0700 directory and
+the mode-0600 socket. This makes the gateway identity the only unprivileged user able to bind
+or replace the endpoint. The socket accepts only the existing authenticated maintenance-window
+POST and the bodyless GET used to verify restoration. The operator has no TCP fallback.
+
+The [optional gateway drop-in](../../systemd/home-gateway-krutrok-operator.conf) provisions
+the dedicated runtime directory and opts in to this listener. Install it only with the approved
+gateway release and service change. Verify the gateway is using its dedicated account and the
+runtime directory is reserved for it. If the private bind fails, existing gateway listeners remain
+available and the operator refuses to send any request.
+
+The root-owned mode-0700 supervisor stage must contain the following files from the same
+approved evaluation packet.
+
+| File | Mode | Binding |
+| --- | --- | --- |
+| `operator.json` | `0600` | Exact digest passed to the entry point |
+| `approval.json` | `0600` | Probe plan digest in the operator packet |
+| `krutrok-probe.pyz` | `0400` | Archive digest in the operator packet |
+
+The operator packet has exactly these fields. The owner populates them from the approved run.
+
+- `version` is `1`.
+- `launcherSha256` and `approvalSha256` are the two lowercase SHA-256 digests.
+- `gatewayUid` is the installed dedicated gateway account's numeric UID.
+- `ttlSeconds`, `drainTimeoutSeconds` and `abortBeforeExpirySeconds` come from the approved window.
+- `inventory` contains `residentModels` and `imageModels`. Use `null` for a disabled image backend.
+
+The operator validates the files before opening the window. It passes the verified open archive
+as descriptor 5 and lets isolated Python reopen it through `/proc/self/fd/5`. The peer runs in
+a separate terminal process group so operator signals become cooperative cancellation. The Python
+peer emits its measurement receipt to stdout. The operator adds the gateway retirement receipt on a separate
+line, with a successful exit only when the measurement also succeeds. If the private channel
+fails or the peer fails to retire the window, the operator waits for the bounded peer to exit and
+reports failure. It reaps a wedged peer five seconds after gateway expiry. That process exit
+provides no recovery evidence. Keep the durable fence closed until the existing owner recovery
+procedure proves the probe cgroup empty and protected services restored.
 
 The probe emits separate JSON records for pre-driver, before allocation, allocation, allocated,
 and after release. It emits a completion record only after successful cleanup and the final

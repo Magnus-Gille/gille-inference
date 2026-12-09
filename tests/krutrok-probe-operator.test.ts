@@ -1,0 +1,176 @@
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import { createHash } from "node:crypto";
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+
+const stage = "/run/krutrok-gpu-supervisor";
+const launcher = Buffer.from("approved launcher archive");
+const approval = JSON.stringify({ notAfterEpochMs: Date.now() + 60_000 });
+const launcherSha256 = createHash("sha256").update(launcher).digest("hex");
+const approvalSha256 = createHash("sha256").update(approval).digest("hex");
+const operator = JSON.stringify({
+  version: 1,
+  launcherSha256,
+  approvalSha256,
+  gatewayUid: 1234,
+  ttlSeconds: 30,
+  drainTimeoutSeconds: 1,
+  abortBeforeExpirySeconds: 5,
+  inventory: { residentModels: [], imageModels: null },
+});
+const operatorSha256 = createHash("sha256").update(operator).digest("hex");
+
+const files = new Map<string, Buffer>([
+  [`${stage}/operator.json`, Buffer.from(operator)],
+  [`${stage}/approval.json`, Buffer.from(approval)],
+  [`${stage}/krutrok-probe.pyz`, launcher],
+]);
+
+function stats(mode: number) {
+  return {
+    isFile: () => true,
+    isDirectory: () => false,
+    uid: 0n,
+    nlink: 1n,
+    mode: BigInt(mode),
+    size: 1n,
+    mtimeNs: 1n,
+    ctimeNs: 1n,
+  };
+}
+
+const fsMock = vi.hoisted(() => {
+  const descriptors = new Map<number, { path: string; mode: number }>();
+  let nextFd = 10;
+  return {
+    constants: { O_RDONLY: 0, O_NOFOLLOW: 0, O_NONBLOCK: 0 },
+    closeSync: vi.fn(),
+    fstatSync: vi.fn((fd: number) => {
+      const descriptor = descriptors.get(fd);
+      if (!descriptor) throw new Error(`unknown descriptor ${fd}`);
+      return { ...stats(descriptor.mode), size: BigInt(files.get(descriptor.path)?.length ?? 0) };
+    }),
+    lstatSync: vi.fn((path: string) => {
+      if (path === stage) return { ...stats(0o700), isFile: () => false, isDirectory: () => true };
+      return { ...stats(0o755), isFile: () => false, isDirectory: () => true };
+    }),
+    openSync: vi.fn((path: string) => {
+      if (!files.has(path)) throw new Error(`missing ${path}`);
+      const fd = nextFd++;
+      descriptors.set(fd, { path, mode: path.endsWith("operator.json") || path.endsWith("approval.json") ? 0o600 : 0o400 });
+      return fd;
+    }),
+    readSync: vi.fn((fd: number, target: Buffer, offset: number, length: number, position: number) => {
+      const descriptor = descriptors.get(fd);
+      if (!descriptor) throw new Error(`unknown descriptor ${fd}`);
+      const source = files.get(descriptor.path)!;
+      const count = Math.min(length, source.length - position);
+      source.copy(target, offset, position, position + count);
+      return count;
+    }),
+  };
+});
+
+const bridge = vi.hoisted(() => ({ runKrutrokMaintenanceBridge: vi.fn() }));
+const inventory = vi.hoisted(() => ({ approvedInventory: vi.fn((value: unknown) => value) }));
+const operatorSocket = vi.hoisted(() => ({
+  KRUTROK_OPERATOR_ORIGIN: "http://127.0.0.1:1",
+  createKrutrokOperatorFetch: vi.fn(),
+}));
+
+vi.mock("node:child_process", () => ({ spawn: vi.fn() }));
+vi.mock("node:fs", () => fsMock);
+vi.mock("../src/homeserver/krutrok-maintenance-bridge.js", () => bridge);
+vi.mock("../src/homeserver/krutrok-protected-state.js", () => inventory);
+vi.mock("../src/homeserver/krutrok-operator-socket.js", () => operatorSocket);
+
+describe("owner Krutrök probe operator", () => {
+  let removedProxyEnvironment: Record<string, string | undefined> = {};
+  beforeEach(() => {
+    vi.resetModules();
+    vi.clearAllMocks();
+    vi.spyOn(process, "platform", "get").mockReturnValue("linux");
+    vi.spyOn(process, "getuid").mockReturnValue(0);
+    vi.spyOn(process, "geteuid").mockReturnValue(0);
+    vi.spyOn(process, "execArgv", "get").mockReturnValue([]);
+    vi.mocked(fsMock.lstatSync).mockImplementation((path: string) => {
+      if (path === stage) return { isFile: () => false, isDirectory: () => true, uid: 0, mode: 0o40700 } as never;
+      return { isFile: () => false, isDirectory: () => true, uid: 0, mode: 0o40755 } as never;
+    });
+    removedProxyEnvironment = {};
+    for (const key of Object.keys(process.env).filter((value) => /^(?:NODE_OPTIONS|NODE_USE_ENV_PROXY|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY)$/i.test(value))) {
+      removedProxyEnvironment[key] = process.env[key];
+      delete process.env[key];
+    }
+  });
+
+  afterEach(() => {
+    for (const [key, value] of Object.entries(removedProxyEnvironment)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    vi.restoreAllMocks();
+  });
+
+  it("rejects an archive-plan digest mismatch before opening the gateway", async () => {
+    const { runApprovedKrutrokProbe } = await import("../src/homeserver/krutrok-probe-operator.js");
+    files.set(`${stage}/krutrok-probe.pyz`, Buffer.from("tampered archive"));
+    await expect(runApprovedKrutrokProbe(operatorSha256, "fixture-key", new AbortController().signal))
+      .rejects.toThrow("does not match its approved digest");
+    files.set(`${stage}/krutrok-probe.pyz`, launcher);
+    expect(bridge.runKrutrokMaintenanceBridge).not.toHaveBeenCalled();
+  });
+
+  it("rejects a writable supervisor stage before opening the gateway", async () => {
+    const { lstatSync } = await import("node:fs");
+    vi.mocked(lstatSync).mockImplementation((path: string) => {
+      if (path === stage) return { isFile: () => false, isDirectory: () => true, uid: 0, mode: 0o40755 } as never;
+      return { isFile: () => false, isDirectory: () => true, uid: 0, mode: 0o40755 } as never;
+    });
+    const { runApprovedKrutrokProbe } = await import("../src/homeserver/krutrok-probe-operator.js");
+    await expect(runApprovedKrutrokProbe(operatorSha256, "fixture-key", new AbortController().signal))
+      .rejects.toThrow("unsafe Krutrök supervisor staging directory");
+    expect(bridge.runKrutrokMaintenanceBridge).not.toHaveBeenCalled();
+  });
+
+  it("uses fixed Python, sanitized environment, and inherited FDs 3, 4 and 5", async () => {
+    const childProcess = await import("node:child_process");
+    const privateFetch = vi.fn();
+    operatorSocket.createKrutrokOperatorFetch.mockReturnValue(privateFetch);
+    const child = Object.assign(new EventEmitter(), {
+      stdio: [null, null, null, new PassThrough(), new PassThrough(), undefined],
+      kill: vi.fn(),
+    });
+    vi.mocked(childProcess.spawn).mockReturnValue(child as never);
+    let capturedPlan: Record<string, unknown> | undefined;
+    let capturedFetch: unknown;
+    bridge.runKrutrokMaintenanceBridge.mockImplementation(async (plan, deps) => {
+      capturedPlan = plan;
+      capturedFetch = deps.fetch;
+      const controller = new AbortController();
+      const peer = deps.startSupervisor({ expiresAt: new Date(Date.now() + 30_000).toISOString() }, controller.signal, Date.now() + 10_000);
+      controller.abort();
+      expect(child.kill).not.toHaveBeenCalled();
+      (peer.requests as PassThrough).push(Buffer.from("ready"));
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(child.kill).toHaveBeenCalledWith("SIGUSR1");
+      child.emit("exit", 0, null);
+      await peer.completion;
+      return { childExitCode: 0 };
+    });
+    const { runApprovedKrutrokProbe } = await import("../src/homeserver/krutrok-probe-operator.js");
+    await expect(runApprovedKrutrokProbe(operatorSha256, "fixture-key", new AbortController().signal))
+      .resolves.toMatchObject({ childExitCode: 0 });
+    const [command, args, options] = vi.mocked(childProcess.spawn).mock.calls[0]!;
+    expect(command).toBe("/usr/bin/python3");
+    expect(args?.slice(0, 3)).toEqual(["-I", "-S", "-B"]);
+    expect(options?.detached).toBe(true);
+    expect(options?.cwd).toBe("/");
+    expect(options?.env).toEqual({ PATH: "/usr/bin:/bin", LC_ALL: "C", HOME: "/nonexistent" });
+    expect(options?.stdio?.slice(0, 5)).toEqual(["ignore", "inherit", "inherit", "pipe", "pipe"]);
+    expect(typeof options?.stdio?.[5]).toBe("number");
+    expect(operatorSocket.createKrutrokOperatorFetch).toHaveBeenCalledWith(1234);
+    expect(capturedFetch).toBe(privateFetch);
+    expect(capturedPlan).toMatchObject({ baseUrl: "http://127.0.0.1:1" });
+  });
+});
