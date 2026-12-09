@@ -60,7 +60,8 @@ has these operations.
   fixed service cgroup beneath the captured slice. It verifies the bound cgroup identities,
   sole prepared process, 512 MiB RAM, zero swap, 24 tasks, grouped OOM, and 50% CPU with zero
   burst. The supervisor must match the systemd invocation, main PID and effective namespaces,
-  device and syscall policies before and after the check.
+  device and syscall policies before and after the check. Revalidate ownership and liveness of
+  the same exclusive maintenance window before publishing release.
 - `verify-empty-slice SLICE_DEV SLICE_INODE` requires the original cgroup to be readable and
   empty after the service has stopped. Keep the slice alive through this check. A missing or
   replaced group is an unverified stop.
@@ -73,11 +74,13 @@ Both its executable and release file must be root-owned and unwritable by the pr
 invocation or deadline fails closed. Keep the read-only verifier outside the probe's mount namespace.
 
 The lifecycle in `scripts/lib/krutrok_probe_supervisor.py` uses pre-provisioned root-owned staging
-and recovery directories with an exclusive, root-owned mode-0600 `supervisor.lock`. It retains a
+and recovery directories with an exclusive, root-owned mode-0600 `supervisor.lock`. Each lock
+context handles one lifecycle. The supervisor retains a
 closed witness before starting the waiting unit. It requires verified whole-slice emptiness,
 restored model/image/gateway health, and verified release of the exclusive maintenance window
 before publishing readiness. `recover_probe` reconciles a retained closed run without launching
-another probe. `reconcile_probe_boot` renews a clean prior-boot witness only after restaging
+another probe. Recovery of a prior-boot run requires empty current staging.
+`reconcile_probe_boot` renews a clean prior-boot witness only after restaging
 `/run`, checking for prior probe or foreign maintenance activity, and checking current host health.
 A trusted live adapter must still bind the fixed systemd units, host verification and gateway
 maintenance operations to the approved evaluation envelope before activation.

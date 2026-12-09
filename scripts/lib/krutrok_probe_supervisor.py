@@ -39,7 +39,7 @@ class TrustedProbeOperations(Protocol):
         """Start the fixed waiting unit and return its systemd invocation ID."""
 
     def verify_prepared_unit(self, invocation: str) -> None:
-        """Verify the same live invocation, limits, device policy and enclosing slice."""
+        """Verify the owned window is live, the invocation, limits, device policy and slice."""
 
     def observe_probe(self, invocation: str) -> object:
         """Observe this invocation with the approved deadline and host reserves."""
@@ -163,12 +163,17 @@ class DurableProbeGate:
         self.boot_id = boot_id
         self.clock = clock
         self.publish_release = publish_release
+        self.used = False
         self.run_id = None
         self.deadline_ns = None
         self.blocked_record = None
         self.attempted_block = None
         self.recovery_only = False
         self.issued = None
+
+    def require_unused(self) -> None:
+        if self.used:
+            raise ProbeRefused("probe supervisor lock already used for a lifecycle")
 
     def check_lock(self):
         self.witness.check()
@@ -202,8 +207,10 @@ class DurableProbeGate:
         return previous_boot
 
     def renew_after_verified_boot(self, previous_boot: str) -> None:
+        self.require_unused()
         if self.prior_ready_boot() != previous_boot:
             raise ProbeRefused("previous ready boot changed during reconciliation")
+        self.used = True
         publish(self.witness, WITNESS, record(self.boot_id, "ready"), replace)
 
     def require_reserve(self, deadline_ns: int) -> None:
@@ -212,14 +219,16 @@ class DurableProbeGate:
             raise ProbeRefused("probe window has insufficient work and stop reserve")
 
     def block(self, run_id: str, deadline_ns: int) -> None:
+        self.require_unused()
         self.check_lock()
         self.require_reserve(deadline_ns)
-        if ID.fullmatch(run_id) is None or self.run_id is not None:
-            raise ProbeRefused("invalid or already claimed probe run")
+        if ID.fullmatch(run_id) is None:
+            raise ProbeRefused("invalid probe run")
         ready = record(self.boot_id, "ready")
         if read_record(self.witness, WITNESS) not in (ready, ready[:-1]):
             raise ProbeRefused("host recovery is not ready for a new probe")
         self.require_empty_stage()
+        self.used = True
         self.attempted_block = record(self.boot_id, "closed", run_id=run_id, deadline_ns=deadline_ns)
         publish(self.witness, WITNESS, self.attempted_block, replace)
         self.claim_block(run_id, deadline_ns, self.attempted_block)
@@ -242,8 +251,9 @@ class DurableProbeGate:
         return True
 
     def adopt_closed_run(self, expected_run_id: str) -> ClosedProbeRun:
+        self.require_unused()
         self.check_lock()
-        if self.run_id is not None or ID.fullmatch(expected_run_id) is None:
+        if ID.fullmatch(expected_run_id) is None:
             raise ProbeRefused("invalid recovery claim")
         value = read_record(self.witness, WITNESS)
         try:
@@ -257,18 +267,24 @@ class DurableProbeGate:
                 raise ValueError("unbound journal record")
         except (ValueError, KeyError, TypeError) as error:
             raise ProbeRefused("closed witness does not bind the requested recovery") from error
-        try:
-            gate = read_record(self.stage, RELEASE)
-        except FileNotFoundError:
-            gate = None
-            invocation = None
+        gate = None
+        invocation = None
+        if boot_id != self.boot_id:
+            # This boot's staging cannot prove ownership of a prior boot's release.
+            self.require_empty_stage()
         else:
-            binding = re.fullmatch(rb"([0-9a-f]{32})\n([1-9][0-9]{0,19})\n", gate)
-            if binding is None or binding[2].decode("ascii") != deadline:
-                raise ProbeRefused("unrecognized release in recovery staging")
-            invocation = binding[1].decode("ascii")
+            try:
+                gate = read_record(self.stage, RELEASE)
+            except FileNotFoundError:
+                pass
+            if gate is not None:
+                binding = re.fullmatch(rb"([0-9a-f]{32})\n([1-9][0-9]{0,19})\n", gate)
+                if binding is None or binding[2].decode("ascii") != deadline:
+                    raise ProbeRefused("unrecognized release in recovery staging")
+                invocation = binding[1].decode("ascii")
 
         # Adopting a record permits reconciliation, never another launch.
+        self.used = True
         self.claim_block(expected_run_id, int(deadline), value)
         self.issued = gate
         self.recovery_only = True
@@ -339,6 +355,7 @@ def open_host_gate():
 
 def reconcile_probe_boot(operations: TrustedProbeBootRecovery, gate: DurableProbeGate) -> None:
     """Renew a clean prior boot's ready witness after trusted recovery checks."""
+    gate.require_unused()
     previous_boot = gate.prior_ready_boot()
     operations.verify_no_probe_or_foreign_window(previous_boot)
     operations.verify_boot_health()
@@ -357,6 +374,7 @@ def recover_probe(operations: TrustedProbeRecovery, gate: DurableProbeGate, *, r
 def supervise_probe(operations: TrustedProbeOperations, gate: DurableProbeGate, *,
                     run_id: str, deadline_ns: int):
     """Run a single probe. Loss of the supervisor leaves the durable witness closed."""
+    gate.require_unused()
     gate.require_reserve(deadline_ns)
     operations.verify_window_and_host()
     try:

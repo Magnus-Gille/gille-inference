@@ -25,9 +25,10 @@ def publish_exclusive(fd, source, target):
 
 
 class ProbeOperations:
-    def __init__(self, case, fail_at=None):
+    def __init__(self, case, fail_at=None, *, run_id=RUN):
         self.case = case
         self.fail_at = fail_at
+        self.run_id = run_id
         self.events = []
         self.prepared_invocation = None
 
@@ -42,7 +43,7 @@ class ProbeOperations:
 
     def prepare_unit(self):
         self.case.assertEqual(self.case.witness.read_bytes(),
-                              record(BOOT, "closed", run_id=RUN, deadline_ns=DEADLINE))
+                              record(BOOT, "closed", run_id=self.run_id, deadline_ns=DEADLINE))
         self.event("prepare")
         self.prepared_invocation = INVOCATION
         return INVOCATION
@@ -72,13 +73,14 @@ class ProbeOperations:
 
 
 class RecoveryOperations:
-    def __init__(self, case, *, fail=False):
+    def __init__(self, case, *, fail=False, invocation=INVOCATION):
         self.case = case
         self.fail = fail
+        self.invocation = invocation
         self.events = []
 
     def reconcile_and_verify_empty(self, run):
-        self.case.assertEqual(run, ClosedProbeRun(BOOT, RUN, DEADLINE, INVOCATION))
+        self.case.assertEqual(run, ClosedProbeRun(BOOT, RUN, DEADLINE, self.invocation))
         self.case.assertIn(b'"state":"closed"', self.case.witness.read_bytes())
         self.events.append("reconcile")
         if self.fail:
@@ -158,12 +160,37 @@ class SupervisorTest(unittest.TestCase):
                 replacement.finish_after_verified_restoration()
         self.assertIn(b'"state":"closed"', self.witness.read_bytes())
 
+    def test_gate_is_one_shot_after_supervision(self):
+        with self.gate() as gate:
+            supervise_probe(ProbeOperations(self), gate, run_id=RUN, deadline_ns=DEADLINE)
+            self.assert_refuses_second_run(gate)
+
+    def test_gate_is_one_shot_after_closed_recovery(self):
+        with self.gate() as owner:
+            owner.block(RUN, DEADLINE)
+            owner.release(INVOCATION)
+        with self.gate() as replacement:
+            recover_probe(RecoveryOperations(self), replacement, run_id=RUN)
+            self.assert_refuses_second_run(replacement)
+
+    def assert_refuses_second_run(self, gate):
+        next_run = "3" * 32
+        op = ProbeOperations(self, run_id=next_run)
+        with self.assertRaisesRegex(ProbeRefused, "already used"):
+            supervise_probe(op, gate, run_id=next_run, deadline_ns=DEADLINE)
+        self.assertEqual(op.events, [])
+        self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
+        self.assertFalse(self.release.exists())
+
     def test_recovery_reconciles_old_boot_before_publishing_new_readiness(self):
         with self.gate() as owner:
             owner.block(RUN, DEADLINE)
             owner.release(INVOCATION)
+        self.release.unlink()
+        self.stage.rmdir()
+        self.stage.mkdir(mode=0o755)
         new_boot = "33333333-2222-4333-8444-555555555555"
-        op = RecoveryOperations(self)
+        op = RecoveryOperations(self, invocation=None)
         with locked_gate(self.witness_dir, self.stage, new_boot, owner_uid=os.geteuid(),
                          clock=lambda: self.now, publish_release=publish_exclusive) as replacement:
             with self.assertRaisesRegex(ProbeRefused, "does not bind"):
@@ -172,6 +199,22 @@ class SupervisorTest(unittest.TestCase):
         self.assertEqual(op.events, ["reconcile", "verify_restoration", "release_window"])
         self.assertEqual(self.witness.read_bytes(), record(new_boot, "ready"))
         self.assertFalse(self.release.exists())
+
+    def test_prior_boot_recovery_refuses_a_staged_release_even_with_the_same_deadline(self):
+        with self.gate() as owner:
+            owner.block(RUN, DEADLINE)
+            owner.release(INVOCATION)
+        closed = self.witness.read_bytes()
+        staged = self.release.read_bytes()
+        new_boot = "33333333-2222-4333-8444-555555555555"
+        op = RecoveryOperations(self, invocation=None)
+        with locked_gate(self.witness_dir, self.stage, new_boot, owner_uid=os.geteuid(),
+                         clock=lambda: self.now, publish_release=publish_exclusive) as replacement:
+            with self.assertRaisesRegex(ProbeRefused, "unresolved probe release"):
+                recover_probe(op, replacement, run_id=RUN)
+        self.assertEqual(op.events, [])
+        self.assertEqual(self.witness.read_bytes(), closed)
+        self.assertEqual(self.release.read_bytes(), staged)
 
     def test_recovery_that_cannot_prove_stop_stays_closed_and_cannot_release(self):
         with self.gate() as owner:
@@ -226,6 +269,8 @@ class SupervisorTest(unittest.TestCase):
         with locked_gate(self.witness_dir, self.stage, new_boot, owner_uid=os.geteuid(),
                          clock=lambda: self.now, publish_release=publish_exclusive) as replacement:
             reconcile_probe_boot(BootOperations(), replacement)
+            with self.assertRaisesRegex(ProbeRefused, "already used"):
+                replacement.block("3" * 32, DEADLINE)
         self.assertEqual(events, ["verify_empty_host", "verify_boot_health"])
         self.assertEqual(self.witness.read_bytes(), record(new_boot, "ready"))
 
