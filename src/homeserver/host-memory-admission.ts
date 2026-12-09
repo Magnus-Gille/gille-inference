@@ -923,8 +923,13 @@ export async function admitHostMemoryWithLease(
         const snapshots = [running, generationSnapshot, revalidationSnapshot].filter((rows) => rows !== null);
         const reloaded = new Set<string>();
         for (const r of candidates) {
-          const ports = snapshots.map((rows) => soleReadyPort(rows, r.model));
-          if (ports.every((p) => p !== null) && ports.some((p) => p !== ports[0])) reloaded.add(r.model);
+          // Any two unambiguous ports that differ prove a reload, and so does a resident that is
+          // ready, then absent, then ready again (Codex round 3 on #564). Credit still needs all
+          // three snapshots to agree (below).
+          const ports = snapshots.map((rows) => soleReadyPort(rows, r.model)).filter((p) => p !== null);
+          const present = snapshots.map((rows) => rows!.some((row) => row.model === r.model && row.state === "ready"));
+          const reappeared = present.some((p, i) => !p && present.slice(0, i).some(Boolean) && present.slice(i + 1).some(Boolean));
+          if (new Set(ports).size > 1 || reappeared) reloaded.add(r.model);
         }
         let after: Map<number, string | null> | null = null;
         // Without credit or a suppressible lease at stake the proof was not read and changes nothing.

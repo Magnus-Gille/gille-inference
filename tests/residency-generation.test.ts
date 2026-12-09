@@ -1,4 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+import { createServer } from "node:http";
+import { networkInterfaces } from "node:os";
+import type { AddressInfo } from "node:net";
+import { getRunningSnapshot } from "../src/homeserver/llamaswap-admin.js";
 import {
   isLoopbackOrigin,
   portFromArgv,
@@ -282,6 +286,52 @@ describe("eviction credit with a residency generation (INFER-557)", () => {
     const admit = createModelStartAdmission(conf, s.deps);
     await expect(admit("b", { forceStart: true })).rejects.toThrow();
     expect(s.logs[0]).toMatchObject({ evictionCreditBytes: 0, creditGeneration: "unavailable" });
+  });
+
+  it("a reload is debited when only two snapshots show ports that differ", async () => {
+    const s = setup([g("boot:10:100"), g("boot:10:100")], undefined, 90);
+    let call = 0;
+    s.deps.getRunning = vi.fn(async () => {
+      const n = call++;
+      return [n === 0 ? { model: "r", state: "ready", ttlSeconds: null } : { model: "r", state: "ready", ttlSeconds: null, port: n === 1 ? 9001 : 9002 }];
+    });
+    const out = await admitHostMemoryWithLease(conf, "b", s.deps);
+    expect(out.rejection).toMatchObject({ reason: "insufficient_memory" });
+    expect(s.logs[0]).toMatchObject({ creditGeneration: "changed", projectedAvailableBytes: 60 * GIB });
+  });
+
+  it("a resident that vanishes and returns between snapshots is a reload", async () => {
+    const s = setup([g("boot:10:100"), g("boot:10:100")], undefined, 90);
+    let call = 0;
+    s.deps.getRunning = vi.fn(async () => (call++ === 1 ? [] : [{ model: "r", state: "ready", ttlSeconds: null, port: 9001 }]));
+    const out = await admitHostMemoryWithLease(conf, "b", s.deps);
+    expect(out.rejection).toMatchObject({ reason: "insufficient_memory" });
+    expect(s.logs[0]).toMatchObject({ creditGeneration: "changed", projectedAvailableBytes: 60 * GIB });
+  });
+
+  it("a /running that redirects off this host yields no ports", async () => {
+    const external = Object.values(networkInterfaces()).flat()
+      .find((a) => a !== undefined && a.family === "IPv4" && !a.internal)?.address;
+    if (external === undefined) return; // no non-loopback address to redirect to here
+    const server = createServer((req, res) => {
+      if (req.headers.host?.startsWith("127.0.0.1")) {
+        res.writeHead(307, { location: `http://${external}:${(server.address() as AddressInfo).port}/running` });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ running: [{ model: "r", state: "ready", proxy: "http://127.0.0.1:9001" }] }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "0.0.0.0", () => resolve()));
+    const saved = process.env["LLAMASWAP_BASE_URL"];
+    process.env["LLAMASWAP_BASE_URL"] = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    try {
+      expect(await getRunningSnapshot(undefined, { withPorts: true })).toEqual([{ model: "r", state: "ready", ttlSeconds: null }]);
+    } finally {
+      if (saved === undefined) delete process.env["LLAMASWAP_BASE_URL"];
+      else process.env["LLAMASWAP_BASE_URL"] = saved;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it("binds rows to local processes only for a local llama-swap", () => {

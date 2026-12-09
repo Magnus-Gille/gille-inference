@@ -34,6 +34,7 @@ const REASONS = new Set([
   "insufficient_memory", "inflight_budget_unknown", "admission_busy", "fits",
 ]);
 /** The gateway logs trusted catalogue labels or "unknown"; anything else is reported as "other". */
+const GENERATION_STATUSES = new Set(["proven", "changed", "unavailable", "not_checked"]);
 const MODEL_LABEL = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 
 export interface AdmissionRecord {
@@ -50,6 +51,9 @@ export interface AdmissionRecord {
   leaseDebitBytes: number | null;
   suppressedLeaseBytes: number | null;
   activeLeases: number | null;
+  /** INFER-557 residency generation status, when the gateway logs one. */
+  creditGeneration: string | null;
+  unprovenResidents: number | null;
   revalidationFailed: boolean;
   residencyError: boolean;
   memoryError: boolean;
@@ -105,6 +109,8 @@ export function parseAdmissionLine(line: string): AdmissionRecord | "skip" | "ma
     leaseDebitBytes: num(v["leaseDebitBytes"]),
     suppressedLeaseBytes: num(v["suppressedLeaseBytes"]),
     activeLeases: num(v["activeLeases"]),
+    creditGeneration: typeof v["creditGeneration"] === "string" && GENERATION_STATUSES.has(v["creditGeneration"]) ? v["creditGeneration"] : null,
+    unprovenResidents: num(v["unprovenResidents"]),
     revalidationFailed: v["revalidation"] === "failed",
     residencyError: v["residencyError"] !== undefined,
     memoryError: v["memoryError"] !== undefined,
@@ -152,6 +158,11 @@ export interface ShadowReport {
   /** Shadow-mode refusals: starts enforce would have blocked. */
   wouldBlock: number;
   observationFailures: { residency: number; memory: number; revalidationFailed: number };
+  /**
+   * INFER-557: decisions by residency-generation status, and decisions that left at least one
+   * resident unproven (identity unavailable), counted even when the status reads `changed`.
+   */
+  residencyGeneration: { byStatus: Record<string, number>; decisionsWithUnprovenResidents: number };
   oomKillDelta: number | null;
   perModel: Record<string, ModelSummary>;
   caveats: string[];
@@ -205,6 +216,8 @@ export class ShadowReportBuilder {
   private contended = 0;
   private wouldBlock = 0;
   private readonly failures = { residency: 0, memory: 0, revalidationFailed: 0 };
+  private readonly generationStatus = new Map<string, number>();
+  private unprovenDecisions = 0;
 
   constructor(private readonly options: ReportOptions = {}) {
     this.sinceMs = options.since === undefined ? null : Date.parse(options.since);
@@ -255,6 +268,8 @@ export class ShadowReportBuilder {
     if (r.residencyError) this.failures.residency += 1;
     if (r.memoryError) this.failures.memory += 1;
     if (r.revalidationFailed) this.failures.revalidationFailed += 1;
+    if (r.creditGeneration !== null) bump(this.generationStatus, r.creditGeneration);
+    if ((r.unprovenResidents ?? 0) > 0) this.unprovenDecisions += 1;
 
     if (r.reason === "admission_busy") {
       this.contended += 1;
@@ -326,6 +341,7 @@ export class ShadowReportBuilder {
       contendedDecisions: this.contended,
       wouldBlock: this.wouldBlock,
       observationFailures: { ...this.failures },
+      residencyGeneration: { byStatus: sorted(this.generationStatus), decisionsWithUnprovenResidents: this.unprovenDecisions },
       oomKillDelta,
       perModel,
       caveats,
@@ -401,6 +417,8 @@ export function renderShadowReport(report: ShadowReport): string {
   lines.push(`- Shadow refusals (enforce would block): ${report.wouldBlock}`);
   lines.push(`- Decisions with concurrent starts: ${report.concurrentDecisions}; mutex contention (\`admission_busy\`): ${report.contendedDecisions}`);
   lines.push(`- Observation failures: residency ${report.observationFailures.residency}, memory ${report.observationFailures.memory}, revalidation ${report.observationFailures.revalidationFailed}`);
+  const generation = Object.entries(report.residencyGeneration.byStatus).map(([k, v]) => `${k} ${v}`).join(", ");
+  lines.push(`- Residency generation: ${generation || "not logged"}; decisions with unproven residents: ${report.residencyGeneration.decisionsWithUnprovenResidents}`);
   lines.push(`- oom_kill delta: ${report.oomKillDelta ?? "not available"}`);
   lines.push("");
   lines.push(`| Model | Decisions | Checked allows | Would block | Credit-dependent | Suppression-dependent | Residency-dependent | Min allow margin (GiB) | Reasons |`);

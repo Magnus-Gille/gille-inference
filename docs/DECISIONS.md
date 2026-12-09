@@ -343,7 +343,10 @@ here: with `procfs` off that changes shadow decisions mid gate C; the all-mode c
 separate ticket (INFER-569), and with `procfs` on duplicates already earn nothing. A forced reload
 keeps the requested model's rows (marked neither ready nor starting) so a port it shares stays
 ambiguous, and `residencyGeneration: procfs` without a wired reader counts as unavailable, never as
-the unproven behaviour.
+the unproven behaviour. Codex round 3: a reload is also proven when any two unambiguous ports
+differ or a resident is ready, then absent, then ready again; the ports are bound only when both the
+configured llama-swap origin and the URL that answered `/running` (after redirects) are loopback;
+the shadow report tallies `creditGeneration` and decisions with `unprovenResidents`.
 
 ## ADR-009: owner diff review goes through a client-side `m5 review` helper (INFER-249)
 
