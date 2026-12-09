@@ -23,6 +23,7 @@ from typing import Protocol
 
 from .accounted_host_io import PinnedDirectory, boottime_ns
 from .krutrok_probe_device import BPFTOOL, verify_device_policy, verify_device_snapshot
+from .krutrok_probe_host import CGROUP_BASE, SYSTEMCTL, ProtectedHostPolicy, read_host_state
 from .krutrok_probe_isolation import verify_probe_isolation
 from .krutrok_probe_result import observe_probe_result
 from .krutrok_probe_supervisor import HOST_STAGE, ID, RESERVE_NS, STOP_NS, ProbeRefused, supervise_probe
@@ -32,7 +33,6 @@ SLICE = "krrenderprobe.slice"
 SLICE_GROUP = f"/{SLICE}"
 SERVICE_GROUP = f"{SLICE_GROUP}/{SERVICE}"
 UNIT_DIR = "/etc/systemd/system"
-CGROUP_DIR = "/sys/fs/cgroup"
 PROBE = f"{HOST_STAGE}/probe"
 SUPERVISOR_STAGE = "/run/krutrok-gpu-supervisor"
 VERIFIER = f"{SUPERVISOR_STAGE}/verify-probe-cgroup"
@@ -40,7 +40,6 @@ BLUEPRINT = f"{SUPERVISOR_STAGE}/{SERVICE}"
 TRANSIENT_FRAGMENT = f"/run/systemd/transient/{SERVICE}"
 ACTIVATION_PREFIX = "Krutrok accounting probe "
 SYSTEMD_RUN = "/usr/bin/systemd-run"
-SYSTEMCTL = "/usr/bin/systemctl"
 RELEASE_REFRESH_NS = 500_000_000
 COMMAND_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "SYSTEMD_PAGER": "", "SYSTEMD_COLORS": "0"}
 PROPERTIES = (
@@ -211,13 +210,16 @@ def verified_file(path, digest):
 
 
 class LinuxProbeIO:
-    def __init__(self, digests, device_policy_sha256):
+    def __init__(self, digests, device_policy_sha256, protected_policy):
         if set(digests) != set(ARTIFACTS):
             raise ProbeRefused("missing exact probe artifact digests")
         if not isinstance(device_policy_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", device_policy_sha256) is None:
             raise ProbeRefused("missing approved GPU device policy digest")
+        if type(protected_policy) is not ProtectedHostPolicy:
+            raise ProbeRefused("missing approved protected host policy")
         self.digests = dict(digests)
         self.device_policy_sha256 = device_policy_sha256
+        self.protected_policy = protected_policy
         self.deadline = None
 
     @contextmanager
@@ -253,9 +255,12 @@ class LinuxProbeIO:
     def observe_result(self, process, uid, deadline):
         return observe_probe_result(self, process, SERVICE, uid, deadline)
 
+    def protected_state(self):
+        return read_host_state(self.command, self.protected_policy)
+
     @contextmanager
     def verified_devices(self, process):
-        cgroup = PinnedDirectory(CGROUP_DIR + SERVICE_GROUP, private_target=False)
+        cgroup = PinnedDirectory(CGROUP_BASE + SERVICE_GROUP, private_target=False)
         try:
             if Identity.from_stat(os.fstat(cgroup.fd)) != process.cgroup:
                 raise ProbeRefused("GPU device policy cgroup no longer matches the pinned probe")
@@ -297,7 +302,7 @@ class LinuxProbeIO:
     def cgroup(self, group):
         if group not in (SLICE_GROUP, SERVICE_GROUP):
             raise ProbeRefused("unexpected cgroup path")
-        directory = PinnedDirectory(CGROUP_DIR + group, private_target=False)
+        directory = PinnedDirectory(CGROUP_BASE + group, private_target=False)
         try:
             return Identity.from_stat(os.fstat(directory.fd))
         finally:
@@ -356,8 +361,15 @@ class SystemdProbeOperations:
         self.service_uncertain = False
         self.process = None
         self.observed_uid = None
+        self.protected_baseline = None
+        self.protected_pidfds = []
 
     def verify_window_and_host(self):
+        with self.io.until(self.deadline_ns - RESERVE_NS):
+            self.protected_baseline = self.io.protected_state()
+            for service in self.protected_baseline.services:
+                self.protected_pidfds.append(self.io.pin(service.pid))
+            self._verify_protected_baseline()
         self.host.verify_window_and_host()
         self.approved_files = self.io.artifacts()
         service = self.io.state(SERVICE)
@@ -448,15 +460,17 @@ class SystemdProbeOperations:
             self.host.verify_effective_isolation(process)
             if self.io.artifacts() != self.approved_files:
                 raise ProbeRefused("approved artifacts changed while the probe was prepared")
+            self._verify_protected_baseline()
             with self.io.verified_devices(process) as verify_current_devices:
                 self._still_prepared(process)
                 self.host.verify_owned_window()
                 refresh = min(self.deadline_ns - RESERVE_NS, self.io.clock() + RELEASE_REFRESH_NS)
                 with self.io.until(refresh):
                     self._still_prepared(process)
+                    self._verify_protected_baseline()
                     verify_current_devices()
                     if self.io.clock() >= refresh:
-                        raise ProbeRefused("final device revalidation exceeded the release budget")
+                        raise ProbeRefused("final host revalidation exceeded the release budget")
 
     def observe_probe(self, invocation):
         process = self.process
@@ -494,21 +508,38 @@ class SystemdProbeOperations:
 
     def verify_restoration(self):
         self.host.verify_restoration()
+        self._verify_host_restoration()
+
+    def _verify_host_restoration(self):
+        with self.io.until(self.deadline_ns):
+            self._verify_protected_baseline()
+            if self.io.clock() >= self.deadline_ns:
+                raise ProbeRefused("protected host restoration was not verified before expiry")
+
+    def _verify_protected_baseline(self):
+        if self.protected_baseline is None or self.io.protected_state() != self.protected_baseline:
+            raise ProbeRefused("protected host boot, services or OOM counters changed")
+        if not all(self.io.alive(fd) for fd in self.protected_pidfds):
+            raise ProbeRefused("a pinned protected service process exited")
 
     def release_window_and_verify(self):
         self.host.release_window_and_verify()
+        self._verify_host_restoration()
 
     def close(self):
         if self.process is not None:
             self.io.close(self.process.pidfd)
             self.process = None
+        while self.protected_pidfds:
+            self.io.close(self.protected_pidfds.pop())
 
 
-def run_systemd_probe(host: ProtectedProbeHost, gate, *, digests, device_policy_sha256, run_id, deadline_ns):
+def run_systemd_probe(host: ProtectedProbeHost, gate, *, digests, device_policy_sha256,
+                      protected_policy: ProtectedHostPolicy, run_id, deadline_ns):
     """Trusted entry from the approved host coordinator, with no arbitrary commands or paths."""
     if os.geteuid() != 0:
         raise ProbeRefused("the fixed systemd probe requires its privileged supervisor")
-    operations = SystemdProbeOperations(LinuxProbeIO(digests, device_policy_sha256), host, deadline_ns)
+    operations = SystemdProbeOperations(LinuxProbeIO(digests, device_policy_sha256, protected_policy), host, deadline_ns)
     try:
         return supervise_probe(operations, gate, run_id=run_id, deadline_ns=deadline_ns)
     finally:

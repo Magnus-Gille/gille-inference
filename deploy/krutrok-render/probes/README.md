@@ -106,6 +106,18 @@ The evaluation envelope must exclude other privileged changes to the probe cgrou
 and render node during the probe. The supervisor signals only the pinned descriptor during cleanup.
 Unacknowledged starts and late or ambiguous stop receipts require independent recovery.
 
+The approved launch inputs also fix the root-local protected service inventory and memory reserve.
+The inventory includes `home-gateway.service` and `llama-swap.service` in `system.slice`.
+The supervisor checks available host memory against the 512 MiB probe ceiling plus the approved
+reserve. It captures the current boot, host OOM kill count, and each protected service's invocation,
+main PID, cgroup identity, restart count and hierarchical OOM counters. Pidfds keep the protected
+service processes bound across the checks and detect exit even if sampled properties are stale.
+The final refresh after
+the gateway acknowledgement includes those checks. The supervisor rechecks them before retiring
+the lease and once more after retirement before publishing readiness. Drift or unreadable evidence
+keeps the durable fence closed after any attempted start. Separate observations of model
+residency and image backend health are also required before production can resume.
+
 The operator process uses `runKrutrokMaintenanceBridge` with a trusted launcher for the Python
 host peer. The peer uses `run_gateway_bound_probe` with inherited descriptors 3 (replies) and
 4 (requests). Only the operator process holds the gateway credential and the window token.

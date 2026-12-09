@@ -15,6 +15,7 @@ from typing import Protocol
 from .accounted_host_io import boottime_ns
 from .krutrok_probe_supervisor import ProbeRefused
 from .krutrok_probe_systemd import PreparedProbe, run_systemd_probe
+from .krutrok_probe_host import ProtectedHostPolicy
 
 FRAME_LIMIT = 32
 
@@ -115,8 +116,10 @@ def inherited_control(deadline_ns):
         os.close(requests)
 
 
-def run_gateway_bound_probe(host: ProtectedHostEvidence, gate, *, digests, device_policy_sha256, run_id, deadline_ns):
+def run_gateway_bound_probe(host: ProtectedHostEvidence, gate, *, digests, device_policy_sha256,
+                            protected_policy: ProtectedHostPolicy, run_id, deadline_ns):
     """Compose the private window channel with the fixed systemd adapter and durable gate."""
     with inherited_control(deadline_ns) as control:
         return run_systemd_probe(GatewayBoundProbeHost(control, host), gate, digests=digests,
-                                 device_policy_sha256=device_policy_sha256, run_id=run_id, deadline_ns=deadline_ns)
+                                 device_policy_sha256=device_policy_sha256, protected_policy=protected_policy,
+                                 run_id=run_id, deadline_ns=deadline_ns)

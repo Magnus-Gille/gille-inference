@@ -5,6 +5,7 @@ import tempfile
 import unittest
 
 from scripts.lib.krutrok_probe_supervisor import ProbeRefused, locked_gate, record, supervise_probe
+from scripts.lib.krutrok_probe_host import HostState, ProtectedHostPolicy, ProtectedService
 from scripts.lib.krutrok_probe_systemd import (
     ACTIVATION_PREFIX, ARTIFACTS, PROBE, SERVICE, SERVICE_GROUP, SLICE, SLICE_GROUP, TRANSIENT_FRAGMENT,
     Identity, LinuxProbeIO, SystemdProbeOperations, UnitState, parse_cgroup_receipt, parse_unit, transient_argv,
@@ -18,6 +19,9 @@ MUTEX = Identity(14, 432)
 WORK = Identity(14, 543)
 DEADLINE = 30_000_000_000
 IDLE = UnitState("inactive", "dead", "", "", "", 0)
+POLICY = ProtectedHostPolicy(("home-gateway.service", "llama-swap.service"), 2 << 30)
+HOST = HostState(BOOT, 0, tuple(ProtectedService(unit, "4" * 32, pid, 0, (14, pid), (0, 0, 0))
+                               for unit, pid in zip(POLICY.units, (813, 814))))
 
 
 class FakeSystemd:
@@ -38,6 +42,14 @@ class FakeSystemd:
         self.fail_observation = False
         self.replace_slice_on_observation = False
         self.release = None
+        self.host_state = HOST
+        self.drift_before_release = False
+        self.drift_after_result = False
+        self.protected_exited = False
+
+    def protected_state(self):
+        self.events.append("protected-state")
+        return self.host_state
 
     def state(self, unit):
         return self.units[unit]
@@ -74,10 +86,10 @@ class FakeSystemd:
 
     def pin(self, pid):
         self.events.append(("pin", pid))
-        return 123
+        return {812: 123, 813: 124, 814: 125}[pid]
 
     def alive(self, fd):
-        return fd == 123 and self.running
+        return self.running if fd == 123 else fd in (124, 125) and not self.protected_exited
 
     def executable(self, pid):
         return self.files[PROBE]
@@ -95,6 +107,8 @@ class FakeSystemd:
             raise AssertionError("probe observation was not bound to the identity and release")
         if self.replace_slice_on_observation:
             self.slice = Identity(14, 999)
+        if self.drift_after_result:
+            self.host_state = "different-after-run"
         if self.fail_observation:
             raise ProbeRefused("complete probe result did not arrive in the fixture")
         return 32 * 1024 * 1024
@@ -140,6 +154,8 @@ class ProtectedHost:
         self.case.assertEqual((process.invocation, process.pid, process.pidfd), (INVOCATION, 812, 123))
         self.case.assertFalse(self.case.release.exists())
         self.case.io.events.append("isolation")
+        if self.case.io.drift_before_release:
+            self.case.io.host_state = "different-before-release"
         if self.failure == "artifact":
             self.case.io.files[ARTIFACTS[0]] = Identity(9, 652)
         if self.failure == "replacement":
@@ -152,12 +168,18 @@ class ProtectedHost:
             raise ProbeRefused("lease no longer owned")
         if self.failure == "policy-after-lease":
             self.case.io.device_policy_approved = False
+        if self.failure == "host-during-gateway-proof":
+            self.case.io.host_state = "different-during-gateway-proof"
+        if self.failure == "protected-exit-during-gateway-proof":
+            self.case.io.protected_exited = True
 
     def verify_restoration(self):
         self.case.io.events.append("restoration")
 
     def release_window_and_verify(self):
         self.case.io.events.append("release-window")
+        if self.failure == "host-during-retirement":
+            self.case.io.host_state = "different-during-retirement"
 
 
 class SystemdProbeTest(unittest.TestCase):
@@ -188,11 +210,14 @@ class SystemdProbeTest(unittest.TestCase):
 
     def test_runs_prepared_probe_only_with_verified_window_and_cgroup(self):
         self.assertEqual(self.simulate(), 33554432)
-        self.assertEqual(self.io.events, ["preflight", ("capture-empty-slice", ()),
+        self.assertEqual(self.io.events, ["protected-state", ("pin", 813), ("pin", 814), "protected-state",
+            "preflight", ("capture-empty-slice", ()),
             "start-transient", ("pin", 812), ("verify-prepared-service", ("14", "432", "14", "543", "812")),
-            "runtime-isolation", "isolation", "device-policy", "window", "device-refresh", "sample",
+            "runtime-isolation", "isolation", "protected-state", "device-policy", "window", "protected-state",
+            "device-refresh", "sample",
             ("kill", 123), ("verify-empty-slice", ("14", "432")),
-            "restoration", "release-window", ("close-fd", 123)])
+            "restoration", "protected-state", "release-window", "protected-state",
+            ("close-fd", 123), ("close-fd", 125), ("close-fd", 124)])
         self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
         self.assertFalse(self.release.exists())
 
@@ -211,7 +236,8 @@ class SystemdProbeTest(unittest.TestCase):
         with self.assertRaisesRegex(ProbeRefused, "complete probe result"):
             self.simulate()
         self.assertIn(("kill", 123), self.io.events)
-        self.assertEqual(self.io.events[-3:], ["restoration", "release-window", ("close-fd", 123)])
+        self.assertEqual(self.io.events[-7:], ["restoration", "protected-state", "release-window", "protected-state",
+                                             ("close-fd", 123), ("close-fd", 125), ("close-fd", 124)])
         self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
         self.assertFalse(self.release.exists())
 
@@ -251,7 +277,51 @@ class SystemdProbeTest(unittest.TestCase):
         digests = {name: "9" * 64 for name in ARTIFACTS}
         for invalid in (None, "", "h" * 64, "9" * 63):
             with self.subTest(digest=invalid), self.assertRaisesRegex(ProbeRefused, "device policy digest"):
-                LinuxProbeIO(digests, invalid)
+                LinuxProbeIO(digests, invalid, POLICY)
+
+    def test_protected_host_drift_before_release_leaves_durable_witness_closed(self):
+        self.io.drift_before_release = True
+        with self.assertRaises(ExceptionGroup) as error:
+            self.simulate()
+        self.assertIn("protected host boot, services or OOM", str(error.exception.exceptions[0]))
+        self.assertNotIn("window", self.io.events)
+        self.assertNotIn("release-window", self.io.events)
+        self.assertFalse(self.release.exists())
+        self.assertIn(b'"state":"closed"', self.witness.read_bytes())
+
+    def test_protected_host_drift_after_result_blocks_retirement_and_readiness(self):
+        self.io.drift_after_result = True
+        with self.assertRaisesRegex(ProbeRefused, "protected host boot, services or OOM"):
+            self.simulate()
+        self.assertIn("sample", self.io.events)
+        self.assertIn(("kill", 123), self.io.events)
+        self.assertNotIn("release-window", self.io.events)
+        self.assertIn(b'"state":"closed"', self.witness.read_bytes())
+
+    def test_protected_host_drift_during_gateway_proof_blocks_release(self):
+        with self.assertRaises(ExceptionGroup) as error:
+            self.simulate("host-during-gateway-proof")
+        self.assertIn("protected host boot, services or OOM", str(error.exception.exceptions[0]))
+        self.assertIn("window", self.io.events)
+        self.assertNotIn("device-refresh", self.io.events)
+        self.assertNotIn("sample", self.io.events)
+        self.assertIn(("kill", 123), self.io.events)
+        self.assertFalse(self.release.exists())
+        self.assertIn(b'"state":"closed"', self.witness.read_bytes())
+
+    def test_protected_host_drift_during_window_retirement_holds_readiness_closed(self):
+        with self.assertRaisesRegex(ProbeRefused, "protected host boot, services or OOM"):
+            self.simulate("host-during-retirement")
+        self.assertIn("release-window", self.io.events)
+        self.assertIn(b'"state":"closed"', self.witness.read_bytes())
+
+    def test_pinned_protected_exit_refuses_stale_service_properties(self):
+        with self.assertRaises(ExceptionGroup) as error:
+            self.simulate("protected-exit-during-gateway-proof")
+        self.assertIn("pinned protected service process exited", str(error.exception.exceptions[0]))
+        self.assertNotIn("sample", self.io.events)
+        self.assertNotIn("release-window", self.io.events)
+        self.assertIn(b'"state":"closed"', self.witness.read_bytes())
 
     def test_unacknowledged_start_retains_the_fence(self):
         self.io.start_error = True
