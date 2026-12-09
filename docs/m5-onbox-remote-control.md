@@ -38,6 +38,9 @@ envelopes, and "no production change without the owner's written yes".
 ## Installation (owner, one time)
 
 Steps that create accounts or start the server are performed by the owner, not by an agent.
+Before the first host mutation (installation, reinstall or reconfiguration), confirm that an
+`INFER` ticket covers the change ([ADR-010](./adr-010-m5-host-security-ownership.md)). Using the
+installed unit within this contract needs no ticket.
 
 After the account exists and is logged in (below), [`deploy/claude-op/harden.sh`](../deploy/claude-op/harden.sh)
 performs every root step in this runbook in order (boundary check, root-owned config, loopback

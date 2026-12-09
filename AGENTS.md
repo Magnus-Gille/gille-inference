@@ -83,7 +83,9 @@ claim by maturity. `docs/migration-go-no-go-verdict.md` holds the measured stead
   tooling used under its own runbook contract: production mutations such as roster changes only
   on the owner's explicit confirmation (never via an evaluation envelope), non-production
   evaluation by the owner or inside an owner-approved envelope; an agent does not run it on its
-  own authority. See `docs/adr-010-m5-host-security-ownership.md`.
+  own authority. Owner confirmation does not replace a verified drain and admission fence: a
+  runbook that restarts the backend or changes residency without them must not be used until
+  reconciled (INFER-563). See `docs/adr-010-m5-host-security-ownership.md`.
 
 Canonical policy: `docs/trust-and-routing-policy.md`, `docs/task-delegation-contract.md`,
 `docs/task-exposure-contract.md`, `docs/observability.md`, and

@@ -81,7 +81,9 @@ operations tracker, not in this public repository.)
      change) needs the owner's explicit confirmation for that change and never follows from an
      evaluation envelope; non-production evaluation may run by the owner or inside an
      owner-approved envelope, and needs fresh confirmation when credentials enter scope. No
-     arbitrary backend request is covered. Reconciling each existing tool and runbook with this
+     arbitrary backend request is covered, and owner confirmation does not replace a verified
+     drain and admission fence for work that restarts the backend or changes residency; a
+     runbook without them must not be used until reconciled. Reconciling each existing tool and runbook with this
      rule is tracked in `INFER-563`, not in this ADR;
    - no new account, sudo rule, listening service or firewall exception without a merged
      `INFER` change.
