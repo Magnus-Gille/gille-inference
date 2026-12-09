@@ -34,6 +34,13 @@ offloadable. Pushes the trend to Heimdall.
 - A real owner-tier API key already exists in the live keystore for the replay to have
   `owner_request_log` rows to sample from — this is just live traffic, no separate provisioning.
 
+> **Blocked until `INFER-563`:** with eligible rows, `gate-chat-replay.ts` (both the nightly wrapper
+> and the smoke command below) sends completions straight to llama-swap under at most the batch
+> GPU lease, so it can load a model during admitted traffic. Do not install or run it outside a
+> verified exclusive maintenance window ([ADR-010](./adr-010-m5-host-security-ownership.md));
+> the owner should check whether the cron entry is installed. A `--count-only` smoke run sends no
+> request and stays allowed.
+
 ## On-box wrapper — `~/gate-chat-replay-nightly.sh`
 
 Verbatim from the box (2026-07-01) — this file lives directly in `/home/inference/`, NOT inside
@@ -92,8 +99,8 @@ Off-peak, ahead of the two weekly jobs (which run Sundays only):
 ## First-run / smoke test
 
 ```bash
-# From the deploy dir on the box — dry, no GPU lease, no Heimdall push, prints to stdout:
-cd /srv/gille-inference && npx tsx scripts/gate-chat-replay.ts --n 10 --recent 24h
+# From the deploy dir on the box — no backend request, no GPU lease, no Heimdall push:
+cd /srv/gille-inference && npx tsx scripts/gate-chat-replay.ts --n 10 --recent 24h --count-only
 # Panels dry-run (prints the Heimdall envelope without POSTing):
 npx tsx scripts/post-offloadability-panel.ts --trend-jsonl data/gate-chat-replay-trend.jsonl --dry-run
 ```

@@ -319,8 +319,9 @@ keep the server alive and hide the exit from systemd.
   differently, re-run acceptance check 4 (and 5) against the updated binary after a restart and
   before resuming operator work; stop the unit if it fails. Because the unit restarts on its own
   (`Restart=always`, boot), check before each operator session whether
-  `~/.local/bin/claude --version` differs from the version that last passed these checks, and if
-  so run them first. Automatic detection (recording the accepted binary digest) is tracked in
+  `sudo -u claude-op /home/claude-op/.local/bin/claude --version` (the binary the unit starts)
+  differs from the version that last passed these checks; if it differs, the lookup fails, or no
+  accepted version is recorded, run the checks first. Automatic detection (recording the accepted binary digest) is tracked in
   `INFER-561`. Whether to pin the version between ticketed upgrades instead is an open
   decision tracked in `INFER-561`. Any other change to the unit, its settings or the account is a
   ticketed host change.
