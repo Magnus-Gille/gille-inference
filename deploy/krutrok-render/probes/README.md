@@ -84,8 +84,12 @@ another probe. Recovery of a prior-boot run requires empty current staging.
 `/run`, checking for prior probe or foreign maintenance activity, and checking current host health.
 `scripts/lib/krutrok_probe_systemd.py` is the systemd-side adapter. It requires Python 3.11 or
 newer, exact approved unit/executable/verifier digests, and a trusted host coordinator supplying
-protected-state checks, effective device/namespace/filter evidence and token-bound gateway
-verification. Stage the approved service blueprint and verifier under
+protected-state checks, supplemental isolation evidence and token-bound gateway verification.
+Include the approved native x86-64 `/usr/sbin/bpftool` executable digest and the approved SHA-256 of the
+translated, map-free device policy in the launch inputs. Derive and review the expected policy
+independently for the approved kernel and systemd configuration before any GPU window. The
+supervisor never enrolls a policy merely because it was present on a waiting process. Stage the
+approved service blueprint and verifier under
 `/run/krutrok-gpu-supervisor`, outside the probe mount. Install and start the fixed slice
 separately under the owner-approved setup. The adapter verifies its emptiness before creating
 a transient service with a fresh activation identity and systemd collection on exit. It leaves
@@ -93,9 +97,13 @@ the fixed slice in place. It pins the created process with a Linux pidfd and che
 invocation and cgroups. Before release, it checks the live process identity, groups, capabilities,
 no-new-privileges, seccomp and network, mount and IPC namespaces. The waiting probe checks that
 the socket and io_uring calls in the fixed policy return EPERM. The supervisor requires the marker
-from that boot, unit, invocation, PID and UID in the system journal. The protected host still
-supplies the device policy and broader host evidence. The supervisor verifies the owned window as
-its last pre-release operation and signals only the pinned descriptor during cleanup.
+from that boot, unit, invocation, PID and UID in the system journal. It confirms the render node
+visible to the waiting process matches the host and the intended AMD PCI function without opening
+the node. A descriptor-bound cgroup query reads the effective BPF device program before and after
+checking its bytecode against the approved digest. After the owned-window acknowledgement, the
+supervisor rechecks the pinned unit, cgroup and device attachment within 500 ms before release.
+The evaluation envelope must exclude other privileged changes to the probe cgroups, device policy
+and render node during the probe. The supervisor signals only the pinned descriptor during cleanup.
 Unacknowledged starts and late or ambiguous stop receipts require independent recovery.
 
 The operator process uses `runKrutrokMaintenanceBridge` with a trusted launcher for the Python

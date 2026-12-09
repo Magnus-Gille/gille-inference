@@ -22,6 +22,7 @@ import time
 from typing import Protocol
 
 from .accounted_host_io import PinnedDirectory, boottime_ns
+from .krutrok_probe_device import BPFTOOL, verify_device_policy, verify_device_snapshot
 from .krutrok_probe_isolation import verify_probe_isolation
 from .krutrok_probe_supervisor import HOST_STAGE, ID, RESERVE_NS, ProbeRefused, supervise_probe
 
@@ -39,12 +40,13 @@ TRANSIENT_FRAGMENT = f"/run/systemd/transient/{SERVICE}"
 ACTIVATION_PREFIX = "Krutrok accounting probe "
 SYSTEMD_RUN = "/usr/bin/systemd-run"
 SYSTEMCTL = "/usr/bin/systemctl"
+RELEASE_REFRESH_NS = 500_000_000
 COMMAND_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "SYSTEMD_PAGER": "", "SYSTEMD_COLORS": "0"}
 PROPERTIES = (
     "Id", "LoadState", "ActiveState", "SubState", "InvocationID", "ControlGroup", "Job",
     "FragmentPath", "DropInPaths", "NeedDaemonReload", "Transient", "Description",
 )
-ARTIFACTS = (f"{UNIT_DIR}/{SLICE}", BLUEPRINT, PROBE, VERIFIER)
+ARTIFACTS = (f"{UNIT_DIR}/{SLICE}", BLUEPRINT, PROBE, VERIFIER, BPFTOOL)
 SERVICE_SETTINGS = frozenset("""
 Type Slice ExecStart StandardOutput StandardError DynamicUser SupplementaryGroups TemporaryFileSystem BindReadOnlyPaths
 DevicePolicy DeviceAllow PrivateNetwork UnsetEnvironment IPAddressDeny SystemCallFilter
@@ -197,6 +199,9 @@ def verified_file(path, digest):
                 != (after.st_dev, after.st_ino, after.st_size, after.st_ctime_ns)
                 or Identity.from_stat(named) != Identity.from_stat(after)):
             raise ProbeRefused("probe artifact does not match the approved digest")
+        if path == BPFTOOL and (not content.startswith(b"\x7fELF\x02\x01\x01")
+                               or content[18:20] != b"\x3e\x00" or not before.st_mode & 0o111):
+            raise ProbeRefused("approved bpftool must be the native x86-64 executable")
         yield fd, Identity.from_stat(after), content
     finally:
         if fd is not None:
@@ -205,10 +210,13 @@ def verified_file(path, digest):
 
 
 class LinuxProbeIO:
-    def __init__(self, digests):
+    def __init__(self, digests, device_policy_sha256):
         if set(digests) != set(ARTIFACTS):
             raise ProbeRefused("missing exact probe artifact digests")
+        if not isinstance(device_policy_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", device_policy_sha256) is None:
+            raise ProbeRefused("missing approved GPU device policy digest")
         self.digests = dict(digests)
+        self.device_policy_sha256 = device_policy_sha256
         self.deadline = None
 
     @contextmanager
@@ -240,6 +248,24 @@ class LinuxProbeIO:
 
     def verify_isolation(self, process, deadline):
         verify_probe_isolation(self, process, SERVICE, deadline)
+
+    @contextmanager
+    def verified_devices(self, process):
+        cgroup = PinnedDirectory(CGROUP_DIR + SERVICE_GROUP, private_target=False)
+        try:
+            if Identity.from_stat(os.fstat(cgroup.fd)) != process.cgroup:
+                raise ProbeRefused("GPU device policy cgroup no longer matches the pinned probe")
+            with verified_file(BPFTOOL, self.digests[BPFTOOL]) as (fd, _, _):
+                sample = verify_device_policy(self.command, fd, cgroup.fd, process.pid, self.device_policy_sha256)
+                cgroup.check()
+
+                def verify_current_devices():
+                    verify_device_snapshot(self.command, fd, cgroup.fd, process.pid, sample)
+                    cgroup.check()
+
+                yield verify_current_devices
+        finally:
+            cgroup.close()
 
     def state(self, unit):
         if unit not in (SLICE, SERVICE):
@@ -418,8 +444,15 @@ class SystemdProbeOperations:
             self.host.verify_effective_isolation(process)
             if self.io.artifacts() != self.approved_files:
                 raise ProbeRefused("approved artifacts changed while the probe was prepared")
-            self._still_prepared(process)
-            self.host.verify_owned_window()
+            with self.io.verified_devices(process) as verify_current_devices:
+                self._still_prepared(process)
+                self.host.verify_owned_window()
+                refresh = min(self.deadline_ns - RESERVE_NS, self.io.clock() + RELEASE_REFRESH_NS)
+                with self.io.until(refresh):
+                    self._still_prepared(process)
+                    verify_current_devices()
+                    if self.io.clock() >= refresh:
+                        raise ProbeRefused("final device revalidation exceeded the release budget")
 
     def observe_probe(self, invocation):
         return self.host.observe_probe(invocation)
@@ -464,11 +497,11 @@ class SystemdProbeOperations:
             self.process = None
 
 
-def run_systemd_probe(host: ProtectedProbeHost, gate, *, digests, run_id, deadline_ns):
+def run_systemd_probe(host: ProtectedProbeHost, gate, *, digests, device_policy_sha256, run_id, deadline_ns):
     """Trusted entry from the approved host coordinator, with no arbitrary commands or paths."""
     if os.geteuid() != 0:
         raise ProbeRefused("the fixed systemd probe requires its privileged supervisor")
-    operations = SystemdProbeOperations(LinuxProbeIO(digests), host, deadline_ns)
+    operations = SystemdProbeOperations(LinuxProbeIO(digests, device_policy_sha256), host, deadline_ns)
     try:
         return supervise_probe(operations, gate, run_id=run_id, deadline_ns=deadline_ns)
     finally:

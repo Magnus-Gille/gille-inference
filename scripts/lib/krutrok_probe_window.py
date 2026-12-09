@@ -119,8 +119,8 @@ def inherited_control(deadline_ns):
         os.close(requests)
 
 
-def run_gateway_bound_probe(host: ProtectedHostEvidence, gate, *, digests, run_id, deadline_ns):
+def run_gateway_bound_probe(host: ProtectedHostEvidence, gate, *, digests, device_policy_sha256, run_id, deadline_ns):
     """Compose the private window channel with the fixed systemd adapter and durable gate."""
     with inherited_control(deadline_ns) as control:
         return run_systemd_probe(GatewayBoundProbeHost(control, host), gate, digests=digests,
-                                 run_id=run_id, deadline_ns=deadline_ns)
+                                 device_policy_sha256=device_policy_sha256, run_id=run_id, deadline_ns=deadline_ns)

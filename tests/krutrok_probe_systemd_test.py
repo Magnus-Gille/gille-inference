@@ -1,4 +1,4 @@
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import os
 from pathlib import Path
 import tempfile
@@ -7,7 +7,7 @@ import unittest
 from scripts.lib.krutrok_probe_supervisor import ProbeRefused, locked_gate, record, supervise_probe
 from scripts.lib.krutrok_probe_systemd import (
     ACTIVATION_PREFIX, ARTIFACTS, PROBE, SERVICE, SERVICE_GROUP, SLICE, SLICE_GROUP, TRANSIENT_FRAGMENT,
-    Identity, SystemdProbeOperations, UnitState, parse_cgroup_receipt, parse_unit, transient_argv,
+    Identity, LinuxProbeIO, SystemdProbeOperations, UnitState, parse_cgroup_receipt, parse_unit, transient_argv,
 )
 from krutrok_probe_supervisor_test import publish_exclusive
 
@@ -33,6 +33,8 @@ class FakeSystemd:
         self.foreign_start = False
         self.late_stop_proof = False
         self.runtime_isolated = True
+        self.device_policy_approved = True
+        self.device_refresh_ns = 0
 
     def state(self, unit):
         return self.units[unit]
@@ -82,6 +84,20 @@ class FakeSystemd:
         if not self.runtime_isolated:
             raise ProbeRefused("prepared process isolation could not be verified")
 
+    @contextmanager
+    def verified_devices(self, process):
+        self.events.append("device-policy")
+        if not self.device_policy_approved:
+            raise ProbeRefused("prepared device policy could not be verified")
+
+        def verify_current_devices():
+            self.events.append("device-refresh")
+            self.now += self.device_refresh_ns
+            if not self.device_policy_approved:
+                raise ProbeRefused("prepared device policy changed during gateway verification")
+
+        yield verify_current_devices
+
     def kill(self, fd):
         self.events.append(("kill", fd))
         self.running = False
@@ -119,6 +135,8 @@ class ProtectedHost:
         self.case.io.events.append("window")
         if self.failure == "lease":
             raise ProbeRefused("lease no longer owned")
+        if self.failure == "policy-after-lease":
+            self.case.io.device_policy_approved = False
 
     def observe_probe(self, invocation):
         self.case.assertEqual(self.case.release.read_bytes(), f"{invocation}\n{DEADLINE}\n".encode())
@@ -162,7 +180,8 @@ class SystemdProbeTest(unittest.TestCase):
         self.assertEqual(self.simulate(), 33554432)
         self.assertEqual(self.io.events, ["preflight", ("capture-empty-slice", ()),
             "start-transient", ("pin", 812), ("verify-prepared-service", ("14", "432", "14", "543", "812")),
-            "runtime-isolation", "isolation", "window", "sample", ("kill", 123), ("verify-empty-slice", ("14", "432")),
+            "runtime-isolation", "isolation", "device-policy", "window", "device-refresh", "sample",
+            ("kill", 123), ("verify-empty-slice", ("14", "432")),
             "restoration", "release-window", ("close-fd", 123)])
         self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
         self.assertFalse(self.release.exists())
@@ -183,6 +202,37 @@ class SystemdProbeTest(unittest.TestCase):
         self.assertNotIn("sample", self.io.events)
         self.assertIn(("kill", 123), self.io.events)
         self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
+
+    def test_device_policy_mismatch_refuses_release_and_proves_stop(self):
+        self.io.device_policy_approved = False
+        with self.assertRaisesRegex(ProbeRefused, "device policy"):
+            self.simulate()
+        self.assertNotIn("window", self.io.events)
+        self.assertNotIn("sample", self.io.events)
+        self.assertIn(("kill", 123), self.io.events)
+        self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
+
+    def test_device_policy_change_during_gateway_verification_blocks_release(self):
+        with self.assertRaisesRegex(ProbeRefused, "device policy changed"):
+            self.simulate("policy-after-lease")
+        self.assertIn("device-refresh", self.io.events)
+        self.assertNotIn("sample", self.io.events)
+        self.assertFalse(self.release.exists())
+        self.assertIn(("kill", 123), self.io.events)
+        self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
+
+    def test_slow_device_refresh_never_releases_the_probe(self):
+        self.io.device_refresh_ns = 500_000_000
+        with self.assertRaisesRegex(ProbeRefused, "revalidation exceeded"):
+            self.simulate()
+        self.assertNotIn("sample", self.io.events)
+        self.assertIn(("kill", 123), self.io.events)
+
+    def test_device_policy_digest_is_required_before_start(self):
+        digests = {name: "9" * 64 for name in ARTIFACTS}
+        for invalid in (None, "", "h" * 64, "9" * 63):
+            with self.subTest(digest=invalid), self.assertRaisesRegex(ProbeRefused, "device policy digest"):
+                LinuxProbeIO(digests, invalid)
 
     def test_unacknowledged_start_retains_the_fence(self):
         self.io.start_error = True
