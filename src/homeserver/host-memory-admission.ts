@@ -248,12 +248,8 @@ export function decideHostMemoryAdmission(input: {
   if (memory === null) return { ...base, outcome: "refuse", reason: "host_memory_unknown" };
 
   let credit = 0;
-  // Each resident is credited once, however many rows name it.
-  const credited = new Set<string>();
   for (const r of (input.creditRunning !== undefined ? input.creditRunning : running) ?? []) {
-    if (r.model === requestedModel || r.state !== "ready" || credited.has(r.model)) continue;
-    credited.add(r.model);
-    credit += config.modelReclaimBytes.get(r.model) ?? 0;
+    if (r.model !== requestedModel && r.state === "ready") credit += config.modelReclaimBytes.get(r.model) ?? 0;
   }
   const usable = usableAvailable(memory);
   // Eviction cannot release more than is in use. Free CMA pages are not in use, so the cap is taken
@@ -909,14 +905,26 @@ export async function admitHostMemoryWithLease(
       // A proven reload (identity or port changed) is debited as an in-flight start: the replacement
       // may have allocated after the memory sample. An unproven one (identity unavailable) only loses
       // credit and suppression, because nothing shows a reload happened.
+      // A port change across the snapshots proves a reload on its own, without procfs: it is checked
+      // for every resident still `ready`, whether or not credit is at stake, and survives a failed
+      // closing procfs read (Codex round 2 on #564).
       let creditGeneration: "proven" | "changed" | "unavailable" | "not_checked" = "not_checked";
       let unprovenReady: Set<string> | undefined;
       let creditDeniedBytes = 0;
-      // Without credit or a suppressible lease at stake the proof was not read and changes nothing.
-      if (readGenerations !== undefined && mayEarnCredit && creditRunning !== undefined) {
+      // Residents left without proof (identity unavailable or ambiguous), counted on their own so a
+      // reload elsewhere in the same decision cannot hide them from gate C (Codex round 2 on #564).
+      let unprovenResidents = 0;
+      if (readGenerations !== undefined && creditRunning !== undefined) {
         const candidates = [...new Map((creditRunning ?? []).map((r) => [r.model, r])).values()];
+        const snapshots = [running, generationSnapshot, revalidationSnapshot].filter((rows) => rows !== null);
+        const reloaded = new Set<string>();
+        for (const r of candidates) {
+          const ports = snapshots.map((rows) => soleReadyPort(rows, r.model));
+          if (ports.every((p) => p !== null) && ports.some((p) => p !== ports[0])) reloaded.add(r.model);
+        }
         let after: Map<number, string | null> | null = null;
-        if (generationsBefore !== null && generationSnapshot !== null && revalidationSnapshot !== null && candidates.length > 0) {
+        // Without credit or a suppressible lease at stake the proof was not read and changes nothing.
+        if (mayEarnCredit && generationsBefore !== null && generationSnapshot !== null && revalidationSnapshot !== null && candidates.length > 0) {
           try {
             after = await withDeadline((signal) => readGenerations(signal), remainingMs(), "residency generation recheck");
           } catch {
@@ -924,38 +932,43 @@ export async function admitHostMemoryWithLease(
           }
         }
         const proven: RunningSnapshotEntry[] = [];
-        const reloaded = new Set<string>();
-        for (const r of candidates) {
-          const ports = after === null ? null
-            : [running, generationSnapshot, revalidationSnapshot].map((rows) => soleReadyPort(rows, r.model));
-          let ok = false;
-          if (ports !== null && ports.every((p) => p !== null)) {
-            const port = ports[0]!;
-            if (ports.some((p) => p !== port)) {
-              reloaded.add(r.model);
-            } else {
-              const g0 = generationsBefore!.get(port) ?? null;
-              const g3 = after!.get(port) ?? null;
-              if (g0 !== null && g0 === g3) ok = true;
-              else if (g0 !== null && g3 !== null) reloaded.add(r.model);
+        if (mayEarnCredit) {
+          for (const r of candidates) {
+            let ok = false;
+            if (!reloaded.has(r.model) && after !== null && snapshots.length === 3) {
+              const port = soleReadyPort(running, r.model);
+              if (port !== null && snapshots.every((rows) => soleReadyPort(rows, r.model) === port)) {
+                const g0 = generationsBefore!.get(port) ?? null;
+                const g3 = after.get(port) ?? null;
+                if (g0 !== null && g0 === g3) ok = true;
+                else if (g0 !== null && g3 !== null) reloaded.add(r.model);
+              }
+            }
+            if (ok) proven.push(r);
+            else {
+              creditDeniedBytes += config.modelReclaimBytes.get(r.model) ?? 0;
+              if (!reloaded.has(r.model)) unprovenResidents += 1;
             }
           }
-          if (ok) proven.push(r);
-          else creditDeniedBytes += config.modelReclaimBytes.get(r.model) ?? 0;
+          creditGeneration = candidates.length === 0 ? "not_checked"
+            : proven.length === candidates.length ? "proven" : reloaded.size > 0 ? "changed" : "unavailable";
+          creditRunning = proven;
+        } else if (reloaded.size > 0) {
+          creditGeneration = "changed";
+          creditRunning = candidates.filter((r) => !reloaded.has(r.model));
         }
-        creditGeneration = candidates.length === 0 ? "not_checked"
-          : proven.length === candidates.length ? "proven" : reloaded.size > 0 ? "changed" : "unavailable";
-        creditRunning = proven;
         if (reloaded.size > 0 && debitRunning !== null) {
           debitRunning = [
             ...debitRunning.filter((r) => !reloaded.has(r.model)),
             ...[...reloaded].map((m) => ({ model: m, state: "starting" }) as RunningSnapshotEntry),
           ];
         }
-        const provenModels = new Set(proven.map((r) => r.model));
-        unprovenReady = new Set((debitRunning ?? [])
-          .filter((r) => r.state === "ready" && !provenModels.has(r.model))
-          .map((r) => r.model));
+        if (mayEarnCredit) {
+          const provenModels = new Set(proven.map((r) => r.model));
+          unprovenReady = new Set((debitRunning ?? [])
+            .filter((r) => r.state === "ready" && !provenModels.has(r.model))
+            .map((r) => r.model));
+        }
       }
 
       // Leases granted while the observations ran (shadow `admission_busy` leases, issued outside the
@@ -981,7 +994,7 @@ export async function admitHostMemoryWithLease(
           ...(residencyError !== undefined ? { residencyError } : {}),
           ...(memoryError !== undefined ? { memoryError } : {}),
           revalidation,
-          ...(readGenerations !== undefined ? { creditGeneration, creditDeniedBytes } : {}),
+          ...(readGenerations !== undefined ? { creditGeneration, creditDeniedBytes, unprovenResidents } : {}),
           // Distinct leased models behind this decision (both samples plus leases granted meanwhile).
           activeLeases: new Set(decisionLeases.map((lease) => lease.model)).size,
           enforced,

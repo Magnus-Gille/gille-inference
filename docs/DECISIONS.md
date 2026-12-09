@@ -322,8 +322,7 @@ If not, every slow-path decision logs `creditGeneration: unavailable`, which gat
 
 Codex round 1 on #564 tightened the proof. All three snapshots must show exactly one `ready` row for
 the resident, with a port no other row claims, and the same port each time (before, the closing
-snapshot's port was unchecked and duplicate rows multiplied credit; `decideHostMemoryAdmission` now
-credits each model once in any mode). A proven reload (identity or port changed) is debited as an
+snapshot's port was unchecked and duplicate rows multiplied credit). A proven reload (identity or port changed) is debited as an
 in-flight start, because its replacement may have allocated after the memory sample; an unproven
 one only loses credit, since nothing shows a reload. A process that has a child in the cgroup gets
 no identity (a wrapper keeps its PID while the serving child reloads), and only a loopback `proxy`
@@ -334,6 +333,14 @@ owner check: the gateway's service user cannot read another user's `/proc/<pid>/
 always be unavailable. WHY NOT debit an unproven resident too: without generation evidence that is
 every ready resident on every slow-path decision, which would refuse most starts for a reload that
 usually did not happen; with `procfs` on, `unavailable` is visible in gate C and blocks enforce.
+
+Codex round 2 on #564: a port change across the snapshots is a reload by itself, so it is checked for
+every resident still `ready` (credit at stake or not) and is debited even when the closing procfs
+read fails. Residents left unproven are logged as `unprovenResidents`, so a reload elsewhere in the
+same decision (`creditGeneration: changed`) cannot hide them. Ports are bound to local processes only
+when the effective llama-swap origin is loopback. WHY NOT count duplicate rows once in every mode
+here: with `procfs` off that changes shadow decisions mid gate C; the all-mode correction is a
+separate ticket, and with `procfs` on duplicates already earn nothing.
 
 ## ADR-009: owner diff review goes through a client-side `m5 review` helper (INFER-249)
 

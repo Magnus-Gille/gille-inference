@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  isLoopbackOrigin,
   portFromArgv,
   portFromRunningRow,
   readUpstreamGenerations,
@@ -215,14 +216,60 @@ describe("eviction credit with a residency generation (INFER-557)", () => {
     expect(shared.logs[0]).toMatchObject({ evictionCreditBytes: 0 });
   });
 
-  it("without a generation source, duplicate rows still credit a resident once", async () => {
+  it("without a generation source the decision is unchanged, duplicate rows included", async () => {
+    // Counting a resident once in every mode would shift the gate C baseline; that correction is a
+    // separate change (Codex round 2 on #564).
     const s = setup(undefined, [
       { model: "r", state: "ready", ttlSeconds: null, port: 9001 },
       { model: "r", state: "ready", ttlSeconds: null, port: 9001 },
     ]);
     const out = await admitHostMemoryWithLease(conf, "b", s.deps);
-    expect(s.logs[0]).toMatchObject({ evictionCreditBytes: 30 * GIB });
+    expect(s.logs[0]).toMatchObject({ evictionCreditBytes: 60 * GIB });
     out.lease?.release();
+  });
+
+  it("a port change is debited even when no credit or lease is at stake, without procfs", async () => {
+    const c: HostMemoryAdmissionConfig = { ...conf, modelReclaimBytes: new Map() };
+    const s = setup([g("boot:10:100")], undefined, 90);
+    let call = 0;
+    s.deps.getRunning = vi.fn(async () => [{ model: "r", state: "ready", ttlSeconds: null, port: call++ === 0 ? 9001 : 9002 }]);
+    const out = await admitHostMemoryWithLease(c, "b", s.deps);
+    expect(s.readGenerations).not.toHaveBeenCalled();
+    expect(out.rejection).toMatchObject({ reason: "insufficient_memory" });
+    expect(s.logs[0]).toMatchObject({ creditGeneration: "changed", projectedAvailableBytes: 60 * GIB });
+  });
+
+  it("a port change survives a failed closing identity read", async () => {
+    const s = setup([g("boot:10:100"), new Error("gone")], undefined, 90);
+    let call = 0;
+    s.deps.getRunning = vi.fn(async () => [{ model: "r", state: "ready", ttlSeconds: null, port: call++ < 2 ? 9001 : 9002 }]);
+    const out = await admitHostMemoryWithLease(conf, "b", s.deps);
+    expect(out.rejection).toMatchObject({ reason: "insufficient_memory" });
+    expect(s.logs[0]).toMatchObject({ creditGeneration: "changed", inFlightDebitBytes: 30 * GIB });
+  });
+
+  it("counts unproven residents on their own, even next to a proven reload", async () => {
+    const c: HostMemoryAdmissionConfig = {
+      ...conf,
+      modelBudgetBytes: new Map([["b", 75 * GIB], ["r", 30 * GIB], ["q", 5 * GIB]]),
+      modelReclaimBytes: new Map([["r", 30 * GIB], ["q", 5 * GIB]]),
+    };
+    const rows = [
+      { model: "q", state: "ready", ttlSeconds: null, port: 9001 },
+      { model: "r", state: "ready", ttlSeconds: null, port: 9002 },
+    ];
+    // q reloads (identity changes); r's identity is unavailable (ambiguous port).
+    const gens = (q: string) => new Map<number, string | null>([[9001, q], [9002, null]]);
+    const s = setup([gens("boot:10:100"), gens("boot:20:900")], rows, 100);
+    await admitHostMemoryWithLease(c, "b", s.deps);
+    expect(s.logs[0]).toMatchObject({ creditGeneration: "changed", unprovenResidents: 1, evictionCreditBytes: 0 });
+  });
+
+  it("binds rows to local processes only for a local llama-swap", () => {
+    expect(isLoopbackOrigin("http://127.0.0.1:8080")).toBe(true);
+    expect(isLoopbackOrigin("http://localhost:8080")).toBe(true);
+    expect(isLoopbackOrigin("http://10.0.0.5:8080")).toBe(false);
+    expect(isLoopbackOrigin("not a url")).toBe(false);
   });
 
   it("skips the proof when no credit or lease is at stake", async () => {

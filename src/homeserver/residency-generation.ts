@@ -116,6 +116,15 @@ export async function readUpstreamGenerations(options: ProcessGenerationOptions 
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
+/** Whether an http(s) origin names this host. */
+export function isLoopbackOrigin(origin: string): boolean {
+  try {
+    return LOOPBACK_HOSTS.has(new URL(origin).hostname);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Upstream port of a /running row: the `proxy` URL's port, else `--port N` in `cmd`. Only a
  * loopback proxy names a local process; a remote proxy that shares a port number with a local

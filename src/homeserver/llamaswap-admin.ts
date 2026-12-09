@@ -15,7 +15,7 @@
  */
 
 import { loadConfig } from "./config.js";
-import { portFromRunningRow } from "./residency-generation.js";
+import { isLoopbackOrigin, portFromRunningRow } from "./residency-generation.js";
 import { dispatchHoldingLease } from "./host-memory-admission.js";
 import {
   assertModelKey,
@@ -203,10 +203,13 @@ export async function getRunningSnapshot(
 ): Promise<RunningSnapshotEntry[]> {
   const origin = getOrigin();
   const running = await fetchRunning(origin, signal);
+  const withPorts = options.withPorts === true && isLoopbackOrigin(origin);
   return running.map(({ model, state, ttl, proxy, cmd }) => {
     // Host-memory admission alone asks for each row's upstream port, which binds the row to its
     // process identity (INFER-557). Diagnostics keep the narrower model/state/TTL shape.
-    const port = options.withPorts === true ? portFromRunningRow({ proxy, cmd }) : null;
+    // Only a local llama-swap's rows name local processes: a remote /running's loopback proxy is
+    // that host's loopback (Codex round 2 on #564).
+    const port = withPorts ? portFromRunningRow({ proxy, cmd }) : null;
     return {
       model,
       state,
