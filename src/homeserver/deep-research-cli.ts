@@ -11,7 +11,7 @@
  * model does which research role. The pipeline itself (`deep-research.ts`) stays pure/injectable.
  */
 
-import OpenAI from "openai";
+import { createOpenAIClient } from "../runner/openai-client.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -47,7 +47,7 @@ export type ResearchMode = "deterministic" | "agent";
  * swap one in (cartography finding, docs/m5-cartography-report-2026-06-18.md).
  */
 export function makeChatFn(baseUrl: string, apiKey: string, model: string, temperature = 0): ChatFn {
-  const client = new OpenAI({ baseURL: baseUrl, apiKey: apiKey || "x" });
+  const client = createOpenAIClient({ baseURL: baseUrl, apiKey: apiKey || "x" });
   return async (req) => {
     const resp = await client.chat.completions.create({
       model,

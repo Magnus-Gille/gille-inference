@@ -1,4 +1,5 @@
 import OpenAI from 'openai';
+import { createOpenAIClient } from './openai-client.js';
 import { performance } from 'node:perf_hooks';
 import { validateHeaderName, validateHeaderValue } from 'node:http';
 import type { InferenceOptions } from './openrouter-client.js';
@@ -23,9 +24,9 @@ function getBaseUrl(): string {
 }
 
 function createClient(lease?: StartLeaseHooks): OpenAI {
-  const client = new OpenAI({
+  const client = createOpenAIClient({
     baseURL: getBaseUrl(),
-    apiKey: process.env['LMSTUDIO_API_KEY'] ?? 'lm-studio', // LM Studio ignores the key
+    apiKey: process.env['LMSTUDIO_API_KEY'] || 'lm-studio', // LM Studio ignores the key
     // A leased call makes one attempt: an answer to a retry says nothing about an earlier attempt
     // that may have reached llama-swap (Codex round 1 on #562). Explicit callers re-admit per retry.
     ...(lease === undefined ? {} : { maxRetries: 0 }),
@@ -39,14 +40,14 @@ function createClient(lease?: StartLeaseHooks): OpenAI {
       // (Codex round 2 on #562): only HTTP(S), and headers a request can actually carry.
       const protocol = new URL(String(url)).protocol;
       if (protocol !== 'http:' && protocol !== 'https:') throw new Error(`unsupported backend URL scheme ${protocol}`);
-      const headers: Record<string, string> = {
-        ...(init?.headers as Record<string, string> | undefined),
-        // An uncompressed answer is visible at its headers; node-fetch waits for the first body
-        // chunk before resolving a deflate response.
-        'accept-encoding': 'identity',
-      };
-      // Validate the exact names and raw values node-fetch will send: `new Headers()` trims a
-      // trailing newline that node-fetch then rejects without a socket (Codex round 3 on #562).
+      // openai 6 hands over a Headers instance; copy every entry (a spread would drop them all).
+      const headers: Record<string, string> = {};
+      for (const [name, value] of new Headers(init?.headers as HeadersInit | undefined)) headers[name] = value;
+      // An uncompressed answer is visible at its headers, whatever the transport.
+      headers['accept-encoding'] = 'identity';
+      // Validate the exact names and values the transport will send, so a request it would reject
+      // without a socket is never marked dispatched (Codex round 3 on #562, found with openai 4 and
+      // node-fetch; openai 6 already normalises through Headers, so this is a defensive check).
       for (const [name, value] of Object.entries(headers)) {
         validateHeaderName(name);
         validateHeaderValue(name, value);

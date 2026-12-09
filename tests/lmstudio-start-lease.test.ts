@@ -132,18 +132,18 @@ describe("runLmStudioInference start lease", () => {
     expect(h.events).toEqual([]);
   });
 
-  it("a header value node-fetch would reject is refused before dispatch", async () => {
+  it("a header value with a trailing newline never leaves a stale lease", async () => {
     let requests = 0;
-    await serve((_req, res) => { requests += 1; res.writeHead(200); res.end(); });
+    await serve((_req, res) => { requests += 1; res.writeHead(500, { "content-type": "application/json" }); res.end("{}"); });
     const savedKey = process.env["LMSTUDIO_API_KEY"];
-    // `new Headers()` trims the trailing newline; node-fetch sends the raw value and rejects it.
+    // openai 4 + node-fetch rejected the raw value without a socket after dispatch was marked
+    // (Codex round 3 on #562). openai 6 normalises it through Headers, so it is sent and answered.
     process.env["LMSTUDIO_API_KEY"] = "synthetic-key\n";
     try {
       const h = hooks();
-      const r = await runLmStudioInference("m", "p", { startLease: h.lease });
-      expect(r.ok).toBe(false);
-      expect(h.events).toEqual([]);
-      expect(requests).toBe(0);
+      await runLmStudioInference("m", "p", { startLease: h.lease });
+      expect(requests).toBe(1);
+      expect(h.events).toEqual(["dispatched", "answered"]);
     } finally {
       if (savedKey === undefined) delete process.env["LMSTUDIO_API_KEY"];
       else process.env["LMSTUDIO_API_KEY"] = savedKey;
