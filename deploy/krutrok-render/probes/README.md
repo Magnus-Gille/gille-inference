@@ -82,8 +82,18 @@ before publishing readiness. `recover_probe` reconciles a retained closed run wi
 another probe. Recovery of a prior-boot run requires empty current staging.
 `reconcile_probe_boot` renews a clean prior-boot witness only after restaging
 `/run`, checking for prior probe or foreign maintenance activity, and checking current host health.
-A trusted live adapter must still bind the fixed systemd units, host verification and gateway
-maintenance operations to the approved evaluation envelope before activation.
+`scripts/lib/krutrok_probe_systemd.py` is the systemd-side adapter. It requires Python 3.11 or
+newer, exact approved unit/executable/verifier digests, and a trusted host coordinator supplying
+protected-state checks, effective device/namespace/filter evidence and token-bound gateway
+verification. Stage the approved service blueprint and verifier under
+`/run/krutrok-gpu-supervisor`, outside the probe mount. Install and start the fixed slice
+separately under the owner-approved setup. The adapter verifies its emptiness before creating
+a transient service with a fresh activation identity and systemd collection on exit. It leaves
+the fixed slice in place. It pins the created process with a Linux pidfd, checks the exact
+invocation and cgroups, verifies the owned window as its last pre-release operation, and
+signals only the pinned descriptor during cleanup. Unacknowledged starts and late or ambiguous
+stop receipts require independent recovery. The host coordinator and its evaluation envelope
+must be wired and verified before activation.
 
 The probe emits separate JSON lines for pre-driver, before allocation, allocated and after
 release. Compare the allocated sample with before allocation. The `ramBytes` counter is for

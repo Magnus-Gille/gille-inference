@@ -96,4 +96,4 @@ jobs:
         run: python3 -B tests/test_krutrok_render_broker_queue.py -v
 
       - name: Krutrök GPU probe supervisor contract
-        run: python3 -B -m unittest discover -s tests -p krutrok_probe_supervisor_test.py -v
+        run: python3 -B -m unittest discover -s tests -p 'krutrok_probe*_test.py' -v

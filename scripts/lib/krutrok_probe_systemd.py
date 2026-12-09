@@ -1,0 +1,467 @@
+"""Bind the fixed accounting probe to one process and cgroup lifecycle.
+
+Only an owner-approved host coordinator may call this module. It provides no CLI,
+credential loading, deployment, or fallback for missing host or gateway evidence.
+"""
+from __future__ import annotations
+
+from configparser import ConfigParser, Error as ConfigError
+from contextlib import contextmanager
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+import re
+import secrets
+import select
+import shlex
+import signal
+import stat
+import subprocess
+import time
+from typing import Protocol
+
+from .accounted_host_io import PinnedDirectory, boottime_ns
+from .krutrok_probe_supervisor import HOST_STAGE, ID, RESERVE_NS, ProbeRefused, supervise_probe
+
+SERVICE = "krutrok-gpu-accounting.service"
+SLICE = "krrenderprobe.slice"
+SLICE_GROUP = f"/{SLICE}"
+SERVICE_GROUP = f"{SLICE_GROUP}/{SERVICE}"
+UNIT_DIR = "/etc/systemd/system"
+CGROUP_DIR = "/sys/fs/cgroup"
+PROBE = f"{HOST_STAGE}/probe"
+SUPERVISOR_STAGE = "/run/krutrok-gpu-supervisor"
+VERIFIER = f"{SUPERVISOR_STAGE}/verify-probe-cgroup"
+BLUEPRINT = f"{SUPERVISOR_STAGE}/{SERVICE}"
+TRANSIENT_FRAGMENT = f"/run/systemd/transient/{SERVICE}"
+ACTIVATION_PREFIX = "Krutrok accounting probe "
+SYSTEMD_RUN = "/usr/bin/systemd-run"
+SYSTEMCTL = "/usr/bin/systemctl"
+COMMAND_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "SYSTEMD_PAGER": "", "SYSTEMD_COLORS": "0"}
+PROPERTIES = (
+    "Id", "LoadState", "ActiveState", "SubState", "InvocationID", "ControlGroup", "Job",
+    "FragmentPath", "DropInPaths", "NeedDaemonReload", "Transient", "Description",
+)
+ARTIFACTS = (f"{UNIT_DIR}/{SLICE}", BLUEPRINT, PROBE, VERIFIER)
+SERVICE_SETTINGS = frozenset("""
+Type Slice ExecStart DynamicUser SupplementaryGroups TemporaryFileSystem BindReadOnlyPaths
+DevicePolicy DeviceAllow PrivateNetwork UnsetEnvironment IPAddressDeny SystemCallFilter
+NoNewPrivileges CapabilityBoundingSet AmbientCapabilities ProtectSystem ProtectHome PrivateTmp
+PrivateIPC ProtectKernelTunables ProtectKernelModules ProtectKernelLogs ProtectControlGroups
+RestrictNamespaces RestrictSUIDSGID LockPersonality UMask LimitCORE MemoryMax MemorySwapMax
+TasksMax CPUQuota CPUQuotaPeriodSec CPUWeight IOWeight OOMScoreAdjust OOMPolicy Restart
+TimeoutStartSec RuntimeMaxSec TimeoutStopSec KillMode
+""".split())
+PROBE_COMMAND = (
+    "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C", "HOME=/nonexistent",
+    "INVOCATION_ID=${INVOCATION_ID}", "VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json",
+    "VK_LOADER_LAYERS_DISABLE=~implicit~", PROBE,
+)
+
+
+@dataclass(frozen=True)
+class Identity:
+    device: int
+    inode: int
+
+    @classmethod
+    def from_stat(cls, metadata):
+        return cls(metadata.st_dev, metadata.st_ino)
+
+    def args(self):
+        return str(self.device), str(self.inode)
+
+
+@dataclass(frozen=True)
+class UnitState:
+    active: str
+    sub: str
+    invocation: str
+    group: str
+    job: str
+    pid: int
+    activation: str = ""
+
+    def idle(self):
+        return self.active in ("inactive", "failed") and self.pid == 0 and not self.job
+
+
+def parse_unit(raw: bytes, unit: str) -> UnitState:
+    fields = (*PROPERTIES, "MainPID") if unit == SERVICE else PROPERTIES
+    if unit not in (SLICE, SERVICE) or len(raw) > 4096:
+        raise ProbeRefused("unexpected systemd unit or status length")
+    properties = {}
+    for line in raw.decode("utf-8").splitlines():
+        name, separator, value = line.partition("=")
+        if not separator or name not in fields or name in properties:
+            raise ProbeRefused("unexpected or repeated systemd property")
+        properties[name] = value
+    if properties.keys() != set(fields):
+        raise ProbeRefused("missing required systemd properties")
+    identity = {"Id": unit, "DropInPaths": "", "NeedDaemonReload": "no"}
+    activation = ""
+    if unit == SLICE:
+        identity.update({"LoadState": "loaded", "FragmentPath": f"{UNIT_DIR}/{SLICE}", "Transient": "no"})
+    elif properties["LoadState"] == "not-found":
+        identity.update({"FragmentPath": "", "Transient": "no", "MainPID": "0", "ControlGroup": "",
+                         "Job": "", "InvocationID": "", "ActiveState": "inactive", "SubState": "dead"})
+    else:
+        identity.update({"LoadState": "loaded", "FragmentPath": TRANSIENT_FRAGMENT, "Transient": "yes"})
+        description = properties["Description"]
+        if not description.startswith(ACTIVATION_PREFIX):
+            raise ProbeRefused("unexpected transient probe description")
+        activation = description.removeprefix(ACTIVATION_PREFIX)
+        if ID.fullmatch(activation) is None:
+            raise ProbeRefused("invalid transient probe activation identity")
+    if any(properties[key] != value for key, value in identity.items()):
+        raise ProbeRefused("systemd did not load the approved slice or transient service")
+    invocation = properties["InvocationID"]
+    group = properties["ControlGroup"]
+    pid = properties.get("MainPID", "0")
+    if ((invocation and ID.fullmatch(invocation) is None)
+            or group not in ("", SERVICE_GROUP if unit == SERVICE else SLICE_GROUP)
+            or re.fullmatch(r"(?:0|[1-9][0-9]{0,9})", pid) is None or int(pid) >= 2**31):
+        raise ProbeRefused("systemd reported an invalid probe identity")
+    return UnitState(properties["ActiveState"], properties["SubState"], invocation,
+                     group, properties["Job"], int(pid), activation)
+
+
+
+
+def transient_argv(blueprint, activation):
+    if ID.fullmatch(activation) is None:
+        raise ProbeRefused("invalid probe activation identity")
+    config = ConfigParser(interpolation=None, delimiters=("=",), strict=True)
+    config.optionxform = str
+    try:
+        config.read_string(blueprint.decode("utf-8"))
+        service = dict(config["Service"])
+        if (set(config.sections()) != {"Unit", "Service"} or config.defaults()
+                or set(config["Unit"]) != {"Description"} or set(service) != SERVICE_SETTINGS
+                or service.pop("Type") != "exec" or service.pop("Slice") != SLICE
+                or tuple(shlex.split(service.pop("ExecStart"))) != PROBE_COMMAND
+                or any(not value or "\n" in value for key, value in service.items()
+                       if key not in ("AmbientCapabilities", "CapabilityBoundingSet"))):
+            raise ValueError("unexpected probe service policy")
+    except (ValueError, KeyError, ConfigError) as error:
+        raise ProbeRefused("invalid approved transient probe blueprint") from error
+    properties = [f"--property={key}={value}" for key, value in service.items()]
+    return [SYSTEMD_RUN, "--system", "--no-block", "--collect", "--service-type=exec",
+            f"--unit={SERVICE}", f"--slice={SLICE}", f"--description={ACTIVATION_PREFIX}{activation}",
+            *properties, "--", *PROBE_COMMAND]
+
+
+def parse_cgroup_receipt(raw, check):
+    fields = {"sliceDevice", "sliceInode"}
+    if check == "verify-prepared-service":
+        fields |= {"serviceDevice", "serviceInode", "mainPid"}
+    elif check not in ("capture-empty-slice", "verify-empty-slice"):
+        raise ProbeRefused("unexpected native cgroup check")
+    try:
+        body = json.loads(raw)
+        if (type(body) is not dict or set(body) != fields | {"check"} or body["check"] != check
+                or any(type(body[key]) is not int or not 0 <= body[key] < 2**64 for key in fields)
+                or (json.dumps(body, separators=(",", ":")) + "\n").encode("ascii") != raw):
+            raise ValueError("unexpected native receipt")
+        return body
+    except (ValueError, UnicodeError) as error:
+        raise ProbeRefused("invalid or unbound native cgroup receipt") from error
+
+
+@contextmanager
+def verified_file(path, digest):
+    """Fixed approved artifacts. Pass the inspected verifier FD to exec on Linux."""
+    if path not in ARTIFACTS or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        raise ProbeRefused("invalid approved probe artifact")
+    directory_name, name = os.path.split(path)
+    directory = PinnedDirectory(directory_name, private_target=False)
+    fd = None
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory.fd)
+        before = os.fstat(fd)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0 or before.st_nlink != 1
+                or before.st_mode & 0o7022 or not 0 < before.st_size <= 4 * 1024 * 1024):
+            raise ProbeRefused("probe artifact owner, mode or size is invalid")
+        with os.fdopen(os.dup(fd), "rb") as stream:
+            content = stream.read(before.st_size + 1)
+        after = os.fstat(fd)
+        named = os.stat(name, dir_fd=directory.fd, follow_symlinks=False)
+        directory.check()
+        if (len(content) != before.st_size or hashlib.sha256(content).hexdigest() != digest
+                or (before.st_dev, before.st_ino, before.st_size, before.st_ctime_ns)
+                != (after.st_dev, after.st_ino, after.st_size, after.st_ctime_ns)
+                or Identity.from_stat(named) != Identity.from_stat(after)):
+            raise ProbeRefused("probe artifact does not match the approved digest")
+        yield fd, Identity.from_stat(after), content
+    finally:
+        if fd is not None:
+            os.close(fd)
+        directory.close()
+
+
+class LinuxProbeIO:
+    def __init__(self, digests):
+        if set(digests) != set(ARTIFACTS):
+            raise ProbeRefused("missing exact probe artifact digests")
+        self.digests = dict(digests)
+        self.deadline = None
+
+    @contextmanager
+    def until(self, deadline):
+        previous = self.deadline
+        self.deadline = deadline if previous is None else min(previous, deadline)
+        try:
+            yield
+        finally:
+            self.deadline = previous
+
+    def command(self, argv, *, pass_fds=()):
+        timeout = 1.5
+        if self.deadline is not None:
+            timeout = min(timeout, (self.deadline - self.clock()) / 1e9)
+        if timeout <= 0:
+            raise ProbeRefused("fixed command budget expired")
+        try:
+            result = subprocess.run(argv, env=COMMAND_ENV, cwd="/", stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+                                    timeout=timeout, pass_fds=pass_fds)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ProbeRefused("fixed systemd or cgroup command was not acknowledged") from error
+        if self.deadline is not None and self.clock() >= self.deadline:
+            raise ProbeRefused("fixed command acknowledgement arrived after the deadline")
+        if len(result.stdout) > 4096:
+            raise ProbeRefused("fixed command returned excess output")
+        return result.stdout
+
+    def state(self, unit):
+        if unit not in (SLICE, SERVICE):
+            raise ProbeRefused("unexpected systemd unit")
+        fields = (*PROPERTIES, "MainPID") if unit == SERVICE else PROPERTIES
+        return parse_unit(self.command([SYSTEMCTL, "show", "--no-pager", "--all",
+                                       "--property=" + ",".join(fields), "--", unit]), unit)
+
+    def artifacts(self):
+        identities = {}
+        for path in ARTIFACTS:
+            with verified_file(path, self.digests[path]) as (_, identity, _):
+                identities[path] = identity
+        return identities
+
+    def start(self, activation):
+        with verified_file(BLUEPRINT, self.digests[BLUEPRINT]) as (_, _, blueprint):
+            self.command(transient_argv(blueprint, activation))
+
+    def verifier(self, check, *args):
+        with verified_file(VERIFIER, self.digests[VERIFIER]) as (fd, _, _):
+            raw = self.command([f"/proc/self/fd/{fd}", check, *args], pass_fds=(fd,))
+        return parse_cgroup_receipt(raw, check)
+
+    def cgroup(self, group):
+        if group not in (SLICE_GROUP, SERVICE_GROUP):
+            raise ProbeRefused("unexpected cgroup path")
+        directory = PinnedDirectory(CGROUP_DIR + group, private_target=False)
+        try:
+            return Identity.from_stat(os.fstat(directory.fd))
+        finally:
+            directory.close()
+
+    @staticmethod
+    def pin(pid):
+        return os.pidfd_open(pid)
+
+    @staticmethod
+    def alive(fd):
+        poll = select.poll()
+        poll.register(fd, select.POLLIN)
+        return not poll.poll(0)
+
+    @staticmethod
+    def executable(pid):
+        return Identity.from_stat(os.stat(f"/proc/{pid}/exe"))
+
+    @staticmethod
+    def kill(fd):
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+        except ProcessLookupError:
+            pass  # The descriptor's process already exited. The cgroup check is still required.
+
+    close = staticmethod(os.close)
+    clock = staticmethod(boottime_ns)
+    sleep = staticmethod(time.sleep)
+
+
+@dataclass(frozen=True)
+class PreparedProbe:
+    invocation: str
+    pid: int
+    pidfd: int
+    cgroup: Identity
+
+
+class ProtectedProbeHost(Protocol):
+    def verify_window_and_host(self) -> None: ...
+    def verify_effective_isolation(self, process: PreparedProbe) -> None: ...
+    def verify_owned_window(self) -> None: ...
+    def observe_probe(self, invocation: str) -> object: ...
+    def verify_restoration(self) -> None: ...
+    def release_window_and_verify(self) -> None: ...
+
+
+class SystemdProbeOperations:
+    def __init__(self, io, host: ProtectedProbeHost, deadline_ns):
+        self.io, self.host, self.deadline_ns = io, host, deadline_ns
+        self.original_service = None
+        self.original_slice = None
+        self.approved_files = None
+        self.slice = None
+        self.activation = None
+        self.service_uncertain = False
+        self.process = None
+
+    def verify_window_and_host(self):
+        self.host.verify_window_and_host()
+        self.approved_files = self.io.artifacts()
+        service = self.io.state(SERVICE)
+        parent = self.io.state(SLICE)
+        if service != UnitState("inactive", "dead", "", "", "", 0) or not self._active_slice():
+            raise ProbeRefused("probe requires an unclaimed service name and the prepared slice")
+        self.original_service, self.original_slice = service, parent
+
+    def _wait(self, check, deadline):
+        while self.io.clock() < deadline:
+            answer = check()
+            if self.io.clock() >= deadline:
+                break
+            if answer is not None:
+                return answer
+            self.io.sleep(0.025)
+        raise ProbeRefused("fixed systemd state was not proven within its budget")
+
+    def _active_slice(self):
+        state = self.io.state(SLICE)
+        if state.active == "active" and state.group == SLICE_GROUP and not state.job:
+            return state
+        return None
+
+    def prepare_unit(self):
+        start_deadline = min(self.deadline_ns - RESERVE_NS, self.io.clock() + 4_000_000_000)
+        with self.io.until(start_deadline):
+            if (self.io.artifacts() != self.approved_files or self.io.state(SERVICE) != self.original_service
+                    or self.io.state(SLICE) != self.original_slice or self.io.clock() >= start_deadline):
+                raise ProbeRefused("systemd state changed or prepare budget expired")
+            evidence = self.io.verifier("capture-empty-slice")
+            candidate = self.io.cgroup(SLICE_GROUP)
+            if evidence != {"check": "capture-empty-slice", "sliceDevice": candidate.device, "sliceInode": candidate.inode}:
+                raise ProbeRefused("captured cgroup slice did not match the live directory")
+            self.slice = candidate
+            if self.io.state(SERVICE) != self.original_service or self.io.clock() >= start_deadline:
+                raise ProbeRefused("approved systemd prepare state changed or expired")
+            self.activation = secrets.token_hex(16)
+            self.service_uncertain = True
+            self.io.start(self.activation)
+            self.service_uncertain = False
+            self.process = self._wait(self._pin_waiting_process, start_deadline)
+            return self.process.invocation
+
+    def _pin_waiting_process(self):
+        state = self.io.state(SERVICE)
+        if state.active != "active" or state.sub != "running" or state.job or not state.invocation:
+            return None
+        if state.activation != self.activation or state.group != SERVICE_GROUP or state.pid < 2:
+            raise ProbeRefused("unexpected prepared probe invocation")
+        fd = self.io.pin(state.pid)
+        keep = False
+        try:
+            if not self.io.alive(fd) or self.io.executable(state.pid) != self.approved_files[PROBE]:
+                return None  # Type=exec can report /usr/bin/env before it execs the staged probe.
+            if self.io.state(SERVICE) != state or not self.io.alive(fd):
+                raise ProbeRefused("probe identity changed during process pinning")
+            cgroup = self.io.cgroup(SERVICE_GROUP)
+            self.process = PreparedProbe(state.invocation, state.pid, fd, cgroup)
+            keep = True
+            return self.process
+        finally:
+            if not keep:
+                self.io.close(fd)
+
+    def _receipt(self, check):
+        return {"check": check, "sliceDevice": self.slice.device, "sliceInode": self.slice.inode}
+
+    def _still_prepared(self, process):
+        state = self.io.state(SERVICE)
+        if (state != UnitState("active", "running", process.invocation, SERVICE_GROUP, "", process.pid, self.activation)
+                or not self.io.alive(process.pidfd) or self.io.executable(process.pid) != self.approved_files[PROBE]
+                or self.io.cgroup(SERVICE_GROUP) != process.cgroup or self.io.cgroup(SLICE_GROUP) != self.slice):
+            raise ProbeRefused("prepared probe no longer matches its pinned invocation and cgroups")
+
+    def verify_prepared_unit(self, invocation):
+        process = self.process
+        if process is None or process.invocation != invocation:
+            raise ProbeRefused("unbound invocation cannot be released")
+        with self.io.until(self.deadline_ns - RESERVE_NS):
+            self._still_prepared(process)
+            expected = self._receipt("verify-prepared-service") | {
+                "serviceDevice": process.cgroup.device, "serviceInode": process.cgroup.inode, "mainPid": process.pid,
+            }
+            if self.io.verifier("verify-prepared-service", *self.slice.args(), *process.cgroup.args(), str(process.pid)) != expected:
+                raise ProbeRefused("prepared cgroup receipt did not match the supervised process")
+            self.host.verify_effective_isolation(process)
+            if self.io.artifacts() != self.approved_files:
+                raise ProbeRefused("approved artifacts changed while the probe was prepared")
+            self._still_prepared(process)
+            self.host.verify_owned_window()
+
+    def observe_probe(self, invocation):
+        return self.host.observe_probe(invocation)
+
+    def _service_idle(self):
+        state = self.io.state(SERVICE)
+        if ((state.activation and state.activation != self.activation)
+                or (self.process is not None and state.invocation not in ("", self.process.invocation))):
+            raise ProbeRefused("foreign invocation appeared during cleanup")
+        return state if state.idle() else None
+
+    def stop_and_verify_empty(self, invocation):
+        if self.service_uncertain:
+            raise ProbeRefused("unacknowledged systemd start requires independent recovery")
+        process = self.process
+        if invocation is not None and (process is None or process.invocation != invocation):
+            raise ProbeRefused("refusing to stop an unowned invocation")
+        if process is not None and self.io.alive(process.pidfd):
+            self.io.kill(process.pidfd)  # Bound descriptor, never a PID number or a foreign job.
+        deadline = min(self.deadline_ns, self.io.clock() + 3_000_000_000)
+        with self.io.until(deadline):
+            if self.slice is None:
+                if (self.io.state(SERVICE) != self.original_service or self.io.state(SLICE) != self.original_slice
+                        or self.io.clock() >= deadline):
+                    raise ProbeRefused("cleanup has no captured slice or unchanged baseline")
+                return
+            self._wait(self._service_idle, deadline)
+            if ((process is not None and self.io.alive(process.pidfd))
+                    or self.io.verifier("verify-empty-slice", *self.slice.args()) != self._receipt("verify-empty-slice")
+                    or self._service_idle() is None or self.io.clock() >= deadline):
+                raise ProbeRefused("the bound process and slice were not proved empty within the stop budget")
+
+    def verify_restoration(self):
+        self.host.verify_restoration()
+
+    def release_window_and_verify(self):
+        self.host.release_window_and_verify()
+
+    def close(self):
+        if self.process is not None:
+            self.io.close(self.process.pidfd)
+            self.process = None
+
+
+def run_systemd_probe(host: ProtectedProbeHost, gate, *, digests, run_id, deadline_ns):
+    """Trusted entry from the approved host coordinator, with no arbitrary commands or paths."""
+    if os.geteuid() != 0:
+        raise ProbeRefused("the fixed systemd probe requires its privileged supervisor")
+    operations = SystemdProbeOperations(LinuxProbeIO(digests), host, deadline_ns)
+    try:
+        return supervise_probe(operations, gate, run_id=run_id, deadline_ns=deadline_ns)
+    finally:
+        operations.close()
