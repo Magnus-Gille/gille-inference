@@ -116,7 +116,10 @@ npx tsx scripts/evaluate-model.ts --evaluation-id manual-eval-qwen4-27b-<yyyymmd
 
 Then the real run per [`model-evaluation-runbook.md`](./model-evaluation-runbook.md). Also run one
 short release canary of the exact serving profile (text, thinking off per request, image if
-multimodal, MTP acceptance) under the GPU lease.
+multimodal, MTP acceptance) under the GPU lease. **Blocked until `INFER-563`:** a lease-only
+canary does not exclude admitted traffic; do not run it until it runs inside a verified exclusive
+maintenance window held through cleanup and residency restoration
+([ADR-010](./adr-010-m5-host-security-ownership.md)).
 
 ## 6. Customer release
 
@@ -130,6 +133,9 @@ multimodal, MTP acceptance) under the GPU lease.
 4. Owner-confirmed roster transaction:
    `tsx scripts/promote-manual.ts --key qwen4-27b --spec <reviewed private spec> --dry-run`, then
    without `--dry-run` with `PROMOTE_MAX_SERVED` set to the current roster size plus one.
+   **Blocked until `INFER-563`:** the live (non-dry-run) step restarts llama-swap without a verified
+   drain and admission fence; do not run it until reconciled
+   ([ADR-010](./adr-010-m5-host-security-ownership.md)). The dry run remains allowed.
 5. Owner-confirmed gateway deploy with `scripts/deploy-gateway.sh deploy <accepted-full-sha>`, then
    authenticated private and public edge canaries against the new ID and a tested rollback.
 
