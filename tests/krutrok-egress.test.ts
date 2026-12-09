@@ -65,7 +65,8 @@ case $1 in
   restart) touch "$STUB_STATE/active.$2"; nft -f "$KRUTROK_EGRESS_PREFIX/etc/krutrok-egress/egress.nft" ;;
   is-enabled) [ "$2" = --quiet ] && shift; [ -f "$STUB_STATE/enabled.$2" ] ;;
   is-active) [ "$2" = --quiet ] && shift; [ -f "$STUB_STATE/active.$2" ] ;;
-  stop) shift; for u; do rm -f "$STUB_STATE/active.$u"; done ;;
+  stop) shift; for u; do rm -f "$STUB_STATE/active.$u"; echo "stop $u" >>"$STUB_STATE/log"; done ;;
+  list-units) for u in \${STUB_SCOPES:-}; do echo "$u loaded active running x"; done ;;
   disable) shift; for u; do rm -f "$STUB_STATE/enabled.$u" "$STUB_STATE/active.$u"; done ;;
   *) echo "systemctl stub: $*" >&2; exit 2 ;;
 esac
@@ -188,6 +189,13 @@ describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", () => {
     expect(existsSync(join(etc(), "verified"))).toBe(true);
   });
 
+  it("refuses an account with subordinate IDs", () => {
+    writeFileSync(join(prefix, "etc/subuid"), "krutrok:100000:65536\n");
+    const r = run("install");
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("subordinate IDs");
+  });
+
   it("refuses a resolver that is not a local stub", () => {
     writeFileSync(join(dir, "resolv.conf"), "nameserver 10.0.0.1\n");
     const r = run("install");
@@ -218,7 +226,9 @@ describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", () => {
     expect(spawnSync(gate, [], { env: { ...env, STUB_UID: "1003" } }).status).not.toBe(0);
     writeFileSync(join(prefix, "etc/nftables.conf"), "flush ruleset\ntable inet filter {\n}\n");
     expect(spawnSync(gate, [], { env }).status).not.toBe(0);
-    writeFileSync(join(prefix, "etc/nftables.conf"), `flush ruleset\ntable inet filter {\n}\ninclude "${join(etc(), "egress.nft")}"\n`);
+    writeFileSync(join(prefix, "etc/nftables.conf"), `flush ruleset\ninclude "${join(etc(), "egress.nft")}"\nflush ruleset\n`);
+    expect(spawnSync(gate, [], { env }).status).not.toBe(0);
+    writeFileSync(join(prefix, "etc/nftables.conf"), `flush ruleset\ntable inet filter {\n}\ninclude "${join(etc(), "egress.nft")}"\n# end\n`);
     expect(spawnSync(gate, [], { env }).status).toBe(0);
     rmSync(join(etc(), "verified"));
     expect(spawnSync(gate, [], { env }).status).not.toBe(0);
@@ -236,6 +246,9 @@ describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", () => {
     expect(held.status).toBe(0);
     expect(existsSync(join(etc(), "verified"))).toBe(true);
     expect(spawnSync(watchdog, [], { env }).status).toBe(0);
+    // A session scope whose launcher is gone is stopped; the probe stub has no such launcher.
+    expect(spawnSync(watchdog, [], { env: { ...env, STUB_SCOPES: "krutrok-session-999999999.scope" } }).status).toBe(0);
+    expect(readFileSync(join(state, "log"), "utf8")).toContain("stop krutrok-session-999999999.scope");
     expect(spawnSync(watchdog, [], { env: { ...env, STUB_EXTRA_ROUTE: "203.0.113.0/24 dev wg0" } }).status).toBe(1);
     expect(existsSync(join(etc(), "verified"))).toBe(false);
     // The condition going away does not reopen admission.

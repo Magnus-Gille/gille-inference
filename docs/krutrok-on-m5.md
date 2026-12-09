@@ -63,8 +63,10 @@ The policy is kept true over time, not only at install:
   is no moment without the rule. Stopping or restarting `nftables.service` (whose stop flushes the
   ruleset) stops this unit first, and stopping it kills every process running as `krutrok`.
   Stopping it never deletes the table.
-- `krutrok` must have no crontab and no lingering user manager, so nothing runs as `krutrok`
-  outside a session the owner started.
+- `krutrok` must have no crontab, no lingering user manager and no subordinate UIDs or GIDs in
+  `/etc/subuid` or `/etc/subgid` (otherwise a user namespace could open sockets under UIDs the
+  rules do not match). Remove them with `sudo usermod --del-subuids <range> --del-subgids <range>
+  krutrok` (the ranges are in those files).
 - `/etc/krutrok-egress/verified` is the admission marker. Install removes it first and writes it
   last, after the policy, the units and the timer are all verified; `remove` removes it first.
 - `/etc/krutrok-egress/lock` (root only, `0600`, so no other account can hold it) serialises
@@ -75,7 +77,7 @@ The policy is kept true over time, not only at install:
   present, `krutrok` still has the UID the rules were verified for, the live table is exactly the
   listing recorded right after the install (rules, order, user, DNS exceptions), the resolvers
   and default gateways are still the ones the rules were generated for, the `nftables.conf`
-  include is in place, every IPv4 route other than the default lies inside a refused range, and
+  include is the last statement of that file, every IPv4 route other than the default lies inside a refused range, and
   `krutrok` is in no group besides `krutrok` and `users` and has no sudo rule, crontab or linger.
 - `krutrok-egress-check.timer` runs `/usr/local/sbin/krutrok-egress-watchdog` every 2 minutes.
   If the gate fails, it closes admission (removes the marker), stops every session scope in
@@ -103,9 +105,12 @@ The policy is kept true over time, not only at install:
   behind systemd's back leaves the backend, the gateway and the LAN unreachable from a session.
   Claude starts through `setpriv --reset-env` (no PAM session that could move it out of the scope,
   no login shell, a fresh environment) in `krutrok`'s home, never in the caller's directory. When
-  Claude exits, the launcher stops the scope, so background work it started ends too. Install
+  Claude exits, or the terminal closes, the launcher stops the scope, so background work it
+  started ends too; if the launcher is killed outright, the watchdog stops any session scope whose
+  launcher (the pid in the scope's name) is gone. Install
   proves both properties on the host: a probe that demonstrably runs inside a filtered scope is
-  refused the backend as root while the same probe in an unfiltered scope connects, and a process
+  refused the backend as root (an EPERM or a dropped connection that times out) while the same
+  probe in an unfiltered scope connects, and a process
   started the launcher's way stays in its scope.
 
 Remaining risk, accepted: only root can flush the ruleset outside systemd. If that happens, the
@@ -113,7 +118,10 @@ nft rules are gone until the next watchdog tick (at most about 2 minutes), which
 admission and stops all `krutrok` work. In that window a session keeps its scope filter, which
 refuses the backend (bound to `127.0.0.1`), the gateway (tailnet address) and private ranges, but
 cannot restrict ports, so services listening on all addresses are reachable through the resolver
-stub address. If the UID of `krutrok` is reassigned, the watchdog stops only the session scopes,
+stub address. Every process of `krutrok`, however it was started (for example over SSH, if the
+account had a key), is subject to the nft rules; the watchdog kills processes outside a session
+scope at its next tick, so launcher-only admission is enforced by that periodic cleanup, not
+before such a process starts. If the UID of `krutrok` is reassigned, the watchdog stops only the session scopes,
 never another account's processes.
 
 What the boundary is, and what it is not: the security boundary is the `krutrok` UID itself (no

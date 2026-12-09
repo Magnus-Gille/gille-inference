@@ -52,6 +52,7 @@ MANAGED_D=$P/etc/claude-code/managed-settings.d
 NFTCONF=$P/etc/nftables.conf
 LINGER=$P/var/lib/systemd/linger/krutrok
 CRONTAB=$P/var/spool/cron/crontabs/krutrok
+SUBID_FILES="$P/etc/subuid $P/etc/subgid"
 RESOLV=${KRUTROK_RESOLV_CONF:-/etc/resolv.conf}
 GATEWAY_PORT=${GATEWAY_PORT:-8080}
 BACKEND_PORT=${BACKEND_PORT:-8091}
@@ -142,7 +143,8 @@ want=\$(awk '\$1 == "nameserver" {print \$2}' $RESOLV | sort -u)
 gws=\$(ip -4 route show default | awk '{g = d = ""; for (i = 1; i < NF; i++) { if (\$i == "via") g = \$(i + 1); if (\$i == "dev") d = \$(i + 1) }; print g, d}' | sort -u)
 [ "\$gws" = "\$(cat $ETC/gateways.txt)" ] || fail "default gateways changed; re-run install.sh install"
 if [ -e $NFTCONF ]; then
-  grep -qxF 'include "$ETC/egress.nft"' $NFTCONF || fail "$NFTCONF lacks the krutrok include"
+  last=\$(grep -Ev '^[[:space:]]*(#|\$)' $NFTCONF | tail -n1)
+  [ "\$last" = 'include "$ETC/egress.nft"' ] || fail "the krutrok include is not the last statement of $NFTCONF"
 fi
 groups=\$(id -nG $USER_NAME) || fail "cannot read the groups of $USER_NAME"
 for g in \$groups; do
@@ -152,6 +154,9 @@ sudo_out=\$(sudo -n -l -U $USER_NAME 2>&1) || true
 grep -q 'is not allowed to run sudo' <<<"\$sudo_out" || fail "$USER_NAME has a sudo rule"
 [ ! -e $LINGER ] || fail "$USER_NAME has a lingering user manager"
 [ ! -e $CRONTAB ] || fail "$USER_NAME has a crontab"
+for f in $SUBID_FILES; do
+  [ ! -e "\$f" ] || ! grep -Eq "^($USER_NAME|\$(id -u $USER_NAME)):" "\$f" || fail "$USER_NAME has subordinate IDs in \$f"
+done
 routes=\$(ip -4 route show table all) || fail "cannot list routes"
 python3 -I -c '
 import ipaddress, sys
@@ -226,6 +231,11 @@ setpriv --reuid=$USER_NAME --regid=$USER_NAME --init-groups --reset-env -- cat $
 unit=krutrok-session-\$\$
 rc=0
 cd /
+# A closed terminal or a signal still ends the session; if this launcher dies anyway, the
+# watchdog stops any session scope whose launcher (named by the scope's pid) is gone.
+trap 'systemctl stop "\$unit.scope" 2>/dev/null; exit 129' HUP
+trap 'systemctl stop "\$unit.scope" 2>/dev/null; exit 143' TERM
+trap 'systemctl stop "\$unit.scope" 2>/dev/null; exit 130' INT
 systemd-run --scope --quiet --slice=$SLICE --unit="\$unit" \\
   -p Requisite=krutrok-egress.service -p BindsTo=krutrok-egress.service -p After=krutrok-egress.service \\
   -p Requisite=krutrok-egress-check.timer -p BindsTo=krutrok-egress-check.timer \\
@@ -266,6 +276,11 @@ stop_all() {
 exec 9<$ETC/lock || stop_all "lock file missing"
 flock -s -n 9 || exit 0
 $GATE || stop_all "egress gate failed"
+for scope in \$(systemctl list-units --plain --no-legend --all 'krutrok-session-*.scope' | awk '{print \$1}'); do
+  owner=\${scope#krutrok-session-}; owner=\${owner%.scope}
+  if [[ \$owner =~ ^[0-9]+\$ ]] && tr '\\0' ' ' <$PROC/\$owner/cmdline 2>/dev/null | grep -qF '$LAUNCHER'; then continue; fi
+  systemctl stop "\$scope" && echo "krutrok watchdog: stopped \$scope (its launcher is gone)" >&2
+done
 for pid in \$(pgrep -u "\$uid"); do
   grep -Eqx '0::/$SLICE/krutrok-session-(probe-)?[0-9]+\\.scope' $PROC/\$pid/cgroup 2>/dev/null && continue
   kill -KILL "\$pid" 2>/dev/null && echo "krutrok watchdog: killed process \$pid outside a session" >&2
@@ -337,6 +352,13 @@ account_preflight() {
   grep -q 'is not allowed to run sudo' <<<"$sudo_out" || die "$USER_NAME has a sudo rule"
   ! sudo test -e "$LINGER" || die "$USER_NAME has a lingering user manager (loginctl disable-linger $USER_NAME)"
   ! sudo test -e "$CRONTAB" || die "$USER_NAME has a crontab (crontab -r -u $USER_NAME)"
+  # Subordinate IDs would let user namespaces open sockets under UIDs the rules do not match.
+  local f
+  for f in $SUBID_FILES; do
+    if sudo test -e "$f" && sudo grep -Eq "^($USER_NAME|$(id -u "$USER_NAME")):" "$f"; then
+      die "$USER_NAME has subordinate IDs in $f (usermod --del-subuids/--del-subgids, see the runbook)"
+    fi
+  done
 }
 
 lock_exclusive() {  # held until this script exits; the launcher holds it shared for a whole session
@@ -428,11 +450,14 @@ check_session_scope() {
   out=$(scope_probe control) || true
   grep -q "probe connected" <<<"$out" || die "INCONCLUSIVE: control probe did not reach the backend: $out"
   # The scope's BPF filter alone must refuse the backend: root is not subject to the nft rules.
-  out=$(scope_probe filtered) || true
+  local rc=0
+  out=$(scope_probe filtered) || rc=$?
   grep -q "probe started in 0::/$SLICE/krutrok-session-probe-" <<<"$out" \
     || die "INCONCLUSIVE: the filtered probe did not start in its scope: $out"
   ! grep -q "probe connected" <<<"$out" || die "the session scope's address filter does not refuse the model backend"
-  grep -q 'Operation not permitted' <<<"$out" || die "INCONCLUSIVE: filtered probe failed otherwise: $out"
+  # The filter either fails the connect with EPERM or drops the SYN until timeout (exit 124).
+  grep -q 'Operation not permitted' <<<"$out" || [ "$rc" = 124 ] \
+    || die "INCONCLUSIVE: filtered probe failed otherwise (rc=$rc): $out"
   # A process started the launcher's way stays in its session scope (no PAM session moves it).
   out=$(sudo systemd-run --scope --quiet --slice="$SLICE" --unit="krutrok-session-probe-$$" \
     setpriv --reuid="$USER_NAME" --regid="$USER_NAME" --init-groups --reset-env -- cat /proc/self/cgroup) \
