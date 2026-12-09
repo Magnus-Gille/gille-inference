@@ -444,6 +444,18 @@ describe("runGateB round-2 safety", () => {
     expect(out.safeToRelease).toBe(false);
   });
 
+  it("losing the window during recovery is a recorded safety stop and blocks the release", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "p"], budgeted: new Set(["p"]), big: [] });
+    for (const t of [31_050, 31_990]) {
+      const host = fakeHost({ windowErrorAt: t }, ["p"]);
+      const out = await run(plan, host, "p");
+      expect(out.results).toHaveLength(1);
+      expect(out.safetyStop).toBe(true);
+      expect(out.aborted).toMatch(/maintenance window/);
+      expect(out.safeToRelease).toBe(false);
+    }
+  });
+
   it("errors are reduced to content-free text and bounded in time", async () => {
     expect(errorText(new TypeError("Invalid header value: Bearer s3cret"))).toBe("TypeError");
     expect(errorText(Object.assign(new Error("x"), { code: "ECONNREFUSED" }))).toBe("Error ECONNREFUSED");

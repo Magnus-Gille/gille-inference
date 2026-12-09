@@ -394,6 +394,7 @@ async function main(): Promise<void> {
   let closed = false;
   // Computed immediately before opening, so a slow start can never push the window past its end.
   const ttlSeconds = windowTtlSeconds(Date.now(), windowEnd);
+  writeFileSync(join(outDir, "window-request.json"), `${JSON.stringify({ requestedAt: new Date().toISOString(), ttlSeconds, drainTimeoutSeconds: DRAIN_TIMEOUT_S, windowEnd: windowEndRaw }, null, 2)}\n`, { mode: 0o600 });
   /** Recovery must be done this long before the approved end, whatever the server reports. */
   const recoveryEndCap = windowEnd - (END_MARGIN_S + CLOSE_MARGIN_S) * 1000;
   try {

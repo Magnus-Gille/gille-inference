@@ -226,12 +226,15 @@ class Watch {
   private readonly samples: HostSample[] = [];
   private loops: Array<Promise<void>> = [];
   violation: string | null = null;
+  /** Latched separately from `violation`, so a later window failure is never hidden by an earlier stop. */
+  windowFailed = false;
   onViolation: (reason: string) => void = () => {};
+  /** Set once the run has its protected-unit baseline; the unit loop waits for it. */
+  protectedBefore: ProtectedUnitState[] | null = null;
 
   constructor(
     private readonly deps: GateBDeps,
     private readonly oomStart: number,
-    private readonly protectedBefore: ProtectedUnitState[],
   ) {}
 
   start(signal: AbortSignal): void {
@@ -264,10 +267,12 @@ class Watch {
           await within(this.deps.checkWindow(signal), 6_000, "the window check");
         } catch (err) {
           if (signal.aborted) return;
+          this.windowFailed = true;
           throw new GateBAbort(`the exclusive maintenance window could not be proved: ${errorText(err)}`);
         }
       }),
       every(10_000, async () => {
+        if (this.protectedBefore === null) return;
         if (!sameProtected(this.protectedBefore, await within(this.deps.readProtected(), 30_000, "the protected-unit scan"))) {
           throw new GateBAbort("a protected service changed (state, PID, restarts or memory limits)");
         }
@@ -328,6 +333,8 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
   const startedAt = deps.now();
   /** Once the window cannot be proved, no further backend request of any kind is sent. */
   let windowLost = false;
+  let watchRef: { windowFailed: boolean } | null = null;
+  const lost = (): boolean => windowLost || watchRef?.windowFailed === true;
   const results: LoadResult[] = [];
   let aborted: string | null = null;
   let safetyStop = false;
@@ -347,36 +354,41 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
   if (plan.loads + (options.prior === null ? 0 : 1) > GATE_B_LIMITS.maxLoads) {
     return early({ aborted: "the plan plus restoration exceeds the load ceiling", safetyStop: false, safeToRelease: true });
   }
-  let protectedBefore: ProtectedUnitState[];
+  // The host sampler starts first, so no dip between the preflight reads escapes the stop rules.
   let first: HostSample;
   try {
-    protectedBefore = await within(deps.readProtected(), 30_000, "the protected-unit scan");
     first = await within(deps.readSample(), 2_000, "a host sample");
   } catch (err) {
     return early({ aborted: `preflight failed: ${errorText(err)}` });
   }
   const oomBaseline = options.baseline?.oomKill ?? first.oomKill;
+  if (first.oomKill === null || oomBaseline === null) return early({ aborted: "oom_kill counter unreadable before start" });
+  const oomBefore = oomBaseline;
+  const watch = new Watch(deps, oomBefore);
+  watchRef = watch;
+  watch.onViolation = (reason) => stop(reason, true);
+  const watchStop = new AbortController();
+  watch.start(watchStop.signal);
+  const refuse = async (reason: string, extra: Partial<GateBOutcome> = {}): Promise<GateBOutcome> => {
+    watchStop.abort();
+    await watch.stop(10_000);
+    return early({ aborted: reason, oomBefore, ...extra });
+  };
+  let protectedBefore: ProtectedUnitState[];
+  try {
+    protectedBefore = await within(deps.readProtected(), 30_000, "the protected-unit scan");
+  } catch (err) {
+    return refuse(`preflight failed: ${errorText(err)}`);
+  }
+  watch.protectedBefore = protectedBefore;
   const hostProblem =
     protectedBefore.some((u) => u.activeState !== "active") ? "a protected service is not active"
     : options.baseline !== undefined && !sameProtected(options.baseline.protectedUnits, protectedBefore) ? "a protected service changed while the window opened"
-    : first.oomKill === null || oomBaseline === null ? "oom_kill counter unreadable before start"
     : first.oomKill > oomBaseline ? "oom_kill counter increased while the window opened"
     : first.usableBytes < GATE_B_LIMITS.minUsableBytes ? "usable memory is below 8 GiB before start"
     : null;
-  if (hostProblem !== null) {
-    return early({ aborted: hostProblem, protectedBefore, oomBefore: first.oomKill });
-  }
-  const oomBefore = oomBaseline!;
+  if (hostProblem !== null) return refuse(hostProblem, { protectedBefore });
 
-  // The watch starts before the remaining asynchronous preflight, so nothing between here and the
-  // first mutation escapes the stop rules.
-  const watch = new Watch(deps, oomBefore, protectedBefore);
-  watch.onViolation = (reason) => {
-    if (/maintenance window/.test(reason)) windowLost = true;
-    stop(reason, true);
-  };
-  const watchStop = new AbortController();
-  watch.start(watchStop.signal);
   let openingProblem: string | null = null;
   try {
     const openingRows = await deps.running(signal);
@@ -388,11 +400,7 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
     openingProblem ??= `preflight failed: ${errorText(err)}`;
   }
   openingProblem ??= watch.violation;
-  if (openingProblem !== null) {
-    watchStop.abort();
-    await watch.stop(10_000);
-    return early({ aborted: openingProblem, protectedBefore, oomBefore });
-  }
+  if (openingProblem !== null) return refuse(openingProblem, { protectedBefore });
 
   const overall = setTimeout(() => stop("the 3 hour window ceiling was reached", false), Math.max(0, GATE_B_LIMITS.maxWindowMs - (deps.now() - startedAt)));
   (overall as { unref?: () => void }).unref?.();
@@ -411,7 +419,7 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
     if (rows.some((r) => r.state !== "ready")) throw new GateBAbort("a resident model is not ready");
   };
   const expectExactly = async (expected: ReadonlySet<string>, s: AbortSignal): Promise<void> => {
-    if (windowLost) throw new GateBAbort("the exclusive maintenance window was lost earlier");
+    if (lost()) throw new GateBAbort("the exclusive maintenance window was lost earlier");
     checkRows(await deps.running(s), expected);
   };
 
@@ -427,7 +435,7 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
       throw new GateBAbort(`the protected units could not be read: ${errorText(err)}`);
     }
     if (!sameProtected(protectedBefore, units)) throw new GateBAbort("a protected service changed (state, PID, restarts or memory limits)");
-    if (windowLost) throw new GateBAbort("the exclusive maintenance window was lost earlier");
+    if (lost()) throw new GateBAbort("the exclusive maintenance window was lost earlier");
     try {
       await within(deps.checkWindow(s), 6_000, "the window check");
     } catch (err) {
@@ -557,7 +565,7 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
   const opening = new Set(options.prior === null ? [] : [options.prior]);
   recovery.attempted = true;
   try {
-    if (windowLost) throw new GateBAbort("the window was lost; no backend request was sent after that");
+    if (lost()) throw new GateBAbort("the window was lost; no backend request was sent after that");
     if (remaining() <= 0) throw new GateBAbort("no time left before the recovery deadline");
     // Only rows the run can explain may be unloaded; anything else is left for the owner.
     const rows = await within(deps.running(bounded(10_000)), Math.max(0, Math.min(10_000, remaining())), "reading residency");
@@ -567,7 +575,8 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
       aborted ??= "llama-swap holds a model the run cannot explain";
       throw new GateBAbort("unexplained residency; nothing was unloaded");
     }
-    const alreadyOpening = inFlight === null && rows.length === opening.size
+    // A load still marked in flight counts only if it is the prior model itself, now ready.
+    const alreadyOpening = (inFlight === null || opening.has(inFlight)) && rows.length === opening.size
       && rows.every((r) => opening.has(r.model) && r.state === "ready");
     if (!alreadyOpening) {
       // An already-correct opening residency is preserved; otherwise unload, then reload the prior.
@@ -585,7 +594,12 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
       resident = new Set(opening);
     }
   } catch (err) {
-    recovery.error = errorText(recoveryAbort.signal.aborted ? recoveryAbort.signal.reason : err);
+    const cause = recoveryAbort.signal.aborted ? recoveryAbort.signal.reason : err;
+    recovery.error = errorText(cause);
+    if (cause instanceof GateBAbort && cause.safety) {
+      safetyStop = true;
+      aborted ??= cause.message;
+    }
   }
 
   // Final checks with the watch still running, in this order; residency is the last backend read.
@@ -596,13 +610,20 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
     if (recovery.error !== null) throw new GateBAbort(recovery.error, false);
     if (remaining() <= 0) throw new GateBAbort("no time left for the final checks", false);
     const budget = (): number => Math.max(0, remaining());
+    protectedAfter = await within(deps.readProtected(), Math.min(30_000, budget()), "the final protected-unit scan");
+    if (!sameProtected(protectedBefore, protectedAfter)) throw new GateBAbort("a protected service changed by the end of the run");
+    await within(expectExactly(opening, AbortSignal.timeout(Math.max(1, Math.min(10_000, budget())))), Math.min(10_000, budget()), "the final residency check");
+    try {
+      await within(deps.checkWindow(AbortSignal.timeout(Math.max(1, Math.min(6_000, budget())))), Math.min(6_000, budget()), "the final window check");
+    } catch (err) {
+      windowLost = true;
+      throw new GateBAbort(`the exclusive maintenance window could not be proved: ${errorText(err)}`);
+    }
+    // The host sample is the last read, so nothing that happened during the scans above is missed.
     const sample = await within(deps.readSample(), Math.min(2_000, budget()), "the final host sample");
     oomAfter = sample.oomKill;
     if (oomAfter === null || oomAfter > oomBefore) throw new GateBAbort("the oom_kill counter changed by the end of the run");
     if (sample.usableBytes < GATE_B_LIMITS.minUsableBytes) throw new GateBAbort("usable memory was below 8 GiB at the end of the run");
-    protectedAfter = await within(deps.readProtected(), Math.min(30_000, budget()), "the final protected-unit scan");
-    if (!sameProtected(protectedBefore, protectedAfter)) throw new GateBAbort("a protected service changed by the end of the run");
-    await within(expectExactly(opening, AbortSignal.timeout(Math.max(1, Math.min(10_000, budget())))), Math.min(10_000, budget()), "the final residency check");
     finalOk = true;
   } catch (err) {
     const reason = errorText(err);
@@ -626,7 +647,7 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
   const inTime = remaining() > 0;
   if (finalOk && !inTime) recovery.error ??= "the final checks finished after the recovery deadline";
   recovery.verified = finalOk && inTime && watch.violation === null;
-  const safeToRelease = recovery.verified && !safetyStop && !windowLost;
+  const safeToRelease = recovery.verified && !safetyStop && !lost();
   return { results, aborted, safetyStop, recovery, safeToRelease, loadsUsed, protectedBefore, protectedAfter, oomBefore, oomAfter };
 }
 
