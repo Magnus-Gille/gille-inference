@@ -76,10 +76,13 @@ operations tracker, not in this public repository.)
      exclusive maintenance window (lease plus admission fence). The exception is this
      repository's reviewed operator tooling, run by the owner or inside an owner-approved
      envelope:
-     - inference-bearing tools, namely model promotion validation (`scripts/promote-manual.ts`)
-       and resident-model restoration (`restoreRunningModels()` in `scripts/evaluate-model.ts`),
-       run under the GPU lease, inside the exclusive maintenance window when interactive traffic
-       must be excluded; restoration remains mandatory;
+     - inference-bearing tools (for example model promotion validation in
+       `scripts/promote-manual.ts`, resident-model restoration in `restoreRunningModels()` of
+       `scripts/evaluate-model.ts`, and the Strix benchmark runners) are eligible because they are
+       reviewed, owner-authorized, run under the GPU lease, and run inside the exclusive
+       maintenance window (`npm run maintenance:run -- … -- <command>`) whenever admitted traffic
+       must be excluded, for instance because they restart llama-swap or change residency.
+       Restoration remains mandatory;
      - connection-only readiness checks that open a TCP connection and send no request (for
        example the positive control in `deploy/claude-op/harden.sh`) use no GPU and need no lease;
    - no new account, sudo rule, listening service or firewall exception without a merged
