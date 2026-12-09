@@ -682,9 +682,18 @@ def run_one(cfg, jid, jq, jo, meminfo, poll_seconds, now):
 
 
 def _normalize(path):
-    """Give the result to the publishing group read-only, whatever modes the job chose."""
+    """Give the result to the publishing group read-only, whatever modes the job chose.
+
+    Runs after the job's process group is gone. Entries are classified with lstat and changed by
+    name relative to a directory descriptor, so modes without read permission (for example 000)
+    are repaired too; symlinks are never changed (they are not published)."""
     try:
         gid = os.stat(os.path.dirname(path)).st_gid
+        st = os.lstat(path)
+        if not stat.S_ISDIR(st.st_mode):
+            return
+        os.chmod(path, 0o750)
+        os.chown(path, -1, gid, follow_symlinks=False)
         root = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
         return
@@ -693,28 +702,21 @@ def _normalize(path):
 
 def _normalize_fd(dfd, gid, depth):
     try:
-        os.fchmod(dfd, 0o750)
-        os.fchown(dfd, -1, gid)
         if depth > 64:
             return
         for name in os.listdir(dfd):
             try:
-                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+                st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                if stat.S_ISDIR(st.st_mode):
+                    os.chmod(name, 0o750, dir_fd=dfd)
+                    os.chown(name, -1, gid, dir_fd=dfd, follow_symlinks=False)
+                    _normalize_fd(os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd),
+                                  gid, depth + 1)
+                elif stat.S_ISREG(st.st_mode):
+                    os.chmod(name, 0o640, dir_fd=dfd)
+                    os.chown(name, -1, gid, dir_fd=dfd, follow_symlinks=False)
             except OSError:
                 continue
-            if stat.S_ISDIR(os.fstat(fd).st_mode):
-                _normalize_fd(fd, gid, depth + 1)
-                continue
-            try:
-                if stat.S_ISREG(os.fstat(fd).st_mode):
-                    os.fchmod(fd, 0o640)
-                    os.fchown(fd, -1, gid)
-            except OSError:
-                pass
-            finally:
-                os.close(fd)
-    except OSError:
-        pass
     finally:
         os.close(dfd)
 
