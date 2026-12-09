@@ -3,6 +3,7 @@ import { createServer, type Server, type IncomingMessage, type ServerResponse } 
 import {
   createModelStartAdmission,
   HostMemoryAdmissionError,
+  StartLeaseRegistry,
 } from "../src/homeserver/host-memory-admission.js";
 
 /**
@@ -254,6 +255,21 @@ describe("getRunningSnapshot", () => {
     expect(snapshot[0]).not.toHaveProperty("proxy");
   });
 
+  it("adds only the upstream port, for admission, when asked (INFER-557)", async () => {
+    runningModels = [
+      { model: "llama3.2:8b", state: "ready", ttl: 900, cmd: "llama-server --api-key secret", proxy: "http://127.0.0.1:9000" },
+      { model: "qwen2.5:7b", state: "loading", cmd: "llama-server --port 9001 -m x.gguf" },
+      { model: "other", state: "ready", cmd: "private command" },
+    ];
+    const snapshot = await llamaswap.getRunningSnapshot(undefined, { withPorts: true });
+    expect(snapshot).toEqual([
+      { model: "llama3.2:8b", state: "ready", ttlSeconds: 900, port: 9000 },
+      { model: "qwen2.5:7b", state: "loading", ttlSeconds: null, port: 9001 },
+      { model: "other", state: "ready", ttlSeconds: null },
+    ]);
+    expect(JSON.stringify(snapshot)).not.toContain("secret");
+  });
+
   it("a caller signal cancels a /running response whose body stalls after the headers", async () => {
     runningStallBody = true;
     try {
@@ -468,6 +484,56 @@ describe("loadModel", () => {
     expect(chatRequestCount).toBe(1);
     expect(records).toHaveLength(1);
     expect(records[0]).toMatchObject({ mode: "shadow", outcome: "allow", enforced: false });
+  });
+});
+
+// INFER-556: the admin warm-up holds its start lease until llama-swap answers.
+describe("loadModel start lease", () => {
+  function leasedAdmission() {
+    const leases = new StartLeaseRegistry();
+    const admission = createModelStartAdmission(
+      {
+        mode: "shadow",
+        modelBudgetBytes: new Map([["llama3.2:3b", 8 * 2 ** 30]]),
+        modelReclaimBytes: new Map(),
+        reserveBytes: 1 * 2 ** 30,
+        retryAfterSeconds: 9,
+      },
+      {
+        getRunning: async () => [],
+        readMemory: async () => ({
+          ok: true as const,
+          memory: { memTotalBytes: 128 * 2 ** 30, memAvailableBytes: 100 * 2 ** 30, cmaFreeBytes: 0, gttUsedBytes: null, gttTotalBytes: null },
+        }),
+        log: () => {},
+        leases,
+      },
+    );
+    let heldDuringCall = -1;
+    const observed: typeof admission = async (model, options) => {
+      const lease = await admission(model, options);
+      heldDuringCall = leases.size;
+      return lease;
+    };
+    return { leases, admission: observed, heldDuringCall: () => heldDuringCall };
+  }
+
+  it("releases the lease when llama-swap answers 200", async () => {
+    runningModels = [];
+    const a = leasedAdmission();
+    const r = await llamaswap.loadModel("llama3.2:3b", { beforeModelStart: a.admission });
+    expect(r.ok).toBe(true);
+    expect(a.heldDuringCall()).toBe(1);
+    expect(a.leases.size).toBe(0);
+  });
+
+  it("releases the lease when llama-swap answers with an HTTP error", async () => {
+    runningModels = [];
+    chatShouldFail = true;
+    const a = leasedAdmission();
+    const r = await llamaswap.loadModel("llama3.2:3b", { beforeModelStart: a.admission });
+    expect(r.ok).toBe(false);
+    expect(a.leases.size).toBe(0);
   });
 });
 

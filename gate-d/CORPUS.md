@@ -190,5 +190,5 @@ The telemetry parser is also a standalone CLI for a local pi transcript:
 ./node_modules/.bin/tsx scripts/pi-verification-telemetry.ts path/to/pi.ndjson
 ```
 
-Its summary keeps the `gate-d-r3/verification-telemetry@1` fields and uses one quote-aware command
+Its summary keeps the `gate-d-r3/verification-telemetry@1` fields and uses one token-based command
 classifier for both the runner and the CLI.

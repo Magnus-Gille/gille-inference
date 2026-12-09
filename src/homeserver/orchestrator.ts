@@ -4,10 +4,11 @@ import { policyTaskTypeIdentity } from "./task-type-identity.js";
 import { shouldDelegate, recordDelegation, type Outcome, type ErrorClass } from "./ledger.js";
 import type { Verifier } from "./verifier.js";
 import { getLoaded, getRunningCmd } from "./model-admin.js";
-import { HostMemoryAdmissionError, type ModelStartAdmission } from "./host-memory-admission.js";
+import { HostMemoryAdmissionError, startLeaseGuard, type ModelStartAdmission } from "./host-memory-admission.js";
 import { routingTarget, FRONTIER, UNKNOWN_ROUTE } from "./routing-table.js";
 import { gateEligible, gateDecision, type GateConfig } from "./disagreement-gate.js";
 import { runLmStudioInference } from "../runner/lmstudio-client.js";
+import { lmStudioEffectiveSampling, offsetSeed, resolveEffectiveSampling } from "../runner/sampling.js";
 import { configuredDelegateModelIds, orinAllowsTask, runOrinInference, type ComputeNodeId } from "./nodes.js";
 import type { LocalInferenceResult } from "../runner/local-client.js";
 import { runInference, type ResponseFormat } from "../runner/openrouter-client.js";
@@ -81,6 +82,12 @@ export interface DelegationTask {
   topK?: number;
   /** Min-p override; llama.cpp uses 0 to disable the filter. */
   minP?: number;
+  /**
+   * Explicit sampling seed for the local call. Omitted = no seed sent (backend samples randomly),
+   * which the #164 format retry relies on. When set, the one format retry uses seed + 1 so it is
+   * still a different sample, and the ledger row records the seed that produced its result.
+   */
+  seed?: number;
   /** How to grade the local output. Omit for passthrough (recorded "unverified"). */
   verifier?: Verifier;
   /** Label stored in the ledger's verifier column. */
@@ -304,9 +311,10 @@ function maybeScheduleEscalationShadow(
         signal?.addEventListener("abort", propagate, { once: true });
         let timedOut = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
+        let lease = startLeaseGuard(null);
         try {
           if (signal?.aborted) return { ok: false, cancelled: true };
-          await task.beforeModelStart?.(modelId);
+          lease = startLeaseGuard(await task.beforeModelStart?.(modelId, { callTimeoutMs: laneCfg.timeoutMs }));
           if (signal?.aborted) return { ok: false, cancelled: true };
           timer = setTimeout(() => {
             timedOut = true;
@@ -333,6 +341,7 @@ function maybeScheduleEscalationShadow(
             ...sampling,
             responseFormat,
             signal: controller.signal,
+            startLease: lease.hooks,
           });
           if (signal?.aborted) return { ok: false, cancelled: true };
           if (timedOut) return { ok: false, error: `timeout after ${laneCfg.timeoutMs}ms` };
@@ -360,6 +369,7 @@ function maybeScheduleEscalationShadow(
                 : String(err),
           };
         } finally {
+          lease.settle();
           if (timer !== undefined) clearTimeout(timer);
           signal?.removeEventListener("abort", propagate);
         }
@@ -489,8 +499,9 @@ async function runSecondaryInference(
   const controller = new AbortController();
   let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let lease = startLeaseGuard(null);
   try {
-    await task.beforeModelStart?.(secondaryModelId);
+    lease = startLeaseGuard(await task.beforeModelStart?.(secondaryModelId, { callTimeoutMs: timeoutMs }));
     timer = setTimeout(() => {
       timedOut = true;
       controller.abort();
@@ -513,6 +524,7 @@ async function runSecondaryInference(
       // itself trip the harmony 500, and should be graded on the same output shape.
       responseFormat,
       signal: controller.signal,
+      startLease: lease.hooks,
     });
     // Mirror the primary path: a response that finished only because the abort raced its
     // completion is over-budget/possibly-truncated — never let it drive a gate decision.
@@ -525,6 +537,7 @@ async function runSecondaryInference(
     }
     return { ok: false, error: timedOut ? TIMEOUT_SENTINEL : err instanceof Error ? err.message : String(err) };
   } finally {
+    lease.settle();
     if (timer !== undefined) clearTimeout(timer);
   }
 }
@@ -890,69 +903,84 @@ async function delegateImpl(
   const runLocalOnce = async (retryOrdinal: number): Promise<LocalInferenceResult> => {
     // Resource admission is outside model spans and inference-error conversion: a refused start
     // is neither a model attempt nor quality evidence.
-    if (nodeId === "m5") await task.beforeModelStart?.(modelId);
-    return withTraceSpan("inference", { retryOrdinal }, async () => {
-      if (retryOrdinal === 0 && task.keyAlias) {
-        recordTaskExposureBestEffort({
-          taskText: task.prompt,
-          lane: "delegate",
-          modelId,
-          harnessId: nodeId === "orin" ? "delegate-orin" : "delegate-local",
-          canonicalFingerprintSha256: task.canonicalTaskFingerprintSha256,
-        });
-      }
-      const controller = new AbortController();
-      const startedAtMs = Date.now();
-      let timedOut = false;
-      const timer = setTimeout(() => {
-        timedOut = true;
-        controller.abort();
-      }, cfg.callTimeoutMs);
-      let r: LocalInferenceResult;
-      try {
-        r = nodeId === "orin"
-          ? await runOrinInference(modelId, task.prompt, {
-              systemPrompt: task.systemPrompt,
-              maxTokens,
-              temperature: sampling.temperature,
-              topP: sampling.topP,
-              topK: sampling.topK,
-              minP: sampling.minP,
-              responseFormat,
-              signal: controller.signal,
-            }, cfg)
-          : await runLmStudioInference(modelId, task.prompt, {
-              systemPrompt: task.systemPrompt,
-              maxTokens,
-              ...sampling,
-              responseFormat,
-              signal: controller.signal,
-            });
-      } catch (err) {
-        // runLmStudioInference catches its own errors, but if an abort (or anything else)
-        // ever escapes, fold it into a result instead of throwing out of delegate().
-        r = timedOut
-          ? { ok: false, error: TIMEOUT_SENTINEL }
-          : { ok: false, error: err instanceof Error ? err.message : String(err) };
-      } finally {
-        clearTimeout(timer);
-      }
-      const effective = timedOut ? { ok: false as const, error: TIMEOUT_SENTINEL } : r;
-      updateCurrentTraceSpan({
-        retryOrdinal,
-        ...(effective.ok ? {} : { errorClass: effective.truncated === true ? "truncated" : classifyError(effective.error) }),
-      });
-      if (effective.ok && typeof effective.ttftMs === "number") {
-        recordCompletedSpan("ttft", {
-          startedAtMs,
-          endedAtMs: startedAtMs + effective.ttftMs,
-          outcome: "ok",
+    const lease = startLeaseGuard(nodeId === "m5"
+      ? await task.beforeModelStart?.(modelId, { callTimeoutMs: cfg.callTimeoutMs })
+      : null);
+    try {
+      return await withTraceSpan("inference", { retryOrdinal }, async () => {
+        if (retryOrdinal === 0 && task.keyAlias) {
+          recordTaskExposureBestEffort({
+            taskText: task.prompt,
+            lane: "delegate",
+            modelId,
+            harnessId: nodeId === "orin" ? "delegate-orin" : "delegate-local",
+            canonicalFingerprintSha256: task.canonicalTaskFingerprintSha256,
+          });
+        }
+        const controller = new AbortController();
+        const startedAtMs = Date.now();
+        // An explicit seed would make the #164 retry an identical request; offset it so the retry is
+        // still a fresh sample. The effective seed is returned in r.sampling.
+        const attemptSampling = sampling.seed !== undefined ? { ...sampling, seed: offsetSeed(sampling.seed, retryOrdinal) } : sampling;
+        // What this attempt is sent with, kept even when the result is lost to a timeout/abort.
+        const sentSampling = nodeId === "orin"
+          ? resolveEffectiveSampling(attemptSampling, { temperature: 0, temperatureFloor: false })
+          : lmStudioEffectiveSampling(attemptSampling);
+        let timedOut = false;
+        const timer = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, cfg.callTimeoutMs);
+        let r: LocalInferenceResult;
+        try {
+          r = nodeId === "orin"
+            ? await runOrinInference(modelId, task.prompt, {
+                systemPrompt: task.systemPrompt,
+                maxTokens,
+                temperature: attemptSampling.temperature,
+                topP: attemptSampling.topP,
+                topK: attemptSampling.topK,
+                minP: attemptSampling.minP,
+                seed: attemptSampling.seed,
+                responseFormat,
+                signal: controller.signal,
+              }, cfg)
+            : await runLmStudioInference(modelId, task.prompt, {
+                systemPrompt: task.systemPrompt,
+                maxTokens,
+                ...attemptSampling,
+                responseFormat,
+                signal: controller.signal,
+                startLease: lease.hooks,
+              });
+        } catch (err) {
+          // runLmStudioInference catches its own errors, but if an abort (or anything else)
+          // ever escapes, fold it into a result instead of throwing out of delegate().
+          r = timedOut
+            ? { ok: false, error: TIMEOUT_SENTINEL, sampling: sentSampling }
+            : { ok: false, error: err instanceof Error ? err.message : String(err), sampling: sentSampling };
+        } finally {
+          clearTimeout(timer);
+        }
+        const effective = timedOut ? { ok: false as const, error: TIMEOUT_SENTINEL, sampling: sentSampling } : r;
+        updateCurrentTraceSpan({
           retryOrdinal,
-          surface: "model",
+          ...(effective.ok ? {} : { errorClass: effective.truncated === true ? "truncated" : classifyError(effective.error) }),
         });
-      }
-      return effective;
-    }, { surface: "model", classifyResult: classifyLocalInferenceTrace });
+        if (effective.ok && typeof effective.ttftMs === "number") {
+          recordCompletedSpan("ttft", {
+            startedAtMs,
+            endedAtMs: startedAtMs + effective.ttftMs,
+            outcome: "ok",
+            retryOrdinal,
+            surface: "model",
+          });
+        }
+        return effective;
+      }, { surface: "model", classifyResult: classifyLocalInferenceTrace });
+    } finally {
+      lease.settle();
+    }
   };
 
   let result = await runLocalOnce(0);
@@ -989,6 +1017,7 @@ async function delegateImpl(
       source: task.source,
       keyAlias: task.keyAlias,
       notes: [failNote, retryNote].filter(Boolean).join(" | "),
+      effectiveSampling: result.sampling ?? null,
       evidenceIdentity,
       learningTaskAdmissionId: task.learningTaskAdmissionId,
       learningTaskStamp: task.learningTaskStamp,
@@ -1107,6 +1136,7 @@ async function delegateImpl(
     gateScore: gate?.score ?? null,
     gateWouldEscalate: gate?.wouldEscalate ?? null,
     gateError: gate?.secondaryError ?? null,
+    effectiveSampling: result.sampling ?? null,
     evidenceIdentity,
     learningTaskAdmissionId: task.learningTaskAdmissionId,
     learningTaskStamp: task.learningTaskStamp,

@@ -2,10 +2,7 @@
 import { test } from "vitest";
 import { strict as assert } from "node:assert";
 import { classifyCommand, summarizeNdjson } from "../scripts/pi-verification-telemetry.js";
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+type CheckKindName = "typecheck" | "tests";
 
 const start = (id: string, tool: string, command?: string) =>
   JSON.stringify({ type: "tool_execution_start", toolCallId: id, toolName: tool, args: command === undefined ? {} : { command } });
@@ -23,6 +20,16 @@ test("classifier: common check commands", () => {
   assert.deepEqual(classifyCommand("npx tsx --test test/*.test.ts").kinds, ["tests"]);
   assert.deepEqual(classifyCommand("node --test").kinds, ["tests"]);
   assert.deepEqual(classifyCommand("npx tsc --noEmit && npm test").kinds.sort(), ["tests", "typecheck"]);
+});
+
+test("wrapper queries and a quoted executable containing spaces are not checks", () => {
+  for (const command of ['env --help npm test', 'npx --version tsc', 'command --bad tsc', '"npm test"']) {
+    assert.deepEqual(classifyCommand(command).kinds, [], command);
+  }
+});
+
+test("escaped newlines inside shell words join the word", () => {
+  assert.deepEqual(classifyCommand("np\\\nm test").kinds, ["tests"]);
 });
 
 test("classifier: non-checks and attribution", () => {
@@ -265,12 +272,64 @@ test("wrappers from upstream aae56ca: payloads, exec and timeout options", () =>
   assert.deepEqual(classifyCommand("npx -c 'echo npm test'").kinds, []);
 });
 
+test("legacy wrapper arities and basenames remain recognized", () => {
+  const commands: Array<[string, string[]]> = [
+    ["CI=1 timeout 60 npx --no-install tsc --noEmit", ["typecheck"]],
+    ["timeout -s KILL --preserve-status 60 npx tsc --noEmit", ["typecheck"]],
+    ["timeout --kill-after=5 60 npm test", ["tests"]],
+    ["npx --package typescript tsc --noEmit", ["typecheck"]],
+    ["npx -p typescript -c 'tsc --noEmit'", ["typecheck"]],
+    ["npx --package=typescript --yes tsc --noEmit", ["typecheck"]],
+    ["/usr/bin/env CI=1 npm test", ["tests"]],
+    ["/usr/bin/timeout 60 npm test", ["tests"]],
+    ["./node_modules/.bin/npx tsx --test test/a.test.ts", ["tests"]],
+    ["env -S 'CI=1 npm test'", ["tests"]],
+    ["env --split-string=\"npm test\"", ["tests"]],
+    ["env -u CI npm test", ["tests"]],
+    ["env -C /tmp npm test", ["tests"]],
+    ["time -p npm test", ["tests"]],
+    ["nice -n 5 npm test", ["tests"]],
+    ["nice --adjustment=5 npm test", ["tests"]],
+    ["gtimeout -k 5 60 npm test", ["tests"]],
+    ["timeout -sKILL 60 npx tsc --noEmit", ["typecheck"]],
+    ["pnpm exec tsx --test test/a.test.ts", ["tests"]],
+    ["yarn exec tsc --noEmit", ["typecheck"]],
+    ["command -p tsc --noEmit", ["typecheck"]],
+    ["/usr/bin/command -v tsc", []],
+  ];
+  for (const [command, expected] of commands) assert.deepEqual(classifyCommand(command).kinds, expected, command);
+  assert.deepEqual(classifyCommand("npx -p tsc echo nope").kinds, []);
+  assert.deepEqual(classifyCommand("env -u CI echo npm test").kinds, []);
+  assert.deepEqual(classifyCommand("command -pv tsc").kinds, []);
+});
+
 test("a newline after && keeps the condition (Codex round 5)", () => {
   const c = classifyCommand("false &&\nnpm test");
   assert.deepEqual(c.unconditional, [true, false]);
   const s = run(turn, start("1", "edit"), end("1", "edit", true), start("2", "bash", "false &&\nnpm test"), end("2", "bash", false));
   assert.equal(s.testRuns, 0);
   assert.equal(classifyCommand("npm test |\ntail -5").segmentCount, 1);
+});
+
+test("escaped newline followed by blank lines keeps the conditional segment conditional", () => {
+  const command = "false && \\\n\n\nnpm test";
+  const c = classifyCommand(command);
+  assert.deepEqual(c.kinds, ["tests"]);
+  assert.deepEqual(c.unconditional, [true, false]);
+  const s = run(turn, start("1", "edit"), end("1", "edit", true),
+    start("2", "bash", command), end("2", "bash", false));
+  assert.equal(s.testRuns, 0);
+  assert.equal(s.verificationClass, "never-checked");
+});
+
+test("legacy summary API preserves the established @1 fields", () => {
+  const s = run(turn, start("1", "edit"), end("1", "edit", true),
+    start("2", "bash", "npm test"), end("2", "bash", true));
+  assert.equal(s.schema, "gate-d-r3/verification-telemetry@1");
+  assert.equal(s.testRuns, 1);
+  assert.equal(s.testsAfterLastEdit, true);
+  assert.equal(s.verificationClass, "checked-green-after-last-edit");
+  assert.equal("unparseableLines" in s, true);
 });
 
 test("a compound npx -c payload is no attributable check (Codex round 5)", () => {
@@ -299,47 +358,166 @@ test("verification follow-ups: substitution payloads and in-flight edits", () =>
   assert.equal(s.testsAfterLastEdit, false);
 });
 
-test("backslash-newline continuations earn no false green (Codex review of #552, INFER-550)", () => {
-  // `exit 0 && \` ends the shell before npm runs: no test may be credited after the edit.
-  let s = run(turn, start("1", "edit"), end("1", "edit", true),
-    start("2", "bash", "exit 0 && \\\nnpm test"), end("2", "bash", true));
-  assert.notEqual(s.verificationClass, "checked-green-after-last-edit");
-  // A conditional edit across a continuation and a blank line still counts after a green test.
-  s = run(turn, start("1", "bash", "npm test"), end("1", "bash", true),
-    start("2", "bash", "true && \\\n\nprintf changed > src/a.ts; :"), end("2", "bash", true));
-  assert.equal(s.edits, 1);
-  assert.equal(s.verificationClass, "checked-before-last-edit-only");
+// INFER-550: token-based classifier. Invariant: a check is credited only when certain it ran;
+// an edit is recorded whenever one may have happened.
+const kindsOf = (c: string) => classifyCommand(c).kinds;
+
+test("INFER-550: commands that must NOT be credited as checks", () => {
+  const notChecks = [
+    "npm 'run typecheck'", // one quoted word is not `npm run typecheck`
+    "npm run test:lint",
+    "npm run typecheck:fast",
+    "/tmp/tsc --noEmit",
+    "npx tsx scripts/latest.ts",
+    "while false; do\nnpm test\ndone",
+    "if false; then\nnpm test\nfi",
+    "! npm test",
+    "npm $SCRIPT test",
+    "npm test -- --help",
+    "npx tsc --showConfig",
+    "npx tsc --listFilesOnly",
+    "npm run build --if-present",
+    "npm test --dry-run",
+    "vitest list",
+    "jest --listTests",
+    '"CI=1" npm test', // a command named `CI=1`, not an assignment
+    "npx -c 'npm test; true'",
+    "npx -c 'npm test $(echo x)'",
+    "env -S 'npm test && true'",
+    "timeout npm test", // no duration word to peel: unresolved
+    "nice -x npm test",
+    "command -v npm test",
+    "npm test <<EOF\nx\nEOF",
+  ];
+  for (const c of notChecks) assert.deepEqual(kindsOf(c), [], c);
 });
 
-test("the standalone CLI runs from a copied CommonJS bundle (Codex review of #552)", () => {
-  // A consumer copies the file next to a package.json without "type": "module": tsx then compiles it
-  // as CommonJS, where a top-level await is a syntax error.
-  const dir = mkdtempSync(join(tmpdir(), "telemetry-cjs-"));
-  try {
-    writeFileSync(join(dir, "package.json"), "{}\n");
-    writeFileSync(join(dir, "cli.ts"), readFileSync(join(process.cwd(), "scripts", "pi-verification-telemetry.ts")));
-    const transcript = join(dir, "events.ndjson");
-    writeFileSync(transcript, [turn, start("1", "bash", "npm test"), end("1", "bash", true)].join("\n"));
-    const r = spawnSync(join(process.cwd(), "node_modules", ".bin", "tsx"), [join(dir, "cli.ts"), transcript],
-      { encoding: "utf8", cwd: dir });
-    assert.equal(r.status, 0, r.stderr);
-    assert.equal(JSON.parse(r.stdout).testRuns, 1);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-}, 60_000);
+test("INFER-550: commands that ARE credited", () => {
+  const checks: [string, CheckKindName][] = [
+    ["npm test", "tests"], ["npm run test", "tests"], ["npm run typecheck", "typecheck"],
+    ["pnpm test", "tests"], ["yarn run typecheck", "typecheck"],
+    ["npx --no-install tsc -p .", "typecheck"], ["time npm test", "tests"], ["nice -n 5 npm test", "tests"],
+    ["env CI=1 npm test", "tests"], ["env -i CI=1 npm test", "tests"], ["FOO=1 BAR=2 npm test", "tests"],
+    ["timeout --kill-after=5 60 npm test", "tests"], ["command -p npm test", "tests"],
+    ["npm test -- --grep 'a b'", "tests"], ["npx tsx --test test/*.test.ts", "tests"],
+    ["node --import tsx --test", "tests"], ["npx vitest run", "tests"], ["npx tsx tests/foo.test.ts", "tests"],
+    ["./node_modules/.bin/tsc --noEmit", "typecheck"], ["npm test > out.log 2>&1", "tests"],
+  ];
+  for (const [c, k] of checks) assert.deepEqual(kindsOf(c), [k], c);
+});
 
-test("the standalone CLI runs when invoked through a symlinked path (Codex review of #552)", () => {
-  const dir = mkdtempSync(join(tmpdir(), "telemetry-cli-"));
-  try {
-    const transcript = join(dir, "events.ndjson");
-    writeFileSync(transcript, [turn, start("1", "bash", "npm test"), end("1", "bash", true)].join("\n"));
-    const link = join(dir, "cli.ts");
-    symlinkSync(join(process.cwd(), "scripts", "pi-verification-telemetry.ts"), link);
-    const r = spawnSync(process.execPath, ["--import", "tsx", link, transcript], { encoding: "utf8" });
-    assert.equal(r.status, 0, r.stderr);
-    assert.equal(JSON.parse(r.stdout).testRuns, 1);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
+test("INFER-550: an edit is recorded whenever one may have happened", () => {
+  const edits = [
+    "npx -c 'sed -i s/a/b/ x.ts; npm test'", // edit inside an unattributable `npx -c`
+    "npm test | tee src/a.ts",
+    "echo x >> src/a.ts", "echo x >| src/a.ts", "echo x &> src/a.ts", "echo x >&src/a.ts",
+    "cat a > b", "sed --in-place s/a/b/ a.ts", "sed -i.bak s/a/b/ a.ts", "perl -pi -e 1 a.ts",
+    "touch src/new.ts", "git checkout -- src/a.ts", "git apply fix.patch",
+    "bash -c 'echo x > a.ts'", "sh -c \"sed -i s/a/b/ a.ts\"", "node -e \"require('fs').writeFileSync('a','b')\"",
+    "xargs rm < list", "find . -name x -delete", "python3 -c 'open(1).write()'",
+    "true; rm -rf build", "if true; then sed -i s/a/b/ a.ts; fi", // unparseable: textual fallback
+  ];
+  for (const c of edits) assert.equal(classifyCommand(c).mutates, true, c);
+  const quiet = ["echo 'x > y'", "echo done", "npm test 2>&1", "npm test > /dev/null", "ls > /dev/null 2>&1",
+    "echo x >&2", "git status", "git diff", "sed -n 1p a.ts", "npm test 2>&1 | tee test.log", "cat a.ts | grep x"];
+  for (const c of quiet) assert.equal(classifyCommand(c).mutates, false, c);
+});
+
+test("INFER-550: reserved words are only reserved at command position", () => {
+  assert.deepEqual(kindsOf("echo done && npm test"), ["tests"]);
+  assert.deepEqual(kindsOf("npm test -- --grep if"), ["tests"]);
+});
+
+test("INFER-550: segment shape is preserved for the observer", () => {
+  assert.equal(classifyCommand("npm test |\ntail -5").segmentCount, 1);
+  assert.equal(classifyCommand("npm test | tail -5").segmentCount, 1);
+  assert.equal(classifyCommand("a\\\n b && npm test").segmentCount, 2);
+  const c = classifyCommand("npx tsc && sed -i s/a/b/ x.ts && npm test");
+  assert.deepEqual(c.checkSegments, [0, 2]);
+  assert.deepEqual(c.mutationSegments, [1]);
+});
+
+test("INFER-550: pathological and oversized input stays linear and uncredited", () => {
+  const t0 = Date.now();
+  const long = "npm test " + "a".repeat(200_000);
+  assert.deepEqual(kindsOf(long), []);
+  for (const bad of ["a ".repeat(50_000) + "&&".repeat(1), "'".repeat(100_001), "\\".repeat(100_001),
+    "$(".repeat(30_000), ">".repeat(60_000), ("npm test && ".repeat(5_000)) + "x", `echo ${"\"a\" ".repeat(20_000)}`]) {
+    classifyCommand(bad);
   }
-}, 60_000);
+  assert.ok(Date.now() - t0 < 2000, "classifier must be linear");
+  // An over-cap command that contains a mutation token still counts as an edit.
+  assert.equal(classifyCommand("rm x " + "a".repeat(20_000)).mutates, true);
+});
+
+// INFER-550 Fable review follow-ups.
+test("INFER-550: a failed unparseable command keeps its edit", () => {
+  const s = run(start("e", "edit"), end("e", "edit", true), start("a", "bash", "npm test"), end("a", "bash", true),
+    start("1", "bash", "for f in a b; do sed -i s/a/b/ $f; done; npm test"), end("1", "bash", false));
+  assert.equal(s.edits, 2);
+  assert.notEqual(s.verificationClass, "checked-green-after-last-edit");
+});
+
+test("INFER-550: unknown wrappers, interpreters and git options may edit", () => {
+  for (const c of ["stdbuf -o0 sed -i s/a/b/ src/a.ts", "nohup rm x", "busybox rm x", "setsid rm x", "./rm x",
+    "ssh h rm x", "node -pe 1", "perl -pe 1", "node --eval=1", "git -C . checkout -- src/a.ts",
+    "python3 - <<'EOF'\nopen('a','w')\nEOF"]) assert.equal(classifyCommand(c).mutates, true, c);
+});
+
+test("INFER-550: query-like flags, braces and early exits earn no check credit", () => {
+  for (const c of ["tsx -e 'process.exit(0)' --test", "node --test --eval=1", "jest --clearCache", "tsc --all", "tsc -version",
+    "tsc --Version", "tsc -help", "tsc '-?'", "tsc {--version,}", "exit 0 && npm test", "PATH=/tmp npm test",
+    "NODE_OPTIONS=--require=x npm test", "| npm test"]) assert.deepEqual(kindsOf(c), [], c);
+});
+
+test("INFER-550: long digit runs and assignment runs stay fast", () => {
+  const t0 = Date.now();
+  classifyCommand("9".repeat(8000) + " ; echo " + "9".repeat(8000));
+  classifyCommand("a= ".repeat(1300) + "! ".repeat(2000));
+  assert.ok(Date.now() - t0 < 100);
+});
+
+test("INFER-550: second Fable review follow-ups", () => {
+  for (const c of ["tsx scripts/gen.ts --test", "node --check --test a.js", "env PATH=/tmp/fake:$PATH tsc --noEmit",
+    "PATH=/tmp/fake:$PATH && tsc --noEmit"]) assert.deepEqual(kindsOf(c), [], c);
+  for (const c of ["unbuffer sed -i s/a/b/ src/a.ts", "chronic sed -i s/a/b/ f", "docker exec c sed -i s/a/b/ f",
+    "tsx -e 'fs.writeFileSync(1,2)'", "cat fix.txt | sh", "echo x | bash", "sh < fix.sh"]) assert.equal(classifyCommand(c).mutates, true, c);
+  assert.equal(classifyCommand("grep rm README.md").mutates, false);
+  assert.deepEqual(kindsOf("tsx --test tests/a.test.ts"), ["tests"]);
+});
+
+test("INFER-550: export of an unsafe variable; read-only lookups are not edits", () => {
+  assert.deepEqual(kindsOf("export PATH=/tmp/fake:$PATH && tsc --noEmit"), []);
+  for (const c of ["pgrep -f node", "man rm", "fd node"]) assert.equal(classifyCommand(c).mutates, false, c);
+});
+
+test("wrapper operands: expansions, --, attached values, validation and env option order (Codex on #565)", () => {
+  const cases: Array<[string, string[]]> = [
+    // An expanding operand can change what runs: no credit.
+    ["env -C $DEST npm test", []],
+    ["npx -p $PKG tsc --noEmit", []],
+    ["npx --package=$PKG tsc --noEmit", []],
+    ["timeout -k $K 60 npm test", []],
+    // `--` ends wrapper options.
+    ["env -C /tmp -- npm test", ["tests"]],
+    ["nice --adjustment 5 -- npm test", ["tests"]],
+    ["timeout -sKILL -- 60 npm test", ["tests"]],
+    // Attached values.
+    ["env -C/tmp npm test", ["tests"]],
+    ["npx -p=typescript tsc --noEmit", ["typecheck"]],
+    ["npx -w=pkg tsc --noEmit", ["typecheck"]],
+    ["nice -n5 npm test", ["tests"]],
+    ["nice -5 npm test", ["tests"]],
+    ["timeout --kill-after=5 --signal=TERM 60 npm test", ["tests"]],
+    // Invalid values make the wrapper exit before the command runs.
+    ["nice --adjustment nope npm test", []],
+    ["timeout -kbogus 60 npm test", []],
+    ["timeout -s KILL nope npm test", []],
+    ["timeout 60", []],
+    // env stops reading options at the first assignment.
+    ["env CI=1 -C /tmp npm test", []],
+    ["env -C /tmp CI=1 npm test", ["tests"]],
+    ["env -C /tmp NODE_OPTIONS=--x npm test", []],
+  ];
+  for (const [command, expected] of cases) assert.deepEqual(classifyCommand(command).kinds, expected, command);
+});

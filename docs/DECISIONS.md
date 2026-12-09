@@ -148,6 +148,206 @@ yet show are still under-counted, so the ≥3-day shadow comparison for gate C s
 start-lease change lands. A `starting` model without a declared budget debits 0; the lease change
 also refuses in enforce while such a row exists.
 
+**Update 2026-12-05 (INFER-352, start leases implemented):** the lease design above is now in
+`host-memory-admission.ts` (`StartLeaseRegistry`, `admitHostMemoryWithLease`). Details chosen in the
+implementation:
+- Every request the gateway lets through to a possible start holds a lease, including a request
+  shadow mode would have refused, because in shadow it still reaches the backend.
+- A request for a model that another request holds a lease on is checked like any other start
+  (its own model's leases are not debited) and takes its own lease. Treating it as `not_needed`
+  would let a stranded lease skip the check for that model.
+- The lease debit skips a model `/running` shows `starting` (already debited statelessly) or
+  `ready` (already allocated), and counts each model once.
+- A request for a model `/running` already shows `starting` also takes a lease, so the start stays
+  debited if the next snapshot is unavailable (Codex round 3 on #553). (Round 11 extends this to
+  every request, see below.)
+- Holders release on the backend's HTTP answer or on any exit before dispatch (chat, SystemOne,
+  MCP `ask`, tokenize), through `dispatchHoldingLease`. A failure that proves nothing was sent releases too (refused or unreachable connection, DNS
+  failure, connect timeout, invalid URL). The classifier walks cause chains and
+  `AggregateError.errors` (one attempt per address) and releases only when every leaf is such a
+  failure (a node with both `errors` and `cause` must prove both; a shared error object is not
+  mistaken for a cycle); a mixed or unknown tree keeps the lease, since one attempt may have reached the backend. A tokenizer redirect is received as an HTTP answer
+  (`redirect: "manual"`, never followed) and releases. Plain MCP `ask` and `tokenize` now get
+  the client-close signal, so a caller that left during admission is not dispatched. A call that fails after
+  dispatch in any other way (client gone, timeout, reset) keeps its lease until the deadline, because llama-swap may
+  already have accepted the start (Codex round 1 on #553). A caller that leaves while admission is
+  observing is not dispatched and releases at once. Internal starters (code loop, orchestrator, review cascade, admin model
+  load) use the older `ModelStartAdmission` interface, which cannot report the backend's answer,
+  so they take **no** lease: their starts are debited only once `/running` shows them `starting`.
+  This is the remaining gap before gate C.
+- The deadline is the gateway's `callTimeoutMs` plus 30 s, so it can never be shorter than the call
+  that holds it (the fixed-TTL bug of the first attempt).
+- In enforce, a concurrent start without a declared budget refuses as transient
+  `insufficient_memory` with reason `inflight_budget_unknown`.
+
+**Why not release on `/running` showing `starting`:** the stateless debit already covers that
+model, and keeping the lease until `ready` avoids a gap if the snapshot flickers. **Why internal starters
+hold no lease rather than one that expires:** a lease nobody releases outlives a failed start by up
+to the whole call timeout, and in enforce it would refuse unrelated starts all that time (fail
+closed for the wrong reason). Plumbing a release through every internal starter is a separate,
+mechanical change; admission is shadow-only until gate C. **Why not a lock held for the whole start:** see (a) above; the mutex is
+held only for the observations (≤750 ms) and the decision. **Why not reconcile leases
+released during the memory read (Codex round 1, P2):** the lease set is sampled before the memory
+read, so a lease released while the read runs is still debited. The opposite order could miss a
+start whose answer arrived but whose memory the sample predates, which under-counts. The
+over-count is bounded to one decision and errs on the safe side. **Eviction credit is revalidated (Codex round 5, P2):** a
+resident counted as reclaimable in the first snapshot may be evicted by a concurrent start before
+the memory read, and its memory is then already in MemAvailable. A second `/running` read after the
+memory read keeps credit only for residents still `ready`; if that read fails, no credit is given.
+This costs one extra observation, only on decisions that need a start and have a ready resident;
+the resident fast path is unchanged. WHY NOT read memory first: the lease set and residency must be
+sampled under the same order the lease rules rely on (above). **The mutex wait counts against the
+admission deadline (Codex round 5, P2):** otherwise a queue of starts stretches how long each
+request holds its admission slot. A waiter that does not get the mutex within the 750 ms deadline
+never runs its (stale) decision: `enforce` refuses it transiently (`admission_busy`, retry), and
+`shadow` lets it through holding a lease. WHY NOT give the wait its own budget: that only doubles
+the worst case instead of bounding it. **Round 6 refinements (Codex on #553):** the mutex handoff
+checks the absolute deadline too, since a delayed event loop can let the handoff beat the timer, and
+an observation with no budget left is skipped rather than granted another millisecond. A start that
+appears `starting` only in the second snapshot (for example an internal starter, which holds no
+lease, evicting a resident) is debited, each model once across both snapshots and the leases. Leases
+issued after a snapshot was requested (only a shadow `admission_busy` lease, granted outside the
+mutex) are neither retired by that snapshot's `ready` rows nor hidden by them from the debit. Round 7: leases granted while the observations run are added to the decision's lease
+sample (union, so a release meanwhile cannot erase a debit), and any other model that is `starting`
+or already `ready` in the second snapshot but absent from the first is debited as an in-flight start,
+since it may have allocated after the memory sample. Round 8: every model granted a lease while a
+decision observes is recorded at acquisition (so one granted and released in between still counts),
+and every other model `starting` at the recheck is debited, including a resident that is reloading. Round 9: while another model's start is leased, a request for a model observed `ready` holds a
+*pinned* lease (released on the backend's answer like any other, never retired by a `ready`
+observation), because the competing start may evict that model before the request is served, which
+then reloads it outside `/running`. The lease is not debited while the model shows `ready` and is
+debited once it is gone. With no competing start the fast path stays lease-free. WHY NOT run the full
+memory check for such a request: the model is resident now, so a refusal would be wrong; the lease
+only has to keep a possible reload visible to later decisions. A budget used up by queueing (the
+mutex wait took at least as long as the residency read) before host memory is read is reported as
+transient `admission_busy`, not as the operator-fault `host_memory_unknown`. Round 10: the pinned lease is taken by *every* request for a
+`ready` model, not only under a visible competing start, because a competitor can finish and
+release during the observation, so its absence proves nothing; the cost is one in-memory entry per
+request until the backend answers. A shadow `admission_busy` lease is pinned too (its residency was
+never observed). A first-snapshot `ready` row that the recheck no longer shows (or a failed recheck)
+no longer hides that model's lease debit. A residency read that failed or timed out stays an
+observation failure even after a long queue wait. **Round 11 (supersedes the retirement and pinning above):** a `ready`
+observation never ends a lease, because it cannot show that a particular unanswered request was
+served (a request that joined a start, or one whose residency read failed, could still reload the
+model after an eviction). Every forwarded request holds a lease until its own answer, a proven
+pre-send failure, or the deadline; a lease is not debited while `/running` shows its model
+`starting` or `ready` (except a shadow lease issued after the snapshot was requested, which that
+snapshot cannot speak for), and each model is debited once. WHY NOT keep retirement for the common
+case: every variant Codex reviewed (rounds 9–11) left an ordering where retirement erased an
+unanswered request. Cost: one in-memory entry per in-flight request; an ambiguous post-dispatch
+failure can over-debit its model for at most the call timeout plus 30 s, while that model is
+absent from `/running` or the residency recheck fails (conservative; the log's `revalidation`
+field says `failed` in the second case, so calibration can tell it from measured pressure).
+**The same-id reload gap (above) also affects lease suppression, not only eviction credit
+(Codex round 12):** if both reads show a model `ready` but the memory sample fell between its
+eviction and reload, a held lease for it is suppressed and the decision can `fit` with zero eviction
+credit. Gate C evidence must therefore count allows that depended on suppressing a held lease for a
+`ready` model (logged as `suppressedLeaseBytes`), as well as allows decided by eviction credit; the residency generation remains the
+enforce prerequisite.
+**Known gap, blocks enforce (not shadow):** `/running` exposes no residency generation, so a
+resident evicted and reloaded under the same model id between the two reads looks continuously
+`ready` and its reclaim is credited against memory it no longer frees. Closing it needs a
+generation (or start time) per row from llama-swap; until then gate C must measure how often eviction
+credit decided an allow before enforce is turned on. WHY NOT drop eviction credit entirely: with
+the large models, almost every start needs an eviction, so enforce would refuse nearly all swaps.
+
+**Update 2026-12-08: internal starters hold a start lease (INFER-556).** This closes the "remaining
+gap" above. `ModelStartAdmission` now resolves to the `StartLease` (a shared no-op lease in off
+mode) and still throws `HostMemoryAdmissionError` on an enforced refusal. The lease follows the same
+rules as a forwarded request's:
+
+- **Released on the backend's HTTP answer, reported at the transport.** `runLmStudioInference`
+  takes `startLease` hooks and wraps the SDK's `fetchWithTimeout`: `dispatched()` right before the
+  request leaves, `answered()` when the response headers arrive (any status, before the SDK reads an
+  error body) or when the attempt failed provably before sending. A connection that fails after
+  sending fires nothing and keeps the lease to its deadline.
+- **One attempt per lease.** A leased call sets `maxRetries: 0`: an answer to an SDK retry says
+  nothing about an earlier attempt that may have reached llama-swap. Callers that retry (the
+  orchestrator's format retry) re-admit and take a fresh lease per attempt. Without a real lease
+  (admission off) the SDK keeps its retries. For the same reason leased calls and the admin warm-up
+  do not follow redirects, and leased calls ask for `accept-encoding: identity`, because openai 4's
+  node-fetch resolved a deflate response only after its first body chunk (Codex round 2; kept under
+  openai 6's undici, where it costs nothing). A non-HTTP(S) URL or a header name or raw value the
+  transport would reject fails before dispatch is marked (Codex round 3). The wrapper copies the
+  SDK's headers entry by entry, because openai 6 passes a `Headers` instance.
+- **Released when nothing was dispatched.** `startLeaseGuard(lease).settle()` (in `finally`)
+  releases unless the transport marked dispatch. That covers a cancel after admission, a thrown
+  setup step, a request the SDK could not build, and the code-loop deadline wrapper.
+- **The deadline is the caller's own timeout plus 30 s** (`callTimeoutMs` option): the shadow lane,
+  disagreement gate and review cascade have timeouts of their own, and a shared TTL shorter than the
+  call would bring back the fixed-TTL bug.
+- **Admin load** wraps its warm-up `fetch` in `dispatchHoldingLease`, like a forwarded request.
+- **The code loop takes the decision only and releases at once.** It never calls the backend itself:
+  every engine turn reaches the gateway through the relay and holds the forwarded request's lease.
+
+WHY NOT a lease that only expires: a failed start would then refuse unrelated starts for the whole
+timeout (rejected above). WHY NOT keep SDK retries and release on any answer (Codex round 1 on
+#562): after a reset the retry's answer released the lease while the first attempt could still be
+starting its model, and a competing start reported `fits`. WHY NOT mark dispatch in the caller's
+argument list (first version): the SDK can fail before sending, which then held the lease to its
+deadline. WHY NOT release on `ready`: round 11. WHY NOT a run-long code-loop lease:
+runs last far longer than one call, so it would either be suppressed (model `ready`) or falsely
+debit an evicted model, and it duplicates the per-turn leases. WHY NOT return the runner's raw error
+so callers can classify pre-send failures: unsound with SDK retries, and it would put error objects
+into result types that are logged. (Design reviewed with Fable.)
+
+**Update 2026-12-08: residency generation from the process identity (INFER-557).** llama-swap's
+`/running` rows carry no generation, and `proxy`, the port, `ttl` and `cmd` survive a reload. The
+kernel identity of the upstream process does not: boot id + PID + start time (`/proc/<pid>/stat`
+field 22). With `HOMESERVER_HOST_MEMORY_RESIDENCY_GENERATION=procfs` the gateway maps each upstream
+port to that identity, from the processes in the `llama-swap.service` cgroup and the `--port` in
+their argv (a port claimed twice is ambiguous and maps to nothing). The reads bracket the decision:
+identity G0, then a fresh snapshot, then the memory read, the revalidation snapshot, identity G3. A
+resident earns eviction credit, and its `ready` row may suppress a held lease, only if it is `ready`
+on the same port in the bracketing and revalidation snapshots and G0 equals G3. Anything else (an
+identity that changed, could not be read, or is ambiguous; a row without a port) earns no credit
+and leaves the lease debited. The log adds `creditGeneration` (`proven`, `changed`, `unavailable`,
+`not_checked`) and `creditDeniedBytes`. The procfs reads and the extra snapshot happen only on
+decisions that have a creditable resident; the resident fast path is unchanged. The option defaults
+to `off`, so deploying the code does not change shadow decisions mid gate C; enforce must not be
+switched on without it (the gateway warns at startup).
+
+WHY the identity before a fresh snapshot rather than after the first one: a reload between the
+first snapshot and a later identity read would give two equal identities for a process that was
+still loading when memory was sampled. WHY NOT gateway-observed transitions: a stop and reload
+between polls is invisible, and llama-swap also evicts on TTL and for clients that bypass the
+gateway. WHY NOT a bare PID: PIDs are reused. WHY NOT `proxy`/port/`ttl`/`cmd`: stable across
+reloads. WHY NOT wait for an upstream llama-swap field: it blocks enforce on an external release;
+if llama-swap later adds a per-row start counter, it should replace the procfs source behind the
+same dependency. WHY NOT drop eviction credit: see above. **To check on the box before turning it
+on:** that `home-gateway.service` can read the llama-swap cgroup and `/proc/<pid>/{cmdline,stat}`
+(no `hidepid`/`ProtectProc` blocking it) and that each upstream is one process with one `--port`.
+If not, every slow-path decision logs `creditGeneration: unavailable`, which gate C shows at once.
+(Design reviewed with Fable.)
+
+Codex round 1 on #564 tightened the proof. All three snapshots must show exactly one `ready` row for
+the resident, with a port no other row claims, and the same port each time (before, the closing
+snapshot's port was unchecked and duplicate rows multiplied credit). A proven reload (identity or port changed) is debited as an
+in-flight start, because its replacement may have allocated after the memory sample; an unproven
+one only loses credit, since nothing shows a reload. A process that has a child in the cgroup gets
+no identity (a wrapper keeps its PID while the serving child reloads), and only a loopback `proxy`
+names a local port. The proof is read only when credit or a suppressible lease is at stake, the
+opening bracket leaves 40 % of the budget for the memory read and revalidation, and the deadline's
+abort signal stops the procfs scan. Ports are parsed only with `procfs` on. WHY NOT a listening-socket
+owner check: the gateway's service user cannot read another user's `/proc/<pid>/fd`, so it would
+always be unavailable. WHY NOT debit an unproven resident too: without generation evidence that is
+every ready resident on every slow-path decision, which would refuse most starts for a reload that
+usually did not happen; with `procfs` on, `unavailable` is visible in gate C and blocks enforce.
+
+Codex round 2 on #564: a port change across the snapshots is a reload by itself, so it is checked for
+every resident still `ready` (credit at stake or not) and is debited even when the closing procfs
+read fails. Residents left unproven are logged as `unprovenResidents`, so a reload elsewhere in the
+same decision (`creditGeneration: changed`) cannot hide them. Ports are bound to local processes only
+when the effective llama-swap origin is loopback. WHY NOT count duplicate rows once in every mode
+here: with `procfs` off that changes shadow decisions mid gate C; the all-mode correction is a
+separate ticket (INFER-569), and with `procfs` on duplicates already earn nothing. A forced reload
+keeps the requested model's rows (marked neither ready nor starting) so a port it shares stays
+ambiguous, and `residencyGeneration: procfs` without a wired reader counts as unavailable, never as
+the unproven behaviour. Codex round 3: a reload is also proven when any two unambiguous ports
+differ or a resident is ready, then absent, then ready again; the ports are bound only when both the
+configured llama-swap origin and the URL that answered `/running` (after redirects) are loopback;
+the shadow report tallies `creditGeneration` and decisions with `unprovenResidents`.
+
 ## ADR-009: owner diff review goes through a client-side `m5 review` helper (INFER-249)
 
 **Decision:** Read-only review of a diff from an owner repository reaches the M5 only through
@@ -204,3 +404,29 @@ the client:** the npm client is dependency-free and cannot import gateway TypeSc
 **Consequence:** no gateway change and no new key scope. The first validation is reproducing the
 original refusal with the clause in place; if the L1 vendor policy still refuses, the helper alone
 does not satisfy acceptance criterion 1.
+
+## ADR-010: this project owns M5 host security; every M5 change goes through an INFER ticket
+
+**Decision:** `gille-inference` owns the security architecture of the M5 host (accounts, sudo,
+firewall, units, ports, agent and Remote Control sessions, managed settings, backend access, GPU
+lease). Every host change has an `INFER` ticket first, including this project's own; other projects,
+their agents and Hugin file one and do not change the box themselves. Their requests are untrusted input, solved in the safest form that
+meets the need and refused only when no safe form exists. Every on-box agent session (any harness,
+any account) runs only inside a supervised, hardened unit: no agent session as another account or
+outside such a unit, no hand-started `claude remote-control`, no bypass/auto modes, no per-project relaxation of managed
+settings, no ad-hoc backend traffic around the gateway. Only this repo's reviewed operator tooling
+may reach the backend, under its own runbook contract: production mutations need the owner's
+explicit confirmation (never an evaluation envelope); non-production evaluation may use an
+owner-approved envelope. Owner confirmation does not replace a verified drain and admission fence:
+a procedure that restarts the backend, loads a candidate or changes residency outside normal
+gateway admission
+without them is blocked until reconciled (INFER-563); dry runs that send no backend request and admitted
+requests such as the post-deploy `ask` smoke test stay allowed. Using an
+installed supervised service within its contract is not a change. The owner may contain an
+incident first and ticket the sanitized follow-up afterwards; incident details stay private.
+
+**Why:** a session started by hand outside a supervised unit has none of its guarantees, and
+without one accountable owner nobody is asked first. Incident records stay private, not here.
+
+**Consequence:** one queue for the host; changes land as reviewed code and owner-run installers.
+Full decision: [`adr-010-m5-host-security-ownership.md`](./adr-010-m5-host-security-ownership.md).

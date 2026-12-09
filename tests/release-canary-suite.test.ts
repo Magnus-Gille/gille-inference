@@ -211,6 +211,20 @@ describe("release-canary-suite", () => {
     expect(run.byName["speed-100"]?.limit).toBe("line_bytes");
   });
 
+  // INFER-546: CR, LF and CRLF each end an SSE line.
+  it.each(["cr_lines", "crlf_lines"])("reads an SSE stream whose lines end in %s", async (mode) => {
+    const url = await startStub(mode);
+    const run = runSuite(url, ["--only", "speed", "--speed-prompts", "100"]);
+    expect(run.byName["speed-100"]?.passed).toBe(true);
+    expect(run.byName["speed-100"]?.decode_tps_median).toBe(42);
+  });
+
+  it("resolves a host name through the bounded resolver", async () => {
+    const url = (await startStub("good")).replace("127.0.0.1", "localhost");
+    const run = runSuite(url, ["--only", "text"]);
+    expect(run.byName["text-arith"]?.passed).toBe(true);
+  });
+
   it("rejects boolean throughput telemetry", async () => {
     const url = await startStub("bool_timings");
     const run = runSuite(url, ["--only", "speed", "--speed-prompts", "100"]);
@@ -298,5 +312,178 @@ describe("release-canary-suite", () => {
     const run = runSuite("http://gateway.example.net", ["--only", "text"], { CANARY_API_KEY: "secret" });
     expect(run.status).not.toBe(0);
     expect(run.stderr).toMatch(/cleartext HTTP/);
+  });
+});
+
+/** Runs a snippet against the canary module loaded in-process (its file name is not importable). */
+function pythonUnit(snippet: string) {
+  const program = [
+    "import importlib.util, sys, types",
+    `spec = importlib.util.spec_from_file_location("canary", ${JSON.stringify(SUITE)})`,
+    "canary = importlib.util.module_from_spec(spec)",
+    "spec.loader.exec_module(canary)",
+    snippet,
+  ].join("\n");
+  return spawnSync("python3", ["-I", "-c", program], { encoding: "utf8" });
+}
+
+describe("release-canary-suite internals (INFER-546)", () => {
+  it("splits SSE lines on CR, LF and a CRLF split across reads, and caps the retained line", () => {
+    const run = pythonUnit([
+      "class Resp:",
+      "    def __init__(self, chunks): self.chunks = list(chunks)",
+      "    def read1(self, n): return self.chunks.pop(0) if self.chunks else b''",
+      "    read = read1",
+      "args = types.SimpleNamespace(max_line_bytes=8, max_response_bytes=10**9, request_deadline=60)",
+      "lines = list(canary.bounded_lines(Resp([b'data: a\\r', b'\\ndata: b\\r\\r', b'x\\ny']), args, float('inf')))",
+      "print(lines == [b'data: a', b'data: b', b'', b'x', b'y'])",
+      "try:",
+      "    list(canary.bounded_lines(Resp([b'123456789\\r']), args, float('inf')))",
+      "    print('no limit')",
+      "except canary.ResponseLimit as exc:",
+      "    print(exc.limit)",
+      "runs = list(canary.bounded_lines(Resp([b'\\r' * 100000]), args, float('inf')))",
+      "print(len(runs) == 100000 and all(line == b'' for line in runs))",
+    ].join("\n"));
+    expect(run.stderr).toBe("");
+    expect(run.stdout.trim().split("\n")).toEqual(["True", "line_bytes", "True"]);
+  });
+
+  it("abandons a name lookup that outlives the request's time", () => {
+    const run = pythonUnit([
+      "import socket, time",
+      "socket.getaddrinfo = lambda *a, **k: time.sleep(5)",
+      "started = time.monotonic()",
+      "try:",
+      "    canary.resolve_bounded('slow.invalid', 80, 0.3)",
+      "    print('resolved')",
+      "except TimeoutError:",
+      "    print('timeout', time.monotonic() - started < 2)",
+    ].join("\n"));
+    expect(run.stderr).toBe("");
+    expect(run.stdout.trim()).toBe("timeout True");
+  });
+
+  it("starts no second lookup while an abandoned one for the endpoint still runs (Codex r7)", () => {
+    const run = pythonUnit([
+      "import socket, threading, time",
+      "calls = []",
+      "def slow(*a, **k):",
+      "    calls.append(1); time.sleep(5)",
+      "socket.getaddrinfo = slow",
+      "outcomes = []",
+      "for _ in range(5):",
+      "    try:",
+      "        canary.resolve_bounded('slow.invalid', 80, 0.2)",
+      "    except TimeoutError:",
+      "        outcomes.append('timeout')",
+      "print(len(calls), outcomes.count('timeout'), threading.active_count() <= 2)",
+    ].join("\n"));
+    expect(run.stderr).toBe("");
+    expect(run.stdout.trim()).toBe("1 5 True");
+  });
+
+  it("keeps a lookup pending when the request deadline interrupts the wait (Codex r8)", () => {
+    const run = pythonUnit([
+      "import socket, threading, time, types",
+      "calls = []",
+      "def slow(*a, **k):",
+      "    calls.append(1); time.sleep(5)",
+      "socket.getaddrinfo = slow",
+      "args = types.SimpleNamespace(timeout=10)",
+      "outcomes = []",
+      "for _ in range(3):",
+      "    try:",
+      "        with canary.wall_clock(args, time.monotonic() + 1.0):",
+      "            canary.resolve_bounded('slow.invalid', 80, 10)",
+      "    except canary.ResponseLimit as exc:",
+      "        outcomes.append(exc.limit)",
+      "    except TimeoutError:",
+      "        outcomes.append('pending')",
+      "print(len(calls), outcomes)",
+    ].join("\n"));
+    expect(run.stderr).toBe("");
+    expect(run.stdout.trim()).toBe("1 ['deadline', 'pending', 'pending']");
+  });
+
+  it("lets the next request retry after a lookup worker failed to start (Codex r10)", () => {
+    const run = pythonUnit([
+      "import socket, threading",
+      "socket.getaddrinfo = lambda *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', 80))]",
+      "real = threading.Thread.start",
+      "failures = [1]",
+      "def flaky(self):",
+      "    if failures:",
+      "        failures.pop()",
+      "        raise RuntimeError('can\\'t start new thread')",
+      "    return real(self)",
+      "threading.Thread.start = flaky",
+      "try:",
+      "    canary.resolve_bounded('host.invalid', 80, 2)",
+      "except RuntimeError:",
+      "    print('first failed')",
+      "print(len(canary.resolve_bounded('host.invalid', 80, 2)))",
+    ].join("\n"));
+    expect(run.stderr).toBe("");
+    expect(run.stdout.trim()).toBe("first failed\n1");
+  });
+
+  it("imports and serves plain HTTP on a Python without ssl (Codex r7)", () => {
+    const program = [
+      "import sys, http.client, urllib.request",
+      "for module, name in ((http.client, 'HTTPSConnection'), (urllib.request, 'HTTPSHandler')):",
+      "    if hasattr(module, name): delattr(module, name)",
+      "import importlib.util",
+      `spec = importlib.util.spec_from_file_location("canary", ${JSON.stringify(SUITE)})`,
+      "canary = importlib.util.module_from_spec(spec)",
+      "spec.loader.exec_module(canary)",
+      "print(len(canary.BOUNDED_HANDLERS))",
+    ].join("\n");
+    const run = spawnSync("python3", ["-I", "-c", program], { encoding: "utf8" });
+    expect(run.stderr).toBe("");
+    expect(run.stdout.trim()).toBe("1");
+  });
+
+  it("hands a non-OS resolver error back to the caller", () => {
+    const run = pythonUnit([
+      "import socket",
+      "def bad(*a, **k): raise UnicodeError('label too long')",
+      "socket.getaddrinfo = bad",
+      "try:",
+      "    canary.resolve_bounded('x' * 64 + '.invalid', 80, 2)",
+      "except UnicodeError as exc:",
+      "    print('unicode', exc)",
+    ].join("\n"));
+    expect(run.stderr).toBe("");
+    expect(run.stdout.trim()).toBe("unicode label too long");
+  });
+
+  it("sends a zone-scoped IPv6 literal through the bounded resolver (Codex r2)", () => {
+    const run = pythonUnit([
+      "import socket",
+      "server = socket.socket(); server.bind(('127.0.0.1', 0)); server.listen(1)",
+      "calls = []",
+      "def fake(host, port, *a, **k):",
+      "    calls.append(host)",
+      "    return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', server.getsockname())]",
+      "socket.getaddrinfo = fake",
+      "sock = canary.bounded_create_connection(('fe80::1%lo', server.getsockname()[1]), 2)",
+      "print(calls, sock.getpeername() == server.getsockname())",
+    ].join("\n"));
+    expect(run.stderr).toBe("");
+    expect(run.stdout.trim()).toBe("['fe80::1%lo'] True");
+  });
+
+  it("connects to an IP literal without calling the resolver", () => {
+    const run = pythonUnit([
+      "import socket",
+      "server = socket.socket(); server.bind(('127.0.0.1', 0)); server.listen(1)",
+      "def stuck(*a, **k): raise AssertionError('resolver called')",
+      "socket.getaddrinfo = stuck",
+      "sock = canary.bounded_create_connection(server.getsockname(), 2)",
+      "print('connected', sock.getpeername() == server.getsockname())",
+    ].join("\n"));
+    expect(run.stderr).toBe("");
+    expect(run.stdout.trim()).toBe("connected True");
   });
 });

@@ -28,18 +28,51 @@ stays content-blind" and "Secrets and live state never enter Git").
 | Network | The Remote Control transport is outbound HTTPS only, with no inbound port. An OS firewall rule keyed on the `claude-op` UID rejects loopback TCP except the gateway port, so tools cannot reach the model backend around gateway admission or the GPU lease. This is a **prerequisite** for starting the service (see "Loopback isolation"). |
 | Supervision | systemd **system** unit running as `claude-op` in a **dedicated** tmux socket, `Restart=always`, refusing to start unless the loopback rule is loaded. |
 
+This supervised unit is the **only** sanctioned Remote Control server on the M5. Do not start
+`claude remote-control` by hand, and do not run Remote Control sessions outside this unit (other on-box agent workloads, such as
+the gateway's `code_loop` cage, use their own supervised, hardened units); see
+[ADR-010](./adr-010-m5-host-security-ownership.md).
+
 All invariants in `AGENTS.md` still apply: the serial GPU and its lease, controlled-evaluation
-envelopes, and "no production change without the owner's written yes".
+envelopes, and production changes only on the owner's explicit confirmation.
 
 ## Installation (owner, one time)
 
 Steps that create accounts or start the server are performed by the owner, not by an agent.
+Before the first host mutation (installation, reinstall or reconfiguration), confirm that an
+`INFER` ticket covers the change ([ADR-010](./adr-010-m5-host-security-ownership.md)). Using the
+installed unit within this contract needs no ticket. Because the installer step below streams
+the vendor's current Claude Code installer into `bash` (`curl … | bash`), the ticket must also
+record explicit trust in that vendor installer; if it does not, stop before running it.
+
+After the account exists and is logged in (below), [`deploy/claude-op/harden.sh`](../deploy/claude-op/harden.sh)
+performs every root step in this runbook in order (boundary check, root-owned config, loopback
+rule and verification, system unit) and stops at the first failed or inconclusive check. It is
+idempotent and safe to re-run. The sections below explain what it does and why.
+
+Lessons from the first installation on the M5:
+
+- **Only one server per folder.** Another `claude remote-control` serving the same folder (for
+  example one the owner started under their own account) makes the new server fail with
+  "folder already served". The script aborts if one runs under another account.
+- **Stale bridge pointer.** A manually started server leaves a `bridge-pointer.json` in the
+  account's home that makes the unit try to resume that environment. The script moves it aside
+  as `bridge-pointer.json.old`.
+- **Gateway bind address.** The M5 gateway listens on its Tailscale address, not `127.0.0.1`, so
+  the health URL defaults to `http://$(tailscale ip -4):8080/healthz`. Override with `HEALTH_URL`.
+- **Optional state directories.** State directories that do not exist on the host hold nothing to
+  protect; the script reports them as absent instead of failing. Do not create them only to
+  satisfy the check.
+- **Re-runs.** An existing managed settings file is accepted only if it carries every required key
+  and no `allow`/`ask` rules; otherwise the script aborts and it must be merged by hand. The
+  service is restarted only when its configuration changed or it is not running, because a restart
+  archives open sessions; run a changing re-run in a quiet window.
 
 ```sh
 # as the admin user
 sudo useradd --system --create-home --home-dir /home/claude-op --shell /bin/bash --user-group claude-op
 sudo chmod 750 /home/claude-op
-sudo -iu claude-op
+sudo -iu claude-op   # owner install/login only; start no agent session here
 
 # as claude-op
 curl -fsSL https://claude.ai/install.sh | bash
@@ -187,8 +220,9 @@ Verify without sending an inference request. The admin identity must be able to 
 backend port (this proves it is listening, so a refusal for `claude-op` means the rule and not a
 dead backend), `claude-op` must be refused, and the gateway health URL must answer. Set
 `HEALTH_URL` to the gateway's configured health URL (the same value as `gateway_health_url` in
-`scripts/service-isolation.sh`; loopback `http://127.0.0.1:8080/healthz` only if the gateway binds
-it).
+`scripts/service-isolation.sh`). On the M5 the gateway binds its Tailscale address, so use
+`http://$(tailscale ip -4):8080/healthz`; loopback only if the gateway binds it. Traffic to the
+host's own Tailscale address also leaves through `lo`, so the gateway-port exception covers it.
 
 ```sh
 #!/bin/bash
@@ -218,25 +252,21 @@ The gateway is reachable on purpose; requests through it still need a key and pa
 
 ### First start and workspace trust
 
-Run this only after the rule is loaded and both checks above passed. The bootstrap server runs
-outside the unit, so it has the firewall rule but not `ProtectProc`; keep it up only long enough
-to answer the prompts, start no sessions on it, and stop it before enabling the unit.
-
 Started without a terminal, `claude remote-control` exits with `Workspace not trusted`
-([anthropics/claude-code#53606](https://github.com/anthropics/claude-code/issues/53606)). Start it
-once interactively in the working directory, answer `y` to the trust and "Enable Remote Control"
-prompts, then detach:
+([anthropics/claude-code#53606](https://github.com/anthropics/claude-code/issues/53606)). Do not
+start a bootstrap server by hand to answer the prompts (see
+[ADR-010](./adr-010-m5-host-security-ownership.md)). Answer them inside the supervised unit
+instead: `harden.sh` starts the unit and prints the tail of its console; if it shows the trust or
+"Enable Remote Control" question, attach to the unit's own tmux session, answer `y`, and detach:
 
 ```sh
-sudo -iu claude-op
-[ "$(id -un)" = claude-op ] && cd ~/work/gille-inference || exit 1
-export TERM=xterm-256color   # see "Terminal type" below
-tmux -L claude-rc new -s rc
-~/.local/bin/claude remote-control --settings /etc/claude-op/rc-settings.json --name m5 --spawn worktree --capacity 3 --no-create-session-in-dir --permission-mode default
-# answer the prompts, then Ctrl-b d; stop it again before enabling the unit:
-tmux -L claude-rc kill-server
-exit
+sudo -u claude-op env TERM=xterm-256color tmux -L claude-rc attach -t rc   # answer, then Ctrl-b d
 ```
+
+The session attached to is the unit's, with the unit's settings, firewall precondition and
+`ProtectProc`; no second server runs. The unit is defined in the next section; when installing
+by hand, install it first. If the prompt cannot be answered inside the unit, stop and file an
+`INFER` ticket instead of starting a server another way.
 
 ### systemd unit
 
@@ -255,6 +285,7 @@ Group=claude-op
 WorkingDirectory=/home/claude-op/work/gille-inference
 Environment=TERM=xterm-256color
 ExecStartPre=+/etc/claude-op/check-firewall.sh
+ExecStartPre=-/usr/bin/tmux -L claude-rc kill-server
 ProtectProc=invisible
 ProcSubset=pid
 ExecStart=/usr/bin/tmux -L claude-rc new-session -d -s rc /home/claude-op/.local/bin/claude remote-control --settings /etc/claude-op/rc-settings.json --name m5 --spawn worktree --capacity 3 --no-create-session-in-dir --permission-mode default
@@ -286,8 +317,26 @@ keep the server alive and hide the exit from systemd.
   and they are not resumed when it starts again. Finish or hand over work in open sessions before
   `sudo systemctl disable --now claude-rc`, a unit restart or a planned reboot.
 - **Update:** Claude Code auto-updates under `~/.local`; restart the unit after a major update.
-- **Re-login:** when the subscription login expires, run `~/.local/bin/claude auth login` as
-  `claude-op`, then `sudo systemctl restart claude-rc`.
+  These vendor self-updates of the agent binary are part of the installed contract accepted under
+  `INFER-540`, not a separate host change. Because a new binary can interpret unchanged settings
+  differently, re-run acceptance check 4 (and 5) against the updated binary after a restart and
+  before resuming operator work; stop the unit if it fails. Because the unit restarts on its own
+  (`Restart=always`, boot), before each operator session hash, without executing anything outside
+  the unit, both the executable of the `claude` process running in the unit's cgroup
+  (`sudo sha256sum /proc/<pid>/exe`, pid from
+  `/sys/fs/cgroup/system.slice/claude-rc.service/cgroup.procs`) and the installed binary
+  (`sudo sha256sum "$(sudo readlink -f /home/claude-op/.local/bin/claude)"`). Both must equal the
+  digest that last passed these checks. If either differs, restart the unit at a session-safe
+  moment and run the behavioural checks inside the unit; record the new digest only if the same
+  process (same pid and `/proc/<pid>/exe` digest) ran the checks and still runs after them. If a
+  lookup fails or no accepted digest is recorded, block operator work until the checks pass.
+  Automatic detection, and whether to pin the version between ticketed upgrades instead, are open
+  items tracked in `INFER-561`. Any other change to the unit, its settings or the account is a
+  ticketed host change.
+- **Re-login:** when the subscription login expires, the owner (not an agent) first checks that the
+  installed binary matches the accepted digest above, then runs only `~/.local/bin/claude auth login`
+  as `claude-op` (the ADR-010 owner carve-out for install and login; no session), then
+  `sudo systemctl restart claude-rc`.
 - **Network loss:** server mode exits after roughly ten minutes offline; the unit restarts it.
 - **Removal:** finish open sessions, then as the admin user:
   `sudo systemctl disable --now claude-rc`, `sudo rm /etc/systemd/system/claude-rc.service`,

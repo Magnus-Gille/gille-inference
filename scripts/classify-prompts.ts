@@ -12,6 +12,7 @@
 import { readFileSync, writeFileSync, existsSync, appendFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import OpenAI from 'openai';
+import { createOpenAIClient } from '../src/runner/openai-client.js';
 import { loadEnv } from '../src/env.js';
 
 loadEnv();
@@ -195,7 +196,7 @@ async function main() {
   console.log(`Classifying ${promptsToClassify.length} prompts using ${MODEL}`);
   console.log(`Concurrency: ${BATCH_CONCURRENCY}`);
 
-  const client = new OpenAI({
+  const client = createOpenAIClient({
     baseURL: 'https://openrouter.ai/api/v1',
     apiKey,
   });

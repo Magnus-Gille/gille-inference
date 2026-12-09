@@ -1,8 +1,12 @@
 import OpenAI from 'openai';
+import { createOpenAIClient } from './openai-client.js';
 import { performance } from 'node:perf_hooks';
+import { validateHeaderName, validateHeaderValue } from 'node:http';
 import type { InferenceOptions } from './openrouter-client.js';
 import type { LocalInferenceResult } from './local-client.js';
 import { currentTraceHeaders } from '../homeserver/tracing.js';
+import { lmStudioEffectiveSampling, warnTemperatureFloorOnce } from './sampling.js';
+import { failedBeforeSend, type StartLeaseHooks } from '../homeserver/host-memory-admission.js';
 
 /**
  * LM Studio inference client.
@@ -20,11 +24,54 @@ function getBaseUrl(): string {
   return process.env['LMSTUDIO_BASE_URL'] ?? DEFAULT_BASE_URL;
 }
 
-function createClient(): OpenAI {
-  return new OpenAI({
+function createClient(lease?: StartLeaseHooks): OpenAI {
+  const client = createOpenAIClient({
     baseURL: getBaseUrl(),
-    apiKey: process.env['LMSTUDIO_API_KEY'] ?? 'lm-studio', // LM Studio ignores the key
+    apiKey: process.env['LMSTUDIO_API_KEY'] || 'lm-studio', // LM Studio ignores the key
+    // A leased call makes one attempt: an answer to a retry says nothing about an earlier attempt
+    // that may have reached llama-swap (Codex round 1 on #562). Explicit callers re-admit per retry.
+    ...(lease === undefined ? {} : { maxRetries: 0 }),
   });
+  if (lease !== undefined) {
+    // Report dispatch and answer at the transport, so the SDK's request construction and its read
+    // of an error body cannot shift them. fetchWithTimeout resolves when the headers arrive.
+    const send = client.fetchWithTimeout.bind(client);
+    client.fetchWithTimeout = async (url, init, ms, controller) => {
+      // Checks that fail without a socket happen before dispatch is marked, so `settle()` releases
+      // (Codex round 2 on #562): only HTTP(S), and headers a request can actually carry.
+      const protocol = new URL(String(url)).protocol;
+      if (protocol !== 'http:' && protocol !== 'https:') throw new Error(`unsupported backend URL scheme ${protocol}`);
+      // openai 6 hands over a Headers instance; copy every entry (a spread would drop them all).
+      const headers: Record<string, string> = {};
+      for (const [name, value] of new Headers(init?.headers as HeadersInit | undefined)) headers[name] = value;
+      // An uncompressed answer is visible at its headers, whatever the transport.
+      headers['accept-encoding'] = 'identity';
+      // Validate the exact names and values the transport will send, so a request it would reject
+      // without a socket is never marked dispatched (Codex round 3 on #562, found with openai 4 and
+      // node-fetch; openai 6 already normalises through Headers, so this is a defensive check).
+      for (const [name, value] of Object.entries(headers)) {
+        validateHeaderName(name);
+        validateHeaderValue(name, value);
+      }
+      const leasedInit = {
+        ...init,
+        // One POST per lease: a redirect would replay it (Codex round 2 on #562).
+        redirect: 'manual' as const,
+        headers,
+      };
+      safeHook(() => lease.dispatched());
+      let response: Awaited<ReturnType<typeof send>>;
+      try {
+        response = await send(url, leasedInit as typeof init, ms, controller);
+      } catch (err) {
+        if (failedBeforeSend(err)) safeHook(() => lease.answered());
+        throw err;
+      }
+      safeHook(() => lease.answered());
+      return response;
+    };
+  }
+  return client;
 }
 
 /** Check the LM Studio server is reachable and report the loaded model ids. */
@@ -41,21 +88,36 @@ export async function listLmStudioModels(): Promise<string[]> {
   }
 }
 
+/** Never lets a lease hook failure change the inference result. */
+function safeHook(hook: () => void): void {
+  try { hook(); } catch { /* a lease hook must not fail the call */ }
+}
+
 export async function runLmStudioInference(
   modelId: string,
   prompt: string,
-  options: InferenceOptions & { signal?: AbortSignal } = {}
+  options: InferenceOptions & {
+    signal?: AbortSignal;
+    /**
+     * Start-lease hooks (INFER-556). When given, the call makes exactly one HTTP attempt (no SDK
+     * retries), marks dispatch immediately before the request leaves, and reports the answer when
+     * the response headers arrive (any status, before the body is read) or when the attempt failed
+     * before anything was sent. A connection that fails after sending stays ambiguous: the lease
+     * is then kept to its deadline.
+     */
+    startLease?: StartLeaseHooks;
+  } = {}
 ): Promise<LocalInferenceResult> {
-  const { systemPrompt, maxTokens = 4096, temperature = 0.0, responseFormat } = options;
-  // Sampler floor for reasoning/MoE models: greedy decoding (temp 0) sends models
-  // like Mellum2 into degenerate repetition loops that run to the token cap. Apply
-  // the recommended sampler (top_p/top_k) and clamp temperature off zero.
-  const topP = options.topP ?? 0.95;
-  const topK = options.topK ?? 20;
-  const minP = options.minP;
-  const effectiveTemp = temperature <= 0 ? 0.6 : temperature;
+  const { systemPrompt, maxTokens = 4096, responseFormat } = options;
+  // Sampler floor for reasoning/MoE models: greedy decoding (temp 0) sends models like Mellum2 into
+  // degenerate repetition loops that run to the token cap. The recommended sampler (top_p/top_k) is
+  // applied and a requested temperature <= 0 is raised to the floor (0.6 by default). This used to
+  // happen silently; it is now explicit (`temperatureFloor`, `false` = greedy), logged once per
+  // model, and returned as `sampling` on every result so run records store what was really sent.
+  const sampling = lmStudioEffectiveSampling(options);
+  warnTemperatureFloorOnce(modelId, sampling);
 
-  const client = createClient();
+  const client = createClient(options.startLease);
 
   const messages: OpenAI.Chat.ChatCompletionMessageParam[] = [];
   if (systemPrompt) {
@@ -79,11 +141,13 @@ export async function runLmStudioInference(
       model: modelId,
       messages,
       max_tokens: maxTokens,
-      temperature: effectiveTemp,
-      top_p: topP,
+      temperature: sampling.temperature,
+      top_p: sampling.topP ?? undefined,
       // top_k is not in the OpenAI type but LM Studio honors it; pass through.
-      top_k: topK,
-      ...(minP !== undefined ? { min_p: minP } : {}),
+      top_k: sampling.topK ?? undefined,
+      ...(sampling.minP !== null ? { min_p: sampling.minP } : {}),
+      // Explicit seed only; no seed means the backend samples randomly (recorded as seed: null).
+      ...(sampling.seed !== null ? { seed: sampling.seed } : {}),
       // Grammar-constrained structured output (#166). Only sent when the caller/task supplies one:
       // for gpt-oss-120b a json_object/json_schema format engages llama.cpp's constrained decoder and
       // prevents the harmony/PEG 500; omitting it entirely preserves the unconstrained default.
@@ -137,6 +201,7 @@ export async function runLmStudioInference(
     if (finishReason === 'length') {
       return {
         ok: false,
+        sampling,
         error:
           `LM Studio completion truncated: finish_reason=length, max_tokens=${maxTokens}, ` +
           `completion_tokens=${completionTokens}, visible_content_chars=${content.length}`,
@@ -150,7 +215,7 @@ export async function runLmStudioInference(
     }
 
     if (!content || content.trim() === '') {
-      return { ok: false, error: 'Empty response from LM Studio model' };
+      return { ok: false, sampling, error: 'Empty response from LM Studio model' };
     }
 
     // tok/s over the generation phase (after first token), the meaningful local metric.
@@ -171,9 +236,10 @@ export async function runLmStudioInference(
       provider: 'local-ollama', // reuse the local result tag so analysis treats it as local hardware
       finishReason,
       truncated: false,
+      sampling,
     };
   } catch (err) {
-    if (err instanceof Error) return { ok: false, error: `LM Studio error: ${err.message}` };
-    return { ok: false, error: String(err) };
+    if (err instanceof Error) return { ok: false, sampling, error: `LM Studio error: ${err.message}` };
+    return { ok: false, sampling, error: String(err) };
   }
 }

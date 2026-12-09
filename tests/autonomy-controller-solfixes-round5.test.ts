@@ -413,6 +413,26 @@ describe("Finding 3 — a scoped recordAdoptionForWatch insert can never be clob
     const again = loadWatchdogState(dataDir);
     expect(again.records).toHaveLength(1);
   });
+
+  it("one-time migration refuses a legacy quarantine.json whose __proto__ entry the schema would skip (INFER-554)", () => {
+    const dataDir = tmp();
+    const { root, quarantinePath } = watchdogPaths(dataDir);
+    mkdirSync(root, { recursive: true });
+    const valid = {
+      taskType: "extract", quarantinedAt: "2026-07-01T00:00:00.000Z", reason: "legacy",
+      cooldownUntil: "2026-07-03T00:00:00.000Z", requiredMarginDelta: 0.1,
+      baselinePassRateAtQuarantine: 0.5, clearedAt: null,
+    };
+    // Written as text: an object literal `__proto__` key would set the prototype instead.
+    writeFileSync(
+      quarantinePath,
+      `{"schemaVersion":1,"byTaskType":{"extract":${JSON.stringify(valid)},"__proto__":{"taskType":7}}}\n`,
+      "utf8"
+    );
+    expect(() => loadQuarantineState(dataDir)).toThrow(/failed to migrate/);
+    // Still refused on the next access: no completion marker was written.
+    expect(() => loadQuarantineState(dataDir)).toThrow(/failed to migrate/);
+  });
 });
 
 // ── Finding 4 — Tier-2 revert-rate scoped to the CURRENT Tier-1 tenure ────────────

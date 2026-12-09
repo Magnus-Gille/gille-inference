@@ -77,7 +77,8 @@ import {
 } from "./maintenance-window.js";
 import { makeError, sendError, classifyUpstreamError, projectUpstreamError } from "./errors.js";
 import { createAccessLogger, setDefaultLogger, defaultLogger } from "./access-log.js";
-import { admitHostMemory, createModelStartAdmission, HostMemoryAdmissionError, readHostMemory, readPciDeviceGttUsed, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission } from "./host-memory-admission.js";
+import { readUpstreamGenerations } from "./residency-generation.js";
+import { admitHostMemoryWithLease, dispatchHoldingLease, createModelStartAdmission, startLeaseGuard, StartLeaseRegistry, HostMemoryAdmissionError, readHostMemory, readPciDeviceGttUsed, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission, type StartLease } from "./host-memory-admission.js";
 import { handleMcpPost, isAdoptionEvidenceToolCall, isCodeLoopOwner } from "./mcp.js";
 import { sweepCodeLoopSandboxes } from "./code-loop.js";
 import { gatewayRelease } from "./gateway-release.js";
@@ -1797,7 +1798,17 @@ async function handleSystemOneProxy(
     sendError(res, makeError("model_not_found", { param: "model" }));
     return modelNotFoundResult();
   }
-  const memoryRejection = await admitHostMemory(cfg.hostMemoryAdmission, req.model, memoryDeps, req.model);
+  const { rejection: memoryRejection, lease: startLease } =
+    await admitHostMemoryWithLease(cfg.hostMemoryAdmission, req.model, memoryDeps, req.model);
+  // A caller that left during the observation is not dispatched (the close listener below is
+  // registered after this wait and a missed 'close' is not replayed).
+  if (cfg.hostMemoryAdmission.mode !== "off" && res.destroyed && !res.writableEnded) {
+    startLease?.release();
+    lctx.status = 499;
+    lctx.outcome = "client_closed";
+    lctx.errorClass = "client_closed";
+    return ZERO_RESULT;
+  }
   if (memoryRejection !== null) {
     lctx.status = 503;
     lctx.outcome = "memory_refused";
@@ -1820,12 +1831,13 @@ async function handleSystemOneProxy(
     }
   });
   try {
-    const upstream = await fetch(`${cfg.lmStudioBaseUrl}/systemone`, {
+    // INFER-352: the backend's HTTP answer ends this request's start lease; a failed call keeps it.
+    const upstream = await dispatchHoldingLease(startLease, () => fetch(`${cfg.lmStudioBaseUrl}/systemone`, {
       method: "POST",
       headers: { "content-type": "application/json", ...currentTraceHeaders() },
       body: JSON.stringify(req.body),
       signal: AbortSignal.any([AbortSignal.timeout(cfg.callTimeoutMs), clientGone.signal]),
-    });
+    }));
     // Project a closed code only; never forward upstream messages or HTML.
     if (!upstream.ok) {
       // Only Clef's reviewed template (ubatch = ctx = contract) gives a 500 that can mean "input too large".
@@ -2128,13 +2140,17 @@ async function handleChatProxy(
   // above never reaches llama-swap). A refusal never reaches upstream and returns ZERO_RESULT, so
   // the spine releases the admission slot and reconciles credits/quota to 0 like any failed call.
   // The raw requested model string is what llama-swap would start, so it is what we check.
+  let startLease: StartLease | null = null;
   if (parsed.model !== null) {
-    const memoryRejection = await admitHostMemory(cfg.hostMemoryAdmission, parsed.model, memoryDeps, lctx.model);
+    const admission = await admitHostMemoryWithLease(cfg.hostMemoryAdmission, parsed.model, memoryDeps, lctx.model);
+    const memoryRejection = admission.rejection;
+    startLease = admission.lease;
     // The disconnect listener below is registered after this wait and a missed 'close' is not
     // replayed, so a caller that left during the observation is detected here. Nothing reached
     // upstream, so there is no model start and no recurrent state to clear. (In `off` mode the
     // check does no I/O and cannot span a disconnect, so the existing flow is left untouched.)
     if (cfg.hostMemoryAdmission.mode !== "off" && res.destroyed && !res.writableEnded) {
+      startLease?.release();
       lctx.status = 499;
       lctx.outcome = "client_closed";
       lctx.errorClass = "client_closed";
@@ -2209,13 +2225,14 @@ async function handleChatProxy(
           ...(contentCapture === "suppressed" ? { contentCapture } : {}),
         });
       }
-      upstream = await fetch(`${cfg.lmStudioBaseUrl}/chat/completions`, {
+      // INFER-352: the backend's HTTP answer ends the start lease; a failed call keeps it.
+      upstream = await dispatchHoldingLease(startLease, () => fetch(`${cfg.lmStudioBaseUrl}/chat/completions`, {
         method: "POST",
         headers: { "content-type": "application/json", ...currentTraceHeaders() },
         body: JSON.stringify(body),
         // Abort on EITHER the call timeout OR a client disconnect (whichever fires first).
         signal: AbortSignal.any([AbortSignal.timeout(cfg.callTimeoutMs), clientGone.signal]),
-      });
+      }));
     } catch (err) {
     // #22: a client disconnect during the initial fetch — bill 0, record a distinct outcome, and
     // do NOT misclassify it as an upstream timeout. The client is gone, so the envelope is moot.
@@ -2872,6 +2889,8 @@ interface DelegateParams {
   topP?: number;
   topK?: number;
   minP?: number;
+  /** Explicit sampling seed (non-negative integer). Omitted = no seed sent. */
+  seed?: number;
   /** Optional v1 handshake. Unstamped /delegate remains the legacy, learning-ineligible lane. */
   learningTaskStamp?: HuginRequestStamp;
   learningTaskObservedFingerprint?: string;
@@ -2925,6 +2944,8 @@ function parseDelegateBody(rawBody: string): DelegateParse {
     ["topP", 0, 1, false],
     ["topK", 0, Number.MAX_SAFE_INTEGER, true],
     ["minP", 0, 1, false],
+    // uint32 range minus llama.cpp's "random" sentinel 0xFFFFFFFF (see runner/sampling.ts MAX_SEED).
+    ["seed", 0, 0xfffffffe, true],
   ] as const;
   for (const [field, min, max, integer] of samplerSpecs) {
     const value = body[field];
@@ -3002,6 +3023,7 @@ function parseDelegateBody(rawBody: string): DelegateParse {
       topP: body["topP"] as number | undefined,
       topK: body["topK"] as number | undefined,
       minP: body["minP"] as number | undefined,
+      seed: body["seed"] as number | undefined,
       learningTaskStamp,
       learningTaskObservedFingerprint,
     },
@@ -3112,10 +3134,11 @@ async function handleDelegate(
     acquireBackground: (abort) => controller.snapshot().maintenanceMode
       ? null : controller.tryAcquireBackground(abort),
     beforeModelStart: async (model, options) => {
-      await beforeModelStart(model, options);
+      const lease = await beforeModelStart(model, options);
       // From here an upstream attempt may occur. Preserve the stamped claim on any later
       // retry refusal; only a first pre-inference refusal proves replay remains safe.
       inferenceMayHaveStarted = true;
+      return lease;
     },
     prompt: params.prompt,
     taskType: params.taskType,
@@ -3133,6 +3156,7 @@ async function handleDelegate(
     topP: params.topP,
     topK: params.topK,
     minP: params.minP,
+    seed: params.seed,
     source: "gateway",
     keyAlias,
     // #4: the stamp was structurally validated in parseDelegateBody and — on the live /delegate
@@ -3231,13 +3255,18 @@ function scheduleReviewCascadeAfterDelegate(
         ? null : controller.tryAcquireBackground(abort),
       infer: async (modelId, prompt, cascadeCfg, signal) => {
         if (signal.aborted) return { ok: false, cancelled: true };
+        let lease: StartLease;
         try {
-          await beforeModelStart(modelId);
+          lease = await beforeModelStart(modelId, { callTimeoutMs: cascadeCfg.timeoutMs });
         } catch (error) {
           if (error instanceof HostMemoryAdmissionError) return { ok: false, resourceRefused: true };
           throw error;
         }
-        if (signal.aborted) return { ok: false, cancelled: true };
+        const guard = startLeaseGuard(lease);
+        if (signal.aborted) {
+          guard.settle();
+          return { ok: false, cancelled: true };
+        }
         const call = new AbortController();
         const propagate = () => call.abort();
         signal.addEventListener("abort", propagate, { once: true });
@@ -3248,6 +3277,7 @@ function scheduleReviewCascadeAfterDelegate(
             temperature: 0,
             responseFormat: { type: "json_object" },
             signal: call.signal,
+            startLease: guard.hooks,
           });
           if (signal.aborted) return { ok: false, cancelled: true, latencyMs: result.durationMs };
           return result.ok
@@ -3257,6 +3287,7 @@ function scheduleReviewCascadeAfterDelegate(
           if (signal.aborted) return { ok: false, cancelled: true };
           return { ok: false, error: error instanceof Error ? error.message : String(error) };
         } finally {
+          guard.settle();
           clearTimeout(timer);
           signal.removeEventListener("abort", propagate);
         }
@@ -4413,9 +4444,21 @@ export function startGateway(
   }
 
   const hostMemoryDeps: HostMemoryAdmissionDeps = {
-    getRunning: getRunningSnapshot,
+    // Ports are parsed only when the residency generation uses them (INFER-557).
+    getRunning: (signal) => getRunningSnapshot(signal, { withPorts: cfg.hostMemoryAdmission.residencyGeneration === "procfs" }),
+    // INFER-352: one start-lease registry for every admission path of this gateway. A lease the
+    // holder never releases ends with its call: the upstream call timeout plus a margin.
+    leases: new StartLeaseRegistry(),
+    leaseTtlMs: cfg.callTimeoutMs + 30_000,
+    // INFER-557: bind eviction credit to the upstream process identity when the operator opts in.
+    ...(cfg.hostMemoryAdmission.residencyGeneration === "procfs"
+      ? { readGenerations: (signal: AbortSignal) => readUpstreamGenerations({ signal }) }
+      : {}),
     ...composition.hostMemoryAdmissionDependencies,
   };
+  if (cfg.hostMemoryAdmission.mode === "enforce" && cfg.hostMemoryAdmission.residencyGeneration !== "procfs") {
+    console.warn("[host-memory-admission] enforce without a residency generation keeps the same-id reload gap (ADR-008, INFER-557)");
+  }
   const controller = new AdmissionController({
     maxInflight: cfg.maxInflight,
     ownerQueueMaxMs: cfg.ownerQueueMaxMs,

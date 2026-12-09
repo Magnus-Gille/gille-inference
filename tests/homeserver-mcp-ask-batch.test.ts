@@ -77,6 +77,9 @@ beforeAll(async () => {
   process.env["HOMESERVER_PER_REQUEST_MAX_TOKENS"] = "256";
   process.env["HOMESERVER_BLIND_CONTEXT_ROOTS"] = root;
   process.env["HOMESERVER_REQUEST_LOG"] = "off";
+  // Unset explicitly, whatever the environment: this suite covers a gateway that cannot honour
+  // content_capture (tests/homeserver-content-capture.test.ts covers one that can).
+  delete process.env["HOMESERVER_EXPOSURE_FINGERPRINT_KEY"];
   delete process.env["HOMESERVER_API_KEYS"];
   delete process.env["HOMESERVER_ADMIN_API_KEYS"];
   delete process.env["HOMESERVER_MONITOR_API_KEYS"];
@@ -124,7 +127,10 @@ describe("ask_batch", () => {
     const tools = (await rpc(keys["ask"]!, "tools/list")).result.tools as Array<{ name: string; inputSchema: any }>;
     const def = tools.find((t) => t.name === "ask_batch")!;
     const ask = tools.find((t) => t.name === "ask")!;
-    expect(def.inputSchema.properties.tasks.items).toEqual(ask.inputSchema);
+    // INFER-533: the item schema is ask's minus content_capture (set on the batch only, and
+    // advertised on ask only when the gateway can honour it).
+    const { content_capture: _batchOnly, ...askProperties } = ask.inputSchema.properties;
+    expect(def.inputSchema.properties.tasks.items).toEqual({ ...ask.inputSchema, properties: askProperties });
     expect(def.inputSchema.properties.tasks.maxItems).toBe(16);
   });
 

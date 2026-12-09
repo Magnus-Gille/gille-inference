@@ -215,6 +215,23 @@ describe("MCP ask exact execution feedback handles", () => {
     });
   });
 
+  it("keeps each task's feedback handle in an ask_batch result (INFER-533)", async () => {
+    const result = await rpc({
+      jsonrpc: "2.0",
+      id: "batch-feedback",
+      method: "tools/call",
+      params: { name: "ask_batch", arguments: { tasks: [
+        { model: "batch-feedback-model", prompt: "first batch task", traffic_purpose: "organic" },
+        { model: "boom-model", prompt: "failing batch task" },
+      ] } },
+    }, agentKey);
+    const entries = result.result.structuredContent!["results"] as Array<Record<string, unknown>>;
+    expect(entries[0]).toMatchObject({ ok: true, text: "STUBBED COMPLETION" });
+    expect(entries[0]!["feedback_handle"]).toBe(latestFeedback("feedback-mcp-agent", "batch-feedback-model")!.handle);
+    expect(entries[1]).toMatchObject({ ok: false });
+    expect(entries[1]).not.toHaveProperty("feedback_handle");
+  });
+
   it("rejects an invalid purpose before inference and creates no feedback row", async () => {
     const hitsBefore = upstreamHits;
     const rowsBefore = feedbackCount();

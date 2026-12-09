@@ -188,7 +188,7 @@ NODE_OPTIONS=--no-deprecation tsx src/homeserver/cli.ts \
 | `POST /mcp` | user | **MCP Streamable-HTTP transport** (JSON-RPC 2.0). Exposes the local models to an MCP client as tools — `list_models` + `ask` (all keys; an owner `scope=ask` key sees only `tokenize`, `list_models`, `model_status` and `ask`, without the `files` input, and may call no other route) and, for a real minted owner-tier key with `scope=agent\|admin`, `code_loop_start` / `code_loop_status` / `code_loop_result` plus `record_adoption_evidence` (invisible + unknown-tool-shaped error otherwise, #116/#136). The adoption tool accepts only a closed, content-free evidence shape; its weekly dashboard is separate from evaluation/synthetic lab traffic and remains **SHADOW** for routing. Report calls suppress normal per-request correlation logs and are transiently telemetry-rate-limited. The first 25 valid reports per server day retain individual low-cardinality rows; later reports are coalesced into bounded content-free v2 aggregates preserving closed harness and execution-mode attribution. Legacy aggregates remain unchanged; windows with legacy or malformed attribution stay **INCOMPLETE**. Both overflow tables retain 90 days. Its structured acknowledgement distinguishes `retained`, `aggregated`, and `dropped`, uses telemetry-scoped limit reasons, and explicitly says inference availability is unaffected. Retry guidance applies only to `record_adoption_evidence`, never `ask`, `code_loop`, model access, credits, or owner inference. `ask` runs through the **same metered path** as `/v1/chat/completions` (credit reserve → quota → admission → reconcile) and the **same model allow-list**; it accepts optional `delegator_model_id` for savings accounting and an **OWNER-TIER** optional `files` array (blind-context delegation, issue #128). Its structured result exposes `finish_reason`, explicit `truncated`, content-blind `usage`, and `metered:true`; a token-limit finish returns `isError:true`, keeps the paid partial answer in the content block behind a loud warning, and means any retry is a new billable call. `GET /mcp` → `405`. See *MCP transport* + *code_loop* below. |
 | `GET /.well-known/oauth-protected-resource[/mcp]`, `GET /.well-known/oauth-authorization-server` | public (only when `HOMESERVER_OAUTH=on`) | **INFER-518 OAuth discovery** (RFC 9728 / RFC 8414) for remote MCP clients such as claude.ai connectors. `404` while OAuth is off. With OAuth on, a `401` from `POST /mcp` carries `WWW-Authenticate: Bearer resource_metadata="…"`. |
 | `POST /oauth/register`, `GET|POST /oauth/authorize`, `POST /oauth/token`, `POST /oauth/revoke` | public (only when `HOMESERVER_OAUTH=on`) | **INFER-518 OAuth 2.1** for `POST /mcp`: dynamic registration limited to an exact redirect allow-list, a consent page that requires a one-time operator consent code, PKCE S256, rotating refresh tokens. Access tokens (`hs_oat_…`) are accepted on `POST /mcp` only and carry exactly the authority of the `ask`/`inference` key the consent code was minted for. See *OAuth for remote MCP clients* below. |
-| `POST /delegate` | **owner-admin** | Orchestrated evidence-writing path: `{prompt, taskType?, systemPrompt?, maxTokens?, modelId?, temperature?, topP?, topK?, minP?, frontierModelId?, delegatorModelId?, premiumBaselineModelId?, verifier?, responseFormat?, learningTaskStamp?}`. A stamp opts the real Hugin inference lane into v1, requires explicit matching `taskType`, and returns `learningTaskGatewayEcho`; unstamped traffic remains legacy/ineligible. Sampling controls are validated and threaded to the local call. `modelId`/`frontierModelId` pin the local model + optional frontier fallback; `verifier` grades output so the ledger learns; `responseFormat` optionally grammar-constrains decode. Agent/guest → `403 route_not_allowed`. See `docs/gateway-api-contract.md`. |
+| `POST /delegate` | **owner-admin** | Orchestrated evidence-writing path: `{prompt, taskType?, systemPrompt?, maxTokens?, modelId?, temperature?, topP?, topK?, minP?, seed?, frontierModelId?, delegatorModelId?, premiumBaselineModelId?, verifier?, responseFormat?, learningTaskStamp?}`. A stamp opts the real Hugin inference lane into v1, requires explicit matching `taskType`, and returns `learningTaskGatewayEcho`; unstamped traffic remains legacy/ineligible. Sampling controls (including an explicit `seed`) are validated and threaded to the local call; the sampling actually sent is stored on the ledger row. `modelId`/`frontierModelId` pin the local model + optional frontier fallback; `verifier` grades output so the ledger learns; `responseFormat` optionally grammar-constrains decode. Agent/guest → `403 route_not_allowed`. See `docs/gateway-api-contract.md`. |
 | `POST /admin/task-exposures/lookup` | **minted owner-admin** | Content-blind batch freshness lookup for the automatic evaluation factory. Accepts 1–100 exact `trim-utf8-sha256-v1` task fingerprints and returns seen/unknown plus first/last time, lane/model/harness metadata, and an explicit coverage window. Never returns raw task text. Agent, guest, monitor, and identity-less static admins → `403`; `Cache-Control: no-store`. See `docs/task-exposure-contract.md`. |
 | `GET /models` | user | Models on disk + loaded. Decision and embedding models appear only when enabled and explicitly granted to guest keys. |
 | `GET /models/residency` | **admin or monitor** | Read-only, content-blind model-residency diagnostics. Admin output may include the safe `lastUse.alias`; monitor output omits `alias`. Snapshot failure returns HTTP `503 {status:"unavailable",resourceEvidence:{...}}` with no `models` array. Only safe model/state/TTL/classification/activity/last-use fields and aggregate gateway counters are returned — never content, tokens, keys, hashes, raw backend commands, or backend addresses/IPs. |
@@ -544,7 +544,13 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   text content is a delimited rendering, and `isError` is true only when every task failed. A
   top-level `content_capture: "none"` applies to every task that has none of its own, is refused
   up front when the gateway cannot honour it, and is echoed as `_meta.content_capture:
-  "suppressed"`. Before each task the gateway re-checks that the key (and OAuth grant) is still
+  "suppressed"` on every accepted batch, whatever its tasks' outcomes. A whole-batch refusal
+  returned before any task ran carries `_meta.m5_code: "invalid_request"` (or
+  `"content_capture_unavailable"`); the bundled client hands such an unconfirmed refusal (or a
+  parse, invalid-request or method-not-found JSON-RPC error) on with a fixed message built from
+  its code, never the gateway's own text, and reports anything else unconfirmed as
+  `content_capture_unconfirmed`. Each result entry keeps the `feedback_handle` a single `ask`
+  would return. Before each task the gateway re-checks that the key (and OAuth grant) is still
   active: the exact presented credential (minted key or OAuth access token, including expiry and
   refresh) is re-resolved read-only, and a scope change in place stops later tasks. The same check
   (plus the key's file grant) runs again after admission, immediately before dispatch; a change
@@ -1039,10 +1045,27 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    that model releases; a peak start budget is not such a bound, so an unknown residency or a resident
    model without a declared reclaim estimate gives no credit. Concurrent starts (INFER-352): the full
    budget of every *other* model the snapshot shows `starting` is debited (`inFlightDebitBytes`).
-   Starts admitted concurrently or queued, which `/running` does not show yet, are not covered until
-   the start-lease follow-up lands (ADR-008). The two observations (residency,
-   then host memory) share one 750 ms deadline, because the check runs while the request holds an
-   admission slot; an expired observation is cancelled and counts as unavailable. A caller that
+   Starts this gateway admitted that `/running` does not show yet hold a per-request *start lease*
+   whose model budget is debited too (`leaseDebitBytes`, part of `inFlightDebitBytes`; ADR-008;
+   held leases not debited because their model shows `ready` are logged as `suppressedLeaseBytes`,
+   and the residency recheck as `revalidation`). One
+   decision mutex covers the observations, the decision and lease creation. A lease ends when the
+   backend answers the request (or the request leaves before dispatch; a call that fails after
+   dispatch keeps it, since the start may be queued) or at the call timeout plus 30 s; a lease
+   is not debited while `/running` shows its model `starting` or `ready`. Internal starters hold a lease too
+   (INFER-556): the orchestrator's primary, shadow-lane and disagreement calls and the review cascade
+   release it when the response headers arrive (one attempt, no SDK retries or redirects), and admin
+   model load when its warm-up answers; the code loop takes the decision only, because each of its
+   engine turns is a forwarded request with its own lease. In `enforce`, a concurrent start of a model without
+   a declared budget refuses with `503 insufficient_memory` (`inflight_budget_unknown`) until it
+   finishes. The wait for the decision mutex and the observations (residency, host memory, and a
+   residency recheck before any eviction credit) share one 750 ms deadline, because the check runs
+   while the request holds an admission slot; an expired observation is cancelled and counts as
+   unavailable, and a request that cannot get the mutex in time is refused in `enforce` with
+   `503 insufficient_memory` (`admission_busy`, retry later) or let through with a lease in `shadow`.
+   Only residents still `ready` after the memory read earn eviction credit. Every forwarded request
+   holds a lease, including one for a model already `ready`, so a reload after an eviction stays
+   debited. A caller that
    disconnects during the observation is not forwarded. The shared log carries only the gateway's canonical
    model label (`unknown` for an id the trusted catalogue does not list), never the raw requested
    string. GTT counters are
@@ -1353,6 +1376,7 @@ HOMESERVER_BUSY_RETRY_AFTER_S=2               # Retry-After on a guest 503 at ca
 HOMESERVER_HOST_MEMORY_ADMISSION=off          # whole-host memory check before a model start (#350): off (default) | shadow (log only, never rejects) | enforce
 HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB=     # comma-separated modelId=peakGiB[:reclaimGiB] (decimals ok): peak host memory a start may need, and optionally a conservative lower bound on what evicting the model releases (<= peak; absent = no eviction credit); invalid entries, and every entry for a model id listed twice, are dropped and counted (never named, so pasted secret text cannot reach shared logs) at startup; check the local env file to find them; uncalibrated
 HOMESERVER_HOST_MEMORY_RESERVE_GIB=12         # host memory that must remain free after a start
+HOMESERVER_HOST_MEMORY_RESIDENCY_GENERATION=off  # INFER-557: off | procfs. procfs binds eviction credit to the upstream llama-server process identity (boot id + PID + start time, from the llama-swap.service cgroup and /proc); a resident whose identity changes or cannot be read earns no credit. Required before enforce (ADR-008). Needs read access to /sys/fs/cgroup/system.slice/llama-swap.service/cgroup.procs and /proc/<pid>/{cmdline,stat}.
 HOMESERVER_GPU_UNATTRIBUTED_BASELINE_GIB=4    # INFER-355: GTT not attributed to resident models before /models/residency flags gpuAttribution.exceedsBaseline (diagnostic only; never affects admission)
 HOMESERVER_GPU_MODEL_GTT_MIN_GIB=             # INFER-355: optional modelId=gttMinGiB lower bounds on GTT a settled resident model holds; tighten the gpuAttribution upper bound (diagnostic only; undeclared = 0 credit)
 HOMESERVER_GPU_SERVING_PCI_ADDRESS=           # INFER-355: PCI address of the GPU that serves the models (e.g. 0000:c1:00.0; stable across reboots, unlike cardN). GPU attribution reads GTT only from /sys/bus/pci/devices/<address>/mem_info_gtt_used; unset = gpuAttribution stays unknown (gtt_device_unbound). First identify the DRM device llama-swap's runtime actually uses (e.g. the card/render node in its backend config or the /dev/dri node it holds open), then copy only the final PCI component of readlink -f /sys/class/drm/<that node>/device. On a single-GPU host every DRM node resolves to the same address.

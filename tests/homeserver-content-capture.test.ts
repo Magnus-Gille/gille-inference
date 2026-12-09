@@ -400,6 +400,62 @@ describe("content_capture on MCP tools", () => {
     expectAbsent(marker);
   });
 
+  it("ask_batch with content_capture:'none' confirms suppression even when every task is refused (INFER-533)", async () => {
+    const marker = canary("BATCH_ALL_REFUSED");
+    // A guest may not request reasoning: every task is refused before dispatch.
+    const out = await mcp(guestKey, "tools/call", { name: "ask_batch", arguments: {
+      content_capture: "none",
+      tasks: [{ model: "m1", prompt: marker, include_reasoning: true }],
+    } });
+    expect(out.body.result.isError).toBe(true);
+    expect(out.body.result.structuredContent.results[0].error.m5_code).toBe("route_not_allowed");
+    expect(out.body.result._meta.content_capture).toBe("suppressed");
+    expect(JSON.stringify(out.body)).not.toContain(marker);
+  });
+
+  it("an owner ask_batch with content_capture:'none' runs every task and persists metadata only (INFER-533)", async () => {
+    const markers = [canary("BATCH_RUN_A"), canary("BATCH_RUN_B")];
+    const ownerBefore = ownerRowCount();
+    const ledgerBefore = (getDb().prepare(`SELECT COUNT(*) AS n FROM delegations WHERE source = 'mcp-ask'`).get() as { n: number }).n;
+    const postsBefore = upstreamPosts;
+    const out = await mcp(ownerKey, "tools/call", { name: "ask_batch", arguments: {
+      content_capture: "none",
+      tasks: markers.map((prompt) => ({ model: "m1", prompt })),
+    } });
+    expect(out.body.result.isError).toBe(false);
+    expect(out.body.result._meta.content_capture).toBe("suppressed");
+    const results = out.body.result.structuredContent.results as Array<{ index: number; ok: boolean; text: string }>;
+    // Each task really reached the model (the stub echoes its prompt back to the caller).
+    expect(results.map((r) => [r.index, r.ok, r.text])).toEqual(markers.map((m, i) => [i, true, `echo ${m}`]));
+    expect(upstreamPosts - postsBefore).toBe(markers.length);
+    await settle();
+    const ownerRows = getDb().prepare(`SELECT * FROM owner_request_log WHERE id > (SELECT COALESCE(MAX(id), 0) FROM owner_request_log) - @n ORDER BY id`)
+      .all({ n: ownerRowCount() - ownerBefore }) as OwnerLogDbRow[];
+    expect(ownerRows).toHaveLength(markers.length);
+    for (const row of ownerRows) {
+      expect(row).toMatchObject({ alias: "cc-owner", route: "mcp", outcome: "ok", messages_json: "", completion: "", content_capture: "suppressed" });
+    }
+    const ledgerRows = getDb().prepare(`SELECT prompt_excerpt, prompt_hash, content_capture FROM delegations WHERE source = 'mcp-ask' ORDER BY ts DESC, rowid DESC LIMIT @n`)
+      .all({ n: markers.length }) as Array<Record<string, unknown>>;
+    expect((getDb().prepare(`SELECT COUNT(*) AS n FROM delegations WHERE source = 'mcp-ask'`).get() as { n: number }).n - ledgerBefore).toBe(markers.length);
+    for (const row of ledgerRows) expect(row).toMatchObject({ prompt_excerpt: null, prompt_hash: "suppressed", content_capture: "suppressed" });
+    for (const marker of markers) expectAbsent(marker);
+  });
+
+  it("ask_batch advertises the opt-out on the batch only, not on single tasks (INFER-533)", async () => {
+    const out = await mcp(ownerKey, "tools/list", {});
+    const batch = (out.body.result.tools as Array<{ name: string; inputSchema: any }>).find((t) => t.name === "ask_batch")!;
+    expect(batch.inputSchema.properties.content_capture).toMatchObject({ enum: ["none"] });
+    expect(batch.inputSchema.properties.tasks.items.properties).not.toHaveProperty("content_capture");
+    expect(batch.inputSchema.properties.tasks.items.properties).toHaveProperty("prompt");
+  });
+
+  it("ask_batch marks a whole-batch argument refusal as not run (INFER-533)", async () => {
+    const out = await mcp(ownerKey, "tools/call", { name: "ask_batch", arguments: { tasks: [], content_capture: "none" } });
+    expect(out.body.result.isError).toBe(true);
+    expect(out.body.result._meta).toMatchObject({ m5_code: "invalid_request", retryable: false });
+  });
+
   it("the X-Content-Capture header on /mcp suppresses ask without the argument", async () => {
     const marker = canary("ASK_HEADER");
     const out = await mcp(agentKey, "tools/call", { name: "ask", arguments: { model: "m1", prompt: marker } }, "none");

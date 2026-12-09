@@ -4,13 +4,13 @@
  * No conversion from saved v1 diagnostics, service-control operation or execution permit lives here.
  */
 import { z } from "zod";
-import { controlledInstallObservationSchema, controlledInstallPlanSchema } from "./controlled-install.js";
+import { controlledInstallObservationBaseSchema, controlledInstallPlanSchema } from "./controlled-install.js";
 import { installProducerIdentitySchema, installProducerSnapshotSchema } from "./install-producer-activity.js";
 
 const count = z.number().int().nonnegative().safe();
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const unit = z.string().regex(/^[a-zA-Z0-9_.@-]+\.service$/);
-const legacyShape = controlledInstallObservationSchema.innerType().shape;
+const legacyShape = controlledInstallObservationBaseSchema.shape;
 const distinct = (values: string[]) => new Set(values).size === values.length;
 const sameSet = (left: string[], right: string[]) => left.length === right.length && left.every(value => right.includes(value));
 
@@ -29,7 +29,7 @@ export const liveInstallPlanSchema = z.object({
 });
 export type LiveInstallPlan = z.infer<typeof liveInstallPlanSchema>;
 
-export const liveInstallObservationSchema = controlledInstallObservationSchema.innerType()
+export const liveInstallObservationSchema = controlledInstallObservationBaseSchema
   .omit({ backend: true }).extend({
     source: z.literal("host-probe-v2"), observedMonotonicMs: count,
     hostBootIdSha256: digest, manifestSha256: digest, coverage: z.enum(["complete", "unknown"]),

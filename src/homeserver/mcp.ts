@@ -10,7 +10,7 @@ import type { ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { clampMaxTokensForModel, maxTokensTier, reservationMaxTokens, type HomeserverConfig } from "./config.js";
 import { getRunningSnapshot, listModels } from "./model-admin.js";
-import { admitHostMemory, type HostMemoryAdmissionDeps } from "./host-memory-admission.js";
+import { admitHostMemoryWithLease, dispatchHoldingLease, type HostMemoryAdmissionDeps, type StartLease } from "./host-memory-admission.js";
 import { AdmissionCancelled, AdmissionController, AdmissionRejected, type Lane } from "./admission.js";
 import { recordUsage, type QuotaReservation } from "./quota.js";
 import { quotaScopeForPrincipal, describeQuotaFailure, type QuotaFailureDetail } from "./quota-error.js";
@@ -348,6 +348,7 @@ const ASK_BATCH_OUTPUT_SCHEMA = {
           usage: { oneOf: [ASK_USAGE_OUTPUT_SCHEMA, { type: "null" }] },
           reasoning_content: { type: ["string", "null"] },
           reasoning_truncated: { type: ["boolean", "null"] },
+          feedback_handle: { type: "string" },
           error: {
             oneOf: [
               { type: "null" },
@@ -690,8 +691,10 @@ function toolDefs(principal: McpPrincipal, cfg: HomeserverConfig): McpToolDef[] 
           type: "array",
           minItems: 1,
           maxItems: ASK_BATCH_MAX_TASKS,
-          description: `1–${ASK_BATCH_MAX_TASKS} independent ask calls; each item takes exactly the ask tool's arguments`,
-          items: askDef.inputSchema,
+          description: `1–${ASK_BATCH_MAX_TASKS} independent ask calls; each item takes the ask tool's arguments (set content_capture on the batch, not on single tasks)`,
+          // INFER-533: the opt-out is confirmed for the whole batch only, so the item schema does
+          // not advertise a per-task content_capture (the batch-level property below carries it).
+          items: withoutProperty(askDef.inputSchema, "content_capture"),
         },
         ...(isKeyedExposureFingerprintAvailable() ? {
           content_capture: {
@@ -797,6 +800,8 @@ export interface RunChatArgs {
   contentCapture?: ContentCapture;
   /** ask_batch: aborted when the client has gone; passed to admission and re-checked before dispatch. */
   abortSignal?: AbortSignal;
+  /** Plain ask (INFER-352): aborted when the client has gone; re-checked before dispatch only. */
+  clientClosed?: AbortSignal;
   /** ask_batch: re-checked after admission, before dispatch; false rolls the item back unbilled. */
   stillAuthorized?: () => boolean;
 }
@@ -1126,10 +1131,12 @@ export async function runChatCompletion(
   const reservation: QuotaReservation = q.reservation;
 
   // INFER-525: one rollback for an item that never ran. Attempts BOTH reconciliations even if
-  // the first throws (e.g. SQLITE_BUSY) and records a failed refund without content.
-  const rollbackUnrun = (): void => {
-    // Content-free recovery detail: request id, key alias and the reserved token estimate.
-    const detail = { request_id: inferenceRequestId, alias: principal.alias, reserved_tokens: estTokens };
+  // the first throws (e.g. SQLITE_BUSY) and records a failed refund without content. INFER-533:
+  // a failed refund is logged with the safe class of the fault that made the item not run, under
+  // the same request id, so an operator can tie the two together.
+  const rollbackUnrun = (cause: string): void => {
+    // Content-free recovery detail: request id, key alias, the reserved token estimate and cause.
+    const detail = { request_id: inferenceRequestId, alias: principal.alias, reserved_tokens: estTokens, cause };
     try {
       releaseReserve();
     } catch (error) {
@@ -1156,7 +1163,7 @@ export async function runChatCompletion(
     if (err instanceof AdmissionCancelled) {
       // INFER-525: the batch's client left while this item queued — drop the queue entry and
       // roll back every reservation, exactly like a busy refusal; nothing ran or is billed.
-      rollbackUnrun();
+      rollbackUnrun("client_closed");
       logInferenceFailure(499, "client_closed", "client_closed", "n/a");
       return {
         ok: false,
@@ -1169,7 +1176,7 @@ export async function runChatCompletion(
     }
     // M1: roll back the credit and daily reservations — this request never ran, so it must not
     // consume the caller's budget (both attempted even if one write fails).
-    rollbackUnrun();
+    rollbackUnrun(err instanceof AdmissionRejected ? "server_busy" : faultClass(err));
     if (err instanceof AdmissionRejected) {
       // Mirror the HTTP path: an admission reject (503 busy) increments the per-lane rejection
       // counter and logs a content-blind "/mcp/ask" busy row.
@@ -1191,16 +1198,18 @@ export async function runChatCompletion(
   // #350: whole-host memory admission before anything that could make llama-swap start a model.
   // A refusal releases the slot and rolls back the credit/quota reservations exactly like the
   // server_busy path above; the call never ran, so it is not billed or recorded as a delegation.
+  let startLease: StartLease | null = null;
   if (hostMemoryAdmission !== undefined) {
-    const memoryRejection = await admitHostMemory(cfg.hostMemoryAdmission, args.model, hostMemoryAdmission, canonModel)
+    const { rejection: memoryRejection, lease } = await admitHostMemoryWithLease(cfg.hostMemoryAdmission, args.model, hostMemoryAdmission, canonModel)
       .catch((err: unknown) => {
         release();
-        rollbackUnrun();
+        rollbackUnrun(faultClass(err));
         throw err;
       });
+    startLease = lease;
     if (memoryRejection !== null) {
       release();
-      rollbackUnrun();
+      rollbackUnrun(memoryRejection.code);
       recordRequest({
         model: canonModel,
         outcome: "memory_refused",
@@ -1225,9 +1234,10 @@ export async function runChatCompletion(
 
   // INFER-525 review: a batch item that waited in the admission queue must not reach the backend
   // (or bill) once its client has disconnected. Roll back exactly like a busy refusal.
-  if (args.abortSignal?.aborted === true) {
+  if (args.abortSignal?.aborted === true || args.clientClosed?.aborted === true) {
+    startLease?.release();
     release();
-    rollbackUnrun();
+    rollbackUnrun("client_closed");
     logInferenceFailure(499, "client_closed", "client_closed", "admitted");
     return {
       ok: false,
@@ -1269,14 +1279,23 @@ export async function runChatCompletion(
   };
 
   let authorizedNow = true;
+  // INFER-533: a lookup fault is refused like a revoked key, but its refund cause says which it was.
+  let unauthorizedCause = "invalid_api_key";
   try {
     authorizedNow = args.stillAuthorized === undefined || args.stillAuthorized();
-  } catch {
+  } catch (error) {
     authorizedNow = false;
+    unauthorizedCause = "authorization_lookup_failed";
+    // Recorded whether or not the refund below succeeds; content-free (no exception text).
+    console.warn("ask authorization re-check failed", {
+      request_id: inferenceRequestId, alias: principal.alias, cause: unauthorizedCause,
+      reason: error instanceof Error ? error.name : "unknown",
+    });
   }
   if (!authorizedNow) {
+    startLease?.release();
     release();
-    rollbackUnrun();
+    rollbackUnrun(unauthorizedCause);
     logInferenceFailure(401, "auth_failed", "invalid_api_key", "admitted");
     return {
       ok: false,
@@ -1303,7 +1322,7 @@ export async function runChatCompletion(
   let metricPrompt: number | null = null;
   let metricCompletion: number | null = null;
   try {
-    const upstreamPromise = fetch(`${cfg.lmStudioBaseUrl}/chat/completions`, {
+    const upstreamPromise = dispatchHoldingLease(startLease, () => fetch(`${cfg.lmStudioBaseUrl}/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json", ...currentTraceHeaders() },
       // #8: a single completion only — the MCP path never forwards an `n` parameter, so it cannot
@@ -1320,7 +1339,8 @@ export async function runChatCompletion(
         ...(args.responseFormat !== undefined ? { response_format: args.responseFormat } : {}),
       }),
       signal: AbortSignal.timeout(cfg.callTimeoutMs),
-    });
+    }));
+    // INFER-352: dispatchHoldingLease ends the lease on the backend's HTTP answer; a failed call keeps it.
     // Dispatch has been initiated: record the exposure before awaiting the result, so it is
     // still recorded when the upstream call later fails.
     try {
@@ -1659,6 +1679,11 @@ interface ToolCallContext {
   /** #350 whole-host memory admission readers; absent in tests that predate it (feature then inert). */
   hostMemoryAdmission?: HostMemoryAdmissionDeps;
   inflight: { inc: (alias: string) => void; dec: (alias: string) => void; current: (alias: string) => number };
+  /**
+   * INFER-352: aborted when this /mcp POST's client has gone. Checked after memory admission by
+   * `ask` and `tokenize`, so a departed caller never cold-starts a model.
+   */
+  clientClosed?: AbortSignal;
   /** #487: transport-level `X-Content-Capture: none` on this /mcp POST (validated by the gateway). */
   contentCapture?: ContentCapture;
   /** Aborted when the client connection closes before the response is written (ask_batch stops starting tasks). */
@@ -1871,10 +1896,12 @@ async function callTool(
       minP,
       ...(contentCapture === "suppressed" ? { contentCapture } : {}),
       ...(ctx.signal === undefined ? {} : { abortSignal: ctx.signal }),
+      ...(ctx.clientClosed === undefined ? {} : { clientClosed: ctx.clientClosed }),
       // Final pre-dispatch check (Codex rounds 6–7): a batch item, and any ask carrying key-granted
       // attachments, re-checks its exact credential; the latter also re-checks the grant is unchanged.
       ...(ctx.signal !== undefined || (filesAccess?.mode === "key" && files !== undefined && files.length > 0) ? {
-        stillAuthorized: () => safeCredentialCheck(ctx.principal)
+        // A lookup that throws propagates, so the refund cause can tell it from a revoked key.
+        stillAuthorized: () => askBatchCredentialStillValid(ctx.principal)
           && (filesAccess?.mode !== "key" || files === undefined || files.length === 0
             || JSON.stringify(getKeyFileRootsByHash(ctx.principal.keyHash)) === JSON.stringify(filesAccess.roots)),
       } : {}),
@@ -1943,7 +1970,13 @@ interface AskBatchEntry {
   finish_reason: string | null;
   truncated: boolean | null;
   usage: unknown;
+  feedback_handle?: string;
   error: { message: string; m5_code: string | null; retryable: boolean; retry_after_seconds: number | null } | null;
+}
+
+/** Content-free class of a thrown value for logs: the error's name, never its message. */
+function faultClass(error: unknown): string {
+  return error instanceof Error ? error.name : "unknown";
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -1966,6 +1999,8 @@ function askBatchEntry(index: number, out: ToolCallOutcome): AskBatchEntry {
       reasoning_content: (structured["reasoning_content"] as string | null | undefined) ?? null,
       reasoning_truncated: (structured["reasoning_truncated"] as boolean | null | undefined) ?? null,
     } : {}),
+    // INFER-533: keep the per-item feedback handle a single ask would have returned.
+    ...(typeof structured?.["feedback_handle"] === "string" ? { feedback_handle: structured["feedback_handle"] } : {}),
     error: out.isError
       ? {
           message: out.text,
@@ -2027,6 +2062,19 @@ function safeCredentialCheck(principal: McpPrincipal): boolean {
   }
 }
 
+/** A copy of an object schema without one property (and without it in `required`). */
+function withoutProperty<T extends { properties?: Record<string, unknown>; required?: readonly string[] }>(schema: T, name: string): T {
+  const { [name]: _dropped, ...properties } = schema.properties ?? {};
+  return {
+    ...schema,
+    ...(schema.properties ? { properties } : {}),
+    ...(schema.required ? { required: schema.required.filter((key) => key !== name) } : {}),
+  };
+}
+
+/** Marks a whole-batch refusal returned before any task ran (INFER-533). */
+const ASK_BATCH_NOT_RUN_META = Object.freeze({ m5_code: "invalid_request", retryable: false });
+
 /**
  * INFER-525: run several independent `ask` tasks in one tool call. Every task is dispatched through
  * callTool("ask") itself, so authorization, model allow-lists, files grants, credits, quotas,
@@ -2037,15 +2085,15 @@ function safeCredentialCheck(principal: McpPrincipal): boolean {
 async function runAskBatch(args: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolCallOutcome> {
   const unknownKeys = Object.keys(args).filter((key) => key !== "tasks" && key !== "content_capture");
   if (unknownKeys.length > 0) {
-    return { text: `ask_batch: unknown argument '${unknownKeys[0]}'.`, isError: true, trace: badRequestTrace() };
+    return { text: `ask_batch: unknown argument '${unknownKeys[0]}'.`, isError: true, meta: ASK_BATCH_NOT_RUN_META, trace: badRequestTrace() };
   }
   const tasks = args["tasks"];
   if (!Array.isArray(tasks) || tasks.length === 0 || tasks.length > ASK_BATCH_MAX_TASKS) {
-    return { text: `ask_batch requires 'tasks': an array of 1–${ASK_BATCH_MAX_TASKS} ask argument objects.`, isError: true, trace: badRequestTrace() };
+    return { text: `ask_batch requires 'tasks': an array of 1–${ASK_BATCH_MAX_TASKS} ask argument objects.`, isError: true, meta: ASK_BATCH_NOT_RUN_META, trace: badRequestTrace() };
   }
   const batchCapture = args["content_capture"];
   if (batchCapture !== undefined && batchCapture !== CONTENT_CAPTURE_NONE) {
-    return { text: `ask_batch: 'content_capture' must be '${CONTENT_CAPTURE_NONE}' when given.`, isError: true, trace: badRequestTrace() };
+    return { text: `ask_batch: 'content_capture' must be '${CONTENT_CAPTURE_NONE}' when given.`, isError: true, meta: ASK_BATCH_NOT_RUN_META, trace: badRequestTrace() };
   }
   if (batchCapture === CONTENT_CAPTURE_NONE && !isKeyedExposureFingerprintAvailable()) {
     return {
@@ -2060,7 +2108,6 @@ async function runAskBatch(args: Record<string, unknown>, ctx: ToolCallContext):
   const traces: Array<McpTraceOverride | undefined> = new Array(tasks.length);
   const concurrency = Math.max(1, Math.min(ctx.principal.maxParallel > 0 ? ctx.principal.maxParallel : 1, ASK_BATCH_MAX_CONCURRENCY, tasks.length));
   let next = 0;
-  let suppressionAcknowledged = false;
   const worker = async (): Promise<void> => {
     while (next < tasks.length) {
       const index = next++;
@@ -2083,12 +2130,13 @@ async function runAskBatch(args: Record<string, unknown>, ctx: ToolCallContext):
         const taskArgs = batchCapture === undefined || "content_capture" in item ? item : { ...item, content_capture: batchCapture };
         try {
           out = await callTool("ask", taskArgs, ctx);
-        } catch {
+        } catch (error) {
+          // INFER-533: keep the cause (its class only, never content) of an item turned into an error.
+          console.warn("ask_batch: task failed inside the gateway", { index, reason: faultClass(error) });
           out = { text: "This task failed inside the gateway; other tasks were not affected.", isError: true,
             meta: { m5_code: "upstream_error", retryable: false }, trace: genericToolErrorTrace() };
         }
       }
-      if (out.meta?.["content_capture"] === CONTENT_CAPTURE_SUPPRESSED) suppressionAcknowledged = true;
       results[index] = askBatchEntry(index, out);
       traces[index] = out.trace ?? (out.isError ? genericToolErrorTrace() : undefined);
     }
@@ -2102,7 +2150,11 @@ async function runAskBatch(args: Record<string, unknown>, ctx: ToolCallContext):
     text: renderAskBatchText(results),
     isError: succeeded === 0,
     structuredContent,
-    ...(batchCapture === CONTENT_CAPTURE_NONE && suppressionAcknowledged ? { meta: { content_capture: CONTENT_CAPTURE_SUPPRESSED } } : {}),
+    // INFER-533: every task of an accepted opt-out batch runs, if at all, with content_capture
+    // "none" (a task's own value can only be "none"; anything else is refused before dispatch), so
+    // the batch confirms suppression whatever its items' outcomes. A client then needs no guess
+    // about which failed items never ran.
+    ...(batchCapture === CONTENT_CAPTURE_NONE ? { meta: { content_capture: CONTENT_CAPTURE_SUPPRESSED } } : {}),
     ...(succeeded === 0 ? { trace: traces.find((trace) => trace !== undefined) ?? genericToolErrorTrace() } : {}),
   };
 }
@@ -2187,7 +2239,9 @@ export async function handleMcpPost(rawBody: string, res: ServerResponse, ctx: T
     if (canWatch) res.once("close", onClose);
     let out: Awaited<ReturnType<typeof callTool>>;
     try {
-      out = await callTool(name, toolArgs, name === "ask_batch" ? { ...ctx, signal: ctx.signal ?? abort.signal } : ctx);
+      out = await callTool(name, toolArgs, name === "ask_batch"
+        ? { ...ctx, signal: ctx.signal ?? abort.signal }
+        : { ...ctx, clientClosed: abort.signal });
     } finally {
       if (canWatch) res.off("close", onClose);
     }
