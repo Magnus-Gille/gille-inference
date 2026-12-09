@@ -61,6 +61,9 @@ CACHE_MAX_KB=${CACHE_MAX_KB:-20971520}           # all caches together (20 GiB)
 # Host paths no job or mirror unit may see (in addition to /home, /root, /var and /run).
 HIDE='-/mnt -/media -/srv -/boot -/opt/llama.cpp -/dev/hugepages -/dev/mqueue -/etc/ssh -/etc/systemd -/etc/gille-inference -/etc/claude-code -/etc/claude-op -/etc/krutrok-egress -/etc/sudoers.d -/etc/tailscale'
 # The mirror may reach the internet only: every IPv4 route except the default must lie in here.
+# The mirror resolves names through public resolvers, so it needs no exception for loopback (the
+# systemd-resolved stub at 127.0.0.53 would also reach every service listening on 0.0.0.0).
+MIRROR_DNS=${MIRROR_DNS:-1.1.1.1 9.9.9.9}
 BLOCKED_V4='10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16'
 GATEWAY_PORT=${GATEWAY_PORT:-8080}
 BACKEND_PORT=${BACKEND_PORT:-8091}
@@ -111,7 +114,7 @@ check_host_tools() {
   done
   compgen -G "/usr/share/vulkan/icd.d/lvp_icd*.json" >/dev/null \
     || die "the lavapipe Vulkan driver is missing (sudo apt install mesa-vulkan-drivers)"
-  [ -d /run/systemd/resolve ] || die "systemd-resolved is not running (the mirror resolves through it)"
+  [ -e /etc/resolv.conf ] || die "/etc/resolv.conf is missing"
 }
 
 check_toolchain() {  # every file root-owned and not group- or world-writable
@@ -231,7 +234,7 @@ INODE_RESERVE=$INODE_RESERVE
 CACHE_MAX_KB=$CACHE_MAX_KB
 HIDE='$HIDE'
 MIRROR_DENY='localhost link-local multicast $BLOCKED_V4 ::/0'
-MIRROR_ALLOW='127.0.0.53 127.0.0.54'
+MIRROR_RESOLV=$(readlink -f /etc/resolv.conf)
 PROBE_ADDRS='$(probe_addrs)'
 CONF
 }
@@ -300,6 +303,12 @@ write_files() {
   install -d -o root -g root -m 0755 "$ETC" "$LIB"
   install -d -o root -g "$MIRROR_USER" -m 0750 "$ETC/mirror"
   install -m 0644 /dev/stdin "$ETC/mirror/known_hosts" <<<"$GITHUB_HOSTKEY"
+  local ns resolv=""
+  for ns in $MIRROR_DNS; do
+    [[ $ns =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "MIRROR_DNS must list IPv4 addresses"
+    resolv+="nameserver $ns"$'\n'
+  done
+  install -m 0644 /dev/stdin "$ETC/mirror/resolv.conf" <<<"$resolv"
   if [ -e "$ETC/mirror/deploy_key" ] || [ -L "$ETC/mirror/deploy_key" ]; then
     [ -f "$ETC/mirror/deploy_key" ] && [ ! -L "$ETC/mirror/deploy_key" ] && [ "$(stat -c %u "$ETC/mirror/deploy_key")" = 0 ] \
       || die "$ETC/mirror/deploy_key must be a plain file owned by root"
@@ -429,7 +438,7 @@ remove)
   drain_runner
   for u in "${UNITS[@]}"; do rm -f -- "${UNIT_DIR:?}/$u"; done
   systemctl daemon-reload
-  rm -rf -- "${STATE:?}" "${LIB:?}" "${DISPATCH:?}" "${CLIENT:?}" "${ETC:?}/render.conf" "${ETC:?}/tools.json" "${ETC:?}/verified" "${ETC:?}/mirror/known_hosts"
+  rm -rf -- "${STATE:?}" "${LIB:?}" "${DISPATCH:?}" "${CLIENT:?}" "${ETC:?}/render.conf" "${ETC:?}/tools.json" "${ETC:?}/verified" "${ETC:?}/mirror/known_hosts" "${ETC:?}/mirror/resolv.conf"
   if [ -e "$ETC/mirror/deploy_key" ]; then
     # Kept for a later install, but root-only before its group can be deleted and its GID reused.
     chown -R root:root "$ETC/mirror"

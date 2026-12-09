@@ -207,7 +207,7 @@ boundary**. Code: `deploy/krutrok-render/`; tests: `tests/krutrok-render.test.ts
 | Piece | Runs as | Can |
 | --- | --- | --- |
 | `krutrok-render-dispatch.path` + `.service` | root | Starts within a second of a spec in `/var/lib/krutrok-render/incoming`. Copies spec and patch without following links, validates the spec, starts every piece of work as a transient unit, writes status, log and the result tar. Never runs job code and never parses job output. |
-| Mirror units | `krutrok-mirror` | Fetch the krutrok repo into a bare mirror and stream `git archive` of one commit. Internet over IPv4 only: the cgroup filter denies loopback (except the resolver stub), private, CGNAT/tailnet, link-local, multicast and all IPv6, and install refuses a host with an IPv4 route outside those ranges (other than the default route). `/run` and `/var` are private, and only IPv4 sockets are allowed. Optional read-only deploy key in `/etc/krutrok-render/mirror/`. |
+| Mirror units | `krutrok-mirror` | Fetch the krutrok repo into a bare mirror and stream `git archive` of one commit. Internet over IPv4 only: the cgroup filter denies loopback (with no exception: it resolves names through public resolvers, `MIRROR_DNS`, default 1.1.1.1 and 9.9.9.9, from its own `resolv.conf`), private, CGNAT/tailnet, link-local, multicast and all IPv6, and install refuses a host with an IPv4 route outside those ranges (other than the default route). `/run` and `/var` are private, and only IPv4 sockets are allowed. Optional read-only deploy key in `/etc/krutrok-render/mirror/`. |
 | Job units | `krutrok-job` | Unpack, apply the patch (`git apply`), run each step (`step.py` execs the validated argv, never through a shell or systemd's parsing), package `out/`. No network (`PrivateNetwork`, `IPAddressDeny=any`, only `AF_UNIX` sockets in a private `/run` and `/tmp`), no devices (no GPU; its own 1 GiB `/dev/shm`), no home directories, `/var` and `/srv` (models), configuration such as `/etc/ssh`, `/etc/systemd` and `/etc/gille-inference` hidden, read-only system, only its own cache directory writable; no capabilities, `NoNewPrivileges`, `@system-service` syscalls; memory, swap, tasks and file size capped; lowest CPU and IO priority; first in line for the OOM killer. |
 | `krutrok-render` group | (no members in step 1) | Submit jobs and read status, log and results. The gateway lane (step 2) is its only intended member. |
 
@@ -279,8 +279,7 @@ state (queue, results, caches, mirror), and the accounts and group it created (n
 ones it did not create). A deploy key is kept, made root-only first; the toolchain in
 `/opt/krutrok-render` is kept for a later install. Toolchain changes close admission and retain the prior generation until install or verify passes again. A removal that cannot confirm the runner has stopped preserves its files with admission closed.
 
-**Accepted residual risks (step 1):** the mirror's resolver exception allows any port on
-127.0.0.53/54 (only systemd-resolved listens there); a route added between two mirror runs is
+**Accepted residual risks (step 1):** a route added between two mirror runs is
 caught at the next run; a dispatcher killed outright leaves its units unmonitored until systemd
 restarts it (5 s), when it stops them. Job code can change its own later jobs' results through the
 cache of the same key (same principal, no privilege gain).

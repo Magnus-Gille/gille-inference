@@ -46,10 +46,10 @@ SANDBOX=(-p User="$JOB_USER" -p Group="$JOB_USER" -p PrivateNetwork=yes -p IPAdd
   -p MemorySwapMax=0 -p TasksMax="$TASKS_MAX" -p LimitFSIZE="$FILE_MAX")
 MIRROR_SANDBOX=(-p User="$MIRROR_USER" -p Group="$MIRROR_USER" -p ProtectSystem=strict
   -p ProtectHome=yes -p PrivateTmp=yes -p PrivateIPC=yes -p PrivateDevices=yes -p DevicePolicy=closed
-  -p TemporaryFileSystem=/run -p BindPaths="$MIRROR:$MIRROR_MNT" -p BindReadOnlyPaths=/run/systemd/resolve
+  -p TemporaryFileSystem=/run -p BindPaths="$MIRROR:$MIRROR_MNT" -p BindReadOnlyPaths="$ETC/mirror/resolv.conf:$MIRROR_RESOLV"
   -p "TemporaryFileSystem=/var:ro" -p "TemporaryFileSystem=/dev/shm:size=64M,mode=1777"
   -p "RestrictAddressFamilies=AF_INET" -p "IPAddressDeny=$MIRROR_DENY"
-  -p "IPAddressAllow=$MIRROR_ALLOW" -p "InaccessiblePaths=$HIDE" -p TimeoutStopSec=5 -p SendSIGKILL=yes
+  -p "InaccessiblePaths=$HIDE" -p TimeoutStopSec=5 -p SendSIGKILL=yes
   -p NoNewPrivileges=yes -p ProtectKernelTunables=yes
   -p ProtectKernelModules=yes -p ProtectKernelLogs=yes -p ProtectControlGroups=yes
   -p ProtectClock=yes -p ProtectHostname=yes -p ProtectProc=invisible -p RestrictNamespaces=yes
