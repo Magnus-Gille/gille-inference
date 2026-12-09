@@ -191,7 +191,8 @@ describe("model-load tracing", () => {
           } as Response;
         }
         if (url.endsWith("/v1/chat/completions")) {
-          chatBody = JSON.parse(String(init?.body)) as { model?: string };
+          // The warm-up body is a one-shot stream (INFER-570); read it as the backend would.
+          chatBody = JSON.parse(await new Response(init?.body as BodyInit).text()) as { model?: string };
           return { ok: true, status: 200 } as Response;
         }
         throw new Error(`unexpected url ${url}`);
