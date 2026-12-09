@@ -321,8 +321,9 @@ settings, no ad-hoc backend traffic around the gateway. Only this repo's reviewe
 may reach the backend, under its own runbook contract: production mutations need the owner's
 explicit confirmation (never an evaluation envelope); non-production evaluation may use an
 owner-approved envelope. Owner confirmation does not replace a verified drain and admission fence:
-a procedure that restarts the backend or changes residency without them is blocked until
-reconciled (INFER-563). Using an
+a procedure that restarts the backend or changes residency outside normal gateway admission
+without them is blocked until reconciled (INFER-563); admitted requests such as the post-deploy
+`ask` smoke test stay allowed. Using an
 installed supervised service within its contract is not a change. The owner may contain an
 incident first and ticket the sanitized follow-up afterwards; incident details stay private.
 
