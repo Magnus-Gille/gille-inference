@@ -61,8 +61,14 @@ export function withCodeLoopDeadline(deps: CodeLoopDeps, deadline: CodeLoopDeadl
     ...(deps.beforeModelStart ? {
       beforeModelStart: async (model, options) => {
         deadline.assertActive();
-        await deps.beforeModelStart!(model, options);
-        deadline.assertActive();
+        const lease = await deps.beforeModelStart!(model, options);
+        try {
+          deadline.assertActive();
+        } catch (err) {
+          lease?.release();
+          throw err;
+        }
+        return lease;
       },
     } : {}),
     ...(deps.codeLoopTransportProbe ? {
