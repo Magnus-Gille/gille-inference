@@ -176,6 +176,7 @@ class DurableProbeGate:
         self.blocked_record = None
         self.attempted_block = None
         self.recovery_only = False
+        self.adopted_recovery = None
         self.issued = None
         self.start_evidence = None
 
@@ -296,7 +297,25 @@ class DurableProbeGate:
         self.claim_block(expected_run_id, int(deadline), value)
         self.issued = gate
         self.recovery_only = True
-        return ClosedProbeRun(boot_id, expected_run_id, int(deadline), invocation)
+        self.adopted_recovery = ClosedProbeRun(boot_id, expected_run_id, int(deadline), invocation)
+        return self.adopted_recovery
+
+    def read_recovery_start(self, run: ClosedProbeRun) -> bytes:
+        self.require_owned_block()
+        if self.adopted_recovery is None or run != self.adopted_recovery or run.boot_id != self.boot_id:
+            raise ProbeRefused("start evidence requires the adopted run from this boot")
+        try:
+            staged_release = read_record(self.stage, RELEASE)
+        except FileNotFoundError:
+            staged_release = None
+        if staged_release != self.issued:
+            raise ProbeRefused("probe release changed during independent observation")
+        try:
+            value = read_record(self.witness, START_EVIDENCE, mode=0o600, maximum=MAX_START_EVIDENCE)
+        except FileNotFoundError as error:
+            raise ProbeRefused("sealed probe start evidence is missing") from error
+        self.require_owned_block()
+        return value
 
     def require_owned_block(self):
         self.check_lock()

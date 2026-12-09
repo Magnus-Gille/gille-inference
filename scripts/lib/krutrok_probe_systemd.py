@@ -23,7 +23,9 @@ from typing import Protocol
 
 from .accounted_host_io import PinnedDirectory, boottime_ns
 from .krutrok_probe_device import BPFTOOL, verify_device_policy, verify_device_snapshot
-from .krutrok_probe_host import CGROUP_BASE, SYSTEMCTL, ProtectedHostPolicy, read_host_state
+from .krutrok_probe_host import (
+    CGROUP_BASE, OOM_FIELDS, SYSTEMCTL, HostState, ProtectedHostPolicy, ProtectedService, read_host_state,
+)
 from .krutrok_probe_isolation import verify_probe_isolation
 from .krutrok_probe_result import observe_probe_result
 from .krutrok_probe_supervisor import HOST_STAGE, ID, RESERVE_NS, STOP_NS, ProbeRefused, supervise_probe
@@ -550,6 +552,95 @@ class SystemdProbeOperations:
             self.process = None
         while self.protected_pidfds:
             self.io.close(self.protected_pidfds.pop())
+
+
+@dataclass(frozen=True)
+class ProbeStartEvidence:
+    activation: str
+    slice: Identity
+    protected_host: HostState
+    lease_digest: str
+
+
+def _bounded_counter(value, limit=2**64):
+    if type(value) is not int or not 0 <= value < limit:
+        raise ValueError("invalid counter")
+    return value
+
+
+def _parse_protected_baseline(raw, boot_id, policy: ProtectedHostPolicy) -> HostState:
+    if (type(raw) is not dict or set(raw) != {"boot_id", "host_oom_kills", "services"}
+            or raw["boot_id"] != boot_id or type(raw["services"]) is not list
+            or len(raw["services"]) != len(policy.units)):
+        raise ValueError("invalid baseline")
+    services = []
+    for unit, item in zip(policy.units, raw["services"], strict=True):
+        if (type(item) is not dict
+                or set(item) != {"unit", "invocation", "pid", "restarts", "cgroup", "oom_events"}
+                or item["unit"] != unit or ID.fullmatch(item["invocation"]) is None
+                or type(item["cgroup"]) is not list or len(item["cgroup"]) != 2
+                or type(item["oom_events"]) is not list or len(item["oom_events"]) != len(OOM_FIELDS)):
+            raise ValueError("invalid baseline service")
+        pid = _bounded_counter(item["pid"], 2**31)
+        device, inode = map(_bounded_counter, item["cgroup"])
+        if pid < 2 or inode == 0:
+            raise ValueError("invalid baseline service identity")
+        services.append(ProtectedService(unit, item["invocation"], pid, _bounded_counter(item["restarts"], 10**10),
+                                         (device, inode), tuple(map(_bounded_counter, item["oom_events"]))))
+    return HostState(boot_id, _bounded_counter(raw["host_oom_kills"]), tuple(services))
+
+
+def _parse_probe_start(raw, run, plan_digest, policy):
+    try:
+        fields = json.loads(raw)
+        if (type(fields) is not dict
+                or set(fields) != {"version", "bootId", "runId", "deadlineNs", "approvalSha256", "activation",
+                                   "sliceDevice", "sliceInode", "protectedHost", "leaseDigest"}
+                or type(fields["version"]) is not int or fields["version"] != 1
+                or fields["bootId"] != run.boot_id or fields["runId"] != run.run_id
+                or fields["deadlineNs"] != str(run.deadline_ns) or fields["approvalSha256"] != plan_digest
+                or re.fullmatch(r"[0-9a-f]{64}", plan_digest) is None
+                or ID.fullmatch(fields["activation"]) is None
+                or re.fullmatch(r"[0-9a-f]{64}", fields["leaseDigest"]) is None
+                or raw != (json.dumps(fields, separators=(",", ":"), sort_keys=True) + "\n").encode("ascii")):
+            raise ValueError("invalid start binding")
+        device = _bounded_counter(fields["sliceDevice"])
+        inode = _bounded_counter(fields["sliceInode"])
+        if inode == 0:
+            raise ValueError("invalid slice identity")
+        baseline = _parse_protected_baseline(fields["protectedHost"], run.boot_id, policy)
+        return ProbeStartEvidence(fields["activation"], Identity(device, inode), baseline, fields["leaseDigest"])
+    except (RecursionError, TypeError, ValueError) as error:
+        raise ProbeRefused("sealed probe start evidence does not bind the approved run") from error
+
+
+def verify_stopped_systemd_probe(io, gate, run, *, plan_digest) -> ProbeStartEvidence:
+    """Prove the recorded same-boot slice is empty, while retaining the closed witness."""
+    deadline = io.clock() + STOP_NS
+    with io.until(deadline):
+        sealed = gate.read_recovery_start(run)
+        evidence = _parse_probe_start(sealed, run, plan_digest, io.protected_policy)
+        service = io.state(SERVICE)
+        parent = io.state(SLICE)
+        if service == UnitState("inactive", "dead", "", "", "", 0):
+            # A former systemd-run process can outlive the witness lock. Absence by
+            # itself cannot distinguish collection from submission still pending.
+            if run.invocation is None:
+                raise ProbeRefused("probe start acknowledgement is missing")
+        elif (not service.idle() or service.activation != evidence.activation
+              or (run.invocation is not None and service.invocation != run.invocation)):
+            raise ProbeRefused("could not prove the owned probe service is idle")
+        if parent.active != "active" or parent.group != SLICE_GROUP or parent.job:
+            raise ProbeRefused("recorded probe slice is unavailable")
+        receipt = {"check": "verify-empty-slice", "sliceDevice": evidence.slice.device,
+                   "sliceInode": evidence.slice.inode}
+        if (io.cgroup(SLICE_GROUP) != evidence.slice
+                or io.verifier("verify-empty-slice", *evidence.slice.args()) != receipt
+                or io.state(SERVICE) != service or io.state(SLICE) != parent
+                or io.cgroup(SLICE_GROUP) != evidence.slice or gate.read_recovery_start(run) != sealed
+                or io.clock() >= deadline):
+            raise ProbeRefused("could not verify the bound probe slice is empty")
+    return evidence
 
 
 def run_systemd_probe(host: ProtectedProbeHost, gate, *, digests, device_policy_sha256, plan_digest,

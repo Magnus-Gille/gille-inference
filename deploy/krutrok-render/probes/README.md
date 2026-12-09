@@ -90,7 +90,16 @@ Each new owned run can replace the last record after closing admission. The reco
 preserves the comparison point for recovery and grants no permission to reopen admission.
 
 `recover_probe` reconciles a retained closed run without launching another probe.
-Recovery of a prior-boot run requires empty current staging.
+For a retained run from the current boot, `verify_stopped_systemd_probe` checks the
+root-owned start record against the adopted witness and externally approved plan digest. It
+requires an idle fixed service with the retained activation, or an absent service with a
+previously acknowledged invocation recorded in the release. A missing unit without an
+acknowledgement can still have a delayed start pending. The check verifies emptiness of the
+exact recorded slice using the approved native verifier. It
+rechecks the unit, slice, release and start record before returning the recorded protected
+baseline and lease digest for subsequent comparisons. A live or ambiguous service keeps the
+witness closed. This read-only check issues no stop, retires no lease, and grants no readiness.
+Recovery of a prior-boot run requires empty current staging and separate current-boot evidence.
 `reconcile_probe_boot` renews a clean prior-boot witness only after restaging
 `/run`, checking for prior probe or foreign maintenance activity, and checking current host health.
 `scripts/lib/krutrok_probe_systemd.py` is the systemd-side adapter. It requires Python 3.11 or

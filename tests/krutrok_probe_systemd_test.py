@@ -1,5 +1,5 @@
 from contextlib import contextmanager, nullcontext
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -11,12 +11,13 @@ from unittest.mock import patch
 from scripts.lib import krutrok_probe_supervisor as supervisor
 
 from scripts.lib.krutrok_probe_supervisor import (
-    START_EVIDENCE, ProbeRefused, locked_gate, record, supervise_probe,
+    ClosedProbeRun, START_EVIDENCE, ProbeRefused, locked_gate, record, supervise_probe,
 )
 from scripts.lib.krutrok_probe_host import HostState, ProtectedHostPolicy, ProtectedService
 from scripts.lib.krutrok_probe_systemd import (
     ACTIVATION_PREFIX, ARTIFACTS, PROBE, SERVICE, SERVICE_GROUP, SLICE, SLICE_GROUP, TRANSIENT_FRAGMENT,
-    Identity, LinuxProbeIO, SystemdProbeOperations, UnitState, parse_cgroup_receipt, parse_unit, transient_argv,
+    Identity, LinuxProbeIO, SystemdProbeOperations, UnitState, parse_cgroup_receipt, parse_unit,
+    transient_argv, verify_stopped_systemd_probe,
 )
 from krutrok_probe_supervisor_test import publish_exclusive
 
@@ -24,6 +25,7 @@ BOOT = "11111111-2222-4333-8444-555555555555"
 RUN = "1" * 32
 INVOCATION = "2" * 32
 LEASE_DIGEST = "b" * 64
+STOPPED_ACTIVATION = "3" * 32
 MUTEX = Identity(14, 432)
 WORK = Identity(14, 543)
 DEADLINE = 30_000_000_000
@@ -60,6 +62,8 @@ class FakeSystemd:
         self.tamper_start_evidence = False
         self.cancel_during_evidence_read = False
         self.start_evidence_path = None
+        self.protected_policy = POLICY
+        self.empty_receipt_mismatch = False
 
     def protected_state(self):
         self.events.append("protected-state")
@@ -103,6 +107,8 @@ class FakeSystemd:
             raise ProbeRefused("non-empty slice in fixture")
         if check == "verify-empty-slice" and self.late_stop_proof:
             self.now += 3_000_000_001
+        if check == "verify-empty-slice" and self.empty_receipt_mismatch:
+            row["sliceInode"] += 1
         return row
 
     def cgroup(self, group):
@@ -235,6 +241,26 @@ class SystemdProbeTest(unittest.TestCase):
         self.release = self.stage / "release"
         self.io = FakeSystemd()
         self.io.release = self.release
+
+    @contextmanager
+    def retained_closed_run(self, *, acknowledged=True):
+        with locked_gate(self.witness_dir, self.stage, BOOT, owner_uid=os.geteuid(),
+                         clock=self.io.clock, publish_release=publish_exclusive) as writer:
+            writer.block(RUN, DEADLINE)
+            writer.seal_start_evidence(
+                "a" * 64, STOPPED_ACTIVATION, MUTEX.device, MUTEX.inode, HOST, LEASE_DIGEST,
+            )
+            if acknowledged:
+                writer.release(INVOCATION, lambda: None)
+        with locked_gate(self.witness_dir, self.stage, BOOT, owner_uid=os.geteuid(),
+                         clock=self.io.clock, publish_release=publish_exclusive) as gate:
+            run = gate.adopt_closed_run(RUN)
+            self.assertIsInstance(run, ClosedProbeRun)
+            yield gate, run
+
+    def verify_stopped(self, *, plan_digest="a" * 64):
+        with self.retained_closed_run() as (gate, run):
+            return verify_stopped_systemd_probe(self.io, gate, run, plan_digest=plan_digest)
 
     def _assert_start_evidence(self, activation):
         path = self.witness_dir / START_EVIDENCE
@@ -434,6 +460,104 @@ class SystemdProbeTest(unittest.TestCase):
         self.assertNotIn("start-transient", self.io.events)
         self.assertFalse((self.witness_dir / START_EVIDENCE).exists())
         self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
+
+    def test_same_boot_stopped_probe_returns_bound_evidence_without_action(self):
+        evidence = self.verify_stopped()
+        self.assertEqual(evidence.activation, STOPPED_ACTIVATION)
+        self.assertEqual(evidence.slice, MUTEX)
+        self.assertEqual(evidence.protected_host, HOST)
+        self.assertEqual(evidence.lease_digest, LEASE_DIGEST)
+        self.assertNotIn("start-transient", self.io.events)
+        self.assertNotIn(("kill", 123), self.io.events)
+        self.assertEqual(
+            self.witness.read_bytes(), record(BOOT, "closed", run_id=RUN, deadline_ns=DEADLINE),
+        )
+
+    def test_stopped_probe_rejects_foreign_idle_service_identity(self):
+        self.io.units[SERVICE] = UnitState("inactive", "dead", "", "", "", 0, "9" * 32)
+        with self.assertRaises(ProbeRefused):
+            self.verify_stopped()
+        self.assertNotIn(("kill", 123), self.io.events)
+
+    def test_stopped_probe_rejects_changed_active_slice(self):
+        self.io.slice = Identity(MUTEX.device, MUTEX.inode + 1)
+        with self.assertRaises(ProbeRefused):
+            self.verify_stopped()
+        self.assertNotIn(("kill", 123), self.io.events)
+
+    def test_stopped_probe_rejects_wrong_native_empty_slice_receipt(self):
+        self.io.empty_receipt_mismatch = True
+        with self.assertRaises(ProbeRefused):
+            self.verify_stopped()
+        self.assertNotIn(("kill", 123), self.io.events)
+
+    def test_stopped_probe_rejects_prior_boot_record(self):
+        with self.retained_closed_run() as (gate, run):
+            prior_boot = replace(run, boot_id="22222222-3333-4444-8555-666666666666")
+            with self.assertRaises(ProbeRefused):
+                verify_stopped_systemd_probe(self.io, gate, prior_boot, plan_digest="a" * 64)
+        self.assertNotIn(("kill", 123), self.io.events)
+
+    def test_stopped_probe_rejects_wrong_approved_plan(self):
+        with self.assertRaises(ProbeRefused):
+            self.verify_stopped(plan_digest="c" * 64)
+        self.assertNotIn(("kill", 123), self.io.events)
+
+    def test_absence_does_not_prove_a_delayed_start_has_stopped(self):
+        with self.retained_closed_run(acknowledged=False) as (gate, run):
+            with self.assertRaisesRegex(ProbeRefused, "start acknowledgement is missing"):
+                verify_stopped_systemd_probe(self.io, gate, run, plan_digest="a" * 64)
+            # An independently submitted request can still become visible after this sample.
+            self.io.units[SERVICE] = UnitState(
+                "active", "running", INVOCATION, SERVICE_GROUP, "", 123, STOPPED_ACTIVATION,
+            )
+            with self.assertRaisesRegex(ProbeRefused, "owned probe service is idle"):
+                verify_stopped_systemd_probe(self.io, gate, run, plan_digest="a" * 64)
+        self.assertNotIn(("kill", 123), self.io.events)
+        self.assertEqual(self.witness.read_bytes(), record(BOOT, "closed", run_id=RUN, deadline_ns=DEADLINE))
+
+    def test_bound_idle_activation_can_prove_stop_without_a_release(self):
+        self.io.units[SERVICE] = UnitState("inactive", "dead", INVOCATION, "", "", 0, STOPPED_ACTIVATION)
+        with self.retained_closed_run(acknowledged=False) as (gate, run):
+            evidence = verify_stopped_systemd_probe(self.io, gate, run, plan_digest="a" * 64)
+        self.assertEqual(evidence.activation, STOPPED_ACTIVATION)
+        self.assertEqual(self.witness.read_bytes(), record(BOOT, "closed", run_id=RUN, deadline_ns=DEADLINE))
+
+    def test_running_probe_is_not_signaled_by_independent_observation(self):
+        self.io.units[SERVICE] = UnitState("active", "running", INVOCATION, SERVICE_GROUP, "", 123, STOPPED_ACTIVATION)
+        with self.assertRaisesRegex(ProbeRefused, "owned probe service is idle"):
+            self.verify_stopped()
+        self.assertNotIn(("kill", 123), self.io.events)
+
+    def test_restaged_release_refuses_an_otherwise_empty_slice(self):
+        verifier = self.io.verifier
+
+        def restage_release(check, *args):
+            receipt = verifier(check, *args)
+            self.release.write_text(f"{'f' * 32}\n{DEADLINE}\n")
+            self.release.chmod(0o644)
+            return receipt
+
+        with patch.object(self.io, "verifier", side_effect=restage_release):
+            with self.assertRaisesRegex(ProbeRefused, "release changed"):
+                self.verify_stopped()
+        self.assertEqual(self.witness.read_bytes(), record(BOOT, "closed", run_id=RUN, deadline_ns=DEADLINE))
+
+    def test_replaced_start_evidence_refuses_an_otherwise_empty_slice(self):
+        verifier = self.io.verifier
+
+        def replace_start(check, *args):
+            receipt = verifier(check, *args)
+            start = self.witness_dir / START_EVIDENCE
+            fields = json.loads(start.read_bytes())
+            fields["leaseDigest"] = "0" * 64
+            start.write_text(json.dumps(fields, separators=(",", ":"), sort_keys=True) + "\n")
+            return receipt
+
+        with patch.object(self.io, "verifier", side_effect=replace_start):
+            with self.assertRaisesRegex(ProbeRefused, "bound probe slice"):
+                self.verify_stopped()
+        self.assertEqual(self.witness.read_bytes(), record(BOOT, "closed", run_id=RUN, deadline_ns=DEADLINE))
 
     def simulate_interrupted_evidence_read(self, interrupt):
         original_read = supervisor.read_record
