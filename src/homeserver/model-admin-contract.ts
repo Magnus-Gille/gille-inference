@@ -70,6 +70,12 @@ export interface RunningSnapshotEntry {
   model: string;
   state: string;
   ttlSeconds: number | null;
+  /**
+   * Upstream listening port (from llama-swap's `proxy`, else `--port` in `cmd`), used only to bind
+   * the row to its process identity for the residency generation (INFER-557). Absent or null when
+   * unknown, which never earns eviction credit where a generation is required.
+   */
+  port?: number | null;
 }
 
 /** A running-model observation could not be obtained; an empty list is never equivalent. */

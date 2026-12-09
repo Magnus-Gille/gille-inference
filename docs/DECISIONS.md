@@ -291,6 +291,63 @@ debit an evicted model, and it duplicates the per-turn leases. WHY NOT return th
 so callers can classify pre-send failures: unsound with SDK retries, and it would put error objects
 into result types that are logged. (Design reviewed with Fable.)
 
+**Update 2026-12-08: residency generation from the process identity (INFER-557).** llama-swap's
+`/running` rows carry no generation, and `proxy`, the port, `ttl` and `cmd` survive a reload. The
+kernel identity of the upstream process does not: boot id + PID + start time (`/proc/<pid>/stat`
+field 22). With `HOMESERVER_HOST_MEMORY_RESIDENCY_GENERATION=procfs` the gateway maps each upstream
+port to that identity, from the processes in the `llama-swap.service` cgroup and the `--port` in
+their argv (a port claimed twice is ambiguous and maps to nothing). The reads bracket the decision:
+identity G0, then a fresh snapshot, then the memory read, the revalidation snapshot, identity G3. A
+resident earns eviction credit, and its `ready` row may suppress a held lease, only if it is `ready`
+on the same port in the bracketing and revalidation snapshots and G0 equals G3. Anything else (an
+identity that changed, could not be read, or is ambiguous; a row without a port) earns no credit
+and leaves the lease debited. The log adds `creditGeneration` (`proven`, `changed`, `unavailable`,
+`not_checked`) and `creditDeniedBytes`. The procfs reads and the extra snapshot happen only on
+decisions that have a creditable resident; the resident fast path is unchanged. The option defaults
+to `off`, so deploying the code does not change shadow decisions mid gate C; enforce must not be
+switched on without it (the gateway warns at startup).
+
+WHY the identity before a fresh snapshot rather than after the first one: a reload between the
+first snapshot and a later identity read would give two equal identities for a process that was
+still loading when memory was sampled. WHY NOT gateway-observed transitions: a stop and reload
+between polls is invisible, and llama-swap also evicts on TTL and for clients that bypass the
+gateway. WHY NOT a bare PID: PIDs are reused. WHY NOT `proxy`/port/`ttl`/`cmd`: stable across
+reloads. WHY NOT wait for an upstream llama-swap field: it blocks enforce on an external release;
+if llama-swap later adds a per-row start counter, it should replace the procfs source behind the
+same dependency. WHY NOT drop eviction credit: see above. **To check on the box before turning it
+on:** that `home-gateway.service` can read the llama-swap cgroup and `/proc/<pid>/{cmdline,stat}`
+(no `hidepid`/`ProtectProc` blocking it) and that each upstream is one process with one `--port`.
+If not, every slow-path decision logs `creditGeneration: unavailable`, which gate C shows at once.
+(Design reviewed with Fable.)
+
+Codex round 1 on #564 tightened the proof. All three snapshots must show exactly one `ready` row for
+the resident, with a port no other row claims, and the same port each time (before, the closing
+snapshot's port was unchecked and duplicate rows multiplied credit). A proven reload (identity or port changed) is debited as an
+in-flight start, because its replacement may have allocated after the memory sample; an unproven
+one only loses credit, since nothing shows a reload. A process that has a child in the cgroup gets
+no identity (a wrapper keeps its PID while the serving child reloads), and only a loopback `proxy`
+names a local port. The proof is read only when credit or a suppressible lease is at stake, the
+opening bracket leaves 40 % of the budget for the memory read and revalidation, and the deadline's
+abort signal stops the procfs scan. Ports are parsed only with `procfs` on. WHY NOT a listening-socket
+owner check: the gateway's service user cannot read another user's `/proc/<pid>/fd`, so it would
+always be unavailable. WHY NOT debit an unproven resident too: without generation evidence that is
+every ready resident on every slow-path decision, which would refuse most starts for a reload that
+usually did not happen; with `procfs` on, `unavailable` is visible in gate C and blocks enforce.
+
+Codex round 2 on #564: a port change across the snapshots is a reload by itself, so it is checked for
+every resident still `ready` (credit at stake or not) and is debited even when the closing procfs
+read fails. Residents left unproven are logged as `unprovenResidents`, so a reload elsewhere in the
+same decision (`creditGeneration: changed`) cannot hide them. Ports are bound to local processes only
+when the effective llama-swap origin is loopback. WHY NOT count duplicate rows once in every mode
+here: with `procfs` off that changes shadow decisions mid gate C; the all-mode correction is a
+separate ticket (INFER-569), and with `procfs` on duplicates already earn nothing. A forced reload
+keeps the requested model's rows (marked neither ready nor starting) so a port it shares stays
+ambiguous, and `residencyGeneration: procfs` without a wired reader counts as unavailable, never as
+the unproven behaviour. Codex round 3: a reload is also proven when any two unambiguous ports
+differ or a resident is ready, then absent, then ready again; the ports are bound only when both the
+configured llama-swap origin and the URL that answered `/running` (after redirects) are loopback;
+the shadow report tallies `creditGeneration` and decisions with `unprovenResidents`.
+
 ## ADR-009: owner diff review goes through a client-side `m5 review` helper (INFER-249)
 
 **Decision:** Read-only review of a diff from an owner repository reaches the M5 only through

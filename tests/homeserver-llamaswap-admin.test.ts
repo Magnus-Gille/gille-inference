@@ -255,6 +255,21 @@ describe("getRunningSnapshot", () => {
     expect(snapshot[0]).not.toHaveProperty("proxy");
   });
 
+  it("adds only the upstream port, for admission, when asked (INFER-557)", async () => {
+    runningModels = [
+      { model: "llama3.2:8b", state: "ready", ttl: 900, cmd: "llama-server --api-key secret", proxy: "http://127.0.0.1:9000" },
+      { model: "qwen2.5:7b", state: "loading", cmd: "llama-server --port 9001 -m x.gguf" },
+      { model: "other", state: "ready", cmd: "private command" },
+    ];
+    const snapshot = await llamaswap.getRunningSnapshot(undefined, { withPorts: true });
+    expect(snapshot).toEqual([
+      { model: "llama3.2:8b", state: "ready", ttlSeconds: 900, port: 9000 },
+      { model: "qwen2.5:7b", state: "loading", ttlSeconds: null, port: 9001 },
+      { model: "other", state: "ready", ttlSeconds: null },
+    ]);
+    expect(JSON.stringify(snapshot)).not.toContain("secret");
+  });
+
   it("a caller signal cancels a /running response whose body stalls after the headers", async () => {
     runningStallBody = true;
     try {
