@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { createServer, type AddressInfo } from "node:net";
 
 // Behavioural test of the krutrok render runner (INFER-562): deploy/krutrok-render/dispatch.sh,
 // its helpers and the krutrok-render client. systemd-run is a stub that records every unit's
@@ -45,10 +46,18 @@ exec "$@"
 shift
 for u; do
   echo "stop $u" >>"$STUB_STATE/log"
-  f="$STUB_STATE/pid.\${u%.service}"
-  [ -f "$f" ] && kill -TERM "$(cat "$f")" 2>/dev/null
+  pat=\${u%.service}
+  for f in "$STUB_STATE"/pid.$pat; do [ -f "$f" ] && kill -TERM "$(cat "$f")" 2>/dev/null; done
 done
 exit 0
+`,
+  ip: `#!/bin/bash
+printf '%s\\n' "default via 10.0.0.1 dev eth0" "10.0.0.0/24 dev eth0 proto kernel scope link" "local 127.0.0.1 dev lo table local"
+`,
+  df: `#!/bin/bash
+# The free-space figure can be forced by the test; otherwise the real df answers.
+if [ -f "$STUB_STATE/df-free" ]; then printf 'Filesystem 1K-blocks Used Available Use%% Mounted\\nx 1 1 %s 1%% /\\n' "$(cat "$STUB_STATE/df-free")"; exit 0; fi
+exec /bin/df "$@"
 `,
   install: `#!/bin/bash
 args=()
@@ -73,12 +82,12 @@ function conf(extra: Record<string, string> = {}): void {
     STATE: s, INCOMING: `${s}/incoming`, JOBS: `${s}/jobs`, SPOOL: `${s}/spool`, CACHES: `${s}/cache`,
     MIRROR: `${s}/mirror.git`, MIRROR_MNT: join(T, "mnt/krutrok-mirror"), LIB: DIR, ETC: join(T, "etc"), BIN: join(T, "bin"),
     TEMPLATES: join(T, "templates"), TEMPLATES_NAME: "4.7.2.stable", JOB_USER: "krutrok-job",
-    MIRROR_USER: "krutrok-mirror", GROUP: "krutrok-render", SLICE: "krutrok-render.slice",
+    MIRROR_USER: "krutrok-mirror", GROUP: "krutrok-render", SLICE: "krrender.slice",
     MNT: join(T, "mnt/krutrok"), SPEC_MNT: join(T, "mnt/krutrok-spec"), MEMINFO: join(T, "meminfo"),
     MEMORY_MAX: "1G", MEMORY_RESERVE_KB: "1024", DISK_RESERVE_KB: "1", TASKS_MAX: "64", FILE_MAX: "1G",
     LOG_MAX: "100000", RESULT_MAX: "10000000", MAX_ENTRIES: "100", SRC_MAX: "10000000",
     PATCH_MAX: "100000", SPEC_MAX: "100000", MAX_CACHES: "8", KEEP_HOURS: "48", MAX_QUEUE: "20",
-    ADMISSION_WAIT: "10", INODE_RESERVE: "1", CACHE_MAX_KB: "100000", HIDE: "'-/mnt -/srv'", MIRROR_DENY: "'localhost 10.0.0.0/8'", MIRROR_ALLOW: "'127.0.0.53'",
+    BLOCKED_V4: "'10.0.0.0/8'", ADMISSION_WAIT: "10", INODE_RESERVE: "1", CACHE_MAX_KB: "100000", HIDE: "'-/mnt -/srv'", MIRROR_DENY: "'localhost 10.0.0.0/8'", MIRROR_ALLOW: "'127.0.0.53'",
     PROBE_ADDRS: "'127.0.0.1:1'", ...extra,
   };
   writeFileSync(join(T, "render.conf"), Object.entries(values).map(([k, v]) => `${k}=${v}\n`).join(""));
@@ -116,9 +125,10 @@ describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
     }
     symlinkSync(join(DIR, "krutrok-render"), join(T, "path", "krutrok-render"));
     writeFileSync(join(T, "meminfo"), "MemTotal: 100000000 kB\nMemAvailable: 90000000 kB\n");
+    writeFileSync(join(T, "etc/verified"), "");
     writeFileSync(join(T, "etc/tools.json"), JSON.stringify({ sh: "/bin/sh", bash: "/bin/bash", python3: "/usr/bin/python3" }));
     env = {
-      PATH: `${join(T, "path")}:/usr/bin:/bin`, STUB_STATE: join(T, "stub"), STUB_ROOT: T, POLL: "0.2",
+      PATH: `${join(T, "path")}:/usr/bin:/bin`, STUB_STATE: join(T, "stub"), STUB_ROOT: T, POLL: "0.05",
       KRUTROK_RENDER_CONF: join(T, "render.conf"), HOME: T, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
     };
     conf();
@@ -233,7 +243,8 @@ describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
     const s = status(id);
     expect(s.state).toBe("cancelled");
     expect(s.steps).toHaveLength(1);
-    expect(readFileSync(join(T, "stub/log"), "utf8")).toContain(`stop krutrok-render-${id}-s1.service`);
+    expect(readFileSync(join(T, "stub/log"), "utf8")).toContain(`stop krutrok-render-${id}-*.service`);
+    expect(existsSync(join(T, "state/jobs", id, "result.tar"))).toBe(false);
     expect(existsSync(join(T, "state/incoming", `${id}.cancel`))).toBe(false);
   }, 30_000);
 
@@ -261,7 +272,7 @@ describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
     expect(dispatch().status).toBe(0);
     expect(sh(`krutrok-render log ${same}`)).toContain("warm");
     expect(sh(`krutrok-render log ${other}`)).toContain("cold");
-  });
+  }, 30_000);
 
   it.each([
     [{ commit: "main", steps: [{ argv: ["rm", "-rf", "/"] }] }, "tool must be one of"],
@@ -274,7 +285,7 @@ describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
     [{ commit: "main", timeout_s: 99999, steps: [{ argv: ["sh"] }] }, "timeout_s"],
     [{ commit: "main", steps: [{ argv: ["sh"], timeout_s: true }] }, "timeout_s"],
     [{ commit: "main", steps: [{ argv: ["sh", 1] }] }, "every argument must be a string"],
-    [{ commit: "main", steps: [{ argv: ["sh"] }], extra: 1 }, "unknown keys: extra"],
+    [{ commit: "main", steps: [{ argv: ["sh"] }], secret_key_name: 1 }, "1 unknown key(s)"],
     [{ commit: "main\n", steps: [{ argv: ["sh"] }] }, "commit must be"],
     [{ commit: "main", cache: "art\n", steps: [{ argv: ["sh"] }] }, "cache must match"],
     [{ commit: "main", persist: [".godot\n"], steps: [{ argv: ["sh"] }] }, "persist must be"],
@@ -330,7 +341,7 @@ describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
     expect(dispatch().status).toBe(0);
     expect(status("old-job")).toMatchObject({ state: "failed", commit: "abc" });
     expect(status("old-job").detail).toContain("interrupted");
-    expect(readFileSync(join(T, "stub/log"), "utf8")).toContain("stop krutrok-render.slice");
+    expect(readFileSync(join(T, "stub/log"), "utf8")).toContain("stop krrender.slice");
   });
 
   it("removes queue entries it will not run, so the path unit does not keep restarting it", () => {
@@ -377,15 +388,76 @@ describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
     expect(existsSync(join(T, "state/cache/big"))).toBe(false);
   });
 
-  it("self-test fails when the probe runs outside a sandbox (negative control)", () => {
-    const r = spawnSync("bash", [join(DIR, "dispatch.sh"), "--self-test"], { env, encoding: "utf8", timeout: 120_000 });
+  it("self-test is inconclusive when no protected address is live from the host", () => {
+    conf({ PROBE_ADDRS: "'127.0.0.1:1'" });
+    const r = spawnSync("bash", [join(DIR, "dispatch.sh"), "--self-test"], { env, encoding: "utf8", timeout: 60_000 });
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("INCONCLUSIVE");
+  });
+
+  it("self-test fails when the probe runs outside a sandbox (negative control)", async () => {
+    const server = createServer().listen(0, "127.0.0.1");
+    await new Promise((ok) => server.once("listening", ok));
+    const port = (server.address() as AddressInfo).port;
+    conf({ PROBE_ADDRS: `'127.0.0.1:1 127.0.0.1:${port}'` });
+    const r = await new Promise<{ status: number | null; stdout: string; stderr: string }>((ok) => {
+      const c = spawn("bash", [join(DIR, "dispatch.sh"), "--self-test"], { env });
+      let stdout = "", stderr = "";
+      c.stdout.on("data", (d) => (stdout += d));
+      c.stderr.on("data", (d) => (stderr += d));
+      c.on("exit", (status) => ok({ status, stdout, stderr }));
+    });
+    server.close();
+    expect(r.stdout).toContain(`LEAK 127.0.0.1:${port} accepts connections`);
+    expect(r.stdout).not.toContain("127.0.0.1:1 ");
     expect(r.status).not.toBe(0);
     expect(r.stdout).toMatch(/^LEAK socket family AF_INET$/m);
     expect(r.stdout).toMatch(/^TOOL godot does not start$/m);
     expect(r.stdout.match(/^probe-done$/gm)).toHaveLength(2);
     expect(r.stderr).toContain("self-test failed");
-    expect(existsSync(join(T, "state/cache/selftest"))).toBe(false);
+    expect(existsSync(join(T, "state/cache/_selftest"))).toBe(false);
   }, 120_000);
+
+  it("fails a job before the mirror runs when a host route leaves the mirror's denied ranges", () => {
+    conf({ BLOCKED_V4: "'192.168.0.0/16'" });
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "true"] }] });
+    expect(dispatch().status).toBe(0);
+    expect(status(id)).toMatchObject({ state: "failed", detail: "a host route lies outside the mirror's filter" });
+    expect(units()).toEqual([expect.arrayContaining([`krutrok-render-${id}-clean`])]);
+  });
+
+  it("runs nothing while admission is closed (no verification marker)", () => {
+    rmSync(join(T, "etc/verified"));
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "true"] }] });
+    expect(dispatch().status).toBe(0);
+    expect(units()).toEqual([]);
+    expect(existsSync(join(T, "state/incoming", `${id}.json`))).toBe(true);
+  });
+
+  it("keeps a queued job's patch and cancel past the orphan expiry", () => {
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "cat file.txt"] }] },
+      "diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-base\n+patched\n");
+    writeFileSync(join(T, "state/incoming", "orphan.patch"), "x");
+    sh(`touch -d '2 days ago' ${join(T, "state/incoming", `${id}.patch`)} ${join(T, "state/incoming", "orphan.patch")}`);
+    expect(dispatch().status).toBe(0);
+    expect(sh(`krutrok-render log ${id}`)).toContain("patched");
+    expect(existsSync(join(T, "state/incoming", "orphan.patch"))).toBe(false);
+  });
+
+  it("drops the cache of a job stopped for disk space", async () => {
+    const id = spec({ commit: head(), cache: "hog", steps: [{ argv: ["sh", "-c", "echo x >\"$HOME\"/blob; exec sleep 30"] }] });
+    const child = spawn("bash", [join(DIR, "dispatch.sh")], { env, stdio: "ignore" });
+    const done = new Promise<number | null>((ok) => child.on("exit", ok));
+    const t0 = Date.now();
+    while (!(existsSync(join(T, "state/jobs", id, "status.json")) && status(id).state === "running")) {
+      if (Date.now() - t0 > 20_000) throw new Error("job never started");
+      await new Promise((ok) => setTimeout(ok, 100));
+    }
+    writeFileSync(join(T, "stub/df-free"), "0");
+    expect(await done).toBe(0);
+    expect(status(id)).toMatchObject({ state: "failed", detail: "stopped: free disk fell below the reserve" });
+    expect(existsSync(join(T, "state/cache/hog"))).toBe(false);
+  }, 30_000);
 
   it("refuses a full queue and unknown ids in the client", () => {
     conf({ MAX_QUEUE: "1" });

@@ -38,15 +38,18 @@ submit)
   id=$(date -u +%Y%m%d-%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
   umask 027
   # Temporary files are created exclusively (mktemp), never through an existing name.
-  put() {  # $1 source, $2 final name in the queue
+  put() {  # $1 source, $2 final name in the queue, $3 byte limit (enforced while copying)
     local tmp
     tmp=$(mktemp -p "$INCOMING" ".XXXXXXXX.tmp")
-    cat -- "$1" >"$tmp"
+    if ! head -c $(($3 + 1)) -- "$1" >"$tmp" || [ "$(stat -c %s "$tmp")" -gt "$3" ]; then
+      rm -f -- "$tmp"
+      die "$1 is unreadable or larger than $3 bytes"
+    fi
     mv -fT -- "$tmp" "$INCOMING/$2"
   }
-  if [ $# = 3 ]; then put "$3" "$id.patch"; fi
+  if [ $# = 3 ]; then put "$3" "$id.patch" "$PATCH_MAX"; fi
   # The spec goes last: its arrival is what starts the dispatcher.
-  put "$2" "$id.json"
+  put "$2" "$id.json" "$SPEC_MAX"
   echo "$id"
   ;;
 status)

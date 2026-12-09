@@ -211,7 +211,8 @@ boundary**. Code: `deploy/krutrok-render/`; tests: `tests/krutrok-render.test.ts
 | Job units | `krutrok-job` | Unpack, apply the patch (`git apply`), run each step (`step.py` execs the validated argv, never through a shell or systemd's parsing), package `out/`. No network (`PrivateNetwork`, `IPAddressDeny=any`, only `AF_UNIX` sockets in a private `/run` and `/tmp`), no devices (no GPU; its own 1 GiB `/dev/shm`), no home directories, `/var` and `/srv` (models), configuration such as `/etc/ssh`, `/etc/systemd` and `/etc/gille-inference` hidden, read-only system, only its own cache directory writable; no capabilities, `NoNewPrivileges`, `@system-service` syscalls; memory, swap, tasks and file size capped; lowest CPU and IO priority; first in line for the OOM killer. |
 | `krutrok-render` group | (no members in step 1) | Submit jobs and read status, log and results. The gateway lane (step 2) is its only intended member. |
 
-Every unit runs in `krutrok-render.slice` (CPU and IO weight 10, memory capped). A job is held
+Every unit runs in `krrender.slice` (CPU and IO weight 10, memory capped; deliberately not under
+`krutrok.slice`, which the egress watchdog stops). A job is held
 until `MemAvailable` covers its memory limit plus a 16 GiB reserve and the disk keeps a 30 GiB
 reserve, and it is stopped as soon as either reserve is crossed, its time limit passes, or it is
 cancelled (stopped units get 5 s, then SIGKILL). The dispatcher stops leftover units and marks
@@ -262,18 +263,27 @@ Every step is a host change under INFER-562. On the M5, one line at a time, with
    (`NET origin cannot be reached`): add a read-only deploy key to the krutrok repo, install its
    private half as `/etc/krutrok-render/mirror/deploy_key` (root:krutrok-mirror, 0640) and run the
    same command again.
-4. Install (also a reinstall) first closes admission and waits for a running job, runs the
-   self-test and only then enables the path unit. The self-test runs a probe in
+4. Install (also a reinstall) and verify first close admission and wait for a running job, run
+   the checks, and only then write the admission marker `/etc/krutrok-render/verified` and enable
+   the path unit; without the marker the dispatcher runs nothing. The self-test runs a probe in
    the exact job sandbox (no IP, netlink or packet sockets; no GPU devices; no home directories; no visible sockets; the mirror, spool, queue and
    deploy key unreadable; the system read-only; Godot, `bpy`, ffmpeg and Xvfb start) and a probe
    in the mirror sandbox (the gateway, backend and SSH ports on loopback and on every host address
-   and the LAN router refuse it; the repo is reachable). Any `LEAK`, `TOOL` or `NET` line fails it.
+   and the LAN router refuse it, tested only where the host itself can connect, and at least one
+   must; the repo is reachable). Every mirror run re-checks that no IPv4 route leaves the denied
+   ranges. Any `LEAK`, `TOOL` or `NET` line fails it.
 5. `sudo bash deploy/krutrok-render/install.sh verify` re-runs the checks at any time.
 
 **Rollback:** `sudo bash deploy/krutrok-render/install.sh remove` stops and removes the units, the
 state (queue, results, caches, mirror), and the accounts and group it created (never same-named
 ones it did not create). A deploy key is kept, made root-only first; the toolchain in
 `/opt/krutrok-render` is kept for a later install.
+
+**Accepted residual risks (step 1):** the mirror's resolver exception allows any port on
+127.0.0.53/54 (only systemd-resolved listens there); a route added between two mirror runs is
+caught at the next run; a dispatcher killed outright leaves its units unmonitored until systemd
+restarts it (5 s), when it stops them. Job code can change its own later jobs' results through the
+cache of the same key (same principal, no privilege gain).
 
 **Not in step 1:** submission from outside the box (gateway lane, step 2) and GPU (step 3). Until
 step 2 the owner can submit with `sudo krutrok-render submit`.

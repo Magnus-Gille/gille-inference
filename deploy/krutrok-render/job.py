@@ -10,6 +10,7 @@
   job.py status FILE ID STATE DETAIL COMMIT STEPS RESULT_BYTES
                                 write the status file atomically; STEPS is "tool:exit:seconds,..."
   job.py recover JOBS           mark every job left unfinished by a stopped dispatcher as failed
+  job.py routes NETS            exit 1 unless every non-default IPv4 route lies inside NETS
 
 Job spec (JSON object, unknown keys refused):
   commit    40-hex SHA or branch name in the krutrok repo (required)
@@ -67,7 +68,8 @@ def validate(spec_path, outdir, tools):
         die(3, "job.json must be an object")
     unknown = set(spec) - {"commit", "steps", "cache", "persist", "timeout_s"}
     if unknown:
-        die(3, f"unknown keys: {', '.join(sorted(unknown))}")
+        # Never echo submitted text into the journal or a status file.
+        die(3, f"{len(unknown)} unknown key(s); allowed: commit, steps, cache, persist, timeout_s")
     commit = spec.get("commit")
     if not isinstance(commit, str) or not (SHA.fullmatch(commit) or BRANCH.fullmatch(commit)):
         die(3, "commit must be a 40-hex SHA or a branch name")
@@ -131,6 +133,30 @@ def status(path, job_id, state, detail, commit, steps, result_bytes):
     os.replace(tmp, path)
 
 
+def routes(nets):
+    import ipaddress
+    import subprocess
+    blocked = [ipaddress.ip_network(n) for n in nets.split()]
+    out = subprocess.run(["ip", "-4", "route", "show", "table", "all"], check=True,
+                         capture_output=True, text=True).stdout
+    bad = []
+    for line in out.splitlines():
+        w = line.split()
+        if not w or w[0] in ("default", "broadcast", "local", "unreachable", "blackhole", "prohibit",
+                             "throw", "multicast", "anycast", "nat"):
+            continue
+        try:
+            net = ipaddress.ip_network(w[0], strict=False)
+        except ValueError:
+            bad.append(line)
+            continue
+        if not (net.is_loopback or any(net.subnet_of(b) for b in blocked)):
+            bad.append(line)
+    for line in bad:
+        print("route not covered by the mirror filter:", line, file=sys.stderr)
+    sys.exit(1 if bad else 0)
+
+
 def recover(jobs):
     for job_id in sorted(os.listdir(jobs)):
         path = os.path.join(jobs, job_id, "status.json")
@@ -139,7 +165,7 @@ def recover(jobs):
                 old = json.load(f)
         except (OSError, ValueError):
             continue
-        if old.get("state") in ("waiting", "preparing", "running", "packaging"):
+        if old.get("state") in ("accepted", "waiting", "preparing", "running", "packaging"):
             steps = ",".join(f"{s['tool']}:{s['exit']}:{s['seconds']}" for s in old.get("steps", []))
             status(path, job_id, "failed", "interrupted: the dispatcher stopped during the job",
                    old.get("commit") or "", steps, "")
@@ -151,6 +177,8 @@ if __name__ == "__main__":
     elif len(sys.argv) == 5 and sys.argv[1] == "validate":
         with open(sys.argv[4]) as f:
             validate(sys.argv[2], sys.argv[3], json.load(f))
+    elif len(sys.argv) == 3 and sys.argv[1] == "routes":
+        routes(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] == "recover":
         recover(sys.argv[2])
     elif len(sys.argv) == 9 and sys.argv[1] == "status":

@@ -11,7 +11,7 @@
 #   krutrok-render-dispatch.path   starts the dispatcher (root) within a second of a job spec
 #                                  arriving in /var/lib/krutrok-render/incoming
 #   krutrok-render-dispatch        validates the spec, then starts each piece of work as a
-#                                  transient unit in krutrok-render.slice; writes status, log and
+#                                  transient unit in krrender.slice; writes status, log and
 #                                  the result tar (see dispatch.sh)
 #   krutrok-mirror (system user)   keeps a mirror of the krutrok repo; internet only
 #   krutrok-job (system user)      runs the job: no network, no devices (no GPU), no home
@@ -35,7 +35,9 @@ CLIENT=$P/usr/local/bin/krutrok-render
 STATE=$P/var/lib/krutrok-render
 OPT=$P/opt/krutrok-render
 UNIT_DIR=$P/etc/systemd/system
-SLICE=krutrok-render.slice
+# Not krutrok-render.slice: a dash nests a slice, and krutrok.slice (interactive sessions) is
+# stopped by the krutrok-egress watchdog.
+SLICE=krrender.slice
 UNITS=(krutrok-render-dispatch.path krutrok-render-dispatch.service "$SLICE")
 TEMPLATES_NAME=4.7.2.stable
 # Limits; the owner may override any of them in the environment at install.
@@ -98,25 +100,8 @@ make_group() {
 }
 
 check_routes() {  # the mirror's address filter covers every non-default IPv4 route
-  ip -4 route show table all | python3 -I -c '
-import ipaddress, sys
-blocked = [ipaddress.ip_network(n) for n in sys.argv[1].split()]
-bad = []
-for line in sys.stdin.read().splitlines():
-    w = line.split()
-    if not w or w[0] in ("default", "broadcast", "local", "unreachable", "blackhole", "prohibit", "throw", "multicast", "anycast", "nat"):
-        continue
-    try:
-        net = ipaddress.ip_network(w[0], strict=False)
-    except ValueError:
-        bad.append(line)
-        continue
-    if not (net.is_loopback or any(net.subnet_of(b) for b in blocked)):
-        bad.append(line)
-for line in bad:
-    print("route not covered by the mirror filter:", line, file=sys.stderr)
-sys.exit(1 if bad else 0)
-' "$BLOCKED_V4" || die "an IPv4 route lies outside the ranges the mirror is denied; add it to BLOCKED_V4"
+  python3 -I "$HERE/job.py" routes "$BLOCKED_V4" \
+    || die "an IPv4 route lies outside the ranges the mirror is denied; add it to BLOCKED_V4"
 }
 
 check_host_tools() {
@@ -235,6 +220,7 @@ MAX_CACHES=$MAX_CACHES
 KEEP_HOURS=$KEEP_HOURS
 MAX_QUEUE=$MAX_QUEUE
 ADMISSION_WAIT=$ADMISSION_WAIT
+BLOCKED_V4='$BLOCKED_V4'
 INODE_RESERVE=$INODE_RESERVE
 CACHE_MAX_KB=$CACHE_MAX_KB
 HIDE='$HIDE'
@@ -266,7 +252,7 @@ ExecStart=$DISPATCH
 TimeoutStartSec=infinity
 # A failed run is retried, so interrupted jobs are marked failed and the queue keeps draining.
 Restart=on-failure
-RestartSec=30
+RestartSec=5
 ProtectHome=yes
 PrivateTmp=yes
 ProtectSystem=full
@@ -340,6 +326,7 @@ install)
   # Close admission and let a running job end before anything is replaced; reopen only after the
   # self-test has passed.
   systemctl disable --now krutrok-render-dispatch.path 2>/dev/null || true
+  rm -f -- "${ETC:?}/verified"
   if [ -e "$STATE/lock" ]; then
     echo "waiting for a running job to finish (at most an hour)"
     flock -w 3600 "$STATE/lock" true || die "the runner stayed busy; admission is closed, try again later"
@@ -353,20 +340,25 @@ install)
   init_mirror
   write_units
   systemctl daemon-reload
-  "$DISPATCH" --self-test || die "the self-test failed; the dispatcher is NOT enabled"
+  "$DISPATCH" --self-test || die "the self-test failed; admission stays closed"
+  install -m 0644 /dev/null "$ETC/verified"
   systemctl enable krutrok-render-dispatch.service
   systemctl enable --now krutrok-render-dispatch.path
   echo "installed. Submit a job with: sudo krutrok-render submit job.json [patch]"
   ;;
 verify)
+  # Admission closes for the duration and reopens only if every check passes.
+  systemctl disable --now krutrok-render-dispatch.path 2>/dev/null || true
+  rm -f -- "${ETC:?}/verified"
   check_host_tools
   check_toolchain
   check_account "$JOB_USER"
   check_account "$MIRROR_USER"
   check_routes
   [ -z "$(getent group "$GROUP" | cut -d: -f4)" ] || echo "note: $GROUP has members: $(getent group "$GROUP" | cut -d: -f4)"
-  "$DISPATCH" --self-test || die "the self-test failed"
-  systemctl is-active --quiet krutrok-render-dispatch.path || die "krutrok-render-dispatch.path is not active"
+  "$DISPATCH" --self-test || die "the self-test failed; admission stays closed"
+  install -m 0644 /dev/null "$ETC/verified"
+  systemctl enable --now krutrok-render-dispatch.path
   echo "render runner OK"
   ;;
 remove)
@@ -374,7 +366,7 @@ remove)
   systemctl stop krutrok-render-dispatch.service "$SLICE" 2>/dev/null || true
   for u in "${UNITS[@]}"; do rm -f -- "${UNIT_DIR:?}/$u"; done
   systemctl daemon-reload
-  rm -rf -- "${STATE:?}" "${LIB:?}" "${DISPATCH:?}" "${CLIENT:?}" "${ETC:?}/render.conf" "${ETC:?}/tools.json" "${ETC:?}/mirror/known_hosts"
+  rm -rf -- "${STATE:?}" "${LIB:?}" "${DISPATCH:?}" "${CLIENT:?}" "${ETC:?}/render.conf" "${ETC:?}/tools.json" "${ETC:?}/verified" "${ETC:?}/mirror/known_hosts"
   if [ -e "$ETC/mirror/deploy_key" ]; then
     # Kept for a later install, but root-only before its group can be deleted and its GID reused.
     chown -R root:root "$ETC/mirror"
