@@ -170,10 +170,12 @@ describe("runLmStudioInference start lease", () => {
       req.on("end", () => { res.writeHead(421, { "content-type": "application/json" }); res.end("{}"); });
     });
     const h = hooks();
-    const r = await runLmStudioInference("m", "p", { startLease: h.lease });
+    // A multi-byte prompt: Content-Length must count bytes, not UTF-16 code units.
+    const r = await runLmStudioInference("m", "räksmörgås 🦊", { startLease: h.lease });
     expect(r.ok).toBe(false);
     expect(posts).toBe(1);
     expect(JSON.parse(body)).toMatchObject({ model: "m" });
+    expect(body).toContain("räksmörgås 🦊");
     // Same framing as a string body: no chunked transfer-encoding for the backend to handle.
     expect(contentLength).toBe(String(Buffer.byteLength(body)));
     expect(h.events).toEqual(["dispatched", "answered"]);

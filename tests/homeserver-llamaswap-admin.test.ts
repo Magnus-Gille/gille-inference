@@ -540,6 +540,7 @@ describe("loadModel start lease", () => {
     const a = leasedAdmission();
     const r = await llamaswap.loadModel("llama3.2:3b", { beforeModelStart: a.admission });
     expect(r.ok).toBe(false);
+    expect(a.heldDuringCall()).toBe(1);
     expect(chatRequestCount - before).toBe(1);
     expect(JSON.parse(chatBodies[0]!.body)).toMatchObject({ model: "llama3.2:3b", max_tokens: 1 });
     expect(chatBodies[0]!.contentLength).toBe(String(Buffer.byteLength(chatBodies[0]!.body)));
