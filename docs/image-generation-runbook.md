@@ -33,6 +33,10 @@ Vision already works via llama.cpp multimodal over Vulkan; the chat proxy passes
 through unchanged. T2T tiers are llama-swap aliases. **This is a `config.yaml` edit + a llama-swap
 restart (a production blip) → gated.**
 
+**Blocked until `INFER-563`:** steps 1–2 edit the live roster and restart llama-swap without a
+verified drain and admission fence. Do not run them until they run inside a verified exclusive
+maintenance window ([ADR-010](./adr-010-m5-host-security-ownership.md), `AGENTS.md`).
+
 1. Add the vision entries (`-m … --mmproj …`) and T2T `aliases:` to the box's llama-swap
    `config.yaml`.
 2. `ssh m5 'sudo systemctl restart llama-swap'` — verify `GET /v1/models` on `:8091` lists the new

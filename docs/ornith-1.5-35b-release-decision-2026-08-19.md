@@ -170,7 +170,10 @@ HOMESERVER_OWNER_KEY=… curl -sS http://100.64.0.10:8080/v1/chat/completions \
   -d '{"model":"ornith-1.5-35b","messages":[{"role":"user","content":"ping"}],"max_tokens":16}'
 ```
 
-Rollback (≈5 s, if needed):
+Rollback (≈5 s, if needed). **Historical record; blocked as written until `INFER-563`:** the
+restart below has no drain or admission fence, so a rollback today must run inside a verified
+exclusive maintenance window ([ADR-010](./adr-010-m5-host-security-ownership.md)) or as owner
+incident containment.
 
 ```bash
 sudo install -o root -g gille-llama-swap -m 0640 \
