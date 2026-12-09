@@ -53,6 +53,9 @@ NFTCONF=$P/etc/nftables.conf
 LINGER=$P/var/lib/systemd/linger/krutrok
 CRONTAB=$P/var/spool/cron/crontabs/krutrok
 SUBID_FILES="$P/etc/subuid $P/etc/subgid"
+TS_RUN=$P/run/tailscale
+TS_DROPIN=$P/etc/systemd/system/tailscaled.service.d/krutrok-no-localapi.conf
+CRON_ALLOW=$P/etc/cron.allow CRON_DENY=$P/etc/cron.deny AT_ALLOW=$P/etc/at.allow AT_DENY=$P/etc/at.deny
 RESOLV=${KRUTROK_RESOLV_CONF:-/etc/resolv.conf}
 GATEWAY_PORT=${GATEWAY_PORT:-8080}
 BACKEND_PORT=${BACKEND_PORT:-8091}
@@ -85,8 +88,8 @@ render_rules() {  # $1 = resolver snapshot, $2 = gateway snapshot, one per line 
   [ -n "$v4$v6" ] || die "no nameserver in $RESOLV"
   # The session scope's address filter cannot restrict ports, so it may only allow a local stub.
   while read -r n; do
-    [ -z "$n" ] || [[ $n =~ ^127\. || $n = ::1 ]] \
-      || die "resolver $n is not a local stub (for example systemd-resolved at 127.0.0.53)"
+    [ -z "$n" ] || [ "$n" = 127.0.0.53 ] || [ "$n" = 127.0.0.54 ] \
+      || die "resolver $n is not the systemd-resolved stub (127.0.0.53 or 127.0.0.54)"
   done <<<"$1"
   [ -n "$2" ] || die "no IPv4 default route; refusing to guess the internet path"
   while read -r gw dev; do
@@ -154,6 +157,16 @@ sudo_out=\$(sudo -n -l -U $USER_NAME 2>&1) || true
 grep -q 'is not allowed to run sudo' <<<"\$sudo_out" || fail "$USER_NAME has a sudo rule"
 [ ! -e $LINGER ] || fail "$USER_NAME has a lingering user manager"
 [ ! -e $CRONTAB ] || fail "$USER_NAME has a crontab"
+for pair in "$CRON_ALLOW $CRON_DENY" "$AT_ALLOW $AT_DENY"; do
+  set -- \$pair
+  if [ -e "\$1" ]; then ! grep -qx $USER_NAME "\$1" || fail "$USER_NAME is allowed in \$1"
+  elif [ -e "\$2" ] || [ "\$2" = $CRON_DENY ]; then grep -qx $USER_NAME "\$2" || fail "$USER_NAME is not denied in \$2"; fi
+done
+if [ -e $TS_RUN ]; then
+  ! setpriv --reuid=$USER_NAME --regid=$USER_NAME --init-groups --reset-env -- test -e $TS_RUN/tailscaled.sock \\
+    || fail "$USER_NAME can reach the tailscaled socket"
+fi
+[ "\$(sysctl -n dev.tty.legacy_tiocsti 2>/dev/null)" = 0 ] || fail "dev.tty.legacy_tiocsti is not 0"
 for f in $SUBID_FILES; do
   [ ! -e "\$f" ] || ! grep -Eq "^($USER_NAME|\$(id -u $USER_NAME)):" "\$f" || fail "$USER_NAME has subordinate IDs in \$f"
 done
@@ -164,7 +177,7 @@ blocked = [ipaddress.ip_network(n.strip()) for n in sys.argv[1].split(",")]
 bad = []
 for line in sys.stdin.read().splitlines():
     w = line.split()
-    if not w or w[0] in ("default", "broadcast", "local", "unreachable", "blackhole", "prohibit"):
+    if not w or w[0] in ("default", "broadcast", "local", "unreachable", "blackhole", "prohibit", "throw", "multicast", "anycast", "nat"):
         continue
     try:
         net = ipaddress.ip_network(w[0], strict=False)
@@ -187,6 +200,8 @@ set -euo pipefail
 export LC_ALL=C
 die() { echo "krutrok-session: \$*" >&2; exit 1; }
 [ "\$(id -u)" = 0 ] || die "run with sudo"
+# Always run under the absolute path: the watchdog recognises a live launcher by it.
+[ "\$0" = $LAUNCHER ] || exec $LAUNCHER "\$@"
 # Held shared by this process for the whole session: install and remove cannot run meanwhile.
 exec 9<$ETC/lock || die "no lock file; the boundary is not installed"
 flock -s -n 9 || die "install, verify or remove is running"
@@ -258,7 +273,9 @@ set -uo pipefail
 export LC_ALL=C
 uid=\$(cat $ETC/uid.txt 2>/dev/null || id -u $USER_NAME)
 stop_all() {
-  rm -f $ETC/verified
+  # A shutdown keeps admission; any other stop or failure closes it.
+  [ "\$(systemctl is-system-running 2>/dev/null)" = stopping ] || rm -f $ETC/verified
+  crontab -r -u $USER_NAME 2>/dev/null
   systemctl kill --signal=KILL $SLICE 2>/dev/null
   systemctl stop $SLICE 2>/dev/null
   # Kill by UID only while that UID still belongs to krutrok; never another account's processes.
@@ -279,7 +296,7 @@ $GATE || stop_all "egress gate failed"
 scopes=\$(systemctl list-units --plain --no-legend --all 'krutrok-session-*.scope') || stop_all "cannot list session scopes"
 for scope in \$(awk '{print \$1}' <<<"\$scopes"); do
   owner=\${scope#krutrok-session-}; owner=\${owner%.scope}
-  if [[ \$owner =~ ^[0-9]+\$ ]] && tr '\\0' ' ' <$PROC/\$owner/cmdline 2>/dev/null | grep -qF '$LAUNCHER'; then continue; fi
+  if [[ \$owner =~ ^[0-9]+\$ ]] && tr '\\0' ' ' 2>/dev/null <$PROC/\$owner/cmdline | grep -qF '$LAUNCHER'; then continue; fi
   systemctl stop "\$scope" || stop_all "cannot stop \$scope"
   echo "krutrok watchdog: stopped \$scope (its launcher is gone)" >&2
 done
@@ -305,7 +322,11 @@ write_units() {
 # stops every krutrok process first. Remove with deploy/krutrok-egress/install.sh remove.
 [Unit]
 Description=krutrok egress rule (internet only)
+DefaultDependencies=no
+Wants=network-pre.target
 After=nftables.service
+Before=network-pre.target cron.service atd.service ssh.service shutdown.target
+Conflicts=shutdown.target
 PartOf=nftables.service
 [Service]
 Type=oneshot
@@ -367,6 +388,49 @@ account_preflight() {
   done
 }
 
+host_sysctl_preflight() {
+  [ "$(sysctl -n dev.tty.legacy_tiocsti 2>/dev/null)" = 0 ] || die "dev.tty.legacy_tiocsti must be 0, or a session \
+could inject keystrokes into the owner's terminal: echo dev.tty.legacy_tiocsti=0 | sudo tee \
+/etc/sysctl.d/60-no-tiocsti.conf && sudo sysctl -w dev.tty.legacy_tiocsti=0"
+}
+
+deny_line() {  # $1 = add|drop, $2 = file: krutrok's line in a cron/at deny file
+  if [ "$1" = add ]; then
+    sudo grep -qx "$USER_NAME" "$2" 2>/dev/null || echo "$USER_NAME" | sudo tee -a "$2" >/dev/null
+  elif sudo test -e "$2"; then
+    sudo sed -i "/^$USER_NAME\$/d" "$2"
+  fi
+}
+
+deny_schedulers() {  # $1 = add|drop. krutrok may not schedule cron or at jobs.
+  if sudo test -e "$CRON_ALLOW"; then
+    [ "$1" = drop ] || ! sudo grep -qx "$USER_NAME" "$CRON_ALLOW" || die "$USER_NAME is listed in $CRON_ALLOW"
+  else
+    deny_line "$1" "$CRON_DENY"
+  fi
+  if sudo test -e "$AT_ALLOW"; then
+    [ "$1" = drop ] || ! sudo grep -qx "$USER_NAME" "$AT_ALLOW" || die "$USER_NAME is listed in $AT_ALLOW"
+  elif sudo test -e "$AT_DENY"; then
+    deny_line "$1" "$AT_DENY"
+  fi
+}
+
+tailscale_socket() {  # $1 = add|drop. tailscaled's LocalAPI can open connections as root for any
+  # local user (tailscale nc), outside the uid rules and the scope filter; krutrok may not reach it.
+  if [ "$1" = add ]; then
+    if sudo test -e "$TS_RUN" || systemctl cat tailscaled.service >/dev/null 2>&1; then
+      command -v setfacl >/dev/null || die "setfacl is missing (apt install acl)"
+      sudo test -d "$(dirname "$TS_DROPIN")" || sudo install -d -m 0755 "$(dirname "$TS_DROPIN")"
+      printf '%s\n' '# INFER-560: krutrok may not use the tailscaled LocalAPI (deploy/krutrok-egress/install.sh).' \
+        '[Service]' "ExecStartPost=$(command -v setfacl) -m u:$USER_NAME:--- $TS_RUN" | sudo tee "$TS_DROPIN" >/dev/null
+      if sudo test -e "$TS_RUN"; then sudo setfacl -m "u:$USER_NAME:---" "$TS_RUN"; fi
+    fi
+  else
+    sudo rm -f "$TS_DROPIN"
+    if sudo test -e "$TS_RUN"; then sudo setfacl -x "u:$USER_NAME" "$TS_RUN" 2>/dev/null || true; fi
+  fi
+}
+
 lock_exclusive() {  # held until this script exits; the launcher holds it shared for a whole session
   # Root-only (0600): no other account can open it, so none can hold off the watchdog.
   sudo test -e "$ETC/lock" || sudo touch "$ETC/lock"
@@ -386,6 +450,8 @@ edit_nftables_conf() {  # $1 = add|drop. Rewrites a copy, checks it parses, then
   tmpconf=$(mktemp)
   sudo cp -p "$NFTCONF" "$NFTCONF.krutrok-new"
   if [ "$1" = add ]; then
+    # A file without a final newline would glue the include onto its last line.
+    if [ -n "$(sudo tail -c1 "$NFTCONF")" ]; then echo | sudo tee -a "$NFTCONF.krutrok-new" >/dev/null; fi
     include_line | sudo tee -a "$NFTCONF.krutrok-new" >/dev/null || die "cannot write $NFTCONF.krutrok-new; unchanged"
     rm -f "$tmpconf"
   else
@@ -398,7 +464,7 @@ edit_nftables_conf() {  # $1 = add|drop. Rewrites a copy, checks it parses, then
   fi
   # Guard against a truncated copy: exactly the one include line may differ.
   local before after
-  before=$(sudo cat "$NFTCONF" | wc -l) after=$(sudo cat "$NFTCONF.krutrok-new" | wc -l)
+  before=$(sudo grep -c '' "$NFTCONF" || true) after=$(sudo grep -c '' "$NFTCONF.krutrok-new" || true)
   if [ "$1" = add ]; then [ "$after" = $((before + 1)) ]; else [ "$after" = $((before - 1)) ]; fi \
     || { sudo rm -f "$NFTCONF.krutrok-new"; die "rewritten $NFTCONF has an unexpected length; unchanged"; }
   sudo nft -c -f "$NFTCONF.krutrok-new" || { sudo rm -f "$NFTCONF.krutrok-new"; die "$NFTCONF would not parse; unchanged"; }
@@ -515,6 +581,7 @@ install)
   lock_exclusive
   require_idle
   account_preflight
+  host_sysctl_preflight
   close_admission
   # The watchdog also skips while this script holds the lock; stop it anyway for the duration and
   # start it again if install fails (it then keeps admission closed and stops stray processes).
@@ -534,6 +601,8 @@ install)
   printf '%s\n' "$gateways" | sudo tee "$ETC/gateways.txt" >/dev/null
   id -u "$USER_NAME" | sudo tee "$ETC/uid.txt" >/dev/null
   edit_nftables_conf add
+  deny_schedulers add
+  tailscale_socket add
   write_gate "$(paste -sd' ' - <<<"$resolvers")"
   write_units
   sudo systemctl daemon-reload
@@ -572,6 +641,8 @@ remove)
     ! systemctl is-active --quiet "$u" || die "$u is still active; nothing else removed"
   done
   edit_nftables_conf drop
+  deny_schedulers drop
+  tailscale_socket drop
   for u in "${UNITS[@]}"; do sudo rm -f "$UNIT_DIR/$u"; done
   sudo systemctl daemon-reload
   tables=$(sudo nft list tables) || die "cannot list nft tables; nothing deleted"

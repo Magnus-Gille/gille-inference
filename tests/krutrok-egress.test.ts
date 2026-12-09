@@ -77,6 +77,14 @@ printf '%s\\n' "default via 10.0.0.1 dev eth0" "10.0.0.0/24 dev eth0 proto kerne
   "100.64.0.0/10 dev tailscale0" "local 127.0.0.1 dev lo table local" \${STUB_EXTRA_ROUTE:+"$STUB_EXTRA_ROUTE"}
 `,
   tailscale: "#!/bin/bash\necho 100.64.0.10\n",
+  sysctl: '#!/bin/bash\necho "${STUB_TIOCSTI:-0}"\n',
+  setfacl: '#!/bin/bash\necho "setfacl $*" >>"$STUB_STATE/log"\n',
+  crontab: '#!/bin/bash\necho "crontab $*" >>"$STUB_STATE/log"\n',
+  setpriv: `#!/bin/bash
+while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
+shift
+case "$*" in *tailscaled.sock*) [ -n "\${STUB_TS_OPEN:-}" ] ;; *) exec "$@" ;; esac
+`,
   "systemd-run": `#!/bin/bash
 unit=run-x; filtered=0
 while [ $# -gt 0 ]; do
@@ -196,11 +204,38 @@ describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", () => {
     expect(r.stderr).toContain("subordinate IDs");
   });
 
-  it("refuses a resolver that is not a local stub", () => {
+  it("denies cron and the tailscaled socket to krutrok, requires TIOCSTI off, and undoes it on remove", () => {
+    mkdirSync(join(prefix, "run/tailscale"), { recursive: true });
+    expect(run("install", { STUB_TIOCSTI: "1" }).stderr).toContain("dev.tty.legacy_tiocsti");
+    expect(run("install").status).toBe(0);
+    expect(readFileSync(join(prefix, "etc/cron.deny"), "utf8")).toBe("krutrok\n");
+    const dropin = readFileSync(join(prefix, "etc/systemd/system/tailscaled.service.d/krutrok-no-localapi.conf"), "utf8");
+    expect(dropin).toMatch(/ExecStartPost=\S*setfacl -m u:krutrok:--- \S*\/run\/tailscale\n/);
+    expect(readFileSync(join(state, "log"), "utf8")).toContain(`setfacl -m u:krutrok:--- ${join(prefix, "run/tailscale")}`);
+    const gate = join(prefix, "usr/local/sbin/krutrok-egress-check");
+    const env = { ...process.env, PATH: `${join(dir, "bin")}:/usr/bin:/bin`, STUB_STATE: state };
+    expect(spawnSync(gate, [], { env }).status).toBe(0);
+    expect(spawnSync(gate, [], { env: { ...env, STUB_TS_OPEN: "1" } }).status).not.toBe(0);
+    expect(spawnSync(gate, [], { env: { ...env, STUB_TIOCSTI: "1" } }).status).not.toBe(0);
+    writeFileSync(join(prefix, "etc/cron.deny"), "");
+    expect(spawnSync(gate, [], { env }).status).not.toBe(0);
+    writeFileSync(join(prefix, "etc/cron.deny"), "krutrok\n");
+    expect(run("remove").status).toBe(0);
+    expect(readFileSync(join(prefix, "etc/cron.deny"), "utf8")).toBe("");
+    expect(existsSync(join(prefix, "etc/systemd/system/tailscaled.service.d/krutrok-no-localapi.conf"))).toBe(false);
+  });
+
+  it("appends the include on its own line when nftables.conf lacks a final newline", () => {
+    writeFileSync(join(prefix, "etc/nftables.conf"), "flush ruleset");
+    expect(run("install").status).toBe(0);
+    expect(readFileSync(join(prefix, "etc/nftables.conf"), "utf8")).toBe(`flush ruleset\ninclude "${join(etc(), "egress.nft")}"\n`);
+  });
+
+  it("refuses a resolver other than the systemd-resolved stub", () => {
     writeFileSync(join(dir, "resolv.conf"), "nameserver 10.0.0.1\n");
     const r = run("install");
     expect(r.status).not.toBe(0);
-    expect(r.stdout + r.stderr).toContain("not a local stub");
+    expect(r.stdout + r.stderr).toContain("is not the systemd-resolved stub");
   });
 
   it("never opens admission when the timer cannot be started", () => {

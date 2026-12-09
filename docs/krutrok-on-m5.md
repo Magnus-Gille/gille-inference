@@ -57,12 +57,24 @@ connections alike:
 The policy is kept true over time, not only at install:
 
 - `krutrok-egress.service` (root oneshot, enabled at boot) loads the rules as one atomic nft
-  transaction. Where `/etc/nftables.conf` exists, install adds one line,
+  transaction, early in boot (before `network-pre.target`, cron, at and SSH). Where `/etc/nftables.conf` exists, install adds one line,
   `include "/etc/krutrok-egress/egress.nft"`, after checking that the result parses, so an
   nftables reload replaces this table inside the same transaction as its `flush ruleset`: there
   is no moment without the rule. Stopping or restarting `nftables.service` (whose stop flushes the
   ruleset) stops this unit first, and stopping it kills every process running as `krutrok`.
-  Stopping it never deletes the table.
+  Stopping it never deletes the table. A stop closes admission (re-run the install afterwards),
+  except at system shutdown, where admission survives the reboot and the launcher re-checks
+  everything before the next session.
+- Unix-socket proxies are part of the boundary too: `tailscaled`'s LocalAPI socket lets any local
+  user have the root daemon open TCP connections (`tailscale nc`), outside the UID rules and the
+  scope filter. Install therefore denies `krutrok` the directory `/run/tailscale` with an ACL
+  (`setfacl -m u:krutrok:---`, re-applied by a `tailscaled.service` drop-in on every start), and
+  the gate fails if `krutrok` can reach the socket. Docker's socket is already closed by the
+  group check. Install also puts `krutrok` in `/etc/cron.deny` (and `/etc/at.deny` where `at` is
+  installed, or refuses if an allow file lists it), and the watchdog removes any crontab when it
+  closes admission.
+- Install and the launcher require `dev.tty.legacy_tiocsti=0`, so a session cannot inject
+  keystrokes into the owner's terminal, which it shares.
 - `krutrok` must have no crontab, no lingering user manager and no subordinate UIDs or GIDs in
   `/etc/subuid` or `/etc/subgid` (otherwise a user namespace could open sockets under UIDs the
   rules do not match). Remove them with `sudo usermod --del-subuids <range> --del-subgids <range>
@@ -100,8 +112,8 @@ The policy is kept true over time, not only at install:
   unless both are active, and stopping either (also when `nftables.service` stops) stops the whole
   scope, before the ruleset is flushed. The scope also carries a cgroup BPF address filter
   (`IPAddressDeny=` loopback, link-local, multicast, private and CGNAT ranges and all IPv6;
-  `IPAddressAllow=` the resolvers, which must be a local stub such as systemd-resolved at
-  `127.0.0.53`; install refuses any other resolver) that does not depend on nftables, so even a ruleset flushed
+  `IPAddressAllow=` the resolvers, which must be the systemd-resolved stub, `127.0.0.53` or
+  `127.0.0.54`; install refuses any other resolver) that does not depend on nftables, so even a ruleset flushed
   behind systemd's back leaves the backend, the gateway and the LAN unreachable from a session.
   Claude starts through `setpriv --reset-env` (no PAM session that could move it out of the scope,
   no login shell, a fresh environment) in `krutrok`'s home, never in the caller's directory. When
