@@ -24,6 +24,7 @@
 # KRUTROK_RENDER_PREFIX relocates every installed path; it exists only for the regression test.
 set -euo pipefail
 export LC_ALL=C
+umask 022
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 P=${KRUTROK_RENDER_PREFIX:-}
 JOB_USER=krutrok-job MIRROR_USER=krutrok-mirror GROUP=krutrok-render
@@ -53,6 +54,12 @@ MAX_CACHES=${MAX_CACHES:-8}
 KEEP_HOURS=${KEEP_HOURS:-48}
 MAX_QUEUE=${MAX_QUEUE:-20}
 ADMISSION_WAIT=${ADMISSION_WAIT:-600}
+INODE_RESERVE=${INODE_RESERVE:-1000000}
+CACHE_MAX_KB=${CACHE_MAX_KB:-20971520}           # all caches together (20 GiB)
+# Host paths no job or mirror unit may see (in addition to /home, /root, /var and /run).
+HIDE='-/mnt -/media -/srv -/boot -/opt/llama.cpp -/dev/hugepages -/dev/mqueue -/etc/ssh -/etc/systemd -/etc/gille-inference -/etc/claude-code -/etc/claude-op -/etc/krutrok-egress -/etc/sudoers.d -/etc/tailscale'
+# The mirror may reach the internet only: every IPv4 route except the default must lie in here.
+BLOCKED_V4='10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16'
 GATEWAY_PORT=${GATEWAY_PORT:-8080}
 BACKEND_PORT=${BACKEND_PORT:-8091}
 # GitHub's published SSH host key (https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints).
@@ -73,11 +80,43 @@ check_account() {  # $1 user: exists, own group only, no sudo, no subordinate ID
   case $(getent passwd "$1" | cut -d: -f7) in */nologin|*/false) ;; *) die "$1 has a login shell" ;; esac
 }
 
+CREATED=$P/var/lib/krutrok-render-identities  # names this installer created; remove deletes only these
 make_account() {
   if ! id "$1" >/dev/null 2>&1; then
     useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$1"
+    echo "user $1" >>"$CREATED"
   fi
+  grep -qx "user $1" "$CREATED" 2>/dev/null || die "an account named $1 exists and was not created by this installer"
   check_account "$1"
+}
+make_group() {
+  if ! getent group "$1" >/dev/null; then
+    groupadd --system "$1"
+    echo "group $1" >>"$CREATED"
+  fi
+  grep -qx "group $1" "$CREATED" 2>/dev/null || die "a group named $1 exists and was not created by this installer"
+}
+
+check_routes() {  # the mirror's address filter covers every non-default IPv4 route
+  ip -4 route show table all | python3 -I -c '
+import ipaddress, sys
+blocked = [ipaddress.ip_network(n) for n in sys.argv[1].split()]
+bad = []
+for line in sys.stdin.read().splitlines():
+    w = line.split()
+    if not w or w[0] in ("default", "broadcast", "local", "unreachable", "blackhole", "prohibit", "throw", "multicast", "anycast", "nat"):
+        continue
+    try:
+        net = ipaddress.ip_network(w[0], strict=False)
+    except ValueError:
+        bad.append(line)
+        continue
+    if not (net.is_loopback or any(net.subnet_of(b) for b in blocked)):
+        bad.append(line)
+for line in bad:
+    print("route not covered by the mirror filter:", line, file=sys.stderr)
+sys.exit(1 if bad else 0)
+' "$BLOCKED_V4" || die "an IPv4 route lies outside the ranges the mirror is denied; add it to BLOCKED_V4"
 }
 
 check_host_tools() {
@@ -97,12 +136,14 @@ check_toolchain() {  # every file root-owned and not group- or world-writable
     || die "$OPT has a file that is not root-owned or is group- or world-writable"
 }
 
+DL=""
+trap '[ -z "$DL" ] || rm -rf -- "$DL"' EXIT
 toolchain() {  # downloads only from the pinned URLs; any digest mismatch aborts
   local new=$OPT.new dl name alg digest url
   rm -rf -- "${new:?}"
   install -d -o root -g root -m 0755 "$new" "$new/bin" "$new/godot"
   dl=$(mktemp -d)
-  trap 'rm -rf -- "${dl:?}"' EXIT
+  DL=$dl
   while read -r name alg digest url; do
     case $name in ''|'#'*) continue ;; esac
     echo "downloading $name"
@@ -166,6 +207,7 @@ JOBS=$STATE/jobs
 SPOOL=$STATE/spool
 CACHES=$STATE/cache
 MIRROR=$STATE/mirror.git
+MIRROR_MNT=/run/krutrok-mirror
 LIB=$LIB
 ETC=$ETC
 BIN=$OPT/bin
@@ -193,7 +235,10 @@ MAX_CACHES=$MAX_CACHES
 KEEP_HOURS=$KEEP_HOURS
 MAX_QUEUE=$MAX_QUEUE
 ADMISSION_WAIT=$ADMISSION_WAIT
-MIRROR_DENY='localhost link-local multicast 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16 fc00::/7'
+INODE_RESERVE=$INODE_RESERVE
+CACHE_MAX_KB=$CACHE_MAX_KB
+HIDE='$HIDE'
+MIRROR_DENY='localhost link-local multicast $BLOCKED_V4 ::/0'
 MIRROR_ALLOW='127.0.0.53 127.0.0.54'
 PROBE_ADDRS='$(probe_addrs)'
 CONF
@@ -219,9 +264,15 @@ Description=krutrok render dispatcher
 Type=oneshot
 ExecStart=$DISPATCH
 TimeoutStartSec=infinity
+# A failed run is retried, so interrupted jobs are marked failed and the queue keeps draining.
+Restart=on-failure
+RestartSec=30
 ProtectHome=yes
 PrivateTmp=yes
 ProtectSystem=full
+[Install]
+# Once at boot: stops leftovers, marks interrupted jobs failed, drains the queue.
+WantedBy=multi-user.target
 UNIT
   install -m 0644 /dev/stdin "$UNIT_DIR/krutrok-render-dispatch.path" <<UNIT
 [Unit]
@@ -235,14 +286,15 @@ UNIT
 
 init_mirror() {
   local url=${KRUTROK_REPO_URL:-}
+  # Git on the mirror runs as its owner (git refuses a repository owned by another user).
+  local g=(runuser -u "$MIRROR_USER" -- env -i PATH=/usr/bin:/bin HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 git -C "$STATE/mirror.git")
   if [ -d "$STATE/mirror.git" ]; then
-    [ -z "$url" ] || [ "$(git -C "$STATE/mirror.git" config remote.origin.url)" = "$url" ] \
+    [ -z "$url" ] || [ "$("${g[@]}" config remote.origin.url)" = "$url" ] \
       || die "the mirror already points elsewhere; run remove first to change KRUTROK_REPO_URL"
     return
   fi
   [[ $url =~ $REPO_RE ]] || die "set KRUTROK_REPO_URL to https://github.com/OWNER/REPO.git or git@github.com:OWNER/REPO.git"
   install -d -o "$MIRROR_USER" -g "$MIRROR_USER" -m 0700 "$STATE/mirror.git"
-  local g=(runuser -u "$MIRROR_USER" -- env -i PATH=/usr/bin:/bin HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 git -C "$STATE/mirror.git")
   "${g[@]}" init --quiet --bare
   "${g[@]}" remote add origin "$url"
   "${g[@]}" config transfer.fsckObjects true
@@ -256,9 +308,11 @@ write_files() {
   install -d -o root -g root -m 0755 "$ETC" "$LIB"
   install -d -o root -g "$MIRROR_USER" -m 0750 "$ETC/mirror"
   install -m 0644 /dev/stdin "$ETC/mirror/known_hosts" <<<"$GITHUB_HOSTKEY"
-  if [ -e "$ETC/mirror/deploy_key" ]; then
-    [ ! -L "$ETC/mirror/deploy_key" ] && [ "$(stat -c '%U:%G %a' "$ETC/mirror/deploy_key")" = "root:$MIRROR_USER 640" ] \
-      || die "$ETC/mirror/deploy_key must be a plain file, root:$MIRROR_USER, mode 0640"
+  if [ -e "$ETC/mirror/deploy_key" ] || [ -L "$ETC/mirror/deploy_key" ]; then
+    [ -f "$ETC/mirror/deploy_key" ] && [ ! -L "$ETC/mirror/deploy_key" ] && [ "$(stat -c %u "$ETC/mirror/deploy_key")" = 0 ] \
+      || die "$ETC/mirror/deploy_key must be a plain file owned by root"
+    chgrp "$MIRROR_USER" "$ETC/mirror/deploy_key"
+    chmod 0640 "$ETC/mirror/deploy_key"
   fi
   local f
   for f in job.py step.py sandbox.sh mirror.sh; do install -o root -g root -m 0755 "$HERE/$f" "$LIB/$f"; done
@@ -282,9 +336,17 @@ toolchain)
 install)
   check_host_tools
   check_toolchain
+  check_routes
+  # Close admission and let a running job end before anything is replaced; reopen only after the
+  # self-test has passed.
+  systemctl disable --now krutrok-render-dispatch.path 2>/dev/null || true
+  if [ -e "$STATE/lock" ]; then
+    echo "waiting for a running job to finish (at most an hour)"
+    flock -w 3600 "$STATE/lock" true || die "the runner stayed busy; admission is closed, try again later"
+  fi
   make_account "$JOB_USER"
   make_account "$MIRROR_USER"
-  getent group "$GROUP" >/dev/null || groupadd --system "$GROUP"
+  make_group "$GROUP"
   write_files
   write_tools
   write_conf
@@ -292,6 +354,7 @@ install)
   write_units
   systemctl daemon-reload
   "$DISPATCH" --self-test || die "the self-test failed; the dispatcher is NOT enabled"
+  systemctl enable krutrok-render-dispatch.service
   systemctl enable --now krutrok-render-dispatch.path
   echo "installed. Submit a job with: sudo krutrok-render submit job.json [patch]"
   ;;
@@ -300,20 +363,32 @@ verify)
   check_toolchain
   check_account "$JOB_USER"
   check_account "$MIRROR_USER"
+  check_routes
   [ -z "$(getent group "$GROUP" | cut -d: -f4)" ] || echo "note: $GROUP has members: $(getent group "$GROUP" | cut -d: -f4)"
   "$DISPATCH" --self-test || die "the self-test failed"
   systemctl is-active --quiet krutrok-render-dispatch.path || die "krutrok-render-dispatch.path is not active"
   echo "render runner OK"
   ;;
 remove)
-  systemctl disable --now krutrok-render-dispatch.path 2>/dev/null || true
+  systemctl disable --now krutrok-render-dispatch.path krutrok-render-dispatch.service 2>/dev/null || true
   systemctl stop krutrok-render-dispatch.service "$SLICE" 2>/dev/null || true
   for u in "${UNITS[@]}"; do rm -f -- "${UNIT_DIR:?}/$u"; done
   systemctl daemon-reload
   rm -rf -- "${STATE:?}" "${LIB:?}" "${DISPATCH:?}" "${CLIENT:?}" "${ETC:?}/render.conf" "${ETC:?}/tools.json" "${ETC:?}/mirror/known_hosts"
-  rmdir -- "$ETC/mirror" "$ETC" 2>/dev/null || echo "kept $ETC/mirror (it still holds the deploy key)"
-  for u in "$JOB_USER" "$MIRROR_USER"; do if id "$u" >/dev/null 2>&1; then userdel "$u"; fi; done
-  if getent group "$GROUP" >/dev/null; then groupdel "$GROUP"; fi
+  if [ -e "$ETC/mirror/deploy_key" ]; then
+    # Kept for a later install, but root-only before its group can be deleted and its GID reused.
+    chown -R root:root "$ETC/mirror"
+    chmod 0700 "$ETC/mirror"
+    chmod 0600 "$ETC/mirror/deploy_key"
+    echo "kept $ETC/mirror/deploy_key (now root-only); install restores its group"
+  else
+    rmdir -- "$ETC/mirror" "$ETC" 2>/dev/null || true
+  fi
+  for u in "$JOB_USER" "$MIRROR_USER"; do
+    if grep -qx "user $u" "$CREATED" 2>/dev/null && id "$u" >/dev/null 2>&1; then userdel "$u"; fi
+  done
+  if grep -qx "group $GROUP" "$CREATED" 2>/dev/null && getent group "$GROUP" >/dev/null; then groupdel "$GROUP"; fi
+  rm -f -- "${CREATED:?}"
   echo "removed. The toolchain in $OPT is kept; delete it with: sudo rm -r $OPT"
   ;;
 esac

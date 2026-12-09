@@ -69,14 +69,14 @@ def validate(spec_path, outdir, tools):
     if unknown:
         die(3, f"unknown keys: {', '.join(sorted(unknown))}")
     commit = spec.get("commit")
-    if not isinstance(commit, str) or not (SHA.match(commit) or BRANCH.match(commit)):
+    if not isinstance(commit, str) or not (SHA.fullmatch(commit) or BRANCH.fullmatch(commit)):
         die(3, "commit must be a 40-hex SHA or a branch name")
     cache = spec.get("cache", "default")
-    if not isinstance(cache, str) or not CACHE.match(cache):
+    if not isinstance(cache, str) or not CACHE.fullmatch(cache):
         die(3, "cache must match [a-z0-9][a-z0-9_-]{0,31}")
     persist = spec.get("persist", [])
     if not isinstance(persist, list) or len(persist) > 8 or not all(
-        isinstance(p, str) and PERSIST.match(p) for p in persist
+        isinstance(p, str) and PERSIST.fullmatch(p) for p in persist
     ):
         die(3, "persist must be at most 8 relative paths without '.' or '..' components")
     timeout = spec.get("timeout_s", 3600)

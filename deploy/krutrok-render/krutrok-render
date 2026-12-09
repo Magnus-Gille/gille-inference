@@ -37,13 +37,16 @@ submit)
     || die "the queue is full ($MAX_QUEUE jobs)"
   id=$(date -u +%Y%m%d-%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
   umask 027
-  if [ $# = 3 ]; then
-    cp -- "$3" "$INCOMING/.$id.patch.tmp"
-    mv -- "$INCOMING/.$id.patch.tmp" "$INCOMING/$id.patch"
-  fi
+  # Temporary files are created exclusively (mktemp), never through an existing name.
+  put() {  # $1 source, $2 final name in the queue
+    local tmp
+    tmp=$(mktemp -p "$INCOMING" ".XXXXXXXX.tmp")
+    cat -- "$1" >"$tmp"
+    mv -fT -- "$tmp" "$INCOMING/$2"
+  }
+  if [ $# = 3 ]; then put "$3" "$id.patch"; fi
   # The spec goes last: its arrival is what starts the dispatcher.
-  cp -- "$2" "$INCOMING/.$id.json.tmp"
-  mv -- "$INCOMING/.$id.json.tmp" "$INCOMING/$id.json"
+  put "$2" "$id.json"
   echo "$id"
   ;;
 status)
@@ -53,11 +56,14 @@ status)
   ;;
 log)
   [ -f "$JOBS/$id/log" ] || { queued && exit 0; die "unknown job $id"; }
-  cat "$JOBS/$id/log"
+  # Job output is untrusted: on a terminal, show control characters instead of sending them.
+  if [ -t 1 ]; then cat -v "$JOBS/$id/log"; else cat "$JOBS/$id/log"; fi
   ;;
 cancel)
   known || die "unknown job $id"
-  : >"$INCOMING/$id.cancel"
+  # Never follow or truncate an existing entry (the queue is group-writable): create it exclusively.
+  if [ -e "$INCOMING/$id.cancel" ] || [ -L "$INCOMING/$id.cancel" ]; then exit 0; fi
+  (set -C; : >"$INCOMING/$id.cancel")
   ;;
 result)
   [ -f "$JOBS/$id/result.tar" ] || die "no result for $id (yet)"

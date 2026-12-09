@@ -207,14 +207,16 @@ boundary**. Code: `deploy/krutrok-render/`; tests: `tests/krutrok-render.test.ts
 | Piece | Runs as | Can |
 | --- | --- | --- |
 | `krutrok-render-dispatch.path` + `.service` | root | Starts within a second of a spec in `/var/lib/krutrok-render/incoming`. Copies spec and patch without following links, validates the spec, starts every piece of work as a transient unit, writes status, log and the result tar. Never runs job code and never parses job output. |
-| Mirror units | `krutrok-mirror` | Fetch the krutrok repo into a bare mirror and stream `git archive` of one commit. Internet only: cgroup filter denies loopback (except the resolver stub), private, CGNAT/tailnet, link-local and multicast; `/run` is a private tmpfs, so no local sockets (tailscaled, D-Bus). Optional read-only deploy key in `/etc/krutrok-render/mirror/`. |
-| Job units | `krutrok-job` | Unpack, apply the patch (`git apply`), run each step (`step.py` execs the validated argv, never through a shell or systemd's parsing), package `out/`. No network namespace access (`PrivateNetwork`, `IPAddressDeny=any`, only `AF_UNIX` sockets in a private `/run` and `/tmp`), no devices (no GPU), no home directories, read-only system, only its cache directory writable; no capabilities, `NoNewPrivileges`, `@system-service` syscalls; memory, swap, tasks and file size capped; lowest CPU and IO priority; first in line for the OOM killer. |
+| Mirror units | `krutrok-mirror` | Fetch the krutrok repo into a bare mirror and stream `git archive` of one commit. Internet over IPv4 only: the cgroup filter denies loopback (except the resolver stub), private, CGNAT/tailnet, link-local, multicast and all IPv6, and install refuses a host with an IPv4 route outside those ranges (other than the default route). `/run` and `/var` are private, so no local sockets (tailscaled, D-Bus). Optional read-only deploy key in `/etc/krutrok-render/mirror/`. |
+| Job units | `krutrok-job` | Unpack, apply the patch (`git apply`), run each step (`step.py` execs the validated argv, never through a shell or systemd's parsing), package `out/`. No network (`PrivateNetwork`, `IPAddressDeny=any`, only `AF_UNIX` sockets in a private `/run` and `/tmp`), no devices (no GPU; its own 1 GiB `/dev/shm`), no home directories, `/var` and `/srv` (models), configuration such as `/etc/ssh`, `/etc/systemd` and `/etc/gille-inference` hidden, read-only system, only its own cache directory writable; no capabilities, `NoNewPrivileges`, `@system-service` syscalls; memory, swap, tasks and file size capped; lowest CPU and IO priority; first in line for the OOM killer. |
 | `krutrok-render` group | (no members in step 1) | Submit jobs and read status, log and results. The gateway lane (step 2) is its only intended member. |
 
 Every unit runs in `krutrok-render.slice` (CPU and IO weight 10, memory capped). A job is held
 until `MemAvailable` covers its memory limit plus a 16 GiB reserve and the disk keeps a 30 GiB
 reserve, and it is stopped as soon as either reserve is crossed, its time limit passes, or it is
-cancelled. The dispatcher stops leftover units and marks interrupted jobs failed when it starts.
+cancelled (stopped units get 5 s, then SIGKILL). The dispatcher stops leftover units and marks
+interrupted jobs failed when it starts, at boot and after a failed run; its exit stops every unit
+of the slice. Caches are dropped oldest first beyond 8 keys or 20 GiB together.
 
 **Job spec** (`job.json`; unknown keys refused; see `deploy/krutrok-render/job.py`):
 
@@ -260,7 +262,8 @@ Every step is a host change under INFER-562. On the M5, one line at a time, with
    (`NET origin cannot be reached`): add a read-only deploy key to the krutrok repo, install its
    private half as `/etc/krutrok-render/mirror/deploy_key` (root:krutrok-mirror, 0640) and run the
    same command again.
-4. Install runs the self-test and only then enables the path unit. The self-test runs a probe in
+4. Install (also a reinstall) first closes admission and waits for a running job, runs the
+   self-test and only then enables the path unit. The self-test runs a probe in
    the exact job sandbox (no IP, netlink or packet sockets; no GPU devices; no home directories; no visible sockets; the mirror, spool, queue and
    deploy key unreadable; the system read-only; Godot, `bpy`, ffmpeg and Xvfb start) and a probe
    in the mirror sandbox (the gateway, backend and SSH ports on loopback and on every host address
@@ -268,7 +271,8 @@ Every step is a host change under INFER-562. On the M5, one line at a time, with
 5. `sudo bash deploy/krutrok-render/install.sh verify` re-runs the checks at any time.
 
 **Rollback:** `sudo bash deploy/krutrok-render/install.sh remove` stops and removes the units, the
-state (queue, results, caches, mirror), the accounts and the group; the toolchain in
+state (queue, results, caches, mirror), and the accounts and group it created (never same-named
+ones it did not create). A deploy key is kept, made root-only first; the toolchain in
 `/opt/krutrok-render` is kept for a later install.
 
 **Not in step 1:** submission from outside the box (gateway lane, step 2) and GPU (step 3). Until

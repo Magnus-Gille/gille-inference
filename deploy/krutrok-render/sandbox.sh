@@ -45,6 +45,7 @@ package)
       mv "$root/work/src/$p" "$root/persist/$p"
     fi
   done <"$3"
+  [ -d "$root/work/out" ] && [ ! -L "$root/work/out" ] || { echo "out/ is not a directory" >&2; exit 3; }
   n=$(find "$root/work/out" | wc -l)
   [ "$n" -le "$4" ] || { echo "the output has $n entries, more than $4" >&2; exit 3; }
   tar -C "$root/work/out" -cf - .
@@ -68,13 +69,18 @@ for fam, kind in ((socket.AF_INET, socket.SOCK_STREAM), (socket.AF_INET6, socket
 '
   for d in /dev/dri /dev/kfd /dev/nvidia0 /dev/nvidiactl /dev/mem; do [ ! -e "$d" ] || echo "LEAK device $d"; done
   [ -z "$(ls -A /home /root 2>/dev/null)" ] || echo "LEAK home directories are visible"
-  for d in "$state/mirror.git" "$state/spool" "$state/jobs" "$state/incoming" /etc/krutrok-render/mirror; do
-    ! ls "$d" >/dev/null 2>&1 || echo "LEAK $d is readable"
+  # Hidden or unreadable: the runner's state (other caches, mirror, queue, results), the deploy
+  # key, and host paths that hold configuration, logs or models.
+  for d in "$state" /etc/krutrok-render/mirror /var/log /var/lib /etc/ssh /etc/systemd /boot /srv /opt/llama.cpp; do
+    [ -z "$(ls -A "$d" 2>/dev/null)" ] || echo "LEAK $d is readable"
   done
-  for f in /usr/local/krutrok-probe /etc/krutrok-probe /var/tmp/krutrok-probe "$bin/krutrok-probe"; do
+  for f in /usr/local/krutrok-probe /etc/krutrok-probe /var/krutrok-probe "$bin/krutrok-probe"; do
     ! touch "$f" 2>/dev/null || { rm -f "$f"; echo "LEAK $f is writable"; }
   done
-  s=$(find / \( -path /proc -o -path /sys \) -prune -o -type s -print 2>/dev/null | head -n 5)
+  [ -w "$root" ] || echo "TOOL the cache is not writable"
+  : >"/dev/shm/krutrok-probe-$$" || echo "TOOL /dev/shm is not writable"
+  # Permission denials below are expected; only what can be listed matters.
+  s=$({ find / \( -path /proc -o -path /sys \) -prune -o -type s -print 2>/dev/null || true; } | head -n 5 || true)
   [ -z "$s" ] || echo "LEAK sockets are visible: $(tr '\n' ' ' <<<"$s")"
   "$bin/godot" --headless --version >/dev/null 2>&1 || echo "TOOL godot does not start"
   "$bin/python3" -c 'import bpy, numpy, scipy, PIL' >/dev/null 2>&1 || echo "TOOL python3 cannot import bpy, numpy, scipy and PIL"

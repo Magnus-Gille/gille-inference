@@ -29,7 +29,11 @@ done
 for p in "\${props[@]}"; do
   case $p in
     BindPaths=*|BindReadOnlyPaths=*)
-      v=\${p#*=}; src=\${v%%:*}; dst=\${v#*:}
+      # Simulated as a symlink, and only for mount points inside the test directory.
+      v=\${p#*=}
+      case $v in *:*) ;; *) continue ;; esac
+      src=\${v%%:*}; dst=\${v#*:}
+      case $dst in "$STUB_ROOT"/*) ;; *) echo "stub: bind outside the test: $dst" >&2; exit 99 ;; esac
       mkdir -p "$(dirname "$dst")"; rm -f "$dst"; ln -s "$src" "$dst" ;;
   esac
 done
@@ -67,14 +71,14 @@ function conf(extra: Record<string, string> = {}): void {
   const s = join(T, "state");
   const values: Record<string, string> = {
     STATE: s, INCOMING: `${s}/incoming`, JOBS: `${s}/jobs`, SPOOL: `${s}/spool`, CACHES: `${s}/cache`,
-    MIRROR: `${s}/mirror.git`, LIB: DIR, ETC: join(T, "etc"), BIN: join(T, "bin"),
+    MIRROR: `${s}/mirror.git`, MIRROR_MNT: join(T, "mnt/krutrok-mirror"), LIB: DIR, ETC: join(T, "etc"), BIN: join(T, "bin"),
     TEMPLATES: join(T, "templates"), TEMPLATES_NAME: "4.7.2.stable", JOB_USER: "krutrok-job",
     MIRROR_USER: "krutrok-mirror", GROUP: "krutrok-render", SLICE: "krutrok-render.slice",
     MNT: join(T, "mnt/krutrok"), SPEC_MNT: join(T, "mnt/krutrok-spec"), MEMINFO: join(T, "meminfo"),
     MEMORY_MAX: "1G", MEMORY_RESERVE_KB: "1024", DISK_RESERVE_KB: "1", TASKS_MAX: "64", FILE_MAX: "1G",
     LOG_MAX: "100000", RESULT_MAX: "10000000", MAX_ENTRIES: "100", SRC_MAX: "10000000",
     PATCH_MAX: "100000", SPEC_MAX: "100000", MAX_CACHES: "8", KEEP_HOURS: "48", MAX_QUEUE: "20",
-    ADMISSION_WAIT: "10", MIRROR_DENY: "'localhost 10.0.0.0/8'", MIRROR_ALLOW: "'127.0.0.53'",
+    ADMISSION_WAIT: "10", INODE_RESERVE: "1", CACHE_MAX_KB: "100000", HIDE: "'-/mnt -/srv'", MIRROR_DENY: "'localhost 10.0.0.0/8'", MIRROR_ALLOW: "'127.0.0.53'",
     PROBE_ADDRS: "'127.0.0.1:1'", ...extra,
   };
   writeFileSync(join(T, "render.conf"), Object.entries(values).map(([k, v]) => `${k}=${v}\n`).join(""));
@@ -114,7 +118,7 @@ describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
     writeFileSync(join(T, "meminfo"), "MemTotal: 100000000 kB\nMemAvailable: 90000000 kB\n");
     writeFileSync(join(T, "etc/tools.json"), JSON.stringify({ sh: "/bin/sh", bash: "/bin/bash", python3: "/usr/bin/python3" }));
     env = {
-      PATH: `${join(T, "path")}:/usr/bin:/bin`, STUB_STATE: join(T, "stub"), POLL: "0.2",
+      PATH: `${join(T, "path")}:/usr/bin:/bin`, STUB_STATE: join(T, "stub"), STUB_ROOT: T, POLL: "0.2",
       KRUTROK_RENDER_CONF: join(T, "render.conf"), HOME: T, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
     };
     conf();
@@ -271,6 +275,9 @@ describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
     [{ commit: "main", steps: [{ argv: ["sh"], timeout_s: true }] }, "timeout_s"],
     [{ commit: "main", steps: [{ argv: ["sh", 1] }] }, "every argument must be a string"],
     [{ commit: "main", steps: [{ argv: ["sh"] }], extra: 1 }, "unknown keys: extra"],
+    [{ commit: "main\n", steps: [{ argv: ["sh"] }] }, "commit must be"],
+    [{ commit: "main", cache: "art\n", steps: [{ argv: ["sh"] }] }, "cache must match"],
+    [{ commit: "main", persist: [".godot\n"], steps: [{ argv: ["sh"] }] }, "persist must be"],
     [[1, 2], "must be an object"],
   ])("rejects an invalid spec %#", (s, why) => {
     const id = spec(s);
@@ -326,12 +333,48 @@ describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
     expect(readFileSync(join(T, "stub/log"), "utf8")).toContain("stop krutrok-render.slice");
   });
 
-  it("never picks up spec names that are not well-formed ids", () => {
-    writeFileSync(join(T, "state/incoming", "Bad_Name.json"), "{}");
-    writeFileSync(join(T, "state/incoming", ".hidden.json"), "{}");
+  it("removes queue entries it will not run, so the path unit does not keep restarting it", () => {
+    const q = join(T, "state/incoming");
+    writeFileSync(join(q, "Bad_Name.json"), "{}");
+    writeFileSync(join(q, ".hidden.json"), "{}");
+    mkdirSync(join(q, "dir-job.json"));
+    symlinkSync("/etc/hostname", join(q, "link-job.json"));
+    writeFileSync(join(q, ".abcd1234.tmp"), "a client still writing");
     expect(dispatch().status).toBe(0);
     expect(units()).toEqual([]);
+    expect(sh(`ls -A ${q}`).trim()).toBe(".abcd1234.tmp");
     expect(sh(`ls ${join(T, "state/jobs")}`).trim()).toBe("");
+  });
+
+  it("finishes a job even when its queue entries were replaced by directories", () => {
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "true"] }] });
+    mkdirSync(join(T, "state/incoming", `${id}.cancel`));
+    expect(dispatch().status).toBe(0);
+    expect(status(id).state).toBe("cancelled");
+    expect(existsSync(join(T, "state/incoming", `${id}.cancel`))).toBe(false);
+  });
+
+  it("creates the cancel marker without following an existing link", () => {
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "true"] }] });
+    writeFileSync(join(T, "victim"), "keep me");
+    symlinkSync(join(T, "victim"), join(T, "state/incoming", `${id}.cancel`));
+    sh(`krutrok-render cancel ${id}`);
+    expect(readFileSync(join(T, "victim"), "utf8")).toBe("keep me");
+  });
+
+  it("refuses an output root that is a link (the entry cap would not hold)", () => {
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "rm -rf \"$KRUTROK_OUT\" && mkdir -p ../many && ln -s ../many \"$KRUTROK_OUT\""] }] });
+    expect(dispatch().status).toBe(0);
+    expect(status(id).state).toBe("failed");
+    expect(status(id).detail).toContain("no result");
+  });
+
+  it("does not package after a stop, and drops caches over the byte limit", () => {
+    conf({ CACHE_MAX_KB: "50" });
+    const id = spec({ commit: head(), cache: "big", steps: [{ argv: ["sh", "-c", "head -c 200000 /dev/zero >\"$HOME\"/blob"] }] });
+    expect(dispatch().status).toBe(0);
+    expect(status(id).state).toBe("done");
+    expect(existsSync(join(T, "state/cache/big"))).toBe(false);
   });
 
   it("self-test fails when the probe runs outside a sandbox (negative control)", () => {
