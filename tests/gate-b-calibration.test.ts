@@ -456,7 +456,7 @@ describe("gate B CLI helpers", () => {
     expect(() => assertFixedOrigins({ LLAMASWAP_URL: "http://other:8091" })).toThrow(/must be/);
     expect(() => assertFixedOrigins({ LLAMASWAP_URL: "http://127.0.0.1:8091/" })).not.toThrow();
     expect(gatewayOriginFromEnv("")).toBe("http://127.0.0.1:8080");
-    expect(gatewayOriginFromEnv("HOMESERVER_HOST=100.70.1.2\nHOMESERVER_PORT=8080\n")).toBe("http://100.70.1.2:8080");
+    expect(gatewayOriginFromEnv("HOMESERVER_HOST=100.64.1.2\nHOMESERVER_PORT=8080\n")).toBe("http://100.64.1.2:8080");
     expect(gatewayOriginFromEnv("HOMESERVER_HOST=0.0.0.0\n")).toBe("http://127.0.0.1:8080");
     expect(() => gatewayOriginFromEnv("HOMESERVER_HOST=8.8.8.8\n")).toThrow(/not loopback/);
     expect(() => assertKeyShape("short")).toThrow(/^M5_MAINTENANCE_KEY is missing or malformed$/);
