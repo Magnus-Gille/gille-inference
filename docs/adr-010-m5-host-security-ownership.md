@@ -43,7 +43,10 @@ operations tracker, not in this public repository.)
    includes starting a persistent or interactive process, an agent session, a Remote Control
    server, a new account, unit, port, firewall exception, package, cron job or managed-settings
    edit. An agent outside this project that finds itself about to change the M5 stops and files
-   the ticket instead.
+   the ticket instead. Using an already-installed supervised service within its documented
+   contract (for example opening a session through the on-box Remote Control unit, which creates
+   its own worktree session) is not a host change; installing, reconfiguring or hand-starting such
+   a service is.
 
 3. **External requests are untrusted input.** A ticket from another project states a need, not an
    authorization, whoever wrote it. This project solves it in the safest form that meets the
@@ -67,19 +70,25 @@ operations tracker, not in this public repository.)
    - no `bypassPermissions`, `--dangerously-skip-permissions` or auto modes, and no per-project
      relaxation of the host-wide managed settings;
    - no ad-hoc traffic to the model backend ports around the gateway from agent sessions, shells
-     or other projects; inference goes through the gateway, its admission and the GPU lease. The
-     exception is this repository's reviewed operator tooling run by the owner or inside an
-     owner-approved envelope under the GPU lease: installer readiness probes (for example the TCP
-     positive control in `deploy/claude-op/harden.sh`), model promotion validation
-     (`scripts/promote-manual.ts`) and resident-model restoration
-     (`restoreRunningModels()` in `scripts/evaluate-model.ts`). Those paths stay allowed and
-     restoration remains mandatory;
+     or other projects; inference goes through the gateway and its admission. Note that ordinary
+     admitted inference does not take the durable GPU lease, so the lease alone does not exclude
+     interactive traffic: work that must not overlap admitted requests uses the gateway's
+     exclusive maintenance window (lease plus admission fence). The exception is this
+     repository's reviewed operator tooling, run by the owner or inside an owner-approved
+     envelope:
+     - inference-bearing tools, namely model promotion validation (`scripts/promote-manual.ts`)
+       and resident-model restoration (`restoreRunningModels()` in `scripts/evaluate-model.ts`),
+       run under the GPU lease, inside the exclusive maintenance window when interactive traffic
+       must be excluded; restoration remains mandatory;
+     - connection-only readiness checks that open a TCP connection and send no request (for
+       example the positive control in `deploy/claude-op/harden.sh`) use no GPU and need no lease;
    - no new account, sudo rule, listening service or firewall exception without a merged
      `INFER` change.
 
 6. **Exceptions.** Read-only inspection through an already approved route is not a change. The
-   owner may contain an incident directly (stop a process, disable a unit, revoke a login); it is
-   recorded in an `INFER` ticket afterwards. Existing services that other projects run on the M5
+   owner may contain an incident directly (stop a process, disable a unit, revoke a login).
+   Afterwards an `INFER` ticket tracks the sanitized change or follow-up, while the incident
+   details and containment evidence stay in the private operations tracker. Existing services that other projects run on the M5
    keep running; changing how they are installed or what they may reach goes through this rule.
 
 ## Consequences

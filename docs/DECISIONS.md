@@ -317,8 +317,9 @@ their agents and Hugin file one and do not change the box themselves. Their requ
 meets the need and refused only when no safe form exists. No agent session as another account, no
 hand-started `claude remote-control`, no bypass/auto modes, no per-project relaxation of managed
 settings, no ad-hoc backend traffic around the gateway (this repo's reviewed operator tooling,
-run by the owner or in an envelope, excepted). The owner may contain an incident first and ticket
-it afterwards.
+run by the owner or in an envelope under the lease/maintenance-window rules, excepted). Using an
+installed supervised service within its contract is not a change. The owner may contain an
+incident first and ticket the sanitized follow-up afterwards; incident details stay private.
 
 **Why:** a session started by hand outside a supervised unit has none of its guarantees, and
 without one accountable owner nobody is asked first. Incident records stay private, not here.
