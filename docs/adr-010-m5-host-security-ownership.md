@@ -88,7 +88,8 @@ operations tracker, not in this public repository.)
      drain and admission fence for work that restarts the backend, loads a candidate or changes
      residency outside normal gateway admission. Every existing operator step that does so
      without a verified exclusive maintenance window held through cleanup and restoration is
-     blocked until reconciled, whatever the runbook still says; dry runs and admitted requests
+     blocked until reconciled, whatever the runbook still says; dry runs that send no request to the backend (judged by what the command
+     does, not its label) and admitted requests
      through the gateway (for example a post-deploy smoke test) stay allowed. Reconciling each existing tool and runbook with this
      rule is tracked in `INFER-563`, not in this ADR;
    - no new account, sudo rule, listening service or firewall exception without a merged

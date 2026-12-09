@@ -87,7 +87,8 @@ claim by maturity. `docs/migration-go-no-go-verdict.md` holds the measured stead
   existing operator step that controls the backend outside normal gateway admission (restarts it,
   loads a candidate or changes residency directly) without a verified exclusive maintenance window held through cleanup and restoration (for example live
   `promote-manual.ts` additions or `--replace`, or a lease-only canary) is blocked until
-  reconciled under INFER-563, whatever that runbook still says; dry runs and admitted requests
+  reconciled under INFER-563, whatever that runbook still says; dry runs that send no request to the backend (judged by what the command does, not
+  its label) and admitted requests
   through the gateway (such as the post-deploy `ask` smoke test) stay allowed. See `docs/adr-010-m5-host-security-ownership.md`.
 
 Canonical policy: `docs/trust-and-routing-policy.md`, `docs/task-delegation-contract.md`,

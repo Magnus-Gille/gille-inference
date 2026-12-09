@@ -315,8 +315,9 @@ keep the server alive and hide the exit from systemd.
   `sudo systemctl disable --now claude-rc`, a unit restart or a planned reboot.
 - **Update:** Claude Code auto-updates under `~/.local`; restart the unit after a major update.
   These vendor self-updates of the agent binary are part of the installed contract accepted under
-  `INFER-540`, not a separate host change; the managed settings and firewall precondition do not
-  change with them. Whether to pin the version between ticketed upgrades instead is an open
+  `INFER-540`, not a separate host change. Because a new binary can interpret unchanged settings
+  differently, re-run acceptance check 4 (and 5) against the updated binary after a restart and
+  before resuming operator work; stop the unit if it fails. Whether to pin the version between ticketed upgrades instead is an open
   decision tracked in `INFER-561`. Any other change to the unit, its settings or the account is a
   ticketed host change.
 - **Re-login:** when the subscription login expires, run `~/.local/bin/claude auth login` as
