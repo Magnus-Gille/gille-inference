@@ -10,9 +10,10 @@
 
 ## Context
 
-The M5 has become a shared host. Besides the inference gateway it now carries an on-box Remote
-Control server for operator work, service accounts for other projects, and requests from other
-projects' agents to run their own work there. Each project's agent sees only its own goal, so
+The M5 is designed as a shared host. Besides the inference gateway it supports an on-box Remote
+Control server for operator work, sandboxed workloads for other projects, and requests from other
+projects' agents to run their own work there. Current inventory lives in the private operations
+tracker, not here. Each project's agent sees only its own goal, so
 each one is tempted to make "just this one" host change for itself.
 
 An agent session started by hand on the host, outside a supervised unit, loses the guarantees
@@ -73,20 +74,15 @@ operations tracker, not in this public repository.)
      or other projects; inference goes through the gateway and its admission. Note that ordinary
      admitted inference does not take the durable GPU lease, so the lease alone does not exclude
      interactive traffic: work that must not overlap admitted requests uses the gateway's
-     exclusive maintenance window (lease plus admission fence). The exception is this
-     repository's reviewed operator tooling, under these conditions:
-     - production mutations (for example live roster promotion with `scripts/promote-manual.ts`)
-       run only on the owner's explicit confirmation for that release, never on the strength of a
-       controlled-evaluation envelope, which covers non-production units only;
-     - inference-bearing evaluation tools (for example resident-model restoration in
-       `scripts/evaluate-model.ts` and the Strix benchmark runners) run by the owner or inside an
-       owner-approved envelope;
-     - both kinds run under the GPU lease, and inside the exclusive maintenance window whenever
-       admitted traffic must be excluded (for instance because they restart llama-swap or change
-       residency), meeting their own runbook's prerequisites; restoration remains mandatory.
-       Runbooks that do not yet meet this are fixed under their own `INFER` ticket;
-     - connection-only readiness checks that open a TCP connection and send no request (for
-       example the positive control in `deploy/claude-op/harden.sh`) use no GPU and need no lease;
+     exclusive maintenance window (lease plus admission fence). The only exception is
+     this repository's reviewed operator tooling, used exactly under its own documented contract
+     (its runbook's lease, maintenance-window, target-binding and restoration checks), with the
+     authorization `AGENTS.md` already requires: a production mutation (for example a roster
+     change) needs the owner's explicit confirmation for that change and never follows from an
+     evaluation envelope; non-production evaluation may run by the owner or inside an
+     owner-approved envelope, and needs fresh confirmation when credentials enter scope. No
+     arbitrary backend request is covered. Reconciling each existing tool and runbook with this
+     rule is tracked in `INFER-563`, not in this ADR;
    - no new account, sudo rule, listening service or firewall exception without a merged
      `INFER` change.
 

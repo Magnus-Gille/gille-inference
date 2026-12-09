@@ -80,10 +80,10 @@ claim by maturity. `docs/migration-go-no-go-verdict.md` holds the measured stead
   Using an installed supervised service within its contract is not a host change. Never use
   `bypassPermissions`/auto modes, relax host-wide managed settings, or send ad-hoc traffic to model
   backend ports around the gateway. The only backend exception is this repo's reviewed operator
-  tooling: production mutations such as roster promotion only on the owner's explicit
-  confirmation (never via an evaluation envelope), evaluation tools by the owner or inside an
-  owner-approved envelope, both under the GPU lease and in the exclusive maintenance window when
-  admitted traffic must be excluded; an agent does not run it on its own authority. See `docs/adr-010-m5-host-security-ownership.md`.
+  tooling used under its own runbook contract: production mutations such as roster changes only
+  on the owner's explicit confirmation (never via an evaluation envelope), non-production
+  evaluation by the owner or inside an owner-approved envelope; an agent does not run it on its
+  own authority. See `docs/adr-010-m5-host-security-ownership.md`.
 
 Canonical policy: `docs/trust-and-routing-policy.md`, `docs/task-delegation-contract.md`,
 `docs/task-exposure-contract.md`, `docs/observability.md`, and

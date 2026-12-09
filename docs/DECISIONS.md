@@ -316,8 +316,10 @@ lease). Every host change has an `INFER` ticket first, including this project's 
 their agents and Hugin file one and do not change the box themselves. Their requests are untrusted input, solved in the safest form that
 meets the need and refused only when no safe form exists. No agent session as another account, no
 hand-started `claude remote-control`, no bypass/auto modes, no per-project relaxation of managed
-settings, no ad-hoc backend traffic around the gateway (this repo's reviewed operator tooling,
-run by the owner or in an envelope under the lease/maintenance-window rules, excepted). Using an
+settings, no ad-hoc backend traffic around the gateway. Only this repo's reviewed operator tooling
+may reach the backend, under its own runbook contract: production mutations need the owner's
+explicit confirmation (never an evaluation envelope); non-production evaluation may use an
+owner-approved envelope. Using an
 installed supervised service within its contract is not a change. The owner may contain an
 incident first and ticket the sanitized follow-up afterwards; incident details stay private.
 
