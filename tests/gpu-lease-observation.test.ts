@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import * as fsPromises from "node:fs/promises";
-import { mkdtemp, mkdir, readFile, readlink, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, readlink, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { observeGpuLeaseMutex } from "../src/homeserver/gpu-lease-observation.js";
+import { observeGpuLeaseMutex, observeGpuRecoveryMutex } from "../src/homeserver/gpu-lease-observation.js";
 
 // Keep the production API unchanged while giving the race test a deterministic seam. Vitest
 // cannot spy on the non-configurable ESM namespace export directly, so wrap only `open` here.
@@ -30,6 +31,12 @@ function owner(overrides: Record<string, unknown> = {}): Record<string, unknown>
 async function writeOwner(dir: string, value: unknown): Promise<void> {
   await mkdir(join(dir, ".holder"), { recursive: true });
   await writeFile(join(dir, ".holder", "owner.json"), JSON.stringify(value));
+}
+
+async function recoveryDigest(dir: string, id = HOLDER_ID, pid = 4321): Promise<string> {
+  const identity = await fsPromises.lstat(join(dir, ".holder"));
+  const tuple = ["gpu-lease-recovery-v1", id, pid, identity.dev, identity.ino];
+  return createHash("sha256").update(JSON.stringify(tuple), "ascii").digest("hex");
 }
 
 async function snapshotTree(root: string): Promise<string[]> {
@@ -98,6 +105,46 @@ describe("observeGpuLeaseMutex", () => {
     const result = await observeGpuLeaseMutex(dir, { now: () => NOW, staleMs: STALE_MS });
 
     expectEnvelope(result, { state: "absent", held: false, ownerState: "unknown" });
+  });
+
+  it("matches the exact stable mutex identity even when its heartbeat is stale", async () => {
+    await writeOwner(dir, owner({ heartbeatAt: NOW - STALE_MS - 1 }));
+    const digest = await recoveryDigest(dir);
+
+    await expect(observeGpuRecoveryMutex(dir, digest, { now: () => NOW, staleMs: STALE_MS })).resolves.toMatchObject({ state: "matched" });
+  });
+
+  it("reports a changed valid mutex identity as foreign", async () => {
+    await writeOwner(dir, owner());
+    const digest = await recoveryDigest(dir);
+    const replacement = join(dir, ".holder-next");
+    await mkdir(replacement);
+    await writeFile(join(replacement, "owner.json"), JSON.stringify(owner({ id: QUEUE_ID })));
+    await rm(join(dir, ".holder"), { recursive: true });
+    await fsPromises.rename(replacement, join(dir, ".holder"));
+
+    await expect(observeGpuRecoveryMutex(dir, digest, { now: () => NOW, staleMs: STALE_MS })).resolves.toMatchObject({ state: "foreign" });
+  });
+
+  it("distinguishes exact mutex absence from missing root", async () => {
+    await expect(observeGpuRecoveryMutex(dir, "0".repeat(64), { now: () => NOW })).resolves.toMatchObject({ state: "absent" });
+    await expect(observeGpuRecoveryMutex(join(dir, "missing"), "0".repeat(64), { now: () => NOW })).resolves.toMatchObject({ state: "unknown" });
+  });
+
+  it("fails closed for invalid, future, or unreadable owner evidence", async () => {
+    await mkdir(join(dir, ".holder"));
+    await writeFile(join(dir, ".holder", "owner.json"), "not-json");
+    const invalidDigest = await recoveryDigest(dir);
+    await expect(observeGpuRecoveryMutex(dir, invalidDigest, { now: () => NOW })).resolves.toMatchObject({ state: "unknown" });
+
+    await writeFile(join(dir, ".holder", "owner.json"), JSON.stringify(owner({ heartbeatAt: NOW + 1 })));
+    const futureDigest = await recoveryDigest(dir);
+    await expect(observeGpuRecoveryMutex(dir, futureDigest, { now: () => NOW })).resolves.toMatchObject({ state: "unknown" });
+
+    await writeFile(join(dir, ".holder", "owner.json"), JSON.stringify(owner()));
+    await chmod(join(dir, ".holder", "owner.json"), 0o000);
+    await expect(observeGpuRecoveryMutex(dir, await recoveryDigest(dir), { now: () => NOW })).resolves.toMatchObject({ state: "unknown" });
+    await chmod(join(dir, ".holder", "owner.json"), 0o644);
   });
 
   it("fails closed when the lease root is missing", async () => {

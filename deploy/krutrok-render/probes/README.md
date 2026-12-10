@@ -186,8 +186,25 @@ the approved operator environment as `M5_MAINTENANCE_KEY`. The process checks th
 Node option overrides are present. It sends its requests only through the dedicated Unix socket
 at `/run/krutrok-maintenance/gateway.sock`. The gateway UID must own the mode-0700 directory and
 the mode-0600 socket. This makes the gateway identity the only unprivileged user able to bind
-or replace the endpoint. The socket accepts only the existing authenticated maintenance-window
+or replace the endpoint. The socket accepts only the authenticated maintenance-window
 POST and the bodyless GET used to verify restoration. The operator has no TCP fallback.
+
+The private maintenance-window POST also accepts `observe-recovery` from an authenticated
+owner/admin. The request has exactly five fields: `action`, `bootId`, `runId`, `deadlineNs`
+(the recorded decimal string), and the sealed `leaseDigest`. This read-only action can
+observe a gateway that no longer has the original window token. The gateway requires the
+canonical root-owned closed witness for that run and boot and idle, exclusively fenced
+admission with no local maintenance window. It observes the canonical mutex before and
+after collecting resident-model, image-inventory and host OOM health. It rejects a
+changed, foreign or unavailable witness or mutex during the observation, including
+replacement of the lease directory when both observations report an absent mutex.
+
+A successful response echoes the run binding and includes `probeHealth` and `mutexState`.
+`absent` means the canonical mutex was absent at both samples. `matched` means the sealed
+identity still occupies the mutex. A match does not establish process liveness or authorize
+retirement. The action does not change host state. Before finishing recovery the supervisor
+still needs the separate cgroup and protected-service checks and verified retirement of any
+owned lease while the witness remains closed.
 
 The [optional gateway drop-in](../../systemd/home-gateway-krutrok-operator.conf) provisions
 the dedicated runtime directory and opts in to this listener. Install it only with the approved

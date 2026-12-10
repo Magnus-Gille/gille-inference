@@ -7,7 +7,9 @@ import { tmpdir } from "node:os";
 import { AdmissionController, AdmissionRejected } from "../src/homeserver/admission.js";
 
 import { acquireGpuLease } from "../src/homeserver/gpu-lease.js";
-import { GpuRecoveryPendingError, readGpuRecoveryFence } from "../src/homeserver/gpu-recovery-fence.js";
+import {
+  GpuRecoveryPendingError, readClosedGpuRecoveryWitness, readGpuRecoveryFence,
+} from "../src/homeserver/gpu-recovery-fence.js";
 
 const scratch: string[] = [];
 function fixture() {
@@ -20,7 +22,12 @@ afterEach(() => {
 });
 
 const currentBoot = "11111111-2222-4333-8444-555555555555";
+const runId = "1".repeat(32);
+const deadlineNs = "30000000000";
 const ready = JSON.stringify({ version: 1, bootId: currentBoot, state: "ready" });
+const closed = JSON.stringify({
+  version: 1, bootId: currentBoot, state: "closed", runId, deadlineNs,
+}) + "\n";
 const config = { maxInflight: 1, ownerQueueMaxMs: 100, retryAfterAtCapSeconds: 1 };
 const owner = { lane: "owner", requestedModel: "fixture", keyInflight: 0, keyMaxParallel: 1 } as const;
 
@@ -80,6 +87,43 @@ it("requires a trusted positive witness on hosts using this contract", () => {
   chmodSync(join(directory, "witness.json"), 0o644);
   chmodSync(directory, 0o777);
   expect(readGpuRecoveryFence(directory, uid, true, currentBoot)).toBe(true);
+});
+
+it("reads only the canonical current closed witness and returns a replacement-sensitive stamp", () => {
+  const { directory, uid } = fixture();
+  mkdirSync(directory);
+  replaceWitness(directory, closed);
+  const expected = { bootId: currentBoot, runId, deadlineNs };
+  const first = readClosedGpuRecoveryWitness(directory, uid, currentBoot, expected);
+  expect(first).toEqual(expect.any(String));
+  expect(first?.length).toBeGreaterThan(0);
+
+  replaceWitness(directory, closed);
+  const second = readClosedGpuRecoveryWitness(directory, uid, currentBoot, expected);
+  expect(second).toEqual(expect.any(String));
+  expect(second).not.toBe(first);
+});
+
+it("rejects ready, mismatched, noncanonical, linked, and misowned closed witnesses", () => {
+  const { directory, parent, uid } = fixture();
+  mkdirSync(directory);
+  const expected = { bootId: currentBoot, runId, deadlineNs };
+  replaceWitness(directory, ready);
+  expect(readClosedGpuRecoveryWitness(directory, uid, currentBoot, expected)).toBeNull();
+  replaceWitness(directory, closed.replace(`"runId":"${runId}"`, `"runId":"${"2".repeat(32)}"`));
+  expect(readClosedGpuRecoveryWitness(directory, uid, currentBoot, expected)).toBeNull();
+  replaceWitness(directory, closed.slice(0, -1));
+  expect(readClosedGpuRecoveryWitness(directory, uid, currentBoot, expected)).toBeNull();
+  replaceWitness(directory, `${closed}\n`);
+  expect(readClosedGpuRecoveryWitness(directory, uid, currentBoot, expected)).toBeNull();
+  const outside = join(parent, "outside.json");
+  writeFileSync(outside, closed);
+  rmSync(join(directory, "witness.json"));
+  symlinkSync(outside, join(directory, "witness.json"));
+  expect(readClosedGpuRecoveryWitness(directory, uid, currentBoot, expected)).toBeNull();
+  replaceWitness(directory, closed);
+  expect(readClosedGpuRecoveryWitness(directory, uid + 1, currentBoot, expected)).toBeNull();
+  expect(readClosedGpuRecoveryWitness(directory, uid, "99999999-2222-4333-8444-555555555555", expected)).toBeNull();
 });
 
 it("refuses direct GPU leases when the host witness is fenced", async () => {

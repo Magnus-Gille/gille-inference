@@ -1,4 +1,5 @@
 /** Read-only observation of the mkdir mutex, never selection/reclamation of queue tickets. */
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import { constants, type Stats } from "node:fs";
 import { join } from "node:path";
@@ -25,14 +26,26 @@ const same = (a: Stats, b: Stats): boolean => a.dev === b.dev && a.ino === b.ino
 const directory = (s: Stats): boolean => s.isDirectory() && !s.isSymbolicLink();
 const missing = (error: unknown): boolean => (error as NodeJS.ErrnoException)?.code === "ENOENT";
 
+type RecoveryMutexSample =
+  | { state: "absent" | "matched"; rootIdentity: string }
+  | { state: "foreign" | "unknown" };
+type MutexSample = GpuMutexObservation & { recoveryDigest?: string; recoveryRoot?: string };
+
+/** Same byte encoding for the live holder and a later read-only observation. */
+export function digestGpuLeaseIdentity(id: string, pid: number, lock: Pick<Stats, "dev" | "ino">): string | null {
+  if (!Number.isSafeInteger(lock.dev) || lock.dev < 0 || !Number.isSafeInteger(lock.ino) || lock.ino < 1) return null;
+  const binding = ["gpu-lease-recovery-v1", id, pid, lock.dev, lock.ino];
+  return createHash("sha256").update(JSON.stringify(binding), "ascii").digest("hex");
+}
+
 /**
  * Observes a trusted host-bound lease directory. A stable absence is a sample, not a reservation.
  * Any occupied mutex blocks admission, including stale/invalid/missing owner markers. Metadata
  * describes the lease's recorded owner, not OS process liveness. No host/model/purpose is returned.
  */
 async function readGpuLeaseMutex(
-  dir: string, opts: GpuMutexObservationOptions,
-): Promise<GpuMutexObservation> {
+  dir: string, opts: GpuMutexObservationOptions, includeRecoveryIdentity: boolean,
+): Promise<MutexSample> {
   const now = (opts.now ?? Date.now)();
   const staleMs = opts.staleMs ?? 30_000;
   if (!Number.isSafeInteger(now) || now < 0 || now > 8_640_000_000_000_000 ||
@@ -45,6 +58,10 @@ async function readGpuLeaseMutex(
   try {
     const rootBefore = await fs.lstat(dir);
     if (!directory(rootBefore)) return { ...base, reason: "lease-root-not-directory" };
+    const recoveryRoot = includeRecoveryIdentity && Number.isSafeInteger(rootBefore.dev)
+      && Number.isSafeInteger(rootBefore.ino) && rootBefore.ino > 0
+      ? [rootBefore.dev, rootBefore.ino, rootBefore.ctimeMs, rootBefore.mtimeMs, rootBefore.size].join(":")
+      : undefined;
     let lockBefore: Stats;
     try { lockBefore = await fs.lstat(lockPath); }
     catch (error) {
@@ -53,7 +70,8 @@ async function readGpuLeaseMutex(
       try { await fs.lstat(lockPath); return { ...base, reason: "mutex-changed" }; }
       catch (second) { if (!missing(second)) throw second; }
       if (!same(rootBefore, await fs.lstat(dir))) return { ...base, reason: "lease-root-changed" };
-      return { ...base, state: "absent", held: false, reason: "mutex-absent" };
+      return { ...base, state: "absent", held: false, reason: "mutex-absent",
+        ...(recoveryRoot === undefined ? {} : { recoveryRoot }) };
     }
     if (!directory(lockBefore)) return { ...base, reason: "mutex-not-directory" };
     if (opts.expectedLock && (lockBefore.dev !== opts.expectedLock.dev || lockBefore.ino !== opts.expectedLock.ino)) {
@@ -104,7 +122,12 @@ async function readGpuLeaseMutex(
     } else if (!markerBefore || !same(markerBefore, await fs.lstat(ownerPath))) {
       return { ...base, reason: "owner-changed" };
     }
-    return { ...base, state: "occupied", held: true, owner, ownerState, reason: "mutex-present" };
+    const stable = { ...base, state: "occupied" as const, held: true, owner, ownerState, reason: "mutex-present" };
+    if (recoveryRoot !== undefined && owner && (ownerState === "fresh" || ownerState === "stale")) {
+      const digest = digestGpuLeaseIdentity(owner.id, owner.pid, lockBefore);
+      if (digest !== null) return { ...stable, recoveryDigest: digest, recoveryRoot };
+    }
+    return stable;
   } catch {
     // Paths and raw OS/JSON error messages can contain private operator data.
     return base;
@@ -112,9 +135,9 @@ async function readGpuLeaseMutex(
 }
 
 /** Bound the caller's wait even if a filesystem operation stalls. Outstanding reads never mutate. */
-export async function observeGpuLeaseMutex(
-  dir: string, opts: GpuMutexObservationOptions = {},
-): Promise<GpuMutexObservation> {
+async function observeGpuMutex(
+  dir: string, opts: GpuMutexObservationOptions, includeRecoveryIdentity: boolean,
+): Promise<MutexSample> {
   const now = (opts.now ?? Date.now)();
   const timeoutMs = opts.timeoutMs ?? 2000;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 30_000 ||
@@ -122,11 +145,29 @@ export async function observeGpuLeaseMutex(
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      readGpuLeaseMutex(dir, { ...opts, now: () => now }),
-      new Promise<GpuMutexObservation>(resolve => {
+      readGpuLeaseMutex(dir, { ...opts, now: () => now }, includeRecoveryIdentity),
+      new Promise<MutexSample>(resolve => {
         timer = setTimeout(() => resolve({ source: "gpu-mkdir-mutex-v1", observedAt: new Date(now).toISOString(),
           state: "unknown", held: null, owner: null, ownerState: "unknown", reason: "filesystem-timeout" }), timeoutMs);
       }),
     ]);
   } finally { clearTimeout(timer); }
+}
+
+export function observeGpuLeaseMutex(
+  dir: string, opts: GpuMutexObservationOptions = {},
+): Promise<GpuMutexObservation> {
+  return observeGpuMutex(dir, opts, false);
+}
+
+/** Match a stable canonical marker without returning owner identity or asserting process liveness. */
+export async function observeGpuRecoveryMutex(
+  dir: string, expectedDigest: string, opts: Omit<GpuMutexObservationOptions, "expectedLock"> = {},
+): Promise<RecoveryMutexSample> {
+  if (expectedDigest.length !== 64 || !/^[0-9a-f]{64}$/.test(expectedDigest)) return { state: "unknown" };
+  const sample = await observeGpuMutex(dir, opts, true);
+  const rootIdentity = sample.recoveryRoot;
+  if (rootIdentity === undefined) return { state: "unknown" };
+  if (sample.state === "absent") return { state: "absent", rootIdentity };
+  return sample.recoveryDigest === expectedDigest ? { state: "matched", rootIdentity } : { state: "foreign" };
 }

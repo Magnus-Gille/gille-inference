@@ -1,12 +1,37 @@
-import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
+import { createHash } from "node:crypto";
 import { createServer, request, type Server, type IncomingMessage, type ServerResponse } from "node:http";
 import { once } from "node:events";
-import { mkdtempSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initDb } from "../src/db.js";
 
 const operator = vi.hoisted(() => ({ port: 0 }));
+const recoveryFixture = vi.hoisted(() => {
+  const state = {
+    fenced: false,
+    witness: null as string | null,
+    duringHealth: undefined as (() => void) | undefined,
+  };
+  const bootId = "12345678-1234-4234-8234-123456789abc";
+  const runId = "a".repeat(32);
+  const deadlineNs = "1700000000000";
+  const leaseDigest = "b".repeat(64);
+  const closedGpuRecoveryWitness = vi.fn((expected: { bootId: string; runId: string; deadlineNs: string }) => {
+    if (expected.bootId !== bootId || expected.runId !== runId || expected.deadlineNs !== deadlineNs) return null;
+    return state.witness;
+  });
+  return {
+    state,
+    bootId,
+    runId,
+    deadlineNs,
+    leaseDigest,
+    isGpuRecoveryFenced: vi.fn(() => state.fenced),
+    closedGpuRecoveryWitness,
+  };
+});
 vi.mock("../src/homeserver/krutrok-operator-socket.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/homeserver/krutrok-operator-socket.js")>();
   return {
@@ -20,6 +45,11 @@ vi.mock("../src/homeserver/krutrok-operator-socket.js", async (importOriginal) =
       operator.port = (server.address() as { port: number }).port;
     },
   };
+});
+vi.mock("../src/homeserver/gpu-recovery-fence.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/homeserver/gpu-recovery-fence.js")>();
+  return { ...actual, isGpuRecoveryFenced: recoveryFixture.isGpuRecoveryFenced,
+    closedGpuRecoveryWitness: recoveryFixture.closedGpuRecoveryWitness };
 });
 
 const FIXTURE_LEASE_DIGEST = "b".repeat(64);
@@ -66,9 +96,12 @@ let ownerKey = "";
 let guestKey = "";
 let windowLeaseReleases = 0;
 let probeOomKills: number | null = 0;
+let gpuLeaseDir = "";
 
 beforeAll(async () => {
   const dir = mkdtempSync(join(tmpdir(), "hs-maint-test-"));
+  gpuLeaseDir = join(dir, "leases");
+  mkdirSync(gpuLeaseDir, { mode: 0o700 });
   initDb(join(dir, "test.db"));
   await startUpstream();
 
@@ -76,6 +109,7 @@ beforeAll(async () => {
   process.env["HOMESERVER_HOST"] = "127.0.0.1";
   process.env["HOMESERVER_PORT"] = "0";
   process.env["HOMESERVER_KRUTROK_OPERATOR_SOCKET"] = "on";
+  process.env["HOMESERVER_GPU_LEASE_DIR"] = gpuLeaseDir;
   process.env["HOMESERVER_MAX_INFLIGHT"] = "2";
   process.env["HOMESERVER_PER_REQUEST_MAX_TOKENS"] = "256";
   process.env["HOMESERVER_KEY_DEFAULT_RPM"] = "1000";
@@ -97,7 +131,12 @@ beforeAll(async () => {
   const handle = await gw.startGateway({
     hostMemoryAdmissionDependencies: {
       getRunning: async () => [{ model: "m1", state: "ready", ttlSeconds: 30 }],
-      readOomKillCount: async () => probeOomKills,
+      readOomKillCount: async () => {
+        const mutation = recoveryFixture.state.duringHealth;
+        recoveryFixture.state.duringHealth = undefined;
+        mutation?.();
+        return probeOomKills;
+      },
     },
     maintenanceWindowDependencies: {
       acquireLease: async () => ({
@@ -468,4 +507,162 @@ describe("/admin/maintenance ttlSeconds — auto-expiry safety net (#105)", () =
       expect(j.maintenance).toBe(false);
     });
   }
+});
+
+function recoveryRequest(key: string, privateListener: boolean, body: Record<string, unknown>): Promise<Response> {
+  const endpoint = privateListener
+    ? `http://127.0.0.1:${operator.port}/admin/maintenance/window`
+    : url("/admin/maintenance/window");
+  return fetch(endpoint, { method: "POST", headers: auth(key), body: JSON.stringify(body) });
+}
+
+function recoveryBody(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    action: "observe-recovery",
+    bootId: recoveryFixture.bootId,
+    runId: recoveryFixture.runId,
+    deadlineNs: recoveryFixture.deadlineNs,
+    leaseDigest: recoveryFixture.leaseDigest,
+    ...overrides,
+  };
+}
+
+function resetRecoveryFixture(): void {
+  rmSync(join(gpuLeaseDir, ".holder"), { recursive: true, force: true });
+  recoveryFixture.state.fenced = true;
+  recoveryFixture.state.witness = recoveryFixture.leaseDigest;
+  recoveryFixture.state.duringHealth = undefined;
+}
+
+const MATCHING_OWNER_ID = "12345678-1234-4234-8234-123456789abc";
+const FOREIGN_OWNER_ID = "87654321-4321-4321-8432-cba987654321";
+function leaseDigest(id: string, pid: number): string {
+  const lock = lstatSync(join(gpuLeaseDir, ".holder"));
+  return createHash("sha256")
+    .update(JSON.stringify(["gpu-lease-recovery-v1", id, pid, lock.dev, lock.ino]), "ascii")
+    .digest("hex");
+}
+
+function confirmRecoveryMutex(id = MATCHING_OWNER_ID, pid = process.pid): string {
+  mkdirSync(join(gpuLeaseDir, ".holder"), { mode: 0o700 });
+  writeFileSync(join(gpuLeaseDir, ".holder", "owner.json"), JSON.stringify({
+    id,
+    pid,
+    heartbeatAt: Date.now(),
+    host: "fixture",
+  }), { mode: 0o600 });
+  return leaseDigest(id, pid);
+}
+
+describe("operator-only recovery observation", () => {
+  afterEach(() => {
+    recoveryFixture.state.fenced = false;
+    recoveryFixture.state.witness = null;
+    recoveryFixture.state.duringHealth = undefined;
+    rmSync(join(gpuLeaseDir, ".holder"), { recursive: true, force: true });
+  });
+
+  it("returns an uncached positive observation for an absent mutex", async () => {
+    resetRecoveryFixture();
+    const response = await recoveryRequest(ownerKey, true, recoveryBody());
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(await response.json()).toEqual({
+      observed: true,
+      bootId: recoveryFixture.bootId,
+      runId: recoveryFixture.runId,
+      deadlineNs: recoveryFixture.deadlineNs,
+      leaseDigest: recoveryFixture.leaseDigest,
+      mutexState: "absent",
+      probeHealth: { residentModels: ["m1"], imageModels: null, oomKills: 0 },
+    });
+    expect(existsSync(join(gpuLeaseDir, ".holder"))).toBe(false);
+  });
+
+  it("confirms a matching mutex without clearing it", async () => {
+    resetRecoveryFixture();
+    const digest = confirmRecoveryMutex();
+    const response = await recoveryRequest(ownerKey, true, recoveryBody({ leaseDigest: digest }));
+    expect(response.status).toBe(200);
+    expect((await response.json()).mutexState).toBe("matched");
+    expect(existsSync(join(gpuLeaseDir, ".holder", "owner.json"))).toBe(true);
+  });
+
+  it("allows the action only through the private operator transport and owner auth", async () => {
+    resetRecoveryFixture();
+    expect((await recoveryRequest(ownerKey, false, recoveryBody())).status).toBe(403);
+    expect((await recoveryRequest(guestKey, true, recoveryBody())).status).toBe(403);
+    expect((await recoveryRequest(ownerKey, true, recoveryBody())).status).toBe(200);
+  });
+
+  it("rejects malformed or extra fields on the private operator route", async () => {
+    resetRecoveryFixture();
+    expect((await recoveryRequest(ownerKey, true, recoveryBody({ runId: "bad" }))).status).toBe(400);
+    expect((await recoveryRequest(ownerKey, true, { ...recoveryBody(), extra: true })).status).toBe(400);
+  });
+
+  it("fails closed when the recovery fence is missing or changes during health collection", async () => {
+    resetRecoveryFixture();
+    recoveryFixture.state.fenced = false;
+    expect((await recoveryRequest(ownerKey, true, recoveryBody())).status).toBe(503);
+
+    resetRecoveryFixture();
+    recoveryFixture.state.witness = null;
+    expect((await recoveryRequest(ownerKey, true, recoveryBody())).status).toBe(503);
+
+    resetRecoveryFixture();
+    expect((await recoveryRequest(ownerKey, true, recoveryBody({ runId: "d".repeat(32) }))).status).toBe(503);
+
+    resetRecoveryFixture();
+    recoveryFixture.state.duringHealth = () => { recoveryFixture.state.witness = "c".repeat(64); };
+    expect((await recoveryRequest(ownerKey, true, recoveryBody())).status).toBe(503);
+  });
+
+  it("fails closed when the canonical lease root is replaced during health collection", async () => {
+    resetRecoveryFixture();
+    const moved = `${gpuLeaseDir}.replaced`;
+    rmSync(moved, { recursive: true, force: true });
+    recoveryFixture.state.duringHealth = () => {
+      renameSync(gpuLeaseDir, moved);
+      mkdirSync(gpuLeaseDir, { mode: 0o700 });
+    };
+    try {
+      expect((await recoveryRequest(ownerKey, true, recoveryBody())).status).toBe(503);
+    } finally {
+      if (existsSync(moved)) {
+        rmSync(gpuLeaseDir, { recursive: true, force: true });
+        renameSync(moved, gpuLeaseDir);
+      }
+    }
+  });
+
+  it("fails closed for foreign or unknown mutex state", async () => {
+    resetRecoveryFixture();
+    confirmRecoveryMutex(FOREIGN_OWNER_ID);
+    expect((await recoveryRequest(ownerKey, true, recoveryBody({
+      leaseDigest: leaseDigest(MATCHING_OWNER_ID, process.pid),
+    }))).status).toBe(503);
+
+    resetRecoveryFixture();
+    mkdirSync(join(gpuLeaseDir, ".holder"), { mode: 0o700 });
+    writeFileSync(join(gpuLeaseDir, ".holder", "owner.json"), "not-json", { mode: 0o600 });
+    expect((await recoveryRequest(ownerKey, true, recoveryBody())).status).toBe(503);
+  });
+
+  it("refuses observation while an exclusive maintenance window is busy", async () => {
+    resetRecoveryFixture();
+    const opened = await fetch(url("/admin/maintenance/window"), {
+      method: "POST", headers: auth(ownerKey),
+      body: JSON.stringify({ action: "open", ttlSeconds: 60, drainTimeoutSeconds: 2 }),
+    });
+    expect(opened.status).toBe(201);
+    const { token } = await opened.json() as { token: string };
+    try {
+      expect((await recoveryRequest(ownerKey, true, recoveryBody())).status).toBe(503);
+    } finally {
+      await fetch(url("/admin/maintenance/window"), {
+        method: "POST", headers: auth(ownerKey), body: JSON.stringify({ action: "close", token }),
+      });
+    }
+  });
 });

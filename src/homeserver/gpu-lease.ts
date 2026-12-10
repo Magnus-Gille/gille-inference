@@ -35,10 +35,10 @@ import { constants as fsConstants, type Stats } from "node:fs";
 import { mkdir, readdir, readFile, writeFile, unlink, rename, rmdir, stat, lstat, open,
   type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { GpuRecoveryPendingError, isGpuRecoveryFenced } from "./gpu-recovery-fence.js";
-import { observeGpuLeaseMutex } from "./gpu-lease-observation.js";
+import { digestGpuLeaseIdentity, observeGpuLeaseMutex } from "./gpu-lease-observation.js";
 
 /** One waiter's claim on the GPU. Persisted as a JSON file in the lease directory. */
 export interface Ticket {
@@ -433,11 +433,9 @@ export async function acquireGpuLease(opts: AcquireOptions): Promise<GpuLease> {
 
   const readRecoveryDigest = async (): Promise<string | null> => {
     const identity = lockIdentity;
-    if (!identity || !Number.isSafeInteger(identity.dev) || identity.dev < 0
-      || !Number.isSafeInteger(identity.ino) || identity.ino < 1 || !await isHeld()) return null;
+    if (!identity || !await isHeld()) return null;
     if (!holding || released || lockIdentity !== identity) return null;
-    const binding = ["gpu-lease-recovery-v1", id, process.pid, identity.dev, identity.ino];
-    return createHash("sha256").update(JSON.stringify(binding), "ascii").digest("hex");
+    return digestGpuLeaseIdentity(id, process.pid, identity);
   };
 
   const isReleased = async (): Promise<boolean> => {

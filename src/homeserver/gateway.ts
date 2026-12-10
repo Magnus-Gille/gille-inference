@@ -69,7 +69,10 @@ import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { AdmissionCancelled, AdmissionController, AdmissionRejected, type AdmissionState, type Lane } from "./admission.js";
 import { acquireGpuLease } from "./gpu-lease.js";
-import { GpuRecoveryPendingError, isGpuRecoveryFenced } from "./gpu-recovery-fence.js";
+import { observeGpuRecoveryMutex } from "./gpu-lease-observation.js";
+import {
+  closedGpuRecoveryWitness, GpuRecoveryPendingError, isGpuRecoveryFenced, isGpuRecoveryRun,
+} from "./gpu-recovery-fence.js";
 import {
   ExclusiveMaintenanceWindow,
   MaintenanceWindowBusyError,
@@ -6722,7 +6725,15 @@ export async function handleRequest(
           ? parsedBody as Record<string, unknown>
           : null;
       const action = body?.["action"];
-      if (action !== "open" && action !== "verify" && action !== "close") {
+      if (action === "observe-recovery" && (!operatorSocket || principal.tier !== "owner")) {
+        sendError(res, makeError("route_not_allowed", { message: "Recovery observation requires the private owner operator channel." }));
+        lctx.status = 403;
+        lctx.outcome = "forbidden";
+        lctx.errorClass = "route_not_allowed";
+        lctx.admission = "n/a";
+        return;
+      }
+      if (action !== "open" && action !== "verify" && action !== "close" && action !== "observe-recovery") {
         sendError(res, makeError("invalid_request_error", {
           param: "action",
           message: "Field 'action' must be 'open', 'verify', or 'close'.",
@@ -6733,8 +6744,52 @@ export async function handleRequest(
         lctx.admission = "n/a";
         return;
       }
+      const observeProbeHealth = () => collectProbeHealth({
+        imageUrl: cfg.imageUrl,
+        imageWorkerAvailable,
+        observeRunning: hostMemoryDeps.getRunning,
+        observeOom: hostMemoryDeps.readOomKillCount ?? readOomKillCount,
+        fetch,
+      });
       try {
-        if (action === "open") {
+        if (action === "observe-recovery") {
+          res.setHeader("Cache-Control", "private, no-store");
+          const leaseDigest = body?.["leaseDigest"];
+          if (!isGpuRecoveryRun(body) || Object.keys(body).length !== 5
+            || typeof leaseDigest !== "string" || leaseDigest.length !== 64 || !/^[0-9a-f]{64}$/.test(leaseDigest)) {
+            throw new RangeError("The recovery observation requires the exact closed-run binding and lease digest.");
+          }
+          const { bootId, runId, deadlineNs } = body;
+          const run = { bootId, runId, deadlineNs };
+          const deadline = performance.now() + 5_000;
+          const drained = (): boolean => {
+            const state = controller.snapshot();
+            return !maintenanceWindow.isBusy() && state.maintenanceScope === "exclusive"
+              && state.inflight === 0 && state.ownerQueued === 0;
+          };
+          const witness = closedGpuRecoveryWitness(run);
+          if (witness === null || !drained()) {
+            throw new MaintenanceWindowBusyError("The closed recovery run and exclusive drained admission could not be verified.");
+          }
+          const observeMutex = () => observeGpuRecoveryMutex(cfg.gpuLeaseDir, leaseDigest,
+            { staleMs: cfg.gpuLeaseStaleMs, timeoutMs: 1_000 });
+          const initialMutex = await observeMutex();
+          if (initialMutex.state !== "matched" && initialMutex.state !== "absent") {
+            throw new MaintenanceWindowBusyError("The canonical GPU lease does not have a verified recovery state.");
+          }
+          const sameClosedRun = () => drained() && closedGpuRecoveryWitness(run) === witness && performance.now() < deadline;
+          if (!sameClosedRun()) {
+            throw new MaintenanceWindowBusyError("Recovery evidence changed or expired before the health observation.");
+          }
+          const probeHealth = await observeProbeHealth();
+          const finalMutex = await observeMutex();
+          if (finalMutex.state !== initialMutex.state || finalMutex.rootIdentity !== initialMutex.rootIdentity || !sameClosedRun()) {
+            throw new MaintenanceWindowBusyError("Recovery evidence changed or expired during observation.");
+          }
+          sendJson(res, 200, { observed: true, ...run, leaseDigest, mutexState: initialMutex.state, probeHealth });
+          lctx.status = 200;
+          lctx.outcome = "ok";
+        } else if (action === "open") {
           const ttlSeconds = body?.["ttlSeconds"];
           const drainTimeoutSeconds = body?.["drainTimeoutSeconds"] ?? 60;
           if (
@@ -6776,13 +6831,6 @@ export async function handleRequest(
           if (typeof token !== "string" || token.length < 1 || token.length > 256) {
             throw new MaintenanceWindowTokenError("maintenance window token is missing");
           }
-          const observeProbeHealth = () => collectProbeHealth({
-            imageUrl: cfg.imageUrl,
-            imageWorkerAvailable,
-            observeRunning: hostMemoryDeps.getRunning,
-            observeOom: hostMemoryDeps.readOomKillCount ?? readOomKillCount,
-            fetch,
-          });
           if (body?.["probeHealth"] === true) res.setHeader("Cache-Control", "private, no-store");
           if (action === "verify") {
             const evidence = await maintenanceWindow.verify(token);
