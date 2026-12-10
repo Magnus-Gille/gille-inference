@@ -1,0 +1,266 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { initDb } from "../src/db.js";
+
+/**
+ * INFER-573: asynchronous ask jobs (submit_batch / job_status / job_result / job_cancel / list_jobs)
+ * run every task through the single-ask path, are visible only to the submitting credential, and
+ * stop when that credential is revoked or narrowed.
+ */
+
+let upstream: Server;
+let upstreamHits = 0;
+let inflight = 0;
+let maxInflight = 0;
+let gatewayPort = 0;
+let stopGateway: (() => Promise<void>) | null = null;
+const keys: Record<string, string> = {};
+let revokeDoomed: () => void = () => {};
+let narrowKey: () => unknown = () => {};
+let hold: Promise<void> | null = null;
+let mcp: typeof import("../src/homeserver/mcp.js");
+
+beforeAll(async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hs-ask-jobs-"));
+  initDb(join(dir, "test.db"));
+
+  upstream = createServer((req: IncomingMessage, res: ServerResponse) => {
+    if (req.method === "GET" && req.url === "/running") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ running: [] }));
+      return;
+    }
+    if (req.method === "GET" && req.url === "/v1/models") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ object: "list", data: [{ id: "mellum", object: "model" }, { id: "other", object: "model" }] }));
+      return;
+    }
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", async () => {
+      upstreamHits++;
+      inflight++;
+      maxInflight = Math.max(maxInflight, inflight);
+      const body = JSON.parse(Buffer.concat(chunks).toString()) as { messages: Array<{ content: string }> };
+      const user = body.messages[body.messages.length - 1]!.content;
+      if (user.includes("REVOKE-NOW")) revokeDoomed();
+      if (user.includes("NARROW-NOW")) narrowKey();
+      if (user.includes("HOLD") && hold !== null) await hold;
+      setTimeout(() => {
+        inflight--;
+        const echo = /TASK-(\d+)/.exec(user)?.[0] ?? "none";
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          id: "cmpl-1",
+          choices: [{ message: { role: "assistant", content: `ANSWER ${echo}` }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
+        }));
+      }, 10);
+    });
+  });
+  const upstreamPort = await new Promise<number>((resolve) => upstream.listen(0, "127.0.0.1", () =>
+    resolve((upstream.address() as { port: number }).port)));
+
+  process.env["LMSTUDIO_BASE_URL"] = `http://127.0.0.1:${upstreamPort}/v1`;
+  process.env["HOMESERVER_HOST"] = "127.0.0.1";
+  process.env["HOMESERVER_PORT"] = "0";
+  process.env["HOMESERVER_MAX_INFLIGHT"] = "8";
+  process.env["HOMESERVER_PER_REQUEST_MAX_TOKENS"] = "256";
+  process.env["HOMESERVER_REQUEST_LOG"] = "off";
+  delete process.env["HOMESERVER_ASK_JOBS"];
+  delete process.env["HOMESERVER_EXPOSURE_FINGERPRINT_KEY"];
+  delete process.env["HOMESERVER_API_KEYS"];
+  delete process.env["HOMESERVER_ADMIN_API_KEYS"];
+  delete process.env["HOMESERVER_MONITOR_API_KEYS"];
+
+  const keystore = await import("../src/homeserver/keystore.js");
+  const mint = (alias: string, tier: "owner" | "guest", scope: string, maxParallel: number, models: string[] = []) =>
+    keystore.mintKey({ alias, tier, scope: scope as never, maxParallel, modelAllowList: models },
+      { rpm: 1000, tpm: 1_000_000, dailyTokenBudget: 0, maxParallel }).plaintextKey;
+  keys["ask"] = mint("jobs-ask", "owner", "ask", 2, ["mellum"]);
+  keys["other"] = mint("jobs-other", "owner", "agent", 2);
+  keys["serial"] = mint("jobs-serial", "owner", "agent", 1);
+  keys["guest"] = mint("jobs-guest", "guest", "inference", 2);
+  keys["slow"] = keystore.mintKey({ alias: "jobs-rpm1", tier: "owner", scope: "agent" as never, maxParallel: 1, modelAllowList: [] },
+    { rpm: 1, tpm: 1_000_000, dailyTokenBudget: 0, maxParallel: 1 }).plaintextKey;
+  keys["doomed"] = mint("jobs-doomed", "owner", "agent", 1);
+  revokeDoomed = () => keystore.revokeKey("jobs-doomed");
+  keys["narrowed"] = mint("jobs-narrowed", "owner", "inference", 1);
+  narrowKey = () => keystore.restrictKey("jobs-narrowed", { scope: "ask" });
+
+  mcp = await import("../src/homeserver/mcp.js");
+  const gw = await import("../src/homeserver/gateway.js");
+  const handle = await gw.startGateway();
+  gatewayPort = handle.port;
+  stopGateway = handle.stop;
+});
+
+afterAll(async () => {
+  if (stopGateway) await stopGateway();
+  await new Promise<void>((r) => upstream.close(() => r()));
+  delete process.env["HOMESERVER_REQUEST_LOG"];
+});
+
+beforeEach(() => {
+  mcp.resetAskJobsForTests();
+});
+
+async function rpc(key: string, method: string, params?: unknown): Promise<any> {
+  const res = await fetch(`http://127.0.0.1:${gatewayPort}/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, ...(params === undefined ? {} : { params }) }),
+  });
+  expect(res.status).toBe(200);
+  return res.json();
+}
+const tool = (key: string, name: string, args: Record<string, unknown>) => rpc(key, "tools/call", { name, arguments: args });
+const task = (n: number, extra: Record<string, unknown> = {}) => ({ model: "mellum", prompt: `TASK-${n}`, ...extra });
+
+async function submit(key: string, tasks: unknown[]): Promise<string> {
+  const body = await tool(key, "submit_batch", { tasks });
+  expect(body.result.isError).toBe(false);
+  return body.result.structuredContent.job_id as string;
+}
+
+describe("asynchronous ask jobs", () => {
+  it("are advertised to owner minted keys only, with ask's arguments as the item schema", async () => {
+    const tools = (await rpc(keys["ask"]!, "tools/list")).result.tools as Array<{ name: string; inputSchema: any }>;
+    for (const name of ["submit_batch", "job_status", "job_result", "job_cancel", "list_jobs"]) {
+      expect(tools.some((t) => t.name === name)).toBe(true);
+    }
+    const ask = tools.find((t) => t.name === "ask")!;
+    const submitDef = tools.find((t) => t.name === "submit_batch")!;
+    const { content_capture: _jobOnly, ...askProperties } = ask.inputSchema.properties;
+    expect(submitDef.inputSchema.properties.tasks.items).toEqual({ ...ask.inputSchema, properties: askProperties });
+    expect(submitDef.inputSchema.properties.tasks.maxItems).toBe(100);
+
+    const guestTools = (await rpc(keys["guest"]!, "tools/list")).result.tools as Array<{ name: string }>;
+    expect(guestTools.some((t) => t.name === "submit_batch")).toBe(false);
+    const guest = await tool(keys["guest"]!, "submit_batch", { tasks: [task(0)] });
+    expect(guest.result.isError).toBe(true);
+    expect(guest.result.content[0].text).toMatch(/Unknown tool/);
+  });
+
+  it("accepts at once, runs every task through ask, and returns results in input order", async () => {
+    const before = upstreamHits;
+    const id = await submit(keys["ask"]!, Array.from({ length: 30 }, (_, n) => task(n)));
+    expect(id).toMatch(/^job_[A-Za-z0-9_-]{24}$/);
+    await mcp.askJobsIdleForTests();
+    const status = (await tool(keys["ask"]!, "job_status", { job_id: id })).result.structuredContent;
+    expect(status).toMatchObject({ state: "completed", task_count: 30, done: 30, succeeded: 30, failed: 0, stop_reason: null });
+    expect(Date.parse(status.expires_at) - Date.parse(status.finished_at)).toBe(24 * 3600 * 1000);
+    expect(upstreamHits - before).toBe(30);
+
+    const page1 = (await tool(keys["ask"]!, "job_result", { job_id: id })).result.structuredContent;
+    expect(page1.results.map((r: any) => r.index)).toEqual(Array.from({ length: 25 }, (_, n) => n));
+    expect(page1.next_offset).toBe(25);
+    const page2 = (await tool(keys["ask"]!, "job_result", { job_id: id, offset: 25, limit: 100 })).result.structuredContent;
+    expect(page2.results.map((r: any) => r.text)).toEqual([25, 26, 27, 28, 29].map((n) => `ANSWER TASK-${n}`));
+    expect(page2.next_offset).toBeNull();
+    expect(page2.results[0]).toMatchObject({ ok: true, model: "mellum", finish_reason: "stop", error: null });
+  });
+
+  it("keeps the ask authorization per task: a model outside the key's allow-list fails on its own", async () => {
+    const id = await submit(keys["ask"]!, [task(0), task(1, { model: "other" }), task(2)]);
+    await mcp.askJobsIdleForTests();
+    const r = (await tool(keys["ask"]!, "job_result", { job_id: id })).result.structuredContent.results;
+    expect(r.map((e: any) => e.ok)).toEqual([true, false, true]);
+    expect(r[1].error.m5_code).toBe("model_not_allowed");
+  });
+
+  it("is invisible to every other credential", async () => {
+    const id = await submit(keys["ask"]!, [task(0)]);
+    await mcp.askJobsIdleForTests();
+    for (const name of ["job_status", "job_result", "job_cancel"]) {
+      const body = await tool(keys["other"]!, name, { job_id: id });
+      expect(body.result.isError).toBe(true);
+      expect(body.result._meta.m5_code).toBe("unknown_job");
+      expect(JSON.stringify(body)).not.toContain("ANSWER");
+    }
+    expect((await tool(keys["other"]!, "list_jobs", {})).result.structuredContent.jobs).toEqual([]);
+    const mine = (await tool(keys["ask"]!, "list_jobs", {})).result.structuredContent.jobs;
+    expect(mine.map((j: any) => j.job_id)).toEqual([id]);
+  });
+
+  it.each([
+    ["no tasks", {}],
+    ["empty tasks", { tasks: [] }],
+    ["101 tasks", { tasks: Array.from({ length: 101 }, (_, n) => task(n)) }],
+    ["unknown argument", { tasks: [task(0)], model: "mellum" }],
+    ["an item without a prompt", { tasks: [task(0), { model: "mellum" }] }],
+    ["a mistyped item field", { tasks: [task(0), task(1, { max_tokens: "10" })] }],
+    ["a per-item content_capture", { tasks: [task(0, { content_capture: "none" })] }],
+    ["a content_capture the gateway cannot honour", { tasks: [task(0)], content_capture: "none" }],
+  ])("refuses %s before anything is queued", async (_label, args) => {
+    const before = upstreamHits;
+    const body = await tool(keys["ask"]!, "submit_batch", args);
+    expect(body.result.isError).toBe(true);
+    await mcp.askJobsIdleForTests();
+    expect(upstreamHits).toBe(before);
+    expect((await tool(keys["ask"]!, "list_jobs", {})).result.structuredContent.jobs).toEqual([]);
+  });
+
+  it("runs one job at a time, never above the key's max_parallel, and cancels a queued job", async () => {
+    let release!: () => void;
+    hold = new Promise<void>((r) => { release = r; });
+    maxInflight = 0;
+    const first = await submit(keys["serial"]!, [task(0, { prompt: "TASK-0 HOLD" }), task(1), task(2)]);
+    const second = await submit(keys["serial"]!, [task(3), task(4)]);
+    const queued = (await tool(keys["serial"]!, "job_status", { job_id: second })).result.structuredContent;
+    expect(queued).toMatchObject({ state: "queued", queue_position: 1 });
+    const third = await tool(keys["serial"]!, "submit_batch", { tasks: [task(5)] });
+    expect(third.result.isError).toBe(true);
+    expect(third.result._meta).toMatchObject({ m5_code: "job_limit", retryable: true });
+
+    const cancelled = (await tool(keys["serial"]!, "job_cancel", { job_id: second })).result.structuredContent;
+    expect(cancelled).toMatchObject({ state: "cancelled", done: 2, succeeded: 0 });
+    release();
+    hold = null;
+    await mcp.askJobsIdleForTests();
+    expect(maxInflight).toBe(1);
+    expect((await tool(keys["serial"]!, "job_status", { job_id: first })).result.structuredContent.state).toBe("completed");
+    const r = (await tool(keys["serial"]!, "job_result", { job_id: second })).result.structuredContent.results;
+    expect(r.map((e: any) => e.error.m5_code)).toEqual(["job_cancelled", "job_cancelled"]);
+  });
+
+  it("stops starting tasks once the submitting key is revoked, and then drops the job", async () => {
+    const before = upstreamHits;
+    const id = await submit(keys["doomed"]!, [task(0, { prompt: "TASK-0 REVOKE-NOW" }), task(1), task(2)]);
+    await mcp.askJobsIdleForTests();
+    expect(upstreamHits - before).toBe(1);
+    // The revoked key can no longer authenticate, so nobody can read the job; it is swept.
+    const other = await tool(keys["other"]!, "job_status", { job_id: id });
+    expect(other.result._meta.m5_code).toBe("unknown_job");
+  });
+
+  it("stops when the key's scope is narrowed in place mid-job", async () => {
+    const before = upstreamHits;
+    const id = await submit(keys["narrowed"]!, [task(0, { prompt: "TASK-0 NARROW-NOW" }), task(1)]);
+    await mcp.askJobsIdleForTests();
+    expect(upstreamHits - before).toBe(1);
+    // The credential changed, so the stopped job no longer belongs to any valid credential: dropped.
+    const status = await tool(keys["narrowed"]!, "job_status", { job_id: id });
+    expect(status.result._meta?.m5_code).toBe("unknown_job");
+  });
+
+  it("retries only pre-dispatch refusals, a bounded number of times, then reports them", async () => {
+    const waits: number[] = [];
+    mcp.resetAskJobsForTests({}, undefined, async (ms) => { waits.push(ms); });
+    const before = upstreamHits;
+    const id = await submit(keys["slow"]!, [task(0), task(1)]);
+    await mcp.askJobsIdleForTests();
+    expect(upstreamHits - before).toBe(1);
+    const r = (await tool(keys["slow"]!, "job_result", { job_id: id })).result.structuredContent.results;
+    expect(r[0].ok).toBe(true);
+    expect(r[1]).toMatchObject({ ok: false, error: { m5_code: "rate_limited" } });
+    expect(waits).toHaveLength(mcp.ASK_JOB_MAX_RETRIES);
+    for (const ms of waits) {
+      expect(ms).toBeGreaterThanOrEqual(1_000);
+      expect(ms).toBeLessThanOrEqual(120_000);
+    }
+  });
+});

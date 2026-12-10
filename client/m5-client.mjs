@@ -59,7 +59,16 @@ export const REQUIRED_ASK_TOOLS = Object.freeze(["list_models", "ask", "model_st
  * Tools an ask key may additionally see without widening its authority: `ask_batch` dispatches
  * every task through `ask` itself (INFER-525). Older gateways do not advertise it.
  */
-export const OPTIONAL_ASK_TOOLS = Object.freeze(["ask_batch"]);
+export const OPTIONAL_ASK_TOOLS = Object.freeze([
+  "ask_batch",
+  // INFER-573: asynchronous ask jobs; every task runs through `ask`, and a job is visible only to
+  // the credential that submitted it.
+  "submit_batch",
+  "job_status",
+  "job_result",
+  "job_cancel",
+  "list_jobs",
+]);
 
 /** Tools outside the closed ask-scope set; an ask key must never see more than that. */
 function unexpectedAskTools(identity, tools) {
@@ -1131,7 +1140,8 @@ function guardError(message) {
   return error;
 }
 
-const CONTENT_CAPTURE_TOOLS = new Set(["ask", "ask_batch", "code_loop_start"]);
+const CONTENT_CAPTURE_TOOLS = new Set(["ask", "ask_batch", "submit_batch", "code_loop_start"]);
+const BATCH_CAPTURE_TOOLS = new Set(["ask_batch", "submit_batch"]);
 
 /** Returns the tool name for a tools/call that carries `content_capture`, after validating it. */
 function contentCaptureToolCall(message) {
@@ -1139,7 +1149,7 @@ function contentCaptureToolCall(message) {
   const args = message.params.arguments;
   if (!args || typeof args !== "object" || Array.isArray(args)) return null;
   const batchLevel = requestsContentSuppression(args);
-  if (message.params.name === "ask_batch" && Array.isArray(args.tasks)) {
+  if (BATCH_CAPTURE_TOOLS.has(message.params.name) && Array.isArray(args.tasks)) {
     // INFER-533: the gateway confirms the opt-out only for the whole batch, so an opt-out on a
     // single task (which it could not confirm) is refused here unless the batch carries it too.
     // Every task is validated (an invalid value anywhere is refused before anything is sent).
@@ -1148,7 +1158,7 @@ function contentCaptureToolCall(message) {
       if (task && typeof task === "object" && !Array.isArray(task) && requestsContentSuppression(task)) perTask = true;
     }
     if (perTask && !batchLevel) {
-      throw guardError("ask_batch: set content_capture 'none' on the batch; an opt-out on single tasks cannot be confirmed.");
+      throw guardError(`${message.params.name}: set content_capture 'none' on the batch; an opt-out on single tasks cannot be confirmed.`);
     }
   }
   return batchLevel ? message.params.name : null;
@@ -1159,6 +1169,8 @@ function contentCaptureToolCall(message) {
  * an invalid batch argument, or an opt-out the gateway cannot honour.
  */
 const BATCH_NOT_RUN_CODES = new Set(["invalid_request", "content_capture_unavailable"]);
+/** INFER-573: a job refused for a queue limit was never queued either. */
+const JOB_NOT_QUEUED_CODES = new Set([...BATCH_NOT_RUN_CODES, "job_limit"]);
 
 /**
  * JSON-RPC errors the gateway returns before dispatching any tool: parse error, invalid request,
@@ -1200,14 +1212,14 @@ function assertContentSuppressionConfirmed(toolName, response) {
   if (toolName === "ask") {
     if (result._meta?.content_capture === CONTENT_CAPTURE_SUPPRESSED) return response;
     if (result.isError === true && result.structuredContent === undefined) return response;
-  } else if (toolName === "ask_batch") {
+  } else if (BATCH_CAPTURE_TOOLS.has(toolName)) {
     // INFER-533: a gateway that accepts an opt-out batch confirms it on the whole result, whatever
     // its items' outcomes. Without the marker only a whole-batch refusal the gateway explicitly
     // marks as returned before anything ran is passed through, rebuilt from its validated fields;
     // anything else is unconfirmed.
     if (result._meta?.content_capture === CONTENT_CAPTURE_SUPPRESSED) return response;
     if (result.isError === true && result.structuredContent === undefined
-      && BATCH_NOT_RUN_CODES.has(result._meta?.m5_code)
+      && (toolName === "submit_batch" ? JOB_NOT_QUEUED_CODES : BATCH_NOT_RUN_CODES).has(result._meta?.m5_code)
       && Array.isArray(result.content) && result.content.length === 1 && result.content[0]?.type === "text"
       && typeof result.content[0].text === "string") {
       return {
@@ -1215,7 +1227,7 @@ function assertContentSuppressionConfirmed(toolName, response) {
         id: response.id,
         result: {
           // Fixed text by code, never the gateway's own text (unconfirmed content).
-          content: [{ type: "text", text: `ask_batch was refused before any task ran (${result._meta.m5_code}).` }],
+          content: [{ type: "text", text: `${toolName} was refused before any task ran (${result._meta.m5_code}).` }],
           isError: true,
           _meta: { m5_code: result._meta.m5_code, retryable: result._meta.retryable === true },
         },

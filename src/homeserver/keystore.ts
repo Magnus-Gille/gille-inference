@@ -1880,6 +1880,21 @@ export function lookupActiveKeyByAlias(alias: string, now: Date = new Date()): A
   return rec;
 }
 
+/**
+ * INFER-573: active (not revoked, not expired) key by its hash, or null. Used ONLY by asynchronous
+ * ask jobs, which must re-check the submitting credential before each task without keeping its
+ * plaintext in memory for hours. Not an authentication path: a hash is never accepted from a caller.
+ */
+export function lookupActiveKeyByHash(keyHash: string, now: Date = new Date()): ApiKeyRecord | null {
+  const row = ksDb()
+    .prepare(`SELECT * FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL`)
+    .get(keyHash) as KeyRow | undefined;
+  if (!row) return null;
+  const rec = rowToRecord(row);
+  if (rec.expiresAt !== null && new Date(rec.expiresAt).getTime() <= now.getTime()) return null;
+  return rec;
+}
+
 // ─── INFER-524: per-key blind-context file grants ───────────────────────────────────
 
 /** Thrown when a file-root grant is malformed or targets a key that cannot hold one. */

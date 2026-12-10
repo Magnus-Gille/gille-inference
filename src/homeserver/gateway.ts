@@ -79,7 +79,7 @@ import { makeError, sendError, classifyUpstreamError, projectUpstreamError } fro
 import { createAccessLogger, setDefaultLogger, defaultLogger } from "./access-log.js";
 import { readUpstreamGenerations } from "./residency-generation.js";
 import { admitHostMemoryWithLease, dispatchHoldingLease, createModelStartAdmission, startLeaseGuard, StartLeaseRegistry, HostMemoryAdmissionError, readHostMemory, readPciDeviceGttUsed, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission, type StartLease } from "./host-memory-admission.js";
-import { handleMcpPost, isAdoptionEvidenceToolCall, isCodeLoopOwner } from "./mcp.js";
+import { handleMcpPost, isAdoptionEvidenceToolCall, isCodeLoopOwner, shutdownAskJobs } from "./mcp.js";
 import { sweepCodeLoopSandboxes } from "./code-loop.js";
 import { gatewayRelease } from "./gateway-release.js";
 import { stopTransientCodeLoopUnit } from "./code-loop-cage.js";
@@ -4593,6 +4593,7 @@ export function startGateway(
             if (codeLoopSweepTimer !== null) clearInterval(codeLoopSweepTimer);
             clearInterval(rosterProposalExpiryTimer);
             modelLifecycleObserver.stop();
+            await shutdownAskJobs();
             const stopped = new Promise<void>((r) => server.close(() => r()));
             await maintenanceWindow.shutdown();
             await stopped;

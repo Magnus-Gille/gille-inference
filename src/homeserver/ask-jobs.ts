@@ -1,0 +1,404 @@
+import { randomBytes } from "node:crypto";
+
+/**
+ * INFER-573: asynchronous ask batch jobs.
+ *
+ * A caller whose MCP client gives up after ~60 s cannot run a long evaluation through `ask` or
+ * `ask_batch`: the client times out, the outcome is unknown and the result is lost. A job is
+ * accepted at once, runs in the gateway process, and keeps its results for a bounded time so the
+ * SAME credential can fetch them later.
+ *
+ * This module only queues, bounds and owns jobs. It does not authorize or run inference: the caller
+ * supplies a runner that dispatches each task through the ordinary single-ask path (the MCP layer
+ * uses callTool("ask")), so authorization, allow-lists, credits, quotas, admission, content capture
+ * and logging are exactly those of `ask`. A job adds no authority.
+ *
+ * Deliberate limits:
+ *   - Memory only. Nothing is written to disk, so an opt-out (`content_capture: none`) job leaves no
+ *     content at rest, and a gateway restart drops every job (callers then see `unknown job`).
+ *   - One job runs at a time across the gateway (FIFO): the GPU is serial, and a second job would
+ *     only compete with the first for the same admission and per-key parallel slots.
+ *   - Every bound below is a hard cap; a request over one is refused before anything runs.
+ */
+
+export type AskJobState = "queued" | "running" | "completed" | "cancelled" | "stopped";
+
+export type AskJobStopReason =
+  | "credential_revoked"
+  | "time_limit"
+  | "gateway_shutdown";
+
+export interface AskJobLimits {
+  /** Tasks per job. */
+  maxTasks: number;
+  /** Queued + running jobs per credential binding. */
+  maxActivePerOwner: number;
+  /** Queued + running jobs across the gateway. */
+  maxActiveGlobal: number;
+  /** Jobs kept (any state) per credential binding. */
+  maxRetainedPerOwner: number;
+  /** Jobs kept (any state) across the gateway. */
+  maxRetainedGlobal: number;
+  /** How long a finished job's results are kept. */
+  retentionMs: number;
+  /** Wall-clock cap on one job's run; tasks not started by then are reported as not run. */
+  maxRunMs: number;
+  /** Stored result bytes per job; a result past the cap is replaced by an error entry. */
+  maxResultBytesPerJob: number;
+}
+
+export const DEFAULT_ASK_JOB_LIMITS: Readonly<AskJobLimits> = Object.freeze({
+  maxTasks: 100,
+  maxActivePerOwner: 2,
+  maxActiveGlobal: 8,
+  maxRetainedPerOwner: 10,
+  maxRetainedGlobal: 32,
+  retentionMs: 24 * 60 * 60 * 1000,
+  maxRunMs: 6 * 60 * 60 * 1000,
+  maxResultBytesPerJob: 4 * 1024 * 1024,
+});
+
+/** Why a task produced no model answer without having been dispatched. */
+export type AskJobNotRunReason = "cancelled" | AskJobStopReason | "result_too_large";
+
+/** Supplied per job by the layer that knows how to authorize and run one task. */
+export interface AskJobRunner<R> {
+  /** Run one task (with any retries). Must not throw; a thrown value becomes `onFault`. */
+  runTask(index: number, task: unknown, signal: AbortSignal): Promise<R>;
+  /** The entry recorded for a task that never ran, or whose result was dropped. */
+  notRun(index: number, reason: AskJobNotRunReason): R;
+  /** The entry recorded when runTask threw. */
+  onFault(index: number, error: unknown): R;
+  /** Whether a finished entry is a success. */
+  isOk(result: R): boolean;
+  /** Stored size of an entry (bytes, approximate). */
+  sizeOf(result: R): number;
+  /**
+   * Re-check, before each task, that the credential that submitted the job is still valid and
+   * unchanged. Returns the task concurrency to use, or null to stop the job. Must not throw.
+   */
+  checkCredential(): number | null;
+}
+
+interface AskJob<R> {
+  id: string;
+  owner: string;
+  state: AskJobState;
+  stopReason: AskJobStopReason | null;
+  tasks: unknown[] | null;
+  results: Array<R | undefined>;
+  taskCount: number;
+  done: number;
+  succeeded: number;
+  resultBytes: number;
+  createdAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+  cancelRequested: boolean;
+  abort: AbortController;
+  runner: AskJobRunner<R>;
+}
+
+export interface AskJobSummary {
+  job_id: string;
+  state: AskJobState;
+  stop_reason: AskJobStopReason | null;
+  task_count: number;
+  done: number;
+  succeeded: number;
+  failed: number;
+  queue_position: number | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  /** When the results are dropped; null while the job is queued or running. */
+  expires_at: string | null;
+}
+
+export type AskJobSubmitRefusal = "too_many_tasks" | "owner_active_limit" | "gateway_active_limit" | "owner_retained_limit" | "gateway_retained_limit";
+
+export class AskJobStore<R> {
+  private readonly jobs = new Map<string, AskJob<R>>();
+  private readonly queue: string[] = [];
+  private running: string | null = null;
+  private pumping: Promise<void> | null = null;
+  private closed = false;
+
+  constructor(
+    private readonly limits: AskJobLimits = { ...DEFAULT_ASK_JOB_LIMITS },
+    private readonly now: () => number = Date.now,
+    private readonly sleep: (ms: number, signal: AbortSignal) => Promise<void> = abortableSleep,
+  ) {}
+
+  get jobLimits(): Readonly<AskJobLimits> {
+    return this.limits;
+  }
+
+  submit(owner: string, tasks: unknown[], runner: AskJobRunner<R>):
+    { ok: true; summary: AskJobSummary } | { ok: false; reason: AskJobSubmitRefusal } {
+    this.sweep();
+    if (tasks.length < 1 || tasks.length > this.limits.maxTasks) return { ok: false, reason: "too_many_tasks" };
+    const all = [...this.jobs.values()];
+    const mine = all.filter((job) => job.owner === owner);
+    const active = (job: AskJob<R>) => job.state === "queued" || job.state === "running";
+    if (mine.filter(active).length >= this.limits.maxActivePerOwner) return { ok: false, reason: "owner_active_limit" };
+    if (all.filter(active).length >= this.limits.maxActiveGlobal) return { ok: false, reason: "gateway_active_limit" };
+    if (mine.length >= this.limits.maxRetainedPerOwner) return { ok: false, reason: "owner_retained_limit" };
+    if (all.length >= this.limits.maxRetainedGlobal) return { ok: false, reason: "gateway_retained_limit" };
+    if (this.closed) return { ok: false, reason: "gateway_active_limit" };
+
+    const job: AskJob<R> = {
+      id: `job_${randomBytes(18).toString("base64url")}`,
+      owner,
+      state: "queued",
+      stopReason: null,
+      tasks: [...tasks],
+      results: new Array(tasks.length),
+      taskCount: tasks.length,
+      done: 0,
+      succeeded: 0,
+      resultBytes: 0,
+      createdAt: this.now(),
+      startedAt: null,
+      finishedAt: null,
+      cancelRequested: false,
+      abort: new AbortController(),
+      runner,
+    };
+    this.jobs.set(job.id, job);
+    this.queue.push(job.id);
+    this.kick();
+    return { ok: true, summary: this.summarize(job) };
+  }
+
+  /** The job if it exists AND belongs to `owner`; a foreign id is indistinguishable from an unknown one. */
+  private owned(owner: string, id: unknown): AskJob<R> | null {
+    if (typeof id !== "string") return null;
+    this.sweep();
+    const job = this.jobs.get(id);
+    return job !== undefined && job.owner === owner ? job : null;
+  }
+
+  status(owner: string, id: unknown): AskJobSummary | null {
+    const job = this.owned(owner, id);
+    return job === null ? null : this.summarize(job);
+  }
+
+  list(owner: string): AskJobSummary[] {
+    this.sweep();
+    return [...this.jobs.values()]
+      .filter((job) => job.owner === owner)
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map((job) => this.summarize(job));
+  }
+
+  /** Finished entries in [offset, offset+limit), in index order; unfinished indices are omitted. */
+  results(owner: string, id: unknown, offset: number, limit: number):
+    { summary: AskJobSummary; results: R[]; nextOffset: number | null } | null {
+    const job = this.owned(owner, id);
+    if (job === null) return null;
+    const end = Math.min(job.taskCount, offset + limit);
+    const results: R[] = [];
+    for (let index = offset; index < end; index++) {
+      const entry = job.results[index];
+      if (entry !== undefined) results.push(entry);
+    }
+    return { summary: this.summarize(job), results, nextOffset: end < job.taskCount ? end : null };
+  }
+
+  /** Stop starting tasks. A queued job finishes at once; a running one after its in-flight tasks. */
+  cancel(owner: string, id: unknown): AskJobSummary | null {
+    const job = this.owned(owner, id);
+    if (job === null) return null;
+    if (job.state === "queued") {
+      const at = this.queue.indexOf(job.id);
+      if (at >= 0) this.queue.splice(at, 1);
+      this.fillNotRun(job, "cancelled");
+      this.finish(job, "cancelled", null);
+    } else if (job.state === "running") {
+      job.cancelRequested = true;
+    }
+    return this.summarize(job);
+  }
+
+  /**
+   * Gateway stop: no new task starts; queued jobs are marked stopped and the running job stops
+   * before its next task. Does not wait for a task already dispatched (use idle() for that).
+   */
+  async shutdown(): Promise<void> {
+    this.closed = true;
+    for (const id of this.queue.splice(0)) {
+      const job = this.jobs.get(id);
+      if (job === undefined) continue;
+      this.fillNotRun(job, "gateway_shutdown");
+      this.finish(job, "stopped", "gateway_shutdown");
+    }
+    if (this.running !== null) this.jobs.get(this.running)?.abort.abort();
+  }
+
+  /** Resolves once the queue is drained (tests). */
+  async idle(): Promise<void> {
+    while (this.pumping !== null) await this.pumping;
+  }
+
+  private kick(): void {
+    if (this.pumping !== null || this.closed) return;
+    this.pumping = (async () => {
+      try {
+        while (!this.closed && this.queue.length > 0) {
+          const id = this.queue.shift()!;
+          const job = this.jobs.get(id);
+          if (job === undefined || job.state !== "queued") continue;
+          this.running = id;
+          try {
+            await this.run(job);
+          } finally {
+            this.running = null;
+          }
+        }
+      } finally {
+        this.pumping = null;
+      }
+    })();
+  }
+
+  private async run(job: AskJob<R>): Promise<void> {
+    job.state = "running";
+    job.startedAt = this.now();
+    const deadline = job.startedAt + this.limits.maxRunMs;
+    const tasks = job.tasks ?? [];
+    let next = 0;
+    let stop: AskJobStopReason | null = null;
+    const stopWith = (reason: AskJobStopReason): void => {
+      if (stop === null) stop = reason;
+    };
+    const nextIndex = (): number | null => {
+      if (next >= tasks.length) return null;
+      if (job.cancelRequested || stop !== null) return null;
+      if (job.abort.signal.aborted) { stopWith("gateway_shutdown"); return null; }
+      if (this.now() >= deadline) { stopWith("time_limit"); return null; }
+      return next++;
+    };
+
+    const first = safeCheck(job.runner);
+    if (first === null) stopWith("credential_revoked");
+    const concurrency = Math.max(1, Math.min(first ?? 1, tasks.length));
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        const index = nextIndex();
+        if (index === null) return;
+        // Re-check before EVERY task: a key revoked, expired or changed mid-job stops spending.
+        if (safeCheck(job.runner) === null) {
+          stopWith("credential_revoked"); // this index is marked not-run below
+          return;
+        }
+        let result: R;
+        try {
+          result = await job.runner.runTask(index, tasks[index], job.abort.signal);
+        } catch (error) {
+          result = job.runner.onFault(index, error);
+        }
+        this.record(job, index, result);
+      }
+    };
+    if (stop === null) await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+    const reason: AskJobNotRunReason = job.cancelRequested && stop === null ? "cancelled" : (stop ?? "cancelled");
+    this.fillNotRun(job, reason);
+    if (stop !== null) this.finish(job, "stopped", stop);
+    else if (job.cancelRequested) this.finish(job, "cancelled", null);
+    else this.finish(job, "completed", null);
+  }
+
+  private record(job: AskJob<R>, index: number, result: R): void {
+    if (job.results[index] !== undefined) return;
+    let entry = result;
+    let size = safeSize(job.runner, entry);
+    if (job.resultBytes + size > this.limits.maxResultBytesPerJob) {
+      entry = job.runner.notRun(index, "result_too_large");
+      size = safeSize(job.runner, entry);
+    }
+    job.results[index] = entry;
+    job.resultBytes += size;
+    job.done++;
+    if (job.runner.isOk(entry)) job.succeeded++;
+  }
+
+  private fillNotRun(job: AskJob<R>, reason: AskJobNotRunReason): void {
+    for (let index = 0; index < job.taskCount; index++) {
+      if (job.results[index] === undefined) this.record(job, index, job.runner.notRun(index, reason));
+    }
+  }
+
+  private finish(job: AskJob<R>, state: AskJobState, reason: AskJobStopReason | null): void {
+    job.state = state;
+    job.stopReason = reason;
+    job.finishedAt = this.now();
+    job.tasks = null; // drop the prompts as soon as nothing will run them
+  }
+
+  /** Drop expired jobs, and every job whose credential no longer authenticates. */
+  private sweep(): void {
+    const now = this.now();
+    for (const job of [...this.jobs.values()]) {
+      const expired = job.finishedAt !== null && now - job.finishedAt >= this.limits.retentionMs;
+      const finished = job.state !== "queued" && job.state !== "running";
+      if (expired || (finished && safeCheck(job.runner) === null)) this.jobs.delete(job.id);
+    }
+  }
+
+  private summarize(job: AskJob<R>): AskJobSummary {
+    const position = job.state === "queued" ? this.queue.indexOf(job.id) : -1;
+    const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
+    return {
+      job_id: job.id,
+      state: job.state,
+      stop_reason: job.stopReason,
+      task_count: job.taskCount,
+      done: job.done,
+      succeeded: job.succeeded,
+      failed: job.done - job.succeeded,
+      // 0 = next to run; counts the running job as ahead of every queued one.
+      queue_position: position < 0 ? null : position + (this.running !== null ? 1 : 0),
+      created_at: iso(job.createdAt)!,
+      started_at: iso(job.startedAt),
+      finished_at: iso(job.finishedAt),
+      expires_at: job.finishedAt === null ? null : iso(job.finishedAt + this.limits.retentionMs),
+    };
+  }
+
+  /** Exposed for the runner's retry backoff so tests can replace time. */
+  wait(ms: number, signal: AbortSignal): Promise<void> {
+    return this.sleep(ms, signal);
+  }
+}
+
+function safeCheck<R>(runner: AskJobRunner<R>): number | null {
+  try {
+    return runner.checkCredential();
+  } catch {
+    return null;
+  }
+}
+
+function safeSize<R>(runner: AskJobRunner<R>, result: R): number {
+  try {
+    const size = runner.sizeOf(result);
+    return Number.isFinite(size) && size >= 0 ? size : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const timer = setTimeout(done, ms);
+    function done(): void {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    }
+    signal.addEventListener("abort", done, { once: true });
+  });
+}

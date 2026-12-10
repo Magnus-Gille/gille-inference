@@ -60,6 +60,8 @@ import {
 import type { HuginRequestStamp, LearningTaskCapabilityEpoch } from "./learning-task-contract.js";
 import { getKeyFileRootsByHash, isKeyHashActive, type KeyScope } from "./keystore.js";
 import { isOAuthGrantActive } from "./oauth.js";
+import { lookupActiveKeyByHash } from "./keystore.js";
+import { AskJobStore, DEFAULT_ASK_JOB_LIMITS, type AskJobLimits, type AskJobNotRunReason, type AskJobSubmitRefusal } from "./ask-jobs.js";
 import type { KeyFileRoot } from "./blind-context.js";
 // #33: reuse PR #32's exact derivation VERBATIM (never fork it) — see orchestrator.ts's
 // deriveEvidenceIdentity doc comment for why this is lane-agnostic and safe to share.
@@ -729,6 +731,7 @@ function toolDefs(principal: McpPrincipal, cfg: HomeserverConfig): McpToolDef[] 
       },
     });
   }
+  if (askJobsAvailable(principal, cfg)) base.push(...askJobToolDefs(askDef));
   if (isCodeLoopOwner(principal)) base.push(...(codeLoopToolDefs() as McpToolDef[]));
   return base;
 }
@@ -1698,6 +1701,7 @@ async function callTool(
 ): Promise<{ text: string; isError: boolean; structuredContent?: unknown; meta?: Record<string, unknown>; trace?: McpTraceOverride }> {
   if (name === "tokenize") return runTokenize(args, ctx);
   if (name === "ask_batch") return runAskBatch(args, ctx);
+  if (isAskJobToolName(name)) return runAskJobTool(name, args, ctx);
   if (name === "list_models") {
     const models = await visibleModels(ctx.principal, ctx.cfg);
     const structuredContent = buildListModelsStructuredContent(
@@ -2156,6 +2160,324 @@ async function runAskBatch(args: Record<string, unknown>, ctx: ToolCallContext):
     // about which failed items never ran.
     ...(batchCapture === CONTENT_CAPTURE_NONE ? { meta: { content_capture: CONTENT_CAPTURE_SUPPRESSED } } : {}),
     ...(succeeded === 0 ? { trace: traces.find((trace) => trace !== undefined) ?? genericToolErrorTrace() } : {}),
+  };
+}
+
+// ─── INFER-573: asynchronous ask jobs ────────────────────────────────────────────────
+
+const ASK_JOB_TOOL_NAMES = ["submit_batch", "job_status", "job_result", "job_cancel", "list_jobs"] as const;
+type AskJobToolName = (typeof ASK_JOB_TOOL_NAMES)[number];
+
+function isAskJobToolName(name: string): name is AskJobToolName {
+  return (ASK_JOB_TOOL_NAMES as readonly string[]).includes(name);
+}
+
+/**
+ * Only refusals that happen BEFORE dispatch and bill nothing are retried inside a job. An upstream
+ * timeout or backend error may already have used the GPU, so it is reported, never repeated.
+ */
+const ASK_JOB_RETRY_CODES: ReadonlySet<string> = new Set([
+  "server_busy",
+  "model_temporarily_unavailable",
+  "rate_limited",
+  "insufficient_memory",
+]);
+export const ASK_JOB_MAX_RETRIES = 3;
+const ASK_JOB_RETRY_MIN_MS = 1_000;
+const ASK_JOB_RETRY_MAX_MS = 120_000;
+const ASK_JOB_RETRY_DEFAULT_MS = 15_000;
+const ASK_JOB_RESULT_PAGE_DEFAULT = 25;
+const ASK_JOB_RESULT_PAGE_MAX = 100;
+
+let askJobStore = new AskJobStore<AskBatchEntry>({ ...DEFAULT_ASK_JOB_LIMITS });
+
+/** Gateway stop: no task starts after this resolves. */
+export async function shutdownAskJobs(): Promise<void> {
+  await askJobStore.shutdown();
+}
+
+/** Tests only: a fresh store with optional tighter limits and a replaceable clock/sleep. */
+export function resetAskJobsForTests(
+  limits: Partial<AskJobLimits> = {},
+  now?: () => number,
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>,
+): void {
+  askJobStore = new AskJobStore<AskBatchEntry>({ ...DEFAULT_ASK_JOB_LIMITS, ...limits }, now, sleep);
+}
+
+/** Tests only: resolves when no job is queued or running. */
+export async function askJobsIdleForTests(): Promise<void> {
+  await askJobStore.idle();
+}
+
+/**
+ * The credential a job is bound to: the exact OAuth grant, or the exact minted key. Null (no jobs)
+ * for guests and for static keys, which have no revocable identity to re-check between tasks.
+ */
+function askJobOwner(principal: McpPrincipal): string | null {
+  if (principal.tier !== "owner" || principal.keyHash === null) return null;
+  return principal.oauthGrantId !== undefined ? `oauth:${principal.oauthGrantId}` : `key:${principal.keyHash}`;
+}
+
+function askJobsAvailable(principal: McpPrincipal, cfg: HomeserverConfig): boolean {
+  return cfg.askJobs === "on" && askJobOwner(principal) !== null;
+}
+
+const SUBMIT_BATCH_DESCRIPTION =
+  `Start an ASYNCHRONOUS batch of 1–${DEFAULT_ASK_JOB_LIMITS.maxTasks} independent ask tasks and return at once with a job_id. ` +
+  "Use it for work that would outlast an MCP client timeout (an evaluation over many cases, a cold model load). " +
+  "Each item takes the ask tool's arguments and runs through exactly the same authorization, model allow-list, files grant, " +
+  "credits, quotas, admission and content capture as a single ask (set content_capture on the job, not on items). " +
+  "One job runs at a time on the gateway (FIFO); inside a job tasks run at most min(key max_parallel, " +
+  `${ASK_BATCH_MAX_CONCURRENCY}) at a time. A task refused before dispatch as busy, rate-limited or short of memory is retried ` +
+  `up to ${ASK_JOB_MAX_RETRIES} times with backoff; other failures are reported, not retried. ` +
+  "Then poll job_status and read job_result (paged, input order). Results live in gateway memory only, for " +
+  `${DEFAULT_ASK_JOB_LIMITS.retentionMs / 3_600_000} h after the job finishes; a gateway restart drops them (job_status then says unknown job: resubmit). ` +
+  "Only the credential that submitted a job (the same key, or the same OAuth grant) can see or cancel it. " +
+  `Limits: ${DEFAULT_ASK_JOB_LIMITS.maxActivePerOwner} queued or running and ${DEFAULT_ASK_JOB_LIMITS.maxRetainedPerOwner} kept jobs per credential, ` +
+  `${DEFAULT_ASK_JOB_LIMITS.maxRunMs / 3_600_000} h run time per job.`;
+
+function askJobToolDefs(askDef: McpToolDef): McpToolDef[] {
+  const jobId = { type: "string", description: "the job_id returned by submit_batch" };
+  const idOnly = { type: "object", additionalProperties: false, properties: { job_id: jobId }, required: ["job_id"] };
+  return [
+    {
+      name: "submit_batch",
+      description: SUBMIT_BATCH_DESCRIPTION,
+      ...(askDef._meta === undefined ? {} : { _meta: askDef._meta }),
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          tasks: {
+            type: "array",
+            minItems: 1,
+            maxItems: DEFAULT_ASK_JOB_LIMITS.maxTasks,
+            description: `1–${DEFAULT_ASK_JOB_LIMITS.maxTasks} independent ask calls; each item takes the ask tool's arguments`,
+            items: withoutProperty(askDef.inputSchema, "content_capture"),
+          },
+          ...(isKeyedExposureFingerprintAvailable() ? {
+            content_capture: {
+              type: "string",
+              enum: [CONTENT_CAPTURE_NONE],
+              description: "optional opt-out applied to every task (same contract as ask.content_capture)",
+            },
+          } : {}),
+        },
+        required: ["tasks"],
+      },
+    },
+    {
+      name: "job_status",
+      description: "State and progress of one of your asynchronous ask jobs: queued, running, completed, cancelled or stopped (with stop_reason), task counts, queue position, and when its results expire.",
+      inputSchema: idOnly,
+    },
+    {
+      name: "job_result",
+      description:
+        `Finished task results of one of your asynchronous ask jobs, in input order, paged by offset/limit (default ${ASK_JOB_RESULT_PAGE_DEFAULT}, max ${ASK_JOB_RESULT_PAGE_MAX}). ` +
+        "Each entry has the same shape as an ask_batch result; tasks still pending are omitted. next_offset is null on the last page. " +
+        "Can be read while the job runs and until its results expire.",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          job_id: jobId,
+          offset: { type: "integer", minimum: 0, description: "first task index (default 0)" },
+          limit: { type: "integer", minimum: 1, maximum: ASK_JOB_RESULT_PAGE_MAX, description: `page size (default ${ASK_JOB_RESULT_PAGE_DEFAULT})` },
+        },
+        required: ["job_id"],
+      },
+    },
+    {
+      name: "job_cancel",
+      description: "Cancel one of your asynchronous ask jobs: no further task starts; tasks already running finish and are kept. Results already produced stay readable.",
+      inputSchema: idOnly,
+    },
+    {
+      name: "list_jobs",
+      description: "Your asynchronous ask jobs still held by the gateway (oldest first), with the same fields as job_status.",
+      inputSchema: { type: "object", additionalProperties: false, properties: {} },
+    },
+  ];
+}
+
+const UNKNOWN_JOB_TEXT =
+  "Unknown job. Jobs are visible only to the credential that submitted them, and live in gateway memory: " +
+  "a gateway restart, the retention period ending, or revoking the key drops them. Resubmit if needed.";
+
+function askJobRefusalText(reason: AskJobSubmitRefusal): string {
+  switch (reason) {
+    case "too_many_tasks":
+      return `submit_batch requires 'tasks': an array of 1–${askJobStore.jobLimits.maxTasks} ask argument objects.`;
+    case "owner_active_limit":
+      return `Not accepted: this credential already has ${askJobStore.jobLimits.maxActivePerOwner} queued or running jobs. Wait for one to finish or cancel one.`;
+    case "gateway_active_limit":
+      return "Not accepted: the gateway job queue is full. Retry later.";
+    case "owner_retained_limit":
+      return `Not accepted: this credential already holds ${askJobStore.jobLimits.maxRetainedPerOwner} jobs. Finished jobs are dropped when their results expire.`;
+    case "gateway_retained_limit":
+      return "Not accepted: the gateway holds its maximum number of jobs. Retry later.";
+  }
+}
+
+function askJobNotRunEntry(index: number, reason: AskJobNotRunReason): AskBatchEntry {
+  const [message, code, retryable]: [string, string, boolean] =
+    reason === "cancelled" ? ["Not run: the job was cancelled.", "job_cancelled", false]
+    : reason === "credential_revoked" ? ["Not run: the key or grant that submitted this job was revoked, expired or changed.", "invalid_api_key", false]
+    : reason === "time_limit" ? ["Not run: the job reached its run-time limit.", "job_time_limit", true]
+    : reason === "gateway_shutdown" ? ["Not run: the gateway stopped.", "gateway_shutdown", true]
+    : ["The answer was dropped: this job's stored results reached their size cap.", "result_too_large", false];
+  return {
+    index, ok: false, model: null, text: null, finish_reason: null, truncated: null, usage: null,
+    error: { message, m5_code: code, retryable, retry_after_seconds: null },
+  };
+}
+
+function askJobOnlyArgs(args: Record<string, unknown>, allowed: readonly string[], tool: string): ToolCallOutcome | null {
+  const unknown = Object.keys(args).find((key) => !allowed.includes(key));
+  if (unknown !== undefined) {
+    return { text: `${tool}: unknown argument '${unknown}'.`, isError: true, meta: ASK_BATCH_NOT_RUN_META, trace: badRequestTrace() };
+  }
+  return null;
+}
+
+function unknownJob(): ToolCallOutcome {
+  return { text: UNKNOWN_JOB_TEXT, isError: true, meta: { m5_code: "unknown_job", retryable: false }, trace: badRequestTrace() };
+}
+
+async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolCallOutcome> {
+  const owner = askJobOwner(ctx.principal);
+  if (ctx.cfg.askJobs !== "on" || owner === null) {
+    return { text: `Unknown tool '${name}'.`, isError: true, trace: badRequestTrace() };
+  }
+  const store = askJobStore;
+
+  if (name === "list_jobs") {
+    const bad = askJobOnlyArgs(args, [], name);
+    if (bad !== null) return bad;
+    const structuredContent = { jobs: store.list(owner) };
+    return { text: JSON.stringify(structuredContent), isError: false, structuredContent };
+  }
+
+  if (name === "job_status" || name === "job_cancel") {
+    const bad = askJobOnlyArgs(args, ["job_id"], name);
+    if (bad !== null) return bad;
+    const summary = name === "job_status" ? store.status(owner, args["job_id"]) : store.cancel(owner, args["job_id"]);
+    if (summary === null) return unknownJob();
+    return { text: JSON.stringify(summary), isError: false, structuredContent: summary };
+  }
+
+  if (name === "job_result") {
+    const bad = askJobOnlyArgs(args, ["job_id", "offset", "limit"], name);
+    if (bad !== null) return bad;
+    const offset = args["offset"] ?? 0;
+    const limit = args["limit"] ?? ASK_JOB_RESULT_PAGE_DEFAULT;
+    if (typeof offset !== "number" || !Number.isInteger(offset) || offset < 0 ||
+        typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > ASK_JOB_RESULT_PAGE_MAX) {
+      return { text: `job_result: 'offset' must be an integer ≥ 0 and 'limit' an integer 1–${ASK_JOB_RESULT_PAGE_MAX}.`,
+        isError: true, meta: ASK_BATCH_NOT_RUN_META, trace: badRequestTrace() };
+    }
+    const page = store.results(owner, args["job_id"], offset, limit);
+    if (page === null) return unknownJob();
+    const structuredContent = { ...page.summary, results: page.results, next_offset: page.nextOffset };
+    const head = `job ${page.summary.job_id}: ${page.summary.state}, ${page.summary.done}/${page.summary.task_count} done` +
+      (page.nextOffset === null ? "" : `, next_offset ${page.nextOffset}`);
+    return { text: page.results.length === 0 ? head : `${head}\n\n${renderAskBatchText(page.results)}`, isError: false, structuredContent };
+  }
+
+  // submit_batch
+  const bad = askJobOnlyArgs(args, ["tasks", "content_capture"], name);
+  if (bad !== null) return bad;
+  const tasks = args["tasks"];
+  if (!Array.isArray(tasks) || tasks.length === 0 || tasks.length > store.jobLimits.maxTasks) {
+    return { text: askJobRefusalText("too_many_tasks"), isError: true, meta: ASK_BATCH_NOT_RUN_META, trace: badRequestTrace() };
+  }
+  const batchCapture = args["content_capture"];
+  if (batchCapture !== undefined && batchCapture !== CONTENT_CAPTURE_NONE) {
+    return { text: `submit_batch: 'content_capture' must be '${CONTENT_CAPTURE_NONE}' when given.`, isError: true, meta: ASK_BATCH_NOT_RUN_META, trace: badRequestTrace() };
+  }
+  if ((batchCapture === CONTENT_CAPTURE_NONE || ctx.contentCapture === "suppressed") && !isKeyedExposureFingerprintAvailable()) {
+    return {
+      text: "content_capture 'none' is not available on this gateway (exposure fingerprint key not provisioned); nothing was run.",
+      isError: true,
+      meta: { m5_code: "content_capture_unavailable", retryable: false },
+      trace: badRequestTrace(),
+    };
+  }
+  // Refuse the whole job up front for a malformed item: a job must not run half of a bad request.
+  for (let index = 0; index < tasks.length; index++) {
+    const task = tasks[index];
+    const problem = askBatchItemProblem(task) ??
+      (typeof (task as Record<string, unknown>)["model"] !== "string" || typeof (task as Record<string, unknown>)["prompt"] !== "string"
+        ? "'model' and 'prompt' must be strings." : null) ??
+      ("content_capture" in (task as Record<string, unknown>) ? "set content_capture on the job, not on single tasks." : null);
+    if (problem !== null) {
+      return { text: `submit_batch: task ${index}: ${problem} Nothing was queued.`, isError: true, meta: ASK_BATCH_NOT_RUN_META, trace: badRequestTrace() };
+    }
+  }
+
+  // The job never keeps the presented credential (or a closure over it): it re-checks the bound
+  // grant and key by identity before each task and refreshes allow-lists and limits from the
+  // keystore, so a key narrowed, rotated, revoked or expired mid-job stops or narrows the job.
+  const { revalidate: _presented, ...submitted } = ctx.principal;
+  const keyHash = ctx.principal.keyHash!;
+  const grantId = ctx.principal.oauthGrantId;
+  let current: McpPrincipal = submitted;
+  const checkCredential = (): number | null => {
+    if (grantId !== undefined && !isOAuthGrantActive(grantId)) return null;
+    const rec = lookupActiveKeyByHash(keyHash);
+    if (rec === null || rec.scope !== submitted.scope || rec.tier !== submitted.tier) return null;
+    current = {
+      ...submitted,
+      modelAllowList: rec.modelAllowList,
+      limits: { rpm: rec.rpm, tpm: rec.tpm, dailyTokenBudget: rec.dailyTokenBudget },
+      maxParallel: rec.maxParallel,
+      creditLimit: rec.creditLimit,
+    };
+    return Math.max(1, Math.min(rec.maxParallel > 0 ? rec.maxParallel : 1, ASK_BATCH_MAX_CONCURRENCY));
+  };
+  // Long-lived gateway services only; the submitting request's abort/close signals are not carried.
+  const { clientClosed: _requestClosed, signal: _requestSignal, ...jobCtxBase } = ctx;
+
+  const submitted_ = store.submit(owner, tasks, {
+    checkCredential,
+    isOk: (entry) => entry.ok,
+    sizeOf: (entry) => Buffer.byteLength(JSON.stringify(entry), "utf8"),
+    notRun: askJobNotRunEntry,
+    onFault: (index, error) => {
+      console.warn("ask job: task failed inside the gateway", { index, reason: faultClass(error) });
+      return askBatchEntry(index, { text: "This task failed inside the gateway; other tasks were not affected.", isError: true,
+        meta: { m5_code: "upstream_error", retryable: false } });
+    },
+    runTask: async (index, task, signal) => {
+      const item = task as Record<string, unknown>;
+      const taskArgs = batchCapture === undefined ? item : { ...item, content_capture: batchCapture };
+      for (let attempt = 0; ; attempt++) {
+        const out = await callTool("ask", taskArgs, { ...jobCtxBase, principal: current, clientClosed: signal });
+        const entry = askBatchEntry(index, out);
+        const code = entry.error?.m5_code ?? null;
+        if (entry.ok || code === null || !ASK_JOB_RETRY_CODES.has(code) || attempt >= ASK_JOB_MAX_RETRIES || signal.aborted) {
+          return entry;
+        }
+        const hinted = entry.error?.retry_after_seconds;
+        const delay = typeof hinted === "number" && Number.isFinite(hinted) ? hinted * 1000 : ASK_JOB_RETRY_DEFAULT_MS * (attempt + 1);
+        await store.wait(Math.min(ASK_JOB_RETRY_MAX_MS, Math.max(ASK_JOB_RETRY_MIN_MS, delay)), signal);
+        if (signal.aborted || checkCredential() === null) return entry;
+      }
+    },
+  });
+  if (!submitted_.ok) {
+    return { text: askJobRefusalText(submitted_.reason), isError: true,
+      meta: { m5_code: submitted_.reason === "too_many_tasks" ? "invalid_request" : "job_limit", retryable: submitted_.reason !== "too_many_tasks" },
+      trace: badRequestTrace() };
+  }
+  const summary = submitted_.summary;
+  return {
+    text: `Accepted job ${summary.job_id} with ${summary.task_count} tasks. Poll job_status, then read job_result.`,
+    isError: false,
+    structuredContent: summary,
+    ...(batchCapture === CONTENT_CAPTURE_NONE || ctx.contentCapture === "suppressed" ? { meta: { content_capture: CONTENT_CAPTURE_SUPPRESSED } } : {}),
   };
 }
 
