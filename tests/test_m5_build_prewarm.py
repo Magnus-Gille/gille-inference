@@ -309,15 +309,16 @@ class Snapshot(unittest.TestCase):
         return Path(tmp.name)
 
     def test_extracts_regular_files(self):
-        root = self.extract([('a', b'', tarfile.DIRTYPE), ('a/b.txt', b'hi', tarfile.REGTYPE)])
-        self.assertEqual((root / 'a/b.txt').read_text(), 'hi')
+        root = self.extract([('a', b'', tarfile.DIRTYPE), ('a/b.rs', b'hi', tarfile.REGTYPE)])
+        self.assertEqual((root / 'a/b.rs').read_text(), 'hi')
 
     def test_refuses_links_traversal_and_protected_paths(self):
         for entries in ([('link', b'', tarfile.SYMTYPE)], [('../x', b'x', tarfile.REGTYPE)],
                         [('/abs', b'x', tarfile.REGTYPE)], [('.env', b'x', tarfile.REGTYPE)],
                         [('a/.ENV.local', b'x', tarfile.REGTYPE)], [('a/secrets/k', b'x', tarfile.REGTYPE)],
                         [('.git/config', b'x', tarfile.REGTYPE)], [('src-tauri/data/x', b'x', tarfile.REGTYPE)],
-                        [('src-tauri/.npmrc', b'x', tarfile.REGTYPE)], [('.netrc', b'x', tarfile.REGTYPE)]):
+                        [('src-tauri/.npmrc', b'x', tarfile.REGTYPE)], [('.netrc', b'x', tarfile.REGTYPE)],
+                        [('src-tauri/release.p12', b'x', tarfile.REGTYPE)], [('src-tauri/icon.png', b'x', tarfile.REGTYPE)]):
             with self.subTest(entries=entries), self.assertRaises(p.Refused):
                 self.extract(entries)
 
@@ -651,13 +652,21 @@ class BuildAccount(unittest.TestCase):
         self.run_account('--replace-cargo-config')
         self.assertEqual((self.cache / 'cargo/config.toml.prev').read_text(), '# before\n')
 
-    def test_a_killed_swap_of_another_revisions_package_is_restored(self):
-        aside = self.cache / f'vendor-git/{"d" * 40}/.pkg.prewarm-old'
-        aside.mkdir(parents=True)
-        (aside / 'Cargo.toml').write_text('[package]\nname = "pkg"\n')
+    def test_published_packages_are_immutable_and_copy_leftovers_go(self):
         self.run_account()
-        self.assertTrue((self.cache / f'vendor-git/{"d" * 40}/pkg/Cargo.toml').is_file())
-        self.assertFalse(aside.exists())
+        vendored = self.cache / f'vendor-git/{REV}/global-hotkey'
+        (vendored / 'marker').write_text('kept')  # an existing package is never swapped
+        leftover = self.cache / f'vendor-git/{REV}/.global-hotkey.prewarm-new'
+        leftover.mkdir()
+        (leftover / 'Cargo.toml').write_text('[package]\nname = "global-hotkey"\n')
+        self.run_account()
+        self.assertEqual((vendored / 'marker').read_text(), 'kept')
+        self.assertFalse(leftover.exists())
+
+    def test_npm_proof_runs_on_a_capped_tmpfs(self):
+        self.run_account()
+        proof = [' '.join(c) for c in self.calls() if 'npm ci --offline' in ' '.join(c)]
+        self.assertTrue(proof and '--tmpfs /work:rw,nosuid,nodev,size=3g' in proof[0] and 'dst=/src,ro' in proof[0])
 
     def test_oversized_cache_config_is_refused(self):
         (self.cache / 'cargo/config.toml').write_text('#' * (2 << 20))

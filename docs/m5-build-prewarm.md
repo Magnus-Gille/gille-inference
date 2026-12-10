@@ -32,14 +32,17 @@ takes all three build slots and refuses while any is busy.
 On the operator machine the script computes the repository id the same way as the `m5 build`
 client (SHA-256 of the realpath of the Git common directory), so every worktree of the project
 uses the same cache. It builds a minimal snapshot from the exact revision's Git tree, with Git
-run without system or global config, replacement objects or lazy fetches, and blobs read raw (no
-smudge filters): each named Cargo workspace root's subtree, the `Cargo.toml` of each of its
+run without system or global config, replacement objects, lazy fetches or any transport
+(`GIT_ALLOW_PROTOCOL` empty), and blobs read raw (no smudge filters): from each named Cargo
+workspace root's subtree only `Cargo.toml`, `Cargo.lock` and `*.rs` files (what Cargo reads to
+resolve and fetch; keystores, data and assets are never read), the `Cargo.toml` of each of its
 ancestor directories, the root `rust-toolchain.toml`, and `package.json` plus `package-lock.json`
 for each npm directory. A `.cargo/config*` in the root or an ancestor, an `.npmrc` in the root
 or an npm directory, and any path in the selection with a `.env*`, `secrets`, `.git`, `data`,
 `.npmrc` or `.netrc` component are refused from the tree listing; their content is never read or
 sent.
-Nothing else in the repository is sent. It then checks that snapshot (at most 128 MiB) with the
+Nothing else in the repository is sent, the host refuses any other file name, and `dry-run`
+lists every file that `apply` would send. It then checks that snapshot (at most 128 MiB) with the
 host's own rules: no `.env*`, `secrets` or `.git` path component, no links, and the lockfile
 allowlist below. `dry-run` stops there and prints the plan, including every git source. `apply`
 sends the snapshot and the host script from the release over the operator SSH alias, as
@@ -87,9 +90,11 @@ the build account the script:
    build mount, so a later revision keeps the earlier ones working. It is written as
    `prewarm-state.pending.json` before activation and renamed after it, both with the SHA-256 of
    the config they belong to; the next run compares the live config with both and refuses if it
-   matches neither. Vendored git packages and ONNX Runtime are copied beside the live directory
-   and swapped in by rename; a run killed between the two renames is repaired by the next run
-   before anything else in that directory changes.
+   matches neither. Vendored git packages and ONNX Runtime directories
+   and are immutable once published: a vendored package is fixed by its commit and an ONNX
+   Runtime copy by its archive hash, so an existing one is never replaced. A new one is copied
+   under a hidden name and published with a single rename; leftovers of a killed copy are removed
+   at the next run.
 
 One Cargo config serves every worktree of the project, and nothing checks it again when a build
 starts. So nothing in it may be right for one revision and wrong for another:
@@ -146,7 +151,10 @@ and a leftover from a killed run is removed at the next start.
 - The offline proof is `cargo fetch`, which runs no build script, so linking ONNX Runtime is first
   exercised by the project's own build.
 - Downloads are capped at 128 MiB per file (1 GiB for ONNX Runtime) and 3 GiB per run, checked
-  while curl runs, and the free-space reserve is checked before staging and before the npm proof.
+  while curl runs, and the free-space reserve is checked before staging and before `npm cache add`.
+  The npm proof unpacks `node_modules` into a 3 GiB tmpfs, never onto the build volume.
+- ONNX Runtime support reads the `dist.txt` layout of ort-sys `2.0.0-rc.12`; other versions are
+  refused at `dry-run` until a reviewed change adds them.
   A container whose removal cannot be confirmed keeps the build slots held for up to five minutes
   of retries, then stops the run with an error that asks for operator cleanup.
 - Projects with other registries, npm workspaces or linked packages are refused. Extend the

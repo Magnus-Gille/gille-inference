@@ -58,7 +58,7 @@ done
 # m5 build client. Blobs are read raw (no smudge/LFS filters, no export-subst).
 pgit() {
   env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-    GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 LC_ALL=C \
+    GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL= LC_ALL=C \
     git --no-replace-objects -c core.fsmonitor=false -C "$project_root" "$@"
 }
 project_root=$(cd -- "$checkout" && pwd -P) || fail 'project checkout not found.'
@@ -73,9 +73,9 @@ scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 chmod 700 "$scratch"
 mkdir -p "$scratch/payload/scripts"
-# Only what the prewarm needs leaves this machine: each Cargo workspace root's subtree, the
-# Cargo.toml of each of its ancestors (so the host sees an enclosing workspace), the root toolchain
-# file, and the two npm lock files per npm directory. Built from the exact revision's tree. A
+# Only what the prewarm needs leaves this machine: Cargo.toml, Cargo.lock and *.rs files from each
+# Cargo workspace root's subtree, the Cargo.toml of each ancestor (so the host sees an enclosing
+# workspace), the root toolchain file, and the two npm lock files per npm directory. Built from the exact revision's tree. A
 # project .cargo/config* or .npmrc is refused from tree metadata alone; its content is never read.
 pgit ls-tree -r -z --full-tree "$project_sha" > "$scratch/tree"
 "$python" -I - "$project_root" "$scratch/tree" "$scratch/payload/source.tar" "${options[@]}" <<'PY' || fail 'could not build the minimal project snapshot.'
@@ -104,7 +104,10 @@ for record in open(tree, 'rb').read().split(b'\0'):
     if any(path in (a + '.cargo/config', a + '.cargo/config.toml') for a in ancestors) or \
             (name == '.npmrc' and directory in npmrc_dirs):
         sys.exit(f'refusing {path}: project Cargo/npm settings could change sources; not supported')
-    selected = (any(path.startswith(root) for root in cargo_roots)
+    # Inside a Cargo subtree only what Cargo reads to resolve and fetch is sent: manifests, the
+    # lock and Rust sources (target discovery). Keystores, data, assets and the rest stay here.
+    cargo_file = name in ('Cargo.toml', 'Cargo.lock') or name.endswith('.rs')
+    selected = (any(path.startswith(root) for root in cargo_roots) and cargo_file
                 or path in ('rust-toolchain.toml', 'rust-toolchain')
                 or (name == 'Cargo.toml' and directory in ancestors)
                 or any(path in (d + 'package.json', d + 'package-lock.json') for d in npm_dirs))
@@ -120,7 +123,7 @@ for record in open(tree, 'rb').read().split(b'\0'):
     wanted.append((path, blob, mode))
 env = {'PATH': os.environ['PATH'], 'HOME': '/nonexistent', 'GIT_CONFIG_NOSYSTEM': '1',
        'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_TERMINAL_PROMPT': '0', 'LC_ALL': 'C',
-       'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_NO_LAZY_FETCH': '1'}
+       'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_NO_LAZY_FETCH': '1', 'GIT_ALLOW_PROTOCOL': ''}
 git = ['git', '--no-replace-objects', '-c', 'core.fsmonitor=false', '-C', root]
 sizes = subprocess.run([*git, 'cat-file', '--batch-check=%(objectsize)'],
                        input=''.join(b + '\n' for _, b, _ in wanted).encode(),
@@ -153,6 +156,8 @@ printf '%s\n' "$release" > "$scratch/payload/.prewarm-release"
 # .env* or secrets/, links, lockfile allowlist) before anything leaves this machine.
 "$python" -I "$scratch/payload/$host_script" check --archive "$scratch/payload/source.tar" "${options[@]}" ||
   fail 'the project snapshot or its lockfiles are refused; nothing was sent.'
+printf 'Snapshot files (only these leave this machine):\n'
+tar -tf "$scratch/payload/source.tar" | sed 's/^/  /'
 printf 'Plan: %s prewarm of repository cache %s at project revision %s (%s bytes) with release %s on %s.\n' \
   "$mode" "$repo_id" "$project_sha" "$size" "$release" "$host"
 [[ $mode == apply ]] || exit 0

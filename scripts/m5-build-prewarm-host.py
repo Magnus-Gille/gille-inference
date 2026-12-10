@@ -182,6 +182,7 @@ def workspace_root(source, manifest):
 
 # ort features that keep ort-sys on the `none` (CPU) artifact this prewarm fetches. Anything else,
 # such as an execution provider (cuda, webgpu, ...), selects another archive and is refused.
+ORT_SYS_SUPPORTED = ('2.0.0-rc.12',)
 ORT_FEATURES = re.compile(r'std|ndarray|half|num-complex|tracing|download-binaries|copy-dylibs|fetch-models'
                           r'|preload-dylibs|tls-[a-z-]+|api-[0-9]+')
 
@@ -338,6 +339,9 @@ def check_tree(source, args):
     found = sorted(key for key in plan['crates'] if key[0] == 'ort-sys')
     plan['ort_sys'] = [version for _, version in found]
     if args.ort_target:
+        if [v for _, v in found if v not in ORT_SYS_SUPPORTED]:
+            raise Refused('ort-sys ' + ', '.join(v for _, v in found) + ' is not supported; this prewarm reads the '
+                          'dist.txt layout of ' + ', '.join(ORT_SYS_SUPPORTED) + '.')
         unsupported = sorted(f for f in ort_features(source) if not ORT_FEATURES.fullmatch(f))
         if unsupported:
             raise Refused('ort features outside the CPU artifact this prewarm serves: ' + ', '.join(unsupported))
@@ -352,6 +356,7 @@ def check_tree(source, args):
 
 # ---------------------------------------------------------------- archives
 
+SNAPSHOT_FILE = re.compile(r'Cargo\.toml|Cargo\.lock|[^/]+\.rs|rust-toolchain(?:\.toml)?|package(?:-lock)?\.json')
 PROTECTED = ('secrets', '.git', 'data', '.npmrc', '.netrc')
 
 
@@ -376,6 +381,8 @@ def extract_snapshot(stream, destination):
                 raise Refused(f'Unsafe snapshot member: {member.name!r}')
             if forbidden(parts):
                 raise Refused('Snapshot contains a forbidden path (.env*, secrets, .git, data, .npmrc or .netrc).')
+            if member.isfile() and not SNAPSHOT_FILE.fullmatch(parts[-1]):
+                raise Refused(f'Snapshot file {name!r} is not a manifest, lock, toolchain or Rust source.')
             member.mode = 0o700 if member.isdir() or member.mode & 0o111 else 0o600
             members.append(member)
         archive.extractall(destination, members=members, filter='data')
@@ -731,7 +738,8 @@ def reconcile(runner, stage, cache, args, state_path, state, pending_path):
     if any(kinds.get(name + '.prev') and digests.get(name + '.prev') != digests.get(name) for name in unmanaged):
         raise Refused('The cache has both an unmanaged Cargo config and an earlier .prev backup; '
                       'resolve them by hand first.')
-    live = digests.get('config.toml') if current['config.toml'] == 'managed' else None
+    # Cargo prefers a legacy `config` over `config.toml`, so the managed file is live only alone.
+    live = digests.get('config.toml') if current['config.toml'] == 'managed' and not current['config'] else None
     if pending_path.exists() or pending_path.is_symlink():
         pending = load_state(pending_path)
         if live and live == pending.get('config_sha256'):
@@ -809,36 +817,30 @@ if registry.is_dir():
             lines = versions(target.read_bytes().decode('utf8', 'replace'))
         lines.update(versions(index.read_text()))
         replace_file(target, ''.join(lines[v] + '\n' for v in sorted(lines)).encode())
-# First put back every live directory a killed run left renamed aside, not only the ones this
-# run stages, so whatever the active config points to exists again.
-for pattern in ('vendor-git/*/.*.prewarm-old', 'native/.*.prewarm-old'):
-    for old in cache.glob(pattern):
-        live = old.parent / old.name[1:-len('.prewarm-old')]
-        if old.is_dir() and not old.is_symlink() and not (live.exists() or live.is_symlink()):
-            os.replace(old, live)
+# Published directories are immutable: a vendored package is fixed by its commit and an ONNX
+# Runtime copy by its archive hash, so an existing one is kept and never swapped. A new one is
+# copied under a hidden name and published with one rename. Leftovers of a killed copy go first,
+# since Cargo scans every entry of a directory source.
+for pattern in ('vendor-git/*/.*', 'native/.*'):
+    for leftover in cache.glob(pattern):
+        drop(leftover)
 entries = []
 for kind, depth in (('vendor-git', '*/*'), ('native', '*')):
     entries += sorted((stage / kind).glob(depth)) if (stage / kind).is_dir() else []
-for entry in entries:  # per package for vendor-git, so other packages of the same commit stay
+for entry in entries:
     target = cache / entry.relative_to(stage)
     for parent in reversed(target.relative_to(cache).parents[:-1]):
         if (cache / parent).is_symlink() or ((cache / parent).exists() and not (cache / parent).is_dir()):
             drop(cache / parent)
     target.parent.mkdir(parents=True, exist_ok=True)
-    # Copy beside the live directory and swap with two renames, so an interrupted or full copy
-    # leaves what the active config points to intact.
-    fresh, old = target.parent / ('.' + target.name + '.prewarm-new'), target.parent / ('.' + target.name + '.prewarm-old')
-    drop(fresh)
-    if old.is_dir() and not old.is_symlink() and not (target.exists() or target.is_symlink()):
-        os.replace(old, target)  # a run killed between the two renames: put the live copy back first
-    drop(old)
+    if target.is_dir() and not target.is_symlink():
+        continue
+    drop(target)
+    fresh = target.parent / ('.' + target.name + '.prewarm-new')
     shutil.copytree(entry, fresh)
-    if target.exists() or target.is_symlink():
-        os.replace(target, old)
     os.replace(fresh, target)
-    drop(old)
 for rev in (stage / 'vendor-git').glob('*') if (stage / 'vendor-git').is_dir() else []:
-    for child in (cache / 'vendor-git' / rev.name).iterdir():  # Cargo scans every entry of a directory source
+    for child in (cache / 'vendor-git' / rev.name).iterdir():
         if child.is_symlink() or not child.is_dir():
             drop(child)
 print(json.dumps({'event': 'merged'}))
@@ -889,7 +891,7 @@ class Runner:
         self.running = None
         self.child = None
 
-    def command(self, name, *, network, mounts, env, workdir, argv):
+    def command(self, name, *, network, mounts, env, workdir, argv, tmpfs=()):
         command = [PODMAN, 'run', '--name', name, '--rm', '--pull=never',
                    # network=None keeps rootless Podman's default user-mode network (outbound only,
                    # no host network namespace, no published ports). Only curl runs there.
@@ -900,6 +902,8 @@ class Runner:
                    '--tmpfs', '/tmp:rw,nosuid,nodev,size=512m', '--workdir=' + workdir]
         for src, dst, mode in mounts:
             command += ['--mount', f'type=bind,src={src},dst={dst},{mode}']
+        for spec in tmpfs:
+            command += ['--tmpfs', spec]
         base = {'HOME': '/tmp/home', 'CARGO_HOME': '/tmp/no-cargo-home', 'RUSTUP_AUTO_INSTALL': '0',
                 'CARGO_NET_OFFLINE': 'true', 'npm_config_offline': 'true',
                 'npm_config_cache': '/tmp/no-npm-cache', 'npm_config_userconfig': '/dev/null',
@@ -1010,9 +1014,11 @@ def proof_cargo_spec(source, cache, proof_home, manifest, channel):
 
 
 def proof_npm_spec(work, cache):
-    return dict(network='none', mounts=[(work, '/work', 'rw'), (cache, '/cache', 'rw')],
-                env={'npm_config_cache': '/cache/npm'}, workdir='/work',
-                argv=['npm', 'ci', '--offline', '--ignore-scripts', '--no-audit', '--no-fund'])
+    # node_modules goes to a size-capped tmpfs, never to the build volume.
+    return dict(network='none', mounts=[(work, '/src', 'ro'), (cache, '/cache', 'rw')],
+                tmpfs=['/work:rw,nosuid,nodev,size=3g'], env={'npm_config_cache': '/cache/npm'}, workdir='/work',
+                argv=['sh', '-c', 'cp /src/package.json /src/package-lock.json /work/ && '
+                      'exec npm ci --offline --ignore-scripts --no-audit --no-fund'])
 
 
 # ---------------------------------------------------------------- modes
@@ -1181,6 +1187,7 @@ def build_account(args, image):
         if args.cargo_manifest:
             runner.run('add to the repository cache (inactive until activation)', **merge_spec(stage, cache))
         if npm_files:
+            ensure_room(2 * tree_size(stage / 'npm'))  # cacache stores the tarballs; temp files go to /tmp
             runner.run(f'npm cache add {len(npm_files)} tarballs', **npm_add_spec(stage, cache, npm_files))
         for index, manifest in enumerate(args.cargo_manifest):
             proof_home = scratch / f'cargo-proof-{index}'
@@ -1188,9 +1195,6 @@ def build_account(args, image):
             shutil.copyfile(stage / 'cargo-config.toml', proof_home / 'config.toml')
             runner.run(f'offline proof: cargo fetch {manifest}',
                        **proof_cargo_spec(source, cache, proof_home, manifest, channel))
-        if args.npm_dir:
-            # node_modules of the proof: unpacked tarballs, budgeted at four times their size.
-            ensure_room(4 * tree_size(stage / 'npm') * len(args.npm_dir))
         for index, directory in enumerate(args.npm_dir):
             work = scratch / f'npm-proof-{index}'
             work.mkdir(mode=0o700)
@@ -1221,7 +1225,10 @@ def build_account(args, image):
                     runner.stop()
                     break
                 except Refused as exc:
-                    log('cleanup_retry', attempt=attempt, reason=str(exc))
+                    try:  # the operator's channel may be gone; removal must go on regardless
+                        log('cleanup_retry', attempt=attempt, reason=str(exc))
+                    except OSError:
+                        pass
                     if attempt == 19:
                         raise
                     time.sleep(15)

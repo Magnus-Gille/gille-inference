@@ -68,29 +68,23 @@ describe('M5 build-cache prewarm (INFER-572)', () => {
       expect(ok.stdout).toContain('"event": "checked"');
       expect(ok.stdout).toMatch(/Plan: dry-run prewarm of repository cache [0-9a-f]{64} /);
 
-      writeFileSync(join(project, 'data.txt'), 'not needed by the prewarm');
-      writeFileSync(join(project, 'src-tauri/.env.local'), 'TOKEN=x');
-      git(project, 'add', '-f', 'data.txt', 'src-tauri/.env.local');
-      git(project, 'commit', '--quiet', '-m', 'secret');
-      const leaked = spawnSync('bash', ['scripts/m5-build-prewarm.sh', 'dry-run', release, project,
-        git(project, 'rev-parse', 'HEAD'), '--cargo-manifest', 'src-tauri/Cargo.toml', '--npm-dir', '.'],
-        { cwd: tool, encoding: 'utf8', env });
-      expect(leaked.status).toBe(1);
-      expect(leaked.stderr).toContain('forbidden path');
-      expect(leaked.stderr).toContain('nothing was sent');
-      git(project, 'rm', '--quiet', 'src-tauri/.env.local');
+      expect(ok.stdout).toContain('  src-tauri/Cargo.lock');
 
-      // Protected paths anywhere in a sent Cargo subtree are refused from the tree listing too.
+      // Inside a Cargo subtree only manifests, locks and Rust sources are sent; secrets, keystores
+      // and data are never read, and the dry-run lists exactly what would leave the machine.
       mkdirSync(join(project, 'src-tauri/data'));
       writeFileSync(join(project, 'src-tauri/data/owner.db'), 'private');
-      git(project, 'add', '-f', 'src-tauri/data/owner.db');
-      git(project, 'commit', '--quiet', '-m', 'data');
-      const data = spawnSync('bash', ['scripts/m5-build-prewarm.sh', 'dry-run', release, project,
-        git(project, 'rev-parse', 'HEAD'), '--cargo-manifest', 'src-tauri/Cargo.toml'],
+      writeFileSync(join(project, 'src-tauri/.env.local'), 'TOKEN=x');
+      writeFileSync(join(project, 'src-tauri/release.p12'), 'keystore');
+      git(project, 'add', '-f', 'src-tauri/data/owner.db', 'src-tauri/.env.local', 'src-tauri/release.p12');
+      git(project, 'commit', '--quiet', '-m', 'private files');
+      const skipped = spawnSync('bash', ['scripts/m5-build-prewarm.sh', 'dry-run', release, project,
+        git(project, 'rev-parse', 'HEAD'), '--cargo-manifest', 'src-tauri/Cargo.toml', '--npm-dir', '.'],
         { cwd: tool, encoding: 'utf8', env });
-      expect(data.status).toBe(1);
-      expect(data.stderr).toContain('refusing src-tauri/data/owner.db');
-      git(project, 'rm', '--quiet', 'src-tauri/data/owner.db');
+      expect(skipped.status, skipped.stdout + skipped.stderr).toBe(0);
+      for (const name of ['owner.db', '.env.local', 'release.p12', 'TOKEN']) {
+        expect(skipped.stdout + skipped.stderr).not.toContain(name);
+      }
 
       // A project .npmrc is refused from tree metadata; its content (often a token) is never read.
       writeFileSync(join(project, '.npmrc'), '//registry.npmjs.org/:_authToken=secret\n');
