@@ -206,10 +206,10 @@ export function strictScopeFlag(flags: Record<string, string | boolean>): KeySco
   if (!("scope" in flags)) return undefined;
   const value = flags["scope"];
   if (typeof value !== "string") {
-    throw new Error("keys: --scope requires a value (admin|agent|ask|inference|monitor)");
+    throw new Error("keys: --scope requires a value (admin|agent|ask|inference|monitor|render)");
   }
-  if (value !== "admin" && value !== "agent" && value !== "ask" && value !== "inference" && value !== "monitor") {
-    throw new Error("keys: --scope must be admin|agent|ask|inference|monitor");
+  if (value !== "admin" && value !== "agent" && value !== "ask" && value !== "inference" && value !== "monitor" && value !== "render") {
+    throw new Error("keys: --scope must be admin|agent|ask|inference|monitor|render");
   }
   return value;
 }
@@ -748,7 +748,7 @@ export function cmdKeys(args: ParsedArgs): void {
     const scope = strictScopeFlag(args.flags);
     if (!alias) {
       throw new Error(
-        "usage: keys stage --alias A [--scope admin|agent|ask|inference|monitor] [--overlap S] " +
+        "usage: keys stage --alias A [--scope admin|agent|ask|inference|monitor|render] [--overlap S] " +
         "[--ttl S] [limit overrides]\n" +
         "  Mints a replacement while the current credential remains active for a bounded overlap."
       );
@@ -867,8 +867,11 @@ export function cmdKeys(args: ParsedArgs): void {
       }
       if (args.positional.length > 1) throw new Error("keys revoke --scope takes no alias");
       const scope = strictScopeFlag(args.flags)!;
-      // Bulk revoke exists only as the INFER-450 rollback guard; everything else is by alias.
-      if (scope !== "ask") throw new Error("keys revoke --scope only supports 'ask'; revoke other keys by alias");
+      // Bulk revoke exists only as the rollback guard for scopes an older gateway would read as
+      // `inference` (INFER-450 ask, INFER-562 render); everything else is by alias.
+      if (scope !== "ask" && scope !== "render") {
+        throw new Error("keys revoke --scope only supports 'ask' and 'render'; revoke other keys by alias");
+      }
       const confirm = args.flags["confirm"] === true;
       if (confirm && "dry-run" in args.flags) throw new Error("keys revoke --scope: --confirm and --dry-run are mutually exclusive");
       const result = revokeKeysByScope(scope, { dryRun: !confirm });

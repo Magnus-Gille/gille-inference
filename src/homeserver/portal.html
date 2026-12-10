@@ -211,6 +211,10 @@
       your TPM, daily and credit limits before admission, whatever its base64 size, on top of the
       text and your <span class="badge mono">max_tokens</span> allowance. The charge is reconciled
       to the tokens the model reports.</p>
+    <p><strong>Render jobs:</strong> keys with the separate <span class="badge mono">render</span>
+      scope (issued by the owner per project) can queue CPU render jobs in a sandbox with no network
+      and no GPU, and fetch status, log and result. These keys reach nothing else; no models, no
+      credits. The lane is off unless the owner has enabled it.</p>
     <p>
       <strong>Hardware:</strong> BosGame M5 &#8212; AMD Ryzen AI Max+ 395 &#8220;Strix Halo&#8221;,
       128&nbsp;GB unified LPDDR5X memory shared between CPU and GPU,
@@ -1018,6 +1022,27 @@ curl -fsSL https://inference.example.com/hs -o ~/bin/hs &amp;&amp; chmod +x ~/bi
           <span class="badge mono">GET /v1/models</span> —
           so you can swap it for any OpenAI-compatible SDK at any time.
         </p>
+      </div>
+
+      <hr class="section-divider" />
+
+      <!-- RENDER JOBS -->
+      <div class="docs-section">
+        <h3>Render jobs (render keys only)</h3>
+        <p>
+          A <span class="badge mono">render</span> key queues a job for the sandboxed CPU render
+          runner and reads back only its own jobs. The job spec format (commit, steps, cache, persist,
+          timeout) is in the owner&#8217;s runbook. Off unless the owner has enabled it (then
+          <span class="badge mono">503</span>).
+        </p>
+        <table>
+          <tr><th>Request</th><th>What it does</th></tr>
+          <tr><td><span class="badge mono">POST /v1/render/jobs</span></td><td><span class="badge mono">{"spec": {...}, "patch": "&lt;optional git diff&gt;"}</span> &#8594; <span class="badge mono">202 {"id", "state": "queued"}</span>; 429 when the queue is full</td></tr>
+          <tr><td><span class="badge mono">GET /v1/render/jobs/{id}</span></td><td>Status JSON (queued, accepted, preparing, running, packaging, done, failed, cancelled, rejected)</td></tr>
+          <tr><td><span class="badge mono">GET /v1/render/jobs/{id}/log?offset=N</span></td><td>Up to 1&nbsp;MiB of the log from byte N; the next offset is in <span class="badge mono">X-Log-Next-Offset</span></td></tr>
+          <tr><td><span class="badge mono">POST /v1/render/jobs/{id}/cancel</span></td><td>Cancel a queued or running job (409 once it has ended)</td></tr>
+          <tr><td><span class="badge mono">GET /v1/render/jobs/{id}/result</span></td><td>The result tar (contents of <span class="badge mono">out/</span>) once the job is done or failed</td></tr>
+        </table>
       </div>
 
     </div>

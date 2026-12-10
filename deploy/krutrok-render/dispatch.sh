@@ -60,8 +60,10 @@ MIRROR_SANDBOX=(-p User="$MIRROR_USER" -p Group="$MIRROR_USER" -p ProtectSystem=
 unit_run() {  # $1 unit name, $2 RuntimeMaxSec; the rest: properties, --, command. Waits; pipes.
   local unit=$1 max=$2
   shift 2
+  # A fixed description: without it systemd describes the unit by its command line, which can
+  # carry submitter input (a branch name) into the journal's Started/Finished lines.
   systemd-run --quiet --wait --pipe --collect --service-type=exec --slice="$SLICE" \
-    --unit="$unit" -p RuntimeMaxSec="$max" "$@"
+    --unit="$unit" --description="krutrok-render $unit" -p RuntimeMaxSec="$max" "$@"
 }
 job_unit() {  # $1 unit name suffix, $2 RuntimeMaxSec; the rest: --, command
   local suffix=$1 max=$2
@@ -117,7 +119,9 @@ stopped() {  # end a job that had to stop; a job that filled the disk also loses
   [ "$stop_reason" != cancelled ] || state=cancelled
   finish "$state" "$stop_reason"
   case $stop_reason in
-    *disk*) rm -rf --one-file-system -- "${CACHES:?}/${CACHE_KEY:?}"; log "$id: dropped cache $CACHE_KEY to restore the disk reserve" ;;
+    *disk*) if rm -rf --one-file-system -- "${CACHES:?}/${CACHE_KEY:?}" 2>/dev/null; then
+              log "$id: dropped its cache to restore the disk reserve"
+            else log "$id: cannot drop its cache"; fi ;;
   esac
 }
 
@@ -130,7 +134,8 @@ finish() {  # $1 final state, $2 detail. Cleans the work tree and the spool; kee
   rm -rf -- "${SPOOL:?}/${id:?}"
   drop_incoming cancel
   set_status "$1" "$2" "$result_bytes"
-  log "$id: $1 $2"
+  # The detail may carry submitter input (branch names); it stays in the job's status only.
+  log "$id: $1"
 }
 phase_guard() {  # before the first phase: stop now if the job must stop
   stop_reason=$(guard)
@@ -140,7 +145,7 @@ reject() {  # a job that never started: status only. $1 detail, $2 state (defaul
   set_status "${2:-rejected}" "$1"
   rm -rf -- "${SPOOL:?}/${id:?}"
   drop_incoming json patch cancel
-  log "$id: rejected: $1"
+  log "$id: ${2:-rejected}"
 }
 
 run_job() {
@@ -198,8 +203,11 @@ run_job() {
   [ -z "$stop_reason" ] || { stopped; return; }
   commit=$(cat "$SPOOL/$id/commit")
   set_status preparing "unpacking $commit"
-  install -d -o "$JOB_USER" -g "$JOB_USER" -m 0700 "$CACHES/$CACHE_KEY"
-  touch "$CACHES/$CACHE_KEY"
+  # Errors here would name the cache (caller-chosen) in the journal: keep them out of it.
+  if ! { install -d -o "$JOB_USER" -g "$JOB_USER" -m 0700 "$CACHES/$CACHE_KEY" && touch "$CACHES/$CACHE_KEY"; } 2>/dev/null; then
+    finish failed "cannot prepare the cache"
+    return
+  fi
   if ! guarded phase_unpack; then
     [ -n "$stop_reason" ] || { finish failed "cannot unpack $commit (larger than $SRC_MAX bytes or unreadable)"; return; }
   fi
@@ -300,7 +308,7 @@ prune() {  # finished jobs after KEEP_HOURS, stale incoming files, the oldest ca
   find "$CACHES" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %f\n' | sort -n | cut -d' ' -f2- \
     | while IFS= read -r d; do
         if [ "$extra" -gt 0 ] || [ "$(du -sxk "$CACHES" | cut -f1)" -gt "$CACHE_MAX_KB" ]; then
-          rm -rf --one-file-system -- "${CACHES:?}/${d:?}"
+          rm -rf --one-file-system -- "${CACHES:?}/${d:?}" 2>/dev/null || log "prune: cannot remove a cache"
           extra=$((extra - 1))
         fi
       done

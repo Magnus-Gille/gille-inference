@@ -20,6 +20,12 @@ readonly LLAMA_GPU_CARD_DEVICE="${LLAMA_GPU_CARD_DEVICE:-/dev/dri/card0}"
 readonly LLAMA_ROCM_DROPIN="/etc/systemd/system/llama-swap.service.d/60-systemone-rocm.conf"
 readonly LLAMA_ROCM_TEMPLATE="$(dirname "${BASH_SOURCE[0]}")/../deploy/systemd/llama-swap-rocm-device.conf"
 readonly GATEWAY_ISOLATION_MARKER="$ROOT/gateway/isolation-marker"
+# INFER-562: optional krutrok render lane. Installed only by deploy/krutrok-render/install.sh
+# gateway-lane on; verify accepts it only byte-identical to the reviewed template.
+readonly GATEWAY_RENDER_DROPIN="/etc/systemd/system/home-gateway.service.d/70-krutrok-render.conf"
+readonly GATEWAY_RENDER_TEMPLATE="$(dirname "${BASH_SOURCE[0]}")/../deploy/krutrok-render/gateway-lane.conf"
+readonly GATEWAY_RENDER_GROUP="krutrok-render"
+readonly GATEWAY_RENDER_QUEUE="-/var/lib/krutrok-render/incoming"
 APPLY_BACKUP=""
 APPLY_SERVICE=""
 APPLY_BACKUP_REPORTED=0
@@ -464,6 +470,49 @@ reviewed_llama_rocm_dropin() {
   cmp -s "$template" "$dropin" || die "llama-swap ROCm drop-in differs from the reviewed template"
   paths="$(show_value "$unit" DropInPaths)"
   [[ " $paths " == *" $dropin "* ]] || die "llama-swap ROCm drop-in is not loaded by systemd"
+}
+# INFER-562: the krutrok render lane is optional. Without its drop-in the gateway must carry neither
+# the group nor the queue path; with it, only the byte-identical reviewed drop-in, loaded by systemd.
+require_gateway_render_lane() {
+  local unit="$1" dropin="${2:-$GATEWAY_RENDER_DROPIN}" template="${3:-$GATEWAY_RENDER_TEMPLATE}" paths entry gid members want_group=0
+  if [ -e "$dropin" ] || [ -L "$dropin" ]; then want_group=1; fi
+  # The group is granted to the gateway unit only, never through /etc/group membership.
+  if entry="$(getent group "$GATEWAY_RENDER_GROUP")"; then
+    IFS=: read -r _ _ gid members <<<"$entry"
+    [ -z "$members" ] || die "$GATEWAY_RENDER_GROUP has members in /etc/group"
+    [ -z "$(getent passwd | awk -F: -v g="$gid" '$4 == g { print $1 }')" ] \
+      || die "$GATEWAY_RENDER_GROUP is an account's primary group"
+  else
+    gid=""
+    [ "$want_group" = 0 ] || die "render-lane drop-in names a missing group"
+  fi
+  if [ "$want_group" = 0 ]; then
+    ! show_has_token "$unit" SupplementaryGroups "$GATEWAY_RENDER_GROUP" || die "$unit carries the render-lane group without its reviewed drop-in"
+    require_show_exact_set "$unit" ReadWritePaths "$ROOT/gateway/data"
+  else
+    [ -f "$dropin" ] && [ ! -L "$dropin" ] || die "render-lane drop-in is not a regular file"
+    require_owner_group "$dropin" root root
+    require_mode "$dropin" 644
+    cmp -s "$template" "$dropin" || die "render-lane drop-in differs from the reviewed template"
+    paths="$(show_value "$unit" DropInPaths)"
+    [[ " $paths " == *" $dropin "* ]] || die "render-lane drop-in is not loaded by systemd"
+    require_show_exact_set "$unit" SupplementaryGroups "$GATEWAY_RENDER_GROUP"
+    require_show_exact_set "$unit" ReadWritePaths "$ROOT/gateway/data" "$GATEWAY_RENDER_QUEUE"
+  fi
+  # The running process, not only the unit file: a gateway not restarted since gateway-lane
+  # on|off still holds the previous grant.
+  require_gateway_process_render_group "$unit" "$want_group" "$gid"
+}
+process_groups() {  # supplementary GIDs of a running process
+  awk '$1 == "Groups:" { $1 = ""; print }' "/proc/$1/status"
+}
+require_gateway_process_render_group() {
+  local unit="$1" want="$2" gid="$3" pid groups has=0
+  pid="$(show_value "$unit" MainPID)"
+  [ -n "$pid" ] && [ "$pid" != 0 ] || return 0   # not running: nothing holds a grant
+  groups="$(process_groups "$pid")" || die "cannot read the gateway's groups"
+  if [ -n "$gid" ] && [[ " $groups " == *" $gid "* ]]; then has=1; fi
+  [ "$has" = "$want" ] || die "the running gateway does not match the render-lane drop-in; restart it through an approved deploy"
 }
 require_llama_device_allow() {
   local unit="$1"
@@ -1398,7 +1447,7 @@ verify() {
         require_show_exact_set "$unit" BindReadOnlyPaths "$GATEWAY_TREE"
       fi
       require_show_exact_set "$unit" BindPaths "$ROOT/gateway/data:$GATEWAY_DATA"
-      require_show_exact_set "$unit" ReadWritePaths "$ROOT/gateway/data"
+      require_gateway_render_lane "$unit"
       require_show_exact_set "$unit" InaccessiblePaths "-$GATEWAY_TREE/.claude" "-$GATEWAY_TREE/.codex" "-$GATEWAY_TREE/.ssh" "-$GATEWAY_TREE/.git" "-$GATEWAY_TREE/.pi-code-loop"
       if gateway_codeloop_enabled; then
         local home uid user_unit
@@ -1584,6 +1633,11 @@ rollback() {
   fi
   [ -n "$backup" ] || die "no recorded backup found for $service"
   [ -f "$backup/unit.before.txt" ] || die "backup is incomplete: $backup"
+  # INFER-562: the render lane is reviewed only for the isolated identity; it must not survive
+  # into a legacy gateway running as magnus.
+  if [ "$service" = gateway ] && { [ -e "$GATEWAY_RENDER_DROPIN" ] || [ -L "$GATEWAY_RENDER_DROPIN" ]; }; then
+    die "disable the krutrok render lane first (deploy/krutrok-render/install.sh gateway-lane off)"
+  fi
   if [ -e "$backup/rollback-pending-manager" ] || [ -L "$backup/rollback-pending-manager" ]; then
     [ "$service" = gateway ] && [ -f "$backup/rollback-pending-manager" ] && [ ! -L "$backup/rollback-pending-manager" ] \
       || die "rollback pending marker is unsafe or belongs to another service"

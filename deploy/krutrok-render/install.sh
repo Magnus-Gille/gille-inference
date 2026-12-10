@@ -6,6 +6,8 @@
 #   sudo KRUTROK_REPO_URL=... bash deploy/krutrok-render/install.sh install
 #   sudo bash deploy/krutrok-render/install.sh verify      # re-run the sandbox self-test
 #   sudo bash deploy/krutrok-render/install.sh remove      # stop and remove everything it added
+#   sudo bash deploy/krutrok-render/install.sh gateway-lane on|off   # let the gateway (step 2)
+#                                  submit jobs and read results, or take that away again
 #
 # What runs where:
 #   krutrok-render-dispatch.path   starts the dispatcher (root) within a second of a job spec
@@ -16,10 +18,14 @@
 #   krutrok-mirror (system user)   keeps a mirror of the krutrok repo; internet only
 #   krutrok-job (system user)      runs the job: no network, no devices (no GPU), no home
 #                                  directories, read-only system, only its cache writable
-#   krutrok-render (group)         may submit jobs and read results; no members in step 1
+#   krutrok-render (group)         may submit jobs and read results; never has members in
+#                                  /etc/group. `gateway-lane on` gives it to home-gateway.service
+#                                  only, as a supplementary group in a reviewed drop-in, together
+#                                  with write access to the queue directory alone
 #   /opt/krutrok-render            root-owned toolchain: Godot 4.7.2 with export templates,
 #                                  CPython 3.13 with bpy 5.3.1, numpy, scipy, Pillow (pinned hashes)
-# Nothing here touches the gateway, the models, the GPU, the krutrok account or Claude settings.
+# Nothing here touches the models, the GPU, the krutrok account or Claude settings. Only
+# `gateway-lane on|off` touches the gateway, and only through its own drop-in (no restart).
 #
 # KRUTROK_RENDER_PREFIX relocates every installed path; it exists only for the regression test.
 set -euo pipefail
@@ -35,6 +41,7 @@ CLIENT=$P/usr/local/bin/krutrok-render
 STATE=$P/var/lib/krutrok-render
 OPT=$P/opt/krutrok-render
 UNIT_DIR=$P/etc/systemd/system
+GATEWAY_DROPIN=$UNIT_DIR/home-gateway.service.d/70-krutrok-render.conf
 # Not krutrok-render.slice: a dash nests a slice, and krutrok.slice (interactive sessions) is
 # stopped by the krutrok-egress watchdog.
 SLICE=krrender.slice
@@ -331,7 +338,7 @@ write_files() {
   [ -e "$STATE/lock" ] || install -o root -g root -m 0600 /dev/null "$STATE/lock"
 }
 
-case $cmd in toolchain|install|verify|remove) ;; *) die "usage: install.sh toolchain|install|verify|remove" ;; esac
+case $cmd in toolchain|install|verify|remove|gateway-lane) ;; *) die "usage: install.sh toolchain|install|verify|remove|gateway-lane on|off" ;; esac
 [ "$(id -u)" = 0 ] || die "run as root: sudo bash deploy/krutrok-render/install.sh $cmd"
 
 # Serialize maintenance across upgrades and removals, including on an empty installation.
@@ -346,7 +353,7 @@ check_submission_group() {
   IFS=: read -r _ _ gid members <<<"$entry"
   [[ $gid =~ ^[0-9]+$ ]] || die "the submission group has an invalid GID"
   primary=$(getent passwd | awk -F: -v gid="$gid" '$4 == gid { print $1 }')
-  [ -z "$members" ] && [ -z "$primary" ] || die "$GROUP must be empty until the gateway lane is approved"
+  [ -z "$members" ] && [ -z "$primary" ] || die "$GROUP must have no members (the gateway gets it only through its reviewed drop-in)"
 }
 
 close_admission() {
@@ -430,7 +437,46 @@ verify)
   rm -rf -- "${OPT:?}.old"
   echo "render runner OK"
   ;;
+gateway-lane)
+  case ${2:-} in
+  on)
+    [ -f "$ETC/verified" ] || die "the runner is not installed and verified; run install or verify first"
+    # The grant is reviewed only for the isolated gateway identity (scripts/service-isolation.sh).
+    [ "$(systemctl show -p User --value home-gateway.service)" = gille-gateway ] \
+      || die "the gateway does not run isolated as gille-gateway; the render lane is not allowed"
+    # Remote submitters need this release's dispatcher (journal without submitter content).
+    for f in dispatch.sh:"$DISPATCH" job.py:"$LIB/job.py" sandbox.sh:"$LIB/sandbox.sh" mirror.sh:"$LIB/mirror.sh" step.py:"$LIB/step.py"; do
+      cmp -s "$HERE/${f%%:*}" "${f#*:}" || die "the installed ${f%%:*} is not this checkout's; run install from it first"
+    done
+    check_submission_group
+    install -d -o root -g root -m 0755 "$(dirname "$GATEWAY_DROPIN")"
+    tmp=$(mktemp "$GATEWAY_DROPIN.XXXXXXXX")
+    install -o root -g root -m 0644 "$HERE/gateway-lane.conf" "$tmp"
+    mv -fT -- "$tmp" "$GATEWAY_DROPIN"
+    systemctl daemon-reload
+    echo "gateway lane drop-in installed. It takes effect at the next gateway restart (an approved"
+    echo "deploy), together with HOMESERVER_RENDER_JOBS=on in the gateway environment."
+    ;;
+  off)
+    rm -f -- "${GATEWAY_DROPIN:?}"
+    systemctl daemon-reload
+    echo "gateway lane drop-in removed. Restart the gateway (approved deploy) to drop the group."
+    ;;
+  *) die "usage: install.sh gateway-lane on|off" ;;
+  esac
+  ;;
 remove)
+  # The gateway unit names the group: deleting it first would stop the gateway from starting.
+  [ ! -e "$GATEWAY_DROPIN" ] || die "run gateway-lane off and restart the gateway first"
+  # ... and the running gateway must have dropped the group, or its GID could be reused.
+  if gid=$(getent group "$GROUP" | cut -d: -f3) && [ -n "$gid" ]; then
+    pid=$(systemctl show -p MainPID --value home-gateway.service) || die "cannot read the gateway's state"
+    [[ $pid =~ ^[0-9]+$ ]] || die "cannot read the gateway's main PID"
+    if [ "$pid" != 0 ]; then
+      groups=$(awk '$1 == "Groups:" { $1 = ""; print }' "/proc/$pid/status") || die "cannot read the gateway's groups"
+      [[ " $groups " != *" $gid "* ]] || die "the running gateway still holds $GROUP; restart it through an approved deploy first"
+    fi
+  fi
   close_admission
   if [ -e "$UNIT_DIR/krutrok-render-dispatch.service" ]; then
     systemctl disable --now krutrok-render-dispatch.service
