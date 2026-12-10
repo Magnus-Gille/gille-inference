@@ -35,8 +35,10 @@ uses the same cache. It builds a minimal snapshot from the exact revision's Git 
 run without system or global config, replacement objects or lazy fetches, and blobs read raw (no
 smudge filters): each named Cargo workspace root's subtree, the `Cargo.toml` of each of its
 ancestor directories, the root `rust-toolchain.toml`, and `package.json` plus `package-lock.json`
-for each npm directory. A `.cargo/config*` in the root or an ancestor, or an `.npmrc` in the root
-or an npm directory, is refused from the tree listing; its content is never read or sent.
+for each npm directory. A `.cargo/config*` in the root or an ancestor, an `.npmrc` in the root
+or an npm directory, and any path in the selection with a `.env*`, `secrets`, `.git`, `data`,
+`.npmrc` or `.netrc` component are refused from the tree listing; their content is never read or
+sent.
 Nothing else in the repository is sent. It then checks that snapshot (at most 128 MiB) with the
 host's own rules: no `.env*`, `secrets` or `.git` path component, no links, and the lockfile
 allowlist below. `dry-run` stops there and prints the plan, including every git source. `apply`
@@ -81,8 +83,13 @@ the build account the script:
    source prewarmed so far with the local copies and sets `ORT_LIB_LOCATION`. The new file is
    written before a legacy `cargo/config` is removed. The list of git sources and the ONNX Runtime
    location (version and target) is kept in `prewarm-state.json` beside the cache, outside every
-   build mount, so a later revision keeps the earlier ones working. The state is saved after the
-   proof and before activation; it only records content that is merged and proven.
+   build mount, so a later revision keeps the earlier ones working. It is written as
+   `prewarm-state.pending.json` before activation and renamed after it, both with the SHA-256 of
+   the config they belong to; the next run compares the live config with both and refuses if it
+   matches neither. Activation also removes `cargo/registry/src` and `cargo/registry/cache`, which
+   Cargo does not re-verify, so builds unpack again from the verified local registry. Vendored git
+   packages and ONNX Runtime are copied beside the live directory and swapped in by rename, so an
+   interrupted run leaves what the active config points to intact.
 
 Before anything is downloaded, step 2 also refuses what would make the shared config wrong for
 another revision, unless the owner passes the matching override after review:
@@ -95,7 +102,12 @@ another revision, unless the owner passes the matching override after review:
 - an existing unmanaged cache Cargo config: `--replace-cargo-config` keeps it once as
   `config.prev`/`config.toml.prev` (an existing `.prev` is never overwritten; with both present the
   run refuses), and the managed file replaces it. Its settings are not merged, so review it first;
-- a cache Cargo config that is a link, or a managed config without `prewarm-state.json`.
+- a cache Cargo config that is a link, a managed config without `prewarm-state.json`, or a
+  managed config that changed since the last prewarm (follow Undo, then prewarm again).
+
+A git selector is compared the way Cargo compares it: `github.com/Foo/bar.git` and
+`github.com/foo/bar` are the same source. A refusal never echoes the rejected source URL, since
+private URLs can carry credentials and the output is kept as a receipt.
 
 Every step prints one JSON line, with a heartbeat every 30 seconds. Keep the output as the
 receipt in the ticket. A failure at any step leaves the live config as it was (content added in
@@ -107,7 +119,11 @@ and a leftover from a killed run is removed at the next start.
 - After the first prewarm, the project's builds read crates only from the local registry. A
   revision whose lockfile names a crate that was never prewarmed fails offline, as before.
 - A git dependency must be a standalone package in its repository (no workspace inheritance);
-  otherwise the prewarm refuses and names it.
+  otherwise the prewarm refuses and names it. It is vendored from GitHub's archive of the pinned
+  commit, which is not a checkout: no submodules, links dropped, and the repository's
+  `export-ignore`/`export-subst` attributes apply.
+- The prewarm guarantees the bytes it adds. Other content a build wrote into its own cache
+  (for example `vendor-git/` packages of other commits or sccache) is not re-verified.
 - The download container still uses rootless Podman's default outbound network; what it fetches
   is fixed by the URL list, not by an egress filter. curl follows no redirects, and every byte is
   checked against the lockfiles (git tarballs rely on GitHub's TLS and the pinned commit).
@@ -124,7 +140,9 @@ and a leftover from a killed run is removed at the next start.
 
 ## Undo
 
-Restore `cargo/config.toml.prev` as `cargo/config.toml` in the repository cache (or delete the
-managed file if there was no `.prev`) and delete `prewarm-state.json` beside the cache.
+While no build runs: in the repository cache delete the managed `cargo/config.toml`, then rename
+each backup that exists back to its original name (`cargo/config.toml.prev` to
+`cargo/config.toml`, `cargo/config.prev` to `cargo/config`). Delete `prewarm-state.json` and
+`prewarm-state.pending.json` beside the cache.
 `local-registry/`, `vendor-git/` and `native/` then sit unused; removing them, or a whole
 repository cache, needs scoped cleanup approval as for other build data.
