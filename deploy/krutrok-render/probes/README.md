@@ -178,9 +178,30 @@ backend model inventory. An enabled image backend is checked with a bounded read
 on its configured literal loopback address. This proves model discovery availability. The GPU
 probe still requires the separate host continuity and isolation checks. Any change in the approved
 inventory or OOM count prevents the supervisor from accepting the retirement acknowledgement.
-The compiled `dist/homeserver/krutrok-probe-operator.js` entry point is for an owner-run Linux
-root session after exact release and evaluation approval. Run only the installed, root-owned
-reviewed build and its locked runtime dependencies. The entry point takes exactly the SHA-256
+Build the standalone operator and Python peer in a fresh detached checkout of the exact reviewed
+source revision, with the lockfile dependencies installed in a disposable build environment
+and no operator credentials.
+Use the repository's pinned esbuild, Node.js 22 or later, and Python 3.11 or later. Set
+`ACCEPTED_SOURCE_SHA` from the reviewed release receipt and `OUTPUT_DIR` to an empty staging
+directory outside the gateway checkout.
+
+```sh
+test "$(git rev-parse HEAD)" = "${ACCEPTED_SOURCE_SHA:?}" &&
+  test -z "$(git status --porcelain --untracked-files=all)" &&
+  npm run build:krutrok-probe-operator -- --outfile="${OUTPUT_DIR:?}/krutrok-probe-operator.mjs" &&
+  python3 -I -S -B scripts/build-krutrok-probe-launcher.py "$OUTPUT_DIR/krutrok-probe.pyz" &&
+  sha256sum package-lock.json "$OUTPUT_DIR/krutrok-probe-operator.mjs" "$OUTPUT_DIR/krutrok-probe.pyz"
+```
+
+The operator embeds its JavaScript dependencies and runs from the staged file. CI builds both
+artifacts outside the checkout and runs each with an empty environment and no arguments. Both
+entry points must load and return usage status 2 before opening an operator packet or socket.
+Record the source revision, lockfile SHA-256 and both artifact digests in the approval evidence.
+Stage the operator separately from the gateway release and verify the installed bytes against
+the approved digests before invocation. The gateway deployment omits build output.
+
+The installed, root-owned `krutrok-probe-operator.mjs` entry point is for an owner-run Linux
+root session after exact release and evaluation approval. The entry point takes exactly the SHA-256
 of `operator.json` as its sole argument. Supply the existing maintenance credential through
 the approved operator environment as `M5_MAINTENANCE_KEY`. The process checks that no proxy or
 Node option overrides are present. It sends its requests only through the dedicated Unix socket

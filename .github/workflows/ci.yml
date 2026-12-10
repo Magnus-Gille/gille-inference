@@ -83,6 +83,26 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Build and load the standalone Krutrök probe artifacts
+        shell: bash
+        run: |
+          bundle_dir=$(mktemp -d "${RUNNER_TEMP:?}/krutrok-probe.XXXXXXXX")
+          trap 'rm -rf -- "$bundle_dir"' EXIT
+          npm run build:krutrok-probe-operator -- --outfile="$bundle_dir/krutrok-probe-operator.mjs"
+          python3 -I -S -B scripts/build-krutrok-probe-launcher.py "$bundle_dir/krutrok-probe.pyz"
+          status=0
+          env -i "$(command -v node)" "$bundle_dir/krutrok-probe-operator.mjs" >"$bundle_dir/operator.log" 2>&1 || status=$?
+          if [ "$status" -ne 2 ] || ! grep -q '^usage: node krutrok-probe-operator\.mjs ' "$bundle_dir/operator.log"; then
+            cat "$bundle_dir/operator.log" >&2
+            exit 1
+          fi
+          status=0
+          env -i "$(command -v python3)" -I -S -B "$bundle_dir/krutrok-probe.pyz" >"$bundle_dir/peer.log" 2>&1 || status=$?
+          if [ "$status" -ne 2 ] || ! grep -q '^usage: krutrok-probe\.pyz ' "$bundle_dir/peer.log"; then
+            cat "$bundle_dir/peer.log" >&2
+            exit 1
+          fi
+
       - name: Gate D fixture verification
         run: GATE_D_STRICT_PIN=1 bash gate-d/verify-fixtures.sh
 

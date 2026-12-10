@@ -292,7 +292,7 @@ async function main(): Promise<void> {
   const restore = args[0] === "--restore-quarantined";
   const operatorDigest = args[observe || quarantine || restore ? 1 : 0];
   if (operatorDigest === undefined || args.length !== (quarantine || restore ? 3 : observe ? 2 : 1)) {
-    console.error("usage: node krutrok-probe-operator.js [--observe-recovery] OPERATOR_SHA256"
+    console.error("usage: node krutrok-probe-operator.mjs [--observe-recovery] OPERATOR_SHA256"
       + " | --quarantine-orphan OPERATOR_SHA256 RECOVERY_SHA256"
       + " | --restore-quarantined OPERATOR_SHA256 READINESS_SHA256");
     process.exitCode = 2;
