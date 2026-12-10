@@ -5,20 +5,26 @@ Builds stay offline. This tool is the only networked step, run by the owner as r
 archive staged by scripts/m5-build-prewarm.sh. Root validates the staged payload and the closed
 builder config, then drops to the build account; root never parses project data.
 
-As the build account it:
-1. extracts the project snapshot (regular files/directories only) into a private scratch dir;
-2. checks every lockfile source against a fixed allowlist (crates.io, pinned github.com git,
-   registry.npmjs.org with sha512 integrity) before anything touches the network;
-3. runs `cargo fetch --locked` and `npm ci --ignore-scripts` in one-shot containers of the
-   installed builder image: networked, otherwise as locked down as a build, with cwd outside
-   the snapshot, no repository Cargo/npm config and only the two npm lock files;
-4. optionally fetches the ONNX Runtime archive named by the sha-verified ort-sys crate, checks
-   its SHA-256 and unpacks it with a path-checked extractor (no third-party code runs);
-5. writes the cache's cargo/config.toml and proves the cache offline with --network=none.
+No package manager touches the network. As the build account, holding all three worker slot
+locks so no build runs meanwhile, it:
+1. extracts the project snapshot (regular files/directories only, no .env*/secrets/.git);
+2. checks every lockfile entry against a fixed allowlist and confirms (offline, in a container)
+   that the checked Cargo.lock is the one cargo uses;
+3. downloads exactly the artifacts the lockfiles name, with curl in a one-shot container:
+   https only, no redirects, URLs built here from validated names and versions;
+4. verifies each artifact on the host in private scratch: crate SHA-256 = Cargo.lock checksum,
+   npm SHA-512 = lock integrity, ONNX Runtime SHA-256 = the verified ort-sys crate's dist.txt;
+5. stages a Cargo local registry, a directory source per pinned git revision, the unpacked
+   ONNX Runtime and a managed cargo/config.toml, and merges them into the cache inside an
+   offline container, so a link a build planted in its cache never resolves on the host;
+6. adds the npm tarballs with `npm cache add` and proves the cache with
+   `cargo fetch --locked --offline` and `npm ci --offline`, both with --network=none.
 
-`check` runs step 2 locally on an extracted tree without network or root.
+`check` runs steps 1-2 (without the container cross-check) locally, without network or root.
 """
 import argparse
+import base64
+import fcntl
 import gzip
 import hashlib
 import io
@@ -29,38 +35,56 @@ from pathlib import Path, PurePosixPath
 import re
 import secrets
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
 import tomllib
-import urllib.request
 
 HOME = Path('/var/lib/gille-build')
 CONFIG = Path('/etc/gille-build.json')
 PODMAN = '/usr/bin/podman'
 ACCOUNT = 'gille-build'
 MAX_SNAPSHOT = 128 * 1024 * 1024
-MAX_ORT_ARCHIVE = 1024 * 1024 * 1024
+MAX_DOWNLOAD = 1024 * 1024 * 1024
 MAX_ORT_TAR = 4 * 1024 * 1024 * 1024
-MAX_ORT_FILES = 10000
+MAX_GIT_TAR = 512 * 1024 * 1024
+MAX_FILES = 20000
 MIN_FREE = 4 * 1024 * 1024 * 1024
+MAX_FILESYSTEM = 64 * 1024 ** 3
 ORT_DICT = 1 << 26
+FORBID_ROOT = True  # tests running as root in a container switch this off
 CRATES_SOURCES = {'registry+https://github.com/rust-lang/crates.io-index',
                   'sparse+https://index.crates.io/'}
-GIT_SOURCE = re.compile(r'git\+https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?'
-                        r'(?:\?(?:rev|tag|branch)=[A-Za-z0-9_./-]+)?#[0-9a-f]{40}')
+GIT_SOURCE = re.compile(r'git\+https://github\.com/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+?)'
+                        r'(?P<suffix>\.git)?(?:\?(?P<kind>rev|tag|branch)=(?P<ref>[A-Za-z0-9_./-]+))?'
+                        r'#(?P<rev>[0-9a-f]{40})')
+CRATE_NAME = re.compile(r'[A-Za-z0-9_-]{1,64}')
+CRATE_VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?')
 NPM_PREFIX = 'https://registry.npmjs.org/'
+NPM_URL = re.compile(r'https://registry\.npmjs\.org/(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*'
+                     r'/-/[A-Za-z0-9][A-Za-z0-9._-]*\.tgz')
 ORT_URL = re.compile(r'https://cdn\.pyke\.io/0/pyke:ort-rs/[A-Za-z0-9._@+/-]+\.tar\.lzma2')
 SAFE_REL = re.compile(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*')
 TRIPLE = re.compile(r'[a-z0-9_]+(?:-[a-z0-9_]+){2,3}')
-VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.]+)?')
 IMAGE = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9./:_-]*@sha256:[a-f0-9]{64}')
+LOCAL_REGISTRY = '/cache/local-registry'
+MANAGED = '# Managed by gille-inference scripts/m5-build-prewarm-host.py (INFER-572); rewritten on each prewarm.\n'
 
 
 class Refused(Exception):
     pass
+
+
+class Interrupted(Exception):
+    pass
+
+
+def interrupt(signum, _frame):
+    raise Interrupted(f'Interrupted by signal {signum}.')
 
 
 def log(kind, **fields):
@@ -79,7 +103,7 @@ def parse_args(argv):
     parser.add_argument('mode', choices=('check', 'apply', 'build-account'))
     parser.add_argument('--release', default='')
     parser.add_argument('--repo-id', default='')
-    parser.add_argument('--source', default='', help='check mode: extracted project tree')
+    parser.add_argument('--archive', default='', help='check mode: project snapshot tar')
     parser.add_argument('--cargo-manifest', action='append', default=[])
     parser.add_argument('--npm-dir', action='append', default=[])
     parser.add_argument('--ort-target', default='')
@@ -101,40 +125,75 @@ def parse_args(argv):
         raise Refused('A 64-hex repository id is required.')
     if args.mode == 'apply' and not re.fullmatch(r'[0-9a-f]{40}', args.release):
         raise Refused('An accepted full release SHA is required.')
+    if args.mode == 'check' and not args.archive:
+        raise Refused('check needs --archive <snapshot.tar>.')
     return args
 
 
 # ---------------------------------------------------------------- lockfile policy
 
-def find_lock(source, manifest):
-    """Cargo.lock sits next to the workspace root; take the nearest one upwards."""
-    directory = (source / manifest).parent
-    while True:
-        lock = directory / 'Cargo.lock'
-        if lock.is_file() and not lock.is_symlink():
-            return lock
-        if directory == source:
-            raise Refused(f'No Cargo.lock for {manifest}; --locked would resolve new versions.')
+def workspace_root(source, manifest):
+    """The Cargo.lock that cargo uses sits at the workspace root, not next to the member.
+
+    Mirrors cargo's search: the manifest itself if it declares [workspace], else the nearest
+    ancestor manifest inside the snapshot that does, else the manifest. `package.workspace`
+    (an explicit root elsewhere) is refused. The build-account phase cross-checks the result
+    with `cargo locate-project --workspace` in an offline container.
+    """
+    path = source / manifest
+    data = tomllib.loads(path.read_text('utf8'))
+    if isinstance(data.get('package'), dict) and 'workspace' in data['package']:
+        raise Refused(f'{manifest}: package.workspace is not supported; name the workspace root manifest.')
+    if 'workspace' in data:
+        return path
+    directory = path.parent
+    while directory != source:
         directory = directory.parent
+        candidate = directory / 'Cargo.toml'
+        if candidate.is_symlink():
+            raise Refused('A workspace manifest in the snapshot is a link.')
+        if candidate.is_file() and 'workspace' in tomllib.loads(candidate.read_text('utf8')):
+            return candidate
+    return path
 
 
 def check_cargo_lock(lock):
+    """Every remote package: crates.io with a checksum, or github.com pinned to a full commit."""
     data = tomllib.loads(lock.read_text('utf8'))
     packages = data.get('package')
     if not isinstance(packages, list) or not packages:
         raise Refused(f'{lock.name}: no packages.')
-    remote = 0
+    crates, gits = [], []
     for package in packages:
         name, version, source = package.get('name'), package.get('version'), package.get('source')
         if source is None:
             continue  # path/workspace member: already in the snapshot
-        remote += 1
+        if not isinstance(name, str) or not CRATE_NAME.fullmatch(name) \
+                or not isinstance(version, str) or not CRATE_VERSION.fullmatch(version):
+            raise Refused(f'Cargo.lock: unexpected package name or version {name!r} {version!r}.')
         if source in CRATES_SOURCES:
-            if not re.fullmatch(r'[0-9a-f]{64}', str(package.get('checksum', ''))):
+            checksum = package.get('checksum')
+            if not isinstance(checksum, str) or not re.fullmatch(r'[0-9a-f]{64}', checksum):
                 raise Refused(f'Cargo.lock: {name} {version} has no checksum.')
-        elif not GIT_SOURCE.fullmatch(str(source)):
+            crates.append(dict(name=name, version=version, checksum=checksum))
+            continue
+        match = GIT_SOURCE.fullmatch(str(source))
+        if not match:
             raise Refused(f'Cargo.lock: {name} {version} comes from a source outside the allowlist: {source}')
-    return packages, remote
+        gits.append(dict(name=name, version=version, source=source, **match.groupdict()))
+    return packages, crates, gits
+
+
+def sri_sha512(integrity):
+    for part in integrity.split():
+        if part.startswith('sha512-'):
+            try:
+                digest = base64.b64decode(part[7:], validate=True)
+            except ValueError as exc:
+                raise Refused('npm integrity is not valid base64.') from exc
+            if len(digest) == 64:
+                return digest
+    raise Refused('npm integrity lacks a sha512 digest.')
 
 
 def check_npm(directory):
@@ -149,19 +208,17 @@ def check_npm(directory):
     data = json.loads(lock.read_text('utf8'))
     if data.get('lockfileVersion') not in (2, 3) or not isinstance(data.get('packages'), dict):
         raise Refused('package-lock.json must be lockfileVersion 2 or 3.')
-    count = 0
+    tarballs = {}
     for key, entry in data['packages'].items():
         if key == '':
             continue
         if not isinstance(entry, dict) or entry.get('link') or entry.get('inBundle'):
             raise Refused(f'package-lock.json: {key} is linked or bundled; not supported.')
         resolved, integrity = entry.get('resolved'), entry.get('integrity')
-        if (not isinstance(resolved, str) or not resolved.startswith(NPM_PREFIX)
-                or '..' in resolved or '?' in resolved or '#' in resolved
-                or not isinstance(integrity, str) or not integrity.startswith('sha512-')):
-            raise Refused(f'package-lock.json: {key} resolves outside {NPM_PREFIX} or lacks sha512 integrity.')
-        count += 1
-    return count
+        if not isinstance(resolved, str) or not NPM_URL.fullmatch(resolved) or not isinstance(integrity, str):
+            raise Refused(f'package-lock.json: {key} resolves outside {NPM_PREFIX} or lacks integrity.')
+        tarballs[resolved] = sri_sha512(integrity)
+    return tarballs
 
 
 def toolchain_channel(source):
@@ -174,34 +231,46 @@ def toolchain_channel(source):
     return channel
 
 
-def ort_sys_package(packages):
-    found = [p for p in packages if p.get('name') == 'ort-sys' and p.get('source') in CRATES_SOURCES]
-    if len(found) != 1 or not VERSION.fullmatch(str(found[0].get('version'))):
-        raise Refused('Expected exactly one crates.io ort-sys version in Cargo.lock.')
-    return found[0]
-
-
 def check_tree(source, args):
     report = dict(cargo=[], npm=[])
-    packages_by_manifest = {}
+    plan = dict(crates={}, gits={}, npm={}, ort=None)
     for manifest in args.cargo_manifest:
-        if not (source / manifest).is_file() or (source / manifest).is_symlink():
+        path = source / manifest
+        if not path.is_file() or path.is_symlink():
             raise Refused(f'{manifest} not found in the snapshot.')
-        lock = find_lock(source, manifest)
-        packages, remote = check_cargo_lock(lock)
-        packages_by_manifest[manifest] = packages
-        report['cargo'].append(dict(manifest=manifest, lock=str(lock.relative_to(source)), remote=remote))
+        root = workspace_root(source, manifest)
+        lock = root.parent / 'Cargo.lock'
+        if not lock.is_file() or lock.is_symlink():
+            raise Refused(f'No Cargo.lock at the workspace root of {manifest}; --locked would resolve new versions.')
+        _, crates, gits = check_cargo_lock(lock)
+        for crate in crates:
+            key = (crate['name'], crate['version'])
+            if plan['crates'].setdefault(key, crate['checksum']) != crate['checksum']:
+                raise Refused(f'Two lockfiles disagree on the checksum of {key[0]} {key[1]}.')
+        for git in gits:
+            plan['gits'].setdefault(git['source'], dict(git, names=set()))['names'].add(git['name'])
+        report['cargo'].append(dict(manifest=manifest, workspace=str(root.relative_to(source)),
+                                    lock=str(lock.relative_to(source)), crates=len(crates), git=len(gits)))
     if args.cargo_manifest:
         report['toolchain'] = toolchain_channel(source)
     for directory in args.npm_dir:
-        report['npm'].append(dict(dir=directory, packages=check_npm(source / directory)))
+        tarballs = check_npm(source / directory)
+        plan['npm'].update(tarballs)
+        report['npm'].append(dict(dir=directory, packages=len(tarballs)))
     if args.ort_target:
-        ort = ort_sys_package(packages_by_manifest[args.cargo_manifest[0]])
-        report['ort_sys'] = ort['version']
-    return report, packages_by_manifest
+        found = [key for key in plan['crates'] if key[0] == 'ort-sys']
+        if len(found) != 1:
+            raise Refused('Expected exactly one crates.io ort-sys version in the Cargo lockfiles.')
+        plan['ort'] = found[0]
+        report['ort_sys'] = found[0][1]
+    return report, plan
 
 
 # ---------------------------------------------------------------- archives
+
+def forbidden(parts):
+    return any(p.lower().startswith('.env') or p.lower() in ('secrets', '.git') for p in parts)
+
 
 def extract_snapshot(stream, destination):
     """Project snapshot from git archive: regular files and directories only."""
@@ -218,11 +287,40 @@ def extract_snapshot(stream, destination):
             if (not name or name.startswith('/') or any(p in ('', '.', '..') for p in parts)
                     or not (member.isfile() or member.isdir())):
                 raise Refused(f'Unsafe snapshot member: {member.name!r}')
-            if any(p.lower().startswith('.env') or p.lower() in ('secrets', '.git') for p in parts):
-                raise Refused('Snapshot contains a forbidden path.')
+            if forbidden(parts):
+                raise Refused('Snapshot contains a forbidden path (.env*, secrets or .git).')
             member.mode = 0o700 if member.isdir() or member.mode & 0o111 else 0o600
             members.append(member)
         archive.extractall(destination, members=members, filter='data')
+
+
+def safe_members(archive, *, strip_top=False, allow_links=False):
+    """Regular files whose paths stay below the destination root; directories are implied."""
+    members = []
+    for member in archive.getmembers():
+        if member.type == tarfile.XGLTYPE or member.name == 'pax_global_header':
+            continue
+        parts = [p for p in PurePosixPath(member.name).parts if p != '.']
+        if not parts or member.name.startswith('/') or '..' in parts:
+            raise Refused(f'Unsafe archive member: {member.name!r}')
+        if member.isdir():
+            continue
+        if not member.isfile():
+            if allow_links and member.issym():
+                continue  # dropped: a vendored git package keeps regular files only
+            raise Refused(f'Archive member is not a regular file: {member.name!r}')
+        if strip_top:
+            if len(parts) < 2:
+                continue
+            parts = parts[1:]
+        member.name = '/'.join(parts)
+        member.mode = 0o755 if member.mode & 0o111 else 0o644
+        members.append(member)
+        if len(members) > MAX_FILES:
+            raise Refused('Archive has too many members.')
+    if not members:
+        raise Refused('Archive is empty.')
+    return members
 
 
 def read_crate_file(crate, member_name, limit=1024 * 1024):
@@ -268,26 +366,10 @@ def decompress_lzma2(source, target):
 
 
 def extract_native(tar_path, destination):
-    """Regular files only, every path below the destination root."""
-    files = 0
     with tarfile.open(tar_path, mode='r:') as archive:
-        members = []
-        for member in archive.getmembers():
-            if member.isdir():
-                continue
-            parts = PurePosixPath(member.name).parts
-            if (not member.isfile() or not parts or member.name.startswith('/')
-                    or any(p in ('..',) for p in parts)):
-                raise Refused(f'Unsafe ONNX Runtime archive member: {member.name!r}')
-            member.mode = 0o644
-            members.append(member)
-            files += 1
-            if files > MAX_ORT_FILES:
-                raise Refused('ONNX Runtime archive has too many members.')
-        if not files:
-            raise Refused('ONNX Runtime archive is empty.')
+        members = safe_members(archive)
         archive.extractall(destination, members=members, filter='data')
-    return files
+    return len(members)
 
 
 def sha256_file(path):
@@ -298,142 +380,316 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
-def download(url, target, limit):
-    request = urllib.request.Request(url, headers={'User-Agent': 'gille-build-prewarm'})
-    total = 0
-    with urllib.request.urlopen(request, timeout=60) as response, open(target, 'wb') as writer:
-        if not response.geturl().startswith('https://'):
-            raise Refused('ONNX Runtime download left HTTPS.')
-        while True:
-            chunk = response.read(1 << 20)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > limit:
-                raise Refused('ONNX Runtime download exceeds 1 GiB.')
-            writer.write(chunk)
-    return total
+# ---------------------------------------------------------------- registry staging
+
+def index_path(name):
+    """crates.io index layout (also the layout of a Cargo local registry)."""
+    lower = name.lower()
+    if len(lower) <= 2:
+        return f'{len(lower)}/{lower}'
+    if len(lower) == 3:
+        return f'3/{lower[0]}/{lower}'
+    return f'{lower[:2]}/{lower[2:4]}/{lower}'
+
+
+def crate_url(name, version):
+    return f'https://static.crates.io/crates/{name}/{name}-{version}.crate'
+
+
+def index_url(name):
+    return 'https://index.crates.io/' + index_path(name)
+
+
+def git_url(git):
+    return f'https://codeload.github.com/{git["owner"]}/{git["repo"]}/tar.gz/{git["rev"]}'
+
+
+def npm_file(url):
+    return 'npm/' + hashlib.sha256(url.encode()).hexdigest()[:32] + '.tgz'
+
+
+def download_list(plan):
+    """(url, relative output) pairs, built only from validated lock data."""
+    items = []
+    for name in sorted({name for name, _ in plan['crates']}):
+        items.append((index_url(name), 'index/' + name))
+    for name, version in sorted(plan['crates']):
+        items.append((crate_url(name, version), f'crates/{name}-{version}.crate'))
+    for _, git in sorted(plan['gits'].items()):
+        items.append((git_url(git), f'git/{git["rev"]}.tar.gz'))
+    for url in sorted(plan['npm']):
+        items.append((url, npm_file(url)))
+    return items
+
+
+def curl_config(items):
+    lines = []
+    for url, output in items:
+        if any(c in url + output for c in '"\\\n\r\t ') or not url.startswith('https://'):
+            raise Refused('Refusing an unsafe download URL.')
+        lines += [f'url = "{url}"', f'output = "/dl/{output}"']
+    return '\n'.join(lines) + '\n'
+
+
+def stage_registry(plan, downloads, stage):
+    registry = stage / 'local-registry'
+    by_name = {}
+    for (name, version), checksum in plan['crates'].items():
+        by_name.setdefault(name, {})[version] = checksum
+        crate = downloads / 'crates' / f'{name}-{version}.crate'
+        if crate.is_symlink() or not crate.is_file() or sha256_file(crate) != checksum:
+            raise Refused(f'{name} {version}: downloaded crate does not match the Cargo.lock checksum.')
+        target = registry / f'{name}-{version}.crate'
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(crate, target)
+    for name, versions in by_name.items():
+        index = downloads / 'index' / name
+        if index.is_symlink() or not index.is_file() or index.stat().st_size > 64 * 1024 * 1024:
+            raise Refused(f'{name}: index entry missing or oversized.')
+        kept = {}
+        for line in index.read_text('utf8').splitlines():
+            if not line.strip():
+                continue
+            entry = json.loads(line)
+            version = entry.get('vers')
+            if version in versions and entry.get('cksum') == versions[version] and entry.get('name') == name:
+                kept[version] = line
+        missing = sorted(set(versions) - set(kept))
+        if missing:
+            raise Refused(f'{name}: crates.io index has no entry matching the lock for {", ".join(missing)}.')
+        target = registry / 'index' / index_path(name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(''.join(kept[v] + '\n' for v in sorted(kept)))
+    return len(plan['crates'])
+
+
+def stage_git(plan, downloads, stage):
+    """A Cargo directory source per pinned GitHub commit; no submodules, no git, no links."""
+    for source, git in plan['gits'].items():
+        tarball = downloads / 'git' / f'{git["rev"]}.tar.gz'
+        if tarball.is_symlink() or not tarball.is_file():
+            raise Refused(f'{source}: download missing.')
+        unpacked = stage / '.git-unpack' / git['rev']
+        unpacked.mkdir(parents=True)
+        with tarfile.open(tarball, mode='r:gz') as archive:
+            if sum(m.size for m in archive.getmembers()) > MAX_GIT_TAR:
+                raise Refused(f'{source}: archive too large.')
+            members = safe_members(archive, strip_top=True, allow_links=True)
+            archive.extractall(unpacked, members=members, filter='data')
+        for name in sorted(git['names']):
+            found = []
+            for manifest in unpacked.rglob('Cargo.toml'):
+                if len(manifest.relative_to(unpacked).parts) > 4:
+                    continue
+                data = tomllib.loads(manifest.read_text('utf8'))
+                if isinstance(data.get('package'), dict) and data['package'].get('name') == name:
+                    found.append(manifest)
+            if len(found) != 1:
+                raise Refused(f'{source}: expected one package named {name}, found {len(found)}.')
+            if re.search(r'workspace\s*=\s*true', found[0].read_text('utf8')):
+                raise Refused(f'{source}: {name} inherits from its workspace; vendoring it needs a reviewed change.')
+            target = stage / 'vendor-git' / git['rev'] / name
+            shutil.copytree(found[0].parent, target)
+            (target / '.cargo-checksum.json').write_text('{"files":{},"package":null}')
+    shutil.rmtree(stage / '.git-unpack', ignore_errors=True)
+
+
+def stage_npm(plan, downloads, stage):
+    target = stage / 'npm'
+    target.mkdir()
+    for url, digest in plan['npm'].items():
+        path = downloads / npm_file(url)
+        if path.is_symlink() or not path.is_file():
+            raise Refused(f'{url}: download missing.')
+        hasher = hashlib.sha512()
+        with open(path, 'rb') as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b''):
+                hasher.update(chunk)
+        if hasher.digest() != digest:
+            raise Refused(f'{url}: tarball does not match the package-lock integrity.')
+        shutil.copyfile(path, target / path.name)
+    return sorted(p.name for p in target.iterdir())
+
+
+def ort_dist(plan, downloads, target):
+    name, version = plan['ort']
+    crate = (downloads / 'crates' / f'{name}-{version}.crate').read_bytes()  # verified by stage_registry
+    return find_dist(read_crate_file(crate, f'ort-sys-{version}/build/download/dist.txt'), target)
+
+
+def stage_ort(url, digest, downloads, scratch, stage, target, version):
+    archive = downloads / 'ort.tar.lzma2'
+    if archive.is_symlink() or not archive.is_file() or sha256_file(archive) != digest:
+        raise Refused('ONNX Runtime archive SHA-256 does not match ort-sys dist.txt (or the CDN redirected).')
+    plain = scratch / 'ort.tar'
+    decompress_lzma2(archive, plain)
+    name = f'onnxruntime-ortsys-{version}-{digest[:12]}-{target}'
+    destination = stage / 'native' / name
+    destination.mkdir(parents=True)
+    files = extract_native(plain, destination)
+    plain.unlink()
+    log('ort', url=url, sha256=digest, files=files, location='/cache/native/' + name)
+    return '/cache/native/' + name
+
+
+def cargo_config(plan, ort_location):
+    quote = json.dumps
+    lines = [MANAGED.rstrip('\n'), '[source.crates-io]', 'replace-with = "m5-local-registry"', '',
+             '[source.m5-local-registry]', f'local-registry = {quote(LOCAL_REGISTRY)}', '']
+    for _, git in sorted(plan['gits'].items()):
+        base = f'https://github.com/{git["owner"]}/{git["repo"]}{git["suffix"] or ""}'
+        lines += [f'[source.m5-git-{git["rev"]}-upstream]', f'git = {quote(base)}']
+        if git['kind']:
+            lines.append(f'{git["kind"]} = {quote(git["ref"])}')
+        lines += [f'replace-with = "m5-git-{git["rev"]}"', '',
+                  f'[source.m5-git-{git["rev"]}]', f'directory = {quote("/cache/vendor-git/" + git["rev"])}', '']
+    if ort_location is not None:
+        if not re.fullmatch(r'/cache/native/[A-Za-z0-9._-]+', ort_location):
+            raise Refused('Unexpected ONNX Runtime location.')
+        lines += ['[env]', f'ORT_LIB_LOCATION = {quote(ort_location)}', '']
+    return '\n'.join(lines)
+
+
+# Runs inside an offline container with /stage read-only and /cache read-write. Anything a build
+# planted under /cache (links included) resolves inside the container, never on the host.
+MERGE = r'''
+import json, os, shutil
+from pathlib import Path
+stage, cache = Path('/stage'), Path('/cache')
+
+def replace_file(target, data):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.parent / ('.' + target.name + '.prewarm-tmp')
+    if temporary.is_symlink() or temporary.exists():
+        temporary.unlink()
+    temporary.write_bytes(data)
+    os.replace(temporary, target)
+
+def drop(path):
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.exists():
+        shutil.rmtree(path)
+
+registry = stage / 'local-registry'
+if registry.is_dir():
+    for crate in registry.glob('*.crate'):
+        replace_file(cache / 'local-registry' / crate.name, crate.read_bytes())
+    for index in (registry / 'index').rglob('*'):
+        if not index.is_file():
+            continue
+        target = cache / 'local-registry' / 'index' / index.relative_to(registry / 'index')
+        lines = {}
+        if target.is_file() and not target.is_symlink():
+            for line in target.read_text().splitlines():
+                try:
+                    lines[json.loads(line)['vers']] = line
+                except (ValueError, KeyError, TypeError):
+                    pass
+        for line in index.read_text().splitlines():
+            lines[json.loads(line)['vers']] = line
+        replace_file(target, ''.join(lines[v] + '\n' for v in sorted(lines)).encode())
+for kind in ('vendor-git', 'native'):
+    for entry in sorted((stage / kind).glob('*')) if (stage / kind).is_dir() else []:
+        target = cache / kind / entry.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        drop(target)
+        shutil.copytree(entry, target)
+new = (stage / 'cargo-config.toml').read_bytes()
+for name in ('config', 'config.toml'):
+    old = cache / 'cargo' / name
+    if old.is_file() and not old.is_symlink() and old.read_bytes() != new:
+        replace_file(cache / 'cargo' / (name + '.prev'), old.read_bytes())
+drop(cache / 'cargo' / 'config')
+replace_file(cache / 'cargo' / 'config.toml', new)
+print(json.dumps({'event': 'merged'}))
+'''
 
 
 # ---------------------------------------------------------------- containers
 
-def container(image, cache, *, network, mounts, env, workdir, argv):
-    # network=None keeps rootless Podman's default user-mode network (pasta or slirp4netns):
-    # outbound only, no host network namespace, no published ports.
-    command = [PODMAN, 'run', '--rm', '--pull=never',
-               *([] if network is None else ['--network=' + network]), '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges',
-               '--userns=keep-id', '--cpus=2', '--cpu-shares=128', '--memory=8g',
-               '--memory-swap=8g', '--pids-limit=512', '--stop-timeout=5', '--timeout=1800',
-               '--tmpfs', '/tmp:rw,nosuid,nodev,size=512m', '--workdir=' + workdir,
-               '--mount', 'type=bind,src=' + str(cache) + ',dst=/cache,rw']
-    for src, dst, mode in mounts:
-        command += ['--mount', f'type=bind,src={src},dst={dst},{mode}']
-    base = {'HOME': '/tmp/home', 'CARGO_HOME': '/cache/cargo', 'RUSTUP_AUTO_INSTALL': '0',
-            'npm_config_cache': '/cache/npm', 'npm_config_userconfig': '/dev/null',
-            'npm_config_ignore_scripts': 'true', 'npm_config_audit': 'false',
-            'npm_config_fund': 'false', 'npm_config_update_notifier': 'false'}
-    base.update(env)
-    for key in sorted(base):
-        command += ['--env', f'{key}={base[key]}']
-    return command + ['--entrypoint', argv[0], image, *argv[1:]]
+class Runner:
+    def __init__(self, image):
+        self.image = image
+        self.running = None
+
+    def command(self, name, *, network, mounts, env, workdir, argv):
+        command = [PODMAN, 'run', '--name', name, '--rm', '--pull=never',
+                   # network=None keeps rootless Podman's default user-mode network (outbound only,
+                   # no host network namespace, no published ports). Only curl runs there.
+                   *([] if network is None else ['--network=' + network]), '--read-only',
+                   '--cap-drop=ALL', '--security-opt=no-new-privileges',
+                   '--userns=keep-id', '--cpus=2', '--cpu-shares=128', '--memory=8g',
+                   '--memory-swap=8g', '--pids-limit=512', '--stop-timeout=5', '--timeout=1800',
+                   '--tmpfs', '/tmp:rw,nosuid,nodev,size=512m', '--workdir=' + workdir]
+        for src, dst, mode in mounts:
+            command += ['--mount', f'type=bind,src={src},dst={dst},{mode}']
+        base = {'HOME': '/tmp/home', 'CARGO_HOME': '/tmp/no-cargo-home', 'RUSTUP_AUTO_INSTALL': '0',
+                'CARGO_NET_OFFLINE': 'true', 'npm_config_offline': 'true',
+                'npm_config_cache': '/tmp/no-npm-cache', 'npm_config_userconfig': '/dev/null',
+                'npm_config_ignore_scripts': 'true', 'npm_config_audit': 'false',
+                'npm_config_fund': 'false', 'npm_config_update_notifier': 'false'}
+        base.update(env)
+        for key in sorted(base):
+            command += ['--env', f'{key}={base[key]}']
+        return command + ['--entrypoint', argv[0], self.image, *argv[1:]]
+
+    def run(self, what, capture=False, **spec):
+        name = 'gille-prewarm-' + secrets.token_hex(6)
+        command = self.command(name, **spec)
+        log('step', what=what, container=name, network=spec['network'] or 'default')
+        started = time.monotonic()
+        self.running = name
+        result = subprocess.run(command, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE if capture else None, text=capture)
+        self.running = None
+        log('step_done', what=what, exit=result.returncode, seconds=round(time.monotonic() - started, 1))
+        if result.returncode != 0:
+            raise Refused(f'{what} failed with exit {result.returncode}; see the output above.')
+        return result.stdout
+
+    def stop(self):
+        if self.running:
+            subprocess.run([PODMAN, 'rm', '--force', '--time=5', self.running],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.running = None
 
 
-def run(command, what):
-    log('step', what=what)
-    started = time.monotonic()
-    result = subprocess.run(command, stdin=subprocess.DEVNULL)
-    log('step_done', what=what, exit=result.returncode, seconds=round(time.monotonic() - started, 1))
-    if result.returncode != 0:
-        raise Refused(f'{what} failed with exit {result.returncode}; see the output above.')
+def curl_spec(downloads):
+    return dict(network=None, mounts=[(downloads, '/dl', 'rw')], env={}, workdir='/dl',
+                argv=['curl', '--config', '/dl/urls.txt', '--parallel', '--parallel-max', '8',
+                      '--fail', '--silent', '--show-error', '--proto', '=https', '--max-redirs', '0',
+                      '--max-filesize', str(MAX_DOWNLOAD), '--max-time', '900', '--retry', '2',
+                      '--create-dirs'])
 
 
-def cargo_steps(image, cache, source, args, channel, *, offline):
-    for manifest in args.cargo_manifest:
-        argv = ['cargo', 'fetch', '--locked', '--manifest-path', '/src/' + manifest]
-        if offline:
-            argv.append('--offline')
-        env = {'RUSTUP_TOOLCHAIN': channel, 'CARGO_NET_OFFLINE': 'true' if offline else 'false'}
-        yield container(image, cache, network='none' if offline else None,
-                        mounts=[(source, '/src', 'ro')], env=env, workdir='/tmp',
-                        argv=argv), f'cargo fetch{" offline" if offline else ""} {manifest}'
+def locate_spec(source, manifest, channel):
+    return dict(network='none', mounts=[(source, '/src', 'ro')], env={'RUSTUP_TOOLCHAIN': channel},
+                workdir='/tmp', argv=['cargo', 'locate-project', '--workspace', '--message-format',
+                                      'plain', '--offline', '--manifest-path', '/src/' + manifest])
 
 
-def npm_steps(image, cache, source, scratch, args, *, offline):
-    for index, directory in enumerate(args.npm_dir):
-        work = scratch / f'npm-{index}-{"offline" if offline else "online"}'
-        work.mkdir(mode=0o700)
-        for name in ('package.json', 'package-lock.json'):
-            shutil.copyfile(source / directory / name, work / name, follow_symlinks=False)
-        argv = ['npm', 'ci', '--ignore-scripts', '--no-audit', '--no-fund']
-        env = {'npm_config_offline': 'true'} if offline else {'npm_config_registry': NPM_PREFIX}
-        yield container(image, cache, network='none' if offline else None,
-                        mounts=[(work, '/work', 'rw')], env=env, workdir='/work',
-                        argv=argv), f'npm ci{" offline" if offline else ""} {directory}'
+def merge_spec(stage, cache):
+    return dict(network='none', mounts=[(stage, '/stage', 'ro'), (cache, '/cache', 'rw')], env={},
+                workdir='/tmp', argv=['python3', '-I', '-c', MERGE])
 
 
-# ---------------------------------------------------------------- cache config
-
-MANAGED = '# Managed by gille-inference scripts/m5-build-prewarm-host.py (INFER-572); rewritten on each prewarm.\n'
-
-
-def park_cargo_config(cargo_home, scratch):
-    """Builds can write their cache, so its Cargo config is untrusted: park it during fetch."""
-    parked = {}
-    for name in ('config', 'config.toml'):
-        path = cargo_home / name
-        if path.is_symlink() or path.exists():
-            if path.is_symlink() or not path.is_file():
-                raise Refused(f'cargo/{name} in the repository cache is not a regular file.')
-            parked[name] = scratch / ('parked-' + name)
-            os.rename(path, parked[name])
-    return parked
+def npm_add_spec(stage, cache, files):
+    return dict(network='none', mounts=[(stage, '/stage', 'ro'), (cache, '/cache', 'rw')],
+                env={'npm_config_cache': '/cache/npm'}, workdir='/tmp',
+                argv=['npm', 'cache', 'add', *('/stage/npm/' + f for f in files)])
 
 
-def write_cargo_config(cargo_home, ort_location, parked):
-    if ort_location is None:
-        for name, path in parked.items():
-            os.rename(path, cargo_home / name)
-        return None
-    for name, path in parked.items():
-        shutil.copyfile(path, cargo_home / (name + '.prev'))
-    if not re.fullmatch(r'/cache/native/[A-Za-z0-9._-]+', ort_location):
-        raise Refused('Unexpected ONNX Runtime location.')
-    text = MANAGED + '[env]\nORT_LIB_LOCATION = ' + json.dumps(ort_location) + '\n'
-    temporary = cargo_home / ('.config.toml.' + secrets.token_hex(8))
-    temporary.write_text(text)
-    os.replace(temporary, cargo_home / 'config.toml')
-    return text
+def proof_cargo_spec(source, cache, manifest, channel):
+    return dict(network='none', mounts=[(source, '/src', 'ro'), (cache, '/cache', 'rw')],
+                env={'RUSTUP_TOOLCHAIN': channel, 'CARGO_HOME': '/cache/cargo'}, workdir='/tmp',
+                argv=['cargo', 'fetch', '--locked', '--offline', '--manifest-path', '/src/' + manifest])
 
 
-def prewarm_ort(cache, scratch, packages, target):
-    ort = ort_sys_package(packages)
-    version, checksum = ort['version'], ort['checksum']
-    crates = list((cache / 'cargo' / 'registry' / 'cache').glob(f'*/ort-sys-{version}.crate'))
-    crate = next((c.read_bytes() for c in crates
-                  if c.is_file() and not c.is_symlink() and sha256_file(c) == checksum), None)
-    if crate is None:
-        raise Refused(f'No ort-sys {version} crate matching the Cargo.lock checksum in the cache.')
-    url, digest = find_dist(read_crate_file(crate, f'ort-sys-{version}/build/download/dist.txt'), target)
-    archive = scratch / 'ort.tar.lzma2'
-    size = download(url, archive, MAX_ORT_ARCHIVE)
-    if sha256_file(archive) != digest:
-        raise Refused('ONNX Runtime archive SHA-256 does not match ort-sys dist.txt.')
-    plain = scratch / 'ort.tar'
-    decompress_lzma2(archive, plain)
-    native = cache / 'native'
-    if native.is_symlink():
-        raise Refused('native/ in the repository cache is a link.')
-    native.mkdir(mode=0o700, exist_ok=True)
-    name = f'onnxruntime-ortsys-{version}-{digest[:12]}-{target}'
-    staging = Path(tempfile.mkdtemp(prefix='.ort-', dir=native))
-    files = extract_native(plain, staging)
-    final = native / name
-    if final.is_symlink() or final.exists():
-        old = scratch / 'previous-native'
-        os.rename(final, old)
-    os.rename(staging, final)
-    log('ort', url=url, sha256=digest, bytes=size, files=files, location='/cache/native/' + name)
-    return '/cache/native/' + name
+def proof_npm_spec(work, cache):
+    return dict(network='none', mounts=[(work, '/work', 'rw'), (cache, '/cache', 'rw')],
+                env={'npm_config_cache': '/cache/npm'}, workdir='/work',
+                argv=['npm', 'ci', '--offline', '--ignore-scripts', '--no-audit', '--no-fund'])
 
 
 # ---------------------------------------------------------------- modes
@@ -450,54 +706,118 @@ def load_image():
     return value['image']
 
 
+def check_filesystem():
+    """Same boundary the installer enforces: a separate, capacity-bounded build filesystem."""
+    if not os.path.ismount(HOME):
+        raise Refused('The build home is not a separate filesystem; refusing to write the host disk.')
+    usage = shutil.disk_usage(HOME)
+    if usage.total > MAX_FILESYSTEM:
+        raise Refused('The build filesystem is larger than 64 GiB; not the dedicated volume.')
+    if usage.free < MIN_FREE:
+        raise Refused(f'Build filesystem has {usage.free} bytes free; prewarm needs 4 GiB.')
+
+
+def hold_all_build_slots():
+    """Take the worker's three slot locks so no build of any repository runs meanwhile."""
+    locks = HOME / 'state' / 'locks'
+    if locks.is_symlink() or not locks.is_dir():
+        raise Refused('Worker lock directory missing; is the build runtime installed?')
+    handles = []
+    try:
+        for index in range(3):
+            handle = os.open(locks / f'slot-{index}.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            handles.append(handle)
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        for handle in handles:
+            os.close(handle)
+        raise Refused('Builds are running; retry the prewarm when the builder is idle.') from exc
+    return handles
+
+
+def owned_dir(path):
+    info = path.lstat() if os.path.lexists(path) else None
+    if info is None or path.is_symlink() or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+        raise Refused(f'{path.name} missing or unsafe; run one `m5 build` from the project first.')
+
+
 def build_account(args, image):
     os.umask(0o077)
-    if os.geteuid() == 0:
+    if FORBID_ROOT and os.geteuid() == 0:
         raise Refused('The build-account phase may not run as root.')
+    for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(signum, interrupt)
     repo = HOME / 'state' / 'repos' / args.repo_id
     cache = repo / 'cache'
     for path in (repo, cache, cache / 'cargo', cache / 'npm'):
-        info = path.lstat() if os.path.lexists(path) else None
-        if info is None or path.is_symlink() or not path.is_dir() or info.st_uid != os.geteuid():
-            raise Refused(f'Repository cache {path.name} missing or unsafe; run one `m5 build` from the project first.')
-    free = shutil.disk_usage(HOME).free
-    if free < MIN_FREE:
-        raise Refused(f'Build filesystem has {free} bytes free; prewarm needs 4 GiB.')
-    scratch = Path(tempfile.mkdtemp(prefix='.prewarm-', dir=repo))
-    parked = {}
+        owned_dir(path)
+    check_filesystem()
+    locks = hold_all_build_slots()
+    runner = Runner(image)
+    scratch = None
     try:
-        source = scratch / 'source'
-        source.mkdir(mode=0o700)
+        containers = subprocess.run([PODMAN, 'ps', '-q'], capture_output=True, text=True, check=True).stdout
+        if containers.strip():
+            raise Refused('Build-account containers are still running; retry when the builder is idle.')
+        for leftover in repo.glob('.prewarm-*'):  # from an interrupted run; private to this tool
+            if leftover.is_dir() and not leftover.is_symlink():
+                shutil.rmtree(leftover)
+        scratch = Path(tempfile.mkdtemp(prefix='.prewarm-', dir=repo))
+        source, downloads, stage = scratch / 'source', scratch / 'dl', scratch / 'stage'
+        for path in (source, downloads, stage):
+            path.mkdir(mode=0o700)
         extract_snapshot(sys.stdin.buffer, source)
-        report, packages = check_tree(source, args)
+        report, plan = check_tree(source, args)
         log('checked', **report)
-        parked = park_cargo_config(cache / 'cargo', scratch)
         channel = report.get('toolchain', '')
-        for command, what in cargo_steps(image, cache, source, args, channel, offline=False):
-            run(command, what)
-        for command, what in npm_steps(image, cache, source, scratch, args, offline=False):
-            run(command, what)
+        for manifest, entry in zip(args.cargo_manifest, report['cargo']):
+            located = runner.run(f'cargo locate-project {manifest}', capture=True,
+                                 **locate_spec(source, manifest, channel))
+            if located.strip() != '/src/' + entry['workspace']:
+                raise Refused(f'cargo resolves the workspace of {manifest} to {located.strip()}, '
+                              f'not the checked {entry["workspace"]}.')
+        items = download_list(plan)
+        (downloads / 'urls.txt').write_text(curl_config(items))
+        runner.run(f'download {len(items)} locked artifacts', **curl_spec(downloads))
+        crates = stage_registry(plan, downloads, stage)
+        stage_git(plan, downloads, stage)
+        npm_files = stage_npm(plan, downloads, stage)
         ort_location = None
-        if args.ort_target:
-            ort_location = prewarm_ort(cache, scratch, packages[args.cargo_manifest[0]], args.ort_target)
-        write_cargo_config(cache / 'cargo', ort_location, parked)
-        parked = {}
-        for command, what in cargo_steps(image, cache, source, args, channel, offline=True):
-            run(command, what)
-        for command, what in npm_steps(image, cache, source, scratch, args, offline=True):
-            run(command, what)
-        log('done', repo_id=args.repo_id, free_bytes=shutil.disk_usage(HOME).free,
-            ort_location=ort_location)
+        if plan['ort']:
+            url, digest = ort_dist(plan, downloads, args.ort_target)
+            (downloads / 'urls.txt').write_text(curl_config([(url, 'ort.tar.lzma2')]))
+            runner.run('download ONNX Runtime', **curl_spec(downloads))
+            ort_location = stage_ort(url, digest, downloads, scratch, stage, args.ort_target, plan['ort'][1])
+        (stage / 'cargo-config.toml').write_text(cargo_config(plan, ort_location))
+        log('staged', crates=crates, git=len(plan['gits']), npm=len(npm_files), ort=ort_location)
+        if args.cargo_manifest:
+            runner.run('merge into the repository cache', **merge_spec(stage, cache))
+        if npm_files:
+            runner.run(f'npm cache add {len(npm_files)} tarballs', **npm_add_spec(stage, cache, npm_files))
+        for manifest in args.cargo_manifest:
+            runner.run(f'offline proof: cargo fetch {manifest}', **proof_cargo_spec(source, cache, manifest, channel))
+        for index, directory in enumerate(args.npm_dir):
+            work = scratch / f'npm-proof-{index}'
+            work.mkdir(mode=0o700)
+            for name in ('package.json', 'package-lock.json'):
+                shutil.copyfile(source / directory / name, work / name, follow_symlinks=False)
+            runner.run(f'offline proof: npm ci {directory}', **proof_npm_spec(work, cache))
+        log('done', repo_id=args.repo_id, free_bytes=shutil.disk_usage(HOME).free, ort_location=ort_location)
     finally:
-        for name, path in parked.items():  # failure before the new config: restore the old one
-            if not (cache / 'cargo' / name).exists():
-                os.rename(path, cache / 'cargo' / name)
-        shutil.rmtree(scratch, ignore_errors=True)
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(signum, signal.SIG_IGN)
+        runner.stop()
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
+        for handle in locks:
+            os.close(handle)
 
 
 def root_apply(args, argv):
     if os.geteuid() != 0:
         raise Refused('apply runs as root from the staged payload.')
+    if not argv or argv[0] != 'apply':
+        raise Refused('apply must be the first argument.')
     payload = Path(__file__).resolve().parents[1]
     marker = payload / '.prewarm-release'
     script = Path(__file__).resolve()
@@ -513,15 +833,13 @@ def root_apply(args, argv):
     if account.pw_uid == 0 or account.pw_dir != str(HOME):
         raise Refused('Dedicated build account mismatch.')
     os.chdir('/')
-    if not argv or argv[0] != 'apply':
-        raise Refused('apply must be the first argument.')
-    child = argv[1:]
     env = ['env', '-i', 'PATH=/usr/bin:/bin', f'HOME={HOME}', f'USER={ACCOUNT}',
            f'XDG_RUNTIME_DIR=/run/user/{account.pw_uid}',
            f'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{account.pw_uid}/bus',
            'PREWARM_IMAGE=' + image]
+    # The source is handed over as -c text: the build account cannot read the root-private stage.
     command = ['runuser', '-u', ACCOUNT, '--', *env, '/usr/bin/python3', '-I', '-c',
-               script.read_text(), 'build-account', *child]
+               script.read_text(), 'build-account', *argv[1:]]
     return subprocess.run(command).returncode
 
 
@@ -531,8 +849,15 @@ def main(argv):
             raise Refused('Python 3.11.4+ with tarfile extraction filters is required.')
         args = parse_args(argv)
         if args.mode == 'check':
-            report, _ = check_tree(Path(args.source).resolve(strict=True), args)
-            log('checked', **report)
+            scratch = Path(tempfile.mkdtemp(prefix='prewarm-check-'))
+            try:
+                with open(args.archive, 'rb') as stream:
+                    extract_snapshot(stream, scratch)
+                report, plan = check_tree(scratch, args)
+                report['downloads'] = len(download_list(plan))
+                log('checked', **report)
+            finally:
+                shutil.rmtree(scratch, ignore_errors=True)
             return 0
         if args.mode == 'apply':
             return root_apply(args, argv)
@@ -541,7 +866,8 @@ def main(argv):
             raise Refused('Missing builder image digest.')
         build_account(args, image)
         return 0
-    except (Refused, OSError, ValueError, KeyError, tarfile.TarError, lzma.LZMAError) as exc:
+    except (Refused, Interrupted, subprocess.CalledProcessError, OSError, ValueError, KeyError,
+            tarfile.TarError, lzma.LZMAError, tomllib.TOMLDecodeError) as exc:
         log('refused', reason=str(exc))
         return 1
 

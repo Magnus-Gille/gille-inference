@@ -39,10 +39,20 @@ host_script=scripts/m5-build-prewarm-host.py
 [[ $(git ls-tree "$release" -- "$host_script") == 100644\ blob\ * || $(git ls-tree "$release" -- "$host_script") == 100755\ blob\ * ]] ||
   fail 'host script must be a regular tracked file.'
 
+# The host check needs Python 3.11+ (tomllib) with lzma; macOS /usr/bin/python3 is older.
+python=
+for candidate in python3.14 python3.13 python3.12 python3.11 /opt/homebrew/bin/python3 python3; do
+  if command -v "$candidate" >/dev/null &&
+    "$candidate" -I -c 'import sys, lzma, tomllib, tarfile; sys.exit(not hasattr(tarfile, "data_filter"))' 2>/dev/null; then
+    python=$(command -v "$candidate"); break
+  fi
+done
+[[ -n $python ]] || fail 'need Python 3.11.4+ with lzma and tarfile filters (for example Homebrew python3).'
+
 # Same repository identity as the m5 build client: the realpath of the git common directory,
 # so every worktree of the project shares this one cache.
 project_root=$(git -C "$checkout" rev-parse --show-toplevel) || fail 'project checkout is not a Git worktree.'
-repo_id=$(python3 -I - "$project_root" <<'PY'
+repo_id=$("$python" -I - "$project_root" <<'PY'
 import hashlib, os, subprocess, sys
 root = os.path.realpath(sys.argv[1])
 common = subprocess.run(['git', '-C', root, 'rev-parse', '--git-common-dir'], check=True,
@@ -51,25 +61,21 @@ print(hashlib.sha256(os.path.realpath(os.path.join(root, common)).encode()).hexd
 PY
 )
 [[ $(git -C "$project_root" cat-file -t "$project_sha" 2>/dev/null) == commit ]] || fail 'project revision not found in the checkout.'
-# The client never ships these; neither does the prewarm snapshot.
-if git -C "$project_root" ls-tree -r --name-only "$project_sha" |
-  grep -Eiq '(^|/)(\.env[^/]*|secrets)(/|$)'; then
-  fail 'project revision tracks .env* or secrets/ paths; refuse to ship it.'
-fi
 
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 chmod 700 "$scratch"
-mkdir -p "$scratch/payload/scripts" "$scratch/source"
+mkdir -p "$scratch/payload/scripts"
 git -C "$project_root" archive --format=tar -o "$scratch/payload/source.tar" "$project_sha"
 size=$(wc -c < "$scratch/payload/source.tar")
 (( size <= 128 * 1024 * 1024 )) || fail 'project snapshot exceeds 128 MiB.'
 git show "$release:$host_script" > "$scratch/payload/$host_script"
 printf '%s\n' "$release" > "$scratch/payload/.prewarm-release"
 
-# Lockfile policy check before anything leaves this machine.
-tar -xf "$scratch/payload/source.tar" -C "$scratch/source"
-python3 -I "$scratch/payload/$host_script" check --source "$scratch/source" "${options[@]}"
+# Check the exact archive that would be sent with the host's own rules (forbidden paths such as
+# .env* or secrets/, links, lockfile allowlist) before anything leaves this machine.
+"$python" -I "$scratch/payload/$host_script" check --archive "$scratch/payload/source.tar" "${options[@]}" ||
+  fail 'the project snapshot or its lockfiles are refused; nothing was sent.'
 printf 'Plan: %s prewarm of repository cache %s at project revision %s (%s bytes) with release %s on %s.\n' \
   "$mode" "$repo_id" "$project_sha" "$size" "$release" "$host"
 [[ $mode == apply ]] || exit 0

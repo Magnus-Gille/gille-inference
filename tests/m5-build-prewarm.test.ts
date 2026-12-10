@@ -52,7 +52,7 @@ describe('M5 build-cache prewarm (INFER-572)', () => {
       writeFileSync(join(project, 'package.json'), '{"name":"p"}');
       writeFileSync(join(project, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages: {
         '': {}, 'node_modules/yocto-queue': { resolved: 'https://registry.npmjs.org/yocto-queue/-/yocto-queue-0.1.0.tgz',
-          integrity: 'sha512-x' } } }));
+          integrity: `sha512-${Buffer.alloc(64).toString('base64')}` } } }));
       git(project, 'init', '--quiet');
       git(project, 'add', '.');
       git(project, 'commit', '--quiet', '-m', 'p');
@@ -70,7 +70,8 @@ describe('M5 build-cache prewarm (INFER-572)', () => {
       const leaked = spawnSync('bash', ['scripts/m5-build-prewarm.sh', 'dry-run', release, project,
         git(project, 'rev-parse', 'HEAD'), '--npm-dir', '.'], { cwd: tool, encoding: 'utf8', env });
       expect(leaked.status).toBe(1);
-      expect(leaked.stderr).toContain('.env*');
+      expect(leaked.stdout).toContain('forbidden path');
+      expect(leaked.stderr).toContain('nothing was sent');
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }

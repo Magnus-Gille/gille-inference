@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Offline tests for the M5 build-cache prewarm (INFER-572). No network, root or Podman."""
+import base64
+import contextlib
+import fcntl
 import gzip
 import hashlib
 import importlib.util
@@ -8,9 +11,14 @@ import json
 import lzma
 import os
 from pathlib import Path
+import shutil
+import signal
+import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
+from unittest import mock
 
 SPEC = importlib.util.spec_from_file_location(
     'prewarm', Path(__file__).resolve().parents[1] / 'scripts/m5-build-prewarm-host.py')
@@ -18,13 +26,15 @@ p = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(p)
 
 CRATES = 'registry+https://github.com/rust-lang/crates.io-index'
-SUM = 'a' * 64
-GIT = ('git+https://github.com/tauri-apps/global-hotkey?rev=' + 'b' * 40 + '#' + 'b' * 40)
+REV = 'b' * 40
+GIT = f'git+https://github.com/tauri-apps/global-hotkey?rev={REV}#{REV}'
+ORT_URL = 'https://cdn.pyke.io/0/pyke:ort-rs/ms@1.24.2/x86_64-unknown-linux-gnu.tar.lzma2'
+TARGET = 'x86_64-unknown-linux-gnu'
 
 
-def tar_bytes(entries):
+def tar_bytes(entries, compress=False):
     buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode='w', format=tarfile.USTAR_FORMAT) as archive:
+    with tarfile.open(fileobj=buffer, mode='w:gz' if compress else 'w', format=tarfile.USTAR_FORMAT) as archive:
         for name, data, kind in entries:
             info = tarfile.TarInfo(name)
             info.type = kind
@@ -36,107 +46,191 @@ def tar_bytes(entries):
     return buffer.getvalue()
 
 
-def cargo_lock(*extra):
-    rows = ['version = 4', '', '[[package]]', 'name = "app"', 'version = "0.1.0"', '',
-            '[[package]]', 'name = "serde_json"', 'version = "1.0.157"',
-            f'source = "{CRATES}"', f'checksum = "{SUM}"', '',
-            '[[package]]', 'name = "global-hotkey"', 'version = "0.8.0"', f'source = "{GIT}"', '']
-    return '\n'.join(rows + list(extra)) + '\n'
+def lzma2(data):
+    return lzma.compress(data, format=lzma.FORMAT_RAW, filters=[{'id': lzma.FILTER_LZMA2, 'dict_size': p.ORT_DICT}])
 
 
-def npm_lock(packages):
-    return json.dumps({'name': 'x', 'lockfileVersion': 3, 'packages': {'': {'name': 'x'}, **packages}})
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
 
 
-GOOD_NPM = {'node_modules/yocto-queue': {
-    'version': '0.1.0', 'resolved': 'https://registry.npmjs.org/yocto-queue/-/yocto-queue-0.1.0.tgz',
-    'integrity': 'sha512-abc'}}
+def sri(data):
+    return 'sha512-' + base64.b64encode(hashlib.sha512(data).digest()).decode()
+
+
+class Fixture:
+    """A small project plus the exact upstream bytes its lockfiles name."""
+
+    def __init__(self, root, ort=False):
+        self.root = root
+        self.files = {}  # url -> bytes
+        serde = b'fake serde_json crate'
+        self.files['https://static.crates.io/crates/serde_json/serde_json-1.0.157.crate'] = serde
+        self.files['https://index.crates.io/se/rd/serde_json'] = (
+            b'{"name":"serde_json","vers":"1.0.149","cksum":"' + b'0' * 64 + b'"}\n'
+            b'{"name":"serde_json","vers":"1.0.157","cksum":"' + sha256(serde).encode() + b'"}\n')
+        self.files[f'https://codeload.github.com/tauri-apps/global-hotkey/tar.gz/{REV}'] = tar_bytes([
+            (f'global-hotkey-{REV}/Cargo.toml', b'[package]\nname = "global-hotkey"\nversion = "0.8.0"\n', tarfile.REGTYPE),
+            (f'global-hotkey-{REV}/src/lib.rs', b'', tarfile.REGTYPE),
+            (f'global-hotkey-{REV}/link', b'', tarfile.SYMTYPE)], compress=True)
+        yocto = b'fake yocto tarball'
+        self.yocto = 'https://registry.npmjs.org/yocto-queue/-/yocto-queue-0.1.0.tgz'
+        self.files[self.yocto] = yocto
+        lock = ['version = 4', '', '[[package]]', 'name = "app"', 'version = "0.1.0"', '',
+                '[[package]]', 'name = "serde_json"', 'version = "1.0.157"', f'source = "{CRATES}"',
+                f'checksum = "{sha256(serde)}"', '',
+                '[[package]]', 'name = "global-hotkey"', 'version = "0.8.0"', f'source = "{GIT}"', '']
+        if ort:
+            native = lzma2(tar_bytes([('lib/libonnxruntime.a', b'x' * 5000, tarfile.REGTYPE)]))
+            self.files[ORT_URL] = native
+            dist = f'none\t{TARGET}\t{ORT_URL}\t{sha256(native)}\n'.encode()
+            crate = gzip.compress(tar_bytes([('ort-sys-2.0.0-rc.12/build/download/dist.txt', dist, tarfile.REGTYPE)]))
+            self.files['https://static.crates.io/crates/ort-sys/ort-sys-2.0.0-rc.12.crate'] = crate
+            self.files['https://index.crates.io/or/t-/ort-sys'] = (
+                b'{"name":"ort-sys","vers":"2.0.0-rc.12","cksum":"' + sha256(crate).encode() + b'"}\n')
+            lock += ['[[package]]', 'name = "ort-sys"', 'version = "2.0.0-rc.12"', f'source = "{CRATES}"',
+                     f'checksum = "{sha256(crate)}"', '']
+        self.lock = '\n'.join(lock) + '\n'
+        self.npm = {'node_modules/yocto-queue': {'version': '0.1.0', 'resolved': self.yocto, 'integrity': sri(yocto)}}
+        self.write()
+
+    def write(self, lock=None, npm=None, package_json=None, toolchain='1.99.0'):
+        root = self.root
+        (root / 'src-tauri').mkdir(exist_ok=True)
+        (root / 'src-tauri/Cargo.toml').write_text('[workspace]\n')
+        (root / 'src-tauri/Cargo.lock').write_text(lock or self.lock)
+        (root / 'rust-toolchain.toml').write_text(f'[toolchain]\nchannel = "{toolchain}"\n')
+        (root / 'package.json').write_text(json.dumps(package_json or {'name': 'x'}))
+        (root / 'package-lock.json').write_text(json.dumps(
+            {'name': 'x', 'lockfileVersion': 3, 'packages': {'': {'name': 'x'}, **(self.npm if npm is None else npm)}}))
+
+    def snapshot(self):
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode='w') as archive:
+            for path in sorted(self.root.rglob('*')):
+                archive.add(path, arcname=str(path.relative_to(self.root)), recursive=False)
+        buffer.seek(0)
+        return buffer
+
+
+def args(*extra, mode='check'):
+    base = [mode, '--cargo-manifest', 'src-tauri/Cargo.toml', '--npm-dir', '.']
+    base += ['--archive', 'x'] if mode == 'check' else ['--repo-id', 'a' * 64]
+    return p.parse_args(base + list(extra))
 
 
 class Tree(unittest.TestCase):
-    def tree(self, lock=None, npm=None, package_json=None, toolchain='1.99.0'):
+    def fixture(self, **kwargs):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
-        (root / 'src-tauri').mkdir()
-        (root / 'src-tauri/Cargo.toml').write_text('[workspace]\n')
-        (root / 'src-tauri/Cargo.lock').write_text(lock or cargo_lock())
-        (root / 'rust-toolchain.toml').write_text(f'[toolchain]\nchannel = "{toolchain}"\n')
-        (root / 'package.json').write_text(json.dumps(package_json or {'name': 'x'}))
-        (root / 'package-lock.json').write_text(npm_lock(GOOD_NPM if npm is None else npm))
-        return root
+        return Fixture(Path(tmp.name), **kwargs)
 
-    def args(self, *extra):
-        return p.parse_args(['check', '--cargo-manifest', 'src-tauri/Cargo.toml', '--npm-dir', '.', *extra])
-
-    def test_accepts_crates_github_and_npm_registry(self):
-        report, _ = p.check_tree(self.tree(), self.args())
-        self.assertEqual(report['cargo'][0]['remote'], 2)
-        self.assertEqual(report['npm'][0]['packages'], 1)
+    def test_plan_lists_exact_artifacts_only(self):
+        fixture = self.fixture()
+        report, plan = p.check_tree(fixture.root, args())
+        self.assertEqual((report['cargo'][0]['crates'], report['cargo'][0]['git']), (1, 1))
         self.assertEqual(report['toolchain'], '1.99.0')
+        urls = [url for url, _ in p.download_list(plan)]
+        self.assertEqual(sorted(urls), sorted(fixture.files))
 
     def test_refuses_foreign_or_unpinned_cargo_sources(self):
+        fixture = self.fixture()
         for source in ('registry+https://evil.example/index', 'git+https://github.com/a/b?branch=main',
                        'git+ssh://git@github.com/a/b#' + 'c' * 40, 'path+file:///etc',
-                       'git+https://100.76.72.59/a/b#' + 'c' * 40):
-            lock = cargo_lock('[[package]]', 'name = "x"', 'version = "1.0.0"', f'source = "{source}"')
+                       'git+https://100.76.72.59/a/b#' + 'c' * 40, 'git+http://github.com/a/b#' + 'c' * 40):
+            fixture.write(lock=fixture.lock + f'[[package]]\nname = "x"\nversion = "1.0.0"\nsource = "{source}"\n')
             with self.subTest(source=source), self.assertRaises(p.Refused):
-                p.check_tree(self.tree(lock=lock), self.args())
+                p.check_tree(fixture.root, args())
 
-    def test_refuses_registry_package_without_checksum(self):
-        lock = cargo_lock('[[package]]', 'name = "x"', 'version = "1.0.0"', f'source = "{CRATES}"')
-        with self.assertRaises(p.Refused):
-            p.check_tree(self.tree(lock=lock), self.args())
+    def test_refuses_registry_package_without_checksum_or_odd_name(self):
+        fixture = self.fixture()
+        for extra in (f'name = "x"\nversion = "1.0.0"\nsource = "{CRATES}"\n',
+                      f'name = "x/../y"\nversion = "1.0.0"\nsource = "{CRATES}"\nchecksum = "{"a" * 64}"\n',
+                      f'name = "x"\nversion = "1.0"\nsource = "{CRATES}"\nchecksum = "{"a" * 64}"\n'):
+            fixture.write(lock=fixture.lock + '[[package]]\n' + extra)
+            with self.subTest(extra=extra), self.assertRaises(p.Refused):
+                p.check_tree(fixture.root, args())
 
     def test_refuses_npm_outside_registry_or_without_sha512(self):
-        bad = [
-            {'resolved': 'http://registry.npmjs.org/a.tgz', 'integrity': 'sha512-x'},
-            {'resolved': 'https://registry.npmjs.org.evil.example/a.tgz', 'integrity': 'sha512-x'},
-            {'resolved': 'https://100.76.72.59:8080/healthz', 'integrity': 'sha512-x'},
-            {'resolved': 'https://registry.npmjs.org/a.tgz', 'integrity': 'sha1-x'},
-            {'resolved': 'https://registry.npmjs.org/a.tgz'},
-            {'version': 'file:../x', 'link': True},
-            {'version': '1.0.0'},
-        ]
-        for entry in bad:
+        fixture = self.fixture()
+        good = 'https://registry.npmjs.org/a/-/a-1.0.0.tgz'
+        for entry in ({'resolved': 'http://registry.npmjs.org/a/-/a-1.0.0.tgz', 'integrity': sri(b'')},
+                      {'resolved': 'https://registry.npmjs.org.evil.example/a/-/a.tgz', 'integrity': sri(b'')},
+                      {'resolved': 'https://100.76.72.59:8080/healthz', 'integrity': sri(b'')},
+                      {'resolved': 'https://registry.npmjs.org/a/-/../../x.tgz', 'integrity': sri(b'')},
+                      {'resolved': 'https://registry.npmjs.org/a/-/a.tgz?x=1', 'integrity': sri(b'')},
+                      {'resolved': good, 'integrity': 'sha1-abc'},
+                      {'resolved': good},
+                      {'version': 'file:../x', 'link': True},
+                      {'version': '1.0.0'}):
             with self.subTest(entry=entry), self.assertRaises(p.Refused):
-                p.check_tree(self.tree(npm={'node_modules/a': entry}), self.args())
+                fixture.write(npm={'node_modules/a': entry})
+                p.check_tree(fixture.root, args())
 
-    def test_refuses_npm_workspaces(self):
+    def test_refuses_npm_workspaces_and_unpinned_toolchain(self):
+        fixture = self.fixture()
+        fixture.write(package_json={'name': 'x', 'workspaces': ['a']})
         with self.assertRaises(p.Refused):
-            p.check_tree(self.tree(package_json={'name': 'x', 'workspaces': ['a']}), self.args())
+            p.check_tree(fixture.root, args())
+        fixture.write(toolchain='stable')
+        with self.assertRaises(p.Refused):
+            p.check_tree(fixture.root, args())
 
-    def test_toolchain_must_be_pinned(self):
+    def test_ort_needs_one_ort_sys(self):
         with self.assertRaises(p.Refused):
-            p.check_tree(self.tree(toolchain='stable'), self.args())
+            p.check_tree(self.fixture().root, args('--ort-target', TARGET))
+        _, plan = p.check_tree(self.fixture(ort=True).root, args('--ort-target', TARGET))
+        self.assertEqual(plan['ort'], ('ort-sys', '2.0.0-rc.12'))
 
-    def test_ort_needs_one_crates_io_ort_sys(self):
+
+class Workspace(Tree):
+    def test_uses_workspace_root_lock_not_a_decoy_next_to_the_member(self):
+        fixture = self.fixture()
+        (fixture.root / 'Cargo.toml').write_text('[workspace]\nmembers = ["src-tauri"]\n')
+        (fixture.root / 'src-tauri/Cargo.toml').write_text('[package]\nname = "app"\nversion = "0.1.0"\n')
+        (fixture.root / 'Cargo.lock').write_text(
+            fixture.lock + '[[package]]\nname = "x"\nversion = "1.0.0"\nsource = "git+http://100.64.0.1:8080/a/b#' + 'c' * 40 + '"\n')
         with self.assertRaises(p.Refused):
-            p.check_tree(self.tree(), self.args('--ort-target', 'x86_64-unknown-linux-gnu'))
-        lock = cargo_lock('[[package]]', 'name = "ort-sys"', 'version = "2.0.0-rc.12"',
-                          f'source = "{CRATES}"', f'checksum = "{SUM}"')
-        report, _ = p.check_tree(self.tree(lock=lock), self.args('--ort-target', 'x86_64-unknown-linux-gnu'))
-        self.assertEqual(report['ort_sys'], '2.0.0-rc.12')
+            p.check_tree(fixture.root, args())
+
+    def test_member_without_root_lock_is_refused(self):
+        fixture = self.fixture()
+        (fixture.root / 'Cargo.toml').write_text('[workspace]\nmembers = ["src-tauri"]\n')
+        (fixture.root / 'src-tauri/Cargo.toml').write_text('[package]\nname = "app"\nversion = "0.1.0"\n')
+        with self.assertRaises(p.Refused):
+            p.check_tree(fixture.root, args())
+
+    def test_package_workspace_key_is_refused(self):
+        fixture = self.fixture()
+        (fixture.root / 'src-tauri/Cargo.toml').write_text('[package]\nname = "a"\nversion = "0.1.0"\nworkspace = "../b"\n')
+        with self.assertRaises(p.Refused):
+            p.check_tree(fixture.root, args())
 
 
 class Arguments(unittest.TestCase):
     def test_refuses_unsafe_paths_and_ids(self):
-        for argv in (['check', '--cargo-manifest', '../Cargo.toml'],
-                     ['check', '--cargo-manifest', '/etc/Cargo.toml'],
-                     ['check', '--cargo-manifest', 'src/Cargo.lock'],
-                     ['check', '--npm-dir', 'a/../..'],
-                     ['check'],
-                     ['check', '--npm-dir', '.', '--ort-target', 'x86_64-unknown-linux-gnu'],
-                     ['check', '--npm-dir', '.', '--ort-target', 'x;rm'],
+        for argv in (['check', '--archive', 'x', '--cargo-manifest', '../Cargo.toml'],
+                     ['check', '--archive', 'x', '--cargo-manifest', '/etc/Cargo.toml'],
+                     ['check', '--archive', 'x', '--cargo-manifest', 'src/Cargo.lock'],
+                     ['check', '--archive', 'x', '--npm-dir', 'a/../..'],
+                     ['check', '--archive', 'x'],
+                     ['check', '--npm-dir', '.'],
+                     ['check', '--archive', 'x', '--npm-dir', '.', '--ort-target', TARGET],
+                     ['check', '--archive', 'x', '--npm-dir', '.', '--ort-target', 'x;rm'],
                      ['build-account', '--npm-dir', '.', '--repo-id', 'abc'],
                      ['apply', '--npm-dir', '.', '--repo-id', 'a' * 64, '--release', 'main']):
             with self.subTest(argv=argv), self.assertRaises(p.Refused):
                 p.parse_args(argv)
 
-    def test_apply_must_come_first_and_needs_root(self):
+    def test_apply_refuses_without_root(self):
         if os.geteuid() == 0:
             self.skipTest('runs as root')
         self.assertEqual(p.main(['apply', '--npm-dir', '.', '--repo-id', 'a' * 64, '--release', 'f' * 40]), 1)
+
+    def test_curl_config_refuses_injection(self):
+        for url in ('https://a/"\nurl = "http://x', 'http://static.crates.io/x', 'https://a/b c'):
+            with self.subTest(url=url), self.assertRaises(p.Refused):
+                p.curl_config([(url, 'x')])
 
 
 class Snapshot(unittest.TestCase):
@@ -150,134 +244,228 @@ class Snapshot(unittest.TestCase):
         root = self.extract([('a', b'', tarfile.DIRTYPE), ('a/b.txt', b'hi', tarfile.REGTYPE)])
         self.assertEqual((root / 'a/b.txt').read_text(), 'hi')
 
-    def test_refuses_links_traversal_and_secrets(self):
+    def test_refuses_links_traversal_and_protected_paths(self):
         for entries in ([('link', b'', tarfile.SYMTYPE)], [('../x', b'x', tarfile.REGTYPE)],
                         [('/abs', b'x', tarfile.REGTYPE)], [('.env', b'x', tarfile.REGTYPE)],
-                        [('a/secrets/k', b'x', tarfile.REGTYPE)], [('.git/config', b'x', tarfile.REGTYPE)]):
+                        [('a/.ENV.local', b'x', tarfile.REGTYPE)], [('a/secrets/k', b'x', tarfile.REGTYPE)],
+                        [('.git/config', b'x', tarfile.REGTYPE)]):
             with self.subTest(entries=entries), self.assertRaises(p.Refused):
                 self.extract(entries)
 
 
 class OnnxRuntime(unittest.TestCase):
-    URL = 'https://cdn.pyke.io/0/pyke:ort-rs/ms@1.24.2/x86_64-unknown-linux-gnu.tar.lzma2'
-
     def test_find_dist_picks_none_row_and_checks_url(self):
-        dist = (f'cu12\tx86_64-unknown-linux-gnu\t{self.URL}\t{"1" * 64}\n'
-                f'none\tx86_64-unknown-linux-gnu\t{self.URL}\t{"2" * 64}\n')
-        self.assertEqual(p.find_dist(dist, 'x86_64-unknown-linux-gnu'), (self.URL, '2' * 64))
+        dist = (f'cu12\t{TARGET}\t{ORT_URL}\t{"1" * 64}\n'
+                f'none\t{TARGET}\t{ORT_URL}\t{"2" * 64}\n')
+        self.assertEqual(p.find_dist(dist, TARGET), (ORT_URL, '2' * 64))
         with self.assertRaises(p.Refused):
-            p.find_dist(f'none\tx86_64-unknown-linux-gnu\thttps://evil.example/x.tar.lzma2\t{"2" * 64}\n',
-                        'x86_64-unknown-linux-gnu')
+            p.find_dist(f'none\t{TARGET}\thttps://evil.example/x.tar.lzma2\t{"2" * 64}\n', TARGET)
         with self.assertRaises(p.Refused):
             p.find_dist(dist, 'aarch64-unknown-linux-gnu')
 
-    def test_reads_dist_from_crate(self):
-        crate = gzip.compress(tar_bytes([('ort-sys-1.0.0/build/download/dist.txt', b'row', tarfile.REGTYPE)]))
-        self.assertEqual(p.read_crate_file(crate, 'ort-sys-1.0.0/build/download/dist.txt'), 'row')
-
-    def lzma2(self, data):
-        return lzma.compress(data, format=lzma.FORMAT_RAW,
-                             filters=[{'id': lzma.FILTER_LZMA2, 'dict_size': p.ORT_DICT}])
-
-    def test_raw_lzma2_round_trip_and_extract(self):
+    def test_raw_lzma2_round_trip_truncation_and_unsafe_members(self):
         tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(lambda: __import__('shutil').rmtree(tmp))
+        self.addCleanup(shutil.rmtree, tmp)
         plain = tar_bytes([('lib', b'', tarfile.DIRTYPE), ('lib/libonnxruntime.a', b'x' * 5000, tarfile.REGTYPE)])
-        (tmp / 'a.lzma2').write_bytes(self.lzma2(plain))
+        (tmp / 'a.lzma2').write_bytes(lzma2(plain))
         p.decompress_lzma2(tmp / 'a.lzma2', tmp / 'a.tar')
         self.assertEqual((tmp / 'a.tar').read_bytes(), plain)
         (tmp / 'out').mkdir()
         self.assertEqual(p.extract_native(tmp / 'a.tar', tmp / 'out'), 1)
-        self.assertEqual((tmp / 'out/lib/libonnxruntime.a').read_bytes(), b'x' * 5000)
-
-    def test_truncated_stream_and_unsafe_members_refused(self):
-        tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(lambda: __import__('shutil').rmtree(tmp))
-        data = self.lzma2(tar_bytes([('a', b'x' * 100000, tarfile.REGTYPE)]))
+        data = lzma2(tar_bytes([('a', os.urandom(100000), tarfile.REGTYPE)]))
         (tmp / 'cut.lzma2').write_bytes(data[: len(data) // 2])
         with self.assertRaises(p.Refused):
             p.decompress_lzma2(tmp / 'cut.lzma2', tmp / 'cut.tar')
-        for entries in ([('link', b'', tarfile.SYMTYPE)], [('../x', b'x', tarfile.REGTYPE)],
-                        [('/x', b'x', tarfile.REGTYPE)]):
+        for entries in ([('link', b'', tarfile.SYMTYPE)], [('../x', b'x', tarfile.REGTYPE)], [('/x', b'x', tarfile.REGTYPE)]):
             (tmp / 'bad.tar').write_bytes(tar_bytes(entries))
-            out = Path(tempfile.mkdtemp(dir=tmp))
             with self.subTest(entries=entries), self.assertRaises(p.Refused):
-                p.extract_native(tmp / 'bad.tar', out)
+                p.extract_native(tmp / 'bad.tar', Path(tempfile.mkdtemp(dir=tmp)))
 
 
-class CargoConfig(unittest.TestCase):
+class Config(unittest.TestCase):
+    def test_cargo_config_replaces_sources_and_parses(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        _, plan = p.check_tree(Fixture(Path(tmp.name)).root, args())
+        text = p.cargo_config(plan, '/cache/native/onnxruntime-ortsys-2.0.0-rc.12-acc1cba79c33-' + TARGET)
+        data = tomllib.loads(text)
+        self.assertEqual(data['source']['crates-io']['replace-with'], 'm5-local-registry')
+        self.assertEqual(data['source']['m5-local-registry']['local-registry'], '/cache/local-registry')
+        upstream = data['source'][f'm5-git-{REV}-upstream']
+        self.assertEqual((upstream['git'], upstream['rev']), ('https://github.com/tauri-apps/global-hotkey', REV))
+        self.assertEqual(data['source'][f'm5-git-{REV}']['directory'], f'/cache/vendor-git/{REV}')
+        self.assertTrue(data['env']['ORT_LIB_LOCATION'].startswith('/cache/native/onnxruntime-'))
+        with self.assertRaises(p.Refused):
+            p.cargo_config(plan, '/cache/native/x"\n[build]')
+
+
+FAKE_PODMAN = r'''#!/usr/bin/env python3
+import hashlib, json, os, shutil, subprocess, sys
+argv = sys.argv[1:]
+with open(os.environ['FAKE_LOG'], 'a') as log:
+    log.write(json.dumps(argv) + '\n')
+if argv[:1] in (['ps'], ['rm']):
+    sys.exit(0)
+mounts = {}
+for i, a in enumerate(argv):
+    if a == '--mount':
+        parts = dict(x.split('=', 1) for x in argv[i + 1].split(',') if '=' in x)
+        mounts[parts['dst']] = parts['src']
+entry = argv[argv.index('--entrypoint') + 1:]
+program, rest = entry[0], entry[2:]
+if program == 'curl':
+    lines = open(os.path.join(mounts['/dl'], 'urls.txt')).read().splitlines()
+    for url_line, out_line in zip(lines[::2], lines[1::2]):
+        url = url_line.split('"')[1]
+        out = os.path.join(mounts['/dl'], out_line.split('"')[1][len('/dl/'):])
+        src = os.path.join(os.environ['FAKE_FILES'], hashlib.sha256(url.encode()).hexdigest())
+        if not os.path.exists(src):
+            sys.exit(22)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        shutil.copyfile(src, out)
+    sys.exit(0)
+if program == 'python3':
+    code = rest[rest.index('-c') + 1]
+    code = code.replace("Path('/stage')", 'Path(' + repr(mounts['/stage']) + ')')
+    code = code.replace("Path('/cache')", 'Path(' + repr(mounts['/cache']) + ')')
+    sys.exit(subprocess.run([sys.executable, '-I', '-c', code]).returncode)
+if program == 'cargo' and 'locate-project' in rest:
+    print(os.environ.get('FAKE_WORKSPACE', '/src/src-tauri/Cargo.toml'))
+    sys.exit(0)
+sys.exit(int(os.environ.get('FAKE_EXIT', '0')) if program == 'cargo' else 0)
+'''
+
+
+def reset_signals():
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, signal.SIG_DFL)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
+class BuildAccount(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.home = Path(tmp.name) / 'cargo'
-        self.scratch = Path(tmp.name) / 'scratch'
-        self.home.mkdir()
-        self.scratch.mkdir()
+        self.addCleanup(reset_signals)
+        base = Path(tmp.name)
+        self.home = base / 'home'
+        self.repo = self.home / 'state/repos' / ('a' * 64)
+        self.cache = self.repo / 'cache'
+        for path in ('cargo', 'npm'):
+            (self.cache / path).mkdir(parents=True)
+        (self.home / 'state/locks').mkdir(parents=True)
+        self.log = base / 'podman.log'
+        self.files = base / 'upstream'
+        self.files.mkdir()
+        (base / 'project').mkdir()
+        self.fixture = Fixture(base / 'project', ort=True)
+        for url, data in self.fixture.files.items():
+            (self.files / sha256(url.encode())).write_bytes(data)
+        podman = base / 'podman'
+        podman.write_text(FAKE_PODMAN.replace('#!/usr/bin/env python3', '#!' + sys.executable, 1))
+        podman.chmod(0o755)
+        patches = [mock.patch.object(p, 'HOME', self.home), mock.patch.object(p, 'PODMAN', str(podman)),
+                   mock.patch.object(p, 'FORBID_ROOT', False), mock.patch.object(p, 'check_filesystem', lambda: None),
+                   mock.patch.dict(os.environ, {'FAKE_LOG': str(self.log), 'FAKE_FILES': str(self.files)})]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
 
-    def test_parks_untrusted_config_during_fetch_and_writes_managed_one(self):
-        (self.home / 'config.toml').write_text('[build]\nrustc-wrapper = "/cache/evil"\n')
-        (self.home / 'config').write_text('[build]\nrustc-wrapper = "/cache/evil"\n')
-        parked = p.park_cargo_config(self.home, self.scratch)
-        self.assertFalse((self.home / 'config.toml').exists())
-        self.assertFalse((self.home / 'config').exists())
-        text = p.write_cargo_config(self.home, '/cache/native/onnxruntime-ortsys-2.0.0-rc.12-acc1cba79c33-x86_64-unknown-linux-gnu', parked)
-        self.assertEqual((self.home / 'config.toml').read_text(), text)
-        self.assertNotIn('rustc-wrapper', text)
-        self.assertIn('ORT_LIB_LOCATION = "/cache/native/', text)
-        self.assertFalse((self.home / 'config').exists())
-        self.assertTrue((self.home / 'config.toml.prev').exists())
+    def run_account(self):
+        stdin = self.fixture.snapshot()
+        with mock.patch.object(p.sys, 'stdin', mock.Mock(buffer=stdin)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            p.build_account(args('--ort-target', TARGET, mode='build-account'), 'img@sha256:' + 'c' * 64)
 
-    def test_without_ort_restores_previous_config(self):
-        (self.home / 'config.toml').write_text('[env]\nORT_LIB_LOCATION = "/cache/native/old"\n')
-        parked = p.park_cargo_config(self.home, self.scratch)
-        p.write_cargo_config(self.home, None, parked)
-        self.assertIn('/cache/native/old', (self.home / 'config.toml').read_text())
+    def calls(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text().splitlines() if line.startswith('["run"')]
 
-    def test_refuses_linked_config_and_odd_location(self):
-        (self.home / 'config.toml').symlink_to('/etc/passwd')
-        with self.assertRaises(p.Refused):
-            p.park_cargo_config(self.home, self.scratch)
-        with self.assertRaises(p.Refused):
-            p.write_cargo_config(self.home, '/cache/native/x"\n[build]', {})
-
-
-class Containers(unittest.TestCase):
-    def test_online_and_offline_container_contract(self):
-        args = p.parse_args(['check', '--cargo-manifest', 'src-tauri/Cargo.toml'])
-        image = 'localhost/gille-build@sha256:' + 'c' * 64
-        online = list(p.cargo_steps(image, Path('/c'), Path('/s'), args, '1.99.0', offline=False))
-        offline = list(p.cargo_steps(image, Path('/c'), Path('/s'), args, '1.99.0', offline=True))
-        for command, _ in online + offline:
-            joined = ' '.join(command)
-            for flag in ('--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges',
-                         '--pull=never', '--userns=keep-id', 'dst=/src,ro', 'RUSTUP_TOOLCHAIN=1.99.0',
-                         'RUSTUP_AUTO_INSTALL=0', '--workdir=/tmp', 'npm_config_ignore_scripts=true'):
+    def test_only_curl_is_networked_and_the_cache_is_filled(self):
+        self.run_account()
+        calls = self.calls()
+        networked = [c for c in calls if '--network=none' not in c]
+        self.assertEqual({c[c.index('--entrypoint') + 1] for c in networked}, {'curl'})
+        for call in networked:
+            joined = ' '.join(call)
+            self.assertNotIn('dst=/cache', joined)
+            for flag in ('--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pull=never',
+                         '--userns=keep-id', '--proto =https', '--max-redirs 0', '--fail'):
                 self.assertIn(flag, joined)
-            self.assertNotIn('--network=host', joined)
-            self.assertNotIn('--privileged', joined)
-            self.assertNotIn('RUSTC_WRAPPER', joined)
-            self.assertEqual(command[command.index('--entrypoint') + 1:][:3], ['cargo', image, 'fetch'])
-        self.assertNotIn('--network=none', ' '.join(online[0][0]))
-        self.assertIn('--network=none', ' '.join(offline[0][0]))
-        self.assertIn('--offline', offline[0][0])
-        self.assertIn('CARGO_NET_OFFLINE=true', ' '.join(offline[0][0]))
+        registry = self.cache / 'local-registry'
+        self.assertTrue((registry / 'serde_json-1.0.157.crate').is_file())
+        index = (registry / 'index/se/rd/serde_json').read_text()
+        self.assertIn('1.0.157', index)
+        self.assertNotIn('1.0.149', index)  # only locked versions are kept
+        vendored = self.cache / f'vendor-git/{REV}/global-hotkey'
+        self.assertTrue((vendored / 'Cargo.toml').is_file())
+        self.assertTrue((vendored / '.cargo-checksum.json').is_file())
+        self.assertFalse((vendored / 'link').exists())
+        config = tomllib.loads((self.cache / 'cargo/config.toml').read_text())
+        location = config['env']['ORT_LIB_LOCATION']
+        self.assertTrue((self.cache / location[len('/cache/'):] / 'lib/libonnxruntime.a').is_file())
+        offline = [' '.join(c) for c in calls if '--network=none' in c]
+        self.assertTrue(any('--entrypoint npm' in c and 'cache add /stage/npm/' in c for c in offline))
+        self.assertTrue(any('fetch --locked --offline' in c and 'CARGO_HOME=/cache/cargo' in c for c in offline))
+        self.assertTrue(any('ci --offline' in c and 'npm_config_cache=/cache/npm' in c for c in offline))
+        self.assertEqual(list(self.repo.glob('.prewarm-*')), [])
 
-    def test_npm_runs_from_lock_copies_without_scripts(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        source, scratch = Path(tmp.name) / 's', Path(tmp.name) / 'w'
-        source.mkdir()
-        scratch.mkdir()
-        (source / 'package.json').write_text('{}')
-        (source / 'package-lock.json').write_text('{}')
-        (source / '.npmrc').write_text('registry=https://evil.example/\n')
-        args = p.parse_args(['check', '--npm-dir', '.'])
-        (command, _), = p.npm_steps('i@sha256:' + 'c' * 64, Path('/c'), source, scratch, args, offline=False)
-        work = scratch / 'npm-0-online'
-        self.assertEqual(sorted(x.name for x in work.iterdir()), ['package-lock.json', 'package.json'])
-        self.assertIn('--ignore-scripts', command)
-        self.assertIn('npm_config_userconfig=/dev/null', ' '.join(command))
-        self.assertIn('npm_config_registry=https://registry.npmjs.org/', ' '.join(command))
+    def test_rerun_keeps_the_rollback_config_and_index_union(self):
+        (self.cache / 'cargo/config.toml').write_text('# before prewarm\n')
+        self.run_account()
+        first = (self.cache / 'cargo/config.toml').read_text()
+        self.run_account()
+        self.assertEqual((self.cache / 'cargo/config.toml').read_text(), first)
+        self.assertEqual((self.cache / 'cargo/config.toml.prev').read_text(), '# before prewarm\n')
+
+    def test_merge_never_writes_through_links_a_build_planted(self):
+        victim = self.home / 'victim'
+        victim.write_text('safe')
+        (self.cache / 'cargo/config.toml').write_text('old')
+        (self.cache / 'cargo/config.toml.prev').symlink_to(victim)
+        (self.cache / 'local-registry').mkdir()
+        (self.cache / 'local-registry/serde_json-1.0.157.crate').symlink_to(victim)
+        self.run_account()
+        self.assertEqual(victim.read_text(), 'safe')
+        self.assertEqual((self.cache / 'cargo/config.toml.prev').read_text(), 'old')
+
+    def test_tampered_download_is_refused_before_the_cache_changes(self):
+        url = 'https://static.crates.io/crates/serde_json/serde_json-1.0.157.crate'
+        (self.files / sha256(url.encode())).write_bytes(b'tampered')
+        (self.cache / 'cargo/config.toml').write_text('keep')
+        with self.assertRaises(p.Refused):
+            self.run_account()
+        self.assertEqual((self.cache / 'cargo/config.toml').read_text(), 'keep')
+        self.assertFalse((self.cache / 'local-registry').exists())
+        self.assertEqual(list(self.repo.glob('.prewarm-*')), [])
+
+    def test_npm_tarball_and_ort_archive_must_match(self):
+        for url in (self.fixture.yocto, ORT_URL):
+            with self.subTest(url=url):
+                original = (self.files / sha256(url.encode())).read_bytes()
+                (self.files / sha256(url.encode())).write_bytes(b'tampered')
+                with self.assertRaises(p.Refused):
+                    self.run_account()
+                (self.files / sha256(url.encode())).write_bytes(original)
+
+    def test_refuses_when_cargo_resolves_another_workspace(self):
+        with mock.patch.dict(os.environ, {'FAKE_WORKSPACE': '/src/Cargo.toml'}), self.assertRaises(p.Refused):
+            self.run_account()
+        self.assertFalse(any('--network=none' not in c for c in self.calls()))
+
+    def test_refuses_while_a_build_holds_a_slot(self):
+        handle = os.open(self.home / 'state/locks/slot-1.lock', os.O_CREAT | os.O_RDWR)
+        self.addCleanup(os.close, handle)
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        with self.assertRaises(p.Refused):
+            self.run_account()
+        self.assertEqual(self.calls(), [])
+
+    def test_removes_stale_scratch_from_an_interrupted_run(self):
+        (self.repo / '.prewarm-old').mkdir()
+        self.run_account()
+        self.assertFalse((self.repo / '.prewarm-old').exists())
 
 
 if __name__ == '__main__':

@@ -7,10 +7,11 @@ project's cache for one exact revision. It changes nothing in the worker, the SS
 the image or the build containers. Builds keep `--network=none` and npm install scripts stay off.
 Tracked in INFER-572.
 
-## What it does
+## Use
 
-`scripts/m5-build-prewarm.sh` runs on the operator machine. It needs a clean gille-inference
-checkout at the accepted release, the project checkout and the project's full revision SHA:
+Run on the operator machine, in a clean gille-inference checkout at the accepted release. It needs
+the project checkout and the project's full revision SHA, and Python 3.11.4 or newer with `lzma`
+(on macOS, Homebrew `python3`; the script finds it):
 
 ```sh
 scripts/m5-build-prewarm.sh dry-run <accepted-full-sha> <project-checkout> <project-full-sha> \
@@ -20,58 +21,73 @@ scripts/m5-build-prewarm.sh apply   <accepted-full-sha> <project-checkout> <proj
   --cargo-manifest src-tauri/Cargo.toml --npm-dir . --ort-target x86_64-unknown-linux-gnu
 ```
 
-1. It computes the repository id the same way as the `m5 build` client (SHA-256 of the realpath of
-   the Git common directory), so every worktree of the project uses the same cache.
-2. It makes a `git archive` of the exact project revision. It refuses `.env*`, `secrets/` and
-   `.git` paths and anything above 128 MiB, as the client does.
-3. `dry-run` stops after a local lockfile check. `apply` sends the archive and the reviewed host
-   script from the release to the M5 over the operator SSH alias, as `deploy-m5-build.sh` does.
+Before `apply`, run one `m5 build` from the project so its repository cache exists, and make sure
+no build is running: the prewarm takes all three build slots and refuses while any is busy.
+
+## What it does
+
+On the operator machine the script computes the repository id the same way as the `m5 build`
+client (SHA-256 of the realpath of the Git common directory), so every worktree of the project
+uses the same cache. It makes a `git archive` of the exact revision (at most 128 MiB) and checks
+that archive with the host's own rules before anything is sent: no `.env*`, `secrets` or `.git`
+path component, no links, and the lockfile allowlist below. `dry-run` stops there. `apply` sends
+the archive and the host script from the release over the operator SSH alias, as
+`deploy-m5-build.sh` does.
 
 On the M5, root only checks the staged payload, the release marker and the closed builder config,
 then runs `scripts/m5-build-prewarm-host.py` as `gille-build`. Root never parses project data. As
 the build account the script:
 
-- requires the repository cache to exist already (run one `m5 build` from the project first) and
-  at least 4 GiB free on the build filesystem;
-- checks every lockfile source against a fixed allowlist before any network access: crates.io
-  with a checksum, `github.com` git sources pinned to a full commit, and npm packages resolved
-  from `https://registry.npmjs.org/` with `sha512` integrity. Anything else, npm workspaces and
-  linked or bundled npm entries are refused with the package name;
-- parks the cache's own `cargo/config` and `cargo/config.toml` during the fetch, because builds can
-  write their cache and those files could name a compiler wrapper;
-- runs `cargo fetch --locked` and `npm ci --ignore-scripts` in one-shot containers of the installed
-  builder image. These are networked through rootless Podman's default user-mode network and are
-  otherwise locked down like a build: read-only root, no capabilities, no new privileges, 2 CPUs,
-  8 GiB, 512 pids, 30 minutes. Cargo runs with its working directory outside the snapshot, so a
-  repository `.cargo/config.toml` or `rust-toolchain.toml` is not read; the toolchain is pinned
-  from `rust-toolchain.toml` with `RUSTUP_TOOLCHAIN` and auto-install off. npm sees only copies of
-  `package.json` and `package-lock.json`, no `.npmrc`;
-- with `--ort-target`, takes the ONNX Runtime artifact from the ort-sys crate in the cache after
-  checking that crate against its `Cargo.lock` checksum. It downloads only from
-  `https://cdn.pyke.io/0/pyke:ort-rs/`, checks the SHA-256 from `dist.txt` (feature set `none`),
-  unpacks the raw LZMA2 stream with a path-checked extractor that accepts regular files only, and
-  writes `cargo/config.toml` with `ORT_LIB_LOCATION` pointing at a new versioned directory under
-  `/cache/native/`. The previous config is kept as `config.toml.prev`;
-- proves the result offline: `cargo fetch --locked --offline` and `npm ci --offline` with
-  `--network=none`. A missing package fails this step with its name and version.
+1. refuses unless the build home is the separate filesystem of at most 64 GiB with 4 GiB free,
+   the repository cache already exists, and it can take all three worker slot locks with no
+   build-account container running;
+2. checks the lockfiles. Cargo: every remote package is from crates.io with a checksum, or from a
+   `github.com` repository pinned to a full commit; the checked `Cargo.lock` is the one at the
+   workspace root, confirmed with `cargo locate-project --workspace` in an offline container, and
+   `package.workspace` is refused. npm: lockfile version 2 or 3, no workspaces, no linked or
+   bundled entries, every tarball from `https://registry.npmjs.org/` with a `sha512` integrity;
+3. downloads exactly the files those lockfiles name, and nothing else: no package manager runs
+   with network. One container runs `curl` over https only, without following redirects, on a list
+   of URLs the script builds from validated names and versions: `index.crates.io` (index entries),
+   `static.crates.io` (crates), `codeload.github.com` (one tarball per pinned commit, so no
+   submodules), `registry.npmjs.org` and, with `--ort-target`, `cdn.pyke.io` (ONNX Runtime). That
+   container mounts only an empty download directory;
+4. verifies every file in private scratch: crate SHA-256 against `Cargo.lock`, the index lines it
+   keeps against the same checksum, npm SHA-512 against the lock integrity, and the ONNX Runtime
+   archive against the SHA-256 in `dist.txt` (feature set `none`) of the ort-sys crate that was
+   just verified. Archives are unpacked with path checks: regular files only (links in a vendored
+   git package are dropped), nothing outside the target;
+5. stages a Cargo local registry (locked versions only), a Cargo directory source per pinned git
+   commit, the unpacked ONNX Runtime under a versioned name, and a managed `cargo/config.toml`
+   that replaces crates.io and each git source with them and sets `ORT_LIB_LOCATION`. An offline
+   container merges this into the cache: index files are a union with what is already there, so
+   earlier prewarmed revisions keep working, and the previous config is kept as
+   `config.toml.prev` (not overwritten when a rerun writes the same config). Because the merge
+   runs in the container, a link a build planted in its cache cannot redirect a write to the host;
+6. adds the npm tarballs with `npm cache add` and proves the result offline, with
+   `--network=none`: `cargo fetch --locked --offline` and `npm ci --offline` against the cache.
 
-The script prints one JSON line per step. Keep the output as the receipt in the ticket.
+Every step prints one JSON line. Keep the output as the receipt in the ticket. A failure before
+step 5 leaves the cache untouched; scratch is removed on exit, also after SIGTERM or a dropped
+SSH connection, and a leftover from a killed run is removed at the next start.
 
 ## Limits
 
-- The lockfile allowlist limits what the networked containers are asked to fetch. It is not an
-  egress filter: Cargo and npm from the pinned image are trusted to fetch only what the lockfile
-  names. No project code runs: `cargo fetch` runs no build scripts and npm scripts are off.
-- Only the cache of the named repository is written. It is already writable by that repository's
-  own builds, so this adds no new trust.
-- A dependency bump in the project needs a new prewarm. A new ort-sys version needs
-  `--ort-target` again; without it the old `ORT_LIB_LOCATION` stays in place.
-- Projects with npm workspaces, linked packages or other registries are refused. Extend the
+- After the first prewarm, the project's builds read crates only from the local registry. A
+  revision whose lockfile names a crate that was never prewarmed fails offline, as before.
+- A git dependency must be a standalone package in its repository (no workspace inheritance);
+  otherwise the prewarm refuses and names it.
+- The download container still uses rootless Podman's default outbound network; what it fetches
+  is fixed by the URL list, not by an egress filter. curl follows no redirects, and every byte is
+  checked against the lockfiles (git tarballs rely on GitHub's TLS and the pinned commit).
+- A new ort-sys version needs `--ort-target` again. Without it the managed config has no
+  `ORT_LIB_LOCATION`.
+- Projects with other registries, npm workspaces or linked packages are refused. Extend the
   allowlist only through a reviewed change in this repository.
 
 ## Undo
 
-Delete the new directory under `<repo cache>/native/` and restore `cargo/config.toml.prev` as
-`cargo/config.toml`. Downloaded crates and npm tarballs stay in the cache; they are content
-addressed and only used when a lockfile names them. Removing a whole repository cache needs
-scoped cleanup approval as for other build data.
+Restore `cargo/config.toml.prev` as `cargo/config.toml` in the repository cache (or delete the
+managed file to fall back to Cargo's own cache). `local-registry/`, `vendor-git/` and `native/`
+then sit unused; removing them, or a whole repository cache, needs scoped cleanup approval as
+for other build data.
