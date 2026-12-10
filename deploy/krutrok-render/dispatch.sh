@@ -34,7 +34,7 @@ log() { echo "krutrok-render: $*" >&2; }
 
 SANDBOX=(-p User="$JOB_USER" -p Group="$JOB_USER" -p PrivateNetwork=yes -p IPAddressDeny=any
   -p RestrictAddressFamilies=AF_UNIX -p PrivateDevices=yes -p DevicePolicy=closed
-  -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes -p PrivateIPC=yes
+  -p ProtectSystem=strict -p ProtectHome=yes -p "TemporaryFileSystem=/tmp:size=$TMP_MAX,mode=1777" -p PrivateIPC=yes
   -p TemporaryFileSystem=/run -p "TemporaryFileSystem=/var:ro" -p "TemporaryFileSystem=/dev/shm:size=1G,mode=1777"
   -p "InaccessiblePaths=$HIDE" -p NoNewPrivileges=yes -p ProtectKernelTunables=yes
   -p ProtectKernelModules=yes -p ProtectKernelLogs=yes -p ProtectControlGroups=yes -p ProtectClock=yes
@@ -45,7 +45,7 @@ SANDBOX=(-p User="$JOB_USER" -p Group="$JOB_USER" -p PrivateNetwork=yes -p IPAdd
   -p IOWeight=10 -p IOSchedulingClass=idle -p OOMScoreAdjust=1000 -p MemoryMax="$MEMORY_MAX"
   -p MemorySwapMax=0 -p TasksMax="$TASKS_MAX" -p LimitFSIZE="$FILE_MAX")
 MIRROR_SANDBOX=(-p User="$MIRROR_USER" -p Group="$MIRROR_USER" -p ProtectSystem=strict
-  -p ProtectHome=yes -p PrivateTmp=yes -p PrivateIPC=yes -p PrivateDevices=yes -p DevicePolicy=closed
+  -p ProtectHome=yes -p "TemporaryFileSystem=/tmp:size=256M,mode=1777" -p PrivateIPC=yes -p PrivateDevices=yes -p DevicePolicy=closed
   -p TemporaryFileSystem=/run -p BindPaths="$MIRROR:$MIRROR_MNT" -p BindReadOnlyPaths="$ETC/mirror/resolv.conf:$MIRROR_RESOLV"
   -p "TemporaryFileSystem=/var:ro" -p "TemporaryFileSystem=/dev/shm:size=64M,mode=1777"
   -p "RestrictAddressFamilies=AF_INET" -p "IPAddressDeny=$MIRROR_DENY"
@@ -190,7 +190,7 @@ run_job() {
 
   # Every phase runs under guarded(): it is stopped (all of this job's units) on cancel, timeout or
   # a reserve breach, and the job then ends without publishing anything.
-  phase_guard || return
+  phase_guard || return 0  # handled: the job has its terminal status; keep draining the queue
   set_status preparing "fetching $COMMIT"
   if ! guarded phase_source "$COMMIT"; then
     [ -n "$stop_reason" ] || { finish failed "$(cat "$SPOOL/$id/why" 2>/dev/null || echo "cannot fetch the krutrok repo")"; return; }

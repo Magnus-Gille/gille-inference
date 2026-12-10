@@ -87,7 +87,7 @@ function conf(extra: Record<string, string> = {}): void {
     MEMORY_MAX: "1G", MEMORY_RESERVE_KB: "1024", DISK_RESERVE_KB: "1", TASKS_MAX: "64", FILE_MAX: "1G",
     LOG_MAX: "100000", RESULT_MAX: "10000000", MAX_ENTRIES: "100", SRC_MAX: "10000000",
     PATCH_MAX: "100000", SPEC_MAX: "100000", MAX_CACHES: "8", KEEP_HOURS: "48", MAX_QUEUE: "20",
-    BLOCKED_V4: "'10.0.0.0/8'", ADMISSION_WAIT: "10", INODE_RESERVE: "1", CACHE_MAX_KB: "100000", HIDE: "'-/mnt -/srv'", MIRROR_DENY: "'localhost 10.0.0.0/8'", MIRROR_RESOLV: join(T, "mnt/resolv.conf"),
+    BLOCKED_V4: "'10.0.0.0/8'", ADMISSION_WAIT: "10", INODE_RESERVE: "1", TMP_MAX: "64M", CACHE_MAX_KB: "100000", HIDE: "'-/mnt -/srv'", MIRROR_DENY: "'localhost 10.0.0.0/8'", MIRROR_RESOLV: join(T, "mnt/resolv.conf"),
     PROBE_ADDRS: "'127.0.0.1:1'", ...extra,
   };
   writeFileSync(join(T, "render.conf"), Object.entries(values).map(([k, v]) => `${k}=${v}\n`).join(""));

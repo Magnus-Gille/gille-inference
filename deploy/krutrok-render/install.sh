@@ -57,6 +57,7 @@ KEEP_HOURS=${KEEP_HOURS:-48}
 MAX_QUEUE=${MAX_QUEUE:-20}
 ADMISSION_WAIT=${ADMISSION_WAIT:-600}
 INODE_RESERVE=${INODE_RESERVE:-1000000}
+TMP_MAX=${TMP_MAX:-2G}                           # private /tmp per job unit (RAM, counted in its memory limit)
 CACHE_MAX_KB=${CACHE_MAX_KB:-20971520}           # all caches together (20 GiB)
 # Host paths no job or mirror unit may see (in addition to /home, /root, /var and /run).
 HIDE='-/mnt -/media -/srv -/boot -/opt/llama.cpp -/dev/hugepages -/dev/mqueue -/etc/ssh -/etc/systemd -/etc/gille-inference -/etc/claude-code -/etc/claude-op -/etc/krutrok-egress -/etc/sudoers.d -/etc/tailscale'
@@ -231,6 +232,7 @@ MAX_QUEUE=$MAX_QUEUE
 ADMISSION_WAIT=$ADMISSION_WAIT
 BLOCKED_V4='$BLOCKED_V4'
 INODE_RESERVE=$INODE_RESERVE
+TMP_MAX=$TMP_MAX
 CACHE_MAX_KB=$CACHE_MAX_KB
 HIDE='$HIDE'
 MIRROR_DENY='localhost link-local multicast $BLOCKED_V4 ::/0'

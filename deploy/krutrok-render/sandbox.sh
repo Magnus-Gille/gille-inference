@@ -34,7 +34,8 @@ restore)
     [ -e "$root/persist/$p" ] || [ -L "$root/persist/$p" ] || continue
     rm -rf "${root:?}/work/src/$p"
     mkdir -p "$(dirname "$root/work/src/$p")"
-    mv "$root/persist/$p" "$root/work/src/$p"
+    # A copy: the saved generation stays until package replaces it, so a stopped job keeps it.
+    cp -a --reflink=auto "$root/persist/$p" "$root/work/src/$p"
   done <"$3"
   ;;
 package)
