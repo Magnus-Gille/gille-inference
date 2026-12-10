@@ -20,6 +20,7 @@ let stopGateway: (() => Promise<void>) | null = null;
 const keys: Record<string, string> = {};
 let revokeDoomed: () => void = () => {};
 let narrowKey: () => unknown = () => {};
+let narrowLive: () => unknown = () => {};
 let hold: Promise<void> | null = null;
 let mcp: typeof import("../src/homeserver/mcp.js");
 
@@ -90,6 +91,8 @@ beforeAll(async () => {
   revokeDoomed = () => keystore.revokeKey("jobs-doomed");
   keys["narrowed"] = mint("jobs-narrowed", "owner", "inference", 1);
   narrowKey = () => keystore.restrictKey("jobs-narrowed", { scope: "ask" });
+  keys["narrowLive"] = mint("jobs-narrow-live", "owner", "inference", 1);
+  narrowLive = () => keystore.restrictKey("jobs-narrow-live", { scope: "ask" });
 
   mcp = await import("../src/homeserver/mcp.js");
   const gw = await import("../src/homeserver/gateway.js");
@@ -294,19 +297,51 @@ describe("asynchronous ask jobs", () => {
     });
     const names = ((await res.json()) as any).result.tools.map((t: any) => t.name).sort();
     expect(names).toEqual(["ask", "ask_batch", "list_models", "model_status", "tokenize"]);
+    // An updated client opts in explicitly and sees them.
+    const optedIn = await fetch(`http://127.0.0.1:${gatewayPort}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${keys["ask"]}`, "user-agent": "m5-cli/1.6.0", "x-m5-client-features": "ask-jobs" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(((await optedIn.json()) as any).result.tools.map((t: any) => t.name)).toContain("submit_batch");
     const id = await submit(keys["ask"]!, [task(0)]);
     await mcp.askJobsIdleForTests();
     expect((await tool(keys["ask"]!, "job_status", { job_id: id })).result.structuredContent.state).toBe("completed");
   });
 
-  it("a stopped job store is replaced, not reused, when the gateway opens again", async () => {
-    const id = await submit(keys["ask"]!, [task(0)]);
+  it("each gateway instance owns its store: closing one leaves another working", async () => {
+    const first = mcp.openAskJobs();
+    const second = mcp.openAskJobs();
+    await first.close();
+    const owner = "key:test";
+    const runner = {
+      runTask: async (index: number) => ({ index, ok: true, model: null, text: "t", finish_reason: null, truncated: null, usage: null, error: null }),
+      notRun: (index: number) => ({ index, ok: false, model: null, text: null, finish_reason: null, truncated: null, usage: null, error: null }),
+      onFault: (index: number) => ({ index, ok: false, model: null, text: null, finish_reason: null, truncated: null, usage: null, error: null }),
+      isOk: (e: { ok: boolean }) => e.ok,
+      sizeOf: () => 1,
+      checkCredential: () => 1,
+    };
+    expect(first.store.submit(owner, [{}], runner as never).ok).toBe(false);
+    const sub = second.store.submit(owner, [{}], runner as never);
+    expect(sub.ok).toBe(true);
+    await second.store.idle();
+    await second.close();
+  });
+
+  it("hides a running job from its key once the key is narrowed", async () => {
+    let release!: () => void;
+    hold = new Promise<void>((r) => { release = r; });
+    const before = upstreamHits;
+    const id = await submit(keys["narrowLive"]!, [task(0, { prompt: "TASK-0 HOLD" }), task(1)]);
+    for (let i = 0; i < 50 && upstreamHits === before; i++) await new Promise((r) => setTimeout(r, 10));
+    expect((await tool(keys["narrowLive"]!, "job_status", { job_id: id })).result.structuredContent.state).toBe("running");
+    narrowLive();
+    expect((await tool(keys["narrowLive"]!, "job_result", { job_id: id })).result._meta.m5_code).toBe("unknown_job");
+    release();
+    hold = null;
     await mcp.askJobsIdleForTests();
-    await mcp.shutdownAskJobs();
-    mcp.openAskJobs();
-    expect((await tool(keys["ask"]!, "job_status", { job_id: id })).result._meta.m5_code).toBe("unknown_job");
-    const again = await submit(keys["ask"]!, [task(1)]);
-    await mcp.askJobsIdleForTests();
-    expect((await tool(keys["ask"]!, "job_status", { job_id: again })).result.structuredContent.state).toBe("completed");
+    expect(upstreamHits - before).toBe(1);
+    expect((await tool(keys["narrowLive"]!, "job_status", { job_id: id })).result._meta.m5_code).toBe("unknown_job");
   });
 });

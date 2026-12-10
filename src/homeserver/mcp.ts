@@ -583,7 +583,7 @@ export function isAdoptionEvidenceToolCall(rawBody: string): boolean {
  * owner-agent code_loop_* tools (#116) are appended only for a real minted owner key carrying
  * agent or admin scope — everyone else never sees them in tools/list.
  */
-function toolDefs(principal: McpPrincipal, cfg: HomeserverConfig, userAgent?: string | null): McpToolDef[] {
+function toolDefs(principal: McpPrincipal, cfg: HomeserverConfig, userAgent?: string | null, clientFeatures: readonly string[] = []): McpToolDef[] {
   const filesCapability = askFilesCapability(principal, cfg);
   const base: McpToolDef[] = [
     TOKENIZE_TOOL,
@@ -731,7 +731,7 @@ function toolDefs(principal: McpPrincipal, cfg: HomeserverConfig, userAgent?: st
       },
     });
   }
-  if (askJobsAvailable(principal, cfg) && advertiseAskJobs(principal, userAgent)) base.push(...askJobToolDefs(askDef));
+  if (askJobsAvailable(principal, cfg) && advertiseAskJobs(principal, userAgent, clientFeatures)) base.push(...askJobToolDefs(askDef));
   if (isCodeLoopOwner(principal)) base.push(...(codeLoopToolDefs() as McpToolDef[]));
   return base;
 }
@@ -1696,6 +1696,10 @@ interface ToolCallContext {
    * unchanged). Also run after admission, immediately before dispatch.
    */
   jobStillAuthorized?: () => boolean;
+  /** INFER-573: this gateway instance's async job store; absent = job tools unavailable. */
+  askJobs?: AskJobStoreHandle;
+  /** INFER-573: features the client opted into with `X-M5-Client-Features` (e.g. "ask-jobs"). */
+  clientFeatures?: readonly string[];
 }
 
 /** A tools/call result: a text content block + isError flag. Never throws for a tool error. */
@@ -2194,48 +2198,49 @@ const ASK_JOB_RETRY_DEFAULT_MS = 15_000;
 const ASK_JOB_RESULT_PAGE_DEFAULT = 25;
 const ASK_JOB_RESULT_PAGE_MAX = 100;
 
-let askJobStore = new AskJobStore<AskBatchEntry>({ ...DEFAULT_ASK_JOB_LIMITS });
-let askJobSweepTimer: ReturnType<typeof setInterval> | null = null;
 const ASK_JOB_SWEEP_INTERVAL_MS = 10 * 60 * 1000;
+export type AskJobStoreHandle = AskJobStore<AskBatchEntry>;
+/** Stores of the gateway instances currently open in this process (test helpers reach them here). */
+const liveAskJobStores = new Set<AskJobStoreHandle>();
 
 /**
- * Gateway start: a fresh job store for this gateway instance, swept on a timer so expired results
- * (and jobs of revoked credentials) are dropped even when nobody calls a job tool.
+ * Gateway start: a job store owned by ONE gateway instance, swept on a timer so expired results
+ * (and jobs of revoked credentials) are dropped even when nobody calls a job tool. The caller
+ * passes `store` to MCP dispatch and calls `close` on stop; other instances are unaffected.
  */
-export function openAskJobs(): void {
-  if (askJobSweepTimer !== null) clearInterval(askJobSweepTimer);
-  void askJobStore.shutdown();
-  askJobStore = new AskJobStore<AskBatchEntry>({ ...DEFAULT_ASK_JOB_LIMITS });
-  const store = askJobStore;
-  askJobSweepTimer = setInterval(() => {
+export function openAskJobs(): { store: AskJobStoreHandle; close: () => Promise<void> } {
+  const store = new AskJobStore<AskBatchEntry>({ ...DEFAULT_ASK_JOB_LIMITS });
+  liveAskJobStores.add(store);
+  const timer = setInterval(() => {
     try {
       store.sweepNow();
     } catch {
       console.warn("ask job: periodic sweep failed", { reason: "internal_error" });
     }
   }, ASK_JOB_SWEEP_INTERVAL_MS);
-  askJobSweepTimer.unref?.();
+  timer.unref?.();
+  return {
+    store,
+    close: async () => {
+      clearInterval(timer);
+      liveAskJobStores.delete(store);
+      await store.shutdown();
+    },
+  };
 }
 
-/** Gateway stop: no task starts after this resolves; this instance's jobs become unreachable. */
-export async function shutdownAskJobs(): Promise<void> {
-  if (askJobSweepTimer !== null) clearInterval(askJobSweepTimer);
-  askJobSweepTimer = null;
-  await askJobStore.shutdown();
-}
-
-/** Tests only: a fresh store with optional tighter limits and a replaceable clock/sleep. */
+/** Tests only: forget every job of every open gateway's store, with optional limits/clock/sleep. */
 export function resetAskJobsForTests(
   limits: Partial<AskJobLimits> = {},
   now?: () => number,
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>,
 ): void {
-  askJobStore = new AskJobStore<AskBatchEntry>({ ...DEFAULT_ASK_JOB_LIMITS, ...limits }, now, sleep);
+  for (const store of liveAskJobStores) store.resetForTests({ ...DEFAULT_ASK_JOB_LIMITS, ...limits }, now, sleep);
 }
 
-/** Tests only: resolves when no job is queued or running. */
+/** Tests only: resolves when no job is queued or running in any open gateway's store. */
 export async function askJobsIdleForTests(): Promise<void> {
-  await askJobStore.idle();
+  for (const store of liveAskJobStores) await store.idle();
 }
 
 /**
@@ -2254,11 +2259,16 @@ function askJobsAvailable(principal: McpPrincipal, cfg: HomeserverConfig): boole
 /**
  * Installed `m5` clients (m5-cli/1.6.0 and older) hold an ask-scope key to a closed tool set and
  * report any extra advertised tool as unhealthy. They never call the job tools, so the catalogue
- * omits them for an ask-scope key presenting an m5-cli user-agent; the tools stay callable.
+ * omits them for an ask-scope key presenting an m5-cli user-agent, unless the client opts in with
+ * `X-M5-Client-Features: ask-jobs` (the updated client does). The tools stay callable either way.
  */
-function advertiseAskJobs(principal: McpPrincipal, userAgent: string | null | undefined): boolean {
+function advertiseAskJobs(principal: McpPrincipal, userAgent: string | null | undefined, clientFeatures: readonly string[]): boolean {
+  if (clientFeatures.includes(ASK_JOBS_CLIENT_FEATURE)) return true;
   return !(principal.scope === "ask" && typeof userAgent === "string" && /\bm5-cli\//.test(userAgent));
 }
+
+/** The `X-M5-Client-Features` token an updated m5 client sends to see the job tools on an ask key. */
+export const ASK_JOBS_CLIENT_FEATURE = "ask-jobs";
 
 /**
  * Syntax of one submit_batch item, checked at submission with the same validators `ask` uses, so a
@@ -2365,16 +2375,16 @@ const UNKNOWN_JOB_TEXT =
   "Unknown job. Jobs are visible only to the credential that submitted them, and live in gateway memory: " +
   "a gateway restart, the retention period ending, or revoking the key drops them. Resubmit if needed.";
 
-function askJobRefusalText(reason: AskJobSubmitRefusal): string {
+function askJobRefusalText(reason: AskJobSubmitRefusal, limits: Readonly<AskJobLimits>): string {
   switch (reason) {
     case "too_many_tasks":
-      return `submit_batch requires 'tasks': an array of 1–${askJobStore.jobLimits.maxTasks} ask argument objects.`;
+      return `submit_batch requires 'tasks': an array of 1–${limits.maxTasks} ask argument objects.`;
     case "owner_active_limit":
-      return `Not accepted: this credential already has ${askJobStore.jobLimits.maxActivePerOwner} queued or running jobs. Wait for one to finish or cancel one.`;
+      return `Not accepted: this credential already has ${limits.maxActivePerOwner} queued or running jobs. Wait for one to finish or cancel one.`;
     case "gateway_active_limit":
       return "Not accepted: the gateway job queue is full. Retry later.";
     case "owner_retained_limit":
-      return `Not accepted: this credential already holds ${askJobStore.jobLimits.maxRetainedPerOwner} jobs. Finished jobs are dropped when their results expire.`;
+      return `Not accepted: this credential already holds ${limits.maxRetainedPerOwner} jobs. Finished jobs are dropped when their results expire.`;
     case "gateway_retained_limit":
       return "Not accepted: the gateway holds its maximum number of jobs. Retry later.";
   }
@@ -2387,6 +2397,7 @@ function askJobNotRunEntry(index: number, reason: AskJobNotRunReason): AskBatchE
     : reason === "time_limit" ? ["Not run: the job reached its run-time limit.", "job_time_limit", true]
     : reason === "gateway_shutdown" ? ["Not run: the gateway stopped.", "gateway_shutdown", true]
     : reason === "internal_error" ? ["Not run: the job failed inside the gateway.", "upstream_error", false]
+    : reason === "credential_check_failed" ? ["Not run: the gateway could not re-check the credential that submitted this job.", "upstream_error", true]
     : ["The answer was dropped: this job's stored results reached their size cap.", "result_too_large", false];
   return {
     index, ok: false, model: null, text: null, finish_reason: null, truncated: null, usage: null,
@@ -2408,10 +2419,10 @@ function unknownJob(): ToolCallOutcome {
 
 async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolCallOutcome> {
   const owner = askJobOwner(ctx.principal);
-  if (ctx.cfg.askJobs !== "on" || owner === null) {
+  const store = ctx.askJobs;
+  if (ctx.cfg.askJobs !== "on" || owner === null || store === undefined) {
     return { text: `Unknown tool '${name}'.`, isError: true, trace: badRequestTrace() };
   }
-  const store = askJobStore;
 
   if (name === "list_jobs") {
     const bad = askJobOnlyArgs(args, [], name);
@@ -2451,7 +2462,7 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
   if (bad !== null) return bad;
   const tasks = args["tasks"];
   if (!Array.isArray(tasks) || tasks.length === 0 || tasks.length > store.jobLimits.maxTasks) {
-    return { text: askJobRefusalText("too_many_tasks"), isError: true, meta: ASK_BATCH_NOT_RUN_META, trace: badRequestTrace() };
+    return { text: askJobRefusalText("too_many_tasks", store.jobLimits), isError: true, meta: ASK_BATCH_NOT_RUN_META, trace: badRequestTrace() };
   }
   const batchCapture = args["content_capture"];
   if (batchCapture !== undefined && batchCapture !== CONTENT_CAPTURE_NONE) {
@@ -2519,21 +2530,25 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
       const item = task as Record<string, unknown>;
       const taskArgs = batchCapture === undefined ? item : { ...item, content_capture: batchCapture };
       for (let attempt = 0; ; attempt++) {
+        if (signal.aborted || shouldStop()) return null;
         const out = await callTool("ask", taskArgs, { ...jobCtxBase, principal: current, clientClosed: signal, jobStillAuthorized });
         const entry = askBatchEntry(index, out);
         const code = entry.error?.m5_code ?? null;
+        // Stopped (cancel, run-time limit, shutdown) before this attempt reached the backend: not run.
+        if (!entry.ok && code === "client_closed" && signal.aborted) return null;
         if (entry.ok || code === null || !ASK_JOB_RETRY_CODES.has(code) || attempt >= ASK_JOB_MAX_RETRIES || signal.aborted || shouldStop()) {
           return entry;
         }
         const hinted = entry.error?.retry_after_seconds;
         const delay = typeof hinted === "number" && Number.isFinite(hinted) ? hinted * 1000 : ASK_JOB_RETRY_DEFAULT_MS * (attempt + 1);
         await store.wait(Math.min(ASK_JOB_RETRY_MAX_MS, Math.max(ASK_JOB_RETRY_MIN_MS, delay)), signal);
-        if (signal.aborted || shouldStop() || !jobStillAuthorized()) return entry;
+        if (signal.aborted || shouldStop()) return null;
+        if (!jobStillAuthorized()) return entry;
       }
     },
   });
   if (!submitted_.ok) {
-    return { text: askJobRefusalText(submitted_.reason), isError: true,
+    return { text: askJobRefusalText(submitted_.reason, store.jobLimits), isError: true,
       meta: { m5_code: submitted_.reason === "too_many_tasks" ? "invalid_request" : "job_limit", retryable: submitted_.reason !== "too_many_tasks" },
       trace: badRequestTrace() };
   }
@@ -2611,7 +2626,7 @@ export async function handleMcpPost(rawBody: string, res: ServerResponse, ctx: T
 
   if (method === "tools/list") {
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(rpcResult(id, { tools: toolDefs(ctx.principal, ctx.cfg, ctx.userAgent) }));
+    res.end(rpcResult(id, { tools: toolDefs(ctx.principal, ctx.cfg, ctx.userAgent, ctx.clientFeatures ?? []) }));
     return {};
   }
 

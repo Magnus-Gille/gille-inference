@@ -79,7 +79,7 @@ import { makeError, sendError, classifyUpstreamError, projectUpstreamError } fro
 import { createAccessLogger, setDefaultLogger, defaultLogger } from "./access-log.js";
 import { readUpstreamGenerations } from "./residency-generation.js";
 import { admitHostMemoryWithLease, dispatchHoldingLease, createModelStartAdmission, startLeaseGuard, StartLeaseRegistry, HostMemoryAdmissionError, readHostMemory, readPciDeviceGttUsed, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission, type StartLease } from "./host-memory-admission.js";
-import { handleMcpPost, isAdoptionEvidenceToolCall, isCodeLoopOwner, openAskJobs, shutdownAskJobs } from "./mcp.js";
+import { handleMcpPost, isAdoptionEvidenceToolCall, isCodeLoopOwner, openAskJobs, type AskJobStoreHandle } from "./mcp.js";
 import { sweepCodeLoopSandboxes } from "./code-loop.js";
 import { gatewayRelease } from "./gateway-release.js";
 import { stopTransientCodeLoopUnit } from "./code-loop-cage.js";
@@ -4555,6 +4555,8 @@ export function startGateway(
   }, 1_000);
   rosterProposalExpiryTimer.unref();
   const modelLifecycleObserver = startModelLifecycleObserver();
+  // INFER-573: async ask jobs belong to this gateway instance (memory only, swept on a timer).
+  const askJobs = openAskJobs();
 
   const server: Server = createServer((req, res) => {
     void handleRequest(
@@ -4567,6 +4569,7 @@ export function startGateway(
       maintenanceWindow,
       hostMemoryDeps,
       composition.codeLoopTransportProbe,
+      askJobs.store,
     ).catch((err) => {
       // Never leak raw error detail (SQLite internals, stack traces, etc.) to the client.
       // Log the detail server-side; return a generic uniform envelope.
@@ -4577,8 +4580,6 @@ export function startGateway(
   });
 
   return new Promise((resolve) => {
-    // INFER-573: async ask jobs belong to this gateway instance (memory only, swept on a timer).
-    openAskJobs();
     server.listen(cfg.gatewayPort, cfg.gatewayHost, () => {
       const addr = server.address();
       const port = typeof addr === "object" && addr ? addr.port : cfg.gatewayPort;
@@ -4595,7 +4596,7 @@ export function startGateway(
             if (codeLoopSweepTimer !== null) clearInterval(codeLoopSweepTimer);
             clearInterval(rosterProposalExpiryTimer);
             modelLifecycleObserver.stop();
-            await shutdownAskJobs();
+            await askJobs.close();
             const stopped = new Promise<void>((r) => server.close(() => r()));
             await maintenanceWindow.shutdown();
             await stopped;
@@ -4666,6 +4667,13 @@ function normalizeLoggedRoute(method: string, path: string): string {
   return path;
 }
 
+/** INFER-573: comma-separated `X-M5-Client-Features` tokens (bounded, lower-case, no content). */
+function parseClientFeatures(raw: string | string[] | undefined): string[] {
+  const text = Array.isArray(raw) ? raw.join(",") : raw;
+  if (typeof text !== "string" || text.length > 256) return [];
+  return text.split(",").map((part) => part.trim().toLowerCase()).filter((part) => /^[a-z0-9-]{1,32}$/.test(part)).slice(0, 8);
+}
+
 export async function handleRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -4676,6 +4684,7 @@ export async function handleRequest(
   maintenanceWindow?: ExclusiveMaintenanceWindow,
   hostMemoryDeps: HostMemoryAdmissionDeps = { getRunning: getRunningSnapshot },
   codeLoopTransportProbe: () => Promise<boolean> = probeCodeLoopTransport,
+  askJobStore?: AskJobStoreHandle,
 ): Promise<void> {
   const startMs = Date.now();
   // Create lctx and logThis BEFORE any parsing — so a URL-parse failure is still logged.
@@ -5608,6 +5617,8 @@ export async function handleRequest(
         userAgent: typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : null,
         learningTaskCapabilityEpoch,
         hostMemoryAdmission: hostMemoryDeps,
+        ...(askJobStore === undefined ? {} : { askJobs: askJobStore }),
+        clientFeatures: parseClientFeatures(req.headers["x-m5-client-features"]),
         ...(requestContentCapture === "suppressed" ? { contentCapture: requestContentCapture } : {}),
         inflight: {
           inc: incInflight,

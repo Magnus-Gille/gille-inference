@@ -175,8 +175,8 @@ describe("AskJobStore", () => {
     const sub = s.submit("a", ids(3), r);
     const id = sub.ok ? sub.summary.job_id : "";
     await s.idle();
-    expect(s.status("a", id)).toMatchObject({ state: "stopped", stop_reason: "credential_revoked", succeeded: 1 });
     mode = "ok";
+    expect(s.status("a", id)).toMatchObject({ state: "stopped", stop_reason: "credential_check_failed", succeeded: 1 });
     expect(s.results("a", id, 0, 10)!.results).toHaveLength(3);
   });
 
@@ -254,5 +254,49 @@ describe("AskJobStore", () => {
     s.sweepNow();
     clock.t -= 100; // a later read cannot resurrect it
     expect(s.status("a", id)).toBeNull();
+  });
+
+  it("refuses to show a job while its credential check fails, without deleting it", async () => {
+    let valid: "ok" | "gone" | "throw" = "ok";
+    const r = runner({ checkCredential: () => { if (valid === "throw") throw new Error("busy"); return valid === "ok" ? 1 : null; } });
+    const s = store();
+    const sub = s.submit("a", ids(1), r);
+    const id = sub.ok ? sub.summary.job_id : "";
+    await s.idle();
+    valid = "throw";
+    expect(s.status("a", id)).toBeNull();
+    expect(s.results("a", id, 0, 10)).toBeNull();
+    valid = "ok";
+    expect(s.status("a", id)).not.toBeNull();
+  });
+
+  it("aborts an undispatched task on cancel and records it as cancelled", async () => {
+    const s = store();
+    const r = runner({
+      runTask: (index, _task, signal) => new Promise((resolve) => {
+        signal.addEventListener("abort", () => resolve(null), { once: true });
+      }),
+    });
+    const sub = s.submit("a", ids(2), r);
+    const id = sub.ok ? sub.summary.job_id : "";
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    s.cancel("a", id);
+    await s.idle();
+    expect(s.status("a", id)).toMatchObject({ state: "cancelled", succeeded: 0 });
+    expect(s.results("a", id, 0, 10)!.results.map((e) => e.note)).toEqual(["cancelled", "cancelled"]);
+  });
+
+  it("aborts an undispatched task at the run-time limit", async () => {
+    const s = store({ maxRunMs: 20 });
+    const r = runner({
+      runTask: (_index, _task, signal) => new Promise((resolve) => {
+        signal.addEventListener("abort", () => resolve(null), { once: true });
+      }),
+    });
+    const sub = s.submit("a", ids(2), r);
+    const id = sub.ok ? sub.summary.job_id : "";
+    await s.idle();
+    expect(s.status("a", id)).toMatchObject({ state: "stopped", stop_reason: "time_limit" });
+    expect(s.results("a", id, 0, 10)!.results.map((e) => e.note)).toEqual(["time_limit", "time_limit"]);
   });
 });

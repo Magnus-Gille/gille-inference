@@ -1810,6 +1810,8 @@ export async function createM5Client({
           accept: "application/json",
           authorization: `Bearer ${resolvedToken}`,
           "user-agent": `m5-cli/${M5_CLIENT_VERSION}`,
+          // INFER-573: this client accepts the async job tools on an ask-scope key.
+          "x-m5-client-features": "ask-jobs",
           ...(sessionId === null ? {} : { "mcp-session-id": sessionId }),
         },
         body: JSON.stringify(message),

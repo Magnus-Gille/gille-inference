@@ -28,6 +28,7 @@ export type AskJobStopReason =
   | "credential_revoked"
   | "time_limit"
   | "gateway_shutdown"
+  | "credential_check_failed"
   | "internal_error";
 
 export interface AskJobLimits {
@@ -69,11 +70,14 @@ export type AskJobNotRunReason = "cancelled" | AskJobStopReason | "result_too_la
 /** Supplied per job by the layer that knows how to authorize and run one task. */
 export interface AskJobRunner<R> {
   /**
-   * Run one task (with any retries). Must not throw; a thrown value becomes `onFault`. `shouldStop`
-   * turns true once the job is cancelled, past its run-time limit, stopped or shutting down: check
-   * it before every retry so no further billable attempt starts.
+   * Run one task (with any retries). Must not throw; a thrown value becomes `onFault`. `signal` is
+   * aborted as soon as the job is cancelled, reaches its run-time limit or the gateway stops: it
+   * must prevent any attempt that has not yet been dispatched (admission waits, retry backoff),
+   * while an attempt already at the backend may finish. `shouldStop` reports the same state.
+   * Resolve null when the task was not dispatched because of that stop; the store then records
+   * the job's stop reason for it.
    */
-  runTask(index: number, task: unknown, signal: AbortSignal, shouldStop: () => boolean): Promise<R>;
+  runTask(index: number, task: unknown, signal: AbortSignal, shouldStop: () => boolean): Promise<R | null>;
   /** The entry recorded for a task that never ran, or whose result was dropped. */
   notRun(index: number, reason: AskJobNotRunReason): R;
   /** The entry recorded when runTask threw. */
@@ -135,10 +139,20 @@ export class AskJobStore<R> {
   private closed = false;
 
   constructor(
-    private readonly limits: AskJobLimits = { ...DEFAULT_ASK_JOB_LIMITS },
-    private readonly now: () => number = Date.now,
-    private readonly sleep: (ms: number, signal: AbortSignal) => Promise<void> = abortableSleep,
+    private limits: AskJobLimits = { ...DEFAULT_ASK_JOB_LIMITS },
+    private now: () => number = Date.now,
+    private sleep: (ms: number, signal: AbortSignal) => Promise<void> = abortableSleep,
   ) {}
+
+  /** Tests only: forget every job and use new limits/clock/sleep. The store must be idle. */
+  resetForTests(limits: AskJobLimits, now?: () => number, sleep?: (ms: number, signal: AbortSignal) => Promise<void>): void {
+    if (this.pumping !== null) throw new Error("ask job store is busy");
+    this.jobs.clear();
+    this.queue.length = 0;
+    this.limits = limits;
+    this.now = now ?? Date.now;
+    this.sleep = sleep ?? abortableSleep;
+  }
 
   get jobLimits(): Readonly<AskJobLimits> {
     return this.limits;
@@ -194,7 +208,11 @@ export class AskJobStore<R> {
     if (typeof id !== "string") return null;
     this.sweep();
     const job = this.jobs.get(id);
-    return job !== undefined && job.owner === owner ? job : null;
+    if (job === undefined || job.owner !== owner) return null;
+    // The binding alone is not enough: a key narrowed (scope/tier changed), revoked or expired
+    // while its job runs must not read results produced under its former authority. A failing
+    // lookup also refuses (fail closed) without deleting anything.
+    return typeof safeCheck(job.runner) === "number" ? job : null;
   }
 
   status(owner: string, id: unknown): AskJobSummary | null {
@@ -235,6 +253,7 @@ export class AskJobStore<R> {
       this.finish(job, "cancelled", null);
     } else if (job.state === "running") {
       job.cancelRequested = true;
+      job.abort.abort(); // interrupts admission waits and retry backoff of undispatched attempts
     }
     return this.summarize(job);
   }
@@ -306,10 +325,13 @@ export class AskJobStore<R> {
     const stopWith = (reason: AskJobStopReason): void => {
       if (stop === null) stop = reason;
     };
+    let deadlineHit = false;
+    const deadlineTimer = setTimeout(() => { deadlineHit = true; job.abort.abort(); }, Math.max(0, deadline - this.now()));
+    deadlineTimer.unref?.();
     const shouldStop = (): boolean => {
       if (job.cancelRequested || stop !== null) return true;
+      if (deadlineHit || this.now() >= deadline) { stopWith("time_limit"); return true; }
       if (job.abort.signal.aborted) { stopWith("gateway_shutdown"); return true; }
-      if (this.now() >= deadline) { stopWith("time_limit"); return true; }
       return false;
     };
     const nextIndex = (): number | null => {
@@ -317,28 +339,46 @@ export class AskJobStore<R> {
       return next++;
     };
 
-    const first = safeCheck(job.runner);
-    if (typeof first !== "number") stopWith("credential_revoked");
-    const concurrency = Math.max(1, Math.min(typeof first === "number" ? first : 1, tasks.length));
+    const credentialStop = (check: number | null | undefined): AskJobStopReason | null => {
+      if (typeof check === "number") return null;
+      if (check === undefined) {
+        console.warn("ask job: credential check failed", { reason: "credential_check_failed" });
+        return "credential_check_failed";
+      }
+      return "credential_revoked";
+    };
+    const firstCheck = safeCheck(job.runner);
+    const firstStop = credentialStop(firstCheck);
+    if (firstStop !== null) stopWith(firstStop);
+    const concurrency = Math.max(1, Math.min(typeof firstCheck === "number" ? firstCheck : 1, tasks.length));
     const worker = async (): Promise<void> => {
       for (;;) {
         const index = nextIndex();
         if (index === null) return;
         // Re-check before EVERY task: a key revoked, expired or changed mid-job stops spending.
-        if (typeof safeCheck(job.runner) !== "number") {
-          stopWith("credential_revoked"); // this index is marked not-run below
+        const taskStop = credentialStop(safeCheck(job.runner));
+        if (taskStop !== null) {
+          stopWith(taskStop); // this index is marked not-run below
           return;
         }
-        let result: R;
+        let result: R | null;
         try {
           result = await job.runner.runTask(index, tasks[index], job.abort.signal, shouldStop);
         } catch (error) {
           result = job.runner.onFault(index, error);
         }
+        if (result === null) {
+          shouldStop(); // fix the stop reason; this index is marked not-run below
+          continue;
+        }
         this.record(job, index, result);
       }
     };
-    if (stop === null) await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    try {
+      if (stop === null) await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    } finally {
+      clearTimeout(deadlineTimer);
+    }
 
     const reason: AskJobNotRunReason = job.cancelRequested && stop === null ? "cancelled" : (stop ?? "cancelled");
     this.fillNotRun(job, reason);
