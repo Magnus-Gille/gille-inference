@@ -137,7 +137,7 @@ class Tree(unittest.TestCase):
         fixture = self.fixture()
         for source in ('registry+https://evil.example/index', 'git+https://github.com/a/b?branch=main',
                        'git+ssh://git@github.com/a/b#' + 'c' * 40, 'path+file:///etc',
-                       'git+https://100.76.72.59/a/b#' + 'c' * 40, 'git+http://github.com/a/b#' + 'c' * 40):
+                       'git+https://100.64.1.2/a/b#' + 'c' * 40, 'git+http://github.com/a/b#' + 'c' * 40):
             fixture.write(lock=fixture.lock + f'[[package]]\nname = "x"\nversion = "1.0.0"\nsource = "{source}"\n')
             with self.subTest(source=source), self.assertRaises(p.Refused):
                 p.check_tree(fixture.root, args())
@@ -185,7 +185,7 @@ class Tree(unittest.TestCase):
         good = 'https://registry.npmjs.org/a/-/a-1.0.0.tgz'
         for entry in ({'resolved': 'http://registry.npmjs.org/a/-/a-1.0.0.tgz', 'integrity': sri(b'')},
                       {'resolved': 'https://registry.npmjs.org.evil.example/a/-/a.tgz', 'integrity': sri(b'')},
-                      {'resolved': 'https://100.76.72.59:8080/healthz', 'integrity': sri(b'')},
+                      {'resolved': 'https://100.64.1.2:8080/healthz', 'integrity': sri(b'')},
                       {'resolved': 'https://registry.npmjs.org/a/-/../../x.tgz', 'integrity': sri(b'')},
                       {'resolved': 'https://registry.npmjs.org/a/-/a.tgz?x=1', 'integrity': sri(b'')},
                       {'resolved': good, 'integrity': 'sha1-abc'},
@@ -218,7 +218,7 @@ class Workspace(Tree):
         (fixture.root / 'Cargo.toml').write_text('[workspace]\nmembers = ["src-tauri"]\n')
         (fixture.root / 'src-tauri/Cargo.toml').write_text('[package]\nname = "app"\nversion = "0.1.0"\n')
         (fixture.root / 'Cargo.lock').write_text(
-            fixture.lock + '[[package]]\nname = "x"\nversion = "1.0.0"\nsource = "git+http://100.64.0.1:8080/a/b#' + 'c' * 40 + '"\n')
+            fixture.lock + '[[package]]\nname = "x"\nversion = "1.0.0"\nsource = "git+http://100.64.0.10:8080/a/b#' + 'c' * 40 + '"\n')
         with self.assertRaises(p.Refused):
             p.check_tree(fixture.root, args())
 
