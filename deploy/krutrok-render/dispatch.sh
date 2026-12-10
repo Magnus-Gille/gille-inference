@@ -158,9 +158,8 @@ run_job() {
   fi
   install -d -o root -g "$GROUP" -m 2750 "$jd"
   # Not `install ... /dev/null`: see put_file in install.sh (uutils install on Ubuntu 26.04).
-  ( umask 077; : >"$jd/log" )
-  chgrp "$GROUP" "$jd/log"
-  chmod 0640 "$jd/log"
+  # The job directory is setgid $GROUP (just above), so the log inherits the group; umask 027 gives 0640.
+  ( umask 027; : >"$jd/log" )
   set_status accepted ""
   rm -rf -- "${SPOOL:?}/${id:?}"
   install -d -o root -g root -m 0755 "$SPOOL/$id"
