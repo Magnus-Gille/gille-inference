@@ -92,6 +92,11 @@ export interface AskJobRunner<R> {
    * (e.g. a busy database) stops the running job (fail closed) but never deletes stored results.
    */
   checkCredential(): number | null;
+  /**
+   * True once a credential re-check failed during execution (e.g. right before dispatch). Stops the
+   * job as credential_check_failed; it never affects reads, which use a fresh checkCredential.
+   */
+  executionFault?(): boolean;
 }
 
 interface AskJob<R> {
@@ -111,6 +116,8 @@ interface AskJob<R> {
   cancelRequested: boolean;
   abort: AbortController;
   runner: AskJobRunner<R>;
+  /** Caller-supplied idempotency key, scoped to the owner. */
+  idempotencyKey: string | null;
 }
 
 export interface AskJobSummary {
@@ -158,10 +165,15 @@ export class AskJobStore<R> {
     return this.limits;
   }
 
-  submit(owner: string, tasks: unknown[], runner: AskJobRunner<R>):
-    { ok: true; summary: AskJobSummary } | { ok: false; reason: AskJobSubmitRefusal } {
+  submit(owner: string, tasks: unknown[], runner: AskJobRunner<R>, idempotencyKey: string | null = null):
+    { ok: true; summary: AskJobSummary; replayed: boolean } | { ok: false; reason: AskJobSubmitRefusal } {
     if (this.closed) return { ok: false, reason: "gateway_active_limit" };
     this.sweep();
+    if (idempotencyKey !== null) {
+      // A retried submission (e.g. after a lost response) returns the original job, not a second one.
+      const prior = [...this.jobs.values()].find((job) => job.owner === owner && job.idempotencyKey === idempotencyKey);
+      if (prior !== undefined) return { ok: true, summary: this.summarize(prior), replayed: true };
+    }
     if (tasks.length < 1 || tasks.length > this.limits.maxTasks) return { ok: false, reason: "too_many_tasks" };
     const active = (job: AskJob<R>) => job.state === "queued" || job.state === "running";
     const mineNow = () => [...this.jobs.values()].filter((job) => job.owner === owner);
@@ -196,11 +208,12 @@ export class AskJobStore<R> {
       cancelRequested: false,
       abort: new AbortController(),
       runner,
+      idempotencyKey,
     };
     this.jobs.set(job.id, job);
     this.queue.push(job.id);
     this.kick();
-    return { ok: true, summary: this.summarize(job) };
+    return { ok: true, summary: this.summarize(job), replayed: false };
   }
 
   /** The job if it exists AND belongs to `owner`; a foreign id is indistinguishable from an unknown one. */
@@ -324,6 +337,8 @@ export class AskJobStore<R> {
     let stop: AskJobStopReason | null = null;
     const stopWith = (reason: AskJobStopReason): void => {
       if (stop === null) stop = reason;
+      // Any stop also interrupts attempts not yet dispatched (admission waits, retry backoff).
+      job.abort.abort();
     };
     let deadlineHit = false;
     const deadlineTimer = setTimeout(() => { deadlineHit = true; job.abort.abort(); }, Math.max(0, deadline - this.now()));
@@ -356,7 +371,7 @@ export class AskJobStore<R> {
         const index = nextIndex();
         if (index === null) return;
         // Re-check before EVERY task: a key revoked, expired or changed mid-job stops spending.
-        const taskStop = credentialStop(safeCheck(job.runner));
+        const taskStop = safeFault(job.runner) ? "credential_check_failed" : credentialStop(safeCheck(job.runner));
         if (taskStop !== null) {
           stopWith(taskStop); // this index is marked not-run below
           return;
@@ -481,6 +496,14 @@ function safeCheck<R>(runner: AskJobRunner<R>): number | null | undefined {
     return runner.checkCredential();
   } catch {
     return undefined;
+  }
+}
+
+function safeFault<R>(runner: AskJobRunner<R>): boolean {
+  try {
+    return runner.executionFault?.() === true;
+  } catch {
+    return true;
   }
 }
 

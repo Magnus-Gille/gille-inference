@@ -565,7 +565,10 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   `list_jobs`. For work that outlasts an MCP client's timeout (an evaluation over many cases, a
   cold model load). `submit_batch {tasks: [<ask arguments>, …], content_capture?}` takes 1–100
   tasks, validates every item up front (a malformed item refuses the whole job, nothing queued) and
-  returns at once with `{job_id, state, task_count, queue_position, …}`. Each task then runs in
+  returns at once with `{job_id, state, task_count, queue_position, …, replayed}`. An optional
+  `idempotency_key` (1–128 of `[A-Za-z0-9_.:-]`) makes a retried submission (after a lost
+  response) return the original job while it is held; it is scoped to the submitting credential
+  and the job's content-capture mode. The item schema omits `files`. Each task then runs in
   the gateway process through the `ask` handler itself, exactly like an `ask_batch` item, so the
   job adds no authority. One job runs at a time across the gateway (FIFO); inside a job at most
   `min(key max_parallel - 1, HOMESERVER_MAX_INFLIGHT - 1, 4)` tasks run at once (at least 1), so

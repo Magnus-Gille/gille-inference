@@ -316,4 +316,37 @@ describe("AskJobStore", () => {
     release();
     await s.idle();
   });
+
+  it("stops before the next task after an execution-time credential fault, but reads still work", async () => {
+    let fault = false;
+    const r = runner({
+      executionFault: () => fault,
+      runTask: async (index) => { fault = true; return { index, ok: true, note: "" }; },
+    });
+    const s = store();
+    const sub = s.submit("a", ids(3), r);
+    const id = sub.ok ? sub.summary.job_id : "";
+    await s.idle();
+    expect(s.status("a", id)).toMatchObject({ state: "stopped", stop_reason: "credential_check_failed", succeeded: 1 });
+    expect(s.results("a", id, 0, 10)!.results).toHaveLength(3);
+  });
+
+  it("a stop aborts the job signal so other workers' undispatched attempts end", async () => {
+    let calls = 0;
+    const r = runner({
+      checkCredential: () => (calls >= 1 ? null : 2),
+      runTask: (index, _task, signal) => {
+        calls++;
+        return new Promise((resolve) => {
+          if (index === 1) { resolve({ index, ok: true, note: "" }); return; }
+          signal.addEventListener("abort", () => resolve(null), { once: true });
+        });
+      },
+    });
+    const s = store();
+    const sub = s.submit("a", ids(3), r);
+    const id = sub.ok ? sub.summary.job_id : "";
+    await s.idle();
+    expect(s.status("a", id)?.state ?? "dropped").toBe("dropped"); // credential gone: job dropped
+  });
 });

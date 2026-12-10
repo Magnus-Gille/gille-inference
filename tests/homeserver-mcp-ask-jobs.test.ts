@@ -137,8 +137,14 @@ describe("asynchronous ask jobs", () => {
     }
     const ask = tools.find((t) => t.name === "ask")!;
     const submitDef = tools.find((t) => t.name === "submit_batch")!;
-    const { content_capture: _jobOnly, ...askProperties } = ask.inputSchema.properties;
+    const { content_capture: _jobOnly, files: _noFiles, ...askProperties } = ask.inputSchema.properties;
     expect(submitDef.inputSchema.properties.tasks.items).toEqual({ ...ask.inputSchema, properties: askProperties });
+    // An owner agent key's ask advertises files; its submit_batch items never do.
+    const agentTools = (await rpc(keys["other"]!, "tools/list")).result.tools as Array<{ name: string; inputSchema: any; _meta?: unknown }>;
+    expect(agentTools.find((t) => t.name === "ask")!.inputSchema.properties).toHaveProperty("files");
+    const agentSubmit = agentTools.find((t) => t.name === "submit_batch")!;
+    expect(agentSubmit.inputSchema.properties.tasks.items.properties).not.toHaveProperty("files");
+    expect(agentSubmit._meta).toBeUndefined();
     expect(submitDef.inputSchema.properties.tasks.maxItems).toBe(100);
 
     const guestTools = (await rpc(keys["guest"]!, "tools/list")).result.tools as Array<{ name: string }>;
@@ -345,5 +351,19 @@ describe("asynchronous ask jobs", () => {
     await mcp.askJobsIdleForTests();
     expect(upstreamHits - before).toBe(1);
     expect((await tool(keys["narrowLive"]!, "job_status", { job_id: id })).result._meta.m5_code).toBe("unknown_job");
+  });
+
+  it("returns the original job for a replayed idempotency_key instead of queuing a second", async () => {
+    const before = upstreamHits;
+    const first = await tool(keys["ask"]!, "submit_batch", { tasks: [task(0)], idempotency_key: "eval-run-1" });
+    const again = await tool(keys["ask"]!, "submit_batch", { tasks: [task(0)], idempotency_key: "eval-run-1" });
+    expect(again.result.structuredContent).toMatchObject({ job_id: first.result.structuredContent.job_id, replayed: true });
+    // Another credential with the same key gets its own job.
+    const other = await tool(keys["other"]!, "submit_batch", { tasks: [task(0)], idempotency_key: "eval-run-1" });
+    expect(other.result.structuredContent.job_id).not.toBe(first.result.structuredContent.job_id);
+    await mcp.askJobsIdleForTests();
+    expect(upstreamHits - before).toBe(2);
+    const bad = await tool(keys["ask"]!, "submit_batch", { tasks: [task(0)], idempotency_key: "has space" });
+    expect(bad.result.isError).toBe(true);
   });
 });

@@ -2298,8 +2298,9 @@ function askJobItemProblem(task: unknown): string | null {
 const SUBMIT_BATCH_DESCRIPTION =
   `Start an ASYNCHRONOUS batch of 1–${DEFAULT_ASK_JOB_LIMITS.maxTasks} independent ask tasks and return at once with a job_id. ` +
   "Use it for work that would outlast an MCP client timeout (an evaluation over many cases, a cold model load). " +
-  "Each item takes the ask tool's arguments and runs through exactly the same authorization, model allow-list, files grant, " +
+  "Each item takes the ask tool's arguments and runs through exactly the same authorization, model allow-list, " +
   "credits, quotas, admission and content capture as a single ask (set content_capture on the job, not on items). " +
+  "Server-side `files` attachments are not available in jobs (use ask or ask_batch). Pass an idempotency_key to make a retried submission safe. " +
   "One job runs at a time on the gateway (FIFO); inside a job tasks run at most min(key max_parallel - 1, " +
   `${ASK_BATCH_MAX_CONCURRENCY}) at a time (at least 1), leaving a slot for interactive calls. A task refused before dispatch as busy, rate-limited or short of memory is retried ` +
   `up to ${ASK_JOB_MAX_RETRIES} times with backoff; other failures are reported, not retried. ` +
@@ -2316,7 +2317,6 @@ function askJobToolDefs(askDef: McpToolDef): McpToolDef[] {
     {
       name: "submit_batch",
       description: SUBMIT_BATCH_DESCRIPTION,
-      ...(askDef._meta === undefined ? {} : { _meta: askDef._meta }),
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -2326,7 +2326,13 @@ function askJobToolDefs(askDef: McpToolDef): McpToolDef[] {
             minItems: 1,
             maxItems: DEFAULT_ASK_JOB_LIMITS.maxTasks,
             description: `1–${DEFAULT_ASK_JOB_LIMITS.maxTasks} independent ask calls; each item takes the ask tool's arguments`,
-            items: withoutProperty(askDef.inputSchema, "content_capture"),
+            // Attachments are refused in jobs (see askJobItemProblem), so they are not advertised.
+            items: withoutProperty(withoutProperty(askDef.inputSchema, "content_capture"), "files"),
+          },
+          idempotency_key: {
+            type: "string",
+            pattern: "^[A-Za-z0-9_.:-]{1,128}$",
+            description: "optional: resubmitting with the same key (same credential and content_capture) returns the original job instead of queuing a second one, e.g. after a lost response",
           },
           ...(isKeyedExposureFingerprintAvailable() ? {
             content_capture: {
@@ -2461,8 +2467,13 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
   }
 
   // submit_batch
-  const bad = askJobOnlyArgs(args, ["tasks", "content_capture"], name);
+  const bad = askJobOnlyArgs(args, ["tasks", "content_capture", "idempotency_key"], name);
   if (bad !== null) return bad;
+  const idempotencyKey = args["idempotency_key"];
+  if (idempotencyKey !== undefined && (typeof idempotencyKey !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(idempotencyKey))) {
+    return { text: "submit_batch: 'idempotency_key' must be 1–128 characters of A–Z, a–z, 0–9, '_', '.', ':' or '-'.",
+      isError: true, meta: ASK_BATCH_NOT_RUN_META, trace: badRequestTrace() };
+  }
   const tasks = args["tasks"];
   if (!Array.isArray(tasks) || tasks.length === 0 || tasks.length > store.jobLimits.maxTasks) {
     return { text: askJobRefusalText("too_many_tasks", store.jobLimits), isError: true, meta: ASK_BATCH_NOT_RUN_META, trace: badRequestTrace() };
@@ -2494,11 +2505,12 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
   const keyHash = ctx.principal.keyHash!;
   const grantId = ctx.principal.oauthGrantId;
   let current: McpPrincipal = submitted;
-  // A lookup that threw in the final pre-dispatch check makes every later check throw too, so the
-  // store stops the job as credential_check_failed instead of carrying on when the lookup recovers.
+  // A lookup that threw in the final pre-dispatch check is an execution fault: the store stops the
+  // job as credential_check_failed even if the lookup recovers. Reads still use a fresh check.
   let lookupFailed = false;
+  // Computed now: no callback below may close over `ctx`, whose principal holds the bearer.
+  const gatewaySlots = (ctx.cfg.maxInflight > 0 ? ctx.cfg.maxInflight : 1) - 1;
   const checkCredential = (): number | null => {
-    if (lookupFailed) throw new Error("credential lookup failed earlier in this job");
     if (grantId !== undefined && !isOAuthGrantActive(grantId)) return null;
     const rec = lookupActiveKeyByHash(keyHash);
     if (rec === null || rec.scope !== submitted.scope || rec.tier !== submitted.tier) return null;
@@ -2512,7 +2524,6 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
     // Leave one of the key's parallel slots, and one of the gateway's admission slots, free for
     // interactive calls when there is more than one.
     const keySlots = (rec.maxParallel > 0 ? rec.maxParallel : 1) - 1;
-    const gatewaySlots = (ctx.cfg.maxInflight > 0 ? ctx.cfg.maxInflight : 1) - 1;
     return Math.max(1, Math.min(keySlots, gatewaySlots, ASK_BATCH_MAX_CONCURRENCY));
   };
   // Long-lived gateway services only. Neither the submitting request's abort/close signals nor its
@@ -2529,6 +2540,7 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
 
   const submitted_ = store.submit(owner, tasks, {
     checkCredential,
+    executionFault: () => lookupFailed,
     isOk: (entry) => entry.ok,
     sizeOf: (entry) => Buffer.byteLength(JSON.stringify(entry), "utf8"),
     notRun: askJobNotRunEntry,
@@ -2556,13 +2568,22 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
         // A refusal that cannot clear within the retry window (e.g. a daily quota until midnight)
         // is reported with its own hint instead of holding the only job runner with futile retries.
         if (typeof hinted === "number" && hinted * 1000 > ASK_JOB_RETRY_MAX_MS) return entry;
+        // A quota that waiting cannot satisfy (rpm 0, or a request larger than the whole window's
+        // allowance) is reported at once.
+        const quota = isPlainObject(out.meta?.["quota"]) ? out.meta["quota"] : null;
+        if (quota !== null && typeof quota["limit"] === "number" && typeof quota["requested"] === "number" &&
+            ((quota["reason"] === "rpm" && quota["limit"] <= 0) || (quota["limit"] > 0 && quota["requested"] > quota["limit"]))) {
+          return entry;
+        }
         const delay = typeof hinted === "number" && Number.isFinite(hinted) ? hinted * 1000 : ASK_JOB_RETRY_DEFAULT_MS * (attempt + 1);
         await store.wait(Math.min(ASK_JOB_RETRY_MAX_MS, Math.max(ASK_JOB_RETRY_MIN_MS, delay)), signal);
         if (signal.aborted || shouldStop()) return null;
         if (!jobStillAuthorized()) return entry;
       }
     },
-  });
+  }, idempotencyKey === undefined ? null
+    // Scoped by the capture mode too, so a replay can never confirm a suppression the original lacked.
+    : `${batchCapture === CONTENT_CAPTURE_NONE || ctx.contentCapture === "suppressed" ? "suppressed" : "default"}:${idempotencyKey as string}`);
   if (!submitted_.ok) {
     return { text: askJobRefusalText(submitted_.reason, store.jobLimits), isError: true,
       meta: { m5_code: submitted_.reason === "too_many_tasks" ? "invalid_request" : "job_limit", retryable: submitted_.reason !== "too_many_tasks" },
@@ -2570,9 +2591,11 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
   }
   const summary = submitted_.summary;
   return {
-    text: `Accepted job ${summary.job_id} with ${summary.task_count} tasks. Poll job_status, then read job_result.`,
+    text: submitted_.replayed
+      ? `Already accepted as job ${summary.job_id} (same idempotency_key); nothing new was queued.`
+      : `Accepted job ${summary.job_id} with ${summary.task_count} tasks. Poll job_status, then read job_result.`,
     isError: false,
-    structuredContent: summary,
+    structuredContent: { ...summary, replayed: submitted_.replayed },
     ...(batchCapture === CONTENT_CAPTURE_NONE || ctx.contentCapture === "suppressed" ? { meta: { content_capture: CONTENT_CAPTURE_SUPPRESSED } } : {}),
   };
 }
