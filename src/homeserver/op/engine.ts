@@ -417,7 +417,10 @@ export class Engine {
         for (const name of [`${run.runId}.service`, `${run.runId}-dryrun.service`]) {
           const unit = await showUnit(this.host, name);
           if (!unit.exists || unit.activeState === "inactive" || unit.activeState === "failed") continue;
-          await this.assertStopTimeout(name);
+          // Only the procedure's own unit recovers on stop and needs the long stop grace; the
+          // read-only dry-run unit uses systemd's default and is stopped without that check.
+          const dryRunUnit = name.endsWith("-dryrun.service");
+          if (!dryRunUnit) await this.assertStopTimeout(name);
           this.say(`Stoppar ${v(name)} (SIGTERM, väntar på att den återställer själv) ...`);
           const seconds = timespanSeconds(unit.timeoutStopUSec) ?? 0;
           const res = await this.host.run("systemctl", ["stop", name], { root: true, timeoutMs: (Math.min(seconds, 3600) + 120) * 1000 });

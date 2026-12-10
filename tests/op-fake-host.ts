@@ -256,7 +256,12 @@ export class FakeM5 implements OpHost {
     if (args[0] === "stop" && options.root === true) {
       const name = args[args.length - 1]!;
       const u = this.units.get(name);
-      if (u !== undefined && u.activeState === "active") this.completeRunner(name, { clean: true });
+      if (u !== undefined && u.activeState === "active") {
+        if (name.endsWith("-dryrun.service")) {
+          u.activeState = "inactive";
+          u.subState = "dead";
+        } else this.completeRunner(name, { clean: true });
+      }
       return ok("");
     }
     throw new Error(`unexpected systemctl ${args.join(" ")}`);

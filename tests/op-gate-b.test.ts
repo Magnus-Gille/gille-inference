@@ -212,6 +212,17 @@ describe("op gate-b named failures from 2026-12-10", () => {
     expect(host.activeKeys()).toEqual([]);
   });
 
+  it("abort stops a dry-run unit left running by an interrupted run despite its short stop timeout", async () => {
+    const host = new FakeM5();
+    host.answer = "nej";
+    await act(host, "run");
+    const runId = listRuns(host, "gate-b")[0]!.runId;
+    host.units.set(`${runId}-dryrun.service`, { activeState: "active", subState: "running", result: "success", timeoutStop: "1min 30s", argv: [] });
+    expect(await act(host, "abort")).toBe(0);
+    expect(host.activeUnits()).toEqual([]);
+    expectClean(host);
+  });
+
   it("a second invocation while one holds the lock is LOCKED", async () => {
     const host = new FakeM5();
     host.tryLock("/home/magnus/m5-op/lock");
