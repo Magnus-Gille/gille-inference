@@ -25,7 +25,7 @@ options=()
 while [[ $# -gt 0 ]]; do
   case $1 in
     --cargo-manifest|--npm-dir|--ort-target)
-      [[ $# -ge 2 && $2 =~ ^[A-Za-z0-9._/-]+$ ]] || fail "unsafe value for $1" 2
+      [[ $# -ge 2 && $2 =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ ]] || fail "unsafe value for $1" 2
       options+=("$1" "$2"); shift 2 ;;
     --ort-replace|--git-replace|--replace-cargo-config) options+=("$1"); shift ;;
     *) fail "unknown option $1" 2 ;;
@@ -38,7 +38,8 @@ export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 [[ $(pwd -P) == "$root" && $(git rev-parse --show-toplevel) == "$root" && $(git rev-parse HEAD) == "$release" ]] ||
   fail 'invoked source, cwd and HEAD must match the accepted release.'
-[[ -z $(git status --porcelain) ]] || fail 'gille-inference worktree must be clean.'
+status=$(git status --porcelain) || fail 'cannot read the gille-inference worktree status.'
+[[ -z $status ]] || fail 'gille-inference worktree must be clean.'
 host_script=scripts/m5-build-prewarm-host.py
 [[ $(git ls-tree "$release" -- "$host_script") == 100644\ blob\ * || $(git ls-tree "$release" -- "$host_script") == 100755\ blob\ * ]] ||
   fail 'host script must be a regular tracked file.'
@@ -109,6 +110,11 @@ for record in open(tree, 'rb').read().split(b'\0'):
                 or any(path in (d + 'package.json', d + 'package-lock.json') for d in npm_dirs))
     if not selected or kind == 'commit':
         continue
+    # Protected paths are refused from the tree listing, before any blob is read or sent (the
+    # host rules: forbidden() in the host script).
+    if any(part.lower().startswith('.env') or part.lower() in ('secrets', '.git', 'data', '.npmrc', '.netrc')
+           for part in path.split('/')):
+        sys.exit(f'refusing {path}: forbidden path in the selected snapshot; nothing was sent')
     if kind != 'blob' or mode not in ('100644', '100755'):
         sys.exit(f'refusing {path}: links and special entries are not sent')
     wanted.append((path, blob, mode))

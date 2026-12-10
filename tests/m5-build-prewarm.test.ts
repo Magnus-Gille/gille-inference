@@ -76,11 +76,23 @@ describe('M5 build-cache prewarm (INFER-572)', () => {
         git(project, 'rev-parse', 'HEAD'), '--cargo-manifest', 'src-tauri/Cargo.toml', '--npm-dir', '.'],
         { cwd: tool, encoding: 'utf8', env });
       expect(leaked.status).toBe(1);
-      expect(leaked.stdout).toContain('forbidden path');
+      expect(leaked.stderr).toContain('forbidden path');
       expect(leaked.stderr).toContain('nothing was sent');
+      git(project, 'rm', '--quiet', 'src-tauri/.env.local');
+
+      // Protected paths anywhere in a sent Cargo subtree are refused from the tree listing too.
+      mkdirSync(join(project, 'src-tauri/data'));
+      writeFileSync(join(project, 'src-tauri/data/owner.db'), 'private');
+      git(project, 'add', '-f', 'src-tauri/data/owner.db');
+      git(project, 'commit', '--quiet', '-m', 'data');
+      const data = spawnSync('bash', ['scripts/m5-build-prewarm.sh', 'dry-run', release, project,
+        git(project, 'rev-parse', 'HEAD'), '--cargo-manifest', 'src-tauri/Cargo.toml'],
+        { cwd: tool, encoding: 'utf8', env });
+      expect(data.status).toBe(1);
+      expect(data.stderr).toContain('refusing src-tauri/data/owner.db');
+      git(project, 'rm', '--quiet', 'src-tauri/data/owner.db');
 
       // A project .npmrc is refused from tree metadata; its content (often a token) is never read.
-      git(project, 'rm', '--quiet', 'src-tauri/.env.local');
       writeFileSync(join(project, '.npmrc'), '//registry.npmjs.org/:_authToken=secret\n');
       git(project, 'add', '-f', '.npmrc');
       git(project, 'commit', '--quiet', '-m', 'npmrc');

@@ -200,8 +200,10 @@ def check_cargo_lock(lock):
             crates.append(dict(name=name, version=version, checksum=checksum))
             continue
         match = GIT_SOURCE.fullmatch(str(source))
-        if not match:
-            raise Refused(f'Cargo.lock: {name} {version} comes from a source outside the allowlist: {source}')
+        if not match or {match['owner'], match['repo']} & {'.', '..'}:
+            # The source is not echoed: a private URL may carry credentials, and receipts are kept.
+            kind = str(source).split('+', 1)[0] if re.match(r'[a-z]+\+', str(source)) else 'unknown'
+            raise Refused(f'Cargo.lock: {name} {version} comes from a {kind} source outside the allowlist.')
         gits.append(dict(name=name, version=version, source=source, **match.groupdict()))
     return packages, crates, gits
 
@@ -244,6 +246,8 @@ def check_npm(directory):
 
 
 def toolchain_channel(source):
+    if (source / 'rust-toolchain').exists() or (source / 'rust-toolchain').is_symlink():
+        raise Refused('A legacy rust-toolchain file takes precedence over rust-toolchain.toml; not supported.')
     path = source / 'rust-toolchain.toml'
     if not path.is_file() or path.is_symlink():
         raise Refused('rust-toolchain.toml with a pinned channel is required for Cargo prewarm.')
@@ -306,8 +310,11 @@ def check_tree(source, args):
 
 # ---------------------------------------------------------------- archives
 
+PROTECTED = ('secrets', '.git', 'data', '.npmrc', '.netrc')
+
+
 def forbidden(parts):
-    return any(p.lower().startswith('.env') or p.lower() in ('secrets', '.git') for p in parts)
+    return any(p.lower().startswith('.env') or p.lower() in PROTECTED for p in parts)
 
 
 def extract_snapshot(stream, destination):
@@ -326,7 +333,7 @@ def extract_snapshot(stream, destination):
                     or not (member.isfile() or member.isdir())):
                 raise Refused(f'Unsafe snapshot member: {member.name!r}')
             if forbidden(parts):
-                raise Refused('Snapshot contains a forbidden path (.env*, secrets or .git).')
+                raise Refused('Snapshot contains a forbidden path (.env*, secrets, .git, data, .npmrc or .netrc).')
             member.mode = 0o700 if member.isdir() or member.mode & 0o111 else 0o600
             members.append(member)
         archive.extractall(destination, members=members, filter='data')
@@ -418,6 +425,17 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+def remove_tree(path):
+    """rmtree that also removes directories unpacked without write permission; never follows links."""
+    if path.is_symlink() or not path.exists():
+        if path.is_symlink():
+            path.unlink()
+        return
+    for directory, _dirs, _files in os.walk(path):
+        os.chmod(directory, 0o700, follow_symlinks=False)
+    shutil.rmtree(path)
+
+
 # ---------------------------------------------------------------- registry staging
 
 def index_path(name):
@@ -453,7 +471,10 @@ def download_list(plan):
         items.append((index_url(name), 'index/' + name))
     for name, version in sorted(plan['crates']):
         items.append((crate_url(name, version), f'crates/{name}-{version}.crate'))
-    for url, rev in sorted({(git_url(git), git['rev']) for git in plan['gits'].values()}):
+    by_rev = {}
+    for git in plan['gits'].values():  # one archive per commit, however the repository is spelled
+        by_rev[git['rev']] = min(by_rev.get(git['rev'], git_url(git)), git_url(git))
+    for rev, url in sorted(by_rev.items()):
         items.append((url, f'git/{rev}.tar.gz'))
     for url in sorted(plan['npm']):
         items.append((url, npm_file(url)))
@@ -532,32 +553,41 @@ def unpack_stream(tarball, destination):
 
 def stage_git(plan, downloads, stage):
     """A Cargo directory source per pinned GitHub commit; no submodules, no git, no links."""
+    by_rev = {}
     for source, git in sorted(plan['gits'].items()):
-        unpacked = stage / '.git-unpack' / git['rev']
-        if not unpacked.exists():  # two selectors (rev, tag) may name the same commit
-            tarball = downloads / 'git' / f'{git["rev"]}.tar.gz'
-            if tarball.is_symlink() or not tarball.is_file():
-                raise Refused(f'{source}: download missing.')
-            unpacked.mkdir(parents=True)
-            unpack_stream(tarball, unpacked)
-        for name in sorted(git['names']):
-            target = stage / 'vendor-git' / git['rev'] / name
-            if target.exists():
+        by_rev.setdefault(git['rev'], []).append((source, git))
+    for rev, entries in sorted(by_rev.items()):
+        unpacked = stage / '.git-unpack' / rev
+        tarball = downloads / 'git' / f'{rev}.tar.gz'
+        if tarball.is_symlink() or not tarball.is_file():
+            raise Refused(f'{entries[0][0]}: download missing.')
+        ensure_room(MAX_GIT_TAR)
+        unpacked.mkdir(parents=True)
+        unpack_stream(tarball, unpacked)
+        for source, git in entries:
+            stage_git_packages(source, git, unpacked, stage)
+        remove_tree(unpacked)  # before the next archive, so at most one is unpacked at a time
+    remove_tree(stage / '.git-unpack')
+
+
+def stage_git_packages(source, git, unpacked, stage):
+    for name in sorted(git['names']):
+        target = stage / 'vendor-git' / git['rev'] / name
+        if target.exists():
+            continue
+        found = []
+        for manifest in unpacked.rglob('Cargo.toml'):
+            if len(manifest.relative_to(unpacked).parts) > 4 or manifest.stat().st_size > 1024 * 1024:
                 continue
-            found = []
-            for manifest in unpacked.rglob('Cargo.toml'):
-                if len(manifest.relative_to(unpacked).parts) > 4 or manifest.stat().st_size > 1024 * 1024:
-                    continue
-                data = tomllib.loads(manifest.read_text('utf8'))
-                if isinstance(data.get('package'), dict) and data['package'].get('name') == name:
-                    found.append(manifest)
-            if len(found) != 1:
-                raise Refused(f'{source}: expected one package named {name}, found {len(found)}.')
-            if re.search(r'workspace\s*=\s*true', found[0].read_text('utf8')):
-                raise Refused(f'{source}: {name} inherits from its workspace; vendoring it needs a reviewed change.')
-            shutil.copytree(found[0].parent, target)
-            (target / '.cargo-checksum.json').write_text('{"files":{},"package":null}')
-    shutil.rmtree(stage / '.git-unpack', ignore_errors=True)
+            data = tomllib.loads(manifest.read_text('utf8'))
+            if isinstance(data.get('package'), dict) and data['package'].get('name') == name:
+                found.append(manifest)
+        if len(found) != 1:
+            raise Refused(f'{source}: expected one package named {name}, found {len(found)}.')
+        if re.search(r'workspace\s*=\s*true', found[0].read_text('utf8')):
+            raise Refused(f'{source}: {name} inherits from its workspace; vendoring it needs a reviewed change.')
+        shutil.copytree(found[0].parent, target)
+        (target / '.cargo-checksum.json').write_text('{"files":{},"package":null}')
 
 
 def stage_npm(plan, downloads, stage):
@@ -604,9 +634,13 @@ def git_entry(git):
 
 
 def git_key(git):
-    """What Cargo's source replacement matches on: repository and selector, not the locked commit."""
+    """What Cargo's source replacement matches on: repository and selector, not the locked commit.
+
+    Cargo canonicalises github.com URLs (lowercase path, no .git), so Foo/bar and foo/bar.git are
+    one source and get one key.
+    """
     selector = f'?{git["kind"]}={git["ref"]}' if git['kind'] else ''
-    return f'https://github.com/{git["owner"]}/{git["repo"]}{git["suffix"] or ""}{selector}'
+    return f'https://github.com/{git["owner"].lower()}/{git["repo"].lower()}{selector}'
 
 
 def cargo_config(gits, ort_location):
@@ -639,8 +673,44 @@ def load_state(path):
         return dict(version=1, gits={}, ort=None)
     state = json.loads(path.read_text())
     if (not isinstance(state, dict) or state.get('version') != 1 or not isinstance(state.get('gits'), dict)
-            or not (state.get('ort') is None or isinstance(state['ort'], dict))):
+            or not (state.get('ort') is None or isinstance(state['ort'], dict))
+            or not isinstance(state.get('config_sha256', ''), str)):
         raise Refused('Prewarm state is malformed; inspect it before continuing.')
+    return state
+
+
+def reconcile(runner, stage, cache, args, state_path, state, pending_path):
+    """Decide which recorded state matches the live cache config before using it for conflicts."""
+    found = json.loads(runner.run('inspect the cache Cargo config', capture=True, **precheck_spec(stage, cache)))
+    kinds, digests = found['kinds'], found['sha256']
+    current = {name: kinds.get(name) for name in ('config', 'config.toml')}
+    if 'other' in kinds.values():
+        raise Refused('The cache Cargo config is a link or not a file; inspect it before continuing.')
+    unmanaged = [name for name, kind in current.items() if kind == 'unmanaged']
+    if unmanaged and not args.replace_cargo_config:
+        raise Refused(f'The cache has an unmanaged Cargo config ({", ".join(unmanaged)}). Review it; '
+                      'rerun with --replace-cargo-config to keep it as .prev and replace it.')
+    if any(kinds.get(name + '.prev') for name in unmanaged):
+        raise Refused('The cache has both an unmanaged Cargo config and an earlier .prev backup; '
+                      'resolve them by hand first.')
+    live = digests.get('config.toml') if current['config.toml'] == 'managed' else None
+    if pending_path.exists() or pending_path.is_symlink():
+        pending = load_state(pending_path)
+        if live and live == pending.get('config_sha256'):
+            os.replace(pending_path, state_path)  # the interrupted run did activate
+            log('state', resolved='pending activated')
+            return pending
+        if not (live and state_path.exists() and live == state.get('config_sha256')) and live:
+            raise Refused('The live cache Cargo config matches neither the recorded nor the pending prewarm; '
+                          'follow Undo first.')
+        pending_path.unlink()
+        log('state', resolved='pending discarded')
+    if live and not state_path.exists():
+        raise Refused('The cache has a managed Cargo config but no prewarm state; follow Undo first.')
+    if live and live != state.get('config_sha256'):
+        raise Refused('The live cache Cargo config changed since the last prewarm; follow Undo first.')
+    if not live and state_path.exists():
+        log('state', resolved='no managed config is live; recorded sources are kept')
     return state
 
 
@@ -710,23 +780,37 @@ for entry in entries:  # per package for vendor-git, so other packages of the sa
         if (cache / parent).is_symlink() or ((cache / parent).exists() and not (cache / parent).is_dir()):
             drop(cache / parent)
     target.parent.mkdir(parents=True, exist_ok=True)
-    drop(target)
-    shutil.copytree(entry, target)
+    # Copy beside the live directory and swap with two renames, so an interrupted or full copy
+    # leaves what the active config points to intact.
+    fresh, old = target.parent / ('.' + target.name + '.prewarm-new'), target.parent / ('.' + target.name + '.prewarm-old')
+    drop(fresh)
+    drop(old)
+    shutil.copytree(entry, fresh)
+    if target.exists() or target.is_symlink():
+        os.replace(target, old)
+    os.replace(fresh, target)
+    drop(old)
+for rev in (stage / 'vendor-git').glob('*') if (stage / 'vendor-git').is_dir() else []:
+    for child in (cache / 'vendor-git' / rev.name).iterdir():  # Cargo scans every entry of a directory source
+        if child.is_symlink() or not child.is_dir():
+            drop(child)
 print(json.dumps({'event': 'merged'}))
 '''
 
 # Read-only inspection of the cache's Cargo config before anything is downloaded or written.
 PRECHECK = MERGE_COMMON + r'''
+import hashlib
 managed = (stage / 'managed-header').read_bytes()
-found = {}
+found, digests = {}, {}
 for name in ('config', 'config.toml', 'config.prev', 'config.toml.prev'):
     path = cache / 'cargo' / name
     if path.is_symlink() or (path.exists() and not path.is_file()):
         found[name] = 'other'
     elif path.is_file():
-        with open(path, 'rb') as handle:
-            found[name] = 'managed' if handle.read(len(managed)) == managed else 'unmanaged'
-print(json.dumps(found))
+        data = path.read_bytes()[:1 << 20]
+        found[name] = 'managed' if data.startswith(managed) else 'unmanaged'
+        digests[name] = hashlib.sha256(data).hexdigest()
+print(json.dumps({'kinds': found, 'sha256': digests}))
 '''
 
 # Activation, after the offline proof passed. The first unmanaged config is kept as .prev and
@@ -743,6 +827,9 @@ for name in ('config', 'config.toml'):
             replace_file(backup, data)
 replace_file(cache / 'cargo' / 'config.toml', new)  # first, so there is never a moment without one
 drop(cache / 'cargo' / 'config')
+# Unpacked registry sources are not re-verified by Cargo; start from the verified local registry.
+for name in ('src', 'cache'):
+    drop(cache / 'cargo' / 'registry' / name)
 print(json.dumps({'event': 'activated'}))
 '''
 
@@ -753,6 +840,7 @@ class Runner:
     def __init__(self, image):
         self.image = image
         self.running = None
+        self.child = None
 
     def command(self, name, *, network, mounts, env, workdir, argv):
         command = [PODMAN, 'run', '--name', name, '--rm', '--pull=never',
@@ -781,8 +869,8 @@ class Runner:
         log('step', what=what, container=name, network=spec['network'] or 'default')
         started = time.monotonic()
         self.running = name
-        child = subprocess.Popen(command, stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE if capture else None, text=capture)
+        child = self.child = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                                              stdout=subprocess.PIPE if capture else None, text=capture)
         output = ''
         last = started
         while True:
@@ -793,14 +881,13 @@ class Runner:
                 reason = watch() if watch else None
                 if reason:
                     self.stop()
-                    child.wait(timeout=60)
                     raise Refused(f'{what} stopped: {reason}')
                 if time.monotonic() - last >= HEARTBEAT_SECONDS:
                     # A write to a closed SSH channel raises BrokenPipeError: the operator is gone,
                     # so stop instead of holding the build slots until the container times out.
                     last = time.monotonic()
                     log('heartbeat', what=what, seconds=round(last - started))
-        self.running = None
+        self.running = self.child = None
         log('step_done', what=what, exit=child.returncode, seconds=round(time.monotonic() - started, 1))
         if child.returncode != 0:
             raise Refused(f'{what} failed with exit {child.returncode}; see the output above.')
@@ -808,6 +895,17 @@ class Runner:
 
     def stop(self):
         """Remove the running container, bounded, and confirm it is gone (as the worker does)."""
+        if self.child is not None:
+            # Stop and reap the podman client first, so it cannot create the container after the
+            # absence check below.
+            if self.child.poll() is None:
+                self.child.terminate()
+                try:
+                    self.child.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    self.child.kill()
+                    self.child.wait(timeout=15)
+            self.child = None
         if not self.running:
             return
         name, quiet = self.running, dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -975,7 +1073,7 @@ def build_account(args, image):
             raise Refused('Build-account containers are still running; retry when the builder is idle.')
         for leftover in repo.glob('.prewarm-*'):  # from an interrupted run; private to this tool
             if leftover.is_dir() and not leftover.is_symlink():
-                shutil.rmtree(leftover)
+                remove_tree(leftover)
         state_path = repo / 'prewarm-state.json'
         state = load_state(state_path)
         scratch = Path(tempfile.mkdtemp(prefix='.prewarm-', dir=repo))
@@ -985,6 +1083,10 @@ def build_account(args, image):
         extract_snapshot(sys.stdin.buffer, source)
         report, plan = check_tree(source, args)
         log('checked', **report)
+        (stage / 'managed-header').write_text(MANAGED)
+        pending_path = repo / 'prewarm-state.pending.json'
+        if args.cargo_manifest:
+            state = reconcile(runner, stage, cache, args, state_path, state, pending_path)
         # Everything that could make the shared cache config wrong for another revision is refused
         # here, before anything is downloaded or written.
         recorded_ort = state.get('ort')
@@ -1001,9 +1103,9 @@ def build_account(args, image):
         for git in plan['gits'].values():
             entry = git_entry(git)
             key = git_key(entry)
+            if any(git_key(git_entry(g)) == key and g['rev'] != git['rev'] for g in plan['gits'].values()):
+                raise Refused(f'The lockfiles pin {key} to two commits; not supported.')
             if key in gits and gits[key]['rev'] != entry['rev']:
-                if any(g is not git and git_key(git_entry(g)) == key for g in plan['gits'].values()):
-                    raise Refused(f'The lockfiles pin {key} to two commits; not supported.')
                 replaced.append(dict(source=key, previous=gits[key]['rev'], now=entry['rev']))
             gits[key] = entry
         if replaced and not args.git_replace:
@@ -1012,22 +1114,6 @@ def build_account(args, image):
                           '--git-replace to repoint it (the older revision then needs its own prewarm again).')
         for entry in replaced:
             log('git_replaced', **entry)
-        (stage / 'managed-header').write_text(MANAGED)
-        if args.cargo_manifest:
-            found = json.loads(runner.run('inspect the cache Cargo config', capture=True,
-                                          **precheck_spec(stage, cache)))
-            current = {name: found.get(name) for name in ('config', 'config.toml')}
-            if 'other' in found.values():
-                raise Refused('The cache Cargo config is a link or not a file; inspect it before continuing.')
-            unmanaged = [name for name, kind in current.items() if kind == 'unmanaged']
-            if unmanaged and not args.replace_cargo_config:
-                raise Refused(f'The cache has an unmanaged Cargo config ({", ".join(unmanaged)}). Review it; '
-                              'rerun with --replace-cargo-config to keep it as .prev and replace it.')
-            if any(found.get(name + '.prev') for name in unmanaged):
-                raise Refused('The cache has both an unmanaged Cargo config and an earlier .prev backup; '
-                              'resolve them by hand first.')
-            if 'managed' in current.values() and not state_path.exists():
-                raise Refused('The cache has a managed Cargo config but no prewarm state; follow Undo first.')
         channel = report.get('toolchain', '')
         for manifest, entry in zip(args.cargo_manifest, report['cargo']):
             located = runner.run(f'cargo locate-project {manifest}', capture=True,
@@ -1053,6 +1139,8 @@ def build_account(args, image):
             url, digest = ort_dist(plan, downloads, args.ort_target)
             (downloads / 'urls.txt').write_text(curl_config([(url, 'ort.tar.lzma2')]))
             runner.run('download ONNX Runtime', watch=budget, **curl_spec(downloads, MAX_DOWNLOAD))
+            if budget():
+                raise Refused('Downloads exceed the 3 GiB prewarm budget.')
             ensure_room(MAX_ORT_TAR)
             location = stage_ort(url, digest, downloads, scratch, stage, args.ort_target, plan['ort'][1])
             ort = dict(version=plan['ort'][1], target=args.ort_target, location=location)
@@ -1079,8 +1167,12 @@ def build_account(args, image):
         if args.cargo_manifest:
             # State first: it only ever records content that is merged and proven, so if activation
             # fails a rerun rebuilds the same config; the reverse order could forget live entries.
-            save_state(state_path, dict(version=1, gits=gits, ort=ort))
+            # Pending until activation is confirmed: the next run compares the live config's hash
+            # with both records and only then decides which one is in force.
+            digest = hashlib.sha256((stage / 'cargo-config.toml').read_bytes()).hexdigest()
+            save_state(pending_path, dict(version=1, gits=gits, ort=ort, config_sha256=digest))
             runner.run('activate the proven Cargo config', **merge_spec(stage, cache, ACTIVATE))
+            os.replace(pending_path, state_path)
         log('done', repo_id=args.repo_id, free_bytes=shutil.disk_usage(HOME).free, ort=ort)
     finally:
         signal.alarm(0)
@@ -1090,7 +1182,10 @@ def build_account(args, image):
             runner.stop()
         finally:
             if scratch is not None:
-                shutil.rmtree(scratch, ignore_errors=True)
+                try:
+                    remove_tree(scratch)
+                except OSError as exc:
+                    log('cleanup_failed', path=str(scratch), reason=str(exc))
             for handle in handles:
                 os.close(handle)
 

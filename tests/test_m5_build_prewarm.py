@@ -142,6 +142,35 @@ class Tree(unittest.TestCase):
             with self.subTest(source=source), self.assertRaises(p.Refused):
                 p.check_tree(fixture.root, args())
 
+    def test_refusal_does_not_echo_the_rejected_source(self):
+        fixture = self.fixture()
+        fixture.write(lock=fixture.lock + '[[package]]\nname = "x"\nversion = "1.0.0"\n'
+                      'source = "registry+https://user:hunter2@private.example/index"\n')
+        with self.assertRaises(p.Refused) as caught:
+            p.check_tree(fixture.root, args())
+        self.assertNotIn('hunter2', str(caught.exception))
+        self.assertIn('registry source', str(caught.exception))
+
+    def test_refuses_dot_owner_or_repo_and_legacy_toolchain_file(self):
+        fixture = self.fixture()
+        fixture.write(lock=fixture.lock + '[[package]]\nname = "x"\nversion = "1.0.0"\n'
+                      f'source = "git+https://github.com/../b#{"c" * 40}"\n')
+        with self.assertRaises(p.Refused):
+            p.check_tree(fixture.root, args())
+        fixture.write()
+        (fixture.root / 'rust-toolchain').write_text('1.98.0\n')
+        with self.assertRaisesRegex(p.Refused, 'legacy rust-toolchain'):
+            p.check_tree(fixture.root, args())
+
+    def test_git_key_is_cargo_canonical_and_downloads_dedupe_by_commit(self):
+        fixture = self.fixture()
+        spelled = GIT.replace('tauri-apps/global-hotkey', 'Tauri-Apps/global-hotkey.git')
+        fixture.write(lock=fixture.lock + '[[package]]\nname = "other"\nversion = "0.1.0"\n'
+                      f'source = "{spelled}"\n')
+        _, plan = p.check_tree(fixture.root, args())
+        self.assertEqual(len({p.git_key(p.git_entry(g)) for g in plan['gits'].values()}), 1)
+        self.assertEqual(len([u for u, out in p.download_list(plan) if out.startswith('git/')]), 1)
+
     def test_refuses_registry_package_without_checksum_or_odd_name(self):
         fixture = self.fixture()
         for extra in (f'name = "x"\nversion = "1.0.0"\nsource = "{CRATES}"\n',
@@ -272,7 +301,8 @@ class Snapshot(unittest.TestCase):
         for entries in ([('link', b'', tarfile.SYMTYPE)], [('../x', b'x', tarfile.REGTYPE)],
                         [('/abs', b'x', tarfile.REGTYPE)], [('.env', b'x', tarfile.REGTYPE)],
                         [('a/.ENV.local', b'x', tarfile.REGTYPE)], [('a/secrets/k', b'x', tarfile.REGTYPE)],
-                        [('.git/config', b'x', tarfile.REGTYPE)]):
+                        [('.git/config', b'x', tarfile.REGTYPE)], [('src-tauri/data/x', b'x', tarfile.REGTYPE)],
+                        [('src-tauri/.npmrc', b'x', tarfile.REGTYPE)], [('.netrc', b'x', tarfile.REGTYPE)]):
             with self.subTest(entries=entries), self.assertRaises(p.Refused):
                 self.extract(entries)
 
@@ -552,7 +582,9 @@ class BuildAccount(unittest.TestCase):
         before = len(self.calls())
         with self.assertRaisesRegex(p.Refused, '--git-replace'):
             self.run_account()
-        self.assertEqual(len(self.calls()), before)  # refused before any container ran
+        later = [' '.join(c) for c in self.calls()[before:]]
+        self.assertEqual(len(later), 1)  # only the read-only config inspection ran
+        self.assertIn('dst=/cache,ro', later[0])
         self.run_account('--git-replace')
         config = tomllib.loads((self.cache / 'cargo/config.toml').read_text())
         dirs = [v['directory'] for v in config['source'].values() if 'directory' in v]
@@ -585,6 +617,58 @@ class BuildAccount(unittest.TestCase):
         runner.running = 'gille-prewarm-y'
         runner.stop()
         self.assertIsNone(runner.running)
+
+    def test_failed_activation_is_resolved_by_the_next_run(self):
+        self.run_account()
+        state = (self.repo / 'prewarm-state.json').read_text()
+        live = (self.cache / 'cargo/config.toml').read_text()
+        with mock.patch.object(p, 'ACTIVATE', 'import sys; sys.exit(3)'), self.assertRaises(p.Refused):
+            self.run_account()
+        self.assertTrue((self.repo / 'prewarm-state.pending.json').exists())
+        self.assertEqual((self.repo / 'prewarm-state.json').read_text(), state)
+        self.assertEqual((self.cache / 'cargo/config.toml').read_text(), live)
+        self.run_account()
+        self.assertFalse((self.repo / 'prewarm-state.pending.json').exists())
+
+    def test_activation_that_happened_before_an_interruption_is_adopted(self):
+        self.run_account()
+        state = json.loads((self.repo / 'prewarm-state.json').read_text())
+        (self.repo / 'prewarm-state.pending.json').write_text(json.dumps(state))
+        state['config_sha256'] = 'f' * 64
+        (self.repo / 'prewarm-state.json').write_text(json.dumps(state))
+        self.run_account()
+        self.assertFalse((self.repo / 'prewarm-state.pending.json').exists())
+
+    def test_live_config_changed_since_last_prewarm_is_refused(self):
+        self.run_account()
+        with open(self.cache / 'cargo/config.toml', 'a') as handle:
+            handle.write('[source.evil]\n')
+        with self.assertRaisesRegex(p.Refused, 'changed since the last prewarm'):
+            self.run_account()
+
+    def test_activation_clears_unverified_unpacked_registry_sources(self):
+        planted = self.cache / 'cargo/registry/src/index.crates.io-x/serde_json-1.0.157'
+        planted.mkdir(parents=True)
+        (planted / '.cargo-ok').write_text('')
+        self.run_account()
+        self.assertFalse((self.cache / 'cargo/registry/src').exists())
+
+    def test_stop_reaps_the_podman_client(self):
+        import subprocess
+        runner = p.Runner('img@sha256:' + 'c' * 64)
+        runner.child = subprocess.Popen(['sleep', '30'])
+        child = runner.child
+        runner.stop()
+        self.assertIsNotNone(child.poll())
+
+    def test_remove_tree_handles_read_only_directories(self):
+        tmp = Path(tempfile.mkdtemp())
+        (tmp / 'a/b').mkdir(parents=True)
+        (tmp / 'a/b/f').write_text('x')
+        (tmp / 'a/b').chmod(0o500)
+        (tmp / 'a').chmod(0o500)
+        p.remove_tree(tmp)
+        self.assertFalse(tmp.exists())
 
     def test_npm_only_run_with_nothing_to_download_skips_curl(self):
         self.fixture.npm = {}
