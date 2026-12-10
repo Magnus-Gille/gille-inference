@@ -747,7 +747,10 @@ npx tsx src/homeserver/cli.ts keys inventory --scope ask          # must show no
 
 **Also mandatory before rolling back below the `render`-scope version (INFER-562).** An older
 build reads a stored `render` row as guest `inference`, giving that key ordinary inference access.
-Revoke every `render` key first and verify, the same way:
+Revoke every `render` key first and verify, the same way. Then run
+`sudo bash deploy/krutrok-render/install.sh gateway-lane off` before deploying the older build (a
+source redeploy does not remove that systemd drop-in), and after its restart check that
+`service-isolation.sh verify --service gateway` passes:
 
 ```bash
 npx tsx src/homeserver/cli.ts keys revoke --scope render             # dry-run

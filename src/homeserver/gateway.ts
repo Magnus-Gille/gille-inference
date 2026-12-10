@@ -4724,7 +4724,13 @@ async function handleRenderRoute(
   lctx.admission = "n/a";
   const refuse = (status: number, errorClass: "route_not_allowed" | "not_found" | "invalid_request_error" | "payload_too_large" | "rate_limited" | "service_unavailable" | "conflict", message: string): void => {
     lctx.status = status;
-    lctx.outcome = status === 403 ? "forbidden" : status === 400 || status === 413 ? "bad_request" : "error";
+    // Expected answers of the lane (not ready yet, already ended, over a limit, lane off) are not
+    // gateway failures: keep them out of readiness. Only a broken runner queue counts as an error.
+    lctx.outcome = status === 403 ? "forbidden"
+      : status === 429 ? "rate_limited"
+      : status === 503 && errorClass === "service_unavailable" && message.startsWith("The render lane is not enabled") ? "bad_request"
+      : status >= 500 ? "error"
+      : "bad_request";
     lctx.errorClass = errorClass;
     res.setHeader("cache-control", "no-store");
     sendJson(res, status, { error: { type: errorClass, code: errorClass, message } });
@@ -4839,7 +4845,7 @@ async function handleRenderRoute(
         // completed transfer counts as success.
         const failed = await new Promise<boolean>((resolve) => pipeline(out.stream, res, (err) => resolve(Boolean(err))));
         lctx.status = failed ? 499 : 200;
-        lctx.outcome = failed ? "error" : "ok";
+        lctx.outcome = failed ? "client_closed" : "ok";
         if (failed) lctx.errorClass = "stream_aborted";
       } finally {
         out.stream.destroy();

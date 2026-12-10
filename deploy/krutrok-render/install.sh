@@ -441,6 +441,9 @@ gateway-lane)
   case ${2:-} in
   on)
     [ -f "$ETC/verified" ] || die "the runner is not installed and verified; run install or verify first"
+    # The grant is reviewed only for the isolated gateway identity (scripts/service-isolation.sh).
+    [ "$(systemctl show -p User --value home-gateway.service)" = gille-gateway ] \
+      || die "the gateway does not run isolated as gille-gateway; the render lane is not allowed"
     # Remote submitters need this release's dispatcher (journal without submitter content).
     for f in dispatch.sh:"$DISPATCH" job.py:"$LIB/job.py" sandbox.sh:"$LIB/sandbox.sh" mirror.sh:"$LIB/mirror.sh" step.py:"$LIB/step.py"; do
       cmp -s "$HERE/${f%%:*}" "${f#*:}" || die "the installed ${f%%:*} is not this checkout's; run install from it first"
