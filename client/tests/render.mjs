@@ -184,6 +184,35 @@ test("render refuses other profiles before looking up credentials", async () => 
   assert.equal(refused, 1);
 });
 
+test("the dedicated render profile cannot mint a general agent credential or start MCP", async () => {
+  for (const name of [profile, "KrutrOK-render"]) {
+    for (const command of ["provision", "mcp"]) {
+      let diagnostic = "";
+      let touched = false;
+      const shouldNotRun = () => { touched = true; throw new Error("unexpected call"); };
+      const refused = await main(["--profile", name, command], {
+        configLoader: shouldNotRun,
+        credentialStore: { resolve: shouldNotRun },
+        provisioner: shouldNotRun,
+        bridgeRunner: shouldNotRun,
+        error: { write: (chunk) => { diagnostic += chunk; } },
+        fetch: shouldNotRun,
+      });
+      assert.equal(refused, 1);
+      assert.equal(touched, false);
+      assert.match(diagnostic, /only supports render commands/);
+    }
+  }
+});
+
+test("render without a private route reports render-specific recovery without reading a credential", async () => {
+  const result = await run(["status", id, "--private"], () => assert.fail("gateway contacted"));
+  assert.equal(result.code, 1);
+  assert.equal(result.reads, 0);
+  assert.match(result.errors, /approved gateway route/);
+  assert.doesNotMatch(result.errors, /doctor/);
+});
+
 test("a failed mutation response leaves a reconcilable job ID", async () => {
   const result = await run(["cancel", id], async () => response("", "application/json", 503));
   const failure = JSON.parse(result.errors).error;

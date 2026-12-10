@@ -244,7 +244,8 @@ treated as transport failures.
 
 Use the dedicated `krutrok-render` local profile with the owner-provisioned agent credential
 for `service:krutrok-render`. Keep the credential in the existing platform store and configure
-the approved gateway origin in the profile. The [server runbook](../docs/krutrok-render-gateway.md)
+the approved gateway origin in the profile. This profile serves render commands only.
+The [server runbook](../docs/krutrok-render-gateway.md)
 covers gateway activation and the CPU runner.
 
 ```bash

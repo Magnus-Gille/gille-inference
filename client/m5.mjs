@@ -25,7 +25,7 @@ import { provisionProfile } from "./m5-provision.mjs";
 import { createMcpStdioBridge, runMcpStdioBridge } from "./m5-stdio-bridge.mjs";
 import { getBuildStatus, loadBuildConfig, parseBuildArgs, runBuild } from "./m5-build.mjs";
 import { ReviewDenied, loadReviewConfig, runReview } from "./m5-review.mjs";
-import { parseRenderArgs, renderCommand } from "./m5-render.mjs";
+import { parseRenderArgs, renderCommand, RENDER_PROFILE } from "./m5-render.mjs";
 
 const MAX_STDIN_BYTES = 3 * 1024 * 1024;
 
@@ -304,7 +304,9 @@ function selectedProfile(config, profile) {
     throw new M5ClientError(
       "unknown_profile",
       "The selected profile is not present in m5 config.",
-      { remediation: provisionRemediation(profile) },
+      { remediation: profile === RENDER_PROFILE
+        ? "Have the owner configure the dedicated render profile and its reserved service credential."
+        : provisionRemediation(profile) },
     );
   }
   return validateProfileConfig(raw);
@@ -357,6 +359,10 @@ export async function main(
     } = parseGlobalArgs(argv);
     selectedProfileName = profile;
     const command = positional[0];
+    // The platform stores case-fold profile names, so reserve that entire account namespace.
+    if (profile?.toLowerCase() === RENDER_PROFILE && command && !["render", "help", "version"].includes(command)) {
+      throw new M5ClientError("invalid_args", "The dedicated krutrok-render profile only supports render commands.");
+    }
     // #487: the opt-out applies only to the two content-bearing commands; reject it elsewhere
     // before config, credential or network access rather than implying it did something.
     if (contentCapture !== undefined && command !== "ask" && !(command === "code" && positional[1] === "run")) {
@@ -494,7 +500,9 @@ export async function main(
         {
           failureLayer: endpoint === "private" ? "private_route_unconfigured" : "public_route_unconfigured",
           retryable: false,
-          remediation: `Configure the ${endpoint} gateway path for the profile, then verify it: m5 --profile ${/^[a-z][a-z0-9_-]{0,31}$/i.test(profile ?? "") ? profile : "selected"} doctor. Never point a profile at a loopback address as a substitute for a configured route.`,
+          remediation: renderArgs
+            ? "Have the owner configure the approved gateway route for the dedicated render profile."
+            : `Configure the ${endpoint} gateway path for the profile, then verify it: m5 --profile ${/^[a-z][a-z0-9_-]{0,31}$/i.test(profile ?? "") ? profile : "selected"} doctor. Never point a profile at a loopback address as a substitute for a configured route.`,
         },
       );
     }

@@ -181,13 +181,13 @@ export async function renderCommand({ args, origin, credentialStore, fetchImpl }
   const upload = operation === "submit" ? await bundle(id, first, second) : null;
   const path = operation === "result" ? resolve(first) : null;
   if (path) await ensureNewResult(path);
+  const remediation = "Have the owner check the reserved service credential in the platform store for krutrok-render.";
   let token;
-  try { token = await credentialStore.resolve(RENDER_PROFILE); } catch (error) {
-    if (error instanceof M5ClientError) throw error;
-    throw new M5ClientError("credential_unavailable", "The render profile credential could not be resolved.");
+  try { token = await credentialStore.resolve(RENDER_PROFILE); } catch {
+    throw new M5ClientError("render_credential_unavailable", "The render profile credential could not be resolved.", { remediation });
   }
   if (typeof token !== "string" || token.length === 0) {
-    throw new M5ClientError("missing_credential", "The render profile credential is empty.");
+    throw new M5ClientError("render_credential_unavailable", "The render profile credential is empty.", { remediation });
   }
   const suffix = operation === "submit" ? "" : `/${id}${operation === "status" ? "" : `/${operation}`}`;
   const mutates = operation === "submit" || operation === "cancel";
@@ -213,7 +213,8 @@ export async function renderCommand({ args, origin, credentialStore, fetchImpl }
     });
     if (response.status !== 200 && !(upload && response.status === 202)) {
       if (response.status === 401 || response.status === 403) {
-        throw new M5ClientError("rejected_credential", "The gateway rejected the render profile credential.", { httpStatus: response.status });
+        throw new M5ClientError("render_credential_rejected", "The gateway rejected the render profile credential.",
+          { httpStatus: response.status, remediation });
       }
       throw new M5ClientError("render_http_error", `Render ${operation} was not accepted. Job ID: ${id}.`, { httpStatus: response.status });
     }
