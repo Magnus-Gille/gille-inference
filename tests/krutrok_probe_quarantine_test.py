@@ -119,7 +119,8 @@ class QuarantineTest(unittest.TestCase):
         with patch("scripts.lib.krutrok_probe_quarantine.verify_stopped_systemd_probe", self.sampled_evidence):
             return quarantine_orphaned_lease(
                 self.io, self.gate, self.run_record, self.qpin, self.rpin, self.approval,
-                verify_health=kwargs.pop("health", self.health), **kwargs,
+                verify_health=kwargs.pop("health", self.health),
+                verify_authority=kwargs.pop("authority", lambda: None), **kwargs,
             )
 
     def assert_saved(self):

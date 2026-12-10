@@ -178,6 +178,86 @@ describe("owner Krutrök probe operator", () => {
     expect(child.kill).not.toHaveBeenCalled();
   });
 
+  it("uses a separate approved digest and independent pre- and post-retention channels", async () => {
+    const { spawn } = await import("node:child_process");
+    const { runApprovedKrutrokOrphanRetention } = await import("../src/homeserver/krutrok-probe-operator.js");
+    const bootId = "11111111-2222-4333-8444-555555555555";
+    const runId = "a".repeat(32);
+    const deadlineNs = "18000000001";
+    const leaseDigest = "d".repeat(64);
+    const leaseRoot = [21, 43];
+    const leaseRootDigest = createHash("sha256").update(JSON.stringify(["gpu-lease-root-v1", ...leaseRoot])).digest("hex");
+    const packetPath = stage + "/quarantine-approval.json";
+    const packet = Buffer.from(JSON.stringify({
+      version: 1, operation: "retain-orphan", bootId, runId, operatorSha256, launchSha256: approvalSha256,
+      gatewayUid: 1234, notAfterEpochMs: Date.now() + 60_000, leaseRoot,
+    }));
+    const recoverySha256 = createHash("sha256").update(packet).digest("hex");
+    files.set(packetPath, packet);
+    const frame = (nonce: string) => ["observe-quarantine", nonce, bootId, runId, deadlineNs, leaseDigest,
+      leaseRootDigest].join(" ");
+    const states = ["matched", "absent"];
+    const fetch = vi.fn(async () => Response.json({
+      observed: true, bootId, runId, deadlineNs, leaseDigest, leaseRootDigest, mutexState: states.shift(),
+      probeHealth: { residentModels: [], imageModels: null, oomKills: 0 },
+    }));
+    operatorSocket.createKrutrokOperatorFetch.mockReturnValue(fetch);
+    const beforeRequest = new PassThrough();
+    const beforeReply = new PassThrough();
+    const afterRequest = new PassThrough();
+    const afterReply = new PassThrough();
+    const child = Object.assign(new EventEmitter(), {
+      stdio: [null, null, null, beforeReply, beforeRequest, undefined, afterReply, afterRequest],
+      exitCode: null as number | null,
+      signalCode: null,
+    });
+    let pre = "", post = "";
+    beforeReply.on("data", (chunk: Buffer) => { pre += chunk.toString("ascii"); });
+    afterReply.on("data", (chunk: Buffer) => { post += chunk.toString("ascii"); });
+    beforeReply.once("finish", () => afterRequest.end(Buffer.from(frame("1234567890abcdef") + "\n")));
+    afterReply.once("finish", () => {
+      child.exitCode = 0;
+      child.emit("close", 0, null);
+    });
+    vi.mocked(spawn).mockImplementation(() => {
+      queueMicrotask(() => beforeRequest.end(Buffer.from(frame("0123456789abcdef") + "\n")));
+      return child as never;
+    });
+    try {
+      await runApprovedKrutrokOrphanRetention(operatorSha256, recoverySha256, "fixture-owner-key",
+        new AbortController().signal);
+    } finally { files.delete(packetPath); }
+    expect(pre).toBe(frame("0123456789abcdef") + " matched 0\n");
+    expect(post).toBe(frame("1234567890abcdef") + " absent 0\n");
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(operatorSocket.createKrutrokOperatorFetch).toHaveBeenCalledWith(1234);
+    expect(bridge.runKrutrokMaintenanceBridge).not.toHaveBeenCalled();
+    const [command, args, options] = vi.mocked(spawn).mock.calls[0]!;
+    expect(command).toBe("/usr/bin/python3");
+    expect(args).toEqual(["-I", "-S", "-B", "/proc/self/fd/5", "--quarantine-orphan",
+      operatorSha256, approvalSha256, recoverySha256]);
+    expect(options?.stdio).toEqual(["ignore", "inherit", "inherit", "pipe", "pipe", expect.any(Number), "pipe", "pipe"]);
+    expect(options?.env).toEqual({ PATH: "/usr/bin:/bin", LC_ALL: "C", HOME: "/nonexistent" });
+  });
+
+  it("rejects a recovery approval for another operator before spawning or authenticating", async () => {
+    const { spawn } = await import("node:child_process");
+    const { runApprovedKrutrokOrphanRetention } = await import("../src/homeserver/krutrok-probe-operator.js");
+    const packetPath = stage + "/quarantine-approval.json";
+    const packet = Buffer.from(JSON.stringify({
+      version: 1, operation: "retain-orphan", bootId: "11111111-2222-4333-8444-555555555555", runId: "a".repeat(32),
+      operatorSha256: "f".repeat(64), launchSha256: approvalSha256, gatewayUid: 1234,
+      notAfterEpochMs: Date.now() + 60_000, leaseRoot: [21, 43],
+    }));
+    files.set(packetPath, packet);
+    try {
+      await expect(runApprovedKrutrokOrphanRetention(operatorSha256, createHash("sha256").update(packet).digest("hex"),
+        "fixture-owner-key", new AbortController().signal)).rejects.toThrow("operator approval");
+    } finally { files.delete(packetPath); }
+    expect(spawn).not.toHaveBeenCalled();
+    expect(operatorSocket.createKrutrokOperatorFetch).not.toHaveBeenCalled();
+  });
+
   it("stops the detached diagnostic process group once on cancellation", async () => {
     const { spawn } = await import("node:child_process");
     const { runApprovedKrutrokRecoveryObservation } = await import("../src/homeserver/krutrok-probe-operator.js");

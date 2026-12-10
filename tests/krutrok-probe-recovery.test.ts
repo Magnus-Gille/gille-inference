@@ -45,6 +45,7 @@ function start(
   chunks: readonly string[],
   response: Response = recoveryResponse(),
   signal = new AbortController().signal,
+  quarantine?: Parameters<typeof observeKrutrokRecovery>[2]["quarantine"],
 ) {
   const requests = new PassThrough();
   const replies = captureWritable();
@@ -59,6 +60,7 @@ function start(
     apiKey: API_KEY,
     inventory: INVENTORY,
     signal,
+    ...(quarantine === undefined ? {} : { quarantine }),
   });
   for (const chunk of chunks) requests.write(Buffer.from(chunk, "ascii"));
   requests.end();
@@ -87,6 +89,37 @@ describe("observeKrutrokRecovery", () => {
       action: "observe-recovery", bootId: BOOT_ID, runId: RUN_ID,
       deadlineNs: DEADLINE_NS, leaseDigest: LEASE_DIGEST,
     });
+  });
+
+  it("binds the quarantine observation to the approved queue digest", async () => {
+    const leaseRootDigest = "c".repeat(64);
+    const frame = FRAME.replace("observe-recovery", "observe-quarantine") + " " + leaseRootDigest;
+    const quarantine = { bootId: BOOT_ID, runId: RUN_ID, leaseRootDigest };
+    const accepted = start([frame + "\n"], recoveryResponse({ leaseRootDigest }), undefined, quarantine);
+    await accepted.promise;
+    expect(accepted.replies.text).toBe(frame + " absent 7\n");
+    const malformed = start([frame + "\n"], recoveryResponse({ leaseRootDigest }), undefined,
+      { ...quarantine, leaseRootDigest: "d".repeat(64) });
+    await expect(malformed.promise).rejects.toThrow("unbound");
+    expect(malformed.fetchMock).not.toHaveBeenCalled();
+    const mismatchedReply = start([frame + "\n"], recoveryResponse({ leaseRootDigest: "e".repeat(64) }),
+      undefined, quarantine);
+    await expect(mismatchedReply.promise).rejects.toThrow("did not match");
+    expect(mismatchedReply.replies.text).toBe("");
+  });
+
+  it("requires the same lease and an absent mutex for the post-retention observation", async () => {
+    const leaseRootDigest = "c".repeat(64);
+    const frame = FRAME.replace("observe-recovery", "observe-quarantine") + " " + leaseRootDigest;
+    const quarantine = { bootId: BOOT_ID, runId: RUN_ID, leaseRootDigest,
+      afterRetention: { leaseDigest: LEASE_DIGEST, deadlineNs: DEADLINE_NS } };
+    const wrongLease = start([frame.replace(LEASE_DIGEST, "e".repeat(64)) + "\n"], undefined, undefined, quarantine);
+    await expect(wrongLease.promise).rejects.toThrow("unbound");
+    expect(wrongLease.fetchMock).not.toHaveBeenCalled();
+    const occupied = start([frame + "\n"], recoveryResponse({ leaseRootDigest, mutexState: "matched" }),
+      undefined, quarantine);
+    await expect(occupied.promise).rejects.toThrow("did not match");
+    expect(occupied.replies.text).toBe("");
   });
 
   it("rejects a doubled request frame without a positive acknowledgement", async () => {

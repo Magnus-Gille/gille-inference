@@ -130,6 +130,57 @@ class ProbeLaunchTest(unittest.TestCase):
                 gate.require_owned_block.assert_called_once_with()
                 gate.finish_after_verified_restoration.assert_not_called()
 
+    def test_orphan_entry_requires_distinct_bound_packet_and_original_used_marker(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from scripts.lib import krutrok_probe_launch as launch
+
+        launch_bytes = json.dumps(EXPECTED).encode("ascii")
+        operator_bytes = b"fixture owner operator"
+        recovery_bytes = b"fixture separate recovery plan"
+        launch_digest, operator_digest, recovery_digest = (
+            hashlib.sha256(raw).hexdigest() for raw in (launch_bytes, operator_bytes, recovery_bytes)
+        )
+        with tempfile.TemporaryDirectory() as path:
+            stage = Path(path).resolve()
+            for name, raw in (("approval.json", launch_bytes), ("operator.json", operator_bytes),
+                              ("quarantine-approval.json", recovery_bytes)):
+                file = stage / name
+                file.write_bytes(raw)
+                file.chmod(0o600)
+            marker = stage / ("used-" + str(EXPECTED["runId"]))
+            approval = SimpleNamespace(boot=BOOT, run=EXPECTED["runId"], operator_digest=operator_digest,
+                                       launch_digest=launch_digest, boot_expiry_ns=35_000_000_000,
+                                       wall_expiry_ms=39_000, gateway_uid=1234)
+            gate = Mock(boot_id=BOOT)
+            control = Mock()
+            with (patch.object(launch, "require_approved_entry"),
+                  patch.object(launch, "boottime_ns", return_value=1_000_000_000),
+                  patch.object(launch.time, "time_ns", return_value=1_000_000_000),
+                  patch.object(launch, "host_boot", return_value=BOOT),
+                  patch.object(launch, "WindowControl", control),
+                  patch.object(launch, "LinuxProbeIO"),
+                  patch.object(launch, "open_host_gate", return_value=nullcontext(gate)) as opened,
+                  patch.object(launch, "PinnedDirectory",
+                               side_effect=lambda _: PinnedDirectory(str(stage), owner_uid=os.geteuid())),
+                  patch.object(launch, "PinnedRecoveryQueue"),
+                  patch.object(launch, "parse_retention_plan", return_value=approval),
+                  patch.object(launch, "retain_approved_orphan", return_value="quarantined") as retain):
+                for digest in (launch_digest, "0" * 64, recovery_digest):
+                    with self.assertRaises((Refusal, ProbeRefused)):
+                        launch.run_approved_orphan_retention(operator_digest, launch_digest, digest)
+                opened.assert_not_called()
+                retain.assert_not_called()
+
+                marker.write_text(launch_digest + "\n")
+                marker.chmod(0o600)
+                approval.operator_digest = "0" * 64
+                with self.assertRaisesRegex(ProbeRefused, "approved operator and probe"):
+                    launch.run_approved_orphan_retention(operator_digest, launch_digest, recovery_digest)
+                opened.assert_not_called()
+                retain.assert_not_called()
+                gate.finish_after_verified_restoration.assert_not_called()
+
     def test_mount_proof_accepts_read_only_stage_and_private_run_only(self):
         validate_run_mount(MOUNT_TABLE)
         for raw in (

@@ -1,6 +1,6 @@
 """Root entry for one owner-approved, boot-bound Krutrök probe."""
 
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass
 import hashlib
 import json
@@ -14,6 +14,9 @@ import time
 from .accounted_host_io import PinnedDirectory, Refusal, boottime_ns, read_kernel_file
 from .krutrok_probe_host import ProtectedHostPolicy
 from .krutrok_probe_recovery import RECOVERY_OBSERVATION_NS, observe_closed_probe
+from .krutrok_probe_quarantine_operation import (
+    ARCHIVE, QUARANTINE_NS, RECOVERY_PLAN_NAME, PinnedRecoveryQueue, parse_retention_plan, retain_approved_orphan,
+)
 from .krutrok_probe_supervisor import BOOT_ID, HOST_STAGE, ID, RESERVE_NS, ProbeRefused, open_host_gate
 from .krutrok_probe_systemd import ARTIFACTS, RADEON_ICD, SUPERVISOR_STAGE, LinuxProbeIO
 from .krutrok_probe_window import WindowControl, run_gateway_bound_probe
@@ -258,6 +261,51 @@ def run_approved_recovery_observation(plan_digest):
                 "recoveryObservation": observation}
 
 
+def run_approved_orphan_retention(operator_digest, launch_digest, recovery_digest):
+    require_approved_entry(recovery_digest)
+    if not matches(operator_digest, SHA256) or not matches(launch_digest, SHA256) or recovery_digest == launch_digest:
+        raise ProbeRefused("orphan recovery requires distinct exact approvals")
+    with ExitStack() as stack:
+        directory = stack.enter_context(closing(PinnedDirectory(SUPERVISOR_STAGE)))
+        launch = parse_plan(directory.read_file(PLAN_NAME, maximum=16384, expected_sha256=launch_digest))
+        plan = parse_retention_plan(
+            directory.read_file(RECOVERY_PLAN_NAME, maximum=16384, expected_sha256=recovery_digest),
+            launch.protected_policy,
+        )
+        if ((plan.boot, plan.run, plan.operator_digest, plan.launch_digest)
+                != (launch.boot, launch.run, operator_digest, launch_digest) or plan.boot != host_boot()):
+            raise ProbeRefused("orphan recovery plan differs from this boot's approved operator and probe")
+        deadline = min(plan.boot_expiry_ns, boottime_ns() + QUARANTINE_NS)
+        marker_digest = hashlib.sha256((launch_digest + "\n").encode("ascii")).hexdigest()
+
+        def verify_approvals():
+            if boottime_ns() >= deadline or time.time_ns() >= plan.wall_expiry_ms * 1_000_000:
+                raise ProbeRefused("orphan recovery approval expired")
+            directory.read_file("operator.json", maximum=16384, expected_sha256=operator_digest)
+            directory.read_file(PLAN_NAME, maximum=16384, expected_sha256=launch_digest)
+            directory.read_file(f"used-{plan.run}", maximum=65, expected_sha256=marker_digest)
+            directory.read_file(RECOVERY_PLAN_NAME, maximum=16384, expected_sha256=recovery_digest)
+            if boottime_ns() >= deadline or time.time_ns() >= plan.wall_expiry_ms * 1_000_000:
+                raise ProbeRefused("orphan recovery approval expired")
+
+        verify_approvals()
+        descriptors = tuple(os.fstat(fd) for fd in (3, 4, 6, 7))
+        if len({(meta.st_dev, meta.st_ino) for meta in descriptors}) != len(descriptors):
+            raise ProbeRefused("orphan recovery requires two distinct inherited control pairs")
+        controls = (WindowControl(3, 4, deadline), WindowControl(6, 7, deadline))
+        gate = stack.enter_context(open_host_gate())
+        run = gate.adopt_closed_run(plan.run)
+        queue = PinnedRecoveryQueue(plan.gateway_uid, stack)
+        archive = stack.enter_context(closing(PinnedDirectory(ARCHIVE)))
+        io = LinuxProbeIO(launch.artifact_digests, launch.device_policy_digest, launch.protected_policy)
+        outcome = retain_approved_orphan(
+            io, gate, run, plan, recovery_digest, deadline, queue, archive, controls, verify_approvals,
+        )
+        gate.require_owned_block()
+        return {"sourceRevision": launch.revision, "bootId": plan.boot, "runId": plan.run,
+                "orphanRetention": outcome, "recoveryWitness": "closed"}
+
+
 def run_approved_probe(plan_digest, child_deadline_ms):
     require_approved_entry(plan_digest)
     cancelled = False
@@ -294,12 +342,19 @@ def run_approved_probe(plan_digest, child_deadline_ms):
 def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
     observe = len(args) == 2 and args[0] == "--observe-recovery"
-    if not observe and (len(args) != 2 or re.fullmatch(r"[1-9][0-9]{0,15}", args[1]) is None):
+    quarantine = len(args) == 4 and args[0] == "--quarantine-orphan"
+    if not observe and not quarantine and (len(args) != 2 or re.fullmatch(r"[1-9][0-9]{0,15}", args[1]) is None):
         print("usage: krutrok-probe.pyz APPROVAL_SHA256 WINDOW_DEADLINE_EPOCH_MS"
-              " | --observe-recovery APPROVAL_SHA256", file=sys.stderr)
+              " | --observe-recovery APPROVAL_SHA256"
+              " | --quarantine-orphan OPERATOR_SHA256 APPROVAL_SHA256 RECOVERY_SHA256", file=sys.stderr)
         return 2
     try:
-        receipt = run_approved_recovery_observation(args[1]) if observe else run_approved_probe(args[0], int(args[1]))
+        if quarantine:
+            receipt = run_approved_orphan_retention(args[1], args[2], args[3])
+        elif observe:
+            receipt = run_approved_recovery_observation(args[1])
+        else:
+            receipt = run_approved_probe(args[0], int(args[1]))
         print(json.dumps(receipt, sort_keys=True, separators=(",", ":")))
     except (BaseExceptionGroup, ProbeRefused, Refusal, OSError):
         print("approved Krutrök probe did not complete with verified recovery", file=sys.stderr)

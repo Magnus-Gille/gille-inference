@@ -29,7 +29,14 @@ const missing = (error: unknown): boolean => (error as NodeJS.ErrnoException)?.c
 type RecoveryMutexSample =
   | { state: "absent" | "matched"; rootIdentity: string }
   | { state: "foreign" | "unknown" };
-type MutexSample = GpuMutexObservation & { recoveryDigest?: string; recoveryRoot?: string };
+type RecoveryRoot = { stamp: string; digest: string };
+type MutexSample = GpuMutexObservation & { recoveryDigest?: string; recoveryRoot?: RecoveryRoot };
+
+/** Cross-language encoding of the approved canonical queue inode. */
+export function digestGpuLeaseRootIdentity(root: Pick<Stats, "dev" | "ino">): string | null {
+  if (!Number.isSafeInteger(root.dev) || root.dev < 0 || !Number.isSafeInteger(root.ino) || root.ino < 1) return null;
+  return createHash("sha256").update(JSON.stringify(["gpu-lease-root-v1", root.dev, root.ino]), "ascii").digest("hex");
+}
 
 /** Same byte encoding for the live holder and a later read-only observation. */
 export function digestGpuLeaseIdentity(id: string, pid: number, lock: Pick<Stats, "dev" | "ino">): string | null {
@@ -58,10 +65,11 @@ async function readGpuLeaseMutex(
   try {
     const rootBefore = await fs.lstat(dir);
     if (!directory(rootBefore)) return { ...base, reason: "lease-root-not-directory" };
-    const recoveryRoot = includeRecoveryIdentity && Number.isSafeInteger(rootBefore.dev)
-      && Number.isSafeInteger(rootBefore.ino) && rootBefore.ino > 0
-      ? [rootBefore.dev, rootBefore.ino, rootBefore.ctimeMs, rootBefore.mtimeMs, rootBefore.size].join(":")
-      : undefined;
+    const rootDigest = includeRecoveryIdentity ? digestGpuLeaseRootIdentity(rootBefore) : null;
+    const recoveryRoot = rootDigest === null ? undefined : {
+      stamp: [rootBefore.dev, rootBefore.ino, rootBefore.ctimeMs, rootBefore.mtimeMs, rootBefore.size].join(":"),
+      digest: rootDigest,
+    };
     let lockBefore: Stats;
     try { lockBefore = await fs.lstat(lockPath); }
     catch (error) {
@@ -162,12 +170,16 @@ export function observeGpuLeaseMutex(
 
 /** Match a stable canonical marker without returning owner identity or asserting process liveness. */
 export async function observeGpuRecoveryMutex(
-  dir: string, expectedDigest: string, opts: Omit<GpuMutexObservationOptions, "expectedLock"> = {},
+  dir: string, expectedDigest: string,
+  opts: Omit<GpuMutexObservationOptions, "expectedLock"> & { expectedRootDigest?: string } = {},
 ): Promise<RecoveryMutexSample> {
   if (expectedDigest.length !== 64 || !/^[0-9a-f]{64}$/.test(expectedDigest)) return { state: "unknown" };
   const sample = await observeGpuMutex(dir, opts, true);
-  const rootIdentity = sample.recoveryRoot;
-  if (rootIdentity === undefined) return { state: "unknown" };
+  if (sample.recoveryRoot === undefined
+    || (opts.expectedRootDigest !== undefined && sample.recoveryRoot.digest !== opts.expectedRootDigest)) {
+    return { state: "unknown" };
+  }
+  const rootIdentity = sample.recoveryRoot.stamp;
   if (sample.state === "absent") return { state: "absent", rootIdentity };
   return sample.recoveryDigest === expectedDigest ? { state: "matched", rootIdentity } : { state: "foreign" };
 }

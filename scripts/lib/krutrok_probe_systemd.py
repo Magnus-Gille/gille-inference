@@ -580,7 +580,7 @@ def _bounded_counter(value, limit=2**64):
     return value
 
 
-def _parse_protected_baseline(raw, boot_id, policy: ProtectedHostPolicy) -> HostState:
+def parse_protected_baseline(raw, boot_id, policy: ProtectedHostPolicy) -> HostState:
     if (type(raw) is not dict or set(raw) != {"boot_id", "host_oom_kills", "services"}
             or raw["boot_id"] != boot_id or type(raw["services"]) is not list
             or len(raw["services"]) != len(policy.units)):
@@ -620,7 +620,7 @@ def _parse_probe_start(raw, run, plan_digest, policy):
         inode = _bounded_counter(fields["sliceInode"])
         if inode == 0:
             raise ValueError("invalid slice identity")
-        baseline = _parse_protected_baseline(fields["protectedHost"], run.boot_id, policy)
+        baseline = parse_protected_baseline(fields["protectedHost"], run.boot_id, policy)
         return ProbeStartEvidence(fields["activation"], Identity(device, inode), baseline, fields["leaseDigest"])
     except (RecursionError, TypeError, ValueError) as error:
         raise ProbeRefused("sealed probe start evidence does not bind the approved run") from error

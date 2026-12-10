@@ -281,7 +281,8 @@ and the [Linux device memory controller](https://docs.kernel.org/admin-guide/cgr
 
 ### Retaining a verified orphan
 
-The host-side quarantine transaction is for a future, separately approved recovery invocation.
+The owner can invoke the reviewed local operator with
+`--quarantine-orphan OPERATOR_SHA256 RECOVERY_SHA256` after exact separate approval.
 It requires the original sealed start, a new unexpired same-boot approval bound to the exact
 queue inode, and the same writer lock as the gateway. The host peer derives the historical
 gateway PID from the sealed protected-service snapshot. A present numeric PID, including a
@@ -297,5 +298,25 @@ An interrupted operation can resume against the same intent and evidence with th
 approval. After expiry, resumption requires a new owner approval bound to the exact earlier
 intent's SHA-256. It preserves those original bytes. A conflicting, missing or double-present holder, or a retained holder without its
 exact intent, requires a new operator investigation. The transaction leaves the GPU witness
-closed. Diagnostic observation remains read-only. The installed launcher does not expose a
-quarantine command in this revision.
+closed. Diagnostic observation remains read-only.
+
+The separate root-owned mode-0600 `quarantine-approval.json` in the operator staging directory
+binds the installed operator and original consumed launch approval. It is canonical sorted,
+compact ASCII JSON with exactly one final LF. Its field set is version 1, operation
+`retain-orphan`, `bootId`, `runId`, `operatorSha256`, `launchSha256`, `notAfterEpochMs`,
+`notAfterBoottimeNs` (decimal string), `gatewayUid`, `leaseRoot` and `archive` (device/inode
+pairs), `protectedHost` (exact approved current protected service and OOM snapshot), and
+`resumeIntentSha256` (digest or null). Provision the canonical queue beneath
+`/var/lib/gille-inference/gateway/data/gpu-leases` and a private root mode-0700 archive
+beneath `/var/lib/gille-gpu-recovery/quarantine` on the same filesystem. The installed
+launcher must match the approved operator packet. The original boot and consumed launcher
+approval must remain verifiable.
+
+The operator authenticates two separate private Unix-socket health observations, each bound to
+the run, lease and approved queue inode. The second requires an absent canonical holder. The
+root supervisor also checks independently approved replacement-service identities, pinned live
+processes and OOM counters around both observations. It verifies the exact approval files and
+both time limits again immediately before publishing intent and before retaining the holder. On a lost acknowledgement the operator
+keeps the fence closed and requires reconciliation of the retained evidence. Successful
+retention reports a closed witness. Reopening GPU admission is a separate verified restoration
+step under the host owner’s approved procedure.

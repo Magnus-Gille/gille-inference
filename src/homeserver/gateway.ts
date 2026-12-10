@@ -6725,7 +6725,8 @@ export async function handleRequest(
           ? parsedBody as Record<string, unknown>
           : null;
       const action = body?.["action"];
-      if (action === "observe-recovery" && (!operatorSocket || principal.tier !== "owner")) {
+      const observingRecovery = action === "observe-recovery" || action === "observe-quarantine";
+      if (observingRecovery && (!operatorSocket || principal.tier !== "owner")) {
         sendError(res, makeError("route_not_allowed", { message: "Recovery observation requires the private owner operator channel." }));
         lctx.status = 403;
         lctx.outcome = "forbidden";
@@ -6733,7 +6734,7 @@ export async function handleRequest(
         lctx.admission = "n/a";
         return;
       }
-      if (action !== "open" && action !== "verify" && action !== "close" && action !== "observe-recovery") {
+      if (action !== "open" && action !== "verify" && action !== "close" && !observingRecovery) {
         sendError(res, makeError("invalid_request_error", {
           param: "action",
           message: "Field 'action' must be 'open', 'verify', or 'close'.",
@@ -6752,13 +6753,17 @@ export async function handleRequest(
         fetch,
       });
       try {
-        if (action === "observe-recovery") {
+        if (observingRecovery) {
           res.setHeader("Cache-Control", "private, no-store");
           const leaseDigest = body?.["leaseDigest"];
-          if (!isGpuRecoveryRun(body) || Object.keys(body).length !== 5
-            || typeof leaseDigest !== "string" || leaseDigest.length !== 64 || !/^[0-9a-f]{64}$/.test(leaseDigest)) {
-            throw new RangeError("The recovery observation requires the exact closed-run binding and lease digest.");
+          const leaseRootDigest = body?.["leaseRootDigest"];
+          const boundRoot = action === "observe-quarantine";
+          if (!isGpuRecoveryRun(body) || Object.keys(body).length !== (boundRoot ? 6 : 5)
+            || typeof leaseDigest !== "string" || !/^[0-9a-f]{64}$/.test(leaseDigest)
+            || (boundRoot && (typeof leaseRootDigest !== "string" || !/^[0-9a-f]{64}$/.test(leaseRootDigest)))) {
+            throw new RangeError("The recovery observation requires the exact closed-run and lease binding.");
           }
+          const rootBinding = boundRoot && typeof leaseRootDigest === "string" ? leaseRootDigest : undefined;
           const { bootId, runId, deadlineNs } = body;
           const run = { bootId, runId, deadlineNs };
           const deadline = performance.now() + 5_000;
@@ -6772,7 +6777,8 @@ export async function handleRequest(
             throw new MaintenanceWindowBusyError("The closed recovery run and exclusive drained admission could not be verified.");
           }
           const observeMutex = () => observeGpuRecoveryMutex(cfg.gpuLeaseDir, leaseDigest,
-            { staleMs: cfg.gpuLeaseStaleMs, timeoutMs: 1_000 });
+            { staleMs: cfg.gpuLeaseStaleMs, timeoutMs: 1_000,
+              ...(rootBinding === undefined ? {} : { expectedRootDigest: rootBinding }) });
           const initialMutex = await observeMutex();
           if (initialMutex.state !== "matched" && initialMutex.state !== "absent") {
             throw new MaintenanceWindowBusyError("The canonical GPU lease does not have a verified recovery state.");
@@ -6786,7 +6792,8 @@ export async function handleRequest(
           if (finalMutex.state !== initialMutex.state || finalMutex.rootIdentity !== initialMutex.rootIdentity || !sameClosedRun()) {
             throw new MaintenanceWindowBusyError("Recovery evidence changed or expired during observation.");
           }
-          sendJson(res, 200, { observed: true, ...run, leaseDigest, mutexState: initialMutex.state, probeHealth });
+          sendJson(res, 200, { observed: true, ...run, leaseDigest, mutexState: initialMutex.state, probeHealth,
+            ...(rootBinding === undefined ? {} : { leaseRootDigest: rootBinding }) });
           lctx.status = 200;
           lctx.outcome = "ok";
         } else if (action === "open") {

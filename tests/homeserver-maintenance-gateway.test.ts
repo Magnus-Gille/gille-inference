@@ -579,6 +579,22 @@ describe("operator-only recovery observation", () => {
     expect(existsSync(join(gpuLeaseDir, ".holder"))).toBe(false);
   });
 
+  it("attests the approved queue inode only through the private owner channel", async () => {
+    resetRecoveryFixture();
+    const queue = lstatSync(gpuLeaseDir);
+    const leaseRootDigest = createHash("sha256")
+      .update(JSON.stringify(["gpu-lease-root-v1", queue.dev, queue.ino]), "ascii").digest("hex");
+    const request = recoveryBody({ action: "observe-quarantine", leaseRootDigest });
+    expect((await recoveryRequest(ownerKey, false, request)).status).toBe(403);
+    expect((await recoveryRequest(guestKey, true, request)).status).toBe(403);
+    expect((await recoveryRequest(ownerKey, true, { ...request, leaseRootDigest: "a".repeat(64) })).status).toBe(503);
+    expect((await recoveryRequest(ownerKey, true, recoveryBody({ action: "observe-quarantine" }))).status).toBe(400);
+    const response = await recoveryRequest(ownerKey, true, request);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ leaseRootDigest, mutexState: "absent" });
+    expect(existsSync(join(gpuLeaseDir, ".holder"))).toBe(false);
+  });
+
   it("confirms a matching mutex without clearing it", async () => {
     resetRecoveryFixture();
     const digest = confirmRecoveryMutex();

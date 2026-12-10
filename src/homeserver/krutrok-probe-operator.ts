@@ -9,6 +9,7 @@ import { createKrutrokOperatorFetch, KRUTROK_OPERATOR_ORIGIN } from "./krutrok-o
 import { runKrutrokMaintenanceBridge, type KrutrokMaintenanceBridgeDependencies } from "./krutrok-maintenance-bridge.js";
 import { approvedInventory } from "./krutrok-protected-state.js";
 import { observeKrutrokRecovery, stopKrutrokRecoveryGroup } from "./krutrok-probe-recovery.js";
+import { digestGpuLeaseRootIdentity } from "./gpu-lease-observation.js";
 
 const STAGE = "/run/krutrok-gpu-supervisor";
 const DIGEST = z.string().regex(/^[0-9a-f]{64}$/);
@@ -24,6 +25,18 @@ const operatorSchema = z.object({
   abortBeforeExpirySeconds: z.number().int().min(1),
   inventory: z.unknown(),
 }).strict();
+const quarantineBindingSchema = z.object({
+  version: z.literal(1),
+  operation: z.literal("retain-orphan"),
+  operatorSha256: DIGEST,
+  launchSha256: DIGEST,
+  bootId: z.string().regex(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/),
+  runId: z.string().regex(/^[0-9a-f]{32}$/),
+  gatewayUid: z.number().int().min(1).max(2_147_483_647),
+  notAfterEpochMs: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  leaseRoot: z.tuple([z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+    z.number().int().positive().max(Number.MAX_SAFE_INTEGER)]),
+});
 
 function checkStage(): void {
   for (const path of ["/", "/run", STAGE]) {
@@ -168,24 +181,51 @@ export async function runApprovedKrutrokProbe(operatorDigest: string, apiKey: st
   }
 }
 
-export async function runApprovedKrutrokRecoveryObservation(
+export function runApprovedKrutrokRecoveryObservation(
   operatorDigest: string, apiKey: string, signal: AbortSignal,
+): Promise<void> {
+  return runRecoveryOperator(operatorDigest, apiKey, signal);
+}
+
+export function runApprovedKrutrokOrphanRetention(
+  operatorDigest: string, recoveryDigest: string, apiKey: string, signal: AbortSignal,
+): Promise<void> {
+  return runRecoveryOperator(operatorDigest, apiKey, signal, recoveryDigest);
+}
+
+async function runRecoveryOperator(
+  operatorDigest: string, apiKey: string, signal: AbortSignal, recoveryDigest?: string,
 ): Promise<void> {
   const plan = approvedOperatorPlan(operatorDigest, apiKey, signal);
   const inventory = approvedInventory(plan.inventory);
+  if (recoveryDigest !== undefined && (!DIGEST.safeParse(recoveryDigest).success || recoveryDigest === plan.approvalSha256)) {
+    throw new Error("Krutrök orphan retention requires a distinct approved recovery digest");
+  }
+  const recovery = recoveryDigest === undefined ? undefined
+    : quarantineBindingSchema.parse(readApprovedJson(`${STAGE}/quarantine-approval.json`, recoveryDigest));
+  if (recovery !== undefined && (recovery.operatorSha256 !== operatorDigest || recovery.launchSha256 !== plan.approvalSha256
+    || recovery.gatewayUid !== plan.gatewayUid || recovery.notAfterEpochMs <= Date.now())) {
+    throw new Error("Krutrök orphan retention did not match the live operator approval");
+  }
+  const leaseRootDigest = recovery === undefined ? null
+    : digestGpuLeaseRootIdentity({ dev: recovery.leaseRoot[0], ino: recovery.leaseRoot[1] });
+  const quarantine = recovery === undefined || leaseRootDigest === null ? undefined
+    : { bootId: recovery.bootId, runId: recovery.runId, leaseRootDigest };
+  if (recovery !== undefined && quarantine === undefined) throw new Error("invalid approved lease root");
   const archive = openSync(`${STAGE}/krutrok-probe.pyz`, INPUT_FLAGS);
   try {
     verifiedBytes(archive, plan.launcherSha256, 512 * 1024, 0o400);
     const fetch = createKrutrokOperatorFetch(plan.gatewayUid);
-    const bounded = AbortSignal.any([signal, AbortSignal.timeout(18_000)]);
+    const bounded = AbortSignal.any([signal, AbortSignal.timeout(recovery === undefined ? 18_000 : 35_000)]);
     bounded.throwIfAborted();
-    const child = spawn("/usr/bin/python3", [
-      "-I", "-S", "-B", "/proc/self/fd/5", "--observe-recovery", plan.approvalSha256,
-    ], {
+    const command = recoveryDigest === undefined ? ["--observe-recovery", plan.approvalSha256]
+      : ["--quarantine-orphan", operatorDigest, plan.approvalSha256, recoveryDigest];
+    const child = spawn("/usr/bin/python3", ["-I", "-S", "-B", "/proc/self/fd/5", ...command], {
       detached: true,
       cwd: "/",
       env: { PATH: "/usr/bin:/bin", LC_ALL: "C", HOME: "/nonexistent" },
-      stdio: ["ignore", "inherit", "inherit", "pipe", "pipe", archive],
+      stdio: ["ignore", "inherit", "inherit", "pipe", "pipe", archive,
+        ...(recovery === undefined ? [] : ["pipe", "pipe"] as const)],
     });
     let childError: Error | undefined;
     child.on("error", (error) => { childError = error; });
@@ -206,7 +246,20 @@ export async function runApprovedKrutrokRecoveryObservation(
       if (!(replies instanceof Writable) || !(requests instanceof Readable)) {
         throw new Error("Krutrök recovery peer did not receive its control descriptors");
       }
-      await observeKrutrokRecovery(requests, replies, { fetch, inventory, signal: bounded, apiKey });
+      const options = { fetch, inventory, signal: bounded, apiKey };
+      if (quarantine === undefined) {
+        await observeKrutrokRecovery(requests, replies, options);
+      } else {
+        const descriptors: ReadonlyArray<Readable | Writable | null | undefined> = child.stdio;
+        const [finalReplies, finalRequests] = [descriptors[6], descriptors[7]];
+        if (!(finalReplies instanceof Writable) || !(finalRequests instanceof Readable)) {
+          throw new Error("Krutrök quarantine peer did not receive its second control pair");
+        }
+        const first = await observeKrutrokRecovery(requests, replies, { ...options, quarantine });
+        await observeKrutrokRecovery(finalRequests, finalReplies, {
+          ...options, quarantine: { ...quarantine, afterRetention: first },
+        });
+      }
       if (await completion !== 0 || childError) throw new Error("Krutrök recovery peer failed");
       bounded.throwIfAborted();
     } finally {
@@ -222,9 +275,11 @@ export async function runApprovedKrutrokRecoveryObservation(
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const observe = args[0] === "--observe-recovery";
-  const operatorDigest = args[observe ? 1 : 0];
-  if (operatorDigest === undefined || args.length !== (observe ? 2 : 1)) {
-    console.error("usage: node krutrok-probe-operator.js [--observe-recovery] OPERATOR_SHA256");
+  const quarantine = args[0] === "--quarantine-orphan";
+  const operatorDigest = args[observe || quarantine ? 1 : 0];
+  if (operatorDigest === undefined || args.length !== (quarantine ? 3 : observe ? 2 : 1)) {
+    console.error("usage: node krutrok-probe-operator.js [--observe-recovery] OPERATOR_SHA256"
+      + " | --quarantine-orphan OPERATOR_SHA256 RECOVERY_SHA256");
     process.exitCode = 2;
     return;
   }
@@ -234,7 +289,9 @@ async function main(): Promise<void> {
   for (const name of signals) process.on(name, requestCancel);
   try {
     const apiKey = process.env.M5_MAINTENANCE_KEY ?? "";
-    if (observe) {
+    if (quarantine) {
+      await runApprovedKrutrokOrphanRetention(operatorDigest, args[2]!, apiKey, cancelled.signal);
+    } else if (observe) {
       await runApprovedKrutrokRecoveryObservation(operatorDigest, apiKey, cancelled.signal);
     } else {
       const receipt = await runApprovedKrutrokProbe(operatorDigest, apiKey, cancelled.signal);

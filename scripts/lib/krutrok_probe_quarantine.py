@@ -129,13 +129,16 @@ def _require_absent_pid(pid):
 
 def quarantine_orphaned_lease(
     io, gate, run: ClosedProbeRun, queue, retained: PinnedDirectory, approval: QuarantineApproval,
-    *, verify_health: Callable[[ProbeStartEvidence, str], None], rename=rename_noreplace,
+    *, verify_health: Callable[[ProbeStartEvidence, str], None], verify_authority: Callable[[], None],
+    rename=rename_noreplace,
 ) -> str:
     """Move the approved mutex once or complete a same-boot interrupted move.
 
     The trusted caller supplies the pinned canonical queue, the private root archive,
     and verifies authorized protected-service and authenticated gateway health in
-    verify_health. This function never publishes readiness or closes a foreign window.
+    verify_health. The caller rechecks exact approved inputs and both expiry
+    clocks at each mutation through verify_authority. This function never
+    publishes readiness or closes a foreign window.
     """
     if (not isinstance(approval, QuarantineApproval) or not isinstance(run, ClosedProbeRun)
             or BOOT_ID.fullmatch(approval.boot_id) is None or ID.fullmatch(approval.run_id) is None
@@ -226,6 +229,7 @@ def quarantine_orphaned_lease(
         def publish_intent(directory_fd, temporary, name):
             if check_boundary() != archive_identity:
                 raise ProbeRefused("orphan archive changed before intent publication")
+            verify_authority()
             rename_noreplace(directory_fd, temporary, name)
 
         verify("matched" if source is not None else "absent")
@@ -240,6 +244,7 @@ def quarantine_orphaned_lease(
             _require_absent_pid(old_gateway.pid)
             if check_boundary() != archive_identity:
                 raise ProbeRefused("orphan archive changed before retention")
+            verify_authority()
             rename(queue.fd, HOLDER, archive, target_directory_fd=retained.fd)
 
         os.fsync(retained.fd)

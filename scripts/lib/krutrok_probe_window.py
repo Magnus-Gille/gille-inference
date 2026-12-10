@@ -69,12 +69,17 @@ class WindowControl:
             response.extend(data)
         return response
 
-    def observe_recovery(self, run, lease_digest):
+    def observe_recovery(self, run, lease_digest, *, lease_root_digest=None):
         if self.broken:
             raise ProbeRefused("probe recovery control cannot be reused")
         self.broken = True
         nonce = os.urandom(8).hex()
-        frame = f"observe-recovery {nonce} {run.boot_id} {run.run_id} {run.deadline_ns} {lease_digest}".encode("ascii")
+        action = "observe-recovery" if lease_root_digest is None else "observe-quarantine"
+        frame = f"{action} {nonce} {run.boot_id} {run.run_id} {run.deadline_ns} {lease_digest}".encode("ascii")
+        if lease_root_digest is not None:
+            if re.fullmatch(r"[0-9a-f]{64}", lease_root_digest) is None:
+                raise ProbeRefused("invalid approved lease root digest")
+            frame += b" " + lease_root_digest.encode("ascii")
         try:
             self._wait(self.requests, select.POLLOUT)
             self._reject_queued_reply()
