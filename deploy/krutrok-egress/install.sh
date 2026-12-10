@@ -61,6 +61,25 @@ RESOLV=${KRUTROK_RESOLV_CONF:-/etc/resolv.conf}
 GATEWAY_PORT=${GATEWAY_PORT:-8080}
 BACKEND_PORT=${BACKEND_PORT:-8091}
 BLOCKED_V4='10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255'
+CHECK_IPV4_ROUTES='
+import ipaddress, sys
+blocked = [ipaddress.ip_network(n.strip()) for n in sys.argv[1].split(",")]
+bad = []
+for line in sys.stdin.read().splitlines():
+    w = line.split()
+    if not w or w[0] in ("default", "broadcast", "local", "unreachable", "blackhole", "prohibit", "throw", "multicast", "anycast", "nat"):
+        continue
+    try:
+        net = ipaddress.ip_network(w[0], strict=False)
+    except ValueError:
+        bad.append(line)
+        continue
+    if not (net.is_loopback or any(net.subnet_of(b) for b in blocked)):
+        bad.append(line)
+for line in bad:
+    print("route not covered:", line, file=sys.stderr)
+sys.exit(1 if bad else 0)
+'
 # cgroup BPF filter on every session scope, independent of nftables (allow wins over deny).
 SCOPE_DENY='localhost link-local multicast 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16 ::/0'
 UNITS=(krutrok-egress.service krutrok-egress-check.service krutrok-egress-check.timer)
@@ -177,25 +196,7 @@ for f in $SUBID_FILES; do
   [ ! -e "\$f" ] || ! grep -Eq "^($USER_NAME|\$(id -u $USER_NAME)):" "\$f" || fail "$USER_NAME has subordinate IDs in \$f"
 done
 routes=\$(ip -4 route show table all) || fail "cannot list routes"
-python3 -I -c '
-import ipaddress, sys
-blocked = [ipaddress.ip_network(n.strip()) for n in sys.argv[1].split(",")]
-bad = []
-for line in sys.stdin.read().splitlines():
-    w = line.split()
-    if not w or w[0] in ("default", "broadcast", "local", "unreachable", "blackhole", "prohibit", "throw", "multicast", "anycast", "nat"):
-        continue
-    try:
-        net = ipaddress.ip_network(w[0], strict=False)
-    except ValueError:
-        bad.append(line)
-        continue
-    if not (net.is_loopback or any(net.subnet_of(b) for b in blocked)):
-        bad.append(line)
-for line in bad:
-    print("route not covered:", line, file=sys.stderr)
-sys.exit(1 if bad else 0)
-' '$BLOCKED_V4' <<<"\$routes" || fail "an IPv4 route lies outside the refused ranges"
+python3 -I -c $(printf '%q' "$CHECK_IPV4_ROUTES") '$BLOCKED_V4' <<<"\$routes" || fail "an IPv4 route lies outside the refused ranges"
 GATESCRIPT
   sudo chown root:root "$GATE.new"; sudo chmod 0755 "$GATE.new"; sudo mv -f "$GATE.new" "$GATE"
   sudo tee "$LAUNCHER.new" >/dev/null <<LAUNCH
@@ -411,15 +412,34 @@ deny_line() {  # $1 = add|drop, $2 = file: krutrok's line in a cron/at deny file
   fi
 }
 
+scheduler_file_preflight() {
+  local allow=$1 deny=$2 rc=0
+  if sudo test -e "$allow" || sudo test -L "$allow"; then
+    sudo test -f "$allow" || die "$allow is not a regular file"
+    sudo grep -qxF "$USER_NAME" "$allow" || rc=$?
+    case $rc in
+      0) die "$USER_NAME is listed in $allow" ;;
+      1) ;;
+      *) die "cannot check $allow" ;;
+    esac
+  elif sudo test -e "$deny" || sudo test -L "$deny"; then
+    if sudo test -L "$deny" || ! sudo test -f "$deny" || ! sudo test -w "$deny"; then
+      die "$deny must be a writable regular file without a symlink"
+    fi
+  fi
+}
+
+scheduler_preflight() {
+  scheduler_file_preflight "$CRON_ALLOW" "$CRON_DENY"
+  scheduler_file_preflight "$AT_ALLOW" "$AT_DENY"
+}
+
 deny_schedulers() {  # $1 = add|drop. krutrok may not schedule cron or at jobs.
-  if sudo test -e "$CRON_ALLOW"; then
-    [ "$1" = drop ] || ! sudo grep -qx "$USER_NAME" "$CRON_ALLOW" || die "$USER_NAME is listed in $CRON_ALLOW"
-  else
+  if [ "$1" = add ]; then scheduler_preflight; fi
+  if ! sudo test -e "$CRON_ALLOW"; then
     deny_line "$1" "$CRON_DENY"
   fi
-  if sudo test -e "$AT_ALLOW"; then
-    [ "$1" = drop ] || ! sudo grep -qx "$USER_NAME" "$AT_ALLOW" || die "$USER_NAME is listed in $AT_ALLOW"
-  elif sudo test -e "$AT_DENY"; then
+  if ! sudo test -e "$AT_ALLOW" && sudo test -e "$AT_DENY"; then
     deny_line "$1" "$AT_DENY"
   fi
 }
@@ -450,10 +470,10 @@ tailscale_socket() {  # $1 = add|drop. tailscaled's LocalAPI can open connection
   if [ "$1" = add ]; then
     if tailscale_acl_needed; then
       check_tailscale_acl_tools
+      if sudo test -e "$TS_RUN"; then sudo setfacl -m "u:$USER_NAME:---" "$TS_RUN"; fi
       sudo test -d "$(dirname "$TS_DROPIN")" || sudo install -d -m 0755 "$(dirname "$TS_DROPIN")"
       printf '%s\n' '# INFER-560: krutrok may not use the tailscaled LocalAPI (deploy/krutrok-egress/install.sh).' \
         '[Service]' "ExecStartPre=-$(command -v setfacl) -m u:$USER_NAME:--- $TS_RUN" | sudo tee "$TS_DROPIN" >/dev/null
-      if sudo test -e "$TS_RUN"; then sudo setfacl -m "u:$USER_NAME:---" "$TS_RUN"; fi
     fi
   else
     sudo rm -f "$TS_DROPIN"
@@ -488,10 +508,43 @@ lock_exclusive() {  # held until this script exits; the launcher holds it shared
 
 include_line() { printf 'include "%s"\n' "$ETC/egress.nft"; }
 
+nftables_include_preflight() {
+  local include count last rc=0
+  ! sudo test -L "$NFTCONF" || die "$NFTCONF is a symlink; refusing to replace it (add the include by hand)"
+  sudo test -e "$NFTCONF" || return 0
+  sudo test -f "$NFTCONF" || die "$NFTCONF is not a regular file"
+  include=$(include_line)
+  count=$(sudo grep -xcF "$include" "$NFTCONF") || rc=$?
+  [ "$rc" -le 1 ] || die "cannot check $NFTCONF"
+  [ "$count" -le 1 ] || die "multiple krutrok include statements in $NFTCONF"
+  if [ "$count" -eq 1 ]; then
+    last=$(sudo grep -Ev '^[[:space:]]*(#|$)' "$NFTCONF" | tail -n1) || die "cannot check $NFTCONF"
+    [ "$last" = "$include" ] || die "the krutrok include is not the last statement of $NFTCONF"
+  fi
+}
+
+render_prospective_nftables_conf() {
+  local include config line inserted=0
+  include=$(include_line)
+  config=$(sudo cat -- "$NFTCONF") || return 1
+  while IFS= read -r line; do
+    if [ "$line" = "$include" ]; then
+      printf '%s\n' "$rules"
+      inserted=1
+    else
+      printf '%s\n' "$line"
+    fi
+  done <<<"$config"
+  if [ "$inserted" -eq 0 ]; then printf '%s\n' "$rules"; fi
+}
+
 edit_nftables_conf() {  # $1 = add|drop. Rewrites a copy, checks it parses, then replaces the file.
   ! sudo test -L "$NFTCONF" || die "$NFTCONF is a symlink; refusing to replace it (add the include by hand)"
   sudo test -e "$NFTCONF" || return 0
-  if [ "$1" = add ] && sudo grep -qxF "$(include_line)" "$NFTCONF"; then return 0; fi
+  if [ "$1" = add ] && sudo grep -qxF "$(include_line)" "$NFTCONF"; then
+    sudo nft -c -f "$NFTCONF" || die "$NFTCONF would not parse"
+    return 0
+  fi
   if [ "$1" = drop ] && ! sudo grep -qxF "$(include_line)" "$NFTCONF"; then return 0; fi
   local tmpconf
   tmpconf=$(mktemp)
@@ -616,25 +669,49 @@ verify_units() {
 
 close_admission() { sudo rm -f "$ETC/verified"; }
 
+prepare_install() {
+  local routes
+  id "$USER_NAME" >/dev/null 2>&1 || die "user $USER_NAME does not exist"
+  sudo -n true || die "run 'sudo -v' first"
+  command -v nft >/dev/null || die "nft is not installed"
+  if tailscale_acl_needed; then check_tailscale_acl_tools; fi
+  command -v flock >/dev/null || die "flock is not installed"
+  require_idle
+  account_preflight
+  host_sysctl_preflight
+  scheduler_preflight
+  nftables_include_preflight
+  routes=$(ip -4 route show table all) || die "cannot list routes"
+  python3 -I -c "$CHECK_IPV4_ROUTES" "$BLOCKED_V4" <<<"$routes" || die "an IPv4 route lies outside the refused ranges"
+  resolvers=$(nameservers)
+  gateways=$(default_gateways)
+  rules=$(render_rules "$resolvers" "$gateways") || die "cannot render egress rules"
+  printf '%s\n' "$rules" | sudo nft -c -f - || die "generated rules do not parse"
+  if sudo test -e "$NFTCONF"; then
+    # Reading from stdin drops the implicit include path of the original file.
+    render_prospective_nftables_conf | sudo nft -c -f - -I "$(dirname "$NFTCONF")" \
+      || die "prospective $NFTCONF does not parse"
+  fi
+}
+
 # Runs as root (the lock is root-only); every command below still goes through sudo, which is a
 # no-op for root and lets the regression test stub the privileged commands.
 [ "$(id -u)" = 0 ] || die "run as root: sudo bash deploy/krutrok-egress/install.sh $cmd"
 
 case $cmd in
+preflight)
+  prepare_install
+  echo "preflight passed. Install will verify the live boundary before opening admission."
+  ;;
 install)
-  id "$USER_NAME" >/dev/null 2>&1 || die "user $USER_NAME does not exist"
-  sudo -n true || die "run 'sudo -v' first"
-  command -v nft >/dev/null || die "nft is not installed"
-  # Both tools must be available before touching admission or any host policy.
-  if tailscale_acl_needed; then check_tailscale_acl_tools; fi
+  prepare_install
   for d in "$UNIT_DIR" "$(dirname "$GATE")"; do  # shared directories: create only if absent
     sudo test -d "$d" || sudo install -d -m 0755 "$d"
   done
   sudo install -d -o root -g root -m 0755 "$ETC"
   lock_exclusive
-  require_idle
-  account_preflight
-  host_sysctl_preflight
+  # Read the inputs again under the launcher lock. Use this exact candidate for installation.
+  prepare_install
   close_admission
   # The watchdog also skips while this script holds the lock; stop it anyway for the duration and
   # start it again if install fails (it then keeps admission closed and stops stray processes).
@@ -644,9 +721,9 @@ install)
     sudo systemctl stop krutrok-egress-check.timer
   fi
   trap 'rc=$?; if [ "$rc" != 0 ] && [ "$timer_was_active" = 1 ]; then sudo systemctl start krutrok-egress-check.timer || true; fi' EXIT
-  resolvers=$(nameservers)
-  gateways=$(default_gateways)
-  render_rules "$resolvers" "$gateways" | sudo tee "$ETC/egress.nft.new" >/dev/null
+  # Apply the LocalAPI restriction before changing firewall or scheduler files.
+  tailscale_socket add
+  printf '%s\n' "$rules" | sudo tee "$ETC/egress.nft.new" >/dev/null
   sudo nft -c -f "$ETC/egress.nft.new" || die "generated rules do not parse; nothing changed"
   sudo chown root:root "$ETC/egress.nft.new"; sudo chmod 0644 "$ETC/egress.nft.new"
   sudo mv -f "$ETC/egress.nft.new" "$ETC/egress.nft"
@@ -656,7 +733,6 @@ install)
   edit_nftables_conf add
   deny_schedulers add
   linger_rule add
-  tailscale_socket add
   write_gate "$(paste -sd' ' - <<<"$resolvers")"
   write_units
   sudo systemctl daemon-reload
@@ -709,5 +785,5 @@ remove)
   sudo rm -rf "$ETC" "$GATE" "$LAUNCHER" "$WATCHDOG"
   echo "removed: $USER_NAME has no egress restriction now; do not start krutrok sessions"
   ;;
-*) die "usage: install.sh install|verify|remove" ;;
+*) die "usage: install.sh preflight|install|verify|remove" ;;
 esac
