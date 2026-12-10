@@ -208,6 +208,10 @@ class Tree(unittest.TestCase):
         (member / 'Cargo.toml').write_text('[package]\nname = "host"\n[dependencies]\nort = { workspace = true }\n')
         with self.assertRaisesRegex(p.Refused, 'cuda'):
             p.check_tree(fixture.root, args('--ort-target', TARGET))
+        # An explicit root (package.workspace, e.g. a sibling workspace) is refused, not followed.
+        (member / 'Cargo.toml').write_text('[package]\nname = "host"\nworkspace = "../../sibling"\n')
+        with self.assertRaisesRegex(p.Refused, 'package.workspace'):
+            p.check_tree(fixture.root, args('--ort-target', TARGET))
 
     def test_member_excluded_from_an_ancestor_workspace_is_standalone(self):
         fixture = self.fixture()

@@ -171,7 +171,9 @@ and a leftover from a killed run is removed at the next start.
 - The manifest checks cover the packages the selected `Cargo.lock` builds (members and reachable
   path dependencies). An unrelated nested project in the subtree with its own lock, such as a
   separately built helper, is not part of the prewarm and its lock is not fetched; name it as its
-  own `--cargo-manifest` to prewarm it.
+  own `--cargo-manifest` to prewarm it. Local crates are matched by name, so a nested project
+  sharing a locked crate's name is also checked; that can refuse, never pass, a prewarm. A locked
+  local crate with `package.workspace` is refused.
 - Path dependencies must stay inside the named workspace subtree; a `path = "../shared"`
   outside it is refused at `dry-run`.
 - Projects with other registries, npm workspaces or linked packages are refused. Extend the

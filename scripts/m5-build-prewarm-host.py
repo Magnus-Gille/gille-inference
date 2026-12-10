@@ -204,6 +204,9 @@ def workspace_manifests(root):
             continue
         package = tomllib.loads(manifest.read_text('utf8')).get('package')
         if isinstance(package, dict) and package.get('name') in local:
+            if 'workspace' in package:
+                # An explicit root (e.g. a sibling workspace) is outside the ancestor search below.
+                raise Refused(f'{manifest}: package.workspace is not supported on a locked local crate.')
             yield manifest
             # The workspace root it inherits `workspace = true` dependencies from.
             for directory in manifest.parent.parents:
