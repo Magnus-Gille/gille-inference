@@ -93,8 +93,8 @@ the build account the script:
    the config they belong to; the next run compares the live config with both and refuses if it
    matches neither. Vendored git packages and ONNX Runtime directories
    and are immutable once published: a vendored package is fixed by its commit and an ONNX
-   Runtime copy by its archive hash, so an existing one is never replaced; an existing ONNX Runtime
-   copy that differs from the verified archive makes the run refuse. A new one is copied under a
+   Runtime copy by its archive hash, so an existing one is never replaced; an existing copy that
+   differs from the verified upstream content makes the run refuse. A new one is copied under a
    hidden name outside the directory Cargo scans and published with a single rename; leftovers of
    a killed copy are removed at the next run. Writes never follow a link a build left in a parent
    directory.

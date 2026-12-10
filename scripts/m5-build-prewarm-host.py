@@ -80,6 +80,7 @@ GIT_SOURCE = re.compile(r'git\+https://github\.com/(?P<owner>[A-Za-z0-9_.-]+)/(?
 CRATE_NAME = re.compile(r'[A-Za-z0-9_-]{1,64}')
 CRATE_VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?')
 NPM_PREFIX = 'https://registry.npmjs.org/'
+NPM_KEY = re.compile(r'(?:node_modules/(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*(?:/|$))+')
 NPM_URL = re.compile(r'https://registry\.npmjs\.org/(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*'
                      r'/-/[A-Za-z0-9][A-Za-z0-9._-]*\.tgz')
 ORT_URL = re.compile(r'https://cdn\.pyke\.io/0/pyke:ort-rs/[A-Za-z0-9._@+/-]+\.tar\.lzma2')
@@ -305,6 +306,8 @@ def check_npm(directory):
     for key, entry in data['packages'].items():
         if key == '':
             continue
+        if not NPM_KEY.fullmatch(key):
+            raise Refused(f'package-lock.json: unexpected package path {key!r}.')
         if not isinstance(entry, dict) or entry.get('link') or entry.get('inBundle'):
             raise Refused(f'package-lock.json: {key} is linked or bundled; not supported.')
         resolved, integrity = entry.get('resolved'), entry.get('integrity')
@@ -744,7 +747,8 @@ def cargo_config(gits):
     lines = [MANAGED.rstrip('\n'), '[source.crates-io]', 'replace-with = "m5-local-registry"', '',
              '[source.m5-local-registry]', f'local-registry = {quote(LOCAL_REGISTRY)}', '']
     for key, git in sorted(gits.items()):
-        if not re.fullmatch(r'[0-9a-f]{40}', str(git.get('rev'))) or key != git_key(git):
+        if (not re.fullmatch(r'[0-9a-f]{40}', str(git.get('rev'))) or key != git_key(git)
+                or git.get('kind') != 'rev' or git.get('ref') != git.get('rev')):
             raise Refused(f'Recorded git source is malformed: {key}')
         base = f'https://github.com/{git["owner"]}/{git["repo"]}{git["suffix"]}'
         name = 'm5-git-' + hashlib.sha256(key.encode()).hexdigest()[:16]
@@ -902,9 +906,9 @@ for entry in entries:
     target = cache / entry.relative_to(stage)
     real_parents(target)
     if target.is_dir() and not target.is_symlink():
-        if entry.parent.name == 'native' and tree_digest(target) != tree_digest(entry):
-            # The location a build is told to use must hold exactly the verified bytes.
-            raise SystemExit(f'{target} differs from the verified ONNX Runtime archive; remove it with '
+        if tree_digest(target) != tree_digest(entry):
+            # What the config or a build points to must hold exactly the verified bytes.
+            raise SystemExit(f'{target} differs from the verified upstream content; remove it with '
                              'scoped cleanup approval and prewarm again.')
         continue
     drop(target)

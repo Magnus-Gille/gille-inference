@@ -213,6 +213,14 @@ class Tree(unittest.TestCase):
         with self.assertRaisesRegex(p.Refused, 'two integrities'):
             p.check_tree(fixture.root, args())
 
+    def test_npm_package_paths_and_script_size(self):
+        fixture = self.fixture()
+        fixture.write(npm={'../cache/x': fixture.npm['node_modules/yocto-queue']})
+        with self.assertRaisesRegex(p.Refused, 'unexpected package path'):
+            p.check_tree(fixture.root, args())
+        # The build-account phase receives the script as one argument (Linux limit 128 KiB).
+        self.assertLess(len(Path(p.__file__).read_bytes()), 120 * 1024)
+
     def test_refuses_path_dependency_outside_the_workspace(self):
         fixture = self.fixture()
         (fixture.root / 'src-tauri/Cargo.toml').write_text('[workspace]\n[workspace.dependencies]\n'
@@ -690,13 +698,15 @@ class BuildAccount(unittest.TestCase):
     def test_published_packages_are_immutable_and_copy_leftovers_go(self):
         self.run_account()
         vendored = self.cache / f'vendor-git/{REV}/global-hotkey'
-        (vendored / 'marker').write_text('kept')  # an existing package is never swapped
         leftover = self.cache / f'vendor-git/.{REV}.global-hotkey.prewarm-new'
         leftover.mkdir()
         (leftover / 'Cargo.toml').write_text('[package]\nname = "global-hotkey"\n')
-        self.run_account()
-        self.assertEqual((vendored / 'marker').read_text(), 'kept')
+        self.run_account()  # an identical published package is kept as it is
         self.assertFalse(leftover.exists())
+        (vendored / 'marker').write_text('planted')  # never swapped, and never trusted when changed
+        with self.assertRaisesRegex(p.Refused, 'add to the repository cache'):
+            self.run_account()
+        self.assertEqual((vendored / 'marker').read_text(), 'planted')
 
     def test_npm_proof_runs_on_a_capped_tmpfs(self):
         self.run_account()
