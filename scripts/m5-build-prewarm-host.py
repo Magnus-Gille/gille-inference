@@ -190,34 +190,54 @@ ORT_FEATURES = re.compile(r'std|ndarray|half|num-complex|tracing|download-binari
 
 
 def workspace_manifests(root):
-    """Manifests that the workspace rooted at `root` actually builds: the root and every package
-    its Cargo.lock lists as local (members and reachable path dependencies). Unrelated nested
-    projects in the subtree, with their own lock, are not part of this prewarm."""
+    """Manifests the prewarm checks for the workspace rooted at `root`. Fail-closed: every manifest
+    in the subtree, except one inside a separate project (a directory below the workspace that has
+    its own Cargo.lock) that the selected Cargo.lock does not list as a local package. A stale lock
+    therefore cannot hide a new member, and only a separately locked project is skipped."""
     base = root.parent
     lock = tomllib.loads((base / 'Cargo.lock').read_text('utf8'))
     local = {pkg.get('name') for pkg in lock.get('package', []) if isinstance(pkg, dict) and 'source' not in pkg}
+    seen = set()
+
+    def emit(manifest):
+        if manifest not in seen:
+            seen.add(manifest)
+            yield manifest
+
     for manifest in sorted(base.rglob('Cargo.toml')):
         if manifest.is_symlink() or not manifest.is_file():
             continue
         if manifest == root:
-            yield manifest
+            yield from emit(manifest)
             continue
-        package = tomllib.loads(manifest.read_text('utf8')).get('package')
+        data = tomllib.loads(manifest.read_text('utf8'))
+        if 'project' in data:
+            raise Refused(f'{manifest}: the legacy [project] table is not supported; use [package].')
+        package = data.get('package')
         if isinstance(package, dict) and package.get('name') in local:
             if 'workspace' in package:
                 # An explicit root (e.g. a sibling workspace) is outside the ancestor search below.
                 raise Refused(f'{manifest}: package.workspace is not supported on a locked local crate.')
-            yield manifest
+            yield from emit(manifest)
             # The workspace root it inherits `workspace = true` dependencies from.
             for directory in manifest.parent.parents:
                 candidate = directory / 'Cargo.toml'
                 if candidate.is_file() and not candidate.is_symlink() \
                         and 'workspace' in tomllib.loads(candidate.read_text('utf8')):
-                    if candidate != root:
-                        yield candidate
+                    yield from emit(candidate)
                     break
                 if directory == base:
                     break
+            continue
+        separate = False
+        for directory in (manifest.parent, *manifest.parent.parents):
+            if directory == base:
+                break
+            if (directory / 'Cargo.lock').exists():
+                separate = True
+                break
+        if not separate:
+            yield from emit(manifest)
 
 
 def ort_features(roots):

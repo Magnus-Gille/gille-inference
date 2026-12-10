@@ -213,6 +213,21 @@ class Tree(unittest.TestCase):
         with self.assertRaisesRegex(p.Refused, 'package.workspace'):
             p.check_tree(fixture.root, args('--ort-target', TARGET))
 
+    def test_manifests_outside_a_separately_locked_project_are_checked(self):
+        fixture = self.fixture(ort=True)
+        # A new member the stale lock does not list yet is still checked (fail-closed).
+        member = fixture.root / 'src-tauri/new'
+        member.mkdir()
+        (member / 'Cargo.toml').write_text('[package]\nname = "new"\n[dependencies]\n'
+                                           'x = { path = "../../../elsewhere" }\n')
+        with self.assertRaisesRegex(p.Refused, 'outside the workspace'):
+            p.check_tree(fixture.root, args('--ort-target', TARGET))
+        # Cargo's legacy [project] table is refused rather than skipped.
+        (member / 'Cargo.toml').write_text('[project]\nname = "new"\n[dependencies]\n'
+                                           'ort-sys = { version = "2.0.0-rc.12", features = ["cuda"] }\n')
+        with self.assertRaisesRegex(p.Refused, r'\[project\]'):
+            p.check_tree(fixture.root, args('--ort-target', TARGET))
+
     def test_member_excluded_from_an_ancestor_workspace_is_standalone(self):
         fixture = self.fixture()
         (fixture.root / 'Cargo.toml').write_text('[workspace]\nexclude = ["src-tauri"]\n')
