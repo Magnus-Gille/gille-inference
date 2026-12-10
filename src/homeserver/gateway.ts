@@ -4760,6 +4760,14 @@ async function handleRenderRoute(
         sendBoundedJsonBodyError(body, res, lctx);
         return;
       }
+      // The upload may have taken a while: the exact credential must still be valid and render or
+      // admin before anything is queued.
+      const again = principal.revalidate?.();
+      if (principal.revalidate !== undefined && (again === null || again === undefined
+        || again.keyHash !== principal.keyHash || (again.scope !== "render" && again.scope !== "admin"))) {
+        refuse(403, "route_not_allowed", "The key is no longer valid for render jobs.");
+        return;
+      }
       const out = jobs.submit(who, body.value);
       res.setHeader("cache-control", "no-store");
       sendJson(res, 202, out);
@@ -4807,10 +4815,12 @@ async function handleRenderRoute(
           "cache-control": "no-store",
           "content-length": String(out.size),
         });
-        lctx.status = 200;
-        lctx.outcome = "ok";
-        // pipeline closes the file on every path, also when the client is already gone.
-        await new Promise<void>((resolve) => pipeline(out.stream, res, () => resolve()));
+        // pipeline closes the file on every path, also when the client is already gone. Only a
+        // completed transfer counts as success.
+        const failed = await new Promise<boolean>((resolve) => pipeline(out.stream, res, (err) => resolve(Boolean(err))));
+        lctx.status = failed ? 499 : 200;
+        lctx.outcome = failed ? "error" : "ok";
+        if (failed) lctx.errorClass = "stream_aborted";
       } finally {
         out.stream.destroy();
         const left = (renderResultStreams.get(budgetKey) ?? 1) - 1;

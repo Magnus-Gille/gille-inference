@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initDb } from "../src/db.js";
 import { resetConfig } from "../src/homeserver/config.js";
-import { mintKey, type KeyDefaults } from "../src/homeserver/keystore.js";
+import { mintKey, revokeKey, type KeyDefaults } from "../src/homeserver/keystore.js";
 import { startGateway } from "../src/homeserver/gateway.js";
 import {
   loadRenderJobsConfig, matchRenderRoute, ownerTag, RenderJobError, RenderJobs, type RenderJobsConfig,
@@ -277,6 +277,27 @@ describe("render lane through the gateway (INFER-562)", () => {
     expect(last).toBe(429);
     // Another key keeps its own budget.
     expect((await call(keys["renderA"]!, "GET", `/v1/render/jobs/${id}`)).status).toBe(404);
+  });
+
+  it("refuses to queue for a key revoked while its upload was in flight", async () => {
+    const key = mintKey({ alias: "krutrok-render-late", tier: "guest", scope: "render" }, DEFAULTS).plaintextKey;
+    const before = readdirSync(join(dir, "incoming")).filter((n) => n.endsWith(".json")).length;
+    const body = JSON.stringify({ spec: { cache: "x" } });
+    const { request } = await import("node:http");
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = request({
+        host: "127.0.0.1", port, method: "POST", path: "/v1/render/jobs",
+        headers: { authorization: `Bearer ${key}`, "content-type": "application/json", "content-length": Buffer.byteLength(body) },
+      }, (res) => { res.resume(); resolve(res.statusCode ?? 0); });
+      req.on("error", reject);
+      req.write(body.slice(0, 5));
+      setTimeout(() => {
+        revokeKey("krutrok-render-late");
+        req.end(body.slice(5));
+      }, 100);
+    });
+    expect(status).toBe(403);
+    expect(readdirSync(join(dir, "incoming")).filter((n) => n.endsWith(".json")).length).toBe(before);
   });
 
   it("maps body errors to 400/413 without writing anything", async () => {

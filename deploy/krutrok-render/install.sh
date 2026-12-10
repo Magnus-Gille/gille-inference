@@ -441,6 +441,10 @@ gateway-lane)
   case ${2:-} in
   on)
     [ -f "$ETC/verified" ] || die "the runner is not installed and verified; run install or verify first"
+    # Remote submitters need this release's dispatcher (journal without submitter content).
+    for f in dispatch.sh:"$DISPATCH" job.py:"$LIB/job.py" sandbox.sh:"$LIB/sandbox.sh" mirror.sh:"$LIB/mirror.sh" step.py:"$LIB/step.py"; do
+      cmp -s "$HERE/${f%%:*}" "${f#*:}" || die "the installed ${f%%:*} is not this checkout's; run install from it first"
+    done
     check_submission_group
     install -d -o root -g root -m 0755 "$(dirname "$GATEWAY_DROPIN")"
     tmp=$(mktemp "$GATEWAY_DROPIN.XXXXXXXX")

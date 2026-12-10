@@ -316,13 +316,18 @@ when the drop-in is there (so a pending restart after `gateway-lane on|off` fail
 
 1. Runner installed and verified (above).
 2. `sudo bash deploy/krutrok-render/install.sh gateway-lane on` (refuses unless the runner is
-   verified; daemon-reload only, no restart).
+   verified and the installed dispatcher is this checkout's; after an upgrade, run `install` from
+   the accepted commit first; daemon-reload only, no restart).
 3. Add `HOMESERVER_RENDER_JOBS=on` to the gateway environment file, then deploy the accepted
    commit with `scripts/deploy-gateway.sh deploy <sha>` (this restarts the gateway; production
    deploy rules apply).
 4. `sudo scripts/service-isolation.sh verify --service gateway`.
 5. Mint Krutrök's key: `keys mint --alias krutrok-render --tier guest --scope render` (at most 90
    days). Hand it over out of band; never through a ticket or chat.
+
+**Before any gateway rollback below this version:** an older gateway reads a `render` key as
+guest `inference` (ordinary inference access). Run `keys revoke --scope render --confirm` and check
+`keys inventory --scope render` shows no active key first; turning the lane off does not revoke keys.
 
 **Disable:** set `HOMESERVER_RENDER_JOBS=off` (or revoke the key), then
 `sudo bash deploy/krutrok-render/install.sh gateway-lane off` and restart the gateway through a

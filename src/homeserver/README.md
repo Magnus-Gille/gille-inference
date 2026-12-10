@@ -96,7 +96,7 @@ tsx src/homeserver/cli.ts keys mint --alias claude-agent --tier owner --scope ag
 tsx src/homeserver/cli.ts keys mint --alias guest1 --tier guest --models qwen3-coder --rpm 30 --daily 200000
 tsx src/homeserver/cli.ts keys list
 tsx src/homeserver/cli.ts keys revoke --alias guest1
-tsx src/homeserver/cli.ts keys revoke --scope ask [--confirm]   # bulk, `ask` ONLY (rollback guard); dry-run unless --confirm. Mandatory before rolling back below the ask-scope version
+tsx src/homeserver/cli.ts keys revoke --scope ask [--confirm]   # bulk, `ask` or `render` ONLY (rollback guard); dry-run unless --confirm. Mandatory before rolling back below the ask-scope version (and `--scope render` below the render-scope version)
 tsx src/homeserver/cli.ts keys inventory --scope ask
 
 # Legacy credential cleanup (INFER-152): counts-only static-key view, per-key worksheet, and

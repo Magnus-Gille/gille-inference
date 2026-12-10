@@ -867,8 +867,11 @@ export function cmdKeys(args: ParsedArgs): void {
       }
       if (args.positional.length > 1) throw new Error("keys revoke --scope takes no alias");
       const scope = strictScopeFlag(args.flags)!;
-      // Bulk revoke exists only as the INFER-450 rollback guard; everything else is by alias.
-      if (scope !== "ask") throw new Error("keys revoke --scope only supports 'ask'; revoke other keys by alias");
+      // Bulk revoke exists only as the rollback guard for scopes an older gateway would read as
+      // `inference` (INFER-450 ask, INFER-562 render); everything else is by alias.
+      if (scope !== "ask" && scope !== "render") {
+        throw new Error("keys revoke --scope only supports 'ask' and 'render'; revoke other keys by alias");
+      }
       const confirm = args.flags["confirm"] === true;
       if (confirm && "dry-run" in args.flags) throw new Error("keys revoke --scope: --confirm and --dry-run are mutually exclusive");
       const result = revokeKeysByScope(scope, { dryRun: !confirm });

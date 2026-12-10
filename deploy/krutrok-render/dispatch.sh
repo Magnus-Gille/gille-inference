@@ -117,7 +117,7 @@ stopped() {  # end a job that had to stop; a job that filled the disk also loses
   [ "$stop_reason" != cancelled ] || state=cancelled
   finish "$state" "$stop_reason"
   case $stop_reason in
-    *disk*) rm -rf --one-file-system -- "${CACHES:?}/${CACHE_KEY:?}"; log "$id: dropped cache $CACHE_KEY to restore the disk reserve" ;;
+    *disk*) rm -rf --one-file-system -- "${CACHES:?}/${CACHE_KEY:?}"; log "$id: dropped its cache to restore the disk reserve" ;;
   esac
 }
 
