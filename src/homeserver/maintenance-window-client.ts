@@ -1,3 +1,6 @@
+import { parseProbeHealth, type KrutrokProbeHealth } from "./krutrok-protected-state.js";
+import { readBounded } from "./strix-residency.js";
+
 export interface MaintenanceWindowClientPlan {
   baseUrl: string;
   ttlSeconds: number;
@@ -41,6 +44,12 @@ export interface MaintenanceWindowClientDependencies {
     signal: AbortSignal,
     /** Absolute deadline already clamped to both server expiry and requested TTL. */
     childDeadlineAt: number,
+    /** Token-bound proof for the trusted supervisor, intentionally unavailable to subprocesses. */
+    verifyWindow: () => Promise<void>,
+    /** Retire after the trusted supervisor proves cleanup, before it publishes readiness. */
+    retireWindow: (validateProbeHealth?: (health: KrutrokProbeHealth) => void) => Promise<void>,
+    /** Read a fresh token-bound protected state without passing the owner credential to the child. */
+    verifyProbe: () => Promise<{ health: KrutrokProbeHealth; leaseDigest: string }>,
   ): Promise<number>;
   now?: () => number;
   /** A runtime supervisor may retain exclusion when shutdown/restoration cannot be proved.
@@ -80,6 +89,19 @@ function authHeaders(apiKey: string): Record<string, string> {
   return { authorization: `Bearer ${apiKey}`, "content-type": "application/json" };
 }
 
+async function parseBoundedProof(response: Response, description: string): Promise<unknown> {
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(`${description} failed (HTTP ${response.status})`);
+  }
+  const raw = await readBounded(response, 64 * 1024);
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error(`gateway returned malformed ${description}`);
+  }
+}
+
 /**
  * Runs one local command inside a server-owned exclusion window. The child inherits exactly the
  * caller's authority; only the admission/lease lifecycle is remote. The opaque release token is
@@ -110,6 +132,7 @@ export async function runMaintenanceWindowCommand(
         drainTimeoutSeconds: plan.drainTimeoutSeconds,
       }),
       signal: deps.signal ? AbortSignal.any([deps.signal, openTimeout]) : openTimeout,
+      redirect: "error",
     }),
     "opening exclusive maintenance window",
   ) as Partial<OpenResponse>;
@@ -119,6 +142,49 @@ export async function runMaintenanceWindowCommand(
 
   let childExitCode = 1;
   let childError: unknown;
+  let closeAttempt: Promise<void> | undefined;
+  const closeAndReadback = (strictRetirement: boolean,
+                            validateProbeHealth?: (health: KrutrokProbeHealth) => void): Promise<void> => {
+    // In particular, never repeat a close with an unknown outcome in the outer finally.
+    closeAttempt ??= Promise.resolve().then(async () => {
+      const response = await deps.fetch(url, {
+        method: "POST",
+        headers: authHeaders(deps.apiKey),
+        body: JSON.stringify({
+          action: "close",
+          token: openedBody.token,
+          ...(validateProbeHealth ? { probeHealth: true } : {}),
+        }),
+        signal: AbortSignal.timeout(RESTORE_REQUEST_TIMEOUT_MS),
+        redirect: "error",
+        cache: "no-store",
+      });
+      const restored = (validateProbeHealth
+        ? await parseBoundedProof(response, "exclusive maintenance retirement proof")
+        : await parseJsonResponse(response, "restoring exclusive maintenance window")
+      ) as { restored?: unknown; active?: unknown; probeHealth?: unknown } | null;
+      if (strictRetirement && restored?.restored !== true) {
+        throw new Error("gateway did not confirm retirement of the owned maintenance window");
+      }
+      if (validateProbeHealth) {
+        if (restored?.active !== false) throw new Error("gateway did not verify inactive maintenance after retirement");
+        validateProbeHealth(parseProbeHealth(restored.probeHealth));
+        return;
+      }
+      const status = await parseJsonResponse(
+        await deps.fetch(url, {
+          method: "GET",
+          headers: authHeaders(deps.apiKey),
+          signal: AbortSignal.timeout(RESTORE_REQUEST_TIMEOUT_MS),
+          redirect: "error",
+          cache: "no-store",
+        }),
+        "verifying maintenance-window restore",
+      ) as { active?: unknown } | null;
+      if (status?.active !== false) throw new Error("gateway did not verify maintenance-window restore");
+    });
+    return closeAttempt;
+  };
   try {
     if (
       openedBody.evidence?.mode !== "exclusive" ||
@@ -142,35 +208,67 @@ export async function runMaintenanceWindowCommand(
       remainingMs,
     );
     expiryTimer.unref();
+    const token = openedBody.token;
+    const { startedAt, expiresAt } = openedBody.evidence;
+    let childRunning = true;
+    const requireLiveChild = (): void => {
+      if (!childRunning || closeAttempt || childAbort.signal.aborted || (deps.now ?? Date.now)() >= childDeadlineAt) {
+        throw new Error("exclusive maintenance window is no longer live for this command");
+      }
+    };
+    const verifyProof = async (probeHealth: boolean) => {
+      requireLiveChild();
+      const response = await deps.fetch(url, {
+        method: "POST",
+        headers: authHeaders(deps.apiKey),
+        body: JSON.stringify({ action: "verify", token, ...(probeHealth ? { probeHealth: true } : {}) }),
+        redirect: "error",
+        cache: "no-store",
+        signal: AbortSignal.any([childAbort.signal, AbortSignal.timeout(RESTORE_REQUEST_TIMEOUT_MS)]),
+      });
+      const proof = await parseBoundedProof(response, "exclusive maintenance window verification") as {
+        verified?: boolean; evidence?: MaintenanceWindowOpeningEvidence; probeHealth?: unknown; leaseDigest?: unknown;
+      } | null;
+      requireLiveChild();
+      if (proof?.verified !== true || proof.evidence?.mode !== "exclusive"
+        || proof.evidence.startedAt !== startedAt || proof.evidence.expiresAt !== expiresAt) {
+        throw new Error("gateway did not verify the owned exclusive maintenance window");
+      }
+      return proof;
+    };
+    const verifyWindow = async (): Promise<void> => { await verifyProof(false); };
+    const verifyProbe = async () => {
+      const proof = await verifyProof(true);
+      if (typeof proof.leaseDigest !== "string" || proof.leaseDigest.length !== 64
+        || !/^[0-9a-f]{64}$/.test(proof.leaseDigest)) {
+        throw new Error("gateway did not verify the probe lease recovery identity");
+      }
+      return { health: parseProbeHealth(proof.probeHealth), leaseDigest: proof.leaseDigest };
+    };
+    const retireWindow = async (validateProbeHealth?: (health: KrutrokProbeHealth) => void): Promise<void> => {
+      if (!childRunning || deps.canReleaseWindow?.() !== true) {
+        throw new Error("maintenance window retained: runtime cleanup is unverified");
+      }
+      await closeAndReadback(true, validateProbeHealth);
+    };
     try {
-      childExitCode = await deps.runChild(plan.command, openedBody.evidence, childAbort.signal, childDeadlineAt);
+      childExitCode = await deps.runChild(plan.command, openedBody.evidence, childAbort.signal,
+        childDeadlineAt, verifyWindow, retireWindow, verifyProbe);
     } finally {
+      childRunning = false;
       clearTimeout(expiryTimer);
     }
   } catch (error) {
     childError = error;
   } finally {
-    if (deps.canReleaseWindow && !deps.canReleaseWindow()) {
-      throw new Error("maintenance window retained until server expiry: runtime cleanup is unverified; operator intervention required", { cause: childError });
+    if (closeAttempt) {
+      await closeAttempt;
+    } else {
+      if (deps.canReleaseWindow && !deps.canReleaseWindow()) {
+        throw new Error("maintenance window retained until server expiry: runtime cleanup is unverified; operator intervention required", { cause: childError });
+      }
+      await closeAndReadback(false);
     }
-    await parseJsonResponse(
-      await deps.fetch(url, {
-        method: "POST",
-        headers: authHeaders(deps.apiKey),
-        body: JSON.stringify({ action: "close", token: openedBody.token }),
-        signal: AbortSignal.timeout(RESTORE_REQUEST_TIMEOUT_MS),
-      }),
-      "restoring exclusive maintenance window",
-    );
-    const status = await parseJsonResponse(
-      await deps.fetch(url, {
-        method: "GET",
-        headers: authHeaders(deps.apiKey),
-        signal: AbortSignal.timeout(RESTORE_REQUEST_TIMEOUT_MS),
-      }),
-      "verifying maintenance-window restore",
-    ) as { active?: unknown };
-    if (status.active !== false) throw new Error("gateway did not verify maintenance-window restore");
   }
   if (childError !== undefined) throw childError;
   const endedAt = new Date((deps.now ?? Date.now)()).toISOString();

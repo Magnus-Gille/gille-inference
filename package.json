@@ -31,6 +31,7 @@
     "benchmark:strix-combined": "tsx scripts/strix-combined-experiment.ts",
     "benchmark:real-agent": "tsx scripts/real-agent-benchmark.ts",
     "maintenance:run": "tsx scripts/maintenance-window.ts",
+    "build:krutrok-probe-operator": "esbuild src/homeserver/krutrok-probe-operator.ts --bundle --platform=node --format=esm --target=node22",
     "check:m5-contexts": "node scripts/check-m5-delegated-contexts.mjs",
     "autonomy:tick": "tsx scripts/autonomy-tick-cli.ts",
     "autonomy:constitutional": "tsx scripts/constitutional-routing-cli.ts",
@@ -42,6 +43,7 @@
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^22.13.0",
+    "esbuild": "^0.28.1",
     "typescript": "^5.7.0",
     "vitest": "^5.0.3"
   },

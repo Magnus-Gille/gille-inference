@@ -24,7 +24,7 @@ const DEFAULT_DEPENDENCIES: StrixResidencyDependencies = {
   now: Date.now,
 };
 
-async function readBounded(response: Response, limit = MAX_RESPONSE_BYTES): Promise<string> {
+export async function readBounded(response: Response, limit = MAX_RESPONSE_BYTES): Promise<string> {
   if (response.body === null) return "";
   const reader = response.body.getReader();
   const decoder = new TextDecoder();

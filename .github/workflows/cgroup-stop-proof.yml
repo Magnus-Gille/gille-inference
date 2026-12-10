@@ -20,6 +20,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Krutrök GPU probe supervisor contract
+        run: python3 -B -m unittest discover -s tests -p 'krutrok_probe*_test.py' -v
       - name: Compile strict events parser and bound kernel reader
         run: |
           cc -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer \
@@ -55,3 +57,18 @@ jobs:
           sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
             GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
             timeout --signal=TERM --kill-after=15s 35 python3 native/tests/test_service_oom_continue.py
+
+      - name: Verify the guarded accounting cgroup limits and complete stop
+        run: |
+          cc -std=c17 -O2 -Wall -Wextra -Werror -Wpedantic -I native/launcher \
+            deploy/krutrok-render/probes/verify-probe-cgroup.c \
+            native/launcher/cgroup_state.c native/launcher/resource_limits.c \
+            native/observer/cgroup_events.c native/observer/cgroup_limits.c \
+            -o "$RUNNER_TEMP/verify-probe-cgroup"
+          test "$(id -u)" -ne 0
+          status=0
+          "$RUNNER_TEMP/verify-probe-cgroup" capture-empty-slice || status=$?
+          test "$status" -eq 2
+          sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            timeout --signal=TERM --kill-after=10s 35 python3 -B native/tests/test_krutrok_probe_cgroup.py "$RUNNER_TEMP/verify-probe-cgroup"
