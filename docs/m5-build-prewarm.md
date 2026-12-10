@@ -4,7 +4,8 @@ Builds on the M5 builder have no network (see [M5 remote build/test](./m5-remote
 project whose lockfile moves ahead of its repository cache fails offline, for example with
 `serde_json 1.0.157` missing or npm `ENOTCACHED`. This page is the owner-run step that fills one
 project's cache for one exact revision. It changes nothing in the worker, the SSH forced command,
-the image or the build containers. Builds keep `--network=none` and npm install scripts stay off.
+the image or the build containers. Builds keep `--network=none`, and the prewarm itself runs no
+package scripts.
 Tracked in INFER-572.
 
 ## Use
@@ -31,9 +32,11 @@ takes all three build slots and refuses while any is busy.
 On the operator machine the script computes the repository id the same way as the `m5 build`
 client (SHA-256 of the realpath of the Git common directory), so every worktree of the project
 uses the same cache. It builds a minimal snapshot from the exact revision's Git tree, with Git
-run without system or global config and blobs read raw (no smudge filters): each named Cargo
-workspace root's subtree, the root `rust-toolchain.toml`, any `.cargo/config*` and `.npmrc` (only
-so the host can refuse them), and `package.json` plus `package-lock.json` for each npm directory.
+run without system or global config, replacement objects or lazy fetches, and blobs read raw (no
+smudge filters): each named Cargo workspace root's subtree, the `Cargo.toml` of each of its
+ancestor directories, the root `rust-toolchain.toml`, and `package.json` plus `package-lock.json`
+for each npm directory. A `.cargo/config*` in the root or an ancestor, or an `.npmrc` in the root
+or an npm directory, is refused from the tree listing; its content is never read or sent.
 Nothing else in the repository is sent. It then checks that snapshot (at most 128 MiB) with the
 host's own rules: no `.env*`, `secrets` or `.git` path component, no links, and the lockfile
 allowlist below. `dry-run` stops there and prints the plan, including every git source. `apply`
@@ -71,13 +74,28 @@ the build account the script:
    in the container, a link a build planted in its cache cannot redirect a write to the host.
    Nothing uses the new content yet;
 6. adds the npm tarballs with `npm cache add` and proves the result offline, with
-   `--network=none`, the way a build runs: `cargo --config <candidate config> fetch --locked
-   --offline` from the project root with the cache as `CARGO_HOME`, and `npm ci --offline`;
+   `--network=none`: `cargo fetch --locked --offline` from the project root (as a build runs it)
+   with a private `CARGO_HOME` that holds only the candidate config and the cache mounted
+   read-only, so the proof sees exactly what activation installs; and `npm ci --offline`;
 7. only then activates the managed `cargo/config.toml`, which replaces crates.io and every git
-   source prewarmed so far with the local copies and sets `ORT_LIB_LOCATION`. The list of git
-   sources and the ONNX Runtime location is kept in `prewarm-state.json` beside the cache, outside
-   every build mount, so a later revision keeps the earlier ones working. The original
-   pre-prewarm config is kept once as `config.toml.prev` and never overwritten by a managed one.
+   source prewarmed so far with the local copies and sets `ORT_LIB_LOCATION`. The new file is
+   written before a legacy `cargo/config` is removed. The list of git sources and the ONNX Runtime
+   location (version and target) is kept in `prewarm-state.json` beside the cache, outside every
+   build mount, so a later revision keeps the earlier ones working. The state is saved after the
+   proof and before activation; it only records content that is merged and proven.
+
+Before anything is downloaded, step 2 also refuses what would make the shared config wrong for
+another revision, unless the owner passes the matching override after review:
+
+- a git selector (repository plus `rev`, `tag` or `branch`) that the cache already serves at
+  another commit: Cargo maps one selector to one commit. `--git-replace` repoints it; the older
+  revision then needs its own prewarm again;
+- an ort-sys version or target other than the recorded one, also when `--ort-target` is not given:
+  `--ort-target ... --ort-replace` switches all revisions;
+- an existing unmanaged cache Cargo config: `--replace-cargo-config` keeps it once as
+  `config.prev`/`config.toml.prev` (an existing `.prev` is never overwritten; with both present the
+  run refuses), and the managed file replaces it. Its settings are not merged, so review it first;
+- a cache Cargo config that is a link, or a managed config without `prewarm-state.json`.
 
 Every step prints one JSON line, with a heartbeat every 30 seconds. Keep the output as the
 receipt in the ticket. A failure at any step leaves the live config as it was (content added in
@@ -95,8 +113,12 @@ and a leftover from a killed run is removed at the next start.
   checked against the lockfiles (git tarballs rely on GitHub's TLS and the pinned commit).
 - ort-sys does not check the library version, so one `ORT_LIB_LOCATION` serves every revision.
   A revision that pins another ort-sys version is refused until the owner reruns with
-  `--ort-replace`, which switches all revisions to it. A run without `--ort-target` keeps the
-  recorded location.
+  `--ort-target ... --ort-replace`, which switches all revisions to it. The offline proof is
+  `cargo fetch`, which runs no build script, so linking ONNX Runtime is first exercised by the
+  project's own build.
+- Downloads are capped at 128 MiB per file (1 GiB for ONNX Runtime) and 3 GiB per run, checked
+  while curl runs. A container that cannot be removed stops the run with an error that asks for
+  operator cleanup.
 - Projects with other registries, npm workspaces or linked packages are refused. Extend the
   allowlist only through a reviewed change in this repository.
 
