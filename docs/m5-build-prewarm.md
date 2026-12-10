@@ -168,6 +168,17 @@ and a leftover from a killed run is removed at the next start.
   of retries, then stops the run with an error that asks for operator cleanup. The worker does not
   yet refuse builds while such a container survives; until it does (INFER-576), do not
   start builds after that error before `podman ps` as `gille-build` shows nothing.
+- The manifest checks cover every `Cargo.toml` in the named subtree (fail-closed, so a stale
+  lock cannot hide a new member), except a separate project: a directory below the workspace with
+  its own `Cargo.lock` and its own `[workspace]` root (so Cargo cannot make it a member), such as
+  a separately built helper, whose packages the selected lock does not list. Local crates are
+  matched by name, so a separate project sharing a locked crate's name is checked too; that can
+  only refuse a prewarm, never pass one. Known limit: with a stale selected lock, a new path
+  dependency on such a separate project is not followed at `dry-run`; `apply` then stages the
+  hashed downloads but its `cargo fetch --locked` proof refuses the stale lock, so no live
+  config is written. Regenerate the lock before prewarming. Its lock is not fetched; name it as its own `--cargo-manifest` to prewarm it. Locked
+  local crates with `package.workspace`, and any manifest using the legacy `[project]` table, are
+  refused.
 - Path dependencies must stay inside the named workspace subtree; a `path = "../shared"`
   outside it is refused at `dry-run`.
 - Projects with other registries, npm workspaces or linked packages are refused. Extend the

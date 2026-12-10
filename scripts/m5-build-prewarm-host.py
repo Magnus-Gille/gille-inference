@@ -189,12 +189,65 @@ ORT_FEATURES = re.compile(r'std|ndarray|half|num-complex|tracing|download-binari
                           r'|preload-dylibs|tls-[a-z-]+|api-[0-9]+')
 
 
-def ort_features(source):
-    """Features requested for ort/ort-sys anywhere in the snapshot's manifests."""
-    found = set()
-    for manifest in source.rglob('Cargo.toml'):
+def workspace_manifests(root):
+    """Manifests the prewarm checks for the workspace rooted at `root`. Fail-closed: every manifest
+    in the subtree, except one inside a separate project (a directory below the workspace that has
+    its own Cargo.lock and a [workspace] root, so Cargo cannot make it a member) that the selected Cargo.lock does not list as a local package. A stale lock
+    therefore cannot hide a new member, and only a separately locked project is skipped."""
+    base = root.parent
+    lock = tomllib.loads((base / 'Cargo.lock').read_text('utf8'))
+    local = {pkg.get('name') for pkg in lock.get('package', []) if isinstance(pkg, dict) and 'source' not in pkg}
+    seen = set()
+
+    def emit(manifest):
+        if manifest not in seen:
+            seen.add(manifest)
+            yield manifest
+
+    for manifest in sorted(base.rglob('Cargo.toml')):
         if manifest.is_symlink() or not manifest.is_file():
             continue
+        data = tomllib.loads(manifest.read_text('utf8'))
+        if 'project' in data:
+            raise Refused(f'{manifest}: the legacy [project] table is not supported; use [package].')
+        if manifest == root:
+            yield from emit(manifest)
+            continue
+        package = data.get('package')
+        if isinstance(package, dict) and package.get('name') in local:
+            if 'workspace' in package:
+                # An explicit root (e.g. a sibling workspace) is outside the ancestor search below.
+                raise Refused(f'{manifest}: package.workspace is not supported on a locked local crate.')
+            yield from emit(manifest)
+            # The workspace root it inherits `workspace = true` dependencies from.
+            for directory in manifest.parent.parents:
+                candidate = directory / 'Cargo.toml'
+                if candidate.is_file() and not candidate.is_symlink() \
+                        and 'workspace' in tomllib.loads(candidate.read_text('utf8')):
+                    yield from emit(candidate)
+                    break
+                if directory == base:
+                    break
+            continue
+        separate = False
+        for directory in (manifest.parent, *manifest.parent.parents):
+            if directory == base:
+                break
+            # Only a workspace root of its own counts: Cargo refuses to make such a crate a member
+            # of the selected workspace, whereas a nested Cargo.lock alone proves nothing.
+            own = directory / 'Cargo.toml'
+            if (directory / 'Cargo.lock').exists() and own.is_file() and not own.is_symlink() \
+                    and 'workspace' in tomllib.loads(own.read_text('utf8')):
+                separate = True
+                break
+        if not separate:
+            yield from emit(manifest)
+
+
+def ort_features(roots):
+    """Features requested for ort/ort-sys in the prewarmed workspaces' manifests."""
+    found = set()
+    for manifest in (m for root in roots for m in workspace_manifests(root)):
         data = tomllib.loads(manifest.read_text('utf8'))
         tables = [data.get(k) for k in ('dependencies', 'dev-dependencies', 'build-dependencies')]
         tables.append((data.get('workspace') or {}).get('dependencies') if isinstance(data.get('workspace'), dict) else None)
@@ -217,9 +270,7 @@ def ort_features(source):
 def check_local_paths(source, root):
     """Path dependencies must stay inside the workspace subtree, the only part that is sent."""
     base = root.parent
-    for manifest in base.rglob('Cargo.toml'):
-        if manifest.is_symlink() or not manifest.is_file():
-            continue
+    for manifest in workspace_manifests(root):
         data = tomllib.loads(manifest.read_text('utf8'))
         tables = [data.get(k) for k in ('dependencies', 'dev-dependencies', 'build-dependencies')]
         if isinstance(data.get('workspace'), dict):
@@ -390,7 +441,8 @@ def check_tree(source, args):
         if [v for _, v in found if v not in ORT_SYS_SUPPORTED]:
             raise Refused('ort-sys ' + ', '.join(v for _, v in found) + ' is not supported; this prewarm reads the '
                           'dist.txt layout of ' + ', '.join(ORT_SYS_SUPPORTED) + '.')
-        unsupported = sorted(f for f in ort_features(source) if not ORT_FEATURES.fullmatch(f))
+        roots = [source / entry['workspace'] for entry in report['cargo']]
+        unsupported = sorted(f for f in ort_features(roots) if not ORT_FEATURES.fullmatch(f))
         if unsupported:
             raise Refused('ort features outside the CPU artifact this prewarm serves: ' + ', '.join(unsupported))
         if len(found) != 1:
