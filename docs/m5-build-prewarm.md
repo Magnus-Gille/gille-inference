@@ -173,7 +173,10 @@ and a leftover from a killed run is removed at the next start.
   its own `Cargo.lock` and its own `[workspace]` root (so Cargo cannot make it a member), such as
   a separately built helper, whose packages the selected lock does not list. Local crates are
   matched by name, so a separate project sharing a locked crate's name is checked too; that can
-  only refuse a prewarm, never pass one. Its lock is not fetched; name it as its own `--cargo-manifest` to prewarm it. Locked
+  only refuse a prewarm, never pass one. Known limit: with a stale selected lock, a new path
+  dependency on such a separate project is not followed at `dry-run`; `apply` then stages the
+  hashed downloads but its `cargo fetch --locked` proof refuses the stale lock, so no live
+  config is written. Regenerate the lock before prewarming. Its lock is not fetched; name it as its own `--cargo-manifest` to prewarm it. Locked
   local crates with `package.workspace`, and any manifest using the legacy `[project]` table, are
   refused.
 - Path dependencies must stay inside the named workspace subtree; a `path = "../shared"`
