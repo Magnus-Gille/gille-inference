@@ -70,6 +70,17 @@ exec /usr/bin/install "\${args[@]}"
 `,
 };
 
+describe("krutrok render scripts and the uutils install on Ubuntu 26.04", () => {
+  // uutils `install` fails with "No such file or directory" when its source is /dev/stdin backed by a
+  // Bash here-document or here-string, or a device node (seen on the M5 during INFER-562). The scripts
+  // write files through put_file (temporary plus rename) instead.
+  it.each(["install.sh", "dispatch.sh"])("%s never gives install a stdin or device source", (name) => {
+    const src = readFileSync(join(DIR, name), "utf8");
+    const offenders = src.split("\n").filter((l) => !l.trimStart().startsWith("#") && /\binstall\b[^|;&]*\/dev\/(stdin|null|zero)/.test(l));
+    expect(offenders).toEqual([]);
+  });
+});
+
 describe("krutrok mirror route preflight", () => {
   function checkRoute(route: string) {
     const root = mkdtempSync(join(tmpdir(), "krutrok-mirror-route-"));
