@@ -167,7 +167,7 @@ describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", () => {
     const launcher = readFileSync(join(prefix, "usr/local/sbin/krutrok-session"), "utf8");
     expect(launcher).toContain("-p Requisite=krutrok-egress.service -p BindsTo=krutrok-egress.service");
     expect(launcher).toContain("--slice=krutrok.slice");
-    expect(launcher).toContain('-p "IPAddressDeny=localhost link-local multicast 10.0.0.0/8');
+    expect(launcher).toContain('-p "IPAddressDeny=127.0.0.0/8 169.254.0.0/16 224.0.0.0/4 10.0.0.0/8');
     expect(launcher).toContain('-p "IPAddressAllow=127.0.0.53"');
     expect(launcher).toContain("setpriv --reuid=krutrok --regid=krutrok --init-groups --reset-env --");
     expect(launcher).not.toMatch(/runuser/);
