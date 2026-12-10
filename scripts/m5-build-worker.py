@@ -326,9 +326,14 @@ def check_fixture_residue(config, locks):
     if not re.fullmatch('m5-build-[a-f0-9]{32}', name):
         raise BuildError('Fixture job state is unsafe; ask the owner to check the builder.',
                          'build_fixture_busy')
-    exists = subprocess.run([config['podman'], 'container', 'exists', name], env=runtime_environment(),
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-    if exists.returncode != 1 or launcher_alive(name):
+    # Order matters: first prove no launcher can still create the container, then that the
+    # container is absent. The reverse leaves a window where it registers between the checks.
+    busy = launcher_alive(name)
+    if not busy:
+        exists = subprocess.run([config['podman'], 'container', 'exists', name], env=runtime_environment(),
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        busy = exists.returncode != 1
+    if busy:
         raise BuildError('A previous fixture job is not yet confirmed stopped; retry later.',
                          'build_fixture_busy')
     marker.unlink()
