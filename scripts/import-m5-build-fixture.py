@@ -226,6 +226,15 @@ def main(argv):
     fixture_id, source = argv[1], argv[2]
     if os.geteuid() != 0:
         return fail('run as root in an owner-attended session')
+    # Held shared through publication, like a build: the installer takes it exclusively, so
+    # the worker cannot be replaced between the live-worker check and the rename.
+    try:
+        install_lock = os.open('/run/gille-build/install.lock', os.O_RDONLY | os.O_NOFOLLOW)
+        fcntl.flock(install_lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return fail('a build worker installation is in progress; retry after it finishes')
+    except OSError:
+        return fail('the build worker is not installed (no installation lock)')
     worker = load_worker()
     os.umask(0o077)
 

@@ -112,9 +112,11 @@ def validate_request(value):
     fixtures = value.get('fixtures', [])
     if (not isinstance(fixtures, list) or not fixtures and 'fixtures' in value
             or len(fixtures) > MAX_FIXTURES
-            or any(not isinstance(f, str) or f not in FIXTURES for f in fixtures)
+            or any(not isinstance(f, str) for f in fixtures)
             or len(set(fixtures)) != len(fixtures)):
-        raise BuildError('Unknown, duplicate or excessive fixture selection.')
+        raise BuildError('Duplicate or excessive fixture selection.')
+    if any(f not in FIXTURES for f in fixtures):
+        raise BuildError('Unknown fixture ID.', 'build_fixture_unknown')
     length = value.get('archive_bytes')
     if type(length) is not int or not 0 < length <= MAX_ARCHIVE:
         raise BuildError('Snapshot exceeds the 128 MiB transfer limit.')
@@ -633,11 +635,23 @@ def remove_tree(path):
         shutil.rmtree(path)
 
 
-def cleanup_stale(state, age=14 * 86400, target_age=7 * 86400):
+def reconcile_fixture_marker(config, locks):
+    """Clear a fixture marker whose container is proven gone, so cleanup can reclaim its tree."""
+    if config is None or not (locks / FIXTURE_ACTIVE).exists():
+        return
+    try:
+        with fixture_lock(locks, ['reconcile']):
+            check_fixture_residue(config, locks)
+    except BuildError:
+        pass  # still busy or unprovable: the marked tree stays protected
+
+
+def cleanup_stale(state, age=14 * 86400, target_age=7 * 86400, config=None):
     """Reclaim idle targets after 7 days, whole trees after 14; keep caches/locks."""
     repos = state / 'repos'
     if not repos.exists():
         return
+    reconcile_fixture_marker(config, state / 'locks')
     now = time.time()
     for repo in repos.iterdir():
         if not re.fullmatch('[a-f0-9]{64}', repo.name) or repo.is_symlink():
@@ -672,7 +686,7 @@ def cleanup_stale(state, age=14 * 86400, target_age=7 * 86400):
 
 def execute(request, payload, config):
     state = private_directory(ROOT / 'state')
-    cleanup_stale(state)
+    cleanup_stale(state, config=config)
     with job_locks(state / 'locks', request['worktree_id']), \
             fixture_lock(state / 'locks', request.get('fixtures', [])) as fixture_fd:
         # Verified after the locks and before the container: the files are root-owned, so the
@@ -761,7 +775,7 @@ def main():
             capacity = observe_capacity()
             if capacity['total_bytes'] > MAX_FILESYSTEM_BYTES:
                 raise BuildError('Build filesystem must be at most 64 GiB.')
-            cleanup_stale(private_directory(ROOT / 'state'))
+            cleanup_stale(private_directory(ROOT / 'state'), config=config)
             return 0
         if sys.argv[1:]:
             raise BuildError('This worker accepts only its framed stdin protocol.')

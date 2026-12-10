@@ -19,6 +19,7 @@ const SHA256 = /^[a-f0-9]{64}$/;
 // Allowlisted worker causes, shown with the client's own fixed sentences, never remote text.
 const FIXTURE_DIAGNOSTICS = Object.freeze({ __proto__: null,
   build_fixture_busy: "Another fixture job is running or not yet confirmed stopped; retry later.",
+  build_fixture_unknown: "The worker does not know this fixture ID; check the ID against the M5 build guide.",
   build_fixture_unavailable: "The selected fixture is not imported or failed verification; ask the M5 owner to import or repair it.",
 });
 const FILE_HELPER = fileURLToPath(new URL("./m5-build-files.py", import.meta.url));

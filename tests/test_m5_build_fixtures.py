@@ -71,6 +71,9 @@ class Fixtures(unittest.TestCase):
         for bad in [[], ['other'], ['demo-v1', 'demo-v1'], 'demo-v1', [1], ['../x'], ['demo-v1'] * 5]:
             with self.subTest(bad=bad), self.assertRaises(w.BuildError):
                 w.validate_request(header(fixtures=bad))
+        with self.assertRaises(w.BuildError) as unknown:
+            w.validate_request(header(fixtures=['other-v1']))
+        self.assertEqual(unknown.exception.diagnostic_code, 'build_fixture_unknown')
 
     def test_container_mounts_each_fixture_read_only_and_nothing_without_one(self):
         config = dict(image='x@sha256:' + 'a'*64, podman='/usr/bin/podman')
@@ -337,6 +340,20 @@ class FixtureResidue(unittest.TestCase):
                     w.check_fixture_residue(self.podman(1), self.locks, 'b'*64)
             w.check_fixture_residue(self.podman(1), self.locks, 'b'*64)
         self.assertFalse(w.fixture_lock_held(self.locks))
+
+    def test_scheduled_cleanup_reconciles_a_marker_whose_container_is_gone(self):
+        state = self.locks / 'state'
+        tree = state / 'repos' / ('a'*64) / 'worktrees' / ('b'*64)
+        (tree / 'target').mkdir(parents=True)
+        (tree / '.last-used').write_text('')
+        os.utime(tree / '.last-used', (0, 0))
+        (state / 'locks').mkdir()
+        marker = state / 'locks' / w.FIXTURE_ACTIVE
+        marker.write_text('m5-build-' + 'a'*32 + ' ' + 'b'*64)
+        w.cleanup_stale(state, config=self.podman(0))  # container still exists: kept
+        self.assertTrue(tree.exists() and marker.exists())
+        w.cleanup_stale(state, config=self.podman(1))  # proven gone: reclaimed
+        self.assertFalse(tree.exists() or marker.exists())
 
     def test_stale_cleanup_skips_a_worktree_named_by_a_fixture_marker(self):
         state = self.locks / 'state'

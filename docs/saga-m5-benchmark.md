@@ -119,7 +119,11 @@ worker refuses the `fixtures` request key as an invalid header, so a client neve
 silently runs without its fixture; the client then reports a generic
 `build_worker_failure`, which with `--fixture` usually means the worker predates
 INFER-571. A current worker reports `build_fixture_busy` (retry later) or
-`build_fixture_unavailable` (the owner must import or repair the fixture). Like the builder's other mounts, the fixture mount carries no SELinux
+`build_fixture_unavailable` (the owner must import or repair the fixture), and
+`build_fixture_unknown` for an ID the worker does not pin. The daily cleanup clears
+a fixture marker once it proves the container and its launcher gone. The importer
+holds the worker installation lock (shared) through publication, so the worker
+cannot be replaced mid-import. Like the builder's other mounts, the fixture mount carries no SELinux
 relabel option; the live acceptance run above confirms the host allows it.
 
 All existing builder limits apply unchanged: no network, no GPU, no credentials,
