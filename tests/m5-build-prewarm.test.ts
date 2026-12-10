@@ -6,6 +6,10 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const repoRoot = fileURLToPath(new URL('../', import.meta.url));
+// The prewarm needs Python 3.11.4+ with lzma (stock macOS python3 is older); same lookup as the script.
+const python = ['python3.14', 'python3.13', 'python3.12', 'python3.11', '/opt/homebrew/bin/python3', 'python3']
+  .find(candidate => spawnSync(candidate, ['-I', '-c',
+    'import sys, lzma, tomllib, tarfile; sys.exit(not hasattr(tarfile, "data_filter"))']).status === 0) ?? 'python3';
 const script = join(repoRoot, 'scripts/m5-build-prewarm.sh');
 const gitEnv = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid',
   GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' };
@@ -17,10 +21,10 @@ const git = (cwd: string, ...args: string[]) => {
 
 describe('M5 build-cache prewarm (INFER-572)', () => {
   it('passes the offline Python regression suite', () => {
-    const result = spawnSync('python3', ['tests/test_m5_build_prewarm.py'], { cwd: repoRoot, encoding: 'utf8' });
+    const result = spawnSync(python, ['tests/test_m5_build_prewarm.py'], { cwd: repoRoot, encoding: 'utf8' });
     expect(result.stdout + result.stderr).not.toContain('FAILED');
     expect(result.status, result.stdout + result.stderr).toBe(0);
-  });
+  }, 120_000);
 
   it('refuses malformed operator arguments before touching Git or SSH', () => {
     const sha = 'a'.repeat(40);
@@ -64,16 +68,18 @@ describe('M5 build-cache prewarm (INFER-572)', () => {
       expect(ok.stdout).toContain('"event": "checked"');
       expect(ok.stdout).toMatch(/Plan: dry-run prewarm of repository cache [0-9a-f]{64} /);
 
-      writeFileSync(join(project, '.env.local'), 'TOKEN=x');
-      git(project, 'add', '-f', '.env.local');
+      writeFileSync(join(project, 'data.txt'), 'not needed by the prewarm');
+      writeFileSync(join(project, 'src-tauri/.env.local'), 'TOKEN=x');
+      git(project, 'add', '-f', 'data.txt', 'src-tauri/.env.local');
       git(project, 'commit', '--quiet', '-m', 'secret');
       const leaked = spawnSync('bash', ['scripts/m5-build-prewarm.sh', 'dry-run', release, project,
-        git(project, 'rev-parse', 'HEAD'), '--npm-dir', '.'], { cwd: tool, encoding: 'utf8', env });
+        git(project, 'rev-parse', 'HEAD'), '--cargo-manifest', 'src-tauri/Cargo.toml', '--npm-dir', '.'],
+        { cwd: tool, encoding: 'utf8', env });
       expect(leaked.status).toBe(1);
       expect(leaked.stdout).toContain('forbidden path');
       expect(leaked.stderr).toContain('nothing was sent');
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }
-  });
+  }, 60_000);
 });

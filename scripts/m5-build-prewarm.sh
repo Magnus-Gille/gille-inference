@@ -26,6 +26,7 @@ while [[ $# -gt 0 ]]; do
     --cargo-manifest|--npm-dir|--ort-target)
       [[ $# -ge 2 && $2 =~ ^[A-Za-z0-9._/-]+$ ]] || fail "unsafe value for $1" 2
       options+=("$1" "$2"); shift 2 ;;
+    --ort-replace) options+=("$1"); shift ;;
     *) fail "unknown option $1" 2 ;;
   esac
 done
@@ -49,24 +50,76 @@ for candidate in python3.14 python3.13 python3.12 python3.11 /opt/homebrew/bin/p
 done
 [[ -n $python ]] || fail 'need Python 3.11.4+ with lzma and tarfile filters (for example Homebrew python3).'
 
+# Project Git runs without system/global config, hooks, fsmonitor or credential prompts, as in the
+# m5 build client. Blobs are read raw (no smudge/LFS filters, no export-subst).
+pgit() {
+  env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_TERMINAL_PROMPT=0 LC_ALL=C git -c core.fsmonitor=false -C "$project_root" "$@"
+}
+project_root=$(cd -- "$checkout" && pwd -P) || fail 'project checkout not found.'
+project_root=$(pgit rev-parse --show-toplevel) || fail 'project checkout is not a Git worktree.'
+[[ $(pgit cat-file -t "$project_sha" 2>/dev/null) == commit ]] || fail 'project revision not found in the checkout.'
 # Same repository identity as the m5 build client: the realpath of the git common directory,
 # so every worktree of the project shares this one cache.
-project_root=$(git -C "$checkout" rev-parse --show-toplevel) || fail 'project checkout is not a Git worktree.'
-repo_id=$("$python" -I - "$project_root" <<'PY'
-import hashlib, os, subprocess, sys
-root = os.path.realpath(sys.argv[1])
-common = subprocess.run(['git', '-C', root, 'rev-parse', '--git-common-dir'], check=True,
-                        capture_output=True, text=True).stdout.strip()
-print(hashlib.sha256(os.path.realpath(os.path.join(root, common)).encode()).hexdigest())
-PY
-)
-[[ $(git -C "$project_root" cat-file -t "$project_sha" 2>/dev/null) == commit ]] || fail 'project revision not found in the checkout.'
+common=$(pgit rev-parse --git-common-dir) || fail 'cannot read the Git common directory.'
+repo_id=$("$python" -I -c 'import hashlib, os, sys; print(hashlib.sha256(os.path.realpath(os.path.join(sys.argv[1], sys.argv[2])).encode()).hexdigest())' "$project_root" "$common")
 
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 chmod 700 "$scratch"
 mkdir -p "$scratch/payload/scripts"
-git -C "$project_root" archive --format=tar -o "$scratch/payload/source.tar" "$project_sha"
+# Only what the prewarm needs leaves this machine: each Cargo workspace root's subtree, the root
+# toolchain file, every .cargo/config* and .npmrc (so the host can refuse them), and the two npm
+# lock files per npm directory. Built from the exact revision's tree.
+pgit ls-tree -r -z --full-tree "$project_sha" > "$scratch/tree"
+"$python" -I - "$project_root" "$scratch/tree" "$scratch/payload/source.tar" "${options[@]}" <<'PY' || fail 'could not build the minimal project snapshot.'
+import io, os, subprocess, sys, tarfile
+root, tree, out, options = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+cargo_roots, npm_dirs = [], []
+for index, flag in enumerate(options[:-1]):
+    value = options[index + 1]
+    if flag == '--cargo-manifest':
+        cargo_roots.append(value.rsplit('/', 1)[0] + '/' if '/' in value else '')
+    elif flag == '--npm-dir':
+        npm_dirs.append('' if value == '.' else value + '/')
+wanted = []
+for record in open(tree, 'rb').read().split(b'\0'):
+    if not record:
+        continue
+    meta, path = record.split(b'\t', 1)
+    mode, kind, blob = meta.decode().split()
+    path = path.decode('utf8')
+    name = path.rsplit('/', 1)[-1]
+    parent = path.rsplit('/', 2)[-2] if path.count('/') else ''
+    selected = (any(path.startswith(root) for root in cargo_roots)
+                or path in ('rust-toolchain.toml', 'rust-toolchain')
+                or (parent == '.cargo' and name in ('config', 'config.toml'))
+                or name == '.npmrc'
+                or any(path in (d + 'package.json', d + 'package-lock.json') for d in npm_dirs))
+    if not selected or kind == 'commit':
+        continue
+    if kind != 'blob' or mode not in ('100644', '100755'):
+        sys.exit(f'refusing {path}: links and special entries are not sent')
+    wanted.append((path, blob, mode))
+env = {'PATH': os.environ['PATH'], 'HOME': '/nonexistent', 'GIT_CONFIG_NOSYSTEM': '1',
+       'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_TERMINAL_PROMPT': '0', 'LC_ALL': 'C'}
+batch = subprocess.run(['git', '-c', 'core.fsmonitor=false', '-C', root, 'cat-file', '--batch'],
+                       input=''.join(b + '\n' for _, b, _ in wanted).encode(),
+                       capture_output=True, check=True, env=env).stdout
+view, offset = memoryview(batch), 0
+with tarfile.open(out, 'w', format=tarfile.PAX_FORMAT) as archive:
+    for path, blob, mode in wanted:
+        end = batch.index(b'\n', offset)
+        header = batch[offset:end].split()
+        if header[0].decode() != blob or header[1] != b'blob':
+            sys.exit(f'unexpected object for {path}')
+        size = int(header[2])
+        data = bytes(view[end + 1:end + 1 + size])
+        offset = end + 1 + size + 1
+        info = tarfile.TarInfo(path)
+        info.size, info.mode = size, 0o755 if mode == '100755' else 0o644
+        archive.addfile(info, io.BytesIO(data))
+PY
 size=$(wc -c < "$scratch/payload/source.tar")
 (( size <= 128 * 1024 * 1024 )) || fail 'project snapshot exceeds 128 MiB.'
 git show "$release:$host_script" > "$scratch/payload/$host_script"

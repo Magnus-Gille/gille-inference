@@ -21,31 +21,39 @@ scripts/m5-build-prewarm.sh apply   <accepted-full-sha> <project-checkout> <proj
   --cargo-manifest src-tauri/Cargo.toml --npm-dir . --ort-target x86_64-unknown-linux-gnu
 ```
 
-Before `apply`, run one `m5 build` from the project so its repository cache exists, and make sure
-no build is running: the prewarm takes all three build slots and refuses while any is busy.
+`--cargo-manifest` names a Cargo workspace root (the manifest whose directory holds the
+`Cargo.lock` that builds use); a member manifest is refused. Before `apply`, run one `m5 build`
+from the project so its repository cache exists, and make sure no build is running: the prewarm
+takes all three build slots and refuses while any is busy.
 
 ## What it does
 
 On the operator machine the script computes the repository id the same way as the `m5 build`
 client (SHA-256 of the realpath of the Git common directory), so every worktree of the project
-uses the same cache. It makes a `git archive` of the exact revision (at most 128 MiB) and checks
-that archive with the host's own rules before anything is sent: no `.env*`, `secrets` or `.git`
-path component, no links, and the lockfile allowlist below. `dry-run` stops there. `apply` sends
-the archive and the host script from the release over the operator SSH alias, as
+uses the same cache. It builds a minimal snapshot from the exact revision's Git tree, with Git
+run without system or global config and blobs read raw (no smudge filters): each named Cargo
+workspace root's subtree, the root `rust-toolchain.toml`, any `.cargo/config*` and `.npmrc` (only
+so the host can refuse them), and `package.json` plus `package-lock.json` for each npm directory.
+Nothing else in the repository is sent. It then checks that snapshot (at most 128 MiB) with the
+host's own rules: no `.env*`, `secrets` or `.git` path component, no links, and the lockfile
+allowlist below. `dry-run` stops there and prints the plan, including every git source. `apply`
+sends the snapshot and the host script from the release over the operator SSH alias, as
 `deploy-m5-build.sh` does.
 
 On the M5, root only checks the staged payload, the release marker and the closed builder config,
 then runs `scripts/m5-build-prewarm-host.py` as `gille-build`. Root never parses project data. As
 the build account the script:
 
-1. refuses unless the build home is the separate filesystem of at most 64 GiB with 4 GiB free,
-   the repository cache already exists, and it can take all three worker slot locks with no
-   build-account container running;
+1. refuses unless the build home is the separate filesystem of at most 64 GiB with 6 GiB free,
+   the repository cache already exists, no runtime upgrade holds the install lock, and it can
+   take all three worker slot locks with no build-account container running. It stops on its own
+   after two hours, and stops early when the operator's SSH connection is gone;
 2. checks the lockfiles. Cargo: every remote package is from crates.io with a checksum, or from a
    `github.com` repository pinned to a full commit; the checked `Cargo.lock` is the one at the
-   workspace root, confirmed with `cargo locate-project --workspace` in an offline container, and
-   `package.workspace` is refused. npm: lockfile version 2 or 3, no workspaces, no linked or
-   bundled entries, every tarball from `https://registry.npmjs.org/` with a `sha512` integrity;
+   workspace root, confirmed with `cargo locate-project --workspace` in an offline container;
+   `package.workspace` and project `.cargo/config*` files are refused, since they could change
+   what builds resolve. npm: lockfile version 2 or 3, no workspaces, no linked or bundled entries,
+   no project `.npmrc`, every tarball from `https://registry.npmjs.org/` with a `sha512` integrity;
 3. downloads exactly the files those lockfiles name, and nothing else: no package manager runs
    with network. One container runs `curl` over https only, without following redirects, on a list
    of URLs the script builds from validated names and versions: `index.crates.io` (index entries),
@@ -58,18 +66,23 @@ the build account the script:
    just verified. Archives are unpacked with path checks: regular files only (links in a vendored
    git package are dropped), nothing outside the target;
 5. stages a Cargo local registry (locked versions only), a Cargo directory source per pinned git
-   commit, the unpacked ONNX Runtime under a versioned name, and a managed `cargo/config.toml`
-   that replaces crates.io and each git source with them and sets `ORT_LIB_LOCATION`. An offline
-   container merges this into the cache: index files are a union with what is already there, so
-   earlier prewarmed revisions keep working, and the previous config is kept as
-   `config.toml.prev` (not overwritten when a rerun writes the same config). Because the merge
-   runs in the container, a link a build planted in its cache cannot redirect a write to the host;
+   commit and the unpacked ONNX Runtime under a versioned name, and adds them to the cache from an
+   offline container. Index files are a union with what is already there. Because the copy runs
+   in the container, a link a build planted in its cache cannot redirect a write to the host.
+   Nothing uses the new content yet;
 6. adds the npm tarballs with `npm cache add` and proves the result offline, with
-   `--network=none`: `cargo fetch --locked --offline` and `npm ci --offline` against the cache.
+   `--network=none`, the way a build runs: `cargo --config <candidate config> fetch --locked
+   --offline` from the project root with the cache as `CARGO_HOME`, and `npm ci --offline`;
+7. only then activates the managed `cargo/config.toml`, which replaces crates.io and every git
+   source prewarmed so far with the local copies and sets `ORT_LIB_LOCATION`. The list of git
+   sources and the ONNX Runtime location is kept in `prewarm-state.json` beside the cache, outside
+   every build mount, so a later revision keeps the earlier ones working. The original
+   pre-prewarm config is kept once as `config.toml.prev` and never overwritten by a managed one.
 
-Every step prints one JSON line. Keep the output as the receipt in the ticket. A failure before
-step 5 leaves the cache untouched; scratch is removed on exit, also after SIGTERM or a dropped
-SSH connection, and a leftover from a killed run is removed at the next start.
+Every step prints one JSON line, with a heartbeat every 30 seconds. Keep the output as the
+receipt in the ticket. A failure at any step leaves the live config as it was (content added in
+step 5 stays unused). Scratch is removed on exit, also after SIGTERM or a dropped SSH connection,
+and a leftover from a killed run is removed at the next start.
 
 ## Limits
 
@@ -80,14 +93,16 @@ SSH connection, and a leftover from a killed run is removed at the next start.
 - The download container still uses rootless Podman's default outbound network; what it fetches
   is fixed by the URL list, not by an egress filter. curl follows no redirects, and every byte is
   checked against the lockfiles (git tarballs rely on GitHub's TLS and the pinned commit).
-- A new ort-sys version needs `--ort-target` again. Without it the managed config has no
-  `ORT_LIB_LOCATION`.
+- ort-sys does not check the library version, so one `ORT_LIB_LOCATION` serves every revision.
+  A revision that pins another ort-sys version is refused until the owner reruns with
+  `--ort-replace`, which switches all revisions to it. A run without `--ort-target` keeps the
+  recorded location.
 - Projects with other registries, npm workspaces or linked packages are refused. Extend the
   allowlist only through a reviewed change in this repository.
 
 ## Undo
 
 Restore `cargo/config.toml.prev` as `cargo/config.toml` in the repository cache (or delete the
-managed file to fall back to Cargo's own cache). `local-registry/`, `vendor-git/` and `native/`
-then sit unused; removing them, or a whole repository cache, needs scoped cleanup approval as
-for other build data.
+managed file if there was no `.prev`) and delete `prewarm-state.json` beside the cache.
+`local-registry/`, `vendor-git/` and `native/` then sit unused; removing them, or a whole
+repository cache, needs scoped cleanup approval as for other build data.

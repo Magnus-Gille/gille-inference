@@ -200,6 +200,30 @@ class Workspace(Tree):
         with self.assertRaises(p.Refused):
             p.check_tree(fixture.root, args())
 
+    def test_member_manifest_is_refused_even_with_a_clean_root_lock(self):
+        fixture = self.fixture()
+        (fixture.root / 'Cargo.toml').write_text('[workspace]\nmembers = ["src-tauri"]\n')
+        (fixture.root / 'Cargo.lock').write_text(fixture.lock)
+        (fixture.root / 'src-tauri/Cargo.toml').write_text('[package]\nname = "app"\nversion = "0.1.0"\n')
+        with self.assertRaisesRegex(p.Refused, 'workspace member'):
+            p.check_tree(fixture.root, args())
+
+    def test_project_cargo_config_and_npmrc_are_refused(self):
+        for path in ('.cargo/config.toml', 'src-tauri/.cargo/config', '.npmrc'):
+            fixture = self.fixture()
+            (fixture.root / path).parent.mkdir(parents=True, exist_ok=True)
+            (fixture.root / path).write_text('registry=https://evil.example/\n')
+            with self.subTest(path=path), self.assertRaises(p.Refused):
+                p.check_tree(fixture.root, args())
+
+    def test_two_selectors_for_one_commit_download_once(self):
+        fixture = self.fixture()
+        alias = f'git+https://github.com/tauri-apps/global-hotkey?tag=v0.8.0#{REV}'
+        fixture.write(lock=fixture.lock + f'[[package]]\nname = "global-hotkey"\nversion = "0.8.1"\nsource = "{alias}"\n')
+        report, plan = p.check_tree(fixture.root, args())
+        self.assertEqual(len(report['git_sources']), 2)
+        self.assertEqual(sum(1 for url, _ in p.download_list(plan) if 'codeload' in url), 1)
+
     def test_package_workspace_key_is_refused(self):
         fixture = self.fixture()
         (fixture.root / 'src-tauri/Cargo.toml').write_text('[package]\nname = "a"\nversion = "0.1.0"\nworkspace = "../b"\n')
@@ -287,16 +311,18 @@ class Config(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         _, plan = p.check_tree(Fixture(Path(tmp.name)).root, args())
-        text = p.cargo_config(plan, '/cache/native/onnxruntime-ortsys-2.0.0-rc.12-acc1cba79c33-' + TARGET)
+        gits = {source: p.git_entry(git) for source, git in plan['gits'].items()}
+        text = p.cargo_config(gits, '/cache/native/onnxruntime-ortsys-2.0.0-rc.12-acc1cba79c33-' + TARGET)
         data = tomllib.loads(text)
         self.assertEqual(data['source']['crates-io']['replace-with'], 'm5-local-registry')
         self.assertEqual(data['source']['m5-local-registry']['local-registry'], '/cache/local-registry')
-        upstream = data['source'][f'm5-git-{REV}-upstream']
+        upstream = data['source']['m5-git-0-upstream']
         self.assertEqual((upstream['git'], upstream['rev']), ('https://github.com/tauri-apps/global-hotkey', REV))
-        self.assertEqual(data['source'][f'm5-git-{REV}']['directory'], f'/cache/vendor-git/{REV}')
+        self.assertEqual(upstream['replace-with'], 'm5-git-0')
+        self.assertEqual(data['source']['m5-git-0']['directory'], f'/cache/vendor-git/{REV}')
         self.assertTrue(data['env']['ORT_LIB_LOCATION'].startswith('/cache/native/onnxruntime-'))
         with self.assertRaises(p.Refused):
-            p.cargo_config(plan, '/cache/native/x"\n[build]')
+            p.cargo_config(gits, '/cache/native/x"\n[build]')
 
 
 FAKE_PODMAN = r'''#!/usr/bin/env python3
@@ -365,17 +391,19 @@ class BuildAccount(unittest.TestCase):
         podman.write_text(FAKE_PODMAN.replace('#!/usr/bin/env python3', '#!' + sys.executable, 1))
         podman.chmod(0o755)
         patches = [mock.patch.object(p, 'HOME', self.home), mock.patch.object(p, 'PODMAN', str(podman)),
-                   mock.patch.object(p, 'FORBID_ROOT', False), mock.patch.object(p, 'check_filesystem', lambda: None),
+                   mock.patch.object(p, 'FORBID_ROOT', False), mock.patch.object(p, 'INSTALL_LOCK', False),
+                   mock.patch.object(p, 'check_filesystem', lambda: None), mock.patch.object(p, 'RESERVE', 0),
                    mock.patch.dict(os.environ, {'FAKE_LOG': str(self.log), 'FAKE_FILES': str(self.files)})]
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
 
-    def run_account(self):
+    def run_account(self, *extra, ort=True):
         stdin = self.fixture.snapshot()
+        flags = ('--ort-target', TARGET) if ort else ()
         with mock.patch.object(p.sys, 'stdin', mock.Mock(buffer=stdin)), \
                 contextlib.redirect_stdout(io.StringIO()):
-            p.build_account(args('--ort-target', TARGET, mode='build-account'), 'img@sha256:' + 'c' * 64)
+            p.build_account(args(*flags, *extra, mode='build-account'), 'img@sha256:' + 'c' * 64)
 
     def calls(self):
         if not self.log.exists():
@@ -407,7 +435,9 @@ class BuildAccount(unittest.TestCase):
         self.assertTrue((self.cache / location[len('/cache/'):] / 'lib/libonnxruntime.a').is_file())
         offline = [' '.join(c) for c in calls if '--network=none' in c]
         self.assertTrue(any('--entrypoint npm' in c and 'cache add /stage/npm/' in c for c in offline))
-        self.assertTrue(any('fetch --locked --offline' in c and 'CARGO_HOME=/cache/cargo' in c for c in offline))
+        proof = [c for c in offline if 'fetch --locked --offline' in c]
+        self.assertTrue(proof and 'CARGO_HOME=/cache/cargo' in proof[0] and '--workdir=/workspace' in proof[0]
+                        and '--config /stage/cargo-config.toml' in proof[0])
         self.assertTrue(any('ci --offline' in c and 'npm_config_cache=/cache/npm' in c for c in offline))
         self.assertEqual(list(self.repo.glob('.prewarm-*')), [])
 
@@ -461,6 +491,46 @@ class BuildAccount(unittest.TestCase):
         with self.assertRaises(p.Refused):
             self.run_account()
         self.assertEqual(self.calls(), [])
+
+    def test_failed_proof_leaves_the_live_config_untouched(self):
+        (self.cache / 'cargo/config.toml').write_text('keep')
+        with mock.patch.dict(os.environ, {'FAKE_EXIT': '101'}), self.assertRaises(p.Refused):
+            self.run_account()
+        self.assertEqual((self.cache / 'cargo/config.toml').read_text(), 'keep')
+        self.assertFalse((self.repo / 'prewarm-state.json').exists())
+
+    def test_second_revision_keeps_the_first_revisions_git_source_and_ort(self):
+        self.run_account()
+        other = 'c' * 40
+        url = f'https://codeload.github.com/tauri-apps/global-hotkey/tar.gz/{other}'
+        (self.files / sha256(url.encode())).write_bytes(self.fixture.files[
+            f'https://codeload.github.com/tauri-apps/global-hotkey/tar.gz/{REV}'])
+        self.fixture.lock = self.fixture.lock.replace(REV, other)
+        self.fixture.write()
+        self.run_account(ort=False)
+        config = tomllib.loads((self.cache / 'cargo/config.toml').read_text())
+        dirs = sorted(v['directory'] for k, v in config['source'].items() if 'directory' in v)
+        self.assertEqual(dirs, [f'/cache/vendor-git/{REV}', f'/cache/vendor-git/{other}'])
+        self.assertIn('ORT_LIB_LOCATION', config['env'])
+
+    def test_other_ort_sys_version_needs_explicit_replace(self):
+        self.run_account()
+        state = json.loads((self.repo / 'prewarm-state.json').read_text())
+        state['ort']['version'] = '2.0.0-rc.11'
+        (self.repo / 'prewarm-state.json').write_text(json.dumps(state))
+        with self.assertRaisesRegex(p.Refused, '--ort-replace'):
+            self.run_account()
+        self.run_account('--ort-replace')
+        self.assertEqual(json.loads((self.repo / 'prewarm-state.json').read_text())['ort']['version'], '2.0.0-rc.12')
+
+    def test_npm_only_run_with_nothing_to_download_skips_curl(self):
+        self.fixture.npm = {}
+        self.fixture.write()
+        stdin = self.fixture.snapshot()
+        with mock.patch.object(p.sys, 'stdin', mock.Mock(buffer=stdin)), contextlib.redirect_stdout(io.StringIO()):
+            p.build_account(p.parse_args(['build-account', '--repo-id', 'a' * 64, '--npm-dir', '.']),
+                            'img@sha256:' + 'c' * 64)
+        self.assertFalse(any('curl' in c for c in self.calls()))
 
     def test_removes_stale_scratch_from_an_interrupted_run(self):
         (self.repo / '.prewarm-old').mkdir()
