@@ -205,6 +205,16 @@ def workspace_manifests(root):
         package = tomllib.loads(manifest.read_text('utf8')).get('package')
         if isinstance(package, dict) and package.get('name') in local:
             yield manifest
+            # The workspace root it inherits `workspace = true` dependencies from.
+            for directory in manifest.parent.parents:
+                candidate = directory / 'Cargo.toml'
+                if candidate.is_file() and not candidate.is_symlink() \
+                        and 'workspace' in tomllib.loads(candidate.read_text('utf8')):
+                    if candidate != root:
+                        yield candidate
+                    break
+                if directory == base:
+                    break
 
 
 def ort_features(roots):

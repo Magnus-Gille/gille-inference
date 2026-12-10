@@ -200,6 +200,14 @@ class Tree(unittest.TestCase):
         fixture.write(lock=fixture.lock + '[[package]]\nname = "host"\nversion = "0.1.0"\n')
         with self.assertRaisesRegex(p.Refused, 'load-dynamic|outside the workspace'):
             p.check_tree(fixture.root, args('--ort-target', TARGET))
+        # A feature inherited from a nested virtual workspace root counts too.
+        (nested / 'Cargo.toml').write_text('[workspace]\n[workspace.dependencies]\n'
+                                           'ort = { version = "2.0.0-rc.12", features = ["cuda"] }\n')
+        member = nested / 'm'
+        member.mkdir()
+        (member / 'Cargo.toml').write_text('[package]\nname = "host"\n[dependencies]\nort = { workspace = true }\n')
+        with self.assertRaisesRegex(p.Refused, 'cuda'):
+            p.check_tree(fixture.root, args('--ort-target', TARGET))
 
     def test_member_excluded_from_an_ancestor_workspace_is_standalone(self):
         fixture = self.fixture()
