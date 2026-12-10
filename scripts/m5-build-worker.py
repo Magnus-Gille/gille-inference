@@ -278,10 +278,35 @@ def fixture_lock(state, fixtures):
 
 
 FIXTURE_ACTIVE = 'fixture-active'
-# A worker killed while `podman run` is starting leaves a detached launcher that can still
-# register and start the container. Until this long after the marker was published, an
-# absent container is not proof that none will appear.
-FIXTURE_LAUNCH_GRACE_SECONDS = 120
+PROC = Path('/proc')
+
+
+def launcher_alive(name):
+    """True while any process of this account still carries the container name in its argv.
+
+    A worker killed while `podman run` starts leaves a detached launcher that can still
+    register the container. While it lives, an absent container proves nothing; once no
+    process names it and podman reports no container, none can appear.
+    """
+    marker = name.encode()
+    uid = os.getuid()
+    try:
+        entries = list(PROC.iterdir())
+    except OSError as exc:
+        raise BuildError('Cannot confirm the previous fixture launch has ended; retry later.',
+                         'build_fixture_busy') from exc
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            if entry.stat().st_uid != uid:
+                continue
+            argv = (entry / 'cmdline').read_bytes().split(b'\0')
+        except OSError:
+            continue  # exited meanwhile
+        if marker in argv:
+            return True
+    return False
 
 
 def check_fixture_residue(config, locks):
@@ -298,13 +323,12 @@ def check_fixture_residue(config, locks):
         return
     with os.fdopen(fd) as handle:
         name = handle.read(128)
-        published = os.fstat(handle.fileno()).st_mtime
     if not re.fullmatch('m5-build-[a-f0-9]{32}', name):
         raise BuildError('Fixture job state is unsafe; ask the owner to check the builder.',
                          'build_fixture_busy')
     exists = subprocess.run([config['podman'], 'container', 'exists', name], env=runtime_environment(),
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-    if exists.returncode != 1 or time.time() - published < FIXTURE_LAUNCH_GRACE_SECONDS:
+    if exists.returncode != 1 or launcher_alive(name):
         raise BuildError('A previous fixture job is not yet confirmed stopped; retry later.',
                          'build_fixture_busy')
     marker.unlink()

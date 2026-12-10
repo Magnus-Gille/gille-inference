@@ -228,6 +228,10 @@ class FixtureResidue(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.locks = Path(self.tmp.name)
+        if not Path('/proc/self/cmdline').exists():  # the worker runs on Linux only
+            patcher = mock.patch.object(w, 'launcher_alive', return_value=False)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def podman(self, exists_code):
         runtime = self.locks / 'podman'
@@ -239,12 +243,10 @@ class FixtureResidue(unittest.TestCase):
         w.check_fixture_residue(self.podman(0), self.locks)
         marker = self.locks / w.FIXTURE_ACTIVE
         marker.write_text('m5-build-' + 'a'*32)
-        # Within the launch grace an absent container is not proof: a detached launcher may
-        # still register it.
-        with self.assertRaisesRegex(w.BuildError, 'not yet confirmed'):
-            w.check_fixture_residue(self.podman(1), self.locks)
-        old = time.time() - w.FIXTURE_LAUNCH_GRACE_SECONDS - 1
-        os.utime(marker, (old, old))
+        # While a launcher still names the container, its absence is not proof.
+        with mock.patch.object(w, 'launcher_alive', return_value=True):
+            with self.assertRaisesRegex(w.BuildError, 'not yet confirmed'):
+                w.check_fixture_residue(self.podman(1), self.locks)
         w.check_fixture_residue(self.podman(1), self.locks)
         self.assertFalse(marker.exists())
 
@@ -272,11 +274,22 @@ class FixtureResidue(unittest.TestCase):
              mock.patch.object(w, 'extract_snapshot'), mock.patch.object(w, 'run_container', return_value=0):
             with self.assertRaisesRegex(w.BuildError, 'not yet confirmed'):
                 w.execute(request, None, self.podman(0))
-            old = time.time() - w.FIXTURE_LAUNCH_GRACE_SECONDS - 1
-            os.utime(marker, (old, old))
             self.assertEqual(w.execute(request, None, self.podman(1)), 0)
         self.assertFalse(marker.exists())
         self.assertFalse((marker.parent / (w.FIXTURE_ACTIVE + '.new')).exists())
+
+    @unittest.skipUnless(Path('/proc/self/cmdline').exists(), 'needs Linux /proc')
+    def test_launcher_detection_finds_a_live_process_naming_the_container(self):
+        import subprocess, sys
+        name = 'm5-build-' + 'c'*32
+        self.assertFalse(w.launcher_alive(name))
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)', name])
+        try:
+            self.assertTrue(w.launcher_alive(name))
+        finally:
+            child.kill()
+            child.wait()
+        self.assertFalse(w.launcher_alive(name))
 
     def test_worker_reports_allowlisted_diagnostic_codes(self):
         events = []

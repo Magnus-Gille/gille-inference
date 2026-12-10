@@ -5,11 +5,11 @@
  * Credentials are resolved internally from macOS Keychain or protected Linux profile files.
  * This command has no key/token/environment/argv or profile-config credential input.
  */
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
   M5_ASK_TIMEOUT_MS_DEFAULT,
   M5_ASK_TIMEOUT_MS_MAX,
@@ -316,13 +316,20 @@ function assertReceiptOutsideWorktree(receipt, cwd) {
   });
   let root; let parent;
   try {
-    root = realpathSync(top.stdout.trim());
+    if (top.status !== 0) throw new Error("not a worktree");
+    root = statSync(top.stdout.trim());
     parent = realpathSync(dirname(resolve(cwd, receipt)));
   } catch {
     throw new M5ClientError("invalid_args", "--receipt needs an existing directory and a git worktree.");
   }
-  if (top.status !== 0 || parent === root || parent.startsWith(root + sep)) {
-    throw new M5ClientError("invalid_args", "--receipt must name a file outside the worktree being built.");
+  // Compare by filesystem identity, not spelling: case-insensitive volumes accept other
+  // spellings of the same directory.
+  for (let dir = parent; ; dir = dirname(dir)) {
+    const info = statSync(dir);
+    if (info.dev === root.dev && info.ino === root.ino) {
+      throw new M5ClientError("invalid_args", "--receipt must name a file outside the worktree being built.");
+    }
+    if (dirname(dir) === dir) break;
   }
   // Checked before the job is sent, so a stale receipt never costs a fixture run; the final
   // write still uses exclusive creation.

@@ -98,9 +98,9 @@ For every selected fixture, the worker, before it starts the container:
 - takes the build account's fixture lock, so at most **one fixture job** runs at a
   time (ordinary builds still use the other slots). The fixture container's
   server-generated name is recorded until its removal is confirmed; while a
-  recorded container still exists or cannot be confirmed gone, and for two minutes
-  after an unconfirmed launch (a detached launcher could still start it), new
-  fixture jobs are refused as `build_fixture_busy`;
+  recorded container still exists or cannot be confirmed gone, or any process of
+  the build account still names it (a detached `podman run` launcher could still
+  start it), new fixture jobs are refused as `build_fixture_busy`;
 - re-verifies the installed fixture: root-owned, not group/world-writable,
   single-link regular files, exactly the pinned file set, and every SHA-256;
 - emits a `fixture` record with the verified digests, which the client returns as
