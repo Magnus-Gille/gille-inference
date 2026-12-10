@@ -1,0 +1,89 @@
+#!/bin/bash
+# Client for the krutrok render runner (INFER-562), installed as /usr/local/bin/krutrok-render.
+# Usable by root and by members of the krutrok-render group (no members until the gateway lane of
+# INFER-562 step 2 is reviewed). It only writes into the queue and reads what the dispatcher wrote;
+# the dispatcher re-checks everything.
+#
+#   krutrok-render submit SPEC.json [PATCH]   queue a job; prints its id
+#   krutrok-render status ID                  status JSON (state: queued, waiting, preparing,
+#                                             running, packaging, done, failed, cancelled, rejected)
+#   krutrok-render log ID                     the job log so far (stdout and stderr of every step)
+#   krutrok-render cancel ID                  cancel a queued or running job
+#   krutrok-render result ID                  path of the result tar (contents of out/)
+set -euo pipefail
+export LC_ALL=C
+CONF=${KRUTROK_RENDER_CONF:-/etc/krutrok-render/render.conf}
+# shellcheck source=/dev/null
+. "$CONF"
+die() { echo "krutrok-render: $*" >&2; exit 1; }
+ID_RE='^[a-z0-9][a-z0-9-]{0,62}$'
+cmd=${1:-}
+if [ "$cmd" != submit ]; then
+  [ $# = 2 ] && [[ $2 =~ $ID_RE ]] || die "usage: krutrok-render $cmd ID"
+  id=$2
+fi
+queued() { [ -f "$INCOMING/$id.json" ]; }
+known() { queued || [ -f "$JOBS/$id/status.json" ]; }
+case $cmd in
+submit)
+  [ $# = 2 ] || [ $# = 3 ] || die "usage: krutrok-render submit SPEC.json [PATCH]"
+  [ -f "$2" ] || die "no such spec: $2"
+  [ "$(stat -c %s "$2")" -le "$SPEC_MAX" ] || die "the spec is larger than $SPEC_MAX bytes"
+  if [ $# = 3 ]; then
+    [ -f "$3" ] || die "no such patch: $3"
+    [ "$(stat -c %s "$3")" -le "$PATCH_MAX" ] || die "the patch is larger than $PATCH_MAX bytes"
+  fi
+  [ "$(find "$INCOMING" -mindepth 1 -maxdepth 1 -name '*.json' | wc -l)" -lt "$MAX_QUEUE" ] \
+    || die "the queue is full ($MAX_QUEUE jobs)"
+  id=$(date -u +%Y%m%d-%H%M%S)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+  umask 027
+  # Temporary files are created exclusively (mktemp), never through an existing name.
+  put() {  # $1 source, $2 final name in the queue, $3 byte limit (enforced while copying)
+    local tmp
+    tmp=$(mktemp -p "$INCOMING" ".XXXXXXXX.tmp")
+    if ! head -c $(($3 + 1)) -- "$1" >"$tmp" || [ "$(stat -c %s "$tmp")" -gt "$3" ]; then
+      rm -f -- "$tmp"
+      die "$1 is unreadable or larger than $3 bytes"
+    fi
+    mv -fT -- "$tmp" "$INCOMING/$2"
+  }
+  if [ $# = 3 ]; then put "$3" "$id.patch" "$PATCH_MAX"; fi
+  # The spec goes last: its arrival is what starts the dispatcher.
+  put "$2" "$id.json" "$SPEC_MAX"
+  echo "$id"
+  ;;
+status)
+  if [ -f "$JOBS/$id/status.json" ]; then cat "$JOBS/$id/status.json"
+  elif queued; then printf '{"id": "%s", "state": "queued"}\n' "$id"
+  else die "unknown job $id"; fi
+  ;;
+log)
+  [ -f "$JOBS/$id/log" ] || { queued && exit 0; die "unknown job $id"; }
+  # Job output is untrusted: on a terminal, show control characters instead of sending them.
+  if [ -t 1 ]; then cat -v "$JOBS/$id/log"; else cat "$JOBS/$id/log"; fi
+  ;;
+cancel)
+  known || die "unknown job $id"
+  # Never follow or truncate an existing entry (the queue is group-writable): create it exclusively.
+  if [ -e "$INCOMING/$id.cancel" ] || [ -L "$INCOMING/$id.cancel" ]; then exit 0; fi
+  (set -C; : >"$INCOMING/$id.cancel")
+  ;;
+result)
+  /usr/bin/python3 -I - "$JOBS/$id" <<'PY_RESULT' || die "no committed result for $id"
+import json
+from pathlib import Path
+import sys
+job = Path(sys.argv[1])
+try:
+    state = json.loads((job / "status.json").read_text())
+    size = state.get("result_bytes")
+    valid = (state.get("state") in {"done", "failed"} and type(size) is int
+             and size > 0 and (job / "result.tar").stat().st_size == size)
+except (OSError, ValueError, AttributeError):
+    valid = False
+sys.exit(not valid)
+PY_RESULT
+  echo "$JOBS/$id/result.tar"
+  ;;
+*) die "usage: krutrok-render submit|status|log|cancel|result" ;;
+esac

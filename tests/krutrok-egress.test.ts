@@ -183,7 +183,7 @@ describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", () => {
     const launcher = readFileSync(join(prefix, "usr/local/sbin/krutrok-session"), "utf8");
     expect(launcher).toContain("-p Requisite=krutrok-egress.service -p BindsTo=krutrok-egress.service");
     expect(launcher).toContain("--slice=krutrok.slice");
-    expect(launcher).toContain('-p "IPAddressDeny=localhost link-local multicast 10.0.0.0/8');
+    expect(launcher).toContain('-p "IPAddressDeny=127.0.0.0/8 169.254.0.0/16 224.0.0.0/4 10.0.0.0/8');
     expect(launcher).toContain('-p "IPAddressAllow=127.0.0.53"');
     expect(launcher).toContain("setpriv --reuid=krutrok --regid=krutrok --init-groups --reset-env --");
     expect(launcher).not.toMatch(/runuser/);
@@ -274,11 +274,18 @@ describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", () => {
   });
 
   it("gate fails closed on a closed admission or an uncovered route", () => {
-    expect(run("install").status).toBe(0);
+    const dhcpHostRoute = "203.0.113.5 via 10.0.0.1 dev eth0 proto dhcp";
+    const installed = run("install", { STUB_EXTRA_ROUTE: dhcpHostRoute });
+    expect(installed.status, installed.stderr).toBe(0);
     const gate = join(prefix, "usr/local/sbin/krutrok-egress-check");
     const env = { ...process.env, PATH: `${join(dir, "bin")}:/usr/bin:/bin`, STUB_STATE: state };
     expect(spawnSync(gate, [], { env }).status).toBe(0);
     expect(spawnSync(gate, [], { env: { ...env, STUB_EXTRA_ROUTE: "203.0.113.0/24 dev wg0" } }).status).not.toBe(0);
+    // A host route via a recorded default gateway on its device is the internet path (DHCP host route).
+    expect(spawnSync(gate, [], { env: { ...env, STUB_EXTRA_ROUTE: dhcpHostRoute } }).status).toBe(0);
+    for (const r of ["203.0.113.5 via 10.0.0.9 dev eth0", "203.0.113.5 via 10.0.0.1 dev wg0", "203.0.113.0/24 dev eth0 scope link"]) {
+      expect(spawnSync(gate, [], { env: { ...env, STUB_EXTRA_ROUTE: r } }).status).not.toBe(0);
+    }
     expect(spawnSync(gate, [], { env: { ...env, STUB_UID: "1003" } }).status).not.toBe(0);
     writeFileSync(join(prefix, "etc/nftables.conf"), "flush ruleset\ntable inet filter {\n}\n");
     expect(spawnSync(gate, [], { env }).status).not.toBe(0);
@@ -402,9 +409,9 @@ describe("krutrok egress install preflight", () => {
     expect(readFileSync(nftConf(), "utf8")).toBe(beforeNft);
   }
 
-  it("reports a valid plan without writing policy or opening admission", () => {
+  it("accepts a host route via a default gateway without writing policy or opening admission", () => {
     const before = readFileSync(nftConf(), "utf8");
-    const r = run("preflight");
+    const r = run("preflight", { STUB_EXTRA_ROUTE: "203.0.113.5 via 10.0.0.1 dev eth0 proto dhcp" });
     expect(r.status, r.stderr).toBe(0);
     expect(r.stdout).toContain("preflight passed");
     expectNoInstall(before);
@@ -485,9 +492,13 @@ describe("krutrok egress install preflight", () => {
     expectNoInstall(before);
   });
 
-  it("rejects an uncovered route before the first write", () => {
+  it.each([
+    "203.0.113.0/24 dev wg0",
+    "203.0.113.5 via 10.0.0.1 dev wg0",
+    "203.0.113.5 via 10.0.0.9 dev eth0",
+  ])("rejects an uncovered route before the first write: %s", (route) => {
     const before = readFileSync(nftConf(), "utf8");
-    const r = run("install", { STUB_EXTRA_ROUTE: "203.0.113.0/24 dev wg0" });
+    const r = run("install", { STUB_EXTRA_ROUTE: route });
     expect(r.status).not.toBe(0);
     expect(r.stderr).toContain("an IPv4 route lies outside the refused ranges");
     expectNoInstall(before);
