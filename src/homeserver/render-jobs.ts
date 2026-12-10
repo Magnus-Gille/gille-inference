@@ -15,7 +15,7 @@
  * Off unless `HOMESERVER_RENDER_JOBS=on`; the gateway's OS user must then be in the
  * `krutrok-render` group (owner step in the runbook).
  */
-import { closeSync, constants as fsConstants, createReadStream, fstatSync, openSync, readdirSync, readFileSync, readSync, renameSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, constants as fsConstants, createReadStream, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, renameSync, unlinkSync, writeSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { join } from "node:path";
 import type { ReadStream } from "node:fs";
@@ -30,6 +30,21 @@ export interface RenderJobsConfig {
 }
 
 const ID_RE = /^r-[0-9a-f]{12}-[0-9]{8}t[0-9]{6}-[0-9a-f]{8}$/;
+/** The part of a cache key a caller chooses; the gateway prefixes it with the key's tag. */
+const USER_CACHE_RE = /^[a-z0-9][a-z0-9_-]{0,17}$/;
+
+/**
+ * Cache keys select a persistent HOME and saved files on the runner, so they are namespaced per
+ * submitting key: `g<ownerTag>-<name>` (at most 32 characters, the runner's limit). Local CLI jobs
+ * never get the `g` prefix unless the owner writes it.
+ */
+export function gatewayCacheKey(keyHash: string, requested: unknown): string {
+  const name = requested === undefined ? "default" : requested;
+  if (typeof name !== "string" || !USER_CACHE_RE.test(name)) {
+    throw new RenderJobError(400, "spec.cache must match [a-z0-9][a-z0-9_-]{0,17}.");
+  }
+  return `g${ownerTag(keyHash)}-${name}`;
+}
 
 export class RenderJobError extends Error {
   constructor(public status: 400 | 404 | 409 | 413 | 429 | 503, message: string) {
@@ -61,9 +76,13 @@ export function loadRenderJobsConfig(env: NodeJS.ProcessEnv = process.env): Rend
   };
 }
 
-/** Body cap for POST /v1/render/jobs: the spec and the patch as JSON strings, with escaping room. */
+/**
+ * Body cap for POST /v1/render/jobs. JSON escaping of a diff (newlines, quotes, backslashes, tabs)
+ * at most doubles it; control characters escaped as \u00XX can grow six-fold and are not expected
+ * in diffs, so such a patch may get 413 below its decoded cap.
+ */
 export function renderSubmitBodyLimit(cfg: RenderJobsConfig): number {
-  return cfg.specMaxBytes + Math.ceil(cfg.patchMaxBytes * 1.2) + 4096;
+  return 2 * (cfg.specMaxBytes + cfg.patchMaxBytes) + 4096;
 }
 
 /** Stable per-key tag embedded in job ids (not secret; the key hash itself never leaves the box). */
@@ -114,6 +133,8 @@ export class RenderJobs {
       throw err;
     }
     closeSync(fd);
+    // Not link(): the runner takes only files with one link. Ids are fresh (see submit), so the
+    // rename does not replace an entry.
     renameSync(tmp, join(this.incoming, name));
   }
 
@@ -143,14 +164,24 @@ export class RenderJobs {
       throw new RenderJobError(400, "spec must be a JSON object (see docs/krutrok-on-m5.md).");
     }
     if (patch !== undefined && typeof patch !== "string") throw new RenderJobError(400, "patch must be a string.");
-    const specBytes = Buffer.from(JSON.stringify(spec), "utf8");
+    const namespaced = { ...(spec as Record<string, unknown>), cache: gatewayCacheKey(principal.keyHash, (spec as Record<string, unknown>).cache) };
+    const specBytes = Buffer.from(JSON.stringify(namespaced), "utf8");
     if (specBytes.length > this.cfg.specMaxBytes) throw new RenderJobError(413, `spec is larger than ${this.cfg.specMaxBytes} bytes.`);
     const patchBytes = patch === undefined ? null : Buffer.from(patch, "utf8");
     if (patchBytes !== null && patchBytes.length > this.cfg.patchMaxBytes) {
       throw new RenderJobError(413, `patch is larger than ${this.cfg.patchMaxBytes} bytes.`);
     }
     this.assertRoom();
-    const id = `r-${ownerTag(principal.keyHash)}-${stamp(this.now())}-${randomBytes(4).toString("hex")}`;
+    // An id is used only if none of its queue entries or its job directory exist yet, so a
+    // submission never replaces or joins another one.
+    let id = "";
+    for (let attempt = 0; attempt < 8 && id === ""; attempt++) {
+      const candidate = `r-${ownerTag(principal.keyHash)}-${stamp(this.now())}-${randomBytes(4).toString("hex")}`;
+      const taken = [`${candidate}.json`, `${candidate}.patch`, `${candidate}.cancel`].some((n) => this.present(join(this.incoming, n)))
+        || this.present(this.jobDir(candidate));
+      if (!taken) id = candidate;
+    }
+    if (id === "") throw new RenderJobError(503, "Could not allocate a job id.");
     try {
       if (patchBytes !== null) this.put(`${id}.patch`, patchBytes);
     } catch {
@@ -180,6 +211,15 @@ export class RenderJobs {
       // Not picked up yet (or between the dispatcher's first writes).
       if (this.exists(join(this.incoming, `${id}.json`))) return { id, state: "queued" };
       throw new RenderJobError(404, "No such render job.");
+    }
+  }
+
+  private present(path: string): boolean {
+    try {
+      lstatSync(path);
+      return true;
+    } catch {
+      return false;
     }
   }
 

@@ -461,6 +461,14 @@ gateway-lane)
 remove)
   # The gateway unit names the group: deleting it first would stop the gateway from starting.
   [ ! -e "$GATEWAY_DROPIN" ] || die "run gateway-lane off and restart the gateway first"
+  # ... and the running gateway must have dropped the group, or its GID could be reused.
+  if gid=$(getent group "$GROUP" | cut -d: -f3) && [ -n "$gid" ]; then
+    pid=$(systemctl show -p MainPID --value home-gateway.service 2>/dev/null || echo 0)
+    if [ -n "$pid" ] && [ "$pid" != 0 ] && [ -r "/proc/$pid/status" ] \
+      && awk -v g="$gid" '$1 == "Groups:" { for (i = 2; i <= NF; i++) if ($i == g) f = 1 } END { exit !f }' "/proc/$pid/status"; then
+      die "the running gateway still holds $GROUP; restart it through an approved deploy first"
+    fi
+  fi
   close_admission
   if [ -e "$UNIT_DIR/krutrok-render-dispatch.service" ]; then
     systemctl disable --now krutrok-render-dispatch.service

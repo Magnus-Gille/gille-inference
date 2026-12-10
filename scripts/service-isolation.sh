@@ -501,11 +501,14 @@ require_gateway_render_lane() {
   # on|off still holds the previous grant.
   require_gateway_process_render_group "$unit" "$want_group" "$gid"
 }
+process_groups() {  # supplementary GIDs of a running process
+  awk '$1 == "Groups:" { $1 = ""; print }' "/proc/$1/status"
+}
 require_gateway_process_render_group() {
   local unit="$1" want="$2" gid="$3" pid groups has=0
   pid="$(show_value "$unit" MainPID)"
   [ -n "$pid" ] && [ "$pid" != 0 ] || return 0   # not running: nothing holds a grant
-  groups="$(awk '$1 == "Groups:" { $1 = ""; print }' "/proc/$pid/status")" || die "cannot read the gateway's groups"
+  groups="$(process_groups "$pid")" || die "cannot read the gateway's groups"
   if [ -n "$gid" ] && [[ " $groups " == *" $gid "* ]]; then has=1; fi
   [ "$has" = "$want" ] || die "the running gateway does not match the render-lane drop-in; restart it through an approved deploy"
 }

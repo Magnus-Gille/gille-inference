@@ -59,9 +59,23 @@ describe("render job queue (INFER-562)", () => {
     expect(out.id).toMatch(/^[a-z0-9][a-z0-9-]{0,62}$/); // the runner's own id rule
     const names = readdirSync(join(dir, "incoming")).sort();
     expect(names).toEqual([`${out.id}.json`, `${out.id}.patch`]);
-    expect(JSON.parse(readFileSync(join(dir, "incoming", `${out.id}.json`), "utf8"))).toEqual({ commit: "abc", steps: [] });
+    expect(JSON.parse(readFileSync(join(dir, "incoming", `${out.id}.json`), "utf8")))
+      .toEqual({ commit: "abc", steps: [], cache: `g${ownerTag(alice.keyHash)}-default` });
     expect(readFileSync(join(dir, "incoming", `${out.id}.patch`), "utf8")).toBe("diff --git a/x b/x\n");
     expect(jobs.status(alice, out.id)).toEqual({ id: out.id, state: "queued" });
+  });
+
+  it("namespaces the runner cache per submitting key", () => {
+    const dir = stateDir();
+    const jobs = new RenderJobs(cfgFor(dir));
+    const a = jobs.submit(alice, { spec: { cache: "art" } });
+    const b = jobs.submit(bob, { spec: { cache: "art" } });
+    const cacheOf = (id: string) => JSON.parse(readFileSync(join(dir, "incoming", `${id}.json`), "utf8")).cache as string;
+    expect(cacheOf(a.id)).toBe(`g${ownerTag(alice.keyHash)}-art`);
+    expect(cacheOf(b.id)).not.toBe(cacheOf(a.id));
+    expect(cacheOf(a.id)).toMatch(/^[a-z0-9][a-z0-9_-]{0,31}$/); // the runner's cache rule
+    expect(() => jobs.submit(alice, { spec: { cache: "x".repeat(19) } })).toThrow(/spec.cache/);
+    expect(() => jobs.submit(alice, { spec: { cache: "../x" } })).toThrow(/spec.cache/);
   });
 
   it("refuses bad shapes, oversize parts, a full queue and keys without identity", () => {

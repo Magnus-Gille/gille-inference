@@ -130,7 +130,8 @@ finish() {  # $1 final state, $2 detail. Cleans the work tree and the spool; kee
   rm -rf -- "${SPOOL:?}/${id:?}"
   drop_incoming cancel
   set_status "$1" "$2" "$result_bytes"
-  log "$id: $1 $2"
+  # The detail may carry submitter input (branch names); it stays in the job's status only.
+  log "$id: $1"
 }
 phase_guard() {  # before the first phase: stop now if the job must stop
   stop_reason=$(guard)
@@ -140,7 +141,7 @@ reject() {  # a job that never started: status only. $1 detail, $2 state (defaul
   set_status "${2:-rejected}" "$1"
   rm -rf -- "${SPOOL:?}/${id:?}"
   drop_incoming json patch cancel
-  log "$id: rejected: $1"
+  log "$id: ${2:-rejected}"
 }
 
 run_job() {

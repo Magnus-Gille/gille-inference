@@ -340,8 +340,13 @@ patch at most 16 MiB by default, and two result downloads at a time per key.
   already runs with the gateway's own, wider rights (its data directory, including the keystore),
   and with one render key there is no other key to isolate from. Revisit before a second render
   key is minted. Code-loop jobs are started by the gateway's user manager and do not inherit it.
-- A submission holds its body several times over while it is parsed and written (roughly six
-  times the patch cap at worst, about 100 MB at the default), and the patch is written
-  synchronously; one at a time.
+- A submission holds its body several times over while it is parsed and written (up to roughly
+  150 MB at the default 16 MiB patch cap), and the patch is written synchronously; one at a time.
+  The upload cap is twice the decoded caps (JSON escaping); a patch full of control characters
+  can get 413 below its decoded cap.
+- Cache keys are namespaced per submitting key (`g<tag>-<name>`, name at most 18 characters), so
+  gateway jobs never share a HOME or persisted files with another key or with local CLI jobs
+  (unless the owner deliberately names a `g…` cache). The dispatcher's journal lines carry only
+  the job id and final state; details stay in the job's status.
 - Job ids are not secret, but guessing another key's id gives nothing (the owner tag is checked
   first).
