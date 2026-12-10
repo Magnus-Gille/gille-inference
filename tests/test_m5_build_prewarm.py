@@ -194,6 +194,16 @@ class Tree(unittest.TestCase):
         with self.assertRaisesRegex(p.Refused, 'workspace member'):
             p.check_tree(fixture.root, args())
 
+    def test_refuses_path_dependency_outside_the_workspace(self):
+        fixture = self.fixture()
+        (fixture.root / 'src-tauri/Cargo.toml').write_text('[workspace]\n[workspace.dependencies]\n'
+                                                           'shared = { path = "crates/shared" }\n')
+        p.check_tree(fixture.root, args())
+        (fixture.root / 'src-tauri/Cargo.toml').write_text('[workspace]\n[workspace.dependencies]\n'
+                                                           'shared = { path = "../shared" }\n')
+        with self.assertRaisesRegex(p.Refused, 'outside the workspace'):
+            p.check_tree(fixture.root, args())
+
     def test_refuses_registry_package_without_checksum_or_odd_name(self):
         fixture = self.fixture()
         for extra in (f'name = "x"\nversion = "1.0.0"\nsource = "{CRATES}"\n',
@@ -444,7 +454,7 @@ class BuildAccount(unittest.TestCase):
         podman.chmod(0o755)
         patches = [mock.patch.object(p, 'HOME', self.home), mock.patch.object(p, 'PODMAN', str(podman)),
                    mock.patch.object(p, 'FORBID_ROOT', False), mock.patch.object(p, 'INSTALL_LOCK', False),
-                   mock.patch.object(p, 'check_filesystem', lambda: None), mock.patch.object(p, 'RESERVE', 0),
+                   mock.patch.object(p, 'check_filesystem', lambda need_free=True: None), mock.patch.object(p, 'RESERVE', 0),
                    mock.patch.dict(os.environ, {'FAKE_LOG': str(self.log), 'FAKE_FILES': str(self.files)})]
         for patch in patches:
             patch.start()
@@ -667,6 +677,12 @@ class BuildAccount(unittest.TestCase):
         self.run_account()
         proof = [' '.join(c) for c in self.calls() if 'npm ci --offline' in ' '.join(c)]
         self.assertTrue(proof and '--tmpfs /work:rw,nosuid,nodev,size=3g' in proof[0] and 'dst=/src,ro' in proof[0])
+
+    def test_cleanup_keeps_hidden_entries_it_did_not_create(self):
+        keep = self.cache / 'native/.mine'
+        keep.mkdir(parents=True)
+        self.run_account()
+        self.assertTrue(keep.exists())
 
     def test_oversized_cache_config_is_refused(self):
         (self.cache / 'cargo/config.toml').write_text('#' * (2 << 20))

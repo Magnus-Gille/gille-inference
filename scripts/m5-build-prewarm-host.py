@@ -212,6 +212,29 @@ def ort_features(source):
     return found
 
 
+def check_local_paths(source, root):
+    """Path dependencies must stay inside the workspace subtree, the only part that is sent."""
+    base = root.parent
+    for manifest in base.rglob('Cargo.toml'):
+        if manifest.is_symlink() or not manifest.is_file():
+            continue
+        data = tomllib.loads(manifest.read_text('utf8'))
+        tables = [data.get(k) for k in ('dependencies', 'dev-dependencies', 'build-dependencies')]
+        if isinstance(data.get('workspace'), dict):
+            tables.append(data['workspace'].get('dependencies'))
+        if isinstance(data.get('target'), dict):
+            for target in data['target'].values():
+                if isinstance(target, dict):
+                    tables += [target.get(k) for k in ('dependencies', 'dev-dependencies', 'build-dependencies')]
+        for table in tables:
+            for name, spec in (table or {}).items() if isinstance(table, dict) else []:
+                if isinstance(spec, dict) and isinstance(spec.get('path'), str):
+                    resolved = os.path.normpath(os.path.join(manifest.parent, spec['path']))
+                    if os.path.commonpath([resolved, str(base)]) != str(base):
+                        raise Refused(f'{manifest.relative_to(source)}: path dependency {name} lies outside the '
+                                      f'workspace {base.relative_to(source) or "."}; not supported by the prewarm.')
+
+
 def check_cargo_lock(lock):
     """Every remote package: crates.io with a checksum, or github.com pinned to a full commit."""
     data = tomllib.loads(lock.read_text('utf8'))
@@ -311,6 +334,7 @@ def check_tree(source, args):
         lock = root.parent / 'Cargo.lock'
         if not lock.is_file() or lock.is_symlink():
             raise Refused(f'No Cargo.lock at the workspace root of {manifest}; --locked would resolve new versions.')
+        check_local_paths(source, root)
         _, crates, gits = check_cargo_lock(lock)
         for crate in crates:
             key = (crate['name'], crate['version'])
@@ -635,6 +659,7 @@ def stage_git_packages(source, git, unpacked, stage):
             raise Refused(f'{source}: expected one package named {name}, found {len(found)}.')
         if re.search(r'workspace\s*=\s*true', found[0].read_text('utf8')):
             raise Refused(f'{source}: {name} inherits from its workspace; vendoring it needs a reviewed change.')
+        ensure_room(tree_size(found[0].parent))
         shutil.copytree(found[0].parent, target)
         (target / '.cargo-checksum.json').write_text('{"files":{},"package":null}')
 
@@ -821,7 +846,7 @@ if registry.is_dir():
 # Runtime copy by its archive hash, so an existing one is kept and never swapped. A new one is
 # copied under a hidden name and published with one rename. Leftovers of a killed copy go first,
 # since Cargo scans every entry of a directory source.
-for pattern in ('vendor-git/*/.*', 'native/.*'):
+for pattern in ('vendor-git/*/.*.prewarm-new', 'native/.*.prewarm-new'):
     for leftover in cache.glob(pattern):
         drop(leftover)
 entries = []
@@ -1035,14 +1060,14 @@ def load_image():
     return value['image']
 
 
-def check_filesystem():
+def check_filesystem(need_free=True):
     """Same boundary the installer enforces: a separate, capacity-bounded build filesystem."""
     if not os.path.ismount(HOME):
         raise Refused('The build home is not a separate filesystem; refusing to write the host disk.')
     usage = shutil.disk_usage(HOME)
     if usage.total > MAX_FILESYSTEM:
         raise Refused('The build filesystem is larger than 64 GiB; not the dedicated volume.')
-    if usage.free < MIN_FREE:
+    if need_free and usage.free < MIN_FREE:
         raise Refused(f'Build filesystem has {usage.free} bytes free; prewarm needs {MIN_FREE}.')
 
 
@@ -1116,7 +1141,7 @@ def build_account(args, image):
     cache = repo / 'cache'
     for path in (repo, cache, cache / 'cargo', cache / 'npm'):
         owned_dir(path)
-    check_filesystem()
+    check_filesystem(need_free=False)  # free space is checked after stale scratch is reclaimed
     handles = [hold_install_lock()] if INSTALL_LOCK else []
     if INSTALL_LOCK and load_image() != image:
         for handle in handles:
@@ -1132,6 +1157,7 @@ def build_account(args, image):
         for leftover in repo.glob('.prewarm-*'):  # from an interrupted run; private to this tool
             if leftover.is_dir() and not leftover.is_symlink():
                 remove_tree(leftover)
+        check_filesystem()
         state_path = repo / 'prewarm-state.json'
         state = load_state(state_path)
         scratch = Path(tempfile.mkdtemp(prefix='.prewarm-', dir=repo))

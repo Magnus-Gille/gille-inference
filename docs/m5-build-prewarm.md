@@ -156,7 +156,11 @@ and a leftover from a killed run is removed at the next start.
 - ONNX Runtime support reads the `dist.txt` layout of ort-sys `2.0.0-rc.12`; other versions are
   refused at `dry-run` until a reviewed change adds them.
   A container whose removal cannot be confirmed keeps the build slots held for up to five minutes
-  of retries, then stops the run with an error that asks for operator cleanup.
+  of retries, then stops the run with an error that asks for operator cleanup. The worker does not
+  yet refuse builds while such a container survives; until it does (follow-up ticket), do not
+  start builds after that error before `podman ps` as `gille-build` shows nothing.
+- Path dependencies must stay inside the named workspace subtree; a `path = "../shared"`
+  outside it is refused at `dry-run`.
 - Projects with other registries, npm workspaces or linked packages are refused. Extend the
   allowlist only through a reviewed change in this repository.
 
