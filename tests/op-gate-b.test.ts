@@ -282,11 +282,11 @@ describe("op building blocks", () => {
 
   it("finds listener pids for loopback, wildcard and tailnet origins", () => {
     const ss = [
-      'LISTEN 0 511 100.76.72.59:8080 0.0.0.0:* users:(("node",pid=11,fd=20))',
+      'LISTEN 0 511 100.64.0.10:8080 0.0.0.0:* users:(("node",pid=11,fd=20))',
       'LISTEN 0 511 0.0.0.0:8091 0.0.0.0:* users:(("llama-swap",pid=22,fd=3))',
       'LISTEN 0 511 127.0.0.1:9090 0.0.0.0:* users:(("x",pid=33,fd=3))',
     ].join("\n");
-    expect(listenerPids(ss, "http://100.76.72.59:8080")).toEqual([11]);
+    expect(listenerPids(ss, "http://100.64.0.10:8080")).toEqual([11]);
     expect(listenerPids(ss, "http://127.0.0.1:8080")).toEqual([]);
     expect(listenerPids(ss, "http://127.0.0.1:8091")).toEqual([22]);
   });
