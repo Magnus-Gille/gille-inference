@@ -548,7 +548,7 @@ describe("ask scope: rollback hazard guard (B1)", () => {
       for (const other of ["admin", "agent", "inference", "monitor"]) {
         const n = keystore.credentialInventory({ scope: other as never }).keys.length;
         expect(() => cli.cmdKeys({ positional: ["revoke"], flags: { scope: other, confirm: true } }))
-          .toThrow("keys revoke --scope only supports 'ask'; revoke other keys by alias");
+          .toThrow("keys revoke --scope only supports 'ask' and 'render'; revoke other keys by alias");
         expect(keystore.credentialInventory({ scope: other as never }).keys.length).toBe(n);
         expect(n).toBeGreaterThan(0);
       }

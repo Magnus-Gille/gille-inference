@@ -720,6 +720,21 @@ even when the marker and file hashes match.
 
 ### Rollback
 
+**Run every key command below against the live keystore.** On the isolated gateway the live DB is
+`/var/lib/gille-inference/gateway/data/eval.db`; the unit bind-mounts it over `./data` only
+inside its own namespace, so `./data/eval.db` or a stale `EVAL_DB_PATH` in an ordinary shell is a
+different database and would report "no active keys" while the live ones stay valid. Run them as
+the gateway user with the path set explicitly, from the live tree:
+
+```bash
+cd /home/magnus/home-server-eval
+sudo -u gille-gateway env EVAL_DB_PATH=/var/lib/gille-inference/gateway/data/eval.db \
+  node_modules/.bin/tsx src/homeserver/cli.ts keys inventory --scope render
+```
+
+Before revoking, the dry-run must list the keys you know exist (for example `krutrok-render`); if
+it lists none, stop: you are on the wrong database. Prefix each command below the same way.
+
 **Mandatory before rolling back below the `ask`-scope version (INFER-450).** A gateway build
 without the `ask` scope reads a stored owner `ask` row as owner `inference`, silently re-enabling
 `ask.files` and ordinary `/v1` inference for that key. Revoke every `ask` key first and verify:
@@ -730,10 +745,23 @@ npx tsx src/homeserver/cli.ts keys revoke --scope ask --confirm   # one transact
 npx tsx src/homeserver/cli.ts keys inventory --scope ask          # must show no active keys
 ```
 
+**Also mandatory before rolling back below the `render`-scope version (INFER-562).** An older
+build reads a stored `render` row as guest `inference`, giving that key ordinary inference access.
+Revoke every `render` key first and verify, the same way. Then run
+`sudo bash deploy/krutrok-render/install.sh gateway-lane off` before deploying the older build (a
+source redeploy does not remove that systemd drop-in), and after its restart check that
+`service-isolation.sh verify --service gateway` passes:
+
+```bash
+npx tsx src/homeserver/cli.ts keys revoke --scope render             # dry-run
+npx tsx src/homeserver/cli.ts keys revoke --scope render --confirm
+npx tsx src/homeserver/cli.ts keys inventory --scope render          # must show no active keys
+```
+
 Rollback floor: the first release containing the `ask` scope (the merge of the INFER-450 PR).
 Rolling back to any earlier revision requires this step. Revoked aliases stay reserved (see the
 alias note in `src/homeserver/README.md`), so after rolling forward again mint the replacement
-under a NEW alias. `keys revoke --scope` accepts only `ask`; revoke other keys by alias.
+under a NEW alias. `keys revoke --scope` accepts only `ask` and `render`; revoke other keys by alias.
 
 The unit is not a git checkout, so "rollback" means **redeploy a known-good commit**, not
 `git revert` on the box:

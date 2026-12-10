@@ -5,9 +5,11 @@
  * Credentials are resolved internally from macOS Keychain or protected Linux profile files.
  * This command has no key/token/environment/argv or profile-config credential input.
  */
-import { readFileSync } from "node:fs";
+import { accessSync, constants, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
   M5_ASK_TIMEOUT_MS_DEFAULT,
   M5_ASK_TIMEOUT_MS_MAX,
@@ -306,6 +308,43 @@ function selectedProfile(config, profile) {
   return validateProfileConfig(raw);
 }
 
+// The trusted receipt must not share a path with anything a job can write back: pulled
+// artifacts land inside the worktree, so the receipt goes outside it.
+function validatedReceiptPath(receipt, cwd) {
+  if (receipt.split(/[\\/]/).includes("..")) {
+    throw new M5ClientError("invalid_args", "--receipt may not contain '..' segments.");
+  }
+  const top = spawnSync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], {
+    encoding: "utf8", env: { PATH: "/usr/bin:/bin:/opt/homebrew/bin", LANG: "C.UTF-8" },
+  });
+  let root; let parent;
+  try {
+    if (top.status !== 0) throw new Error("not a worktree");
+    root = statSync(top.stdout.trim());
+    parent = realpathSync(dirname(resolve(cwd, receipt)));
+  } catch {
+    throw new M5ClientError("invalid_args", "--receipt needs an existing directory and a git worktree.");
+  }
+  // Compare by filesystem identity, not spelling: case-insensitive volumes accept other
+  // spellings of the same directory.
+  for (let dir = parent; ; dir = dirname(dir)) {
+    const info = statSync(dir);
+    if (info.dev === root.dev && info.ino === root.ino) {
+      throw new M5ClientError("invalid_args", "--receipt must name a file outside the worktree being built.");
+    }
+    if (dirname(dir) === dir) break;
+  }
+  const destination = join(parent, basename(receipt));
+  // Checked before the job is sent (lstat: a dangling link counts as existing), so a stale
+  // receipt never costs a fixture run; the final write still uses exclusive creation.
+  let taken = true;
+  try { lstatSync(destination); } catch (error) { taken = error?.code !== "ENOENT"; }
+  if (taken) throw new M5ClientError("invalid_args", "--receipt names an existing file; choose a new path.");
+  try { accessSync(parent, constants.W_OK); }
+  catch { throw new M5ClientError("invalid_args", "--receipt directory is not writable."); }
+  return destination;
+}
+
 export async function main(
   argv,
   {
@@ -333,7 +372,14 @@ export async function main(
         return 0;
       }
       const parsed = parseBuildArgs(argv.slice(1));
-      const result = await buildRunner({ ...parsed, stdout: output, stderr: error });
+      const { receipt, ...request } = parsed;
+      const destination = receipt === undefined ? undefined : validatedReceiptPath(receipt, cwd ?? process.cwd());
+      const result = await buildRunner({ ...request, stdout: output, stderr: error });
+      // Worker-verified fixture digests go to their own local file, never mixed with job output.
+      // Written only after a protocol-complete run; an existing file is never overwritten.
+      if (destination !== undefined) {
+        await writeFile(destination, `${JSON.stringify({ exit_code: result.exit_code, fixtures: result.fixtures })}\n`, { flag: "wx", mode: 0o644 });
+      }
       return result.exit_code;
     }
     const {

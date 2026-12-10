@@ -96,7 +96,7 @@ tsx src/homeserver/cli.ts keys mint --alias claude-agent --tier owner --scope ag
 tsx src/homeserver/cli.ts keys mint --alias guest1 --tier guest --models qwen3-coder --rpm 30 --daily 200000
 tsx src/homeserver/cli.ts keys list
 tsx src/homeserver/cli.ts keys revoke --alias guest1
-tsx src/homeserver/cli.ts keys revoke --scope ask [--confirm]   # bulk, `ask` ONLY (rollback guard); dry-run unless --confirm. Mandatory before rolling back below the ask-scope version
+tsx src/homeserver/cli.ts keys revoke --scope ask [--confirm]   # bulk, `ask` or `render` ONLY (rollback guard); dry-run unless --confirm. Mandatory before rolling back below the ask-scope version (and `--scope render` below the render-scope version)
 tsx src/homeserver/cli.ts keys inventory --scope ask
 
 # Legacy credential cleanup (INFER-152): counts-only static-key view, per-key worksheet, and
@@ -202,7 +202,12 @@ NODE_OPTIONS=--no-deprecation tsx src/homeserver/cli.ts \
 | `POST /admin/models/load` | **admin** | `{modelKey, contextLength?, parallel?, gpu?, ttlSeconds?}`. |
 | `POST /admin/models/unload` | **admin** | `{modelKey?}` (omit to unload all). |
 | `POST /admin/models/download` | **admin** | `{modelKey, wait?}`. |
-| `POST /admin/keys` | **admin** | Mint a key (`scope`: `admin|agent|ask|inference|monitor`; `ask` is owner-only): `{alias, tier, scope?, modelAllowList?, rpm?, tpm?, dailyTokenBudget?, maxParallel?, creditLimit?, ttlSeconds?}` → `201 {plaintextKey, record}` (plaintext returned **only here**). New keys are lifetime-bounded and least-scope by default: owner→`agent`, guest→`inference`; admin must be explicit. Guest keys may carry only `inference` or read-only `monitor`. |
+| `POST /admin/keys` | **admin** | Mint a key (`scope`: `admin|agent|ask|inference|monitor|render`; `ask` is owner-only): `{alias, tier, scope?, modelAllowList?, rpm?, tpm?, dailyTokenBudget?, maxParallel?, creditLimit?, ttlSeconds?}` → `201 {plaintextKey, record}` (plaintext returned **only here**). New keys are lifetime-bounded and least-scope by default: owner→`agent`, guest→`inference`; admin must be explicit. Guest keys may carry only `inference`, read-only `monitor` or `render`. |
+| `POST /v1/render/jobs` | **render** (or admin) | INFER-562 krutrok render lane. `{spec, patch?}` → `202 {id, state:"queued"}`. Writes the patch, then the spec, exclusively into the runner queue (`$HOMESERVER_RENDER_STATE_DIR/incoming`); the runner re-validates everything. The id carries a tag of the submitting key. `413` over the spec/patch caps, `429` when the queue is full, `503` when the lane is off or the runner is not installed. |
+| `GET /v1/render/jobs/{id}` | **render** (own jobs) or admin | Status JSON written by the runner, or `{id, state:"queued"}`. Another key's job is `404`. |
+| `GET /v1/render/jobs/{id}/log?offset=N` | **render** (own jobs) or admin | Up to 1 MiB of the job log from byte N as `text/plain`, next offset in `X-Log-Next-Offset`. Job output is untrusted. |
+| `POST /v1/render/jobs/{id}/cancel` | **render** (own jobs) or admin | Creates the runner's cancel marker exclusively → `202`; `409` once the job has ended. |
+| `GET /v1/render/jobs/{id}/result` | **render** (own jobs) or admin | The result tar (`application/x-tar`), only when the status is done/failed and names the tar's exact size. |
 | `GET /admin/keys` | **admin** | List keys as `ApiKeyPublic` (no hashes). |
 | `POST /admin/keys/systemone-grants` | **admin** | Atomically grant a reviewed System One model to an exact set of active minted keys: `{model:"<decision-model-id>",aliases:["..."]}` → `200 {model,changed,unchanged}`. Missing, expired, revoked, or duplicate aliases reject the entire batch. Existing plaintext, hashes, ordinary model access, quotas, credits, expiry, and counters stay intact. Legacy static environment keys have no keystore row and are outside this operation. |
 | `POST /admin/keys/embedding-grants` | **admin** | Atomically grant `embeddinggemma-2` to an exact set of active minted guest/inference customer keys: `{model:"embeddinggemma-2",aliases:["..."]}` → `200 {model,changed,unchanged}`. Also works for open chat allow-lists without widening chat access. Missing, expired, revoked, duplicate, or non-customer aliases reject the entire batch; credentials, ordinary model access, quotas and credits remain intact. |
@@ -1382,6 +1387,11 @@ a removed serving adapter.
 
 ```
 LMSTUDIO_BASE_URL=http://127.0.0.1:1234/v1   # legacy name for the OpenAI-compatible upstream base; llama-swap origin strips /v1
+HOMESERVER_RENDER_JOBS=off                    # INFER-562 krutrok render lane: "on" serves /v1/render/jobs* to render-scoped keys. Needs the runner and `install.sh gateway-lane on` (docs/krutrok-on-m5.md).
+HOMESERVER_RENDER_STATE_DIR=/var/lib/krutrok-render  # The runner's state directory (queue in incoming/, results in jobs/).
+HOMESERVER_RENDER_MAX_QUEUE=20                # Queued specs accepted at once (the runner's MAX_QUEUE).
+HOMESERVER_RENDER_SPEC_MAX_BYTES=262144       # Keep equal to the runner's SPEC_MAX.
+HOMESERVER_RENDER_PATCH_MAX_BYTES=16777216    # At most the runner's PATCH_MAX.
 HOMESERVER_BACKEND=llamaswap                  # Optional: llama-swap is the only model-admin backend; explicit lmstudio fails startup
 LLAMASWAP_BASE_URL=                          # Optional model-admin origin override; otherwise derived from LMSTUDIO_BASE_URL
 HOMESERVER_USE_ROUTING_TABLE=off              # "on" → orchestrator uses docs/m5-routing.json (routing-table.ts) to pick the model per task type + escalate gap types (sql) to frontier. Default "off" (loaded-model + ledger). Explicit task.modelId always wins. llama-swap hot-swaps the routed model in. Owner-tier /delegate path only.

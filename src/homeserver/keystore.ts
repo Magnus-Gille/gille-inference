@@ -25,11 +25,13 @@ export type Tier = "owner" | "guest";
  * - inference: ordinary inference surfaces only
  * - ask: owner-tier MCP `ask` (plus its read-only helpers) and preflight reads, nothing else;
  *   enforced as a closed route allow-list in the gateway (INFER-450)
+ * - render: the krutrok render-job lane (/v1/render/jobs*) and GET /healthz, nothing else; a
+ *   closed route allow-list in the gateway (INFER-562). Allowed on guest and owner keys.
  *
  * Existing rows predate this column. A null stored scope is interpreted as the
  * legacy-compatible default for its tier (owner→admin, guest→inference).
  */
-export type KeyScope = "admin" | "agent" | "ask" | "inference" | "monitor";
+export type KeyScope = "admin" | "agent" | "ask" | "inference" | "monitor" | "render";
 
 /**
  * Maximum lifetime for newly minted credentials. Existing rows with no expiry remain readable so
@@ -41,6 +43,7 @@ export const MAX_KEY_LIFETIME_SECONDS: Readonly<Record<KeyScope, number>> = Obje
   ask: 90 * 24 * 60 * 60,
   inference: 365 * 24 * 60 * 60,
   monitor: 365 * 24 * 60 * 60,
+  render: 90 * 24 * 60 * 60,
 });
 
 export interface ApiKeyRecord {
@@ -142,7 +145,7 @@ export class InvalidScopeError extends Error {
   constructor(public tier: Tier, public scope: KeyScope) {
     super(
       `tier '${tier}' cannot carry '${scope}' scope`
-      + (tier === "guest" ? "; use scope 'inference' or 'monitor' for guest keys" : "")
+      + (tier === "guest" ? "; use scope 'inference', 'monitor' or 'render' for guest keys" : "")
     );
     this.name = "InvalidScopeError";
   }
@@ -192,7 +195,7 @@ function legacyScopeForTier(tier: Tier): KeyScope {
 
 function storedScope(tier: Tier, value: string | null): KeyScope {
   if (value === null) return legacyScopeForTier(tier);
-  if (value === "inference" || value === "monitor") return value;
+  if (value === "inference" || value === "monitor" || value === "render") return value;
   if (tier === "owner" && (value === "admin" || value === "agent" || value === "ask")) return value;
   // A malformed or tier-incompatible stored value must not expand authority.
   return "inference";
@@ -447,7 +450,7 @@ function mintKeyAt(opts: MintOptions, defaults: KeyDefaults, now: Date): MintRes
   assertNonNegativeInt("maxParallel", opts.maxParallel);
   assertNonNegativeInt("ttlSeconds", opts.ttlSeconds);
   const scope = opts.scope ?? defaultScopeForTier(opts.tier);
-  if (opts.tier === "guest" && scope !== "inference" && scope !== "monitor") {
+  if (opts.tier === "guest" && scope !== "inference" && scope !== "monitor" && scope !== "render") {
     throw new InvalidScopeError(opts.tier, scope);
   }
   const ttlSeconds = opts.ttlSeconds ?? MAX_KEY_LIFETIME_SECONDS[scope];
@@ -1397,13 +1400,16 @@ export function buildCredentialPlan(report: CredentialInventoryReport): Credenti
  * only for OWNER-tier keys (see {@link restrictKey}). `monitor` (read-only observer routes that
  * `agent`, `inference` and `ask` cannot read) is incomparable with them, and `monitor` reaches
  * none of `ask`'s routes, so `→monitor` is only a narrowing from `admin`, and `monitor→ask` is not.
+ * `render` (INFER-562: the render-job lane plus /healthz) is reached otherwise only by `admin`, so
+ * `→render` is only a narrowing from `admin`.
  */
 export const NARROWER_SCOPES: Readonly<Record<KeyScope, readonly KeyScope[]>> = Object.freeze({
-  admin: Object.freeze(["agent", "ask", "inference", "monitor"] as KeyScope[]),
+  admin: Object.freeze(["agent", "ask", "inference", "monitor", "render"] as KeyScope[]),
   agent: Object.freeze(["ask", "inference"] as KeyScope[]),
   ask: Object.freeze([] as KeyScope[]),
   inference: Object.freeze(["ask"] as KeyScope[]),
   monitor: Object.freeze([] as KeyScope[]),
+  render: Object.freeze([] as KeyScope[]),
 });
 
 export function isScopeNarrowing(from: KeyScope, to: KeyScope): boolean {

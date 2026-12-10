@@ -1,3 +1,4 @@
+import { loadRenderJobsConfig, type RenderJobsConfig } from "./render-jobs.js";
 import { parseGpuModelGttMinBytes, parseGpuUnattributedBaselineBytes } from "./gpu-attribution.js";
 import { loadEnv } from "../env.js";
 import { loadOAuthConfig, type OAuthConfig } from "./oauth-config.js";
@@ -453,6 +454,8 @@ export interface HomeserverConfig {
   trustedProxies: string[];
   /** OAuth 2.1 layer for POST /mcp (INFER-518). Off unless HOMESERVER_OAUTH=on. */
   oauth: OAuthConfig;
+  /** krutrok render-job lane (INFER-562). Off unless HOMESERVER_RENDER_JOBS=on. */
+  renderJobs: RenderJobsConfig;
   /**
    * Model ids whose recurrent (SSM-style) memory is corrupted by an ABRUPT mid-stream disconnect
    * (the Qwen3-Next "?????" degeneration). On such a disconnect the gateway fire-and-forget unloads
@@ -1011,6 +1014,7 @@ export function loadConfig(): HomeserverConfig {
       (process.env["HOMESERVER_ACCESS_LOG_HEALTHZ"] ?? "off") === "on" ? "on" : "off",
     redeemRpm: envNum("HOMESERVER_REDEEM_RPM", 10),
     oauth: loadOAuthConfig(process.env),
+    renderJobs: loadRenderJobsConfig(process.env),
     publicWindowMs: envNum("HOMESERVER_PUBLIC_WINDOW_MS", 600_000),
     feedbackRpm: envNum("HOMESERVER_FEEDBACK_RPM", 5),
     trustedProxies:

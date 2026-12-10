@@ -8,6 +8,7 @@ All stdout is version-1 NDJSON; infrastructure failures are distinct from tests.
 import base64
 import contextlib
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -38,10 +39,32 @@ MINIMUM_FREE_BYTES = 1024 ** 3
 WARNING_FREE_BYTES = 8 * 1024 ** 3
 MAX_CAPACITY_VALUE = (1 << 53) - 1
 MAX_FILESYSTEM_BYTES = 64 * 1024 ** 3
+# Owner-imported, read-only public inputs (INFER-571). Only root writes this tree, through
+# scripts/import-m5-build-fixture.py; the build account and its containers can only read it.
+FIXTURE_ROOT = Path('/var/lib/gille-build-fixtures')
+MAX_FIXTURES = 4
+MAX_FIXTURE_FILE = 160 * 1024 * 1024
+# Adding or changing a fixture is a reviewed code change: every file is pinned here.
+FIXTURES = {
+    'sou40-v1': {
+        'SoU40.mp3': '2cba7817151c53038413bfd8eb502374720685b6d2f0deb3a0c0ab93b0c5ace6',
+        'SoU40.wav': '8ea81aa242e3161abf862028760a87f715e91fa9c00ea014396cb11772b70065',
+        'SoU40.rttm': 'cd82b9781d33b390ba3bfed5503ae3529aa0d24c2dc04f6cfb86bb219e527370',
+        'kb-whisper-base-q5_0.bin': 'aead29b356bca8840e72a8dc2286e2d69e6702639751a1e60cb3c8eacefec546',
+        'pyannote-segmentation-3.0.onnx': '220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079',
+        'wespeaker-resnet34-lm.onnx': '7bb2f06e9df17cdf1ef14ee8a15ab08ed28e8d0ef5054ee135741560df2ec068',
+        'eval_der.py': '2c24fa439f71a8988e4f6755b775a8880a1c9d7997eea59705cabb6edee611ee',
+    },
+}
 
 
 class BuildError(Exception):
     """Only static, content-free diagnostics may be emitted to the caller."""
+
+    def __init__(self, message, diagnostic_code=None):
+        super().__init__(message)
+        # Allowlisted machine-readable cause; the client maps it to its own fixed sentence.
+        self.diagnostic_code = diagnostic_code
 
 
 def safe_path(value):
@@ -57,7 +80,8 @@ def safe_path(value):
 
 def validate_request(value):
     if not isinstance(value, dict) or set(value) - {
-        'version', 'repo_id', 'worktree_id', 'command', 'toolchain', 'pull', 'archive_bytes'
+        'version', 'repo_id', 'worktree_id', 'command', 'toolchain', 'pull', 'archive_bytes',
+        'fixtures'
     }:
         raise BuildError('Invalid build protocol header.')
     if value.get('version') != 1 or isinstance(value.get('version'), bool):
@@ -85,6 +109,14 @@ def validate_request(value):
         raise BuildError('Invalid artifact selection.')
     for path in pulls:
         safe_path(path)
+    fixtures = value.get('fixtures', [])
+    if (not isinstance(fixtures, list) or not fixtures and 'fixtures' in value
+            or len(fixtures) > MAX_FIXTURES
+            or any(not isinstance(f, str) for f in fixtures)
+            or len(set(fixtures)) != len(fixtures)):
+        raise BuildError('Duplicate or excessive fixture selection.')
+    if any(f not in FIXTURES for f in fixtures):
+        raise BuildError('Unknown fixture ID.', 'build_fixture_unknown')
     length = value.get('archive_bytes')
     if type(length) is not int or not 0 < length <= MAX_ARCHIVE:
         raise BuildError('Snapshot exceeds the 128 MiB transfer limit.')
@@ -166,6 +198,182 @@ def read_artifact(root, relative):
         raise BuildError('Selected artifact missing or unsafe.') from exc
     finally:
         os.close(current)
+
+
+def fixture_file_digest(directory, name, owner):
+    """Hash one pinned fixture file through its descriptor; refuse links and writable modes."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, 'rb') as source:
+        before = os.fstat(source.fileno())
+        if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                or (owner is not None and before.st_uid != owner) or before.st_mode & 0o022
+                or not 0 < before.st_size <= MAX_FIXTURE_FILE):
+            raise BuildError('Fixture file must be a single-link, owner-controlled, bounded regular file.',
+                             'build_fixture_unavailable')
+        checksum = hashlib.sha256()
+        unread = before.st_size
+        while unread:
+            block = source.read(min(unread, 1024 * 1024))
+            if not block:
+                raise BuildError('Fixture file changed during verification.')
+            checksum.update(block)
+            unread -= len(block)
+        after = os.fstat(source.fileno())
+        if source.read(1) or (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise BuildError('Fixture file changed during verification.')
+        return checksum.hexdigest()
+
+
+def owner_directory(path, owner, parent=None):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    info = os.fstat(fd)
+    if info.st_uid != owner or info.st_mode & 0o022:
+        os.close(fd)
+        raise BuildError('Fixture directory must be owner-controlled and not group/world-writable.',
+                         'build_fixture_unavailable')
+    return fd
+
+
+def verify_fixture(fixture_id, root=None, owner=0, directory_name=None):
+    """Return the pinned digests of an installed fixture, or refuse it as a whole."""
+    manifest = FIXTURES.get(fixture_id)
+    if manifest is None:
+        raise BuildError('Unknown fixture.')
+    try:
+        base = owner_directory(str(root or FIXTURE_ROOT), owner)
+        try:
+            directory = owner_directory(directory_name or fixture_id, owner, base)
+            try:
+                if sorted(os.listdir(directory)) != sorted(manifest):
+                    raise BuildError('Fixture directory does not hold exactly its pinned files.',
+                                     'build_fixture_unavailable')
+                digests = {name: fixture_file_digest(directory, name, owner) for name in sorted(manifest)}
+            finally:
+                os.close(directory)
+        finally:
+            os.close(base)
+    except OSError as exc:
+        raise BuildError('Fixture missing or unsafe; ask the owner to import it.',
+                         'build_fixture_unavailable') from exc
+    if digests != manifest:
+        raise BuildError('Fixture does not match its pinned SHA-256 digests.', 'build_fixture_unavailable')
+    return digests
+
+
+@contextlib.contextmanager
+def fixture_lock(state, fixtures):
+    """Fixture jobs are benchmarks: run at most one at a time on the shared host."""
+    if not fixtures:
+        yield None
+        return
+    handle = os.open(state / 'fixture-job.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise BuildError('Another fixture job is running; retry after it finishes.',
+                             'build_fixture_busy') from exc
+        yield handle
+    finally:
+        os.close(handle)
+
+
+FIXTURE_ACTIVE = 'fixture-active'
+
+
+def fixture_lock_held(locks):
+    """True while any process (a live fixture worker or its launcher) holds the fixture lock."""
+    try:
+        handle = os.open(locks / 'fixture-job.lock', os.O_RDWR | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(handle)  # also drops a probe lock that was taken
+    return False
+
+
+def fixture_marker_tree(locks):
+    """The worktree named by an unresolved fixture marker, if any (cleanup never touches it)."""
+    try:
+        recorded = (locks / FIXTURE_ACTIVE).read_text()[:256]
+    except FileNotFoundError:
+        return None
+    return recorded.partition(' ')[2] or '*'
+PROC = Path('/proc')
+
+
+def launcher_alive(name):
+    """True while any process of this account still carries the container name in its argv.
+
+    A worker killed while `podman run` starts leaves a detached launcher that can still
+    register the container. While it lives, an absent container proves nothing; once no
+    process names it and podman reports no container, none can appear.
+    """
+    marker = name.encode()
+    uid = os.getuid()
+    try:
+        entries = list(PROC.iterdir())
+    except OSError as exc:
+        raise BuildError('Cannot confirm the previous fixture launch has ended; retry later.',
+                         'build_fixture_busy') from exc
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            if entry.stat().st_uid != uid:
+                continue
+            argv = (entry / 'cmdline').read_bytes().split(b'\0')
+        except OSError:
+            continue  # exited meanwhile
+        if marker in argv:
+            return True
+    return False
+
+
+def check_fixture_residue(config, locks, worktree_id=None):
+    """Refuse a fixture job while an earlier one's container is not confirmed gone.
+
+    The fixture lock dies with its worker, but a container whose removal failed or was never
+    confirmed can keep running. Its server-generated name and worktree stay recorded until
+    podman reports that it no longer exists. With worktree_id (a plain build), only a residue
+    in that same worktree refuses, and the marker is left for the next fixture job to clear.
+    """
+    marker = locks / FIXTURE_ACTIVE
+    try:
+        fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return
+    with os.fdopen(fd) as handle:
+        recorded = handle.read(256)
+    name, _, owner_tree = recorded.partition(' ')
+    if (not re.fullmatch('m5-build-[a-f0-9]{32}', name)
+            or not re.fullmatch('[a-f0-9]{64}', owner_tree)):
+        raise BuildError('Fixture job state is unsafe; ask the owner to check the builder.',
+                         'build_fixture_busy')
+    if worktree_id is not None and owner_tree != worktree_id:
+        return
+    # Order matters: first prove no launcher can still create the container (none holds the
+    # inherited fixture lock, none names it), then that the container is absent. The reverse
+    # leaves a window where it registers between the checks. A fixture job already holds the
+    # lock itself, so only a plain build probes it.
+    busy = (worktree_id is not None and fixture_lock_held(locks)) or launcher_alive(name)
+    if not busy:
+        try:
+            exists = subprocess.run([config['podman'], 'container', 'exists', name], env=runtime_environment(),
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+            busy = exists.returncode != 1
+        except (subprocess.SubprocessError, OSError):
+            busy = True  # unprovable is busy: keep the marker, protect only its worktree
+    if busy:
+        raise BuildError('A previous fixture job is not yet confirmed stopped; retry later.',
+                         'build_fixture_busy')
+    if worktree_id is None:
+        marker.unlink()
 
 
 @contextlib.contextmanager
@@ -286,6 +494,9 @@ def container_command(config, repo, name, request):
             '--mount', 'type=bind,src=' + str(workspace) + ',dst=/workspace,rw',
             '--mount', 'type=bind,src=' + str(target) + ',dst=/target,rw',
             '--mount', 'type=bind,src=' + str(cache) + ',dst=/cache,rw',
+            *[arg for fixture in request.get('fixtures', []) for arg in (
+                '--mount', 'type=bind,src=' + str(FIXTURE_ROOT / fixture)
+                + ',dst=/fixtures/' + fixture + ',ro=true')],
             '--env', 'HOME=/tmp/home', '--env', 'CARGO_HOME=/cache/cargo',
             '--env', 'CARGO_TARGET_DIR=/target', '--env', 'CARGO_NET_OFFLINE=true',
             '--env', 'RUSTUP_AUTO_INSTALL=0', '--env', 'RUSTC_WRAPPER=sccache',
@@ -348,7 +559,7 @@ def client_gone():
     return bool(channel.poll(0))
 
 
-def run_container(config, repo, request):
+def run_container(config, repo, request, name=None, hold_fd=None):
     env = runtime_environment()
     result = subprocess.run([config['podman'], 'info', '--format=json'], env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
@@ -358,14 +569,17 @@ def run_container(config, repo, request):
         validate_runtime_info(json.loads(result.stdout))
     except ValueError as exc:
         raise BuildError('Invalid Podman runtime evidence.') from exc
-    name = 'm5-build-' + uuid.uuid4().hex
+    name = name or 'm5-build-' + uuid.uuid4().hex
     started = time.monotonic()
     count = 0
     process = None
     try:
+        # A fixture job's lock descriptor is inherited by the launcher (from fork through exec
+        # and for podman's whole life), so the flock outlives a killed worker until the launch
+        # has ended: no later fixture job is admitted while this one can still start.
         process = subprocess.Popen(container_command(config, repo, name, request), env=env,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   start_new_session=True)
+                                   start_new_session=True, pass_fds=() if hold_fd is None else (hold_fd,))
         with selectors.DefaultSelector() as streams:
             streams.register(process.stdout, selectors.EVENT_READ, 'stdout')
             streams.register(process.stderr, selectors.EVENT_READ, 'stderr')
@@ -424,11 +638,23 @@ def remove_tree(path):
         shutil.rmtree(path)
 
 
-def cleanup_stale(state, age=14 * 86400, target_age=7 * 86400):
+def reconcile_fixture_marker(config, locks):
+    """Clear a fixture marker whose container is proven gone, so cleanup can reclaim its tree."""
+    if config is None or not (locks / FIXTURE_ACTIVE).exists():
+        return
+    try:
+        with fixture_lock(locks, ['reconcile']):
+            check_fixture_residue(config, locks)
+    except BuildError:
+        pass  # still busy or unprovable: the marked tree stays protected
+
+
+def cleanup_stale(state, age=14 * 86400, target_age=7 * 86400, config=None):
     """Reclaim idle targets after 7 days, whole trees after 14; keep caches/locks."""
     repos = state / 'repos'
     if not repos.exists():
         return
+    reconcile_fixture_marker(config, state / 'locks')
     now = time.time()
     for repo in repos.iterdir():
         if not re.fullmatch('[a-f0-9]{64}', repo.name) or repo.is_symlink():
@@ -446,6 +672,10 @@ def cleanup_stale(state, age=14 * 86400, target_age=7 * 86400):
                 continue
             try:
                 with job_locks(state / 'locks', tree.name):
+                    # A fixture container whose end is unconfirmed may still mount this tree.
+                    # The next fixture job clears the marker once it proves the container gone.
+                    if fixture_marker_tree(state / 'locks') in (tree.name, '*'):
+                        continue
                     idle = now - stamp.stat().st_mtime
                     if idle >= age:
                         remove_tree(tree)
@@ -459,8 +689,20 @@ def cleanup_stale(state, age=14 * 86400, target_age=7 * 86400):
 
 def execute(request, payload, config):
     state = private_directory(ROOT / 'state')
-    cleanup_stale(state)
-    with job_locks(state / 'locks', request['worktree_id']):
+    cleanup_stale(state, config=config)
+    with job_locks(state / 'locks', request['worktree_id']), \
+            fixture_lock(state / 'locks', request.get('fixtures', [])) as fixture_fd:
+        # Verified after the locks and before the container: the files are root-owned, so the
+        # build account cannot change them between this check and the read-only mount.
+        container_name = None
+        if not request.get('fixtures'):
+            # A surviving fixture container may still use this worktree's source and target.
+            check_fixture_residue(config, state / 'locks', request['worktree_id'])
+        else:
+            check_fixture_residue(config, state / 'locks')
+            for fixture in request['fixtures']:
+                emit('fixture', id=fixture, sha256=verify_fixture(fixture))
+            container_name = 'm5-build-' + uuid.uuid4().hex
         repo = private_directory(private_directory(state / 'repos') / request['repo_id'])
         trees = private_directory(repo / 'worktrees')
         tree = private_directory(trees / request['worktree_id'])
@@ -473,7 +715,22 @@ def execute(request, payload, config):
             extract_snapshot(payload, staging)
             remove_tree(tree / 'source')
             staging.rename(tree / 'source')
-            code = run_container(config, repo, request)
+            if container_name is None:
+                code = run_container(config, repo, request)
+            else:
+                marker = state / 'locks' / FIXTURE_ACTIVE
+                pending = state / 'locks' / (FIXTURE_ACTIVE + '.new')
+                fd = os.open(pending, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, 'w') as handle:
+                    handle.write(container_name + ' ' + request['worktree_id'])
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                # Published whole, under the fixture lock, before the launch.
+                os.rename(pending, marker)
+                # run_container removes the container in its finally and raises if removal is not
+                # confirmed; only a confirmed removal clears the marker.
+                code = run_container(config, repo, request, name=container_name, hold_fd=fixture_fd)
+                marker.unlink()
             # Container is stopped before inspecting outputs; fd-relative opens
             # still refuse links left by an untrusted build script.
             total = 0
@@ -521,6 +778,8 @@ def main():
             capacity = observe_capacity()
             if capacity['total_bytes'] > MAX_FILESYSTEM_BYTES:
                 raise BuildError('Build filesystem must be at most 64 GiB.')
+            # The timer unit hides /run/user (ProtectHome), so podman cannot answer from here:
+            # it only skips marked worktrees. Build starts reconcile markers with podman.
             cleanup_stale(private_directory(ROOT / 'state'))
             return 0
         if sys.argv[1:]:
@@ -549,7 +808,10 @@ def main():
         emit('exit', code=code)
         return code
     except BuildError as exc:
-        emit('error', message=str(exc), code=125)
+        if exc.diagnostic_code:
+            emit('error', message=str(exc), code=125, diagnostic_code=exc.diagnostic_code)
+        else:
+            emit('error', message=str(exc), code=125)
         return 125
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         # Preserve a content-free failure class, not stdout/stderr/path/env data.

@@ -21,7 +21,7 @@ Per **ADR-004** (`docs/adr-004-m5-routing-ownership.md`): Hugin owns *macro*-rou
 | Both first-class variables | Requires `M5_OPENAI_BASE_URL=$M5_GATEWAY_URL/v1`. |
 | Empty, path/query/fragment gateway, non-HTTP(S) gateway, or an inconsistent pair | Fails closed before reading or emitting the bearer token. |
 - **Bind / authentication:** a keyless gateway may bind loopback for local setup, but every protected route always requires a valid bearer credential, including when the keystore is empty or the last key is revoked or expires. A non-loopback bind still fails startup with no configured or minted key. Mint the first credential directly through the local CLI; new owner keys default to `agent`, so pass `--scope admin` when HTTP operator routes are required. There is no anonymous HTTP bootstrap route.
-- **Content type:** `application/json` for all bodies and responses (except `/v1/chat/completions` streaming, which is `text/event-stream`).
+- **Content type:** `application/json` for all bodies and responses (except `/v1/chat/completions` streaming, which is `text/event-stream`, and the render lane's `GET /v1/render/jobs/{id}/log` (`text/plain`) and `GET /v1/render/jobs/{id}/result` (`application/x-tar`)).
 
 ## Auth model
 
@@ -37,6 +37,7 @@ privacy/admission tier, route scope, and model allow-list:
 | Scope | `ask` | Owner tier only (INFER-450). MCP `ask` and `ask_batch` plus the read-only helpers `list_models`, `model_status`, `tokenize`; and the preflight reads `GET /portal/me`, `GET /portal/capture-policy`, `GET /v1/models`, `GET /healthz`. Enforced as a closed route allow-list (every other route, including `/v1/chat/completions`, returns `403 route_not_allowed`), and per MCP tool: `tools/list` omits, and `tools/call` answers the unknown-tool error for, `code_loop_*` and `record_adoption_evidence`; `ask.files` is rejected and not advertised unless the operator granted that exact key file roots with `keys files` (INFER-524; the roots only narrow `HOMESERVER_BLIND_CONTEXT_ROOTS`, and rotation drops the grant); `ask_batch` (INFER-525) is available because every task runs through `ask`; the asynchronous job tools `submit_batch`, `job_status`, `job_result`, `job_cancel` and `list_jobs` (INFER-573) are available on the same grounds, each job bound to the exact submitting key or OAuth grant; no execution-feedback handle. Intended for an unprivileged on-box agent account. `ask` keys are owner tier: prompts enter the owner content log and get owner-priority admission, so always mint them with `--models` and credit/quota limits. A gateway older than this scope reads the stored value as owner `inference`; run `keys revoke --scope ask --confirm` before any rollback below this version. |
 | Scope | `inference` | Ordinary inference only. Legacy guest-key default. |
 | Scope | `monitor` | Read-only `GET /healthz`, `/models*`, `/metrics`, `/ledger*`, and `/ops/summary`; no inference or mutation. |
+| Scope | `render` | Guest or owner (INFER-562). The krutrok render lane only: `POST /v1/render/jobs`, `GET /v1/render/jobs/{id}`, `GET …/log?offset=N`, `POST …/cancel`, `GET …/result`, plus `GET /healthz`. Closed route allow-list: every other route, including `/portal/*`, `/v1/models` and `/mcp`, returns `403 route_not_allowed`. A key sees only the jobs it submitted. Off unless `HOMESERVER_RENDER_JOBS=on`. A gateway older than this scope reads the stored value as `inference`; run `keys revoke --scope render --confirm` against the live keystore before any rollback below this version (deploy/README.md "Rollback"). API: `src/homeserver/README.md`. |
 
 Tier does not imply admin authority. New owner credentials default to `agent`; admin must be
 explicit. New credentials are lifetime-bounded (admin 30 days, agent and ask 90 days, inference/monitor
@@ -142,7 +143,7 @@ check one of these before sending Restricted content; the m5 client and stdio br
 automatically. This is a per-call capability advertisement; the effective-capture policy is below.
 
 **Effective capture preflight (`GET /portal/capture-policy`, INFER-344).** Authenticated, read-only,
-`Cache-Control: no-store`, content-free, and available to every scope except `monitor` (including
+`Cache-Control: no-store`, content-free, and available to every scope except `monitor` and `render` (including
 the closed `ask` allow-list). It reports what the gateway would persist for the *calling* principal
 and never reads logs, keystore rows, paths or backend configuration. It is computed from the same
 `shouldCaptureOwnerContent` decision the runtime routes use, so it cannot drift from behaviour.
