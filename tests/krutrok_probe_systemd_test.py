@@ -507,6 +507,187 @@ class SystemdProbeTest(unittest.TestCase):
             self.witness.read_bytes(), record(BOOT, "closed", run_id=RUN, deadline_ns=DEADLINE),
         )
 
+    def reopen_gate(self, boot=BOOT):
+        return locked_gate(self.witness_dir, self.stage, boot, owner_uid=os.geteuid(),
+                           clock=self.io.clock, publish_release=publish_exclusive)
+
+    def interrupt_before_ready(self, gate):
+        publish = supervisor.publish
+
+        def stop_before_ready(directory, name, value, rename, **kwargs):
+            if name == supervisor.WITNESS and value == record(BOOT, "ready"):
+                raise OSError("interruption before readiness")
+            return publish(directory, name, value, rename, **kwargs)
+
+        with patch.object(supervisor, "publish", stop_before_ready):
+            with self.assertRaisesRegex(OSError, "before readiness"):
+                gate.finish_after_verified_restoration()
+
+    def test_collected_probe_remains_verifiable_after_release_retirement_interruption(self):
+        with self.retained_closed_run() as (gate, run):
+            verify_stopped_systemd_probe(self.io, gate, run, plan_digest="a" * 64)
+            self.interrupt_before_ready(gate)
+        self.assertFalse(self.release.exists())
+        self.assertEqual(self.witness.read_bytes(), record(BOOT, "closed", run_id=RUN, deadline_ns=DEADLINE))
+        with self.reopen_gate() as replacement:
+            run = replacement.adopt_closed_run(RUN)
+            stopped = self.io.units[SERVICE]
+            self.io.units[SERVICE] = UnitState(
+                "active", "running", INVOCATION, SERVICE_GROUP, "", 123, STOPPED_ACTIVATION,
+            )
+            with self.assertRaisesRegex(ProbeRefused, "owned probe service is idle"):
+                verify_stopped_systemd_probe(self.io, replacement, run, plan_digest="a" * 64)
+            self.io.units[SERVICE] = stopped
+            evidence = verify_stopped_systemd_probe(self.io, replacement, run, plan_digest="a" * 64)
+            self.assertEqual(run.invocation, INVOCATION)
+            self.assertEqual(evidence.slice, MUTEX)
+            self.assertFalse(self.release.exists())
+            replacement.finish_after_verified_restoration()
+        self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
+        self.assertNotIn("start-transient", self.io.events)
+
+    def test_unacknowledged_receipt_fsync_keeps_release_and_can_retry(self):
+        receipt_path = self.witness_dir / supervisor.RETIRED_RELEASE
+        real_fsync = os.fsync
+
+        def fail_receipt_directory_fsync(fd):
+            if receipt_path.exists() and os.fstat(fd).st_ino == self.witness_dir.stat().st_ino:
+                raise OSError("interruption during receipt durability")
+            real_fsync(fd)
+
+        with self.retained_closed_run() as (gate, run):
+            verify_stopped_systemd_probe(self.io, gate, run, plan_digest="a" * 64)
+            with patch.object(supervisor.os, "fsync", fail_receipt_directory_fsync):
+                with self.assertRaisesRegex(OSError, "receipt durability"):
+                    gate.finish_after_verified_restoration()
+            self.assertTrue(self.release.exists())
+        self.assertEqual(stat.S_IMODE(receipt_path.stat().st_mode), 0o600)
+        receipt = receipt_path.read_bytes()
+        with self.reopen_gate() as replacement:
+            run = replacement.adopt_closed_run(RUN)
+            verify_stopped_systemd_probe(self.io, replacement, run, plan_digest="a" * 64)
+            with patch.object(supervisor.os, "fsync", fail_receipt_directory_fsync):
+                with self.assertRaisesRegex(OSError, "receipt durability"):
+                    replacement.finish_after_verified_restoration()
+            self.assertTrue(self.release.exists())
+            replacement.finish_after_verified_restoration()
+        self.assertFalse(self.release.exists())
+        self.assertEqual(receipt_path.read_bytes(), receipt)
+
+    def test_ambiguous_release_that_disappears_cannot_reopen_admission(self):
+        def publish_then_lose_release(fd, source, target):
+            publish_exclusive(fd, source, target)
+            os.unlink(target, dir_fd=fd)
+            raise OSError("release acknowledgement lost")
+
+        with locked_gate(self.witness_dir, self.stage, BOOT, owner_uid=os.geteuid(),
+                         clock=self.io.clock, publish_release=publish_then_lose_release) as gate:
+            gate.block(RUN, DEADLINE)
+            gate.seal_start_evidence("a" * 64, STOPPED_ACTIVATION, MUTEX.device, MUTEX.inode, HOST, LEASE_DIGEST)
+            with self.assertRaisesRegex(OSError, "acknowledgement lost"):
+                gate.release(INVOCATION, lambda: None)
+            self.assertFalse(self.release.exists())
+            with self.assertRaisesRegex(ProbeRefused, "possibly published release disappeared"):
+                gate.finish_after_verified_restoration()
+        self.assertIn(b'"state":"closed"', self.witness.read_bytes())
+        self.assertFalse((self.witness_dir / supervisor.RETIRED_RELEASE).exists())
+
+    def test_unsealed_lifecycles_do_not_inherit_the_prior_sealed_handoff(self):
+        with self.retained_closed_run() as (gate, _run):
+            gate.finish_after_verified_restoration()
+        receipt_path = self.witness_dir / supervisor.RETIRED_RELEASE
+        receipt = receipt_path.read_bytes()
+        with self.reopen_gate() as current:
+            current.block("5" * 32, DEADLINE)
+            current.release(INVOCATION, lambda: None)
+            current.finish_after_verified_restoration()
+        with self.reopen_gate() as old:
+            old.block("6" * 32, DEADLINE)
+            old.release(INVOCATION, lambda: None)
+        with self.reopen_gate() as recovered:
+            recovered.adopt_closed_run("6" * 32)
+            recovered.finish_after_verified_restoration()
+        self.assertFalse(self.release.exists())
+        self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
+        self.assertEqual(receipt_path.read_bytes(), receipt)
+
+    def test_removal_of_observed_start_seal_keeps_staged_release(self):
+        with self.retained_closed_run() as (gate, run):
+            verify_stopped_systemd_probe(self.io, gate, run, plan_digest="a" * 64)
+            (self.witness_dir / START_EVIDENCE).unlink()
+            with self.assertRaisesRegex(ProbeRefused, "start changed before release retirement"):
+                gate.finish_after_verified_restoration()
+        self.assertTrue(self.release.exists())
+        self.assertIn(b'"state":"closed"', self.witness.read_bytes())
+
+    def test_receipt_without_its_seal_cannot_remove_the_remaining_stage(self):
+        publish = supervisor.publish
+
+        def stop_after_receipt(directory, name, value, rename, **kwargs):
+            publish(directory, name, value, rename, **kwargs)
+            if name == supervisor.RETIRED_RELEASE:
+                raise OSError("interruption after receipt")
+
+        with self.retained_closed_run() as (gate, _run):
+            with patch.object(supervisor, "publish", stop_after_receipt):
+                with self.assertRaisesRegex(OSError, "interruption after receipt"):
+                    gate.finish_after_verified_restoration()
+        self.assertTrue(self.release.exists())
+        with self.reopen_gate() as replacement:
+            replacement.adopt_closed_run(RUN)
+            (self.witness_dir / START_EVIDENCE).unlink()
+            with self.assertRaisesRegex(ProbeRefused, "does not match the sealed probe start"):
+                replacement.finish_after_verified_restoration()
+        self.assertTrue(self.release.exists())
+        self.assertIn(b'"state":"closed"', self.witness.read_bytes())
+
+    def test_retired_release_rejects_a_pinned_start_that_no_longer_matches(self):
+        with self.retained_closed_run() as (gate, _run):
+            self.interrupt_before_ready(gate)
+        start = self.witness_dir / START_EVIDENCE
+        start.write_bytes(start.read_bytes().replace(b'"sliceInode":432', b'"sliceInode":433'))
+        with self.reopen_gate() as replacement:
+            with self.assertRaisesRegex(ProbeRefused, "does not match the sealed probe start"):
+                replacement.adopt_closed_run(RUN)
+        self.assertIn(b'"state":"closed"', self.witness.read_bytes())
+
+    def test_retired_release_rejects_a_conflicting_staged_invocation(self):
+        with self.retained_closed_run() as (gate, _run):
+            self.interrupt_before_ready(gate)
+        self.release.write_bytes(f"{'d' * 32}\n{DEADLINE}\n".encode())
+        self.release.chmod(0o644)
+        with self.reopen_gate() as replacement:
+            with self.assertRaisesRegex(ProbeRefused, "conflicts with its retirement receipt"):
+                replacement.adopt_closed_run(RUN)
+        self.assertTrue(self.release.exists())
+        self.assertIn(b'"state":"closed"', self.witness.read_bytes())
+
+    def test_prior_receipt_does_not_acknowledge_unreleased_next_run(self):
+        with self.retained_closed_run() as (gate, _run):
+            gate.finish_after_verified_restoration()
+        next_run = "9" * 32
+        with self.reopen_gate() as new:
+            with self.assertRaisesRegex(ProbeRefused, "already has a retirement receipt"):
+                new.block(RUN, DEADLINE)
+            new.block(next_run, DEADLINE)
+            new.seal_start_evidence("a" * 64, STOPPED_ACTIVATION, MUTEX.device, MUTEX.inode, HOST, LEASE_DIGEST)
+        with self.reopen_gate() as replacement:
+            run = replacement.adopt_closed_run(next_run)
+            self.assertIsNone(run.invocation)
+            with self.assertRaisesRegex(ProbeRefused, "start acknowledgement is missing"):
+                verify_stopped_systemd_probe(self.io, replacement, run, plan_digest="a" * 64)
+        self.assertFalse(self.release.exists())
+        self.assertIn(b'"state":"closed"', self.witness.read_bytes())
+
+    def test_prior_boot_does_not_adopt_retirement_acknowledgement(self):
+        with self.retained_closed_run() as (gate, _run):
+            self.interrupt_before_ready(gate)
+        with self.reopen_gate("22222222-3333-4444-8555-666666666666") as replacement:
+            run = replacement.adopt_closed_run(RUN)
+            self.assertIsNone(run.invocation)
+            with self.assertRaisesRegex(ProbeRefused, "from this boot"):
+                verify_stopped_systemd_probe(self.io, replacement, run, plan_digest="a" * 64)
+
     def test_stopped_probe_rejects_foreign_idle_service_identity(self):
         self.io.units[SERVICE] = UnitState("inactive", "dead", "", "", "", 0, "9" * 32)
         with self.assertRaises(ProbeRefused):

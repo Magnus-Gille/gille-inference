@@ -9,6 +9,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -21,6 +22,7 @@ from .accounted_host_io import PinnedDirectory, boottime_ns, read_kernel_file, r
 
 WITNESS = "witness.json"
 START_EVIDENCE = "probe-start.json"
+RETIRED_RELEASE = "probe-retired-release.json"
 MAX_START_EVIDENCE = 16_384
 LOCK = "supervisor.lock"
 LEASE_WRITERS_LOCK = "lease-writers.lock"
@@ -75,6 +77,22 @@ class ClosedProbeRun:
     run_id: str
     deadline_ns: int
     invocation: str | None
+
+
+@dataclass(frozen=True)
+class RetiredProbeRelease:
+    boot_id: str
+    run_id: str
+    deadline_ns: int
+    invocation: str
+    start_sha256: str
+
+    def encode(self) -> bytes:
+        fields = {
+            "version": 1, "bootId": self.boot_id, "runId": self.run_id,
+            "deadlineNs": str(self.deadline_ns), "invocation": self.invocation, "startSha256": self.start_sha256,
+        }
+        return (json.dumps(fields, separators=(",", ":"), sort_keys=True) + "\n").encode("ascii")
 
 
 class TrustedProbeRecovery(Protocol):
@@ -224,6 +242,8 @@ class DurableProbeGate:
         self.recovery_only = False
         self.adopted_recovery = None
         self.issued = None
+        self.release_may_have_been_published = False
+        self.retired_release = None
         self.start_evidence = None
 
     def require_unused(self) -> None:
@@ -289,6 +309,8 @@ class DurableProbeGate:
             raise ProbeRefused("invalid probe run")
         with self.writer_guard(self.witness):
             self.require_ready_to_start()
+            if self.read_retired_release(self.boot_id, run_id, deadline_ns) is not None:
+                raise ProbeRefused("probe run already has a retirement receipt")
             self.require_reserve(deadline_ns)
             verify_before_publish()
             self.require_ready_to_start()
@@ -334,24 +356,27 @@ class DurableProbeGate:
             raise ProbeRefused("closed witness does not bind the requested recovery") from error
         gate = None
         invocation = None
+        retired_release = None
         if boot_id != self.boot_id:
             # This boot's staging cannot prove ownership of a prior boot's release.
             self.require_empty_stage()
         else:
-            try:
-                gate = read_record(self.stage, RELEASE)
-            except FileNotFoundError:
-                pass
+            gate = self.read_staged_release()
             if gate is not None:
-                binding = re.fullmatch(rb"([0-9a-f]{32})\n([1-9][0-9]{0,19})\n", gate)
-                if binding is None or binding[2].decode("ascii") != deadline:
-                    raise ProbeRefused("unrecognized release in recovery staging")
-                invocation = binding[1].decode("ascii")
+                invocation = self.release_invocation(gate, int(deadline))
+            retired_release = self.read_retired_release(boot_id, expected_run_id, int(deadline))
+            if retired_release is not None:
+                if invocation is not None and invocation != retired_release.invocation:
+                    raise ProbeRefused("staged release conflicts with its retirement receipt")
+                self.verify_retired_start(retired_release)
+                invocation = retired_release.invocation
 
         # Adopting a record permits reconciliation, never another launch.
         self.used = True
         self.claim_block(expected_run_id, int(deadline), value)
         self.issued = gate
+        self.release_may_have_been_published = gate is not None
+        self.retired_release = retired_release
         self.recovery_only = True
         self.adopted_recovery = ClosedProbeRun(boot_id, expected_run_id, int(deadline), invocation)
         return self.adopted_recovery
@@ -360,18 +385,70 @@ class DurableProbeGate:
         self.require_owned_block()
         if self.adopted_recovery is None or run != self.adopted_recovery or run.boot_id != self.boot_id:
             raise ProbeRefused("start evidence requires the adopted run from this boot")
-        try:
-            staged_release = read_record(self.stage, RELEASE)
-        except FileNotFoundError:
-            staged_release = None
-        if staged_release != self.issued:
+        if self.read_staged_release() != self.issued:
             raise ProbeRefused("probe release changed during independent observation")
-        try:
-            value = read_record(self.witness, START_EVIDENCE, mode=0o600, maximum=MAX_START_EVIDENCE)
-        except FileNotFoundError as error:
-            raise ProbeRefused("sealed probe start evidence is missing") from error
+        receipt = self.read_retired_release(run.boot_id, run.run_id, run.deadline_ns)
+        if receipt != self.retired_release:
+            raise ProbeRefused("probe retirement receipt changed during independent observation")
+        value = self.read_start_evidence()
+        if value is None:
+            raise ProbeRefused("sealed probe start evidence is missing")
+        if receipt is not None:
+            self.verify_retired_start(receipt, value)
+        if self.start_evidence is not None and value != self.start_evidence:
+            raise ProbeRefused("could not verify the bound probe slice: sealed start evidence changed")
         self.require_owned_block()
+        self.start_evidence = value
         return value
+
+    def read_staged_release(self):
+        try:
+            return read_record(self.stage, RELEASE)
+        except FileNotFoundError:
+            return None
+
+    @staticmethod
+    def release_invocation(value, deadline_ns):
+        binding = re.fullmatch(rb"([0-9a-f]{32})\n([1-9][0-9]{0,19})\n", value)
+        if binding is None or binding[2] != str(deadline_ns).encode("ascii"):
+            raise ProbeRefused("unrecognized release in recovery staging")
+        return binding[1].decode("ascii")
+
+    def read_start_evidence(self):
+        try:
+            return read_record(self.witness, START_EVIDENCE, mode=0o600, maximum=MAX_START_EVIDENCE)
+        except FileNotFoundError:
+            return None
+
+    def read_retired_release(self, boot_id, run_id, deadline_ns):
+        try:
+            value = read_record(self.witness, RETIRED_RELEASE, mode=0o600)
+        except FileNotFoundError:
+            return None
+        try:
+            fields = json.loads(value)
+            deadline = fields["deadlineNs"]
+            if re.fullmatch(r"[1-9][0-9]{0,19}", deadline) is None or int(deadline) >= 2**64:
+                raise ValueError("invalid retired release deadline")
+            receipt = RetiredProbeRelease(fields["bootId"], fields["runId"], int(deadline),
+                                          fields["invocation"], fields["startSha256"])
+            if (BOOT_ID.fullmatch(receipt.boot_id) is None or ID.fullmatch(receipt.run_id) is None
+                    or ID.fullmatch(receipt.invocation) is None
+                    or re.fullmatch(r"[0-9a-f]{64}", receipt.start_sha256) is None or receipt.encode() != value):
+                raise ValueError("unbound retired release")
+        except (KeyError, TypeError, ValueError, RecursionError) as error:
+            raise ProbeRefused("invalid persistent probe retirement receipt") from error
+        if (receipt.boot_id, receipt.run_id) != (boot_id, run_id):
+            return None
+        if receipt.deadline_ns != deadline_ns:
+            raise ProbeRefused("retired release conflicts with the closed run deadline")
+        return receipt
+
+    def verify_retired_start(self, receipt, value=None):
+        if value is None:
+            value = self.read_start_evidence()
+        if value is None or hashlib.sha256(value).hexdigest() != receipt.start_sha256:
+            raise ProbeRefused("retired release does not match the sealed probe start")
 
     def require_owned_block(self):
         self.check_lock()
@@ -423,23 +500,91 @@ class DurableProbeGate:
                 raise ProbeRefused("sealed probe start evidence changed before release")
             self.require_reserve(self.deadline_ns)
             check_release()
+            self.release_may_have_been_published = True
             self.publish_release(directory_fd, source, destination)
 
         publish(self.stage, RELEASE, value, publish_before_deadline)
 
+    def retain_release_acknowledgement(self, staged_release):
+        if not self.recovery_only and self.start_evidence is None:
+            # A known unsealed lifecycle cannot adopt the prior run's seal.
+            return
+        start = self.read_start_evidence()
+        if self.start_evidence is not None and start != self.start_evidence:
+            raise ProbeRefused("sealed probe start changed before release retirement")
+        if start is None:
+            if self.retired_release is not None:
+                raise ProbeRefused("retired release does not match the sealed probe start")
+            return
+        if self.retired_release is not None:
+            self.verify_retired_start(self.retired_release, start)
+        try:
+            fields = json.loads(start)
+            scope = (fields["bootId"], fields["runId"])
+            if scope != (self.boot_id, self.run_id) and self.start_evidence is None and self.retired_release is None:
+                # The generic recovery path can clean up an unsealed release.
+                # A seal from another lifecycle cannot become its acknowledgement.
+                return
+            if scope != (self.boot_id, self.run_id) or fields["deadlineNs"] != str(self.deadline_ns):
+                raise ValueError("start evidence is for a different run")
+        except (KeyError, TypeError, ValueError, RecursionError) as error:
+            raise ProbeRefused("release retirement requires the current sealed probe start") from error
+
+        invocation = self.release_invocation(staged_release, self.deadline_ns)
+        receipt = RetiredProbeRelease(self.boot_id, self.run_id, self.deadline_ns, invocation,
+                                      hashlib.sha256(start).hexdigest())
+
+        def verify_before_retirement():
+            self.require_owned_block()
+            if self.read_staged_release() != staged_release:
+                raise ProbeRefused("staged release changed before retirement")
+            self.verify_retired_start(receipt)
+
+        def publish_receipt(directory_fd, source, destination):
+            verify_before_retirement()
+            if self.read_retired_release(self.boot_id, self.run_id, self.deadline_ns) is not None:
+                raise ProbeRefused("another retirement receipt appeared before publication")
+            replace(directory_fd, source, destination)
+
+        existing = self.read_retired_release(self.boot_id, self.run_id, self.deadline_ns)
+        if self.retired_release is not None and self.retired_release != existing:
+            raise ProbeRefused("previously observed retirement receipt changed")
+        if existing is None:
+            publish(self.witness, RETIRED_RELEASE, receipt.encode(), publish_receipt, mode=0o600)
+        elif existing == receipt:
+            # A prior publication may be visible although its fsync was interrupted.
+            os.fsync(self.witness.fd)
+        else:
+            raise ProbeRefused("conflicting receipt for the staged release")
+        verify_before_retirement()
+        if self.read_retired_release(self.boot_id, self.run_id, self.deadline_ns) != receipt:
+            raise ProbeRefused("retirement receipt changed before removing release")
+        self.retired_release = receipt
+
     def finish_after_verified_restoration(self) -> None:
         with self.writer_guard(self.witness):
             self.require_owned_block()
-            try:
-                value = read_record(self.stage, RELEASE)
-            except FileNotFoundError:
-                pass
-            else:
+            value = self.read_staged_release()
+            if value is not None:
                 if value != self.issued:
                     raise ProbeRefused("refusing to retire a different probe release")
+                self.retain_release_acknowledgement(value)
                 os.unlink(RELEASE, dir_fd=self.stage.fd)
-                os.fsync(self.stage.fd)
-            publish(self.witness, WITNESS, record(self.boot_id, "ready"), replace)
+            elif self.release_may_have_been_published and self.retired_release is None:
+                raise ProbeRefused("possibly published release disappeared before retirement")
+            # This also completes a previous unlink whose directory fsync failed.
+            os.fsync(self.stage.fd)
+
+            def publish_ready(directory_fd, source, destination):
+                self.require_owned_block()
+                self.require_empty_stage()
+                if self.retired_release is not None:
+                    if self.read_retired_release(self.boot_id, self.run_id, self.deadline_ns) != self.retired_release:
+                        raise ProbeRefused("retirement receipt changed before readiness")
+                    self.verify_retired_start(self.retired_release)
+                replace(directory_fd, source, destination)
+
+            publish(self.witness, WITNESS, record(self.boot_id, "ready"), publish_ready)
             self.run_id = None
             self.deadline_ns = None
             self.blocked_record = None

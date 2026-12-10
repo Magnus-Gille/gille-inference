@@ -219,6 +219,15 @@ durable witness closed even when the mutex is absent and protected continuity is
 An expired launch plan can identify the retained run for this diagnostic. It grants no
 authority to restart the probe, retire its lease or publish readiness.
 
+For a sealed run, the supervisor durably writes the root-only `probe-retired-release.json`
+receipt before removing an acknowledged release from staging. It binds the boot, run,
+deadline, systemd invocation and SHA-256 of the sealed start. After an interrupted retirement,
+a same-boot supervisor can verify the original invocation from that receipt even if the
+transient service has been collected and the staged release is gone. It still checks the bound
+empty slice and restoration before publishing readiness. A conflicting staged release or
+start seal keeps the fence closed. A prior boot or different run cannot inherit the receipt.
+The receipt occupies a single slot and never grants another probe launch.
+
 The [optional gateway drop-in](../../systemd/home-gateway-krutrok-operator.conf) provisions
 the dedicated runtime directory and opts in to this listener. Install it only with the approved
 gateway release and service change. Verify the gateway is using its dedicated account and the
