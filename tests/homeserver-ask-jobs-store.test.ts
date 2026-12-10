@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { currentTraceHeaders, runWithSyntheticTraceForTests } from "../src/homeserver/tracing.js";
 import { AskJobStore, DEFAULT_ASK_JOB_LIMITS, type AskJobLimits, type AskJobRunner } from "../src/homeserver/ask-jobs.js";
 
 /** INFER-573: the in-memory job store's bounds, ownership and stop conditions. */
@@ -212,5 +213,46 @@ describe("AskJobStore", () => {
     expect(s.status("a", id)).toMatchObject({ state: "stopped", stop_reason: "internal_error" });
     expect(s.submit("a", ids(1), runner()).ok).toBe(true);
     await s.idle();
+  });
+
+  it("does not run jobs inside the submitting request's trace context", async () => {
+    const s = store();
+    const seen: Array<Record<string, string>> = [];
+    const r = runner({ runTask: async (index) => { seen.push(currentTraceHeaders()); return { index, ok: true, note: "" }; } });
+    await runWithSyntheticTraceForTests(
+      { traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-b9c7c989f97918e1-01" },
+      async () => {
+        expect(Object.keys(currentTraceHeaders()).length).toBeGreaterThan(0);
+        s.submit("a", ids(2), r);
+        await s.idle();
+      },
+    );
+    expect(seen).toEqual([{}, {}]);
+  });
+
+  it("keeps a not-run reason even when the stored answers fill the cap", async () => {
+    const s = store({ maxResultBytesPerJob: 10 });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const r = runner({ runTask: async (index) => { if (index === 0) return { index, ok: true, note: "x".repeat(10) }; await gate; return { index, ok: true, note: "y" }; } });
+    const sub = s.submit("a", ids(3), r);
+    const id = sub.ok ? sub.summary.job_id : "";
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    s.cancel("a", id);
+    release();
+    await s.idle();
+    expect(s.results("a", id, 0, 10)!.results.map((e) => e.note)).toEqual(["x".repeat(10), "result_too_large", "cancelled"]);
+  });
+
+  it("sweepNow drops expired results without any job call", async () => {
+    const clock = { t: 0 };
+    const s = store({ retentionMs: 100 }, clock);
+    const sub = s.submit("a", ids(1), runner());
+    const id = sub.ok ? sub.summary.job_id : "";
+    await s.idle();
+    clock.t += 100;
+    s.sweepNow();
+    clock.t -= 100; // a later read cannot resurrect it
+    expect(s.status("a", id)).toBeNull();
   });
 });

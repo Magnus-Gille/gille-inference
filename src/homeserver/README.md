@@ -600,7 +600,11 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   (an answer past the cap becomes a `result_too_large` entry; it was still metered).
   Jobs live **in memory only**: nothing reaches disk, results are dropped 24 h after the job
   finishes, and a gateway restart or deploy drops every job (callers then get `unknown_job` and
-  resubmit). `HOMESERVER_ASK_JOBS=off` hides and refuses all five tools.
+  resubmit). `HOMESERVER_ASK_JOBS=off` hides and refuses all five tools. `tools/list` omits the
+  five tools for an ask-scope key presenting an `m5-cli/` user-agent, because installed `m5`
+  clients (1.6.0 and older) treat any extra tool on an ask key as unhealthy; the tools stay
+  callable. The job pump runs outside the submitting request's trace context, and a timer sweeps
+  expired results every 10 minutes; each gateway instance gets its own store.
 - `tokenize` — `{model, text}` returns exact raw-text `{model, count, tokens, pieces,
   add_special:false, parse_special:false}` in both `structuredContent` and JSON text. This is a
   tool, not a separate model in `list_models`. It calls the selected llama.cpp runtime's native

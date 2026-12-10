@@ -583,7 +583,7 @@ export function isAdoptionEvidenceToolCall(rawBody: string): boolean {
  * owner-agent code_loop_* tools (#116) are appended only for a real minted owner key carrying
  * agent or admin scope — everyone else never sees them in tools/list.
  */
-function toolDefs(principal: McpPrincipal, cfg: HomeserverConfig): McpToolDef[] {
+function toolDefs(principal: McpPrincipal, cfg: HomeserverConfig, userAgent?: string | null): McpToolDef[] {
   const filesCapability = askFilesCapability(principal, cfg);
   const base: McpToolDef[] = [
     TOKENIZE_TOOL,
@@ -731,7 +731,7 @@ function toolDefs(principal: McpPrincipal, cfg: HomeserverConfig): McpToolDef[] 
       },
     });
   }
-  if (askJobsAvailable(principal, cfg)) base.push(...askJobToolDefs(askDef));
+  if (askJobsAvailable(principal, cfg) && advertiseAskJobs(principal, userAgent)) base.push(...askJobToolDefs(askDef));
   if (isCodeLoopOwner(principal)) base.push(...(codeLoopToolDefs() as McpToolDef[]));
   return base;
 }
@@ -2195,9 +2195,32 @@ const ASK_JOB_RESULT_PAGE_DEFAULT = 25;
 const ASK_JOB_RESULT_PAGE_MAX = 100;
 
 let askJobStore = new AskJobStore<AskBatchEntry>({ ...DEFAULT_ASK_JOB_LIMITS });
+let askJobSweepTimer: ReturnType<typeof setInterval> | null = null;
+const ASK_JOB_SWEEP_INTERVAL_MS = 10 * 60 * 1000;
 
-/** Gateway stop: no task starts after this resolves. */
+/**
+ * Gateway start: a fresh job store for this gateway instance, swept on a timer so expired results
+ * (and jobs of revoked credentials) are dropped even when nobody calls a job tool.
+ */
+export function openAskJobs(): void {
+  if (askJobSweepTimer !== null) clearInterval(askJobSweepTimer);
+  void askJobStore.shutdown();
+  askJobStore = new AskJobStore<AskBatchEntry>({ ...DEFAULT_ASK_JOB_LIMITS });
+  const store = askJobStore;
+  askJobSweepTimer = setInterval(() => {
+    try {
+      store.sweepNow();
+    } catch {
+      console.warn("ask job: periodic sweep failed", { reason: "internal_error" });
+    }
+  }, ASK_JOB_SWEEP_INTERVAL_MS);
+  askJobSweepTimer.unref?.();
+}
+
+/** Gateway stop: no task starts after this resolves; this instance's jobs become unreachable. */
 export async function shutdownAskJobs(): Promise<void> {
+  if (askJobSweepTimer !== null) clearInterval(askJobSweepTimer);
+  askJobSweepTimer = null;
   await askJobStore.shutdown();
 }
 
@@ -2226,6 +2249,37 @@ function askJobOwner(principal: McpPrincipal): string | null {
 
 function askJobsAvailable(principal: McpPrincipal, cfg: HomeserverConfig): boolean {
   return cfg.askJobs === "on" && askJobOwner(principal) !== null;
+}
+
+/**
+ * Installed `m5` clients (m5-cli/1.6.0 and older) hold an ask-scope key to a closed tool set and
+ * report any extra advertised tool as unhealthy. They never call the job tools, so the catalogue
+ * omits them for an ask-scope key presenting an m5-cli user-agent; the tools stay callable.
+ */
+function advertiseAskJobs(principal: McpPrincipal, userAgent: string | null | undefined): boolean {
+  return !(principal.scope === "ask" && typeof userAgent === "string" && /\bm5-cli\//.test(userAgent));
+}
+
+/**
+ * Syntax of one submit_batch item, checked at submission with the same validators `ask` uses, so a
+ * malformed item refuses the whole job before any task runs. Authorization, allow-lists, files,
+ * credits and admission stay with each task at execution time.
+ */
+function askJobItemProblem(task: unknown): string | null {
+  const basic = askBatchItemProblem(task);
+  if (basic !== null) return basic;
+  const item = task as Record<string, unknown>;
+  if (typeof item["model"] !== "string" || typeof item["prompt"] !== "string") return "'model' and 'prompt' must be strings.";
+  if ("content_capture" in item) return "set content_capture on the job, not on single tasks.";
+  if (item["response_format"] !== undefined) {
+    const parsed = parseResponseFormat(item["response_format"], "response_format");
+    if (!parsed.ok) return parsed.message;
+  }
+  if (item["include_reasoning"] !== undefined && typeof item["include_reasoning"] !== "boolean") {
+    return "'include_reasoning' must be a boolean.";
+  }
+  const normalized = normalizeAskArgs(item, COMPLETE_WITHIN_BUDGET_PROFILE);
+  return normalized.ok ? null : normalized.message;
 }
 
 const SUBMIT_BATCH_DESCRIPTION =
@@ -2413,11 +2467,7 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
   }
   // Refuse the whole job up front for a malformed item: a job must not run half of a bad request.
   for (let index = 0; index < tasks.length; index++) {
-    const task = tasks[index];
-    const problem = askBatchItemProblem(task) ??
-      (typeof (task as Record<string, unknown>)["model"] !== "string" || typeof (task as Record<string, unknown>)["prompt"] !== "string"
-        ? "'model' and 'prompt' must be strings." : null) ??
-      ("content_capture" in (task as Record<string, unknown>) ? "set content_capture on the job, not on single tasks." : null);
+    const problem = askJobItemProblem(tasks[index]);
     if (problem !== null) {
       return { text: `submit_batch: task ${index}: ${problem} Nothing was queued.`, isError: true, meta: ASK_BATCH_NOT_RUN_META, trace: badRequestTrace() };
     }
@@ -2561,7 +2611,7 @@ export async function handleMcpPost(rawBody: string, res: ServerResponse, ctx: T
 
   if (method === "tools/list") {
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(rpcResult(id, { tools: toolDefs(ctx.principal, ctx.cfg) }));
+    res.end(rpcResult(id, { tools: toolDefs(ctx.principal, ctx.cfg, ctx.userAgent) }));
     return {};
   }
 

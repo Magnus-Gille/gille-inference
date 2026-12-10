@@ -195,6 +195,10 @@ describe("asynchronous ask jobs", () => {
     ["a mistyped item field", { tasks: [task(0), task(1, { max_tokens: "10" })] }],
     ["a per-item content_capture", { tasks: [task(0, { content_capture: "none" })] }],
     ["a content_capture the gateway cannot honour", { tasks: [task(0)], content_capture: "none" }],
+    ["a later item with a bad response_format", { tasks: [task(0), task(1, { response_format: { type: "xml" } })] }],
+    ["a later item with a bad output_profile", { tasks: [task(0), task(1, { output_profile: "long" })] }],
+    ["a later item with a non-boolean include_reasoning", { tasks: [task(0), task(1, { include_reasoning: "yes" })] }],
+    ["a later item with a bad traffic_purpose", { tasks: [task(0), task(1, { traffic_purpose: "prod" })] }],
   ])("refuses %s before anything is queued", async (_label, args) => {
     const before = upstreamHits;
     const body = await tool(keys["ask"]!, "submit_batch", args);
@@ -280,5 +284,29 @@ describe("asynchronous ask jobs", () => {
     expect(status).toMatchObject({ state: "cancelled", done: 3, succeeded: 1 });
     const r = (await tool(keys["serial"]!, "job_result", { job_id: id })).result.structuredContent.results;
     expect(r.map((e: any) => e.error?.m5_code ?? "ok")).toEqual(["ok", "job_cancelled", "job_cancelled"]);
+  });
+
+  it("hides the job tools from installed m5 clients on an ask key, but they stay callable", async () => {
+    const res = await fetch(`http://127.0.0.1:${gatewayPort}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${keys["ask"]}`, "user-agent": "m5-cli/1.6.0" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    const names = ((await res.json()) as any).result.tools.map((t: any) => t.name).sort();
+    expect(names).toEqual(["ask", "ask_batch", "list_models", "model_status", "tokenize"]);
+    const id = await submit(keys["ask"]!, [task(0)]);
+    await mcp.askJobsIdleForTests();
+    expect((await tool(keys["ask"]!, "job_status", { job_id: id })).result.structuredContent.state).toBe("completed");
+  });
+
+  it("a stopped job store is replaced, not reused, when the gateway opens again", async () => {
+    const id = await submit(keys["ask"]!, [task(0)]);
+    await mcp.askJobsIdleForTests();
+    await mcp.shutdownAskJobs();
+    mcp.openAskJobs();
+    expect((await tool(keys["ask"]!, "job_status", { job_id: id })).result._meta.m5_code).toBe("unknown_job");
+    const again = await submit(keys["ask"]!, [task(1)]);
+    await mcp.askJobsIdleForTests();
+    expect((await tool(keys["ask"]!, "job_status", { job_id: again })).result.structuredContent.state).toBe("completed");
   });
 });

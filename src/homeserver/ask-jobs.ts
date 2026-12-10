@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { runOutsideTrace } from "./tracing.js";
 
 /**
  * INFER-573: asynchronous ask batch jobs.
@@ -260,7 +261,9 @@ export class AskJobStore<R> {
 
   private kick(): void {
     if (this.pumping !== null || this.closed) return;
-    this.pumping = (async () => {
+    // The pump outlives the request that started it and runs other credentials' jobs too: it must
+    // not inherit that request's trace context (traceparent/tracestate would leak across callers).
+    this.pumping = runOutsideTrace(() => (async () => {
       try {
         while (!this.closed && this.queue.length > 0) {
           const id = this.queue.shift()!;
@@ -276,7 +279,7 @@ export class AskJobStore<R> {
             for (let index = 0; index < job.taskCount; index++) {
               if (job.results[index] === undefined) {
                 try {
-                  this.record(job, index, job.runner.notRun(index, "internal_error"));
+                  this.record(job, index, job.runner.notRun(index, "internal_error"), true);
                 } catch {
                   // leave the index empty; the job is still finished below
                 }
@@ -290,7 +293,7 @@ export class AskJobStore<R> {
       } finally {
         this.pumping = null;
       }
-    })();
+    })());
   }
 
   private async run(job: AskJob<R>): Promise<void> {
@@ -344,23 +347,30 @@ export class AskJobStore<R> {
     else this.finish(job, "completed", null);
   }
 
-  private record(job: AskJob<R>, index: number, result: R): void {
+  /**
+   * Store one entry. Answers count against the per-job byte cap; an answer past it is replaced by
+   * a `result_too_large` status entry. Status entries (not run, too large) are small and bounded by
+   * the task count, so they never count against the cap and always keep their own reason.
+   */
+  private record(job: AskJob<R>, index: number, result: R, status = false): void {
     if (job.results[index] !== undefined) return;
     let entry = result;
-    let size = safeSize(job.runner, entry);
-    if (job.resultBytes + size > this.limits.maxResultBytesPerJob) {
-      entry = job.runner.notRun(index, "result_too_large");
-      size = safeSize(job.runner, entry);
+    if (!status) {
+      const size = safeSize(job.runner, entry);
+      if (job.resultBytes + size > this.limits.maxResultBytesPerJob) {
+        entry = job.runner.notRun(index, "result_too_large");
+      } else {
+        job.resultBytes += size;
+      }
     }
     job.results[index] = entry;
-    job.resultBytes += size;
     job.done++;
     if (job.runner.isOk(entry)) job.succeeded++;
   }
 
   private fillNotRun(job: AskJob<R>, reason: AskJobNotRunReason): void {
     for (let index = 0; index < job.taskCount; index++) {
-      if (job.results[index] === undefined) this.record(job, index, job.runner.notRun(index, reason));
+      if (job.results[index] === undefined) this.record(job, index, job.runner.notRun(index, reason), true);
     }
   }
 
@@ -369,6 +379,11 @@ export class AskJobStore<R> {
     job.stopReason = reason;
     job.finishedAt = this.now();
     job.tasks = null; // drop the prompts as soon as nothing will run them
+  }
+
+  /** Periodic cleanup, independent of job traffic (see openAskJobs in mcp.ts). */
+  sweepNow(): void {
+    this.sweep();
   }
 
   /**

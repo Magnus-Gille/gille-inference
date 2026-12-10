@@ -538,6 +538,14 @@ export function updateCurrentTraceSpan(partial: Partial<TraceDefaults>): void {
   ctx.span.attrs = { ...ctx.span.attrs, ...partial };
 }
 
+/**
+ * INFER-573: run `fn` with no active trace context, so long-lived background work started from a
+ * request (the async ask-job pump) does not inherit and propagate that request's trace.
+ */
+export function runOutsideTrace<T>(fn: () => T): T {
+  return storage.exit(fn);
+}
+
 export function currentTraceHeaders(): Record<string, string> {
   const ctx = currentContext();
   if (!ctx) return {};

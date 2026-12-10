@@ -79,7 +79,7 @@ import { makeError, sendError, classifyUpstreamError, projectUpstreamError } fro
 import { createAccessLogger, setDefaultLogger, defaultLogger } from "./access-log.js";
 import { readUpstreamGenerations } from "./residency-generation.js";
 import { admitHostMemoryWithLease, dispatchHoldingLease, createModelStartAdmission, startLeaseGuard, StartLeaseRegistry, HostMemoryAdmissionError, readHostMemory, readPciDeviceGttUsed, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission, type StartLease } from "./host-memory-admission.js";
-import { handleMcpPost, isAdoptionEvidenceToolCall, isCodeLoopOwner, shutdownAskJobs } from "./mcp.js";
+import { handleMcpPost, isAdoptionEvidenceToolCall, isCodeLoopOwner, openAskJobs, shutdownAskJobs } from "./mcp.js";
 import { sweepCodeLoopSandboxes } from "./code-loop.js";
 import { gatewayRelease } from "./gateway-release.js";
 import { stopTransientCodeLoopUnit } from "./code-loop-cage.js";
@@ -4577,6 +4577,8 @@ export function startGateway(
   });
 
   return new Promise((resolve) => {
+    // INFER-573: async ask jobs belong to this gateway instance (memory only, swept on a timer).
+    openAskJobs();
     server.listen(cfg.gatewayPort, cfg.gatewayHost, () => {
       const addr = server.address();
       const port = typeof addr === "object" && addr ? addr.port : cfg.gatewayPort;
