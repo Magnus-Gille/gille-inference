@@ -349,4 +349,14 @@ describe("AskJobStore", () => {
     await s.idle();
     expect(s.status("a", id)?.state ?? "dropped").toBe("dropped"); // credential gone: job dropped
   });
+
+  it("a fault latched during the last task stops the job instead of completing it", async () => {
+    let fault = false;
+    const r = runner({ executionFault: () => fault, runTask: async (index) => { if (index === 1) fault = true; return { index, ok: true, note: "" }; } });
+    const s = store();
+    const sub = s.submit("a", ids(2), r);
+    const id = sub.ok ? sub.summary.job_id : "";
+    await s.idle();
+    expect(s.status("a", id)).toMatchObject({ state: "stopped", stop_reason: "credential_check_failed", succeeded: 2 });
+  });
 });

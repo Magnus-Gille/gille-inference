@@ -85,6 +85,7 @@ beforeAll(async () => {
   keys["other"] = mint("jobs-other", "owner", "agent", 2);
   keys["serial"] = mint("jobs-serial", "owner", "agent", 1);
   keys["guest"] = mint("jobs-guest", "guest", "inference", 2);
+  keys["zero"] = mint("jobs-zero", "owner", "agent", 0);
   keys["slow"] = keystore.mintKey({ alias: "jobs-rpm1", tier: "owner", scope: "agent" as never, maxParallel: 1, modelAllowList: [] },
     { rpm: 1, tpm: 1_000_000, dailyTokenBudget: 0, maxParallel: 1 }).plaintextKey;
   keys["doomed"] = mint("jobs-doomed", "owner", "agent", 1);
@@ -365,5 +366,12 @@ describe("asynchronous ask jobs", () => {
     expect(upstreamHits - before).toBe(2);
     const bad = await tool(keys["ask"]!, "submit_batch", { tasks: [task(0)], idempotency_key: "has space" });
     expect(bad.result.isError).toBe(true);
+  });
+
+  it("refuses a job for a key with no parallel slot before queuing anything", async () => {
+    const body = await tool(keys["zero"]!, "submit_batch", { tasks: [task(0)] });
+    expect(body.result.isError).toBe(true);
+    expect(body.result._meta.m5_code).toBe("route_not_allowed");
+    expect((await tool(keys["zero"]!, "list_jobs", {})).result.structuredContent.jobs).toEqual([]);
   });
 });

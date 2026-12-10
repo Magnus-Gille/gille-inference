@@ -589,7 +589,8 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   `list_jobs` lists the caller's jobs.
   Security properties: jobs are advertised and served only to **owner-tier minted keys and OAuth
   grants** (not guests, not static keys). A job is bound to the exact OAuth grant, or the exact
-  minted key, that submitted it; any other credential gets the same `unknown_job` answer as a
+  minted key, that submitted it (an OAuth job stops once its grant holds no live access or
+  refresh token, and any job stops if the key's `max_parallel` becomes 0); any other credential gets the same `unknown_job` answer as a
   non-existent id (128-bit random ids). The job never keeps the presented token: before every
   task it re-checks the grant and the key by identity in the keystore, stops (`invalid_api_key`
   entries) if either is revoked or expired or the key's scope or tier changed, and refreshes the
@@ -605,7 +606,9 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   new job evicts that credential's own oldest finished job, never another's), 8
   queued/running and 32 kept per gateway, 6 h run time per job, 4 MiB stored results per job
   (an answer past the cap becomes a `result_too_large` entry; it was still metered).
-  Jobs live **in memory only**: nothing reaches disk, results are dropped 24 h after the job
+  The **job store lives in memory only** (it never writes prompts or answers to disk). Each task
+  is still an ordinary `ask`, so the owner content log and ledger capture it as for any owner
+  `ask` unless the job sets `content_capture: "none"`. Results are dropped 24 h after the job
   finishes, and a gateway restart or deploy drops every job (callers then get `unknown_job` and
   resubmit). `HOMESERVER_ASK_JOBS=off` hides and refuses all five tools. `tools/list` omits the
   five tools for an ask-scope key presenting an `m5-cli/` user-agent, because installed `m5`

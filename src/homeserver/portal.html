@@ -209,9 +209,11 @@
     <p><strong>Background batches:</strong> owner keys (and owner sign-ins through a connector) can
       queue up to 100 <span class="badge mono">ask</span> tasks as one job with
       <span class="badge mono">submit_batch</span> and collect the answers later, so a long run does
-      not depend on the client&#8217;s timeout. One job runs at a time on the box. Jobs are kept in
-      memory only, are visible only to the key or sign-in that submitted them, and are dropped 24 hours
-      after they finish or when the gateway restarts.</p>
+      not depend on the client&#8217;s timeout. One job runs at a time on the box. The job queue is kept in
+      memory only, is visible only to the key or sign-in that submitted it, and is dropped 24 hours
+      after a job finishes or when the gateway restarts. Each task is an ordinary
+      <span class="badge mono">ask</span>, so the usual owner content logging applies unless the job sets
+      <span class="badge mono">content_capture: "none"</span>.</p>
     <p><strong>Images in chat:</strong> on image-capable models, each
       <span class="badge mono">image_url</span> part in a chat request reserves 4,096 tokens against
       your TPM, daily and credit limits before admission, whatever its base64 size, on top of the

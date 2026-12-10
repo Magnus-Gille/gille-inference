@@ -320,6 +320,19 @@ describe("INFER-573 async jobs under OAuth", () => {
   });
 });
 
+describe("INFER-573 grant usability", () => {
+  it("a grant whose access and refresh tokens all expired is no longer usable for jobs", async () => {
+    const { grantId } = await connect();
+    expect(oauth.isOAuthGrantUsable(grantId)).toBe(true);
+    const { getDb } = await import("../src/db.js");
+    getDb().prepare(`UPDATE oauth_tokens SET expires_at = ? WHERE grant_id = ? AND kind = 'access'`).run("2000-01-01T00:00:00.000Z", grantId);
+    expect(oauth.isOAuthGrantUsable(grantId)).toBe(true); // refresh still possible
+    getDb().prepare(`UPDATE oauth_tokens SET expires_at = ? WHERE grant_id = ?`).run("2000-01-01T00:00:00.000Z", grantId);
+    expect(oauth.isOAuthGrantUsable(grantId)).toBe(false);
+    expect(oauth.isOAuthGrantActive(grantId)).toBe(true);
+  });
+});
+
 describe("INFER-518 OAuth fail-closed edges", () => {
   it("rejects registration with a redirect URI outside the allow-list", async () => {
     const res = await register(["https://evil.example/callback"]);

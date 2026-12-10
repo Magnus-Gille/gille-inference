@@ -59,7 +59,7 @@ import {
 } from "./adoption-evidence.js";
 import type { HuginRequestStamp, LearningTaskCapabilityEpoch } from "./learning-task-contract.js";
 import { getKeyFileRootsByHash, isKeyHashActive, type KeyScope } from "./keystore.js";
-import { isOAuthGrantActive } from "./oauth.js";
+import { isOAuthGrantActive, isOAuthGrantUsable } from "./oauth.js";
 import { lookupActiveKeyByHash } from "./keystore.js";
 import { AskJobStore, DEFAULT_ASK_JOB_LIMITS, type AskJobLimits, type AskJobNotRunReason, type AskJobSubmitRefusal } from "./ask-jobs.js";
 import type { KeyFileRoot } from "./blind-context.js";
@@ -2301,6 +2301,7 @@ const SUBMIT_BATCH_DESCRIPTION =
   "Each item takes the ask tool's arguments and runs through exactly the same authorization, model allow-list, " +
   "credits, quotas, admission and content capture as a single ask (set content_capture on the job, not on items). " +
   "Server-side `files` attachments are not available in jobs (use ask or ask_batch). Pass an idempotency_key to make a retried submission safe. " +
+  "Only the job store is memory-only: each task is an ordinary ask, so owner content logging applies unless content_capture is 'none'. " +
   "One job runs at a time on the gateway (FIFO); inside a job tasks run at most min(key max_parallel - 1, " +
   `${ASK_BATCH_MAX_CONCURRENCY}) at a time (at least 1), leaving a slot for interactive calls. A task refused before dispatch as busy, rate-limited or short of memory is retried ` +
   `up to ${ASK_JOB_MAX_RETRIES} times with backoff; other failures are reported, not retried. ` +
@@ -2511,9 +2512,13 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
   // Computed now: no callback below may close over `ctx`, whose principal holds the bearer.
   const gatewaySlots = (ctx.cfg.maxInflight > 0 ? ctx.cfg.maxInflight : 1) - 1;
   const checkCredential = (): number | null => {
-    if (grantId !== undefined && !isOAuthGrantActive(grantId)) return null;
+    // OAuth: the grant must be active AND still hold a live access or refresh token, so a job
+    // survives access-token expiry while refresh is possible, but not a grant nobody can use.
+    if (grantId !== undefined && !isOAuthGrantUsable(grantId)) return null;
     const rec = lookupActiveKeyByHash(keyHash);
     if (rec === null || rec.scope !== submitted.scope || rec.tier !== submitted.tier) return null;
+    // max_parallel 0 blocks inference for the key: the job has no authority left to run.
+    if (rec.maxParallel <= 0) return null;
     current = {
       ...submitted,
       modelAllowList: rec.modelAllowList,
@@ -2530,6 +2535,8 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
   // principal (whose revalidate closure holds the presented token) is carried into the job.
   const { clientClosed: _requestClosed, signal: _requestSignal, principal: _requestPrincipal, ...jobCtxBase } = ctx;
   const jobStillAuthorized = (): boolean => {
+    // Latched: once a pre-dispatch lookup failed, no attempt of this job dispatches again.
+    if (lookupFailed) return false;
     try {
       return checkCredential() !== null;
     } catch {
@@ -2537,6 +2544,18 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
       return false;
     }
   };
+
+  // A credential that cannot run inference now (e.g. max_parallel 0) is refused before queuing.
+  let usable: number | null;
+  try {
+    usable = checkCredential();
+  } catch {
+    usable = null;
+  }
+  if (usable === null) {
+    return { text: "submit_batch: this credential cannot run inference jobs right now (no parallel slot, or its grant has no live token). Nothing was queued.",
+      isError: true, meta: { m5_code: "route_not_allowed", retryable: false }, trace: { traceOutcome: "forbidden", traceErrorClass: "route_not_allowed" } };
+  }
 
   const submitted_ = store.submit(owner, tasks, {
     checkCredential,
@@ -2561,6 +2580,8 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
         const code = entry.error?.m5_code ?? null;
         // Stopped (cancel, run-time limit, shutdown) before this attempt reached the backend: not run.
         if (!entry.ok && code === "client_closed" && signal.aborted) return null;
+        // The final pre-dispatch lookup failed (nothing dispatched): let the store stop the job.
+        if (lookupFailed) return null;
         if (entry.ok || code === null || !ASK_JOB_RETRY_CODES.has(code) || attempt >= ASK_JOB_MAX_RETRIES || signal.aborted || shouldStop()) {
           return entry;
         }

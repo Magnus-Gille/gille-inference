@@ -345,6 +345,7 @@ export class AskJobStore<R> {
     deadlineTimer.unref?.();
     const shouldStop = (): boolean => {
       if (job.cancelRequested || stop !== null) return true;
+      if (safeFault(job.runner)) { stopWith("credential_check_failed"); return true; }
       if (deadlineHit || this.now() >= deadline) { stopWith("time_limit"); return true; }
       if (job.abort.signal.aborted) { stopWith("gateway_shutdown"); return true; }
       return false;
@@ -394,6 +395,8 @@ export class AskJobStore<R> {
     } finally {
       clearTimeout(deadlineTimer);
     }
+    // A fault latched during the last tasks still stops (not completes) the job.
+    if (stop === null && !job.cancelRequested && safeFault(job.runner)) stopWith("credential_check_failed");
 
     const reason: AskJobNotRunReason = job.cancelRequested && stop === null ? "cancelled" : (stop ?? "cancelled");
     this.fillNotRun(job, reason);
