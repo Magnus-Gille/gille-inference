@@ -20,6 +20,7 @@ props=() unit=""
 while [ $# -gt 0 ]; do
   case $1 in
     --unit=*) unit=\${1#--unit=}; shift ;;
+    --description=*) echo "\${1#--description=}" >>"$STUB_STATE/descriptions"; shift ;;
     --slice=*|--service-type=*|--quiet|--wait|--pipe|--collect) shift ;;
     -p) props+=("$2"); shift 2 ;;
     --) shift; break ;;
@@ -164,6 +165,10 @@ describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
     expect(log).toContain("4.7.2.stable ->");
     // The sandbox reads the step files as another user through a read-only bind.
     expect(units().find((u) => u[0].endsWith("-s1"))).toContain(`BindReadOnlyPaths=${join(T, "state/spool", id)}:${join(T, "mnt/krutrok-spec")}`);
+    // Unit descriptions (journal Started/Finished lines) carry only the unit name, never the ref.
+    const descriptions = readFileSync(join(T, "stub", "descriptions"), "utf8").trim().split("\n");
+    expect(descriptions.length).toBeGreaterThan(0);
+    for (const d of descriptions) expect(d).toMatch(/^krutrok-render krutrok-render-[a-z0-9-]+$/);
     const tar = sh(`krutrok-render result ${id}`).trim();
     expect(sh(`tar -tf ${tar} | sort`)).toContain("./frames/f1.png");
     // The work tree is gone; the queue is empty; the spool is clean.

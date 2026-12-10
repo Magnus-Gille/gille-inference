@@ -1101,6 +1101,66 @@ rollback gateway "$2"
     expect(() => verifyReviewedRocmDropin(symlink, symlink)).toThrow(/not a regular file/);
   });
 
+  it("accepts the krutrok render lane only with its exact, loaded drop-in (INFER-562)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "gille-render-lane-"));
+    const dropin = join(dir, "70-krutrok-render.conf");
+    const template = readFileSync(join(root, "deploy/krutrok-render/gateway-lane.conf"));
+    const check = (
+      props: { groups: string; rw: string; loaded: string; group?: string; pid?: string; procGroups?: string; passwd?: string },
+      path = dropin,
+      mode?: string,
+    ): string =>
+      execFileSync("bash", [
+        "-c",
+        "source \"$1\"; groups=\"$3\"; rw=\"$4\"; loaded=\"$5\"; observed_mode=\"$6\"; group_entry=\"$7\"; main_pid=\"$8\"; " +
+          "show_value() { case \"$2\" in SupplementaryGroups) printf '%s\\n' \"$groups\" ;; ReadWritePaths) printf '%s\\n' \"$rw\" ;; DropInPaths) printf '%s\\n' \"$loaded\" ;; MainPID) printf '%s\\n' \"$main_pid\" ;; esac; }; " +
+          "getent() { if [ \"$1\" = passwd ]; then printf '%s\\n' \"$passwd_entries\"; else [ -n \"$group_entry\" ] && printf '%s\\n' \"$group_entry\"; fi; }; passwd_entries=\"${10}\"; " +
+          "process_groups() { printf ' %s\\n' \"$proc_groups\"; }; proc_groups=\"$9\"; " +
+          "require_owner_group() { [ \"$2:$3\" = root:root ]; }; " +
+          "require_mode() { [ -z \"$observed_mode\" ] || [ \"$observed_mode\" = \"$2\" ] || die \"$1 mode is $observed_mode, expected $2\"; }; " +
+          "require_gateway_render_lane home-gateway.service \"$2\"",
+        "--", script, path, props.groups, props.rw, props.loaded, mode ?? "",
+        props.group ?? "krutrok-render:x:4321:", props.pid ?? "", props.procGroups ?? "", props.passwd ?? "root:x:0:0::/root:/bin/bash",
+      ], { cwd: root, encoding: "utf8", stderr: "pipe" });
+    const data = "/var/lib/gille-inference/gateway/data";
+    const queue = "-/var/lib/krutrok-render/incoming";
+    // Absent: neither the group nor the queue path may appear.
+    expect(check({ groups: "", rw: data, loaded: "" })).toBe("");
+    expect(check({ groups: "", rw: data, loaded: "", pid: "77", procGroups: "44" })).toBe("");
+    expect(() => check({ groups: "", rw: data, loaded: "", pid: "77", procGroups: "4321" })).toThrow(/running gateway does not match/);
+    expect(check({ groups: "", rw: data, loaded: "", group: "" })).toBe("");
+    expect(() => check({ groups: "krutrok-render", rw: data, loaded: "" })).toThrow(/without its reviewed drop-in/);
+    expect(() => check({ groups: "", rw: `${data} ${queue}`, loaded: "" })).toThrow(/reviewed allowlist/);
+    // Present: exact bytes, loaded, group and exactly one extra writable path.
+    writeFileSync(dropin, template);
+    chmodSync(dropin, 0o644);
+    expect(check({ groups: "krutrok-render", rw: `${data} ${queue}`, loaded: dropin })).toBe("");
+    expect(() => check({ groups: "krutrok-render", rw: `${data} ${queue}`, loaded: "" })).toThrow(/not loaded/);
+    expect(() => check({ groups: "", rw: `${data} ${queue}`, loaded: dropin })).toThrow(/SupplementaryGroups differs/);
+    expect(() => check({ groups: "krutrok-render", rw: `${data} ${queue} /var/lib/krutrok-render`, loaded: dropin }))
+      .toThrow(/reviewed allowlist/);
+    expect(() => check({ groups: "krutrok-render render", rw: `${data} ${queue}`, loaded: dropin }))
+      .toThrow(/SupplementaryGroups differs/);
+    // Never through /etc/group, and never with a deleted group.
+    expect(() => check({ groups: "krutrok-render", rw: `${data} ${queue}`, loaded: dropin, group: "krutrok-render:x:4321:gille-gateway" }))
+      .toThrow(/has members/);
+    expect(() => check({ groups: "krutrok-render", rw: `${data} ${queue}`, loaded: dropin, passwd: "intruder:x:1500:4321::/home/i:/bin/sh" }))
+      .toThrow(/primary group/);
+    expect(() => check({ groups: "krutrok-render", rw: `${data} ${queue}`, loaded: dropin, group: "" }))
+      .toThrow(/missing group/);
+    // The running process must match the drop-in (fixture GIDs, no host procfs needed).
+    expect(check({ groups: "krutrok-render", rw: `${data} ${queue}`, loaded: dropin, pid: "77", procGroups: "44 4321" })).toBe("");
+    expect(() => check({ groups: "krutrok-render", rw: `${data} ${queue}`, loaded: dropin, pid: "77", procGroups: "44" }))
+      .toThrow(/running gateway does not match/);
+    expect(() => check({ groups: "krutrok-render", rw: `${data} ${queue}`, loaded: dropin }, dropin, "600")).toThrow(/mode is 600/);
+    writeFileSync(dropin, Buffer.concat([template, Buffer.from("ReadWritePaths=/var/lib/krutrok-render\n")]));
+    expect(() => check({ groups: "krutrok-render", rw: `${data} ${queue}`, loaded: dropin })).toThrow(/differs from the reviewed template/);
+    writeFileSync(dropin, template);
+    const link = join(dir, "link.conf");
+    symlinkSync(dropin, link);
+    expect(() => check({ groups: "krutrok-render", rw: `${data} ${queue}`, loaded: link }, link)).toThrow(/not a regular file/);
+  });
+
   it("retains the isolated user-manager requirement while softening only the backend restart dependency", () => {
     expect(verifyGatewayBackendRelations(
       "llama-swap.service user@999.service system.slice",
