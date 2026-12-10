@@ -27,7 +27,7 @@ const operatorSchema = z.object({
 }).strict();
 const quarantineBindingSchema = z.object({
   version: z.literal(1),
-  operation: z.literal("retain-orphan"),
+  operation: z.enum(["retain-orphan", "restore-quarantined"]),
   operatorSha256: DIGEST,
   launchSha256: DIGEST,
   bootId: z.string().regex(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/),
@@ -36,6 +36,7 @@ const quarantineBindingSchema = z.object({
   notAfterEpochMs: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
   leaseRoot: z.tuple([z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
     z.number().int().positive().max(Number.MAX_SAFE_INTEGER)]),
+  resumeIntentSha256: DIGEST.nullable().optional(),
 });
 
 function checkStage(): void {
@@ -190,27 +191,38 @@ export function runApprovedKrutrokRecoveryObservation(
 export function runApprovedKrutrokOrphanRetention(
   operatorDigest: string, recoveryDigest: string, apiKey: string, signal: AbortSignal,
 ): Promise<void> {
-  return runRecoveryOperator(operatorDigest, apiKey, signal, recoveryDigest);
+  return runRecoveryOperator(operatorDigest, apiKey, signal, { digest: recoveryDigest, restoreOnly: false });
+}
+
+export function runApprovedKrutrokOrphanRestoration(
+  operatorDigest: string, readinessDigest: string, apiKey: string, signal: AbortSignal,
+): Promise<void> {
+  return runRecoveryOperator(operatorDigest, apiKey, signal, { digest: readinessDigest, restoreOnly: true });
 }
 
 async function runRecoveryOperator(
-  operatorDigest: string, apiKey: string, signal: AbortSignal, recoveryDigest?: string,
+  operatorDigest: string, apiKey: string, signal: AbortSignal,
+  operation?: { digest: string; restoreOnly: boolean },
 ): Promise<void> {
   const plan = approvedOperatorPlan(operatorDigest, apiKey, signal);
   const inventory = approvedInventory(plan.inventory);
-  if (recoveryDigest !== undefined && (!DIGEST.safeParse(recoveryDigest).success || recoveryDigest === plan.approvalSha256)) {
-    throw new Error("Krutrök orphan retention requires a distinct approved recovery digest");
+  if (operation !== undefined && (!DIGEST.safeParse(operation.digest).success || operation.digest === plan.approvalSha256)) {
+    throw new Error("Krutrök orphan recovery requires a distinct approved recovery digest");
   }
-  const recovery = recoveryDigest === undefined ? undefined
-    : quarantineBindingSchema.parse(readApprovedJson(`${STAGE}/quarantine-approval.json`, recoveryDigest));
-  if (recovery !== undefined && (recovery.operatorSha256 !== operatorDigest || recovery.launchSha256 !== plan.approvalSha256
-    || recovery.gatewayUid !== plan.gatewayUid || recovery.notAfterEpochMs <= Date.now())) {
-    throw new Error("Krutrök orphan retention did not match the live operator approval");
+  const restoreOnly = operation?.restoreOnly === true;
+  const approvalName = restoreOnly ? "readiness-approval.json" : "quarantine-approval.json";
+  const recovery = operation === undefined ? undefined
+    : quarantineBindingSchema.parse(readApprovedJson(`${STAGE}/${approvalName}`, operation.digest));
+  if (recovery !== undefined && (recovery.operation !== (restoreOnly ? "restore-quarantined" : "retain-orphan")
+    || recovery.operatorSha256 !== operatorDigest || recovery.launchSha256 !== plan.approvalSha256
+    || recovery.gatewayUid !== plan.gatewayUid || recovery.notAfterEpochMs <= Date.now()
+    || (restoreOnly && recovery.resumeIntentSha256 == null))) {
+    throw new Error("Krutrök orphan recovery did not match the live operator approval");
   }
   const leaseRootDigest = recovery === undefined ? null
     : digestGpuLeaseRootIdentity({ dev: recovery.leaseRoot[0], ino: recovery.leaseRoot[1] });
   const quarantine = recovery === undefined || leaseRootDigest === null ? undefined
-    : { bootId: recovery.bootId, runId: recovery.runId, leaseRootDigest };
+    : { bootId: recovery.bootId, runId: recovery.runId, leaseRootDigest, requireAbsent: restoreOnly };
   if (recovery !== undefined && quarantine === undefined) throw new Error("invalid approved lease root");
   const archive = openSync(`${STAGE}/krutrok-probe.pyz`, INPUT_FLAGS);
   try {
@@ -218,8 +230,9 @@ async function runRecoveryOperator(
     const fetch = createKrutrokOperatorFetch(plan.gatewayUid);
     const bounded = AbortSignal.any([signal, AbortSignal.timeout(recovery === undefined ? 18_000 : 35_000)]);
     bounded.throwIfAborted();
-    const command = recoveryDigest === undefined ? ["--observe-recovery", plan.approvalSha256]
-      : ["--quarantine-orphan", operatorDigest, plan.approvalSha256, recoveryDigest];
+    const command = operation === undefined ? ["--observe-recovery", plan.approvalSha256]
+      : [restoreOnly ? "--restore-quarantined" : "--quarantine-orphan",
+        operatorDigest, plan.approvalSha256, operation.digest];
     const child = spawn("/usr/bin/python3", ["-I", "-S", "-B", "/proc/self/fd/5", ...command], {
       detached: true,
       cwd: "/",
@@ -276,10 +289,12 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const observe = args[0] === "--observe-recovery";
   const quarantine = args[0] === "--quarantine-orphan";
-  const operatorDigest = args[observe || quarantine ? 1 : 0];
-  if (operatorDigest === undefined || args.length !== (quarantine ? 3 : observe ? 2 : 1)) {
+  const restore = args[0] === "--restore-quarantined";
+  const operatorDigest = args[observe || quarantine || restore ? 1 : 0];
+  if (operatorDigest === undefined || args.length !== (quarantine || restore ? 3 : observe ? 2 : 1)) {
     console.error("usage: node krutrok-probe-operator.js [--observe-recovery] OPERATOR_SHA256"
-      + " | --quarantine-orphan OPERATOR_SHA256 RECOVERY_SHA256");
+      + " | --quarantine-orphan OPERATOR_SHA256 RECOVERY_SHA256"
+      + " | --restore-quarantined OPERATOR_SHA256 READINESS_SHA256");
     process.exitCode = 2;
     return;
   }
@@ -291,6 +306,8 @@ async function main(): Promise<void> {
     const apiKey = process.env.M5_MAINTENANCE_KEY ?? "";
     if (quarantine) {
       await runApprovedKrutrokOrphanRetention(operatorDigest, args[2]!, apiKey, cancelled.signal);
+    } else if (restore) {
+      await runApprovedKrutrokOrphanRestoration(operatorDigest, args[2]!, apiKey, cancelled.signal);
     } else if (observe) {
       await runApprovedKrutrokRecoveryObservation(operatorDigest, apiKey, cancelled.signal);
     } else {

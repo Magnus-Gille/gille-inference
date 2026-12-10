@@ -14,6 +14,7 @@ from .krutrok_probe_supervisor import BOOT_ID, HOST_WITNESS, ID, ProbeRefused
 from .krutrok_probe_systemd import Identity, parse_protected_baseline
 
 RECOVERY_PLAN_NAME = "quarantine-approval.json"
+READINESS_PLAN_NAME = "readiness-approval.json"
 QUEUE_PARENT = "/var/lib/gille-inference/gateway"
 ARCHIVE = f"{HOST_WITNESS}/quarantine"
 QUARANTINE_NS = 30_000_000_000
@@ -47,7 +48,7 @@ def _identity(value):
     return Identity(*value)
 
 
-def parse_retention_plan(raw, policy):
+def parse_retention_plan(raw, policy, *, restore_only=False):
     try:
         # A single canonical document keeps the root and operator interpretations identical.
         if not raw.endswith(b"\n"):
@@ -57,7 +58,8 @@ def parse_retention_plan(raw, policy):
                 "version", "operation", "bootId", "runId", "operatorSha256", "launchSha256", "notAfterEpochMs",
                 "notAfterBoottimeNs", "gatewayUid", "leaseRoot", "archive", "protectedHost", "resumeIntentSha256",
         } or type(fields["version"]) is not int or fields["version"] != 1
-                or fields["operation"] != "retain-orphan"
+                or fields["operation"] != ("restore-quarantined" if restore_only else "retain-orphan")
+                or (restore_only and fields["resumeIntentSha256"] is None)
                 or BOOT_ID.fullmatch(fields["bootId"]) is None or ID.fullmatch(fields["runId"]) is None
                 or not _digest(fields["operatorSha256"]) or not _digest(fields["launchSha256"])
                 or type(fields["notAfterEpochMs"]) is not int or not 0 < fields["notAfterEpochMs"] <= SAFE_INTEGER
@@ -117,7 +119,7 @@ class PinnedRecoveryQueue:
 
 
 def retain_approved_orphan(io, gate, run, plan, approval_digest, deadline_ns, queue, archive,
-                           controls, verify_approvals):
+                           controls, verify_approvals, *, restore_only=False):
     if ((run.boot_id, run.run_id) != (plan.boot, plan.run) or gate.boot_id != plan.boot
             or Identity.from_stat(os.fstat(archive.fd)) != plan.archive):
         raise ProbeRefused("quarantine approval does not bind this run and archive")
@@ -158,11 +160,19 @@ def retain_approved_orphan(io, gate, run, plan, approval_digest, deadline_ns, qu
                 raise ProbeRefused("gateway health did not match the approved host and queue state")
             verify_host()
 
+        def verify_mutation_authority():
+            verify_host()
+            # Host sampling can take time, so recheck exact files and both clocks last.
+            verify_approvals()
+
         verify_host()
         outcome = quarantine_orphaned_lease(
-            io, gate, run, queue, archive, approval, verify_health=verify_health, verify_authority=verify_approvals,
+            io, gate, run, queue, archive, approval, verify_health=verify_health,
+            verify_authority=verify_mutation_authority if restore_only else verify_approvals,
+            restore_only=restore_only,
         )
-        verify_host()
+        if not restore_only:
+            verify_host()
         if next(channels, None) is not None:
             raise ProbeRefused("orphan recovery did not consume both gateway observations")
         return outcome

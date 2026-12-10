@@ -234,6 +234,7 @@ class DurableProbeGate:
         self.clock = clock
         self.publish_release = publish_release
         self.writer_guard = writer_guard
+        self.lease_writer_held = False
         self.used = False
         self.run_id = None
         self.deadline_ns = None
@@ -245,6 +246,17 @@ class DurableProbeGate:
         self.release_may_have_been_published = False
         self.retired_release = None
         self.start_evidence = None
+
+    @contextmanager
+    def lease_writer_section(self):
+        if self.lease_writer_held:
+            raise ProbeRefused("probe supervisor already holds the lease writer lock")
+        with self.writer_guard(self.witness):
+            self.lease_writer_held = True
+            try:
+                yield
+            finally:
+                self.lease_writer_held = False
 
     def require_unused(self) -> None:
         if self.used:
@@ -505,7 +517,7 @@ class DurableProbeGate:
 
         publish(self.stage, RELEASE, value, publish_before_deadline)
 
-    def retain_release_acknowledgement(self, staged_release):
+    def retain_release_acknowledgement(self, staged_release, verify_authority):
         if not self.recovery_only and self.start_evidence is None:
             # A known unsealed lifecycle cannot adopt the prior run's seal.
             return
@@ -544,6 +556,7 @@ class DurableProbeGate:
             verify_before_retirement()
             if self.read_retired_release(self.boot_id, self.run_id, self.deadline_ns) is not None:
                 raise ProbeRefused("another retirement receipt appeared before publication")
+            verify_authority()
             replace(directory_fd, source, destination)
 
         existing = self.read_retired_release(self.boot_id, self.run_id, self.deadline_ns)
@@ -562,32 +575,46 @@ class DurableProbeGate:
         self.retired_release = receipt
 
     def finish_after_verified_restoration(self) -> None:
-        with self.writer_guard(self.witness):
+        with self.lease_writer_section():
+            self.finish_locked_after_verified_restoration()
+
+    def finish_locked_after_verified_restoration(self, *, verify_before_ready=lambda: None,
+                                                 verify_authority=lambda: None) -> None:
+        """Finish a verified restoration in the caller's canonical writer section."""
+        if not self.lease_writer_held:
+            raise ProbeRefused("restoring readiness requires the canonical lease writer lock")
+        self.require_owned_block()
+        value = self.read_staged_release()
+        if value is not None:
+            if value != self.issued:
+                raise ProbeRefused("refusing to retire a different probe release")
+            self.retain_release_acknowledgement(value, verify_authority)
+            if self.read_staged_release() != value:
+                raise ProbeRefused("staged release changed before removing it")
+            # Sample exact authorization and deadlines last, immediately before mutation.
+            verify_authority()
+            os.unlink(RELEASE, dir_fd=self.stage.fd)
+            self.issued = None
+        elif self.release_may_have_been_published and self.retired_release is None:
+            raise ProbeRefused("possibly published release disappeared before retirement")
+        # This also completes a previous unlink whose directory fsync failed.
+        os.fsync(self.stage.fd)
+
+        def publish_ready(directory_fd, source, destination):
+            verify_before_ready()
             self.require_owned_block()
-            value = self.read_staged_release()
-            if value is not None:
-                if value != self.issued:
-                    raise ProbeRefused("refusing to retire a different probe release")
-                self.retain_release_acknowledgement(value)
-                os.unlink(RELEASE, dir_fd=self.stage.fd)
-            elif self.release_may_have_been_published and self.retired_release is None:
-                raise ProbeRefused("possibly published release disappeared before retirement")
-            # This also completes a previous unlink whose directory fsync failed.
-            os.fsync(self.stage.fd)
+            self.require_empty_stage()
+            if self.retired_release is not None:
+                if self.read_retired_release(self.boot_id, self.run_id, self.deadline_ns) != self.retired_release:
+                    raise ProbeRefused("retirement receipt changed before readiness")
+                self.verify_retired_start(self.retired_release)
+            verify_authority()
+            replace(directory_fd, source, destination)
 
-            def publish_ready(directory_fd, source, destination):
-                self.require_owned_block()
-                self.require_empty_stage()
-                if self.retired_release is not None:
-                    if self.read_retired_release(self.boot_id, self.run_id, self.deadline_ns) != self.retired_release:
-                        raise ProbeRefused("retirement receipt changed before readiness")
-                    self.verify_retired_start(self.retired_release)
-                replace(directory_fd, source, destination)
-
-            publish(self.witness, WITNESS, record(self.boot_id, "ready"), publish_ready)
-            self.run_id = None
-            self.deadline_ns = None
-            self.blocked_record = None
+        publish(self.witness, WITNESS, record(self.boot_id, "ready"), publish_ready)
+        self.run_id = None
+        self.deadline_ns = None
+        self.blocked_record = None
 
 
 @contextmanager

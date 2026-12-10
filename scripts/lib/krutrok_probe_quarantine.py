@@ -130,15 +130,15 @@ def _require_absent_pid(pid):
 def quarantine_orphaned_lease(
     io, gate, run: ClosedProbeRun, queue, retained: PinnedDirectory, approval: QuarantineApproval,
     *, verify_health: Callable[[ProbeStartEvidence, str], None], verify_authority: Callable[[], None],
-    rename=rename_noreplace,
+    restore_only: bool = False, rename=rename_noreplace,
 ) -> str:
-    """Move the approved mutex once or complete a same-boot interrupted move.
+    """Retain the approved mutex or restore readiness from an exact retained archive.
 
     The trusted caller supplies the pinned canonical queue, the private root archive,
     and verifies authorized protected-service and authenticated gateway health in
     verify_health. The caller rechecks exact approved inputs and both expiry
-    clocks at each mutation through verify_authority. This function never
-    publishes readiness or closes a foreign window.
+    clocks at each mutation through verify_authority. An explicitly approved
+    restoration requires an already retained archive and never moves a holder.
     """
     if (not isinstance(approval, QuarantineApproval) or not isinstance(run, ClosedProbeRun)
             or BOOT_ID.fullmatch(approval.boot_id) is None or ID.fullmatch(approval.run_id) is None
@@ -151,6 +151,7 @@ def quarantine_orphaned_lease(
             or SHA256.fullmatch(approval.launch_sha256) is None
             or SHA256.fullmatch(approval.recovery_sha256) is None
             or approval.launch_sha256 == approval.recovery_sha256
+            or (restore_only and approval.resume_intent_sha256 is None)
             or (approval.resume_intent_sha256 is not None
                 and SHA256.fullmatch(approval.resume_intent_sha256) is None)):
         raise ProbeRefused("invalid separate same-boot orphan recovery approval")
@@ -176,7 +177,7 @@ def quarantine_orphaned_lease(
             raise ProbeRefused("orphan recovery approval expired")
         return archive_identity
 
-    with gate.writer_guard(gate.witness), io.until(approval.expires_ns):
+    with gate.lease_writer_section(), io.until(approval.expires_ns):
         archive_identity = check_boundary()
         evidence = verify_stopped_systemd_probe(io, gate, run, plan_digest=approval.launch_sha256)
         old_gateway, = [service for service in evidence.protected_host.services
@@ -199,6 +200,8 @@ def quarantine_orphaned_lease(
             _require_absent_pid(old_gateway.pid)
 
         source, saved = sample(queue, HOLDER), sample(retained, archive)
+        if restore_only and (source is not None or saved is None):
+            raise ProbeRefused("readiness requires an absent canonical holder and an already retained lease")
         if (source is None) == (saved is None):
             raise ProbeRefused("orphan recovery needs exactly one canonical or retained lease")
         holder = source if source is not None else saved
@@ -247,10 +250,54 @@ def quarantine_orphaned_lease(
             verify_authority()
             rename(queue.fd, HOLDER, archive, target_directory_fd=retained.fd)
 
+        def verify_archive(*, sync=False):
+            if (sample(queue, HOLDER) is not None or sample(retained, archive, sync=sync) != holder
+                    or read_intent() != value or check_boundary() != archive_identity):
+                raise ProbeRefused("retained orphan lease could not be reconciled")
+
         os.fsync(retained.fd)
         os.fsync(queue.fd)
+        if restore_only:
+            verify_archive(sync=True)
+            readiness_name = f"readiness-{run.run_id}-{approval.recovery_sha256}.json"
+            readiness_record = canonical({
+                "version": 1, "state": "verified-before-ready", "bootId": run.boot_id, "runId": run.run_id,
+                "deadlineNs": str(run.deadline_ns), "leaseSha256": evidence.lease_digest,
+                "readinessApprovalSha256": approval.recovery_sha256, "intentSha256": approval.resume_intent_sha256,
+            }) + b"\n"
+            readiness_recorded = False
+
+            def authorize_restoration():
+                verify_archive()
+                _require_absent_pid(old_gateway.pid)
+                if readiness_recorded and read_record(
+                        retained, readiness_name, mode=0o600, maximum=MAX_INTENT) != readiness_record:
+                    raise ProbeRefused("readiness authorization record changed")
+                verify_authority()
+
+            def publish_readiness_record(directory_fd, temporary, name):
+                authorize_restoration()
+                rename_noreplace(directory_fd, temporary, name)
+
+            def verify_before_ready():
+                nonlocal readiness_recorded
+                verify("absent")
+                try:
+                    previous_readiness = read_record(retained, readiness_name, mode=0o600, maximum=MAX_INTENT)
+                except FileNotFoundError:
+                    publish(retained, readiness_name, readiness_record, publish_readiness_record,
+                            mode=0o600, maximum=MAX_INTENT)
+                else:
+                    if previous_readiness != readiness_record:
+                        raise ProbeRefused("conflicting readiness authorization record")
+                    os.fsync(retained.fd)
+                readiness_recorded = True
+
+            gate.finish_locked_after_verified_restoration(
+                verify_before_ready=verify_before_ready, verify_authority=authorize_restoration,
+            )
+            return "ready"
+
         verify("absent")
-        if (sample(queue, HOLDER) is not None or sample(retained, archive, sync=True) != holder
-                or read_intent() != value or check_boundary() != archive_identity):
-            raise ProbeRefused("retained orphan lease could not be reconciled")
+        verify_archive(sync=True)
         return "quarantined" if source is not None else "reconciled"

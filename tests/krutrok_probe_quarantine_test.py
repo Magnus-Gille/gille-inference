@@ -40,6 +40,11 @@ class Gate:
         finally:
             self.holding = False
 
+    @contextmanager
+    def lease_writer_section(self):
+        with self.writer_guard(self.witness):
+            yield
+
     def require_owned_block(self):
         if not self.closed or not self.holding:
             raise ProbeRefused("closed witness and writer lock are required")

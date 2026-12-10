@@ -122,6 +122,15 @@ describe("observeKrutrokRecovery", () => {
     expect(occupied.replies.text).toBe("");
   });
 
+  it("requires an absent holder on the first observation when restoring readiness", async () => {
+    const leaseRootDigest = "c".repeat(64);
+    const frame = FRAME.replace("observe-recovery", "observe-quarantine") + " " + leaseRootDigest;
+    const run = start([frame + "\n"], recoveryResponse({ leaseRootDigest, mutexState: "matched" }), undefined,
+      { bootId: BOOT_ID, runId: RUN_ID, leaseRootDigest, requireAbsent: true });
+    await expect(run.promise).rejects.toThrow("did not match");
+    expect(run.replies.text).toBe("");
+  });
+
   it("rejects a doubled request frame without a positive acknowledgement", async () => {
     const run = start([`${FRAME}\n${FRAME}\n`]);
     await expect(run.promise).rejects.toThrow();

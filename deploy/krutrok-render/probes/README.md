@@ -318,5 +318,27 @@ root supervisor also checks independently approved replacement-service identitie
 processes and OOM counters around both observations. It verifies the exact approval files and
 both time limits again immediately before publishing intent and before retaining the holder. On a lost acknowledgement the operator
 keeps the fence closed and requires reconciliation of the retained evidence. Successful
-retention reports a closed witness. Reopening GPU admission is a separate verified restoration
-step under the host owner’s approved procedure.
+retention reports a closed witness.
+
+### Restoring readiness from a retained lease
+
+Run the reviewed operator with `--restore-quarantined OPERATOR_SHA256 READINESS_SHA256`
+only under separate exact restoration approval. The distinct root-owned mode-0600
+`readiness-approval.json` has the same canonical field set as the retention approval,
+operation `restore-quarantined`, and the required `resumeIntentSha256` for the exact saved
+intent. Preserve the archive directory and its inode. This command requires the matched holder
+already in the private archive and an absent canonical holder. It has no authority to move a
+holder left in the canonical queue.
+
+Both fresh authenticated observations must report an absent holder for the same approved queue,
+run and lease. The host keeps the canonical lease writer lock from checking the archive through
+the final ready publication. It verifies the bound stopped slice, replacement host baseline,
+pinned processes, retained contents and approval around stage cleanup and at the final write.
+The second gateway observation happens after stage cleanup. A refused observation leaves the
+witness closed and the retained stage acknowledgement available for another verification.
+
+The archive's `readiness-<runId>-<readinessSha256>.json` records the verified attempt before
+readiness publication. It preserves the exact approval and retention intent hashes. On a
+lost acknowledgement, use the authoritative current-boot witness and retained evidence for
+reconciliation. The readiness attempt record does not confirm that the witness replacement
+happened. The operator prints `recoveryWitness: "ready"` after durable replacement and readback.

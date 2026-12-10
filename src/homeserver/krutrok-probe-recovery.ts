@@ -14,6 +14,7 @@ export interface QuarantineObservationBinding {
   bootId: string;
   runId: string;
   leaseRootDigest: string;
+  requireAbsent?: boolean;
   afterRetention?: { leaseDigest: string; deadlineNs: string };
 }
 
@@ -83,7 +84,8 @@ export async function observeKrutrokRecovery(
   if (Object.keys(fields).length !== (quarantine === undefined ? 7 : 8) || fields["observed"] !== true
     || fields["bootId"] !== bootId || fields["runId"] !== runId || fields["deadlineNs"] !== deadlineNs
     || fields["leaseDigest"] !== leaseDigest || fields["leaseRootDigest"] !== leaseRootDigest
-    || (mutex !== "absent" && (mutex !== "matched" || quarantine?.afterRetention !== undefined))) {
+    || (mutex !== "absent" && (mutex !== "matched" || quarantine?.requireAbsent === true
+      || quarantine?.afterRetention !== undefined))) {
     throw new Error("Krutrök recovery observation did not match the requested run and lease");
   }
   const health = parseProbeHealth(fields["probeHealth"]);
