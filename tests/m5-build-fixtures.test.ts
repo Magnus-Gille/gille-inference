@@ -100,7 +100,9 @@ describe("m5 build fixtures", () => {
     expect(await main(argv, { buildRunner, output: quiet, error: err, cwd: worktree } as any)).toBe(0);
     expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ exit_code: 0, fixtures: { "sou40-v1": { "SoU40.wav": digest } } });
     expect(stderr.join("")).not.toContain("SoU40.wav");
-    expect(await main(argv, { buildRunner, output: quiet, error: err, cwd: worktree } as any)).not.toBe(0);
+    let reran = false;
+    expect(await main(argv, { buildRunner: async () => { reran = true; return { exit_code: 0 }; }, output: quiet, error: err, cwd: worktree } as any)).not.toBe(0);
+    expect(reran).toBe(false); // refused before the build is sent
     // A receipt inside the worktree could be overwritten by a pulled artifact: refused up front.
     let ran = false;
     const inside = ["build", "--fixture", "sou40-v1", "--receipt", "reports/r.json", "--pull", "reports/r.json", "--", "true"];

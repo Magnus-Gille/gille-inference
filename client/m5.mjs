@@ -5,7 +5,7 @@
  * Credentials are resolved internally from macOS Keychain or protected Linux profile files.
  * This command has no key/token/environment/argv or profile-config credential input.
  */
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -323,6 +323,11 @@ function assertReceiptOutsideWorktree(receipt, cwd) {
   }
   if (top.status !== 0 || parent === root || parent.startsWith(root + sep)) {
     throw new M5ClientError("invalid_args", "--receipt must name a file outside the worktree being built.");
+  }
+  // Checked before the job is sent, so a stale receipt never costs a fixture run; the final
+  // write still uses exclusive creation.
+  if (existsSync(resolve(cwd, receipt))) {
+    throw new M5ClientError("invalid_args", "--receipt names an existing file; choose a new path.");
   }
 }
 

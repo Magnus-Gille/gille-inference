@@ -11,6 +11,7 @@ network, or changes a service.
 
     sudo python3 -I <payload>/scripts/import-m5-build-fixture.py sou40-v1 /path/to/bundle
 """
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -101,8 +102,12 @@ def remove_stale_staging(root):
 
 
 def check_headroom(root, source_dir, manifest, limit):
-    """Refuse before writing anything if the copy would cut into the host's free-space reserve."""
+    """Refuse before writing anything if the copy would cut into the host's free-space reserve.
+
+    Returns each file's approved size; the copy may not write a byte more than that.
+    """
     needed = 0
+    sizes = {}
     for name in manifest:
         try:
             info = os.stat(name, dir_fd=source_dir, follow_symlinks=False)
@@ -111,11 +116,13 @@ def check_headroom(root, source_dir, manifest, limit):
         if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
             raise ImportRefused('import refused, nothing installed: ' + name + ' must be a bounded regular file')
         needed += info.st_size
+        sizes[name] = info.st_size
     usage = shutil.disk_usage(root)
     reserve = max(MIN_RESERVE_BYTES, int(usage.total * RESERVE_FRACTION))
     if usage.free - needed < reserve:
         raise ImportRefused('import refused, nothing installed: the host filesystem would drop below its '
                             'free-space reserve (' + str(reserve) + ' bytes); free space first')
+    return sizes
 
 
 def import_fixture(worker, fixture_id, source, root, uid, gid):
@@ -135,6 +142,19 @@ def import_fixture(worker, fixture_id, source, root, uid, gid):
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != uid
             or stat.S_IMODE(info.st_mode) != 0o755):
         raise ImportRefused(str(root) + ' must be an owner-controlled 0755 directory')
+    # One import at a time: stale-staging cleanup must never touch a live import's staging.
+    lock = os.open(root / '.import.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ImportRefused('another fixture import is running; retry after it finishes') from error
+        return _import_locked(worker, fixture_id, manifest, source, root, uid, gid)
+    finally:
+        os.close(lock)
+
+
+def _import_locked(worker, fixture_id, manifest, source, root, uid, gid):
     target = root / fixture_id
     if target.exists() or target.is_symlink():
         raise ImportRefused('fixture already imported; removing or replacing it is a separate approved step')
@@ -144,7 +164,7 @@ def import_fixture(worker, fixture_id, source, root, uid, gid):
     except OSError as error:
         raise ImportRefused('import refused, nothing installed: unreadable source directory') from error
     try:
-        check_headroom(root, source_fd, manifest, worker.MAX_FIXTURE_FILE)
+        sizes = check_headroom(root, source_fd, manifest, worker.MAX_FIXTURE_FILE)
     finally:
         os.close(source_fd)
     staging = Path(tempfile.mkdtemp(prefix='.import-', dir=root))  # 0700, owner only
@@ -155,7 +175,7 @@ def import_fixture(worker, fixture_id, source, root, uid, gid):
             staging_dir = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 for name in sorted(manifest):
-                    digest = copy_pinned(source_dir, name, staging_dir, uid, gid, worker.MAX_FIXTURE_FILE)
+                    digest = copy_pinned(source_dir, name, staging_dir, uid, gid, sizes[name])
                     if digest != manifest[name]:
                         raise ValueError(name + ' does not match its pinned SHA-256')
                 # Only now, with every digest matched, do the files become readable.

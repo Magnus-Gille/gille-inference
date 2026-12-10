@@ -50,6 +50,14 @@ class Fixtures(unittest.TestCase):
         self.base = Path(self.tmp.name)
         self.root = self.base / 'fixtures'
         self.uid, self.gid = os.getuid(), os.getgid()
+        # The host's real free space is not under test here (see the headroom test).
+        for name, value in (('MIN_RESERVE_BYTES', 0), ('RESERVE_FRACTION', 0)):
+            reserve = mock.patch.object(imp, name, value)
+            reserve.start()
+            self.addCleanup(reserve.stop)
+
+    def entries(self):
+        return sorted(p.name for p in self.root.iterdir() if p.name != '.import.lock')
 
     def imported(self):
         return imp.import_fixture(w, 'demo-v1', str(bundle(self.base / 'src')), self.root, self.uid, self.gid)
@@ -81,7 +89,7 @@ class Fixtures(unittest.TestCase):
         for name in FILES:
             self.assertEqual((self.root / 'demo-v1' / name).stat().st_mode & 0o777, 0o644)
         self.assertEqual(w.verify_fixture('demo-v1', root=self.root, owner=self.uid), MANIFEST['demo-v1'])
-        self.assertEqual([p.name for p in self.root.iterdir()], ['demo-v1'])  # no staging left
+        self.assertEqual(self.entries(), ['demo-v1'])  # no staging left
 
     def test_import_refuses_mismatch_missing_link_and_existing_without_installing(self):
         cases = {
@@ -93,13 +101,13 @@ class Fixtures(unittest.TestCase):
                 source = bundle(self.base / label, files)
                 with self.assertRaises(imp.ImportRefused):
                     imp.import_fixture(w, 'demo-v1', str(source), self.root, self.uid, self.gid)
-                self.assertEqual(list(self.root.iterdir()), [])
+                self.assertEqual(self.entries(), [])
         linked = bundle(self.base / 'linked', {'model.onnx': FILES['model.onnx']})
         (self.base / 'outside.wav').write_bytes(FILES['a.wav'])
         (linked / 'a.wav').symlink_to(self.base / 'outside.wav')
         with self.assertRaises(imp.ImportRefused):
             imp.import_fixture(w, 'demo-v1', str(linked), self.root, self.uid, self.gid)
-        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(self.entries(), [])
         with self.assertRaises(imp.ImportRefused):
             imp.import_fixture(w, 'unknown', str(linked), self.root, self.uid, self.gid)
         self.imported()
@@ -110,14 +118,14 @@ class Fixtures(unittest.TestCase):
         with mock.patch.object(w, 'verify_fixture', side_effect=w.BuildError('bad')):
             with self.assertRaises(imp.ImportRefused):
                 self.imported()
-        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(self.entries(), [])
 
     def test_import_refuses_without_disk_headroom_before_writing(self):
         usage = imp.shutil.disk_usage(self.base)
-        with mock.patch.object(imp, 'MIN_RESERVE_BYTES', usage.free):
+        with mock.patch.object(imp, 'MIN_RESERVE_BYTES', usage.free + 1):
             with self.assertRaisesRegex(imp.ImportRefused, 'reserve'):
                 self.imported()
-        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(self.entries(), [])
 
     def test_import_removes_stale_staging_from_an_interrupted_run(self):
         self.root.mkdir(mode=0o755)
@@ -126,7 +134,28 @@ class Fixtures(unittest.TestCase):
         stale.mkdir()
         (stale / 'a.wav').write_bytes(b'partial')
         self.imported()
-        self.assertEqual([p.name for p in self.root.iterdir()], ['demo-v1'])
+        self.assertEqual(self.entries(), ['demo-v1'])
+
+    def test_overlapping_imports_refuse_and_leave_live_staging_alone(self):
+        self.root.mkdir(mode=0o755)
+        self.root.chmod(0o755)
+        live = self.root / '.import-live'
+        live.mkdir()
+        held = os.open(self.root / '.import.lock', os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            imp.fcntl.flock(held, imp.fcntl.LOCK_EX)
+            with self.assertRaisesRegex(imp.ImportRefused, 'another fixture import'):
+                self.imported()
+            self.assertTrue(live.exists())
+        finally:
+            os.close(held)
+
+    def test_copy_never_writes_beyond_the_approved_size(self):
+        source = bundle(self.base / 'grow')
+        with mock.patch.object(imp, 'check_headroom', return_value={'a.wav': 2, 'model.onnx': 7}):
+            with self.assertRaisesRegex(imp.ImportRefused, 'size limit'):
+                imp.import_fixture(w, 'demo-v1', str(source), self.root, self.uid, self.gid)
+        self.assertEqual(self.entries(), [])
 
     def test_import_refuses_a_loose_root(self):
         self.root.mkdir(mode=0o777)
