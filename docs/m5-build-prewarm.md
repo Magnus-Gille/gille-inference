@@ -54,7 +54,8 @@ the build account the script:
    take all three worker slot locks with no build-account container running. It stops on its own
    after two hours, and stops early when the operator's SSH connection is gone;
 2. checks the lockfiles. Cargo: every remote package is from crates.io with a checksum, or from a
-   `github.com` repository pinned to a full commit; the checked `Cargo.lock` is the one at the
+   `github.com` repository pinned with `rev = "<full commit>"` (a branch, tag, short rev or the
+   default branch is refused, see below); the checked `Cargo.lock` is the one at the
    workspace root, confirmed with `cargo locate-project --workspace` in an offline container;
    `package.workspace` and project `.cargo/config*` files are refused, since they could change
    what builds resolve. npm: lockfile version 2 or 3, no workspaces, no linked or bundled entries,
@@ -80,9 +81,9 @@ the build account the script:
    with a private `CARGO_HOME` that holds only the candidate config and the cache mounted
    read-only, so the proof sees exactly what activation installs; and `npm ci --offline`;
 7. only then activates the managed `cargo/config.toml`, which replaces crates.io and every git
-   source prewarmed so far with the local copies and sets `ORT_LIB_LOCATION`. The new file is
-   written before a legacy `cargo/config` is removed. The list of git sources and the ONNX Runtime
-   location (version and target) is kept in `prewarm-state.json` beside the cache, outside every
+   commit prewarmed so far with the local copies. It never sets `ORT_LIB_LOCATION` (see ONNX
+   Runtime below). The new file is written before a legacy `cargo/config` is removed. The list of
+   git commits is kept in `prewarm-state.json` beside the cache, outside every
    build mount, so a later revision keeps the earlier ones working. It is written as
    `prewarm-state.pending.json` before activation and renamed after it, both with the SHA-256 of
    the config they belong to; the next run compares the live config with both and refuses if it
@@ -90,24 +91,34 @@ the build account the script:
    and swapped in by rename; a run killed between the two renames is repaired by the next run
    before anything else in that directory changes.
 
-Before anything is downloaded, step 2 also refuses what would make the shared config wrong for
-another revision. The first three have no override, because the other revision would keep
-building without noticing (a Cargo directory source matches package name and version, not the
-locked commit, and ort-sys does not check the library version):
+One Cargo config serves every worktree of the project, and nothing checks it again when a build
+starts. So nothing in it may be right for one revision and wrong for another:
 
-- a git selector (repository plus `rev`, `tag` or `branch`) that the cache already serves at
-  another commit. A `rev=` pin is its own selector, so revisions pinned by commit never conflict;
-- an ort-sys version or target other than the recorded one, also when `--ort-target` is not given;
-- ort features outside the CPU (`none`) artifact this prewarm fetches, such as an execution
-  provider (`cuda`, `webgpu`, ...);
+- Git dependencies must be pinned by full commit (`rev = "<40 hex>"`). Cargo replaces a source by
+  repository and selector, and a directory source matches package name and version, not the
+  locked commit. With a branch or tag, a revision whose lock moved to another commit would
+  silently build the old vendored copy. With a full-commit `rev`, the selector is the commit, so
+  a revision pinned to another commit misses the replacement and fails offline instead.
+- ONNX Runtime is not in the shared config, because ort-sys does not check the library version.
+  Each prewarmed copy is unpacked under `native/onnxruntime-ortsys-<version>-none-<sha>-<target>`
+  and the run prints how to use it; a build names the copy matching its own lock, for example
+  `m5 build -- env ORT_LIB_LOCATION=/cache/native/onnxruntime-ortsys-2.0.0-rc.12-none-acc1cba79c33-x86_64-unknown-linux-gnu cargo test --locked --offline ...`.
+  Several versions can coexist. `--ort-target` also refuses ort features outside the CPU
+  (`none`) artifact, such as an execution provider (`cuda`, `webgpu`, ...); the check reads the
+  snapshot's manifests and cannot see renamed or transitive feature activation, which is why the
+  directory name carries `none`.
+
+Before anything is downloaded, step 2 also refuses:
+
 - unless the owner passes `--replace-cargo-config` after review, an existing unmanaged cache
   Cargo config. With the flag it is kept once as `config.prev`/`config.toml.prev` (an existing
   `.prev` is never overwritten; a different one makes the run refuse) and the managed file
   replaces it. Its settings are not merged, so review it first;
-- a cache Cargo config that is a link, a managed config without `prewarm-state.json`, or a
-  managed config that changed since the last prewarm (follow Undo, then prewarm again).
+- a cache Cargo config that is a link, larger than 1 MiB, a managed config without
+  `prewarm-state.json`, or a managed config that changed since the last prewarm (follow Undo,
+  then prewarm again).
 
-A git selector is compared the way Cargo compares it: `github.com/Foo/bar.git` and
+A git source is compared the way Cargo compares it: `github.com/Foo/bar.git` and
 `github.com/foo/bar` are the same source. A refusal never echoes the rejected source URL, since
 private URLs can carry credentials and the output is kept as a receipt.
 
@@ -129,18 +140,15 @@ and a leftover from a killed run is removed at the next start.
   not re-verify unpacked sources. That is the builder's existing model; the prewarm leaves that
   data in place so Undo restores the earlier state. To start from a clean point, remove the
   repository cache with scoped cleanup approval and prewarm again.
-- A new commit for the same git selector, or another ort-sys version, means starting the cache
-  over: follow Undo, then prewarm the revision you want.
 - The download container still uses rootless Podman's default outbound network; what it fetches
   is fixed by the URL list, not by an egress filter. curl follows no redirects, and every byte is
   checked against the lockfiles (git tarballs rely on GitHub's TLS and the pinned commit).
-- ort-sys does not check the library version, so one `ORT_LIB_LOCATION` serves every revision.
-  A revision that pins another ort-sys version is refused. The offline proof is
-  `cargo fetch`, which runs no build script, so linking ONNX Runtime is first exercised by the
-  project's own build.
+- The offline proof is `cargo fetch`, which runs no build script, so linking ONNX Runtime is first
+  exercised by the project's own build.
 - Downloads are capped at 128 MiB per file (1 GiB for ONNX Runtime) and 3 GiB per run, checked
-  while curl runs. A container that cannot be removed stops the run with an error that asks for
-  operator cleanup.
+  while curl runs, and the free-space reserve is checked before staging and before the npm proof.
+  A container whose removal cannot be confirmed keeps the build slots held for up to five minutes
+  of retries, then stops the run with an error that asks for operator cleanup.
 - Projects with other registries, npm workspaces or linked packages are refused. Extend the
   allowlist only through a reviewed change in this repository.
 

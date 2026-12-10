@@ -136,6 +136,9 @@ class Tree(unittest.TestCase):
     def test_refuses_foreign_or_unpinned_cargo_sources(self):
         fixture = self.fixture()
         for source in ('registry+https://evil.example/index', 'git+https://github.com/a/b?branch=main',
+                       f'git+https://github.com/a/b?branch=main#{REV}', f'git+https://github.com/a/b?tag=v1#{REV}',
+                       f'git+https://github.com/a/b#{REV}', f'git+https://github.com/a/b?rev={REV[:7]}#{REV}',
+                       f'git+https://github.com/a/b?rev={"c" * 40}#{REV}',
                        'git+ssh://git@github.com/a/b#' + 'c' * 40, 'path+file:///etc',
                        'git+https://100.64.1.2/a/b#' + 'c' * 40, 'git+http://github.com/a/b#' + 'c' * 40):
             fixture.write(lock=fixture.lock + f'[[package]]\nname = "x"\nversion = "1.0.0"\nsource = "{source}"\n')
@@ -265,14 +268,6 @@ class Workspace(Tree):
             with self.subTest(path=path), self.assertRaises(p.Refused):
                 p.check_tree(fixture.root, args())
 
-    def test_two_selectors_for_one_commit_download_once(self):
-        fixture = self.fixture()
-        alias = f'git+https://github.com/tauri-apps/global-hotkey?tag=v0.8.0#{REV}'
-        fixture.write(lock=fixture.lock + f'[[package]]\nname = "global-hotkey"\nversion = "0.8.1"\nsource = "{alias}"\n')
-        report, plan = p.check_tree(fixture.root, args())
-        self.assertEqual(len(report['git_sources']), 2)
-        self.assertEqual(sum(1 for url, _ in p.download_list(plan) if 'codeload' in url), 1)
-
     def test_package_workspace_key_is_refused(self):
         fixture = self.fixture()
         (fixture.root / 'src-tauri/Cargo.toml').write_text('[package]\nname = "a"\nversion = "0.1.0"\nworkspace = "../b"\n')
@@ -363,7 +358,7 @@ class Config(unittest.TestCase):
         _, plan = p.check_tree(Fixture(Path(tmp.name)).root, args())
         entries = [p.git_entry(git) for git in plan['gits'].values()]
         gits = {p.git_key(entry): entry for entry in entries}
-        text = p.cargo_config(gits, '/cache/native/onnxruntime-ortsys-2.0.0-rc.12-acc1cba79c33-' + TARGET)
+        text = p.cargo_config(gits)
         data = tomllib.loads(text)
         self.assertEqual(data['source']['crates-io']['replace-with'], 'm5-local-registry')
         self.assertEqual(data['source']['m5-local-registry']['local-registry'], '/cache/local-registry')
@@ -374,11 +369,9 @@ class Config(unittest.TestCase):
         self.assertEqual((upstream['git'], upstream['rev']), ('https://github.com/tauri-apps/global-hotkey', REV))
         self.assertEqual(upstream['replace-with'], name)
         self.assertEqual(data['source'][name]['directory'], f'/cache/vendor-git/{REV}')
-        self.assertTrue(data['env']['ORT_LIB_LOCATION'].startswith('/cache/native/onnxruntime-'))
-        with self.assertRaises(p.Refused):
-            p.cargo_config(gits, '/cache/native/x"\n[build]')
+        self.assertNotIn('env', data)  # ONNX Runtime is never in the shared config
         with self.assertRaises(p.Refused):  # a state key that does not match its entry
-            p.cargo_config({'https://github.com/a/b': entries[0]}, None)
+            p.cargo_config({'https://github.com/a/b': entries[0]})
 
 
 FAKE_PODMAN = r'''#!/usr/bin/env python3
@@ -489,8 +482,10 @@ class BuildAccount(unittest.TestCase):
         self.assertTrue((vendored / '.cargo-checksum.json').is_file())
         self.assertFalse((vendored / 'link').exists())
         config = tomllib.loads((self.cache / 'cargo/config.toml').read_text())
-        location = config['env']['ORT_LIB_LOCATION']
-        self.assertTrue((self.cache / location[len('/cache/'):] / 'lib/libonnxruntime.a').is_file())
+        self.assertNotIn('env', config)
+        native = list((self.cache / 'native').glob(f'onnxruntime-ortsys-2.0.0-rc.12-none-*-{TARGET}'))
+        self.assertEqual(len(native), 1)
+        self.assertTrue((native[0] / 'lib/libonnxruntime.a').is_file())
         offline = [' '.join(c) for c in calls if '--network=none' in c]
         self.assertTrue(any('--entrypoint npm' in c and 'cache add /stage/npm/' in c for c in offline))
         proof = [c for c in offline if 'fetch --locked --offline' in c]
@@ -564,7 +559,7 @@ class BuildAccount(unittest.TestCase):
         self.assertEqual((self.cache / 'cargo/config.toml').read_text(), 'keep')
         self.assertFalse((self.repo / 'prewarm-state.json').exists())
 
-    def test_second_revision_keeps_the_first_revisions_git_source_and_ort(self):
+    def test_second_revision_keeps_the_first_revisions_git_commit_and_ort(self):
         self.run_account()
         other = 'c' * 40
         url = f'https://codeload.github.com/tauri-apps/global-hotkey/tar.gz/{other}'
@@ -576,43 +571,7 @@ class BuildAccount(unittest.TestCase):
         config = tomllib.loads((self.cache / 'cargo/config.toml').read_text())
         dirs = sorted(v['directory'] for k, v in config['source'].items() if 'directory' in v)
         self.assertEqual(dirs, [f'/cache/vendor-git/{REV}', f'/cache/vendor-git/{other}'])
-        self.assertIn('ORT_LIB_LOCATION', config['env'])
-
-    def test_other_ort_sys_version_is_refused(self):
-        self.run_account()
-        state = json.loads((self.repo / 'prewarm-state.json').read_text())
-        state['ort']['version'] = '2.0.0-rc.11'
-        (self.repo / 'prewarm-state.json').write_text(json.dumps(state))
-        with self.assertRaisesRegex(p.Refused, 'Undo'):
-            self.run_account()
-        with self.assertRaises(SystemExit):  # the override no longer exists
-            self.run_account('--ort-replace')
-
-    def test_same_git_selector_at_another_commit_is_refused(self):
-        tagged = GIT.replace(f'?rev={REV}', '?tag=v1')
-        self.fixture.lock = self.fixture.lock.replace(GIT, tagged)
-        self.fixture.write()
-        self.run_account()
-        other = 'c' * 40
-        url = f'https://codeload.github.com/tauri-apps/global-hotkey/tar.gz/{other}'
-        (self.files / sha256(url.encode())).write_bytes(self.fixture.files[
-            f'https://codeload.github.com/tauri-apps/global-hotkey/tar.gz/{REV}'])
-        self.fixture.lock = self.fixture.lock.replace(tagged, tagged.replace(REV, other))
-        self.fixture.write()
-        before = len(self.calls())
-        with self.assertRaisesRegex(p.Refused, 'one commit only'):
-            self.run_account()
-        later = [c for c in self.calls()[before:] if c[c.index('--entrypoint') + 1] != 'podman']
-        self.assertTrue(later and all('--network=none' in c for c in later))
-        self.assertFalse(any('curl' in c for c in later))  # refused before any download
-
-    def test_other_ort_sys_without_ort_target_is_refused(self):
-        self.run_account()
-        state = json.loads((self.repo / 'prewarm-state.json').read_text())
-        state['ort']['version'] = '2.0.0-rc.11'
-        (self.repo / 'prewarm-state.json').write_text(json.dumps(state))
-        with self.assertRaisesRegex(p.Refused, 'ort-sys'):
-            self.run_account(ort=False)
+        self.assertTrue(list((self.cache / 'native').iterdir()))  # the first revision's ORT stays
 
     def test_managed_config_without_state_is_refused(self):
         self.run_account()
@@ -691,6 +650,19 @@ class BuildAccount(unittest.TestCase):
         (self.cache / 'cargo/config.toml.prev').write_text('# before\n')
         self.run_account('--replace-cargo-config')
         self.assertEqual((self.cache / 'cargo/config.toml.prev').read_text(), '# before\n')
+
+    def test_a_killed_swap_of_another_revisions_package_is_restored(self):
+        aside = self.cache / f'vendor-git/{"d" * 40}/.pkg.prewarm-old'
+        aside.mkdir(parents=True)
+        (aside / 'Cargo.toml').write_text('[package]\nname = "pkg"\n')
+        self.run_account()
+        self.assertTrue((self.cache / f'vendor-git/{"d" * 40}/pkg/Cargo.toml').is_file())
+        self.assertFalse(aside.exists())
+
+    def test_oversized_cache_config_is_refused(self):
+        (self.cache / 'cargo/config.toml').write_text('#' * (2 << 20))
+        with self.assertRaisesRegex(p.Refused, 'link or not a file'):
+            self.run_account('--replace-cargo-config')
 
     def test_npm_only_run_with_nothing_to_download_skips_curl(self):
         self.fixture.npm = {}
