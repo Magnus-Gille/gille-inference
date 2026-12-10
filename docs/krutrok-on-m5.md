@@ -306,9 +306,11 @@ How the gateway reaches the queue: `krutrok-render` never gets members in `/etc/
 `/etc/systemd/system/home-gateway.service.d/70-krutrok-render.conf`
 (`deploy/krutrok-render/gateway-lane.conf`): `SupplementaryGroups=krutrok-render` and the queue
 directory as the only extra writable path. `scripts/service-isolation.sh verify` accepts the
-gateway with that drop-in only when it is byte-identical, root-owned, loaded, and the effective
-writable paths are exactly the gateway data plus the queue; without the drop-in it refuses the
-group.
+gateway with that drop-in only when it is byte-identical, root-owned and loaded, the effective
+supplementary groups are exactly `krutrok-render`, and the writable paths are exactly the gateway
+data plus the queue. Without the drop-in it refuses the group. In both cases it requires the group
+to have no members in `/etc/group`, and the running gateway process to hold the group exactly
+when the drop-in is there (so a pending restart after `gateway-lane on|off` fails verify).
 
 **Enable (owner, every step a host change under INFER-562; one line at a time, `sudo -v` first):**
 
@@ -327,10 +329,19 @@ group.
 deploy. `install.sh remove` refuses while the drop-in exists, because a gateway unit that names a
 deleted group cannot start.
 
-**Accepted residual risks (step 2):** processes the gateway starts directly inherit the group
-and could write the queue or read results, including the delegate verifier that runs
-model-written test code; that code already runs with the gateway's own, wider rights (its data
-directory), so the group adds no new reach beyond the render jobs (code-loop jobs are started by
-the gateway's user manager and do not inherit it); a submission buffers its body in gateway memory
-(at most the spec plus the patch cap, two at a time); job ids are not secret, but guessing
-another key's id gives nothing (the owner tag is checked first).
+**Limits on the lane:** 120 requests per minute per key, one submission upload at a time (a
+full queue is refused before the body is read; the upload must finish within 2 minutes), the
+patch at most 16 MiB by default, and two result downloads at a time per key.
+
+**Accepted residual risks (step 2):**
+- Processes the gateway starts directly inherit the group, including the delegate verifier that
+  runs model-written test code. Such code can read every render job's log and result, cancel any
+  job and queue jobs under any key's tag, so per-key isolation does not hold against it. That code
+  already runs with the gateway's own, wider rights (its data directory, including the keystore),
+  and with one render key there is no other key to isolate from. Revisit before a second render
+  key is minted. Code-loop jobs are started by the gateway's user manager and do not inherit it.
+- A submission holds its body several times over while it is parsed and written (roughly six
+  times the patch cap at worst, about 100 MB at the default), and the patch is written
+  synchronously; one at a time.
+- Job ids are not secret, but guessing another key's id gives nothing (the owner tag is checked
+  first).

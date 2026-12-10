@@ -56,7 +56,7 @@ export function loadRenderJobsConfig(env: NodeJS.ProcessEnv = process.env): Rend
     stateDir,
     maxQueue: positiveInt(env, "HOMESERVER_RENDER_MAX_QUEUE", 20),
     specMaxBytes: positiveInt(env, "HOMESERVER_RENDER_SPEC_MAX_BYTES", 262_144),
-    patchMaxBytes: positiveInt(env, "HOMESERVER_RENDER_PATCH_MAX_BYTES", 33_554_432),
+    patchMaxBytes: positiveInt(env, "HOMESERVER_RENDER_PATCH_MAX_BYTES", 16_777_216),
     logChunkBytes: 1_048_576,
   };
 }
@@ -121,6 +121,17 @@ export class RenderJobs {
     return readdirSync(this.incoming).filter((n) => n.endsWith(".json") && !n.startsWith(".")).length;
   }
 
+  /** 429 when the queue is full, 503 when it cannot be read; checked before a body is read. */
+  assertRoom(): void {
+    let count: number;
+    try {
+      count = this.queued();
+    } catch {
+      throw new RenderJobError(503, "The render runner is not installed or not reachable.");
+    }
+    if (count >= this.cfg.maxQueue) throw new RenderJobError(429, `The render queue is full (${this.cfg.maxQueue} jobs).`);
+  }
+
   submit(principal: RenderPrincipal, body: unknown): { id: string; state: "queued" } {
     if (principal.keyHash === null) throw new RenderJobError(400, "Render jobs need a keystore key.");
     if (typeof body !== "object" || body === null || Array.isArray(body)) {
@@ -138,19 +149,24 @@ export class RenderJobs {
     if (patchBytes !== null && patchBytes.length > this.cfg.patchMaxBytes) {
       throw new RenderJobError(413, `patch is larger than ${this.cfg.patchMaxBytes} bytes.`);
     }
-    let count: number;
-    try {
-      count = this.queued();
-    } catch {
-      throw new RenderJobError(503, "The render runner is not installed or not reachable.");
-    }
-    if (count >= this.cfg.maxQueue) throw new RenderJobError(429, `The render queue is full (${this.cfg.maxQueue} jobs).`);
+    this.assertRoom();
     const id = `r-${ownerTag(principal.keyHash)}-${stamp(this.now())}-${randomBytes(4).toString("hex")}`;
     try {
       if (patchBytes !== null) this.put(`${id}.patch`, patchBytes);
+    } catch {
+      throw new RenderJobError(503, "The render queue cannot be written.");
+    }
+    try {
       // The spec goes last: its arrival is what starts the dispatcher.
       this.put(`${id}.json`, specBytes);
     } catch {
+      if (patchBytes !== null) {
+        try {
+          unlinkSync(join(this.incoming, `${id}.patch`));
+        } catch {
+          // the dispatcher prunes orphaned patches
+        }
+      }
       throw new RenderJobError(503, "The render queue cannot be written.");
     }
     return { id, state: "queued" };

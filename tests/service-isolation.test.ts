@@ -1105,20 +1105,28 @@ rollback gateway "$2"
     const dir = mkdtempSync(join(tmpdir(), "gille-render-lane-"));
     const dropin = join(dir, "70-krutrok-render.conf");
     const template = readFileSync(join(root, "deploy/krutrok-render/gateway-lane.conf"));
-    const check = (props: { groups: string; rw: string; loaded: string }, path = dropin, mode?: string): string =>
+    const check = (
+      props: { groups: string; rw: string; loaded: string; group?: string; pid?: string },
+      path = dropin,
+      mode?: string,
+    ): string =>
       execFileSync("bash", [
         "-c",
-        "source \"$1\"; groups=\"$3\"; rw=\"$4\"; loaded=\"$5\"; observed_mode=\"$6\"; " +
-          "show_value() { case \"$2\" in SupplementaryGroups) printf '%s\\n' \"$groups\" ;; ReadWritePaths) printf '%s\\n' \"$rw\" ;; DropInPaths) printf '%s\\n' \"$loaded\" ;; esac; }; " +
+        "source \"$1\"; groups=\"$3\"; rw=\"$4\"; loaded=\"$5\"; observed_mode=\"$6\"; group_entry=\"$7\"; main_pid=\"$8\"; " +
+          "show_value() { case \"$2\" in SupplementaryGroups) printf '%s\\n' \"$groups\" ;; ReadWritePaths) printf '%s\\n' \"$rw\" ;; DropInPaths) printf '%s\\n' \"$loaded\" ;; MainPID) printf '%s\\n' \"$main_pid\" ;; esac; }; " +
+          "getent() { [ -n \"$group_entry\" ] && printf '%s\\n' \"$group_entry\"; }; " +
           "require_owner_group() { [ \"$2:$3\" = root:root ]; }; " +
           "require_mode() { [ -z \"$observed_mode\" ] || [ \"$observed_mode\" = \"$2\" ] || die \"$1 mode is $observed_mode, expected $2\"; }; " +
           "require_gateway_render_lane home-gateway.service \"$2\"",
         "--", script, path, props.groups, props.rw, props.loaded, mode ?? "",
+        props.group ?? "krutrok-render:x:4321:", props.pid ?? "",
       ], { cwd: root, encoding: "utf8", stderr: "pipe" });
     const data = "/var/lib/gille-inference/gateway/data";
     const queue = "-/var/lib/krutrok-render/incoming";
     // Absent: neither the group nor the queue path may appear.
     expect(check({ groups: "", rw: data, loaded: "" })).toBe("");
+    expect(check({ groups: "", rw: data, loaded: "", pid: String(process.pid) })).toBe("");
+    expect(check({ groups: "", rw: data, loaded: "", group: "" })).toBe("");
     expect(() => check({ groups: "krutrok-render", rw: data, loaded: "" })).toThrow(/without its reviewed drop-in/);
     expect(() => check({ groups: "", rw: `${data} ${queue}`, loaded: "" })).toThrow(/reviewed allowlist/);
     // Present: exact bytes, loaded, group and exactly one extra writable path.
@@ -1126,9 +1134,19 @@ rollback gateway "$2"
     chmodSync(dropin, 0o644);
     expect(check({ groups: "krutrok-render", rw: `${data} ${queue}`, loaded: dropin })).toBe("");
     expect(() => check({ groups: "krutrok-render", rw: `${data} ${queue}`, loaded: "" })).toThrow(/not loaded/);
-    expect(() => check({ groups: "", rw: `${data} ${queue}`, loaded: dropin })).toThrow(/lacks the render-lane group/);
+    expect(() => check({ groups: "", rw: `${data} ${queue}`, loaded: dropin })).toThrow(/SupplementaryGroups differs/);
     expect(() => check({ groups: "krutrok-render", rw: `${data} ${queue} /var/lib/krutrok-render`, loaded: dropin }))
       .toThrow(/reviewed allowlist/);
+    expect(() => check({ groups: "krutrok-render render", rw: `${data} ${queue}`, loaded: dropin }))
+      .toThrow(/SupplementaryGroups differs/);
+    // Never through /etc/group, and never with a deleted group.
+    expect(() => check({ groups: "krutrok-render", rw: `${data} ${queue}`, loaded: dropin, group: "krutrok-render:x:4321:gille-gateway" }))
+      .toThrow(/has members/);
+    expect(() => check({ groups: "krutrok-render", rw: `${data} ${queue}`, loaded: dropin, group: "" }))
+      .toThrow(/missing group/);
+    // The running process must match: this test's own shell does not hold GID 4321.
+    expect(() => check({ groups: "krutrok-render", rw: `${data} ${queue}`, loaded: dropin, pid: String(process.pid) }))
+      .toThrow(/running gateway does not match/);
     expect(() => check({ groups: "krutrok-render", rw: `${data} ${queue}`, loaded: dropin }, dropin, "600")).toThrow(/mode is 600/);
     writeFileSync(dropin, Buffer.concat([template, Buffer.from("ReadWritePaths=/var/lib/krutrok-render\n")]));
     expect(() => check({ groups: "krutrok-render", rw: `${data} ${queue}`, loaded: dropin })).toThrow(/differs from the reviewed template/);

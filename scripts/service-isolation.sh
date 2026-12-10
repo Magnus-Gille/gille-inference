@@ -474,20 +474,40 @@ reviewed_llama_rocm_dropin() {
 # INFER-562: the krutrok render lane is optional. Without its drop-in the gateway must carry neither
 # the group nor the queue path; with it, only the byte-identical reviewed drop-in, loaded by systemd.
 require_gateway_render_lane() {
-  local unit="$1" dropin="${2:-$GATEWAY_RENDER_DROPIN}" template="${3:-$GATEWAY_RENDER_TEMPLATE}" paths
-  if [ ! -e "$dropin" ] && [ ! -L "$dropin" ]; then
+  local unit="$1" dropin="${2:-$GATEWAY_RENDER_DROPIN}" template="${3:-$GATEWAY_RENDER_TEMPLATE}" paths entry gid members want_group=0
+  if [ -e "$dropin" ] || [ -L "$dropin" ]; then want_group=1; fi
+  # The group is granted to the gateway unit only, never through /etc/group membership.
+  if entry="$(getent group "$GATEWAY_RENDER_GROUP")"; then
+    IFS=: read -r _ _ gid members <<<"$entry"
+    [ -z "$members" ] || die "$GATEWAY_RENDER_GROUP has members in /etc/group"
+  else
+    gid=""
+    [ "$want_group" = 0 ] || die "render-lane drop-in names a missing group"
+  fi
+  if [ "$want_group" = 0 ]; then
     ! show_has_token "$unit" SupplementaryGroups "$GATEWAY_RENDER_GROUP" || die "$unit carries the render-lane group without its reviewed drop-in"
     require_show_exact_set "$unit" ReadWritePaths "$ROOT/gateway/data"
-    return 0
+  else
+    [ -f "$dropin" ] && [ ! -L "$dropin" ] || die "render-lane drop-in is not a regular file"
+    require_owner_group "$dropin" root root
+    require_mode "$dropin" 644
+    cmp -s "$template" "$dropin" || die "render-lane drop-in differs from the reviewed template"
+    paths="$(show_value "$unit" DropInPaths)"
+    [[ " $paths " == *" $dropin "* ]] || die "render-lane drop-in is not loaded by systemd"
+    require_show_exact_set "$unit" SupplementaryGroups "$GATEWAY_RENDER_GROUP"
+    require_show_exact_set "$unit" ReadWritePaths "$ROOT/gateway/data" "$GATEWAY_RENDER_QUEUE"
   fi
-  [ -f "$dropin" ] && [ ! -L "$dropin" ] || die "render-lane drop-in is not a regular file"
-  require_owner_group "$dropin" root root
-  require_mode "$dropin" 644
-  cmp -s "$template" "$dropin" || die "render-lane drop-in differs from the reviewed template"
-  paths="$(show_value "$unit" DropInPaths)"
-  [[ " $paths " == *" $dropin "* ]] || die "render-lane drop-in is not loaded by systemd"
-  show_has_token "$unit" SupplementaryGroups "$GATEWAY_RENDER_GROUP" || die "$unit lacks the render-lane group"
-  require_show_exact_set "$unit" ReadWritePaths "$ROOT/gateway/data" "$GATEWAY_RENDER_QUEUE"
+  # The running process, not only the unit file: a gateway not restarted since gateway-lane
+  # on|off still holds the previous grant.
+  require_gateway_process_render_group "$unit" "$want_group" "$gid"
+}
+require_gateway_process_render_group() {
+  local unit="$1" want="$2" gid="$3" pid groups has=0
+  pid="$(show_value "$unit" MainPID)"
+  [ -n "$pid" ] && [ "$pid" != 0 ] || return 0   # not running: nothing holds a grant
+  groups="$(awk '$1 == "Groups:" { $1 = ""; print }' "/proc/$pid/status")" || die "cannot read the gateway's groups"
+  if [ -n "$gid" ] && [[ " $groups " == *" $gid "* ]]; then has=1; fi
+  [ "$has" = "$want" ] || die "the running gateway does not match the render-lane drop-in; restart it through an approved deploy"
 }
 require_llama_device_allow() {
   local unit="$1"

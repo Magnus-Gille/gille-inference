@@ -1,7 +1,7 @@
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
 import { attributeGpuMemory, type GpuAttribution } from "./gpu-attribution.js";
 import { timingSafeEqual, createHash, randomUUID } from "node:crypto";
-import { Readable } from "node:stream";
+import { pipeline, Readable } from "node:stream";
 import {
   reconcileCompletionIdentity,
   ServedIdentityGuard,
@@ -4669,6 +4669,23 @@ function normalizeLoggedRoute(method: string, path: string): string {
 
 let renderJobsInstance: { cfg: RenderJobsConfig; jobs: RenderJobs } | null = null;
 let renderSubmitsInFlight = 0;
+/** Per-key budget on the lane (requests per minute) and concurrent result downloads per key. */
+const RENDER_RPM = 120;
+const RENDER_RESULT_STREAMS_PER_KEY = 2;
+const RENDER_BODY_DEADLINE_MS = 120_000;
+const renderRequestTimes = new Map<string, number[]>();
+const renderResultStreams = new Map<string, number>();
+
+function renderRateOk(who: string, now = Date.now()): boolean {
+  const recent = (renderRequestTimes.get(who) ?? []).filter((t) => now - t < 60_000);
+  if (recent.length >= RENDER_RPM) {
+    renderRequestTimes.set(who, recent);
+    return false;
+  }
+  recent.push(now);
+  renderRequestTimes.set(who, recent);
+  return true;
+}
 
 function renderJobsFor(cfg: RenderJobsConfig): RenderJobs {
   if (renderJobsInstance === null || renderJobsInstance.cfg !== cfg) {
@@ -4714,18 +4731,29 @@ async function handleRenderRoute(
   }
   const jobs = renderJobsFor(cfg);
   const who = { keyHash: principal.keyHash, isAdmin: principal.isAdmin };
+  const budgetKey = principal.keyHash ?? `static:${principal.alias}`;
+  if (!renderRateOk(budgetKey)) {
+    res.setHeader("retry-after", "60");
+    refuse(429, "rate_limited", `At most ${RENDER_RPM} render requests per minute per key.`);
+    return;
+  }
   try {
     if (route.id === undefined) {
-      // Bound gateway memory: each submission buffers up to the spec plus the patch cap.
-      if (renderSubmitsInFlight >= 2) {
-        refuse(429, "rate_limited", "Two render submissions are already in progress; retry shortly.");
+      // Bound gateway memory: a submission holds its body several times over while it is parsed
+      // and written (raw bytes, string, parsed patch, patch buffer), so only one at a time, with
+      // a total deadline on the upload, and a full queue is refused before reading anything.
+      if (renderSubmitsInFlight >= 1) {
+        refuse(429, "rate_limited", "A render submission is already in progress; retry shortly.");
         return;
       }
+      jobs.assertRoom();
       renderSubmitsInFlight++;
+      const deadline = setTimeout(() => req.destroy(), RENDER_BODY_DEADLINE_MS);
       let body;
       try {
         body = await readBoundedJsonBody(req, renderSubmitBodyLimit(cfg));
       } finally {
+        clearTimeout(deadline);
         renderSubmitsInFlight--;
       }
       if (!body.ok) {
@@ -4764,27 +4792,31 @@ async function handleRenderRoute(
       });
       res.end(chunk.bytes);
     } else {
+      const streams = renderResultStreams.get(budgetKey) ?? 0;
+      if (streams >= RENDER_RESULT_STREAMS_PER_KEY) {
+        refuse(429, "rate_limited", `At most ${RENDER_RESULT_STREAMS_PER_KEY} result downloads at a time per key.`);
+        return;
+      }
       const out = jobs.result(who, route.id);
-      res.writeHead(200, {
-        "content-type": "application/x-tar",
-        "content-disposition": `attachment; filename="${route.id}.tar"`,
-        "x-content-type-options": "nosniff",
-        "cache-control": "no-store",
-        "content-length": String(out.size),
-      });
-      lctx.status = 200;
-      lctx.outcome = "ok";
-      await new Promise<void>((resolve) => {
-        out.stream.on("error", () => {
-          res.destroy();
-          resolve();
+      renderResultStreams.set(budgetKey, streams + 1);
+      try {
+        res.writeHead(200, {
+          "content-type": "application/x-tar",
+          "content-disposition": `attachment; filename="${route.id}.tar"`,
+          "x-content-type-options": "nosniff",
+          "cache-control": "no-store",
+          "content-length": String(out.size),
         });
-        res.on("close", () => {
-          out.stream.destroy();
-          resolve();
-        });
-        out.stream.pipe(res);
-      });
+        lctx.status = 200;
+        lctx.outcome = "ok";
+        // pipeline closes the file on every path, also when the client is already gone.
+        await new Promise<void>((resolve) => pipeline(out.stream, res, () => resolve()));
+      } finally {
+        out.stream.destroy();
+        const left = (renderResultStreams.get(budgetKey) ?? 1) - 1;
+        if (left > 0) renderResultStreams.set(budgetKey, left);
+        else renderResultStreams.delete(budgetKey);
+      }
       return;
     }
     lctx.status = 200;

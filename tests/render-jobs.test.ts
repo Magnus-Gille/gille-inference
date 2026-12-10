@@ -256,6 +256,15 @@ describe("render lane through the gateway (INFER-562)", () => {
     expect(readdirSync(join(dir, "incoming")).filter((n) => n.endsWith(".json"))).toHaveLength(1);
   });
 
+  it("limits each key to 120 lane requests a minute", async () => {
+    const id = "r-000000000000-20261210t000000-00000000";
+    let last = 0;
+    for (let i = 0; i < 121; i++) last = (await call(keys["renderB"]!, "GET", `/v1/render/jobs/${id}`)).status;
+    expect(last).toBe(429);
+    // Another key keeps its own budget.
+    expect((await call(keys["renderA"]!, "GET", `/v1/render/jobs/${id}`)).status).toBe(404);
+  });
+
   it("maps body errors to 400/413 without writing anything", async () => {
     const before = readdirSync(join(dir, "incoming")).length;
     const bad = await fetch(`http://127.0.0.1:${port}/v1/render/jobs`, {
