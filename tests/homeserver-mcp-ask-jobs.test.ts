@@ -375,3 +375,33 @@ describe("asynchronous ask jobs", () => {
     expect((await tool(keys["zero"]!, "list_jobs", {})).result.structuredContent.jobs).toEqual([]);
   });
 });
+
+describe("ask job service allow-list (Codex round 9)", () => {
+  it("carries only gateway-lifetime services into a job, never per-request values", () => {
+    const requestOnly = { token: "Bearer secret-token" };
+    const ctx = {
+      principal: { alias: "x", revalidate: () => requestOnly },
+      cfg: {}, controller: {}, gatewayRequestId: "opaque:1", userAgent: "ua",
+      learningTaskCapabilityEpoch: {}, inflight: { inc() {}, dec() {}, current: () => 0 },
+      clientClosed: new AbortController().signal, signal: new AbortController().signal,
+      askJobs: {}, clientFeatures: ["ask-jobs"], jobStillAuthorized: () => requestOnly !== null,
+      somethingNew: () => requestOnly,
+    } as never;
+    const picked = mcp.askJobServices(ctx);
+    expect(Object.keys(picked).sort()).toEqual(
+      [...mcp.ASK_JOB_SERVICE_KEYS].filter((k) => k !== "hostMemoryAdmission" && k !== "contentCapture").sort());
+    for (const forbidden of ["principal", "clientClosed", "signal", "askJobs", "clientFeatures", "jobStillAuthorized", "somethingNew"]) {
+      expect(picked).not.toHaveProperty(forbidden);
+    }
+  });
+
+  it("hands MCP a module-scoped in-flight tracker, not a closure inside the request handler", async () => {
+    const { readFileSync } = await import("node:fs");
+    const src = readFileSync(new URL("../src/homeserver/gateway.ts", import.meta.url), "utf8");
+    const call = src.slice(src.indexOf("const mcpResult = await handleMcpPost("));
+    const ctxLiteral = call.slice(0, call.indexOf("});"));
+    expect(ctxLiteral).toContain("inflight: MCP_KEY_INFLIGHT,");
+    expect(ctxLiteral).not.toMatch(/=>/);
+    expect(src).toMatch(/^const MCP_KEY_INFLIGHT = \{/m);
+  });
+});

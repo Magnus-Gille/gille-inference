@@ -2429,6 +2429,30 @@ function unknownJob(): ToolCallOutcome {
   return { text: UNKNOWN_JOB_TEXT, isError: true, meta: { m5_code: "unknown_job", retryable: false }, trace: badRequestTrace() };
 }
 
+/**
+ * INFER-573: the gateway services an async job keeps, picked field by field. A job outlives its
+ * submitting request, so nothing per-request may be carried: every value here is created once per
+ * gateway (module or factory scope) and holds no reference to a request, its headers or its token.
+ * Adding a ToolCallContext field does not carry it into jobs; add it here only if it meets that rule.
+ */
+export const ASK_JOB_SERVICE_KEYS = [
+  "cfg", "controller", "gatewayRequestId", "userAgent", "learningTaskCapabilityEpoch",
+  "hostMemoryAdmission", "inflight", "contentCapture",
+] as const;
+type AskJobServices = Pick<ToolCallContext, (typeof ASK_JOB_SERVICE_KEYS)[number]>;
+export function askJobServices(ctx: ToolCallContext): AskJobServices {
+  return {
+    cfg: ctx.cfg,
+    controller: ctx.controller,
+    gatewayRequestId: ctx.gatewayRequestId,
+    userAgent: ctx.userAgent,
+    learningTaskCapabilityEpoch: ctx.learningTaskCapabilityEpoch,
+    ...(ctx.hostMemoryAdmission === undefined ? {} : { hostMemoryAdmission: ctx.hostMemoryAdmission }),
+    inflight: ctx.inflight,
+    ...(ctx.contentCapture === undefined ? {} : { contentCapture: ctx.contentCapture }),
+  };
+}
+
 async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolCallOutcome> {
   const owner = askJobOwner(ctx.principal);
   const store = ctx.askJobs;
@@ -2540,9 +2564,10 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
     const keySlots = (rec.maxParallel > 0 ? rec.maxParallel : 1) - 1;
     return Math.max(1, Math.min(keySlots, gatewaySlots, ASK_BATCH_MAX_CONCURRENCY));
   };
-  // Long-lived gateway services only. Neither the submitting request's abort/close signals nor its
-  // principal (whose revalidate closure holds the presented token) is carried into the job.
-  const { clientClosed: _requestClosed, signal: _requestSignal, principal: _requestPrincipal, ...jobCtxBase } = ctx;
+  // Long-lived gateway services only, picked by an explicit allow-list: neither the submitting
+  // request's abort/close signals, its principal (whose revalidate closure holds the presented
+  // token), nor any other per-request value is carried into the job.
+  const jobCtxBase = askJobServices(ctx);
   const jobStillAuthorized = (): boolean => {
     // Latched: once a pre-dispatch lookup failed, no attempt of this job dispatches again.
     if (lookupFailed) return false;

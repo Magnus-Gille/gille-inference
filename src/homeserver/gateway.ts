@@ -436,6 +436,16 @@ function decInflight(alias: string): void {
   if (n <= 0) keyInflight.delete(alias);
   else keyInflight.set(alias, n);
 }
+/**
+ * INFER-573: the per-key in-flight tracker handed to MCP. Module-scoped on purpose: a closure
+ * created inside `handleRequest` would keep that request (and its Authorization header) reachable
+ * from any async job that stores the tracker.
+ */
+const MCP_KEY_INFLIGHT = {
+  inc: incInflight,
+  dec: decInflight,
+  current: (alias: string): number => keyInflight.get(alias) ?? 0,
+};
 
 /**
  * Shared settlement tail for synchronous requests holding an admission slot. `quotaUsage` keeps each
@@ -5620,11 +5630,7 @@ export async function handleRequest(
         ...(askJobStore === undefined ? {} : { askJobs: askJobStore }),
         clientFeatures: parseClientFeatures(req.headers["x-m5-client-features"]),
         ...(requestContentCapture === "suppressed" ? { contentCapture: requestContentCapture } : {}),
-        inflight: {
-          inc: incInflight,
-          dec: decInflight,
-          current: (alias: string) => keyInflight.get(alias) ?? 0,
-        },
+        inflight: MCP_KEY_INFLIGHT,
       });
       traceOutcomeOverride = mcpResult.trace?.traceOutcome ?? null;
       traceErrorClassOverride = mcpResult.trace?.traceErrorClass ?? null;
