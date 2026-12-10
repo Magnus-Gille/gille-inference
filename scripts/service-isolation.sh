@@ -480,6 +480,8 @@ require_gateway_render_lane() {
   if entry="$(getent group "$GATEWAY_RENDER_GROUP")"; then
     IFS=: read -r _ _ gid members <<<"$entry"
     [ -z "$members" ] || die "$GATEWAY_RENDER_GROUP has members in /etc/group"
+    [ -z "$(getent passwd | awk -F: -v g="$gid" '$4 == g { print $1 }')" ] \
+      || die "$GATEWAY_RENDER_GROUP is an account's primary group"
   else
     gid=""
     [ "$want_group" = 0 ] || die "render-lane drop-in names a missing group"
@@ -1631,6 +1633,11 @@ rollback() {
   fi
   [ -n "$backup" ] || die "no recorded backup found for $service"
   [ -f "$backup/unit.before.txt" ] || die "backup is incomplete: $backup"
+  # INFER-562: the render lane is reviewed only for the isolated identity; it must not survive
+  # into a legacy gateway running as magnus.
+  if [ "$service" = gateway ] && { [ -e "$GATEWAY_RENDER_DROPIN" ] || [ -L "$GATEWAY_RENDER_DROPIN" ]; }; then
+    die "disable the krutrok render lane first (deploy/krutrok-render/install.sh gateway-lane off)"
+  fi
   if [ -e "$backup/rollback-pending-manager" ] || [ -L "$backup/rollback-pending-manager" ]; then
     [ "$service" = gateway ] && [ -f "$backup/rollback-pending-manager" ] && [ ! -L "$backup/rollback-pending-manager" ] \
       || die "rollback pending marker is unsafe or belongs to another service"

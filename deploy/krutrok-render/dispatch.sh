@@ -119,7 +119,9 @@ stopped() {  # end a job that had to stop; a job that filled the disk also loses
   [ "$stop_reason" != cancelled ] || state=cancelled
   finish "$state" "$stop_reason"
   case $stop_reason in
-    *disk*) rm -rf --one-file-system -- "${CACHES:?}/${CACHE_KEY:?}"; log "$id: dropped its cache to restore the disk reserve" ;;
+    *disk*) if rm -rf --one-file-system -- "${CACHES:?}/${CACHE_KEY:?}" 2>/dev/null; then
+              log "$id: dropped its cache to restore the disk reserve"
+            else log "$id: cannot drop its cache"; fi ;;
   esac
 }
 
@@ -201,8 +203,11 @@ run_job() {
   [ -z "$stop_reason" ] || { stopped; return; }
   commit=$(cat "$SPOOL/$id/commit")
   set_status preparing "unpacking $commit"
-  install -d -o "$JOB_USER" -g "$JOB_USER" -m 0700 "$CACHES/$CACHE_KEY"
-  touch "$CACHES/$CACHE_KEY"
+  # Errors here would name the cache (caller-chosen) in the journal: keep them out of it.
+  if ! { install -d -o "$JOB_USER" -g "$JOB_USER" -m 0700 "$CACHES/$CACHE_KEY" && touch "$CACHES/$CACHE_KEY"; } 2>/dev/null; then
+    finish failed "cannot prepare the cache"
+    return
+  fi
   if ! guarded phase_unpack; then
     [ -n "$stop_reason" ] || { finish failed "cannot unpack $commit (larger than $SRC_MAX bytes or unreadable)"; return; }
   fi
@@ -303,7 +308,7 @@ prune() {  # finished jobs after KEEP_HOURS, stale incoming files, the oldest ca
   find "$CACHES" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %f\n' | sort -n | cut -d' ' -f2- \
     | while IFS= read -r d; do
         if [ "$extra" -gt 0 ] || [ "$(du -sxk "$CACHES" | cut -f1)" -gt "$CACHE_MAX_KB" ]; then
-          rm -rf --one-file-system -- "${CACHES:?}/${d:?}"
+          rm -rf --one-file-system -- "${CACHES:?}/${d:?}" 2>/dev/null || log "prune: cannot remove a cache"
           extra=$((extra - 1))
         fi
       done

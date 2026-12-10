@@ -4675,6 +4675,24 @@ const RENDER_RESULT_STREAMS_PER_KEY = 2;
 const RENDER_BODY_DEADLINE_MS = 120_000;
 const renderRequestTimes = new Map<string, number[]>();
 const renderResultStreams = new Map<string, number>();
+const RENDER_LOG_RESPONSES_PER_KEY = 4;
+const RENDER_RESPONSE_IDLE_MS = 60_000;
+const renderLogResponses = new Map<string, number>();
+
+/** Counts an open response against a per-key cap until its socket closes. */
+function holdRenderSlot(slots: Map<string, number>, key: string, cap: number, res: ServerResponse): boolean {
+  const n = slots.get(key) ?? 0;
+  if (n >= cap) return false;
+  slots.set(key, n + 1);
+  // A client that stops reading must not hold the slot, the buffer or the file forever.
+  res.setTimeout(RENDER_RESPONSE_IDLE_MS, () => res.destroy());
+  res.once("close", () => {
+    const left = (slots.get(key) ?? 1) - 1;
+    if (left > 0) slots.set(key, left);
+    else slots.delete(key);
+  });
+  return true;
+}
 
 function renderRateOk(who: string, now = Date.now()): boolean {
   const recent = (renderRequestTimes.get(who) ?? []).filter((t) => now - t < 60_000);
@@ -4790,6 +4808,10 @@ async function handleRenderRoute(
         refuse(400, "invalid_request_error", "offset must be a non-negative integer.");
         return;
       }
+      if (!holdRenderSlot(renderLogResponses, budgetKey, RENDER_LOG_RESPONSES_PER_KEY, res)) {
+        refuse(429, "rate_limited", `At most ${RENDER_LOG_RESPONSES_PER_KEY} log reads at a time per key.`);
+        return;
+      }
       const chunk = jobs.log(who, route.id, Number(raw));
       res.writeHead(200, {
         "content-type": "text/plain; charset=utf-8",
@@ -4800,13 +4822,11 @@ async function handleRenderRoute(
       });
       res.end(chunk.bytes);
     } else {
-      const streams = renderResultStreams.get(budgetKey) ?? 0;
-      if (streams >= RENDER_RESULT_STREAMS_PER_KEY) {
+      if (!holdRenderSlot(renderResultStreams, budgetKey, RENDER_RESULT_STREAMS_PER_KEY, res)) {
         refuse(429, "rate_limited", `At most ${RENDER_RESULT_STREAMS_PER_KEY} result downloads at a time per key.`);
         return;
       }
       const out = jobs.result(who, route.id);
-      renderResultStreams.set(budgetKey, streams + 1);
       try {
         res.writeHead(200, {
           "content-type": "application/x-tar",
@@ -4823,9 +4843,6 @@ async function handleRenderRoute(
         if (failed) lctx.errorClass = "stream_aborted";
       } finally {
         out.stream.destroy();
-        const left = (renderResultStreams.get(budgetKey) ?? 1) - 1;
-        if (left > 0) renderResultStreams.set(budgetKey, left);
-        else renderResultStreams.delete(budgetKey);
       }
       return;
     }

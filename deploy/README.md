@@ -720,6 +720,21 @@ even when the marker and file hashes match.
 
 ### Rollback
 
+**Run every key command below against the live keystore.** On the isolated gateway the live DB is
+`/var/lib/gille-inference/gateway/data/eval.db`; the unit bind-mounts it over `./data` only
+inside its own namespace, so `./data/eval.db` or a stale `EVAL_DB_PATH` in an ordinary shell is a
+different database and would report "no active keys" while the live ones stay valid. Run them as
+the gateway user with the path set explicitly, from the live tree:
+
+```bash
+cd /home/magnus/home-server-eval
+sudo -u gille-gateway env EVAL_DB_PATH=/var/lib/gille-inference/gateway/data/eval.db \
+  node_modules/.bin/tsx src/homeserver/cli.ts keys inventory --scope render
+```
+
+Before revoking, the dry-run must list the keys you know exist (for example `krutrok-render`); if
+it lists none, stop: you are on the wrong database. Prefix each command below the same way.
+
 **Mandatory before rolling back below the `ask`-scope version (INFER-450).** A gateway build
 without the `ask` scope reads a stored owner `ask` row as owner `inference`, silently re-enabling
 `ask.files` and ordinary `/v1` inference for that key. Revoke every `ask` key first and verify:

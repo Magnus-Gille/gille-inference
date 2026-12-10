@@ -323,12 +323,16 @@ when the drop-in is there (so a pending restart after `gateway-lane on|off` fail
    SHA is already deployed the script does not restart the gateway: use
    `DEPLOY_FORCE_RESTART=1 scripts/deploy-gateway.sh deploy <sha>`.
 4. `sudo scripts/service-isolation.sh verify --service gateway`.
-5. Mint Krutrök's key: `keys mint --alias krutrok-render --tier guest --scope render` (at most 90
-   days). Hand it over out of band; never through a ticket or chat.
+5. Mint Krutrök's key against the live keystore (see deploy/README.md "Rollback" for the
+   `sudo -u gille-gateway env EVAL_DB_PATH=...` prefix):
+   `keys mint --alias krutrok-render --tier guest --scope render` (at most 90 days). Hand it over out of band; never through a ticket or chat.
 
 **Before any gateway rollback below this version:** an older gateway reads a `render` key as
 guest `inference` (ordinary inference access). Run `keys revoke --scope render --confirm` and check
-`keys inventory --scope render` shows no active key first; turning the lane off does not revoke keys.
+`keys inventory --scope render` shows no active key first, against the live keystore as in
+deploy/README.md "Rollback" (the dry-run must list `krutrok-render`, or you are on the wrong
+database); turning the lane off does not revoke keys. `scripts/service-isolation.sh rollback
+--service gateway` refuses while the lane's drop-in is installed.
 
 **Disable:** revoke the key (`keys revoke --scope render --confirm`; this stops traffic at once),
 set `HOMESERVER_RENDER_JOBS=off`, run `sudo bash deploy/krutrok-render/install.sh gateway-lane off`,
@@ -359,3 +363,8 @@ patch at most 16 MiB by default, and two result downloads at a time per key.
   the job id and final state; details stay in the job's status.
 - Job ids are not secret, but guessing another key's id gives nothing (the owner tag is checked
   first).
+- When the kernel kills a job process (OOM or the syscall filter), its log line in the shared
+  journal names the process (`comm`, at most 15 characters), which job code can choose. Not
+  closable from the dispatcher; accepted.
+- The whole upload is parsed as JSON before the spec's own size limit is checked (one upload at a
+  time, at most twice the caps); a deeply nested spec gets an error instead of 400.
