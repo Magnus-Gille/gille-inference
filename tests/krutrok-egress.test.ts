@@ -263,6 +263,11 @@ describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", () => {
     const env = { ...process.env, PATH: `${join(dir, "bin")}:/usr/bin:/bin`, STUB_STATE: state };
     expect(spawnSync(gate, [], { env }).status).toBe(0);
     expect(spawnSync(gate, [], { env: { ...env, STUB_EXTRA_ROUTE: "203.0.113.0/24 dev wg0" } }).status).not.toBe(0);
+    // A host route via a recorded default gateway on its device is the internet path (DHCP host route).
+    expect(spawnSync(gate, [], { env: { ...env, STUB_EXTRA_ROUTE: "203.0.113.5 via 10.0.0.1 dev eth0 proto dhcp" } }).status).toBe(0);
+    for (const r of ["203.0.113.5 via 10.0.0.9 dev eth0", "203.0.113.5 via 10.0.0.1 dev wg0", "203.0.113.0/24 dev eth0 scope link"]) {
+      expect(spawnSync(gate, [], { env: { ...env, STUB_EXTRA_ROUTE: r } }).status).not.toBe(0);
+    }
     expect(spawnSync(gate, [], { env: { ...env, STUB_UID: "1003" } }).status).not.toBe(0);
     writeFileSync(join(prefix, "etc/nftables.conf"), "flush ruleset\ntable inet filter {\n}\n");
     expect(spawnSync(gate, [], { env }).status).not.toBe(0);
