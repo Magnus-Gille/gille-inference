@@ -25,6 +25,7 @@ import { provisionProfile } from "./m5-provision.mjs";
 import { createMcpStdioBridge, runMcpStdioBridge } from "./m5-stdio-bridge.mjs";
 import { getBuildStatus, loadBuildConfig, parseBuildArgs, runBuild } from "./m5-build.mjs";
 import { ReviewDenied, loadReviewConfig, runReview } from "./m5-review.mjs";
+import { parseRenderArgs, renderCommand } from "./m5-render.mjs";
 
 const MAX_STDIN_BYTES = 3 * 1024 * 1024;
 
@@ -280,6 +281,9 @@ function help() {
       "m5 --profile <claude|codex> code status <work_id>",
       "m5 --profile <claude|codex> code result <work_id>",
       "m5 --profile <claude|codex> [--timeout-ms <1000-600000>] review --base <rev> --head <rev> [--model <id>]",
+      "m5 --profile krutrok-render render submit <uuidv4> <job.json> [patch]",
+      "m5 --profile krutrok-render render status|log|cancel <uuidv4>",
+      "m5 --profile krutrok-render render result <uuidv4> <archive.tar>",
       "m5 --profile <name> --public-gateway-url <https-url> --m5-host <user@host> provision",
     ],
     credential_source: "macOS Keychain or protected Linux profile file (internal only)",
@@ -453,6 +457,7 @@ export async function main(
       throw new M5ClientError("invalid_args", "--public-gateway-url and --m5-host are only valid with provision.");
     }
 
+    const renderArgs = command === "render" ? parseRenderArgs(positional.slice(1), profile) : null;
     const config = configLoader();
     const profileConfig = selectedProfile(config, profile);
     if (command === "deploy-env") {
@@ -492,6 +497,10 @@ export async function main(
           remediation: `Configure the ${endpoint} gateway path for the profile, then verify it: m5 --profile ${/^[a-z][a-z0-9_-]{0,31}$/i.test(profile ?? "") ? profile : "selected"} doctor. Never point a profile at a loopback address as a substitute for a configured route.`,
         },
       );
+    }
+    if (renderArgs) {
+      writeJson(output, await renderCommand({ args: renderArgs, origin: gatewayUrl, credentialStore, fetchImpl }));
+      return 0;
     }
     const createClient = () =>
       createM5Client({

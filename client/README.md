@@ -240,6 +240,27 @@ retryable, otherwise to follow that error's remediation. Structured `unknown wor
 `terminal result unavailable after restart` responses are returned unchanged and are never
 treated as transport failures.
 
+### Krutrök render jobs (`m5 render`, INFER-562)
+
+Use the dedicated `krutrok-render` local profile with the owner-provisioned agent credential
+for `service:krutrok-render`. Keep the credential in the existing platform store and configure
+the approved gateway origin in the profile. The [server runbook](../docs/krutrok-render-gateway.md)
+covers gateway activation and the CPU runner.
+
+```bash
+job_id=$(uuidgen | tr '[:upper:]' '[:lower:]')
+m5 --profile krutrok-render render submit "$job_id" job.json changes.patch
+m5 --profile krutrok-render render status "$job_id"
+m5 --profile krutrok-render render log "$job_id"
+m5 --profile krutrok-render render result "$job_id" result.tar
+```
+
+The patch is optional. `render cancel "$job_id"` requests cancellation. Keep the UUID and the
+original input files until the result is collected. If submit or cancel reports an unknown outcome,
+check status using the same UUID. An authorized resubmission uses the same UUID and input bytes.
+Results are saved as private tar files after the client verifies the declared byte count and SHA-256.
+Choose a new local output path. Treat archive contents and job logs as input from the render job.
+
 ### Owner diff review (`m5 review`, INFER-249)
 
 `m5 --profile <name> review --base <rev> --head <rev> [--model <id>]` sends a read-only review of an
