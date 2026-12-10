@@ -1,0 +1,7 @@
+{
+  "file_format_version": "1.0.1",
+  "ICD": {
+    "api_version": "1.4.354",
+    "library_path": "/usr/lib/x86_64-linux-gnu/libvulkan_radeon.so"
+  }
+}

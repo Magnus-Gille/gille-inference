@@ -1,4 +1,5 @@
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
+import { createKrutrokOperatorServer, listenOnKrutrokOperatorSocket } from "./krutrok-operator-socket.js";
 import { attributeGpuMemory, type GpuAttribution } from "./gpu-attribution.js";
 import { timingSafeEqual, createHash, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
@@ -68,13 +69,19 @@ import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { AdmissionCancelled, AdmissionController, AdmissionRejected, type AdmissionState, type Lane } from "./admission.js";
 import { acquireGpuLease } from "./gpu-lease.js";
+import { observeGpuRecoveryMutex } from "./gpu-lease-observation.js";
+import {
+  closedGpuRecoveryWitness, GpuRecoveryPendingError, isGpuRecoveryFenced, isGpuRecoveryRun,
+} from "./gpu-recovery-fence.js";
 import {
   ExclusiveMaintenanceWindow,
   MaintenanceWindowBusyError,
   MaintenanceWindowDrainError,
+  MaintenanceWindowLeaseLostError,
   MaintenanceWindowTokenError,
   type MaintenanceWindowDependencies,
 } from "./maintenance-window.js";
+import { collectProbeHealth } from "./krutrok-protected-state.js";
 import { makeError, sendError, classifyUpstreamError, projectUpstreamError } from "./errors.js";
 import { createAccessLogger, setDefaultLogger, defaultLogger } from "./access-log.js";
 import { readUpstreamGenerations } from "./residency-generation.js";
@@ -178,6 +185,11 @@ import {
   lookupLearningTaskAdmission,
   releaseLearningTaskAdmission,
 } from "./learning-task-admission-store.js";
+import {
+  admitRenderRequest,
+  forwardRenderRequest,
+  KRUTROK_RENDER_SOCKET,
+} from "./krutrok-render-gateway.js";
 import {
   ROSTER_PROPOSAL_PRINCIPAL,
   RosterProposalContractError,
@@ -4108,11 +4120,9 @@ async function handleAdminLoad(req: IncomingMessage, res: ServerResponse,
   } catch (err) {
     if (err instanceof HostMemoryAdmissionError) {
       sendModelStartRefusal(res, lctx, err);
-    } else if (err instanceof AdmissionRejected) {
-      lctx.status = 503; lctx.outcome = "busy"; lctx.errorClass = "server_busy";
-      lctx.admission = "busy"; lctx.retryAfterS = err.retryAfterSeconds;
-      sendError(res, makeError("server_busy", { retryAfterSeconds: err.retryAfterSeconds }));
-    } else throw err;
+    } else if (!sendHostModelBusy(err, res, lctx)) {
+      throw err;
+    }
   } finally {
     if (release !== undefined) {
       decInflight(principal.alias);
@@ -4121,10 +4131,32 @@ async function handleAdminLoad(req: IncomingMessage, res: ServerResponse,
   }
 }
 
-async function handleAdminUnload(req: IncomingMessage, res: ServerResponse): Promise<void> {
+function sendHostModelBusy(error: unknown, res: ServerResponse, lctx: LogCtx): boolean {
+  if (!(error instanceof AdmissionRejected || error instanceof GpuRecoveryPendingError)) return false;
+  const retryAfterSeconds = error instanceof AdmissionRejected ? error.retryAfterSeconds : 30;
+  lctx.status = 503;
+  lctx.outcome = "busy";
+  lctx.errorClass = "server_busy";
+  lctx.admission = "busy";
+  lctx.retryAfterS = retryAfterSeconds;
+  sendError(res, makeError("server_busy", { retryAfterSeconds }));
+  return true;
+}
+
+async function handleAdminUnload(
+  req: IncomingMessage, res: ServerResponse, controller: AdmissionController, lctx: LogCtx,
+): Promise<void> {
   const body = JSON.parse(await readBody(req)) as { modelKey?: string };
-  const r = await unloadModel(body.modelKey);
-  sendJson(res, r.ok ? 200 : 500, r);
+  let release: (() => void) | undefined;
+  try {
+    release = controller.beginHostModelMutation();
+    const r = await unloadModel(body.modelKey);
+    sendJson(res, r.ok ? 200 : 500, r);
+  } catch (error) {
+    if (!sendHostModelBusy(error, res, lctx)) throw error;
+  } finally {
+    release?.();
+  }
 }
 
 async function handleAdminDownload(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -4466,6 +4498,7 @@ export function startGateway(
     maintenanceRetryAfterSeconds: cfg.maintenanceRetryAfterSeconds,
     maintenanceMode: cfg.maintenanceModeAtStart,
     startupExclusiveUntilMs: cfg.startupExclusiveUntilMs,
+    gpuRecoveryFenced: isGpuRecoveryFenced,
   });
   const maintenanceWindow = new ExclusiveMaintenanceWindow(
     controller,
@@ -4556,7 +4589,7 @@ export function startGateway(
   rosterProposalExpiryTimer.unref();
   const modelLifecycleObserver = startModelLifecycleObserver();
 
-  const server: Server = createServer((req, res) => {
+  const dispatchRequest = (req: IncomingMessage, res: ServerResponse, operatorSocket = false): void => {
     void handleRequest(
       req,
       res,
@@ -4567,6 +4600,8 @@ export function startGateway(
       maintenanceWindow,
       hostMemoryDeps,
       composition.codeLoopTransportProbe,
+      imageWorker !== null,
+      operatorSocket,
     ).catch((err) => {
       // Never leak raw error detail (SQLite internals, stack traces, etc.) to the client.
       // Log the detail server-side; return a generic uniform envelope.
@@ -4574,10 +4609,39 @@ export function startGateway(
       if (!res.headersSent) sendError(res, makeError("internal_error"));
       else res.end();
     });
-  });
+  };
+  const server: Server = createServer((req, res) => dispatchRequest(req, res));
+  const operatorServer = cfg.krutrokOperatorSocketEnabled
+    ? createKrutrokOperatorServer((req, res) => dispatchRequest(req, res, true))
+    : undefined;
+  const stop = async (): Promise<void> => {
+    if (imageWorker) imageWorker.stop();
+    if (codeLoopSweepTimer !== null) clearInterval(codeLoopSweepTimer);
+    clearInterval(rosterProposalExpiryTimer);
+    modelLifecycleObserver.stop();
+    const stopped = [server, operatorServer].filter((value) => value !== undefined)
+      .map((listener) => new Promise<void>((done) => listener.close(() => done())));
+    await maintenanceWindow.shutdown();
+    await Promise.all(stopped);
+  };
 
-  return new Promise((resolve) => {
-    server.listen(cfg.gatewayPort, cfg.gatewayHost, () => {
+  return (async () => {
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(cfg.gatewayPort, cfg.gatewayHost, () => {
+          server.removeListener("error", reject);
+          resolve();
+        });
+      });
+      if (operatorServer) {
+        try {
+          await listenOnKrutrokOperatorSocket(operatorServer);
+        } catch (error) {
+          await new Promise<void>((done) => operatorServer.close(() => done()));
+          console.error("[gateway] Krutrök operator socket unavailable:", error);
+        }
+      }
       const addr = server.address();
       const port = typeof addr === "object" && addr ? addr.port : cfg.gatewayPort;
       console.log(`home-server gateway on http://${cfg.gatewayHost}:${port}`);
@@ -4586,20 +4650,12 @@ export function startGateway(
           "⚠  No API keys configured (loopback only). Protected routes still require a bearer; mint the first key with the local CLI."
         );
       console.log(`   proxying inference upstream at ${cfg.lmStudioBaseUrl}`);
-      resolve({
-        port,
-        stop: async () => {
-            if (imageWorker) imageWorker.stop();
-            if (codeLoopSweepTimer !== null) clearInterval(codeLoopSweepTimer);
-            clearInterval(rosterProposalExpiryTimer);
-            modelLifecycleObserver.stop();
-            const stopped = new Promise<void>((r) => server.close(() => r()));
-            await maintenanceWindow.shutdown();
-            await stopped;
-          },
-      });
-    });
-  });
+      return { port, stop };
+    } catch (error) {
+      await stop();
+      throw error;
+    }
+  })();
 }
 
 // ─── Access-log context (accumulated per request, emitted once in finally) ─────────────
@@ -4673,6 +4729,8 @@ export async function handleRequest(
   maintenanceWindow?: ExclusiveMaintenanceWindow,
   hostMemoryDeps: HostMemoryAdmissionDeps = { getRunning: getRunningSnapshot },
   codeLoopTransportProbe: () => Promise<boolean> = probeCodeLoopTransport,
+  imageWorkerAvailable = false,
+  operatorSocket = false,
 ): Promise<void> {
   const startMs = Date.now();
   // Create lctx and logThis BEFORE any parsing — so a URL-parse failure is still logged.
@@ -4729,6 +4787,36 @@ export async function handleRequest(
       lctx.tier = principal.tier;
       // keyHash is stored only in the owner-queryable request_log (never in the access log / metrics).
       lctx.keyHash = principal.keyHash;
+    }
+    // Reserve the service identity before any public, inference, operator or MCP dispatch.
+    // The local broker sees only the approved operation, never the caller's credential.
+    const render = admitRenderRequest(method, req.url ?? "/", path, principal);
+    if (render.kind !== "outside") {
+      lctx.route = "/v1/krutrok/render-jobs";
+      res.setHeader("Cache-Control", "no-store");
+      if (render.kind === "unauthenticated") {
+        lctx.status = 401;
+        lctx.outcome = "auth_failed";
+        lctx.errorClass = "invalid_api_key";
+        sendError(res, makeError("invalid_api_key"));
+      } else if (render.kind === "forbidden") {
+        lctx.status = 403;
+        lctx.outcome = "forbidden";
+        lctx.errorClass = "route_not_allowed";
+        sendError(res, makeError("route_not_allowed"));
+      } else if (render.kind === "accepted" && cfg.krutrokRenderEnabled === true) {
+        const result = await forwardRenderRequest(req, res, path, render.operation, KRUTROK_RENDER_SOCKET);
+        lctx.status = result.status;
+        lctx.outcome = result.outcome;
+        lctx.errorClass = result.errorClass;
+        authenticatedRouteReached = result.outcome === "ok";
+      } else {
+        lctx.status = 503;
+        lctx.outcome = "upstream_unavailable";
+        lctx.errorClass = "server_busy";
+        sendError(res, makeError("server_busy"));
+      }
+      return;
     }
     if (principal?.isMonitor) {
       const monitorOk =
@@ -6528,10 +6616,12 @@ export async function handleRequest(
     }
     if (path === "/admin/models/unload" && method === "POST") {
       if (!requireAdmin()) return;
-      await handleAdminUnload(req, res);
-      lctx.status = res.statusCode;
-      lctx.outcome = res.statusCode < 300 ? "ok" : "error";
-      lctx.admission = "n/a";
+      await handleAdminUnload(req, res, controller, lctx);
+      if (lctx.outcome !== "busy") {
+        lctx.status = res.statusCode;
+        lctx.outcome = res.statusCode < 300 ? "ok" : "error";
+        lctx.admission = "n/a";
+      }
       return;
     }
     if (path === "/admin/models/download" && method === "POST") {
@@ -6650,10 +6740,19 @@ export async function handleRequest(
           ? parsedBody as Record<string, unknown>
           : null;
       const action = body?.["action"];
-      if (action !== "open" && action !== "close") {
+      const observingRecovery = action === "observe-recovery" || action === "observe-quarantine";
+      if (observingRecovery && (!operatorSocket || principal.tier !== "owner")) {
+        sendError(res, makeError("route_not_allowed", { message: "Recovery observation requires the private owner operator channel." }));
+        lctx.status = 403;
+        lctx.outcome = "forbidden";
+        lctx.errorClass = "route_not_allowed";
+        lctx.admission = "n/a";
+        return;
+      }
+      if (action !== "open" && action !== "verify" && action !== "close" && !observingRecovery) {
         sendError(res, makeError("invalid_request_error", {
           param: "action",
-          message: "Field 'action' must be 'open' or 'close'.",
+          message: "Field 'action' must be 'open', 'verify', or 'close'.",
         }));
         lctx.status = 400;
         lctx.outcome = "bad_request";
@@ -6661,8 +6760,58 @@ export async function handleRequest(
         lctx.admission = "n/a";
         return;
       }
+      const observeProbeHealth = () => collectProbeHealth({
+        imageUrl: cfg.imageUrl,
+        imageWorkerAvailable,
+        observeRunning: hostMemoryDeps.getRunning,
+        observeOom: hostMemoryDeps.readOomKillCount ?? readOomKillCount,
+        fetch,
+      });
       try {
-        if (action === "open") {
+        if (observingRecovery) {
+          res.setHeader("Cache-Control", "private, no-store");
+          const leaseDigest = body?.["leaseDigest"];
+          const leaseRootDigest = body?.["leaseRootDigest"];
+          const boundRoot = action === "observe-quarantine";
+          if (!isGpuRecoveryRun(body) || Object.keys(body).length !== (boundRoot ? 6 : 5)
+            || typeof leaseDigest !== "string" || !/^[0-9a-f]{64}$/.test(leaseDigest)
+            || (boundRoot && (typeof leaseRootDigest !== "string" || !/^[0-9a-f]{64}$/.test(leaseRootDigest)))) {
+            throw new RangeError("The recovery observation requires the exact closed-run and lease binding.");
+          }
+          const rootBinding = boundRoot && typeof leaseRootDigest === "string" ? leaseRootDigest : undefined;
+          const { bootId, runId, deadlineNs } = body;
+          const run = { bootId, runId, deadlineNs };
+          const deadline = performance.now() + 5_000;
+          const drained = (): boolean => {
+            const state = controller.snapshot();
+            return !maintenanceWindow.isBusy() && state.maintenanceScope === "exclusive"
+              && state.inflight === 0 && state.ownerQueued === 0;
+          };
+          const witness = closedGpuRecoveryWitness(run);
+          if (witness === null || !drained()) {
+            throw new MaintenanceWindowBusyError("The closed recovery run and exclusive drained admission could not be verified.");
+          }
+          const observeMutex = () => observeGpuRecoveryMutex(cfg.gpuLeaseDir, leaseDigest,
+            { staleMs: cfg.gpuLeaseStaleMs, timeoutMs: 1_000,
+              ...(rootBinding === undefined ? {} : { expectedRootDigest: rootBinding }) });
+          const initialMutex = await observeMutex();
+          if (initialMutex.state !== "matched" && initialMutex.state !== "absent") {
+            throw new MaintenanceWindowBusyError("The canonical GPU lease does not have a verified recovery state.");
+          }
+          const sameClosedRun = () => drained() && closedGpuRecoveryWitness(run) === witness && performance.now() < deadline;
+          if (!sameClosedRun()) {
+            throw new MaintenanceWindowBusyError("Recovery evidence changed or expired before the health observation.");
+          }
+          const probeHealth = await observeProbeHealth();
+          const finalMutex = await observeMutex();
+          if (finalMutex.state !== initialMutex.state || finalMutex.rootIdentity !== initialMutex.rootIdentity || !sameClosedRun()) {
+            throw new MaintenanceWindowBusyError("Recovery evidence changed or expired during observation.");
+          }
+          sendJson(res, 200, { observed: true, ...run, leaseDigest, mutexState: initialMutex.state, probeHealth,
+            ...(rootBinding === undefined ? {} : { leaseRootDigest: rootBinding }) });
+          lctx.status = 200;
+          lctx.outcome = "ok";
+        } else if (action === "open") {
           const ttlSeconds = body?.["ttlSeconds"];
           const drainTimeoutSeconds = body?.["drainTimeoutSeconds"] ?? 60;
           if (
@@ -6704,8 +6853,30 @@ export async function handleRequest(
           if (typeof token !== "string" || token.length < 1 || token.length > 256) {
             throw new MaintenanceWindowTokenError("maintenance window token is missing");
           }
-          await maintenanceWindow.close(token);
-          sendJson(res, 200, { restored: true });
+          if (body?.["probeHealth"] === true) res.setHeader("Cache-Control", "private, no-store");
+          if (action === "verify") {
+            const evidence = await maintenanceWindow.verify(token);
+            if (body?.["probeHealth"] === true) {
+              const probeHealth = await observeProbeHealth();
+              const proof = operatorSocket
+                ? await maintenanceWindow.verifyProbeLease(token)
+                : { evidence: await maintenanceWindow.verify(token) };
+              sendJson(res, 200, { verified: true, probeHealth, ...proof });
+            } else {
+              sendJson(res, 200, { verified: true, evidence });
+            }
+          } else {
+            await maintenanceWindow.close(token);
+            if (body?.["probeHealth"] === true) {
+              const probeHealth = await observeProbeHealth();
+              if (maintenanceWindow.isBusy()) {
+                throw new MaintenanceWindowBusyError("an exclusive maintenance window became active during retirement");
+              }
+              sendJson(res, 200, { restored: true, active: false, probeHealth });
+            } else {
+              sendJson(res, 200, { restored: true });
+            }
+          }
           lctx.status = 200;
           lctx.outcome = "ok";
         }
@@ -6720,7 +6891,8 @@ export async function handleRequest(
           lctx.status = 403;
           lctx.outcome = "forbidden";
           lctx.errorClass = "route_not_allowed";
-        } else if (error instanceof MaintenanceWindowBusyError || error instanceof MaintenanceWindowDrainError) {
+        } else if (error instanceof MaintenanceWindowBusyError || error instanceof MaintenanceWindowDrainError
+          || error instanceof MaintenanceWindowLeaseLostError) {
           sendError(res, makeError("server_busy", { message: error.message, retryAfterSeconds: 5 }));
           lctx.status = 503;
           lctx.outcome = "busy";
@@ -6759,6 +6931,8 @@ export async function handleRequest(
     }
     if (path === "/admin/maintenance" && method === "POST") {
       if (!requireAdmin()) return;
+      const rawBody = await readBody(req);
+      // The window can start while this request is waiting for its body.
       if (maintenanceWindow?.isBusy() === true) {
         sendError(res, makeError("server_busy", {
           message: "The server-owned exclusive maintenance window controls admission until it is restored.",
@@ -6773,7 +6947,7 @@ export async function handleRequest(
       // Parse to unknown and validate the container before reading `on`: a bare `null` (or a
       // JSON array/scalar) is valid JSON, so dereferencing it directly would throw a TypeError
       // and surface as a 500 instead of the documented 400.
-      const parsedBody = JSON.parse(await readBody(req)) as unknown;
+      const parsedBody = JSON.parse(rawBody) as unknown;
       const isPlainObject =
         typeof parsedBody === "object" && parsedBody !== null && !Array.isArray(parsedBody);
       const on = isPlainObject ? (parsedBody as { on?: unknown }).on : undefined;

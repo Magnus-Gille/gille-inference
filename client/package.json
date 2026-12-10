@@ -18,6 +18,7 @@
     "m5-build.mjs",
     "m5-build-files.py",
     "m5-review.mjs",
+    "m5-render.mjs",
     "README.md"
   ],
   "engines": {

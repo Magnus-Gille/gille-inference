@@ -1,0 +1,545 @@
+import { createHash } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { createServer, type AddressInfo } from "node:net";
+
+// Behavioural test of the krutrok render runner (INFER-562): deploy/krutrok-render/dispatch.sh,
+// its helpers and the krutrok-render client. systemd-run is a stub that records every unit's
+// properties and runs the command directly; BindPaths become symlinks under the test's mount
+// root. The mirror is a real bare git repo whose origin is a local repo. The sandbox itself
+// (namespaces, BPF, cgroups) is checked on the M5 by `install.sh install|verify` (self-test).
+const DIR = resolve("deploy/krutrok-render");
+const HAS_TOOLS = ["flock", "git", "numfmt", "python3"].every((c) => spawnSync("sh", ["-c", `command -v ${c}`]).status === 0)
+  && process.platform === "linux";
+
+const STUBS: Record<string, string> = {
+  "systemd-run": `#!/bin/bash
+props=() unit=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --unit=*) unit=\${1#--unit=}; shift ;;
+    --slice=*|--service-type=*|--quiet|--wait|--pipe|--collect) shift ;;
+    -p) props+=("$2"); shift 2 ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+# Mirror and job units may log concurrently. Append each complete record in one write.
+python3 - "$STUB_STATE/units" "$unit" "\${props[@]}" <<'PY' || exit
+import sys
+
+record = ("\\t".join(sys.argv[2:]) + "\\n").encode("utf-8")
+with open(sys.argv[1], "ab", buffering=0) as state:
+    written = state.write(record)
+    if written != len(record):
+        raise OSError("short append")
+PY
+for p in "\${props[@]}"; do
+  case $p in
+    BindPaths=*|BindReadOnlyPaths=*)
+      # Simulated as a symlink, and only for mount points inside the test directory.
+      v=\${p#*=}
+      case $v in *:*) ;; *) continue ;; esac
+      src=\${v%%:*}; dst=\${v#*:}
+      case $dst in "$STUB_ROOT"/*) ;; *) echo "stub: bind outside the test: $dst" >&2; exit 99 ;; esac
+      mkdir -p "$(dirname "$dst")"; rm -f "$dst"; ln -s "$src" "$dst" ;;
+  esac
+done
+echo $$ >"$STUB_STATE/pid.$unit"
+exec "$@"
+`,
+  systemctl: `#!/bin/bash
+[ "$1" = stop ] || { echo "systemctl stub: $*" >&2; exit 2; }
+shift
+for u; do
+  echo "stop $u" >>"$STUB_STATE/log"
+  pat=\${u%.service}
+  for f in "$STUB_STATE"/pid.$pat; do [ -f "$f" ] && kill -TERM "$(cat "$f")" 2>/dev/null; done
+done
+exit 0
+`,
+  ip: `#!/bin/bash
+printf '%s\\n' "default via 10.0.0.1 dev eth0" "10.0.0.0/24 dev eth0 proto kernel scope link" "local 127.0.0.1 dev lo table local"
+`,
+  df: `#!/bin/bash
+# The free-space figure can be forced by the test; otherwise the real df answers.
+if [ -f "$STUB_STATE/df-free" ]; then printf 'Filesystem 1K-blocks Used Available Use%% Mounted\\nx 1 1 %s 1%% /\\n' "$(cat "$STUB_STATE/df-free")"; exit 0; fi
+exec /bin/df "$@"
+`,
+  install: `#!/bin/bash
+args=()
+while [ $# -gt 0 ]; do case $1 in -o|-g) shift 2 ;; *) args+=("$1"); shift ;; esac; done
+exec /usr/bin/install "\${args[@]}"
+`,
+};
+
+let T: string;
+let env: NodeJS.ProcessEnv;
+let origin: string;
+
+function sh(cmd: string, cwd?: string): string {
+  const r = spawnSync("bash", ["-c", cmd], { cwd, env, encoding: "utf8" });
+  if (r.status !== 0) throw new Error(`${cmd}: ${r.stderr}`);
+  return r.stdout;
+}
+
+function conf(extra: Record<string, string> = {}): void {
+  const s = join(T, "state");
+  const values: Record<string, string> = {
+    STATE: s, INCOMING: `${s}/incoming`, JOBS: `${s}/jobs`, SPOOL: `${s}/spool`, CACHES: `${s}/cache`,
+    MIRROR: `${s}/mirror.git`, MIRROR_MNT: join(T, "mnt/krutrok-mirror"), LIB: DIR, ETC: join(T, "etc"), BIN: join(T, "bin"),
+    TEMPLATES: join(T, "templates"), TEMPLATES_NAME: "4.7.2.stable", JOB_USER: "krutrok-job",
+    MIRROR_USER: "krutrok-mirror", GROUP: "krutrok-render", SLICE: "krrender.slice",
+    MNT: join(T, "mnt/krutrok"), SPEC_MNT: join(T, "mnt/krutrok-spec"), MEMINFO: join(T, "meminfo"),
+    MEMORY_MAX: "1G", MEMORY_RESERVE_KB: "1024", DISK_RESERVE_KB: "1", TASKS_MAX: "64", FILE_MAX: "1G",
+    LOG_MAX: "100000", RESULT_MAX: "10000000", MAX_ENTRIES: "100", SRC_MAX: "10000000",
+    PATCH_MAX: "100000", SPEC_MAX: "100000", MAX_CACHES: "8", KEEP_HOURS: "48", MAX_QUEUE: "20",
+    BLOCKED_V4: "'10.0.0.0/8'", ADMISSION_WAIT: "10", INODE_RESERVE: "1", CACHE_MAX_KB: "100000", HIDE: "'-/mnt -/srv'", MIRROR_DENY: "'localhost 10.0.0.0/8'", MIRROR_RESOLV: join(T, "mnt/resolv.conf"),
+    PROBE_ADDRS: "'127.0.0.1:1'", ...extra,
+  };
+  writeFileSync(join(T, "render.conf"), Object.entries(values).map(([k, v]) => `${k}=${v}\n`).join(""));
+}
+
+function spec(s: unknown, patch?: string): string {
+  writeFileSync(join(T, "job.json"), JSON.stringify(s));
+  if (patch !== undefined) writeFileSync(join(T, "job.patch"), patch);
+  return sh(`krutrok-render submit ${join(T, "job.json")}${patch !== undefined ? " " + join(T, "job.patch") : ""}`).trim();
+}
+
+function dispatch(): { status: number | null; stderr: string } {
+  const r = spawnSync("bash", [join(DIR, "dispatch.sh")], { env, encoding: "utf8", timeout: 60_000 });
+  return { status: r.status, stderr: r.stderr };
+}
+
+function status(id: string): { state: string; detail: string; commit: string; steps: { tool: string; exit: number }[]; result_bytes: number | null } {
+  return JSON.parse(readFileSync(join(T, "state/jobs", id, "status.json"), "utf8"));
+}
+
+function units(): string[][] {
+  const f = join(T, "stub/units");
+  return existsSync(f) ? readFileSync(f, "utf8").trim().split("\n").map((l) => l.split("\t")) : [];
+}
+
+describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
+  beforeEach(() => {
+    T = mkdtempSync(join(tmpdir(), "krutrok-render-"));
+    for (const d of ["stub", "path", "etc", "bin", "templates", "state/incoming", "state/jobs", "state/spool", "state/cache"]) {
+      mkdirSync(join(T, d), { recursive: true });
+    }
+    for (const [name, body] of Object.entries(STUBS)) {
+      writeFileSync(join(T, "path", name), body);
+      chmodSync(join(T, "path", name), 0o755);
+    }
+    symlinkSync(join(DIR, "krutrok-render"), join(T, "path", "krutrok-render"));
+    writeFileSync(join(T, "meminfo"), "MemTotal: 100000000 kB\nMemAvailable: 90000000 kB\n");
+    writeFileSync(join(T, "etc/verified"), "");
+    writeFileSync(join(T, "etc/tools.json"), JSON.stringify({ sh: "/bin/sh", bash: "/bin/bash", python3: "/usr/bin/python3" }));
+    env = {
+      PATH: `${join(T, "path")}:/usr/bin:/bin`, STUB_STATE: join(T, "stub"), STUB_ROOT: T, POLL: "0.05",
+      KRUTROK_RENDER_CONF: join(T, "render.conf"), HOME: T, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
+    };
+    conf();
+    origin = join(T, "origin");
+    sh(`git init -q -b main ${origin} && cd ${origin} && echo base >file.txt && mkdir -p game && echo scene >game/scene.txt`
+      + ` && git add . && git -c user.name=t -c user.email=t@t commit -qm base`);
+    sh(`git init -q --bare ${join(T, "state/mirror.git")} && git -C ${join(T, "state/mirror.git")} remote add origin ${origin}`);
+  });
+  afterEach(() => rmSync(T, { recursive: true, force: true }));
+
+  const head = () => sh(`git -C ${origin} rev-parse HEAD`).trim();
+
+  it("runs a multi-step job from a branch in one work tree and returns out/ as a tar", () => {
+    const id = spec({
+      commit: "main",
+      steps: [
+        { argv: ["sh", "-c", "cat file.txt; mkdir -p \"$KRUTROK_OUT\"/frames; echo built >build.txt"] },
+        { argv: ["python3", "-c", "import os; print(open('build.txt').read().strip(), os.getcwd().endswith('/work/src'))"] },
+        { argv: ["bash", "-c", "cp build.txt \"$KRUTROK_OUT\"/frames/f1.png; ls -l \"$HOME\"/.local/share/godot/export_templates"] },
+      ],
+    });
+    expect(id).toMatch(/^[0-9]{8}-[0-9]{6}-[0-9a-f]{8}$/);
+    expect(JSON.parse(sh(`krutrok-render status ${id}`)).state).toBe("queued");
+    const r = dispatch();
+    expect(r.status, r.stderr).toBe(0);
+    const s = status(id);
+    expect(s.state).toBe("done");
+    expect(s.commit).toBe(head());
+    expect(s.steps.map((x) => [x.tool, x.exit])).toEqual([["sh", 0], ["python3", 0], ["bash", 0]]);
+    const log = sh(`krutrok-render log ${id}`);
+    expect(log).toContain("base");
+    expect(log).toContain("built True");
+    expect(log).toContain("4.7.2.stable ->");
+    // The sandbox reads the step files as another user through a read-only bind.
+    expect(units().find((u) => u[0].endsWith("-s1"))).toContain(`BindReadOnlyPaths=${join(T, "state/spool", id)}:${join(T, "mnt/krutrok-spec")}`);
+    const tar = sh(`krutrok-render result ${id}`).trim();
+    expect(sh(`tar -tf ${tar} | sort`)).toContain("./frames/f1.png");
+    // The work tree is gone; the queue is empty; the spool is clean.
+    expect(existsSync(join(T, "state/cache/default/work"))).toBe(false);
+    expect(sh(`ls -A ${join(T, "state/incoming")} ${join(T, "state/spool")}`).trim()).toBe(`${join(T, "state/incoming")}:\n\n${join(T, "state/spool")}:`);
+  });
+
+  it("starts every job unit in the sandbox and every mirror unit with the address filter", () => {
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "true"] }] });
+    expect(dispatch().status).toBe(0);
+    expect(status(id).state).toBe("done");
+    const all = units();
+    const job = all.filter((u) => u.includes("User=krutrok-job"));
+    const mirror = all.filter((u) => u.includes("User=krutrok-mirror"));
+    expect(job.map((u) => u[0])).toEqual([`krutrok-render-${id}-prep`, `krutrok-render-${id}-restore`, `krutrok-render-${id}-s1`, `krutrok-render-${id}-pkg`, `krutrok-render-${id}-clean`]);
+    expect(mirror.length).toBeGreaterThan(0);
+    expect(job.length + mirror.length).toBe(all.length);
+    for (const u of job) {
+      for (const p of ["PrivateNetwork=yes", "IPAddressDeny=any", "RestrictAddressFamilies=AF_UNIX", "PrivateDevices=yes",
+        "DevicePolicy=closed", "ProtectSystem=strict", "ProtectHome=yes", "TemporaryFileSystem=/run", "NoNewPrivileges=yes",
+        "CapabilityBoundingSet=", "MemorySwapMax=0", "OOMScoreAdjust=1000", "IOSchedulingClass=idle"]) {
+        expect(u, `${u[0]} ${p}`).toContain(p);
+      }
+      expect(u.filter((p) => p.startsWith("ReadWritePaths"))).toEqual([]);
+    }
+    for (const u of mirror) {
+      for (const p of ["RestrictAddressFamilies=AF_INET", "IPAddressDeny=localhost 10.0.0.0/8", `BindReadOnlyPaths=${join(T, "etc/mirror/resolv.conf")}:${join(T, "mnt/resolv.conf")}`, "ProtectHome=yes", "PrivateDevices=yes", "TemporaryFileSystem=/run"]) {
+        expect(u, `${u[0]} ${p}`).toContain(p);
+      }
+      // No loopback exception: the resolver stub would also reach services listening on 0.0.0.0.
+      expect(u.filter((p) => p.startsWith("IPAddressAllow"))).toEqual([]);
+    }
+  });
+
+  it("applies an unpushed patch inside the sandbox", () => {
+    const patch = "diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-base\n+patched\n";
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "cat file.txt"] }] }, patch);
+    expect(dispatch().status).toBe(0);
+    expect(status(id).state).toBe("done");
+    expect(sh(`krutrok-render log ${id}`)).toContain("patched");
+    expect(units().map((u) => u[0])).toContain(`krutrok-render-${id}-patch`);
+  });
+
+  it("consumes the broker bundle and commits an independently checkable archive digest", () => {
+    const id = "12345678-4321-4000-8000-0123456789ab";
+    const state = join(T, "state");
+    const journal = join(state, "broker");
+    mkdirSync(journal, { mode: 0o700 });
+    const unpublished = join(state, "jobs", `.accept-${id}.previous`);
+    mkdirSync(unpublished);
+    const jobSpec = Buffer.from(JSON.stringify({
+      commit: head(), steps: [{ argv: ["sh", "-c", 'cp file.txt "$KRUTROK_OUT"/frame.txt'] }],
+    }));
+    const gitPatch = Buffer.from("diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-base\n+patched\n");
+    const prefix = Buffer.alloc(52);
+    prefix.write(id, 0, "ascii");
+    prefix.write("KRUTROK1", 36, "ascii");
+    prefix.writeUInt32BE(jobSpec.length, 44);
+    prefix.writeUInt32BE(gitPatch.length, 48);
+    const body = Buffer.concat([prefix, jobSpec, gitPatch]);
+    const prepare = spawnSync("python3", ["-c", [
+      "import sys",
+      "sys.path.insert(0, sys.argv[1])",
+      "from render_broker_queue import Queue",
+      "q = Queue(*sys.argv[2:], spec_max=100000, patch_max=100000, max_queue=20, keep_hours=48, disk_reserve_kb=1)",
+      "q.submit(sys.stdin.buffer.read())",
+    ].join("\n"), DIR, journal, join(state, "incoming"), join(state, "jobs"), join(T, "etc/verified")], {
+      env: { ...env, PYTHONDONTWRITEBYTECODE: "1" },
+      input: body, encoding: "utf8",
+    });
+    expect(prepare.status, prepare.stderr).toBe(0);
+    const run = dispatch();
+    expect(run.status, run.stderr).toBe(0);
+    expect(status(id).state).toBe("done");
+    expect(existsSync(unpublished)).toBe(false);
+    expect(existsSync(join(state, "cache", "_broker-default"))).toBe(true);
+    expect(existsSync(join(state, "cache", "default"))).toBe(false);
+    const archive = sh(`krutrok-render result ${id}`).trim();
+    expect(sh(`tar -xOf ${archive} ./frame.txt`).trim()).toBe("patched");
+    const digest = createHash("sha256").update(readFileSync(archive)).digest("hex");
+    expect(readFileSync(join(state, "jobs", id, "result.sha256"), "utf8").trim()).toBe(digest);
+  });
+
+  it("fails a job whose patch does not apply, without running any step", () => {
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo SHOULD-NOT-RUN"] }] }, "not a patch\n");
+    expect(dispatch().status).toBe(0);
+    expect(status(id).state).toBe("failed");
+    expect(status(id).detail).toContain("patch does not apply");
+    expect(sh(`krutrok-render log ${id}`)).not.toContain("SHOULD-NOT-RUN");
+  });
+
+  it("stops at the first failing step, reports its exit code and still returns partial output", () => {
+    const id = spec({ commit: head(), steps: [
+      { argv: ["sh", "-c", "mkdir -p \"$KRUTROK_OUT\" && echo partial >\"$KRUTROK_OUT\"/p.txt"] },
+      { argv: ["sh", "-c", "exit 3"] },
+      { argv: ["sh", "-c", "echo SHOULD-NOT-RUN"] },
+    ] });
+    expect(dispatch().status).toBe(0);
+    const s = status(id);
+    expect(s.state).toBe("failed");
+    expect(s.detail).toBe("step 2 (sh) exited with 3");
+    expect(s.steps.map((x) => x.exit)).toEqual([0, 3]);
+    expect(sh(`krutrok-render log ${id}`)).not.toContain("SHOULD-NOT-RUN");
+    expect(sh(`tar -tf ${join(T, "state/jobs", id, "result.tar")}`)).toContain("./p.txt");
+  });
+
+  it("cancels a running job", async () => {
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo started; exec sleep 30"] }, { argv: ["sh", "-c", "echo SHOULD-NOT-RUN"] }] });
+    const child = spawn("bash", [join(DIR, "dispatch.sh")], { env, stdio: "ignore" });
+    const done = new Promise<number | null>((ok) => child.on("exit", ok));
+    const t0 = Date.now();
+    while (!(existsSync(join(T, "state/jobs", id, "status.json")) && status(id).state === "running")) {
+      if (Date.now() - t0 > 20_000) throw new Error("job never started");
+      await new Promise((ok) => setTimeout(ok, 100));
+    }
+    sh(`krutrok-render cancel ${id}`);
+    expect(await done).toBe(0);
+    expect(Date.now() - t0).toBeLessThan(20_000);
+    const s = status(id);
+    expect(s.state).toBe("cancelled");
+    expect(s.steps).toHaveLength(1);
+    expect(readFileSync(join(T, "stub/log"), "utf8")).toContain(`stop krutrok-render-${id}-*.service`);
+    expect(existsSync(join(T, "state/jobs", id, "result.tar"))).toBe(false);
+    expect(existsSync(join(T, "state/incoming", `${id}.cancel`))).toBe(false);
+  }, 30_000);
+
+  it("stops a job when free memory falls below the reserve (production first)", async () => {
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "exec sleep 30"] }] });
+    const child = spawn("bash", [join(DIR, "dispatch.sh")], { env, stdio: "ignore" });
+    const done = new Promise<number | null>((ok) => child.on("exit", ok));
+    const t0 = Date.now();
+    while (!(existsSync(join(T, "state/jobs", id, "status.json")) && status(id).state === "running")) {
+      if (Date.now() - t0 > 20_000) throw new Error("job never started");
+      await new Promise((ok) => setTimeout(ok, 100));
+    }
+    writeFileSync(join(T, "meminfo"), "MemAvailable: 10 kB\n");
+    expect(await done).toBe(0);
+    expect(status(id)).toMatchObject({ state: "failed", detail: "stopped: production needs the memory" });
+  }, 30_000);
+
+  it("keeps persisted paths between jobs with the same cache key, and not across keys", () => {
+    const write = { argv: ["sh", "-c", "mkdir -p .godot && echo warm >.godot/imported"] };
+    const read = { argv: ["sh", "-c", "cat .godot/imported 2>/dev/null || echo cold"] };
+    spec({ commit: head(), cache: "art", persist: [".godot"], steps: [write] });
+    expect(dispatch().status).toBe(0);
+    const same = spec({ commit: head(), cache: "art", persist: [".godot"], steps: [read] });
+    const other = spec({ commit: head(), cache: "other", persist: [".godot"], steps: [read] });
+    expect(dispatch().status).toBe(0);
+    expect(sh(`krutrok-render log ${same}`)).toContain("warm");
+    expect(sh(`krutrok-render log ${other}`)).toContain("cold");
+  }, 30_000);
+
+  it.each([
+    [{ commit: "main", steps: [{ argv: ["rm", "-rf", "/"] }] }, "tool must be one of"],
+    [{ commit: "main", steps: [] }, "steps must be a list"],
+    [{ commit: "-x", steps: [{ argv: ["sh"] }] }, "commit must be"],
+    [{ commit: "a..b", steps: [{ argv: ["sh"] }] }, "commit must be"],
+    [{ commit: "main", persist: ["../x"], steps: [{ argv: ["sh"] }] }, "persist must be"],
+    [{ commit: "main", persist: ["a/./b"], steps: [{ argv: ["sh"] }] }, "persist must be"],
+    [{ commit: "main", cache: "../x", steps: [{ argv: ["sh"] }] }, "cache must match"],
+    [{ commit: "main", timeout_s: 99999, steps: [{ argv: ["sh"] }] }, "timeout_s"],
+    [{ commit: "main", steps: [{ argv: ["sh"], timeout_s: true }] }, "timeout_s"],
+    [{ commit: "main", steps: [{ argv: ["sh", 1] }] }, "every argument must be a string"],
+    [{ commit: "main", steps: [{ argv: ["sh"] }], secret_key_name: 1 }, "1 unknown key(s)"],
+    [{ commit: "main\n", steps: [{ argv: ["sh"] }] }, "commit must be"],
+    [{ commit: "main", cache: "art\n", steps: [{ argv: ["sh"] }] }, "cache must match"],
+    [{ commit: "main", persist: [".godot\n"], steps: [{ argv: ["sh"] }] }, "persist must be"],
+    [[1, 2], "must be an object"],
+  ])("rejects an invalid spec %#", (s, why) => {
+    const id = spec(s);
+    expect(dispatch().status).toBe(0);
+    expect(status(id).state).toBe("rejected");
+    expect(status(id).detail).toContain(why);
+    expect(units()).toEqual([]);
+  });
+
+  it("writes the step files that the sandbox user reads as world-readable, and nothing else", () => {
+    writeFileSync(join(T, "job.json"), JSON.stringify({ commit: "main", steps: [{ argv: ["sh", "-c", "x"] }] }));
+    mkdirSync(join(T, "out"));
+    sh(`umask 077; python3 -I ${join(DIR, "job.py")} validate ${join(T, "job.json")} ${join(T, "out")} ${join(T, "etc/tools.json")}`);
+    const mode = (f: string) => (statSync(join(T, "out", f)).mode & 0o777).toString(8);
+    expect(mode("step-1.json")).toBe("644");
+    expect(mode("persist.txt")).toBe("644");
+    expect(readFileSync(join(T, "out/meta"), "utf8")).toBe("COMMIT=main\nCACHE_KEY=default\nJOB_TIMEOUT=3600\nNSTEPS=1\nSTEP_TIMEOUT_1=1800\nSTEP_TOOL_1=sh\n");
+  });
+
+  it("refuses a patch that is a link instead of a plain file", () => {
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "true"] }] });
+    symlinkSync("/etc/hostname", join(T, "state/incoming", `${id}.patch`));
+    expect(dispatch().status).toBe(0);
+    expect(status(id)).toMatchObject({ state: "rejected" });
+    expect(status(id).detail).toContain("cannot open");
+    expect(units()).toEqual([]);
+  });
+
+  it("fails a job whose commit is not in the repo", () => {
+    const id = spec({ commit: "0".repeat(40), steps: [{ argv: ["sh", "-c", "true"] }] });
+    expect(dispatch().status).toBe(0);
+    expect(status(id)).toMatchObject({ state: "failed", detail: `commit ${"0".repeat(40)} is not in the repo` });
+  });
+
+  it("caps the log and the result", () => {
+    conf({ LOG_MAX: "2000", RESULT_MAX: "5000" });
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "head -c 100000 /dev/zero | tr '\\\\0' x; mkdir -p \"$KRUTROK_OUT\"; head -c 20000 /dev/urandom >\"$KRUTROK_OUT\"/big"] }] });
+    expect(dispatch().status).toBe(0);
+    const s = status(id);
+    expect(s.state).toBe("failed");
+    expect(s.detail).toContain("log truncated at 2000 bytes");
+    expect(s.detail).toContain("no result");
+    expect(readFileSync(join(T, "state/jobs", id, "log")).length).toBeLessThanOrEqual(2000);
+    expect(existsSync(join(T, "state/jobs", id, "result.tar"))).toBe(false);
+  });
+
+  it("discards interrupted output and marks the old job failed", () => {
+    const old = join(T, "state/jobs/old-job");
+    mkdirSync(old);
+    writeFileSync(join(old, "result.tar"), "uncommitted");
+    writeFileSync(join(old, "result.tar.partial"), "uncommitted");
+    writeFileSync(join(old, "status.json"), JSON.stringify({ id: "old-job", state: "packaging", commit: "abc", steps: [{ tool: "sh", exit: 0, seconds: 1 }] }));
+    expect(dispatch().status).toBe(0);
+    expect(status("old-job")).toMatchObject({ state: "failed", commit: "abc" });
+    expect(status("old-job").detail).toContain("interrupted");
+    expect(existsSync(join(old, "result.tar"))).toBe(false);
+    expect(existsSync(join(old, "result.tar.partial"))).toBe(false);
+    expect(readFileSync(join(T, "stub/log"), "utf8")).toContain("stop krrender.slice");
+  });
+
+  it("removes queue entries it will not run, so the path unit does not keep restarting it", () => {
+    const q = join(T, "state/incoming");
+    writeFileSync(join(q, "Bad_Name.json"), "{}");
+    writeFileSync(join(q, ".hidden.json"), "{}");
+    mkdirSync(join(q, "dir-job.json"));
+    symlinkSync("/etc/hostname", join(q, "link-job.json"));
+    writeFileSync(join(q, ".abcd1234.tmp"), "a client still writing");
+    expect(dispatch().status).toBe(0);
+    expect(units()).toEqual([]);
+    expect(sh(`ls -A ${q}`).trim()).toBe(".abcd1234.tmp");
+    expect(sh(`ls ${join(T, "state/jobs")}`).trim()).toBe("");
+  });
+
+  it("finishes a job even when its queue entries were replaced by directories", () => {
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "true"] }] });
+    mkdirSync(join(T, "state/incoming", `${id}.cancel`));
+    expect(dispatch().status).toBe(0);
+    expect(status(id).state).toBe("cancelled");
+    expect(existsSync(join(T, "state/incoming", `${id}.cancel`))).toBe(false);
+  });
+
+  it("creates the cancel marker without following an existing link", () => {
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "true"] }] });
+    writeFileSync(join(T, "victim"), "keep me");
+    symlinkSync(join(T, "victim"), join(T, "state/incoming", `${id}.cancel`));
+    sh(`krutrok-render cancel ${id}`);
+    expect(readFileSync(join(T, "victim"), "utf8")).toBe("keep me");
+  });
+
+  it("refuses an output root that is a link (the entry cap would not hold)", () => {
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "rm -rf \"$KRUTROK_OUT\" && mkdir -p ../many && ln -s ../many \"$KRUTROK_OUT\""] }] });
+    expect(dispatch().status).toBe(0);
+    expect(status(id).state).toBe("failed");
+    expect(status(id).detail).toContain("no result");
+  });
+
+  it("does not package after a stop, and drops caches over the byte limit", () => {
+    conf({ CACHE_MAX_KB: "50" });
+    const id = spec({ commit: head(), cache: "big", steps: [{ argv: ["sh", "-c", "head -c 200000 /dev/zero >\"$HOME\"/blob"] }] });
+    expect(dispatch().status).toBe(0);
+    expect(status(id).state).toBe("done");
+    expect(existsSync(join(T, "state/cache/big"))).toBe(false);
+  });
+
+  it("self-test is inconclusive when no protected address is live from the host", () => {
+    conf({ PROBE_ADDRS: "'127.0.0.1:1'" });
+    const r = spawnSync("bash", [join(DIR, "dispatch.sh"), "--self-test"], { env, encoding: "utf8", timeout: 60_000 });
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("INCONCLUSIVE");
+  });
+
+  it("self-test fails when the probe runs outside a sandbox (negative control)", async () => {
+    // The stub does not create mount namespaces. Keep the recursive socket scan inside its
+    // fixture, while leaving direct socket and tool probes running the same code.
+    const sandboxFind = join(T, "bin/find");
+    writeFileSync(sandboxFind, `#!/bin/bash
+if [ "$1" = / ]; then
+  shift
+  exec /usr/bin/find "$STUB_ROOT" "$@"
+fi
+exec /usr/bin/find "$@"
+`);
+    chmodSync(sandboxFind, 0o755);
+    const server = createServer((socket) => socket.destroy());
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const port = (server.address() as AddressInfo).port;
+    conf({ PROBE_ADDRS: `'127.0.0.1:1 127.0.0.1:${port}'` });
+    let r: { status: number | null; stdout: string; stderr: string };
+    try {
+      r = await new Promise<typeof r>((resolve, reject) => {
+        const c = spawn("bash", [join(DIR, "dispatch.sh"), "--self-test"], { env, timeout: 60_000 });
+        let stdout = "", stderr = "";
+        c.stdout.on("data", (d) => (stdout += d));
+        c.stderr.on("data", (d) => (stderr += d));
+        c.on("error", reject);
+        c.on("close", (status) => resolve({ status, stdout, stderr }));
+      });
+    } finally {
+      server.close();
+    }
+    expect(r.stdout).toContain(`LEAK 127.0.0.1:${port} accepts connections`);
+    expect(r.stdout).not.toContain("127.0.0.1:1 ");
+    expect(r.status).not.toBe(0);
+    expect(r.stdout).toMatch(/^LEAK socket family AF_INET$/m);
+    expect(r.stdout).toMatch(/^TOOL godot does not start$/m);
+    expect(r.stdout.match(/^probe-done$/gm)).toHaveLength(2);
+    expect(r.stderr).toContain("self-test failed");
+    expect(existsSync(join(T, "state/cache/_selftest"))).toBe(false);
+  }, 120_000);
+
+  it("fails a job before the mirror runs when a host route leaves the mirror's denied ranges", () => {
+    conf({ BLOCKED_V4: "'192.168.0.0/16'" });
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "true"] }] });
+    expect(dispatch().status).toBe(0);
+    expect(status(id)).toMatchObject({ state: "failed", detail: "a host route lies outside the mirror's filter" });
+    expect(units()).toEqual([expect.arrayContaining([`krutrok-render-${id}-clean`])]);
+  });
+
+  it("runs nothing while admission is closed (no verification marker)", () => {
+    rmSync(join(T, "etc/verified"));
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "true"] }] });
+    expect(dispatch().status).toBe(0);
+    expect(units()).toEqual([]);
+    expect(existsSync(join(T, "state/incoming", `${id}.json`))).toBe(true);
+  });
+
+  it("keeps a queued job's patch and cancel past the orphan expiry", () => {
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "cat file.txt"] }] },
+      "diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-base\n+patched\n");
+    writeFileSync(join(T, "state/incoming", "orphan.patch"), "x");
+    sh(`touch -d '2 days ago' ${join(T, "state/incoming", `${id}.patch`)} ${join(T, "state/incoming", "orphan.patch")}`);
+    expect(dispatch().status).toBe(0);
+    expect(sh(`krutrok-render log ${id}`)).toContain("patched");
+    expect(existsSync(join(T, "state/incoming", "orphan.patch"))).toBe(false);
+  });
+
+  it("drops the cache of a job stopped for disk space", async () => {
+    const id = spec({ commit: head(), cache: "hog", steps: [{ argv: ["sh", "-c", "echo x >\"$HOME\"/blob; exec sleep 30"] }] });
+    const child = spawn("bash", [join(DIR, "dispatch.sh")], { env, stdio: "ignore" });
+    const done = new Promise<number | null>((ok) => child.on("exit", ok));
+    const t0 = Date.now();
+    while (!(existsSync(join(T, "state/jobs", id, "status.json")) && status(id).state === "running")) {
+      if (Date.now() - t0 > 20_000) throw new Error("job never started");
+      await new Promise((ok) => setTimeout(ok, 100));
+    }
+    writeFileSync(join(T, "stub/df-free"), "0");
+    expect(await done).toBe(0);
+    expect(status(id)).toMatchObject({ state: "failed", detail: "stopped: free disk fell below the reserve" });
+    expect(existsSync(join(T, "state/cache/hog"))).toBe(false);
+  }, 30_000);
+
+  it("refuses a full queue and unknown ids in the client", () => {
+    conf({ MAX_QUEUE: "1" });
+    spec({ commit: "main", steps: [{ argv: ["sh"] }] });
+    expect(() => spec({ commit: "main", steps: [{ argv: ["sh"] }] })).toThrow(/queue is full/);
+    expect(() => sh("krutrok-render status ../etc")).toThrow(/usage/);
+    expect(() => sh("krutrok-render cancel nosuchjob")).toThrow(/unknown job/);
+  });
+});

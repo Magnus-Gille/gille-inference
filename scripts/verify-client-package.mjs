@@ -17,6 +17,7 @@ const expectedFiles = [
   "m5-build-files.py",
   "m5-provision.mjs",
   "m5-review.mjs",
+  "m5-render.mjs",
   "m5-stdio-bridge.mjs",
   "m5.mjs",
   "package.json",

@@ -1,10 +1,21 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
 import {
   createModelStartAdmission,
   HostMemoryAdmissionError,
   StartLeaseRegistry,
 } from "../src/homeserver/host-memory-admission.js";
+
+const recovery = vi.hoisted(() => ({ fenced: false }));
+vi.mock("../src/homeserver/gpu-recovery-fence.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/homeserver/gpu-recovery-fence.js")>();
+  return {
+    ...actual,
+    assertGpuRecoveryReady: () => {
+      if (recovery.fenced) throw new actual.GpuRecoveryPendingError();
+    },
+  };
+});
 
 /**
  * Tests for the llama-swap admin adapter (src/homeserver/llamaswap-admin.ts)
@@ -142,6 +153,7 @@ afterAll(() => {
 });
 
 beforeEach(() => {
+  recovery.fenced = false;
   lastUnloadPath = "";
   chatRequestCount = 0;
   chatShouldFail = false;
@@ -367,6 +379,24 @@ describe("getRunningCmd", () => {
 // ─── unloadModel ──────────────────────────────────────────────────────────────
 
 describe("unloadModel", () => {
+  it("does not call llama-swap while the host is recovering", async () => {
+    recovery.fenced = true;
+    await expect(llamaswap.unloadModel("llama3.2:8b")).rejects.toThrow("GPU admission is closed");
+    expect(lastUnloadPath).toBe("");
+  });
+
+  it("releases a model-start reservation if recovery begins before the warm-up is sent", async () => {
+    const release = vi.fn();
+    await expect(llamaswap.loadModel("llama3.2:3b", {
+      beforeModelStart: async (model) => {
+        recovery.fenced = true;
+        return { model, release };
+      },
+    })).rejects.toThrow("GPU admission is closed");
+    expect(chatRequestCount).toBe(0);
+    expect(release).toHaveBeenCalledOnce();
+  });
+
   it("hits /api/models/unload/:id when modelKey given", async () => {
     const r = await llamaswap.unloadModel("llama3.2:8b");
     expect(r.ok).toBe(true);
