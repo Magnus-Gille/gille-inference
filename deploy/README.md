@@ -730,10 +730,20 @@ npx tsx src/homeserver/cli.ts keys revoke --scope ask --confirm   # one transact
 npx tsx src/homeserver/cli.ts keys inventory --scope ask          # must show no active keys
 ```
 
+**Also mandatory before rolling back below the `render`-scope version (INFER-562).** An older
+build reads a stored `render` row as guest `inference`, giving that key ordinary inference access.
+Revoke every `render` key first and verify, the same way:
+
+```bash
+npx tsx src/homeserver/cli.ts keys revoke --scope render             # dry-run
+npx tsx src/homeserver/cli.ts keys revoke --scope render --confirm
+npx tsx src/homeserver/cli.ts keys inventory --scope render          # must show no active keys
+```
+
 Rollback floor: the first release containing the `ask` scope (the merge of the INFER-450 PR).
 Rolling back to any earlier revision requires this step. Revoked aliases stay reserved (see the
 alias note in `src/homeserver/README.md`), so after rolling forward again mint the replacement
-under a NEW alias. `keys revoke --scope` accepts only `ask`; revoke other keys by alias.
+under a NEW alias. `keys revoke --scope` accepts only `ask` and `render`; revoke other keys by alias.
 
 The unit is not a git checkout, so "rollback" means **redeploy a known-good commit**, not
 `git revert` on the box:

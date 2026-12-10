@@ -319,8 +319,9 @@ when the drop-in is there (so a pending restart after `gateway-lane on|off` fail
    verified and the installed dispatcher is this checkout's; after an upgrade, run `install` from
    the accepted commit first; daemon-reload only, no restart).
 3. Add `HOMESERVER_RENDER_JOBS=on` to the gateway environment file, then deploy the accepted
-   commit with `scripts/deploy-gateway.sh deploy <sha>` (this restarts the gateway; production
-   deploy rules apply).
+   commit with `scripts/deploy-gateway.sh deploy <sha>` (production deploy rules apply). If that
+   SHA is already deployed the script does not restart the gateway: use
+   `DEPLOY_FORCE_RESTART=1 scripts/deploy-gateway.sh deploy <sha>`.
 4. `sudo scripts/service-isolation.sh verify --service gateway`.
 5. Mint Krutrök's key: `keys mint --alias krutrok-render --tier guest --scope render` (at most 90
    days). Hand it over out of band; never through a ticket or chat.
@@ -329,10 +330,13 @@ when the drop-in is there (so a pending restart after `gateway-lane on|off` fail
 guest `inference` (ordinary inference access). Run `keys revoke --scope render --confirm` and check
 `keys inventory --scope render` shows no active key first; turning the lane off does not revoke keys.
 
-**Disable:** set `HOMESERVER_RENDER_JOBS=off` (or revoke the key), then
-`sudo bash deploy/krutrok-render/install.sh gateway-lane off` and restart the gateway through a
-deploy. `install.sh remove` refuses while the drop-in exists, because a gateway unit that names a
-deleted group cannot start.
+**Disable:** revoke the key (`keys revoke --scope render --confirm`; this stops traffic at once),
+set `HOMESERVER_RENDER_JOBS=off`, run `sudo bash deploy/krutrok-render/install.sh gateway-lane off`,
+then restart the gateway with `DEPLOY_FORCE_RESTART=1 scripts/deploy-gateway.sh deploy <deployed
+sha>` (an unchanged SHA does not restart otherwise) and run
+`sudo scripts/service-isolation.sh verify --service gateway`, which fails while the running
+gateway still holds the group. `install.sh remove` refuses while the drop-in exists or the running
+gateway holds the group, because a gateway unit that names a deleted group cannot start.
 
 **Limits on the lane:** 120 requests per minute per key, one submission upload at a time (a
 full queue is refused before the body is read; the upload must finish within 2 minutes), the

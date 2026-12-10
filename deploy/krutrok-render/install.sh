@@ -467,10 +467,11 @@ remove)
   [ ! -e "$GATEWAY_DROPIN" ] || die "run gateway-lane off and restart the gateway first"
   # ... and the running gateway must have dropped the group, or its GID could be reused.
   if gid=$(getent group "$GROUP" | cut -d: -f3) && [ -n "$gid" ]; then
-    pid=$(systemctl show -p MainPID --value home-gateway.service 2>/dev/null || echo 0)
-    if [ -n "$pid" ] && [ "$pid" != 0 ] && [ -r "/proc/$pid/status" ] \
-      && awk -v g="$gid" '$1 == "Groups:" { for (i = 2; i <= NF; i++) if ($i == g) f = 1 } END { exit !f }' "/proc/$pid/status"; then
-      die "the running gateway still holds $GROUP; restart it through an approved deploy first"
+    pid=$(systemctl show -p MainPID --value home-gateway.service) || die "cannot read the gateway's state"
+    [[ $pid =~ ^[0-9]+$ ]] || die "cannot read the gateway's main PID"
+    if [ "$pid" != 0 ]; then
+      groups=$(awk '$1 == "Groups:" { $1 = ""; print }' "/proc/$pid/status") || die "cannot read the gateway's groups"
+      [[ " $groups " != *" $gid "* ]] || die "the running gateway still holds $GROUP; restart it through an approved deploy first"
     fi
   fi
   close_admission

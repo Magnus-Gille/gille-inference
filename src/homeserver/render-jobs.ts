@@ -210,7 +210,12 @@ export class RenderJobs {
     } catch {
       // Not picked up yet (or between the dispatcher's first writes).
       if (this.exists(join(this.incoming, `${id}.json`))) return { id, state: "queued" };
-      throw new RenderJobError(404, "No such render job.");
+      // The dispatcher may have published its status and taken the spec between the two reads.
+      try {
+        return JSON.parse(readFileSync(join(this.jobDir(id), "status.json"), "utf8")) as Record<string, unknown>;
+      } catch {
+        throw new RenderJobError(404, "No such render job.");
+      }
     }
   }
 

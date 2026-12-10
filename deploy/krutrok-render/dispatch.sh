@@ -60,8 +60,10 @@ MIRROR_SANDBOX=(-p User="$MIRROR_USER" -p Group="$MIRROR_USER" -p ProtectSystem=
 unit_run() {  # $1 unit name, $2 RuntimeMaxSec; the rest: properties, --, command. Waits; pipes.
   local unit=$1 max=$2
   shift 2
+  # A fixed description: without it systemd describes the unit by its command line, which can
+  # carry submitter input (a branch name) into the journal's Started/Finished lines.
   systemd-run --quiet --wait --pipe --collect --service-type=exec --slice="$SLICE" \
-    --unit="$unit" -p RuntimeMaxSec="$max" "$@"
+    --unit="$unit" --description="krutrok-render $unit" -p RuntimeMaxSec="$max" "$@"
 }
 job_unit() {  # $1 unit name suffix, $2 RuntimeMaxSec; the rest: --, command
   local suffix=$1 max=$2
