@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import sys
 import tempfile
@@ -25,6 +26,10 @@ PAYLOAD = Path(__file__).resolve().parent
 
 
 LIVE_WORKER = Path('/usr/local/libexec/m5-build-worker')
+# The fixture tree is on the host filesystem, outside the bounded build volume: never let an
+# import push it below this reserve, whatever the bundle size.
+MIN_RESERVE_BYTES = 10 * 1024 ** 3
+RESERVE_FRACTION = 0.10
 
 
 def trusted_payload_file(path):
@@ -88,6 +93,31 @@ class ImportRefused(Exception):
     pass
 
 
+def remove_stale_staging(root):
+    """Recover from an interrupted import: only root writes here, so .import-* is ours."""
+    for entry in root.iterdir():
+        if entry.name.startswith('.import-') and not entry.is_symlink() and entry.is_dir():
+            shutil.rmtree(entry)
+
+
+def check_headroom(root, source_dir, manifest, limit):
+    """Refuse before writing anything if the copy would cut into the host's free-space reserve."""
+    needed = 0
+    for name in manifest:
+        try:
+            info = os.stat(name, dir_fd=source_dir, follow_symlinks=False)
+        except OSError as error:
+            raise ImportRefused('import refused, nothing installed: ' + name + ' is missing') from error
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
+            raise ImportRefused('import refused, nothing installed: ' + name + ' must be a bounded regular file')
+        needed += info.st_size
+    usage = shutil.disk_usage(root)
+    reserve = max(MIN_RESERVE_BYTES, int(usage.total * RESERVE_FRACTION))
+    if usage.free - needed < reserve:
+        raise ImportRefused('import refused, nothing installed: the host filesystem would drop below its '
+                            'free-space reserve (' + str(reserve) + ' bytes); free space first')
+
+
 def import_fixture(worker, fixture_id, source, root, uid, gid):
     """Install one pinned fixture under root/<id>, owned uid:gid and world-readable, or nothing.
 
@@ -108,6 +138,15 @@ def import_fixture(worker, fixture_id, source, root, uid, gid):
     target = root / fixture_id
     if target.exists() or target.is_symlink():
         raise ImportRefused('fixture already imported; removing or replacing it is a separate approved step')
+    remove_stale_staging(root)
+    try:
+        source_fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as error:
+        raise ImportRefused('import refused, nothing installed: unreadable source directory') from error
+    try:
+        check_headroom(root, source_fd, manifest, worker.MAX_FIXTURE_FILE)
+    finally:
+        os.close(source_fd)
     staging = Path(tempfile.mkdtemp(prefix='.import-', dir=root))  # 0700, owner only
     installed = False
     try:
@@ -162,6 +201,12 @@ def main(argv):
         return fail('run as root in an owner-attended session')
     worker = load_worker()
     os.umask(0o077)
+
+    def stop(_signal, _frame):
+        # Unwind through the importer's finally so staging is removed (SIGTERM would not).
+        raise KeyboardInterrupt
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stop)
     try:
         digests = import_fixture(worker, fixture_id, source, worker.FIXTURE_ROOT, 0, 0)
     except ImportRefused as error:

@@ -111,6 +111,22 @@ class Fixtures(unittest.TestCase):
                 self.imported()
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_import_refuses_without_disk_headroom_before_writing(self):
+        usage = imp.shutil.disk_usage(self.base)
+        with mock.patch.object(imp, 'MIN_RESERVE_BYTES', usage.free):
+            with self.assertRaisesRegex(imp.ImportRefused, 'reserve'):
+                self.imported()
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_import_removes_stale_staging_from_an_interrupted_run(self):
+        self.root.mkdir(mode=0o755)
+        self.root.chmod(0o755)
+        stale = self.root / '.import-old'
+        stale.mkdir()
+        (stale / 'a.wav').write_bytes(b'partial')
+        self.imported()
+        self.assertEqual([p.name for p in self.root.iterdir()], ['demo-v1'])
+
     def test_import_refuses_a_loose_root(self):
         self.root.mkdir(mode=0o777)
         self.root.chmod(0o777)

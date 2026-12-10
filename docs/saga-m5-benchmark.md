@@ -69,15 +69,21 @@ existing fixture, and removes its staging directory on any failure. It prints a
 JSON receipt with the verified digests.
 
 Disk cost is about 287 MiB on the root filesystem, twice that until the source
-bundle is deleted. Removing a fixture (`rm -r /var/lib/gille-build-fixtures/<id>`)
+bundle is deleted. The import refuses to start if the copy would leave less than
+10 GiB or 10 % of that filesystem free, removes staging left by an interrupted
+earlier import, and cleans up on Ctrl-C, SIGTERM and SIGHUP. Removing a fixture (`rm -r /var/lib/gille-build-fixtures/<id>`)
 is a separate, owner-approved cleanup step.
 
 **Live acceptance before SagaScript uses it** (the mount is not exercised by the
 offline tests):
 
 ```sh
-m5 build --fixture sou40-v1 -- sh -c 'sha256sum /fixtures/sou40-v1/* && ! touch /fixtures/sou40-v1/x'
+m5 build --fixture sou40-v1 -- sh -c 'sha256sum /fixtures/sou40-v1/* && grep " /fixtures/sou40-v1 ro," /proc/self/mountinfo'
 ```
+
+The hashes show the files are readable; the `mountinfo` line shows `/fixtures/sou40-v1`
+is its own mount with the `ro` option first (a failed `touch` would not prove that,
+because the directory is root-owned either way).
 
 ## Running the benchmark
 
