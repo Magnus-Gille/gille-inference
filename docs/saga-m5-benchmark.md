@@ -43,8 +43,11 @@ different bytes, so it cannot substitute for the canonical file in this profile.
 
 The import is a host change under INFER-571 and is run by the owner as root. It
 uses `scripts/import-m5-build-fixture.py` from the root-owned payload that
-`scripts/deploy-m5-build.sh` stages for an accepted release (the same release
-whose worker knows the fixture ID):
+`scripts/deploy-m5-build.sh apply` stages under `/opt/gille-build/staged/<sha>/`.
+That release must already be the installed worker: the script refuses a payload
+that is not root-owned, or whose worker differs from the live
+`/usr/local/libexec/m5-build-worker`, so it can only import pins the live worker
+enforces.
 
 1. Put the seven files in one directory on the M5, for example by `scp` from the
    machine that holds the verified bundle into the owner's home.
@@ -54,16 +57,27 @@ whose worker knows the fixture ID):
    sudo python3 -I /opt/gille-build/staged/<sha>/scripts/import-m5-build-fixture.py sou40-v1 /home/<owner>/sou40-bundle
    ```
 
-The script copies each file into a private staging directory, hashing exactly the
-bytes it writes, and installs `/var/lib/gille-build-fixtures/sou40-v1/` only if
-every file matches its pin. Files are `root:gille-build 0640` and directories
-`root:gille-build 0750`, so the build account and its containers can read but not
-change, add, or remove anything. It refuses an unknown ID, a symlinked or
-missing file, a loose fixture root, and an existing fixture. It prints a JSON
-receipt with the verified digests. The source bundle can be deleted afterwards.
+The script copies each file into a root-only (0700) staging directory, hashing
+exactly the bytes it writes. Only when every file matches its pin does it make them
+readable and rename the directory to `/var/lib/gille-build-fixtures/sou40-v1/`,
+then runs the worker's own check and removes the fixture again if that fails.
+Files are `root:root 0644` in `0755` directories: the data is public, and the
+rootless runtime that performs the bind mount runs as an unmapped subordinate ID
+that needs world read/traverse. Only root can change, add, or remove anything. It
+refuses an unknown ID, a symlinked or missing file, a loose fixture root, and an
+existing fixture, and removes its staging directory on any failure. It prints a
+JSON receipt with the verified digests.
 
-Removing a fixture (`rm -r /var/lib/gille-build-fixtures/<id>`) is a separate,
-owner-approved cleanup step. Disk cost is about 287 MiB on the root filesystem.
+Disk cost is about 287 MiB on the root filesystem, twice that until the source
+bundle is deleted. Removing a fixture (`rm -r /var/lib/gille-build-fixtures/<id>`)
+is a separate, owner-approved cleanup step.
+
+**Live acceptance before SagaScript uses it** (the mount is not exercised by the
+offline tests):
+
+```sh
+m5 build --fixture sou40-v1 -- sh -c 'sha256sum /fixtures/sou40-v1/* && ! touch /fixtures/sou40-v1/x'
+```
 
 ## Running the benchmark
 
@@ -75,18 +89,23 @@ MCP `build_run` takes the same selection as `fixtures: ["sou40-v1"]`.
 
 For every selected fixture, the worker, before it starts the container:
 
-- takes a host-wide fixture lock, so at most **one fixture job** runs at a time
-  (ordinary builds still use the other slots);
+- takes the build account's fixture lock, so at most **one fixture job** runs at a
+  time (ordinary builds still use the other slots). If the worker itself is killed,
+  its container can outlive the lock until podman's 30-minute timeout;
 - re-verifies the installed fixture: root-owned, not group/world-writable,
   single-link regular files, exactly the pinned file set, and every SHA-256;
 - emits a `fixture` record with the verified digests, which the client returns as
-  `fixtures` (MCP) or prints as one `{"m5_build_fixtures": …}` JSON line on stderr
-  (CLI);
+  `fixtures` (MCP) or, in the CLI, prints as one `{"m5_build_fixture": …}` JSON line
+  per fixture on stderr **before any job output**. Only those leading lines of a
+  run that exits without a client error are a receipt;
 - bind-mounts the directory read-only at `/fixtures/<id>`.
 
 A missing, changed, or unsafe fixture refuses the job before any code runs. An old
 worker refuses the `fixtures` request key as an invalid header, so a client never
-silently runs without its fixture.
+silently runs without its fixture; the client then reports a generic
+`build_worker_failure`, which with `--fixture` usually means the worker predates
+INFER-571. The mount carries no SELinux relabel option, like the builder's other
+mounts; the M5 does not enforce SELinux.
 
 All existing builder limits apply unchanged: no network, no GPU, no credentials,
 2 CPUs and 8 GiB (no swap) per container inside the 6-CPU/24 GiB build slice,

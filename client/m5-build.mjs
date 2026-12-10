@@ -257,7 +257,7 @@ function validateFixtureRecord(message, requested, seen) {
   return { id: message.id, sha256: { ...digests } };
 }
 
-export async function runBuild({ cwd = process.cwd(), command, pull = [], toolchain, fixtures = [], config,
+export async function runBuild({ cwd = process.cwd(), command, pull = [], toolchain, fixtures = [], onFixture, config,
   spawnImpl = spawn, outputLimit = Infinity, stdout = process.stdout, stderr = process.stderr,
   captureOutput = false, timeoutMs = 31 * 60 * 1000 }) {
   validateCommand(command);
@@ -313,6 +313,8 @@ export async function runBuild({ cwd = process.cwd(), command, pull = [], toolch
       sawRecord = true;
       const record = validateFixtureRecord(message, fixtures, verified);
       verified.set(record.id, record.sha256);
+      // Before any job byte: a receipt written here cannot be preceded by forged job output.
+      onFixture?.(record);
     } else if (message.type === "artifact") {
       sawRecord = true;
       if (!safeRelative(message.path) || !pull.includes(message.path)) throw new Error("Unrequested or unsafe build artifact.");

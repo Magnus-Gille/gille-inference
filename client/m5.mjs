@@ -333,10 +333,11 @@ export async function main(
         return 0;
       }
       const parsed = parseBuildArgs(argv.slice(1));
-      const result = await buildRunner({ ...parsed, stdout: output, stderr: error });
-      // Machine-readable receipt of the worker-verified fixture digests, on stderr so that the
-      // job's own stdout stays byte-exact.
-      if (result.fixtures) error.write(`${JSON.stringify({ m5_build_fixtures: result.fixtures })}\n`);
+      // Worker-verified fixture digests, one JSON line each on stderr, written before any job
+      // output (the worker sends them before the container starts) so job output cannot precede
+      // or impersonate them. A run that ends in an error is not a receipt.
+      const onFixture = record => error.write(`${JSON.stringify({ m5_build_fixture: record })}\n`);
+      const result = await buildRunner({ ...parsed, onFixture, stdout: output, stderr: error });
       return result.exit_code;
     }
     const {

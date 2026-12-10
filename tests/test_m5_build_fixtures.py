@@ -76,9 +76,9 @@ class Fixtures(unittest.TestCase):
     def test_import_then_verify(self):
         digests = self.imported()
         self.assertEqual(digests, MANIFEST['demo-v1'])
-        self.assertEqual(oct((self.root / 'demo-v1').stat().st_mode & 0o777), '0o750')
+        self.assertEqual((self.root / 'demo-v1').stat().st_mode & 0o777, 0o755)
         for name in FILES:
-            self.assertEqual((self.root / 'demo-v1' / name).stat().st_mode & 0o777, 0o640)
+            self.assertEqual((self.root / 'demo-v1' / name).stat().st_mode & 0o777, 0o644)
         self.assertEqual(w.verify_fixture('demo-v1', root=self.root, owner=self.uid), MANIFEST['demo-v1'])
         self.assertEqual([p.name for p in self.root.iterdir()], ['demo-v1'])  # no staging left
 
@@ -104,6 +104,12 @@ class Fixtures(unittest.TestCase):
         self.imported()
         with self.assertRaisesRegex(imp.ImportRefused, 'already imported'):
             self.imported()
+
+    def test_import_removes_a_fixture_that_fails_the_worker_check(self):
+        with mock.patch.object(w, 'verify_fixture', side_effect=w.BuildError('bad')):
+            with self.assertRaises(imp.ImportRefused):
+                self.imported()
+        self.assertEqual(list(self.root.iterdir()), [])
 
     def test_import_refuses_a_loose_root(self):
         self.root.mkdir(mode=0o777)

@@ -49,6 +49,11 @@ describe("m5 build fixtures", () => {
 
   it("sends fixtures only when selected and returns the verified digests", async () => {
     const headers: any[] = [];
+    const seen: any[] = [];
+    const early = await runBuild({ cwd: repo(), command: ["true"], fixtures: ["sou40-v1"], onFixture: r => seen.push(r),
+      config: { version: 1, sshTarget: "m5-build" }, stdout: quiet, stderr: quiet,
+      spawnImpl: worker([{ type: "fixture", id: "sou40-v1", sha256: { "SoU40.wav": digest } }, { type: "exit", code: 0 }]) as any });
+    expect(seen).toEqual([{ id: "sou40-v1", sha256: { "SoU40.wav": digest } }]); expect(early.exit_code).toBe(0);
     const result = await run([{ type: "fixture", id: "sou40-v1", sha256: { "SoU40.wav": digest } }, { type: "exit", code: 0 }], ["sou40-v1"], headers);
     expect(headers[0].fixtures).toEqual(["sou40-v1"]);
     expect(result.fixtures).toEqual({ "sou40-v1": { "SoU40.wav": digest } });
