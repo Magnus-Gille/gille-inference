@@ -8,6 +8,7 @@ usage() {
   printf '%s\n' \
     'm5-build-prewarm.sh dry-run|apply <accepted-full-sha> <project-checkout> <project-full-sha> [options]' \
     'Options (at least one): --cargo-manifest <rel path>  --npm-dir <rel dir>  --ort-target <triple>' \
+    'Overrides (only after review): --ort-replace  --git-replace  --replace-cargo-config' \
     'M5_BUILD_DEPLOY_HOST defaults to m5 (owner/operator SSH, NOT m5-build).' \
     'Builds stay offline; this fills only the named repository cache. No worker, SSH or image change.'
 }
@@ -26,12 +27,14 @@ while [[ $# -gt 0 ]]; do
     --cargo-manifest|--npm-dir|--ort-target)
       [[ $# -ge 2 && $2 =~ ^[A-Za-z0-9._/-]+$ ]] || fail "unsafe value for $1" 2
       options+=("$1" "$2"); shift 2 ;;
-    --ort-replace) options+=("$1"); shift ;;
+    --ort-replace|--git-replace|--replace-cargo-config) options+=("$1"); shift ;;
     *) fail "unknown option $1" 2 ;;
   esac
 done
 [[ ${#options[@]} -gt 0 ]] || fail 'name at least one --cargo-manifest or --npm-dir.' 2
 
+# Replacement objects and lazy fetches could make Git show other bytes than the named commits.
+export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 [[ $(pwd -P) == "$root" && $(git rev-parse --show-toplevel) == "$root" && $(git rev-parse HEAD) == "$release" ]] ||
   fail 'invoked source, cwd and HEAD must match the accepted release.'
@@ -54,7 +57,8 @@ done
 # m5 build client. Blobs are read raw (no smudge/LFS filters, no export-subst).
 pgit() {
   env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-    GIT_TERMINAL_PROMPT=0 LC_ALL=C git -c core.fsmonitor=false -C "$project_root" "$@"
+    GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 LC_ALL=C \
+    git --no-replace-objects -c core.fsmonitor=false -C "$project_root" "$@"
 }
 project_root=$(cd -- "$checkout" && pwd -P) || fail 'project checkout not found.'
 project_root=$(pgit rev-parse --show-toplevel) || fail 'project checkout is not a Git worktree.'
@@ -68,20 +72,25 @@ scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 chmod 700 "$scratch"
 mkdir -p "$scratch/payload/scripts"
-# Only what the prewarm needs leaves this machine: each Cargo workspace root's subtree, the root
-# toolchain file, every .cargo/config* and .npmrc (so the host can refuse them), and the two npm
-# lock files per npm directory. Built from the exact revision's tree.
+# Only what the prewarm needs leaves this machine: each Cargo workspace root's subtree, the
+# Cargo.toml of each of its ancestors (so the host sees an enclosing workspace), the root toolchain
+# file, and the two npm lock files per npm directory. Built from the exact revision's tree. A
+# project .cargo/config* or .npmrc is refused from tree metadata alone; its content is never read.
 pgit ls-tree -r -z --full-tree "$project_sha" > "$scratch/tree"
 "$python" -I - "$project_root" "$scratch/tree" "$scratch/payload/source.tar" "${options[@]}" <<'PY' || fail 'could not build the minimal project snapshot.'
 import io, os, subprocess, sys, tarfile
 root, tree, out, options = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
-cargo_roots, npm_dirs = [], []
+cargo_roots, npm_dirs, ancestors = [], [], set()
 for index, flag in enumerate(options[:-1]):
     value = options[index + 1]
     if flag == '--cargo-manifest':
-        cargo_roots.append(value.rsplit('/', 1)[0] + '/' if '/' in value else '')
+        directory = value.rsplit('/', 1)[0] + '/' if '/' in value else ''
+        cargo_roots.append(directory)
+        parts = directory.rstrip('/').split('/') if directory else []
+        ancestors.update('/'.join(parts[:i]) + '/' if i else '' for i in range(len(parts) + 1))
     elif flag == '--npm-dir':
         npm_dirs.append('' if value == '.' else value + '/')
+npmrc_dirs = set(npm_dirs) | ({''} if npm_dirs else set())
 wanted = []
 for record in open(tree, 'rb').read().split(b'\0'):
     if not record:
@@ -89,12 +98,14 @@ for record in open(tree, 'rb').read().split(b'\0'):
     meta, path = record.split(b'\t', 1)
     mode, kind, blob = meta.decode().split()
     path = path.decode('utf8')
-    name = path.rsplit('/', 1)[-1]
-    parent = path.rsplit('/', 2)[-2] if path.count('/') else ''
+    directory, _, name = path.rpartition('/')
+    directory = directory + '/' if directory else ''
+    if any(path in (a + '.cargo/config', a + '.cargo/config.toml') for a in ancestors) or \
+            (name == '.npmrc' and directory in npmrc_dirs):
+        sys.exit(f'refusing {path}: project Cargo/npm settings could change sources; not supported')
     selected = (any(path.startswith(root) for root in cargo_roots)
                 or path in ('rust-toolchain.toml', 'rust-toolchain')
-                or (parent == '.cargo' and name in ('config', 'config.toml'))
-                or name == '.npmrc'
+                or (name == 'Cargo.toml' and directory in ancestors)
                 or any(path in (d + 'package.json', d + 'package-lock.json') for d in npm_dirs))
     if not selected or kind == 'commit':
         continue
@@ -102,8 +113,15 @@ for record in open(tree, 'rb').read().split(b'\0'):
         sys.exit(f'refusing {path}: links and special entries are not sent')
     wanted.append((path, blob, mode))
 env = {'PATH': os.environ['PATH'], 'HOME': '/nonexistent', 'GIT_CONFIG_NOSYSTEM': '1',
-       'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_TERMINAL_PROMPT': '0', 'LC_ALL': 'C'}
-batch = subprocess.run(['git', '-c', 'core.fsmonitor=false', '-C', root, 'cat-file', '--batch'],
+       'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_TERMINAL_PROMPT': '0', 'LC_ALL': 'C',
+       'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_NO_LAZY_FETCH': '1'}
+git = ['git', '--no-replace-objects', '-c', 'core.fsmonitor=false', '-C', root]
+sizes = subprocess.run([*git, 'cat-file', '--batch-check=%(objectsize)'],
+                       input=''.join(b + '\n' for _, b, _ in wanted).encode(),
+                       capture_output=True, check=True, env=env).stdout.split()
+if sum(int(size) for size in sizes) > 128 * 1024 * 1024:
+    sys.exit('project snapshot exceeds 128 MiB')
+batch = subprocess.run([*git, 'cat-file', '--batch'],
                        input=''.join(b + '\n' for _, b, _ in wanted).encode(),
                        capture_output=True, check=True, env=env).stdout
 view, offset = memoryview(batch), 0
@@ -122,7 +140,7 @@ with tarfile.open(out, 'w', format=tarfile.PAX_FORMAT) as archive:
 PY
 size=$(wc -c < "$scratch/payload/source.tar")
 (( size <= 128 * 1024 * 1024 )) || fail 'project snapshot exceeds 128 MiB.'
-git show "$release:$host_script" > "$scratch/payload/$host_script"
+git --no-replace-objects show "$release:$host_script" > "$scratch/payload/$host_script"
 printf '%s\n' "$release" > "$scratch/payload/.prewarm-release"
 
 # Check the exact archive that would be sent with the host's own rules (forbidden paths such as
@@ -143,6 +161,6 @@ tar -cf - -C "$scratch/payload" .prewarm-release "$host_script" source.tar | (
     case "$name" in HOME|PATH|SSH_AUTH_SOCK|USER|LOGNAME) ;; *) unset "$name" ;; esac
   done
   ssh "${ssh_args[@]}" -- "$host" \
-    "sudo -n /bin/bash -c 'set -euo pipefail; umask 077; stage=\$(mktemp -d /root/.m5-build-prewarm.XXXXXX); trap \"rm -rf -- \$stage\" EXIT; tar --no-same-owner -xf - -C \$stage; chown -R root:root \$stage; python3 -I \$stage/$host_script apply$remote_args < \$stage/source.tar'"
+    "sudo -n /bin/bash -c 'set -euo pipefail; umask 077; stage=\$(mktemp -d /root/.m5-build-prewarm.XXXXXX); trap \"rm -rf -- \$stage\" EXIT; tar --no-same-owner -xf - -C \$stage; chown -R root:root \$stage; chmod -R go-w \$stage; python3 -I \$stage/$host_script apply$remote_args < \$stage/source.tar'"
 )
 printf '%s\n' 'Prewarm finished. Verify with the project build command through m5 build (offline).'

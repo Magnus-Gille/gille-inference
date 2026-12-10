@@ -78,6 +78,18 @@ describe('M5 build-cache prewarm (INFER-572)', () => {
       expect(leaked.status).toBe(1);
       expect(leaked.stdout).toContain('forbidden path');
       expect(leaked.stderr).toContain('nothing was sent');
+
+      // A project .npmrc is refused from tree metadata; its content (often a token) is never read.
+      git(project, 'rm', '--quiet', 'src-tauri/.env.local');
+      writeFileSync(join(project, '.npmrc'), '//registry.npmjs.org/:_authToken=secret\n');
+      git(project, 'add', '-f', '.npmrc');
+      git(project, 'commit', '--quiet', '-m', 'npmrc');
+      const npmrc = spawnSync('bash', ['scripts/m5-build-prewarm.sh', 'dry-run', release, project,
+        git(project, 'rev-parse', 'HEAD'), '--cargo-manifest', 'src-tauri/Cargo.toml', '--npm-dir', '.'],
+        { cwd: tool, encoding: 'utf8', env });
+      expect(npmrc.status).toBe(1);
+      expect(npmrc.stderr).toContain('refusing .npmrc');
+      expect(npmrc.stdout + npmrc.stderr).not.toContain('secret');
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }

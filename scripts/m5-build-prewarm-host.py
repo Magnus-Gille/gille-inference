@@ -18,7 +18,11 @@ locks so no build runs meanwhile, it:
    ONNX Runtime and a managed cargo/config.toml, and merges them into the cache inside an
    offline container, so a link a build planted in its cache never resolves on the host;
 6. adds the npm tarballs with `npm cache add` and proves the cache with
-   `cargo fetch --locked --offline` and `npm ci --offline`, both with --network=none.
+   `cargo fetch --locked --offline` (private CARGO_HOME holding only the candidate config, cache
+   read-only) and `npm ci --offline`, both with --network=none; only then activates the config.
+Conflicts with what the cache already serves other revisions (a git selector at another commit,
+another ort-sys, an unmanaged Cargo config) are refused before any download unless the operator
+passes the matching override.
 
 `check` runs steps 1-2 (without the container cross-check) locally, without network or root.
 """
@@ -49,7 +53,9 @@ CONFIG = Path('/etc/gille-build.json')
 PODMAN = '/usr/bin/podman'
 ACCOUNT = 'gille-build'
 MAX_SNAPSHOT = 128 * 1024 * 1024
-MAX_DOWNLOAD = 1024 * 1024 * 1024
+MAX_DOWNLOAD = 1024 * 1024 * 1024  # the ONNX Runtime archive
+MAX_ITEM = 128 * 1024 * 1024  # any crate, index entry, GitHub archive or npm tarball
+MAX_ITEMS = 5000
 MAX_ORT_TAR = 2 * 1024 * 1024 * 1024
 MAX_GIT_ARCHIVE = 128 * 1024 * 1024
 MAX_GIT_TAR = 512 * 1024 * 1024
@@ -59,6 +65,7 @@ MIN_FREE = 6 * 1024 * 1024 * 1024  # downloads, ORT unpacking and staging, plus 
 RESERVE = 2 * 1024 * 1024 * 1024  # never publish into the cache below this (worker floor is 1 GiB)
 WALL_SECONDS = 2 * 3600
 HEARTBEAT_SECONDS = 30
+POLL_SECONDS = 5
 MAX_FILESYSTEM = 64 * 1024 ** 3
 ORT_DICT = 1 << 26
 FORBID_ROOT = True  # tests running as root in a container switch this off
@@ -116,6 +123,10 @@ def parse_args(argv):
     parser.add_argument('--ort-target', default='')
     parser.add_argument('--ort-replace', action='store_true',
                         help='switch ORT_LIB_LOCATION to another ort-sys version for every revision')
+    parser.add_argument('--git-replace', action='store_true',
+                        help='repoint a git selector the cache already serves to this lock\'s commit')
+    parser.add_argument('--replace-cargo-config', action='store_true',
+                        help='keep an existing unmanaged cache Cargo config as config(.toml).prev and replace it')
     args = parser.parse_args(argv)
     args.cargo_manifest = [safe_rel(m, 'Cargo manifest') for m in args.cargo_manifest]
     for manifest in args.cargo_manifest:
@@ -124,6 +135,8 @@ def parse_args(argv):
     args.npm_dir = ['.' if d == '.' else safe_rel(d, 'npm directory') for d in args.npm_dir]
     if args.ort_target and not TRIPLE.fullmatch(args.ort_target):
         raise Refused('Unsafe ONNX Runtime target triple.')
+    if args.ort_replace and not args.ort_target:
+        raise Refused('--ort-replace needs --ort-target.')
     if args.ort_target and not args.cargo_manifest:
         raise Refused('--ort-target needs the Cargo manifest whose lock pins ort-sys.')
     if not args.cargo_manifest and not args.npm_dir:
@@ -242,7 +255,7 @@ def toolchain_channel(source):
 
 def check_tree(source, args):
     report = dict(cargo=[], npm=[])
-    plan = dict(crates={}, gits={}, npm={}, ort=None)
+    plan = dict(crates={}, gits={}, npm={}, ort=None, ort_sys=[])
     for manifest in args.cargo_manifest:
         path = source / manifest
         if not path.is_file() or path.is_symlink():
@@ -279,12 +292,14 @@ def check_tree(source, args):
         tarballs = check_npm(source / directory)
         plan['npm'].update(tarballs)
         report['npm'].append(dict(dir=directory, packages=len(tarballs)))
+    found = sorted(key for key in plan['crates'] if key[0] == 'ort-sys')
+    plan['ort_sys'] = [version for _, version in found]
     if args.ort_target:
-        found = [key for key in plan['crates'] if key[0] == 'ort-sys']
         if len(found) != 1:
             raise Refused('Expected exactly one crates.io ort-sys version in the Cargo lockfiles.')
         plan['ort'] = found[0]
-        report['ort_sys'] = found[0][1]
+    if found:
+        report['ort_sys'] = plan['ort_sys']
     report['git_sources'] = sorted(plan['gits'])
     return report, plan
 
@@ -381,7 +396,7 @@ def decompress_lzma2(source, target):
             while True:
                 total += len(out)
                 if total > MAX_ORT_TAR:
-                    raise Refused('ONNX Runtime archive expands beyond 4 GiB.')
+                    raise Refused('ONNX Runtime archive expands beyond 2 GiB.')
                 writer.write(out)
                 if decoder.eof or decoder.needs_input:
                     break
@@ -474,6 +489,8 @@ def stage_registry(plan, downloads, stage):
             if not line.strip():
                 continue
             entry = json.loads(line)
+            if not isinstance(entry, dict):
+                continue
             version = entry.get('vers')
             if version in versions and entry.get('cksum') == versions[version] and entry.get('name') == name:
                 kept[version] = line
@@ -586,21 +603,27 @@ def git_entry(git):
                 ref=git['ref'] or '', rev=git['rev'])
 
 
+def git_key(git):
+    """What Cargo's source replacement matches on: repository and selector, not the locked commit."""
+    selector = f'?{git["kind"]}={git["ref"]}' if git['kind'] else ''
+    return f'https://github.com/{git["owner"]}/{git["repo"]}{git["suffix"] or ""}{selector}'
+
+
 def cargo_config(gits, ort_location):
     """Managed Cargo config: crates.io and every prewarmed git source replaced by local copies."""
     quote = json.dumps
     lines = [MANAGED.rstrip('\n'), '[source.crates-io]', 'replace-with = "m5-local-registry"', '',
              '[source.m5-local-registry]', f'local-registry = {quote(LOCAL_REGISTRY)}', '']
-    for index, (source, git) in enumerate(sorted(gits.items())):
-        match = GIT_SOURCE.fullmatch(source)
-        if not match or match.group('rev') != git['rev']:
-            raise Refused(f'Recorded git source is malformed: {source}')
+    for key, git in sorted(gits.items()):
+        if not re.fullmatch(r'[0-9a-f]{40}', str(git.get('rev'))) or key != git_key(git):
+            raise Refused(f'Recorded git source is malformed: {key}')
         base = f'https://github.com/{git["owner"]}/{git["repo"]}{git["suffix"]}'
-        lines += [f'[source.m5-git-{index}-upstream]', f'git = {quote(base)}']
+        name = 'm5-git-' + hashlib.sha256(key.encode()).hexdigest()[:16]
+        lines += [f'[source.{name}-upstream]', f'git = {quote(base)}']
         if git['kind']:
             lines.append(f'{git["kind"]} = {quote(git["ref"])}')
-        lines += [f'replace-with = "m5-git-{index}"', '',
-                  f'[source.m5-git-{index}]', f'directory = {quote("/cache/vendor-git/" + git["rev"])}', '']
+        lines += [f'replace-with = "{name}"', '',
+                  f'[source.{name}]', f'directory = {quote("/cache/vendor-git/" + git["rev"])}', '']
     if ort_location is not None:
         if not re.fullmatch(r'/cache/native/[A-Za-z0-9._-]+', ort_location):
             raise Refused('Unexpected ONNX Runtime location.')
@@ -615,7 +638,8 @@ def load_state(path):
     if not path.exists():
         return dict(version=1, gits={}, ort=None)
     state = json.loads(path.read_text())
-    if not isinstance(state, dict) or state.get('version') != 1 or not isinstance(state.get('gits'), dict):
+    if (not isinstance(state, dict) or state.get('version') != 1 or not isinstance(state.get('gits'), dict)
+            or not (state.get('ort') is None or isinstance(state['ort'], dict))):
         raise Refused('Prewarm state is malformed; inspect it before continuing.')
     return state
 
@@ -677,30 +701,48 @@ if registry.is_dir():
             lines = versions(target.read_bytes().decode('utf8', 'replace'))
         lines.update(versions(index.read_text()))
         replace_file(target, ''.join(lines[v] + '\n' for v in sorted(lines)).encode())
-for kind in ('vendor-git', 'native'):
-    for entry in sorted((stage / kind).glob('*')) if (stage / kind).is_dir() else []:
-        target = cache / kind / entry.name
-        if target.parent.is_symlink() or (target.parent.exists() and not target.parent.is_dir()):
-            drop(target.parent)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        drop(target)
-        shutil.copytree(entry, target)
+entries = []
+for kind, depth in (('vendor-git', '*/*'), ('native', '*')):
+    entries += sorted((stage / kind).glob(depth)) if (stage / kind).is_dir() else []
+for entry in entries:  # per package for vendor-git, so other packages of the same commit stay
+    target = cache / entry.relative_to(stage)
+    for parent in reversed(target.relative_to(cache).parents[:-1]):
+        if (cache / parent).is_symlink() or ((cache / parent).exists() and not (cache / parent).is_dir()):
+            drop(cache / parent)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    drop(target)
+    shutil.copytree(entry, target)
 print(json.dumps({'event': 'merged'}))
 '''
 
-# Activation, after the offline proof passed. The pre-prewarm config is kept once as .prev; a
-# managed config is never backed up over it, so Undo always returns to the original state.
+# Read-only inspection of the cache's Cargo config before anything is downloaded or written.
+PRECHECK = MERGE_COMMON + r'''
+managed = (stage / 'managed-header').read_bytes()
+found = {}
+for name in ('config', 'config.toml', 'config.prev', 'config.toml.prev'):
+    path = cache / 'cargo' / name
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        found[name] = 'other'
+    elif path.is_file():
+        with open(path, 'rb') as handle:
+            found[name] = 'managed' if handle.read(len(managed)) == managed else 'unmanaged'
+print(json.dumps(found))
+'''
+
+# Activation, after the offline proof passed. The first unmanaged config is kept as .prev and
+# never overwritten afterwards, so Undo always returns to the original state.
 ACTIVATE = MERGE_COMMON + r'''
 managed = (stage / 'managed-header').read_bytes()
 new = (stage / 'cargo-config.toml').read_bytes()
 for name in ('config', 'config.toml'):
     old = cache / 'cargo' / name
-    if old.is_file() and not old.is_symlink():
+    backup = cache / 'cargo' / (name + '.prev')
+    if old.is_file() and not old.is_symlink() and not (backup.is_file() and not backup.is_symlink()):
         data = old.read_bytes()
         if not data.startswith(managed):
-            replace_file(cache / 'cargo' / (name + '.prev'), data)
+            replace_file(backup, data)
+replace_file(cache / 'cargo' / 'config.toml', new)  # first, so there is never a moment without one
 drop(cache / 'cargo' / 'config')
-replace_file(cache / 'cargo' / 'config.toml', new)
 print(json.dumps({'event': 'activated'}))
 '''
 
@@ -733,7 +775,7 @@ class Runner:
             command += ['--env', f'{key}={base[key]}']
         return command + ['--entrypoint', argv[0], self.image, *argv[1:]]
 
-    def run(self, what, capture=False, **spec):
+    def run(self, what, capture=False, watch=None, **spec):
         name = 'gille-prewarm-' + secrets.token_hex(6)
         command = self.command(name, **spec)
         log('step', what=what, container=name, network=spec['network'] or 'default')
@@ -742,14 +784,22 @@ class Runner:
         child = subprocess.Popen(command, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE if capture else None, text=capture)
         output = ''
+        last = started
         while True:
             try:
-                output, _ = child.communicate(timeout=HEARTBEAT_SECONDS)
+                output, _ = child.communicate(timeout=POLL_SECONDS)
                 break
             except subprocess.TimeoutExpired:
-                # A write to a closed SSH channel raises BrokenPipeError: the operator is gone,
-                # so stop instead of holding the build slots until the container times out.
-                log('heartbeat', what=what, seconds=round(time.monotonic() - started))
+                reason = watch() if watch else None
+                if reason:
+                    self.stop()
+                    child.wait(timeout=60)
+                    raise Refused(f'{what} stopped: {reason}')
+                if time.monotonic() - last >= HEARTBEAT_SECONDS:
+                    # A write to a closed SSH channel raises BrokenPipeError: the operator is gone,
+                    # so stop instead of holding the build slots until the container times out.
+                    last = time.monotonic()
+                    log('heartbeat', what=what, seconds=round(last - started))
         self.running = None
         log('step_done', what=what, exit=child.returncode, seconds=round(time.monotonic() - started, 1))
         if child.returncode != 0:
@@ -757,17 +807,28 @@ class Runner:
         return output or ''
 
     def stop(self):
-        if self.running:
-            subprocess.run([PODMAN, 'rm', '--force', '--time=5', self.running],
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            self.running = None
+        """Remove the running container, bounded, and confirm it is gone (as the worker does)."""
+        if not self.running:
+            return
+        name, quiet = self.running, dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL)
+        for _ in range(3):
+            try:
+                subprocess.run([PODMAN, 'rm', '--force', '--time=5', name], timeout=20, **quiet)
+                if subprocess.run([PODMAN, 'container', 'exists', name], timeout=10, **quiet).returncode == 1:
+                    self.running = None
+                    return
+            except subprocess.TimeoutExpired:
+                pass
+        raise Refused(f'Container {name} could not be removed; operator intervention required '
+                      'before the next build (podman rm --force as gille-build).')
 
 
-def curl_spec(downloads):
+def curl_spec(downloads, max_filesize=MAX_ITEM):
     return dict(network=None, mounts=[(downloads, '/dl', 'rw')], env={}, workdir='/dl',
                 argv=['curl', '-q', '--config', '/dl/urls.txt', '--parallel', '--parallel-max', '8',
                       '--fail', '--silent', '--show-error', '--proto', '=https', '--max-redirs', '0',
-                      '--max-filesize', str(MAX_DOWNLOAD), '--max-time', '900', '--retry', '2',
+                      '--max-filesize', str(max_filesize), '--max-time', '900', '--retry', '2',
                       '--create-dirs'])
 
 
@@ -782,20 +843,24 @@ def merge_spec(stage, cache, code=None):
                 workdir='/tmp', argv=['python3', '-I', '-c', code or MERGE])
 
 
+def precheck_spec(stage, cache):
+    return dict(network='none', mounts=[(stage, '/stage', 'ro'), (cache, '/cache', 'ro')], env={},
+                workdir='/tmp', argv=['python3', '-I', '-c', PRECHECK])
+
+
 def npm_add_spec(stage, cache, files):
     return dict(network='none', mounts=[(stage, '/stage', 'ro'), (cache, '/cache', 'rw')],
                 env={'npm_config_cache': '/cache/npm'}, workdir='/tmp',
                 argv=['npm', 'cache', 'add', *('/stage/npm/' + f for f in files)])
 
 
-def proof_cargo_spec(source, cache, stage, manifest, channel):
-    # As a build runs it (worker cwd /workspace, CARGO_HOME=/cache/cargo), with the candidate
-    # config passed explicitly so the live config is not switched before the proof passes.
-    return dict(network='none', mounts=[(source, '/workspace', 'ro'), (cache, '/cache', 'rw'),
-                                        (stage, '/stage', 'ro')],
-                env={'RUSTUP_TOOLCHAIN': channel, 'CARGO_HOME': '/cache/cargo'}, workdir='/workspace',
-                argv=['cargo', '--config', '/stage/cargo-config.toml', 'fetch', '--locked', '--offline',
-                      '--manifest-path', '/workspace/' + manifest])
+def proof_cargo_spec(source, cache, proof_home, manifest, channel):
+    # As a build runs it (worker cwd /workspace), but with a private CARGO_HOME that holds only the
+    # candidate config: the proof sees exactly what activation installs, and the cache is read-only.
+    return dict(network='none', mounts=[(source, '/workspace', 'ro'), (cache, '/cache', 'ro'),
+                                        (proof_home, '/proof-home', 'rw')],
+                env={'RUSTUP_TOOLCHAIN': channel, 'CARGO_HOME': '/proof-home'}, workdir='/workspace',
+                argv=['cargo', 'fetch', '--locked', '--offline', '--manifest-path', '/workspace/' + manifest])
 
 
 def proof_npm_spec(work, cache):
@@ -826,7 +891,7 @@ def check_filesystem():
     if usage.total > MAX_FILESYSTEM:
         raise Refused('The build filesystem is larger than 64 GiB; not the dedicated volume.')
     if usage.free < MIN_FREE:
-        raise Refused(f'Build filesystem has {usage.free} bytes free; prewarm needs 4 GiB.')
+        raise Refused(f'Build filesystem has {usage.free} bytes free; prewarm needs {MIN_FREE}.')
 
 
 def ensure_room(extra=0):
@@ -837,7 +902,15 @@ def ensure_room(extra=0):
 
 
 def tree_size(path):
-    return sum(f.stat().st_size for f in path.rglob('*') if f.is_file() and not f.is_symlink())
+    total = 0
+    for item in path.rglob('*'):
+        try:
+            info = item.lstat()
+        except FileNotFoundError:
+            continue  # a download in progress may rename or remove a file
+        if stat.S_ISREG(info.st_mode):
+            total += info.st_size
+    return total
 
 
 def hold_install_lock():
@@ -912,11 +985,49 @@ def build_account(args, image):
         extract_snapshot(sys.stdin.buffer, source)
         report, plan = check_tree(source, args)
         log('checked', **report)
+        # Everything that could make the shared cache config wrong for another revision is refused
+        # here, before anything is downloaded or written.
         recorded_ort = state.get('ort')
-        if plan['ort'] and recorded_ort and recorded_ort['version'] != plan['ort'][1] and not args.ort_replace:
-            raise Refused(f'This cache links ONNX Runtime for ort-sys {recorded_ort["version"]}; this revision '
-                          f'pins {plan["ort"][1]}. ort-sys does not check the version, so one location serves '
-                          'every revision. Rerun with --ort-replace to switch all revisions.')
+        if recorded_ort and not args.ort_replace:
+            recorded = (recorded_ort.get('version'), recorded_ort.get('target'))
+            asked = (plan['ort'][1], args.ort_target) if plan['ort'] else None
+            other = [version for version in plan['ort_sys'] if version != recorded[0]]
+            if (asked and asked != recorded) or other:
+                raise Refused(f'This cache links ONNX Runtime for ort-sys {recorded[0]} ({recorded[1]}); this '
+                              f'revision pins ort-sys {", ".join(plan["ort_sys"])}. One location serves every '
+                              'revision and ort-sys does not check it; rerun with --ort-target and '
+                              '--ort-replace to switch all revisions.')
+        gits, replaced = dict(state['gits']), []
+        for git in plan['gits'].values():
+            entry = git_entry(git)
+            key = git_key(entry)
+            if key in gits and gits[key]['rev'] != entry['rev']:
+                if any(g is not git and git_key(git_entry(g)) == key for g in plan['gits'].values()):
+                    raise Refused(f'The lockfiles pin {key} to two commits; not supported.')
+                replaced.append(dict(source=key, previous=gits[key]['rev'], now=entry['rev']))
+            gits[key] = entry
+        if replaced and not args.git_replace:
+            raise Refused('The cache already serves ' + ', '.join(f'{r["source"]} at {r["previous"]}' for r in replaced)
+                          + ' for another revision; Cargo can map one selector to one commit only. Rerun with '
+                          '--git-replace to repoint it (the older revision then needs its own prewarm again).')
+        for entry in replaced:
+            log('git_replaced', **entry)
+        (stage / 'managed-header').write_text(MANAGED)
+        if args.cargo_manifest:
+            found = json.loads(runner.run('inspect the cache Cargo config', capture=True,
+                                          **precheck_spec(stage, cache)))
+            current = {name: found.get(name) for name in ('config', 'config.toml')}
+            if 'other' in found.values():
+                raise Refused('The cache Cargo config is a link or not a file; inspect it before continuing.')
+            unmanaged = [name for name, kind in current.items() if kind == 'unmanaged']
+            if unmanaged and not args.replace_cargo_config:
+                raise Refused(f'The cache has an unmanaged Cargo config ({", ".join(unmanaged)}). Review it; '
+                              'rerun with --replace-cargo-config to keep it as .prev and replace it.')
+            if any(found.get(name + '.prev') for name in unmanaged):
+                raise Refused('The cache has both an unmanaged Cargo config and an earlier .prev backup; '
+                              'resolve them by hand first.')
+            if 'managed' in current.values() and not state_path.exists():
+                raise Refused('The cache has a managed Cargo config but no prewarm state; follow Undo first.')
         channel = report.get('toolchain', '')
         for manifest, entry in zip(args.cargo_manifest, report['cargo']):
             located = runner.run(f'cargo locate-project {manifest}', capture=True,
@@ -925,10 +1036,14 @@ def build_account(args, image):
                 raise Refused(f'cargo resolves the workspace of {manifest} to {located.strip()}, '
                               f'not the checked {entry["workspace"]}.')
         items = download_list(plan)
+        if len(items) > MAX_ITEMS:
+            raise Refused(f'{len(items)} downloads exceed the limit of {MAX_ITEMS}.')
+        ensure_room(min(len(items) * MAX_ITEM, MAX_TOTAL_DOWNLOAD))
+        budget = lambda: tree_size(downloads) > MAX_TOTAL_DOWNLOAD and 'downloads exceed the 3 GiB budget'
         if items:
             (downloads / 'urls.txt').write_text(curl_config(items))
-            runner.run(f'download {len(items)} locked artifacts', **curl_spec(downloads))
-            if tree_size(downloads) > MAX_TOTAL_DOWNLOAD:
+            runner.run(f'download {len(items)} locked artifacts', watch=budget, **curl_spec(downloads))
+            if budget():
                 raise Refused('Downloads exceed the 3 GiB prewarm budget.')
         crates = stage_registry(plan, downloads, stage)
         stage_git(plan, downloads, stage)
@@ -937,24 +1052,24 @@ def build_account(args, image):
         if plan['ort']:
             url, digest = ort_dist(plan, downloads, args.ort_target)
             (downloads / 'urls.txt').write_text(curl_config([(url, 'ort.tar.lzma2')]))
-            runner.run('download ONNX Runtime', **curl_spec(downloads))
+            runner.run('download ONNX Runtime', watch=budget, **curl_spec(downloads, MAX_DOWNLOAD))
             ensure_room(MAX_ORT_TAR)
             location = stage_ort(url, digest, downloads, scratch, stage, args.ort_target, plan['ort'][1])
-            ort = dict(version=plan['ort'][1], location=location)
+            ort = dict(version=plan['ort'][1], target=args.ort_target, location=location)
         shutil.rmtree(downloads)
-        gits = dict(state['gits'])
-        gits.update({source: git_entry(git) for source, git in plan['gits'].items()})
         (stage / 'cargo-config.toml').write_text(cargo_config(gits, ort and ort['location']))
-        (stage / 'managed-header').write_text(MANAGED)
         log('staged', crates=crates, git=sorted(plan['gits']), npm=len(npm_files), ort=ort)
         ensure_room(tree_size(stage))
         if args.cargo_manifest:
             runner.run('add to the repository cache (inactive until activation)', **merge_spec(stage, cache))
         if npm_files:
             runner.run(f'npm cache add {len(npm_files)} tarballs', **npm_add_spec(stage, cache, npm_files))
-        for manifest in args.cargo_manifest:
+        for index, manifest in enumerate(args.cargo_manifest):
+            proof_home = scratch / f'cargo-proof-{index}'
+            proof_home.mkdir(mode=0o700)
+            shutil.copyfile(stage / 'cargo-config.toml', proof_home / 'config.toml')
             runner.run(f'offline proof: cargo fetch {manifest}',
-                       **proof_cargo_spec(source, cache, stage, manifest, channel))
+                       **proof_cargo_spec(source, cache, proof_home, manifest, channel))
         for index, directory in enumerate(args.npm_dir):
             work = scratch / f'npm-proof-{index}'
             work.mkdir(mode=0o700)
@@ -962,6 +1077,8 @@ def build_account(args, image):
                 shutil.copyfile(source / directory / name, work / name, follow_symlinks=False)
             runner.run(f'offline proof: npm ci {directory}', **proof_npm_spec(work, cache))
         if args.cargo_manifest:
+            # State first: it only ever records content that is merged and proven, so if activation
+            # fails a rerun rebuilds the same config; the reverse order could forget live entries.
             save_state(state_path, dict(version=1, gits=gits, ort=ort))
             runner.run('activate the proven Cargo config', **merge_spec(stage, cache, ACTIVATE))
         log('done', repo_id=args.repo_id, free_bytes=shutil.disk_usage(HOME).free, ort=ort)
@@ -969,11 +1086,13 @@ def build_account(args, image):
         signal.alarm(0)
         for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             signal.signal(signum, signal.SIG_IGN)
-        runner.stop()
-        if scratch is not None:
-            shutil.rmtree(scratch, ignore_errors=True)
-        for handle in handles:
-            os.close(handle)
+        try:
+            runner.stop()
+        finally:
+            if scratch is not None:
+                shutil.rmtree(scratch, ignore_errors=True)
+            for handle in handles:
+                os.close(handle)
 
 
 def root_apply(args, argv):
@@ -1030,7 +1149,7 @@ def main(argv):
         build_account(args, image)
         return 0
     except (Refused, Interrupted, subprocess.CalledProcessError, OSError, ValueError, KeyError,
-            tarfile.TarError, lzma.LZMAError, tomllib.TOMLDecodeError) as exc:
+            TypeError, AttributeError, RecursionError, tarfile.TarError, lzma.LZMAError) as exc:
         log('refused', reason=str(exc))
         return 1
 

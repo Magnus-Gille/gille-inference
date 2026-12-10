@@ -311,18 +311,24 @@ class Config(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         _, plan = p.check_tree(Fixture(Path(tmp.name)).root, args())
-        gits = {source: p.git_entry(git) for source, git in plan['gits'].items()}
+        entries = [p.git_entry(git) for git in plan['gits'].values()]
+        gits = {p.git_key(entry): entry for entry in entries}
         text = p.cargo_config(gits, '/cache/native/onnxruntime-ortsys-2.0.0-rc.12-acc1cba79c33-' + TARGET)
         data = tomllib.loads(text)
         self.assertEqual(data['source']['crates-io']['replace-with'], 'm5-local-registry')
         self.assertEqual(data['source']['m5-local-registry']['local-registry'], '/cache/local-registry')
-        upstream = data['source']['m5-git-0-upstream']
+        key = f'https://github.com/tauri-apps/global-hotkey?rev={REV}'
+        self.assertEqual(list(gits), [key])
+        name = 'm5-git-' + sha256(key.encode())[:16]
+        upstream = data['source'][name + '-upstream']
         self.assertEqual((upstream['git'], upstream['rev']), ('https://github.com/tauri-apps/global-hotkey', REV))
-        self.assertEqual(upstream['replace-with'], 'm5-git-0')
-        self.assertEqual(data['source']['m5-git-0']['directory'], f'/cache/vendor-git/{REV}')
+        self.assertEqual(upstream['replace-with'], name)
+        self.assertEqual(data['source'][name]['directory'], f'/cache/vendor-git/{REV}')
         self.assertTrue(data['env']['ORT_LIB_LOCATION'].startswith('/cache/native/onnxruntime-'))
         with self.assertRaises(p.Refused):
             p.cargo_config(gits, '/cache/native/x"\n[build]')
+        with self.assertRaises(p.Refused):  # a state key that does not match its entry
+            p.cargo_config({'https://github.com/a/b': entries[0]}, None)
 
 
 FAKE_PODMAN = r'''#!/usr/bin/env python3
@@ -330,6 +336,8 @@ import hashlib, json, os, shutil, subprocess, sys
 argv = sys.argv[1:]
 with open(os.environ['FAKE_LOG'], 'a') as log:
     log.write(json.dumps(argv) + '\n')
+if argv[:2] == ['container', 'exists']:
+    sys.exit(int(os.environ.get('FAKE_EXISTS', '1')))
 if argv[:1] in (['ps'], ['rm']):
     sys.exit(0)
 mounts = {}
@@ -436,14 +444,17 @@ class BuildAccount(unittest.TestCase):
         offline = [' '.join(c) for c in calls if '--network=none' in c]
         self.assertTrue(any('--entrypoint npm' in c and 'cache add /stage/npm/' in c for c in offline))
         proof = [c for c in offline if 'fetch --locked --offline' in c]
-        self.assertTrue(proof and 'CARGO_HOME=/cache/cargo' in proof[0] and '--workdir=/workspace' in proof[0]
-                        and '--config /stage/cargo-config.toml' in proof[0])
+        self.assertTrue(proof and 'CARGO_HOME=/proof-home' in proof[0] and '--workdir=/workspace' in proof[0]
+                        and 'dst=/cache,ro' in proof[0] and 'dst=/cache,rw' not in proof[0])
         self.assertTrue(any('ci --offline' in c and 'npm_config_cache=/cache/npm' in c for c in offline))
         self.assertEqual(list(self.repo.glob('.prewarm-*')), [])
 
     def test_rerun_keeps_the_rollback_config_and_index_union(self):
         (self.cache / 'cargo/config.toml').write_text('# before prewarm\n')
-        self.run_account()
+        with self.assertRaisesRegex(p.Refused, '--replace-cargo-config'):
+            self.run_account()
+        self.assertFalse(any('curl' in c for c in self.calls()))
+        self.run_account('--replace-cargo-config')
         first = (self.cache / 'cargo/config.toml').read_text()
         self.run_account()
         self.assertEqual((self.cache / 'cargo/config.toml').read_text(), first)
@@ -454,18 +465,22 @@ class BuildAccount(unittest.TestCase):
         victim.write_text('safe')
         (self.cache / 'cargo/config.toml').write_text('old')
         (self.cache / 'cargo/config.toml.prev').symlink_to(victim)
+        with self.assertRaisesRegex(p.Refused, 'link'):
+            self.run_account('--replace-cargo-config')
+        (self.cache / 'cargo/config.toml.prev').unlink()
         (self.cache / 'local-registry').mkdir()
         (self.cache / 'local-registry/serde_json-1.0.157.crate').symlink_to(victim)
-        self.run_account()
+        self.run_account('--replace-cargo-config')
         self.assertEqual(victim.read_text(), 'safe')
         self.assertEqual((self.cache / 'cargo/config.toml.prev').read_text(), 'old')
+        self.assertFalse((self.cache / 'local-registry/serde_json-1.0.157.crate').is_symlink())
 
     def test_tampered_download_is_refused_before_the_cache_changes(self):
         url = 'https://static.crates.io/crates/serde_json/serde_json-1.0.157.crate'
         (self.files / sha256(url.encode())).write_bytes(b'tampered')
         (self.cache / 'cargo/config.toml').write_text('keep')
-        with self.assertRaises(p.Refused):
-            self.run_account()
+        with self.assertRaisesRegex(p.Refused, 'checksum'):
+            self.run_account('--replace-cargo-config')
         self.assertEqual((self.cache / 'cargo/config.toml').read_text(), 'keep')
         self.assertFalse((self.cache / 'local-registry').exists())
         self.assertEqual(list(self.repo.glob('.prewarm-*')), [])
@@ -494,8 +509,8 @@ class BuildAccount(unittest.TestCase):
 
     def test_failed_proof_leaves_the_live_config_untouched(self):
         (self.cache / 'cargo/config.toml').write_text('keep')
-        with mock.patch.dict(os.environ, {'FAKE_EXIT': '101'}), self.assertRaises(p.Refused):
-            self.run_account()
+        with mock.patch.dict(os.environ, {'FAKE_EXIT': '101'}), self.assertRaisesRegex(p.Refused, 'proof'):
+            self.run_account('--replace-cargo-config')
         self.assertEqual((self.cache / 'cargo/config.toml').read_text(), 'keep')
         self.assertFalse((self.repo / 'prewarm-state.json').exists())
 
@@ -522,6 +537,54 @@ class BuildAccount(unittest.TestCase):
             self.run_account()
         self.run_account('--ort-replace')
         self.assertEqual(json.loads((self.repo / 'prewarm-state.json').read_text())['ort']['version'], '2.0.0-rc.12')
+
+    def test_same_git_selector_at_another_commit_needs_explicit_replace(self):
+        tagged = GIT.replace(f'?rev={REV}', '?tag=v1')
+        self.fixture.lock = self.fixture.lock.replace(GIT, tagged)
+        self.fixture.write()
+        self.run_account()
+        other = 'c' * 40
+        url = f'https://codeload.github.com/tauri-apps/global-hotkey/tar.gz/{other}'
+        (self.files / sha256(url.encode())).write_bytes(self.fixture.files[
+            f'https://codeload.github.com/tauri-apps/global-hotkey/tar.gz/{REV}'])
+        self.fixture.lock = self.fixture.lock.replace(tagged, tagged.replace(REV, other))
+        self.fixture.write()
+        before = len(self.calls())
+        with self.assertRaisesRegex(p.Refused, '--git-replace'):
+            self.run_account()
+        self.assertEqual(len(self.calls()), before)  # refused before any container ran
+        self.run_account('--git-replace')
+        config = tomllib.loads((self.cache / 'cargo/config.toml').read_text())
+        dirs = [v['directory'] for v in config['source'].values() if 'directory' in v]
+        self.assertEqual(dirs, [f'/cache/vendor-git/{other}'])
+
+    def test_other_ort_sys_without_ort_target_is_refused(self):
+        self.run_account()
+        state = json.loads((self.repo / 'prewarm-state.json').read_text())
+        state['ort']['version'] = '2.0.0-rc.11'
+        (self.repo / 'prewarm-state.json').write_text(json.dumps(state))
+        with self.assertRaisesRegex(p.Refused, 'ort-sys'):
+            self.run_account(ort=False)
+
+    def test_managed_config_without_state_is_refused(self):
+        self.run_account()
+        (self.repo / 'prewarm-state.json').unlink()
+        with self.assertRaisesRegex(p.Refused, 'no prewarm state'):
+            self.run_account()
+
+    def test_download_budget_is_enforced(self):
+        with mock.patch.object(p, 'MAX_TOTAL_DOWNLOAD', 10), self.assertRaisesRegex(p.Refused, '3 GiB'):
+            self.run_account()
+        self.assertFalse((self.cache / 'local-registry').exists())
+
+    def test_container_that_will_not_go_away_is_reported(self):
+        runner = p.Runner('img@sha256:' + 'c' * 64)
+        runner.running = 'gille-prewarm-x'
+        with mock.patch.dict(os.environ, {'FAKE_EXISTS': '0'}), self.assertRaisesRegex(p.Refused, 'intervention'):
+            runner.stop()
+        runner.running = 'gille-prewarm-y'
+        runner.stop()
+        self.assertIsNone(runner.running)
 
     def test_npm_only_run_with_nothing_to_download_skips_curl(self):
         self.fixture.npm = {}
