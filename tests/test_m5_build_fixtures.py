@@ -199,6 +199,21 @@ class Fixtures(unittest.TestCase):
         with self.assertRaisesRegex(w.BuildError, 'pinned'):
             w.verify_fixture('demo-v1', root=self.root, owner=self.uid)
 
+    def test_launcher_inherits_the_fixture_lock_until_it_exits(self):
+        import subprocess, sys
+        with w.fixture_lock(self.base, ['demo-v1']) as fd:
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], pass_fds=(fd,))
+        try:
+            # The worker released its copy; the launcher still holds the lock.
+            with self.assertRaisesRegex(w.BuildError, 'fixture job'):
+                with w.fixture_lock(self.base, ['demo-v1']):
+                    pass
+        finally:
+            child.kill()
+            child.wait()
+        with w.fixture_lock(self.base, ['demo-v1']):
+            pass
+
     def test_one_fixture_job_at_a_time_and_none_for_plain_builds(self):
         with w.fixture_lock(self.base, ['demo-v1']):
             with self.assertRaisesRegex(w.BuildError, 'fixture job'):

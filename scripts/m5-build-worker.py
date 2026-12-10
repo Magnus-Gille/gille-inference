@@ -263,7 +263,7 @@ def verify_fixture(fixture_id, root=None, owner=0, directory_name=None):
 def fixture_lock(state, fixtures):
     """Fixture jobs are benchmarks: run at most one at a time on the shared host."""
     if not fixtures:
-        yield
+        yield None
         return
     handle = os.open(state / 'fixture-job.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
@@ -272,7 +272,7 @@ def fixture_lock(state, fixtures):
         except BlockingIOError as exc:
             raise BuildError('Another fixture job is running; retry after it finishes.',
                              'build_fixture_busy') from exc
-        yield
+        yield handle
     finally:
         os.close(handle)
 
@@ -522,7 +522,7 @@ def client_gone():
     return bool(channel.poll(0))
 
 
-def run_container(config, repo, request, name=None):
+def run_container(config, repo, request, name=None, hold_fd=None):
     env = runtime_environment()
     result = subprocess.run([config['podman'], 'info', '--format=json'], env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
@@ -537,9 +537,12 @@ def run_container(config, repo, request, name=None):
     count = 0
     process = None
     try:
+        # A fixture job's lock descriptor is inherited by the launcher (from fork through exec
+        # and for podman's whole life), so the flock outlives a killed worker until the launch
+        # has ended: no later fixture job is admitted while this one can still start.
         process = subprocess.Popen(container_command(config, repo, name, request), env=env,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   start_new_session=True)
+                                   start_new_session=True, pass_fds=() if hold_fd is None else (hold_fd,))
         with selectors.DefaultSelector() as streams:
             streams.register(process.stdout, selectors.EVENT_READ, 'stdout')
             streams.register(process.stderr, selectors.EVENT_READ, 'stderr')
@@ -635,7 +638,7 @@ def execute(request, payload, config):
     state = private_directory(ROOT / 'state')
     cleanup_stale(state)
     with job_locks(state / 'locks', request['worktree_id']), \
-            fixture_lock(state / 'locks', request.get('fixtures', [])):
+            fixture_lock(state / 'locks', request.get('fixtures', [])) as fixture_fd:
         # Verified after the locks and before the container: the files are root-owned, so the
         # build account cannot change them between this check and the read-only mount.
         container_name = None
@@ -670,7 +673,7 @@ def execute(request, payload, config):
                 os.rename(pending, marker)
                 # run_container removes the container in its finally and raises if removal is not
                 # confirmed; only a confirmed removal clears the marker.
-                code = run_container(config, repo, request, name=container_name)
+                code = run_container(config, repo, request, name=container_name, hold_fd=fixture_fd)
                 marker.unlink()
             # Container is stopped before inspecting outputs; fd-relative opens
             # still refuse links left by an untrusted build script.

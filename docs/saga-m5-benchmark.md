@@ -88,7 +88,7 @@ because the directory is root-owned either way).
 ## Running the benchmark
 
 ```sh
-m5 build --fixture sou40-v1 --receipt ../sou40-fixtures.json --pull reports/sou40-receipt.json -- <sagascript benchmark command>
+m5 build --fixture sou40-v1 --receipt "$HOME/sou40-fixtures-$(date +%s).json" --pull reports/sou40-receipt.json -- <sagascript benchmark command>
 ```
 
 MCP `build_run` takes the same selection as `fixtures: ["sou40-v1"]`.
@@ -96,7 +96,9 @@ MCP `build_run` takes the same selection as `fixtures: ["sou40-v1"]`.
 For every selected fixture, the worker, before it starts the container:
 
 - takes the build account's fixture lock, so at most **one fixture job** runs at a
-  time (ordinary builds still use the other slots). The fixture container's
+  time (ordinary builds still use the other slots). The `podman run` launcher
+  inherits the lock descriptor, so the lock outlives a killed worker until the
+  launcher has exited. The fixture container's
   server-generated name is recorded until its removal is confirmed; while a
   recorded container still exists or cannot be confirmed gone, or any process of
   the build account still names it (a detached `podman run` launcher could still

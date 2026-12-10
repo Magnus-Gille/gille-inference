@@ -196,16 +196,22 @@ def _import_locked(worker, fixture_id, manifest, source, root, uid, gid):
         # interrupted import leaves either nothing or a fully verified fixture.
         digests = worker.verify_fixture(fixture_id, root=root, owner=uid, directory_name=staging.name)
         os.rename(staging, target)
+    except (OSError, ValueError, worker.BuildError) as error:
+        raise ImportRefused('import refused, nothing installed: ' + str(error)) from error
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    # Published and verified. A failed directory sync only leaves its crash durability
+    # unconfirmed; the fixture itself stays and is not reported as refused.
+    try:
         root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             os.fsync(root_fd)
         finally:
             os.close(root_fd)
-        return digests
-    except (OSError, ValueError, worker.BuildError) as error:
-        raise ImportRefused('import refused, nothing installed: ' + str(error)) from error
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
+    except OSError:
+        print('WARNING: fixture published and verified, but syncing ' + str(root)
+              + ' failed; run `sync` before relying on it across a crash', file=sys.stderr)
+    return digests
 
 
 def main(argv):
