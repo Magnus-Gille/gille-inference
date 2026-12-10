@@ -157,7 +157,7 @@ and a leftover from a killed run is removed at the next start.
   refused at `dry-run` until a reviewed change adds them.
   A container whose removal cannot be confirmed keeps the build slots held for up to five minutes
   of retries, then stops the run with an error that asks for operator cleanup. The worker does not
-  yet refuse builds while such a container survives; until it does (follow-up ticket), do not
+  yet refuse builds while such a container survives; until it does (INFER-576), do not
   start builds after that error before `podman ps` as `gille-build` shows nothing.
 - Path dependencies must stay inside the named workspace subtree; a `path = "../shared"`
   outside it is refused at `dry-run`.
