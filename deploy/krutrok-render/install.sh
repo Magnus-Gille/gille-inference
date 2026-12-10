@@ -65,7 +65,8 @@ HIDE='-/mnt -/media -/srv -/boot -/opt/llama.cpp -/dev/hugepages -/dev/mqueue -/
 # The mirror resolves names through public resolvers, so it needs no exception for loopback (the
 # systemd-resolved stub at 127.0.0.53 would also reach every service listening on 0.0.0.0).
 MIRROR_DNS=${MIRROR_DNS:-1.1.1.1 9.9.9.9}
-BLOCKED_V4='10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16'
+# Use literal prefixes. The systemd-run property parser on M5 rejects address aliases.
+BLOCKED_V4='127.0.0.0/8 169.254.0.0/16 224.0.0.0/4 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16'
 GATEWAY_PORT=${GATEWAY_PORT:-8080}
 BACKEND_PORT=${BACKEND_PORT:-8091}
 # GitHub's published SSH host key (https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints).
@@ -103,7 +104,7 @@ make_group() {
   grep -qx "group $1" "$CREATED" 2>/dev/null || die "a group named $1 exists and was not created by this installer"
 }
 
-check_routes() {  # the mirror's address filter covers every non-default IPv4 route
+check_routes() {  # routes must be denied or use a verified internet path
   python3 -I "$HERE/job.py" routes "$BLOCKED_V4" \
     || die "an IPv4 route lies outside the ranges the mirror is denied; add it to BLOCKED_V4"
 }
@@ -235,7 +236,7 @@ INODE_RESERVE=$INODE_RESERVE
 TMP_MAX=$TMP_MAX
 CACHE_MAX_KB=$CACHE_MAX_KB
 HIDE='$HIDE'
-MIRROR_DENY='localhost link-local multicast $BLOCKED_V4 ::/0'
+MIRROR_DENY='$BLOCKED_V4 ::/0'
 MIRROR_RESOLV=$(readlink -f /etc/resolv.conf)
 PROBE_ADDRS='$(probe_addrs)'
 CONF

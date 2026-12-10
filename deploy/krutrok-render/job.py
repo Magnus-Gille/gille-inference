@@ -10,7 +10,7 @@
   job.py status FILE ID STATE DETAIL COMMIT STEPS RESULT_BYTES
                                 write the status file atomically; STEPS is "tool:exit:seconds,..."
   job.py recover JOBS           mark every job left unfinished by a stopped dispatcher as failed
-  job.py routes NETS            exit 1 unless every non-default IPv4 route lies inside NETS
+  job.py routes NETS            reject IPv4 routes outside NETS and the verified default paths
 
 Job spec (JSON object, unknown keys refused):
   commit    40-hex SHA or branch name in the krutrok repo (required)
@@ -21,6 +21,7 @@ Job spec (JSON object, unknown keys refused):
             (for example ".godot")
   timeout_s whole job, 1-7200 (default 3600)
 """
+import ipaddress
 import json
 import os
 import re
@@ -133,16 +134,39 @@ def status(path, job_id, state, detail, commit, steps, result_bytes):
     os.replace(tmp, path)
 
 
+def route_field(words, field):
+    if words.count(field) == 1:
+        index = words.index(field) + 1
+        if index < len(words):
+            return words[index]
+    return None
+
+
+def plain_next_hop(words):
+    if any(field in words for field in ("table", "nexthop", "encap", "nhid", "from", "tos", "dsfield")):
+        return None
+    gateway, device = route_field(words, "via"), route_field(words, "dev")
+    if gateway and device:
+        try:
+            return ipaddress.IPv4Address(gateway), device
+        except ipaddress.AddressValueError:
+            pass
+    return None
+
+
 def routes(nets):
-    import ipaddress
     import subprocess
     blocked = [ipaddress.ip_network(n) for n in nets.split()]
     out = subprocess.run(["ip", "-4", "route", "show", "table", "all"], check=True,
                          capture_output=True, text=True).stdout
+    lines = out.splitlines()
+    rows = [line.split() for line in lines]
+    gateways = {plain_next_hop(words) for words in rows if words and words[0] == "default"}
+    gateways.discard(None)
     bad = []
-    for line in out.splitlines():
-        w = line.split()
-        if w and w[0] == "local":
+    for line, w in zip(lines, rows):
+        local = bool(w and w[0] == "local")
+        if local:
             w = w[1:]
         if not w or w[0] in ("default", "broadcast", "unreachable", "blackhole", "prohibit",
                              "throw", "multicast", "anycast", "nat"):
@@ -152,8 +176,14 @@ def routes(nets):
         except ValueError:
             bad.append(line)
             continue
-        if not (net.is_loopback or any(net.subnet_of(b) for b in blocked)):
-            bad.append(line)
+        if net.is_loopback or any(net.subnet_of(b) for b in blocked):
+            continue
+        # A plain DHCP host route may use the same gateway and device as a main-table default.
+        # The mirror's destination deny prefixes still apply to every connection.
+        if (not local and net.prefixlen == 32 and route_field(w, "proto") == "dhcp"
+                and plain_next_hop(w) in gateways):
+            continue
+        bad.append(line)
     for line in bad:
         print("route not covered by the mirror filter:", line, file=sys.stderr)
     sys.exit(1 if bad else 0)

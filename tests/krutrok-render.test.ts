@@ -13,6 +13,8 @@ import { createServer, type AddressInfo } from "node:net";
 const DIR = resolve("deploy/krutrok-render");
 const HAS_TOOLS = ["flock", "git", "numfmt", "python3"].every((c) => spawnSync("sh", ["-c", `command -v ${c}`]).status === 0)
   && process.platform === "linux";
+const MIRROR_IPV4_DENY = "127.0.0.0/8 169.254.0.0/16 224.0.0.0/4 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16";
+const DHCP_HOST_ROUTE = "203.0.113.5 via 10.0.0.1 dev eth0 proto dhcp";
 
 const STUBS: Record<string, string> = {
   "systemd-run": `#!/bin/bash
@@ -53,6 +55,7 @@ exit 0
 `,
   ip: `#!/bin/bash
 printf '%s\\n' "default via 10.0.0.1 dev eth0" "10.0.0.0/24 dev eth0 proto kernel scope link" "local 127.0.0.1 dev lo table local"
+if [ -n "\${STUB_EXTRA_ROUTE:-}" ]; then printf '%s\\n' "$STUB_EXTRA_ROUTE"; fi
 `,
   df: `#!/bin/bash
 # The free-space figure can be forced by the test; otherwise the real df answers.
@@ -65,6 +68,51 @@ while [ $# -gt 0 ]; do case $1 in -o|-g) shift 2 ;; *) args+=("$1"); shift ;; es
 exec /usr/bin/install "\${args[@]}"
 `,
 };
+
+describe("krutrok mirror route preflight", () => {
+  function checkRoute(route: string) {
+    const root = mkdtempSync(join(tmpdir(), "krutrok-mirror-route-"));
+    try {
+      writeFileSync(join(root, "ip"), STUBS.ip, { mode: 0o755 });
+      return spawnSync("python3", ["-I", join(DIR, "job.py"), "routes", MIRROR_IPV4_DENY], {
+        env: { PATH: `${root}:${process.env.PATH ?? "/usr/bin:/bin"}`, STUB_EXTRA_ROUTE: route },
+        encoding: "utf8",
+        timeout: 5000,
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  it("generates the mirror address filter with explicit IPv4 and IPv6 prefixes", () => {
+    const installer = readFileSync(join(DIR, "install.sh"), "utf8");
+    expect(installer).toContain(`\nBLOCKED_V4='${MIRROR_IPV4_DENY}'\n`);
+    expect(installer).toContain("\nMIRROR_DENY='$BLOCKED_V4 ::/0'\n");
+  });
+
+  it("accepts a plain DHCP host route via a matching main default gateway", () => {
+    const result = checkRoute(DHCP_HOST_ROUTE);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it.each([
+    "203.0.113.5 via 10.0.0.9 dev eth0 proto dhcp",
+    "203.0.113.5 via 10.0.0.1 dev wg0 proto dhcp",
+    "203.0.113.5 dev eth0 scope link proto dhcp",
+    "203.0.113.0/24 via 10.0.0.1 dev eth0 proto dhcp",
+    `${DHCP_HOST_ROUTE} table 52`,
+    `${DHCP_HOST_ROUTE} nhid 8`,
+    `${DHCP_HOST_ROUTE} nexthop via 10.0.0.2 dev eth0 weight 1`,
+    `local ${DHCP_HOST_ROUTE}`,
+    "default via 10.0.0.9 dev wg0 table 52\n203.0.113.5 via 10.0.0.9 dev wg0 proto dhcp",
+    "default via inet6 2001:db8::1 dev wg0\n203.0.113.5 via inet6 2001:db8::2 dev wg0 proto dhcp",
+    "default tos 0x10 via 10.0.0.9 dev wg0\n203.0.113.5 via 10.0.0.9 dev wg0 proto dhcp",
+  ])("rejects a route outside the mirror's filter: %s", (route) => {
+    const result = checkRoute(route);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("route not covered by the mirror filter");
+  });
+});
 
 let T: string;
 let env: NodeJS.ProcessEnv;
@@ -87,7 +135,7 @@ function conf(extra: Record<string, string> = {}): void {
     MEMORY_MAX: "1G", MEMORY_RESERVE_KB: "1024", DISK_RESERVE_KB: "1", TASKS_MAX: "64", FILE_MAX: "1G",
     LOG_MAX: "100000", RESULT_MAX: "10000000", MAX_ENTRIES: "100", SRC_MAX: "10000000",
     PATCH_MAX: "100000", SPEC_MAX: "100000", MAX_CACHES: "8", KEEP_HOURS: "48", MAX_QUEUE: "20",
-    BLOCKED_V4: "'10.0.0.0/8'", ADMISSION_WAIT: "10", INODE_RESERVE: "1", TMP_MAX: "64M", CACHE_MAX_KB: "100000", HIDE: "'-/mnt -/srv'", MIRROR_DENY: "'localhost 10.0.0.0/8'", MIRROR_RESOLV: join(T, "mnt/resolv.conf"),
+    BLOCKED_V4: `'${MIRROR_IPV4_DENY}'`, ADMISSION_WAIT: "10", INODE_RESERVE: "1", TMP_MAX: "64M", CACHE_MAX_KB: "100000", HIDE: "'-/mnt -/srv'", MIRROR_DENY: `'${MIRROR_IPV4_DENY} ::/0'`, MIRROR_RESOLV: join(T, "mnt/resolv.conf"),
     PROBE_ADDRS: "'127.0.0.1:1'", ...extra,
   };
   writeFileSync(join(T, "render.conf"), Object.entries(values).map(([k, v]) => `${k}=${v}\n`).join(""));
@@ -172,6 +220,7 @@ describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
   });
 
   it("starts every job unit in the sandbox and every mirror unit with the address filter", () => {
+    env.STUB_EXTRA_ROUTE = DHCP_HOST_ROUTE;
     const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "true"] }] });
     expect(dispatch().status).toBe(0);
     expect(status(id).state).toBe("done");
@@ -190,7 +239,7 @@ describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
       expect(u.filter((p) => p.startsWith("ReadWritePaths"))).toEqual([]);
     }
     for (const u of mirror) {
-      for (const p of ["RestrictAddressFamilies=AF_INET", "IPAddressDeny=localhost 10.0.0.0/8", `BindReadOnlyPaths=${join(T, "etc/mirror/resolv.conf")}:${join(T, "mnt/resolv.conf")}`, "ProtectHome=yes", "PrivateDevices=yes", "TemporaryFileSystem=/run"]) {
+      for (const p of ["RestrictAddressFamilies=AF_INET", `IPAddressDeny=${MIRROR_IPV4_DENY} ::/0`, `BindReadOnlyPaths=${join(T, "etc/mirror/resolv.conf")}:${join(T, "mnt/resolv.conf")}`, "ProtectHome=yes", "PrivateDevices=yes", "TemporaryFileSystem=/run"]) {
         expect(u, `${u[0]} ${p}`).toContain(p);
       }
       // No loopback exception: the resolver stub would also reach services listening on 0.0.0.0.
