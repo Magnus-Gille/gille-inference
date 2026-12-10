@@ -180,10 +180,15 @@ routes=\$(ip -4 route show table all) || fail "cannot list routes"
 python3 -I -c '
 import ipaddress, sys
 blocked = [ipaddress.ip_network(n.strip()) for n in sys.argv[1].split(",")]
+# A route whose next hop is a recorded default gateway on its recorded device is the internet
+# path itself (for example a DHCP host route to a public address): the rules accept it the same way.
+gws = {tuple(l.split()) for l in sys.argv[2].splitlines() if len(l.split()) == 2}
 bad = []
 for line in sys.stdin.read().splitlines():
     w = line.split()
     if not w or w[0] in ("default", "broadcast", "local", "unreachable", "blackhole", "prohibit", "throw", "multicast", "anycast", "nat"):
+        continue
+    if "nexthop" not in w and "encap" not in w and "via" in w and "dev" in w and (w[w.index("via") + 1], w[w.index("dev") + 1]) in gws:
         continue
     try:
         net = ipaddress.ip_network(w[0], strict=False)
@@ -195,7 +200,7 @@ for line in sys.stdin.read().splitlines():
 for line in bad:
     print("route not covered:", line, file=sys.stderr)
 sys.exit(1 if bad else 0)
-' '$BLOCKED_V4' <<<"\$routes" || fail "an IPv4 route lies outside the refused ranges"
+' '$BLOCKED_V4' "\$(cat $ETC/gateways.txt)" <<<"\$routes" || fail "an IPv4 route lies outside the refused ranges"
 GATESCRIPT
   sudo chown root:root "$GATE.new"; sudo chmod 0755 "$GATE.new"; sudo mv -f "$GATE.new" "$GATE"
   sudo tee "$LAUNCHER.new" >/dev/null <<LAUNCH
