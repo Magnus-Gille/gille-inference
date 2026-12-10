@@ -27,7 +27,16 @@ while [ $# -gt 0 ]; do
     *) break ;;
   esac
 done
-{ printf '%s' "$unit"; printf '\\t%s' "\${props[@]}"; printf '\\n'; } >>"$STUB_STATE/units"
+# Mirror and job units may log concurrently. Append each complete record in one write.
+python3 - "$STUB_STATE/units" "$unit" "\${props[@]}" <<'PY' || exit
+import sys
+
+record = ("\\t".join(sys.argv[2:]) + "\\n").encode("utf-8")
+with open(sys.argv[1], "ab", buffering=0) as state:
+    written = state.write(record)
+    if written != len(record):
+        raise OSError("short append")
+PY
 for p in "\${props[@]}"; do
   case $p in
     BindPaths=*|BindReadOnlyPaths=*)
