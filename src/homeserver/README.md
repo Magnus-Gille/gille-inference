@@ -585,7 +585,8 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   `job_status {job_id}` reports `state` (`queued`, `running`, `completed`, `cancelled`, `stopped`
   with `stop_reason` `credential_revoked`/`time_limit`/`gateway_shutdown`/`internal_error`) and counts;
   `job_result {job_id, offset?, limit?}` pages finished entries (the `ask_batch` entry shape,
-  default 25, max 100, `next_offset` null on the last page); `job_cancel` starts no further task;
+  default 25, max 100; a page stops at the first unfinished task and `next_offset` points at it,
+  so polling a running job never skips a task; `next_offset` is null once every task is read); `job_cancel` starts no further task;
   `list_jobs` lists the caller's jobs.
   Security properties: jobs are advertised and served only to **owner-tier minted keys and OAuth
   grants** (not guests, not static keys). A job is bound to the exact OAuth grant, or the exact

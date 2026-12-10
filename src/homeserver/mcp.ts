@@ -2355,7 +2355,7 @@ function askJobToolDefs(askDef: McpToolDef): McpToolDef[] {
       name: "job_result",
       description:
         `Finished task results of one of your asynchronous ask jobs, in input order, paged by offset/limit (default ${ASK_JOB_RESULT_PAGE_DEFAULT}, max ${ASK_JOB_RESULT_PAGE_MAX}). ` +
-        "Each entry has the same shape as an ask_batch result; tasks still pending are omitted. next_offset is null on the last page. " +
+        "Each entry has the same shape as an ask_batch result. A page stops at the first task still pending, and next_offset then points at it (poll again); next_offset is null once every task is read. " +
         "Can be read while the job runs and until its results expire.",
       inputSchema: {
         type: "object",

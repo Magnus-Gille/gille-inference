@@ -246,18 +246,22 @@ export class AskJobStore<R> {
       .map((job) => this.summarize(job));
   }
 
-  /** Finished entries in [offset, offset+limit), in index order; unfinished indices are omitted. */
+  /** Finished entries from `offset`, in index order, up to `limit` or the first unfinished task. */
   results(owner: string, id: unknown, offset: number, limit: number):
     { summary: AskJobSummary; results: R[]; nextOffset: number | null } | null {
     const job = this.owned(owner, id);
     if (job === null) return null;
+    // Only the contiguous finished run from `offset`: the cursor stops at the first unfinished
+    // task, so a client paging a running job never skips a task that finishes later.
     const end = Math.min(job.taskCount, offset + limit);
     const results: R[] = [];
-    for (let index = offset; index < end; index++) {
+    let index = offset;
+    for (; index < end; index++) {
       const entry = job.results[index];
-      if (entry !== undefined) results.push(entry);
+      if (entry === undefined) break;
+      results.push(entry);
     }
-    return { summary: this.summarize(job), results, nextOffset: end < job.taskCount ? end : null };
+    return { summary: this.summarize(job), results, nextOffset: index < job.taskCount ? index : null };
   }
 
   /** Stop starting tasks. A queued job finishes at once; a running one after its in-flight tasks. */

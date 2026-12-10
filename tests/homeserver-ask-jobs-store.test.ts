@@ -398,4 +398,22 @@ describe("AskJobStore", () => {
     expect(s.status("a", first.ok ? first.summary.job_id : "")).toMatchObject({ state: "stopped", stop_reason: "internal_error" });
   });
 
+
+  it("pages a running job without skipping a task that finishes out of order", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const r = runner({ checkCredential: () => 2, runTask: async (index) => { if (index === 0) await gate; return { index, ok: true, note: "" }; } });
+    const s = store();
+    const sub = s.submit("a", ids(2), r);
+    const id = sub.ok ? sub.summary.job_id : "";
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const early = s.results("a", id, 0, 2)!;
+    expect(early.results).toEqual([]);
+    expect(early.nextOffset).toBe(0);
+    release();
+    await s.idle();
+    const done = s.results("a", id, 0, 2)!;
+    expect(done.results.map((e) => e.index)).toEqual([0, 1]);
+    expect(done.nextOffset).toBeNull();
+  });
 });
