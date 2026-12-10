@@ -319,7 +319,7 @@ write_files() {
     chmod 0640 "$ETC/mirror/deploy_key"
   fi
   local f
-  for f in job.py step.py sandbox.sh mirror.sh; do install -o root -g root -m 0755 "$HERE/$f" "$LIB/$f"; done
+  for f in job.py step.py sandbox.sh mirror.sh render_broker_queue.py render_broker.py; do install -o root -g root -m 0755 "$HERE/$f" "$LIB/$f"; done
   install -o root -g root -m 0755 "$HERE/dispatch.sh" "$DISPATCH"
   install -o root -g root -m 0755 "$HERE/krutrok-render" "$CLIENT"
   install -d -o root -g root -m 0711 "$STATE" "$STATE/cache"

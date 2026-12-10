@@ -1,0 +1,6 @@
+[Unit]
+Description=Exclusive temporary cgroup for the Krutrök accounting probe
+
+[Slice]
+CPUWeight=10
+IOWeight=10

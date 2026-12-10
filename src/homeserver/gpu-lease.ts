@@ -31,10 +31,15 @@
  * The pure selection logic (`selectHolder`) is unit-tested in isolation; the file I/O is layered
  * on top of it.
  */
-import { mkdir, readdir, readFile, writeFile, unlink, rename, rmdir, stat } from "node:fs/promises";
+import { constants as fsConstants, type Stats } from "node:fs";
+import { mkdir, readdir, readFile, writeFile, unlink, rename, rmdir, stat, lstat, open,
+  type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
+import { GpuRecoveryPendingError, isGpuRecoveryFenced } from "./gpu-recovery-fence.js";
+import { digestGpuLeaseIdentity, observeGpuLeaseMutex } from "./gpu-lease-observation.js";
+import { withGpuLeaseWriters, type GpuLeaseWriterGuard } from "./gpu-lease-writers.js";
 
 /** One waiter's claim on the GPU. Persisted as a JSON file in the lease directory. */
 export interface Ticket {
@@ -157,12 +162,20 @@ export interface AcquireOptions {
   /** Fired if we HELD the lock but it was stolen (a stale-reclaim during an event-loop stall). The
    *  caller should abort its job immediately — the GPU now belongs to someone else. */
   onLeaseLost?: () => void;
-  /** Injectable clock (tests). Defaults to Date.now. */
+  /** Injectable clock and host recovery coordination for isolated tests. */
   now?: () => number;
+  recoveryFenced?: () => boolean;
+  withWriterGuard?: GpuLeaseWriterGuard;
 }
 
 export interface GpuLease {
   ticket: Ticket;
+  /** Read-only snapshot of current ownership of the canonical mutex. */
+  isHeld(): Promise<boolean>;
+  /** Non-secret commitment to this lease's verified canonical mutex identity. */
+  readRecoveryDigest?(): Promise<string | null>;
+  /** Confirm this lease has retired after best-effort cleanup. */
+  isReleased(): Promise<boolean>;
   /** Stop heartbeating, release the mutex, and remove our ticket so the next job proceeds. Idempotent. */
   release(): Promise<void>;
 }
@@ -228,9 +241,9 @@ async function scavengeTemps(dir: string, now: number, staleMs: number): Promise
   }
 }
 
-async function readLockOwner(dir: string): Promise<LockOwner | null> {
+async function readLockOwner(dir: string, lockDirectory = join(dir, LOCK_DIR)): Promise<LockOwner | null> {
   try {
-    const raw = await readFile(join(dir, LOCK_DIR, LOCK_OWNER), "utf8");
+    const raw = await readFile(join(lockDirectory, LOCK_OWNER), "utf8");
     const o = JSON.parse(raw) as LockOwner;
     if (o && typeof o.id === "string" && Number.isFinite(o.heartbeatAt)) return o;
   } catch {
@@ -325,7 +338,10 @@ export async function acquireGpuLease(opts: AcquireOptions): Promise<GpuLease> {
   const lockGraceMs = Math.max(heartbeatMs * 3, 2_000);
   const pollMs = opts.pollMs ?? 1_000;
   const dir = opts.dir;
+  const recoveryFenced = opts.recoveryFenced ?? isGpuRecoveryFenced;
+  const withWriterGuard = opts.withWriterGuard ?? withGpuLeaseWriters;
 
+  if (recoveryFenced()) throw new GpuRecoveryPendingError();
   await mkdir(dir, { recursive: true });
 
   const id = randomUUID();
@@ -342,6 +358,7 @@ export async function acquireGpuLease(opts: AcquireOptions): Promise<GpuLease> {
     host: hostname(),
   };
   const ticketName = `${id}.json`;
+  const lockPath = join(dir, LOCK_DIR);
 
   // Enqueue. id is a uuid → the path is ours alone (no create-race); the write is atomic so a
   // concurrent reader never sees a half-written ticket.
@@ -361,13 +378,23 @@ export async function acquireGpuLease(opts: AcquireOptions): Promise<GpuLease> {
 
   let released = false;
   let holding = false;
-  const writeOwner = () =>
-    atomicWriteJson(join(dir, LOCK_DIR), LOCK_OWNER, {
-      id,
-      heartbeatAt: now(),
-      pid: process.pid,
-      host: hostname(),
-    } satisfies LockOwner);
+  let lockHandle: FileHandle | undefined;
+  let lockIdentity: Pick<Stats, "dev" | "ino"> | undefined;
+  // On Linux, owner updates follow the acquired directory descriptor even if the name is replaced.
+  const ownerDirectory = () => process.platform === "linux" && lockHandle !== undefined
+    ? `/proc/self/fd/${lockHandle.fd}` : lockPath;
+  const currentLockMatches = async () => {
+    if (!lockIdentity) return false;
+    try {
+      const current = await lstat(lockPath);
+      return current.isDirectory() && current.dev === lockIdentity.dev && current.ino === lockIdentity.ino;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw new Error("GPU mutex identity is unavailable");
+    }
+  };
+  const ownerRecord = (): LockOwner => ({ id, heartbeatAt: now(), pid: process.pid, host: hostname() });
+  const isOurOwner = (owner: LockOwner | null) => owner?.id === id && owner.pid === process.pid;
 
   const beat = async () => {
     if (released) return;
@@ -380,14 +407,15 @@ export async function acquireGpuLease(opts: AcquireOptions): Promise<GpuLease> {
       // closure that runs at/after that point sees it and bails — making release() a true write fence.
       await serialize(() => (released ? Promise.resolve() : atomicWriteJson(dir, ticketName, ticket)));
       if (holding) {
-        // Detect a stolen lease: if the owner marker is no longer us, we lost the GPU.
-        const owner = await readLockOwner(dir);
-        if (owner && owner.id !== id) {
-          holding = false;
-          opts.onLeaseLost?.();
-          return;
-        }
-        await serialize(() => (released ? Promise.resolve() : writeOwner()));
+        await serialize(() => withWriterGuard(async () => {
+          if (released || !holding) return;
+          if (!await currentLockMatches() || !isOurOwner(await readLockOwner(dir, ownerDirectory()))) {
+            holding = false;
+            opts.onLeaseLost?.();
+            return;
+          }
+          if (!released) await atomicWriteJson(ownerDirectory(), LOCK_OWNER, ownerRecord());
+        }));
       }
     } catch {
       /* transient FS error — next beat retries */
@@ -396,44 +424,98 @@ export async function acquireGpuLease(opts: AcquireOptions): Promise<GpuLease> {
   const heartbeat = setInterval(() => void beat(), heartbeatMs);
   if (typeof heartbeat.unref === "function") heartbeat.unref();
 
+  const isHeld = async (): Promise<boolean> => {
+    if (!holding || released || !lockIdentity) return false;
+    const observation = await observeGpuLeaseMutex(dir, { now, staleMs, expectedLock: lockIdentity });
+    const owner = observation.owner;
+    if (observation.state !== "occupied" || observation.ownerState !== "fresh"
+      || owner?.id !== id || owner.pid !== process.pid) return false;
+    const ageMs = now() - owner.heartbeatAt;
+    return holding && !released && ageMs >= 0 && ageMs <= staleMs;
+  };
+
+  const readRecoveryDigest = async (): Promise<string | null> => {
+    const identity = lockIdentity;
+    if (!identity || !await isHeld()) return null;
+    if (!holding || released || lockIdentity !== identity) return null;
+    return digestGpuLeaseIdentity(id, process.pid, identity);
+  };
+
+  const isReleased = async (): Promise<boolean> => {
+    if (!released) return false;
+    try {
+      await lstat(join(dir, ticketName));
+      return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+    }
+    const observation = await observeGpuLeaseMutex(dir, { now, staleMs });
+    if (observation.state === "absent") return true;
+    return observation.state === "occupied" && observation.ownerState === "fresh"
+      && observation.owner !== null && observation.owner.id !== id && !await currentLockMatches();
+  };
+
   const cleanup = async () => {
-    if (released) return;
     released = true;
     clearInterval(heartbeat);
-    // Drain any in-flight heartbeat write before removing files, so nothing re-creates them after.
-    await writeChain.catch(() => undefined);
-    if (holding) await removeLock(dir);
-    try {
-      await unlink(join(dir, ticketName));
-    } catch {
-      /* already gone */
-    }
+    // The serialization fence drains writes and permits an explicit retry of interrupted removal.
+    await serialize(async () => {
+      try {
+        if (lockHandle) {
+          await withWriterGuard(async () => {
+            if (!await currentLockMatches()) return;
+            const owner = await readLockOwner(dir, ownerDirectory());
+            if (isOurOwner(owner)) await unlink(join(ownerDirectory(), LOCK_OWNER)).catch(() => undefined);
+            if ((owner === null || isOurOwner(owner)) && await currentLockMatches()) {
+              // Never remove a nonempty directory. A newly acquired owner file blocks rmdir.
+              await rmdir(lockPath).catch(() => undefined);
+            }
+          });
+        }
+      } finally {
+        await unlink(join(dir, ticketName)).catch(() => undefined);
+        if (lockHandle && !await currentLockMatches()) {
+          await lockHandle.close();
+          lockHandle = undefined;
+        }
+      }
+    });
   };
 
   try {
     for (;;) {
       if (opts.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      if (recoveryFenced()) throw new GpuRecoveryPendingError();
       const t = now();
       const sel = selectHolder(await readTickets(dir), t, staleMs);
       if (sel.stale.length) await reclaimStaleTickets(dir, sel.stale, t, staleMs);
       await scavengeTemps(dir, t, staleMs);
 
       if (sel.holder?.id === id) {
-        // We are at the head of the line — try to TAKE the mutex (atomic; only one winner).
-        let won = false;
-        try {
-          await mkdir(join(dir, LOCK_DIR)); // NOT recursive → fails EEXIST if held
-          won = true;
-        } catch {
-          // Someone holds it. If their lock is stale (crashed), reclaim and retry next poll.
-          await reclaimStaleLock(dir, now(), staleMs, lockGraceMs);
-        }
-        if (won) {
-          // We own the directory the instant mkdir returns — mark held NOW so cleanup always tears
-          // it down (even if the owner-marker write below fails, which must NOT orphan the lock).
+        const won = await serialize(() => withWriterGuard(async () => {
+          // The durable fence can close while this writer waits for the kernel lock.
+          if (opts.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+          if (recoveryFenced()) throw new GpuRecoveryPendingError();
+          try {
+            await mkdir(lockPath); // NOT recursive → fails EEXIST if held
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+            await reclaimStaleLock(dir, now(), staleMs, lockGraceMs);
+            return false;
+          }
+          lockHandle = await open(lockPath, fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+          lockIdentity = await lockHandle.stat();
+          // The first complete marker is exclusive: never overwrite a marker found at acquisition.
+          await writeFile(join(ownerDirectory(), LOCK_OWNER), JSON.stringify(ownerRecord()), { flag: "wx" });
+          if (!isOurOwner(await readLockOwner(dir, ownerDirectory())) || !await currentLockMatches()) {
+            throw new Error("GPU mutex ownership changed during acquisition");
+          }
           holding = true;
-          await serialize(writeOwner).catch(() => undefined); // best-effort; the heartbeat backfills it
-          return { ticket, release: cleanup };
+          return true;
+        }));
+        if (won) {
+          if (recoveryFenced()) throw new GpuRecoveryPendingError();
+          return { ticket, isHeld, isReleased, readRecoveryDigest, release: cleanup };
         }
       }
       opts.onWait?.(queuePosition(sel, id), sel.holder);

@@ -5,7 +5,9 @@
  *     (exercised in-process against a temp lease directory with small timers).
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtemp, rm, writeFile, readdir, mkdir } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, writeFile, readdir, mkdir, rename, readFile, lstat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -29,6 +31,12 @@ function tk(over: Partial<Ticket> = {}): Ticket {
     host: "test",
     ...over,
   };
+}
+
+function deferred<T = void>(): { promise: Promise<T>; resolve(value: T): void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => { resolve = res; });
+  return { promise, resolve };
 }
 
 describe("selectHolder — pure FIFO + staleness", () => {
@@ -85,6 +93,63 @@ describe("acquireGpuLease — FIFO ordering & lifecycle", () => {
     expect(status.holder?.id).toBe(lease.ticket.id);
     await lease.release();
     expect((await readdir(dir)).filter((f) => f.endsWith(".json"))).toHaveLength(0);
+  });
+
+  it("verifies the live mutex owner rather than the queue's head ticket", async () => {
+    let now = 1_000;
+    const lease = await acquireGpuLease({ model: "mellum", dir, now: () => now, heartbeatMs: 5_000 });
+    try {
+      await expect(lease.isHeld()).resolves.toBe(true);
+      const identity = await lstat(join(dir, ".holder"));
+      const digest = createHash("sha256").update(JSON.stringify([
+        "gpu-lease-recovery-v1", lease.ticket.id, process.pid, identity.dev, identity.ino,
+      ]), "ascii").digest("hex");
+      await expect(lease.readRecoveryDigest!()).resolves.toBe(digest);
+      now += 30_001;
+      await expect(lease.isHeld()).resolves.toBe(false);
+      await expect(lease.readRecoveryDigest!()).resolves.toBeNull();
+      now = 1_000;
+      await rm(join(dir, ".holder", "owner.json"));
+      expect((await gpuLeaseStatus(dir, { now: () => now })).holder?.id).toBe(lease.ticket.id);
+      await expect(lease.isHeld()).resolves.toBe(false);
+    } finally {
+      await lease.release();
+    }
+    await expect(lease.isHeld()).resolves.toBe(false);
+  });
+
+  it("preserves a replacement mutex even if its marker still names the former owner", async () => {
+    const lease = await acquireGpuLease({ model: "mellum", dir });
+    const holder = join(dir, ".holder");
+    const marker = join(holder, "owner.json");
+    const old = await readFile(marker);
+    await rename(holder, join(dir, "former-holder"));
+    await mkdir(holder);
+    await writeFile(marker, old);
+    try {
+      await expect(lease.isHeld()).resolves.toBe(false);
+      await expect(lease.readRecoveryDigest!()).resolves.toBeNull();
+      await lease.release();
+      await expect(readFile(marker)).resolves.toEqual(old);
+      await expect(lease.isReleased()).resolves.toBe(false);
+    } finally {
+      await lease.release();
+    }
+  });
+
+  it("retries verified retirement when its own mutex cannot be removed immediately", async () => {
+    const lease = await acquireGpuLease({ model: "mellum", dir });
+    const remaining = join(dir, ".holder", "pending-fixture");
+    await writeFile(remaining, "fixture");
+    try {
+      await lease.release();
+      await expect(lease.isReleased()).resolves.toBe(false);
+      await rm(remaining);
+      await lease.release();
+      await expect(lease.isReleased()).resolves.toBe(true);
+    } finally {
+      await lease.release();
+    }
   });
 
   // Generous timeout: these use real timers + FS, so under heavy parallel CI load the event loop
@@ -220,5 +285,78 @@ describe("acquireGpuLease — FIFO ordering & lifecycle", () => {
       expect(entries).not.toContain(".holder"); // no ghost lock re-created after release
       expect(entries.filter((f) => f.endsWith(".json"))).toHaveLength(0); // no ghost ticket
     }
+  });
+
+  it("rechecks the recovery fence inside the writer guard before creating the mutex", async () => {
+    let fenced = false;
+    const entered = deferred();
+    const releaseGuard = deferred();
+    const withWriterGuard = async <T>(write: () => Promise<T>): Promise<T> => {
+      entered.resolve();
+      await releaseGuard.promise;
+      return write();
+    };
+
+    const acquire = acquireGpuLease({
+      model: "mellum", dir, pollMs: 5, heartbeatMs: 100,
+      recoveryFenced: () => fenced,
+      withWriterGuard,
+    });
+    await entered.promise;
+    fenced = true;
+    releaseGuard.resolve();
+
+    await expect(acquire).rejects.toMatchObject({ name: "GpuRecoveryPendingError" });
+    expect(existsSync(join(dir, ".holder"))).toBe(false);
+  });
+
+  it("does not remove a stale mutex after the recovery fence closes while reclaim waits", async () => {
+    const holder = join(dir, ".holder");
+    await mkdir(holder);
+    await writeFile(join(holder, "owner.json"), JSON.stringify({
+      id: "00000000-0000-4000-8000-000000000001", pid: 99999,
+      heartbeatAt: 1, host: "stale-fixture",
+    }));
+
+    let fenced = false;
+    const entered = deferred();
+    const releaseGuard = deferred();
+    const withWriterGuard = async <T>(write: () => Promise<T>): Promise<T> => {
+      entered.resolve();
+      await releaseGuard.promise;
+      return write();
+    };
+
+    const acquire = acquireGpuLease({
+      model: "mellum", dir, pollMs: 5, heartbeatMs: 100, staleMs: 3_000,
+      recoveryFenced: () => fenced,
+      withWriterGuard,
+    });
+    await entered.promise;
+    fenced = true;
+    releaseGuard.resolve();
+
+    await expect(acquire).rejects.toMatchObject({ name: "GpuRecoveryPendingError" });
+    expect(existsSync(join(holder, "owner.json"))).toBe(true);
+  });
+
+  it("routes acquisition and intentional release through the writer guard after the fence closes", async () => {
+    let fenced = false;
+    let guardCalls = 0;
+    const withWriterGuard = async <T>(write: () => Promise<T>): Promise<T> => {
+      guardCalls++;
+      return write();
+    };
+    const lease = await acquireGpuLease({
+      model: "mellum", dir, pollMs: 5, heartbeatMs: 100,
+      recoveryFenced: () => fenced,
+      withWriterGuard,
+    });
+    expect(existsSync(join(dir, ".holder", "owner.json"))).toBe(true);
+    fenced = true;
+    await lease.release();
+    expect(await lease.isReleased()).toBe(true);
+    expect(existsSync(join(dir, ".holder"))).toBe(false);
+    expect(guardCalls).toBeGreaterThanOrEqual(2);
   });
 });

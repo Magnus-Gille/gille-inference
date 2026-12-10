@@ -1,0 +1,14 @@
+[Unit]
+Description=Krutrök render broker socket
+
+[Socket]
+ListenStream=/run/krutrok-render-api/render.sock
+SocketUser=root
+SocketGroup=krutrok-render-gateway
+SocketMode=0660
+DirectoryMode=0755
+RemoveOnStop=yes
+Backlog=8
+
+[Install]
+WantedBy=sockets.target

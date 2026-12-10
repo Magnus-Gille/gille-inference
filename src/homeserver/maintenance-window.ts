@@ -2,6 +2,10 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import type { AdmissionController } from "./admission.js";
 
 export interface MaintenanceGpuLease {
+  /** Older injected implementations may omit proof. Verification then refuses. */
+  isHeld?(): Promise<boolean>;
+  readRecoveryDigest?(): Promise<string | null>;
+  isReleased?(): Promise<boolean>;
   release(): Promise<void>;
 }
 
@@ -42,6 +46,7 @@ export interface MaintenanceWindowDependencies {
   }): Promise<MaintenanceGpuLease>;
   observeRunning(): Promise<Array<{ model: string; state: string; ttlSeconds: number | null }>>;
   now?: () => number;
+  monotonicNow?: () => number;
   sleep?: (ms: number) => Promise<void>;
   createToken?: () => string;
 }
@@ -50,6 +55,10 @@ interface ActiveWindow {
   token: string;
   lease: MaintenanceGpuLease;
   timer: NodeJS.Timeout;
+  expiresAtMs: number;
+  expiresAtMonotonicMs: number;
+  retiring?: true;
+  closing?: Promise<void>;
   evidence: MaintenanceWindowEvidence;
 }
 
@@ -71,6 +80,7 @@ function tokensEqual(a: string, b: string): boolean {
  */
 export class ExclusiveMaintenanceWindow {
   private readonly now: () => number;
+  private readonly monotonicNow: () => number;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly createToken: () => string;
   private opening = false;
@@ -81,6 +91,7 @@ export class ExclusiveMaintenanceWindow {
     private readonly deps: MaintenanceWindowDependencies,
   ) {
     this.now = deps.now ?? Date.now;
+    this.monotonicNow = deps.monotonicNow ?? (() => performance.now());
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.createToken = deps.createToken ?? randomUUID;
   }
@@ -135,16 +146,16 @@ export class ExclusiveMaintenanceWindow {
       await this.waitForDrain(options.drainTimeoutMs, operationAbort.signal);
       const runningModels = await this.waitForStableResidency(options.drainTimeoutMs, operationAbort.signal);
       operationAbort.signal.throwIfAborted();
-      // Let the manager's release timer run before the controller's lazy fallback can admit a
-      // request. The extra second is only an ordering guard; evidence still names the requested
-      // window deadline, and closeInternal restores both resources together.
-      this.controller.setMaintenanceMode(true, options.ttlMs + 1_000, "exclusive");
+      // The manager owns the expiry timer. Keep the fence through verified lease cleanup.
+      this.controller.setMaintenanceMode(true, undefined, "exclusive");
       const startedAtMs = this.now();
+      const expiresAtMs = startedAtMs + options.ttlMs;
+      const expiresAtMonotonicMs = this.monotonicNow() + options.ttlMs;
       const token = this.createToken();
       const evidence: MaintenanceWindowEvidence = {
         mode: "exclusive",
         startedAt: new Date(startedAtMs).toISOString(),
-        expiresAt: new Date(startedAtMs + options.ttlMs).toISOString(),
+        expiresAt: new Date(expiresAtMs).toISOString(),
         inflight: 0,
         ownerQueued: 0,
         runningModels,
@@ -155,7 +166,7 @@ export class ExclusiveMaintenanceWindow {
         });
       }, options.ttlMs);
       timer.unref();
-      this.active = { token, lease, timer, evidence };
+      this.active = { token, lease, timer, evidence, expiresAtMs, expiresAtMonotonicMs };
       return { token, evidence };
     } catch (error) {
       if (fenceEngaged) this.controller.setMaintenanceMode(false);
@@ -167,10 +178,31 @@ export class ExclusiveMaintenanceWindow {
     }
   }
 
-  async close(token: string): Promise<void> {
-    if (this.active === null || !tokensEqual(token, this.active.token)) {
-      throw new MaintenanceWindowTokenError("maintenance window token is invalid or expired");
+  /** A snapshot for the owner immediately before releasing a prepared runtime. */
+  async verify(token: string): Promise<MaintenanceWindowEvidence> {
+    const active = this.requireToken(token);
+    this.requireLive(active);
+    const held = await active.lease.isHeld?.();
+    this.requireLive(active);
+    if (held !== true) {
+      throw new MaintenanceWindowLeaseLostError("GPU lease ownership could not be verified");
     }
+    return active.evidence;
+  }
+
+  async verifyProbeLease(token: string): Promise<{ evidence: MaintenanceWindowEvidence; leaseDigest: string }> {
+    const active = this.requireToken(token);
+    this.requireLive(active);
+    const leaseDigest = await active.lease.readRecoveryDigest?.();
+    this.requireLive(active);
+    if (typeof leaseDigest !== "string" || leaseDigest.length !== 64 || !/^[0-9a-f]{64}$/.test(leaseDigest)) {
+      throw new MaintenanceWindowLeaseLostError("GPU lease recovery identity could not be verified");
+    }
+    return { evidence: active.evidence, leaseDigest };
+  }
+
+  async close(token: string): Promise<void> {
+    this.requireToken(token);
     await this.closeInternal(token);
   }
 
@@ -178,16 +210,56 @@ export class ExclusiveMaintenanceWindow {
     if (this.active !== null) await this.closeInternal(this.active.token);
   }
 
+  private requireToken(token: string): ActiveWindow {
+    if (this.active === null || !tokensEqual(token, this.active.token)) {
+      throw new MaintenanceWindowTokenError("maintenance window token is invalid or expired");
+    }
+    return this.active;
+  }
+
+  private requireLive(active: ActiveWindow): void {
+    if (this.active !== active || active.retiring || this.now() >= active.expiresAtMs
+      || this.monotonicNow() >= active.expiresAtMonotonicMs) {
+      throw new MaintenanceWindowTokenError("maintenance window token is invalid or expired");
+    }
+    const state = this.controller.snapshot();
+    if (state.maintenanceScope !== "exclusive" || state.inflight !== 0 || state.ownerQueued !== 0) {
+      throw new MaintenanceWindowDrainError("exclusive admission fence is not drained");
+    }
+  }
+
   private async closeInternal(token: string): Promise<void> {
     const active = this.active;
     if (active === null || !tokensEqual(token, active.token)) return;
-    this.active = null;
     clearTimeout(active.timer);
-    try {
+    // A previous failed close remains fenced but may be retried with the same token.
+    active.retiring = true;
+    active.closing ??= this.restore(active).finally(() => { delete active.closing; });
+    await active.closing;
+  }
+
+  private async restore(active: ActiveWindow): Promise<void> {
+    const releaseAndVerify = async (): Promise<void> => {
       await active.lease.release();
-    } finally {
-      this.controller.setMaintenanceMode(false);
+      if (active.lease.isReleased && !await active.lease.isReleased()) {
+        throw new MaintenanceWindowLeaseLostError("GPU lease retirement could not be verified");
+      }
+    };
+    try {
+      await releaseAndVerify();
+    } catch (initialError) {
+      // A concurrent heartbeat can make a single readback inconclusive. Retry owned cleanup once.
+      await this.sleep(25);
+      try {
+        await releaseAndVerify();
+      } catch (retryError) {
+        throw new MaintenanceWindowLeaseLostError("GPU lease retirement could not be verified", {
+          cause: new AggregateError([initialError, retryError]),
+        });
+      }
     }
+    this.controller.setMaintenanceMode(false);
+    this.active = null;
   }
 
   private async waitForDrain(timeoutMs: number, signal?: AbortSignal): Promise<void> {
