@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -108,6 +108,13 @@ describe("m5 build fixtures", () => {
     const inside = ["build", "--fixture", "sou40-v1", "--receipt", "reports/r.json", "--pull", "reports/r.json", "--", "true"];
     mkdirSync(join(worktree, "reports"));
     expect(await main(inside, { buildRunner: async () => { ran = true; return { exit_code: 0 }; }, output: quiet, error: err, cwd: worktree } as any)).not.toBe(0);
+    expect(ran).toBe(false);
+    // '..' after a symlink and a dangling link are refused before the build too.
+    for (const receipt of [join(dir, "x", "..", "r.json"), join(dir, "dangling.json")]) {
+      if (receipt.endsWith("dangling.json")) symlinkSync(join(dir, "missing"), receipt);
+      const args = ["build", "--fixture", "sou40-v1", "--receipt", receipt, "--", "true"];
+      expect(await main(args, { buildRunner: async () => { ran = true; return { exit_code: 0 }; }, output: quiet, error: err, cwd: worktree } as any)).not.toBe(0);
+    }
     expect(ran).toBe(false);
   });
 });

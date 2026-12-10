@@ -168,7 +168,6 @@ def _import_locked(worker, fixture_id, manifest, source, root, uid, gid):
     finally:
         os.close(source_fd)
     staging = Path(tempfile.mkdtemp(prefix='.import-', dir=root))  # 0700, owner only
-    installed = False
     try:
         source_dir = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -193,23 +192,20 @@ def _import_locked(worker, fixture_id, manifest, source, root, uid, gid):
             os.close(source_dir)
         os.chown(staging, uid, gid)
         staging.chmod(0o755)
+        # The worker's own check runs on staging; the rename is the single commit point, so an
+        # interrupted import leaves either nothing or a fully verified fixture.
+        digests = worker.verify_fixture(fixture_id, root=root, owner=uid, directory_name=staging.name)
         os.rename(staging, target)
-        installed = True
         root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             os.fsync(root_fd)
         finally:
             os.close(root_fd)
-        digests = worker.verify_fixture(fixture_id, root=root, owner=uid)
+        return digests
     except (OSError, ValueError, worker.BuildError) as error:
         raise ImportRefused('import refused, nothing installed: ' + str(error)) from error
-    else:
-        installed = False  # success: keep it
-        return digests
     finally:
         shutil.rmtree(staging, ignore_errors=True)
-        if installed:
-            shutil.rmtree(target, ignore_errors=True)
 
 
 def main(argv):

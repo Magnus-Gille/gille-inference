@@ -233,7 +233,7 @@ def owner_directory(path, owner, parent=None):
     return fd
 
 
-def verify_fixture(fixture_id, root=None, owner=0):
+def verify_fixture(fixture_id, root=None, owner=0, directory_name=None):
     """Return the pinned digests of an installed fixture, or refuse it as a whole."""
     manifest = FIXTURES.get(fixture_id)
     if manifest is None:
@@ -241,7 +241,7 @@ def verify_fixture(fixture_id, root=None, owner=0):
     try:
         base = owner_directory(str(root or FIXTURE_ROOT), owner)
         try:
-            directory = owner_directory(fixture_id, owner, base)
+            directory = owner_directory(directory_name or fixture_id, owner, base)
             try:
                 if sorted(os.listdir(directory)) != sorted(manifest):
                     raise BuildError('Fixture directory does not hold exactly its pinned files.',

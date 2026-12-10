@@ -115,9 +115,15 @@ class Fixtures(unittest.TestCase):
             self.imported()
 
     def test_import_removes_a_fixture_that_fails_the_worker_check(self):
-        with mock.patch.object(w, 'verify_fixture', side_effect=w.BuildError('bad')):
+        seen = []
+        def check(fixture_id, **kw):
+            seen.append(kw.get('directory_name'))
+            self.assertFalse((self.root / fixture_id).exists())  # not yet published
+            raise w.BuildError('bad')
+        with mock.patch.object(w, 'verify_fixture', side_effect=check):
             with self.assertRaises(imp.ImportRefused):
                 self.imported()
+        self.assertTrue(seen[0].startswith('.import-'))
         self.assertEqual(self.entries(), [])
 
     def test_import_refuses_without_disk_headroom_before_writing(self):
