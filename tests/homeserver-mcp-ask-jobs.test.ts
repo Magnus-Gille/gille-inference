@@ -202,6 +202,7 @@ describe("asynchronous ask jobs", () => {
     ["a later item with a bad output_profile", { tasks: [task(0), task(1, { output_profile: "long" })] }],
     ["a later item with a non-boolean include_reasoning", { tasks: [task(0), task(1, { include_reasoning: "yes" })] }],
     ["a later item with a bad traffic_purpose", { tasks: [task(0), task(1, { traffic_purpose: "prod" })] }],
+    ["an item with server-side files", { tasks: [task(0, { files: ["/tmp/x"] })] }],
   ])("refuses %s before anything is queued", async (_label, args) => {
     const before = upstreamHits;
     const body = await tool(keys["ask"]!, "submit_batch", args);
@@ -338,6 +339,7 @@ describe("asynchronous ask jobs", () => {
     expect((await tool(keys["narrowLive"]!, "job_status", { job_id: id })).result.structuredContent.state).toBe("running");
     narrowLive();
     expect((await tool(keys["narrowLive"]!, "job_result", { job_id: id })).result._meta.m5_code).toBe("unknown_job");
+    expect((await tool(keys["narrowLive"]!, "list_jobs", {})).result.structuredContent.jobs).toEqual([]);
     release();
     hold = null;
     await mcp.askJobsIdleForTests();

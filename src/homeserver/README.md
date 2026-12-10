@@ -568,13 +568,17 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   returns at once with `{job_id, state, task_count, queue_position, …}`. Each task then runs in
   the gateway process through the `ask` handler itself, exactly like an `ask_batch` item, so the
   job adds no authority. One job runs at a time across the gateway (FIFO); inside a job at most
-  `min(key max_parallel - 1, 4)` tasks run at once (at least 1), so a key with several slots keeps
-  one for interactive calls; with `max_parallel: 1` the job holds the key's only slot while a task
+  `min(key max_parallel - 1, HOMESERVER_MAX_INFLIGHT - 1, 4)` tasks run at once (at least 1), so
+  a key and the gateway with several slots keep one for interactive calls; with `max_parallel: 1` the job holds the key's only slot while a task
   runs, and the key's interactive calls get `server_busy` meanwhile. A task refused before dispatch as `server_busy`,
   `model_temporarily_unavailable`, `rate_limited` or `insufficient_memory` is retried up to three
   times (waiting `retry_after_seconds`, else 15/30/45 s, clamped to 1–120 s); any other failure,
   including an upstream timeout that may have used the GPU, is reported and not repeated. No retry
-  starts after `job_cancel`, the run-time limit or gateway shutdown.
+  starts after `job_cancel`, the run-time limit or gateway shutdown, and these also take a waiting
+  task out of the admission queue (a request already at the backend finishes). A refusal whose
+  `retry_after_seconds` exceeds 120 s (such as a daily quota) is reported at once, not retried.
+  Server-side `files` attachments are refused in job tasks (use `ask`/`ask_batch`): a stored
+  answer outlives its dispatch, so a file grant removed later could not be enforced on it.
   `job_status {job_id}` reports `state` (`queued`, `running`, `completed`, `cancelled`, `stopped`
   with `stop_reason` `credential_revoked`/`time_limit`/`gateway_shutdown`/`internal_error`) and counts;
   `job_result {job_id, offset?, limit?}` pages finished entries (the `ask_batch` entry shape,

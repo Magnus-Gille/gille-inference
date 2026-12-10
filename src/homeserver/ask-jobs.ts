@@ -223,7 +223,7 @@ export class AskJobStore<R> {
   list(owner: string): AskJobSummary[] {
     this.sweep();
     return [...this.jobs.values()]
-      .filter((job) => job.owner === owner)
+      .filter((job) => job.owner === owner && typeof safeCheck(job.runner) === "number")
       .sort((a, b) => a.createdAt - b.createdAt)
       .map((job) => this.summarize(job));
   }
@@ -434,8 +434,18 @@ export class AskJobStore<R> {
     const now = this.now();
     for (const job of [...this.jobs.values()]) {
       const expired = job.finishedAt !== null && now - job.finishedAt >= this.limits.retentionMs;
-      const finished = job.state !== "queued" && job.state !== "running";
-      if (expired || (finished && safeCheck(job.runner) === null)) this.jobs.delete(job.id);
+      if (expired) {
+        this.jobs.delete(job.id);
+        continue;
+      }
+      if (job.state === "running" || safeCheck(job.runner) !== null) continue;
+      // Definitively invalid credential (not a lookup that threw): drop the job; a queued one
+      // also leaves the queue so it stops counting against the active caps.
+      if (job.state === "queued") {
+        const at = this.queue.indexOf(job.id);
+        if (at >= 0) this.queue.splice(at, 1);
+      }
+      this.jobs.delete(job.id);
     }
   }
 

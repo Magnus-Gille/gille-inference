@@ -299,4 +299,21 @@ describe("AskJobStore", () => {
     expect(s.status("a", id)).toMatchObject({ state: "stopped", stop_reason: "time_limit" });
     expect(s.results("a", id, 0, 10)!.results.map((e) => e.note)).toEqual(["time_limit", "time_limit"]);
   });
+
+  it("drops a queued job whose credential is gone, freeing the active caps", async () => {
+    const s = store({ maxActiveGlobal: 2 });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const slow = runner({ runTask: async (index) => { await gate; return { index, ok: true, note: "" }; } });
+    let bValid = true;
+    const b = runner({ checkCredential: () => (bValid ? 1 : null) });
+    expect(s.submit("a", ids(1), slow).ok).toBe(true);
+    const queued = s.submit("b", ids(1), b);
+    expect(s.submit("c", ids(1), runner())).toEqual({ ok: false, reason: "gateway_active_limit" });
+    bValid = false;
+    expect(s.submit("c", ids(1), runner()).ok).toBe(true);
+    expect(s.status("b", queued.ok ? queued.summary.job_id : "")).toBeNull();
+    release();
+    await s.idle();
+  });
 });

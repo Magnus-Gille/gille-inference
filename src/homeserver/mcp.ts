@@ -2281,6 +2281,9 @@ function askJobItemProblem(task: unknown): string | null {
   const item = task as Record<string, unknown>;
   if (typeof item["model"] !== "string" || typeof item["prompt"] !== "string") return "'model' and 'prompt' must be strings.";
   if ("content_capture" in item) return "set content_capture on the job, not on single tasks.";
+  // Stored answers outlive the dispatch, so a file grant removed later could not be enforced on
+  // them: server-side attachments are refused in jobs (use ask or ask_batch for those).
+  if (item["files"] !== undefined) return "'files' attachments are not available in asynchronous jobs; use ask or ask_batch.";
   if (item["response_format"] !== undefined) {
     const parsed = parseResponseFormat(item["response_format"], "response_format");
     if (!parsed.ok) return parsed.message;
@@ -2491,7 +2494,11 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
   const keyHash = ctx.principal.keyHash!;
   const grantId = ctx.principal.oauthGrantId;
   let current: McpPrincipal = submitted;
+  // A lookup that threw in the final pre-dispatch check makes every later check throw too, so the
+  // store stops the job as credential_check_failed instead of carrying on when the lookup recovers.
+  let lookupFailed = false;
   const checkCredential = (): number | null => {
+    if (lookupFailed) throw new Error("credential lookup failed earlier in this job");
     if (grantId !== undefined && !isOAuthGrantActive(grantId)) return null;
     const rec = lookupActiveKeyByHash(keyHash);
     if (rec === null || rec.scope !== submitted.scope || rec.tier !== submitted.tier) return null;
@@ -2502,8 +2509,11 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
       maxParallel: rec.maxParallel,
       creditLimit: rec.creditLimit,
     };
-    // Leave one of the key's parallel slots free for its interactive calls when it has more than one.
-    return Math.max(1, Math.min((rec.maxParallel > 0 ? rec.maxParallel : 1) - 1, ASK_BATCH_MAX_CONCURRENCY));
+    // Leave one of the key's parallel slots, and one of the gateway's admission slots, free for
+    // interactive calls when there is more than one.
+    const keySlots = (rec.maxParallel > 0 ? rec.maxParallel : 1) - 1;
+    const gatewaySlots = (ctx.cfg.maxInflight > 0 ? ctx.cfg.maxInflight : 1) - 1;
+    return Math.max(1, Math.min(keySlots, gatewaySlots, ASK_BATCH_MAX_CONCURRENCY));
   };
   // Long-lived gateway services only. Neither the submitting request's abort/close signals nor its
   // principal (whose revalidate closure holds the presented token) is carried into the job.
@@ -2512,6 +2522,7 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
     try {
       return checkCredential() !== null;
     } catch {
+      lookupFailed = true;
       return false;
     }
   };
@@ -2531,7 +2542,9 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
       const taskArgs = batchCapture === undefined ? item : { ...item, content_capture: batchCapture };
       for (let attempt = 0; ; attempt++) {
         if (signal.aborted || shouldStop()) return null;
-        const out = await callTool("ask", taskArgs, { ...jobCtxBase, principal: current, clientClosed: signal, jobStillAuthorized });
+        // `signal` also reaches admission (a cancelled or expired job leaves the GPU queue and
+        // releases its reservations); it is never attached to a request already at the backend.
+        const out = await callTool("ask", taskArgs, { ...jobCtxBase, principal: current, clientClosed: signal, signal, jobStillAuthorized });
         const entry = askBatchEntry(index, out);
         const code = entry.error?.m5_code ?? null;
         // Stopped (cancel, run-time limit, shutdown) before this attempt reached the backend: not run.
@@ -2540,6 +2553,9 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
           return entry;
         }
         const hinted = entry.error?.retry_after_seconds;
+        // A refusal that cannot clear within the retry window (e.g. a daily quota until midnight)
+        // is reported with its own hint instead of holding the only job runner with futile retries.
+        if (typeof hinted === "number" && hinted * 1000 > ASK_JOB_RETRY_MAX_MS) return entry;
         const delay = typeof hinted === "number" && Number.isFinite(hinted) ? hinted * 1000 : ASK_JOB_RETRY_DEFAULT_MS * (attempt + 1);
         await store.wait(Math.min(ASK_JOB_RETRY_MAX_MS, Math.max(ASK_JOB_RETRY_MIN_MS, delay)), signal);
         if (signal.aborted || shouldStop()) return null;
