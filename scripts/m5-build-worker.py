@@ -278,6 +278,30 @@ def fixture_lock(state, fixtures):
 
 
 FIXTURE_ACTIVE = 'fixture-active'
+
+
+def fixture_lock_held(locks):
+    """True while any process (a live fixture worker or its launcher) holds the fixture lock."""
+    try:
+        handle = os.open(locks / 'fixture-job.lock', os.O_RDWR | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(handle)  # also drops a probe lock that was taken
+    return False
+
+
+def fixture_marker_tree(locks):
+    """The worktree named by an unresolved fixture marker, if any (cleanup never touches it)."""
+    try:
+        recorded = (locks / FIXTURE_ACTIVE).read_text()[:256]
+    except FileNotFoundError:
+        return None
+    return recorded.partition(' ')[2] or '*'
 PROC = Path('/proc')
 
 
@@ -331,9 +355,11 @@ def check_fixture_residue(config, locks, worktree_id=None):
                          'build_fixture_busy')
     if worktree_id is not None and owner_tree != worktree_id:
         return
-    # Order matters: first prove no launcher can still create the container, then that the
-    # container is absent. The reverse leaves a window where it registers between the checks.
-    busy = launcher_alive(name)
+    # Order matters: first prove no launcher can still create the container (none holds the
+    # inherited fixture lock, none names it), then that the container is absent. The reverse
+    # leaves a window where it registers between the checks. A fixture job already holds the
+    # lock itself, so only a plain build probes it.
+    busy = (worktree_id is not None and fixture_lock_held(locks)) or launcher_alive(name)
     if not busy:
         exists = subprocess.run([config['podman'], 'container', 'exists', name], env=runtime_environment(),
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
@@ -629,6 +655,10 @@ def cleanup_stale(state, age=14 * 86400, target_age=7 * 86400):
                 continue
             try:
                 with job_locks(state / 'locks', tree.name):
+                    # A fixture container whose end is unconfirmed may still mount this tree.
+                    # The next fixture job clears the marker once it proves the container gone.
+                    if fixture_marker_tree(state / 'locks') in (tree.name, '*'):
+                        continue
                     idle = now - stamp.stat().st_mtime
                     if idle >= age:
                         remove_tree(tree)

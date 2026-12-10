@@ -102,7 +102,8 @@ For every selected fixture, the worker, before it starts the container:
   server-generated name is recorded until its removal is confirmed; while a
   recorded container still exists or cannot be confirmed gone, or any process of
   the build account still names it (a detached `podman run` launcher could still
-  start it), new fixture jobs are refused as `build_fixture_busy`;
+  start it), new fixture jobs and plain builds of the same worktree are refused as
+  `build_fixture_busy`, and stale-worktree cleanup skips that worktree;
 - re-verifies the installed fixture: root-owned, not group/world-writable,
   single-link regular files, exactly the pinned file set, and every SHA-256;
 - emits a `fixture` record with the verified digests, which the client returns as

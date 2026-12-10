@@ -329,6 +329,29 @@ class FixtureResidue(unittest.TestCase):
             child.wait()
         self.assertFalse(w.launcher_alive(name))
 
+    def test_plain_build_waits_while_an_inherited_fixture_lock_is_held(self):
+        (self.locks / w.FIXTURE_ACTIVE).write_text('m5-build-' + 'a'*32 + ' ' + 'b'*64)
+        with mock.patch.object(w, 'launcher_alive', return_value=False):
+            with w.fixture_lock(self.locks, ['x']):
+                with self.assertRaisesRegex(w.BuildError, 'not yet confirmed'):
+                    w.check_fixture_residue(self.podman(1), self.locks, 'b'*64)
+            w.check_fixture_residue(self.podman(1), self.locks, 'b'*64)
+        self.assertFalse(w.fixture_lock_held(self.locks))
+
+    def test_stale_cleanup_skips_a_worktree_named_by_a_fixture_marker(self):
+        state = self.locks / 'state'
+        trees = state / 'repos' / ('a'*64) / 'worktrees'
+        for tree_id in ('b'*64, 'c'*64):
+            (trees / tree_id / 'target').mkdir(parents=True)
+            stamp = trees / tree_id / '.last-used'
+            stamp.write_text('')
+            os.utime(stamp, (0, 0))
+        (state / 'locks').mkdir()
+        (state / 'locks' / w.FIXTURE_ACTIVE).write_text('m5-build-' + 'a'*32 + ' ' + 'b'*64)
+        w.cleanup_stale(state)
+        self.assertTrue((trees / ('b'*64)).exists())
+        self.assertFalse((trees / ('c'*64)).exists())
+
     def test_worker_reports_allowlisted_diagnostic_codes(self):
         events = []
         with mock.patch.object(w, 'emit', side_effect=lambda kind, **kw: events.append((kind, kw))), \

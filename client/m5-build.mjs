@@ -280,7 +280,7 @@ export async function runBuild({ cwd = process.cwd(), command, pull = [], toolch
     env: workerEnv(), stdio: ["pipe", "pipe", "pipe"],
   });
   let lineBuffer = Buffer.alloc(0); let remoteExit; let protocolError; let workerFailure = false;
-  let capacity; let sawRecord = false; let uploadError; const verified = new Map();
+  let capacity; let sawRecord = false; let sawOutput = false; let uploadError; const verified = new Map();
   const totals = { stdout: 0, stderr: 0 }; const truncated = { stdout: false, stderr: false };
   const captured = { stdout: [], stderr: [] }; const artifacts = new Map(); let pullTotal = 0;
   const abort = error => { protocolError ??= error; child.kill(); };
@@ -301,7 +301,7 @@ export async function runBuild({ cwd = process.cwd(), command, pull = [], toolch
       capacity = validateCapacity(message);
       sawRecord = true;
     } else if (message.type === "stdout" || message.type === "stderr") {
-      sawRecord = true;
+      sawRecord = true; sawOutput = true;
       const data = decodeData(message.data);
       const kind = message.type; const room = Math.max(0, outputLimit - totals[kind]);
       const emitted = data.subarray(0, room);
@@ -314,7 +314,7 @@ export async function runBuild({ cwd = process.cwd(), command, pull = [], toolch
     } else if (message.type === "fixture") {
       // The worker verifies root-owned fixtures before the container starts, so these records
       // come before any job output.
-      if (totals.stdout || totals.stderr || artifacts.size) throw new Error("Late fixture record.");
+      if (sawOutput || artifacts.size) throw new Error("Late fixture record.");
       sawRecord = true;
       const record = validateFixtureRecord(message, fixtures, verified);
       verified.set(record.id, record.sha256);

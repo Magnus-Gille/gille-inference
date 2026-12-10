@@ -76,6 +76,13 @@ describe("m5 build fixtures", () => {
       { type: "fixture", id: "sou40-v1", sha256: { a: digest } }, { type: "exit", code: 0 }], ["sou40-v1"])).rejects.toThrow();
   });
 
+  it("rejects a fixture record after suppressed job output", async () => {
+    await expect(runBuild({ cwd: repo(), command: ["true"], fixtures: ["sou40-v1"], outputLimit: 0,
+      config: { version: 1, sshTarget: "m5-build" }, stdout: quiet, stderr: quiet,
+      spawnImpl: worker([{ type: "stdout", data: Buffer.from("x").toString("base64") },
+        { type: "fixture", id: "sou40-v1", sha256: { a: digest } }, { type: "exit", code: 0 }]) as any })).rejects.toThrow();
+  });
+
   it("maps allowlisted worker causes to fixed client sentences, never remote text", async () => {
     const busy = run([{ type: "error", code: 125, message: "remote text /secret/path", diagnostic_code: "build_fixture_busy" }], ["sou40-v1"]);
     await expect(busy).rejects.toMatchObject({ buildCode: "build_fixture_busy" });
