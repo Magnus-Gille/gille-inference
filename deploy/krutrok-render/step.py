@@ -1,0 +1,33 @@
+#!/usr/bin/python3 -I
+"""Runs one step of a krutrok render job inside the krutrok-job sandbox (INFER-562).
+
+  step.py STEPFILE TOOLS WORK HOME BINDIR
+
+STEPFILE holds {"argv": [...]} written by the root dispatcher (validated by job.py); TOOLS maps
+tool names to absolute paths. The step starts in WORK/src with a fixed environment. Nothing here
+is a security boundary: the sandbox unit is. This only turns a validated argv into an exec
+without passing it through systemd's or a shell's parsing.
+"""
+import json
+import os
+import sys
+
+stepfile, toolsfile, work, home, bindir = sys.argv[1:6]
+with open(stepfile) as f:
+    argv = json.load(f)["argv"]
+with open(toolsfile) as f:
+    tools = json.load(f)
+path = tools[argv[0]]
+os.chdir(os.path.join(work, "src"))
+env = {
+    "HOME": home,
+    "PATH": bindir + ":/usr/bin:/bin",
+    "LANG": "C.UTF-8",
+    "TMPDIR": "/tmp",
+    "XDG_RUNTIME_DIR": "/tmp",
+    "KRUTROK_WORK": work,
+    "KRUTROK_SRC": os.path.join(work, "src"),
+    "KRUTROK_OUT": os.path.join(work, "out"),
+}
+sys.stdout.flush()
+os.execve(path, [argv[0]] + argv[1:], env)
