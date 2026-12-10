@@ -44,6 +44,7 @@ function stub(opts: { advertised: boolean; echo: boolean; startResult?: Record<s
         return rpcResult(request.id, { tools: [
           { name: "ask", inputSchema: { type: "object", properties: { model: { type: "string" }, ...capture } } },
           { name: "ask_batch", inputSchema: { type: "object", properties: { tasks: { type: "array" }, ...capture } } },
+          { name: "submit_batch", inputSchema: { type: "object", properties: { tasks: { type: "array" }, ...capture } } },
           { name: "code_loop_start", inputSchema: { type: "object", properties: {
             instruction: { type: "string" }, ...capture,
             caps: { type: "object", properties: { total_wall_s: { type: "integer", minimum: 90, maximum: 900 } } },
@@ -55,6 +56,15 @@ function stub(opts: { advertised: boolean; echo: boolean; startResult?: Record<s
           content: [{ type: "text", text: "answer" }], isError: false, structuredContent: ASK_STRUCTURED,
           ...(opts.echo ? { _meta: { content_capture: "suppressed" } } : {}),
         });
+      }
+      if (request.params.name === "submit_batch") {
+        if (opts.batchRefusal !== undefined) {
+          return rpcResult(request.id, { content: [{ type: "text", text: `submit_batch: refused. ${CANARY}` }], isError: true,
+            _meta: { m5_code: opts.batchRefusal, retryable: true } });
+        }
+        const job = { job_id: "job_x", state: "queued", task_count: 1 };
+        return rpcResult(request.id, { content: [{ type: "text", text: "Accepted" }], isError: false, structuredContent: job,
+          ...(opts.echo ? { _meta: { content_capture: "suppressed" } } : {}) });
       }
       if (request.params.name === "ask_batch") {
         if ("batchMalformed" in opts) return rpcResult(request.id, opts.batchMalformed);
@@ -277,6 +287,31 @@ describe("generic client entry points cannot bypass the guard", () => {
     await expect((await client(confirmed)).tool("ask_batch", args)).resolves.toBeDefined();
     expect(confirmed.calls).toEqual(["tools/list", "ask_batch"]);
   });
+
+  // INFER-573: submit_batch carries the same job-level opt-out as ask_batch.
+  it("client.tool('submit_batch', …) with content_capture is preflighted and confirmed; per-task opt-out refused", async () => {
+    const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
+    const unsupported = stub({ advertised: false, echo: false });
+    await expect((await client(unsupported)).tool("submit_batch", args)).rejects.toMatchObject({ code: "content_capture_unsupported" });
+    expect(unsupported.bodies.join("\n")).not.toContain(CANARY);
+    const unconfirmed = stub({ advertised: true, echo: false });
+    await expect((await client(unconfirmed)).tool("submit_batch", args)).rejects.toMatchObject({ code: "content_capture_unconfirmed" });
+    const confirmed = stub({ advertised: true, echo: true });
+    await expect((await client(confirmed)).tool("submit_batch", args)).resolves.toBeDefined();
+    const perTask = stub({ advertised: true, echo: true });
+    await expect((await client(perTask)).tool("submit_batch", { tasks: [{ model: "m1", prompt: CANARY, content_capture: "none" }] }))
+      .rejects.toMatchObject({ code: "invalid_input" });
+    expect(perTask.bodies.join("\n")).not.toContain(CANARY);
+  });
+
+  it.each(["invalid_request", "content_capture_unavailable", "job_limit", "route_not_allowed", "invalid_api_key"])(
+    "passes through an unconfirmed submit_batch refusal that queued nothing (%s), with fixed text", async (code) => {
+      const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
+      const refused = stub({ advertised: true, echo: false, batchRefusal: code });
+      const out = await (await client(refused)).rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "submit_batch", arguments: args } });
+      expect(out).toMatchObject({ result: { isError: true, _meta: { m5_code: code } } });
+      expect(JSON.stringify(out)).not.toContain(CANARY);
+    });
 
   it.each(["invalid_request", "content_capture_unavailable"])(
     "passes through an unconfirmed whole-batch refusal the gateway marks as not run (%s)", async (code) => {

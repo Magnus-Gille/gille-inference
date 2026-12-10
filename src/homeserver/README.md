@@ -566,6 +566,61 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   unbilled if the client left meanwhile (`client_closed`).
   `system` must be a string and `max_tokens` a positive number per task. Owner
   `include_reasoning` fields are passed through per result.
+- Asynchronous ask jobs (INFER-573): `submit_batch`, `job_status`, `job_result`, `job_cancel`,
+  `list_jobs`. For work that outlasts an MCP client's timeout (an evaluation over many cases, a
+  cold model load). `submit_batch {tasks: [<ask arguments>, …], content_capture?}` takes 1–100
+  tasks, validates every item up front (a malformed item refuses the whole job, nothing queued) and
+  returns at once with `{job_id, state, task_count, queue_position, …, replayed}`. An optional
+  `idempotency_key` (1–128 of `[A-Za-z0-9_.:-]`) makes a retried submission (after a lost
+  response) return the original job while it is held; it is scoped to the submitting credential
+  and the job's content-capture mode. The item schema omits `files`. Each task then runs in
+  the gateway process through the `ask` handler itself, exactly like an `ask_batch` item, so the
+  job adds no authority. One job runs at a time across the gateway (FIFO); inside a job at most
+  `min(key max_parallel - 1, HOMESERVER_MAX_INFLIGHT - 1, 4)` tasks run at once (at least 1), so
+  a key and the gateway with several slots keep one for interactive calls; with `max_parallel: 1` the job holds the key's only slot while a task
+  runs, and the key's interactive calls get `server_busy` meanwhile. A task refused before dispatch as `server_busy`,
+  `model_temporarily_unavailable`, `rate_limited` or `insufficient_memory` is retried up to three
+  times (waiting `retry_after_seconds`, else 15/30/45 s, clamped to 1–120 s); any other failure,
+  including an upstream timeout that may have used the GPU, is reported and not repeated. No retry
+  starts after `job_cancel`, the run-time limit or gateway shutdown, and these also take a waiting
+  task out of the admission queue (a request already at the backend finishes). A refusal whose
+  `retry_after_seconds` exceeds 120 s (such as a daily quota) is reported at once, not retried.
+  Server-side `files` attachments are refused in job tasks (use `ask`/`ask_batch`): a stored
+  answer outlives its dispatch, so a file grant removed later could not be enforced on it.
+  `job_status {job_id}` reports `state` (`queued`, `running`, `completed`, `cancelled`, `stopped`
+  with `stop_reason` `credential_revoked`/`time_limit`/`gateway_shutdown`/`internal_error`) and counts;
+  `job_result {job_id, offset?, limit?}` pages finished entries (the `ask_batch` entry shape,
+  default 25, max 100; a page stops at the first unfinished task and `next_offset` points at it,
+  so polling a running job never skips a task; `next_offset` is null once every task is read); `job_cancel` starts no further task;
+  `list_jobs` lists the caller's jobs.
+  Security properties: jobs are advertised and served only to **owner-tier minted keys and OAuth
+  grants** (not guests, not static keys). A job is bound to the exact OAuth grant, or the exact
+  minted key, that submitted it (an OAuth job stops once its grant holds no live access or
+  refresh token, and any job stops if the key's `max_parallel` becomes 0); any other credential gets the same `unknown_job` answer as a
+  non-existent id (128-bit random ids). The job never keeps the presented token: before every
+  task it re-checks the grant and the key by identity in the keystore, stops (`invalid_api_key`
+  entries) if either is revoked or expired or the key's scope or tier changed, and refreshes the
+  model allow-list, limits and concurrency from the key's current record. A job whose credential
+  no longer authenticates is dropped (a lookup that merely fails stops a running job but deletes
+  nothing). The same check runs again after admission, immediately before dispatch. A job keeps
+  running across OAuth access-token expiry and refresh as long as the grant itself is active and
+  the backing key unchanged: that is deliberate, since a job must outlive a short token lifetime;
+  revoking the grant or the key stops it. Content capture follows `ask`: a job-level
+  `content_capture: "none"` (or the transport header) applies to every task and is echoed as
+  `_meta.content_capture: "suppressed"` on acceptance; a per-item opt-out is refused.
+  Limits (hard): 100 tasks per job, 2 queued/running and 10 kept jobs per credential (at the cap a
+  new job evicts that credential's own oldest finished job, never another's), 8
+  queued/running and 32 kept per gateway, 6 h run time per job, 4 MiB stored results per job
+  (an answer past the cap becomes a `result_too_large` entry; it was still metered).
+  The **job store lives in memory only** (it never writes prompts or answers to disk). Each task
+  is still an ordinary `ask`, so the owner content log and ledger capture it as for any owner
+  `ask` unless the job sets `content_capture: "none"`. Results are dropped 24 h after the job
+  finishes, and a gateway restart or deploy drops every job (callers then get `unknown_job` and
+  resubmit). `HOMESERVER_ASK_JOBS=off` hides and refuses all five tools. `tools/list` omits the
+  five tools for an ask-scope key presenting an `m5-cli/` user-agent, because installed `m5`
+  clients (1.6.0 and older) treat any extra tool on an ask key as unhealthy; the tools stay
+  callable. The job pump runs outside the submitting request's trace context, and a timer sweeps
+  expired results every 10 minutes; each gateway instance gets its own store.
 - `tokenize` — `{model, text}` returns exact raw-text `{model, count, tokens, pieces,
   add_special:false, parse_special:false}` in both `structuredContent` and JSON text. This is a
   tool, not a separate model in `list_models`. It calls the selected llama.cpp runtime's native

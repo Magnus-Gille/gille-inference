@@ -292,6 +292,47 @@ describe("INFER-518 OAuth connector flow", () => {
   });
 });
 
+describe("INFER-573 async jobs under OAuth", () => {
+  async function call(bearer: string, name: string, args: Record<string, unknown>): Promise<any> {
+    const res = await mcp(bearer, "tools/call", { name, arguments: args });
+    expect(res.status).toBe(200);
+    return ((await res.json()) as { result: unknown }).result;
+  }
+
+  it("binds a job to its grant: a refreshed token of the same grant reads it, another grant on the same key cannot", async () => {
+    const a = await connect();
+    const b = await connect();
+    const submitted = await call(a.access, "submit_batch", { tasks: [{ model: "mellum", prompt: "x" }] });
+    expect(submitted.isError).toBe(false);
+    const jobId = submitted.structuredContent.job_id as string;
+    await (await import("../src/homeserver/mcp.js")).askJobsIdleForTests();
+    expect((await call(b.access, "job_status", { job_id: jobId }))._meta.m5_code).toBe("unknown_job");
+    const refreshed = await token({ grant_type: "refresh_token", refresh_token: a.refresh, client_id: a.clientId });
+    expect(refreshed.status).toBe(200);
+    const nextAccess = ((await refreshed.json()) as { access_token: string }).access_token;
+    const result = await call(nextAccess, "job_result", { job_id: jobId });
+    expect(result.structuredContent).toMatchObject({ state: "completed", succeeded: 1 });
+    expect(result.structuredContent.results[0].text).toBe("STUB");
+    // Revoking the grant drops the job: a new grant on the same key never sees it.
+    expect(oauth.revokeGrant(a.grantId)).toBe(true);
+    const c = await connect();
+    expect((await call(c.access, "job_status", { job_id: jobId }))._meta.m5_code).toBe("unknown_job");
+  });
+});
+
+describe("INFER-573 grant usability", () => {
+  it("a grant whose access and refresh tokens all expired is no longer usable for jobs", async () => {
+    const { grantId } = await connect();
+    expect(oauth.isOAuthGrantUsable(grantId)).toBe(true);
+    const { getDb } = await import("../src/db.js");
+    getDb().prepare(`UPDATE oauth_tokens SET expires_at = ? WHERE grant_id = ? AND kind = 'access'`).run("2000-01-01T00:00:00.000Z", grantId);
+    expect(oauth.isOAuthGrantUsable(grantId)).toBe(true); // refresh still possible
+    getDb().prepare(`UPDATE oauth_tokens SET expires_at = ? WHERE grant_id = ?`).run("2000-01-01T00:00:00.000Z", grantId);
+    expect(oauth.isOAuthGrantUsable(grantId)).toBe(false);
+    expect(oauth.isOAuthGrantActive(grantId)).toBe(true);
+  });
+});
+
 describe("INFER-518 OAuth fail-closed edges", () => {
   it("rejects registration with a redirect URI outside the allow-list", async () => {
     const res = await register(["https://evil.example/callback"]);

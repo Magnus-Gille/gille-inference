@@ -410,6 +410,11 @@ export interface HomeserverConfig {
    */
   requestLog: "on" | "off";
   /**
+   * INFER-573: asynchronous owner ask jobs (submit_batch / job_status / job_result / job_cancel /
+   * list_jobs). Default "on"; "off" hides the tools and refuses them. Jobs live in memory only.
+   */
+  askJobs: "on" | "off";
+  /**
    * Durable per-delegation savings accounting. Default "on": writes a content-blind row to
    * delegation_costs for each /delegate outcome, including zero verified savings for unverified
    * or failed local attempts.
@@ -997,6 +1002,7 @@ export function loadConfig(): HomeserverConfig {
     ownerRequestLog:
       (process.env["HOMESERVER_OWNER_REQUEST_LOG"] ?? "on") === "off" ? "off" : "on",
     requestLog: (process.env["HOMESERVER_REQUEST_LOG"] ?? "on") === "off" ? "off" : "on",
+    askJobs: (process.env["HOMESERVER_ASK_JOBS"] ?? "on") === "off" ? "off" : "on",
     delegationCostLog:
       (process.env["HOMESERVER_DELEGATION_COST_LOG"] ?? "on") === "off" ? "off" : "on",
     defaultDelegatorModelId: process.env["HOMESERVER_DEFAULT_DELEGATOR_MODEL_ID"] ?? "",

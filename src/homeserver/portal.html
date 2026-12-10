@@ -206,6 +206,14 @@
       while the model loads.</p>
     <p><strong>Owner reasoning:</strong> MCP <span class="badge mono">ask</span> can optionally return
       native reasoning text separately from the answer. This is owner-only and off by default.</p>
+    <p><strong>Background batches:</strong> owner keys (and owner sign-ins through a connector) can
+      queue up to 100 <span class="badge mono">ask</span> tasks as one job with
+      <span class="badge mono">submit_batch</span> and collect the answers later, so a long run does
+      not depend on the client&#8217;s timeout. One job runs at a time on the box. The job queue is kept in
+      memory only, is visible only to the key or sign-in that submitted it, and is dropped 24 hours
+      after a job finishes or when the gateway restarts. Each task is an ordinary
+      <span class="badge mono">ask</span>, so the usual owner content logging applies unless the job sets
+      <span class="badge mono">content_capture: "none"</span>.</p>
     <p><strong>Images in chat:</strong> on image-capable models, each
       <span class="badge mono">image_url</span> part in a chat request reserves 4,096 tokens against
       your TPM, daily and credit limits before admission, whatever its base64 size, on top of the
@@ -958,6 +966,10 @@ for chunk in stream:
           <tr>
             <td><span class="badge mono">ask_batch</span></td>
             <td><span class="badge mono">{tasks: [ask arguments, &hellip;], content_capture?}</span> runs 1&ndash;16 independent <span class="badge mono">ask</span> tasks in one call, each with exactly the same allow-list, credits, quotas and admission as a single ask. At most min(your concurrency limit, 4) run at a time; one failing task never stops the others. Results keep input order in <span class="badge mono">structuredContent.results</span>. A large batch can take longer than the stock <span class="badge mono">m5 ... mcp</span> bridge&#8217;s 30-second limit; keep batches small there.</td>
+          </tr>
+          <tr>
+            <td><span class="badge mono">submit_batch</span> and <span class="badge mono">job_status</span>, <span class="badge mono">job_result</span>, <span class="badge mono">job_cancel</span>, <span class="badge mono">list_jobs</span></td>
+            <td><strong>Owner keys only.</strong> Asynchronous batches for work that would outlast your MCP client&#8217;s timeout: <span class="badge mono">{tasks: [ask arguments, &hellip;], content_capture?}</span> takes 1&ndash;100 tasks and returns a <span class="badge mono">job_id</span> at once. Every task runs through <span class="badge mono">ask</span> with the same allow-list, credits, quotas and admission. One job runs at a time on the box; busy or rate-limited tasks are retried up to three times. Poll <span class="badge mono">job_status</span>, then page through <span class="badge mono">job_result</span> (input order). Only the key or sign-in that submitted a job can see it. Limits: 2 active and 10 kept jobs per key, 6 h per job. Results are kept in memory for 24 h after the job finishes and are lost if the gateway restarts; resubmit then.</td>
           </tr>
           <tr>
             <td><span class="badge mono">tokenize</span></td>

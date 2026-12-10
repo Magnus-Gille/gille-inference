@@ -174,7 +174,8 @@ describe("ask scope: MCP", () => {
   it("lists exactly the ask tool plus read-only helpers, and no file-reading input", async () => {
     const body = await rpc(keys["ask"]!, "tools/list");
     const tools = body.result.tools as Array<{ name: string; inputSchema: { properties: Record<string, unknown> }; _meta?: Record<string, any> }>;
-    expect(tools.map((t) => t.name).sort()).toEqual(["ask", "ask_batch", "list_models", "model_status", "tokenize"]);
+    // INFER-573: the async job tools run every task through ask and are bound to this exact key.
+    expect(tools.map((t) => t.name).sort()).toEqual(["ask", "ask_batch", "job_cancel", "job_result", "job_status", "list_jobs", "list_models", "model_status", "submit_batch", "tokenize"]);
     const ask = tools.find((t) => t.name === "ask")!;
     expect(ask.inputSchema.properties).not.toHaveProperty("files");
     expect(ask._meta?.["gille-inference/ask_capabilities"]).toMatchObject({ files_enabled: false });
@@ -307,10 +308,9 @@ describe("regression: existing scopes are unchanged", () => {
   });
 
   it("owner inference and guest inference never see code_loop and keep their ask schema", async () => {
-    for (const k of ["ownerInference", "guestInference"]) {
-      const names = await toolNames(keys[k]!);
-      expect(names.sort()).toEqual(["ask", "ask_batch", "list_models", "model_status", "tokenize"]);
-    }
+    // INFER-573: async job tools are owner-only; a guest never sees them.
+    expect((await toolNames(keys["ownerInference"]!)).sort()).toEqual(["ask", "ask_batch", "job_cancel", "job_result", "job_status", "list_jobs", "list_models", "model_status", "submit_batch", "tokenize"]);
+    expect((await toolNames(keys["guestInference"]!)).sort()).toEqual(["ask", "ask_batch", "list_models", "model_status", "tokenize"]);
     const owner = (await rpc(keys["ownerInference"]!, "tools/list")).result.tools.find((t: any) => t.name === "ask");
     expect(owner.inputSchema.properties).toHaveProperty("files");
     const guest = (await rpc(keys["guestInference"]!, "tools/list")).result.tools.find((t: any) => t.name === "ask");

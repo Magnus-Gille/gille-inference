@@ -866,6 +866,20 @@ export function isOAuthGrantActive(grantId: string, now: Date = new Date()): boo
   return activeGrant(oauthDb(), grantId, now) !== null;
 }
 
+/**
+ * INFER-573: the grant is active AND still usable by its client: it holds an unrevoked, unexpired
+ * access or refresh token. A grant whose tokens have all expired can no longer be used to read or
+ * cancel a job, so work bound to it must stop.
+ */
+export function isOAuthGrantUsable(grantId: string, now: Date = new Date()): boolean {
+  const db = oauthDb();
+  if (activeGrant(db, grantId, now) === null) return false;
+  const row = db
+    .prepare(`SELECT 1 AS ok FROM oauth_tokens WHERE grant_id = ? AND revoked_at IS NULL AND expires_at > ? LIMIT 1`)
+    .get(grantId, now.toISOString()) as { ok: number } | undefined;
+  return row !== undefined;
+}
+
 /** Active OAuth grants bound to one backing key — every one of them shares that key's file grant. */
 export function countActiveGrantsForKey(keyAlias: string): number {
   const row = oauthDb()
