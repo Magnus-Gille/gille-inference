@@ -66,6 +66,7 @@ RESERVE = 2 * 1024 * 1024 * 1024  # never publish into the cache below this (wor
 WALL_SECONDS = 2 * 3600
 HEARTBEAT_SECONDS = 30
 POLL_SECONDS = 5
+CLEANUP_SECONDS = 300
 MAX_FILESYSTEM = 64 * 1024 ** 3
 ORT_DICT = 1 << 26
 FORBID_ROOT = True  # tests running as root in a container switch this off
@@ -226,6 +227,9 @@ def check_local_paths(source, root):
             for target in data['target'].values():
                 if isinstance(target, dict):
                     tables += [target.get(k) for k in ('dependencies', 'dev-dependencies', 'build-dependencies')]
+        if isinstance(data.get('patch'), dict):
+            tables += list(data['patch'].values())
+        tables.append(data.get('replace'))
         for table in tables:
             for name, spec in (table or {}).items() if isinstance(table, dict) else []:
                 if isinstance(spec, dict) and isinstance(spec.get('path'), str):
@@ -778,6 +782,12 @@ def reconcile(runner, stage, cache, args, state_path, state, pending_path):
         log('state', resolved='pending discarded')
     if live and not state_path.exists():
         raise Refused('The cache has a managed Cargo config but no prewarm state; follow Undo first.')
+    if not live and not state_path.exists() and found.get('crates_cached') and not args.replace_cargo_config:
+        # The first activation sends every worktree of the project to the local registry, which
+        # holds only the prewarmed lockfiles' crates; builds that relied on the ordinary cache lose it.
+        raise Refused('The cache already holds crates.io downloads that other worktrees may build from offline. '
+                      'The first prewarm replaces crates.io for all of them with this revision\'s crates only; '
+                      'rerun with --replace-cargo-config to accept that (they then need their own prewarm).')
     if live and live != state.get('config_sha256'):
         raise Refused('The live cache Cargo config changed since the last prewarm; follow Undo first.')
     if not live and state_path.exists():
@@ -887,7 +897,9 @@ for name in ('config', 'config.toml', 'config.prev', 'config.toml.prev'):
         data = path.read_bytes()
         found[name] = 'managed' if data.startswith(managed) else 'unmanaged'
         digests[name] = hashlib.sha256(data).hexdigest()
-print(json.dumps({'kinds': found, 'sha256': digests}))
+registry = cache / 'cargo' / 'registry' / 'cache'
+crates_cached = registry.is_dir() and not registry.is_symlink() and any(registry.glob('*/*.crate'))
+print(json.dumps({'kinds': found, 'sha256': digests, 'crates_cached': crates_cached}))
 '''
 
 # Activation, after the offline proof passed. The first unmanaged config is kept as .prev and
@@ -970,31 +982,36 @@ class Runner:
             raise Refused(f'{what} failed with exit {child.returncode}; see the output above.')
         return output or ''
 
-    def stop(self):
-        """Remove the running container, bounded, and confirm it is gone (as the worker does)."""
+    def stop(self, seconds=90):
+        """Remove the running container within `seconds` and confirm it is gone (as the worker does)."""
+        deadline = time.monotonic() + seconds
+        left = lambda cap: max(1, min(cap, deadline - time.monotonic()))
         if self.child is not None:
             # Stop and reap the podman client first, so it cannot create the container after the
             # absence check below.
             if self.child.poll() is None:
                 self.child.terminate()
                 try:
-                    self.child.wait(timeout=15)
+                    self.child.wait(timeout=left(15))
                 except subprocess.TimeoutExpired:
                     self.child.kill()
-                    self.child.wait(timeout=15)
+                    self.child.wait(timeout=left(15))
             self.child = None
         if not self.running:
             return
         name, quiet = self.running, dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                          stderr=subprocess.DEVNULL)
-        for _ in range(3):
+        while True:
             try:
-                subprocess.run([PODMAN, 'rm', '--force', '--time=5', name], timeout=20, **quiet)
-                if subprocess.run([PODMAN, 'container', 'exists', name], timeout=10, **quiet).returncode == 1:
+                subprocess.run([PODMAN, 'rm', '--force', '--time=5', name], timeout=left(20), **quiet)
+                if subprocess.run([PODMAN, 'container', 'exists', name], timeout=left(10), **quiet).returncode == 1:
                     self.running = None
                     return
             except subprocess.TimeoutExpired:
                 pass
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(min(5, max(0, deadline - time.monotonic())))
         raise Refused(f'Container {name} could not be removed; operator intervention required '
                       'before the next build (podman rm --force as gille-build).')
 
@@ -1029,13 +1046,16 @@ def npm_add_spec(stage, cache, files):
                 argv=['npm', 'cache', 'add', *('/stage/npm/' + f for f in files)])
 
 
-def proof_cargo_spec(source, cache, proof_home, manifest, channel):
-    # As a build runs it (worker cwd /workspace), but with a private CARGO_HOME that holds only the
-    # candidate config: the proof sees exactly what activation installs, and the cache is read-only.
+def proof_cargo_spec(source, cache, proof_config, manifest, channel):
+    # As a build runs it (worker cwd /workspace), but with a private CARGO_HOME on a size-capped
+    # tmpfs that holds only the candidate config: the proof sees exactly what activation installs,
+    # the cache is read-only and nothing it unpacks reaches the build volume.
     return dict(network='none', mounts=[(source, '/workspace', 'ro'), (cache, '/cache', 'ro'),
-                                        (proof_home, '/proof-home', 'rw')],
+                                        (proof_config, '/proof-config', 'ro')],
+                tmpfs=['/proof-home:rw,nosuid,nodev,size=6g'],
                 env={'RUSTUP_TOOLCHAIN': channel, 'CARGO_HOME': '/proof-home'}, workdir='/workspace',
-                argv=['cargo', 'fetch', '--locked', '--offline', '--manifest-path', '/workspace/' + manifest])
+                argv=['sh', '-c', 'cp /proof-config/config.toml /proof-home/config.toml && exec cargo fetch '
+                      '--locked --offline --manifest-path "$1"', 'proof', '/workspace/' + manifest])
 
 
 def proof_npm_spec(work, cache):
@@ -1216,11 +1236,11 @@ def build_account(args, image):
             ensure_room(2 * tree_size(stage / 'npm'))  # cacache stores the tarballs; temp files go to /tmp
             runner.run(f'npm cache add {len(npm_files)} tarballs', **npm_add_spec(stage, cache, npm_files))
         for index, manifest in enumerate(args.cargo_manifest):
-            proof_home = scratch / f'cargo-proof-{index}'
-            proof_home.mkdir(mode=0o700)
-            shutil.copyfile(stage / 'cargo-config.toml', proof_home / 'config.toml')
+            proof_config = scratch / f'cargo-proof-{index}'
+            proof_config.mkdir(mode=0o700)
+            shutil.copyfile(stage / 'cargo-config.toml', proof_config / 'config.toml')
             runner.run(f'offline proof: cargo fetch {manifest}',
-                       **proof_cargo_spec(source, cache, proof_home, manifest, channel))
+                       **proof_cargo_spec(source, cache, proof_config, manifest, channel))
         for index, directory in enumerate(args.npm_dir):
             work = scratch / f'npm-proof-{index}'
             work.mkdir(mode=0o700)
@@ -1246,18 +1266,8 @@ def build_account(args, image):
         for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             signal.signal(signum, signal.SIG_IGN)
         try:
-            for attempt in range(20):  # keep the build slots while a container may still write
-                try:
-                    runner.stop()
-                    break
-                except Refused as exc:
-                    try:  # the operator's channel may be gone; removal must go on regardless
-                        log('cleanup_retry', attempt=attempt, reason=str(exc))
-                    except OSError:
-                        pass
-                    if attempt == 19:
-                        raise
-                    time.sleep(15)
+            # Keep the build slots while a container may still write: one five-minute deadline.
+            runner.stop(seconds=CLEANUP_SECONDS)
         finally:
             if scratch is not None:
                 try:

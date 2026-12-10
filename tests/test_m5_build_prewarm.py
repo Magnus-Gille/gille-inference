@@ -203,6 +203,10 @@ class Tree(unittest.TestCase):
                                                            'shared = { path = "../shared" }\n')
         with self.assertRaisesRegex(p.Refused, 'outside the workspace'):
             p.check_tree(fixture.root, args())
+        (fixture.root / 'src-tauri/Cargo.toml').write_text('[workspace]\n[patch.crates-io]\n'
+                                                           'serde_json = { path = "../serde_json" }\n')
+        with self.assertRaisesRegex(p.Refused, 'outside the workspace'):
+            p.check_tree(fixture.root, args())
 
     def test_refuses_registry_package_without_checksum_or_odd_name(self):
         fixture = self.fixture()
@@ -420,7 +424,8 @@ if program == 'python3':
 if program == 'cargo' and 'locate-project' in rest:
     print(os.environ.get('FAKE_WORKSPACE', '/src/src-tauri/Cargo.toml'))
     sys.exit(0)
-sys.exit(int(os.environ.get('FAKE_EXIT', '0')) if program == 'cargo' else 0)
+cargo = program == 'cargo' or (program == 'sh' and 'cargo fetch' in ' '.join(rest))
+sys.exit(int(os.environ.get('FAKE_EXIT', '0')) if cargo else 0)
 '''
 
 
@@ -499,9 +504,10 @@ class BuildAccount(unittest.TestCase):
         self.assertTrue((native[0] / 'lib/libonnxruntime.a').is_file())
         offline = [' '.join(c) for c in calls if '--network=none' in c]
         self.assertTrue(any('--entrypoint npm' in c and 'cache add /stage/npm/' in c for c in offline))
-        proof = [c for c in offline if 'fetch --locked --offline' in c]
+        proof = [c for c in offline if 'cargo fetch' in c]
         self.assertTrue(proof and 'CARGO_HOME=/proof-home' in proof[0] and '--workdir=/workspace' in proof[0]
-                        and 'dst=/cache,ro' in proof[0] and 'dst=/cache,rw' not in proof[0])
+                        and 'dst=/cache,ro' in proof[0] and 'dst=/cache,rw' not in proof[0]
+                        and '--locked --offline' in proof[0])
         self.assertTrue(any('ci --offline' in c and 'npm_config_cache=/cache/npm' in c for c in offline))
         self.assertEqual(list(self.repo.glob('.prewarm-*')), [])
 
@@ -599,7 +605,7 @@ class BuildAccount(unittest.TestCase):
         runner = p.Runner('img@sha256:' + 'c' * 64)
         runner.running = 'gille-prewarm-x'
         with mock.patch.dict(os.environ, {'FAKE_EXISTS': '0'}), self.assertRaisesRegex(p.Refused, 'intervention'):
-            runner.stop()
+            runner.stop(seconds=2)
         runner.running = 'gille-prewarm-y'
         runner.stop()
         self.assertIsNone(runner.running)
@@ -683,6 +689,21 @@ class BuildAccount(unittest.TestCase):
         keep.mkdir(parents=True)
         self.run_account()
         self.assertTrue(keep.exists())
+
+    def test_first_prewarm_over_an_existing_crate_cache_needs_explicit_takeover(self):
+        cached = self.cache / 'cargo/registry/cache/index.crates.io-x'
+        cached.mkdir(parents=True)
+        (cached / 'old-1.0.0.crate').write_bytes(b'x')
+        with self.assertRaisesRegex(p.Refused, 'replace-cargo-config'):
+            self.run_account()
+        self.run_account('--replace-cargo-config')
+        self.run_account()  # later runs are fine
+
+    def test_cargo_proof_unpacks_on_a_capped_tmpfs(self):
+        self.run_account()
+        proof = [' '.join(c) for c in self.calls() if 'cargo fetch' in ' '.join(c)]
+        self.assertTrue(proof and '--tmpfs /proof-home:rw,nosuid,nodev,size=6g' in proof[0]
+                        and 'dst=/proof-config,ro' in proof[0])
 
     def test_oversized_cache_config_is_refused(self):
         (self.cache / 'cargo/config.toml').write_text('#' * (2 << 20))

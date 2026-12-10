@@ -81,8 +81,8 @@ the build account the script:
    Nothing uses the new content yet;
 6. adds the npm tarballs with `npm cache add` and proves the result offline, with
    `--network=none`: `cargo fetch --locked --offline` from the project root (as a build runs it)
-   with a private `CARGO_HOME` that holds only the candidate config and the cache mounted
-   read-only, so the proof sees exactly what activation installs; and `npm ci --offline`;
+   with a private `CARGO_HOME` on a 6 GiB tmpfs that holds only the candidate config, and the
+   cache mounted read-only, so the proof sees exactly what activation installs; and `npm ci --offline`;
 7. only then activates the managed `cargo/config.toml`, which replaces crates.io and every git
    commit prewarmed so far with the local copies. It never sets `ORT_LIB_LOCATION` (see ONNX
    Runtime below). The new file is written before a legacy `cargo/config` is removed. The list of
@@ -115,6 +115,10 @@ starts. So nothing in it may be right for one revision and wrong for another:
 
 Before anything is downloaded, step 2 also refuses:
 
+- on the first prewarm of a repository cache that already holds crates.io downloads, unless the
+  owner passes `--replace-cargo-config`: the managed config sends every worktree of the project to
+  the local registry, which holds only the prewarmed lockfiles' crates, so other worktrees that
+  built offline from the ordinary cache need their own prewarm afterwards;
 - unless the owner passes `--replace-cargo-config` after review, an existing unmanaged cache
   Cargo config. With the flag it is kept once as `config.prev`/`config.toml.prev` (an existing
   `.prev` is never overwritten; a different one makes the run refuse) and the managed file
