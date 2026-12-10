@@ -5,10 +5,11 @@
  * Credentials are resolved internally from macOS Keychain or protected Linux profile files.
  * This command has no key/token/environment/argv or profile-config credential input.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
   M5_ASK_TIMEOUT_MS_DEFAULT,
   M5_ASK_TIMEOUT_MS_MAX,
@@ -307,6 +308,24 @@ function selectedProfile(config, profile) {
   return validateProfileConfig(raw);
 }
 
+// The trusted receipt must not share a path with anything a job can write back: pulled
+// artifacts land inside the worktree, so the receipt goes outside it.
+function assertReceiptOutsideWorktree(receipt, cwd) {
+  const top = spawnSync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], {
+    encoding: "utf8", env: { PATH: "/usr/bin:/bin:/opt/homebrew/bin", LANG: "C.UTF-8" },
+  });
+  let root; let parent;
+  try {
+    root = realpathSync(top.stdout.trim());
+    parent = realpathSync(dirname(resolve(cwd, receipt)));
+  } catch {
+    throw new M5ClientError("invalid_args", "--receipt needs an existing directory and a git worktree.");
+  }
+  if (top.status !== 0 || parent === root || parent.startsWith(root + sep)) {
+    throw new M5ClientError("invalid_args", "--receipt must name a file outside the worktree being built.");
+  }
+}
+
 export async function main(
   argv,
   {
@@ -335,6 +354,7 @@ export async function main(
       }
       const parsed = parseBuildArgs(argv.slice(1));
       const { receipt, ...request } = parsed;
+      if (receipt !== undefined) assertReceiptOutsideWorktree(receipt, cwd ?? process.cwd());
       const result = await buildRunner({ ...request, stdout: output, stderr: error });
       // Worker-verified fixture digests go to their own local file, never mixed with job output.
       // Written only after a protocol-complete run; an existing file is never overwritten.

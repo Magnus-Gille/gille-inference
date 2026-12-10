@@ -5,6 +5,7 @@ import importlib.util
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -207,9 +208,16 @@ class FixtureResidue(unittest.TestCase):
 
     def test_no_marker_passes_and_gone_container_clears_it(self):
         w.check_fixture_residue(self.podman(0), self.locks)
-        (self.locks / w.FIXTURE_ACTIVE).write_text('m5-build-' + 'a'*32)
+        marker = self.locks / w.FIXTURE_ACTIVE
+        marker.write_text('m5-build-' + 'a'*32)
+        # Within the launch grace an absent container is not proof: a detached launcher may
+        # still register it.
+        with self.assertRaisesRegex(w.BuildError, 'not yet confirmed'):
+            w.check_fixture_residue(self.podman(1), self.locks)
+        old = time.time() - w.FIXTURE_LAUNCH_GRACE_SECONDS - 1
+        os.utime(marker, (old, old))
         w.check_fixture_residue(self.podman(1), self.locks)
-        self.assertFalse((self.locks / w.FIXTURE_ACTIVE).exists())
+        self.assertFalse(marker.exists())
 
     def test_live_unknown_or_unsafe_marker_refuses_as_busy(self):
         for code, name in [(0, 'm5-build-' + 'a'*32), (125, 'm5-build-' + 'a'*32), (1, '../x')]:
@@ -235,8 +243,11 @@ class FixtureResidue(unittest.TestCase):
              mock.patch.object(w, 'extract_snapshot'), mock.patch.object(w, 'run_container', return_value=0):
             with self.assertRaisesRegex(w.BuildError, 'not yet confirmed'):
                 w.execute(request, None, self.podman(0))
+            old = time.time() - w.FIXTURE_LAUNCH_GRACE_SECONDS - 1
+            os.utime(marker, (old, old))
             self.assertEqual(w.execute(request, None, self.podman(1)), 0)
         self.assertFalse(marker.exists())
+        self.assertFalse((marker.parent / (w.FIXTURE_ACTIVE + '.new')).exists())
 
     def test_worker_reports_allowlisted_diagnostic_codes(self):
         events = []

@@ -88,7 +88,7 @@ because the directory is root-owned either way).
 ## Running the benchmark
 
 ```sh
-m5 build --fixture sou40-v1 --receipt sou40-fixtures.json --pull reports/sou40-receipt.json -- <sagascript benchmark command>
+m5 build --fixture sou40-v1 --receipt ../sou40-fixtures.json --pull reports/sou40-receipt.json -- <sagascript benchmark command>
 ```
 
 MCP `build_run` takes the same selection as `fixtures: ["sou40-v1"]`.
@@ -98,15 +98,17 @@ For every selected fixture, the worker, before it starts the container:
 - takes the build account's fixture lock, so at most **one fixture job** runs at a
   time (ordinary builds still use the other slots). The fixture container's
   server-generated name is recorded until its removal is confirmed; while a
-  recorded container still exists or cannot be confirmed gone, new fixture jobs
-  are refused as `build_fixture_busy`;
+  recorded container still exists or cannot be confirmed gone, and for two minutes
+  after an unconfirmed launch (a detached launcher could still start it), new
+  fixture jobs are refused as `build_fixture_busy`;
 - re-verifies the installed fixture: root-owned, not group/world-writable,
   single-link regular files, exactly the pinned file set, and every SHA-256;
 - emits a `fixture` record with the verified digests, which the client returns as
   `fixtures` (MCP) or, with the CLI's `--receipt <file>`, writes as
   `{"exit_code": …, "fixtures": {…}}` to that new local file after a
-  protocol-complete run. Job output never enters that file, and an existing file is
-  not overwritten;
+  protocol-complete run. Job output never enters that file, an existing file is
+  not overwritten, and the file must lie outside the worktree being built (where
+  pulled artifacts land);
 - bind-mounts the directory read-only at `/fixtures/<id>`.
 
 A missing, changed, or unsafe fixture refuses the job before any code runs. An old

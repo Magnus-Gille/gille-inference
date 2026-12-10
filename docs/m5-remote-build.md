@@ -9,7 +9,7 @@ m5 build -- npm test
 m5 build status
 m5 build --toolchain 1.99.0 -- cargo check --workspace
 m5 build --pull reports/test.xml -- npm test
-m5 build --fixture sou40-v1 --receipt fixtures.json --pull reports/sou40-receipt.json -- <benchmark command>
+m5 build --fixture sou40-v1 --receipt ../fixtures.json --pull reports/sou40-receipt.json -- <benchmark command>
 ```
 
 The command preserves literal arguments after `--`, streams stdout/stderr and returns the remote

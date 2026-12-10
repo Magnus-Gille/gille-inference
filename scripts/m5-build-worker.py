@@ -228,7 +228,8 @@ def owner_directory(path, owner, parent=None):
     info = os.fstat(fd)
     if info.st_uid != owner or info.st_mode & 0o022:
         os.close(fd)
-        raise BuildError('Fixture directory must be owner-controlled and not group/world-writable.')
+        raise BuildError('Fixture directory must be owner-controlled and not group/world-writable.',
+                         'build_fixture_unavailable')
     return fd
 
 
@@ -277,6 +278,10 @@ def fixture_lock(state, fixtures):
 
 
 FIXTURE_ACTIVE = 'fixture-active'
+# A worker killed while `podman run` is starting leaves a detached launcher that can still
+# register and start the container. Until this long after the marker was published, an
+# absent container is not proof that none will appear.
+FIXTURE_LAUNCH_GRACE_SECONDS = 120
 
 
 def check_fixture_residue(config, locks):
@@ -293,12 +298,13 @@ def check_fixture_residue(config, locks):
         return
     with os.fdopen(fd) as handle:
         name = handle.read(128)
+        published = os.fstat(handle.fileno()).st_mtime
     if not re.fullmatch('m5-build-[a-f0-9]{32}', name):
         raise BuildError('Fixture job state is unsafe; ask the owner to check the builder.',
                          'build_fixture_busy')
     exists = subprocess.run([config['podman'], 'container', 'exists', name], env=runtime_environment(),
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-    if exists.returncode != 1:
+    if exists.returncode != 1 or time.time() - published < FIXTURE_LAUNCH_GRACE_SECONDS:
         raise BuildError('A previous fixture job is not yet confirmed stopped; retry later.',
                          'build_fixture_busy')
     marker.unlink()
@@ -625,9 +631,14 @@ def execute(request, payload, config):
                 code = run_container(config, repo, request)
             else:
                 marker = state / 'locks' / FIXTURE_ACTIVE
-                fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                pending = state / 'locks' / (FIXTURE_ACTIVE + '.new')
+                fd = os.open(pending, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
                 with os.fdopen(fd, 'w') as handle:
                     handle.write(container_name)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                # Published whole, under the fixture lock, before the launch.
+                os.rename(pending, marker)
                 # run_container removes the container in its finally and raises if removal is not
                 # confirmed; only a confirmed removal clears the marker.
                 code = run_container(config, repo, request, name=container_name)

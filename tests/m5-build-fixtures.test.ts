@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -88,6 +88,7 @@ describe("m5 build fixtures", () => {
   it("writes the CLI receipt to its own file, separate from job output, and never overwrites", async () => {
     const dir = mkdtempSync(join(tmpdir(), "m5-receipt-")); dirs.push(dir);
     const path = join(dir, "receipt.json");
+    const worktree = repo();
     const stderr: string[] = [];
     const err = { write(v: any) { stderr.push(String(v)); return true; } } as any;
     const buildRunner = async (request: any) => {
@@ -96,9 +97,15 @@ describe("m5 build fixtures", () => {
       return { exit_code: 0, fixtures: { "sou40-v1": { "SoU40.wav": digest } } };
     };
     const argv = ["build", "--fixture", "sou40-v1", "--receipt", path, "--", "true"];
-    expect(await main(argv, { buildRunner, output: quiet, error: err } as any)).toBe(0);
+    expect(await main(argv, { buildRunner, output: quiet, error: err, cwd: worktree } as any)).toBe(0);
     expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ exit_code: 0, fixtures: { "sou40-v1": { "SoU40.wav": digest } } });
     expect(stderr.join("")).not.toContain("SoU40.wav");
-    expect(await main(argv, { buildRunner, output: quiet, error: err } as any)).not.toBe(0);
+    expect(await main(argv, { buildRunner, output: quiet, error: err, cwd: worktree } as any)).not.toBe(0);
+    // A receipt inside the worktree could be overwritten by a pulled artifact: refused up front.
+    let ran = false;
+    const inside = ["build", "--fixture", "sou40-v1", "--receipt", "reports/r.json", "--pull", "reports/r.json", "--", "true"];
+    mkdirSync(join(worktree, "reports"));
+    expect(await main(inside, { buildRunner: async () => { ran = true; return { exit_code: 0 }; }, output: quiet, error: err, cwd: worktree } as any)).not.toBe(0);
+    expect(ran).toBe(false);
   });
 });
