@@ -217,9 +217,15 @@ class ProbeLaunchTest(unittest.TestCase):
             for output in (first, second):
                 subprocess.run([sys.executable, "-I", "-S", "-B", str(builder), str(output)], check=True)
             self.assertEqual(first.read_bytes(), second.read_bytes())
-            output = subprocess.run([sys.executable, "-I", "-S", "-B", str(first)], capture_output=True)
+            output = subprocess.run(
+                [sys.executable, "-I", "-S", "-B", str(first)],
+                cwd=directory, env={}, capture_output=True, timeout=10,
+            )
             self.assertEqual(output.returncode, 2)
-            self.assertIn(b"APPROVAL_SHA256 WINDOW_DEADLINE_EPOCH_MS", output.stderr)
+            self.assertTrue(
+                output.stderr.startswith(b"usage: krutrok-probe.pyz APPROVAL_SHA256 WINDOW_DEADLINE_EPOCH_MS"),
+                output.stderr,
+            )
 
 
 if __name__ == "__main__":
