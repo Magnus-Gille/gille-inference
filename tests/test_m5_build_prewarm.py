@@ -227,6 +227,15 @@ class Tree(unittest.TestCase):
                                            'ort-sys = { version = "2.0.0-rc.12", features = ["cuda"] }\n')
         with self.assertRaisesRegex(p.Refused, r'\[project\]'):
             p.check_tree(fixture.root, args('--ort-target', TARGET))
+        # A nested Cargo.lock alone (no [workspace] root of its own) does not make it separate.
+        (member / 'Cargo.toml').write_text('[package]\nname = "new"\n[dependencies]\n'
+                                           'x = { path = "../../../elsewhere" }\n')
+        (member / 'Cargo.lock').write_text('version = 4\n')
+        with self.assertRaisesRegex(p.Refused, 'outside the workspace'):
+            p.check_tree(fixture.root, args('--ort-target', TARGET))
+        (member / 'Cargo.toml').write_text('[workspace]\n[package]\nname = "new"\n[dependencies]\n'
+                                           'x = { path = "../../../elsewhere" }\n')
+        p.check_tree(fixture.root, args('--ort-target', TARGET))  # its own workspace: skipped
 
     def test_member_excluded_from_an_ancestor_workspace_is_standalone(self):
         fixture = self.fixture()

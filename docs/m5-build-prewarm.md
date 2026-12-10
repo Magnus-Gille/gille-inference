@@ -170,8 +170,10 @@ and a leftover from a killed run is removed at the next start.
   start builds after that error before `podman ps` as `gille-build` shows nothing.
 - The manifest checks cover every `Cargo.toml` in the named subtree (fail-closed, so a stale
   lock cannot hide a new member), except a separate project: a directory below the workspace with
-  its own `Cargo.lock`, such as a separately built helper, whose packages the selected lock does
-  not list. Its lock is not fetched; name it as its own `--cargo-manifest` to prewarm it. Locked
+  its own `Cargo.lock` and its own `[workspace]` root (so Cargo cannot make it a member), such as
+  a separately built helper, whose packages the selected lock does not list. Local crates are
+  matched by name, so a separate project sharing a locked crate's name is checked too; that can
+  only refuse a prewarm, never pass one. Its lock is not fetched; name it as its own `--cargo-manifest` to prewarm it. Locked
   local crates with `package.workspace`, and any manifest using the legacy `[project]` table, are
   refused.
 - Path dependencies must stay inside the named workspace subtree; a `path = "../shared"`

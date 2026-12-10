@@ -192,7 +192,7 @@ ORT_FEATURES = re.compile(r'std|ndarray|half|num-complex|tracing|download-binari
 def workspace_manifests(root):
     """Manifests the prewarm checks for the workspace rooted at `root`. Fail-closed: every manifest
     in the subtree, except one inside a separate project (a directory below the workspace that has
-    its own Cargo.lock) that the selected Cargo.lock does not list as a local package. A stale lock
+    its own Cargo.lock and a [workspace] root, so Cargo cannot make it a member) that the selected Cargo.lock does not list as a local package. A stale lock
     therefore cannot hide a new member, and only a separately locked project is skipped."""
     base = root.parent
     lock = tomllib.loads((base / 'Cargo.lock').read_text('utf8'))
@@ -207,12 +207,12 @@ def workspace_manifests(root):
     for manifest in sorted(base.rglob('Cargo.toml')):
         if manifest.is_symlink() or not manifest.is_file():
             continue
-        if manifest == root:
-            yield from emit(manifest)
-            continue
         data = tomllib.loads(manifest.read_text('utf8'))
         if 'project' in data:
             raise Refused(f'{manifest}: the legacy [project] table is not supported; use [package].')
+        if manifest == root:
+            yield from emit(manifest)
+            continue
         package = data.get('package')
         if isinstance(package, dict) and package.get('name') in local:
             if 'workspace' in package:
@@ -233,7 +233,11 @@ def workspace_manifests(root):
         for directory in (manifest.parent, *manifest.parent.parents):
             if directory == base:
                 break
-            if (directory / 'Cargo.lock').exists():
+            # Only a workspace root of its own counts: Cargo refuses to make such a crate a member
+            # of the selected workspace, whereas a nested Cargo.lock alone proves nothing.
+            own = directory / 'Cargo.toml'
+            if (directory / 'Cargo.lock').exists() and own.is_file() and not own.is_symlink() \
+                    and 'workspace' in tomllib.loads(own.read_text('utf8')):
                 separate = True
                 break
         if not separate:
