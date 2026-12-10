@@ -369,6 +369,17 @@ class FixtureResidue(unittest.TestCase):
         self.assertTrue((trees / ('b'*64)).exists())
         self.assertFalse((trees / ('c'*64)).exists())
 
+    def test_a_probe_timeout_is_busy_and_does_not_abort_cleanup(self):
+        (self.locks / w.FIXTURE_ACTIVE).write_text('m5-build-' + 'a'*32 + ' ' + 'b'*64)
+        import subprocess
+        with mock.patch.object(w, 'launcher_alive', return_value=False), \
+             mock.patch.object(w.subprocess, 'run', side_effect=subprocess.TimeoutExpired('podman', 10)):
+            with self.assertRaises(w.BuildError) as raised:
+                w.check_fixture_residue({'podman': '/bin/false'}, self.locks)
+            self.assertEqual(raised.exception.diagnostic_code, 'build_fixture_busy')
+            w.reconcile_fixture_marker({'podman': '/bin/false'}, self.locks)  # swallowed
+        self.assertTrue((self.locks / w.FIXTURE_ACTIVE).exists())
+
     def test_worker_reports_allowlisted_diagnostic_codes(self):
         events = []
         with mock.patch.object(w, 'emit', side_effect=lambda kind, **kw: events.append((kind, kw))), \

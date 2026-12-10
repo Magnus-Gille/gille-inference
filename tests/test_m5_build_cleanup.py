@@ -60,7 +60,7 @@ class CleanupCapacity(unittest.TestCase):
         self.assertEqual(events, [])
         load_config.assert_called_once_with(check_capacity=False)
         private_directory.assert_called_once_with(w.ROOT / 'state')
-        cleanup.assert_called_once_with(Path('/private/state'), config=load_config.return_value)
+        cleanup.assert_called_once_with(Path('/private/state'))
 
     def test_cleanup_refuses_filesystem_over_64_gibibytes_before_deletion(self):
         result, events, load_config, private_directory, cleanup = self.run_cleanup(

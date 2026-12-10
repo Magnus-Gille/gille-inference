@@ -363,9 +363,12 @@ def check_fixture_residue(config, locks, worktree_id=None):
     # lock itself, so only a plain build probes it.
     busy = (worktree_id is not None and fixture_lock_held(locks)) or launcher_alive(name)
     if not busy:
-        exists = subprocess.run([config['podman'], 'container', 'exists', name], env=runtime_environment(),
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-        busy = exists.returncode != 1
+        try:
+            exists = subprocess.run([config['podman'], 'container', 'exists', name], env=runtime_environment(),
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+            busy = exists.returncode != 1
+        except (subprocess.SubprocessError, OSError):
+            busy = True  # unprovable is busy: keep the marker, protect only its worktree
     if busy:
         raise BuildError('A previous fixture job is not yet confirmed stopped; retry later.',
                          'build_fixture_busy')
@@ -775,7 +778,9 @@ def main():
             capacity = observe_capacity()
             if capacity['total_bytes'] > MAX_FILESYSTEM_BYTES:
                 raise BuildError('Build filesystem must be at most 64 GiB.')
-            cleanup_stale(private_directory(ROOT / 'state'), config=config)
+            # The timer unit hides /run/user (ProtectHome), so podman cannot answer from here:
+            # it only skips marked worktrees. Build starts reconcile markers with podman.
+            cleanup_stale(private_directory(ROOT / 'state'))
             return 0
         if sys.argv[1:]:
             raise BuildError('This worker accepts only its framed stdin protocol.')
