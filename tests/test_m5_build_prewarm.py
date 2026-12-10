@@ -171,6 +171,26 @@ class Tree(unittest.TestCase):
         self.assertEqual(len({p.git_key(p.git_entry(g)) for g in plan['gits'].values()}), 1)
         self.assertEqual(len([u for u, out in p.download_list(plan) if out.startswith('git/')]), 1)
 
+    def test_refuses_ort_features_outside_the_cpu_artifact(self):
+        fixture = self.fixture(ort=True)
+        crate = fixture.root / 'src-tauri/crates/core'
+        crate.mkdir(parents=True)
+        (crate / 'Cargo.toml').write_text('[package]\nname = "core"\n[dependencies]\n'
+                                          'ort = { version = "2.0.0-rc.12", features = ["ndarray", "api-22"] }\n')
+        p.check_tree(fixture.root, args('--ort-target', TARGET))
+        (crate / 'Cargo.toml').write_text('[package]\nname = "core"\n[features]\ngpu = ["ort/webgpu"]\n')
+        with self.assertRaisesRegex(p.Refused, 'webgpu'):
+            p.check_tree(fixture.root, args('--ort-target', TARGET))
+
+    def test_member_excluded_from_an_ancestor_workspace_is_standalone(self):
+        fixture = self.fixture()
+        (fixture.root / 'Cargo.toml').write_text('[workspace]\nexclude = ["src-tauri"]\n')
+        p.check_tree(fixture.root, args())
+        (fixture.root / 'Cargo.toml').write_text('[workspace]\nmembers = ["src-tauri"]\n')
+        (fixture.root / 'src-tauri/Cargo.toml').write_text('[package]\nname = "app"\n')
+        with self.assertRaisesRegex(p.Refused, 'workspace member'):
+            p.check_tree(fixture.root, args())
+
     def test_refuses_registry_package_without_checksum_or_odd_name(self):
         fixture = self.fixture()
         for extra in (f'name = "x"\nversion = "1.0.0"\nsource = "{CRATES}"\n',
@@ -558,17 +578,17 @@ class BuildAccount(unittest.TestCase):
         self.assertEqual(dirs, [f'/cache/vendor-git/{REV}', f'/cache/vendor-git/{other}'])
         self.assertIn('ORT_LIB_LOCATION', config['env'])
 
-    def test_other_ort_sys_version_needs_explicit_replace(self):
+    def test_other_ort_sys_version_is_refused(self):
         self.run_account()
         state = json.loads((self.repo / 'prewarm-state.json').read_text())
         state['ort']['version'] = '2.0.0-rc.11'
         (self.repo / 'prewarm-state.json').write_text(json.dumps(state))
-        with self.assertRaisesRegex(p.Refused, '--ort-replace'):
+        with self.assertRaisesRegex(p.Refused, 'Undo'):
             self.run_account()
-        self.run_account('--ort-replace')
-        self.assertEqual(json.loads((self.repo / 'prewarm-state.json').read_text())['ort']['version'], '2.0.0-rc.12')
+        with self.assertRaises(SystemExit):  # the override no longer exists
+            self.run_account('--ort-replace')
 
-    def test_same_git_selector_at_another_commit_needs_explicit_replace(self):
+    def test_same_git_selector_at_another_commit_is_refused(self):
         tagged = GIT.replace(f'?rev={REV}', '?tag=v1')
         self.fixture.lock = self.fixture.lock.replace(GIT, tagged)
         self.fixture.write()
@@ -580,15 +600,11 @@ class BuildAccount(unittest.TestCase):
         self.fixture.lock = self.fixture.lock.replace(tagged, tagged.replace(REV, other))
         self.fixture.write()
         before = len(self.calls())
-        with self.assertRaisesRegex(p.Refused, '--git-replace'):
+        with self.assertRaisesRegex(p.Refused, 'one commit only'):
             self.run_account()
-        later = [' '.join(c) for c in self.calls()[before:]]
-        self.assertEqual(len(later), 1)  # only the read-only config inspection ran
-        self.assertIn('dst=/cache,ro', later[0])
-        self.run_account('--git-replace')
-        config = tomllib.loads((self.cache / 'cargo/config.toml').read_text())
-        dirs = [v['directory'] for v in config['source'].values() if 'directory' in v]
-        self.assertEqual(dirs, [f'/cache/vendor-git/{other}'])
+        later = [c for c in self.calls()[before:] if c[c.index('--entrypoint') + 1] != 'podman']
+        self.assertTrue(later and all('--network=none' in c for c in later))
+        self.assertFalse(any('curl' in c for c in later))  # refused before any download
 
     def test_other_ort_sys_without_ort_target_is_refused(self):
         self.run_account()
@@ -646,12 +662,12 @@ class BuildAccount(unittest.TestCase):
         with self.assertRaisesRegex(p.Refused, 'changed since the last prewarm'):
             self.run_account()
 
-    def test_activation_clears_unverified_unpacked_registry_sources(self):
+    def test_activation_leaves_existing_registry_data_alone(self):
         planted = self.cache / 'cargo/registry/src/index.crates.io-x/serde_json-1.0.157'
         planted.mkdir(parents=True)
         (planted / '.cargo-ok').write_text('')
         self.run_account()
-        self.assertFalse((self.cache / 'cargo/registry/src').exists())
+        self.assertTrue((planted / '.cargo-ok').exists())  # existing build data is left alone (Undo)
 
     def test_stop_reaps_the_podman_client(self):
         import subprocess
@@ -669,6 +685,12 @@ class BuildAccount(unittest.TestCase):
         (tmp / 'a').chmod(0o500)
         p.remove_tree(tmp)
         self.assertFalse(tmp.exists())
+
+    def test_interrupted_backup_step_does_not_block_the_next_run(self):
+        (self.cache / 'cargo/config.toml').write_text('# before\n')
+        (self.cache / 'cargo/config.toml.prev').write_text('# before\n')
+        self.run_account('--replace-cargo-config')
+        self.assertEqual((self.cache / 'cargo/config.toml.prev').read_text(), '# before\n')
 
     def test_npm_only_run_with_nothing_to_download_skips_curl(self):
         self.fixture.npm = {}

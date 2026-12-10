@@ -121,10 +121,6 @@ def parse_args(argv):
     parser.add_argument('--cargo-manifest', action='append', default=[])
     parser.add_argument('--npm-dir', action='append', default=[])
     parser.add_argument('--ort-target', default='')
-    parser.add_argument('--ort-replace', action='store_true',
-                        help='switch ORT_LIB_LOCATION to another ort-sys version for every revision')
-    parser.add_argument('--git-replace', action='store_true',
-                        help='repoint a git selector the cache already serves to this lock\'s commit')
     parser.add_argument('--replace-cargo-config', action='store_true',
                         help='keep an existing unmanaged cache Cargo config as config(.toml).prev and replace it')
     args = parser.parse_args(argv)
@@ -135,8 +131,6 @@ def parse_args(argv):
     args.npm_dir = ['.' if d == '.' else safe_rel(d, 'npm directory') for d in args.npm_dir]
     if args.ort_target and not TRIPLE.fullmatch(args.ort_target):
         raise Refused('Unsafe ONNX Runtime target triple.')
-    if args.ort_replace and not args.ort_target:
-        raise Refused('--ort-replace needs --ort-target.')
     if args.ort_target and not args.cargo_manifest:
         raise Refused('--ort-target needs the Cargo manifest whose lock pins ort-sys.')
     if not args.cargo_manifest and not args.npm_dir:
@@ -174,9 +168,47 @@ def workspace_root(source, manifest):
         candidate = directory / 'Cargo.toml'
         if candidate.is_symlink():
             raise Refused('A workspace manifest in the snapshot is a link.')
-        if candidate.is_file() and 'workspace' in tomllib.loads(candidate.read_text('utf8')):
-            return candidate
+        if candidate.is_file():
+            root = tomllib.loads(candidate.read_text('utf8'))
+            if 'workspace' in root:
+                member = path.parent.relative_to(directory).as_posix()
+                excluded = root['workspace'].get('exclude', []) if isinstance(root['workspace'], dict) else []
+                if any(isinstance(e, str) and (member == e.strip('/') or member.startswith(e.strip('/') + '/'))
+                       for e in excluded):
+                    return path  # excluded from that workspace: standalone, as Cargo treats it
+                return candidate
     return path
+
+
+# ort features that keep ort-sys on the `none` (CPU) artifact this prewarm fetches. Anything else,
+# such as an execution provider (cuda, webgpu, ...), selects another archive and is refused.
+ORT_FEATURES = re.compile(r'std|ndarray|half|num-complex|tracing|download-binaries|copy-dylibs|fetch-models'
+                          r'|preload-dylibs|tls-[a-z-]+|api-[0-9]+')
+
+
+def ort_features(source):
+    """Features requested for ort/ort-sys anywhere in the snapshot's manifests."""
+    found = set()
+    for manifest in source.rglob('Cargo.toml'):
+        if manifest.is_symlink() or not manifest.is_file():
+            continue
+        data = tomllib.loads(manifest.read_text('utf8'))
+        tables = [data.get(k) for k in ('dependencies', 'dev-dependencies', 'build-dependencies')]
+        tables.append((data.get('workspace') or {}).get('dependencies') if isinstance(data.get('workspace'), dict) else None)
+        for target in (data.get('target') or {}).values() if isinstance(data.get('target'), dict) else []:
+            if isinstance(target, dict):
+                tables += [target.get(k) for k in ('dependencies', 'dev-dependencies', 'build-dependencies')]
+        for table in tables:
+            for name, spec in (table or {}).items() if isinstance(table, dict) else []:
+                real = spec.get('package', name) if isinstance(spec, dict) else name
+                if real in ('ort', 'ort-sys') and isinstance(spec, dict):
+                    found.update(str(f) for f in spec.get('features', []))
+        for values in (data.get('features') or {}).values() if isinstance(data.get('features'), dict) else []:
+            for value in values if isinstance(values, list) else []:
+                head, _, feature = str(value).partition('/')
+                if head.rstrip('?') in ('ort', 'ort-sys') and feature:
+                    found.add(feature)
+    return found
 
 
 def check_cargo_lock(lock):
@@ -298,6 +330,10 @@ def check_tree(source, args):
         report['npm'].append(dict(dir=directory, packages=len(tarballs)))
     found = sorted(key for key in plan['crates'] if key[0] == 'ort-sys')
     plan['ort_sys'] = [version for _, version in found]
+    if found:
+        unsupported = sorted(f for f in ort_features(source) if not ORT_FEATURES.fullmatch(f))
+        if unsupported:
+            raise Refused('ort features outside the CPU artifact this prewarm serves: ' + ', '.join(unsupported))
     if args.ort_target:
         if len(found) != 1:
             raise Refused('Expected exactly one crates.io ort-sys version in the Cargo lockfiles.')
@@ -690,7 +726,8 @@ def reconcile(runner, stage, cache, args, state_path, state, pending_path):
     if unmanaged and not args.replace_cargo_config:
         raise Refused(f'The cache has an unmanaged Cargo config ({", ".join(unmanaged)}). Review it; '
                       'rerun with --replace-cargo-config to keep it as .prev and replace it.')
-    if any(kinds.get(name + '.prev') for name in unmanaged):
+    # An identical backup is what an activation interrupted after its backup step leaves behind.
+    if any(kinds.get(name + '.prev') and digests.get(name + '.prev') != digests.get(name) for name in unmanaged):
         raise Refused('The cache has both an unmanaged Cargo config and an earlier .prev backup; '
                       'resolve them by hand first.')
     live = digests.get('config.toml') if current['config.toml'] == 'managed' else None
@@ -784,6 +821,8 @@ for entry in entries:  # per package for vendor-git, so other packages of the sa
     # leaves what the active config points to intact.
     fresh, old = target.parent / ('.' + target.name + '.prewarm-new'), target.parent / ('.' + target.name + '.prewarm-old')
     drop(fresh)
+    if old.is_dir() and not old.is_symlink() and not (target.exists() or target.is_symlink()):
+        os.replace(old, target)  # a run killed between the two renames: put the live copy back first
     drop(old)
     shutil.copytree(entry, fresh)
     if target.exists() or target.is_symlink():
@@ -827,9 +866,6 @@ for name in ('config', 'config.toml'):
             replace_file(backup, data)
 replace_file(cache / 'cargo' / 'config.toml', new)  # first, so there is never a moment without one
 drop(cache / 'cargo' / 'config')
-# Unpacked registry sources are not re-verified by Cargo; start from the verified local registry.
-for name in ('src', 'cache'):
-    drop(cache / 'cargo' / 'registry' / name)
 print(json.dumps({'event': 'activated'}))
 '''
 
@@ -887,7 +923,8 @@ class Runner:
                     # so stop instead of holding the build slots until the container times out.
                     last = time.monotonic()
                     log('heartbeat', what=what, seconds=round(last - started))
-        self.running = self.child = None
+        self.child = None
+        self.stop()  # confirms the --rm container is gone before the next step or the slot release
         log('step_done', what=what, exit=child.returncode, seconds=round(time.monotonic() - started, 1))
         if child.returncode != 0:
             raise Refused(f'{what} failed with exit {child.returncode}; see the output above.')
@@ -1064,6 +1101,10 @@ def build_account(args, image):
         owned_dir(path)
     check_filesystem()
     handles = [hold_install_lock()] if INSTALL_LOCK else []
+    if INSTALL_LOCK and load_image() != image:
+        for handle in handles:
+            os.close(handle)
+        raise Refused('The builder image changed while the prewarm started; run it again.')
     runner = Runner(image)
     scratch = None
     try:
@@ -1090,15 +1131,15 @@ def build_account(args, image):
         # Everything that could make the shared cache config wrong for another revision is refused
         # here, before anything is downloaded or written.
         recorded_ort = state.get('ort')
-        if recorded_ort and not args.ort_replace:
+        if recorded_ort:
             recorded = (recorded_ort.get('version'), recorded_ort.get('target'))
             asked = (plan['ort'][1], args.ort_target) if plan['ort'] else None
             other = [version for version in plan['ort_sys'] if version != recorded[0]]
             if (asked and asked != recorded) or other:
                 raise Refused(f'This cache links ONNX Runtime for ort-sys {recorded[0]} ({recorded[1]}); this '
                               f'revision pins ort-sys {", ".join(plan["ort_sys"])}. One location serves every '
-                              'revision and ort-sys does not check it; rerun with --ort-target and '
-                              '--ort-replace to switch all revisions.')
+                              'revision and ort-sys does not check it, so switching would silently relink '
+                              'the other revisions. Follow Undo to start the cache over instead.')
         gits, replaced = dict(state['gits']), []
         for git in plan['gits'].values():
             entry = git_entry(git)
@@ -1108,12 +1149,12 @@ def build_account(args, image):
             if key in gits and gits[key]['rev'] != entry['rev']:
                 replaced.append(dict(source=key, previous=gits[key]['rev'], now=entry['rev']))
             gits[key] = entry
-        if replaced and not args.git_replace:
+        if replaced:
+            # No override: a directory source matches package name and version, not the locked
+            # commit, so repointing would make the other revision silently build the new commit.
             raise Refused('The cache already serves ' + ', '.join(f'{r["source"]} at {r["previous"]}' for r in replaced)
-                          + ' for another revision; Cargo can map one selector to one commit only. Rerun with '
-                          '--git-replace to repoint it (the older revision then needs its own prewarm again).')
-        for entry in replaced:
-            log('git_replaced', **entry)
+                          + ' for another revision; Cargo can map one selector to one commit only and would '
+                          'not notice. Pin the dependency with rev=, or follow Undo to start the cache over.')
         channel = report.get('toolchain', '')
         for manifest, entry in zip(args.cargo_manifest, report['cargo']):
             located = runner.run(f'cargo locate-project {manifest}', capture=True,
@@ -1141,7 +1182,7 @@ def build_account(args, image):
             runner.run('download ONNX Runtime', watch=budget, **curl_spec(downloads, MAX_DOWNLOAD))
             if budget():
                 raise Refused('Downloads exceed the 3 GiB prewarm budget.')
-            ensure_room(MAX_ORT_TAR)
+            ensure_room(2 * MAX_ORT_TAR)  # the expanded tar and its unpacked copy exist together
             location = stage_ort(url, digest, downloads, scratch, stage, args.ort_target, plan['ort'][1])
             ort = dict(version=plan['ort'][1], target=args.ort_target, location=location)
         shutil.rmtree(downloads)

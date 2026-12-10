@@ -8,7 +8,7 @@ usage() {
   printf '%s\n' \
     'm5-build-prewarm.sh dry-run|apply <accepted-full-sha> <project-checkout> <project-full-sha> [options]' \
     'Options (at least one): --cargo-manifest <rel path>  --npm-dir <rel dir>  --ort-target <triple>' \
-    'Overrides (only after review): --ort-replace  --git-replace  --replace-cargo-config' \
+    'Override (only after review): --replace-cargo-config' \
     'M5_BUILD_DEPLOY_HOST defaults to m5 (owner/operator SSH, NOT m5-build).' \
     'Builds stay offline; this fills only the named repository cache. No worker, SSH or image change.'
 }
@@ -27,7 +27,7 @@ while [[ $# -gt 0 ]]; do
     --cargo-manifest|--npm-dir|--ort-target)
       [[ $# -ge 2 && $2 =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ ]] || fail "unsafe value for $1" 2
       options+=("$1" "$2"); shift 2 ;;
-    --ort-replace|--git-replace|--replace-cargo-config) options+=("$1"); shift ;;
+    --replace-cargo-config) options+=("$1"); shift ;;
     *) fail "unknown option $1" 2 ;;
   esac
 done

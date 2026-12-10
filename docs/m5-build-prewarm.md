@@ -86,22 +86,24 @@ the build account the script:
    build mount, so a later revision keeps the earlier ones working. It is written as
    `prewarm-state.pending.json` before activation and renamed after it, both with the SHA-256 of
    the config they belong to; the next run compares the live config with both and refuses if it
-   matches neither. Activation also removes `cargo/registry/src` and `cargo/registry/cache`, which
-   Cargo does not re-verify, so builds unpack again from the verified local registry. Vendored git
-   packages and ONNX Runtime are copied beside the live directory and swapped in by rename, so an
-   interrupted run leaves what the active config points to intact.
+   matches neither. Vendored git packages and ONNX Runtime are copied beside the live directory
+   and swapped in by rename; a run killed between the two renames is repaired by the next run
+   before anything else in that directory changes.
 
 Before anything is downloaded, step 2 also refuses what would make the shared config wrong for
-another revision, unless the owner passes the matching override after review:
+another revision. The first three have no override, because the other revision would keep
+building without noticing (a Cargo directory source matches package name and version, not the
+locked commit, and ort-sys does not check the library version):
 
 - a git selector (repository plus `rev`, `tag` or `branch`) that the cache already serves at
-  another commit: Cargo maps one selector to one commit. `--git-replace` repoints it; the older
-  revision then needs its own prewarm again;
-- an ort-sys version or target other than the recorded one, also when `--ort-target` is not given:
-  `--ort-target ... --ort-replace` switches all revisions;
-- an existing unmanaged cache Cargo config: `--replace-cargo-config` keeps it once as
-  `config.prev`/`config.toml.prev` (an existing `.prev` is never overwritten; with both present the
-  run refuses), and the managed file replaces it. Its settings are not merged, so review it first;
+  another commit. A `rev=` pin is its own selector, so revisions pinned by commit never conflict;
+- an ort-sys version or target other than the recorded one, also when `--ort-target` is not given;
+- ort features outside the CPU (`none`) artifact this prewarm fetches, such as an execution
+  provider (`cuda`, `webgpu`, ...);
+- unless the owner passes `--replace-cargo-config` after review, an existing unmanaged cache
+  Cargo config. With the flag it is kept once as `config.prev`/`config.toml.prev` (an existing
+  `.prev` is never overwritten; a different one makes the run refuse) and the managed file
+  replaces it. Its settings are not merged, so review it first;
 - a cache Cargo config that is a link, a managed config without `prewarm-state.json`, or a
   managed config that changed since the last prewarm (follow Undo, then prewarm again).
 
@@ -122,14 +124,18 @@ and a leftover from a killed run is removed at the next start.
   otherwise the prewarm refuses and names it. It is vendored from GitHub's archive of the pinned
   commit, which is not a checkout: no submodules, links dropped, and the repository's
   `export-ignore`/`export-subst` attributes apply.
-- The prewarm guarantees the bytes it adds. Other content a build wrote into its own cache
-  (for example `vendor-git/` packages of other commits or sccache) is not re-verified.
+- The prewarm guarantees the bytes it adds, not the cache's earlier content. Builds can write
+  their own cache (`cargo/registry/src`, `vendor-git/` of other commits, sccache), and Cargo does
+  not re-verify unpacked sources. That is the builder's existing model; the prewarm leaves that
+  data in place so Undo restores the earlier state. To start from a clean point, remove the
+  repository cache with scoped cleanup approval and prewarm again.
+- A new commit for the same git selector, or another ort-sys version, means starting the cache
+  over: follow Undo, then prewarm the revision you want.
 - The download container still uses rootless Podman's default outbound network; what it fetches
   is fixed by the URL list, not by an egress filter. curl follows no redirects, and every byte is
   checked against the lockfiles (git tarballs rely on GitHub's TLS and the pinned commit).
 - ort-sys does not check the library version, so one `ORT_LIB_LOCATION` serves every revision.
-  A revision that pins another ort-sys version is refused until the owner reruns with
-  `--ort-target ... --ort-replace`, which switches all revisions to it. The offline proof is
+  A revision that pins another ort-sys version is refused. The offline proof is
   `cargo fetch`, which runs no build script, so linking ONNX Runtime is first exercised by the
   project's own build.
 - Downloads are capped at 128 MiB per file (1 GiB for ONNX Runtime) and 3 GiB per run, checked
