@@ -62,7 +62,9 @@ GATEWAY_PORT=${GATEWAY_PORT:-8080}
 BACKEND_PORT=${BACKEND_PORT:-8091}
 BLOCKED_V4='10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255'
 # cgroup BPF filter on every session scope, independent of nftables (allow wins over deny).
-SCOPE_DENY='localhost link-local multicast 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16 ::/0'
+# Explicit prefixes: the keywords localhost/link-local/multicast are rejected by the systemd-run -p
+# parser of the M5's systemd ("Failed to parse IP address prefix 'localhost'").
+SCOPE_DENY='127.0.0.0/8 169.254.0.0/16 224.0.0.0/4 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16 ::/0'
 UNITS=(krutrok-egress.service krutrok-egress-check.service krutrok-egress-check.timer)
 cmd=${1:-}
 
