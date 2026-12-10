@@ -77,6 +77,7 @@ import {
 } from "./maintenance-window.js";
 import { makeError, sendError, classifyUpstreamError, projectUpstreamError } from "./errors.js";
 import { createAccessLogger, setDefaultLogger, defaultLogger } from "./access-log.js";
+import { readUpstreamGenerations } from "./residency-generation.js";
 import { admitHostMemoryWithLease, dispatchHoldingLease, createModelStartAdmission, startLeaseGuard, StartLeaseRegistry, HostMemoryAdmissionError, readHostMemory, readPciDeviceGttUsed, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission, type StartLease } from "./host-memory-admission.js";
 import { handleMcpPost, isAdoptionEvidenceToolCall, isCodeLoopOwner } from "./mcp.js";
 import { sweepCodeLoopSandboxes } from "./code-loop.js";
@@ -2888,6 +2889,8 @@ interface DelegateParams {
   topP?: number;
   topK?: number;
   minP?: number;
+  /** Explicit sampling seed (non-negative integer). Omitted = no seed sent. */
+  seed?: number;
   /** Optional v1 handshake. Unstamped /delegate remains the legacy, learning-ineligible lane. */
   learningTaskStamp?: HuginRequestStamp;
   learningTaskObservedFingerprint?: string;
@@ -2941,6 +2944,8 @@ function parseDelegateBody(rawBody: string): DelegateParse {
     ["topP", 0, 1, false],
     ["topK", 0, Number.MAX_SAFE_INTEGER, true],
     ["minP", 0, 1, false],
+    // uint32 range minus llama.cpp's "random" sentinel 0xFFFFFFFF (see runner/sampling.ts MAX_SEED).
+    ["seed", 0, 0xfffffffe, true],
   ] as const;
   for (const [field, min, max, integer] of samplerSpecs) {
     const value = body[field];
@@ -3018,6 +3023,7 @@ function parseDelegateBody(rawBody: string): DelegateParse {
       topP: body["topP"] as number | undefined,
       topK: body["topK"] as number | undefined,
       minP: body["minP"] as number | undefined,
+      seed: body["seed"] as number | undefined,
       learningTaskStamp,
       learningTaskObservedFingerprint,
     },
@@ -3150,6 +3156,7 @@ async function handleDelegate(
     topP: params.topP,
     topK: params.topK,
     minP: params.minP,
+    seed: params.seed,
     source: "gateway",
     keyAlias,
     // #4: the stamp was structurally validated in parseDelegateBody and — on the live /delegate
@@ -4437,13 +4444,21 @@ export function startGateway(
   }
 
   const hostMemoryDeps: HostMemoryAdmissionDeps = {
-    getRunning: getRunningSnapshot,
+    // Ports are parsed only when the residency generation uses them (INFER-557).
+    getRunning: (signal) => getRunningSnapshot(signal, { withPorts: cfg.hostMemoryAdmission.residencyGeneration === "procfs" }),
     // INFER-352: one start-lease registry for every admission path of this gateway. A lease the
     // holder never releases ends with its call: the upstream call timeout plus a margin.
     leases: new StartLeaseRegistry(),
     leaseTtlMs: cfg.callTimeoutMs + 30_000,
+    // INFER-557: bind eviction credit to the upstream process identity when the operator opts in.
+    ...(cfg.hostMemoryAdmission.residencyGeneration === "procfs"
+      ? { readGenerations: (signal: AbortSignal) => readUpstreamGenerations({ signal }) }
+      : {}),
     ...composition.hostMemoryAdmissionDependencies,
   };
+  if (cfg.hostMemoryAdmission.mode === "enforce" && cfg.hostMemoryAdmission.residencyGeneration !== "procfs") {
+    console.warn("[host-memory-admission] enforce without a residency generation keeps the same-id reload gap (ADR-008, INFER-557)");
+  }
   const controller = new AdmissionController({
     maxInflight: cfg.maxInflight,
     ownerQueueMaxMs: cfg.ownerQueueMaxMs,

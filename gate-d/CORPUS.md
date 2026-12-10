@@ -105,8 +105,12 @@ Contract:
   also prints a warning). For the transcript fields use `verificationSchema`: it names the classifier
   when the fields were measured and is `null` otherwise (non-pi arms), because some of those fields
   are legitimately `null` when measured (no check ran, no edit). A check that hits `AT_STOP_CAP_S`
-  is unmeasured (`null`), not red. r1/r2 rows are unchanged.
-- **Gate R3-io.** A row passes only if code-battle's `io-gate.mjs` AND `check.sh` pass, as in the
+  is unmeasured (`null`), not red. `AT_STOP_CAP_S` (default 120) bounds each of at-stop's two
+  checks; the outer at-stop wall (`AT_STOP_WALL_S`, default 300, in the code-loop runner fixed at
+  300) is raised to at least `2 × (AT_STOP_CAP_S + 5) + 60` seconds, because each check runs in its
+  own `timeout` process group that the outer kill cannot reach (INFER-529). Both runners refuse a
+  cap that is not a positive whole number. r1/r2 rows are unchanged.
+- **Gate R3-io.** A row passes only if the repository's `io-gate.mjs` AND `check.sh` pass, as in the
   corpus's own Harbor verifier. `check.sh` runs the hidden oracle in the same process as the
   candidate's modules, so a module that can read files could read the oracle at import time and
   tailor its answers. The gate is static and runs no candidate code: changed modules may import only
@@ -117,16 +121,15 @@ Contract:
   first, before any candidate code executes, at-stop's visible tests included. `check.sh` then runs
   with `NODE_OPTIONS=--disallow-code-generation-from-strings` and `TSX_DISABLE_CACHE=1`, which
   closes `(() => {}).constructor("…")`, the one escape a static gate cannot see, and with the
-  preload `vendor/code-battle-gate-d-r3/no-net.mjs` (`--import`), which deletes `fetch`, `WebSocket` and
+  preload `gate-d/no-net.mjs` (`--import`), which deletes `fetch`, `WebSocket` and
   `EventSource` from the global object, since the network globals need no import or banned name.
   Why a preload and not `--no-experimental-fetch`: Node 24 rejects that flag as an invalid
-  negation (fetch is stable there), so every node process would fail to start; the preload is
-  the corpus's own (code-battle#15). Both runners probe the hardening at startup and
-  refuse to run (exit 3) if code generation or a network global still works. The probe, at-stop
+  negation (fetch is stable there). Both runners probe the hardening at startup and refuse to run
+  (exit 3) if code generation or a network global still works. The probe, at-stop
   and `check.sh` all run in one explicit environment (`PATH`, a throwaway `HOME`/`TMPDIR`, `LANG`,
   exactly these `NODE_OPTIONS`): an inherited `NODE_OPTIONS` could add a preload that undoes the
   hardening, and no runner credential reaches candidate code. `GATE_D_GRADE_CAP_S` must be a
-  positive whole number, checked before any arm runs. io-gate.mjs (code-battle `c4c3373`, #16)
+  positive whole number, checked before any arm runs. The I/O gate
   accepts an import only when it resolves exactly to a file it scanned, so a case, Unicode or 8.3
   alias of the skipped `.git` is refused. As defence in depth the runner's `git-alias-check` also
   fails R3-io when any code file sits under the work dir's `.git` or candidate code names a `.git`
@@ -169,25 +172,23 @@ Contract:
   requires. A refused start still writes a row, so the task is re-verified before that row is
   written, as after a normal run.
 
-The corpus scripts the runners use are pinned copies of code-battle main `c4c3373` (io-gate.mjs) and `aae56ca` (at-stop.sh, no-net.mjs; unchanged since) in this
-repository rather than code loaded from the task root, because the manifest pins task directories,
-not scripts. Re-copy them when CBATTLE-14 changes the originals; tests check each provenance claim.
+### Verifier source and external consumers
 
-| Copy | Original | Local changes |
-| --- | --- | --- |
-| `vendor/code-battle-gate-d-r3/io-gate.mjs` | `gate-d-r3/io-gate.mjs`, sha256 `09f4c0f69642673b2cec0408545529428272ca352c2eee2b85a95e7cf4cecffa` | none (byte-identical) |
-| `vendor/code-battle-gate-d-r3/no-net.mjs` | `gate-d-r3/no-net.mjs`, sha256 `ee7410f7bd6d618335e497e491634b5eca0d635e6aca5c4ba7ed38d846bfd428` | none (byte-identical) |
-| `gate-d/at-stop.sh` | `gate-d-r3/at-stop.sh` (sha256 in its header) | none: upstream now records a capped check as unmeasured (exit 3), which was the only local change |
-| `scripts/pi-verification-telemetry.ts` | `gate-d-r3/telemetry/verification-telemetry.ts` | checks match the invoked program only (`command -v tsc` is not a check run); separators count only outside quotes, and an unsegmentable command credits no check; each check keeps its own position in the command; a check or mutation counts only if its segment surely ran (a green exact or `&&` command, or a segment that runs unconditionally: first, or after `;`, `&`, newline), so `false && npm test; echo done` records no test run; quoted words are never mutations; `#` comments and `--version`/`--help` are not checks; no CLI block. Wrapper cases from `aae56ca` (`npx -c`/`env -S` payloads, `pnpm exec`, `timeout` options) are ported; the parsers converge in a later upstream PR |
+This repository owns `gate-d/check.sh` and its helpers, `gate-d/io-gate.mjs`,
+`gate-d/no-net.mjs`, `gate-d/at-stop.sh`, and `scripts/pi-verification-telemetry.ts`.
+The runners load their tools from this checkout. The external corpus manifest pins task directories.
+The io-gate uses the TypeScript installation adjacent to the trusted verifier, as do the
+`check.sh` helpers. Preserve that layout when assembling a verifier bundle.
 
-`io-gate.mjs` lives under `vendor/` rather than `gate-d/` because it is third-party code kept
-byte-identical: it loads `typescript` from the toolchain through `createRequire`, which the
-code-health module-graph audit (`research/code-health-402`, which scans `gate-d/`) counts as an
-unresolvable candidate-module load. Why not edit the copy to avoid `node:module`: then it would no
-longer be the code the corpus's own verifier runs. Why not exempt it inside the audit: that would
-weaken a repository-wide gate for one vendored file.
+External consumers pin a full commit and package verifier files from that commit with the
+toolchain versions in its lockfile. Keep private task corpora and study analysis in their owning
+repository. Historical imports came from Code Battle (CBATTLE-14, INFER-521).
 
-The telemetry port takes upstream's check-versus-edit semantics as they are (a command's mutation
-is ordered by its position relative to the checks in the same command). Why not keep this repo's
-earlier rule, which marked any command that both checks and edits as ambiguous: upstream's rule
-keeps more information and the two classifiers should converge on one definition.
+The telemetry parser is also a standalone CLI for a local pi transcript:
+
+```sh
+./node_modules/.bin/tsx scripts/pi-verification-telemetry.ts path/to/pi.ndjson
+```
+
+Its summary keeps the `gate-d-r3/verification-telemetry@1` fields and uses one token-based command
+classifier for both the runner and the CLI.

@@ -664,7 +664,21 @@ function loadHostMemoryAdmissionConfig(): HostMemoryAdmissionConfig {
     gpuUnattributedBaselineBytes: parseGpuUnattributedBaselineBytes(process.env["HOMESERVER_GPU_UNATTRIBUTED_BASELINE_GIB"]),
     gpuModelGttMinBytes: gttMin,
     ...(servingPci === undefined ? {} : { gpuServingPciAddress: servingPci }),
+    residencyGeneration: parseResidencyGeneration(process.env["HOMESERVER_HOST_MEMORY_RESIDENCY_GENERATION"]),
   };
+}
+
+let residencyGenerationWarned = false;
+
+/** `procfs` or `off`; anything else is ignored with one warning (and stays off). */
+export function parseResidencyGeneration(raw: string | undefined): "off" | "procfs" {
+  const value = raw?.trim().toLowerCase() ?? "";
+  if (value === "procfs") return "procfs";
+  if (value !== "" && value !== "off" && !residencyGenerationWarned) {
+    residencyGenerationWarned = true;
+    console.warn("[host-memory-admission] ignoring HOMESERVER_HOST_MEMORY_RESIDENCY_GENERATION: expected off or procfs");
+  }
+  return "off";
 }
 
 /** Parse `model=positive_integer,...`; malformed entries are ignored rather than weakening caps. */

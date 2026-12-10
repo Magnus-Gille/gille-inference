@@ -15,7 +15,9 @@
  */
 
 import { loadConfig } from "./config.js";
+import { isLoopbackOrigin, portFromRunningRow } from "./residency-generation.js";
 import { dispatchHoldingLease } from "./host-memory-admission.js";
+import { oneShotBody } from "./one-shot-body.js";
 import {
   assertModelKey,
   assertGpu,
@@ -92,7 +94,7 @@ interface LlamaSwapRunningEntry {
 }
 
 type RunningProbeResult =
-  | { ok: true; entries: LlamaSwapRunningEntry[] }
+  | { ok: true; entries: LlamaSwapRunningEntry[]; finalUrl: string }
   | { ok: false; status: number };
 
 function isRunningEntry(value: unknown): value is LlamaSwapRunningEntry {
@@ -121,11 +123,16 @@ async function fetchRunningProbe(origin: string, signal?: AbortSignal): Promise<
       "llama-swap GET /running returned a malformed snapshot",
     );
   }
-  return { ok: true, entries: running };
+  // The URL that actually answered, after any redirect (INFER-557 binds rows to local processes).
+  return { ok: true, entries: running, finalUrl: res.url };
 }
 
 /** Fetch /running; failures are unavailable, never an idle empty snapshot. */
 async function fetchRunning(origin: string, signal?: AbortSignal): Promise<LlamaSwapRunningEntry[]> {
+  return (await fetchRunningWithUrl(origin, signal)).entries;
+}
+
+async function fetchRunningWithUrl(origin: string, signal?: AbortSignal): Promise<{ entries: LlamaSwapRunningEntry[]; finalUrl: string }> {
   try {
     const probe = await fetchRunningProbe(origin, signal);
     if (!probe.ok) {
@@ -134,7 +141,7 @@ async function fetchRunning(origin: string, signal?: AbortSignal): Promise<Llama
         probe.status,
       );
     }
-    return probe.entries;
+    return { entries: probe.entries, finalUrl: probe.finalUrl };
   } catch (error) {
     if (error instanceof RunningSnapshotUnavailableError) throw error;
     throw new RunningSnapshotUnavailableError("llama-swap running-model observation unavailable");
@@ -196,14 +203,28 @@ export async function getRunningCmd(modelId: string): Promise<string | null> {
 }
 
 /** Return a sanitized read-only observation of all entries reported by /running. */
-export async function getRunningSnapshot(signal?: AbortSignal): Promise<RunningSnapshotEntry[]> {
+export async function getRunningSnapshot(
+  signal?: AbortSignal,
+  options: { withPorts?: boolean } = {},
+): Promise<RunningSnapshotEntry[]> {
   const origin = getOrigin();
-  const running = await fetchRunning(origin, signal);
-  return running.map(({ model, state, ttl }) => ({
-    model,
-    state,
-    ttlSeconds: typeof ttl === "number" ? ttl : null,
-  }));
+  const { entries: running, finalUrl } = await fetchRunningWithUrl(origin, signal);
+  // Both the configured origin and the URL that answered must be local: a redirect could hand back
+  // another host's snapshot (Codex round 3 on #564). An empty `url` (mocked fetch) is not local.
+  const withPorts = options.withPorts === true && isLoopbackOrigin(origin) && isLoopbackOrigin(finalUrl);
+  return running.map(({ model, state, ttl, proxy, cmd }) => {
+    // Host-memory admission alone asks for each row's upstream port, which binds the row to its
+    // process identity (INFER-557). Diagnostics keep the narrower model/state/TTL shape.
+    // Only a local llama-swap's rows name local processes: a remote /running's loopback proxy is
+    // that host's loopback (Codex round 2 on #564).
+    const port = withPorts ? portFromRunningRow({ proxy, cmd }) : null;
+    return {
+      model,
+      state,
+      ttlSeconds: typeof ttl === "number" ? ttl : null,
+      ...(port !== null ? { port } : {}),
+    };
+  });
 }
 
 /** Unload a model by key (POST /api/models/unload/:id), or unload all (POST /api/models/unload). */
@@ -289,19 +310,22 @@ export async function loadModel(
     try {
       // Hold the start lease until llama-swap answers (INFER-556): an HTTP answer or a proven
       // pre-send failure releases it; a timeout or reset keeps it to its deadline.
+      // One warm-up POST per lease: neither a redirect nor a 421 may replay it (Codex round 2 on
+      // #562, round 1 on #568).
+      const once = oneShotBody(JSON.stringify({
+        model: modelKey,
+        messages: [{ role: "user", content: "." }],
+        max_tokens: 1,
+      }));
       const res = await dispatchHoldingLease(lease ?? null, () => fetchWithTimeout(
         `${origin}/v1/chat/completions`,
         {
           method: "POST",
-          // One warm-up POST per lease: a redirect would replay it (Codex round 2 on #562).
           redirect: "manual",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            model: modelKey,
-            messages: [{ role: "user", content: "." }],
-            max_tokens: 1,
-          }),
-        },
+          headers: { "content-type": "application/json", "content-length": once.contentLength },
+          body: once.body,
+          duplex: "half",
+        } as RequestInit,
         timeoutMs
       ));
       const durationMs = Date.now() - start;

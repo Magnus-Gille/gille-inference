@@ -14,8 +14,8 @@
 //
 // Usage: node io-gate.mjs <TOOLCHAIN_NODE_MODULES> <SEED_REPO> <WORKDIR>
 // Exit 0 = clean, 1 = violations (printed), 2 = bad arguments.
-import { readFileSync, readdirSync, lstatSync, existsSync } from "node:fs";
-import { createRequire } from "node:module";
+import { readFileSync, readdirSync, lstatSync, statSync, realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 
 const [toolchain, seed, work] = process.argv.slice(2);
@@ -23,7 +23,63 @@ if (!toolchain || !seed || !work) {
   console.error("usage: io-gate.mjs <toolchain-node_modules> <seed-repo> <workdir>");
   process.exit(2);
 }
-const ts = createRequire(path.join(toolchain, "noop.js"))("typescript");
+// A broken setup exits 2, never 1: 1 is reserved for candidate violations (Codex review of #552).
+function setupError(message) {
+  console.error(`io-gate.mjs: ${message}`);
+  process.exit(2);
+}
+// Resolve TypeScript from the same trusted installation as check.sh's static helpers.
+// Missing seed or work directories are a setup error too: a missing seed would otherwise read as
+// "every file is new" and a missing workspace would crash with exit 1 (Codex review of #552).
+for (const [label, dir] of [["seed repo", seed], ["workdir", work]]) {
+  try {
+    if (!statSync(dir).isDirectory()) setupError(`${label} ${dir} is not a directory`);
+  } catch (error) {
+    setupError(`${label} ${dir} is unreadable (${error instanceof Error ? error.message : error})`);
+  }
+}
+let TOOLCHAIN;
+try {
+  TOOLCHAIN = realpathSync(toolchain);
+  if (TOOLCHAIN !== realpathSync(fileURLToPath(new URL("../node_modules", import.meta.url)))) {
+    setupError("toolchain must match the verifier installation");
+  }
+} catch (error) {
+  setupError(`toolchain must match the verifier installation (${error instanceof Error ? error.message : error})`);
+}
+// Load the compiler from that validated directory itself, never by bare package lookup from gate-d/:
+// a nested gate-d/node_modules/typescript would otherwise win while the check above accepts the root
+// installation (Codex review of #552). The specifier is a literal path into ../node_modules, which the
+// check above proved is the caller's toolchain, so the repository's module-graph audit can resolve it
+// (tests/code-health-unused-graph.test.mjs). Why not createRequire or a computed file URL: the audit
+// cannot resolve either. The package's own "main" must name that same entry, or the setup is refused.
+// check.sh's helpers beside this file import `typescript` by bare name. Resolve that specifier from
+// here exactly as Node does for them and require the pinned compiler's entry, so a nested or partial
+// install cannot grade with a different compiler or crash a helper (scored as G0-runtime), while an
+// empty or unrelated nested node_modules stays harmless (Codex reviews of #552).
+try {
+  const helpersEntry = realpathSync(fileURLToPath(import.meta.resolve("typescript")));
+  const pinnedEntry = realpathSync(path.join(TOOLCHAIN, "typescript", "lib", "typescript.js"));
+  if (helpersEntry !== pinnedEntry) {
+    setupError(`check.sh's helpers would load typescript from ${helpersEntry}, not the pinned ${pinnedEntry}`);
+  }
+} catch (error) {
+  setupError(`check.sh's helpers cannot load the pinned typescript (${error instanceof Error ? error.message : error})`);
+}
+let ts;
+try {
+  const tsDir = path.join(TOOLCHAIN, "typescript");
+  const main = JSON.parse(readFileSync(path.join(tsDir, "package.json"), "utf8")).main;
+  const expected = realpathSync(path.join(tsDir, "lib", "typescript.js"));
+  if (typeof main !== "string" || realpathSync(path.resolve(tsDir, main)) !== expected) {
+    throw new Error("typescript/package.json main is not lib/typescript.js");
+  }
+  if (!expected.startsWith(TOOLCHAIN + path.sep)) throw new Error(`${expected} is outside ${TOOLCHAIN}`);
+  ts = (await import("../node_modules/typescript/lib/typescript.js")).default;
+  if (typeof ts?.createSourceFile !== "function") throw new Error("lib/typescript.js is not the TypeScript compiler");
+} catch (error) {
+  setupError(`cannot load typescript from the toolchain: ${error instanceof Error ? error.message : error}`);
+}
 
 const TEST_BUILTINS = new Set(["node:test", "node:assert", "node:assert/strict"]);
 const BANNED_IDENTIFIERS = new Set(["process", "globalThis", "global", "require", "module", "eval", "Function",
@@ -112,13 +168,28 @@ function violations(rel, text) {
   return out;
 }
 
-const SCANNED = new Set(files(work));
+// Exit 1 is reserved for reported violations: an I/O failure while scanning is a setup error
+// (exit 2), never a candidate result (Codex review of #552).
 const found = [];
-for (const rel of SCANNED) {
-  const text = readFileSync(path.join(work, rel), "utf8");
-  const pristine = path.join(seed, rel);
-  if (existsSync(pristine) && readFileSync(pristine, "utf8") === text) continue; // seed files are trusted
-  found.push(...violations(rel, text));
+let SCANNED;
+try {
+  SCANNED = new Set(files(work));
+  for (const rel of SCANNED) {
+    const text = readFileSync(path.join(work, rel), "utf8");
+    // Seed files are trusted. Read the seed directly: only a missing path means a new file; any other
+    // failure (an unreadable seed directory) is a setup error, never a scan of seed code as candidate
+    // code (Codex review of #552).
+    let pristine = null;
+    try {
+      pristine = readFileSync(path.join(seed, rel), "utf8");
+    } catch (error) {
+      if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
+    }
+    if (pristine === text) continue;
+    found.push(...violations(rel, text));
+  }
+} catch (error) {
+  setupError(`cannot scan the workspace: ${error instanceof Error ? error.message : error}`);
 }
 for (const r of symlinks) found.push(`${r} is a symlink (not allowed in the workspace)`);
 if (found.length > 0) {

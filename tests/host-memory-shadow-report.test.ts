@@ -178,6 +178,20 @@ describe("shadow report", () => {
   });
 });
 
+describe("residency generation in the report", () => {
+  it("tallies generation statuses and decisions with unproven residents", () => {
+    const r = buildShadowReportFromText([
+      line({ creditGeneration: "changed", unprovenResidents: 1 }),
+      line({ creditGeneration: "proven", unprovenResidents: 0 }),
+      line({ creditGeneration: "free text" }),
+      line({}),
+    ].join("\n"));
+    expect(r.residencyGeneration).toEqual({ byStatus: { changed: 1, proven: 1 }, decisionsWithUnprovenResidents: 1 });
+    expect(renderShadowReport(r)).toContain("decisions with unproven residents: 1");
+    expect(renderShadowReport(r)).not.toContain("free text");
+  });
+});
+
 describe("BoundedLineSplitter", () => {
   function split(chunks: string[], cap: number) {
     const out: Array<[string, boolean]> = [];
