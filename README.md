@@ -187,6 +187,8 @@ See [`SECURITY.md`](./SECURITY.md),
   Conductor plus evidence-gated local execution is the steady state.
 - [`docs/adr-010-m5-host-security-ownership.md`](./docs/adr-010-m5-host-security-ownership.md) — this
   project owns M5 host security; every change on the box goes through an `INFER` ticket.
+- [`docs/adr-011-guided-operator-procedures.md`](./docs/adr-011-guided-operator-procedures.md) —
+  owner-run M5 operator work as guided procedures (`npm run op`), with short-lived keys nobody sees.
 - [`docs/hugin-role-validation.md`](./docs/hugin-role-validation.md) — dated trial that decides
   whether Hugin's implementation earns its maintenance surface.
 - [`docs/gateway-api-contract.md`](./docs/gateway-api-contract.md) — concrete gateway surfaces.

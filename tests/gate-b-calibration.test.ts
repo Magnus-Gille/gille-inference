@@ -27,6 +27,10 @@ import {
   parseRunning,
   residentToRestore,
   windowTtlSeconds,
+  checkKey,
+  keyCheckProblems,
+  readMaintenanceKey,
+  selfRevoke,
 } from "../scripts/gate-b-calibration.js";
 
 const GIB = 1024 ** 3;
@@ -517,5 +521,47 @@ describe("gate B CLI helpers", () => {
 
   it("the summary distinguishes success from a run that never started", () => {
     expect(gateBStatusLine(null, "x")).toBe("The calibration did not start: x.");
+  });
+});
+
+describe("gate B key delivery (INFER-577)", () => {
+  const KEY = "hs_owner_abcdefghijklmnopqrstuvwxyz0123456789";
+
+  it("prefers the systemd credential over the environment", () => {
+    const read = (p: string): string => {
+      if (p === "/run/credentials/u/maintenance-key") return `${KEY}\n`;
+      throw new Error("ENOENT");
+    };
+    expect(readMaintenanceKey({ CREDENTIALS_DIRECTORY: "/run/credentials/u", M5_MAINTENANCE_KEY: "other" }, read)).toBe(KEY);
+    expect(readMaintenanceKey({ CREDENTIALS_DIRECTORY: "/run/credentials/none", M5_MAINTENANCE_KEY: "fallback" }, read)).toBe("fallback");
+    expect(readMaintenanceKey({}, read)).toBe("");
+  });
+
+  function respond(status: number, body: unknown): typeof fetch {
+    return (async () => new Response(JSON.stringify(body), { status })) as unknown as typeof fetch;
+  }
+
+  it("--check-key names agent scope, rejection and an active window", async () => {
+    const origin = "http://127.0.0.1:8080";
+    expect(keyCheckProblems(await checkKey(origin, KEY, respond(403, { error: {} })))).toEqual(["the key is not admin scope (HTTP 403)"]);
+    expect(keyCheckProblems(await checkKey(origin, KEY, respond(401, { error: {} })))).toEqual(["the key was rejected (HTTP 401)"]);
+    expect(keyCheckProblems(await checkKey(origin, KEY, respond(200, { active: true })))).toEqual(["a maintenance window is already active"]);
+    expect(keyCheckProblems(await checkKey(origin, KEY, respond(200, { active: false, evidence: null })))).toEqual([]);
+    const empty = await checkKey(origin, "", respond(200, { active: false }));
+    expect(empty.httpStatus).toBeNull();
+    expect(keyCheckProblems(empty)[0]).toMatch(/key missing or malformed/);
+  });
+
+  it("revokes only its own op-gate-b alias, over HTTP", async () => {
+    const calls: string[] = [];
+    const fetchImpl = (async (url: string, init: RequestInit) => {
+      calls.push(`${init.method} ${url}`);
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch;
+    expect(await selfRevoke("http://127.0.0.1:8080", KEY, "op-gate-b-20261211t020000z-k1", fetchImpl)).toBe(true);
+    expect(calls).toEqual(["DELETE http://127.0.0.1:8080/admin/keys/op-gate-b-20261211t020000z-k1"]);
+    expect(await selfRevoke("http://127.0.0.1:8080", KEY, "cloud-claude", fetchImpl)).toBe(false);
+    expect(await selfRevoke("http://127.0.0.1:8080", KEY, undefined, fetchImpl)).toBe(false);
+    expect(calls).toHaveLength(1);
   });
 });

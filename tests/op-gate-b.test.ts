@@ -1,0 +1,314 @@
+import { describe, expect, it } from "vitest";
+
+import { Engine, type Action } from "../src/homeserver/op/engine.js";
+import { childEnvironment } from "../src/homeserver/op/host.js";
+import { safeValue } from "../src/homeserver/op/journal.js";
+import { keysCommand } from "../src/homeserver/op/keys-command.js";
+import { createGateBProcedure, KEY_TTL_SECONDS, listenerPids, RUNTIME_MAX_SECONDS, WINDOW_SECONDS } from "../src/homeserver/op/procedures/gate-b.js";
+import { listRuns } from "../src/homeserver/op/state.js";
+import { startArgv } from "../src/homeserver/op/systemd.js";
+import { CANARY, FakeM5, InjectedCrash, NODE, REPO } from "./op-fake-host.js";
+
+function engine(host: FakeM5): Engine {
+  return new Engine(createGateBProcedure(), { host, repo: REPO, node: NODE, pollMs: 1_000, progressMs: 60_000 });
+}
+
+async function act(host: FakeM5, action: Action): Promise<number> {
+  return engine(host).dispatch(action);
+}
+
+function errorCode(host: FakeM5): string | null {
+  const line = [...host.out].reverse().find((l) => l.startsWith("FEL "));
+  return line === undefined ? null : line.slice(4).split(":")[0]!;
+}
+
+function startedUnit(host: FakeM5): string {
+  return [...host.units.keys()][0]!;
+}
+
+function expectClean(host: FakeM5): void {
+  expect(host.activeKeys()).toEqual([]);
+  expect(host.activeUnits()).toEqual([]);
+  expect(host.keyFiles.size).toBe(0);
+  expect(host.runDirs.size).toBe(0);
+  expect(host.windowActive).toBe(false);
+}
+
+function expectNoCanary(host: FakeM5): void {
+  expect(host.everythingVisible()).not.toContain("CANARY");
+}
+
+describe("op gate-b happy path", () => {
+  it("goes from clean checkout to a started unit with one confirmation, then finishes and revokes", async () => {
+    const host = new FakeM5();
+    expect(await act(host, "run")).toBe(0);
+    const unit = startedUnit(host);
+    expect(unit).toMatch(/^gate-b-20261211t020000z\.service$/);
+    // The key reached the unit only through LoadCredential, and the source file is gone.
+    const argv = host.units.get(unit)!.argv;
+    expect(argv).toContain(`LoadCredential=maintenance-key:/run/m5-op/gate-b-20261211t020000z/maintenance-key`);
+    expect(argv.join(" ")).not.toMatch(/M5_MAINTENANCE_KEY|hs_owner_/);
+    expect(host.keyFiles.size).toBe(0);
+    expect(host.activeKeys()).toHaveLength(1);
+    const key = host.keys.get(host.activeKeys()[0]!)!;
+    expect(key.scope).toBe("admin");
+    // Lifetimes: runtime < window end < key expiry with margin.
+    const windowEnd = Date.parse(argv[argv.indexOf("--window-end") + 1]!);
+    expect(windowEnd - host.t).toBe(WINDOW_SECONDS * 1000);
+    expect(argv).toContain(`RuntimeMaxSec=${RUNTIME_MAX_SECONDS}`);
+    expect(RUNTIME_MAX_SECONDS * 1000).toBeLessThan(windowEnd - host.t);
+    expect(Date.parse(key.expiresAt)).toBeGreaterThan(windowEnd + 16 * 60_000);
+    expect(host.sudo).toBe(false); // sudo -k at the end
+    expect(host.sudoValidations).toBe(1);
+    expect(host.out.join("\n")).toContain("npm run op -- gate-b finish");
+
+    expect(await act(host, "status")).toBe(0);
+    expect(host.out.join("\n")).toContain("step 1/30");
+
+    host.onSleep = () => { if (host.units.get(unit)!.activeState === "active") host.completeRunner(unit, { selfRevoke: false }); };
+    host.out = [];
+    expect(await act(host, "finish")).toBe(0);
+    const text = host.out.join("\n");
+    expect(text).toContain("| gpt-oss-120b | 5 |");
+    expect(text).toContain("OK  llama-swap kör nu qwen3-30b-instruct");
+    expectClean(host);
+    expect(listRuns(host, "gate-b")[0]!.phase).toBe("finished");
+    expectNoCanary(host);
+  });
+
+  it("plan changes nothing and lists every root command", async () => {
+    const host = new FakeM5();
+    expect(await act(host, "plan")).toBe(0);
+    expect(host.rootCommands).toEqual([]);
+    expect(host.sudoValidations).toBe(0);
+    const text = host.out.join("\n");
+    for (const cmd of ["grep -E", "sha256sum", "ss -ltnpH", "mint", "systemd-run --unit=<körning>-dryrun", "remove-key", "revoke"]) expect(text).toContain(cmd);
+    expect(listRuns(host, "gate-b")).toEqual([]);
+  });
+
+  it("finish accepts a run whose key already revoked itself", async () => {
+    const host = new FakeM5();
+    await act(host, "run");
+    host.completeRunner(startedUnit(host));
+    expect(host.revokedBySelf).toBe(true);
+    expect(await act(host, "finish")).toBe(0);
+    expect(host.out.join("\n")).toContain("enheten återkallade sin egen");
+    expectClean(host);
+  });
+});
+
+describe("op gate-b named failures from 2026-12-10", () => {
+  it("an agent-scope key is KEY_AGENT_SCOPE and starts nothing", async () => {
+    const host = new FakeM5();
+    host.mintMode = "agent-scope";
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("KEY_AGENT_SCOPE");
+    expect(host.units.size).toBe(0);
+    expect(await act(host, "abort")).toBe(0);
+    expectClean(host);
+  });
+
+  it("MainPID=0 is GATEWAY_NO_PID before sudo", async () => {
+    const host = new FakeM5();
+    host.gatewayPid = 0;
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("GATEWAY_NO_PID");
+    expect(host.sudoValidations).toBe(0);
+  });
+
+  it("a CHDIR mint failure is KEY_MINT_CHDIR and leaves no key", async () => {
+    const host = new FakeM5();
+    host.mintMode = "chdir";
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("KEY_MINT_CHDIR");
+    expect(host.activeKeys()).toEqual([]);
+  });
+
+  it("an empty or ambiguous mint output is KEY_OUTPUT_INVALID and the alias is revoked", async () => {
+    const host = new FakeM5();
+    host.mintMode = "invalid";
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("KEY_OUTPUT_INVALID");
+    expect(host.activeKeys()).toEqual([]);
+  });
+
+  it("children never get a pager or a TERM without terminfo", () => {
+    const env = childEnvironment({ TERM: "xterm-ghostty", PATH: "/usr/bin", SECRET: "x" }, () => false);
+    expect(env["TERM"]).toBe("xterm-256color");
+    expect(env["SYSTEMD_PAGER"]).toBe("cat");
+    expect(env["PAGER"]).toBe("cat");
+    expect(env["SECRET"]).toBeUndefined();
+    expect(childEnvironment({ TERM: "xterm-256color" }, () => true)["TERM"]).toBe("xterm-256color");
+  });
+
+  it("no confirmation in a terminal starts nothing", async () => {
+    const host = new FakeM5();
+    host.answer = null;
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("CONFIRM_REQUIRED");
+    host.answer = "ja";
+    host.out = [];
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("NOT_CONFIRMED");
+    expect(host.units.size).toBe(0);
+    // The second attempt reused the first key instead of minting another.
+    expect(host.keys.size).toBe(1);
+  });
+
+  it("refuses a different checkout sha on resume", async () => {
+    const host = new FakeM5();
+    host.answer = "nej";
+    await act(host, "run");
+    const state = listRuns(host, "gate-b")[0]!;
+    state.sha = "d".repeat(40);
+    host.writePrivate(`/home/magnus/m5-op/runs/${state.runId}/state.json`, JSON.stringify(state));
+    host.answer = "gate-b";
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("SHA_CHANGED");
+  });
+
+  it("never starts a unit twice", async () => {
+    const host = new FakeM5();
+    await act(host, "run");
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("UNIT_EXISTS");
+    expect(host.units.size).toBe(1);
+  });
+
+  it("re-mints after a reboot cleared /run and revokes the old alias", async () => {
+    const host = new FakeM5();
+    host.answer = "nej";
+    await act(host, "run");
+    const first = host.activeKeys()[0]!;
+    host.reboot();
+    host.answer = "gate-b";
+    expect(await act(host, "run")).toBe(0);
+    expect(host.keys.get(first)!.status).toBe("revoked");
+    expect(host.activeKeys()).toHaveLength(1);
+    expect(host.activeKeys()[0]).toMatch(/-k2$/);
+  });
+
+  it("re-mints when the key would expire before the unit could finish", async () => {
+    const host = new FakeM5();
+    host.answer = "nej";
+    await act(host, "run");
+    host.t += (KEY_TTL_SECONDS - 3 * 3600) * 1000; // less than runtime + stop + margin left
+    host.answer = "gate-b";
+    expect(await act(host, "run")).toBe(0);
+    expect(host.activeKeys()[0]).toMatch(/-k2$/);
+  });
+
+  it("a held window is reported and finish keeps the key for abort", async () => {
+    const host = new FakeM5();
+    await act(host, "run");
+    host.completeRunner(startedUnit(host), { clean: false });
+    host.windowActive = true;
+    expect(await act(host, "finish")).toBe(1);
+    expect(errorCode(host)).toBe("FINISH_NOT_VERIFIED");
+    expect(host.activeKeys()).toHaveLength(1);
+    host.out = [];
+    expect(await act(host, "abort")).toBe(0);
+    expect(host.out.join("\n")).toContain("Servern släpper det själv vid sin TTL");
+    expect(host.activeKeys()).toEqual([]);
+  });
+
+  it("a second invocation while one holds the lock is LOCKED", async () => {
+    const host = new FakeM5();
+    host.tryLock("/home/magnus/m5-op/lock");
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("LOCKED");
+  });
+});
+
+describe("op gate-b crash injection", () => {
+  // Count the host calls of a full run so every step can be interrupted.
+  async function callsOfFullRun(): Promise<number> {
+    const host = new FakeM5();
+    await act(host, "run");
+    return host.calls;
+  }
+
+  it("an interruption at any step followed by abort leaves no key, unit, window or /run file", async () => {
+    const total = await callsOfFullRun();
+    expect(total).toBeGreaterThan(20);
+    for (let n = 1; n <= total; n += 1) {
+      const host = new FakeM5();
+      host.crashAt = n;
+      await act(host, "run").catch((e: unknown) => { if (!(e instanceof InjectedCrash)) throw e; });
+      host.crashAt = null;
+      host.locks.clear(); // a killed process leaves a stale lock; the real lock detects the dead pid
+      expect(await act(host, "abort"), `abort after crash at ${n}`).toBe(0);
+      expect(host.activeKeys(), `keys after crash at ${n}`).toEqual([]);
+      expect(host.activeUnits(), `units after crash at ${n}`).toEqual([]);
+      expect(host.keyFiles.size, `key files after crash at ${n}`).toBe(0);
+      expect(host.windowActive, `window after crash at ${n}`).toBe(false);
+      expectNoCanary(host);
+    }
+  });
+
+  it("an interruption at any step followed by run and finish also ends clean", async () => {
+    const total = await callsOfFullRun();
+    for (let n = 1; n <= total; n += 1) {
+      const host = new FakeM5();
+      host.crashAt = n;
+      await act(host, "run");
+      host.crashAt = null;
+      host.locks.clear();
+      host.out = [];
+      const again = await act(host, "run");
+      if (again !== 0) expect(errorCode(host), `rerun after crash at ${n}`).toBe("UNIT_EXISTS");
+      const unit = [...host.units.keys()][0];
+      if (unit !== undefined && host.units.get(unit)!.activeState === "active") host.completeRunner(unit);
+      if (unit === undefined) {
+        // Crashed after the start intent but before the unit existed: only abort is allowed.
+        expect(await act(host, "abort")).toBe(0);
+      } else {
+        expect(await act(host, "finish"), `finish after crash at ${n}`).toBe(0);
+      }
+      expectClean(host);
+    }
+  });
+});
+
+describe("op building blocks", () => {
+  it("safeValue refuses key-shaped values but keeps digests", () => {
+    expect(safeValue(CANARY)).toBe("[ej visad]");
+    expect(safeValue("a".repeat(40))).toBe("a".repeat(40));
+    expect(safeValue("c".repeat(64))).toBe("c".repeat(64));
+    expect(safeValue("abcDEF0123456789abcDEF0123456789abcDEF")).toBe("[ej visad]");
+    expect(safeValue("line\nbreak")).toBe("[ej visad]");
+    expect(safeValue("op-gate-b-20261211t020000z-k1")).toBe("op-gate-b-20261211t020000z-k1");
+  });
+
+  it("finds listener pids for loopback, wildcard and tailnet origins", () => {
+    const ss = [
+      'LISTEN 0 511 100.76.72.59:8080 0.0.0.0:* users:(("node",pid=11,fd=20))',
+      'LISTEN 0 511 0.0.0.0:8091 0.0.0.0:* users:(("llama-swap",pid=22,fd=3))',
+      'LISTEN 0 511 127.0.0.1:9090 0.0.0.0:* users:(("x",pid=33,fd=3))',
+    ].join("\n");
+    expect(listenerPids(ss, "http://100.76.72.59:8080")).toEqual([11]);
+    expect(listenerPids(ss, "http://127.0.0.1:8080")).toEqual([]);
+    expect(listenerPids(ss, "http://127.0.0.1:8091")).toEqual([22]);
+  });
+
+  it("refuses unsafe unit environment values", () => {
+    expect(() => startArgv({ name: "x", uid: "magnus", workingDirectory: "/r", environment: { A: "a b" }, properties: [], credentials: [], command: ["node"] })).toThrow();
+  });
+
+  it("keys sweep revokes only op keys without an open run", async () => {
+    const host = new FakeM5();
+    host.answer = "nej";
+    await act(host, "run"); // open run with one key
+    host.keys.set("op-gate-b-20261201t000000z-k1", { scope: "admin", status: "active", expiresAt: new Date(host.t + 3_600_000).toISOString(), secret: `${CANARY}old` });
+    host.runDirs.add("gate-b-20261201t000000z");
+    host.out = [];
+    expect(await keysCommand(host, [createGateBProcedure()], false)).toBe(0);
+    expect(host.out.join("\n")).toContain("op-gate-b-20261201t000000z-k1");
+    expect(host.out.join("\n")).not.toContain("cloud-claude");
+    expect(await keysCommand(host, [createGateBProcedure()], true)).toBe(0);
+    expect(host.keys.get("op-gate-b-20261201t000000z-k1")!.status).toBe("revoked");
+    expect(host.activeKeys()).toHaveLength(1);
+    expect(host.runDirs.has("gate-b-20261201t000000z")).toBe(false);
+    expectNoCanary(host);
+  });
+});

@@ -747,3 +747,41 @@ export function parseHostSample(t: number, meminfo: string, psi: string | null, 
     oomKill: oom === null ? null : Number(oom[1]),
   };
 }
+
+// Helpers shared by scripts/gate-b-calibration.ts and the INFER-577 operator tool.
+
+/**
+ * The gateway origin is the gateway's own configured listener (HOMESERVER_HOST/HOMESERVER_PORT in
+ * the owner snapshot; the gateway defaults to 127.0.0.1:8080). Only loopback or a Tailscale
+ * (100.64.0.0/10) IPv4 literal is accepted, so the maintenance key never leaves the box's own
+ * listeners. A wildcard bind is reached over loopback.
+ */
+export function gatewayOriginFromEnv(envText: string): string {
+  const rawHost = envFileValue(envText, "HOMESERVER_HOST") ?? "127.0.0.1";
+  const host = rawHost === "0.0.0.0" || rawHost === "::" ? "127.0.0.1" : rawHost;
+  const port = envFileValue(envText, "HOMESERVER_PORT") ?? "8080";
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  const octets = m === null ? null : m.slice(1).map(Number);
+  const loopback = host === "127.0.0.1";
+  const tailnet = octets !== null && octets.every((o) => o <= 255) && octets[0] === 100 && octets[1]! >= 64 && octets[1]! <= 127;
+  if (!loopback && !tailnet) throw new Error("HOMESERVER_HOST in the snapshot is not loopback or a Tailscale address");
+  if (!/^[0-9]{2,5}$/.test(port) || Number(port) > 65_535) throw new Error("HOMESERVER_PORT in the snapshot is not a port");
+  return `http://${host}:${port}`;
+}
+
+/** Value of one KEY=value line in an env file; quotes are stripped. */
+export function envFileValue(text: string, key: string): string | undefined {
+  const m = new RegExp(`^\\s*(?:export\\s+)?${key}=(.*)$`, "m").exec(text);
+  if (m === null) return undefined;
+  return m[1]!.trim().replace(/^(['"])(.*)\1$/, "$2");
+}
+
+export function parseRunning(body: unknown): Array<{ model: string; state: string }> {
+  const rows = (body as { running?: unknown } | null)?.running;
+  if (!Array.isArray(rows)) throw new Error("malformed llama-swap /running response");
+  return rows.map((row) => {
+    const r = row as { model?: unknown; state?: unknown };
+    if (typeof r.model !== "string" || typeof r.state !== "string") throw new Error("malformed llama-swap /running row");
+    return { model: r.model, state: r.state };
+  });
+}

@@ -59,76 +59,42 @@ a fresh `~/gate-b/runs/<start time>/` per attempt (mode 0700/0600): `plan.json`,
 Deviation from the envelope text: the watch runs inside the `gate-b-` unit instead of a separate
 `gate-b-sampler-<date>` unit. It reads the same files at the same rate.
 
-## Before the window (owner, on m5)
+## Run it (owner, on m5)
 
-The scheduled identity is `magnus`; the live llama-swap config and gateway env are readable only
-by their service groups, and the gateway env holds secrets. Give the runner a sanitized snapshot
-instead of access to those files:
-
-```bash
-cd ~/repos/gille-inference
-git fetch origin && git checkout --detach <merged-sha> && npm ci
-install -d -m 700 ~/gate-b
-sudo grep -E '^  "[^"]+":[[:space:]]*$' /etc/gille-inference/llama-swap/config.yaml > ~/gate-b/roster.yaml
-sudo grep -E '^(HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB|HOMESERVER_GPU_SERVING_PCI_ADDRESS|HOMESERVER_HOST|HOMESERVER_PORT)=' \
-  /etc/gille-inference/gateway/gateway.env > ~/gate-b/gateway-inputs.env
-sudo sha256sum /etc/gille-inference/llama-swap/config.yaml > ~/gate-b/roster.sha256
-chmod 600 ~/gate-b/roster.yaml ~/gate-b/gateway-inputs.env ~/gate-b/roster.sha256
-# The gateway listener the runner will use must be the gateway's own (expect home-gateway's node):
-sudo ss -ltnp | grep -E ':(8080|8091)\b'
-# The maintenance key comes from the approved private operator credential source; never argv.
-# It must have admin scope (an owner key with only the default agent scope cannot open the window).
-install -m 600 /dev/null ~/.gille-gate-b.env   # then add: M5_MAINTENANCE_KEY=...
-```
-
-Dry run under the exact scheduled identity and environment (no backend request):
+Gate B runs through the guided operator tool ([ADR-011](./adr-011-guided-operator-procedures.md),
+INFER-577). It verifies the checkout, checks the host, writes the sanitized snapshot to `~/gate-b/`
+itself, mints a short-lived admin key that is never shown (root writes it to `/run/m5-op/`, systemd
+hands it to the unit with `LoadCredential=`), dry-runs the runner in the unit's exact environment
+with `--check-key`, and starts the unit after you type `gate-b`. Run everything as `magnus` in
+`~/repos/gille-inference`:
 
 ```bash
-sudo systemd-run --uid=magnus --gid=magnus --pipe --wait --collect \
-  -p WorkingDirectory=/home/magnus/repos/gille-inference \
-  -p Environment=PATH="$(dirname "$(command -v node)"):/usr/local/bin:/usr/bin:/bin" \
-  -p Environment=HOME=/home/magnus \
-  -p Environment=LLAMASWAP_CONFIG=/home/magnus/gate-b/roster.yaml \
-  -p Environment=GATE_B_GATEWAY_ENV=/home/magnus/gate-b/gateway-inputs.env \
-  "$(command -v node)" --import tsx scripts/gate-b-calibration.ts --dry-run
+npm run op -- gate-b plan      # what will happen, every sudo command and why; changes nothing
+npm run op -- gate-b run       # checks, sudo once, dry run, type gate-b, start
+npm run op -- gate-b status    # unit state and the runner's own journal lines, no pager
+npm run op -- gate-b finish    # waits for exit, verifies window and resident, revokes the key,
+                               # prints the summary table for INFER-352
+npm run op -- gate-b abort     # from any state: graceful stop, report, revoke, clean /run
 ```
 
-It must show `"backendRequests": 0`, `"ready": true`, the `gatewayOrigin` that `ss` showed
-for the gateway, the expected roster, at most 39 loads, every
-protected unit active, and the live release. If a protected unit name differs on the box, pass
-`--protected <unit>` for each unit (same flags in the scheduled command).
+If the checkout is not a clean, merged commit with matching `node_modules`, `run` refuses and
+prints the two commands to fix it. Every failure prints a code, what it means and what to do next.
+A run that stopped on a safety rule still needs a new owner confirmation before any retry.
 
-## Schedule (owner, on m5)
+Timeline from the moment you confirm: the window ends at most 3 hours later (the runner's TTL
+expires 2 minutes before that), `RuntimeMaxSec` is 2 h 57 min, `TimeoutStopSec=16min` covers the
+recovery after a stop, and the key is valid for at least 3 h 28 min more, so it outlives the window
+and every recovery path. The dry run shows the exact Swedish times.
 
-```bash
-sudo systemd-run --unit=gate-b-20261210 --uid=magnus --gid=magnus \
-  --on-calendar='2026-12-10 03:00:00 Europe/Stockholm' --timer-property=AccuracySec=1s \
-  -p RuntimeMaxSec=3h -p TimeoutStopSec=16min -p KillMode=mixed -p NoNewPrivileges=yes \
-  -p EnvironmentFile=/home/magnus/.gille-gate-b.env \
-  -p WorkingDirectory=/home/magnus/repos/gille-inference \
-  -p Environment=PATH="$(dirname "$(command -v node)"):/usr/local/bin:/usr/bin:/bin" \
-  -p Environment=HOME=/home/magnus \
-  -p Environment=LLAMASWAP_CONFIG=/home/magnus/gate-b/roster.yaml \
-  -p Environment=GATE_B_GATEWAY_ENV=/home/magnus/gate-b/gateway-inputs.env \
-  "$(command -v node)" --import tsx scripts/gate-b-calibration.ts --window-end 2026-12-10T05:00:00Z
-systemctl list-timers 'gate-b-*'
-```
+## Manual fallback
 
-Timeline: start 03:00; work stops by about 05:43, recovery finishes by about 05:57 and the window
-expires at 05:58 at the latest (Swedish time). `RuntimeMaxSec=3h` is only a backstop; by then the
-recovery deadline has passed, so the runner exits promptly. `TimeoutStopSec=16min` covers the
-bounded recovery (unload 5 min + restore 8 min + checks) after a manual stop. Node is the unit's
-main process, so SIGTERM reaches the runner's handler directly. Follow with
-`journalctl -u gate-b-20261210 -f`.
-
-To cancel before it starts: `sudo systemctl stop gate-b-20261210.timer`. To stop a running
-calibration: `sudo systemctl stop gate-b-20261210.service` (SIGTERM; the runner unloads, restores
-and closes the window within the stop grace; the server TTL is the backstop).
+The runner still accepts `M5_MAINTENANCE_KEY` in its environment and can be started by hand with
+`systemd-run` as before (see the git history of this file before INFER-577). Use that only when
+the tool itself is broken, and file an INFER ticket first. The tool's unit properties and
+environment are listed by `npm run op -- gate-b plan`.
 
 ## After
 
-`journalctl -u gate-b-20261210`, then `summary.md` and `receipt.json` in the newest
-`~/gate-b/runs/` directory. A run that
-stopped on a safety rule needs a new owner confirmation before any retry. Check that
-`GET /admin/maintenance/window` reports inactive (or wait for the TTL if the window was held) and
-that the pre-window resident is back.
+`npm run op -- gate-b finish` prints `summary.md`; raw data stays under
+`~/gate-b/runs/<run-id>/<start time>/` (`receipt.json`, `samples.jsonl`, `plan.json`,
+`window.json`). The tool's own receipt for an agent is `~/m5-op/runs/<run-id>/receipt.md`.

@@ -1,0 +1,476 @@
+/**
+ * Generic lifecycle of a guided operator procedure (INFER-577, ADR-011).
+ *
+ *   plan    read-only: every step and every root command with its reason
+ *   run     verify checkout → preflight → sudo → prepare → key → dry run → confirm → start
+ *   status  unit state and allow-listed journal lines, no pager
+ *   stop    graceful stop of the running unit (SIGTERM; the unit restores on its own)
+ *   finish  wait for exit → procedure verifies end state → revoke keys → clean /run
+ *   abort   from any state: stop gracefully, report, revoke every key of the procedure, clean
+ *
+ * Resumption derives the situation from systemd, the key inventory and the key file; preflight,
+ * dry run and confirmation always run again. A unit that was ever started is never started again.
+ */
+import { join } from "node:path";
+
+import { verifyCheckout } from "./checkout.js";
+import { COMMON_ERRORS, OpError, describeError, type ErrorEntry } from "./errors.js";
+import type { OpHost } from "./host.js";
+import { Journal, swedishTime, v } from "./journal.js";
+import { KeyBroker, credentialPath, runOfAlias } from "./keys.js";
+import type { Procedure, ProcedureContext } from "./procedure.js";
+import { ROOT_COMMAND_DISPLAY } from "./root-script.js";
+import {
+  listRuns,
+  lockPath,
+  newRunId,
+  openRun,
+  recordIntent,
+  runDir,
+  saveState,
+  type RunState,
+} from "./state.js";
+import { dryRunArgv, journalLines, requireTransientCredentials, showUnit, startArgv, timespanSeconds } from "./systemd.js";
+
+export interface EngineOptions {
+  host: OpHost;
+  repo: string;
+  node: string;
+  runRoot?: string;
+  /** Poll interval while waiting for a unit (ms). */
+  pollMs?: number;
+  /** Progress line interval while waiting in `finish` (ms). */
+  progressMs?: number;
+}
+
+export const ACTIONS = ["plan", "run", "status", "stop", "finish", "abort"] as const;
+export type Action = (typeof ACTIONS)[number];
+
+export class Engine {
+  readonly host: OpHost;
+  readonly journal: Journal;
+  readonly keys: KeyBroker;
+  private readonly pollMs: number;
+  private readonly progressMs: number;
+
+  constructor(
+    private readonly proc: Procedure,
+    private readonly options: EngineOptions,
+  ) {
+    this.host = options.host;
+    this.journal = new Journal(options.host);
+    this.keys = new KeyBroker(options.host, options.runRoot ?? "/run/m5-op");
+    this.pollMs = options.pollMs ?? 2_000;
+    this.progressMs = options.progressMs ?? 5 * 60_000;
+  }
+
+  get catalog(): Readonly<Record<string, ErrorEntry>> {
+    return { ...COMMON_ERRORS, ...this.proc.errors };
+  }
+
+  private say(line: string): void {
+    this.journal.say(line);
+  }
+
+  private context(state: RunState): ProcedureContext {
+    return {
+      host: this.host,
+      journal: this.journal,
+      keys: this.keys,
+      state,
+      repo: this.options.repo,
+      node: this.options.node,
+      credentialPath: this.proc.key === null ? null : credentialPath(this.keys.runRoot, state.runId, this.proc.key.credential),
+    };
+  }
+
+  private attach(state: RunState): void {
+    this.journal.attach(join(runDir(this.host, state.runId), "journal.jsonl"));
+  }
+
+  /** Runs one action and returns the process exit code. Errors are printed from the catalog. */
+  async dispatch(action: Action): Promise<number> {
+    try {
+      switch (action) {
+        case "plan": await this.plan(); break;
+        case "run": await this.locked(() => this.run()); break;
+        case "status": await this.status(); break;
+        case "stop": await this.locked(() => this.stop()); break;
+        case "finish": await this.locked(() => this.finish()); break;
+        case "abort": await this.locked(() => this.abort()); break;
+      }
+      return 0;
+    } catch (error) {
+      const op = error instanceof OpError ? error : new OpError("INTERNAL", [v(error instanceof Error ? error.name : "fel")]);
+      this.journal.event("error", { procedure: this.proc.name, code: op.code });
+      this.say("");
+      for (const line of describeError(this.catalog, op)) this.say(line);
+      return 1;
+    } finally {
+      try {
+        this.writeReceipt();
+      } catch {
+        // The receipt is a convenience; never let it mask the real outcome.
+      }
+    }
+  }
+
+  private async locked(fn: () => Promise<void>): Promise<void> {
+    const path = lockPath(this.host);
+    if (!this.host.tryLock(path)) throw new OpError("LOCKED");
+    try {
+      await fn();
+    } finally {
+      this.host.unlock(path);
+    }
+  }
+
+  private async withSudo<T>(fn: () => Promise<T>): Promise<T> {
+    this.say("");
+    this.say("Nu behövs sudo. Som root körs bara systembinärer (systemctl, systemd-run, nsenter, install, grep, sha256sum, ss, rm).");
+    if (!(await this.host.sudoValidate())) throw new OpError("SUDO_DENIED");
+    try {
+      return await fn();
+    } finally {
+      await this.host.sudoForget();
+    }
+  }
+
+  // ── plan ────────────────────────────────────────────────────────────────────────────────
+
+  async plan(): Promise<void> {
+    this.say(`${this.proc.title}: plan (ändrar ingenting)`);
+    this.say("");
+    const steps = this.proc.planSteps({ host: this.host, repo: this.options.repo });
+    steps.forEach((step, i) => {
+      this.say(`${i + 1}. ${step.title}`);
+      this.say(`   Varför: ${step.why}`);
+      for (const cmd of step.root ?? []) this.say(`   sudo: ${cmd}`);
+    });
+    this.say("");
+    this.say("Rotskriptet (/bin/sh -s via sudo) har dessa operationer:");
+    for (const line of ROOT_COMMAND_DISPLAY) this.say(`   ${line}`);
+    this.say("");
+    const open = openRun(this.host, this.proc.name);
+    this.say(open === null ? "Ingen pågående körning." : `Pågående körning: ${v(open.runId)} (${v(open.phase)}).`);
+    this.say(`Nästa steg: npm run op -- ${this.proc.name} run`);
+  }
+
+  // ── run ─────────────────────────────────────────────────────────────────────────────────
+
+  async run(): Promise<void> {
+    const { sha } = await verifyCheckout(this.host, this.options.repo);
+    let state = openRun(this.host, this.proc.name);
+    if (state === null) {
+      state = {
+        version: 1,
+        procedure: this.proc.name,
+        runId: newRunId(this.proc.name, this.host.now()),
+        createdAt: new Date(this.host.now()).toISOString(),
+        sha,
+        phase: "created",
+        keyGeneration: 0,
+        keyAlias: null,
+        keyExpiresAt: null,
+        startIntentAt: null,
+        startedAt: null,
+        data: {},
+        intents: [],
+      };
+      saveState(this.host, state);
+    }
+    this.attach(state);
+    this.journal.event("run", { procedure: this.proc.name, runId: state.runId, sha });
+    this.say(`${this.proc.title}: körning ${v(state.runId)}`);
+    if (state.sha !== sha) throw new OpError("SHA_CHANGED", [`körningen: ${v(state.sha.slice(0, 12))}`, `utcheckad: ${v(sha.slice(0, 12))}`]);
+    const unit = await showUnit(this.host, `${state.runId}.service`);
+    if (state.startIntentAt !== null || state.phase === "started" || unit.exists) {
+      throw new OpError("UNIT_EXISTS", [`enhet: ${v(state.runId)}`]);
+    }
+    const ctx = this.context(state);
+
+    this.say("");
+    this.say("1. Checkout: ren och mergad på origin/main, node_modules matchar lockfilen. OK");
+    this.say("2. Kontroller utan sudo:");
+    if (this.proc.key !== null) await requireTransientCredentials(this.host);
+    for (const line of await this.proc.preflight(ctx)) this.say(`   ${line}`);
+
+    await this.withSudo(async () => {
+      this.say("3. Förberedelser med sudo:");
+      for (const line of await this.proc.prepare(ctx)) this.say(`   ${line}`);
+      if (this.proc.key !== null) await this.ensureKey(state!);
+      this.say("4. Torrkörning i exakt samma miljö som enheten:");
+      await this.dryRun(ctx);
+      await this.confirmAndStart(ctx);
+    });
+  }
+
+  /** Reuse the run's key only when alias, file and lifetime all hold; otherwise revoke and re-mint. */
+  private async ensureKey(state: RunState): Promise<void> {
+    const need = this.proc.key!;
+    const now = this.host.now();
+    if (state.keyAlias !== null) {
+      const active = (await this.keys.activeForRun(state.runId)).find((k) => k.alias === state.keyAlias);
+      const remaining = active?.expiresAt == null ? -1 : (Date.parse(active.expiresAt) - now) / 1000;
+      const file = await this.keys.hasKeyFile(state.runId, need.credential);
+      if (active !== undefined && file && remaining >= this.proc.keyMinRemainingAtStartSeconds) {
+        this.say(`   Nyckel ${v(state.keyAlias)} (${v(need.scope)}) finns kvar, giltig till ${v(swedishTime(active.expiresAt!))}.`);
+        return;
+      }
+      this.say(`   Nyckel ${v(state.keyAlias)} kan inte återanvändas (${file ? "för kort livslängd kvar" : "filen saknas"}); återkallar och präglar ny.`);
+      await this.dropKey(state);
+    }
+    // Any other active key of this run (e.g. from a crash between mint and save) goes first.
+    await this.keys.revokeRun(state.runId);
+    state.keyGeneration += 1;
+    recordIntent(this.host, state, `mint k${state.keyGeneration}`);
+    const alias = await this.keys.mint(state.runId, state.keyGeneration, need);
+    state.keyAlias = alias;
+    state.keyExpiresAt = new Date(now + need.ttlSeconds * 1000).toISOString();
+    saveState(this.host, state);
+    this.journal.event("key-minted", { alias, scope: need.scope, expiresAt: state.keyExpiresAt });
+    this.say(`   Kortlivad nyckel ${v(alias)} (${v(need.scope)}) präglad, giltig till ${v(swedishTime(state.keyExpiresAt))}. Den visas aldrig.`);
+  }
+
+  private async dropKey(state: RunState): Promise<void> {
+    recordIntent(this.host, state, "revoke run keys");
+    await this.keys.revokeRun(state.runId);
+    if (this.proc.key !== null) await this.keys.removeKeyFile(state.runId, this.proc.key.credential);
+    state.keyAlias = null;
+    state.keyExpiresAt = null;
+    saveState(this.host, state);
+    this.journal.event("key-revoked", { runId: state.runId });
+  }
+
+  private async dryRun(ctx: ProcedureContext): Promise<void> {
+    const spec = this.proc.unit(ctx, "dry-run");
+    recordIntent(this.host, ctx.state, "dry-run");
+    const argv = dryRunArgv(spec);
+    const res = await this.host.run(argv[0]!, argv.slice(1), { root: true, timeoutMs: 5 * 60_000 });
+    const report = this.proc.readDryRun(ctx, res);
+    this.journal.event("dry-run", { status: report.problems.length === 0 && report.keyCode === undefined ? "ok" : "problem", code: report.keyCode ?? null });
+    for (const line of report.lines) this.say(`   ${line}`);
+    if (report.keyCode === "KEY_REJECTED") {
+      await this.dropKey(ctx.state);
+      throw new OpError("KEY_REJECTED");
+    }
+    if (report.keyCode !== undefined) throw new OpError(report.keyCode);
+    if (report.problems.length > 0) throw new OpError("DRY_RUN_FAILED", report.problems);
+  }
+
+  private async confirmAndStart(ctx: ProcedureContext): Promise<void> {
+    const state = ctx.state;
+    this.say("");
+    const answer = await this.host.ask(`5. Skriv ${this.proc.confirmWord} för att starta (allt annat avbryter): `);
+    if (answer === null) throw new OpError("CONFIRM_REQUIRED");
+    if (answer !== this.proc.confirmWord) throw new OpError("NOT_CONFIRMED");
+    if (this.proc.key !== null) {
+      const remaining = state.keyExpiresAt === null ? -1 : (Date.parse(state.keyExpiresAt) - this.host.now()) / 1000;
+      if (remaining < this.proc.keyMinRemainingAtStartSeconds) throw new OpError("KEY_EXPIRING");
+    }
+    this.proc.beforeStart(ctx);
+    state.startIntentAt = new Date(this.host.now()).toISOString();
+    recordIntent(this.host, state, "start");
+    const spec = this.proc.unit(ctx, "start");
+    const argv = startArgv(spec);
+    const res = await this.host.run(argv[0]!, argv.slice(1), { root: true, timeoutMs: 60_000 });
+    if (res.code !== 0) throw new OpError("UNIT_START_FAILED");
+    let unit = await showUnit(this.host, `${spec.name}.service`);
+    for (let i = 0; i < 30 && unit.activeState === "activating"; i += 1) {
+      await this.host.sleep(1_000);
+      unit = await showUnit(this.host, `${spec.name}.service`);
+    }
+    // systemd copied the credential into the unit at start; the source is no longer needed.
+    if (this.proc.key !== null) await this.keys.removeKeyFile(state.runId, this.proc.key.credential);
+    if (unit.activeState !== "active") throw new OpError("UNIT_START_FAILED", [`tillstånd: ${v(unit.activeState)}/${v(unit.subState)}`]);
+    state.phase = "started";
+    state.startedAt = new Date(this.host.now()).toISOString();
+    saveState(this.host, state);
+    this.journal.event("started", { unit: spec.name });
+    this.say(`Startad: ${v(spec.name)}.service (${v(swedishTime(state.startedAt))}).`);
+    this.say(`Följ med:  npm run op -- ${this.proc.name} status`);
+    this.say(`När den är klar:  npm run op -- ${this.proc.name} finish`);
+  }
+
+  // ── status / stop ───────────────────────────────────────────────────────────────────────
+
+  private latestRun(): RunState | null {
+    const runs = listRuns(this.host, this.proc.name);
+    return openRun(this.host, this.proc.name) ?? (runs.length === 0 ? null : runs[runs.length - 1]!);
+  }
+
+  async status(): Promise<void> {
+    const state = this.latestRun();
+    if (state === null) throw new OpError("NO_RUN");
+    const unit = await showUnit(this.host, `${state.runId}.service`);
+    this.say(`${this.proc.title}: körning ${v(state.runId)}, fas ${v(state.phase)}`);
+    if (state.startedAt !== null) this.say(`Startad: ${v(swedishTime(state.startedAt))}`);
+    this.say(`Enhet: ${unit.exists ? `${v(unit.activeState)}/${v(unit.subState)}` : "finns inte (klar eller inte startad)"}`);
+    if (state.keyAlias !== null && state.phase !== "finished" && state.phase !== "aborted") {
+      this.say(`Nyckel: ${v(state.keyAlias)}, giltig till ${v(state.keyExpiresAt === null ? "-" : swedishTime(state.keyExpiresAt))}`);
+    }
+    const lines = state.startIntentAt === null ? [] : await journalLines(this.host, `${state.runId}.service`, (l) => this.proc.journalAllow(l));
+    if (lines === null) this.say("Journalen gick inte att läsa.");
+    else if (lines.length > 0) {
+      this.say("Senaste raderna i journalen:");
+      for (const line of lines) this.say(`  ${v(line)}`);
+    }
+    const running = unit.exists && (unit.activeState === "active" || unit.activeState === "activating" || unit.activeState === "deactivating");
+    if (state.phase === "started" && !running) {
+      this.say("");
+      this.say(`!!! Enheten har avslutats men finish är inte kört. Kör nu:  npm run op -- ${this.proc.name} finish`);
+    } else if (state.phase === "created" && state.startIntentAt === null) {
+      this.say(`Inget är startat. Fortsätt med:  npm run op -- ${this.proc.name} run   (eller abort för att städa)`);
+    }
+  }
+
+  private async assertStopTimeout(unitName: string): Promise<void> {
+    const unit = await showUnit(this.host, unitName);
+    const seconds = timespanSeconds(unit.timeoutStopUSec);
+    if (seconds === null || seconds < this.proc.minStopTimeoutSeconds) {
+      throw new OpError("STOP_TIMEOUT_TOO_SHORT", [`TimeoutStopSec: ${v(unit.timeoutStopUSec || "okänd")}`]);
+    }
+  }
+
+  async stop(): Promise<void> {
+    const state = openRun(this.host, this.proc.name);
+    if (state === null || state.startIntentAt === null) throw new OpError("NO_RUN");
+    this.attach(state);
+    const name = `${state.runId}.service`;
+    const unit = await showUnit(this.host, name);
+    if (!unit.exists || unit.activeState === "inactive" || unit.activeState === "failed") {
+      this.say(`Enheten kör inte. Kör:  npm run op -- ${this.proc.name} finish`);
+      return;
+    }
+    await this.assertStopTimeout(name);
+    await this.withSudo(async () => {
+      recordIntent(this.host, state, "stop");
+      const res = await this.host.run("systemctl", ["stop", "--no-block", name], { root: true });
+      if (res.code !== 0) throw new OpError("UNIT_STILL_RUNNING");
+    });
+    this.journal.event("stop-requested", { unit: state.runId });
+    this.say("Stopp begärt (SIGTERM). Enheten återställer och släpper själv inom sin stoppfrist.");
+    this.say(`Kör sedan:  npm run op -- ${this.proc.name} finish`);
+  }
+
+  // ── finish ──────────────────────────────────────────────────────────────────────────────
+
+  private async waitForExit(unitName: string): Promise<void> {
+    let lastProgress = this.host.now();
+    for (;;) {
+      const unit = await showUnit(this.host, unitName);
+      const running = unit.exists && (unit.activeState === "active" || unit.activeState === "activating" || unit.activeState === "deactivating" || unit.activeState === "reloading");
+      if (!running) return;
+      if (this.host.now() - lastProgress >= this.progressMs) {
+        this.say(`  ${v(swedishTime(this.host.now()))}: kör fortfarande (${v(unit.subState)}). Ctrl-C går bra; kör finish igen senare.`);
+        lastProgress = this.host.now();
+      }
+      await this.host.sleep(this.pollMs);
+    }
+  }
+
+  async finish(): Promise<void> {
+    const state = openRun(this.host, this.proc.name);
+    if (state === null) throw new OpError("NO_RUN");
+    this.attach(state);
+    if (state.startIntentAt === null) {
+      this.say(`Inget har startats i ${v(state.runId)}. Kör run för att starta, eller abort för att städa.`);
+      throw new OpError("NO_RUN");
+    }
+    const ctx = this.context(state);
+    const name = `${state.runId}.service`;
+    this.say(`${this.proc.title}: väntar på att ${v(name)} avslutas ...`);
+    await this.waitForExit(name);
+    this.say("Enheten har avslutats. Verifierar sluttillståndet:");
+    const report = await this.proc.verifyFinish(ctx);
+    for (const line of report.lines) this.say(`  ${line}`);
+    if (!report.ok) {
+      this.journal.event("finish-unverified", { runId: state.runId });
+      throw new OpError("FINISH_NOT_VERIFIED");
+    }
+    await this.withSudo(async () => {
+      recordIntent(this.host, state, "revoke after verified finish");
+      const revoked = await this.keys.revokeRun(state.runId);
+      await this.keys.removeRunDir(state.runId);
+      this.journal.event("keys-revoked", { count: revoked.length });
+      this.say(`Nycklar återkallade och kontrollerade: ${revoked.length === 0 ? "ingen aktiv kvar (enheten återkallade sin egen)" : v(revoked.join(", "))}.`);
+    });
+    state.phase = "finished";
+    saveState(this.host, state);
+    this.journal.event("finished", { runId: state.runId });
+    this.say("");
+    this.say("Klart. Resultat att klistra in i ticketen:");
+    this.say("");
+    for (const line of report.report) this.say(line);
+  }
+
+  // ── abort ───────────────────────────────────────────────────────────────────────────────
+
+  async abort(): Promise<void> {
+    const open = listRuns(this.host, this.proc.name).filter((s) => s.phase === "created" || s.phase === "started");
+    const state = open.length === 0 ? null : open[open.length - 1]!;
+    if (state !== null) this.attach(state);
+    this.say(`${this.proc.title}: abort${state === null ? " (ingen pågående körning; städar nycklar och /run)" : ` av ${v(state.runId)}`}`);
+    await this.withSudo(async () => {
+      for (const run of open) {
+        recordIntent(this.host, run, "abort");
+        for (const name of [`${run.runId}.service`, `${run.runId}-dryrun.service`]) {
+          const unit = await showUnit(this.host, name);
+          if (!unit.exists || unit.activeState === "inactive" || unit.activeState === "failed") continue;
+          await this.assertStopTimeout(name);
+          this.say(`Stoppar ${v(name)} (SIGTERM, väntar på att den återställer själv) ...`);
+          const seconds = timespanSeconds(unit.timeoutStopUSec) ?? 0;
+          const res = await this.host.run("systemctl", ["stop", name], { root: true, timeoutMs: (Math.min(seconds, 3600) + 120) * 1000 });
+          if (res.code !== 0) throw new OpError("UNIT_STILL_RUNNING");
+          this.journal.event("unit-stopped", { unit: name });
+        }
+        for (const line of await this.proc.afterAbort(this.context(run))) this.say(`  ${line}`);
+      }
+      // Every op key of this procedure goes, whichever run it belongs to.
+      const prefix = `${this.proc.name}-`;
+      const active = (await this.keys.inventory()).filter((k) => k.status === "active" && (runOfAlias(k.alias) ?? "").startsWith(prefix));
+      for (const key of active) await this.keys.revoke(key.alias);
+      const left = (await this.keys.inventory()).filter((k) => k.status === "active" && (runOfAlias(k.alias) ?? "").startsWith(prefix));
+      if (left.length > 0) throw new OpError("KEY_REVOKE_FAILED", left.map((k) => `kvar: ${v(k.alias)}`));
+      for (const dir of await this.keys.runDirs()) {
+        if (dir.startsWith(prefix)) await this.keys.removeRunDir(dir);
+      }
+      this.say(`Nycklar: ${active.length === 0 ? "inga aktiva" : `${active.length} återkallade`}; /run/m5-op städad.`);
+    });
+    for (const run of open) {
+      run.phase = "aborted";
+      run.keyAlias = null;
+      saveState(this.host, run);
+    }
+    this.journal.event("aborted", { count: open.length });
+    this.say("Abort klar.");
+  }
+
+  // ── receipt ─────────────────────────────────────────────────────────────────────────────
+
+  /** A short, safe summary of the newest run for pasting to an agent. */
+  private writeReceipt(): void {
+    const state = this.latestRun();
+    if (state === null) return;
+    const journal = this.host.readText(join(runDir(this.host, state.runId), "journal.jsonl")) ?? "";
+    const lines = [
+      `# op ${this.proc.name} ${state.runId}`,
+      "",
+      `- fas: ${v(state.phase)}`,
+      `- commit: ${v(state.sha)}`,
+      `- enhet: ${v(state.runId)}.service`,
+      `- nyckel: ${v(state.keyAlias)} (giltig till ${v(state.keyExpiresAt)})`,
+      `- startad: ${v(state.startedAt)}`,
+      "",
+      "## Avsikter",
+      ...state.intents.map((i) => `- ${v(i.at)} ${v(i.action)}`),
+      "",
+      "## Journal (tillåtelselista)",
+      "```",
+      ...journal.trim().split("\n").slice(-60),
+      "```",
+      "",
+    ];
+    this.host.writePrivate(join(runDir(this.host, state.runId), "receipt.md"), lines.join("\n"));
+  }
+}

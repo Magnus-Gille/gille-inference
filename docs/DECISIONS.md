@@ -436,3 +436,19 @@ without one accountable owner nobody is asked first. Incident records stay priva
 
 **Consequence:** one queue for the host; changes land as reviewed code and owner-run installers.
 Full decision: [`adr-010-m5-host-security-ownership.md`](./adr-010-m5-host-security-ownership.md).
+
+## ADR-011: operator work on the M5 runs as guided procedures (`npm run op`, INFER-577)
+
+**Decision:** owner-run M5 operator work that needs root, a privileged key or a backend mutation
+inside a window is a guided procedure: `npm run op -- <procedure> plan|run|status|stop|finish|abort`.
+A shared framework verifies (never mutates) the checkout, runs read-only checks before sudo,
+mints a short-lived scoped key that root writes to `/run/m5-op` and systemd delivers with
+`LoadCredential=` (the tool never reads it), dry-runs the unit in its exact environment, asks for
+one typed confirmation, and revokes keys only after a verified finish; `abort` is safe from any
+state. Gate B is the first procedure.
+
+**Why:** gate B stalled on 2026-12-10 after blind copy-paste, an agent-scope key, a CHDIR mint and
+an empty key file; key handling had gone wrong in other operator steps too.
+
+**Consequence:** the next operator task is a new procedure file, not a new runbook of commands.
+Full decision: [`adr-011-guided-operator-procedures.md`](./adr-011-guided-operator-procedures.md).
