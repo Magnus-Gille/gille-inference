@@ -82,7 +82,7 @@ m5 build --fixture sou40-v1 -- sh -c 'sha256sum /fixtures/sou40-v1/* && ! touch 
 ## Running the benchmark
 
 ```sh
-m5 build --fixture sou40-v1 --pull reports/sou40-receipt.json -- <sagascript benchmark command>
+m5 build --fixture sou40-v1 --receipt sou40-fixtures.json --pull reports/sou40-receipt.json -- <sagascript benchmark command>
 ```
 
 MCP `build_run` takes the same selection as `fixtures: ["sou40-v1"]`.
@@ -90,21 +90,25 @@ MCP `build_run` takes the same selection as `fixtures: ["sou40-v1"]`.
 For every selected fixture, the worker, before it starts the container:
 
 - takes the build account's fixture lock, so at most **one fixture job** runs at a
-  time (ordinary builds still use the other slots). If the worker itself is killed,
-  its container can outlive the lock until podman's 30-minute timeout;
+  time (ordinary builds still use the other slots). The fixture container's
+  server-generated name is recorded until its removal is confirmed; while a
+  recorded container still exists or cannot be confirmed gone, new fixture jobs
+  are refused as `build_fixture_busy`;
 - re-verifies the installed fixture: root-owned, not group/world-writable,
   single-link regular files, exactly the pinned file set, and every SHA-256;
 - emits a `fixture` record with the verified digests, which the client returns as
-  `fixtures` (MCP) or, in the CLI, prints as one `{"m5_build_fixture": …}` JSON line
-  per fixture on stderr **before any job output**. Only those leading lines of a
-  run that exits without a client error are a receipt;
+  `fixtures` (MCP) or, with the CLI's `--receipt <file>`, writes as
+  `{"exit_code": …, "fixtures": {…}}` to that new local file after a
+  protocol-complete run. Job output never enters that file, and an existing file is
+  not overwritten;
 - bind-mounts the directory read-only at `/fixtures/<id>`.
 
 A missing, changed, or unsafe fixture refuses the job before any code runs. An old
 worker refuses the `fixtures` request key as an invalid header, so a client never
 silently runs without its fixture; the client then reports a generic
 `build_worker_failure`, which with `--fixture` usually means the worker predates
-INFER-571. Like the builder's other mounts, the fixture mount carries no SELinux
+INFER-571. A current worker reports `build_fixture_busy` (retry later) or
+`build_fixture_unavailable` (the owner must import or repair the fixture). Like the builder's other mounts, the fixture mount carries no SELinux
 relabel option; the live acceptance run above confirms the host allows it.
 
 All existing builder limits apply unchanged: no network, no GPU, no credentials,
@@ -121,8 +125,11 @@ a new owner decision, not a flag.
 - **Job-reported (untrusted, sandboxed):** everything in the pulled receipt file:
   SagaScript revision and binary SHA-256, model hashes as seen inside the job, wall
   time, speaker count, DER, wrong-speaker fraction, and memory. Report Linux memory
-  as the container cgroup's `memory.peak` (it includes page cache, for example from
-  reading the 142 MB WAV) and/or GNU time's maximum RSS, and name which one.
+  as the container cgroup's `memory.peak` and/or GNU time's maximum RSS, and name
+  which one. These are **warm-cache** runs: the worker reads every fixture file to
+  verify it just before the container starts, so their page cache is usually
+  already charged outside the container and `memory.peak` may exclude it. Treat
+  container memory as the process cost, not the whole host cost.
 
 Linux results are evidence for transcription and diarization quality and for
 Linux CPU behaviour only. They do not answer SAGA-602's macOS memory question

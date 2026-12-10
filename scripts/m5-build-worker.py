@@ -61,6 +61,11 @@ FIXTURES = {
 class BuildError(Exception):
     """Only static, content-free diagnostics may be emitted to the caller."""
 
+    def __init__(self, message, diagnostic_code=None):
+        super().__init__(message)
+        # Allowlisted machine-readable cause; the client maps it to its own fixed sentence.
+        self.diagnostic_code = diagnostic_code
+
 
 def safe_path(value):
     if (not isinstance(value, str) or not value or len(value.encode('utf8')) > 4096
@@ -201,7 +206,8 @@ def fixture_file_digest(directory, name, owner):
         if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
                 or (owner is not None and before.st_uid != owner) or before.st_mode & 0o022
                 or not 0 < before.st_size <= MAX_FIXTURE_FILE):
-            raise BuildError('Fixture file must be a single-link, owner-controlled, bounded regular file.')
+            raise BuildError('Fixture file must be a single-link, owner-controlled, bounded regular file.',
+                             'build_fixture_unavailable')
         checksum = hashlib.sha256()
         unread = before.st_size
         while unread:
@@ -237,16 +243,18 @@ def verify_fixture(fixture_id, root=None, owner=0):
             directory = owner_directory(fixture_id, owner, base)
             try:
                 if sorted(os.listdir(directory)) != sorted(manifest):
-                    raise BuildError('Fixture directory does not hold exactly its pinned files.')
+                    raise BuildError('Fixture directory does not hold exactly its pinned files.',
+                                     'build_fixture_unavailable')
                 digests = {name: fixture_file_digest(directory, name, owner) for name in sorted(manifest)}
             finally:
                 os.close(directory)
         finally:
             os.close(base)
     except OSError as exc:
-        raise BuildError('Fixture missing or unsafe; ask the owner to import it.') from exc
+        raise BuildError('Fixture missing or unsafe; ask the owner to import it.',
+                         'build_fixture_unavailable') from exc
     if digests != manifest:
-        raise BuildError('Fixture does not match its pinned SHA-256 digests.')
+        raise BuildError('Fixture does not match its pinned SHA-256 digests.', 'build_fixture_unavailable')
     return digests
 
 
@@ -261,10 +269,39 @@ def fixture_lock(state, fixtures):
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise BuildError('Another fixture job is running; retry after it finishes.') from exc
+            raise BuildError('Another fixture job is running; retry after it finishes.',
+                             'build_fixture_busy') from exc
         yield
     finally:
         os.close(handle)
+
+
+FIXTURE_ACTIVE = 'fixture-active'
+
+
+def check_fixture_residue(config, locks):
+    """Refuse a fixture job while an earlier one's container is not confirmed gone.
+
+    The fixture lock dies with its worker, but a container whose removal failed or was never
+    confirmed can keep running. Its server-generated name stays recorded until podman reports
+    that it no longer exists.
+    """
+    marker = locks / FIXTURE_ACTIVE
+    try:
+        fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return
+    with os.fdopen(fd) as handle:
+        name = handle.read(128)
+    if not re.fullmatch('m5-build-[a-f0-9]{32}', name):
+        raise BuildError('Fixture job state is unsafe; ask the owner to check the builder.',
+                         'build_fixture_busy')
+    exists = subprocess.run([config['podman'], 'container', 'exists', name], env=runtime_environment(),
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    if exists.returncode != 1:
+        raise BuildError('A previous fixture job is not yet confirmed stopped; retry later.',
+                         'build_fixture_busy')
+    marker.unlink()
 
 
 @contextlib.contextmanager
@@ -450,7 +487,7 @@ def client_gone():
     return bool(channel.poll(0))
 
 
-def run_container(config, repo, request):
+def run_container(config, repo, request, name=None):
     env = runtime_environment()
     result = subprocess.run([config['podman'], 'info', '--format=json'], env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
@@ -460,7 +497,7 @@ def run_container(config, repo, request):
         validate_runtime_info(json.loads(result.stdout))
     except ValueError as exc:
         raise BuildError('Invalid Podman runtime evidence.') from exc
-    name = 'm5-build-' + uuid.uuid4().hex
+    name = name or 'm5-build-' + uuid.uuid4().hex
     started = time.monotonic()
     count = 0
     process = None
@@ -566,8 +603,12 @@ def execute(request, payload, config):
             fixture_lock(state / 'locks', request.get('fixtures', [])):
         # Verified after the locks and before the container: the files are root-owned, so the
         # build account cannot change them between this check and the read-only mount.
-        for fixture in request.get('fixtures', []):
-            emit('fixture', id=fixture, sha256=verify_fixture(fixture))
+        container_name = None
+        if request.get('fixtures'):
+            check_fixture_residue(config, state / 'locks')
+            for fixture in request['fixtures']:
+                emit('fixture', id=fixture, sha256=verify_fixture(fixture))
+            container_name = 'm5-build-' + uuid.uuid4().hex
         repo = private_directory(private_directory(state / 'repos') / request['repo_id'])
         trees = private_directory(repo / 'worktrees')
         tree = private_directory(trees / request['worktree_id'])
@@ -580,7 +621,17 @@ def execute(request, payload, config):
             extract_snapshot(payload, staging)
             remove_tree(tree / 'source')
             staging.rename(tree / 'source')
-            code = run_container(config, repo, request)
+            if container_name is None:
+                code = run_container(config, repo, request)
+            else:
+                marker = state / 'locks' / FIXTURE_ACTIVE
+                fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, 'w') as handle:
+                    handle.write(container_name)
+                # run_container removes the container in its finally and raises if removal is not
+                # confirmed; only a confirmed removal clears the marker.
+                code = run_container(config, repo, request, name=container_name)
+                marker.unlink()
             # Container is stopped before inspecting outputs; fd-relative opens
             # still refuse links left by an untrusted build script.
             total = 0
@@ -656,7 +707,10 @@ def main():
         emit('exit', code=code)
         return code
     except BuildError as exc:
-        emit('error', message=str(exc), code=125)
+        if exc.diagnostic_code:
+            emit('error', message=str(exc), code=125, diagnostic_code=exc.diagnostic_code)
+        else:
+            emit('error', message=str(exc), code=125)
         return 125
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         # Preserve a content-free failure class, not stdout/stderr/path/env data.

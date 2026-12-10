@@ -41,6 +41,7 @@ function isAdoptionReport(message) {
 
 const BUILD_CODES = new Set([
   "build_capacity_low", "build_macos_only", "build_invalid_request", "build_timeout", "build_worker_failure", "build_protocol_error",
+  "build_fixture_busy", "build_fixture_unavailable",
 ]);
 const BUILD_FAILED_MESSAGE =
   "The local build client could not run this build. Run the same command with `m5 build` in a terminal to see the reason.";

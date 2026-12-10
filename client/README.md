@@ -324,7 +324,7 @@ installation/versioning contract, and security boundary. The server-side cage an
 are authoritative; the client never applies a returned diff. See the [remote build guide](../docs/m5-remote-build.md)
 for the optional local MCP `build_run` tool and dedicated-worker contract.
 `m5 build --fixture <id>` (MCP `fixtures`) mounts an owner-imported, pinned read-only input set
-at `/fixtures/<id>`; the worker reports its verified digests ([guide](../docs/saga-m5-benchmark.md)).
+at `/fixtures/<id>`; the worker reports its verified digests (`--receipt <file>` in the CLI) ([guide](../docs/saga-m5-benchmark.md)).
 
 `m5 build status` and the optional local MCP `build_status` expose content-free filesystem
 capacity without a worktree snapshot or gateway credential. Inspect free bytes against the

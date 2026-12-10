@@ -6,6 +6,7 @@
  * This command has no key/token/environment/argv or profile-config credential input.
  */
 import { readFileSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import {
@@ -333,11 +334,13 @@ export async function main(
         return 0;
       }
       const parsed = parseBuildArgs(argv.slice(1));
-      // Worker-verified fixture digests, one JSON line each on stderr, written before any job
-      // output (the worker sends them before the container starts) so job output cannot precede
-      // or impersonate them. A run that ends in an error is not a receipt.
-      const onFixture = record => error.write(`${JSON.stringify({ m5_build_fixture: record })}\n`);
-      const result = await buildRunner({ ...parsed, onFixture, stdout: output, stderr: error });
+      const { receipt, ...request } = parsed;
+      const result = await buildRunner({ ...request, stdout: output, stderr: error });
+      // Worker-verified fixture digests go to their own local file, never mixed with job output.
+      // Written only after a protocol-complete run; an existing file is never overwritten.
+      if (receipt !== undefined) {
+        await writeFile(receipt, `${JSON.stringify({ exit_code: result.exit_code, fixtures: result.fixtures })}\n`, { flag: "wx", mode: 0o644 });
+      }
       return result.exit_code;
     }
     const {

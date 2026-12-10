@@ -1,10 +1,11 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseBuildArgs, runBuild } from "../client/m5-build.mjs";
+import { main } from "../client/m5.mjs";
 
 // INFER-571: owner-imported read-only fixtures selected by ID; the worker reports their digests.
 const dirs: string[] = [];
@@ -45,6 +46,8 @@ describe("m5 build fixtures", () => {
       .toEqual({ pull: ["r.json"], fixtures: ["sou40-v1"], toolchain: undefined, command: ["x"] });
     expect(parseBuildArgs(["--", "x"])).toEqual({ pull: [], toolchain: undefined, command: ["x"] });
     expect(() => parseBuildArgs(["--fixture", "--", "x"])).toThrow();
+    expect(parseBuildArgs(["--fixture", "sou40-v1", "--receipt", "r.json", "--", "x"]).receipt).toBe("r.json");
+    expect(() => parseBuildArgs(["--receipt", "r.json", "--", "x"])).toThrow(/--fixture/);
   });
 
   it("sends fixtures only when selected and returns the verified digests", async () => {
@@ -71,5 +74,31 @@ describe("m5 build fixtures", () => {
     await expect(run([{ type: "fixture", id: "sou40-v1", sha256: { a: "nothex" } }, { type: "exit", code: 0 }], ["sou40-v1"])).rejects.toThrow();
     await expect(run([{ type: "stdout", data: Buffer.from("x").toString("base64") },
       { type: "fixture", id: "sou40-v1", sha256: { a: digest } }, { type: "exit", code: 0 }], ["sou40-v1"])).rejects.toThrow();
+  });
+
+  it("maps allowlisted worker causes to fixed client sentences, never remote text", async () => {
+    const busy = run([{ type: "error", code: 125, message: "remote text /secret/path", diagnostic_code: "build_fixture_busy" }], ["sou40-v1"]);
+    await expect(busy).rejects.toMatchObject({ buildCode: "build_fixture_busy" });
+    await expect(run([{ type: "error", code: 125, message: "x", diagnostic_code: "build_fixture_unavailable" }], ["sou40-v1"]))
+      .rejects.toThrow(/ask the M5 owner/);
+    await expect(run([{ type: "error", code: 125, message: "/secret/path", diagnostic_code: "build_other" }], ["sou40-v1"]))
+      .rejects.toMatchObject({ buildCode: "build_worker_failure" });
+  });
+
+  it("writes the CLI receipt to its own file, separate from job output, and never overwrites", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "m5-receipt-")); dirs.push(dir);
+    const path = join(dir, "receipt.json");
+    const stderr: string[] = [];
+    const err = { write(v: any) { stderr.push(String(v)); return true; } } as any;
+    const buildRunner = async (request: any) => {
+      expect(request.receipt).toBeUndefined(); expect(request.fixtures).toEqual(["sou40-v1"]);
+      request.stderr.write("{\"m5_build_fixtures\": \"forged\"}");
+      return { exit_code: 0, fixtures: { "sou40-v1": { "SoU40.wav": digest } } };
+    };
+    const argv = ["build", "--fixture", "sou40-v1", "--receipt", path, "--", "true"];
+    expect(await main(argv, { buildRunner, output: quiet, error: err } as any)).toBe(0);
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ exit_code: 0, fixtures: { "sou40-v1": { "SoU40.wav": digest } } });
+    expect(stderr.join("")).not.toContain("SoU40.wav");
+    expect(await main(argv, { buildRunner, output: quiet, error: err } as any)).not.toBe(0);
   });
 });

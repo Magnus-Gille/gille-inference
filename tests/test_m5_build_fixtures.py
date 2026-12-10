@@ -160,7 +160,7 @@ class Fixtures(unittest.TestCase):
         request = header(fixtures=['demo-v1'], archive_bytes=10240)
         with mock.patch.object(w, 'ROOT', self.base / 'home'), \
              mock.patch.object(w, 'verify_fixture', side_effect=lambda f: order.append('verify') or MANIFEST[f]), \
-             mock.patch.object(w, 'run_container', side_effect=lambda *a: order.append('run') or 0), \
+             mock.patch.object(w, 'run_container', side_effect=lambda *a, **k: order.append('run') or 0), \
              mock.patch.object(w, 'extract_snapshot'), \
              mock.patch.object(w, 'emit', side_effect=lambda kind, **kw: order.append((kind, kw.get('id')))):
             self.assertEqual(w.execute(request, None, {}), 0)
@@ -168,11 +168,66 @@ class Fixtures(unittest.TestCase):
         order.clear()
         with mock.patch.object(w, 'ROOT', self.base / 'home'), \
              mock.patch.object(w, 'verify_fixture', side_effect=w.BuildError('Fixture missing or unsafe.')), \
-             mock.patch.object(w, 'run_container', side_effect=lambda *a: order.append('run') or 0), \
+             mock.patch.object(w, 'run_container', side_effect=lambda *a, **k: order.append('run') or 0), \
              mock.patch.object(w, 'extract_snapshot'):
             with self.assertRaises(w.BuildError):
                 w.execute(request, None, {})
         self.assertEqual(order, [])
+
+
+class FixtureResidue(unittest.TestCase):
+    """A fixture container whose removal is unconfirmed blocks the next fixture job."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.locks = Path(self.tmp.name)
+
+    def podman(self, exists_code):
+        runtime = self.locks / 'podman'
+        runtime.write_text('#!/bin/sh\nexit ' + str(exists_code) + '\n')
+        runtime.chmod(0o700)
+        return dict(podman=str(runtime))
+
+    def test_no_marker_passes_and_gone_container_clears_it(self):
+        w.check_fixture_residue(self.podman(0), self.locks)
+        (self.locks / w.FIXTURE_ACTIVE).write_text('m5-build-' + 'a'*32)
+        w.check_fixture_residue(self.podman(1), self.locks)
+        self.assertFalse((self.locks / w.FIXTURE_ACTIVE).exists())
+
+    def test_live_unknown_or_unsafe_marker_refuses_as_busy(self):
+        for code, name in [(0, 'm5-build-' + 'a'*32), (125, 'm5-build-' + 'a'*32), (1, '../x')]:
+            (self.locks / w.FIXTURE_ACTIVE).write_text(name)
+            with self.subTest(code=code, name=name), self.assertRaises(w.BuildError) as raised:
+                w.check_fixture_residue(self.podman(code), self.locks)
+            self.assertEqual(raised.exception.diagnostic_code, 'build_fixture_busy')
+            self.assertTrue((self.locks / w.FIXTURE_ACTIVE).exists())
+
+    def test_execute_keeps_the_marker_when_removal_is_unconfirmed(self):
+        base = Path(self.tmp.name)
+        request = header(fixtures=['sou40-v1'])
+        with mock.patch.object(w, 'ROOT', base / 'home'), \
+             mock.patch.object(w, 'verify_fixture', return_value={}), mock.patch.object(w, 'emit'), \
+             mock.patch.object(w, 'extract_snapshot'), \
+             mock.patch.object(w, 'run_container', side_effect=w.BuildError('Build container cleanup failed')):
+            with self.assertRaises(w.BuildError):
+                w.execute(request, None, {})
+        marker = base / 'home' / 'state' / 'locks' / w.FIXTURE_ACTIVE
+        self.assertRegex(marker.read_text(), '^m5-build-[a-f0-9]{32}$')
+        with mock.patch.object(w, 'ROOT', base / 'home'), \
+             mock.patch.object(w, 'verify_fixture', return_value={}), mock.patch.object(w, 'emit'), \
+             mock.patch.object(w, 'extract_snapshot'), mock.patch.object(w, 'run_container', return_value=0):
+            with self.assertRaisesRegex(w.BuildError, 'not yet confirmed'):
+                w.execute(request, None, self.podman(0))
+            self.assertEqual(w.execute(request, None, self.podman(1)), 0)
+        self.assertFalse(marker.exists())
+
+    def test_worker_reports_allowlisted_diagnostic_codes(self):
+        events = []
+        with mock.patch.object(w, 'emit', side_effect=lambda kind, **kw: events.append((kind, kw))), \
+             mock.patch.object(w.os, 'open', side_effect=w.BuildError('Another fixture job is running; retry after it finishes.', 'build_fixture_busy')):
+            self.assertEqual(w.main(), 125)
+        self.assertEqual(events[-1][1].get('diagnostic_code'), 'build_fixture_busy')
 
 
 class RealManifest(unittest.TestCase):

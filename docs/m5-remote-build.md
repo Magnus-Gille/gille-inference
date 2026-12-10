@@ -9,7 +9,7 @@ m5 build -- npm test
 m5 build status
 m5 build --toolchain 1.99.0 -- cargo check --workspace
 m5 build --pull reports/test.xml -- npm test
-m5 build --fixture sou40-v1 --pull reports/sou40-receipt.json -- <benchmark command>
+m5 build --fixture sou40-v1 --receipt fixtures.json --pull reports/sou40-receipt.json -- <benchmark command>
 ```
 
 The command preserves literal arguments after `--`, streams stdout/stderr and returns the remote
@@ -144,7 +144,7 @@ into a workspace `reports/` path inside your sandboxed build command before pull
 `--fixture <id>` (MCP `fixtures`) mounts an owner-imported, pinned input set read-only at
 `/fixtures/<id>` for inputs too large for the snapshot, such as public benchmark audio and
 models. The worker re-verifies ownership and every SHA-256 before the container starts, reports
-the digests, and runs at most one fixture job at a time. Fixture IDs and digests are pinned in
+the digests (CLI: `--receipt <file>`), and runs at most one fixture job at a time. Fixture IDs and digests are pinned in
 the worker; the owner imports them with `scripts/import-m5-build-fixture.py`. See
 [saga-m5-benchmark.md](./saga-m5-benchmark.md) (INFER-571).
 

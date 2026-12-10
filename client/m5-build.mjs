@@ -16,6 +16,11 @@ const CHANNEL = /^(?:\d+\.\d+(?:\.\d+)?|stable)$/;
 const FIXTURE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const MAX_FIXTURES = 4;
 const SHA256 = /^[a-f0-9]{64}$/;
+// Allowlisted worker causes, shown with the client's own fixed sentences, never remote text.
+const FIXTURE_DIAGNOSTICS = Object.freeze({ __proto__: null,
+  build_fixture_busy: "Another fixture job is running or not yet confirmed stopped; retry later.",
+  build_fixture_unavailable: "The selected fixture is not imported or failed verification; ask the M5 owner to import or repair it.",
+});
 const FILE_HELPER = fileURLToPath(new URL("./m5-build-files.py", import.meta.url));
 const LOCAL_ENV = { PATH: "/usr/bin:/bin:/opt/homebrew/bin", LANG: "C.UTF-8" };
 
@@ -330,6 +335,10 @@ export async function runBuild({ cwd = process.cwd(), command, pull = [], toolch
     } else if (message.type === "error" && message.code === 125 && message.diagnostic_code === "build_capacity_low") {
       workerFailure = true;
       protocolError = buildError("build_capacity_low", `Remote build filesystem has ${capacity.free_bytes} bytes free of ${capacity.total_bytes}; at least ${capacity.minimum_free_bytes} bytes free are required. Check m5 build status and request scoped cleanup.`);
+    } else if (message.type === "error" && message.code === 125 && FIXTURE_DIAGNOSTICS[message.diagnostic_code]) {
+      sawRecord = true;
+      workerFailure = true;
+      protocolError = buildError(message.diagnostic_code, FIXTURE_DIAGNOSTICS[message.diagnostic_code]);
     } else if (message.type === "error" && message.code === 125 && typeof message.message === "string") {
       sawRecord = true;
       workerFailure = true;
@@ -375,7 +384,7 @@ export async function runBuild({ cwd = process.cwd(), command, pull = [], toolch
 }
 
 export function parseBuildArgs(args) {
-  const pull = []; const fixtures = []; let toolchain; let index = 0;
+  const pull = []; const fixtures = []; let toolchain; let receipt; let index = 0;
   while (index < args.length && args[index] !== "--") {
     const arg = args[index++];
     if (arg === "--pull") {
@@ -384,13 +393,18 @@ export function parseBuildArgs(args) {
     } else if (arg === "--fixture") {
       if (!args[index] || args[index] === "--") throw new Error("--fixture requires a fixture ID.");
       fixtures.push(args[index++]);
+    } else if (arg === "--receipt") {
+      if (receipt !== undefined || !args[index] || args[index] === "--") throw new Error("--receipt requires one local file path.");
+      receipt = args[index++];
     } else if (arg === "--toolchain") {
       if (toolchain !== undefined || !args[index] || args[index] === "--") throw new Error("--toolchain requires one version.");
       toolchain = args[index++];
     } else throw new Error("Unknown build option; options precede the -- separator.");
   }
   if (args[index] !== "--" || index === args.length - 1) {
-    throw new Error("Usage: m5 build [--pull relative/file] [--fixture id] [--toolchain version] -- command args");
+    throw new Error("Usage: m5 build [--pull relative/file] [--fixture id [--receipt file]] [--toolchain version] -- command args");
   }
-  return { pull, toolchain, ...(fixtures.length ? { fixtures } : {}), command: args.slice(index + 1) };
+  if (receipt !== undefined && !fixtures.length) throw new Error("--receipt records verified fixtures; use it with --fixture.");
+  return { pull, toolchain, ...(fixtures.length ? { fixtures } : {}), ...(receipt === undefined ? {} : { receipt }),
+    command: args.slice(index + 1) };
 }
