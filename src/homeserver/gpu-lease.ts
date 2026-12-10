@@ -39,6 +39,7 @@ import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { GpuRecoveryPendingError, isGpuRecoveryFenced } from "./gpu-recovery-fence.js";
 import { digestGpuLeaseIdentity, observeGpuLeaseMutex } from "./gpu-lease-observation.js";
+import { withGpuLeaseWriters, type GpuLeaseWriterGuard } from "./gpu-lease-writers.js";
 
 /** One waiter's claim on the GPU. Persisted as a JSON file in the lease directory. */
 export interface Ticket {
@@ -161,9 +162,10 @@ export interface AcquireOptions {
   /** Fired if we HELD the lock but it was stolen (a stale-reclaim during an event-loop stall). The
    *  caller should abort its job immediately — the GPU now belongs to someone else. */
   onLeaseLost?: () => void;
-  /** Injectable clock and host recovery reader for isolated tests. */
+  /** Injectable clock and host recovery coordination for isolated tests. */
   now?: () => number;
   recoveryFenced?: () => boolean;
+  withWriterGuard?: GpuLeaseWriterGuard;
 }
 
 export interface GpuLease {
@@ -337,6 +339,7 @@ export async function acquireGpuLease(opts: AcquireOptions): Promise<GpuLease> {
   const pollMs = opts.pollMs ?? 1_000;
   const dir = opts.dir;
   const recoveryFenced = opts.recoveryFenced ?? isGpuRecoveryFenced;
+  const withWriterGuard = opts.withWriterGuard ?? withGpuLeaseWriters;
 
   if (recoveryFenced()) throw new GpuRecoveryPendingError();
   await mkdir(dir, { recursive: true });
@@ -404,7 +407,7 @@ export async function acquireGpuLease(opts: AcquireOptions): Promise<GpuLease> {
       // closure that runs at/after that point sees it and bails — making release() a true write fence.
       await serialize(() => (released ? Promise.resolve() : atomicWriteJson(dir, ticketName, ticket)));
       if (holding) {
-        await serialize(async () => {
+        await serialize(() => withWriterGuard(async () => {
           if (released || !holding) return;
           if (!await currentLockMatches() || !isOurOwner(await readLockOwner(dir, ownerDirectory()))) {
             holding = false;
@@ -412,7 +415,7 @@ export async function acquireGpuLease(opts: AcquireOptions): Promise<GpuLease> {
             return;
           }
           if (!released) await atomicWriteJson(ownerDirectory(), LOCK_OWNER, ownerRecord());
-        });
+        }));
       }
     } catch {
       /* transient FS error — next beat retries */
@@ -457,18 +460,24 @@ export async function acquireGpuLease(opts: AcquireOptions): Promise<GpuLease> {
     clearInterval(heartbeat);
     // The serialization fence drains writes and permits an explicit retry of interrupted removal.
     await serialize(async () => {
-      if (lockHandle && await currentLockMatches()) {
-        const owner = await readLockOwner(dir, ownerDirectory());
-        if (isOurOwner(owner)) await unlink(join(ownerDirectory(), LOCK_OWNER)).catch(() => undefined);
-        if ((owner === null || isOurOwner(owner)) && await currentLockMatches()) {
-          // Never remove a nonempty directory. A newly acquired owner file blocks rmdir.
-          await rmdir(lockPath).catch(() => undefined);
+      try {
+        if (lockHandle) {
+          await withWriterGuard(async () => {
+            if (!await currentLockMatches()) return;
+            const owner = await readLockOwner(dir, ownerDirectory());
+            if (isOurOwner(owner)) await unlink(join(ownerDirectory(), LOCK_OWNER)).catch(() => undefined);
+            if ((owner === null || isOurOwner(owner)) && await currentLockMatches()) {
+              // Never remove a nonempty directory. A newly acquired owner file blocks rmdir.
+              await rmdir(lockPath).catch(() => undefined);
+            }
+          });
         }
-      }
-      await unlink(join(dir, ticketName)).catch(() => undefined);
-      if (lockHandle && !await currentLockMatches()) {
-        await lockHandle.close();
-        lockHandle = undefined;
+      } finally {
+        await unlink(join(dir, ticketName)).catch(() => undefined);
+        if (lockHandle && !await currentLockMatches()) {
+          await lockHandle.close();
+          lockHandle = undefined;
+        }
       }
     });
   };
@@ -483,26 +492,28 @@ export async function acquireGpuLease(opts: AcquireOptions): Promise<GpuLease> {
       await scavengeTemps(dir, t, staleMs);
 
       if (sel.holder?.id === id) {
-        // We are at the head of the line — try to TAKE the mutex (atomic; only one winner).
-        let won = false;
-        try {
-          await mkdir(lockPath); // NOT recursive → fails EEXIST if held
-          won = true;
-        } catch {
-          // Someone holds it. If their lock is stale (crashed), reclaim and retry next poll.
-          await reclaimStaleLock(dir, now(), staleMs, lockGraceMs);
-        }
-        if (won) {
+        const won = await serialize(() => withWriterGuard(async () => {
+          // The durable fence can close while this writer waits for the kernel lock.
+          if (opts.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+          if (recoveryFenced()) throw new GpuRecoveryPendingError();
+          try {
+            await mkdir(lockPath); // NOT recursive → fails EEXIST if held
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+            await reclaimStaleLock(dir, now(), staleMs, lockGraceMs);
+            return false;
+          }
           lockHandle = await open(lockPath, fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
           lockIdentity = await lockHandle.stat();
           // The first complete marker is exclusive: never overwrite a marker found at acquisition.
-          await serialize(async () => {
-            await writeFile(join(ownerDirectory(), LOCK_OWNER), JSON.stringify(ownerRecord()), { flag: "wx" });
-            if (!isOurOwner(await readLockOwner(dir, ownerDirectory())) || !await currentLockMatches()) {
-              throw new Error("GPU mutex ownership changed during acquisition");
-            }
-            holding = true;
-          });
+          await writeFile(join(ownerDirectory(), LOCK_OWNER), JSON.stringify(ownerRecord()), { flag: "wx" });
+          if (!isOurOwner(await readLockOwner(dir, ownerDirectory())) || !await currentLockMatches()) {
+            throw new Error("GPU mutex ownership changed during acquisition");
+          }
+          holding = true;
+          return true;
+        }));
+        if (won) {
           if (recoveryFenced()) throw new GpuRecoveryPendingError();
           return { ticket, isHeld, isReleased, readRecoveryDigest, release: cleanup };
         }

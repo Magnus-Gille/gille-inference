@@ -1,7 +1,7 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, type BigIntStats } from "node:fs";
 import { join } from "node:path";
 
-const HOST_RECOVERY_DIRECTORY = "/var/lib/gille-gpu-recovery";
+export const GPU_RECOVERY_DIRECTORY = "/var/lib/gille-gpu-recovery";
 const MAX_WITNESS_BYTES = 512;
 const BOOT_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const GPU_RECOVERY_PENDING = "GPU admission is closed pending host recovery verification";
@@ -112,12 +112,12 @@ export function readClosedGpuRecoveryWitness(
 }
 
 export function closedGpuRecoveryWitness(expected: GpuRecoveryRun): string | null {
-  return readClosedGpuRecoveryWitness(HOST_RECOVERY_DIRECTORY, 0, hostBootId, expected);
+  return readClosedGpuRecoveryWitness(GPU_RECOVERY_DIRECTORY, 0, hostBootId, expected);
 }
 
 export function isGpuRecoveryFenced(): boolean {
   return readGpuRecoveryFence(
-    HOST_RECOVERY_DIRECTORY,
+    GPU_RECOVERY_DIRECTORY,
     0,
     process.env.HOMESERVER_GPU_RECOVERY_WITNESS === "required",
     hostBootId,

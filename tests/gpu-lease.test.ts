@@ -6,6 +6,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile, readdir, mkdir, rename, readFile, lstat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -30,6 +31,12 @@ function tk(over: Partial<Ticket> = {}): Ticket {
     host: "test",
     ...over,
   };
+}
+
+function deferred<T = void>(): { promise: Promise<T>; resolve(value: T): void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => { resolve = res; });
+  return { promise, resolve };
 }
 
 describe("selectHolder — pure FIFO + staleness", () => {
@@ -278,5 +285,78 @@ describe("acquireGpuLease — FIFO ordering & lifecycle", () => {
       expect(entries).not.toContain(".holder"); // no ghost lock re-created after release
       expect(entries.filter((f) => f.endsWith(".json"))).toHaveLength(0); // no ghost ticket
     }
+  });
+
+  it("rechecks the recovery fence inside the writer guard before creating the mutex", async () => {
+    let fenced = false;
+    const entered = deferred();
+    const releaseGuard = deferred();
+    const withWriterGuard = async <T>(write: () => Promise<T>): Promise<T> => {
+      entered.resolve();
+      await releaseGuard.promise;
+      return write();
+    };
+
+    const acquire = acquireGpuLease({
+      model: "mellum", dir, pollMs: 5, heartbeatMs: 100,
+      recoveryFenced: () => fenced,
+      withWriterGuard,
+    });
+    await entered.promise;
+    fenced = true;
+    releaseGuard.resolve();
+
+    await expect(acquire).rejects.toMatchObject({ name: "GpuRecoveryPendingError" });
+    expect(existsSync(join(dir, ".holder"))).toBe(false);
+  });
+
+  it("does not remove a stale mutex after the recovery fence closes while reclaim waits", async () => {
+    const holder = join(dir, ".holder");
+    await mkdir(holder);
+    await writeFile(join(holder, "owner.json"), JSON.stringify({
+      id: "00000000-0000-4000-8000-000000000001", pid: 99999,
+      heartbeatAt: 1, host: "stale-fixture",
+    }));
+
+    let fenced = false;
+    const entered = deferred();
+    const releaseGuard = deferred();
+    const withWriterGuard = async <T>(write: () => Promise<T>): Promise<T> => {
+      entered.resolve();
+      await releaseGuard.promise;
+      return write();
+    };
+
+    const acquire = acquireGpuLease({
+      model: "mellum", dir, pollMs: 5, heartbeatMs: 100, staleMs: 3_000,
+      recoveryFenced: () => fenced,
+      withWriterGuard,
+    });
+    await entered.promise;
+    fenced = true;
+    releaseGuard.resolve();
+
+    await expect(acquire).rejects.toMatchObject({ name: "GpuRecoveryPendingError" });
+    expect(existsSync(join(holder, "owner.json"))).toBe(true);
+  });
+
+  it("routes acquisition and intentional release through the writer guard after the fence closes", async () => {
+    let fenced = false;
+    let guardCalls = 0;
+    const withWriterGuard = async <T>(write: () => Promise<T>): Promise<T> => {
+      guardCalls++;
+      return write();
+    };
+    const lease = await acquireGpuLease({
+      model: "mellum", dir, pollMs: 5, heartbeatMs: 100,
+      recoveryFenced: () => fenced,
+      withWriterGuard,
+    });
+    expect(existsSync(join(dir, ".holder", "owner.json"))).toBe(true);
+    fenced = true;
+    await lease.release();
+    expect(await lease.isReleased()).toBe(true);
+    expect(existsSync(join(dir, ".holder"))).toBe(false);
+    expect(guardCalls).toBeGreaterThanOrEqual(2);
   });
 });

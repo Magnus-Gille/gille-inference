@@ -1,3 +1,5 @@
+from contextlib import nullcontext
+import fcntl
 import os
 from pathlib import Path
 import sys
@@ -7,7 +9,8 @@ from unittest.mock import patch
 
 from scripts.lib.accounted_host_io import rename_noreplace
 from scripts.lib.krutrok_probe_supervisor import (
-    ClosedProbeRun, ProbeRefused, locked_gate, reconcile_probe_boot, record, recover_probe, supervise_probe,
+    ClosedProbeRun, LEASE_WRITERS_LOCK, ProbeRefused, locked_gate, locked_lease_writers,
+    reconcile_probe_boot, record, recover_probe, supervise_probe,
 )
 
 BOOT = "11111111-2222-4333-8444-555555555555"
@@ -115,9 +118,80 @@ class SupervisorTest(unittest.TestCase):
         self.release = self.stage / "release"
         self.now = 2_000_000_000
 
-    def gate(self, rename=publish_exclusive):
+    def gate(self, rename=publish_exclusive, writer_guard=nullcontext):
         return locked_gate(self.witness_dir, self.stage, BOOT, owner_uid=os.geteuid(),
-                           clock=lambda: self.now, publish_release=rename)
+                           clock=lambda: self.now, publish_release=rename, writer_guard=writer_guard)
+
+    def test_witness_transitions_wait_for_canonical_writer_exclusion(self):
+        guard_path = self.witness_dir / LEASE_WRITERS_LOCK
+        guard_path.touch()
+        guard_path.chmod(0o640)
+        with self.gate(writer_guard=locked_lease_writers) as gate:
+            with guard_path.open("rb") as contender:
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(ProbeRefused, "writers could not be excluded"):
+                    gate.block(RUN, DEADLINE)
+                self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
+
+            gate.block(RUN, DEADLINE)
+            closed = self.witness.read_bytes()
+            with guard_path.open("rb") as contender:
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(ProbeRefused, "writers could not be excluded"):
+                    gate.finish_after_verified_restoration()
+                self.assertEqual(self.witness.read_bytes(), closed)
+            gate.finish_after_verified_restoration()
+        self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
+
+    def test_fresh_window_proof_runs_inside_writer_lock_before_closing_witness(self):
+        guard_path = self.witness_dir / LEASE_WRITERS_LOCK
+        guard_path.touch()
+        guard_path.chmod(0o640)
+        op = ProbeOperations(self)
+
+        def transferred():
+            with guard_path.open("rb") as contender:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            raise ProbeRefused("original lease no longer held")
+
+        with self.gate(writer_guard=locked_lease_writers) as gate:
+            with patch.object(op, "verify_window_and_host", side_effect=transferred) as verify:
+                with self.assertRaisesRegex(ProbeRefused, "original lease no longer held"):
+                    supervise_probe(op, gate, run_id=RUN, deadline_ns=DEADLINE)
+            verify.assert_called_once_with()
+            self.assertIsNone(gate.attempted_block)
+        self.assertEqual(op.events, [])
+        self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
+
+    def test_transient_guard_contention_retries_before_any_window_proof(self):
+        guard_path = self.witness_dir / LEASE_WRITERS_LOCK
+        guard_path.touch()
+        guard_path.chmod(0o640)
+        lock = fcntl.flock
+        attempts = 0
+
+        def contend_once(fd, flags):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise BlockingIOError("temporary writer contention")
+            lock(fd, flags)
+
+        def confirm_window():
+            self.assertEqual(attempts, 2)
+            self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
+
+        with self.gate(writer_guard=locked_lease_writers) as gate:
+            with patch("scripts.lib.krutrok_probe_supervisor.fcntl.flock", side_effect=contend_once):
+                gate.block(RUN, DEADLINE, confirm_window)
+        self.assertEqual(self.witness.read_bytes(), record(BOOT, "closed", run_id=RUN, deadline_ns=DEADLINE))
+
+    def test_unprovisioned_writer_lock_cannot_change_witness(self):
+        with self.gate(writer_guard=locked_lease_writers) as gate:
+            with self.assertRaisesRegex(ProbeRefused, "writer lock is unavailable"):
+                gate.block(RUN, DEADLINE)
+        self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
 
     def test_orders_release_stop_and_recovery(self):
         op = ProbeOperations(self)

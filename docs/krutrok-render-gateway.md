@@ -47,6 +47,20 @@ provisioning so loss of their view of the directory also holds admission closed.
 is enforced even if the setting is absent. Neither an expired maintenance window nor the ordinary
 gateway maintenance toggle can reopen this fence.
 
+Before enabling this contract, provision an empty, persistent
+`/var/lib/gille-gpu-recovery/lease-writers.lock` with root ownership, mode `0640` and the
+trusted group shared by the gateway and approved canonical lease clients. Use a host-local
+filesystem that supports kernel `flock` and install the matching gateway, CLI and job code
+while GPU writers are quiescent. Retain the same lock inode throughout operation. Keep its
+group limited to trusted lease participants. The gateway and lease clients use the fixed
+`/usr/bin/flock` helper to lock their already-open file descriptor. The host supervisor
+takes the same kernel lock before publishing either witness state. It verifies live
+ownership under that lock before closing admission and consuming a start approval.
+If the bounded lock wait expires while the witness is still ready, the supervisor can
+retire the verified unstarted window without consuming that approval. An installed
+witness directory whose writer lock cannot be verified blocks holder mutations. A host
+without the integration can retain its existing path.
+
 The supervisor must close the witness under the live exclusive lease and after a drain, before any
 renderer can start. It may publish readiness only after the renderer's cgroup has stopped, orphan
 job cleanup has passed, and model, image and gateway health have been checked. The activation

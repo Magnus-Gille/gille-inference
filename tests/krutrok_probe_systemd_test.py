@@ -1,5 +1,6 @@
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, nullcontext
 from dataclasses import asdict, replace
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -181,6 +182,9 @@ class ProtectedHost:
     def verify_window_and_host(self):
         self.case.io.events.append("preflight")
 
+    def verify_window_without_claim(self):
+        self.case.io.events.append("preflight-without-claim")
+
     def verified_lease_digest(self):
         return LEASE_DIGEST
 
@@ -282,13 +286,13 @@ class SystemdProbeTest(unittest.TestCase):
         }
         self.assertEqual(actual, expected)
 
-    def simulate(self, failure=None):
+    def simulate(self, failure=None, writer_guard=nullcontext):
         self.io.replace_slice_on_observation = failure == "slice"
         self.io.tamper_start_evidence = failure == "tamper-start-evidence"
         self.io.start_evidence_path = self.witness_dir / START_EVIDENCE
         self.io.before_start = self._assert_start_evidence
         with locked_gate(self.witness_dir, self.stage, BOOT, owner_uid=os.geteuid(),
-                         clock=self.io.clock, publish_release=publish_exclusive) as gate:
+                         clock=self.io.clock, publish_release=publish_exclusive, writer_guard=writer_guard) as gate:
             protected = ProtectedHost(self, failure)
 
             def seal_start_evidence(activation, slice_id, protected_host):
@@ -318,6 +322,36 @@ class SystemdProbeTest(unittest.TestCase):
             ("close-fd", 123), ("close-fd", 125), ("close-fd", 124)])
         self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
         self.assertFalse(self.release.exists())
+
+    def test_writer_contention_retires_verified_unstarted_probe_without_claim(self):
+        guard_path = self.witness_dir / supervisor.LEASE_WRITERS_LOCK
+        guard_path.touch()
+        guard_path.chmod(0o640)
+        with guard_path.open("rb") as contender:
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaisesRegex(supervisor.ProbeWriterBusy, "writers could not be excluded"):
+                self.simulate(writer_guard=supervisor.locked_lease_writers)
+        self.assertIn("preflight-without-claim", self.io.events)
+        self.assertIn("restoration", self.io.events)
+        self.assertIn("release-window", self.io.events)
+        self.assertNotIn("preflight", self.io.events)
+        self.assertNotIn("start-transient", self.io.events)
+        self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
+        self.assertFalse(self.release.exists())
+
+    def test_writer_contention_retains_window_if_unstarted_slice_is_not_proven_empty(self):
+        guard_path = self.witness_dir / supervisor.LEASE_WRITERS_LOCK
+        guard_path.touch()
+        guard_path.chmod(0o640)
+        self.io.empty_receipt_mismatch = True
+        with guard_path.open("rb") as contender:
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(BaseExceptionGroup) as raised:
+                self.simulate(writer_guard=supervisor.locked_lease_writers)
+        self.assertIn("bound process and slice were not proved empty", str(raised.exception.exceptions[-1]))
+        self.assertNotIn("release-window", self.io.events)
+        self.assertNotIn("start-transient", self.io.events)
+        self.assertEqual(self.witness.read_bytes(), record(BOOT, "ready"))
 
     def test_unverified_process_isolation_refuses_release_and_proves_stop(self):
         self.io.runtime_isolated = False

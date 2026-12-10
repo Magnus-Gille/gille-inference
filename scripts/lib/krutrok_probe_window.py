@@ -136,10 +136,13 @@ class GatewayBoundProbeHost:
         self.restored = False
         self.lease_digest = None
 
-    def verify_window_and_host(self):
-        self.require_work_authorized()
+    def verify_window_without_claim(self):
         self.host.verify_host_preflight()
         self.lease_digest = self.control.exchange(b"verify-prepare")
+
+    def verify_window_and_host(self):
+        self.require_work_authorized()
+        self.verify_window_without_claim()
         self.host.claim_approved_run()
 
     def verified_lease_digest(self) -> str:

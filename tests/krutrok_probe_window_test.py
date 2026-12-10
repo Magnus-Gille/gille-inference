@@ -155,6 +155,16 @@ class WindowControlTest(unittest.TestCase):
         self.assertEqual(events, ["host", b"verify-prepare", "claim"])
         self.assertEqual(host.verified_lease_digest(), LEASE_DIGEST)
 
+    def test_no_start_window_verifies_the_lease_without_consuming_approval(self):
+        control, local_host = Mock(), Mock()
+        control.exchange.return_value = LEASE_DIGEST
+        host = GatewayBoundProbeHost(control, local_host)
+        host.verify_window_without_claim()
+        local_host.verify_host_preflight.assert_called_once_with()
+        local_host.claim_approved_run.assert_not_called()
+        control.exchange.assert_called_once_with(b"verify-prepare")
+        self.assertEqual(host.verified_lease_digest(), LEASE_DIGEST)
+
     def test_gateway_refusal_does_not_consume_the_single_run_approval(self):
         control, local_host = Mock(), Mock()
         control.exchange.side_effect = ProbeRefused("refused")

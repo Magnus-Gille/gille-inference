@@ -350,6 +350,7 @@ class PreparedProbe:
 class ProtectedProbeHost(Protocol):
     def require_work_authorized(self) -> None: ...
     def verify_window_and_host(self) -> None: ...
+    def verify_window_without_claim(self) -> None: ...
     def verified_lease_digest(self) -> str: ...
     def verify_effective_isolation(self, process: PreparedProbe) -> None: ...
     def verify_owned_window(self) -> None: ...
@@ -372,19 +373,39 @@ class SystemdProbeOperations:
         self.protected_baseline = None
         self.protected_pidfds = []
 
-    def verify_window_and_host(self):
-        with self.io.until(self.deadline_ns - RESERVE_NS):
+    def _verify_host_before_start(self, deadline):
+        with self.io.until(deadline):
             self.protected_baseline = self.io.protected_state()
             for service in self.protected_baseline.services:
                 self.protected_pidfds.append(self.io.pin(service.pid))
             self._verify_protected_baseline()
+            self.approved_files = self.io.artifacts()
+            service = self.io.state(SERVICE)
+            parent = self.io.state(SLICE)
+            if (service != UnitState("inactive", "dead", "", "", "", 0)
+                    or parent.active != "active" or parent.group != SLICE_GROUP or parent.job):
+                raise ProbeRefused("probe requires an unclaimed service name and the prepared slice")
+            self.original_service, self.original_slice = service, parent
+
+    def verify_window_and_host(self):
+        self._verify_host_before_start(self.deadline_ns - RESERVE_NS)
         self.host.verify_window_and_host()
-        self.approved_files = self.io.artifacts()
-        service = self.io.state(SERVICE)
-        parent = self.io.state(SLICE)
-        if service != UnitState("inactive", "dead", "", "", "", 0) or not self._active_slice():
-            raise ProbeRefused("probe requires an unclaimed service name and the prepared slice")
-        self.original_service, self.original_slice = service, parent
+
+    def _capture_empty_slice(self):
+        evidence = self.io.verifier("capture-empty-slice")
+        candidate = self.io.cgroup(SLICE_GROUP)
+        if evidence != {"check": "capture-empty-slice", "sliceDevice": candidate.device, "sliceInode": candidate.inode}:
+            raise ProbeRefused("captured cgroup slice did not match the live directory")
+        return candidate
+
+    def retire_without_start(self):
+        self._verify_host_before_start(self.deadline_ns)
+        with self.io.until(self.deadline_ns):
+            self.slice = self._capture_empty_slice()
+        self.host.verify_window_without_claim()
+        self.stop_and_verify_empty(None)
+        self.verify_restoration()
+        self.release_window_and_verify()
 
     def _wait(self, check, deadline):
         while self.io.clock() < deadline:
@@ -396,12 +417,6 @@ class SystemdProbeOperations:
             self.io.sleep(0.025)
         raise ProbeRefused("fixed systemd state was not proven within its budget")
 
-    def _active_slice(self):
-        state = self.io.state(SLICE)
-        if state.active == "active" and state.group == SLICE_GROUP and not state.job:
-            return state
-        return None
-
     def prepare_unit(self):
         self.host.require_work_authorized()
         start_deadline = min(self.deadline_ns - RESERVE_NS, self.io.clock() + 4_000_000_000)
@@ -409,10 +424,7 @@ class SystemdProbeOperations:
             if (self.io.artifacts() != self.approved_files or self.io.state(SERVICE) != self.original_service
                     or self.io.state(SLICE) != self.original_slice or self.io.clock() >= start_deadline):
                 raise ProbeRefused("systemd state changed or prepare budget expired")
-            evidence = self.io.verifier("capture-empty-slice")
-            candidate = self.io.cgroup(SLICE_GROUP)
-            if evidence != {"check": "capture-empty-slice", "sliceDevice": candidate.device, "sliceInode": candidate.inode}:
-                raise ProbeRefused("captured cgroup slice did not match the live directory")
+            candidate = self._capture_empty_slice()
             self.slice = candidate
             self.activation = secrets.token_hex(16)
             self.seal_start_evidence(self.activation, candidate, self.protected_baseline)

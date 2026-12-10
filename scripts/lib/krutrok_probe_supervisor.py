@@ -6,7 +6,7 @@ does not authorize an evaluation, take a lease, install a service, or accept RPC
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 import fcntl
 import json
@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import stat
+import time
 from typing import Protocol
 
 from .accounted_host_io import PinnedDirectory, boottime_ns, read_kernel_file, rename_noreplace
@@ -22,6 +23,7 @@ WITNESS = "witness.json"
 START_EVIDENCE = "probe-start.json"
 MAX_START_EVIDENCE = 16_384
 LOCK = "supervisor.lock"
+LEASE_WRITERS_LOCK = "lease-writers.lock"
 RELEASE = "release"
 HOST_WITNESS = "/var/lib/gille-gpu-recovery"
 HOST_STAGE = "/run/krutrok-gpu-accounting"
@@ -30,15 +32,23 @@ ID = re.compile(r"[0-9a-f]{32}")
 WORK_NS = 8_000_000_000
 STOP_NS = 3_000_000_000
 RESERVE_NS = WORK_NS + STOP_NS
+WRITER_WAIT_SECONDS = 0.25
 
 
 class ProbeRefused(RuntimeError):
     pass
 
 
+class ProbeWriterBusy(ProbeRefused):
+    pass
+
+
 class TrustedProbeOperations(Protocol):
     def verify_window_and_host(self) -> None:
-        """Verify approved identity, exclusive drain and protected state before any mutation."""
+        """Verify approved identity, exclusive drain and protected state under the writer lock."""
+
+    def retire_without_start(self) -> None:
+        """Verify the unstarted probe and retire the exclusive window without claiming approval."""
 
     def prepare_unit(self) -> str:
         """Start the fixed waiting unit and return its systemd invocation ID."""
@@ -160,8 +170,43 @@ def replace(directory_fd, source, destination):
     os.replace(source, destination, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
 
 
+@contextmanager
+def locked_lease_writers(witness):
+    """Use the same kernel lock as the gateway and canonical lease clients."""
+    witness.check()
+    try:
+        fd = os.open(LEASE_WRITERS_LOCK, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                     dir_fd=witness.fd)
+    except OSError as error:
+        raise ProbeRefused("GPU lease writer lock is unavailable") from error
+    try:
+        original = os.fstat(fd)
+        check_file(original, witness, 0o640)
+        if original.st_size != 0:
+            raise ProbeRefused("GPU lease writer lock has unexpected content")
+        retry_until = time.monotonic() + WRITER_WAIT_SECONDS
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as error:
+                remaining = retry_until - time.monotonic()
+                if remaining <= 0:
+                    raise ProbeWriterBusy("GPU lease writers could not be excluded") from error
+                time.sleep(min(0.01, remaining))
+            except OSError as error:
+                raise ProbeRefused("GPU lease writer lock could not be acquired") from error
+        current = os.stat(LEASE_WRITERS_LOCK, dir_fd=witness.fd, follow_symlinks=False)
+        if identity(original) != identity(current) or original.st_gid != current.st_gid or current.st_size != 0:
+            raise ProbeRefused("GPU lease writer lock changed")
+        witness.check()
+        yield
+    finally:
+        os.close(fd)
+
+
 class DurableProbeGate:
-    def __init__(self, witness, stage, lock_fd, boot_id, *, clock, publish_release):
+    def __init__(self, witness, stage, lock_fd, boot_id, *, clock, publish_release, writer_guard):
         if BOOT_ID.fullmatch(boot_id) is None:
             raise ProbeRefused("invalid host boot identity")
         self.witness = witness
@@ -170,6 +215,7 @@ class DurableProbeGate:
         self.boot_id = boot_id
         self.clock = clock
         self.publish_release = publish_release
+        self.writer_guard = writer_guard
         self.used = False
         self.run_id = None
         self.deadline_ns = None
@@ -216,31 +262,41 @@ class DurableProbeGate:
         return previous_boot
 
     def renew_after_verified_boot(self, previous_boot: str) -> None:
-        self.require_unused()
-        if self.prior_ready_boot() != previous_boot:
-            raise ProbeRefused("previous ready boot changed during reconciliation")
-        self.used = True
-        publish(self.witness, WITNESS, record(self.boot_id, "ready"), replace)
+        with self.writer_guard(self.witness):
+            self.require_unused()
+            if self.prior_ready_boot() != previous_boot:
+                raise ProbeRefused("previous ready boot changed during reconciliation")
+            self.used = True
+            publish(self.witness, WITNESS, record(self.boot_id, "ready"), replace)
 
     def require_reserve(self, deadline_ns: int) -> None:
         if (type(deadline_ns) is not int or not 0 < deadline_ns < 2**64
                 or deadline_ns - self.clock() < RESERVE_NS):
             raise ProbeRefused("probe window has insufficient work and stop reserve")
 
-    def block(self, run_id: str, deadline_ns: int) -> None:
+    def require_ready_to_start(self) -> None:
         self.require_unused()
         self.check_lock()
-        self.require_reserve(deadline_ns)
-        if ID.fullmatch(run_id) is None:
-            raise ProbeRefused("invalid probe run")
         ready = record(self.boot_id, "ready")
         if read_record(self.witness, WITNESS) not in (ready, ready[:-1]):
             raise ProbeRefused("host recovery is not ready for a new probe")
         self.require_empty_stage()
-        self.used = True
-        self.attempted_block = record(self.boot_id, "closed", run_id=run_id, deadline_ns=deadline_ns)
-        publish(self.witness, WITNESS, self.attempted_block, replace)
-        self.claim_block(run_id, deadline_ns, self.attempted_block)
+
+    def block(self, run_id: str, deadline_ns: int, verify_before_publish=lambda: None) -> None:
+        self.require_unused()
+        self.require_reserve(deadline_ns)
+        if ID.fullmatch(run_id) is None:
+            raise ProbeRefused("invalid probe run")
+        with self.writer_guard(self.witness):
+            self.require_ready_to_start()
+            self.require_reserve(deadline_ns)
+            verify_before_publish()
+            self.require_ready_to_start()
+            self.require_reserve(deadline_ns)
+            self.used = True
+            self.attempted_block = record(self.boot_id, "closed", run_id=run_id, deadline_ns=deadline_ns)
+            publish(self.witness, WITNESS, self.attempted_block, replace)
+            self.claim_block(run_id, deadline_ns, self.attempted_block)
 
     def claim_block(self, run_id: str, deadline_ns: int, value: bytes) -> None:
         self.run_id = run_id
@@ -372,25 +428,26 @@ class DurableProbeGate:
         publish(self.stage, RELEASE, value, publish_before_deadline)
 
     def finish_after_verified_restoration(self) -> None:
-        self.require_owned_block()
-        try:
-            value = read_record(self.stage, RELEASE)
-        except FileNotFoundError:
-            pass
-        else:
-            if value != self.issued:
-                raise ProbeRefused("refusing to retire a different probe release")
-            os.unlink(RELEASE, dir_fd=self.stage.fd)
-            os.fsync(self.stage.fd)
-        publish(self.witness, WITNESS, record(self.boot_id, "ready"), replace)
-        self.run_id = None
-        self.deadline_ns = None
-        self.blocked_record = None
+        with self.writer_guard(self.witness):
+            self.require_owned_block()
+            try:
+                value = read_record(self.stage, RELEASE)
+            except FileNotFoundError:
+                pass
+            else:
+                if value != self.issued:
+                    raise ProbeRefused("refusing to retire a different probe release")
+                os.unlink(RELEASE, dir_fd=self.stage.fd)
+                os.fsync(self.stage.fd)
+            publish(self.witness, WITNESS, record(self.boot_id, "ready"), replace)
+            self.run_id = None
+            self.deadline_ns = None
+            self.blocked_record = None
 
 
 @contextmanager
 def locked_gate(witness_dir, stage_dir, boot_id, *, owner_uid=0,
-                clock=boottime_ns, publish_release=rename_noreplace):
+                clock=boottime_ns, publish_release=rename_noreplace, writer_guard=nullcontext):
     """Fixed root paths in production. Alternate paths and clock are for isolated fixtures."""
     with ExitStack() as stack:
         witness = PinnedDirectory(str(witness_dir), owner_uid=owner_uid, private_target=False)
@@ -404,13 +461,15 @@ def locked_gate(witness_dir, stage_dir, boot_id, *, owner_uid=0,
             raise ProbeRefused("another probe supervisor owns the lock") from error
         stage = PinnedDirectory(str(stage_dir), owner_uid=owner_uid, private_target=False)
         stack.callback(stage.close)
-        gate = DurableProbeGate(witness, stage, fd, boot_id, clock=clock, publish_release=publish_release)
+        gate = DurableProbeGate(witness, stage, fd, boot_id, clock=clock, publish_release=publish_release,
+                                writer_guard=writer_guard)
         gate.check_lock()
         yield gate
 
 
 def open_host_gate():
-    return locked_gate(HOST_WITNESS, HOST_STAGE, read_kernel_file("/proc/sys/kernel/random/boot_id", 64))
+    return locked_gate(HOST_WITNESS, HOST_STAGE, read_kernel_file("/proc/sys/kernel/random/boot_id", 64),
+                       writer_guard=locked_lease_writers)
 
 
 def reconcile_probe_boot(operations: TrustedProbeBootRecovery, gate: DurableProbeGate) -> None:
@@ -436,9 +495,8 @@ def supervise_probe(operations: TrustedProbeOperations, gate: DurableProbeGate, 
     """Run a single probe. Loss of the supervisor leaves the durable witness closed."""
     gate.require_unused()
     gate.require_reserve(deadline_ns)
-    operations.verify_window_and_host()
     try:
-        gate.block(run_id, deadline_ns)
+        gate.block(run_id, deadline_ns, operations.verify_window_and_host)
     except BaseException as block_error:
         try:
             if gate.reconcile_interrupted_block(run_id, deadline_ns):
@@ -447,6 +505,9 @@ def supervise_probe(operations: TrustedProbeOperations, gate: DurableProbeGate, 
                 operations.verify_restoration()
                 operations.release_window_and_verify()
                 gate.finish_after_verified_restoration()
+            elif isinstance(block_error, ProbeWriterBusy):
+                gate.require_ready_to_start()
+                operations.retire_without_start()
         except BaseException as cleanup_error:
             raise BaseExceptionGroup("could not reconcile the attempted probe block",
                                      [block_error, cleanup_error]) from None
