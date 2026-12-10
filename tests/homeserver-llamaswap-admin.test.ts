@@ -32,6 +32,9 @@ let mockPort = 0;
 let lastUnloadPath = "";
 let chatRequestCount = 0;
 let chatShouldFail = false;
+// When set, chat completions answer with this status after reading the body (INFER-570).
+let chatStatus: number | null = null;
+let chatBodies: Array<{ body: string; contentLength: string | undefined }> = [];
 let runningStatus = 200;
 let runningModels: Array<{ model: string; state: string; cmd?: string; proxy?: string; ttl?: number }> = [];
 let runningPayloadOverride: unknown | undefined;
@@ -84,6 +87,13 @@ function startMock(): Promise<void> {
         return;
       }
 
+      if (url === "/v1/chat/completions" && method === "POST" && chatStatus !== null) {
+        chatRequestCount += 1;
+        chatBodies.push({ body: Buffer.concat(chunks).toString("utf8"), contentLength: req.headers["content-length"] });
+        res.writeHead(chatStatus, { "content-type": "application/json" });
+        res.end("{}");
+        return;
+      }
       if (url === "/v1/chat/completions" && method === "POST") {
         chatRequestCount += 1;
         if (chatShouldFail) {
@@ -147,6 +157,8 @@ beforeEach(() => {
   lastUnloadPath = "";
   chatRequestCount = 0;
   chatShouldFail = false;
+  chatStatus = null;
+  chatBodies = [];
   runningStatus = 200;
   runningModels = [];
   runningPayloadOverride = undefined;
@@ -265,6 +277,21 @@ describe("getRunningSnapshot", () => {
     ]);
     expect(snapshot[0]).not.toHaveProperty("cmd");
     expect(snapshot[0]).not.toHaveProperty("proxy");
+  });
+
+  it("adds only the upstream port, for admission, when asked (INFER-557)", async () => {
+    runningModels = [
+      { model: "llama3.2:8b", state: "ready", ttl: 900, cmd: "llama-server --api-key secret", proxy: "http://127.0.0.1:9000" },
+      { model: "qwen2.5:7b", state: "loading", cmd: "llama-server --port 9001 -m x.gguf" },
+      { model: "other", state: "ready", cmd: "private command" },
+    ];
+    const snapshot = await llamaswap.getRunningSnapshot(undefined, { withPorts: true });
+    expect(snapshot).toEqual([
+      { model: "llama3.2:8b", state: "ready", ttlSeconds: 900, port: 9000 },
+      { model: "qwen2.5:7b", state: "loading", ttlSeconds: null, port: 9001 },
+      { model: "other", state: "ready", ttlSeconds: null },
+    ]);
+    expect(JSON.stringify(snapshot)).not.toContain("secret");
   });
 
   it("a caller signal cancels a /running response whose body stalls after the headers", async () => {
@@ -548,6 +575,20 @@ describe("loadModel start lease", () => {
     const a = leasedAdmission();
     const r = await llamaswap.loadModel("llama3.2:3b", { beforeModelStart: a.admission });
     expect(r.ok).toBe(false);
+    expect(a.leases.size).toBe(0);
+  });
+
+  it("a 421 does not replay the warm-up: one POST per lease, framed with Content-Length", async () => {
+    runningModels = [];
+    chatStatus = 421;
+    const before = chatRequestCount;
+    const a = leasedAdmission();
+    const r = await llamaswap.loadModel("llama3.2:3b", { beforeModelStart: a.admission });
+    expect(r.ok).toBe(false);
+    expect(a.heldDuringCall()).toBe(1);
+    expect(chatRequestCount - before).toBe(1);
+    expect(JSON.parse(chatBodies[0]!.body)).toMatchObject({ model: "llama3.2:3b", max_tokens: 1 });
+    expect(chatBodies[0]!.contentLength).toBe(String(Buffer.byteLength(chatBodies[0]!.body)));
     expect(a.leases.size).toBe(0);
   });
 });

@@ -44,6 +44,12 @@ export interface HostMemoryAdmissionConfig {
    * attribution reads only this device; without it attribution stays `gtt_device_unbound`.
    */
   gpuServingPciAddress?: string;
+  /**
+   * Source of the residency generation (`HOMESERVER_HOST_MEMORY_RESIDENCY_GENERATION`, INFER-557).
+   * `procfs` binds eviction credit to the upstream process identity; `off` (default) keeps the
+   * same-id reload gap, which ADR-008 lists as blocking enforce.
+   */
+  residencyGeneration?: "off" | "procfs";
 }
 
 export type HostMemoryOutcome = "not_needed" | "allow" | "refuse";
@@ -202,6 +208,11 @@ export function decideHostMemoryAdmission(input: {
    * read is already back in MemAvailable and must not be credited twice.
    */
   creditRunning?: Array<{ model: string; state: string }> | null;
+  /**
+   * Models whose `ready` rows lack a proven residency generation (INFER-557). Their held leases are
+   * debited rather than suppressed: the row may stand for a reload the memory sample predates.
+   */
+  unprovenReady?: ReadonlySet<string>;
 }): HostMemoryDecision {
   const { requestedModel, running, memory, config } = input;
   const leases = input.leases ?? [];
@@ -258,7 +269,9 @@ export function decideHostMemoryAdmission(input: {
   // Start leases (INFER-352): admitted starts the snapshot does not show yet. A model the snapshot
   // shows `starting` is already debited above and one it shows `ready` is already allocated, so
   // neither is counted again. Each model counts once, however many leases name it.
-  const visible = new Set((running ?? []).filter((r) => r.state === "starting" || r.state === "ready").map((r) => r.model));
+  const visible = new Set((running ?? [])
+    .filter((r) => r.state === "starting" || (r.state === "ready" && input.unprovenReady?.has(r.model) !== true))
+    .map((r) => r.model));
   const leased = new Map<string, number>();
   const suppressed = new Map<string, number>();
   for (const lease of leases) {
@@ -419,6 +432,13 @@ export interface HostMemoryAdmissionDeps {
    * Defaults to DEFAULT_START_LEASE_TTL_MS.
    */
   leaseTtlMs?: number;
+  /**
+   * Residency generation (INFER-557): upstream port → kernel process identity, or null when
+   * ambiguous. Throws when unavailable. When set, eviction credit and lease suppression require a
+   * resident whose identity is the same before the first credit snapshot and after the revalidation
+   * snapshot; otherwise neither is granted. Unset keeps the earlier behaviour (no generation check).
+   */
+  readGenerations?: (signal: AbortSignal) => Promise<Map<number, string | null>>;
 }
 
 // ─── Start leases (INFER-352, ADR-008) ───────────────────────────────────────────────
@@ -569,6 +589,10 @@ export function dispatchHoldingLease<T>(lease: StartLease | null, dispatch: () =
 const NOT_SENT_CODES: ReadonlySet<string> = new Set([
   "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "EADDRNOTAVAIL",
   "UND_ERR_CONNECT_TIMEOUT", "ERR_INVALID_URL", "UND_ERR_INVALID_ARG",
+  // TLS verification fails during the handshake, before any request byte (Codex round 4 on #562).
+  "CERT_HAS_EXPIRED", "CERT_NOT_YET_VALID", "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "ERR_TLS_CERT_ALTNAME_INVALID",
+  "INVALID_PURPOSE",
 ]);
 
 function provenNotSent(err: unknown): boolean {
@@ -648,6 +672,25 @@ function withDeadline<T>(run: (signal: AbortSignal) => Promise<T>, ms: number, w
       (err: unknown) => { clearTimeout(timer); reject(err); },
     );
   });
+}
+
+/**
+ * Share of the admission budget the optional residency-generation proof may not use, so the memory
+ * read and the revalidation snapshot always get time (Codex round 1 on #564).
+ */
+const GENERATION_MANDATORY_RESERVE_FRACTION = 0.4;
+
+/**
+ * The port of `model`'s only row in `rows`, if that row is `ready`, has a port, and no other row
+ * claims the same port. Anything else (no row, several rows, a shared port) is ambiguous: null.
+ */
+function soleReadyPort(rows: readonly RunningSnapshotEntry[] | null, model: string): number | null {
+  if (rows === null) return null;
+  const own = rows.filter((r) => r.model === model);
+  if (own.length !== 1 || own[0]!.state !== "ready") return null;
+  const port = own[0]!.port ?? null;
+  if (port === null) return null;
+  return rows.filter((r) => (r.port ?? null) === port).length === 1 ? port : null;
 }
 
 export type HostMemoryRejection =
@@ -785,6 +828,34 @@ export async function admitHostMemoryWithLease(
         return busy();
       }
 
+      // Residency generation, first bracket (INFER-557). Read only on the slow path, so the resident
+      // fast path stays free of procfs reads. The identity is taken before a fresh snapshot, so a
+      // reload after the identity read shows up as a different identity at the closing bracket.
+      // Proof is read only where it can change the decision: a ready resident with reclaim credit,
+      // or a ready model with a held lease that its row could suppress. The opening bracket never
+      // eats into the time kept for the mandatory memory read and revalidation (Codex round 1 on #564).
+      // A configured procfs generation always demands proof: a caller that wires no reader gets an
+      // unavailable generation, never the unproven pre-INFER-557 behaviour (Codex on the #564 merge).
+      // The config alone decides: an injected reader never overrides an explicit or default `off`
+      // (Codex check of c0d45ef on #564).
+      const readGenerations = config.residencyGeneration !== "procfs" ? undefined
+        : deps.readGenerations ?? (async (): Promise<Map<number, string | null>> => { throw new Error("residency generation reader not wired"); });
+      let generationsBefore: Map<number, string | null> | null = null;
+      let generationSnapshot: RunningSnapshotEntry[] | null = null;
+      const heldModels = new Set(leases.map((lease) => lease.model));
+      const mayEarnCredit = (running ?? []).some((r) => r.model !== model && r.state === "ready"
+        && ((config.modelReclaimBytes.get(r.model) ?? 0) > 0 || heldModels.has(r.model)));
+      const mandatoryReserveMs = Math.floor(budgetMs * GENERATION_MANDATORY_RESERVE_FRACTION);
+      if (readGenerations !== undefined && mayEarnCredit) {
+        try {
+          generationsBefore = await withDeadline((signal) => readGenerations(signal), remainingMs() - mandatoryReserveMs, "residency generation");
+          generationSnapshot = await withDeadline((signal) => deps.getRunning(signal), remainingMs() - mandatoryReserveMs, "residency generation snapshot");
+        } catch {
+          generationsBefore = null;
+          generationSnapshot = null;
+        }
+      }
+
       let memory: HostMemorySnapshot | null = null;
       let memoryError: string | undefined;
       try {
@@ -806,11 +877,13 @@ export async function admitHostMemoryWithLease(
       // Content-free status of the recheck, so calibration can tell a conservative refusal after a
       // failed recheck from measured memory pressure (Codex round 12).
       let revalidation: "ok" | "failed" | "not_needed" = "not_needed";
+      let revalidationSnapshot: RunningSnapshotEntry[] | null = null;
       const creditable = (running ?? []).filter((r) => r.model !== model && r.state === "ready");
       if (memory !== null && creditable.length > 0) {
         try {
           const after = await withDeadline((signal) => deps.getRunning(signal), remainingMs(), "residency revalidation");
           revalidation = "ok";
+          revalidationSnapshot = after;
           const stillReady = new Set(after.filter((r) => r.state === "ready").map((r) => r.model));
           creditRunning = creditable.filter((r) => stillReady.has(r.model));
           // A model that is starting, or already ready, in the second snapshot but was neither in the
@@ -833,6 +906,85 @@ export async function admitHostMemoryWithLease(
         }
       }
 
+      // Residency generation, closing bracket (INFER-557). A resident keeps its credit, and its
+      // `ready` row may suppress a held lease, only if each of the three snapshots (first, bracketing,
+      // revalidation) shows exactly one `ready` row for it on the same port, no other row claims that
+      // port, and the process identity on that port is unchanged across both reads (Codex round 1 on
+      // #564: the closing port was unchecked and duplicate rows multiplied credit).
+      // A proven reload (identity or port changed) is debited as an in-flight start: the replacement
+      // may have allocated after the memory sample. An unproven one (identity unavailable) only loses
+      // credit and suppression, because nothing shows a reload happened.
+      // A port change across the snapshots proves a reload on its own, without procfs: it is checked
+      // for every resident still `ready`, whether or not credit is at stake, and survives a failed
+      // closing procfs read (Codex round 2 on #564).
+      let creditGeneration: "proven" | "changed" | "unavailable" | "not_checked" = "not_checked";
+      let unprovenReady: Set<string> | undefined;
+      let creditDeniedBytes = 0;
+      // Residents left without proof (identity unavailable or ambiguous), counted on their own so a
+      // reload elsewhere in the same decision cannot hide them from gate C (Codex round 2 on #564).
+      let unprovenResidents = 0;
+      if (readGenerations !== undefined && creditRunning !== undefined) {
+        const candidates = [...new Map((creditRunning ?? []).map((r) => [r.model, r])).values()];
+        const snapshots = [running, generationSnapshot, revalidationSnapshot].filter((rows) => rows !== null);
+        const reloaded = new Set<string>();
+        for (const r of candidates) {
+          // Any two unambiguous ports that differ prove a reload, and so does a resident that is
+          // ready, then absent, then ready again (Codex round 3 on #564). Credit still needs all
+          // three snapshots to agree (below).
+          const ports = snapshots.map((rows) => soleReadyPort(rows, r.model)).filter((p) => p !== null);
+          const present = snapshots.map((rows) => rows!.some((row) => row.model === r.model && row.state === "ready"));
+          const reappeared = present.some((p, i) => !p && present.slice(0, i).some(Boolean) && present.slice(i + 1).some(Boolean));
+          if (new Set(ports).size > 1 || reappeared) reloaded.add(r.model);
+        }
+        let after: Map<number, string | null> | null = null;
+        // Without credit or a suppressible lease at stake the proof was not read and changes nothing.
+        if (mayEarnCredit && generationsBefore !== null && generationSnapshot !== null && revalidationSnapshot !== null && candidates.length > 0) {
+          try {
+            after = await withDeadline((signal) => readGenerations(signal), remainingMs(), "residency generation recheck");
+          } catch {
+            after = null;
+          }
+        }
+        const proven: RunningSnapshotEntry[] = [];
+        if (mayEarnCredit) {
+          for (const r of candidates) {
+            let ok = false;
+            if (!reloaded.has(r.model) && after !== null && snapshots.length === 3) {
+              const port = soleReadyPort(running, r.model);
+              if (port !== null && snapshots.every((rows) => soleReadyPort(rows, r.model) === port)) {
+                const g0 = generationsBefore!.get(port) ?? null;
+                const g3 = after.get(port) ?? null;
+                if (g0 !== null && g0 === g3) ok = true;
+                else if (g0 !== null && g3 !== null) reloaded.add(r.model);
+              }
+            }
+            if (ok) proven.push(r);
+            else {
+              creditDeniedBytes += config.modelReclaimBytes.get(r.model) ?? 0;
+              if (!reloaded.has(r.model)) unprovenResidents += 1;
+            }
+          }
+          creditGeneration = candidates.length === 0 ? "not_checked"
+            : proven.length === candidates.length ? "proven" : reloaded.size > 0 ? "changed" : "unavailable";
+          creditRunning = proven;
+        } else if (reloaded.size > 0) {
+          creditGeneration = "changed";
+          creditRunning = candidates.filter((r) => !reloaded.has(r.model));
+        }
+        if (reloaded.size > 0 && debitRunning !== null) {
+          debitRunning = [
+            ...debitRunning.filter((r) => !reloaded.has(r.model)),
+            ...[...reloaded].map((m) => ({ model: m, state: "starting" }) as RunningSnapshotEntry),
+          ];
+        }
+        if (mayEarnCredit) {
+          const provenModels = new Set(proven.map((r) => r.model));
+          unprovenReady = new Set((debitRunning ?? [])
+            .filter((r) => r.state === "ready" && !provenModels.has(r.model))
+            .map((r) => r.model));
+        }
+      }
+
       // Leases granted while the observations ran (shadow `admission_busy` leases, issued outside the
       // mutex) count too; the union keeps an earlier lease debited even if it was released meanwhile.
       const decisionLeases = [
@@ -840,7 +992,7 @@ export async function admitHostMemoryWithLease(
         ...registry.active(cutoff).filter((lease) => lease.afterSnapshot === true),
         ...[...recording.granted].map((granted) => ({ model: granted, afterSnapshot: true })),
       ];
-      const decision = decideHostMemoryAdmission({ requestedModel: model, running: debitRunning, memory, config, leases: decisionLeases, creditRunning });
+      const decision = decideHostMemoryAdmission({ requestedModel: model, running: debitRunning, memory, config, leases: decisionLeases, creditRunning, unprovenReady });
       const enforced = config.mode === "enforce";
       const refused = enforced && decision.outcome === "refuse";
       // Every request that goes on to the backend may start the model, so it holds a lease: in shadow
@@ -856,6 +1008,7 @@ export async function admitHostMemoryWithLease(
           ...(residencyError !== undefined ? { residencyError } : {}),
           ...(memoryError !== undefined ? { memoryError } : {}),
           revalidation,
+          ...(readGenerations !== undefined ? { creditGeneration, creditDeniedBytes, unprovenResidents } : {}),
           // Distinct leased models behind this decision (both samples plus leases granted meanwhile).
           activeLeases: new Set(decisionLeases.map((lease) => lease.model)).size,
           enforced,
@@ -953,8 +1106,10 @@ export function createModelStartAdmission(
     // own memory as eviction credit. Observe the other residents normally.
     let observationDeps: HostMemoryAdmissionDeps = options?.forceStart ? {
       ...deps,
+      // The rows stay (with a state that is neither ready nor starting), so a port they share with
+      // another resident still makes that port ambiguous (Codex on the #564 merge).
       getRunning: async (signal: AbortSignal) =>
-        (await deps.getRunning(signal)).filter((entry) => entry.model !== model),
+        (await deps.getRunning(signal)).map((entry) => (entry.model === model ? { ...entry, state: "force_reload" } : entry)),
     } : deps;
     const callTimeoutMs = options?.callTimeoutMs;
     if (callTimeoutMs !== undefined && Number.isFinite(callTimeoutMs) && callTimeoutMs > 0) {

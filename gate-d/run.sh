@@ -155,7 +155,7 @@ TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || true)"
 # a name the R3-io gate bans, so a preload removes them (Node 24 rejects --no-experimental-fetch;
 # Codex reviews, INFER-521). The preload's path goes into NODE_OPTIONS unquoted, so it must be free
 # of whitespace and quotes; the probe below fails closed before any arm runs otherwise.
-GRADING_NODE_OPTIONS="--disallow-code-generation-from-strings --import=$REPO_ROOT/vendor/code-battle-gate-d-r3/no-net.mjs"
+GRADING_NODE_OPTIONS="--disallow-code-generation-from-strings --import=$REPO_ROOT/gate-d/no-net.mjs"
 # External grading of check.sh is bounded too: a candidate function the hidden oracle calls could
 # otherwise loop forever and stall a sequential sweep. GNU timeout kills the whole process group.
 # A malformed or zero cap would make timeout fail (125, recorded as a model failure) or disable the
@@ -163,6 +163,30 @@ GRADING_NODE_OPTIONS="--disallow-code-generation-from-strings --import=$REPO_ROO
 GRADE_CAP_S="${GATE_D_GRADE_CAP_S:-600}"
 if ! [[ "$GRADE_CAP_S" =~ ^[0-9]+$ ]] || [ "$((10#$GRADE_CAP_S))" -le 0 ]; then
   echo "error: GATE_D_GRADE_CAP_S must be a positive whole number of seconds (got '$GRADE_CAP_S')" >&2; exit 3
+fi
+# at-stop.sh runs up to two checks (tsc, visible tests), each under its own GNU timeout of
+# AT_STOP_CAP_S. timeout starts a new process group, which the outer wall's kill does not reach, so
+# a check's descendants could outlive the row if the outer wall fired first. The outer wall
+# therefore always outlasts both inner caps plus their kill grace and the copy (INFER-529). Why not
+# kill the inner groups from outside: the runner never learns their process-group ids, and GNU
+# timeout has no option to stay in its caller's group while still killing its child's descendants.
+# The default applies only when unset: an explicitly empty value is refused, as in the code-loop runner.
+# Only external corpora run at-stop.sh, so only they validate its settings: a stray value must not
+# stop a bundled r1/r2 sweep from starting or resuming (Codex review of #552).
+if [ "$EXTERNAL" = 1 ]; then
+  AT_STOP_CAP_S="${AT_STOP_CAP_S-120}"
+  AT_STOP_WALL_S="${AT_STOP_WALL_S-300}"
+  for v in AT_STOP_CAP_S AT_STOP_WALL_S; do
+    # At most a day, as in the code-loop runner (Codex review of #552).
+    if ! [[ "${!v}" =~ ^[0-9]{1,6}$ ]] || [ "$((10#${!v}))" -le 0 ] || [ "$((10#${!v}))" -gt 86400 ]; then
+      echo "error: $v must be a positive whole number of seconds, at most 86400 (got '${!v}')" >&2; exit 3
+    fi
+  done
+  AT_STOP_MIN_WALL_S=$(( 2 * (10#$AT_STOP_CAP_S + 5) + 60 ))
+  if [ "$((10#$AT_STOP_WALL_S))" -lt "$AT_STOP_MIN_WALL_S" ]; then
+    echo "  [warn] AT_STOP_WALL_S=$AT_STOP_WALL_S is below two AT_STOP_CAP_S checks; using ${AT_STOP_MIN_WALL_S}s" >&2
+    AT_STOP_WALL_S="$AT_STOP_MIN_WALL_S"
+  fi
 fi
 # check.sh's output goes to $3. External runs pass a runner-owned file outside the work dir, so an
 # arm cannot plant a FIFO where the grader writes; r1/r2 keep the work-dir .check.log.
@@ -196,6 +220,14 @@ if [ "$EXTERNAL" = 1 ]; then
 let codegen = true; try { new Function("return 1"); } catch { codegen = false; }
 process.exit(codegen || typeof fetch !== "undefined" || typeof WebSocket !== "undefined" ? 1 : 0);' </dev/null >/dev/null 2>&1; then
     echo "error: the grading hardening (no code generation from strings, no network globals) does not take effect with $(node --version 2>/dev/null || echo 'this node'); refusing to run" >&2
+    rm -rf "$PROBE_HOME"; exit 3
+  fi
+  # The I/O gate's own setup checks (pinned toolchain, the helpers' compiler) once, before any arm
+  # spends inference on tasks that could not be graded (Codex review of #552).
+  # It runs in grading_env, as every gate call does, so it resolves the helpers' compiler with exactly
+  # the NODE_OPTIONS check.sh gets (Codex round 15 on #552). The probe dir is its own HOME.
+  if ! grading_env "$PROBE_HOME" "$TIMEOUT_BIN" -k 10 120 node "$ROOT/io-gate.mjs" "$REPO_ROOT/node_modules" "$PROBE_HOME" "$PROBE_HOME" </dev/null >/dev/null 2>"$PROBE_HOME/io.err"; then
+    echo "error: the R3-io gate cannot run on this checkout: $(head -c 300 "$PROBE_HOME/io.err")" >&2
     rm -rf "$PROBE_HOME"; exit 3
   fi
   rm -rf "$PROBE_HOME"
@@ -524,8 +556,15 @@ PY
     fi
   fi
   if [ "$EXTERNAL" = 1 ] && [ -z "$special_file" ]; then
-    local io_rc=0
-    node "$REPO_ROOT/vendor/code-battle-gate-d-r3/io-gate.mjs" "$REPO_ROOT/node_modules" "$T/repo" "$W" >"$CHECK_LOG" 2>&1 </dev/null || io_rc=$?
+    local io_rc=0 io_home
+    # grading_env: the gate must resolve the helpers' compiler with the NODE_OPTIONS check.sh gets; an
+    # inherited --conditions could approve one entry here and load another there (Codex round 15 on #552).
+    if io_home="$(mktemp -d "$WORKROOT/${id}-io-home-XXXX")"; then
+      grading_env "$io_home" node "$REPO_ROOT/gate-d/io-gate.mjs" "$REPO_ROOT/node_modules" "$T/repo" "$W" >"$CHECK_LOG" 2>&1 </dev/null || io_rc=$?
+      rm -rf "$io_home"
+    else
+      io_rc=2
+    fi
     # Defence in depth (Codex review): candidate code naming .git in any case could reach the
     # unscanned .git directory on a case-insensitive filesystem, so it fails R3-io as well.
     if [ "$io_rc" = 0 ]; then
@@ -551,7 +590,7 @@ PY
   # allowlist as check.sh's G0-files gate. A workspace that grading will reject anyway (for example
   # a rewritten package.json test script) is never executed; its at-stop fields stay null. Then the
   # copy runs with a minimal environment: no inherited credentials or tokens, and a throwaway HOME.
-  local AT_STOP_JSON="{}" AT_STOP_W="" AT_STOP_HOME="" at_stop_skip=""
+  local AT_STOP_JSON="{}" AT_STOP_W="" AT_STOP_HOME="" at_stop_skip="" at_stop_deadline=""
   if [ "$EXTERNAL" = 1 ]; then
     if [ -n "$special_file" ]; then
       # A FIFO, socket or device in the workspace: neither at-stop nor check.sh may read it, since
@@ -568,10 +607,22 @@ PY
          && cp -R "$W/." "$AT_STOP_W/" && rm -rf "$AT_STOP_W/.git"; then
       # No .git in the copy: R3-io and the scope check never inspect it, so a module placed there
       # could otherwise be imported and executed by the visible tests (Codex review, INFER-521).
-      AT_STOP_JSON="$( cd "$AT_STOP_W" && grading_env "$AT_STOP_HOME" \
-          env AT_STOP_CAP_S="${AT_STOP_CAP_S:-120}" AT_STOP_TOOLCHAIN="$REPO_ROOT/node_modules" \
-          "$TIMEOUT_BIN" -k 10 "${AT_STOP_WALL_S:-300}" bash "$ROOT/at-stop.sh" "$T" "$AT_STOP_W" </dev/null 2>/dev/null )" \
-        || AT_STOP_JSON="{}"
+      # The deadline is read after the copy, right before the outer timeout starts, so the copy's
+      # time is not taken from the checks' budget (Codex round 16). It is its own checked, time-boxed
+      # assignment, not part of the at-stop command's arguments: there a failed read would pass an
+      # empty deadline and a stalled one would hang before any timeout starts (Codex round 15 on
+      # #552). System-wide CLOCK_MONOTONIC, not time.monotonic(), whose origin is per process on
+      # macOS Python 3.9. -I and the runner's directory: nothing is imported from the workspace.
+      if at_stop_deadline="$("$TIMEOUT_BIN" -k 5 30 python3 -I -c 'import sys, time; print(int(time.clock_gettime(time.CLOCK_MONOTONIC)) + int(sys.argv[1]))' "$((10#$AT_STOP_WALL_S))" </dev/null)" \
+         && [[ "$at_stop_deadline" =~ ^[0-9]+$ ]]; then
+        AT_STOP_JSON="$( cd "$AT_STOP_W" && grading_env "$AT_STOP_HOME" \
+            env AT_STOP_CAP_S="$((10#$AT_STOP_CAP_S))" AT_STOP_TOOLCHAIN="$REPO_ROOT/node_modules" \
+            AT_STOP_DEADLINE="$at_stop_deadline" \
+            "$TIMEOUT_BIN" -k 10 "$AT_STOP_WALL_S" bash "$ROOT/at-stop.sh" "$T" "$AT_STOP_W" </dev/null 2>/dev/null )" \
+          || AT_STOP_JSON="{}"
+      else
+        at_stop_skip="the monotonic clock could not be read"
+      fi
     fi
     [ -n "$AT_STOP_W" ] && rm -rf "$AT_STOP_W"
     [ -n "$AT_STOP_HOME" ] && rm -rf "$AT_STOP_HOME"
