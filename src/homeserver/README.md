@@ -568,12 +568,15 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   returns at once with `{job_id, state, task_count, queue_position, …}`. Each task then runs in
   the gateway process through the `ask` handler itself, exactly like an `ask_batch` item, so the
   job adds no authority. One job runs at a time across the gateway (FIFO); inside a job at most
-  `min(key max_parallel, 4)` tasks run at once. A task refused before dispatch as `server_busy`,
+  `min(key max_parallel - 1, 4)` tasks run at once (at least 1), so a key with several slots keeps
+  one for interactive calls; with `max_parallel: 1` the job holds the key's only slot while a task
+  runs, and the key's interactive calls get `server_busy` meanwhile. A task refused before dispatch as `server_busy`,
   `model_temporarily_unavailable`, `rate_limited` or `insufficient_memory` is retried up to three
   times (waiting `retry_after_seconds`, else 15/30/45 s, clamped to 1–120 s); any other failure,
-  including an upstream timeout that may have used the GPU, is reported and not repeated.
+  including an upstream timeout that may have used the GPU, is reported and not repeated. No retry
+  starts after `job_cancel`, the run-time limit or gateway shutdown.
   `job_status {job_id}` reports `state` (`queued`, `running`, `completed`, `cancelled`, `stopped`
-  with `stop_reason` `credential_revoked`/`time_limit`/`gateway_shutdown`) and counts;
+  with `stop_reason` `credential_revoked`/`time_limit`/`gateway_shutdown`/`internal_error`) and counts;
   `job_result {job_id, offset?, limit?}` pages finished entries (the `ask_batch` entry shape,
   default 25, max 100, `next_offset` null on the last page); `job_cancel` starts no further task;
   `list_jobs` lists the caller's jobs.
@@ -584,10 +587,15 @@ the gateway, so the same **credit metering** (`reserveCredits`/`reconcileCredits
   task it re-checks the grant and the key by identity in the keystore, stops (`invalid_api_key`
   entries) if either is revoked or expired or the key's scope or tier changed, and refreshes the
   model allow-list, limits and concurrency from the key's current record. A job whose credential
-  no longer authenticates is dropped. Content capture follows `ask`: a job-level
+  no longer authenticates is dropped (a lookup that merely fails stops a running job but deletes
+  nothing). The same check runs again after admission, immediately before dispatch. A job keeps
+  running across OAuth access-token expiry and refresh as long as the grant itself is active and
+  the backing key unchanged: that is deliberate, since a job must outlive a short token lifetime;
+  revoking the grant or the key stops it. Content capture follows `ask`: a job-level
   `content_capture: "none"` (or the transport header) applies to every task and is echoed as
   `_meta.content_capture: "suppressed"` on acceptance; a per-item opt-out is refused.
-  Limits (hard): 100 tasks per job, 2 queued/running and 10 kept jobs per credential, 8
+  Limits (hard): 100 tasks per job, 2 queued/running and 10 kept jobs per credential (at the cap a
+  new job evicts that credential's own oldest finished job, never another's), 8
   queued/running and 32 kept per gateway, 6 h run time per job, 4 MiB stored results per job
   (an answer past the cap becomes a `result_too_large` entry; it was still metered).
   Jobs live **in memory only**: nothing reaches disk, results are dropped 24 h after the job

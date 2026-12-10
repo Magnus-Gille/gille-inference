@@ -1691,6 +1691,11 @@ interface ToolCallContext {
   contentCapture?: ContentCapture;
   /** Aborted when the client connection closes before the response is written (ask_batch stops starting tasks). */
   signal?: AbortSignal;
+  /**
+   * INFER-573: an async job task's credential re-check (grant and key by identity, scope and tier
+   * unchanged). Also run after admission, immediately before dispatch.
+   */
+  jobStillAuthorized?: () => boolean;
 }
 
 /** A tools/call result: a text content block + isError flag. Never throws for a tool error. */
@@ -1903,9 +1908,9 @@ async function callTool(
       ...(ctx.clientClosed === undefined ? {} : { clientClosed: ctx.clientClosed }),
       // Final pre-dispatch check (Codex rounds 6–7): a batch item, and any ask carrying key-granted
       // attachments, re-checks its exact credential; the latter also re-checks the grant is unchanged.
-      ...(ctx.signal !== undefined || (filesAccess?.mode === "key" && files !== undefined && files.length > 0) ? {
+      ...(ctx.signal !== undefined || ctx.jobStillAuthorized !== undefined || (filesAccess?.mode === "key" && files !== undefined && files.length > 0) ? {
         // A lookup that throws propagates, so the refund cause can tell it from a revoked key.
-        stillAuthorized: () => askBatchCredentialStillValid(ctx.principal)
+        stillAuthorized: () => (ctx.jobStillAuthorized !== undefined ? ctx.jobStillAuthorized() : askBatchCredentialStillValid(ctx.principal))
           && (filesAccess?.mode !== "key" || files === undefined || files.length === 0
             || JSON.stringify(getKeyFileRootsByHash(ctx.principal.keyHash)) === JSON.stringify(filesAccess.roots)),
       } : {}),
@@ -2228,13 +2233,13 @@ const SUBMIT_BATCH_DESCRIPTION =
   "Use it for work that would outlast an MCP client timeout (an evaluation over many cases, a cold model load). " +
   "Each item takes the ask tool's arguments and runs through exactly the same authorization, model allow-list, files grant, " +
   "credits, quotas, admission and content capture as a single ask (set content_capture on the job, not on items). " +
-  "One job runs at a time on the gateway (FIFO); inside a job tasks run at most min(key max_parallel, " +
-  `${ASK_BATCH_MAX_CONCURRENCY}) at a time. A task refused before dispatch as busy, rate-limited or short of memory is retried ` +
+  "One job runs at a time on the gateway (FIFO); inside a job tasks run at most min(key max_parallel - 1, " +
+  `${ASK_BATCH_MAX_CONCURRENCY}) at a time (at least 1), leaving a slot for interactive calls. A task refused before dispatch as busy, rate-limited or short of memory is retried ` +
   `up to ${ASK_JOB_MAX_RETRIES} times with backoff; other failures are reported, not retried. ` +
   "Then poll job_status and read job_result (paged, input order). Results live in gateway memory only, for " +
   `${DEFAULT_ASK_JOB_LIMITS.retentionMs / 3_600_000} h after the job finishes; a gateway restart drops them (job_status then says unknown job: resubmit). ` +
   "Only the credential that submitted a job (the same key, or the same OAuth grant) can see or cancel it. " +
-  `Limits: ${DEFAULT_ASK_JOB_LIMITS.maxActivePerOwner} queued or running and ${DEFAULT_ASK_JOB_LIMITS.maxRetainedPerOwner} kept jobs per credential, ` +
+  `Limits: ${DEFAULT_ASK_JOB_LIMITS.maxActivePerOwner} queued or running and ${DEFAULT_ASK_JOB_LIMITS.maxRetainedPerOwner} kept jobs per credential (a new job evicts your oldest finished one), ` +
   `${DEFAULT_ASK_JOB_LIMITS.maxRunMs / 3_600_000} h run time per job.`;
 
 function askJobToolDefs(askDef: McpToolDef): McpToolDef[] {
@@ -2327,6 +2332,7 @@ function askJobNotRunEntry(index: number, reason: AskJobNotRunReason): AskBatchE
     : reason === "credential_revoked" ? ["Not run: the key or grant that submitted this job was revoked, expired or changed.", "invalid_api_key", false]
     : reason === "time_limit" ? ["Not run: the job reached its run-time limit.", "job_time_limit", true]
     : reason === "gateway_shutdown" ? ["Not run: the gateway stopped.", "gateway_shutdown", true]
+    : reason === "internal_error" ? ["Not run: the job failed inside the gateway.", "upstream_error", false]
     : ["The answer was dropped: this job's stored results reached their size cap.", "result_too_large", false];
   return {
     index, ok: false, model: null, text: null, finish_reason: null, truncated: null, usage: null,
@@ -2435,10 +2441,19 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
       maxParallel: rec.maxParallel,
       creditLimit: rec.creditLimit,
     };
-    return Math.max(1, Math.min(rec.maxParallel > 0 ? rec.maxParallel : 1, ASK_BATCH_MAX_CONCURRENCY));
+    // Leave one of the key's parallel slots free for its interactive calls when it has more than one.
+    return Math.max(1, Math.min((rec.maxParallel > 0 ? rec.maxParallel : 1) - 1, ASK_BATCH_MAX_CONCURRENCY));
   };
-  // Long-lived gateway services only; the submitting request's abort/close signals are not carried.
-  const { clientClosed: _requestClosed, signal: _requestSignal, ...jobCtxBase } = ctx;
+  // Long-lived gateway services only. Neither the submitting request's abort/close signals nor its
+  // principal (whose revalidate closure holds the presented token) is carried into the job.
+  const { clientClosed: _requestClosed, signal: _requestSignal, principal: _requestPrincipal, ...jobCtxBase } = ctx;
+  const jobStillAuthorized = (): boolean => {
+    try {
+      return checkCredential() !== null;
+    } catch {
+      return false;
+    }
+  };
 
   const submitted_ = store.submit(owner, tasks, {
     checkCredential,
@@ -2450,20 +2465,20 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
       return askBatchEntry(index, { text: "This task failed inside the gateway; other tasks were not affected.", isError: true,
         meta: { m5_code: "upstream_error", retryable: false } });
     },
-    runTask: async (index, task, signal) => {
+    runTask: async (index, task, signal, shouldStop) => {
       const item = task as Record<string, unknown>;
       const taskArgs = batchCapture === undefined ? item : { ...item, content_capture: batchCapture };
       for (let attempt = 0; ; attempt++) {
-        const out = await callTool("ask", taskArgs, { ...jobCtxBase, principal: current, clientClosed: signal });
+        const out = await callTool("ask", taskArgs, { ...jobCtxBase, principal: current, clientClosed: signal, jobStillAuthorized });
         const entry = askBatchEntry(index, out);
         const code = entry.error?.m5_code ?? null;
-        if (entry.ok || code === null || !ASK_JOB_RETRY_CODES.has(code) || attempt >= ASK_JOB_MAX_RETRIES || signal.aborted) {
+        if (entry.ok || code === null || !ASK_JOB_RETRY_CODES.has(code) || attempt >= ASK_JOB_MAX_RETRIES || signal.aborted || shouldStop()) {
           return entry;
         }
         const hinted = entry.error?.retry_after_seconds;
         const delay = typeof hinted === "number" && Number.isFinite(hinted) ? hinted * 1000 : ASK_JOB_RETRY_DEFAULT_MS * (attempt + 1);
         await store.wait(Math.min(ASK_JOB_RETRY_MAX_MS, Math.max(ASK_JOB_RETRY_MIN_MS, delay)), signal);
-        if (signal.aborted || checkCredential() === null) return entry;
+        if (signal.aborted || shouldStop() || !jobStillAuthorized()) return entry;
       }
     },
   });

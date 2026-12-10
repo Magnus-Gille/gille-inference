@@ -442,6 +442,35 @@ describe("content_capture on MCP tools", () => {
     for (const marker of markers) expectAbsent(marker);
   });
 
+  it.each([["the job argument", "arg"], ["the X-Content-Capture header", "header"]])(
+    "an owner submit_batch opted out via %s runs every task with metadata only (INFER-573)", async (_label, via) => {
+      const markers = [canary("JOB_RUN_A"), canary("JOB_RUN_B")];
+      const ownerBefore = ownerRowCount();
+      const ledgerBefore = (getDb().prepare(`SELECT COUNT(*) AS n FROM delegations WHERE source = 'mcp-ask'`).get() as { n: number }).n;
+      const tasks = markers.map((prompt) => ({ model: "m1", prompt }));
+      const out = await mcp(ownerKey, "tools/call", { name: "submit_batch", arguments: via === "arg" ? { content_capture: "none", tasks } : { tasks } },
+        via === "header" ? "none" : undefined);
+      expect(out.body.result.isError).toBe(false);
+      expect(out.body.result._meta.content_capture).toBe("suppressed");
+      const jobId = out.body.result.structuredContent.job_id as string;
+      await (await import("../src/homeserver/mcp.js")).askJobsIdleForTests();
+      const page = await mcp(ownerKey, "tools/call", { name: "job_result", arguments: { job_id: jobId } });
+      const results = page.body.result.structuredContent.results as Array<{ index: number; ok: boolean; text: string }>;
+      expect(results.map((r) => [r.index, r.ok, r.text])).toEqual(markers.map((m, i) => [i, true, `echo ${m}`]));
+      await settle();
+      const ownerRows = getDb().prepare(`SELECT * FROM owner_request_log ORDER BY id DESC LIMIT @n`)
+        .all({ n: ownerRowCount() - ownerBefore }) as OwnerLogDbRow[];
+      expect(ownerRows).toHaveLength(markers.length);
+      for (const row of ownerRows) {
+        expect(row).toMatchObject({ alias: "cc-owner", messages_json: "", completion: "", content_capture: "suppressed" });
+      }
+      const ledgerRows = getDb().prepare(`SELECT prompt_excerpt, prompt_hash, content_capture FROM delegations WHERE source = 'mcp-ask' ORDER BY ts DESC, rowid DESC LIMIT @n`)
+        .all({ n: markers.length }) as Array<Record<string, unknown>>;
+      expect((getDb().prepare(`SELECT COUNT(*) AS n FROM delegations WHERE source = 'mcp-ask'`).get() as { n: number }).n - ledgerBefore).toBe(markers.length);
+      for (const row of ledgerRows) expect(row).toMatchObject({ prompt_excerpt: null, prompt_hash: "suppressed", content_capture: "suppressed" });
+      for (const marker of markers) expectAbsent(marker);
+    });
+
   it("ask_batch advertises the opt-out on the batch only, not on single tasks (INFER-533)", async () => {
     const out = await mcp(ownerKey, "tools/list", {});
     const batch = (out.body.result.tools as Array<{ name: string; inputSchema: any }>).find((t) => t.name === "ask_batch")!;

@@ -263,4 +263,22 @@ describe("asynchronous ask jobs", () => {
       expect(ms).toBeLessThanOrEqual(120_000);
     }
   });
+
+  it("cancels a running job: the task in flight finishes, no further task starts", async () => {
+    let release!: () => void;
+    hold = new Promise<void>((r) => { release = r; });
+    const before = upstreamHits;
+    const id = await submit(keys["serial"]!, [task(0, { prompt: "TASK-0 HOLD" }), task(1), task(2)]);
+    for (let i = 0; i < 50 && upstreamHits === before; i++) await new Promise((r) => setTimeout(r, 10));
+    const running = (await tool(keys["serial"]!, "job_cancel", { job_id: id })).result.structuredContent;
+    expect(running.state).toBe("running");
+    release();
+    hold = null;
+    await mcp.askJobsIdleForTests();
+    expect(upstreamHits - before).toBe(1);
+    const status = (await tool(keys["serial"]!, "job_status", { job_id: id })).result.structuredContent;
+    expect(status).toMatchObject({ state: "cancelled", done: 3, succeeded: 1 });
+    const r = (await tool(keys["serial"]!, "job_result", { job_id: id })).result.structuredContent.results;
+    expect(r.map((e: any) => e.error?.m5_code ?? "ok")).toEqual(["ok", "job_cancelled", "job_cancelled"]);
+  });
 });

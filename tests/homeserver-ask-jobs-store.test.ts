@@ -60,12 +60,22 @@ describe("AskJobStore", () => {
     expect(s.submit("a", ids(1), slow)).toEqual({ ok: false, reason: "owner_active_limit" });
     release();
     await s.idle();
+    const second = s.submit("a", ids(1), runner());
+    expect(second.ok).toBe(true);
+    await s.idle();
+    // At the per-owner cap a new job evicts the owner's OWN oldest finished job.
+    const listBefore = s.list("a").map((j) => j.job_id);
+    expect(listBefore).toHaveLength(2);
     expect(s.submit("a", ids(1), runner()).ok).toBe(true);
     await s.idle();
-    expect(s.submit("a", ids(1), runner())).toEqual({ ok: false, reason: "owner_retained_limit" });
-    expect(s.submit("b", ids(1), runner()).ok).toBe(true);
-    await s.idle();
+    const listAfter = s.list("a").map((j) => j.job_id);
+    expect(listAfter).toHaveLength(2);
+    expect(listAfter).not.toContain(listBefore[0]);
+    expect(listAfter).toContain(listBefore[1]);
+    // The gateway cap never evicts another owner's job: b fills the store, c is refused.
+    expect(s.submit("b", ids(1), slow).ok).toBe(true);
     expect(s.submit("c", ids(1), runner())).toEqual({ ok: false, reason: "gateway_retained_limit" });
+    expect(s.list("a")).toHaveLength(2);
   });
 
   it("drops finished jobs after the retention period", async () => {
@@ -140,5 +150,67 @@ describe("AskJobStore", () => {
     expect(s.status("a", firstId)).toMatchObject({ state: "stopped", stop_reason: "gateway_shutdown", succeeded: 1 });
     expect(s.status("b", secondId)).toMatchObject({ state: "stopped", stop_reason: "gateway_shutdown", succeeded: 0 });
     expect(s.submit("c", ids(1), runner()).ok).toBe(false);
+  });
+
+  it("refuses at the per-owner cap when none of the owner's jobs is finished", async () => {
+    const s = store({ maxActivePerOwner: 5, maxRetainedPerOwner: 2 });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const slow = runner({ runTask: async (index) => { await gate; return { index, ok: true, note: "" }; } });
+    expect(s.submit("a", ids(1), slow).ok).toBe(true);
+    expect(s.submit("a", ids(1), slow).ok).toBe(true);
+    expect(s.submit("a", ids(1), slow)).toEqual({ ok: false, reason: "owner_retained_limit" });
+    release();
+    await s.idle();
+  });
+
+  it("a credential check that throws stops the job but never deletes stored results", async () => {
+    let mode: "ok" | "throw" = "ok";
+    const r = runner({
+      checkCredential: () => { if (mode === "throw") throw new Error("SQLITE_BUSY"); return 1; },
+      runTask: async (index) => { if (index === 0) mode = "throw"; return { index, ok: true, note: "" }; },
+    });
+    const s = store();
+    const sub = s.submit("a", ids(3), r);
+    const id = sub.ok ? sub.summary.job_id : "";
+    await s.idle();
+    expect(s.status("a", id)).toMatchObject({ state: "stopped", stop_reason: "credential_revoked", succeeded: 1 });
+    mode = "ok";
+    expect(s.results("a", id, 0, 10)!.results).toHaveLength(3);
+  });
+
+  it("tells a running task to stop retrying once the job is cancelled", async () => {
+    const s = store();
+    let observed: boolean[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    let id = "";
+    const r = runner({
+      runTask: async (index, _task, _signal, shouldStop) => {
+        observed.push(shouldStop());
+        await gate;
+        observed.push(shouldStop());
+        return { index, ok: true, note: "" };
+      },
+    });
+    const sub = s.submit("a", ids(2), r);
+    id = sub.ok ? sub.summary.job_id : "";
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    s.cancel("a", id);
+    release();
+    await s.idle();
+    expect(observed).toEqual([false, true]);
+    expect(s.status("a", id)).toMatchObject({ state: "cancelled", done: 2, succeeded: 1 });
+  });
+
+  it("a runner defect ends the job as stopped instead of leaving it running", async () => {
+    const s = store();
+    const r = runner({ isOk: () => { throw new Error("defect"); } });
+    const sub = s.submit("a", ids(2), r);
+    const id = sub.ok ? sub.summary.job_id : "";
+    await s.idle();
+    expect(s.status("a", id)).toMatchObject({ state: "stopped", stop_reason: "internal_error" });
+    expect(s.submit("a", ids(1), runner()).ok).toBe(true);
+    await s.idle();
   });
 });

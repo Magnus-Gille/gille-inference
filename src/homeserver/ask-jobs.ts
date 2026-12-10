@@ -26,7 +26,8 @@ export type AskJobState = "queued" | "running" | "completed" | "cancelled" | "st
 export type AskJobStopReason =
   | "credential_revoked"
   | "time_limit"
-  | "gateway_shutdown";
+  | "gateway_shutdown"
+  | "internal_error";
 
 export interface AskJobLimits {
   /** Tasks per job. */
@@ -35,7 +36,10 @@ export interface AskJobLimits {
   maxActivePerOwner: number;
   /** Queued + running jobs across the gateway. */
   maxActiveGlobal: number;
-  /** Jobs kept (any state) per credential binding. */
+  /**
+   * Jobs kept (any state) per credential binding. At the cap a new submit evicts that binding's
+   * oldest FINISHED job (never another binding's); it is refused only when none is finished.
+   */
   maxRetainedPerOwner: number;
   /** Jobs kept (any state) across the gateway. */
   maxRetainedGlobal: number;
@@ -63,8 +67,12 @@ export type AskJobNotRunReason = "cancelled" | AskJobStopReason | "result_too_la
 
 /** Supplied per job by the layer that knows how to authorize and run one task. */
 export interface AskJobRunner<R> {
-  /** Run one task (with any retries). Must not throw; a thrown value becomes `onFault`. */
-  runTask(index: number, task: unknown, signal: AbortSignal): Promise<R>;
+  /**
+   * Run one task (with any retries). Must not throw; a thrown value becomes `onFault`. `shouldStop`
+   * turns true once the job is cancelled, past its run-time limit, stopped or shutting down: check
+   * it before every retry so no further billable attempt starts.
+   */
+  runTask(index: number, task: unknown, signal: AbortSignal, shouldStop: () => boolean): Promise<R>;
   /** The entry recorded for a task that never ran, or whose result was dropped. */
   notRun(index: number, reason: AskJobNotRunReason): R;
   /** The entry recorded when runTask threw. */
@@ -75,7 +83,8 @@ export interface AskJobRunner<R> {
   sizeOf(result: R): number;
   /**
    * Re-check, before each task, that the credential that submitted the job is still valid and
-   * unchanged. Returns the task concurrency to use, or null to stop the job. Must not throw.
+   * unchanged. Returns the task concurrency to use, or null when the credential is gone. A throw
+   * (e.g. a busy database) stops the running job (fail closed) but never deletes stored results.
    */
   checkCredential(): number | null;
 }
@@ -136,16 +145,24 @@ export class AskJobStore<R> {
 
   submit(owner: string, tasks: unknown[], runner: AskJobRunner<R>):
     { ok: true; summary: AskJobSummary } | { ok: false; reason: AskJobSubmitRefusal } {
+    if (this.closed) return { ok: false, reason: "gateway_active_limit" };
     this.sweep();
     if (tasks.length < 1 || tasks.length > this.limits.maxTasks) return { ok: false, reason: "too_many_tasks" };
-    const all = [...this.jobs.values()];
-    const mine = all.filter((job) => job.owner === owner);
     const active = (job: AskJob<R>) => job.state === "queued" || job.state === "running";
-    if (mine.filter(active).length >= this.limits.maxActivePerOwner) return { ok: false, reason: "owner_active_limit" };
-    if (all.filter(active).length >= this.limits.maxActiveGlobal) return { ok: false, reason: "gateway_active_limit" };
-    if (mine.length >= this.limits.maxRetainedPerOwner) return { ok: false, reason: "owner_retained_limit" };
-    if (all.length >= this.limits.maxRetainedGlobal) return { ok: false, reason: "gateway_retained_limit" };
-    if (this.closed) return { ok: false, reason: "gateway_active_limit" };
+    const mineNow = () => [...this.jobs.values()].filter((job) => job.owner === owner);
+    if (mineNow().filter(active).length >= this.limits.maxActivePerOwner) return { ok: false, reason: "owner_active_limit" };
+    if ([...this.jobs.values()].filter(active).length >= this.limits.maxActiveGlobal) return { ok: false, reason: "gateway_active_limit" };
+    // Make room by evicting this owner's own oldest finished jobs, never another owner's.
+    const evictable = mineNow().filter((job) => !active(job)).sort((a, b) => (a.finishedAt ?? 0) - (b.finishedAt ?? 0));
+    const mustFree = Math.max(
+      mineNow().length - this.limits.maxRetainedPerOwner + 1,
+      this.jobs.size - this.limits.maxRetainedGlobal + 1,
+      0,
+    );
+    if (mustFree > evictable.length) {
+      return { ok: false, reason: mineNow().length >= this.limits.maxRetainedPerOwner ? "owner_retained_limit" : "gateway_retained_limit" };
+    }
+    for (const job of evictable.slice(0, mustFree)) this.jobs.delete(job.id);
 
     const job: AskJob<R> = {
       id: `job_${randomBytes(18).toString("base64url")}`,
@@ -252,6 +269,20 @@ export class AskJobStore<R> {
           this.running = id;
           try {
             await this.run(job);
+          } catch {
+            // A defect in a runner callback must not leave the job "running" (and counted as
+            // active) forever, nor surface as an unhandled rejection. Content-free on purpose.
+            console.warn("ask job: run failed inside the gateway", { reason: "internal_error" });
+            for (let index = 0; index < job.taskCount; index++) {
+              if (job.results[index] === undefined) {
+                try {
+                  this.record(job, index, job.runner.notRun(index, "internal_error"));
+                } catch {
+                  // leave the index empty; the job is still finished below
+                }
+              }
+            }
+            this.finish(job, "stopped", "internal_error");
           } finally {
             this.running = null;
           }
@@ -272,29 +303,32 @@ export class AskJobStore<R> {
     const stopWith = (reason: AskJobStopReason): void => {
       if (stop === null) stop = reason;
     };
+    const shouldStop = (): boolean => {
+      if (job.cancelRequested || stop !== null) return true;
+      if (job.abort.signal.aborted) { stopWith("gateway_shutdown"); return true; }
+      if (this.now() >= deadline) { stopWith("time_limit"); return true; }
+      return false;
+    };
     const nextIndex = (): number | null => {
-      if (next >= tasks.length) return null;
-      if (job.cancelRequested || stop !== null) return null;
-      if (job.abort.signal.aborted) { stopWith("gateway_shutdown"); return null; }
-      if (this.now() >= deadline) { stopWith("time_limit"); return null; }
+      if (next >= tasks.length || shouldStop()) return null;
       return next++;
     };
 
     const first = safeCheck(job.runner);
-    if (first === null) stopWith("credential_revoked");
-    const concurrency = Math.max(1, Math.min(first ?? 1, tasks.length));
+    if (typeof first !== "number") stopWith("credential_revoked");
+    const concurrency = Math.max(1, Math.min(typeof first === "number" ? first : 1, tasks.length));
     const worker = async (): Promise<void> => {
       for (;;) {
         const index = nextIndex();
         if (index === null) return;
         // Re-check before EVERY task: a key revoked, expired or changed mid-job stops spending.
-        if (safeCheck(job.runner) === null) {
+        if (typeof safeCheck(job.runner) !== "number") {
           stopWith("credential_revoked"); // this index is marked not-run below
           return;
         }
         let result: R;
         try {
-          result = await job.runner.runTask(index, tasks[index], job.abort.signal);
+          result = await job.runner.runTask(index, tasks[index], job.abort.signal, shouldStop);
         } catch (error) {
           result = job.runner.onFault(index, error);
         }
@@ -337,7 +371,10 @@ export class AskJobStore<R> {
     job.tasks = null; // drop the prompts as soon as nothing will run them
   }
 
-  /** Drop expired jobs, and every job whose credential no longer authenticates. */
+  /**
+   * Drop expired jobs, and every finished job whose credential no longer authenticates. A check
+   * that throws (a transient lookup failure) drops nothing.
+   */
   private sweep(): void {
     const now = this.now();
     for (const job of [...this.jobs.values()]) {
@@ -373,11 +410,12 @@ export class AskJobStore<R> {
   }
 }
 
-function safeCheck<R>(runner: AskJobRunner<R>): number | null {
+/** The runner's credential check: a concurrency, null when the credential is gone, undefined if it threw. */
+function safeCheck<R>(runner: AskJobRunner<R>): number | null | undefined {
   try {
     return runner.checkCredential();
   } catch {
-    return null;
+    return undefined;
   }
 }
 
