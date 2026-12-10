@@ -304,7 +304,7 @@ describe("generic client entry points cannot bypass the guard", () => {
     expect(perTask.bodies.join("\n")).not.toContain(CANARY);
   });
 
-  it.each(["invalid_request", "content_capture_unavailable", "job_limit"])(
+  it.each(["invalid_request", "content_capture_unavailable", "job_limit", "route_not_allowed", "invalid_api_key"])(
     "passes through an unconfirmed submit_batch refusal that queued nothing (%s), with fixed text", async (code) => {
       const args = { tasks: [{ model: "m1", prompt: CANARY }], content_capture: "none" };
       const refused = stub({ advertised: true, echo: false, batchRefusal: code });

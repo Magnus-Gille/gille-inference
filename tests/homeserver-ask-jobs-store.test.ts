@@ -359,4 +359,43 @@ describe("AskJobStore", () => {
     await s.idle();
     expect(s.status("a", id)).toMatchObject({ state: "stopped", stop_reason: "credential_check_failed", succeeded: 2 });
   });
+
+  it("does not replay an idempotent submission whose job's credential no longer checks out", async () => {
+    let valid = true;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const r = runner({ checkCredential: () => (valid ? 1 : null), runTask: async (index) => { await gate; return { index, ok: true, note: "" }; } });
+    const s = store();
+    expect(s.submit("a", ids(1), r, "k1").ok).toBe(true);
+    valid = false;
+    expect(s.submit("a", ids(1), runner(), "k1")).toEqual({ ok: false, reason: "credential_invalid" });
+    release();
+    await s.idle();
+  });
+
+  it("a runner defect with concurrent workers waits for every worker before the next job starts", async () => {
+    let released = false;
+    let overlapped = false;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const defective = runner({
+      checkCredential: () => 2,
+      isOk: (e) => { if (e.index === 0) throw new Error("defect"); return e.ok; },
+      runTask: async (index) => {
+        if (index === 1) await gate;
+        return { index, ok: true, note: "" };
+      },
+    });
+    const next = runner({ runTask: async (index) => { if (!released) overlapped = true; return { index, ok: true, note: "" }; } });
+    const s = store();
+    const first = s.submit("a", ids(5), defective);
+    s.submit("b", ids(1), next);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    released = true;
+    release();
+    await s.idle();
+    expect(overlapped).toBe(false);
+    expect(s.status("a", first.ok ? first.summary.job_id : "")).toMatchObject({ state: "stopped", stop_reason: "internal_error" });
+  });
+
 });

@@ -2397,6 +2397,8 @@ function askJobRefusalText(reason: AskJobSubmitRefusal, limits: Readonly<AskJobL
       return `Not accepted: this credential already holds ${limits.maxRetainedPerOwner} jobs. Finished jobs are dropped when their results expire.`;
     case "gateway_retained_limit":
       return "Not accepted: the gateway holds its maximum number of jobs. Retry later.";
+    case "credential_invalid":
+      return "Not accepted: the job this idempotency_key names is no longer available to this credential. Nothing was queued.";
   }
 }
 
@@ -2615,7 +2617,8 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
     : `${batchCapture === CONTENT_CAPTURE_NONE || ctx.contentCapture === "suppressed" ? "suppressed" : "default"}:${idempotencyKey as string}`);
   if (!submitted_.ok) {
     return { text: askJobRefusalText(submitted_.reason, store.jobLimits), isError: true,
-      meta: { m5_code: submitted_.reason === "too_many_tasks" ? "invalid_request" : "job_limit", retryable: submitted_.reason !== "too_many_tasks" },
+      meta: submitted_.reason === "credential_invalid" ? { m5_code: "invalid_api_key", retryable: false }
+        : { m5_code: submitted_.reason === "too_many_tasks" ? "invalid_request" : "job_limit", retryable: submitted_.reason !== "too_many_tasks" },
       trace: badRequestTrace() };
   }
   const summary = submitted_.summary;

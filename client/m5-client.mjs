@@ -1170,7 +1170,7 @@ function contentCaptureToolCall(message) {
  */
 const BATCH_NOT_RUN_CODES = new Set(["invalid_request", "content_capture_unavailable"]);
 /** INFER-573: a job refused for a queue limit was never queued either. */
-const JOB_NOT_QUEUED_CODES = new Set([...BATCH_NOT_RUN_CODES, "job_limit"]);
+const JOB_NOT_QUEUED_CODES = new Set([...BATCH_NOT_RUN_CODES, "job_limit", "route_not_allowed", "invalid_api_key"]);
 
 /**
  * JSON-RPC errors the gateway returns before dispatching any tool: parse error, invalid request,

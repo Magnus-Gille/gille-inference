@@ -136,7 +136,7 @@ export interface AskJobSummary {
   expires_at: string | null;
 }
 
-export type AskJobSubmitRefusal = "too_many_tasks" | "owner_active_limit" | "gateway_active_limit" | "owner_retained_limit" | "gateway_retained_limit";
+export type AskJobSubmitRefusal = "too_many_tasks" | "owner_active_limit" | "gateway_active_limit" | "owner_retained_limit" | "gateway_retained_limit" | "credential_invalid";
 
 export class AskJobStore<R> {
   private readonly jobs = new Map<string, AskJob<R>>();
@@ -172,7 +172,12 @@ export class AskJobStore<R> {
     if (idempotencyKey !== null) {
       // A retried submission (e.g. after a lost response) returns the original job, not a second one.
       const prior = [...this.jobs.values()].find((job) => job.owner === owner && job.idempotencyKey === idempotencyKey);
-      if (prior !== undefined) return { ok: true, summary: this.summarize(prior), replayed: true };
+      if (prior !== undefined) {
+        // Same authorization as job_status: a job whose credential no longer checks out (narrowed,
+        // revoked, or a lookup that failed) is not disclosed, and no duplicate is queued.
+        if (typeof safeCheck(prior.runner) !== "number") return { ok: false, reason: "credential_invalid" };
+        return { ok: true, summary: this.summarize(prior), replayed: true };
+      }
     }
     if (tasks.length < 1 || tasks.length > this.limits.maxTasks) return { ok: false, reason: "too_many_tasks" };
     const active = (job: AskJob<R>) => job.state === "queued" || job.state === "running";
@@ -368,6 +373,16 @@ export class AskJobStore<R> {
     if (firstStop !== null) stopWith(firstStop);
     const concurrency = Math.max(1, Math.min(typeof firstCheck === "number" ? firstCheck : 1, tasks.length));
     const worker = async (): Promise<void> => {
+      try {
+        await workerLoop();
+      } catch (error) {
+        // A runner defect: stop the job and abort siblings' undispatched attempts at once; the
+        // queue advances only after every worker has settled (one job at a time on the GPU).
+        stopWith("internal_error");
+        throw error;
+      }
+    };
+    const workerLoop = async (): Promise<void> => {
       for (;;) {
         const index = nextIndex();
         if (index === null) return;
@@ -391,7 +406,11 @@ export class AskJobStore<R> {
       }
     };
     try {
-      if (stop === null) await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      if (stop === null) {
+        const settled = await Promise.allSettled(Array.from({ length: concurrency }, () => worker()));
+        const failed = settled.find((outcome) => outcome.status === "rejected");
+        if (failed !== undefined) throw (failed as PromiseRejectedResult).reason;
+      }
     } finally {
       clearTimeout(deadlineTimer);
     }
