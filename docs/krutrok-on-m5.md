@@ -288,5 +288,49 @@ caught at the next run; a dispatcher killed outright leaves its units unmonitore
 restarts it (5 s), when it stops them. Job code can change its own later jobs' results through the
 cache of the same key (same principal, no privilege gain).
 
-**Not in step 1:** submission from outside the box (gateway lane, step 2) and GPU (step 3). Until
-step 2 the owner can submit with `sudo krutrok-render submit`.
+**Not in step 1:** GPU (step 3). The owner can always submit with `sudo krutrok-render submit`.
+
+### Gateway lane (INFER-562 step 2)
+
+Krutrök submits from outside the box through the gateway with its own key of scope `render`. That
+scope is a closed route allow-list: `POST /v1/render/jobs`, `GET /v1/render/jobs/{id}`,
+`GET .../log?offset=N`, `POST .../cancel`, `GET .../result` and `GET /healthz`; no models, MCP,
+portal or admin routes (API: `src/homeserver/README.md`). Each job id carries a tag derived from
+the submitting key, and a key sees only its own jobs (admin keys see all). The gateway is only a
+queue writer and reader: it writes the patch and then the spec exclusively into `incoming/`, never
+through an existing name, and the dispatcher validates everything again. Results are served only
+when the status is done/failed and names the tar's exact size; no file is followed through a link.
+
+How the gateway reaches the queue: `krutrok-render` never gets members in `/etc/group`. Instead
+`install.sh gateway-lane on` installs the reviewed drop-in
+`/etc/systemd/system/home-gateway.service.d/70-krutrok-render.conf`
+(`deploy/krutrok-render/gateway-lane.conf`): `SupplementaryGroups=krutrok-render` and the queue
+directory as the only extra writable path. `scripts/service-isolation.sh verify` accepts the
+gateway with that drop-in only when it is byte-identical, root-owned, loaded, and the effective
+writable paths are exactly the gateway data plus the queue; without the drop-in it refuses the
+group.
+
+**Enable (owner, every step a host change under INFER-562; one line at a time, `sudo -v` first):**
+
+1. Runner installed and verified (above).
+2. `sudo bash deploy/krutrok-render/install.sh gateway-lane on` (refuses unless the runner is
+   verified; daemon-reload only, no restart).
+3. Add `HOMESERVER_RENDER_JOBS=on` to the gateway environment file, then deploy the accepted
+   commit with `scripts/deploy-gateway.sh deploy <sha>` (this restarts the gateway; production
+   deploy rules apply).
+4. `sudo scripts/service-isolation.sh verify --service gateway`.
+5. Mint Krutrök's key: `keys mint --alias krutrok-render --tier guest --scope render` (at most 90
+   days). Hand it over out of band; never through a ticket or chat.
+
+**Disable:** set `HOMESERVER_RENDER_JOBS=off` (or revoke the key), then
+`sudo bash deploy/krutrok-render/install.sh gateway-lane off` and restart the gateway through a
+deploy. `install.sh remove` refuses while the drop-in exists, because a gateway unit that names a
+deleted group cannot start.
+
+**Accepted residual risks (step 2):** processes the gateway starts directly inherit the group
+and could write the queue or read results, including the delegate verifier that runs
+model-written test code; that code already runs with the gateway's own, wider rights (its data
+directory), so the group adds no new reach beyond the render jobs (code-loop jobs are started by
+the gateway's user manager and do not inherit it); a submission buffers its body in gateway memory
+(at most the spec plus the patch cap, two at a time); job ids are not secret, but guessing
+another key's id gives nothing (the owner tag is checked first).

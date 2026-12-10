@@ -20,6 +20,12 @@ readonly LLAMA_GPU_CARD_DEVICE="${LLAMA_GPU_CARD_DEVICE:-/dev/dri/card0}"
 readonly LLAMA_ROCM_DROPIN="/etc/systemd/system/llama-swap.service.d/60-systemone-rocm.conf"
 readonly LLAMA_ROCM_TEMPLATE="$(dirname "${BASH_SOURCE[0]}")/../deploy/systemd/llama-swap-rocm-device.conf"
 readonly GATEWAY_ISOLATION_MARKER="$ROOT/gateway/isolation-marker"
+# INFER-562: optional krutrok render lane. Installed only by deploy/krutrok-render/install.sh
+# gateway-lane on; verify accepts it only byte-identical to the reviewed template.
+readonly GATEWAY_RENDER_DROPIN="/etc/systemd/system/home-gateway.service.d/70-krutrok-render.conf"
+readonly GATEWAY_RENDER_TEMPLATE="$(dirname "${BASH_SOURCE[0]}")/../deploy/krutrok-render/gateway-lane.conf"
+readonly GATEWAY_RENDER_GROUP="krutrok-render"
+readonly GATEWAY_RENDER_QUEUE="-/var/lib/krutrok-render/incoming"
 APPLY_BACKUP=""
 APPLY_SERVICE=""
 APPLY_BACKUP_REPORTED=0
@@ -464,6 +470,24 @@ reviewed_llama_rocm_dropin() {
   cmp -s "$template" "$dropin" || die "llama-swap ROCm drop-in differs from the reviewed template"
   paths="$(show_value "$unit" DropInPaths)"
   [[ " $paths " == *" $dropin "* ]] || die "llama-swap ROCm drop-in is not loaded by systemd"
+}
+# INFER-562: the krutrok render lane is optional. Without its drop-in the gateway must carry neither
+# the group nor the queue path; with it, only the byte-identical reviewed drop-in, loaded by systemd.
+require_gateway_render_lane() {
+  local unit="$1" dropin="${2:-$GATEWAY_RENDER_DROPIN}" template="${3:-$GATEWAY_RENDER_TEMPLATE}" paths
+  if [ ! -e "$dropin" ] && [ ! -L "$dropin" ]; then
+    ! show_has_token "$unit" SupplementaryGroups "$GATEWAY_RENDER_GROUP" || die "$unit carries the render-lane group without its reviewed drop-in"
+    require_show_exact_set "$unit" ReadWritePaths "$ROOT/gateway/data"
+    return 0
+  fi
+  [ -f "$dropin" ] && [ ! -L "$dropin" ] || die "render-lane drop-in is not a regular file"
+  require_owner_group "$dropin" root root
+  require_mode "$dropin" 644
+  cmp -s "$template" "$dropin" || die "render-lane drop-in differs from the reviewed template"
+  paths="$(show_value "$unit" DropInPaths)"
+  [[ " $paths " == *" $dropin "* ]] || die "render-lane drop-in is not loaded by systemd"
+  show_has_token "$unit" SupplementaryGroups "$GATEWAY_RENDER_GROUP" || die "$unit lacks the render-lane group"
+  require_show_exact_set "$unit" ReadWritePaths "$ROOT/gateway/data" "$GATEWAY_RENDER_QUEUE"
 }
 require_llama_device_allow() {
   local unit="$1"
@@ -1398,7 +1422,7 @@ verify() {
         require_show_exact_set "$unit" BindReadOnlyPaths "$GATEWAY_TREE"
       fi
       require_show_exact_set "$unit" BindPaths "$ROOT/gateway/data:$GATEWAY_DATA"
-      require_show_exact_set "$unit" ReadWritePaths "$ROOT/gateway/data"
+      require_gateway_render_lane "$unit"
       require_show_exact_set "$unit" InaccessiblePaths "-$GATEWAY_TREE/.claude" "-$GATEWAY_TREE/.codex" "-$GATEWAY_TREE/.ssh" "-$GATEWAY_TREE/.git" "-$GATEWAY_TREE/.pi-code-loop"
       if gateway_codeloop_enabled; then
         local home uid user_unit

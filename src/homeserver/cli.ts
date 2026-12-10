@@ -206,10 +206,10 @@ export function strictScopeFlag(flags: Record<string, string | boolean>): KeySco
   if (!("scope" in flags)) return undefined;
   const value = flags["scope"];
   if (typeof value !== "string") {
-    throw new Error("keys: --scope requires a value (admin|agent|ask|inference|monitor)");
+    throw new Error("keys: --scope requires a value (admin|agent|ask|inference|monitor|render)");
   }
-  if (value !== "admin" && value !== "agent" && value !== "ask" && value !== "inference" && value !== "monitor") {
-    throw new Error("keys: --scope must be admin|agent|ask|inference|monitor");
+  if (value !== "admin" && value !== "agent" && value !== "ask" && value !== "inference" && value !== "monitor" && value !== "render") {
+    throw new Error("keys: --scope must be admin|agent|ask|inference|monitor|render");
   }
   return value;
 }
@@ -748,7 +748,7 @@ export function cmdKeys(args: ParsedArgs): void {
     const scope = strictScopeFlag(args.flags);
     if (!alias) {
       throw new Error(
-        "usage: keys stage --alias A [--scope admin|agent|ask|inference|monitor] [--overlap S] " +
+        "usage: keys stage --alias A [--scope admin|agent|ask|inference|monitor|render] [--overlap S] " +
         "[--ttl S] [limit overrides]\n" +
         "  Mints a replacement while the current credential remains active for a bounded overlap."
       );
