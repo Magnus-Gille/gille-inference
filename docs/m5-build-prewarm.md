@@ -93,9 +93,11 @@ the build account the script:
    the config they belong to; the next run compares the live config with both and refuses if it
    matches neither. Vendored git packages and ONNX Runtime directories
    and are immutable once published: a vendored package is fixed by its commit and an ONNX
-   Runtime copy by its archive hash, so an existing one is never replaced. A new one is copied
-   under a hidden name and published with a single rename; leftovers of a killed copy are removed
-   at the next run.
+   Runtime copy by its archive hash, so an existing one is never replaced; an existing ONNX Runtime
+   copy that differs from the verified archive makes the run refuse. A new one is copied under a
+   hidden name outside the directory Cargo scans and published with a single rename; leftovers of
+   a killed copy are removed at the next run. Writes never follow a link a build left in a parent
+   directory.
 
 One Cargo config serves every worktree of the project, and nothing checks it again when a build
 starts. So nothing in it may be right for one revision and wrong for another:

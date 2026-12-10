@@ -691,7 +691,7 @@ class BuildAccount(unittest.TestCase):
         self.run_account()
         vendored = self.cache / f'vendor-git/{REV}/global-hotkey'
         (vendored / 'marker').write_text('kept')  # an existing package is never swapped
-        leftover = self.cache / f'vendor-git/{REV}/.global-hotkey.prewarm-new'
+        leftover = self.cache / f'vendor-git/.{REV}.global-hotkey.prewarm-new'
         leftover.mkdir()
         (leftover / 'Cargo.toml').write_text('[package]\nname = "global-hotkey"\n')
         self.run_account()
@@ -723,6 +723,22 @@ class BuildAccount(unittest.TestCase):
         proof = [' '.join(c) for c in self.calls() if 'cargo fetch' in ' '.join(c)]
         self.assertTrue(proof and '--tmpfs /proof-home:rw,nosuid,nodev,size=6g' in proof[0]
                         and 'dst=/proof-config,ro' in proof[0])
+
+    def test_merge_does_not_follow_a_linked_parent_directory(self):
+        elsewhere = self.cache / 'npm/victim'
+        elsewhere.mkdir(parents=True)
+        (self.cache / 'local-registry').mkdir()
+        (self.cache / 'local-registry/index').symlink_to(elsewhere, target_is_directory=True)
+        self.run_account()
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        self.assertFalse((self.cache / 'local-registry/index').is_symlink())
+
+    def test_altered_onnx_runtime_copy_is_refused_not_reported(self):
+        self.run_account()
+        native = next((self.cache / 'native').iterdir())
+        (native / 'lib/libonnxruntime.a').write_bytes(b'changed')
+        with self.assertRaisesRegex(p.Refused, 'add to the repository cache'):
+            self.run_account()
 
     def test_oversized_cache_config_is_refused(self):
         (self.cache / 'cargo/config.toml').write_text('#' * (2 << 20))

@@ -831,8 +831,17 @@ def drop(path):
     elif path.exists():
         shutil.rmtree(path)
 
-def replace_file(target, data):
+def real_parents(target):
+    """Make every directory between /cache and target a real directory: a link a build planted
+    there would otherwise redirect the write to another part of the cache."""
+    for parent in reversed(target.relative_to(cache).parents[:-1]):
+        path = cache / parent
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            drop(path)
     target.parent.mkdir(parents=True, exist_ok=True)
+
+def replace_file(target, data):
+    real_parents(target)
     temporary = target.parent / ('.' + target.name + '.prewarm-tmp')
     drop(temporary)
     temporary.write_bytes(data)
@@ -873,7 +882,17 @@ if registry.is_dir():
 # Runtime copy by its archive hash, so an existing one is kept and never swapped. A new one is
 # copied under a hidden name and published with one rename. Leftovers of a killed copy go first,
 # since Cargo scans every entry of a directory source.
-for pattern in ('vendor-git/*/.*.prewarm-new', 'native/.*.prewarm-new'):
+import hashlib
+def tree_digest(root):
+    files = {}
+    for path in sorted(root.rglob('*')):
+        if path.is_symlink() or (not path.is_dir() and not path.is_file()):
+            files[str(path.relative_to(root))] = 'other'
+        elif path.is_file():
+            files[str(path.relative_to(root))] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return files
+
+for pattern in ('vendor-git/.*.prewarm-new', 'vendor-git/*/.*.prewarm-new', 'native/.*.prewarm-new'):
     for leftover in cache.glob(pattern):
         drop(leftover)
 entries = []
@@ -881,14 +900,17 @@ for kind, depth in (('vendor-git', '*/*'), ('native', '*')):
     entries += sorted((stage / kind).glob(depth)) if (stage / kind).is_dir() else []
 for entry in entries:
     target = cache / entry.relative_to(stage)
-    for parent in reversed(target.relative_to(cache).parents[:-1]):
-        if (cache / parent).is_symlink() or ((cache / parent).exists() and not (cache / parent).is_dir()):
-            drop(cache / parent)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    real_parents(target)
     if target.is_dir() and not target.is_symlink():
+        if entry.parent.name == 'native' and tree_digest(target) != tree_digest(entry):
+            # The location a build is told to use must hold exactly the verified bytes.
+            raise SystemExit(f'{target} differs from the verified ONNX Runtime archive; remove it with '
+                             'scoped cleanup approval and prewarm again.')
         continue
     drop(target)
-    fresh = target.parent / ('.' + target.name + '.prewarm-new')
+    # Copied outside the directory Cargo scans (vendor-git/<rev>/) and moved in with one rename.
+    fresh = cache / entry.relative_to(stage).parts[0] / ('.' + '.'.join(entry.relative_to(stage).parts[1:]) + '.prewarm-new')
+    drop(fresh)
     shutil.copytree(entry, fresh)
     os.replace(fresh, target)
 for rev in (stage / 'vendor-git').glob('*') if (stage / 'vendor-git').is_dir() else []:
