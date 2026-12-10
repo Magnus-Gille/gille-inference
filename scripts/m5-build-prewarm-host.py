@@ -290,6 +290,8 @@ def sri_sha512(integrity):
 def check_npm(directory):
     package_json = directory / 'package.json'
     lock = directory / 'package-lock.json'
+    if (directory / 'npm-shrinkwrap.json').exists() or (directory / 'npm-shrinkwrap.json').is_symlink():
+        raise Refused('npm-shrinkwrap.json takes precedence over package-lock.json; not supported.')
     for path in (package_json, lock):
         if not path.is_file() or path.is_symlink():
             raise Refused(f'{path.name} missing in npm directory.')
@@ -308,7 +310,9 @@ def check_npm(directory):
         resolved, integrity = entry.get('resolved'), entry.get('integrity')
         if not isinstance(resolved, str) or not NPM_URL.fullmatch(resolved) or not isinstance(integrity, str):
             raise Refused(f'package-lock.json: {key} resolves outside {NPM_PREFIX} or lacks integrity.')
-        tarballs[resolved] = sri_sha512(integrity)
+        digest = sri_sha512(integrity)
+        if tarballs.setdefault(resolved, digest) != digest:
+            raise Refused(f'package-lock.json: two integrities for {resolved}.')
     return tarballs
 
 
@@ -362,7 +366,20 @@ def check_tree(source, args):
             if npmrc.exists() or npmrc.is_symlink():
                 raise Refused(f'{npmrc.relative_to(source)}: project npm settings are not supported by the prewarm.')
         tarballs = check_npm(source / directory)
-        plan['npm'].update(tarballs)
+        for url, digest in tarballs.items():
+            if plan['npm'].setdefault(url, digest) != digest:
+                raise Refused(f'Two lockfiles disagree on the integrity of {url}.')
+        # npm ci from a workspace member uses the workspace root's lock, not this one.
+        directory_path = (source / directory).resolve()
+        for ancestor in [*directory_path.parents]:
+            if ancestor == source.resolve().parent:
+                break
+            manifest = ancestor / 'package.json'
+            if ancestor != directory_path and manifest.is_file() and not manifest.is_symlink():
+                data = json.loads(manifest.read_text('utf8'))
+                if isinstance(data, dict) and 'workspaces' in data:
+                    raise Refused(f'{directory} sits under the npm workspace {ancestor.relative_to(source.resolve()) or "."}; '
+                                  'not supported.')
         report['npm'].append(dict(dir=directory, packages=len(tarballs)))
     found = sorted(key for key in plan['crates'] if key[0] == 'ort-sys')
     plan['ort_sys'] = [version for _, version in found]

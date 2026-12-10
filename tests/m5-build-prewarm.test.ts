@@ -9,7 +9,9 @@ const repoRoot = fileURLToPath(new URL('../', import.meta.url));
 // The prewarm needs Python 3.11.4+ with lzma (stock macOS python3 is older); same lookup as the script.
 const python = ['python3.14', 'python3.13', 'python3.12', 'python3.11', '/opt/homebrew/bin/python3', 'python3']
   .find(candidate => spawnSync(candidate, ['-I', '-c',
-    'import sys, lzma, tomllib, tarfile; sys.exit(not hasattr(tarfile, "data_filter"))']).status === 0) ?? 'python3';
+    'import sys, lzma, tomllib, tarfile; sys.exit(not hasattr(tarfile, "data_filter"))']).status === 0);
+// CI provides a compatible Python; a contributor without one skips only the prewarm tests that need it.
+const needsPython = it.skipIf(!python && !process.env.CI);
 const script = join(repoRoot, 'scripts/m5-build-prewarm.sh');
 const gitEnv = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid',
   GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' };
@@ -20,8 +22,8 @@ const git = (cwd: string, ...args: string[]) => {
 };
 
 describe('M5 build-cache prewarm (INFER-572)', () => {
-  it('passes the offline Python regression suite', () => {
-    const result = spawnSync(python, ['tests/test_m5_build_prewarm.py'], { cwd: repoRoot, encoding: 'utf8' });
+  needsPython('passes the offline Python regression suite', () => {
+    const result = spawnSync(python ?? 'python3', ['tests/test_m5_build_prewarm.py'], { cwd: repoRoot, encoding: 'utf8' });
     expect(result.stdout + result.stderr).not.toContain('FAILED');
     expect(result.status, result.stdout + result.stderr).toBe(0);
   }, 120_000);
@@ -40,7 +42,7 @@ describe('M5 build-cache prewarm (INFER-572)', () => {
     }
   });
 
-  it('dry-run computes the client repository id and checks lockfiles without SSH', () => {
+  needsPython('dry-run computes the client repository id and checks lockfiles without SSH', () => {
     const scratch = mkdtempSync(join(tmpdir(), 'prewarm-'));
     try {
       const tool = join(scratch, 'tool');

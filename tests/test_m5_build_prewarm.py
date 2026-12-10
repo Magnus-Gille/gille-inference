@@ -194,6 +194,25 @@ class Tree(unittest.TestCase):
         with self.assertRaisesRegex(p.Refused, 'workspace member'):
             p.check_tree(fixture.root, args())
 
+    def test_refuses_npm_shrinkwrap_workspace_member_and_digest_conflicts(self):
+        fixture = self.fixture()
+        (fixture.root / 'npm-shrinkwrap.json').write_text('{}')
+        with self.assertRaisesRegex(p.Refused, 'shrinkwrap'):
+            p.check_tree(fixture.root, args())
+        (fixture.root / 'npm-shrinkwrap.json').unlink()
+        web = fixture.root / 'web'
+        web.mkdir()
+        for name in ('package.json', 'package-lock.json'):
+            (web / name).write_text((fixture.root / name).read_text())
+        fixture.write(package_json={'name': 'x', 'workspaces': ['web']})
+        with self.assertRaisesRegex(p.Refused, 'workspace'):
+            p.check_tree(fixture.root, p.parse_args(['check', '--archive', 'x', '--npm-dir', 'web']))
+        fixture.write()
+        other = dict(fixture.npm['node_modules/yocto-queue'], integrity=sri(b'other'))
+        fixture.write(npm={**fixture.npm, 'node_modules/a/node_modules/yocto-queue': other})
+        with self.assertRaisesRegex(p.Refused, 'two integrities'):
+            p.check_tree(fixture.root, args())
+
     def test_refuses_path_dependency_outside_the_workspace(self):
         fixture = self.fixture()
         (fixture.root / 'src-tauri/Cargo.toml').write_text('[workspace]\n[workspace.dependencies]\n'

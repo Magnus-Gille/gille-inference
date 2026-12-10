@@ -92,6 +92,10 @@ for index, flag in enumerate(options[:-1]):
     elif flag == '--npm-dir':
         npm_dirs.append('' if value == '.' else value + '/')
 npmrc_dirs = set(npm_dirs) | ({''} if npm_dirs else set())
+npm_ancestors = set()
+for d in npm_dirs:
+    parts = d.rstrip('/').split('/') if d else []
+    npm_ancestors.update('/'.join(parts[:i]) + '/' if i else '' for i in range(len(parts)))
 wanted = []
 for record in open(tree, 'rb').read().split(b'\0'):
     if not record:
@@ -102,7 +106,8 @@ for record in open(tree, 'rb').read().split(b'\0'):
     directory, _, name = path.rpartition('/')
     directory = directory + '/' if directory else ''
     if any(path in (a + '.cargo/config', a + '.cargo/config.toml') for a in ancestors) or \
-            (name == '.npmrc' and directory in npmrc_dirs):
+            (name == '.npmrc' and directory in npmrc_dirs) or \
+            (name == 'npm-shrinkwrap.json' and directory in npm_dirs):
         sys.exit(f'refusing {path}: project Cargo/npm settings could change sources; not supported')
     # Inside a Cargo subtree only what Cargo reads to resolve and fetch is sent: manifests, the
     # lock and Rust sources (target discovery). Keystores, data, assets and the rest stay here.
@@ -110,7 +115,8 @@ for record in open(tree, 'rb').read().split(b'\0'):
     selected = (any(path.startswith(root) for root in cargo_roots) and cargo_file
                 or path in ('rust-toolchain.toml', 'rust-toolchain')
                 or (name == 'Cargo.toml' and directory in ancestors)
-                or any(path in (d + 'package.json', d + 'package-lock.json') for d in npm_dirs))
+                or any(path in (d + 'package.json', d + 'package-lock.json') for d in npm_dirs)
+                or (name == 'package.json' and directory in npm_ancestors))
     if not selected or kind == 'commit':
         continue
     # Protected paths are refused from the tree listing, before any blob is read or sent (the

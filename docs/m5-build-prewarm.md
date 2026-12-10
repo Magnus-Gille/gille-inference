@@ -62,7 +62,8 @@ the build account the script:
    workspace root, confirmed with `cargo locate-project --workspace` in an offline container;
    `package.workspace` and project `.cargo/config*` files are refused, since they could change
    what builds resolve. npm: lockfile version 2 or 3, no workspaces, no linked or bundled entries,
-   no project `.npmrc`, every tarball from `https://registry.npmjs.org/` with a `sha512` integrity;
+   no project `.npmrc` or `npm-shrinkwrap.json`, not a member of an ancestor npm workspace,
+   every tarball from `https://registry.npmjs.org/` with a `sha512` integrity;
 3. downloads exactly the files those lockfiles name, and nothing else: no package manager runs
    with network. One container runs `curl` over https only, without following redirects, on a list
    of URLs the script builds from validated names and versions: `index.crates.io` (index entries),
@@ -132,8 +133,10 @@ A git source is compared the way Cargo compares it: `github.com/Foo/bar.git` and
 private URLs can carry credentials and the output is kept as a receipt.
 
 Every step prints one JSON line, with a heartbeat every 30 seconds. Keep the output as the
-receipt in the ticket. A failure at any step leaves the live config as it was (content added in
-step 5 stays unused). Scratch is removed on exit, also after SIGTERM or a dropped SSH connection,
+receipt in the ticket. A failure before activation leaves the live config as it was (content
+added in step 5 stays unused). If the run stops during or after activation (for example a dropped
+SSH connection), the outcome is unknown: run the same prewarm again, which compares the live
+config with the recorded and pending hashes and finishes or refuses accordingly, before any Undo. Scratch is removed on exit, also after SIGTERM or a dropped SSH connection,
 and a leftover from a killed run is removed at the next start.
 
 ## Limits
