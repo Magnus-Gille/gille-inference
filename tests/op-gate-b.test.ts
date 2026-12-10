@@ -223,6 +223,22 @@ describe("op gate-b named failures from 2026-12-10", () => {
     expectClean(host);
   });
 
+  it("a new run in the same second after abort gets its own id and never reuses a revoked alias", async () => {
+    const host = new FakeM5();
+    host.answer = "nej";
+    await act(host, "run");
+    const first = host.activeKeys()[0]!;
+    expect(await act(host, "abort")).toBe(0);
+    expect(host.keys.get(first)!.status).toBe("revoked");
+    host.answer = "gate-b";
+    expect(await act(host, "run")).toBe(0);
+    const runs = listRuns(host, "gate-b");
+    expect(runs.map((r) => r.phase)).toEqual(["aborted", "started"]);
+    expect(runs[1]!.runId).toBe(`${runs[0]!.runId}-2`);
+    expect(host.activeKeys()).toEqual([`op-${runs[1]!.runId}-k1`]);
+    expect(host.keys.get(first)!.status).toBe("revoked");
+  });
+
   it("a second invocation while one holds the lock is LOCKED", async () => {
     const host = new FakeM5();
     host.tryLock("/home/magnus/m5-op/lock");
@@ -286,7 +302,8 @@ describe("op building blocks", () => {
     expect(safeValue(CANARY)).toBe("[ej visad]");
     expect(safeValue("a".repeat(40))).toBe("a".repeat(40));
     expect(safeValue("c".repeat(64))).toBe("c".repeat(64));
-    expect(safeValue("abcDEF0123456789abcDEF0123456789abcDEF")).toBe("[ej visad]");
+    expect(safeValue("abcDEF0123456789abcDEF0123456789abcDEFghij")).toBe("[ej visad]");
+    expect(safeValue("op-gate-b-20261211t020000z-12-k3")).toBe("op-gate-b-20261211t020000z-12-k3");
     expect(safeValue("line\nbreak")).toBe("[ej visad]");
     expect(safeValue("op-gate-b-20261211t020000z-k1")).toBe("op-gate-b-20261211t020000z-k1");
   });

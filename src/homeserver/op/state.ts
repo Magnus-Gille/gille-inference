@@ -46,6 +46,19 @@ export function newRunId(procedure: string, nowMs: number): string {
   return `${procedure}-${stamp}`;
 }
 
+/**
+ * A run id no earlier run of this host has used, so a revoked key alias (op-<run-id>-k<n>) and a
+ * run's state are never reused, even for two runs started in the same second.
+ */
+export function uniqueRunId(host: OpHost, procedure: string, nowMs: number): string {
+  const base = newRunId(procedure, nowMs);
+  const taken = new Set(host.list(join(opRoot(host), "runs")));
+  if (!taken.has(base)) return base;
+  for (let n = 2; ; n += 1) {
+    if (!taken.has(`${base}-${n}`)) return `${base}-${n}`;
+  }
+}
+
 export function saveState(host: OpHost, state: RunState): void {
   const dir = runDir(host, state.runId);
   host.ensurePrivateDir(dir);

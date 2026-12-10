@@ -23,11 +23,11 @@ import { ROOT_COMMAND_DISPLAY } from "./root-script.js";
 import {
   listRuns,
   lockPath,
-  newRunId,
   openRun,
   recordIntent,
   runDir,
   saveState,
+  uniqueRunId,
   type RunState,
 } from "./state.js";
 import { dryRunArgv, journalLines, requireTransientCredentials, showUnit, startArgv, timespanSeconds } from "./systemd.js";
@@ -165,7 +165,7 @@ export class Engine {
       state = {
         version: 1,
         procedure: this.proc.name,
-        runId: newRunId(this.proc.name, this.host.now()),
+        runId: uniqueRunId(this.host, this.proc.name, this.host.now()),
         createdAt: new Date(this.host.now()).toISOString(),
         sha,
         phase: "created",

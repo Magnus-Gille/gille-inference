@@ -17,7 +17,7 @@ const SAFE = /^[A-Za-z0-9ÅÄÖåäö _.,:;/@+=()%'"#<>[\]|*`!?~-]{0,400}$/;
  */
 function keyShaped(value: string): boolean {
   if (/hs_[a-z]+_/i.test(value)) return true;
-  return (value.match(/[A-Za-z0-9_-]{32,}/g) ?? []).some((run) => !/^[0-9a-f]+$/.test(run));
+  return (value.match(/[A-Za-z0-9_-]{40,}/g) ?? []).some((run) => !/^[0-9a-f]+$/.test(run));
 }
 
 export function safeValue(value: unknown): string {
