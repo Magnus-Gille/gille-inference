@@ -2433,6 +2433,13 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
   if (ctx.cfg.askJobs !== "on" || owner === null || store === undefined) {
     return { text: `Unknown tool '${name}'.`, isError: true, trace: badRequestTrace() };
   }
+  // The exact presented credential must still authenticate now (it may have expired or been
+  // rotated while the request body was read); grant-level validity only continues accepted jobs.
+  if (!safeCredentialCheck(ctx.principal)) {
+    return { text: "This key or its grant was revoked or expired; nothing was done.", isError: true,
+      meta: { m5_code: "invalid_api_key", retryable: false },
+      trace: { traceOutcome: "auth_failed", traceErrorClass: "invalid_api_key" } };
+  }
 
   if (name === "list_jobs") {
     const bad = askJobOnlyArgs(args, [], name);
@@ -2580,8 +2587,9 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
         const code = entry.error?.m5_code ?? null;
         // Stopped (cancel, run-time limit, shutdown) before this attempt reached the backend: not run.
         if (!entry.ok && code === "client_closed" && signal.aborted) return null;
-        // The final pre-dispatch lookup failed (nothing dispatched): let the store stop the job.
-        if (lookupFailed) return null;
+        // The final pre-dispatch lookup failed for THIS attempt (refused before dispatch, unbilled):
+        // let the store stop the job. A sibling's answer that did reach the backend is kept.
+        if (lookupFailed && !entry.ok && code === "invalid_api_key") return null;
         if (entry.ok || code === null || !ASK_JOB_RETRY_CODES.has(code) || attempt >= ASK_JOB_MAX_RETRIES || signal.aborted || shouldStop()) {
           return entry;
         }
