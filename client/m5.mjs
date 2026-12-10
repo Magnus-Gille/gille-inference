@@ -334,6 +334,9 @@ export async function main(
       }
       const parsed = parseBuildArgs(argv.slice(1));
       const result = await buildRunner({ ...parsed, stdout: output, stderr: error });
+      // Machine-readable receipt of the worker-verified fixture digests, on stderr so that the
+      // job's own stdout stays byte-exact.
+      if (result.fixtures) error.write(`${JSON.stringify({ m5_build_fixtures: result.fixtures })}\n`);
       return result.exit_code;
     }
     const {

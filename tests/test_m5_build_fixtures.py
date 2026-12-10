@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""INFER-571 read-only fixtures: offline checks, no SSH, containers, root or live services."""
+import hashlib
+import importlib.util
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, ROOT / path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+w = load('worker', 'scripts/m5-build-worker.py')
+imp = load('fixture_import', 'scripts/import-m5-build-fixture.py')
+
+FILES = {'a.wav': b'audio', 'model.onnx': b'weights'}
+MANIFEST = {'demo-v1': {name: hashlib.sha256(body).hexdigest() for name, body in FILES.items()}}
+
+
+def header(**changes):
+    value = dict(version=1, repo_id='a'*64, worktree_id='b'*64, command=['cargo', 'test'],
+                 pull=[], archive_bytes=10240)
+    value.update(changes)
+    return value
+
+
+def bundle(directory, files=FILES):
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, body in files.items():
+        (directory / name).write_bytes(body)
+    return directory
+
+
+class Fixtures(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(w, 'FIXTURES', MANIFEST)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.root = self.base / 'fixtures'
+        self.uid, self.gid = os.getuid(), os.getgid()
+
+    def imported(self):
+        return imp.import_fixture(w, 'demo-v1', str(bundle(self.base / 'src')), self.root, self.uid, self.gid)
+
+    def test_pinned_manifest_matches_the_ticket(self):
+        self.assertEqual(w.FIXTURES, MANIFEST)  # patched in this class; the real one is checked below
+
+    def test_header_accepts_only_known_distinct_fixtures(self):
+        self.assertEqual(w.validate_request(header(fixtures=['demo-v1']))['fixtures'], ['demo-v1'])
+        w.validate_request(header())  # old clients send no key
+        for bad in [[], ['other'], ['demo-v1', 'demo-v1'], 'demo-v1', [1], ['../x'], ['demo-v1'] * 5]:
+            with self.subTest(bad=bad), self.assertRaises(w.BuildError):
+                w.validate_request(header(fixtures=bad))
+
+    def test_container_mounts_each_fixture_read_only_and_nothing_without_one(self):
+        config = dict(image='x@sha256:' + 'a'*64, podman='/usr/bin/podman')
+        plain = w.container_command(config, self.base, 'n', header())
+        self.assertFalse(any('/fixtures/' in arg for arg in plain))
+        command = w.container_command(config, self.base, 'n', header(fixtures=['demo-v1']))
+        mount = command[command.index('type=bind,src=' + str(w.FIXTURE_ROOT / 'demo-v1')
+                                      + ',dst=/fixtures/demo-v1,ro=true') - 1]
+        self.assertEqual(mount, '--mount')
+        self.assertLess(command.index('--mount'), command.index('--entrypoint'))
+
+    def test_import_then_verify(self):
+        digests = self.imported()
+        self.assertEqual(digests, MANIFEST['demo-v1'])
+        self.assertEqual(oct((self.root / 'demo-v1').stat().st_mode & 0o777), '0o750')
+        for name in FILES:
+            self.assertEqual((self.root / 'demo-v1' / name).stat().st_mode & 0o777, 0o640)
+        self.assertEqual(w.verify_fixture('demo-v1', root=self.root, owner=self.uid), MANIFEST['demo-v1'])
+        self.assertEqual([p.name for p in self.root.iterdir()], ['demo-v1'])  # no staging left
+
+    def test_import_refuses_mismatch_missing_link_and_existing_without_installing(self):
+        cases = {
+            'mismatch': {**FILES, 'a.wav': b'other'},
+            'missing': {'a.wav': FILES['a.wav']},
+        }
+        for label, files in cases.items():
+            with self.subTest(label=label):
+                source = bundle(self.base / label, files)
+                with self.assertRaises(imp.ImportRefused):
+                    imp.import_fixture(w, 'demo-v1', str(source), self.root, self.uid, self.gid)
+                self.assertEqual(list(self.root.iterdir()), [])
+        linked = bundle(self.base / 'linked', {'model.onnx': FILES['model.onnx']})
+        (self.base / 'outside.wav').write_bytes(FILES['a.wav'])
+        (linked / 'a.wav').symlink_to(self.base / 'outside.wav')
+        with self.assertRaises(imp.ImportRefused):
+            imp.import_fixture(w, 'demo-v1', str(linked), self.root, self.uid, self.gid)
+        self.assertEqual(list(self.root.iterdir()), [])
+        with self.assertRaises(imp.ImportRefused):
+            imp.import_fixture(w, 'unknown', str(linked), self.root, self.uid, self.gid)
+        self.imported()
+        with self.assertRaisesRegex(imp.ImportRefused, 'already imported'):
+            self.imported()
+
+    def test_import_refuses_a_loose_root(self):
+        self.root.mkdir(mode=0o777)
+        self.root.chmod(0o777)
+        with self.assertRaises(imp.ImportRefused):
+            self.imported()
+
+    def test_worker_refuses_tampered_extra_writable_linked_or_foreign_fixtures(self):
+        self.imported()
+        fixture = self.root / 'demo-v1'
+        self.assertEqual(w.verify_fixture('demo-v1', root=self.root, owner=self.uid), MANIFEST['demo-v1'])
+        with self.assertRaises(w.BuildError):
+            w.verify_fixture('demo-v1', root=self.root, owner=self.uid + 1)  # not owned by root
+        with self.assertRaises(w.BuildError):
+            w.verify_fixture('missing-v1', root=self.root, owner=self.uid)
+        fixture.chmod(0o770)
+        with self.assertRaises(w.BuildError):
+            w.verify_fixture('demo-v1', root=self.root, owner=self.uid)
+        fixture.chmod(0o750)
+        (fixture / 'a.wav').chmod(0o660)
+        with self.assertRaises(w.BuildError):
+            w.verify_fixture('demo-v1', root=self.root, owner=self.uid)
+        (fixture / 'a.wav').chmod(0o640)
+        os.link(fixture / 'a.wav', self.base / 'hard')
+        with self.assertRaises(w.BuildError):
+            w.verify_fixture('demo-v1', root=self.root, owner=self.uid)
+        (self.base / 'hard').unlink()
+        (fixture / 'extra').write_bytes(b'x')
+        with self.assertRaises(w.BuildError):
+            w.verify_fixture('demo-v1', root=self.root, owner=self.uid)
+        (fixture / 'extra').unlink()
+        (fixture / 'a.wav').chmod(0o600)
+        (fixture / 'a.wav').write_bytes(b'tampered')
+        (fixture / 'a.wav').chmod(0o640)
+        with self.assertRaisesRegex(w.BuildError, 'pinned'):
+            w.verify_fixture('demo-v1', root=self.root, owner=self.uid)
+
+    def test_one_fixture_job_at_a_time_and_none_for_plain_builds(self):
+        with w.fixture_lock(self.base, ['demo-v1']):
+            with self.assertRaisesRegex(w.BuildError, 'fixture job'):
+                with w.fixture_lock(self.base, ['demo-v1']):
+                    pass
+            with w.fixture_lock(self.base, []):
+                pass
+
+    def test_execute_verifies_and_reports_before_the_container(self):
+        order = []
+        request = header(fixtures=['demo-v1'], archive_bytes=10240)
+        with mock.patch.object(w, 'ROOT', self.base / 'home'), \
+             mock.patch.object(w, 'verify_fixture', side_effect=lambda f: order.append('verify') or MANIFEST[f]), \
+             mock.patch.object(w, 'run_container', side_effect=lambda *a: order.append('run') or 0), \
+             mock.patch.object(w, 'extract_snapshot'), \
+             mock.patch.object(w, 'emit', side_effect=lambda kind, **kw: order.append((kind, kw.get('id')))):
+            self.assertEqual(w.execute(request, None, {}), 0)
+        self.assertEqual(order, ['verify', ('fixture', 'demo-v1'), 'run'])
+        order.clear()
+        with mock.patch.object(w, 'ROOT', self.base / 'home'), \
+             mock.patch.object(w, 'verify_fixture', side_effect=w.BuildError('Fixture missing or unsafe.')), \
+             mock.patch.object(w, 'run_container', side_effect=lambda *a: order.append('run') or 0), \
+             mock.patch.object(w, 'extract_snapshot'):
+            with self.assertRaises(w.BuildError):
+                w.execute(request, None, {})
+        self.assertEqual(order, [])
+
+
+class RealManifest(unittest.TestCase):
+    def test_sou40_is_pinned_exactly(self):
+        sou40 = w.FIXTURES['sou40-v1']
+        self.assertEqual(sou40['SoU40.mp3'], '2cba7817151c53038413bfd8eb502374720685b6d2f0deb3a0c0ab93b0c5ace6')
+        self.assertEqual(len(sou40), 7)
+        for fixture, files in w.FIXTURES.items():
+            self.assertRegex(fixture, '^[a-z0-9][a-z0-9-]{0,63}$')
+            for name, digest in files.items():
+                self.assertRegex(name, '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
+                self.assertRegex(digest, '^[a-f0-9]{64}$')
+
+
+if __name__ == '__main__':
+    unittest.main()

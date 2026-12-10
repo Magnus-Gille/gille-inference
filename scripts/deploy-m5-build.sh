@@ -21,7 +21,7 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 }
 [[ -z $(git status --porcelain) ]] || { printf 'ERROR: source worktree must be clean.\n' >&2; exit 1; }
 # Only these regular, tracked files enter the root-owned remote payload.
-files=(scripts/install-m5-build.sh scripts/m5-build-worker.py)
+files=(scripts/install-m5-build.sh scripts/m5-build-worker.py scripts/import-m5-build-fixture.py)
 for file in "${files[@]}"; do
   entry=$(git ls-tree "$release" -- "$file")
   [[ $entry == 100644\ blob\ * || $entry == 100755\ blob\ * ]] || {

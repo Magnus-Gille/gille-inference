@@ -13,6 +13,9 @@ const MAX_FILESYSTEM_BYTES = 64 * 1024 ** 3;
 const MAX_STATUS_BYTES = 512 * 1024;
 const HOST = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const CHANNEL = /^(?:\d+\.\d+(?:\.\d+)?|stable)$/;
+const FIXTURE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const MAX_FIXTURES = 4;
+const SHA256 = /^[a-f0-9]{64}$/;
 const FILE_HELPER = fileURLToPath(new URL("./m5-build-files.py", import.meta.url));
 const LOCAL_ENV = { PATH: "/usr/bin:/bin:/opt/homebrew/bin", LANG: "C.UTF-8" };
 
@@ -234,23 +237,45 @@ export async function getBuildStatus({ config, spawnImpl = spawn, timeoutMs = 30
   } finally { clearTimeout(timer); }
 }
 
-export async function runBuild({ cwd = process.cwd(), command, pull = [], toolchain, config,
+function validateFixtures(fixtures) {
+  if (!Array.isArray(fixtures) || fixtures.length > MAX_FIXTURES || new Set(fixtures).size !== fixtures.length ||
+      fixtures.some(id => typeof id !== "string" || !FIXTURE.test(id))) {
+    throw buildError("build_invalid_request", "Fixtures must be up to four distinct owner-imported fixture IDs.");
+  }
+}
+
+function validateFixtureRecord(message, requested, seen) {
+  const digests = message.sha256;
+  if (typeof message.id !== "string" || !requested.includes(message.id) || seen.has(message.id) ||
+      Object.keys(message).some(key => !["type", "id", "sha256"].includes(key)) ||
+      !digests || typeof digests !== "object" || Array.isArray(digests) || Object.keys(digests).length === 0 ||
+      Object.keys(digests).length > 64 ||
+      Object.entries(digests).some(([name, digest]) => !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(name) ||
+        typeof digest !== "string" || !SHA256.test(digest))) {
+    throw new Error("Invalid fixture verification record.");
+  }
+  return { id: message.id, sha256: { ...digests } };
+}
+
+export async function runBuild({ cwd = process.cwd(), command, pull = [], toolchain, fixtures = [], config,
   spawnImpl = spawn, outputLimit = Infinity, stdout = process.stdout, stderr = process.stderr,
   captureOutput = false, timeoutMs = 31 * 60 * 1000 }) {
   validateCommand(command);
   const build = config ?? await loadBuildConfig(defaultBuildConfigPath(), { allowDefault: true });
   if (typeof build.sshTarget !== "string" || !HOST.test(build.sshTarget)) throw new Error("Unsafe m5 build SSH target.");
+  validateFixtures(fixtures);
   const prepared = await createBuildArchive(cwd, pull);
   const selected = selectToolchain(prepared, toolchain, command);
   const request = { version: 1, repo_id: prepared.repoId, worktree_id: prepared.worktreeId,
-    command, ...(selected === undefined ? {} : { toolchain: selected }), pull, archive_bytes: prepared.archive.length };
+    command, ...(selected === undefined ? {} : { toolchain: selected }), pull, archive_bytes: prepared.archive.length,
+    ...(fixtures.length ? { fixtures } : {}) };
   const requestLine = `${JSON.stringify(request)}\n`;
   if (Buffer.byteLength(requestLine) > 8192) throw new Error("Build header exceeds its 8192-byte limit.");
   const child = spawnImpl("ssh", workerArgs(build.sshTarget), {
     env: workerEnv(), stdio: ["pipe", "pipe", "pipe"],
   });
   let lineBuffer = Buffer.alloc(0); let remoteExit; let protocolError; let workerFailure = false;
-  let capacity; let sawRecord = false; let uploadError;
+  let capacity; let sawRecord = false; let uploadError; const verified = new Map();
   const totals = { stdout: 0, stderr: 0 }; const truncated = { stdout: false, stderr: false };
   const captured = { stdout: [], stderr: [] }; const artifacts = new Map(); let pullTotal = 0;
   const abort = error => { protocolError ??= error; child.kill(); };
@@ -281,6 +306,13 @@ export async function runBuild({ cwd = process.cwd(), command, pull = [], toolch
       }
       totals[kind] += emitted.length;
       truncated[kind] ||= emitted.length < data.length;
+    } else if (message.type === "fixture") {
+      // The worker verifies root-owned fixtures before the container starts, so these records
+      // come before any job output.
+      if (totals.stdout || totals.stderr || artifacts.size) throw new Error("Late fixture record.");
+      sawRecord = true;
+      const record = validateFixtureRecord(message, fixtures, verified);
+      verified.set(record.id, record.sha256);
     } else if (message.type === "artifact") {
       sawRecord = true;
       if (!safeRelative(message.path) || !pull.includes(message.path)) throw new Error("Unrequested or unsafe build artifact.");
@@ -327,31 +359,36 @@ export async function runBuild({ cwd = process.cwd(), command, pull = [], toolch
       throw protocolError ?? uploadError ?? buildError("build_protocol_error", "Build ended without a matching remote exit record.");
     }
     if (pull.some(path => !artifacts.has(path))) throw new Error("Worker did not return every selected artifact.");
+    if (fixtures.some(id => !verified.has(id))) throw new Error("Worker did not verify every selected fixture.");
     if (artifacts.size) {
       await fileHelper("pull", { root: prepared.root, artifacts: [...artifacts].map(([path, entry]) => ({
         path, data: Buffer.concat(entry.chunks).toString("base64"),
       })) }, 1024);
     }
-    return { exit_code: remoteExit, ...(capacity ? { capacity } : {}), truncated, ...(captureOutput ? {
+    return { exit_code: remoteExit, ...(capacity ? { capacity } : {}),
+      ...(fixtures.length ? { fixtures: Object.fromEntries(fixtures.map(id => [id, verified.get(id)])) } : {}), truncated, ...(captureOutput ? {
       stdout: Buffer.concat(captured.stdout).toString("utf8"), stderr: Buffer.concat(captured.stderr).toString("utf8"),
     } : {}) };
   } finally { clearTimeout(timer); }
 }
 
 export function parseBuildArgs(args) {
-  const pull = []; let toolchain; let index = 0;
+  const pull = []; const fixtures = []; let toolchain; let index = 0;
   while (index < args.length && args[index] !== "--") {
     const arg = args[index++];
     if (arg === "--pull") {
       if (!args[index] || args[index] === "--") throw new Error("--pull requires a relative file path.");
       pull.push(args[index++]);
+    } else if (arg === "--fixture") {
+      if (!args[index] || args[index] === "--") throw new Error("--fixture requires a fixture ID.");
+      fixtures.push(args[index++]);
     } else if (arg === "--toolchain") {
       if (toolchain !== undefined || !args[index] || args[index] === "--") throw new Error("--toolchain requires one version.");
       toolchain = args[index++];
     } else throw new Error("Unknown build option; options precede the -- separator.");
   }
   if (args[index] !== "--" || index === args.length - 1) {
-    throw new Error("Usage: m5 build [--pull relative/file] [--toolchain version] -- command args");
+    throw new Error("Usage: m5 build [--pull relative/file] [--fixture id] [--toolchain version] -- command args");
   }
-  return { pull, toolchain, command: args.slice(index + 1) };
+  return { pull, toolchain, ...(fixtures.length ? { fixtures } : {}), command: args.slice(index + 1) };
 }

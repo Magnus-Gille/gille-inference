@@ -8,6 +8,7 @@ All stdout is version-1 NDJSON; infrastructure failures are distinct from tests.
 import base64
 import contextlib
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -38,6 +39,23 @@ MINIMUM_FREE_BYTES = 1024 ** 3
 WARNING_FREE_BYTES = 8 * 1024 ** 3
 MAX_CAPACITY_VALUE = (1 << 53) - 1
 MAX_FILESYSTEM_BYTES = 64 * 1024 ** 3
+# Owner-imported, read-only public inputs (INFER-571). Only root writes this tree, through
+# scripts/import-m5-build-fixture.py; the build account and its containers can only read it.
+FIXTURE_ROOT = Path('/var/lib/gille-build-fixtures')
+MAX_FIXTURES = 4
+MAX_FIXTURE_FILE = 160 * 1024 * 1024
+# Adding or changing a fixture is a reviewed code change: every file is pinned here.
+FIXTURES = {
+    'sou40-v1': {
+        'SoU40.mp3': '2cba7817151c53038413bfd8eb502374720685b6d2f0deb3a0c0ab93b0c5ace6',
+        'SoU40.wav': '8ea81aa242e3161abf862028760a87f715e91fa9c00ea014396cb11772b70065',
+        'SoU40.rttm': 'cd82b9781d33b390ba3bfed5503ae3529aa0d24c2dc04f6cfb86bb219e527370',
+        'kb-whisper-base-q5_0.bin': 'aead29b356bca8840e72a8dc2286e2d69e6702639751a1e60cb3c8eacefec546',
+        'pyannote-segmentation-3.0.onnx': '220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079',
+        'wespeaker-resnet34-lm.onnx': '7bb2f06e9df17cdf1ef14ee8a15ab08ed28e8d0ef5054ee135741560df2ec068',
+        'eval_der.py': '2c24fa439f71a8988e4f6755b775a8880a1c9d7997eea59705cabb6edee611ee',
+    },
+}
 
 
 class BuildError(Exception):
@@ -57,7 +75,8 @@ def safe_path(value):
 
 def validate_request(value):
     if not isinstance(value, dict) or set(value) - {
-        'version', 'repo_id', 'worktree_id', 'command', 'toolchain', 'pull', 'archive_bytes'
+        'version', 'repo_id', 'worktree_id', 'command', 'toolchain', 'pull', 'archive_bytes',
+        'fixtures'
     }:
         raise BuildError('Invalid build protocol header.')
     if value.get('version') != 1 or isinstance(value.get('version'), bool):
@@ -85,6 +104,12 @@ def validate_request(value):
         raise BuildError('Invalid artifact selection.')
     for path in pulls:
         safe_path(path)
+    fixtures = value.get('fixtures', [])
+    if (not isinstance(fixtures, list) or not fixtures and 'fixtures' in value
+            or len(fixtures) > MAX_FIXTURES
+            or any(not isinstance(f, str) or f not in FIXTURES for f in fixtures)
+            or len(set(fixtures)) != len(fixtures)):
+        raise BuildError('Unknown, duplicate or excessive fixture selection.')
     length = value.get('archive_bytes')
     if type(length) is not int or not 0 < length <= MAX_ARCHIVE:
         raise BuildError('Snapshot exceeds the 128 MiB transfer limit.')
@@ -166,6 +191,80 @@ def read_artifact(root, relative):
         raise BuildError('Selected artifact missing or unsafe.') from exc
     finally:
         os.close(current)
+
+
+def fixture_file_digest(directory, name, owner):
+    """Hash one pinned fixture file through its descriptor; refuse links and writable modes."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, 'rb') as source:
+        before = os.fstat(source.fileno())
+        if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                or (owner is not None and before.st_uid != owner) or before.st_mode & 0o022
+                or not 0 < before.st_size <= MAX_FIXTURE_FILE):
+            raise BuildError('Fixture file must be a single-link, owner-controlled, bounded regular file.')
+        checksum = hashlib.sha256()
+        unread = before.st_size
+        while unread:
+            block = source.read(min(unread, 1024 * 1024))
+            if not block:
+                raise BuildError('Fixture file changed during verification.')
+            checksum.update(block)
+            unread -= len(block)
+        after = os.fstat(source.fileno())
+        if source.read(1) or (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise BuildError('Fixture file changed during verification.')
+        return checksum.hexdigest()
+
+
+def owner_directory(path, owner, parent=None):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    info = os.fstat(fd)
+    if info.st_uid != owner or info.st_mode & 0o022:
+        os.close(fd)
+        raise BuildError('Fixture directory must be owner-controlled and not group/world-writable.')
+    return fd
+
+
+def verify_fixture(fixture_id, root=None, owner=0):
+    """Return the pinned digests of an installed fixture, or refuse it as a whole."""
+    manifest = FIXTURES.get(fixture_id)
+    if manifest is None:
+        raise BuildError('Unknown fixture.')
+    try:
+        base = owner_directory(str(root or FIXTURE_ROOT), owner)
+        try:
+            directory = owner_directory(fixture_id, owner, base)
+            try:
+                if sorted(os.listdir(directory)) != sorted(manifest):
+                    raise BuildError('Fixture directory does not hold exactly its pinned files.')
+                digests = {name: fixture_file_digest(directory, name, owner) for name in sorted(manifest)}
+            finally:
+                os.close(directory)
+        finally:
+            os.close(base)
+    except OSError as exc:
+        raise BuildError('Fixture missing or unsafe; ask the owner to import it.') from exc
+    if digests != manifest:
+        raise BuildError('Fixture does not match its pinned SHA-256 digests.')
+    return digests
+
+
+@contextlib.contextmanager
+def fixture_lock(state, fixtures):
+    """Fixture jobs are benchmarks: run at most one at a time on the shared host."""
+    if not fixtures:
+        yield
+        return
+    handle = os.open(state / 'fixture-job.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise BuildError('Another fixture job is running; retry after it finishes.') from exc
+        yield
+    finally:
+        os.close(handle)
 
 
 @contextlib.contextmanager
@@ -286,6 +385,9 @@ def container_command(config, repo, name, request):
             '--mount', 'type=bind,src=' + str(workspace) + ',dst=/workspace,rw',
             '--mount', 'type=bind,src=' + str(target) + ',dst=/target,rw',
             '--mount', 'type=bind,src=' + str(cache) + ',dst=/cache,rw',
+            *[arg for fixture in request.get('fixtures', []) for arg in (
+                '--mount', 'type=bind,src=' + str(FIXTURE_ROOT / fixture)
+                + ',dst=/fixtures/' + fixture + ',ro=true')],
             '--env', 'HOME=/tmp/home', '--env', 'CARGO_HOME=/cache/cargo',
             '--env', 'CARGO_TARGET_DIR=/target', '--env', 'CARGO_NET_OFFLINE=true',
             '--env', 'RUSTUP_AUTO_INSTALL=0', '--env', 'RUSTC_WRAPPER=sccache',
@@ -460,7 +562,12 @@ def cleanup_stale(state, age=14 * 86400, target_age=7 * 86400):
 def execute(request, payload, config):
     state = private_directory(ROOT / 'state')
     cleanup_stale(state)
-    with job_locks(state / 'locks', request['worktree_id']):
+    with job_locks(state / 'locks', request['worktree_id']), \
+            fixture_lock(state / 'locks', request.get('fixtures', [])):
+        # Verified after the locks and before the container: the files are root-owned, so the
+        # build account cannot change them between this check and the read-only mount.
+        for fixture in request.get('fixtures', []):
+            emit('fixture', id=fixture, sha256=verify_fixture(fixture))
         repo = private_directory(private_directory(state / 'repos') / request['repo_id'])
         trees = private_directory(repo / 'worktrees')
         tree = private_directory(trees / request['worktree_id'])
