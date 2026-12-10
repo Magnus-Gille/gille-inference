@@ -190,7 +190,7 @@ or replace the endpoint. The socket accepts only the authenticated maintenance-w
 POST and the bodyless GET used to verify restoration. The operator has no TCP fallback.
 
 The private maintenance-window POST also accepts `observe-recovery` from an authenticated
-owner/admin. The request has exactly five fields: `action`, `bootId`, `runId`, `deadlineNs`
+owner/admin. The request carries exactly `action`, `bootId`, `runId`, `deadlineNs`
 (the recorded decimal string), and the sealed `leaseDigest`. This read-only action can
 observe a gateway that no longer has the original window token. The gateway requires the
 canonical root-owned closed witness for that run and boot and idle, exclusively fenced
@@ -205,6 +205,19 @@ identity still occupies the mutex. A match does not establish process liveness o
 retirement. The action does not change host state. Before finishing recovery the supervisor
 still needs the separate cgroup and protected-service checks and verified retirement of any
 owned lease while the witness remains closed.
+
+For an owner-approved diagnostic, invoke the installed root operator with
+`--observe-recovery OPERATOR_SHA256`. Use the original verified plan, approved
+inventory and consumed run marker. The isolated host peer takes the supervisor lock,
+verifies the exact stopped slice, and derives the lease identity from the sealed start
+record. The operator checks the private gateway reply against this binding and the approved
+model and image inventory. The peer checks the gateway OOM count against the current host
+and rechecks the stopped slice and pinned protected processes before reporting.
+`protectedContinuity: false` records drift from the original service or OOM baseline
+and requires a separate owner decision. This mode reports observations and leaves the
+durable witness closed even when the mutex is absent and protected continuity is verified.
+An expired launch plan can identify the retained run for this diagnostic. It grants no
+authority to restart the probe, retire its lease or publish readiness.
 
 The [optional gateway drop-in](../../systemd/home-gateway-krutrok-operator.conf) provisions
 the dedicated runtime directory and opts in to this listener. Install it only with the approved

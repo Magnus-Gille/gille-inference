@@ -13,9 +13,10 @@ import time
 
 from .accounted_host_io import PinnedDirectory, Refusal, boottime_ns, read_kernel_file
 from .krutrok_probe_host import ProtectedHostPolicy
+from .krutrok_probe_recovery import RECOVERY_OBSERVATION_NS, observe_closed_probe
 from .krutrok_probe_supervisor import BOOT_ID, HOST_STAGE, ID, RESERVE_NS, ProbeRefused, open_host_gate
-from .krutrok_probe_systemd import ARTIFACTS, RADEON_ICD, SUPERVISOR_STAGE
-from .krutrok_probe_window import run_gateway_bound_probe
+from .krutrok_probe_systemd import ARTIFACTS, RADEON_ICD, SUPERVISOR_STAGE, LinuxProbeIO
+from .krutrok_probe_window import WindowControl, run_gateway_bound_probe
 
 PLAN_NAME = "approval.json"
 VULKAN_LOADER = "/usr/lib/x86_64-linux-gnu/libvulkan.so.1"
@@ -228,11 +229,37 @@ class ApprovedProbeHost:
         return snapshot
 
 
-def run_approved_probe(plan_digest, child_deadline_ms):
+def require_approved_entry(plan_digest):
     if sys.platform != "linux" or os.geteuid() != 0 or not sys.flags.isolated or not sys.flags.no_site:
         raise ProbeRefused("probe launcher requires the approved isolated Linux root supervisor")
     if not matches(plan_digest, SHA256):
         raise ProbeRefused("probe launcher requires the exact approval digest")
+
+
+def run_approved_recovery_observation(plan_digest):
+    require_approved_entry(plan_digest)
+    deadline = boottime_ns() + RECOVERY_OBSERVATION_NS
+    control = WindowControl(3, 4, deadline)
+    with closing(PinnedDirectory(SUPERVISOR_STAGE)) as directory, open_host_gate() as gate:
+        plan = parse_plan(directory.read_file(PLAN_NAME, maximum=16384, expected_sha256=plan_digest))
+        marker_digest = hashlib.sha256((plan_digest + "\n").encode("ascii")).hexdigest()
+        used = f"used-{plan.run}"
+        directory.read_file(used, maximum=65, expected_sha256=marker_digest)
+        if plan.boot != gate.boot_id:
+            raise ProbeRefused("recovery observation requires this boot's original probe approval")
+        io = LinuxProbeIO(plan.artifact_digests, plan.device_policy_digest, plan.protected_policy)
+        observation = observe_closed_probe(io, gate, plan.run, plan_digest=plan_digest,
+                                          exchange=control.observe_recovery, deadline_ns=deadline)
+        directory.read_file(used, maximum=65, expected_sha256=marker_digest)
+        gate.require_owned_block()
+        if boottime_ns() >= deadline:
+            raise ProbeRefused("recovery observation expired before completion")
+        return {"sourceRevision": plan.revision, "bootId": plan.boot, "runId": plan.run,
+                "recoveryObservation": observation}
+
+
+def run_approved_probe(plan_digest, child_deadline_ms):
+    require_approved_entry(plan_digest)
     cancelled = False
 
     def cancel_work(_signal, _frame):
@@ -266,11 +293,14 @@ def run_approved_probe(plan_digest, child_deadline_ms):
 
 def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
-    if len(args) != 2 or re.fullmatch(r"[1-9][0-9]{0,15}", args[1]) is None:
-        print("usage: krutrok-probe.pyz APPROVAL_SHA256 WINDOW_DEADLINE_EPOCH_MS", file=sys.stderr)
+    observe = len(args) == 2 and args[0] == "--observe-recovery"
+    if not observe and (len(args) != 2 or re.fullmatch(r"[1-9][0-9]{0,15}", args[1]) is None):
+        print("usage: krutrok-probe.pyz APPROVAL_SHA256 WINDOW_DEADLINE_EPOCH_MS"
+              " | --observe-recovery APPROVAL_SHA256", file=sys.stderr)
         return 2
     try:
-        print(json.dumps(run_approved_probe(args[0], int(args[1])), sort_keys=True, separators=(",", ":")))
+        receipt = run_approved_recovery_observation(args[1]) if observe else run_approved_probe(args[0], int(args[1]))
+        print(json.dumps(receipt, sort_keys=True, separators=(",", ":")))
     except (BaseExceptionGroup, ProbeRefused, Refusal, OSError):
         print("approved Krutrök probe did not complete with verified recovery", file=sys.stderr)
         return 1

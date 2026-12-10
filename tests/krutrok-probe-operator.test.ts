@@ -81,7 +81,10 @@ const operatorSocket = vi.hoisted(() => ({
 vi.mock("node:child_process", () => ({ spawn: vi.fn() }));
 vi.mock("node:fs", () => fsMock);
 vi.mock("../src/homeserver/krutrok-maintenance-bridge.js", () => bridge);
-vi.mock("../src/homeserver/krutrok-protected-state.js", () => inventory);
+vi.mock("../src/homeserver/krutrok-protected-state.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../src/homeserver/krutrok-protected-state.js")>(),
+  ...inventory,
+}));
 vi.mock("../src/homeserver/krutrok-operator-socket.js", () => operatorSocket);
 
 describe("owner Krutrök probe operator", () => {
@@ -131,6 +134,75 @@ describe("owner Krutrök probe operator", () => {
     await expect(runApprovedKrutrokProbe(operatorSha256, "fixture-key", new AbortController().signal))
       .rejects.toThrow("unsafe Krutrök supervisor staging directory");
     expect(bridge.runKrutrokMaintenanceBridge).not.toHaveBeenCalled();
+  });
+
+  it("runs the isolated read-only peer and verifies its single private observation", async () => {
+    const { spawn } = await import("node:child_process");
+    const { runApprovedKrutrokRecoveryObservation } = await import("../src/homeserver/krutrok-probe-operator.js");
+    const bootId = "11111111-2222-4333-8444-555555555555";
+    const runId = "a".repeat(32);
+    const deadlineNs = "18000000001";
+    const leaseDigest = "d".repeat(64);
+    const frame = ["observe-recovery", "0123456789abcdef", bootId, runId, deadlineNs, leaseDigest].join(" ");
+    const fetch = vi.fn(async () => Response.json({
+      observed: true, bootId, runId, deadlineNs, leaseDigest, mutexState: "matched",
+      probeHealth: { residentModels: [], imageModels: null, oomKills: 0 },
+    }));
+    operatorSocket.createKrutrokOperatorFetch.mockReturnValue(fetch);
+    const requests = new PassThrough();
+    const replies = new PassThrough();
+    const child = Object.assign(new EventEmitter(), {
+      stdio: [null, null, null, replies, requests, undefined],
+      exitCode: null as number | null,
+      signalCode: null,
+      kill: vi.fn(),
+    });
+    let wire = "";
+    replies.on("data", (chunk: Buffer) => { wire += chunk.toString("ascii"); });
+    replies.once("finish", () => {
+      child.exitCode = 0;
+      child.emit("close", 0, null);
+    });
+    vi.mocked(spawn).mockImplementation(() => {
+      queueMicrotask(() => requests.end(Buffer.from(frame + "\n")));
+      return child as never;
+    });
+    await runApprovedKrutrokRecoveryObservation(operatorSha256, "fixture-owner-key", new AbortController().signal);
+    expect(wire).toBe(frame + " matched 0\n");
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(bridge.runKrutrokMaintenanceBridge).not.toHaveBeenCalled();
+    const [command, args, options] = vi.mocked(spawn).mock.calls[0]!;
+    expect(command).toBe("/usr/bin/python3");
+    expect(args).toEqual(["-I", "-S", "-B", "/proc/self/fd/5", "--observe-recovery", approvalSha256]);
+    expect(options?.env).toEqual({ PATH: "/usr/bin:/bin", LC_ALL: "C", HOME: "/nonexistent" });
+    expect(child.kill).not.toHaveBeenCalled();
+  });
+
+  it("stops the detached diagnostic process group once on cancellation", async () => {
+    const { spawn } = await import("node:child_process");
+    const { runApprovedKrutrokRecoveryObservation } = await import("../src/homeserver/krutrok-probe-operator.js");
+    const controller = new AbortController();
+    const fetch = vi.fn();
+    operatorSocket.createKrutrokOperatorFetch.mockReturnValue(fetch);
+    const child = Object.assign(new EventEmitter(), {
+      pid: 87_654,
+      stdio: [null, null, null, new PassThrough(), new PassThrough(), undefined],
+      exitCode: null,
+      signalCode: null as string | null,
+    });
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => {
+      child.signalCode = "SIGKILL";
+      child.emit("close", null, child.signalCode);
+      return true;
+    });
+    vi.mocked(spawn).mockImplementation(() => {
+      queueMicrotask(() => controller.abort());
+      return child as never;
+    });
+    await expect(runApprovedKrutrokRecoveryObservation(operatorSha256, "fixture-owner-key", controller.signal))
+      .rejects.toThrow();
+    expect(kill).toHaveBeenCalledExactlyOnceWith(-child.pid, "SIGKILL");
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("uses fixed Python, sanitized environment, and inherited FDs 3, 4 and 5", async () => {

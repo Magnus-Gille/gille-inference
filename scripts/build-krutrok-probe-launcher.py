@@ -8,7 +8,7 @@ from zipfile import ZIP_STORED, ZipFile, ZipInfo
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = (
     "accounted_host_io", "krutrok_probe_device", "krutrok_probe_host", "krutrok_probe_isolation",
-    "krutrok_probe_launch", "krutrok_probe_result", "krutrok_probe_supervisor",
+    "krutrok_probe_launch", "krutrok_probe_recovery", "krutrok_probe_result", "krutrok_probe_supervisor",
     "krutrok_probe_systemd", "krutrok_probe_window",
 )
 

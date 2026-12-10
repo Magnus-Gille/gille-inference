@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -5,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from scripts.lib.accounted_host_io import PinnedDirectory, Refusal, boottime_ns
 
@@ -88,6 +89,46 @@ class ProbeLaunchTest(unittest.TestCase):
                 with self.assertRaises(Refusal):
                     host.claim_approved_run()
                 self.assertEqual((Path(path) / f"used-{host.plan.run}").read_text(), digest + "\n")
+
+    def test_diagnostic_recovery_requires_the_original_used_marker_before_observation(self):
+        from contextlib import nullcontext
+        from scripts.lib import krutrok_probe_launch as launch
+
+        raw = json.dumps(EXPECTED).encode("ascii")
+        digest = hashlib.sha256(raw).hexdigest()
+        with tempfile.TemporaryDirectory() as path:
+            stage = Path(path).resolve()
+            approval = stage / "approval.json"
+            approval.write_bytes(raw)
+            approval.chmod(0o600)
+            marker = stage / ("used-" + str(EXPECTED["runId"]))
+            gate = Mock(boot_id=BOOT)
+            with (patch.object(launch, "require_approved_entry"),
+                  patch.object(launch, "boottime_ns", return_value=1_000_000_000),
+                  patch.object(launch, "WindowControl"),
+                  patch.object(launch, "LinuxProbeIO"),
+                  patch.object(launch, "open_host_gate", return_value=nullcontext(gate)),
+                  patch.object(launch, "PinnedDirectory",
+                               side_effect=lambda _: PinnedDirectory(str(stage), owner_uid=os.geteuid())),
+                  patch.object(launch, "observe_closed_probe",
+                               return_value={"mutexState": "matched", "protectedContinuity": False}) as observe):
+                with self.assertRaises(Refusal):
+                    launch.run_approved_recovery_observation(digest)
+                marker.write_text("0" * 64 + "\n")
+                marker.chmod(0o600)
+                with self.assertRaises(Refusal):
+                    launch.run_approved_recovery_observation(digest)
+                observe.assert_not_called()
+
+                marker.write_text(digest + "\n")
+                receipt = launch.run_approved_recovery_observation(digest)
+                observe.assert_called_once()
+                self.assertEqual(observe.call_args.kwargs["plan_digest"], digest)
+                self.assertEqual(receipt["recoveryObservation"],
+                                 {"mutexState": "matched", "protectedContinuity": False})
+                self.assertEqual(marker.read_text(), digest + "\n")
+                gate.require_owned_block.assert_called_once_with()
+                gate.finish_after_verified_restoration.assert_not_called()
 
     def test_mount_proof_accepts_read_only_stage_and_private_run_only(self):
         validate_run_mount(MOUNT_TABLE)

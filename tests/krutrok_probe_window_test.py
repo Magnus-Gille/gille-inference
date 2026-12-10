@@ -5,7 +5,7 @@ from threading import Thread
 import unittest
 from unittest.mock import Mock
 
-from scripts.lib.krutrok_probe_supervisor import ProbeRefused
+from scripts.lib.krutrok_probe_supervisor import ClosedProbeRun, ProbeRefused
 from scripts.lib.krutrok_probe_window import GatewayBoundProbeHost, WindowControl
 
 LEASE_DIGEST = "b" * 64
@@ -102,6 +102,29 @@ class WindowControlTest(unittest.TestCase):
             self.control.exchange(b"verify-prepare")
         self._finish_server(server)
         self.assertRegex(seen[0], rb"^verify-prepare [a-f0-9]{16}$")
+
+    def test_recovery_reply_is_bound_to_the_fresh_pipe_frame(self):
+        run = ClosedProbeRun("11111111-2222-4333-8444-555555555555", "a" * 32, 18_000_000_001, None)
+        control = WindowControl(self.reply_in, os.dup(self.request_out), 20_000_000_000, clock=lambda: 0)
+        server, seen = self._serve(lambda request: request + b" matched 7\n")
+        self.assertEqual(control.observe_recovery(run, LEASE_DIGEST), ("matched", 7))
+        self._finish_server(server)
+        self.assertEqual(seen[0].split()[2:], [run.boot_id.encode(), run.run_id.encode(),
+                                                b"18000000001", LEASE_DIGEST.encode()])
+
+    def test_wrong_recovery_nonce_does_not_acknowledge_observation(self):
+        run = ClosedProbeRun("11111111-2222-4333-8444-555555555555", "a" * 32, 18_000_000_001, None)
+        control = WindowControl(self.reply_in, os.dup(self.request_out), 20_000_000_000, clock=lambda: 0)
+
+        def reply(request):
+            parts = request.split()
+            parts[1] = b"0" * 16 if parts[1] != b"0" * 16 else b"1" * 16
+            return b" ".join(parts) + b" absent 7\n"
+
+        server, _ = self._serve(reply)
+        with self.assertRaisesRegex(ProbeRefused, "was not bound"):
+            control.observe_recovery(run, LEASE_DIGEST)
+        self._finish_server(server)
 
     def test_requires_distinct_pipe_descriptors(self):
         with tempfile.TemporaryFile() as nonpipe:

@@ -8,6 +8,7 @@ import { z } from "zod";
 import { createKrutrokOperatorFetch, KRUTROK_OPERATOR_ORIGIN } from "./krutrok-operator-socket.js";
 import { runKrutrokMaintenanceBridge, type KrutrokMaintenanceBridgeDependencies } from "./krutrok-maintenance-bridge.js";
 import { approvedInventory } from "./krutrok-protected-state.js";
+import { observeKrutrokRecovery, stopKrutrokRecoveryGroup } from "./krutrok-probe-recovery.js";
 
 const STAGE = "/run/krutrok-gpu-supervisor";
 const DIGEST = z.string().regex(/^[0-9a-f]{64}$/);
@@ -119,7 +120,7 @@ function startSupervisor(archive: number, approvalDigest: string, expiresAt: num
   return { requests, replies, completion };
 }
 
-export async function runApprovedKrutrokProbe(operatorDigest: string, apiKey: string, signal: AbortSignal) {
+function approvedOperatorPlan(operatorDigest: string, apiKey: string, signal: AbortSignal) {
   signal.throwIfAborted();
   if (process.platform !== "linux" || process.getuid?.() !== 0 || process.geteuid?.() !== 0) {
     throw new Error("Krutrök probe requires the approved Linux root operator");
@@ -129,7 +130,11 @@ export async function runApprovedKrutrokProbe(operatorDigest: string, apiKey: st
     throw new Error("Krutrök probe requires an approved operator digest and a clean operator environment");
   }
   checkStage();
-  const plan = operatorSchema.parse(readApprovedJson(`${STAGE}/operator.json`, operatorDigest));
+  return operatorSchema.parse(readApprovedJson(`${STAGE}/operator.json`, operatorDigest));
+}
+
+export async function runApprovedKrutrokProbe(operatorDigest: string, apiKey: string, signal: AbortSignal) {
+  const plan = approvedOperatorPlan(operatorDigest, apiKey, signal);
   if (plan.abortBeforeExpirySeconds >= plan.ttlSeconds) {
     throw new Error("Krutrök probe requires a bounded cleanup reserve");
   }
@@ -163,10 +168,63 @@ export async function runApprovedKrutrokProbe(operatorDigest: string, apiKey: st
   }
 }
 
+export async function runApprovedKrutrokRecoveryObservation(
+  operatorDigest: string, apiKey: string, signal: AbortSignal,
+): Promise<void> {
+  const plan = approvedOperatorPlan(operatorDigest, apiKey, signal);
+  const inventory = approvedInventory(plan.inventory);
+  const archive = openSync(`${STAGE}/krutrok-probe.pyz`, INPUT_FLAGS);
+  try {
+    verifiedBytes(archive, plan.launcherSha256, 512 * 1024, 0o400);
+    const fetch = createKrutrokOperatorFetch(plan.gatewayUid);
+    const bounded = AbortSignal.any([signal, AbortSignal.timeout(18_000)]);
+    bounded.throwIfAborted();
+    const child = spawn("/usr/bin/python3", [
+      "-I", "-S", "-B", "/proc/self/fd/5", "--observe-recovery", plan.approvalSha256,
+    ], {
+      detached: true,
+      cwd: "/",
+      env: { PATH: "/usr/bin:/bin", LC_ALL: "C", HOME: "/nonexistent" },
+      stdio: ["ignore", "inherit", "inherit", "pipe", "pipe", archive],
+    });
+    let childError: Error | undefined;
+    child.on("error", (error) => { childError = error; });
+    const completion = new Promise<number | null>((resolve) => child.once("close", resolve));
+    let stopRequested = false;
+    const stop = (): void => {
+      if (stopRequested) return;
+      stopRequested = true;
+      try {
+        stopKrutrokRecoveryGroup(child);
+      } catch {
+        childError ??= new Error("could not stop the Krutrök recovery process group");
+      }
+    };
+    bounded.addEventListener("abort", stop, { once: true });
+    try {
+      const [replies, requests] = [child.stdio[3], child.stdio[4]];
+      if (!(replies instanceof Writable) || !(requests instanceof Readable)) {
+        throw new Error("Krutrök recovery peer did not receive its control descriptors");
+      }
+      await observeKrutrokRecovery(requests, replies, { fetch, inventory, signal: bounded, apiKey });
+      if (await completion !== 0 || childError) throw new Error("Krutrök recovery peer failed");
+      bounded.throwIfAborted();
+    } finally {
+      bounded.removeEventListener("abort", stop);
+      stop();
+      await completion;
+    }
+  } finally {
+    closeSync(archive);
+  }
+}
+
 async function main(): Promise<void> {
-  const [operatorDigest, ...extra] = process.argv.slice(2);
-  if (operatorDigest === undefined || extra.length !== 0) {
-    console.error("usage: node krutrok-probe-operator.js OPERATOR_SHA256");
+  const args = process.argv.slice(2);
+  const observe = args[0] === "--observe-recovery";
+  const operatorDigest = args[observe ? 1 : 0];
+  if (operatorDigest === undefined || args.length !== (observe ? 2 : 1)) {
+    console.error("usage: node krutrok-probe-operator.js [--observe-recovery] OPERATOR_SHA256");
     process.exitCode = 2;
     return;
   }
@@ -175,9 +233,14 @@ async function main(): Promise<void> {
   const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
   for (const name of signals) process.on(name, requestCancel);
   try {
-    const receipt = await runApprovedKrutrokProbe(operatorDigest, process.env.M5_MAINTENANCE_KEY ?? "", cancelled.signal);
-    console.log(JSON.stringify(receipt));
-    process.exitCode = receipt.childExitCode;
+    const apiKey = process.env.M5_MAINTENANCE_KEY ?? "";
+    if (observe) {
+      await runApprovedKrutrokRecoveryObservation(operatorDigest, apiKey, cancelled.signal);
+    } else {
+      const receipt = await runApprovedKrutrokProbe(operatorDigest, apiKey, cancelled.signal);
+      console.log(JSON.stringify(receipt));
+      process.exitCode = receipt.childExitCode;
+    }
   } catch {
     // A gateway error body is not safe for the operator receipt or logs.
     console.error("Krutrök probe failed. Check gateway and host recovery state before another attempt.");

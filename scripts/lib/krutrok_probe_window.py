@@ -59,6 +59,38 @@ class WindowControl:
         if trailing:
             raise ProbeRefused("unsolicited probe window control acknowledgement")
 
+    def _read_reply(self, bound):
+        response = bytearray()
+        while b"\n" not in response and len(response) < bound:
+            self._wait(self.replies, select.POLLIN)
+            data = os.read(self.replies, bound - len(response))
+            if not data:
+                raise ProbeRefused("probe window control peer disconnected")
+            response.extend(data)
+        return response
+
+    def observe_recovery(self, run, lease_digest):
+        if self.broken:
+            raise ProbeRefused("probe recovery control cannot be reused")
+        self.broken = True
+        nonce = os.urandom(8).hex()
+        frame = f"observe-recovery {nonce} {run.boot_id} {run.run_id} {run.deadline_ns} {lease_digest}".encode("ascii")
+        try:
+            self._wait(self.requests, select.POLLOUT)
+            self._reject_queued_reply()
+            if os.write(self.requests, frame + b"\n") != len(frame) + 1:
+                raise ProbeRefused("recovery request was truncated")
+        finally:
+            os.close(self.requests)  # Only one request is permitted. The peer must observe EOF.
+
+        response = self._read_reply(len(frame) + 28)
+        self._reject_queued_reply()
+        proof = (re.fullmatch(rb" (absent|matched) (0|[1-9][0-9]{0,15})\n", response[len(frame):])
+                 if response.startswith(frame) else None)
+        if proof is None or self.clock() >= self.deadline_ns or int(proof[2]) >= 2**53:
+            raise ProbeRefused("gateway recovery reply was not bound to the request")
+        return proof[1].decode("ascii"), int(proof[2])
+
     def exchange(self, operation):
         if self.broken or operation not in (b"verify-prepare", b"verify-release", b"retire"):
             raise ProbeRefused("probe window control cannot be reused")
@@ -74,13 +106,7 @@ class WindowControl:
             # Read at most one byte past the largest valid response so a
             # second frame in the same read cannot be ignored.
             bound = (len(prepare_prefix) + 65 if prepare else len(refused_reply)) + 1
-            response = bytearray()
-            while b"\n" not in response and len(response) < bound:
-                self._wait(self.replies, select.POLLIN)
-                data = os.read(self.replies, bound - len(response))
-                if not data:
-                    raise ProbeRefused("probe window control peer disconnected")
-                response.extend(data)
+            response = self._read_reply(bound)
             proof = (LEASE_DIGEST_REPLY.fullmatch(response[len(prepare_prefix):])
                      if prepare and response.startswith(prepare_prefix) else None)
             accepted = proof is not None if prepare else response == frame + b" ok\n"
