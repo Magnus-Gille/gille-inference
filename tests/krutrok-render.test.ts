@@ -74,6 +74,12 @@ describe("krutrok render scripts and the uutils install on Ubuntu 26.04", () => 
   // uutils `install` fails with "No such file or directory" when its source is /dev/stdin backed by a
   // Bash here-document or here-string, or a device node (seen on the M5 during INFER-562). The scripts
   // write files through put_file (temporary plus rename) instead.
+  it("sandbox.sh unpacks the source without GNU tar -x (openat2 answers ENOSYS under RestrictSUIDSGID)", () => {
+    const src = readFileSync(join(DIR, "sandbox.sh"), "utf8");
+    const offenders = src.split("\n").filter((l) => !l.trimStart().startsWith("#") && /\btar\b[^|;&]*\s(-[a-zA-Z]*x|x[a-zA-Z]*\b|--extract)/.test(l));
+    expect(offenders).toEqual([]);
+  });
+
   it.each(["install.sh", "dispatch.sh"])("%s never gives install a stdin or device source", (name) => {
     const src = readFileSync(join(DIR, name), "utf8");
     const offenders = src.split("\n").filter((l) => !l.trimStart().startsWith("#") && /\binstall\b[^|;&]*\/dev\/(stdin|null|zero)/.test(l));

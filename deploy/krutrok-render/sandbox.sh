@@ -19,7 +19,14 @@ case $cmd in
 prep)
   rm -rf "$root/work"
   mkdir -p "$root/work/src" "$root/work/out" "$root/home" "$root/persist"
-  tar -C "$root/work/src" --no-same-owner --no-same-permissions -xf -
+  # Not GNU tar -x: tar 1.35 opens parent directories with openat2, and RestrictSUIDSGID=yes makes
+  # systemd answer openat2 with ENOSYS (it cannot inspect the mode inside struct open_how), which
+  # tar does not fall back from: every entry below the top level fails. Python's tarfile uses plain
+  # openat. The "tar" filter refuses members outside the destination, strips setuid/setgid/sticky and
+  # group/other write bits, and an unprivileged process does not chown. The stream is read to EOF so
+  # the producer (git archive | head) never gets SIGPIPE after tarfile stops at the end marker.
+  /usr/bin/python3 -I -c 'import sys, tarfile; tarfile.open(fileobj=sys.stdin.buffer, mode="r|").extractall(sys.argv[1], filter="tar")
+while sys.stdin.buffer.read(1 << 20): pass' "$root/work/src"
   t="$root/home/.local/share/godot/export_templates"
   mkdir -p "$t"
   rm -rf "${t:?}/$4"
