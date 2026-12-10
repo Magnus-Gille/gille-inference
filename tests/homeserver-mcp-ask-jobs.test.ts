@@ -279,6 +279,21 @@ describe("asynchronous ask jobs", () => {
     }
   });
 
+  it("does not dispatch a task whose job passed its run-time limit during admission", async () => {
+    // Simulates quota/admission work crossing the deadline before the deadline timer fires: the
+    // job clock reads past the limit only when read from the final pre-dispatch gate, i.e. after
+    // the pre-attempt stop check already passed.
+    mcp.resetAskJobsForTests({}, () => Date.now() + (new Error().stack?.includes("finalGate") === true ? 7 * 3_600_000 : 0));
+    const before = upstreamHits;
+    const id = await submit(keys["serial"]!, [task(0), task(1)]);
+    await mcp.askJobsIdleForTests();
+    expect(upstreamHits - before).toBe(0);
+    const status = (await tool(keys["serial"]!, "job_status", { job_id: id })).result.structuredContent;
+    expect(status.state).toBe("stopped");
+    const r = (await tool(keys["serial"]!, "job_result", { job_id: id })).result.structuredContent.results;
+    expect(r.map((e: any) => e.error?.m5_code)).toEqual(["job_time_limit", "job_time_limit"]);
+  });
+
   it("cancels a running job: the task in flight finishes, no further task starts", async () => {
     let release!: () => void;
     hold = new Promise<void>((r) => { release = r; });
@@ -390,6 +405,8 @@ describe("ask job service allow-list (Codex round 9)", () => {
     const picked = mcp.askJobServices(ctx);
     expect(Object.keys(picked).sort()).toEqual(
       [...mcp.ASK_JOB_SERVICE_KEYS].filter((k) => k !== "hostMemoryAdmission" && k !== "contentCapture").sort());
+    expect(picked.userAgent).toBeNull();
+    expect(picked.gatewayRequestId).not.toBe("opaque:1");
     for (const forbidden of ["principal", "clientClosed", "signal", "askJobs", "clientFeatures", "jobStillAuthorized", "somethingNew"]) {
       expect(picked).not.toHaveProperty(forbidden);
     }

@@ -2444,8 +2444,9 @@ export function askJobServices(ctx: ToolCallContext): AskJobServices {
   return {
     cfg: ctx.cfg,
     controller: ctx.controller,
-    gatewayRequestId: ctx.gatewayRequestId,
-    userAgent: ctx.userAgent,
+    // The submitting request's id and raw User-Agent header are not kept: job-local values instead.
+    gatewayRequestId: `opaque:ask-job:${randomUUID()}`,
+    userAgent: null,
     learningTaskCapabilityEpoch: ctx.learningTaskCapabilityEpoch,
     ...(ctx.hostMemoryAdmission === undefined ? {} : { hostMemoryAdmission: ctx.hostMemoryAdmission }),
     inflight: ctx.inflight,
@@ -2609,11 +2610,20 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
         if (signal.aborted || shouldStop()) return null;
         // `signal` also reaches admission (a cancelled or expired job leaves the GPU queue and
         // releases its reservations); it is never attached to a request already at the backend.
-        const out = await callTool("ask", taskArgs, { ...jobCtxBase, principal: current, clientClosed: signal, signal, jobStillAuthorized });
+        // The final pre-dispatch gate also re-reads the job's stop state (deadline included), so
+        // quota or admission work that crosses the run-time limit cannot still dispatch.
+        let stoppedAtGate = false;
+        const finalGate = (): boolean => {
+          if (signal.aborted || shouldStop()) { stoppedAtGate = true; return false; }
+          return jobStillAuthorized();
+        };
+        const out = await callTool("ask", taskArgs, { ...jobCtxBase, principal: current, clientClosed: signal, signal, jobStillAuthorized: finalGate });
         const entry = askBatchEntry(index, out);
         const code = entry.error?.m5_code ?? null;
         // Stopped (cancel, run-time limit, shutdown) before this attempt reached the backend: not run.
         if (!entry.ok && code === "client_closed" && signal.aborted) return null;
+        // Refused at the final gate because the job stopped (e.g. its deadline passed): not run.
+        if (stoppedAtGate && !entry.ok) return null;
         // The final pre-dispatch lookup failed for THIS attempt (refused before dispatch, unbilled):
         // let the store stop the job. A sibling's answer that did reach the backend is kept.
         if (lookupFailed && !entry.ok && code === "invalid_api_key") return null;
