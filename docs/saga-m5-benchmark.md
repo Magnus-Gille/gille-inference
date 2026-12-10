@@ -104,8 +104,8 @@ A missing, changed, or unsafe fixture refuses the job before any code runs. An o
 worker refuses the `fixtures` request key as an invalid header, so a client never
 silently runs without its fixture; the client then reports a generic
 `build_worker_failure`, which with `--fixture` usually means the worker predates
-INFER-571. The mount carries no SELinux relabel option, like the builder's other
-mounts; the M5 does not enforce SELinux.
+INFER-571. Like the builder's other mounts, the fixture mount carries no SELinux
+relabel option; the live acceptance run above confirms the host allows it.
 
 All existing builder limits apply unchanged: no network, no GPU, no credentials,
 2 CPUs and 8 GiB (no swap) per container inside the 6-CPU/24 GiB build slice,
