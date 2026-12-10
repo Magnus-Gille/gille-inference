@@ -41,6 +41,7 @@ function isAdoptionReport(message) {
 
 const BUILD_CODES = new Set([
   "build_capacity_low", "build_macos_only", "build_invalid_request", "build_timeout", "build_worker_failure", "build_protocol_error",
+  "build_fixture_busy", "build_fixture_unavailable", "build_fixture_unknown",
 ]);
 const BUILD_FAILED_MESSAGE =
   "The local build client could not run this build. Run the same command with `m5 build` in a terminal to see the reason.";
@@ -231,16 +232,17 @@ export function createMcpStdioBridge({ client, profile, adoptionSpool = createFi
           if (!buildConfig) throw new M5ClientError("build_unavailable", "Local build is not configured.");
           const args = message.params.arguments;
           if (!args || typeof args !== "object" || Array.isArray(args) || typeof args.cwd !== "string" || !isAbsolute(args.cwd) ||
-              Object.keys(args).some(key => !["cwd", "command", "pull", "toolchain"].includes(key)) ||
+              Object.keys(args).some(key => !["cwd", "command", "pull", "toolchain", "fixtures"].includes(key)) ||
               !Array.isArray(args.command) || args.command.length === 0 || args.command.some(value => typeof value !== "string") ||
               (args.pull !== undefined && (!Array.isArray(args.pull) || args.pull.some(value => typeof value !== "string"))) ||
+              (args.fixtures !== undefined && (!Array.isArray(args.fixtures) || args.fixtures.some(value => typeof value !== "string"))) ||
               (args.toolchain !== undefined && typeof args.toolchain !== "string")) {
-            throw new M5ClientError("invalid_args", "build_run requires absolute cwd, command string array, optional toolchain, and optional pull paths.");
+            throw new M5ClientError("invalid_args", "build_run requires absolute cwd, command string array, optional toolchain, optional pull paths and optional fixture IDs.");
           }
           const quiet = { write() { return true; } };
           let result;
           try {
-            result = await buildRunner({ cwd: args.cwd, command: args.command, toolchain: args.toolchain, pull: args.pull ?? [], config: buildConfig, stdout: quiet, stderr: quiet, outputLimit: 1024 * 1024, captureOutput: true });
+            result = await buildRunner({ cwd: args.cwd, command: args.command, toolchain: args.toolchain, pull: args.pull ?? [], fixtures: args.fixtures ?? [], config: buildConfig, stdout: quiet, stderr: quiet, outputLimit: 1024 * 1024, captureOutput: true });
           } catch (error) {
             // Pass the build client's own refusal through, as the CLI prints it (#357), but only
             // for errors it tagged with a code: those messages are fixed sentences. Anything else
@@ -281,6 +283,7 @@ export function createMcpStdioBridge({ client, profile, adoptionSpool = createFi
               cwd: { type: "string", description: "Absolute local git worktree path." },
               command: { type: "array", items: { type: "string" }, description: "Literal command argv." },
               toolchain: { type: "string" }, pull: { type: "array", items: { type: "string" } },
+              fixtures: { type: "array", items: { type: "string" }, description: "Owner-imported read-only fixture IDs, mounted at /fixtures/<id>." },
             } },
           }];
         }
