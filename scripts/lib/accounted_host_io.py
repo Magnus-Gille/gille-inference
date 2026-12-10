@@ -95,7 +95,7 @@ def _full_identity(s):
     return _identity(s) + (s.st_nlink, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
 
 
-def rename_noreplace(directory_fd, source, target):
+def rename_noreplace(directory_fd, source, target, *, target_directory_fd=None):
     """Linux libc renameat2, RENAME_NOREPLACE=1. No rename/link fallback.
 
     API/semantics: https://man7.org/linux/man-pages/man2/rename.2.html
@@ -107,7 +107,9 @@ def rename_noreplace(directory_fd, source, target):
     require(function is not None, 'linux_noreplace_unavailable')
     function.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
     function.restype = ctypes.c_int
-    if function(directory_fd, os.fsencode(source), directory_fd, os.fsencode(target), 1) != 0:
+    if target_directory_fd is None:
+        target_directory_fd = directory_fd
+    if function(directory_fd, os.fsencode(source), target_directory_fd, os.fsencode(target), 1) != 0:
         error = ctypes.get_errno()
         raise OSError(error, 'rename_noreplace_failed')
 

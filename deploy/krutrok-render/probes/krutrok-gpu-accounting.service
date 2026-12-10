@@ -1,0 +1,51 @@
+[Unit]
+Description=Krutrök one-shot Vulkan accounting probe
+
+[Service]
+Type=exec
+Slice=krrenderprobe.slice
+DynamicUser=yes
+SupplementaryGroups=render
+ExecStart=/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C HOME=/nonexistent INVOCATION_ID=${INVOCATION_ID} VK_DRIVER_FILES=/run/krutrok-gpu-accounting/radeon-icd.json VK_LOADER_LAYERS_DISABLE=~implicit~ /run/krutrok-gpu-accounting/probe
+StandardOutput=journal
+StandardError=journal
+TemporaryFileSystem=/run:ro
+BindReadOnlyPaths=/run/krutrok-gpu-accounting
+DevicePolicy=closed
+DeviceAllow=/dev/dri/renderD128 rw
+PrivateNetwork=yes
+UnsetEnvironment=LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT LD_ORIGIN_PATH LD_PROFILE LD_PROFILE_OUTPUT LD_DEBUG LD_DEBUG_OUTPUT LD_TRACE_LOADED_OBJECTS GLIBC_TUNABLES GCONV_PATH LOCPATH MALLOC_TRACE
+IPAddressDeny=any
+SystemCallArchitectures=native
+SystemCallErrorNumber=EPERM
+SystemCallFilter=~socket socketpair connect io_uring_setup io_uring_enter io_uring_register
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
+LimitCORE=0
+MemoryMax=512M
+MemorySwapMax=0
+TasksMax=24
+CPUQuota=50%
+CPUQuotaPeriodSec=100ms
+CPUWeight=10
+IOWeight=10
+OOMScoreAdjust=900
+OOMPolicy=kill
+Restart=no
+TimeoutStartSec=5s
+RuntimeMaxSec=15s
+TimeoutStopSec=3s
+KillMode=control-group

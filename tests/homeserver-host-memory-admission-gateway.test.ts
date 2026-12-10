@@ -487,6 +487,11 @@ describe("remaining gateway model-start admission (#353)", () => {
       expect((await refused.json()).error.code).toBe("server_busy");
       expect(chatCalls).toBe(0);
 
+      const unload = await ownerPost(port, "/admin/models/unload", { modelKey: "big" });
+      expect(unload.status).toBe(503);
+      expect((await unload.json()).error.code).toBe("server_busy");
+      expect(chatCalls).toBe(0);
+
       const during = await fetch(`http://127.0.0.1:${port}/admin/maintenance`, {
         headers: { authorization: `Bearer ${adminKey}` },
       });

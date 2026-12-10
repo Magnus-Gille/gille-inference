@@ -315,6 +315,8 @@ export interface HomeserverConfig {
   /** Host the gateway binds to. 127.0.0.1 (safe default) → 0.0.0.0 for LAN serving. */
   gatewayHost: string;
   gatewayPort: number;
+  /** Dedicated mode-0700 runtime directory for the owner maintenance transport. */
+  krutrokOperatorSocketEnabled?: boolean;
   /** Bearer tokens accepted for normal (inference / delegate / ledger) endpoints. */
   apiKeys: string[];
   /** Bearer tokens additionally allowed to hit /admin/* (load/unload/download). */
@@ -853,6 +855,7 @@ export function loadConfig(): HomeserverConfig {
     gpuLeaseStaleMs: envNum("HOMESERVER_GPU_LEASE_STALE_MS", 30_000),
     gatewayHost: process.env["HOMESERVER_HOST"] ?? "127.0.0.1",
     gatewayPort: envNum("HOMESERVER_PORT", 8080),
+    krutrokOperatorSocketEnabled: process.env["HOMESERVER_KRUTROK_OPERATOR_SOCKET"] === "on",
     apiKeys: envList("HOMESERVER_API_KEYS"),
     adminApiKeys: envList("HOMESERVER_ADMIN_API_KEYS"),
     monitorApiKeys: envList("HOMESERVER_MONITOR_API_KEYS"),
