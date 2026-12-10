@@ -5,6 +5,7 @@
 #   sudo bash deploy/krutrok-render/install.sh toolchain   # download and verify the pinned tools
 #   sudo KRUTROK_REPO_URL=... bash deploy/krutrok-render/install.sh install
 #   sudo bash deploy/krutrok-render/install.sh verify      # re-run the sandbox self-test
+#   sudo bash deploy/krutrok-render/install.sh stage-broker # provision an inactive broker
 #   sudo bash deploy/krutrok-render/install.sh remove      # stop and remove everything it added
 #
 # What runs where:
@@ -28,7 +29,9 @@ umask 022
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 P=${KRUTROK_RENDER_PREFIX:-}
 JOB_USER=krutrok-job MIRROR_USER=krutrok-mirror GROUP=krutrok-render
+BROKER_USER=krutrok-render-broker BROKER_ACCESS_GROUP=krutrok-render-gateway
 ETC=$P/etc/krutrok-render
+BROKER_STAGE=$ETC/broker-units
 LIB=$P/usr/local/lib/krutrok-render
 DISPATCH=$P/usr/local/sbin/krutrok-render-dispatch
 CLIENT=$P/usr/local/bin/krutrok-render
@@ -39,6 +42,7 @@ UNIT_DIR=$P/etc/systemd/system
 # stopped by the krutrok-egress watchdog.
 SLICE=krrender.slice
 UNITS=(krutrok-render-dispatch.path krutrok-render-dispatch.service "$SLICE")
+BROKER_UNITS=(krutrok-render-broker.socket krutrok-render-broker.service)
 TEMPLATES_NAME=4.7.2.stable
 # Limits; the owner may override any of them in the environment at install.
 MEMORY_MAX=${MEMORY_MAX:-8G}                      # per job step, no swap
@@ -329,7 +333,7 @@ write_files() {
   [ -e "$STATE/lock" ] || install -o root -g root -m 0600 /dev/null "$STATE/lock"
 }
 
-case $cmd in toolchain|install|verify|remove) ;; *) die "usage: install.sh toolchain|install|verify|remove" ;; esac
+case $cmd in toolchain|install|verify|stage-broker|remove) ;; *) die "usage: install.sh toolchain|install|verify|stage-broker|remove" ;; esac
 [ "$(id -u)" = 0 ] || die "run as root: sudo bash deploy/krutrok-render/install.sh $cmd"
 
 # Serialize maintenance across upgrades and removals, including on an empty installation.
@@ -338,13 +342,13 @@ test -d "$P/var/lib" || die "the host state directory is missing"
 exec 8>>"$lock"
 flock -w 30 8 || die "another render-runner maintenance action is in progress"
 
-check_submission_group() {
-  local entry gid members primary
-  entry=$(getent group "$GROUP") || die "the submission group is missing"
+check_empty_group() {
+  local group=$1 entry gid members primary
+  entry=$(getent group "$group") || die "the $group group is missing"
   IFS=: read -r _ _ gid members <<<"$entry"
-  [[ $gid =~ ^[0-9]+$ ]] || die "the submission group has an invalid GID"
+  [[ $gid =~ ^[0-9]+$ ]] && [ "$gid" -ne 0 ] || die "the $group group has an invalid GID"
   primary=$(getent passwd | awk -F: -v gid="$gid" '$4 == gid { print $1 }')
-  [ -z "$members" ] && [ -z "$primary" ] || die "$GROUP must be empty until the gateway lane is approved"
+  [ -z "$members" ] && [ -z "$primary" ] || die "$group must have no static members"
 }
 
 close_admission() {
@@ -359,6 +363,116 @@ require_inactive() {
   local state
   state=$(systemctl show -p ActiveState --value "$1") || die "cannot verify state of $1"
   [ "$state" = inactive ] || die "$1 is still $state; runner state stays intact and admission stays closed"
+}
+
+require_broker_inactive() {
+  local unit state
+  for unit in "${BROKER_UNITS[@]}"; do
+    state=$(systemctl show -p ActiveState --value "$unit") || die "cannot verify state of $unit"
+    [ "$state" = inactive ] || die "$unit is still $state; stop the broker before changing CPU runner files"
+  done
+}
+
+require_runner_without_broker() {
+  local unit state path
+  for path in "$STATE/broker" "$BROKER_STAGE" "$UNIT_DIR/${BROKER_UNITS[0]}" "$UNIT_DIR/${BROKER_UNITS[1]}"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then
+      die "a broker is staged; retire it and retain its journal before removing the CPU runner"
+    fi
+  done
+  for unit in "${BROKER_UNITS[@]}"; do
+    state=$(systemctl show -p LoadState --value "$unit") || die "cannot verify state of $unit"
+    [ "$state" = not-found ] || die "a broker is staged ($unit: $state); retire it before removing the CPU runner"
+  done
+  if { grep -Fxq "user $BROKER_USER" "$CREATED" 2>/dev/null && id "$BROKER_USER" >/dev/null 2>&1; } \
+      || { grep -Fxq "group $BROKER_ACCESS_GROUP" "$CREATED" 2>/dev/null && getent group "$BROKER_ACCESS_GROUP" >/dev/null; }; then
+    die "broker identities are recorded; retire them before removing the CPU runner"
+  fi
+}
+
+require_broker_path() {
+  local path=$1 kind=$2 expected=$3
+  if [ -L "$path" ] || { [ "$kind" = dir ] && [ ! -d "$path" ]; } || { [ "$kind" = file ] && [ ! -f "$path" ]; }; then
+    die "$path must be a regular $kind"
+  fi
+  [ "$(stat -c '%u:%g:%a' "$path")" = "$expected" ] || die "$path has unexpected ownership or mode"
+}
+
+write_broker_unit() (
+  local unit=$1 temporary
+  temporary=$(mktemp "$BROKER_STAGE/.$unit.XXXXXX")
+  trap 'rm -f -- "$temporary"' EXIT
+  install -o root -g root -m 0644 "$HERE/$unit" "$temporary"
+  ln -- "$temporary" "$BROKER_STAGE/$unit"
+)
+
+stage_broker() {
+  local gid journal="$STATE/broker" user_id user_gid file unit target unit_state fragment drop_ins journal_mount inbox_mount
+  require_broker_inactive
+  check_empty_group "$GROUP"
+  gid=$(getent group "$GROUP" | cut -d: -f3)
+  require_broker_path "$STATE" dir 0:0:711
+  require_broker_path "$STATE/incoming" dir "0:$gid:1770"
+  require_broker_path "$STATE/jobs" dir "0:$gid:750"
+  require_broker_path "$ETC" dir 0:0:755
+  require_broker_path "$LIB" dir 0:0:755
+  require_broker_path "$ETC/verified" file 0:0:644
+  require_broker_path "$ETC/render.conf" file 0:0:644
+  [ "$(sed -n '/^[[:space:]]*INCOMING[[:space:]]*=/p' "$ETC/render.conf")" = "INCOMING=$STATE/incoming" ] \
+    && [ "$(sed -n '/^[[:space:]]*JOBS[[:space:]]*=/p' "$ETC/render.conf")" = "JOBS=$STATE/jobs" ] \
+    || die "installed render.conf does not match the canonical runner paths"
+  require_broker_path "$DISPATCH" file 0:0:755
+  cmp -s -- "$DISPATCH" "$HERE/dispatch.sh" || die "installed dispatcher does not match this revision"
+  for file in render_broker.py render_broker_queue.py; do
+    require_broker_path "$LIB/$file" file 0:0:755
+    cmp -s -- "$LIB/$file" "$HERE/$file" || die "installed $file does not match this revision"
+  done
+  if [ -e "$BROKER_STAGE" ] || [ -L "$BROKER_STAGE" ]; then
+    require_broker_path "$BROKER_STAGE" dir 0:0:700
+  fi
+  for unit in "${BROKER_UNITS[@]}"; do
+    unit_state=$(systemctl show -p UnitFileState --value "$unit") || die "cannot verify installation state of $unit"
+    case $unit_state in ''|disabled|static) ;; *) die "stop and disable $unit before staging it ($unit_state)" ;; esac
+    fragment=$(systemctl show -p FragmentPath --value "$unit") || die "cannot verify systemd fragment of $unit"
+    [ -z "$fragment" ] || [ "$fragment" = "$UNIT_DIR/$unit" ] || die "$unit already resolves to a different file"
+    drop_ins=$(systemctl show -p DropInPaths --value "$unit") || die "cannot verify systemd drop-ins for $unit"
+    [ -z "$drop_ins" ] || die "$unit already has effective drop-ins; reconcile them before staging it"
+    for target in "$UNIT_DIR/$unit" "$BROKER_STAGE/$unit"; do
+      if [ -e "$target" ] || [ -L "$target" ]; then
+        require_broker_path "$target" file 0:0:644
+        cmp -s -- "$target" "$HERE/$unit" || die "$target does not match this revision"
+      fi
+    done
+  done
+  if [ -e "$CREATED" ] || [ -L "$CREATED" ]; then
+    require_broker_path "$CREATED" file 0:0:644
+  fi
+  if getent group "$BROKER_ACCESS_GROUP" >/dev/null; then
+    check_empty_group "$BROKER_ACCESS_GROUP"
+  fi
+  make_account "$BROKER_USER"
+  make_group "$BROKER_ACCESS_GROUP"
+  check_empty_group "$BROKER_ACCESS_GROUP"
+  user_id=$(id -u "$BROKER_USER")
+  user_gid=$(id -g "$BROKER_USER")
+  [ "$user_id" -ne 0 ] && [ "$user_gid" -ne 0 ] || die "broker identity must be unprivileged"
+  if [ ! -e "$journal" ] && [ ! -L "$journal" ]; then
+    install -d -o "$BROKER_USER" -g "$BROKER_USER" -m 0700 "$journal"
+  fi
+  require_broker_path "$journal" dir "$user_id:$user_gid:700"
+  journal_mount=$(findmnt --noheadings --output ID --target "$journal") || die "cannot identify the broker journal mount"
+  inbox_mount=$(findmnt --noheadings --output ID --target "$STATE/incoming") || die "cannot identify the runner inbox mount"
+  [[ $journal_mount =~ ^[0-9]+$ ]] && [ "$journal_mount" = "$inbox_mount" ] \
+    || die "broker journal and runner inbox must share a mount for atomic rename"
+  if [ ! -e "$BROKER_STAGE" ]; then
+    install -d -o root -g root -m 0700 "$BROKER_STAGE"
+  fi
+  for unit in "${BROKER_UNITS[@]}"; do
+    if [ ! -e "$BROKER_STAGE/$unit" ]; then
+      write_broker_unit "$unit"
+    fi
+  done
+  echo "broker units staged at $BROKER_STAGE outside systemd's unit paths."
 }
 
 drain_runner() {
@@ -394,6 +508,7 @@ toolchain)
   toolchain
   ;;
 install)
+  require_broker_inactive
   close_admission
   drain_runner
   check_host_tools
@@ -402,7 +517,7 @@ install)
   make_account "$JOB_USER"
   make_account "$MIRROR_USER"
   make_group "$GROUP"
-  check_submission_group
+  check_empty_group "$GROUP"
   write_files
   write_tools
   write_conf
@@ -422,13 +537,17 @@ verify)
   check_account "$JOB_USER"
   check_account "$MIRROR_USER"
   check_routes
-  check_submission_group
+  check_empty_group "$GROUP"
   "$DISPATCH" --self-test || die "the self-test failed; admission stays closed"
   activate_runner
   rm -rf -- "${OPT:?}.old"
   echo "render runner OK"
   ;;
+stage-broker)
+  stage_broker
+  ;;
 remove)
+  require_runner_without_broker
   close_admission
   if [ -e "$UNIT_DIR/krutrok-render-dispatch.service" ]; then
     systemctl disable --now krutrok-render-dispatch.service
