@@ -163,6 +163,14 @@ class Fixtures(unittest.TestCase):
                 imp.import_fixture(w, 'demo-v1', str(source), self.root, self.uid, self.gid)
         self.assertEqual(self.entries(), [])
 
+    def test_first_import_creates_the_root_with_its_final_mode_under_a_strict_umask(self):
+        previous = os.umask(0o077)
+        try:
+            self.imported()
+        finally:
+            os.umask(previous)
+        self.assertEqual(self.root.stat().st_mode & 0o777, 0o755)
+
     def test_import_refuses_a_loose_root(self):
         self.root.mkdir(mode=0o777)
         self.root.chmod(0o777)
@@ -263,7 +271,7 @@ class FixtureResidue(unittest.TestCase):
     def test_no_marker_passes_and_gone_container_clears_it(self):
         w.check_fixture_residue(self.podman(0), self.locks)
         marker = self.locks / w.FIXTURE_ACTIVE
-        marker.write_text('m5-build-' + 'a'*32)
+        marker.write_text('m5-build-' + 'a'*32 + ' ' + 'b'*64)
         # While a launcher still names the container, its absence is not proof.
         with mock.patch.object(w, 'launcher_alive', return_value=True):
             with self.assertRaisesRegex(w.BuildError, 'not yet confirmed'):
@@ -272,7 +280,8 @@ class FixtureResidue(unittest.TestCase):
         self.assertFalse(marker.exists())
 
     def test_live_unknown_or_unsafe_marker_refuses_as_busy(self):
-        for code, name in [(0, 'm5-build-' + 'a'*32), (125, 'm5-build-' + 'a'*32), (1, '../x')]:
+        good = 'm5-build-' + 'a'*32 + ' ' + 'b'*64
+        for code, name in [(0, good), (125, good), (1, '../x'), (1, 'm5-build-' + 'a'*32)]:
             (self.locks / w.FIXTURE_ACTIVE).write_text(name)
             with self.subTest(code=code, name=name), self.assertRaises(w.BuildError) as raised:
                 w.check_fixture_residue(self.podman(code), self.locks)
@@ -289,7 +298,15 @@ class FixtureResidue(unittest.TestCase):
             with self.assertRaises(w.BuildError):
                 w.execute(request, None, {})
         marker = base / 'home' / 'state' / 'locks' / w.FIXTURE_ACTIVE
-        self.assertRegex(marker.read_text(), '^m5-build-[a-f0-9]{32}$')
+        self.assertRegex(marker.read_text(), '^m5-build-[a-f0-9]{32} ' + request['worktree_id'] + '$')
+        # A plain build of the same worktree is refused while that container may live; another
+        # worktree's plain build is not, and neither clears the marker.
+        with mock.patch.object(w, 'launcher_alive', return_value=False):
+            with self.assertRaisesRegex(w.BuildError, 'not yet confirmed'):
+                w.check_fixture_residue(self.podman(0), marker.parent, request['worktree_id'])
+            w.check_fixture_residue(self.podman(0), marker.parent, 'f'*64)
+            w.check_fixture_residue(self.podman(1), marker.parent, request['worktree_id'])
+        self.assertTrue(marker.exists())
         with mock.patch.object(w, 'ROOT', base / 'home'), \
              mock.patch.object(w, 'verify_fixture', return_value={}), mock.patch.object(w, 'emit'), \
              mock.patch.object(w, 'extract_snapshot'), mock.patch.object(w, 'run_container', return_value=0):

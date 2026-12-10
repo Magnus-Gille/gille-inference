@@ -5,7 +5,7 @@
  * Credentials are resolved internally from macOS Keychain or protected Linux profile files.
  * This command has no key/token/environment/argv or profile-config credential input.
  */
-import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -340,6 +340,8 @@ function validatedReceiptPath(receipt, cwd) {
   let taken = true;
   try { lstatSync(destination); } catch (error) { taken = error?.code !== "ENOENT"; }
   if (taken) throw new M5ClientError("invalid_args", "--receipt names an existing file; choose a new path.");
+  try { accessSync(parent, constants.W_OK); }
+  catch { throw new M5ClientError("invalid_args", "--receipt directory is not writable."); }
   return destination;
 }
 

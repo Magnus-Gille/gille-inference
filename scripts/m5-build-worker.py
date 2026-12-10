@@ -309,12 +309,13 @@ def launcher_alive(name):
     return False
 
 
-def check_fixture_residue(config, locks):
+def check_fixture_residue(config, locks, worktree_id=None):
     """Refuse a fixture job while an earlier one's container is not confirmed gone.
 
     The fixture lock dies with its worker, but a container whose removal failed or was never
-    confirmed can keep running. Its server-generated name stays recorded until podman reports
-    that it no longer exists.
+    confirmed can keep running. Its server-generated name and worktree stay recorded until
+    podman reports that it no longer exists. With worktree_id (a plain build), only a residue
+    in that same worktree refuses, and the marker is left for the next fixture job to clear.
     """
     marker = locks / FIXTURE_ACTIVE
     try:
@@ -322,10 +323,14 @@ def check_fixture_residue(config, locks):
     except FileNotFoundError:
         return
     with os.fdopen(fd) as handle:
-        name = handle.read(128)
-    if not re.fullmatch('m5-build-[a-f0-9]{32}', name):
+        recorded = handle.read(256)
+    name, _, owner_tree = recorded.partition(' ')
+    if (not re.fullmatch('m5-build-[a-f0-9]{32}', name)
+            or not re.fullmatch('[a-f0-9]{64}', owner_tree)):
         raise BuildError('Fixture job state is unsafe; ask the owner to check the builder.',
                          'build_fixture_busy')
+    if worktree_id is not None and owner_tree != worktree_id:
+        return
     # Order matters: first prove no launcher can still create the container, then that the
     # container is absent. The reverse leaves a window where it registers between the checks.
     busy = launcher_alive(name)
@@ -336,7 +341,8 @@ def check_fixture_residue(config, locks):
     if busy:
         raise BuildError('A previous fixture job is not yet confirmed stopped; retry later.',
                          'build_fixture_busy')
-    marker.unlink()
+    if worktree_id is None:
+        marker.unlink()
 
 
 @contextlib.contextmanager
@@ -642,7 +648,10 @@ def execute(request, payload, config):
         # Verified after the locks and before the container: the files are root-owned, so the
         # build account cannot change them between this check and the read-only mount.
         container_name = None
-        if request.get('fixtures'):
+        if not request.get('fixtures'):
+            # A surviving fixture container may still use this worktree's source and target.
+            check_fixture_residue(config, state / 'locks', request['worktree_id'])
+        else:
             check_fixture_residue(config, state / 'locks')
             for fixture in request['fixtures']:
                 emit('fixture', id=fixture, sha256=verify_fixture(fixture))
@@ -666,7 +675,7 @@ def execute(request, payload, config):
                 pending = state / 'locks' / (FIXTURE_ACTIVE + '.new')
                 fd = os.open(pending, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
                 with os.fdopen(fd, 'w') as handle:
-                    handle.write(container_name)
+                    handle.write(container_name + ' ' + request['worktree_id'])
                     handle.flush()
                     os.fsync(handle.fileno())
                 # Published whole, under the fixture lock, before the launch.

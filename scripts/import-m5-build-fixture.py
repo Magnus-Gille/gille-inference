@@ -135,9 +135,14 @@ def import_fixture(worker, fixture_id, source, root, uid, gid):
     if manifest is None:
         raise ImportRefused('unknown fixture; add it to FIXTURES in a reviewed release first')
     if not root.exists() and not root.is_symlink():
-        root.mkdir(mode=0o755)
+        # Created with its final mode in one step (the caller's umask is 077), so an
+        # interruption here never leaves a root that later runs reject.
+        previous = os.umask(0o022)
+        try:
+            root.mkdir(mode=0o755)
+        finally:
+            os.umask(previous)
         os.chown(root, uid, gid)
-        root.chmod(0o755)
     info = root.lstat()
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != uid
             or stat.S_IMODE(info.st_mode) != 0o755):
