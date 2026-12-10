@@ -269,3 +269,24 @@ budget for the actual renderer, model-memory isolation, and a verified recovery 
 in one counter alone does not establish an enforced limit. See
 [Vulkan memory allocation](https://docs.vulkan.org/spec/latest/chapters/memory.html)
 and the [Linux device memory controller](https://docs.kernel.org/admin-guide/cgroup-v2.html#dmem).
+
+### Retaining a verified orphan
+
+The host-side quarantine transaction is for a future, separately approved recovery invocation.
+It requires the original sealed start, a new unexpired same-boot approval bound to the exact
+queue inode, and the same writer lock as the gateway. The host peer derives the historical
+gateway PID from the sealed protected-service snapshot. A present numeric PID, including a
+reused PID, prevents the move. The approved caller must pin the canonical queue and the
+private archive, verify the approved current protected processes, and validate fresh
+authenticated gateway observations before and after the move.
+
+The private archive is on the queue filesystem. The transaction writes a root-only intent
+bound to the run, approval, directory and file digests, then moves the matched holder as a
+directory using Linux `renameat2(RENAME_NOREPLACE)`. The holder inode, marker and any
+interrupted canonical heartbeat temporary are preserved. Both parent directories are synced.
+An interrupted operation can resume against the same intent and evidence with the same
+approval. After expiry, resumption requires a new owner approval bound to the exact earlier
+intent's SHA-256. It preserves those original bytes. A conflicting, missing or double-present holder, or a retained holder without its
+exact intent, requires a new operator investigation. The transaction leaves the GPU witness
+closed. Diagnostic observation remains read-only. The installed launcher does not expose a
+quarantine command in this revision.
