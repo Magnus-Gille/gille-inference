@@ -190,24 +190,20 @@ ORT_FEATURES = re.compile(r'std|ndarray|half|num-complex|tracing|download-binari
 
 
 def workspace_manifests(root):
-    """Manifests in the workspace whose root manifest is `root`: its subtree minus any nested
-    standalone workspace (a directory with its own [workspace] or Cargo.lock), which resolves
-    against its own lock and is not part of this prewarm."""
+    """Manifests that the workspace rooted at `root` actually builds: the root and every package
+    its Cargo.lock lists as local (members and reachable path dependencies). Unrelated nested
+    projects in the subtree, with their own lock, are not part of this prewarm."""
     base = root.parent
+    lock = tomllib.loads((base / 'Cargo.lock').read_text('utf8'))
+    local = {pkg.get('name') for pkg in lock.get('package', []) if isinstance(pkg, dict) and 'source' not in pkg}
     for manifest in sorted(base.rglob('Cargo.toml')):
         if manifest.is_symlink() or not manifest.is_file():
             continue
-        nested = False
-        for directory in [manifest.parent, *manifest.parent.parents]:
-            if directory == base:
-                break
-            candidate = directory / 'Cargo.toml'
-            if (directory / 'Cargo.lock').exists() or (
-                    candidate.is_file() and not candidate.is_symlink()
-                    and 'workspace' in tomllib.loads(candidate.read_text('utf8'))):
-                nested = True
-                break
-        if not nested:
+        if manifest == root:
+            yield manifest
+            continue
+        package = tomllib.loads(manifest.read_text('utf8')).get('package')
+        if isinstance(package, dict) and package.get('name') in local:
             yield manifest
 
 

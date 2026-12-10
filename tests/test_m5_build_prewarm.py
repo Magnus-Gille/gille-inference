@@ -176,6 +176,7 @@ class Tree(unittest.TestCase):
 
     def test_refuses_ort_features_outside_the_cpu_artifact(self):
         fixture = self.fixture(ort=True)
+        fixture.write(lock=fixture.lock + '[[package]]\nname = "core"\nversion = "0.1.0"\n')
         crate = fixture.root / 'src-tauri/crates/core'
         crate.mkdir(parents=True)
         (crate / 'Cargo.toml').write_text('[package]\nname = "core"\n[dependencies]\n'
@@ -185,7 +186,7 @@ class Tree(unittest.TestCase):
         with self.assertRaisesRegex(p.Refused, 'webgpu'):
             p.check_tree(fixture.root, args('--ort-target', TARGET))
 
-    def test_nested_standalone_workspace_is_outside_the_ort_and_path_checks(self):
+    def test_only_packages_the_lock_builds_are_in_the_ort_and_path_checks(self):
         fixture = self.fixture(ort=True)
         nested = fixture.root / 'src-tauri/engine-host/ort'
         nested.mkdir(parents=True)
@@ -193,11 +194,11 @@ class Tree(unittest.TestCase):
                                            'ort = { version = "=2.0.0-rc.13", features = ["load-dynamic"] }\n'
                                            'x = { path = "../../../../elsewhere" }\n')
         (nested / 'Cargo.lock').write_text('version = 4\n')
-        p.check_tree(fixture.root, args('--ort-target', TARGET))  # its own lock, not this prewarm
-        (nested / 'Cargo.lock').unlink()
-        (nested / 'Cargo.toml').write_text('[package]\nname = "host"\n[dependencies]\n'
-                                           'ort = { version = "2.0.0-rc.12", features = ["load-dynamic"] }\n')
-        with self.assertRaisesRegex(p.Refused, 'load-dynamic'):  # a member is still checked
+        p.check_tree(fixture.root, args('--ort-target', TARGET))  # unrelated nested project
+        # The same crate as a member or reachable path dependency (listed locally in the selected
+        # lock) is checked, whatever [workspace] or Cargo.lock sits beside it.
+        fixture.write(lock=fixture.lock + '[[package]]\nname = "host"\nversion = "0.1.0"\n')
+        with self.assertRaisesRegex(p.Refused, 'load-dynamic|outside the workspace'):
             p.check_tree(fixture.root, args('--ort-target', TARGET))
 
     def test_member_excluded_from_an_ancestor_workspace_is_standalone(self):
