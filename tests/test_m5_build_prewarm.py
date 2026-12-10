@@ -185,6 +185,21 @@ class Tree(unittest.TestCase):
         with self.assertRaisesRegex(p.Refused, 'webgpu'):
             p.check_tree(fixture.root, args('--ort-target', TARGET))
 
+    def test_nested_standalone_workspace_is_outside_the_ort_and_path_checks(self):
+        fixture = self.fixture(ort=True)
+        nested = fixture.root / 'src-tauri/engine-host/ort'
+        nested.mkdir(parents=True)
+        (nested / 'Cargo.toml').write_text('[workspace]\n[package]\nname = "host"\n[dependencies]\n'
+                                           'ort = { version = "=2.0.0-rc.13", features = ["load-dynamic"] }\n'
+                                           'x = { path = "../../../../elsewhere" }\n')
+        (nested / 'Cargo.lock').write_text('version = 4\n')
+        p.check_tree(fixture.root, args('--ort-target', TARGET))  # its own lock, not this prewarm
+        (nested / 'Cargo.lock').unlink()
+        (nested / 'Cargo.toml').write_text('[package]\nname = "host"\n[dependencies]\n'
+                                           'ort = { version = "2.0.0-rc.12", features = ["load-dynamic"] }\n')
+        with self.assertRaisesRegex(p.Refused, 'load-dynamic'):  # a member is still checked
+            p.check_tree(fixture.root, args('--ort-target', TARGET))
+
     def test_member_excluded_from_an_ancestor_workspace_is_standalone(self):
         fixture = self.fixture()
         (fixture.root / 'Cargo.toml').write_text('[workspace]\nexclude = ["src-tauri"]\n')

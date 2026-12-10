@@ -189,12 +189,32 @@ ORT_FEATURES = re.compile(r'std|ndarray|half|num-complex|tracing|download-binari
                           r'|preload-dylibs|tls-[a-z-]+|api-[0-9]+')
 
 
-def ort_features(source):
-    """Features requested for ort/ort-sys anywhere in the snapshot's manifests."""
-    found = set()
-    for manifest in source.rglob('Cargo.toml'):
+def workspace_manifests(root):
+    """Manifests in the workspace whose root manifest is `root`: its subtree minus any nested
+    standalone workspace (a directory with its own [workspace] or Cargo.lock), which resolves
+    against its own lock and is not part of this prewarm."""
+    base = root.parent
+    for manifest in sorted(base.rglob('Cargo.toml')):
         if manifest.is_symlink() or not manifest.is_file():
             continue
+        nested = False
+        for directory in [manifest.parent, *manifest.parent.parents]:
+            if directory == base:
+                break
+            candidate = directory / 'Cargo.toml'
+            if (directory / 'Cargo.lock').exists() or (
+                    candidate.is_file() and not candidate.is_symlink()
+                    and 'workspace' in tomllib.loads(candidate.read_text('utf8'))):
+                nested = True
+                break
+        if not nested:
+            yield manifest
+
+
+def ort_features(roots):
+    """Features requested for ort/ort-sys in the prewarmed workspaces' manifests."""
+    found = set()
+    for manifest in (m for root in roots for m in workspace_manifests(root)):
         data = tomllib.loads(manifest.read_text('utf8'))
         tables = [data.get(k) for k in ('dependencies', 'dev-dependencies', 'build-dependencies')]
         tables.append((data.get('workspace') or {}).get('dependencies') if isinstance(data.get('workspace'), dict) else None)
@@ -217,9 +237,7 @@ def ort_features(source):
 def check_local_paths(source, root):
     """Path dependencies must stay inside the workspace subtree, the only part that is sent."""
     base = root.parent
-    for manifest in base.rglob('Cargo.toml'):
-        if manifest.is_symlink() or not manifest.is_file():
-            continue
+    for manifest in workspace_manifests(root):
         data = tomllib.loads(manifest.read_text('utf8'))
         tables = [data.get(k) for k in ('dependencies', 'dev-dependencies', 'build-dependencies')]
         if isinstance(data.get('workspace'), dict):
@@ -390,7 +408,8 @@ def check_tree(source, args):
         if [v for _, v in found if v not in ORT_SYS_SUPPORTED]:
             raise Refused('ort-sys ' + ', '.join(v for _, v in found) + ' is not supported; this prewarm reads the '
                           'dist.txt layout of ' + ', '.join(ORT_SYS_SUPPORTED) + '.')
-        unsupported = sorted(f for f in ort_features(source) if not ORT_FEATURES.fullmatch(f))
+        roots = [source / entry['workspace'] for entry in report['cargo']]
+        unsupported = sorted(f for f in ort_features(roots) if not ORT_FEATURES.fullmatch(f))
         if unsupported:
             raise Refused('ort features outside the CPU artifact this prewarm serves: ' + ', '.join(unsupported))
         if len(found) != 1:
