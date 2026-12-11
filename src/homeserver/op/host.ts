@@ -183,6 +183,36 @@ export function tryDirLock(
   return false;
 }
 
+/**
+ * One line from an interactive terminal, or null without a TTY or at end of input. The answer is
+ * settled before the interface is closed: close() emits "close" synchronously, and resolving
+ * null there first swallowed the typed word (first M5 run 2026-12-11: "gate-b" → CONFIRM_REQUIRED).
+ */
+export function askLine(
+  input: NodeJS.ReadableStream,
+  output: NodeJS.WritableStream,
+  question: string,
+  isTty: boolean,
+): Promise<string | null> {
+  return new Promise((resolve) => {
+    if (!isTty) {
+      resolve(null);
+      return;
+    }
+    const rl = createInterface({ input, output, terminal: false });
+    let settled = false;
+    rl.once("line", (line) => {
+      settled = true;
+      resolve(line.trim());
+      rl.close();
+    });
+    rl.once("close", () => {
+      if (!settled) resolve(null);
+    });
+    output.write(question);
+  });
+}
+
 export function realHost(): OpHost {
   const env = childEnvironment(process.env, (t) => terminfoExists(t));
   const capture = (command: string, args: readonly string[], options: RunOptions = {}): Promise<CommandResult> =>
@@ -270,17 +300,7 @@ export function realHost(): OpHost {
       const body = await res.json().catch(() => null);
       return { status: res.status, body };
     },
-    ask: (question) =>
-      new Promise((resolve) => {
-        if (!process.stdin.isTTY) {
-          resolve(null);
-          return;
-        }
-        const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: false });
-        process.stdout.write(question);
-        rl.once("line", (line) => { rl.close(); resolve(line.trim()); });
-        rl.once("close", () => resolve(null));
-      }),
+    ask: (question) => askLine(process.stdin, process.stdout, question, process.stdin.isTTY === true),
     print: (line) => {
       process.stdout.write(`${line}\n`);
     },
