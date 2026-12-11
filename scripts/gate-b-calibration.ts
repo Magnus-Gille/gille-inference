@@ -344,10 +344,15 @@ export function llamaSwapDeps(base: string, fetchImpl: typeof fetch): Pick<GateB
   return {
     running,
     async warm(model, signal) {
-      const res = await fetchImpl(`${base}/v1/chat/completions`, {
+      // INFER-558: load through llama-swap's per-model upstream with a tokenize call, not a chat
+      // completion. System One models (clef-flash, bespoke-nimble-9b, pplx-decider-v1-27b) answer a
+      // chat completion with HTTP 500, which aborted the 2026-12-11 run at step 1. llama-swap only
+      // proxies once the upstream is healthy, i.e. after weights, KV cache and compute buffers are
+      // allocated, so a tokenize answer marks a finished load for every API without generating.
+      const res = await fetchImpl(`${base}/upstream/${encodeURIComponent(model)}/tokenize`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ model, messages: [{ role: "user", content: "." }], max_tokens: 1, temperature: 0 }),
+        body: JSON.stringify({ content: "." }),
         signal,
       });
       // The load counts as finished only once the whole answer arrived; a body failure propagates.

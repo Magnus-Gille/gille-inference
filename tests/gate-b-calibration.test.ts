@@ -29,6 +29,7 @@ import {
   windowTtlSeconds,
   checkKey,
   keyCheckProblems,
+  llamaSwapDeps,
   readMaintenanceKey,
   selfRevoke,
 } from "../scripts/gate-b-calibration.js";
@@ -563,5 +564,34 @@ describe("gate B key delivery (INFER-577)", () => {
     expect(await selfRevoke("http://127.0.0.1:8080", KEY, "cloud-claude", fetchImpl)).toBe(false);
     expect(await selfRevoke("http://127.0.0.1:8080", KEY, undefined, fetchImpl)).toBe(false);
     expect(calls).toHaveLength(1);
+  });
+});
+
+describe("llamaSwapDeps.warm", () => {
+  it("loads through the per-model upstream tokenize endpoint, so System One models load too", async () => {
+    const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(url), init });
+      return new Response('{"tokens":[13]}', { status: 200 });
+    }) as typeof fetch;
+    const deps = llamaSwapDeps("http://127.0.0.1:8091", fetchImpl);
+    const answer = await deps.warm("clef-flash", new AbortController().signal);
+    expect(answer).toEqual({ ok: true, status: 200 });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe("http://127.0.0.1:8091/upstream/clef-flash/tokenize");
+    expect(calls[0]!.init?.method).toBe("POST");
+    expect(JSON.parse(String(calls[0]!.init?.body))).toEqual({ content: "." });
+    expect(calls.some((c) => c.url.includes("chat/completions"))).toBe(false);
+  });
+
+  it("encodes the model id into the upstream path", async () => {
+    const urls: string[] = [];
+    const fetchImpl = (async (url: string | URL | Request) => {
+      urls.push(String(url));
+      return new Response("{}", { status: 503 });
+    }) as typeof fetch;
+    const answer = await llamaSwapDeps("http://127.0.0.1:8091", fetchImpl).warm("a/b c", new AbortController().signal);
+    expect(answer).toEqual({ ok: false, status: 503 });
+    expect(urls[0]).toBe("http://127.0.0.1:8091/upstream/a%2Fb%20c/tokenize");
   });
 });

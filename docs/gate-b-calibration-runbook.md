@@ -52,7 +52,12 @@ decision on INFER-352.
    held until the server TTL (05:58 Swedish time at the latest) and the run exits non-zero for an owner
    check.
 
-Content-blind: the only prompt is ".", with `max_tokens: 1`. Output stays under
+Content-blind: a model is loaded with one `POST /upstream/<model>/tokenize` of "." through
+llama-swap, so nothing is generated and every API (chat and System One) loads the same way. A chat
+completion was used until 2026-12-11, when System One's `clef-flash` answered it with HTTP 500 and
+the run stopped at step 1 (INFER-558). Why tokenize: llama-swap proxies only once the upstream is
+healthy, after weights, KV cache and compute buffers are allocated, so the load peak is the same.
+Why not a per-API warm-up: the sanitized snapshot carries only model ids, not their API. Output stays under
 a fresh `~/gate-b/runs/<start time>/` per attempt (mode 0700/0600): `plan.json`, `samples.jsonl`,
 `receipt.json`, `window.json` and `summary.md`. Only the `summary.md` aggregate tables go to INFER-352.
 
