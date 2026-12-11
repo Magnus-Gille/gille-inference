@@ -38,7 +38,7 @@ import { childEnv, parseOptions } from "../scripts/op.js";
 const NOW = Date.parse("2026-12-11T15:00:00Z");
 const SHA = "a".repeat(40);
 const LIVE = "b".repeat(40);
-const SECRET = "hs_owner_SECRETSECRETSECRET123";
+const SECRET = "hs_owner_op-gate-b-never-print";
 
 // ---------------------------------------------------------------------------------------------
 // A fake M5: systemd, sudo, git, ss, the key script and the dry run, all in memory.
