@@ -88,15 +88,22 @@ export class KeyBroker {
     const keys = (parsed as { keys?: unknown }).keys;
     if (!Array.isArray(keys)) throw new OpError("KEY_INVENTORY_FAILED");
     // Only op-* keys are kept; nothing about other credentials leaves this function.
+    const now = this.host.now();
     return keys.flatMap((k: unknown) => {
-      const r = k as { alias?: unknown; scope?: unknown; status?: unknown; expiresAt?: unknown };
+      const r = k as { alias?: unknown; scope?: unknown; expiresAt?: unknown; revokedAt?: unknown };
       if (typeof r.alias !== "string" || !r.alias.startsWith(OP_ALIAS_PREFIX)) return [];
-      const status = r.status === "active" || r.status === "expired" || r.status === "revoked" ? r.status : "active";
+      const expiresAt = typeof r.expiresAt === "string" ? r.expiresAt : null;
+      const expiresMs = expiresAt === null ? Number.POSITIVE_INFINITY : Date.parse(expiresAt);
+      // An unparseable expiry counts as active, so the key is still revoked and never silently skipped.
+      const status: OpKey["status"] =
+        typeof r.revokedAt === "string" && r.revokedAt !== "" ? "revoked"
+          : Number.isFinite(expiresMs) && expiresMs <= now ? "expired"
+            : "active";
       return [{
         alias: r.alias,
         scope: typeof r.scope === "string" ? r.scope : "?",
         status,
-        expiresAt: typeof r.expiresAt === "string" ? r.expiresAt : null,
+        expiresAt,
       }];
     });
   }
