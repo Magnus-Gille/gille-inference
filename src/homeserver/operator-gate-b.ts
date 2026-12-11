@@ -50,7 +50,7 @@ export const OP_ERRORS = {
   LOCKED: ["another op gate-b command is running", "wait for it to finish; if none is running, the lock is stale and is taken over automatically"],
   RUN_IN_PROGRESS: ["a gate B run is already scheduled, running or not yet finished", "use `npm run op -- gate-b status`, then `finish` or `abort`"],
   NO_RUN: ["there is no gate B run to act on", "start one with `npm run op -- gate-b run`"],
-  CHECKOUT_DIRTY: ["the checkout has local changes to tracked files", "commit or discard them (`git stash`), then run again"],
+  CHECKOUT_DIRTY: ["the checkout has local changes or files git does not track (they could shadow reviewed code)", "commit, stash or delete them (`git status --ignored`), then run again"],
   CHECKOUT_NOT_MERGED: ["HEAD is not a commit on origin/main", "run `git fetch origin && git checkout --detach origin/main && npm ci`, then run again"],
   FETCH_FAILED: ["`git fetch origin main` failed, so the checkout cannot be proven merged", "check the network from the M5 to GitHub, then run again"],
   DEPS_STALE: ["node_modules does not match package-lock.json", "run `npm ci`, then run again"],
@@ -77,6 +77,9 @@ export const OP_ERRORS = {
   WINDOW_HELD: ["the runner kept the window held because it could not prove a safe state", "it is released at the server TTL (expiry shown); then run `finish` again. Check the box before any retry"],
   RECEIPT_MISSING: ["the runner left no receipt", "read `npm run op -- gate-b status` for the journal; then run `abort` to revoke the key"],
   REVOKE_FAILED: ["revoking the short-lived key could not be confirmed", "run the same command again; the key also expires by itself at the time shown"],
+  UNIT_STATE_UNKNOWN: ["systemd did not report the unit's state", "nothing was revoked or started; check `systemctl status <unit>`, then run the same command again"],
+  STATE_INVALID: ["a run state file under ~/m5-op/gate-b is malformed or does not match its directory", "do not edit these files; inspect it, move it aside, and use `abort` for the run it names"],
+  STOP_FAILED: ["systemctl refused to stop the unit", "check `systemctl status <unit>`; nothing was revoked"],
   STOP_TIMEOUT: ["the unit did not stop within the stop grace", "check `systemctl status <unit>`; the window's server TTL is the backstop"],
 } as const satisfies Record<string, readonly [string, string]>;
 
@@ -122,6 +125,8 @@ export interface OpDeps {
   /** Creates the directory (0700); false when it already exists. */
   makeDir(path: string): boolean;
   removeDir(path: string): void;
+  /** Atomic rename; false when the source is gone or the target exists and is not empty. */
+  rename(from: string, to: string): boolean;
   pidAlive(pid: number): boolean;
   pid: number;
   user: string;
@@ -275,7 +280,8 @@ export function sanitizeRoster(text: string): string {
 // ---------------------------------------------------------------------------------------------
 // The one root script. It runs as `sudo -n /bin/sh -s -- <mode> <run-id> [ttl]`, enters the live
 // gateway's mount namespace exactly like `m5 provision` (client/m5-provision.mjs) and writes the
-// key straight into the root-only credential file. The key is never printed.
+// key straight into the root-only credential file. The key is never printed. (`$__{` stands for a
+// shell `${`, which a template literal would otherwise interpolate.)
 
 export const KEY_SCRIPT = String.raw`set -eu
 umask 077
@@ -284,17 +290,30 @@ run_id="$2"
 case "$run_id" in ''|*[!0-9a-z]*) echo "op-error BAD_RUN_ID" >&2; exit 64;; esac
 alias="op-gate-b-$run_id"
 dir="/run/m5-op/$run_id"
+# The live gateway env is read as data (KEY=VALUE, optional surrounding quotes), never sourced:
+# a value with $(...) or backticks must not run as root.
+inner=$(cat <<'INNER'
+while IFS= read -r line || [ -n "$line" ]; do
+  case "$line" in ''|'#'*|';'*) continue;; esac
+  line="$__{line#export }"
+  name="$__{line%%=*}"
+  case "$name" in ''|*[!A-Za-z0-9_]*) continue;; esac
+  value="$__{line#*=}"
+  case "$value" in
+    \"*\") value="$__{value#\"}"; value="$__{value%\"}";;
+    \'*\') value="$__{value#\'}"; value="$__{value%\'}";;
+  esac
+  export "$name=$value"
+done < /etc/gille-inference/gateway/gateway.env
+cd /home/magnus/home-server-eval
+exec /usr/sbin/runuser -u gille-gateway -- \
+  /home/magnus/home-server-eval/node_modules/.bin/tsx src/homeserver/cli.ts keys "$@"
+INNER
+)
 live() {
   pid=$(systemctl show home-gateway.service -p MainPID --value)
   case "$pid" in ''|*[!0-9]*|0) echo "op-error GATEWAY_NO_PID" >&2; return 65;; esac
-  nsenter -t "$pid" -m -- sh -c '
-    set -a
-    . /etc/gille-inference/gateway/gateway.env
-    set +a
-    cd /home/magnus/home-server-eval
-    exec /usr/sbin/runuser -u gille-gateway -- \
-      /home/magnus/home-server-eval/node_modules/.bin/tsx src/homeserver/cli.ts keys "$@"
-  ' sh "$@"
+  nsenter -t "$pid" -m -- sh -c "$inner" sh "$@"
 }
 case "$mode" in
 mint)
@@ -315,8 +334,12 @@ mint)
     echo "op-error MINT_OUTPUT_INVALID" >&2
     exit 68
   fi
-  printf '%s' "$key" > "$dir/m5-maintenance-key.tmp"
-  mv -f "$dir/m5-maintenance-key.tmp" "$dir/m5-maintenance-key"
+  if ! { printf '%s' "$key" > "$dir/m5-maintenance-key.tmp" && mv -f "$dir/m5-maintenance-key.tmp" "$dir/m5-maintenance-key"; }; then
+    live revoke --alias "$alias" >/dev/null 2>&1 || true
+    rm -f -- "$dir/m5-maintenance-key.tmp"
+    echo "op-error MINT_FAILED" >&2
+    exit 70
+  fi
   echo "op-ok minted $alias"
   ;;
 revoke)
@@ -330,7 +353,7 @@ revoke)
   ;;
 *) echo "op-error BAD_MODE" >&2; exit 64;;
 esac
-`;
+`.replaceAll("$__{", "$" + "{");
 
 /** Error code a failed KEY_SCRIPT reported on stderr, if any. */
 export function scriptError(stderr: string): string | null {
@@ -442,7 +465,8 @@ export function dryRunProblems(report: DryRunReport, expect: { sha: string; gate
 // ---------------------------------------------------------------------------------------------
 // Run state.
 
-export type Phase = "minting" | "minted" | "starting" | "started" | "finished" | "aborted";
+export type Phase = "minting" | "minted" | "starting" | "started" | "finishing" | "finished" | "aborted";
+const PHASES: readonly Phase[] = ["minting", "minted", "starting", "started", "finishing", "finished", "aborted"];
 
 export interface RunState {
   runId: string;
@@ -475,11 +499,42 @@ export function loadRuns(deps: OpDeps): RunState[] {
     if (!/^\d{8}t\d{6}z$/.test(id)) continue;
     const text = deps.readFile(statePath(deps.home, id));
     if (text === null) continue;
-    try {
-      runs.push(JSON.parse(text) as RunState);
-    } catch { /* a torn file is ignored; its unit is still found by name */ }
+    runs.push(validateState(id, text));
   }
   return runs;
+}
+
+/**
+ * The state file is owner-writable data, so it never names what root acts on: the run id must
+ * match its directory, and the unit and alias are always derived from that id.
+ */
+export function validateState(dirId: string, text: string): RunState {
+  let raw: Record<string, unknown>;
+  try {
+    raw = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    throw new OpError("STATE_INVALID", `${dirId}: unparseable`);
+  }
+  const str = (k: string): string | null => (typeof raw[k] === "string" ? (raw[k] as string) : null);
+  const time = (k: string): boolean => str(k) !== null && /Z$/.test(str(k)!) && Number.isFinite(Date.parse(str(k)!));
+  if (raw["runId"] !== dirId || !/^\d{8}t\d{6}z$/.test(dirId)) throw new OpError("STATE_INVALID", `${dirId}: run id`);
+  if (!PHASES.includes(raw["phase"] as Phase)) throw new OpError("STATE_INVALID", `${dirId}: phase`);
+  if (!time("windowEnd") || !time("keyExpiresAt")) throw new OpError("STATE_INVALID", `${dirId}: times`);
+  if ((raw["unit"] !== undefined && raw["unit"] !== unitFor(dirId)) || (raw["alias"] !== undefined && raw["alias"] !== aliasFor(dirId))) {
+    throw new OpError("STATE_INVALID", `${dirId}: unit or alias does not match the run id`);
+  }
+  return {
+    runId: dirId,
+    phase: raw["phase"] as Phase,
+    sha: str("sha") ?? "",
+    unit: unitFor(dirId),
+    alias: aliasFor(dirId),
+    createdAt: str("createdAt") ?? "",
+    startAt: str("startAt"),
+    windowEnd: str("windowEnd")!,
+    keyExpiresAt: str("keyExpiresAt")!,
+    scheduled: raw["scheduled"] === true,
+  };
 }
 
 export const openRun = (runs: RunState[]): RunState | undefined => runs.filter((r) => r.phase !== "finished" && r.phase !== "aborted").at(-1);
@@ -488,14 +543,46 @@ export const openRun = (runs: RunState[]): RunState | undefined => runs.filter((
 // Lock: one op gate-b command at a time.
 
 export function acquireLock(deps: OpDeps): () => void {
-  const dir = join(deps.home, "m5-op", "gate-b.lock");
-  const pidFile = join(dir, "pid");
-  if (!deps.makeDir(dir)) {
-    const holder = Number(deps.readFile(pidFile)?.trim());
-    if (Number.isInteger(holder) && holder > 0 && holder !== deps.pid && deps.pidAlive(holder)) throw new OpError("LOCKED", `pid ${holder}`);
+  const base = join(deps.home, "m5-op");
+  const dir = join(base, "gate-b.lock");
+  const token = `${deps.pid}-${deps.now()}-${Math.random().toString(36).slice(2)}`;
+  const holderOf = (d: string): { pid: number; token: string } | null => {
+    const [pid, tok] = (deps.readFile(join(d, "owner")) ?? "").trim().split(" ");
+    return pid && tok ? { pid: Number(pid), token: tok } : null;
+  };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    // Acquire = rename a fully written directory into place; a lock is never visible half-written.
+    const staging = join(base, `.lock-${token}`);
+    deps.makeDir(staging);
+    deps.writeFile(join(staging, "owner"), `${deps.pid} ${token}\n`);
+    if (deps.rename(staging, dir)) {
+      return () => {
+        // Release only our own lock.
+        if (holderOf(dir)?.token !== token) return;
+        const gone = join(base, `.released-${token}`);
+        if (deps.rename(dir, gone)) deps.removeDir(gone);
+      };
+    }
+    deps.removeDir(staging);
+    const holder = holderOf(dir);
+    if (holder !== null && holder.pid !== deps.pid && deps.pidAlive(holder.pid)) throw new OpError("LOCKED", `pid ${holder.pid}`);
+    if (holder === null && deps.readFile(join(dir, "owner")) === null && attempt === 0) {
+      // Could be a lock that is just being released; look once more.
+      continue;
+    }
+    // Stale: move it aside atomically; only one taker can win the rename.
+    const aside = join(base, `.stale-${token}`);
+    if (deps.rename(dir, aside)) {
+      const moved = holderOf(aside);
+      if (moved !== null && holder !== null && moved.token !== holder.token && deps.pidAlive(moved.pid)) {
+        // A live holder took it between our read and our rename: give it back.
+        deps.rename(aside, dir);
+        throw new OpError("LOCKED", `pid ${moved.pid}`);
+      }
+      deps.removeDir(aside);
+    }
   }
-  deps.writeFile(pidFile, `${deps.pid}\n`);
-  return () => deps.removeDir(dir);
+  throw new OpError("LOCKED", "could not take the lock");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -514,9 +601,14 @@ async function git(deps: OpDeps, args: string[]): Promise<ExecResult> {
 }
 
 export async function verifyCheckout(deps: OpDeps): Promise<string> {
-  const status = await git(deps, ["status", "--porcelain", "--untracked-files=no"]);
+  // Untracked files count: tsx resolves a `.js` import to a sibling `.js` before the `.ts`.
+  const status = await git(deps, ["status", "--porcelain", "--untracked-files=all"]);
   if (status.code !== 0) throw new OpError("CHECKOUT_DIRTY", "git status failed");
   if (status.stdout.trim() !== "") throw new OpError("CHECKOUT_DIRTY", status.stdout.trim().split("\n").slice(0, 5).join(", "));
+  // Ignored files inside the code the tool and the runner load count too.
+  const ignored = await git(deps, ["ls-files", "--others", "--ignored", "--exclude-standard", "--", "src", "scripts", "package.json", "tsconfig.json"]);
+  if (ignored.code !== 0) throw new OpError("CHECKOUT_DIRTY", "git ls-files failed");
+  if (ignored.stdout.trim() !== "") throw new OpError("CHECKOUT_DIRTY", `ignored files in loaded code: ${ignored.stdout.trim().split("\n").slice(0, 5).join(", ")}`);
   const head = (await git(deps, ["rev-parse", "HEAD"])).stdout.trim();
   if (!/^[0-9a-f]{40}$/.test(head)) throw new OpError("CHECKOUT_DIRTY", "HEAD is not a commit");
   const fetch = await git(deps, ["fetch", "--quiet", "origin", "main"]);
@@ -537,6 +629,8 @@ async function systemctlShow(deps: OpDeps, unit: string, props: string[]): Promi
     const i = line.indexOf("=");
     if (i > 0) out[line.slice(0, i)] = line.slice(i + 1);
   }
+  // An unknown state is never read as "stopped".
+  if (res.code !== 0 || !out["LoadState"] || !out["ActiveState"]) throw new OpError("UNIT_STATE_UNKNOWN", unit);
   return out;
 }
 
@@ -670,14 +764,16 @@ export async function dryRun(deps: OpDeps, runId: string): Promise<DryRunReport>
 interface UnitState { service: Record<string, string>; timer: Record<string, string> }
 
 export async function unitState(deps: OpDeps, unit: string): Promise<UnitState> {
-  const props = ["LoadState", "ActiveState", "SubState", "Result", "ExecMainStatus", "ActiveEnterTimestamp", "InactiveEnterTimestamp"];
+  const props = ["LoadState", "ActiveState", "SubState", "Result", "ExecMainStatus", "ExecMainStartTimestampMonotonic", "ActiveEnterTimestamp", "InactiveEnterTimestamp"];
   return {
     service: await systemctlShow(deps, `${unit}.service`, props),
     timer: await systemctlShow(deps, `${unit}.timer`, ["LoadState", "ActiveState", "NextElapseUSecRealtime"]),
   };
 }
 
+/** systemd still knows the unit (loaded, or failed and not yet collected). */
 const exists = (s: Record<string, string>): boolean => s["LoadState"] === "loaded" || ["active", "activating", "deactivating", "reloading", "failed"].includes(s["ActiveState"] ?? "");
+/** The service is running or the timer is still waiting to start it. */
 const busy = (u: UnitState): boolean =>
   ["active", "activating", "deactivating", "reloading"].includes(u.service["ActiveState"] ?? "") || u.timer["ActiveState"] === "active";
 
@@ -714,27 +810,37 @@ export function planText(deps: OpDeps, opts: RunOptions): string[] {
   return lines;
 }
 
+/** Revokes the key; the run becomes `aborted` only once revocation is confirmed, so a failure stays retryable. */
+async function revokeAndClose(deps: OpDeps, state: RunState): Promise<void> {
+  await revokeKey(deps, state);
+  state.phase = "aborted";
+  saveState(deps, state);
+}
+
+/** True once the service has actually executed (it may have exited already). */
+const ran = (u: UnitState): boolean => Number(u.service["ExecMainStartTimestampMonotonic"] ?? "0") > 0;
+
 export async function cmdRun(deps: OpDeps, opts: RunOptions): Promise<void> {
   const schedule = computeSchedule(deps.now(), opts);
   const release = acquireLock(deps);
   let state: RunState | null = null;
   let tookSudo = false;
   try {
+    // Verified before anything touches a credential or the root helper, including cleanup.
+    const sha = await verifyCheckout(deps);
     const open = openRun(loadRuns(deps));
     if (open !== undefined) {
       const u = await unitState(deps, open.unit);
-      if (open.phase === "started" || open.phase === "starting" || exists(u.service) || exists(u.timer)) throw new OpError("RUN_IN_PROGRESS", open.runId);
+      if (!["minting", "minted"].includes(open.phase) || exists(u.service) || exists(u.timer)) throw new OpError("RUN_IN_PROGRESS", open.runId);
       // A run that never got a unit: revoke its key (if any) before starting over.
       warn(deps, "leftover", `run ${open.runId} stopped before its unit started; revoking its key first`);
       await takeSudo(deps);
       tookSudo = true;
-      await revokeKey(deps, open);
-      saveState(deps, { ...open, phase: "aborted" });
+      await revokeAndClose(deps, open);
     }
     if (deps.readFile(join(deps.home, ".gille-gate-b.env")) !== null) {
       warn(deps, "old file", "~/.gille-gate-b.env is no longer used (the key now comes from systemd); remove it: rm ~/.gille-gate-b.env");
     }
-    const sha = await verifyCheckout(deps);
     await checkHost(deps);
     if (!tookSudo) await takeSudo(deps);
     tookSudo = true;
@@ -748,11 +854,10 @@ export async function cmdRun(deps: OpDeps, opts: RunOptions): Promise<void> {
     state = {
       runId, phase: "minting", sha, unit, alias: aliasFor(runId), createdAt: new Date(deps.now()).toISOString(),
       startAt: schedule.startAt === null ? null : new Date(schedule.startAt).toISOString(), windowEnd: schedule.windowEnd,
-      keyExpiresAt: new Date(deps.now() + schedule.keyTtlSec * 1000).toISOString(), scheduled: schedule.startAt !== null,
+      keyExpiresAt: new Date(deps.now() + schedule.keyTtlSec * 1000).toISOString().replace(/\.\d{3}Z$/, "Z"), scheduled: schedule.startAt !== null,
     };
-    await mintKey(deps, state, schedule.keyTtlSec);
-
     try {
+      await mintKey(deps, state, schedule.keyTtlSec);
       const report = await dryRun(deps, runId);
       const keyError = keyCheckError(report);
       if (keyError !== null) throw new OpError(keyError);
@@ -776,10 +881,17 @@ export async function cmdRun(deps: OpDeps, opts: RunOptions): Promise<void> {
       state.phase = "starting";
       saveState(deps, state);
       const started = await sudo(deps, startArgv(ctxFor(deps, runId), schedule), { timeoutMs: 60_000 });
-      if (started.code !== 0) {
-        const after = await unitState(deps, unit);
-        if (!exists(after.service) && !exists(after.timer)) throw new OpError("START_FAILED", maskSecrets(started.stderr.trim().split("\n").slice(-1)[0] ?? ""));
+      // Started means: the timer waits, or the service is running or has already executed.
+      // A unit that systemd merely loaded (or failed before executing) is not a start.
+      const after = await unitState(deps, unit);
+      const live = schedule.startAt === null
+        ? ["active", "activating"].includes(after.service["ActiveState"]!) || ran(after)
+        : after.timer["ActiveState"] === "active";
+      if (!live) {
+        if (busy(after)) throw new OpError("UNIT_STATE_UNKNOWN", unit);
+        throw new OpError("START_FAILED", maskSecrets(started.stderr.trim().split("\n").slice(-1)[0] ?? `exit ${started.code}`));
       }
+      if (started.code !== 0) warn(deps, "systemd-run", `exited ${started.code}, but the unit ${schedule.startAt === null ? "ran" : "is scheduled"}`);
       state.phase = "started";
       saveState(deps, state);
       journal(deps, runId, "start", "done");
@@ -788,12 +900,19 @@ export async function cmdRun(deps: OpDeps, opts: RunOptions): Promise<void> {
       deps.print("Follow it with: npm run op -- gate-b status");
       deps.print("When it has ended: npm run op -- gate-b finish");
     } catch (err) {
-      // Nothing was started (or systemd refused): the key must not outlive this attempt.
-      if (state.phase === "minted" || state.phase === "starting") {
-        const after = await unitState(deps, unit);
-        if (!exists(after.service) && !exists(after.timer)) {
-          await revokeKey(deps, state).catch((e: unknown) => deps.print(`[FAIL] ${(e as Error).message}`));
-          state.phase = "aborted";
+      // Nothing ran: the key must not outlive this attempt. Revoke only when the unit provably
+      // never executed; a failed revoke keeps the run open so the next run or abort retries it.
+      if (state.phase !== "started") {
+        let neverRan = true;
+        if (state.phase === "starting") {
+          const after = await unitState(deps, state.unit).catch(() => null);
+          neverRan = after !== null && !busy(after) && !ran(after);
+        }
+        if (neverRan) {
+          await revokeAndClose(deps, state).catch((e: unknown) => deps.print(`[FAIL] ${maskSecrets((e as Error).message)}; next: npm run op -- gate-b abort`));
+        } else {
+          deps.print("[warn] the unit may have run; the key is kept for `finish` or `abort`");
+          state.phase = "started";
           saveState(deps, state);
         }
       }
@@ -843,21 +962,25 @@ export async function cmdStop(deps: OpDeps): Promise<void> {
   }
 }
 
+/** Stops timer and service and reads back that both are inactive; throws otherwise. */
 async function stopUnit(deps: OpDeps, run: RunState): Promise<void> {
+  const unit = unitFor(run.runId);
   journal(deps, run.runId, "stop", "intent");
-  await sudo(deps, ["-n", "systemctl", "stop", `${run.unit}.timer`], { timeoutMs: 30_000 });
-  deps.print(`Stopping ${run.unit} (SIGTERM; the runner restores and closes the window, up to ${STOP_GRACE})…`);
-  await sudo(deps, ["-n", "systemctl", "stop", "--no-block", `${run.unit}.service`], { timeoutMs: 30_000 });
+  const timer = await sudo(deps, ["-n", "systemctl", "stop", `${unit}.timer`], { timeoutMs: 30_000 });
+  if (timer.code !== 0 && exists((await unitState(deps, unit)).timer)) throw new OpError("STOP_FAILED", `${unit}.timer`);
+  deps.print(`Stopping ${unit} (SIGTERM; the runner restores and closes the window, up to ${STOP_GRACE})…`);
+  const service = await sudo(deps, ["-n", "systemctl", "stop", "--no-block", `${unit}.service`], { timeoutMs: 30_000 });
+  if (service.code !== 0 && busy(await unitState(deps, unit))) throw new OpError("STOP_FAILED", `${unit}.service`);
   const deadline = deps.now() + STOP_WAIT_MS;
-  while (busy(await unitState(deps, run.unit))) {
+  while (busy(await unitState(deps, unit))) {
     if (deps.now() >= deadline) {
       journal(deps, run.runId, "stop", "failed", "STOP_TIMEOUT");
-      throw new OpError("STOP_TIMEOUT", run.unit);
+      throw new OpError("STOP_TIMEOUT", unit);
     }
     await deps.sleep(5_000);
   }
   journal(deps, run.runId, "stop", "done");
-  ok(deps, "stopped", run.unit);
+  ok(deps, "stopped", unit);
 }
 
 /** Newest runner output directory (receipt.json, summary.md) of this run. */
@@ -867,37 +990,48 @@ function runnerOutput(deps: OpDeps, run: RunState): string | null {
   return dirs.length === 0 ? null : join(root, dirs.at(-1)!);
 }
 
+interface Receipt { outcome?: { aborted?: unknown; safeToRelease?: unknown } | null; startError?: unknown; closeError?: unknown; restored?: unknown }
+
 export async function cmdFinish(deps: OpDeps): Promise<void> {
   const release = acquireLock(deps);
   try {
     const run = openRun(loadRuns(deps));
     if (run === undefined) throw new OpError("NO_RUN");
-    if (run.phase !== "started") throw new OpError("NO_RUN", `run ${run.runId} never started; use abort`);
+    if (run.phase !== "started" && run.phase !== "finishing") throw new OpError("NO_RUN", `run ${run.runId} never started; use abort`);
     const u = await unitState(deps, run.unit);
     if (busy(u)) throw new OpError("STILL_RUNNING", `${u.service["ActiveState"]}/${u.timer["ActiveState"]}`);
+    // The receipt is checked before anything is closed, so a missing one leaves the run open.
     const out = runnerOutput(deps, run);
     const receiptText = out === null ? null : deps.readFile(join(out, "receipt.json"));
+    if (receiptText === null) throw new OpError("RECEIPT_MISSING");
+    let receipt: Receipt;
+    try {
+      receipt = JSON.parse(receiptText) as Receipt;
+    } catch {
+      throw new OpError("RECEIPT_MISSING", "receipt.json is unreadable");
+    }
+    await verifyCheckout(deps);
     await takeSudo(deps);
     try {
-      const report = await dryRun(deps, run.runId);
-      const keyError = keyCheckError(report);
-      if (keyError !== null) throw new OpError(keyError, "cannot prove the window state; the key expires by itself");
-      if (report.keyCheck?.windowActive === true) {
-        const exp = report.keyCheck.windowExpiresAt;
-        throw new OpError("WINDOW_HELD", typeof exp === "string" ? `server TTL ${stockholm(Date.parse(exp))}` : undefined);
+      if (run.phase === "started") {
+        const report = await dryRun(deps, run.runId);
+        const keyError = keyCheckError(report);
+        if (keyError !== null) throw new OpError(keyError, "cannot prove the window state; the key expires by itself");
+        if (report.keyCheck?.windowActive === true) {
+          const exp = report.keyCheck.windowExpiresAt;
+          throw new OpError("WINDOW_HELD", typeof exp === "string" ? `server TTL ${stockholm(Date.parse(exp))}` : undefined);
+        }
+        ok(deps, "window", "no maintenance window is active");
+        // Proven released: from here a crash resumes at the (idempotent) revoke.
+        run.phase = "finishing";
+        saveState(deps, run);
       }
-      ok(deps, "window", "no maintenance window is active");
       await revokeKey(deps, run);
     } finally {
       await deps.exec("sudo", ["-k"], { timeoutMs: 10_000 }).catch(() => undefined);
     }
     run.phase = "finished";
     saveState(deps, run);
-    if (receiptText === null) throw new OpError("RECEIPT_MISSING");
-    let receipt: { outcome?: { aborted?: unknown; safeToRelease?: unknown } | null; startError?: unknown; closeError?: unknown; restored?: unknown } = {};
-    try {
-      receipt = JSON.parse(receiptText) as typeof receipt;
-    } catch { /* reported below */ }
     const good = receipt.outcome?.aborted === null && receipt.outcome.safeToRelease === true && receipt.startError === null && receipt.closeError === null;
     deps.print(good
       ? `[ ok ] outcome      completed; restored resident: ${String(receipt.restored ?? "none")}`
@@ -922,10 +1056,13 @@ export async function cmdAbort(deps: OpDeps): Promise<void> {
     if (run === undefined) throw new OpError("NO_RUN");
     await takeSudo(deps);
     try {
+      // Stopping needs no credential and no checkout code, so it always happens first.
       const u = await unitState(deps, run.unit);
       if (busy(u)) await stopUnit(deps, run);
+      // Everything that hands the key to code or runs the root helper needs a verified checkout.
+      await verifyCheckout(deps);
       // The window can only be released by the runner that holds its token; report its state.
-      if (deps.readFile(join(runDir(deps.home, run.runId), "state.json")) !== null) {
+      if (run.phase !== "finishing") {
         const report = await dryRun(deps, run.runId).catch(() => null);
         if (report !== null && keyCheckError(report) === null) {
           if (report.keyCheck?.windowActive === true) {
@@ -938,12 +1075,10 @@ export async function cmdAbort(deps: OpDeps): Promise<void> {
           warn(deps, "window", "state could not be checked (no usable key); see the runbook's After section");
         }
       }
-      await revokeKey(deps, run);
+      await revokeAndClose(deps, run);
     } finally {
       await deps.exec("sudo", ["-k"], { timeoutMs: 10_000 }).catch(() => undefined);
     }
-    run.phase = "aborted";
-    saveState(deps, run);
     deps.print(`Run ${run.runId} aborted.`);
   } finally {
     release();

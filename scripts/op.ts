@@ -71,7 +71,7 @@ export function parseOptions(args: string[]): RunOptions {
   return out;
 }
 
-function realDeps(): OpDeps {
+export function realDeps(overrides: Partial<OpDeps> = {}): OpDeps {
   const repoDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
   return {
     exec,
@@ -121,6 +121,16 @@ function realDeps(): OpDeps {
       }
     },
     removeDir: (path) => rmSync(path, { recursive: true, force: true }),
+    rename(from, to) {
+      try {
+        renameSync(from, to);
+        return true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "ENOTEMPTY" || code === "EEXIST") return false;
+        throw err;
+      }
+    },
     pidAlive(pid) {
       try {
         process.kill(pid, 0);
@@ -134,6 +144,7 @@ function realDeps(): OpDeps {
     home: homedir(),
     repoDir,
     nodePath: process.execPath,
+    ...overrides,
   };
 }
 

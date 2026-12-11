@@ -13,6 +13,7 @@ import {
   cmdFinish,
   cmdRun,
   cmdStatus,
+  acquireLock,
   computeSchedule,
   depsMismatch,
   dryRunArgv,
@@ -33,7 +34,7 @@ import {
   type OpDeps,
 } from "../src/homeserver/operator-gate-b.js";
 import { checkMaintenanceKey, readMaintenanceKey } from "../scripts/gate-b-calibration.js";
-import { childEnv, parseOptions } from "../scripts/op.js";
+import { childEnv, parseOptions, realDeps } from "../scripts/op.js";
 
 const NOW = Date.parse("2026-12-11T15:00:00Z");
 const SHA = "a".repeat(40);
@@ -44,7 +45,7 @@ const SECRET = "hs_owner_op-gate-b-never-print";
 // A fake M5: systemd, sudo, git, ss, the key script and the dry run, all in memory.
 
 interface Box {
-  units: Map<string, { service: string; timer: string }>;
+  units: Map<string, { service: string; timer: string; ran?: boolean }>;
   keys: Set<string>;
   revoked: string[];
   windowActive: boolean;
@@ -54,12 +55,16 @@ interface Box {
   sudoOk: boolean;
   calls: string[];
   stopsBeforeInactive: number;
+  untracked: string;
+  ignoredCode: string;
+  showFails: boolean;
+  startLeavesFailed: boolean;
 }
 
 function fakeDeps(overrides: Partial<Box> = {}, answer = "gate-b"): { deps: OpDeps; box: Box; out: string[]; files: Map<string, string> } {
   const box: Box = {
     units: new Map(), keys: new Set(), revoked: [], windowActive: false, keyResult: "admin", dryRunReady: true,
-    mintFails: false, sudoOk: true, calls: [], stopsBeforeInactive: 0, ...overrides,
+    mintFails: false, sudoOk: true, calls: [], stopsBeforeInactive: 0, untracked: "", ignoredCode: "", showFails: false, startLeavesFailed: false, ...overrides,
   };
   const files = new Map<string, string>();
   const home = "/home/magnus";
@@ -75,7 +80,8 @@ function fakeDeps(overrides: Partial<Box> = {}, answer = "gate-b"): { deps: OpDe
     const line = [command, ...args].join(" ");
     box.calls.push(line);
     if (command === "git") {
-      if (args.includes("status")) return ok("");
+      if (args.includes("status")) return ok(box.untracked);
+      if (args.includes("ls-files")) return ok(box.ignoredCode);
       if (args.includes("rev-parse")) return ok(`${SHA}\n`);
       return ok();
     }
@@ -85,11 +91,13 @@ function fakeDeps(overrides: Partial<Box> = {}, answer = "gate-b"): { deps: OpDe
       if (name.endsWith(".service") && ["home-gateway.service", "llama-swap.service", "cloudflared.service"].includes(name)) {
         return ok(`LoadState=loaded\nActiveState=active\nMainPID=${name === "home-gateway.service" ? 100 : 200}\n`);
       }
+      if (box.showFails) return { code: 1, stdout: "", stderr: "Failed to connect to bus" };
       const base = name.replace(/\.(service|timer)$/, "");
       const u = box.units.get(base);
       if (u === undefined) return ok("LoadState=not-found\nActiveState=inactive\n");
       const st = name.endsWith(".timer") ? u.timer : u.service;
-      return ok(`LoadState=loaded\nActiveState=${st}\nSubState=x\nResult=success\nExecMainStatus=0\n`);
+      const ran = !name.endsWith(".timer") && u.ran ? 123 : 0;
+      return ok(`LoadState=loaded\nActiveState=${st}\nSubState=x\nResult=success\nExecMainStatus=0\nExecMainStartTimestampMonotonic=${ran}\n`);
     }
     if (command === "journalctl") return ok(`[gate-b] step 3 done ${SECRET}\n`);
     if (command !== "sudo") throw new Error(`unexpected command ${line}`);
@@ -126,7 +134,11 @@ function fakeDeps(overrides: Partial<Box> = {}, answer = "gate-b"): { deps: OpDe
     if (rest[0] === "systemd-run") {
       const unit = rest.find((a) => a.startsWith("--unit="))!.slice("--unit=".length);
       const scheduled = rest.some((a) => a.startsWith("--on-calendar="));
-      box.units.set(unit, { service: scheduled ? "inactive" : "active", timer: scheduled ? "active" : "inactive" });
+      if (box.startLeavesFailed) {
+        box.units.set(unit, { service: "failed", timer: "inactive", ran: false });
+        return { code: 1, stdout: "", stderr: "Job failed. See journalctl" };
+      }
+      box.units.set(unit, { service: scheduled ? "inactive" : "active", timer: scheduled ? "active" : "inactive", ran: !scheduled });
       return ok();
     }
     if (rest[0] === "systemctl" && rest[1] === "stop") {
@@ -154,6 +166,14 @@ function fakeDeps(overrides: Partial<Box> = {}, answer = "gate-b"): { deps: OpDe
     listDir: (p) => [...new Set([...files.keys()].filter((k) => k.startsWith(`${p}/`)).map((k) => k.slice(p.length + 1).split("/")[0]!))],
     makeDir: (p) => { if (files.has(`${p}/.dir`)) return false; files.set(`${p}/.dir`, ""); return true; },
     removeDir: (p) => { for (const k of [...files.keys()]) if (k === p || k.startsWith(`${p}/`)) files.delete(k); },
+    rename: (from, to) => {
+      const src = [...files.keys()].filter((k) => k.startsWith(`${from}/`));
+      if (src.length === 0) return false;
+      if ([...files.keys()].some((k) => k.startsWith(`${to}/`) && !k.endsWith("/.dir"))) return false;
+      for (const k of [...files.keys()]) if (k.startsWith(`${to}/`)) files.delete(k);
+      for (const k of src) { files.set(`${to}${k.slice(from.length)}`, files.get(k)!); files.delete(k); }
+      return true;
+    },
     pidAlive: () => false,
     pid: 4242,
     user: "magnus",
@@ -264,7 +284,7 @@ describe("op gate-b run", () => {
     expect(sudoCalls[0]).toBe("sudo -v");
     expect(box.calls.findIndex((c) => c.startsWith("sudo"))).toBeGreaterThan(box.calls.findIndex((c) => c.includes("merge-base")));
     expect(box.calls.at(-1)).toBe("sudo -k");
-    expect(box.units.get(`gate-b-${RUN_ID}`)).toEqual({ service: "active", timer: "inactive" });
+    expect(box.units.get(`gate-b-${RUN_ID}`)).toMatchObject({ service: "active", timer: "inactive" });
     expect(box.keys.has(`op-gate-b-${RUN_ID}`)).toBe(true);
     expect(box.calls.some((c) => /git (-C \S+ )?(checkout|reset|pull)|npm/.test(c))).toBe(false);
     const state = JSON.parse(files.get(`/home/magnus/m5-op/gate-b/${RUN_ID}/state.json`)!);
@@ -273,7 +293,7 @@ describe("op gate-b run", () => {
     const everything = [...out, ...files.values()].join("\n");
     expect(everything).not.toContain(SECRET);
     expect(files.get("/home/magnus/gate-b/gateway-inputs.env")).toBe("HOMESERVER_HOST=100.64.1.2\nHOMESERVER_PORT=8080\nHOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB=gpt-oss-120b=70\n");
-    expect(files.has("/home/magnus/m5-op/gate-b.lock/pid")).toBe(false);
+    expect([...files.keys()].some((k) => k.includes("gate-b.lock") || k.includes(".lock-"))).toBe(false);
   });
 
   it("an agent-scope key is named and revoked; nothing starts", async () => {
@@ -330,10 +350,10 @@ describe("op gate-b run", () => {
 
   it("refuses while another op command holds the lock", async () => {
     const { deps, files } = fakeDeps();
-    files.set("/home/magnus/m5-op/gate-b.lock/.dir", "");
-    files.set("/home/magnus/m5-op/gate-b.lock/pid", "999\n");
+    files.set("/home/magnus/m5-op/gate-b.lock/owner", "999 other-token\n");
     deps.pidAlive = () => true;
     expect(await code(cmdRun(deps, {}))).toBe("LOCKED");
+    expect(files.get("/home/magnus/m5-op/gate-b.lock/owner")).toBe("999 other-token\n");
   });
 
   it("names a refused sudo", async () => {
@@ -363,7 +383,8 @@ describe("op gate-b status, finish, abort", () => {
   });
 
   it("finish keeps the key while the window is held", async () => {
-    const { deps, box } = await started();
+    const { deps, box, files } = await started();
+    files.set(`/home/magnus/m5-op/gate-b/${RUN_ID}/runner/x/receipt.json`, "{}");
     box.units.get(`gate-b-${RUN_ID}`)!.service = "failed";
     box.windowActive = true;
     expect(await code(cmdFinish(deps))).toBe("WINDOW_HELD");
@@ -387,6 +408,8 @@ describe("op gate-b status, finish, abort", () => {
     const { deps, box } = await started();
     box.units.get(`gate-b-${RUN_ID}`)!.service = "inactive";
     expect(await code(cmdFinish(deps))).toBe("RECEIPT_MISSING");
+    expect(box.revoked).toEqual([]);
+    await cmdAbort(deps);
     expect(box.revoked).toHaveLength(1);
   });
 
@@ -402,7 +425,7 @@ describe("op gate-b status, finish, abort", () => {
   it("abort cancels a scheduled timer", async () => {
     const f = fakeDeps();
     await cmdRun(f.deps, { start: "2026-12-12T02:00:00Z" });
-    expect(f.box.units.get(`gate-b-${RUN_ID}`)).toEqual({ service: "inactive", timer: "active" });
+    expect(f.box.units.get(`gate-b-${RUN_ID}`)).toMatchObject({ service: "inactive", timer: "active" });
     await cmdAbort(f.deps);
     expect(f.box.units.get(`gate-b-${RUN_ID}`)!.timer).toBe("inactive");
     expect(f.box.revoked).toHaveLength(1);
@@ -491,5 +514,144 @@ describe("runner key handling (INFER-577)", () => {
     expect((await checkMaintenanceKey("http://127.0.0.1:8080", "", answer(200, {}))).result).toBe("missing");
     const broken = (async () => { throw new Error("ECONNREFUSED"); }) as unknown as typeof fetch;
     expect((await checkMaintenanceKey("http://127.0.0.1:8080", SECRET, broken)).result).toBe("error");
+  });
+});
+
+describe("Codex round 1 regressions", () => {
+  it("refuses untracked files and ignored files in loaded code before any sudo", async () => {
+    for (const box of [{ untracked: "?? scripts/gate-b-calibration.js\n" }, { ignoredCode: "src/homeserver/operator-gate-b.js\n" }]) {
+      const f = fakeDeps(box);
+      expect(await code(cmdRun(f.deps, {}))).toBe("CHECKOUT_DIRTY");
+      expect(f.box.calls.some((c) => c.startsWith("sudo"))).toBe(false);
+    }
+  });
+
+  it("verifies the checkout before cleaning up a leftover key", async () => {
+    const f = fakeDeps({ untracked: "?? x.js\n" });
+    const old = "20261211t140000z";
+    f.files.set(`/home/magnus/m5-op/gate-b/${old}/state.json`, JSON.stringify({ runId: old, phase: "minted", keyExpiresAt: "2026-12-11T20:00:00Z", windowEnd: "2026-12-11T17:00:00Z" }));
+    expect(await code(cmdRun(f.deps, {}))).toBe("CHECKOUT_DIRTY");
+    expect(f.box.revoked).toEqual([]);
+  });
+
+  it("finish and abort verify the checkout before handing the key to code", async () => {
+    const f = fakeDeps();
+    await cmdRun(f.deps, {});
+    f.box.units.get(`gate-b-${RUN_ID}`)!.service = "inactive";
+    f.files.set(`/home/magnus/m5-op/gate-b/${RUN_ID}/runner/x/receipt.json`, "{}");
+    f.box.untracked = "?? evil.js\n";
+    const before = f.box.calls.filter((c) => c.includes("--dry-run")).length;
+    expect(await code(cmdFinish(f.deps))).toBe("CHECKOUT_DIRTY");
+    expect(await code(cmdAbort(f.deps))).toBe("CHECKOUT_DIRTY");
+    expect(f.box.calls.filter((c) => c.includes("--dry-run")).length).toBe(before);
+    expect(f.box.revoked).toEqual([]);
+  });
+
+  it("an unknown unit state never leads to a revoke", async () => {
+    const f = fakeDeps();
+    await cmdRun(f.deps, {});
+    f.box.showFails = true;
+    expect(await code(cmdAbort(f.deps))).toBe("UNIT_STATE_UNKNOWN");
+    expect(f.box.revoked).toEqual([]);
+  });
+
+  it("a state file can never redirect systemctl at another unit", async () => {
+    const f = fakeDeps();
+    await cmdRun(f.deps, {});
+    const path = `/home/magnus/m5-op/gate-b/${RUN_ID}/state.json`;
+    f.files.set(path, JSON.stringify({ ...JSON.parse(f.files.get(path)!), unit: "home-gateway" }));
+    expect(await code(cmdAbort(f.deps))).toBe("STATE_INVALID");
+    expect(f.box.calls.some((c) => c.includes("stop home-gateway"))).toBe(false);
+    f.files.set(path, JSON.stringify({ ...JSON.parse(f.files.get(path)!), unit: undefined, runId: "20261211t000000z" }));
+    expect(await code(cmdAbort(f.deps))).toBe("STATE_INVALID");
+  });
+
+  it("a unit that systemd loaded but never executed is not a start; the key is revoked", async () => {
+    const f = fakeDeps({ startLeavesFailed: true });
+    expect(await code(cmdRun(f.deps, {}))).toBe("START_FAILED");
+    expect(f.box.revoked).toEqual([`op-gate-b-${RUN_ID}`]);
+    expect(JSON.parse(f.files.get(`/home/magnus/m5-op/gate-b/${RUN_ID}/state.json`)!).phase).toBe("aborted");
+  });
+
+  it("a failed revoke keeps the run open so it is retried", async () => {
+    const f = fakeDeps({}, "no");
+    const exec = f.deps.exec;
+    f.deps.exec = async (c, a, o) => (a.includes("revoke") ? { code: 69, stdout: "", stderr: "op-error REVOKE_FAILED" } : exec(c, a, o));
+    expect(await code(cmdRun(f.deps, {}))).toBe("CANCELLED");
+    expect(JSON.parse(f.files.get(`/home/magnus/m5-op/gate-b/${RUN_ID}/state.json`)!).phase).toBe("minted");
+    f.deps.exec = exec;
+    await cmdAbort(f.deps);
+    expect(f.box.revoked).toEqual([`op-gate-b-${RUN_ID}`]);
+  });
+
+  it("finish resumes at the revoke after a crash between proof and revoke", async () => {
+    const f = fakeDeps();
+    await cmdRun(f.deps, {});
+    f.box.units.get(`gate-b-${RUN_ID}`)!.service = "inactive";
+    f.files.set(`/home/magnus/m5-op/gate-b/${RUN_ID}/runner/x/receipt.json`, JSON.stringify({ outcome: { aborted: null, safeToRelease: true }, startError: null, closeError: null }));
+    const path = `/home/magnus/m5-op/gate-b/${RUN_ID}/state.json`;
+    f.files.set(path, JSON.stringify({ ...JSON.parse(f.files.get(path)!), phase: "finishing" }));
+    f.box.keyResult = "unauthorized"; // already revoked: a key check would fail, so it must be skipped
+    const before = f.box.calls.filter((c) => c.includes("--dry-run")).length;
+    await cmdFinish(f.deps);
+    expect(f.box.calls.filter((c) => c.includes("--dry-run")).length).toBe(before);
+    expect(JSON.parse(f.files.get(path)!).phase).toBe("finished");
+  });
+
+  it("a stale lock is taken over, a live one is not", async () => {
+    const f = fakeDeps();
+    f.files.set("/home/magnus/m5-op/gate-b.lock/owner", "999 stale-token\n");
+    await cmdRun(f.deps, {});
+    expect(f.box.units.size).toBe(1);
+  });
+
+  it("the gateway env is read as data, never executed", () => {
+    const dir = mkdtempSync(join(tmpdir(), "op-env-"));
+    const env = join(dir, "gateway.env");
+    writeFileSync(env, `# comment\nA=$(touch ${dir}/pwned)\nB="quoted value"\nexport C='single'\nD=\`touch ${dir}/pwned2\`\n`);
+    const start = KEY_SCRIPT.indexOf("<<'INNER'\n") + "<<'INNER'\n".length;
+    const inner = KEY_SCRIPT.slice(start, KEY_SCRIPT.indexOf("\nINNER\n"))
+      .replace("/etc/gille-inference/gateway/gateway.env", env)
+      .replace(/cd \/home\/magnus[\s\S]*$/, 'printf "%s|%s|%s|%s\\n" "$A" "$B" "$C" "$D"');
+    const out = execFileSync("/bin/sh", ["-c", inner], { encoding: "utf8" });
+    expect(out).toBe(`$(touch ${dir}/pwned)|quoted value|single|\`touch ${dir}/pwned2\`\n`);
+    expect(existsSync(join(dir, "pwned"))).toBe(false);
+    expect(existsSync(join(dir, "pwned2"))).toBe(false);
+  });
+
+  it("a failed credential write after a successful mint revokes the key", () => {
+    const dir = mkdtempSync(join(tmpdir(), "op-key2-"));
+    const bin = join(dir, "bin");
+    execFileSync("mkdir", ["-p", bin, join(dir, "run")]);
+    const stub = (name: string, body: string) => { writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`); chmodSync(join(bin, name), 0o755); };
+    stub("systemctl", "echo 100");
+    stub("nsenter", `shift 8; echo "$*" >> "${dir}/calls"; case "$1" in mint) printf '\\n  ${SECRET}\\n';; revoke) echo "✓ revoked '$3'";; esac`);
+    stub("install", `while [ $# -gt 1 ]; do shift; done; mkdir -p "$1"`);
+    stub("mv", "exit 1");
+    const script = KEY_SCRIPT.replaceAll("/run/m5-op", join(dir, "run"));
+    let status = 0;
+    try {
+      execFileSync("/bin/sh", ["-s", "--", "mint", RUN_ID, "100"], { input: script, env: { PATH: `${bin}:/usr/bin:/bin` }, stdio: ["pipe", "pipe", "pipe"] });
+    } catch (err) {
+      status = (err as { status: number }).status;
+    }
+    expect(status).toBe(70);
+    expect(readFileSync(join(dir, "calls"), "utf8")).toContain(`revoke --alias op-gate-b-${RUN_ID}`);
+  });
+});
+
+describe("lock on a real filesystem", () => {
+  it("admits one holder, refuses a live second, takes over a dead one, and releases only its own", () => {
+    const home = mkdtempSync(join(tmpdir(), "op-lock-"));
+    const a = realDeps({ home, pid: 1001, pidAlive: (p) => p === 1001 });
+    const b = realDeps({ home, pid: 1002, pidAlive: (p) => p === 1001 });
+    const releaseA = acquireLock(a);
+    expect(() => acquireLock(b)).toThrow(/LOCKED/);
+    const deadA = realDeps({ home, pid: 1002, pidAlive: () => false });
+    const releaseB = acquireLock(deadA); // A counts as dead now: taken over
+    releaseA(); // A's release must not remove B's lock
+    expect(readFileSync(join(home, "m5-op", "gate-b.lock", "owner"), "utf8")).toMatch(/^1002 /);
+    releaseB();
+    expect(existsSync(join(home, "m5-op", "gate-b.lock"))).toBe(false);
   });
 });
