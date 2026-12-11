@@ -29,9 +29,12 @@ import {
   windowTtlSeconds,
   checkKey,
   keyCheckProblems,
+  llamaSwapDeps,
+  gateBWarmupRequest,
   readMaintenanceKey,
   selfRevoke,
 } from "../scripts/gate-b-calibration.js";
+import { manualWarmupRequest } from "../src/homeserver/manual-promotion.js";
 
 const GIB = 1024 ** 3;
 const BIG = ["qwen3-coder-next-80b", "gpt-oss-120b", "qwen35-122b-a10b"];
@@ -563,5 +566,41 @@ describe("gate B key delivery (INFER-577)", () => {
     expect(await selfRevoke("http://127.0.0.1:8080", KEY, "cloud-claude", fetchImpl)).toBe(false);
     expect(await selfRevoke("http://127.0.0.1:8080", KEY, undefined, fetchImpl)).toBe(false);
     expect(calls).toHaveLength(1);
+  });
+});
+
+describe("llamaSwapDeps.warm", () => {
+  const capture = (status = 200) => {
+    const calls: Array<{ url: string; body: unknown }> = [];
+    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(url), body: JSON.parse(String(init?.body)) });
+      return new Response("{}", { status });
+    }) as typeof fetch;
+    return { calls, deps: llamaSwapDeps("http://127.0.0.1:8091", fetchImpl) };
+  };
+
+  it("loads a System One decision model with the typed /v1/systemone request, never a chat completion", async () => {
+    for (const model of ["clef-flash", "bespoke-nimble-9b", "pplx-decider-v1-27b"]) {
+      const { calls, deps } = capture();
+      expect(await deps.warm(model, new AbortController().signal)).toEqual({ ok: true, status: 200 });
+      expect(calls).toEqual([{ url: "http://127.0.0.1:8091/v1/systemone", body: {
+        model, state: ".", questions: { warmup: { type: "noul", instructions: "Is this empty?" } },
+      } }]);
+    }
+  });
+
+  it("keeps the one-token chat completion for chat models", async () => {
+    const { calls, deps } = capture();
+    await deps.warm("qwen3-coder-next-80b", new AbortController().signal);
+    expect(calls).toEqual([{ url: "http://127.0.0.1:8091/v1/chat/completions", body: {
+      model: "qwen3-coder-next-80b", messages: [{ role: "user", content: "." }], max_tokens: 1, temperature: 0,
+    } }]);
+  });
+
+  it("matches the reviewed manual-promotion warm-up shape for System One", () => {
+    const ours = gateBWarmupRequest("clef-flash");
+    const reviewed = manualWarmupRequest({ api: "systemone" } as Parameters<typeof manualWarmupRequest>[0], "clef-flash");
+    expect(ours.path).toBe(reviewed.path);
+    expect(Object.keys(ours.body).sort()).toEqual(Object.keys(reviewed.body).sort());
   });
 });

@@ -35,7 +35,8 @@ decision on INFER-352.
    `/proc/meminfo`, PSI, `oom_kill` and GPU GTT every 100 ms, the window every 2 s and the
    protected units every 10 s.
 5. Per step: prove the expected residency, unload and prove `/running` empty, 10 s baseline, load
-   with a one-token completion of "." (15 min ceiling, the whole answer must arrive), prove the
+   with one fixed inference (a one-token completion of ".", or the typed System One request for a
+   decision model; 15 min ceiling, the whole answer must arrive), prove the
    model ready and alone, 10 s settled hold, unload, 10 s hold after `/running` is proven empty.
    Peak = baseline to the lowest sample during start; reclaim = settled hold to after-unload hold.
    Pair steps are reported separately and never feed a budget.
@@ -52,7 +53,13 @@ decision on INFER-352.
    held until the server TTL (05:58 Swedish time at the latest) and the run exits non-zero for an owner
    check.
 
-Content-blind: the only prompt is ".", with `max_tokens: 1`. Output stays under
+Content-blind: a chat model is loaded with the prompt "." and `max_tokens: 1`. A System One decision
+model (`clef-flash`, `bespoke-nimble-9b`, `pplx-decider-v1-27b`; the classifier in
+`src/homeserver/systemone-request.ts`) is loaded with one fixed `/v1/systemone` request (state ".",
+one `noul` question), because it answers a chat completion with an error; that stopped the
+2026-12-11 run at step 1. Either way one real inference runs inside the sampled window, so decode
+and prompt-cache memory are part of the peak. A tokenize-only load was rejected for that reason. A
+decision model missing from the classifier gets a chat completion and aborts the run safely. Output stays under
 a fresh `~/gate-b/runs/<start time>/` per attempt (mode 0700/0600): `plan.json`, `samples.jsonl`,
 `receipt.json`, `window.json` and `summary.md`. Only the `summary.md` aggregate tables go to INFER-352.
 
