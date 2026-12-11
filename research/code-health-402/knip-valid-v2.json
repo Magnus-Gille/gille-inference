@@ -16,6 +16,7 @@
     "scripts/constitutional-routing-cli.ts!",
     "scripts/ingest-model-release.ts!",
     "scripts/maintenance-window.ts!",
+    "scripts/op.ts!",
     "scripts/real-agent-benchmark.ts!",
     "scripts/stage-model-release.ts!",
     "scripts/strix-benchmark.ts!",

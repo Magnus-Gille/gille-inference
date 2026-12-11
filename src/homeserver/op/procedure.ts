@@ -1,0 +1,81 @@
+/**
+ * A guided operator procedure (INFER-577, ADR-011).
+ *
+ * The engine owns the generic lifecycle: checkout verification, lock, intents, sudo session,
+ * short-lived key, dry run in the unit's exact environment, one typed confirmation, start,
+ * status, stop, finish (verify, then revoke) and abort. A procedure supplies only what is specific
+ * to its task: read-only preflight, the root-side preparation, the unit it runs, how to read its
+ * dry run, and how to verify its end state.
+ */
+import type { CommandResult } from "./host.js";
+import type { ErrorEntry } from "./errors.js";
+import type { Journal } from "./journal.js";
+import type { KeyBroker, KeyNeed } from "./keys.js";
+import type { OpHost } from "./host.js";
+import type { RunState } from "./state.js";
+import type { UnitSpec } from "./systemd.js";
+
+export interface ProcedureContext {
+  host: OpHost;
+  journal: Journal;
+  keys: KeyBroker;
+  state: RunState;
+  /** Absolute path of the verified checkout the unit runs from. */
+  repo: string;
+  /** Absolute path of the node binary running the tool (the unit uses the same one). */
+  node: string;
+  /** Root-only credential path in /run/m5-op, or null when the procedure needs no key. */
+  credentialPath: string | null;
+}
+
+export interface PlanStep {
+  title: string;
+  why: string;
+  /** Commands that run through `sudo -n`, shown verbatim (root script calls by operation). */
+  root?: string[];
+}
+
+export interface DryRunReport {
+  /** Lines for the owner (already safe). */
+  lines: string[];
+  /** Problems that stop the run (already safe). */
+  problems: string[];
+  /** A key problem the engine handles specially. */
+  keyCode?: "KEY_AGENT_SCOPE" | "KEY_REJECTED" | "WINDOW_ACTIVE";
+}
+
+export interface FinishReport {
+  ok: boolean;
+  /** Verification lines (already safe). */
+  lines: string[];
+  /** Result block to paste into a ticket (already safe). */
+  report: string[];
+}
+
+export interface Procedure {
+  /** Short lowercase name, also the unit and alias prefix (≤ 10 chars). */
+  name: string;
+  title: string;
+  /** Word the owner types to start. */
+  confirmWord: string;
+  key: KeyNeed | null;
+  /** The key must still be valid this long when the unit starts (runtime + stop grace + margin). */
+  keyMinRemainingAtStartSeconds: number;
+  /** TimeoutStopSec the unit must have before `stop`/`abort` may stop it. */
+  minStopTimeoutSeconds: number;
+  errors: Readonly<Record<string, ErrorEntry>>;
+  planSteps(ctx: { host: OpHost; repo: string }): PlanStep[];
+  /** Read-only, no sudo. Returns summary lines; throws OpError. */
+  preflight(ctx: ProcedureContext): Promise<string[]>;
+  /** Root-side preparation (snapshots, listener checks). Returns summary lines; throws OpError. */
+  prepare(ctx: ProcedureContext): Promise<string[]>;
+  /** Called once just before the start intent; may set `ctx.state.data`. */
+  beforeStart(ctx: ProcedureContext): void;
+  unit(ctx: ProcedureContext, mode: "dry-run" | "start"): UnitSpec;
+  readDryRun(ctx: ProcedureContext, result: CommandResult): DryRunReport;
+  /** Journal lines that may be shown by `status` (allow-list). */
+  journalAllow(line: string): boolean;
+  verifyFinish(ctx: ProcedureContext): Promise<FinishReport>;
+  /** After the unit is stopped on abort: report what still needs the owner (no backend mutation). */
+  afterAbort(ctx: ProcedureContext): Promise<string[]>;
+}

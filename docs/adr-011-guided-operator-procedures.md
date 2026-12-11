@@ -1,0 +1,108 @@
+# ADR-011: Guided operator procedures on the M5 (`npm run op`)
+
+- **Status:** Accepted
+- **Date:** 2026-12-10
+- **Decider:** project owner
+- **Related:** `INFER-577` (this tool), `INFER-558` (gate B, the first procedure), `INFER-563`
+  (the next candidate: roster promotion in a maintenance window), `INFER-341` (hardware-key
+  presence for privileged keys), [ADR-010](./adr-010-m5-host-security-ownership.md),
+  [`gate-b-calibration-runbook.md`](./gate-b-calibration-runbook.md)
+
+## Context
+
+On 2026-12-10 gate B stalled after the owner had pasted about ten `sudo`/`grep`/`systemd-run`
+commands without feedback between them. It was unclear which key was meant (the owner key in the
+deploy env file is agent scope and got 403 on the maintenance window), an ad hoc `systemd-run`
+mint died with `200/CHDIR` because the gateway runs in its own mount namespace, an empty key ended
+up in a file in `$HOME`, and a terminal without terminfo on the box broke `nano` and the
+`systemctl` pager. Key handling has gone wrong the same way in other operator steps. Agents may not
+run these steps on the M5 themselves (ADR-010), so the owner runs them, and the procedure has to
+explain and check itself.
+
+## Decision
+
+Operator work on the M5 that needs root, a privileged key or a backend mutation inside a window is
+written as a **guided procedure** and run by the owner with one command:
+
+```bash
+npm run op -- <procedure> plan|run|status|stop|finish|abort
+npm run op -- keys [sweep]
+```
+
+The framework (`src/homeserver/op/`) owns everything that is the same for every procedure. A
+procedure (`src/homeserver/op/procedures/<name>.ts`, registered in `registry.ts`) supplies only its
+own read-only preflight, root-side preparation, unit, dry-run reading and finish check. Gate B is
+the first procedure; the next one is a new file, not a new tool.
+
+The framework's contract:
+
+1. **Verify, do not mutate, the checkout.** HEAD clean, an ancestor of `origin/main`, and
+   `node_modules` at the lockfile's versions. Otherwise it refuses and prints the two commands. The
+   SHA is stored in the run, and a run never resumes on another SHA.
+2. **Read-only checks first, sudo after them.** One interactive `sudo -v`, then `sudo -n` per
+   command and `sudo -k` at the end. As root only system binaries run (`systemctl`, `systemd-run`,
+   `nsenter`, `install`, `grep`, `sha256sum`, `ss`, `cat`, `rm` and `/bin/sh` with the pinned root
+   script); node/tsx never run as root. `plan` prints every root command with its reason. Because
+   the owner already has full sudo, the pinned argv is transparency, not a security boundary.
+3. **Short-lived keys that nobody sees.** A procedure declares scope, lifetime and credential name.
+   The pinned root script (`op/root-script.ts`) mints `op-<run-id>-k<n>` through the reviewed
+   gateway-namespace path (`nsenter -t <MainPID> -m` + `runuser -u gille-gateway`, kept identical to
+   `client/m5-provision.mjs` by a test) and writes the key straight from the CLI's stdout into
+   `/run/m5-op/<run-id>/<credential>` (tmpfs, 0700/0600, umask 077). The tool never reads it.
+   systemd hands it to the unit with `LoadCredential=`; the source file is deleted as soon as the unit
+   is active. Keys are revoked only after the procedure has verified its end state; on failure they
+   are kept for `finish`/`abort`, and expiry is the backstop. A revoked alias is never reused.
+4. **Dry run in the unit's exact identity and environment**, with the same credential, before the
+   one typed confirmation. The procedure parses the dry run and checks each field.
+5. **Resumption from reality.** Run state lives in `~/m5-op/runs/<run-id>/` (0700/0600), but each
+   command re-derives the situation from systemd, the key inventory and the key file. An intent is
+   written before every action. A key is reused only when its alias is active, its file exists and
+   enough lifetime remains; otherwise it is revoked and a new one minted. A unit that was ever
+   started is never started again; then only `status`, `stop`, `finish` and `abort` apply.
+   Preflight, dry run and confirmation always run again. One lock per host stops concurrent runs.
+6. **`abort` is safe from any state.** It stops the unit gracefully (only if its `TimeoutStopSec`
+   covers recovery), reports what still needs the owner, revokes every active `op-<procedure>-*` key
+   and empties the procedure's `/run/m5-op` directories. The tool itself never loads, unloads or
+   restarts a backend (INFER-563): the procedure's unit does that inside its own window, and a window
+   that is not proven released is released by the server at its TTL.
+7. **Terminal and leaks.** No editor, pager or TUI; plain lines; children get `SYSTEMD_PAGER=cat`
+   and a TERM with terminfo. Output, journal (`journal.jsonl`) and the pasteable `receipt.md` are
+   built from fixed text plus values that pass an allow-list (`op/journal.ts`); a value outside it
+   is replaced, not regex-scrubbed. A canary test runs the whole flow with key-shaped strings in
+   every unexpected place.
+8. **Every failure has a code.** The shared catalog (`op/errors.ts`) plus the procedure's own say
+   what happened and what to do next, in Swedish.
+
+`npm run op -- keys` lists active `op-*` keys with expiry and whether a run still owns them;
+`keys sweep` revokes the ones without an open run. Other credentials are filtered out before
+anything is printed.
+
+## Consequences
+
+- The owner runs `plan`, then `run`, types one word, and later `finish`. No key is pasted, shown or
+  stored in `$HOME`.
+- A new operator task (INFER-563 roster promotion, a migration, a benchmark window) is a new
+  procedure file with its own tests against the fake host in `tests/op-fake-host.ts`.
+- Units that use a key must read it from `$CREDENTIALS_DIRECTORY/<credential>`; gate B's runner
+  does, and still accepts `M5_MAINTENANCE_KEY` for other callers.
+- Mac-side deploys (`scripts/deploy-gateway.sh` with the Keychain helper) are not changed by this
+  decision; moving them into a procedure is a separate ticket.
+
+## Rejected alternatives
+
+- **A better runbook or a shell script:** still blind, without state or checks between steps.
+- **An agent running on the M5:** ADR-010 forbids agent sessions with sudo or outside supervised
+  units.
+- **Ansible/just/make:** no typed checks, a new package on the box, and no reuse of the TS modules.
+- **A long-lived admin key in a file in `$HOME`:** admin must be explicit and exceptional, and the
+  file outlives the run.
+- **Minting through `POST /admin/keys`:** needs an admin key already.
+- **Keeping the key in the tool and piping it to the unit:** ties an hours-long unit to the SSH
+  session. `SetCredential=` leaks through `systemctl show`.
+- **The whole tool as root, or `sudo -v` before `npm ci`:** install scripts and code in a tree the
+  owner can write would run as root.
+- **The tool doing checkout and `npm ci` itself:** it would mutate the code it runs.
+- **A TUI library:** terminal-fragile (the Ghostty incident).
+- **Gate B only (the ticket's first proposal):** the owner asked for a general framework on
+  2026-12-10 because key handling had gone wrong in several operator steps, so the lifecycle and key
+  broker are shared from the start and gate B is the first user.

@@ -20,8 +20,15 @@
  * the maintenance key and every backend mutation can only reach the approved loopback services,
  * and redirects are refused.
  *
- * ENV (all optional except M5_MAINTENANCE_KEY for a real run)
- *   M5_MAINTENANCE_KEY        owner/admin gateway key (never in argv)
+ * --check-key (with --dry-run) adds exactly one gateway request, GET /admin/maintenance/window, to
+ * prove the key has admin scope and that no window is active. Nothing is loaded or changed.
+ *
+ * ENV (all optional except a key for a real run)
+ *   CREDENTIALS_DIRECTORY     systemd LoadCredential= directory; `maintenance-key` there wins
+ *                             (the INFER-577 operator tool delivers the key this way)
+ *   M5_MAINTENANCE_KEY        owner/admin gateway key (never in argv); fallback when no credential
+ *   GATE_B_KEY_ALIAS          op-gate-b-* alias of a short-lived key; revoked by the runner itself
+ *                             over HTTP after a verified, released run
  *   LLAMASWAP_CONFIG          roster source; the runbook points it at a sanitized owner snapshot
  *   GATE_B_GATEWAY_ENV        budgets + GPU PCI address; the runbook points it at a sanitized snapshot
  *   GATE_B_BUDGETS            overrides the budgets from the env file (same syntax)
@@ -52,6 +59,7 @@ import {
   type HostSample,
   type ProtectedUnitState,
 } from "../src/homeserver/gate-b-calibration.js";
+import { envFileValue, gatewayOriginFromEnv, parseRunning } from "../src/homeserver/gate-b-calibration.js";
 import { parseHostMemoryBudgets, readPciDeviceGttUsed } from "../src/homeserver/host-memory-admission.js";
 import { existingKeys } from "../src/homeserver/manual-promotion.js";
 import {
@@ -69,30 +77,91 @@ export const DEFAULT_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ["qwen35-122b-a10b", "qwen3-coder-next-80b"],
 ];
 export const LLAMASWAP_ORIGIN = "http://127.0.0.1:8091";
+export { envFileValue, gatewayOriginFromEnv, parseRunning };
 
-/**
- * The gateway origin is the gateway's own configured listener (HOMESERVER_HOST/HOMESERVER_PORT in
- * the owner snapshot; the gateway defaults to 127.0.0.1:8080). Only loopback or a Tailscale
- * (100.64.0.0/10) IPv4 literal is accepted, so the maintenance key never leaves the box's own
- * listeners. A wildcard bind is reached over loopback.
- */
-export function gatewayOriginFromEnv(envText: string): string {
-  const rawHost = envFileValue(envText, "HOMESERVER_HOST") ?? "127.0.0.1";
-  const host = rawHost === "0.0.0.0" || rawHost === "::" ? "127.0.0.1" : rawHost;
-  const port = envFileValue(envText, "HOMESERVER_PORT") ?? "8080";
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  const octets = m === null ? null : m.slice(1).map(Number);
-  const loopback = host === "127.0.0.1";
-  const tailnet = octets !== null && octets.every((o) => o <= 255) && octets[0] === 100 && octets[1]! >= 64 && octets[1]! <= 127;
-  if (!loopback && !tailnet) throw new Error("HOMESERVER_HOST in the snapshot is not loopback or a Tailscale address");
-  if (!/^[0-9]{2,5}$/.test(port) || Number(port) > 65_535) throw new Error("HOMESERVER_PORT in the snapshot is not a port");
-  return `http://${host}:${port}`;
-}
 
 /** The key is used only as a bearer token; a malformed one fails with a fixed message. */
 export function assertKeyShape(key: string): void {
   if (!/^[\x21-\x7e]{16,512}$/.test(key)) throw new Error("M5_MAINTENANCE_KEY is missing or malformed");
 }
+/** Name of the systemd credential that carries the maintenance key (INFER-577). */
+export const KEY_CREDENTIAL = "maintenance-key";
+
+/**
+ * The maintenance key: the systemd credential when present (LoadCredential=, never in the
+ * environment or argv), otherwise M5_MAINTENANCE_KEY. Validated by `assertKeyShape` at use.
+ */
+export function readMaintenanceKey(env: NodeJS.ProcessEnv, read: (path: string) => string = (p) => readFileSync(p, "utf8")): string {
+  const dir = env["CREDENTIALS_DIRECTORY"];
+  if (dir !== undefined && dir !== "") {
+    try {
+      return read(join(dir, KEY_CREDENTIAL)).trim();
+    } catch {
+      // Fall through: a unit without the credential may still pass the key in its environment.
+    }
+  }
+  return env["M5_MAINTENANCE_KEY"] ?? "";
+}
+
+/** Only aliases minted by the operator tool for gate B may be revoked by the runner itself. */
+export const SELF_REVOKE_ALIAS = /^op-gate-b-[a-z0-9-]{1,40}-k[0-9]{1,4}$/;
+
+export interface KeyCheck {
+  httpStatus: number | null;
+  /** True when the gateway answered 200, which it does only for admin scope. */
+  admin: boolean;
+  windowActive: boolean | null;
+  error: string | null;
+}
+
+/** One read-only GET /admin/maintenance/window: proves admin scope and that no window is active. */
+export async function checkKey(gatewayOrigin: string, apiKey: string, fetchImpl: typeof fetch): Promise<KeyCheck> {
+  try {
+    assertKeyShape(apiKey);
+  } catch {
+    return { httpStatus: null, admin: false, windowActive: null, error: "key missing or malformed" };
+  }
+  try {
+    const res = await fetchImpl(`${gatewayOrigin}/admin/maintenance/window`, {
+      headers: { authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(5_000),
+    });
+    const body = await res.json().catch(() => null) as { active?: unknown } | null;
+    const windowActive = res.ok && typeof body?.active === "boolean" ? body.active : null;
+    return { httpStatus: res.status, admin: res.status === 200, windowActive, error: res.ok && windowActive === null ? "malformed window status" : null };
+  } catch (err) {
+    return { httpStatus: null, admin: false, windowActive: null, error: errorText(err) };
+  }
+}
+
+export function keyCheckProblems(check: KeyCheck): string[] {
+  if (check.httpStatus === 403) return ["the key is not admin scope (HTTP 403)"];
+  if (check.httpStatus === 401) return ["the key was rejected (HTTP 401)"];
+  if (check.httpStatus === null) return [`the key check failed: ${check.error ?? "unknown"}`];
+  if (check.httpStatus !== 200) return [`the key check returned HTTP ${check.httpStatus}`];
+  if (check.windowActive !== false) return [check.windowActive === true ? "a maintenance window is already active" : "the window status is malformed"];
+  return [];
+}
+
+/**
+ * Revoke the run's own short-lived key over HTTP (DELETE /admin/keys/<alias>) as the last act of a
+ * verified run. Returns true only on 200; the operator tool's `finish` revokes as fallback.
+ */
+export async function selfRevoke(gatewayOrigin: string, apiKey: string, alias: string | undefined, fetchImpl: typeof fetch): Promise<boolean> {
+  if (alias === undefined || !SELF_REVOKE_ALIAS.test(alias)) return false;
+  try {
+    const res = await fetchImpl(`${gatewayOrigin}/admin/keys/${encodeURIComponent(alias)}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(5_000),
+    });
+    await res.arrayBuffer().catch(() => undefined);
+    return res.status === 200;
+  } catch {
+    return false;
+  }
+}
+
 /** Drain the gateway for at most this long when the window opens. */
 export const DRAIN_TIMEOUT_S = 60;
 /** End of TTL reserved for recovery: unload (5 min) + restore (8 min) + verification and close. */
@@ -113,12 +182,6 @@ function flags(name: string, args: string[]): string[] {
   return args.flatMap((a, i) => (a === name && args[i + 1] !== undefined ? [args[i + 1]!] : []));
 }
 
-/** Value of one KEY=value line in an env file; quotes are stripped. */
-export function envFileValue(text: string, key: string): string | undefined {
-  const m = new RegExp(`^\\s*(?:export\\s+)?${key}=(.*)$`, "m").exec(text);
-  if (m === null) return undefined;
-  return m[1]!.trim().replace(/^(['"])(.*)\1$/, "$2");
-}
 
 /**
  * Seconds of TTL the window may hold: until `CLOSE_MARGIN_S` before the approved end, after the
@@ -142,15 +205,6 @@ export function parsePairs(raw: string[]): Array<[string, string]> {
   });
 }
 
-export function parseRunning(body: unknown): Array<{ model: string; state: string }> {
-  const rows = (body as { running?: unknown } | null)?.running;
-  if (!Array.isArray(rows)) throw new Error("malformed llama-swap /running response");
-  return rows.map((row) => {
-    const r = row as { model?: unknown; state?: unknown };
-    if (typeof r.model !== "string" || typeof r.state !== "string") throw new Error("malformed llama-swap /running row");
-    return { model: r.model, state: r.state };
-  });
-}
 
 /**
  * The one resident to restore after the run. The opening snapshot must be empty or exactly one
@@ -362,7 +416,12 @@ async function main(): Promise<void> {
     ...(sample.usableBytes < GATE_B_LIMITS.minUsableBytes ? ["usable memory below 8 GiB"] : []),
   ];
   if (args.includes("--dry-run")) {
-    console.log(JSON.stringify({ dryRun: true, backendRequests: 0, ready: problems.length === 0, problems, ...summary }, null, 2));
+    let keyCheck: KeyCheck | null = null;
+    if (args.includes("--check-key")) {
+      keyCheck = await checkKey(inputs.gatewayOrigin, readMaintenanceKey(process.env), boundFetch(inputs.gatewayOrigin));
+      problems.push(...keyCheckProblems(keyCheck));
+    }
+    console.log(JSON.stringify({ dryRun: true, backendRequests: 0, gatewayRequests: keyCheck === null ? 0 : 1, ready: problems.length === 0, problems, keyCheck, ...summary }, null, 2));
     if (problems.length > 0) process.exitCode = 1;
     return;
   }
@@ -372,7 +431,7 @@ async function main(): Promise<void> {
   const windowEnd = windowEndRaw === undefined ? NaN : Date.parse(windowEndRaw);
   if (!windowEndRaw || !/Z$/.test(windowEndRaw) || !Number.isFinite(windowEnd)) throw new Error("--window-end <ISO-8601 UTC, ending in Z> is required");
   windowTtlSeconds(Date.now(), windowEnd); // fail early when too little of the window is left
-  const apiKey = process.env["M5_MAINTENANCE_KEY"] ?? "";
+  const apiKey = readMaintenanceKey(process.env);
   assertKeyShape(apiKey);
   const fetchImpl = boundFetch(inputs.gatewayOrigin);
   // One fresh directory per attempt, so samples always pair with their own receipt.
@@ -449,7 +508,14 @@ async function main(): Promise<void> {
   const final = outcome as GateBOutcome | null;
   const calibration = final === null ? [] : analyseGateB(final.results);
   const status = gateBStatusLine(final, startError ?? closeError, closed);
-  writeFileSync(join(outDir, "receipt.json"), `${JSON.stringify({ ...summary, ttlSeconds, outcome: final, calibration, restored, startError, closeError }, null, 2)}\n`, { mode: 0o600 });
+  // Last act once the end state is verified (residency restored, window released and verified
+  // closed, also after a clean abort): the short-lived key revokes itself. Otherwise it is kept
+  // for the operator tool's finish/abort, and its expiry is the backstop.
+  const endStateVerified = final !== null && final.safeToRelease && final.recovery.verified && closed && closeError === null && startError === null;
+  const keySelfRevoked = endStateVerified
+    ? await selfRevoke(inputs.gatewayOrigin, apiKey, process.env["GATE_B_KEY_ALIAS"], fetchImpl)
+    : false;
+  writeFileSync(join(outDir, "receipt.json"), `${JSON.stringify({ ...summary, ttlSeconds, outcome: final, calibration, restored, startError, closeError, windowClosed: closed, keySelfRevoked }, null, 2)}\n`, { mode: 0o600 });
   writeFileSync(join(outDir, "summary.md"), renderGateB(calibration, status, final?.results ?? []), { mode: 0o600 });
   log(`${status} Receipt in ${outDir}`);
   if (final === null || final.aborted !== null || !final.safeToRelease || closeError !== null || startError !== null) process.exitCode = 1;
