@@ -21,6 +21,7 @@ import {
 } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
+import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
 
 export interface CommandResult {
@@ -102,6 +103,86 @@ function isAlive(pid: number): boolean {
   }
 }
 
+/** A lock directory whose pid file is missing or unreadable is treated as held for this long. */
+export const LOCK_INIT_GRACE_MS = 60_000;
+
+function readLockPid(dir: string): number | null {
+  try {
+    const raw = readFileSync(join(dir, "pid"), { encoding: "utf8", flag: "r" }).trim();
+    return /^[1-9][0-9]{0,9}$/.test(raw) ? Number(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function lockAgeMs(dir: string, nowMs: number): number | null {
+  try {
+    return nowMs - statSync(dir).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Host-wide operator lock (INFER-577). mkdir is the atomic acquisition; the pid file is written
+ * right after. A contender can therefore see the directory before its pid exists (Codex round 3,
+ * P2), so an existing lock counts as held while its pid is alive, and also while its pid file is
+ * missing, empty or invalid and the directory is younger than LOCK_INIT_GRACE_MS. Such a lock is
+ * never mistaken for a stale one and never raises an internal error. Only a lock that is
+ * provably stale is reaped, and reaping first moves it to a unique tombstone, so two reapers
+ * cannot both remove it; if the tombstone turns out to hold a different pid than the one judged
+ * dead, it is put back and the lock is reported held.
+ */
+export function tryDirLock(
+  path: string,
+  pid: number,
+  alive: (pid: number) => boolean,
+  nowMs: () => number = Date.now,
+): boolean {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      mkdirSync(path, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      const holder = readLockPid(path);
+      if (holder !== null && alive(holder)) return false;
+      if (holder === null) {
+        const age = lockAgeMs(path, nowMs());
+        if (age === null) continue; // released between mkdir and the read: try again
+        if (age < LOCK_INIT_GRACE_MS) return false;
+      }
+      const tomb = `${path}.stale-${pid}-${randomBytes(6).toString("hex")}`;
+      try {
+        renameSync(path, tomb);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; // another reaper won
+        throw error;
+      }
+      if (readLockPid(tomb) !== holder) {
+        // A fresh lock replaced the stale one between the read and the move: put it back.
+        try {
+          renameSync(tomb, path);
+        } catch {
+          // path is held again by a newer process; the moved lock's owner still holds its own pid file
+        }
+        return false;
+      }
+      rmSync(tomb, { recursive: true, force: true });
+      continue;
+    }
+    try {
+      // "wx": if a reaper restored another holder's lock into this directory, do not claim it.
+      writeFileSync(join(path, "pid"), `${pid}\n`, { mode: 0o600, flag: "wx" });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+      throw error;
+    }
+    return true;
+  }
+  return false;
+}
+
 export function realHost(): OpHost {
   const env = childEnvironment(process.env, (t) => terminfoExists(t));
   const capture = (command: string, args: readonly string[], options: RunOptions = {}): Promise<CommandResult> =>
@@ -180,22 +261,7 @@ export function realHost(): OpHost {
       }
     },
     remove: (path) => rmSync(path, { force: true, recursive: true }),
-    tryLock: (path) => {
-      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        try {
-          mkdirSync(path, { mode: 0o700 });
-          writeFileSync(join(path, "pid"), `${process.pid}\n`, { mode: 0o600 });
-          return true;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-          const pid = Number.parseInt(readFileSync(join(path, "pid"), { encoding: "utf8", flag: "r" }).trim() || "0", 10);
-          if (Number.isInteger(pid) && pid > 0 && isAlive(pid)) return false;
-          rmSync(path, { recursive: true, force: true }); // stale: the holder is gone
-        }
-      }
-      return false;
-    },
+    tryLock: (path) => tryDirLock(path, process.pid, isAlive),
     unlock: (path) => rmSync(path, { recursive: true, force: true }),
     getJson: async (url) => {
       const parsed = new URL(url);
