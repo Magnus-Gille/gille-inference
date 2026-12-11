@@ -30,9 +30,11 @@ import {
   checkKey,
   keyCheckProblems,
   llamaSwapDeps,
+  gateBWarmupRequest,
   readMaintenanceKey,
   selfRevoke,
 } from "../scripts/gate-b-calibration.js";
+import { manualWarmupRequest } from "../src/homeserver/manual-promotion.js";
 
 const GIB = 1024 ** 3;
 const BIG = ["qwen3-coder-next-80b", "gpt-oss-120b", "qwen35-122b-a10b"];
@@ -568,30 +570,37 @@ describe("gate B key delivery (INFER-577)", () => {
 });
 
 describe("llamaSwapDeps.warm", () => {
-  it("loads through the per-model upstream tokenize endpoint, so System One models load too", async () => {
-    const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+  const capture = (status = 200) => {
+    const calls: Array<{ url: string; body: unknown }> = [];
     const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
-      calls.push({ url: String(url), init });
-      return new Response('{"tokens":[13]}', { status: 200 });
+      calls.push({ url: String(url), body: JSON.parse(String(init?.body)) });
+      return new Response("{}", { status });
     }) as typeof fetch;
-    const deps = llamaSwapDeps("http://127.0.0.1:8091", fetchImpl);
-    const answer = await deps.warm("clef-flash", new AbortController().signal);
-    expect(answer).toEqual({ ok: true, status: 200 });
-    expect(calls).toHaveLength(1);
-    expect(calls[0]!.url).toBe("http://127.0.0.1:8091/upstream/clef-flash/tokenize");
-    expect(calls[0]!.init?.method).toBe("POST");
-    expect(JSON.parse(String(calls[0]!.init?.body))).toEqual({ content: "." });
-    expect(calls.some((c) => c.url.includes("chat/completions"))).toBe(false);
+    return { calls, deps: llamaSwapDeps("http://127.0.0.1:8091", fetchImpl) };
+  };
+
+  it("loads a System One decision model with the typed /v1/systemone request, never a chat completion", async () => {
+    for (const model of ["clef-flash", "bespoke-nimble-9b", "pplx-decider-v1-27b"]) {
+      const { calls, deps } = capture();
+      expect(await deps.warm(model, new AbortController().signal)).toEqual({ ok: true, status: 200 });
+      expect(calls).toEqual([{ url: "http://127.0.0.1:8091/v1/systemone", body: {
+        model, state: ".", questions: { warmup: { type: "noul", instructions: "Is this empty?" } },
+      } }]);
+    }
   });
 
-  it("encodes the model id into the upstream path", async () => {
-    const urls: string[] = [];
-    const fetchImpl = (async (url: string | URL | Request) => {
-      urls.push(String(url));
-      return new Response("{}", { status: 503 });
-    }) as typeof fetch;
-    const answer = await llamaSwapDeps("http://127.0.0.1:8091", fetchImpl).warm("a/b c", new AbortController().signal);
-    expect(answer).toEqual({ ok: false, status: 503 });
-    expect(urls[0]).toBe("http://127.0.0.1:8091/upstream/a%2Fb%20c/tokenize");
+  it("keeps the one-token chat completion for chat models", async () => {
+    const { calls, deps } = capture();
+    await deps.warm("qwen3-coder-next-80b", new AbortController().signal);
+    expect(calls).toEqual([{ url: "http://127.0.0.1:8091/v1/chat/completions", body: {
+      model: "qwen3-coder-next-80b", messages: [{ role: "user", content: "." }], max_tokens: 1, temperature: 0,
+    } }]);
+  });
+
+  it("matches the reviewed manual-promotion warm-up shape for System One", () => {
+    const ours = gateBWarmupRequest("clef-flash");
+    const reviewed = manualWarmupRequest({ api: "systemone" } as Parameters<typeof manualWarmupRequest>[0], "clef-flash");
+    expect(ours.path).toBe(reviewed.path);
+    expect(Object.keys(ours.body).sort()).toEqual(Object.keys(reviewed.body).sort());
   });
 });

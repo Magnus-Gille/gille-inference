@@ -62,6 +62,7 @@ import {
 import { envFileValue, gatewayOriginFromEnv, parseRunning } from "../src/homeserver/gate-b-calibration.js";
 import { parseHostMemoryBudgets, readPciDeviceGttUsed } from "../src/homeserver/host-memory-admission.js";
 import { existingKeys } from "../src/homeserver/manual-promotion.js";
+import { isSystemOneDecisionModel } from "../src/homeserver/systemone-request.js";
 import {
   childEnvironmentWithoutMaintenanceKey,
   runMaintenanceWindowCommand,
@@ -329,6 +330,25 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+/**
+ * The fixed, content-blind request that loads `model` and runs one real inference inside the
+ * sampled window. System One decision models (INFER-558, 2026-12-11: clef-flash answered a chat
+ * completion with HTTP 500 and aborted the run at step 1) get the reviewed typed /v1/systemone
+ * warm-up; every other model keeps the one-token chat completion. Why not a tokenize-only load:
+ * it never exercises first inference, so decode or prompt-cache pages could be missing from the
+ * measured peak (Codex r1 on #595). An unknown decision model still gets a chat completion and
+ * aborts safely; add it to the classifier in systemone-request.ts before it is calibrated.
+ */
+export function gateBWarmupRequest(model: string): { path: string; body: Record<string, unknown> } {
+  return isSystemOneDecisionModel(model, [])
+    ? { path: "/v1/systemone", body: {
+      model,
+      state: ".",
+      questions: { warmup: { type: "noul", instructions: "Is this empty?" } },
+    } }
+    : { path: "/v1/chat/completions", body: { model, messages: [{ role: "user", content: "." }], max_tokens: 1, temperature: 0 } };
+}
+
 export function llamaSwapDeps(base: string, fetchImpl: typeof fetch): Pick<GateBDeps, "running" | "warm" | "unloadAll"> {
   const running = async (signal: AbortSignal): Promise<Array<{ model: string; state: string }>> => {
     const res = await fetchImpl(`${base}/running`, { signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]) });
@@ -344,15 +364,11 @@ export function llamaSwapDeps(base: string, fetchImpl: typeof fetch): Pick<GateB
   return {
     running,
     async warm(model, signal) {
-      // INFER-558: load through llama-swap's per-model upstream with a tokenize call, not a chat
-      // completion. System One models (clef-flash, bespoke-nimble-9b, pplx-decider-v1-27b) answer a
-      // chat completion with HTTP 500, which aborted the 2026-12-11 run at step 1. llama-swap only
-      // proxies once the upstream is healthy, i.e. after weights, KV cache and compute buffers are
-      // allocated, so a tokenize answer marks a finished load for every API without generating.
-      const res = await fetchImpl(`${base}/upstream/${encodeURIComponent(model)}/tokenize`, {
+      const request = gateBWarmupRequest(model);
+      const res = await fetchImpl(`${base}${request.path}`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ content: "." }),
+        body: JSON.stringify(request.body),
         signal,
       });
       // The load counts as finished only once the whole answer arrived; a body failure propagates.
