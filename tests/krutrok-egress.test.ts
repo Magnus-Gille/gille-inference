@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -43,7 +43,18 @@ done
 `,
   nft: `#!/bin/bash
 case "$*" in
-  "-c -f "*) exit 0 ;;
+  "-c -f "*)
+    if [ "$3" = - ]; then
+      content=$(cat)
+    else
+      content=$(cat "$3") || exit 1
+    fi
+    [ -z "\${STUB_NFT_CHECK_REJECT:-}" ] || { echo "syntax refused" >&2; exit 1; }
+    if [[ "$content" == *'invalid fixture host statement'* ]]; then
+      echo "invalid host rules" >&2
+      exit 1
+    fi
+    exit 0 ;;
   "-f "*) cp "$2" "$STUB_STATE/loaded" ;;
   "list table inet krutrok_egress")
     [ -f "$STUB_STATE/loaded" ] || exit 1
@@ -68,6 +79,11 @@ case $1 in
   stop) shift; for u; do rm -f "$STUB_STATE/active.$u"; echo "stop $u" >>"$STUB_STATE/log"; done ;;
   list-units) for u in \${STUB_SCOPES:-}; do echo "$u loaded active running x"; done ;;
   disable) shift; for u; do rm -f "$STUB_STATE/enabled.$u" "$STUB_STATE/active.$u"; done ;;
+  show)
+    [ "$*" = "show tailscaled.service --property=LoadState --value" ] || exit 2
+    [ -z "\${STUB_TAILSCALED_LOOKUP_FAILED:-}" ] || exit 1
+    printf '%s\\n' "\${STUB_TAILSCALED_LOAD_STATE:-not-found}"
+    ;;
   *) echo "systemctl stub: $*" >&2; exit 2 ;;
 esac
 `,
@@ -78,7 +94,7 @@ printf '%s\\n' "default via 10.0.0.1 dev eth0" "10.0.0.0/24 dev eth0 proto kerne
 `,
   tailscale: "#!/bin/bash\necho 100.64.0.10\n",
   sysctl: '#!/bin/bash\necho "${STUB_TIOCSTI:-0}"\n',
-  setfacl: '#!/bin/bash\necho "setfacl $*" >>"$STUB_STATE/log"\n',
+  setfacl: '#!/bin/bash\necho "setfacl $*" >>"$STUB_STATE/log"\n[ -z "${STUB_ACL_APPLY_FAIL:-}" ] || { echo "ACL application failed" >&2; exit 1; }\n',
   getfacl: '#!/bin/bash\necho "# file: $2"\necho "user::rwx"\n[ -n "${STUB_TS_OPEN:-}" ] || echo "user:krutrok:---"\necho "other::r-x"\n',
   crontab: '#!/bin/bash\necho "crontab $*" >>"$STUB_STATE/log"\n',
   setpriv: `#!/bin/bash
@@ -258,13 +274,15 @@ describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", () => {
   });
 
   it("gate fails closed on a closed admission or an uncovered route", () => {
-    expect(run("install").status).toBe(0);
+    const dhcpHostRoute = "203.0.113.5 via 10.0.0.1 dev eth0 proto dhcp";
+    const installed = run("install", { STUB_EXTRA_ROUTE: dhcpHostRoute });
+    expect(installed.status, installed.stderr).toBe(0);
     const gate = join(prefix, "usr/local/sbin/krutrok-egress-check");
     const env = { ...process.env, PATH: `${join(dir, "bin")}:/usr/bin:/bin`, STUB_STATE: state };
     expect(spawnSync(gate, [], { env }).status).toBe(0);
     expect(spawnSync(gate, [], { env: { ...env, STUB_EXTRA_ROUTE: "203.0.113.0/24 dev wg0" } }).status).not.toBe(0);
     // A host route via a recorded default gateway on its device is the internet path (DHCP host route).
-    expect(spawnSync(gate, [], { env: { ...env, STUB_EXTRA_ROUTE: "203.0.113.5 via 10.0.0.1 dev eth0 proto dhcp" } }).status).toBe(0);
+    expect(spawnSync(gate, [], { env: { ...env, STUB_EXTRA_ROUTE: dhcpHostRoute } }).status).toBe(0);
     for (const r of ["203.0.113.5 via 10.0.0.9 dev eth0", "203.0.113.5 via 10.0.0.1 dev wg0", "203.0.113.0/24 dev eth0 scope link"]) {
       expect(spawnSync(gate, [], { env: { ...env, STUB_EXTRA_ROUTE: r } }).status).not.toBe(0);
     }
@@ -315,6 +333,205 @@ describe.skipIf(!HAS_FLOCK)("krutrok egress install.sh", () => {
     expect(existsSync(etc())).toBe(false);
     expect(existsSync(join(prefix, "etc/systemd/system/krutrok-egress.service"))).toBe(false);
     expect(readFileSync(join(prefix, "etc/nftables.conf"), "utf8")).toBe("flush ruleset\ntable inet filter {\n}\n");
+  });
+});
+
+describe("krutrok egress ACL preflight", () => {
+  const nftConf = () => join(prefix, "etc/nftables.conf");
+  const expectUnchanged = (beforeNft: string) => {
+    expect(existsSync(etc())).toBe(false);
+    expect(existsSync(join(prefix, "etc/systemd/system"))).toBe(false);
+    expect(existsSync(join(prefix, "usr/local/sbin"))).toBe(false);
+    expect(existsSync(join(state, "loaded"))).toBe(false);
+    expect(readFileSync(nftConf(), "utf8")).toBe(beforeNft);
+  };
+
+  function withMissingAcl(...missing: string[]): Record<string, string> {
+    const bin = join(dir, "bin");
+    for (const name of missing) rmSync(join(bin, name));
+    // Keep host ACL tools out of PATH even when the CI image has them installed.
+    for (const name of ["bash", "true", "test", "dirname", "mkdir", "touch", "chmod", "grep"]) {
+      const binary = ["/usr/bin", "/bin"].map((directory) => join(directory, name)).find(existsSync);
+      if (!binary) throw new Error(`fixture requires ${name}`);
+      symlinkSync(binary, join(bin, name));
+    }
+    writeFileSync(join(bin, "flock"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    return { PATH: bin };
+  }
+
+  it.each(["setfacl", "getfacl"])("requires %s before the first write on a tailscaled host", (missing) => {
+    const env = withMissingAcl(missing);
+    const beforeNft = readFileSync(nftConf(), "utf8");
+    expect(existsSync(join(prefix, "run/tailscale"))).toBe(false);
+    const r = run("install", { ...env, STUB_TAILSCALED_LOAD_STATE: "loaded" });
+
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain(`${missing} is missing (apt install acl)`);
+    expectUnchanged(beforeNft);
+  });
+
+  it.each([
+    ["lookup failure", "STUB_TAILSCALED_LOOKUP_FAILED", "1"],
+    ["unit load error", "STUB_TAILSCALED_LOAD_STATE", "error"],
+  ])("rejects tailscaled %s before the first write", (_label, variable, value) => {
+    const beforeNft = readFileSync(nftConf(), "utf8");
+    const r = run("install", { [variable]: value });
+
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("cannot determine tailscaled.service load state");
+    expectUnchanged(beforeNft);
+  });
+
+  it("allows missing ACL tools when tailscaled is confirmed absent", () => {
+    const env = withMissingAcl("setfacl", "getfacl");
+    const r = run("install", { ...env, STUB_SUDOER: "1" });
+
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("krutrok has a sudo rule");
+  });
+});
+
+describe("krutrok egress install preflight", () => {
+  const nftConf = () => join(prefix, "etc/nftables.conf");
+
+  beforeEach(() => {
+    // These checks must finish before the installer reaches the lock. The ordinary install suite
+    // above still exercises the real flock on Linux.
+    writeFileSync(join(dir, "bin/flock"), `#!/bin/sh\n: >"$STUB_STATE/lock-attempted"\nexit 0\n`, { mode: 0o755 });
+  });
+
+  function expectNoInstall(beforeNft: string) {
+    expect(existsSync(etc())).toBe(false);
+    expect(existsSync(join(prefix, "etc/systemd/system"))).toBe(false);
+    expect(existsSync(join(prefix, "usr/local/sbin"))).toBe(false);
+    expect(existsSync(join(state, "loaded"))).toBe(false);
+    expect(existsSync(join(state, "lock-attempted"))).toBe(false);
+    expect(readFileSync(nftConf(), "utf8")).toBe(beforeNft);
+  }
+
+  it("accepts a host route via a default gateway without writing policy or opening admission", () => {
+    const before = readFileSync(nftConf(), "utf8");
+    const r = run("preflight", { STUB_EXTRA_ROUTE: "203.0.113.5 via 10.0.0.1 dev eth0 proto dhcp" });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain("preflight passed");
+    expectNoInstall(before);
+  });
+
+  it.each(["cron.allow", "at.allow"])("rejects membership in %s before the first write", (allow) => {
+    writeFileSync(join(prefix, "etc", allow), "root\nkrutrok\n");
+    const before = readFileSync(nftConf(), "utf8");
+    const r = run("install");
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain(`krutrok is listed in ${join(prefix, "etc", allow)}`);
+    expectNoInstall(before);
+  });
+
+  it.each(["cron.deny", "at.deny"])("rejects a directory at the %s deny file before the first write", (deny) => {
+    mkdirSync(join(prefix, "etc", deny));
+    const before = readFileSync(nftConf(), "utf8");
+    const r = run("install");
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain(`${join(prefix, "etc", deny)} must be a writable regular file`);
+    expectNoInstall(before);
+  });
+
+  it("rejects an invalid whole host config before writing install state", () => {
+    const before = "flush ruleset\ninvalid fixture host statement\n";
+    writeFileSync(nftConf(), before);
+    const r = run("install");
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain(`prospective ${nftConf()} does not parse`);
+    expectNoInstall(before);
+  });
+
+  it("preserves admission when an invalid whole host config already includes the managed file", () => {
+    const before = `flush ruleset\ninvalid fixture host statement\ninclude "${join(etc(), "egress.nft")}"\n`;
+    writeFileSync(nftConf(), before);
+    mkdirSync(etc());
+    writeFileSync(join(etc(), "verified"), "previous admission\n");
+    writeFileSync(join(etc(), "egress.nft"), "previous policy\n");
+    writeFileSync(join(state, "active.krutrok-egress-check.timer"), "");
+    const r = run("install");
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain(`prospective ${nftConf()} does not parse`);
+    expect(readFileSync(join(etc(), "verified"), "utf8")).toBe("previous admission\n");
+    expect(readFileSync(join(etc(), "egress.nft"), "utf8")).toBe("previous policy\n");
+    expect(existsSync(join(state, "active.krutrok-egress-check.timer"))).toBe(true);
+    expect(existsSync(join(state, "lock-attempted"))).toBe(false);
+    expect(readFileSync(nftConf(), "utf8")).toBe(before);
+  });
+
+  it("rejects a misplaced existing managed include before changing the firewall", () => {
+    const before = `include "${join(etc(), "egress.nft")}"\nflush ruleset\n`;
+    writeFileSync(nftConf(), before);
+    const r = run("install");
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("krutrok include is not the last statement");
+    expectNoInstall(before);
+  });
+
+  it("rejects a repeated managed include in the prospective configuration", () => {
+    const include = `include "${join(etc(), "egress.nft")}"\n`;
+    const before = `flush ruleset\n${include}${include}`;
+    writeFileSync(nftConf(), before);
+    const r = run("preflight");
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("multiple krutrok include statements");
+    expectNoInstall(before);
+  });
+
+  it("rejects a symlinked nft configuration before writing install state", () => {
+    const before = readFileSync(nftConf(), "utf8");
+    const target = join(dir, "owned-nft-conf");
+    writeFileSync(target, before);
+    rmSync(nftConf());
+    symlinkSync(target, nftConf());
+    const r = run("install");
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("is a symlink");
+    expectNoInstall(before);
+  });
+
+  it.each([
+    "203.0.113.0/24 dev wg0",
+    "203.0.113.5 via 10.0.0.1 dev wg0",
+    "203.0.113.5 via 10.0.0.9 dev eth0",
+  ])("rejects an uncovered route before the first write: %s", (route) => {
+    const before = readFileSync(nftConf(), "utf8");
+    const r = run("install", { STUB_EXTRA_ROUTE: route });
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("an IPv4 route lies outside the refused ranges");
+    expectNoInstall(before);
+  });
+
+  it("retains the current marker, policy and timer when candidate syntax is rejected", () => {
+    const before = readFileSync(nftConf(), "utf8");
+    mkdirSync(etc());
+    writeFileSync(join(etc(), "verified"), "previous admission\n");
+    writeFileSync(join(etc(), "egress.nft"), "previous policy\n");
+    writeFileSync(join(state, "active.krutrok-egress-check.timer"), "");
+    const r = run("install", { STUB_NFT_CHECK_REJECT: "1" });
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("generated rules do not parse");
+    expect(readFileSync(join(etc(), "verified"), "utf8")).toBe("previous admission\n");
+    expect(readFileSync(join(etc(), "egress.nft"), "utf8")).toBe("previous policy\n");
+    expect(existsSync(join(state, "active.krutrok-egress-check.timer"))).toBe(true);
+    expect(existsSync(join(state, "lock-attempted"))).toBe(false);
+    expect(readFileSync(nftConf(), "utf8")).toBe(before);
+  });
+
+  it("keeps firewall and scheduler files intact if the required ACL fails to apply", () => {
+    mkdirSync(join(prefix, "run/tailscale"), { recursive: true });
+    const before = readFileSync(nftConf(), "utf8");
+    const r = run("install", { STUB_ACL_APPLY_FAIL: "1" });
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("ACL application failed");
+    expect(readFileSync(nftConf(), "utf8")).toBe(before);
+    expect(existsSync(join(etc(), "egress.nft"))).toBe(false);
+    expect(existsSync(join(etc(), "verified"))).toBe(false);
+    expect(existsSync(join(prefix, "etc/cron.deny"))).toBe(false);
+    expect(existsSync(join(prefix, "etc/systemd/system/tailscaled.service.d/krutrok-no-localapi.conf"))).toBe(false);
+    expect(existsSync(join(state, "loaded"))).toBe(false);
   });
 });
 
