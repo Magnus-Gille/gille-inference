@@ -9,19 +9,22 @@
  * under --out-dir; only the aggregate table is meant for INFER-352.
  *
  * USAGE
- *   npx tsx scripts/gate-b-calibration.ts --dry-run [--pair a:b ...] [--no-pairs]
+ *   npx tsx scripts/gate-b-calibration.ts --dry-run [--check-key] [--pair a:b ...] [--no-pairs]
  *   npx tsx scripts/gate-b-calibration.ts --window-end <ISO-8601 UTC> [--out-root <dir>] [--pair a:b ...] [--no-pairs]
  *
  * --dry-run sends no request to the gateway or llama-swap: it reads the llama-swap config, the
  * gateway env file, one host-memory sample and `systemctl show` of the protected units, and prints
- * the plan.
+ * the plan. With --check-key it also sends exactly one read-only GET /admin/maintenance/window to the
+ * gateway with the maintenance key, to prove the key has admin scope and to report whether a window
+ * is active (INFER-577); still no request reaches llama-swap.
  *
  * The gateway (http://127.0.0.1:8080) and llama-swap (http://127.0.0.1:8091) origins are fixed:
  * the maintenance key and every backend mutation can only reach the approved loopback services,
  * and redirects are refused.
  *
  * ENV (all optional except M5_MAINTENANCE_KEY for a real run)
- *   M5_MAINTENANCE_KEY        owner/admin gateway key (never in argv)
+ *   M5_MAINTENANCE_KEY        owner/admin gateway key (never in argv); the systemd credential
+ *                             `m5-maintenance-key` ($CREDENTIALS_DIRECTORY, LoadCredential=) wins
  *   LLAMASWAP_CONFIG          roster source; the runbook points it at a sanitized owner snapshot
  *   GATE_B_GATEWAY_ENV        budgets + GPU PCI address; the runbook points it at a sanitized snapshot
  *   GATE_B_BUDGETS            overrides the budgets from the env file (same syntax)
@@ -87,6 +90,64 @@ export function gatewayOriginFromEnv(envText: string): string {
   if (!loopback && !tailnet) throw new Error("HOMESERVER_HOST in the snapshot is not loopback or a Tailscale address");
   if (!/^[0-9]{2,5}$/.test(port) || Number(port) > 65_535) throw new Error("HOMESERVER_PORT in the snapshot is not a port");
   return `http://${host}:${port}`;
+}
+
+/** Name of the systemd credential (LoadCredential=) that carries the maintenance key (INFER-577). */
+export const MAINTENANCE_KEY_CREDENTIAL = "m5-maintenance-key";
+
+/**
+ * The maintenance key: the systemd credential when the unit was given one, otherwise the legacy
+ * M5_MAINTENANCE_KEY environment variable. A credential directory without the credential falls back
+ * to the environment; an unreadable credential file is an error, never a silent fallback.
+ */
+export function readMaintenanceKey(env: NodeJS.ProcessEnv, read: (path: string) => string | null): string {
+  const dir = env["CREDENTIALS_DIRECTORY"];
+  if (dir !== undefined && dir !== "") {
+    const value = read(join(dir, MAINTENANCE_KEY_CREDENTIAL));
+    if (value !== null) return value.trim();
+  }
+  return env["M5_MAINTENANCE_KEY"] ?? "";
+}
+
+function readCredentialFile(path: string): string | null {
+  try {
+    return readFileSync(path, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw new Error("the m5-maintenance-key credential is unreadable");
+  }
+}
+
+export interface KeyCheck {
+  /** admin: the key opened GET /admin/maintenance/window; otherwise why it did not. */
+  result: "admin" | "missing" | "unauthorized" | "forbidden" | "error";
+  status: number | null;
+  windowActive: boolean | null;
+  windowExpiresAt: string | null;
+}
+
+/** One read-only GET of the window with the key. Never reports a header or a response excerpt. */
+export async function checkMaintenanceKey(gatewayOrigin: string, apiKey: string, fetchImpl: typeof fetch): Promise<KeyCheck> {
+  try {
+    assertKeyShape(apiKey);
+  } catch {
+    return { result: "missing", status: null, windowActive: null, windowExpiresAt: null };
+  }
+  let res: Response;
+  try {
+    res = await fetchImpl(`${gatewayOrigin}/admin/maintenance/window`, {
+      headers: { authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(5_000),
+    });
+  } catch {
+    return { result: "error", status: null, windowActive: null, windowExpiresAt: null };
+  }
+  const body = await res.json().catch(() => null) as { active?: unknown; evidence?: { expiresAt?: unknown } | null } | null;
+  if (res.status === 401) return { result: "unauthorized", status: 401, windowActive: null, windowExpiresAt: null };
+  if (res.status === 403) return { result: "forbidden", status: 403, windowActive: null, windowExpiresAt: null };
+  if (!res.ok || typeof body?.active !== "boolean") return { result: "error", status: res.status, windowActive: null, windowExpiresAt: null };
+  const expiresAt = typeof body.evidence?.expiresAt === "string" ? body.evidence.expiresAt : null;
+  return { result: "admin", status: res.status, windowActive: body.active, windowExpiresAt: expiresAt };
 }
 
 /** The key is used only as a bearer token; a malformed one fails with a fixed message. */
@@ -361,8 +422,15 @@ async function main(): Promise<void> {
     ...(sample.oomKill === null ? ["oom_kill unreadable"] : []),
     ...(sample.usableBytes < GATE_B_LIMITS.minUsableBytes ? ["usable memory below 8 GiB"] : []),
   ];
+  if (args.includes("--check-key") && !args.includes("--dry-run")) throw new Error("--check-key is only valid with --dry-run");
   if (args.includes("--dry-run")) {
-    console.log(JSON.stringify({ dryRun: true, backendRequests: 0, ready: problems.length === 0, problems, ...summary }, null, 2));
+    let keyCheck: KeyCheck | undefined;
+    if (args.includes("--check-key")) {
+      keyCheck = await checkMaintenanceKey(inputs.gatewayOrigin, readMaintenanceKey(process.env, readCredentialFile), boundFetch(inputs.gatewayOrigin));
+      if (keyCheck.result !== "admin") problems.push(`maintenance key check: ${keyCheck.result}`);
+    }
+    const gatewayRequests = keyCheck === undefined ? 0 : 1;
+    console.log(JSON.stringify({ dryRun: true, backendRequests: 0, gatewayRequests, ready: problems.length === 0, problems, ...(keyCheck ? { keyCheck } : {}), ...summary }, null, 2));
     if (problems.length > 0) process.exitCode = 1;
     return;
   }
@@ -372,7 +440,7 @@ async function main(): Promise<void> {
   const windowEnd = windowEndRaw === undefined ? NaN : Date.parse(windowEndRaw);
   if (!windowEndRaw || !/Z$/.test(windowEndRaw) || !Number.isFinite(windowEnd)) throw new Error("--window-end <ISO-8601 UTC, ending in Z> is required");
   windowTtlSeconds(Date.now(), windowEnd); // fail early when too little of the window is left
-  const apiKey = process.env["M5_MAINTENANCE_KEY"] ?? "";
+  const apiKey = readMaintenanceKey(process.env, readCredentialFile);
   assertKeyShape(apiKey);
   const fetchImpl = boundFetch(inputs.gatewayOrigin);
   // One fresh directory per attempt, so samples always pair with their own receipt.

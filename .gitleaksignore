@@ -8,3 +8,5 @@ a28449ce99522ee0e020659f376839b2ba243805:tests/manual-promotion.test.ts:generic-
 # INFER-543: the first PR commit named the regression test's fake bearer value inline as a string
 # literal. The follow-up commit builds the sentinel from parts; this covers only that historical line.
 56e6b86d64c0785d126cb2eeedfe61aad35197ed:tests/autonomy-notify.test.ts:generic-api-key:8
+# INFER-577: the first PR commit used a high-entropy invented test bearer; later commits use a low-entropy marker.
+2efd2c90e544dfde0984ffc4fc21c6039cbeb6de:tests/operator-gate-b.test.ts:generic-api-key:41

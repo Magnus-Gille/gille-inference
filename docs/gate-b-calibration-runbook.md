@@ -59,7 +59,44 @@ a fresh `~/gate-b/runs/<start time>/` per attempt (mode 0700/0600): `plan.json`,
 Deviation from the envelope text: the watch runs inside the `gate-b-` unit instead of a separate
 `gate-b-sampler-<date>` unit. It reads the same files at the same rate.
 
-## Before the window (owner, on m5)
+## Guided run (owner, on m5) — the normal path (INFER-577)
+
+From a clean checkout of a merged commit (the tool verifies this and never changes it):
+
+```bash
+cd ~/repos/gille-inference
+git fetch origin && git checkout --detach origin/main && npm ci
+npm run op -- gate-b plan                      # read-only: every step and sudo command, with times
+npm run op -- gate-b run                       # start now, 3 h window
+npm run op -- gate-b run --start 2026-12-12T02:00:00Z --hours 3   # or schedule (UTC)
+```
+
+`run` checks the checkout and dependencies, the systemd version and the protected units, then asks
+for sudo once. It writes the sanitized snapshot to `~/gate-b/`, checks that the gateway and
+llama-swap ports belong to their units, mints a short-lived owner/admin key (`op-gate-b-<run>`)
+inside the gateway's mount namespace straight into `/run/m5-op/<run>/` (root only, never shown),
+runs the dry run with `--check-key` in the exact unit environment and stops on any problem, then
+asks you to type `gate-b`. Only then does it start (or schedule) the unit `gate-b-<run>`, which gets
+the key through `LoadCredential=`. Any failure prints a code, what it means and what to do; a
+failure before the start revokes the key.
+
+Afterwards:
+
+```bash
+npm run op -- gate-b status    # unit state and the last journal lines; warns when finish is due
+npm run op -- gate-b stop      # graceful stop: the runner restores and closes the window
+npm run op -- gate-b finish    # proves the window is released, revokes the key, prints summary.md
+npm run op -- gate-b abort     # safe from any state: stop, report the window, revoke, clean up
+```
+
+Raw output stays in `~/m5-op/gate-b/<run>/` (state, journal, runner receipt and samples). Only the
+`summary.md` tables that `finish` prints go to INFER-352. `~/.gille-gate-b.env` is no longer used;
+the tool warns if it exists.
+
+The manual sections below are kept as the reference for what the tool does. Use them only if the
+tool itself is broken, and file an INFER ticket when you do.
+
+## Before the window (manual reference)
 
 The scheduled identity is `magnus`; the live llama-swap config and gateway env are readable only
 by their service groups, and the gateway env holds secrets. Give the runner a sanitized snapshot
@@ -98,7 +135,7 @@ for the gateway, the expected roster, at most 39 loads, every
 protected unit active, and the live release. If a protected unit name differs on the box, pass
 `--protected <unit>` for each unit (same flags in the scheduled command).
 
-## Schedule (owner, on m5)
+## Schedule (manual reference)
 
 ```bash
 sudo systemd-run --unit=gate-b-20261210 --uid=magnus --gid=magnus \
