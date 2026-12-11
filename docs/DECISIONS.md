@@ -436,3 +436,51 @@ without one accountable owner nobody is asked first. Incident records stay priva
 
 **Consequence:** one queue for the host; changes land as reviewed code and owner-run installers.
 Full decision: [`adr-010-m5-host-security-ownership.md`](./adr-010-m5-host-security-ownership.md).
+
+## ADR-011: owner operator steps on the M5 run through a guided tool, not a copy-paste runbook (INFER-577)
+
+**Decision:** an owner procedure on the M5 that needs sudo, a credential or a transient unit is run
+as one command from a clean, merged checkout, `npm run op -- <procedure> <plan|run|status|stop|finish|abort>`
+(`scripts/op.ts`, logic in `src/homeserver/operator-<procedure>.ts`). The first procedure is gate B.
+The tool verifies the checkout (clean, on `origin/main`, `node_modules` matching the lockfile) and
+never changes it; runs the read-only preflight (systemd version, protected units, gateway PID);
+takes sudo only after those checks and drops it at the end; writes the sanitized snapshot itself;
+proves the gateway and llama-swap ports belong to their units; mints a short-lived owner/admin key
+`op-gate-b-<run>` inside the live gateway's mount namespace (the same fixed path as `m5 provision`)
+straight into the root-only `/run/m5-op/<run>/m5-maintenance-key`; runs the dry run in the exact
+unit environment with `--check-key` (one GET of the window, no backend request); asks for one typed
+confirmation; and starts `gate-b-<run>` with the key passed only by `LoadCredential=`. Lifetimes are
+ordered runner deadline < window end < key expiry (window end + 30 min). `finish` revokes the key only
+after the window is proven inactive; `abort` is safe from any state. Every failure is a named code
+with its meaning and the next step. Children never page or need terminfo (`TERM=dumb`,
+`SYSTEMD_PAGER=cat`). Step state is derived from the world (unit, credential, window), and an
+existing unit is never started again; one lock admits one command at a time.
+
+**Why:** on 2026-12-10 the gate B runbook asked the owner to paste about ten sudo, grep and
+systemd-run commands. The owner could not tell which key was meant; the owner key was agent scope
+(403 on the window); an ad-hoc mint as `gille-gateway` failed with `200/CHDIR` because the gateway
+runs in its own mount namespace; the terminal (no terminfo for its `TERM`) broke the editor and the
+pager; and the owner paused the run. Agents cannot do these steps on the box (ADR-010), so the owner
+path has to check itself and explain its own failures.
+
+**Why not a better runbook or a shell script:** still blind, no state between steps and no checks
+of what a step really did. **Why not an agent on the box:** ADR-010 forbids sessions with sudo or
+outside a supervised unit, and the on-box Remote Control unit may not reach the backend. **Why not
+Ansible, make or just:** a new package on the host (an ADR-010 change), no typed checks and no reuse
+of the runner's modules. **Why not a long-lived admin key in `~/.gille-gate-b.env`:** admin keys are
+explicit and exceptional (credential lifecycle runbook), and a file in `$HOME` outlives the run.
+**Why not mint through `POST /admin/keys`:** it needs an admin key already. **Why not hold the key in
+the tool and pipe it to the unit:** it ties an hours-long unit to the owner's SSH session, and
+`SetCredential=` is visible in `systemctl show`. **Why not run the tool as root or `sudo -v` before
+`npm ci`:** code in a tree the owner's account can write, including install scripts, would run as
+root; only system binaries run under sudo, and the shown argv is transparency for the owner, not a
+security boundary. **Why not let the tool check out and install the release:** it would change the
+code it is running; it verifies and tells the owner the two commands instead. **Why not a general
+procedure framework now:** one user; it is extracted when the INFER-563 roster promotion becomes the
+second. **Why not a TUI:** terminal fragility was part of the incident. **Why not self-revocation by
+the runner:** the window release is the runner's job and the key is still needed by `finish` to
+prove it; the root revoke path plus the short expiry covers it with less runner code.
+
+**Consequence:** the gate B runbook's manual steps are replaced by the tool; the manual commands
+stay documented only as the fallback reference. Raw evidence stays on the box under
+`~/m5-op/gate-b/<run>/`; only `summary.md` goes to INFER-352.
