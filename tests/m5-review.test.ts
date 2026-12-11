@@ -20,6 +20,7 @@ import {
   parseNameStatusZ,
   parseReviewArgs,
   parseVerdict,
+  verdictProblem,
   prepareReview,
   runReview,
   validateReviewConfig,
@@ -523,6 +524,17 @@ describe("m5 review checks (INFER-249)", () => {
     expect(result).not.toHaveProperty("verdict");
   });
 
+  it("names why a completed answer is not a verdict, without echoing it", async () => {
+    const { dir, base, config } = repo();
+    const head = commit(dir, { "src/a.ts": "export const a = 2;\n" });
+    const text = "```json\n{\"secret-ish\": 1}\n```";
+    const ask = vi.fn(async () => ({ model: "m", text, truncated: false, finish_reason: "stop", content_capture: "suppressed" }));
+    const result = await runReview({ cwd: dir, args: ["--base", base, "--head", head], config, createClient: async () => ({ ask }) });
+    expect(result.status).toBe("malformed_verdict");
+    expect(result.malformed_reason).toBe("fenced");
+    expect(JSON.stringify(result)).not.toContain("secret-ish");
+  });
+
   it("accepts only its own flags, never an inherited property name", () => {
     expect(parseReviewArgs(["--base", "main", "--head", "HEAD"])).toMatchObject({ base: "main", head: "HEAD" });
     for (const extra of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
@@ -534,6 +546,15 @@ describe("m5 review checks (INFER-249)", () => {
     expect(parseVerdict('{"verdict":"approve","summary":"x","findings":[],"extra":1}')).toBeNull();
     expect(parseVerdict('{"verdict":"ship it","summary":"x","findings":[]}')).toBeNull();
     expect(parseVerdict("not json")).toBeNull();
+    expect(verdictProblem("not json")).toBe("not_json");
+    expect(verdictProblem("```json\n{}\n```")).toBe("fenced");
+    expect(verdictProblem("<think>x</think>{}")).toBe("think_block");
+    expect(verdictProblem("")).toBe("empty");
+    expect(verdictProblem("[]")).toBe("not_object");
+    expect(verdictProblem('{"verdict":"approve","summary":"x","findings":[],"extra":1}')).toBe("unknown_key");
+    expect(verdictProblem('{"verdict":"ship it","summary":"x","findings":[]}')).toBe("verdict_enum");
+    expect(verdictProblem('{"verdict":"comment","summary":"x","findings":[{"severity":"P0","file":"a","summary":"b"}]}')).toBe("finding_severity_enum");
+    expect(verdictProblem('{"verdict":"comment","summary":"x","findings":[]}')).toBeNull();
     expect(parseVerdict(JSON.stringify({ verdict: "comment", summary: "x".repeat(100_000), findings: [] }))).toBeNull();
     expect(parseVerdict(JSON.stringify({ verdict: "comment", summary: "x",
       findings: [{ severity: "P1", file: "a", summary: "s", line: 0 }] }))).toBeNull();

@@ -611,29 +611,41 @@ function boundedString(value, max) {
   return true;
 }
 
-/** Validate a verdict against the full declared schema, including length limits. */
-export function parseVerdict(text) {
+/**
+ * Why a verdict failed validation, as a closed, content-free code (or null when it is valid).
+ * The code never carries any part of the model's answer, so it is safe to print and log.
+ */
+export function verdictProblem(text) {
+  if (typeof text !== "string" || text.trim() === "") return "empty";
   let value;
   try {
     value = JSON.parse(text);
   } catch {
-    return null;
+    const trimmed = text.trim();
+    if (trimmed.startsWith("```")) return "fenced";
+    if (/<think>|<\/think>/.test(text)) return "think_block";
+    return "not_json";
   }
   const schema = REVIEW_VERDICT_SCHEMA.properties;
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  if (!ownKeysWithin(value, schema)) return null;
-  if (!schema.verdict.enum.includes(value.verdict)) return null;
-  if (!boundedString(value.summary, schema.summary.maxLength)) return null;
-  if (!Array.isArray(value.findings) || value.findings.length > schema.findings.maxItems) return null;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return "not_object";
+  if (!ownKeysWithin(value, schema)) return "unknown_key";
+  if (!schema.verdict.enum.includes(value.verdict)) return "verdict_enum";
+  if (!boundedString(value.summary, schema.summary.maxLength)) return "summary_invalid";
+  if (!Array.isArray(value.findings) || value.findings.length > schema.findings.maxItems) return "findings_invalid";
   const item = schema.findings.items.properties;
   for (const finding of value.findings) {
-    if (!finding || typeof finding !== "object" || Array.isArray(finding)) return null;
-    if (!ownKeysWithin(finding, item)) return null;
-    if (!item.severity.enum.includes(finding.severity)) return null;
-    if (!boundedString(finding.file, item.file.maxLength) || !boundedString(finding.summary, item.summary.maxLength)) return null;
-    if (finding.line !== undefined && (!Number.isInteger(finding.line) || finding.line < 1)) return null;
+    if (!finding || typeof finding !== "object" || Array.isArray(finding)) return "finding_invalid";
+    if (!ownKeysWithin(finding, item)) return "finding_unknown_key";
+    if (!item.severity.enum.includes(finding.severity)) return "finding_severity_enum";
+    if (!boundedString(finding.file, item.file.maxLength) || !boundedString(finding.summary, item.summary.maxLength)) return "finding_invalid";
+    if (finding.line !== undefined && (!Number.isInteger(finding.line) || finding.line < 1)) return "finding_line_invalid";
   }
-  return value;
+  return null;
+}
+
+/** Validate a verdict against the full declared schema, including length limits. */
+export function parseVerdict(text) {
+  return verdictProblem(text) === null ? JSON.parse(text) : null;
 }
 
 /** Full `m5 review`: checks, then one content-capture-suppressed ask with a schema-bound verdict. */
@@ -668,5 +680,6 @@ export async function runReview({ cwd, args, config, createClient, git = runGit 
     content_capture: answer?.content_capture,
     untrusted_output: true,
     ...(verdict === null ? {} : { verdict }),
+    ...(confirmed && verdict === null ? { malformed_reason: verdictProblem(answer?.text) } : {}),
   };
 }
