@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { GATEWAY_KEYS_COMMAND, rootResult, rootScript } from "../src/homeserver/op/root-script.js";
+import { GATEWAY_KEYS_COMMAND, OP_INVENTORY_SNIPPET, rootResult, rootScript } from "../src/homeserver/op/root-script.js";
 
 const KEY = "hs_owner_ROOTSCRIPTCANARYzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
 const dirs: string[] = [];
@@ -26,14 +26,22 @@ function setup(): { bin: string; runRoot: string } {
   // install -d -m 0700 -o root -g root <dir>
   write("install", 'for last; do :; done; mkdir -p "$last" && chmod 700 "$last"');
   // nsenter -t pid -m -- sh -c <inner> sh <alias> <keys args...>
-  write("nsenter", String.raw`shift 4; shift 3; shift 2; sub="$1"
+  // The op inventory form is: nsenter -t pid -m -- sh -c <inner> sh <snippet>.
+  write("nsenter", String.raw`shift 4; shift 3
+if [ "$#" -eq 2 ]; then
+  case "$FAKE_MODE:$2" in
+    ok:*listKeys*) echo '{"keys":[{"alias":"op-gate-b-x-k1","scope":"admin","expiresAt":null,"revokedAt":null}]}' ;;
+    *) echo "cannot inspect" >&2; exit 1 ;;
+  esac
+  exit 0
+fi
+shift 2; sub="$1"
 case "$FAKE_MODE:$sub" in
   ok:mint) printf "✓ minted owner key '%s'\n\n  %s\n\n" "$3" "${KEY}"; echo "warn" >&2 ;;
   two:mint) printf "✓ minted owner key '%s'\n  %s\n  %s\n" "$3" "${KEY}" "${KEY}x" ;;
   empty:mint) printf "✓ minted owner key '%s'\n" "$3" ;;
   chdir:mint) echo "sh: 1: cd: can't cd to /home/magnus/home-server-eval" >&2; exit 2 ;;
   *:revoke) if [ "$FAKE_MODE" = absent ]; then echo "✗ no such active key '$3'"; else echo "✓ revoked '$3'"; fi ;;
-  *:inventory) echo '{"keys":[]}' ;;
 esac`);
   return { bin, runRoot: join(base, "run") };
 }
@@ -85,6 +93,22 @@ describe("op root script", () => {
     expect(rootResult(runRoot(env, "ok", ["revoke", "cloud-claude"]).stdout)).toBe("BAD_ARGS");
     expect(rootResult(runRoot(env, "ok", ["remove-run", "a/../../b"]).stdout)).toBe("BAD_ARGS");
     expect(rootResult(runRoot(env, "ok", ["nope"]).stdout)).toBe("BAD_ARGS");
+  });
+
+  it("inventory prints the op-* JSON from the gateway namespace, and a failure becomes KEY_INVENTORY_FAILED", () => {
+    const env = setup();
+    const ok = runRoot(env, "ok", ["inventory"]);
+    expect(rootResult(ok.stdout)).toBeNull();
+    expect(JSON.parse(ok.stdout)).toEqual({ keys: [{ alias: "op-gate-b-x-k1", scope: "admin", expiresAt: null, revokedAt: null }] });
+    expect(rootResult(runRoot(env, "fail", ["inventory"]).stdout)).toBe("KEY_INVENTORY_FAILED");
+    expect(rootResult(runRoot(env, "ok", ["inventory"], "0").stdout)).toBe("GATEWAY_NO_PID");
+  });
+
+  it("the inventory snippet reads the live keystore (WAL open), not the read-only inventory copy", () => {
+    expect(OP_INVENTORY_SNIPPET).toContain("listKeys({ includeRevoked: true })");
+    expect(OP_INVENTORY_SNIPPET).not.toContain("'");
+    expect(OP_INVENTORY_SNIPPET).not.toMatch(/keyHash|key_hash/);
+    expect(rootScript()).not.toContain("inventory --json");
   });
 
   it("reports revoke and absent revoke", () => {

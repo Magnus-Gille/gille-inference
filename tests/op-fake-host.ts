@@ -336,12 +336,14 @@ export class FakeM5 implements OpHost {
     }
     if (op === "inventory") {
       const keys = [
-        { alias: "cloud-claude", scope: "ask", status: "active", expiresAt: null, keyHash: CANARY },
+        // Same shape as the root script's op inventory (alias, scope, expiresAt, revokedAt). The
+        // non-op row with a hash proves the broker drops everything that is not op-*.
+        { alias: "cloud-claude", scope: "ask", expiresAt: null, revokedAt: null, keyHash: CANARY },
         ...[...this.keys.entries()].map(([alias, k]) => ({
           alias,
           scope: k.scope,
-          status: k.status === "active" && Date.parse(k.expiresAt) <= this.t ? "expired" : k.status,
           expiresAt: k.expiresAt,
+          revokedAt: k.status === "revoked" ? new Date(this.t).toISOString() : null,
         })),
       ];
       return { code: 0, stdout: JSON.stringify({ keys }), stderr: "" };

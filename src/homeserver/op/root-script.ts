@@ -9,8 +9,8 @@
  *
  * A minted key goes from the gateway CLI's stdout straight into a root-only file under
  * /run/m5-op/<run-id>/ (tmpfs, 0700 directory, umask 077). The script prints only
- * `OP_RESULT=<code>` lines and, for `inventory`, the gateway's public key inventory JSON (aliases,
- * scopes and timestamps; key hashes are not part of that report). The key itself is never printed.
+ * `OP_RESULT=<code>` lines and, for `inventory`, a JSON list of op-* keys (alias, scope, expiry and
+ * revocation time; no hashes). The key itself is never printed.
  */
 
 /** The nsenter + runuser core, identical to the one in client/m5-provision.mjs. */
@@ -24,6 +24,31 @@ export const GATEWAY_KEYS_COMMAND = String.raw`exec nsenter -t "$pid" -m -- sh -
     /home/magnus/home-server-eval/node_modules/.bin/tsx src/homeserver/cli.ts \
     keys "$@"
 ' sh "$alias" "$@"`;
+
+/**
+ * Key inventory for the operator tool, run as gille-gateway in the gateway's mount namespace on the
+ * same path as GATEWAY_KEYS_COMMAND. `keys inventory` cannot be used: it reads a private copy of
+ * the database and refuses while the live gateway holds a WAL sidecar ("cannot inspect a database
+ * with an active WAL sidecar", first M5 run 2026-12-11), and `keys list` truncates aliases to 19
+ * characters. This reads the keystore the way `keys list --all` does and prints only op-* rows
+ * with four public fields (never a hash or a key).
+ */
+export const OP_INVENTORY_SNIPPET =
+  'import("/home/magnus/home-server-eval/src/homeserver/keystore.ts").then((m) => {' +
+  ' const keys = m.listKeys({ includeRevoked: true })' +
+  '.filter((k) => typeof k.alias === "string" && k.alias.startsWith("op-"))' +
+  '.map((k) => ({ alias: k.alias, scope: k.scope, expiresAt: k.expiresAt ?? null, revokedAt: k.revokedAt ?? null }));' +
+  ' process.stdout.write(JSON.stringify({ keys }) + "\\n");' +
+  ' }).catch(() => { process.exitCode = 1; });';
+
+export const GATEWAY_OP_INVENTORY_COMMAND = String.raw`exec nsenter -t "$pid" -m -- sh -c '
+  set -a
+  . /etc/gille-inference/gateway/gateway.env
+  set +a
+  cd /home/magnus/home-server-eval
+  exec /usr/sbin/runuser -u gille-gateway -- \
+    /home/magnus/home-server-eval/node_modules/.bin/tsx -e "$1"
+' sh "$snippet"`;
 
 /** The script with its tmpfs root; tests pass a scratch directory, production uses the default. */
 export function rootScript(runRoot = "/run/m5-op"): string {
@@ -55,6 +80,10 @@ gateway_pid() {
     ""|*[!0-9]*|0) echo "OP_RESULT=GATEWAY_NO_PID"; exit 0 ;;
   esac
 }
+op_inventory() (
+  snippet='${OP_INVENTORY_SNIPPET}'
+  ${GATEWAY_OP_INVENTORY_COMMAND}
+)
 # keys <alias> <args...>: the gateway CLI as gille-gateway in the gateway's mount namespace.
 gateway_keys() (
   alias="$1"
@@ -101,10 +130,9 @@ case "$op" in
     esac
     ;;
   inventory)
-    # inventory: public key inventory JSON (aliases, scopes, expiry, status; no hashes)
-    alias="op-inventory"
+    # inventory: op-* keys as JSON (alias, scope, expiresAt, revokedAt; no hashes, no keys)
     gateway_pid
-    gateway_keys "$alias" inventory --json 2>/dev/null || echo "OP_RESULT=KEY_INVENTORY_FAILED"
+    op_inventory 2>/dev/null || echo "OP_RESULT=KEY_INVENTORY_FAILED"
     ;;
   has-key)
     # has-key <run-id> <credential-name>: does the root-only key file exist and hold one key?
