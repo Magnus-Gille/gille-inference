@@ -7,6 +7,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { main } from "../client/m5.mjs";
 import {
   REVIEW_DENIAL_CODES,
+  REVIEW_VERDICT_SCHEMA,
+  buildReviewPrompt,
   ReviewDenied,
   REVIEW_GIT_CONFIG,
   REVIEW_GIT_ENV,
@@ -542,6 +544,13 @@ describe("m5 review checks (INFER-249)", () => {
     }
   });
 
+  it("spells the verdict schema out in the prompt, since a backend may not enforce response_format", () => {
+    const prompt = buildReviewPrompt("diff --git a/x b/x");
+    expect(prompt).toContain(JSON.stringify(REVIEW_VERDICT_SCHEMA));
+    // The schema sits before the untrusted diff, never inside it.
+    expect(prompt.indexOf(JSON.stringify(REVIEW_VERDICT_SCHEMA))).toBeLessThan(prompt.indexOf("BEGIN UNTRUSTED DIFF"));
+  });
+
   it("rejects a verdict outside the schema", () => {
     expect(parseVerdict('{"verdict":"approve","summary":"x","findings":[],"extra":1}')).toBeNull();
     expect(parseVerdict('{"verdict":"ship it","summary":"x","findings":[]}')).toBeNull();
@@ -555,6 +564,11 @@ describe("m5 review checks (INFER-249)", () => {
     expect(verdictProblem('{"verdict":"ship it","summary":"x","findings":[]}')).toBe("verdict_enum");
     expect(verdictProblem('{"verdict":"comment","summary":"x","findings":[{"severity":"P0","file":"a","summary":"b"}]}')).toBe("finding_severity_enum");
     expect(verdictProblem('{"verdict":"comment","summary":"x","findings":[]}')).toBeNull();
+    // Codex #592 r1: a quoted tag inside broken JSON is not a reasoning wrapper.
+    expect(verdictProblem('{"verdict":"comment","summary":"mentions <think> here","findings":[]')).toBe("not_json");
+    // Codex #592 r1: an omitted required property is reported as missing, not as a bad value.
+    expect(verdictProblem('{"summary":"x","findings":[]}')).toBe("missing_required");
+    expect(verdictProblem('{"verdict":"comment","summary":"x","findings":[{"file":"a","summary":"b"}]}')).toBe("finding_missing_required");
     expect(parseVerdict(JSON.stringify({ verdict: "comment", summary: "x".repeat(100_000), findings: [] }))).toBeNull();
     expect(parseVerdict(JSON.stringify({ verdict: "comment", summary: "x",
       findings: [{ severity: "P1", file: "a", summary: "s", line: 0 }] }))).toBeNull();

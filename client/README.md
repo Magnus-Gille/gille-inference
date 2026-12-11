@@ -280,7 +280,13 @@ final for that content. A successful run sends one `ask` with `content_capture:"
 the full schema (including length limits, counted in code points) and is model output to be
 treated as data. A token-limited answer returns `{"status":"truncated"}` without a verdict and
 exits 1; so does an answer whose completion the gateway did not confirm (`truncated` not `false`),
-as `{"status":"completion_unconfirmed"}`. See ADR-009 in
+as `{"status":"completion_unconfirmed"}`. A completed answer that fails the schema returns
+`{"status":"malformed_verdict","malformed_reason":"<code>"}` and exits 1. The code is closed and
+content-free: `empty`, `fenced`, `think_block`, `not_json`, `not_object`, `unknown_key`,
+`missing_required`, `verdict_enum`, `summary_invalid`, `findings_invalid`, `finding_invalid`,
+`finding_unknown_key`, `finding_missing_required`, `finding_severity_enum` or
+`finding_line_invalid`. The prompt also spells the schema out, because a backend may ignore
+`response_format` (INFER-580); validation stays strict either way. See ADR-009 in
 `docs/DECISIONS.md`.
 
 ### Memory refusals and `build_run` errors (1.5.1)
