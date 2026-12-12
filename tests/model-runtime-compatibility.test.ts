@@ -922,7 +922,7 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
       release: {
         schemaVersion: 1,
         model: { id: "LiquidAI/LFM3-1.7B", revision: REVISION },
-        architecture: { architectures: ["Lfm3ForCausalLM"] },
+        architecture: { architectures: ["Lfm3ForCausalLM"], declaredArchitectures: ["Lfm3ForCausalLM"] },
         speculation: { nativeMtp: false },
         modality: { kind: "text" },
       },
@@ -966,6 +966,19 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
     }
   });
 
+  it("fails closed without a reviewed top-level architecture", () => {
+    const base = lfm3Input();
+    for (const declared of [undefined, [], ["Lfm3D1Model"], ["Lfm3ForCausalLM", "Lfm3AudioModel"]]) {
+      const architecture: { architectures: string[]; declaredArchitectures?: string[] } = {
+        architectures: ["Lfm3ForCausalLM"],
+      };
+      if (declared !== undefined) architecture.declaredArchitectures = declared;
+      const result = inspectModelRuntimeCompatibility(lfm3Input({ release: { ...base.release, architecture } }));
+      expect(result.supported).toBe(false);
+      expect(result.reasons.join("\n")).toMatch(/requires a top-level architecture/);
+    }
+  });
+
   describe("with releases produced by ingestion", () => {
     const SHA = "f382538cba9c99c6706a608e91c567c7b530b751";
     function ingested(metadata: Partial<HuggingFaceModelMetadata>, config: Record<string, unknown>) {
@@ -1002,6 +1015,23 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
       expect(result.selectedArchitecture).toBe("Lfm3ForCausalLM");
       expect(result.supported).toBe(false);
     });
+
+    it.each(["Lfm3D1Model", "Lfm3AudioModel", "Lfm3AudioForConditionalGeneration"])(
+      "rejects a text-pipeline %s wrapper whose text_config names Lfm3ForCausalLM",
+      (wrapper) => {
+        const result = ingested(
+          { pipeline_tag: "text-generation", tags: ["lfm3", "text-generation"] },
+          {
+            architectures: [wrapper],
+            model_type: "lfm3",
+            text_config: { architectures: ["Lfm3ForCausalLM"], model_type: "lfm3" },
+          }
+        );
+        expect(result.selectedArchitecture).toBe("Lfm3ForCausalLM");
+        expect(result.supported).toBe(false);
+        expect(result.reasons.join("\n")).toMatch(/requires a top-level architecture/);
+      }
+    );
 
     it("rejects an Omni wrapper without a vision config", () => {
       const result = ingested(

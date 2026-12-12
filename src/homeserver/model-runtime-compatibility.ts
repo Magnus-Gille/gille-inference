@@ -5,7 +5,7 @@ import { armConstructs, cppCaseArms, cppClassBodies, hasCall, lexCpp, pythonDict
 interface ArchivedReleaseInspection {
   schemaVersion: number;
   model: { id: string; revision: string };
-  architecture: { architectures: string[] };
+  architecture: { architectures: string[]; declaredArchitectures?: string[] };
   speculation: { nativeMtp: boolean };
   /** Written by release ingestion; required only for families with `requireTextModality`. */
   modality?: { kind: string };
@@ -73,6 +73,8 @@ interface ArchitectureSupport {
   requirements: SourceRequirement[];
   mtpRequirements: SourceRequirement[];
   requireTextModality: boolean;
+  /** Non-null: the release's top-level architectures must be present and all in this list. */
+  declaredArchitectures: readonly string[] | null;
 }
 
 const COMMIT_RE = /^[a-f0-9]{40}$/;
@@ -114,6 +116,14 @@ export interface ArchitectureFamily {
    * model from an unreviewed wrapper. A missing or other modality fails closed.
    */
   requireTextModality?: boolean;
+  /**
+   * Require the release's top-level `config.architectures` (`declaredArchitectures`, written by
+   * release ingestion) to be present, non-empty and drawn only from `architectures`. Set it for a
+   * family whose class other unreviewed wrappers nest in `text_config`: ingestion archives the
+   * nested class, so only the top-level list shows which model the release really is. A release
+   * without the field (older ingestion) fails closed.
+   */
+  requireDeclaredArchitecture?: boolean;
 }
 
 /**
@@ -203,6 +213,7 @@ function requirements(architecture: string, family: ArchitectureFamily): Archite
       },
     ],
     requireTextModality: family.requireTextModality === true,
+    declaredArchitectures: family.requireDeclaredArchitecture === true ? family.architectures : null,
     mtpRequirements: [
       {
         path: modelFile,
@@ -270,8 +281,10 @@ export const FAMILIES: readonly ArchitectureFamily[] = [
     converterFile: "conversion/lfm3.py",
     runtimeClass: "llama_model_lfm3",
     modelFile: "src/models/lfm3.cpp",
-    // The VL and Omni wrappers name Lfm3ForCausalLM/Lfm3D1Model in text_config.architectures.
+    // The VL, Omni, Audio and d1 wrappers nest Lfm3ForCausalLM in text_config.architectures, and
+    // ingestion archives that nested class: require the top-level class and a text release.
     requireTextModality: true,
+    requireDeclaredArchitecture: true,
   },
 ];
 
@@ -391,6 +404,21 @@ export function inspectModelRuntimeCompatibility(
   let evidence: RuntimeCompatibilityEvidence[] = [];
   if (selectedArchitecture !== null) {
     const support = SUPPORT.get(selectedArchitecture)!;
+    if (support.declaredArchitectures !== null) {
+      const declared = input.release.architecture.declaredArchitectures;
+      const allowed = support.declaredArchitectures;
+      if (
+        !Array.isArray(declared) ||
+        declared.length === 0 ||
+        !declared.every((name) => typeof name === "string" && allowed.includes(name))
+      ) {
+        reasons.push(
+          `${selectedArchitecture} requires a top-level architecture in ${allowed.join(", ")}; release declares ${
+            Array.isArray(declared) && declared.length > 0 ? declared.join(", ") : "none"
+          }`
+        );
+      }
+    }
     if (support.requireTextModality && input.release.modality?.kind !== "text") {
       reasons.push(
         `${selectedArchitecture} is accepted only for a text release; release modality is ${input.release.modality?.kind ?? "missing"}`

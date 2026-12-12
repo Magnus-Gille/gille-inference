@@ -40,6 +40,8 @@ export interface ModelReleaseInspection {
     topologyEvidence: string;
     modelType: string | null;
     architectures: string[];
+    /** Top-level `config.architectures`, kept even when `architectures` comes from `text_config`. */
+    declaredArchitectures: string[];
     totalParameters: number | null;
     totalParametersEvidence: string;
     activeParameters: number | null;
@@ -318,6 +320,7 @@ export function inspectModelRelease(input: {
       topologyEvidence: topology.evidence,
       modelType,
       architectures,
+      declaredArchitectures: unique(topArchitectures),
       totalParameters,
       totalParametersEvidence:
         totalParameters === null
