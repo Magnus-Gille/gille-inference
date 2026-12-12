@@ -46,8 +46,11 @@ export interface ModelRuntimeCompatibilityReport {
   checkoutSourceClean: boolean;
   selectedArchitecture: string | null;
   nativeMtpRequired: boolean;
-  /** Present only when the selected family checks the archived top-level architecture list. */
-  declaredArchitectures?: unknown;
+  /**
+   * Present only when the selected family checks the archived top-level architecture list: a
+   * bounded, non-recursive summary (see `summarizeDeclared`), never the raw config value.
+   */
+  declaredArchitectures?: string | string[];
   supported: boolean;
   reasons: string[];
   evidence: RuntimeCompatibilityEvidence[];
@@ -132,6 +135,37 @@ export interface ArchitectureFamily {
    * or any malformed, empty or other entry, fails closed.
    */
   requireDeclaredArchitecture?: boolean;
+  /**
+   * Require an active (uncommented, top-level) `@ModelBase.register(...)` decorator naming the
+   * architecture as a string literal in the decorator stack directly above `class <converterClass>`.
+   * The lazy module map only proves which file loads, not which class that file registers.
+   */
+  requireConverterRegistration?: boolean;
+}
+
+/**
+ * True when `source` has, at column 0, a decorator stack whose `@ModelBase.register(...)` call
+ * lists `architecture` as a string literal and which decorates `class <converterClass>` directly.
+ * Only single-line decorators are accepted (the upstream form); anything else fails closed.
+ */
+export function converterRegistersClass(source: string, architecture: string, converterClass: string): boolean {
+  const lines = source.split(/\r?\n/);
+  for (let index = 0; index < lines.length; index++) {
+    const classMatch = /^class\s+([A-Za-z_][A-Za-z0-9_]*)\s*[(:]/.exec(lines[index]!);
+    if (classMatch?.[1] !== converterClass) continue;
+    for (let above = index - 1; above >= 0; above--) {
+      const line = lines[above]!;
+      if (!line.startsWith("@")) break;
+      const register = /^@ModelBase\.register\(([^()]*)\)\s*$/.exec(line);
+      if (register === null) continue;
+      const names = register[1]!.split(",").map((item) => item.trim()).filter((item) => item.length > 0);
+      if (names.every((item) => /^"[A-Za-z0-9_]+"$|^'[A-Za-z0-9_]+'$/.test(item)) &&
+          names.some((item) => item.slice(1, -1) === architecture)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -199,6 +233,16 @@ function requirements(architecture: string, family: ArchitectureFamily): Archite
           [`class ${converterClass}`],
           [`MODEL_ARCH.${ggufArch}`],
         ],
+        ...(family.requireConverterRegistration === true
+          ? {
+              patterns: [
+                {
+                  description: `active @ModelBase.register("${architecture}") decorates class ${converterClass}`,
+                  test: (source: string) => converterRegistersClass(source, architecture, converterClass),
+                },
+              ],
+            }
+          : {}),
       },
       {
         path: "gguf-py/gguf/constants.py",
@@ -293,6 +337,7 @@ export const FAMILIES: readonly ArchitectureFamily[] = [
     // ingestion archives that nested class: require the top-level class and a text release.
     requireTextModality: true,
     requireDeclaredArchitecture: true,
+    requireConverterRegistration: true,
   },
 ];
 
@@ -368,6 +413,26 @@ function mergeEvidence(evidence: RuntimeCompatibilityEvidence[]): RuntimeCompati
   return [...merged.values()].sort((left, right) => left.path.localeCompare(right.path));
 }
 
+const MAX_DECLARED_ENTRIES = 16;
+const MAX_DECLARED_CHARS = 120;
+
+/**
+ * Bounded, non-recursive summary of an untrusted top-level `architectures` value: strings are kept
+ * (truncated), every other entry becomes `<type>`, and at most 16 entries are listed. A non-array
+ * becomes a single type label. Safe to stringify whatever the config contains.
+ */
+export function summarizeDeclared(value: unknown): string | string[] {
+  const label = (item: unknown): string =>
+    typeof item === "string"
+      ? item.slice(0, MAX_DECLARED_CHARS)
+      : `<${item === null ? "null" : Array.isArray(item) ? "array" : typeof item}>`;
+  if (value === undefined) return "<no archived config>";
+  if (!Array.isArray(value)) return label(value);
+  const entries = value.slice(0, MAX_DECLARED_ENTRIES).map(label);
+  if (value.length > MAX_DECLARED_ENTRIES) entries.push(`<${value.length - MAX_DECLARED_ENTRIES} more>`);
+  return entries;
+}
+
 export function inspectModelRuntimeCompatibility(
   input: RuntimeCompatibilityInput
 ): ModelRuntimeCompatibilityReport {
@@ -422,9 +487,8 @@ export function inspectModelRuntimeCompatibility(
         declared.length > 0 &&
         declared.every((name: unknown) => typeof name === "string" && allowed.includes(name));
       if (!valid) {
-        const shown = declared === undefined ? "no archived config" : JSON.stringify(declared) ?? String(declared);
         reasons.push(
-          `${selectedArchitecture} requires an archived top-level architecture list drawn only from ${allowed.join(", ")}; found ${shown.slice(0, 200)}`
+          `${selectedArchitecture} requires an archived top-level architecture list drawn only from ${allowed.join(", ")}; found ${JSON.stringify(summarizeDeclared(declared))}`
         );
       }
     }
@@ -453,7 +517,7 @@ export function inspectModelRuntimeCompatibility(
     checkoutSourceClean: input.checkoutSourceClean,
     selectedArchitecture,
     nativeMtpRequired: input.release.speculation.nativeMtp,
-    ...(checkedDeclared ? { declaredArchitectures: input.declaredArchitectures ?? null } : {}),
+    ...(checkedDeclared ? { declaredArchitectures: summarizeDeclared(input.declaredArchitectures) } : {}),
     supported: reasons.length === 0 && selectedArchitecture !== null,
     reasons,
     evidence,
@@ -476,7 +540,7 @@ export function renderModelRuntimeCompatibilityMarkdown(
     `- Official architecture: ${report.selectedArchitecture === null ? "unsupported/ambiguous" : `\`${report.selectedArchitecture}\``}`,
     `- Native MTP required: ${report.nativeMtpRequired ? "yes" : "no"}`,
     ...("declaredArchitectures" in report
-      ? [`- Archived top-level architectures (config.json): \`${(JSON.stringify(report.declaredArchitectures) ?? "null").slice(0, 200)}\``]
+      ? [`- Archived top-level architectures (config.json): \`${JSON.stringify(report.declaredArchitectures)}\``]
       : []),
     "",
     "## Decision reasons",

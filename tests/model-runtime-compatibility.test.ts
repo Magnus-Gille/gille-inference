@@ -965,6 +965,35 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
     expect(result.supported).toBe(false);
   });
 
+  it("fails closed when the converter map entry is stale and the class no longer registers LFM3", () => {
+    for (const converter of [
+      `# @ModelBase.register("Lfm3ForCausalLM")\n@ModelBase.register("Lfm3VlForConditionalGeneration")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass OtherModel(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\n@ModelBase.register("Lfm3VlForConditionalGeneration")\nclass LFM3Model(TextModel):\n    pass\n`,
+      `    @ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`,
+      `@ModelBase.register(ARCH_NAMES)\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3  # Lfm3ForCausalLM\n`,
+    ]) {
+      const sources = lfm3Sources();
+      sources["conversion/lfm3.py"] = converter;
+      const result = inspectModelRuntimeCompatibility(lfm3Input({ sources }));
+      expect(result.supported).toBe(false);
+      expect(result.reasons.join("\n")).toMatch(/active @ModelBase.register\("Lfm3ForCausalLM"\) decorates class LFM3Model/);
+    }
+  });
+
+  it("summarises hostile architecture values without recursion", () => {
+    let deep: unknown = "x";
+    for (let depth = 0; depth < 100_000; depth++) deep = [deep];
+    const input = lfm3Input();
+    input.declaredArchitectures = ["Lfm3ForCausalLM", deep, { a: 1 }, null, 7, "y".repeat(1_000), ...Array(40).fill("z")];
+    const result = inspectModelRuntimeCompatibility(input);
+    expect(result.supported).toBe(false);
+    expect(result.declaredArchitectures).toEqual(
+      expect.arrayContaining(["Lfm3ForCausalLM", "<array>", "<object>", "<null>", "<number>", "y".repeat(120), "<30 more>"])
+    );
+    expect(() => JSON.stringify(result)).not.toThrow();
+    expect(renderModelRuntimeCompatibilityMarkdown(result)).toContain("Archived top-level architectures");
+  });
+
   it("fails closed when the release does not prove a text model", () => {
     const base = lfm3Input();
     for (const modality of [undefined, { kind: "multimodal" }, { kind: "unknown" }]) {
