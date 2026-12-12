@@ -29,7 +29,10 @@ while [ $# -gt 0 ]; do
     *) break ;;
   esac
 done
-{ printf '%s' "$unit"; printf '\\t%s' "\${props[@]}"; printf '\\n'; } >>"$STUB_STATE/units"
+# One write per record: concurrent mirror and job units append to the same file, and three
+# separate printf calls could interleave (a unit name landing on another unit's line).
+line=$unit; for p in "\${props[@]}"; do line+=$'\\t'"$p"; done
+printf '%s\\n' "$line" >>"$STUB_STATE/units"
 for p in "\${props[@]}"; do
   case $p in
     BindPaths=*|BindReadOnlyPaths=*)
