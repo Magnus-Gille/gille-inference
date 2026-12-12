@@ -2,9 +2,12 @@
 /**
  * make.mjs — mint the Adventshackathon 2026 winner's key and print it into the diploma (INFER-585).
  *
+ * Without --name the diploma gets a blank line to write the winner's name by hand (and, without
+ * --project, one for the build too).
+ *
  * USAGE (on the owner's Mac, in ~/repos/gille-inference, Tailscale up so `ssh m5` works)
- *   npm run diploma -- --preview --name "Namn" [--project "Bygge"] [--motivation "…"]
- *   npm run diploma -- --name "Namn" [--project "Bygge"] [--motivation "…"] --profile codex
+ *   npm run diploma -- --preview [--name "Namn"] [--project "Bygge"] [--motivation "…"]
+ *   npm run diploma -- [--name "Namn"] [--project "Bygge"] [--motivation "…"] --profile codex
  *                      [--m5-host m5] [--out ~/Desktop/diplom-hackathon-2026.html]
  *
  * The key is a customer key with the least authority that is still useful: tier `guest`, scope
@@ -67,7 +70,6 @@ export function parseArgs(argv) {
     out[key] = value;
     i++;
   }
-  if (!out.name) throw new Error("--name krävs");
   if (!out.preview && !out.profile) throw new Error("--profile krävs (m5-profilen vars publicGatewayUrl skrivs på diplomet)");
   return out;
 }
@@ -117,7 +119,7 @@ export async function makeDiploma(argv, deps = {}) {
     args = parseArgs(argv);
   } catch (error) {
     log(`FEL: ${error.message}`);
-    log('Användning: npm run diploma -- --name "Namn" [--project "Bygge"] [--motivation "…"] --profile <m5-profil> [--m5-host m5] [--out fil.html] [--preview]');
+    log('Användning: npm run diploma -- [--name "Namn"] [--project "Bygge"] [--motivation "…"] --profile <m5-profil> [--m5-host m5] [--out fil.html] [--preview]');
     return 2;
   }
   const out = resolve(expandHome(args.out ?? (args.preview ? DEFAULT_PREVIEW_OUT : DEFAULT_OUT)));

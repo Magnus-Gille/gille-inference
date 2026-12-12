@@ -17,6 +17,7 @@
     "scripts/ingest-model-release.ts!",
     "scripts/maintenance-window.ts!",
     "scripts/op.ts!",
+    "scripts/hackathon-diploma/make.mjs!",
     "scripts/real-agent-benchmark.ts!",
     "scripts/stage-model-release.ts!",
     "scripts/strix-benchmark.ts!",

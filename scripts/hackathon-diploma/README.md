@@ -13,8 +13,9 @@ Run on the owner's Mac from the repository root, with Tailscale up so `ssh m5` w
 # Example only: no key, "EXEMPEL" watermark, nothing on the M5 changes
 npm run diploma -- --preview --name "Förnamn Efternamn" --project "Byggets namn"
 
-# Mint the key and write the real diploma (refuses an existing --out file)
-npm run diploma -- --name "Förnamn Efternamn" --project "Byggets namn" --profile codex
+# Mint the key and write the real diploma (refuses an existing --out file).
+# Leave out --name (and --project) to get blank lines to fill in by hand.
+npm run diploma -- --profile codex
 ```
 
 `--profile` names the `m5` client profile whose `publicGatewayUrl` is printed as the base URL.

@@ -90,6 +90,25 @@ describe("renderDiploma", () => {
   });
 });
 
+describe("handwritten winner", () => {
+  it("renders blank lines when the name and build are left out", () => {
+    const html = renderDiploma({ ...base, name: undefined, key: SECRET });
+    expect(html).toContain("write-line");
+    expect(html).toContain("project-line");
+    const named = renderDiploma({ ...base, key: SECRET });
+    expect(named).not.toContain('class="name write-line"');
+  });
+
+  it("mints without --name", async () => {
+    const ws = workspace();
+    const { run, calls } = fakeRun(() => ({ code: 0, stdout: `  ${SECRET}\n`, stderr: "" }));
+    const code = await makeDiploma(["--profile", "codex", "--out", ws.out], { run, configPath: ws.configPath, log: () => {} });
+    expect(code).toBe(0);
+    expect(calls).toHaveLength(1);
+    expect(readFileSync(ws.out, "utf8")).toContain("write-line");
+  });
+});
+
 describe("make diploma", () => {
   it("mints the least-authority guest key and never logs it", () => {
     expect(KEY_POLICY.tier).toBe("guest");

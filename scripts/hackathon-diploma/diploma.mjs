@@ -45,8 +45,8 @@ export function svDate(iso) {
 
 /**
  * @param {object} o
- * @param {string} o.name        winner's name (required)
- * @param {string} [o.project]   name of the winning build
+ * @param {string} [o.name]     winner's name; omitted → a blank line to write it by hand
+ * @param {string} [o.project]   name of the winning build; omitted with the name → a blank line too
  * @param {string} [o.motivation] one-line citation
  * @param {string} o.key         the guest credential, or PREVIEW_KEY with preview:true
  * @param {string} o.gatewayUrl  public https base URL of the gateway (no trailing slash needed)
@@ -56,7 +56,7 @@ export function svDate(iso) {
  * @param {boolean} [o.preview]  render the clearly marked example instead of a real key
  */
 export function renderDiploma(o) {
-  const name = cleanText(o.name, "namn", 60);
+  const name = cleanText(o.name, "namn", 60, { optional: true });
   const project = cleanText(o.project, "bygge", 60, { optional: true });
   const motivation = cleanText(o.motivation, "motivering", 220, { optional: true });
   const preview = o.preview === true;
@@ -118,6 +118,10 @@ export function renderDiploma(o) {
   h1 span { display:block; color:var(--red); }
   .awarded { margin:0 0 1.8mm; color:var(--muted); }
   .name { margin:0; font-size:26pt; line-height:1.05; letter-spacing:-.045em; font-weight:650; overflow-wrap:anywhere; }
+  .write-line { display:block; height:13mm; border-bottom:.35mm solid var(--ink); margin:0; }
+  .write-hint { display:block; margin-top:1.2mm; color:var(--muted); font:5.8pt var(--mono); letter-spacing:.1em; text-transform:uppercase; }
+  .project-line { display:flex; align-items:flex-end; gap:2.5mm; margin:4.5mm 0 0; font-size:11pt; }
+  .project-line i { flex:1; height:7mm; border-bottom:.25mm solid var(--ink); }
   .project { margin:3mm 0 0; font-size:11pt; line-height:1.45; }
   .project em { font-style:normal; color:var(--red); font-weight:600; }
   .motivation { margin:3mm 0 0; max-width:82mm; color:var(--muted); font-size:8.6pt; line-height:1.7; }
@@ -180,8 +184,12 @@ export function renderDiploma(o) {
       <p class="eyebrow red kicker">12 december 2026 · Mariefred</p>
       <h1>Små beslut.<span>Bästa bygget.</span></h1>
       <p class="eyebrow awarded">Tilldelas</p>
-      <p class="name">${e(name)}</p>
-      ${project ? `<p class="project">för vinnande bygget <em>${e(project)}</em></p>` : ""}
+      ${name
+        ? `<p class="name">${e(name)}</p>`
+        : `<p class="name write-line" aria-label="Vinnarens namn skrivs här för hand"></p><span class="write-hint">Vinnarens namn</span>`}
+      ${project
+        ? `<p class="project">för vinnande bygget <em>${e(project)}</em></p>`
+        : name ? "" : `<p class="project-line"><span>för bygget</span><i aria-hidden="true"></i></p>`}
       ${motivation ? `<p class="motivation">${e(motivation)}</p>` : ""}
     </div>
     <div class="poster">
