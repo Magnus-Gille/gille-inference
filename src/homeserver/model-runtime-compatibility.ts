@@ -247,6 +247,19 @@ export const FAMILIES: readonly ArchitectureFamily[] = [
     mtpSpeculativeTokens: ["common_speculative_impl_draft_mtp"],
     mtpSpeculativePatterns: [DRAFT_MTP_CASE_CONSTRUCTS_DRAFTER, DRAFT_MTP_READS_NEXTN_LAYERS],
   },
+  {
+    // Liquid AI LFM3 text model (LiquidAI/LFM3-1.7B, 2026-10-27; INFER-583). Supported upstream since
+    // llama.cpp b11960 (v0.8.0); the production runtime 74e7f446 contains it. Only the text class
+    // is listed: the VL/Omni/Audio/d1 variants need projector or decision-head serving that has not
+    // been reviewed here. LFM3 has no MTP head, so releases declare nativeMtp=false.
+    architectures: ["Lfm3ForCausalLM"],
+    ggufArch: "LFM3",
+    runtimeName: "lfm3",
+    converterClass: "LFM3Model",
+    converterFile: "conversion/lfm3.py",
+    runtimeClass: "llama_model_lfm3",
+    modelFile: "src/models/lfm3.cpp",
+  },
 ];
 
 export function buildSupport(families: readonly ArchitectureFamily[]): Map<string, ArchitectureSupport> {

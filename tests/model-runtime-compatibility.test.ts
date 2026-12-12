@@ -176,15 +176,17 @@ describe("inspectModelRuntimeCompatibility", () => {
 });
 
 describe("architecture family table", () => {
-  it("keeps the reviewed Qwen3.5 and Qwen 4 source surface explicit", () => {
+  it("keeps the reviewed Qwen3.5, Qwen 4 and LFM3 source surface explicit", () => {
     expect(runtimeCompatibilitySourcePaths()).toEqual([
       "common/speculative.cpp",
       "conversion/__init__.py",
+      "conversion/lfm3.py",
       "conversion/qwen.py",
       "conversion/qwen4exp.py",
       "gguf-py/gguf/constants.py",
       "src/llama-arch.cpp",
       "src/llama-model.cpp",
+      "src/models/lfm3.cpp",
       "src/models/qwen35.cpp",
       "src/models/qwen35moe.cpp",
       "src/models/qwen4exp.cpp",
@@ -198,6 +200,7 @@ describe("architecture family table", () => {
       "Qwen4MoeForCausalLM",
       "Qwen4ForConditionalGeneration",
       "Qwen4ForCausalLM",
+      "Lfm3ForCausalLM",
     ]);
   });
 
@@ -893,5 +896,70 @@ describe("architecture family table", () => {
     const support = buildSupport([FAMILIES[0]!]).get("Qwen3_5ForConditionalGeneration")!;
     const speculative = support.mtpRequirements.find((item) => item.path === "common/speculative.cpp")!;
     expect(speculative.tokenGroups).toEqual([["qwen35", "MTP", "common_speculative_impl_draft_mtp"]]);
+  });
+});
+
+describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
+  // Token shapes copied from llama.cpp 74e7f44650e264c311e777cd894e24f9847dc050.
+  function lfm3Sources(): Record<string, string> {
+    return {
+      "conversion/__init__.py": textMap(`    "Lfm3D1Model": "lfm3",\n    "Lfm3ForCausalLM": "lfm3",\n`),
+      "conversion/lfm3.py":
+        `@ModelBase.register("Lfm3ForCausalLM", "Lfm3VlForConditionalGeneration", "Lfm3OmniForConditionalGeneration")\n` +
+        `class LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`,
+      "gguf-py/gguf/constants.py": `    LFM3             = auto()\n    MODEL_ARCH.LFM3:             "lfm3",\n`,
+      "src/llama-arch.cpp": `    { LLM_ARCH_LFM3,             "lfm3"             },\n`,
+      "src/llama-model.cpp": `        case LLM_ARCH_LFM3:\n            return new llama_model_lfm3(params);\n`,
+      "src/models/lfm3.cpp":
+        `void llama_model_lfm3::load_arch_hparams(llama_model_loader & ml) {}\n` +
+        `std::unique_ptr<llm_graph_context> llama_model_lfm3::build_arch_graph(const llm_graph_params & params) const {}\n`,
+    };
+  }
+
+  function lfm3Input(overrides: Partial<RuntimeCompatibilityInput> = {}): RuntimeCompatibilityInput {
+    return input({
+      release: {
+        schemaVersion: 1,
+        model: { id: "LiquidAI/LFM3-1.7B", revision: REVISION },
+        architecture: { architectures: ["Lfm3ForCausalLM"] },
+        speculation: { nativeMtp: false },
+      },
+      sources: lfm3Sources(),
+      ...overrides,
+    });
+  }
+
+  it("proves the text model without MTP evidence", () => {
+    const result = inspectModelRuntimeCompatibility(lfm3Input());
+    expect(result.reasons).toEqual([]);
+    expect(result.supported).toBe(true);
+    expect(result.selectedArchitecture).toBe("Lfm3ForCausalLM");
+    expect(result.evidence.map((item) => item.path)).toContain("src/models/lfm3.cpp");
+  });
+
+  it("fails closed on a runtime without the lfm3 model", () => {
+    const sources = lfm3Sources();
+    delete sources["src/models/lfm3.cpp"];
+    sources["src/llama-model.cpp"] = `        case LLM_ARCH_LFM2:\n            return new llama_model_lfm2(params);\n`;
+    const result = inspectModelRuntimeCompatibility(lfm3Input({ sources }));
+    expect(result.supported).toBe(false);
+  });
+
+  it("fails closed when a release claims native MTP the runtime cannot prove for lfm3", () => {
+    const base = lfm3Input();
+    const result = inspectModelRuntimeCompatibility(
+      lfm3Input({ release: { ...base.release, speculation: { nativeMtp: true } } })
+    );
+    expect(result.supported).toBe(false);
+  });
+
+  it("does not claim the unreviewed VL, Omni or decision variants", () => {
+    for (const architecture of ["Lfm3VlForConditionalGeneration", "Lfm3OmniForConditionalGeneration", "Lfm3D1Model"]) {
+      const base = lfm3Input();
+      const result = inspectModelRuntimeCompatibility(
+        lfm3Input({ release: { ...base.release, architecture: { architectures: [architecture] } } })
+      );
+      expect(result.supported).toBe(false);
+    }
   });
 });

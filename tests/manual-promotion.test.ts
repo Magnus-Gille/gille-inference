@@ -214,6 +214,32 @@ describe("manual-promotion spec contract (#217)", () => {
     expect(manualWarmupRequest(spec, spec.key).path).toBe("/v1/chat/completions");
   });
 
+  it("plans LFM3-1.7B on the existing 74e7f446 runtime: Q8_0, text only, 256K, f16 KV, no reasoning flags", () => {
+    const fixture = readFileSync(new URL("../deploy/specs/lfm3-1.7b.yaml", import.meta.url), "utf8");
+    const spec = parseManualSpec(fixture);
+    expect(spec).toMatchObject({
+      key: "lfm3-1.7b",
+      api: "chat",
+      gguf: "/operator-resolve/models/lfm3-1.7b/LFM3-1.7B-Q8_0.gguf",
+      mmproj: null,
+      runtimeBin: "/operator-resolve/llama-runtime/releases/74e7f44650e264c311e777cd894e24f9847dc050/bin/llama-server",
+      ctx: 262144,
+      np: 1,
+      ctk: "f16",
+      ctv: "f16",
+      reasoningFormat: null,
+      reasoning: null,
+      specType: null,
+      lora: null,
+    });
+    const entry = renderManualEntry(spec);
+    expect(entry).toContain("      --alias lfm3-1.7b\n");
+    expect(entry).toContain(" -c 262144 -np 1 ");
+    expect(entry).not.toMatch(/--mmproj|--spec-|-md |--draft|--reasoning/);
+    expect(entry).toContain("/operator-resolve/");
+    expect(manualWarmupRequest(spec, spec.key).path).toBe("/v1/chat/completions");
+  });
+
   it("serves Qwen4-35B-A3B as measured: Q4_K_M + BF16 projector, 128K, one slot, Q8 KV, no draft", () => {
     const fixture = readFileSync(new URL("../deploy/specs/qwen4-35b-a3b.yaml", import.meta.url), "utf8");
     const spec = parseManualSpec(fixture);
