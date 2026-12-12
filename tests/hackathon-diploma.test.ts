@@ -97,6 +97,9 @@ describe("handwritten winner", () => {
     expect(html).toContain("project-line");
     const named = renderDiploma({ ...base, key: SECRET });
     expect(named).not.toContain('class="name write-line"');
+    expect(named).toContain('class="project-line"'); // name given, build left blank
+    const both = renderDiploma({ ...base, project: "Bygget", key: SECRET });
+    expect(both).not.toContain('class="project-line"');
   });
 
   it("mints without --name", async () => {
@@ -261,6 +264,8 @@ describe("checking the printed key", () => {
     // The CLI refuses --check without a profile and uses the profile's URL, not the file's.
     expect(await makeDiploma(["--check", ws.out], { configPath: ws.configPath, log: () => {}, fetchImpl })).toBe(2);
     expect(await makeDiploma(["--check", ws.out, "--profile", "codex"], { configPath: ws.configPath, log: () => {}, fetchImpl })).toBe(1);
+    // There is no flag that names a destination URL.
+    expect(await makeDiploma(["--check", ws.out, "--expect-gateway", "https://attacker.example.net"], { configPath: ws.configPath, log: () => {}, fetchImpl })).toBe(2);
     expect(seen).toHaveLength(0);
   });
 

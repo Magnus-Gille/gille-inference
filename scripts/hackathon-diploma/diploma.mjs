@@ -189,7 +189,7 @@ export function renderDiploma(o) {
         : `<p class="name write-line" aria-label="Vinnarens namn skrivs här för hand"></p><span class="write-hint">Vinnarens namn</span>`}
       ${project
         ? `<p class="project">för vinnande bygget <em>${e(project)}</em></p>`
-        : name ? "" : `<p class="project-line"><span>för bygget</span><i aria-hidden="true"></i></p>`}
+        : `<p class="project-line"><span>för bygget</span><i aria-hidden="true"></i></p>`}
       ${motivation ? `<p class="motivation">${e(motivation)}</p>` : ""}
     </div>
     <div class="poster">

@@ -29,7 +29,7 @@ Revoke on the M5 through the same path as `client/m5-provision.mjs`:
 `keys revoke --alias hackathon-2026-vinnare`.
 
 After writing the file the command tries the key the way the winner will: a fresh Node process
-with an empty environment (no `m5` profile, Keychain helper or owner key) reads the key and base
+with an empty environment apart from HOME (no Keychain helper or owner key) reads the key and base
 URL back from the printed file and calls the public gateway once each for `GET /v1/models`, a
 16-token chat completion and `GET /portal/me` (which must report `guest`/`inference`). Only ok/fail
 lines are printed. A failed check keeps the key and the file; repeat it with

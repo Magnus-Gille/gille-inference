@@ -6,7 +6,7 @@
  * --project, one for the build too).
  *
  * After writing the file it runs `--check` on it in a fresh child process with an empty
- * environment (no m5 profile, Keychain helper or owner key): the key and base URL are read back from
+ * environment apart from HOME (no Keychain helper or owner key; only the profile's public URL is read): the key and base URL are read back from
  * the printed file exactly as the winner would, and one GET /v1/models, one tiny chat completion
  * and GET /portal/me go to the public gateway. Only ok/fail lines are printed, never the key.
  * `npm run diploma -- --check <file> --profile <p>` repeats it; the key is only ever sent to that
@@ -65,7 +65,7 @@ const DEFAULT_OUT = join(homedir(), "Desktop", "diplom-hackathon-2026.html");
 const DEFAULT_PREVIEW_OUT = join(homedir(), "Desktop", "diplom-hackathon-2026-EXEMPEL.html");
 
 export function parseArgs(argv) {
-  const known = new Set(["name", "project", "motivation", "profile", "m5-host", "out", "preview", "check", "model", "expect-gateway"]);
+  const known = new Set(["name", "project", "motivation", "profile", "m5-host", "out", "preview", "check", "model"]);
   const out = { preview: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -198,10 +198,12 @@ export async function checkDiploma(file, { expectedGateway, fetchImpl = globalTh
 }
 
 /** Run --check in a fresh child process with an empty environment, as an outside user would. */
-function checkInFreshProcess(file, model, expectedGateway) {
-  const args = [fileURLToPath(import.meta.url), "--check", file, "--expect-gateway", expectedGateway, ...(model ? ["--model", model] : [])];
+function checkInFreshProcess(file, model, profile) {
+  // The child derives the destination from the same profile; there is no flag that names a URL.
+  // HOME is kept only so it can read ~/.config/m5/config.json, which holds no credentials.
+  const args = [fileURLToPath(import.meta.url), "--check", file, "--profile", profile, ...(model ? ["--model", model] : [])];
   const result = spawnSync(process.execPath, args, {
-    env: { PATH: "/usr/bin:/bin", HOME: "/nonexistent", LANG: process.env.LANG ?? "sv_SE.UTF-8" },
+    env: { PATH: "/usr/bin:/bin", HOME: homedir(), LANG: process.env.LANG ?? "sv_SE.UTF-8" },
     stdio: ["ignore", "inherit", "inherit"],
     timeout: 300_000,
   });
@@ -223,8 +225,8 @@ export async function makeDiploma(argv, deps = {}) {
   try {
     args = parseArgs(argv);
     if (args.check) {
-      const expectedGateway = args["expect-gateway"] ?? (args.profile ? gatewayUrlFor(args.profile, configPath) : undefined);
-      if (!expectedGateway) throw new Error("--check kräver --profile (gatewayn nyckeln får skickas till)");
+      if (!args.profile) throw new Error("--check kräver --profile (gatewayn nyckeln får skickas till)");
+      const expectedGateway = gatewayUrlFor(args.profile, configPath);
       return await (deps.check ?? checkDiploma)(resolve(expandHome(args.check)), { log, model: args.model, expectedGateway, ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}) });
     }
   } catch (error) {
@@ -302,7 +304,7 @@ export async function makeDiploma(argv, deps = {}) {
   log(`✓ Diplomet (med nyckeln, bara läsbart för dig): ${out}`);
   log("");
   log("Provar nyckeln som vinnaren kommer att göra (ny process, utan dina inställningar, mot den publika adressen) …");
-  const checked = (deps.freshCheck ?? checkInFreshProcess)(out, args.model, gatewayUrl);
+  const checked = (deps.freshCheck ?? checkInFreshProcess)(out, args.model, args.profile);
   if (checked === 0) {
     log("✓ Nyckeln fungerar.");
   } else {
