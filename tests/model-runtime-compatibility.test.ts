@@ -983,6 +983,22 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
     }
   });
 
+  it("fails closed when the registered class emits another GGUF architecture", () => {
+    for (const converter of [
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM2\n\n` +
+        `@ModelBase.register("Lfm3D1Model")\nclass LFM3D1Model(LFM3Model):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    """model_arch = gguf.MODEL_ARCH.LFM3"""\n` +
+        `    pass\n# MODEL_ARCH.LFM3\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    model_arch = gguf.MODEL_ARCH.LFM2\n`,
+    ]) {
+      const sources = lfm3Sources();
+      sources["conversion/lfm3.py"] = converter;
+      const result = inspectModelRuntimeCompatibility(lfm3Input({ sources }));
+      expect(result.supported).toBe(false);
+      expect(result.reasons.join("\n")).toMatch(/class LFM3Model itself sets model_arch = gguf.MODEL_ARCH.LFM3/);
+    }
+  });
+
   it("accepts a multi-line registration decorator", () => {
     const sources = lfm3Sources();
     sources["conversion/lfm3.py"] =

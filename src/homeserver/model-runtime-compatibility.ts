@@ -152,6 +152,47 @@ export interface ArchitectureFamily {
   requireConverterRegistration?: boolean;
 }
 
+function pythonLogicalLines(source: string): Token[][] {
+  const lines: Token[][] = [];
+  let current: Token[] = [];
+  for (const token of lexPython(source)) {
+    if (token.kind === "op" && token.text === "\n") {
+      if (current.length > 0) lines.push(current);
+      current = [];
+    } else current.push(token);
+  }
+  if (current.length > 0) lines.push(current);
+  return lines;
+}
+
+/**
+ * True when every module-scope `class <converterClass>` body assigns exactly
+ * `model_arch = gguf.MODEL_ARCH.<ggufArch>` as a statement of its own, and at least one such class
+ * exists. Reads code tokens only, so comments and docstrings do not count.
+ */
+export function converterClassEmits(source: string, converterClass: string, ggufArch: string): boolean {
+  const lines = pythonLogicalLines(source);
+  let found = 0;
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]!;
+    if (line[0]!.col0 !== true || line[0]!.text !== "class" || line[1]?.text !== converterClass) continue;
+    let assignments = 0;
+    let correct = true;
+    for (let body = index + 1; body < lines.length && lines[body]![0]!.col0 !== true; body++) {
+      const statement = lines[body]!;
+      if (statement[0]!.text !== "model_arch" || statement[1]?.text !== "=") continue;
+      assignments++;
+      const expected = ["model_arch", "=", "gguf", ".", "MODEL_ARCH", ".", ggufArch];
+      if (statement.length !== expected.length || !expected.every((text, k) => statement[k]!.text === text)) {
+        correct = false;
+      }
+    }
+    if (assignments !== 1 || !correct) return false;
+    found++;
+  }
+  return found > 0;
+}
+
 /**
  * True when `source`, read as Python code tokens (comments and string literals, including
  * docstrings, are not code), has a module-scope `class <converterClass>` whose decorator stack
@@ -161,16 +202,7 @@ export interface ArchitectureFamily {
 export function converterRegistersClass(source: string, architecture: string, converterClass: string): boolean {
   // Opaque f-/t-strings elsewhere in the module are still single string tokens; only the
   // decorator arguments must be plain literals (an f-string has no `value`, so it never counts).
-  const tokens = lexPython(source);
-  const lines: Token[][] = [];
-  let current: Token[] = [];
-  for (const token of tokens) {
-    if (token.kind === "op" && token.text === "\n") {
-      if (current.length > 0) lines.push(current);
-      current = [];
-    } else current.push(token);
-  }
-  if (current.length > 0) lines.push(current);
+  const lines = pythonLogicalLines(source);
 
   const registers = (line: Token[]): boolean => {
     const head = ["@", "ModelBase", ".", "register", "("];
@@ -272,6 +304,10 @@ function requirements(architecture: string, family: ArchitectureFamily): Archite
                 {
                   description: `active @ModelBase.register("${architecture}") decorates class ${converterClass}`,
                   test: (source: string) => converterRegistersClass(source, architecture, converterClass),
+                },
+                {
+                  description: `class ${converterClass} itself sets model_arch = gguf.MODEL_ARCH.${ggufArch}`,
+                  test: (source: string) => converterClassEmits(source, converterClass, ggufArch),
                 },
               ],
             }
