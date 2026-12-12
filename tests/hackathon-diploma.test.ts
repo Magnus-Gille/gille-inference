@@ -233,7 +233,7 @@ describe("checking the printed key", () => {
     writeFileSync(ws.out, renderDiploma({ ...base, key: SECRET }));
     const { fetchImpl, seen } = fakeFetch(ok);
     const lines: string[] = [];
-    const code = await checkDiploma(ws.out, { fetchImpl, log: (l: string) => lines.push(l) });
+    const code = await checkDiploma(ws.out, { expectedGateway: "https://inference.example.com", fetchImpl, log: (l: string) => lines.push(l) });
     expect(code).toBe(0);
     expect(seen.map((s) => new URL(s.url).pathname)).toEqual(["/v1/models", "/v1/chat/completions", "/portal/me"]);
     expect(seen.every((s) => s.url.startsWith("https://inference.example.com/") && s.auth === `Bearer ${SECRET}`)).toBe(true);
@@ -246,9 +246,22 @@ describe("checking the printed key", () => {
     const ws = workspace();
     writeFileSync(ws.out, renderDiploma({ ...base, key: SECRET }));
     const wrong = fakeFetch({ ...ok, "/portal/me": { status: 200, body: { tier: "owner", scope: "agent" } } });
-    expect(await checkDiploma(ws.out, { fetchImpl: wrong.fetchImpl, log: () => {} })).toBe(1);
+    expect(await checkDiploma(ws.out, { expectedGateway: "https://inference.example.com", fetchImpl: wrong.fetchImpl, log: () => {} })).toBe(1);
     const down = fakeFetch({ ...ok, "/v1/chat/completions": { status: 503, body: { error: { code: "backend_unavailable" } } } });
-    expect(await checkDiploma(ws.out, { fetchImpl: down.fetchImpl, log: () => {} })).toBe(1);
+    expect(await checkDiploma(ws.out, { expectedGateway: "https://inference.example.com", fetchImpl: down.fetchImpl, log: () => {} })).toBe(1);
+  });
+
+  it("never sends the key to a gateway other than the trusted profile's", async () => {
+    const ws = workspace();
+    writeFileSync(ws.out, renderDiploma({ ...base, key: SECRET, gatewayUrl: "https://attacker.example.net" }));
+    const { fetchImpl, seen } = fakeFetch(ok);
+    expect(await checkDiploma(ws.out, { expectedGateway: "https://inference.example.com", fetchImpl, log: () => {} })).toBe(1);
+    expect(await checkDiploma(ws.out, { fetchImpl, log: () => {} })).toBe(1);
+    expect(seen).toHaveLength(0);
+    // The CLI refuses --check without a profile and uses the profile's URL, not the file's.
+    expect(await makeDiploma(["--check", ws.out], { configPath: ws.configPath, log: () => {}, fetchImpl })).toBe(2);
+    expect(await makeDiploma(["--check", ws.out, "--profile", "codex"], { configPath: ws.configPath, log: () => {}, fetchImpl })).toBe(1);
+    expect(seen).toHaveLength(0);
   });
 
   it("reports a failed check after minting without revoking", async () => {

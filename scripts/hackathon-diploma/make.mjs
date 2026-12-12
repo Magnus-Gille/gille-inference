@@ -9,7 +9,8 @@
  * environment (no m5 profile, Keychain helper or owner key): the key and base URL are read back from
  * the printed file exactly as the winner would, and one GET /v1/models, one tiny chat completion
  * and GET /portal/me go to the public gateway. Only ok/fail lines are printed, never the key.
- * `npm run diploma -- --check <file>` repeats that check at any time.
+ * `npm run diploma -- --check <file> --profile <p>` repeats it; the key is only ever sent to that
+ * profile's gateway, never to a URL read from the file.
  *
  * USAGE (on the owner's Mac, in ~/repos/gille-inference, Tailscale up so `ssh m5` works)
  *   npm run diploma -- --preview [--name "Namn"] [--project "Bygge"] [--motivation "…"]
@@ -64,7 +65,7 @@ const DEFAULT_OUT = join(homedir(), "Desktop", "diplom-hackathon-2026.html");
 const DEFAULT_PREVIEW_OUT = join(homedir(), "Desktop", "diplom-hackathon-2026-EXEMPEL.html");
 
 export function parseArgs(argv) {
-  const known = new Set(["name", "project", "motivation", "profile", "m5-host", "out", "preview", "check", "model"]);
+  const known = new Set(["name", "project", "motivation", "profile", "m5-host", "out", "preview", "check", "model", "expect-gateway"]);
   const out = { preview: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -121,7 +122,7 @@ const PREFERRED_CHECK_MODELS = ["qwen3-30b-instruct", "gpt-oss-120b"];
  * Use the printed diploma like the winner will: read the key and base URL back from the file and
  * call the public gateway. Prints status lines only; the key never leaves the Authorization header.
  */
-export async function checkDiploma(file, { fetchImpl = globalThis.fetch, log = (l) => console.log(l), model, timeoutMs = 180_000 } = {}) {
+export async function checkDiploma(file, { expectedGateway, fetchImpl = globalThis.fetch, log = (l) => console.log(l), model, timeoutMs = 180_000 } = {}) {
   let html;
   try {
     html = readFileSync(file, "utf8");
@@ -136,8 +137,16 @@ export async function checkDiploma(file, { fetchImpl = globalThis.fetch, log = (
     return 1;
   }
   const base = gw[1].replace(/&amp;/g, "&");
-  if (!/^https:\/\/[^\s"<>]+$/.test(base)) {
-    log("FEL: bas-URL:en i filen är inte en https-adress");
+  // Never trust the file for the destination: the key only goes to the configured gateway.
+  let expected;
+  try {
+    expected = validateProfileConfig({ publicGatewayUrl: expectedGateway }).publicGatewayUrl.replace(/\/+$/, "");
+  } catch {
+    log("FEL: ingen betrodd gateway-adress angiven (--profile)");
+    return 1;
+  }
+  if (base !== expected) {
+    log("FEL: bas-URL:en i filen är inte profilens gateway; ingen begäran skickades");
     return 1;
   }
   const headers = { authorization: `Bearer ${keys[0]}` };
@@ -189,8 +198,8 @@ export async function checkDiploma(file, { fetchImpl = globalThis.fetch, log = (
 }
 
 /** Run --check in a fresh child process with an empty environment, as an outside user would. */
-function checkInFreshProcess(file, model) {
-  const args = [fileURLToPath(import.meta.url), "--check", file, ...(model ? ["--model", model] : [])];
+function checkInFreshProcess(file, model, expectedGateway) {
+  const args = [fileURLToPath(import.meta.url), "--check", file, "--expect-gateway", expectedGateway, ...(model ? ["--model", model] : [])];
   const result = spawnSync(process.execPath, args, {
     env: { PATH: "/usr/bin:/bin", HOME: "/nonexistent", LANG: process.env.LANG ?? "sv_SE.UTF-8" },
     stdio: ["ignore", "inherit", "inherit"],
@@ -213,7 +222,11 @@ export async function makeDiploma(argv, deps = {}) {
   let args;
   try {
     args = parseArgs(argv);
-    if (args.check) return await (deps.check ?? checkDiploma)(resolve(expandHome(args.check)), { log, model: args.model });
+    if (args.check) {
+      const expectedGateway = args["expect-gateway"] ?? (args.profile ? gatewayUrlFor(args.profile, configPath) : undefined);
+      if (!expectedGateway) throw new Error("--check kräver --profile (gatewayn nyckeln får skickas till)");
+      return await (deps.check ?? checkDiploma)(resolve(expandHome(args.check)), { log, model: args.model, expectedGateway, ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}) });
+    }
   } catch (error) {
     log(`FEL: ${error.message}`);
     log('Användning: npm run diploma -- [--name "Namn"] [--project "Bygge"] [--motivation "…"] --profile <m5-profil> [--m5-host m5] [--out fil.html] [--preview]');
@@ -289,12 +302,12 @@ export async function makeDiploma(argv, deps = {}) {
   log(`✓ Diplomet (med nyckeln, bara läsbart för dig): ${out}`);
   log("");
   log("Provar nyckeln som vinnaren kommer att göra (ny process, utan dina inställningar, mot den publika adressen) …");
-  const checked = (deps.freshCheck ?? checkInFreshProcess)(out, args.model);
+  const checked = (deps.freshCheck ?? checkInFreshProcess)(out, args.model, gatewayUrl);
   if (checked === 0) {
     log("✓ Nyckeln fungerar.");
   } else {
     log("✗ Provet misslyckades. Nyckeln är kvar och diplomet är skrivet; kör provet igen med:");
-    log(`  npm run diploma -- --check "${out}"`);
+    log(`  npm run diploma -- --check "${out}" --profile ${args.profile}`);
   }
   log("");
   log("Skriv ut: öppna filen i Safari eller Chrome → Skriv ut → A4, marginaler Inga, slå på bakgrundsgrafik.");

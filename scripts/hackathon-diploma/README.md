@@ -33,5 +33,6 @@ with an empty environment (no `m5` profile, Keychain helper or owner key) reads 
 URL back from the printed file and calls the public gateway once each for `GET /v1/models`, a
 16-token chat completion and `GET /portal/me` (which must report `guest`/`inference`). Only ok/fail
 lines are printed. A failed check keeps the key and the file; repeat it with
-`npm run diploma -- --check ~/Desktop/diplom-hackathon-2026.html` (`--model <id>` picks the chat
-model).
+`npm run diploma -- --check ~/Desktop/diplom-hackathon-2026.html --profile codex` (`--model <id>`
+picks the chat model). The key is only sent to that profile's gateway; a file whose base URL differs
+is refused without any request.
