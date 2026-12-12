@@ -1,16 +1,33 @@
 import { createHash } from "node:crypto";
 
-import { armConstructs, cppCaseArms, cppClassBodies, hasCall, lexCpp, pythonDictLiteralValue } from "./source-structure.js";
+import {
+  armConstructs,
+  cppCaseArms,
+  cppClassBodies,
+  hasCall,
+  lexCpp,
+  lexPython,
+  pythonDictLiteralValue,
+  type Token,
+} from "./source-structure.js";
 
 interface ArchivedReleaseInspection {
   schemaVersion: number;
   model: { id: string; revision: string };
   architecture: { architectures: string[] };
   speculation: { nativeMtp: boolean };
+  /** Written by release ingestion; required only for families with `requireTextModality`. */
+  modality?: { kind: string };
 }
 
 export interface RuntimeCompatibilityInput {
   release: ArchivedReleaseInspection;
+  /**
+   * The raw top-level `architectures` value of the archived `config.json` beside `release.json`
+   * (unvalidated; `undefined` when no archived config was read). Ingestion records only the nested
+   * `text_config` class in `release.json`, so families with `requireDeclaredArchitecture` need this.
+   */
+  declaredArchitectures?: unknown;
   requestedRuntimeCommit: string;
   checkoutRuntimeCommit: string;
   checkoutSourceClean: boolean;
@@ -38,6 +55,11 @@ export interface ModelRuntimeCompatibilityReport {
   checkoutSourceClean: boolean;
   selectedArchitecture: string | null;
   nativeMtpRequired: boolean;
+  /**
+   * Present only when the selected family checks the archived top-level architecture list: a
+   * bounded, non-recursive summary (see `summarizeDeclared`), never the raw config value.
+   */
+  declaredArchitectures?: string | string[];
   supported: boolean;
   reasons: string[];
   evidence: RuntimeCompatibilityEvidence[];
@@ -70,6 +92,9 @@ interface SourceRequirement {
 interface ArchitectureSupport {
   requirements: SourceRequirement[];
   mtpRequirements: SourceRequirement[];
+  requireTextModality: boolean;
+  /** Non-null: the release's top-level architectures must be present and all in this list. */
+  declaredArchitectures: readonly string[] | null;
 }
 
 const COMMIT_RE = /^[a-f0-9]{40}$/;
@@ -104,6 +129,108 @@ export interface ArchitectureFamily {
   mtpSpeculativeTokens?: readonly string[];
   /** Extra structural checks on `common/speculative.cpp` for the same arch-generic MTP case. */
   mtpSpeculativePatterns?: readonly SourcePattern[];
+  /**
+   * Only a release that ingestion classified as text (`modality.kind === "text"`) passes. Set it
+   * for a text class that multimodal wrappers also name in `text_config.architectures`: release
+   * ingestion archives that nested class, so the architecture alone cannot tell the plain text
+   * model from an unreviewed wrapper. A missing or other modality fails closed.
+   */
+  requireTextModality?: boolean;
+  /**
+   * Require the archived config's raw top-level `architectures` (`declaredArchitectures` in the
+   * input) to be a non-empty array of strings drawn only from `architectures`. Set it for a family
+   * whose class other unreviewed wrappers nest in `text_config`: ingestion records the nested class,
+   * so only the top-level list shows which model the release really is. A missing archived config,
+   * or any malformed, empty or other entry, fails closed.
+   */
+  requireDeclaredArchitecture?: boolean;
+  /**
+   * Require an active (uncommented, top-level) `@ModelBase.register(...)` decorator naming the
+   * architecture as a string literal in the decorator stack directly above `class <converterClass>`.
+   * The lazy module map only proves which file loads, not which class that file registers.
+   */
+  requireConverterRegistration?: boolean;
+}
+
+function pythonLogicalLines(source: string): Token[][] {
+  const lines: Token[][] = [];
+  let current: Token[] = [];
+  for (const token of lexPython(source)) {
+    if (token.kind === "op" && token.text === "\n") {
+      if (current.length > 0) lines.push(current);
+      current = [];
+    } else current.push(token);
+  }
+  if (current.length > 0) lines.push(current);
+  return lines;
+}
+
+/**
+ * True when every module-scope `class <converterClass>` body assigns exactly
+ * `model_arch = gguf.MODEL_ARCH.<ggufArch>` as a statement of its own, and at least one such class
+ * exists. Reads code tokens only, so comments and docstrings do not count.
+ */
+export function converterClassEmits(source: string, converterClass: string, ggufArch: string): boolean {
+  const lines = pythonLogicalLines(source);
+  let found = 0;
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]!;
+    if (line[0]!.col0 !== true || line[0]!.text !== "class" || line[1]?.text !== converterClass) continue;
+    let assignments = 0;
+    let correct = true;
+    for (let body = index + 1; body < lines.length && lines[body]![0]!.col0 !== true; body++) {
+      const statement = lines[body]!;
+      if (statement[0]!.text !== "model_arch" || statement[1]?.text !== "=") continue;
+      assignments++;
+      const expected = ["model_arch", "=", "gguf", ".", "MODEL_ARCH", ".", ggufArch];
+      if (statement.length !== expected.length || !expected.every((text, k) => statement[k]!.text === text)) {
+        correct = false;
+      }
+    }
+    if (assignments !== 1 || !correct) return false;
+    found++;
+  }
+  return found > 0;
+}
+
+/**
+ * True when `source`, read as Python code tokens (comments and string literals, including
+ * docstrings, are not code), has a module-scope `class <converterClass>` whose decorator stack
+ * directly above it contains `@ModelBase.register("A", "B", ...)` with only plain string literals,
+ * one of them `architecture`. Any other decorator form does not count.
+ */
+export function converterRegistersClass(source: string, architecture: string, converterClass: string): boolean {
+  // Opaque f-/t-strings elsewhere in the module are still single string tokens; only the
+  // decorator arguments must be plain literals (an f-string has no `value`, so it never counts).
+  const lines = pythonLogicalLines(source);
+
+  const registers = (line: Token[]): boolean => {
+    const head = ["@", "ModelBase", ".", "register", "("];
+    if (line.length < head.length + 1 || line[0]!.col0 !== true) return false;
+    if (!head.every((text, index) => line[index]!.text === text)) return false;
+    if (line[line.length - 1]!.text !== ")") return false;
+    const args = line.slice(head.length, -1);
+    const values: string[] = [];
+    for (let index = 0; index < args.length; index++) {
+      const token = args[index]!;
+      if (index % 2 === 0) {
+        if (token.kind !== "str" || token.value === undefined || token.opaque === true) return false;
+        values.push(token.value);
+      } else if (token.text !== ",") return false;
+    }
+    return values.includes(architecture);
+  };
+
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]!;
+    if (line[0]!.col0 !== true || line[0]!.text !== "class" || line[1]?.text !== converterClass) continue;
+    for (let above = index - 1; above >= 0; above--) {
+      const decorator = lines[above]!;
+      if (decorator[0]!.col0 !== true || decorator[0]!.text !== "@") break;
+      if (registers(decorator)) return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -171,6 +298,20 @@ function requirements(architecture: string, family: ArchitectureFamily): Archite
           [`class ${converterClass}`],
           [`MODEL_ARCH.${ggufArch}`],
         ],
+        ...(family.requireConverterRegistration === true
+          ? {
+              patterns: [
+                {
+                  description: `active @ModelBase.register("${architecture}") decorates class ${converterClass}`,
+                  test: (source: string) => converterRegistersClass(source, architecture, converterClass),
+                },
+                {
+                  description: `class ${converterClass} itself sets model_arch = gguf.MODEL_ARCH.${ggufArch}`,
+                  test: (source: string) => converterClassEmits(source, converterClass, ggufArch),
+                },
+              ],
+            }
+          : {}),
       },
       {
         path: "gguf-py/gguf/constants.py",
@@ -192,6 +333,8 @@ function requirements(architecture: string, family: ArchitectureFamily): Archite
         ],
       },
     ],
+    requireTextModality: family.requireTextModality === true,
+    declaredArchitectures: family.requireDeclaredArchitecture === true ? family.architectures : null,
     mtpRequirements: [
       {
         path: modelFile,
@@ -246,6 +389,24 @@ export const FAMILIES: readonly ArchitectureFamily[] = [
     // definition queries the model's MTP layer count.
     mtpSpeculativeTokens: ["common_speculative_impl_draft_mtp"],
     mtpSpeculativePatterns: [DRAFT_MTP_CASE_CONSTRUCTS_DRAFTER, DRAFT_MTP_READS_NEXTN_LAYERS],
+  },
+  {
+    // Liquid AI LFM3 text model (LiquidAI/LFM3-1.7B, 2026-10-27; INFER-583). Supported upstream since
+    // llama.cpp b11960 (v0.8.0); the production runtime 74e7f446 contains it. Only the text class
+    // is listed: the VL/Omni/Audio/d1 variants need projector or decision-head serving that has not
+    // been reviewed here. LFM3 has no MTP head, so releases declare nativeMtp=false.
+    architectures: ["Lfm3ForCausalLM"],
+    ggufArch: "LFM3",
+    runtimeName: "lfm3",
+    converterClass: "LFM3Model",
+    converterFile: "conversion/lfm3.py",
+    runtimeClass: "llama_model_lfm3",
+    modelFile: "src/models/lfm3.cpp",
+    // The VL, Omni, Audio and d1 wrappers nest Lfm3ForCausalLM in text_config.architectures, and
+    // ingestion archives that nested class: require the top-level class and a text release.
+    requireTextModality: true,
+    requireDeclaredArchitecture: true,
+    requireConverterRegistration: true,
   },
 ];
 
@@ -321,6 +482,29 @@ function mergeEvidence(evidence: RuntimeCompatibilityEvidence[]): RuntimeCompati
   return [...merged.values()].sort((left, right) => left.path.localeCompare(right.path));
 }
 
+const MAX_DECLARED_ENTRIES = 16;
+
+/**
+ * Bounded, non-recursive summary of an untrusted top-level `architectures` value: strings are kept
+ * (truncated), every other entry becomes `<type>`, and at most 16 entries are listed. A non-array
+ * becomes a single type label. Safe to stringify whatever the config contains.
+ */
+export function summarizeDeclared(value: unknown): string | string[] {
+  // Only identifier-shaped strings are echoed; anything else (Markdown, backticks, spaces) becomes
+  // a fixed label so reports can never render untrusted text.
+  const label = (item: unknown): string =>
+    typeof item === "string"
+      ? /^[A-Za-z0-9_]{1,120}$/.test(item)
+        ? item
+        : "<invalid string>"
+      : `<${item === null ? "null" : Array.isArray(item) ? "array" : typeof item}>`;
+  if (value === undefined) return "<no archived config>";
+  if (!Array.isArray(value)) return label(value);
+  const entries = value.slice(0, MAX_DECLARED_ENTRIES).map(label);
+  if (value.length > MAX_DECLARED_ENTRIES) entries.push(`<${value.length - MAX_DECLARED_ENTRIES} more>`);
+  return entries;
+}
+
 export function inspectModelRuntimeCompatibility(
   input: RuntimeCompatibilityInput
 ): ModelRuntimeCompatibilityReport {
@@ -363,8 +547,28 @@ export function inspectModelRuntimeCompatibility(
   }
 
   let evidence: RuntimeCompatibilityEvidence[] = [];
+  let checkedDeclared = false;
   if (selectedArchitecture !== null) {
     const support = SUPPORT.get(selectedArchitecture)!;
+    if (support.declaredArchitectures !== null) {
+      checkedDeclared = true;
+      const declared: unknown = input.declaredArchitectures;
+      const allowed = support.declaredArchitectures;
+      const valid =
+        Array.isArray(declared) &&
+        declared.length > 0 &&
+        declared.every((name: unknown) => typeof name === "string" && allowed.includes(name));
+      if (!valid) {
+        reasons.push(
+          `${selectedArchitecture} requires an archived top-level architecture list drawn only from ${allowed.join(", ")}; found ${JSON.stringify(summarizeDeclared(declared))}`
+        );
+      }
+    }
+    if (support.requireTextModality && input.release.modality?.kind !== "text") {
+      reasons.push(
+        `${selectedArchitecture} is accepted only for a text release; release modality is ${input.release.modality?.kind ?? "missing"}`
+      );
+    }
     const required = input.release.speculation.nativeMtp
       ? [...support.requirements, ...support.mtpRequirements]
       : support.requirements;
@@ -385,6 +589,7 @@ export function inspectModelRuntimeCompatibility(
     checkoutSourceClean: input.checkoutSourceClean,
     selectedArchitecture,
     nativeMtpRequired: input.release.speculation.nativeMtp,
+    ...(checkedDeclared ? { declaredArchitectures: summarizeDeclared(input.declaredArchitectures) } : {}),
     supported: reasons.length === 0 && selectedArchitecture !== null,
     reasons,
     evidence,
@@ -406,6 +611,9 @@ export function renderModelRuntimeCompatibilityMarkdown(
     `- Compatibility-critical checkout sources clean: ${report.checkoutSourceClean ? "yes" : "no"}`,
     `- Official architecture: ${report.selectedArchitecture === null ? "unsupported/ambiguous" : `\`${report.selectedArchitecture}\``}`,
     `- Native MTP required: ${report.nativeMtpRequired ? "yes" : "no"}`,
+    ...("declaredArchitectures" in report
+      ? [`- Archived top-level architectures (config.json): \`${JSON.stringify(report.declaredArchitectures)}\``]
+      : []),
     "",
     "## Decision reasons",
     "",

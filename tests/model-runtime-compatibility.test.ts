@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
 
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { archivedTopLevelArchitectures } from "../scripts/check-model-runtime-compatibility.js";
+import {
+  buildReleaseArchive,
+  writeReleaseArchive,
+  type HuggingFaceModelMetadata,
+} from "../src/homeserver/model-release-ingestion.js";
 import {
   buildSupport,
   FAMILIES,
@@ -176,15 +186,17 @@ describe("inspectModelRuntimeCompatibility", () => {
 });
 
 describe("architecture family table", () => {
-  it("keeps the reviewed Qwen3.5 and Qwen 4 source surface explicit", () => {
+  it("keeps the reviewed Qwen3.5, Qwen 4 and LFM3 source surface explicit", () => {
     expect(runtimeCompatibilitySourcePaths()).toEqual([
       "common/speculative.cpp",
       "conversion/__init__.py",
+      "conversion/lfm3.py",
       "conversion/qwen.py",
       "conversion/qwen4exp.py",
       "gguf-py/gguf/constants.py",
       "src/llama-arch.cpp",
       "src/llama-model.cpp",
+      "src/models/lfm3.cpp",
       "src/models/qwen35.cpp",
       "src/models/qwen35moe.cpp",
       "src/models/qwen4exp.cpp",
@@ -198,6 +210,7 @@ describe("architecture family table", () => {
       "Qwen4MoeForCausalLM",
       "Qwen4ForConditionalGeneration",
       "Qwen4ForCausalLM",
+      "Lfm3ForCausalLM",
     ]);
   });
 
@@ -893,5 +906,322 @@ describe("architecture family table", () => {
     const support = buildSupport([FAMILIES[0]!]).get("Qwen3_5ForConditionalGeneration")!;
     const speculative = support.mtpRequirements.find((item) => item.path === "common/speculative.cpp")!;
     expect(speculative.tokenGroups).toEqual([["qwen35", "MTP", "common_speculative_impl_draft_mtp"]]);
+  });
+});
+
+describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
+  // Token shapes copied from llama.cpp 74e7f44650e264c311e777cd894e24f9847dc050.
+  function lfm3Sources(): Record<string, string> {
+    return {
+      "conversion/__init__.py": textMap(`    "Lfm3D1Model": "lfm3",\n    "Lfm3ForCausalLM": "lfm3",\n`),
+      "conversion/lfm3.py":
+        `@ModelBase.register("Lfm3ForCausalLM", "Lfm3VlForConditionalGeneration", "Lfm3OmniForConditionalGeneration")\n` +
+        `class LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`,
+      "gguf-py/gguf/constants.py": `    LFM3             = auto()\n    MODEL_ARCH.LFM3:             "lfm3",\n`,
+      "src/llama-arch.cpp": `    { LLM_ARCH_LFM3,             "lfm3"             },\n`,
+      "src/llama-model.cpp": `        case LLM_ARCH_LFM3:\n            return new llama_model_lfm3(params);\n`,
+      "src/models/lfm3.cpp":
+        `void llama_model_lfm3::load_arch_hparams(llama_model_loader & ml) {}\n` +
+        `std::unique_ptr<llm_graph_context> llama_model_lfm3::build_arch_graph(const llm_graph_params & params) const {}\n`,
+    };
+  }
+
+  function lfm3Input(overrides: Partial<RuntimeCompatibilityInput> = {}): RuntimeCompatibilityInput {
+    return input({
+      release: {
+        schemaVersion: 1,
+        model: { id: "LiquidAI/LFM3-1.7B", revision: REVISION },
+        architecture: { architectures: ["Lfm3ForCausalLM"] },
+        speculation: { nativeMtp: false },
+        modality: { kind: "text" },
+      },
+      declaredArchitectures: ["Lfm3ForCausalLM"],
+      sources: lfm3Sources(),
+      ...overrides,
+    });
+  }
+
+  it("proves the text model without MTP evidence", () => {
+    const result = inspectModelRuntimeCompatibility(lfm3Input());
+    expect(result.reasons).toEqual([]);
+    expect(result.supported).toBe(true);
+    expect(result.selectedArchitecture).toBe("Lfm3ForCausalLM");
+    expect(result.evidence.map((item) => item.path)).toContain("src/models/lfm3.cpp");
+  });
+
+  it("fails closed on a runtime without the lfm3 model", () => {
+    const sources = lfm3Sources();
+    delete sources["src/models/lfm3.cpp"];
+    sources["src/llama-model.cpp"] = `        case LLM_ARCH_LFM2:\n            return new llama_model_lfm2(params);\n`;
+    const result = inspectModelRuntimeCompatibility(lfm3Input({ sources }));
+    expect(result.supported).toBe(false);
+  });
+
+  it("fails closed when a release claims native MTP the runtime cannot prove for lfm3", () => {
+    const base = lfm3Input();
+    const result = inspectModelRuntimeCompatibility(
+      lfm3Input({ release: { ...base.release, speculation: { nativeMtp: true } } })
+    );
+    expect(result.supported).toBe(false);
+  });
+
+  it("fails closed when the converter map entry is stale and the class no longer registers LFM3", () => {
+    for (const converter of [
+      `# @ModelBase.register("Lfm3ForCausalLM")\n@ModelBase.register("Lfm3VlForConditionalGeneration")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass OtherModel(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\n@ModelBase.register("Lfm3VlForConditionalGeneration")\nclass LFM3Model(TextModel):\n    pass\n`,
+      `    @ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`,
+      `@ModelBase.register(ARCH_NAMES)\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3  # Lfm3ForCausalLM\n`,
+      `"""\n@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n"""\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3  # Lfm3ForCausalLM\n`,
+      `@ModelBase.register("Lfm3" "ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3  # Lfm3ForCausalLM\n`,
+      `@ModelBase.register(f"Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`,
+    ]) {
+      const sources = lfm3Sources();
+      sources["conversion/lfm3.py"] = converter;
+      const result = inspectModelRuntimeCompatibility(lfm3Input({ sources }));
+      expect(result.supported).toBe(false);
+      expect(result.reasons.join("\n")).toMatch(/active @ModelBase.register\("Lfm3ForCausalLM"\) decorates class LFM3Model/);
+    }
+  });
+
+  it("fails closed when the registered class emits another GGUF architecture", () => {
+    for (const converter of [
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM2\n\n` +
+        `@ModelBase.register("Lfm3D1Model")\nclass LFM3D1Model(LFM3Model):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    """model_arch = gguf.MODEL_ARCH.LFM3"""\n` +
+        `    pass\n# MODEL_ARCH.LFM3\n`,
+      `@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n    model_arch = gguf.MODEL_ARCH.LFM2\n`,
+    ]) {
+      const sources = lfm3Sources();
+      sources["conversion/lfm3.py"] = converter;
+      const result = inspectModelRuntimeCompatibility(lfm3Input({ sources }));
+      expect(result.supported).toBe(false);
+      expect(result.reasons.join("\n")).toMatch(/class LFM3Model itself sets model_arch = gguf.MODEL_ARCH.LFM3/);
+    }
+  });
+
+  it("accepts a multi-line registration decorator", () => {
+    const sources = lfm3Sources();
+    sources["conversion/lfm3.py"] =
+      `@ModelBase.register(\n    "Lfm3ForCausalLM",\n    "Lfm3VlForConditionalGeneration",\n)\n@ModelBase.example("LiquidAI/LFM3-1.7B")\n` +
+      `class LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`;
+    expect(inspectModelRuntimeCompatibility(lfm3Input({ sources })).supported).toBe(true);
+  });
+
+  it("still proves registration when other code in the module uses complex f-strings", () => {
+    // Upstream conversion/lfm3.py @74e7f446 has f-strings with calls in their fields (opaque tokens).
+    const sources = lfm3Sources();
+    sources["conversion/lfm3.py"] =
+      `@ModelBase.register("Lfm3ForCausalLM", "Lfm3VlForConditionalGeneration")\nclass LFM3Model(TextModel):\n` +
+      `    model_arch = gguf.MODEL_ARCH.LFM3\n\n    def check(self):\n        logger.info(f"layers={len(self.hparams['layer_types'])}")\n`;
+    expect(inspectModelRuntimeCompatibility(lfm3Input({ sources })).supported).toBe(true);
+  });
+
+  it("never echoes non-identifier strings into reasons or the report", () => {
+    const input = lfm3Input();
+    input.declaredArchitectures = ["Lfm3ForCausalLM", "**bold** `x` [l](http://e)", "a b"];
+    const result = inspectModelRuntimeCompatibility(input);
+    expect(result.supported).toBe(false);
+    expect(result.declaredArchitectures).toEqual(["Lfm3ForCausalLM", "<invalid string>", "<invalid string>"]);
+    const markdown = renderModelRuntimeCompatibilityMarkdown(result);
+    expect(markdown).not.toMatch(/bold|http|`x`/);
+  });
+
+  it("summarises hostile architecture values without recursion", () => {
+    let deep: unknown = "x";
+    for (let depth = 0; depth < 100_000; depth++) deep = [deep];
+    const input = lfm3Input();
+    input.declaredArchitectures = ["Lfm3ForCausalLM", deep, { a: 1 }, null, 7, "y".repeat(1_000), ...Array(40).fill("z")];
+    const result = inspectModelRuntimeCompatibility(input);
+    expect(result.supported).toBe(false);
+    expect(result.declaredArchitectures).toEqual(
+      expect.arrayContaining(["Lfm3ForCausalLM", "<array>", "<object>", "<null>", "<number>", "<invalid string>", "<30 more>"])
+    );
+    expect(() => JSON.stringify(result)).not.toThrow();
+    expect(renderModelRuntimeCompatibilityMarkdown(result)).toContain("Archived top-level architectures");
+  });
+
+  it("fails closed when the release does not prove a text model", () => {
+    const base = lfm3Input();
+    for (const modality of [undefined, { kind: "multimodal" }, { kind: "unknown" }]) {
+      const release = { ...base.release, modality };
+      if (modality === undefined) delete release.modality;
+      const result = inspectModelRuntimeCompatibility(lfm3Input({ release }));
+      expect(result.supported).toBe(false);
+      expect(result.reasons.join("\n")).toMatch(/accepted only for a text release/);
+    }
+  });
+
+  it("fails closed without a reviewed top-level architecture", () => {
+    for (const declared of [
+      undefined,
+      null,
+      "Lfm3ForCausalLM",
+      [],
+      ["Lfm3D1Model"],
+      ["Lfm3ForCausalLM", "Lfm3AudioModel"],
+      ["Lfm3ForCausalLM", ""],
+      ["Lfm3ForCausalLM", 7],
+    ]) {
+      const input = lfm3Input();
+      if (declared === undefined) delete input.declaredArchitectures;
+      else input.declaredArchitectures = declared;
+      const result = inspectModelRuntimeCompatibility(input);
+      expect(result.supported).toBe(false);
+      expect(result.reasons.join("\n")).toMatch(/requires an archived top-level architecture list/);
+    }
+  });
+
+  describe("with releases produced by ingestion", () => {
+    const SHA = "f382538cba9c99c6706a608e91c567c7b530b751";
+    /** Ingest through buildReleaseArchive/writeReleaseArchive, then read it back like the CLI. */
+    function ingested(
+      metadata: Partial<HuggingFaceModelMetadata>,
+      config: Record<string, unknown>,
+      tamper?: (dir: string) => void,
+      swapRelease?: (release: RuntimeCompatibilityInput["release"]) => RuntimeCompatibilityInput["release"]
+    ) {
+      const root = mkdtempSync(join(tmpdir(), "lfm3-archive-"));
+      try {
+        const archive = buildReleaseArchive({
+          metadata: { id: "LiquidAI/LFM3-1.7B", sha: SHA, ...metadata },
+          sourceFiles: { "config.json": JSON.stringify(config, null, 2) },
+        });
+        writeReleaseArchive(root, archive);
+        const dir = join(root, archive.relativeDirectory);
+        tamper?.(dir);
+        const release = JSON.parse(archive.files["release.json"]!) as RuntimeCompatibilityInput["release"];
+        const declared = archivedTopLevelArchitectures(dir, swapRelease?.(release) ?? release);
+        const input = lfm3Input({ release: swapRelease?.(release) ?? release });
+        if (declared.present) input.declaredArchitectures = declared.value;
+        else delete input.declaredArchitectures;
+        return inspectModelRuntimeCompatibility(input);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    it("rejects malformed top-level entries that ingestion would filter out", () => {
+      for (const architectures of [["Lfm3ForCausalLM", ""], ["Lfm3ForCausalLM", null], "Lfm3ForCausalLM"]) {
+        const result = ingested(
+          { pipeline_tag: "text-generation", tags: ["lfm3", "text-generation"] },
+          { architectures, model_type: "lfm3" }
+        );
+        expect(result.supported).toBe(false);
+      }
+    });
+
+    it("fails closed when release.json describes another release than the archive", () => {
+      for (const swap of [
+        (r: RuntimeCompatibilityInput["release"]) => ({ ...r, model: { ...r.model, id: "LiquidAI/LFM3-Omni-2B" } }),
+        (r: RuntimeCompatibilityInput["release"]) => ({ ...r, model: { ...r.model, revision: "a".repeat(40) } }),
+      ]) {
+        const result = ingested(
+          { pipeline_tag: "text-generation", tags: ["lfm3", "text-generation"] },
+          { architectures: ["Lfm3ForCausalLM"], model_type: "lfm3" },
+          undefined,
+          swap
+        );
+        expect(result.supported).toBe(false);
+      }
+    });
+
+    it("hashes the raw config bytes, not a decoded copy", () => {
+      const result = ingested(
+        { pipeline_tag: "text-generation", tags: ["lfm3", "text-generation"] },
+        { architectures: ["Lfm3ForCausalLM"], model_type: "lfm3", note: "\uFFFD" },
+        (dir) => {
+          const path = join(dir, "config.json");
+          const bytes = readFileSync(path);
+          const at = bytes.indexOf(Buffer.from("\uFFFD", "utf8"));
+          // Replace U+FFFD (EF BF BD) by an invalid byte that a lossy decoder would also map to U+FFFD.
+          writeFileSync(path, Buffer.concat([bytes.subarray(0, at), Buffer.from([0xff]), bytes.subarray(at + 3)]));
+        }
+      );
+      expect(result.supported).toBe(false);
+    });
+
+    it("records the checked top-level list in the report", () => {
+      const result = ingested(
+        { pipeline_tag: "text-generation", tags: ["lfm3", "text-generation"] },
+        { architectures: ["Lfm3ForCausalLM"], model_type: "lfm3" }
+      );
+      expect(result.supported).toBe(true);
+      expect(result.declaredArchitectures).toEqual(["Lfm3ForCausalLM"]);
+      expect(renderModelRuntimeCompatibilityMarkdown(result)).toContain(
+        'Archived top-level architectures (config.json): `["Lfm3ForCausalLM"]`'
+      );
+    });
+
+    it("fails closed when the archived config does not match the manifest", () => {
+      const result = ingested(
+        { pipeline_tag: "text-generation", tags: ["lfm3", "text-generation"] },
+        { architectures: ["Lfm3ForCausalLM"], model_type: "lfm3" },
+        (dir) => writeFileSync(join(dir, "config.json"), JSON.stringify({ architectures: ["Lfm3ForCausalLM"], x: 1 }))
+      );
+      expect(result.supported).toBe(false);
+    });
+
+    it("passes the official text config (LiquidAI/LFM3-1.7B shape)", () => {
+      const result = ingested(
+        { pipeline_tag: "text-generation", tags: ["transformers", "lfm3", "text-generation"] },
+        { architectures: ["Lfm3ForCausalLM"], model_type: "lfm3", num_hidden_layers: 24, hidden_size: 2048 }
+      );
+      expect(result.reasons).toEqual([]);
+      expect(result.supported).toBe(true);
+    });
+
+    it("rejects a VL wrapper whose text_config names Lfm3ForCausalLM", () => {
+      const result = ingested(
+        { id: "LiquidAI/LFM3-VL-2B", pipeline_tag: "image-text-to-text", tags: ["lfm3"] },
+        {
+          architectures: ["Lfm3VlForConditionalGeneration"],
+          model_type: "lfm3_vl",
+          vision_config: { model_type: "siglip2" },
+          text_config: { architectures: ["Lfm3ForCausalLM"], model_type: "lfm3" },
+        }
+      );
+      expect(result.selectedArchitecture).toBe("Lfm3ForCausalLM");
+      expect(result.supported).toBe(false);
+    });
+
+    it.each(["Lfm3D1Model", "Lfm3AudioModel", "Lfm3AudioForConditionalGeneration"])(
+      "rejects a text-pipeline %s wrapper whose text_config names Lfm3ForCausalLM",
+      (wrapper) => {
+        const result = ingested(
+          { pipeline_tag: "text-generation", tags: ["lfm3", "text-generation"] },
+          {
+            architectures: [wrapper],
+            model_type: "lfm3",
+            text_config: { architectures: ["Lfm3ForCausalLM"], model_type: "lfm3" },
+          }
+        );
+        expect(result.selectedArchitecture).toBe("Lfm3ForCausalLM");
+        expect(result.supported).toBe(false);
+        expect(result.reasons.join("\n")).toMatch(/requires an archived top-level architecture list/);
+      }
+    );
+
+    it("rejects an Omni wrapper without a vision config", () => {
+      const result = ingested(
+        { id: "LiquidAI/LFM3-Omni-2B", pipeline_tag: "any-to-any", tags: ["lfm3"] },
+        {
+          architectures: ["Lfm3OmniForConditionalGeneration"],
+          model_type: "lfm3_omni",
+          audio_config: { model_type: "conformer" },
+          text_config: { architectures: ["Lfm3ForCausalLM"], model_type: "lfm3" },
+        }
+      );
+      expect(result.supported).toBe(false);
+    });
+  });
+
+  it("does not claim the unreviewed VL, Omni or decision variants", () => {
+    for (const architecture of ["Lfm3VlForConditionalGeneration", "Lfm3OmniForConditionalGeneration", "Lfm3D1Model"]) {
+      const base = lfm3Input();
+      const result = inspectModelRuntimeCompatibility(
+        lfm3Input({ release: { ...base.release, architecture: { architectures: [architecture] } } })
+      );
+      expect(result.supported).toBe(false);
+    }
   });
 });

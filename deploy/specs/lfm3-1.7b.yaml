@@ -1,0 +1,37 @@
+# LFM3-1.7B (LiquidAI/LFM3-1.7B, LFM Open License v1.0, released 2026-10-27). Requested by the owner
+# on 2026-12-12 (INFER-583). PLANNED: not promoted; the GPU canary has not run yet, so every serving
+# value below is provisional and must be replaced by the measured one before promotion.
+# Model: Lfm3ForCausalLM, 1.73B dense, "tri-hybrid" 24 layers (13 gated short convolutions,
+#   5 sliding-window attention layers with a 256-token window, 6 global attention layers, GQA 16/4,
+#   head_dim 128), 262,144-token max_position_embeddings, 16 languages, text only, no MTP head.
+# Artifact: LiquidAI/LFM3-1.7B-GGUF (vendor GGUF) revision cd0c74c575b5c416f3011b5b4c298077f26ca8c2
+#   (source model LiquidAI/LFM3-1.7B f382538cba9c99c6706a608e91c567c7b530b751), staged 2026-12-12
+#   and verified against its LFS SHA-256:
+#   LFM3-1.7B-Q8_0.gguf  1,846,238,496 bytes  sha256 8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6
+#   Q8_0 rather than Q4_K_M:
+#   the size difference is ~0.75 GB and a 1.7B model loses relatively more to 4-bit quantisation.
+# Runtime: the existing production llama.cpp 74e7f44650e264c311e777cd894e24f9847dc050 (installed for
+#   qwen4-35b-a3b). LFM3 support landed upstream in b11960 (v0.8.0), an ancestor of that commit;
+#   scripts/check-model-runtime-compatibility.ts reports PASS for Lfm3ForCausalLM (source level only).
+#   The runtime carries the LFM3 chat-template/tool-call detection (common/chat.cpp).
+# Serving (provisional): full 262,144 context. Only the 6 global-attention layers hold a full-length
+#   KV cache (~3 GiB at f16 for 256K by arithmetic), so f16 KV is kept. One slot like the rest of
+#   the roster. No reasoning flags: LFM3-1.7B is a non-thinking instruct model.
+# Vendor sampling recommendation (client side; the spec schema has no sampler fields):
+#   temperature 0.1, top_k 50, repeat penalty 1.1; math/science temperature 1.0, top_p 0.95, top_k 20.
+# /operator-resolve/ paths must be replaced with stable non-scratch operator paths kept in the
+# private operations tracker.
+key: lfm3-1.7b
+api: chat
+gguf: /operator-resolve/models/lfm3-1.7b/LFM3-1.7B-Q8_0.gguf
+runtime_bin: /operator-resolve/llama-runtime/releases/74e7f44650e264c311e777cd894e24f9847dc050/bin/llama-server
+ctx: 262144
+ngl: 999
+ubatch: 512
+np: 1
+jinja: true
+fa: on
+cache_ram_mib: 2048
+ctk: f16
+ctv: f16
+ttl: 1800
