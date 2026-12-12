@@ -85,6 +85,8 @@ describe("renderDiploma", () => {
     expect(html).toContain("https://inference.example.com/v1");
     expect(html).toContain("12 december 2027");
     expect(html).not.toContain('class="watermark"');
+    // QR quiet zone of four modules on every side (version 4 → 33 + 8 = 41).
+    expect(html).toContain('viewBox="0 0 41 41"');
   });
 });
 

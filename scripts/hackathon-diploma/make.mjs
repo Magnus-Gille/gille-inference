@@ -19,7 +19,7 @@
  * not already exist. It is never printed, logged, passed in argv or written anywhere else. Any
  * failure after the mint revokes the alias (bounded retries).
  */
-import { constants, existsSync, openSync, readFileSync, statSync, writeSync, closeSync } from "node:fs";
+import { constants, existsSync, openSync, readFileSync, statSync, writeFileSync, closeSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -93,7 +93,9 @@ function gatewayUrlFor(profile, configPath) {
 function writeNewPrivateFile(path, content) {
   const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
   try {
-    writeSync(fd, content);
+    // writeFileSync on a descriptor loops until every byte is written or throws, so a short
+    // write can never be reported as success (the caller revokes the key on a throw).
+    writeFileSync(fd, content);
   } finally {
     closeSync(fd);
   }

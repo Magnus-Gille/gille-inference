@@ -78,7 +78,7 @@ export function renderDiploma(o) {
   const expires = svDate(o.expiresAt);
   const millions = o.credits % 1_000_000 === 0 ? `${groupDigits(o.credits / 1_000_000)} miljoner` : groupDigits(o.credits);
 
-  const qr = qrSvg(o.key, { color: "#29271f", quiet: 2, label: "QR-kod med API-nyckeln" });
+  const qr = qrSvg(o.key, { color: "#29271f", quiet: 4, label: "QR-kod med API-nyckeln" });
   const e = escapeHtml;
 
   return `<!DOCTYPE html>
