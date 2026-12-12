@@ -107,21 +107,41 @@ function committedSource(
 
 /**
  * Read the raw top-level `architectures` of the archived `config.json` that release ingestion
- * writes beside `release.json`, after checking its SHA-256 against the archive's `manifest.json`.
+ * writes beside `release.json`, after checking that `manifest.json` names the same model and
+ * revision as `release.json` and that the raw config bytes match the manifest's SHA-256.
  * Any missing, unreadable, unparsable or unverified file is absence of evidence, never an error,
  * so families that do not need it keep working and families that do fail closed.
  */
-export function archivedTopLevelArchitectures(archiveDir: string): { present: boolean; value?: unknown } {
+export function archivedTopLevelArchitectures(
+  archiveDir: string,
+  release: { model?: { id?: unknown; revision?: unknown } }
+): { present: boolean; value?: unknown } {
   try {
-    const config = boundedRegularFile(join(archiveDir, "config.json"), MAX_RELEASE_BYTES);
+    const configPath = join(archiveDir, "config.json");
+    const info = lstatSync(configPath);
+    if (!info.isFile() || info.isSymbolicLink() || info.size > MAX_RELEASE_BYTES) return { present: false };
+    const configBytes = readFileSync(configPath);
     const manifest = JSON.parse(boundedRegularFile(join(archiveDir, "manifest.json"), MAX_RELEASE_BYTES)) as {
+      model?: unknown;
+      revision?: unknown;
       sourceFiles?: Record<string, { sha256?: unknown }>;
     };
-    const expected = manifest.sourceFiles?.["config.json"]?.sha256;
-    if (typeof expected !== "string" || createHash("sha256").update(config, "utf8").digest("hex") !== expected) {
+    // The manifest must describe the same immutable release as release.json, so a release copied
+    // next to another model's archive cannot borrow its config.
+    if (
+      typeof release.model?.id !== "string" ||
+      typeof release.model.revision !== "string" ||
+      manifest.model !== release.model.id ||
+      manifest.revision !== release.model.revision
+    ) {
       return { present: false };
     }
-    const parsed: unknown = JSON.parse(config);
+    // Hash the raw bytes before decoding, so the check covers the file exactly as archived.
+    const expected = manifest.sourceFiles?.["config.json"]?.sha256;
+    if (typeof expected !== "string" || createHash("sha256").update(configBytes).digest("hex") !== expected) {
+      return { present: false };
+    }
+    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(configBytes));
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return { present: false };
     return { present: true, value: (parsed as Record<string, unknown>)["architectures"] };
   } catch {
@@ -132,7 +152,7 @@ export function archivedTopLevelArchitectures(archiveDir: string): { present: bo
 export function collectRuntimeCompatibilityInput(args: CompatibilityArgs): RuntimeCompatibilityInput {
   const releasePath = resolve(args.releaseJson);
   const release = JSON.parse(boundedRegularFile(releasePath, MAX_RELEASE_BYTES)) as RuntimeCompatibilityInput["release"];
-  const declaredArchitectures = archivedTopLevelArchitectures(dirname(releasePath));
+  const declaredArchitectures = archivedTopLevelArchitectures(dirname(releasePath), release);
   const checkoutRoot = realpathSync(args.llamaDir);
   const checkoutRuntimeCommit = execFileSync("git", ["-C", checkoutRoot, "rev-parse", "HEAD"], {
     encoding: "utf8",

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -1002,7 +1002,8 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
     function ingested(
       metadata: Partial<HuggingFaceModelMetadata>,
       config: Record<string, unknown>,
-      tamper?: (dir: string) => void
+      tamper?: (dir: string) => void,
+      swapRelease?: (release: RuntimeCompatibilityInput["release"]) => RuntimeCompatibilityInput["release"]
     ) {
       const root = mkdtempSync(join(tmpdir(), "lfm3-archive-"));
       try {
@@ -1013,10 +1014,9 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
         writeReleaseArchive(root, archive);
         const dir = join(root, archive.relativeDirectory);
         tamper?.(dir);
-        const declared = archivedTopLevelArchitectures(dir);
-        const input = lfm3Input({
-          release: JSON.parse(archive.files["release.json"]!) as RuntimeCompatibilityInput["release"],
-        });
+        const release = JSON.parse(archive.files["release.json"]!) as RuntimeCompatibilityInput["release"];
+        const declared = archivedTopLevelArchitectures(dir, swapRelease?.(release) ?? release);
+        const input = lfm3Input({ release: swapRelease?.(release) ?? release });
         if (declared.present) input.declaredArchitectures = declared.value;
         else delete input.declaredArchitectures;
         return inspectModelRuntimeCompatibility(input);
@@ -1033,6 +1033,48 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
         );
         expect(result.supported).toBe(false);
       }
+    });
+
+    it("fails closed when release.json describes another release than the archive", () => {
+      for (const swap of [
+        (r: RuntimeCompatibilityInput["release"]) => ({ ...r, model: { ...r.model, id: "LiquidAI/LFM3-Omni-2B" } }),
+        (r: RuntimeCompatibilityInput["release"]) => ({ ...r, model: { ...r.model, revision: "a".repeat(40) } }),
+      ]) {
+        const result = ingested(
+          { pipeline_tag: "text-generation", tags: ["lfm3", "text-generation"] },
+          { architectures: ["Lfm3ForCausalLM"], model_type: "lfm3" },
+          undefined,
+          swap
+        );
+        expect(result.supported).toBe(false);
+      }
+    });
+
+    it("hashes the raw config bytes, not a decoded copy", () => {
+      const result = ingested(
+        { pipeline_tag: "text-generation", tags: ["lfm3", "text-generation"] },
+        { architectures: ["Lfm3ForCausalLM"], model_type: "lfm3", note: "\uFFFD" },
+        (dir) => {
+          const path = join(dir, "config.json");
+          const bytes = readFileSync(path);
+          const at = bytes.indexOf(Buffer.from("\uFFFD", "utf8"));
+          // Replace U+FFFD (EF BF BD) by an invalid byte that a lossy decoder would also map to U+FFFD.
+          writeFileSync(path, Buffer.concat([bytes.subarray(0, at), Buffer.from([0xff]), bytes.subarray(at + 3)]));
+        }
+      );
+      expect(result.supported).toBe(false);
+    });
+
+    it("records the checked top-level list in the report", () => {
+      const result = ingested(
+        { pipeline_tag: "text-generation", tags: ["lfm3", "text-generation"] },
+        { architectures: ["Lfm3ForCausalLM"], model_type: "lfm3" }
+      );
+      expect(result.supported).toBe(true);
+      expect(result.declaredArchitectures).toEqual(["Lfm3ForCausalLM"]);
+      expect(renderModelRuntimeCompatibilityMarkdown(result)).toContain(
+        'Archived top-level architectures (config.json): `["Lfm3ForCausalLM"]`'
+      );
     });
 
     it("fails closed when the archived config does not match the manifest", () => {

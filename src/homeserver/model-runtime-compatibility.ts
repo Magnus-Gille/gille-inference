@@ -46,6 +46,8 @@ export interface ModelRuntimeCompatibilityReport {
   checkoutSourceClean: boolean;
   selectedArchitecture: string | null;
   nativeMtpRequired: boolean;
+  /** Present only when the selected family checks the archived top-level architecture list. */
+  declaredArchitectures?: unknown;
   supported: boolean;
   reasons: string[];
   evidence: RuntimeCompatibilityEvidence[];
@@ -408,9 +410,11 @@ export function inspectModelRuntimeCompatibility(
   }
 
   let evidence: RuntimeCompatibilityEvidence[] = [];
+  let checkedDeclared = false;
   if (selectedArchitecture !== null) {
     const support = SUPPORT.get(selectedArchitecture)!;
     if (support.declaredArchitectures !== null) {
+      checkedDeclared = true;
       const declared: unknown = input.declaredArchitectures;
       const allowed = support.declaredArchitectures;
       const valid =
@@ -449,6 +453,7 @@ export function inspectModelRuntimeCompatibility(
     checkoutSourceClean: input.checkoutSourceClean,
     selectedArchitecture,
     nativeMtpRequired: input.release.speculation.nativeMtp,
+    ...(checkedDeclared ? { declaredArchitectures: input.declaredArchitectures ?? null } : {}),
     supported: reasons.length === 0 && selectedArchitecture !== null,
     reasons,
     evidence,
@@ -470,6 +475,9 @@ export function renderModelRuntimeCompatibilityMarkdown(
     `- Compatibility-critical checkout sources clean: ${report.checkoutSourceClean ? "yes" : "no"}`,
     `- Official architecture: ${report.selectedArchitecture === null ? "unsupported/ambiguous" : `\`${report.selectedArchitecture}\``}`,
     `- Native MTP required: ${report.nativeMtpRequired ? "yes" : "no"}`,
+    ...("declaredArchitectures" in report
+      ? [`- Archived top-level architectures (config.json): \`${(JSON.stringify(report.declaredArchitectures) ?? "null").slice(0, 200)}\``]
+      : []),
     "",
     "## Decision reasons",
     "",
