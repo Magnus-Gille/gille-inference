@@ -173,7 +173,7 @@ export function renderDiploma(o) {
 </style>
 </head>
 <body>
-<main class="sheet">
+<main class="sheet" data-gateway="${e(base)}">
   <header class="topline">
     <div class="brand"><span class="brand-star" aria-hidden="true">✳</span><span>GILLE / HACKATHON<small>Adventsupplagan · 2026</small></span></div>
     <div class="serial">Diplom<br><strong>Nº 01</strong> / 2026</div>

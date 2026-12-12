@@ -1,11 +1,11 @@
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { encodeQr, qrSvg } from "../scripts/hackathon-diploma/qr.mjs";
 import { PREVIEW_KEY, renderDiploma } from "../scripts/hackathon-diploma/diploma.mjs";
-import { KEY_ALIAS, KEY_POLICY, makeDiploma, mintArgs } from "../scripts/hackathon-diploma/make.mjs";
+import { KEY_ALIAS, KEY_POLICY, checkDiploma, makeDiploma, mintArgs, writeNewPrivateFile } from "../scripts/hackathon-diploma/make.mjs";
 
 const SECRET = "hs_guest_diploma-test-secret-never-print-0123456789";
 const tempDirs: string[] = [];
@@ -102,7 +102,7 @@ describe("handwritten winner", () => {
   it("mints without --name", async () => {
     const ws = workspace();
     const { run, calls } = fakeRun(() => ({ code: 0, stdout: `  ${SECRET}\n`, stderr: "" }));
-    const code = await makeDiploma(["--profile", "codex", "--out", ws.out], { run, configPath: ws.configPath, log: () => {} });
+    const code = await makeDiploma(["--profile", "codex", "--out", ws.out], { run, configPath: ws.configPath, log: () => {}, freshCheck: () => 0 });
     expect(code).toBe(0);
     expect(calls).toHaveLength(1);
     expect(readFileSync(ws.out, "utf8")).toContain("write-line");
@@ -124,10 +124,13 @@ describe("make diploma", () => {
   it("writes the key only into a new 0600 file", async () => {
     const ws = workspace();
     const lines: string[] = [];
+    const checked: string[] = [];
     const { run, calls } = fakeRun(() => ({ code: 0, stdout: `✓ minted guest key '${KEY_ALIAS}'\n\n  ${SECRET}\n\n`, stderr: "" }));
     const code = await makeDiploma(["--name", "Vinnare", "--project", "Bygget", "--profile", "codex", "--out", ws.out], {
       run, configPath: ws.configPath, log: (l: string) => lines.push(l), now: new Date("2026-12-12T15:00:00Z"),
+      freshCheck: (file: string) => { checked.push(file); return 0; },
     });
+    expect(checked).toEqual([ws.out]);
     expect(code).toBe(0);
     expect(calls).toHaveLength(1);
     expect(calls[0].command).toBe("ssh");
@@ -193,5 +196,66 @@ describe("make diploma", () => {
     expect(code).toBe(0);
     expect(calls).toHaveLength(0);
     expect(readFileSync(ws.out, "utf8")).toContain("EXEMPEL");
+  });
+});
+
+describe("writing the diploma", () => {
+  it("removes a partly written file when the write fails", () => {
+    const ws = workspace();
+    expect(() => writeNewPrivateFile(ws.out, { toString() { throw new Error("boom"); } } as unknown as string)).toThrow();
+    expect(existsSync(ws.out)).toBe(false);
+    writeNewPrivateFile(ws.out, "ok");
+    expect(readFileSync(ws.out, "utf8")).toBe("ok");
+    expect(() => writeNewPrivateFile(ws.out, "again")).toThrow();
+    expect(readFileSync(ws.out, "utf8")).toBe("ok");
+  });
+});
+
+describe("checking the printed key", () => {
+  function fakeFetch(responses: Record<string, { status: number; body: unknown }>) {
+    const seen: { url: string; auth: string | undefined; body?: string }[] = [];
+    const fetchImpl = async (url: string, init: { headers: Record<string, string>; body?: string }) => {
+      seen.push({ url, auth: init.headers.authorization, body: init.body });
+      const path = new URL(url).pathname;
+      const r = responses[path] ?? { status: 404, body: {} };
+      return { status: r.status, json: async () => r.body };
+    };
+    return { fetchImpl, seen };
+  }
+  const ok = {
+    "/v1/models": { status: 200, body: { data: [{ id: "big-model", owned_by: "home-gateway" }, { id: "qwen3-30b-instruct", owned_by: "home-gateway" }, { id: "whisper", owned_by: "x" }] } },
+    "/v1/chat/completions": { status: 200, body: { choices: [{ message: { content: "Ja" } }] } },
+    "/portal/me": { status: 200, body: { tier: "guest", scope: "inference", credits: { remaining: 99_999_000 } } },
+  };
+
+  it("reads key and URL from the file, sends the key only as a bearer and never logs it", async () => {
+    const ws = workspace();
+    writeFileSync(ws.out, renderDiploma({ ...base, key: SECRET }));
+    const { fetchImpl, seen } = fakeFetch(ok);
+    const lines: string[] = [];
+    const code = await checkDiploma(ws.out, { fetchImpl, log: (l: string) => lines.push(l) });
+    expect(code).toBe(0);
+    expect(seen.map((s) => new URL(s.url).pathname)).toEqual(["/v1/models", "/v1/chat/completions", "/portal/me"]);
+    expect(seen.every((s) => s.url.startsWith("https://inference.example.com/") && s.auth === `Bearer ${SECRET}`)).toBe(true);
+    expect(seen.some((s) => s.url.includes(SECRET) || (s.body ?? "").includes(SECRET))).toBe(false);
+    expect(JSON.parse(seen[1].body!).model).toBe("qwen3-30b-instruct");
+    expect(lines.join("\n")).not.toContain("hs_guest_");
+  });
+
+  it("fails when the key does not have guest/inference authority or the chat call fails", async () => {
+    const ws = workspace();
+    writeFileSync(ws.out, renderDiploma({ ...base, key: SECRET }));
+    const wrong = fakeFetch({ ...ok, "/portal/me": { status: 200, body: { tier: "owner", scope: "agent" } } });
+    expect(await checkDiploma(ws.out, { fetchImpl: wrong.fetchImpl, log: () => {} })).toBe(1);
+    const down = fakeFetch({ ...ok, "/v1/chat/completions": { status: 503, body: { error: { code: "backend_unavailable" } } } });
+    expect(await checkDiploma(ws.out, { fetchImpl: down.fetchImpl, log: () => {} })).toBe(1);
+  });
+
+  it("reports a failed check after minting without revoking", async () => {
+    const ws = workspace();
+    const { run, calls } = fakeRun(() => ({ code: 0, stdout: `  ${SECRET}\n`, stderr: "" }));
+    const code = await makeDiploma(["--profile", "codex", "--out", ws.out], { run, configPath: ws.configPath, log: () => {}, freshCheck: () => 1 });
+    expect(code).toBe(3);
+    expect(calls.some((c) => c.args.includes("revoke"))).toBe(false);
   });
 });

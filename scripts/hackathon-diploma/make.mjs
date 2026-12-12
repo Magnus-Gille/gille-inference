@@ -5,6 +5,12 @@
  * Without --name the diploma gets a blank line to write the winner's name by hand (and, without
  * --project, one for the build too).
  *
+ * After writing the file it runs `--check` on it in a fresh child process with an empty
+ * environment (no m5 profile, Keychain helper or owner key): the key and base URL are read back from
+ * the printed file exactly as the winner would, and one GET /v1/models, one tiny chat completion
+ * and GET /portal/me go to the public gateway. Only ok/fail lines are printed, never the key.
+ * `npm run diploma -- --check <file>` repeats that check at any time.
+ *
  * USAGE (on the owner's Mac, in ~/repos/gille-inference, Tailscale up so `ssh m5` works)
  *   npm run diploma -- --preview [--name "Namn"] [--project "Bygge"] [--motivation "…"]
  *   npm run diploma -- [--name "Namn"] [--project "Bygge"] [--motivation "…"] --profile codex
@@ -22,7 +28,8 @@
  * not already exist. It is never printed, logged, passed in argv or written anywhere else. Any
  * failure after the mint revokes the alias (bounded retries).
  */
-import { constants, existsSync, openSync, readFileSync, statSync, writeFileSync, closeSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { constants, existsSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync, closeSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -57,7 +64,7 @@ const DEFAULT_OUT = join(homedir(), "Desktop", "diplom-hackathon-2026.html");
 const DEFAULT_PREVIEW_OUT = join(homedir(), "Desktop", "diplom-hackathon-2026-EXEMPEL.html");
 
 export function parseArgs(argv) {
-  const known = new Set(["name", "project", "motivation", "profile", "m5-host", "out", "preview"]);
+  const known = new Set(["name", "project", "motivation", "profile", "m5-host", "out", "preview", "check", "model"]);
   const out = { preview: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -70,6 +77,7 @@ export function parseArgs(argv) {
     out[key] = value;
     i++;
   }
+  if (out.check) return out;
   if (!out.preview && !out.profile) throw new Error("--profile krävs (m5-profilen vars publicGatewayUrl skrivs på diplomet)");
   return out;
 }
@@ -92,15 +100,103 @@ function gatewayUrlFor(profile, configPath) {
 }
 
 /** Write `content` to a new file only (O_EXCL), mode 0600. */
-function writeNewPrivateFile(path, content) {
+export function writeNewPrivateFile(path, content) {
   const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
   try {
     // writeFileSync on a descriptor loops until every byte is written or throws, so a short
     // write can never be reported as success (the caller revokes the key on a throw).
     writeFileSync(fd, content);
-  } finally {
     closeSync(fd);
+  } catch (error) {
+    // A partial file may already hold the key: remove it before the caller revokes.
+    try { closeSync(fd); } catch { /* already closed */ }
+    try { unlinkSync(path); } catch { /* best effort; the caller still revokes */ }
+    throw error;
   }
+}
+
+const PREFERRED_CHECK_MODELS = ["qwen3-30b-instruct", "gpt-oss-120b"];
+
+/**
+ * Use the printed diploma like the winner will: read the key and base URL back from the file and
+ * call the public gateway. Prints status lines only; the key never leaves the Authorization header.
+ */
+export async function checkDiploma(file, { fetchImpl = globalThis.fetch, log = (l) => console.log(l), model, timeoutMs = 180_000 } = {}) {
+  let html;
+  try {
+    html = readFileSync(file, "utf8");
+  } catch {
+    log(`FEL: kunde inte läsa ${file}`);
+    return 1;
+  }
+  const keys = [...new Set(html.match(GUEST_KEY) ?? [])];
+  const gw = /data-gateway="([^"]+)"/.exec(html);
+  if (keys.length !== 1 || !gw) {
+    log("FEL: filen innehåller inte exakt en nyckel och en bas-URL");
+    return 1;
+  }
+  const base = gw[1].replace(/&amp;/g, "&");
+  if (!/^https:\/\/[^\s"<>]+$/.test(base)) {
+    log("FEL: bas-URL:en i filen är inte en https-adress");
+    return 1;
+  }
+  const headers = { authorization: `Bearer ${keys[0]}` };
+  keys.length = 0;
+  const call = async (path, init = {}) => {
+    const res = await fetchImpl(`${base}${path}`, { ...init, headers: { ...headers, ...(init.headers ?? {}) }, signal: AbortSignal.timeout(timeoutMs) });
+    let body = null;
+    try { body = await res.json(); } catch { body = null; }
+    return { status: res.status, body };
+  };
+  let failed = false;
+  try {
+    const models = await call("/v1/models");
+    const ids = Array.isArray(models.body?.data)
+      ? models.body.data.filter((m) => m?.owned_by === "home-gateway" && typeof m.id === "string").map((m) => m.id)
+      : [];
+    if (models.status !== 200 || ids.length === 0) {
+      log(`✗ GET /v1/models: HTTP ${models.status}`);
+      return 1;
+    }
+    log(`✓ GET /v1/models: ${ids.length} modeller`);
+    const chosen = model ?? PREFERRED_CHECK_MODELS.find((id) => ids.includes(id)) ?? ids[0];
+    const chat = await call("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: chosen, max_tokens: 16, messages: [{ role: "user", content: "Svara med ett ord: fungerar nyckeln?" }] }),
+    });
+    const text = chat.body?.choices?.[0]?.message?.content;
+    if (chat.status === 200 && (typeof text === "string" || chat.body?.choices?.[0]?.message?.reasoning_content !== undefined)) {
+      log(`✓ POST /v1/chat/completions (${chosen}): svar mottaget`);
+    } else {
+      failed = true;
+      const code = typeof chat.body?.error?.code === "string" ? ` ${chat.body.error.code}` : "";
+      log(`✗ POST /v1/chat/completions (${chosen}): HTTP ${chat.status}${code}`);
+    }
+    const me = await call("/portal/me");
+    const remaining = me.body?.credits?.remaining;
+    if (me.status === 200 && me.body?.tier === "guest" && me.body?.scope === "inference") {
+      log(`✓ GET /portal/me: guest/inference${typeof remaining === "number" ? `, ${remaining.toLocaleString("sv-SE")} tokens kvar` : ""}`);
+    } else {
+      failed = true;
+      log(`✗ GET /portal/me: HTTP ${me.status}${me.status === 200 ? " (fel behörighet på nyckeln)" : ""}`);
+    }
+  } catch (error) {
+    log(`✗ nätverksfel mot gatewayen (${error instanceof Error ? error.name : "okänt"})`);
+    return 1;
+  }
+  return failed ? 1 : 0;
+}
+
+/** Run --check in a fresh child process with an empty environment, as an outside user would. */
+function checkInFreshProcess(file, model) {
+  const args = [fileURLToPath(import.meta.url), "--check", file, ...(model ? ["--model", model] : [])];
+  const result = spawnSync(process.execPath, args, {
+    env: { PATH: "/usr/bin:/bin", HOME: "/nonexistent", LANG: process.env.LANG ?? "sv_SE.UTF-8" },
+    stdio: ["ignore", "inherit", "inherit"],
+    timeout: 300_000,
+  });
+  return result.status ?? 1;
 }
 
 /**
@@ -117,6 +213,7 @@ export async function makeDiploma(argv, deps = {}) {
   let args;
   try {
     args = parseArgs(argv);
+    if (args.check) return await (deps.check ?? checkDiploma)(resolve(expandHome(args.check)), { log, model: args.model });
   } catch (error) {
     log(`FEL: ${error.message}`);
     log('Användning: npm run diploma -- [--name "Namn"] [--project "Bygge"] [--motivation "…"] --profile <m5-profil> [--m5-host m5] [--out fil.html] [--preview]');
@@ -191,10 +288,19 @@ export async function makeDiploma(argv, deps = {}) {
   log(`✓ Nyckeln '${KEY_ALIAS}' är präglad: ${KEY_POLICY.credits.toLocaleString("sv-SE")} tokens, giltig till ${expiresAt.slice(0, 10)}.`);
   log(`✓ Diplomet (med nyckeln, bara läsbart för dig): ${out}`);
   log("");
+  log("Provar nyckeln som vinnaren kommer att göra (ny process, utan dina inställningar, mot den publika adressen) …");
+  const checked = (deps.freshCheck ?? checkInFreshProcess)(out, args.model);
+  if (checked === 0) {
+    log("✓ Nyckeln fungerar.");
+  } else {
+    log("✗ Provet misslyckades. Nyckeln är kvar och diplomet är skrivet; kör provet igen med:");
+    log(`  npm run diploma -- --check "${out}"`);
+  }
+  log("");
   log("Skriv ut: öppna filen i Safari eller Chrome → Skriv ut → A4, marginaler Inga, slå på bakgrundsgrafik.");
   log(`När det är utskrivet: rm "${out}"`);
   log(`Återkalla vid behov (på M5:an): keys revoke --alias ${KEY_ALIAS}`);
-  return 0;
+  return checked === 0 ? 0 : 3;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
