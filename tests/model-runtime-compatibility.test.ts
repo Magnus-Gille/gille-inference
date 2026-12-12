@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { inspectModelRelease, type HuggingFaceModelMetadata } from "../src/homeserver/model-release-ingestion.js";
 import {
   buildSupport,
   FAMILIES,
@@ -923,6 +924,7 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
         model: { id: "LiquidAI/LFM3-1.7B", revision: REVISION },
         architecture: { architectures: ["Lfm3ForCausalLM"] },
         speculation: { nativeMtp: false },
+        modality: { kind: "text" },
       },
       sources: lfm3Sources(),
       ...overrides,
@@ -951,6 +953,68 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
       lfm3Input({ release: { ...base.release, speculation: { nativeMtp: true } } })
     );
     expect(result.supported).toBe(false);
+  });
+
+  it("fails closed when the release does not prove a text model", () => {
+    const base = lfm3Input();
+    for (const modality of [undefined, { kind: "multimodal" }, { kind: "unknown" }]) {
+      const release = { ...base.release, modality };
+      if (modality === undefined) delete release.modality;
+      const result = inspectModelRuntimeCompatibility(lfm3Input({ release }));
+      expect(result.supported).toBe(false);
+      expect(result.reasons.join("\n")).toMatch(/accepted only for a text release/);
+    }
+  });
+
+  describe("with releases produced by ingestion", () => {
+    const SHA = "f382538cba9c99c6706a608e91c567c7b530b751";
+    function ingested(metadata: Partial<HuggingFaceModelMetadata>, config: Record<string, unknown>) {
+      const inspection = inspectModelRelease({
+        metadata: { id: "LiquidAI/LFM3-1.7B", sha: SHA, ...metadata },
+        config: config as never,
+        tokenizerConfig: null,
+        generationConfig: null,
+      });
+      return inspectModelRuntimeCompatibility(
+        lfm3Input({ release: JSON.parse(JSON.stringify(inspection)) as RuntimeCompatibilityInput["release"] })
+      );
+    }
+
+    it("passes the official text config (LiquidAI/LFM3-1.7B shape)", () => {
+      const result = ingested(
+        { pipeline_tag: "text-generation", tags: ["transformers", "lfm3", "text-generation"] },
+        { architectures: ["Lfm3ForCausalLM"], model_type: "lfm3", num_hidden_layers: 24, hidden_size: 2048 }
+      );
+      expect(result.reasons).toEqual([]);
+      expect(result.supported).toBe(true);
+    });
+
+    it("rejects a VL wrapper whose text_config names Lfm3ForCausalLM", () => {
+      const result = ingested(
+        { id: "LiquidAI/LFM3-VL-2B", pipeline_tag: "image-text-to-text", tags: ["lfm3"] },
+        {
+          architectures: ["Lfm3VlForConditionalGeneration"],
+          model_type: "lfm3_vl",
+          vision_config: { model_type: "siglip2" },
+          text_config: { architectures: ["Lfm3ForCausalLM"], model_type: "lfm3" },
+        }
+      );
+      expect(result.selectedArchitecture).toBe("Lfm3ForCausalLM");
+      expect(result.supported).toBe(false);
+    });
+
+    it("rejects an Omni wrapper without a vision config", () => {
+      const result = ingested(
+        { id: "LiquidAI/LFM3-Omni-2B", pipeline_tag: "any-to-any", tags: ["lfm3"] },
+        {
+          architectures: ["Lfm3OmniForConditionalGeneration"],
+          model_type: "lfm3_omni",
+          audio_config: { model_type: "conformer" },
+          text_config: { architectures: ["Lfm3ForCausalLM"], model_type: "lfm3" },
+        }
+      );
+      expect(result.supported).toBe(false);
+    });
   });
 
   it("does not claim the unreviewed VL, Omni or decision variants", () => {

@@ -7,6 +7,8 @@ interface ArchivedReleaseInspection {
   model: { id: string; revision: string };
   architecture: { architectures: string[] };
   speculation: { nativeMtp: boolean };
+  /** Written by release ingestion; required only for families with `requireTextModality`. */
+  modality?: { kind: string };
 }
 
 export interface RuntimeCompatibilityInput {
@@ -70,6 +72,7 @@ interface SourceRequirement {
 interface ArchitectureSupport {
   requirements: SourceRequirement[];
   mtpRequirements: SourceRequirement[];
+  requireTextModality: boolean;
 }
 
 const COMMIT_RE = /^[a-f0-9]{40}$/;
@@ -104,6 +107,13 @@ export interface ArchitectureFamily {
   mtpSpeculativeTokens?: readonly string[];
   /** Extra structural checks on `common/speculative.cpp` for the same arch-generic MTP case. */
   mtpSpeculativePatterns?: readonly SourcePattern[];
+  /**
+   * Only a release that ingestion classified as text (`modality.kind === "text"`) passes. Set it
+   * for a text class that multimodal wrappers also name in `text_config.architectures`: release
+   * ingestion archives that nested class, so the architecture alone cannot tell the plain text
+   * model from an unreviewed wrapper. A missing or other modality fails closed.
+   */
+  requireTextModality?: boolean;
 }
 
 /**
@@ -192,6 +202,7 @@ function requirements(architecture: string, family: ArchitectureFamily): Archite
         ],
       },
     ],
+    requireTextModality: family.requireTextModality === true,
     mtpRequirements: [
       {
         path: modelFile,
@@ -259,6 +270,8 @@ export const FAMILIES: readonly ArchitectureFamily[] = [
     converterFile: "conversion/lfm3.py",
     runtimeClass: "llama_model_lfm3",
     modelFile: "src/models/lfm3.cpp",
+    // The VL and Omni wrappers name Lfm3ForCausalLM/Lfm3D1Model in text_config.architectures.
+    requireTextModality: true,
   },
 ];
 
@@ -378,6 +391,11 @@ export function inspectModelRuntimeCompatibility(
   let evidence: RuntimeCompatibilityEvidence[] = [];
   if (selectedArchitecture !== null) {
     const support = SUPPORT.get(selectedArchitecture)!;
+    if (support.requireTextModality && input.release.modality?.kind !== "text") {
+      reasons.push(
+        `${selectedArchitecture} is accepted only for a text release; release modality is ${input.release.modality?.kind ?? "missing"}`
+      );
+    }
     const required = input.release.speculation.nativeMtp
       ? [...support.requirements, ...support.mtpRequirements]
       : support.requirements;

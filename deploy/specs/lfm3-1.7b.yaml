@@ -4,8 +4,11 @@
 # Model: Lfm3ForCausalLM, 1.73B dense, "tri-hybrid" 24 layers (13 gated short convolutions,
 #   5 sliding-window attention layers with a 256-token window, 6 global attention layers, GQA 16/4,
 #   head_dim 128), 262,144-token max_position_embeddings, 16 languages, text only, no MTP head.
-# Artifact: LiquidAI/LFM3-1.7B-GGUF (vendor GGUF). Pin the immutable revision and the LFS SHA-256 at
-#   staging time; expected file LFM3-1.7B-Q8_0.gguf, 1,846,238,496 bytes. Q8_0 rather than Q4_K_M:
+# Artifact: LiquidAI/LFM3-1.7B-GGUF (vendor GGUF) revision cd0c74c575b5c416f3011b5b4c298077f26ca8c2
+#   (source model LiquidAI/LFM3-1.7B f382538cba9c99c6706a608e91c567c7b530b751), staged 2026-12-12
+#   and verified against its LFS SHA-256:
+#   LFM3-1.7B-Q8_0.gguf  1,846,238,496 bytes  sha256 8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6
+#   Q8_0 rather than Q4_K_M:
 #   the size difference is ~0.75 GB and a 1.7B model loses relatively more to 4-bit quantisation.
 # Runtime: the existing production llama.cpp 74e7f44650e264c311e777cd894e24f9847dc050 (installed for
 #   qwen4-35b-a3b). LFM3 support landed upstream in b11960 (v0.8.0), an ancestor of that commit;
