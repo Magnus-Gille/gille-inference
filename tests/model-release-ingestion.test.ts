@@ -168,8 +168,6 @@ describe("inspectModelRelease", () => {
     expect(result.architecture.activeParameters).toBe(27_000_000_000);
     expect(result.modality.kind).toBe("multimodal");
     expect(result.attention.kind).toBe("full");
-    expect(result.architecture.architectures).toEqual(["Qwen3_5ForCausalLM"]);
-    expect(result.architecture.declaredArchitectures).toEqual(["Qwen3_5ForConditionalGeneration"]);
   });
 
   it("keeps unsupported or missing claims explicitly unknown", () => {

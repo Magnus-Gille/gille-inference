@@ -1,7 +1,7 @@
 #!/usr/bin/env tsx
 /** Prove source-level converter/runtime support for an archived model release and pinned llama.cpp checkout. */
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   lstatSync,
   mkdirSync,
@@ -105,8 +105,34 @@ function committedSource(
   }
 }
 
+/**
+ * Read the raw top-level `architectures` of the archived `config.json` that release ingestion
+ * writes beside `release.json`, after checking its SHA-256 against the archive's `manifest.json`.
+ * Any missing, unreadable, unparsable or unverified file is absence of evidence, never an error,
+ * so families that do not need it keep working and families that do fail closed.
+ */
+export function archivedTopLevelArchitectures(archiveDir: string): { present: boolean; value?: unknown } {
+  try {
+    const config = boundedRegularFile(join(archiveDir, "config.json"), MAX_RELEASE_BYTES);
+    const manifest = JSON.parse(boundedRegularFile(join(archiveDir, "manifest.json"), MAX_RELEASE_BYTES)) as {
+      sourceFiles?: Record<string, { sha256?: unknown }>;
+    };
+    const expected = manifest.sourceFiles?.["config.json"]?.sha256;
+    if (typeof expected !== "string" || createHash("sha256").update(config, "utf8").digest("hex") !== expected) {
+      return { present: false };
+    }
+    const parsed: unknown = JSON.parse(config);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return { present: false };
+    return { present: true, value: (parsed as Record<string, unknown>)["architectures"] };
+  } catch {
+    return { present: false };
+  }
+}
+
 export function collectRuntimeCompatibilityInput(args: CompatibilityArgs): RuntimeCompatibilityInput {
-  const release = JSON.parse(boundedRegularFile(resolve(args.releaseJson), MAX_RELEASE_BYTES)) as RuntimeCompatibilityInput["release"];
+  const releasePath = resolve(args.releaseJson);
+  const release = JSON.parse(boundedRegularFile(releasePath, MAX_RELEASE_BYTES)) as RuntimeCompatibilityInput["release"];
+  const declaredArchitectures = archivedTopLevelArchitectures(dirname(releasePath));
   const checkoutRoot = realpathSync(args.llamaDir);
   const checkoutRuntimeCommit = execFileSync("git", ["-C", checkoutRoot, "rev-parse", "HEAD"], {
     encoding: "utf8",
@@ -133,6 +159,7 @@ export function collectRuntimeCompatibilityInput(args: CompatibilityArgs): Runti
     ).trim().length === 0;
   return {
     release,
+    ...(declaredArchitectures.present ? { declaredArchitectures: declaredArchitectures.value } : {}),
     requestedRuntimeCommit: args.runtimeRevision,
     checkoutRuntimeCommit,
     checkoutSourceClean,

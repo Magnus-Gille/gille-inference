@@ -5,7 +5,7 @@ import { armConstructs, cppCaseArms, cppClassBodies, hasCall, lexCpp, pythonDict
 interface ArchivedReleaseInspection {
   schemaVersion: number;
   model: { id: string; revision: string };
-  architecture: { architectures: string[]; declaredArchitectures?: string[] };
+  architecture: { architectures: string[] };
   speculation: { nativeMtp: boolean };
   /** Written by release ingestion; required only for families with `requireTextModality`. */
   modality?: { kind: string };
@@ -13,6 +13,12 @@ interface ArchivedReleaseInspection {
 
 export interface RuntimeCompatibilityInput {
   release: ArchivedReleaseInspection;
+  /**
+   * The raw top-level `architectures` value of the archived `config.json` beside `release.json`
+   * (unvalidated; `undefined` when no archived config was read). Ingestion records only the nested
+   * `text_config` class in `release.json`, so families with `requireDeclaredArchitecture` need this.
+   */
+  declaredArchitectures?: unknown;
   requestedRuntimeCommit: string;
   checkoutRuntimeCommit: string;
   checkoutSourceClean: boolean;
@@ -117,11 +123,11 @@ export interface ArchitectureFamily {
    */
   requireTextModality?: boolean;
   /**
-   * Require the release's top-level `config.architectures` (`declaredArchitectures`, written by
-   * release ingestion) to be present, non-empty and drawn only from `architectures`. Set it for a
-   * family whose class other unreviewed wrappers nest in `text_config`: ingestion archives the
-   * nested class, so only the top-level list shows which model the release really is. A release
-   * without the field (older ingestion) fails closed.
+   * Require the archived config's raw top-level `architectures` (`declaredArchitectures` in the
+   * input) to be a non-empty array of strings drawn only from `architectures`. Set it for a family
+   * whose class other unreviewed wrappers nest in `text_config`: ingestion records the nested class,
+   * so only the top-level list shows which model the release really is. A missing archived config,
+   * or any malformed, empty or other entry, fails closed.
    */
   requireDeclaredArchitecture?: boolean;
 }
@@ -405,17 +411,16 @@ export function inspectModelRuntimeCompatibility(
   if (selectedArchitecture !== null) {
     const support = SUPPORT.get(selectedArchitecture)!;
     if (support.declaredArchitectures !== null) {
-      const declared = input.release.architecture.declaredArchitectures;
+      const declared: unknown = input.declaredArchitectures;
       const allowed = support.declaredArchitectures;
-      if (
-        !Array.isArray(declared) ||
-        declared.length === 0 ||
-        !declared.every((name) => typeof name === "string" && allowed.includes(name))
-      ) {
+      const valid =
+        Array.isArray(declared) &&
+        declared.length > 0 &&
+        declared.every((name: unknown) => typeof name === "string" && allowed.includes(name));
+      if (!valid) {
+        const shown = declared === undefined ? "no archived config" : JSON.stringify(declared) ?? String(declared);
         reasons.push(
-          `${selectedArchitecture} requires a top-level architecture in ${allowed.join(", ")}; release declares ${
-            Array.isArray(declared) && declared.length > 0 ? declared.join(", ") : "none"
-          }`
+          `${selectedArchitecture} requires an archived top-level architecture list drawn only from ${allowed.join(", ")}; found ${shown.slice(0, 200)}`
         );
       }
     }

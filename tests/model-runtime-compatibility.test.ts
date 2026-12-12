@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 
-import { inspectModelRelease, type HuggingFaceModelMetadata } from "../src/homeserver/model-release-ingestion.js";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { archivedTopLevelArchitectures } from "../scripts/check-model-runtime-compatibility.js";
+import {
+  buildReleaseArchive,
+  writeReleaseArchive,
+  type HuggingFaceModelMetadata,
+} from "../src/homeserver/model-release-ingestion.js";
 import {
   buildSupport,
   FAMILIES,
@@ -922,10 +931,11 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
       release: {
         schemaVersion: 1,
         model: { id: "LiquidAI/LFM3-1.7B", revision: REVISION },
-        architecture: { architectures: ["Lfm3ForCausalLM"], declaredArchitectures: ["Lfm3ForCausalLM"] },
+        architecture: { architectures: ["Lfm3ForCausalLM"] },
         speculation: { nativeMtp: false },
         modality: { kind: "text" },
       },
+      declaredArchitectures: ["Lfm3ForCausalLM"],
       sources: lfm3Sources(),
       ...overrides,
     });
@@ -967,31 +977,72 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
   });
 
   it("fails closed without a reviewed top-level architecture", () => {
-    const base = lfm3Input();
-    for (const declared of [undefined, [], ["Lfm3D1Model"], ["Lfm3ForCausalLM", "Lfm3AudioModel"]]) {
-      const architecture: { architectures: string[]; declaredArchitectures?: string[] } = {
-        architectures: ["Lfm3ForCausalLM"],
-      };
-      if (declared !== undefined) architecture.declaredArchitectures = declared;
-      const result = inspectModelRuntimeCompatibility(lfm3Input({ release: { ...base.release, architecture } }));
+    for (const declared of [
+      undefined,
+      null,
+      "Lfm3ForCausalLM",
+      [],
+      ["Lfm3D1Model"],
+      ["Lfm3ForCausalLM", "Lfm3AudioModel"],
+      ["Lfm3ForCausalLM", ""],
+      ["Lfm3ForCausalLM", 7],
+    ]) {
+      const input = lfm3Input();
+      if (declared === undefined) delete input.declaredArchitectures;
+      else input.declaredArchitectures = declared;
+      const result = inspectModelRuntimeCompatibility(input);
       expect(result.supported).toBe(false);
-      expect(result.reasons.join("\n")).toMatch(/requires a top-level architecture/);
+      expect(result.reasons.join("\n")).toMatch(/requires an archived top-level architecture list/);
     }
   });
 
   describe("with releases produced by ingestion", () => {
     const SHA = "f382538cba9c99c6706a608e91c567c7b530b751";
-    function ingested(metadata: Partial<HuggingFaceModelMetadata>, config: Record<string, unknown>) {
-      const inspection = inspectModelRelease({
-        metadata: { id: "LiquidAI/LFM3-1.7B", sha: SHA, ...metadata },
-        config: config as never,
-        tokenizerConfig: null,
-        generationConfig: null,
-      });
-      return inspectModelRuntimeCompatibility(
-        lfm3Input({ release: JSON.parse(JSON.stringify(inspection)) as RuntimeCompatibilityInput["release"] })
-      );
+    /** Ingest through buildReleaseArchive/writeReleaseArchive, then read it back like the CLI. */
+    function ingested(
+      metadata: Partial<HuggingFaceModelMetadata>,
+      config: Record<string, unknown>,
+      tamper?: (dir: string) => void
+    ) {
+      const root = mkdtempSync(join(tmpdir(), "lfm3-archive-"));
+      try {
+        const archive = buildReleaseArchive({
+          metadata: { id: "LiquidAI/LFM3-1.7B", sha: SHA, ...metadata },
+          sourceFiles: { "config.json": JSON.stringify(config, null, 2) },
+        });
+        writeReleaseArchive(root, archive);
+        const dir = join(root, archive.relativeDirectory);
+        tamper?.(dir);
+        const declared = archivedTopLevelArchitectures(dir);
+        const input = lfm3Input({
+          release: JSON.parse(archive.files["release.json"]!) as RuntimeCompatibilityInput["release"],
+        });
+        if (declared.present) input.declaredArchitectures = declared.value;
+        else delete input.declaredArchitectures;
+        return inspectModelRuntimeCompatibility(input);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
     }
+
+    it("rejects malformed top-level entries that ingestion would filter out", () => {
+      for (const architectures of [["Lfm3ForCausalLM", ""], ["Lfm3ForCausalLM", null], "Lfm3ForCausalLM"]) {
+        const result = ingested(
+          { pipeline_tag: "text-generation", tags: ["lfm3", "text-generation"] },
+          { architectures, model_type: "lfm3" }
+        );
+        expect(result.supported).toBe(false);
+      }
+    });
+
+    it("fails closed when the archived config does not match the manifest", () => {
+      const result = ingested(
+        { pipeline_tag: "text-generation", tags: ["lfm3", "text-generation"] },
+        { architectures: ["Lfm3ForCausalLM"], model_type: "lfm3" },
+        (dir) => writeFileSync(join(dir, "config.json"), JSON.stringify({ architectures: ["Lfm3ForCausalLM"], x: 1 }))
+      );
+      expect(result.supported).toBe(false);
+    });
 
     it("passes the official text config (LiquidAI/LFM3-1.7B shape)", () => {
       const result = ingested(
@@ -1029,7 +1080,7 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
         );
         expect(result.selectedArchitecture).toBe("Lfm3ForCausalLM");
         expect(result.supported).toBe(false);
-        expect(result.reasons.join("\n")).toMatch(/requires a top-level architecture/);
+        expect(result.reasons.join("\n")).toMatch(/requires an archived top-level architecture list/);
       }
     );
 
