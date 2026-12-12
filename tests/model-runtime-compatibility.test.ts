@@ -991,6 +991,15 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
     expect(inspectModelRuntimeCompatibility(lfm3Input({ sources })).supported).toBe(true);
   });
 
+  it("still proves registration when other code in the module uses complex f-strings", () => {
+    // Upstream conversion/lfm3.py @74e7f446 has f-strings with calls in their fields (opaque tokens).
+    const sources = lfm3Sources();
+    sources["conversion/lfm3.py"] =
+      `@ModelBase.register("Lfm3ForCausalLM", "Lfm3VlForConditionalGeneration")\nclass LFM3Model(TextModel):\n` +
+      `    model_arch = gguf.MODEL_ARCH.LFM3\n\n    def check(self):\n        logger.info(f"layers={len(self.hparams['layer_types'])}")\n`;
+    expect(inspectModelRuntimeCompatibility(lfm3Input({ sources })).supported).toBe(true);
+  });
+
   it("never echoes non-identifier strings into reasons or the report", () => {
     const input = lfm3Input();
     input.declaredArchitectures = ["Lfm3ForCausalLM", "**bold** `x` [l](http://e)", "a b"];

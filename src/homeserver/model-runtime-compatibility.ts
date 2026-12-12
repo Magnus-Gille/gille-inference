@@ -156,11 +156,12 @@ export interface ArchitectureFamily {
  * True when `source`, read as Python code tokens (comments and string literals, including
  * docstrings, are not code), has a module-scope `class <converterClass>` whose decorator stack
  * directly above it contains `@ModelBase.register("A", "B", ...)` with only plain string literals,
- * one of them `architecture`. Any other decorator form, or an opaque token, does not count.
+ * one of them `architecture`. Any other decorator form does not count.
  */
 export function converterRegistersClass(source: string, architecture: string, converterClass: string): boolean {
+  // Opaque f-/t-strings elsewhere in the module are still single string tokens; only the
+  // decorator arguments must be plain literals (an f-string has no `value`, so it never counts).
   const tokens = lexPython(source);
-  if (tokens.some((token) => token.opaque === true)) return false;
   const lines: Token[][] = [];
   let current: Token[] = [];
   for (const token of tokens) {
@@ -181,7 +182,7 @@ export function converterRegistersClass(source: string, architecture: string, co
     for (let index = 0; index < args.length; index++) {
       const token = args[index]!;
       if (index % 2 === 0) {
-        if (token.kind !== "str" || token.value === undefined) return false;
+        if (token.kind !== "str" || token.value === undefined || token.opaque === true) return false;
         values.push(token.value);
       } else if (token.text !== ",") return false;
     }
