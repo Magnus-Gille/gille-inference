@@ -971,6 +971,9 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
       `@ModelBase.register("Lfm3ForCausalLM")\nclass OtherModel(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n\n@ModelBase.register("Lfm3VlForConditionalGeneration")\nclass LFM3Model(TextModel):\n    pass\n`,
       `    @ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`,
       `@ModelBase.register(ARCH_NAMES)\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3  # Lfm3ForCausalLM\n`,
+      `"""\n@ModelBase.register("Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n"""\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3  # Lfm3ForCausalLM\n`,
+      `@ModelBase.register("Lfm3" "ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3  # Lfm3ForCausalLM\n`,
+      `@ModelBase.register(f"Lfm3ForCausalLM")\nclass LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`,
     ]) {
       const sources = lfm3Sources();
       sources["conversion/lfm3.py"] = converter;
@@ -978,6 +981,24 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
       expect(result.supported).toBe(false);
       expect(result.reasons.join("\n")).toMatch(/active @ModelBase.register\("Lfm3ForCausalLM"\) decorates class LFM3Model/);
     }
+  });
+
+  it("accepts a multi-line registration decorator", () => {
+    const sources = lfm3Sources();
+    sources["conversion/lfm3.py"] =
+      `@ModelBase.register(\n    "Lfm3ForCausalLM",\n    "Lfm3VlForConditionalGeneration",\n)\n@ModelBase.example("LiquidAI/LFM3-1.7B")\n` +
+      `class LFM3Model(TextModel):\n    model_arch = gguf.MODEL_ARCH.LFM3\n`;
+    expect(inspectModelRuntimeCompatibility(lfm3Input({ sources })).supported).toBe(true);
+  });
+
+  it("never echoes non-identifier strings into reasons or the report", () => {
+    const input = lfm3Input();
+    input.declaredArchitectures = ["Lfm3ForCausalLM", "**bold** `x` [l](http://e)", "a b"];
+    const result = inspectModelRuntimeCompatibility(input);
+    expect(result.supported).toBe(false);
+    expect(result.declaredArchitectures).toEqual(["Lfm3ForCausalLM", "<invalid string>", "<invalid string>"]);
+    const markdown = renderModelRuntimeCompatibilityMarkdown(result);
+    expect(markdown).not.toMatch(/bold|http|`x`/);
   });
 
   it("summarises hostile architecture values without recursion", () => {
@@ -988,7 +1009,7 @@ describe("LFM3 on the lfm3 runtime (INFER-583)", () => {
     const result = inspectModelRuntimeCompatibility(input);
     expect(result.supported).toBe(false);
     expect(result.declaredArchitectures).toEqual(
-      expect.arrayContaining(["Lfm3ForCausalLM", "<array>", "<object>", "<null>", "<number>", "y".repeat(120), "<30 more>"])
+      expect.arrayContaining(["Lfm3ForCausalLM", "<array>", "<object>", "<null>", "<number>", "<invalid string>", "<30 more>"])
     );
     expect(() => JSON.stringify(result)).not.toThrow();
     expect(renderModelRuntimeCompatibilityMarkdown(result)).toContain("Archived top-level architectures");

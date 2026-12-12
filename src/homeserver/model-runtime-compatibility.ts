@@ -1,6 +1,15 @@
 import { createHash } from "node:crypto";
 
-import { armConstructs, cppCaseArms, cppClassBodies, hasCall, lexCpp, pythonDictLiteralValue } from "./source-structure.js";
+import {
+  armConstructs,
+  cppCaseArms,
+  cppClassBodies,
+  hasCall,
+  lexCpp,
+  lexPython,
+  pythonDictLiteralValue,
+  type Token,
+} from "./source-structure.js";
 
 interface ArchivedReleaseInspection {
   schemaVersion: number;
@@ -144,25 +153,48 @@ export interface ArchitectureFamily {
 }
 
 /**
- * True when `source` has, at column 0, a decorator stack whose `@ModelBase.register(...)` call
- * lists `architecture` as a string literal and which decorates `class <converterClass>` directly.
- * Only single-line decorators are accepted (the upstream form); anything else fails closed.
+ * True when `source`, read as Python code tokens (comments and string literals, including
+ * docstrings, are not code), has a module-scope `class <converterClass>` whose decorator stack
+ * directly above it contains `@ModelBase.register("A", "B", ...)` with only plain string literals,
+ * one of them `architecture`. Any other decorator form, or an opaque token, does not count.
  */
 export function converterRegistersClass(source: string, architecture: string, converterClass: string): boolean {
-  const lines = source.split(/\r?\n/);
+  const tokens = lexPython(source);
+  if (tokens.some((token) => token.opaque === true)) return false;
+  const lines: Token[][] = [];
+  let current: Token[] = [];
+  for (const token of tokens) {
+    if (token.kind === "op" && token.text === "\n") {
+      if (current.length > 0) lines.push(current);
+      current = [];
+    } else current.push(token);
+  }
+  if (current.length > 0) lines.push(current);
+
+  const registers = (line: Token[]): boolean => {
+    const head = ["@", "ModelBase", ".", "register", "("];
+    if (line.length < head.length + 1 || line[0]!.col0 !== true) return false;
+    if (!head.every((text, index) => line[index]!.text === text)) return false;
+    if (line[line.length - 1]!.text !== ")") return false;
+    const args = line.slice(head.length, -1);
+    const values: string[] = [];
+    for (let index = 0; index < args.length; index++) {
+      const token = args[index]!;
+      if (index % 2 === 0) {
+        if (token.kind !== "str" || token.value === undefined) return false;
+        values.push(token.value);
+      } else if (token.text !== ",") return false;
+    }
+    return values.includes(architecture);
+  };
+
   for (let index = 0; index < lines.length; index++) {
-    const classMatch = /^class\s+([A-Za-z_][A-Za-z0-9_]*)\s*[(:]/.exec(lines[index]!);
-    if (classMatch?.[1] !== converterClass) continue;
+    const line = lines[index]!;
+    if (line[0]!.col0 !== true || line[0]!.text !== "class" || line[1]?.text !== converterClass) continue;
     for (let above = index - 1; above >= 0; above--) {
-      const line = lines[above]!;
-      if (!line.startsWith("@")) break;
-      const register = /^@ModelBase\.register\(([^()]*)\)\s*$/.exec(line);
-      if (register === null) continue;
-      const names = register[1]!.split(",").map((item) => item.trim()).filter((item) => item.length > 0);
-      if (names.every((item) => /^"[A-Za-z0-9_]+"$|^'[A-Za-z0-9_]+'$/.test(item)) &&
-          names.some((item) => item.slice(1, -1) === architecture)) {
-        return true;
-      }
+      const decorator = lines[above]!;
+      if (decorator[0]!.col0 !== true || decorator[0]!.text !== "@") break;
+      if (registers(decorator)) return true;
     }
   }
   return false;
@@ -414,7 +446,6 @@ function mergeEvidence(evidence: RuntimeCompatibilityEvidence[]): RuntimeCompati
 }
 
 const MAX_DECLARED_ENTRIES = 16;
-const MAX_DECLARED_CHARS = 120;
 
 /**
  * Bounded, non-recursive summary of an untrusted top-level `architectures` value: strings are kept
@@ -422,9 +453,13 @@ const MAX_DECLARED_CHARS = 120;
  * becomes a single type label. Safe to stringify whatever the config contains.
  */
 export function summarizeDeclared(value: unknown): string | string[] {
+  // Only identifier-shaped strings are echoed; anything else (Markdown, backticks, spaces) becomes
+  // a fixed label so reports can never render untrusted text.
   const label = (item: unknown): string =>
     typeof item === "string"
-      ? item.slice(0, MAX_DECLARED_CHARS)
+      ? /^[A-Za-z0-9_]{1,120}$/.test(item)
+        ? item
+        : "<invalid string>"
       : `<${item === null ? "null" : Array.isArray(item) ? "array" : typeof item}>`;
   if (value === undefined) return "<no archived config>";
   if (!Array.isArray(value)) return label(value);
