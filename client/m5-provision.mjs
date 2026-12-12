@@ -35,7 +35,7 @@ function assertProfile(profile) {
   }
 }
 
-function assertSshTarget(target) {
+export function assertSshTarget(target) {
   if (typeof target !== "string" || !SSH_TARGET.test(target)) {
     throw new M5ClientError("invalid_ssh_target", "--m5-host must be a simple SSH host or user@host value.");
   }
@@ -202,7 +202,7 @@ function onlyMintedKey(output) {
   return found[0];
 }
 
-async function liveKeyCommand(run, sshTarget, alias, args) {
+export async function liveKeyCommand(run, sshTarget, alias, args) {
   const result = await run(
     "ssh",
     ["-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", sshTarget, "sudo -n /bin/sh -s --", alias, ...args],
@@ -223,7 +223,7 @@ async function revokeBestEffort(run, sshTarget, alias) {
 
 const defaultWait = (delayMs) => new Promise((resolve) => setTimeout(resolve, delayMs));
 
-async function revokeWithRetries(run, sshTarget, alias, { wait = defaultWait } = {}) {
+export async function revokeWithRetries(run, sshTarget, alias, { wait = defaultWait } = {}) {
   for (let attempt = 0; attempt < REVOCATION_ATTEMPTS; attempt += 1) {
     if (await revokeBestEffort(run, sshTarget, alias)) return true;
     if (attempt < REVOCATION_ATTEMPTS - 1) {

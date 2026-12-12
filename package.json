@@ -38,7 +38,8 @@
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit && npm run typecheck:constitutional",
     "typecheck:constitutional": "tsc --noEmit -p tsconfig.constitutional.json",
-    "op": "tsx scripts/op.ts"
+    "op": "tsx scripts/op.ts",
+    "diploma": "node scripts/hackathon-diploma/make.mjs"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.13",

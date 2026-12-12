@@ -1,0 +1,28 @@
+# Hackathon winner's diploma (INFER-585)
+
+Prints the Adventshackathon 2026 winner's diploma with a customer key for the M5 gateway.
+
+The key is `guest` / `inference` with alias `hackathon-2026-vinnare`, a lifetime cap of
+100 000 000 tokens, at most 2 000 000 tokens per day, 30 requests per minute, one request at a
+time, and an expiry 365 days after minting. These values are fixed in `make.mjs` and the decision
+is recorded in INFER-585.
+
+Run on the owner's Mac from the repository root, with Tailscale up so `ssh m5` works:
+
+```bash
+# Example only: no key, "EXEMPEL" watermark, nothing on the M5 changes
+npm run diploma -- --preview --name "Förnamn Efternamn" --project "Byggets namn"
+
+# Mint the key and write the real diploma (refuses an existing --out file)
+npm run diploma -- --name "Förnamn Efternamn" --project "Byggets namn" --profile codex
+```
+
+`--profile` names the `m5` client profile whose `publicGatewayUrl` is printed as the base URL.
+`--m5-host` defaults to `m5`; `--out` defaults to `~/Desktop/diplom-hackathon-2026.html`.
+
+The key travels only from the mint command's stdout into that file (mode 0600). It is never
+printed. Print the file (A4, no margins, background graphics on) and delete it afterwards. If any
+step after the mint fails, the alias is revoked. If the alias already exists, nothing changes.
+
+Revoke on the M5 through the same path as `client/m5-provision.mjs`:
+`keys revoke --alias hackathon-2026-vinnare`.
