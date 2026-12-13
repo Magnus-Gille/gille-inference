@@ -1,0 +1,238 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+
+// Behavioural test of deploy/host-guard/install.sh (INFER-595). Root-only commands are stubs on
+// PATH; installed paths, account databases and the cgroup tree are relocated under a temp dir.
+const SCRIPT = resolve("deploy/host-guard/install.sh");
+
+const STUBS: Record<string, string> = {
+  systemctl: `#!/bin/bash
+echo "systemctl $*" >>"$STUB_STATE/log"
+case $1 in
+  is-active) [ -d "$CG/user.slice/\${3%.slice}.slice" ] && [ "\${3}" != "" ] && exit 0; exit 3 ;;
+  is-enabled) [ -f "$STUB_STATE/enabled" ] ;;
+  enable) touch "$STUB_STATE/enabled" ;;
+  disable) rm -f "$STUB_STATE/enabled" ;;
+  restart) nft -f "$M5_HOST_GUARD_PREFIX/etc/m5-host-guard/tailnet.nft" ;;
+  set-property)
+    u=$3; shift 3
+    for kv in "$@"; do
+      k=\${kv%%=*}; v=\${kv#*=}
+      case $v in infinity) v=max ;; *G) v=$(( \${v%G} * 1073741824 )) ;; esac
+      case $k in MemoryMax) f=memory.max ;; MemoryHigh) f=memory.high ;; MemorySwapMax) f=memory.swap.max ;; esac
+      echo "$v" >"$CG/user.slice/$u/$f"
+    done ;;
+esac
+exit 0
+`,
+  "systemd-run": '#!/bin/bash\necho "systemd-run $*" >>"$STUB_STATE/log"\n',
+  nft: `#!/bin/bash
+echo "nft $*" >>"$STUB_STATE/log"
+case "$*" in
+  "-c -f "*) grep -q 'table inet m5_host_guard' "$3" ;;
+  "-f "*) cp "$2" "$STUB_STATE/loaded" ;;
+  "list table inet m5_host_guard") [ -f "$STUB_STATE/loaded" ] ;;
+  "list chain inet m5_host_guard tailnet_in") [ -f "$STUB_STATE/loaded" ] && sed 's/counter drop/counter packets 0 bytes 0 drop/' "$STUB_STATE/loaded" ;;
+  "delete table inet m5_host_guard") rm -f "$STUB_STATE/loaded" ;;
+  *) exit 2 ;;
+esac
+`,
+  gpasswd: `#!/bin/bash
+echo "gpasswd $*" >>"$STUB_STATE/log"
+python3 - "$M5_HOST_GUARD_GROUP" "$@" <<'PY'
+import sys
+path, op, user, group = sys.argv[1:5]
+out = []
+for line in open(path):
+    f = line.rstrip("\\n").split(":")
+    if f[0] == group:
+        m = [x for x in f[3].split(",") if x and x != user]
+        if op == "-a": m.append(user)
+        f[3] = ",".join(m)
+    out.append(":".join(f))
+open(path, "w").write("\\n".join(out) + "\\n")
+PY
+`,
+  ip: `#!/bin/bash
+case "$*" in
+  "-o addr show dev tailscale0") echo "5: tailscale0    inet 100.76.72.59/32 scope global tailscale0" ;;
+  "link show tailscale0") exit 0 ;;
+  *) exit 1 ;;
+esac
+`,
+  ss: `#!/bin/bash
+cat <<'SS'
+tcp LISTEN 0 4096 100.76.72.59:8080 0.0.0.0:* users:(("node",pid=10,fd=20))
+tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))
+tcp LISTEN 0 512 100.76.72.59:18099 0.0.0.0:* users:(("llama-server",pid=99,fd=3))
+tcp LISTEN 0 512 127.0.0.1:8091 0.0.0.0:* users:(("llama-swap",pid=7,fd=3))
+tcp LISTEN 0 50 [::]:445 [::]:* users:(("smbd",pid=8,fd=3))
+SS
+`,
+};
+
+let dir: string;
+let env: Record<string, string>;
+
+function run(...args: string[]) {
+  return spawnSync("bash", [SCRIPT, ...args], { env, encoding: "utf8" });
+}
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "m5-host-guard-"));
+  const bin = join(dir, "bin");
+  const state = join(dir, "state");
+  const cg = join(dir, "cg");
+  mkdirSync(bin);
+  mkdirSync(state);
+  mkdirSync(join(dir, "run"), { recursive: true });
+  for (const [name, body] of Object.entries(STUBS)) {
+    writeFileSync(join(bin, name), body);
+    chmodSync(join(bin, name), 0o755);
+  }
+  mkdirSync(join(cg, "user.slice", "user-1000.slice"), { recursive: true });
+  writeFileSync(join(cg, "cgroup.controllers"), "memory\n");
+  writeFileSync(join(cg, "user.slice", "user-1000.slice", "memory.stat"), "anon 1073741824\nfile 9\n");
+  writeFileSync(join(cg, "user.slice", "user-1000.slice", "memory.max"), "max\n");
+  writeFileSync(join(dir, "passwd"), [
+    "root:x:0:0:root:/root:/bin/bash",
+    "gille-gateway:x:994:994::/var/lib/gille-gateway:/usr/sbin/nologin",
+    "magnus:x:1000:1000::/home/magnus:/bin/bash",
+    "krutrok:x:1002:1002::/home/krutrok:/bin/bash",
+    "svc:x:1003:1003::/nonexistent:/usr/sbin/nologin",
+    "nobody:x:65534:65534::/nonexistent:/bin/sh",
+  ].join("\n") + "\n");
+  writeFileSync(join(dir, "group"), "render:x:992:magnus\nvideo:x:44:magnus,gille-gateway\nusers:x:100:\n");
+  writeFileSync(join(dir, "login.defs"), "UID_MIN 1000\n");
+  env = {
+    PATH: `${bin}:${process.env.PATH}`,
+    STUB_STATE: state,
+    CG: cg,
+    M5_HOST_GUARD_PREFIX: dir,
+    M5_HOST_GUARD_PASSWD: join(dir, "passwd"),
+    M5_HOST_GUARD_GROUP: join(dir, "group"),
+    M5_HOST_GUARD_LOGIN_DEFS: join(dir, "login.defs"),
+    M5_HOST_GUARD_CGROUP: cg,
+  };
+});
+
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+describe("m5-host-guard (INFER-595)", () => {
+  it("plan is read-only and names what would be blocked", () => {
+    const r = run("plan");
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain("magnus (1000)");
+    expect(r.stdout).toContain("krutrok (1002)");
+    expect(r.stdout).not.toContain("gille-gateway (994)");
+    expect(r.stdout).not.toContain("svc (1003)");
+    expect(r.stdout).not.toContain("nobody");
+    expect(r.stdout).toContain("remove magnus from render");
+    expect(r.stdout).toMatch(/BLOCK +tcp 18099 100\.76\.72\.59 llama-server/);
+    expect(r.stdout).toMatch(/BLOCK +tcp 445 :: smbd/);
+    expect(r.stdout).toMatch(/keep +tcp 8080/);
+    expect(r.stdout).not.toContain("8091");
+    expect(existsSync(join(dir, "etc"))).toBe(false);
+    expect(existsSync(join(dir, "state", "log"))).toBe(false);
+  });
+
+  it("apply caps human slices, drops GPU groups, loads the tailnet allow-list and verifies", () => {
+    const r = run("apply");
+    expect(r.status, r.stderr + r.stdout).toBe(0);
+    expect(r.stdout).toContain("verified");
+    const dropin = readFileSync(join(dir, "etc/systemd/system/user-1000.slice.d/90-m5-host-guard.conf"), "utf8");
+    expect(dropin).toContain("MemoryMax=16G");
+    expect(dropin).toContain("MemoryHigh=12G");
+    expect(dropin).toContain("MemorySwapMax=0");
+    expect(existsSync(join(dir, "etc/systemd/system/user-1002.slice.d/90-m5-host-guard.conf"))).toBe(true);
+    expect(existsSync(join(dir, "etc/systemd/system/user-994.slice.d"))).toBe(false);
+    expect(readFileSync(join(env.CG, "user.slice/user-1000.slice/memory.max"), "utf8").trim()).toBe(String(16 * 2 ** 30));
+    expect(readFileSync(join(env.CG, "user.slice/user-1000.slice/memory.swap.max"), "utf8").trim()).toBe("0");
+    const group = readFileSync(join(dir, "group"), "utf8");
+    expect(group).toContain("render:x:992:\n");
+    expect(group).toContain("video:x:44:gille-gateway\n");
+    const nft = readFileSync(join(dir, "state/loaded"), "utf8");
+    expect(nft).toContain('iifname != "tailscale0" accept');
+    expect(nft).toContain("tcp dport { 22, 8080 } accept");
+    expect(nft).toContain("ct status dnat counter drop");
+    expect(nft).not.toContain("udp dport");
+    const unit = readFileSync(join(dir, "etc/systemd/system/m5-host-guard-net.service"), "utf8");
+    expect(unit).toContain("PartOf=nftables.service");
+    expect(existsSync(join(dir, "usr/local/sbin/m5-host-guard"))).toBe(true);
+    // Idempotent.
+    const again = run("apply");
+    expect(again.status, again.stderr).toBe(0);
+  });
+
+  it("refuses to cap a session that already holds more than the cap, changing nothing", () => {
+    writeFileSync(join(env.CG, "user.slice/user-1000.slice/memory.stat"), `anon ${20 * 2 ** 30}\n`);
+    const r = run("apply");
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("Nothing changed");
+    expect(existsSync(join(dir, "etc/systemd/system/user-1000.slice.d"))).toBe(false);
+    expect(readFileSync(join(dir, "group"), "utf8")).toContain("render:x:992:magnus");
+  });
+
+  it("always keeps ssh in the allow-list and rejects bad ports", () => {
+    env.ALLOW_TCP = "8080";
+    expect(run("render-nft").stdout).toContain("tcp dport { 22, 8080 } accept");
+    env.ALLOW_TCP = "8080 99999";
+    expect(run("render-nft").status).not.toBe(0);
+    env.ALLOW_TCP = "8080; flush ruleset";
+    expect(run("render-nft").status).not.toBe(0);
+  });
+
+  it("verify fails when the table is gone or a new human account appears", () => {
+    expect(run("apply").status).toBe(0);
+    rmSync(join(dir, "state/loaded"));
+    expect(run("verify").status).not.toBe(0);
+    expect(run("apply").status).toBe(0);
+    writeFileSync(join(dir, "passwd"), readFileSync(join(dir, "passwd"), "utf8") + "drone:x:1004:1004::/home/drone:/bin/bash\n");
+    const r = run("verify");
+    expect(r.status).not.toBe(0);
+    expect(r.stdout).toContain("drone (1004) has no cap");
+  });
+
+  it("lift removes the cap with a self-restoring timer; restore puts it back", () => {
+    expect(run("apply").status).toBe(0);
+    const l = run("lift", "90");
+    expect(l.status, l.stderr).toBe(0);
+    expect(readFileSync(join(env.CG, "user.slice/user-1000.slice/memory.max"), "utf8").trim()).toBe("max");
+    expect(existsSync(join(dir, "run/systemd/system/user-1000.slice.d/99-m5-host-guard-lift.conf"))).toBe(true);
+    expect(readFileSync(join(dir, "state/log"), "utf8")).toMatch(/systemd-run .*--on-active=90m .*m5-host-guard restore/);
+    expect(run("verify").stdout).toContain("LIFTED");
+    expect(run("lift", "500").status).not.toBe(0);
+    const r = run("restore");
+    expect(r.status, r.stderr).toBe(0);
+    expect(readFileSync(join(env.CG, "user.slice/user-1000.slice/memory.max"), "utf8").trim()).toBe(String(16 * 2 ** 30));
+    expect(existsSync(join(dir, "run/systemd/system/user-1000.slice.d/99-m5-host-guard-lift.conf"))).toBe(false);
+  });
+
+  it("rollback removes everything and restores GPU group membership", () => {
+    expect(run("apply").status).toBe(0);
+    const r = run("rollback");
+    expect(r.status, r.stderr).toBe(0);
+    expect(existsSync(join(dir, "etc/systemd/system/user-1000.slice.d/90-m5-host-guard.conf"))).toBe(false);
+    expect(existsSync(join(dir, "etc/systemd/system/m5-host-guard-net.service"))).toBe(false);
+    expect(existsSync(join(dir, "state/loaded"))).toBe(false);
+    expect(existsSync(join(dir, "usr/local/sbin/m5-host-guard"))).toBe(false);
+    expect(readFileSync(join(env.CG, "user.slice/user-1000.slice/memory.max"), "utf8").trim()).toBe("max");
+    const group = readFileSync(join(dir, "group"), "utf8");
+    expect(group).toContain("render:x:992:magnus");
+    expect(group).toMatch(/video:x:44:.*magnus/);
+  });
+
+  it("the rendered ruleset parses with the real nft when available", () => {
+    const has = spawnSync("nft", ["--version"]).status === 0;
+    if (!has) return;
+    const rules = spawnSync("bash", [SCRIPT, "render-nft"], { encoding: "utf8", env: { PATH: process.env.PATH! } }).stdout;
+    const f = join(dir, "r.nft");
+    writeFileSync(f, rules);
+    const c = spawnSync("nft", ["-c", "-f", f], { encoding: "utf8" });
+    if (/Operation not permitted|cache initialization/.test(c.stderr)) return;
+    expect(c.status, c.stderr).toBe(0);
+  });
+});

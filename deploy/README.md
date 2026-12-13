@@ -874,6 +874,27 @@ Owner apply (private operator change; back up the live drop-in first):
    `daemon-reload`. Do NOT use `systemctl revert`: it also deletes the reviewed `/etc` drop-ins.
    Repeat step 3 expecting `MemoryMin=21474836480` (20 GiB).
 
+### Host guard: no model servers outside supervised units (INFER-595)
+
+`deploy/host-guard/install.sh` is the owner-run root step that keeps login sessions from taking
+memory, GPU or tailnet ports away from production. It caps every human login account's
+`user-UID.slice` (MemoryHigh 12G, MemoryMax 16G, no swap), removes human accounts from the
+`render`/`video` groups (GPU memory is charged to no cgroup), and loads an nftables table that
+drops new inbound tailnet traffic except ssh (22) and the gateway (8080), including Docker-published
+ports. Supervised units (llama-swap, gateway, `claude-rc*`, krutrok render, op tool, envelope
+units) are not in user slices and are unaffected; llama-swap's `OOMScoreAdjust=900` is unchanged.
+
+```bash
+sudo bash deploy/host-guard/install.sh plan     # read-only
+sudo bash deploy/host-guard/install.sh apply    # install, load, verify; installs m5-host-guard
+sudo m5-host-guard lift 120                     # maintenance window: memory cap off, self-restores
+sudo m5-host-guard rollback                     # remove everything
+```
+
+Allow another tailnet port deliberately with `sudo ALLOW_TCP="22 8080 <port>" m5-host-guard apply`
+and record why in the INFER ticket. Residual risk: an account with passwordless sudo can still
+escape; other projects' agents must not log in as the owner (INFER-596). Detection: INFER-594.
+
 ### Credential-safe authenticated capability smoke test
 
 Before credential preflight, a repository checkout with Node.js 20+ can inspect local
