@@ -119,8 +119,10 @@ describe("claude-op project-rc.sh", () => {
 
   it("lets a project reach only its own loopback port range, never other local services", () => {
     const nft = block("NFT");
-    expect(nft).toContain("meta skuid $UID_N ct direction reply accept");
-    expect(nft.indexOf("${lo}")).toBeLessThan(nft.indexOf("fib daddr type local reject"));
+    expect(nft.indexOf("${reply}${dns}${lo}")).toBeLessThan(nft.indexOf("fib daddr type local reject"));
+    expect(p).toContain('reply="    meta skuid $UID_N ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp sport $LO_PORTS ct direction reply accept"');
+    expect(unit).toContain("SocketBindDeny=any");
+    expect(unit).toContain("${LO_PORTS:+SocketBindAllow=ipv4:tcp:$LO_PORTS}");
     expect(p).toContain('lo="    meta skuid $UID_N ip daddr 127.0.0.1 tcp dport $LO_PORTS accept"');
     expect(p).toContain('ABORT: LO_PORTS covers protected port $port');
     expect(p).toContain('ABORT: another process listens in $LO_PORTS');
@@ -139,8 +141,20 @@ describe("claude-op project-rc.sh", () => {
   it("reserves host memory at start and SIGKILLs the whole unit when memory runs short", () => {
     expect(block("CHK")).toMatch(/MemAvailable[\s\S]*-ge "\\\$need"/);
     const guard = block("GRD");
-    expect(guard).toContain("systemctl kill --kill-whom=all --signal=SIGKILL $UNIT.service");
+    expect(guard).toContain('echo 1 > "\\$cg/cgroup.kill"');
+    expect(guard).toContain("/usr/sbin/nft list table inet $TABLE");
+    expect(guard).toContain("< /proc/meminfo");
+    expect(p).toContain("OOMScoreAdjust=-1000");
     expect(unit).toContain("BindsTo=$GUARD.service");
+  });
+
+  it("closes interactive logins for the project account", () => {
+    expect(p).toContain('sudo usermod -L -s /usr/sbin/nologin "$ACCT"');
+    expect(p).toContain("DenyUsers %s");
+    expect(p).toContain("user-$UID_N.slice.d");
+    expect(p).toContain(".ssh/authorized_keys");
+    expect(unit).toContain("NoNewPrivileges=yes");
+    expect(unit).not.toContain("ProcSubset=pid");
   });
 
   it("closes cron and linger and never widens at", () => {

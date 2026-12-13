@@ -71,10 +71,11 @@ if [ "$ACTION" = remove ]; then
   disable_all || { echo "ABORT: could not stop/disable $UNIT; nothing deleted"; exit 1; }
   sudo rm -f "$UNIT_FILE" "$GUARD_FILE"
   sudo systemctl daemon-reload
-  sudo nft delete table inet "$TABLE" 2>/dev/null || true
-  sudo rm -rf "$ETC"
-  echo "== Done. The account $ACCT, its home and its cron/at/linger denials are left in place;"
-  echo "   delete the account by hand (userdel -r $ACCT) once nothing in it is needed."
+  # The account stays locked and its egress table stays loaded until the owner deletes it.
+  if id "$ACCT" >/dev/null 2>&1; then sudo usermod -L -s /usr/sbin/nologin "$ACCT"; fi
+  echo "== Done. $ACCT is locked; its home, egress table and denials are left in place. Delete with:"
+  echo "   sudo userdel -r $ACCT && sudo nft delete table inet $TABLE && sudo rm -rf $ETC"
+  echo "   && sudo rm -f /etc/ssh/sshd_config.d/49-$ACCT.conf /etc/systemd/system/user-<uid>.slice.d/49-$ACCT.conf"
   exit 0
 fi
 
@@ -96,6 +97,9 @@ sudo test -f "$HOME_DIR/.claude/.credentials.json" || { echo "ABORT: $ACCT is no
 for v in ANTHROPIC_API_KEY ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN; do
   ! sudo grep -qs "$v" "$HOME_DIR/.bashrc" "$HOME_DIR/.profile" || { echo "ABORT: $v set in $ACCT's shell profile"; exit 1; }
 done
+for f in .ssh/authorized_keys .ssh/authorized_keys2 .rhosts .shosts; do
+  ! sudo test -e "$HOME_DIR/$f" || { echo "ABORT: $HOME_DIR/$f exists; the account must not accept logins"; exit 1; }
+done
 echo "account OK"
 
 echo "== 1. Managed settings and OS boundary (same contract as harden.sh)"
@@ -111,12 +115,27 @@ ok = s.get("allowManagedPermissionRulesOnly") is True and s.get("allowManagedHoo
 ok = ok and isinstance(p, dict) and p.get("defaultMode") == "default"
 ok = ok and p.get("disableBypassPermissionsMode") == "disable" and p.get("disableAutoMode") == "disable"
 ok = ok and not p.get("allow") and not p.get("ask") and isinstance(p.get("deny"), list)
+# The same required deny rules as harden.sh (deploy/claude-op/harden.sh, MANAGED_SETTINGS).
+need = {"Read(//etc/gille-inference/**)", "Edit(//etc/gille-inference/**)",
+        "Read(//var/lib/gille-inference/**)", "Edit(//var/lib/gille-inference/**)",
+        "Read(//var/lib/gille-inference-accounted/**)", "Edit(//var/lib/gille-inference-accounted/**)",
+        "Read(//home/magnus/**)", "Edit(//home/magnus/**)", "Read(**/.env)", "Edit(**/.env)",
+        "Read(**/*.key)", "Edit(**/*.key)",
+        "Read(~/.claude/.credentials.json)", "Edit(~/.claude/.credentials.json)",
+        "Bash(sudo *)", "Bash(curl *127.0.0.1*)", "Bash(curl *localhost*)"}
+ok = ok and need <= set(d for d in p.get("deny", []) if type(d) is str)
 sys.exit(0 if ok else 1)
 PY
-sudo test -f /etc/claude-op/rc-settings.json || { echo "ABORT: /etc/claude-op/rc-settings.json missing; apply harden.sh first"; exit 1; }
+RC=/etc/claude-op/rc-settings.json
+sudo python3 -I -c 'import json,sys; s=json.load(open(sys.argv[1]))["permissions"]; sys.exit(0 if s.get("defaultMode")=="default" and s.get("disableAutoMode")=="disable" else 1)' "$RC" \
+  || { echo "ABORT: $RC lacks the harden.sh contract"; exit 1; }
+for f in "$MS" "$RC" /etc/claude-op /etc/claude-code; do
+  [ "$(sudo stat -c '%u %g' "$f")" = "0 0" ] && [ $(( 0$(sudo stat -c '%a' "$f") & 022 )) = 0 ] \
+    || { echo "ABORT: $f must be root-owned and not group/other-writable"; exit 1; }
+done
 REQUIRED_FILES=(/etc/gille-inference/gateway/gateway.env)
 REQUIRED_DIRS=(/etc/gille-inference/gateway /var/lib/gille-inference/gateway/data /home/magnus /home/claude-op)
-OPTIONAL_DIRS=(/var/lib/gille-inference/routing /var/lib/gille-inference-accounted /home/magnus/home-server-eval /home/krutrok /var/lib/gille-build-fixtures)
+OPTIONAL_DIRS=(/var/lib/gille-inference/routing /var/lib/gille-inference-accounted /home/magnus/home-server-eval /home/krutrok)  # not /var/lib/gille-build-fixtures: public by design (docs/saga-m5-benchmark.md)
 fail=0
 check() { set +e; sudo -n -u "$ACCT" /bin/sh -c 'if test "$1" "$2"; then exit 10; else exit 20; fi' _ "$1" "$2"; local rc=$?; set -e
   case $rc in 20) ;; 10) echo "ACCESSIBLE ($3): $2"; fail=1 ;; *) echo "INCONCLUSIVE (rc=$rc): $2"; fail=1 ;; esac; }
@@ -157,6 +176,24 @@ polkit.addRule(function(action, subject) {
 RULE
 sudo chown root:root "$POLKIT_RULE"; sudo chmod 0644 "$POLKIT_RULE"
 echo "schedulers and linger closed"
+# Interactive logins (sshd, Tailscale SSH, su, console) would run outside the unit: no shell, no
+# password, sshd denies the account, and the user slice is capped as a backstop.
+sudo usermod -L -s /usr/sbin/nologin "$ACCT"
+[ "$(getent passwd "$ACCT" | cut -d: -f7)" = /usr/sbin/nologin ] || { echo "ABORT: $ACCT still has a login shell"; exit 1; }
+SSHD_DROP=/etc/ssh/sshd_config.d/49-$ACCT.conf
+if [ -d /etc/ssh/sshd_config.d ]; then
+  printf '# INFER-591: project service account, no interactive login\nDenyUsers %s\n' "$ACCT" | sudo tee "$SSHD_DROP" >/dev/null
+  sudo chmod 0644 "$SSHD_DROP"
+  sudo sshd -t || { echo "ABORT: sshd config invalid"; sudo rm -f "$SSHD_DROP"; exit 1; }
+  sudo systemctl reload ssh 2>/dev/null || sudo systemctl reload sshd 2>/dev/null || true
+  sudo sshd -T -C "user=$ACCT,host=localhost,addr=127.0.0.1" | grep -qi "^denyusers .*\b$ACCT\b" \
+    || { echo "ABORT: sshd does not deny $ACCT"; exit 1; }
+fi
+SLICE_DROP=/etc/systemd/system/user-$UID_N.slice.d/49-$ACCT.conf
+sudo install -d -m 0755 "$(dirname "$SLICE_DROP")"
+printf '[Slice]\nMemoryMax=512M\nMemorySwapMax=0\nTasksMax=64\nCPUQuota=50%%\nIPAddressDeny=any\n' | sudo tee "$SLICE_DROP" >/dev/null
+sudo chmod 0644 "$SLICE_DROP"
+echo "interactive logins closed"
 
 echo "== 3. Egress rule for UID $UID_N: public internet and the local DNS stub only"
 nameservers=$(awk '$1 == "nameserver" {print $2}' /etc/resolv.conf | sort -u)
@@ -167,7 +204,7 @@ while read -r n; do
   dns+="    meta skuid $UID_N ip daddr $n meta l4proto { tcp, udp } th dport 53 accept"$'\n'
 done <<<"$nameservers"
 [ -n "$dns" ] || { echo "ABORT: no nameserver in /etc/resolv.conf"; exit 1; }
-nh=""
+nh="" reply=""
 while read -r gw dev; do
   [[ $gw =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && $dev =~ ^[A-Za-z0-9_.:-]+$ ]] \
     || { echo "ABORT: default route without gateway and device ($gw $dev)"; exit 1; }
@@ -193,6 +230,7 @@ if [ -n "$LO_PORTS" ]; then
     done <<<"$others"
   fi
   lo="    meta skuid $UID_N ip daddr 127.0.0.1 tcp dport $LO_PORTS accept"$'\n'
+  reply="    meta skuid $UID_N ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp sport $LO_PORTS ct direction reply accept"$'\n'
 fi
 sudo install -d -o root -g root -m 0755 "$ETC"
 sudo tee "$ETC/egress.nft" >/dev/null <<NFT
@@ -201,8 +239,7 @@ delete table inet $TABLE
 table inet $TABLE {
   chain out {
     type filter hook output priority 0; policy accept;
-    meta skuid $UID_N ct direction reply accept
-${dns}${lo}    meta skuid $UID_N fib daddr type local reject
+${reply}${dns}${lo}    meta skuid $UID_N fib daddr type local reject
     meta skuid $UID_N ip daddr { $BLOCKED_V4 } reject
     meta skuid $UID_N meta nfproto ipv6 reject
 ${nh}    meta skuid $UID_N reject
@@ -213,6 +250,7 @@ sudo tee "$ETC/check-egress.sh" >/dev/null <<CHK
 #!/bin/sh
 # Loads and verifies the egress rule and the folder before every start of $UNIT (INFER-591).
 set -eu
+mode=\${1:-start}
 /usr/sbin/nft -f $ETC/egress.nft
 # nft prints the UID as a name when it resolves; accept either form.
 rules=\$(/usr/sbin/nft list chain inet $TABLE out)
@@ -226,21 +264,41 @@ test "\$(realpath -e "\$d")" = "\$d"
 test "\$(stat -c %u "\$d")" = $UID_N
 avail=\$(awk '/^MemAvailable:/ {print \$2}' /proc/meminfo)
 need=\$(( $(numfmt --from=iec "$MEM_MAX") / 1024 + $(numfmt --from=iec "$FLOOR") / 1024 ))
-[ "\$avail" -ge "\$need" ] || { echo "MemAvailable \$avail KiB < \$need KiB: not starting" >&2; exit 1; }
+if [ "\$mode" = start ]; then
+  [ "\$avail" -ge "\$need" ] || { echo "MemAvailable \$avail KiB < \$need KiB: not starting" >&2; exit 1; }
+  # Before start nothing may listen in the project's loopback range (it could serve another user).
+  if [ -n "$LO_PORTS" ]; then
+    [ -z "\$(ss -Hltn "sport >= :${LO_PORTS%-*} and sport <= :${LO_PORTS#*-}")" ] \
+      || { echo "a foreign listener is in $LO_PORTS: not starting" >&2; exit 1; }
+  fi
+fi
 CHK
 sudo tee "$ETC/guard.sh" >/dev/null <<GRD
-#!/bin/sh
-# Kills $UNIT as soon as host MemAvailable drops below $FLOOR (INFER-591). SIGKILL to the whole
-# cgroup frees its memory at once; production model starts win over the job.
+#!/bin/bash
+# Kills $UNIT when host MemAvailable drops below $FLOOR, when its egress table is gone, or when a
+# process of $ACCT runs outside the unit (INFER-591). cgroup.kill frees the job's memory at once;
+# production model starts win over the job. No fork in the memory loop; unreadable = kill.
 floor=\$(( $(numfmt --from=iec "$FLOOR") / 1024 ))
+cg=/sys/fs/cgroup/system.slice/$UNIT.service
+kill_unit() {
+  echo "\$1: killing $UNIT"
+  [ -w "\$cg/cgroup.kill" ] && echo 1 > "\$cg/cgroup.kill"
+  systemctl stop --no-block $UNIT.service || true
+}
+i=0
 while :; do
-  avail=\$(awk '/^MemAvailable:/ {print \$2}' /proc/meminfo)
-  if [ "\$avail" -lt "\$floor" ]; then
-    echo "MemAvailable \$avail KiB < \$floor KiB: killing $UNIT"
-    systemctl kill --kill-whom=all --signal=SIGKILL $UNIT.service || true
-    systemctl stop --no-block $UNIT.service || true
+  avail=""
+  while read -r k v _; do [ "\$k" = MemAvailable: ] && { avail=\$v; break; }; done < /proc/meminfo
+  if ! [[ \$avail =~ ^[0-9]+\$ ]] || [ "\$avail" -lt "\$floor" ]; then kill_unit "MemAvailable '\$avail' KiB < \$floor KiB"; fi
+  # Every second, after a 5 s grace for the unit's own precheck to load the table on start.
+  if [ \$(( ++i % 5 )) = 0 ] && [ "\$i" -gt 25 ]; then
+    /usr/sbin/nft list table inet $TABLE >/dev/null 2>&1 || kill_unit "egress table $TABLE missing"
+    for p in \$(pgrep -u $UID_N 2>/dev/null); do
+      c=\$(cat /proc/\$p/cgroup 2>/dev/null) || continue
+      case \$c in "0::/system.slice/$UNIT.service"|"0::/system.slice/$UNIT.service/"*) ;; *) kill -KILL "\$p" 2>/dev/null && echo "killed pid \$p of $ACCT outside $UNIT" ;; esac
+    done
   fi
-  sleep 1
+  sleep 0.2
 done
 GRD
 sudo chown root:root "$ETC"/*; sudo chmod 0644 "$ETC/egress.nft"; sudo chmod 0755 "$ETC/check-egress.sh" "$ETC/guard.sh"
@@ -251,6 +309,7 @@ probe() {  # $1 host, $2 port -> refused (20), connected (10), other (30)
     [ $rc = 0 ] && exit 10; case $err in *"refused"*|*"unreachable"*|*"not permitted"*) exit 20 ;; esac; exit 30' _ "$1" "$2"
   local rc=$?; set -e; echo $rc; }
 ts_ip=$(tailscale ip -4 2>/dev/null | head -n1 || true)
+[ -n "$ts_ip" ] || { echo "ABORT: no Tailscale IPv4; cannot probe the gateway address"; exit 1; }
 for target in "127.0.0.1 $BACKEND_PORT" "127.0.0.1 $GATEWAY_PORT" ${ts_ip:+"$ts_ip $GATEWAY_PORT"} "127.0.0.1 22"; do
   # shellcheck disable=SC2086
   rc=$(probe $target)
@@ -261,7 +320,8 @@ sudo -n -u "$ACCT" curl -fsS --max-time 15 -o /dev/null https://pypi.org/simple/
 echo "egress OK (backend, gateway, tailnet and local ports refused; internet reachable)"
 
 echo "== 4. Folder and memory precheck"
-sudo "$ETC/check-egress.sh" || { echo "ABORT: $FOLDER must be a real directory owned by $ACCT, and MemAvailable >= $MEM_MAX + $FLOOR"; exit 1; }
+if systemctl is-active --quiet "$UNIT"; then precheck_mode=running; else precheck_mode=start; fi
+sudo "$ETC/check-egress.sh" "$precheck_mode" || { echo "ABORT: $FOLDER must be a real directory owned by $ACCT, and MemAvailable >= $MEM_MAX + $FLOOR"; exit 1; }
 [ "$(sudo -n -u "$ACCT" git -C "$FOLDER" rev-parse --show-toplevel 2>/dev/null)" = "$FOLDER" ] \
   || { echo "ABORT: $FOLDER is not the top of a git work tree (needed for --spawn worktree)"; exit 1; }
 echo "folder OK"
@@ -281,6 +341,9 @@ Type=simple
 ExecStart=$ETC/guard.sh
 Restart=always
 RestartSec=1
+OOMScoreAdjust=-1000
+MemoryMin=16M
+CPUWeight=10000
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
@@ -303,8 +366,13 @@ Environment=TERM=xterm-256color
 RuntimeDirectory=$UNIT
 RuntimeDirectoryMode=0700
 ExecStartPre=+$ETC/check-egress.sh
+Environment=SHELL=/bin/bash
 ProtectProc=invisible
-ProcSubset=pid
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SocketBindDeny=any
+${LO_PORTS:+SocketBindAllow=ipv4:tcp:$LO_PORTS}
 PrivateTmp=yes
 TemporaryFileSystem=/dev/shm:size=$SHM,mode=1777
 InaccessiblePaths=-/run/tailscale
@@ -324,7 +392,7 @@ TasksMax=4096
 TimeoutStopSec=10s
 ExecStart=/usr/bin/tmux -S $SOCK new-session -d -s rc $HOME_DIR/.local/bin/claude remote-control --settings /etc/claude-op/rc-settings.json --name m5-$NAME --spawn worktree --capacity $CAPACITY --no-create-session-in-dir --permission-mode default
 ExecStop=/usr/bin/tmux -S $SOCK kill-server
-Restart=on-failure
+Restart=always
 RestartSec=30
 [Install]
 WantedBy=multi-user.target
@@ -363,6 +431,9 @@ want ProtectProc invisible
 want PrivateTmp yes
 want OOMScoreAdjust 1000
 want BindsTo "$GUARD.service"
+want PrivateDevices yes
+want NoNewPrivileges yes
+[ -n "$(systemctl show -p IPAddressDeny --value "$UNIT")" ] || { echo "MISMATCH: IPAddressDeny not applied"; fail=1; }
 systemctl is-active --quiet "$GUARD" || { echo "MISMATCH: $GUARD is not running"; fail=1; }
 cg=/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$UNIT")
 [ "$cg" = "/sys/fs/cgroup/system.slice/$UNIT.service" ] || { echo "MISMATCH: cgroup $cg"; fail=1; }
@@ -375,8 +446,9 @@ kernel cpu.max "$(( quota * 1000 )) 100000"
 kernel cpu.idle 1
 # Every process of the account must be inside the unit: nothing of it runs uncapped.
 for pid in $(pgrep -u "$UID_N" || true); do
+  sudo test -e "/proc/$pid" || continue   # exited since pgrep
   sudo grep -Eq "^0::/system\.slice/$UNIT\.service(/|\$)" "/proc/$pid/cgroup" 2>/dev/null \
-    || { echo "MISMATCH: pid $pid of $ACCT runs outside $UNIT"; fail=1; }
+    || { ! sudo test -e "/proc/$pid" || { echo "MISMATCH: pid $pid of $ACCT runs outside $UNIT"; fail=1; }; }
 done
 tmux_pid=$(sudo -u "$ACCT" env TERM=xterm-256color tmux -S "$SOCK" display-message -p '#{pid}' 2>/dev/null || true)
 if [ -n "$tmux_pid" ] && sudo grep -Eq "^0::/system\.slice/$UNIT\.service\$" "/proc/$tmux_pid/cgroup"; then

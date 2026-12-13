@@ -49,10 +49,10 @@ service account `claude-<name>` and its own system unit `claude-rc-<name>.servic
 | Identity | `claude-<name>`, only its own group, no sudo, home `0750`. The script re-runs the OS boundary check as that account (gateway secrets and data, `/home/magnus`, `/home/claude-op`, other accounts) and aborts on anything readable. |
 | Settings | The host-wide managed settings from `harden.sh` (verified to still carry the contract) and the root-owned `--settings` file; `--permission-mode default`, `--spawn worktree`. |
 | Network | UID nft table `claude_rc_<name>`, loaded and verified by a root precheck before every start: DNS only to the systemd-resolved stub, every local address refused (backend, gateway, tailnet IP, ssh), private, CGNAT/tailnet, link-local and multicast ranges refused, IPv6 refused, public internet only via the default gateway. Defence in depth in the unit: `IPAddressDeny` for the same ranges (both directions, so nothing in the unit is reachable from the tailnet or LAN) and `/run/tailscale` hidden. |
-| Own CPU model server | Optional per project (`LO_PORTS`): the account may listen on and connect to one loopback port range, for a model server it runs **inside** its capped unit. No GPU (`PrivateDevices=yes`, no `render`/`video`), no production backend, no other local service: install aborts if anything else listens in the range. This is the sanctioned replacement for hand-started servers as `magnus` (INFER-595). |
-| Memory | `MemoryMax` (no swap), `MemoryHigh`, private `/dev/shm` with a size. A root precheck refuses to start unless `MemAvailable >= MemoryMax + floor`; a root guard unit bound to the project unit SIGKILLs the whole cgroup within about a second when `MemAvailable` falls below the floor. GPU memory on the M5 is host RAM outside any cgroup and admission does not see these units, so production wins: the job is killed, not a model. `OOMScoreAdjust=1000` (models: 900) is the last resort. |
+| Listening | `SocketBindDeny=any`: nothing in the unit can listen on an IP port, except an optional per-project loopback range (`LO_PORTS`, `SocketBindAllow`) for a CPU model server the project runs **inside** its capped unit. The account may connect to that range and answer only from it (nft reply rule bound to the range). No GPU (`PrivateDevices=yes`, no `render`/`video`), no production backend, no other local service: the precheck refuses to start while anything else listens in the range. This is the sanctioned replacement for hand-started servers as `magnus` (INFER-595). |
+| Memory | `MemoryMax` (no swap), `MemoryHigh`, private `/dev/shm` with a size. A root precheck refuses to start unless `MemAvailable >= MemoryMax + floor`; a root guard unit bound to the project unit (itself OOM-protected) polls every 0.2 s without forking and writes `cgroup.kill` when `MemAvailable` falls below the floor or cannot be read. GPU memory on the M5 is host RAM outside any cgroup and admission does not see these units, so this is **best effort within about a second plus teardown**, not a guarantee: a model load faster than that can still fail. `OOMScoreAdjust=1000` (models: 900) is the last resort. A deterministic link to admission (stop project units before a large model load) would be a production change with its own ticket. |
 | CPU and IO | `CPUQuota`, `CPUWeight=idle`, `Nice=19`, `IOSchedulingClass=idle`. |
-| Escapes | `PrivateTmp`, own tmux socket under `/run/claude-rc-<name>/`; the account is denied in cron (and in at when an at policy file exists; with none, only root may use at), a polkit rule forbids linger, and `add` aborts on an existing crontab, at job or linger. After start, every process of the account must be inside the unit. |
+| Escapes | `PrivateTmp`, own tmux socket under `/run/claude-rc-<name>/`, `NoNewPrivileges`, `RestrictSUIDSGID`, `RestrictAddressFamilies`. The account is denied in cron (and in at when an at policy file exists; with none, only root may use at), a polkit rule forbids linger, and `add` aborts on an existing crontab, at job, linger or `~/.ssh/authorized_keys`. After bootstrap the account is locked with a `nologin` shell (blocks sshd, Tailscale SSH, su and console logins), sshd gets `DenyUsers` for it, and its `user-<uid>.slice` is capped (512 MiB, no network) as a backstop. The guard also kills any process of the account found outside the unit, and kills the unit if its egress table disappears (for example after a firewall reload). |
 | Fail-closed | Any abort, including on a re-apply of a running unit, leaves the unit stopped and disabled. It is enabled only after the caps are verified with `systemctl show` and in the cgroup files. |
 
 Approved projects (a new one, or bigger caps, needs a reviewed change to the allow-list and an
@@ -78,6 +78,11 @@ sudo -iu claude-$NAME
 bash deploy/claude-op/project-rc.sh add $NAME   # from a checkout of the accepted revision
 ```
 
+`add` locks the account and sets its shell to `nologin`, so later maintenance (for example a new
+`claude auth login` when the subscription login expires) runs as
+`sudo systemctl stop claude-rc-$NAME && sudo -u claude-$NAME /home/claude-$NAME/.local/bin/claude auth login`,
+followed by `add` again. Stop the unit first: the guard kills processes of the account outside it.
+
 The installer streams the vendor's Claude Code installer into `bash`; the project's INFER ticket
 records that trust, as for `claude-op`. On the first start the server may ask once whether to
 trust the workspace; answer in
@@ -88,8 +93,8 @@ cloud threads can start sessions there that keep running when the owner's laptop
 
 Rules for the sessions: a guard kill ends the job, so long jobs checkpoint and resume; only public
 data and the project's own code (transcripts go to Anthropic); results stay in the account's home
-or are pushed by the project's own means. Residual: a service that starts listening in a
-project's `LO_PORTS` range after installation is not re-checked at each start.
+or are pushed by the project's own means. `/proc` shows only the account's own processes
+(`ProtectProc=invisible`); `/proc/meminfo` and `/proc/cpuinfo` stay visible for model runtimes.
 
 ## Installation (owner, one time)
 
