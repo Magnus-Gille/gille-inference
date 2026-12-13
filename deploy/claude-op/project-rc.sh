@@ -100,7 +100,7 @@ if [ "$ACTION" = remove ]; then
   # The account stays locked and its egress table stays loaded until the owner deletes it.
   if id "$ACCT" >/dev/null 2>&1; then sudo usermod -L -s /usr/sbin/nologin "$ACCT"; fi
   echo "== Done. $ACCT is locked; its home, egress table and denials are left in place. Delete with:"
-  echo "   sudo userdel -r $ACCT && sudo nft delete table inet $TABLE && sudo rm -rf $ETC"
+  echo "   sudo userdel -r $ACCT && sudo nft delete table inet $TABLE && sudo nft delete table inet ${TABLE}_in && sudo rm -rf $ETC"
   echo "   && sudo rm -f /etc/ssh/sshd_config.d/49-$ACCT.conf /etc/systemd/system/user-<uid>.slice.d/49-$ACCT.conf"
   exit 0
 fi
@@ -151,6 +151,8 @@ test -f "$MS" && test ! -L "$MS" || fail "$MS missing or a symlink"
 d=/etc/claude-code/managed-settings.d
 if test -e "$d" || test -L "$d"; then
   test -d "$d" && test ! -L "$d" && test -z "$(ls -A "$d")" || fail "$d has drop-ins or is not a plain directory"
+  test "$(stat -c '%u %g' "$d")" = "0 0" && test $(( 0$(stat -c '%a' "$d") & 022 )) = 0 \
+    || fail "$d is not root-owned or is group- or other-writable"
 fi
 for f in "$MS" "$RC" /etc/claude-op /etc/claude-code /etc; do
   test "$(stat -c '%u %g' "$f")" = "0 0" || fail "$f is not owned by root:root"
@@ -289,8 +291,33 @@ test "\$(realpath -e "\$d")" = "\$d"
 test "\$(stat -c %u "\$d")" = $UID_N
 avail=\$(awk '/^MemAvailable:/ {print \$2}' /proc/meminfo)
 need=\$(( $(numfmt --from=iec "$MEM_MAX") / 1024 + $(numfmt --from=iec "$FLOOR") / 1024 ))
-if [ "\$mode" = start ]; then
+if [ "\$mode" = start ] || [ "\$mode" = unit ]; then
   [ "\$avail" -ge "\$need" ] || { echo "MemAvailable \$avail KiB < \$need KiB: not starting" >&2; exit 1; }
+fi
+if [ "\$mode" = unit ]; then
+  # ExecStartPre runs inside the unit's own cgroup; prove it, then prove the kernel enforces the
+  # cgroup address filter there (systemctl show reports IPAddressDeny even if the BPF program was
+  # not attached). The probe runs as nobody, which no nft rule matches, so only the cgroup filter
+  # can refuse it, and it must fail with EPERM (the filter's verdict), not a refusal or a timeout.
+  grep -qx '0::/system.slice/$UNIT.service' /proc/self/cgroup || { echo "precheck is not inside $UNIT" >&2; exit 1; }
+  err=\$(setpriv --reuid=65534 --regid=65534 --clear-groups -- timeout 3 /bin/bash -c 'exec 3<>/dev/tcp/127.0.0.1/$BACKEND_PORT' 2>&1) \
+    && { echo "cgroup filter not enforced: 127.0.0.1:$BACKEND_PORT reachable from $UNIT" >&2; exit 1; }
+  case \$err in *"not permitted"*) ;; *) echo "cgroup filter not proven (\$err)" >&2; exit 1 ;; esac
+  # No unsolicited inbound connection may reach a socket of this unit, however its port was bound
+  # (SocketBindDeny does not see an implicit bind by listen()). The rule names this start's cgroup,
+  # so it is (re)loaded here, atomically, on every start.
+  /usr/sbin/nft -f - <<NFTIN
+table inet ${TABLE}_in
+delete table inet ${TABLE}_in
+table inet ${TABLE}_in {
+  chain in {
+    type filter hook input priority 0; policy accept;
+    ct state new socket cgroupv2 level 2 "system.slice/$UNIT.service" drop
+  }
+}
+NFTIN
+  /usr/sbin/nft list chain inet ${TABLE}_in in | grep -q 'socket cgroupv2 level 2 .* drop' \
+    || { echo "inbound rule for $UNIT not loaded" >&2; exit 1; }
 fi
 CHK
 sudo tee "$ETC/guard.sh" >/dev/null <<GRD
@@ -307,19 +334,36 @@ kill_unit() {
   systemctl stop --no-block $UNIT.service $CONSOLE.service || true
 }
 scan_loop() {
-  # Every second, after a 5 s grace for the unit's own precheck to load the table on start.
+  # Every second, after a 5 s grace for the unit's own precheck to load the tables on start.
   sleep 5
   while :; do
     /usr/sbin/nft list table inet $TABLE >/dev/null 2>&1 || kill_unit "egress table $TABLE missing"
-    pids=\$(pgrep -u $UID_N); rc=\$?
-    [ "\$rc" -le 1 ] || kill_unit "pgrep failed (rc=\$rc)"
-    for p in \$pids; do
-      c=\$(cat /proc/\$p/cgroup 2>/dev/null) || continue
-      case \$c in
-        "0::/system.slice/$UNIT.service"|"0::/system.slice/$UNIT.service/"*|"0::/system.slice/$CONSOLE.service") ;;
-        *) kill -KILL "\$p" 2>/dev/null && echo "killed pid \$p of $ACCT outside $UNIT" ;;
-      esac
-    done
+    if systemctl is-active --quiet $UNIT.service; then
+      /usr/sbin/nft list table inet ${TABLE}_in >/dev/null 2>&1 || kill_unit "inbound table ${TABLE}_in missing"
+    fi
+    # Processes of the account outside the unit (or its console unit) are killed through a pidfd
+    # opened BEFORE the owner and cgroup are read, so a recycled PID is never signalled.
+    python3 -I -c '
+import os, signal, sys
+uid, allowed = sys.argv[1], tuple(sys.argv[2:])
+for name in os.listdir("/proc"):
+    if not name.isdigit(): continue
+    try:
+        fd = os.pidfd_open(int(name))
+    except OSError:
+        continue
+    try:
+        with open(f"/proc/{name}/status") as f:
+            if not any(l.split()[:2] == ["Uid:", uid] for l in f): continue
+        with open(f"/proc/{name}/cgroup") as f: cg = f.read().strip()
+        if cg in allowed or cg.startswith(allowed[0] + "/"): continue
+        signal.pidfd_send_signal(fd, signal.SIGKILL)
+        print(f"killed pid {name} of uid {uid} outside its unit", flush=True)
+    except (OSError, ProcessLookupError):
+        pass
+    finally:
+        os.close(fd)
+' $UID_N "0::/system.slice/$UNIT.service" "0::/system.slice/$CONSOLE.service" || kill_unit "process scan failed"
     sleep 1
   done
 }
@@ -416,7 +460,7 @@ WorkingDirectory=$FOLDER
 Environment=TERM=xterm-256color
 RuntimeDirectory=$UNIT
 RuntimeDirectoryMode=0700
-ExecStartPre=+$ETC/check-egress.sh
+ExecStartPre=+$ETC/check-egress.sh unit
 Environment=SHELL=/bin/bash
 ProtectProc=invisible
 NoNewPrivileges=yes
@@ -500,7 +544,7 @@ done
 # The tmux server is the unit's main process; read it from systemd, never through a root tmux
 # client on the project's socket.
 tmux_pid=$(systemctl show -p MainPID --value "$UNIT")
-if [ "${tmux_pid:-0}" -gt 0 ] && [ "$(sudo cat "/proc/$tmux_pid/comm" 2>/dev/null)" = tmux ] && sudo grep -Eq "^0::/system\.slice/$UNIT\.service\$" "/proc/$tmux_pid/cgroup"; then
+if [ "${tmux_pid:-0}" -gt 0 ] && [ "$(sudo readlink "/proc/$tmux_pid/exe" 2>/dev/null)" = /usr/bin/tmux ] && sudo grep -Eq "^0::/system\.slice/$UNIT\.service\$" "/proc/$tmux_pid/cgroup"; then
   [ "$(sudo cat "/proc/$tmux_pid/oom_score_adj")" = 1000 ] || { echo "MISMATCH: tmux oom_score_adj"; fail=1; }
 else
   echo "MISMATCH: the main process of $UNIT is not its tmux server inside the unit"; fail=1
@@ -509,8 +553,8 @@ fi
 printf '%s\n' "$current" | sudo tee "$APPLIED" >/dev/null
 # Enable at boot only after every check and the start have succeeded.
 sudo systemctl enable "$UNIT"
+systemctl is-active "$UNIT" || { echo "ABORT: $UNIT stopped after verification"; exit 1; }
 trap - EXIT
-systemctl is-active "$UNIT"
 echo "== Done. It shows up as Remote Control environment 'm5-$NAME'. To look at the server's"
 echo "   terminal or answer a first-start question (Ctrl-b d to detach):"
 echo "   bash deploy/claude-op/project-rc.sh console $NAME"

@@ -127,11 +127,22 @@ describe("claude-op project-rc.sh", () => {
     expect(unit).toContain("PrivateDevices=yes");
   });
 
+  it("proves the kernel enforces the cgroup filter and drops new inbound connections on every start", () => {
+    const chk = block("CHK");
+    expect(unit).toContain("ExecStartPre=+$ETC/check-egress.sh unit");
+    expect(chk).toContain("grep -qx '0::/system.slice/$UNIT.service' /proc/self/cgroup");
+    expect(chk).toContain("setpriv --reuid=65534");
+    expect(chk).toContain('*"not permitted"*) ;;');
+    expect(chk).toContain('ct state new socket cgroupv2 level 2 "system.slice/$UNIT.service" drop');
+    expect(block("GRD")).toContain("${TABLE}_in");
+  });
+
   it("re-checks the host policy before every start, not only at install", () => {
     const policy = block("'POLICY'");
     expect(policy).toContain('s.get("allowManagedPermissionRulesOnly") is True');
     expect(policy).toContain('"Bash(sudo *)"');
     expect(policy).toContain("managed-settings.d");
+    expect(policy).toContain('fail "$d is not root-owned or is group- or other-writable"');
     expect(block("CHK")).toContain("$ETC/check-policy.sh");
     expect(unit).toContain("ExecStartPre=+$ETC/check-egress.sh");
   });
@@ -139,6 +150,7 @@ describe("claude-op project-rc.sh", () => {
   it("never connects a root tmux client to the project's socket", () => {
     expect(p).not.toMatch(/sudo (env [^ ]+ )?tmux/);
     expect(p).toContain('tmux_pid=$(systemctl show -p MainPID --value "$UNIT")');
+    expect(p).toContain('readlink "/proc/$tmux_pid/exe" 2>/dev/null)" = /usr/bin/tmux');
     const consoleStart = p.indexOf('if [ "$ACTION" = console ]');
     const consoleBlock = p.slice(consoleStart, p.indexOf("\nfi\n", consoleStart));
     expect(consoleBlock).toContain("systemd-run --pty");
@@ -188,7 +200,11 @@ describe("claude-op project-rc.sh", () => {
 
   it("guards from the host network namespace and fails closed on scan errors", () => {
     expect(block("GUNIT")).not.toContain("PrivateNetwork");
-    expect(block("GRD")).toContain('kill_unit "pgrep failed');
+    const guard = block("GRD");
+    expect(guard).toContain('kill_unit "process scan failed"');
+    expect(guard).toContain("os.pidfd_open(int(name))");
+    expect(guard).toContain("signal.pidfd_send_signal(fd, signal.SIGKILL)");
+    expect(guard.indexOf("os.pidfd_open")).toBeLessThan(guard.indexOf("/proc/{name}/cgroup"));
   });
 
   it("remove refuses claude-op and projects it did not install", () => {
@@ -208,6 +224,7 @@ describe("claude-op project-rc.sh", () => {
     const verify = p.indexOf('echo "ABORT: verification failed');
     const enable = p.lastIndexOf('sudo systemctl enable "$UNIT"');
     const trapClear = p.indexOf("trap - EXIT");
+    expect(trapClear).toBeGreaterThan(p.indexOf('ABORT: $UNIT stopped after verification'));
     expect(trapSet).toBeGreaterThan(0);
     expect(trapSet).toBeLessThan(firstChange);
     expect(enable).toBeGreaterThan(verify);
