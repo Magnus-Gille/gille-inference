@@ -77,6 +77,8 @@ case "$*" in
 esac
 `,
   ss: `#!/bin/bash
+# Real ss prints no Netid column when only TCP is asked for.
+if [ "$1" = -Hltnp ]; then "$0" | grep '^tcp' | cut -d' ' -f2-; exit 0; fi
 cat <<'SS'
 tcp LISTEN 0 4096 100.64.1.2:8080 0.0.0.0:* users:(("node",pid=10,fd=20))
 tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))
@@ -134,14 +136,15 @@ beforeEach(() => {
   };
   mkdirSync(join(dir, "dev", "dri"), { recursive: true });
   writeFileSync(join(dir, "dev", "kfd"), "");
-  chmodSync(join(dir, "dev", "kfd"), 0o666);
+  chmodSync(join(dir, "dev", "kfd"), 0o660);
   writeFileSync(join(dir, "dev", "dri", "renderD128"), "");
   chmodSync(join(dir, "dev", "dri", "renderD128"), 0o660);
 });
 
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-describe("m5-host-guard (INFER-595)", () => {
+// The installer targets the M5 (Linux, bash >= 5, GNU coreutils); stat -c and /proc layouts differ elsewhere.
+describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () => {
   it("apply refuses to run piped into bash, before any change", () => {
     const r = spawnSync("bash", ["-s", "--", "apply"], { env, encoding: "utf8", input: readFileSync(SCRIPT), cwd: dir });
     expect(r.status).not.toBe(0);
@@ -151,9 +154,11 @@ describe("m5-host-guard (INFER-595)", () => {
   });
 
   it("narrows a world-accessible kfd only when llama-swap has the render group", () => {
+    chmodSync(join(dir, "dev", "kfd"), 0o666);
     let r = run("apply");
-    expect(r.status, r.stderr + r.stdout).toBe(0);
-    expect(r.stdout).toContain("GPU barrier NOT enforced");
+    expect(r.status, r.stderr + r.stdout).toBe(3);
+    expect(r.stdout).toContain("GPU barrier INCOMPLETE");
+    expect(r.stdout).toContain("world-accessible");
     expect(existsSync(join(dir, "etc/udev/rules.d/70-m5-host-guard-gpu.rules"))).toBe(false);
     expect(run("rollback").status).toBe(0);
     env.STUB_LS = "render video";
@@ -238,6 +243,24 @@ describe("m5-host-guard (INFER-595)", () => {
     expect(existsSync(join(dir, "etc/systemd/system/user-1000.slice.d"))).toBe(false);
   });
 
+  it("verify reports the GPU barrier incomplete while a login process still carries render", () => {
+    expect(run("apply").status).toBe(0);
+    mkdirSync(join(dir, "proc/77"), { recursive: true });
+    writeFileSync(join(dir, "proc/77/status"), "Name:\ttmux\nUid:\t1000\t1000\t1000\t1000\nGroups:\t992 1000\n");
+    const r = run("verify");
+    expect(r.status).toBe(3);
+    expect(r.stdout).toContain("1 login processes still carry the render group");
+  });
+
+  it("verify fails when the live table has an extra accept rule", () => {
+    expect(run("apply").status).toBe(0);
+    const loaded = join(dir, "state/loaded");
+    writeFileSync(loaded, readFileSync(loaded, "utf8").replace("tcp dport { 22, 8080 } accept", "tcp dport { 22, 8080 } accept\n    tcp dport 18099 accept"));
+    const r = run("verify");
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("differs");
+  });
+
   it("always keeps ssh in the allow-list and rejects bad ports", () => {
     env.ALLOW_TCP = "8080";
     expect(run("render-nft").stdout).toContain("tcp dport { 22, 8080 } accept");
@@ -267,6 +290,7 @@ describe("m5-host-guard (INFER-595)", () => {
     expect(readFileSync(join(dir, "state/log"), "utf8")).toMatch(/systemd-run .*--on-active=90m .*m5-host-guard restore/);
     expect(run("verify").stdout).toContain("LIFTED");
     expect(run("lift", "500").status).not.toBe(0);
+    expect(run("lift", "30").stderr).toContain("already active");
     const r = run("restore");
     expect(r.status, r.stderr).toBe(0);
     expect(readFileSync(join(env.CG, "user.slice/user-1000.slice/memory.max"), "utf8").trim()).toBe(String(16 * 2 ** 30));
@@ -286,14 +310,19 @@ describe("m5-host-guard (INFER-595)", () => {
   it("gpu-run starts an owner envelope as a system unit with the GPU groups and allowed properties only", () => {
     expect(run("apply").status).toBe(0);
     env.SUDO_UID = "1000";
-    const r = run("gpu-run", "--unit", "lfm3-canary-1", "--background", "-p", "MemoryMax=40G", "--", "llama-server", "-ngl", "999");
+    expect(run("gpu-run", "--unit", "lfm3-canary-1", "--", "true").stderr).toContain("maintenance window");
+    const soon = String(Date.now() + 120_000);
+    expect(run("gpu-run", "--deadline-ms", soon, "--unit", "x", "--", "true").stderr).toContain("ends too soon");
+    const deadline = String(Date.now() + 3_600_000);
+    const r = run("gpu-run", "--deadline-ms", deadline, "--unit", "lfm3-canary-1", "--background", "-p", "MemoryMax=40G", "--", "llama-server", "-ngl", "999");
     expect(r.status, r.stderr).toBe(0);
     const log = readFileSync(join(dir, "state/log"), "utf8");
-    expect(log).toMatch(/systemd-run --quiet --collect --unit=lfm3-canary-1 --slice=system.slice --uid=1000 --gid=1000 -p SupplementaryGroups=render video .*-p OOMScoreAdjust=1000 .*-p MemoryMax=32G -p MemorySwapMax=0 -p MemoryMax=40G -- llama-server -ngl 999/);
-    expect(run("gpu-run", "--unit", "x", "-p", "ExecStartPre=/bin/sh", "--", "true").status).not.toBe(0);
-    expect(run("gpu-run", "--unit", "../x", "--", "true").status).not.toBe(0);
+    expect(log).toMatch(/systemd-run --quiet --collect --unit=lfm3-canary-1 --slice=system.slice --uid=1000 --gid=1000 -p SupplementaryGroups=render video .*-p OOMScoreAdjust=1000 .*-p MemoryMax=32G -p MemorySwapMax=0 -p MemoryMax=40G -p RuntimeMaxSec=3[0-9]{3} -- llama-server -ngl 999/);
+    expect(run("gpu-run", "--deadline-ms", deadline, "--unit", "x", "-p", "ExecStartPre=/bin/sh", "--", "true").status).not.toBe(0);
+    expect(run("gpu-run", "--deadline-ms", deadline, "--unit", "x", "-p", "RuntimeMaxSec=99999", "--", "true").status).not.toBe(0);
+    expect(run("gpu-run", "--deadline-ms", deadline, "--unit", "../x", "--", "true").status).not.toBe(0);
     env.SUDO_UID = "994";
-    expect(run("gpu-run", "--unit", "x", "--", "true").stderr).toContain("not a guarded human account");
+    expect(run("gpu-run", "--deadline-ms", deadline, "--unit", "x", "--", "true").stderr).toContain("not a guarded human account");
   });
 
   it("rollback removes everything and restores GPU group membership", () => {

@@ -1,14 +1,12 @@
 #!/bin/bash
 # M5 host guard (INFER-595): no model server outside supervised units may take production down.
 #
-# Incident 2026-12-13: agents of other projects ssh'd in as the owner's login account and started
-# their own llama-server processes outside llama-swap and the gateway (one GPU-offloaded on the
-# tailnet IP without a key, one 23 GB CPU server). The host ran out of memory and the kernel
-# OOM-killed a production model. This script closes that class of failure with three host-level
-# barriers. Run as root from a file of an accepted commit (not piped into bash: apply installs the
+# Login sessions (any process started over ssh or in a user manager) must not be able to take
+# memory, GPU or tailnet ports from supervised production units. This script installs three
+# host-level barriers. Run as root from a file of an accepted commit (not piped into bash: apply installs the
 # script itself as /usr/local/sbin/m5-host-guard). From the owner's Mac checkout:
 #
-#   ssh m5 'f=$(mktemp) && cat >"$f" && sudo bash "$f" apply; rm -f "$f"' < deploy/host-guard/install.sh
+#   ssh m5 'f=$(mktemp) && cat >"$f" && sudo bash "$f" apply; rc=$?; rm -f "$f"; exit $rc' < deploy/host-guard/install.sh
 #
 #   sudo bash deploy/host-guard/install.sh plan       # read-only: what apply would change
 #   sudo bash deploy/host-guard/install.sh apply      # install, load and verify (idempotent)
@@ -17,8 +15,8 @@
 #                                                     # minutes, then it restores itself
 #   sudo m5-host-guard restore                        # end a lift early
 #   sudo m5-host-guard rollback                       # remove everything apply installed
-#   sudo m5-host-guard gpu-run --unit NAME [--background] [-p KEY=VALUE]... -- CMD [ARGS...]
-#                                                     # owner-approved envelope that needs the GPU
+#   sudo m5-host-guard gpu-run --deadline-ms "$M5_MAINTENANCE_CHILD_DEADLINE_AT" --unit NAME \
+#        [--background] [-p KEY=VALUE]... -- CMD [ARGS...]   # GPU envelope inside a maintenance window
 #
 # Barriers:
 #   1. Memory: each human login account (UID_MIN..59999 with a login shell) gets a cap on its
@@ -32,7 +30,10 @@
 #      llama-swap and envelope units get the GPU through their own SupplementaryGroups and
 #      DeviceAllow. Applies to new logins; existing sessions keep the groups until they end.
 #      Owner-approved evaluation envelopes that need the GPU (formerly `systemd-run --user ...`)
-#      run through `sudo m5-host-guard gpu-run`: a transient system unit as the invoking owner with
+#      run through `sudo m5-host-guard gpu-run`, only as the child of an exclusive maintenance window
+#      (`npm run maintenance:run`, which holds the GPU lease and admission fence and exports
+#      M5_MAINTENANCE_CHILD_DEADLINE_AT): the unit gets RuntimeMaxSec ending 5 minutes before that
+#      deadline and gpu-run refuses without one. It is a transient system unit as the invoking owner with
 #      SupplementaryGroups=render video, outside the login cap, OOMScoreAdjust=1000 (it dies
 #      before production), only an allow-list of resource properties, and a journal record.
 #      A world-accessible /dev/kfd or renderD* node is narrowed to 0660 root:render (udev rule plus
@@ -104,8 +105,12 @@ validate_settings() {
   for p in $ALLOW_TCP $ALLOW_UDP; do
     [[ $p =~ ^[0-9]{1,5}$ ]] && [ "$p" -ge 1 ] && [ "$p" -le 65535 ] || die "bad port '$p'"
   done
-  # Never lock the owner out of ssh: 22 and every port sshd listens on stay allowed.
-  for p in 22 $(sshd_ports); do
+  # Never lock the owner out of ssh: every configured or live ssh port stays allowed. If none can be
+  # discovered, SSH_PORT must name it (22 is still kept).
+  local found
+  found=$(sshd_ports)
+  [ -n "$found" ] || [ -n "${SSH_PORT:-}" ] || [ "$cmd" = render-nft ] || die "cannot discover the ssh port; set SSH_PORT"
+  for p in 22 ${SSH_PORT:-} $found; do
     [[ $p =~ ^[0-9]{1,5}$ ]] || continue
     [[ " $ALLOW_TCP " == *" $p "* ]] || ALLOW_TCP="$p $ALLOW_TCP"
   done
@@ -238,6 +243,15 @@ WantedBy=timers.target
 UNIT
 }
 
+# Canonical rule lines of the table, as both the rendered file and `nft list` produce them:
+# comments, the delete/declare preamble and dynamic counters dropped, defaults nft adds removed,
+# single-element sets unbraced.
+normalize_nft() {
+  sed -E -e 's/#.*$//' -e 's/^[[:space:]]+//' -e 's/[[:space:]]+$//' \
+    -e 's/counter packets [0-9]+ bytes [0-9]+/counter/' -e 's/ burst 5 packets//' \
+    -e 's/\{ ([^,{}]+) \}/\1/g' | grep -v -e '^$' -e "^delete table" | grep -vx "table inet $TABLE"
+}
+
 # ---------- live state ----------
 slice_dir() { echo "$CGROOT/user.slice/user-$1.slice"; }
 
@@ -246,7 +260,10 @@ slice_anon_bytes() {  # $1 uid -> unreclaimable (anon + shmem) bytes, 0 when it 
   d=$(slice_dir "$1"); f="$d/memory.stat"
   [ -d "$d" ] || { echo 0; return 0; }
   [ -r "$f" ] || die "cannot read $f"
-  awk '$1 == "anon" || $1 == "shmem" {n += $2} END {print n + 0}' "$f"
+  local n
+  n=$(awk '$1 == "anon" || $1 == "shmem" {n += $2} END {printf "%.0f\n", n}' "$f")
+  [[ $n =~ ^[0-9]+$ ]] || die "unparseable memory.stat in $d"
+  echo "$n"
 }
 
 to_bytes() { echo $(( ${1%G} * 1024 * 1024 * 1024 )); }
@@ -286,7 +303,13 @@ llama_swap_has_render() {  # the production runtime must keep the GPU after node
   id -nG "$user" 2>/dev/null | tr ' ' '\n' | grep -qx render
 }
 
-sshd_ports() { sshd -T 2>/dev/null | awk '$1 == "port" {print $2}'; }
+sshd_ports() {  # configured and live ssh ports (sshd -T, sshd listeners, ssh.socket)
+  {
+    sshd -T 2>/dev/null | awk '$1 == "port" {print $2}' || true
+    ss -Hltnp 2>/dev/null | awk '/"sshd/ {p = $4; sub(/.*:/, "", p); print p}' || true
+    systemctl show ssh.socket -p Listen --value 2>/dev/null | grep -oE ':[0-9]+ ' | tr -d ': ' || true
+  } | { grep -E '^[0-9]+$' || true; } | sort -u
+}
 
 # ---------- plan ----------
 do_plan() {
@@ -355,7 +378,7 @@ apply_memory() {  # installs the drop-in per human account and applies it to run
   # Record limits a running slice had before the guard, so rollback can put them back.
   while read -r uid name; do
     grep -q "^$uid " "$ETC/prior" 2>/dev/null && continue
-    [ -d "$(slice_dir "$uid")" ] || continue
+    [ -d "$(slice_dir "$uid")" ] || { echo "$uid max max max" >>"$ETC/prior"; continue; }
     echo "$uid $(cat "$(slice_dir "$uid")/memory.high" 2>/dev/null || echo max) $(cat "$(slice_dir "$uid")/memory.max" 2>/dev/null || echo max) $(cat "$(slice_dir "$uid")/memory.swap.max" 2>/dev/null || echo max)" >>"$ETC/prior"
   done <"$ETC/accounts.new"
   # A capped account that is no longer a human login (deleted, nologin) loses its guard drop-in,
@@ -440,7 +463,7 @@ apply_net() {
 
 install_self() {
   local src
-  src=$(readlink -f "${BASH_SOURCE[0]}")
+  src=$(readlink -f "${BASH_SOURCE[0]:-}")
   if [ "$src" != "$(readlink -f "$BIN" 2>/dev/null || true)" ]; then
     install -d -m 0755 "$(dirname "$BIN")"
     install -m 0755 "$src" "$BIN.new"
@@ -474,7 +497,7 @@ load_settings() {  # installed copy: settings recorded at apply win over default
 
 preflight() {  # every check that can fail runs before the first change
   local src c
-  src=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || true)
+  src=$(readlink -f "${BASH_SOURCE[0]:-}" 2>/dev/null || true)
   [ -f "$src" ] && grep -q 'INFER-595 m5-host-guard' "$src" \
     || die "run from a file, not piped into bash (apply installs this file as $BIN)"
   for c in nft gpasswd systemctl systemd-run ss ip stat install; do
@@ -544,38 +567,32 @@ do_verify() {
   done < <(human_accounts)
   if ! cmp -s "$ETC/tailnet.nft" <(render_nft); then echo "FAIL: $ETC/tailnet.nft missing or changed"; fail=1; fi
   if ! nft list table inet "$TABLE" >/dev/null 2>&1; then echo "FAIL: nft table inet $TABLE not loaded"; fail=1; fi
-  # The live chains must carry the expected policy (counters are dynamic and ignored).
-  local live
-  live=$(nft list table inet "$TABLE" 2>/dev/null | sed -E 's/counter packets [0-9]+ bytes [0-9]+/counter/g' || true)
-  for want in "iifname != \"$TAILNET_IF\" accept" "tcp dport { $(csv_ports "$ALLOW_TCP") } accept" \
-      "hook input priority filter - 5; policy accept;" "hook forward priority filter - 5; policy accept;" \
-      "ct status dnat counter drop" "chain tailnet_fwd"; do
-    grep -qF -- "$want" <<<"$live" || { echo "FAIL: live table lacks: $want"; fail=1; }
-  done
-  grep -qE '^\s*counter drop' <<<"$live" || { echo "FAIL: tailnet_in chain has no final drop"; fail=1; }
-  [ -z "$ALLOW_UDP" ] || grep -qF "udp dport" <<<"$live" || { echo "FAIL: live table lacks the UDP allow-list"; fail=1; }
-  systemctl is-enabled --quiet "$UNIT" || { echo "FAIL: $UNIT not enabled"; fail=1; }
-  systemctl is-active --quiet "$CHECK_UNIT.timer" || { echo "FAIL: $CHECK_UNIT.timer not active"; fail=1; }
-  local rgid n
+  # The live chains must equal the expected ones rule for rule (counters are dynamic and ignored).
+  if [ "$(nft list table inet "$TABLE" 2>/dev/null | normalize_nft)" != "$(render_nft | normalize_nft)" ]; then
+    echo "FAIL: live table inet $TABLE differs from $ETC/tailnet.nft"; fail=1
+  fi
+  local rgid n=0 st pending=""
   rgid=$(awk -F: '$1 == "render" {print $3}' "$GROUPDB")
-  if [ -n "$rgid" ] && [ -d "${M5_HOST_GUARD_PROC:-/proc}" ]; then
-    n=$(awk -v g="$rgid" -v min="$(uid_min)" '/^Uid:/ {u = $2} /^Groups:/ {for (i = 2; i <= NF; i++) if ($i == g && u >= min && u < 60000) {print FILENAME; nextfile}}' \
-      "${M5_HOST_GUARD_PROC:-/proc}"/[0-9]*/status 2>/dev/null | wc -l)
-    [ "$n" = 0 ] || echo "NOTE: $n login processes still carry the render group until their session ends (log out, restart tmux)"
+  if [ -n "$rgid" ]; then
+    for st in "${M5_HOST_GUARD_PROC:-/proc}"/[0-9]*/status; do
+      [ -r "$st" ] || continue
+      awk -v g="$rgid" -v min="$(uid_min)" '/^Uid:/ {u = $2} /^Groups:/ {for (i = 2; i <= NF; i++) if ($i == g && u >= min && u < 60000) f = 1} END {exit !f}' "$st" 2>/dev/null \
+        && n=$((n + 1))
+    done
+    [ "$n" = 0 ] || pending+="$n login processes still carry the render group (log out, restart tmux); "
   fi
   for d in $(gpu_nodes); do
     if world_accessible "$d"; then
       if [ -f "$UDEV_RULE" ]; then echo "FAIL: $d is world-accessible again"; fail=1
-      else echo "NOTE: GPU barrier NOT enforced: $d is world-accessible and llama-swap's render group is not confirmed"; fi
+      else pending+="$d is world-accessible and llama-swap's render group is not confirmed; "; fi
     fi
   done
-  local proto port addr pname
-  while read -r proto port addr pname; do
-    [ -n "$proto" ] || continue
-    port_allowed "$proto" "$port" || echo "NOTE: blocked on the tailnet: $proto $port $addr $pname"
-  done < <(tailnet_listeners)
   [ "$fail" = 0 ] || die "verification failed"
-  say "verified: memory caps, GPU groups and tailnet allow-list in force"
+  if [ -n "$pending" ]; then
+    say "memory caps and tailnet allow-list in force; GPU barrier INCOMPLETE: $pending"
+    exit 3
+  fi
+  say "verified: memory caps, GPU barrier and tailnet allow-list in force"
 }
 
 # ---------- lift / restore ----------
@@ -584,18 +601,18 @@ do_lift() {
   local min=${1:-120} uid name
   [[ $min =~ ^[0-9]+$ ]] && [ "$min" -ge 1 ] && [ "$min" -le 240 ] || die "minutes must be 1..240"
   [ -s "$ETC/accounts" ] && [ -x "$BIN" ] || die "not installed (run apply first)"
-  while read -r uid name; do
-    install -d -m 0755 "$RUN_DIR/user-$uid.slice.d"
-    render_lift >"$RUN_DIR/user-$uid.slice.d/$LIFT"
-  done <"$ETC/accounts"
+  ! ls "$RUN_DIR"/user-*.slice.d/$LIFT >/dev/null 2>&1 || die "a lift is already active; run restore first"
   # Arm the automatic restore before anything is lifted; no timer, no lift.
   systemctl stop m5-host-guard-restore.timer >/dev/null 2>&1 || true
   systemctl reset-failed m5-host-guard-restore.service m5-host-guard-restore.timer >/dev/null 2>&1 || true
   if ! systemd-run --quiet --unit=m5-host-guard-restore --on-active="${min}m" --timer-property=AccuracySec=1s \
     "$BIN" restore; then
-    while read -r uid name; do rm -f "$RUN_DIR/user-$uid.slice.d/$LIFT"; done <"$ETC/accounts"
     die "could not arm the automatic restore timer; the cap stays in force"
   fi
+  while read -r uid name; do
+    install -d -m 0755 "$RUN_DIR/user-$uid.slice.d"
+    render_lift >"$RUN_DIR/user-$uid.slice.d/$LIFT"
+  done <"$ETC/accounts"
   systemctl daemon-reload
   while read -r uid name; do
     systemctl is-active --quiet "user-$uid.slice" \
@@ -622,15 +639,16 @@ do_restore() {
 prior_value() { [[ $1 =~ ^[0-9]+$ ]] && echo "$1" || echo infinity; }
 
 # ---------- gpu-run ----------
-GPU_RUN_PROPS='MemoryHigh|MemoryMax|MemorySwapMax|Type|RuntimeMaxSec|CPUWeight|CPUQuota|IOWeight|Nice|TimeoutStopSec'
+GPU_RUN_PROPS='MemoryHigh|MemoryMax|MemorySwapMax|Type|CPUWeight|CPUQuota|IOWeight|Nice|TimeoutStopSec'
 
 do_gpu_run() {
   need_root
-  local unit="" bg="" props=() name home gid
+  local unit="" bg="" deadline="" props=() name home gid now left
   while [ $# -gt 0 ]; do
     case $1 in
       --unit) unit=${2:-}; shift 2 ;;
       --background) bg=1; shift ;;
+      --deadline-ms) deadline=${2:-}; shift 2 ;;
       -p)
         [[ ${2:-} =~ ^($GPU_RUN_PROPS)=[A-Za-z0-9.%]+$ ]] || die "property not allowed: ${2:-} (allowed: ${GPU_RUN_PROPS//|/, })"
         props+=(-p "$2"); shift 2 ;;
@@ -639,6 +657,10 @@ do_gpu_run() {
     esac
   done
   [ $# -gt 0 ] || die "no command given"
+  [[ $deadline =~ ^[0-9]{13}$ ]] || die "gpu-run runs only inside an exclusive maintenance window: pass --deadline-ms \"\$M5_MAINTENANCE_CHILD_DEADLINE_AT\""
+  now=$(date +%s)
+  left=$(( deadline / 1000 - now - 300 ))
+  [ "$left" -ge 60 ] || die "the maintenance window ends too soon (less than 6 minutes left)"
   [[ $unit =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "--unit must match ^[a-z0-9][a-z0-9-]{0,62}$"
   [[ ${SUDO_UID:-} =~ ^[0-9]+$ ]] || die "run through sudo as the owner account"
   [ -s "$ETC/accounts" ] && name=$(awk -v u="$SUDO_UID" '$1 == u {print $2}' "$ETC/accounts")
@@ -646,13 +668,13 @@ do_gpu_run() {
   gid=$(passwd_db | awk -F: -v u="$SUDO_UID" '$3 == u {print $4; exit}')
   home=$(passwd_db | awk -F: -v u="$SUDO_UID" '$3 == u {print $6; exit}')
   [[ $gid =~ ^[0-9]+$ ]] && [ -d "$home" ] || [ -n "$P" ] || die "cannot resolve $name's group or home"
-  logger -t m5-host-guard "gpu-run unit=$unit user=$name cmd=$(printf '%q ' "$@")" 2>/dev/null || true
+  logger -t m5-host-guard "gpu-run unit=$unit user=$name runtime_max=${left}s cmd=$(printf '%q ' "$@")" 2>/dev/null || true
   local mode=(--wait --pipe)
   [ -z "$bg" ] || mode=()
-  exec systemd-run --quiet --collect "${mode[@]}" --unit="$unit" --slice=system.slice \
+  exec systemd-run --quiet --collect ${mode[@]+"${mode[@]}"} --unit="$unit" --slice=system.slice \
     --uid="$SUDO_UID" --gid="$gid" -p SupplementaryGroups="render video" \
     -p WorkingDirectory="$home" -p OOMScoreAdjust=1000 -p NoNewPrivileges=yes \
-    -p MemoryMax=32G -p MemorySwapMax=0 "${props[@]}" -- "$@"
+    -p MemoryMax=32G -p MemorySwapMax=0 ${props[@]+"${props[@]}"} -p RuntimeMaxSec="$left" -- "$@"
 }
 
 # ---------- rollback ----------
@@ -685,11 +707,20 @@ do_rollback() {
         MemoryMax="$(prior_value "$mx")" MemorySwapMax="$(prior_value "$sw")"
     done <"$f"
   done
+  local rbfail=0
   if [ -f "$ETC/gpu-removed" ]; then
     while read -r name g; do
-      [ -n "$name" ] && gpasswd -a "$name" "$g" >/dev/null && say "re-added $name to $g"
+      [ -n "$name" ] || continue
+      if ! passwd_db | awk -F: -v n="$name" '$1 == n {f = 1} END {exit !f}'; then
+        say "account $name no longer exists; not re-added to $g"
+      elif gpasswd -a "$name" "$g" >/dev/null; then
+        say "re-added $name to $g"
+      else
+        echo "FAIL: could not re-add $name to $g" >&2; rbfail=1
+      fi
     done <"$ETC/gpu-removed"
   fi
+  [ "$rbfail" = 0 ] || die "rollback incomplete: group membership not restored; records kept in $ETC, rerun rollback"
   systemctl stop m5-host-guard-restore.timer >/dev/null 2>&1 || true
   rm -f "$ETC/accounts" "$ETC/accounts.new" "$ETC/gpu-removed" "$ETC/gpu-modes" "$ETC/settings" "$ETC/prior"
   rmdir "$ETC" 2>/dev/null || true

@@ -887,17 +887,20 @@ units) are not in user slices and are unaffected; llama-swap's `OOMScoreAdjust=9
 
 ```bash
 # from the Mac checkout (the script refuses to run piped into bash):
-ssh m5 'f=$(mktemp) && cat >"$f" && sudo bash "$f" plan; rm -f "$f"' < deploy/host-guard/install.sh
-ssh m5 'f=$(mktemp) && cat >"$f" && sudo bash "$f" apply; rm -f "$f"' < deploy/host-guard/install.sh
+ssh m5 'f=$(mktemp) && cat >"$f" && sudo bash "$f" plan; rc=$?; rm -f "$f"; exit $rc' < deploy/host-guard/install.sh
+ssh m5 'f=$(mktemp) && cat >"$f" && sudo bash "$f" apply; rc=$?; rm -f "$f"; exit $rc' < deploy/host-guard/install.sh
 sudo m5-host-guard lift 120                     # maintenance window: memory cap off, self-restores
 sudo m5-host-guard rollback                     # remove everything
 ```
 
 GPU evaluation envelopes that used `systemd-run --user` (for example `scripts/achilles-glm52-m5.sh`,
 the INFER-583 canary) would now be capped at 16G and lack the GPU groups. Run them as
-`sudo m5-host-guard gpu-run --unit <prefix>-<n> [--background] [-p MemoryMax=NG] -- <cmd>`:
-a transient system unit as the owner with `render video`, `OOMScoreAdjust=1000`, an allow-list of
-resource properties and a journal record. Apply refuses while a login session holds the GPU.
+`sudo m5-host-guard gpu-run --deadline-ms "$M5_MAINTENANCE_CHILD_DEADLINE_AT" --unit <prefix>-<n>
+[--background] [-p MemoryMax=NG] -- <cmd>` from the child of `npm run maintenance:run` (it refuses
+without a window deadline and stops the unit 5 minutes before it): a transient system unit as the owner with `render video`, `OOMScoreAdjust=1000`, an allow-list of
+resource properties and a journal record. Apply refuses while a login session holds the GPU. Verify exits 3 ("GPU barrier INCOMPLETE")
+while login processes still carry the render group (log out / restart tmux) or a device stays
+world-accessible.
 
 Allow another tailnet port deliberately with `sudo ALLOW_TCP="22 8080 <port>" m5-host-guard apply`
 and record why in the INFER ticket. Residual risk: an account with passwordless sudo can still
