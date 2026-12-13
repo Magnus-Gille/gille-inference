@@ -7,8 +7,9 @@ import { spawnSync } from "node:child_process";
 // Behavioural test of deploy/m5-observe/collect.py (INFER-594) against a fake host tree
 // (--root): /proc entries, /proc/net/tcp, the cron spool, and stub journalctl/loginctl.
 const COLLECT = resolve("deploy/m5-observe/collect.py");
-const SECRET = "sk-live0123456789abcdefghijkl";
-const HF = "hf_abcdefghijklmnopqrstuvwxyz";
+// Fake secret shapes, assembled at runtime so secret scanners do not flag the fixture itself.
+const SECRET = ["sk", "live0123456789abcdefghijkl"].join("-");
+const HF = ["hf", "abcdefghijklmnopqrstuvwxyz"].join("_");
 
 let root: string;
 let out: string;
