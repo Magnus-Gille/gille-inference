@@ -17,6 +17,8 @@
 #                                                     # minutes, then it restores itself
 #   sudo m5-host-guard restore                        # end a lift early
 #   sudo m5-host-guard rollback                       # remove everything apply installed
+#   sudo m5-host-guard gpu-run --unit NAME [--background] [-p KEY=VALUE]... -- CMD [ARGS...]
+#                                                     # owner-approved envelope that needs the GPU
 #
 # Barriers:
 #   1. Memory: each human login account (UID_MIN..59999 with a login shell) gets a cap on its
@@ -29,6 +31,10 @@
 #      contain an -ngl server. Human accounts are removed from the render and video groups;
 #      llama-swap and envelope units get the GPU through their own SupplementaryGroups and
 #      DeviceAllow. Applies to new logins; existing sessions keep the groups until they end.
+#      Owner-approved evaluation envelopes that need the GPU (formerly `systemd-run --user ...`)
+#      run through `sudo m5-host-guard gpu-run`: a transient system unit as the invoking owner with
+#      SupplementaryGroups=render video, outside the login cap, OOMScoreAdjust=1000 (it dies
+#      before production), only an allow-list of resource properties, and a journal record.
 #      A world-accessible /dev/kfd or renderD* node is narrowed to 0660 root:render (udev rule plus
 #      chmod), but only when llama-swap.service runs as root or has the render group.
 #   3. Network: an nftables table drops inbound traffic on the tailnet interface except
@@ -478,6 +484,17 @@ preflight() {  # every check that can fail runs before the first change
   ip link show "$TAILNET_IF" >/dev/null 2>&1 || die "interface $TAILNET_IF not found; set TAILNET_IF"
   render_nft | nft -c -f - || die "nft rejected the rules; nothing changed"
   human_accounts | grep -q . || die "no human login account found; refusing to guess"
+  # A GPU job running in a login session (e.g. an envelope started with systemd-run --user) would
+  # be capped or lose the GPU at its next start: wait until it has finished.
+  local uid name pid
+  while read -r uid name; do
+    [ -d "$(slice_dir "$uid")" ] || continue
+    while read -r pid; do
+      if ls -l "${M5_HOST_GUARD_PROC:-/proc}/$pid/fd" 2>/dev/null | grep -qE -- '-> (/dev/kfd|/dev/dri/renderD)'; then
+        [ "${FORCE:-0}" = 1 ] || die "$name has a GPU process (pid $pid) in its login session; apply after it has finished (or FORCE=1). Nothing changed."
+      fi
+    done < <(cat $(find "$(slice_dir "$uid")" -name cgroup.procs 2>/dev/null) /dev/null 2>/dev/null)
+  done < <(human_accounts)
 }
 
 do_apply() {
@@ -604,6 +621,40 @@ do_restore() {
 
 prior_value() { [[ $1 =~ ^[0-9]+$ ]] && echo "$1" || echo infinity; }
 
+# ---------- gpu-run ----------
+GPU_RUN_PROPS='MemoryHigh|MemoryMax|MemorySwapMax|Type|RuntimeMaxSec|CPUWeight|CPUQuota|IOWeight|Nice|TimeoutStopSec'
+
+do_gpu_run() {
+  need_root
+  local unit="" bg="" props=() name home gid
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --unit) unit=${2:-}; shift 2 ;;
+      --background) bg=1; shift ;;
+      -p)
+        [[ ${2:-} =~ ^($GPU_RUN_PROPS)=[A-Za-z0-9.%]+$ ]] || die "property not allowed: ${2:-} (allowed: ${GPU_RUN_PROPS//|/, })"
+        props+=(-p "$2"); shift 2 ;;
+      --) shift; break ;;
+      *) die "usage: m5-host-guard gpu-run --unit NAME [--background] [-p KEY=VALUE]... -- CMD [ARGS...]" ;;
+    esac
+  done
+  [ $# -gt 0 ] || die "no command given"
+  [[ $unit =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "--unit must match ^[a-z0-9][a-z0-9-]{0,62}$"
+  [[ ${SUDO_UID:-} =~ ^[0-9]+$ ]] || die "run through sudo as the owner account"
+  [ -s "$ETC/accounts" ] && name=$(awk -v u="$SUDO_UID" '$1 == u {print $2}' "$ETC/accounts")
+  [ -n "${name:-}" ] || die "UID $SUDO_UID is not a guarded human account"
+  gid=$(passwd_db | awk -F: -v u="$SUDO_UID" '$3 == u {print $4; exit}')
+  home=$(passwd_db | awk -F: -v u="$SUDO_UID" '$3 == u {print $6; exit}')
+  [[ $gid =~ ^[0-9]+$ ]] && [ -d "$home" ] || [ -n "$P" ] || die "cannot resolve $name's group or home"
+  logger -t m5-host-guard "gpu-run unit=$unit user=$name cmd=$(printf '%q ' "$@")" 2>/dev/null || true
+  local mode=(--wait --pipe)
+  [ -z "$bg" ] || mode=()
+  exec systemd-run --quiet --collect "${mode[@]}" --unit="$unit" --slice=system.slice \
+    --uid="$SUDO_UID" --gid="$gid" -p SupplementaryGroups="render video" \
+    -p WorkingDirectory="$home" -p OOMScoreAdjust=1000 -p NoNewPrivileges=yes \
+    -p MemoryMax=32G -p MemorySwapMax=0 "${props[@]}" -- "$@"
+}
+
 # ---------- rollback ----------
 do_rollback() {
   need_root
@@ -653,6 +704,7 @@ case $cmd in
   lift) load_settings; do_lift "${2:-120}" ;;
   restore) load_settings; do_restore ;;
   rollback) do_rollback ;;
+  gpu-run) load_settings; shift; do_gpu_run "$@" ;;
   render-nft) do_render() { validate_settings; render_nft; }; do_render ;;
-  *) die "usage: $0 plan|apply|verify|lift [minutes]|restore|rollback" ;;
+  *) die "usage: $0 plan|apply|verify|lift [minutes]|restore|rollback|gpu-run" ;;
 esac

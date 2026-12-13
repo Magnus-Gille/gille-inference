@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -226,6 +226,18 @@ describe("m5-host-guard (INFER-595)", () => {
     expect(readFileSync(join(dir, "group"), "utf8")).toContain("render:x:992:magnus");
   });
 
+  it("refuses to apply while a login session holds the GPU (running envelope)", () => {
+    const scope = join(env.CG, "user.slice/user-1000.slice/user@1000.service/app.slice/run-u1.service");
+    mkdirSync(scope, { recursive: true });
+    writeFileSync(join(scope, "cgroup.procs"), "4242\n");
+    mkdirSync(join(dir, "proc/4242/fd"), { recursive: true });
+    symlinkSync("/dev/kfd", join(dir, "proc/4242/fd/7"));
+    const r = run("apply");
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("GPU process (pid 4242)");
+    expect(existsSync(join(dir, "etc/systemd/system/user-1000.slice.d"))).toBe(false);
+  });
+
   it("always keeps ssh in the allow-list and rejects bad ports", () => {
     env.ALLOW_TCP = "8080";
     expect(run("render-nft").stdout).toContain("tcp dport { 22, 8080 } accept");
@@ -269,6 +281,19 @@ describe("m5-host-guard (INFER-595)", () => {
     expect(r.stderr).toContain("cap stays in force");
     expect(readFileSync(join(env.CG, "user.slice/user-1000.slice/memory.max"), "utf8").trim()).toBe(String(16 * 2 ** 30));
     expect(existsSync(join(dir, "run/systemd/system/user-1000.slice.d/99-m5-host-guard-lift.conf"))).toBe(false);
+  });
+
+  it("gpu-run starts an owner envelope as a system unit with the GPU groups and allowed properties only", () => {
+    expect(run("apply").status).toBe(0);
+    env.SUDO_UID = "1000";
+    const r = run("gpu-run", "--unit", "lfm3-canary-1", "--background", "-p", "MemoryMax=40G", "--", "llama-server", "-ngl", "999");
+    expect(r.status, r.stderr).toBe(0);
+    const log = readFileSync(join(dir, "state/log"), "utf8");
+    expect(log).toMatch(/systemd-run --quiet --collect --unit=lfm3-canary-1 --slice=system.slice --uid=1000 --gid=1000 -p SupplementaryGroups=render video .*-p OOMScoreAdjust=1000 .*-p MemoryMax=32G -p MemorySwapMax=0 -p MemoryMax=40G -- llama-server -ngl 999/);
+    expect(run("gpu-run", "--unit", "x", "-p", "ExecStartPre=/bin/sh", "--", "true").status).not.toBe(0);
+    expect(run("gpu-run", "--unit", "../x", "--", "true").status).not.toBe(0);
+    env.SUDO_UID = "994";
+    expect(run("gpu-run", "--unit", "x", "--", "true").stderr).toContain("not a guarded human account");
   });
 
   it("rollback removes everything and restores GPU group membership", () => {

@@ -893,6 +893,12 @@ sudo m5-host-guard lift 120                     # maintenance window: memory cap
 sudo m5-host-guard rollback                     # remove everything
 ```
 
+GPU evaluation envelopes that used `systemd-run --user` (for example `scripts/achilles-glm52-m5.sh`,
+the INFER-583 canary) would now be capped at 16G and lack the GPU groups. Run them as
+`sudo m5-host-guard gpu-run --unit <prefix>-<n> [--background] [-p MemoryMax=NG] -- <cmd>`:
+a transient system unit as the owner with `render video`, `OOMScoreAdjust=1000`, an allow-list of
+resource properties and a journal record. Apply refuses while a login session holds the GPU.
+
 Allow another tailnet port deliberately with `sudo ALLOW_TCP="22 8080 <port>" m5-host-guard apply`
 and record why in the INFER ticket. Residual risk: an account with passwordless sudo can still
 escape; other projects' agents must not log in as the owner (INFER-596). Detection: INFER-594.
