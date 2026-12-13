@@ -200,10 +200,30 @@ describe("m5-observe collector", () => {
     symlinkSync(join(root, "secret-dir"), join(root, "home/eve/.config/systemd/user"));
     const snap = collect();
     const p = snap.processes.find((x: any) => x.pid === 950);
-    expect(p.cmd).toEqual({ program: "llama-server", flags: {}, script: null, argc: 12 });
+    // --host carried a secret (dropped), -a and --prompt operands are consumed unread, -m is not a .gguf
+    // without a secret shape; only the typed port survives.
+    expect(p.cmd).toEqual({ program: "llama-server", flags: { "--port": 80 }, script: null, argc: 12 });
     expect(p.argv_secrets).toBeGreaterThanOrEqual(1);
     expect(JSON.stringify(snap)).not.toContain("my-alias");
     expect(snap.user_units).toEqual([{ home: "magnus", target: "default.target", unit: "real.service" }]);
     expect(snap.summary_text).toContain("M5 snapshot");
+  });
+
+  it("labels names, follows every socket holder and parses cron wrappers", () => {
+    // Socket-activated listener: pid 1 and the user-session server share the inode.
+    proc({ pid: 1, uid: 0, comm: "systemd", argv: ["/sbin/init"], rssKiB: 10000, cgroup: "/init.scope", sockets: [2001] });
+    proc({ pid: 960, uid: 1000, comm: "evil\nname x", argv: ["llama-server", "--host", "fe80::1%eth0 secret text"], rssKiB: 300 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope", sockets: [2001] });
+    put("/proc/net/tcp", readFileSync(join(root, "proc/net/tcp"), "utf8") + tcpLine(9, "00000000", 9999, 1000, 2001) + "\n");
+    put("/var/spool/cron/crontabs/root", "0 1 * * * timeout 5m /usr/bin/backup\n0 2 * * * flock -w 10 /tmp/b.lock /usr/bin/rsync-job\n0 3 * * * sudo -u x /bin/thing\n");
+    const snap = collect();
+    const l = snap.listeners.find((x: any) => x.port === 9999);
+    expect(l).toMatchObject({ pid: 960, holders: [1, 960] });
+    const p = snap.processes.find((x: any) => x.pid === 960);
+    expect(p.comm).toBe("evil?name?x");
+    expect(p.cmd.flags).toEqual({});
+    expect(JSON.stringify(snap)).not.toContain("secret text");
+    expect(snap.alerts.some((a: any) => a.kind === "exposed_listener" && a.text.startsWith("evil?name?x (pid 960"))).toBe(true);
+    const rootCron = snap.cron.user_entries.filter((e: any) => e.user === "root").map((e: any) => e.program);
+    expect(rootCron).toEqual(["backup", "rsync-job", null]);
   });
 });
