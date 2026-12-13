@@ -28,7 +28,7 @@ stays content-blind" and "Secrets and live state never enter Git").
 | Network | The Remote Control transport is outbound HTTPS only, with no inbound port. An OS firewall rule keyed on the `claude-op` UID rejects loopback TCP except the gateway port, so tools cannot reach the model backend around gateway admission or the GPU lease. This is a **prerequisite** for starting the service (see "Loopback isolation"). |
 | Supervision | systemd **system** unit running as `claude-op` in a **dedicated** tmux socket, `Restart=always`, refusing to start unless the loopback rule is loaded. |
 
-This supervised unit, together with the extra-folder units below, is the **only** sanctioned Remote Control server on the M5. Do not start
+This supervised unit, together with the per-project units below, is the **only** sanctioned Remote Control server on the M5. Do not start
 `claude remote-control` by hand, and do not run Remote Control sessions outside this unit (other on-box agent workloads, such as
 the gateway's `code_loop` cage, use their own supervised, hardened units); see
 [ADR-010](./adr-010-m5-host-security-ownership.md).
@@ -36,58 +36,60 @@ the gateway's `code_loop` cage, use their own supervised, hardened units); see
 All invariants in `AGENTS.md` still apply: the serial GPU and its lease, controlled-evaluation
 envelopes, and production changes only on the owner's explicit confirmation.
 
-## Extra folders (INFER-591)
+## Other projects (INFER-591, INFER-596)
 
-Another project's folder is served by its **own** system unit `claude-rc-<name>.service`, not by
-adding folders to `claude-rc.service`. [`deploy/claude-op/add-folder.sh`](../deploy/claude-op/add-folder.sh)
-installs it after `harden.sh` has been applied and verified. The extra unit keeps everything in
-the contract above: the same `claude-op` account (no new identity, groups or sudo), the same UID
-loopback rule as a start precondition, the same root-owned `--settings` and managed settings,
-`ProtectProc=invisible`, `--spawn worktree` and `--permission-mode default`. Because these
-folders are for long CPU jobs beside production, it adds:
+Other projects never share `claude-op` (an approved command in one project could otherwise change
+state that another unit executes, outside its caps). Each approved project gets its **own**
+service account `claude-<name>` and its own system unit `claude-rc-<name>.service`, installed by
+[`deploy/claude-op/project-rc.sh`](../deploy/claude-op/project-rc.sh). The base unit and
+`harden.sh` are unchanged.
 
-| Control | Why |
+| Control | Setting |
 | --- | --- |
-| `MemoryMax` (no swap), `MemoryHigh` below it, private `/dev/shm` with a size | The job's memory is bounded and freed when the unit stops. |
-| Host-memory reserve: a root precheck refuses to start unless `MemAvailable >= MemoryMax + floor`, and a root guard unit (`claude-rc-<name>-guard`, bound to the unit) stops it within seconds when `MemAvailable` falls below the floor | The M5's GPU memory is host RAM outside any cgroup and gateway admission does not see this unit, so a cgroup cap alone does not protect a model start. Production wins: the job is stopped, not the model. |
-| `OOMScoreAdjust=1000`, `OOMPolicy=continue` | Above the model runtime (900, `deploy/systemd/llama-swap-memory.conf`) as a last resort if the guard is too slow; one killed worker does not end the sessions. |
-| `CPUQuota`, `CPUWeight=idle`, `Nice=19`, `IOSchedulingClass=idle` | Production and gateway work keep priority. |
-| `PrivateTmp=yes` and its own tmux socket under `/run/claude-rc-<name>/` | A session cannot reach the base unit's tmux server (shared `/tmp/tmux-<uid>/`) and start work outside the caps. |
-| `claude-op` denied in cron/at, polkit rule against linger | No other same-UID route that runs work outside a capped unit. `add` aborts if a crontab, queued `at` job or linger exists. |
-| `PartOf=` and `Requisite=claude-rc.service` | Stops with the base unit and never runs without it, so a base re-hardening or a disabled base unit never leaves it running alone. |
-| `--capacity` | Few concurrent sessions per folder. |
+| Identity | `claude-<name>`, only its own group, no sudo, home `0750`. The script re-runs the OS boundary check as that account (gateway secrets and data, `/home/magnus`, `/home/claude-op`, other accounts) and aborts on anything readable. |
+| Settings | The host-wide managed settings from `harden.sh` (verified to still carry the contract) and the root-owned `--settings` file; `--permission-mode default`, `--spawn worktree`. |
+| Network | UID nft table `claude_rc_<name>`, loaded and verified by a root precheck before every start: DNS only to the systemd-resolved stub, every local address refused (backend, gateway, tailnet IP, ssh), private, CGNAT/tailnet, link-local and multicast ranges refused, IPv6 refused, public internet only via the default gateway. Defence in depth in the unit: `IPAddressDeny` for the same ranges (both directions, so nothing in the unit is reachable from the tailnet or LAN) and `/run/tailscale` hidden. |
+| Own CPU model server | Optional per project (`LO_PORTS`): the account may listen on and connect to one loopback port range, for a model server it runs **inside** its capped unit. No GPU (`PrivateDevices=yes`, no `render`/`video`), no production backend, no other local service: install aborts if anything else listens in the range. This is the sanctioned replacement for hand-started servers as `magnus` (INFER-595). |
+| Memory | `MemoryMax` (no swap), `MemoryHigh`, private `/dev/shm` with a size. A root precheck refuses to start unless `MemAvailable >= MemoryMax + floor`; a root guard unit bound to the project unit SIGKILLs the whole cgroup within about a second when `MemAvailable` falls below the floor. GPU memory on the M5 is host RAM outside any cgroup and admission does not see these units, so production wins: the job is killed, not a model. `OOMScoreAdjust=1000` (models: 900) is the last resort. |
+| CPU and IO | `CPUQuota`, `CPUWeight=idle`, `Nice=19`, `IOSchedulingClass=idle`. |
+| Escapes | `PrivateTmp`, own tmux socket under `/run/claude-rc-<name>/`; the account is denied in cron (and in at when an at policy file exists; with none, only root may use at), a polkit rule forbids linger, and `add` aborts on an existing crontab, at job or linger. After start, every process of the account must be inside the unit. |
+| Fail-closed | Any abort, including on a re-apply of a running unit, leaves the unit stopped and disabled. It is enabled only after the caps are verified with `systemctl show` and in the cgroup files. |
 
-Rules:
+Approved projects (a new one, or bigger caps, needs a reviewed change to the allow-list and an
+`INFER` ticket):
 
-- Only names in the script's allow-list are accepted. A new folder or bigger caps need a reviewed
-  change to that list and an `INFER` ticket first. Today: `sagascript` →
-  `/home/claude-op/work/sagascript`, 40 GiB, 16 CPUs, 1 session, 16 GiB host reserve (INFER-591).
-- The folder must already exist, be owned by `claude-op`, be the top of a git work tree and not be
-  a link; the root precheck repeats this before every start. The script never creates or changes
-  the folder.
-- `add` re-checks the base digest and also what a digest cannot see: `claude-op`'s groups, sudo
-  and any settings or unit drop-ins. Any abort after the unit files are written leaves the unit
-  stopped and disabled; it is enabled only after the caps are verified in `systemctl show` and in
-  the cgroup files.
-- A guard stop ends the job: long jobs must checkpoint. At boot or after a failed precheck the unit
-  retries every 30 s, so it starts once enough memory is free.
-- No GPU: `claude-op` is not in `render`/`video`. No backend: the loopback rule applies per UID, so
-  it also covers this unit. Other network egress follows the base contract (see the open items in
-  INFER-561).
-- Content handling is the same as above: transcripts go to Anthropic, so only public data and the
-  project's own code belong in these sessions.
-- `harden.sh` treats `claude-rc-<name>.service` as managed only when `add-folder.sh` has verified
-  it (`/etc/claude-op/extra-<name>.sha256` exists).
+| Name | Account and folder | Caps | Ticket |
+| --- | --- | --- | --- |
+| `sagascript` | `claude-sagascript`, `~/work/sagascript` | 40 GiB, 16 CPUs, 1 session, 16 GiB host reserve | INFER-591 |
+| `dronelab` | `claude-dronelab`, `~/work/dronelab` | 32 GiB, 16 CPUs, 2 sessions, 16 GiB host reserve, loopback ports 18200-18209 | INFER-596 |
+
+**Owner preparation (once per project, as the admin user; start no agent session here):**
 
 ```sh
-# as the admin user, on the M5, from a checkout of an accepted revision
-bash deploy/claude-op/add-folder.sh add sagascript      # install or re-apply, start, verify caps, enable
-bash deploy/claude-op/add-folder.sh remove sagascript   # stop, disable, delete the units (folder kept)
+NAME=sagascript   # or dronelab
+sudo useradd --system --create-home --home-dir /home/claude-$NAME --shell /bin/bash --user-group claude-$NAME
+sudo chmod 750 /home/claude-$NAME
+sudo -iu claude-$NAME
+#   as claude-$NAME:
+#   curl -fsSL https://claude.ai/install.sh | bash
+#   git clone <the project's repository> ~/work/$NAME
+#   ~/.local/bin/claude auth login        # the owner's claude.ai subscription
+#   exit                                  # leave no process of the account running
+bash deploy/claude-op/project-rc.sh add $NAME   # from a checkout of the accepted revision
 ```
 
-On the first start the new server may ask once whether to trust the workspace; answer in
-`sudo -u claude-op env TERM=xterm-256color tmux -S /run/claude-rc-<name>/tmux.sock attach -t rc`
-(then Ctrl-b d). It then appears as the Remote Control environment `m5-<name>`.
+The installer streams the vendor's Claude Code installer into `bash`; the project's INFER ticket
+records that trust, as for `claude-op`. On the first start the server may ask once whether to
+trust the workspace; answer in
+`sudo -u claude-$NAME env TERM=xterm-256color tmux -S /run/claude-rc-$NAME/tmux.sock attach -t rc`
+(then Ctrl-b d). It then appears as the Remote Control environment `m5-<name>`, so the project's
+cloud threads can start sessions there that keep running when the owner's laptop sleeps.
+`project-rc.sh remove <name>` stops and deletes the units and rules; the account is removed by hand.
+
+Rules for the sessions: a guard kill ends the job, so long jobs checkpoint and resume; only public
+data and the project's own code (transcripts go to Anthropic); results stay in the account's home
+or are pushed by the project's own means. Residual: a service that starts listening in a
+project's `LO_PORTS` range after installation is not re-checked at each start.
 
 ## Installation (owner, one time)
 

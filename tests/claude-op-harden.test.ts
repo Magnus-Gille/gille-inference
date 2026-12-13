@@ -61,94 +61,107 @@ describe("claude-op harden.sh", () => {
   });
 });
 
-// INFER-591: extra folders served by their own capped unit with the same isolation.
-describe("claude-op add-folder.sh", () => {
-  const ADD = "deploy/claude-op/add-folder.sh";
-  const add = readFileSync(ADD, "utf8");
+// INFER-591: other projects get their own account and a capped unit; never claude-op's.
+describe("claude-op project-rc.sh", () => {
+  const SCRIPT_P = "deploy/claude-op/project-rc.sh";
+  const p = readFileSync(SCRIPT_P, "utf8");
   const block = (tag: string) => {
-    const start = add.indexOf(`<<${tag}\n`);
+    const start = p.indexOf(`<<${tag}\n`);
     expect(start, `heredoc ${tag}`).toBeGreaterThan(0);
-    return add.slice(start, add.indexOf(`\n${tag}\n`, start));
+    return p.slice(start, p.indexOf(`\n${tag}\n`, start));
   };
   const unit = block("UNIT");
 
   it("parses as bash", () => {
-    execFileSync("bash", ["-n", ADD]);
+    execFileSync("bash", ["-n", SCRIPT_P]);
   });
 
   it("rejects names outside the allow-list before touching the host", () => {
-    for (const name of ["../../etc", "other"]) {
+    for (const name of ["../../etc", "other", "op"]) {
       let out = "";
       try {
-        execFileSync("bash", [ADD, "add", name], { encoding: "utf8", stdio: "pipe" });
+        execFileSync("bash", [SCRIPT_P, "add", name], { encoding: "utf8", stdio: "pipe" });
       } catch (err) {
         out = String((err as { stdout?: string }).stdout ?? "");
       }
-      expect(out).toContain("is not an approved extra folder");
+      expect(out).toContain("is not an approved project");
     }
-    expect(add.indexOf("not an approved extra folder")).toBeLessThan(add.indexOf("sudo -n true"));
+    expect(p.indexOf("not an approved project (see")).toBeLessThan(p.indexOf("sudo -n true"));
   });
 
-  it("keeps the base unit's isolation and firewall gate", () => {
-    expect(unit).toContain("User=claude-op");
-    expect(unit).toContain("ExecStartPre=+/etc/claude-op/check-firewall.sh");
-    expect(unit).toContain("ExecStartPre=+${PRECHECK}");
+  it("runs under the project's own account, never claude-op", () => {
+    expect(p).toContain("ACCT=claude-$NAME");
+    expect(unit).toContain("User=$ACCT");
+    expect(unit).not.toContain("claude-op/.local");
+    expect(p).toContain('[ "$UID_N" != "$(id -u claude-op)" ]');
+    expect(p).toContain("/home/claude-op)"); // claude-op's home is a protected path for the account
+  });
+
+  it("keeps the hardened Remote Control contract", () => {
+    expect(unit).toContain("ExecStartPre=+$ETC/check-egress.sh");
     expect(unit).toContain("ProtectProc=invisible");
     expect(unit).toContain("--settings /etc/claude-op/rc-settings.json");
     expect(unit).toContain("--permission-mode default");
     expect(unit).toContain("--spawn worktree");
+    expect(p).toContain('s.get("allowManagedPermissionRulesOnly") is True');
   });
 
-  it("cannot reach the uncapped base tmux server", () => {
-    expect(unit).toContain("PrivateTmp=yes");
-    expect(unit).toMatch(/tmux -S \$\{SOCK\} new-session/);
-    expect(unit).not.toMatch(/tmux -L /);
-    expect(add).toContain("SOCK=/run/$UNIT/tmux.sock");
+  it("limits egress to the DNS stub and the public internet", () => {
+    const nft = block("NFT");
+    expect(nft).toContain("meta skuid $UID_N fib daddr type local reject");
+    expect(nft).toContain("meta skuid $UID_N ip daddr { $BLOCKED_V4 } reject");
+    expect(nft).toContain("meta skuid $UID_N meta nfproto ipv6 reject");
+    expect(nft.trimEnd().split("\n").slice(-3)[0]).toContain("meta skuid $UID_N reject");
+    expect(unit).toContain("InaccessiblePaths=-/run/tailscale");
+    expect(unit).toMatch(/IPAddressDeny=127\.0\.0\.0\/8 .*::\/0/);
+    expect(unit).toContain("IPAddressAllow=127.0.0.53 127.0.0.54");
   });
 
-  it("caps memory, swap, CPU and makes the unit the first OOM victim", () => {
-    for (const k of ["MemoryMax=${MEM_MAX}", "MemoryHigh=${MEM_HIGH}", "MemorySwapMax=0",
-      "CPUQuota=${CPU_QUOTA}", "CPUWeight=idle", "Nice=19", "OOMScoreAdjust=1000"]) {
+  it("lets a project reach only its own loopback port range, never other local services", () => {
+    const nft = block("NFT");
+    expect(nft).toContain("meta skuid $UID_N ct direction reply accept");
+    expect(nft.indexOf("${lo}")).toBeLessThan(nft.indexOf("fib daddr type local reject"));
+    expect(p).toContain('lo="    meta skuid $UID_N ip daddr 127.0.0.1 tcp dport $LO_PORTS accept"');
+    expect(p).toContain('ABORT: LO_PORTS covers protected port $port');
+    expect(p).toContain('ABORT: another process listens in $LO_PORTS');
+    expect(unit).toContain("PrivateDevices=yes");
+    expect(p).toMatch(/sagascript\)[\s\S]*?LO_PORTS= ;;/);
+  });
+
+  it("caps memory, swap and CPU and makes the unit the first OOM victim", () => {
+    for (const k of ["MemoryMax=$MEM_MAX", "MemoryHigh=$MEM_HIGH", "MemorySwapMax=0", "CPUQuota=$CPU_QUOTA",
+      "CPUWeight=idle", "Nice=19", "OOMScoreAdjust=1000", "PrivateTmp=yes", "TemporaryFileSystem=/dev/shm:size=$SHM"]) {
       expect(unit).toContain(k);
     }
-    // llama-swap is 900 (deploy/systemd/llama-swap-memory.conf): this unit must die first.
     expect(readFileSync("deploy/systemd/llama-swap-memory.conf", "utf8")).toContain("OOMScoreAdjust=900");
   });
 
-  it("reserves host memory at start and stops the unit when it runs short", () => {
-    expect(block("CHK")).toMatch(/MemAvailable[\s\S]*-ge \$\{NEED_KIB\}/);
+  it("reserves host memory at start and SIGKILLs the whole unit when memory runs short", () => {
+    expect(block("CHK")).toMatch(/MemAvailable[\s\S]*-ge "\\\$need"/);
     const guard = block("GRD");
-    expect(guard).toMatch(/-lt \$\{FLOOR_KIB\}/);
-    expect(guard).toContain("systemctl stop --no-block ${UNIT}.service");
-    expect(unit).toContain("BindsTo=${GUARD}.service");
+    expect(guard).toContain("systemctl kill --kill-whom=all --signal=SIGKILL $UNIT.service");
+    expect(unit).toContain("BindsTo=$GUARD.service");
   });
 
-  it("follows the base unit and never runs without it", () => {
-    expect(unit).toContain("PartOf=claude-rc.service");
-    expect(unit).toContain("Requisite=claude-rc.service");
+  it("closes cron and linger and never widens at", () => {
+    expect(p).toContain('echo "$ACCT" | sudo tee -a /etc/cron.deny');
+    expect(p).toContain('action.id == "org.freedesktop.login1.set-self-linger"');
+    expect(p).toMatch(/elif sudo test -e \/etc\/at\.deny; then/);
   });
 
-  it("closes cron, at and linger for claude-op", () => {
-    expect(add).toContain('deny "$CRON_ALLOW" "$CRON_DENY"');
-    expect(add).toContain('deny "$AT_ALLOW" "$AT_DENY"');
-    expect(add).toContain('action.id == "org.freedesktop.login1.set-self-linger"');
-    expect(add).toContain("POLKIT_RULE=/etc/polkit-1/rules.d/49-claude-op-no-linger.rules");
-  });
-
-  it("requires the verified base hardening and enables only after verification", () => {
-    expect(add).toContain("/etc/claude-op/applied.sha256");
-    const enable = add.lastIndexOf('sudo systemctl enable "$UNIT"');
-    const verify = add.indexOf('echo "ABORT: verification failed');
-    const trapSet = add.indexOf("trap 'echo \"aborting");
-    const trapClear = add.indexOf("trap - EXIT");
-    expect(verify).toBeGreaterThan(0);
-    expect(enable).toBeGreaterThan(verify);
+  it("stays stopped and disabled on any abort until verification passes", () => {
+    const trapSet = p.indexOf("trap 'echo \"aborting");
+    const firstChange = p.indexOf("sudo tee -a /etc/cron.deny");
+    const verify = p.indexOf('echo "ABORT: verification failed');
+    const enable = p.lastIndexOf('sudo systemctl enable "$UNIT"');
+    const trapClear = p.indexOf("trap - EXIT");
     expect(trapSet).toBeGreaterThan(0);
+    expect(trapSet).toBeLessThan(firstChange);
+    expect(enable).toBeGreaterThan(verify);
     expect(trapClear).toBeGreaterThan(enable);
   });
 
-  it("is recognised as managed by harden.sh only after add-folder.sh verified it", () => {
-    expect(src).toContain('[ "$cg" = /system.slice/claude-rc.service ]');
-    expect(src).toContain("/etc/claude-op/extra-${BASH_REMATCH[1]}.sha256");
+  it("leaves harden.sh and the base unit unchanged", () => {
+    expect(src).toContain("if sudo grep -q 'system.slice/claude-rc.service'");
   });
 });
