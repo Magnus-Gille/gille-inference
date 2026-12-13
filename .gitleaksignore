@@ -8,3 +8,6 @@ a28449ce99522ee0e020659f376839b2ba243805:tests/manual-promotion.test.ts:generic-
 # INFER-543: the first PR commit named the regression test's fake bearer value inline as a string
 # literal. The follow-up commit builds the sentinel from parts; this covers only that historical line.
 56e6b86d64c0785d126cb2eeedfe61aad35197ed:tests/autonomy-notify.test.ts:generic-api-key:8
+# INFER-594: the first PR commit named the observer test's fake sk- value inline as a string
+# literal. The follow-up commit builds it from parts; this covers only that historical line.
+480f1ab91b587289265cc748bacc28b9adb1f343:tests/m5-observe.test.ts:generic-api-key:10
