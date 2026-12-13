@@ -65,31 +65,45 @@ describe("claude-op harden.sh", () => {
 describe("claude-op add-folder.sh", () => {
   const ADD = "deploy/claude-op/add-folder.sh";
   const add = readFileSync(ADD, "utf8");
-  const unitStart = add.indexOf("<<UNIT\n");
-  const unit = add.slice(unitStart, add.indexOf("\nUNIT\n", unitStart));
+  const block = (tag: string) => {
+    const start = add.indexOf(`<<${tag}\n`);
+    expect(start, `heredoc ${tag}`).toBeGreaterThan(0);
+    return add.slice(start, add.indexOf(`\n${tag}\n`, start));
+  };
+  const unit = block("UNIT");
 
   it("parses as bash", () => {
     execFileSync("bash", ["-n", ADD]);
   });
 
   it("rejects names outside the allow-list before touching the host", () => {
-    let out = "";
-    try {
-      execFileSync("bash", [ADD, "add", "../../etc"], { encoding: "utf8", stdio: "pipe" });
-    } catch (err) {
-      out = String((err as { stdout?: string }).stdout ?? "");
+    for (const name of ["../../etc", "other"]) {
+      let out = "";
+      try {
+        execFileSync("bash", [ADD, "add", name], { encoding: "utf8", stdio: "pipe" });
+      } catch (err) {
+        out = String((err as { stdout?: string }).stdout ?? "");
+      }
+      expect(out).toContain("is not an approved extra folder");
     }
-    expect(out).toContain("is not an approved extra folder");
     expect(add.indexOf("not an approved extra folder")).toBeLessThan(add.indexOf("sudo -n true"));
   });
 
   it("keeps the base unit's isolation and firewall gate", () => {
     expect(unit).toContain("User=claude-op");
     expect(unit).toContain("ExecStartPre=+/etc/claude-op/check-firewall.sh");
+    expect(unit).toContain("ExecStartPre=+${PRECHECK}");
     expect(unit).toContain("ProtectProc=invisible");
     expect(unit).toContain("--settings /etc/claude-op/rc-settings.json");
     expect(unit).toContain("--permission-mode default");
     expect(unit).toContain("--spawn worktree");
+  });
+
+  it("cannot reach the uncapped base tmux server", () => {
+    expect(unit).toContain("PrivateTmp=yes");
+    expect(unit).toMatch(/tmux -S \$\{SOCK\} new-session/);
+    expect(unit).not.toMatch(/tmux -L /);
+    expect(add).toContain("SOCK=/run/$UNIT/tmux.sock");
   });
 
   it("caps memory, swap, CPU and makes the unit the first OOM victim", () => {
@@ -101,15 +115,40 @@ describe("claude-op add-folder.sh", () => {
     expect(readFileSync("deploy/systemd/llama-swap-memory.conf", "utf8")).toContain("OOMScoreAdjust=900");
   });
 
+  it("reserves host memory at start and stops the unit when it runs short", () => {
+    expect(block("CHK")).toMatch(/MemAvailable[\s\S]*-ge \$\{NEED_KIB\}/);
+    const guard = block("GRD");
+    expect(guard).toMatch(/-lt \$\{FLOOR_KIB\}/);
+    expect(guard).toContain("systemctl stop --no-block ${UNIT}.service");
+    expect(unit).toContain("BindsTo=${GUARD}.service");
+  });
+
+  it("follows the base unit and never runs without it", () => {
+    expect(unit).toContain("PartOf=claude-rc.service");
+    expect(unit).toContain("Requisite=claude-rc.service");
+  });
+
+  it("closes cron, at and linger for claude-op", () => {
+    expect(add).toContain('deny "$CRON_ALLOW" "$CRON_DENY"');
+    expect(add).toContain('deny "$AT_ALLOW" "$AT_DENY"');
+    expect(add).toContain('action.id == "org.freedesktop.login1.set-self-linger"');
+    expect(add).toContain("POLKIT_RULE=/etc/polkit-1/rules.d/49-claude-op-no-linger.rules");
+  });
+
   it("requires the verified base hardening and enables only after verification", () => {
     expect(add).toContain("/etc/claude-op/applied.sha256");
     const enable = add.lastIndexOf('sudo systemctl enable "$UNIT"');
     const verify = add.indexOf('echo "ABORT: verification failed');
+    const trapSet = add.indexOf("trap 'echo \"aborting");
+    const trapClear = add.indexOf("trap - EXIT");
     expect(verify).toBeGreaterThan(0);
     expect(enable).toBeGreaterThan(verify);
+    expect(trapSet).toBeGreaterThan(0);
+    expect(trapClear).toBeGreaterThan(enable);
   });
 
-  it("is recognised as managed by harden.sh", () => {
-    expect(src).toContain("system\\.slice/claude-rc(-[a-z0-9-]+)?\\.service");
+  it("is recognised as managed by harden.sh only after add-folder.sh verified it", () => {
+    expect(src).toContain('[ "$cg" = /system.slice/claude-rc.service ]');
+    expect(src).toContain("/etc/claude-op/extra-${BASH_REMATCH[1]}.sha256");
   });
 });

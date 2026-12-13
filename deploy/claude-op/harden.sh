@@ -70,8 +70,13 @@ rc_servers() {
   for pid in $pids; do
     uid=$(sudo stat -c %u "/proc/$pid" 2>/dev/null) || continue
     cwd=$(sudo readlink "/proc/$pid/cwd" 2>/dev/null || echo "?")
-    # claude-rc.service, or an extra-folder unit claude-rc-<name>.service from add-folder.sh
-    if sudo grep -Eq 'system\.slice/claude-rc(-[a-z0-9-]+)?\.service' "/proc/$pid/cgroup" 2>/dev/null; then m=1; else m=0; fi
+    # claude-rc.service, or an extra-folder unit claude-rc-<name>.service that add-folder.sh verified
+    # (its /etc/claude-op/extra-<name>.sha256 exists). Exact cgroup path, anchored at the end.
+    cg=$(sudo sed -n 's|^0::||p' "/proc/$pid/cgroup" 2>/dev/null || true)
+    m=0
+    if [ "$cg" = /system.slice/claude-rc.service ]; then m=1
+    elif [[ $cg =~ ^/system\.slice/claude-rc-([a-z0-9][a-z0-9-]{0,31})\.service$ ]] \
+      && sudo test -f "/etc/claude-op/extra-${BASH_REMATCH[1]}.sha256"; then m=1; fi
     echo "$pid $uid $m $cwd"
   done
 }

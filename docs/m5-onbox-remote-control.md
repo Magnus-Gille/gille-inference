@@ -43,40 +43,51 @@ adding folders to `claude-rc.service`. [`deploy/claude-op/add-folder.sh`](../dep
 installs it after `harden.sh` has been applied and verified. The extra unit keeps everything in
 the contract above: the same `claude-op` account (no new identity, groups or sudo), the same UID
 loopback rule as a start precondition, the same root-owned `--settings` and managed settings,
-`ProtectProc=invisible`, `--spawn worktree` and `--permission-mode default`. It adds hard
-resource caps, because these folders are for long CPU jobs that run beside production:
+`ProtectProc=invisible`, `--spawn worktree` and `--permission-mode default`. Because these
+folders are for long CPU jobs beside production, it adds:
 
-| Cap | Why |
+| Control | Why |
 | --- | --- |
-| `MemoryMax` (no swap), `MemoryHigh` below it | The M5's GPU shares host memory and gateway admission does not see this unit. The cgroup limit kills the job, not a model. |
-| `OOMScoreAdjust=1000` | Above the model runtime (900, `deploy/systemd/llama-swap-memory.conf`): in a host-wide OOM this unit dies first. |
+| `MemoryMax` (no swap), `MemoryHigh` below it, private `/dev/shm` with a size | The job's memory is bounded and freed when the unit stops. |
+| Host-memory reserve: a root precheck refuses to start unless `MemAvailable >= MemoryMax + floor`, and a root guard unit (`claude-rc-<name>-guard`, bound to the unit) stops it within seconds when `MemAvailable` falls below the floor | The M5's GPU memory is host RAM outside any cgroup and gateway admission does not see this unit, so a cgroup cap alone does not protect a model start. Production wins: the job is stopped, not the model. |
+| `OOMScoreAdjust=1000`, `OOMPolicy=continue` | Above the model runtime (900, `deploy/systemd/llama-swap-memory.conf`) as a last resort if the guard is too slow; one killed worker does not end the sessions. |
 | `CPUQuota`, `CPUWeight=idle`, `Nice=19`, `IOSchedulingClass=idle` | Production and gateway work keep priority. |
+| `PrivateTmp=yes` and its own tmux socket under `/run/claude-rc-<name>/` | A session cannot reach the base unit's tmux server (shared `/tmp/tmux-<uid>/`) and start work outside the caps. |
+| `claude-op` denied in cron/at, polkit rule against linger | No other same-UID route that runs work outside a capped unit. `add` aborts if a crontab, queued `at` job or linger exists. |
+| `PartOf=` and `Requisite=claude-rc.service` | Stops with the base unit and never runs without it, so a base re-hardening or a disabled base unit never leaves it running alone. |
 | `--capacity` | Few concurrent sessions per folder. |
 
 Rules:
 
 - Only names in the script's allow-list are accepted. A new folder or bigger caps need a reviewed
   change to that list and an `INFER` ticket first. Today: `sagascript` →
-  `/home/claude-op/work/sagascript`, 40 GiB, 16 CPUs, 1 session (INFER-591).
+  `/home/claude-op/work/sagascript`, 40 GiB, 16 CPUs, 1 session, 16 GiB host reserve (INFER-591).
 - The folder must already exist, be owned by `claude-op`, be the top of a git work tree and not be
-  a link. The script never creates or changes it.
+  a link; the root precheck repeats this before every start. The script never creates or changes
+  the folder.
+- `add` re-checks the base digest and also what a digest cannot see: `claude-op`'s groups, sudo
+  and any settings or unit drop-ins. Any abort after the unit files are written leaves the unit
+  stopped and disabled; it is enabled only after the caps are verified in `systemctl show` and in
+  the cgroup files.
+- A guard stop ends the job: long jobs must checkpoint. At boot or after a failed precheck the unit
+  retries every 30 s, so it starts once enough memory is free.
 - No GPU: `claude-op` is not in `render`/`video`. No backend: the loopback rule applies per UID, so
-  it also covers this unit. Network otherwise follows the base contract (see the open items in
-  INFER-561 for UDP and LAN egress).
+  it also covers this unit. Other network egress follows the base contract (see the open items in
+  INFER-561).
 - Content handling is the same as above: transcripts go to Anthropic, so only public data and the
   project's own code belong in these sessions.
-- `harden.sh` treats `claude-rc-<name>.service` as managed. A changed base configuration
-  invalidates the extra unit's recorded digest, so the next `add-folder.sh add` restarts it.
+- `harden.sh` treats `claude-rc-<name>.service` as managed only when `add-folder.sh` has verified
+  it (`/etc/claude-op/extra-<name>.sha256` exists).
 
 ```sh
 # as the admin user, on the M5, from a checkout of an accepted revision
 bash deploy/claude-op/add-folder.sh add sagascript      # install or re-apply, start, verify caps, enable
-bash deploy/claude-op/add-folder.sh remove sagascript   # stop, disable, delete the unit (folder kept)
+bash deploy/claude-op/add-folder.sh remove sagascript   # stop, disable, delete the units (folder kept)
 ```
 
 On the first start the new server may ask once whether to trust the workspace; answer in
-`sudo -u claude-op env TERM=xterm-256color tmux -L claude-rc-<name> attach -t rc` (then Ctrl-b d).
-It then appears as the Remote Control environment `m5-<name>`.
+`sudo -u claude-op env TERM=xterm-256color tmux -S /run/claude-rc-<name>/tmux.sock attach -t rc`
+(then Ctrl-b d). It then appears as the Remote Control environment `m5-<name>`.
 
 ## Installation (owner, one time)
 
