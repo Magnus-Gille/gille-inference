@@ -20,9 +20,11 @@ Test-only overrides: --root PREFIX relocates /proc, /sys, /etc, /var and /home r
 
 import argparse
 import fnmatch
+import ipaddress
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -63,9 +65,9 @@ SECRET_SHAPES = [
 URL_USERINFO = re.compile(r"([a-z][a-z0-9+.-]*://)[^/@\s]*@", re.I)
 URL_SECRET_PARAM = re.compile(r"([?&](?:[a-z_]*key|[a-z_]*token|secret|password|auth|sig)=)[^&\s]*", re.I)
 BEARER = re.compile(r"(bearer|basic|token)\s+\S+", re.I)
-R = "[REDACTED]"
-MAX_TOKENS = 48
-MAX_TOKEN_CHARS = 160
+
+
+CMDLINE_LIMIT = 4 << 20  # above the kernel's usual 2 MiB argv cap on this host
 
 
 class Ctx:
@@ -91,74 +93,82 @@ def _looks_secret(tok):
     return any(rx.search(tok) for rx in SECRET_SHAPES)
 
 
-def redact_token(tok):
-    """Redact one argv token that is not itself the value of a sensitive flag. Returns (text, hit)."""
-    hit = False
-    m = re.match(r"^(--?[A-Za-z0-9_.-]+)=(.*)$", tok, re.S)
-    if m:
+MAX_SCAN_TOKENS = 8192
+MAX_SCAN_CHARS = 4096  # per token: a secret is short; a longer token is checked on its first 4 KiB
+MAX_NESTING = 8
+
+
+def token_is_secret(tok):
+    """Whether one argv token (not the value of a sensitive flag) carries a secret. Iterative and
+    bounded: nested `--a=--b=value` forms are unwrapped at most MAX_NESTING times."""
+    tok = tok[:MAX_SCAN_CHARS]
+    for _ in range(MAX_NESTING):
+        m = re.match(r"^(--?[A-Za-z0-9_.-]+)=(.*)$", tok, re.S)
+        if not m:
+            break
         if SENSITIVE_FLAG.match(m.group(1)) or SENSITIVE_NAME.search(m.group(1)):
-            return m.group(1) + "=" + R, True
-        inner, h = redact_token(m.group(2))
-        return m.group(1) + "=" + inner, h
-    m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", tok, re.S)
-    if m and (SENSITIVE_NAME.search(m.group(1))):
-        return m.group(1) + "=" + R, True
-    new = URL_USERINFO.sub(lambda x: x.group(1) + R + "@", tok)
-    new = URL_SECRET_PARAM.sub(lambda x: x.group(1) + R, new)
-    new = BEARER.sub(lambda x: x.group(1) + " " + R, new)
-    if new != tok:
-        hit = True
-    if _looks_secret(new) and "/" not in new.strip("/"):
-        return R, True
-    # A token with an embedded secret-shaped word (e.g. "Authorization:sk-...").
-    parts = re.split(r"([\s:,;])", new)
-    if any(_looks_secret(x) for x in parts if x and "/" not in x):
-        new = "".join(R if (x and "/" not in x and _looks_secret(x)) else x for x in parts)
-        hit = True
-    return new, hit
+            return True
+        tok = m.group(2)
+    m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=", tok)
+    if m and SENSITIVE_NAME.search(m.group(1)):
+        return True
+    if URL_USERINFO.search(tok) or URL_SECRET_PARAM.search(tok) or BEARER.search(tok):
+        return True
+    return any(x and "/" not in x and _looks_secret(x) for x in re.split(r"[\s:,;=]", tok))
 
 
-def redact_argv(argv):
-    """Return (redacted argv, number of redactions). Values are never kept, only the shape."""
-    out, hits, take_next = [], 0, False
-    for tok in argv[:MAX_TOKENS]:
+def count_argv_secrets(argv, truncated=False):
+    """(number of secret-looking values, scan complete). Values are never returned or stored."""
+    hits, take_next = 0, False
+    for tok in argv[:MAX_SCAN_TOKENS]:
         if take_next:
-            out.append(R)
             hits += 1
             take_next = False
-            continue
-        if SENSITIVE_FLAG.match(tok):
-            out.append(tok)
+        elif SENSITIVE_FLAG.match(tok):
             take_next = True
-            continue
-        new, hit = redact_token(tok)
-        hits += hit
-        if len(new) > MAX_TOKEN_CHARS:
-            new = new[:MAX_TOKEN_CHARS] + "…"
-        out.append(new)
-    if len(argv) > MAX_TOKENS:
-        out.append("…(+%d)" % (len(argv) - MAX_TOKENS))
-    # A trailing sensitive flag had its value beyond the cut: nothing kept, still counted.
-    return out, hits
+        elif token_is_secret(tok):
+            hits += 1
+    complete = not truncated and len(argv) <= MAX_SCAN_TOKENS and not take_next
+    return hits + (1 if take_next else 0), complete
 
 
-# Diagnostic flags kept per program (value kept, path values reduced to their base name).
-# Everything else in a command line is free-form (prompts, URLs, credentials) and is dropped.
+# Diagnostic flags kept per program, by type. Only typed values survive: integers, IP address
+# literals and a model file base name ending in .gguf. Everything else in a command line
+# (prompts, URLs, aliases, credentials) is dropped, and so is any value the secret scan flags.
 ARG_ALLOW = {
-    "llama-server": {"-m": "path", "--model": "path", "--host": "word", "--port": "int", "-ngl": "int",
+    "llama-server": {"-m": "model", "--model": "model", "--host": "ip", "--port": "int", "-ngl": "int",
                      "--n-gpu-layers": "int", "--gpu-layers": "int", "-c": "int", "--ctx-size": "int",
-                     "-t": "int", "--threads": "int", "-np": "int", "--parallel": "int", "--alias": "word",
-                     "-a": "word", "--device": "word", "-dev": "word"},
-    "tmux": {"-L": "word", "-S": "path"},
+                     "-t": "int", "--threads": "int", "-np": "int", "--parallel": "int"},
+    "tmux": {"-L": "socket"},
 }
-for _alias in ("llama-cli", "llama-bench", "llama-swap", "gufo", "whisper-server"):
+for _alias in ("llama-cli", "llama-bench", "gufo", "whisper-server"):
     ARG_ALLOW[_alias] = ARG_ALLOW["llama-server"]
 SCRIPT_RUNNERS = re.compile(r"^(node|deno|bun|tsx|python[0-9.]*|perl|ruby|bash|sh)$")
-SAFE_WORD = re.compile(r"^[A-Za-z0-9._:@/+-]{1,80}$")
+SAFE_WORD = re.compile(r"^[A-Za-z0-9._+-]{1,80}$")
+MODEL_FILE = re.compile(r"^[A-Za-z0-9._+-]{1,120}\.gguf$")
+SOCKET_NAME = re.compile(r"^[a-z0-9_-]{1,32}$")
+
+
+def _typed(kind, val):
+    if token_is_secret(val):
+        return None
+    if kind == "int":
+        return int(val) if re.match(r"^-?\d{1,7}$", val) else None
+    if kind == "ip":
+        try:
+            return str(ipaddress.ip_address(val))
+        except ValueError:
+            return None
+    if kind == "model":
+        b = os.path.basename(val)
+        return b if MODEL_FILE.match(b) and not _looks_secret(b[:-5]) else None
+    if kind == "socket":
+        return val if SOCKET_NAME.match(val) and not _looks_secret(val) else None
+    return None
 
 
 def summarize_argv(comm, argv):
-    """Allowlisted, content-free view of a command line: program, known flags, script, argc."""
+    """Typed, content-free view of a command line: program, known diagnostic flags, script, argc."""
     prog = os.path.basename(argv[0]) if argv else comm
     key = prog if prog in ARG_ALLOW else (comm if comm in ARG_ALLOW else None)
     if key is None and comm.startswith("tmux"):
@@ -166,30 +176,32 @@ def summarize_argv(comm, argv):
     flags = {}
     if key:
         allow = ARG_ALLOW[key]
-        for i, a in enumerate(argv[1:], 1):
-            name, _, inline = a.partition("=")
+        i = 1
+        while i < len(argv):
+            name, eq, inline = argv[i].partition("=")
             kind = allow.get(name)
-            if not kind:
+            if kind is None:
+                i += 1
                 continue
-            val = inline if inline else (argv[i + 1] if i + 1 < len(argv) else "")
-            if kind == "int":
-                if re.match(r"^-?\d{1,7}$", val):
-                    flags[name] = int(val)
-            elif kind == "path":
-                b = os.path.basename(val)
-                if SAFE_WORD.match(b):
-                    flags[name] = b
-            elif SAFE_WORD.match(val):
-                flags[name] = val
+            if eq:
+                val, i = inline, i + 1
+            elif i + 1 < len(argv):
+                val, i = argv[i + 1], i + 2  # the value is consumed, never read as a flag
+            else:
+                break
+            typed = _typed(kind, val)
+            if typed is not None:
+                flags[name] = typed
     script = None
     if SCRIPT_RUNNERS.match(prog) and len(argv) > 1:
         # Only a script path right after the interpreter; inline code (-c, -e) stays opaque.
         nxt = argv[1]
-        if not nxt.startswith("-") and re.search(r"\.(py|js|mjs|cjs|ts|sh|pl|rb)$", nxt):
-            b = os.path.basename(nxt)
-            if SAFE_WORD.match(b):
-                script = b
-    return {"program": prog if SAFE_WORD.match(prog) else "?", "flags": flags, "script": script, "argc": len(argv)}
+        b = os.path.basename(nxt)
+        if (not nxt.startswith("-") and re.search(r"\.(py|js|mjs|cjs|ts|sh|pl|rb)$", b)
+                and SAFE_WORD.match(b) and not token_is_secret(b)):
+            script = b
+    return {"program": prog if SAFE_WORD.match(prog) and not token_is_secret(prog) else "?",
+            "flags": flags, "script": script, "argc": len(argv)}
 
 
 # ---------------------------------------------------------------- processes
@@ -261,8 +273,9 @@ def proc_info(ctx, pid, clk_tck, boot_time, page_kib, uid_names):
         rest = stat[rp + 2:].split()
         if len(rest) > 19:
             start = int(boot_time + int(rest[19]) / clk_tck)
-    raw = read(d + "/cmdline") or ""
+    raw = read(d + "/cmdline", CMDLINE_LIMIT) or ""
     argv = [a for a in raw.split("\0") if a != ""] if raw else []
+    argv_truncated = len(raw.encode("utf-8", "replace")) >= CMDLINE_LIMIT
     try:
         exe = os.readlink(d + "/exe")
     except OSError:
@@ -276,6 +289,7 @@ def proc_info(ctx, pid, clk_tck, boot_time, page_kib, uid_names):
         "comm": comm,
         "exe": exe,
         "argv_raw": argv,
+        "argv_truncated": argv_truncated,
         "rss_mib": round(rss_kib / 1024, 1),
         "swap_mib": round(swap_kib / 1024, 1),
         "threads": int(fields.get("Threads", "1")),
@@ -476,7 +490,7 @@ def oom_events(ctx, hours):
             if e.get("cgroup"):
                 e["unit"] = unit_of(e["cgroup"])[0]
             events.append(e)
-    return events[-20:]
+    return events[-500:]
 
 
 def sessions(ctx):
@@ -538,10 +552,24 @@ INTERPRETERS = re.compile(r"^(bash|sh|zsh|dash|node|deno|bun|npx|tsx|python[0-9.
 
 
 def cron_program(command):
-    """Program a cron command runs, by base name only (arguments may carry secrets). An
-    interpreter with inline code (-c, -e, ...) is reported as the interpreter alone."""
-    for seg in re.split(r"&&|\|\||;|\|", command):
-        toks = [t.strip("'\"") for t in seg.split()]
+    """Program a cron command runs, by base name only (arguments may carry secrets). Quote-aware;
+    an interpreter with inline code (-c, -e, ...) is reported as the interpreter alone, and when
+    the position cannot be determined safely nothing is reported."""
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=";&|")
+        lex.whitespace_split = True
+        all_toks = list(lex)
+    except ValueError:
+        return None  # unbalanced quotes: position unknown
+    segments, cur = [], []
+    for t in all_toks:
+        if t and set(t) <= set(";&|"):
+            segments.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    segments.append(cur)
+    for toks in segments:
         if not toks or toks[0] == "cd":
             continue
         i = 0
@@ -559,33 +587,56 @@ def cron_program(command):
                 continue
             if INTERPRETERS.match(base):
                 nxt = toks[i + 1] if i + 1 < len(toks) else ""
-                if nxt and not nxt.startswith("-") and SAFE_WORD.match(os.path.basename(nxt)):
-                    return os.path.basename(nxt)
+                nb = os.path.basename(nxt)
+                if nxt and not nxt.startswith("-") and SAFE_WORD.match(nb) and not token_is_secret(nb):
+                    return nb
                 return base
-            return base if SAFE_WORD.match(base) else "?"
+            return base if SAFE_WORD.match(base) and not token_is_secret(base) else None
         return None
     return None
 
 
+def _open_dir_nofollow(base, components):
+    """Open base/c1/c2/... without following a symlink in any user-controlled component."""
+    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for c in components:
+            nfd = os.open(c, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        return fd
+    except OSError:
+        os.close(fd)
+        raise
+
+
 def user_units(ctx):
-    """Enabled user-manager timers/services per home (names only)."""
+    """Enabled user-manager timers/services per home (names only, no symlink is followed)."""
     res = []
     try:
         homes = sorted(os.listdir(ctx.p("/home")))
     except OSError:
         return res
     for h in homes:
-        base = ctx.p("/home/%s/.config/systemd/user" % h)
         try:
-            wants = [x for x in os.listdir(base) if x.endswith(".wants")]
+            fd = _open_dir_nofollow(ctx.p("/home"), [h, ".config", "systemd", "user"])
         except OSError:
             continue
-        for w in sorted(wants):
-            try:
-                for u in sorted(os.listdir(base + "/" + w)):
-                    res.append({"home": h, "target": w[:-6], "unit": u})
-            except OSError:
-                pass
+        try:
+            wants = sorted(x for x in os.listdir(fd) if x.endswith(".wants"))
+            for w in wants:
+                try:
+                    wfd = os.open(w, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                except OSError:
+                    continue
+                try:
+                    for u in sorted(os.listdir(wfd)):
+                        if SAFE_WORD.match(u) or re.match(r"^[A-Za-z0-9@._:-]{1,120}$", u):
+                            res.append({"home": h, "target": w[:-6], "unit": u})
+                finally:
+                    os.close(wfd)
+        finally:
+            os.close(fd)
     return res
 
 
@@ -670,7 +721,7 @@ def collect(ctx):
         info["gpu"] = gpu
         raw_argv = info.pop("argv_raw")
         info["cmd"] = summarize_argv(info["comm"], raw_argv)
-        info["argv_secrets"] = redact_argv(raw_argv)[1]  # count only; the values are never kept
+        info["argv_secrets"], info["argv_scan_complete"] = count_argv_secrets(raw_argv, info.pop("argv_truncated"))
         info["supervised"] = supervised(info["cgroup"], info["unit"], pol)
         all_procs.append(info)
     by_pid = {p["pid"]: p for p in all_procs}
@@ -777,7 +828,8 @@ def collect(ctx):
         "alerts": alerts,
         "processes": procs,
         "listeners": lst,
-        "oom_kills": ooms,
+        "oom_kills": ooms[-20:] if ooms else ooms,
+        "oom_kills_in_window": len(ooms) if ooms is not None else None,
         "sessions": sess,
         "tmux_servers": tmux,
         "cron": crontabs(ctx, uids),
@@ -846,8 +898,10 @@ def summary_text(s):
 def write_outputs(ctx, snap):
     os.makedirs(ctx.out, exist_ok=True)
     pol = snap["policy"]
+    # The text report is embedded in the JSON, so one atomic file carries both consistently.
+    snap["summary_text"] = summary_text(snap)
     write_atomic(ctx.out + "/snapshot.json", json.dumps(snap, indent=1, sort_keys=True) + "\n")
-    write_atomic(ctx.out + "/snapshot.txt", summary_text(snap))
+    write_atomic(ctx.out + "/snapshot.txt", snap["summary_text"])
     # Alert transitions: logged once when raised and once when cleared.
     state_path = ctx.out + "/alert-state.json"
     active = previous_alerts(ctx)
@@ -876,11 +930,31 @@ def write_outputs(ctx, snap):
     _append_capped(ctx.out + "/history.jsonl", [json.dumps(hist, sort_keys=True)], int(pol["history_lines"]))
 
 
+LOG_READ_LIMIT = 64 << 20
+
+
+def _read_tail(path, limit):
+    """Last `limit` bytes of a file, starting at a line boundary; (text, file size)."""
+    try:
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            f.seek(max(0, size - limit))
+            data = f.read(limit)
+    except OSError:
+        return "", 0
+    if size > limit:
+        nl = data.find(b"\n")
+        data = data[nl + 1:] if nl >= 0 else b""
+    return data.decode("utf-8", "replace"), size
+
+
 def _append_capped(path, lines, cap):
-    old = (read(path, 64 << 20) or "").splitlines()
-    keep = (old + lines)[-cap:]
-    if len(old) + len(lines) > cap * 1.1 or not old:
-        write_atomic(path, "\n".join(keep) + "\n")
+    """Append lines; rewrite with the newest `cap` lines once the line count passes 110 % of cap or
+    the file reaches the read limit, so neither bound can be outgrown."""
+    old_text, size = _read_tail(path, LOG_READ_LIMIT)
+    old = old_text.splitlines()
+    if not old or len(old) + len(lines) > cap * 1.1 or size >= LOG_READ_LIMIT:
+        write_atomic(path, "\n".join((old + lines)[-cap:]) + "\n")
     else:
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
         with os.fdopen(fd, "a") as f:

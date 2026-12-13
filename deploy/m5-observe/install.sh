@@ -97,6 +97,12 @@ case $cmd in
     install -d -o root -g root -m 0750 "$STATE"
     set_acl
     systemctl daemon-reload
+    # A drop-in could replace ExecStart or weaken the sandbox of this root unit: refuse before
+    # anything runs. Review and remove it, then re-run install.
+    for u in m5-observe.service m5-observe.timer; do
+      d=$(systemctl show -p DropInPaths --value "$u")
+      [ -z "$d" ] || die "$u has drop-ins ($d); nothing was started"
+    done
     systemctl start m5-observe.service
     set_acl   # files from the first run
     systemctl enable --now m5-observe.timer
