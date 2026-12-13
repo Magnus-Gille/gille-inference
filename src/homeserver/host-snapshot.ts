@@ -21,6 +21,8 @@ const SCHEMA = "m5-observe/v1";
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
 /** The collector runs once a minute; older than this means the timer is not running. */
 export const HOST_SNAPSHOT_STALE_SECONDS = 300;
+/** History may trail the snapshot by one collection interval plus slack. */
+const HISTORY_LAG_SECONDS = 150;
 const VIEWS = ["summary", "full", "alerts", "history"] as const;
 type View = (typeof VIEWS)[number];
 export interface HostSnapshotPrincipal {
@@ -90,7 +92,10 @@ async function readWhole(path: string): Promise<FileRead> {
   }
 }
 
-/** The last `n` complete JSON lines, read backwards in bounded chunks off the event loop. */
+/**
+ * The last `n` parseable JSON lines, read backwards in 64 KiB chunks off the event loop. Each chunk
+ * is scanned once; a torn or invalid line does not take one of the `n` places.
+ */
 async function readLastLines(path: string, n: number): Promise<{ status: "ok"; lines: unknown[] } | { status: "absent" | "unreadable" }> {
   let fh: FileHandle | undefined;
   try {
@@ -99,30 +104,34 @@ async function readLastLines(path: string, n: number): Promise<{ status: "ok"; l
     if (!st.isFile()) return { status: "unreadable" };
     const CHUNK = 64 * 1024;
     let pos = st.size;
-    let buf = Buffer.alloc(0);
-    let read = 0;
-    while (pos > 0 && read < MAX_FILE_BYTES) {
+    let carry = Buffer.alloc(0); // bytes of a line that continues into the next (older) chunk
+    const out: unknown[] = []; // newest first
+    const take = (bytes: Buffer): void => {
+      const text = bytes.toString("utf8").trim();
+      if (text === "" || out.length >= n) return;
+      try {
+        out.push(JSON.parse(text));
+      } catch {
+        // A torn line from a concurrent append is skipped and does not count.
+      }
+    };
+    while (pos > 0 && st.size - pos < MAX_FILE_BYTES && out.length < n) {
       const len = Math.min(CHUNK, pos);
       pos -= len;
-      const chunk = Buffer.alloc(len);
+      const chunk = Buffer.alloc(len + carry.length);
       await fh.read(chunk, 0, len, pos);
-      buf = Buffer.concat([chunk, buf]);
-      read += len;
-      let newlines = 0;
-      for (const b of buf) if (b === 10) newlines++;
-      if (newlines > n) break;
-    }
-    let text = buf.toString("utf8");
-    if (pos > 0) text = text.slice(text.indexOf("\n") + 1); // drop a partial first line
-    const out: unknown[] = [];
-    for (const l of text.split("\n").filter((x) => x.trim() !== "").slice(-n)) {
-      try {
-        out.push(JSON.parse(l));
-      } catch {
-        // A torn line from a concurrent append is skipped.
+      carry.copy(chunk, len);
+      let end = chunk.length;
+      for (let i = chunk.length - 1; i >= 0 && out.length < n; i--) {
+        if (chunk[i] === 10) {
+          take(chunk.subarray(i + 1, end));
+          end = i;
+        }
       }
+      carry = Buffer.from(chunk.subarray(0, end));
     }
-    return { status: "ok", lines: out };
+    if (pos === 0 && out.length < n) take(carry); // the file's first line
+    return { status: "ok", lines: out.reverse() };
   } catch (error) {
     return { status: (error as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "unreadable" };
   } finally {
@@ -188,10 +197,20 @@ export async function runHostSnapshot(
   const recent = await readLastLines(join(dir, file), linesArg);
   // "absent" alerts log = no transition yet; an absent history or any unreadable log is reported, not hidden.
   const log = recent.status === "ok" ? { log_status: "ok", entries: recent.lines } : { log_status: recent.status, entries: [] };
+  // History is appended after the snapshot is written: if appending stopped, the snapshot stays
+  // fresh while the newest sample ages. Report that age and flag it.
+  let historyAge: number | null = null;
+  if (view === "history" && log.entries.length > 0) {
+    const t = Date.parse(String((log.entries[log.entries.length - 1] as Record<string, unknown>)?.["t"] ?? ""));
+    historyAge = Number.isFinite(t) ? Math.max(0, Math.round((nowMs - t) / 1000)) : null;
+  }
+  const historyStale = view === "history" && log.log_status === "ok"
+    && (historyAge === null || historyAge > ageSeconds + HISTORY_LAG_SECONDS);
   const structuredContent = view === "alerts"
     ? { ...header, current: snap["alerts"] ?? [], log_status: log.log_status, transitions: log.entries }
-    : { ...header, log_status: log.log_status, history: log.entries };
+    : { ...header, log_status: log.log_status, newest_sample_age_seconds: historyAge, history_stale: historyStale, history: log.entries };
   const warn = log.log_status === "unreadable" || (view === "history" && log.log_status === "absent")
-    ? ` WARNING: ${file} is ${log.log_status}; this is missing evidence, not a clean record.` : "";
+    ? ` WARNING: ${file} is ${log.log_status}; this is missing evidence, not a clean record.`
+    : historyStale ? ` WARNING: history stopped updating (newest sample ${historyAge ?? "?"}s old).` : "";
   return { text: JSON.stringify(structuredContent) + warn, isError: false, structuredContent };
 }

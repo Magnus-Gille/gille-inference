@@ -51,6 +51,20 @@ describe("host_snapshot", () => {
     const h = await runHostSnapshot({ view: "history", lines: 2 }, { dir, nowMs: NOW });
     expect((h.structuredContent as any).history).toEqual([{ t: 3 }, { t: 4 }]);
     expect((h.structuredContent as any).log_status).toBe("ok");
+    // A torn newest line does not take a place; lines: 1 still returns the newest complete entry.
+    writeFileSync(join(dir, "alerts.jsonl"), '{"event":"raised","key":"a"}\n{"event":"cle');
+    expect(((await runHostSnapshot({ view: "alerts", lines: 1 }, { dir, nowMs: NOW })).structuredContent as any).transitions)
+      .toEqual([{ event: "raised", key: "a" }]);
+    // History that stopped while snapshots stay fresh is flagged.
+    const iso = (ms: number) => new Date(ms).toISOString().replace(/\.\d+Z$/, "Z");
+    writeFileSync(join(dir, "history.jsonl"), JSON.stringify({ t: iso(NOW - 40_000) }) + "\n");
+    const fresh = (await runHostSnapshot({ view: "history" }, { dir, nowMs: NOW })).structuredContent as any;
+    expect(fresh).toMatchObject({ newest_sample_age_seconds: 40, history_stale: false });
+    writeFileSync(join(dir, "history.jsonl"), JSON.stringify({ t: iso(NOW - 3_600_000) }) + "\n");
+    const old = await runHostSnapshot({ view: "history" }, { dir, nowMs: NOW });
+    expect((old.structuredContent as any).history_stale).toBe(true);
+    expect(old.text).toContain("history stopped updating");
+    writeFileSync(join(dir, "history.jsonl"), Array.from({ length: 5 }, (_, i) => JSON.stringify({ t: i })).join("\n") + "\n");
     // A long log is read backwards in chunks; only the newest lines come back.
     writeFileSync(join(dir, "history.jsonl"), Array.from({ length: 20000 }, (_, i) => JSON.stringify({ t: i, pad: "x".repeat(40) })).join("\n") + "\n");
     const big = await runHostSnapshot({ view: "history", lines: 3 }, { dir, nowMs: NOW });
