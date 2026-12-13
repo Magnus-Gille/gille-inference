@@ -25,9 +25,10 @@ import { M5ClientError, redactText } from "./m5-client.mjs";
 
 export const VAULT_SERVICE = "gille-inference-minted";
 const ALIAS = /^[a-z][a-z0-9_-]{0,63}$/i;
-const KEY = /\bhs_(?:owner|guest)_[A-Za-z0-9_-]{20,}\b/g;
+const KEY = /(?<![A-Za-z0-9_-])hs_(?:owner|guest)_[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g;
 const SAFE_VALUE = /^[A-Za-z0-9_,.-]{1,200}$/;
 const MINT_FLAGS = ["scope", "ttl", "models", "credits", "rpm", "tpm", "daily", "parallel"];
+const KNOWN_FLAGS = new Set(["alias", "m5-host", "tier", "replace", "clear-after", ...MINT_FLAGS]);
 const MAX_STDIN_BYTES = 4096;
 
 const CONCEAL_SCRIPT = `ObjC.import('AppKit');
@@ -67,9 +68,10 @@ export function parseArgs(argv) {
     const arg = rest[i];
     if (!arg.startsWith("--")) throw new M5ClientError("invalid_args", `Unexpected argument '${arg}'.`);
     const name = arg.slice(2);
+    if (!KNOWN_FLAGS.has(name)) throw new M5ClientError("invalid_args", `Unknown flag --${name}.`);
     if (name === "replace") { flags.replace = true; continue; }
     const value = rest[++i];
-    if (value === undefined || !SAFE_VALUE.test(value) && name !== "m5-host") {
+    if (value === undefined || value.startsWith("--") || (!SAFE_VALUE.test(value) && name !== "m5-host")) {
       throw new M5ClientError("invalid_args", `--${name} needs a simple value.`);
     }
     flags[name] = value;
@@ -84,12 +86,16 @@ async function readKeychain(run, alias) {
   return onlyKey(result.stdout);
 }
 
-export async function concealedCopy(run, token, clearAfterSeconds = 30, wait = (ms) => new Promise((r) => setTimeout(r, ms))) {
+export async function concealedCopy(run, token, clearAfterSeconds = 30, wait = (ms) => new Promise((r) => setTimeout(r, ms)), notify = () => {}) {
   const set = await run("osascript", ["-l", "JavaScript", "-e", CONCEAL_SCRIPT], { input: token, timeoutMs: 10_000 });
   const count = Number.parseInt(set.stdout.trim(), 10);
   if (set.code !== 0 || !Number.isSafeInteger(count)) throw new M5ClientError("clipboard_failed", "Could not place the key on the clipboard.");
-  await wait(clearAfterSeconds * 1000);
-  await run("osascript", ["-l", "JavaScript", "-e", clearScript(count)], { timeoutMs: 10_000 });
+  notify();
+  try {
+    await wait(clearAfterSeconds * 1000);
+  } finally {
+    await run("osascript", ["-l", "JavaScript", "-e", clearScript(count)], { timeoutMs: 10_000 });
+  }
 }
 
 async function store(run, alias, token, { replace }) {
@@ -134,35 +140,40 @@ export async function runKeyvault(argv, { run = createCommandRunner(), readStdin
   const exists = await keychainItemExists(run, alias, VAULT_SERVICE);
   if (command === "mint" && exists) throw new M5ClientError("keychain_item_exists", `Keychain already has '${alias}'; use rotate, or pick another alias.`);
   if (command === "rotate" && exists && !flags.replace) throw new M5ClientError("keychain_item_exists", `Keychain has '${alias}'; rotate retires the old key, pass --replace to overwrite the stored copy.`);
+  if (command === "rotate" && flags.tier !== undefined) throw new M5ClientError("invalid_args", "rotate inherits tier/scope/limits; do not pass --tier.");
+  // Unique gateway alias per mint: a failed mint must only ever revoke the alias it created.
+  const gatewayAlias = command === "mint" ? `${alias}-${new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "")}` : alias;
   const args = command === "mint"
-    ? ["mint", "--alias", alias, "--tier", flags.tier ?? ""]
+    ? ["mint", "--alias", gatewayAlias, "--tier", flags.tier ?? ""]
     : ["rotate", "--alias", alias];
   if (command === "mint" && !["owner", "guest"].includes(flags.tier)) throw new M5ClientError("invalid_args", "mint needs --tier owner|guest.");
   for (const name of MINT_FLAGS) if (flags[name] !== undefined) args.push(`--${name}`, flags[name]);
   let token;
   try {
-    token = onlyKey(await liveKeyCommand(run, host, alias, args));
+    token = onlyKey(await liveKeyCommand(run, host, gatewayAlias, args));
   } catch (error) {
-    if (command === "mint") await revokeWithRetries(run, host, alias, { wait });
-    throw error;
+    if (command === "mint") {
+      const revoked = await revokeWithRetries(run, host, gatewayAlias, { wait });
+      throw new M5ClientError("mint_failed", `Mint failed (${redactText(error.message)}); gateway alias '${gatewayAlias}' ${revoked ? "revoked" : "NOT confirmed revoked — check `keys list`"}.`);
+    }
+    throw new M5ClientError("rotate_outcome_unknown", `Rotate failed or its output was unusable (${redactText(error.message)}). The old key may already be retired: check \`keys list\` on the M5 before retrying.`);
   }
   try {
     await store(run, alias, token, { replace: flags.replace === true });
   } catch (error) {
     if (command === "mint") {
-      const revoked = await revokeWithRetries(run, host, alias, { wait });
+      const revoked = await revokeWithRetries(run, host, gatewayAlias, { wait });
       throw new M5ClientError("keychain_store_failed", `Keychain storage failed; new key ${revoked ? "revoked" : "NOT confirmed revoked — reconcile alias privately"}.`);
     }
     // Rotation already retired the old key: keep the new one reachable without printing it.
     try {
-      await concealedCopy(run, token, 120, wait);
-      throw new M5ClientError("keychain_store_failed_clipboard", "Keychain storage failed AFTER rotation. The new key was on the clipboard (concealed, cleared after 120s); re-run `import` or rotate again.");
-    } catch (inner) {
-      if (inner instanceof M5ClientError && inner.code === "keychain_store_failed_clipboard") throw inner;
+      await concealedCopy(run, token, 120, wait, () => process.stderr.write("Keychain storage failed AFTER rotation: the new key is on the clipboard (concealed) for 120s. Paste it into a safe place NOW.\n"));
+    } catch {
       throw new M5ClientError("keychain_store_failed_key_lost", "Keychain storage failed AFTER rotation and the clipboard fallback failed; rotate again.");
     }
+    throw new M5ClientError("keychain_store_failed_clipboard", "Keychain storage failed after rotation; the clipboard was cleared. Re-run `import` if you saved the key, otherwise rotate again.");
   }
-  out(`✓ ${command} '${alias}' stored in Keychain (service ${VAULT_SERVICE}), fingerprint ${fingerprint(token)}\n`);
+  out(`✓ ${command} '${alias}' stored in Keychain (service ${VAULT_SERVICE}), fingerprint ${fingerprint(token)}${command === "mint" ? `, gateway alias ${gatewayAlias}` : ""}\n`);
   return 0;
 }
 

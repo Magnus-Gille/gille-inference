@@ -47,7 +47,8 @@ describe("m5-keyvault", () => {
     await expect(runKeyvault(["mint", ...base, "--tier", "owner"], { run: fakeRun({ exists: true }).run, out: () => {} })).rejects.toThrow(/already has/);
     const { run, calls } = fakeRun({ failStore: true });
     await expect(runKeyvault(["mint", ...base, "--tier", "owner"], { run, out: () => {}, wait: async () => {} })).rejects.toThrow(/revoked/);
-    expect(calls.some((c) => c.command === "ssh" && c.args.includes("revoke"))).toBe(true);
+    const revoke = calls.find((c) => c.command === "ssh" && c.args.includes("revoke"))!;
+    expect(revoke.args.join(" ")).toMatch(/krutrok-render-\d{8}T\d{6}/);
   });
   it("rejects ambiguous mint output", async () => {
     const { run } = fakeRun({ mintOut: `${SECRET} hs_owner_${"B".repeat(43)}` });
@@ -66,5 +67,7 @@ describe("m5-keyvault", () => {
   it("validates flags", () => {
     expect(() => parseArgs(["mint", "--alias", "a b"])).toThrow();
     expect(() => parseArgs(["mint", "--ttl", "1;rm"])).toThrow();
+    expect(() => parseArgs(["mint", "--scop", "render"])).toThrow(/Unknown flag/);
+    expect(() => parseArgs(["mint", "--scope", "--ttl", "5"])).toThrow();
   });
 });
