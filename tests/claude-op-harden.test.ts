@@ -60,3 +60,56 @@ describe("claude-op harden.sh", () => {
     expect(enable).toBeGreaterThan(verify);
   });
 });
+
+// INFER-591: extra folders served by their own capped unit with the same isolation.
+describe("claude-op add-folder.sh", () => {
+  const ADD = "deploy/claude-op/add-folder.sh";
+  const add = readFileSync(ADD, "utf8");
+  const unitStart = add.indexOf("<<UNIT\n");
+  const unit = add.slice(unitStart, add.indexOf("\nUNIT\n", unitStart));
+
+  it("parses as bash", () => {
+    execFileSync("bash", ["-n", ADD]);
+  });
+
+  it("rejects names outside the allow-list before touching the host", () => {
+    let out = "";
+    try {
+      execFileSync("bash", [ADD, "add", "../../etc"], { encoding: "utf8", stdio: "pipe" });
+    } catch (err) {
+      out = String((err as { stdout?: string }).stdout ?? "");
+    }
+    expect(out).toContain("is not an approved extra folder");
+    expect(add.indexOf("not an approved extra folder")).toBeLessThan(add.indexOf("sudo -n true"));
+  });
+
+  it("keeps the base unit's isolation and firewall gate", () => {
+    expect(unit).toContain("User=claude-op");
+    expect(unit).toContain("ExecStartPre=+/etc/claude-op/check-firewall.sh");
+    expect(unit).toContain("ProtectProc=invisible");
+    expect(unit).toContain("--settings /etc/claude-op/rc-settings.json");
+    expect(unit).toContain("--permission-mode default");
+    expect(unit).toContain("--spawn worktree");
+  });
+
+  it("caps memory, swap, CPU and makes the unit the first OOM victim", () => {
+    for (const k of ["MemoryMax=${MEM_MAX}", "MemoryHigh=${MEM_HIGH}", "MemorySwapMax=0",
+      "CPUQuota=${CPU_QUOTA}", "CPUWeight=idle", "Nice=19", "OOMScoreAdjust=1000"]) {
+      expect(unit).toContain(k);
+    }
+    // llama-swap is 900 (deploy/systemd/llama-swap-memory.conf): this unit must die first.
+    expect(readFileSync("deploy/systemd/llama-swap-memory.conf", "utf8")).toContain("OOMScoreAdjust=900");
+  });
+
+  it("requires the verified base hardening and enables only after verification", () => {
+    expect(add).toContain("/etc/claude-op/applied.sha256");
+    const enable = add.lastIndexOf('sudo systemctl enable "$UNIT"');
+    const verify = add.indexOf('echo "ABORT: verification failed');
+    expect(verify).toBeGreaterThan(0);
+    expect(enable).toBeGreaterThan(verify);
+  });
+
+  it("is recognised as managed by harden.sh", () => {
+    expect(src).toContain("system\\.slice/claude-rc(-[a-z0-9-]+)?\\.service");
+  });
+});

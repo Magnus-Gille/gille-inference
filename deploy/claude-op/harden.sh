@@ -61,7 +61,8 @@ JSON
 echo "== 0. Preconditions"
 sudo -n true || { echo "ABORT: passwordless sudo is required for the checks"; exit 1; }
 # Remote Control servers by pid, uid, working folder and cgroup (never argv).
-# Prints "pid uid managed cwd" (cwd last: it may contain spaces), managed=1 when inside the system claude-rc unit.
+# Prints "pid uid managed cwd" (cwd last: it may contain spaces), managed=1 when inside the system claude-rc unit
+# or one of its extra-folder units (deploy/claude-op/add-folder.sh).
 rc_servers() {
   local pids rc
   set +e; pids=$(pgrep -f 'claude (remote-control|rc)( |$)'); rc=$?; set -e
@@ -69,7 +70,8 @@ rc_servers() {
   for pid in $pids; do
     uid=$(sudo stat -c %u "/proc/$pid" 2>/dev/null) || continue
     cwd=$(sudo readlink "/proc/$pid/cwd" 2>/dev/null || echo "?")
-    if sudo grep -q 'system.slice/claude-rc.service' "/proc/$pid/cgroup" 2>/dev/null; then m=1; else m=0; fi
+    # claude-rc.service, or an extra-folder unit claude-rc-<name>.service from add-folder.sh
+    if sudo grep -Eq 'system\.slice/claude-rc(-[a-z0-9-]+)?\.service' "/proc/$pid/cgroup" 2>/dev/null; then m=1; else m=0; fi
     echo "$pid $uid $m $cwd"
   done
 }

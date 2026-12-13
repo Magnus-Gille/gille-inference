@@ -28,13 +28,55 @@ stays content-blind" and "Secrets and live state never enter Git").
 | Network | The Remote Control transport is outbound HTTPS only, with no inbound port. An OS firewall rule keyed on the `claude-op` UID rejects loopback TCP except the gateway port, so tools cannot reach the model backend around gateway admission or the GPU lease. This is a **prerequisite** for starting the service (see "Loopback isolation"). |
 | Supervision | systemd **system** unit running as `claude-op` in a **dedicated** tmux socket, `Restart=always`, refusing to start unless the loopback rule is loaded. |
 
-This supervised unit is the **only** sanctioned Remote Control server on the M5. Do not start
+This supervised unit, together with the extra-folder units below, is the **only** sanctioned Remote Control server on the M5. Do not start
 `claude remote-control` by hand, and do not run Remote Control sessions outside this unit (other on-box agent workloads, such as
 the gateway's `code_loop` cage, use their own supervised, hardened units); see
 [ADR-010](./adr-010-m5-host-security-ownership.md).
 
 All invariants in `AGENTS.md` still apply: the serial GPU and its lease, controlled-evaluation
 envelopes, and production changes only on the owner's explicit confirmation.
+
+## Extra folders (INFER-591)
+
+Another project's folder is served by its **own** system unit `claude-rc-<name>.service`, not by
+adding folders to `claude-rc.service`. [`deploy/claude-op/add-folder.sh`](../deploy/claude-op/add-folder.sh)
+installs it after `harden.sh` has been applied and verified. The extra unit keeps everything in
+the contract above: the same `claude-op` account (no new identity, groups or sudo), the same UID
+loopback rule as a start precondition, the same root-owned `--settings` and managed settings,
+`ProtectProc=invisible`, `--spawn worktree` and `--permission-mode default`. It adds hard
+resource caps, because these folders are for long CPU jobs that run beside production:
+
+| Cap | Why |
+| --- | --- |
+| `MemoryMax` (no swap), `MemoryHigh` below it | The M5's GPU shares host memory and gateway admission does not see this unit. The cgroup limit kills the job, not a model. |
+| `OOMScoreAdjust=1000` | Above the model runtime (900, `deploy/systemd/llama-swap-memory.conf`): in a host-wide OOM this unit dies first. |
+| `CPUQuota`, `CPUWeight=idle`, `Nice=19`, `IOSchedulingClass=idle` | Production and gateway work keep priority. |
+| `--capacity` | Few concurrent sessions per folder. |
+
+Rules:
+
+- Only names in the script's allow-list are accepted. A new folder or bigger caps need a reviewed
+  change to that list and an `INFER` ticket first. Today: `sagascript` →
+  `/home/claude-op/work/sagascript`, 40 GiB, 16 CPUs, 1 session (INFER-591).
+- The folder must already exist, be owned by `claude-op`, be the top of a git work tree and not be
+  a link. The script never creates or changes it.
+- No GPU: `claude-op` is not in `render`/`video`. No backend: the loopback rule applies per UID, so
+  it also covers this unit. Network otherwise follows the base contract (see the open items in
+  INFER-561 for UDP and LAN egress).
+- Content handling is the same as above: transcripts go to Anthropic, so only public data and the
+  project's own code belong in these sessions.
+- `harden.sh` treats `claude-rc-<name>.service` as managed. A changed base configuration
+  invalidates the extra unit's recorded digest, so the next `add-folder.sh add` restarts it.
+
+```sh
+# as the admin user, on the M5, from a checkout of an accepted revision
+bash deploy/claude-op/add-folder.sh add sagascript      # install or re-apply, start, verify caps, enable
+bash deploy/claude-op/add-folder.sh remove sagascript   # stop, disable, delete the unit (folder kept)
+```
+
+On the first start the new server may ask once whether to trust the workspace; answer in
+`sudo -u claude-op env TERM=xterm-256color tmux -L claude-rc-<name> attach -t rc` (then Ctrl-b d).
+It then appears as the Remote Control environment `m5-<name>`.
 
 ## Installation (owner, one time)
 
