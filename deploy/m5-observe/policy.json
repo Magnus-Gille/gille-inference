@@ -1,0 +1,18 @@
+{
+  "supervised_units": [
+    "llama-swap.service",
+    "home-gateway.service",
+    "claude-rc*.service",
+    "cloudflared.service",
+    "tailscaled.service",
+    "m5-observe.service"
+  ],
+  "heavy_rss_mib": 1024,
+  "watched_comms": ["llama-server", "llama-swap", "llama-cli", "llama-bench", "ollama", "vllm", "gufo",
+                    "whisper-server", "python", "python3", "node", "claude", "codex", "gemini"],
+  "watched_rss_mib": 256,
+  "mem_available_min_gib": 16,
+  "swap_used_max_pct": 50,
+  "oom_window_hours": 24,
+  "history_lines": 2880
+}

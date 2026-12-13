@@ -1,0 +1,40 @@
+[Unit]
+Description=Read-only M5 host observer snapshot (INFER-594)
+Documentation=file:///usr/local/libexec/m5-observe/README
+After=systemd-journald.service systemd-logind.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/m5-observe/collect.py
+# Root only to read every process's /proc entries, the kernel journal and the cron spool.
+# It keeps just the two read capabilities and can write nothing but its state directory.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+NoNewPrivileges=yes
+StateDirectory=m5-observe
+StateDirectoryMode=0750
+UMask=0027
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+Nice=10
+IOSchedulingClass=idle
+CPUQuota=25%
+MemoryMax=256M
+TimeoutStartSec=50

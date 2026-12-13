@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the read-only M5 host observer every minute (INFER-594)
+
+[Timer]
+OnBootSec=30s
+OnActiveSec=10s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

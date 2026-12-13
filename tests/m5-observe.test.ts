@@ -1,0 +1,153 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, chmodSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+
+// Behavioural test of deploy/m5-observe/collect.py (INFER-594) against a fake host tree
+// (--root): /proc entries, /proc/net/tcp, the cron spool, and stub journalctl/loginctl.
+const COLLECT = resolve("deploy/m5-observe/collect.py");
+const SECRET = "sk-live0123456789abcdefghijkl";
+const HF = "hf_abcdefghijklmnopqrstuvwxyz";
+
+let root: string;
+let out: string;
+
+function put(path: string, text: string, mode?: number): void {
+  const p = join(root, path);
+  mkdirSync(dirname(p), { recursive: true });
+  writeFileSync(p, text);
+  if (mode !== undefined) chmodSync(p, mode);
+}
+
+interface FakeProc {
+  pid: number;
+  ppid?: number;
+  uid: number;
+  comm: string;
+  argv: string[];
+  rssKiB: number;
+  cgroup: string;
+  sockets?: number[];
+  gpuGttKiB?: number;
+}
+
+function proc(p: FakeProc): void {
+  const d = `/proc/${p.pid}`;
+  put(`${d}/status`, `Name:\t${p.comm}\nPPid:\t${p.ppid ?? 1}\nUid:\t${p.uid}\t${p.uid}\t${p.uid}\t${p.uid}\nThreads:\t4\nVmRSS:\t${p.rssKiB} kB\nVmSwap:\t0 kB\n`);
+  put(`${d}/comm`, `${p.comm}\n`);
+  put(`${d}/cgroup`, `0::${p.cgroup}\n`);
+  put(`${d}/stat`, `${p.pid} (${p.comm}) S ${p.ppid ?? 1} 0 0 0 -1 0 0 0 0 0 0 0 0 0 20 0 4 0 100000 0 0\n`);
+  put(`${d}/cmdline`, p.argv.join("\0") + "\0");
+  put(`${d}/oom_score_adj`, "0\n");
+  mkdirSync(join(root, d, "fd"), { recursive: true });
+  mkdirSync(join(root, d, "fdinfo"), { recursive: true });
+  (p.sockets ?? []).forEach((ino, i) => symlinkSync(`socket:[${ino}]`, join(root, d, "fd", String(3 + i))));
+  if (p.gpuGttKiB !== undefined) {
+    symlinkSync("/dev/dri/renderD128", join(root, d, "fd", "40"));
+    put(`${d}/fdinfo/40`, `pos:\t0\ndrm-driver:\tamdgpu\ndrm-client-id:\t${p.pid}7\ndrm-memory-gtt:\t${p.gpuGttKiB} KiB\ndrm-memory-vram:\t0 KiB\n`);
+  }
+}
+
+function tcpLine(slot: number, hexAddr: string, port: number, uid: number, inode: number): string {
+  const p = port.toString(16).toUpperCase().padStart(4, "0");
+  return `  ${slot}: ${hexAddr}:${p} 00000000:0000 0A 00000000:00000000 00:00000000 00000000  ${uid}        0 ${inode} 1 0000000000000000 100 0 0 10 0`;
+}
+
+function collect(): Record<string, any> {
+  const r = spawnSync("python3", ["-I", COLLECT, "--root", root, "--out", out, "--now", "1765657200"], { encoding: "utf8" });
+  expect(r.status, r.stderr).toBe(0);
+  return JSON.parse(readFileSync(join(out, "snapshot.json"), "utf8"));
+}
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "m5obs-root-"));
+  out = join(root, "out");
+  put("/etc/passwd", "root:x:0:0::/root:/bin/sh\nmagnus:x:1000:1000::/home/magnus:/bin/bash\nllama:x:994:994::/:/usr/sbin/nologin\nclaude-op:x:1003:1003::/home/claude-op:/bin/bash\n");
+  put("/proc/stat", "cpu 1 2 3\nbtime 1765600000\n");
+  put("/proc/meminfo", "MemTotal: 131072000 kB\nMemFree: 2000000 kB\nMemAvailable: 10485760 kB\nShmem: 0 kB\nSwapTotal: 8388608 kB\nSwapFree: 1048576 kB\n");
+  put("/proc/loadavg", "3.10 2.00 1.00 1/500 999\n");
+  put("/proc/sys/kernel/hostname", "m5\n");
+  put("/proc/pressure/memory", "some avg10=12.00 avg60=5.00 avg300=1.00 total=1\nfull avg10=3.00 avg60=1.00 avg300=0.50 total=1\n");
+  put("/sys/class/drm/card0/device/mem_info_gtt_used", String(60 * 2 ** 30));
+  put("/sys/class/drm/card0/device/mem_info_gtt_total", String(120 * 2 ** 30));
+  put("/sys/class/drm/card0/device/gpu_busy_percent", "97");
+  // Supervised llama-swap model server on loopback: no alert.
+  proc({ pid: 200, uid: 994, comm: "llama-server", argv: ["/opt/llama/llama-server", "-m", "/models/qwen.gguf", "--host", "127.0.0.1", "--port", "5801"], rssKiB: 30 * 1024 * 1024, cgroup: "/system.slice/llama-swap.service", sockets: [1001], gpuGttKiB: 40 * 1024 * 1024 });
+  // drone-lab style CPU server started over ssh with a key in argv.
+  proc({ pid: 300, uid: 1000, comm: "llama-server", argv: ["llama-server", "-m", "/home/magnus/m/x.gguf", "--port", "8096", "--api-key", SECRET], rssKiB: 12 * 1024 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope", sockets: [1002] });
+  // SWARM style GPU server in tmux bound to the tailnet IP, token in an env-style token.
+  proc({ pid: 400, uid: 1000, comm: "llama-server", argv: ["llama-server", "-ngl", "999", "--host", "100.76.72.59", "--port", "18099", `HF_TOKEN=${HF}`, "--url", "https://user:pw@example.org/x?api_key=abc"], rssKiB: 2 * 1024 * 1024, cgroup: "/user.slice/user-1000.slice/user@1000.service/tmux-spawn-1234.scope", sockets: [1003], gpuGttKiB: 20 * 1024 * 1024 });
+  // Small shell in a login session: not kept.
+  proc({ pid: 500, uid: 1000, comm: "bash", argv: ["-bash"], rssKiB: 5000, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+  // System service with a listener on all addresses: reported, no alert (root-installed unit).
+  proc({ pid: 600, uid: 0, comm: "smbd", argv: ["/usr/sbin/smbd", "--foreground"], rssKiB: 20000, cgroup: "/system.slice/smbd.service", sockets: [1004] });
+  put("/proc/net/tcp", ["  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
+    tcpLine(0, "0100007F", 5801, 994, 1001), tcpLine(1, "0100007F", 8096, 1000, 1002),
+    tcpLine(2, "3B484C64", 18099, 1000, 1003), tcpLine(3, "00000000", 445, 0, 1004)].join("\n") + "\n");
+  put("/var/spool/cron/crontabs/magnus", `# comment\nOPENAI_API_KEY=${SECRET}\n30 4 * * * cd /home/magnus/x && /home/magnus/bin/harvest.sh --key ${SECRET}\n#PAUSED-INFER-563 0 3 * * * node /home/magnus/replay.js\n`);
+  put("/stub-bin/journalctl", `#!/bin/sh\ncat <<'L'\n2026-12-13T20:26:00+0000 m5 kernel: oom-kill:constraint=CONSTRAINT_NONE,nodemask=(null),cpuset=/,mems_allowed=0,global_oom,task_memcg=/system.slice/llama-swap.service,task=llama-server,pid=777,uid=994\n2026-12-13T20:26:00+0000 m5 kernel: Out of memory: Killed process 777 (llama-server) total-vm:90000000kB, anon-rss:40960000kB, file-rss:0kB, shmem-rss:0kB, UID:994 pgtables:1000kB oom_score_adj:900\nL\n`, 0o755);
+  put("/stub-bin/loginctl", `#!/bin/sh\nif [ "$1" = list-sessions ]; then echo "42 1000 magnus - pts/1"; exit 0; fi\nprintf 'Name=magnus\\nRemote=yes\\nRemoteHost=100.64.1.2\\nService=sshd\\nType=tty\\nClass=user\\nLeader=290\\nTimestamp=Sat 2026-12-13 08:00:00 UTC\\nState=active\\nTTY=pts/1\\n'\n`, 0o755);
+});
+
+afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+describe("m5-observe collector", () => {
+  it("never stores a secret from argv or cron, and counts the redactions", () => {
+    const snap = collect();
+    const files = ["snapshot.json", "snapshot.txt", "history.jsonl", "alerts.jsonl"].map((f) => readFileSync(join(out, f), "utf8")).join("\n");
+    for (const s of [SECRET, HF, "user:pw", "api_key=abc"]) expect(files).not.toContain(s);
+    const drone = snap.processes.find((p: any) => p.pid === 300);
+    expect(drone.argv).toEqual(["llama-server", "-m", "/home/magnus/m/x.gguf", "--port", "8096", "--api-key", "[REDACTED]"]);
+    expect(drone.argv_redactions).toBe(1);
+    expect(snap.processes.find((p: any) => p.pid === 400).argv_redactions).toBe(2);
+    const cron = snap.cron.user_entries;
+    expect(cron).toEqual([
+      { user: "magnus", schedule: "30 4 * * *", program: "harvest.sh", paused: false },
+      { user: "magnus", schedule: "0 3 * * *", program: "replay.js", paused: true },
+    ]);
+  });
+
+  it("classifies origin, maps listeners to processes and alerts only outside supervised units", () => {
+    const snap = collect();
+    const byPid = Object.fromEntries(snap.processes.map((p: any) => [p.pid, p]));
+    expect(byPid[200]).toMatchObject({ unit: "llama-swap.service", supervised: true, origin: "system-unit", user: "llama" });
+    expect(byPid[200].gpu).toEqual({ uses_gpu: true, gtt_mib: 40960, vram_mib: 0 });
+    expect(byPid[300]).toMatchObject({ origin: "login-session", supervised: false, session: { id: "42", remote_host: "100.64.1.2", service: "sshd" } });
+    expect(byPid[400]).toMatchObject({ origin: "tmux", supervised: false });
+    expect(byPid[500]).toBeUndefined();
+    const l18099 = snap.listeners.find((l: any) => l.port === 18099);
+    expect(l18099).toMatchObject({ addr: "100.76.72.59", scope: "tailnet", pid: 400, supervised: false });
+    expect(snap.listeners.find((l: any) => l.port === 445)).toMatchObject({ scope: "all", comm: "smbd", origin: "system-unit" });
+
+    const kinds = snap.alerts.map((a: any) => `${a.kind}:${a.text}`);
+    const pids = (kind: string) => snap.alerts.filter((a: any) => a.kind === kind).map((a: any) => a.text);
+    expect(pids("unsupervised_process").some((t: string) => t.includes("pid 300") && t.includes("listens on tcp 127.0.0.1:8096"))).toBe(true);
+    expect(pids("unsupervised_process").some((t: string) => t.includes("pid 400") && t.includes("uses the GPU"))).toBe(true);
+    expect(pids("exposed_listener")).toHaveLength(1);
+    expect(pids("exposed_listener")[0]).toContain("100.76.72.59:18099");
+    expect(pids("secret_in_argv")).toHaveLength(2);
+    expect(kinds.some((k: string) => k.includes("pid 200"))).toBe(false);
+    expect(kinds.some((k: string) => k.includes("smbd"))).toBe(false);
+    expect(pids("memory")).toEqual(["MemAvailable 10.0 GiB < 16 GiB", "swap 88 % used"]);
+    expect(snap.oom_kills).toEqual([{ time: "2026-12-13T20:26:00+0000", pid: 777, comm: "llama-server", uid: 994, anon_rss_mib: 40000, oom_score_adj: 900, cgroup: "/system.slice/llama-swap.service", constraint: "CONSTRAINT_NONE", unit: "llama-swap.service" }]);
+    expect(snap.gpu[0]).toMatchObject({ card: "card0", gtt_used_gib: 60, busy_pct: 97 });
+  });
+
+  it("logs alert transitions once, writes files 0640 and caps history", () => {
+    put("/etc/m5-observe/policy.json", JSON.stringify({ history_lines: 3 }));
+    collect();
+    const first = readFileSync(join(out, "alerts.jsonl"), "utf8").trim().split("\n");
+    expect(first.every((l) => JSON.parse(l).event === "raised")).toBe(true);
+    collect();
+    expect(readFileSync(join(out, "alerts.jsonl"), "utf8").trim().split("\n")).toHaveLength(first.length);
+    rmSync(join(root, "proc/400"), { recursive: true });
+    for (let i = 0; i < 4; i++) collect();
+    const events = readFileSync(join(out, "alerts.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(events.filter((e) => e.event === "cleared").length).toBeGreaterThanOrEqual(2);
+    expect(readFileSync(join(out, "history.jsonl"), "utf8").trim().split("\n").length).toBeLessThanOrEqual(4);
+    expect(statSync(join(out, "snapshot.json")).mode & 0o777).toBe(0o640);
+    const show = spawnSync("python3", ["-I", COLLECT, "--show", "--out", out], { encoding: "utf8" });
+    expect(show.stdout).toContain("M5 snapshot");
+  });
+});
