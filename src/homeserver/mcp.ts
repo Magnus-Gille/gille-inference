@@ -17,6 +17,7 @@ import { quotaScopeForPrincipal, describeQuotaFailure, type QuotaFailureDetail }
 import { reconcileCredits, recordUsage as recordCreditUsage } from "./keystore.js";
 import { reserveCreditsAndQuota } from "./credit-quota-reservation.js";
 import { recordOwnerRequest, shouldCaptureOwnerContent } from "./owner-log.js";
+import { HOST_SNAPSHOT_TOOL, HOST_SNAPSHOT_TOOL_NAME, isHostSnapshotReader, runHostSnapshot } from "./host-snapshot.js";
 import { isKeyedExposureFingerprintAvailable } from "./task-exposure.js";
 import {
   CONTENT_CAPTURE_NONE,
@@ -733,6 +734,12 @@ function toolDefs(principal: McpPrincipal, cfg: HomeserverConfig, userAgent?: st
   }
   if (askJobsAvailable(principal, cfg) && advertiseAskJobs(principal, userAgent, clientFeatures)) base.push(...askJobToolDefs(askDef));
   if (isCodeLoopOwner(principal)) base.push(...(codeLoopToolDefs() as McpToolDef[]));
+  // INFER-594: owner-only read-only host observer snapshot; invisible to everyone else.
+  // Like the job tools, it is left out of the catalogue for installed m5-cli clients on an ask key
+  // (closed tool set) unless they opt in with `X-M5-Client-Features: host-snapshot`; still callable.
+  if (isHostSnapshotReader(principal) && advertiseOptionalOwnerTool(principal, userAgent, clientFeatures, HOST_SNAPSHOT_CLIENT_FEATURE)) {
+    base.push(HOST_SNAPSHOT_TOOL as McpToolDef);
+  }
   return base;
 }
 
@@ -1711,6 +1718,8 @@ async function callTool(
   if (name === "tokenize") return runTokenize(args, ctx);
   if (name === "ask_batch") return runAskBatch(args, ctx);
   if (isAskJobToolName(name)) return runAskJobTool(name, args, ctx);
+  // INFER-594: a non-reader falls through to the byte-identical unknown-tool error below.
+  if (name === HOST_SNAPSHOT_TOOL_NAME && isHostSnapshotReader(ctx.principal)) return runHostSnapshot(args);
   if (name === "list_models") {
     const models = await visibleModels(ctx.principal, ctx.cfg);
     const structuredContent = buildListModelsStructuredContent(
@@ -2263,9 +2272,16 @@ function askJobsAvailable(principal: McpPrincipal, cfg: HomeserverConfig): boole
  * `X-M5-Client-Features: ask-jobs` (the updated client does). The tools stay callable either way.
  */
 function advertiseAskJobs(principal: McpPrincipal, userAgent: string | null | undefined, clientFeatures: readonly string[]): boolean {
-  if (clientFeatures.includes(ASK_JOBS_CLIENT_FEATURE)) return true;
+  return advertiseOptionalOwnerTool(principal, userAgent, clientFeatures, ASK_JOBS_CLIENT_FEATURE);
+}
+
+function advertiseOptionalOwnerTool(principal: McpPrincipal, userAgent: string | null | undefined, clientFeatures: readonly string[], feature: string): boolean {
+  if (clientFeatures.includes(feature)) return true;
   return !(principal.scope === "ask" && typeof userAgent === "string" && /\bm5-cli\//.test(userAgent));
 }
+
+/** INFER-594: the `X-M5-Client-Features` token that shows host_snapshot to an m5-cli ask key. */
+export const HOST_SNAPSHOT_CLIENT_FEATURE = "host-snapshot";
 
 /** The `X-M5-Client-Features` token an updated m5 client sends to see the job tools on an ask key. */
 export const ASK_JOBS_CLIENT_FEATURE = "ask-jobs";

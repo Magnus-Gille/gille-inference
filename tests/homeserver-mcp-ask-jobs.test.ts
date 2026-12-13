@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initDb } from "../src/db.js";
@@ -330,6 +330,40 @@ describe("asynchronous ask jobs", () => {
     const id = await submit(keys["ask"]!, [task(0)]);
     await mcp.askJobsIdleForTests();
     expect((await tool(keys["ask"]!, "job_status", { job_id: id })).result.structuredContent.state).toBe("completed");
+  });
+
+  it("INFER-594: host_snapshot is listed and callable only for owner interactive keys", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hs-host-snapshot-"));
+    writeFileSync(join(dir, "snapshot.json"), JSON.stringify({ schema: "m5-observe/v1", generated_epoch: Math.floor(Date.now() / 1000), generated_at: "now", alerts: [] }));
+    writeFileSync(join(dir, "snapshot.txt"), "M5 snapshot now\n");
+    process.env["HOMESERVER_HOST_SNAPSHOT_DIR"] = dir;
+    try {
+      const names = async (key: string) => (await rpc(key, "tools/list")).result.tools.map((t: any) => t.name);
+      expect(await names(keys["other"]!)).toContain("host_snapshot");
+      // An ask key needs an explicit alias grant.
+      expect(await names(keys["ask"]!)).not.toContain("host_snapshot");
+      expect((await tool(keys["ask"]!, "host_snapshot", {})).result.content[0].text).toBe("Unknown tool 'host_snapshot'.");
+      process.env["HOMESERVER_HOST_SNAPSHOT_ASK_ALIASES"] = "jobs-ask";
+      expect(await names(keys["ask"]!)).toContain("host_snapshot");
+      expect(await names(keys["guest"]!)).not.toContain("host_snapshot");
+      const ok = (await tool(keys["other"]!, "host_snapshot", {})).result;
+      expect(ok.isError).toBe(false);
+      expect(ok.content[0].text).toContain("M5 snapshot now");
+      const guest = (await tool(keys["guest"]!, "host_snapshot", {})).result;
+      expect(guest.isError).toBe(true);
+      expect(guest.content[0].text).toBe("Unknown tool 'host_snapshot'.");
+      // An installed m5-cli on an ask key does not see it unless it opts in.
+      const list = async (features?: string) => ((await (await fetch(`http://127.0.0.1:${gatewayPort}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${keys["ask"]}`, "user-agent": "m5-cli/1.6.0", ...(features ? { "x-m5-client-features": features } : {}) },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      })).json()) as any).result.tools.map((t: any) => t.name);
+      expect(await list()).not.toContain("host_snapshot");
+      expect(await list("host-snapshot")).toContain("host_snapshot");
+    } finally {
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_DIR"];
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_ASK_ALIASES"];
+    }
   });
 
   it("each gateway instance owns its store: closing one leaves another working", async () => {
