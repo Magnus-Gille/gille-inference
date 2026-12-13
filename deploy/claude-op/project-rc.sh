@@ -18,7 +18,7 @@ usage() { echo "usage: $0 add|remove <name>"; exit 2; }
 [ $# -eq 2 ] || usage
 ACTION=$1 NAME=$2
 case $ACTION in add|remove) ;; *) usage ;; esac
-[[ $NAME =~ ^[a-z][a-z0-9]{0,15}$ ]] || { echo "ABORT: '$NAME' is not an approved project (invalid name)"; exit 1; }
+[[ $NAME =~ ^[a-z][a-z0-9]{0,15}$ ]] && [ "$NAME" != op ] || { echo "ABORT: '$NAME' is not an approved project (invalid name)"; exit 1; }
 
 # Allow-list: name -> caps. MEM_HIGH throttles, MEM_MAX is the hard cgroup limit (no swap),
 # CPU_QUOTA caps CPU time (100% = one CPU), SHM is the private /dev/shm size (charged to the unit,
@@ -67,6 +67,8 @@ disable_all() {  # stop and disable both units; succeed only when both are verif
 }
 
 if [ "$ACTION" = remove ]; then
+  # Only a project this script installed (its root-owned record exists), never another account.
+  sudo test -d "$ETC" || { echo "ABORT: no installed project '$NAME' ($ETC missing); nothing changed"; exit 1; }
   echo "== Removing $UNIT (open sessions will be archived)"
   disable_all || { echo "ABORT: could not stop/disable $UNIT; nothing deleted"; exit 1; }
   sudo rm -f "$UNIT_FILE" "$GUARD_FILE"
@@ -80,8 +82,14 @@ if [ "$ACTION" = remove ]; then
 fi
 
 # From the first host change until verification passes, any abort leaves the units stopped and
-# disabled and the verification record removed (also on a re-apply of an unchanged unit).
+# disabled and the verification record removed. add always (re)starts from stopped: the checks
+# below run commands as the account, which the guard of a running unit would kill.
 trap 'echo "aborting: stopping and disabling $UNIT"; disable_all || true; sudo rm -f "$APPLIED"' EXIT
+if systemctl is-active --quiet "$UNIT" || systemctl is-active --quiet "$GUARD"; then
+  echo "stopping the running $UNIT for re-apply (open sessions will be archived)"
+fi
+disable_all || { echo "ABORT: could not stop $UNIT"; exit 1; }
+sudo rm -f "$APPLIED"
 
 echo "== 0. Account"
 id "$ACCT" >/dev/null 2>&1 || { echo "ABORT: account $ACCT missing; create it as in the runbook"; exit 1; }
@@ -204,7 +212,7 @@ while read -r n; do
   dns+="    meta skuid $UID_N ip daddr $n meta l4proto { tcp, udp } th dport 53 accept"$'\n'
 done <<<"$nameservers"
 [ -n "$dns" ] || { echo "ABORT: no nameserver in /etc/resolv.conf"; exit 1; }
-nh="" reply=""
+nh="" reply="" inchain=""
 while read -r gw dev; do
   [[ $gw =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && $dev =~ ^[A-Za-z0-9_.:-]+$ ]] \
     || { echo "ABORT: default route without gateway and device ($gw $dev)"; exit 1; }
@@ -231,6 +239,8 @@ if [ -n "$LO_PORTS" ]; then
   fi
   lo="    meta skuid $UID_N ip daddr 127.0.0.1 tcp dport $LO_PORTS accept"$'\n'
   reply="    meta skuid $UID_N ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp sport $LO_PORTS ct direction reply accept"$'\n'
+  # Whatever address the model server binds, its ports take no traffic except over loopback.
+  inchain="  chain in {"$'\n'"    type filter hook input priority 0; policy accept;"$'\n'"    iifname != \"lo\" tcp dport $LO_PORTS drop"$'\n'"    iifname != \"lo\" udp dport $LO_PORTS drop"$'\n'"  }"$'\n'
 fi
 sudo install -d -o root -g root -m 0755 "$ETC"
 sudo tee "$ETC/egress.nft" >/dev/null <<NFT
@@ -244,7 +254,7 @@ ${reply}${dns}${lo}    meta skuid $UID_N fib daddr type local reject
     meta skuid $UID_N meta nfproto ipv6 reject
 ${nh}    meta skuid $UID_N reject
   }
-}
+${inchain}}
 NFT
 sudo tee "$ETC/check-egress.sh" >/dev/null <<CHK
 #!/bin/sh
@@ -293,6 +303,12 @@ while :; do
   # Every second, after a 5 s grace for the unit's own precheck to load the table on start.
   if [ \$(( ++i % 5 )) = 0 ] && [ "\$i" -gt 25 ]; then
     /usr/sbin/nft list table inet $TABLE >/dev/null 2>&1 || kill_unit "egress table $TABLE missing"
+    # Every listener in the project's loopback range must belong to the project (ss -e shows the
+    # owner as uid:N; root-owned sockets show none and count as foreign).
+    if [ -n "$LO_PORTS" ]; then
+      foreign=\$(ss -Hltne "sport >= :${LO_PORTS%-*} and sport <= :${LO_PORTS#*-}" | grep -v " uid:$UID_N " || true)
+      [ -z "\$foreign" ] || kill_unit "foreign listener in $LO_PORTS"
+    fi
     for p in \$(pgrep -u $UID_N 2>/dev/null); do
       c=\$(cat /proc/\$p/cgroup 2>/dev/null) || continue
       case \$c in "0::/system.slice/$UNIT.service"|"0::/system.slice/$UNIT.service/"*) ;; *) kill -KILL "\$p" 2>/dev/null && echo "killed pid \$p of $ACCT outside $UNIT" ;; esac
@@ -320,9 +336,8 @@ sudo -n -u "$ACCT" curl -fsS --max-time 15 -o /dev/null https://pypi.org/simple/
 echo "egress OK (backend, gateway, tailnet and local ports refused; internet reachable)"
 
 echo "== 4. Folder and memory precheck"
-if systemctl is-active --quiet "$UNIT"; then precheck_mode=running; else precheck_mode=start; fi
-sudo "$ETC/check-egress.sh" "$precheck_mode" || { echo "ABORT: $FOLDER must be a real directory owned by $ACCT, and MemAvailable >= $MEM_MAX + $FLOOR"; exit 1; }
-[ "$(sudo -n -u "$ACCT" git -C "$FOLDER" rev-parse --show-toplevel 2>/dev/null)" = "$FOLDER" ] \
+sudo "$ETC/check-egress.sh" start || { echo "ABORT: $FOLDER must be a real directory owned by $ACCT, and MemAvailable >= $MEM_MAX + $FLOOR"; exit 1; }
+[ "$(sudo git -c safe.directory="$FOLDER" -C "$FOLDER" rev-parse --show-toplevel 2>/dev/null)" = "$FOLDER" ] \
   || { echo "ABORT: $FOLDER is not the top of a git work tree (needed for --spawn worktree)"; exit 1; }
 echo "folder OK"
 
@@ -348,7 +363,6 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-PrivateNetwork=yes
 GUNIT
 sudo tee "$UNIT_FILE" >/dev/null <<UNIT
 [Unit]
@@ -405,16 +419,10 @@ for u in "$UNIT" "$GUARD"; do
   dropins=$(systemctl show -p DropInPaths --value "$u")
   [ -z "$dropins" ] || { echo "ABORT: $u has drop-ins ($dropins); review them"; exit 1; }
 done
-if [ "$current" = "$(sudo cat "$APPLIED" 2>/dev/null || true)" ] && systemctl is-active --quiet "$UNIT"; then
-  echo "configuration unchanged and service running: verifying without restart (open sessions kept)"
-else
-  sudo rm -f "$APPLIED"
-  disable_all || { echo "ABORT: could not stop the previous $UNIT"; exit 1; }
-  echo "starting $UNIT"
-  sudo systemctl start "$UNIT"
-  sleep 15
-  systemctl is-active --quiet "$UNIT" || { echo "ABORT: $UNIT did not start"; exit 1; }
-fi
+echo "starting $UNIT"
+sudo systemctl start "$UNIT"
+sleep 15
+systemctl is-active --quiet "$UNIT" || { echo "ABORT: $UNIT did not start"; exit 1; }
 
 echo "== 6. Verify the caps and isolation in the unit and in the kernel"
 fail=0
@@ -450,7 +458,7 @@ for pid in $(pgrep -u "$UID_N" || true); do
   sudo grep -Eq "^0::/system\.slice/$UNIT\.service(/|\$)" "/proc/$pid/cgroup" 2>/dev/null \
     || { ! sudo test -e "/proc/$pid" || { echo "MISMATCH: pid $pid of $ACCT runs outside $UNIT"; fail=1; }; }
 done
-tmux_pid=$(sudo -u "$ACCT" env TERM=xterm-256color tmux -S "$SOCK" display-message -p '#{pid}' 2>/dev/null || true)
+tmux_pid=$(sudo env TERM=xterm-256color tmux -S "$SOCK" display-message -p '#{pid}' 2>/dev/null || true)
 if [ -n "$tmux_pid" ] && sudo grep -Eq "^0::/system\.slice/$UNIT\.service\$" "/proc/$tmux_pid/cgroup"; then
   [ "$(sudo cat "/proc/$tmux_pid/oom_score_adj")" = 1000 ] || { echo "MISMATCH: tmux oom_score_adj"; fail=1; }
 else
@@ -462,7 +470,7 @@ printf '%s\n' "$current" | sudo tee "$APPLIED" >/dev/null
 sudo systemctl enable "$UNIT"
 trap - EXIT
 systemctl is-active "$UNIT"
-sudo -u "$ACCT" env TERM=xterm-256color tmux -S "$SOCK" capture-pane -p -t rc | tail -8
+sudo env TERM=xterm-256color tmux -S "$SOCK" capture-pane -p -t rc | tail -8
 echo "== Done. It shows up as Remote Control environment 'm5-$NAME'. If the lines above show a"
 echo "   y/n question (workspace trust), answer it in:"
-echo "   sudo -u $ACCT env TERM=xterm-256color tmux -S $SOCK attach -t rc   (then Ctrl-b d)"
+echo "   sudo env TERM=xterm-256color tmux -S $SOCK attach -t rc   (as root; then Ctrl-b d)"

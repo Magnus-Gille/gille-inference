@@ -157,6 +157,18 @@ describe("claude-op project-rc.sh", () => {
     expect(unit).not.toContain("ProcSubset=pid");
   });
 
+  it("guards from the host network namespace and checks listener ownership", () => {
+    expect(block("GUNIT")).not.toContain("PrivateNetwork");
+    expect(block("GRD")).toContain('grep -v " uid:$UID_N "');
+    expect(block("NFT")).toContain("${inchain}}");
+    expect(p).toContain('iifname != \\"lo\\" tcp dport $LO_PORTS drop');
+  });
+
+  it("remove refuses claude-op and projects it did not install", () => {
+    expect(p).toContain('[ "$NAME" != op ]');
+    expect(p.indexOf('sudo test -d "$ETC" || { echo "ABORT: no installed project')).toBeLessThan(p.indexOf("usermod -L"));
+  });
+
   it("closes cron and linger and never widens at", () => {
     expect(p).toContain('echo "$ACCT" | sudo tee -a /etc/cron.deny');
     expect(p).toContain('action.id == "org.freedesktop.login1.set-self-linger"');
