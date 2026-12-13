@@ -92,7 +92,11 @@ write, and that an unlisted account (`nobody`) cannot read.
   as the claude.ai connector's backing key) only when the operator lists its alias in
   `HOMESERVER_HOST_SNAPSHOT_ASK_ALIASES` in the gateway env. It reads only
   `HOMESERVER_HOST_SNAPSHOT_DIR` (default `/var/lib/m5-observe`), refuses an unknown schema, and
-  marks a snapshot older than 300 s as stale. Installed `m5-cli` clients on an ask key see it only
+  marks a snapshot older than 300 s as stale. `summary` is the `summary_text` of the same
+  `snapshot.json`, so age and content always belong to one run. `alerts`/`history` read the logs
+  backwards in bounded chunks and return `log_status` (`ok`, `absent`, `unreadable`); a missing
+  history or an unreadable log is flagged as missing evidence. Aliases in
+  `HOMESERVER_HOST_SNAPSHOT_ASK_ALIASES` are comma-separated and matched exactly. Installed `m5-cli` clients on an ask key see it only
   with `X-M5-Client-Features: host-snapshot`.
 
 ## The unit's boundary

@@ -1719,7 +1719,7 @@ async function callTool(
   if (name === "ask_batch") return runAskBatch(args, ctx);
   if (isAskJobToolName(name)) return runAskJobTool(name, args, ctx);
   // INFER-594: a non-reader falls through to the byte-identical unknown-tool error below.
-  if (name === HOST_SNAPSHOT_TOOL_NAME && isHostSnapshotReader(ctx.principal)) return runHostSnapshot(args);
+  if (name === HOST_SNAPSHOT_TOOL_NAME && isHostSnapshotReader(ctx.principal)) return await runHostSnapshot(args);
   if (name === "list_models") {
     const models = await visibleModels(ctx.principal, ctx.cfg);
     const structuredContent = buildListModelsStructuredContent(

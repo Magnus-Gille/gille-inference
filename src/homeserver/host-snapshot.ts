@@ -11,7 +11,7 @@
  * Service scopes (inference, monitor, render), legacy static keys and guests never see it, and a
  * call from them falls through to the ordinary unknown-tool error.
  */
-import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { open, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import type { KeyScope } from "./keystore.js";
 
@@ -30,9 +30,12 @@ export interface HostSnapshotPrincipal {
   alias: string;
 }
 
-/** Comma-separated key aliases; read per call so an operator change needs no code path restart. */
+/**
+ * Comma-separated key aliases, matched exactly (any alias the keystore accepts, as long as it has
+ * no comma or surrounding whitespace). Read per call.
+ */
 function askAliases(raw: string | undefined): Set<string> {
-  return new Set((raw ?? "").split(",").map((a) => a.trim()).filter((a) => /^[A-Za-z0-9._-]{1,64}$/.test(a)));
+  return new Set((raw ?? "").split(",").map((a) => a.trim()).filter((a) => a.length > 0 && a.length <= 256));
 }
 
 export function isHostSnapshotReader(
@@ -70,41 +73,61 @@ export interface HostSnapshotResult {
   meta?: Record<string, unknown>;
 }
 
-function readCapped(path: string): string | null {
-  let fd: number;
+type FileRead = { status: "ok"; text: string } | { status: "absent" | "unreadable" };
+
+/** Whole file up to the cap (snapshot), asynchronously; larger files are refused. */
+async function readWhole(path: string): Promise<FileRead> {
+  let fh: FileHandle | undefined;
   try {
-    fd = openSync(path, "r");
-  } catch {
-    return null;
-  }
-  try {
-    const st = fstatSync(fd);
-    if (!st.isFile()) return null;
-    const size = Math.min(st.size, MAX_FILE_BYTES);
-    const buf = Buffer.alloc(size);
-    let off = 0;
-    while (off < size) {
-      const n = readSync(fd, buf, off, size - off, st.size > MAX_FILE_BYTES ? st.size - MAX_FILE_BYTES + off : off);
-      if (n === 0) break;
-      off += n;
-    }
-    return buf.subarray(0, off).toString("utf8");
+    fh = await open(path, "r");
+    const st = await fh.stat();
+    if (!st.isFile() || st.size > MAX_FILE_BYTES) return { status: "unreadable" };
+    return { status: "ok", text: (await fh.readFile()).toString("utf8") };
+  } catch (error) {
+    return { status: (error as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "unreadable" };
   } finally {
-    closeSync(fd);
+    await fh?.close();
   }
 }
 
-function lastLines(text: string, n: number): unknown[] {
-  const lines = text.split("\n").filter((l) => l.trim() !== "");
-  const out: unknown[] = [];
-  for (const l of lines.slice(-n)) {
-    try {
-      out.push(JSON.parse(l));
-    } catch {
-      // A torn line from a concurrent append (or the cut at the size cap) is skipped.
+/** The last `n` complete JSON lines, read backwards in bounded chunks off the event loop. */
+async function readLastLines(path: string, n: number): Promise<{ status: "ok"; lines: unknown[] } | { status: "absent" | "unreadable" }> {
+  let fh: FileHandle | undefined;
+  try {
+    fh = await open(path, "r");
+    const st = await fh.stat();
+    if (!st.isFile()) return { status: "unreadable" };
+    const CHUNK = 64 * 1024;
+    let pos = st.size;
+    let buf = Buffer.alloc(0);
+    let read = 0;
+    while (pos > 0 && read < MAX_FILE_BYTES) {
+      const len = Math.min(CHUNK, pos);
+      pos -= len;
+      const chunk = Buffer.alloc(len);
+      await fh.read(chunk, 0, len, pos);
+      buf = Buffer.concat([chunk, buf]);
+      read += len;
+      let newlines = 0;
+      for (const b of buf) if (b === 10) newlines++;
+      if (newlines > n) break;
     }
+    let text = buf.toString("utf8");
+    if (pos > 0) text = text.slice(text.indexOf("\n") + 1); // drop a partial first line
+    const out: unknown[] = [];
+    for (const l of text.split("\n").filter((x) => x.trim() !== "").slice(-n)) {
+      try {
+        out.push(JSON.parse(l));
+      } catch {
+        // A torn line from a concurrent append is skipped.
+      }
+    }
+    return { status: "ok", lines: out };
+  } catch (error) {
+    return { status: (error as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "unreadable" };
+  } finally {
+    await fh?.close();
   }
-  return out;
 }
 
 const unavailable = (reason: string): HostSnapshotResult => ({
@@ -113,10 +136,10 @@ const unavailable = (reason: string): HostSnapshotResult => ({
   meta: { m5_code: "host_observer_unavailable", retryable: false },
 });
 
-export function runHostSnapshot(
+export async function runHostSnapshot(
   args: Record<string, unknown>,
   options: { dir?: string; nowMs?: number } = {},
-): HostSnapshotResult {
+): Promise<HostSnapshotResult> {
   for (const k of Object.keys(args)) {
     if (k !== "view" && k !== "lines") return { text: `Unknown argument '${k}'.`, isError: true };
   }
@@ -129,14 +152,16 @@ export function runHostSnapshot(
   const dir = options.dir ?? process.env["HOMESERVER_HOST_SNAPSHOT_DIR"] ?? DEFAULT_DIR;
   const nowMs = options.nowMs ?? Date.now();
 
-  const raw = readCapped(join(dir, "snapshot.json"));
-  if (raw === null) return unavailable("no snapshot is readable");
-  let snap: Record<string, unknown>;
+  const raw = await readWhole(join(dir, "snapshot.json"));
+  if (raw.status !== "ok") return unavailable(raw.status === "absent" ? "no snapshot exists" : "the snapshot is not readable");
+  let parsed: unknown;
   try {
-    snap = JSON.parse(raw) as Record<string, unknown>;
+    parsed = JSON.parse(raw.text);
   } catch {
     return unavailable("the snapshot is not valid JSON");
   }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return unavailable("the snapshot is not an object");
+  const snap = parsed as Record<string, unknown>;
   if (snap["schema"] !== SCHEMA || typeof snap["generated_epoch"] !== "number") {
     return unavailable("the snapshot has an unknown schema");
   }
@@ -150,8 +175,9 @@ export function runHostSnapshot(
     return { text: JSON.stringify(structuredContent), isError: false, structuredContent };
   }
   if (view === "summary") {
-    const text = readCapped(join(dir, "snapshot.txt"));
-    if (text === null) return unavailable("no text report is readable");
+    // The text report of the same run, from the same file: freshness and content always match.
+    const text = snap["summary_text"];
+    if (typeof text !== "string") return unavailable("the snapshot has no text report");
     return {
       text: `age ${ageSeconds}s.${staleNote}\n${text}`,
       isError: false,
@@ -159,9 +185,13 @@ export function runHostSnapshot(
     };
   }
   const file = view === "alerts" ? "alerts.jsonl" : "history.jsonl";
-  const recent = lastLines(readCapped(join(dir, file)) ?? "", linesArg);
+  const recent = await readLastLines(join(dir, file), linesArg);
+  // "absent" alerts log = no transition yet; an absent history or any unreadable log is reported, not hidden.
+  const log = recent.status === "ok" ? { log_status: "ok", entries: recent.lines } : { log_status: recent.status, entries: [] };
   const structuredContent = view === "alerts"
-    ? { ...header, current: snap["alerts"] ?? [], transitions: recent }
-    : { ...header, history: recent };
-  return { text: JSON.stringify(structuredContent), isError: false, structuredContent };
+    ? { ...header, current: snap["alerts"] ?? [], log_status: log.log_status, transitions: log.entries }
+    : { ...header, log_status: log.log_status, history: log.entries };
+  const warn = log.log_status === "unreadable" || (view === "history" && log.log_status === "absent")
+    ? ` WARNING: ${file} is ${log.log_status}; this is missing evidence, not a clean record.` : "";
+  return { text: JSON.stringify(structuredContent) + warn, isError: false, structuredContent };
 }

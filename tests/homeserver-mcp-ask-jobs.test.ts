@@ -334,7 +334,7 @@ describe("asynchronous ask jobs", () => {
 
   it("INFER-594: host_snapshot is listed and callable only for owner interactive keys", async () => {
     const dir = mkdtempSync(join(tmpdir(), "hs-host-snapshot-"));
-    writeFileSync(join(dir, "snapshot.json"), JSON.stringify({ schema: "m5-observe/v1", generated_epoch: Math.floor(Date.now() / 1000), generated_at: "now", alerts: [] }));
+    writeFileSync(join(dir, "snapshot.json"), JSON.stringify({ schema: "m5-observe/v1", generated_epoch: Math.floor(Date.now() / 1000), generated_at: "now", alerts: [], summary_text: "M5 snapshot now\n" }));
     writeFileSync(join(dir, "snapshot.txt"), "M5 snapshot now\n");
     process.env["HOMESERVER_HOST_SNAPSHOT_DIR"] = dir;
     try {
