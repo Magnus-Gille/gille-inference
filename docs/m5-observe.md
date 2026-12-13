@@ -29,7 +29,8 @@ The snapshot contains:
   per-process GPU memory from DRM fdinfo, listening sockets, executable, and a **content-free
   command summary** (`cmd`): program name, typed diagnostic flags for known model servers and tmux
   (integers for port, GPU layers, context, threads, parallel; the bind address only as an IP
-  literal; the model only as a `.gguf` base name; a tmux socket name), a script base name when an
+  literal without an IPv6 zone; the model only as a `.gguf` base name; a tmux socket name; operands
+  of free-text or credential options such as `--prompt` or `--api-key` are skipped unread), a script base name when an
   interpreter runs a script file, and the argument count. Any value the secret scan flags is
   dropped too. Nothing else from the command line is stored.
 - **origin**: `system-unit`, `login-session` (ssh or console, with the session's remote host),
@@ -37,7 +38,8 @@ The snapshot contains:
 - **supervised**: the process runs in a *system* unit (`/system.slice/<unit>`) whose name matches
   `supervised_units` in `/etc/m5-observe/policy.json`; a user-manager unit with the same name is
   not supervised.
-- **listeners** from `/proc/net/{tcp,udp}{,6}` mapped to the owning process, with scope
+- **listeners** from `/proc/net/{tcp,udp}{,6}` mapped to every process holding the socket
+  (`holders`; the serving process is preferred over pid 1), with scope
   `loopback`, `tailnet`, `all` or `lan-or-other`.
 - **memory** (MemAvailable, swap), PSI pressure, load, **GPU** VRAM/GTT/busy per card.
 - **oom_kills**: the last 20 kernel OOM kills (host-wide and memory-cgroup; every kill in the
@@ -68,6 +70,8 @@ Alerts (also logged to the journal as `m5-observe raised|cleared …`):
   known token shapes and long opaque tokens) only to count them for `secret_in_argv`;
   `argv_scan_complete: false` marks a command line too long to scan fully. Regression
   test: `tests/m5-observe.test.ts`.
+- Process, unit and cgroup names are reduced to vetted labels (other characters become `?`)
+  before they enter the snapshot, alert text or the journal.
 - Home directories are enumerated without following symlinks (only enabled user-unit names).
 - Process environments are never read. Cron lines keep only schedule and program base name;
   environment assignments in crontabs are skipped, and an interpreter running inline code
@@ -118,7 +122,8 @@ sudo bash deploy/m5-observe/install.sh verify    # re-check files, units, ACL an
 sudo bash deploy/m5-observe/install.sh remove    # stop, remove units, collector and snapshots
 ```
 
-`install` refuses to start anything if a drop-in exists for the service or timer. It keeps an existing `/etc/m5-observe/policy.json` (and says when it differs from the
+`install` first disables the timer and stops the service of a previous install, and refuses to
+start anything if a drop-in exists for the service or timer. It keeps an existing `/etc/m5-observe/policy.json` (and says when it differs from the
 checkout). Edit that file to add a supervised unit, e.g. a new `claude-rc-<name>.service` is
 already covered by `claude-rc*.service`. Requires the `acl` package.
 

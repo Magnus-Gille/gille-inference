@@ -84,6 +84,10 @@ verify() {
 
 case $cmd in
   install)
+    # Quiesce a previous install first: no timer tick or queued start may run the root unit while
+    # its files and drop-ins are replaced and before they are validated below.
+    systemctl disable --now m5-observe.timer 2>/dev/null || true
+    systemctl stop m5-observe.service 2>/dev/null || true
     install -d -o root -g root -m 0755 "$LIBEXEC" "$ETC"
     install -o root -g root -m 0755 "$HERE/collect.py" "$LIBEXEC/collect.py"
     install -o root -g root -m 0644 "$HERE/../../docs/m5-observe.md" "$LIBEXEC/README"
@@ -101,14 +105,14 @@ case $cmd in
     # anything runs. Review and remove it, then re-run install.
     for u in m5-observe.service m5-observe.timer; do
       d=$(systemctl show -p DropInPaths --value "$u")
-      [ -z "$d" ] || die "$u has drop-ins ($d); nothing was started"
+      [ -z "$d" ] || die "$u has drop-ins ($d); the timer stays disabled and nothing was started"
     done
     systemctl start m5-observe.service
     set_acl   # files from the first run
     systemctl enable --now m5-observe.timer
     verify
     echo "== First snapshot:"
-    python3 -I "$LIBEXEC/collect.py" --show | head -40
+    python3 -I "$LIBEXEC/collect.py" --show | sed -n '1,40p'   # sed reads to the end: no SIGPIPE
     ;;
   verify) verify ;;
   remove)

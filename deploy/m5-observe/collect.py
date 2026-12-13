@@ -89,6 +89,12 @@ def read(path, limit=1 << 20):
 # ---------------------------------------------------------------- redaction
 
 
+def label(text, limit=32, path=False):
+    """A process, unit or cgroup name as a vetted label: names are user-controlled (any bytes,
+    newlines). path=True keeps '/' separators (cgroup paths)."""
+    return re.sub(r"[^A-Za-z0-9._@:+/\\-]" if path else r"[^A-Za-z0-9._@:+-]", "?", text or "")[:limit] or "?"
+
+
 def _looks_secret(tok):
     return any(rx.search(tok) for rx in SECRET_SHAPES)
 
@@ -120,6 +126,7 @@ def token_is_secret(tok):
 def count_argv_secrets(argv, truncated=False):
     """(number of secret-looking values, scan complete). Values are never returned or stored."""
     hits, take_next = 0, False
+    clipped = any(len(t) > MAX_SCAN_CHARS for t in argv[:MAX_SCAN_TOKENS])
     for tok in argv[:MAX_SCAN_TOKENS]:
         if take_next:
             hits += 1
@@ -128,7 +135,7 @@ def count_argv_secrets(argv, truncated=False):
             take_next = True
         elif token_is_secret(tok):
             hits += 1
-    complete = not truncated and len(argv) <= MAX_SCAN_TOKENS and not take_next
+    complete = not truncated and not clipped and len(argv) <= MAX_SCAN_TOKENS and not take_next
     return hits + (1 if take_next else 0), complete
 
 
@@ -143,6 +150,12 @@ ARG_ALLOW = {
 }
 for _alias in ("llama-cli", "llama-bench", "gufo", "whisper-server"):
     ARG_ALLOW[_alias] = ARG_ALLOW["llama-server"]
+# Options of the llama.cpp family whose operand is free text or a credential: consumed unread,
+# so the operand can never be taken for an allowlisted flag.
+OPAQUE_OPTS = {"-p", "--prompt", "-sys", "--system-prompt", "-f", "--file", "--api-key", "--api-key-file",
+               "-a", "--alias", "--chat-template", "--chat-template-file", "--grammar", "--grammar-file",
+               "-j", "--json-schema", "--hf-token", "-hft", "-hf", "--hf-repo", "-hff", "--hf-file",
+               "--lora", "--ssl-key-file", "--ssl-cert-file", "--path", "--api-prefix", "-mu", "--model-url"}
 SCRIPT_RUNNERS = re.compile(r"^(node|deno|bun|tsx|python[0-9.]*|perl|ruby|bash|sh)$")
 SAFE_WORD = re.compile(r"^[A-Za-z0-9._+-]{1,80}$")
 MODEL_FILE = re.compile(r"^[A-Za-z0-9._+-]{1,120}\.gguf$")
@@ -155,6 +168,8 @@ def _typed(kind, val):
     if kind == "int":
         return int(val) if re.match(r"^-?\d{1,7}$", val) else None
     if kind == "ip":
+        if "%" in val:
+            return None  # scoped IPv6 carries free text in the zone
         try:
             return str(ipaddress.ip_address(val))
         except ValueError:
@@ -179,6 +194,9 @@ def summarize_argv(comm, argv):
         i = 1
         while i < len(argv):
             name, eq, inline = argv[i].partition("=")
+            if key != "tmux" and (name in OPAQUE_OPTS or SENSITIVE_FLAG.match(name)):
+                i += 1 if eq else 2
+                continue
             kind = allow.get(name)
             if kind is None:
                 i += 1
@@ -254,7 +272,7 @@ def proc_info(ctx, pid, clk_tck, boot_time, page_kib, uid_names):
     for line in status.splitlines():
         k, _, v = line.partition(":")
         fields[k] = v.strip()
-    comm = (read(d + "/comm") or fields.get("Name", "?")).strip()
+    comm = label((read(d + "/comm") or fields.get("Name", "?")).strip())
     if fields.get("Kthread") == "1" or "VmRSS" not in fields:
         return None  # kernel threads and zombies have no memory to report
     uid = int(fields.get("Uid", "0").split()[0])
@@ -265,6 +283,7 @@ def proc_info(ctx, pid, clk_tck, boot_time, page_kib, uid_names):
     for line in cg:
         if line.startswith("0::"):
             cgpath = line[3:]
+    cgpath = label(cgpath, 300, path=True) if cgpath else ""
     unit, parts = unit_of(cgpath)
     stat = read(d + "/stat") or ""
     start = None
@@ -479,18 +498,18 @@ def oom_events(ctx, hours):
         m = OOM_KILL.search(line)
         if m:
             kv = dict(x.split("=", 1) for x in m.group(1).split(",") if "=" in x)
-            pending[kv.get("pid")] = {"cgroup": kv.get("task_memcg"), "constraint": kv.get("constraint")}
+            pending[kv.get("pid")] = {"cgroup": label(kv.get("task_memcg"), 300, path=True), "constraint": label(kv.get("constraint"))}
             continue
         m = OOM_KILLED.search(line)
         if m:
             pid = m.group(1)
-            e = {"time": ts, "pid": int(pid), "comm": m.group(2), "uid": int(m.group(7)),
+            e = {"time": label(ts, 40), "pid": int(pid), "comm": label(m.group(2)), "uid": int(m.group(7)),
                  "anon_rss_mib": round(int(m.group(4)) / 1024), "oom_score_adj": int(m.group(8))}
             e.update(pending.pop(pid, {}))
             if e.get("cgroup"):
                 e["unit"] = unit_of(e["cgroup"])[0]
             events.append(e)
-    return events[-500:]
+    return events
 
 
 def sessions(ctx):
@@ -575,16 +594,16 @@ def cron_program(command):
         i = 0
         while i < len(toks):
             tok, base = toks[i], os.path.basename(toks[i])
-            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok) or tok.startswith("-") or tok.isdigit():
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
                 i += 1
                 continue
-            if base in WRAPPERS:
-                i += 1
-                if base == "flock":  # flock [options] <lock path> <command>
-                    while i < len(toks) and toks[i].startswith("-"):
-                        i += 1
-                    i += 1
+            if base in WRAPPER_ARGS:
+                i = _skip_wrapper(base, toks, i + 1)
+                if i is None:
+                    return None
                 continue
+            if tok.startswith("-") or base in WRAPPERS:
+                return None  # an option or wrapper we cannot parse: position unknown
             if INTERPRETERS.match(base):
                 nxt = toks[i + 1] if i + 1 < len(toks) else ""
                 nb = os.path.basename(nxt)
@@ -594,6 +613,32 @@ def cron_program(command):
             return base if SAFE_WORD.match(base) and not token_is_secret(base) else None
         return None
     return None
+
+
+# Supported wrappers: options that take an operand, and how many positional operands precede the
+# wrapped command (timeout DURATION, flock LOCKFILE).
+WRAPPER_ARGS = {
+    "timeout": ({"-s", "--signal", "-k", "--kill-after"}, 1),
+    "flock": ({"-w", "--wait", "--timeout", "-E", "--conflict-exit-code"}, 1),
+    "nice": ({"-n", "--adjustment"}, 0),
+    "ionice": ({"-c", "--class", "-n", "--classdata", "-p", "-P", "-u"}, 0),
+    "env": ({"-u", "--unset", "-C", "--chdir"}, 0),
+    "nohup": (set(), 0),
+    "setsid": (set(), 0),
+    "chronic": (set(), 0),
+}
+
+
+def _skip_wrapper(name, toks, i):
+    opts, positional = WRAPPER_ARGS[name]
+    while i < len(toks) and toks[i].startswith("-"):
+        if toks[i] == "--":
+            i += 1
+            break
+        opt = toks[i].split("=", 1)[0]
+        i += 2 if (opt in opts and "=" not in toks[i]) else 1
+    i += positional
+    return i if i <= len(toks) else None
 
 
 def _open_dir_nofollow(base, components):
@@ -661,7 +706,7 @@ def boot_time(ctx):
 
 POLICY_BOUNDS = {"heavy_rss_mib": (64, 1 << 20), "watched_rss_mib": (16, 1 << 20),
                  "mem_available_min_gib": (0, 4096), "swap_used_max_pct": (0, 100),
-                 "oom_window_hours": (1, 24 * 30), "history_lines": (10, 100000)}
+                 "oom_window_hours": (1, 24 * 30), "history_lines": (10, 20000)}
 
 
 def load_policy(ctx):
@@ -717,7 +762,7 @@ def collect(ctx):
             continue
         socks, gpu = fd_scan(ctx, pid)
         for s in socks:
-            inode_owner.setdefault(s, pid)
+            inode_owner.setdefault(s, []).append(pid)
         info["gpu"] = gpu
         raw_argv = info.pop("argv_raw")
         info["cmd"] = summarize_argv(info["comm"], raw_argv)
@@ -726,17 +771,25 @@ def collect(ctx):
         all_procs.append(info)
     by_pid = {p["pid"]: p for p in all_procs}
 
-    lst = []
+    lst, exposed = [], []
     for l in listeners(ctx):
-        owner = by_pid.get(inode_owner.get(l["inode"]))
+        holders = [by_pid[x] for x in inode_owner.get(l["inode"], []) if x in by_pid]
+        # Prefer the serving process over an inherited or socket-activating holder (pid 1).
+        owner = next((h for h in holders if h["pid"] != 1), holders[0] if holders else None)
         entry = {"proto": l["proto"], "addr": l["addr"], "port": l["port"], "scope": scope_of_addr(l["addr"]),
                  "user": uids.get(l["uid"], str(l["uid"])),
                  "pid": owner["pid"] if owner else None, "comm": owner["comm"] if owner else None,
                  "unit": owner["unit"] if owner else None, "origin": owner["origin"] if owner else None,
-                 "supervised": owner["supervised"] if owner else None}
+                 "supervised": owner["supervised"] if owner else None,
+                 "holders": [h["pid"] for h in holders]}
         lst.append(entry)
-        if owner:
-            owner.setdefault("listens", []).append("%s %s:%d" % (l["proto"], l["addr"], l["port"]))
+        for h in holders:
+            h.setdefault("listens", []).append("%s %s:%d" % (l["proto"], l["addr"], l["port"]))
+        # An exposed listener alerts for each holder outside supervised units.
+        for h in holders:
+            if (not h["supervised"] and entry["scope"] in ("all", "tailnet", "lan-or-other")
+                    and h["origin"] not in ("system-unit", "kernel-or-root")):
+                exposed.append((entry, h))
     lst.sort(key=lambda x: (x["port"], x["proto"], x["addr"]))
 
     alerts = []
@@ -774,13 +827,11 @@ def collect(ctx):
                                    "readable by every local user via /proc)" % (
                                p["comm"], p["pid"], p["user"], p["unit"], p["argv_secrets"])})
 
-    for l in lst:
-        if l["supervised"] is False and l["scope"] in ("all", "tailnet", "lan-or-other") \
-                and l["origin"] not in ("system-unit", "kernel-or-root", None):
-            alerts.append({"key": "listener:%s:%s:%d:%s" % (l["proto"], l["addr"], l["port"], l["pid"]), "kind": "exposed_listener",
-                           "severity": "critical",
-                           "text": "%s (pid %s, user %s, %s) listens on %s %s:%d outside supervised units" % (
-                               l["comm"], l["pid"], l["user"], l["origin"], l["proto"], l["addr"], l["port"])})
+    for l, h in exposed:
+        alerts.append({"key": "listener:%s:%s:%d:%d" % (l["proto"], l["addr"], l["port"], h["pid"]),
+                       "kind": "exposed_listener", "severity": "critical",
+                       "text": "%s (pid %d, user %s, %s) listens on %s %s:%d outside supervised units" % (
+                           h["comm"], h["pid"], h["user"], h["origin"], l["proto"], l["addr"], l["port"])})
 
     mem = meminfo(ctx)
     if mem["available_gib"] < pol["mem_available_min_gib"]:
@@ -828,7 +879,7 @@ def collect(ctx):
         "alerts": alerts,
         "processes": procs,
         "listeners": lst,
-        "oom_kills": ooms[-20:] if ooms else ooms,
+        "oom_kills": ooms[-20:] if ooms else ooms,  # display only; alerts use every kill in the window
         "oom_kills_in_window": len(ooms) if ooms is not None else None,
         "sessions": sess,
         "tmux_servers": tmux,
@@ -930,7 +981,7 @@ def write_outputs(ctx, snap):
     _append_capped(ctx.out + "/history.jsonl", [json.dumps(hist, sort_keys=True)], int(pol["history_lines"]))
 
 
-LOG_READ_LIMIT = 64 << 20
+LOG_READ_LIMIT = 16 << 20  # several copies of this fit well inside the unit's 256 MB
 
 
 def _read_tail(path, limit):
