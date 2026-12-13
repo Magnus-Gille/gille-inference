@@ -5,7 +5,8 @@
   "type": "module",
   "bin": {
     "hs": "hs.mjs",
-    "m5": "m5.mjs"
+    "m5": "m5.mjs",
+    "m5-keyvault": "m5-keyvault.mjs"
   },
   "files": [
     "hs.mjs",
@@ -14,6 +15,7 @@
     "backend-failure-contract.mjs",
     "backend-failure-contract.d.mts",
     "m5-provision.mjs",
+    "m5-keyvault.mjs",
     "m5-stdio-bridge.mjs",
     "m5-build.mjs",
     "m5-build-files.py",

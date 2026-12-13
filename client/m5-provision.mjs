@@ -184,8 +184,8 @@ export function ensureProvisionProfile({ configPath, profile, publicGatewayUrl }
   return profileConfig;
 }
 
-async function keychainItemExists(run, account) {
-  const result = await run("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"], {
+export async function keychainItemExists(run, account, service = KEYCHAIN_SERVICE) {
+  const result = await run("security", ["find-generic-password", "-s", service, "-a", account, "-w"], {
     captureStdout: false,
     timeoutMs: 5_000,
   });
@@ -237,12 +237,12 @@ export async function revokeWithRetries(run, sshTarget, alias, { wait = defaultW
   return false;
 }
 
-async function storeKeychainCredential(run, account, token) {
+export async function storeKeychainCredential(run, account, token, service = KEYCHAIN_SERVICE) {
   // `script` provides the local pseudo-terminal required by security's prompt mode.
   // The secret is sent only on stdin, twice for its confirmation prompt, and never captured.
   const result = await run(
     "script",
-    ["-q", "/dev/null", "/usr/bin/security", "add-generic-password", "-a", account, "-s", KEYCHAIN_SERVICE, "-w"],
+    ["-q", "/dev/null", "/usr/bin/security", "add-generic-password", "-a", account, "-s", service, "-w"],
     { input: `${token}\n${token}\n`, captureStdout: false, timeoutMs: 15_000 },
   );
   if (result.code !== 0) throw outputError("Keychain store", result.code, result.stderr);

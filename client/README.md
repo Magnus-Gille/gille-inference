@@ -337,3 +337,17 @@ capacity without a worktree snapshot or gateway credential. Inspect free bytes a
 reported warning threshold before a large build. New builds below the reported minimum fail
 with `build_capacity_low`; idle target directories are reclaimable after seven days, while
 whole idle worktrees retain the fourteen-day policy. See the [build guide](https://github.com/Magnus-Gille/gille-inference/blob/main/docs/m5-remote-build.md).
+
+## m5-keyvault (operator, macOS)
+
+Mint or rotate a gateway key on the M5 and store it directly in the login Keychain (service
+`gille-inference-minted`) without the secret touching argv, disk, terminal or logs (INFER-588):
+
+```bash
+node client/m5-keyvault.mjs mint --m5-host user@m5 --alias krutrok-render --tier guest --scope render --ttl 7776000
+ssh m5 'cat ~/key.txt' | node client/m5-keyvault.mjs import --alias krutrok-render   # existing key
+node client/m5-keyvault.mjs copy --alias krutrok-render   # concealed clipboard, auto-cleared (Passwords app / handover)
+```
+
+A failed Keychain write after `mint` revokes the new key. Login-Keychain items do not sync to
+iCloud or appear in the Passwords app; use `copy` for that.
