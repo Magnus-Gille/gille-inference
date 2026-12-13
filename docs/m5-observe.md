@@ -1,10 +1,10 @@
 # M5 host observer (INFER-594)
 
 A read-only, root-owned collector that lets agents see what runs on the M5 without the owner
-pasting commands. It exists because on 2026-12-13 model servers ran outside the gateway and
-llama-swap, the kernel OOM-killed a supervised model instead, and no agent could see it: the ssh
-route refuses to run under sandbox settings, the Mac argv guard blocks `ps args`, and `claude-op`
-runs with `ProtectProc=invisible` (INFER-540).
+pasting commands. Agents otherwise cannot see other accounts' processes: `claude-op` runs with
+`ProtectProc=invisible` (INFER-540) and remote shells are deliberately constrained, so model
+servers started outside the gateway and llama-swap, and the memory pressure they cause, would
+stay invisible to the security owner (ADR-010).
 
 It **observes only**. It never stops, kills, renices or reconfigures anything. Stopping a process
 stays an owner action (ADR-010).
@@ -19,21 +19,29 @@ stays an owner action (ADR-010).
 | `snapshot.json` | Full snapshot, schema `m5-observe/v1` (below). |
 | `snapshot.txt` | The same as a short text report (`collect.py --show` prints it). |
 | `history.jsonl` | One compact line per run (memory, swap, GTT, unsupervised processes ≥ 256 MiB, alert keys); last 2880 runs ≈ 2 days. |
-| `alerts.jsonl` | Alert transitions, one line when an alert is raised and one when it clears. |
+| `alerts.jsonl` | Alert transitions, one line when an alert is raised and one when it clears (written before the alert state, so an interrupted run repeats a transition rather than losing it). |
 
 The snapshot contains:
 
 - **processes** worth seeing: RSS ≥ `heavy_rss_mib` (1 GiB), any watched program (llama-server,
   python, node, claude, …), any GPU user, any listener, and login/tmux processes ≥ 64 MiB. For each:
   pid, ppid, user, start time, RSS, swap, systemd unit from the cgroup, origin, `oom_score_adj`,
-  per-process GPU memory from DRM fdinfo, listening sockets, executable and **redacted argv**.
+  per-process GPU memory from DRM fdinfo, listening sockets, executable, and a **content-free
+  command summary** (`cmd`): program name, an allowlist of diagnostic flags for known model servers
+  and tmux (model file base name, host, port, GPU layers, context, threads, socket), a script base
+  name when an interpreter runs a script file, and the argument count. Nothing else from the
+  command line is stored.
 - **origin**: `system-unit`, `login-session` (ssh or console, with the session's remote host),
   `tmux` (`tmux-spawn-*` scope), `user-manager`, `container`.
-- **supervised**: the unit matches `supervised_units` in `/etc/m5-observe/policy.json`.
+- **supervised**: the process runs in a *system* unit (`/system.slice/<unit>`) whose name matches
+  `supervised_units` in `/etc/m5-observe/policy.json`; a user-manager unit with the same name is
+  not supervised.
 - **listeners** from `/proc/net/{tcp,udp}{,6}` mapped to the owning process, with scope
   `loopback`, `tailnet`, `all` or `lan-or-other`.
 - **memory** (MemAvailable, swap), PSI pressure, load, **GPU** VRAM/GTT/busy per card.
-- **oom_kills**: kernel OOM kills in the last 24 h with victim, uid, cgroup/unit and anon RSS.
+- **oom_kills**: kernel OOM kills (host-wide and memory-cgroup) in the last 24 h across reboots,
+  with victim, uid, cgroup/unit and anon RSS. If the journal cannot be read, active OOM alerts are
+  kept and an `observer` alert says so.
 - **sessions** (`loginctl`), **tmux servers**, **cron** entries (schedule and program name only,
   paused `#PAUSED…` lines marked), enabled **user-manager units** per home.
 
@@ -43,19 +51,22 @@ Alerts (also logged to the journal as `m5-observe raised|cleared …`):
 | --- | --- |
 | `unsupervised_process` | outside supervised units and ≥ 1 GiB, or a watched program ≥ 256 MiB, or a GPU user not in a system unit, or a listener from a user session |
 | `exposed_listener` (critical) | a user-session process listens on the tailnet, LAN or all addresses |
-| `secret_in_argv` | a process carries a secret-looking argv value (redacted in the snapshot; readable by every local user through `/proc`) |
+| `secret_in_argv` | any process, supervised or not, carries a secret-looking argv value (only the count is kept; the value is readable by every local user through `/proc`) |
+| `observer` | the policy file has invalid keys (ignored) or the journal could not be read |
 | `memory` | MemAvailable below `mem_available_min_gib` (16) or swap above `swap_used_max_pct` (50 %) |
 | `oom_kill` (critical) | a kernel OOM kill inside the window |
 
 ## Privacy boundary
 
-- argv is redacted before it is stored: values of `--api-key`, `--token`, `-H`/`--header`,
-  `--password` and similar flags; `NAME=value` where the name contains KEY, TOKEN, SECRET, PASSW,
-  AUTH, BEARER, COOKIE or CREDENTIAL; URL userinfo and key/token query parameters;
-  `Bearer …`; known token shapes (`sk-`, `hf_`, `ghp_`, `github_pat_`, JWTs, …) and long opaque
-  tokens. Only the count of redactions is kept. Regression test: `tests/m5-observe.test.ts`.
+- Command lines are never stored. Only the allowlisted `cmd` summary is kept (above). The full
+  argv is scanned in memory for secret-looking values (values of `--api-key`, `--token`,
+  `-H`/`--header`, `--password` and similar flags; `NAME=value` with KEY, TOKEN, SECRET, PASSW,
+  AUTH, BEARER, COOKIE or CREDENTIAL in the name; URL userinfo and key/token query parameters;
+  known token shapes and long opaque tokens) only to count them for `secret_in_argv`. Regression
+  test: `tests/m5-observe.test.ts`.
 - Process environments are never read. Cron lines keep only schedule and program base name;
-  environment assignments in crontabs are skipped.
+  environment assignments in crontabs are skipped, and an interpreter running inline code
+  (`python3 -c …`) is reported as the interpreter alone.
 - No prompt, response or owner log content is read. The snapshot is still host-sensitive (process
   names, paths, ports, tailnet addresses of ssh peers), so it is readable only by the readers below,
   not by every local user.
@@ -99,8 +110,8 @@ already covered by `claude-rc*.service`. Requires the `acl` package.
 
 `/etc/m5-observe/policy.json` keys: `supervised_units` (fnmatch on the unit name),
 `heavy_rss_mib`, `watched_comms`, `watched_rss_mib`, `mem_available_min_gib`,
-`swap_used_max_pct`, `oom_window_hours`, `history_lines`. An invalid file falls back to the
-defaults and raises an `observer` alert.
+`swap_used_max_pct`, `oom_window_hours`, `history_lines`. Each key is checked for type and
+bounds; an invalid or unknown key is ignored (its default stays) and raises an `observer` alert.
 
 ## Limits
 

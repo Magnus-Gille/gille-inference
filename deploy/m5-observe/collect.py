@@ -7,7 +7,8 @@ and origin, listening sockets, memory/swap/PSI, GPU memory, kernel OOM kills, lo
 tmux servers and cron entries, plus alerts for anything running outside the supervised units.
 
 It never writes outside the output directory, never signals a process and never reads a process
-environment. Command lines are redacted before they are stored (see redact_argv); cron commands
+environment. Command lines are never stored: only the program name, an allowlist of diagnostic
+flags for known model servers (summarize_argv) and a count of secret-looking values; cron commands
 are reduced to their program name. The snapshot is meant to be readable by claude-op and the
 gateway, so nothing in it may be a secret.
 
@@ -141,6 +142,56 @@ def redact_argv(argv):
     return out, hits
 
 
+# Diagnostic flags kept per program (value kept, path values reduced to their base name).
+# Everything else in a command line is free-form (prompts, URLs, credentials) and is dropped.
+ARG_ALLOW = {
+    "llama-server": {"-m": "path", "--model": "path", "--host": "word", "--port": "int", "-ngl": "int",
+                     "--n-gpu-layers": "int", "--gpu-layers": "int", "-c": "int", "--ctx-size": "int",
+                     "-t": "int", "--threads": "int", "-np": "int", "--parallel": "int", "--alias": "word",
+                     "-a": "word", "--device": "word", "-dev": "word"},
+    "tmux": {"-L": "word", "-S": "path"},
+}
+for _alias in ("llama-cli", "llama-bench", "llama-swap", "gufo", "whisper-server"):
+    ARG_ALLOW[_alias] = ARG_ALLOW["llama-server"]
+SCRIPT_RUNNERS = re.compile(r"^(node|deno|bun|tsx|python[0-9.]*|perl|ruby|bash|sh)$")
+SAFE_WORD = re.compile(r"^[A-Za-z0-9._:@/+-]{1,80}$")
+
+
+def summarize_argv(comm, argv):
+    """Allowlisted, content-free view of a command line: program, known flags, script, argc."""
+    prog = os.path.basename(argv[0]) if argv else comm
+    key = prog if prog in ARG_ALLOW else (comm if comm in ARG_ALLOW else None)
+    if key is None and comm.startswith("tmux"):
+        key = "tmux"
+    flags = {}
+    if key:
+        allow = ARG_ALLOW[key]
+        for i, a in enumerate(argv[1:], 1):
+            name, _, inline = a.partition("=")
+            kind = allow.get(name)
+            if not kind:
+                continue
+            val = inline if inline else (argv[i + 1] if i + 1 < len(argv) else "")
+            if kind == "int":
+                if re.match(r"^-?\d{1,7}$", val):
+                    flags[name] = int(val)
+            elif kind == "path":
+                b = os.path.basename(val)
+                if SAFE_WORD.match(b):
+                    flags[name] = b
+            elif SAFE_WORD.match(val):
+                flags[name] = val
+    script = None
+    if SCRIPT_RUNNERS.match(prog) and len(argv) > 1:
+        # Only a script path right after the interpreter; inline code (-c, -e) stays opaque.
+        nxt = argv[1]
+        if not nxt.startswith("-") and re.search(r"\.(py|js|mjs|cjs|ts|sh|pl|rb)$", nxt):
+            b = os.path.basename(nxt)
+            if SAFE_WORD.match(b):
+                script = b
+    return {"program": prog if SAFE_WORD.match(prog) else "?", "flags": flags, "script": script, "argc": len(argv)}
+
+
 # ---------------------------------------------------------------- processes
 
 
@@ -161,7 +212,7 @@ def origin_of(parts, unit):
     if parts[0] in ("system.slice", "init.scope"):
         return "system-unit"
     if parts[0] == "user.slice":
-        if unit and re.match(r"^session-\d+\.scope$", unit):
+        if unit and re.match(r"^session-[A-Za-z0-9]+\.scope$", unit):
             return "login-session"  # ssh or console login, see sessions
         if "tmux-spawn-" in path or (unit and unit.startswith("tmux-spawn-")):
             return "tmux"
@@ -397,14 +448,15 @@ def run(ctx, cmd, timeout=10, empty_ok=False):
 
 
 OOM_KILLED = re.compile(
-    r"Out of memory: Killed process (\d+) \(([^)]*)\) total-vm:(\d+)kB, anon-rss:(\d+)kB, file-rss:(\d+)kB, "
+    r"(?:Memory cgroup out of memory|Out of memory): Killed process (\d+) \(([^)]*)\) total-vm:(\d+)kB, anon-rss:(\d+)kB, file-rss:(\d+)kB, "
     r"shmem-rss:(\d+)kB, UID:(\d+).*?oom_score_adj:(-?\d+)")
 OOM_KILL = re.compile(r"oom-kill:(\S+)")
 
 
 def oom_events(ctx, hours):
-    text = run(ctx, ["journalctl", "-k", "-q", "--no-pager", "-o", "short-iso", "--since", "-%dh" % hours,
-                "--grep", "Out of memory: Killed process|oom-kill:"], timeout=20, empty_ok=True)
+    # _TRANSPORT=kernel without -k: -k implies the current boot, which hides a kill before a reboot.
+    text = run(ctx, ["journalctl", "_TRANSPORT=kernel", "-q", "--no-pager", "-o", "short-iso", "--since",
+                     "-%dh" % hours, "--grep", "Killed process|oom-kill:"], timeout=20, empty_ok=True)
     if text is None:
         return None
     events, pending = [], {}
@@ -486,24 +538,32 @@ INTERPRETERS = re.compile(r"^(bash|sh|zsh|dash|node|deno|bun|npx|tsx|python[0-9.
 
 
 def cron_program(command):
-    """Program a cron command runs, by base name only (arguments may carry secrets)."""
+    """Program a cron command runs, by base name only (arguments may carry secrets). An
+    interpreter with inline code (-c, -e, ...) is reported as the interpreter alone."""
     for seg in re.split(r"&&|\|\||;|\|", command):
-        toks = seg.split()
+        toks = [t.strip("'\"") for t in seg.split()]
         if not toks or toks[0] == "cd":
             continue
-        interp = None
-        for tok in toks:
-            tok = tok.strip("'\"")
-            base = os.path.basename(tok)
+        i = 0
+        while i < len(toks):
+            tok, base = toks[i], os.path.basename(toks[i])
             if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok) or tok.startswith("-") or tok.isdigit():
+                i += 1
                 continue
             if base in WRAPPERS:
+                i += 1
+                if base == "flock":  # flock [options] <lock path> <command>
+                    while i < len(toks) and toks[i].startswith("-"):
+                        i += 1
+                    i += 1
                 continue
-            if INTERPRETERS.match(base) and interp is None:
-                interp = base
-                continue
-            return base or interp
-        return interp
+            if INTERPRETERS.match(base):
+                nxt = toks[i + 1] if i + 1 < len(toks) else ""
+                if nxt and not nxt.startswith("-") and SAFE_WORD.match(os.path.basename(nxt)):
+                    return os.path.basename(nxt)
+                return base
+            return base if SAFE_WORD.match(base) else "?"
+        return None
     return None
 
 
@@ -548,19 +608,47 @@ def boot_time(ctx):
 # ---------------------------------------------------------------- policy and alerts
 
 
+POLICY_BOUNDS = {"heavy_rss_mib": (64, 1 << 20), "watched_rss_mib": (16, 1 << 20),
+                 "mem_available_min_gib": (0, 4096), "swap_used_max_pct": (0, 100),
+                 "oom_window_hours": (1, 24 * 30), "history_lines": (10, 100000)}
+
+
 def load_policy(ctx):
+    """Defaults, overridden key by key by valid entries of policy.json; invalid entries are reported."""
     pol = dict(DEFAULT_POLICY)
     text = read(ctx.p("/etc/m5-observe/policy.json"))
-    if text:
-        try:
-            pol.update(json.loads(text))
-        except ValueError:
-            pol["_policy_error"] = "policy.json is not valid JSON; defaults used"
+    if not text:
+        return pol
+    try:
+        given = json.loads(text)
+    except ValueError:
+        pol["_policy_error"] = "policy.json is not valid JSON; defaults used"
+        return pol
+    if not isinstance(given, dict):
+        pol["_policy_error"] = "policy.json is not an object; defaults used"
+        return pol
+    bad = []
+    for k, v in given.items():
+        if k in POLICY_BOUNDS:
+            lo, hi = POLICY_BOUNDS[k]
+            if type(v) in (int, float) and lo <= v <= hi:
+                pol[k] = int(v) if k == "history_lines" else v
+                continue
+        elif k in ("supervised_units", "watched_comms"):
+            if isinstance(v, list) and all(isinstance(x, str) and 0 < len(x) <= 64 for x in v):
+                pol[k] = v
+                continue
+        bad.append(k)
+    if bad:
+        pol["_policy_error"] = "policy.json: invalid or unknown keys ignored: " + ", ".join(sorted(bad)[:10])
     return pol
 
 
-def supervised(unit, pol):
-    return bool(unit) and any(fnmatch.fnmatchcase(unit, pat) for pat in pol["supervised_units"])
+def supervised(cgroup, unit, pol):
+    """Supervised only as a system unit: a user manager can run a unit with the same name."""
+    parts = [x for x in cgroup.split("/") if x]
+    return (bool(unit) and len(parts) >= 2 and parts[0] == "system.slice" and parts[1] == unit
+            and any(fnmatch.fnmatchcase(unit, pat) for pat in pol["supervised_units"]))
 
 
 def collect(ctx):
@@ -580,8 +668,10 @@ def collect(ctx):
         for s in socks:
             inode_owner.setdefault(s, pid)
         info["gpu"] = gpu
-        info["argv"], info["argv_redactions"] = redact_argv(info.pop("argv_raw"))
-        info["supervised"] = supervised(info["unit"], pol)
+        raw_argv = info.pop("argv_raw")
+        info["cmd"] = summarize_argv(info["comm"], raw_argv)
+        info["argv_secrets"] = redact_argv(raw_argv)[1]  # count only; the values are never kept
+        info["supervised"] = supervised(info["cgroup"], info["unit"], pol)
         all_procs.append(info)
     by_pid = {p["pid"]: p for p in all_procs}
 
@@ -606,7 +696,6 @@ def collect(ctx):
                 or (p["origin"] in ("login-session", "tmux") and p["rss_mib"] >= 64))
         if not keep:
             continue
-        hits = p["argv_redactions"]
         procs.append(p)
         if p["supervised"]:
             continue
@@ -624,17 +713,20 @@ def collect(ctx):
                            "kind": "unsupervised_process", "severity": "warning",
                            "text": "%s pid %d (user %s, %s, unit %s) %s" % (
                                base, p["pid"], p["user"], p["origin"], p["unit"], "; ".join(reasons))})
-        if hits:
+    procs.sort(key=lambda x: -x["rss_mib"])
+    # A credential in argv is readable by every local user via /proc, supervised or not.
+    for p in all_procs:
+        if p["argv_secrets"]:
             alerts.append({"key": "argv-secret:%d:%s" % (p["pid"], p["start"]), "kind": "secret_in_argv",
                            "severity": "warning",
-                           "text": "%s pid %d (user %s) has %d secret-looking argv value(s) (redacted here; "
-                                   "readable by every local user via /proc)" % (base, p["pid"], p["user"], hits)})
-    procs.sort(key=lambda x: -x["rss_mib"])
+                           "text": "%s pid %d (user %s, unit %s) has %d secret-looking argv value(s) (not stored here; "
+                                   "readable by every local user via /proc)" % (
+                               p["comm"], p["pid"], p["user"], p["unit"], p["argv_secrets"])})
 
     for l in lst:
         if l["supervised"] is False and l["scope"] in ("all", "tailnet", "lan-or-other") \
                 and l["origin"] not in ("system-unit", "kernel-or-root", None):
-            alerts.append({"key": "listener:%s:%d:%s" % (l["proto"], l["port"], l["pid"]), "kind": "exposed_listener",
+            alerts.append({"key": "listener:%s:%s:%d:%s" % (l["proto"], l["addr"], l["port"], l["pid"]), "kind": "exposed_listener",
                            "severity": "critical",
                            "text": "%s (pid %s, user %s, %s) listens on %s %s:%d outside supervised units" % (
                                l["comm"], l["pid"], l["user"], l["origin"], l["proto"], l["addr"], l["port"])})
@@ -647,6 +739,13 @@ def collect(ctx):
         alerts.append({"key": "swap-high", "kind": "memory", "severity": "warning",
                        "text": "swap %.0f %% used" % mem["swap_used_pct"]})
     ooms = oom_events(ctx, pol["oom_window_hours"])
+    if ooms is None:
+        # Journal unreadable: keep the OOM alerts that were active instead of clearing them.
+        alerts.append({"key": "journal-unavailable", "kind": "observer", "severity": "warning",
+                       "text": "kernel journal could not be read; OOM kills unknown this run"})
+        for k, a in previous_alerts(ctx).items():
+            if k.startswith("oom:"):
+                alerts.append({"key": k, "kind": "oom_kill", "severity": "critical", "text": a.get("text", "")})
     for e in ooms or []:
         alerts.append({"key": "oom:%s:%s" % (e["time"], e["pid"]), "kind": "oom_kill", "severity": "critical",
                        "text": "kernel OOM killed %s pid %d (uid %d, unit %s, %d MiB anon) at %s" % (
@@ -656,7 +755,7 @@ def collect(ctx):
 
     sess = sessions(ctx)
     tmux = [{"pid": p["pid"], "user": p["user"], "unit": p["unit"], "origin": p["origin"],
-             "socket": _flag(p["argv"], ("-L", "-S")), "start": p["start"]}
+             "socket": p["cmd"]["flags"].get("-L") or p["cmd"]["flags"].get("-S"), "start": p["start"]}
             for p in all_procs if p["comm"].startswith("tmux")]
     # Origin of each unsupervised process: walk up to its session leader or tmux server.
     leaders = {s["scope"]: s for s in sess or []}
@@ -687,14 +786,15 @@ def collect(ctx):
     }
 
 
-def _flag(argv, names):
-    for i, a in enumerate(argv):
-        if a in names and i + 1 < len(argv):
-            return argv[i + 1]
-    return None
-
-
 # ---------------------------------------------------------------- output
+
+
+def previous_alerts(ctx):
+    try:
+        prev = json.loads(read(ctx.out + "/alert-state.json") or "{}")
+    except ValueError:
+        return {}
+    return prev if isinstance(prev, dict) else {}
 
 
 def write_atomic(path, text):
@@ -703,6 +803,12 @@ def write_atomic(path, text):
     with os.fdopen(fd, "w") as f:
         f.write(text)
     os.replace(tmp, path)
+
+
+def _cmd_text(c):
+    flags = " ".join("%s %s" % (k, v) for k, v in sorted(c["flags"].items()))
+    return ("%s %s%s argc=%d" % (c["program"], flags + " " if flags else "",
+                                  "script=" + c["script"] if c["script"] else "", c["argc"]))[:160]
 
 
 def summary_text(s):
@@ -716,12 +822,12 @@ def summary_text(s):
     lines.append("alerts (%d):" % len(s["alerts"]))
     for a in s["alerts"]:
         lines.append("  [%s] %s" % (a["severity"], a["text"]))
-    lines.append("processes (rss MiB, user, unit/origin, ports, argv redacted):")
+    lines.append("processes (rss MiB, user, unit/origin, ports, allowlisted flags):")
     for p in s["processes"][:40]:
         lines.append("  %7.0f %-8s pid %-7d %-14s %-30s %s%s %s" % (
             p["rss_mib"], p["user"], p["pid"], p["comm"][:14],
             (p["unit"] or "-") + ("" if p["supervised"] else " !" + p["origin"]),
-            "gpu " if p["gpu"] else "", ",".join(p.get("listens", [])[:3]), " ".join(p["argv"])[:160]))
+            "gpu " if p["gpu"] else "", ",".join(p.get("listens", [])[:3]), _cmd_text(p["cmd"])))
     lines.append("listeners:")
     for l in s["listeners"]:
         lines.append("  %-5s %s:%d %-10s %s pid %s (%s)%s" % (l["proto"], l["addr"], l["port"], l["scope"], l["comm"],
@@ -744,10 +850,7 @@ def write_outputs(ctx, snap):
     write_atomic(ctx.out + "/snapshot.txt", summary_text(snap))
     # Alert transitions: logged once when raised and once when cleared.
     state_path = ctx.out + "/alert-state.json"
-    try:
-        active = json.loads(read(state_path) or "{}")
-    except ValueError:
-        active = {}
+    active = previous_alerts(ctx)
     now_keys = {a["key"]: a for a in snap["alerts"]}
     events = []
     for k, a in now_keys.items():
@@ -757,12 +860,13 @@ def write_outputs(ctx, snap):
         if k not in now_keys:
             events.append({"time": snap["generated_at"], "event": "cleared", "key": k, "kind": a.get("kind"),
                            "text": a.get("text")})
-    write_atomic(state_path, json.dumps({k: {"kind": a["kind"], "text": a["text"]} for k, a in now_keys.items()}))
+    # Log first, then commit the state: an interrupted run re-emits (at least once), never loses one.
     if events:
         _append_capped(ctx.out + "/alerts.jsonl", [json.dumps(e, sort_keys=True) for e in events], 5000)
     for e in events:
         prio = 3 if e.get("severity") == "critical" else 4 if e["event"] == "raised" else 6
         print("<%d>m5-observe %s %s: %s" % (prio, e["event"], e.get("kind"), e.get("text")), flush=True)
+    write_atomic(state_path, json.dumps({k: {"kind": a["kind"], "text": a["text"]} for k, a in now_keys.items()}))
     hist = {"t": snap["generated_at"], "mem_avail_gib": snap["memory"]["available_gib"],
             "swap_gib": snap["memory"]["swap_used_gib"],
             "gtt_gib": [g["gtt_used_gib"] for g in snap["gpu"]],

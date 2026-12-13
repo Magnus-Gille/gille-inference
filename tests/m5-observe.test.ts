@@ -83,10 +83,16 @@ beforeEach(() => {
   proc({ pid: 500, uid: 1000, comm: "bash", argv: ["-bash"], rssKiB: 5000, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
   // System service with a listener on all addresses: reported, no alert (root-installed unit).
   proc({ pid: 600, uid: 0, comm: "smbd", argv: ["/usr/sbin/smbd", "--foreground"], rssKiB: 20000, cgroup: "/system.slice/smbd.service", sockets: [1004] });
+  // A watched CLI with a free-form prompt as a positional argument.
+  proc({ pid: 700, uid: 1000, comm: "codex", argv: ["codex", "exec", "PRIVATE PROMPT TEXT"], rssKiB: 300 * 1024, cgroup: "/user.slice/user-1000.slice/session-c1.scope" });
+  // Legacy user-manager unit with the same name as the supervised system unit: not supervised.
+  proc({ pid: 800, uid: 1003, comm: "claude", argv: ["claude", "remote-control"], rssKiB: 400 * 1024, cgroup: "/user.slice/user-1003.slice/user@1003.service/app.slice/claude-rc.service" });
+  // Supervised gateway with a key in argv still raises secret_in_argv.
+  proc({ pid: 900, uid: 995, comm: "node", argv: ["node", "gateway.js", `--api-key=${SECRET}`], rssKiB: 200 * 1024, cgroup: "/system.slice/home-gateway.service" });
   put("/proc/net/tcp", ["  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
     tcpLine(0, "0100007F", 5801, 994, 1001), tcpLine(1, "0100007F", 8096, 1000, 1002),
     tcpLine(2, "3B484C64", 18099, 1000, 1003), tcpLine(3, "00000000", 445, 0, 1004)].join("\n") + "\n");
-  put("/var/spool/cron/crontabs/magnus", `# comment\nOPENAI_API_KEY=${SECRET}\n30 4 * * * cd /home/magnus/x && /home/magnus/bin/harvest.sh --key ${SECRET}\n#PAUSED-INFER-563 0 3 * * * node /home/magnus/replay.js\n`);
+  put("/var/spool/cron/crontabs/magnus", `# comment\nOPENAI_API_KEY=${SECRET}\n30 4 * * * cd /home/magnus/x && /home/magnus/bin/harvest.sh --key ${SECRET}\n#PAUSED-INFER-563 0 3 * * * node /home/magnus/replay.js\n*/5 * * * * python3 -c "import os; os.system('curl -H x:${SECRET}')"\n@daily flock -n /tmp/lock /home/magnus/backup.sh\n`);
   put("/stub-bin/journalctl", `#!/bin/sh\ncat <<'L'\n2026-12-13T20:26:00+0000 m5 kernel: oom-kill:constraint=CONSTRAINT_NONE,nodemask=(null),cpuset=/,mems_allowed=0,global_oom,task_memcg=/system.slice/llama-swap.service,task=llama-server,pid=777,uid=994\n2026-12-13T20:26:00+0000 m5 kernel: Out of memory: Killed process 777 (llama-server) total-vm:90000000kB, anon-rss:40960000kB, file-rss:0kB, shmem-rss:0kB, UID:994 pgtables:1000kB oom_score_adj:900\nL\n`, 0o755);
   put("/stub-bin/loginctl", `#!/bin/sh\nif [ "$1" = list-sessions ]; then echo "42 1000 magnus - pts/1"; exit 0; fi\nprintf 'Name=magnus\\nRemote=yes\\nRemoteHost=100.64.1.2\\nService=sshd\\nType=tty\\nClass=user\\nLeader=290\\nTimestamp=Sat 2026-12-13 08:00:00 UTC\\nState=active\\nTTY=pts/1\\n'\n`, 0o755);
 });
@@ -98,14 +104,20 @@ describe("m5-observe collector", () => {
     const snap = collect();
     const files = ["snapshot.json", "snapshot.txt", "history.jsonl", "alerts.jsonl"].map((f) => readFileSync(join(out, f), "utf8")).join("\n");
     for (const s of [SECRET, HF, "user:pw", "api_key=abc"]) expect(files).not.toContain(s);
+    for (const s of ["PRIVATE PROMPT TEXT", "/home/magnus/m/"]) expect(files).not.toContain(s);
     const drone = snap.processes.find((p: any) => p.pid === 300);
-    expect(drone.argv).toEqual(["llama-server", "-m", "/home/magnus/m/x.gguf", "--port", "8096", "--api-key", "[REDACTED]"]);
-    expect(drone.argv_redactions).toBe(1);
-    expect(snap.processes.find((p: any) => p.pid === 400).argv_redactions).toBe(2);
+    expect(drone.cmd).toEqual({ program: "llama-server", flags: { "-m": "x.gguf", "--port": 8096 }, script: null, argc: 7 });
+    expect(drone.argv_secrets).toBe(1);
+    expect(snap.processes.find((p: any) => p.pid === 400).argv_secrets).toBe(2);
+    expect(snap.processes.find((p: any) => p.pid === 400).cmd.flags).toEqual({ "-ngl": 999, "--host": "100.76.72.59", "--port": 18099 });
+    // Free-form positional arguments (a prompt) never reach the snapshot.
+    expect(snap.processes.find((p: any) => p.pid === 700).cmd).toEqual({ program: "codex", flags: {}, script: null, argc: 3 });
     const cron = snap.cron.user_entries;
     expect(cron).toEqual([
       { user: "magnus", schedule: "30 4 * * *", program: "harvest.sh", paused: false },
       { user: "magnus", schedule: "0 3 * * *", program: "replay.js", paused: true },
+      { user: "magnus", schedule: "*/5 * * * *", program: "python3", paused: false },
+      { user: "magnus", schedule: "@daily", program: "backup.sh", paused: false },
     ]);
   });
 
@@ -127,7 +139,12 @@ describe("m5-observe collector", () => {
     expect(pids("unsupervised_process").some((t: string) => t.includes("pid 400") && t.includes("uses the GPU"))).toBe(true);
     expect(pids("exposed_listener")).toHaveLength(1);
     expect(pids("exposed_listener")[0]).toContain("100.76.72.59:18099");
-    expect(pids("secret_in_argv")).toHaveLength(2);
+    expect(pids("secret_in_argv")).toHaveLength(3);
+    expect(pids("secret_in_argv").some((t: string) => t.includes("pid 900") && t.includes("home-gateway.service"))).toBe(true);
+    expect(byPid[700]).toMatchObject({ origin: "login-session", supervised: false });
+    expect(byPid[800]).toMatchObject({ unit: "claude-rc.service", origin: "user-manager", supervised: false });
+    expect(pids("unsupervised_process").some((t: string) => t.includes("pid 800"))).toBe(true);
+    expect(byPid[900]).toMatchObject({ supervised: true });
     expect(kinds.some((k: string) => k.includes("pid 200"))).toBe(false);
     expect(kinds.some((k: string) => k.includes("smbd"))).toBe(false);
     expect(pids("memory")).toEqual(["MemAvailable 10.0 GiB < 16 GiB", "swap 88 % used"]);
@@ -136,19 +153,41 @@ describe("m5-observe collector", () => {
   });
 
   it("logs alert transitions once, writes files 0640 and caps history", () => {
-    put("/etc/m5-observe/policy.json", JSON.stringify({ history_lines: 3 }));
+    put("/etc/m5-observe/policy.json", JSON.stringify({ history_lines: 10 }));
     collect();
     const first = readFileSync(join(out, "alerts.jsonl"), "utf8").trim().split("\n");
     expect(first.every((l) => JSON.parse(l).event === "raised")).toBe(true);
     collect();
     expect(readFileSync(join(out, "alerts.jsonl"), "utf8").trim().split("\n")).toHaveLength(first.length);
     rmSync(join(root, "proc/400"), { recursive: true });
-    for (let i = 0; i < 4; i++) collect();
+    for (let i = 0; i < 10; i++) collect();
     const events = readFileSync(join(out, "alerts.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
     expect(events.filter((e) => e.event === "cleared").length).toBeGreaterThanOrEqual(2);
-    expect(readFileSync(join(out, "history.jsonl"), "utf8").trim().split("\n").length).toBeLessThanOrEqual(4);
+    expect(readFileSync(join(out, "history.jsonl"), "utf8").trim().split("\n").length).toBeLessThanOrEqual(11);
     expect(statSync(join(out, "snapshot.json")).mode & 0o777).toBe(0o640);
     const show = spawnSync("python3", ["-I", COLLECT, "--show", "--out", out], { encoding: "utf8" });
     expect(show.stdout).toContain("M5 snapshot");
+  });
+
+  it("ignores invalid policy keys with an observer alert, and keeps OOM alerts when the journal fails", () => {
+    put("/etc/m5-observe/policy.json", JSON.stringify({ history_lines: 0, heavy_rss_mib: "big", bogus: 1 }));
+    let snap = collect();
+    expect(snap.policy.history_lines).toBe(2880);
+    expect(snap.alerts.find((a: any) => a.key === "policy-error").text).toContain("bogus, heavy_rss_mib, history_lines");
+    put("/etc/m5-observe/policy.json", "null");
+    expect(collect().alerts.some((a: any) => a.key === "policy-error")).toBe(true);
+    expect(snap.oom_kills).toHaveLength(1);
+    put("/stub-bin/journalctl", "#!/bin/sh\necho boom >&2\nexit 1\n", 0o755);
+    snap = collect();
+    expect(snap.oom_kills).toBeNull();
+    expect(snap.alerts.some((a: any) => a.kind === "oom_kill")).toBe(true);
+    expect(snap.alerts.some((a: any) => a.key === "journal-unavailable")).toBe(true);
+    const events = readFileSync(join(out, "alerts.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(events.some((e) => e.event === "cleared" && e.kind === "oom_kill")).toBe(false);
+  });
+
+  it("parses memory-cgroup OOM kills", () => {
+    put("/stub-bin/journalctl", `#!/bin/sh\ncat <<'L'\n2026-12-13T21:00:00+0000 m5 kernel: oom-kill:constraint=CONSTRAINT_MEMCG,task_memcg=/system.slice/claude-rc.service,task=node,pid=55,uid=1003\n2026-12-13T21:00:00+0000 m5 kernel: Memory cgroup out of memory: Killed process 55 (node) total-vm:100kB, anon-rss:2048000kB, file-rss:0kB, shmem-rss:0kB, UID:1003 pgtables:1kB oom_score_adj:0\nL\n`, 0o755);
+    expect(collect().oom_kills).toEqual([{ time: "2026-12-13T21:00:00+0000", pid: 55, comm: "node", uid: 1003, anon_rss_mib: 2000, oom_score_adj: 0, cgroup: "/system.slice/claude-rc.service", constraint: "CONSTRAINT_MEMCG", unit: "claude-rc.service" }]);
   });
 });
