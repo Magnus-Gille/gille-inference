@@ -16,7 +16,7 @@
 #   sudo m5-host-guard restore                        # end a lift early
 #   sudo m5-host-guard rollback                       # remove everything apply installed
 #   sudo m5-host-guard gpu-run --deadline-ms "$M5_MAINTENANCE_CHILD_DEADLINE_AT" --unit NAME \
-#        [--background] [-p KEY=VALUE]... -- CMD [ARGS...]   # GPU envelope inside a maintenance window
+#        [-p KEY=VALUE]... -- CMD [ARGS...]   # GPU envelope, foreground, inside a maintenance window
 #
 # Barriers:
 #   1. Memory: each human login account (UID_MIN..59999 with a login shell) gets a cap on its
@@ -33,7 +33,9 @@
 #      run through `sudo m5-host-guard gpu-run`, only as the child of an exclusive maintenance window
 #      (`npm run maintenance:run`, which holds the GPU lease and admission fence and exports
 #      M5_MAINTENANCE_CHILD_DEADLINE_AT): the unit gets RuntimeMaxSec ending 5 minutes before that
-#      deadline and gpu-run refuses without one. It is a transient system unit as the invoking owner with
+#      deadline and gpu-run refuses without one. The deadline is the window client's own value, not
+#      proof of a live lease: the window client is what holds the lease; gpu-run runs in the
+#      foreground so the window stays open until the unit is gone. It is a transient system unit as the invoking owner with
 #      SupplementaryGroups=render video, outside the login cap, OOMScoreAdjust=1000 (it dies
 #      before production), only an allow-list of resource properties, and a journal record.
 #      A world-accessible /dev/kfd or renderD* node is narrowed to 0660 root:render (udev rule plus
@@ -107,9 +109,12 @@ validate_settings() {
   done
   # Never lock the owner out of ssh: every configured or live ssh port stays allowed. If none can be
   # discovered, SSH_PORT must name it (22 is still kept).
-  local found
-  found=$(sshd_ports)
-  [ -n "$found" ] || [ -n "${SSH_PORT:-}" ] || [ "$cmd" = render-nft ] || die "cannot discover the ssh port; set SSH_PORT"
+  local found=""
+  # Only plan/apply change the allow-list; verify/lift/restore use the recorded one.
+  if [ "$cmd" = plan ] || [ "$cmd" = apply ]; then
+    found=$(sshd_ports)
+    [ -n "$found" ] || [ -n "${SSH_PORT:-}" ] || die "cannot discover the ssh port; set SSH_PORT"
+  fi
   for p in 22 ${SSH_PORT:-} $found; do
     [[ $p =~ ^[0-9]{1,5}$ ]] || continue
     [[ " $ALLOW_TCP " == *" $p "* ]] || ALLOW_TCP="$p $ALLOW_TCP"
@@ -387,7 +392,11 @@ apply_memory() {  # installs the drop-in per human account and applies it to run
   for f in "$UNIT_DIR"/user-*.slice.d/$DROPIN; do
     [ -e "$f" ] || continue
     fuid=${f%.slice.d/*}; fuid=${fuid##*/user-}
-    grep -q "^$fuid " "$ETC/accounts.new" || { rm -f "$f"; rmdir "$(dirname "$f")" 2>/dev/null || true; say "removed cap of retired UID $fuid"; }
+    if ! grep -q "^$fuid " "$ETC/accounts.new"; then
+      rm -f "$f"; rmdir "$(dirname "$f")" 2>/dev/null || true
+      restore_prior "$fuid"
+      say "removed cap of retired UID $fuid"
+    fi
   done
   while read -r uid name; do
     install -d -m 0755 "$UNIT_DIR/user-$uid.slice.d"
@@ -527,10 +536,10 @@ do_apply() {
   install -d -m 0755 "$ETC"
   do_plan
   say "applying"
+  install_self   # first, so `sudo m5-host-guard rollback` exists even if a later step fails
   apply_memory
   apply_gpu
   apply_net
-  install_self
   do_verify
   say "done. Maintenance: sudo m5-host-guard lift 120. Undo everything: sudo m5-host-guard rollback"
 }
@@ -571,16 +580,17 @@ do_verify() {
   if [ "$(nft list table inet "$TABLE" 2>/dev/null | normalize_nft)" != "$(render_nft | normalize_nft)" ]; then
     echo "FAIL: live table inet $TABLE differs from $ETC/tailnet.nft"; fail=1
   fi
-  local rgid n=0 st pending=""
-  rgid=$(awk -F: '$1 == "render" {print $3}' "$GROUPDB")
-  if [ -n "$rgid" ]; then
-    for st in "${M5_HOST_GUARD_PROC:-/proc}"/[0-9]*/status; do
-      [ -r "$st" ] || continue
-      awk -v g="$rgid" -v min="$(uid_min)" '/^Uid:/ {u = $2} /^Groups:/ {for (i = 2; i <= NF; i++) if ($i == g && u >= min && u < 60000) f = 1} END {exit !f}' "$st" 2>/dev/null \
-        && n=$((n + 1))
-    done
-    [ "$n" = 0 ] || pending+="$n login processes still carry the render group (log out, restart tmux); "
-  fi
+  local gids n=0 pid pending="" lu
+  gids=" $(awk -F: '$1 == "render" || $1 == "video" {printf "%s ", $3}' "$GROUPDB")"
+  while read -r lu _; do
+    [ -d "$(slice_dir "$lu")" ] || continue
+    while read -r pid; do
+      [ -n "$pid" ] || continue
+      awk -v gids="$gids" '/^(Gid|Groups):/ {for (i = 2; i <= NF; i++) if (index(gids, " " $i " ")) f = 1} END {exit !f}' \
+        "${M5_HOST_GUARD_PROC:-/proc}/$pid/status" 2>/dev/null && n=$((n + 1))
+    done < <(cat $(find "$(slice_dir "$lu")" -name cgroup.procs 2>/dev/null) /dev/null 2>/dev/null)
+  done <"$ETC/accounts"
+  [ "$n" = 0 ] || pending+="$n login processes still carry a GPU group (log out, restart tmux); "
   for d in $(gpu_nodes); do
     if world_accessible "$d"; then
       if [ -f "$UDEV_RULE" ]; then echo "FAIL: $d is world-accessible again"; fail=1
@@ -638,22 +648,29 @@ do_restore() {
 
 prior_value() { [[ $1 =~ ^[0-9]+$ ]] && echo "$1" || echo infinity; }
 
+restore_prior() {  # $1 uid: put back the limits a running slice had before the guard
+  local hi mx sw
+  systemctl is-active --quiet "user-$1.slice" || return 0
+  read -r _ hi mx sw < <(grep "^$1 " "$ETC/prior" 2>/dev/null || echo "$1 max max max")
+  systemctl set-property --runtime "user-$1.slice" MemoryHigh="$(prior_value "$hi")" \
+    MemoryMax="$(prior_value "$mx")" MemorySwapMax="$(prior_value "$sw")"
+}
+
 # ---------- gpu-run ----------
-GPU_RUN_PROPS='MemoryHigh|MemoryMax|MemorySwapMax|Type|CPUWeight|CPUQuota|IOWeight|Nice|TimeoutStopSec'
+GPU_RUN_PROPS='MemoryHigh|MemoryMax|MemorySwapMax|CPUWeight|CPUQuota|IOWeight|Nice'
 
 do_gpu_run() {
   need_root
-  local unit="" bg="" deadline="" props=() name home gid now left
+  local unit="" deadline="" props=() name home gid now left
   while [ $# -gt 0 ]; do
     case $1 in
       --unit) unit=${2:-}; shift 2 ;;
-      --background) bg=1; shift ;;
       --deadline-ms) deadline=${2:-}; shift 2 ;;
       -p)
         [[ ${2:-} =~ ^($GPU_RUN_PROPS)=[A-Za-z0-9.%]+$ ]] || die "property not allowed: ${2:-} (allowed: ${GPU_RUN_PROPS//|/, })"
         props+=(-p "$2"); shift 2 ;;
       --) shift; break ;;
-      *) die "usage: m5-host-guard gpu-run --unit NAME [--background] [-p KEY=VALUE]... -- CMD [ARGS...]" ;;
+      *) die "usage: m5-host-guard gpu-run --deadline-ms MS --unit NAME [-p KEY=VALUE]... -- CMD [ARGS...]" ;;
     esac
   done
   [ $# -gt 0 ] || die "no command given"
@@ -668,20 +685,23 @@ do_gpu_run() {
   gid=$(passwd_db | awk -F: -v u="$SUDO_UID" '$3 == u {print $4; exit}')
   home=$(passwd_db | awk -F: -v u="$SUDO_UID" '$3 == u {print $6; exit}')
   [[ $gid =~ ^[0-9]+$ ]] && [ -d "$home" ] || [ -n "$P" ] || die "cannot resolve $name's group or home"
-  logger -t m5-host-guard "gpu-run unit=$unit user=$name runtime_max=${left}s cmd=$(printf '%q ' "$@")" 2>/dev/null || true
-  local mode=(--wait --pipe)
-  [ -z "$bg" ] || mode=()
-  exec systemd-run --quiet --collect ${mode[@]+"${mode[@]}"} --unit="$unit" --slice=system.slice \
+  # Unit, account, launcher and limit only: arguments can carry prompts and stay out of the journal.
+  logger -t m5-host-guard "gpu-run unit=$unit user=$name launcher=${1##*/} runtime_max=${left}s" 2>/dev/null || true
+  # Foreground only: the maintenance-window child waits for the unit, so the window (GPU lease and
+  # admission fence) is held until the unit has stopped. Type=exec makes RuntimeMaxSec apply and
+  # TimeoutStopSec bounds the stop well inside the 5-minute margin.
+  exec systemd-run --quiet --collect --wait --pipe --unit="$unit" --slice=system.slice \
     --uid="$SUDO_UID" --gid="$gid" -p SupplementaryGroups="render video" \
     -p WorkingDirectory="$home" -p OOMScoreAdjust=1000 -p NoNewPrivileges=yes \
-    -p MemoryMax=32G -p MemorySwapMax=0 ${props[@]+"${props[@]}"} -p RuntimeMaxSec="$left" -- "$@"
+    -p MemoryMax=32G -p MemorySwapMax=0 ${props[@]+"${props[@]}"} \
+    -p Type=exec -p RuntimeMaxSec="$left" -p TimeoutStopSec=60s -p KillMode=control-group -- "$@"
 }
 
 # ---------- rollback ----------
 do_rollback() {
   need_root
   local uid name g
-  local f d mode grp
+  local f d mode grp gpufail=0
   systemctl disable --now "$CHECK_UNIT.timer" >/dev/null 2>&1 || true
   systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
   nft delete table inet "$TABLE" 2>/dev/null || true
@@ -693,21 +713,17 @@ do_rollback() {
   rm -f "$UDEV_RULE"
   if [ -f "$ETC/gpu-modes" ]; then
     while read -r d mode grp; do
-      [ -e "$d" ] && chgrp "$grp" "$d" && chmod "$mode" "$d" && say "restored $d to $mode $grp"
+      [ -e "$d" ] || continue
+      if chgrp "$grp" "$d" && chmod "$mode" "$d"; then say "restored $d to $mode $grp"
+      else echo "FAIL: could not restore $d to $mode $grp" >&2; gpufail=1; fi
     done <"$ETC/gpu-modes"
   fi
   systemctl daemon-reload
-  local hi mx sw
   for f in "$ETC/accounts" "$ETC/accounts.new"; do
     [ -f "$f" ] || continue
-    while read -r uid name; do
-      systemctl is-active --quiet "user-$uid.slice" || continue
-      read -r _ hi mx sw < <(grep "^$uid " "$ETC/prior" 2>/dev/null || echo "$uid max max max")
-      systemctl set-property --runtime "user-$uid.slice" MemoryHigh="$(prior_value "$hi")" \
-        MemoryMax="$(prior_value "$mx")" MemorySwapMax="$(prior_value "$sw")"
-    done <"$f"
+    while read -r uid name; do restore_prior "$uid"; done <"$f"
   done
-  local rbfail=0
+  local rbfail=$gpufail
   if [ -f "$ETC/gpu-removed" ]; then
     while read -r name g; do
       [ -n "$name" ] || continue
@@ -720,7 +736,7 @@ do_rollback() {
       fi
     done <"$ETC/gpu-removed"
   fi
-  [ "$rbfail" = 0 ] || die "rollback incomplete: group membership not restored; records kept in $ETC, rerun rollback"
+  [ "$rbfail" = 0 ] || die "rollback incomplete: group membership or device permissions not restored; records kept in $ETC, rerun rollback"
   systemctl stop m5-host-guard-restore.timer >/dev/null 2>&1 || true
   rm -f "$ETC/accounts" "$ETC/accounts.new" "$ETC/gpu-removed" "$ETC/gpu-modes" "$ETC/settings" "$ETC/prior"
   rmdir "$ETC" 2>/dev/null || true

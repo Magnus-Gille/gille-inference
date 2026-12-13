@@ -245,11 +245,12 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
 
   it("verify reports the GPU barrier incomplete while a login process still carries render", () => {
     expect(run("apply").status).toBe(0);
+    writeFileSync(join(env.CG, "user.slice/user-1000.slice/cgroup.procs"), "77\n");
     mkdirSync(join(dir, "proc/77"), { recursive: true });
     writeFileSync(join(dir, "proc/77/status"), "Name:\ttmux\nUid:\t1000\t1000\t1000\t1000\nGroups:\t992 1000\n");
     const r = run("verify");
     expect(r.status).toBe(3);
-    expect(r.stdout).toContain("1 login processes still carry the render group");
+    expect(r.stdout).toContain("1 login processes still carry a GPU group");
   });
 
   it("verify fails when the live table has an extra accept rule", () => {
@@ -291,6 +292,7 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     expect(run("verify").stdout).toContain("LIFTED");
     expect(run("lift", "500").status).not.toBe(0);
     expect(run("lift", "30").stderr).toContain("already active");
+    env.PATH = env.PATH.replace(/^[^:]*:/, `${join(dir, "bin")}:`);
     const r = run("restore");
     expect(r.status, r.stderr).toBe(0);
     expect(readFileSync(join(env.CG, "user.slice/user-1000.slice/memory.max"), "utf8").trim()).toBe(String(16 * 2 ** 30));
@@ -314,10 +316,13 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     const soon = String(Date.now() + 120_000);
     expect(run("gpu-run", "--deadline-ms", soon, "--unit", "x", "--", "true").stderr).toContain("ends too soon");
     const deadline = String(Date.now() + 3_600_000);
-    const r = run("gpu-run", "--deadline-ms", deadline, "--unit", "lfm3-canary-1", "--background", "-p", "MemoryMax=40G", "--", "llama-server", "-ngl", "999");
+    expect(run("gpu-run", "--deadline-ms", deadline, "--unit", "x", "--background", "--", "true").status).not.toBe(0);
+    expect(run("gpu-run", "--deadline-ms", deadline, "--unit", "x", "-p", "Type=oneshot", "--", "true").status).not.toBe(0);
+    expect(run("gpu-run", "--deadline-ms", deadline, "--unit", "x", "-p", "TimeoutStopSec=infinity", "--", "true").status).not.toBe(0);
+    const r = run("gpu-run", "--deadline-ms", deadline, "--unit", "lfm3-canary-1", "-p", "MemoryMax=40G", "--", "llama-server", "-ngl", "999");
     expect(r.status, r.stderr).toBe(0);
     const log = readFileSync(join(dir, "state/log"), "utf8");
-    expect(log).toMatch(/systemd-run --quiet --collect --unit=lfm3-canary-1 --slice=system.slice --uid=1000 --gid=1000 -p SupplementaryGroups=render video .*-p OOMScoreAdjust=1000 .*-p MemoryMax=32G -p MemorySwapMax=0 -p MemoryMax=40G -p RuntimeMaxSec=3[0-9]{3} -- llama-server -ngl 999/);
+    expect(log).toMatch(/systemd-run --quiet --collect --wait --pipe --unit=lfm3-canary-1 --slice=system.slice --uid=1000 --gid=1000 -p SupplementaryGroups=render video .*-p OOMScoreAdjust=1000 .*-p MemoryMax=32G -p MemorySwapMax=0 -p MemoryMax=40G -p Type=exec -p RuntimeMaxSec=3[0-9]{3} -p TimeoutStopSec=60s -p KillMode=control-group -- llama-server -ngl 999/);
     expect(run("gpu-run", "--deadline-ms", deadline, "--unit", "x", "-p", "ExecStartPre=/bin/sh", "--", "true").status).not.toBe(0);
     expect(run("gpu-run", "--deadline-ms", deadline, "--unit", "x", "-p", "RuntimeMaxSec=99999", "--", "true").status).not.toBe(0);
     expect(run("gpu-run", "--deadline-ms", deadline, "--unit", "../x", "--", "true").status).not.toBe(0);

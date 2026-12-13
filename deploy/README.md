@@ -893,12 +893,16 @@ sudo m5-host-guard lift 120                     # maintenance window: memory cap
 sudo m5-host-guard rollback                     # remove everything
 ```
 
-GPU evaluation envelopes that used `systemd-run --user` (for example `scripts/achilles-glm52-m5.sh`,
-the INFER-583 canary) would now be capped at 16G and lack the GPU groups. Run them as
+GPU evaluation envelopes that launch their model with `systemd-run --user` would now be capped at
+16G and lack the GPU groups. Their inner model launch must become
 `sudo m5-host-guard gpu-run --deadline-ms "$M5_MAINTENANCE_CHILD_DEADLINE_AT" --unit <prefix>-<n>
-[--background] [-p MemoryMax=NG] -- <cmd>` from the child of `npm run maintenance:run` (it refuses
-without a window deadline and stops the unit 5 minutes before it): a transient system unit as the owner with `render video`, `OOMScoreAdjust=1000`, an allow-list of
-resource properties and a journal record. Apply refuses while a login session holds the GPU. Verify exits 3 ("GPU barrier INCOMPLETE")
+[-p MemoryMax=NG] -- <cmd>`, run in the foreground by the child of `npm run maintenance:run` so the
+window stays open until the unit stops: a transient system unit as the owner with `render video`,
+`Type=exec`, `RuntimeMaxSec` ending 5 minutes before the window, `TimeoutStopSec=60s`,
+`OOMScoreAdjust=1000`, an allow-list of resource properties and a journal record without
+arguments. Existing launchers (for example `scripts/achilles-glm52-m5.sh`) are not migrated yet;
+until they are, they cannot get the GPU after this guard is applied.
+Apply refuses while a login session holds the GPU. Verify exits 3 ("GPU barrier INCOMPLETE")
 while login processes still carry the render group (log out / restart tmux) or a device stays
 world-accessible.
 
