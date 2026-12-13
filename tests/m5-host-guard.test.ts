@@ -12,11 +12,22 @@ const STUBS: Record<string, string> = {
   systemctl: `#!/bin/bash
 echo "systemctl $*" >>"$STUB_STATE/log"
 case $1 in
-  is-active) [ -d "$CG/user.slice/\${3%.slice}.slice" ] && [ "\${3}" != "" ] && exit 0; exit 3 ;;
+  is-active) [ "$3" = m5-host-guard-net.service ] && { [ -f "$STUB_STATE/netactive" ]; exit; }
+    [ "$3" = m5-host-guard-net-check.timer ] && { [ -f "$STUB_STATE/timer" ]; exit; }
+    [ "$3" = m5-host-guard-restore.timer ] && { grep -q "systemd-run" "$STUB_STATE/log"; exit; }
+    [ -d "$CG/user.slice/\${3%.slice}.slice" ] && [ "\${3}" != "" ] && exit 0; exit 3 ;;
   is-enabled) [ -f "$STUB_STATE/enabled" ] ;;
   enable) touch "$STUB_STATE/enabled" ;;
-  disable) rm -f "$STUB_STATE/enabled" ;;
-  restart) nft -f "$M5_HOST_GUARD_PREFIX/etc/m5-host-guard/tailnet.nft" ;;
+  disable) rm -f "$STUB_STATE/enabled" "$STUB_STATE/netactive" "$STUB_STATE/timer" ;;
+  reload|restart) nft -f "$M5_HOST_GUARD_PREFIX/etc/m5-host-guard/tailnet.nft" ;;
+  start) case $2 in *.timer) touch "$STUB_STATE/timer" ;; *) nft -f "$M5_HOST_GUARD_PREFIX/etc/m5-host-guard/tailnet.nft"; touch "$STUB_STATE/netactive" ;; esac ;;
+  show)
+    [ -n "\${STUB_LS:-}" ] || exit 0
+    case "$*" in
+      *"-p Id"*) echo llama-swap.service ;;
+      *"-p User"*) echo llama-swap ;;
+      *"-p SupplementaryGroups"*) echo "$STUB_LS" ;;
+    esac ;;
   set-property)
     u=$3; shift 3
     for kv in "$@"; do
@@ -28,13 +39,15 @@ case $1 in
 esac
 exit 0
 `,
-  "systemd-run": '#!/bin/bash\necho "systemd-run $*" >>"$STUB_STATE/log"\n',
+  chgrp: '#!/bin/bash\necho "chgrp $*" >>"$STUB_STATE/log"\n',
+  id: '#!/bin/bash\n[ "$1" = -nG ] && { echo llama-swap; exit 0; }\nexec /usr/bin/id "$@"\n',
+  "systemd-run": '#!/bin/bash\n[ -n "${STUB_RUN_FAIL:-}" ] && exit 1\necho "systemd-run $*" >>"$STUB_STATE/log"\n',
   nft: `#!/bin/bash
 echo "nft $*" >>"$STUB_STATE/log"
 case "$*" in
   "-c -f "*) grep -q 'table inet m5_host_guard' "$3" ;;
   "-f "*) cp "$2" "$STUB_STATE/loaded" ;;
-  "list table inet m5_host_guard") [ -f "$STUB_STATE/loaded" ] ;;
+  "list table inet m5_host_guard") [ -f "$STUB_STATE/loaded" ] && sed -e '/^#/d' -e '1,2d' -e 's/counter drop/counter packets 3 bytes 180 drop/' "$STUB_STATE/loaded" ;;
   "list chain inet m5_host_guard tailnet_in") [ -f "$STUB_STATE/loaded" ] && sed 's/counter drop/counter packets 0 bytes 0 drop/' "$STUB_STATE/loaded" ;;
   "delete table inet m5_host_guard") rm -f "$STUB_STATE/loaded" ;;
   *) exit 2 ;;
@@ -58,16 +71,16 @@ PY
 `,
   ip: `#!/bin/bash
 case "$*" in
-  "-o addr show dev tailscale0") echo "5: tailscale0    inet 100.76.72.59/32 scope global tailscale0" ;;
+  "-o addr show dev tailscale0") echo "5: tailscale0    inet 100.64.1.2/32 scope global tailscale0" ;;
   "link show tailscale0") exit 0 ;;
   *) exit 1 ;;
 esac
 `,
   ss: `#!/bin/bash
 cat <<'SS'
-tcp LISTEN 0 4096 100.76.72.59:8080 0.0.0.0:* users:(("node",pid=10,fd=20))
+tcp LISTEN 0 4096 100.64.1.2:8080 0.0.0.0:* users:(("node",pid=10,fd=20))
 tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))
-tcp LISTEN 0 512 100.76.72.59:18099 0.0.0.0:* users:(("llama-server",pid=99,fd=3))
+tcp LISTEN 0 512 100.64.1.2:18099 0.0.0.0:* users:(("llama-server",pid=99,fd=3))
 tcp LISTEN 0 512 127.0.0.1:8091 0.0.0.0:* users:(("llama-swap",pid=7,fd=3))
 tcp LISTEN 0 50 [::]:445 [::]:* users:(("smbd",pid=8,fd=3))
 SS
@@ -116,12 +129,45 @@ beforeEach(() => {
     M5_HOST_GUARD_GROUP: join(dir, "group"),
     M5_HOST_GUARD_LOGIN_DEFS: join(dir, "login.defs"),
     M5_HOST_GUARD_CGROUP: cg,
+    M5_HOST_GUARD_DEV: join(dir, "dev"),
+    M5_HOST_GUARD_PROC: join(dir, "proc"),
   };
+  mkdirSync(join(dir, "dev", "dri"), { recursive: true });
+  writeFileSync(join(dir, "dev", "kfd"), "");
+  chmodSync(join(dir, "dev", "kfd"), 0o666);
+  writeFileSync(join(dir, "dev", "dri", "renderD128"), "");
+  chmodSync(join(dir, "dev", "dri", "renderD128"), 0o660);
 });
 
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 describe("m5-host-guard (INFER-595)", () => {
+  it("apply refuses to run piped into bash, before any change", () => {
+    const r = spawnSync("bash", ["-s", "--", "apply"], { env, encoding: "utf8", input: readFileSync(SCRIPT), cwd: dir });
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("not piped into bash");
+    expect(existsSync(join(dir, "etc"))).toBe(false);
+    expect(readFileSync(join(dir, "group"), "utf8")).toContain("render:x:992:magnus");
+  });
+
+  it("narrows a world-accessible kfd only when llama-swap has the render group", () => {
+    let r = run("apply");
+    expect(r.status, r.stderr + r.stdout).toBe(0);
+    expect(r.stdout).toContain("GPU barrier NOT enforced");
+    expect(existsSync(join(dir, "etc/udev/rules.d/70-m5-host-guard-gpu.rules"))).toBe(false);
+    expect(run("rollback").status).toBe(0);
+    env.STUB_LS = "render video";
+    r = run("apply");
+    expect(r.status, r.stderr + r.stdout).toBe(0);
+    expect(r.stdout).toContain("narrowed");
+    expect((readFileSync(join(dir, "state/log"), "utf8"))).toMatch(/chgrp render .*\/dev\/kfd/);
+    expect(readFileSync(join(dir, "etc/udev/rules.d/70-m5-host-guard-gpu.rules"), "utf8")).toContain('KERNEL=="kfd", GROUP="render", MODE="0660"');
+    chmodSync(join(dir, "dev", "kfd"), 0o666);
+    expect(run("verify").stdout).toContain("world-accessible again");
+    expect(run("rollback").status).toBe(0);
+    expect(existsSync(join(dir, "etc/udev/rules.d/70-m5-host-guard-gpu.rules"))).toBe(false);
+  });
+
   it("plan is read-only and names what would be blocked", () => {
     const r = run("plan");
     expect(r.status, r.stderr).toBe(0);
@@ -131,12 +177,13 @@ describe("m5-host-guard (INFER-595)", () => {
     expect(r.stdout).not.toContain("svc (1003)");
     expect(r.stdout).not.toContain("nobody");
     expect(r.stdout).toContain("remove magnus from render");
-    expect(r.stdout).toMatch(/BLOCK +tcp 18099 100\.76\.72\.59 llama-server/);
+    expect(r.stdout).toMatch(/BLOCK +tcp 18099 100\.64\.1\.2 llama-server/);
     expect(r.stdout).toMatch(/BLOCK +tcp 445 :: smbd/);
     expect(r.stdout).toMatch(/keep +tcp 8080/);
     expect(r.stdout).not.toContain("8091");
     expect(existsSync(join(dir, "etc"))).toBe(false);
-    expect(existsSync(join(dir, "state", "log"))).toBe(false);
+    const log = existsSync(join(dir, "state", "log")) ? readFileSync(join(dir, "state", "log"), "utf8") : "";
+    expect(log).not.toMatch(/set-property|enable|restart|reload|start|gpasswd|nft -f|systemd-run|chgrp/);
   });
 
   it("apply caps human slices, drops GPU groups, loads the tailnet allow-list and verifies", () => {
@@ -161,6 +208,9 @@ describe("m5-host-guard (INFER-595)", () => {
     expect(nft).not.toContain("udp dport");
     const unit = readFileSync(join(dir, "etc/systemd/system/m5-host-guard-net.service"), "utf8");
     expect(unit).toContain("PartOf=nftables.service");
+    expect(unit).toContain("ReloadPropagatedFrom=nftables.service");
+    expect(unit).toContain("ExecReload=/usr/sbin/nft -f /etc/m5-host-guard/tailnet.nft");
+    expect(readFileSync(join(dir, "etc/systemd/system/m5-host-guard-net-check.timer"), "utf8")).toContain("OnUnitActiveSec=2min");
     expect(existsSync(join(dir, "usr/local/sbin/m5-host-guard"))).toBe(true);
     // Idempotent.
     const again = run("apply");
@@ -168,7 +218,7 @@ describe("m5-host-guard (INFER-595)", () => {
   });
 
   it("refuses to cap a session that already holds more than the cap, changing nothing", () => {
-    writeFileSync(join(env.CG, "user.slice/user-1000.slice/memory.stat"), `anon ${20 * 2 ** 30}\n`);
+    writeFileSync(join(env.CG, "user.slice/user-1000.slice/memory.stat"), `anon ${8 * 2 ** 30}\nshmem ${5 * 2 ** 30}\n`);
     const r = run("apply");
     expect(r.status).not.toBe(0);
     expect(r.stderr).toContain("Nothing changed");
@@ -207,6 +257,16 @@ describe("m5-host-guard (INFER-595)", () => {
     expect(run("lift", "500").status).not.toBe(0);
     const r = run("restore");
     expect(r.status, r.stderr).toBe(0);
+    expect(readFileSync(join(env.CG, "user.slice/user-1000.slice/memory.max"), "utf8").trim()).toBe(String(16 * 2 ** 30));
+    expect(existsSync(join(dir, "run/systemd/system/user-1000.slice.d/99-m5-host-guard-lift.conf"))).toBe(false);
+  });
+
+  it("lift keeps the cap when the restore timer cannot be armed", () => {
+    expect(run("apply").status).toBe(0);
+    env.STUB_RUN_FAIL = "1";
+    const r = run("lift", "60");
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("cap stays in force");
     expect(readFileSync(join(env.CG, "user.slice/user-1000.slice/memory.max"), "utf8").trim()).toBe(String(16 * 2 ** 30));
     expect(existsSync(join(dir, "run/systemd/system/user-1000.slice.d/99-m5-host-guard-lift.conf"))).toBe(false);
   });

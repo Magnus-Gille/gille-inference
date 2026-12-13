@@ -880,13 +880,15 @@ Owner apply (private operator change; back up the live drop-in first):
 memory, GPU or tailnet ports away from production. It caps every human login account's
 `user-UID.slice` (MemoryHigh 12G, MemoryMax 16G, no swap), removes human accounts from the
 `render`/`video` groups (GPU memory is charged to no cgroup), and loads an nftables table that
-drops new inbound tailnet traffic except ssh (22) and the gateway (8080), including Docker-published
-ports. Supervised units (llama-swap, gateway, `claude-rc*`, krutrok render, op tool, envelope
+drops new inbound tailnet traffic except ssh and the gateway (8080), including Docker-published
+ports; a 2-minute timer re-loads the table if an nftables reload flushed it. A world-writable
+`/dev/kfd`/`renderD*` is narrowed to `0660 root:render` only when llama-swap has the render group. Supervised units (llama-swap, gateway, `claude-rc*`, krutrok render, op tool, envelope
 units) are not in user slices and are unaffected; llama-swap's `OOMScoreAdjust=900` is unchanged.
 
 ```bash
-sudo bash deploy/host-guard/install.sh plan     # read-only
-sudo bash deploy/host-guard/install.sh apply    # install, load, verify; installs m5-host-guard
+# from the Mac checkout (the script refuses to run piped into bash):
+ssh m5 'f=$(mktemp) && cat >"$f" && sudo bash "$f" plan; rm -f "$f"' < deploy/host-guard/install.sh
+ssh m5 'f=$(mktemp) && cat >"$f" && sudo bash "$f" apply; rm -f "$f"' < deploy/host-guard/install.sh
 sudo m5-host-guard lift 120                     # maintenance window: memory cap off, self-restores
 sudo m5-host-guard rollback                     # remove everything
 ```
