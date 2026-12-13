@@ -6,6 +6,7 @@
 # Run as the admin user on the host, after the owner prepared the account (see the runbook):
 #   bash deploy/claude-op/project-rc.sh add <name>      install/re-apply, verify and start
 #   bash deploy/claude-op/project-rc.sh remove <name>   stop, disable and delete the unit and rules
+#   bash deploy/claude-op/project-rc.sh console <name>  look at / answer the server's terminal
 #
 # Only names in the allow-list are accepted for add; a new project or bigger caps need a reviewed
 # change and an INFER ticket. The account is claude-<name>. Host-wide managed settings
@@ -14,28 +15,31 @@
 # until verification passes, any abort leaves the unit stopped and disabled.
 set -euo pipefail
 export LC_ALL=C
-usage() { echo "usage: $0 add|remove <name>"; exit 2; }
+usage() { echo "usage: $0 add|remove|console <name>"; exit 2; }
 [ $# -eq 2 ] || usage
 ACTION=$1 NAME=$2
-case $ACTION in add|remove) ;; *) usage ;; esac
+case $ACTION in add|remove|console) ;; *) usage ;; esac
 [[ $NAME =~ ^[a-z][a-z0-9]{0,15}$ ]] && [ "$NAME" != op ] || { echo "ABORT: '$NAME' is not an approved project (invalid name)"; exit 1; }
 
 # Allow-list: name -> caps. MEM_HIGH throttles, MEM_MAX is the hard cgroup limit (no swap),
 # CPU_QUOTA caps CPU time (100% = one CPU), SHM is the private /dev/shm size (charged to the unit,
-# freed when it stops), CAPACITY caps concurrent sessions. LO_PORTS (optional, "a-b") is a loopback
-# TCP port range the project may listen on and connect to, for its OWN CPU model server inside the
-# capped unit (no GPU, no other local service is reachable). FLOOR is the host memory reserve: the
+# freed when it stops), CAPACITY caps concurrent sessions. No project gets loopback TCP: a project's
+# own CPU model server listens on a UNIX socket inside the unit's private /tmp (llama-server
+# --host /tmp/<x>.sock), which no other account or unit can reach, and the unit's cgroup address
+# filter refuses every 127.0.0.0/8 address except the DNS stub, independent of nftables, so the
+# backend and gateway stay unreachable even while the host firewall reloads. FLOOR is the host memory reserve: the
 # unit starts only when MemAvailable >= MEM_MAX + FLOOR, and a root guard kills it as soon as
 # MemAvailable falls below FLOOR (for example while a model loads). GPU memory on the M5 is host RAM
 # outside any cgroup and gateway admission does not see this unit, so a cgroup cap alone does not
 # protect production.
 case $NAME in
   sagascript) # INFER-591: overnight CPU distillation on public data; ticket asks for ~40 GB
-    MEM_HIGH=38G MEM_MAX=40G CPU_QUOTA=1600% SHM=8G CAPACITY=1 FLOOR=16G LO_PORTS= ;;
+    MEM_HIGH=38G MEM_MAX=40G CPU_QUOTA=1600% SHM=8G CAPACITY=1 FLOOR=16G ;;
   dronelab) # INFER-596: overnight simulator evals against small CPU models (2B-9B GGUF) served
-            # inside the unit; replaces hand-started llama-servers as magnus (INFER-595)
-    MEM_HIGH=30G MEM_MAX=32G CPU_QUOTA=1600% SHM=4G CAPACITY=2 FLOOR=16G LO_PORTS=18200-18209 ;;
-  *) if [ "$ACTION" = add ]; then
+            # inside the unit on UNIX sockets in its private /tmp; replaces hand-started
+            # llama-servers as magnus (INFER-595)
+    MEM_HIGH=30G MEM_MAX=32G CPU_QUOTA=1600% SHM=4G CAPACITY=2 FLOOR=16G ;;
+  *) if [ "$ACTION" != remove ]; then
        echo "ABORT: '$NAME' is not an approved project (see the allow-list in $0)"; exit 1
      fi ;;  # remove accepts a retired name so its unit can still be cleaned up
 esac
@@ -44,6 +48,7 @@ HOME_DIR=/home/$ACCT
 FOLDER=$HOME_DIR/work/$NAME
 UNIT=claude-rc-$NAME
 GUARD=$UNIT-guard
+CONSOLE=$UNIT-console
 UNIT_FILE=/etc/systemd/system/$UNIT.service
 GUARD_FILE=/etc/systemd/system/$GUARD.service
 ETC=/etc/claude-op/projects/$NAME
@@ -66,11 +71,30 @@ disable_all() {  # stop and disable both units; succeed only when both are verif
   done
 }
 
+if [ "$ACTION" = console ]; then
+  # Never a root tmux client on the project's socket: the tmux server is the project's, and a
+  # server can make its clients run commands. The client runs as the project account in its own
+  # transient, capped unit with no network, bound to the server's unit, on a fresh pty that systemd
+  # proxies; the project never gets the operator's terminal (so it cannot read or inject into it
+  # after detach). The guard allows exactly this unit name besides the server's.
+  sudo test -d "$ETC" || { echo "ABORT: no installed project '$NAME'"; exit 1; }
+  systemctl is-active --quiet "$UNIT" || { echo "ABORT: $UNIT is not running"; exit 1; }
+  echo "attaching as $ACCT (detach with Ctrl-b d)"
+  exec sudo systemd-run --pty --wait --collect --quiet --unit="$CONSOLE" \
+    --uid="$ACCT" --gid="$ACCT" -E TERM=xterm-256color \
+    -p BindsTo="$UNIT.service" -p After="$UNIT.service" -p Requisite="$UNIT.service" \
+    -p MemoryMax=256M -p MemorySwapMax=0 -p TasksMax=8 -p CPUQuota=50% \
+    -p IPAddressDeny=any -p RestrictAddressFamilies=AF_UNIX -p NoNewPrivileges=yes \
+    -p ProtectSystem=strict -p ProtectHome=read-only -p PrivateTmp=yes -p ProtectProc=invisible \
+    /usr/bin/tmux -S "$SOCK" attach -t rc
+fi
+
 if [ "$ACTION" = remove ]; then
   # Only a project this script installed (its root-owned record exists), never another account.
   sudo test -d "$ETC" || { echo "ABORT: no installed project '$NAME' ($ETC missing); nothing changed"; exit 1; }
   echo "== Removing $UNIT (open sessions will be archived)"
   disable_all || { echo "ABORT: could not stop/disable $UNIT; nothing deleted"; exit 1; }
+  sudo systemctl stop "$CONSOLE" 2>/dev/null || true
   sudo rm -f "$UNIT_FILE" "$GUARD_FILE"
   sudo systemctl daemon-reload
   # The account stays locked and its egress table stays loaded until the owner deletes it.
@@ -112,11 +136,27 @@ echo "account OK"
 
 echo "== 1. Managed settings and OS boundary (same contract as harden.sh)"
 MS=/etc/claude-code/managed-settings.json
-sudo test -f "$MS" && ! sudo test -L "$MS" || { echo "ABORT: $MS missing; apply harden.sh first"; exit 1; }
-for d in /etc/claude-code/managed-settings.d; do
-  if sudo test -d "$d" && [ -n "$(sudo ls -A "$d")" ]; then echo "ABORT: $d has drop-ins"; exit 1; fi
+RC=/etc/claude-op/rc-settings.json
+sudo install -d -o root -g root -m 0755 "$ETC"
+# Also run by the unit before EVERY start (check-egress.sh), so a reboot or restart never runs
+# the server once the host policy has drifted.
+sudo tee "$ETC/check-policy.sh" >/dev/null <<'POLICY'
+#!/bin/sh
+# Host-wide Claude Code policy (harden.sh, INFER-540) must hold before the project unit starts.
+set -eu
+MS=/etc/claude-code/managed-settings.json
+RC=/etc/claude-op/rc-settings.json
+fail() { echo "policy check: $*" >&2; exit 1; }
+test -f "$MS" && test ! -L "$MS" || fail "$MS missing or a symlink"
+d=/etc/claude-code/managed-settings.d
+if test -e "$d" || test -L "$d"; then
+  test -d "$d" && test ! -L "$d" && test -z "$(ls -A "$d")" || fail "$d has drop-ins or is not a plain directory"
+fi
+for f in "$MS" "$RC" /etc/claude-op /etc/claude-code /etc; do
+  test "$(stat -c '%u %g' "$f")" = "0 0" || fail "$f is not owned by root:root"
+  test $(( 0$(stat -c '%a' "$f") & 022 )) = 0 || fail "$f is group- or other-writable"
 done
-sudo python3 -I - "$MS" <<'PY' || { echo "ABORT: managed settings lack the harden.sh contract"; exit 1; }
+python3 -I - "$MS" "$RC" <<'PY' || fail "managed or rc settings lack the harden.sh contract"
 import json, sys
 s = json.load(open(sys.argv[1])); p = s.get("permissions")
 ok = s.get("allowManagedPermissionRulesOnly") is True and s.get("allowManagedHooksOnly") is True
@@ -132,15 +172,13 @@ need = {"Read(//etc/gille-inference/**)", "Edit(//etc/gille-inference/**)",
         "Read(~/.claude/.credentials.json)", "Edit(~/.claude/.credentials.json)",
         "Bash(sudo *)", "Bash(curl *127.0.0.1*)", "Bash(curl *localhost*)"}
 ok = ok and need <= set(d for d in p.get("deny", []) if type(d) is str)
+r = json.load(open(sys.argv[2])).get("permissions")
+ok = ok and isinstance(r, dict) and r.get("defaultMode") == "default" and r.get("disableAutoMode") == "disable"
 sys.exit(0 if ok else 1)
 PY
-RC=/etc/claude-op/rc-settings.json
-sudo python3 -I -c 'import json,sys; s=json.load(open(sys.argv[1]))["permissions"]; sys.exit(0 if s.get("defaultMode")=="default" and s.get("disableAutoMode")=="disable" else 1)' "$RC" \
-  || { echo "ABORT: $RC lacks the harden.sh contract"; exit 1; }
-for f in "$MS" "$RC" /etc/claude-op /etc/claude-code; do
-  [ "$(sudo stat -c '%u %g' "$f")" = "0 0" ] && [ $(( 0$(sudo stat -c '%a' "$f") & 022 )) = 0 ] \
-    || { echo "ABORT: $f must be root-owned and not group/other-writable"; exit 1; }
-done
+POLICY
+sudo chown root:root "$ETC/check-policy.sh"; sudo chmod 0755 "$ETC/check-policy.sh"
+sudo "$ETC/check-policy.sh" || { echo "ABORT: host policy check failed; apply harden.sh first"; exit 1; }
 REQUIRED_FILES=(/etc/gille-inference/gateway/gateway.env)
 REQUIRED_DIRS=(/etc/gille-inference/gateway /var/lib/gille-inference/gateway/data /home/magnus /home/claude-op)
 OPTIONAL_DIRS=(/var/lib/gille-inference/routing /var/lib/gille-inference-accounted /home/magnus/home-server-eval /home/krutrok)  # not /var/lib/gille-build-fixtures: public by design (docs/saga-m5-benchmark.md)
@@ -212,55 +250,32 @@ while read -r n; do
   dns+="    meta skuid $UID_N ip daddr $n meta l4proto { tcp, udp } th dport 53 accept"$'\n'
 done <<<"$nameservers"
 [ -n "$dns" ] || { echo "ABORT: no nameserver in /etc/resolv.conf"; exit 1; }
-nh="" reply="" inchain=""
+nh=""
 while read -r gw dev; do
   [[ $gw =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && $dev =~ ^[A-Za-z0-9_.:-]+$ ]] \
     || { echo "ABORT: default route without gateway and device ($gw $dev)"; exit 1; }
   nh+="    meta skuid $UID_N oifname \"$dev\" rt ip nexthop $gw accept"$'\n'
 done < <(ip -4 route show default | awk '{g = d = ""; for (i = 1; i < NF; i++) { if ($i == "via") g = $(i + 1); if ($i == "dev") d = $(i + 1) }; print g, d}' | sort -u)
 [ -n "$nh" ] || { echo "ABORT: no IPv4 default route"; exit 1; }
-lo=""
-if [ -n "$LO_PORTS" ]; then
-  [[ $LO_PORTS =~ ^([0-9]{4,5})-([0-9]{4,5})$ ]] && [ "${BASH_REMATCH[1]}" -ge 1024 ] \
-    && [ "${BASH_REMATCH[1]}" -le "${BASH_REMATCH[2]}" ] && [ "${BASH_REMATCH[2]}" -le 65535 ] \
-    || { echo "ABORT: bad LO_PORTS $LO_PORTS"; exit 1; }
-  lo_lo=${BASH_REMATCH[1]} lo_hi=${BASH_REMATCH[2]}
-  for port in $GATEWAY_PORT $BACKEND_PORT 22; do
-    [ "$port" -lt "$lo_lo" ] || [ "$port" -gt "$lo_hi" ] || { echo "ABORT: LO_PORTS covers protected port $port"; exit 1; }
-  done
-  # Nothing else may listen in the range: the account could otherwise reach that service.
-  others=$(sudo ss -Hltnp "sport >= :$lo_lo and sport <= :$lo_hi")
-  if [ -n "$others" ]; then
-    while read -r line; do
-      pid=$(sed -n 's/.*pid=\([0-9]*\).*/\1/p' <<<"$line")
-      [ -n "$pid" ] && [ "$(sudo stat -c %u "/proc/$pid" 2>/dev/null)" = "$UID_N" ] && continue
-      echo "ABORT: another process listens in $LO_PORTS: $line"; exit 1
-    done <<<"$others"
-  fi
-  lo="    meta skuid $UID_N ip daddr 127.0.0.1 tcp dport $LO_PORTS accept"$'\n'
-  reply="    meta skuid $UID_N ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp sport $LO_PORTS ct direction reply accept"$'\n'
-  # Whatever address the model server binds, its ports take no traffic except over loopback.
-  inchain="  chain in {"$'\n'"    type filter hook input priority 0; policy accept;"$'\n'"    iifname != \"lo\" tcp dport $LO_PORTS drop"$'\n'"    iifname != \"lo\" udp dport $LO_PORTS drop"$'\n'"  }"$'\n'
-fi
-sudo install -d -o root -g root -m 0755 "$ETC"
 sudo tee "$ETC/egress.nft" >/dev/null <<NFT
 table inet $TABLE
 delete table inet $TABLE
 table inet $TABLE {
   chain out {
     type filter hook output priority 0; policy accept;
-${reply}${dns}${lo}    meta skuid $UID_N fib daddr type local reject
+${dns}    meta skuid $UID_N fib daddr type local reject
     meta skuid $UID_N ip daddr { $BLOCKED_V4 } reject
     meta skuid $UID_N meta nfproto ipv6 reject
 ${nh}    meta skuid $UID_N reject
   }
-${inchain}}
+}
 NFT
 sudo tee "$ETC/check-egress.sh" >/dev/null <<CHK
 #!/bin/sh
 # Loads and verifies the egress rule and the folder before every start of $UNIT (INFER-591).
 set -eu
 mode=\${1:-start}
+$ETC/check-policy.sh
 /usr/sbin/nft -f $ETC/egress.nft
 # nft prints the UID as a name when it resolves; accept either form.
 rules=\$(/usr/sbin/nft list chain inet $TABLE out)
@@ -276,48 +291,49 @@ avail=\$(awk '/^MemAvailable:/ {print \$2}' /proc/meminfo)
 need=\$(( $(numfmt --from=iec "$MEM_MAX") / 1024 + $(numfmt --from=iec "$FLOOR") / 1024 ))
 if [ "\$mode" = start ]; then
   [ "\$avail" -ge "\$need" ] || { echo "MemAvailable \$avail KiB < \$need KiB: not starting" >&2; exit 1; }
-  # Before start nothing may listen in the project's loopback range (it could serve another user).
-  if [ -n "$LO_PORTS" ]; then
-    [ -z "\$(ss -Hltn "sport >= :${LO_PORTS%-*} and sport <= :${LO_PORTS#*-}")" ] \
-      || { echo "a foreign listener is in $LO_PORTS: not starting" >&2; exit 1; }
-  fi
 fi
 CHK
 sudo tee "$ETC/guard.sh" >/dev/null <<GRD
 #!/bin/bash
 # Kills $UNIT when host MemAvailable drops below $FLOOR, when its egress table is gone, or when a
-# process of $ACCT runs outside the unit (INFER-591). cgroup.kill frees the job's memory at once;
-# production model starts win over the job. No fork in the memory loop; unreadable = kill.
+# process of $ACCT runs outside the unit (or its console unit) (INFER-591). cgroup.kill frees the
+# job's memory at once; production model starts win over the job. The memory loop never forks and
+# never waits on the scans, which run in their own loop; unreadable = kill, a dead scan loop = kill.
 floor=\$(( $(numfmt --from=iec "$FLOOR") / 1024 ))
 cg=/sys/fs/cgroup/system.slice/$UNIT.service
 kill_unit() {
   echo "\$1: killing $UNIT"
   [ -w "\$cg/cgroup.kill" ] && echo 1 > "\$cg/cgroup.kill"
-  systemctl stop --no-block $UNIT.service || true
+  systemctl stop --no-block $UNIT.service $CONSOLE.service || true
 }
-i=0
+scan_loop() {
+  # Every second, after a 5 s grace for the unit's own precheck to load the table on start.
+  sleep 5
+  while :; do
+    /usr/sbin/nft list table inet $TABLE >/dev/null 2>&1 || kill_unit "egress table $TABLE missing"
+    pids=\$(pgrep -u $UID_N); rc=\$?
+    [ "\$rc" -le 1 ] || kill_unit "pgrep failed (rc=\$rc)"
+    for p in \$pids; do
+      c=\$(cat /proc/\$p/cgroup 2>/dev/null) || continue
+      case \$c in
+        "0::/system.slice/$UNIT.service"|"0::/system.slice/$UNIT.service/"*|"0::/system.slice/$CONSOLE.service") ;;
+        *) kill -KILL "\$p" 2>/dev/null && echo "killed pid \$p of $ACCT outside $UNIT" ;;
+      esac
+    done
+    sleep 1
+  done
+}
+scan_loop &
+scan=\$!
 while :; do
   avail=""
   while read -r k v _; do [ "\$k" = MemAvailable: ] && { avail=\$v; break; }; done < /proc/meminfo
   if ! [[ \$avail =~ ^[0-9]+\$ ]] || [ "\$avail" -lt "\$floor" ]; then kill_unit "MemAvailable '\$avail' KiB < \$floor KiB"; fi
-  # Every second, after a 5 s grace for the unit's own precheck to load the table on start.
-  if [ \$(( ++i % 5 )) = 0 ] && [ "\$i" -gt 25 ]; then
-    /usr/sbin/nft list table inet $TABLE >/dev/null 2>&1 || kill_unit "egress table $TABLE missing"
-    # Every listener in the project's loopback range must belong to the project (ss -e shows the
-    # owner as uid:N; root-owned sockets show none and count as foreign).
-    if [ -n "$LO_PORTS" ]; then
-      foreign=\$(ss -Hltne "sport >= :${LO_PORTS%-*} and sport <= :${LO_PORTS#*-}" | grep -v " uid:$UID_N " || true)
-      [ -z "\$foreign" ] || kill_unit "foreign listener in $LO_PORTS"
-    fi
-    for p in \$(pgrep -u $UID_N 2>/dev/null); do
-      c=\$(cat /proc/\$p/cgroup 2>/dev/null) || continue
-      case \$c in "0::/system.slice/$UNIT.service"|"0::/system.slice/$UNIT.service/"*) ;; *) kill -KILL "\$p" 2>/dev/null && echo "killed pid \$p of $ACCT outside $UNIT" ;; esac
-    done
-  fi
+  kill -0 "\$scan" 2>/dev/null || { kill_unit "scan loop died"; exit 1; }
   sleep 0.2
 done
 GRD
-sudo chown root:root "$ETC"/*; sudo chmod 0644 "$ETC/egress.nft"; sudo chmod 0755 "$ETC/check-egress.sh" "$ETC/guard.sh"
+sudo chown root:root "$ETC"/*; sudo chmod 0644 "$ETC/egress.nft"; sudo chmod 0755 "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/guard.sh"
 sudo nft -f "$ETC/egress.nft"
 probe() {  # $1 host, $2 port -> refused (20), connected (10), other (30)
   set +e
@@ -340,6 +356,27 @@ sudo "$ETC/check-egress.sh" start || { echo "ABORT: $FOLDER must be a real direc
 [ "$(sudo git -c safe.directory="$FOLDER" -C "$FOLDER" rev-parse --show-toplevel 2>/dev/null)" = "$FOLDER" ] \
   || { echo "ABORT: $FOLDER is not the top of a git work tree (needed for --spawn worktree)"; exit 1; }
 echo "folder OK"
+# Workspace trust is recorded in the account's own config, never by starting an interactive agent
+# session outside the unit. Only this one key for this one folder is set; anything else the server
+# asks on first start is answered through "project-rc.sh console".
+sudo -n -u "$ACCT" python3 -I - "$HOME_DIR/.claude.json" "$FOLDER" <<'PY' || { echo "ABORT: cannot record workspace trust for $FOLDER"; exit 1; }
+import json, os, sys, tempfile
+path, folder = sys.argv[1], sys.argv[2]
+try:
+    with open(path) as f: cfg = json.load(f)
+except FileNotFoundError:
+    cfg = {}
+if not isinstance(cfg, dict): sys.exit(1)
+projects = cfg.setdefault("projects", {})
+if not isinstance(projects, dict): sys.exit(1)
+entry = projects.setdefault(folder, {})
+if not isinstance(entry, dict): sys.exit(1)
+entry["hasTrustDialogAccepted"] = True
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".claude.json.")
+with os.fdopen(fd, "w") as f: json.dump(cfg, f, indent=2)
+os.chmod(tmp, 0o600); os.replace(tmp, path)
+PY
+echo "workspace trust recorded for $FOLDER"
 
 echo "== 5. System units"
 for u in "$UNIT" "$GUARD"; do
@@ -385,13 +422,15 @@ ProtectProc=invisible
 NoNewPrivileges=yes
 RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# No TCP/UDP listener at all; a project's own model server uses a UNIX socket in its private /tmp.
 SocketBindDeny=any
-${LO_PORTS:+SocketBindAllow=ipv4:tcp:$LO_PORTS}
 PrivateTmp=yes
 TemporaryFileSystem=/dev/shm:size=$SHM,mode=1777
 InaccessiblePaths=-/run/tailscale
+# cgroup BPF filter, independent of nftables: every local, private and tailnet address (backend,
+# gateway, other services) stays refused even while the host firewall is flushed or reloading.
 IPAddressDeny=127.0.0.0/8 10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 ::/0
-IPAddressAllow=127.0.0.53 127.0.0.54${LO_PORTS:+ 127.0.0.1}
+IPAddressAllow=127.0.0.53 127.0.0.54
 PrivateDevices=yes
 Nice=19
 CPUWeight=idle
@@ -412,7 +451,7 @@ RestartSec=30
 WantedBy=multi-user.target
 UNIT
 sudo chown root:root "$UNIT_FILE" "$GUARD_FILE"; sudo chmod 0644 "$UNIT_FILE" "$GUARD_FILE"
-current=$(sudo sha256sum "$ETC/egress.nft" "$ETC/check-egress.sh" "$ETC/guard.sh" "$UNIT_FILE" "$GUARD_FILE" \
+current=$(sudo sha256sum "$ETC/egress.nft" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/guard.sh" "$UNIT_FILE" "$GUARD_FILE" \
   "$MS" /etc/claude-op/rc-settings.json)
 sudo systemctl daemon-reload
 for u in "$UNIT" "$GUARD"; do
@@ -458,11 +497,13 @@ for pid in $(pgrep -u "$UID_N" || true); do
   sudo grep -Eq "^0::/system\.slice/$UNIT\.service(/|\$)" "/proc/$pid/cgroup" 2>/dev/null \
     || { ! sudo test -e "/proc/$pid" || { echo "MISMATCH: pid $pid of $ACCT runs outside $UNIT"; fail=1; }; }
 done
-tmux_pid=$(sudo env TERM=xterm-256color tmux -S "$SOCK" display-message -p '#{pid}' 2>/dev/null || true)
-if [ -n "$tmux_pid" ] && sudo grep -Eq "^0::/system\.slice/$UNIT\.service\$" "/proc/$tmux_pid/cgroup"; then
+# The tmux server is the unit's main process; read it from systemd, never through a root tmux
+# client on the project's socket.
+tmux_pid=$(systemctl show -p MainPID --value "$UNIT")
+if [ "${tmux_pid:-0}" -gt 0 ] && [ "$(sudo cat "/proc/$tmux_pid/comm" 2>/dev/null)" = tmux ] && sudo grep -Eq "^0::/system\.slice/$UNIT\.service\$" "/proc/$tmux_pid/cgroup"; then
   [ "$(sudo cat "/proc/$tmux_pid/oom_score_adj")" = 1000 ] || { echo "MISMATCH: tmux oom_score_adj"; fail=1; }
 else
-  echo "MISMATCH: tmux server on $SOCK is not inside $UNIT"; fail=1
+  echo "MISMATCH: the main process of $UNIT is not its tmux server inside the unit"; fail=1
 fi
 [ "$fail" = 0 ] || { echo "ABORT: verification failed"; exit 1; }
 printf '%s\n' "$current" | sudo tee "$APPLIED" >/dev/null
@@ -470,7 +511,6 @@ printf '%s\n' "$current" | sudo tee "$APPLIED" >/dev/null
 sudo systemctl enable "$UNIT"
 trap - EXIT
 systemctl is-active "$UNIT"
-sudo env TERM=xterm-256color tmux -S "$SOCK" capture-pane -p -t rc | tail -8
-echo "== Done. It shows up as Remote Control environment 'm5-$NAME'. If the lines above show a"
-echo "   y/n question (workspace trust), answer it in:"
-echo "   sudo env TERM=xterm-256color tmux -S $SOCK attach -t rc   (as root; then Ctrl-b d)"
+echo "== Done. It shows up as Remote Control environment 'm5-$NAME'. To look at the server's"
+echo "   terminal or answer a first-start question (Ctrl-b d to detach):"
+echo "   bash deploy/claude-op/project-rc.sh console $NAME"

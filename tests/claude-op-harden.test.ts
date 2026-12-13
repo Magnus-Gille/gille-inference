@@ -117,17 +117,42 @@ describe("claude-op project-rc.sh", () => {
     expect(unit).toContain("IPAddressAllow=127.0.0.53 127.0.0.54");
   });
 
-  it("lets a project reach only its own loopback port range, never other local services", () => {
-    const nft = block("NFT");
-    expect(nft.indexOf("${reply}${dns}${lo}")).toBeLessThan(nft.indexOf("fib daddr type local reject"));
-    expect(p).toContain('reply="    meta skuid $UID_N ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp sport $LO_PORTS ct direction reply accept"');
+  it("gives no project loopback TCP, so the backend stays unreachable during firewall reloads", () => {
+    expect(p).not.toContain("LO_PORTS");
     expect(unit).toContain("SocketBindDeny=any");
-    expect(unit).toContain("${LO_PORTS:+SocketBindAllow=ipv4:tcp:$LO_PORTS}");
-    expect(p).toContain('lo="    meta skuid $UID_N ip daddr 127.0.0.1 tcp dport $LO_PORTS accept"');
-    expect(p).toContain('ABORT: LO_PORTS covers protected port $port');
-    expect(p).toContain('ABORT: another process listens in $LO_PORTS');
+    expect(unit).not.toContain("SocketBindAllow");
+    // cgroup filter independent of nftables: all of 127.0.0.0/8 except the DNS stub.
+    expect(unit).toMatch(/^IPAddressDeny=127\.0\.0\.0\/8 /m);
+    expect(unit).toMatch(/^IPAddressAllow=127\.0\.0\.53 127\.0\.0\.54$/m);
     expect(unit).toContain("PrivateDevices=yes");
-    expect(p).toMatch(/sagascript\)[\s\S]*?LO_PORTS= ;;/);
+  });
+
+  it("re-checks the host policy before every start, not only at install", () => {
+    const policy = block("'POLICY'");
+    expect(policy).toContain('s.get("allowManagedPermissionRulesOnly") is True');
+    expect(policy).toContain('"Bash(sudo *)"');
+    expect(policy).toContain("managed-settings.d");
+    expect(block("CHK")).toContain("$ETC/check-policy.sh");
+    expect(unit).toContain("ExecStartPre=+$ETC/check-egress.sh");
+  });
+
+  it("never connects a root tmux client to the project's socket", () => {
+    expect(p).not.toMatch(/sudo (env [^ ]+ )?tmux/);
+    expect(p).toContain('tmux_pid=$(systemctl show -p MainPID --value "$UNIT")');
+    const consoleStart = p.indexOf('if [ "$ACTION" = console ]');
+    const consoleBlock = p.slice(consoleStart, p.indexOf("\nfi\n", consoleStart));
+    expect(consoleBlock).toContain("systemd-run --pty");
+    expect(consoleBlock).toContain('--uid="$ACCT"');
+    expect(consoleBlock).toContain("IPAddressDeny=any");
+    expect(consoleBlock).toContain('BindsTo="$UNIT.service"');
+    expect(block("GRD")).toContain('"0::/system.slice/$CONSOLE.service"');
+  });
+
+  it("records workspace trust without an agent session outside the unit", () => {
+    expect(p).toContain('entry["hasTrustDialogAccepted"] = True');
+    const doc = readFileSync("docs/m5-onbox-remote-control.md", "utf8");
+    expect(doc).not.toMatch(/answer "trust this folder" once/);
+    expect(doc).toContain("project-rc.sh console sagascript");
   });
 
   it("caps memory, swap and CPU and makes the unit the first OOM victim", () => {
@@ -144,6 +169,10 @@ describe("claude-op project-rc.sh", () => {
     expect(guard).toContain('echo 1 > "\\$cg/cgroup.kill"');
     expect(guard).toContain("/usr/sbin/nft list table inet $TABLE");
     expect(guard).toContain("< /proc/meminfo");
+    // The memory loop never waits on the process/table scans, which run in their own loop.
+    expect(guard).toContain("scan_loop &");
+    expect(guard.indexOf("scan_loop &")).toBeLessThan(guard.lastIndexOf("< /proc/meminfo"));
+    expect(guard).toContain('kill -0 "\\$scan"');
     expect(p).toContain("OOMScoreAdjust=-1000");
     expect(unit).toContain("BindsTo=$GUARD.service");
   });
@@ -157,11 +186,9 @@ describe("claude-op project-rc.sh", () => {
     expect(unit).not.toContain("ProcSubset=pid");
   });
 
-  it("guards from the host network namespace and checks listener ownership", () => {
+  it("guards from the host network namespace and fails closed on scan errors", () => {
     expect(block("GUNIT")).not.toContain("PrivateNetwork");
-    expect(block("GRD")).toContain('grep -v " uid:$UID_N "');
-    expect(block("NFT")).toContain("${inchain}}");
-    expect(p).toContain('iifname != \\"lo\\" tcp dport $LO_PORTS drop');
+    expect(block("GRD")).toContain('kill_unit "pgrep failed');
   });
 
   it("remove refuses claude-op and projects it did not install", () => {

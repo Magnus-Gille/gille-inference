@@ -47,12 +47,12 @@ service account `claude-<name>` and its own system unit `claude-rc-<name>.servic
 | Control | Setting |
 | --- | --- |
 | Identity | `claude-<name>`, only its own group, no sudo, home `0750`. The script re-runs the OS boundary check as that account (gateway secrets and data, `/home/magnus`, `/home/claude-op`, other accounts) and aborts on anything readable. |
-| Settings | The host-wide managed settings from `harden.sh` (verified to still carry the contract) and the root-owned `--settings` file; `--permission-mode default`, `--spawn worktree`. |
-| Network | UID nft table `claude_rc_<name>`, loaded and verified by a root precheck before every start: DNS only to the systemd-resolved stub, every local address refused (backend, gateway, tailnet IP, ssh), private, CGNAT/tailnet, link-local and multicast ranges refused, IPv6 refused, public internet only via the default gateway. Defence in depth in the unit: `IPAddressDeny` for the same ranges (both directions, so nothing in the unit is reachable from the tailnet or LAN) and `/run/tailscale` hidden. |
-| Listening | `SocketBindDeny=any`: nothing in the unit can listen on an IP port, except an optional per-project range (an nft input rule drops any non-loopback traffic to it, whatever address the server binds) (`LO_PORTS`, `SocketBindAllow`) for a CPU model server the project runs **inside** its capped unit. The account may connect to that range and answer only from it (nft reply rule bound to the range). No GPU (`PrivateDevices=yes`, no `render`/`video`), no production backend, no other local service: the precheck refuses to start, and the guard kills the unit, while a listener of another account is in the range. This is the sanctioned replacement for hand-started servers as `magnus` (INFER-595). |
-| Memory | `MemoryMax` (no swap), `MemoryHigh`, private `/dev/shm` with a size. A root precheck refuses to start unless `MemAvailable >= MemoryMax + floor`; a root guard unit bound to the project unit (itself OOM-protected) polls every 0.2 s without forking and writes `cgroup.kill` when `MemAvailable` falls below the floor or cannot be read. GPU memory on the M5 is host RAM outside any cgroup and admission does not see these units, so this is **best effort within about a second plus teardown**, not a guarantee: a model load faster than that can still fail. `OOMScoreAdjust=1000` (models: 900) is the last resort. A deterministic link to admission (stop project units before a large model load) would be a production change with its own ticket. |
+| Settings | The host-wide managed settings from `harden.sh` and the root-owned `--settings` file; `--permission-mode default`, `--spawn worktree`. A root precheck (`check-policy.sh`) verifies the full harden.sh contract, no drop-ins and root ownership before **every** start, including after a reboot or restart. |
+| Network | UID nft table `claude_rc_<name>`, loaded and verified by a root precheck before every start: DNS only to the systemd-resolved stub, every local address refused (backend, gateway, tailnet IP, ssh), private, CGNAT/tailnet, link-local and multicast ranges refused, IPv6 refused, public internet only via the default gateway. Independent of nftables, the unit's cgroup filter `IPAddressDeny` refuses all of `127.0.0.0/8` (except the DNS stub), the private, CGNAT/tailnet and link-local ranges and IPv6, in both directions: the backend and gateway stay unreachable even while the host firewall is flushed or reloading, and nothing in the unit is reachable from the tailnet or LAN. `/run/tailscale` is hidden. |
+| Listening | `SocketBindDeny=any`: nothing in the unit can listen on an IP port, and no project gets loopback TCP. A CPU model server the project runs **inside** its capped unit listens on a UNIX socket in the unit's private `/tmp` (`llama-server --host /tmp/<x>.sock`; clients connect over the same socket), which no other account or unit can reach. No GPU (`PrivateDevices=yes`, no `render`/`video`), no production backend, no other local service. This is the sanctioned replacement for hand-started servers as `magnus` (INFER-595). |
+| Memory | `MemoryMax` (no swap), `MemoryHigh`, private `/dev/shm` with a size. A root precheck refuses to start unless `MemAvailable >= MemoryMax + floor`; a root guard unit bound to the project unit (itself OOM-protected) polls every 0.2 s without forking, in a loop separate from its process and table scans, and writes `cgroup.kill` when `MemAvailable` falls below the floor or cannot be read. GPU memory on the M5 is host RAM outside any cgroup and admission does not see these units, so this is **best effort within about a second plus teardown**, not a guarantee: a model load faster than that can still fail. `OOMScoreAdjust=1000` (models: 900) is the last resort. A deterministic link to admission (stop project units before a large model load) would be a production change with its own ticket. |
 | CPU and IO | `CPUQuota`, `CPUWeight=idle`, `Nice=19`, `IOSchedulingClass=idle`. |
-| Escapes | `PrivateTmp`, own tmux socket under `/run/claude-rc-<name>/`, `NoNewPrivileges`, `RestrictSUIDSGID`, `RestrictAddressFamilies`. The account is denied in cron (and in at when an at policy file exists; with none, only root may use at), a polkit rule forbids linger, and `add` aborts on an existing crontab, at job, linger or `~/.ssh/authorized_keys`. After bootstrap the account is locked with a `nologin` shell (blocks sshd, Tailscale SSH, su and console logins), sshd gets `DenyUsers` for it, and its `user-<uid>.slice` is capped (512 MiB, no network) as a backstop. The guard also kills any process of the account found outside the unit, and kills the unit if its egress table disappears (for example after a firewall reload). |
+| Escapes | `PrivateTmp`, own tmux socket under `/run/claude-rc-<name>/`, `NoNewPrivileges`, `RestrictSUIDSGID`, `RestrictAddressFamilies`. The account is denied in cron (and in at when an at policy file exists; with none, only root may use at), a polkit rule forbids linger, and `add` aborts on an existing crontab, at job, linger or `~/.ssh/authorized_keys`. After bootstrap the account is locked with a `nologin` shell (blocks sshd, Tailscale SSH, su and console logins), sshd gets `DenyUsers` for it, and its `user-<uid>.slice` is capped (512 MiB, no network) as a backstop. The guard also kills any process of the account found outside the unit (and its console unit), and kills the unit if its egress table disappears. No root process ever connects to the project's tmux socket. |
 | Fail-closed | Any abort, including on a re-apply of a running unit, leaves the unit stopped and disabled. It is enabled only after the caps are verified with `systemctl show` and in the cgroup files. |
 
 Approved projects (a new one, or bigger caps, needs a reviewed change to the allow-list and an
@@ -61,7 +61,7 @@ Approved projects (a new one, or bigger caps, needs a reviewed change to the all
 | Name | Account and folder | Caps | Ticket |
 | --- | --- | --- | --- |
 | `sagascript` | `claude-sagascript`, `~/work/sagascript` | 40 GiB, 16 CPUs, 1 session, 16 GiB host reserve | INFER-591 |
-| `dronelab` | `claude-dronelab`, `~/work/dronelab` | 32 GiB, 16 CPUs, 2 sessions, 16 GiB host reserve, loopback ports 18200-18209 | INFER-596 |
+| `dronelab` | `claude-dronelab`, `~/work/dronelab` | 32 GiB, 16 CPUs, 2 sessions, 16 GiB host reserve, model servers on UNIX sockets only | INFER-596 |
 
 **Owner preparation (once per project, as the admin user; start no agent session here).**
 Example for `sagascript`; for `dronelab` replace every `sagascript` with `dronelab`:
@@ -74,16 +74,19 @@ sudo -iu claude-sagascript
 #   curl -fsSL https://claude.ai/install.sh | bash
 #   git clone <the project's repository> ~/work/sagascript
 #   cd ~/work/sagascript && ~/.local/bin/claude auth login   # the owner's claude.ai subscription
-#   ~/.local/bin/claude      # answer "trust this folder" once, then /exit
-#   exit                     # leave no process of the account running
+#   exit                     # start NO claude session here; leave no process of the account running
 bash deploy/claude-op/project-rc.sh add sagascript   # from a checkout of the accepted revision
 ```
 
 The installer streams the vendor's Claude Code installer into `bash`; the project's INFER ticket
-records that trust, as for `claude-op`. Trusting the folder during bootstrap matters: once the unit
-runs, the guard kills any process of the account outside it, including a tmux client. To look at
-the server, attach **as root**: `sudo tmux -S /run/claude-rc-sagascript/tmux.sock attach -t rc`
-(then Ctrl-b d). The server appears as the Remote Control environment `m5-<name>`, so the
+records that trust, as for `claude-op`. Bootstrap runs only non-session commands (install, clone,
+`auth login`). `add` records workspace trust for the folder in the account's `~/.claude.json`
+(that one key only) instead of an interactive session outside the unit. To look at the server or
+answer a first-start question ("Enable Remote Control?"), run
+`bash deploy/claude-op/project-rc.sh console sagascript` (Ctrl-b d to detach). It never attaches
+as root: a tmux server can make its clients run commands, so the client runs as the project
+account in a transient, capped unit `claude-rc-<name>-console` without network, on a fresh pty
+that systemd proxies, so the project never holds the operator's terminal. The server appears as the Remote Control environment `m5-<name>`, so the
 project's cloud threads can start sessions there that keep running when the owner's laptop sleeps.
 
 `add` locks the account and sets its shell to `nologin`. It always stops the unit first and starts
