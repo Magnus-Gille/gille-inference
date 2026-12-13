@@ -78,7 +78,7 @@ beforeEach(() => {
   // drone-lab style CPU server started over ssh with a key in argv.
   proc({ pid: 300, uid: 1000, comm: "llama-server", argv: ["llama-server", "-m", "/home/magnus/m/x.gguf", "--port", "8096", "--api-key", SECRET], rssKiB: 12 * 1024 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope", sockets: [1002] });
   // SWARM style GPU server in tmux bound to the tailnet IP, token in an env-style token.
-  proc({ pid: 400, uid: 1000, comm: "llama-server", argv: ["llama-server", "-ngl", "999", "--host", "100.76.72.59", "--port", "18099", `HF_TOKEN=${HF}`, "--url", "https://user:pw@example.org/x?api_key=abc"], rssKiB: 2 * 1024 * 1024, cgroup: "/user.slice/user-1000.slice/user@1000.service/tmux-spawn-1234.scope", sockets: [1003], gpuGttKiB: 20 * 1024 * 1024 });
+  proc({ pid: 400, uid: 1000, comm: "llama-server", argv: ["llama-server", "-ngl", "999", "--host", "100.64.0.10", "--port", "18099", `HF_TOKEN=${HF}`, "--url", "https://user:pw@example.org/x?api_key=abc"], rssKiB: 2 * 1024 * 1024, cgroup: "/user.slice/user-1000.slice/user@1000.service/tmux-spawn-1234.scope", sockets: [1003], gpuGttKiB: 20 * 1024 * 1024 });
   // Small shell in a login session: not kept.
   proc({ pid: 500, uid: 1000, comm: "bash", argv: ["-bash"], rssKiB: 5000, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
   // System service with a listener on all addresses: reported, no alert (root-installed unit).
@@ -91,7 +91,7 @@ beforeEach(() => {
   proc({ pid: 900, uid: 995, comm: "node", argv: ["node", "gateway.js", `--api-key=${SECRET}`], rssKiB: 200 * 1024, cgroup: "/system.slice/home-gateway.service" });
   put("/proc/net/tcp", ["  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
     tcpLine(0, "0100007F", 5801, 994, 1001), tcpLine(1, "0100007F", 8096, 1000, 1002),
-    tcpLine(2, "3B484C64", 18099, 1000, 1003), tcpLine(3, "00000000", 445, 0, 1004)].join("\n") + "\n");
+    tcpLine(2, "0A004064", 18099, 1000, 1003), tcpLine(3, "00000000", 445, 0, 1004)].join("\n") + "\n");
   put("/var/spool/cron/crontabs/magnus", `# comment\nOPENAI_API_KEY=${SECRET}\n30 4 * * * cd /home/magnus/x && /home/magnus/bin/harvest.sh --key ${SECRET}\n#PAUSED-INFER-563 0 3 * * * node /home/magnus/replay.js\n*/5 * * * * python3 -c "import os; os.system('curl -H x:${SECRET}')"\n@daily flock -n /tmp/lock /home/magnus/backup.sh\n`);
   put("/stub-bin/journalctl", `#!/bin/sh\ncat <<'L'\n2026-12-13T20:26:00+0000 m5 kernel: oom-kill:constraint=CONSTRAINT_NONE,nodemask=(null),cpuset=/,mems_allowed=0,global_oom,task_memcg=/system.slice/llama-swap.service,task=llama-server,pid=777,uid=994\n2026-12-13T20:26:00+0000 m5 kernel: Out of memory: Killed process 777 (llama-server) total-vm:90000000kB, anon-rss:40960000kB, file-rss:0kB, shmem-rss:0kB, UID:994 pgtables:1000kB oom_score_adj:900\nL\n`, 0o755);
   put("/stub-bin/loginctl", `#!/bin/sh\nif [ "$1" = list-sessions ]; then echo "42 1000 magnus - pts/1"; exit 0; fi\nprintf 'Name=magnus\\nRemote=yes\\nRemoteHost=100.64.1.2\\nService=sshd\\nType=tty\\nClass=user\\nLeader=290\\nTimestamp=Sat 2026-12-13 08:00:00 UTC\\nState=active\\nTTY=pts/1\\n'\n`, 0o755);
@@ -109,7 +109,7 @@ describe("m5-observe collector", () => {
     expect(drone.cmd).toEqual({ program: "llama-server", flags: { "-m": "x.gguf", "--port": 8096 }, script: null, argc: 7 });
     expect(drone.argv_secrets).toBe(1);
     expect(snap.processes.find((p: any) => p.pid === 400).argv_secrets).toBe(2);
-    expect(snap.processes.find((p: any) => p.pid === 400).cmd.flags).toEqual({ "-ngl": 999, "--host": "100.76.72.59", "--port": 18099 });
+    expect(snap.processes.find((p: any) => p.pid === 400).cmd.flags).toEqual({ "-ngl": 999, "--host": "100.64.0.10", "--port": 18099 });
     // Free-form positional arguments (a prompt) never reach the snapshot.
     expect(snap.processes.find((p: any) => p.pid === 700).cmd).toEqual({ program: "codex", flags: {}, script: null, argc: 3 });
     const cron = snap.cron.user_entries;
@@ -130,7 +130,7 @@ describe("m5-observe collector", () => {
     expect(byPid[400]).toMatchObject({ origin: "tmux", supervised: false });
     expect(byPid[500]).toBeUndefined();
     const l18099 = snap.listeners.find((l: any) => l.port === 18099);
-    expect(l18099).toMatchObject({ addr: "100.76.72.59", scope: "tailnet", pid: 400, supervised: false });
+    expect(l18099).toMatchObject({ addr: "100.64.0.10", scope: "tailnet", pid: 400, supervised: false });
     expect(snap.listeners.find((l: any) => l.port === 445)).toMatchObject({ scope: "all", comm: "smbd", origin: "system-unit" });
 
     const kinds = snap.alerts.map((a: any) => `${a.kind}:${a.text}`);
@@ -138,7 +138,7 @@ describe("m5-observe collector", () => {
     expect(pids("unsupervised_process").some((t: string) => t.includes("pid 300") && t.includes("listens on tcp 127.0.0.1:8096"))).toBe(true);
     expect(pids("unsupervised_process").some((t: string) => t.includes("pid 400") && t.includes("uses the GPU"))).toBe(true);
     expect(pids("exposed_listener")).toHaveLength(1);
-    expect(pids("exposed_listener")[0]).toContain("100.76.72.59:18099");
+    expect(pids("exposed_listener")[0]).toContain("100.64.0.10:18099");
     expect(pids("secret_in_argv")).toHaveLength(3);
     expect(pids("secret_in_argv").some((t: string) => t.includes("pid 900") && t.includes("home-gateway.service"))).toBe(true);
     expect(byPid[700]).toMatchObject({ origin: "login-session", supervised: false });
