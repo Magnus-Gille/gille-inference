@@ -16,7 +16,7 @@ stays an owner action (ADR-010).
 
 | File | Content |
 | --- | --- |
-| `snapshot.json` | Full snapshot, schema `m5-observe/v1` (below). |
+| `snapshot.json` | Full snapshot, schema `m5-observe/v1` (below), including `summary_text`, the text report of the same run. |
 | `snapshot.txt` | The same as a short text report (`collect.py --show` prints it). |
 | `history.jsonl` | One compact line per run (memory, swap, GTT, unsupervised processes ≥ 256 MiB, alert keys); last 2880 runs ≈ 2 days. |
 | `alerts.jsonl` | Alert transitions, one line when an alert is raised and one when it clears (written before the alert state, so an interrupted run repeats a transition rather than losing it). |
@@ -27,10 +27,11 @@ The snapshot contains:
   python, node, claude, …), any GPU user, any listener, and login/tmux processes ≥ 64 MiB. For each:
   pid, ppid, user, start time, RSS, swap, systemd unit from the cgroup, origin, `oom_score_adj`,
   per-process GPU memory from DRM fdinfo, listening sockets, executable, and a **content-free
-  command summary** (`cmd`): program name, an allowlist of diagnostic flags for known model servers
-  and tmux (model file base name, host, port, GPU layers, context, threads, socket), a script base
-  name when an interpreter runs a script file, and the argument count. Nothing else from the
-  command line is stored.
+  command summary** (`cmd`): program name, typed diagnostic flags for known model servers and tmux
+  (integers for port, GPU layers, context, threads, parallel; the bind address only as an IP
+  literal; the model only as a `.gguf` base name; a tmux socket name), a script base name when an
+  interpreter runs a script file, and the argument count. Any value the secret scan flags is
+  dropped too. Nothing else from the command line is stored.
 - **origin**: `system-unit`, `login-session` (ssh or console, with the session's remote host),
   `tmux` (`tmux-spawn-*` scope), `user-manager`, `container`.
 - **supervised**: the process runs in a *system* unit (`/system.slice/<unit>`) whose name matches
@@ -39,7 +40,8 @@ The snapshot contains:
 - **listeners** from `/proc/net/{tcp,udp}{,6}` mapped to the owning process, with scope
   `loopback`, `tailnet`, `all` or `lan-or-other`.
 - **memory** (MemAvailable, swap), PSI pressure, load, **GPU** VRAM/GTT/busy per card.
-- **oom_kills**: kernel OOM kills (host-wide and memory-cgroup) in the last 24 h across reboots,
+- **oom_kills**: the last 20 kernel OOM kills (host-wide and memory-cgroup; every kill in the
+  window still drives its alert, count in `oom_kills_in_window`) in the last 24 h across reboots,
   with victim, uid, cgroup/unit and anon RSS. If the journal cannot be read, active OOM alerts are
   kept and an `observer` alert says so.
 - **sessions** (`loginctl`), **tmux servers**, **cron** entries (schedule and program name only,
@@ -58,12 +60,15 @@ Alerts (also logged to the journal as `m5-observe raised|cleared …`):
 
 ## Privacy boundary
 
-- Command lines are never stored. Only the allowlisted `cmd` summary is kept (above). The full
-  argv is scanned in memory for secret-looking values (values of `--api-key`, `--token`,
+- Command lines are never stored. Only the typed `cmd` summary is kept (above). The argv (up to
+  8192 arguments, first 4 KiB of each, iterative and bounded) is scanned in memory for
+  secret-looking values (values of `--api-key`, `--token`,
   `-H`/`--header`, `--password` and similar flags; `NAME=value` with KEY, TOKEN, SECRET, PASSW,
   AUTH, BEARER, COOKIE or CREDENTIAL in the name; URL userinfo and key/token query parameters;
-  known token shapes and long opaque tokens) only to count them for `secret_in_argv`. Regression
+  known token shapes and long opaque tokens) only to count them for `secret_in_argv`;
+  `argv_scan_complete: false` marks a command line too long to scan fully. Regression
   test: `tests/m5-observe.test.ts`.
+- Home directories are enumerated without following symlinks (only enabled user-unit names).
 - Process environments are never read. Cron lines keep only schedule and program base name;
   environment assignments in crontabs are skipped, and an interpreter running inline code
   (`python3 -c …`) is reported as the interpreter alone.
@@ -109,7 +114,7 @@ sudo bash deploy/m5-observe/install.sh verify    # re-check files, units, ACL an
 sudo bash deploy/m5-observe/install.sh remove    # stop, remove units, collector and snapshots
 ```
 
-`install` keeps an existing `/etc/m5-observe/policy.json` (and says when it differs from the
+`install` refuses to start anything if a drop-in exists for the service or timer. It keeps an existing `/etc/m5-observe/policy.json` (and says when it differs from the
 checkout). Edit that file to add a supervised unit, e.g. a new `claude-rc-<name>.service` is
 already covered by `claude-rc*.service`. Requires the `acl` package.
 

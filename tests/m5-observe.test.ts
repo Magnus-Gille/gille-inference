@@ -190,4 +190,20 @@ describe("m5-observe collector", () => {
     put("/stub-bin/journalctl", `#!/bin/sh\ncat <<'L'\n2026-12-13T21:00:00+0000 m5 kernel: oom-kill:constraint=CONSTRAINT_MEMCG,task_memcg=/system.slice/claude-rc.service,task=node,pid=55,uid=1003\n2026-12-13T21:00:00+0000 m5 kernel: Memory cgroup out of memory: Killed process 55 (node) total-vm:100kB, anon-rss:2048000kB, file-rss:0kB, shmem-rss:0kB, UID:1003 pgtables:1kB oom_score_adj:0\nL\n`, 0o755);
     expect(collect().oom_kills).toEqual([{ time: "2026-12-13T21:00:00+0000", pid: 55, comm: "node", uid: 1003, anon_rss_mib: 2000, oom_score_adj: 0, cgroup: "/system.slice/claude-rc.service", constraint: "CONSTRAINT_MEMCG", unit: "claude-rc.service" }]);
   });
+
+  it("keeps only typed flag values, survives hostile argv and does not follow home symlinks", () => {
+    proc({ pid: 950, uid: 1000, comm: "llama-server", argv: ["llama-server", "--host", SECRET, "-a", "my-alias", "-m", `/m/${HF}.gguf`, "--prompt", "-m", "--port", "80", "--a=".repeat(20000) + "b"], rssKiB: 2 * 1024 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    put("/home/magnus/.config/systemd/user/default.target.wants/real.service", "");
+    mkdirSync(join(root, "secret-dir"), { recursive: true });
+    put("/secret-dir/hidden-name.service", "");
+    mkdirSync(join(root, "home/eve/.config/systemd"), { recursive: true });
+    symlinkSync(join(root, "secret-dir"), join(root, "home/eve/.config/systemd/user"));
+    const snap = collect();
+    const p = snap.processes.find((x: any) => x.pid === 950);
+    expect(p.cmd).toEqual({ program: "llama-server", flags: {}, script: null, argc: 12 });
+    expect(p.argv_secrets).toBeGreaterThanOrEqual(1);
+    expect(JSON.stringify(snap)).not.toContain("my-alias");
+    expect(snap.user_units).toEqual([{ home: "magnus", target: "default.target", unit: "real.service" }]);
+    expect(snap.summary_text).toContain("M5 snapshot");
+  });
 });
