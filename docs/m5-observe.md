@@ -121,16 +121,21 @@ The argv secret scan is linear in the size of the command line.
 
 ## Install, verify, remove (owner, as root)
 
-From a checkout whose HEAD is the accepted commit, naming its full SHA:
+Never run the installer from the worktree as root. Copy it out of the accepted commit into a
+root-owned file, then name the full SHA and the checkout:
 
 ```bash
-sudo bash deploy/m5-observe/install.sh install <sha>  # install, first run, verify, print the first report
-sudo bash deploy/m5-observe/install.sh verify <sha>   # re-check files, units, account, ACL and freshness
-sudo bash deploy/m5-observe/install.sh remove         # stop, remove units, collector and snapshots
+cd <checkout> && git fetch origin && git checkout --detach <sha>
+git --no-replace-objects show <sha>:deploy/m5-observe/install.sh | sudo tee /root/m5-observe-install.sh >/dev/null
+sudo bash /root/m5-observe-install.sh install <sha> "$PWD"  # install, first run, verify, print the first report
+sudo bash /root/m5-observe-install.sh verify <sha> "$PWD"   # re-check files, units, account, ACL and freshness
+sudo bash /root/m5-observe-install.sh remove                # stop, remove units, collector and snapshots
 ```
 
-Every installed file is read from the commit itself (`git show <sha>:…`), never from worktree
-bytes. `install` creates the `m5-observe` account when missing, refuses an existing policy file
+The installer refuses to run unless its own bytes equal the commit's copy, it is root-owned and it
+lies outside the checkout. Every installed file is read from the commit itself (`git show <sha>:…`),
+never from worktree bytes. Both units must load from `/etc/systemd/system` with no pending
+daemon-reload. `install` creates the `m5-observe` account when missing, refuses an existing policy file
 with invalid keys before changing anything, and disables the timer again if the post-start
 verification fails.
 

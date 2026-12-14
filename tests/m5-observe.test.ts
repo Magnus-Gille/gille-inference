@@ -263,5 +263,25 @@ describe("m5-observe collector", () => {
     expect(JSON.stringify(snap)).not.toContain(HF);
     expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain(HF);
   });
+
+  it("round 6: prefixed credentials in names, user-unit labels, exe basename, tmux servers only", () => {
+    const GH = ["ghp", "abcdefghijklmnopqrstuvwxyz0123"].join("_");
+    proc({ pid: 990, uid: 1000, comm: "python3", argv: ["python3", "x.py"], rssKiB: 2 * 1024 * 1024, cgroup: `/user.slice/user-1000.slice/user@1000.service/app.slice/run-${SECRET}.scope` });
+    proc({ pid: 991, uid: 1000, comm: "python3", argv: ["python3", "y.py"], rssKiB: 2 * 1024 * 1024, cgroup: `/user.slice/user-1000.slice/user@1000.service/app.slice/app-${GH}.service` });
+    symlinkSync("/home/magnus/private-dir/bin/python3", join(root, "proc/990/exe"));
+    // A tmux client (comm "tmux") is not a server.
+    proc({ pid: 992, uid: 1000, comm: "tmux", argv: ["tmux", "attach"], rssKiB: 4 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    proc({ pid: 993, uid: 1000, comm: "tmux: server", argv: ["tmux", "-L", "rc"], rssKiB: 4 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    put(`/home/magnus/.config/systemd/user/default.target.wants/run-${SECRET}.service`, "");
+    const snap = collect();
+    const text = JSON.stringify(snap) + readFileSync(join(out, "alerts.jsonl"), "utf8") + readFileSync(join(out, "snapshot.txt"), "utf8");
+    expect(text).not.toContain(SECRET);
+    expect(text).not.toContain(GH);
+    expect(text).not.toContain("private-dir");
+    const byPid = Object.fromEntries(snap.processes.map((p: any) => [p.pid, p]));
+    expect(byPid[990].exe).toBe("python3");
+    expect(snap.tmux_servers.map((t: any) => t.pid)).toEqual([993]);
+    expect(snap.user_units.some((u: any) => u.unit.includes("REDACTED"))).toBe(true);
+  });
 });
 

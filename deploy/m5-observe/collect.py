@@ -108,9 +108,31 @@ def label(text, limit=32, path=False):
     newlines). path=True keeps '/' separators (cgroup paths)."""
     out = re.sub(r"[^A-Za-z0-9._@:+/\\-]" if path else r"[^A-Za-z0-9._@:+-]", "?", (text or "")[:4096])
     # A credential-shaped component (in a unit, cgroup or process name) is replaced, not published.
-    for sep in (r"([/@:])", r"([/@:.-])"):  # whole components first (sk-...), then their parts
-        out = "".join("REDACTED" if (x and _looks_secret(x)) else x for x in re.split(sep, out))
+    # Each '/@:'-component is scanned whole, then for an embedded credential at every '.'/'-'
+    # boundary (run-sk-..., app-ghp_....service), then its '.'/'-' parts one by one.
+    parts = re.split(r"([/@:])", out)
+    for i, x in enumerate(parts):
+        if x and x not in "/@:" and _component_secret(x):
+            parts[i] = "REDACTED"
+    out = "".join(parts)
+    out = "".join("REDACTED" if (x and _looks_secret(x)) else x for x in re.split(r"([/@:.-])", out))
     return out[:limit] or "?"
+
+
+TMUX_SERVER_COMM = "tmux:?server"  # label() of the kernel comm "tmux: server"
+
+
+def _component_secret(comp):
+    if _looks_secret(comp):
+        return True
+    # Bounded: the first 64 boundaries, each suffix on its first 512 chars (a cut can only add
+    # redactions, never hide one).
+    for n, m in enumerate(re.finditer(r"[.-]", comp)):
+        if n >= 64:
+            break
+        if _looks_secret(comp[m.end():m.end() + 512]):
+            return True
+    return False
 
 
 def _looks_secret(tok):
@@ -346,7 +368,8 @@ def proc_info(ctx, pid, clk_tck, boot_time, page_kib, uid_names):
         "uid": uid,
         "user": uid_names.get(uid, str(uid)),
         "comm": comm,
-        "exe": exe,
+        # Only the executable's file name: the path can carry user-controlled directory names.
+        "exe": label(os.path.basename(exe.removesuffix(" (deleted)")), 64) if exe else None,
         "argv_raw": argv,
         "argv_truncated": argv_truncated,
         "rss_mib": round(rss_kib / 1024, 1),
@@ -736,7 +759,7 @@ def user_units(ctx):
                 try:
                     for u in sorted(os.listdir(wfd)):
                         if SAFE_WORD.match(u) or re.match(r"^[A-Za-z0-9@._:-]{1,120}$", u):
-                            res.append({"home": h, "target": w[:-6], "unit": u})
+                            res.append({"home": label(h), "target": label(w[:-6], 80), "unit": label(u, 120)})
                 finally:
                     os.close(wfd)
         finally:
@@ -919,7 +942,7 @@ def collect(ctx):
     sess = sessions(ctx)
     tmux = [{"pid": p["pid"], "user": p["user"], "unit": p["unit"], "origin": p["origin"],
              "socket": p["cmd"]["flags"].get("-L") or p["cmd"]["flags"].get("-S"), "start": p["start"]}
-            for p in all_procs if p["comm"].startswith("tmux")]
+            for p in all_procs if p["comm"] == TMUX_SERVER_COMM]  # servers only, not attached clients
     # Origin of each unsupervised process: walk up to its session leader or tmux server.
     leaders = {s["scope"]: s for s in sess or []}
     for p in procs:
