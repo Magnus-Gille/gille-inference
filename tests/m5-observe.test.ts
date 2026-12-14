@@ -211,7 +211,7 @@ describe("m5-observe collector", () => {
     // --host carried a secret (dropped), -a and --prompt operands are consumed unread, -m is not a .gguf
     // without a secret shape; only the typed port survives.
     expect(p.cmd).toEqual({ program: "llama-server", flags: { "--port": 80 }, script: null, argc: 12 });
-    expect(p.argv_secrets).toBeGreaterThanOrEqual(1);
+    expect(p.argv_secrets).toBeGreaterThanOrEqual(2); // --host and the token inside the -m path
     expect(JSON.stringify(snap)).not.toContain("my-alias");
     expect(snap.user_units).toEqual([{ home: "magnus", target: "default.target", unit: "real.service" }]);
     expect(snap.summary_text).toContain("M5 snapshot");
@@ -342,6 +342,50 @@ describe("m5-observe collector", () => {
     expect(byPid[1008].cmd.flags["-m"]).toBe("Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf");
     expect(byPid[1010].cmd.flags["-m"]).toBeUndefined();
     expect(snap.oom_kills[0]).toMatchObject({ pid: 66, constraint: "CONSTRAINT_NONE", unit: "session-42.scope" });
+  });
+
+  it("round 9: tokens behind many words, JWTs, path tokens, prose, escapes, watched exe, caps, listeners", () => {
+    const HEX = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6";
+    const JWT = ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"].join(".");
+    const seg = "/user.slice/user-1000.slice/user@1000.service/app.slice/";
+    proc({ pid: 1101, uid: 1000, comm: "python3", argv: ["python3", "x.py"], rssKiB: 2 * 1024 * 1024, cgroup: `${seg}app-org-team-worker-${HEX}.scope` });
+    proc({ pid: 1102, uid: 1000, comm: "node", argv: ["node", `my-app-job-run-${HEX}.js`], rssKiB: 2 * 1024 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    proc({ pid: 1103, uid: 1000, comm: "python3", argv: ["python3", "x.py"], rssKiB: 2 * 1024 * 1024, cgroup: `${seg}run-${JWT}.scope` });
+    proc({ pid: 1104, uid: 1000, comm: "curl", argv: ["curl", `https://hooks.example.org/services/${SECRET}`], rssKiB: 300 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    proc({ pid: 1105, uid: 1000, comm: "claude", argv: ["claude", "-p", "count token usage and fix basic routing"], rssKiB: 300 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    proc({ pid: 1106, uid: 1000, comm: "python3", argv: ["python3", "x.py"], rssKiB: 2 * 1024 * 1024, cgroup: `${seg}run-a\\x2fsession-42.scope` });
+    // A process that renamed itself: comm is harmless, the executable is watched.
+    proc({ pid: 1107, uid: 1000, comm: "innocent", argv: ["innocent"], rssKiB: 300 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    symlinkSync("/opt/llama/llama-server", join(root, "proc/1107/exe"));
+    for (let i = 0; i < 300; i++) put(`/home/magnus/.config/systemd/user/default.target.wants/u${i}.service`, "");
+    put("/proc/net/tcp6", ["  sl  local_address remote_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode",
+      "  0: 00000000000000000000000001000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000 0 3001 1 0 100 0 0 10 0",
+      "  1: 0000000000000000FFFF00000100007F:1F91 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000 0 3002 1 0 100 0 0 10 0",
+      "  2: 00000000000000000000000000000000:1F92 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000 0 3003 1 0 100 0 0 10 0"].join("\n") + "\n");
+    put("/proc/net/udp", ["  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
+      "  0: 00000000:14E9 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000 0 3004 2 0 0",
+      "  1: 0100007F:14EA 0200007F:0035 07 00000000:00000000 00:00000000 00000000  1000 0 3005 2 0 0"].join("\n") + "\n");
+    mkdirSync(out, { recursive: true });
+    writeFileSync(join(out, "alert-state.json"), JSON.stringify({ "bad": 5, "ok-key": { kind: "memory", text: "t" } }));
+    const snap = collect();
+    const text = allOutput();
+    for (const t of [HEX, JWT.split(".")[2], SECRET]) expect(text).not.toContain(t);
+    const byPid = Object.fromEntries(snap.processes.map((p: any) => [p.pid, p]));
+    expect(byPid[1102].cmd.script).toBeNull();
+    expect(byPid[1104].argv_secrets).toBe(1);
+    expect(byPid[1105].argv_secrets).toBe(0);
+    expect(byPid[1106].origin).not.toBe("login-session");
+    expect(byPid[1107]).toBeDefined();
+    expect(byPid[1107].exe).toBe("llama-server");
+    expect(snap.user_units.filter((u: any) => u.home === "magnus").length).toBe(256);
+    const addrs = snap.listeners.map((l: any) => `${l.proto} ${l.addr}:${l.port}`);
+    expect(addrs).toEqual(expect.arrayContaining(["tcp6 ::1:8080", "tcp6 127.0.0.1:8081", "tcp6 :::8082", "udp 0.0.0.0:5353"]));
+    expect(addrs.some((a: string) => a.includes(":5354"))).toBe(false); // connected UDP is not a service
+    // --show refuses a symlinked report.
+    rmSync(join(out, "snapshot.txt"));
+    symlinkSync(join(root, "etc/passwd"), join(out, "snapshot.txt"));
+    const show = spawnSync("python3", ["-I", COLLECT, "--out", out, "--show"], { encoding: "utf8" });
+    expect(show.status).toBe(1);
   });
 
   it("round 8: the shipped policy passes --check-policy; byte-sized GPU buffers are not KiB", () => {

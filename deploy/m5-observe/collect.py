@@ -57,23 +57,47 @@ SENSITIVE_NAME = re.compile(r"(KEY|TOKEN|SECRET|PASSW|PASSWD|AUTH|BEARER|COOKIE|
 # Known credential prefixes, matched ANYWHERE in a name or token after a non-alphanumeric boundary
 # (worker-hf_..., run_sk-..., app-ghp_....service), including this gateway's own key/token forms.
 PREFIXED_SECRET = re.compile(
-    r"(?<![A-Za-z0-9])(?:(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}"
+    r"(?<![A-Za-z])(?:(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}(?![0-9A-Z])"
-    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|gi[a-z]*_[A-Za-z0-9_-]{16,}|hs_[a-z]+_[A-Za-z0-9_-]{16,})")
-# Long opaque tokens: a run of 32+ base64url/hex characters with letters and digits, at most 3
-# '-'/'_' separators and a 12+ character alphanumeric stretch. Hyphenated names such as
-# gpt-oss-120b-mxfp4-00001-of-00003 (6 separators) are not tokens; a '.' ends a run (extensions).
-OPAQUE_RUN = re.compile(r"[A-Za-z0-9_+=-]{32,}")
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{10,})?|gi[a-z]*_[A-Za-z0-9_-]{16,}"
+    r"|hs_[a-z]+_[A-Za-z0-9_-]{16,}|tskey-[a-z]+-[A-Za-z0-9_-]{10,}|AIza[0-9A-Za-z_-]{30,})")
+# Opaque tokens. A run of base64url/hex characters is a token when (a) it holds a separator-free
+# stretch of 24+ characters with letters and digits (hyphenated model names never do: their longest
+# part is a few characters), or (b) any window of at most four '-'/'_'-separated parts is 32+
+# characters with letters, digits and a 12+ character stretch (a token with its own separators,
+# whatever words precede it).
+OPAQUE_RUN = re.compile(r"[A-Za-z0-9_+=-]{24,}")
 ALNUM_STRETCH = re.compile(r"[A-Za-z0-9+=]{12,}")
+LONG_STRETCH = re.compile(r"[A-Za-z0-9+=]{24,}")
+
+
+def _mixed(t):
+    return re.search(r"[0-9]", t) is not None and re.search(r"[A-Za-z]", t) is not None
 
 
 def _opaque(run):
-    return (len(re.findall(r"[-_]", run)) <= 3 and re.search(r"[0-9]", run) is not None
-            and re.search(r"[A-Za-z]", run) is not None and ALNUM_STRETCH.search(run) is not None)
+    run = run[:4096]
+    if any(_mixed(m.group(0)) for m in LONG_STRETCH.finditer(run)):
+        return True
+    if len(run) < 32:
+        return False
+    parts = re.split(r"[-_]", run)
+    starts, pos = [], 0
+    for x in parts:
+        starts.append(pos)
+        pos += len(x) + 1
+    for i in range(len(parts)):  # windows of up to four parts: linear in the run
+        for k in range(i, min(i + 4, len(parts))):
+            w = run[starts[i]:starts[k] + len(parts[k])]
+            if len(w) >= 32 and _mixed(w) and ALNUM_STRETCH.search(w):
+                return True
+    return False
 
 
 URL_SECRET_PARAM = re.compile(r"[?&](?:[a-z_]{0,32}key|[a-z_]{0,32}token|secret|password|auth|sig)=", re.I)
-BEARER = re.compile(r"(?:bearer|basic|token)\s+\S", re.I)
+# An auth scheme followed by a credential-shaped value (prose such as "count token usage" is not).
+BEARER = re.compile(r"(?:^|[\s:;\"'])(?:bearer\s+[A-Za-z0-9._+/=-]{8,}|basic\s+[A-Za-z0-9+/]{12,}={0,2}(?![A-Za-z0-9+/=])"
+                    r"|token\s+[A-Za-z0-9._+/=-]{16,})", re.I)
 SCHEME_TAIL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,31}$")
 USERINFO_HEAD = re.compile(r"[^/@\s]{0,256}@")
 
@@ -117,7 +141,9 @@ def label(text, limit=32, path=False):
     """A process, unit or cgroup name as a vetted label: names are user-controlled (any bytes,
     newlines). path=True keeps '/' separators (cgroup paths). Systemd's \\xNN escapes are decoded
     first, so an escaped '-' cannot hide a credential prefix."""
-    raw = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), (text or "")[:4096])
+    # A decoded '/' would split a cgroup component: it becomes '?' instead.
+    raw = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: "?" if m.group(1) in ("2f", "2F") else chr(int(m.group(1), 16)),
+                 (text or "")[:4096])
     out = re.sub(r"[^A-Za-z0-9._@:+/\\-]" if path else r"[^A-Za-z0-9._@:+-]", "?", raw)
     # A credential anywhere in a name is replaced, not published. Both passes are linear.
     out = PREFIXED_SECRET.sub("REDACTED", out)
@@ -158,7 +184,7 @@ def token_is_secret(tok):
         return True
     if BEARER.search(tok):
         return True
-    return any(x and "/" not in x and _looks_secret(x) for x in re.split(r"[\s:,;=]", tok))
+    return any(x and _looks_secret(x) for x in re.split(r"[\s:,;=/]", tok))
 
 
 def count_argv_secrets(argv, truncated=False):
@@ -392,6 +418,10 @@ def proc_info(ctx, pid, clk_tck, boot_time, page_kib, uid_names):
     }
 
 
+MAX_FDS = 16384         # per process: a runaway fd count cannot stall the collector
+MAX_DRM_FDINFO = 256
+
+
 def fd_scan(ctx, pid):
     """Socket inodes and DRM render clients of one process (needs CAP_SYS_PTRACE for others)."""
     d = ctx.p("/proc/%d" % pid)
@@ -399,8 +429,10 @@ def fd_scan(ctx, pid):
     try:
         fds = os.listdir(d + "/fd")
     except OSError:
-        return socks, None
-    for fd in fds:
+        return socks, None, False
+    capped = len(fds) > MAX_FDS
+    drm_reads = 0
+    for fd in fds[:MAX_FDS]:
         try:
             target = os.readlink("%s/fd/%s" % (d, fd))
         except OSError:
@@ -409,6 +441,10 @@ def fd_scan(ctx, pid):
             socks.add(int(target[8:-1]))
         elif target.startswith("/dev/dri/") or target == "/dev/kfd":
             gpu = True
+            if drm_reads >= MAX_DRM_FDINFO:
+                capped = True
+                continue  # dup'd DRM fds share one client; enough are read to count each client
+            drm_reads += 1
             info = read("%s/fdinfo/%s" % (d, fd), 65536) or ""
             kv = dict(re.findall(r"^([a-z0-9-]+):\s*(.*)$", info, re.M))
             cid = kv.get("drm-client-id")
@@ -418,7 +454,7 @@ def fd_scan(ctx, pid):
             gtt += _kib(kv.get("drm-memory-gtt") or kv.get("drm-resident-gtt"))
             vram += _kib(kv.get("drm-memory-vram") or kv.get("drm-resident-vram"))
     g = {"uses_gpu": gpu, "gtt_mib": round(gtt / 1024, 1), "vram_mib": round(vram / 1024, 1)} if gpu else None
-    return socks, g
+    return socks, g, capped
 
 
 def _kib(v):
@@ -443,13 +479,8 @@ def _ip4(h):
 
 def _ip6(h):
     words = [h[i:i + 8] for i in range(0, 32, 8)]
-    raw = b"".join(bytes.fromhex(w)[::-1] for w in words)
-    groups = ["%x" % int.from_bytes(raw[i:i + 2], "big") for i in range(0, 16, 2)]
-    s = ":".join(groups)
-    s = re.sub(r"(^|:)0(:0)+(:|$)", "::", s, count=1)
-    if s.startswith("::ffff:") and "." not in s:
-        return ".".join(str(x) for x in raw[12:])
-    return s
+    a = ipaddress.IPv6Address(b"".join(bytes.fromhex(w)[::-1] for w in words))
+    return str(a.ipv4_mapped) if a.ipv4_mapped is not None else str(a)
 
 
 def listeners(ctx):
@@ -865,11 +896,14 @@ def collect(ctx):
     procs = []
     watched = set(pol["watched_comms"])
     all_procs = []
+    fd_capped_pids = []
     for pid in proc_list(ctx):
         info = proc_info(ctx, pid, clk, bt, 4, uids)
         if info is None:
             continue
-        socks, gpu = fd_scan(ctx, pid)
+        socks, gpu, fd_capped = fd_scan(ctx, pid)
+        if fd_capped:
+            fd_capped_pids.append(pid)
         for s in socks:
             inode_owner.setdefault(s, []).append(pid)
         info["gpu"] = gpu
@@ -962,6 +996,10 @@ def collect(ctx):
         alerts.append({"key": "oom:%s:%s" % (e["time"], e["pid"]), "kind": "oom_kill", "severity": "critical",
                        "text": "kernel OOM killed %s pid %d (uid %d, unit %s, %d MiB anon) at %s" % (
                            e["comm"], e["pid"], e["uid"], e.get("unit"), e["anon_rss_mib"], e["time"])})
+    if fd_capped_pids:
+        alerts.append({"key": "fd-scan-capped", "kind": "observer", "severity": "warning",
+                       "text": "fd scan capped for pid %s (sockets or GPU use past the cap are not seen)"
+                       % ", ".join(str(x) for x in fd_capped_pids[:10])})
     if "_policy_error" in pol:
         alerts.append({"key": "policy-error", "kind": "observer", "severity": "warning", "text": pol["_policy_error"]})
 
