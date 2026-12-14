@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createHash, randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initDb } from "../src/db.js";
@@ -203,6 +203,120 @@ describe("INFER-518 OAuth discovery", () => {
 });
 
 describe("INFER-518 OAuth connector flow", () => {
+  it("INFER-594: host_snapshot withholds data when the grant is revoked mid-request", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hs-oauth-host-rev-"));
+    writeFileSync(join(dir, "snapshot.json"), JSON.stringify({ schema: "m5-observe/v1", generated_epoch: Math.floor(Date.now() / 1000), generated_at: "now", alerts: [{ key: "HOST-DATA" }], summary_text: "x\n" }));
+    const listed = await connect();
+    const hooks = (await import("../src/homeserver/host-snapshot.js")).hostSnapshotTestHooks;
+    let reached!: () => void;
+    const atBarrier = new Promise<void>((r) => { reached = r; });
+    let open!: () => void;
+    hooks.afterSnapshotRead = () => { reached(); return new Promise<void>((r) => { open = r; }); };
+    process.env["HOMESERVER_HOST_SNAPSHOT_DIR"] = dir;
+    process.env["HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS"] = listed.grantId;
+    try {
+      const pending = mcp(listed.access, "tools/call", { name: "host_snapshot", arguments: { view: "alerts" } });
+      await atBarrier;
+      oauth.revokeGrant(listed.grantId);
+      open();
+      const body = (await (await pending).json()) as { result: { isError: boolean; _meta?: { m5_code?: string } } };
+      expect(body.result.isError).toBe(true);
+      expect(body.result._meta?.m5_code).toBe("credential_revoked");
+      expect(JSON.stringify(body)).not.toContain("HOST-DATA");
+    } finally {
+      delete hooks.afterSnapshotRead;
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_DIR"];
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS"];
+    }
+  });
+
+  it("INFER-594: a refresh rotation mid-request retires the presented token; an inference backing key narrowed to ask keeps access", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hs-oauth-host-rot-"));
+    writeFileSync(join(dir, "snapshot.json"), JSON.stringify({ schema: "m5-observe/v1", generated_epoch: Math.floor(Date.now() / 1000), generated_at: "now", alerts: [{ key: "HOST-DATA" }], summary_text: "x\n" }));
+    const hs = await import("../src/homeserver/host-snapshot.js");
+    keystore.mintKey({ alias: "cloud-inf-host", tier: "owner", scope: "inference" }, DEFAULTS);
+    const listed = await connect("cloud-inf-host");
+    process.env["HOMESERVER_HOST_SNAPSHOT_DIR"] = dir;
+    process.env["HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS"] = listed.grantId;
+    const call = async (access: string) =>
+      ((await (await mcp(access, "tools/call", { name: "host_snapshot", arguments: { view: "alerts" } })).json()) as { result: { isError: boolean; _meta?: { m5_code?: string } } }).result;
+    try {
+      expect((await call(listed.access)).isError).toBe(false);
+      keystore.restrictKey("cloud-inf-host", { scope: "ask" });
+      expect((await call(listed.access)).isError).toBe(false);
+      let reached!: () => void;
+      const atBarrier = new Promise<void>((r) => { reached = r; });
+      let open!: () => void;
+      hs.hostSnapshotTestHooks.afterSnapshotRead = () => { reached(); return new Promise<void>((r) => { open = r; }); };
+      const pending = mcp(listed.access, "tools/call", { name: "host_snapshot", arguments: { view: "alerts" } });
+      await atBarrier;
+      const rot = await token({ grant_type: "refresh_token", refresh_token: listed.refresh, client_id: listed.clientId });
+      expect(rot.status).toBe(200);
+      delete hs.hostSnapshotTestHooks.afterSnapshotRead;
+      open();
+      const body = (await (await pending).json()) as { result: { isError: boolean; _meta?: { m5_code?: string } } };
+      expect(body.result._meta?.m5_code).toBe("credential_revoked");
+      expect(JSON.stringify(body)).not.toContain("HOST-DATA");
+      // Both slots are free again.
+      const got = [hs.acquireHostSnapshotSlot(), hs.acquireHostSnapshotSlot()];
+      expect(got.every((r) => r !== null)).toBe(true);
+      got.forEach((r) => r?.());
+    } finally {
+      delete hs.hostSnapshotTestHooks.afterSnapshotRead;
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_DIR"];
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS"];
+    }
+  });
+
+  it("INFER-594: a listed guest grant never qualifies; m5-cli sees host_snapshot only with the feature header", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hs-oauth-host-g-"));
+    writeFileSync(join(dir, "snapshot.json"), JSON.stringify({ schema: "m5-observe/v1", generated_epoch: Math.floor(Date.now() / 1000), generated_at: "now", alerts: [], summary_text: "x\n" }));
+    const guest = await connect("cloud-guest");
+    const owner = await connect();
+    process.env["HOMESERVER_HOST_SNAPSHOT_DIR"] = dir;
+    process.env["HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS"] = `${guest.grantId},${owner.grantId}`;
+    const list = async (access: string, headers: Record<string, string> = {}) => {
+      const res = await fetch(url("/mcp"), { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${access}`, ...headers },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
+      return ((await res.json()) as { result: { tools: Array<{ name: string }> } }).result.tools.map((t) => t.name);
+    };
+    try {
+      expect(await list(guest.access)).not.toContain("host_snapshot");
+      expect(await list(owner.access)).toContain("host_snapshot");
+      expect(await list(owner.access, { "user-agent": "m5-cli/1.6.0" })).not.toContain("host_snapshot");
+      expect(await list(owner.access, { "user-agent": "m5-cli/1.6.0", "x-m5-client-features": "host-snapshot" })).toContain("host_snapshot");
+    } finally {
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_DIR"];
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS"];
+    }
+  });
+
+  it("INFER-594: only a listed connector sign-in sees and calls host_snapshot", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hs-oauth-host-"));
+    writeFileSync(join(dir, "snapshot.json"), JSON.stringify({ schema: "m5-observe/v1", generated_epoch: Math.floor(Date.now() / 1000), generated_at: "now", alerts: [], summary_text: "M5 snapshot now\n" }));
+    const listed = await connect();
+    const other = await connect(); // same backing owner key, a different grant
+    process.env["HOMESERVER_HOST_SNAPSHOT_DIR"] = dir;
+    process.env["HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS"] = listed.grantId;
+    try {
+      const names = async (access: string) =>
+        ((await (await mcp(access, "tools/list")).json()) as { result: { tools: Array<{ name: string }> } }).result.tools.map((t) => t.name);
+      const call = async (access: string) =>
+        ((await (await mcp(access, "tools/call", { name: "host_snapshot", arguments: {} })).json()) as { result: { isError: boolean; content: Array<{ text: string }> } }).result;
+      expect(await names(listed.access)).toContain("host_snapshot");
+      expect(await names(other.access)).not.toContain("host_snapshot");
+      const ok = await call(listed.access);
+      expect(ok.isError).toBe(false);
+      expect(ok.content[0]!.text).toContain("M5 snapshot now");
+      const denied = await call(other.access);
+      expect(denied.isError).toBe(true);
+      expect(denied.content[0]!.text).toBe("Unknown tool 'host_snapshot'.");
+    } finally {
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_DIR"];
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS"];
+    }
+  });
+
   it("connects end to end and the token reaches MCP with the backing key's authority", async () => {
     const { access } = await connect();
     const res = await mcp(access, "tools/list");
