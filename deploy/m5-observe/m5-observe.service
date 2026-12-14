@@ -1,0 +1,54 @@
+[Unit]
+Description=Read-only M5 host observer snapshot (INFER-594)
+Documentation=file:///usr/local/libexec/m5-observe/README
+After=systemd-journald.service systemd-logind.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/m5-observe/collect.py
+# A dedicated unprivileged account (not root): the two read capabilities let it read every
+# process's /proc entries and the cron spool, the journal group lets it read kernel messages.
+# It cannot use the service manager or any privileged bus call, and writes only its state dir.
+User=m5-observe
+Group=m5-observe
+SupplementaryGroups=systemd-journal
+AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+NoNewPrivileges=yes
+StateDirectory=m5-observe
+StateDirectoryMode=0750
+UMask=0027
+ProtectSystem=strict
+# /proc is exempt from ProtectSystem: mount it read-only so CAP_SYS_PTRACE cannot be used to write
+# through procfs (e.g. /proc/<pid>/mem); reads of status, fd, fdinfo and net stay possible.
+ReadOnlyPaths=/proc
+ProtectHome=read-only
+# CAP_DAC_READ_SEARCH could read any file: hide the host's secret stores it never needs.
+InaccessiblePaths=-/etc/gille-inference -/var/lib/gille-inference -/var/lib/gille-inference-accounted
+InaccessiblePaths=-/root -/etc/shadow -/etc/gshadow -/etc/sudoers -/etc/sudoers.d -/etc/ssh
+InaccessiblePaths=-/var/lib/tailscale -/etc/cloudflared -/home/magnus/.ssh -/home/magnus/.gnupg -/home/magnus/.claude
+InaccessiblePaths=-/home/magnus/home-server-eval -/home/claude-op/.claude -/home/claude-op/.ssh -/home/claude-op/.codex
+InaccessiblePaths=-/home/magnus/.codex -/home/magnus/.config/gh -/home/magnus/.aws -/etc/claude-op -/etc/ssl/private
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+Nice=10
+IOSchedulingClass=idle
+CPUQuota=25%
+MemoryMax=256M
+TimeoutStartSec=50

@@ -1,0 +1,280 @@
+#!/bin/bash
+# Read-only M5 host observer (INFER-594). Runbook: docs/m5-observe.md.
+# Run as root, never from the worktree: first copy this script out of the accepted commit into a
+# root-owned file, then name that commit's full SHA and the checkout (see docs/m5-observe.md):
+#
+#   cd <checkout> && git checkout --detach <sha>
+#   git --no-replace-objects cat-file blob <sha>:deploy/m5-observe/install.sh | sudo tee /root/m5-observe-install.sh >/dev/null
+#   sudo bash /root/m5-observe-install.sh install <sha> "$PWD"   # install, start, verify
+#   sudo bash /root/m5-observe-install.sh verify <sha> "$PWD"    # re-run every check (no change)
+#   sudo bash /root/m5-observe-install.sh remove                 # stop and remove; keeps no snapshot
+#
+# Every installed file is taken from the commit <sha> itself (git show), never from worktree
+# bytes; the checkout's HEAD must be <sha>, and this script refuses to run unless its own bytes
+# equal <sha>'s copy. The collector runs as the dedicated system account
+# m5-observe (created here, no login, no home) with only CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE
+# for reading other processes, plus the systemd-journal group; it is not root.
+#
+# Installs (root-owned):
+#   /usr/local/libexec/m5-observe/collect.py   the collector (byte-identical to <sha>)
+#   /etc/m5-observe/policy.json                supervised units and thresholds (kept if present)
+#   /etc/systemd/system/m5-observe.{service,timer}
+#   /var/lib/m5-observe/                       snapshot.json, snapshot.txt, history.jsonl,
+#                                              alerts.jsonl; 0750 m5-observe, read-only ACL per reader
+# Readers (READERS, default "claude-op gille-gateway magnus") get read access through a POSIX ACL,
+# so claude-op keeps its single group (INFER-540). The collector never kills, stops or writes
+# anything outside /var/lib/m5-observe; it touches no gateway, model, GPU or container.
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+SVC_USER=m5-observe
+READERS=${READERS:-claude-op gille-gateway magnus}
+LIBEXEC=/usr/local/libexec/m5-observe
+ETC=/etc/m5-observe
+STATE=/var/lib/m5-observe
+UNITS=/etc/systemd/system
+cmd=${1:-}
+SHA=${2:-}
+REPO=${3:-}
+STAGE=""
+cleanup() { [ -z "$STAGE" ] || rm -rf "$STAGE"; }
+trap cleanup EXIT
+
+die() { echo "ABORT: $*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "run as root (sudo)"
+command -v setfacl >/dev/null && command -v getfacl >/dev/null || die "setfacl/getfacl missing (apt install acl)"
+[ -x /usr/bin/python3 ] || die "/usr/bin/python3 missing"
+
+read -r -a READER_LIST <<<"$READERS"   # no glob expansion
+for u in "${READER_LIST[@]}"; do [[ $u =~ ^[a-z_][a-z0-9_-]*$ ]] || die "bad reader name: $u"; done
+PROBE_FAIL=0
+# Replacement refs could make `git show <sha>:f` return bytes that are not the reviewed commit's.
+# Root reads the commit with `git cat-file blob` (never `git show`, which runs textconv drivers from
+# repository config), with global/system config ignored and no pager or replacement objects.
+git_() { GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+  GIT_CONFIG_NOSYSTEM=1 git --no-pager --no-replace-objects -c core.fsmonitor=false \
+  -c safe.directory="$REPO" -C "$REPO" "$@"; }
+# Stage the reviewed files from commit $SHA into a private directory; nothing comes from the worktree.
+stage() {
+  [[ $SHA =~ ^[0-9a-f]{40}$ ]] || die "give the accepted commit's full 40-character SHA"
+  [ -n "$REPO" ] && [ -d "$REPO" ] || die "give the checkout as the third argument"
+  REPO=$(readlink -f "$REPO")
+  # Only a checkout of root or the invoking owner: another account could forge loose objects or
+  # repository config that root would read (e.g. an agent's checkout). Checked before git runs.
+  local gd cd want
+  want=${SUDO_UID:-0}
+  [ -d "$REPO/.git" ] || die "$REPO is not a plain checkout root (worktrees are not accepted)"
+  for d in "$REPO" "$(readlink -f "$REPO/.git")"; do
+    case $(stat -c %u "$d") in 0|"$want") ;; *) die "$d belongs to another account; use your own checkout" ;; esac
+  done
+  gd=$(readlink -f "$(git_ rev-parse --absolute-git-dir)") \
+    && cd=$(readlink -f "$(git_ rev-parse --path-format=absolute --git-common-dir)") || die "$REPO is not a git checkout"
+  for d in "$REPO" "$gd" "$cd" "$cd/objects"; do
+    case $(stat -c %u "$d") in 0|"$want") ;; *) die "$d belongs to another account; use your own checkout" ;; esac
+  done
+  [ "$(git_ rev-parse HEAD)" = "$SHA" ] || die "checkout HEAD is not $SHA"
+  STAGE=$(mktemp -d /run/m5-observe-stage.XXXXXX)
+  chmod 0700 "$STAGE"
+  # The running installer must be the reviewed one, and must not run from the (user-writable) worktree.
+  git_ cat-file blob "$SHA:deploy/m5-observe/install.sh" >"$STAGE/install.sh" || die "install.sh is not in $SHA"
+  cmp -s "$STAGE/install.sh" "$SELF" || die "this installer differs from $SHA's copy; copy it out of the commit (docs/m5-observe.md)"
+  case $SELF in "$REPO"/*) die "run a root-owned copy of the installer, not the one in the checkout" ;; esac
+  [ -f "$SELF" ] && [ "$(stat -c %u "$SELF")" = 0 ] || die "$SELF is not a root-owned file"
+  (( (8#$(stat -c %a "$SELF") & 8#022) == 0 )) || die "$SELF is group- or world-writable"
+  local d; d=$(dirname "$SELF")
+  [ "$(stat -c %u "$d")" = 0 ] && (( (8#$(stat -c %a "$d") & 8#022) == 0 )) || die "$d is not a root-only directory"
+  local f
+  for f in deploy/m5-observe/collect.py deploy/m5-observe/policy.json deploy/m5-observe/m5-observe.service \
+           deploy/m5-observe/m5-observe.timer docs/m5-observe.md; do
+    git_ cat-file blob "$SHA:$f" >"$STAGE/$(basename "$f")" || die "$f is not in $SHA"
+  done
+}
+
+READER_OK=()
+for u in "${READER_LIST[@]}"; do
+  if id -u "$u" >/dev/null 2>&1; then READER_OK+=("$u"); else echo "reader $u does not exist: skipped" >&2; fi
+done
+
+# Root changes only the state directory itself (a real directory in root-owned /var/lib, which the
+# observer cannot replace). Its files belong to the observer account, which could swap one for a
+# symlink at any time, so they are adjusted as that account (runuser), never as root.
+set_acl() {
+  local spec="" dspec="" fspec="" u
+  [ -d "$STATE" ] && [ ! -L "$STATE" ] || die "$STATE is not a directory"
+  for u in "${READER_OK[@]}"; do spec+="u:$u:rx,"; dspec+="d:u:$u:r,"; fspec+="u:$u:r,"; done
+  setfacl -b "$STATE"
+  [ -z "$spec" ] || setfacl -m "${spec%,}" "$STATE"
+  [ -z "$dspec" ] || setfacl -m "${dspec}d:m::r,d:g::---,d:o::---" "$STATE"
+  # Existing files (a previous install): same readers, read only, set by the file owner.
+  as_svc find "$STATE" -maxdepth 1 -type f -exec setfacl -P -b {} + -exec chmod 0600 {} +
+  [ -z "$fspec" ] || as_svc find "$STATE" -maxdepth 1 -type f -exec setfacl -P -m "${fspec%,}" {} +
+}
+
+# Stop a previous install; abort before any file is written if a loaded unit cannot be stopped.
+quiesce() {
+  local u
+  for u in m5-observe.timer m5-observe.service; do
+    [ "$(systemctl show -p LoadState --value "$u")" = not-found ] && continue
+    if [ "$u" = m5-observe.timer ]; then
+      systemctl disable --now "$u" || die "cannot stop $u; nothing was changed"
+    else
+      systemctl stop "$u" || die "cannot stop $u; nothing was changed"
+    fi
+    ! systemctl is-active --quiet "$u" || die "$u is still active; nothing was changed"
+  done
+}
+
+# Run a command as the observer account, from / (it cannot enter the caller's directory).
+as_svc() { (cd / && runuser -u "$SVC_USER" -- "$@"); }
+
+# Run `test <op> <path>` as <user>: returns 0 (true) or 1 (false); a failing sudo aborts verify.
+probe() {
+  local rc
+  set +e; sudo -n -u "$1" /bin/sh -c 'if test "$1" "$2"; then exit 10; else exit 20; fi' _ "$2" "$3"; rc=$?; set -e
+  case $rc in 10) return 0 ;; 20) return 1 ;; *) echo "INCONCLUSIVE (sudo rc=$rc): $1 test $2 $3" >&2; PROBE_FAIL=1; return 2 ;; esac
+}
+
+# The service account must be an unprivileged system account with only its own group.
+check_account() {
+  local uid
+  uid=$(id -u "$SVC_USER" 2>/dev/null) || { echo "$SVC_USER does not exist"; return 1; }
+  [ "$uid" != 0 ] && [ "$uid" -lt 1000 ] || { echo "$SVC_USER has uid $uid (want a system uid, not 0)"; return 1; }
+  [ "$(id -nG "$SVC_USER")" = "$SVC_USER" ] \
+    || { echo "$SVC_USER has extra groups (journal access comes from the unit only)"; return 1; }
+  # `sudo -l -U` exits nonzero for an account without rights: capture, then accept only the denial.
+  local out
+  set +e; out=$(sudo -n -l -U "$SVC_USER" 2>&1); set -e
+  case $out in
+    *"is not allowed to run sudo"*) ;;
+    *) echo "$SVC_USER may have sudo rights (sudo -l -U did not deny)"; return 1 ;;
+  esac
+}
+
+# Both units must load from the files installed here, with no pending reload.
+check_units_loaded() {
+  local u fail=0
+  for u in m5-observe.service m5-observe.timer; do
+    [ "$(systemctl show -p FragmentPath --value "$u")" = "$UNITS/$u" ] || { echo "$u is not loaded from $UNITS/$u"; fail=1; }
+    [ "$(systemctl show -p NeedDaemonReload --value "$u")" = no ] || { echo "$u needs daemon-reload"; fail=1; }
+  done
+  return "$fail"
+}
+
+verify() {
+  local fail=0 u f
+  # Never execute an installed collector that is not the reviewed one.
+  cmp -s "$STAGE/collect.py" "$LIBEXEC/collect.py" || { echo "DIFFERS from $SHA: $LIBEXEC/collect.py"; return 1; }
+  for f in m5-observe.service m5-observe.timer; do cmp -s "$STAGE/$f" "$UNITS/$f" || { echo "DIFFERS from $SHA: $UNITS/$f"; fail=1; }; done
+  [ "$(systemctl show -p User --value m5-observe.service)" = "$SVC_USER" ] || { echo "service does not run as $SVC_USER"; fail=1; }
+  check_account || fail=1
+  check_units_loaded || fail=1
+  /usr/bin/python3 -I "$STAGE/collect.py" --check-policy || { echo "policy.json has invalid keys"; fail=1; }
+  [ "$(stat -c '%U:%G %a' "$LIBEXEC/collect.py")" = "root:root 755" ] || { echo "collect.py not root 0755"; fail=1; }
+  [ "$(stat -c '%U %a' "$ETC/policy.json")" = "root 644" ] || { echo "policy.json not root 0644"; fail=1; }
+  /usr/bin/python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$ETC/policy.json" || { echo "policy.json invalid"; fail=1; }
+  local dropins caps amb
+  dropins=$(systemctl show -p DropInPaths --value m5-observe.service m5-observe.timer) || { echo "systemctl show failed"; fail=1; }
+  [ -z "$(printf %s "$dropins" | tr -d '\n')" ] || { echo "drop-ins change the units: $dropins"; fail=1; }
+  systemctl is-enabled --quiet m5-observe.timer || { echo "timer not enabled"; fail=1; }
+  systemctl is-active --quiet m5-observe.timer || { echo "timer not active"; fail=1; }
+  [ "$(systemctl show -p Result --value m5-observe.service)" = success ] || { echo "last run failed: journalctl -u m5-observe"; fail=1; }
+  # The state directory itself: a real directory, observer-owned, 0750.
+  [ -d "$STATE" ] && [ ! -L "$STATE" ] || { echo "$STATE is not a directory"; return 1; }
+  [ "$(stat -c '%U:%G %a' "$STATE")" = "$SVC_USER:$SVC_USER 750" ] || { echo "$STATE not $SVC_USER:$SVC_USER 0750"; fail=1; }
+  # Its files belong to the observer, which could swap them for symlinks: read them as that
+  # account, never as root (no symlink followed, regular files only, bounded).
+  as_svc /usr/bin/python3 -I -c '
+import json, os, stat, sys, time
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+st = os.fstat(fd)
+assert stat.S_ISREG(st.st_mode) and st.st_size <= (16 << 20), "not a bounded regular file"
+age = time.time() - st.st_mtime
+assert age <= 180, "snapshot is %ds old" % age
+with os.fdopen(fd, "rb") as f:
+    s = json.loads(f.read(16 << 20))
+assert s["schema"] == "m5-observe/v1"
+print("snapshot ok:", s["generated_at"], len(s["processes"]), "processes,", len(s["alerts"]), "alerts")
+' "$STATE/snapshot.json" || { echo "snapshot missing, stale or unreadable"; fail=1; }
+  # Readers may read every file and write none; nobody may read anything. Each probe must give a
+  # definite answer: a failing sudo is inconclusive and fails the check.
+  local names
+  # Temp files of a run in progress (the timer keeps running) come and go: not checked.
+  names=$(as_svc find "$STATE" -maxdepth 1 -mindepth 1 ! -name '*.tmp' -printf '%f\n') || { echo "cannot list $STATE"; fail=1; }
+  for f in snapshot.json snapshot.txt history.jsonl alert-state.json; do
+    grep -qxF "$f" <<<"$names" || { echo "missing $STATE/$f"; fail=1; }
+  done
+  for u in "${READER_OK[@]}"; do
+    probe "$u" -w "$STATE" && { echo "$u can write $STATE"; fail=1; }
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      probe "$u" -r "$STATE/$f" || { echo "$u cannot read $f"; fail=1; }
+      probe "$u" -w "$STATE/$f" && { echo "$u can write $f"; fail=1; }
+    done <<<"$names"
+  done
+  probe nobody -x "$STATE" && { echo "nobody can enter $STATE"; fail=1; }
+  probe nobody -r "$STATE/snapshot.json" && { echo "nobody can read the snapshot"; fail=1; }
+  # The unit's capabilities: exactly the two read capabilities, nothing else.
+  caps=$(systemctl show -p CapabilityBoundingSet --value m5-observe.service) || { echo "systemctl show failed"; fail=1; }
+  amb=$(systemctl show -p AmbientCapabilities --value m5-observe.service) || { echo "systemctl show failed"; fail=1; }
+  [ "$(tr ' ' '\n' <<<"$caps" | sort | xargs)" = "cap_dac_read_search cap_sys_ptrace" ] || { echo "unit bounding set is not exactly the two read caps: $caps"; fail=1; }
+  [ "$(tr ' ' '\n' <<<"$amb" | sort | xargs)" = "cap_dac_read_search cap_sys_ptrace" ] || { echo "unit ambient set is not exactly the two read caps: $amb"; fail=1; }
+  [ "$fail" = 0 ] && [ "$PROBE_FAIL" = 0 ] || return 1
+  echo "verify OK"
+}
+
+case $cmd in
+  install)
+    stage
+    # Static preconditions before anything changes: a policy the collector would ignore is refused.
+    if [ -e "$ETC/policy.json" ]; then
+      /usr/bin/python3 -I "$STAGE/collect.py" --root "" --check-policy \
+        || die "existing $ETC/policy.json has invalid keys; fix it first"
+    fi
+    # Quiesce a previous install: no timer tick or queued start may run the unit while its files and
+    # drop-ins are replaced and before they are validated below.
+    quiesce
+    if ! id -u "$SVC_USER" >/dev/null 2>&1; then
+      useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$SVC_USER"
+    fi
+    check_account || die "service account check failed; nothing was started"
+    install -d -o root -g root -m 0755 "$LIBEXEC" "$ETC"
+    install -o root -g root -m 0755 "$STAGE/collect.py" "$LIBEXEC/collect.py"
+    install -o root -g root -m 0644 "$STAGE/m5-observe.md" "$LIBEXEC/README"
+    if [ -e "$ETC/policy.json" ]; then
+      cmp -s "$STAGE/policy.json" "$ETC/policy.json" || echo "keeping existing $ETC/policy.json (differs from $SHA)"
+    else
+      install -o root -g root -m 0644 "$STAGE/policy.json" "$ETC/policy.json"
+    fi
+    install -o root -g root -m 0644 "$STAGE/m5-observe.service" "$UNITS/m5-observe.service"
+    install -o root -g root -m 0644 "$STAGE/m5-observe.timer" "$UNITS/m5-observe.timer"
+    [ ! -L "$STATE" ] || die "$STATE is a symlink"
+    install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$STATE"
+    set_acl   # default ACL before the first collection, so new files get it
+    systemctl daemon-reload
+    # A drop-in could replace ExecStart or weaken the sandbox: refuse before anything runs.
+    for u in m5-observe.service m5-observe.timer; do
+      d=$(systemctl show -p DropInPaths --value "$u")
+      [ -z "$d" ] || die "$u has drop-ins ($d); the timer stays disabled and nothing was started"
+    done
+    check_units_loaded || die "units not loaded from $UNITS; the timer stays disabled and nothing was started"
+    systemctl start m5-observe.service || { echo "first run failed: journalctl -u m5-observe" >&2; exit 1; }
+    systemctl enable --now m5-observe.timer
+    if ! verify; then
+      systemctl disable --now m5-observe.timer || true
+      systemctl stop m5-observe.service || true
+      die "verify failed; the timer was disabled again"
+    fi
+    echo "== First snapshot:"
+    as_svc /usr/bin/python3 -I "$LIBEXEC/collect.py" --show | sed -n '1,40p'   # as the owner of the files
+    ;;
+  verify) stage; verify || die "verify failed" ;;
+  remove)
+    systemctl disable --now m5-observe.timer 2>/dev/null || true
+    systemctl stop m5-observe.service 2>/dev/null || true
+    rm -f "$UNITS/m5-observe.service" "$UNITS/m5-observe.timer"
+    systemctl daemon-reload
+    rm -rf "$LIBEXEC" "$STATE"
+    echo "removed (kept $ETC/policy.json and the $SVC_USER account; userdel $SVC_USER to drop it)"
+    ;;
+  *) echo "usage: sudo bash $0 install <sha> <checkout>|verify <sha> <checkout>|remove" >&2; exit 2 ;;
+esac
