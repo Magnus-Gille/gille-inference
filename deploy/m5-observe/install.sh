@@ -73,15 +73,33 @@ readers() { for u in $READERS; do
   if id -u "$u" >/dev/null 2>&1; then echo "$u"; else echo "reader $u does not exist: skipped" >&2; fi
 done; }
 
+# Root changes only the state directory itself (a real directory in root-owned /var/lib, which the
+# observer cannot replace). Its files belong to the observer account, which could swap one for a
+# symlink at any time, so they are adjusted as that account (runuser), never as root.
 set_acl() {
-  local spec="" dspec="" u
-  for u in $(readers); do spec+="u:$u:rx,"; dspec+="d:u:$u:r,"; done
+  local spec="" dspec="" fspec="" u
+  [ -d "$STATE" ] && [ ! -L "$STATE" ] || die "$STATE is not a directory"
+  for u in $(readers); do spec+="u:$u:rx,"; dspec+="d:u:$u:r,"; fspec+="u:$u:r,"; done
   setfacl -b "$STATE"
   [ -z "$spec" ] || setfacl -m "${spec%,}" "$STATE"
   [ -z "$dspec" ] || setfacl -m "${dspec}d:m::r,d:g::---,d:o::---" "$STATE"
-  # Existing files: same readers, read only.
-  find "$STATE" -maxdepth 1 -type f -exec setfacl -b {} + -exec chmod 0640 {} +
-  for u in $(readers); do find "$STATE" -maxdepth 1 -type f -exec setfacl -m "u:$u:r" {} +; done
+  # Existing files (a previous install): same readers, read only, set by the file owner.
+  runuser -u "$SVC_USER" -- find "$STATE" -maxdepth 1 -type f -exec setfacl -P -b {} + -exec chmod 0640 {} +
+  [ -z "$fspec" ] || runuser -u "$SVC_USER" -- find "$STATE" -maxdepth 1 -type f -exec setfacl -P -m "${fspec%,}" {} +
+}
+
+# Stop a previous install; abort before any file is written if a loaded unit cannot be stopped.
+quiesce() {
+  local u
+  for u in m5-observe.timer m5-observe.service; do
+    [ "$(systemctl show -p LoadState --value "$u")" = not-found ] && continue
+    if [ "$u" = m5-observe.timer ]; then
+      systemctl disable --now "$u" || die "cannot stop $u; nothing was changed"
+    else
+      systemctl stop "$u" || die "cannot stop $u; nothing was changed"
+    fi
+    ! systemctl is-active --quiet "$u" || die "$u is still active; nothing was changed"
+  done
 }
 
 # The service account must be an unprivileged system account with only its own group.
@@ -161,8 +179,7 @@ case $cmd in
     fi
     # Quiesce a previous install: no timer tick or queued start may run the unit while its files and
     # drop-ins are replaced and before they are validated below.
-    systemctl disable --now m5-observe.timer 2>/dev/null || true
-    systemctl stop m5-observe.service 2>/dev/null || true
+    quiesce
     if ! id -u "$SVC_USER" >/dev/null 2>&1; then
       useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$SVC_USER"
     fi
@@ -177,9 +194,9 @@ case $cmd in
     fi
     install -o root -g root -m 0644 "$STAGE/m5-observe.service" "$UNITS/m5-observe.service"
     install -o root -g root -m 0644 "$STAGE/m5-observe.timer" "$UNITS/m5-observe.timer"
+    [ ! -L "$STATE" ] || die "$STATE is a symlink"
     install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$STATE"
-    chown -R "$SVC_USER:$SVC_USER" "$STATE"
-    set_acl
+    set_acl   # default ACL before the first collection, so new files get it
     systemctl daemon-reload
     # A drop-in could replace ExecStart or weaken the sandbox: refuse before anything runs.
     for u in m5-observe.service m5-observe.timer; do
@@ -188,7 +205,6 @@ case $cmd in
     done
     check_units_loaded || die "units not loaded from $UNITS; the timer stays disabled and nothing was started"
     systemctl start m5-observe.service || { echo "first run failed: journalctl -u m5-observe" >&2; exit 1; }
-    set_acl   # files from the first run
     systemctl enable --now m5-observe.timer
     if ! verify; then
       systemctl disable --now m5-observe.timer || true

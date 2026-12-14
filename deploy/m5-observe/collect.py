@@ -200,10 +200,21 @@ OPAQUE_OPTS = {"-p", "--prompt", "-sys", "--system-prompt", "-f", "--file", "--a
                "-a", "--alias", "--chat-template", "--chat-template-file", "--grammar", "--grammar-file",
                "-j", "--json-schema", "--hf-token", "-hft", "-hf", "--hf-repo", "-hff", "--hf-file",
                "--lora", "--ssl-key-file", "--ssl-cert-file", "--path", "--api-prefix", "-mu", "--model-url"}
+# Options of the llama.cpp family that take no operand: the next token is read as a flag again.
+NO_OPERAND_OPTS = {"--embedding", "--embeddings", "--reranking", "--rerank", "--metrics", "--slots",
+                   "--props", "--jinja", "--no-jinja", "-cb", "--cont-batching", "-nocb", "--no-cont-batching",
+                   "--no-mmap", "--mlock", "--no-warmup", "--no-webui", "--verbose", "-v", "--log-disable",
+                   "--check-tensors", "--no-kv-offload", "-nkvo", "--pooling-mean"}
 SCRIPT_RUNNERS = re.compile(r"^(node|deno|bun|tsx|python[0-9.]*|perl|ruby|bash|sh)$")
 SAFE_WORD = re.compile(r"^[A-Za-z0-9._+-]{1,80}$")
 MODEL_FILE = re.compile(r"^[A-Za-z0-9._+-]{1,120}\.gguf$")
 SOCKET_NAME = re.compile(r"^[a-z0-9_-]{1,32}$")
+
+
+def safe_name(b):
+    """A base name that may be published: plain characters, and no credential anywhere in it
+    (also after a prefix such as worker-<token>.js)."""
+    return bool(SAFE_WORD.match(b)) and not token_is_secret(b) and not _component_secret(b)
 
 
 def _typed(kind, val):
@@ -220,9 +231,9 @@ def _typed(kind, val):
             return None
     if kind == "model":
         b = os.path.basename(val)
-        return b if MODEL_FILE.match(b) and not _looks_secret(b[:-5]) else None
+        return b if MODEL_FILE.match(b) and not _looks_secret(b[:-5]) and not _component_secret(b) else None
     if kind == "socket":
-        return val if SOCKET_NAME.match(val) and not _looks_secret(val) else None
+        return val if SOCKET_NAME.match(val) and safe_name(val) else None
     return None
 
 
@@ -253,6 +264,10 @@ def summarize_argv(comm, argv):
                 prev_unknown_option = False
                 continue
             kind = allow.get(name)
+            if kind is None and key != "tmux" and name in NO_OPERAND_OPTS and not eq:
+                prev_unknown_option = False
+                i += 1
+                continue
             if kind is None:
                 # Unknown option: if it takes an operand, the next token is that operand.
                 prev_unknown_option = not eq
@@ -277,9 +292,9 @@ def summarize_argv(comm, argv):
         nxt = argv[1]
         b = os.path.basename(nxt)
         if (not nxt.startswith("-") and re.search(r"\.(py|js|mjs|cjs|ts|sh|pl|rb)$", b)
-                and SAFE_WORD.match(b) and not token_is_secret(b)):
+                and safe_name(b)):
             script = b
-    return {"program": prog if SAFE_WORD.match(prog) and not token_is_secret(prog) else "?",
+    return {"program": prog if safe_name(prog) else "?",
             "flags": flags, "script": script, "argc": len(argv)}
 
 
@@ -679,10 +694,10 @@ def cron_program(command):
             if INTERPRETERS.match(base):
                 nxt = toks[i + 1] if i + 1 < len(toks) else ""
                 nb = os.path.basename(nxt)
-                if nxt and not nxt.startswith("-") and SAFE_WORD.match(nb) and not token_is_secret(nb):
+                if nxt and not nxt.startswith("-") and safe_name(nb):
                     return nb
                 return base
-            return base if SAFE_WORD.match(base) and not token_is_secret(base) else None
+            return base if safe_name(base) else None
         return None
     return None
 
@@ -794,8 +809,12 @@ POLICY_BOUNDS = {"heavy_rss_mib": (64, 1 << 20), "watched_rss_mib": (16, 1 << 20
 def load_policy(ctx):
     """Defaults, overridden key by key by valid entries of policy.json; invalid entries are reported."""
     pol = dict(DEFAULT_POLICY)
-    text = read(ctx.p("/etc/m5-observe/policy.json"))
-    if not text:
+    path = ctx.p("/etc/m5-observe/policy.json")
+    if not os.path.lexists(path):
+        return pol  # defaults only when no policy file exists at all
+    text = read(path)
+    if text is None or not text.strip():
+        pol["_policy_error"] = "policy.json exists but is empty or unreadable; defaults used"
         return pol
     try:
         given = json.loads(text)
@@ -1101,7 +1120,11 @@ def _append_capped(path, lines, cap):
     the file reaches the read limit, so neither bound can be outgrown."""
     old_text, size = _read_tail(path, LOG_READ_LIMIT)
     old = old_text.splitlines()
-    if not old or len(old) + len(lines) > cap * 1.1 or size >= LOG_READ_LIMIT:
+    # An interrupted append leaves a partial last record: drop it and rewrite, never append to it.
+    torn = bool(old_text) and not old_text.endswith("\n")
+    if torn:
+        old = old[:-1]
+    if torn or not old or len(old) + len(lines) > cap * 1.1 or size >= LOG_READ_LIMIT:
         write_atomic(path, "\n".join((old + lines)[-cap:]) + "\n")
     else:
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
