@@ -40,12 +40,13 @@ ACCT=hermes-voice
 BUILD_ACCT=hermes-voice-build
 UNIT=hermes-voice
 UNIT_FILE=/etc/systemd/system/$UNIT.service
+GUARD=$UNIT-guard
+GUARD_FILE=/etc/systemd/system/$GUARD.service
 ETC=/etc/hermes-voice
 SECRETS=$ETC/secrets.env
 HANDOVER=$ETC/handover/client.env
 OPT=/opt/hermes-voice
 RELEASE=$OPT/$HERMES_COMMIT
-CURRENT=$OPT/current
 STATE=/var/lib/hermes-voice
 HOME_DIR=$STATE/home
 IMAGE=/var/lib/hermes-voice.img
@@ -62,7 +63,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 
 die() { echo "ABORT: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null || die "$1 missing"; }
-for c in nft systemctl systemd-run setpriv setfacl getfacl tailscale python3 git curl sha256sum mkfs.ext4 ss findmnt flock; do need "$c"; done
+for c in nft systemctl systemd-run setpriv setfacl getfacl tailscale python3 git curl sha256sum mkfs.ext4 ss findmnt flock numfmt sudo sshd fallocate pgrep; do need "$c"; done
 
 TS_IP=$(tailscale ip -4 2>/dev/null | head -n1 || true)
 [[ $TS_IP =~ ^100\.([0-9]{1,3})\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || die "no Tailscale IPv4"
@@ -87,6 +88,7 @@ check_clients() {
       && [ "${BASH_REMATCH[2]}" -le 255 ] && [ "${BASH_REMATCH[3]}" -le 255 ] || die "client $ip is not a tailnet (100.64.0.0/10) IPv4 address"
     [ "$ip" != "$TS_IP" ] || die "client $ip is the M5 itself"
   done
+  CLIENT_IPS=$(printf '%s\n' $CLIENT_IPS | sort -u | xargs)
 }
 
 preflight() {
@@ -120,11 +122,11 @@ fi
 
 if [ "$ACTION" = remove ]; then
   # Stops the agent at once. Keys, data and the account stay until the owner deletes them (README).
-  systemctl disable --now "$UNIT" 2>/dev/null || true
+  systemctl disable --now "$UNIT" "$GUARD" 2>/dev/null || true
   ! systemctl is-active --quiet "$UNIT" || die "$UNIT still active"
   nft delete table inet $TABLE 2>/dev/null || true
   nft delete table inet ${TABLE}_in 2>/dev/null || true
-  rm -f "$UNIT_FILE"; systemctl daemon-reload
+  rm -f "$UNIT_FILE" "$GUARD_FILE"; systemctl daemon-reload
   echo "== $UNIT stopped and removed. Revoke its keys (README \"Remove\") to cut gateway access too."
   exit 0
 fi
@@ -150,6 +152,8 @@ verify() {
   want NoNewPrivileges yes; want PrivateDevices yes; want ProtectHome yes; want ProtectSystem strict
   [ -n "$(systemctl show -p IPAddressDeny --value "$UNIT")" ] || { echo "FAIL: IPAddressDeny not applied"; fail=1; }
   [ -z "$(systemctl show -p DropInPaths --value "$UNIT")" ] || { echo "FAIL: $UNIT has drop-ins"; fail=1; }
+  systemctl is-active --quiet "$GUARD" || { echo "FAIL: $GUARD not active"; fail=1; }
+  want BindsTo "$GUARD.service"
   # Nothing of the account runs outside the unit.
   local pid
   for pid in $(pgrep -u "$uidn" || true); do
@@ -183,6 +187,15 @@ verify() {
   enabled=$(curl -fsS --max-time 10 -H @<(printf 'Authorization: Bearer %s\n' "$key") "http://$TS_IP:$PORT/v1/toolsets" \
     | python3 -I -c 'import json,sys; print(",".join(sorted(t["name"] for t in json.load(sys.stdin)["data"] if t.get("enabled"))))' || echo "?")
   [ "$enabled" = memory ] || { echo "FAIL: enabled toolsets '$enabled', want 'memory'"; fail=1; }
+  # Only the launcher's allow-listed routes exist (no runs, jobs, sessions, artifacts, ingress).
+  local route
+  for route in "POST /v1/runs" "GET /api/jobs" "POST /api/jobs" "GET /api/sessions" "POST /v1/responses" "POST /v1/artifacts/upload" "POST /p/x/y"; do
+    # shellcheck disable=SC2086
+    set -- $route
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X "$1" -H @<(printf 'Authorization: Bearer %s\n' "$key") \
+      -H 'content-type: application/json' -d '{}' "http://$TS_IP:$PORT$2" || true)
+    [ "$code" = 404 ] || { echo "FAIL: $route answered $code, want 404"; fail=1; }
+  done
   # The config the agent sees is the read-only root copy.
   setpriv --reuid="$uidn" --regid="$(id -g "$ACCT")" --clear-groups -- test -w "$ETC/config.yaml" && { echo "FAIL: config writable by $ACCT"; fail=1; }
   [ "$fail" = 0 ] || return 1
@@ -196,8 +209,8 @@ check_clients
 preflight
 exec 8>/run/lock/hermes-voice-install.lock
 flock -n 8 || die "another install is running"
-trap 'echo "aborting: stopping $UNIT"; systemctl disable --now "$UNIT" 2>/dev/null || true' EXIT
-systemctl disable --now "$UNIT" 2>/dev/null || true
+trap 'echo "aborting: stopping $UNIT"; systemctl disable --now "$UNIT" "$GUARD" 2>/dev/null || true' EXIT
+systemctl disable --now "$UNIT" "$GUARD" 2>/dev/null || true
 
 echo "== 1. Accounts"
 if ! id "$ACCT" >/dev/null 2>&1; then
@@ -265,7 +278,9 @@ echo "state OK ($(df -h --output=size "$STATE" | tail -n1 | tr -d ' '))"
 
 echo "== 3. Build Hermes $HERMES_COMMIT (as $BUILD_ACCT, then owned by root)"
 if [ ! -x "$RELEASE/venv/bin/hermes" ]; then
-  rm -rf "$RELEASE"
+  # Built at its final path (venvs are not relocatable) while the unit is stopped; .complete marks
+  # a finished build, and a tree without it is deleted and rebuilt.
+  rm -rf "$RELEASE" "$RELEASE.build"
   install -d -m 0755 "$OPT"
   install -d -o "$BUILD_ACCT" -g "$BUILD_ACCT" -m 0755 "$RELEASE"
   install -m 0644 "$HERE"/requirements/{hermes,piper,build}.txt "$RELEASE/"
@@ -292,15 +307,21 @@ if [ ! -x "$RELEASE/venv/bin/hermes" ]; then
       printf "%s  voices/sv-se-nst-medium.onnx\n%s  voices/sv-se-nst-medium.onnx.json\n" "$6" "$7" | sha256sum -c --quiet
     ' "$RELEASE" "$HERMES_REPO" "$HERMES_COMMIT" "$PY" "$VOICE_URL" "$VOICE_TGZ_SHA256" "$VOICE_ONNX_SHA256" "$VOICE_JSON_SHA256" \
     || { rm -rf "$RELEASE"; die "build failed"; }
-  chown -R root:root "$RELEASE"; chmod -R go-w "$RELEASE"
+  touch "$RELEASE/.complete"
 fi
-"$RELEASE/venv/bin/python" -I -c 'import piper, aiohttp' || die "release incomplete"
-ln -sfn "$RELEASE" "$CURRENT.new" && mv -T "$CURRENT.new" "$CURRENT"
-echo "release OK ($("$RELEASE/venv/bin/hermes" --version 2>/dev/null | head -n1))"
+[ -f "$RELEASE/.complete" ] || { rm -rf "$RELEASE"; die "incomplete release removed; run install again"; }
+# Always (an interrupted earlier run may have stopped between build and chown).
+chown -R root:root "$RELEASE"; chmod -R go-w "$RELEASE"
+# Upstream code never runs as root: the smoke test runs as nobody, without network.
+systemd-run --wait --pipe --collect --quiet --uid=65534 --gid=65534 -p IPAddressDeny=any -p ProtectSystem=strict \
+  -p PrivateTmp=yes -E HOME=/nonexistent "$RELEASE/venv/bin/python" -I -c 'import piper, aiohttp, gateway.platforms.api_server' \
+  || die "release incomplete"
+echo "release OK ($RELEASE)"
 
 echo "== 4. Config and keys"
 install -d -m 0755 "$ETC"; install -d -m 0700 "$ETC/handover"
-sed "s#@GATEWAY_URL@#$GATEWAY_URL#g" "$HERE/config.yaml" > "$ETC/config.yaml.new"
+install -m 0644 "$HERE/launch.py" "$ETC/launch.py"
+sed -e "s#@GATEWAY_URL@#$GATEWAY_URL#g" -e "s#@RELEASE@#$RELEASE#g" "$HERE/config.yaml" > "$ETC/config.yaml.new"
 chmod 0644 "$ETC/config.yaml.new"; mv "$ETC/config.yaml.new" "$ETC/config.yaml"
 if [ ! -f "$SECRETS" ]; then
   stamp=$(date -u +%Y%m%d%H%M)
@@ -377,16 +398,49 @@ table inet ${TABLE}_in {
 }
 NFTIN
 CHK
-chmod 0755 "$ETC/check.sh"; chmod 0644 "$ETC/egress.nft"
+cat > "$ETC/guard.sh" <<GRD
+#!/bin/bash
+# Kills $UNIT as soon as its egress or inbound rules are gone (an nftables flush or reload while it
+# runs); the unit's restart then reloads and re-proves them in check.sh (INFER-613).
+sleep 3
+while :; do
+  if systemctl is-active --quiet $UNIT.service; then
+    ok=1
+    /usr/sbin/nft list chain inet $TABLE out 2>/dev/null | grep -Eq 'meta skuid ("$ACCT"|$UID_N) reject\$' || ok=0
+    /usr/sbin/nft list chain inet ${TABLE}_in in 2>/dev/null | grep -q 'socket cgroupv2 level 2 .* drop' || ok=0
+    if [ \$ok = 0 ]; then
+      echo "rules for $UNIT missing: killing it"
+      systemctl kill --signal=SIGKILL $UNIT.service || true
+    fi
+  fi
+  sleep 1
+done
+GRD
+chmod 0755 "$ETC/check.sh" "$ETC/guard.sh"; chmod 0644 "$ETC/egress.nft"
 nft -f "$ETC/egress.nft"
 
 echo "== 6. Unit"
 ALLOW_IPS="$TS_IP/32"; for ip in $CLIENT_IPS; do ALLOW_IPS+=" $ip/32"; done
+cat > "$GUARD_FILE" <<GUNIT
+[Unit]
+Description=Rule guard for $UNIT (INFER-613)
+PartOf=$UNIT.service
+[Service]
+Type=simple
+ExecStart=$ETC/guard.sh
+Restart=always
+RestartSec=1
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+GUNIT
 cat > "$UNIT_FILE" <<UNIT
 [Unit]
 Description=Hermes Agent for gille-voice, API server only (INFER-613)
-After=network-online.target tailscaled.service
+After=network-online.target tailscaled.service $GUARD.service
 Wants=network-online.target
+BindsTo=$GUARD.service
 RequiresMountsFor=$STATE
 [Service]
 Type=simple
@@ -397,13 +451,16 @@ Environment=HOME=$HOME_DIR HERMES_HOME=$HOME_DIR
 Environment=API_SERVER_ENABLED=true API_SERVER_HOST=$TS_IP API_SERVER_PORT=$PORT
 EnvironmentFile=$SECRETS
 ExecStartPre=+$ETC/check.sh
-ExecStart=$CURRENT/venv/bin/hermes gateway run
-BindReadOnlyPaths=$ETC/config.yaml:$HOME_DIR/config.yaml
+ExecStart=$RELEASE/venv/bin/python -I $ETC/launch.py
 ProtectSystem=strict
-ReadWritePaths=$HOME_DIR
 ProtectHome=yes
-InaccessiblePaths=-/run/tailscale -/etc/gille-inference -/var/lib/gille-inference -/var/lib/gille-inference-accounted -/var/lib/m5-observe -/etc/claude-op -$ETC/handover -$IMAGE
-PrivateTmp=yes
+# Allow-list for the data trees: everything under /var/lib, /opt, /srv, /mnt and /media is hidden
+# except the release (read-only) and the agent's own state; /tmp is small and RAM-backed.
+TemporaryFileSystem=/var/lib:ro /opt:ro /srv:ro /mnt:ro /media:ro /tmp:size=256M,mode=1777 /var/tmp:size=64M,mode=1777
+BindReadOnlyPaths=$RELEASE $ETC/config.yaml:$HOME_DIR/config.yaml
+BindPaths=$HOME_DIR
+ReadWritePaths=$HOME_DIR
+InaccessiblePaths=-/run/tailscale -/etc/gille-inference -/etc/claude-op -$ETC/handover
 PrivateDevices=yes
 ProtectProc=invisible
 ProtectKernelTunables=yes
@@ -440,6 +497,7 @@ RestartSec=15
 WantedBy=multi-user.target
 UNIT
 chmod 0644 "$UNIT_FILE"
+chmod 0644 "$GUARD_FILE"
 systemctl daemon-reload
 systemctl start "$UNIT"
 for _ in $(seq 1 30); do

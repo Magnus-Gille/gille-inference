@@ -1,8 +1,9 @@
 # Hermes Agent configuration for gille-voice on the M5 (INFER-613). Installed root-owned at
 # /etc/hermes-voice/config.yaml and bind-mounted READ-ONLY over $HERMES_HOME/config.yaml, so neither
 # the agent nor a client can turn tools back on. install.sh replaces @GATEWAY_URL@ with
-# http://<tailnet-ip>:8080/v1. No secrets here: the gateway key and API_SERVER_KEY come from
-# /etc/hermes-voice/secrets.env (root 0600), read by systemd before it drops privileges.
+# http://<tailnet-ip>:8080/v1 and @RELEASE@ with the pinned release directory. No secrets here: the
+# gateway key and API_SERVER_KEY come from /etc/hermes-voice/secrets.env (root 0600), read by
+# systemd before it drops privileges.
 
 model:
   provider: custom                 # any OpenAI-compatible endpoint: the M5 gateway, never a backend
@@ -15,6 +16,9 @@ toolsets: []
 platform_toolsets:
   api_server: [memory]
   cli: [memory]
+  cron: [memory]                   # the jobs API is not served (launch.py); belt and braces
+plugins:
+  enabled: []                      # no plugin loads, bundled or from $HERMES_HOME/plugins
 agent:
   disabled_toolsets: [terminal, file, code_execution, browser, web, delegation, cronjob, messaging,
                       image_gen, video, vision, tts, skills, homeassistant, computer_use, mcp]
@@ -29,4 +33,4 @@ stt:
 tts:
   provider: piper                  # local CPU synthesis; edge (Microsoft cloud) is not installed
   piper:
-    voice: /opt/hermes-voice/current/voices/sv-se-nst-medium.onnx
+    voice: "@RELEASE@/voices/sv-se-nst-medium.onnx"

@@ -10,14 +10,14 @@ narrow, capped sandbox and a scoped guest key, never a general account on the bo
 | Part | Value |
 |---|---|
 | Account | `hermes-voice` (system, `/usr/sbin/nologin`, locked password, no groups, no sudo, no cron, no linger, sshd `DenyUsers`, tailscaled LocalAPI denied by ACL, login slice capped) |
-| Unit | `hermes-voice.service`: `hermes gateway run` with **only** the OpenAI-compatible API server enabled |
-| Listener | `<tailnet-ip>:8642`, Bearer `API_SERVER_KEY`; new connections only from `CLIENT_IPS` and the M5's own tailnet address (cgroup BPF + `socket cgroupv2` nft rule) |
-| Egress | only `<tailnet-ip>:8080` (the gateway): `IPAddressDeny=any` with the tailnet IP and the clients allowed, plus a UID nftables rule that admits only replies and new TCP to the gateway port. Both are proven before every start (`/etc/hermes-voice/check.sh`); the BPF probe must fail with EPERM |
+| Unit | `hermes-voice.service`: `hermes gateway run` through `launch.py`, with **only** the OpenAI-compatible API server enabled, narrowed to `POST /v1/chat/completions`, `GET /v1/models`, `GET /v1/toolsets` and health. Every other upstream route (`/v1/runs`, `/api/jobs`, sessions, responses, artifacts, browser control, `/p/<profile>/` ingress) is a 404; per-request provider/model choices are ignored; `$HERMES_HOME/.env` is not loaded |
+| Listener | `<tailnet-ip>:8642`, Bearer `API_SERVER_KEY`; new connections only from `CLIENT_IPS` and the M5's own tailnet address (cgroup BPF + `socket cgroupv2` nft rule). The latter means any local account on the M5 can connect too; it still needs the key |
+| Egress | only `<tailnet-ip>:8080` (the gateway): `IPAddressDeny=any` with the tailnet IP and the clients allowed, plus a UID nftables rule that admits only replies and new TCP to the gateway port. Both are proven before every start (`/etc/hermes-voice/check.sh`); the BPF probe must fail with EPERM. `hermes-voice-guard.service` kills the unit within a second if an nftables flush removes its rules; the restart reloads and re-proves them |
 | Gateway key | guest, `scope=inference`, models `qwen4-35b-a3b,whisper-1`, 90 days. Guest traffic is content-blind (no owner content log) |
 | Tools | `toolsets: []`, API-server toolset `[memory]`; terminal, file, code execution, browser, web, delegation, cron, skills, MCP disabled. `/etc/hermes-voice/config.yaml` is root-owned and bind-mounted read-only over `$HERMES_HOME/config.yaml` |
-| Disk | 2 GiB ext4 image `/var/lib/hermes-voice.img` mounted `nosuid,nodev,noexec` at `/var/lib/hermes-voice`; the agent's only writable path (`ProtectSystem=strict`, `ProtectHome=yes`) |
+| Disk | 2 GiB ext4 image `/var/lib/hermes-voice.img` mounted `nosuid,nodev,noexec` at `/var/lib/hermes-voice`; the agent's only persistent writable path (`ProtectSystem=strict`, `ProtectHome=yes`). `/tmp` (256 MiB) and `/var/tmp` (64 MiB) are RAM-backed and counted in the memory cap. `/var/lib`, `/opt`, `/srv`, `/mnt` and `/media` are empty in the unit except the release (read-only) and the state |
 | Code | Hermes `f97608f` (tag `v2026.9.24`), dependencies hash-locked from upstream `uv.lock` (`requirements/`), editable install of a root-owned source tree under `/opt/hermes-voice/<commit>` (upstream refuses wheel builds). Built by the separate locked account `hermes-voice-build` with network, then owned by root |
-| TTS | Piper 1.8.0 (CPU) with `sv-se-nst-medium` (CC0, KBLab/NST), pinned by SHA-256; `tts.provider: piper`. `edge-tts` is not installed, so nothing goes to Microsoft's cloud |
+| TTS | Piper 1.8.0 (CPU) with `sv-se-nst-medium` (CC0, KBLab/NST), pinned by SHA-256; `tts.provider: piper`. `edge-tts` is not installed, so nothing goes to Microsoft's cloud. With the chat-only surface nothing on the server speaks to the client yet: the client runs Piper itself (below) |
 | Caps | `MemoryHigh=3G`, `MemoryMax=4G`, no swap, `CPUQuota=400%`, `TasksMax=256`, `OOMScoreAdjust=800` |
 
 No GPU, model, backend, gateway code or other project's files are touched. The only gateway change
@@ -34,8 +34,11 @@ Read in upstream source (2026-12-14; details in the INFER-613 ticket comment):
   `/api/audio/*` relay. Desktop has no arm64 build, so it cannot run on a Pi.
 - The **dashboard is an admin surface** (`/api/console` runs Hermes commands, `/api/pty`,
   config editing): a client with its login could re-enable shell and file tools. It is not started.
-- The API server is a narrow chat surface (`admin_config_rw: false`) with session continuity via
-  `X-Hermes-Session-Id`.
+- The API server has no config editing (`admin_config_rw: false`), but upstream it also serves
+  `/v1/runs` (whose body can carry a client-built "room execution policy" that replaces the
+  configured toolsets, checked only by an unkeyed digest), `/api/jobs` (unattended cron agents) and
+  per-request provider/model switching. `launch.py` therefore registers only the chat routes. Chat
+  keeps its memory per conversation via `X-Hermes-Session-Id`.
 
 So the client does the audio: record → `POST $GATEWAY_URL/audio/transcriptions` (`whisper-1`,
 `language=sv`, with `GATEWAY_STT_KEY`, which reaches nothing else) → `POST $HERMES_URL/chat/completions`
@@ -70,9 +73,9 @@ both (`keys revoke --alias …`), delete the two files, re-run `install`.
 
 ## Remove
 
-`sudo bash deploy/hermes-voice/install.sh remove` stops and disables the unit and drops its nft
-tables. Then revoke both keys. Data, image, release and accounts stay until the owner deletes them:
-`systemctl disable --now var-lib-hermes\x2dvoice.mount; rm /var/lib/hermes-voice.img; rm -rf
+`sudo bash deploy/hermes-voice/install.sh remove` stops and disables the unit and its guard and
+drops its nft tables. Then revoke both keys. Data, image, release and accounts stay until the owner deletes them:
+`systemctl disable --now "$(systemd-escape -p --suffix=mount /var/lib/hermes-voice)"; rm /var/lib/hermes-voice.img; rm -rf
 /opt/hermes-voice /etc/hermes-voice; userdel hermes-voice; userdel hermes-voice-build`, and the
 drop-ins named `49-hermes-voice*`.
 
@@ -80,7 +83,11 @@ drop-ins named `49-hermes-voice*`.
 
 - Hermes is a large, fast-moving codebase; the app-level tool switch is defence in depth only. The
   boundary is the OS sandbox: even with a shell, the agent reaches only the gateway (with a key
-  limited to two models), its own 2 GiB, 4 GiB of memory and no other account's files.
+  limited to two models), its own 2 GiB, 4 GiB of memory, and no account's private files (it can
+  still read world-readable system files under `/etc` and `/usr`).
+- `launch.py` patches upstream internals of the pinned commit and fails closed when they change.
+  A Hermes upgrade is a reviewed change of `HERMES_COMMIT` that re-checks every route and option
+  the launcher narrows.
 - Anyone with `HERMES_API_KEY` can chat as the assistant and read its memory. Keep the client file
   off tickets and chat; rotate on loss.
 - Hermes tries optional network calls (update checks, lazy package installs); they fail closed.
