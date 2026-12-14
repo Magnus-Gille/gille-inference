@@ -14,6 +14,7 @@
  * Service scopes (inference, monitor, render), legacy static keys and guests never see it, and a
  * call from them falls through to the ordinary unknown-tool error.
  */
+import { constants } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import type { KeyScope } from "./keystore.js";
@@ -81,10 +82,20 @@ export interface HostSnapshotResult {
 type FileRead = { status: "ok"; text: string } | { status: "absent" | "unreadable" };
 
 /** Whole file up to the cap (snapshot), asynchronously; larger files are refused. */
+/**
+ * O_NONBLOCK: a FIFO (or other special file) planted at an observer path must not block the open
+ * and hold a slot; the descriptor is then refused by the regular-file check. Regular files are
+ * unaffected by the flag.
+ */
+const READ_FLAGS = constants.O_RDONLY | constants.O_NONBLOCK;
+
+/** Test-only barrier, awaited after the snapshot read and before the log read. Unset in production. */
+export const hostSnapshotTestHooks: { afterSnapshotRead?: () => Promise<void> } = {};
+
 async function readWhole(path: string): Promise<FileRead> {
   let fh: FileHandle | undefined;
   try {
-    fh = await open(path, "r");
+    fh = await open(path, READ_FLAGS);
     const st = await fh.stat();
     if (!st.isFile() || st.size > MAX_FILE_BYTES) return { status: "unreadable" };
     return { status: "ok", text: (await fh.readFile()).toString("utf8") };
@@ -107,7 +118,7 @@ async function readLastLines(
 ): Promise<{ status: "ok" | "partial"; lines: unknown[] } | { status: "absent" | "unreadable" }> {
   let fh: FileHandle | undefined;
   try {
-    fh = await open(path, "r");
+    fh = await open(path, READ_FLAGS);
     const st = await fh.stat();
     if (!st.isFile()) return { status: "unreadable" };
     const CHUNK = 64 * 1024;
@@ -253,6 +264,7 @@ export async function readHostSnapshot(
     const t = (e as Record<string, unknown> | null)?.["time"];
     return typeof t !== "string" || t <= generatedAt;
   };
+  if (hostSnapshotTestHooks.afterSnapshotRead !== undefined) await hostSnapshotTestHooks.afterSnapshotRead();
   const recent = await readLastLines(join(dir, file), linesArg, view === "alerts" && generatedAt !== "" ? notNewer : undefined);
   // "absent" alerts log = no transition yet; an absent history or any unreadable log is reported, not hidden.
   const log = recent.status === "ok" || recent.status === "partial"

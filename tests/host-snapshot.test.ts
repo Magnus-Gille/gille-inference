@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isHostSnapshotReader, runHostSnapshot } from "../src/homeserver/host-snapshot.js";
+import { execFileSync } from "node:child_process";
+import { hostSnapshotTestHooks, isHostSnapshotReader, runHostSnapshot } from "../src/homeserver/host-snapshot.js";
 
 // INFER-594 step 2: owner-only read of the m5-observe snapshot.
 let dir: string;
@@ -72,8 +73,27 @@ describe("host_snapshot", () => {
     expect(torn.transitions).toEqual([{ event: "raised", key: "a" }]);
     expect(torn.log_status).toBe("partial");
     // Concurrency bound: overlapping calls beyond the limit get a retryable busy error.
-    const many = await Promise.all(Array.from({ length: 6 }, () => runHostSnapshot({ view: "full" }, { dir, nowMs: NOW })));
-    expect(many.some((r) => r.meta?.["m5_code"] === "host_snapshot_busy") || many.every((r) => !r.isError)).toBe(true);
+    let reached = 0;
+    const gates: Array<() => void> = [];
+    hostSnapshotTestHooks.afterSnapshotRead = () => { reached++; return new Promise<void>((r) => gates.push(r)); };
+    try {
+      const held = [runHostSnapshot({ view: "alerts" }, { dir, nowMs: NOW }), runHostSnapshot({ view: "alerts" }, { dir, nowMs: NOW })];
+      for (let i = 0; i < 100 && reached < 2; i++) await new Promise((r) => setTimeout(r, 5));
+      expect(reached).toBe(2);
+      const busy = await Promise.all(Array.from({ length: 4 }, () => runHostSnapshot({ view: "full" }, { dir, nowMs: NOW })));
+      expect(busy.every((r) => r.meta?.["m5_code"] === "host_snapshot_busy")).toBe(true);
+      gates.forEach((g) => g());
+      expect((await Promise.all(held)).every((r) => !r.isError)).toBe(true);
+    } finally {
+      delete hostSnapshotTestHooks.afterSnapshotRead;
+    }
+    expect((await runHostSnapshot({ view: "full" }, { dir, nowMs: NOW })).isError).toBe(false);
+    // A FIFO at the snapshot path is refused at once, not waited on.
+    const fifoDir = mkdtempSync(join(tmpdir(), "hs-fifo-"));
+    execFileSync("mkfifo", [join(fifoDir, "snapshot.json")]);
+    const fifo = await runHostSnapshot({}, { dir: fifoDir, nowMs: NOW });
+    expect(fifo.isError).toBe(true);
+    expect(fifo.text).toContain("not readable");
     // History that stopped while snapshots stay fresh is flagged.
     const iso = (ms: number) => new Date(ms).toISOString().replace(/\.\d+Z$/, "Z");
     writeFileSync(join(dir, "history.jsonl"), JSON.stringify({ t: iso(NOW - 40_000) }) + "\n");

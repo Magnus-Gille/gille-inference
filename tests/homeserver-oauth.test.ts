@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createHash, randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initDb } from "../src/db.js";
@@ -203,6 +203,32 @@ describe("INFER-518 OAuth discovery", () => {
 });
 
 describe("INFER-518 OAuth connector flow", () => {
+  it("INFER-594: only a listed connector sign-in sees and calls host_snapshot", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hs-oauth-host-"));
+    writeFileSync(join(dir, "snapshot.json"), JSON.stringify({ schema: "m5-observe/v1", generated_epoch: Math.floor(Date.now() / 1000), generated_at: "now", alerts: [], summary_text: "M5 snapshot now\n" }));
+    const listed = await connect();
+    const other = await connect(); // same backing owner key, a different grant
+    process.env["HOMESERVER_HOST_SNAPSHOT_DIR"] = dir;
+    process.env["HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS"] = listed.grantId;
+    try {
+      const names = async (access: string) =>
+        ((await (await mcp(access, "tools/list")).json()) as { result: { tools: Array<{ name: string }> } }).result.tools.map((t) => t.name);
+      const call = async (access: string) =>
+        ((await (await mcp(access, "tools/call", { name: "host_snapshot", arguments: {} })).json()) as { result: { isError: boolean; content: Array<{ text: string }> } }).result;
+      expect(await names(listed.access)).toContain("host_snapshot");
+      expect(await names(other.access)).not.toContain("host_snapshot");
+      const ok = await call(listed.access);
+      expect(ok.isError).toBe(false);
+      expect(ok.content[0]!.text).toContain("M5 snapshot now");
+      const denied = await call(other.access);
+      expect(denied.isError).toBe(true);
+      expect(denied.content[0]!.text).toBe("Unknown tool 'host_snapshot'.");
+    } finally {
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_DIR"];
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS"];
+    }
+  });
+
   it("connects end to end and the token reaches MCP with the backing key's authority", async () => {
     const { access } = await connect();
     const res = await mcp(access, "tools/list");

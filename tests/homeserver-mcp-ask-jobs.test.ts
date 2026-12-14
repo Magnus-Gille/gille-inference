@@ -1,8 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { mkdtempSync, writeFileSync } from "node:fs";
-import { open as openFile } from "node:fs/promises";
-import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initDb } from "../src/db.js";
@@ -369,20 +367,24 @@ describe("asynchronous ask jobs", () => {
   it("INFER-594: host_snapshot withholds host data when its key is narrowed mid-request", async () => {
     const dir = mkdtempSync(join(tmpdir(), "hs-host-snapshot-"));
     writeFileSync(join(dir, "snapshot.json"), JSON.stringify({ schema: "m5-observe/v1", generated_epoch: Math.floor(Date.now() / 1000), generated_at: "now", alerts: [{ key: "HOST-DATA" }], summary_text: "x\n" }));
-    // A FIFO holds the alerts-log read open until the key has been narrowed.
-    execFileSync("mkfifo", [join(dir, "alerts.jsonl")]);
+    // A test barrier holds the request between the snapshot read and the log read.
+    const hooks = (await import("../src/homeserver/host-snapshot.js")).hostSnapshotTestHooks;
+    let reached!: () => void;
+    const atBarrier = new Promise<void>((r) => { reached = r; });
+    let open!: () => void;
+    hooks.afterSnapshotRead = () => { reached(); return new Promise<void>((r) => { open = r; }); };
     process.env["HOMESERVER_HOST_SNAPSHOT_DIR"] = dir;
     try {
       const pending = tool(keys["hostNarrow"]!, "host_snapshot", { view: "alerts" });
-      await new Promise((r) => setTimeout(r, 200));
+      await atBarrier;
       narrowHost();
-      const writer = await openFile(join(dir, "alerts.jsonl"), "w");
-      await writer.close();
+      open();
       const res = (await pending).result;
       expect(res.isError).toBe(true);
       expect(res._meta.m5_code).toBe("credential_revoked");
       expect(JSON.stringify(res)).not.toContain("HOST-DATA");
     } finally {
+      delete hooks.afterSnapshotRead;
       delete process.env["HOMESERVER_HOST_SNAPSHOT_DIR"];
     }
   });
