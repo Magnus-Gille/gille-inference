@@ -69,3 +69,44 @@ artifact. A `winner` is evidence for review, not a roster command.
 generator may consume a sufficiently fresh manual evaluation when the capability ledger is thin;
 unknown or weak evidence still escalates to the frontier. Any live roster change requires the
 separate owner-reviewed roster workflow.
+
+## Sanctioned paths only: never a hand-started model server (INFER-616)
+
+A hand-started model server once ran outside gateway auth, admission, the GPU lease and
+llama-swap's residency accounting while the host was under memory pressure. Details are in the
+private operations tracker (INFER-616).
+
+A candidate model, a pinned experiment model or a benchmark reaches the M5 through one of these
+paths only:
+
+| Need | Path |
+| --- | --- |
+| Evaluate a staged GGUF | `scripts/evaluate-model.ts` (above), run by the owner or inside an owner-approved envelope: exclusive window, loopback-only ephemeral server, restoration |
+| Another project needs a pinned model (fixed build and file hash) | a grant-only roster entry served by the gateway, with attestation in `GET /v1/models` and a scoped key (INFER-574/607/608, `docs/roster-change-runbook.md`) |
+| A CPU-only model for a project's own agent | inside that project's capped unit, on a UNIX socket only (`docs/m5-onbox-remote-control.md`, INFER-596) |
+| A bounded GPU experiment that cannot run through the gateway | an owner-approved controlled-evaluation envelope (AGENTS.md) under a supervised unit and the INFER-563 window rules; GPU envelope launches are blocked until INFER-599 |
+| Ordinary inference | the gateway, with your own key |
+
+Never do the following, whoever asks and whatever an experiment protocol says:
+
+- Start `llama-server`, `llama-cli`, `llama-bench`, ollama, vllm or similar from an ssh login, tmux
+  or `systemd-run --user`.
+- Bind a model server to the tailnet, the LAN or `0.0.0.0`.
+- Put a key on a command line (`--api-key`). Every local account can read `/proc/<pid>/cmdline`.
+  Use `--api-key-file` or `LoadCredential` inside a supervised unit.
+- Let another project's agent log in to the M5 as the owner. Projects get their own account and
+  unit (the INFER-596 pattern) or use the gateway.
+
+Enforcement and detection:
+
+- **Host guard (INFER-595, `deploy/README.md` "Host guard"), once the owner has applied it:**
+  - caps login slices at 16 GiB;
+  - removes human accounts from the GPU groups;
+  - drops new inbound tailnet traffic except ssh and the gateway, including Docker-published ports.
+- **Observer (INFER-594):**
+  - raises a **critical** alert for a model server of 4 GiB or more outside the supervised units;
+  - raises a **critical** alert for a GPU user that is not in a system unit;
+  - raises a **critical** alert for any user-session listener on the tailnet;
+  - its notifier pushes these alerts to the owner within a few minutes (`docs/m5-observe.md`).
+- **Stopping a process found this way:** only the owner may stop it directly (ADR-010). An agent
+  files or updates the INFER ticket and reports it.

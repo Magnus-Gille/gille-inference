@@ -88,7 +88,10 @@ claim by maturity. `docs/migration-go-no-go-verdict.md` holds the measured stead
   backend, loads a candidate or changes residency outside gateway admission without a verified
   exclusive maintenance window held through restoration is blocked until reconciled under
   INFER-563, whatever its runbook says. Dry runs that send no backend request (judged by what the
-  command does, not its label) and admitted gateway requests stay allowed. See
+  command does, not its label) and admitted gateway requests stay allowed. Never start a model
+  server by hand from an ssh login or tmux, bind one to the tailnet, or put a key in argv; the
+  sanctioned paths, including the CPU-only UNIX-socket model in a project's own unit, are in
+  `docs/model-evaluation-runbook.md` (INFER-616). See
   `docs/adr-010-m5-host-security-ownership.md`.
 
 Canonical policy: `docs/trust-and-routing-policy.md`, `docs/task-delegation-contract.md`,
