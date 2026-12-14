@@ -77,6 +77,30 @@ export function buildGateBPlan(input: {
   return { roster, unbudgeted, big, pairs, steps, loads };
 }
 
+/**
+ * Usable host memory the plan's largest declared load needs, plus the 8 GiB floor. A pair counts
+ * both budgets, because the first model may stay resident while the second loads. Models without
+ * a budget count 0 here; the floor still stops them during the run.
+ *
+ * Why (INFER-558, 2026-12-12): the run started with 38.9 GiB usable, measured three small models,
+ * then hit the floor on the 59 GiB qwen3-coder-next-80b. A plan that cannot fit should be refused
+ * before the window fences the box, not stopped mid-run with the window held to its TTL.
+ */
+function gib(bytes: number): string {
+  return (Math.round((bytes / GIB) * 10) / 10).toFixed(1);
+}
+
+export function requiredUsableBytes(plan: GateBPlan, budgets: ReadonlyMap<string, number>): number {
+  let largest = 0;
+  for (const step of plan.steps) {
+    const need = step.kind === "unbudgeted" ? 0
+      : step.kind === "cycle" ? (budgets.get(step.model) ?? 0)
+      : (budgets.get(step.model) ?? 0) + (budgets.get(step.partner) ?? 0);
+    largest = Math.max(largest, need);
+  }
+  return largest + GATE_B_LIMITS.minUsableBytes;
+}
+
 export interface HostSample {
   t: number;
   usableBytes: number;
@@ -129,6 +153,12 @@ export interface GateBRunOptions {
    * window opened (an OOM kill, a protected-service restart) stops the run before any mutation.
    */
   baseline?: { protectedUnits: ProtectedUnitState[]; oomKill: number };
+  /**
+   * Usable memory the run needs (requiredUsableBytes, raised to the prior's own reload). Without
+   * it covered by usable memory plus the prior's declared reclaim, the run aborts before its first
+   * step; recovery and the final checks then decide whether the window may be released.
+   */
+  headroom?: { requiredBytes: number; priorReclaimBytes: number };
 }
 
 export interface LoadResult {
@@ -388,7 +418,6 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
     : first.usableBytes < GATE_B_LIMITS.minUsableBytes ? "usable memory is below 8 GiB before start"
     : null;
   if (hostProblem !== null) return refuse(hostProblem, { protectedBefore });
-
   let openingProblem: string | null = null;
   try {
     const openingRows = await deps.running(signal);
@@ -400,7 +429,8 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
     openingProblem ??= `preflight failed: ${errorText(err)}`;
   }
   openingProblem ??= watch.violation;
-  if (openingProblem !== null) return refuse(openingProblem, { protectedBefore });
+  // Nothing was touched, but the opening residency is not proven, so it is not reported verified.
+  if (openingProblem !== null) return refuse(openingProblem, { protectedBefore, recovery: { attempted: false, verified: false, error: null } });
 
   const overall = setTimeout(() => stop("the 3 hour window ceiling was reached", false), Math.max(0, GATE_B_LIMITS.maxWindowMs - (deps.now() - startedAt)));
   (overall as { unref?: () => void }).unref?.();
@@ -533,7 +563,19 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
     };
   };
 
+  let headroomRefused = false;
   try {
+    // Headroom is judged only after the opening residency and window are proven, and as an
+    // ordinary abort: recovery then preserves the untouched opening residency and the final
+    // checks (residency, window, oom_kill, watch) decide whether the window may be released
+    // (Codex r1 on #611).
+    if (options.headroom !== undefined && first.usableBytes + options.headroom.priorReclaimBytes < options.headroom.requiredBytes) {
+      headroomRefused = true;
+      throw new GateBAbort(
+        `usable memory ${gib(first.usableBytes + options.headroom.priorReclaimBytes)} GiB cannot fit the largest planned load (needs ${gib(options.headroom.requiredBytes)} GiB)`,
+        false,
+      );
+    }
     for (const step of plan.steps) {
       signal.throwIfAborted();
       deps.log(`step ${results.length + 1}/${plan.steps.length}: ${step.kind} ${step.model}${step.kind === "pair" ? ` -> ${step.partner}` : ""}`);
@@ -578,6 +620,12 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
     // A load still marked in flight counts only if it is the prior model itself, now ready.
     const alreadyOpening = (inFlight === null || opening.has(inFlight)) && rows.length === opening.size
       && rows.every((r) => opening.has(r.model) && r.state === "ready");
+    if (!alreadyOpening && headroomRefused) {
+      // The run never mutated anything and judged the box too full to load; it must not start
+      // reloading now. The changed residency is recorded and the window is held (Codex r2 on #611).
+      safetyStop = true;
+      throw new GateBAbort("residency changed after the headroom refusal; nothing was unloaded or loaded");
+    }
     if (!alreadyOpening) {
       // An already-correct opening residency is preserved; otherwise unload, then reload the prior.
       await within(unload(bounded(5 * 60_000)), Math.max(0, Math.min(5 * 60_000, remaining())), "the recovery unload");

@@ -53,6 +53,17 @@ decision on INFER-352.
    held until the server TTL (05:58 Swedish time at the latest) and the run exits non-zero for an owner
    check.
 
+Memory headroom (2026-12-14): the dry run refuses unless usable memory, plus the largest declared
+reclaim of any model, covers the plan's largest budgeted load (a pair counts both budgets) plus the
+8 GiB floor. Inside the window, after the opening residency and window are proven, the run checks
+the same need, raised to the opening resident's own peak plus the floor (its restoration is part of
+the run), against usable memory plus that resident's declared reclaim. If it falls short the run
+stops before its first step; the untouched residency and the usual final checks (residency, window,
+oom_kill, watch) then decide whether the window is released at once or held to its TTL. Why: the 2026-12-12 run started with 38.9 GiB usable
+(unsupervised processes outside llama-swap, INFER-614), measured three small models and then hit
+the floor on the 59 GiB model with the window held to its TTL. Why not a static "≥ 100 GiB" rule: the
+need follows the declared budgets and the planned pairs.
+
 Content-blind: a chat model is loaded with the prompt "." and `max_tokens: 1`. A System One decision
 model (`clef-flash`, `bespoke-nimble-9b`, `pplx-decider-v1-27b`; the classifier in
 `src/homeserver/systemone-request.ts`) is loaded with one fixed `/v1/systemone` request (state ".",
