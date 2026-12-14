@@ -1477,6 +1477,8 @@ HOMESERVER_SERVED_MODEL_IDENTITY=shadow       # off | shadow (default) | enforce
 HOMESERVER_HOST_SNAPSHOT_DIR=/var/lib/m5-observe   # INFER-594: where host_snapshot reads the observer's snapshot (docs/m5-observe.md)
 HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS=          # INFER-594: comma-separated OAuth grant ids (`oauth list`) that may call host_snapshot; empty = owner agent/admin keys only
 HOMESERVER_SYSTEMONE_MODELS=                  # comma-separated enabled decision-model IDs; empty disables /v1/systemone, but known Clef remains excluded from chat/delegation. Stage before roster entry; issue explicit guest grants only after live checks.
+HOMESERVER_GRANT_ONLY_MODELS=                 # INFER-574: comma-separated chat model IDs that only keys naming them in their own allow-list can list, auto-select, delegate to or call (others get 403 model_not_allowed). Set BEFORE the roster entry goes live.
+HOMESERVER_MODEL_ATTESTATION_DIR=/etc/gille-inference/attestations  # INFER-574/607: root-owned <model>.json written by `npm run op -- roster`; GET /v1/models adds `attestation` {gguf_file, gguf_sha256, runtime_commit, spec_sha256, attested_at} to grant-only entries (no paths). "" disables.
 HOMESERVER_EMBEDDING_MODELS=                  # comma-separated enabled embedding IDs; empty disables /v1/embeddings. Known embedding IDs stay excluded from chat/delegation even while disabled.
 HOMESERVER_EMBEDDING_BASE_URL=                # required when embedding models are enabled; exact loopback http://127.0.0.1:<port>/v1 of the dedicated CPU sidecar
 HOMESERVER_POISON_CLEAR_COOLDOWN_MS=60000     # ≤1 recurrent-model unload per window (recovery-latency dial; see docs/m5-qwen3next-recurrent-degeneration-2026-06-24.md)
@@ -1574,3 +1576,33 @@ with `cage-transport-unavailable`. An exact idempotent retry may still recover i
 Guests and inference keys receive no release metadata. Gateway source SHA is embedded by
 `git archive`; development checkouts report unknown. Version compatibility does
 not establish inference readiness. See [gateway release advertisement](../../docs/gateway-api-contract.md#gateway-release-advertisement).
+
+### Grant-only models and attestations (INFER-574)
+
+Some roster entries exist for one project only, for example a build pinned for a project's
+experiments. Listing such an id in `HOMESERVER_GRANT_ONLY_MODELS` makes it unusable by every key
+that does not name it in its own model allow-list:
+
+- It is absent from `GET /v1/models` and `/models`.
+- It is never picked when a request names no model.
+- It is never chosen by delegation (`/delegate` naming it escalates; a granted caller calls chat
+  or MCP `ask` directly).
+- MCP `ask`, `tokenize` and `model_status` refuse it, and `list_models` omits it.
+- An explicit chat request returns `403 model_not_allowed`.
+
+Owner keys with an empty allow-list cannot use it either; mint a scoped key that names it.
+Owner and monitor operations views (`/models/residency`, `host_snapshot`, `/ops/summary`,
+metrics) still show it when it is resident, because they report the box, not a catalogue. The
+id is not secret: a refused request tells an open key that it exists.
+
+After a verified roster change, `npm run op -- roster` (INFER-607) writes a root-owned
+attestation for the model. `GET /v1/models` publishes it only on grant-only entries, and so only
+to keys granted that model: `attestation: {gguf_file, gguf_sha256, runtime_commit, spec_sha256,
+attested_at}`, with no host paths. Other models publish no release metadata. The file and its
+directory must be root-owned, not group- or world-writable, not a symlink, and at most 4 KiB.
+Anything else means no `attestation` field. A caller that must run against one exact build can
+compare these fields instead of probing the backend.
+The gateway unit must be able to read `/etc/gille-inference/attestations` (no
+`InaccessiblePaths=`/`ProtectSystem` rule hiding it); otherwise the field silently never appears.
+Deploy this gateway, with the id in `HOMESERVER_GRANT_ONLY_MODELS`, before the roster run: the
+roster runner refuses unless the running gateway answers `403 model_not_allowed` for the id.

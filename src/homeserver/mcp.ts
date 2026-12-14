@@ -6,6 +6,7 @@ import {
   type AskReasoning,
   type AskUsageMetadata,
 } from "./mcp-chat-response.js";
+import { autoExcludedModels, grantOnlyDenied } from "./grant-only-models.js";
 import type { ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { clampMaxTokensForModel, maxTokensTier, reservationMaxTokens, type HomeserverConfig } from "./config.js";
@@ -771,7 +772,9 @@ async function visibleModels(principal: McpPrincipal, cfg: HomeserverConfig): Pr
   const allow = principal.modelAllowList;
   const configured = cfg.systemOneModels;
   if (allow.length > 0) return allow.filter((id) => !isSystemOneDecisionModel(id, configured) && !isEmbeddingModel(id));
-  return (await listModels()).map((m) => m.key).filter((id) => !isSystemOneDecisionModel(id, configured) && !isEmbeddingModel(id));
+  // INFER-574: an open key never sees a grant-only model.
+  return (await listModels()).map((m) => m.key)
+    .filter((id) => !isSystemOneDecisionModel(id, autoExcludedModels(cfg)) && !isEmbeddingModel(id));
 }
 
 // ─── Shared metered chat path (used by BOTH the MCP `ask` tool and, ideally, /v1) ──────
@@ -1018,8 +1021,9 @@ export async function runChatCompletion(
     });
   };
 
-  // (1) Model allow-list (empty = all).
-  if (principal.modelAllowList.length > 0 && !principal.modelAllowList.includes(args.model)) {
+  // (1) Model allow-list (empty = all), and grant-only models only for keys that name them (INFER-574).
+  if ((principal.modelAllowList.length > 0 && !principal.modelAllowList.includes(args.model)) ||
+      grantOnlyDenied(args.model, cfg.grantOnlyModels, principal.modelAllowList)) {
     // Mirror the HTTP path: outcome="forbidden" (lctx.outcome set at gateway.ts ~395/410).
     // recordRequest emits the metric so the rejection appears in homeserver_requests_total.
     recordRequest({
@@ -1770,7 +1774,8 @@ async function callTool(
     const denied = () => ({ text: "This model is not available to this key.", isError: true,
       meta: { m5_code: "model_not_allowed", retryable: false },
       trace: { traceOutcome: "forbidden", traceErrorClass: "model_not_allowed" } });
-    if (excluded || (granted && !ctx.principal.modelAllowList.includes(model))) return denied();
+    if (excluded || (granted && !ctx.principal.modelAllowList.includes(model)) ||
+        grantOnlyDenied(model, ctx.cfg.grantOnlyModels, ctx.principal.modelAllowList)) return denied();
     let residency: "resident" | "not_resident" | "unknown" | "unavailable";
     let diagnosticCode: "backend_observation_unavailable" | undefined;
     try {
