@@ -63,6 +63,7 @@ stage() {
   # repository config that root would read (e.g. an agent's checkout). Checked before git runs.
   local gd cd want
   want=${SUDO_UID:-0}
+  [ -d "$REPO/.git" ] || die "$REPO is not a plain checkout root (worktrees are not accepted)"
   for d in "$REPO" "$(readlink -f "$REPO/.git")"; do
     case $(stat -c %u "$d") in 0|"$want") ;; *) die "$d belongs to another account; use your own checkout" ;; esac
   done

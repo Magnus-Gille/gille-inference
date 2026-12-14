@@ -58,8 +58,8 @@ SENSITIVE_NAME = re.compile(r"(KEY|TOKEN|SECRET|PASSW|PASSWD|AUTH|BEARER|COOKIE|
 # (worker-hf_..., run_sk-..., app-ghp_....service), including this gateway's own key/token forms.
 PREFIXED_SECRET = re.compile(
     r"(?<![A-Za-z])(?:(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}"
-    r"|github_pat_[A-Za-z0-9_]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}(?![0-9A-Z])"
-    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{10,})?|gi[a-z]*_[A-Za-z0-9_-]{16,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Z])"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{10,})?|inv_[A-Za-z0-9_-]{32,}"
     r"|hs_[a-z]+_[A-Za-z0-9_-]{16,}|tskey-[a-z]+-[A-Za-z0-9_-]{10,}|AIza[0-9A-Za-z_-]{30,})")
 # Opaque tokens. A run of base64url/hex characters is a token when (a) it holds a separator-free
 # stretch of 24+ characters with letters and digits (hyphenated model names never do: their longest
@@ -111,7 +111,9 @@ BEARER = re.compile(r"(?:^|[\s:;\"'])(?:bearer|basic|token)\s+([A-Za-z0-9._+/=-]
 def _has_auth_value(tok):
     """An auth scheme followed by a value that is not a plain word ("basic authentication")."""
     for m in BEARER.finditer(tok[:MAX_SCAN_CHARS]):
-        v = m.group(1)
+        v = m.group(1).rstrip(".,")  # "basic authentication." is still prose
+        if len(v) < 8:
+            continue
         if not (v.isalpha() and (v.islower() or v.isupper() or v[:1].isupper() and v[1:].islower())):
             return True
     return False
@@ -1209,7 +1211,7 @@ def _append_capped(path, lines, cap):
     if torn or not old or len(old) + len(lines) > cap * 1.1 or size >= LOG_READ_LIMIT:
         write_atomic(path, "\n".join((old + lines)[-cap:]) + "\n")
     else:
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o640)
         with os.fdopen(fd, "a") as f:
             f.write("\n".join(lines) + "\n")
 
