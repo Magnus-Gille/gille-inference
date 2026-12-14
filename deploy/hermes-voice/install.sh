@@ -82,7 +82,7 @@ account_ok() {  # the account exists and has no group, shell, password or sudo
 }
 
 check_clients() {
-  [ -n "${CLIENT_IPS:-}" ] || die "set CLIENT_IPS to the tailnet IPv4 address(es) of the voice client(s), e.g. CLIENT_IPS=\"100.101.102.103\""
+  [ -n "${CLIENT_IPS:-}" ] || die "set CLIENT_IPS to the tailnet IPv4 address(es) of the voice client(s), e.g. CLIENT_IPS=\"100.64.1.2\""
   local ip
   for ip in $CLIENT_IPS; do
     [[ $ip =~ ^100\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] && [ "${BASH_REMATCH[1]}" -ge 64 ] && [ "${BASH_REMATCH[1]}" -le 127 ] \
