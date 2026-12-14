@@ -187,6 +187,19 @@ describe("claude-op project-rc.sh", () => {
     expect(p).toContain('sudo "$ETC/check-egress.sh" login');
   });
 
+  it("executes only the root-owned binary copy and re-checks isolation on every start", () => {
+    expect(unit).toContain("new-session -d -s rc $ETC/claude remote-control");
+    expect(p).toContain('"$ETC/claude" auth login');
+    expect(p).not.toMatch(/\$HOME_DIR\/\.local\/bin\/claude"? (remote-control|auth)/);
+    const chk = block("CHK");
+    expect(chk).toContain("sha256sum $ETC/claude");
+    expect(chk).toContain("id -nG $ACCT");
+    expect(chk).toContain("getfacl -cp /run/tailscale");
+    expect(chk).toContain("memory.swap.max");
+    expect(p).toContain('ExecStartPre=-$(command -v setfacl) -m u:$ACCT:--- /run/tailscale');
+    expect(block("GRD")).toContain("lost the ACL denying $ACCT");
+  });
+
   it("records workspace trust without an agent session outside the unit", () => {
     expect(p).toContain('entry["hasTrustDialogAccepted"] = True');
     const doc = readFileSync("docs/m5-onbox-remote-control.md", "utf8");

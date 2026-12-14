@@ -113,7 +113,7 @@ if [ "$ACTION" = login ]; then
     -p NoNewPrivileges=yes -p RestrictSUIDSGID=yes -p PrivateDevices=yes -p PrivateTmp=yes \
     -p ProtectSystem=strict -p ReadWritePaths="$HOME_DIR" -p ProtectProc=invisible \
     -p InaccessiblePaths=-/run/tailscale \
-    "$HOME_DIR/.local/bin/claude" auth login
+    "$ETC/claude" auth login
 fi
 
 if [ "$ACTION" = remove ]; then
@@ -130,6 +130,7 @@ if [ "$ACTION" = remove ]; then
   echo "   (UID-bound state first, the account last, so no later account inherits the UID while a rule is loaded)"
   echo "   sudo nft delete table inet $TABLE 2>/dev/null; sudo nft delete table inet ${TABLE}_in 2>/dev/null"
   echo "   sudo rm -f /etc/ssh/sshd_config.d/49-$ACCT.conf /etc/systemd/system/user-$(id -u "$ACCT" 2>/dev/null || echo '<uid>').slice.d/49-$ACCT.conf"
+  echo "   sudo rm -f /etc/systemd/system/tailscaled.service.d/49-$ACCT-no-localapi.conf; sudo setfacl -x u:$ACCT /run/tailscale 2>/dev/null"
   echo "   sudo rm -rf $ETC && sudo systemctl daemon-reload && sudo userdel -r $ACCT"
   exit 0
 fi
@@ -262,6 +263,21 @@ polkit.addRule(function(action, subject) {
 RULE
 sudo chown root:root "$POLKIT_RULE"; sudo chmod 0644 "$POLKIT_RULE"
 echo "schedulers and linger closed"
+# tailscaled's LocalAPI can open connections as root for any local user, outside the UID and
+# cgroup filters. The mount mask in the units is not enough (tailscaled recreates /run/tailscale
+# on restart, and a unit may start first), so the account is denied the directory by ACL, re-applied
+# by a tailscaled drop-in on every tailscaled start; every unit start and the guard require it.
+command -v setfacl >/dev/null && command -v getfacl >/dev/null || { echo "ABORT: setfacl/getfacl missing (apt install acl)"; exit 1; }
+TS_DROPIN=/etc/systemd/system/tailscaled.service.d/49-$ACCT-no-localapi.conf
+if systemctl cat tailscaled.service >/dev/null 2>&1 || sudo test -e /run/tailscale; then
+  sudo install -d -m 0755 "$(dirname "$TS_DROPIN")"
+  printf '%s\n' "# INFER-591: $ACCT may not use the tailscaled LocalAPI (deploy/claude-op/project-rc.sh)." \
+    '[Service]' "ExecStartPre=-$(command -v setfacl) -m u:$ACCT:--- /run/tailscale" | sudo tee "$TS_DROPIN" >/dev/null
+  sudo chmod 0644 "$TS_DROPIN"
+  sudo systemctl daemon-reload
+fi
+if sudo test -e /run/tailscale; then sudo setfacl -m "u:$ACCT:---" /run/tailscale; fi
+echo "tailscaled socket denied"
 # Interactive logins (sshd, Tailscale SSH, su, console) would run outside the unit: no shell, no
 # password, sshd denies the account, and the user slice is capped as a backstop.
 sudo usermod -L -s /usr/sbin/nologin "$ACCT"
@@ -325,9 +341,16 @@ echo "\$rules" | grep -Eq 'meta skuid ("$ACCT"|$UID_N) ip daddr \{ 10\.0\.0\.0/8
 test "\$(id -u $ACCT)" = $UID_N
 # Only the claude binary that add accepted (after the behavioural checks) may run; an update or a
 # replaced file blocks every start and login until add is run again.
-bin=\$(realpath -e $HOME_DIR/.local/bin/claude)
-test "\$(sha256sum "\$bin" | cut -d' ' -f1)" = "\$(cat $ETC/claude.sha256)" \
+# The units execute only the root-owned copy that add installed; it must still be that build.
+test "\$(stat -c '%u %a' $ETC/claude)" = "0 755" || { echo "$ETC/claude is not root-owned 0755" >&2; exit 1; }
+test "\$(sha256sum $ETC/claude | cut -d' ' -f1)" = "\$(cat $ETC/claude.sha256)" \
   || { echo "claude binary differs from the accepted digest; re-run project-rc.sh add $NAME" >&2; exit 1; }
+# The account's isolation must still be what add verified: no extra group, tailscaled denied.
+test "\$(id -nG $ACCT)" = $ACCT || { echo "$ACCT has extra groups" >&2; exit 1; }
+if [ -e /run/tailscale ]; then
+  getfacl -cp /run/tailscale 2>/dev/null | grep -Eqx "user:($ACCT|$UID_N):---" \
+    || { echo "/run/tailscale lacks the ACL that denies $ACCT the tailscaled socket" >&2; exit 1; }
+fi
 d=$FOLDER
 test -d "\$d" && test ! -L "\$d"
 test "\$(realpath -e "\$d")" = "\$d"
@@ -343,6 +366,11 @@ if [ "\$mode" = unit ]; then
   # not attached). The probe runs as nobody, which no nft rule matches, so only the cgroup filter
   # can refuse it, and it must fail with EPERM (the filter's verdict), not a refusal or a timeout.
   grep -qx '0::/system.slice/$UNIT.service' /proc/self/cgroup || { echo "precheck is not inside $UNIT" >&2; exit 1; }
+  # The effective kernel caps, on every start (a drop-in or a disabled controller would loosen them).
+  cg=/sys/fs/cgroup/system.slice/$UNIT.service
+  test "\$(cat \$cg/memory.max)" = $(numfmt --from=iec "$MEM_MAX") && test "\$(cat \$cg/memory.swap.max)" = 0 \
+    && test "\$(cat \$cg/cpu.max)" = "$(( ${CPU_QUOTA%\%} * 1000 )) 100000" \
+    || { echo "cgroup caps of $UNIT differ from the installed ones" >&2; exit 1; }
   probe() { setpriv --reuid=65534 --regid=65534 --clear-groups -- timeout 3 /bin/bash -c 'exec 3<>/dev/tcp/\$0/\$1' "\$1" "\$2" 2>&1; }
   rc=0; err=\$(probe 127.0.0.1 $BACKEND_PORT) || rc=\$?
   [ "\$rc" != 0 ] || { echo "cgroup filter not enforced: 127.0.0.1:$BACKEND_PORT reachable from $UNIT" >&2; exit 1; }
@@ -396,6 +424,10 @@ scan_loop() {
       /usr/sbin/nft list chain inet ${TABLE}_in in 2>/dev/null | grep -q 'socket cgroupv2 level 2 .* drop' \
         || kill_unit "inbound rule in ${TABLE}_in missing"
     fi
+    if [ -e /run/tailscale ]; then
+      getfacl -cp /run/tailscale 2>/dev/null | grep -Eqx "user:($ACCT|$UID_N):---" \
+        || kill_unit "/run/tailscale lost the ACL denying $ACCT"
+    fi
     # Processes of the account outside the unit (or its console unit) are killed through a pidfd
     # opened BEFORE the owner and cgroup are read, so a recycled PID is never signalled.
     python3 -I -c '
@@ -433,7 +465,10 @@ while :; do
 done
 GRD
 echo "$CLAUDE_SHA" | sudo tee "$ETC/claude.sha256" >/dev/null
-sudo chown root:root "$ETC"/*; sudo chmod 0644 "$ETC/egress.nft" "$ETC/claude.sha256"; sudo chmod 0755 "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/guard.sh"
+# The units execute this root-owned copy, never the project's writable launcher.
+sudo install -o root -g root -m 0755 "$CLAUDE_BIN" "$ETC/claude.new" && sudo mv -f "$ETC/claude.new" "$ETC/claude"
+[ "$(sudo sha256sum "$ETC/claude" | cut -d' ' -f1)" = "$CLAUDE_SHA" ] || { echo "ABORT: copied claude binary differs"; exit 1; }
+sudo chown root:root "$ETC"/*; sudo chmod 0644 "$ETC/egress.nft" "$ETC/claude.sha256"; sudo chmod 0755 "$ETC/claude"; sudo chmod 0755 "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/guard.sh"
 sudo nft -f "$ETC/egress.nft"
 probe() {  # $1 host, $2 port -> refused (20), connected (10), other (30)
   set +e
@@ -545,7 +580,7 @@ OOMScoreAdjust=1000
 OOMPolicy=continue
 TasksMax=4096
 TimeoutStopSec=10s
-ExecStart=/usr/bin/tmux -S $SOCK new-session -d -s rc $HOME_DIR/.local/bin/claude remote-control --settings /etc/claude-op/rc-settings.json --name m5-$NAME --spawn worktree --capacity $CAPACITY --no-create-session-in-dir --permission-mode default
+ExecStart=/usr/bin/tmux -S $SOCK new-session -d -s rc $ETC/claude remote-control --settings /etc/claude-op/rc-settings.json --name m5-$NAME --spawn worktree --capacity $CAPACITY --no-create-session-in-dir --permission-mode default
 ExecStop=/usr/bin/tmux -S $SOCK kill-server
 Restart=always
 RestartSec=30
