@@ -203,6 +203,33 @@ describe("INFER-518 OAuth discovery", () => {
 });
 
 describe("INFER-518 OAuth connector flow", () => {
+  it("INFER-594: host_snapshot withholds data when the grant is revoked mid-request", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hs-oauth-host-rev-"));
+    writeFileSync(join(dir, "snapshot.json"), JSON.stringify({ schema: "m5-observe/v1", generated_epoch: Math.floor(Date.now() / 1000), generated_at: "now", alerts: [{ key: "HOST-DATA" }], summary_text: "x\n" }));
+    const listed = await connect();
+    const hooks = (await import("../src/homeserver/host-snapshot.js")).hostSnapshotTestHooks;
+    let reached!: () => void;
+    const atBarrier = new Promise<void>((r) => { reached = r; });
+    let open!: () => void;
+    hooks.afterSnapshotRead = () => { reached(); return new Promise<void>((r) => { open = r; }); };
+    process.env["HOMESERVER_HOST_SNAPSHOT_DIR"] = dir;
+    process.env["HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS"] = listed.grantId;
+    try {
+      const pending = mcp(listed.access, "tools/call", { name: "host_snapshot", arguments: { view: "alerts" } });
+      await atBarrier;
+      oauth.revokeGrant(listed.grantId);
+      open();
+      const body = (await (await pending).json()) as { result: { isError: boolean; _meta?: { m5_code?: string } } };
+      expect(body.result.isError).toBe(true);
+      expect(body.result._meta?.m5_code).toBe("credential_revoked");
+      expect(JSON.stringify(body)).not.toContain("HOST-DATA");
+    } finally {
+      delete hooks.afterSnapshotRead;
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_DIR"];
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS"];
+    }
+  });
+
   it("INFER-594: only a listed connector sign-in sees and calls host_snapshot", async () => {
     const dir = mkdtempSync(join(tmpdir(), "hs-oauth-host-"));
     writeFileSync(join(dir, "snapshot.json"), JSON.stringify({ schema: "m5-observe/v1", generated_epoch: Math.floor(Date.now() / 1000), generated_at: "now", alerts: [], summary_text: "M5 snapshot now\n" }));

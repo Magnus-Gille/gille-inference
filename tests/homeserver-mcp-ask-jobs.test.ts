@@ -96,6 +96,8 @@ beforeAll(async () => {
   keys["narrowLive"] = mint("jobs-narrow-live", "owner", "inference", 1);
   narrowLive = () => keystore.restrictKey("jobs-narrow-live", { scope: "ask" });
   keys["hostNarrow"] = mint("jobs-host-narrow", "owner", "agent", 1);
+  keys["hostA"] = mint("jobs-host-a", "owner", "agent", 4);
+  keys["ownerInference"] = mint("jobs-owner-inference", "owner", "inference", 1);
   narrowHost = () => keystore.restrictKey("jobs-host-narrow", { scope: "ask" });
 
   mcp = await import("../src/homeserver/mcp.js");
@@ -387,6 +389,57 @@ describe("asynchronous ask jobs", () => {
       delete hooks.afterSnapshotRead;
       delete process.env["HOMESERVER_HOST_SNAPSHOT_DIR"];
     }
+  });
+
+  it("INFER-594: host_snapshot slots over HTTP: busy beyond two, freed on finish and on client abort", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hs-host-slots-"));
+    writeFileSync(join(dir, "snapshot.json"), JSON.stringify({ schema: "m5-observe/v1", generated_epoch: Math.floor(Date.now() / 1000), generated_at: "now", alerts: [], summary_text: "x\n" }));
+    const hooks = (await import("../src/homeserver/host-snapshot.js")).hostSnapshotTestHooks;
+    let reached = 0;
+    const gates: Array<() => void> = [];
+    hooks.afterSnapshotRead = () => { reached++; return new Promise<void>((r) => gates.push(r)); };
+    process.env["HOMESERVER_HOST_SNAPSHOT_DIR"] = dir;
+    const waitFor = async (n: number) => { for (let i = 0; i < 200 && reached < n; i++) await new Promise((r) => setTimeout(r, 5)); expect(reached).toBe(n); };
+    try {
+      // Two held calls: one ordinary, one whose client aborts while held.
+      const first = tool(keys["hostA"]!, "host_snapshot", { view: "alerts" });
+      const ac = new AbortController();
+      const aborted = fetch(`http://127.0.0.1:${gatewayPort}/mcp`, {
+        method: "POST", signal: ac.signal,
+        headers: { "content-type": "application/json", authorization: `Bearer ${keys["hostA"]}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "host_snapshot", arguments: { view: "alerts" } } }),
+      }).catch(() => null);
+      await waitFor(2);
+      const busy = (await tool(keys["hostA"]!, "host_snapshot", { view: "full" })).result;
+      expect(busy._meta.m5_code).toBe("host_snapshot_busy");
+      ac.abort();
+      await aborted;
+      await new Promise((r) => setTimeout(r, 50));
+      delete hooks.afterSnapshotRead;
+      gates.forEach((g) => g());
+      expect((await first).result.isError).toBe(false);
+      await new Promise((r) => setTimeout(r, 50));
+      // Both slots are free again (the aborted call's included): two more held calls fit.
+      reached = 0;
+      hooks.afterSnapshotRead = () => { reached++; return new Promise<void>((r) => gates.push(r)); };
+      const again = [tool(keys["hostA"]!, "host_snapshot", { view: "alerts" }), tool(keys["hostA"]!, "host_snapshot", { view: "alerts" })];
+      await waitFor(2);
+      delete hooks.afterSnapshotRead;
+      gates.forEach((g) => g());
+      for (const r of await Promise.all(again)) expect(r.result.isError).toBe(false);
+      // Bad arguments take no slot and are a caller error.
+      expect((await tool(keys["hostA"]!, "host_snapshot", { view: "nope" })).result.content[0].text).toContain("view must be one of");
+    } finally {
+      delete hooks.afterSnapshotRead;
+      gates.forEach((g) => g());
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_DIR"];
+    }
+  });
+
+  it("INFER-594: a bare owner inference key never sees host_snapshot", async () => {
+    const names = (await rpc(keys["ownerInference"]!, "tools/list")).result.tools.map((t: any) => t.name);
+    expect(names).not.toContain("host_snapshot");
+    expect((await tool(keys["ownerInference"]!, "host_snapshot", {})).result.content[0].text).toBe("Unknown tool 'host_snapshot'.");
   });
 
   it("each gateway instance owns its store: closing one leaves another working", async () => {

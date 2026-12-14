@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -127,9 +127,53 @@ describe("host_snapshot", () => {
     expect((await runHostSnapshot({}, { dir, nowMs: NOW })).text).toContain("not an object");
     writeFileSync(join(dir, "snapshot.json"), "{not json");
     expect((await runHostSnapshot({}, { dir, nowMs: NOW })).isError).toBe(true);
-    expect((await runHostSnapshot({}, { dir: join(dir, "missing"), nowMs: NOW })).text).toContain("no snapshot exists");
+    expect((await runHostSnapshot({}, { dir: join(dir, "missing"), nowMs: NOW })).text).toContain("directory does not exist");
+    const empty = mkdtempSync(join(tmpdir(), "hs-empty-"));
+    expect((await runHostSnapshot({}, { dir: empty, nowMs: NOW })).text).toContain("no snapshot exists");
+    expect((await runHostSnapshot({}, { dir: "relative/dir", nowMs: NOW })).text).toContain("not an absolute path");
     expect((await runHostSnapshot({ view: "rm -rf" }, { dir })).isError).toBe(true);
     expect((await runHostSnapshot({ lines: 0 }, { dir })).isError).toBe(true);
     expect((await runHostSnapshot({ path: "/etc/shadow" }, { dir })).text).toBe("Unknown argument 'path'.");
+  });
+  it("agy round: no symlinks, bounded reads, absolute directory, warnings inside valid JSON", async () => {
+    // A symlinked file (the observer account owns the directory) is refused, never followed.
+    const secretDir = mkdtempSync(join(tmpdir(), "hs-secret-"));
+    writeFileSync(join(secretDir, "gateway.jsonl"), '{"secret":"GATEWAY-ONLY"}\n');
+    writeFileSync(join(secretDir, "snap.json"), snap());
+    const linked = mkdtempSync(join(tmpdir(), "hs-linked-"));
+    symlinkSync(join(secretDir, "snap.json"), join(linked, "snapshot.json"));
+    expect((await runHostSnapshot({}, { dir: linked, nowMs: NOW })).text).toContain("not readable");
+    writeFileSync(join(dir, "snapshot.json"), snap());
+    rmSync(join(dir, "alerts.jsonl"), { force: true });
+    symlinkSync(join(secretDir, "gateway.jsonl"), join(dir, "alerts.jsonl"));
+    const a = await runHostSnapshot({ view: "alerts" }, { dir, nowMs: NOW });
+    expect(a.text).not.toContain("GATEWAY-ONLY");
+    expect((a.structuredContent as any).log_status).toBe("unreadable");
+    // A symlinked directory is refused.
+    const dirLink = join(mkdtempSync(join(tmpdir(), "hs-dirlink-")), "obs");
+    symlinkSync(dir, dirLink);
+    expect((await runHostSnapshot({}, { dir: dirLink, nowMs: NOW })).text).toContain("not a directory");
+    // Warnings live in the JSON; the text is always parseable, with every warning listed.
+    rmSync(join(dir, "history.jsonl"), { force: true });
+    writeFileSync(join(dir, "history.jsonl"), '{"t":"2025-12-13T19:00:00Z"}\n{"torn\n{"t":"2025-12-13T19:01:00Z"}\n');
+    const h = await runHostSnapshot({ view: "history" }, { dir, nowMs: NOW });
+    const parsed = JSON.parse(h.text);
+    expect(parsed.warnings.length).toBe(2);
+    // A snapshot over the cap is refused; a long newline-free log is read linearly and reported.
+    rmSync(join(dir, "alerts.jsonl"), { force: true }); // was a symlink above
+    writeFileSync(join(dir, "alerts.jsonl"), "x".repeat(9 * 1024 * 1024));
+    const t0 = Date.now();
+    const big = await runHostSnapshot({ view: "alerts" }, { dir, nowMs: NOW });
+    expect(Date.now() - t0).toBeLessThan(5_000);
+    expect((big.structuredContent as any).log_status).toBe("partial");
+    writeFileSync(join(dir, "snapshot.json"), snap({ pad: "y".repeat(9 * 1024 * 1024) }));
+    expect((await runHostSnapshot({}, { dir, nowMs: NOW })).text).toContain("not readable");
+    // Empty environment value falls back to the default directory, never the working directory.
+    process.env["HOMESERVER_HOST_SNAPSHOT_DIR"] = "  ";
+    try {
+      expect((await runHostSnapshot({}, { nowMs: NOW })).text).toMatch(/directory does not exist|no snapshot exists|not readable/);
+    } finally {
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_DIR"];
+    }
   });
 });

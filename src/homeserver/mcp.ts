@@ -17,7 +17,7 @@ import { quotaScopeForPrincipal, describeQuotaFailure, type QuotaFailureDetail }
 import { reconcileCredits, recordUsage as recordCreditUsage } from "./keystore.js";
 import { reserveCreditsAndQuota } from "./credit-quota-reservation.js";
 import { recordOwnerRequest, shouldCaptureOwnerContent } from "./owner-log.js";
-import { HOST_SNAPSHOT_BUSY, HOST_SNAPSHOT_TOOL, HOST_SNAPSHOT_TOOL_NAME, acquireHostSnapshotSlot, isHostSnapshotReader, readHostSnapshot } from "./host-snapshot.js";
+import { HOST_SNAPSHOT_BUSY, hostSnapshotArgumentProblem, HOST_SNAPSHOT_TOOL, HOST_SNAPSHOT_TOOL_NAME, acquireHostSnapshotSlot, isHostSnapshotReader, readHostSnapshot } from "./host-snapshot.js";
 import { isKeyedExposureFingerprintAvailable } from "./task-exposure.js";
 import {
   CONTENT_CAPTURE_NONE,
@@ -1723,7 +1723,10 @@ async function callTool(
     // The slot is held until the HTTP response has been sent (released by the tools/call handler).
     // The exact credential (key, OAuth grant, current scope) is re-checked before the read and
     // again before the result is returned: a revocation or narrowing mid-request withholds host data.
+    const problem = hostSnapshotArgumentProblem(args);
+    if (problem !== null) return problem;
     if (!hostSnapshotStillAuthorized(ctx.principal)) return HOST_SNAPSHOT_REVOKED;
+    if (clientGone(ctx.clientClosed)) return HOST_SNAPSHOT_GONE;
     const release = acquireHostSnapshotSlot();
     if (release === null) return HOST_SNAPSHOT_BUSY;
     try {
@@ -1731,6 +1734,10 @@ async function callTool(
       if (!hostSnapshotStillAuthorized(ctx.principal)) {
         release();
         return HOST_SNAPSHOT_REVOKED;
+      }
+      if (clientGone(ctx.clientClosed)) {
+        release();
+        return HOST_SNAPSHOT_GONE;
       }
       return { ...out, release };
     } catch (error) {
@@ -2092,9 +2099,17 @@ function askBatchCredentialStillValid(principal: McpPrincipal): boolean {
   return true;
 }
 
-/** INFER-594: host_snapshot's re-check; any lookup error fails closed. */
+/**
+ * INFER-594: host_snapshot's re-check of the exact credential: the presented token must still
+ * resolve (revalidate is required), to the same scope and hash; the key record must be active with
+ * the same scope and tier; an OAuth grant must still be active; and the reader rule must hold.
+ * Any lookup error fails closed.
+ */
 function hostSnapshotStillAuthorized(principal: McpPrincipal): boolean {
   try {
+    if (principal.revalidate === undefined || principal.keyHash === null) return false;
+    const rec = lookupActiveKeyByHash(principal.keyHash);
+    if (rec === null || rec.scope !== principal.scope || rec.tier !== principal.tier) return false;
     return askBatchCredentialStillValid(principal) && isHostSnapshotReader(principal);
   } catch (error) {
     console.warn("host_snapshot credential re-check failed", { reason: error instanceof Error ? error.name : "unknown" });
@@ -2105,10 +2120,26 @@ function hostSnapshotStillAuthorized(principal: McpPrincipal): boolean {
 const HOST_SNAPSHOT_REVOKED = {
   text: "Credential no longer authorized for host_snapshot.", isError: true,
   meta: { m5_code: "credential_revoked", retryable: false },
+  trace: { traceOutcome: "auth_failed", traceErrorClass: "invalid_api_key" },
 };
 
-/** A client that stops reading must not hold a host_snapshot slot: the response is destroyed. */
+/** Read through a function so the check after an await is not narrowed away by the one before. */
+function clientGone(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
+const HOST_SNAPSHOT_GONE = {
+  text: "Client disconnected.", isError: true,
+  trace: { traceOutcome: "client_closed", traceErrorClass: "client_closed" },
+};
+
+/**
+ * A client that stops reading must not hold a host_snapshot slot: the response is destroyed after
+ * 30 s without progress, and in any case 60 s after the send began (a trickle reader cannot keep
+ * resetting an idle timer).
+ */
 const HOST_SNAPSHOT_SEND_IDLE_MS = 30_000;
+const HOST_SNAPSHOT_SEND_DEADLINE_MS = 60_000;
 
 /** A lookup error fails only this item closed (logged without content), never the whole batch. */
 function safeCredentialCheck(principal: McpPrincipal): boolean {
@@ -2805,19 +2836,31 @@ export async function handleMcpPost(rawBody: string, res: ServerResponse, ctx: T
     } finally {
       if (canWatch) res.off("close", onClose);
     }
-    const release = out.release;
-    if (release !== undefined && typeof res.setTimeout === "function") {
-      res.setTimeout(HOST_SNAPSHOT_SEND_IDLE_MS, () => res.destroy());
-    }
+    // A held slot (host_snapshot) is freed exactly once: when the response finished or closed, at
+    // the send deadline (which also destroys the response), on a write error, or at once when the
+    // client is already gone (no finish/close event would come).
+    const held = out.release;
+    let deadline: NodeJS.Timeout | undefined;
+    const finishSlot = (): void => {
+      if (deadline !== undefined) clearTimeout(deadline);
+      if (canWatch) { res.off("finish", finishSlot); res.off("close", finishSlot); }
+      held?.();
+    };
+    let ended = false;
     try {
+      if (held !== undefined && (abort.signal.aborted || res.closed || res.destroyed)) return {};
+      if (held !== undefined && canWatch) {
+        res.once("finish", finishSlot);
+        res.once("close", finishSlot);
+        if (typeof res.setTimeout === "function") res.setTimeout(HOST_SNAPSHOT_SEND_IDLE_MS, () => res.destroy());
+        deadline = setTimeout(() => { if (!res.writableFinished && !res.destroyed) res.destroy(); finishSlot(); }, HOST_SNAPSHOT_SEND_DEADLINE_MS);
+        deadline.unref?.();
+      }
       res.writeHead(200, { "content-type": "application/json" });
       res.end(rpcResult(id, { content: [{ type: "text", text: out.text }], isError: out.isError, ...(out.structuredContent === undefined ? {} : { structuredContent: out.structuredContent }), ...(out.meta === undefined ? {} : { _meta: out.meta }) }));
+      ended = true;
     } finally {
-      // Free a held slot (host_snapshot) once the response is fully sent or the client went away.
-      if (release !== undefined) {
-        if (!canWatch || res.writableFinished || res.destroyed) release();
-        else { res.once("finish", release); res.once("close", release); }
-      }
+      if (held !== undefined && (!ended || !canWatch || res.writableFinished || res.closed || res.destroyed)) finishSlot();
     }
     const trace = out.trace ?? (out.isError ? genericToolErrorTrace() : undefined);
     return trace === undefined ? {} : { trace };

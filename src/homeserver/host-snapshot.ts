@@ -8,15 +8,16 @@
  * touches a process. Visible only to a real minted owner key with scope admin or agent, or to an
  * owner-consented connector sign-in whose OAuth grant id the operator listed in
  * HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS (an explicit permission on that grant, see
- * `homeserver oauth list`). A listed grant has access whatever its backing key's owner scope
- * (except the service scopes monitor/render), so narrowing the key with `keys restrict` never adds
- * access; a bare ask key never has it, so ask keys handed to agents never see host detail.
+ * `homeserver oauth list`). A listed grant has access only while its backing owner key has a
+ * scope a grant can bind (ask, inference), so narrowing the key with `keys restrict` never adds
+ * access; a bare ask key never has it, so ask keys handed to agents never see host detail. Files
+ * are opened without following symlinks (the observer account owns them).
  * Service scopes (inference, monitor, render), legacy static keys and guests never see it, and a
  * call from them falls through to the ordinary unknown-tool error.
  */
 import { constants } from "node:fs";
-import { open, type FileHandle } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, open, type FileHandle } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
 import type { KeyScope } from "./keystore.js";
 
 export const HOST_SNAPSHOT_TOOL_NAME = "host_snapshot";
@@ -48,9 +49,10 @@ export function isHostSnapshotReader(
   grantList: string | undefined = process.env["HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS"],
 ): boolean {
   if (principal.tier !== "owner" || principal.keyHash === null) return false;
-  if (principal.scope === "admin" || principal.scope === "agent") return true;
-  return principal.oauthGrantId !== undefined && principal.scope !== "monitor" && principal.scope !== "render"
-    && listedGrants(grantList).has(principal.oauthGrantId);
+  // A bare minted key: interactive owner scopes only.
+  if (principal.oauthGrantId === undefined) return principal.scope === "admin" || principal.scope === "agent";
+  // A connector sign-in: only the scopes a grant can bind (allowlist), and only a listed grant.
+  return (principal.scope === "ask" || principal.scope === "inference") && listedGrants(grantList).has(principal.oauthGrantId);
 }
 
 export const HOST_SNAPSHOT_TOOL = {
@@ -77,28 +79,71 @@ export interface HostSnapshotResult {
   isError: boolean;
   structuredContent?: unknown;
   meta?: Record<string, unknown>;
+  /** Gateway trace class: caller errors and busy are not gateway failures. */
+  trace?: { traceOutcome: string; traceErrorClass?: string };
+}
+
+const BAD_REQUEST_TRACE = { traceOutcome: "bad_request", traceErrorClass: "invalid_request_error" };
+
+/** Argument check, done before a slot is taken; null when the arguments are valid. */
+export function hostSnapshotArgumentProblem(args: Record<string, unknown>): HostSnapshotResult | null {
+  for (const k of Object.keys(args)) {
+    if (k !== "view" && k !== "lines") return { text: `Unknown argument '${k}'.`, isError: true, trace: BAD_REQUEST_TRACE };
+  }
+  const view = args["view"] ?? "summary";
+  if (typeof view !== "string" || !(VIEWS as readonly string[]).includes(view)) {
+    return { text: `view must be one of ${VIEWS.join(", ")}.`, isError: true, trace: BAD_REQUEST_TRACE };
+  }
+  const lines = args["lines"] ?? 60;
+  if (typeof lines !== "number" || !Number.isInteger(lines) || lines < 1 || lines > 2880) {
+    return { text: "lines must be an integer from 1 to 2880.", isError: true, trace: BAD_REQUEST_TRACE };
+  }
+  return null;
 }
 
 type FileRead = { status: "ok"; text: string } | { status: "absent" | "unreadable" };
 
-/** Whole file up to the cap (snapshot), asynchronously; larger files are refused. */
 /**
  * O_NONBLOCK: a FIFO (or other special file) planted at an observer path must not block the open
- * and hold a slot; the descriptor is then refused by the regular-file check. Regular files are
- * unaffected by the flag.
+ * and hold a slot; the descriptor is then refused by the regular-file check. O_NOFOLLOW: the files
+ * belong to the observer account, which must not be able to point the gateway at a file only the
+ * gateway can read. Regular files are unaffected by either flag.
  */
-const READ_FLAGS = constants.O_RDONLY | constants.O_NONBLOCK;
+const READ_FLAGS = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW;
 
 /** Test-only barrier, awaited after the snapshot read and before the log read. Unset in production. */
 export const hostSnapshotTestHooks: { afterSnapshotRead?: () => Promise<void> } = {};
 
+/** Fill `buf` from `pos`; false on a short read (the file shrank). */
+async function readExactly(fh: FileHandle, buf: Buffer, pos: number): Promise<boolean> {
+  let off = 0;
+  while (off < buf.length) {
+    const { bytesRead } = await fh.read(buf, off, buf.length - off, pos + off);
+    if (bytesRead === 0) return false;
+    off += bytesRead;
+  }
+  return true;
+}
+
+/** Whole file up to the cap (snapshot), asynchronously; larger or growing files are refused. */
 async function readWhole(path: string): Promise<FileRead> {
   let fh: FileHandle | undefined;
   try {
     fh = await open(path, READ_FLAGS);
     const st = await fh.stat();
     if (!st.isFile() || st.size > MAX_FILE_BYTES) return { status: "unreadable" };
-    return { status: "ok", text: (await fh.readFile()).toString("utf8") };
+    // Bounded by the cap whatever the file does after stat: read at most cap + 1 bytes.
+    const parts: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const buf = Buffer.alloc(Math.min(64 * 1024, MAX_FILE_BYTES + 1 - total));
+      const { bytesRead } = await fh.read(buf, 0, buf.length, total);
+      if (bytesRead === 0) break;
+      parts.push(buf.subarray(0, bytesRead));
+      total += bytesRead;
+      if (total > MAX_FILE_BYTES) return { status: "unreadable" };
+    }
+    return { status: "ok", text: Buffer.concat(parts).toString("utf8") };
   } catch (error) {
     return { status: (error as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "unreadable" };
   } finally {
@@ -107,9 +152,10 @@ async function readWhole(path: string): Promise<FileRead> {
 }
 
 /**
- * The last `n` parseable JSON lines, read backwards in 64 KiB chunks off the event loop. Each chunk
- * is scanned once; a torn or invalid line does not take one of the `n` places, nor does a record
- * that `accept` rejects (it is left out before counting).
+ * The last `n` parseable JSON lines, read backwards in 64 KiB chunks off the event loop, at most
+ * MAX_FILE_BYTES. Each byte is scanned once and copied at most twice (linear in the bytes read);
+ * a torn or invalid line does not take one of the `n` places, nor does a record that `accept`
+ * rejects (it is left out before counting).
  */
 async function readLastLines(
   path: string,
@@ -123,12 +169,14 @@ async function readLastLines(
     if (!st.isFile()) return { status: "unreadable" };
     const CHUNK = 64 * 1024;
     let pos = st.size;
-    let carry = Buffer.alloc(0); // bytes of a line that continues into the next (older) chunk
+    // Pieces of the line that continues into older chunks, in reading order (newest bytes first).
+    let carry: Buffer[] = [];
     const out: unknown[] = []; // newest first
     let skipped = 0;
-    const take = (bytes: Buffer): void => {
-      const text = bytes.toString("utf8").trim();
-      if (text === "" || out.length >= n) return;
+    const take = (pieces: Buffer[]): void => {
+      if (out.length >= n) return;
+      const text = Buffer.concat(pieces).toString("utf8").trim(); // pieces oldest first
+      if (text === "") return;
       let record: unknown;
       try {
         record = JSON.parse(text);
@@ -141,19 +189,19 @@ async function readLastLines(
     while (pos > 0 && st.size - pos < MAX_FILE_BYTES && out.length < n) {
       const len = Math.min(CHUNK, pos);
       pos -= len;
-      const chunk = Buffer.alloc(len + carry.length);
-      await fh.read(chunk, 0, len, pos);
-      carry.copy(chunk, len);
-      let end = chunk.length;
-      for (let i = chunk.length - 1; i >= 0 && out.length < n; i--) {
-        if (chunk[i] === 10) {
-          take(chunk.subarray(i + 1, end));
-          end = i;
-        }
+      const chunk = Buffer.alloc(len);
+      if (!(await readExactly(fh, chunk, pos))) return { status: "unreadable" }; // truncated meanwhile
+      let end = len;
+      let nl = end > 0 ? chunk.lastIndexOf(10, end - 1) : -1;
+      while (nl >= 0 && out.length < n) {
+        take([chunk.subarray(nl + 1, end), ...carry.slice().reverse()]);
+        carry = [];
+        end = nl;
+        nl = end > 0 ? chunk.lastIndexOf(10, end - 1) : -1;
       }
-      carry = Buffer.from(chunk.subarray(0, end));
+      if (out.length < n) carry.push(chunk.subarray(0, end));
     }
-    if (pos === 0 && out.length < n) take(carry); // the file's first line
+    if (pos === 0 && out.length < n && carry.length > 0) take(carry.slice().reverse()); // the file's first line
     const capped = pos > 0 && out.length < n; // stopped at the byte cap before finding n records
     return { status: skipped > 0 || capped ? "partial" : "ok", lines: out.reverse() };
   } catch (error) {
@@ -179,6 +227,7 @@ let inFlight = 0;
 export const HOST_SNAPSHOT_BUSY: HostSnapshotResult = {
   text: "host_snapshot is busy; retry in a few seconds.", isError: true,
   meta: { m5_code: "host_snapshot_busy", retryable: true },
+  trace: { traceOutcome: "busy", traceErrorClass: "host_snapshot_busy" },
 };
 
 /** Take a slot; returns an idempotent release function, or null when all slots are taken. */
@@ -212,16 +261,19 @@ export async function readHostSnapshot(
   args: Record<string, unknown>,
   options: { dir?: string; nowMs?: number } = {},
 ): Promise<HostSnapshotResult> {
-  for (const k of Object.keys(args)) {
-    if (k !== "view" && k !== "lines") return { text: `Unknown argument '${k}'.`, isError: true };
-  }
+  const problem = hostSnapshotArgumentProblem(args);
+  if (problem !== null) return problem;
   const view = (args["view"] ?? "summary") as View;
-  if (!VIEWS.includes(view)) return { text: `view must be one of ${VIEWS.join(", ")}.`, isError: true };
-  const linesArg = args["lines"] ?? 60;
-  if (typeof linesArg !== "number" || !Number.isInteger(linesArg) || linesArg < 1 || linesArg > 2880) {
-    return { text: "lines must be an integer from 1 to 2880.", isError: true };
+  const linesArg = (args["lines"] ?? 60) as number;
+  const envDir = process.env["HOMESERVER_HOST_SNAPSHOT_DIR"]?.trim();
+  const dir = options.dir ?? (envDir ? envDir : DEFAULT_DIR);
+  if (!isAbsolute(dir)) return unavailable("the observer directory is not an absolute path");
+  try {
+    const dst = await lstat(dir);
+    if (!dst.isDirectory()) return unavailable("the observer directory is not a directory");
+  } catch {
+    return unavailable("the observer directory does not exist");
   }
-  const dir = options.dir ?? process.env["HOMESERVER_HOST_SNAPSHOT_DIR"] ?? DEFAULT_DIR;
   const nowMs = options.nowMs ?? Date.now();
 
   const raw = await readWhole(join(dir, "snapshot.json"));
@@ -240,10 +292,11 @@ export async function readHostSnapshot(
   const ageSeconds = Math.max(0, Math.round(nowMs / 1000 - (snap["generated_epoch"] as number)));
   const stale = ageSeconds > HOST_SNAPSHOT_STALE_SECONDS;
   const header = { generated_at: snap["generated_at"], age_seconds: ageSeconds, stale };
+  const warnings: string[] = stale ? [`snapshot is ${ageSeconds}s old; the observer timer may be stopped`] : [];
   const staleNote = stale ? ` WARNING: snapshot is ${ageSeconds}s old; the observer timer may be stopped.` : "";
 
   if (view === "full") {
-    const structuredContent = { ...header, snapshot: snap };
+    const structuredContent = { ...header, warnings, snapshot: snap };
     return { text: JSON.stringify(structuredContent), isError: false, structuredContent };
   }
   if (view === "summary") {
@@ -253,7 +306,7 @@ export async function readHostSnapshot(
     return {
       text: `age ${ageSeconds}s.${staleNote}\n${text}`,
       isError: false,
-      structuredContent: { ...header, alerts: snap["alerts"] ?? [] },
+      structuredContent: { ...header, warnings, alerts: snap["alerts"] ?? [] },
     };
   }
   const file = view === "alerts" ? "alerts.jsonl" : "history.jsonl";
@@ -278,13 +331,15 @@ export async function readHostSnapshot(
   }
   const historyStale = view === "history" && (log.log_status === "ok" || log.log_status === "partial")
     && (historyAge === null || historyAge > ageSeconds + HISTORY_LAG_SECONDS);
+  // Every applicable warning is listed (in the JSON itself, so the text stays parseable).
+  if (log.log_status === "unreadable" || (view === "history" && log.log_status === "absent")) {
+    warnings.push(`${file} is ${log.log_status}; this is missing evidence, not a clean record`);
+  }
+  if (log.log_status === "partial") warnings.push(`${file} had skipped or unreachable records; the list may have gaps`);
+  if (historyStale) warnings.push(`history stopped updating (newest sample ${historyAge ?? "?"}s old)`);
   const transitions = log.entries;
   const structuredContent = view === "alerts"
-    ? { ...header, current: snap["alerts"] ?? [], log_status: log.log_status, transitions }
-    : { ...header, log_status: log.log_status, newest_sample_age_seconds: historyAge, history_stale: historyStale, history: log.entries };
-  const warn = log.log_status === "unreadable" || (view === "history" && log.log_status === "absent")
-    ? ` WARNING: ${file} is ${log.log_status}; this is missing evidence, not a clean record.`
-    : log.log_status === "partial" ? ` WARNING: ${file} had skipped or unreachable records; the list may have gaps.`
-    : historyStale ? ` WARNING: history stopped updating (newest sample ${historyAge ?? "?"}s old).` : "";
-  return { text: JSON.stringify(structuredContent) + warn, isError: false, structuredContent };
+    ? { ...header, warnings, current: snap["alerts"] ?? [], log_status: log.log_status, transitions }
+    : { ...header, warnings, log_status: log.log_status, newest_sample_age_seconds: historyAge, history_stale: historyStale, history: log.entries };
+  return { text: JSON.stringify(structuredContent), isError: false, structuredContent };
 }
