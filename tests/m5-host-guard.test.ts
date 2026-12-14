@@ -25,6 +25,7 @@ case $1 in
     [ -n "\${STUB_LS:-}" ] || exit 0
     case "$*" in
       *"-p Id"*) echo llama-swap.service ;;
+      *"-p MainPID"*) echo 555 ;;
       *"-p User"*) echo llama-swap ;;
       *"-p SupplementaryGroups"*) echo "$STUB_LS" ;;
     esac ;;
@@ -162,6 +163,14 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     expect(existsSync(join(dir, "etc/udev/rules.d/70-m5-host-guard-gpu.rules"))).toBe(false);
     expect(run("rollback").status).toBe(0);
     env.STUB_LS = "render video";
+    // Configured with render but the running process predates it: nothing is narrowed.
+    mkdirSync(join(dir, "proc/555"), { recursive: true });
+    writeFileSync(join(dir, "proc/555/status"), "Uid:\t994\t994\t994\t994\nGid:\t994\t994\t994\t994\nGroups:\t994\n");
+    r = run("apply");
+    expect(r.status).toBe(3);
+    expect(r.stdout).not.toContain("narrowed");
+    expect(run("rollback").status).toBe(0);
+    writeFileSync(join(dir, "proc/555/status"), "Uid:\t994\t994\t994\t994\nGid:\t994\t994\t994\t994\nGroups:\t992 994\n");
     r = run("apply");
     expect(r.status, r.stderr + r.stdout).toBe(0);
     expect(r.stdout).toContain("narrowed");
@@ -262,6 +271,13 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     expect(r.stdout).toContain("differs");
   });
 
+  it("refuses an account whose primary group is render", () => {
+    writeFileSync(join(dir, "passwd"), readFileSync(join(dir, "passwd"), "utf8").replace("magnus:x:1000:1000:", "magnus:x:1000:992:"));
+    const r = run("apply");
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("primary group");
+  });
+
   it("always keeps ssh in the allow-list and rejects bad ports", () => {
     env.ALLOW_TCP = "8080";
     expect(run("render-nft").stdout).toContain("tcp dport { 22, 8080 } accept");
@@ -307,27 +323,6 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     expect(r.stderr).toContain("cap stays in force");
     expect(readFileSync(join(env.CG, "user.slice/user-1000.slice/memory.max"), "utf8").trim()).toBe(String(16 * 2 ** 30));
     expect(existsSync(join(dir, "run/systemd/system/user-1000.slice.d/99-m5-host-guard-lift.conf"))).toBe(false);
-  });
-
-  it("gpu-run starts an owner envelope as a system unit with the GPU groups and allowed properties only", () => {
-    expect(run("apply").status).toBe(0);
-    env.SUDO_UID = "1000";
-    expect(run("gpu-run", "--unit", "lfm3-canary-1", "--", "true").stderr).toContain("maintenance window");
-    const soon = String(Date.now() + 120_000);
-    expect(run("gpu-run", "--deadline-ms", soon, "--unit", "x", "--", "true").stderr).toContain("ends too soon");
-    const deadline = String(Date.now() + 3_600_000);
-    expect(run("gpu-run", "--deadline-ms", deadline, "--unit", "x", "--background", "--", "true").status).not.toBe(0);
-    expect(run("gpu-run", "--deadline-ms", deadline, "--unit", "x", "-p", "Type=oneshot", "--", "true").status).not.toBe(0);
-    expect(run("gpu-run", "--deadline-ms", deadline, "--unit", "x", "-p", "TimeoutStopSec=infinity", "--", "true").status).not.toBe(0);
-    const r = run("gpu-run", "--deadline-ms", deadline, "--unit", "lfm3-canary-1", "-p", "MemoryMax=40G", "--", "llama-server", "-ngl", "999");
-    expect(r.status, r.stderr).toBe(0);
-    const log = readFileSync(join(dir, "state/log"), "utf8");
-    expect(log).toMatch(/systemd-run --quiet --collect --wait --pipe --unit=lfm3-canary-1 --slice=system.slice --uid=1000 --gid=1000 -p SupplementaryGroups=render video .*-p OOMScoreAdjust=1000 .*-p MemoryMax=32G -p MemorySwapMax=0 -p MemoryMax=40G -p Type=exec -p RuntimeMaxSec=3[0-9]{3} -p TimeoutStopSec=60s -p KillMode=control-group -- llama-server -ngl 999/);
-    expect(run("gpu-run", "--deadline-ms", deadline, "--unit", "x", "-p", "ExecStartPre=/bin/sh", "--", "true").status).not.toBe(0);
-    expect(run("gpu-run", "--deadline-ms", deadline, "--unit", "x", "-p", "RuntimeMaxSec=99999", "--", "true").status).not.toBe(0);
-    expect(run("gpu-run", "--deadline-ms", deadline, "--unit", "../x", "--", "true").status).not.toBe(0);
-    env.SUDO_UID = "994";
-    expect(run("gpu-run", "--deadline-ms", deadline, "--unit", "x", "--", "true").stderr).toContain("not a guarded human account");
   });
 
   it("rollback removes everything and restores GPU group membership", () => {

@@ -15,8 +15,6 @@
 #                                                     # minutes, then it restores itself
 #   sudo m5-host-guard restore                        # end a lift early
 #   sudo m5-host-guard rollback                       # remove everything apply installed
-#   sudo m5-host-guard gpu-run --deadline-ms "$M5_MAINTENANCE_CHILD_DEADLINE_AT" --unit NAME \
-#        [-p KEY=VALUE]... -- CMD [ARGS...]   # GPU envelope, foreground, inside a maintenance window
 #
 # Barriers:
 #   1. Memory: each human login account (UID_MIN..59999 with a login shell) gets a cap on its
@@ -29,15 +27,9 @@
 #      contain an -ngl server. Human accounts are removed from the render and video groups;
 #      llama-swap and envelope units get the GPU through their own SupplementaryGroups and
 #      DeviceAllow. Applies to new logins; existing sessions keep the groups until they end.
-#      Owner-approved evaluation envelopes that need the GPU (formerly `systemd-run --user ...`)
-#      run through `sudo m5-host-guard gpu-run`, only as the child of an exclusive maintenance window
-#      (`npm run maintenance:run`, which holds the GPU lease and admission fence and exports
-#      M5_MAINTENANCE_CHILD_DEADLINE_AT): the unit gets RuntimeMaxSec ending 5 minutes before that
-#      deadline and gpu-run refuses without one. The deadline is the window client's own value, not
-#      proof of a live lease: the window client is what holds the lease; gpu-run runs in the
-#      foreground so the window stays open until the unit is gone. It is a transient system unit as the invoking owner with
-#      SupplementaryGroups=render video, outside the login cap, OOMScoreAdjust=1000 (it dies
-#      before production), only an allow-list of resource properties, and a journal record.
+#      Owner-approved GPU evaluation envelopes that launch their model with `systemd-run --user`
+#      lose the GPU after apply; a launcher bound to the verified maintenance window (start and
+#      teardown) is INFER-599, not part of this script.
 #      A world-accessible /dev/kfd or renderD* node is narrowed to 0660 root:render (udev rule plus
 #      chmod), but only when llama-swap.service runs as root or has the render group.
 #   3. Network: an nftables table drops inbound traffic on the tailnet interface except
@@ -299,6 +291,20 @@ gpu_nodes() { local d; for d in "$DEV/kfd" "$DEV"/dri/renderD*; do [ -e "$d" ] &
 world_accessible() { [[ $(stat -c '%a' "$1") =~ [2367]$ ]]; }
 
 llama_swap_has_render() {  # the production runtime must keep the GPU after nodes are narrowed
+  config_has_render && live_has_render
+}
+
+live_has_render() {  # the running service process, not just its configuration for future starts
+  local pid rgid
+  pid=$(systemctl show llama-swap.service -p MainPID --value 2>/dev/null || true)
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+  rgid=$(awk -F: '$1 == "render" {print $3}' "$GROUPDB")
+  [ -n "$rgid" ] || return 1
+  awk -v g="$rgid" '/^Uid:/ && $2 == 0 {f = 1} /^(Gid|Groups):/ {for (i = 2; i <= NF; i++) if ($i == g) f = 1} END {exit !f}' \
+    "${M5_HOST_GUARD_PROC:-/proc}/$pid/status" 2>/dev/null
+}
+
+config_has_render() {
   local user groups
   user=$(systemctl show llama-swap.service -p User --value 2>/dev/null || true)
   groups=$(systemctl show llama-swap.service -p SupplementaryGroups --value 2>/dev/null || true)
@@ -314,6 +320,13 @@ sshd_ports() {  # configured and live ssh ports (sshd -T, sshd listeners, ssh.so
     ss -Hltnp 2>/dev/null | awk '/"sshd/ {p = $4; sub(/.*:/, "", p); print p}' || true
     systemctl show ssh.socket -p Listen --value 2>/dev/null | grep -oE ':[0-9]+ ' | tr -d ': ' || true
   } | { grep -E '^[0-9]+$' || true; } | sort -u
+}
+
+primary_gpu_accounts() {  # human accounts whose primary group is render or video
+  local gids
+  gids=" $(awk -F: '$1 == "render" || $1 == "video" {printf "%s ", $3}' "$GROUPDB")"
+  passwd_db | awk -F: -v gids="$gids" -v min="$(uid_min)" '
+    $3 >= min && $3 < 60000 && $7 !~ /(nologin|false)$/ && $7 != "" && index(gids, " " $4 " ") { printf "%s ", $1 }'
 }
 
 # ---------- plan ----------
@@ -478,7 +491,9 @@ install_self() {
     install -m 0755 "$src" "$BIN.new"
     mv -f "$BIN.new" "$BIN"
   fi
-  # Remember the settings so lift/restore/verify from the installed copy use the same values.
+}
+
+save_settings() {  # only after apply_memory accepted them, so a lift's restore never uses rejected ones
   {
     echo "MEM_HIGH=$MEM_HIGH"
     echo "MEM_MAX=$MEM_MAX"
@@ -516,6 +531,9 @@ preflight() {  # every check that can fail runs before the first change
   ip link show "$TAILNET_IF" >/dev/null 2>&1 || die "interface $TAILNET_IF not found; set TAILNET_IF"
   render_nft | nft -c -f - || die "nft rejected the rules; nothing changed"
   human_accounts | grep -q . || die "no human login account found; refusing to guess"
+  local pg
+  pg=$(primary_gpu_accounts)
+  [ -z "$pg" ] || die "account(s) with render/video as primary group: $pg; change that first. Nothing changed."
   # A GPU job running in a login session (e.g. an envelope started with systemd-run --user) would
   # be capped or lose the GPU at its next start: wait until it has finished.
   local uid name pid
@@ -538,6 +556,7 @@ do_apply() {
   say "applying"
   install_self   # first, so `sudo m5-host-guard rollback` exists even if a later step fails
   apply_memory
+  save_settings
   apply_gpu
   apply_net
   do_verify
@@ -570,6 +589,7 @@ do_verify() {
       if group_members "$g" | grep -qxF "$name"; then echo "FAIL: $name is still in group $g"; fail=1; fi
     done
   done <"$ETC/accounts"
+  [ -z "$(primary_gpu_accounts)" ] || { echo "FAIL: render/video is a primary group of: $(primary_gpu_accounts)"; fail=1; }
   # A human account created after apply has no cap yet.
   while read -r uid name; do
     grep -q "^$uid " "$ETC/accounts" || { echo "FAIL: account $name ($uid) has no cap; rerun apply"; fail=1; }
@@ -648,53 +668,21 @@ do_restore() {
 
 prior_value() { [[ $1 =~ ^[0-9]+$ ]] && echo "$1" || echo infinity; }
 
-restore_prior() {  # $1 uid: put back the limits a running slice had before the guard
-  local hi mx sw
-  systemctl is-active --quiet "user-$1.slice" || return 0
+restore_prior() {  # $1 uid: put back the limits a slice had before the guard
+  local hi mx sw ctl
   read -r _ hi mx sw < <(grep "^$1 " "$ETC/prior" 2>/dev/null || echo "$1 max max max")
+  if ! systemctl is-active --quiet "user-$1.slice"; then
+    # set-property --runtime left drop-ins in system.control; with no earlier limit they are the
+    # guard's own and go, so the next login starts uncapped.
+    ctl=$P/run/systemd/system.control/user-$1.slice.d
+    if [ "$hi $mx $sw" = "max max max" ]; then
+      rm -f "$ctl/50-MemoryHigh.conf" "$ctl/50-MemoryMax.conf" "$ctl/50-MemorySwapMax.conf"
+      rmdir "$ctl" 2>/dev/null || true
+    fi
+    return 0
+  fi
   systemctl set-property --runtime "user-$1.slice" MemoryHigh="$(prior_value "$hi")" \
     MemoryMax="$(prior_value "$mx")" MemorySwapMax="$(prior_value "$sw")"
-}
-
-# ---------- gpu-run ----------
-GPU_RUN_PROPS='MemoryHigh|MemoryMax|MemorySwapMax|CPUWeight|CPUQuota|IOWeight|Nice'
-
-do_gpu_run() {
-  need_root
-  local unit="" deadline="" props=() name home gid now left
-  while [ $# -gt 0 ]; do
-    case $1 in
-      --unit) unit=${2:-}; shift 2 ;;
-      --deadline-ms) deadline=${2:-}; shift 2 ;;
-      -p)
-        [[ ${2:-} =~ ^($GPU_RUN_PROPS)=[A-Za-z0-9.%]+$ ]] || die "property not allowed: ${2:-} (allowed: ${GPU_RUN_PROPS//|/, })"
-        props+=(-p "$2"); shift 2 ;;
-      --) shift; break ;;
-      *) die "usage: m5-host-guard gpu-run --deadline-ms MS --unit NAME [-p KEY=VALUE]... -- CMD [ARGS...]" ;;
-    esac
-  done
-  [ $# -gt 0 ] || die "no command given"
-  [[ $deadline =~ ^[0-9]{13}$ ]] || die "gpu-run runs only inside an exclusive maintenance window: pass --deadline-ms \"\$M5_MAINTENANCE_CHILD_DEADLINE_AT\""
-  now=$(date +%s)
-  left=$(( deadline / 1000 - now - 300 ))
-  [ "$left" -ge 60 ] || die "the maintenance window ends too soon (less than 6 minutes left)"
-  [[ $unit =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "--unit must match ^[a-z0-9][a-z0-9-]{0,62}$"
-  [[ ${SUDO_UID:-} =~ ^[0-9]+$ ]] || die "run through sudo as the owner account"
-  [ -s "$ETC/accounts" ] && name=$(awk -v u="$SUDO_UID" '$1 == u {print $2}' "$ETC/accounts")
-  [ -n "${name:-}" ] || die "UID $SUDO_UID is not a guarded human account"
-  gid=$(passwd_db | awk -F: -v u="$SUDO_UID" '$3 == u {print $4; exit}')
-  home=$(passwd_db | awk -F: -v u="$SUDO_UID" '$3 == u {print $6; exit}')
-  [[ $gid =~ ^[0-9]+$ ]] && [ -d "$home" ] || [ -n "$P" ] || die "cannot resolve $name's group or home"
-  # Unit, account, launcher and limit only: arguments can carry prompts and stay out of the journal.
-  logger -t m5-host-guard "gpu-run unit=$unit user=$name launcher=${1##*/} runtime_max=${left}s" 2>/dev/null || true
-  # Foreground only: the maintenance-window child waits for the unit, so the window (GPU lease and
-  # admission fence) is held until the unit has stopped. Type=exec makes RuntimeMaxSec apply and
-  # TimeoutStopSec bounds the stop well inside the 5-minute margin.
-  exec systemd-run --quiet --collect --wait --pipe --unit="$unit" --slice=system.slice \
-    --uid="$SUDO_UID" --gid="$gid" -p SupplementaryGroups="render video" \
-    -p WorkingDirectory="$home" -p OOMScoreAdjust=1000 -p NoNewPrivileges=yes \
-    -p MemoryMax=32G -p MemorySwapMax=0 ${props[@]+"${props[@]}"} \
-    -p Type=exec -p RuntimeMaxSec="$left" -p TimeoutStopSec=60s -p KillMode=control-group -- "$@"
 }
 
 # ---------- rollback ----------
@@ -705,6 +693,10 @@ do_rollback() {
   systemctl disable --now "$CHECK_UNIT.timer" >/dev/null 2>&1 || true
   systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
   nft delete table inet "$TABLE" 2>/dev/null || true
+  if nft list table inet "$TABLE" >/dev/null 2>&1 || systemctl is-active --quiet "$UNIT" \
+      || systemctl is-active --quiet "$CHECK_UNIT.timer"; then
+    die "the tailnet table or its units are still active; nothing else rolled back, rerun rollback"
+  fi
   rm -f "$UNIT_DIR/$UNIT" "$UNIT_DIR/$CHECK_UNIT.service" "$UNIT_DIR/$CHECK_UNIT.timer" "$ETC/tailnet.nft"
   for f in "$UNIT_DIR"/user-*.slice.d/$DROPIN "$RUN_DIR"/user-*.slice.d/$LIFT; do
     [ -e "$f" ] || continue
@@ -751,7 +743,6 @@ case $cmd in
   lift) load_settings; do_lift "${2:-120}" ;;
   restore) load_settings; do_restore ;;
   rollback) do_rollback ;;
-  gpu-run) load_settings; shift; do_gpu_run "$@" ;;
   render-nft) do_render() { validate_settings; render_nft; }; do_render ;;
-  *) die "usage: $0 plan|apply|verify|lift [minutes]|restore|rollback|gpu-run" ;;
+  *) die "usage: $0 plan|apply|verify|lift [minutes]|restore|rollback" ;;
 esac
