@@ -18,9 +18,6 @@ let cred: string;
 function snapshot(generated: string, alerts: object[]): void {
   writeFileSync(join(obs, "snapshot.json"), JSON.stringify({ schema: "m5-observe/v1", generated_at: generated, alerts }));
 }
-function events(lines: object[]): void {
-  writeFileSync(join(obs, "alerts.jsonl"), lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
-}
 function setCred(url: string): void {
   writeFileSync(join(cred, "ratatoskr"), `RATATOSKR_SEND_API_KEY=${KEY}\nRATATOSKR_OWNER_CHAT_ID=42\nNOTIFY_URL=${url}\n`);
 }
@@ -76,10 +73,9 @@ const LISTENER = { key: "listener:tcp:100.76.72.59:18099:1013228", kind: "expose
 const SWAP = { key: "swap-high", kind: "memory", severity: "warning", text: "swap 59 % used" };
 
 describe("m5-observe notifier", () => {
-  it("first run reports the critical alerts of the current snapshot only, then only new transitions", async () => {
-    snapshot("2026-12-14T22:30:00Z", [SWAP, LISTENER]);
-    events([{ time: "2026-12-14T22:01:00Z", event: "raised", ...LISTENER }]);
-    expect(dry().stdout).toContain("CRITICAL now: llama-server (pid 1013228");
+  it("first run always sends (proving the route), then only new criticals, escalations and clears", async () => {
+    snapshot("2026-12-14T22:59:00Z", [SWAP, LISTENER]);
+    expect(dry().stdout).toContain("notifier started; 1 critical alert(s) now\nCRITICAL: llama-server (pid 1013228");
     expect(dry().stdout).not.toContain("swap");
 
     let r = await run();
@@ -87,36 +83,32 @@ describe("m5-observe notifier", () => {
     expect(received).toHaveLength(1);
     expect(received[0].auth).toBe(`Bearer ${KEY}`);
     expect(received[0].body.chat_id).toBe(42);
-    expect(received[0].body.text).toMatch(/^M5\[observe\] .+:\nCRITICAL now: llama-server/);
+    expect(received[0].body.text).toMatch(/^M5\[observe\] .+:\nnotifier started/);
     expect(JSON.stringify(received[0].body)).not.toContain(KEY);
 
     // Nothing new: nothing sent.
-    r = await run();
+    await run();
     expect(received).toHaveLength(1);
 
-    // A warning is not pushed; a new critical is; the sent one clears.
-    events([
-      { time: "2026-12-14T22:01:00Z", event: "raised", ...LISTENER },
-      { time: "2026-12-14T22:40:00Z", event: "raised", ...SWAP },
-      { time: "2026-12-14T22:41:00Z", event: "raised", key: "oom:x:1", kind: "oom_kill", severity: "critical", text: "OOM kill llama-server pid 777" },
-      { time: "2026-12-14T22:42:00Z", event: "cleared", key: LISTENER.key, kind: LISTENER.kind, text: LISTENER.text },
-      { time: "2026-12-14T22:42:00Z", event: "cleared", key: SWAP.key, kind: SWAP.kind, text: SWAP.text },
-    ]);
+    // A warning that later becomes critical under the same key is pushed then; the sent one clears.
+    const GPU = { key: "unsupervised:llama-server:5:99", kind: "unsupervised_process", severity: "warning", text: "llama-server pid 5 rss 300 MiB" };
+    snapshot("2026-12-14T22:59:30Z", [SWAP, GPU]);
+    r = await run();
+    expect(received).toHaveLength(2);
+    expect(received[1].body.text).toContain(`cleared: ${LISTENER.key}`);
+    expect(received[1].body.text).not.toContain("pid 5");
+    snapshot("2026-12-14T23:00:00Z", [SWAP, { ...GPU, severity: "critical", text: "llama-server pid 5 rss 9000 MiB; uses the GPU" }]);
     r = await run();
     expect(r.code).toBe(0);
-    expect(received).toHaveLength(2);
-    const t = received[1].body.text as string;
-    expect(t).toContain("CRITICAL: OOM kill llama-server pid 777");
-    expect(t).toContain("cleared: llama-server (pid 1013228");
-    expect(t).not.toContain("swap");
+    expect(received).toHaveLength(3);
+    expect(received[2].body.text).toContain("CRITICAL: llama-server pid 5 rss 9000 MiB; uses the GPU");
     const st = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
-    expect(st.cursor).toBe("2026-12-14T22:42:00Z");
-    expect(Object.keys(st.sent)).toEqual(["oom:x:1"]);
+    expect(Object.keys(st.sent)).toEqual([GPU.key]);
     expect(readFileSync(join(state, "state.json"), "utf8")).not.toContain(KEY);
   });
 
-  it("keeps the cursor when the send fails, and retries next run", async () => {
-    snapshot("2026-12-14T22:30:00Z", [LISTENER]);
+  it("keeps the state when the send fails, and retries next run", async () => {
+    snapshot("2026-12-14T22:59:00Z", [LISTENER]);
     status = 500;
     let r = await run();
     expect(r.code).toBe(1);
@@ -130,27 +122,33 @@ describe("m5-observe notifier", () => {
     expect(existsSync(join(state, "state.json"))).toBe(true);
   });
 
-  it("counts old backlog instead of sending it, caps lines, and skips a torn last record", async () => {
-    writeFileSync(join(state, "state.json"), JSON.stringify({ cursor: "2026-12-14T00:00:00Z", sent: {} }));
-    const many = Array.from({ length: 14 }, (_, i) => ({ time: "2026-12-14T22:50:00Z", event: "raised", key: `k${i}`, kind: "exposed_listener", severity: "critical", text: `listener ${i}` }));
-    writeFileSync(join(obs, "alerts.jsonl"),
-      [{ time: "2026-12-14T01:00:00Z", event: "raised", key: "old", kind: "oom_kill", severity: "critical", text: "old" }, ...many]
-        .map((l) => JSON.stringify(l)).join("\n") + "\n{\"time\": \"2026-12-14T22:59");
-    const out = dry().stdout;
-    expect(out).toContain("1 older critical alert(s) not sent");
-    expect(out).toContain("…and 5 more"); // the stale note comes first and takes one of the 10 lines
-    expect(out.split("\n").filter((l) => l.startsWith("CRITICAL:"))).toHaveLength(9);
+  it("does not follow a redirect with the key", async () => {
+    snapshot("2026-12-14T22:59:00Z", [LISTENER]);
+    status = 302;
+    const r = await run();
+    expect(r.code).toBe(1);
+    expect(received).toHaveLength(1); // only the original request
   });
 
-  it("refuses to run without a usable credential, and the test message carries no alert content", async () => {
+  it("caps lines and ignores a stale snapshot", async () => {
+    const many = Array.from({ length: 14 }, (_, i) => ({ key: `k${i}`, kind: "exposed_listener", severity: "critical", text: `listener ${i}` }));
+    snapshot("2026-12-14T22:59:00Z", many);
+    const out = dry().stdout;
+    expect(out).toContain("…and 5 more"); // the first-run line takes one of the 10 lines
+    expect(out.split("\n").filter((l) => l.startsWith("CRITICAL:"))).toHaveLength(9);
+    snapshot("2026-12-14T21:00:00Z", many);
+    const r = await run();
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("nothing sent");
+    expect(received).toHaveLength(0);
+  });
+
+  it("refuses to run without a usable credential", async () => {
+    snapshot("2026-12-14T22:59:00Z", [LISTENER]);
     writeFileSync(join(cred, "ratatoskr"), "RATATOSKR_SEND_API_KEY=\n");
-    let r = await run();
+    const r = await run();
     expect(r.code).toBe(2);
     expect(received).toHaveLength(0);
-    setCred(url);
-    r = await run(["--test"]);
-    expect(r.code).toBe(0);
-    expect(received[0].body.text).toContain("notifier installed");
   });
 
   it("does nothing before the observer has written a snapshot", async () => {

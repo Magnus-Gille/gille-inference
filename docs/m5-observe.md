@@ -128,27 +128,38 @@ The argv secret scan is linear in the size of the command line.
 ## Owner push for critical alerts (INFER-616)
 
 The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` →
-`m5-observe-notify.service` (account `m5-notify`, no capabilities, network limited to localhost and
-the tailnet), runs `notify.py` about once a minute. It reads `alerts.jsonl` and `snapshot.json`
-through the same read-only ACL. Each run sends the owner at most one message through Ratatoskr's
-authenticated tailnet-only `/api/send` endpoint, the same channel as the autonomy hook.
+`m5-observe-notify.service`, runs `notify.py` about once a minute.
 
-- **What is sent:** every `raised` transition with severity `critical`, and later the `cleared`
-  transition of each alert that was sent. Warnings are never pushed.
-- **First run:** sends the critical alerts of the current snapshot, not the history.
-- **Content:** only the observer's own alert text (program, pid, user, unit, address and port). It
-  never carries argv values or content. At most 10 lines and 3000 bytes per message.
-- **Delivery:** at least once. The cursor in `/var/lib/m5-observe-notify/state.json` advances only
-  after Ratatoskr accepts the message, so a failed send is retried on the next run. Unsent critical
-  events older than 6 h are counted instead of listed.
-- **Credential:** `/etc/m5-observe/notify.env` (root 0600, reaches the unit only through
-  `LoadCredential`) holds only `RATATOSKR_SEND_API_KEY`, `RATATOSKR_OWNER_CHAT_ID` and optionally
-  `NOTIFY_URL` (default `http://huginmunin:3034/api/send`).
-  - When the file is absent, `install` copies just those lines from `NOTIFY_ENV_FROM` (default:
-    the gateway's `/home/magnus/home-server-eval/.env`). It refuses to continue if they are missing.
-  - `install` then sends one test message. A failed test is reported but does not stop the
-    observer.
-- **Check without sending:** `sudo -u m5-notify python3 -I /usr/local/libexec/m5-observe/notify.py --dry-run`.
+- **Boundary:** it runs as account `m5-notify`, with no capabilities, and its network is limited
+  to localhost and the tailnet. It reads `snapshot.json` through the same read-only ACL as the
+  other readers. Each run sends the owner at most one message through Ratatoskr's authenticated,
+  tailnet-only `/api/send` endpoint, the same channel as the autonomy hook.
+- **What is sent:** the snapshot's critical alerts are diffed against what was already sent
+  (`/var/lib/m5-observe-notify/state.json`). A critical alert not sent yet is pushed, including
+  one first raised as a warning that has since become critical. A sent alert that has left the
+  snapshot is pushed as `cleared`. Warnings are never pushed.
+- **Why a diff, not a log:** there is no log cursor, so a torn read, a log rewrite or a clock step
+  cannot skip an alert.
+- **Stale snapshots:** a snapshot more than 5 minutes off the clock is ignored, and nothing is
+  sent from it.
+- **First run:** the first run (no state) always sends a message, even when nothing is critical,
+  so installing it proves the credential and the sandboxed route.
+- **Content:** only the observer's own alert text: program, pid, user, unit, address and port. It
+  never includes argv values or other content. A message has at most 10 lines and 3000 bytes.
+- **Delivery:** at least once. The state advances only after Ratatoskr accepts the message, so a
+  failed send is retried on the next run. Redirects are refused, so the key is never resent.
+- **Credential:**
+  - It lives in `/etc/m5-observe/notify.env` (root 0600) and reaches the unit only through
+    `LoadCredential`. The file holds only `RATATOSKR_SEND_API_KEY`, `RATATOSKR_OWNER_CHAT_ID` and
+    optionally `NOTIFY_URL` (default `http://huginmunin:3034/api/send`).
+  - When the file is absent, `install` copies just those lines from `NOTIFY_ENV_FROM`. The default
+    source is the gateway's `/home/magnus/home-server-eval/.env`.
+  - The copy happens before anything is stopped. If the lines are missing, `install` changes
+    nothing.
+- **Failures:** a notifier failure (first send, verify) disables only the notifier and never the
+  observer.
+- **Check without sending:**
+  `sudo -u m5-notify python3 -I /usr/local/libexec/m5-observe/notify.py --dry-run --state /tmp/x`.
 
 ## Install, verify, remove (owner, as root)
 

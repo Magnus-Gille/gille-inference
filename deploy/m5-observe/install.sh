@@ -103,7 +103,8 @@ READER_OK=()
 find_readers() {
   READER_OK=()
   for u in "${READER_LIST[@]}"; do
-    if id -u "$u" >/dev/null 2>&1; then READER_OK+=("$u"); else echo "reader $u does not exist: skipped" >&2; fi
+    if id -u "$u" >/dev/null 2>&1; then READER_OK+=("$u")
+    elif [ "$u" != "$NOTIFY_USER" ]; then echo "reader $u does not exist: skipped" >&2; fi
   done
 }
 find_readers
@@ -163,13 +164,15 @@ check_account() {
   esac
 }
 
-# The notifier's credential: only the Ratatoskr lines, copied once from NOTIFY_ENV_FROM (read
-# without following a symlink), into a root-only file. Never printed.
-make_notify_env() {
-  [ ! -L "$ETC/notify.env" ] || die "$ETC/notify.env is a symlink"
+# The notifier's credential: only the Ratatoskr lines, taken once from NOTIFY_ENV_FROM (read
+# without following a symlink) into the private stage, before anything is stopped or changed;
+# install_notify_env later puts it into a root-only file. Never printed.
+NOTIFY_ENV_STAGED=0
+stage_notify_env() {
+  [ ! -L "$ETC/notify.env" ] || die "$ETC/notify.env is a symlink; nothing was changed"
   if [ -e "$ETC/notify.env" ]; then echo "keeping existing $ETC/notify.env"; return 0; fi
-  local tmp; tmp=$(mktemp "$ETC/.notify.env.XXXXXX")
-  chmod 0600 "$tmp"
+  local tmp="$STAGE/notify.env"
+  (umask 077 && : >"$tmp")
   if ! /usr/bin/python3 -I -c '
 import os, re, stat, sys
 fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -190,51 +193,67 @@ with open(sys.argv[2], "w") as f:
             f.write("%s=%s\n" % (k, got[k]))
 ' "$NOTIFY_ENV_FROM" "$tmp"; then
     rm -f "$tmp"
-    die "cannot take the Ratatoskr credential from NOTIFY_ENV_FROM=$NOTIFY_ENV_FROM; nothing was started"
+    die "cannot take the Ratatoskr credential from NOTIFY_ENV_FROM=$NOTIFY_ENV_FROM; nothing was changed"
   fi
-  chown root:root "$tmp" && mv -f "$tmp" "$ETC/notify.env"
+  NOTIFY_ENV_STAGED=1
+}
+install_notify_env() {
+  [ "$NOTIFY_ENV_STAGED" = 1 ] || return 0
+  [ ! -e "$ETC/notify.env" ] && [ ! -L "$ETC/notify.env" ] || die "$ETC/notify.env appeared during install"
+  install -o root -g root -m 0600 "$STAGE/notify.env" "$ETC/notify.env"
   echo "created $ETC/notify.env (root 0600) from $NOTIFY_ENV_FROM"
 }
 
 # Both units must load from the files installed here, with no pending reload.
 check_units_loaded() {
   local u fail=0
-  for u in m5-observe.service m5-observe.timer m5-observe-notify.service m5-observe-notify.timer; do
+  for u in "$@"; do
     [ "$(systemctl show -p FragmentPath --value "$u")" = "$UNITS/$u" ] || { echo "$u is not loaded from $UNITS/$u"; fail=1; }
     [ "$(systemctl show -p NeedDaemonReload --value "$u")" = no ] || { echo "$u needs daemon-reload"; fail=1; }
   done
   return "$fail"
 }
 
-verify() {
-  local fail=0 u f
-  # Never execute an installed collector that is not the reviewed one.
-  cmp -s "$STAGE/collect.py" "$LIBEXEC/collect.py" || { echo "DIFFERS from $SHA: $LIBEXEC/collect.py"; return 1; }
-  cmp -s "$STAGE/notify.py" "$LIBEXEC/notify.py" || { echo "DIFFERS from $SHA: $LIBEXEC/notify.py"; fail=1; }
-  for f in m5-observe.service m5-observe.timer m5-observe-notify.service m5-observe-notify.timer; do
+# The notifier's own checks. A failure here disables only the notifier, never the observer.
+verify_notify() {
+  local fail=0 f d
+  cmp -s "$STAGE/notify.py" "$LIBEXEC/notify.py" || { echo "DIFFERS from $SHA: $LIBEXEC/notify.py"; return 1; }
+  for f in m5-observe-notify.service m5-observe-notify.timer; do
     cmp -s "$STAGE/$f" "$UNITS/$f" || { echo "DIFFERS from $SHA: $UNITS/$f"; fail=1; }
   done
-  [ "$(systemctl show -p User --value m5-observe.service)" = "$SVC_USER" ] || { echo "service does not run as $SVC_USER"; fail=1; }
+  check_units_loaded m5-observe-notify.service m5-observe-notify.timer || fail=1
+  d=$(systemctl show -p DropInPaths --value m5-observe-notify.service m5-observe-notify.timer) || { echo "systemctl show failed"; fail=1; }
+  [ -z "$(printf %s "$d" | tr -d '\n')" ] || { echo "drop-ins change the notifier units: $d"; fail=1; }
   [ "$(systemctl show -p User --value m5-observe-notify.service)" = "$NOTIFY_USER" ] || { echo "notifier does not run as $NOTIFY_USER"; fail=1; }
-  check_account || fail=1
+  [ -z "$(systemctl show -p CapabilityBoundingSet --value m5-observe-notify.service)" ] || { echo "notifier has capabilities"; fail=1; }
   check_account "$NOTIFY_USER" || fail=1
   [ "$(stat -c '%U:%G %a' "$LIBEXEC/notify.py")" = "root:root 755" ] || { echo "notify.py not root 0755"; fail=1; }
   [ -f "$ETC/notify.env" ] && [ ! -L "$ETC/notify.env" ] && [ "$(stat -c '%U:%G %a' "$ETC/notify.env")" = "root:root 600" ] \
     || { echo "$ETC/notify.env missing or not root 0600"; fail=1; }
+  probe "$NOTIFY_USER" -r "$STATE/snapshot.json" || { echo "$NOTIFY_USER cannot read the snapshot"; fail=1; }
   systemctl is-enabled --quiet m5-observe-notify.timer || { echo "notify timer not enabled"; fail=1; }
   systemctl is-active --quiet m5-observe-notify.timer || { echo "notify timer not active"; fail=1; }
-  # A failed send (Ratatoskr unreachable) is retried by the next run; it must not stop the observer.
+  # A failed send (Ratatoskr unreachable) is retried by the next run: reported, not fatal.
   [ "$(systemctl show -p Result --value m5-observe-notify.service)" = success ] \
     || echo "WARNING: last notify run failed (retried each minute): journalctl -u m5-observe-notify" >&2
-  [ -z "$(systemctl show -p CapabilityBoundingSet --value m5-observe-notify.service)" ] || { echo "notifier has capabilities"; fail=1; }
-  check_units_loaded || fail=1
+  [ "$fail" = 0 ] && [ "$PROBE_FAIL" = 0 ] || return 1
+  echo "notifier verify OK"
+}
+
+verify() {
+  local fail=0 u f
+  # Never execute an installed collector that is not the reviewed one.
+  cmp -s "$STAGE/collect.py" "$LIBEXEC/collect.py" || { echo "DIFFERS from $SHA: $LIBEXEC/collect.py"; return 1; }
+  for f in m5-observe.service m5-observe.timer; do cmp -s "$STAGE/$f" "$UNITS/$f" || { echo "DIFFERS from $SHA: $UNITS/$f"; fail=1; }; done
+  [ "$(systemctl show -p User --value m5-observe.service)" = "$SVC_USER" ] || { echo "service does not run as $SVC_USER"; fail=1; }
+  check_account || fail=1
+  check_units_loaded m5-observe.service m5-observe.timer || fail=1
   /usr/bin/python3 -I "$STAGE/collect.py" --check-policy || { echo "policy.json has invalid keys"; fail=1; }
   [ "$(stat -c '%U:%G %a' "$LIBEXEC/collect.py")" = "root:root 755" ] || { echo "collect.py not root 0755"; fail=1; }
   [ "$(stat -c '%U %a' "$ETC/policy.json")" = "root 644" ] || { echo "policy.json not root 0644"; fail=1; }
   /usr/bin/python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$ETC/policy.json" || { echo "policy.json invalid"; fail=1; }
   local dropins caps amb
-  dropins=$(systemctl show -p DropInPaths --value m5-observe.service m5-observe.timer m5-observe-notify.service m5-observe-notify.timer) \
-    || { echo "systemctl show failed"; fail=1; }
+  dropins=$(systemctl show -p DropInPaths --value m5-observe.service m5-observe.timer) || { echo "systemctl show failed"; fail=1; }
   [ -z "$(printf %s "$dropins" | tr -d '\n')" ] || { echo "drop-ins change the units: $dropins"; fail=1; }
   systemctl is-enabled --quiet m5-observe.timer || { echo "timer not enabled"; fail=1; }
   systemctl is-active --quiet m5-observe.timer || { echo "timer not active"; fail=1; }
@@ -291,6 +310,8 @@ case $cmd in
       /usr/bin/python3 -I "$STAGE/collect.py" --root "" --check-policy \
         || die "existing $ETC/policy.json has invalid keys; fix it first"
     fi
+    # The notifier's credential is taken before anything is stopped: a missing one changes nothing.
+    stage_notify_env
     # Quiesce a previous install: no timer tick or queued start may run the unit while its files and
     # drop-ins are replaced and before they are validated below.
     quiesce
@@ -304,7 +325,7 @@ case $cmd in
     check_account "$NOTIFY_USER" || die "notifier account check failed; nothing was started"
     find_readers   # the notifier account now exists and reads through the same ACL
     install -d -o root -g root -m 0755 "$LIBEXEC" "$ETC"
-    make_notify_env
+    install_notify_env
     install -o root -g root -m 0755 "$STAGE/collect.py" "$LIBEXEC/collect.py"
     install -o root -g root -m 0755 "$STAGE/notify.py" "$LIBEXEC/notify.py"
     install -o root -g root -m 0644 "$STAGE/m5-observe.md" "$LIBEXEC/README"
@@ -326,25 +347,27 @@ case $cmd in
       d=$(systemctl show -p DropInPaths --value "$u")
       [ -z "$d" ] || die "$u has drop-ins ($d); the timer stays disabled and nothing was started"
     done
-    check_units_loaded || die "units not loaded from $UNITS; the timer stays disabled and nothing was started"
+    check_units_loaded m5-observe.service m5-observe.timer m5-observe-notify.service m5-observe-notify.timer || die "units not loaded from $UNITS; the timer stays disabled and nothing was started"
     systemctl start m5-observe.service || { echo "first run failed: journalctl -u m5-observe" >&2; exit 1; }
     systemctl enable --now m5-observe.timer
-    # One test message proves the credential and the route before the timer relies on them.
-    systemd-run --wait --collect --quiet -p User="$NOTIFY_USER" -p Group="$NOTIFY_USER" \
-      -p LoadCredential=ratatoskr:"$ETC/notify.env" -p NoNewPrivileges=yes -p ProtectHome=yes \
-      /usr/bin/python3 -I "$LIBEXEC/notify.py" --test \
-      || echo "WARNING: test message failed: journalctl -u m5-observe-notify; the observer keeps running" >&2
-    systemctl start m5-observe-notify.service || echo "WARNING: first notify run failed: journalctl -u m5-observe-notify" >&2
-    systemctl enable --now m5-observe-notify.timer
     if ! verify; then
-      systemctl disable --now m5-observe-notify.timer m5-observe.timer || true
-      systemctl stop m5-observe-notify.service m5-observe.service || true
-      die "verify failed; the timers were disabled again"
+      systemctl disable --now m5-observe.timer || true
+      systemctl stop m5-observe.service || true
+      die "verify failed; the timer was disabled again (the notifier was not started)"
+    fi
+    # The sandboxed unit's first run always sends one message (also with nothing critical): it
+    # proves the credential and the route. A failed send is retried each minute by the timer.
+    systemctl start m5-observe-notify.service \
+      || echo "WARNING: first notify run failed (no message sent): journalctl -u m5-observe-notify" >&2
+    systemctl enable --now m5-observe-notify.timer
+    if ! verify_notify; then
+      systemctl disable --now m5-observe-notify.timer || true
+      echo "WARNING: notifier verify failed; notifier disabled, the observer keeps running" >&2
     fi
     echo "== First snapshot:"
     as_svc /usr/bin/python3 -I "$LIBEXEC/collect.py" --show | sed -n '1,40p'   # as the owner of the files
     ;;
-  verify) stage; verify || die "verify failed" ;;
+  verify) stage; verify || die "verify failed"; verify_notify || die "notifier verify failed" ;;
   remove)
     systemctl disable --now m5-observe-notify.timer m5-observe.timer 2>/dev/null || true
     systemctl stop m5-observe-notify.service m5-observe.service 2>/dev/null || true

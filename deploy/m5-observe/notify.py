@@ -1,18 +1,21 @@
 #!/usr/bin/python3 -I
 """Push critical M5 observer alerts to the owner (INFER-616). Runbook: docs/m5-observe.md.
 
-The collector (collect.py) stays network-free; this separate, unprivileged oneshot reads what it
-wrote (alerts.jsonl, snapshot.json) and sends the owner one short message per run through
-Ratatoskr's authenticated tailnet-only /api/send endpoint, the same channel as the autonomy hook
-(deploy/autonomy-notify.sh).
+The collector (collect.py) stays network-free; this separate, unprivileged oneshot reads the
+snapshot it wrote (snapshot.json, replaced atomically each minute) and sends the owner one short
+message per run through Ratatoskr's authenticated tailnet-only /api/send endpoint, the same channel
+as the autonomy hook (deploy/autonomy-notify.sh).
 
-What is sent: "raised" transitions of severity critical (an exposed tailnet listener, an
-unsupervised model server or GPU user, low memory, an OOM kill) and the later "cleared" transition
-of each alert that was sent. The text is the observer's own alert text, which is content-blind
-(program, pid, user, unit, port; argv values are never stored by the collector).
+It diffs the snapshot's critical alerts against what it already sent (state.json): a critical
+alert not sent yet is pushed, also one that was raised earlier as a warning and became critical
+(an alert key does not carry its severity); a sent alert that is no longer in the snapshot is
+pushed as cleared. No log cursor is involved, so no torn read, log rewrite or clock step can skip
+an alert. The text is the observer's own alert text, which is content-blind (program, pid, user,
+unit, port; argv values are never stored by the collector).
 
-Delivery is at least once: the cursor advances only after Ratatoskr accepts the message. A run
-sends at most one message; a backlog older than MAX_AGE_S is summarized as a count instead.
+Delivery is at least once: the state is written only after Ratatoskr accepts the message. The
+first run (no state) always sends a message, also when nothing is critical, so the install proves
+the credential and the sandboxed route.
 
 The credential comes from systemd LoadCredential (file "ratatoskr" in $CREDENTIALS_DIRECTORY,
 lines RATATOSKR_SEND_API_KEY=… and RATATOSKR_OWNER_CHAT_ID=…, optional NOTIFY_URL=…). It is never
@@ -20,6 +23,7 @@ put on a command line, logged or written to the state directory.
 """
 import argparse
 import datetime
+import http.client
 import json
 import os
 import stat
@@ -32,9 +36,10 @@ STATE_LIMIT = 1 << 20
 READ_LIMIT = 16 << 20
 MAX_LINES = 10          # alert lines in one message; the rest are counted
 MAX_TEXT = 3000         # bytes of message text, as the autonomy hook
-MAX_AGE_S = 6 * 3600    # older unsent events are only counted
-MAX_SENT_KEYS = 500     # remembered sent alerts (for their "cleared" message)
+MAX_SENT_KEYS = 2000    # remembered sent alerts (for their "cleared" message)
+STALE_S = 300           # an older snapshot is not trusted for clears or raises
 PREFIX = "M5[observe]"
+SEND_ERRORS = (OSError, urllib.error.URLError, http.client.HTTPException, ValueError)
 
 
 def read_regular(path, limit):
@@ -99,12 +104,19 @@ def load_credential(cred_dir):
     return {"key": key, "chat": int(chat), "url": url}, None
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect would resend the bearer key to another location: refuse it."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def send(cred, text, timeout=10):
     body = json.dumps({"chat_id": cred["chat"], "text": text}).encode()
     req = urllib.request.Request(cred["url"], data=body, method="POST", headers={
         "Authorization": "Bearer " + cred["key"], "content-type": "application/json"})
-    # No proxy: the endpoint is on the tailnet, and the key must not go anywhere else.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    # No proxy and no redirects: the endpoint is on the tailnet, and the key must go nowhere else.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     with opener.open(req, timeout=timeout) as r:
         if not 200 <= r.status < 300:
             raise urllib.error.HTTPError(cred["url"], r.status, "status %d" % r.status, None, None)
@@ -118,71 +130,50 @@ def load_state(path):
         st = json.loads(text)
     except ValueError:
         return None
-    if not isinstance(st, dict) or not isinstance(st.get("cursor"), str) or not isinstance(st.get("sent"), dict):
+    if not isinstance(st, dict) or not isinstance(st.get("sent"), dict):
         return None
-    return st
+    return {"sent": {k: v for k, v in st["sent"].items() if isinstance(k, str) and isinstance(v, str)}}
 
 
-def read_events(obs_dir):
-    """Every complete record of alerts.jsonl, in file order (a torn last line is skipped)."""
-    text = read_regular(os.path.join(obs_dir, "alerts.jsonl"), READ_LIMIT) or ""
-    events = []
-    for line in text.split("\n"):
-        try:
-            e = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(e, dict) and isinstance(e.get("time"), str) and isinstance(e.get("key"), str):
-            events.append(e)
-    return events
-
-
-def current_critical(obs_dir):
-    """Critical alerts of the latest snapshot: the first run reports these instead of history."""
+def load_snapshot(obs_dir, now):
+    """(generated_at, alerts) of a fresh snapshot, or (None, reason)."""
     text = read_regular(os.path.join(obs_dir, "snapshot.json"), READ_LIMIT)
+    if text is None:
+        return None, "no observer snapshot yet"
     try:
-        snap = json.loads(text) if text else {}
+        snap = json.loads(text)
     except ValueError:
-        snap = {}
+        return None, "observer snapshot unreadable"
     gen = snap.get("generated_at") if isinstance(snap, dict) else None
     alerts = snap.get("alerts") if isinstance(snap, dict) else None
-    if not isinstance(gen, str) or not isinstance(alerts, list):
-        return None, []
-    return gen, [a for a in alerts if isinstance(a, dict) and a.get("severity") == "critical"
-                 and isinstance(a.get("key"), str)]
+    t = parse_time(gen)
+    if t is None or not isinstance(alerts, list):
+        return None, "observer snapshot malformed"
+    if abs(now - t) > STALE_S:
+        return None, "observer snapshot is %d s off the clock" % int(now - t)
+    return gen, [a for a in alerts if isinstance(a, dict) and isinstance(a.get("key"), str)]
 
 
-def plan(obs_dir, state, now):
-    """(message lines, new state) for this run; lines empty when nothing is to be sent."""
-    if state is None:
-        gen, crit = current_critical(obs_dir)
-        if gen is None:
-            return [], None  # nothing collected yet: try again next run
-        lines = ["CRITICAL now: " + clean(a.get("text", a["key"])) for a in crit]
-        sent = {a["key"]: gen for a in crit}
-        return lines, {"cursor": gen, "sent": sent}
-    cursor = state["cursor"]
-    sent = dict(state["sent"])
-    fresh = [e for e in read_events(obs_dir) if e["time"] > cursor]
-    if not fresh:
-        return [], state
-    lines, stale = [], 0
-    for e in fresh:
-        if e.get("event") == "raised" and e.get("severity") == "critical":
-            t = parse_time(e["time"])
-            if t is not None and now - t > MAX_AGE_S:
-                stale += 1
-                continue
-            lines.append("CRITICAL: " + clean(e.get("text", e["key"])))
-            sent[e["key"]] = e["time"]
-        elif e.get("event") == "cleared" and e["key"] in sent:
-            lines.append("cleared: " + clean(e.get("text") or e["key"]))
-            del sent[e["key"]]
-    if stale:
-        lines.insert(0, "%d older critical alert(s) not sent (over %d h old)" % (stale, MAX_AGE_S // 3600))
+def plan(alerts, gen, state):
+    """(message lines, new state) from the snapshot's alerts and what was already sent."""
+    first = state is None
+    sent = dict(state["sent"]) if state else {}
+    active = {a["key"] for a in alerts}
+    lines = []
+    for a in alerts:
+        if a.get("severity") == "critical" and a["key"] not in sent:
+            lines.append("CRITICAL: " + clean(a.get("text") or a["key"]))
+            sent[a["key"]] = gen
+    for k in sorted(sent):
+        if k not in active:
+            lines.append("cleared: " + clean(k, 120))
+            del sent[k]
     if len(sent) > MAX_SENT_KEYS:
         sent = dict(sorted(sent.items(), key=lambda kv: kv[1])[-MAX_SENT_KEYS:])
-    return lines, {"cursor": max(e["time"] for e in fresh), "sent": sent}
+    if first:
+        n = sum(1 for line in lines if line.startswith("CRITICAL"))
+        lines.insert(0, "notifier started; %d critical alert(s) now" % n)
+    return lines, {"sent": sent}
 
 
 def render(lines, host):
@@ -198,7 +189,6 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--observer", default="/var/lib/m5-observe")
     ap.add_argument("--state", default="/var/lib/m5-observe-notify")
-    ap.add_argument("--test", action="store_true", help="send one test message and exit")
     ap.add_argument("--dry-run", action="store_true", help="print the message instead of sending it")
     ap.add_argument("--now", type=float, default=None)
     a = ap.parse_args()
@@ -209,21 +199,16 @@ def main():
         if cred is None:
             print("<3>m5-observe-notify: " + why, flush=True)
             return 2
-    if a.test:
-        try:
-            send(cred, "%s %s: notifier installed; critical observer alerts will be sent here." % (PREFIX, host))
-        except (OSError, urllib.error.URLError) as e:
-            print("<3>m5-observe-notify: test send failed: %s" % clean(type(e).__name__ + " " + str(e), 200), flush=True)
-            return 1
-        print("test message sent", flush=True)
+    now = a.now if a.now is not None else datetime.datetime.now(datetime.timezone.utc).timestamp()
+    gen, alerts = load_snapshot(a.observer, now)
+    if gen is None:
+        # Nothing is decided from an old or missing snapshot (a stale observer is the observer's
+        # own failure, visible in verify and host_snapshot).
+        print("<4>m5-observe-notify: %s; nothing sent" % alerts, flush=True)
         return 0
     state_path = os.path.join(a.state, "state.json")
     state = load_state(state_path)
-    now = a.now if a.now is not None else datetime.datetime.now(datetime.timezone.utc).timestamp()
-    lines, new_state = plan(a.observer, state, now)
-    if new_state is None:
-        print("<4>m5-observe-notify: no observer snapshot yet", flush=True)
-        return 0
+    lines, new_state = plan(alerts, gen, state)
     if lines:
         text = render(lines, host)
         if a.dry_run:
@@ -231,9 +216,9 @@ def main():
             return 0
         try:
             send(cred, text)
-        except (OSError, urllib.error.URLError) as e:
-            # The cursor stays: the next run sends these again.
-            print("<3>m5-observe-notify: send failed, will retry: %s" % clean(type(e).__name__ + " " + str(e), 200), flush=True)
+        except SEND_ERRORS as e:
+            # The state stays: the next run sends these again.
+            print("<3>m5-observe-notify: send failed, will retry: %s" % type(e).__name__, flush=True)
             return 1
         print("<5>m5-observe-notify: sent %d line(s)" % len(lines), flush=True)
     if not a.dry_run and new_state != state:

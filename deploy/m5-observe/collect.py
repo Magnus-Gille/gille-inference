@@ -1204,6 +1204,8 @@ def write_outputs(ctx, snap):
     pol = snap["policy"]
     if len(snap["alerts"]) > MAX_ALERTS:  # bound the published list; transitions use all of them
         snap["_all_alerts"] = snap["alerts"]
+        # Critical alerts first (stable sort), so the owner push (notify.py) never loses one.
+        snap["alerts"] = sorted(snap["alerts"], key=lambda a: a.get("severity") != "critical")
         snap["alerts"] = snap["alerts"][:MAX_ALERTS] + [{"key": "alerts-truncated", "kind": "observer",
                                                          "severity": "warning", "text": "more than %d alerts; rest omitted" % MAX_ALERTS}]
     all_alerts = snap.pop("_all_alerts", None)
