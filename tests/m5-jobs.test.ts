@@ -39,8 +39,9 @@ function stubs(): void {
 unit=""; slice=""
 for a in "$@"; do case $a in --unit=*) unit=\${a#--unit=};; --slice=*) slice=\${a#--slice=};; esac; done
 [ -f '${dir}/fail-run' ] && exit 1
+cp '${dir}/state/state.json' '${dir}/state-at-run.json'; cp '${dir}/run/public/ledger.json' '${dir}/ledger-at-run.json'
 inv=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \\n')
-printf 'LoadState=loaded\\nActiveState=active\\nResult=success\\nInvocationID=%s\\nExecMainStatus=0\\n' "$inv" > '${units}'/"$unit"
+printf 'LoadState=loaded\\nActiveState=active\\nSubState=running\\nResult=success\\nInvocationID=%s\\nExecMainStatus=0\\n' "$inv" > '${units}'/"$unit"
 mkdir -p '${cg}/m5jobs.slice'/"$slice"/"$unit"
 echo 'populated 1' > '${cg}/m5jobs.slice'/"$slice"/"$unit"/cgroup.events
 # Log last, so a test that sees the start also sees the unit and its cgroup.
@@ -50,20 +51,27 @@ echo 'populated 1' > '${cg}/m5jobs.slice'/"$slice"/"$unit"/cgroup.events
 unit="\${@: -1}"
 case $1 in
   show) if [ -f '${units}'/"$unit" ]; then cat '${units}'/"$unit"; else printf 'LoadState=not-found\\nActiveState=inactive\\nResult=success\\nInvocationID=\\n'; fi ;;
-  stop) [ -f '${units}'/"$unit" ] && sed -i 's/^ActiveState=.*/ActiveState=inactive/' '${units}'/"$unit"
+  # Like PID 1: a stopped transient unit that did not fail is unloaded at once (CollectMode=inactive).
+  stop) [ -f '${units}'/"$unit" ] && ! grep -q '^ActiveState=failed' '${units}'/"$unit" && rm -f '${units}'/"$unit"
         for d in $(find '${cg}' -type d -name "$unit"); do echo 'populated 0' > "$d/cgroup.events"; done ;;
   reset-failed) rm -f '${units}'/"$unit" ;;
 esac
 echo "$*" >> '${dir}/systemctl.log'
 `, 0o755);
   put(join(dir, "bin/setfacl"), `#!/bin/bash\necho "$*" >> '${dir}/setfacl.log'\n`, 0o755);
-  put(join(dir, "bin/journalctl"), `#!/bin/bash\necho "$*" >> '${dir}/journalctl.log'\nprintf 'hello from the job\\nsecond line\\n'\n`, 0o755);
+  put(join(dir, "bin/journalctl"), `#!/bin/bash\necho "$*" >> '${dir}/journalctl.log'\nif [ -f '${dir}/big-log' ]; then head -c 50000000 /dev/zero | tr '\\0' '\\377'; exit 0; fi\nprintf 'hello from the job\\nsecond line\\n'\n`, 0o755);
 }
 
 function unitState(unit: string, active: string, result = "success"): void {
   const f = join(dir, "units", unit);
   const text = readFileSync(f, "utf8").replace(/^ActiveState=.*$/m, `ActiveState=${active}`).replace(/^Result=.*$/m, `Result=${result}`);
   writeFileSync(f, text);
+}
+
+/** The main process exited cleanly; with RemainAfterExit=yes the unit stays active/exited. */
+function unitExited(unit: string): void {
+  const f = join(dir, "units", unit);
+  writeFileSync(f, readFileSync(f, "utf8").replace(/^SubState=.*$/m, "SubState=exited"));
 }
 
 function cgEvents(rel: string, populated: 0 | 1): void {
@@ -102,16 +110,17 @@ function policy(extra: Record<string, unknown> = {}): Record<string, unknown> {
   };
 }
 
-async function startDaemon(pol: Record<string, unknown>, opts: { privileged?: number; testerUid?: number; bootId?: string } = {}): Promise<void> {
+async function startDaemon(pol: Record<string, unknown>, opts: { privileged?: number; testerUid?: number; bootId?: string; map?: string[] } = {}): Promise<void> {
   put(join(dir, "policy.json"), JSON.stringify(pol));
   put(join(root, "proc/sys/kernel/random/boot_id"), `${opts.bootId ?? "boot-1"}\n`);
   daemonOut = "";
-  daemon = spawn("python3", ["-I", JOBD, "--policy", join(dir, "policy.json"), "--state-dir", join(dir, "state"),
+  // Under the unit's UMask=0077, like production.
+  daemon = spawn("/bin/sh", ["-c", 'umask 077; exec "$@"', "sh", "python3", "-I", JOBD, "--policy", join(dir, "policy.json"), "--state-dir", join(dir, "state"),
     "--run-dir", join(dir, "run"), "--gateway-leases", join(dir, "gw-leases.json"), "--tick", "0.1",
     "--root", root, "--systemd-run", join(dir, "bin/systemd-run"), "--systemctl", join(dir, "bin/systemctl"),
     "--setfacl", join(dir, "bin/setfacl"), "--journalctl", join(dir, "bin/journalctl"),
     "--privileged-uid", String(opts.privileged ?? OTHER_UID), "--trusted-uid", String(ME),
-    "--account-map", `tester=${opts.testerUid ?? ME}`], { stdio: ["ignore", "pipe", "pipe"] });
+    "--account-map", `tester=${opts.testerUid ?? ME}`, ...(opts.map ?? []).flatMap((m) => ["--account-map", m])], { stdio: ["ignore", "pipe", "pipe"] });
   daemon.stdout!.on("data", (d) => { daemonOut += d.toString(); });
   daemon.stderr!.on("data", (d) => { daemonOut += d.toString(); });
   // The ledger is written after the socket listens.
@@ -124,6 +133,7 @@ async function stopDaemon(): Promise<void> {
   if (!daemon) return;
   const d = daemon;
   daemon = null;
+  if (d.exitCode !== null || d.signalCode !== null) return;
   const done = new Promise((r) => d.once("exit", r));
   d.kill("SIGTERM");
   await done;
@@ -205,7 +215,7 @@ describe("m5-jobd ordering and fit (pure decision)", () => {
   const now = 1_000_000;
   const job = (id: string, project: string, seq: number, enq: number, cls = "project", mem = 8) =>
     ({ id, project, class: cls, seq, enqueued_at: enq, mem_bytes: mem * GIB, state: "queued" });
-  const fits = { available: 100 * GIB, cma_free: 0, slice_max: 40 * GIB, slice_anon_shmem: 0, gateway_lease_bytes: 0, gateway_unknown: false };
+  const fits = { available: 100 * GIB, cma_free: 0, slice_max: 40 * GIB, slice_anon_shmem: 0, slice_populated: false, gateway_lease_bytes: 0, gateway_unknown: false };
   const pol = policy({
     owner_aging_hours: 6,
     projects: {
@@ -305,11 +315,14 @@ describe("m5-jobd daemon", () => {
     expect(led.queue.map((q: any) => q.id)).toEqual([b.out.id]);
     expect(led.blocked).toBe("no_free_slot");
 
-    // The first job ends (unit inactive, cgroup empty): the second starts.
+    // The first job's main process exits cleanly (active/exited): the daemon stops the unit, which
+    // reaps leftovers and unloads it like PID 1 does; the job is done and the second starts.
     const unit = `m5job-t-${a.out.id}.service`;
-    unitState(unit, "inactive");
-    cgEvents(`m5jobs.slice/m5jobs-t.slice/${unit}`, 0);
+    expect(cli("status", a.out.id).out.job.state).toBe("running");
+    unitExited(unit);
     await until(() => runLog().length === 2, "second start");
+    expect(readFileSync(join(dir, "systemctl.log"), "utf8")).toContain(`stop --no-block -- ${unit}`);
+    expect(existsSync(join(dir, "units", unit))).toBe(false);
     led = ledger();
     expect(led.running.map((r: any) => r.id)).toEqual([b.out.id]);
     const st = cli("status", a.out.id);
@@ -331,11 +344,19 @@ describe("m5-jobd daemon", () => {
     for (const p of ["User=tester", `MemoryMax=${12 * GIB}`, "MemorySwapMax=0", "PrivateNetwork=yes", "IPAddressDeny=any",
       "PrivateDevices=yes", "NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=tmpfs", "OOMScoreAdjust=1000",
       "TemporaryFileSystem=/run:ro,nosuid,nodev,mode=0755", "RuntimeMaxSec=600", "KillMode=control-group",
-      "WorkingDirectory=/var/lib/m5-jobs/work/t", "CapabilityBoundingSet="]) {
+      "WorkingDirectory=/var/lib/m5-jobs/work/t", "CapabilityBoundingSet=", "RemainAfterExit=yes", `Group=${ME}`,
+      "TemporaryFileSystem=/var/tmp:ro,mode=0755", `TemporaryFileSystem=/tmp:size=${512 * 1024 * 1024},mode=1777,nosuid,nodev`]) {
       expect(args).toContain(`--property=${p}`);
     }
     expect(args.some((x) => x.startsWith(`--property=BindReadOnlyPaths=${join(dir, "run/spool", a.out.id, "spec.json")}:/run/m5job-spec.json`))).toBe(true);
     expect(args).not.toContain("--collect");
+    expect(args).not.toContain("--property=PrivateTmp=yes");
+    // Under UMask=0077 the daemon still makes its public directories traversable.
+    for (const d of ["state", "run", "run/sock", "run/public"]) expect(statSync(join(dir, d)).mode & 0o777).toBe(0o755);
+    // Before systemd-run the job was already saved as `starting` with its unit, and published with it.
+    const saved = JSON.parse(readFileSync(join(dir, "state-at-run.json"), "utf8")).jobs.find((j: any) => j.id === a.out.id);
+    expect(saved).toMatchObject({ state: "starting", unit: `m5job-t-${a.out.id}.service` });
+    expect(JSON.parse(readFileSync(join(dir, "ledger-at-run.json"), "utf8")).running[0]).toMatchObject({ state: "starting", unit: `m5job-t-${a.out.id}.service` });
     expect(args.slice(args.indexOf("--") + 1)).toEqual(["/usr/bin/python3", "-I", "/usr/local/libexec/m5-jobs/m5job-exec.py"]);
     // The spec holds the argv, readable only through its ACL.
     const spec = join(dir, "run/spool", a.out.id, "spec.json");
@@ -395,14 +416,14 @@ describe("m5-jobd daemon", () => {
 
   it("honours a gateway cold-start lease (start fence) and an unknown one", async () => {
     hostMem(60);
-    put(join(dir, "gw-leases.json"), JSON.stringify({ leases: [{ model: "m", budget_bytes: 30 * GIB, expires_at_ms: Date.now() + 60_000 }] }));
+    put(join(dir, "gw-leases.json"), JSON.stringify({ schema: "home-gateway-start-leases/v1", leases: [{ model: "m", budget_bytes: 30 * GIB, expires_at_ms: Date.now() + 60_000 }] }));
     await startDaemon(policy());
     cli("submit", "run", "--mem", "16", "--runtime", "10m");
     await sleep(400);
     expect(ledger().blocked).toBe("host_memory"); // 60 - 30 - 20 < 16
-    put(join(dir, "gw-leases.json"), JSON.stringify({ leases: [{ model: "m", budget_bytes: "unknown", expires_at_ms: Date.now() + 60_000 }] }));
+    put(join(dir, "gw-leases.json"), JSON.stringify({ schema: "home-gateway-start-leases/v1", leases: [{ model: "m", budget_bytes: "unknown", expires_at_ms: Date.now() + 60_000 }] }));
     await until(() => ledger().blocked === "gateway_start_unknown", "unknown lease");
-    put(join(dir, "gw-leases.json"), JSON.stringify({ leases: [{ model: "m", budget_bytes: 30 * GIB, expires_at_ms: Date.now() - 1 }] }));
+    put(join(dir, "gw-leases.json"), JSON.stringify({ schema: "home-gateway-start-leases/v1", leases: [{ model: "m", budget_bytes: 30 * GIB, expires_at_ms: Date.now() - 1 }] }));
     await until(() => runLog().length === 1, "start after the lease expired");
   });
 
@@ -481,6 +502,138 @@ print(s.recv(1000).decode())`, join(dir, "run/sock/jobd.sock")], { encoding: "ut
     await until(() => runLog().length === 2, "queued job starts after reboot");
     expect(cli("status", b.out.id).out.job.state).toBe("running");
   });
+
+  it("rolls a start back when a gateway cold start appears between publish and re-check (start fence)", () => {
+    put(join(dir, "policy.json"), JSON.stringify(policy()));
+    const code = `
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("jobd", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+D, me = sys.argv[2], sys.argv[3]
+m.ACCOUNT_OVERRIDES["tester"] = int(me)
+args = m.build_parser().parse_args(["--policy", D + "/policy.json", "--state-dir", D + "/state", "--run-dir", D + "/run",
+    "--gateway-leases", D + "/gw.json", "--root", D + "/root", "--systemd-run", D + "/bin/systemd-run",
+    "--systemctl", D + "/bin/systemctl", "--setfacl", D + "/bin/setfacl", "--journalctl", D + "/bin/journalctl",
+    "--trusted-uid", me, "--privileged-uid", "4242"])
+for x in ("state", "run/public", "run/spool", "run/sock"):
+    os.makedirs(D + "/" + x, exist_ok=True)
+d = m.Daemon(args, m.load_policy(args.policy))
+d.state["jobs"].append({"id": m.uuid7(), "project": "t", "class": "project", "uid": int(me), "command": "run",
+    "exe": "/usr/local/lib/m5-jobs/bin/run", "argv": [], "mem_bytes": 8 << 30, "runtime_s": 600, "state": "queued",
+    "seq": d.next_seq(), "enqueued_at": 1000.0})
+real, calls, seen = d.memory_view, [], []
+def mv(now):
+    v = real(now)
+    calls.append(1)
+    if len(calls) == 2:  # the gateway published a cold start after our first read
+        seen.append(json.load(open(D + "/run/public/ledger.json"))["running"])
+        v["gateway_lease_bytes"] = 90 << 30
+    return v
+d.memory_view = mv
+d.schedule(1000.0)
+j = d.state["jobs"][0]
+print(json.dumps({"state": j["state"], "keys": sorted(j), "blocked": d.state["blocked"], "calls": len(calls),
+    "published": seen[0], "after": json.load(open(D + "/run/public/ledger.json"))["running"]}))
+`;
+    const r = spawnSync("python3", ["-I", "-c", code, JOBD, dir, String(ME)], { encoding: "utf8" });
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout);
+    expect(out.calls).toBe(2);
+    expect(out.published[0]).toMatchObject({ state: "starting" }); // published before the second read
+    expect(out.state).toBe("queued");
+    expect(out.blocked).toBe("fence:host_memory");
+    for (const k of ["started_at", "unit", "deadline"]) expect(out.keys).not.toContain(k);
+    expect(out.after).toEqual([]);
+    expect(runLog()).toHaveLength(0);
+  });
+
+  it("recovers a job saved as starting: running if PID 1 has the unit, queued again if not", async () => {
+    await startDaemon(policy());
+    const a = cli("submit", "run", "--mem", "8", "--runtime", "10m");
+    await until(() => runLog().length === 1, "start");
+    await stopDaemon();
+    const sp = join(dir, "state/state.json");
+    const st = JSON.parse(readFileSync(sp, "utf8"));
+    st.jobs[0].state = "starting";
+    writeFileSync(sp, JSON.stringify(st));
+    await startDaemon(policy());
+    await until(() => cli("status", a.out.id).out.job.state === "running", "running again");
+    await sleep(300);
+    expect(runLog()).toHaveLength(1); // never a second unit for the same job
+    await stopDaemon();
+    st.jobs[0].state = "starting";
+    writeFileSync(sp, JSON.stringify(st));
+    rmSync(join(dir, "units", `m5job-t-${a.out.id}.service`));
+    rmSync(join(root, "sys/fs/cgroup/m5jobs.slice/m5jobs-t.slice"), { recursive: true });
+    await startDaemon(policy());
+    await until(() => runLog().length === 2, "launched again after it never reached PID 1");
+    expect(cli("status", a.out.id).out.job.state).toBe("running");
+  });
+
+  it("fails closed on a malformed gateway lease file", async () => {
+    const future = Date.now() + 60_000;
+    for (const bad of [
+      { leases: [{ model: "m", budget_bytes: 1, expires_at_ms: future }] },                     // no schema
+      { schema: "home-gateway-start-leases/v1", leases: [{ model: "m", budget_bytes: 1, expires_at: future }] }, // wrong field
+      { schema: "home-gateway-start-leases/v1", leases: [{ model: "m", budget_bytes: 1, expires_at_ms: true }] },
+      { schema: "home-gateway-start-leases/v1", leases: [{ model: "m", budget_bytes: -1, expires_at_ms: future }] },
+    ]) {
+      put(join(dir, "gw-leases.json"), JSON.stringify(bad));
+      await startDaemon(policy());
+      cli("submit", "run", "--mem", "8", "--runtime", "10m");
+      await until(() => ledger().blocked === "gateway_start_unknown", JSON.stringify(bad));
+      expect(runLog()).toHaveLength(0);
+      await stopDaemon();
+      rmSync(join(dir, "state"), { recursive: true });
+    }
+  });
+
+  it("refuses to start while something untracked runs in the slice", async () => {
+    hostMem(100, 2); // populated, 2 GiB used, but the queue tracks nothing
+    await startDaemon(policy());
+    cli("submit", "run", "--mem", "8", "--runtime", "10m");
+    await until(() => ledger().blocked === "slice_unexpectedly_populated", "untracked");
+    expect(runLog()).toHaveLength(0);
+  });
+
+  it("fails queued jobs the new policy no longer allows", async () => {
+    hostMem(10);
+    await startDaemon(policy());
+    const a = cli("submit", "run", "--mem", "8", "--runtime", "10m");
+    await stopDaemon();
+    const pol = policy();
+    delete (pol.projects as any).t.commands.run;
+    await startDaemon(pol);
+    await until(() => cli("status", a.out.id).out.job.state === "failed", "policy_changed");
+    expect(cli("status", a.out.id).out.job.result).toBe("policy_changed");
+  });
+
+  it("rejects tiny or non-finite memory and bounds the log it returns", async () => {
+    await startDaemon(policy());
+    expect(cli("submit", "run", "--mem", "0.0001", "--runtime", "10m").out.error).toBe("bad_mem");
+    const a = cli("submit", "run", "--mem", "8", "--runtime", "10m");
+    await until(() => /"invocation_id"/.test(readFileSync(join(dir, "state/state.json"), "utf8")), "invocation id");
+    put(join(dir, "big-log"), "");
+    const r = cli("log", a.out.id, "--tail", "1000");
+    expect(r.text.length).toBeLessThan(200 * 1024);
+    expect(daemon!.exitCode).toBeNull(); // still alive
+    expect(cli("queue", "--json").out.ok).toBe(true);
+  });
+
+  it("gives readers only the queue and window clients only window holds", async () => {
+    const pol = policy({ readers: ["rd"], window_clients: ["wc"] });
+    await startDaemon(pol, { testerUid: OTHER_UID + 1, map: [`rd=${ME}`] });
+    expect(cli("queue", "--json").out.ok).toBe(true);
+    expect(cli("submit", "run", "--mem", "8", "--runtime", "10m").out.error).toBe("forbidden");
+    expect(cli("hold", "--ttl", "60").out.error).toBe("forbidden");
+    expect(cli("lease-enqueue", "krrender", "--mem", "8").out.error).toBe("forbidden");
+    await stopDaemon();
+    await startDaemon(pol, { testerUid: OTHER_UID + 1, map: [`wc=${ME}`] });
+    const h = cli("hold", "--ttl", "60");
+    expect(h.code, h.text).toBe(0);
+    expect(cli("submit", "run", "--mem", "8", "--runtime", "10m").out.error).toBe("forbidden");
+    expect(cli("lease-enqueue", "krrender", "--mem", "8").out.error).toBe("forbidden");
+    expect(cli("release-hold", h.out.id).code).toBe(0);
+  });
 });
 
 describe("m5-jobd leases and window holds (privileged caller)", () => {
@@ -529,6 +682,21 @@ describe("m5-jobd leases and window holds (privileged caller)", () => {
     await stopDaemon();
     await startDaemon(policy(), { privileged: ME, testerUid: OTHER_UID });
     expect(ledger().holds.map((x: any) => x.id)).toContain(lift.out.id);
+  });
+
+  it("drops a queued lease when the dispatcher run that asked is gone", async () => {
+    dispatcher();
+    hostMem(10); // nothing can be granted
+    await startDaemon(policy(), { privileged: ME, testerUid: OTHER_UID });
+    const l1 = cli("lease-enqueue", "krrender", "--mem", "8");
+    expect(cli("lease-status", l1.out.id).out.state).toBe("queued");
+    // The dispatcher restarts (new InvocationID) and asks again: the dead request goes.
+    dispatcher(true, "b".repeat(32));
+    const l2 = cli("lease-enqueue", "krrender", "--mem", "8");
+    expect(l2.code, l2.text).toBe(0);
+    expect(cli("lease-status", l1.out.id).out.error).toBe("not_found");
+    dispatcher(false, "b".repeat(32));
+    await until(() => cli("lease-status", l2.out.id).out.error === "not_found", "queued lease dropped");
   });
 
   it("refuses a second lease from the same dispatcher run while its slice works, replaces it when idle", async () => {

@@ -33,10 +33,19 @@ m5-job cancel <id>
   the ledger.
 - `--mem` is the job's hard memory limit (GiB, no swap) and also what it reserves in the slice.
   `--runtime` is a hard limit; the unit is stopped when it is reached.
-- The job runs in `/var/lib/m5-jobs/work/<project>` (its only writable directory), with no
-  network, no devices (no GPU), an empty `/run`, a private `/tmp` and a scrubbed environment.
+- The job runs in `/var/lib/m5-jobs/work/<project>` (its only writable disk directory), with no
+  network, no devices (no GPU), an empty `/run`, a read-only empty `/var/tmp`, a `/tmp` in RAM
+  (size `shm_mib`, counted against `--mem`) and a scrubbed environment.
+- The unit uses `RemainAfterExit=yes`: when your program exits 0 the daemon stops the unit (which
+  also ends any process it left behind) and marks the job `done`. A non-zero exit, an OOM kill or
+  the runtime limit marks it `failed` with systemd's result.
 - A job that does not fit waits. `m5-job queue` shows the reason (`no_free_slot`, `host_memory`,
   `window_hold`, `gateway_start_unknown`, ...).
+
+**Project jobs before PR 3.** Until PR 3 of INFER-604 changes the project RC guard
+(`deploy/claude-op/project-rc.sh`), the running `claude-rc-<project>-guard` kills any process of
+the project's account outside its RC unit, including its queued jobs. Until then use the queue for
+owner jobs only and do not install project commands.
 
 GPU work is not queued here: it still needs an exclusive maintenance window (INFER-599/563).
 While such a window is held, no job starts, and a window cannot open while a job runs.
@@ -46,7 +55,7 @@ While such a window is held, no job starts, and a window cannot open while a job
 | Path | What |
 |---|---|
 | `/etc/systemd/system/m5jobs.slice` | the ceiling (`MemoryMax=40G`, no swap, CPU and IO weight below production) |
-| `/etc/systemd/system/m5-jobd.service` | the daemon (root, sandboxed, only `CAP_DAC_READ_SEARCH`) |
+| `/etc/systemd/system/m5-jobd.service` | the daemon (root, sandboxed, only `CAP_SYS_ADMIN` for PID 1's private bus and `CAP_DAC_READ_SEARCH`) |
 | `/etc/m5-jobs/policy.json` | projects, accounts, commands, limits, readers, leases |
 | `/usr/local/bin/m5-job` | client |
 | `/run/m5-jobs/sock/jobd.sock` | queue socket; POSIX ACL per allowed account, no group |
@@ -82,7 +91,18 @@ jobs that were running are marked `failed (host_reboot)` and never rerun automat
 - **Gateway (INFER-604 PR 2).** Reads the ledger and `m5jobs.slice/memory.stat`; publishes its
   model cold-start leases in `/run/home-gateway/start-leases.json` before it reads the ledger.
   `m5-jobd` publishes a job as `starting` before it reads those leases (start fence). Until PR 2
-  is deployed the file is absent and `m5-jobd` treats it as "no cold start in progress".
+  is deployed the file is absent and `m5-jobd` treats it as "no cold start in progress". The file
+  is replaced atomically and has exactly this shape:
+
+  ```json
+  {"schema": "home-gateway-start-leases/v1",
+   "leases": [{"model": "qwen3-coder-next-80b", "budget_bytes": 73014444032, "expires_at_ms": 1765720000000}]}
+  ```
+
+  `budget_bytes` is a whole number of bytes or the string `"unknown"`; `expires_at_ms` is a Unix
+  time in milliseconds. Expired entries are ignored. Any other shape (no or another `schema`, a
+  missing, non-numeric or non-finite `expires_at_ms`, a bad budget, an unreadable file) counts as
+  an unknown cold start and nothing starts (`gateway_start_unknown`).
 - **Window holds.** `window_hold(ttl, allow_running)` (root and `gille-gateway`): with
   `allow_running=false` it is refused while any job or lease is active; with `true` (used by
   `m5-host-guard lift`) running jobs continue but nothing new starts.
@@ -98,5 +118,9 @@ jobs that were running are marked `failed (host_reboot)` and never rerun automat
 - `m5-job: the queue daemon is not reachable` – `systemctl status m5-jobd`; jobs fail closed.
 - Queue never starts: `m5-job queue` shows the reason. `slice_memory_max_mismatch` means the slice
   file and `jobs_max_gib` in the policy differ; fix one and re-run `install`.
+  `slice_unexpectedly_populated` means a process the queue does not track runs in `m5jobs.slice`.
+- Policy changes take effect on `systemctl restart m5-jobd`. Queued jobs the new policy no longer
+  allows (project or command removed, account changed, limits lowered) end as
+  `failed (policy_changed)`; the command path and work directory are checked again at start.
 - A job ended `oom-kill`: it used more than its `--mem`; resubmit with more, up to the
   project's `max_mem_gib`.

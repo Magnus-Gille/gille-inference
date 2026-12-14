@@ -11,9 +11,12 @@ ExecStart=/usr/bin/python3 -I /usr/local/libexec/m5-jobs/m5-jobd.py --policy /et
 Restart=on-failure
 RestartSec=5
 # Root, because it starts units as project accounts through PID 1 and reads the gateway's
-# 0600 start-lease file. Everything else is taken away.
+# 0600 start-lease file. CAP_SYS_ADMIN is what PID 1 checks on its private bus
+# (/run/systemd/private) for StartTransientUnit/StopUnit from root; without it systemd-run falls
+# back to D-Bus + polkit. Starting units through PID 1 is root-equivalent anyway, so this is no
+# new boundary. Everything else is taken away.
 User=root
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes
 StateDirectory=m5-jobs
 # 0755: project accounts must traverse it to reach work/<project>; state.json itself is 0600.

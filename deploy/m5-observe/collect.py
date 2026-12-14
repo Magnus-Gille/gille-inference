@@ -22,6 +22,7 @@ import argparse
 import fnmatch
 import ipaddress
 import json
+import math
 import os
 import re
 import shlex
@@ -405,6 +406,7 @@ def proc_info(ctx, pid, clk_tck, boot_time, page_kib, uid_names):
     for line in cg:
         if line.startswith("0::"):
             cgpath = line[3:]
+    raw_cgpath = cgpath  # for supervised() only, never stored: policy and ledger match real unit names
     cgpath = label(cgpath, 300, path=True) if cgpath else ""
     unit, parts = unit_of(cgpath)
     start = None
@@ -430,6 +432,7 @@ def proc_info(ctx, pid, clk_tck, boot_time, page_kib, uid_names):
         # Only the executable's file name: the path can carry user-controlled directory names.
         "exe": label(os.path.basename(exe.removesuffix(" (deleted)")), 64) if exe else None,
         "argv_raw": argv,
+        "cgroup_raw": raw_cgpath,
         "argv_truncated": argv_truncated,
         "rss_mib": round(rss_kib / 1024, 1),
         "swap_mib": round(swap_kib / 1024, 1),
@@ -928,7 +931,7 @@ def jobs_ledger(ctx):
     if not isinstance(doc, dict) or doc.get("schema") != "m5-jobs-ledger/v1":
         return set(), set()
     gen = doc.get("generated_at")
-    if not isinstance(gen, (int, float)) or abs(ctx.now - gen) > 60:
+    if isinstance(gen, bool) or not isinstance(gen, (int, float)) or not math.isfinite(gen) or not (-5 <= ctx.now - gen <= 60):
         return set(), set()
     units, leases = set(), set()
     for r in doc.get("running") or []:
@@ -950,7 +953,7 @@ def supervised(cgroup, unit, pol, jobs=(frozenset(), frozenset())):
         return False
     if len(parts) >= 2 and parts[0] == "system.slice" and parts[1] == unit:
         return any(fnmatch.fnmatchcase(unit, pat) for pat in pol["supervised_units"])
-    if len(parts) >= 3 and parts[0] == "m5jobs.slice" and parts[2] == unit:
+    if len(parts) == 3 and parts[0] == "m5jobs.slice" and parts[2] == unit:
         units, leases = jobs
         return (parts[1], unit) in units or any(sl == parts[1] and fnmatch.fnmatchcase(unit, pat) for sl, pat in leases)
     return False
@@ -980,7 +983,8 @@ def collect(ctx):
         raw_argv = info.pop("argv_raw")
         info["cmd"] = summarize_argv(info["comm"], raw_argv)
         info["argv_secrets"], info["argv_scan_complete"] = count_argv_secrets(raw_argv, info.pop("argv_truncated"))
-        info["supervised"] = supervised(info["cgroup"], info["unit"], pol, jobs)
+        raw_cg = info.pop("cgroup_raw")
+        info["supervised"] = supervised(raw_cg, unit_of(raw_cg)[0], pol, jobs)
         all_procs.append(info)
     by_pid = {p["pid"]: p for p in all_procs}
 

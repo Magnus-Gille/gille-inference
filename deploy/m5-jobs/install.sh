@@ -83,12 +83,16 @@ stage() {
   done
 }
 
-policy_value() {  # $1 python expression over the parsed policy p
-  /usr/bin/python3 -I - "$ETC/policy.json" "$1" <<'PY'
-import json, sys
-p = json.load(open(sys.argv[1]))
-print(eval(sys.argv[2], {"p": p}))
-PY
+policy_get() {  # $1 key: values from the daemon's own validated parse of the live policy, one per line
+  /usr/bin/python3 -I "$STAGE/m5-jobd.py" --policy "$ETC/policy.json" --policy-get "$1"
+}
+
+no_symlinks() {  # every existing path component must be a real directory, not a symlink
+  local d
+  for d in "$@"; do
+    [ ! -L "$d" ] || die "$d is a symlink"
+    [ ! -e "$d" ] || [ -d "$d" ] || die "$d is not a directory"
+  done
 }
 
 # Preconditions before anything changes.
@@ -105,7 +109,8 @@ precheck() {
 # The slice file's MemoryMax must equal the policy's ceiling (the daemon also refuses to start jobs otherwise).
 check_ceiling() {
   local want got
-  want=$(( $(policy_value 'p.get("jobs_max_gib", 40)') * 1024 * 1024 * 1024 ))
+  want=$(policy_get jobs_max_bytes) || return 1
+  [[ $want =~ ^[0-9]+$ ]] || { echo "bad jobs_max_bytes"; return 1; }
   got=$(cat "$CG/memory.max" 2>/dev/null || echo missing)
   [ "$got" = "$want" ] || { echo "m5jobs.slice memory.max is $got, policy wants $want"; return 1; }
   [ "$(cat "$CG/memory.swap.max" 2>/dev/null)" = 0 ] || { echo "m5jobs.slice memory.swap.max is not 0"; return 1; }
@@ -115,19 +120,18 @@ check_ceiling() {
 # root; each project's directory belongs to its account, which can therefore never swap it for a
 # symlink (it cannot write the parent).
 make_workdirs() {
+  local list dir acct
+  no_symlinks /var/lib "$STATE" "$WORK" /usr/local/lib /usr/local/lib/m5-jobs "$CMDDIR"
   install -d -o root -g root -m 0755 "$WORK" "$CMDDIR"
-  /usr/bin/python3 -I - "$ETC/policy.json" <<'PY' | while read -r dir acct; do
-import json, sys
-p = json.load(open(sys.argv[1]))
-for name, pr in p.get("projects", {}).items():
-    print(pr.get("workdir", "/var/lib/m5-jobs/work/" + name), pr["account"])
-PY
+  list=$(policy_get workdirs) || die "cannot read the workdirs from the policy"
+  while read -r dir acct; do
+    [ -n "$dir" ] || continue
     case $dir in "$WORK"/*) ;; *) die "workdir $dir is not under $WORK" ;; esac
     [[ ${dir#"$WORK"/} =~ ^[a-z][a-z0-9]*$ ]] || die "workdir $dir must be a direct child of $WORK"
     if ! id -u "$acct" >/dev/null 2>&1; then echo "account $acct does not exist: $dir not created"; continue; fi
     [ ! -L "$dir" ] || die "$dir is a symlink"
     install -d -o "$acct" -g "$(id -gn "$acct")" -m 0750 "$dir"
-  done
+  done <<<"$list"
 }
 
 check_units_loaded() {
@@ -141,10 +145,11 @@ check_units_loaded() {
   return "$fail"
 }
 
-probe() {  # $1 user, $2 test op, $3 path: 0 true, 1 false, 2 inconclusive
+PROBE_FAIL=0
+probe() {  # $1 user, $2 test op, $3 path: 0 true, 1 false, 2 inconclusive (also sets PROBE_FAIL=1)
   local rc
   set +e; sudo -n -u "$1" /bin/sh -c 'if test "$1" "$2"; then exit 10; else exit 20; fi' _ "$2" "$3"; rc=$?; set -e
-  case $rc in 10) return 0 ;; 20) return 1 ;; *) echo "INCONCLUSIVE (sudo rc=$rc): $1 test $2 $3" >&2; return 2 ;; esac
+  case $rc in 10) return 0 ;; 20) return 1 ;; *) echo "INCONCLUSIVE (sudo rc=$rc): $1 test $2 $3" >&2; PROBE_FAIL=1; return 2 ;; esac
 }
 
 verify() {
@@ -175,14 +180,22 @@ assert d["schema"] == "m5-jobs-ledger/v1", "schema"
 assert time.time() - d["generated_at"] < 30, "ledger is stale"
 print("ledger ok: %d running, %d queued" % (len(d["running"]), len(d["queue"])))
 ' /run/m5-jobs/public/ledger.json || { echo "ledger missing, stale or unreadable"; fail=1; }
-  for u in $(policy_value '" ".join(p.get("readers", []))'); do
-    id -u "$u" >/dev/null 2>&1 || continue
+  local readers clients
+  readers=$(policy_get readers) && clients=$(policy_get clients) || { echo "cannot read the policy"; return 1; }
+  PROBE_FAIL=0
+  while read -r u; do
+    [ -n "$u" ] && id -u "$u" >/dev/null 2>&1 || continue
     probe "$u" -r /run/m5-jobs/public/ledger.json || { echo "$u cannot read the ledger"; fail=1; }
     probe "$u" -w /run/m5-jobs/public/ledger.json && { echo "$u can write the ledger"; fail=1; }
-    probe "$u" -r /run/m5-jobs/spool && { echo "$u can read the spool"; fail=1; }
-  done
+    probe "$u" -x /run/m5-jobs/spool && { echo "$u can enter the spool"; fail=1; }
+  done <<<"$readers"
+  while read -r u; do
+    [ -n "$u" ] && id -u "$u" >/dev/null 2>&1 || continue
+    probe "$u" -w /run/m5-jobs/sock/jobd.sock || { echo "$u cannot use the queue socket"; fail=1; }
+  done <<<"$clients"
   probe nobody -r /run/m5-jobs/public/ledger.json && { echo "nobody can read the ledger"; fail=1; }
   probe nobody -w /run/m5-jobs/sock/jobd.sock && { echo "nobody can use the queue socket"; fail=1; }
+  [ "$PROBE_FAIL" = 0 ] || { echo "some access checks were inconclusive"; fail=1; }
   [ "$(stat -c '%U %a' /run/m5-jobs/spool)" = "root 700" ] || { echo "spool is not root 0700"; fail=1; }
   [ "$fail" = 0 ] || return 1
   echo "verify OK"
@@ -192,6 +205,7 @@ case $cmd in
   install)
     stage
     precheck
+    no_symlinks /usr/local/libexec "$LIBEXEC" "$ETC" /usr/local/lib/m5-jobs /var/lib "$STATE" "$WORK"
     install -d -o root -g root -m 0755 "$LIBEXEC" "$ETC" /usr/local/lib/m5-jobs
     install -o root -g root -m 0755 "$STAGE/m5-jobd.py" "$LIBEXEC/m5-jobd.py"
     install -o root -g root -m 0755 "$STAGE/m5job-exec.py" "$LIBEXEC/m5job-exec.py"
@@ -210,7 +224,10 @@ case $cmd in
     check_units_loaded || die "units not loaded cleanly; nothing was started"
     systemctl start m5jobs.slice
     check_ceiling || die "the slice ceiling does not match the policy; nothing was started"
-    systemctl enable --now m5-jobd.service
+    # Restart (not only start): an upgrade must run the new daemon. Running jobs live in
+    # m5jobs.slice and /run/m5-jobs survives the restart (RuntimeDirectoryPreserve=restart).
+    systemctl enable m5-jobd.service
+    systemctl restart m5-jobd.service
     sleep 2
     if ! verify; then
       systemctl disable --now m5-jobd.service || true

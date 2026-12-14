@@ -32,7 +32,7 @@ def call(req):
         s.connect(SOCK)
         s.sendall(json.dumps(req).encode() + b"\n")
         buf = b""
-        while not buf.endswith(b"\n"):
+        while not buf.endswith(b"\n") and len(buf) <= 64 * 1024:
             chunk = s.recv(65536)
             if not chunk:
                 break
@@ -121,16 +121,20 @@ def main(argv):
     elif cmd in ("status", "cancel") and len(rest) == 1:
         r = call({"op": cmd, "id": rest[0]})
     elif cmd == "log":
-        tail = int(opt("--tail", "100"))
+        tail = opt("--tail", "100")
+        if not tail.isdigit():
+            raise SystemExit("m5-job: --tail needs a whole number")
+        tail = int(tail)
         if len(rest) != 1:
             raise SystemExit("usage: m5-job log <id> [--tail N]")
         r = call({"op": "log", "id": rest[0], "tail": tail})
         if r.get("ok"):
             print("\n".join(r.get("lines", [])) or "(no output yet)")
             return 0
-    elif cmd == "queue" and not rest:
+    elif cmd == "queue" and (rest == [] or rest == ["--json"]):
+        json_out = flag("--json")
         r = call({"op": "queue"})
-        if r.get("ok") and not flag("--json"):
+        if r.get("ok") and not json_out:
             show_queue(r["ledger"])
             return 0
     elif cmd == "lease-enqueue":
