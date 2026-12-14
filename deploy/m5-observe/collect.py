@@ -46,6 +46,9 @@ DEFAULT_POLICY = {
         "whisper-server", "python", "python3", "node", "claude", "codex", "gemini",
     ],
     "watched_rss_mib": 256,
+    # Outside supervised units, a model server (MODEL_SERVERS) at or above this RSS, or any
+    # non-system-unit process on the GPU, is a critical alert that is pushed to the owner (INFER-616).
+    "critical_model_rss_mib": 4096,
     "mem_available_min_gib": 16,
     "swap_used_max_pct": 50,
     "oom_window_hours": 24,
@@ -866,6 +869,7 @@ def boot_time(ctx):
 
 
 POLICY_BOUNDS = {"heavy_rss_mib": (64, 1 << 20), "watched_rss_mib": (16, 1 << 20),
+                 "critical_model_rss_mib": (256, 1 << 20),
                  "mem_available_min_gib": (0, 4096), "swap_used_max_pct": (0, 100),
                  "oom_window_hours": (1, 24 * 30), "history_lines": (10, 20000)}
 
@@ -892,7 +896,7 @@ def load_policy(ctx):
     for k, v in given.items():
         if k in POLICY_BOUNDS:
             lo, hi = POLICY_BOUNDS[k]
-            ints = ("history_lines", "oom_window_hours", "heavy_rss_mib", "watched_rss_mib")
+            ints = ("history_lines", "oom_window_hours", "heavy_rss_mib", "watched_rss_mib", "critical_model_rss_mib")
             ok_type = type(v) is int if k in ints else type(v) in (int, float)
             if ok_type and lo <= v <= hi:
                 pol[k] = v
@@ -906,6 +910,10 @@ def load_policy(ctx):
         pol["_policy_error"] = "policy.json: invalid or unknown keys ignored: " + ", ".join(sorted(bad)[:10])
     return pol
 
+
+# Programs that serve or run a model; outside supervised units they are critical from
+# critical_model_rss_mib on (INFER-616).
+MODEL_SERVERS = frozenset(("llama-server", "llama-cli", "llama-bench", "llama-swap", "ollama", "vllm", "gufo"))
 
 # Units a granted m5-jobs lease may run below m5jobs.slice/m5jobs-<lease>.slice (INFER-604).
 LEASE_UNIT_PATTERNS = {"krrender": "krutrok-render-*.service"}
@@ -1034,8 +1042,13 @@ def collect(ctx):
         if p.get("listens") and p["origin"] not in ("system-unit", "kernel-or-root"):
             reasons.append("listens on " + ", ".join(p["listens"][:4]))
         if reasons:
+            # A model server that takes real memory, or anything on the GPU, outside the supervised
+            # units competes with production for the serial GPU and memory (INFER-614/616).
+            model_server = any(n in MODEL_SERVERS for n in (base, os.path.basename(exe)) if n)
+            critical = ((p["gpu"] and p["origin"] != "system-unit")
+                        or (model_server and p["rss_mib"] >= pol["critical_model_rss_mib"]))
             alerts.append({"key": "unsupervised:%s:%d:%s" % (base, p["pid"], p["start"]),
-                           "kind": "unsupervised_process", "severity": "warning",
+                           "kind": "unsupervised_process", "severity": "critical" if critical else "warning",
                            "text": "%s pid %d (user %s, %s, unit %s) %s" % (
                                base, p["pid"], p["user"], p["origin"], p["unit"], "; ".join(reasons))})
     procs.sort(key=lambda x: -x["rss_mib"])
