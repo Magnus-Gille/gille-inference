@@ -134,9 +134,9 @@ describe("claude-op project-rc.sh", () => {
     expect(chk).toContain("setpriv --reuid=65534");
     expect(chk).toContain('*"not permitted"*) ;;');
     // A dropped SYN (timeout 124) counts only after a control probe to the DNS stub connects.
-    expect(chk).toContain('[ "\\$rc" = 124 ] && probe 127.0.0.53 53');
+    expect(chk).toContain('[ "\\$rc" = 124 ] && systemd-run --scope');
     expect(chk).toContain('ct state new socket cgroupv2 level 2 "system.slice/$UNIT.service" drop');
-    expect(block("GRD")).toContain("${TABLE}_in");
+    expect(block("GRD")).toContain("nft list chain inet ${TABLE}_in in");
   });
 
   it("re-checks the host policy before every start, not only at install", () => {
@@ -175,6 +175,18 @@ describe("claude-op project-rc.sh", () => {
     expect(p).toContain('check -r "$d" list; check -x "$d" traverse; done');
   });
 
+  it("pins the accepted claude binary and verifies live rules, not table names", () => {
+    expect(p).toContain('[ "$CLAUDE_SHA" = "$BASE_SHA" ] || [ "${ACCEPT_CLAUDE_SHA256:-}" = "$CLAUDE_SHA" ]');
+    expect(block("CHK")).toContain("$ETC/claude.sha256");
+    expect(unit).toContain("Environment=DISABLE_AUTOUPDATER=1");
+    const guard = block("GRD");
+    expect(guard).toContain("nft list chain inet $TABLE out");
+    expect(guard).not.toContain("nft list table inet");
+    // The timeout path needs the same backend endpoint reachable from outside the cgroup.
+    expect(block("CHK")).toMatch(/systemd-run --scope[\s\S]*dev\/tcp\/127\.0\.0\.1\/\$BACKEND_PORT/);
+    expect(p).toContain('sudo "$ETC/check-egress.sh" login');
+  });
+
   it("records workspace trust without an agent session outside the unit", () => {
     expect(p).toContain('entry["hasTrustDialogAccepted"] = True');
     const doc = readFileSync("docs/m5-onbox-remote-control.md", "utf8");
@@ -194,7 +206,7 @@ describe("claude-op project-rc.sh", () => {
     expect(block("CHK")).toMatch(/MemAvailable[\s\S]*-ge "\\\$need"/);
     const guard = block("GRD");
     expect(guard).toContain('echo 1 > "\\$cg/cgroup.kill"');
-    expect(guard).toContain("/usr/sbin/nft list table inet $TABLE");
+    expect(guard).toContain("/usr/sbin/nft list chain inet $TABLE out");
     expect(guard).toContain("< /proc/meminfo");
     // The memory loop never waits on the process/table scans, which run in their own loop.
     expect(guard).toContain("scan_loop &");

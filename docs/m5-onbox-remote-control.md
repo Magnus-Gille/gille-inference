@@ -92,7 +92,14 @@ project's cloud threads can start sessions there that keep running when the owne
 `add` locks the account and sets its shell to `nologin`. It always stops the unit first and starts
 it fresh (open sessions are archived), because its checks run commands as the account. Later
 maintenance, for example a new login when the subscription login expires:
-`bash deploy/claude-op/project-rc.sh login sagascript`, then `add` again. `login` stops the server
+`bash deploy/claude-op/project-rc.sh login sagascript`, then `add` again. `login` first reloads
+the project's egress table, so it also works after a reboot while the unit was disabled.
+
+**Accepted binary.** `add` pins the digest of the account's `claude` binary and every start (and
+`login`) refuses any other; the unit sets `DISABLE_AUTOUPDATER=1`. `add` accepts only the same
+build as `claude-op`'s binary, whose approval behaviour is checked under the base runbook below, or
+a digest the owner passes as `ACCEPT_CLAUDE_SHA256=<sha>` after running those behavioural checks
+for it. An update therefore means: install it, run the checks, run `add` again. `login` stops the server
 and runs `claude auth login` as the account in a transient unit `claude-rc-<name>-login` with the
 server's network, device and `/run/tailscale` limits and small caps, never as a plain `sudo -u`.
 `add`, `remove` and `login` hold a per-project lock, so they never overlap. The console unit also

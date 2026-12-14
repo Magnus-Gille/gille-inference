@@ -101,7 +101,9 @@ if [ "$ACTION" = login ]; then
   # and device limits (the account's nft table still applies), no tailscaled socket, small caps.
   sudo test -d "$ETC" || { echo "ABORT: no installed project '$NAME'"; exit 1; }
   disable_all || { echo "ABORT: could not stop $UNIT"; exit 1; }
-  sudo /usr/sbin/nft list table inet "$TABLE" >/dev/null || { echo "ABORT: egress table $TABLE not loaded"; exit 1; }
+  # Restore the installed egress policy (it may be gone after a reboot or firewall reload while
+  # the unit was disabled) and refuse a binary other than the one add accepted.
+  sudo "$ETC/check-egress.sh" login || { echo "ABORT: egress policy or accepted binary check failed"; exit 1; }
   echo "logging in as $ACCT; run 'project-rc.sh add $NAME' afterwards to start the server again"
   exec sudo systemd-run --pty --wait --collect --quiet --unit="$UNIT-login" \
     --uid="$ACCT" --gid="$ACCT" -E TERM=xterm-256color -E HOME="$HOME_DIR" --working-directory="$HOME_DIR" \
@@ -125,8 +127,10 @@ if [ "$ACTION" = remove ]; then
   # The account stays locked and its egress table stays loaded until the owner deletes it.
   if id "$ACCT" >/dev/null 2>&1; then sudo usermod -L -s /usr/sbin/nologin "$ACCT"; fi
   echo "== Done. $ACCT is locked; its home, egress table and denials are left in place. Delete with:"
-  echo "   sudo userdel -r $ACCT && sudo nft delete table inet $TABLE && sudo nft delete table inet ${TABLE}_in && sudo rm -rf $ETC"
-  echo "   && sudo rm -f /etc/ssh/sshd_config.d/49-$ACCT.conf /etc/systemd/system/user-<uid>.slice.d/49-$ACCT.conf"
+  echo "   (UID-bound state first, the account last, so no later account inherits the UID while a rule is loaded)"
+  echo "   sudo nft delete table inet $TABLE 2>/dev/null; sudo nft delete table inet ${TABLE}_in 2>/dev/null"
+  echo "   sudo rm -f /etc/ssh/sshd_config.d/49-$ACCT.conf /etc/systemd/system/user-$(id -u "$ACCT" 2>/dev/null || echo '<uid>').slice.d/49-$ACCT.conf"
+  echo "   sudo rm -rf $ETC && sudo systemctl daemon-reload && sudo userdel -r $ACCT"
   exit 0
 fi
 
@@ -150,6 +154,15 @@ set +e; sudo_l=$(sudo -n -l -U "$ACCT" 2>&1); set -e
 case $sudo_l in *"is not allowed to run sudo"*) ;; *) echo "ABORT: $ACCT may run sudo"; exit 1 ;; esac
 [ "$(sudo stat -c '%u %a' "$HOME_DIR")" = "$UID_N 750" ] || { echo "ABORT: $HOME_DIR must be owned by $ACCT with mode 750"; exit 1; }
 sudo test -x "$HOME_DIR/.local/bin/claude" || { echo "ABORT: claude not installed for $ACCT"; exit 1; }
+CLAUDE_BIN=$(sudo realpath -e "$HOME_DIR/.local/bin/claude")
+CLAUDE_SHA=$(sudo sha256sum "$CLAUDE_BIN" | cut -d' ' -f1)
+echo "claude binary $CLAUDE_BIN sha256 $CLAUDE_SHA"
+# Only a binary whose approval behaviour has been checked: the same build as the base unit's
+# claude-op binary (behaviourally checked under its runbook), or a digest the owner accepted after
+# running those checks for it (ACCEPT_CLAUDE_SHA256). add pins it; every start refuses any other.
+BASE_SHA=$(sudo sha256sum "$(sudo realpath -e /home/claude-op/.local/bin/claude)" 2>/dev/null | cut -d' ' -f1 || true)
+[ "$CLAUDE_SHA" = "$BASE_SHA" ] || [ "${ACCEPT_CLAUDE_SHA256:-}" = "$CLAUDE_SHA" ] \
+  || { echo "ABORT: $ACCT's claude differs from claude-op's checked build; install the same version, or set ACCEPT_CLAUDE_SHA256=$CLAUDE_SHA after the behavioural checks"; exit 1; }
 sudo test -f "$HOME_DIR/.claude/.credentials.json" || { echo "ABORT: $ACCT is not logged in (claude auth login)"; exit 1; }
 for v in ANTHROPIC_API_KEY ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN; do
   ! sudo grep -qs "$v" "$HOME_DIR/.bashrc" "$HOME_DIR/.profile" || { echo "ABORT: $v set in $ACCT's shell profile"; exit 1; }
@@ -310,6 +323,11 @@ echo "\$rules" | grep -Eq 'meta skuid ("$ACCT"|$UID_N) reject\$'
 echo "\$rules" | grep -Eq 'meta skuid ("$ACCT"|$UID_N) fib daddr type local reject'
 echo "\$rules" | grep -Eq 'meta skuid ("$ACCT"|$UID_N) ip daddr \{ 10\.0\.0\.0/8, '
 test "\$(id -u $ACCT)" = $UID_N
+# Only the claude binary that add accepted (after the behavioural checks) may run; an update or a
+# replaced file blocks every start and login until add is run again.
+bin=\$(realpath -e $HOME_DIR/.local/bin/claude)
+test "\$(sha256sum "\$bin" | cut -d' ' -f1)" = "\$(cat $ETC/claude.sha256)" \
+  || { echo "claude binary differs from the accepted digest; re-run project-rc.sh add $NAME" >&2; exit 1; }
 d=$FOLDER
 test -d "\$d" && test ! -L "\$d"
 test "\$(realpath -e "\$d")" = "\$d"
@@ -330,9 +348,11 @@ if [ "\$mode" = unit ]; then
   [ "\$rc" != 0 ] || { echo "cgroup filter not enforced: 127.0.0.1:$BACKEND_PORT reachable from $UNIT" >&2; exit 1; }
   case \$err in
     *"not permitted"*) ;;
-    *) # The filter may instead drop the SYN until timeout (124). Accept that only if a control
-       # probe from this same cgroup reaches the allowed DNS stub, so the probe itself works.
-       [ "\$rc" = 124 ] && probe 127.0.0.53 53 >/dev/null \
+    *) # The filter may instead drop the SYN until timeout (124). Accept that only if the SAME
+       # probe to the SAME endpoint, as nobody in a scope outside this cgroup, connects: then only
+       # this cgroup's filter can have dropped it.
+       [ "\$rc" = 124 ] && systemd-run --scope --quiet --collect --unit="$UNIT-probe-\$\$" \
+         setpriv --reuid=65534 --regid=65534 --clear-groups -- timeout 3 /bin/bash -c 'exec 3<>/dev/tcp/127.0.0.1/$BACKEND_PORT' >/dev/null 2>&1 \
          || { echo "cgroup filter not proven (rc=\$rc: \$err)" >&2; exit 1; } ;;
   esac
   # No unsolicited inbound connection may reach a socket of this unit, however its port was bound
@@ -369,9 +389,12 @@ scan_loop() {
   # Every second, after a 5 s grace for the unit's own precheck to load the tables on start.
   sleep 5
   while :; do
-    /usr/sbin/nft list table inet $TABLE >/dev/null 2>&1 || kill_unit "egress table $TABLE missing"
+    # The rules themselves, not just the table objects (a flushed table still lists).
+    /usr/sbin/nft list chain inet $TABLE out 2>/dev/null | grep -Eq 'meta skuid ("$ACCT"|$UID_N) reject\$' \
+      || kill_unit "egress rules in $TABLE missing"
     if systemctl is-active --quiet $UNIT.service; then
-      /usr/sbin/nft list table inet ${TABLE}_in >/dev/null 2>&1 || kill_unit "inbound table ${TABLE}_in missing"
+      /usr/sbin/nft list chain inet ${TABLE}_in in 2>/dev/null | grep -q 'socket cgroupv2 level 2 .* drop' \
+        || kill_unit "inbound rule in ${TABLE}_in missing"
     fi
     # Processes of the account outside the unit (or its console unit) are killed through a pidfd
     # opened BEFORE the owner and cgroup are read, so a recycled PID is never signalled.
@@ -409,7 +432,8 @@ while :; do
   sleep 0.2
 done
 GRD
-sudo chown root:root "$ETC"/*; sudo chmod 0644 "$ETC/egress.nft"; sudo chmod 0755 "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/guard.sh"
+echo "$CLAUDE_SHA" | sudo tee "$ETC/claude.sha256" >/dev/null
+sudo chown root:root "$ETC"/*; sudo chmod 0644 "$ETC/egress.nft" "$ETC/claude.sha256"; sudo chmod 0755 "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/guard.sh"
 sudo nft -f "$ETC/egress.nft"
 probe() {  # $1 host, $2 port -> refused (20), connected (10), other (30)
   set +e
@@ -494,6 +518,8 @@ RuntimeDirectory=$UNIT
 RuntimeDirectoryMode=0700
 ExecStartPre=+$ETC/check-egress.sh unit
 Environment=SHELL=/bin/bash
+# The accepted binary is pinned by digest; an update would block the next start.
+Environment=DISABLE_AUTOUPDATER=1
 ProtectProc=invisible
 NoNewPrivileges=yes
 RestrictSUIDSGID=yes
@@ -527,7 +553,7 @@ RestartSec=30
 WantedBy=multi-user.target
 UNIT
 sudo chown root:root "$UNIT_FILE" "$GUARD_FILE"; sudo chmod 0644 "$UNIT_FILE" "$GUARD_FILE"
-current=$(sudo sha256sum "$ETC/egress.nft" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/guard.sh" "$UNIT_FILE" "$GUARD_FILE" \
+current=$(sudo sha256sum "$ETC/egress.nft" "$ETC/claude.sha256" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/guard.sh" "$UNIT_FILE" "$GUARD_FILE" \
   "$MS" /etc/claude-op/rc-settings.json)
 sudo systemctl daemon-reload
 for u in "$UNIT" "$GUARD"; do
