@@ -976,7 +976,7 @@ for chunk in stream:
           </tr>
           <tr>
             <td><span class="badge mono">host_snapshot</span></td>
-            <td><strong>Owner keys only</strong> (agent or admin scope; an ask-scope key only when the operator grants its alias). <span class="badge mono">{view?, lines?}</span> returns the box&#8217;s latest read-only host snapshot: <span class="badge mono">summary</span> (text, default), <span class="badge mono">full</span> (JSON), <span class="badge mono">alerts</span> or <span class="badge mono">history</span> (the last <span class="badge mono">lines</span> entries). Command lines are not included. Observation only; it cannot stop anything.</td>
+            <td><strong>Owner keys only</strong> (agent or admin scope, or a connector sign-in the operator has granted it). <span class="badge mono">{view?, lines?}</span> returns the box&#8217;s latest read-only host snapshot: <span class="badge mono">summary</span> (text, default), <span class="badge mono">full</span> (JSON), <span class="badge mono">alerts</span> or <span class="badge mono">history</span> (the last <span class="badge mono">lines</span> entries). Command lines are not included. Observation only; it cannot stop anything.</td>
           </tr>
           <tr>
             <td><span class="badge mono">tokenize</span></td>

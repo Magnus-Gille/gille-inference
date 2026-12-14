@@ -5,9 +5,11 @@
  * running commands on the box.
  *
  * Read-only: it reads files the root-owned collector wrote (already redacted there) and never
- * touches a process. Visible only to a real minted owner key with scope admin or agent, or an
- * owner `ask` key whose alias the operator listed in HOMESERVER_HOST_SNAPSHOT_ASK_ALIASES (ask
- * keys are handed to on-box and other agents, so they get host detail only by explicit grant).
+ * touches a process. Visible only to a real minted owner key with scope admin or agent, or to an
+ * owner-consented connector sign-in (OAuth grant) backed by an `ask` key whose alias the operator
+ * listed in HOMESERVER_HOST_SNAPSHOT_ASK_ALIASES. A bare `ask` key never gets it, so narrowing a
+ * listed key with `keys restrict` cannot add access (restrict stays a strict subset), and ask keys
+ * handed to on-box or other agents never see host detail.
  * Service scopes (inference, monitor, render), legacy static keys and guests never see it, and a
  * call from them falls through to the ordinary unknown-tool error.
  */
@@ -30,6 +32,8 @@ export interface HostSnapshotPrincipal {
   keyHash: string | null;
   scope: KeyScope;
   alias: string;
+  /** Set only for a connector sign-in the owner consented to (OAuth grant). */
+  oauthGrantId?: string;
 }
 
 /**
@@ -46,7 +50,7 @@ export function isHostSnapshotReader(
 ): boolean {
   if (principal.tier !== "owner" || principal.keyHash === null) return false;
   if (principal.scope === "admin" || principal.scope === "agent") return true;
-  return principal.scope === "ask" && askAliases(askAliasList).has(principal.alias);
+  return principal.scope === "ask" && principal.oauthGrantId !== undefined && askAliases(askAliasList).has(principal.alias);
 }
 
 export const HOST_SNAPSHOT_TOOL = {
@@ -96,7 +100,7 @@ async function readWhole(path: string): Promise<FileRead> {
  * The last `n` parseable JSON lines, read backwards in 64 KiB chunks off the event loop. Each chunk
  * is scanned once; a torn or invalid line does not take one of the `n` places.
  */
-async function readLastLines(path: string, n: number): Promise<{ status: "ok"; lines: unknown[] } | { status: "absent" | "unreadable" }> {
+async function readLastLines(path: string, n: number): Promise<{ status: "ok" | "partial"; lines: unknown[] } | { status: "absent" | "unreadable" }> {
   let fh: FileHandle | undefined;
   try {
     fh = await open(path, "r");
@@ -106,13 +110,14 @@ async function readLastLines(path: string, n: number): Promise<{ status: "ok"; l
     let pos = st.size;
     let carry = Buffer.alloc(0); // bytes of a line that continues into the next (older) chunk
     const out: unknown[] = []; // newest first
+    let skipped = 0;
     const take = (bytes: Buffer): void => {
       const text = bytes.toString("utf8").trim();
       if (text === "" || out.length >= n) return;
       try {
         out.push(JSON.parse(text));
       } catch {
-        // A torn line from a concurrent append is skipped and does not count.
+        skipped++; // a torn or malformed record: skipped, does not count, reported as partial
       }
     };
     while (pos > 0 && st.size - pos < MAX_FILE_BYTES && out.length < n) {
@@ -131,7 +136,8 @@ async function readLastLines(path: string, n: number): Promise<{ status: "ok"; l
       carry = Buffer.from(chunk.subarray(0, end));
     }
     if (pos === 0 && out.length < n) take(carry); // the file's first line
-    return { status: "ok", lines: out.reverse() };
+    const capped = pos > 0 && out.length < n; // stopped at the byte cap before finding n records
+    return { status: skipped > 0 || capped ? "partial" : "ok", lines: out.reverse() };
   } catch (error) {
     return { status: (error as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "unreadable" };
   } finally {
@@ -145,7 +151,27 @@ const unavailable = (reason: string): HostSnapshotResult => ({
   meta: { m5_code: "host_observer_unavailable", retryable: false },
 });
 
+/** At most this many host_snapshot calls read and serialize at once; the rest get a busy error. */
+export const HOST_SNAPSHOT_MAX_CONCURRENT = 2;
+let inFlight = 0;
+
 export async function runHostSnapshot(
+  args: Record<string, unknown>,
+  options: { dir?: string; nowMs?: number } = {},
+): Promise<HostSnapshotResult> {
+  if (inFlight >= HOST_SNAPSHOT_MAX_CONCURRENT) {
+    return { text: "host_snapshot is busy; retry in a few seconds.", isError: true, meta: { m5_code: "host_snapshot_busy", retryable: true } };
+  }
+  inFlight++;
+  try {
+    // Reading, parsing and building the response text all happen inside the slot.
+    return await runHostSnapshotUnbounded(args, options);
+  } finally {
+    inFlight--;
+  }
+}
+
+async function runHostSnapshotUnbounded(
   args: Record<string, unknown>,
   options: { dir?: string; nowMs?: number } = {},
 ): Promise<HostSnapshotResult> {
@@ -196,7 +222,8 @@ export async function runHostSnapshot(
   const file = view === "alerts" ? "alerts.jsonl" : "history.jsonl";
   const recent = await readLastLines(join(dir, file), linesArg);
   // "absent" alerts log = no transition yet; an absent history or any unreadable log is reported, not hidden.
-  const log = recent.status === "ok" ? { log_status: "ok", entries: recent.lines } : { log_status: recent.status, entries: [] };
+  const log = recent.status === "ok" || recent.status === "partial"
+    ? { log_status: recent.status, entries: recent.lines } : { log_status: recent.status, entries: [] };
   // History is appended after the snapshot is written: if appending stopped, the snapshot stays
   // fresh while the newest sample ages. Report that age and flag it.
   let historyAge: number | null = null;
@@ -204,13 +231,14 @@ export async function runHostSnapshot(
     const t = Date.parse(String((log.entries[log.entries.length - 1] as Record<string, unknown>)?.["t"] ?? ""));
     historyAge = Number.isFinite(t) ? Math.max(0, Math.round((nowMs - t) / 1000)) : null;
   }
-  const historyStale = view === "history" && log.log_status === "ok"
+  const historyStale = view === "history" && (log.log_status === "ok" || log.log_status === "partial")
     && (historyAge === null || historyAge > ageSeconds + HISTORY_LAG_SECONDS);
   const structuredContent = view === "alerts"
     ? { ...header, current: snap["alerts"] ?? [], log_status: log.log_status, transitions: log.entries }
     : { ...header, log_status: log.log_status, newest_sample_age_seconds: historyAge, history_stale: historyStale, history: log.entries };
   const warn = log.log_status === "unreadable" || (view === "history" && log.log_status === "absent")
     ? ` WARNING: ${file} is ${log.log_status}; this is missing evidence, not a clean record.`
+    : log.log_status === "partial" ? ` WARNING: ${file} had skipped or unreachable records; the list may have gaps.`
     : historyStale ? ` WARNING: history stopped updating (newest sample ${historyAge ?? "?"}s old).` : "";
   return { text: JSON.stringify(structuredContent) + warn, isError: false, structuredContent };
 }

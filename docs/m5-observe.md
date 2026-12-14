@@ -92,16 +92,16 @@ write, and that an unlisted account (`nobody`) cannot read.
 - **Owner on the Mac**: `ssh m5 cat /var/lib/m5-observe/snapshot.txt`.
 - **Cloud threads and any MCP client with an owner key**: the gateway MCP tool `host_snapshot`
   (`view`: `summary` text report, `full` JSON, `alerts`, `history`; `lines` for the last two). It
-  is visible to a minted owner key with scope `agent` or `admin`, and to an owner `ask` key (such
-  as the claude.ai connector's backing key) only when the operator lists its alias in
-  `HOMESERVER_HOST_SNAPSHOT_ASK_ALIASES` in the gateway env. It reads only
-  `HOMESERVER_HOST_SNAPSHOT_DIR` (default `/var/lib/m5-observe`), refuses an unknown schema, and
-  marks a snapshot older than 300 s as stale. `summary` is the `summary_text` of the same
-  `snapshot.json`, so age and content always belong to one run. `alerts`/`history` read the logs
-  backwards in bounded chunks and return `log_status` (`ok`, `absent`, `unreadable`); a missing
-  history or an unreadable log is flagged as missing evidence. Aliases in
-  `HOMESERVER_HOST_SNAPSHOT_ASK_ALIASES` are comma-separated and matched exactly. Installed `m5-cli` clients on an ask key see it only
-  with `X-M5-Client-Features: host-snapshot`.
+  is visible to a minted owner key with scope `agent` or `admin`, and to an owner-consented
+  connector sign-in (OAuth grant, such as the claude.ai connector) whose backing `ask` key's alias
+  the operator lists in `HOMESERVER_HOST_SNAPSHOT_ASK_ALIASES` (comma-separated, exact match). A
+  bare `ask` key never gets it, so narrowing a key with `keys restrict` cannot add access. It reads
+  only `HOMESERVER_HOST_SNAPSHOT_DIR` (default `/var/lib/m5-observe`), refuses an unknown schema,
+  marks a snapshot older than 300 s as stale, and runs at most 2 calls at once. `summary` is the
+  `summary_text` of the same `snapshot.json`. `alerts`/`history` read the logs backwards in bounded
+  chunks and return `log_status` (`ok`, `partial` when records were skipped or the read cap was
+  reached, `absent`, `unreadable`); history also reports `newest_sample_age_seconds` and
+  `history_stale`.
 
 ## The unit's boundary
 

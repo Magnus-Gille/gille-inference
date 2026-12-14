@@ -343,8 +343,9 @@ describe("asynchronous ask jobs", () => {
       // An ask key needs an explicit alias grant.
       expect(await names(keys["ask"]!)).not.toContain("host_snapshot");
       expect((await tool(keys["ask"]!, "host_snapshot", {})).result.content[0].text).toBe("Unknown tool 'host_snapshot'.");
+      // A listed alias does not help a bare ask key: only a consented connector sign-in qualifies.
       process.env["HOMESERVER_HOST_SNAPSHOT_ASK_ALIASES"] = "jobs-ask";
-      expect(await names(keys["ask"]!)).toContain("host_snapshot");
+      expect(await names(keys["ask"]!)).not.toContain("host_snapshot");
       expect(await names(keys["guest"]!)).not.toContain("host_snapshot");
       const ok = (await tool(keys["other"]!, "host_snapshot", {})).result;
       expect(ok.isError).toBe(false);
@@ -352,14 +353,6 @@ describe("asynchronous ask jobs", () => {
       const guest = (await tool(keys["guest"]!, "host_snapshot", {})).result;
       expect(guest.isError).toBe(true);
       expect(guest.content[0].text).toBe("Unknown tool 'host_snapshot'.");
-      // An installed m5-cli on an ask key does not see it unless it opts in.
-      const list = async (features?: string) => ((await (await fetch(`http://127.0.0.1:${gatewayPort}/mcp`, {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${keys["ask"]}`, "user-agent": "m5-cli/1.6.0", ...(features ? { "x-m5-client-features": features } : {}) },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
-      })).json()) as any).result.tools.map((t: any) => t.name);
-      expect(await list()).not.toContain("host_snapshot");
-      expect(await list("host-snapshot")).toContain("host_snapshot");
     } finally {
       delete process.env["HOMESERVER_HOST_SNAPSHOT_DIR"];
       delete process.env["HOMESERVER_HOST_SNAPSHOT_ASK_ALIASES"];

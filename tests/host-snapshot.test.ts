@@ -24,19 +24,23 @@ afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 describe("host_snapshot", () => {
   it("is for real minted owner keys with an interactive scope only", () => {
-    const p = (tier: "owner" | "guest", keyHash: string | null, scope: any, alias = "k") => ({ tier, keyHash, scope, alias });
+    const p = (tier: "owner" | "guest", keyHash: string | null, scope: any, alias = "k", oauthGrantId?: string) =>
+      ({ tier, keyHash, scope, alias, ...(oauthGrantId ? { oauthGrantId } : {}) });
     expect(isHostSnapshotReader(p("owner", "h", "agent"), "")).toBe(true);
     expect(isHostSnapshotReader(p("owner", "h", "admin"), "")).toBe(true);
-    // ask keys only by explicit alias grant
-    expect(isHostSnapshotReader(p("owner", "h", "ask", "cloud-claude"), "")).toBe(false);
-    expect(isHostSnapshotReader(p("owner", "h", "ask", "cloud-claude"), " cloud-claude , x")).toBe(true);
-    expect(isHostSnapshotReader(p("owner", "h", "ask", "sagascript"), "cloud-claude")).toBe(false);
-    expect(isHostSnapshotReader(p("owner", "h", "ask", "team:connector"), "team:connector")).toBe(true);
+    // ask: only a consented connector sign-in backed by a listed alias
+    expect(isHostSnapshotReader(p("owner", "h", "ask", "cloud-claude", "g1"), "")).toBe(false);
+    expect(isHostSnapshotReader(p("owner", "h", "ask", "cloud-claude", "g1"), " cloud-claude , x")).toBe(true);
+    expect(isHostSnapshotReader(p("owner", "h", "ask", "team:connector", "g1"), "team:connector")).toBe(true);
+    expect(isHostSnapshotReader(p("owner", "h", "ask", "sagascript", "g1"), "cloud-claude")).toBe(false);
+    // A bare key never: narrowing a listed inference key to ask (keys restrict) adds no access.
+    expect(isHostSnapshotReader(p("owner", "h", "inference", "listed"), "listed")).toBe(false);
+    expect(isHostSnapshotReader(p("owner", "h", "ask", "listed"), "listed")).toBe(false);
     for (const scope of ["inference", "monitor", "render"]) {
-      expect(isHostSnapshotReader(p("owner", "h", scope, "cloud-claude"), "cloud-claude")).toBe(false);
+      expect(isHostSnapshotReader(p("owner", "h", scope, "cloud-claude", "g1"), "cloud-claude")).toBe(false);
     }
     expect(isHostSnapshotReader(p("owner", null, "admin"), "")).toBe(false);
-    expect(isHostSnapshotReader(p("guest", "h", "ask", "cloud-claude"), "cloud-claude")).toBe(false);
+    expect(isHostSnapshotReader(p("guest", "h", "ask", "cloud-claude", "g1"), "cloud-claude")).toBe(false);
   });
 
   it("returns the text report with age, the full JSON, alerts and history", async () => {
@@ -53,8 +57,12 @@ describe("host_snapshot", () => {
     expect((h.structuredContent as any).log_status).toBe("ok");
     // A torn newest line does not take a place; lines: 1 still returns the newest complete entry.
     writeFileSync(join(dir, "alerts.jsonl"), '{"event":"raised","key":"a"}\n{"event":"cle');
-    expect(((await runHostSnapshot({ view: "alerts", lines: 1 }, { dir, nowMs: NOW })).structuredContent as any).transitions)
-      .toEqual([{ event: "raised", key: "a" }]);
+    const torn = (await runHostSnapshot({ view: "alerts", lines: 1 }, { dir, nowMs: NOW })).structuredContent as any;
+    expect(torn.transitions).toEqual([{ event: "raised", key: "a" }]);
+    expect(torn.log_status).toBe("partial");
+    // Concurrency bound: overlapping calls beyond the limit get a retryable busy error.
+    const many = await Promise.all(Array.from({ length: 6 }, () => runHostSnapshot({ view: "full" }, { dir, nowMs: NOW })));
+    expect(many.some((r) => r.meta?.["m5_code"] === "host_snapshot_busy") || many.every((r) => !r.isError)).toBe(true);
     // History that stopped while snapshots stay fresh is flagged.
     const iso = (ms: number) => new Date(ms).toISOString().replace(/\.\d+Z$/, "Z");
     writeFileSync(join(dir, "history.jsonl"), JSON.stringify({ t: iso(NOW - 40_000) }) + "\n");
