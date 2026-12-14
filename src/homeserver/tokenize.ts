@@ -47,9 +47,9 @@ interface TokenizeContext {
   clientClosed?: AbortSignal;
 }
 type ToolResult = { text: string; isError: boolean; structuredContent?: unknown; meta?: Record<string, unknown>; trace?: { traceOutcome: string; traceErrorClass?: string } };
-function failure(code: string, text: string, retryable = false, retryAfterSeconds?: number): ToolResult {
+function failure(code: string, text: string, retryable = false, retryAfterSeconds?: number, traceOutcome = "error"): ToolResult {
   return { text, isError: true, meta: { m5_code: code, retryable, ...(retryAfterSeconds === undefined ? {} : { retry_after_seconds: retryAfterSeconds }) },
-    trace: { traceOutcome: "error", traceErrorClass: code } };
+    trace: { traceOutcome, traceErrorClass: code } };
 }
 class InvalidTokenizeResponse extends Error {}
 async function readResponse(response: Response): Promise<unknown> {
@@ -105,7 +105,8 @@ export async function runTokenize(args: Record<string, unknown>, ctx: TokenizeCo
     const admission = await admitHostMemoryWithLease(cfg.hostMemoryAdmission, model, ctx.hostMemoryAdmission ?? { getRunning: getRunningSnapshot });
     const memory = admission.rejection;
     startLease = admission.lease;
-    if (memory !== null) return failure("server_busy", "Model memory admission refused tokenization.", true, memory.retryAfterSeconds ?? undefined);
+    // INFER-604: the admission's own code and message (m5_memory_busy says why); retryable when it gives a wait.
+    if (memory !== null) return failure(memory.code, memory.message, memory.retryAfterSeconds !== null, memory.retryAfterSeconds ?? undefined, "memory_refused");
     // A caller that left during admission is not dispatched (the finally releases the lease).
     if (ctx.clientClosed?.aborted === true) return failure("client_closed", "Not run: the client disconnected during admission.");
     const origin = (process.env["LLAMASWAP_BASE_URL"] || cfg.lmStudioBaseUrl.replace(/\/v1\/?$/, "")).replace(/\/$/, "");

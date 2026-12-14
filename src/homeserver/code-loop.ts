@@ -108,7 +108,7 @@ const CODE_LOOP_CHECK_SKIP_REASONS = new Set([
   "engine-failure",
 ]);
 const CODE_LOOP_REFUSAL_ENUM = [
-  "deadline-exceeded", "disabled", "busy", "maintenance", "lease-unavailable", "cage-unavailable", "cage-transport-unavailable", "insufficient_memory", "memory_admission_unavailable", "invalid-request", "conflict", "admission-recovery", "content-capture-unsupported",
+  "deadline-exceeded", "disabled", "busy", "maintenance", "lease-unavailable", "cage-unavailable", "cage-transport-unavailable", "insufficient_memory", "memory_admission_unavailable", "m5_memory_busy", "invalid-request", "conflict", "admission-recovery", "content-capture-unsupported",
 ] as const;
 
 const CODE_LOOP_START_OUTPUT_SCHEMA = {
@@ -1297,6 +1297,7 @@ async function startCodeLoopInner(
           ok: false,
           refusal: err.rejection.code,
           message: err.rejection.message,
+          ...(err.rejection.retryAfterSeconds !== null ? { retry_after_seconds: err.rejection.retryAfterSeconds } : {}),
         };
       }
       if (deadline?.expired) return { ok: false, refusal: "deadline-exceeded", message: "Whole-job deadline reached during admission." };

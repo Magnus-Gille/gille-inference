@@ -94,6 +94,23 @@ files in `/usr/local/lib/m5-jobs/bin/`, re-run `install` (creates the work direc
 `sudo systemctl restart m5-jobd`. A queued job survives a daemon restart; after a host reboot,
 jobs that were running are marked `failed (host_reboot)` and never rerun automatically.
 
+## Turning on the gateway side
+
+After the gateway is deployed at a commit that contains INFER-604 PR 2:
+
+1. Check that `HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB` in `gateway.env` names every served
+   model; a model without a budget is refused while a job runs. After step 3 the gateway also
+   logs `[host-memory-admission] N served model(s) have no ... entry` at startup when one is
+   missing (`journalctl -u home-gateway | grep host-memory-admission`). Keep
+   `HOMESERVER_HOST_MEMORY_RESERVE_GIB` unset (default 20) or at least 20.
+2. `sudo scripts/service-isolation.sh refresh-isolation --service gateway --ack-service-restart`
+   renders `RuntimeDirectory=home-gateway` (mode 0700) for the start-fence file.
+3. Set `HOMESERVER_HOST_MEMORY_JOB_ENFORCE=on` in `gateway.env` and restart `home-gateway`.
+4. `sudo scripts/service-isolation.sh verify --service gateway` fails if step 2 is missing.
+
+Then a model start that would not fit while a job runs gets `503 m5_memory_busy` with a
+`Retry-After`; loaded models keep serving.
+
 ## Contract with other components
 
 - **Gateway (INFER-604 PR 2).** Reads the ledger and `m5jobs.slice/memory.stat`; publishes its
@@ -118,8 +135,11 @@ jobs that were running are marked `failed (host_reboot)` and never rerun automat
   `mem_bytes` reservation: jobs in `starting`, `running` or `cancelling`, and `kind: "lease"`
   entries in `granted`, even while the slice is momentarily empty between krutrok steps. The
   gateway (PR 2) therefore sums `mem_bytes` over **all** of `running`, treats a non-empty `running`
-  as "jobs active" whatever `slice.populated` says, and treats a missing, stale (> 30 s) or
-  malformed ledger as unknown (fail closed).
+  as "jobs active" whatever `slice.populated` says. A missing ledger (not installed) or a stale
+  one (> 30 s, daemon stopped) falls back to the kernel: the slice's `memory.max` while it is
+  populated, else nothing. A ledger that exists but cannot be read or trusted (permissions,
+  malformed, future timestamp) is unknown and fails closed. The gateway log's `jobLedger` is
+  `ok|missing|stale|failed|off`.
 - **Window holds.** `window_hold(ttl, allow_running)` (root and `gille-gateway`, at most 16 active): with
   `allow_running=false` it is refused while any job or lease is active; with `true` (used by
   `m5-host-guard lift`) running jobs continue but nothing new starts.

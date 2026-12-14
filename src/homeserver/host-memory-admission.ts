@@ -20,6 +20,11 @@ import { readFile as fsReadFile } from "node:fs/promises";
 import type { RunningSnapshotEntry } from "./model-admin-contract.js";
 import { meminfoBytes } from "./strix-host-profile.js";
 import { recordHostMemoryAdmission } from "./metrics.js";
+import {
+  defaultJobMemoryReaders, jobMemoryState, memoryBusyRetryAfter, quickJobMemoryState,
+  type JobMemoryReaders, type JobMemoryState,
+} from "./job-memory.js";
+import type { StartLeaseFile } from "./start-lease-file.js";
 
 export type HostMemoryAdmissionMode = "off" | "shadow" | "enforce";
 
@@ -50,6 +55,22 @@ export interface HostMemoryAdmissionConfig {
    * same-id reload gap, which ADR-008 lists as blocking enforce.
    */
   residencyGeneration?: "off" | "procfs";
+  /**
+   * `HOMESERVER_HOST_MEMORY_JOB_ENFORCE=on` (INFER-604): while batch jobs hold memory in
+   * m5jobs.slice, every refusal is enforced (503 `m5_memory_busy`), whatever `mode` says. Without
+   * active jobs `mode` alone decides, as before.
+   */
+  jobEnforce?: boolean;
+  /**
+   * Where the INFER-604 start fence is published (`HOMESERVER_START_LEASES_FILE`); defaults to
+   * /run/home-gateway/start-leases.json when `jobEnforce` is on. Unset or empty: not published.
+   */
+  startLeasesFile?: string;
+}
+
+/** Admission runs (observes, and may refuse) when either switch is on. */
+export function hostMemoryAdmissionActive(config: Pick<HostMemoryAdmissionConfig, "mode" | "jobEnforce">): boolean {
+  return config.mode !== "off" || config.jobEnforce === true;
 }
 
 export type HostMemoryOutcome = "not_needed" | "allow" | "refuse";
@@ -61,6 +82,10 @@ export type HostMemoryReason =
   | "insufficient_memory"
   | "inflight_budget_unknown"
   | "admission_busy"
+  /** INFER-604: the batch-job slice or ledger could not be read, so the job reservation is unknown. */
+  | "job_memory_unknown"
+  /** INFER-604: the start-lease file for the job queue's start fence could not be written. */
+  | "start_fence_unavailable"
   | "fits";
 
 export interface HostMemorySnapshot {
@@ -105,6 +130,8 @@ export interface HostMemoryDecision {
   gttUsedBytes: number | null;
   gttTotalBytes: number | null;
   residencyKnown: boolean;
+  /** INFER-604: memory reserved by batch jobs and not yet used by them (debited); null if unknown. */
+  jobDebitBytes?: number | null;
 }
 
 const GIB = 1024 ** 3;
@@ -213,6 +240,11 @@ export function decideHostMemoryAdmission(input: {
    * debited rather than suppressed: the row may stand for a reload the memory sample predates.
    */
   unprovenReady?: ReadonlySet<string>;
+  /**
+   * INFER-604: reserved-but-unused batch-job memory. Undefined: not considered (no job queue
+   * input); null: unknown, which refuses rather than under-count.
+   */
+  jobUnusedBytes?: number | null;
 }): HostMemoryDecision {
   const { requestedModel, running, memory, config } = input;
   const leases = input.leases ?? [];
@@ -232,6 +264,7 @@ export function decideHostMemoryAdmission(input: {
     gttUsedBytes: memory?.gttUsedBytes ?? null,
     gttTotalBytes: memory?.gttTotalBytes ?? null,
     residencyKnown: running !== null,
+    ...(input.jobUnusedBytes === undefined ? {} : { jobDebitBytes: input.jobUnusedBytes }),
   };
 
   // Only a ready model, or one whose start is already under way, needs no new start. Any other
@@ -286,7 +319,7 @@ export function decideHostMemoryAdmission(input: {
   for (const bytes of leased.values()) leaseDebit += bytes;
   let debit = leaseDebit;
   for (const bytes of inFlight.values()) debit += bytes;
-  const projected = usable + credit - debit;
+  const projected = usable + credit - debit - (input.jobUnusedBytes ?? 0);
   const required = budget + config.reserveBytes;
   const numbers = {
     ...base,
@@ -301,6 +334,7 @@ export function decideHostMemoryAdmission(input: {
   // fits; enforce refuses rather than under-count (ADR-008).
   const undeclared = [...inFlight.keys(), ...leased.keys()].some((model) => !config.modelBudgetBytes.has(model));
   if (undeclared) return { ...numbers, outcome: "refuse", reason: "inflight_budget_unknown" };
+  if (input.jobUnusedBytes === null) return { ...numbers, outcome: "refuse", reason: "job_memory_unknown" };
   return {
     ...numbers,
     outcome: projected >= required ? "allow" : "refuse",
@@ -439,6 +473,13 @@ export interface HostMemoryAdmissionDeps {
    * snapshot; otherwise neither is granted. Unset keeps the earlier behaviour (no generation check).
    */
   readGenerations?: (signal: AbortSignal) => Promise<Map<number, string | null>>;
+  /** INFER-604: batch-job slice and ledger readers. Defaults to the real m5jobs.slice and ledger. */
+  jobMemory?: JobMemoryReaders;
+  /**
+   * INFER-604 start fence: where this gateway publishes its model cold starts for m5-jobd. When
+   * set, a cold-start decision publishes its own candidate before it reads any memory figure.
+   */
+  startLeaseFile?: StartLeaseFile;
 }
 
 // ─── Start leases (INFER-352, ADR-008) ───────────────────────────────────────────────
@@ -455,6 +496,14 @@ export interface StartLease {
 interface LeaseEntry {
   model: string;
   expiresAt: number;
+  /** False for a request that found its model resident: it starts nothing unless evicted meanwhile. */
+  start: boolean;
+}
+
+/** A published cold start (INFER-604 start fence): wall-clock expiry in ms. */
+export interface PublishedStart {
+  model: string;
+  expiresAtMs: number;
 }
 
 /**
@@ -470,8 +519,33 @@ export class StartLeaseRegistry {
   private nextToken = 1;
   private readonly recorders = new Set<Set<string>>();
   private tail: Promise<void> = Promise.resolve();
+  private readonly listeners = new Set<() => void>();
 
   constructor(private readonly now: () => number = () => performance.now()) {}
+
+  /** Called after a lease is added or released (INFER-604: republish the start-lease file). */
+  onChange(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
+  private changed(): void {
+    for (const listener of this.listeners) {
+      try { listener(); } catch { /* a failing publisher never breaks lease bookkeeping */ }
+    }
+  }
+
+  /** Live leases that may start their model, with wall-clock expiry (INFER-604 start fence). */
+  startLeases(): PublishedStart[] {
+    const now = this.now();
+    const wall = Date.now();
+    const out: PublishedStart[] = [];
+    for (const [token, entry] of this.entries) {
+      if (entry.expiresAt <= now) { this.entries.delete(token); continue; }
+      if (entry.start) out.push({ model: entry.model, expiresAtMs: wall + (entry.expiresAt - now) });
+    }
+    return out;
+  }
 
   /**
    * Run `critical` with the decision mutex held. Waiters run in arrival order. With `waitMs`, a
@@ -536,14 +610,20 @@ export class StartLeaseRegistry {
   }
 
   /** Create a lease. Call with the mutex held (a shadow `admission_busy` lease is the exception). */
-  acquire(model: string, ttlMs: number): StartLease {
+  acquire(model: string, ttlMs: number, start = true): StartLease {
     for (const granted of this.recorders) granted.add(model);
     const token = this.nextToken++;
-    this.entries.set(token, { model, expiresAt: this.now() + Math.max(1, ttlMs) });
+    this.entries.set(token, { model, expiresAt: this.now() + Math.max(1, ttlMs), start });
     const entries = this.entries;
+    if (start) this.changed();
     return {
       model,
-      release: () => { entries.delete(token); },
+      release: () => {
+        const entry = entries.get(token);
+        if (entry === undefined) return;
+        entries.delete(token);
+        if (entry.start) this.changed();
+      },
     };
   }
 
@@ -695,6 +775,8 @@ function soleReadyPort(rows: readonly RunningSnapshotEntry[] | null, model: stri
 
 export type HostMemoryRejection =
   | { code: "insufficient_memory"; message: string; retryAfterSeconds: number; reason: HostMemoryReason }
+  /** INFER-604: refused while batch jobs hold host memory; Retry-After in [5, 600]. */
+  | { code: "m5_memory_busy"; message: string; retryAfterSeconds: number; reason: HostMemoryReason }
   | { code: "memory_admission_unavailable"; message: string; retryAfterSeconds: null; reason: HostMemoryReason };
 
 function safeModelLabel(model: string): string {
@@ -716,6 +798,20 @@ function bestEffort(action: () => void): void {
 
 function defaultLog(record: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(record)}\n`);
+}
+
+/** INFER-604: the refusal while batch jobs hold host memory (or their state is unknown). */
+function memoryBusy(model: string, jobs: JobMemoryState | null, reason: HostMemoryReason, fallbackRetryS = 30): HostMemoryAdmission {
+  const retryAfterSeconds = memoryBusyRetryAfter(jobs, fallbackRetryS);
+  return {
+    rejection: {
+      code: "m5_memory_busy",
+      message: `The M5 is busy: host memory is held by running batch jobs, so the model '${safeModelLabel(model)}' cannot be loaded right now. Models that are already loaded keep working. Retry after ${retryAfterSeconds}s.`,
+      retryAfterSeconds,
+      reason,
+    },
+    lease: null,
+  };
 }
 
 /**
@@ -757,8 +853,13 @@ export async function admitHostMemoryWithLease(
   deps: HostMemoryAdmissionDeps,
   logLabel: string | null = null,
 ): Promise<HostMemoryAdmission> {
-  if (config.mode === "off") return { rejection: null, lease: null };
+  if (!hostMemoryAdmissionActive(config)) return { rejection: null, lease: null };
   const registry = deps.leases ?? processStartLeases;
+  const jobReaders = deps.jobMemory ?? defaultJobMemoryReaders;
+  const jobEnforce = config.jobEnforce === true;
+  const readJobsQuick = (): JobMemoryState | null => {
+    try { return quickJobMemoryState(jobReaders); } catch { return null; }
+  };
   const ttlMs = deps.leaseTtlMs ?? DEFAULT_START_LEASE_TTL_MS;
   // One deadline covers the mutex wait and the observations, so a queue of concurrent starts
   // cannot stretch how long a request holds its admission slot (Codex round 5 on #553).
@@ -766,6 +867,52 @@ export async function admitHostMemoryWithLease(
   const deadlineAt = Date.now() + budgetMs;
   const remainingMs = (): number => deadlineAt - Date.now();
   const busy = (): HostMemoryAdmission => {
+    // INFER-604: with job enforcement on, a busy mutex is always enforced: this request could not
+    // publish its start fence, so letting it through could race a job start. While jobs hold
+    // memory (or their state is unknown) the answer is m5_memory_busy.
+    if (jobEnforce) {
+      const jobs = readJobsQuick();
+      if (jobs?.active !== false) {
+        bestEffort(() => recordHostMemoryAdmission(config.mode === "enforce" ? "enforce" : "job_enforce", "refuse", "admission_busy"));
+        bestEffort(() =>
+          (deps.log ?? defaultLog)({
+            event: "host_memory_admission",
+            ts: new Date().toISOString(),
+            mode: config.mode,
+            model: logLabel === null ? "unknown" : safeModelLabel(logLabel),
+            outcome: "refuse",
+            reason: "admission_busy",
+            jobsActive: jobs?.active ?? null,
+            jobLedger: jobs?.ledger ?? "failed",
+            enforced: true,
+          }),
+        );
+        return memoryBusy(model, jobs, "admission_busy", config.retryAfterSeconds);
+      }
+      bestEffort(() => recordHostMemoryAdmission(config.mode === "enforce" ? "enforce" : "job_enforce", "refuse", "admission_busy"));
+      bestEffort(() =>
+        (deps.log ?? defaultLog)({
+          event: "host_memory_admission",
+          ts: new Date().toISOString(),
+          mode: config.mode,
+          model: logLabel === null ? "unknown" : safeModelLabel(logLabel),
+          outcome: "refuse",
+          reason: "admission_busy",
+          jobsActive: false,
+          jobLedger: jobs.ledger,
+          enforced: true,
+        }),
+      );
+      return {
+        rejection: {
+          code: "insufficient_memory",
+          message: `Memory admission is busy with other model starts, so starting the model '${safeModelLabel(model)}' cannot be approved yet. Retry after ${config.retryAfterSeconds}s.`,
+          retryAfterSeconds: config.retryAfterSeconds,
+          reason: "admission_busy",
+        },
+        lease: null,
+      };
+    }
     bestEffort(() => recordHostMemoryAdmission(config.mode, "refuse", "admission_busy"));
     bestEffort(() =>
       (deps.log ?? defaultLog)({
@@ -815,7 +962,10 @@ export async function admitHostMemoryWithLease(
         // visible start or finding the model ready alike: the model can be evicted before this
         // request is served, which then reloads it. A lease is not debited while its model shows
         // `starting` or `ready`, and is debited once the model is gone (ADR-008, round 11).
-        return { rejection: null, lease: registry.acquire(model, ttlMs) };
+        // A `ready` model is not published as a cold start for the job queue (INFER-604); a
+        // `starting` one is, so the fence stays up while the load is still allocating even if the
+        // request that began it has already released its lease (one entry per model, no double count).
+        return { rejection: null, lease: registry.acquire(model, ttlMs, residentState !== "ready") };
       }
 
       // Contention used up the budget before host memory could be read: that is transient
@@ -856,6 +1006,19 @@ export async function admitHostMemoryWithLease(
         }
       }
 
+      // INFER-604 start fence: publish this cold start (with its budget) BEFORE reading the job
+      // slice, the ledger or host memory. m5-jobd publishes a job as `starting` before it reads this
+      // file, so of two concurrent starts at least one sees the other.
+      let fence: "ok" | "failed" | "off" = jobEnforce ? "failed" : "off";
+      if (deps.startLeaseFile !== undefined) {
+        fence = deps.startLeaseFile.write([...registry.startLeases(), { model, expiresAtMs: Date.now() + ttlMs }]) ? "ok" : "failed";
+      }
+      const readSlice = (): ReturnType<JobMemoryReaders["readSlice"]> => {
+        try { return jobReaders.readSlice(); } catch { return null; }
+      };
+      // Without job enforcement nothing about the job queue is read or debited.
+      const sliceBefore = jobEnforce ? readSlice() : null;
+
       let memory: HostMemorySnapshot | null = null;
       let memoryError: string | undefined;
       try {
@@ -864,6 +1027,18 @@ export async function admitHostMemoryWithLease(
         else memoryError = read.error;
       } catch (err) {
         memoryError = errorText(err);
+      }
+      const sliceAfter = jobEnforce ? readSlice() : null;
+      const nowS = Date.now() / 1000;
+      let jobs: JobMemoryState;
+      if (!jobEnforce) {
+        jobs = { active: false, unusedBytes: 0, ledger: "off", earliestDeadlineInS: null, running: [] };
+      } else {
+        try {
+          jobs = jobMemoryState(sliceBefore, sliceAfter, jobReaders.readLedger(nowS), nowS);
+        } catch {
+          jobs = { active: null, unusedBytes: null, ledger: "failed", earliestDeadlineInS: null, running: [] };
+        }
       }
 
       // Revalidate eviction credit after the memory read: a resident evicted in between (by a start
@@ -992,12 +1167,22 @@ export async function admitHostMemoryWithLease(
         ...registry.active(cutoff).filter((lease) => lease.afterSnapshot === true),
         ...[...recording.granted].map((granted) => ({ model: granted, afterSnapshot: true })),
       ];
-      const decision = decideHostMemoryAdmission({ requestedModel: model, running: debitRunning, memory, config, leases: decisionLeases, creditRunning, unprovenReady });
-      const enforced = config.mode === "enforce";
+      let decision = decideHostMemoryAdmission({ requestedModel: model, running: debitRunning, memory, config, leases: decisionLeases, creditRunning, unprovenReady, jobUnusedBytes: jobEnforce ? jobs.unusedBytes : undefined });
+      // Enforcing without a published fence would let a job start on top of this cold start.
+      if (fence === "failed" && decision.outcome !== "refuse") {
+        decision = { ...decision, outcome: "refuse", reason: "start_fence_unavailable" };
+      }
+      // INFER-604: while jobs hold memory (or their state is unknown) JOB_ENFORCE enforces every refusal.
+      // A failed fence is enforced too, whatever the decision: without it m5-jobd cannot see this start.
+      const byJobs = jobEnforce && (jobs.active !== false || fence === "failed");
+      const enforced = config.mode === "enforce" || byJobs;
       const refused = enforced && decision.outcome === "refuse";
       // Every request that goes on to the backend may start the model, so it holds a lease: in shadow
       // that includes refused decisions, which are only logged.
       const lease = refused ? null : registry.acquire(model, ttlMs);
+      // Refused: take the candidate back out of the published file before the mutex is released.
+      // (An admitted start is rewritten by the registry's change listener when its lease is taken.)
+      if (refused && deps.startLeaseFile !== undefined) deps.startLeaseFile.write(registry.startLeases());
       bestEffort(() =>
         (deps.log ?? defaultLog)({
           event: "host_memory_admission",
@@ -1011,12 +1196,18 @@ export async function admitHostMemoryWithLease(
           ...(readGenerations !== undefined ? { creditGeneration, creditDeniedBytes, unprovenResidents } : {}),
           // Distinct leased models behind this decision (both samples plus leases granted meanwhile).
           activeLeases: new Set(decisionLeases.map((lease) => lease.model)).size,
+          // INFER-604: counts and statuses only (no project names, sizes per job or deadlines).
+          jobsActive: jobs.active,
+          jobLedger: jobs.ledger,
+          startFence: fence,
           enforced,
         }),
       );
-      bestEffort(() => recordHostMemoryAdmission(config.mode, decision.outcome, decision.reason));
+      bestEffort(() => recordHostMemoryAdmission(
+        refused && config.mode !== "enforce" ? "job_enforce" : config.mode, decision.outcome, decision.reason));
 
       if (!refused) return { rejection: null, lease };
+      if (byJobs) return memoryBusy(model, jobs, decision.reason, config.retryAfterSeconds);
       const label = safeModelLabel(model);
       if (decision.reason === "insufficient_memory") {
         return {
@@ -1101,7 +1292,7 @@ export function createModelStartAdmission(
   logLabel: (model: string) => string | null = () => null,
 ): ModelStartAdmission {
   return async (model, options) => {
-    if (config.mode === "off") return NO_START_LEASE;
+    if (!hostMemoryAdmissionActive(config)) return NO_START_LEASE;
     // A context-changing reload cannot use the requested model's resident shortcut or count its
     // own memory as eviction credit. Observe the other residents normally.
     let observationDeps: HostMemoryAdmissionDeps = options?.forceStart ? {

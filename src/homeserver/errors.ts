@@ -31,6 +31,7 @@ export type ErrorCode =
   | "model_temporarily_unavailable" // 503, only this key/model's repeated failures
   | "insufficient_memory" // 503 (host cannot afford starting the requested model now; Retry-After)
   | "memory_admission_unavailable" // 503 (memory admission cannot decide; operator action needed)
+  | "m5_memory_busy" // 503 (INFER-604: batch jobs hold host memory; Retry-After in [5, 600], no-store)
   | "upstream_unavailable" // 502 (model backend refused / reset the connection)
   | "upstream_model_mismatch" // 502 (backend served a model identity that does not satisfy the request)
   | "upstream_timeout" // 504 (model backend timed out — may be loading a model)
@@ -176,6 +177,13 @@ const SPECS: Record<ErrorCode, CodeSpec> = {
     message:
       "Host memory admission cannot approve starting the requested model. Retrying will not help until the operator fixes it.",
   },
+  m5_memory_busy: {
+    status: 503,
+    type: "server_error",
+    param: null,
+    message:
+      "The M5 is busy: host memory is held by running batch jobs, so the requested model cannot be loaded right now. Models that are already loaded keep working. Retry after the indicated time.",
+  },
   upstream_unavailable: {
     // The model backend (LM Studio / llama-swap) refused or reset the connection. This is a
     // distinct, honest signal — NOT a generic 500 — so the caller knows the box is up but the
@@ -233,8 +241,11 @@ export function makeError(code: ErrorCode, opts: MakeErrorOptions = {}): ErrorEn
   const headers: Record<string, string> = { "Content-Type": "application/json" };
 
   if (opts.retryAfterSeconds !== undefined) {
-    headers["Retry-After"] = String(opts.retryAfterSeconds);
+    headers["Retry-After"] = String(code === "m5_memory_busy"
+      ? Math.min(600, Math.max(5, Math.ceil(opts.retryAfterSeconds))) : opts.retryAfterSeconds);
   }
+  // INFER-604: a busy answer reflects the host right now and must never be cached.
+  if (code === "m5_memory_busy") headers["Cache-Control"] = "no-store";
   if (opts.rateLimit) {
     headers["X-RateLimit-Limit"] = String(opts.rateLimit.limit);
     if (opts.rateLimit.remaining !== undefined) {

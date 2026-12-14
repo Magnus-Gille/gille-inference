@@ -79,7 +79,9 @@ import {
 import { makeError, sendError, classifyUpstreamError, projectUpstreamError } from "./errors.js";
 import { createAccessLogger, setDefaultLogger, defaultLogger } from "./access-log.js";
 import { readUpstreamGenerations } from "./residency-generation.js";
-import { admitHostMemoryWithLease, dispatchHoldingLease, createModelStartAdmission, startLeaseGuard, StartLeaseRegistry, HostMemoryAdmissionError, readHostMemory, readPciDeviceGttUsed, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission, type StartLease } from "./host-memory-admission.js";
+import { SocketJobWindowHold } from "./job-window-hold.js";
+import { StartLeaseFile } from "./start-lease-file.js";
+import { admitHostMemoryWithLease, dispatchHoldingLease, createModelStartAdmission, hostMemoryAdmissionActive, startLeaseGuard, StartLeaseRegistry, HostMemoryAdmissionError, readHostMemory, readPciDeviceGttUsed, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission, type StartLease } from "./host-memory-admission.js";
 import { handleMcpPost, isAdoptionEvidenceToolCall, isCodeLoopOwner, openAskJobs, type AskJobStoreHandle } from "./mcp.js";
 import { sweepCodeLoopSandboxes } from "./code-loop.js";
 import { gatewayRelease } from "./gateway-release.js";
@@ -1813,7 +1815,7 @@ async function handleSystemOneProxy(
     await admitHostMemoryWithLease(cfg.hostMemoryAdmission, req.model, memoryDeps, req.model);
   // A caller that left during the observation is not dispatched (the close listener below is
   // registered after this wait and a missed 'close' is not replayed).
-  if (cfg.hostMemoryAdmission.mode !== "off" && res.destroyed && !res.writableEnded) {
+  if (hostMemoryAdmissionActive(cfg.hostMemoryAdmission) && res.destroyed && !res.writableEnded) {
     startLease?.release();
     lctx.status = 499;
     lctx.outcome = "client_closed";
@@ -2160,7 +2162,7 @@ async function handleChatProxy(
     // replayed, so a caller that left during the observation is detected here. Nothing reached
     // upstream, so there is no model start and no recurrent state to clear. (In `off` mode the
     // check does no I/O and cannot span a disconnect, so the existing flow is left untouched.)
-    if (cfg.hostMemoryAdmission.mode !== "off" && res.destroyed && !res.writableEnded) {
+    if (hostMemoryAdmissionActive(cfg.hostMemoryAdmission) && res.destroyed && !res.writableEnded) {
       startLease?.release();
       lctx.status = 499;
       lctx.outcome = "client_closed";
@@ -4455,12 +4457,22 @@ export function startGateway(
     setDefaultLogger(createAccessLogger(() => { /* no-op */ }));
   }
 
+  const startLeaseRegistry = new StartLeaseRegistry();
+  const startLeaseFile = cfg.hostMemoryAdmission.startLeasesFile === undefined ? undefined
+    : new StartLeaseFile(cfg.hostMemoryAdmission.startLeasesFile, cfg.hostMemoryAdmission.modelBudgetBytes);
+  if (startLeaseFile !== undefined) {
+    // A released or new start is republished at once; expired ones are dropped by m5-jobd itself.
+    startLeaseRegistry.onChange(() => { startLeaseFile.write(startLeaseRegistry.startLeases()); });
+    startLeaseFile.write([]);
+  }
   const hostMemoryDeps: HostMemoryAdmissionDeps = {
     // Ports are parsed only when the residency generation uses them (INFER-557).
     getRunning: (signal) => getRunningSnapshot(signal, { withPorts: cfg.hostMemoryAdmission.residencyGeneration === "procfs" }),
     // INFER-352: one start-lease registry for every admission path of this gateway. A lease the
     // holder never releases ends with its call: the upstream call timeout plus a margin.
-    leases: new StartLeaseRegistry(),
+    leases: startLeaseRegistry,
+    // INFER-604: publish cold starts for the job queue's start fence when configured.
+    ...(startLeaseFile === undefined ? {} : { startLeaseFile }),
     leaseTtlMs: cfg.callTimeoutMs + 30_000,
     // INFER-557: bind eviction credit to the upstream process identity when the operator opts in.
     ...(cfg.hostMemoryAdmission.residencyGeneration === "procfs"
@@ -4491,6 +4503,7 @@ export function startGateway(
           onLeaseLost: options.onLeaseLost,
         }),
       observeRunning: getRunningSnapshot,
+      jobHold: new SocketJobWindowHold({ jobEnforce: cfg.hostMemoryAdmission.jobEnforce === true }),
     },
   );
   if (cfg.startupExclusiveUntilMs !== undefined && Date.now() < cfg.startupExclusiveUntilMs) {
@@ -4527,6 +4540,15 @@ export function startGateway(
     }
     if (unnamed > 0) {
       console.warn(`[served-model-identity] HOMESERVER_SERVED_MODEL_ALIASES has ${unnamed} key(s) that are not roster IDs (not shown)`);
+    }
+    // INFER-604: with job enforcement (or enforce mode) a served model without a declared budget is
+    // refused while jobs run, so name the uncovered roster IDs at startup (roster IDs only).
+    if (cfg.hostMemoryAdmission.jobEnforce === true || cfg.hostMemoryAdmission.mode === "enforce") {
+      const uncovered = [...roster].filter((id) => !cfg.hostMemoryAdmission.modelBudgetBytes.has(id));
+      const named = uncovered.filter((id) => safe.test(id));
+      if (uncovered.length > 0) {
+        console.warn(`[host-memory-admission] ${uncovered.length} served model(s) have no HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB entry and will be refused while memory admission enforces: ${named.join(", ")}${named.length < uncovered.length ? ` (+${uncovered.length - named.length} not shown)` : ""}`);
+      }
     }
   }).catch(() => {
     // Advisory only; never affects startup.

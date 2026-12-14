@@ -99,6 +99,7 @@ export type CodeLoopRefusal =
   | "cage-transport-unavailable"
   | "insufficient_memory"
   | "memory_admission_unavailable"
+  | "m5_memory_busy"
   | "invalid-request"
   | "conflict"
   | "admission-recovery"
@@ -250,6 +251,8 @@ export type CodeLoopStartResult =
       ok: false;
       refusal: CodeLoopRefusal;
       message: string;
+      /** INFER-604: the admission's wait for a retryable memory refusal (clamped by the gateway). */
+      retry_after_seconds?: number;
       /** Present only when an exact admission exists but its durable work record does not. */
       recovered_admission?: true;
       learning_task_gateway_echo?: LearningTaskGatewayEcho;
