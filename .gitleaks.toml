@@ -110,3 +110,14 @@ condition = "AND"
 regexTarget = "match"
 paths = ['''^deploy/specs/qwen38-27b-pi\.yaml$''']
 regexes = ['''^key: qwen38-27b-pi$''']
+
+
+# The agent-swarm pinned Qwen4 build's served ID is a model key, not a credential (INFER-574).
+# Scope the exception to that exact line in its spec.
+[[allowlists]]
+description = "agent-swarm pinned Qwen4 model key"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "match"
+paths = ['''^deploy/specs/qwen4-35b-a3b-q8-swarm\.yaml$''']
+regexes = ['''^key: qwen4-35b-a3b-q8-swarm$''']
