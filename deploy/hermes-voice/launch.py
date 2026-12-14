@@ -8,11 +8,19 @@ provider or model. This launcher, pinned to the reviewed upstream commit in inst
 
 - registers only the routes in ALLOWED (anything else is a 404, including /p/<profile>/ ingress);
 - ignores per-request provider/model/model_options, so every turn runs on the configured model;
-- skips the main $HERMES_HOME/.env load (the unit also mounts an empty read-only file there).
+- skips the main $HERMES_HOME/.env load (the unit also mounts an empty read-only file there);
+- admits a request proxied by `tailscale serve` (the phone page, INFER-617) only when tailscaled
+  identifies its sender as the owner. tailscaled always sets X-Forwarded-Proto on proxied requests
+  and strips and re-sets the Tailscale-User-* headers, so a tailnet device cannot pose as the owner
+  and cannot make a proxied request look direct; direct requests are limited by the unit's network
+  allow-list instead;
+- adds a deny-all Content-Security-Policy to every response, since API responses share the page's
+  origin.
 
 It fails closed: if upstream internals no longer match, it exits before serving.
 """
 
+import os
 import sys
 
 ALLOWED = {
@@ -56,6 +64,24 @@ def main() -> None:
     adapter._http_route_table = narrowed_table
     adapter._handle_profile_ingress = not_found
     api._request_agent_overrides = lambda body, **kwargs: {}
+
+    owner = os.environ.get("HERMES_VOICE_OWNER_LOGIN", "")
+    original_cors = getattr(api, "cors_middleware", None)
+    headers = getattr(api, "_SECURITY_HEADERS", None)
+    if not owner or "@" not in owner:
+        _fail("HERMES_VOICE_OWNER_LOGIN is not set")
+    if original_cors is None or not isinstance(headers, dict):
+        _fail("API server middleware differs from the reviewed commit")
+    headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+
+    @web.middleware
+    async def owner_only_proxy(request, handler):
+        proxied = any(k.lower() == "x-forwarded-proto" for k in request.headers.keys())
+        if proxied and request.headers.getall("Tailscale-User-Login", []) != [owner]:
+            raise web.HTTPForbidden()
+        return await original_cors(request, handler)
+
+    api.cors_middleware = owner_only_proxy
 
     sys.argv = ["hermes", "gateway", "run"]
     from hermes_cli.main import main as hermes_main

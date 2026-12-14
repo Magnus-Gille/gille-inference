@@ -7,10 +7,10 @@
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-title" content="Hermes" />
 <meta name="referrer" content="no-referrer" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-n6MDo6La8idaXziXhGf2VRA0b/pgDthdk8hipvR4wuI=' 'sha256-dGQIXBZPpUuDcopQRq+U/9BnbzW0l2wT1GNb4pfg3oc='; style-src 'unsafe-inline'; connect-src 'self'; media-src 'self' blob:; base-uri 'none'; form-action 'none'" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-n6MDo6La8idaXziXhGf2VRA0b/pgDthdk8hipvR4wuI=' 'sha256-4BtyzNSMPBOg6T55alzna5WFssaELI6gNsvcoth+a58='; style-src 'unsafe-inline'; connect-src 'self'; media-src 'self' blob:; base-uri 'none'; form-action 'none'" />
 <!--
   INFER-617: gille-voice's phone page for Hermes Agent (INFER-613), served by `tailscale serve` on
-  the M5 at https://<m5>.<tailnet>.ts.net:8443/ (tailnet only). Derived from src/homeserver/voice.html.
+  the M5 at https://<m5>.<tailnet>.ts.net:8444/ (tailnet only). Derived from src/homeserver/voice.html.
   Same origin, no CORS:
     speech → POST /stt   (gateway /v1/audio/transcriptions, whisper-1, sv, the client key)
     text   → POST /hermes/chat/completions (Hermes, streamed; X-Hermes-Session-Id keeps the
@@ -230,7 +230,7 @@ globalThis.VoiceCore = (() => {
     const m = /^#k=([^&]+)$/.exec(location.hash || "");
     if (location.hash) history.replaceState(null, "", location.pathname);
     if (!m) return;
-    const parts = decodeURIComponent(m[1]).split(".");
+    const parts = m[1].split(".");  // keys are URL-safe base64: no decoding
     if (parts.length === 2 && parts.every(p => KEY_RE.test(p))) localStorage.setItem(KEY_STORE, parts.join("."));
   }
   takeFragment();
