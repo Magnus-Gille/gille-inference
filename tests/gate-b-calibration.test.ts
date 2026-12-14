@@ -9,6 +9,7 @@ import {
   within,
   parseHostSample,
   renderGateB,
+  requiredUsableBytes,
   runGateB,
   type GateBDeps,
   type HostSample,
@@ -347,6 +348,34 @@ describe("runGateB", () => {
     expect(outside.aborted).toMatch(/not in the roster/);
   });
 
+  it("refuses before any mutation, releasable, when the largest planned load cannot fit", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "p"], budgeted: new Set(["p"]), big: [] });
+    // Prior p resident: usable 80 GiB, p's declared reclaim 10 GiB, so 90 GiB can be freed at most.
+    const host = fakeHost({}, ["p"]);
+    const promise = runGateB(plan, host.deps, new AbortController().signal, {
+      ...opts("p"), headroom: { requiredBytes: 99 * GIB, priorReclaimBytes: 10 * GIB },
+    });
+    await vi.advanceTimersByTimeAsync(600_000);
+    const out = await promise;
+    expect(out.aborted).toBe("usable memory 90.0 GiB cannot fit the largest planned load (needs 99.0 GiB)");
+    expect(host.calls).toEqual([]);
+    expect(out.safetyStop).toBe(false);
+    expect(out.safeToRelease).toBe(true);
+    expect(out.loadsUsed).toBe(0);
+  });
+
+  it("starts when usable memory plus the prior's reclaim covers the largest planned load", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "p"], budgeted: new Set(["p"]), big: [] });
+    const host = fakeHost({ startupBytes: 30 * GIB, settledBytes: 10 * GIB }, ["p"]);
+    const promise = runGateB(plan, host.deps, new AbortController().signal, {
+      ...opts("p"), headroom: { requiredBytes: 95 * GIB, priorReclaimBytes: 10 * GIB },
+    });
+    await vi.advanceTimersByTimeAsync(600_000);
+    const out = await promise;
+    expect(out.aborted).toBeNull();
+    expect(out.safeToRelease).toBe(true);
+  });
+
   it("recovery respects the absolute deadline", async () => {
     const plan = buildGateBPlan({ roster: ["a", "p"], budgeted: new Set(["p"]), big: [] });
     const host = fakeHost({}, ["p"]);
@@ -602,5 +631,20 @@ describe("llamaSwapDeps.warm", () => {
     const reviewed = manualWarmupRequest({ api: "systemone" } as Parameters<typeof manualWarmupRequest>[0], "clef-flash");
     expect(ours.path).toBe(reviewed.path);
     expect(Object.keys(ours.body).sort()).toEqual(Object.keys(reviewed.body).sort());
+  });
+});
+
+describe("requiredUsableBytes", () => {
+  it("takes the largest budgeted step, counts both models of a pair, and adds the 8 GiB floor", () => {
+    const plan = buildGateBPlan({
+      roster: ["u", "big1", "big2"], budgeted: new Set(["big1", "big2"]), big: ["big1", "big2"], pairs: [["big1", "big2"]],
+    });
+    const budgets = new Map([["big1", 59 * GIB], ["big2", 74 * GIB]]);
+    expect(requiredUsableBytes(plan, budgets)).toBe((59 + 74 + 8) * GIB);
+    const noPairs = buildGateBPlan({ roster: ["u", "big1", "big2"], budgeted: new Set(["big1", "big2"]), big: ["big1", "big2"] });
+    expect(requiredUsableBytes(noPairs, budgets)).toBe((74 + 8) * GIB);
+    // Unbudgeted models count 0; the floor still applies.
+    const onlyUnbudgeted = buildGateBPlan({ roster: ["u"], budgeted: new Set(), big: [] });
+    expect(requiredUsableBytes(onlyUnbudgeted, budgets)).toBe(8 * GIB);
   });
 });

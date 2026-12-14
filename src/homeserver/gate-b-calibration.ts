@@ -77,6 +77,30 @@ export function buildGateBPlan(input: {
   return { roster, unbudgeted, big, pairs, steps, loads };
 }
 
+/**
+ * Usable host memory the plan's largest declared load needs, plus the 8 GiB floor. A pair counts
+ * both budgets, because the first model may stay resident while the second loads. Models without
+ * a budget count 0 here; the floor still stops them during the run.
+ *
+ * Why (INFER-558, 2026-12-12): the run started with 38.9 GiB usable, measured three small models,
+ * then hit the floor on the 59 GiB qwen3-coder-next-80b. A plan that cannot fit should be refused
+ * before the window fences the box, not stopped mid-run with the window held to its TTL.
+ */
+function gib(bytes: number): string {
+  return (Math.round((bytes / GIB) * 10) / 10).toFixed(1);
+}
+
+export function requiredUsableBytes(plan: GateBPlan, budgets: ReadonlyMap<string, number>): number {
+  let largest = 0;
+  for (const step of plan.steps) {
+    const need = step.kind === "unbudgeted" ? 0
+      : step.kind === "cycle" ? (budgets.get(step.model) ?? 0)
+      : (budgets.get(step.model) ?? 0) + (budgets.get(step.partner) ?? 0);
+    largest = Math.max(largest, need);
+  }
+  return largest + GATE_B_LIMITS.minUsableBytes;
+}
+
 export interface HostSample {
   t: number;
   usableBytes: number;
@@ -129,6 +153,11 @@ export interface GateBRunOptions {
    * window opened (an OOM kill, a protected-service restart) stops the run before any mutation.
    */
   baseline?: { protectedUnits: ProtectedUnitState[]; oomKill: number };
+  /**
+   * requiredUsableBytes of the plan. With it, preflight refuses (before any mutation, window
+   * released) unless usable memory plus the prior's declared reclaim covers it.
+   */
+  headroom?: { requiredBytes: number; priorReclaimBytes: number };
 }
 
 export interface LoadResult {
@@ -388,6 +417,13 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
     : first.usableBytes < GATE_B_LIMITS.minUsableBytes ? "usable memory is below 8 GiB before start"
     : null;
   if (hostProblem !== null) return refuse(hostProblem, { protectedBefore });
+  if (options.headroom !== undefined && first.usableBytes + options.headroom.priorReclaimBytes < options.headroom.requiredBytes) {
+    // Nothing was mutated and no safety rule fired, so the window may be released at once.
+    return refuse(
+      `usable memory ${gib(first.usableBytes + options.headroom.priorReclaimBytes)} GiB cannot fit the largest planned load (needs ${gib(options.headroom.requiredBytes)} GiB)`,
+      { protectedBefore, safetyStop: false, safeToRelease: true },
+    );
+  }
 
   let openingProblem: string | null = null;
   try {
