@@ -174,6 +174,12 @@ describe("host_snapshot", () => {
     const junk = await runHostSnapshot({ view: "alerts" }, { dir, nowMs: NOW });
     expect(Date.now() - t1).toBeLessThan(2_000);
     expect((junk.structuredContent as any).log_status).toBe("partial");
+    // More than 1,000 malformed lines in one chunk: older records behind them are not trusted.
+    rmSync(join(dir, "alerts.jsonl"), { force: true });
+    writeFileSync(join(dir, "alerts.jsonl"), '{"event":"raised","key":"old"}\n' + "x\n".repeat(1_100));
+    const tail = (await runHostSnapshot({ view: "alerts" }, { dir, nowMs: NOW })).structuredContent as any;
+    expect(tail.log_status).toBe("partial");
+    expect(tail.transitions).toEqual([]);
     writeFileSync(join(dir, "snapshot.json"), snap({ pad: "y".repeat(9 * 1024 * 1024) }));
     expect((await runHostSnapshot({}, { dir, nowMs: NOW })).text).toContain("not readable");
     // Empty environment value falls back to the default directory, never the working directory.

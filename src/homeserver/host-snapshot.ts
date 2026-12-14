@@ -198,7 +198,7 @@ async function readLastLines(
       if (!(await readExactly(fh, chunk, pos))) return { status: "unreadable" }; // truncated meanwhile
       let end = len;
       let nl = end > 0 ? chunk.lastIndexOf(10, end - 1) : -1;
-      while (nl >= 0 && out.length < n) {
+      while (nl >= 0 && out.length < n && skipped <= MAX_SKIPPED_LINES) {
         if (++scanned > MAX_SCANNED_LINES) break;
         if (nl + 1 < end || carry.length > 0) take([chunk.subarray(nl + 1, end), ...carry.slice().reverse()]);
         carry = [];
