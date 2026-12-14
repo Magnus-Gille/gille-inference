@@ -40,7 +40,8 @@ Inside the unit the runner:
    have left through their TTL).
 5. Releases the window only when every server it started is proven stopped, llama-swap residency
    was read and gained nothing, and no host anomaly fired (a new OOM kill or a protected unit
-   change). Otherwise the gateway keeps the fence until its TTL, `finish` reports NOT verified and
+   change, or a host that can no longer be read). Anomalies are tracked apart from the first stop
+   reason, so an earlier memory stop never hides them. Otherwise the gateway keeps the fence until its TTL, `finish` reports NOT verified and
    keeps the key, and the owner looks at the box before `abort` (envelope rule in `AGENTS.md`).
    A memory or disk floor stop ends the arms but still releases the window: the verdict is NO-GO.
 6. Asks the gateway at the end whether any window is still active, whatever happened before

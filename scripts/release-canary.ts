@@ -54,9 +54,9 @@ import {
   CANARY_LIMITS,
   canaryOrigin,
   canaryVerdict,
-  guardViolation,
+  floorViolation,
+  hostAnomaly,
   parseCanaryConfig,
-  isHostAnomaly,
   readSuiteResults,
   renderCanarySummary,
   residencyProblems,
@@ -328,10 +328,15 @@ async function runToEnd(argv: string[], logPath: string, signal: AbortSignal): P
   // An already-aborted signal never fires "abort" again: never spawn after a stop.
   if (signal.aborted) return 130;
   const proc = start(argv, logPath);
-  const onAbort = (): void => { void stopProc(proc, 10_000); };
+  let onAbort = (): void => undefined;
+  // After an abort the wait is bounded by stopProc: a child that is never reaped (D state) cannot
+  // keep the arm from stopping its server and writing the receipt.
+  const stopped = new Promise<number>((done) => {
+    onAbort = (): void => { void stopProc(proc, 10_000).then(() => done(130)); };
+  });
   signal.addEventListener("abort", onAbort, { once: true });
   try {
-    return await proc.exited;
+    return await Promise.race([proc.exited, stopped]);
   } finally {
     signal.removeEventListener("abort", onAbort);
   }
@@ -497,6 +502,8 @@ async function main(): Promise<void> {
   const tracker: Tracker = { peakGtt: null, minUsable: null };
   const samplesPath = join(outDir, "samples.jsonl");
   let stopReason: string | null = null;
+  /** First host anomaly, tracked apart from stopReason so a floor stop can never mask it. */
+  let anomaly: string | null = null;
   let startError: string | null = null;
   let closeError: string | null = null;
   let windowOpened = false;
@@ -506,7 +513,8 @@ async function main(): Promise<void> {
   // The window is released only when every server is proven stopped, llama-swap gained nothing,
   // and no host anomaly (OOM kill, protected unit change) fired; otherwise the gateway keeps the
   // fence until its TTL and the owner looks at the box first (AGENTS.md envelope rule).
-  const safeToRelease = (): boolean => servers.size === 0 && !isHostAnomaly(stopReason) && residencyRead && residency.length === 0;
+  const safeToRelease = (): boolean =>
+    servers.size === 0 && anomaly === null && (!windowOpened || (residencyRead && residency.length === 0));
   try {
     const evidence = await runMaintenanceWindowCommand(
       { baseUrl: inputs.gatewayOrigin, ttlSeconds, drainTimeoutSeconds: DRAIN_TIMEOUT_S, abortBeforeExpirySeconds: CLEANUP_RESERVE_S, command: ["release-canary"] },
@@ -527,6 +535,13 @@ async function main(): Promise<void> {
             log(`STOP: ${reason}`);
             guard.abort(new Error(reason));
           };
+          const flagAnomaly = (reason: string): void => {
+            if (anomaly === null) {
+              anomaly = reason;
+              log(`HOST ANOMALY: ${reason}; the window stays fenced until its TTL`);
+            }
+            trip(reason);
+          };
           let ticks = 0;
           /** One sample: stop rules every time, the window itself every 15th (about 30 s). */
           const tick = async (): Promise<void> => {
@@ -538,11 +553,16 @@ async function main(): Promise<void> {
               if (sample.gttUsedBytes !== null) tracker.peakGtt = Math.max(tracker.peakGtt ?? 0, sample.gttUsedBytes);
               tracker.minUsable = Math.min(tracker.minUsable ?? Number.POSITIVE_INFINITY, sample.usableBytes);
               appendFileSync(samplesPath, `${JSON.stringify({ t: sample.t, usable: sample.usableBytes, gtt: sample.gttUsedBytes, psi: sample.psiFullAvg10, oom: sample.oomKill, disk })}\n`, { mode: 0o600 });
-              const violation = guardViolation(baseline, sample, units, disk);
-              if (violation !== null) trip(violation);
-              if (ticks % 15 === 0 && !signal.aborted) await checkWindow(AbortSignal.timeout(10_000));
+              const host = hostAnomaly(baseline, sample, units);
+              if (host !== null) flagAnomaly(host);
+              const floor = floorViolation(sample, disk);
+              if (floor !== null) trip(floor);
             } catch (err) {
-              trip(`watch failed: ${errorText(err)}`);
+              // A host that can no longer be read cannot be shown healthy: fail closed.
+              flagAnomaly(`host watch failed: ${errorText(err)}`);
+            }
+            if (ticks % 15 === 0 && !signal.aborted) {
+              await checkWindow(AbortSignal.timeout(10_000)).catch((err: unknown) => trip(errorText(err)));
             }
           };
           let inflight: Promise<void> = Promise.resolve();
@@ -606,7 +626,6 @@ async function main(): Promise<void> {
   // The gateway's own word, whatever happened above: an open that timed out after the gateway
   // committed it, or a failed close, shows up here as an active window.
   const windowClosed = await windowInactive(inputs.gatewayOrigin, apiKey, fetchImpl);
-  const anomaly = isHostAnomaly(stopReason) ? stopReason : null;
   const verdict = residency.length === 0 && closeError === null ? canaryVerdict(arms, stopReason) : "NO-GO";
   const endStateVerified = windowClosed && serversStopped && anomaly === null && (!windowOpened || (closeError === null && residencyRead && residency.length === 0));
   const keySelfRevoked = endStateVerified ? await selfRevoke(inputs.gatewayOrigin, apiKey, process.env["CANARY_KEY_ALIAS"], fetchImpl) : false;

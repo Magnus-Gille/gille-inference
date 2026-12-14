@@ -9,8 +9,8 @@ import {
   CANARY_LIMITS,
   armPassed,
   canaryVerdict,
-  guardViolation,
-  isHostAnomaly,
+  floorViolation,
+  hostAnomaly,
   parseCanaryConfig,
   readSuiteResults,
   renderCanarySummary,
@@ -91,18 +91,28 @@ function sample(over: Partial<HostSample> = {}): HostSample {
 
 describe("canary stop rules", () => {
   it("passes a healthy sample", () => {
-    expect(guardViolation(baseline, sample(), units, 100e9)).toBeNull();
+    expect(hostAnomaly(baseline, sample(), units)).toBeNull();
+    expect(floorViolation(sample(), 100e9)).toBeNull();
   });
   it.each([
-    ["an OOM kill", sample({ oomKill: 5 }), units, 100e9, /oom_kill rose/],
-    ["unreadable oom_kill", sample({ oomKill: null }), units, 100e9, /unreadable/],
-    ["memory below 8 GiB", sample({ usableBytes: 7.9 * GIB }), units, 100e9, /below 8 GiB/],
-    ["disk below 30 GB", sample(), units, 29e9, /below 30 GB/],
-    ["unreadable disk", sample(), units, null, /unreadable/],
-    ["a restarted unit", sample(), [{ ...units[0]!, mainPid: "301" }], 100e9, /llama-swap.service changed/],
-    ["a vanished unit", sample(), [], 100e9, /no longer visible/],
-  ] as const)("stops on %s", (_n, s, now, disk, re) => {
-    expect(guardViolation(baseline, s, [...now], disk)).toMatch(re);
+    ["an OOM kill", sample({ oomKill: 5 }), units, /oom_kill rose/],
+    ["unreadable oom_kill", sample({ oomKill: null }), units, /unreadable/],
+    ["a restarted unit", sample(), [{ ...units[0]!, mainPid: "301" }], /llama-swap.service changed/],
+    ["a vanished unit", sample(), [], /no longer visible/],
+  ] as const)("flags %s as a host anomaly", (_n, s, now, re) => {
+    expect(hostAnomaly(baseline, s, [...now])).toMatch(re);
+  });
+  it("flags a unit change even when memory is below its floor in the same sample", () => {
+    const low = sample({ usableBytes: 7 * GIB });
+    expect(floorViolation(low, 100e9)).toMatch(/below 8 GiB/);
+    expect(hostAnomaly(baseline, low, [{ ...units[0]!, restarts: "1" }])).toMatch(/changed/);
+  });
+  it.each([
+    ["memory below 8 GiB", sample({ usableBytes: 7.9 * GIB }), 100e9, /below 8 GiB/],
+    ["disk below 30 GB", sample(), 29e9, /below 30 GB/],
+    ["unreadable disk", sample(), null, /unreadable/],
+  ] as const)("stops on %s as a floor", (_n, s, disk, re) => {
+    expect(floorViolation(s, disk)).toMatch(re);
   });
 });
 
@@ -137,14 +147,6 @@ describe("canary verdict", () => {
     expect(toolcallVerdict("label x: QUALIFIED", 0)).toBe("QUALIFIED");
     expect(toolcallVerdict("label x: QUALIFIED\nwarning: 3 corrupt lines", 2)).toBe("INCOMPLETE");
     expect(toolcallVerdict("", 0)).toBe("INCOMPLETE");
-  });
-
-  it("treats only OOM kills and protected unit changes as host anomalies", () => {
-    expect(isHostAnomaly("oom_kill rose from 4 to 5")).toBe(true);
-    expect(isHostAnomaly("llama-swap.service changed (active/1/0 → active/2/0)")).toBe(true);
-    expect(isHostAnomaly("home-gateway.service is no longer visible")).toBe(true);
-    expect(isHostAnomaly("usable memory 7.9 GiB is below 8 GiB")).toBe(false);
-    expect(isHostAnomaly(null)).toBe(false);
   });
 
   it("flags residency that appeared during the window, not models that left", () => {

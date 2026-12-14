@@ -181,22 +181,13 @@ export interface GuardBaseline {
 }
 
 /**
- * The envelope's stop rules for one sample: usable memory ≥ 8 GiB, no new OOM kill, protected
- * units unchanged (state, main PID, restarts), disk ≥ 30 GB. Returns the reason or null.
+ * Host anomalies (AGENTS.md envelope rule: fail closed and require new confirmation): a new OOM
+ * kill, an unreadable OOM counter, or a protected unit that changed state, main PID or restarts.
+ * Checked on every sample whatever else fired, and never masked by a memory or disk stop.
  */
-export function guardViolation(
-  baseline: GuardBaseline,
-  sample: HostSample,
-  protectedNow: ProtectedUnitState[],
-  diskFreeBytes: number | null,
-): string | null {
+export function hostAnomaly(baseline: GuardBaseline, sample: HostSample, protectedNow: ProtectedUnitState[]): string | null {
   if (sample.oomKill === null) return "oom_kill became unreadable";
   if (sample.oomKill !== baseline.oomKill) return `oom_kill rose from ${baseline.oomKill} to ${sample.oomKill}`;
-  if (sample.usableBytes < CANARY_LIMITS.minUsableBytes) {
-    return `usable memory ${(sample.usableBytes / 1024 ** 3).toFixed(1)} GiB is below 8 GiB`;
-  }
-  if (diskFreeBytes === null) return "free disk space is unreadable";
-  if (diskFreeBytes < CANARY_LIMITS.minDiskFreeBytes) return `free disk ${(diskFreeBytes / 1000 ** 3).toFixed(1)} GB is below 30 GB`;
   for (const before of baseline.protectedUnits) {
     const now = protectedNow.find((u) => u.unit === before.unit);
     if (now === undefined) return `${before.unit} is no longer visible`;
@@ -207,9 +198,14 @@ export function guardViolation(
   return null;
 }
 
-/** Stop reasons that keep the window fenced until its TTL and need the owner (AGENTS.md envelope rule). */
-export function isHostAnomaly(reason: string | null): boolean {
-  return reason !== null && /^(oom_kill |.+\.service (changed|is no longer visible))/.test(reason);
+/** Floors that end the arms but still allow releasing the window: memory ≥ 8 GiB, disk ≥ 30 GB. */
+export function floorViolation(sample: HostSample, diskFreeBytes: number | null): string | null {
+  if (sample.usableBytes < CANARY_LIMITS.minUsableBytes) {
+    return `usable memory ${(sample.usableBytes / 1024 ** 3).toFixed(1)} GiB is below 8 GiB`;
+  }
+  if (diskFreeBytes === null) return "free disk space is unreadable";
+  if (diskFreeBytes < CANARY_LIMITS.minDiskFreeBytes) return `free disk ${(diskFreeBytes / 1000 ** 3).toFixed(1)} GB is below 30 GB`;
+  return null;
 }
 
 // ─── Residency ───────────────────────────────────────────────────────────────────────────

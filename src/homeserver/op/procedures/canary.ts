@@ -128,9 +128,11 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
 
     planSteps: (ctx) => {
       let what = "modellen i deploy/canary/current.json";
+      let win: number = WINDOW_SECONDS;
       try {
         const c = readConfig(ctx);
         what = `${c.model} (${c.ticket}), armar ${c.arms.map((a) => a.label).join(", ")}, port ${c.port}`;
+        win = c.windowSeconds;
       } catch { /* shown by run */ }
       return [
         { title: "Kontrollera checkouten (ren, mergad på origin/main, node_modules = lockfil). Ändrar inget.", why: "Enheten kör koden härifrån; fel kod ska stoppas innan något händer." },
@@ -152,9 +154,9 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
         },
         { title: "Du skriver canary för att starta.", why: "En enda medveten bekräftelse." },
         {
-          title: `Start av <körning>.service: RuntimeMaxSec=${RUNTIME_MAX_SECONDS}s, TimeoutStopSec=${STOP_TIMEOUT_SECONDS / 60}min, KillMode=mixed, NoNewPrivileges, nyckeln via LoadCredential; källfilen tas bort när enheten är aktiv.`,
-          why: "Runnern öppnar fönstret, kör testerna mot en tillfällig llama-server på loopback, stoppar den och släpper fönstret; fönstret slutar senast 90 min efter start.",
-          root: ["systemd-run --unit=<körning> … --window-end <start+90min> --out-root ~/eval-runs/canary/<körning>", "/bin/sh -s -- remove-key <körning> maintenance-key"],
+          title: `Start av <körning>.service: RuntimeMaxSec=${win - 120}s, TimeoutStopSec=${STOP_TIMEOUT_SECONDS / 60}min, KillMode=mixed, NoNewPrivileges, nyckeln via LoadCredential; källfilen tas bort när enheten är aktiv.`,
+          why: `Runnern öppnar fönstret, kör testerna mot en tillfällig llama-server på loopback, stoppar den och släpper fönstret; fönstret slutar senast ${win / 60} min efter start.`,
+          root: [`systemd-run --unit=<körning> … --window-end <start+${win / 60}min> --out-root ~/eval-runs/canary/<körning>`, "/bin/sh -s -- remove-key <körning> maintenance-key"],
         },
         {
           title: "Samma kommando väntar sedan, kontrollerar receipt.json (fönster släppt, servern stoppad, port stängd, llama-swap orörd), återkallar nyckeln och skriver ut resultatet.",
@@ -342,7 +344,8 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
         receipt = {};
       }
       const out: string[] = [];
-      if (receipt.windowClosed === true || receipt.windowOpened === false) out.push("Fönstret är släppt (eller öppnades aldrig).");
+      // Only the gateway's own answer at the end of the run counts; "never opened" is not proof.
+      if (receipt.windowClosed === true) out.push("Gatewayen bekräftade att inget fönster är aktivt.");
       else out.push(`Fönstret är inte bevisat släppt. Servern släpper det själv vid sin TTL, senast ${v(windowEnd === null ? "90 min efter start" : swedishTime(Date.parse(windowEnd) - 120_000))}.`);
       out.push(receipt.serversStopped === true ? "Den tillfälliga llama-servern är stoppad." : "Den tillfälliga llama-servern är inte bevisat stoppad; enhetens stopp dödar hela dess process-grupp.");
       return out;
