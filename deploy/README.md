@@ -888,9 +888,9 @@ units) are not in user slices and are unaffected; llama-swap's `OOMScoreAdjust=9
 ```bash
 # from the Mac checkout. SHA = the approved full merge commit on main; the bytes come from it,
 # never from the working tree, and nothing runs unless the SHA checks out. Use plan first, then apply.
-git fetch origin && [[ $SHA =~ ^[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "$SHA" origin/main \
-  && git show "$SHA:deploy/host-guard/install.sh" >/tmp/host-guard.sh \
-  && ssh m5 'f=$(mktemp) && cat >"$f" && sudo bash "$f" plan; rc=$?; rm -f "$f"; exit $rc' </tmp/host-guard.sh
+f=$(mktemp) && git fetch origin && [[ $SHA =~ ^[0-9a-f]{40}$ ]] \
+  && git merge-base --is-ancestor "$SHA" origin/main && git show "$SHA:deploy/host-guard/install.sh" >"$f" \
+  && ssh m5 't=$(mktemp) && cat >"$t" && sudo bash "$t" plan; rc=$?; rm -f "$t"; exit $rc' <"$f"; rm -f "$f"
 sudo m5-host-guard lift 120                     # maintenance window: memory cap off, self-restores
 sudo m5-host-guard rollback                     # remove everything
 ```

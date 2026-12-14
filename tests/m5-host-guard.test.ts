@@ -22,6 +22,7 @@ case $1 in
   reload|restart) nft -f "$M5_HOST_GUARD_PREFIX/etc/m5-host-guard/tailnet.nft" ;;
   start) case $2 in *.timer) touch "$STUB_STATE/timer" ;; *) nft -f "$M5_HOST_GUARD_PREFIX/etc/m5-host-guard/tailnet.nft"; touch "$STUB_STATE/netactive" ;; esac ;;
   show)
+    case "$*" in *SocketBindDeny*) [ -z "\${STUB_NOBIND:-}" ] && echo "tcp:8080 tcp:8091"; exit 0 ;; esac
     [ -n "\${STUB_LS:-}" ] || exit 0
     case "$*" in
       *"-p Id"*) echo llama-swap.service ;;
@@ -41,7 +42,7 @@ esac
 exit 0
 `,
   getfacl: '#!/bin/bash\n[ -n "${STUB_ACL:-}" ] && echo "$STUB_ACL"\necho "user::rw-"\necho "group::rw-"\n',
-  sshd: '#!/bin/bash\n[ "$1" = -T ] && echo "port 22"\n',
+  sshd: '#!/bin/bash\n[ "$1" = -T ] && { echo "port 22"; echo "\${STUB_LISTEN:-listenaddress 0.0.0.0:22}"; }\n',
   chgrp: '#!/bin/bash\necho "chgrp $*" >>"$STUB_STATE/log"\n',
   id: '#!/bin/bash\n[ "$1" = -nG ] && { echo llama-swap; exit 0; }\nexec /usr/bin/id "$@"\n',
   "systemd-run": '#!/bin/bash\n[ -n "${STUB_RUN_FAIL:-}" ] && exit 1\necho "systemd-run $*" >>"$STUB_STATE/log"\n',
@@ -301,6 +302,18 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     env.ALLOW_TCP = "8080";
     env.SSH_PORT = "22x";
     expect(run("plan").stderr).toContain("SSH_PORT must be one port");
+  });
+
+  it("allows the ssh port that only appears in ListenAddress, and checks socket-bind denials", () => {
+    env.STUB_LISTEN = "listenaddress [::]:2222";
+    expect(run("render-nft").stdout).toContain("tcp dport { 22, 8080 } accept");
+    const r = run("apply");
+    expect(r.status, r.stderr).toBe(0);
+    expect(readFileSync(join(dir, "state/loaded"), "utf8")).toContain("tcp dport { 22, 2222, 8080 } accept");
+    env.STUB_NOBIND = "1";
+    const v = run("verify");
+    expect(v.status).toBe(1);
+    expect(v.stdout).toContain("SocketBindDeny");
   });
 
   it("verify fails when the table recovery timer is stopped", () => {

@@ -7,9 +7,9 @@
 # script itself as /usr/local/sbin/m5-host-guard). From the owner's Mac checkout, with SHA the
 # approved merge commit (bytes come from that commit, never from the working tree):
 #
-#   git fetch origin && [[ $SHA =~ ^[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "$SHA" origin/main \
-#     && git show "$SHA:deploy/host-guard/install.sh" >/tmp/host-guard.sh \
-#     && ssh m5 'f=$(mktemp) && cat >"$f" && sudo bash "$f" apply; rc=$?; rm -f "$f"; exit $rc' </tmp/host-guard.sh
+#   f=$(mktemp) && git fetch origin && [[ $SHA =~ ^[0-9a-f]{40}$ ]] \
+#     && git merge-base --is-ancestor "$SHA" origin/main && git show "$SHA:deploy/host-guard/install.sh" >"$f" \
+#     && ssh m5 't=$(mktemp) && cat >"$t" && sudo bash "$t" apply; rc=$?; rm -f "$t"; exit $rc' <"$f"; rm -f "$f"
 #
 #   sudo bash deploy/host-guard/install.sh plan       # read-only: what apply would change
 #   sudo bash deploy/host-guard/install.sh apply      # install, load and verify (idempotent)
@@ -326,7 +326,9 @@ config_has_render() {
 
 sshd_ports() {  # ssh ports from trusted configuration: sshd -T and the ssh.socket unit
   {
-    sshd -T 2>/dev/null | awk '$1 == "port" {print $2}' || true
+    # Port lines and the port of every ListenAddress (keys are lower case in sshd -T output).
+    sshd -T 2>/dev/null | awk 'tolower($1) == "port" {print $2}
+      tolower($1) == "listenaddress" {a = $2; if (a ~ /:[0-9]+$/) {sub(/.*:/, "", a); print a}}' || true
     systemctl show ssh.socket -p Listen --value 2>/dev/null | grep -oE ':[0-9]+ ' | tr -d ': ' || true
   } | { grep -E '^[0-9]+$' || true; } | sort -u
 }
@@ -394,14 +396,6 @@ apply_memory() {  # installs the drop-in per human account and applies it to run
   local uid name anon
   rm -f "$ETC/accounts.new"
   human_accounts >"$ETC/accounts.new"
-  # Check every account before changing any: a cap below what a session holds kills it at once.
-  while read -r uid name; do
-    anon=$(slice_anon_bytes "$uid")
-    if [ "$anon" -gt "$(to_bytes "$MEM_HIGH")" ] && [ "${FORCE:-0}" != 1 ]; then
-      rm -f "$ETC/accounts.new"
-      die "$name already holds $(( anon / 1024 / 1024 / 1024 )) GiB unreclaimable memory, above MemoryHigh=$MEM_HIGH; the cap would stall or kill it now. Stop it first, or rerun with FORCE=1. Nothing changed."
-    fi
-  done <"$ETC/accounts.new"
   # Record limits a running slice had before the guard, so rollback can put them back.
   while read -r uid name; do
     grep -q "^$uid " "$ETC/prior" 2>/dev/null && continue
@@ -474,6 +468,7 @@ apply_gpu() {
 apply_net() {
   render_nft >"$ETC/tailnet.nft.new"
   nft -c -f "$ETC/tailnet.nft.new" || die "nft rejected the rules; nothing changed"
+  [ ! -f "$ETC/tailnet.nft" ] || cp -p "$ETC/tailnet.nft" "$ETC/tailnet.nft.prev"
   mv -f "$ETC/tailnet.nft.new" "$ETC/tailnet.nft"
   render_unit >"$UNIT_DIR/$UNIT.new"
   chmod 0644 "$UNIT_DIR/$UNIT.new" "$ETC/tailnet.nft"
@@ -486,7 +481,11 @@ apply_net() {
   systemctl enable "$UNIT" "$CHECK_UNIT.timer" >/dev/null 2>&1 || die "systemctl enable failed"
   # An active guard is replaced by one atomic nft transaction (ExecReload); a failed load keeps it.
   if systemctl is-active --quiet "$UNIT"; then
-    systemctl reload "$UNIT" || die "re-loading the tailnet table failed; the previous table stays"
+    if ! systemctl reload "$UNIT"; then
+      # Keep the live (previous) rules as the ones recovery and reboot will load.
+      [ ! -f "$ETC/tailnet.nft.prev" ] || mv -f "$ETC/tailnet.nft.prev" "$ETC/tailnet.nft"
+      die "re-loading the tailnet table failed; the previous table and file stay"
+    fi
   else
     systemctl start "$UNIT" || die "loading the tailnet table failed"
   fi
@@ -541,6 +540,14 @@ preflight() {  # every check that can fail runs before the first change
   ip link show "$TAILNET_IF" >/dev/null 2>&1 || die "interface $TAILNET_IF not found; set TAILNET_IF"
   render_nft | nft -c -f - || die "nft rejected the rules; nothing changed"
   human_accounts | grep -q . || die "no human login account found; refusing to guess"
+  # Memory headroom: a cap below what a session holds stalls or kills it at once.
+  local uid name anon
+  while read -r uid name; do
+    anon=$(slice_anon_bytes "$uid")
+    if [ "$anon" -gt "$(to_bytes "$MEM_HIGH")" ] && [ "${FORCE:-0}" != 1 ]; then
+      die "$name already holds $(( anon / 1024 / 1024 / 1024 )) GiB unreclaimable memory, above MemoryHigh=$MEM_HIGH; the cap would stall or kill it now. Stop it first, or rerun with FORCE=1. Nothing changed."
+    fi
+  done < <(human_accounts)
   local pg
   pg=$(primary_gpu_accounts)
   [ -z "$pg" ] || die "account(s) with render/video as primary group: $pg; change that first. Nothing changed."
@@ -599,6 +606,8 @@ do_verify() {
       if [ "$got" != "$want" ]; then echo "FAIL: user-$uid.slice memory.max is $got, want $want"; fail=1; fi
       got=$(cat "$(slice_dir "$uid")/memory.high" 2>/dev/null || echo missing)
       if [ "$got" != "$(to_bytes "$MEM_HIGH")" ]; then echo "FAIL: user-$uid.slice memory.high is $got"; fail=1; fi
+      got=$(systemctl show "user-$uid.slice" -p SocketBindDeny --value 2>/dev/null || true)
+      [[ $got == *8080* && $got == *8091* ]] || { echo "FAIL: user-$uid.slice SocketBindDeny is '$got', want 8080 and 8091"; fail=1; }
       got=$(cat "$(slice_dir "$uid")/memory.swap.max" 2>/dev/null || echo missing)
       if [ "$got" != 0 ]; then echo "FAIL: user-$uid.slice memory.swap.max is $got, want 0"; fail=1; fi
     fi
@@ -635,6 +644,7 @@ do_verify() {
   local grp acl
   for d in $(gpu_nodes); do
     grp=$(stat -c '%G' "$d")
+    [ "$(stat -c '%U' "$d")" = root ] || pending+="$d is owned by $(stat -c '%U' "$d"), not root; "
     case $grp in render|video|root) ;; *) pending+="$d belongs to group $grp; " ;; esac
     if acl=$(getfacl -cp "$d" 2>/dev/null); then
       acl=$(grep -E '^(user|group):[^:]+:' <<<"$acl" || true)
