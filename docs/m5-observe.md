@@ -46,7 +46,7 @@ The snapshot contains:
   window still drives its alert, count in `oom_kills_in_window`) in the last 24 h across reboots,
   with victim, uid, cgroup/unit and anon RSS. If the journal cannot be read, active OOM alerts are
   kept and an `observer` alert says so.
-- **sessions** (`loginctl`), **tmux servers**, **cron** entries (schedule and program name only,
+- **sessions** (`loginctl`), **tmux servers**, **cron** entries (a validated schedule and the program name only,
   paused `#PAUSED…` lines marked), enabled **user-manager units** per home.
 
 Alerts (also logged to the journal as `m5-observe raised|cleared …`):
@@ -82,7 +82,7 @@ Alerts (also logged to the journal as `m5-observe raised|cleared …`):
 
 ## Who can read it
 
-`/var/lib/m5-observe` is `root 0750`; a POSIX ACL gives read-only access to each reader in
+`/var/lib/m5-observe` is `m5-observe 0750`; a POSIX ACL gives read-only access to each reader in
 `READERS` (default `claude-op gille-gateway magnus`). `claude-op` keeps its single group, which
 `deploy/claude-op/harden.sh` checks. `install.sh verify` proves each reader can read and none can
 write, and that an unlisted account (`nobody`) cannot read.
@@ -105,22 +105,30 @@ write, and that an unlisted account (`nobody`) cannot read.
 
 ## The unit's boundary
 
-The service runs as root only to read other users' `/proc/<pid>/fd`, the kernel journal and the
-cron spool. Its capability bounding set is `CAP_DAC_READ_SEARCH CAP_SYS_PTRACE`; it has
-`NoNewPrivileges`, `ProtectSystem=strict` with only its `StateDirectory` writable,
-`ProtectHome=read-only`, no network (`IPAddressDeny=any`, `AF_UNIX` only, for `loginctl`), a
-`@system-service` syscall filter, 25 % CPU, 256 MB memory and idle I/O. It must not get
-`PrivateNetwork` (it reads the host's `/proc/net`) or `ProtectProc`.
+The service runs as the dedicated system account `m5-observe` (no login shell, no home, not root).
+Its only privileges are the ambient capabilities `CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE`, to
+read other users' `/proc/<pid>/fd` and the cron spool, and the `systemd-journal` group (granted by
+the unit, not the account) for kernel messages. As a non-root account it cannot make privileged
+service-manager or other system-bus calls. It also has `NoNewPrivileges`, `ProtectSystem=strict`
+with only its `StateDirectory` writable, `ProtectHome=read-only`, no network (`IPAddressDeny=any`,
+`AF_UNIX` only, for `loginctl`), a `@system-service` syscall filter, 25 % CPU, 256 MB memory and
+idle I/O. It must not get `PrivateNetwork` (it reads the host's `/proc/net`) or `ProtectProc`.
+The argv secret scan is linear in the size of the command line.
 
 ## Install, verify, remove (owner, as root)
 
-From a checkout of an accepted commit on the M5:
+From a checkout whose HEAD is the accepted commit, naming its full SHA:
 
 ```bash
-sudo bash deploy/m5-observe/install.sh install   # install, first run, verify, print the first report
-sudo bash deploy/m5-observe/install.sh verify    # re-check files, units, ACL and freshness
-sudo bash deploy/m5-observe/install.sh remove    # stop, remove units, collector and snapshots
+sudo bash deploy/m5-observe/install.sh install <sha>  # install, first run, verify, print the first report
+sudo bash deploy/m5-observe/install.sh verify <sha>   # re-check files, units, account, ACL and freshness
+sudo bash deploy/m5-observe/install.sh remove         # stop, remove units, collector and snapshots
 ```
+
+Every installed file is read from the commit itself (`git show <sha>:…`), never from worktree
+bytes. `install` creates the `m5-observe` account when missing, refuses an existing policy file
+with invalid keys before changing anything, and disables the timer again if the post-start
+verification fails.
 
 `install` first disables the timer and stops the service of a previous install, and refuses to
 start anything if a drop-in exists for the service or timer. It keeps an existing `/etc/m5-observe/policy.json` (and says when it differs from the
