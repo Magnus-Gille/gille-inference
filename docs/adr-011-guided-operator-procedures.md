@@ -6,7 +6,8 @@
 - **Related:** `INFER-577` (this tool), `INFER-558` (gate B, the first procedure), `INFER-563`
   (the next candidate: roster promotion in a maintenance window), `INFER-341` (hardware-key
   presence for privileged keys), [ADR-010](./adr-010-m5-host-security-ownership.md),
-  [`gate-b-calibration-runbook.md`](./gate-b-calibration-runbook.md)
+  [`gate-b-calibration-runbook.md`](./gate-b-calibration-runbook.md),
+  [`release-canary-runbook.md`](./release-canary-runbook.md) (`INFER-592`, the second procedure)
 
 ## Context
 

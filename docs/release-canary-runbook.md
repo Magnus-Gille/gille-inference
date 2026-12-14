@@ -1,0 +1,75 @@
+# Release canary runbook (`npm run op -- canary`)
+
+- **Tickets:** `INFER-592` (this procedure), `INFER-583` (first use: LFM3-1.7B)
+- **Procedure:** [ADR-011](./adr-011-guided-operator-procedures.md); code in
+  `src/homeserver/op/procedures/canary.ts`, runner `scripts/release-canary.ts`, pure logic
+  `src/homeserver/release-canary.ts`
+- **Config:** `deploy/canary/current.json` (reviewed in a PR; one model at a time)
+
+## What it does
+
+Measures a new model on the production llama.cpp runtime before any promotion. The owner runs one
+command on the M5, as `magnus`, from a clean checkout of merged `main`:
+
+```bash
+cd ~/repos/gille-inference && git checkout main && git pull --ff-only && npm ci
+npm run op -- canary run
+```
+
+The tool checks the checkout and the box, asks for the sudo password, mints a short-lived admin
+key `op-canary-<run>-k<n>` (2.5 h) that nobody sees, dry-runs the runner in the unit's exact
+identity, and asks the owner to type `canary`. It then starts the transient system unit and waits
+in the same terminal. When the unit has exited it verifies the receipt, asks for sudo once more,
+revokes the key and prints the result block for the ticket. Closing the terminal does not stop
+the run; `npm run op -- canary finish` picks it up later. The wait holds no lock, so
+`npm run op -- canary stop` or `abort` work from a second terminal meanwhile.
+
+Inside the unit the runner:
+
+1. Opens the exclusive maintenance window (at most 90 minutes, TTL ends 2 minutes before the
+   approved end, the last 15 minutes reserved for cleanup).
+2. For each arm in the config: starts a transient `llama-server` on `127.0.0.1:<port>` with
+   `--alias <model>`, waits for `/health`, runs `scripts/release-canary-suite.py` and (when
+   `toolcallTrials > 0`) `scripts/toolcall-agentic-gate.py run` plus `summarize`, then stops the
+   server (SIGTERM, SIGKILL after 30 s) and proves the port closed. Optional arms only start when
+   enough window time is left.
+3. Samples every 2 s and stops on: usable memory < 8 GiB, any new OOM kill, a protected unit
+   (home-gateway, llama-swap, cloudflared, and claude-rc if loaded) changing state, main PID or
+   restart count, or < 30 GB free disk.
+4. Reads llama-swap `GET /running` and requires that nothing new became resident (models may only
+   have left through their TTL).
+5. Releases the window only when every server it started is proven stopped, llama-swap residency
+   was read and gained nothing, and no host anomaly fired (a new OOM kill or a protected unit
+   change, or a host that can no longer be read). Anomalies are tracked apart from the first stop
+   reason, so an earlier memory stop never hides them. Otherwise the gateway keeps the fence until its TTL, `finish` reports NOT verified and
+   keeps the key, and the owner looks at the box before `abort` (envelope rule in `AGENTS.md`).
+   A memory or disk floor stop ends the arms but still releases the window: the verdict is NO-GO.
+6. Asks the gateway at the end whether any window is still active, whatever happened before
+   (an open that timed out after the gateway committed it shows up here).
+7. Revokes its own key once the end state is verified, and writes `receipt.json`, `summary.md`,
+   `samples.jsonl` and per-arm logs under `~/eval-runs/canary/<run>/<timestamp>/` (0700/0600).
+
+It never loads or unloads a model in llama-swap, and never changes the roster, the gateway
+configuration, firewall or any key other than its own. Promotion is a separate step with its own
+owner confirmation (INFER-563).
+
+## Verdict
+
+`GO` only when every required arm ran, its server became healthy and stopped cleanly, the suite
+exited 0, the tool-call gate (if configured) is `QUALIFIED`, no stop rule fired, the window was
+released and llama-swap residency is unchanged. Only the summary table goes to the ticket; raw
+answers stay on the box.
+
+## Adding the next model
+
+Change `deploy/canary/current.json` in a PR: model id, GGUF path and sha256, runtime binary, port
+(5920–5929), window (≤ 5400 s) and arms. The parser refuses flags the runner sets itself
+(`--host`, `--port`, `--alias`, `-m`, API keys, …) by allowing only a fixed list of server and
+suite flags (so an argparse abbreviation such as `--base` cannot slip through), shell
+metacharacters, paths outside `/home/magnus` and windows shorter than 40 minutes.
+
+## Host guard (INFER-595)
+
+The unit runs as `magnus` in the system slice and needs the GPU render node. Once the host guard
+removes human accounts from `render`/`video`, this procedure needs the window-bound GPU launcher
+from INFER-599 before it can run again.

@@ -1,0 +1,26 @@
+{
+  "ticket": "INFER-583",
+  "model": "lfm3-1.7b",
+  "gguf": "/home/magnus/models/lfm3-1.7b/LFM3-1.7B-Q8_0.gguf",
+  "ggufSha256": "8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6",
+  "runtimeBin": "/home/magnus/llama.cpp/releases/74e7f44650e264c311e777cd894e24f9847dc050/bin/llama-server",
+  "port": 5921,
+  "windowSeconds": 5400,
+  "arms": [
+    {
+      "label": "f16",
+      "required": true,
+      "serverArgs": ["-c", "262144", "-ngl", "999", "-ub", "512", "-np", "1", "--jinja", "-fa", "on", "-ctk", "f16", "-ctv", "f16"],
+      "suiteArgs": ["--only", "text,long,speed", "--long-k", "32,100,200", "--thinking-control", "none", "--suite-deadline", "2400"],
+      "toolcallTrials": 3
+    },
+    {
+      "label": "q8kv",
+      "required": false,
+      "minChildSecondsLeft": 900,
+      "serverArgs": ["-c", "262144", "-ngl", "999", "-ub", "512", "-np", "1", "--jinja", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"],
+      "suiteArgs": ["--only", "speed,text", "--thinking-control", "none", "--suite-deadline", "600"],
+      "toolcallTrials": 0
+    }
+  ]
+}

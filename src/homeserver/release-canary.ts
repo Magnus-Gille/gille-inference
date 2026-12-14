@@ -1,0 +1,316 @@
+/**
+ * Release canary for a new model on the M5 (INFER-592, used first for INFER-583 LFM3-1.7B).
+ *
+ * Pure logic for scripts/release-canary.ts: the reviewed canary config (deploy/canary/current.json),
+ * the argv of the transient llama-server and the two existing test scripts, the stop rules that
+ * are checked every sample, and the summary. The runner runs the arms inside the repository-owned
+ * exclusive maintenance window, so the transient server never competes with gateway traffic, and it
+ * never touches llama-swap, the roster or the gateway configuration.
+ */
+import type { HostSample, ProtectedUnitState } from "./gate-b-calibration.js";
+
+export interface CanaryArm {
+  label: string;
+  /** A required arm that fails or cannot run makes the canary NO-GO. */
+  required: boolean;
+  /** An optional arm starts only when at least this much child time is left. */
+  minChildSecondsLeft: number;
+  serverArgs: string[];
+  suiteArgs: string[];
+  /** 0 skips the tool-call gate for this arm. */
+  toolcallTrials: number;
+}
+
+export interface CanaryConfig {
+  ticket: string;
+  model: string;
+  gguf: string;
+  ggufSha256: string;
+  runtimeBin: string;
+  port: number;
+  windowSeconds: number;
+  arms: CanaryArm[];
+}
+
+export const CANARY_LIMITS = {
+  /** Same floor as gate B and the envelope: at least 8 GiB usable host memory at every sample. */
+  minUsableBytes: 8 * 1024 ** 3,
+  /** At least 30 GB free on the evidence filesystem. */
+  minDiskFreeBytes: 30 * 1000 ** 3,
+  /** The window may never be longer than the 90 minutes of the INFER-583 envelope. */
+  maxWindowSeconds: 5400,
+  /** Shortest window that still leaves 20 min of work after drain, end margin and cleanup. */
+  minWindowSeconds: 2400,
+  /** Port range reserved for transient canary servers (5920 was qwen4, 5921 LFM3). */
+  minPort: 5920,
+  maxPort: 5929,
+} as const;
+
+/** A plain token for argv: no shell is ever used, but odd bytes are still refused. */
+const ARG = /^[A-Za-z0-9_.,:=+/-]{1,64}$/;
+const LABEL = /^[a-z0-9][a-z0-9-]{0,15}$/;
+const MODEL = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const ABS_PATH = /^\/home\/magnus\/[A-Za-z0-9._/-]{1,200}$/;
+
+/**
+ * Flags a config may set (allow-list). Everything the runner sets itself (model, host, port, alias,
+ * base URL, output paths, keys) is absent, and Python's argparse prefix abbreviations of reserved
+ * flags (`--base` for `--base-url`) are refused because only exact allowed flags pass.
+ */
+const SERVER_FLAGS = new Set(["-c", "-ngl", "-ub", "-b", "-np", "--jinja", "-fa", "-ctk", "-ctv", "--cache-ram", "-t", "--no-mmap"]);
+const SUITE_FLAGS = new Set([
+  "--only", "--long-k", "--long-tolerance", "--thinking-control", "--suite-deadline", "--speed-prompts",
+  "--speed-reps", "--max-tokens", "--timeout", "--request-deadline",
+]);
+
+function fail(message: string): never {
+  throw new Error(`canary config: ${message}`);
+}
+
+/** Every token that starts with "-" must be an allowed flag; values may not start with "-". */
+function stringArray(value: unknown, what: string, allowed: Set<string>): string[] {
+  if (!Array.isArray(value) || value.length > 40) fail(`${what} must be an array of at most 40 strings`);
+  return value.map((a) => {
+    if (typeof a !== "string" || !ARG.test(a)) fail(`${what} has an unsafe argument`);
+    if (a.startsWith("-") && !allowed.has(a)) fail(`${what} may not set ${a}`);
+    return a;
+  });
+}
+
+/** Parse and validate the reviewed canary config. Every field is required and checked. */
+export function parseCanaryConfig(text: string): CanaryConfig {
+  let raw: Record<string, unknown>;
+  try {
+    raw = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    fail("not valid JSON");
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("must be an object");
+  const known = new Set(["ticket", "model", "gguf", "ggufSha256", "runtimeBin", "port", "windowSeconds", "arms"]);
+  for (const key of Object.keys(raw)) if (!known.has(key)) fail(`unknown field ${key}`);
+  const { ticket, model, gguf, ggufSha256, runtimeBin, port, windowSeconds, arms } = raw;
+  if (typeof ticket !== "string" || !/^INFER-\d{1,5}$/.test(ticket)) fail("ticket must be INFER-<n>");
+  if (typeof model !== "string" || !MODEL.test(model)) fail("model must be a lowercase model id");
+  for (const [name, p] of [["gguf", gguf], ["runtimeBin", runtimeBin]] as const) {
+    if (typeof p !== "string" || !ABS_PATH.test(p) || p.split("/").includes("..")) fail(`${name} must be an absolute path under /home/magnus`);
+  }
+  if (typeof ggufSha256 !== "string" || !/^[0-9a-f]{64}$/.test(ggufSha256)) fail("ggufSha256 must be 64 lowercase hex");
+  if (typeof port !== "number" || !Number.isInteger(port) || port < CANARY_LIMITS.minPort || port > CANARY_LIMITS.maxPort) {
+    fail(`port must be ${CANARY_LIMITS.minPort}–${CANARY_LIMITS.maxPort}`);
+  }
+  if (typeof windowSeconds !== "number" || !Number.isInteger(windowSeconds) || windowSeconds < CANARY_LIMITS.minWindowSeconds || windowSeconds > CANARY_LIMITS.maxWindowSeconds) {
+    fail(`windowSeconds must be ${CANARY_LIMITS.minWindowSeconds}–${CANARY_LIMITS.maxWindowSeconds}`);
+  }
+  if (!Array.isArray(arms) || arms.length === 0 || arms.length > 4) fail("arms must hold 1–4 arms");
+  const labels = new Set<string>();
+  const parsed = arms.map((a: unknown, i): CanaryArm => {
+    if (typeof a !== "object" || a === null || Array.isArray(a)) fail(`arm ${i} must be an object`);
+    const arm = a as Record<string, unknown>;
+    const armKnown = new Set(["label", "required", "minChildSecondsLeft", "serverArgs", "suiteArgs", "toolcallTrials"]);
+    for (const key of Object.keys(arm)) if (!armKnown.has(key)) fail(`arm ${i} has unknown field ${key}`);
+    if (typeof arm["label"] !== "string" || !LABEL.test(arm["label"]) || labels.has(arm["label"])) fail(`arm ${i} needs a unique lowercase label`);
+    labels.add(arm["label"]);
+    if (typeof arm["required"] !== "boolean") fail(`arm ${i} required must be true or false`);
+    const left = arm["minChildSecondsLeft"] ?? 0;
+    if (typeof left !== "number" || !Number.isInteger(left) || left < 0 || left > windowSeconds) fail(`arm ${i} minChildSecondsLeft is out of range`);
+    const trials = arm["toolcallTrials"];
+    if (typeof trials !== "number" || !Number.isInteger(trials) || trials < 0 || trials > 5) fail(`arm ${i} toolcallTrials must be 0–5`);
+    return {
+      label: arm["label"],
+      required: arm["required"],
+      minChildSecondsLeft: left,
+      serverArgs: stringArray(arm["serverArgs"], `arm ${i} serverArgs`, SERVER_FLAGS),
+      suiteArgs: stringArray(arm["suiteArgs"], `arm ${i} suiteArgs`, SUITE_FLAGS),
+      toolcallTrials: trials,
+    };
+  });
+  if (!parsed.some((a) => a.required)) fail("at least one arm must be required");
+  if (parsed.some((a, i) => a.required && parsed.slice(0, i).some((b) => !b.required))) {
+    fail("required arms must come before optional ones");
+  }
+  return { ticket, model, gguf: gguf as string, ggufSha256, runtimeBin: runtimeBin as string, port, windowSeconds, arms: parsed };
+}
+
+export function canaryOrigin(config: CanaryConfig): string {
+  return `http://127.0.0.1:${config.port}`;
+}
+
+/** argv of the transient llama-server: loopback only, the model's own alias, no API surface extras. */
+export function serverArgv(config: CanaryConfig, arm: CanaryArm): string[] {
+  return [
+    config.runtimeBin,
+    "-m", config.gguf,
+    "--alias", config.model,
+    "--host", "127.0.0.1",
+    "--port", String(config.port),
+    "--no-webui",
+    ...arm.serverArgs,
+  ];
+}
+
+export function suiteArgv(python: string, repo: string, config: CanaryConfig, arm: CanaryArm, outDir: string): string[] {
+  return [
+    python, "-I", `${repo}/scripts/release-canary-suite.py`,
+    "--base-url", canaryOrigin(config),
+    "--model", config.model,
+    "--out-dir", outDir,
+    ...arm.suiteArgs,
+  ];
+}
+
+export function toolcallRunArgv(python: string, repo: string, config: CanaryConfig, arm: CanaryArm, outFile: string): string[] {
+  return [
+    python, "-I", `${repo}/scripts/toolcall-agentic-gate.py`, "run",
+    "--base-url", `${canaryOrigin(config)}/v1`,
+    "--model", config.model,
+    "--label", `${config.model}-${arm.label}`,
+    "--out", outFile,
+    "--trials", String(arm.toolcallTrials),
+  ];
+}
+
+export function toolcallSummarizeArgv(python: string, repo: string, outFile: string): string[] {
+  return [python, "-I", `${repo}/scripts/toolcall-agentic-gate.py`, "summarize", outFile];
+}
+
+// ─── Stop rules ──────────────────────────────────────────────────────────────────────────
+
+export interface GuardBaseline {
+  oomKill: number;
+  protectedUnits: ProtectedUnitState[];
+}
+
+/**
+ * Host anomalies (AGENTS.md envelope rule: fail closed and require new confirmation): a new OOM
+ * kill, an unreadable OOM counter, or a protected unit that changed state, main PID or restarts.
+ * Checked on every sample whatever else fired, and never masked by a memory or disk stop.
+ */
+export function hostAnomaly(baseline: GuardBaseline, sample: HostSample, protectedNow: ProtectedUnitState[]): string | null {
+  if (sample.oomKill === null) return "oom_kill became unreadable";
+  if (sample.oomKill !== baseline.oomKill) return `oom_kill rose from ${baseline.oomKill} to ${sample.oomKill}`;
+  for (const before of baseline.protectedUnits) {
+    const now = protectedNow.find((u) => u.unit === before.unit);
+    if (now === undefined) return `${before.unit} is no longer visible`;
+    if (now.activeState !== before.activeState || now.mainPid !== before.mainPid || now.restarts !== before.restarts) {
+      return `${before.unit} changed (${before.activeState}/${before.mainPid}/${before.restarts} → ${now.activeState}/${now.mainPid}/${now.restarts})`;
+    }
+  }
+  return null;
+}
+
+/** Floors that end the arms but still allow releasing the window: memory ≥ 8 GiB, disk ≥ 30 GB. */
+export function floorViolation(sample: HostSample, diskFreeBytes: number | null): string | null {
+  if (sample.usableBytes < CANARY_LIMITS.minUsableBytes) {
+    return `usable memory ${(sample.usableBytes / 1024 ** 3).toFixed(1)} GiB is below 8 GiB`;
+  }
+  if (diskFreeBytes === null) return "free disk space is unreadable";
+  if (diskFreeBytes < CANARY_LIMITS.minDiskFreeBytes) return `free disk ${(diskFreeBytes / 1000 ** 3).toFixed(1)} GB is below 30 GB`;
+  return null;
+}
+
+// ─── Residency ───────────────────────────────────────────────────────────────────────────
+
+/**
+ * llama-swap residency after the arms may only have lost models (a TTL can expire during the
+ * window); a model that appeared, or the canary's own model in llama-swap, means something
+ * loaded around the fence.
+ */
+export function residencyProblems(before: Array<{ model: string }>, after: Array<{ model: string }>, canaryModel: string): string[] {
+  const had = new Set(before.map((r) => r.model));
+  const out: string[] = [];
+  for (const row of after) {
+    if (row.model === canaryModel) out.push(`${row.model} is resident in llama-swap`);
+    else if (!had.has(row.model)) out.push(`${row.model} became resident during the window`);
+  }
+  return out;
+}
+
+// ─── Summary ─────────────────────────────────────────────────────────────────────────────
+
+export interface ArmResult {
+  label: string;
+  required: boolean;
+  /** Why the arm did not run (time, an earlier stop), or null when it ran. */
+  skipped: string | null;
+  serverReady: boolean;
+  /** Seconds from spawn to /health 200. */
+  loadSeconds: number | null;
+  suiteExit: number | null;
+  suitePassed: number | null;
+  suiteTotal: number | null;
+  failedChecks: string[];
+  toolcallVerdict: string | null;
+  peakGttBytes: number | null;
+  minUsableBytes: number | null;
+  serverStopped: boolean;
+  error: string | null;
+}
+
+export function armPassed(r: ArmResult): boolean {
+  return r.skipped === null && r.error === null && r.serverReady && r.serverStopped && r.suiteExit === 0 &&
+    (r.toolcallVerdict === null || r.toolcallVerdict === "QUALIFIED");
+}
+
+export type Verdict = "GO" | "NO-GO";
+
+export function canaryVerdict(arms: ArmResult[], stopReason: string | null): Verdict {
+  if (stopReason !== null) return "NO-GO";
+  const required = arms.filter((a) => a.required);
+  return required.length > 0 && required.every(armPassed) ? "GO" : "NO-GO";
+}
+
+/** Suite results.json → counts and failed check names (names only, never answers). */
+export function readSuiteResults(text: string | null): { passed: number; total: number; failed: string[] } | null {
+  if (text === null) return null;
+  try {
+    const parsed = JSON.parse(text) as { results?: unknown };
+    if (!Array.isArray(parsed.results)) return null;
+    const rows = parsed.results.filter((r): r is { name?: unknown; passed?: unknown } => typeof r === "object" && r !== null);
+    const failed = rows.filter((r) => r.passed !== true).map((r) => (typeof r.name === "string" && /^[A-Za-z0-9._-]{1,40}$/.test(r.name) ? r.name : "<check>"));
+    return { passed: rows.length - failed.length, total: rows.length, failed };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The toolcall gate's verdict from `summarize`. QUALIFIED counts only with exit code 0: the gate
+ * exits 2 when its evidence file has corrupt or invalid lines even if the table says QUALIFIED.
+ */
+export function toolcallVerdict(stdout: string, exitCode: number): string {
+  const m = /\b(NOT_QUALIFIED|QUALIFIED|INCOMPLETE)\b/.exec(stdout);
+  const word = m === null ? null : m[1]!;
+  if (word === "QUALIFIED") return exitCode === 0 ? "QUALIFIED" : "INCOMPLETE";
+  return word ?? "INCOMPLETE";
+}
+
+function gib(bytes: number | null): string {
+  return bytes === null ? "-" : `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+}
+
+export function renderCanarySummary(input: {
+  config: CanaryConfig;
+  verdict: Verdict;
+  arms: ArmResult[];
+  stopReason: string | null;
+  windowClosed: boolean;
+  closeError: string | null;
+  residency: string[];
+}): string {
+  const lines = [
+    `## Release canary ${input.config.model} (${input.config.ticket})`,
+    "",
+    `Verdict: **${input.verdict}**${input.stopReason === null ? "" : ` (stopped: ${input.stopReason})`}`,
+    "",
+    "| Arm | Ran | Load s | Suite | Tool calls | Peak GTT | Min usable | Server stopped |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    ...input.arms.map((a) => `| ${a.label}${a.required ? "" : " (optional)"} | ${a.skipped === null ? (a.error === null ? "yes" : `error: ${a.error}`) : `no: ${a.skipped}`} | ${a.loadSeconds === null ? "-" : a.loadSeconds.toFixed(0)} | ${a.suiteTotal === null ? (a.suiteExit === null ? "-" : `exit ${a.suiteExit}`) : `${a.suitePassed}/${a.suiteTotal}`} | ${a.toolcallVerdict ?? "-"} | ${gib(a.peakGttBytes)} | ${gib(a.minUsableBytes)} | ${a.serverStopped ? "yes" : "NO"} |`),
+    "",
+  ];
+  const failed = input.arms.flatMap((a) => a.failedChecks.map((c) => `${a.label}:${c}`));
+  if (failed.length > 0) lines.push(`Failed checks: ${failed.join(", ")}`, "");
+  lines.push(`Window released and verified closed: ${input.windowClosed && input.closeError === null ? "yes" : `NO${input.closeError === null ? "" : ` (${input.closeError})`}`}`);
+  lines.push(`llama-swap residency: ${input.residency.length === 0 ? "unchanged (nothing new loaded)" : input.residency.join("; ")}`);
+  lines.push("");
+  return `${lines.join("\n")}\n`;
+}
