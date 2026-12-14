@@ -436,6 +436,42 @@ describe("m5-observe collector", () => {
     expect(cleared[0]).toContain("line1?line2?line3");
   });
 
+  it("INFER-604: job-queue units count as supervised only when a fresh ledger lists them at their exact path", () => {
+    const NOW = 1765657200;
+    const ledger = (generated: number) => JSON.stringify({ schema: "m5-jobs-ledger/v1", generated_at: generated,
+      running: [{ kind: "job", project: "dronelab", unit: "m5job-dronelab-019b1c2e-7a3f-7c10-8b2e-4f5a6b7c8d9e.service" }, { kind: "lease", project: "krrender" }] });
+    proc({ pid: 1301, uid: 1010, comm: "python3", argv: ["python3", "eval.py"], rssKiB: 2 * 1024 * 1024, cgroup: "/m5jobs.slice/m5jobs-dronelab.slice/m5job-dronelab-019b1c2e-7a3f-7c10-8b2e-4f5a6b7c8d9e.service" });
+    proc({ pid: 1302, uid: 1010, comm: "python3", argv: ["python3", "eval.py"], rssKiB: 2 * 1024 * 1024, cgroup: "/m5jobs.slice/m5jobs-dronelab.slice/m5job-dronelab-other.service" });
+    // Gateway-submitted render step: its name looks token-like and is redacted in the output.
+    proc({ pid: 1303, uid: 1011, comm: "blender", argv: ["blender", "-b"], rssKiB: 2 * 1024 * 1024, cgroup: "/m5jobs.slice/m5jobs-krrender.slice/krutrok-render-r-3fa9c2e17b4d-20261214t101500-9c0e7a21-step-0.service" });
+    // One level deeper than a unit directly below its project slice: not supervised.
+    proc({ pid: 1305, uid: 1010, comm: "python3", argv: ["python3", "eval.py"], rssKiB: 2 * 1024 * 1024, cgroup: "/m5jobs.slice/m5jobs-dronelab.slice/x.slice/m5job-dronelab-019b1c2e-7a3f-7c10-8b2e-4f5a6b7c8d9e.service" });
+    // Listed unit name, but in another project's slice: not supervised.
+    proc({ pid: 1304, uid: 1010, comm: "python3", argv: ["python3", "eval.py"], rssKiB: 2 * 1024 * 1024, cgroup: "/m5jobs.slice/m5jobs-other.slice/m5job-dronelab-019b1c2e-7a3f-7c10-8b2e-4f5a6b7c8d9e.service" });
+    // A small untracked helper in the slice: reported and alerted whatever its size (it also blocks the queue).
+    proc({ pid: 1306, uid: 1010, comm: "sleep", argv: ["sleep", "1000"], rssKiB: 1024, cgroup: "/m5jobs.slice/m5jobs-dronelab.slice/stray.service" });
+    put("/run/m5-jobs/public/ledger.json", ledger(NOW - 5));
+    const first = collect();
+    expect(first.processes.find((p: any) => p.pid === 1306)).toMatchObject({ supervised: false, origin: "m5-job" });
+    expect(first.alerts.some((a: any) => a.kind === "unsupervised_process" && a.text.includes("pid 1306") && a.text.includes("untracked in m5jobs.slice"))).toBe(true);
+    let byPid = Object.fromEntries(collect().processes.map((p: any) => [p.pid, p]));
+    expect(byPid[1301]).toMatchObject({ supervised: true, origin: "m5-job" });
+    expect(byPid[1302]).toMatchObject({ supervised: false, origin: "m5-job" });
+    expect(byPid[1303]).toMatchObject({ supervised: true });
+    expect(byPid[1304]).toMatchObject({ supervised: false });
+    expect(byPid[1305]).toMatchObject({ supervised: false });
+    // A ledger from the future, or with a non-numeric time, vouches for nothing either.
+    for (const bad of [ledger(NOW + 600), ledger(NOW).replace(String(NOW), "true")]) {
+      put("/run/m5-jobs/public/ledger.json", bad);
+      expect(Object.fromEntries(collect().processes.map((p: any) => [p.pid, p]))[1301].supervised).toBe(false);
+    }
+    // A stale ledger vouches for nothing.
+    put("/run/m5-jobs/public/ledger.json", ledger(NOW - 600));
+    byPid = Object.fromEntries(collect().processes.map((p: any) => [p.pid, p]));
+    expect(byPid[1301].supervised).toBe(false);
+    expect(byPid[1303].supervised).toBe(false);
+  });
+
   it("round 8: the shipped policy passes --check-policy; byte-sized GPU buffers are not KiB", () => {
     const r = spawnSync("python3", ["-I", COLLECT, "--root", root, "--check-policy"], { encoding: "utf8" });
     expect(r.status).toBe(0); // no policy file: defaults

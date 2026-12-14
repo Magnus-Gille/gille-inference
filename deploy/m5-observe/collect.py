@@ -22,6 +22,7 @@ import argparse
 import fnmatch
 import ipaddress
 import json
+import math
 import os
 import re
 import shlex
@@ -35,7 +36,7 @@ DEFAULT_POLICY = {
     # Processes in these systemd units (fnmatch on the unit name from the cgroup) are supervised.
     "supervised_units": [
         "llama-swap.service", "home-gateway.service", "claude-rc*.service", "cloudflared.service",
-        "tailscaled.service", "m5-observe.service",
+        "tailscaled.service", "m5-observe.service", "m5-jobd.service",
     ],
     # Any process at or above this RSS is reported; outside supervised units it raises an alert.
     "heavy_rss_mib": 1024,
@@ -366,6 +367,8 @@ def origin_of(parts, unit):
         return "user-slice"
     if parts[0] == "machine.slice":
         return "container"
+    if parts[0] == "m5jobs.slice":
+        return "m5-job"
     return "other"
 
 
@@ -403,6 +406,7 @@ def proc_info(ctx, pid, clk_tck, boot_time, page_kib, uid_names):
     for line in cg:
         if line.startswith("0::"):
             cgpath = line[3:]
+    raw_cgpath = cgpath  # for supervised() only, never stored: policy and ledger match real unit names
     cgpath = label(cgpath, 300, path=True) if cgpath else ""
     unit, parts = unit_of(cgpath)
     start = None
@@ -428,6 +432,7 @@ def proc_info(ctx, pid, clk_tck, boot_time, page_kib, uid_names):
         # Only the executable's file name: the path can carry user-controlled directory names.
         "exe": label(os.path.basename(exe.removesuffix(" (deleted)")), 64) if exe else None,
         "argv_raw": argv,
+        "cgroup_raw": raw_cgpath,
         "argv_truncated": argv_truncated,
         "rss_mib": round(rss_kib / 1024, 1),
         "swap_mib": round(swap_kib / 1024, 1),
@@ -902,15 +907,61 @@ def load_policy(ctx):
     return pol
 
 
-def supervised(cgroup, unit, pol):
-    """Supervised only as a system unit: a user manager can run a unit with the same name."""
+# Units a granted m5-jobs lease may run below m5jobs.slice/m5jobs-<lease>.slice (INFER-604).
+LEASE_UNIT_PATTERNS = {"krrender": "krutrok-render-*.service"}
+
+
+def jobs_ledger(ctx):
+    """What the M5 job queue (INFER-604) says is running: {(slice, unit)} for jobs and
+    {(slice, pattern)} for leases. Missing, stale or malformed ledger: nothing is vouched for."""
+    path = ctx.p("/run/m5-jobs/public/ledger.json")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return set(), set()
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > (1 << 20):
+            return set(), set()
+        doc = json.loads(os.read(fd, (1 << 20) + 1))
+    except (OSError, ValueError):
+        return set(), set()
+    finally:
+        os.close(fd)
+    if not isinstance(doc, dict) or doc.get("schema") != "m5-jobs-ledger/v1":
+        return set(), set()
+    gen = doc.get("generated_at")
+    if isinstance(gen, bool) or not isinstance(gen, (int, float)) or not math.isfinite(gen) or not (-5 <= ctx.now - gen <= 60):
+        return set(), set()
+    units, leases = set(), set()
+    for r in doc.get("running") or []:
+        if not isinstance(r, dict) or not isinstance(r.get("project"), str):
+            continue
+        sl = "m5jobs-%s.slice" % r["project"]
+        if r.get("kind") == "job" and isinstance(r.get("unit"), str):
+            units.add((sl, r["unit"]))
+        elif r.get("kind") == "lease" and r["project"] in LEASE_UNIT_PATTERNS:
+            leases.add((sl, LEASE_UNIT_PATTERNS[r["project"]]))
+    return units, leases
+
+
+def supervised(cgroup, unit, pol, jobs=(frozenset(), frozenset())):
+    """Supervised only as a system unit: a user manager can run a unit with the same name. Below
+    m5jobs.slice only units the job queue's ledger lists, at their exact cgroup path."""
     parts = [x for x in cgroup.split("/") if x]
-    return (bool(unit) and len(parts) >= 2 and parts[0] == "system.slice" and parts[1] == unit
-            and any(fnmatch.fnmatchcase(unit, pat) for pat in pol["supervised_units"]))
+    if not unit:
+        return False
+    if len(parts) >= 2 and parts[0] == "system.slice" and parts[1] == unit:
+        return any(fnmatch.fnmatchcase(unit, pat) for pat in pol["supervised_units"])
+    if len(parts) == 3 and parts[0] == "m5jobs.slice" and parts[2] == unit:
+        units, leases = jobs
+        return (parts[1], unit) in units or any(sl == parts[1] and fnmatch.fnmatchcase(unit, pat) for sl, pat in leases)
+    return False
 
 
 def collect(ctx):
     pol = load_policy(ctx)
+    jobs = jobs_ledger(ctx)
     uids = uid_map(ctx)
     clk = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
     bt = boot_time(ctx)
@@ -932,7 +983,8 @@ def collect(ctx):
         raw_argv = info.pop("argv_raw")
         info["cmd"] = summarize_argv(info["comm"], raw_argv)
         info["argv_secrets"], info["argv_scan_complete"] = count_argv_secrets(raw_argv, info.pop("argv_truncated"))
-        info["supervised"] = supervised(info["cgroup"], info["unit"], pol)
+        raw_cg = info.pop("cgroup_raw")
+        info["supervised"] = supervised(raw_cg, unit_of(raw_cg)[0], pol, jobs)
         all_procs.append(info)
     by_pid = {p["pid"]: p for p in all_procs}
 
@@ -963,7 +1015,8 @@ def collect(ctx):
         exe = p.get("exe") or ""  # comm is settable by the process itself; the executable is not
         is_watched = any(n in watched or (n.startswith("python") and "python" in watched) for n in (base, exe) if n)
         keep = (p["rss_mib"] >= pol["heavy_rss_mib"] or is_watched or p.get("listens") or p["gpu"]
-                or (p["origin"] in ("login-session", "tmux") and p["rss_mib"] >= 64))
+                or (p["origin"] in ("login-session", "tmux") and p["rss_mib"] >= 64)
+                or (p["origin"] == "m5-job" and not p["supervised"]))
         if not keep:
             continue
         procs.append(p)
@@ -976,6 +1029,8 @@ def collect(ctx):
             reasons.append("%s with rss %.0f MiB" % (base, p["rss_mib"]))
         if p["gpu"] and p["origin"] != "system-unit":
             reasons.append("uses the GPU")
+        if p["origin"] == "m5-job":
+            reasons.append("untracked in m5jobs.slice")  # any size: it also blocks the job queue
         if p.get("listens") and p["origin"] not in ("system-unit", "kernel-or-root"):
             reasons.append("listens on " + ", ".join(p["listens"][:4]))
         if reasons:
