@@ -414,6 +414,28 @@ describe("m5-observe collector", () => {
     expect(snap.alerts.some((a: any) => String(a.key).includes(":1205:"))).toBe(false);
   });
 
+  it("round 11: identifiers are not keys, invite and STS keys are, prose with a period, scan completeness, cleared text", () => {
+    const INV = ["inv", "Ab3dEf6hIj9lMn2pQr5tUv8xYz1bCd4fGh7jKl0nOp3"].join("_");
+    const ASIA = ["ASIA", "IOSFODNN7EXAMPLE"].join("");
+    proc({ pid: 1301, uid: 1000, comm: "python3", argv: ["python3", "git_status_porcelain_v2.py", "gille_inference_gateway_config"], rssKiB: 2 * 1024 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    proc({ pid: 1302, uid: 1000, comm: "curl", argv: ["curl", INV, ASIA], rssKiB: 300 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    proc({ pid: 1303, uid: 1000, comm: "claude", argv: ["claude", "-p", "explain basic authentication. then fix token accounting."], rssKiB: 300 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    proc({ pid: 1304, uid: 1000, comm: "node", argv: ["node", "--a=" + "b".repeat(9000)], rssKiB: 300 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    mkdirSync(out, { recursive: true });
+    writeFileSync(join(out, "alert-state.json"), JSON.stringify({ "gone-key": { kind: "memory", text: "line1\nline2\rline3" } }));
+    const snap = collect();
+    const byPid = Object.fromEntries(snap.processes.map((p: any) => [p.pid, p]));
+    expect(byPid[1301].argv_secrets).toBe(0);
+    expect(byPid[1301].cmd.script).toBe("git_status_porcelain_v2.py");
+    expect(byPid[1302].argv_secrets).toBe(2);
+    for (const t of [INV, ASIA]) expect(allOutput()).not.toContain(t);
+    expect(byPid[1303].argv_secrets).toBe(0);
+    expect(byPid[1301].argv_scan_complete).toBe(true);
+    const cleared = lastStdout.split("\n").filter((l) => l.includes("cleared"));
+    expect(cleared).toHaveLength(1);
+    expect(cleared[0]).toContain("line1?line2?line3");
+  });
+
   it("round 8: the shipped policy passes --check-policy; byte-sized GPU buffers are not KiB", () => {
     const r = spawnSync("python3", ["-I", COLLECT, "--root", root, "--check-policy"], { encoding: "utf8" });
     expect(r.status).toBe(0); // no policy file: defaults
