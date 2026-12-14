@@ -35,7 +35,9 @@ m5-job cancel <id>
   `--runtime` is a hard limit; the unit is stopped when it is reached.
 - The job runs in `/var/lib/m5-jobs/work/<project>` (its only writable disk directory), with no
   network, no devices (no GPU), an empty `/run`, a read-only empty `/var/tmp`, a `/tmp` in RAM
-  (size `shm_mib`, counted against `--mem`) and a scrubbed environment.
+  (size `shm_mib`, counted against `--mem`) and a scrubbed environment. Below `/var/lib/m5-jobs`
+  the job sees only its own work directory; a work directory that is group-writable or open to
+  others (anything looser than `0750`) is refused at submit and at start.
 - The unit uses `RemainAfterExit=yes`: when your program exits 0 the daemon stops the unit (which
   also ends any process it left behind) and marks the job `done`. A non-zero exit, an OOM kill or
   the runtime limit marks it `failed` with systemd's result.
@@ -103,7 +105,16 @@ jobs that were running are marked `failed (host_reboot)` and never rerun automat
   time in milliseconds. Expired entries are ignored. Any other shape (no or another `schema`, a
   missing, non-numeric or non-finite `expires_at_ms`, a bad budget, an unreadable file) counts as
   an unknown cold start and nothing starts (`gateway_start_unknown`).
-- **Window holds.** `window_hold(ttl, allow_running)` (root and `gille-gateway`): with
+- **Ledger (`m5-jobs-ledger/v1`).** `/run/m5-jobs/public/ledger.json`, replaced atomically about
+  every tick: `generated_at` (Unix seconds), `boot_id`, `jobs_max_bytes`, `global_slots`,
+  `slice` (`memory_max`, `anon_shmem`, `populated`), `running`, `queue`, `holds`, `blocked`
+  (why the head waits) and `next` (the id that starts next). Every entry in `running` holds its
+  `mem_bytes` reservation: jobs in `starting`, `running` or `cancelling`, and `kind: "lease"`
+  entries in `granted`, even while the slice is momentarily empty between krutrok steps. The
+  gateway (PR 2) therefore sums `mem_bytes` over **all** of `running`, treats a non-empty `running`
+  as "jobs active" whatever `slice.populated` says, and treats a missing, stale (> 30 s) or
+  malformed ledger as unknown (fail closed).
+- **Window holds.** `window_hold(ttl, allow_running)` (root and `gille-gateway`, at most 16 active): with
   `allow_running=false` it is refused while any job or lease is active; with `true` (used by
   `m5-host-guard lift`) running jobs continue but nothing new starts.
 - **krutrok (PR 3).** The root dispatcher takes a slot lease per render

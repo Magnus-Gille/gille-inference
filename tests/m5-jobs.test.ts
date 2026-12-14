@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -53,13 +53,13 @@ case $1 in
   show) if [ -f '${units}'/"$unit" ]; then cat '${units}'/"$unit"; else printf 'LoadState=not-found\\nActiveState=inactive\\nResult=success\\nInvocationID=\\n'; fi ;;
   # Like PID 1: a stopped transient unit that did not fail is unloaded at once (CollectMode=inactive).
   stop) [ -f '${units}'/"$unit" ] && ! grep -q '^ActiveState=failed' '${units}'/"$unit" && rm -f '${units}'/"$unit"
-        for d in $(find '${cg}' -type d -name "$unit"); do echo 'populated 0' > "$d/cgroup.events"; done ;;
+        for d in $(find '${cg}' -type d -name "$unit"); do rm -rf "$d"; done ;;  # PID 1 removes the empty cgroup
   reset-failed) rm -f '${units}'/"$unit" ;;
 esac
 echo "$*" >> '${dir}/systemctl.log'
 `, 0o755);
   put(join(dir, "bin/setfacl"), `#!/bin/bash\necho "$*" >> '${dir}/setfacl.log'\n`, 0o755);
-  put(join(dir, "bin/journalctl"), `#!/bin/bash\necho "$*" >> '${dir}/journalctl.log'\nif [ -f '${dir}/big-log' ]; then head -c 50000000 /dev/zero | tr '\\0' '\\377'; exit 0; fi\nprintf 'hello from the job\\nsecond line\\n'\n`, 0o755);
+  put(join(dir, "bin/journalctl"), `#!/bin/bash\necho "$*" >> '${dir}/journalctl.log'\nif [ -f '${dir}/big-log' ]; then head -c 50000000 /dev/zero | tr '\\0' '\\377'; exit 0; fi\nif [ -f '${dir}/esc-log' ]; then for i in $(seq 1 1200); do printf '\\033[32m\\303\\245\\303\\244\\303\\266 "rad" %s\\033[0m\\n' "$i"; done; exit 0; fi\nprintf 'hello from the job\\nsecond line\\n'\n`, 0o755);
 }
 
 function unitState(unit: string, active: string, result = "success"): void {
@@ -345,7 +345,8 @@ describe("m5-jobd daemon", () => {
       "PrivateDevices=yes", "NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=tmpfs", "OOMScoreAdjust=1000",
       "TemporaryFileSystem=/run:ro,nosuid,nodev,mode=0755", "RuntimeMaxSec=600", "KillMode=control-group",
       "WorkingDirectory=/var/lib/m5-jobs/work/t", "CapabilityBoundingSet=", "RemainAfterExit=yes", `Group=${ME}`,
-      "TemporaryFileSystem=/var/tmp:ro,mode=0755", `TemporaryFileSystem=/tmp:size=${512 * 1024 * 1024},mode=1777,nosuid,nodev`]) {
+      "TemporaryFileSystem=/var/tmp:ro,mode=0755", "TemporaryFileSystem=/var/lib/m5-jobs:ro,nosuid,nodev,mode=0755",
+      "BindPaths=/var/lib/m5-jobs/work/t", `TemporaryFileSystem=/tmp:size=${512 * 1024 * 1024},mode=1777,nosuid,nodev`]) {
       expect(args).toContain(`--property=${p}`);
     }
     expect(args.some((x) => x.startsWith(`--property=BindReadOnlyPaths=${join(dir, "run/spool", a.out.id, "spec.json")}:/run/m5job-spec.json`))).toBe(true);
@@ -438,10 +439,70 @@ describe("m5-jobd daemon", () => {
     expect(cli("submit", "run", "--mem", "8", "--runtime", "10m").out.error).toBe("queue_full");
   });
 
-  it("refuses a work directory whose parent the project could write", async () => {
+  it("refuses a work directory whose parent the project could write, or that it opened to others", async () => {
     chmodSync(join(root, "var/lib/m5-jobs/work"), 0o777);
     await startDaemon(policy());
     expect(cli("submit", "run", "--mem", "8", "--runtime", "10m").out.error).toBe("workdir_not_trusted");
+    chmodSync(join(root, "var/lib/m5-jobs/work"), 0o755);
+    chmodSync(join(root, "var/lib/m5-jobs/work/t"), 0o755);
+    expect(cli("submit", "run", "--mem", "8", "--runtime", "10m").out.error).toBe("workdir_not_trusted");
+  });
+
+  it("--check-paths fails on a symlinked work directory or command", () => {
+    const pol = policy();
+    delete (pol.projects as any).t.commands.rogue;
+    put(join(dir, "policy.json"), JSON.stringify(pol));
+    const check = () => spawnSync("python3", ["-I", JOBD, "--policy", join(dir, "policy.json"), "--check-paths", "--root", root,
+      "--trusted-uid", String(ME), "--account-map", `tester=${ME}`], { encoding: "utf8" });
+    expect(check().status, check().stdout).toBe(0);
+    rmSync(join(root, "var/lib/m5-jobs/work/t"), { recursive: true });
+    symlinkSync("/tmp", join(root, "var/lib/m5-jobs/work/t"));
+    expect(check().stdout).toContain("FAIL t workdir");
+    rmSync(join(root, "var/lib/m5-jobs/work/t"));
+    mkdirSync(join(root, "var/lib/m5-jobs/work/t"), { mode: 0o750 });
+    rmSync(join(root, "usr/local/lib/m5-jobs/bin/run"));
+    symlinkSync("/bin/sh", join(root, "usr/local/lib/m5-jobs/bin/run"));
+    expect(check().stdout).toContain("FAIL t command run");
+  });
+
+  it("ignores identity fields in a request and caps slow and parallel connections", async () => {
+    await startDaemon(policy());
+    const r = spawnSync("python3", ["-I", "-c", `
+import json, socket, sys, time
+p = sys.argv[1]
+def req(obj):
+    s = socket.socket(socket.AF_UNIX); s.connect(p); s.sendall(json.dumps(obj).encode() + b"\\n")
+    out = b""
+    while not out.endswith(b"\\n"):
+        c = s.recv(65536)
+        if not c: break
+        out += c
+    s.close(); return json.loads(out)
+forged = req({"op": "submit", "command": "run", "mem_gib": 8, "runtime_s": 600, "args": [], "uid": 0, "project": "other", "class": "owner"})
+# Four idle connections are allowed per account; a fifth is closed at once.
+idle = []
+for i in range(4):
+    s = socket.socket(socket.AF_UNIX); s.connect(p); idle.append(s)
+time.sleep(0.2)
+s5 = socket.socket(socket.AF_UNIX); s5.connect(p); s5.settimeout(2)
+try:
+    fifth = s5.recv(10)
+except OSError as e:
+    fifth = b"err"
+# An idle (slowloris) connection is closed after the deadline.
+idle[0].settimeout(5)
+t = time.time()
+gone = idle[0].recv(10)
+print(json.dumps({"forged": forged, "fifth": fifth.decode(), "slow_closed": gone == b"", "slow_after": round(time.time() - t, 1)}))
+`, join(dir, "run/sock/jobd.sock")], { encoding: "utf8" });
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout);
+    expect(out.forged.ok).toBe(true);
+    expect(out.fifth).toBe("");
+    expect(out.slow_closed).toBe(true);
+    expect(out.slow_after).toBeLessThan(4);
+    const job = JSON.parse(readFileSync(join(dir, "state/state.json"), "utf8")).jobs.find((j: any) => j.id === out.forged.id);
+    expect(job).toMatchObject({ project: "t", class: "project", uid: ME });
   });
 
   it("cancels queued and running jobs", async () => {
@@ -614,7 +675,14 @@ print(json.dumps({"state": j["state"], "keys": sorted(j), "blocked": d.state["bl
     await until(() => /"invocation_id"/.test(readFileSync(join(dir, "state/state.json"), "utf8")), "invocation id");
     put(join(dir, "big-log"), "");
     const r = cli("log", a.out.id, "--tail", "1000");
+    expect(r.code, r.text.slice(0, 300)).toBe(0);
     expect(r.text.length).toBeLessThan(200 * 1024);
+    rmSync(join(dir, "big-log"));
+    // Colour codes and Swedish letters grow under JSON escaping: the newest lines that fit come back.
+    put(join(dir, "esc-log"), "");
+    const e = cli("log", a.out.id, "--tail", "1000");
+    expect(e.code, e.text.slice(0, 300)).toBe(0);
+    expect(e.text).toContain("åäö \"rad\" 1200");
     expect(daemon!.exitCode).toBeNull(); // still alive
     expect(cli("queue", "--json").out.ok).toBe(true);
   });
@@ -633,6 +701,9 @@ print(json.dumps({"state": j["state"], "keys": sorted(j), "blocked": d.state["bl
     expect(cli("submit", "run", "--mem", "8", "--runtime", "10m").out.error).toBe("forbidden");
     expect(cli("lease-enqueue", "krrender", "--mem", "8").out.error).toBe("forbidden");
     expect(cli("release-hold", h.out.id).code).toBe(0);
+    // Holds are capped (a window client cannot grow the ledger without bound).
+    for (let i = 0; i < 16; i++) expect(cli("hold", "--ttl", "60", "--allow-running").code).toBe(0);
+    expect(cli("hold", "--ttl", "60", "--allow-running").out.error).toBe("too_many_holds");
   });
 });
 

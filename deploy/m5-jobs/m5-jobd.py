@@ -65,6 +65,7 @@ JOB_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}
 ACTIVE_JOB_STATES = ("starting", "running", "cancelling")
 LIVE_UNIT_STATES = ("active", "activating", "reloading", "deactivating")
 STOP_RETRY_S = 30
+HOLDS_MAX = 16
 EXEC_HELPER = "/usr/local/libexec/m5-jobs/m5job-exec.py"
 SPEC_IN_JOB = "/run/m5job-spec.json"
 JOB_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -368,8 +369,22 @@ class Host:
         return smax, used, populated(ev)
 
     def unit_populated(self, rel):
-        ev = self.cg_read(rel, "cgroup.events")
-        return bool(populated(ev))
+        """True/False for a cgroup below m5jobs.slice, None when unknown. A missing cgroup directory
+        (PID 1 removes it once a unit has stopped and emptied) is False only while the slice itself
+        reads fine; any other error or a malformed file is None (callers keep the slot)."""
+        path = "%s/%s/cgroup.events" % (self.cg, rel)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return False if populated(self.cg_read("m5jobs.slice", "cgroup.events")) is not None else None
+        except OSError:
+            return None
+        try:
+            return populated(os.read(fd, 64 * 1024).decode("utf-8", "replace"))
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
 
     def gateway_start_leases(self, now):
         """(bytes held by live gateway cold-start leases, any unknown budget). Absent file = none."""
@@ -428,24 +443,28 @@ class Host:
             pr = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
         except OSError:
             return 127, b""
-        buf, total, end = b"", 0, time.monotonic() + timeout
+        buf, total, end, capped = b"", 0, time.monotonic() + timeout, False
         try:
             os.set_blocking(pr.stdout.fileno(), False)
-            sel = selectors.DefaultSelector()
-            sel.register(pr.stdout, selectors.EVENT_READ)
-            while total < read_max:
-                left = end - time.monotonic()
-                if left <= 0 or not sel.select(left):
-                    break
-                try:
-                    chunk = os.read(pr.stdout.fileno(), 64 * 1024)
-                except BlockingIOError:
-                    continue
-                if not chunk:
-                    break
-                total += len(chunk)
-                buf = (buf + chunk)[-keep:]
-            sel.close()
+            with selectors.DefaultSelector() as sel:
+                sel.register(pr.stdout, selectors.EVENT_READ)
+                while True:
+                    if total >= read_max:
+                        capped = True  # enough read: what we keep is the newest `keep` bytes so far
+                        break
+                    left = end - time.monotonic()
+                    if left <= 0 or not sel.select(left):
+                        break
+                    try:
+                        chunk = os.read(pr.stdout.fileno(), 64 * 1024)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    buf = (buf + chunk)[-keep:]
+        except OSError:
+            pass
         finally:
             if pr.poll() is None:
                 pr.kill()
@@ -454,7 +473,9 @@ class Host:
                 rc = pr.wait(timeout=1)
             except subprocess.TimeoutExpired:
                 rc = 124
-        return rc, buf
+        if total > keep and b"\n" in buf:
+            buf = buf.split(b"\n", 1)[1]  # drop the partial oldest line
+        return (0 if capped else rc), buf
 
     def unit_show(self, unit):
         rc, out, _ = self.run([self.systemctl, "show", "--property=LoadState,ActiveState,SubState,Result,InvocationID,ExecMainStatus",
@@ -494,6 +515,8 @@ class Host:
             elif leaf_kind == "dir":
                 if not stat.S_ISDIR(st.st_mode) or (leaf_uid is not None and st.st_uid != leaf_uid):
                     return "workdir not a directory owned by the project account"
+                if st.st_mode & 0o027:
+                    return "workdir is group-writable or open to others (want 0750 or tighter)"
             else:
                 if not stat.S_ISREG(st.st_mode) or st.st_uid != self.trusted_uid or st.st_mode & 0o022 \
                         or not st.st_mode & 0o111:
@@ -684,7 +707,7 @@ class Daemon:
     # ------------------------------------------------------------ reconcile
 
     def reconcile(self, now):
-        changed = self.drop_policy_orphans(now)
+        changed = False
         for j in self.state["jobs"]:
             if j["state"] == "starting":
                 # Saved as `starting` just before systemd-run; seen here, the daemon stopped mid-launch.
@@ -699,6 +722,9 @@ class Daemon:
                 else:
                     j["state"] = "running"
                 changed = True
+        # After the `starting` recovery, so a job put back to `queued` is checked against the policy too.
+        changed = self.drop_policy_orphans(now) or changed
+        for j in self.state["jobs"]:
             if j["state"] not in ("running", "cancelling"):
                 continue
             props = self.host.unit_show(j["unit"])
@@ -714,8 +740,14 @@ class Daemon:
                 # transient unit that went inactive would be unloaded at once and lose its result).
                 # Stop it so KillMode=control-group reaps any leftover process; then it is done.
                 if not j.get("clean_exit"):
+                    if props.get("ExecMainStatus", "") != "0":
+                        continue  # not a clean exit after all; systemd marks such a unit failed
                     j["clean_exit"] = True
-                    j["exit_status"] = props.get("ExecMainStatus", "")
+                    try:
+                        self.save_state()  # on disk before the stop unloads the unit
+                    except OSError:
+                        j.pop("clean_exit", None)
+                        continue
                     changed = True
                 if now - j.get("stop_sent_at", 0) >= STOP_RETRY_S:
                     self.host.run([self.host.systemctl, "stop", "--no-block", "--", j["unit"]])
@@ -873,12 +905,18 @@ class Daemon:
         if why is not None:
             return rollback("fence:" + why)
         # Persist before acting: a restart then finds `starting`/`granted`, never a stale `queued`.
+        prev = (self.state["seq"], self.state["last_start_seq"].get(cand["project"]))
+        self.state["last_start_seq"][cand["project"]] = self.next_seq()
+        self.state["blocked"] = None
         try:
             self.save_state()
         except OSError:
+            self.state["seq"] = prev[0]
+            if prev[1] is None:
+                self.state["last_start_seq"].pop(cand["project"], None)
+            else:
+                self.state["last_start_seq"][cand["project"]] = prev[1]
             return rollback("state_unwritable")
-        self.state["last_start_seq"][cand["project"]] = self.next_seq()
-        self.state["blocked"] = None
         if is_lease:
             log("lease %s %s granted (%d GiB)" % (cand["project"], cand["id"], cand["mem_bytes"] // GIB))
             return True
@@ -886,7 +924,12 @@ class Daemon:
         return True
 
     def launch(self, job, now):
-        p = self.pol["projects"][job["project"]]  # drop_policy_orphans ran this tick: the project exists
+        why = self.job_policy_problem(job)
+        if why:
+            job.update(state="failed", result="policy_changed", ended_at=now)
+            log("job %s %s not started: %s" % (job["project"], job["id"], why))
+            return
+        p = self.pol["projects"][job["project"]]
         job.setdefault("unit", "m5job-%s-%s.service" % (job["project"], job["id"]))
         job.setdefault("deadline", now + job["runtime_s"])
         # The command and paths come from the current policy and are checked again now, not at submit.
@@ -923,6 +966,8 @@ class Daemon:
         mem = job["mem_bytes"]
         props = [
             "Type=exec", "RemainAfterExit=yes", "User=" + p["account"], "Group=%d" % gid,
+            # Only its own work directory exists below /var/lib/m5-jobs (no sibling projects, no state).
+            "TemporaryFileSystem=/var/lib/m5-jobs:ro,nosuid,nodev,mode=0755", "BindPaths=" + p["workdir"],
             "WorkingDirectory=" + p["workdir"], "ReadWritePaths=" + p["workdir"],
             "TemporaryFileSystem=/run:ro,nosuid,nodev,mode=0755",
             "BindReadOnlyPaths=%s:%s" % (spec_path, SPEC_IN_JOB),
@@ -1085,8 +1130,13 @@ class Daemon:
                                       "_SYSTEMD_INVOCATION_ID=" + inv, "_SYSTEMD_UNIT=" + j["unit"]], LOG_MAX, timeout=1.5)
         if rc != 0:
             return {"ok": False, "error": "journal_unavailable"}
-        data = raw.decode("utf-8", "ignore")
-        return {"ok": True, "lines": data.splitlines()[-n:]}
+        lines = raw.decode("utf-8", "ignore").splitlines()[-n:]
+        # JSON escaping can grow text up to 6x (control characters): keep the newest lines that fit a frame.
+        size = sum(len(json.dumps(x)) + 2 for x in lines) + 64
+        while lines and size > FRAME_MAX - 1024:
+            size -= len(json.dumps(lines[0])) + 2
+            lines.pop(0)
+        return {"ok": True, "lines": lines}
 
     def op_lease_enqueue(self, uid, req, now):
         if uid != self.privileged_uid:
@@ -1111,7 +1161,7 @@ class Daemon:
                     self.state["leases"].remove(old)  # a dead dispatcher run's request
                 continue
             # The same dispatcher run asks again: a leftover from an early exit is replaced when idle.
-            if old["state"] == "granted" and self.host.unit_populated("m5jobs.slice/m5jobs-%s.slice" % name):
+            if old["state"] == "granted" and self.host.unit_populated("m5jobs.slice/m5jobs-%s.slice" % name) is not False:
                 return {"ok": False, "error": "lease_busy", "id": old["id"]}
             self.state["leases"].remove(old)
         lease = {"lease": True, "id": uuid7(), "project": name, "class": "project", "unit": lp["unit"],
@@ -1140,7 +1190,7 @@ class Daemon:
         l, err = self.find_lease(uid, req)
         if err:
             return err
-        if l["state"] == "granted" and self.host.unit_populated("m5jobs.slice/m5jobs-%s.slice" % l["project"]):
+        if l["state"] == "granted" and self.host.unit_populated("m5jobs.slice/m5jobs-%s.slice" % l["project"]) is not False:
             return {"ok": False, "error": "slice_still_populated"}
         self.state["leases"].remove(l)
         self.dirty = True
@@ -1154,6 +1204,9 @@ class Daemon:
         if isinstance(ttl, bool) or not isinstance(ttl, int) or not (10 <= ttl <= self.pol["max_hold_s"]):
             return {"ok": False, "error": "bad_ttl", "max_ttl_s": self.pol["max_hold_s"]}
         allow = req.get("allow_running") is True
+        self.state["holds"] = [h for h in self.state["holds"] if h["expires_at"] > now]
+        if len(self.state["holds"]) >= HOLDS_MAX:
+            return {"ok": False, "error": "too_many_holds", "max": HOLDS_MAX}
         act = active_items(self.state)
         _, _, pop = self.host.slice_memory()
         busy = [{"project": i["project"], "id": i["id"], "mem_bytes": i["mem_bytes"], "deadline": i.get("deadline")}
