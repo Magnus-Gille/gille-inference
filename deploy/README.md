@@ -874,6 +874,42 @@ Owner apply (private operator change; back up the live drop-in first):
    `daemon-reload`. Do NOT use `systemctl revert`: it also deletes the reviewed `/etc` drop-ins.
    Repeat step 3 expecting `MemoryMin=21474836480` (20 GiB).
 
+### Host guard: no model servers outside supervised units (INFER-595)
+
+`deploy/host-guard/install.sh` is the owner-run root step that keeps login sessions from taking
+memory, GPU or tailnet ports away from production. It caps every human login account's
+`user-UID.slice` (MemoryHigh 12G, MemoryMax 16G, no swap), removes human accounts from the
+`render`/`video` groups (GPU memory is charged to no cgroup), and loads an nftables table that
+drops new inbound tailnet traffic except ssh and the gateway (8080), including Docker-published
+ports; an `nftables.service` drop-in re-loads the table in the same job that flushed the ruleset,
+and a 2-minute timer re-loads it if anything else flushed it. A
+`/dev/kfd`/`renderD*` node with any "other" permission bit is narrowed to mode `0660`, group `render`,
+only when llama-swap has the render group; display nodes (`card*`) are only reported. Supervised units (llama-swap, gateway, `claude-rc*`, krutrok render, op tool, envelope
+units) are not in user slices and are unaffected; llama-swap's `OOMScoreAdjust=900` is unchanged.
+
+```bash
+# from the Mac checkout. SHA = the approved full merge commit on main; the bytes come from it,
+# never from the working tree, and nothing runs unless the SHA checks out. Use plan first, then apply.
+f=$(mktemp) && git fetch origin && [[ $SHA =~ ^[0-9a-f]{40}$ ]] \
+  && git merge-base --is-ancestor "$SHA" origin/main && git show "$SHA:deploy/host-guard/install.sh" >"$f" \
+  && ssh m5 't=$(mktemp) && cat >"$t" && sudo bash "$t" plan; rc=$?; rm -f "$t"; exit $rc' <"$f"; rc=$?; rm -f "$f"; (exit $rc)
+sudo m5-host-guard lift 120                     # maintenance window: memory cap off, self-restores
+sudo m5-host-guard rollback                     # remove everything
+```
+
+GPU evaluation envelopes that launch their model with `systemd-run --user` (for example
+`scripts/achilles-glm52-m5.sh`, the INFER-583 canary) lose the GPU groups and sit under the 16G
+login cap after apply. They are blocked until INFER-599 ships a launcher bound to the verified
+exclusive maintenance window and held through cleanup and restoration (AGENTS.md, INFER-563); no
+envelope plan replaces that.
+Apply refuses while a login session holds the GPU. Verify exits 3 ("GPU barrier INCOMPLETE")
+while login processes still carry the render group (log out / restart tmux) or a device stays
+world-accessible.
+
+Another tailnet port needs a merged INFER change first (ADR-010); only then
+`sudo ALLOW_TCP="22 8080 <port>" m5-host-guard apply`. Residual risk: an account with passwordless sudo can still
+escape; other projects' agents must not log in as the owner (INFER-596). Detection: INFER-594.
+
 ### Credential-safe authenticated capability smoke test
 
 Before credential preflight, a repository checkout with Node.js 20+ can inspect local
