@@ -5,7 +5,8 @@
     "claude-rc*.service",
     "cloudflared.service",
     "tailscaled.service",
-    "m5-observe.service"
+    "m5-observe.service",
+    "m5-jobd.service"
   ],
   "heavy_rss_mib": 1024,
   "watched_comms": ["llama-server", "llama-swap", "llama-cli", "llama-bench", "ollama", "vllm", "gufo",

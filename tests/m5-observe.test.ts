@@ -448,7 +448,12 @@ describe("m5-observe collector", () => {
     proc({ pid: 1305, uid: 1010, comm: "python3", argv: ["python3", "eval.py"], rssKiB: 2 * 1024 * 1024, cgroup: "/m5jobs.slice/m5jobs-dronelab.slice/x.slice/m5job-dronelab-019b1c2e-7a3f-7c10-8b2e-4f5a6b7c8d9e.service" });
     // Listed unit name, but in another project's slice: not supervised.
     proc({ pid: 1304, uid: 1010, comm: "python3", argv: ["python3", "eval.py"], rssKiB: 2 * 1024 * 1024, cgroup: "/m5jobs.slice/m5jobs-other.slice/m5job-dronelab-019b1c2e-7a3f-7c10-8b2e-4f5a6b7c8d9e.service" });
+    // A small untracked helper in the slice: reported and alerted whatever its size (it also blocks the queue).
+    proc({ pid: 1306, uid: 1010, comm: "sleep", argv: ["sleep", "1000"], rssKiB: 1024, cgroup: "/m5jobs.slice/m5jobs-dronelab.slice/stray.service" });
     put("/run/m5-jobs/public/ledger.json", ledger(NOW - 5));
+    const first = collect();
+    expect(first.processes.find((p: any) => p.pid === 1306)).toMatchObject({ supervised: false, origin: "m5-job" });
+    expect(first.alerts.some((a: any) => a.kind === "unsupervised_process" && a.text.includes("pid 1306") && a.text.includes("untracked in m5jobs.slice"))).toBe(true);
     let byPid = Object.fromEntries(collect().processes.map((p: any) => [p.pid, p]));
     expect(byPid[1301]).toMatchObject({ supervised: true, origin: "m5-job" });
     expect(byPid[1302]).toMatchObject({ supervised: false, origin: "m5-job" });

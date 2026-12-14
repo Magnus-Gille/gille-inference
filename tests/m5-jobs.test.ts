@@ -54,7 +54,7 @@ case $1 in
   # Like PID 1: a stopped transient unit that did not fail is unloaded at once (CollectMode=inactive).
   stop) [ -f '${units}'/"$unit" ] && ! grep -q '^ActiveState=failed' '${units}'/"$unit" && rm -f '${units}'/"$unit"
         for d in $(find '${cg}' -type d -name "$unit"); do rm -rf "$d"; done ;;  # PID 1 removes the empty cgroup
-  reset-failed) rm -f '${units}'/"$unit" ;;
+  reset-failed) cp '${dir}/state/state.json' '${dir}/state-at-reset.json'; rm -f '${units}'/"$unit" ;;
 esac
 echo "$*" >> '${dir}/systemctl.log'
 `, 0o755);
@@ -380,8 +380,14 @@ describe("m5-jobd daemon", () => {
     cgEvents(`m5jobs.slice/m5jobs-t.slice/${unit}`, 0);
     await until(() => cli("status", a.out.id).out?.job?.state === "failed", "failure");
     expect(cli("status", a.out.id).out.job.result).toBe("oom-kill");
-    expect(readFileSync(join(dir, "systemctl.log"), "utf8")).toContain(`reset-failed -- ${unit}`);
+    await until(() => readFileSync(join(dir, "systemctl.log"), "utf8").includes(`reset-failed -- ${unit}`), "reset-failed");
+    // The outcome was on disk before PID 1's record of it was erased.
+    const atReset = JSON.parse(readFileSync(join(dir, "state-at-reset.json"), "utf8")).jobs.find((j: any) => j.id === a.out.id);
+    expect(atReset).toMatchObject({ state: "failed", result: "oom-kill" });
     expect(existsSync(join(dir, "run/spool", a.out.id))).toBe(false);
+    // A finished job keeps no argv or command path.
+    await until(() => !("argv" in JSON.parse(readFileSync(join(dir, "state/state.json"), "utf8")).jobs.find((j: any) => j.id === a.out.id)), "argv dropped");
+    expect(JSON.parse(readFileSync(join(dir, "state/state.json"), "utf8")).jobs.find((j: any) => j.id === a.out.id).exe).toBeUndefined();
   });
 
   it("keeps the slot while the ended unit's cgroup still has processes", async () => {
@@ -513,6 +519,7 @@ print(json.dumps({"forged": forged, "fifth": fifth.decode(), "slow_closed": gone
     expect(cli("cancel", b.out.id).out.state).toBe("cancelled");
     expect(cli("cancel", a.out.id).out.state).toBe("cancelling");
     await until(() => cli("status", a.out.id).out.job.state === "cancelled", "cancelled");
+    expect(cli("status", a.out.id).out.job.result).toBe("cancelled");
     expect(readFileSync(join(dir, "systemctl.log"), "utf8")).toContain(`stop --no-block -- m5job-t-${a.out.id}.service`);
   });
 

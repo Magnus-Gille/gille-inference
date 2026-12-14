@@ -76,12 +76,18 @@ git --no-replace-objects cat-file blob <sha>:deploy/m5-jobs/install.sh | sudo te
 sudo bash /root/m5-jobs-install.sh install <sha> "$PWD"
 ```
 
+If `m5-observe` is already installed, its `/etc/m5-observe/policy.json` is kept on upgrade: add
+`"m5-jobd.service"` to its `supervised_units` once, or the observer reports the daemon itself as
+unsupervised.
+
 `install` refuses unless the checkout's HEAD is `<sha>` and the running installer is byte-identical
 to the commit's copy; every installed file comes from the commit. It keeps an existing
 `/etc/m5-jobs/policy.json`, creates the work directories for accounts that exist, starts the
 slice and the daemon, and runs `verify`. `verify` re-checks the files, the units (no drop-ins), the
 slice's `memory.max` against the policy, the work-directory and command paths, and that the
-ledger is fresh, readable by the readers and by nobody else. `remove` refuses while a job runs.
+ledger is fresh, readable by the readers and by nobody else. `remove` refuses while a job runs or
+the ledger lists a running job or granted lease, and checks that the daemon and the slice really
+stopped before it deletes anything. Finished jobs keep no argv or command path in `state.json`.
 
 Adding a project: add it to `/etc/m5-jobs/policy.json`, put its command(s) as root-owned `0755`
 files in `/usr/local/lib/m5-jobs/bin/`, re-run `install` (creates the work directory), then

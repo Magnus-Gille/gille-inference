@@ -524,6 +524,16 @@ class Host:
         return None if full else "empty path"
 
 
+def write_all(fd, data):
+    """os.write until every byte is written (a short write must never pass as a complete file)."""
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            raise OSError(errno.EIO, "short write")
+        view = view[n:]
+
+
 def populated(events_text):
     if events_text is None:
         return None
@@ -580,6 +590,7 @@ class Daemon:
         self.last_ledger_text = None
         self.stop = False
         self.kick = False
+        self.after_save = []  # (unit to reset-failed | None, job id whose spool to drop) once saved
 
     # ---------------------------------------------------------------- state
 
@@ -619,7 +630,7 @@ class Daemon:
         data = json.dumps(self.state, sort_keys=True).encode()
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         try:
-            os.write(fd, data)
+            write_all(fd, data)
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -677,7 +688,7 @@ class Daemon:
                 pass
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
             try:
-                os.write(fd, text.encode())
+                write_all(fd, text.encode())
             finally:
                 os.close(fd)
         finally:
@@ -759,6 +770,9 @@ class Daemon:
                     j["stop_sent_at"] = now
                 continue
             gone = props.get("LoadState") == "not-found"
+            if j["state"] == "cancelling" and not gone and act != "failed" and now - j.get("stop_sent_at", 0) >= STOP_RETRY_S:
+                self.host.run([self.host.systemctl, "stop", "--no-block", "--", j["unit"]])
+                j["stop_sent_at"] = now
             if not gone and not j.get("invocation_id") and act == "inactive" and now - j["started_at"] < LAUNCH_GRACE_S:
                 continue  # queued in PID 1, not started yet
             if self.host.unit_populated("m5jobs.slice/m5jobs-%s.slice/%s" % (j["project"], j["unit"])) is not False:
@@ -766,16 +780,16 @@ class Daemon:
             if j.get("clean_exit") and act != "failed":
                 j["state"], j["result"] = "done", "success"
             elif j.get("cancel_requested"):
-                j["state"], j["result"] = "cancelled", props.get("Result") or "cancelled"
+                res = props.get("Result") or ""
+                j["state"], j["result"] = "cancelled", res if res and res != "success" else "cancelled"
             elif act == "failed":
                 j["state"], j["result"] = "failed", props.get("Result") or "failed"
             else:
                 # Inactive or unloaded without a clean exit we saw: stopped from outside.
                 j["state"], j["result"] = "failed", "unit_vanished" if gone else "stopped"
             j["ended_at"] = now
-            if act == "failed":
-                self.host.run([self.host.systemctl, "reset-failed", "--", j["unit"]])
-            self.drop_spool(j["id"])
+            # reset-failed erases PID 1's record of the outcome: only after state.json has it (tick()).
+            self.after_save.append((j["unit"] if act == "failed" else None, j["id"]))
             log("job %s %s ended: %s" % (j["project"], j["id"], j["result"]))
             changed = True
         for l in list(self.state["leases"]):
@@ -802,8 +816,13 @@ class Daemon:
         if len(holds) != len(self.state["holds"]):
             self.state["holds"] = holds
             changed = True
-        # Prune old finished jobs.
+        # Finished jobs keep no argv or command path (never rerun, never shown); prune old ones.
         fin = [j for j in self.state["jobs"] if j["state"] in ("done", "failed", "cancelled")]
+        for j in fin:
+            if "argv" in j or "exe" in j:
+                j.pop("argv", None)
+                j.pop("exe", None)
+                changed = True
         keep_ids = {j["id"] for j in sorted(fin, key=lambda x: x.get("ended_at", 0))[-FINISHED_KEEP:]
                     if now - j.get("ended_at", now) < FINISHED_MAX_AGE_S}
         before = len(self.state["jobs"])
@@ -954,7 +973,7 @@ class Daemon:
                             "LOGNAME": p["account"]}}
             fd = os.open(spec_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400)
             try:
-                os.write(fd, json.dumps(spec).encode())
+                write_all(fd, json.dumps(spec).encode())
             finally:
                 os.close(fd)
             self.host.acl(spec_path, "u:%s:r,m::r" % p["account"])
@@ -1106,10 +1125,10 @@ class Daemon:
         if j["state"] == "queued":
             j.update(state="cancelled", result="cancelled", ended_at=now)
         elif j["state"] in ("running", "starting", "cancelling"):
-            # Idempotent: asking again re-sends the stop (reconcile also re-sends it).
+            # Only recorded here; the stop is sent by the immediate tick after this is saved, so a
+            # crash can never leave a stopped unit that state.json does not know was cancelled.
             j["state"], j["cancel_requested"] = "cancelling", True
-            self.host.run([self.host.systemctl, "stop", "--no-block", "--", j["unit"]])
-            j["stop_sent_at"] = now
+            j.pop("stop_sent_at", None)
         else:
             return {"ok": False, "error": "not_cancellable", "state": j["state"]}
         self.dirty = True
@@ -1238,8 +1257,13 @@ class Daemon:
         changed = self.reconcile(now)
         changed = self.schedule(now) or changed
         if changed or self.dirty:
-            self.save_state()
+            self.save_state()  # raises on failure: after_save is kept and retried next tick
             self.dirty = False
+        for unit, job_id in self.after_save:
+            if unit:
+                self.host.run([self.host.systemctl, "reset-failed", "--", unit])
+            self.drop_spool(job_id)
+        self.after_save = []
         self.write_ledger(now)
 
     def serve(self):

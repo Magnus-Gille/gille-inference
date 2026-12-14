@@ -238,11 +238,20 @@ case $cmd in
     ;;
   verify) stage; verify || die "verify failed" ;;
   remove)
-    if [ "$(awk '/^populated/ {print $2}' "$CG/cgroup.events" 2>/dev/null)" = 1 ]; then
-      die "jobs are still running in m5jobs.slice; cancel them first (m5-job queue / m5-job cancel)"
+    slice_busy() { [ "$(awk '/^populated/ {print $2}' "$CG/cgroup.events" 2>/dev/null)" = 1 ]; }
+    slice_busy && die "jobs are still running in m5jobs.slice; cancel them first (m5-job queue / m5-job cancel)"
+    # A granted lease can sit between krutrok steps with an empty slice: the ledger says so.
+    if [ -f /run/m5-jobs/public/ledger.json ] && ! /usr/bin/python3 -I -c '
+import json, sys
+sys.exit(1 if json.load(open(sys.argv[1])).get("running") else 0)' /run/m5-jobs/public/ledger.json; then
+      die "the ledger lists running jobs or granted leases; wait for them or cancel them first"
     fi
-    systemctl disable --now m5-jobd.service 2>/dev/null || true
-    systemctl stop m5jobs.slice 2>/dev/null || true
+    systemctl disable --now m5-jobd.service
+    ! systemctl is-active --quiet m5-jobd.service || die "m5-jobd did not stop"
+    # Nothing can start now; re-check that nothing started in between.
+    slice_busy && die "a job started while m5-jobd was stopping; it is stopped now, cancel the job and re-run remove"
+    systemctl stop m5jobs.slice
+    ! systemctl is-active --quiet m5jobs.slice || die "m5jobs.slice did not stop"
     rm -f "$UNITS/m5jobs.slice" "$UNITS/m5-jobd.service" "$BIN"
     systemctl daemon-reload
     rm -rf "$LIBEXEC"

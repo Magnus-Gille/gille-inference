@@ -36,7 +36,7 @@ DEFAULT_POLICY = {
     # Processes in these systemd units (fnmatch on the unit name from the cgroup) are supervised.
     "supervised_units": [
         "llama-swap.service", "home-gateway.service", "claude-rc*.service", "cloudflared.service",
-        "tailscaled.service", "m5-observe.service",
+        "tailscaled.service", "m5-observe.service", "m5-jobd.service",
     ],
     # Any process at or above this RSS is reported; outside supervised units it raises an alert.
     "heavy_rss_mib": 1024,
@@ -1015,7 +1015,8 @@ def collect(ctx):
         exe = p.get("exe") or ""  # comm is settable by the process itself; the executable is not
         is_watched = any(n in watched or (n.startswith("python") and "python" in watched) for n in (base, exe) if n)
         keep = (p["rss_mib"] >= pol["heavy_rss_mib"] or is_watched or p.get("listens") or p["gpu"]
-                or (p["origin"] in ("login-session", "tmux") and p["rss_mib"] >= 64))
+                or (p["origin"] in ("login-session", "tmux") and p["rss_mib"] >= 64)
+                or (p["origin"] == "m5-job" and not p["supervised"]))
         if not keep:
             continue
         procs.append(p)
@@ -1028,6 +1029,8 @@ def collect(ctx):
             reasons.append("%s with rss %.0f MiB" % (base, p["rss_mib"]))
         if p["gpu"] and p["origin"] != "system-unit":
             reasons.append("uses the GPU")
+        if p["origin"] == "m5-job":
+            reasons.append("untracked in m5jobs.slice")  # any size: it also blocks the job queue
         if p.get("listens") and p["origin"] not in ("system-unit", "kernel-or-root"):
             reasons.append("listens on " + ", ".join(p["listens"][:4]))
         if reasons:
