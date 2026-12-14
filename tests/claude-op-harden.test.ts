@@ -60,3 +60,221 @@ describe("claude-op harden.sh", () => {
     expect(enable).toBeGreaterThan(verify);
   });
 });
+
+// INFER-591: other projects get their own account and a capped unit; never claude-op's.
+describe("claude-op project-rc.sh", () => {
+  const SCRIPT_P = "deploy/claude-op/project-rc.sh";
+  const p = readFileSync(SCRIPT_P, "utf8");
+  const block = (tag: string) => {
+    const start = p.indexOf(`<<${tag}\n`);
+    expect(start, `heredoc ${tag}`).toBeGreaterThan(0);
+    return p.slice(start, p.indexOf(`\n${tag}\n`, start));
+  };
+  const unit = block("UNIT");
+
+  it("parses as bash", () => {
+    execFileSync("bash", ["-n", SCRIPT_P]);
+  });
+
+  it("rejects names outside the allow-list before touching the host", () => {
+    for (const name of ["../../etc", "other", "op"]) {
+      let out = "";
+      try {
+        execFileSync("bash", [SCRIPT_P, "add", name], { encoding: "utf8", stdio: "pipe" });
+      } catch (err) {
+        out = String((err as { stdout?: string }).stdout ?? "");
+      }
+      expect(out).toContain("is not an approved project");
+    }
+    expect(p.indexOf("not an approved project (see")).toBeLessThan(p.indexOf("sudo -n true"));
+  });
+
+  it("runs under the project's own account, never claude-op", () => {
+    expect(p).toContain("ACCT=claude-$NAME");
+    expect(unit).toContain("User=$ACCT");
+    expect(unit).not.toContain("claude-op/.local");
+    expect(p).toContain('[ "$UID_N" != "$(id -u claude-op)" ]');
+    expect(p).toContain("/home/claude-op)"); // claude-op's home is a protected path for the account
+  });
+
+  it("keeps the hardened Remote Control contract", () => {
+    expect(unit).toContain("ExecStartPre=+$ETC/check-egress.sh");
+    expect(unit).toContain("ProtectProc=invisible");
+    expect(unit).toContain("--settings /etc/claude-op/rc-settings.json");
+    expect(unit).toContain("--permission-mode default");
+    expect(unit).toContain("--spawn worktree");
+    expect(p).toContain('s.get("allowManagedPermissionRulesOnly") is True');
+  });
+
+  it("limits egress to the DNS stub and the public internet", () => {
+    const nft = block("NFT");
+    expect(nft).toContain("meta skuid $UID_N fib daddr type local reject");
+    expect(nft).toContain("meta skuid $UID_N ip daddr { $BLOCKED_V4 } reject");
+    expect(nft).toContain("meta skuid $UID_N meta nfproto ipv6 reject");
+    expect(nft.trimEnd().split("\n").slice(-3)[0]).toContain("meta skuid $UID_N reject");
+    expect(unit).toContain("InaccessiblePaths=-/run/tailscale");
+    expect(unit).toMatch(/IPAddressDeny=127\.0\.0\.0\/8 .*::\/0/);
+    expect(unit).toContain("IPAddressAllow=127.0.0.53 127.0.0.54");
+  });
+
+  it("gives no project loopback TCP, so the backend stays unreachable during firewall reloads", () => {
+    expect(p).not.toContain("LO_PORTS");
+    expect(unit).toContain("SocketBindDeny=any");
+    expect(unit).not.toContain("SocketBindAllow");
+    // cgroup filter independent of nftables: all of 127.0.0.0/8 except the DNS stub.
+    expect(unit).toMatch(/^IPAddressDeny=127\.0\.0\.0\/8 /m);
+    expect(unit).toMatch(/^IPAddressAllow=127\.0\.0\.53 127\.0\.0\.54$/m);
+    expect(unit).toContain("PrivateDevices=yes");
+  });
+
+  it("proves the kernel enforces the cgroup filter and drops new inbound connections on every start", () => {
+    const chk = block("CHK");
+    expect(unit).toContain("ExecStartPre=+$ETC/check-egress.sh unit");
+    expect(chk).toContain("grep -qx '0::/system.slice/$UNIT.service' /proc/self/cgroup");
+    expect(chk).toContain("setpriv --reuid=65534");
+    expect(chk).toContain('*"not permitted"*) ;;');
+    // A dropped SYN (timeout 124) counts only after a control probe to the DNS stub connects.
+    expect(chk).toContain('[ "\\$rc" = 124 ] && systemd-run --scope');
+    expect(chk).toContain('ct state new socket cgroupv2 level 2 "system.slice/$UNIT.service" drop');
+    expect(block("GRD")).toContain("nft list chain inet ${TABLE}_in in");
+  });
+
+  it("re-checks the host policy before every start, not only at install", () => {
+    const policy = block("'POLICY'");
+    expect(policy).toContain('s.get("allowManagedPermissionRulesOnly") is True');
+    expect(policy).toContain('"Bash(sudo *)"');
+    expect(policy).toContain("managed-settings.d");
+    expect(policy).toContain('fail "$d is not root-owned or is group- or other-writable"');
+    expect(block("CHK")).toContain("$ETC/check-policy.sh");
+    expect(unit).toContain("ExecStartPre=+$ETC/check-egress.sh");
+  });
+
+  it("never connects a root tmux client to the project's socket", () => {
+    expect(p).not.toMatch(/sudo (env [^ ]+ )?tmux/);
+    expect(p).toContain('tmux_pid=$(systemctl show -p MainPID --value "$UNIT")');
+    expect(p).toContain('readlink "/proc/$tmux_pid/exe" 2>/dev/null)" = /usr/bin/tmux');
+    const consoleStart = p.indexOf('if [ "$ACTION" = console ]');
+    const consoleBlock = p.slice(consoleStart, p.indexOf("\nfi\n", consoleStart));
+    expect(consoleBlock).toContain("systemd-run --pty");
+    expect(consoleBlock).toContain('--uid="$ACCT"');
+    expect(consoleBlock).toContain("IPAddressDeny=any");
+    expect(consoleBlock).toContain('BindsTo="$UNIT.service"');
+    expect(block("GRD")).toContain('"0::/system.slice/$CONSOLE.service"');
+  });
+
+  it("confines console and login and serializes changes per project", () => {
+    const consoleBlock = p.slice(p.indexOf('if [ "$ACTION" = console ]'), p.indexOf("exec 8>"));
+    expect(consoleBlock).toContain("InaccessiblePaths=-/run/tailscale");
+    const login = p.slice(p.indexOf('if [ "$ACTION" = login ]'));
+    expect(login).toContain('--uid="$ACCT"');
+    expect(login).toContain("InaccessiblePaths=-/run/tailscale");
+    expect(login).toContain("PrivateDevices=yes");
+    expect(login).toContain('"$ETC/claude" auth login');
+    expect(p).not.toMatch(/sudo -u "?\$ACCT"? [^\n]*auth login/);
+    expect(p.indexOf("flock -n 8")).toBeLessThan(p.indexOf('if [ "$ACTION" = remove ]'));
+    expect(p).toContain('check -r "$d" list; check -x "$d" traverse; done');
+  });
+
+  it("pins the accepted claude binary and verifies live rules, not table names", () => {
+    expect(p).toContain('[ "${ACCEPT_CLAUDE_SHA256:-}" = "$CLAUDE_SHA" ]');
+    expect(p).not.toContain("BASE_SHA");
+    expect(block("CHK")).toContain("cannot read the mandatory settings");
+    expect(p).not.toContain('exec sudo systemd-run --pty --wait --collect --quiet --unit="$UNIT-login"');
+    expect(block("CHK")).toContain("$ETC/claude.sha256");
+    expect(unit).toContain("Environment=DISABLE_AUTOUPDATER=1");
+    const guard = block("GRD");
+    expect(guard).toContain("nft list chain inet $TABLE out");
+    expect(guard).not.toContain("nft list table inet");
+    // The timeout path needs the same backend endpoint reachable from outside the cgroup.
+    expect(block("CHK")).toMatch(/systemd-run --scope[\s\S]*dev\/tcp\/127\.0\.0\.1\/\$BACKEND_PORT/);
+    expect(p).toContain('sudo "$ETC/check-egress.sh" login');
+  });
+
+  it("executes only the root-owned binary copy and re-checks isolation on every start", () => {
+    expect(unit).toContain("new-session -d -s rc $ETC/claude remote-control");
+    expect(p).toContain('"$ETC/claude" auth login');
+    expect(p).not.toMatch(/\$HOME_DIR\/\.local\/bin\/claude"? (remote-control|auth)/);
+    const chk = block("CHK");
+    expect(chk).toContain("sha256sum $ETC/claude");
+    expect(chk).toContain("id -nG $ACCT");
+    expect(chk).toContain("getfacl -cp /run/tailscale");
+    expect(chk).toContain("memory.swap.max");
+    expect(p).toContain('ExecStartPre=-$(command -v setfacl) -m u:$ACCT:--- /run/tailscale');
+    expect(block("GRD")).toContain("lost the ACL denying $ACCT");
+  });
+
+  it("records workspace trust without an agent session outside the unit", () => {
+    expect(p).toContain('entry["hasTrustDialogAccepted"] = True');
+    const doc = readFileSync("docs/m5-onbox-remote-control.md", "utf8");
+    expect(doc).not.toMatch(/answer "trust this folder" once/);
+    expect(doc).toContain("project-rc.sh console sagascript");
+  });
+
+  it("caps memory, swap and CPU and makes the unit the first OOM victim", () => {
+    for (const k of ["MemoryMax=$MEM_MAX", "MemoryHigh=$MEM_HIGH", "MemorySwapMax=0", "CPUQuota=$CPU_QUOTA",
+      "CPUWeight=idle", "Nice=19", "OOMScoreAdjust=1000", "PrivateTmp=yes", "TemporaryFileSystem=/dev/shm:size=$SHM"]) {
+      expect(unit).toContain(k);
+    }
+    expect(readFileSync("deploy/systemd/llama-swap-memory.conf", "utf8")).toContain("OOMScoreAdjust=900");
+  });
+
+  it("reserves host memory at start and SIGKILLs the whole unit when memory runs short", () => {
+    expect(block("CHK")).toMatch(/MemAvailable[\s\S]*-ge "\\\$need"/);
+    const guard = block("GRD");
+    expect(guard).toContain('echo 1 > "\\$cg/cgroup.kill"');
+    expect(guard).toContain("/usr/sbin/nft list chain inet $TABLE out");
+    expect(guard).toContain("< /proc/meminfo");
+    // The memory loop never waits on the process/table scans, which run in their own loop.
+    expect(guard).toContain("scan_loop &");
+    expect(guard.indexOf("scan_loop &")).toBeLessThan(guard.lastIndexOf("< /proc/meminfo"));
+    expect(guard).toContain('kill -0 "\\$scan"');
+    expect(p).toContain("OOMScoreAdjust=-1000");
+    expect(unit).toContain("BindsTo=$GUARD.service");
+  });
+
+  it("closes interactive logins for the project account", () => {
+    expect(p).toContain('sudo usermod -L -s /usr/sbin/nologin "$ACCT"');
+    expect(p).toContain("DenyUsers %s");
+    expect(p).toContain("user-$UID_N.slice.d");
+    expect(p).toContain(".ssh/authorized_keys");
+    expect(unit).toContain("NoNewPrivileges=yes");
+    expect(unit).not.toContain("ProcSubset=pid");
+  });
+
+  it("guards from the host network namespace and fails closed on scan errors", () => {
+    expect(block("GUNIT")).not.toContain("PrivateNetwork");
+    const guard = block("GRD");
+    expect(guard).toContain('kill_unit "process scan failed"');
+    expect(guard).toContain("os.pidfd_open(int(name))");
+    expect(guard).toContain("signal.pidfd_send_signal(fd, signal.SIGKILL)");
+    expect(guard.indexOf("os.pidfd_open")).toBeLessThan(guard.indexOf("/proc/{name}/cgroup"));
+  });
+
+  it("remove refuses claude-op and projects it did not install", () => {
+    expect(p).toContain('[ "$NAME" != op ]');
+    expect(p.indexOf('sudo test -d "$ETC" || { echo "ABORT: no installed project')).toBeLessThan(p.indexOf("usermod -L"));
+  });
+
+  it("closes cron and linger and never widens at", () => {
+    expect(p).toContain('echo "$ACCT" | sudo tee -a /etc/cron.deny');
+    expect(p).toContain('action.id == "org.freedesktop.login1.set-self-linger"');
+    expect(p).toMatch(/elif sudo test -e \/etc\/at\.deny; then/);
+  });
+
+  it("stays stopped and disabled on any abort until verification passes", () => {
+    const trapSet = p.indexOf("trap 'echo \"aborting");
+    const firstChange = p.indexOf("sudo tee -a /etc/cron.deny");
+    const verify = p.indexOf('echo "ABORT: verification failed');
+    const enable = p.lastIndexOf('sudo systemctl enable "$UNIT"');
+    const trapClear = p.indexOf("trap - EXIT");
+    expect(trapClear).toBeGreaterThan(p.indexOf('ABORT: $UNIT stopped after verification'));
+    expect(trapSet).toBeGreaterThan(0);
+    expect(trapSet).toBeLessThan(firstChange);
+    expect(enable).toBeGreaterThan(verify);
+    expect(trapClear).toBeGreaterThan(enable);
+  });
+
+  it("leaves harden.sh and the base unit unchanged", () => {
+    expect(src).toContain("if sudo grep -q 'system.slice/claude-rc.service'");
+  });
+});
