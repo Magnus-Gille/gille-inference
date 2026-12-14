@@ -197,7 +197,10 @@ globalThis.VoiceCore = (() => {
 
   /** Prefer on-device Swedish voices, then any Swedish voice, then everything else. */
   function rankVoices(voices) {
-    const score = (v) => (/^sv/i.test(v.lang) ? 2 : 0) + (v.localService ? 1 : 0);
+    // Swedish first; then on-device before cloud (cloud voices send the text off the device);
+    // then the higher-quality voices (Apple "Premium" / "Förbättrad" / "Enhanced", "Natural").
+    const quality = (n) => /premium/i.test(n) ? 2 : (/förbättrad|enhanced|natural|neural/i.test(n) ? 1 : 0);
+    const score = (v) => (/^sv/i.test(v.lang) ? 8 : 0) + (v.localService ? 4 : 0) + quality(String(v.name || ""));
     return voices.slice().sort((a, b) => score(b) - score(a));
   }
 

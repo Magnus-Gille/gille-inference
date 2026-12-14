@@ -128,6 +128,23 @@ describe("voice-core rankVoices", () => {
     ];
     expect(core.rankVoices(voices).map((v) => v.name)).toEqual(["local-sv", "cloud-sv", "local-en"]);
   });
+
+  it("prefers premium and enhanced Swedish voices, but never a cloud voice over an on-device one", () => {
+    const voices = [
+      { name: "Alva", lang: "sv-SE", localService: true },
+      { name: "Microsoft Sofie Online (Natural)", lang: "sv-SE", localService: false },
+      { name: "Klara (Förbättrad)", lang: "sv-SE", localService: true },
+      { name: "Alva (Premium)", lang: "sv-SE", localService: true },
+      { name: "Ava (Premium)", lang: "en-US", localService: true },
+    ];
+    expect(core.rankVoices(voices).map((v) => v.name)).toEqual([
+      "Alva (Premium)",
+      "Klara (Förbättrad)",
+      "Alva",
+      "Microsoft Sofie Online (Natural)",
+      "Ava (Premium)",
+    ]);
+  });
 });
 
 describe("voice-core isHallucination", () => {
