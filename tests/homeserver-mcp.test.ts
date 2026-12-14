@@ -159,6 +159,7 @@ const MAX_BLIND_CONTEXT_ROOTS = 128;
 let openKey = "";
 let scopedKey = "";
 let creditKey = "";
+let grantKey = "";
 
 beforeAll(async () => {
   const dir = mkdtempSync(join(tmpdir(), "hs-mcp-test-"));
@@ -177,6 +178,8 @@ beforeAll(async () => {
   process.env["HOMESERVER_DELEGATION_COST_LOG"] = "on";
   process.env["HOMESERVER_API_KEYS"] = "test-legacy-static-a,test-legacy-static-b";
   delete process.env["HOMESERVER_ADMIN_API_KEYS"];
+  // INFER-574: one grant-only model, reachable only by a key that names it.
+  process.env["HOMESERVER_GRANT_ONLY_MODELS"] = "swarm-grant-model";
 
   const ks = await import("../src/homeserver/keystore.js");
   mintKey = ks.mintKey;
@@ -186,6 +189,7 @@ beforeAll(async () => {
   openKey = mintKey({ alias: "mcp-open", tier: "owner" }, DEFAULTS).plaintextKey;
   scopedKey = mintKey({ alias: "mcp-scoped", tier: "guest", modelAllowList: ["only-this-model"] }, DEFAULTS).plaintextKey;
   creditKey = mintKey({ alias: "mcp-credit", tier: "guest", creditLimit: 100_000 }, DEFAULTS).plaintextKey;
+  grantKey = mintKey({ alias: "mcp-grant", tier: "guest", modelAllowList: ["swarm-grant-model"] }, DEFAULTS).plaintextKey;
 
   const gw = await import("../src/homeserver/gateway.js");
   const handle = await gw.startGateway();
@@ -995,6 +999,32 @@ describe("MCP tools/call ask", () => {
     expect(j.result.isError).toBe(true);
     expect(j.result.content[0]!.text).toMatch(/not permitted/i);
     expect(upstreamHits).toBe(hitsBefore); // no inference ran
+  });
+});
+
+describe("MCP grant-only models (INFER-574)", () => {
+  const call = (name: string, args: unknown, key: string) =>
+    rpc({ jsonrpc: "2.0", id: 574, method: "tools/call", params: { name, arguments: args } }, key);
+  type ToolResult = { result: { content: Array<{ type: string; text: string }>; isError: boolean } };
+
+  it("an open key cannot ask for it or read its status, and nothing reaches the backend", async () => {
+    const hitsBefore = upstreamHits;
+    const ask = (await (await call("ask", { model: "swarm-grant-model", prompt: "hi" }, openKey)).json()) as ToolResult;
+    expect(ask.result.isError).toBe(true);
+    expect(ask.result.content[0]!.text).toMatch(/not permitted/i);
+    const status = (await (await call("model_status", { model: "swarm-grant-model" }, openKey)).json()) as ToolResult;
+    expect(status.result.isError).toBe(true);
+    expect(status.result.content[0]!.text).toMatch(/not available to this key/);
+    expect(upstreamHits).toBe(hitsBefore);
+  });
+
+  it("a key that names it lists it and can ask it", async () => {
+    const listed = (await (await call("list_models", {}, grantKey)).json()) as ToolResult;
+    expect(listed.result.content[0]!.text).toContain("swarm-grant-model");
+    const hitsBefore = upstreamHits;
+    const ask = (await (await call("ask", { model: "swarm-grant-model", prompt: "hi" }, grantKey)).json()) as ToolResult;
+    expect(ask.result.isError).toBe(false);
+    expect(upstreamHits).toBe(hitsBefore + 1);
   });
 });
 

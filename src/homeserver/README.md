@@ -1568,7 +1568,8 @@ that does not name it in its own model allow-list:
 
 - It is absent from `GET /v1/models` and `/models`.
 - It is never picked when a request names no model.
-- It is never chosen by delegation.
+- It is never chosen by delegation (`/delegate` naming it escalates; a granted caller calls chat
+  or MCP `ask` directly).
 - MCP `ask`, `tokenize` and `model_status` refuse it, and `list_models` omits it.
 - An explicit chat request returns `403 model_not_allowed`.
 
@@ -1584,3 +1585,7 @@ attested_at}`, with no host paths. Other models publish no release metadata. The
 directory must be root-owned, not group- or world-writable, not a symlink, and at most 4 KiB.
 Anything else means no `attestation` field. A caller that must run against one exact build can
 compare these fields instead of probing the backend.
+The gateway unit must be able to read `/etc/gille-inference/attestations` (no
+`InaccessiblePaths=`/`ProtectSystem` rule hiding it); otherwise the field silently never appears.
+Deploy this gateway, with the id in `HOMESERVER_GRANT_ONLY_MODELS`, before the roster run: the
+roster runner refuses unless the running gateway answers `403 model_not_allowed` for the id.
