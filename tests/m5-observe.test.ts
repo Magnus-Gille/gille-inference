@@ -283,5 +283,26 @@ describe("m5-observe collector", () => {
     expect(snap.tmux_servers.map((t: any) => t.pid)).toEqual([993]);
     expect(snap.user_units.some((u: any) => u.unit.includes("REDACTED"))).toBe(true);
   });
+
+  it("round 7: prefixed credentials in basenames, no-operand options, empty policy, torn log", () => {
+    proc({ pid: 995, uid: 1000, comm: "node", argv: ["node", `/srv/worker-${HF}.js`], rssKiB: 2 * 1024 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    proc({ pid: 996, uid: 1000, comm: "llama-server", argv: ["llama-server", "-m", `/m/x-${HF}.gguf`, "--embedding", "-c", "8192", "--port", "8097"], rssKiB: 300 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    put("/var/spool/cron/crontabs/root", `0 1 * * * /usr/local/bin/job-${HF}.sh\n`);
+    const first = collect();
+    expect(JSON.stringify(first)).not.toContain(HF);
+    expect(readFileSync(join(out, "snapshot.txt"), "utf8")).not.toContain(HF);
+    const byPid = Object.fromEntries(first.processes.map((p: any) => [p.pid, p]));
+    expect(byPid[995].cmd.script).toBeNull();
+    expect(byPid[996].cmd.flags).toEqual({ "-c": 8192, "--port": 8097 });
+    // An interrupted append leaves a partial record: the next run drops it instead of appending to it.
+    const log = join(out, "alerts.jsonl");
+    writeFileSync(log, readFileSync(log, "utf8") + '{"event":"rai');
+    proc({ pid: 997, uid: 1000, comm: "python3", argv: ["python3", "z.py"], rssKiB: 3 * 1024 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    collect();
+    for (const line of readFileSync(log, "utf8").trim().split("\n")) expect(() => JSON.parse(line)).not.toThrow();
+    // An existing but empty policy is an error, not "use defaults".
+    put("/etc/m5-observe/policy.json", "");
+    expect(collect().alerts.find((a: any) => a.key === "policy-error").text).toContain("empty");
+  });
 });
 
