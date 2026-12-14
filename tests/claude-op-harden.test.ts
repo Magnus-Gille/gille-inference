@@ -169,7 +169,7 @@ describe("claude-op project-rc.sh", () => {
     expect(login).toContain('--uid="$ACCT"');
     expect(login).toContain("InaccessiblePaths=-/run/tailscale");
     expect(login).toContain("PrivateDevices=yes");
-    expect(login).toContain('"$HOME_DIR/.local/bin/claude" auth login');
+    expect(login).toContain('"$ETC/claude" auth login');
     expect(p).not.toMatch(/sudo -u "?\$ACCT"? [^\n]*auth login/);
     expect(p.indexOf("flock -n 8")).toBeLessThan(p.indexOf('if [ "$ACTION" = remove ]'));
     expect(p).toContain('check -r "$d" list; check -x "$d" traverse; done');
