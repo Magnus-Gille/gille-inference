@@ -52,10 +52,30 @@ export function grantOnlyListed(envValue: string | undefined, key: string): bool
   return (envValue ?? "").split(",").map((s) => s.trim()).includes(key);
 }
 
+/** The value systemd's EnvironmentFile= ends up with: the last assignment wins. */
+export function lastEnvValue(text: string, key: string): string | undefined {
+  let value: string | undefined;
+  for (const line of text.split("\n")) {
+    const m = new RegExp(`^\\s*(?:export\\s+)?${key}=(.*)$`).exec(line);
+    if (m !== null) value = m[1]!.trim().replace(/^(['"])(.*)\1$/, "$2");
+  }
+  return value;
+}
+
+/**
+ * The live gateway, not a file, decides who sees a grant-only model: a key that does not name the
+ * model (the runner's admin key names none) must get 403 model_not_allowed for it. A gateway
+ * without grant-only support, or one not restarted with the env, answers anything else.
+ */
+export function grantOnlyEnforced(status: number, body: unknown): boolean {
+  const code = (body as { error?: { code?: unknown } } | null)?.error?.code;
+  return status === 403 && code === "model_not_allowed";
+}
+
 export const ROSTER_LIMITS = {
   /** Same floor as gate B and the canary: at least 8 GiB usable host memory before and after. */
   minUsableBytes: 8 * 1024 ** 3,
-  minWindowSeconds: 1500,
+  minWindowSeconds: 1560,
   maxWindowSeconds: 3600,
   /** Drain before the change, end margin, and time kept for rollback and restoration. */
   drainSeconds: 60,
@@ -63,14 +83,15 @@ export const ROSTER_LIMITS = {
   /**
    * Worst case of every bounded step after the change starts: install 90 s + restart 90 s + listed
    * 60 s + warm-up 180 s, a full rollback (install, restart, listed: 240 s), unload 75 s, roster read
-   * 10 s, restore 300 s, residency and host checks ~45 s ≈ 1,090 s. The runner starts the change only
+   * 10 s, restore 300 s, residency and host checks (two rounds of up to 4 × 10 s) and poll overshoot
+   * ≈ 1,170 s, rounded up to 1,250 s. The runner starts the change only
    * when at least this much of the child's deadline is left, so restoration finishes inside the TTL.
    */
-  mutationBudgetSeconds: 1100,
+  mutationBudgetSeconds: 1250,
   /** The child is told to stop this long before the server TTL (it never cuts a transaction). */
   abortBeforeExpirySeconds: 60,
   /** TTL floor: drain + mutation budget + abort margin. */
-  minWorkSeconds: 1260,
+  minWorkSeconds: 1380,
   /** Hard upper bound for a config's maxServed. */
   maxServedCeiling: 30,
 } as const;
@@ -176,7 +197,7 @@ export function rosterWindowTtlSeconds(nowMs: number, windowEndMs: number, windo
   const reserve = ROSTER_LIMITS.drainSeconds + ROSTER_LIMITS.endMarginSeconds;
   const ttl = Math.min(Math.floor((windowEndMs - nowMs) / 1000) - reserve, windowSeconds - reserve);
   if (!Number.isFinite(ttl) || ttl < ROSTER_LIMITS.minWorkSeconds) {
-    throw new Error("less than 20 minutes of the approved roster window remain; not starting");
+    throw new Error("less than 23 minutes of the approved roster window remain; not starting");
   }
   return ttl;
 }

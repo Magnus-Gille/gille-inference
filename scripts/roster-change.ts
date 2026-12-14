@@ -42,7 +42,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  accessSync, constants, createReadStream, lstatSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync,
+  accessSync, constants, createReadStream, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -71,7 +71,9 @@ import { hostAnomaly, type GuardBaseline } from "../src/homeserver/release-canar
 import {
   artifactPaths,
   attestationFor,
+  grantOnlyEnforced,
   grantOnlyListed,
+  lastEnvValue,
   parseRosterConfig,
   renderRosterSummary,
   residencyMatches,
@@ -169,7 +171,7 @@ function readInputs(args: string[]): Inputs {
     config,
     configSha256: createHash("sha256").update(text).digest("hex"),
     spec,
-    grantOnlyListed: grantOnlyListed(envFileValue(envText, "HOMESERVER_GRANT_ONLY_MODELS") ?? undefined, spec.key),
+    grantOnlyListed: grantOnlyListed(lastEnvValue(envText, "HOMESERVER_GRANT_ONLY_MODELS"), spec.key),
     specSha256: createHash("sha256").update(specText).digest("hex"),
     gatewayOrigin: gatewayOriginFromEnv(envText),
     gpuPci: envFileValue(envText, "HOMESERVER_GPU_SERVING_PCI_ADDRESS") ?? null,
@@ -315,6 +317,30 @@ async function restoreModel(model: string, fetchImpl: typeof fetch): Promise<voi
   if (!res.ok) throw new Error(`reloading ${model} returned HTTP ${res.status}`);
 }
 
+/**
+ * One admitted gateway request (INFER-574): the admin key names no model, so a gateway that enforces
+ * grant-only answers 403 model_not_allowed before credits, quota or admission. Anything else (an
+ * older gateway, or one not restarted with the env) means the model would be open to every key.
+ */
+async function probeGrantOnly(gatewayOrigin: string, apiKey: string, model: string, fetchImpl: typeof fetch): Promise<boolean> {
+  try {
+    const res = await fetchImpl(`${gatewayOrigin}/v1/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ model, messages: [{ role: "user", content: "." }], max_tokens: 1 }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const body: unknown = await res.json().catch(() => null);
+    return grantOnlyEnforced(res.status, body);
+  } catch {
+    return false;
+  }
+}
+
+function removeAttestation(key: string): void {
+  rmSync(join(ATTESTATION_DIR, `${key}.json`), { force: true });
+}
+
 /** Atomic, root-owned 0644 file in a root-owned 0755 directory. */
 function writeAttestation(key: string, body: string): void {
   mkdirSync(ATTESTATION_DIR, { recursive: true, mode: 0o755 });
@@ -382,11 +408,18 @@ async function main(): Promise<void> {
   if (args.includes("--dry-run")) {
     const { problems, facts } = await staticProblems(inputs);
     let keyCheck: KeyCheck | null = null;
+    let grantOnlyLive: boolean | null = null;
     if (args.includes("--check-key")) {
-      keyCheck = await checkKey(inputs.gatewayOrigin, readMaintenanceKey(process.env), boundFetch([inputs.gatewayOrigin]));
+      const key = readMaintenanceKey(process.env);
+      keyCheck = await checkKey(inputs.gatewayOrigin, key, boundFetch([inputs.gatewayOrigin]));
       problems.push(...keyCheckProblems(keyCheck));
+      if (config.grantOnly) {
+        grantOnlyLive = await probeGrantOnly(inputs.gatewayOrigin, key, spec.key, boundFetch([inputs.gatewayOrigin]));
+        if (!grantOnlyLive) problems.push(`the running gateway does not refuse ${spec.key} to keys that do not name it (deploy and restart the grant-only gateway first)`);
+      }
     }
-    console.log(JSON.stringify({ dryRun: true, backendRequests: 0, gatewayRequests: keyCheck === null ? 0 : 1, ready: problems.length === 0, problems, keyCheck, ...facts }, null, 2));
+    const gatewayRequests = keyCheck === null ? 0 : config.grantOnly ? 2 : 1;
+    console.log(JSON.stringify({ dryRun: true, backendRequests: 0, gatewayRequests, ready: problems.length === 0, problems, keyCheck, grantOnlyLive, ...facts }, null, 2));
     if (problems.length > 0) process.exitCode = 1;
     return;
   }
@@ -410,6 +443,9 @@ async function main(): Promise<void> {
     ttlSeconds = rosterWindowTtlSeconds(Date.now(), windowEnd, config.windowSeconds);
   } catch (err) {
     pre.problems.push(errorText(err));
+  }
+  if (config.grantOnly && pre.problems.length === 0 && !(await probeGrantOnly(inputs.gatewayOrigin, apiKey, spec.key, fetchImpl))) {
+    pre.problems.push(`the running gateway does not refuse ${spec.key} to keys that do not name it`);
   }
   if (pre.problems.length > 0) {
     const inactive = await windowInactive(inputs.gatewayOrigin, apiKey, fetchImpl);
@@ -479,6 +515,8 @@ async function main(): Promise<void> {
     // From here on residency must be proven again after restoration.
     residencyRead = false;
     residency = [];
+    // An old attestation must never describe a new (or rolled-back) entry: none until it matches.
+    removeAttestation(spec.key);
     try {
       const result = await promoteTransactionally(spec, { replace: config.action === "replace", restartCommand: RESTART, maxServed: config.maxServed });
       promoted = result.unchanged !== true;
@@ -494,6 +532,15 @@ async function main(): Promise<void> {
       log(`promotion failed${rolledBack ? " and rolled back" : ""}: ${promoteError}`);
     }
     if (anomaly !== null) throw new Error(`stopping before touching llama-swap again: ${anomaly}`);
+    if (promoteOk) {
+      // The attestation describes the roster entry, which now matches the reviewed spec.
+      try {
+        writeAttestation(spec.key, `${JSON.stringify(attestationFor({ spec, config, specSha256: inputs.specSha256, at: new Date() }), null, 2)}\n`);
+        attestationWritten = true;
+      } catch (err) {
+        log(`attestation not written: ${errorText(err)}`);
+      }
+    }
     await checkHost();
     if (recoveryNeeded) throw new Error("an interrupted promotion left its recovery record; not touching llama-swap further");
     residencyRead = false;
@@ -507,10 +554,6 @@ async function main(): Promise<void> {
     residencyRead = true;
     log(residency.length === 0 ? `residency restored (${target ?? "nothing loaded"})` : `residency NOT restored: ${residency.join("; ")}`);
     await checkHost();
-    if (promoted && residency.length === 0 && anomaly === null) {
-      writeAttestation(spec.key, `${JSON.stringify(attestationFor({ spec, config, specSha256: inputs.specSha256, at: new Date() }), null, 2)}\n`);
-      attestationWritten = true;
-    }
     return promoteError === null && residency.length === 0 && anomaly === null ? 0 : 1;
   };
 

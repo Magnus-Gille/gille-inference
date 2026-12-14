@@ -8,6 +8,12 @@
   `scripts/promote-manual.ts`
 - **Config:** `deploy/roster/current.json` (reviewed in a PR; one change at a time)
 
+## Order for a grant-only model (INFER-574)
+
+The gateway with grant-only support (PR #608) must be deployed and restarted with the key in
+`HOMESERVER_GRANT_ONLY_MODELS` **before** the roster run; the dry run refuses otherwise. The
+gateway must be able to read `/etc/gille-inference/attestations` (no `InaccessiblePaths` over it).
+
 ## What it does
 
 Adds one llama.cpp chat entry to the llama-swap roster, or replaces one, without breaking the
@@ -32,13 +38,16 @@ Inside the unit the runner:
 0. Re-checks everything the dry run checked, itself and as root: the GGUF hash, the runtime's
    `--version`, that no directory on the way to an artifact is group- or world-writable, that the
    gateway's own `gateway.env` lists the key in `HOMESERVER_GRANT_ONLY_MODELS` when the config says
-   `grantOnly: true`, and that the listeners on the gateway port and 8091 belong to home-gateway and
+   `grantOnly: true` (last assignment, as systemd reads it), that the **running** gateway answers
+   403 `model_not_allowed` for the key to the runner's own admin key (which names no model; one
+   admitted gateway request, also in the dry run), and that the listeners on the gateway port and 8091 belong to home-gateway and
    llama-swap.
-1. Opens the exclusive maintenance window (config: 25–60 minutes; the TTL ends 3 minutes before
+1. Opens the exclusive maintenance window (config: 26–60 minutes; the TTL ends 3 minutes before
    the approved end, after the GGUF hash) and drains for at most 60 s.
 2. Refuses, without changing anything, unless at most one model was ready and `/running`
    matches the window's evidence.
-3. Starts the change only if at least 1,100 s of the window are left (the worst case of every
+3. Removes any old attestation for the key, then starts the change only if at least 1,250 s of
+   the window are left (the worst case of every
    bounded step that follows: each command has a 90 s limit, warm-up 180 s, restore 300 s).
    Runs promote-manual's transaction under its lock and recovery record: backup → apply → read
    back → `systemctl restart llama-swap` → listed → warm-up. Any failure restores the backup and
@@ -48,12 +57,14 @@ Inside the unit the runner:
    llama-swap's residency is exactly that model, ready.
 5. Checks oom_kill and the guarded units (home-gateway, cloudflared, claude-rc unchanged;
    llama-swap active).
-6. Writes `/etc/gille-inference/attestations/<key>.json`. The file is root-owned 0644 and holds
+6. Writes `/etc/gille-inference/attestations/<key>.json` right after a successful transaction
+   (it describes the roster entry; a rolled-back or failed change leaves no attestation). The file is root-owned 0644 and holds
    the GGUF file name and sha256, the runtime commit, the spec sha256, the ticket and the time,
    but never a path.
 7. Releases the window only when no recovery record is left, there is no host anomaly and
-   residency is proven. Otherwise the gateway keeps the fence until its TTL, and the owner looks at
-   the box first.
+   residency is proven. Otherwise the gateway keeps the fence only until its TTL (at most the
+   approved window): after that, traffic flows again whatever state llama-swap is in, so the owner
+   looks at the box as soon as the result is not GO.
 8. Revokes its own key after a verified, released run. GO also requires the attestation whenever
    the roster changed.
 
@@ -69,7 +80,8 @@ hash that was verified at promotion time; it does not re-hash the file later.
 - **Recovery record left (`promote.pending`):** the transaction was interrupted between backup and
   verified rollback. Leave it to an agent, which follows `tsx scripts/promote-manual.ts --recover`
   in `deploy/README.md`. Run nothing else on the GPU first.
-- **Residency not restored or host anomaly:** the window stays fenced until its TTL. Look at
+- **Residency not restored or host anomaly:** the window stays fenced only until its TTL, then
+  traffic resumes. Look at
   `systemctl status llama-swap`, `journalctl -u <run>` and the receipt before anything else.
 
 ## What it never does

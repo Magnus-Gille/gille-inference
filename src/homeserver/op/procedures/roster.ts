@@ -161,7 +161,7 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
           root: [`/bin/sh -s -- mint <körning> <alias> admin ${KEY_TTL_SECONDS} maintenance-key   (rotskriptet)`],
         },
         {
-          title: "Torrkörning som root i enhetens exakta miljö, med --check-key (en GET /admin/maintenance/window).",
+          title: "Torrkörning som root i enhetens exakta miljö, med --check-key (GET /admin/maintenance/window, och för grant-only en chattförfrågan som gatewayen ska neka med 403).",
           why: "Bevisar admin-scope, att inget fönster är aktivt, GGUF-hashen, runtime-versionen, rättigheter och att rostern tillåter ändringen innan något startas.",
           root: ["systemd-run --unit=<körning>-dryrun --pipe --wait --collect --uid=root -p LoadCredential=maintenance-key:… node --import tsx scripts/roster-change.ts --dry-run --check-key"],
         },
@@ -249,7 +249,9 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
       const protectedUnits = Array.isArray(r["protected"]) ? (r["protected"] as Array<{ unit?: unknown; activeState?: unknown }>) : [];
       if (r["dryRun"] !== true) problems.push("dryRun saknas");
       if (r["backendRequests"] !== 0) problems.push("backendRequests är inte 0");
-      if (r["gatewayRequests"] !== 1) problems.push("fel antal gateway-anrop i torrkörningen");
+      const wantRequests = config?.grantOnly === true ? 2 : 1;
+      if (r["gatewayRequests"] !== wantRequests) problems.push("fel antal gateway-anrop i torrkörningen");
+      if (config?.grantOnly === true && r["grantOnlyLive"] !== true) problems.push("gatewayen döljer inte modellen för nycklar som inte nämner den");
       if (r["ready"] !== true) problems.push("runnern säger inte ready");
       for (const p of Array.isArray(r["problems"]) ? r["problems"] : []) problems.push(`runnern: ${v(p)}`);
       if (config === null || spec === null || r["model"] !== spec.key || r["action"] !== config.action) problems.push("modell eller åtgärd skiljer sig från configen");
@@ -279,7 +281,7 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
       const root = outRoot(ctx, paths.runsRoot);
       const runs = ctx.host.list(root);
       if (runs.length === 0) throw new OpError("RECEIPT_MISSING");
-      const latest = join(root, runs[runs.length - 1]!);
+      const latest = join(root, [...runs].sort().at(-1)!);
       const text = ctx.host.readText(join(latest, "receipt.json"));
       if (text === null) throw new OpError("RECEIPT_MISSING");
       let receipt: RosterReceipt & { promoteError?: unknown; startError?: unknown };
@@ -317,7 +319,7 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
       if (runs.length === 0) {
         return [ctx.state.startIntentAt === null ? "Inget startades; inget fönster öppnades." : "Runnern skrev inget kvitto; den hann troligen inte öppna fönstret."];
       }
-      const text = ctx.host.readText(join(root, runs[runs.length - 1]!, "receipt.json"));
+      const text = ctx.host.readText(join(root, [...runs].sort().at(-1)!, "receipt.json"));
       let receipt: RosterReceipt = {};
       try {
         receipt = text === null ? {} : JSON.parse(text);

@@ -45,7 +45,8 @@ class RosterM5 extends FakeM5 {
     const report = {
       dryRun: true,
       backendRequests: 0,
-      gatewayRequests: 1,
+      gatewayRequests: 2,
+      grantOnlyLive: status === 200,
       ready: status === 200 && !this.windowActive,
       problems: status === 200 ? [] : [`the key is not admin scope (HTTP ${status})`],
       keyCheck: { httpStatus: status, admin: status === 200, windowActive: status === 200 ? this.windowActive : null, error: null },
@@ -188,6 +189,15 @@ describe("op roster", () => {
     expect(await act(host, "run")).toBe(1);
     expect(errorCode(host)).toBe("DRY_RUN_FAILED");
     expect(host.out.join("\n")).toContain("modell eller åtgärd skiljer sig från configen");
+  });
+
+  it("refuses when the running gateway does not hide the grant-only model", async () => {
+    const host = new RosterM5();
+    host.dryRun = { grantOnlyLive: false };
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("DRY_RUN_FAILED");
+    expect(host.out.join("\n")).toContain("gatewayen döljer inte modellen");
+    expect([...host.units.keys()].filter((n) => !n.endsWith("-dryrun.service"))).toHaveLength(0);
   });
 
   it("refuses a runtime that does not report the pinned commit", async () => {

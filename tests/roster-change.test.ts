@@ -6,7 +6,9 @@ import { describe, expect, it } from "vitest";
 
 import {
   attestationFor,
+  grantOnlyEnforced,
   grantOnlyListed,
+  lastEnvValue,
   parseRosterConfig,
   ROSTER_LIMITS,
   residencyMatches,
@@ -52,6 +54,16 @@ describe("roster config", () => {
     expect(grantOnlyListed("a, qwen4-35b-a3b-q8-swarm ,b", "qwen4-35b-a3b-q8-swarm")).toBe(true);
     expect(grantOnlyListed("qwen4-35b-a3b-q8-swarm-old", "qwen4-35b-a3b-q8-swarm")).toBe(false);
     expect(grantOnlyListed(undefined, "qwen4-35b-a3b-q8-swarm")).toBe(false);
+    // systemd's EnvironmentFile= keeps the last assignment.
+    expect(lastEnvValue("HOMESERVER_GRANT_ONLY_MODELS=qwen4-35b-a3b-q8-swarm\nHOMESERVER_GRANT_ONLY_MODELS=\n", "HOMESERVER_GRANT_ONLY_MODELS")).toBe("");
+    expect(lastEnvValue("X=1\nexport HOMESERVER_GRANT_ONLY_MODELS='a,b'\n", "HOMESERVER_GRANT_ONLY_MODELS")).toBe("a,b");
+  });
+
+  it("accepts only a live 403 model_not_allowed as proof of grant-only enforcement", () => {
+    expect(grantOnlyEnforced(403, { error: { code: "model_not_allowed" } })).toBe(true);
+    expect(grantOnlyEnforced(403, { error: { code: "forbidden" } })).toBe(false);
+    expect(grantOnlyEnforced(200, { choices: [] })).toBe(false);
+    expect(grantOnlyEnforced(502, null)).toBe(false);
   });
 
   it("refuses artifact paths that would add bytes to llama-swap's cmd", () => {
@@ -109,7 +121,7 @@ describe("runtime and residency", () => {
   it("keeps work time inside the approved window", () => {
     expect(rosterWindowTtlSeconds(0, 1800_000, 1800)).toBe(1620);
     expect(rosterWindowTtlSeconds(0, 3600_000, 1800)).toBe(1620);
-    expect(() => rosterWindowTtlSeconds(0, 1400_000, 1800)).toThrow(/20 minutes/);
+    expect(() => rosterWindowTtlSeconds(0, 1400_000, 1800)).toThrow(/23 minutes/);
     // The TTL floor holds drain, the whole mutation budget and the abort margin.
     expect(ROSTER_LIMITS.minWorkSeconds).toBeGreaterThanOrEqual(
       ROSTER_LIMITS.drainSeconds + ROSTER_LIMITS.mutationBudgetSeconds + ROSTER_LIMITS.abortBeforeExpirySeconds,
