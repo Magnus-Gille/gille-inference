@@ -1,13 +1,17 @@
 #!/bin/bash
 # Read-only M5 host observer (INFER-594). Runbook: docs/m5-observe.md.
-# Run as root from a checkout of the accepted commit, naming that commit's full SHA:
+# Run as root, never from the worktree: first copy this script out of the accepted commit into a
+# root-owned file, then name that commit's full SHA and the checkout (see docs/m5-observe.md):
 #
-#   sudo bash deploy/m5-observe/install.sh install <sha>   # install, start, verify
-#   sudo bash deploy/m5-observe/install.sh verify <sha>    # re-run every check (no change)
-#   sudo bash deploy/m5-observe/install.sh remove          # stop and remove; keeps no snapshot
+#   cd <checkout> && git checkout --detach <sha>
+#   git --no-replace-objects show <sha>:deploy/m5-observe/install.sh | sudo tee /root/m5-observe-install.sh >/dev/null
+#   sudo bash /root/m5-observe-install.sh install <sha> "$PWD"   # install, start, verify
+#   sudo bash /root/m5-observe-install.sh verify <sha> "$PWD"    # re-run every check (no change)
+#   sudo bash /root/m5-observe-install.sh remove                 # stop and remove; keeps no snapshot
 #
 # Every installed file is taken from the commit <sha> itself (git show), never from worktree
-# bytes; the checkout's HEAD must be <sha>. The collector runs as the dedicated system account
+# bytes; the checkout's HEAD must be <sha>, and this script refuses to run unless its own bytes
+# equal <sha>'s copy. The collector runs as the dedicated system account
 # m5-observe (created here, no login, no home) with only CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE
 # for reading other processes, plus the systemd-journal group; it is not root.
 #
@@ -22,8 +26,7 @@
 # anything outside /var/lib/m5-observe; it touches no gateway, model, GPU or container.
 set -euo pipefail
 export LC_ALL=C
-HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-REPO=$(cd "$HERE/../.." && pwd)
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
 SVC_USER=m5-observe
 READERS=${READERS:-claude-op gille-gateway magnus}
 LIBEXEC=/usr/local/libexec/m5-observe
@@ -32,6 +35,7 @@ STATE=/var/lib/m5-observe
 UNITS=/etc/systemd/system
 cmd=${1:-}
 SHA=${2:-}
+REPO=${3:-}
 STAGE=""
 cleanup() { [ -z "$STAGE" ] || rm -rf "$STAGE"; }
 trap cleanup EXIT
@@ -48,9 +52,16 @@ git_() { GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 git --no-replace-objects -
 # Stage the reviewed files from commit $SHA into a private directory; nothing comes from the worktree.
 stage() {
   [[ $SHA =~ ^[0-9a-f]{40}$ ]] || die "give the accepted commit's full 40-character SHA"
+  [ -n "$REPO" ] && [ -d "$REPO" ] || die "give the checkout as the third argument"
+  REPO=$(cd "$REPO" && pwd)
   [ "$(git_ rev-parse HEAD)" = "$SHA" ] || die "checkout HEAD is not $SHA"
   STAGE=$(mktemp -d /run/m5-observe-stage.XXXXXX)
   chmod 0700 "$STAGE"
+  # The running installer must be the reviewed one, and must not run from the (user-writable) worktree.
+  git_ show "$SHA:deploy/m5-observe/install.sh" >"$STAGE/install.sh" || die "install.sh is not in $SHA"
+  cmp -s "$STAGE/install.sh" "$SELF" || die "this installer differs from $SHA's copy; copy it out of the commit (docs/m5-observe.md)"
+  case $SELF in "$REPO"/*) die "run a root-owned copy of the installer, not the one in the checkout" ;; esac
+  [ "$(stat -c %u "$SELF")" = 0 ] || die "$SELF is not owned by root"
   local f
   for f in deploy/m5-observe/collect.py deploy/m5-observe/policy.json deploy/m5-observe/m5-observe.service \
            deploy/m5-observe/m5-observe.timer docs/m5-observe.md; do
@@ -80,7 +91,23 @@ check_account() {
   [ "$uid" != 0 ] && [ "$uid" -lt 1000 ] || { echo "$SVC_USER has uid $uid (want a system uid, not 0)"; return 1; }
   [ "$(id -nG "$SVC_USER")" = "$SVC_USER" ] \
     || { echo "$SVC_USER has extra groups (journal access comes from the unit only)"; return 1; }
-  sudo -n -l -U "$SVC_USER" 2>&1 | grep -q "is not allowed to run sudo" || { echo "$SVC_USER has sudo rights"; return 1; }
+  # `sudo -l -U` exits nonzero for an account without rights: capture, then accept only the denial.
+  local out
+  set +e; out=$(sudo -n -l -U "$SVC_USER" 2>&1); set -e
+  case $out in
+    *"is not allowed to run sudo"*) ;;
+    *) echo "$SVC_USER may have sudo rights (sudo -l -U did not deny)"; return 1 ;;
+  esac
+}
+
+# Both units must load from the files installed here, with no pending reload.
+check_units_loaded() {
+  local u fail=0
+  for u in m5-observe.service m5-observe.timer; do
+    [ "$(systemctl show -p FragmentPath --value "$u")" = "$UNITS/$u" ] || { echo "$u is not loaded from $UNITS/$u"; fail=1; }
+    [ "$(systemctl show -p NeedDaemonReload --value "$u")" = no ] || { echo "$u needs daemon-reload"; fail=1; }
+  done
+  return "$fail"
 }
 
 verify() {
@@ -90,6 +117,7 @@ verify() {
   for f in m5-observe.service m5-observe.timer; do cmp -s "$STAGE/$f" "$UNITS/$f" || { echo "DIFFERS from $SHA: $UNITS/$f"; fail=1; }; done
   [ "$(systemctl show -p User --value m5-observe.service)" = "$SVC_USER" ] || { echo "service does not run as $SVC_USER"; fail=1; }
   check_account || fail=1
+  check_units_loaded || fail=1
   /usr/bin/python3 -I "$STAGE/collect.py" --check-policy || { echo "policy.json has invalid keys"; fail=1; }
   [ "$(stat -c '%U:%G %a' "$LIBEXEC/collect.py")" = "root:root 755" ] || { echo "collect.py not root 0755"; fail=1; }
   [ "$(stat -c '%U %a' "$ETC/policy.json")" = "root 644" ] || { echo "policy.json not root 0644"; fail=1; }
@@ -158,6 +186,7 @@ case $cmd in
       d=$(systemctl show -p DropInPaths --value "$u")
       [ -z "$d" ] || die "$u has drop-ins ($d); the timer stays disabled and nothing was started"
     done
+    check_units_loaded || die "units not loaded from $UNITS; the timer stays disabled and nothing was started"
     systemctl start m5-observe.service || { echo "first run failed: journalctl -u m5-observe" >&2; exit 1; }
     set_acl   # files from the first run
     systemctl enable --now m5-observe.timer
@@ -177,5 +206,5 @@ case $cmd in
     rm -rf "$LIBEXEC" "$STATE"
     echo "removed (kept $ETC/policy.json and the $SVC_USER account; userdel $SVC_USER to drop it)"
     ;;
-  *) echo "usage: sudo bash $0 install <sha>|verify <sha>|remove" >&2; exit 2 ;;
+  *) echo "usage: sudo bash $0 install <sha> <checkout>|verify <sha> <checkout>|remove" >&2; exit 2 ;;
 esac
