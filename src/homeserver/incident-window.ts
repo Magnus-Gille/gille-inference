@@ -21,7 +21,7 @@ const OUTCOMES = new Set([
 const ERROR_CLASSES = new Set([
   "upstream_error", "upstream_unavailable", "upstream_timeout", "server_busy",
   "rate_limit_exceeded", "model_not_allowed", "insufficient_memory",
-  "memory_admission_unavailable", "invalid_request_error", "model_temporarily_unavailable",
+  "memory_admission_unavailable", "m5_memory_busy", "invalid_request_error", "model_temporarily_unavailable",
   "route_not_allowed", "credits_exhausted", "internal_error",
 ]);
 

@@ -99,6 +99,7 @@ export type CodeLoopRefusal =
   | "cage-transport-unavailable"
   | "insufficient_memory"
   | "memory_admission_unavailable"
+  | "m5_memory_busy"
   | "invalid-request"
   | "conflict"
   | "admission-recovery"

@@ -221,6 +221,10 @@ InaccessiblePaths=-$GATEWAY_TREE/.ssh
 InaccessiblePaths=-$GATEWAY_TREE/.git
 InaccessiblePaths=-$GATEWAY_TREE/.pi-code-loop
 ReadWritePaths=$ROOT/gateway/data
+# INFER-604: private runtime directory for the start-lease file the M5 job queue reads
+# (/run/home-gateway/start-leases.json). Root-only m5-jobd reads it; nothing else can.
+RuntimeDirectory=home-gateway
+RuntimeDirectoryMode=0700
 # pasta is spawned by the dedicated user manager, not inside this outer service namespace.
 # Keep the gateway itself on the narrow reviewed socket-family allowlist.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
@@ -1411,6 +1415,14 @@ verify() {
       fi
       require_mode "$ETC/gateway/gateway.env" 640
       require_owner_group "$ETC/gateway/gateway.env" root "$GATEWAY_USER"
+      # INFER-604: the start-lease file needs the private runtime directory; job enforce without it
+      # refuses every cold start, so verify fails then. Otherwise a missing one is only reported.
+      if [ "$(show_value "$unit" RuntimeDirectory)" != home-gateway ] || [ "$(show_value "$unit" RuntimeDirectoryMode)" != 0700 ]; then
+        if grep -Eq '^[[:space:]]*HOMESERVER_HOST_MEMORY_JOB_ENFORCE=["'"'"']?on["'"'"']?[[:space:]]*$' "$ETC/gateway/gateway.env"; then
+          die "$unit lacks RuntimeDirectory=home-gateway (0700) but job enforce is on; run refresh-isolation --service gateway"
+        fi
+        note "$unit has no RuntimeDirectory=home-gateway yet; run refresh-isolation --service gateway before turning on job enforce (INFER-604)"
+      fi
       if [ "$require_marker" = 1 ]; then
         if [ ! -f "$GATEWAY_ISOLATION_MARKER" ]; then
           die "gateway isolation marker is absent or unsafe"

@@ -1,0 +1,75 @@
+/**
+ * The gateway's half of the INFER-604 start fence: model cold starts this gateway has admitted (or
+ * is deciding about), published for the M5 job queue daemon `m5-jobd`.
+ *
+ * m5-jobd marks a job `starting` in its ledger, then reads this file; the gateway writes this file
+ * (its own candidate included) before it reads the job slice, the ledger and host memory. Of two
+ * concurrent starts, at least one therefore sees the other and backs off.
+ *
+ * Contract (docs/m5-jobs.md, read by deploy/m5-jobs/m5-jobd.py):
+ *   {"schema": "home-gateway-start-leases/v1",
+ *    "leases": [{"model": str, "budget_bytes": int >= 0 | "unknown", "expires_at_ms": int}]}
+ * One entry per model (the latest expiry wins). m5-jobd treats anything else as an unknown cold
+ * start and starts nothing. The file is replaced atomically (write a private temp file, rename), is
+ * mode 0600 in the gateway's own RuntimeDirectory, and holds model ids and sizes only.
+ */
+
+import { closeSync, constants as fsConstants, openSync, renameSync, unlinkSync, writeSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type { PublishedStart } from "./host-memory-admission.js";
+
+export const START_LEASES_SCHEMA = "home-gateway-start-leases/v1";
+export const DEFAULT_START_LEASES_PATH = "/run/home-gateway/start-leases.json";
+
+export function renderStartLeases(starts: readonly PublishedStart[], budgets: ReadonlyMap<string, number>): string {
+  const byModel = new Map<string, number>();
+  for (const s of starts) {
+    if (!Number.isFinite(s.expiresAtMs)) continue;
+    byModel.set(s.model, Math.max(byModel.get(s.model) ?? 0, Math.ceil(s.expiresAtMs)));
+  }
+  const leases = [...byModel].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([model, exp]) => ({
+    model: model.slice(0, 128),
+    budget_bytes: budgets.get(model) ?? "unknown",
+    expires_at_ms: exp,
+  }));
+  return `${JSON.stringify({ schema: START_LEASES_SCHEMA, leases })}\n`;
+}
+
+export class StartLeaseFile {
+  private seq = 0;
+
+  constructor(
+    readonly path: string,
+    private readonly budgets: ReadonlyMap<string, number>,
+    private readonly log: (message: string) => void = (m) => console.warn(m),
+  ) {}
+
+  /** Replace the file with `starts`. Returns false (and logs the error class once per call) on failure. */
+  write(starts: readonly PublishedStart[]): boolean {
+    const text = renderStartLeases(starts, this.budgets);
+    const tmp = join(dirname(this.path), `.start-leases.${process.pid}.${++this.seq}.tmp`);
+    let fd: number | undefined;
+    try {
+      fd = openSync(tmp, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600);
+      const data = Buffer.from(text, "utf8");
+      let off = 0;
+      while (off < data.length) {
+        const n = writeSync(fd, data, off, data.length - off);
+        if (n <= 0) throw new Error("short write");
+        off += n;
+      }
+      closeSync(fd);
+      fd = undefined;
+      renameSync(tmp, this.path);
+      return true;
+    } catch (err) {
+      if (fd !== undefined) {
+        try { closeSync(fd); } catch { /* already failing */ }
+      }
+      try { unlinkSync(tmp); } catch { /* may not exist */ }
+      const code = (err as NodeJS.ErrnoException).code ?? "error";
+      this.log(`[start-fence] cannot write the start-lease file (${code})`);
+      return false;
+    }
+  }
+}

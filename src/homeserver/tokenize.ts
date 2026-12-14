@@ -105,7 +105,8 @@ export async function runTokenize(args: Record<string, unknown>, ctx: TokenizeCo
     const admission = await admitHostMemoryWithLease(cfg.hostMemoryAdmission, model, ctx.hostMemoryAdmission ?? { getRunning: getRunningSnapshot });
     const memory = admission.rejection;
     startLease = admission.lease;
-    if (memory !== null) return failure("server_busy", "Model memory admission refused tokenization.", true, memory.retryAfterSeconds ?? undefined);
+    // INFER-604: the admission's own code and message (m5_memory_busy says why); retryable when it gives a wait.
+    if (memory !== null) return failure(memory.code, memory.message, memory.retryAfterSeconds !== null, memory.retryAfterSeconds ?? undefined);
     // A caller that left during admission is not dispatched (the finally releases the lease).
     if (ctx.clientClosed?.aborted === true) return failure("client_closed", "Not run: the client disconnected during admission.");
     const origin = (process.env["LLAMASWAP_BASE_URL"] || cfg.lmStudioBaseUrl.replace(/\/v1\/?$/, "")).replace(/\/$/, "");

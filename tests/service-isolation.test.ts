@@ -363,6 +363,20 @@ describe("service-isolation migration contract (#151)", () => {
     expect(unit.indexOf("[Unit]")).toBeLessThan(unit.indexOf("[Service]"));
   });
 
+  it("gives the gateway a private runtime directory for the job queue's start-lease file (INFER-604)", () => {
+    const unit = execFileSync(
+      "bash",
+      [
+        "-c",
+        "source \"$1\"; id() { if [ \"$1\" = -u ] && [ \"$2\" = gille-gateway ]; then printf '4242\\n'; else command id \"$@\"; fi; }; render_dropin gateway",
+        "--",
+        script,
+      ],
+      { cwd: root, encoding: "utf8" },
+    );
+    expect(unit).toContain("\nRuntimeDirectory=home-gateway\nRuntimeDirectoryMode=0700\n");
+  });
+
   it("renders a dedicated manager recovery contract without changing other user managers", () => {
     const unit = execFileSync("bash", ["-c", "source \"$1\"; render_gateway_manager_recovery", "--", script], {
       cwd: root, encoding: "utf8",

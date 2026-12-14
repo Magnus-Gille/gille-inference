@@ -839,6 +839,7 @@ export type RunChatResult =
         | "model_temporarily_unavailable"
         | "insufficient_memory"
         | "memory_admission_unavailable"
+        | "m5_memory_busy"
         | "model_not_allowed"
         | "upstream_error"
         | "client_closed"
@@ -873,6 +874,7 @@ const ASK_FAILURE_RETRYABLE: Partial<Record<Extract<RunChatResult, { ok: false }
   rate_limited: true,
   insufficient_memory: true,
   memory_admission_unavailable: false,
+  m5_memory_busy: true,
   credits_exhausted: false,
   model_not_allowed: false,
   client_closed: true,
@@ -2266,6 +2268,7 @@ const ASK_JOB_RETRY_CODES: ReadonlySet<string> = new Set([
   "model_temporarily_unavailable",
   "rate_limited",
   "insufficient_memory",
+  "m5_memory_busy",
 ]);
 export const ASK_JOB_MAX_RETRIES = 3;
 const ASK_JOB_RETRY_MIN_MS = 1_000;

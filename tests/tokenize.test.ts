@@ -194,7 +194,8 @@ describe("runTokenize request boundaries", () => {
         mode: "enforce", modelBudgetBytes: new Map([[MODEL, 1]]), modelReclaimBytes: new Map(), reserveBytes: 1, retryAfterSeconds: 4,
       } }),
     });
-    expect(result).toMatchObject({ isError: true, meta: { m5_code: "server_busy" } });
+    // INFER-604: the admission's own code, message and wait reach the caller.
+    expect(result).toMatchObject({ isError: true, text: "refused", meta: { m5_code: "insufficient_memory", retryable: true, retry_after_seconds: 4 } });
     expect(vi.mocked(fetch)).not.toHaveBeenCalled();
     expect(controller.snapshot().inflight).toBe(0);
     expect(inflight.count()).toBe(0);

@@ -673,7 +673,27 @@ function loadHostMemoryAdmissionConfig(): HostMemoryAdmissionConfig {
     gpuModelGttMinBytes: gttMin,
     ...(servingPci === undefined ? {} : { gpuServingPciAddress: servingPci }),
     residencyGeneration: parseResidencyGeneration(process.env["HOMESERVER_HOST_MEMORY_RESIDENCY_GENERATION"]),
+    ...loadJobEnforceConfig(),
   };
+}
+
+let jobEnforceWarned = false;
+
+/**
+ * INFER-604: `HOMESERVER_HOST_MEMORY_JOB_ENFORCE=on|off` (default off) and the start-lease file.
+ * With job enforce on, the start fence is always published (default path below); it cannot be
+ * switched off, because enforcing without it would let a job start on top of a cold start.
+ */
+export function loadJobEnforceConfig(env: NodeJS.ProcessEnv = process.env): { jobEnforce: boolean; startLeasesFile?: string } {
+  const raw = env["HOMESERVER_HOST_MEMORY_JOB_ENFORCE"]?.trim().toLowerCase() ?? "";
+  if (raw !== "" && raw !== "on" && raw !== "off" && !jobEnforceWarned) {
+    jobEnforceWarned = true;
+    console.warn("[host-memory-admission] ignoring HOMESERVER_HOST_MEMORY_JOB_ENFORCE: expected on or off");
+  }
+  const jobEnforce = raw === "on";
+  const file = env["HOMESERVER_START_LEASES_FILE"]?.trim() ?? "";
+  const path = file !== "" ? file : jobEnforce ? "/run/home-gateway/start-leases.json" : "";
+  return { jobEnforce, ...(path === "" ? {} : { startLeasesFile: path }) };
 }
 
 let residencyGenerationWarned = false;

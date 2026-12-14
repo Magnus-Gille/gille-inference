@@ -1141,6 +1141,17 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    `MemAvailable` also counts page cache that the model service's `MemoryMin` protects from reclaim,
    so the reserve must cover that as well.
 
+   **Batch jobs (INFER-604).** With `HOMESERVER_HOST_MEMORY_JOB_ENFORCE=on` the decision also
+   debits memory that running `m5-jobd` jobs may still claim: their reservation (from the ledger
+   `/run/m5-jobs/public/ledger.json`, capped by `/m5jobs.slice` `memory.max`) minus what they already
+   hold (anon+shmem). Before reading anything the gateway publishes its cold start in the start-fence
+   file (`/run/home-gateway/start-leases.json`, owner-only) so `m5-jobd` never starts a job on top of
+   it; a fence it cannot write refuses the start (`start_fence_unavailable`). While a job runs, or the
+   ledger/slice cannot be read (stale > 30 s, malformed, unreadable), every refusal is enforced even
+   in `shadow` and returns `503 m5_memory_busy` with `Retry-After` (earliest job deadline, 5–600 s).
+   Resident models keep serving. The log adds `jobsActive`, `jobLedger` and `startFence`, never
+   project names. See `docs/m5-jobs.md`.
+
    Covered paths are chat (`/v1/chat/completions`, MCP `ask`), every M5 inference inside `/delegate`
    (primary, format retry, disagreement secondary and escalation shadow), its background review
    cascade, the owner admin load endpoint, and `code_loop` job launch. The caged agent's relay calls
@@ -1446,6 +1457,8 @@ HOMESERVER_GPU_UNATTRIBUTED_BASELINE_GIB=4    # INFER-355: GTT not attributed to
 HOMESERVER_GPU_MODEL_GTT_MIN_GIB=             # INFER-355: optional modelId=gttMinGiB lower bounds on GTT a settled resident model holds; tighten the gpuAttribution upper bound (diagnostic only; undeclared = 0 credit)
 HOMESERVER_GPU_SERVING_PCI_ADDRESS=           # INFER-355: PCI address of the GPU that serves the models (e.g. 0000:c1:00.0; stable across reboots, unlike cardN). GPU attribution reads GTT only from /sys/bus/pci/devices/<address>/mem_info_gtt_used; unset = gpuAttribution stays unknown (gtt_device_unbound). First identify the DRM device llama-swap's runtime actually uses (e.g. the card/render node in its backend config or the /dev/dri node it holds open), then copy only the final PCI component of readlink -f /sys/class/drm/<that node>/device. On a single-GPU host every DRM node resolves to the same address.
 HOMESERVER_HOST_MEMORY_RETRY_AFTER_SECONDS=30 # Retry-After on 503 insufficient_memory
+HOMESERVER_HOST_MEMORY_JOB_ENFORCE=off        # INFER-604: on = while m5-jobd jobs run (or their state is unknown) every refused model start is enforced as 503 m5_memory_busy, even in shadow; also debits job memory (anon+shmem of /m5jobs.slice, capped by the ledger) and publishes the start fence. Before on: every served model needs a budget, and refresh-isolation --service gateway must have rendered RuntimeDirectory=home-gateway
+HOMESERVER_START_LEASES_FILE=                 # INFER-604: start-fence file m5-jobd reads; default /run/home-gateway/start-leases.json when JOB_ENFORCE=on
 HOMESERVER_MAINTENANCE_MODE=off               # boot in bench/maintenance mode (guests refused) — #108
 # HOMESERVER_STARTUP_EXCLUSIVE_UNTIL=<canonical UTC ISO timestamp, at most 30 minutes ahead>
 # Optional operator restart fence: refuses BOTH lanes until that fixed absolute deadline.
