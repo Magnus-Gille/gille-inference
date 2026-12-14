@@ -16,6 +16,7 @@ interface Core {
   createSseParser(): SseParser;
   splitSentences(text: string, final: boolean): { sentences: string[]; rest: string };
   rankVoices<T extends { lang: string; localService: boolean }>(voices: T[]): T[];
+  isSwedish(v: { lang?: string }): boolean;
   isHallucination(text: string): boolean;
 }
 
@@ -127,6 +128,42 @@ describe("voice-core rankVoices", () => {
       { name: "local-sv", lang: "sv-SE", localService: true },
     ];
     expect(core.rankVoices(voices).map((v) => v.name)).toEqual(["local-sv", "cloud-sv", "local-en"]);
+  });
+
+  it("prefers premium and enhanced Swedish voices, but never a cloud voice over an on-device one", () => {
+    const voices = [
+      { name: "Sofie (Premium)", lang: "sv-SE", localService: false },
+      { name: "Alva", lang: "sv-SE", localService: true },
+      { name: "Microsoft Sofie Online (Natural)", lang: "sv-SE", localService: false },
+      { name: "Klara (Förbättrad)", lang: "sv-SE", localService: true },
+      { name: "Alva (Premium)", lang: "sv-SE", localService: true },
+      { name: "Ava (Premium)", lang: "en-US", localService: true },
+    ];
+    expect(core.rankVoices(voices).map((v) => v.name)).toEqual([
+      "Alva (Premium)",
+      "Klara (Förbättrad)",
+      "Alva",
+      "Sofie (Premium)",
+      "Microsoft Sofie Online (Natural)",
+      "Ava (Premium)",
+    ]);
+  });
+
+  it("handles NFD names, Enhanced/Neural, sv_SE and missing fields", () => {
+    const voices = [
+      { name: undefined as unknown as string, lang: undefined as unknown as string, localService: true },
+      { name: "Oskar", lang: "sv_SE", localService: true },
+      { name: "Klara (Fo\u0308rba\u0308ttrad)", lang: "sv-SE", localService: true },
+      { name: "Moln (Neural)", lang: "sv-SE", localService: false },
+      { name: "Alva (Enhanced)", lang: "sv", localService: true },
+      { name: "Svea", lang: "svx", localService: true },
+    ];
+    const names = core.rankVoices(voices).map((v) => v.name);
+    expect(names.slice(0, 4)).toEqual(["Klara (Fo\u0308rba\u0308ttrad)", "Alva (Enhanced)", "Oskar", "Moln (Neural)"]);
+    expect(names.slice(4).sort()).toEqual([undefined, "Svea"].sort());
+    expect(core.isSwedish({ lang: "svx" })).toBe(false);
+    expect(core.isSwedish({ lang: "sv" })).toBe(true);
+    expect(core.isSwedish({})).toBe(false);
   });
 });
 
