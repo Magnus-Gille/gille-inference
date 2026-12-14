@@ -59,7 +59,8 @@ const ABS_PATH = /^\/home\/magnus\/[A-Za-z0-9._/-]{1,200}$/;
  */
 const SERVER_FLAGS = new Set([
   "-c", "-ngl", "-ub", "-b", "-np", "--jinja", "-fa", "-ctk", "-ctv", "--cache-ram", "-t", "--no-mmap",
-  "--reasoning-budget", "--reasoning-format",
+  // Thinking control for templates that think by default (LFM3: enable_thinking=true).
+  "--reasoning", "--reasoning-budget",
 ]);
 const SUITE_FLAGS = new Set([
   "--only", "--long-k", "--long-tolerance", "--thinking-control", "--suite-deadline", "--speed-prompts",

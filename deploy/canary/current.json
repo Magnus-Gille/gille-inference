@@ -26,8 +26,8 @@
         "f16",
         "-ctv",
         "f16",
-        "--reasoning-budget",
-        "0"
+        "--reasoning",
+        "off"
       ],
       "suiteArgs": [
         "--only",
@@ -38,41 +38,6 @@
         "none",
         "--suite-deadline",
         "2400"
-      ],
-      "toolcallTrials": 3
-    },
-    {
-      "label": "f16-think",
-      "required": false,
-      "minChildSecondsLeft": 1200,
-      "serverArgs": [
-        "-c",
-        "262144",
-        "-ngl",
-        "999",
-        "-ub",
-        "512",
-        "-np",
-        "1",
-        "--jinja",
-        "-fa",
-        "on",
-        "-ctk",
-        "f16",
-        "-ctv",
-        "f16"
-      ],
-      "suiteArgs": [
-        "--only",
-        "text,long",
-        "--long-k",
-        "32,100",
-        "--thinking-control",
-        "none",
-        "--max-tokens",
-        "4096",
-        "--suite-deadline",
-        "1500"
       ],
       "toolcallTrials": 3
     }

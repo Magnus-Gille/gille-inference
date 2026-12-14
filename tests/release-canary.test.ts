@@ -43,8 +43,8 @@ describe("canary config", () => {
     expect(c.model).toBe("lfm3-1.7b");
     expect(c.ggufSha256).toBe("8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6");
     expect(c.windowSeconds).toBeLessThanOrEqual(CANARY_LIMITS.maxWindowSeconds);
-    expect(c.arms.map((a) => [a.label, a.required])).toEqual([["f16-nothink", true], ["f16-think", false]]);
-    expect(c.arms[0]!.serverArgs.slice(-2)).toEqual(["--reasoning-budget", "0"]);
+    expect(c.arms.map((a) => [a.label, a.required])).toEqual([["f16-nothink", true]]);
+    expect(c.arms[0]!.serverArgs.slice(-2)).toEqual(["--reasoning", "off"]);
   });
 
   it.each([
@@ -64,11 +64,22 @@ describe("canary config", () => {
     ["an unknown field", (c: Record<string, unknown>) => { c["extra"] = 1; }],
     ["an unknown arm field", (c: Record<string, unknown>) => { arms(c)[0]!["env"] = {}; }],
     ["no required arm", (c: Record<string, unknown>) => { arms(c)[0]!["required"] = false; }],
-    ["a required arm after an optional one", (c: Record<string, unknown>) => { (c["arms"] as unknown[]).reverse(); }],
-    ["duplicate labels", (c: Record<string, unknown>) => { arms(c)[1]!["label"] = "f16-nothink"; }],
+    ["a required arm after an optional one", (c: Record<string, unknown>) => { (c["arms"] as unknown[]).unshift({ ...arms(c)[0]!, label: "opt", required: false }); }],
+    ["duplicate labels", (c: Record<string, unknown>) => { (c["arms"] as unknown[]).push({ ...arms(c)[0]!, required: false }); }],
+    ["--reasoning-format (leaves thoughts in content)", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--reasoning-format", "none"]; }],
+    ["--reasoning-budget-message", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--reasoning-budget-message", "x"]; }],
+    ["--chat-template", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--chat-template", "chatml"]; }],
+    ["a flag=value form", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--reasoning-budget=0"]; }],
+    ["a negative value", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--reasoning-budget", "-1"]; }],
     ["a bad sha256", (c: Record<string, unknown>) => { c["ggufSha256"] = "abc"; }],
   ])("refuses %s", (_name, fn) => {
     expect(() => parseCanaryConfig(mutate(fn))).toThrow(/canary config/);
+  });
+
+  it("accepts the thinking controls", () => {
+    for (const extra of [["--reasoning", "off"], ["--reasoning-budget", "0"], ["--reasoning", "off", "--reasoning-budget", "0"]]) {
+      expect(() => parseCanaryConfig(mutate((c) => { arms(c)[0]!["serverArgs"] = ["-c", "8192", ...extra]; }))).not.toThrow();
+    }
   });
 
   it("builds loopback-only argv and never passes the key", () => {
