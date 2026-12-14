@@ -366,6 +366,8 @@ def origin_of(parts, unit):
         return "user-slice"
     if parts[0] == "machine.slice":
         return "container"
+    if parts[0] == "m5jobs.slice":
+        return "m5-job"
     return "other"
 
 
@@ -902,15 +904,61 @@ def load_policy(ctx):
     return pol
 
 
-def supervised(cgroup, unit, pol):
-    """Supervised only as a system unit: a user manager can run a unit with the same name."""
+# Units a granted m5-jobs lease may run below m5jobs.slice/m5jobs-<lease>.slice (INFER-604).
+LEASE_UNIT_PATTERNS = {"krrender": "krutrok-render-*.service"}
+
+
+def jobs_ledger(ctx):
+    """What the M5 job queue (INFER-604) says is running: {(slice, unit)} for jobs and
+    {(slice, pattern)} for leases. Missing, stale or malformed ledger: nothing is vouched for."""
+    path = ctx.p("/run/m5-jobs/public/ledger.json")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return set(), set()
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > (1 << 20):
+            return set(), set()
+        doc = json.loads(os.read(fd, (1 << 20) + 1))
+    except (OSError, ValueError):
+        return set(), set()
+    finally:
+        os.close(fd)
+    if not isinstance(doc, dict) or doc.get("schema") != "m5-jobs-ledger/v1":
+        return set(), set()
+    gen = doc.get("generated_at")
+    if not isinstance(gen, (int, float)) or abs(ctx.now - gen) > 60:
+        return set(), set()
+    units, leases = set(), set()
+    for r in doc.get("running") or []:
+        if not isinstance(r, dict) or not isinstance(r.get("project"), str):
+            continue
+        sl = "m5jobs-%s.slice" % r["project"]
+        if r.get("kind") == "job" and isinstance(r.get("unit"), str):
+            units.add((sl, r["unit"]))
+        elif r.get("kind") == "lease" and r["project"] in LEASE_UNIT_PATTERNS:
+            leases.add((sl, LEASE_UNIT_PATTERNS[r["project"]]))
+    return units, leases
+
+
+def supervised(cgroup, unit, pol, jobs=(frozenset(), frozenset())):
+    """Supervised only as a system unit: a user manager can run a unit with the same name. Below
+    m5jobs.slice only units the job queue's ledger lists, at their exact cgroup path."""
     parts = [x for x in cgroup.split("/") if x]
-    return (bool(unit) and len(parts) >= 2 and parts[0] == "system.slice" and parts[1] == unit
-            and any(fnmatch.fnmatchcase(unit, pat) for pat in pol["supervised_units"]))
+    if not unit:
+        return False
+    if len(parts) >= 2 and parts[0] == "system.slice" and parts[1] == unit:
+        return any(fnmatch.fnmatchcase(unit, pat) for pat in pol["supervised_units"])
+    if len(parts) >= 3 and parts[0] == "m5jobs.slice" and parts[2] == unit:
+        units, leases = jobs
+        return (parts[1], unit) in units or any(sl == parts[1] and fnmatch.fnmatchcase(unit, pat) for sl, pat in leases)
+    return False
 
 
 def collect(ctx):
     pol = load_policy(ctx)
+    jobs = jobs_ledger(ctx)
     uids = uid_map(ctx)
     clk = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
     bt = boot_time(ctx)
@@ -932,7 +980,7 @@ def collect(ctx):
         raw_argv = info.pop("argv_raw")
         info["cmd"] = summarize_argv(info["comm"], raw_argv)
         info["argv_secrets"], info["argv_scan_complete"] = count_argv_secrets(raw_argv, info.pop("argv_truncated"))
-        info["supervised"] = supervised(info["cgroup"], info["unit"], pol)
+        info["supervised"] = supervised(info["cgroup"], info["unit"], pol, jobs)
         all_procs.append(info)
     by_pid = {p["pid"]: p for p in all_procs}
 

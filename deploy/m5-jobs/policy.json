@@ -1,0 +1,36 @@
+{
+  "schema": "m5-jobs-policy/v1",
+  "jobs_max_gib": 40,
+  "floor_gib": 20,
+  "global_slots": 1,
+  "max_queued_per_project": 10,
+  "owner_aging_hours": 6,
+  "max_hold_hours": 4,
+  "readers": ["gille-gateway", "m5-observe", "claude-op", "magnus"],
+  "window_clients": ["gille-gateway"],
+  "projects": {
+    "owner": {
+      "account": "magnus",
+      "class": "owner",
+      "max_mem_gib": 40,
+      "max_runtime_hours": 24,
+      "workdir": "/var/lib/m5-jobs/work/owner",
+      "commands": {
+        "run": {"exe": "/usr/local/lib/m5-jobs/bin/owner-run"}
+      }
+    },
+    "dronelab": {
+      "account": "claude-dronelab",
+      "max_mem_gib": 32,
+      "max_runtime_hours": 14,
+      "shm_mib": 1024,
+      "workdir": "/var/lib/m5-jobs/work/dronelab",
+      "commands": {
+        "eval": {"exe": "/usr/local/lib/m5-jobs/bin/dronelab-eval"}
+      }
+    }
+  },
+  "leases": {
+    "krrender": {"unit": "krutrok-render-dispatch.service", "max_mem_gib": 16, "max_runtime_hours": 4}
+  }
+}

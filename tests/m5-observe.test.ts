@@ -436,6 +436,28 @@ describe("m5-observe collector", () => {
     expect(cleared[0]).toContain("line1?line2?line3");
   });
 
+  it("INFER-604: job-queue units count as supervised only when a fresh ledger lists them at their exact path", () => {
+    const NOW = 1765657200;
+    const ledger = (generated: number) => JSON.stringify({ schema: "m5-jobs-ledger/v1", generated_at: generated,
+      running: [{ kind: "job", project: "dronelab", unit: "m5job-dronelab-abc.service" }, { kind: "lease", project: "krrender" }] });
+    proc({ pid: 1301, uid: 1010, comm: "python3", argv: ["python3", "eval.py"], rssKiB: 2 * 1024 * 1024, cgroup: "/m5jobs.slice/m5jobs-dronelab.slice/m5job-dronelab-abc.service" });
+    proc({ pid: 1302, uid: 1010, comm: "python3", argv: ["python3", "eval.py"], rssKiB: 2 * 1024 * 1024, cgroup: "/m5jobs.slice/m5jobs-dronelab.slice/m5job-dronelab-other.service" });
+    proc({ pid: 1303, uid: 1011, comm: "blender", argv: ["blender", "-b"], rssKiB: 2 * 1024 * 1024, cgroup: "/m5jobs.slice/m5jobs-krrender.slice/krutrok-render-dispatch.service" });
+    // Listed unit name, but in another project's slice: not supervised.
+    proc({ pid: 1304, uid: 1010, comm: "python3", argv: ["python3", "eval.py"], rssKiB: 2 * 1024 * 1024, cgroup: "/m5jobs.slice/m5jobs-other.slice/m5job-dronelab-abc.service" });
+    put("/run/m5-jobs/public/ledger.json", ledger(NOW - 5));
+    let byPid = Object.fromEntries(collect().processes.map((p: any) => [p.pid, p]));
+    expect(byPid[1301]).toMatchObject({ supervised: true, origin: "m5-job" });
+    expect(byPid[1302]).toMatchObject({ supervised: false, origin: "m5-job" });
+    expect(byPid[1303]).toMatchObject({ supervised: true });
+    expect(byPid[1304]).toMatchObject({ supervised: false });
+    // A stale ledger vouches for nothing.
+    put("/run/m5-jobs/public/ledger.json", ledger(NOW - 600));
+    byPid = Object.fromEntries(collect().processes.map((p: any) => [p.pid, p]));
+    expect(byPid[1301].supervised).toBe(false);
+    expect(byPid[1303].supervised).toBe(false);
+  });
+
   it("round 8: the shipped policy passes --check-policy; byte-sized GPU buffers are not KiB", () => {
     const r = spawnSync("python3", ["-I", COLLECT, "--root", root, "--check-policy"], { encoding: "utf8" });
     expect(r.status).toBe(0); // no policy file: defaults

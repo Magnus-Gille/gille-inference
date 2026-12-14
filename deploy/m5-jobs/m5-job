@@ -1,0 +1,159 @@
+#!/usr/bin/python3 -I
+"""m5-job: client for the M5 heavy-job queue (INFER-604). Runbook: docs/m5-jobs.md.
+
+  m5-job submit <command> --mem 24 --runtime 8h [-- args...]   queue a job of your project
+  m5-job status <id>                                           state, position, result
+  m5-job queue                                                 what runs, what waits, why
+  m5-job cancel <id>                                           cancel a queued or running job
+  m5-job log <id> [--tail N]                                   the job's own journal lines
+
+Root-only (the krutrok dispatcher and m5-host-guard; the gateway uses the socket directly):
+  m5-job lease-enqueue <name> --mem GiB | lease-status <id> | lease-release <id>
+  m5-job hold --ttl SECONDS [--allow-running] | release-hold <id>
+
+Your identity is your account: the daemon reads it from the socket, not from these arguments.
+"""
+
+import json
+import os
+import re
+import socket
+import sys
+import time
+
+SOCK = os.environ.get("M5_JOBS_SOCKET_TEST") if os.environ.get("M5_JOBS_TEST") == "1" else None
+SOCK = SOCK or "/run/m5-jobs/sock/jobd.sock"
+
+
+def call(req):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(5)
+    try:
+        s.connect(SOCK)
+        s.sendall(json.dumps(req).encode() + b"\n")
+        buf = b""
+        while not buf.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    except OSError as e:
+        print("m5-job: the queue daemon is not reachable (%s). Nothing was queued." % type(e).__name__, file=sys.stderr)
+        sys.exit(3)
+    finally:
+        s.close()
+    try:
+        return json.loads(buf)
+    except ValueError:
+        print("m5-job: bad answer from the daemon", file=sys.stderr)
+        sys.exit(3)
+
+
+def duration(text):
+    m = re.fullmatch(r"(\d+)([smh]?)", text)
+    if not m:
+        raise SystemExit("m5-job: bad duration %r (use e.g. 90m, 8h, 3600)" % text)
+    return int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600}[m.group(2)]
+
+
+def gib(text):
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([gG](?:i?[bB])?)?", text)
+    if not m:
+        raise SystemExit("m5-job: bad memory size %r (GiB, e.g. 24 or 24G)" % text)
+    return float(m.group(1))
+
+
+def ts(t):
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)) if isinstance(t, (int, float)) else "-"
+
+
+def show_queue(led):
+    gb = 1 << 30
+    sl = led.get("slice") or {}
+    used = sl.get("anon_shmem")
+    print("jobs ceiling %d GiB, %d slot(s); jobs now use %s" % (
+        led["jobs_max_bytes"] // gb, led["global_slots"], "%.1f GiB" % (used / gb) if isinstance(used, int) else "?"))
+    for h in led.get("holds", []):
+        print("HOLD %s until %s%s" % (h["id"], ts(h["expires_at"]), " (running jobs continue)" if h["allow_running"] else ""))
+    print("running:" if led["running"] else "running: none")
+    for r in led["running"]:
+        print("  %-5s %-10s %s %5.1f GiB  since %s  deadline %s" % (
+            r["kind"], r["project"], r["id"], r["mem_bytes"] / gb, ts(r.get("started_at")), ts(r.get("deadline"))))
+    print("queue:" if led["queue"] else "queue: empty")
+    for q in led["queue"]:
+        print("  %2d. %-5s %-10s %s %5.1f GiB  queued %s" % (
+            q["position"], q["kind"], q["project"], q["id"], q["mem_bytes"] / gb, ts(q["enqueued_at"])))
+    if led.get("blocked"):
+        print("next start waits for: %s" % led["blocked"])
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    cmd, rest = argv[1], argv[2:]
+    extra = []
+    if "--" in rest:
+        i = rest.index("--")
+        rest, extra = rest[:i], rest[i + 1:]
+
+    def opt(name, default=None):
+        if name in rest:
+            i = rest.index(name)
+            if i + 1 >= len(rest):
+                raise SystemExit("m5-job: %s needs a value" % name)
+            v = rest[i + 1]
+            del rest[i:i + 2]
+            return v
+        return default
+
+    def flag(name):
+        if name in rest:
+            rest.remove(name)
+            return True
+        return False
+
+    if cmd == "submit":
+        mem, rt = opt("--mem"), opt("--runtime")
+        if mem is None or rt is None or len(rest) != 1:
+            raise SystemExit("usage: m5-job submit <command> --mem GiB --runtime 8h [-- args...]")
+        r = call({"op": "submit", "command": rest[0], "mem_gib": gib(mem), "runtime_s": duration(rt), "args": extra})
+    elif cmd in ("status", "cancel") and len(rest) == 1:
+        r = call({"op": cmd, "id": rest[0]})
+    elif cmd == "log":
+        tail = int(opt("--tail", "100"))
+        if len(rest) != 1:
+            raise SystemExit("usage: m5-job log <id> [--tail N]")
+        r = call({"op": "log", "id": rest[0], "tail": tail})
+        if r.get("ok"):
+            print("\n".join(r.get("lines", [])) or "(no output yet)")
+            return 0
+    elif cmd == "queue" and not rest:
+        r = call({"op": "queue"})
+        if r.get("ok") and not flag("--json"):
+            show_queue(r["ledger"])
+            return 0
+    elif cmd == "lease-enqueue":
+        mem = opt("--mem")
+        if mem is None or len(rest) != 1:
+            raise SystemExit("usage: m5-job lease-enqueue <name> --mem GiB")
+        r = call({"op": "lease_enqueue", "name": rest[0], "mem_gib": gib(mem)})
+    elif cmd in ("lease-status", "lease-release") and len(rest) == 1:
+        r = call({"op": cmd.replace("-", "_"), "id": rest[0]})
+    elif cmd == "hold":
+        allow = flag("--allow-running")
+        ttl = opt("--ttl")
+        if ttl is None or rest:
+            raise SystemExit("usage: m5-job hold --ttl SECONDS [--allow-running]")
+        r = call({"op": "window_hold", "ttl_s": duration(ttl), "allow_running": allow})
+    elif cmd == "release-hold" and len(rest) == 1:
+        r = call({"op": "window_release", "id": rest[0]})
+    else:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    print(json.dumps(r, indent=2, sort_keys=True))
+    return 0 if r.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

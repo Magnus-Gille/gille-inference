@@ -1,0 +1,102 @@
+# M5 heavy-job queue and shared memory ceiling (INFER-604)
+
+Heavy batch work on the M5 (drone-lab evaluations, krutrok renders, the owner's own batch jobs)
+runs in **one** top-level systemd slice, `m5jobs.slice`, whose `MemoryMax` the kernel enforces
+for all jobs together (`JOBS_MAX`, 40 GiB). A small root daemon, `m5-jobd`, decides **when** each
+job starts: one job at a time by default, in a fixed order, and only when the host has room.
+Nothing is ever preempted. The design, its review history (agy rounds 1–3) and the owner's choices
+are in the Plane ticket INFER-604.
+
+What this gives:
+
+- Two heavy jobs can never fill the host together: the kernel stops the slice at `JOBS_MAX`.
+- Jobs queue instead of starting on top of each other or on top of a model that is loading.
+- Gateway inference keeps the rest of the memory. From PR 2 of INFER-604 the gateway answers
+  `503 m5_memory_busy` with `Retry-After` when a model cannot load because jobs hold memory.
+
+## Using it (project accounts and the owner)
+
+```bash
+m5-job submit eval --mem 24 --runtime 8h -- --arms 3 --seed 7   # queue; prints the job id
+m5-job queue                                                    # what runs, what waits, and why
+m5-job status <id>                                              # state, position, result
+m5-job log <id> --tail 200                                      # the job's own output
+m5-job cancel <id>
+```
+
+- Your identity is your Unix account (read from the socket); it maps to one project in
+  `/etc/m5-jobs/policy.json`. The owner account (`magnus`) is class `owner`: its jobs go ahead of
+  project jobs, except that a project job that has waited 6 h goes ahead of newer owner jobs.
+- `<command>` must be listed for your project in the policy. Each command is a root-owned,
+  non-writable executable under `/usr/local/lib/m5-jobs/bin/` (the owner installs it). Your
+  arguments are passed to it unchanged but never appear in unit files, PID 1's journal lines or
+  the ledger.
+- `--mem` is the job's hard memory limit (GiB, no swap) and also what it reserves in the slice.
+  `--runtime` is a hard limit; the unit is stopped when it is reached.
+- The job runs in `/var/lib/m5-jobs/work/<project>` (its only writable directory), with no
+  network, no devices (no GPU), an empty `/run`, a private `/tmp` and a scrubbed environment.
+- A job that does not fit waits. `m5-job queue` shows the reason (`no_free_slot`, `host_memory`,
+  `window_hold`, `gateway_start_unknown`, ...).
+
+GPU work is not queued here: it still needs an exclusive maintenance window (INFER-599/563).
+While such a window is held, no job starts, and a window cannot open while a job runs.
+
+## Files
+
+| Path | What |
+|---|---|
+| `/etc/systemd/system/m5jobs.slice` | the ceiling (`MemoryMax=40G`, no swap, CPU and IO weight below production) |
+| `/etc/systemd/system/m5-jobd.service` | the daemon (root, sandboxed, only `CAP_DAC_READ_SEARCH`) |
+| `/etc/m5-jobs/policy.json` | projects, accounts, commands, limits, readers, leases |
+| `/usr/local/bin/m5-job` | client |
+| `/run/m5-jobs/sock/jobd.sock` | queue socket; POSIX ACL per allowed account, no group |
+| `/run/m5-jobs/public/ledger.json` | what runs and waits (no argv, no paths); ACL-readable by the policy's readers |
+| `/run/m5-jobs/spool/<id>/spec.json` | the job's argv, root 0400 + read ACL for its account; bind-mounted into the job |
+| `/var/lib/m5-jobs/state.json` | durable queue (root 0600) |
+| `/var/lib/m5-jobs/work/<project>` | job working directory, `0750 <account>` below root-owned `0755` parents |
+
+## Install, verify, remove (owner, sudo)
+
+From a plain checkout owned by you (not a worktree, not another account's), at the accepted commit:
+
+```bash
+cd ~/repos/gille-inference && git fetch origin && git checkout --detach <sha>
+git --no-replace-objects cat-file blob <sha>:deploy/m5-jobs/install.sh | sudo tee /root/m5-jobs-install.sh >/dev/null
+sudo bash /root/m5-jobs-install.sh install <sha> "$PWD"
+```
+
+`install` refuses unless the checkout's HEAD is `<sha>` and the running installer is byte-identical
+to the commit's copy; every installed file comes from the commit. It keeps an existing
+`/etc/m5-jobs/policy.json`, creates the work directories for accounts that exist, starts the
+slice and the daemon, and runs `verify`. `verify` re-checks the files, the units (no drop-ins), the
+slice's `memory.max` against the policy, the work-directory and command paths, and that the
+ledger is fresh, readable by the readers and by nobody else. `remove` refuses while a job runs.
+
+Adding a project: add it to `/etc/m5-jobs/policy.json`, put its command(s) as root-owned `0755`
+files in `/usr/local/lib/m5-jobs/bin/`, re-run `install` (creates the work directory), then
+`sudo systemctl restart m5-jobd`. A queued job survives a daemon restart; after a host reboot,
+jobs that were running are marked `failed (host_reboot)` and never rerun automatically.
+
+## Contract with other components
+
+- **Gateway (INFER-604 PR 2).** Reads the ledger and `m5jobs.slice/memory.stat`; publishes its
+  model cold-start leases in `/run/home-gateway/start-leases.json` before it reads the ledger.
+  `m5-jobd` publishes a job as `starting` before it reads those leases (start fence). Until PR 2
+  is deployed the file is absent and `m5-jobd` treats it as "no cold start in progress".
+- **Window holds.** `window_hold(ttl, allow_running)` (root and `gille-gateway`): with
+  `allow_running=false` it is refused while any job or lease is active; with `true` (used by
+  `m5-host-guard lift`) running jobs continue but nothing new starts.
+- **krutrok (PR 3).** The root dispatcher takes a slot lease per render
+  (`lease_enqueue` → poll `lease_status` → run its steps in `m5jobs-krrender.slice` →
+  `lease_release`). The lease is bound to the dispatcher's InvocationID and is only dropped when
+  the dispatcher is gone **and** its slice is empty.
+- **Observer.** `m5-observe` treats a process below `m5jobs.slice` as supervised only when the
+  ledger lists its exact unit (or an active lease for its slice); anything else there alerts.
+
+## Troubleshooting
+
+- `m5-job: the queue daemon is not reachable` – `systemctl status m5-jobd`; jobs fail closed.
+- Queue never starts: `m5-job queue` shows the reason. `slice_memory_max_mismatch` means the slice
+  file and `jobs_max_gib` in the policy differ; fix one and re-run `install`.
+- A job ended `oom-kill`: it used more than its `--mem`; resubmit with more, up to the
+  project's `max_mem_gib`.
