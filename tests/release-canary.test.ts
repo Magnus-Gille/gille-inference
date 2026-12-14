@@ -43,7 +43,8 @@ describe("canary config", () => {
     expect(c.model).toBe("lfm3-1.7b");
     expect(c.ggufSha256).toBe("8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6");
     expect(c.windowSeconds).toBeLessThanOrEqual(CANARY_LIMITS.maxWindowSeconds);
-    expect(c.arms.map((a) => [a.label, a.required])).toEqual([["f16", true], ["q8kv", false]]);
+    expect(c.arms.map((a) => [a.label, a.required])).toEqual([["f16-nothink", true], ["f16-think", false]]);
+    expect(c.arms[0]!.serverArgs.slice(-2)).toEqual(["--reasoning-budget", "0"]);
   });
 
   it.each([
@@ -64,7 +65,7 @@ describe("canary config", () => {
     ["an unknown arm field", (c: Record<string, unknown>) => { arms(c)[0]!["env"] = {}; }],
     ["no required arm", (c: Record<string, unknown>) => { arms(c)[0]!["required"] = false; }],
     ["a required arm after an optional one", (c: Record<string, unknown>) => { (c["arms"] as unknown[]).reverse(); }],
-    ["duplicate labels", (c: Record<string, unknown>) => { arms(c)[1]!["label"] = "f16"; }],
+    ["duplicate labels", (c: Record<string, unknown>) => { arms(c)[1]!["label"] = "f16-nothink"; }],
     ["a bad sha256", (c: Record<string, unknown>) => { c["ggufSha256"] = "abc"; }],
   ])("refuses %s", (_name, fn) => {
     expect(() => parseCanaryConfig(mutate(fn))).toThrow(/canary config/);
@@ -211,8 +212,8 @@ describe("canary arm against a stand-in server", () => {
     expect(result.serverStopped).toBe(true);
     expect(servers.size).toBe(0);
     expect(await portClosed(5929)).toBe(true);
-    expect(existsSync(join(dir, "f16", "server.log"))).toBe(true);
-    expect(readFileSync(join(dir, "f16", "suite.log"), "utf8").length).toBeGreaterThan(0);
+    expect(existsSync(join(dir, "f16-nothink", "server.log"))).toBe(true);
+    expect(readFileSync(join(dir, "f16-nothink", "suite.log"), "utf8").length).toBeGreaterThan(0);
   }, 60_000);
 
   it("kills the suite and stops the server when a stop rule aborts the arm", async () => {
@@ -247,6 +248,6 @@ describe("canary arm against a stand-in server", () => {
     );
     expect(result.error).toBe("stopped");
     expect(result.serverReady).toBe(false);
-    expect(existsSync(join(dir, "f16", "server.log"))).toBe(false);
+    expect(existsSync(join(dir, "f16-nothink", "server.log"))).toBe(false);
   });
 });
