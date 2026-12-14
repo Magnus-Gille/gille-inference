@@ -4,8 +4,8 @@
 #
 # Owner-run as root on the M5, from a plain checkout of an accepted commit on main:
 #   sudo bash deploy/hermes-voice/install.sh plan               read-only preflight, changes nothing
-#   sudo CLIENT_IPS="100.a.b.c ..." bash deploy/hermes-voice/install.sh install
-#                                                               build, provision, mint keys, start, verify
+#   sudo bash deploy/hermes-voice/install.sh install            build, provision, mint keys, start, verify
+#     (optional CLIENT_IPS="<tailnet IPv4> ..." admits direct API clients besides the phone page)
 #   sudo bash deploy/hermes-voice/install.sh verify             re-run every check on the running unit
 #   sudo bash deploy/hermes-voice/install.sh remove             stop and disable; data and keys stay
 #
@@ -17,14 +17,18 @@
 # listed client addresses, whose sole outbound destination is the gateway at <tailnet-ip>:8080
 # (cgroup BPF address filter plus a UID nftables rule, both checked before every start); a guest
 # gateway key that reaches only qwen4-35b-a3b and whisper-1, and a second guest key for the client
-# that reaches only whisper-1. Touches no GPU, model, backend or gateway code.
+# that reaches only whisper-1; a phone page (INFER-617) served by tailscaled over tailnet HTTPS on
+# port 8443 that proxies /hermes to the API server and /stt to the gateway's transcription route.
+# Touches no GPU, model, backend or gateway code.
 #
-# The host guard (INFER-595) must allow the port first: sudo ALLOW_TCP="22 8080 8642" m5-host-guard apply
+# Direct clients only (CLIENT_IPS): the host guard (INFER-595) must allow the port first:
+#   sudo ALLOW_TCP="22 8080 8642" m5-host-guard apply
 set -euo pipefail
 export LC_ALL=C
 umask 022
 
 ACTION=${1:-}
+CLIENT_IPS=${CLIENT_IPS:-}
 case $ACTION in plan|install|verify|remove) ;; *) echo "usage: $0 plan|install|verify|remove"; exit 2 ;; esac
 [ "$(id -u)" = 0 ] || { echo "ABORT: run as root (sudo bash $0 $ACTION)"; exit 1; }
 
@@ -54,6 +58,8 @@ IMAGE=/var/lib/hermes-voice.img
 IMAGE_SIZE=2G
 TABLE=hermes_voice
 PORT=8642
+WEB_PORT=8443     # phone page (INFER-617): tailscale serve, https on the tailnet only
+WEB=$ETC/web
 GATEWAY_PORT=${GATEWAY_PORT:-8080}
 BACKEND_PORT=${BACKEND_PORT:-8091}
 LIVE_TREE=${LIVE_TREE:-/home/magnus/home-server-eval}
@@ -69,6 +75,10 @@ for c in nft systemctl systemd-run setpriv setfacl getfacl tailscale python3 git
 TS_IP=$(tailscale ip -4 2>/dev/null | head -n1 || true)
 [[ $TS_IP =~ ^100\.([0-9]{1,3})\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || die "no Tailscale IPv4"
 GATEWAY_URL=http://$TS_IP:$GATEWAY_PORT/v1
+# The phone page is served by tailscaled on https://<M5 MagicDNS name>:$WEB_PORT (INFER-617).
+TS_DNS=$(tailscale status --json 2>/dev/null | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))' 2>/dev/null || true)
+[[ $TS_DNS =~ ^[a-z0-9-]+(\.[a-z0-9-]+)*\.ts\.net$ ]] || die "no MagicDNS name for this node (got '$TS_DNS')"
+WEB_ORIGIN=https://$TS_DNS:$WEB_PORT
 PY=$(command -v python3)
 PYV=$("$PY" -c 'import sys; print("%d.%d" % sys.version_info[:2])')
 case $PYV in 3.11|3.12|3.13) ;; *) die "python3 is $PYV; Hermes $HERMES_COMMIT needs 3.11-3.13" ;; esac
@@ -95,6 +105,30 @@ check_clients() {
   CLIENT_IPS=$(printf '%s\n' $CLIENT_IPS | sort -u | xargs)
 }
 
+serve_foreign() {  # prints handlers on $WEB_PORT that are not this script's, empty if none
+  tailscale serve status --json 2>/dev/null | WEB_PORT=$WEB_PORT WEB=$WEB TS_IP=$TS_IP PORT=$PORT GW=$GATEWAY_PORT python3 -I -c '
+import json, os, sys
+raw = sys.stdin.read().strip()
+cfg = json.loads(raw) if raw else {}
+e = os.environ
+mine = {"/": {"Path": e["WEB"]},
+        "/hermes": {"Proxy": "http://%s:%s/v1" % (e["TS_IP"], e["PORT"])},
+        "/stt": {"Proxy": "http://%s:%s/v1/audio/transcriptions" % (e["TS_IP"], e["GW"])}}
+bad = []
+tcp = (cfg.get("TCP") or {}).get(e["WEB_PORT"])
+if tcp is not None and {k for k, v in tcp.items() if v} != {"HTTPS"}:
+    bad.append("tcp:%s %s" % (e["WEB_PORT"], sorted(tcp)))
+if tcp is not None:
+    for hp, web in (cfg.get("Web") or {}).items():
+        if not hp.endswith(":" + e["WEB_PORT"]):
+            continue
+        for mount, h in (web.get("Handlers") or {}).items():
+            h = {k: v for k, v in h.items() if v}
+            if mine.get(mount) != h:
+                bad.append("%s%s" % (hp, mount))
+print(" ".join(bad))'
+}
+
 preflight() {
   echo "== Preflight (read-only)"
   echo "tailnet IP $TS_IP, python $PYV, Hermes $HERMES_COMMIT"
@@ -103,12 +137,21 @@ preflight() {
   if ss -Hltn "sport = :$PORT" | grep -q .; then
     systemctl is-active --quiet "$UNIT" || die "port $PORT is already in use by something else"
   fi
-  # The host guard drops new inbound tailnet connections except the allowed ports.
-  if nft list table inet m5_host_guard >/dev/null 2>&1 \
+  # The host guard drops new inbound tailnet connections except the allowed ports. Only direct
+  # clients need the port; the phone page goes through tailscaled, which connects from $TS_IP.
+  if [ -n "$CLIENT_IPS" ] && nft list table inet m5_host_guard >/dev/null 2>&1 \
      && ! nft list table inet m5_host_guard | grep -Eq "tcp dport .*\b$PORT\b"; then
     msg="host guard (INFER-595) drops tailnet connections to $PORT: first sudo ALLOW_TCP=\"22 8080 $PORT\" m5-host-guard apply"
     [ "$ACTION" = plan ] && echo "WARN: $msg" || die "$msg"
   fi
+  # HTTPS certificates must be enabled for the tailnet (admin console: DNS > HTTPS Certificates).
+  if ! tailscale status --json | python3 -I -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("CertDomains") else 1)'; then
+    msg="tailnet HTTPS certificates are off: enable them in the Tailscale admin console (DNS > HTTPS Certificates)"
+    [ "$ACTION" = plan ] && echo "WARN: $msg" || die "$msg"
+  fi
+  # Port $WEB_PORT of tailscale serve is ours alone; never overwrite someone else's config.
+  local other; other=$(serve_foreign) || die "cannot read tailscale serve status"
+  [ -z "$other" ] || die "tailscale serve already uses port $WEB_PORT for something else: $other"
   "$PY" -I -c 'import ensurepip, venv' 2>/dev/null || die "python3 venv support missing (apt install python3-venv)"
   local avail; avail=$(df -BG --output=avail /var/lib | tail -n1 | tr -dc 0-9)
   [ "$avail" -ge 8 ] || die "less than 8 GiB free on /var/lib"
@@ -122,11 +165,13 @@ if [ "$ACTION" = plan ]; then
   [ -f "$IMAGE" ] && echo "image $IMAGE present" || echo "would create $IMAGE_SIZE image $IMAGE"
   [ -f "$SECRETS" ] && echo "keys present ($SECRETS)" || echo "would mint 2 guest keys (hermes: qwen4-35b-a3b,whisper-1; client: whisper-1)"
   echo "would install $UNIT_FILE (API server on $TS_IP:$PORT for CLIENT_IPS, egress only $TS_IP:$GATEWAY_PORT)"
+  echo "would serve the phone page at $WEB_ORIGIN/ (tailscale serve; /hermes -> :$PORT/v1, /stt -> gateway transcriptions)"
   exit 0
 fi
 
 if [ "$ACTION" = remove ]; then
   # Stops the agent at once. Keys, data and the account stay until the owner deletes them (README).
+  [ -n "$(serve_foreign)" ] || tailscale serve --https="$WEB_PORT" off >/dev/null 2>&1 || true
   systemctl disable --now "$UNIT" "$GUARD" 2>/dev/null || true
   ! systemctl is-active --quiet "$UNIT" || die "$UNIT still active"
   nft delete table inet $TABLE 2>/dev/null || true
@@ -207,7 +252,18 @@ verify() {
   echo "verify OK: $UNIT on $TS_IP:$PORT, egress gateway only, toolsets: memory"
 }
 
-if [ "$ACTION" = verify ]; then verify; exit $?; fi
+verify_web() {  # the phone page: our serve config on $WEB_PORT and the root-owned page
+  local fail=0
+  [ -z "$(serve_foreign)" ] || { echo "FAIL: foreign tailscale serve handlers on $WEB_PORT: $(serve_foreign)"; fail=1; }
+  tailscale serve status --json | grep -q "\"$TS_DNS:$WEB_PORT\"" || { echo "FAIL: tailscale serve has no $TS_DNS:$WEB_PORT"; fail=1; }
+  [ -z "$(find "$WEB" \( ! -user root -o -perm -o+w -o -perm -g+w \) -print -quit 2>/dev/null)" ] && [ -f "$WEB/index.html" ] \
+    || { echo "FAIL: $WEB missing or not root-owned"; fail=1; }
+  [ "$(systemctl show -p Environment --value "$UNIT" | grep -o "API_SERVER_CORS_ORIGINS=[^ ]*")" = "API_SERVER_CORS_ORIGINS=$WEB_ORIGIN" ] \
+    || { echo "FAIL: $UNIT allows another browser origin than $WEB_ORIGIN"; fail=1; }
+  [ "$fail" = 0 ] && echo "verify OK: phone page $WEB_ORIGIN/"
+}
+
+if [ "$ACTION" = verify ]; then verify && verify_web; exit $?; fi
 
 # ---------------------------------------------------------------- install
 check_clients
@@ -351,6 +407,16 @@ else
   echo "keys kept ($SECRETS)"
 fi
 chown root:root "$SECRETS" "$HANDOVER" 2>/dev/null || true; chmod 0600 "$SECRETS" "$HANDOVER" 2>/dev/null || true
+# Phone pairing link (INFER-617): both keys ride in the URL fragment, which the browser never sends
+# to a server; the page stores them on the phone and strips the fragment. Root-only, out of band.
+if [ -f "$HANDOVER" ]; then
+  ( umask 077
+    ak=$(sed -n 's/^HERMES_API_KEY=//p' "$HANDOVER"); ck=$(sed -n 's/^GATEWAY_STT_KEY=//p' "$HANDOVER")
+    [ -n "$ak" ] && [ -n "$ck" ] || die "handover file lacks keys; see README \"Keys\""
+    grep -v '^PHONE_PAIR_URL=' "$HANDOVER" > "$HANDOVER.new"
+    printf 'PHONE_PAIR_URL=%s/#k=%s.%s\n' "$WEB_ORIGIN" "$ak" "$ck" >> "$HANDOVER.new"
+    mv "$HANDOVER.new" "$HANDOVER" )
+fi
 
 echo "== 5. Egress policy and precheck"
 # The M5's own tailnet address is a client too (install/verify checks and the owner's own tests).
@@ -459,6 +525,8 @@ Group=$ACCT
 WorkingDirectory=$HOME_DIR
 Environment=HOME=$HOME_DIR HERMES_HOME=$HOME_DIR
 Environment=API_SERVER_ENABLED=true API_SERVER_HOST=$TS_IP API_SERVER_PORT=$PORT
+# Browsers send Origin; Hermes refuses any origin not listed (the phone page is the only one).
+Environment=API_SERVER_CORS_ORIGINS=$WEB_ORIGIN
 EnvironmentFile=$SECRETS
 ExecStartPre=+$ETC/check.sh
 ExecStart=$RELEASE/venv/bin/python -I $ETC/launch.py
@@ -520,7 +588,18 @@ for _ in $(seq 1 30); do
   curl -s -o /dev/null --max-time 2 "http://$TS_IP:$PORT/v1/models" && break; sleep 2
 done
 verify || die "verification failed (journalctl -u $UNIT)"
+
+echo "== 7. Phone page (INFER-617)"
+install -d -m 0755 -o root -g root "$WEB"
+install -m 0644 -o root -g root "$HERE/web/index.html" "$WEB/index.html.new"; mv "$WEB/index.html.new" "$WEB/index.html"
+tailscale serve --bg --https="$WEB_PORT" --set-path / "$WEB" >/dev/null
+tailscale serve --bg --https="$WEB_PORT" --set-path /hermes "http://$TS_IP:$PORT/v1" >/dev/null
+tailscale serve --bg --https="$WEB_PORT" --set-path /stt "http://$TS_IP:$GATEWAY_PORT/v1/audio/transcriptions" >/dev/null
+[ -z "$(serve_foreign)" ] && tailscale serve status --json | grep -q "\"$TS_DNS:$WEB_PORT\"" \
+  || die "tailscale serve config for $WEB_PORT is not what was set (tailscale serve status)"
+verify_web || die "phone page verification failed"
 systemctl enable "$UNIT"
 trap - EXIT
-echo "== Done. Hermes API server: http://$TS_IP:$PORT/v1 (clients: $CLIENT_IPS)."
-echo "   Client settings (keys): sudo cat $HANDOVER   -> copy to the client out of band."
+echo "== Done. Hermes API server: http://$TS_IP:$PORT/v1 (direct clients: ${CLIENT_IPS:-none})."
+echo "   Phone page: $WEB_ORIGIN/  (tailnet only)"
+echo "   Pairing link with keys: sudo grep PHONE_PAIR_URL $HANDOVER   -> open it on the phone, out of band."
