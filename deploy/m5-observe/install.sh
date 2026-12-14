@@ -42,7 +42,9 @@ command -v setfacl >/dev/null && command -v getfacl >/dev/null || die "setfacl/g
 [ -x /usr/bin/python3 ] || die "/usr/bin/python3 missing"
 
 for u in $READERS; do [[ $u =~ ^[a-z_][a-z0-9_-]*$ ]] || die "bad reader name: $u"; done
-git_() { git -c safe.directory="$REPO" -C "$REPO" "$@"; }
+# Replacement refs could make `git show <sha>:f` return bytes that are not the reviewed commit's.
+git_() { GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 git --no-replace-objects -c core.fsmonitor=false \
+  -c safe.directory="$REPO" -C "$REPO" "$@"; }
 # Stage the reviewed files from commit $SHA into a private directory; nothing comes from the worktree.
 stage() {
   [[ $SHA =~ ^[0-9a-f]{40}$ ]] || die "give the accepted commit's full 40-character SHA"
@@ -71,15 +73,24 @@ set_acl() {
   for u in $(readers); do find "$STATE" -maxdepth 1 -type f -exec setfacl -m "u:$u:r" {} +; done
 }
 
+# The service account must be an unprivileged system account with only its own group.
+check_account() {
+  local uid
+  uid=$(id -u "$SVC_USER" 2>/dev/null) || { echo "$SVC_USER does not exist"; return 1; }
+  [ "$uid" != 0 ] && [ "$uid" -lt 1000 ] || { echo "$SVC_USER has uid $uid (want a system uid, not 0)"; return 1; }
+  [ "$(id -nG "$SVC_USER")" = "$SVC_USER" ] \
+    || { echo "$SVC_USER has extra groups (journal access comes from the unit only)"; return 1; }
+  sudo -n -l -U "$SVC_USER" 2>&1 | grep -q "is not allowed to run sudo" || { echo "$SVC_USER has sudo rights"; return 1; }
+}
+
 verify() {
   local fail=0 u f
-  for f in collect.py; do cmp -s "$STAGE/$f" "$LIBEXEC/$f" || { echo "DIFFERS from $SHA: $LIBEXEC/$f"; fail=1; }; done
+  # Never execute an installed collector that is not the reviewed one.
+  cmp -s "$STAGE/collect.py" "$LIBEXEC/collect.py" || { echo "DIFFERS from $SHA: $LIBEXEC/collect.py"; return 1; }
   for f in m5-observe.service m5-observe.timer; do cmp -s "$STAGE/$f" "$UNITS/$f" || { echo "DIFFERS from $SHA: $UNITS/$f"; fail=1; }; done
   [ "$(systemctl show -p User --value m5-observe.service)" = "$SVC_USER" ] || { echo "service does not run as $SVC_USER"; fail=1; }
-  [ "$(id -u "$SVC_USER")" != 0 ] || { echo "$SVC_USER has uid 0"; fail=1; }
-  [ "$(id -nG "$SVC_USER" | tr ' ' '\n' | sort | tr '\n' ' ')" = "$(printf '%s\n' "$SVC_USER" | sort | tr '\n' ' ')" ] \
-    || { echo "$SVC_USER has extra static groups (journal access comes from the unit only)"; fail=1; }
-  /usr/bin/python3 -I "$LIBEXEC/collect.py" --check-policy || { echo "policy.json has invalid keys"; fail=1; }
+  check_account || fail=1
+  /usr/bin/python3 -I "$STAGE/collect.py" --check-policy || { echo "policy.json has invalid keys"; fail=1; }
   [ "$(stat -c '%U:%G %a' "$LIBEXEC/collect.py")" = "root:root 755" ] || { echo "collect.py not root 0755"; fail=1; }
   [ "$(stat -c '%U %a' "$ETC/policy.json")" = "root 644" ] || { echo "policy.json not root 0644"; fail=1; }
   python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$ETC/policy.json" || { echo "policy.json invalid"; fail=1; }
@@ -127,6 +138,7 @@ case $cmd in
     if ! id -u "$SVC_USER" >/dev/null 2>&1; then
       useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$SVC_USER"
     fi
+    check_account || die "service account check failed; nothing was started"
     install -d -o root -g root -m 0755 "$LIBEXEC" "$ETC"
     install -o root -g root -m 0755 "$STAGE/collect.py" "$LIBEXEC/collect.py"
     install -o root -g root -m 0644 "$STAGE/m5-observe.md" "$LIBEXEC/README"
