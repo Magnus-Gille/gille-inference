@@ -897,9 +897,9 @@ sudo m5-host-guard rollback                     # remove everything
 
 GPU evaluation envelopes that launch their model with `systemd-run --user` (for example
 `scripts/achilles-glm52-m5.sh`, the INFER-583 canary) lose the GPU groups and sit under the 16G
-login cap after apply. A launcher bound to the verified maintenance window, holding the fence until
-the unit has stopped, is INFER-599; until it ships, such an envelope needs the
-owner's explicit plan for GPU access in its envelope.
+login cap after apply. They are blocked until INFER-599 ships a launcher bound to the verified
+exclusive maintenance window and held through cleanup and restoration (AGENTS.md, INFER-563); no
+envelope plan replaces that.
 Apply refuses while a login session holds the GPU. Verify exits 3 ("GPU barrier INCOMPLETE")
 while login processes still carry the render group (log out / restart tmux) or a device stays
 world-accessible.

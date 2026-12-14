@@ -401,6 +401,7 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     const group = readFileSync(join(dir, "group"), "utf8");
     expect(group).toContain("render:x:992:magnus");
     expect(group).toMatch(/video:x:44:.*magnus/);
+    expect(readFileSync(join(dir, "state/log"), "utf8")).toMatch(/gpasswd -a magnus render/);
   });
 
   it("the rendered ruleset parses with the real nft when available", () => {

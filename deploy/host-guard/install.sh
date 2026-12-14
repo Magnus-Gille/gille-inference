@@ -447,7 +447,7 @@ apply_gpu() {
     for g in $GPU_GROUPS; do
       if group_members "$g" | grep -qxF "$name"; then
         # Record first, so rollback re-adds it even if a later step fails.
-        grep -qxF "$name $g" "$ETC/gpu-removed" || echo "$name $g" >>"$ETC/gpu-removed"
+        grep -q "^$name $g " "$ETC/gpu-removed" || echo "$name $g $uid" >>"$ETC/gpu-removed"
         gpasswd -d "$name" "$g" >/dev/null || die "gpasswd -d $name $g failed"
         say "removed $name from $g (takes effect at the next login)"
       fi
@@ -456,7 +456,7 @@ apply_gpu() {
   if llama_swap_has_render; then
     for dev in $(gpu_nodes); do
       world_accessible "$dev" || continue
-      echo "$dev $(stat -c '%a %G' "$dev")" >>"$ETC/gpu-modes"
+      grep -q "^$dev " "$ETC/gpu-modes" 2>/dev/null || echo "$dev $(stat -c '%a %G' "$dev")" >>"$ETC/gpu-modes"
       chgrp render "$dev" && chmod 0660 "$dev" || die "cannot narrow $dev"
       say "narrowed $dev to 0660 root:render"
     done
@@ -485,7 +485,6 @@ apply_net() {
   render_check_timer >"$UNIT_DIR/$CHECK_UNIT.timer"
   chmod 0644 "$UNIT_DIR/$CHECK_UNIT.service" "$UNIT_DIR/$CHECK_UNIT.timer"
   systemctl daemon-reload
-  systemctl enable "$UNIT" "$CHECK_UNIT.timer" >/dev/null 2>&1 || die "systemctl enable failed"
   # An active guard is replaced by one atomic nft transaction (ExecReload); a failed load keeps it.
   if systemctl is-active --quiet "$UNIT"; then
     if ! systemctl reload "$UNIT"; then
@@ -497,6 +496,8 @@ apply_net() {
     systemctl start "$UNIT" || die "loading the tailnet table failed"
   fi
   systemctl start "$CHECK_UNIT.timer" || die "starting the check timer failed"
+  # Enabled for boot only once the table has loaded.
+  systemctl enable "$UNIT" "$CHECK_UNIT.timer" >/dev/null 2>&1 || die "systemctl enable failed"
 }
 
 install_self() {
@@ -772,10 +773,10 @@ do_rollback() {
   done
   local rbfail=$gpufail
   if [ -f "$ETC/gpu-removed" ]; then
-    while read -r name g; do
+    while read -r name g ruid; do
       [ -n "$name" ] || continue
-      if ! passwd_db | awk -F: -v n="$name" '$1 == n {f = 1} END {exit !f}'; then
-        say "account $name no longer exists; not re-added to $g"
+      if ! passwd_db | awk -F: -v n="$name" -v u="$ruid" '$1 == n && $3 == u {f = 1} END {exit !f}'; then
+        say "account $name ($ruid) no longer exists with that UID; not re-added to $g"
       elif gpasswd -a "$name" "$g" >/dev/null; then
         say "re-added $name to $g"
       else
