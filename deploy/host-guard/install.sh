@@ -34,8 +34,9 @@
 #      Owner-approved GPU evaluation envelopes that launch their model with `systemd-run --user`
 #      lose the GPU after apply; a launcher bound to the verified maintenance window (start and
 #      teardown) is INFER-599, not part of this script.
-#      A world-accessible /dev/kfd or renderD* node is narrowed to 0660 root:render (udev rule plus
-#      chmod), but only when llama-swap.service runs as root or has the render group.
+#      A /dev/kfd or /dev/dri/renderD* node with any "other" permission bit is narrowed to 0660,
+#      group render (owner unchanged; udev rule plus chmod), but only when llama-swap.service runs
+#      as root or has the render group. Display nodes (/dev/dri/card*) are only reported.
 #   3. Network: an nftables table drops inbound traffic on the tailnet interface except
 #      established/related replies, ICMP and an allow-list of TCP ports (default 22 ssh and 8080
 #      gateway). A server bound to the tailnet IP outside the gateway is no longer reachable.
@@ -320,6 +321,7 @@ port_allowed() {  # $1 proto, $2 port
 }
 
 gpu_nodes() { local d; for d in "$DEV/kfd" "$DEV"/dri/renderD* "$DEV"/dri/card*; do [ -e "$d" ] && echo "$d"; done; return 0; }
+is_compute_node() { case $1 in */kfd|*/renderD*) return 0 ;; esac; return 1; }   # card* (display) is only reported
 
 world_accessible() { [[ $(stat -c '%a' "$1") =~ [1-7]$ ]]; }   # any "other" bit
 
@@ -390,7 +392,8 @@ do_plan() {
   for dev in $(gpu_nodes); do
     echo "  $dev $(stat -c '%a %U:%G' "$dev")"
     if world_accessible "$dev"; then
-      if llama_swap_has_render; then echo "  narrow $dev to 0660 root:render (llama-swap has the render group)"
+      if ! is_compute_node "$dev"; then echo "  NOTE: display node $dev is world-accessible; left unchanged (not a compute node)"
+      elif llama_swap_has_render; then echo "  narrow $dev to 0660 root:render (llama-swap has the render group)"
       else echo "  WARNING: $dev is world-accessible and llama-swap's render group is not confirmed; left unchanged"; fi
     fi
   done
@@ -472,7 +475,7 @@ apply_gpu() {
   done <"$ETC/accounts"
   if llama_swap_has_render; then
     for dev in $(gpu_nodes); do
-      world_accessible "$dev" || continue
+      is_compute_node "$dev" && world_accessible "$dev" || continue
       grep -q "^$dev " "$ETC/gpu-modes" 2>/dev/null || echo "$dev $(stat -c '%a %G' "$dev")" >>"$ETC/gpu-modes"
       chgrp render "$dev" && chmod 0660 "$dev" || die "cannot narrow $dev"
       say "narrowed $dev to 0660 root:render"
@@ -482,7 +485,7 @@ apply_gpu() {
       install -d -m 0755 "$(dirname "$UDEV_RULE")"
       {
         echo '# INFER-595 m5-host-guard: GPU compute only for the render group (llama-swap, envelope units).'
-        awk '{n = $1; sub(/.*\//, "", n); if (!seen[n]++) printf "KERNEL==\"%s\", GROUP:=\"render\", MODE:=\"0660\"\n", n}' "$ETC/gpu-modes"
+        awk '{n = $1; sub(/.*\//, "", n); ss = (n == "kfd") ? "kfd" : "drm"; if (!seen[n]++) printf "SUBSYSTEM==\"%s\", KERNEL==\"%s\", GROUP:=\"render\", MODE:=\"0660\"\n", ss, n}' "$ETC/gpu-modes"
       } >"$UDEV_RULE"
       chmod 0644 "$UDEV_RULE"
     fi
@@ -684,7 +687,8 @@ do_verify() {
       pending+="cannot read the ACL of $d (getfacl); "
     fi
     if world_accessible "$d"; then
-      if [ -f "$UDEV_RULE" ]; then echo "FAIL: $d is world-accessible again"; fail=1
+      if ! is_compute_node "$d"; then echo "NOTE: display node $d is world-accessible (not narrowed)"
+      elif [ -f "$UDEV_RULE" ]; then echo "FAIL: $d is world-accessible again"; fail=1
       else pending+="$d is world-accessible and llama-swap's render group is not confirmed; "; fi
     fi
   done
@@ -833,7 +837,7 @@ lock() {  # one guard operation at a time (apply, lift, restore, rollback, and t
 case $cmd in
   plan) load_settings; do_plan ;;
   apply) lock; load_settings; do_apply ;;
-  verify) load_settings; do_verify ;;
+  verify) need_root; load_settings; do_verify ;;
   lift) lock; load_settings; do_lift "${2:-120}" ;;
   restore) lock; load_settings; do_restore ;;
   rollback) lock; do_rollback ;;

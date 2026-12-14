@@ -187,8 +187,16 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     expect(r.stdout).not.toContain("narrowed");
     expect(run("rollback").status).toBe(0);
     writeFileSync(join(dir, "proc/555/status"), "Uid:\t994\t994\t994\t994\nGid:\t994\t994\t994\t994\nGroups:\t992 994\n");
+    // A world-accessible display node is reported, never regrouped to render.
+    mkdirSync(join(dir, "dev", "dri"), { recursive: true });
+    writeFileSync(join(dir, "dev", "dri", "card0"), "");
+    chmodSync(join(dir, "dev", "dri", "card0"), 0o666);
     r = run("apply");
     expect(r.status, r.stderr + r.stdout).toBe(0);
+    expect(r.stdout).toContain("display node");
+    expect(readFileSync(join(dir, "state/log"), "utf8")).not.toMatch(/card0/);
+    expect(readFileSync(join(dir, "etc/udev/rules.d/99-m5-host-guard-gpu.rules"), "utf8")).toContain('SUBSYSTEM=="kfd", KERNEL=="kfd"');
+    expect(readFileSync(join(dir, "etc/udev/rules.d/99-m5-host-guard-gpu.rules"), "utf8")).not.toContain("card0");
     expect(r.stdout).toContain("narrowed");
     expect((readFileSync(join(dir, "state/log"), "utf8"))).toMatch(/chgrp render .*\/dev\/kfd/);
     expect(readFileSync(join(dir, "etc/udev/rules.d/99-m5-host-guard-gpu.rules"), "utf8")).toContain('KERNEL=="kfd", GROUP:="render", MODE:="0660"');
