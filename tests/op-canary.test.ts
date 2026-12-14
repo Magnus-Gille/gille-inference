@@ -121,7 +121,7 @@ function finishOnWait(host: CanaryM5, options: { clean?: boolean; selfRevoke?: b
 
 describe("op canary", () => {
   it("is registered next to gate-b", () => {
-    expect(procedures().map((p) => p.name)).toEqual(["gate-b", "canary"]);
+    expect(procedures().map((p) => p.name)).toEqual(["gate-b", "canary", "roster"]);
   });
 
   it("runs start to verified finish in one command with one confirmation", async () => {

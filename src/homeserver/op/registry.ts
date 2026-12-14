@@ -6,7 +6,8 @@
 import type { Procedure } from "./procedure.js";
 import { createCanaryProcedure } from "./procedures/canary.js";
 import { createGateBProcedure } from "./procedures/gate-b.js";
+import { createRosterProcedure } from "./procedures/roster.js";
 
 export function procedures(): Procedure[] {
-  return [createGateBProcedure(), createCanaryProcedure()];
+  return [createGateBProcedure(), createCanaryProcedure(), createRosterProcedure()];
 }

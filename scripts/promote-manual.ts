@@ -54,6 +54,8 @@ import {
   recoverInterruptedPromotion,
   renderManualEntry,
   validateChatWarmupResponse,
+  type ManualPromotionResult,
+  type ManualServingSpec,
   type PromotionCommandResult,
 } from "../src/homeserver/manual-promotion.js";
 import { validateSystemOneResponse, type SystemOneRequest } from "../src/homeserver/systemone-request.js";
@@ -70,9 +72,15 @@ function usage(): never {
   process.exit(2);
 }
 
-function runCommand(argv: string[]): Promise<PromotionCommandResult> {
+/**
+ * Every command is bounded (INFER-607): a hung `systemctl restart` or `install` fails the step
+ * (and so rolls back) instead of outliving a maintenance window.
+ */
+export const COMMAND_TIMEOUT_MS = 90_000;
+
+export function runCommand(argv: string[]): Promise<PromotionCommandResult> {
   return new Promise((resolve) => {
-    execFile(argv[0] as string, argv.slice(1), { encoding: "utf8" }, (error, stdout, stderr) => {
+    execFile(argv[0] as string, argv.slice(1), { encoding: "utf8", timeout: COMMAND_TIMEOUT_MS, killSignal: "SIGKILL" }, (error, stdout, stderr) => {
       resolve({
         code: error && "code" in error ? Number((error as { code: unknown }).code) || 1 : error ? 1 : 0,
         stdout: String(stdout ?? ""),
@@ -124,13 +132,40 @@ async function main(): Promise<void> {
     return;
   }
 
+  const result = await promoteTransactionally(spec, { replace });
+  if (result.unchanged) {
+    console.log(`[promote-manual] '${result.key}' already matches the spec — nothing written, no restart.`);
+  } else {
+    console.log(
+      `[promote-manual] '${result.key}' ${replace ? "was replaced and" : "is live and"} serves (backup: ${result.backupPath}).`,
+    );
+  }
+}
+
+export interface PromoteOptions {
+  replace: boolean;
+  /** argv of the restart; the roster runner (already root) passes it without sudo. */
+  restartCommand?: string[];
+  /** Served-entry ceiling; defaults to PROMOTE_MAX_SERVED / 12. */
+  maxServed?: number;
+}
+
+/**
+ * The full transaction with its lock and recovery record (INFER-545): exported so the window-safe
+ * roster runner (scripts/roster-change.ts, INFER-607) applies exactly the same reviewed path.
+ * A PromotionRolledBackError means the previous config is live again; any other error after the
+ * backup leaves the recovery record, and `--recover` must run before anything else.
+ */
+export async function promoteTransactionally(spec: ManualServingSpec, options: PromoteOptions): Promise<ManualPromotionResult> {
+  const { replace } = options;
+  const restartCommand = options.restartCommand ?? RESTART_CMD;
   // One promotion at a time: an exclusive lock spans read → apply → verify → rollback, so a
   // concurrent run cannot interleave or roll back someone else's promotion.
   const lockFd = acquireLock();
   try {
     refuseIfInterrupted();
     let journalled = false;
-    let result;
+    let result: ManualPromotionResult;
     try {
       result = await applyManualPromotion(
         spec,
@@ -169,8 +204,8 @@ async function main(): Promise<void> {
           },
           sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
           now: () => new Date(),
-          maxServed: MAX_SERVED,
-          restartCommand: RESTART_CMD,
+          maxServed: options.maxServed ?? MAX_SERVED,
+          restartCommand,
         },
         { replace },
       );
@@ -181,16 +216,15 @@ async function main(): Promise<void> {
       throw error;
     }
     if (journalled) unlinkSync(JOURNAL);
-    if (result.unchanged) {
-      console.log(`[promote-manual] '${result.key}' already matches the spec — nothing written, no restart.`);
-    } else {
-      console.log(
-        `[promote-manual] '${result.key}' ${replace ? "was replaced and" : "is live and"} serves (backup: ${result.backupPath}).`,
-      );
-    }
+    return result;
   } finally {
     releaseLock(lockFd);
   }
+}
+
+/** True while an interrupted promotion's recovery record exists (`--recover` must run first). */
+export function promotionPending(): boolean {
+  return existsSync(JOURNAL);
 }
 
 const LOCK = `${CONFIG}.promote.lock`;
@@ -264,12 +298,10 @@ function acquireLock(): number {
         unlinkSync(LOCK);
         continue;
       }
-      console.error(`[promote-manual] another promotion holds ${LOCK} (pid ${owner}) — refusing`);
-      process.exit(1);
+      throw new Error(`[promote-manual] another promotion holds ${LOCK} (pid ${owner}) — refusing`);
     }
   }
-  console.error(`[promote-manual] could not take ${LOCK} — refusing`);
-  process.exit(1);
+  throw new Error(`[promote-manual] could not take ${LOCK} — refusing`);
 }
 
 function releaseLock(fd: number): void {
@@ -286,7 +318,7 @@ function refuseIfInterrupted(): void {
   );
 }
 
-async function modelsListed(): Promise<string[]> {
+export async function modelsListed(): Promise<string[]> {
   const resp = await fetch(`${LLAMASWAP_URL}/v1/models`, {
     signal: AbortSignal.timeout(10_000),
   });
