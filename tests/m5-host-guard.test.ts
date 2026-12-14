@@ -252,7 +252,7 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     expect(nft).not.toContain("udp dport");
     const unit = readFileSync(join(dir, "etc/systemd/system/m5-host-guard-net.service"), "utf8");
     expect(unit).toContain("PartOf=nftables.service");
-    expect(unit).toContain("ReloadPropagatedFrom=nftables.service");
+    expect(unit).not.toContain("ReloadPropagatedFrom");
     expect(unit).toContain("ExecReload=/usr/sbin/nft -f /etc/m5-host-guard/tailnet.nft");
     expect(readFileSync(join(dir, "etc/systemd/system/m5-host-guard-net-check.timer"), "utf8")).toContain("OnCalendar=*:0/2");
     expect(existsSync(join(dir, "usr/local/sbin/m5-host-guard"))).toBe(true);
@@ -428,7 +428,7 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
   it("rollback removes everything and restores GPU group membership", () => {
     expect(run("apply").status).toBe(0);
     const nftDropin = join(dir, "etc/systemd/system/nftables.service.d/90-m5-host-guard.conf");
-    expect(readFileSync(nftDropin, "utf8")).toMatch(/ExecReload=-\/usr\/sbin\/nft -f \/etc\/m5-host-guard\/tailnet.nft/);
+    expect(readFileSync(nftDropin, "utf8")).toMatch(/\nExecReload=\/usr\/sbin\/nft -f \/etc\/m5-host-guard\/tailnet.nft/);
     writeFileSync(nftDropin, "[Service]\n");
     expect(run("verify").stdout).toContain("nftables.service.d");
     const r = run("rollback");

@@ -218,9 +218,9 @@ DefaultDependencies=no
 After=nftables.service
 Before=network-pre.target
 Wants=network-pre.target
-# An nftables restart flushes the whole ruleset; PartOf restarts this unit with it.
+# An nftables restart flushes the whole ruleset; PartOf restarts this unit with it. A reload is
+# covered inside nftables.service's own job by the drop-in (render_nft_dropin).
 PartOf=nftables.service
-ReloadPropagatedFrom=nftables.service
 
 [Service]
 Type=oneshot
@@ -241,7 +241,8 @@ render_nft_dropin() {
 # INFER-595 m5-host-guard: re-load the tailnet table in the same job that flushed it.
 [Service]
 ExecStartPost=-/usr/sbin/nft -f /etc/m5-host-guard/tailnet.nft
-ExecReload=-/usr/sbin/nft -f /etc/m5-host-guard/tailnet.nft
+# No "-": a failed reload is reported to the caller (the service keeps running).
+ExecReload=/usr/sbin/nft -f /etc/m5-host-guard/tailnet.nft
 UNIT
 }
 
@@ -517,9 +518,6 @@ apply_net() {
   render_check >"$UNIT_DIR/$CHECK_UNIT.service"
   render_check_timer >"$UNIT_DIR/$CHECK_UNIT.timer"
   chmod 0644 "$UNIT_DIR/$CHECK_UNIT.service" "$UNIT_DIR/$CHECK_UNIT.timer"
-  install -d -m 0755 "$(dirname "$NFT_DROPIN")"
-  render_nft_dropin >"$NFT_DROPIN"
-  chmod 0644 "$NFT_DROPIN"
   systemctl daemon-reload
   # An active guard is replaced by one atomic nft transaction (ExecReload); a failed load keeps it.
   if systemctl is-active --quiet "$UNIT"; then
@@ -531,6 +529,11 @@ apply_net() {
   else
     systemctl start "$UNIT" || die "loading the tailnet table failed"
   fi
+  # Hook into nftables.service only once the table has loaded.
+  install -d -m 0755 "$(dirname "$NFT_DROPIN")"
+  render_nft_dropin >"$NFT_DROPIN"
+  chmod 0644 "$NFT_DROPIN"
+  systemctl daemon-reload
   systemctl start "$CHECK_UNIT.timer" || die "starting the check timer failed"
   # Enabled for boot only once the table has loaded.
   systemctl enable "$UNIT" "$CHECK_UNIT.timer" >/dev/null 2>&1 || die "systemctl enable failed"
