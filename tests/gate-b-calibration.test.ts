@@ -377,6 +377,29 @@ describe("runGateB", () => {
     const out = await promise;
     expect(host.calls).toEqual([]);
     expect(out.safeToRelease).toBe(false);
+    expect(out.recovery.verified).toBe(false);
+  });
+
+  it("after a headroom refusal, a resident that vanishes later is never reloaded", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "p"], budgeted: new Set(["p"]), big: [] });
+    const host = fakeHost({}, ["p"]);
+    // Ready at the opening read, gone by the recovery read.
+    let reads = 0;
+    const running = host.deps.running;
+    host.deps.running = async (s) => {
+      reads += 1;
+      if (reads === 2) host.resident.clear();
+      return running(s);
+    };
+    const promise = runGateB(plan, host.deps, new AbortController().signal, {
+      ...opts("p"), headroom: { requiredBytes: 98 * GIB, priorReclaimBytes: 0 },
+    });
+    await vi.advanceTimersByTimeAsync(600_000);
+    const out = await promise;
+    expect(host.calls).toEqual([]);
+    expect(out.safetyStop).toBe(true);
+    expect(out.safeToRelease).toBe(false);
+    expect(out.recovery.verified).toBe(false);
   });
 
   it("a headroom refusal keeps the window when oom_kill rises during it", async () => {

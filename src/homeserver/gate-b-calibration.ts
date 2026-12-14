@@ -429,7 +429,8 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
     openingProblem ??= `preflight failed: ${errorText(err)}`;
   }
   openingProblem ??= watch.violation;
-  if (openingProblem !== null) return refuse(openingProblem, { protectedBefore });
+  // Nothing was touched, but the opening residency is not proven, so it is not reported verified.
+  if (openingProblem !== null) return refuse(openingProblem, { protectedBefore, recovery: { attempted: false, verified: false, error: null } });
 
   const overall = setTimeout(() => stop("the 3 hour window ceiling was reached", false), Math.max(0, GATE_B_LIMITS.maxWindowMs - (deps.now() - startedAt)));
   (overall as { unref?: () => void }).unref?.();
@@ -562,12 +563,14 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
     };
   };
 
+  let headroomRefused = false;
   try {
     // Headroom is judged only after the opening residency and window are proven, and as an
     // ordinary abort: recovery then preserves the untouched opening residency and the final
     // checks (residency, window, oom_kill, watch) decide whether the window may be released
     // (Codex r1 on #611).
     if (options.headroom !== undefined && first.usableBytes + options.headroom.priorReclaimBytes < options.headroom.requiredBytes) {
+      headroomRefused = true;
       throw new GateBAbort(
         `usable memory ${gib(first.usableBytes + options.headroom.priorReclaimBytes)} GiB cannot fit the largest planned load (needs ${gib(options.headroom.requiredBytes)} GiB)`,
         false,
@@ -617,6 +620,12 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
     // A load still marked in flight counts only if it is the prior model itself, now ready.
     const alreadyOpening = (inFlight === null || opening.has(inFlight)) && rows.length === opening.size
       && rows.every((r) => opening.has(r.model) && r.state === "ready");
+    if (!alreadyOpening && headroomRefused) {
+      // The run never mutated anything and judged the box too full to load; it must not start
+      // reloading now. The changed residency is recorded and the window is held (Codex r2 on #611).
+      safetyStop = true;
+      throw new GateBAbort("residency changed after the headroom refusal; nothing was unloaded or loaded");
+    }
     if (!alreadyOpening) {
       // An already-correct opening residency is preserved; otherwise unload, then reload the prior.
       await within(unload(bounded(5 * 60_000)), Math.max(0, Math.min(5 * 60_000, remaining())), "the recovery unload");
