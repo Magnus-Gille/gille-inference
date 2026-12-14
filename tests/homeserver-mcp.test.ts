@@ -400,6 +400,8 @@ describe("MCP tools/call list_models", () => {
       openKey
     );
     expect(res.status).toBe(200);
+    // INFER-604: tool results (which may carry m5_memory_busy) are never cached.
+    expect(res.headers.get("cache-control")).toBe("no-store");
     const j = (await res.json()) as {
       result: {
         content: Array<{ type: string; text: string }>;
@@ -1203,6 +1205,9 @@ describe("askFailureMeta", () => {
     const { askFailureMeta } = await import("../src/homeserver/mcp.js");
     expect(askFailureMeta({ ...base, code: "insufficient_memory", retryAfterSeconds: 30 })).toEqual({
       m5_code: "insufficient_memory", retryable: true, retry_after_seconds: 30,
+    });
+    expect(askFailureMeta({ ...base, code: "m5_memory_busy", retryAfterSeconds: 45 })).toEqual({
+      m5_code: "m5_memory_busy", retryable: true, retry_after_seconds: 45,
     });
     expect(askFailureMeta({ ...base, code: "memory_admission_unavailable" })).toEqual({
       m5_code: "memory_admission_unavailable", retryable: false,

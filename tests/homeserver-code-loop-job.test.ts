@@ -612,7 +612,7 @@ describe("startCodeLoop — refusals", () => {
 
     const workrootBefore = readdirSync(workroot).filter((entry) => entry !== ".code-loop-state-v1");
     const refused = await startCodeLoop(req, startCfg(), deps);
-    expect(refused).toMatchObject({ ok: false, refusal: "insufficient_memory", message: "not enough memory" });
+    expect(refused).toMatchObject({ ok: false, refusal: "insufficient_memory", message: "not enough memory", retry_after_seconds: 7 });
     expect(cageSelfTest).not.toHaveBeenCalled();
     expect(acquireLease).not.toHaveBeenCalled();
     expect(spawnPi).not.toHaveBeenCalled();

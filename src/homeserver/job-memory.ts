@@ -9,8 +9,11 @@
  *
  * The kernel is the primary source; the ledger only refines it:
  * - fresh ledger: `cap = min(memory.max, Σ mem_bytes over ledger.running)`;
- * - missing, stale or malformed ledger: `cap = memory.max` while the slice is populated, else 0;
- * - no slice at all (`ENOENT`, not installed): A = 0, memory.max = ∞, populated = false.
+ * - missing ledger (not installed) or stale one (> 30 s, daemon stopped, so it starts nothing):
+ *   `cap = memory.max` while the slice is populated, else 0;
+ * - failed ledger (exists but unreadable, malformed or from the future): unknown, because the live
+ *   daemon publishes a `starting` job before its slice is populated;
+ * - no slice directory at all (`ENOENT`, not installed): A = 0, memory.max = ∞, populated = false.
  * Any other read failure leaves the job state unknown, which callers treat as "jobs active".
  *
  * Content-blind: the ledger carries project names, sizes and deadlines, never argv or paths, and
@@ -164,7 +167,7 @@ export function readJobSlice(
 
 const PROJECT = /^[a-z][a-z0-9]{0,23}$/;
 
-/** The ledger's running reservations; any doubt makes it `stale` or `unavailable`, never trusted. */
+/** The ledger's running reservations; `missing`, `stale` or `failed` are never trusted as content. */
 export function readJobLedger(
   nowS: number,
   read: ReadSmallFile = readSmallFileSync,

@@ -15,12 +15,18 @@ const FRAME_MAX = 32 * 1024;
 
 export class JobQueueHoldError extends Error {}
 
+export interface JobQueueHold {
+  id: string;
+  /** Seconds actually granted (may be less than asked: m5-jobd caps a hold at its max_hold_s). */
+  ttlS: number;
+}
+
 export interface JobWindowHold {
   /**
-   * Holds the job queue for `ttlS` seconds. Returns the hold id, or null when the job queue is not
-   * installed (and job enforcement is off). Throws JobQueueHoldError when it cannot prove the hold.
+   * Holds the job queue for up to `ttlS` seconds. Returns the hold, or null when the job queue is
+   * not installed (and job enforcement is off). Throws JobQueueHoldError when it cannot prove it.
    */
-  hold(ttlS: number): Promise<string | null>;
+  hold(ttlS: number): Promise<JobQueueHold | null>;
   /** Best effort: the hold also expires on its own. */
   release(id: string): Promise<void>;
 }
@@ -94,16 +100,27 @@ export class SocketJobWindowHold implements JobWindowHold {
     this.request = options.request ?? jobdRequest;
   }
 
-  async hold(ttlS: number): Promise<string | null> {
-    let response: Record<string, unknown>;
-    try {
-      response = await this.request(this.socketPath, { op: "window_hold", ttl_s: ttlS, allow_running: false });
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" && !this.options.jobEnforce && isEnoent(this.sliceDir)) return null;
-      throw new JobQueueHoldError("the M5 job queue could not be held (no answer from m5-jobd)");
+  async hold(ttlS: number): Promise<JobQueueHold | null> {
+    let asked = Math.max(10, Math.ceil(ttlS));
+    let response: Record<string, unknown> = {};
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        response = await this.request(this.socketPath, { op: "window_hold", ttl_s: asked, allow_running: false });
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" && !this.options.jobEnforce && isEnoent(this.sliceDir)) return null;
+        throw new JobQueueHoldError("the M5 job queue could not be held (no answer from m5-jobd)");
+      }
+      // Longer than the daemon's ceiling: take its maximum once; the window renews it in time.
+      const max = response.max_ttl_s;
+      if (response.ok !== true && response.error === "bad_ttl" && attempt === 0
+        && typeof max === "number" && Number.isSafeInteger(max) && max >= 10 && max < asked) {
+        asked = max;
+        continue;
+      }
+      break;
     }
-    if (response.ok === true && typeof response.id === "string" && response.id.length > 0) return response.id;
+    if (response.ok === true && typeof response.id === "string" && response.id.length > 0) return { id: response.id, ttlS: asked };
     const reason = typeof response.error === "string" && /^[a-z_]{1,40}$/.test(response.error) ? response.error : "refused";
     throw new JobQueueHoldError(
       reason === "jobs_active"

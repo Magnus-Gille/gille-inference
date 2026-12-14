@@ -200,6 +200,20 @@ describe("runTokenize request boundaries", () => {
     expect(controller.snapshot().inflight).toBe(0);
     expect(inflight.count()).toBe(0);
     expect(mockedRecordUsage).toHaveBeenCalledWith(principal.alias, 0, expect.any(Number), expect.anything());
+    // A memory refusal is an expected resource answer, not a gateway fault.
+    expect(result.trace).toEqual({ traceOutcome: "memory_refused", traceErrorClass: "insufficient_memory" });
+  });
+
+  it("passes m5_memory_busy through as a retryable memory refusal", async () => {
+    mockedAdmitHostMemory.mockResolvedValue({ rejection: { code: "m5_memory_busy", message: "The M5 is busy", retryAfterSeconds: 45, reason: "insufficient_memory" }, lease: null });
+    const { result } = await call(undefined, {
+      config: cfg({ hostMemoryAdmission: {
+        mode: "shadow", jobEnforce: true, modelBudgetBytes: new Map([[MODEL, 1]]), modelReclaimBytes: new Map(), reserveBytes: 1, retryAfterSeconds: 4,
+      } }),
+    });
+    expect(result).toMatchObject({ isError: true, meta: { m5_code: "m5_memory_busy", retryable: true, retry_after_seconds: 45 },
+      trace: { traceOutcome: "memory_refused", traceErrorClass: "m5_memory_busy" } });
+    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
   });
 });
 

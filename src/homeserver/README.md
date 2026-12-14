@@ -1146,11 +1146,15 @@ and never persisted); lookup is timing-safe. Each request then passes the spine:
    `/run/m5-jobs/public/ledger.json`, capped by `/m5jobs.slice` `memory.max`) minus what they already
    hold (anon+shmem). Before reading anything the gateway publishes its cold start in the start-fence
    file (`/run/home-gateway/start-leases.json`, owner-only) so `m5-jobd` never starts a job on top of
-   it; a fence it cannot write refuses the start (`start_fence_unavailable`). While a job runs, or the
-   ledger/slice cannot be read (stale > 30 s, malformed, unreadable), every refusal is enforced even
+   it; a fence it cannot write refuses the start (`start_fence_unavailable`). A missing ledger (not
+   installed) or a stale one (> 30 s, daemon stopped) falls back to the slice (`memory.max` while it
+   is populated, else nothing); a ledger that exists but cannot be read or trusted, or an unreadable
+   slice, is unknown. While a job runs or the state is unknown, every refusal is enforced even
    in `shadow` and returns `503 m5_memory_busy` with `Retry-After` (earliest job deadline, 5–600 s).
-   Resident models keep serving. The log adds `jobsActive`, `jobLedger` and `startFence`, never
-   project names. See `docs/m5-jobs.md`.
+   Resident models keep serving. The log adds `jobsActive`, `jobLedger` (`ok|missing|stale|failed|off`)
+   and `startFence`, never project names. The exclusive maintenance window also holds the job queue
+   (`window_hold`) for its whole lifetime and is refused (`503 server_busy`) while a job runs.
+   See `docs/m5-jobs.md`.
 
    Covered paths are chat (`/v1/chat/completions`, MCP `ask`), every M5 inference inside `/delegate`
    (primary, format retry, disagreement secondary and escalation shadow), its background review

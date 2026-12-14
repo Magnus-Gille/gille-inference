@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import {
   admitHostMemoryWithLease,
@@ -297,12 +298,51 @@ describe("maintenance window holds the job queue (INFER-604)", () => {
 
   it("holds the queue for the drain plus the window and releases it on close", async () => {
     const events: string[] = [];
-    const hold: JobWindowHold = { hold: async (ttl) => { events.push(`hold:${ttl}`); return "h1"; }, release: async (id) => { events.push(`release:${id}`); } };
+    const hold: JobWindowHold = { hold: async (ttl) => { events.push(`hold:${ttl}`); return { id: "h1", ttlS: ttl }; }, release: async (id) => { events.push(`release:${id}`); } };
     const w = new ExclusiveMaintenanceWindow(ctrl(), base(hold, events));
     const opened = await w.open({ ttlMs: 60_000, drainTimeoutMs: 10_000, model: "m", purpose: "t" });
-    expect(events).toEqual(["hold:75"]);
+    // Window + both drain phases + 5 s margin.
+    expect(events).toEqual(["hold:85"]);
     await w.close(opened.token);
-    expect(events).toEqual(["hold:75", "gpu-release", "release:h1"]);
+    expect(events).toEqual(["hold:85", "gpu-release", "release:h1"]);
+  });
+
+  it("a hold capped below the window is replaced when the window starts and renewed until close", async () => {
+    const events: string[] = [];
+    let n = 0;
+    const hold: JobWindowHold = {
+      hold: async (ttl) => { n++; events.push(`hold:${ttl}`); return { id: `h${n}`, ttlS: Math.min(ttl, 30) }; },
+      release: async (id) => { events.push(`release:${id}`); },
+    };
+    const w = new ExclusiveMaintenanceWindow(ctrl(), { ...base(hold, events), now: () => 0 });
+    const opened = await w.open({ ttlMs: 60_000, drainTimeoutMs: 10_000, model: "m", purpose: "t" });
+    expect(events).toEqual(["hold:85", "hold:65", "release:h1"]);
+    await w.close(opened.token);
+    expect(events).toEqual(["hold:85", "hold:65", "release:h1", "gpu-release", "release:h2"]);
+  });
+
+  it("renews the hold before it expires and closes the window if a renewal fails", async () => {
+    vi.useFakeTimers();
+    try {
+      const events: string[] = [];
+      let n = 0;
+      let fail = false;
+      const hold: JobWindowHold = {
+        hold: async (ttl) => { n++; events.push(`hold:${ttl}`); if (fail) throw new JobQueueHoldError("no answer"); return { id: `h${n}`, ttlS: Math.min(ttl, 30) }; },
+        release: async (id) => { events.push(`release:${id}`); },
+      };
+      const w = new ExclusiveMaintenanceWindow(ctrl(), { ...base(hold, events), now: () => Date.now() });
+      await w.open({ ttlMs: 120_000, drainTimeoutMs: 10_000, model: "m", purpose: "t" });
+      expect(events).toEqual(["hold:145", "hold:125", "release:h1"]);
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect(events.slice(3)).toEqual(["hold:110", "release:h2"]);
+      fail = true;
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect(events.slice(5)).toEqual(["hold:95", "gpu-release", "release:h3"]);
+      expect(w.status()).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a running job (or no answer) refuses the window as busy and gives the GPU lease back", async () => {
@@ -322,7 +362,15 @@ describe("maintenance window holds the job queue (INFER-604)", () => {
     const refused = async () => ({ ok: false, error: "jobs_active" });
     await expect(new SocketJobWindowHold({ jobEnforce: false, request: refused }).hold(30)).rejects.toThrow(/batch jobs are running/);
     const granted = async () => ({ ok: true, id: "abc" });
-    expect(await new SocketJobWindowHold({ jobEnforce: true, request: granted }).hold(30)).toBe("abc");
+    expect(await new SocketJobWindowHold({ jobEnforce: true, request: granted }).hold(30)).toEqual({ id: "abc", ttlS: 30 });
+    // Above the daemon's ceiling: retried once at its maximum.
+    const asked: number[] = [];
+    const capped = async (_p: string, r: Record<string, unknown>) => {
+      asked.push(r["ttl_s"] as number);
+      return (r["ttl_s"] as number) > 14_400 ? { ok: false, error: "bad_ttl", max_ttl_s: 14_400 } : { ok: true, id: "c" };
+    };
+    expect(await new SocketJobWindowHold({ jobEnforce: true, request: capped }).hold(14_465)).toEqual({ id: "c", ttlS: 14_400 });
+    expect(asked).toEqual([14_465, 14_400]);
   });
 
   it("socket client speaks one newline-JSON frame per connection", async () => {
@@ -343,5 +391,81 @@ describe("maintenance window holds the job queue (INFER-604)", () => {
     } finally {
       await new Promise<void>((r) => server.close(() => r()));
     }
+  });
+});
+
+describe("two-sided start fence against m5-jobd (INFER-604 Klart när #6)", () => {
+  const JOBD = join(process.cwd(), "deploy/m5-jobs/m5-jobd.py");
+  // m5-jobd's own reader of the gateway file and its own start rule, on the bytes the gateway wrote.
+  const PY = `
+import importlib.util, json, sys, types
+spec = importlib.util.spec_from_file_location("m5jobd", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+doc = json.load(open(sys.argv[2]))
+fake = types.SimpleNamespace(gateway_leases=doc["leases_path"])
+lease_bytes, unknown = m.Host.gateway_start_leases(fake, doc["now"])
+pol = m.parse_policy(doc["policy"])
+state = {"jobs": doc["jobs"], "leases": [], "holds": [], "last_start_seq": {}}
+cand = [j for j in state["jobs"] if j["state"] == "queued"][0]
+mem = dict(doc["memory"], gateway_lease_bytes=lease_bytes, gateway_unknown=unknown)
+print(json.dumps({"lease_bytes": lease_bytes, "unknown": unknown, "blocked": m.fit_check(state, pol, mem, cand, doc["now"])}))
+`;
+  const policy = {
+    schema: "m5-jobs-policy/v1", jobs_max_gib: 40, floor_gib: 20, global_slots: 1, max_queued_per_project: 10,
+    owner_aging_hours: 6, max_hold_hours: 4, readers: [], window_clients: [],
+    projects: { dronelab: { account: "nobody", max_mem_gib: 40, max_runtime_hours: 2, commands: { eval: { exe: "/x" } } } },
+  };
+  const job = { id: "j1", project: "dronelab", class: "project", seq: 1, enqueued_at: 0, mem_bytes: 40 * GIB, state: "queued" };
+  const hostMem = { available: 95 * GIB, cma_free: 0, slice_max: 40 * GIB, slice_anon_shmem: 0, slice_populated: false };
+  const conf: HostMemoryAdmissionConfig = { mode: "shadow", jobEnforce: true, modelBudgetBytes: new Map([["big", 70 * GIB]]),
+    modelReclaimBytes: new Map(), reserveBytes: 20 * GIB, retryAfterSeconds: 30 };
+  const memory = async () => ({ ok: true as const,
+    memory: { memTotalBytes: 124 * GIB, memAvailableBytes: 95 * GIB, cmaFreeBytes: 0, gttUsedBytes: null, gttTotalBytes: null } });
+
+  function jobdSees(leasesPath: string): { lease_bytes: number; unknown: boolean; blocked: string | null } {
+    const p = join(dir, "decide.json");
+    writeFileSync(p, JSON.stringify({ leases_path: leasesPath, now: Date.now() / 1000, policy, jobs: [job], memory: hostMem }));
+    const r = spawnSync("python3", ["-I", "-c", PY, JOBD, p], { encoding: "utf8" });
+    expect(r.status, r.stderr).toBe(0);
+    return JSON.parse(r.stdout);
+  }
+  // The ledger as m5-jobd publishes a job it is starting (slice not yet populated).
+  const ledgerWith = (starting: boolean): JobMemoryReaders => ({
+    readSlice: () => ({ missing: false, populated: false, memoryMax: 40 * GIB, anonShmemBytes: 0 }),
+    readLedger: () => starting
+      ? { status: "ok", reservedBytes: 40 * GIB, running: [{ project: "dronelab", memBytes: 40 * GIB, deadline: null }] }
+      : { status: "ok", reservedBytes: 0, running: [] },
+  });
+
+  it("simultaneous: both have published before either reads, and neither starts", async () => {
+    const path = join(dir, "start-leases.json");
+    const snapshot = join(dir, "at-read.json");
+    const file = new StartLeaseFile(path, conf.modelBudgetBytes, () => {});
+    const r = await admitHostMemoryWithLease(conf, "big", {
+      getRunning: async () => [],
+      // m5-jobd reads the gateway file at the same moment the gateway reads memory.
+      readMemory: async () => { writeFileSync(snapshot, readFileSync(path)); return memory(); },
+      jobMemory: ledgerWith(true), leases: new StartLeaseRegistry(), startLeaseFile: file, log: () => {},
+    });
+    expect(r.rejection?.code).toBe("m5_memory_busy");
+    expect(jobdSees(snapshot)).toEqual({ lease_bytes: 70 * GIB, unknown: false, blocked: "host_memory" });
+    // The refused candidate is withdrawn, so the job goes ahead on its next tick.
+    expect(jobdSees(path).blocked).toBeNull();
+  });
+
+  it("gateway first: an admitted cold start keeps the job out until its lease ends", async () => {
+    const path = join(dir, "start-leases.json");
+    const leases = new StartLeaseRegistry();
+    const file = new StartLeaseFile(path, conf.modelBudgetBytes, () => {});
+    leases.onChange(() => { file.write(leases.startLeases()); });
+    const r = await admitHostMemoryWithLease(conf, "big", { getRunning: async () => [], readMemory: memory, jobMemory: ledgerWith(false), leases, startLeaseFile: file, log: () => {} });
+    expect(r.rejection).toBeNull();
+    expect(jobdSees(path).blocked).toBe("host_memory");
+    r.lease!.release();
+    expect(jobdSees(path).blocked).toBeNull();
+  });
+
+  it("job first: a job published as starting keeps the cold start out", async () => {
+    const r = await admitHostMemoryWithLease(conf, "big", { getRunning: async () => [], readMemory: memory, jobMemory: ledgerWith(true), leases: new StartLeaseRegistry(), startLeaseFile: new StartLeaseFile(join(dir, "s.json"), conf.modelBudgetBytes, () => {}), log: () => {} });
+    expect(r.rejection).toMatchObject({ code: "m5_memory_busy", reason: "insufficient_memory" });
   });
 });

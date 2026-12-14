@@ -135,8 +135,11 @@ Then a model start that would not fit while a job runs gets `503 m5_memory_busy`
   `mem_bytes` reservation: jobs in `starting`, `running` or `cancelling`, and `kind: "lease"`
   entries in `granted`, even while the slice is momentarily empty between krutrok steps. The
   gateway (PR 2) therefore sums `mem_bytes` over **all** of `running`, treats a non-empty `running`
-  as "jobs active" whatever `slice.populated` says, and treats a missing, stale (> 30 s) or
-  malformed ledger as unknown (fail closed).
+  as "jobs active" whatever `slice.populated` says. A missing ledger (not installed) or a stale
+  one (> 30 s, daemon stopped) falls back to the kernel: the slice's `memory.max` while it is
+  populated, else nothing. A ledger that exists but cannot be read or trusted (permissions,
+  malformed, future timestamp) is unknown and fails closed. The gateway log's `jobLedger` is
+  `ok|missing|stale|failed|off`.
 - **Window holds.** `window_hold(ttl, allow_running)` (root and `gille-gateway`, at most 16 active): with
   `allow_running=false` it is refused while any job or lease is active; with `true` (used by
   `m5-host-guard lift`) running jobs continue but nothing new starts.

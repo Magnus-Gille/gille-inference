@@ -305,7 +305,7 @@ describe("parseHostMemoryMode / config", () => {
       vi.resetModules();
       return (await import("../src/homeserver/config.js")).loadConfig();
     };
-    it("defaults: off, no budgets, 12 GiB reserve, 30 s", async () => {
+    it("defaults: off, no budgets, 20 GiB reserve, 30 s", async () => {
       for (const k of keys) delete process.env[k];
       const c = (await freshLoad()).hostMemoryAdmission;
       expect(c.mode).toBe("off");
