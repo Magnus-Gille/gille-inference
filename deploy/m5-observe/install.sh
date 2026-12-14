@@ -60,11 +60,14 @@ stage() {
   [ -n "$REPO" ] && [ -d "$REPO" ] || die "give the checkout as the third argument"
   REPO=$(readlink -f "$REPO")
   # Only a checkout of root or the invoking owner: another account could forge loose objects or
-  # repository config that root would read (e.g. an agent's checkout).
+  # repository config that root would read (e.g. an agent's checkout). Checked before git runs.
   local gd cd want
   want=${SUDO_UID:-0}
-  gd=$(git_ rev-parse --absolute-git-dir) && cd=$(readlink -f "$(git_ rev-parse --path-format=absolute --git-common-dir)") \
-    || die "$REPO is not a git checkout"
+  for d in "$REPO" "$(readlink -f "$REPO/.git")"; do
+    case $(stat -c %u "$d") in 0|"$want") ;; *) die "$d belongs to another account; use your own checkout" ;; esac
+  done
+  gd=$(readlink -f "$(git_ rev-parse --absolute-git-dir)") \
+    && cd=$(readlink -f "$(git_ rev-parse --path-format=absolute --git-common-dir)") || die "$REPO is not a git checkout"
   for d in "$REPO" "$gd" "$cd" "$cd/objects"; do
     case $(stat -c %u "$d") in 0|"$want") ;; *) die "$d belongs to another account; use your own checkout" ;; esac
   done
@@ -257,6 +260,7 @@ case $cmd in
     systemctl enable --now m5-observe.timer
     if ! verify; then
       systemctl disable --now m5-observe.timer || true
+      systemctl stop m5-observe.service || true
       die "verify failed; the timer was disabled again"
     fi
     echo "== First snapshot:"
