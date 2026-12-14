@@ -43,7 +43,8 @@
 #      Container ports published from the tailnet (Docker DNAT) are dropped in a forward chain.
 #      Loopback and the LAN are untouched (local health checks reach the gateway via lo); a server
 #      on 0.0.0.0 or the LAN IP stays reachable from the LAN, and `tailscale serve` bypasses nft.
-#      A check timer re-loads the table every 2 minutes if an nftables reload flushed it.
+#      A drop-in for nftables.service re-loads the table in the same start/reload job that ran
+#      `flush ruleset`; a check timer re-loads it every 2 minutes if anything else flushed it.
 #
 # Not changed on purpose: llama-swap's OOMScoreAdjust=900 (deploy/systemd/llama-swap-memory.conf,
 # issue #354). With barriers 1 and 2 a login session can no longer cause a host-wide OOM: its
@@ -90,6 +91,7 @@ GPU_GROUPS="render video"
 DEV=${M5_HOST_GUARD_DEV:-/dev}
 UDEV_RULE=$P/etc/udev/rules.d/99-m5-host-guard-gpu.rules
 CHECK_UNIT=m5-host-guard-net-check
+NFT_DROPIN=$UNIT_DIR/nftables.service.d/90-m5-host-guard.conf
 cmd=${1:-plan}
 
 die() { echo "ABORT: $*" >&2; exit 1; }
@@ -229,6 +231,17 @@ ExecStop=-/usr/sbin/nft delete table inet $TABLE
 
 [Install]
 WantedBy=multi-user.target
+UNIT
+}
+
+# nftables.service's reload/start runs `flush ruleset`. Appending our load to the same job closes
+# the gap a separate propagated reload job leaves (the check timer stays as a backstop).
+render_nft_dropin() {
+  cat <<'UNIT'
+# INFER-595 m5-host-guard: re-load the tailnet table in the same job that flushed it.
+[Service]
+ExecStartPost=-/usr/sbin/nft -f /etc/m5-host-guard/tailnet.nft
+ExecReload=-/usr/sbin/nft -f /etc/m5-host-guard/tailnet.nft
 UNIT
 }
 
@@ -393,7 +406,7 @@ do_plan() {
     echo "  $dev $(stat -c '%a %U:%G' "$dev")"
     if world_accessible "$dev"; then
       if ! is_compute_node "$dev"; then echo "  NOTE: display node $dev is world-accessible; left unchanged (not a compute node)"
-      elif llama_swap_has_render; then echo "  narrow $dev to 0660 root:render (llama-swap has the render group)"
+      elif llama_swap_has_render; then echo "  narrow $dev to mode 0660, group render (llama-swap has the render group)"
       else echo "  WARNING: $dev is world-accessible and llama-swap's render group is not confirmed; left unchanged"; fi
     fi
   done
@@ -478,7 +491,7 @@ apply_gpu() {
       is_compute_node "$dev" && world_accessible "$dev" || continue
       grep -q "^$dev " "$ETC/gpu-modes" 2>/dev/null || echo "$dev $(stat -c '%a %G' "$dev")" >>"$ETC/gpu-modes"
       chgrp render "$dev" && chmod 0660 "$dev" || die "cannot narrow $dev"
-      say "narrowed $dev to 0660 root:render"
+      say "narrowed $dev to mode 0660, group render"
     done
     # Persist only for the nodes this guard narrowed (and recorded for rollback).
     if [ -s "$ETC/gpu-modes" ]; then
@@ -504,6 +517,9 @@ apply_net() {
   render_check >"$UNIT_DIR/$CHECK_UNIT.service"
   render_check_timer >"$UNIT_DIR/$CHECK_UNIT.timer"
   chmod 0644 "$UNIT_DIR/$CHECK_UNIT.service" "$UNIT_DIR/$CHECK_UNIT.timer"
+  install -d -m 0755 "$(dirname "$NFT_DROPIN")"
+  render_nft_dropin >"$NFT_DROPIN"
+  chmod 0644 "$NFT_DROPIN"
   systemctl daemon-reload
   # An active guard is replaced by one atomic nft transaction (ExecReload); a failed load keeps it.
   if systemctl is-active --quiet "$UNIT"; then
@@ -663,6 +679,7 @@ do_verify() {
   systemctl is-active --quiet "$UNIT" || { echo "FAIL: $UNIT not active"; fail=1; }
   systemctl is-enabled --quiet "$CHECK_UNIT.timer" || { echo "FAIL: $CHECK_UNIT.timer not enabled"; fail=1; }
   systemctl is-active --quiet "$CHECK_UNIT.timer" || { echo "FAIL: $CHECK_UNIT.timer not active"; fail=1; }
+  if ! cmp -s "$NFT_DROPIN" <(render_nft_dropin); then echo "FAIL: $NFT_DROPIN missing or changed"; fail=1; fi
   local gids n=0 pid pending="" lu pids
   gids=" $(awk -F: '$1 == "render" || $1 == "video" {printf "%s ", $3}' "$GROUPDB")"
   while read -r lu _; do
@@ -687,7 +704,7 @@ do_verify() {
       pending+="cannot read the ACL of $d (getfacl); "
     fi
     if world_accessible "$d"; then
-      if ! is_compute_node "$d"; then echo "NOTE: display node $d is world-accessible (not narrowed)"
+      if ! is_compute_node "$d"; then pending+="display node $d is world-accessible (not narrowed; fix its udev mode); "
       elif [ -f "$UDEV_RULE" ]; then echo "FAIL: $d is world-accessible again"; fail=1
       else pending+="$d is world-accessible and llama-swap's render group is not confirmed; "; fi
     fi
@@ -773,6 +790,11 @@ do_rollback() {
   systemctl stop m5-host-guard-restore.timer m5-host-guard-restore.service >/dev/null 2>&1 || true
   systemctl disable --now "$CHECK_UNIT.timer" >/dev/null 2>&1 || true
   systemctl stop "$CHECK_UNIT.service" >/dev/null 2>&1 || true   # waits for a running check
+  # An nftables reload must not bring the table back once it is deleted.
+  if [ -e "$NFT_DROPIN" ]; then
+    rm -f "$NFT_DROPIN"; rmdir "$(dirname "$NFT_DROPIN")" 2>/dev/null || true
+    systemctl daemon-reload
+  fi
   systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
   nft delete table inet "$TABLE" 2>/dev/null || true
   if nft list table inet "$TABLE" >/dev/null 2>&1 || systemctl is-active --quiet "$UNIT" \

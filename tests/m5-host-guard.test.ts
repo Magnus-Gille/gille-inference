@@ -192,11 +192,13 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     writeFileSync(join(dir, "dev", "dri", "card0"), "");
     chmodSync(join(dir, "dev", "dri", "card0"), 0o666);
     r = run("apply");
-    expect(r.status, r.stderr + r.stdout).toBe(0);
+    expect(r.status, r.stderr + r.stdout).toBe(3);
     expect(r.stdout).toContain("display node");
     expect(readFileSync(join(dir, "state/log"), "utf8")).not.toMatch(/card0/);
     expect(readFileSync(join(dir, "etc/udev/rules.d/99-m5-host-guard-gpu.rules"), "utf8")).toContain('SUBSYSTEM=="kfd", KERNEL=="kfd"');
     expect(readFileSync(join(dir, "etc/udev/rules.d/99-m5-host-guard-gpu.rules"), "utf8")).not.toContain("card0");
+    chmodSync(join(dir, "dev", "dri", "card0"), 0o660);
+    expect(run("verify").status).toBe(0);
     expect(r.stdout).toContain("narrowed");
     expect((readFileSync(join(dir, "state/log"), "utf8"))).toMatch(/chgrp render .*\/dev\/kfd/);
     expect(readFileSync(join(dir, "etc/udev/rules.d/99-m5-host-guard-gpu.rules"), "utf8")).toContain('KERNEL=="kfd", GROUP:="render", MODE:="0660"');
@@ -425,10 +427,15 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
 
   it("rollback removes everything and restores GPU group membership", () => {
     expect(run("apply").status).toBe(0);
+    const nftDropin = join(dir, "etc/systemd/system/nftables.service.d/90-m5-host-guard.conf");
+    expect(readFileSync(nftDropin, "utf8")).toMatch(/ExecReload=-\/usr\/sbin\/nft -f \/etc\/m5-host-guard\/tailnet.nft/);
+    writeFileSync(nftDropin, "[Service]\n");
+    expect(run("verify").stdout).toContain("nftables.service.d");
     const r = run("rollback");
     expect(r.status, r.stderr).toBe(0);
     expect(existsSync(join(dir, "etc/systemd/system/user-1000.slice.d/90-m5-host-guard.conf"))).toBe(false);
     expect(existsSync(join(dir, "etc/systemd/system/m5-host-guard-net.service"))).toBe(false);
+    expect(existsSync(nftDropin)).toBe(false);
     expect(existsSync(join(dir, "state/loaded"))).toBe(false);
     expect(existsSync(join(dir, "usr/local/sbin/m5-host-guard"))).toBe(false);
     expect(readFileSync(join(env.CG, "user.slice/user-1000.slice/memory.max"), "utf8").trim()).toBe("max");

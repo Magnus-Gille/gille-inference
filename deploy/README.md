@@ -881,7 +881,8 @@ memory, GPU or tailnet ports away from production. It caps every human login acc
 `user-UID.slice` (MemoryHigh 12G, MemoryMax 16G, no swap), removes human accounts from the
 `render`/`video` groups (GPU memory is charged to no cgroup), and loads an nftables table that
 drops new inbound tailnet traffic except ssh and the gateway (8080), including Docker-published
-ports; a 2-minute timer re-loads the table if an nftables reload flushed it. A
+ports; an `nftables.service` drop-in re-loads the table in the same job that flushed the ruleset,
+and a 2-minute timer re-loads it if anything else flushed it. A
 `/dev/kfd`/`renderD*` node with any "other" permission bit is narrowed to mode `0660`, group `render`,
 only when llama-swap has the render group; display nodes (`card*`) are only reported. Supervised units (llama-swap, gateway, `claude-rc*`, krutrok render, op tool, envelope
 units) are not in user slices and are unaffected; llama-swap's `OOMScoreAdjust=900` is unchanged.
