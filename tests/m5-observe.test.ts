@@ -145,6 +145,11 @@ describe("m5-observe collector", () => {
     const pids = (kind: string) => snap.alerts.filter((a: any) => a.kind === kind).map((a: any) => a.text);
     expect(pids("unsupervised_process").some((t: string) => t.includes("pid 300") && t.includes("listens on tcp 127.0.0.1:8096"))).toBe(true);
     expect(pids("unsupervised_process").some((t: string) => t.includes("pid 400") && t.includes("uses the GPU"))).toBe(true);
+    // INFER-616: an unsupervised GPU user is critical (pushed to the owner); a small login process is not.
+    const sev = (pid: number) => snap.alerts.find((a: any) => a.kind === "unsupervised_process" && a.text.includes(`pid ${pid} `))?.severity;
+    expect(sev(400)).toBe("critical");
+    expect(sev(300)).toBe("critical"); // model server, 12 GiB, no GPU
+    expect(sev(800)).toBe("warning");
     expect(pids("exposed_listener")).toHaveLength(1);
     expect(pids("exposed_listener")[0]).toContain("100.64.0.10:18099");
     expect(pids("secret_in_argv")).toHaveLength(3);

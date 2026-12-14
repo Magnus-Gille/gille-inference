@@ -1,0 +1,11 @@
+[Unit]
+Description=Push critical M5 observer alerts to the owner every minute (INFER-616)
+
+[Timer]
+# 30 s after the timer starts, then 60 s after each run: a new alert is sent within about a minute.
+OnActiveSec=30s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

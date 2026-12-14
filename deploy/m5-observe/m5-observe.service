@@ -29,6 +29,8 @@ InaccessiblePaths=-/root -/etc/shadow -/etc/gshadow -/etc/sudoers -/etc/sudoers.
 InaccessiblePaths=-/var/lib/tailscale -/etc/cloudflared -/home/magnus/.ssh -/home/magnus/.gnupg -/home/magnus/.claude
 InaccessiblePaths=-/home/magnus/home-server-eval -/home/claude-op/.claude -/home/claude-op/.ssh -/home/claude-op/.codex
 InaccessiblePaths=-/home/magnus/.codex -/home/magnus/.config/gh -/home/magnus/.aws -/etc/claude-op -/etc/ssl/private
+# The notifier's credential (INFER-616) is a secret store too.
+InaccessiblePaths=-/etc/m5-observe/notify.env -/var/lib/m5-observe-notify -/run/credentials
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes

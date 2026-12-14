@@ -1,0 +1,255 @@
+#!/usr/bin/python3 -I
+"""Push critical M5 observer alerts to the owner (INFER-616). Runbook: docs/m5-observe.md.
+
+The collector (collect.py) stays network-free; this separate, unprivileged oneshot reads the
+snapshot it wrote (snapshot.json, replaced atomically each minute) and sends the owner one short
+message per run through Ratatoskr's authenticated tailnet-only /api/send endpoint, the same channel
+as the autonomy hook (deploy/autonomy-notify.sh).
+
+It diffs the snapshot's critical alerts against what it already sent (state.json): a critical
+alert not sent yet is pushed, also one that was raised earlier as a warning and became critical
+(an alert key does not carry its severity); a sent alert that is no longer in the snapshot is
+pushed as cleared (an alert that dips back to a warning stays "sent" until it disappears, so a value
+hovering at a threshold is reported once, not every minute). No log cursor is involved, so a torn read, a log rewrite or a clock step cannot
+make it skip an alert; a critical that appears and clears between two runs (about a minute) is not
+seen. A snapshot that is missing or stale once state exists is itself pushed as critical
+("observer-stale"), so a dead observer is not silent. The text is the observer's own alert text, which is content-blind (program, pid, user,
+unit, port; argv values are never stored by the collector).
+
+Delivery is at least once: the state is written only after Ratatoskr accepts the message. The
+first run (no state) always sends a message, also when nothing is critical, so the install proves
+the credential and the sandboxed route.
+
+The credential comes from systemd LoadCredential (file "ratatoskr" in $CREDENTIALS_DIRECTORY,
+lines RATATOSKR_SEND_API_KEY=… and RATATOSKR_OWNER_CHAT_ID=…, optional M5_OBSERVE_NOTIFY_URL=…). It is never
+put on a command line, logged or written to the state directory.
+"""
+import argparse
+import datetime
+import http.client
+import json
+import os
+import stat
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+
+DEFAULT_URL = "http://huginmunin:3034/api/send"
+STATE_LIMIT = 1 << 20
+READ_LIMIT = 16 << 20
+MAX_LINES = 10          # alert lines in one message; the rest are counted
+MAX_TEXT = 3000         # bytes of message text, as the autonomy hook
+MAX_SENT_KEYS = 2000    # remembered sent alerts (for their "cleared" message)
+STALE_S = 300           # an older snapshot is not trusted for clears or raises
+STALE_KEY = "observer-stale"
+PREFIX = "M5[observe]"
+SEND_ERRORS = (OSError, urllib.error.URLError, http.client.HTTPException, ValueError)
+
+
+def read_regular(path, limit):
+    """A regular file read without following a symlink, bounded; None if absent or unusable."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+            return None
+        with os.fdopen(fd, "rb") as f:
+            fd = None
+            return f.read(limit + 1).decode("utf-8", "replace")
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def write_atomic(path, text):
+    d = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".state.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def parse_time(t):
+    try:
+        return datetime.datetime.strptime(t, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def clean(text, n=300):
+    """One printable line, bounded."""
+    s = "".join(c if c.isprintable() else "?" for c in str(text))
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def load_credential(cred_dir):
+    """{key, chat, url} from the LoadCredential file, or None with a reason."""
+    if not cred_dir:
+        return None, "no CREDENTIALS_DIRECTORY (run from the unit)"
+    text = read_regular(os.path.join(cred_dir, "ratatoskr"), 64 << 10)
+    if text is None:
+        return None, "credential file 'ratatoskr' missing or unreadable"
+    vals = {}
+    for line in text.splitlines():
+        k, sep, v = line.partition("=")
+        if sep:
+            vals[k.strip()] = v.strip().strip('"').strip("'")
+    key, chat = vals.get("RATATOSKR_SEND_API_KEY", ""), vals.get("RATATOSKR_OWNER_CHAT_ID", "")
+    if not key or not chat.lstrip("-").isdigit():
+        return None, "credential needs RATATOSKR_SEND_API_KEY and a numeric RATATOSKR_OWNER_CHAT_ID"
+    url = vals.get("M5_OBSERVE_NOTIFY_URL") or DEFAULT_URL
+    if not url.startswith(("http://", "https://")):
+        return None, "M5_OBSERVE_NOTIFY_URL must be http(s)"
+    return {"key": key, "chat": int(chat), "url": url}, None
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect would resend the bearer key to another location: refuse it."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def send(cred, text, timeout=10):
+    body = json.dumps({"chat_id": cred["chat"], "text": text}).encode()
+    req = urllib.request.Request(cred["url"], data=body, method="POST", headers={
+        "Authorization": "Bearer " + cred["key"], "content-type": "application/json"})
+    # No proxy and no redirects: the endpoint is on the tailnet, and the key must go nowhere else.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    with opener.open(req, timeout=timeout) as r:
+        if not 200 <= r.status < 300:
+            raise urllib.error.HTTPError(cred["url"], r.status, "status %d" % r.status, None, None)
+
+
+def load_state(path):
+    text = read_regular(path, STATE_LIMIT)
+    if text is None:
+        return None
+    try:
+        st = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(st, dict) or not isinstance(st.get("sent"), dict):
+        return None
+    return {"sent": {k: v for k, v in st["sent"].items() if isinstance(k, str) and isinstance(v, str)}}
+
+
+def load_snapshot(obs_dir, now):
+    """(generated_at, alerts) of a fresh snapshot, or (None, reason)."""
+    text = read_regular(os.path.join(obs_dir, "snapshot.json"), READ_LIMIT)
+    if text is None:
+        return None, "no observer snapshot yet"
+    try:
+        snap = json.loads(text)
+    except ValueError:
+        return None, "observer snapshot unreadable"
+    gen = snap.get("generated_at") if isinstance(snap, dict) else None
+    alerts = snap.get("alerts") if isinstance(snap, dict) else None
+    t = parse_time(gen)
+    if t is None or not isinstance(alerts, list):
+        return None, "observer snapshot malformed"
+    if abs(now - t) > STALE_S:
+        return None, "observer snapshot is %d s off the clock" % int(now - t)
+    return gen, [a for a in alerts if isinstance(a, dict) and isinstance(a.get("key"), str)]
+
+
+def plan(alerts, gen, state):
+    """(message lines, new state) from the snapshot's alerts and what was already sent."""
+    first = state is None
+    sent = dict(state["sent"]) if state else {}
+    active = {a["key"] for a in alerts}
+    # A truncated alert list may lack active alerts: nothing is cleared from it.
+    truncated = "alerts-truncated" in active
+    lines = []
+    for a in alerts:
+        if a.get("severity") == "critical" and a["key"] not in sent:
+            lines.append("CRITICAL: " + clean(a.get("text") or a["key"]))
+            sent[a["key"]] = gen
+    for k in sorted(sent):
+        if k not in active and not truncated:
+            lines.append("cleared: " + clean(k, 120))
+            del sent[k]
+    if len(sent) > MAX_SENT_KEYS:  # bound the state with keys that are no longer active only
+        gone = sorted((v, k) for k, v in sent.items() if k not in active)
+        for _, k in gone[: len(sent) - MAX_SENT_KEYS]:
+            del sent[k]
+    if first:
+        n = sum(1 for line in lines if line.startswith("CRITICAL"))
+        lines.insert(0, "notifier started; %d critical alert(s) now" % n)
+    return lines, {"sent": sent}
+
+
+def render(lines, host):
+    head = "%s %s:" % (PREFIX, host)
+    body = lines[:MAX_LINES]
+    if len(lines) > MAX_LINES:
+        body.append("…and %d more (host_snapshot view=alerts)" % (len(lines) - MAX_LINES))
+    text = "\n".join([head] + body)
+    return text if len(text.encode()) <= MAX_TEXT else text.encode()[: MAX_TEXT - 3].decode("utf-8", "ignore") + "…"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--observer", default="/var/lib/m5-observe")
+    ap.add_argument("--state", default="/var/lib/m5-observe-notify")
+    ap.add_argument("--dry-run", action="store_true", help="print the message instead of sending it")
+    ap.add_argument("--now", type=float, default=None)
+    a = ap.parse_args()
+    host = clean(os.uname().nodename, 40)
+    cred = None
+    if not a.dry_run:
+        cred, why = load_credential(os.environ.get("CREDENTIALS_DIRECTORY", ""))
+        if cred is None:
+            print("<3>m5-observe-notify: " + why, flush=True)
+            return 2
+    now = a.now if a.now is not None else datetime.datetime.now(datetime.timezone.utc).timestamp()
+    state_path = os.path.join(a.state, "state.json")
+    state = load_state(state_path)
+    gen, alerts = load_snapshot(a.observer, now)
+    if gen is None:
+        # Nothing is raised or cleared from an old or missing snapshot. Before the first state it
+        # is only an install still starting; afterwards a dead observer is itself critical.
+        if state is None or STALE_KEY in state["sent"]:
+            print("<4>m5-observe-notify: %s; nothing sent" % alerts, flush=True)
+            return 0
+        stamp = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        lines = ["CRITICAL: " + alerts + " (the observer may be down)"]
+        new_state = {"sent": dict(state["sent"], **{STALE_KEY: stamp})}
+    else:
+        lines, new_state = plan(alerts, gen, state)
+    if lines:
+        text = render(lines, host)
+        if a.dry_run:
+            print(text)
+            return 0
+        try:
+            send(cred, text)
+        except SEND_ERRORS as e:
+            # The state stays: the next run sends these again.
+            print("<3>m5-observe-notify: send failed, will retry: %s" % type(e).__name__, flush=True)
+            return 1
+        print("<5>m5-observe-notify: sent %d line(s)" % len(lines), flush=True)
+    if not a.dry_run and new_state != state:
+        try:
+            write_atomic(state_path, json.dumps(new_state, sort_keys=True))
+        except OSError as e:
+            print("<3>m5-observe-notify: state not saved (%s); the last message may repeat" % type(e).__name__, flush=True)
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

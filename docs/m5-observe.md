@@ -53,7 +53,7 @@ Alerts (also logged to the journal as `m5-observe raised|cleared …`):
 
 | Kind | When |
 | --- | --- |
-| `unsupervised_process` | outside supervised units and ≥ 1 GiB, or a watched program ≥ 256 MiB, or a GPU user not in a system unit, or a listener from a user session |
+| `unsupervised_process` | outside supervised units and ≥ 1 GiB, or a watched program ≥ 256 MiB, or a GPU user not in a system unit, or a listener from a user session. **Critical** when a GPU user is not in a system unit, or a model server (llama-server, llama-cli, llama-bench, llama-swap, ollama, vllm, gufo) reaches `critical_model_rss_mib` (4096) |
 | `exposed_listener` (critical) | a user-session process listens on the tailnet, LAN or all addresses |
 | `secret_in_argv` | any process, supervised or not, carries a secret-looking argv value (only the count is kept; the value is readable by every local user through `/proc`) |
 | `observer` | the policy file has invalid keys (ignored) or the journal could not be read |
@@ -125,6 +125,49 @@ with only its `StateDirectory` writable, `ProtectHome=read-only`, no network (`I
 idle I/O, and `/proc` is mounted read-only for it (`ReadOnlyPaths=/proc`). It must not get `PrivateNetwork` (it reads the host's `/proc/net`) or `ProtectProc`.
 The argv secret scan is linear in the size of the command line.
 
+## Owner push for critical alerts (INFER-616)
+
+The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` →
+`m5-observe-notify.service`, runs `notify.py` about once a minute.
+
+- **Boundary:** it runs as account `m5-notify`, with no capabilities, and its network is limited
+  to localhost and the tailnet. It reads `snapshot.json` through the same read-only ACL as the
+  other readers. Each run sends the owner at most one message through Ratatoskr's authenticated,
+  tailnet-only `/api/send` endpoint, the same channel as the autonomy hook.
+- **What is sent:** the snapshot's critical alerts are diffed against what was already sent
+  (`/var/lib/m5-observe-notify/state.json`). A critical alert not sent yet is pushed, including
+  one first raised as a warning that has since become critical. A sent alert that has left the
+  snapshot is pushed as `cleared`. Warnings are never pushed.
+- **Why a diff, not a log:** there is no log cursor, so a torn read, a log rewrite or a clock step
+  cannot skip an alert. A critical that appears and clears between two runs (about a minute) is
+  not seen. An alert that dips back to a warning stays "sent" until it disappears, so a value
+  hovering at a threshold is pushed once, not every minute. A truncated alert list clears nothing.
+  A model server run inside an interpreter (`python -m vllm`) is critical only through its GPU use.
+- **Stale snapshots:** a snapshot more than 5 minutes off the clock is not used to raise or clear
+  anything. Once the notifier has state, a missing or stale snapshot is itself pushed once as a
+  critical `observer-stale` alert, so a dead observer is not silent.
+- **First run:** the first run (no state) always sends a message, even when nothing is critical,
+  so installing it proves the credential and the sandboxed route.
+- **Content:** only the observer's own alert text: program, pid, user, unit, address and port. It
+  never includes argv values or other content. A message has at most 10 lines and 3000 bytes.
+- **Delivery:** at least once. The state advances only after Ratatoskr accepts the message, so a
+  failed send is retried on the next run. Redirects are refused, so the key is never resent.
+- **Credential:**
+  - It lives in `/etc/m5-observe/notify.env` (root 0600) and reaches the unit only through
+    `LoadCredential`. The file holds only `RATATOSKR_SEND_API_KEY`, `RATATOSKR_OWNER_CHAT_ID` and
+    optionally `M5_OBSERVE_NOTIFY_URL` (default `http://huginmunin:3034/api/send`, set by hand only).
+  - When the file is absent, `install` copies just those lines from `NOTIFY_ENV_FROM`. The default
+    source is the gateway's `/home/magnus/home-server-eval/.env`.
+  - The copy happens before anything is stopped. If the lines are missing, `install` changes
+    nothing.
+- **Failures:** a notifier failure after the observer's files are replaced (account, credential
+  file, drop-ins, a first send that was not delivered, verify) disables only the notifier. `install` then exits 4 with
+  `NOTIFIER OFF`, and the observer keeps running.
+- **Collector isolation:** the collector unit hides `notify.env`, the notifier's state and
+  `/run/credentials` from its read capability.
+- **Check without sending:**
+  `sudo -u m5-notify python3 -I /usr/local/libexec/m5-observe/notify.py --dry-run --state /tmp/x`.
+
 ## Install, verify, remove (owner, as root)
 
 Never run the installer from the worktree as root. Copy it out of the accepted commit into a
@@ -154,7 +197,7 @@ already covered by `claude-rc*.service`. Requires the `acl` package.
 ## Tuning
 
 `/etc/m5-observe/policy.json` keys: `supervised_units` (fnmatch on the unit name),
-`heavy_rss_mib`, `watched_comms`, `watched_rss_mib`, `mem_available_min_gib`,
+`heavy_rss_mib`, `watched_comms`, `watched_rss_mib`, `critical_model_rss_mib`, `mem_available_min_gib`,
 `swap_used_max_pct`, `oom_window_hours`, `history_lines`. Each key is checked for type and
 bounds; an invalid or unknown key is ignored (its default stays) and raises an `observer` alert.
 

@@ -12,6 +12,7 @@
   "watched_comms": ["llama-server", "llama-swap", "llama-cli", "llama-bench", "ollama", "vllm", "gufo",
                     "whisper-server", "python", "python3", "node", "claude", "codex", "gemini"],
   "watched_rss_mib": 256,
+  "critical_model_rss_mib": 4096,
   "mem_available_min_gib": 16,
   "swap_used_max_pct": 50,
   "oom_window_hours": 24,
