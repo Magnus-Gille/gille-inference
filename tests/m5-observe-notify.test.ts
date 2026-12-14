@@ -69,7 +69,7 @@ afterEach(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-const LISTENER = { key: "listener:tcp:100.76.72.59:18099:1013228", kind: "exposed_listener", severity: "critical", text: "llama-server (pid 1013228, user magnus, tmux) listens on tcp 100.76.72.59:18099 outside supervised units" };
+const LISTENER = { key: "listener:tcp:100.64.0.10:18099:1013228", kind: "exposed_listener", severity: "critical", text: "llama-server (pid 1013228, user magnus, tmux) listens on tcp 100.64.0.10:18099 outside supervised units" };
 const SWAP = { key: "swap-high", kind: "memory", severity: "warning", text: "swap 59 % used" };
 
 describe("m5-observe notifier", () => {
