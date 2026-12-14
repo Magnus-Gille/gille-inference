@@ -8,19 +8,38 @@
   "windowSeconds": 5400,
   "arms": [
     {
-      "label": "f16",
+      "label": "f16-nothink",
       "required": true,
-      "serverArgs": ["-c", "262144", "-ngl", "999", "-ub", "512", "-np", "1", "--jinja", "-fa", "on", "-ctk", "f16", "-ctv", "f16"],
-      "suiteArgs": ["--only", "text,long,speed", "--long-k", "32,100,200", "--thinking-control", "none", "--suite-deadline", "2400"],
+      "serverArgs": [
+        "-c",
+        "262144",
+        "-ngl",
+        "999",
+        "-ub",
+        "512",
+        "-np",
+        "1",
+        "--jinja",
+        "-fa",
+        "on",
+        "-ctk",
+        "f16",
+        "-ctv",
+        "f16",
+        "--reasoning",
+        "off"
+      ],
+      "suiteArgs": [
+        "--only",
+        "text,long,speed",
+        "--long-k",
+        "32,100,200",
+        "--thinking-control",
+        "none",
+        "--suite-deadline",
+        "2400"
+      ],
       "toolcallTrials": 3
-    },
-    {
-      "label": "q8kv",
-      "required": false,
-      "minChildSecondsLeft": 900,
-      "serverArgs": ["-c", "262144", "-ngl", "999", "-ub", "512", "-np", "1", "--jinja", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"],
-      "suiteArgs": ["--only", "speed,text", "--thinking-control", "none", "--suite-deadline", "600"],
-      "toolcallTrials": 0
     }
   ]
 }

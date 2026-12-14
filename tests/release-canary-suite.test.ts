@@ -256,6 +256,25 @@ describe("release-canary-suite", () => {
     expect(run.byName.creative?.passed).toBe(passes);
   });
 
+  it("records why an answer is empty: finish_reason, completion tokens and reasoning length (INFER-583)", async () => {
+    const url = await startStub("thinking_budget");
+    const run = runSuite(url, ["--only", "text,long", "--thinking-control", "none"]);
+    const attempt = (run.byName["long-2k"]?.attempts as Array<Record<string, unknown>>)[0]!;
+    expect(run.byName["long-2k"]?.passed).toBe(false);
+    expect(attempt).toMatchObject({ answer: "", finish_reason: "length", completion_tokens: 5 });
+    expect(attempt["reasoning_chars"] as number).toBeGreaterThan(0);
+    expect(run.byName["text-arith"]).toMatchObject({ passed: false, finish_reason: "length" });
+    // Never the reasoning text itself.
+    expect(JSON.stringify(run.byName)).not.toContain("Let me look");
+  });
+
+  it("records a normal stop on a good endpoint", async () => {
+    const url = await startStub("good");
+    const run = runSuite(url, ["--only", "text,long"]);
+    expect(run.byName["text-arith"]).toMatchObject({ passed: true, finish_reason: "stop", reasoning_chars: expect.any(Number) });
+    expect((run.byName["long-2k"]?.attempts as Array<Record<string, unknown>>)[0]).toMatchObject({ found: true, finish_reason: "stop" });
+  });
+
   it("bounds long-context calibration when the endpoint reports an implausible prompt size", async () => {
     const url = await startStub("tiny_prompt");
     const started = Date.now();
