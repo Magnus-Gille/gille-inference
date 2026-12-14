@@ -24,6 +24,9 @@ export const HOST_SNAPSHOT_TOOL_NAME = "host_snapshot";
 const DEFAULT_DIR = "/var/lib/m5-observe";
 const SCHEMA = "m5-observe/v1";
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
+/** The collector caps its logs far below these; a log beyond them is not scanned further. */
+const MAX_SCANNED_LINES = 25_000;
+const MAX_SKIPPED_LINES = 1_000;
 /** The collector runs once a minute; older than this means the timer is not running. */
 export const HOST_SNAPSHOT_STALE_SECONDS = 300;
 /** History may trail the snapshot by one collection interval plus slack. */
@@ -173,6 +176,8 @@ async function readLastLines(
     let carry: Buffer[] = [];
     const out: unknown[] = []; // newest first
     let skipped = 0;
+    let scanned = 0;
+    let stoppedEarly = false; // too many lines or malformed records: the log is not trusted further
     const take = (pieces: Buffer[]): void => {
       if (out.length >= n) return;
       const text = Buffer.concat(pieces).toString("utf8").trim(); // pieces oldest first
@@ -194,15 +199,20 @@ async function readLastLines(
       let end = len;
       let nl = end > 0 ? chunk.lastIndexOf(10, end - 1) : -1;
       while (nl >= 0 && out.length < n) {
-        take([chunk.subarray(nl + 1, end), ...carry.slice().reverse()]);
+        if (++scanned > MAX_SCANNED_LINES) break;
+        if (nl + 1 < end || carry.length > 0) take([chunk.subarray(nl + 1, end), ...carry.slice().reverse()]);
         carry = [];
         end = nl;
         nl = end > 0 ? chunk.lastIndexOf(10, end - 1) : -1;
       }
+      if (scanned > MAX_SCANNED_LINES || skipped > MAX_SKIPPED_LINES) {
+        stoppedEarly = true;
+        break;
+      }
       if (out.length < n) carry.push(chunk.subarray(0, end));
     }
-    if (pos === 0 && out.length < n && carry.length > 0) take(carry.slice().reverse()); // the file's first line
-    const capped = pos > 0 && out.length < n; // stopped at the byte cap before finding n records
+    if (!stoppedEarly && pos === 0 && out.length < n && carry.length > 0) take(carry.slice().reverse()); // the file's first line
+    const capped = stoppedEarly || (pos > 0 && out.length < n); // stopped before finding n records
     return { status: skipped > 0 || capped ? "partial" : "ok", lines: out.reverse() };
   } catch (error) {
     return { status: (error as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "unreadable" };
@@ -266,7 +276,9 @@ export async function readHostSnapshot(
   const view = (args["view"] ?? "summary") as View;
   const linesArg = (args["lines"] ?? 60) as number;
   const envDir = process.env["HOMESERVER_HOST_SNAPSHOT_DIR"]?.trim();
-  const dir = options.dir ?? (envDir ? envDir : DEFAULT_DIR);
+  const rawDir = options.dir ?? (envDir ? envDir : DEFAULT_DIR);
+  // A trailing slash would make lstat follow a symlinked directory.
+  const dir = rawDir.length > 1 ? rawDir.replace(/\/+$/, "") : rawDir;
   if (!isAbsolute(dir)) return unavailable("the observer directory is not an absolute path");
   try {
     const dst = await lstat(dir);

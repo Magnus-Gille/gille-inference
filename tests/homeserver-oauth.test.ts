@@ -230,6 +230,29 @@ describe("INFER-518 OAuth connector flow", () => {
     }
   });
 
+  it("INFER-594: a listed guest grant never qualifies; m5-cli sees host_snapshot only with the feature header", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hs-oauth-host-g-"));
+    writeFileSync(join(dir, "snapshot.json"), JSON.stringify({ schema: "m5-observe/v1", generated_epoch: Math.floor(Date.now() / 1000), generated_at: "now", alerts: [], summary_text: "x\n" }));
+    const guest = await connect("cloud-guest");
+    const owner = await connect();
+    process.env["HOMESERVER_HOST_SNAPSHOT_DIR"] = dir;
+    process.env["HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS"] = `${guest.grantId},${owner.grantId}`;
+    const list = async (access: string, headers: Record<string, string> = {}) => {
+      const res = await fetch(url("/mcp"), { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${access}`, ...headers },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
+      return ((await res.json()) as { result: { tools: Array<{ name: string }> } }).result.tools.map((t) => t.name);
+    };
+    try {
+      expect(await list(guest.access)).not.toContain("host_snapshot");
+      expect(await list(owner.access)).toContain("host_snapshot");
+      expect(await list(owner.access, { "user-agent": "m5-cli/1.6.0" })).not.toContain("host_snapshot");
+      expect(await list(owner.access, { "user-agent": "m5-cli/1.6.0", "x-m5-client-features": "host-snapshot" })).toContain("host_snapshot");
+    } finally {
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_DIR"];
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS"];
+    }
+  });
+
   it("INFER-594: only a listed connector sign-in sees and calls host_snapshot", async () => {
     const dir = mkdtempSync(join(tmpdir(), "hs-oauth-host-"));
     writeFileSync(join(dir, "snapshot.json"), JSON.stringify({ schema: "m5-observe/v1", generated_epoch: Math.floor(Date.now() / 1000), generated_at: "now", alerts: [], summary_text: "M5 snapshot now\n" }));

@@ -436,6 +436,73 @@ describe("asynchronous ask jobs", () => {
     }
   });
 
+  it("INFER-594: send phase frees the slot on a gone client, a write error, the idle timeout and the deadline", async () => {
+    const { EventEmitter } = await import("node:events");
+    const { vi } = await import("vitest");
+    const hs = await import("../src/homeserver/host-snapshot.js");
+    const ks = await import("../src/homeserver/keystore.js");
+    const dir = mkdtempSync(join(tmpdir(), "hs-host-send-"));
+    writeFileSync(join(dir, "snapshot.json"), JSON.stringify({ schema: "m5-observe/v1", generated_epoch: Math.floor(Date.now() / 1000), generated_at: "now", alerts: [], summary_text: "x\n" }));
+    process.env["HOMESERVER_HOST_SNAPSHOT_DIR"] = dir;
+    const rec = ks.lookupKey(keys["hostA"]!)!;
+    const principal = { alias: rec.alias, tier: rec.tier, scope: rec.scope, keyHash: rec.keyHash, modelAllowList: [], limits: { rpm: 1, tpm: 1, dailyTokenBudget: 0 },
+      maxParallel: 1, creditLimit: 0, revalidate: () => ({ scope: rec.scope, keyHash: rec.keyHash }) };
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "host_snapshot", arguments: {} } });
+    class Res extends EventEmitter {
+      closed = false; destroyed = false; writableFinished = false; writableEnded = false;
+      idle: (() => void) | null = null; throwOnEnd = false;
+      writeHead(): this { return this; }
+      end(): this { if (this.throwOnEnd) throw new Error("write failed"); this.writableEnded = true; return this; } // never finishes
+      setTimeout(_ms: number, cb: () => void): this { this.idle = cb; return this; }
+      destroy(): this { if (!this.destroyed) { this.destroyed = true; this.closed = true; this.emit("close"); } return this; }
+    }
+    const freeSlots = (): number => {
+      const got: Array<() => void> = [];
+      for (let r = hs.acquireHostSnapshotSlot(); r !== null; r = hs.acquireHostSnapshotSlot()) got.push(r);
+      got.forEach((r) => r());
+      return got.length;
+    };
+    const post = (res: InstanceType<typeof Res>) => mcp.handleMcpPost(body, res as never, { principal } as never);
+    try {
+      expect(freeSlots()).toBe(2);
+      // (a) the client was gone before the call: no slot is taken.
+      const gone = new Res(); gone.closed = true;
+      await post(gone);
+      expect(freeSlots()).toBe(2);
+      // (b) a write error frees the slot.
+      const broken = new Res(); broken.throwOnEnd = true;
+      await post(broken).catch(() => undefined);
+      expect(freeSlots()).toBe(2);
+      // (c) a stalled response holds its slot until the idle timeout destroys it.
+      const stalled = new Res();
+      await post(stalled);
+      expect(freeSlots()).toBe(1);
+      stalled.idle?.();
+      expect(stalled.destroyed).toBe(true);
+      expect(freeSlots()).toBe(2);
+      // (d) a trickle reader (idle timer never fires) is cut at the send deadline.
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const trickle = new Res();
+        await post(trickle);
+        expect(freeSlots()).toBe(1);
+        vi.advanceTimersByTime(60_001);
+        expect(trickle.destroyed).toBe(true);
+        expect(freeSlots()).toBe(2);
+      } finally {
+        vi.useRealTimers();
+      }
+      // (e) a credential without a re-check hook never gets host data.
+      const noHook = new Res();
+      let written = "";
+      noHook.end = function (this: InstanceType<typeof Res>, chunk?: unknown) { written = String(chunk); this.writableEnded = true; return this; } as never;
+      await mcp.handleMcpPost(body, noHook as never, { principal: { ...principal, revalidate: undefined } } as never);
+      expect(written).toContain("credential_revoked");
+    } finally {
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_DIR"];
+    }
+  });
+
   it("INFER-594: a bare owner inference key never sees host_snapshot", async () => {
     const names = (await rpc(keys["ownerInference"]!, "tools/list")).result.tools.map((t: any) => t.name);
     expect(names).not.toContain("host_snapshot");

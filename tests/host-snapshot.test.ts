@@ -40,7 +40,7 @@ describe("host_snapshot", () => {
     expect(isHostSnapshotReader(p("owner", "h", "ask", "k", "g1"), "g1")).toBe(true);
     expect(isHostSnapshotReader(p("owner", "h", "inference", "k", "g2"), "g1")).toBe(false);
     expect(isHostSnapshotReader(p("owner", "h", "ask", "k", "g2"), "g1")).toBe(false);
-    for (const scope of ["monitor", "render"]) {
+    for (const scope of ["monitor", "render", "agent", "admin"]) {
       expect(isHostSnapshotReader(p("owner", "h", scope, "k", "g1"), "g1")).toBe(false);
     }
     expect(isHostSnapshotReader(p("guest", "h", "ask", "k", "g1"), "g1")).toBe(false);
@@ -153,6 +153,7 @@ describe("host_snapshot", () => {
     const dirLink = join(mkdtempSync(join(tmpdir(), "hs-dirlink-")), "obs");
     symlinkSync(dir, dirLink);
     expect((await runHostSnapshot({}, { dir: dirLink, nowMs: NOW })).text).toContain("not a directory");
+    expect((await runHostSnapshot({}, { dir: dirLink + "/", nowMs: NOW })).text).toContain("not a directory");
     // Warnings live in the JSON; the text is always parseable, with every warning listed.
     rmSync(join(dir, "history.jsonl"), { force: true });
     writeFileSync(join(dir, "history.jsonl"), '{"t":"2025-12-13T19:00:00Z"}\n{"torn\n{"t":"2025-12-13T19:01:00Z"}\n');
@@ -166,6 +167,13 @@ describe("host_snapshot", () => {
     const big = await runHostSnapshot({ view: "alerts" }, { dir, nowMs: NOW });
     expect(Date.now() - t0).toBeLessThan(5_000);
     expect((big.structuredContent as any).log_status).toBe("partial");
+    // Millions of junk lines: the scan stops early instead of parsing them all.
+    rmSync(join(dir, "alerts.jsonl"), { force: true });
+    writeFileSync(join(dir, "alerts.jsonl"), "x\n".repeat(4_000_000));
+    const t1 = Date.now();
+    const junk = await runHostSnapshot({ view: "alerts" }, { dir, nowMs: NOW });
+    expect(Date.now() - t1).toBeLessThan(2_000);
+    expect((junk.structuredContent as any).log_status).toBe("partial");
     writeFileSync(join(dir, "snapshot.json"), snap({ pad: "y".repeat(9 * 1024 * 1024) }));
     expect((await runHostSnapshot({}, { dir, nowMs: NOW })).text).toContain("not readable");
     // Empty environment value falls back to the default directory, never the working directory.

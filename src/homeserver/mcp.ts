@@ -2824,10 +2824,12 @@ export async function handleMcpPost(rawBody: string, res: ServerResponse, ctx: T
     const name = typeof params.name === "string" ? params.name : "";
     const toolArgs = (typeof params.arguments === "object" && params.arguments !== null ? params.arguments : {}) as Record<string, unknown>;
     const abort = new AbortController();
+    // A client that left before this point fired "close" already: abort now, not never.
+    if (res.closed === true || res.destroyed === true) abort.abort();
     const onClose = (): void => { if (!res.writableEnded) abort.abort(); };
     // Minimal response doubles in tests may not be event emitters; then no abort is wired.
     const canWatch = typeof res.once === "function" && typeof res.off === "function";
-    if (canWatch) res.once("close", onClose);
+    if (canWatch && !abort.signal.aborted) res.once("close", onClose);
     let out: Awaited<ReturnType<typeof callTool>>;
     try {
       out = await callTool(name, toolArgs, name === "ask_batch"
@@ -2848,7 +2850,7 @@ export async function handleMcpPost(rawBody: string, res: ServerResponse, ctx: T
     };
     let ended = false;
     try {
-      if (held !== undefined && (abort.signal.aborted || res.closed || res.destroyed)) return {};
+      if (held !== undefined && (abort.signal.aborted || res.closed || res.destroyed)) return { trace: HOST_SNAPSHOT_GONE.trace };
       if (held !== undefined && canWatch) {
         res.once("finish", finishSlot);
         res.once("close", finishSlot);
