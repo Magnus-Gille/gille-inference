@@ -661,7 +661,7 @@ function loadHostMemoryAdmissionConfig(): HostMemoryAdmissionConfig {
     gpuServingCardWarned = true;
     console.warn("[gpu-attribution] ignoring HOMESERVER_GPU_SERVING_PCI_ADDRESS: expected a PCI address like 0000:c1:00.0");
   }
-  const reserveGib = envNum("HOMESERVER_HOST_MEMORY_RESERVE_GIB", 12);
+  const reserveGib = envNum("HOMESERVER_HOST_MEMORY_RESERVE_GIB", 20);
   const retryAfter = envNum("HOMESERVER_HOST_MEMORY_RETRY_AFTER_SECONDS", 30);
   return {
     mode: parseHostMemoryMode(process.env["HOMESERVER_HOST_MEMORY_ADMISSION"]),

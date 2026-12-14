@@ -310,7 +310,7 @@ describe("parseHostMemoryMode / config", () => {
       const c = (await freshLoad()).hostMemoryAdmission;
       expect(c.mode).toBe("off");
       expect(c.modelBudgetBytes.size).toBe(0);
-      expect(c.reserveBytes).toBe(12 * GIB);
+      expect(c.reserveBytes).toBe(20 * GIB);
       expect(c.retryAfterSeconds).toBe(30);
     });
     it("reads the env vars", async () => {

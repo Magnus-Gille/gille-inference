@@ -79,6 +79,7 @@ import {
 import { makeError, sendError, classifyUpstreamError, projectUpstreamError } from "./errors.js";
 import { createAccessLogger, setDefaultLogger, defaultLogger } from "./access-log.js";
 import { readUpstreamGenerations } from "./residency-generation.js";
+import { SocketJobWindowHold } from "./job-window-hold.js";
 import { StartLeaseFile } from "./start-lease-file.js";
 import { admitHostMemoryWithLease, dispatchHoldingLease, createModelStartAdmission, hostMemoryAdmissionActive, startLeaseGuard, StartLeaseRegistry, HostMemoryAdmissionError, readHostMemory, readPciDeviceGttUsed, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission, type StartLease } from "./host-memory-admission.js";
 import { handleMcpPost, isAdoptionEvidenceToolCall, isCodeLoopOwner, openAskJobs, type AskJobStoreHandle } from "./mcp.js";
@@ -4502,6 +4503,7 @@ export function startGateway(
           onLeaseLost: options.onLeaseLost,
         }),
       observeRunning: getRunningSnapshot,
+      jobHold: new SocketJobWindowHold({ jobEnforce: cfg.hostMemoryAdmission.jobEnforce === true }),
     },
   );
   if (cfg.startupExclusiveUntilMs !== undefined && Date.now() < cfg.startupExclusiveUntilMs) {
@@ -4538,6 +4540,15 @@ export function startGateway(
     }
     if (unnamed > 0) {
       console.warn(`[served-model-identity] HOMESERVER_SERVED_MODEL_ALIASES has ${unnamed} key(s) that are not roster IDs (not shown)`);
+    }
+    // INFER-604: with job enforcement (or enforce mode) a served model without a declared budget is
+    // refused while jobs run, so name the uncovered roster IDs at startup (roster IDs only).
+    if (cfg.hostMemoryAdmission.jobEnforce === true || cfg.hostMemoryAdmission.mode === "enforce") {
+      const uncovered = [...roster].filter((id) => !cfg.hostMemoryAdmission.modelBudgetBytes.has(id));
+      const named = uncovered.filter((id) => safe.test(id));
+      if (uncovered.length > 0) {
+        console.warn(`[host-memory-admission] ${uncovered.length} served model(s) have no HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB entry and will be refused while memory admission enforces: ${named.join(", ")}${named.length < uncovered.length ? ` (+${uncovered.length - named.length} not shown)` : ""}`);
+      }
     }
   }).catch(() => {
     // Advisory only; never affects startup.

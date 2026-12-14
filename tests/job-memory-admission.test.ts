@@ -21,6 +21,9 @@ import {
 import { StartLeaseFile, renderStartLeases } from "../src/homeserver/start-lease-file.js";
 import { makeError } from "../src/homeserver/errors.js";
 import { loadJobEnforceConfig } from "../src/homeserver/config.js";
+import { AdmissionController } from "../src/homeserver/admission.js";
+import { ExclusiveMaintenanceWindow, MaintenanceWindowBusyError } from "../src/homeserver/maintenance-window.js";
+import { JobQueueHoldError, SocketJobWindowHold, jobdRequest, type JobWindowHold } from "../src/homeserver/job-window-hold.js";
 
 // INFER-604 PR 2: the gateway's view of the M5 job queue and its start fence.
 
@@ -53,7 +56,7 @@ describe("job memory state", () => {
 
   it("without a fresh ledger: the whole ceiling while populated, nothing when empty", () => {
     expect(jobMemoryState(slice(2, true), slice(2, true), ledger([], "stale"), NOW_S)).toMatchObject({ active: true, unusedBytes: 38 * GIB });
-    expect(jobMemoryState(slice(0, false), slice(0, false), ledger([], "unavailable"), NOW_S)).toMatchObject({ active: false, unusedBytes: 0 });
+    expect(jobMemoryState(slice(0, false), slice(0, false), ledger([], "stale"), NOW_S)).toMatchObject({ active: false, unusedBytes: 0 });
     // Populated without a ledger and without a finite ceiling: unknown amount, still active.
     expect(jobMemoryState(slice(1, true, "max"), slice(1, true, "max"), ledger([], "stale"), NOW_S)).toMatchObject({ active: true, unusedBytes: null });
   });
@@ -72,6 +75,9 @@ describe("job memory state", () => {
     expect(readJobSlice(undefined, join(dir, "s"))).toEqual({ missing: false, populated: true, memoryMax: Infinity, anonShmemBytes: 2 * GIB });
     writeFileSync(join(dir, "s/memory.stat"), "anon x\n");
     expect(readJobSlice(undefined, join(dir, "s"))).toBeNull();
+    // The slice exists but a controller file is missing (no memory controller): unknown, not "not installed".
+    rmSync(join(dir, "s/memory.stat"));
+    expect(readJobSlice(undefined, join(dir, "s"))).toBeNull();
   });
 
   it("trusts only a fresh, well-formed ledger", () => {
@@ -83,10 +89,18 @@ describe("job memory state", () => {
     writeFileSync(p, doc({ generated_at: NOW_S - 120 }));
     expect(readJobLedger(NOW_S, undefined, p).status).toBe("stale");
     writeFileSync(p, doc({ schema: "other" }));
-    expect(readJobLedger(NOW_S, undefined, p).status).toBe("unavailable");
+    expect(readJobLedger(NOW_S, undefined, p).status).toBe("failed");
     writeFileSync(p, doc({ running: [{ project: "dronelab", mem_bytes: -1 }] }));
-    expect(readJobLedger(NOW_S, undefined, p).status).toBe("unavailable");
-    expect(readJobLedger(NOW_S, undefined, join(dir, "nope")).status).toBe("unavailable");
+    expect(readJobLedger(NOW_S, undefined, p).status).toBe("failed");
+    writeFileSync(p, doc({ generated_at: NOW_S + 60 }));
+    expect(readJobLedger(NOW_S, undefined, p).status).toBe("failed");
+    writeFileSync(p, "{not json");
+    expect(readJobLedger(NOW_S, undefined, p).status).toBe("failed");
+    expect(readJobLedger(NOW_S, undefined, join(dir, "nope")).status).toBe("missing");
+    // A ledger that exists but cannot be trusted is unknown even while the slice is empty: m5-jobd
+    // publishes a `starting` job before its slice is populated.
+    expect(jobMemoryState(slice(0, false), slice(0, false), ledger([], "failed"), NOW_S)).toMatchObject({ active: null, unusedBytes: null });
+    expect(jobMemoryState(slice(0, false), slice(0, false), ledger([], "missing"), NOW_S)).toMatchObject({ active: false, unusedBytes: 0 });
   });
 
   it("Retry-After is the earliest job deadline, clamped to [5, 600]", () => {
@@ -117,9 +131,10 @@ describe("gateway admission with job enforce", () => {
     memory: { memTotalBytes: 124 * GIB, memAvailableBytes: availGib * GIB, cmaFreeBytes: 0, gttUsedBytes: null, gttTotalBytes: null } });
   const jobRunning = readers(slice(38, true), { ...ledger([40]), running: [{ project: "dronelab", memBytes: 40 * GIB, deadline: Date.now() / 1000 + 120 }] });
   const quiet = readers(slice(0, false), ledger([]));
+  const fence = () => new StartLeaseFile(join(dir, "fence.json"), new Map([["big", 70 * GIB], ["small", 8 * GIB]]), () => {});
 
   it("a cold start that does not fit while a job runs gets 503 m5_memory_busy, even in shadow mode", async () => {
-    const r = await admitHostMemoryWithLease(conf("shadow", true), "big", { getRunning: async () => [], readMemory: memory(80), jobMemory: jobRunning, leases: new StartLeaseRegistry(), log: () => {} });
+    const r = await admitHostMemoryWithLease(conf("shadow", true), "big", { getRunning: async () => [], readMemory: memory(80), jobMemory: jobRunning, leases: new StartLeaseRegistry(), startLeaseFile: fence(), log: () => {} });
     expect(r.lease).toBeNull();
     expect(r.rejection).toMatchObject({ code: "m5_memory_busy", reason: "insufficient_memory" });
     expect(r.rejection!.retryAfterSeconds).toBeGreaterThanOrEqual(5);
@@ -128,24 +143,24 @@ describe("gateway admission with job enforce", () => {
   });
 
   it("every refusal is enforced while jobs run, including an unknown budget", async () => {
-    const r = await admitHostMemoryWithLease(conf("shadow", true), "unlisted", { getRunning: async () => [], readMemory: memory(110), jobMemory: jobRunning, leases: new StartLeaseRegistry(), log: () => {} });
+    const r = await admitHostMemoryWithLease(conf("shadow", true), "unlisted", { getRunning: async () => [], readMemory: memory(110), jobMemory: jobRunning, leases: new StartLeaseRegistry(), startLeaseFile: fence(), log: () => {} });
     expect(r.rejection).toMatchObject({ code: "m5_memory_busy", reason: "budget_unknown" });
   });
 
   it("without jobs, shadow mode only observes; a fitting start and a resident model pass while jobs run", async () => {
-    const shadow = await admitHostMemoryWithLease(conf("shadow", true), "big", { getRunning: async () => [], readMemory: memory(40), jobMemory: quiet, leases: new StartLeaseRegistry(), log: () => {} });
+    const shadow = await admitHostMemoryWithLease(conf("shadow", true), "big", { getRunning: async () => [], readMemory: memory(40), jobMemory: quiet, leases: new StartLeaseRegistry(), startLeaseFile: fence(), log: () => {} });
     expect(shadow.rejection).toBeNull();
     shadow.lease?.release();
-    const fits = await admitHostMemoryWithLease(conf("shadow", true), "small", { getRunning: async () => [], readMemory: memory(80), jobMemory: jobRunning, leases: new StartLeaseRegistry(), log: () => {} });
+    const fits = await admitHostMemoryWithLease(conf("shadow", true), "small", { getRunning: async () => [], readMemory: memory(80), jobMemory: jobRunning, leases: new StartLeaseRegistry(), startLeaseFile: fence(), log: () => {} });
     expect(fits.rejection).toBeNull();
-    const resident = await admitHostMemoryWithLease(conf("shadow", true), "big", { getRunning: async () => [{ model: "big", state: "ready" }] as never, readMemory: memory(1), jobMemory: jobRunning, leases: new StartLeaseRegistry(), log: () => {} });
+    const resident = await admitHostMemoryWithLease(conf("shadow", true), "big", { getRunning: async () => [{ model: "big", state: "ready" }] as never, readMemory: memory(1), jobMemory: jobRunning, leases: new StartLeaseRegistry(), startLeaseFile: fence(), log: () => {} });
     expect(resident.rejection).toBeNull();
   });
 
   it("job enforce works with mode off, and unknown job state counts as active", async () => {
-    const r = await admitHostMemoryWithLease(conf("off", true), "big", { getRunning: async () => [], readMemory: memory(110), jobMemory: readers(null, ledger([])), leases: new StartLeaseRegistry(), log: () => {} });
+    const r = await admitHostMemoryWithLease(conf("off", true), "big", { getRunning: async () => [], readMemory: memory(110), jobMemory: readers(null, ledger([])), leases: new StartLeaseRegistry(), startLeaseFile: fence(), log: () => {} });
     expect(r.rejection).toMatchObject({ code: "m5_memory_busy", reason: "job_memory_unknown" });
-    const off = await admitHostMemoryWithLease(conf("off", false), "big", { getRunning: async () => [], readMemory: memory(1), jobMemory: jobRunning, leases: new StartLeaseRegistry(), log: () => {} });
+    const off = await admitHostMemoryWithLease(conf("off", false), "big", { getRunning: async () => [], readMemory: memory(1), jobMemory: jobRunning, leases: new StartLeaseRegistry(), startLeaseFile: fence(), log: () => {} });
     expect(off).toEqual({ rejection: null, lease: null });
   });
 
@@ -189,7 +204,7 @@ describe("start-lease file, error envelope and config", () => {
   it("renders one entry per model with the latest expiry and an unknown budget as a string", () => {
     const text = renderStartLeases([{ model: "a", expiresAtMs: 5 }, { model: "a", expiresAtMs: 9 }, { model: "b", expiresAtMs: 7 }], new Map([["a", 3]]));
     expect(JSON.parse(text)).toEqual({ schema: "home-gateway-start-leases/v1",
-      leases: [{ model: "a", budget_bytes: 3, expires_at_ms: 9 }, { model: "b", budget_bytes: "unknown", expires_at_ms: 7 }] });
+      leases: [{ model: "a", budget_bytes: 3, expires_at_ms: 9 }, { model: "unknown", budget_bytes: "unknown", expires_at_ms: 7 }] });
   });
 
   it("m5_memory_busy is a 503 with clamped Retry-After and no-store", () => {
@@ -204,5 +219,129 @@ describe("start-lease file, error envelope and config", () => {
     expect(loadJobEnforceConfig({})).toEqual({ jobEnforce: false });
     expect(loadJobEnforceConfig({ HOMESERVER_HOST_MEMORY_JOB_ENFORCE: "on" })).toEqual({ jobEnforce: true, startLeasesFile: "/run/home-gateway/start-leases.json" });
     expect(loadJobEnforceConfig({ HOMESERVER_HOST_MEMORY_JOB_ENFORCE: "off", HOMESERVER_START_LEASES_FILE: "/x/y.json" })).toEqual({ jobEnforce: false, startLeasesFile: "/x/y.json" });
+  });
+});
+
+describe("agy round 1 regressions (INFER-604 PR 2)", () => {
+  function conf(mode: HostMemoryAdmissionConfig["mode"], jobEnforce: boolean): HostMemoryAdmissionConfig {
+    return { mode, jobEnforce, modelBudgetBytes: new Map([["big", 70 * GIB], ["small", 8 * GIB]]),
+      modelReclaimBytes: new Map(), reserveBytes: 20 * GIB, retryAfterSeconds: 30 };
+  }
+  const memory = (availGib: number) => async () => ({ ok: true as const,
+    memory: { memTotalBytes: 124 * GIB, memAvailableBytes: availGib * GIB, cmaFreeBytes: 0, gttUsedBytes: null, gttTotalBytes: null } });
+  const quiet: JobMemoryReaders = { readSlice: () => ({ missing: false, populated: false, memoryMax: 40 * GIB, anonShmemBytes: 0 }), readLedger: () => ({ status: "ok", reservedBytes: 0, running: [] }) };
+  const running: JobMemoryReaders = { readSlice: () => ({ missing: false, populated: true, memoryMax: 40 * GIB, anonShmemBytes: 2 * GIB }),
+    readLedger: () => ({ status: "ok", reservedBytes: 40 * GIB, running: [{ project: "dronelab", memBytes: 40 * GIB, deadline: null }] }) };
+  const exploding: JobMemoryReaders = { readSlice: () => { throw new Error("must not read"); }, readLedger: () => { throw new Error("must not read"); } };
+  const brokenFence = () => new StartLeaseFile(join(dir, "missing-dir", "f.json"), new Map(), () => {});
+  const okFence = () => new StartLeaseFile(join(dir, "f.json"), new Map([["big", 70 * GIB], ["small", 8 * GIB]]), () => {});
+
+  it("a failed fence is enforced even when the decision already refuses", async () => {
+    const r = await admitHostMemoryWithLease(conf("shadow", true), "unlisted", { getRunning: async () => [], readMemory: memory(110), jobMemory: quiet, leases: new StartLeaseRegistry(), startLeaseFile: brokenFence(), log: () => {} });
+    expect(r.lease).toBeNull();
+    expect(r.rejection?.code).toBe("m5_memory_busy");
+  });
+
+  it("job enforce without a start-lease file refuses cold starts", async () => {
+    const r = await admitHostMemoryWithLease(conf("shadow", true), "small", { getRunning: async () => [], readMemory: memory(110), jobMemory: quiet, leases: new StartLeaseRegistry(), log: () => {} });
+    expect(r.rejection).toMatchObject({ reason: "start_fence_unavailable" });
+  });
+
+  it("without job enforce nothing about jobs is read, debited or answered as m5_memory_busy", async () => {
+    const shadow = await admitHostMemoryWithLease(conf("shadow", false), "big", { getRunning: async () => [], readMemory: memory(95), jobMemory: exploding, leases: new StartLeaseRegistry(), log: () => {} });
+    expect(shadow.rejection).toBeNull();
+    shadow.lease?.release();
+    const lines: Array<Record<string, unknown>> = [];
+    const enforce = await admitHostMemoryWithLease(conf("enforce", false), "unlisted", { getRunning: async () => [], readMemory: memory(110), jobMemory: running, leases: new StartLeaseRegistry(), log: (l) => { lines.push(l as Record<string, unknown>); } });
+    expect(enforce.rejection?.code).toBe("memory_admission_unavailable");
+    expect(lines[0]).toMatchObject({ jobLedger: "off", jobsActive: false });
+    const fits = await admitHostMemoryWithLease(conf("enforce", false), "big", { getRunning: async () => [], readMemory: memory(95), jobMemory: running, leases: new StartLeaseRegistry(), log: () => {} });
+    expect(fits.rejection).toBeNull();
+    fits.lease?.release();
+  });
+
+  it("joining a model that is still starting keeps it published; a ready one is not", async () => {
+    const path = join(dir, "f.json");
+    const leases = new StartLeaseRegistry();
+    const file = okFence();
+    leases.onChange(() => { file.write(leases.startLeases()); });
+    const join1 = await admitHostMemoryWithLease(conf("shadow", true), "big", { getRunning: async () => [{ model: "big", state: "starting" }] as never, readMemory: memory(1), jobMemory: quiet, leases, startLeaseFile: file, log: () => {} });
+    expect(JSON.parse(readFileSync(path, "utf8")).leases.map((l: { model: string }) => l.model)).toEqual(["big"]);
+    join1.lease!.release();
+    expect(JSON.parse(readFileSync(path, "utf8")).leases).toEqual([]);
+  });
+
+  it("a busy admission mutex is enforced under job enforce even when no job runs", async () => {
+    const leases = new StartLeaseRegistry();
+    let releaseFirst!: () => void;
+    const first = admitHostMemoryWithLease(conf("shadow", true), "big", {
+      getRunning: () => new Promise((resolve) => { releaseFirst = () => resolve([]); }),
+      readMemory: memory(110), jobMemory: quiet, leases, startLeaseFile: okFence(), log: () => {}, observationTimeoutMs: 2_000,
+    });
+    const second = await admitHostMemoryWithLease(conf("shadow", true), "small", { getRunning: async () => [], readMemory: memory(110), jobMemory: quiet, leases, startLeaseFile: okFence(), log: () => {}, observationTimeoutMs: 20 });
+    expect(second.lease).toBeNull();
+    expect(second.rejection).toMatchObject({ code: "insufficient_memory", reason: "admission_busy" });
+    releaseFirst();
+    (await first).lease?.release();
+  });
+});
+
+describe("maintenance window holds the job queue (INFER-604)", () => {
+  const ctrl = () => new AdmissionController({ maxInflight: 1, ownerQueueMaxMs: 20, retryAfterAtCapSeconds: 1 });
+  const base = (hold: JobWindowHold, events: string[]) => ({
+    acquireLease: async () => ({ release: async () => { events.push("gpu-release"); } }),
+    observeRunning: async () => [],
+    jobHold: hold,
+    sleep: async () => {},
+  });
+
+  it("holds the queue for the drain plus the window and releases it on close", async () => {
+    const events: string[] = [];
+    const hold: JobWindowHold = { hold: async (ttl) => { events.push(`hold:${ttl}`); return "h1"; }, release: async (id) => { events.push(`release:${id}`); } };
+    const w = new ExclusiveMaintenanceWindow(ctrl(), base(hold, events));
+    const opened = await w.open({ ttlMs: 60_000, drainTimeoutMs: 10_000, model: "m", purpose: "t" });
+    expect(events).toEqual(["hold:75"]);
+    await w.close(opened.token);
+    expect(events).toEqual(["hold:75", "gpu-release", "release:h1"]);
+  });
+
+  it("a running job (or no answer) refuses the window as busy and gives the GPU lease back", async () => {
+    const events: string[] = [];
+    const hold: JobWindowHold = { hold: async () => { throw new JobQueueHoldError("batch jobs are running"); }, release: async () => {} };
+    const w = new ExclusiveMaintenanceWindow(ctrl(), base(hold, events));
+    await expect(w.open({ ttlMs: 1_000, drainTimeoutMs: 100, model: "m", purpose: "t" })).rejects.toBeInstanceOf(MaintenanceWindowBusyError);
+    expect(events).toEqual(["gpu-release"]);
+    expect(w.isBusy()).toBe(false);
+  });
+
+  it("socket client: not installed only when socket and slice are absent and enforcement is off", async () => {
+    const enoent = async () => { throw Object.assign(new Error("x"), { code: "ENOENT" }); };
+    expect(await new SocketJobWindowHold({ jobEnforce: false, sliceDir: join(dir, "none"), request: enoent }).hold(30)).toBeNull();
+    await expect(new SocketJobWindowHold({ jobEnforce: true, sliceDir: join(dir, "none"), request: enoent }).hold(30)).rejects.toBeInstanceOf(JobQueueHoldError);
+    await expect(new SocketJobWindowHold({ jobEnforce: false, sliceDir: dir, request: enoent }).hold(30)).rejects.toBeInstanceOf(JobQueueHoldError);
+    const refused = async () => ({ ok: false, error: "jobs_active" });
+    await expect(new SocketJobWindowHold({ jobEnforce: false, request: refused }).hold(30)).rejects.toThrow(/batch jobs are running/);
+    const granted = async () => ({ ok: true, id: "abc" });
+    expect(await new SocketJobWindowHold({ jobEnforce: true, request: granted }).hold(30)).toBe("abc");
+  });
+
+  it("socket client speaks one newline-JSON frame per connection", async () => {
+    const { createServer } = await import("node:net");
+    const sock = join(dir, "jobd.sock");
+    const seen: unknown[] = [];
+    const server = createServer((c) => {
+      let buf = "";
+      c.on("data", (d) => {
+        buf += d.toString();
+        if (buf.includes("\n")) { seen.push(JSON.parse(buf.split("\n")[0]!)); c.end(`${JSON.stringify({ ok: true, id: "h9" })}\n`); }
+      });
+    });
+    await new Promise<void>((r) => server.listen(sock, r));
+    try {
+      expect(await jobdRequest(sock, { op: "window_hold", ttl_s: 30, allow_running: false })).toEqual({ ok: true, id: "h9" });
+      expect(seen).toEqual([{ op: "window_hold", ttl_s: 30, allow_running: false }]);
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()));
+    }
   });
 });

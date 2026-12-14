@@ -25,11 +25,13 @@ export function renderStartLeases(starts: readonly PublishedStart[], budgets: Re
   const byModel = new Map<string, number>();
   for (const s of starts) {
     if (!Number.isFinite(s.expiresAtMs)) continue;
-    byModel.set(s.model, Math.max(byModel.get(s.model) ?? 0, Math.ceil(s.expiresAtMs)));
+    // Only configured model ids are written; anything else (a caller's raw string) is "unknown".
+    const key = budgets.has(s.model) ? s.model : "unknown";
+    byModel.set(key, Math.max(byModel.get(key) ?? 0, Math.ceil(s.expiresAtMs)));
   }
   const leases = [...byModel].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([model, exp]) => ({
     model: model.slice(0, 128),
-    budget_bytes: budgets.get(model) ?? "unknown",
+    budget_bytes: model === "unknown" ? "unknown" as const : budgets.get(model) ?? "unknown",
     expires_at_ms: exp,
   }));
   return `${JSON.stringify({ schema: START_LEASES_SCHEMA, leases })}\n`;

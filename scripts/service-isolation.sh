@@ -1418,7 +1418,7 @@ verify() {
       # INFER-604: the start-lease file needs the private runtime directory; job enforce without it
       # refuses every cold start, so verify fails then. Otherwise a missing one is only reported.
       if [ "$(show_value "$unit" RuntimeDirectory)" != home-gateway ] || [ "$(show_value "$unit" RuntimeDirectoryMode)" != 0700 ]; then
-        if grep -Eq '^[[:space:]]*HOMESERVER_HOST_MEMORY_JOB_ENFORCE=["'"'"']?on["'"'"']?[[:space:]]*$' "$ETC/gateway/gateway.env"; then
+        if grep -Eiq '^[[:space:]]*(export[[:space:]]+)?HOMESERVER_HOST_MEMORY_JOB_ENFORCE=["'"'"']?[[:space:]]*on[[:space:]]*["'"'"']?[[:space:]]*$' "$ETC/gateway/gateway.env"; then
           die "$unit lacks RuntimeDirectory=home-gateway (0700) but job enforce is on; run refresh-isolation --service gateway"
         fi
         note "$unit has no RuntimeDirectory=home-gateway yet; run refresh-isolation --service gateway before turning on job enforce (INFER-604)"

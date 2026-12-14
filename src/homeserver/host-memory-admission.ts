@@ -867,7 +867,9 @@ export async function admitHostMemoryWithLease(
   const deadlineAt = Date.now() + budgetMs;
   const remainingMs = (): number => deadlineAt - Date.now();
   const busy = (): HostMemoryAdmission => {
-    // INFER-604: while jobs hold memory (or their state is unknown) a busy mutex is enforced too.
+    // INFER-604: with job enforcement on, a busy mutex is always enforced: this request could not
+    // publish its start fence, so letting it through could race a job start. While jobs hold
+    // memory (or their state is unknown) the answer is m5_memory_busy.
     if (jobEnforce) {
       const jobs = readJobsQuick();
       if (jobs?.active !== false) {
@@ -881,12 +883,35 @@ export async function admitHostMemoryWithLease(
             outcome: "refuse",
             reason: "admission_busy",
             jobsActive: jobs?.active ?? null,
-            jobLedger: jobs?.ledger ?? "unavailable",
+            jobLedger: jobs?.ledger ?? "failed",
             enforced: true,
           }),
         );
         return memoryBusy(model, jobs, "admission_busy", config.retryAfterSeconds);
       }
+      bestEffort(() => recordHostMemoryAdmission(config.mode === "enforce" ? "enforce" : "job_enforce", "refuse", "admission_busy"));
+      bestEffort(() =>
+        (deps.log ?? defaultLog)({
+          event: "host_memory_admission",
+          ts: new Date().toISOString(),
+          mode: config.mode,
+          model: logLabel === null ? "unknown" : safeModelLabel(logLabel),
+          outcome: "refuse",
+          reason: "admission_busy",
+          jobsActive: false,
+          jobLedger: jobs.ledger,
+          enforced: true,
+        }),
+      );
+      return {
+        rejection: {
+          code: "insufficient_memory",
+          message: `Memory admission is busy with other model starts, so starting the model '${safeModelLabel(model)}' cannot be approved yet. Retry after ${config.retryAfterSeconds}s.`,
+          retryAfterSeconds: config.retryAfterSeconds,
+          reason: "admission_busy",
+        },
+        lease: null,
+      };
     }
     bestEffort(() => recordHostMemoryAdmission(config.mode, "refuse", "admission_busy"));
     bestEffort(() =>
@@ -937,8 +962,10 @@ export async function admitHostMemoryWithLease(
         // visible start or finding the model ready alike: the model can be evicted before this
         // request is served, which then reloads it. A lease is not debited while its model shows
         // `starting` or `ready`, and is debited once the model is gone (ADR-008, round 11).
-        // It is not published as a cold start for the job queue (INFER-604): it starts nothing.
-        return { rejection: null, lease: registry.acquire(model, ttlMs, false) };
+        // A `ready` model is not published as a cold start for the job queue (INFER-604); a
+        // `starting` one is, so the fence stays up while the load is still allocating even if the
+        // request that began it has already released its lease (one entry per model, no double count).
+        return { rejection: null, lease: registry.acquire(model, ttlMs, residentState !== "ready") };
       }
 
       // Contention used up the budget before host memory could be read: that is transient
@@ -982,14 +1009,15 @@ export async function admitHostMemoryWithLease(
       // INFER-604 start fence: publish this cold start (with its budget) BEFORE reading the job
       // slice, the ledger or host memory. m5-jobd publishes a job as `starting` before it reads this
       // file, so of two concurrent starts at least one sees the other.
-      let fence: "ok" | "failed" | "off" = "off";
+      let fence: "ok" | "failed" | "off" = jobEnforce ? "failed" : "off";
       if (deps.startLeaseFile !== undefined) {
         fence = deps.startLeaseFile.write([...registry.startLeases(), { model, expiresAtMs: Date.now() + ttlMs }]) ? "ok" : "failed";
       }
       const readSlice = (): ReturnType<JobMemoryReaders["readSlice"]> => {
         try { return jobReaders.readSlice(); } catch { return null; }
       };
-      const sliceBefore = readSlice();
+      // Without job enforcement nothing about the job queue is read or debited.
+      const sliceBefore = jobEnforce ? readSlice() : null;
 
       let memory: HostMemorySnapshot | null = null;
       let memoryError: string | undefined;
@@ -1000,13 +1028,17 @@ export async function admitHostMemoryWithLease(
       } catch (err) {
         memoryError = errorText(err);
       }
-      const sliceAfter = readSlice();
+      const sliceAfter = jobEnforce ? readSlice() : null;
       const nowS = Date.now() / 1000;
       let jobs: JobMemoryState;
-      try {
-        jobs = jobMemoryState(sliceBefore, sliceAfter, jobReaders.readLedger(nowS), nowS);
-      } catch {
-        jobs = { active: null, unusedBytes: null, ledger: "unavailable", earliestDeadlineInS: null, running: [] };
+      if (!jobEnforce) {
+        jobs = { active: false, unusedBytes: 0, ledger: "off", earliestDeadlineInS: null, running: [] };
+      } else {
+        try {
+          jobs = jobMemoryState(sliceBefore, sliceAfter, jobReaders.readLedger(nowS), nowS);
+        } catch {
+          jobs = { active: null, unusedBytes: null, ledger: "failed", earliestDeadlineInS: null, running: [] };
+        }
       }
 
       // Revalidate eviction credit after the memory read: a resident evicted in between (by a start
@@ -1135,21 +1167,22 @@ export async function admitHostMemoryWithLease(
         ...registry.active(cutoff).filter((lease) => lease.afterSnapshot === true),
         ...[...recording.granted].map((granted) => ({ model: granted, afterSnapshot: true })),
       ];
-      let decision = decideHostMemoryAdmission({ requestedModel: model, running: debitRunning, memory, config, leases: decisionLeases, creditRunning, unprovenReady, jobUnusedBytes: jobs.unusedBytes });
+      let decision = decideHostMemoryAdmission({ requestedModel: model, running: debitRunning, memory, config, leases: decisionLeases, creditRunning, unprovenReady, jobUnusedBytes: jobEnforce ? jobs.unusedBytes : undefined });
       // Enforcing without a published fence would let a job start on top of this cold start.
-      if (fence === "failed" && (config.mode === "enforce" || jobEnforce) && decision.outcome !== "refuse") {
+      if (fence === "failed" && decision.outcome !== "refuse") {
         decision = { ...decision, outcome: "refuse", reason: "start_fence_unavailable" };
       }
       // INFER-604: while jobs hold memory (or their state is unknown) JOB_ENFORCE enforces every refusal.
-      // A failed fence is enforced too: without it m5-jobd cannot see this start.
-      const byJobs = jobEnforce && (jobs.active !== false || decision.reason === "start_fence_unavailable");
+      // A failed fence is enforced too, whatever the decision: without it m5-jobd cannot see this start.
+      const byJobs = jobEnforce && (jobs.active !== false || fence === "failed");
       const enforced = config.mode === "enforce" || byJobs;
       const refused = enforced && decision.outcome === "refuse";
       // Every request that goes on to the backend may start the model, so it holds a lease: in shadow
       // that includes refused decisions, which are only logged.
       const lease = refused ? null : registry.acquire(model, ttlMs);
       // Refused: take the candidate back out of the published file before the mutex is released.
-      if (deps.startLeaseFile !== undefined) deps.startLeaseFile.write(registry.startLeases());
+      // (An admitted start is rewritten by the registry's change listener when its lease is taken.)
+      if (refused && deps.startLeaseFile !== undefined) deps.startLeaseFile.write(registry.startLeases());
       bestEffort(() =>
         (deps.log ?? defaultLog)({
           event: "host_memory_admission",
@@ -1174,7 +1207,7 @@ export async function admitHostMemoryWithLease(
         refused && config.mode !== "enforce" ? "job_enforce" : config.mode, decision.outcome, decision.reason));
 
       if (!refused) return { rejection: null, lease };
-      if (jobs.active !== false) return memoryBusy(model, jobs, decision.reason, config.retryAfterSeconds);
+      if (byJobs) return memoryBusy(model, jobs, decision.reason, config.retryAfterSeconds);
       const label = safeModelLabel(model);
       if (decision.reason === "insufficient_memory") {
         return {

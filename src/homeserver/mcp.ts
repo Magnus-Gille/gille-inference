@@ -2001,13 +2001,29 @@ async function callTool(
         ...(ctx.contentCapture === "suppressed" ? { transportContentCapture: ctx.contentCapture } : {}),
       },
     );
-    return { ...out, structuredContent: JSON.parse(out.text) };
+    const structured = JSON.parse(out.text) as { refusal?: unknown; retry_after_seconds?: unknown };
+    // INFER-604: a memory refusal is an expected resource answer (degraded, not a gateway fault),
+    // with the same machine-readable code and wait as the other MCP tools.
+    if (out.isError && MEMORY_REFUSAL_CODES.has(structured.refusal as string)) {
+      const code = structured.refusal as string;
+      const retry = typeof structured.retry_after_seconds === "number" ? structured.retry_after_seconds : undefined;
+      return {
+        ...out,
+        structuredContent: structured,
+        meta: { m5_code: code, retryable: retry !== undefined, ...(retry === undefined ? {} : { retry_after_seconds: retry }) },
+        trace: { traceOutcome: "memory_refused", traceErrorClass: code },
+      };
+    }
+    return { ...out, structuredContent: structured };
   }
 
   return { text: `Unknown tool '${name}'.`, isError: true, trace: badRequestTrace() };
 }
 
 type ToolCallOutcome = Awaited<ReturnType<typeof callTool>>;
+
+/** Host-memory admission refusals (INFER-604): resource answers, never gateway faults. */
+const MEMORY_REFUSAL_CODES: ReadonlySet<string> = new Set(["insufficient_memory", "memory_admission_unavailable", "m5_memory_busy"]);
 
 interface AskBatchEntry {
   reasoning_content?: string | null;
@@ -2861,7 +2877,7 @@ export async function handleMcpPost(rawBody: string, res: ServerResponse, ctx: T
         deadline = setTimeout(() => { if (!res.writableFinished && !res.destroyed) res.destroy(); finishSlot(); }, HOST_SNAPSHOT_SEND_DEADLINE_MS);
         deadline.unref?.();
       }
-      res.writeHead(200, { "content-type": "application/json" });
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
       res.end(rpcResult(id, { content: [{ type: "text", text: out.text }], isError: out.isError, ...(out.structuredContent === undefined ? {} : { structuredContent: out.structuredContent }), ...(out.meta === undefined ? {} : { _meta: out.meta }) }));
       ended = true;
     } finally {

@@ -20,7 +20,7 @@
  * the admission mutex is held, and also on the `admission_busy` path, which cannot await.
  */
 
-import { closeSync, constants as fsConstants, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, openSync, readSync, statSync } from "node:fs";
 
 export const JOB_SLICE_DIR = "/sys/fs/cgroup/m5jobs.slice";
 export const JOB_LEDGER_PATH = "/run/m5-jobs/public/ledger.json";
@@ -47,7 +47,13 @@ export interface JobBusyItem {
 }
 
 export interface JobLedgerRead {
-  status: "ok" | "stale" | "unavailable";
+  /**
+   * ok: fresh and valid. missing: no ledger file (queue not installed or daemon never ran).
+   * stale: older than JOB_LEDGER_MAX_AGE_S (daemon stopped, so it starts nothing). failed: the file
+   * exists but cannot be read or trusted (permissions, type, size, JSON, schema, future timestamp)
+   * while the daemon may be live, so the job state is unknown.
+   */
+  status: "ok" | "missing" | "stale" | "failed";
   reservedBytes: number;
   running: JobBusyItem[];
 }
@@ -57,7 +63,8 @@ export interface JobMemoryState {
   active: boolean | null;
   /** Reserved but not yet used by jobs; null when unknown. */
   unusedBytes: number | null;
-  ledger: JobLedgerRead["status"];
+  /** `off` when job enforcement is off and nothing was read. */
+  ledger: JobLedgerRead["status"] | "off";
   /** Seconds until the earliest running job's deadline, when the ledger knows it. */
   earliestDeadlineInS: number | null;
   /** Only for owner-facing answers; never logged. */
@@ -123,8 +130,24 @@ function parseAnonShmem(text: string): number | null {
   return anon === null || shmem === null ? null : anon + shmem;
 }
 
-/** One reading of m5jobs.slice; null when it exists but cannot be read or parsed. */
-export function readJobSlice(read: ReadSmallFile = readSmallFileSync, dir = JOB_SLICE_DIR): JobSliceRead | null {
+function dirMissing(dir: string): boolean {
+  try {
+    statSync(dir);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
+/**
+ * One reading of m5jobs.slice. `missing` only when the slice directory itself does not exist; null
+ * when it exists but any of its files cannot be read or parsed (e.g. no memory controller).
+ */
+export function readJobSlice(
+  read: ReadSmallFile = readSmallFileSync,
+  dir = JOB_SLICE_DIR,
+  isDirMissing: (dir: string) => boolean = dirMissing,
+): JobSliceRead | null {
   try {
     const populated = parsePopulated(read(`${dir}/cgroup.events`, SYS_MAX_BYTES));
     const memoryMax = parseMemoryMax(read(`${dir}/memory.max`, SYS_MAX_BYTES));
@@ -132,7 +155,7 @@ export function readJobSlice(read: ReadSmallFile = readSmallFileSync, dir = JOB_
     if (populated === null || memoryMax === null || anonShmemBytes === null) return null;
     return { missing: false, populated, memoryMax, anonShmemBytes };
   } catch (err) {
-    if (err instanceof NotFound) {
+    if (err instanceof NotFound && isDirMissing(dir)) {
       return { missing: true, populated: false, memoryMax: Number.POSITIVE_INFINITY, anonShmemBytes: 0 };
     }
     return null;
@@ -147,11 +170,12 @@ export function readJobLedger(
   read: ReadSmallFile = readSmallFileSync,
   path = JOB_LEDGER_PATH,
 ): JobLedgerRead {
-  const none: JobLedgerRead = { status: "unavailable", reservedBytes: 0, running: [] };
+  const none: JobLedgerRead = { status: "failed", reservedBytes: 0, running: [] };
   let doc: unknown;
   try {
     doc = JSON.parse(read(path, LEDGER_MAX_BYTES));
-  } catch {
+  } catch (err) {
+    if (err instanceof NotFound) return { ...none, status: "missing" };
     return none;
   }
   if (typeof doc !== "object" || doc === null) return none;
@@ -160,7 +184,8 @@ export function readJobLedger(
   const gen = d["generated_at"];
   if (typeof gen !== "number" || !Number.isFinite(gen)) return none;
   const age = nowS - gen;
-  if (age > JOB_LEDGER_MAX_AGE_S || age < -5) return { ...none, status: "stale" };
+  if (age < -5) return none;
+  if (age > JOB_LEDGER_MAX_AGE_S) return { ...none, status: "stale" };
   const running: JobBusyItem[] = [];
   let reserved = 0;
   for (const r of d["running"] as unknown[]) {
@@ -190,7 +215,9 @@ export function jobMemoryState(
   const deadlines = ledger.running.map((r) => r.deadline).filter((d): d is number => d !== null);
   const earliest = deadlines.length === 0 ? null : Math.max(0, Math.min(...deadlines) - nowS);
   const base = { ledger: ledger.status, earliestDeadlineInS: earliest, running: ledger.status === "ok" ? ledger.running : [] };
-  if (before === null || after === null) return { ...base, active: null, unusedBytes: null };
+  // An unreadable slice, or a ledger that exists but cannot be trusted while the daemon may be
+  // publishing a `starting` job (the slice is still empty then), is unknown: fail closed.
+  if (before === null || after === null || ledger.status === "failed") return { ...base, active: null, unusedBytes: null };
   const populated = before.populated || after.populated;
   const memoryMax = Math.max(before.memoryMax, after.memoryMax);
   const used = Math.min(before.anonShmemBytes, after.anonShmemBytes);
@@ -225,6 +252,7 @@ export function quickJobMemoryState(readers: JobMemoryReaders, nowS = Date.now()
 
 /** Retry-After for `m5_memory_busy`: the earliest job deadline when known, clamped to [5, 600]. */
 export function memoryBusyRetryAfter(state: JobMemoryState | null, fallbackSeconds: number): number {
-  const s = state?.earliestDeadlineInS ?? fallbackSeconds;
-  return Math.min(600, Math.max(5, Math.ceil(Number.isFinite(s) ? s : fallbackSeconds)));
+  const fallback = Number.isFinite(fallbackSeconds) ? fallbackSeconds : 30;
+  const s = state?.earliestDeadlineInS ?? fallback;
+  return Math.min(600, Math.max(5, Math.ceil(Number.isFinite(s) ? s : fallback)));
 }

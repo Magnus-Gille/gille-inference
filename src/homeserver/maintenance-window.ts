@@ -1,5 +1,6 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import type { AdmissionController } from "./admission.js";
+import { JobQueueHoldError, type JobWindowHold } from "./job-window-hold.js";
 
 export interface MaintenanceGpuLease {
   release(): Promise<void>;
@@ -41,6 +42,11 @@ export interface MaintenanceWindowDependencies {
     onLeaseLost?: () => void;
   }): Promise<MaintenanceGpuLease>;
   observeRunning(): Promise<Array<{ model: string; state: string; ttlSeconds: number | null }>>;
+  /**
+   * INFER-604: holds the M5 job queue for the window's lifetime (no job starts; refused while a
+   * job runs). Absent = no job queue on this host.
+   */
+  jobHold?: JobWindowHold;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   createToken?: () => string;
@@ -49,6 +55,7 @@ export interface MaintenanceWindowDependencies {
 interface ActiveWindow {
   token: string;
   lease: MaintenanceGpuLease;
+  jobHoldId: string | null;
   timer: NodeJS.Timeout;
   evidence: MaintenanceWindowEvidence;
 }
@@ -106,6 +113,7 @@ export class ExclusiveMaintenanceWindow {
 
     this.opening = true;
     let lease: MaintenanceGpuLease | null = null;
+    let jobHoldId: string | null = null;
     let fenceEngaged = false;
     const operationAbort = new AbortController();
     const abortFromClient = (): void => operationAbort.abort();
@@ -128,6 +136,18 @@ export class ExclusiveMaintenanceWindow {
         signal: operationAbort.signal,
         onLeaseLost,
       });
+      // INFER-604: hold the job queue before anything else, for the drain plus the window (plus a
+      // margin); a running job or an unprovable hold refuses the window as busy.
+      if (this.deps.jobHold !== undefined) {
+        const ttlS = Math.max(10, Math.ceil((options.ttlMs + options.drainTimeoutMs) / 1000) + 5);
+        try {
+          jobHoldId = await this.deps.jobHold.hold(ttlS);
+        } catch (error) {
+          if (error instanceof JobQueueHoldError) throw new MaintenanceWindowBusyError(error.message);
+          throw error;
+        }
+        operationAbort.signal.throwIfAborted();
+      }
       // Cover the bounded drain phase as well as the requested command window. Once the drain is
       // proven, renew to the exact operator TTL so evidence and automatic restore agree.
       this.controller.setMaintenanceMode(true, options.ttlMs + options.drainTimeoutMs, "exclusive");
@@ -155,10 +175,11 @@ export class ExclusiveMaintenanceWindow {
         });
       }, options.ttlMs);
       timer.unref();
-      this.active = { token, lease, timer, evidence };
+      this.active = { token, lease, jobHoldId, timer, evidence };
       return { token, evidence };
     } catch (error) {
       if (fenceEngaged) this.controller.setMaintenanceMode(false);
+      if (jobHoldId !== null) await this.deps.jobHold?.release(jobHoldId);
       if (lease !== null) await lease.release();
       throw error;
     } finally {
@@ -187,6 +208,8 @@ export class ExclusiveMaintenanceWindow {
       await active.lease.release();
     } finally {
       this.controller.setMaintenanceMode(false);
+      // Released last: no job may start before the GPU work is fenced off again.
+      if (active.jobHoldId !== null) await this.deps.jobHold?.release(active.jobHoldId);
     }
   }
 

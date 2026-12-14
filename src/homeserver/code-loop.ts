@@ -1297,6 +1297,7 @@ async function startCodeLoopInner(
           ok: false,
           refusal: err.rejection.code,
           message: err.rejection.message,
+          ...(err.rejection.retryAfterSeconds !== null ? { retry_after_seconds: err.rejection.retryAfterSeconds } : {}),
         };
       }
       if (deadline?.expired) return { ok: false, refusal: "deadline-exceeded", message: "Whole-job deadline reached during admission." };

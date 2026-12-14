@@ -99,7 +99,10 @@ jobs that were running are marked `failed (host_reboot)` and never rerun automat
 After the gateway is deployed at a commit that contains INFER-604 PR 2:
 
 1. Check that `HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB` in `gateway.env` names every served
-   model; a model without a budget is refused while a job runs.
+   model; a model without a budget is refused while a job runs. After step 3 the gateway also
+   logs `[host-memory-admission] N served model(s) have no ... entry` at startup when one is
+   missing (`journalctl -u home-gateway | grep host-memory-admission`). Keep
+   `HOMESERVER_HOST_MEMORY_RESERVE_GIB` unset (default 20) or at least 20.
 2. `sudo scripts/service-isolation.sh refresh-isolation --service gateway --ack-service-restart`
    renders `RuntimeDirectory=home-gateway` (mode 0700) for the start-fence file.
 3. Set `HOMESERVER_HOST_MEMORY_JOB_ENFORCE=on` in `gateway.env` and restart `home-gateway`.
