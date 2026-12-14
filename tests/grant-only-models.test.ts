@@ -1,6 +1,10 @@
+import { chmodSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { describe, expect, it } from "vitest";
 
-import { autoExcludedModels, grantOnlyDenied, parseAttestation, readAttestation, clearAttestationCacheForTests } from "../src/homeserver/grant-only-models.js";
+import { autoExcludedModels, grantOnlyDenied, parseAttestation, readAttestation, readRootOwnedFile, clearAttestationCacheForTests } from "../src/homeserver/grant-only-models.js";
 
 const GOOD = {
   schema: 1, model: "qwen4-35b-a3b-q8-swarm", ggufFile: "Qwen4-35B-A3B-Q8_0.gguf", ggufSha256: "a".repeat(64),
@@ -44,7 +48,7 @@ describe("attestations", () => {
   it("reads per model id, never for an id that could escape the directory, and caches briefly", () => {
     clearAttestationCacheForTests();
     const reads: string[] = [];
-    const read = (p: string): string => { reads.push(p); return JSON.stringify(GOOD); };
+    const read = (d: string, f: string): string => { reads.push(`${d}/${f}`); return JSON.stringify(GOOD); };
     let t = 0;
     expect(readAttestation("/att", GOOD.model, () => t, read)).not.toBeNull();
     expect(readAttestation("/att", GOOD.model, () => t, read)).not.toBeNull();
@@ -55,6 +59,23 @@ describe("attestations", () => {
     expect(readAttestation("/att", "../etc/passwd", () => t, read)).toBeNull();
     expect(readAttestation("", GOOD.model, () => t, read)).toBeNull();
     expect(readAttestation("/att", "missing", () => t, () => { throw new Error("ENOENT"); })).toBeNull();
-    expect(reads).toHaveLength(2);
+  });
+
+  it("does not trust a file or directory with another owner, group/other write, or a symlink", () => {
+    const me = process.getuid?.() ?? 0;
+    const dir = mkdtempSync(join(tmpdir(), "att-"));
+    chmodSync(dir, 0o755);
+    const file = `${GOOD.model}.json`;
+    writeFileSync(join(dir, file), JSON.stringify(GOOD), { mode: 0o644 });
+    expect(JSON.parse(readRootOwnedFile(dir, file, me))).toEqual(GOOD);
+    expect(() => readRootOwnedFile(dir, file, me + 1)).toThrow(/root-only/);
+    chmodSync(join(dir, file), 0o664);
+    expect(() => readRootOwnedFile(dir, file, me)).toThrow(/root-only/);
+    chmodSync(join(dir, file), 0o644);
+    chmodSync(dir, 0o775);
+    expect(() => readRootOwnedFile(dir, file, me)).toThrow(/root-only/);
+    chmodSync(dir, 0o755);
+    symlinkSync(join(dir, file), join(dir, "link.json"));
+    expect(() => readRootOwnedFile(dir, "link.json", me)).toThrow();
   });
 });

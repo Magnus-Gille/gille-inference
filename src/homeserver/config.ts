@@ -276,6 +276,8 @@ export interface HomeserverConfig {
    * procedure, published in GET /v1/models. Default /etc/gille-inference/attestations; "" disables.
    */
   modelAttestationDir: string;
+  /** Owner uid every attestation file and its directory must have: root. Not env-configurable; tests override it. */
+  modelAttestationOwnerUid: number;
   /** Explicitly enabled embedding-model IDs served through POST /v1/embeddings. */
   embeddingModels: string[];
   /** Optional dedicated loopback embedding server's OpenAI-compatible /v1 base. */
@@ -849,6 +851,7 @@ export function loadConfig(): HomeserverConfig {
     systemOneModels: envList("HOMESERVER_SYSTEMONE_MODELS"),
     grantOnlyModels: envList("HOMESERVER_GRANT_ONLY_MODELS"),
     modelAttestationDir: process.env["HOMESERVER_MODEL_ATTESTATION_DIR"] ?? "/etc/gille-inference/attestations",
+    modelAttestationOwnerUid: 0,
     embeddingModels,
     embeddingBaseUrl,
     embeddingMediaEnabled,

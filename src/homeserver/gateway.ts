@@ -122,7 +122,7 @@ import { configuredDelegateModelIds, isComputeNodeId, orinEnabled, probeOrin, ru
 import { parseMultipart } from "./multipart.js";
 import { AudioUploadAdmission } from "./audio-upload-admission.js";
 import { parseImageRequest, isImageRequestError, IMAGE_MODEL_IDS } from "./image-request.js";
-import { autoExcludedModels, grantOnlyDenied, readAttestation } from "./grant-only-models.js";
+import { autoExcludedModels, grantOnlyDenied, readAttestation, readRootOwnedFile } from "./grant-only-models.js";
 import { isSystemOneDecisionModel, parseSystemOneBody, SystemOneRequestError, SystemOneResponseError, systemOneTokenReservation,
   SYSTEMONE_MAX_BODY_BYTES,
   validateSystemOneResponse, type SystemOneRequest } from "./systemone-request.js";
@@ -6426,7 +6426,11 @@ export async function handleRequest(
       const data: Array<Record<string, unknown>> = visible.map((m) => {
         // INFER-574: the roster procedure's root-owned attestation (file name, hashes, runtime
         // commit; never a path), so a caller can pin the exact build it runs against.
-        const attestation = readAttestation(cfg.modelAttestationDir ?? "", m.key);
+        // Published only for grant-only models (seen only by keys granted them); other models keep
+        // publishing no release metadata to guests.
+        const attestation = (cfg.grantOnlyModels ?? []).includes(m.key)
+          ? readAttestation(cfg.modelAttestationDir ?? "", m.key, Date.now,
+            (dir, file) => readRootOwnedFile(dir, file, cfg.modelAttestationOwnerUid ?? 0)) : null;
         return {
           id: m.key, object: "model", created: 0,
           owned_by: cfg.systemOneModels.includes(m.key) ? "home-gateway-systemone" :

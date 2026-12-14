@@ -171,6 +171,16 @@ describe("runTokenize request boundaries", () => {
     expect(vi.mocked(fetch)).not.toHaveBeenCalled();
   });
 
+  it("refuses a grant-only model to a key that does not name it, before quota or fetch (INFER-574)", async () => {
+    const config = cfg({ grantOnlyModels: [MODEL] });
+    const open = await runTokenize({ model: MODEL, text: "x" }, {
+      cfg: config, principal: { ...principal, modelAllowList: [] }, controller: makeController(), inflight: makeInflight(),
+    });
+    expect(open).toMatchObject({ isError: true, meta: { m5_code: "model_not_allowed" } });
+    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+    expect(mockedCheckQuota).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["quota", () => {
       mockedCheckQuota.mockReturnValue({ ok: false, reason: "rpm", retryAfterSeconds: 9,

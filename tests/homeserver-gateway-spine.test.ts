@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
 import { createServer, request as httpRequest, type Server, type IncomingMessage, type ServerResponse } from "node:http";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -808,9 +808,11 @@ describe("gateway spine — HTTP integration", () => {
       runtimeCommit: "b".repeat(40), specSha256: "c".repeat(64), ticket: "INFER-574", attestedAt: "2026-12-15T10:00:00.000Z",
     }));
     const cfg = loadConfig();
-    const before = { grantOnly: cfg.grantOnlyModels, dir: cfg.modelAttestationDir };
+    const before = { grantOnly: cfg.grantOnlyModels, dir: cfg.modelAttestationDir, uid: cfg.modelAttestationOwnerUid };
     cfg.grantOnlyModels = [pinned];
     cfg.modelAttestationDir = dir;
+    cfg.modelAttestationOwnerUid = process.getuid?.() ?? 0;
+    chmodSync(dir, 0o755);
     try {
       const open = mintKey({ alias: `grant-only-open-${randomUUID()}`, tier: "guest", creditLimit: 100000 }, DEFAULTS);
       const owner = mintKey({ alias: `grant-only-owner-${randomUUID()}`, tier: "owner", scope: "admin" }, DEFAULTS);
@@ -851,6 +853,7 @@ describe("gateway spine — HTTP integration", () => {
     } finally {
       cfg.grantOnlyModels = before.grantOnly;
       cfg.modelAttestationDir = before.dir;
+      cfg.modelAttestationOwnerUid = before.uid;
     }
   });
 

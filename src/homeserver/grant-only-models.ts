@@ -9,10 +9,12 @@
  *
  * An attestation is the record the roster procedure (scripts/roster-change.ts, INFER-607) writes,
  * root-owned, after a verified change: GGUF file name and sha256, runtime commit and spec hash.
- * The gateway publishes it next to the model id in GET /v1/models so a caller can pin a build
- * without seeing host paths. It never contains a path; anything malformed is not published.
+ * The gateway publishes it next to a grant-only model's id in GET /v1/models, which only keys
+ * granted that model see, so the granted caller can pin a build without seeing host paths. Other
+ * models publish no release metadata. It never contains a path; anything malformed, or any file
+ * that is not root-only, is not published.
  */
-import { readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 /** Models a request without an explicit grant must never reach (decision, embedding and grant-only). */
@@ -59,14 +61,39 @@ export function parseAttestation(text: string, modelId: string): PublishedAttest
 }
 
 const CACHE_TTL_MS = 30_000;
+const MAX_ATTESTATION_BYTES = 4096;
 const cache = new Map<string, { at: number; value: PublishedAttestation | null }>();
 
-/** The attestation for `modelId` from `dir`, cached for 30 s; null when absent or invalid. */
+/**
+ * Read an attestation only when both the directory and the file are owned by `ownerUid` (root in
+ * production; tests pass their own uid), not writable by
+ * group or others, the file is a regular file (no symlink is followed) and at most 4 KiB.
+ * Anything else reads as absent: a file that someone other than root could have written is not
+ * an attestation.
+ */
+export function readRootOwnedFile(dir: string, file: string, ownerUid = 0): string {
+  const d = statSync(dir);
+  if (!d.isDirectory() || d.uid !== ownerUid || (d.mode & 0o022) !== 0) throw new Error("attestation directory is not root-only");
+  const fd = openSync(join(dir, file), constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.uid !== ownerUid || (st.mode & 0o022) !== 0 || st.size > MAX_ATTESTATION_BYTES) {
+      throw new Error("attestation file is not a small root-only file");
+    }
+    const buf = Buffer.alloc(st.size);
+    const n = readSync(fd, buf, 0, st.size, 0);
+    return buf.subarray(0, n).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The attestation for `modelId` from `dir`, cached for 30 s; null when absent, unsafe or invalid. */
 export function readAttestation(
   dir: string,
   modelId: string,
   now: () => number = Date.now,
-  read: (path: string) => string = (p) => readFileSync(p, "utf8"),
+  read: (dir: string, file: string) => string = readRootOwnedFile,
 ): PublishedAttestation | null {
   if (dir === "" || !MODEL_ID.test(modelId)) return null;
   const key = `${dir}\0${modelId}`;
@@ -74,7 +101,7 @@ export function readAttestation(
   if (hit !== undefined && now() - hit.at < CACHE_TTL_MS) return hit.value;
   let value: PublishedAttestation | null = null;
   try {
-    value = parseAttestation(read(join(dir, `${modelId}.json`)), modelId);
+    value = parseAttestation(read(dir, `${modelId}.json`), modelId);
   } catch {
     value = null;
   }
