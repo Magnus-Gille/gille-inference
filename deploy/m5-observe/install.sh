@@ -1,29 +1,40 @@
 #!/bin/bash
 # Read-only M5 host observer (INFER-594). Runbook: docs/m5-observe.md.
-# Run as root from a checkout of an accepted commit:
+# Run as root from a checkout of the accepted commit, naming that commit's full SHA:
 #
-#   sudo bash deploy/m5-observe/install.sh install   # install, start, verify
-#   sudo bash deploy/m5-observe/install.sh verify    # re-run every check (no change)
-#   sudo bash deploy/m5-observe/install.sh remove    # stop and remove; keeps no snapshot
+#   sudo bash deploy/m5-observe/install.sh install <sha>   # install, start, verify
+#   sudo bash deploy/m5-observe/install.sh verify <sha>    # re-run every check (no change)
+#   sudo bash deploy/m5-observe/install.sh remove          # stop and remove; keeps no snapshot
+#
+# Every installed file is taken from the commit <sha> itself (git show), never from worktree
+# bytes; the checkout's HEAD must be <sha>. The collector runs as the dedicated system account
+# m5-observe (created here, no login, no home) with only CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE
+# for reading other processes, plus the systemd-journal group; it is not root.
 #
 # Installs (root-owned):
-#   /usr/local/libexec/m5-observe/collect.py   the collector (byte-identical to this checkout)
+#   /usr/local/libexec/m5-observe/collect.py   the collector (byte-identical to <sha>)
 #   /etc/m5-observe/policy.json                supervised units and thresholds (kept if present)
 #   /etc/systemd/system/m5-observe.{service,timer}
 #   /var/lib/m5-observe/                       snapshot.json, snapshot.txt, history.jsonl,
-#                                              alerts.jsonl; 0750 root, read-only ACL per reader
+#                                              alerts.jsonl; 0750 m5-observe, read-only ACL per reader
 # Readers (READERS, default "claude-op gille-gateway magnus") get read access through a POSIX ACL,
 # so claude-op keeps its single group (INFER-540). The collector never kills, stops or writes
 # anything outside /var/lib/m5-observe; it touches no gateway, model, GPU or container.
 set -euo pipefail
 export LC_ALL=C
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO=$(cd "$HERE/../.." && pwd)
+SVC_USER=m5-observe
 READERS=${READERS:-claude-op gille-gateway magnus}
 LIBEXEC=/usr/local/libexec/m5-observe
 ETC=/etc/m5-observe
 STATE=/var/lib/m5-observe
 UNITS=/etc/systemd/system
 cmd=${1:-}
+SHA=${2:-}
+STAGE=""
+cleanup() { [ -z "$STAGE" ] || rm -rf "$STAGE"; }
+trap cleanup EXIT
 
 die() { echo "ABORT: $*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || die "run as root (sudo)"
@@ -31,6 +42,20 @@ command -v setfacl >/dev/null && command -v getfacl >/dev/null || die "setfacl/g
 [ -x /usr/bin/python3 ] || die "/usr/bin/python3 missing"
 
 for u in $READERS; do [[ $u =~ ^[a-z_][a-z0-9_-]*$ ]] || die "bad reader name: $u"; done
+git_() { git -c safe.directory="$REPO" -C "$REPO" "$@"; }
+# Stage the reviewed files from commit $SHA into a private directory; nothing comes from the worktree.
+stage() {
+  [[ $SHA =~ ^[0-9a-f]{40}$ ]] || die "give the accepted commit's full 40-character SHA"
+  [ "$(git_ rev-parse HEAD)" = "$SHA" ] || die "checkout HEAD is not $SHA"
+  STAGE=$(mktemp -d /run/m5-observe-stage.XXXXXX)
+  chmod 0700 "$STAGE"
+  local f
+  for f in deploy/m5-observe/collect.py deploy/m5-observe/policy.json deploy/m5-observe/m5-observe.service \
+           deploy/m5-observe/m5-observe.timer docs/m5-observe.md; do
+    git_ show "$SHA:$f" >"$STAGE/$(basename "$f")" || die "$f is not in $SHA"
+  done
+}
+
 readers() { for u in $READERS; do
   if id -u "$u" >/dev/null 2>&1; then echo "$u"; else echo "reader $u does not exist: skipped" >&2; fi
 done; }
@@ -48,8 +73,13 @@ set_acl() {
 
 verify() {
   local fail=0 u f
-  for f in collect.py; do cmp -s "$HERE/$f" "$LIBEXEC/$f" || { echo "DIFFERS: $LIBEXEC/$f"; fail=1; }; done
-  for f in m5-observe.service m5-observe.timer; do cmp -s "$HERE/$f" "$UNITS/$f" || { echo "DIFFERS: $UNITS/$f"; fail=1; }; done
+  for f in collect.py; do cmp -s "$STAGE/$f" "$LIBEXEC/$f" || { echo "DIFFERS from $SHA: $LIBEXEC/$f"; fail=1; }; done
+  for f in m5-observe.service m5-observe.timer; do cmp -s "$STAGE/$f" "$UNITS/$f" || { echo "DIFFERS from $SHA: $UNITS/$f"; fail=1; }; done
+  [ "$(systemctl show -p User --value m5-observe.service)" = "$SVC_USER" ] || { echo "service does not run as $SVC_USER"; fail=1; }
+  [ "$(id -u "$SVC_USER")" != 0 ] || { echo "$SVC_USER has uid 0"; fail=1; }
+  [ "$(id -nG "$SVC_USER" | tr ' ' '\n' | sort | tr '\n' ' ')" = "$(printf '%s\n' "$SVC_USER" | sort | tr '\n' ' ')" ] \
+    || { echo "$SVC_USER has extra static groups (journal access comes from the unit only)"; fail=1; }
+  /usr/bin/python3 -I "$LIBEXEC/collect.py" --check-policy || { echo "policy.json has invalid keys"; fail=1; }
   [ "$(stat -c '%U:%G %a' "$LIBEXEC/collect.py")" = "root:root 755" ] || { echo "collect.py not root 0755"; fail=1; }
   [ "$(stat -c '%U %a' "$ETC/policy.json")" = "root 644" ] || { echo "policy.json not root 0644"; fail=1; }
   python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$ETC/policy.json" || { echo "policy.json invalid"; fail=1; }
@@ -58,7 +88,7 @@ verify() {
   systemctl is-enabled --quiet m5-observe.timer || { echo "timer not enabled"; fail=1; }
   systemctl is-active --quiet m5-observe.timer || { echo "timer not active"; fail=1; }
   [ "$(systemctl show -p Result --value m5-observe.service)" = success ] || { echo "last run failed: journalctl -u m5-observe"; fail=1; }
-  [ "$(stat -c '%U %a' "$STATE")" = "root 750" ] || { echo "$STATE not root 0750"; fail=1; }
+  [ "$(stat -c '%U %a' "$STATE")" = "$SVC_USER 750" ] || { echo "$STATE not $SVC_USER 0750"; fail=1; }
   [ -f "$STATE/snapshot.json" ] || { echo "no snapshot yet"; fail=1; }
   if [ -f "$STATE/snapshot.json" ]; then
     age=$(( $(date +%s) - $(stat -c %Y "$STATE/snapshot.json") ))
@@ -78,50 +108,62 @@ verify() {
   for c in cap_dac_override cap_sys_admin cap_kill cap_net_admin cap_setuid; do
     [[ " $caps " == *" $c "* ]] && { echo "unit keeps $c"; fail=1; }
   done
-  [ "$fail" = 0 ] || die "verify failed"
+  [ "$fail" = 0 ] || return 1
   echo "verify OK"
 }
 
 case $cmd in
   install)
-    # Quiesce a previous install first: no timer tick or queued start may run the root unit while
-    # its files and drop-ins are replaced and before they are validated below.
+    stage
+    # Static preconditions before anything changes: a policy the collector would ignore is refused.
+    if [ -e "$ETC/policy.json" ]; then
+      /usr/bin/python3 -I "$STAGE/collect.py" --root "" --check-policy \
+        || die "existing $ETC/policy.json has invalid keys; fix it first"
+    fi
+    # Quiesce a previous install: no timer tick or queued start may run the unit while its files and
+    # drop-ins are replaced and before they are validated below.
     systemctl disable --now m5-observe.timer 2>/dev/null || true
     systemctl stop m5-observe.service 2>/dev/null || true
-    install -d -o root -g root -m 0755 "$LIBEXEC" "$ETC"
-    install -o root -g root -m 0755 "$HERE/collect.py" "$LIBEXEC/collect.py"
-    install -o root -g root -m 0644 "$HERE/../../docs/m5-observe.md" "$LIBEXEC/README"
-    if [ -e "$ETC/policy.json" ]; then
-      cmp -s "$HERE/policy.json" "$ETC/policy.json" || echo "keeping existing $ETC/policy.json (differs from the checkout)"
-    else
-      install -o root -g root -m 0644 "$HERE/policy.json" "$ETC/policy.json"
+    if ! id -u "$SVC_USER" >/dev/null 2>&1; then
+      useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$SVC_USER"
     fi
-    install -o root -g root -m 0644 "$HERE/m5-observe.service" "$UNITS/m5-observe.service"
-    install -o root -g root -m 0644 "$HERE/m5-observe.timer" "$UNITS/m5-observe.timer"
-    install -d -o root -g root -m 0750 "$STATE"
+    install -d -o root -g root -m 0755 "$LIBEXEC" "$ETC"
+    install -o root -g root -m 0755 "$STAGE/collect.py" "$LIBEXEC/collect.py"
+    install -o root -g root -m 0644 "$STAGE/m5-observe.md" "$LIBEXEC/README"
+    if [ -e "$ETC/policy.json" ]; then
+      cmp -s "$STAGE/policy.json" "$ETC/policy.json" || echo "keeping existing $ETC/policy.json (differs from $SHA)"
+    else
+      install -o root -g root -m 0644 "$STAGE/policy.json" "$ETC/policy.json"
+    fi
+    install -o root -g root -m 0644 "$STAGE/m5-observe.service" "$UNITS/m5-observe.service"
+    install -o root -g root -m 0644 "$STAGE/m5-observe.timer" "$UNITS/m5-observe.timer"
+    install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$STATE"
+    chown -R "$SVC_USER:$SVC_USER" "$STATE"
     set_acl
     systemctl daemon-reload
-    # A drop-in could replace ExecStart or weaken the sandbox of this root unit: refuse before
-    # anything runs. Review and remove it, then re-run install.
+    # A drop-in could replace ExecStart or weaken the sandbox: refuse before anything runs.
     for u in m5-observe.service m5-observe.timer; do
       d=$(systemctl show -p DropInPaths --value "$u")
       [ -z "$d" ] || die "$u has drop-ins ($d); the timer stays disabled and nothing was started"
     done
-    systemctl start m5-observe.service
+    systemctl start m5-observe.service || { echo "first run failed: journalctl -u m5-observe" >&2; exit 1; }
     set_acl   # files from the first run
     systemctl enable --now m5-observe.timer
-    verify
+    if ! verify; then
+      systemctl disable --now m5-observe.timer || true
+      die "verify failed; the timer was disabled again"
+    fi
     echo "== First snapshot:"
     python3 -I "$LIBEXEC/collect.py" --show | sed -n '1,40p'   # sed reads to the end: no SIGPIPE
     ;;
-  verify) verify ;;
+  verify) stage; verify || die "verify failed" ;;
   remove)
     systemctl disable --now m5-observe.timer 2>/dev/null || true
     systemctl stop m5-observe.service 2>/dev/null || true
     rm -f "$UNITS/m5-observe.service" "$UNITS/m5-observe.timer"
     systemctl daemon-reload
     rm -rf "$LIBEXEC" "$STATE"
-    echo "removed (kept $ETC/policy.json)"
+    echo "removed (kept $ETC/policy.json and the $SVC_USER account; userdel $SVC_USER to drop it)"
     ;;
-  *) echo "usage: sudo bash $0 install|verify|remove" >&2; exit 2 ;;
+  *) echo "usage: sudo bash $0 install <sha>|verify <sha>|remove" >&2; exit 2 ;;
 esac

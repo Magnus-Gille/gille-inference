@@ -6,8 +6,13 @@ After=systemd-journald.service systemd-logind.service
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 -I /usr/local/libexec/m5-observe/collect.py
-# Root only to read every process's /proc entries, the kernel journal and the cron spool.
-# It keeps just the two read capabilities and can write nothing but its state directory.
+# A dedicated unprivileged account (not root): the two read capabilities let it read every
+# process's /proc entries and the cron spool, the journal group lets it read kernel messages.
+# It cannot use the service manager or any privileged bus call, and writes only its state dir.
+User=m5-observe
+Group=m5-observe
+SupplementaryGroups=systemd-journal
+AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
 NoNewPrivileges=yes
 StateDirectory=m5-observe

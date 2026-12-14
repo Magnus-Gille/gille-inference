@@ -226,4 +226,32 @@ describe("m5-observe collector", () => {
     const rootCron = snap.cron.user_entries.filter((e: any) => e.user === "root").map((e: any) => e.program);
     expect(rootCron).toEqual(["backup", "rsync-job", null]);
   });
+
+  it("round 4: linear scan, child-command flags, ambiguous wrappers and schedules, odd OOM names", () => {
+    // Many long non-URL tokens finish quickly (the scan is linear).
+    proc({ pid: 970, uid: 1000, comm: "node", argv: ["node", ...Array.from({ length: 2000 }, () => "a".repeat(4096))], rssKiB: 300 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    // tmux: a child command's -L is not tmux's socket.
+    proc({ pid: 971, uid: 1000, comm: "tmux: server", argv: ["tmux", "-L", "rc", "new-session", "-d", "x", "-L", "childsock"], rssKiB: 300 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    // A flag right after an option of unknown arity is not trusted.
+    proc({ pid: 972, uid: 1000, comm: "llama-server", argv: ["llama-server", "--unknown-opt", "--port", "1234", "-m", "x.gguf", "--port", "8097"], rssKiB: 300 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    put("/var/spool/cron/crontabs/root", "0 1 * * * env -S 'python3 -c print(1) /private-marker'\nnot a schedule at all /x/y\n*/5 * * * * timeout --foreground 5m /usr/bin/backup\n");
+    put("/stub-bin/journalctl", `#!/bin/sh\ncat <<'L'\n2026-12-13T20:26:00+0000 m5 kernel: Out of memory: Killed process 778 (we(ird)) total-vm:1kB, anon-rss:1024kB, file-rss:0kB, shmem-rss:0kB, UID:1000 pgtables:1kB oom_score_adj:0\nL\n`, 0o755);
+    const t0 = Date.now();
+    const snap = collect();
+    expect(Date.now() - t0).toBeLessThan(20_000);
+    const byPid = Object.fromEntries(snap.processes.map((p: any) => [p.pid, p]));
+    expect(byPid[971].cmd.flags).toEqual({ "-L": "rc" });
+    expect(byPid[972].cmd.flags).toEqual({ "-m": "x.gguf", "--port": 8097 });
+    const rootCron = snap.cron.user_entries.filter((e: any) => e.user === "root");
+    expect(rootCron).toEqual([
+      { user: "root", schedule: "0 1 * * *", program: null, paused: false },
+      { user: "root", schedule: "?", program: null, paused: false },
+      { user: "root", schedule: "*/5 * * * *", program: "backup", paused: false },
+    ]);
+    expect(JSON.stringify(snap)).not.toContain("private-marker");
+    expect(snap.oom_kills[0]).toMatchObject({ pid: 778, comm: "we?ird?" });
+    put("/etc/m5-observe/policy.json", JSON.stringify({ oom_window_hours: 1.75 }));
+    expect(collect().alerts.find((a: any) => a.key === "policy-error").text).toContain("oom_window_hours");
+  });
 });
+

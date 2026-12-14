@@ -62,9 +62,23 @@ SECRET_SHAPES = [
         r"^(?=[A-Za-z0-9_+/=-]*[0-9])(?=[A-Za-z0-9_+/=-]*[A-Za-z])[A-Za-z0-9_+/=-]{32,}$",
     )
 ]
-URL_USERINFO = re.compile(r"([a-z][a-z0-9+.-]*://)[^/@\s]*@", re.I)
-URL_SECRET_PARAM = re.compile(r"([?&](?:[a-z_]*key|[a-z_]*token|secret|password|auth|sig)=)[^&\s]*", re.I)
-BEARER = re.compile(r"(bearer|basic|token)\s+\S+", re.I)
+URL_SECRET_PARAM = re.compile(r"[?&](?:[a-z_]{0,32}key|[a-z_]{0,32}token|secret|password|auth|sig)=", re.I)
+BEARER = re.compile(r"(?:bearer|basic|token)\s+\S", re.I)
+SCHEME_TAIL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,31}$")
+USERINFO_HEAD = re.compile(r"[^/@\s]{0,256}@")
+
+
+def url_has_userinfo(tok):
+    """scheme://user@host, checked only around each '://' (bounded work, linear in the token)."""
+    start = 0
+    for _ in range(16):
+        i = tok.find("://", start)
+        if i < 0:
+            return False
+        if SCHEME_TAIL.search(tok[max(0, i - 32):i]) and USERINFO_HEAD.match(tok, i + 3, i + 3 + 257):
+            return True
+        start = i + 3
+    return False
 
 
 CMDLINE_LIMIT = 4 << 20  # above the kernel's usual 2 MiB argv cap on this host
@@ -118,7 +132,11 @@ def token_is_secret(tok):
     m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=", tok)
     if m and SENSITIVE_NAME.search(m.group(1)):
         return True
-    if URL_USERINFO.search(tok) or URL_SECRET_PARAM.search(tok) or BEARER.search(tok):
+    if url_has_userinfo(tok):
+        return True
+    if ("?" in tok or "&" in tok) and URL_SECRET_PARAM.search(tok):
+        return True
+    if BEARER.search(tok):
         return True
     return any(x and "/" not in x and _looks_secret(x) for x in re.split(r"[\s:,;=]", tok))
 
@@ -192,24 +210,41 @@ def summarize_argv(comm, argv):
     if key:
         allow = ARG_ALLOW[key]
         i = 1
+        prev_unknown_option = False  # the previous token was an option of unknown arity
         while i < len(argv):
-            name, eq, inline = argv[i].partition("=")
+            tok = argv[i]
+            if tok == "--":
+                break  # child command or positional operands follow
+            if not tok.startswith("-"):
+                if key == "tmux":
+                    break  # tmux's command (new-session, ...) starts: its arguments are not tmux's
+                prev_unknown_option = False
+                i += 1
+                continue
+            name, eq, inline = tok.partition("=")
             if key != "tmux" and (name in OPAQUE_OPTS or SENSITIVE_FLAG.match(name)):
                 i += 1 if eq else 2
+                prev_unknown_option = False
                 continue
             kind = allow.get(name)
             if kind is None:
+                # Unknown option: if it takes an operand, the next token is that operand.
+                prev_unknown_option = not eq
                 i += 1
                 continue
             if eq:
-                val, i = inline, i + 1
+                val, nxt = inline, i + 1
             elif i + 1 < len(argv):
-                val, i = argv[i + 1], i + 2  # the value is consumed, never read as a flag
+                val, nxt = argv[i + 1], i + 2  # the value is consumed, never read as a flag
             else:
                 break
-            typed = _typed(kind, val)
-            if typed is not None:
-                flags[name] = typed
+            # A flag right after an option of unknown arity may be that option's operand: skip it.
+            if not prev_unknown_option:
+                typed = _typed(kind, val)
+                if typed is not None:
+                    flags[name] = typed
+            prev_unknown_option = False
+            i = nxt
     script = None
     if SCRIPT_RUNNERS.match(prog) and len(argv) > 1:
         # Only a script path right after the interpreter; inline code (-c, -e) stays opaque.
@@ -481,7 +516,7 @@ def run(ctx, cmd, timeout=10, empty_ok=False):
 
 
 OOM_KILLED = re.compile(
-    r"(?:Memory cgroup out of memory|Out of memory): Killed process (\d+) \(([^)]*)\) total-vm:(\d+)kB, anon-rss:(\d+)kB, file-rss:(\d+)kB, "
+    r"(?:Memory cgroup out of memory|Out of memory): Killed process (\d+) \((.*?)\) total-vm:(\d+)kB, anon-rss:(\d+)kB, file-rss:(\d+)kB, "
     r"shmem-rss:(\d+)kB, UID:(\d+).*?oom_score_adj:(-?\d+)")
 OOM_KILL = re.compile(r"oom-kill:(\S+)")
 
@@ -489,7 +524,7 @@ OOM_KILL = re.compile(r"oom-kill:(\S+)")
 def oom_events(ctx, hours):
     # _TRANSPORT=kernel without -k: -k implies the current boot, which hides a kill before a reboot.
     text = run(ctx, ["journalctl", "_TRANSPORT=kernel", "-q", "--no-pager", "-o", "short-iso", "--since",
-                     "-%dh" % hours, "--grep", "Killed process|oom-kill:"], timeout=20, empty_ok=True)
+                     "-%ds" % int(hours * 3600), "--grep", "Killed process|oom-kill:"], timeout=20, empty_ok=True)
     if text is None:
         return None
     events, pending = [], {}
@@ -554,9 +589,13 @@ def crontabs(ctx, uid_names):
             f = s.split()
             if f and f[0].startswith("@"):
                 sched, cmd = f[0], f[1:]
+                ok = sched in CRON_SPECIALS
             else:
                 sched, cmd = " ".join(f[:5]), f[5:]
-            prog = cron_program(" ".join(cmd))
+                ok = len(f) > 5 and all(CRON_FIELD.match(x) for x in f[:5])
+            if not ok:
+                sched, cmd = "?", []  # not a schedule we can read: publish neither part
+            prog = cron_program(" ".join(cmd)) if cmd else None
             res.append({"user": user, "schedule": sched, "program": prog, "paused": paused})
     etc = []
     try:
@@ -568,6 +607,11 @@ def crontabs(ctx, uid_names):
 
 WRAPPERS = {"nice", "ionice", "timeout", "flock", "env", "nohup", "setsid", "chronic", "systemd-cat", "sudo"}
 INTERPRETERS = re.compile(r"^(bash|sh|zsh|dash|node|deno|bun|npx|tsx|python[0-9.]*|perl|ruby)$")
+
+
+CRON_SPECIALS = {"@reboot", "@yearly", "@annually", "@monthly", "@weekly", "@daily", "@midnight", "@hourly"}
+CRON_FIELD = re.compile(r"^(\*|[0-9]{1,2}(-[0-9]{1,2})?|[A-Za-z]{3}(-[A-Za-z]{3})?)(/[0-9]{1,2})?"
+                        r"(,(\*|[0-9]{1,2}(-[0-9]{1,2})?|[A-Za-z]{3}(-[A-Za-z]{3})?)(/[0-9]{1,2})?){0,20}$")
 
 
 def cron_program(command):
@@ -618,27 +662,37 @@ def cron_program(command):
 # Supported wrappers: options that take an operand, and how many positional operands precede the
 # wrapped command (timeout DURATION, flock LOCKFILE).
 WRAPPER_ARGS = {
-    "timeout": ({"-s", "--signal", "-k", "--kill-after"}, 1),
-    "flock": ({"-w", "--wait", "--timeout", "-E", "--conflict-exit-code"}, 1),
-    "nice": ({"-n", "--adjustment"}, 0),
-    "ionice": ({"-c", "--class", "-n", "--classdata", "-p", "-P", "-u"}, 0),
-    "env": ({"-u", "--unset", "-C", "--chdir"}, 0),
-    "nohup": (set(), 0),
-    "setsid": (set(), 0),
-    "chronic": (set(), 0),
+    # name: (options taking an operand, options without one, positional operands before the command)
+    "timeout": ({"-s", "--signal", "-k", "--kill-after"}, {"--foreground", "--preserve-status", "-v", "--verbose"}, 1),
+    "flock": ({"-w", "--wait", "--timeout", "-E", "--conflict-exit-code"},
+              {"-s", "--shared", "-x", "-e", "--exclusive", "-u", "--unlock", "-n", "--nb", "--nonblock",
+               "-o", "--close", "-F", "--no-fork", "--verbose"}, 1),
+    "nice": ({"-n", "--adjustment"}, set(), 0),
+    "ionice": ({"-c", "--class", "-n", "--classdata"}, {"-t", "--ignore"}, 0),
+    "env": ({"-u", "--unset", "-C", "--chdir"}, {"-i", "--ignore-environment", "-0", "--null", "-v", "--debug"}, 0),
+    "nohup": (set(), set(), 0),
+    "setsid": (set(), {"-f", "--fork", "-w", "--wait", "-c", "--ctty"}, 0),
+    "chronic": (set(), {"-e", "-v"}, 0),
 }
 
 
 def _skip_wrapper(name, toks, i):
-    opts, positional = WRAPPER_ARGS[name]
+    """Index of the wrapped command, or None when an option is not known (e.g. env -S, which takes
+    a whole command string): the position of the program is then unknown."""
+    with_arg, without_arg, positional = WRAPPER_ARGS[name]
     while i < len(toks) and toks[i].startswith("-"):
         if toks[i] == "--":
             i += 1
             break
-        opt = toks[i].split("=", 1)[0]
-        i += 2 if (opt in opts and "=" not in toks[i]) else 1
+        opt, eq, _ = toks[i].partition("=")
+        if opt in with_arg:
+            i += 1 if eq else 2
+        elif opt in without_arg and not eq:
+            i += 1
+        else:
+            return None
     i += positional
-    return i if i <= len(toks) else None
+    return i if i < len(toks) else None
 
 
 def _open_dir_nofollow(base, components):
@@ -727,8 +781,10 @@ def load_policy(ctx):
     for k, v in given.items():
         if k in POLICY_BOUNDS:
             lo, hi = POLICY_BOUNDS[k]
-            if type(v) in (int, float) and lo <= v <= hi:
-                pol[k] = int(v) if k == "history_lines" else v
+            ints = ("history_lines", "oom_window_hours", "heavy_rss_mib", "watched_rss_mib")
+            ok_type = type(v) is int if k in ints else type(v) in (int, float)
+            if ok_type and lo <= v <= hi:
+                pol[k] = v
                 continue
         elif k in ("supervised_units", "watched_comms"):
             if isinstance(v, list) and all(isinstance(x, str) and 0 < len(x) <= 64 for x in v):
@@ -892,9 +948,13 @@ def collect(ctx):
 # ---------------------------------------------------------------- output
 
 
+STATE_LIMIT = 16 << 20
+MAX_ALERTS = 2000
+
+
 def previous_alerts(ctx):
     try:
-        prev = json.loads(read(ctx.out + "/alert-state.json") or "{}")
+        prev = json.loads(read(ctx.out + "/alert-state.json", STATE_LIMIT) or "{}")
     except ValueError:
         return {}
     return prev if isinstance(prev, dict) else {}
@@ -956,6 +1016,9 @@ def write_outputs(ctx, snap):
     # Alert transitions: logged once when raised and once when cleared.
     state_path = ctx.out + "/alert-state.json"
     active = previous_alerts(ctx)
+    if len(snap["alerts"]) > MAX_ALERTS:  # keep the state file far below STATE_LIMIT
+        snap["alerts"] = snap["alerts"][:MAX_ALERTS] + [{"key": "alerts-truncated", "kind": "observer",
+                                                         "severity": "warning", "text": "more than %d alerts; rest omitted" % MAX_ALERTS}]
     now_keys = {a["key"]: a for a in snap["alerts"]}
     events = []
     for k, a in now_keys.items():
@@ -1015,11 +1078,18 @@ def _append_capped(path, lines, cap):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--show", action="store_true")
+    ap.add_argument("--check-policy", action="store_true")
     ap.add_argument("--root", default="")
     ap.add_argument("--out", default="/var/lib/m5-observe")
     ap.add_argument("--now", type=float, default=None)
     a = ap.parse_args()
     ctx = Ctx(a.root.rstrip("/"), a.out.rstrip("/"), a.now if a.now is not None else time.time())
+    if a.check_policy:
+        pol = load_policy(ctx)
+        if "_policy_error" in pol:
+            print(pol["_policy_error"], file=sys.stderr)
+            return 1
+        return 0
     if a.show:
         text = read(ctx.out + "/snapshot.txt")
         if text is None:
