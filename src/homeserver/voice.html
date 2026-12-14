@@ -545,7 +545,8 @@ globalThis.VoiceCore = (() => {
   async function loadModels(key) {
     if (modelsLoaded) return;
     try {
-      const r = await fetch("/v1/models", { headers: { authorization: "Bearer " + key } });
+      const r = await fetch("/v1/models", { headers: { authorization: "Bearer " + key }, signal: AbortSignal.timeout(5000) });
+      if (apiKey() !== key) return; // the key changed while we waited; the next start reloads
       if (!r.ok) return;
       const all = ((await r.json()).data || []).map(m => m.id);
       const asr = all.filter(id => id === "pianissimo-sv" || id === "whisper-1");

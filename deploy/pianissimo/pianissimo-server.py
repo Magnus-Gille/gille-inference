@@ -156,6 +156,9 @@ def make_handler(model, gate: threading.Semaphore, max_seconds: float):
             self.send_response(status)
             self.send_header("content-type", "application/json; charset=utf-8")
             self.send_header("content-length", str(len(body)))
+            if self.close_connection:
+                # Tell the client (undici's pool in the gateway) not to reuse this socket.
+                self.send_header("connection", "close")
             self.end_headers()
             self.wfile.write(body)
 
@@ -167,6 +170,7 @@ def make_handler(model, gate: threading.Semaphore, max_seconds: float):
 
         def do_POST(self):  # noqa: N802
             if self.path != "/inference":
+                self.close_connection = True  # the body is never read
                 self._json(404, {"error": "not found"})
                 return
             try:
@@ -252,6 +256,9 @@ def main(argv: list[str]) -> int:
     if args.host not in ("127.0.0.1", "localhost"):
         print("refusing to bind a non-loopback address; the gateway is the only client", file=sys.stderr)
         return 2
+    if not 1 <= args.max_seconds <= 1800:
+        print("--max-seconds must be between 1 and 1800", file=sys.stderr)
+        return 2
 
     import onnxruntime as ort  # noqa: PLC0415 - imported late so --help works without it
     import onnx_asr  # noqa: PLC0415
@@ -269,9 +276,6 @@ def main(argv: list[str]) -> int:
     # Warm up once so the first real request does not pay graph initialisation.
     model.recognize(np.zeros(TARGET_RATE, dtype=np.float32), sample_rate=TARGET_RATE)
 
-    if not 1 <= args.max_seconds <= 1800:
-        print("--max-seconds must be between 1 and 1800", file=sys.stderr)
-        return 2
     server = ThreadingHTTPServer((args.host, args.port), make_handler(model, threading.Semaphore(1), args.max_seconds))
     server.daemon_threads = True
     print(f"pianissimo sidecar ready on {args.host}:{args.port}", file=sys.stderr, flush=True)
