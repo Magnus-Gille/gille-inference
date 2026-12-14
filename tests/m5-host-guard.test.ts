@@ -40,6 +40,8 @@ case $1 in
 esac
 exit 0
 `,
+  getfacl: '#!/bin/bash\n[ -n "${STUB_ACL:-}" ] && echo "$STUB_ACL"\necho "user::rw-"\necho "group::rw-"\n',
+  sshd: '#!/bin/bash\n[ "$1" = -T ] && echo "port 22"\n',
   chgrp: '#!/bin/bash\necho "chgrp $*" >>"$STUB_STATE/log"\n',
   id: '#!/bin/bash\n[ "$1" = -nG ] && { echo llama-swap; exit 0; }\nexec /usr/bin/id "$@"\n',
   "systemd-run": '#!/bin/bash\n[ -n "${STUB_RUN_FAIL:-}" ] && exit 1\necho "systemd-run $*" >>"$STUB_STATE/log"\n',
@@ -176,6 +178,7 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     expect(r.stdout).toContain("narrowed");
     expect((readFileSync(join(dir, "state/log"), "utf8"))).toMatch(/chgrp render .*\/dev\/kfd/);
     expect(readFileSync(join(dir, "etc/udev/rules.d/70-m5-host-guard-gpu.rules"), "utf8")).toContain('KERNEL=="kfd", GROUP="render", MODE="0660"');
+    expect(readFileSync(join(dir, "etc/udev/rules.d/70-m5-host-guard-gpu.rules"), "utf8")).not.toContain("renderD");
     chmodSync(join(dir, "dev", "kfd"), 0o666);
     expect(run("verify").stdout).toContain("world-accessible again");
     expect(run("rollback").status).toBe(0);
@@ -208,6 +211,8 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     expect(dropin).toContain("MemoryMax=16G");
     expect(dropin).toContain("MemoryHigh=12G");
     expect(dropin).toContain("MemorySwapMax=0");
+    expect(dropin).toContain("SocketBindDeny=tcp:8080");
+    expect(dropin).toContain("SocketBindDeny=tcp:8091");
     expect(existsSync(join(dir, "etc/systemd/system/user-1002.slice.d/90-m5-host-guard.conf"))).toBe(true);
     expect(existsSync(join(dir, "etc/systemd/system/user-994.slice.d"))).toBe(false);
     expect(readFileSync(join(env.CG, "user.slice/user-1000.slice/memory.max"), "utf8").trim()).toBe(String(16 * 2 ** 30));
@@ -260,6 +265,14 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     const r = run("verify");
     expect(r.status).toBe(3);
     expect(r.stdout).toContain("1 login processes still carry a GPU group");
+  });
+
+  it("verify reports a named ACL on a GPU node as incomplete", () => {
+    expect(run("apply").status).toBe(0);
+    env.STUB_ACL = "user:magnus:rw-";
+    const r = run("verify");
+    expect(r.status).toBe(3);
+    expect(r.stdout).toContain("named ACL entries (user:magnus:rw-)");
   });
 
   it("verify fails when the live table has an extra accept rule", () => {

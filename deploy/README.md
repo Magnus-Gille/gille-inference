@@ -886,10 +886,11 @@ ports; a 2-minute timer re-loads the table if an nftables reload flushed it. A w
 units) are not in user slices and are unaffected; llama-swap's `OOMScoreAdjust=900` is unchanged.
 
 ```bash
-# from the Mac checkout; SHA = the approved merge commit, bytes come from it, not the working tree
-git fetch origin
-git show "$SHA:deploy/host-guard/install.sh" | ssh m5 'f=$(mktemp) && cat >"$f" && sudo bash "$f" plan; rc=$?; rm -f "$f"; exit $rc'
-git show "$SHA:deploy/host-guard/install.sh" | ssh m5 'f=$(mktemp) && cat >"$f" && sudo bash "$f" apply; rc=$?; rm -f "$f"; exit $rc'
+# from the Mac checkout. SHA = the approved full merge commit on main; the bytes come from it,
+# never from the working tree, and nothing runs unless the SHA checks out. Use plan first, then apply.
+git fetch origin && [[ $SHA =~ ^[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "$SHA" origin/main \
+  && git show "$SHA:deploy/host-guard/install.sh" >/tmp/host-guard.sh \
+  && ssh m5 'f=$(mktemp) && cat >"$f" && sudo bash "$f" plan; rc=$?; rm -f "$f"; exit $rc' </tmp/host-guard.sh
 sudo m5-host-guard lift 120                     # maintenance window: memory cap off, self-restores
 sudo m5-host-guard rollback                     # remove everything
 ```

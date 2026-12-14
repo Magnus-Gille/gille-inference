@@ -7,8 +7,9 @@
 # script itself as /usr/local/sbin/m5-host-guard). From the owner's Mac checkout, with SHA the
 # approved merge commit (bytes come from that commit, never from the working tree):
 #
-#   git fetch origin && git show "$SHA:deploy/host-guard/install.sh" \
-#     | ssh m5 'f=$(mktemp) && cat >"$f" && sudo bash "$f" apply; rc=$?; rm -f "$f"; exit $rc'
+#   git fetch origin && [[ $SHA =~ ^[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "$SHA" origin/main \
+#     && git show "$SHA:deploy/host-guard/install.sh" >/tmp/host-guard.sh \
+#     && ssh m5 'f=$(mktemp) && cat >"$f" && sudo bash "$f" apply; rc=$?; rm -f "$f"; exit $rc' </tmp/host-guard.sh
 #
 #   sudo bash deploy/host-guard/install.sh plan       # read-only: what apply would change
 #   sudo bash deploy/host-guard/install.sh apply      # install, load and verify (idempotent)
@@ -21,7 +22,8 @@
 # Barriers:
 #   1. Memory: each human login account (UID_MIN..59999 with a login shell) gets a cap on its
 #      user-UID.slice: MemoryHigh (reclaim/throttle), MemoryMax (the kernel kills inside the slice,
-#      never a production model) and MemorySwapMax=0 (no swap thrash). Supervised units live in
+#      never a production model), MemorySwapMax=0 (no swap thrash) and SocketBindDeny for the
+#      gateway (8080) and model-backend (8091) ports. Supervised units live in
 #      system.slice or their own slices and are not affected: llama-swap, home-gateway,
 #      claude-rc*, krutrok render, op tool and envelope units (systemd-run as root), and service
 #      accounts below UID_MIN (gille-gateway's and gille-build's user managers).
@@ -149,6 +151,10 @@ MemoryAccounting=yes
 MemoryHigh=$MEM_HIGH
 MemoryMax=$MEM_MAX
 MemorySwapMax=0
+# The gateway and model-backend ports belong to supervised units: a login process may not bind
+# them, even while the service restarts.
+SocketBindDeny=tcp:8080
+SocketBindDeny=tcp:8091
 EOF
 }
 
@@ -318,10 +324,9 @@ config_has_render() {
   id -nG "$user" 2>/dev/null | tr ' ' '\n' | grep -qx render
 }
 
-sshd_ports() {  # configured and live ssh ports (sshd -T, sshd listeners, ssh.socket)
+sshd_ports() {  # ssh ports from trusted configuration: sshd -T and the ssh.socket unit
   {
     sshd -T 2>/dev/null | awk '$1 == "port" {print $2}' || true
-    ss -Hltnp 2>/dev/null | awk '/"sshd/ {p = $4; sub(/.*:/, "", p); print p}' || true
     systemctl show ssh.socket -p Listen --value 2>/dev/null | grep -oE ':[0-9]+ ' | tr -d ': ' || true
   } | { grep -E '^[0-9]+$' || true; } | sort -u
 }
@@ -410,7 +415,7 @@ apply_memory() {  # installs the drop-in per human account and applies it to run
     [ -e "$f" ] || continue
     fuid=${f%.slice.d/*}; fuid=${fuid##*/user-}
     if ! grep -q "^$fuid " "$ETC/accounts.new"; then
-      rm -f "$f"; rmdir "$(dirname "$f")" 2>/dev/null || true
+      rm -f "$f" "$RUN_DIR/user-$fuid.slice.d/$LIFT"; rmdir "$(dirname "$f")" "$RUN_DIR/user-$fuid.slice.d" 2>/dev/null || true
       restore_prior "$fuid"
       say "removed cap of retired UID $fuid"
     fi
@@ -448,18 +453,19 @@ apply_gpu() {
     done
   done <"$ETC/accounts"
   if llama_swap_has_render; then
-    local narrowed=""
     for dev in $(gpu_nodes); do
       world_accessible "$dev" || continue
       echo "$dev $(stat -c '%a %G' "$dev")" >>"$ETC/gpu-modes"
       chgrp render "$dev" && chmod 0660 "$dev" || die "cannot narrow $dev"
-      narrowed=1; say "narrowed $dev to 0660 root:render"
+      say "narrowed $dev to 0660 root:render"
     done
-    if [ -n "$narrowed" ] || [ -f "$UDEV_RULE" ]; then
+    # Persist only for the nodes this guard narrowed (and recorded for rollback).
+    if [ -s "$ETC/gpu-modes" ]; then
       install -d -m 0755 "$(dirname "$UDEV_RULE")"
-      printf '%s\n' '# INFER-595 m5-host-guard: GPU compute only for the render group (llama-swap, envelope units).' \
-        'KERNEL=="kfd", GROUP="render", MODE="0660"' \
-        'SUBSYSTEM=="drm", KERNEL=="renderD*", GROUP="render", MODE="0660"' >"$UDEV_RULE"
+      {
+        echo '# INFER-595 m5-host-guard: GPU compute only for the render group (llama-swap, envelope units).'
+        awk '{n = $1; sub(/.*\//, "", n); if (!seen[n]++) printf "KERNEL==\"%s\", GROUP=\"render\", MODE=\"0660\"\n", n}' "$ETC/gpu-modes"
+      } >"$UDEV_RULE"
       chmod 0644 "$UDEV_RULE"
     fi
   fi
@@ -630,9 +636,11 @@ do_verify() {
   for d in $(gpu_nodes); do
     grp=$(stat -c '%G' "$d")
     case $grp in render|video|root) ;; *) pending+="$d belongs to group $grp; " ;; esac
-    if command -v getfacl >/dev/null; then
-      acl=$(getfacl -cp "$d" 2>/dev/null | grep -E '^(user|group):[^:]+:' || true)
+    if acl=$(getfacl -cp "$d" 2>/dev/null); then
+      acl=$(grep -E '^(user|group):[^:]+:' <<<"$acl" || true)
       [ -z "$acl" ] || pending+="$d has named ACL entries ($(echo "$acl" | paste -sd' ' -)); "
+    else
+      pending+="cannot read the ACL of $d (getfacl); "
     fi
     if world_accessible "$d"; then
       if [ -f "$UDEV_RULE" ]; then echo "FAIL: $d is world-accessible again"; fail=1
@@ -658,6 +666,7 @@ do_lift() {
   systemctl stop m5-host-guard-restore.timer >/dev/null 2>&1 || true
   systemctl reset-failed m5-host-guard-restore.service m5-host-guard-restore.timer >/dev/null 2>&1 || true
   if ! systemd-run --quiet --unit=m5-host-guard-restore --on-active="${min}m" --timer-property=AccuracySec=1s \
+    -p Restart=on-failure -p RestartSec=30s -p StartLimitIntervalSec=0 \
     "$BIN" restore; then
     die "could not arm the automatic restore timer; the cap stays in force"
   fi
@@ -716,6 +725,7 @@ do_rollback() {
   local uid name g
   local f d mode grp gpufail=0
   systemctl disable --now "$CHECK_UNIT.timer" >/dev/null 2>&1 || true
+  systemctl stop "$CHECK_UNIT.service" >/dev/null 2>&1 || true   # waits for a running check
   systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
   nft delete table inet "$TABLE" 2>/dev/null || true
   if nft list table inet "$TABLE" >/dev/null 2>&1 || systemctl is-active --quiet "$UNIT" \
