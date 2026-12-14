@@ -47,6 +47,7 @@ SECRETS=$ETC/secrets.env
 HANDOVER=$ETC/handover/client.env
 OPT=/opt/hermes-voice
 RELEASE=$OPT/$HERMES_COMMIT
+MARKER=$OPT/$HERMES_COMMIT.complete
 STATE=/var/lib/hermes-voice
 HOME_DIR=$STATE/home
 IMAGE=/var/lib/hermes-voice.img
@@ -105,6 +106,7 @@ preflight() {
     msg="host guard (INFER-595) drops tailnet connections to $PORT: first sudo ALLOW_TCP=\"22 8080 $PORT\" m5-host-guard apply"
     [ "$ACTION" = plan ] && echo "WARN: $msg" || die "$msg"
   fi
+  "$PY" -I -c 'import ensurepip, venv' 2>/dev/null || die "python3 venv support missing (apt install python3-venv)"
   local avail; avail=$(df -BG --output=avail /var/lib | tail -n1 | tr -dc 0-9)
   [ "$avail" -ge 8 ] || die "less than 8 GiB free on /var/lib"
   echo "preflight OK"
@@ -189,7 +191,7 @@ verify() {
   [ "$enabled" = memory ] || { echo "FAIL: enabled toolsets '$enabled', want 'memory'"; fail=1; }
   # Only the launcher's allow-listed routes exist (no runs, jobs, sessions, artifacts, ingress).
   local route
-  for route in "POST /v1/runs" "GET /api/jobs" "POST /api/jobs" "GET /api/sessions" "POST /v1/responses" "POST /v1/artifacts/upload" "POST /p/x/y"; do
+  for route in "POST /v1/runs" "GET /api/jobs" "POST /api/jobs" "GET /api/sessions" "POST /v1/responses" "POST /v1/artifacts/upload" "POST /p/x/y" "POST /p/default/v1/runs"; do
     # shellcheck disable=SC2086
     set -- $route
     code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X "$1" -H @<(printf 'Authorization: Bearer %s\n' "$key") \
@@ -279,8 +281,8 @@ echo "state OK ($(df -h --output=size "$STATE" | tail -n1 | tr -d ' '))"
 echo "== 3. Build Hermes $HERMES_COMMIT (as $BUILD_ACCT, then owned by root)"
 if [ ! -x "$RELEASE/venv/bin/hermes" ]; then
   # Built at its final path (venvs are not relocatable) while the unit is stopped; .complete marks
-  # a finished build, and a tree without it is deleted and rebuilt.
-  rm -rf "$RELEASE" "$RELEASE.build"
+  # a finished build (root-owned, outside the tree), and a tree without it is deleted and rebuilt.
+  rm -rf "$RELEASE"; rm -f "$MARKER"
   install -d -m 0755 "$OPT"
   install -d -o "$BUILD_ACCT" -g "$BUILD_ACCT" -m 0755 "$RELEASE"
   install -m 0644 "$HERE"/requirements/{hermes,piper,build}.txt "$RELEASE/"
@@ -307,9 +309,9 @@ if [ ! -x "$RELEASE/venv/bin/hermes" ]; then
       printf "%s  voices/sv-se-nst-medium.onnx\n%s  voices/sv-se-nst-medium.onnx.json\n" "$6" "$7" | sha256sum -c --quiet
     ' "$RELEASE" "$HERMES_REPO" "$HERMES_COMMIT" "$PY" "$VOICE_URL" "$VOICE_TGZ_SHA256" "$VOICE_ONNX_SHA256" "$VOICE_JSON_SHA256" \
     || { rm -rf "$RELEASE"; die "build failed"; }
-  touch "$RELEASE/.complete"
+  touch -h "$MARKER"   # root-owned, outside the tree the build account wrote
 fi
-[ -f "$RELEASE/.complete" ] || { rm -rf "$RELEASE"; die "incomplete release removed; run install again"; }
+[ -f "$MARKER" ] && [ ! -L "$MARKER" ] || { rm -rf "$RELEASE"; die "incomplete release removed; run install again"; }
 # Always (an interrupted earlier run may have stopped between build and chown).
 chown -R root:root "$RELEASE"; chmod -R go-w "$RELEASE"
 # Upstream code never runs as root: the smoke test runs as nobody, without network.
@@ -321,6 +323,7 @@ echo "release OK ($RELEASE)"
 echo "== 4. Config and keys"
 install -d -m 0755 "$ETC"; install -d -m 0700 "$ETC/handover"
 install -m 0644 "$HERE/launch.py" "$ETC/launch.py"
+: > "$ETC/empty"; chmod 0644 "$ETC/empty"
 sed -e "s#@GATEWAY_URL@#$GATEWAY_URL#g" -e "s#@RELEASE@#$RELEASE#g" "$HERE/config.yaml" > "$ETC/config.yaml.new"
 chmod 0644 "$ETC/config.yaml.new"; mv "$ETC/config.yaml.new" "$ETC/config.yaml"
 if [ ! -f "$SECRETS" ]; then
@@ -373,6 +376,8 @@ grep -qx '0::/system.slice/$UNIT.service' /proc/self/cgroup
 findmnt -n -o OPTIONS $STATE | grep -q noexec
 test "\$(stat -c '%u %a' $ETC/config.yaml)" = "0 644"
 test "\$(stat -c '%u %a' $SECRETS)" = "0 600"
+# Bind targets in the agent-writable home must not be symlinks (systemd would follow them).
+for p in config.yaml .env hooks profiles plugins skills; do test ! -L "$HOME_DIR/\$p"; done
 if [ -e /run/tailscale ]; then
   getfacl -cp /run/tailscale 2>/dev/null | grep -Eqx "user:($ACCT|$UID_N):---"
 fi
@@ -457,10 +462,16 @@ ProtectHome=yes
 # Allow-list for the data trees: everything under /var/lib, /opt, /srv, /mnt and /media is hidden
 # except the release (read-only) and the agent's own state; /tmp is small and RAM-backed.
 TemporaryFileSystem=/var/lib:ro /opt:ro /srv:ro /mnt:ro /media:ro /tmp:size=256M,mode=1777 /var/tmp:size=64M,mode=1777
-BindReadOnlyPaths=$RELEASE $ETC/config.yaml:$HOME_DIR/config.yaml
+BindReadOnlyPaths=$RELEASE $ETC/config.yaml:$HOME_DIR/config.yaml $ETC/empty:$HOME_DIR/.env
 BindPaths=$HOME_DIR
 ReadWritePaths=$HOME_DIR
-InaccessiblePaths=-/run/tailscale -/etc/gille-inference -/etc/claude-op -$ETC/handover
+# Upstream treats these state paths as code or config (hooks run handlers, a profile switches the
+# gateway to multiplexing with that profile's own config and .env); they stay empty and read-only.
+TemporaryFileSystem=$HOME_DIR/hooks:ro $HOME_DIR/profiles:ro $HOME_DIR/plugins:ro $HOME_DIR/skills:ro
+TemporaryFileSystem=/dev/shm:size=64M,mode=1777
+PrivateIPC=yes
+# Host UNIX sockets that would carry traffic out (resolved DNS, D-Bus, snapd) or reach tailscaled.
+InaccessiblePaths=-/run/tailscale -/run/systemd/resolve -/run/dbus -/run/snapd.socket -/run/snapd-snap.socket -/etc/gille-inference -/etc/claude-op -$ETC/handover
 PrivateDevices=yes
 ProtectProc=invisible
 ProtectKernelTunables=yes

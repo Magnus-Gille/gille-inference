@@ -18,7 +18,7 @@ platform_toolsets:
   cli: [memory]
   cron: [memory]                   # the jobs API is not served (launch.py); belt and braces
 plugins:
-  enabled: []                      # no plugin loads, bundled or from $HERMES_HOME/plugins
+  enabled: []                      # no opt-in plugin; $HERMES_HOME/plugins is an empty read-only mount
 agent:
   disabled_toolsets: [terminal, file, code_execution, browser, web, delegation, cronjob, messaging,
                       image_gen, video, vision, tts, skills, homeassistant, computer_use, mcp]

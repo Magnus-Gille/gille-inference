@@ -8,7 +8,7 @@ provider or model. This launcher, pinned to the reviewed upstream commit in inst
 
 - registers only the routes in ALLOWED (anything else is a 404, including /p/<profile>/ ingress);
 - ignores per-request provider/model/model_options, so every turn runs on the configured model;
-- skips $HERMES_HOME/.env, so a write to the agent's own state cannot change its provider or keys.
+- skips the main $HERMES_HOME/.env load (the unit also mounts an empty read-only file there).
 
 It fails closed: if upstream internals no longer match, it exits before serving.
 """
