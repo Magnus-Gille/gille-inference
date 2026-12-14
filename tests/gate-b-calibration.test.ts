@@ -30,6 +30,7 @@ import {
   windowTtlSeconds,
   checkKey,
   keyCheckProblems,
+  runHeadroom,
   llamaSwapDeps,
   gateBWarmupRequest,
   readMaintenanceKey,
@@ -348,7 +349,7 @@ describe("runGateB", () => {
     expect(outside.aborted).toMatch(/not in the roster/);
   });
 
-  it("refuses before any mutation, releasable, when the largest planned load cannot fit", async () => {
+  it("aborts before any step when the largest planned load cannot fit, then releases after the final checks", async () => {
     const plan = buildGateBPlan({ roster: ["a", "p"], budgeted: new Set(["p"]), big: [] });
     // Prior p resident: usable 80 GiB, p's declared reclaim 10 GiB, so 90 GiB can be freed at most.
     const host = fakeHost({}, ["p"]);
@@ -360,8 +361,34 @@ describe("runGateB", () => {
     expect(out.aborted).toBe("usable memory 90.0 GiB cannot fit the largest planned load (needs 99.0 GiB)");
     expect(host.calls).toEqual([]);
     expect(out.safetyStop).toBe(false);
+    expect(out.recovery).toEqual({ attempted: true, verified: true, error: null });
     expect(out.safeToRelease).toBe(true);
     expect(out.loadsUsed).toBe(0);
+  });
+
+  it("a headroom refusal keeps the window when the opening resident has gone", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "p"], budgeted: new Set(["p"]), big: [] });
+    const host = fakeHost({}, ["p"]);
+    host.resident.clear();
+    const promise = runGateB(plan, host.deps, new AbortController().signal, {
+      ...opts("p"), headroom: { requiredBytes: 999 * GIB, priorReclaimBytes: 0 },
+    });
+    await vi.advanceTimersByTimeAsync(600_000);
+    const out = await promise;
+    expect(host.calls).toEqual([]);
+    expect(out.safeToRelease).toBe(false);
+  });
+
+  it("a headroom refusal keeps the window when oom_kill rises during it", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "p"], budgeted: new Set(["p"]), big: [] });
+    const host = fakeHost({ oomOnSample: 2 }, ["p"]);
+    const promise = runGateB(plan, host.deps, new AbortController().signal, {
+      ...opts("p"), headroom: { requiredBytes: 999 * GIB, priorReclaimBytes: 0 },
+    });
+    await vi.advanceTimersByTimeAsync(600_000);
+    const out = await promise;
+    expect(host.calls).toEqual([]);
+    expect(out.safeToRelease).toBe(false);
   });
 
   it("starts when usable memory plus the prior's reclaim covers the largest planned load", async () => {
@@ -646,5 +673,14 @@ describe("requiredUsableBytes", () => {
     // Unbudgeted models count 0; the floor still applies.
     const onlyUnbudgeted = buildGateBPlan({ roster: ["u"], budgeted: new Set(), big: [] });
     expect(requiredUsableBytes(onlyUnbudgeted, budgets)).toBe(8 * GIB);
+  });
+});
+
+describe("runHeadroom", () => {
+  it("raises the need to the prior's own reload and credits its reclaim", () => {
+    const inputs = { requiredUsableBytes: 82 * GIB, budgets: new Map([["prior", 90 * GIB]]), reclaim: new Map([["prior", 30 * GIB]]) };
+    expect(runHeadroom(inputs, "prior")).toEqual({ requiredBytes: 98 * GIB, priorReclaimBytes: 30 * GIB });
+    expect(runHeadroom(inputs, null)).toEqual({ requiredBytes: 82 * GIB, priorReclaimBytes: 0 });
+    expect(runHeadroom(inputs, "unbudgeted")).toEqual({ requiredBytes: 82 * GIB, priorReclaimBytes: 0 });
   });
 });

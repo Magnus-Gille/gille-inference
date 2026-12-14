@@ -154,8 +154,9 @@ export interface GateBRunOptions {
    */
   baseline?: { protectedUnits: ProtectedUnitState[]; oomKill: number };
   /**
-   * requiredUsableBytes of the plan. With it, preflight refuses (before any mutation, window
-   * released) unless usable memory plus the prior's declared reclaim covers it.
+   * Usable memory the run needs (requiredUsableBytes, raised to the prior's own reload). Without
+   * it covered by usable memory plus the prior's declared reclaim, the run aborts before its first
+   * step; recovery and the final checks then decide whether the window may be released.
    */
   headroom?: { requiredBytes: number; priorReclaimBytes: number };
 }
@@ -417,14 +418,6 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
     : first.usableBytes < GATE_B_LIMITS.minUsableBytes ? "usable memory is below 8 GiB before start"
     : null;
   if (hostProblem !== null) return refuse(hostProblem, { protectedBefore });
-  if (options.headroom !== undefined && first.usableBytes + options.headroom.priorReclaimBytes < options.headroom.requiredBytes) {
-    // Nothing was mutated and no safety rule fired, so the window may be released at once.
-    return refuse(
-      `usable memory ${gib(first.usableBytes + options.headroom.priorReclaimBytes)} GiB cannot fit the largest planned load (needs ${gib(options.headroom.requiredBytes)} GiB)`,
-      { protectedBefore, safetyStop: false, safeToRelease: true },
-    );
-  }
-
   let openingProblem: string | null = null;
   try {
     const openingRows = await deps.running(signal);
@@ -570,6 +563,16 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
   };
 
   try {
+    // Headroom is judged only after the opening residency and window are proven, and as an
+    // ordinary abort: recovery then preserves the untouched opening residency and the final
+    // checks (residency, window, oom_kill, watch) decide whether the window may be released
+    // (Codex r1 on #611).
+    if (options.headroom !== undefined && first.usableBytes + options.headroom.priorReclaimBytes < options.headroom.requiredBytes) {
+      throw new GateBAbort(
+        `usable memory ${gib(first.usableBytes + options.headroom.priorReclaimBytes)} GiB cannot fit the largest planned load (needs ${gib(options.headroom.requiredBytes)} GiB)`,
+        false,
+      );
+    }
     for (const step of plan.steps) {
       signal.throwIfAborted();
       deps.log(`step ${results.length + 1}/${plan.steps.length}: ${step.kind} ${step.model}${step.kind === "pair" ? ` -> ${step.partner}` : ""}`);
