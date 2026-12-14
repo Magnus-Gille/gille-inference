@@ -195,22 +195,25 @@ globalThis.VoiceCore = (() => {
     return t === "" || HALLUCINATIONS.some((r) => r.test(t));
   }
 
+  function isSwedish(v) { return /^sv(?:[-_]|$)/i.test(String((v && v.lang) || "")); }
+
   /** Prefer on-device Swedish voices, then any Swedish voice, then everything else. */
   function rankVoices(voices) {
     // Swedish first; then on-device before cloud (cloud voices send the text off the device);
     // then the higher-quality voices (Apple "Premium" / "Förbättrad" / "Enhanced", "Natural").
     const quality = (n) => /premium/i.test(n) ? 2 : (/förbättrad|enhanced|natural|neural/i.test(n) ? 1 : 0);
-    const score = (v) => (/^sv/i.test(v.lang) ? 8 : 0) + (v.localService ? 4 : 0) + quality(String(v.name || ""));
+    const score = (v) => (isSwedish(v) ? 8 : 0) + (v.localService ? 4 : 0) +
+      quality(String(v.name || "").normalize("NFC"));
     return voices.slice().sort((a, b) => score(b) - score(a));
   }
 
-  return { resample, encodeWav, createSseParser, splitSentences, rankVoices, isHallucination };
+  return { resample, encodeWav, createSseParser, splitSentences, rankVoices, isSwedish, isHallucination };
 })();
 </script>
 <script id="voice-app">
 "use strict";
 (() => {
-  const { resample, encodeWav, createSseParser, splitSentences, rankVoices, isHallucination } = globalThis.VoiceCore;
+  const { resample, encodeWav, createSseParser, splitSentences, rankVoices, isSwedish, isHallucination } = globalThis.VoiceCore;
   const $ = (id) => document.getElementById(id);
   const KEY_STORE = "m5voice.key";
   const TARGET_RATE = 16000;
@@ -288,10 +291,14 @@ globalThis.VoiceCore = (() => {
 
   // ── Voices ─────────────────────────────────────────────────────────────────────
   const synth = window.speechSynthesis;
+  // Keep the user's own choice across voiceschanged; an automatic default is re-ranked each time
+  // so a partial first voice list cannot pin a worse (or cloud) voice.
+  let userSelectedVoice = false;
+  voiceEl.addEventListener("change", () => { userSelectedVoice = true; });
   function loadVoices() {
     if (!synth) return;
     const ranked = rankVoices(synth.getVoices());
-    const sv = ranked.filter(v => /^sv/i.test(v.lang));
+    const sv = ranked.filter(isSwedish);
     const list = sv.length ? sv : ranked;
     const prev = voiceEl.value;
     voiceEl.textContent = "";
@@ -301,7 +308,7 @@ globalThis.VoiceCore = (() => {
       o.textContent = v.name + " (" + v.lang + (v.localService ? "" : ", molnröst: texten lämnar enheten") + ")";
       voiceEl.appendChild(o);
     }
-    if (prev && list.some(v => v.name === prev)) voiceEl.value = prev;
+    if (userSelectedVoice && prev && list.some(v => v.name === prev)) voiceEl.value = prev;
   }
   if (synth) { loadVoices(); synth.addEventListener?.("voiceschanged", loadVoices); }
   function currentVoice() {
