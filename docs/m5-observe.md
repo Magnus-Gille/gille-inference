@@ -140,8 +140,9 @@ The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` 
   snapshot is pushed as `cleared`. Warnings are never pushed.
 - **Why a diff, not a log:** there is no log cursor, so a torn read, a log rewrite or a clock step
   cannot skip an alert. A critical that appears and clears between two runs (about a minute) is
-  not seen. An alert that drops back to a warning is reported once as no longer critical, and is
-  pushed again if it becomes critical again.
+  not seen. An alert that dips back to a warning stays "sent" until it disappears, so a value
+  hovering at a threshold is pushed once, not every minute. A truncated alert list clears nothing.
+  A model server run inside an interpreter (`python -m vllm`) is critical only through its GPU use.
 - **Stale snapshots:** a snapshot more than 5 minutes off the clock is not used to raise or clear
   anything. Once the notifier has state, a missing or stale snapshot is itself pushed once as a
   critical `observer-stale` alert, so a dead observer is not silent.
@@ -160,7 +161,7 @@ The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` 
   - The copy happens before anything is stopped. If the lines are missing, `install` changes
     nothing.
 - **Failures:** a notifier failure after the observer's files are replaced (account, credential
-  file, drop-ins, first send, verify) disables only the notifier. `install` then exits 4 with
+  file, drop-ins, a first send that was not delivered, verify) disables only the notifier. `install` then exits 4 with
   `NOTIFIER OFF`, and the observer keeps running.
 - **Collector isolation:** the collector unit hides `notify.env`, the notifier's state and
   `/run/credentials` from its read capability.

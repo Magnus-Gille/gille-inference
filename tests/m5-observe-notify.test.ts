@@ -151,7 +151,7 @@ describe("m5-observe notifier", () => {
     expect(received).toHaveLength(0);
   });
 
-  it("pushes a stale observer once after state exists, re-pushes a re-escalated alert, and clears", async () => {
+  it("pushes a stale observer once after state exists; a dip to warning is not re-pushed", async () => {
     snapshot("2026-12-14T22:59:00Z", [LISTENER]);
     await run();
     snapshot("2026-12-14T22:00:00Z", [LISTENER]); // the observer stopped an hour ago
@@ -163,10 +163,13 @@ describe("m5-observe notifier", () => {
     snapshot("2026-12-14T22:59:30Z", [{ ...LISTENER, severity: "warning" }]);
     r = await run();
     expect(received[2].body.text).toContain("cleared: observer-stale");
-    expect(received[2].body.text).toContain("no longer critical: llama-server (pid 1013228");
+    expect(received[2].body.text).not.toContain("1013228");
     snapshot("2026-12-14T23:00:00Z", [LISTENER]);
     await run();
-    expect(received[3].body.text).toContain("CRITICAL: llama-server (pid 1013228");
+    expect(received).toHaveLength(3); // hovering at a threshold: no repeat
+    snapshot("2026-12-14T23:00:30Z", [{ key: "alerts-truncated", kind: "observer", severity: "warning", text: "x" }]);
+    await run();
+    expect(received).toHaveLength(3); // a truncated list clears nothing
   });
 
   it("does nothing before the observer has written a snapshot", async () => {

@@ -9,8 +9,8 @@ as the autonomy hook (deploy/autonomy-notify.sh).
 It diffs the snapshot's critical alerts against what it already sent (state.json): a critical
 alert not sent yet is pushed, also one that was raised earlier as a warning and became critical
 (an alert key does not carry its severity); a sent alert that is no longer in the snapshot is
-pushed as cleared; one that drops back to a warning is reported as no longer critical and is pushed
-again if it returns. No log cursor is involved, so a torn read, a log rewrite or a clock step cannot
+pushed as cleared (an alert that dips back to a warning stays "sent" until it disappears, so a value
+hovering at a threshold is reported once, not every minute). No log cursor is involved, so a torn read, a log rewrite or a clock step cannot
 make it skip an alert; a critical that appears and clears between two runs (about a minute) is not
 seen. A snapshot that is missing or stale once state exists is itself pushed as critical
 ("observer-stale"), so a dead observer is not silent. The text is the observer's own alert text, which is content-blind (program, pid, user,
@@ -171,21 +171,21 @@ def plan(alerts, gen, state):
     first = state is None
     sent = dict(state["sent"]) if state else {}
     active = {a["key"] for a in alerts}
+    # A truncated alert list may lack active alerts: nothing is cleared from it.
+    truncated = "alerts-truncated" in active
     lines = []
     for a in alerts:
         if a.get("severity") == "critical" and a["key"] not in sent:
             lines.append("CRITICAL: " + clean(a.get("text") or a["key"]))
             sent[a["key"]] = gen
-        elif a.get("severity") != "critical" and a["key"] in sent:
-            # Back to a warning: said once, and pushed again if it becomes critical again.
-            lines.append("no longer critical: " + clean(a.get("text") or a["key"]))
-            del sent[a["key"]]
     for k in sorted(sent):
-        if k not in active:
+        if k not in active and not truncated:
             lines.append("cleared: " + clean(k, 120))
             del sent[k]
-    if len(sent) > MAX_SENT_KEYS:
-        sent = dict(sorted(sent.items(), key=lambda kv: kv[1])[-MAX_SENT_KEYS:])
+    if len(sent) > MAX_SENT_KEYS:  # bound the state with keys that are no longer active only
+        gone = sorted((v, k) for k, v in sent.items() if k not in active)
+        for _, k in gone[: len(sent) - MAX_SENT_KEYS]:
+            del sent[k]
     if first:
         n = sum(1 for line in lines if line.startswith("CRITICAL"))
         lines.insert(0, "notifier started; %d critical alert(s) now" % n)

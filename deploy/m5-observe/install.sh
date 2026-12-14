@@ -187,10 +187,11 @@ for line in text.splitlines():
         got[m.group(1)] = m.group(2).strip().strip("\"").strip("\x27")
 if not got.get("RATATOSKR_SEND_API_KEY") or not got.get("RATATOSKR_OWNER_CHAT_ID", "").lstrip("-").isdigit():
     sys.exit("missing RATATOSKR_SEND_API_KEY or numeric RATATOSKR_OWNER_CHAT_ID")
+if not all(c.isprintable() for k in want for c in got[k]):
+    sys.exit("a Ratatoskr value has a non-printable character")
 with open(sys.argv[2], "w") as f:
     for k in want:
-        if k in got and all(c.isprintable() and c != "\n" for c in got[k]):
-            f.write("%s=%s\n" % (k, got[k]))
+        f.write("%s=%s\n" % (k, got[k]))
 ' "$NOTIFY_ENV_FROM" "$tmp"; then
     rm -f "$tmp"
     die "cannot take the Ratatoskr credential from NOTIFY_ENV_FROM=$NOTIFY_ENV_FROM; nothing was changed"
@@ -233,7 +234,9 @@ verify_notify() {
   probe "$NOTIFY_USER" -r "$STATE/snapshot.json" || { echo "$NOTIFY_USER cannot read the snapshot"; fail=1; }
   systemctl is-enabled --quiet m5-observe-notify.timer || { echo "notify timer not enabled"; fail=1; }
   systemctl is-active --quiet m5-observe-notify.timer || { echo "notify timer not active"; fail=1; }
-  # A failed send (Ratatoskr unreachable) is retried by the next run: reported, not fatal.
+  # It has delivered at least once (the state exists only after an accepted message). A later
+  # failed send is retried by the next run: reported, not fatal.
+  [ -f "$NOTIFY_STATE/state.json" ] || { echo "the notifier has never delivered a message: journalctl -u m5-observe-notify"; fail=1; }
   [ "$(systemctl show -p Result --value m5-observe-notify.service)" = success ] \
     || echo "WARNING: last notify run failed (retried each minute): journalctl -u m5-observe-notify" >&2
   [ "$fail" = 0 ] && [ "$PROBE_FAIL" = 0 ] || return 1
@@ -333,6 +336,7 @@ case $cmd in
     find_readers   # the notifier account now exists and reads through the same ACL
     install -d -o root -g root -m 0755 "$LIBEXEC" "$ETC"
     install_notify_env || NOTIFY_OK=0
+    rm -f "$STAGE/notify.env"   # the observer (CAP_DAC_READ_SEARCH) restarts below
     install -o root -g root -m 0755 "$STAGE/collect.py" "$LIBEXEC/collect.py"
     install -o root -g root -m 0755 "$STAGE/notify.py" "$LIBEXEC/notify.py"
     install -o root -g root -m 0644 "$STAGE/m5-observe.md" "$LIBEXEC/README"
@@ -370,10 +374,13 @@ case $cmd in
     # The sandboxed unit's first run always sends one message (also with nothing critical): it
     # proves the credential and the route. A failed send is retried each minute by the timer.
     if [ "$NOTIFY_OK" = 1 ]; then
-      systemctl start m5-observe-notify.service \
-        || echo "WARNING: first notify run failed (no message sent): journalctl -u m5-observe-notify" >&2
-      systemctl enable --now m5-observe-notify.timer || echo "WARNING: cannot enable the notify timer" >&2
+      if ! systemctl start m5-observe-notify.service; then
+        echo "WARNING: first notify run failed (no message sent): journalctl -u m5-observe-notify" >&2
+        NOTIFY_OK=0
+      fi
+      systemctl enable --now m5-observe-notify.timer || { echo "WARNING: cannot enable the notify timer" >&2; NOTIFY_OK=0; }
       verify_notify || NOTIFY_OK=0
+      [ "$NOTIFY_OK" = 1 ] || systemctl disable --now m5-observe-notify.timer 2>/dev/null || true
     fi
     echo "== First snapshot:"
     as_svc /usr/bin/python3 -I "$LIBEXEC/collect.py" --show | sed -n '1,40p'   # as the owner of the files
