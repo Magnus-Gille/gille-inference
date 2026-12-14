@@ -979,34 +979,54 @@ function portalHtml(embeddingMediaEnabled = false): string {
 // ─── Voice client (INFER-610) ─────────────────────────────────────────────────────
 
 const VOICE_HTML_PATH = join(dirname(fileURLToPath(import.meta.url)), "voice.html");
-let _voiceHtml: string | null = null;
+let _voicePage: { html: string; csp: string } | null = null;
 
 /**
- * The Swedish voice-assistant page. Static, self-contained and credential-free: the caller pastes
- * their own key and every model call goes through the ordinary authenticated routes
+ * The Swedish voice-assistant page (INFER-610). Static, self-contained and credential-free: the
+ * caller pastes their own key and every model call goes through the ordinary authenticated routes
  * (/v1/audio/transcriptions, /v1/chat/completions, /v1/models) on this same origin.
+ *
+ * Its CSP allows exactly the page's own inline scripts by SHA-256 (no 'unsafe-inline' for
+ * scripts), because this page can hold a key and use the microphone. The hashes are computed from
+ * the shipped file once, so an edit to voice.html can never drift from its policy.
  */
-function voiceHtml(): string {
-  if (_voiceHtml === null) _voiceHtml = readFileSync(VOICE_HTML_PATH, "utf-8");
-  return _voiceHtml;
+export function voicePage(): { html: string; csp: string } {
+  if (_voicePage !== null) return _voicePage;
+  const html = readFileSync(VOICE_HTML_PATH, "utf-8");
+  const hashes: string[] = [];
+  for (const m of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)) {
+    hashes.push(`'sha256-${createHash("sha256").update(m[1] ?? "", "utf8").digest("base64")}'`);
+  }
+  const csp = [
+    "default-src 'self'",
+    `script-src ${hashes.length > 0 ? hashes.join(" ") : "'none'"}`,
+    "style-src 'unsafe-inline'",
+    "base-uri 'none'",
+    "object-src 'none'",
+    "form-action 'none'",
+    "frame-ancestors 'none'",
+  ].join("; ");
+  _voicePage = { html, csp };
+  return _voicePage;
 }
 
 /**
  * Same hardening as sendHtml, except that this one page may ask for the microphone of its own
- * origin. connect-src stays 'self' (via default-src), so captured audio can only reach this
- * gateway's authenticated routes.
+ * origin and runs only hash-pinned scripts. connect-src stays 'self' (via default-src), so
+ * captured audio can only reach this gateway's authenticated routes.
  */
-function sendVoiceHtml(res: ServerResponse, html: string): void {
+function sendVoiceHtml(res: ServerResponse): void {
+  const page = voicePage();
   res.writeHead(200, {
     "content-type": "text/html; charset=utf-8",
     "cache-control": "no-store",
     "x-content-type-options": "nosniff",
-    "content-security-policy": "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+    "content-security-policy": page.csp,
     "x-frame-options": "DENY",
     "referrer-policy": "no-referrer",
     "permissions-policy": "geolocation=(), camera=(), microphone=(self)",
   });
-  res.end(html);
+  res.end(page.html);
 }
 
 // ─── hs CLI (client/hs.mjs — served unauthenticated so friends can install before they have a key) ──
@@ -3366,6 +3386,16 @@ function scheduleReviewCascadeAfterDelegate(
 /** The single whisper model the backend serves. Accepted client aliases all map to it. */
 const WHISPER_MODEL = "whisper-1";
 const WHISPER_ALIASES = new Set(["whisper-1", "kb-whisper-large", "whisper"]);
+/**
+ * Optional second speech-to-text model (INFER-610): Klang Pianissimo, Swedish-only, ONNX on the
+ * CPU behind HOMESERVER_PIANISSIMO_URL. Selected only by this exact id; offered only when the
+ * sidecar URL is configured.
+ */
+const PIANISSIMO_MODEL = "pianissimo-sv";
+
+function transcriptionModelsFor(cfg: HomeserverConfig): string[] {
+  return cfg.pianissimoUrl !== "" ? [WHISPER_MODEL, PIANISSIMO_MODEL] : [WHISPER_MODEL];
+}
 
 /** Backend verbose_json response shape (we always request verbose_json so `duration` is present). */
 interface WhisperVerbose {
@@ -3401,9 +3431,13 @@ async function handleAudioTranscription(
   principal: PrincipalContext,
   lctx: LogCtx
 ): Promise<void> {
-  // The backend always runs the canonical Whisper model. Enforce that authorization before
-  // accepting even a single multipart body byte; a caller-supplied model field cannot change it.
-  if (principal.modelAllowList.length > 0 && !principal.modelAllowList.includes(WHISPER_MODEL)) {
+  // Enforce authorization before accepting even a single multipart body byte: a restricted key
+  // must be allowed at least one offered transcription model. The exact model is re-checked once
+  // the multipart `model` field is known.
+  if (
+    principal.modelAllowList.length > 0 &&
+    !transcriptionModelsFor(cfg).some((m) => principal.modelAllowList.includes(m))
+  ) {
     res.setHeader("Connection", "close");
     req.resume();
     lctx.status = 403;
@@ -3500,15 +3534,33 @@ async function handleAudioTranscriptionAdmitted(
   // Model: accept any whisper alias (all map to the single backend model). Canonicalize for the
   // log label and the allow-list check; the client's raw value is never used as a label.
   const requestedModelRaw = typeof parsed.fields["model"] === "string" ? parsed.fields["model"] : null;
-  const requestedModel = requestedModelRaw && WHISPER_ALIASES.has(requestedModelRaw)
-    ? WHISPER_MODEL
-    : requestedModelRaw;
-  lctx.model = WHISPER_MODEL;
+  if (requestedModelRaw === PIANISSIMO_MODEL && cfg.pianissimoUrl === "") {
+    lctx.model = WHISPER_MODEL;
+    lctx.status = 400;
+    lctx.outcome = "bad_request";
+    lctx.errorClass = "model_not_found";
+    sendError(res, makeError("model_not_found", {
+      param: "model",
+      message: `The model '${PIANISSIMO_MODEL}' is not available on this gateway.`,
+    }));
+    return;
+  }
+  const usePianissimo = requestedModelRaw === PIANISSIMO_MODEL;
+  // The backend model actually used: Pianissimo only by its exact id; everything else keeps the
+  // historical behaviour of routing to the single Whisper backend.
+  const backendModel = usePianissimo ? PIANISSIMO_MODEL : WHISPER_MODEL;
+  const backendUrl = usePianissimo ? cfg.pianissimoUrl : cfg.whisperUrl;
+  const requestedModel = usePianissimo
+    ? PIANISSIMO_MODEL
+    : requestedModelRaw && WHISPER_ALIASES.has(requestedModelRaw)
+      ? WHISPER_MODEL
+      : requestedModelRaw;
+  lctx.model = backendModel;
 
   // Per-key allow-list (consistent with chat): empty list = allowed. A non-empty list must include
   // the requested whisper model (or the canonical WHISPER_MODEL when no model was specified).
   if (principal.modelAllowList.length > 0) {
-    const candidate = requestedModel ?? WHISPER_MODEL;
+    const candidate = requestedModel ?? backendModel;
     if (!principal.modelAllowList.includes(candidate)) {
       lctx.status = 403;
       lctx.outcome = "forbidden";
@@ -3530,6 +3582,19 @@ async function handleAudioTranscriptionAdmitted(
     typeof parsed.fields["language"] === "string" && parsed.fields["language"].trim() !== ""
       ? parsed.fields["language"].trim()
       : cfg.audioDefaultLanguage;
+
+  // Pianissimo is Swedish-only: refuse another explicit language up front with a clean 400 instead
+  // of letting the sidecar's refusal surface as a 502 backend fault.
+  if (usePianissimo && !["sv", "auto"].includes(language.toLowerCase())) {
+    lctx.status = 400;
+    lctx.outcome = "bad_request";
+    lctx.errorClass = "invalid_request_error";
+    sendError(res, makeError("invalid_request_error", {
+      param: "language",
+      message: `The model '${PIANISSIMO_MODEL}' only transcribes Swedish (language "sv").`,
+    }));
+    return;
+  }
 
   // Validate/clamp the optional `temperature` BEFORE forwarding (cheap LOW). OpenAI's whisper
   // temperature is in [0, 1]; an out-of-range or non-numeric value is a clean 400 rather than a
@@ -3616,7 +3681,7 @@ async function handleAudioTranscriptionAdmitted(
   try {
     release = await controller.acquire({
       lane: principal.tier as Lane,
-      requestedModel: WHISPER_MODEL,
+      requestedModel: backendModel,
       keyMaxParallel: principal.maxParallel,
       keyInflight: keyInflight.get(principal.alias) ?? 0,
       keyId: principal.alias,
@@ -3670,7 +3735,7 @@ async function handleAudioTranscriptionAdmitted(
 
     let upstream: Response;
     try {
-      upstream = await fetch(`${cfg.whisperUrl}/inference`, {
+      upstream = await fetch(`${backendUrl}/inference`, {
         method: "POST",
         body: form,
         signal: AbortSignal.timeout(cfg.callTimeoutMs),
@@ -3752,14 +3817,14 @@ async function handleAudioTranscriptionAdmitted(
     lctx.creditsCharged = actualCost;
     lctx.status = 200;
     lctx.outcome = "ok";
-    recordAudioSeconds(WHISPER_MODEL, audioSeconds);
+    recordAudioSeconds(backendModel, audioSeconds);
 
     // OWNER-ONLY transcript capture — identical guard to the chat path (tier owner AND a real
     // minted key). Guests and legacy static keys NEVER get a content row.
     if (shouldCaptureOwnerContent(cfg.ownerRequestLog, principal)) {
       recordOwnerRequest({
         alias: principal.alias,
-        model: WHISPER_MODEL,
+        model: backendModel,
         route: "audio",
         // No prompt messages for transcription — record the request params (NOT the audio bytes).
         messagesJson: JSON.stringify({ language, response_format: responseFormat, durationSec }),
@@ -5465,7 +5530,7 @@ export async function handleRequest(
     if (path === "/voice" && method === "GET") {
       lctx.route = "/voice";
       if (!throttlePublic()) return;
-      sendVoiceHtml(res, voiceHtml());
+      sendVoiceHtml(res);
       lctx.status = 200;
       lctx.outcome = "ok";
       lctx.admission = "n/a";
@@ -6520,6 +6585,10 @@ export async function handleRequest(
       // /v1/models can discover the transcription endpoint's model id.
       if (allow.length === 0 || allow.includes(WHISPER_MODEL)) {
         data.push({ id: WHISPER_MODEL, object: "model", created: 0, owned_by: "home-gateway" });
+      }
+      // Pianissimo (INFER-610) only when its sidecar is configured, same allow-list rule.
+      if (cfg.pianissimoUrl !== "" && (allow.length === 0 || allow.includes(PIANISSIMO_MODEL))) {
+        data.push({ id: PIANISSIMO_MODEL, object: "model", created: 0, owned_by: "home-gateway" });
       }
       // Advertise the image-generation tiers — only when the box has an image sidecar configured
       // (HOMESERVER_IMAGE_URL set) AND the key is permitted each id (empty allow-list = all).

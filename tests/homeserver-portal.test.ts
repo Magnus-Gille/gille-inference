@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { createHash } from "node:crypto";
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -319,10 +320,34 @@ describe("voice page", () => {
     expect(res.headers.get("x-content-type-options")).toBe("nosniff");
     expect(res.headers.get("cache-control")).toBe("no-store");
     expect(res.headers.get("x-frame-options")).toBe("DENY");
+    expect(res.headers.get("referrer-policy")).toBe("no-referrer");
     const csp = res.headers.get("content-security-policy") ?? "";
     expect(csp).toContain("default-src 'self'");
     expect(csp).toContain("frame-ancestors 'none'");
+    expect(csp).toContain("base-uri 'none'");
+    expect(csp).toContain("object-src 'none'");
+    expect(csp).toContain("form-action 'none'");
     expect(csp).not.toMatch(/connect-src/);
+  });
+
+  it("pins every inline script by SHA-256 instead of allowing 'unsafe-inline' scripts", async () => {
+    const res = await fetch(url("/voice"));
+    const csp = res.headers.get("content-security-policy") ?? "";
+    const html = await res.text();
+    const scriptSrc = csp.split(";").map((d) => d.trim()).find((d) => d.startsWith("script-src")) ?? "";
+    expect(scriptSrc).not.toContain("unsafe-inline");
+    const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1] ?? "");
+    expect(scripts.length).toBeGreaterThanOrEqual(2);
+    for (const body of scripts) {
+      const hash = createHash("sha256").update(body, "utf8").digest("base64");
+      expect(scriptSrc).toContain(`'sha256-${hash}'`);
+    }
+    expect(scriptSrc.match(/'sha256-/g)?.length).toBe(scripts.length);
+  });
+
+  it("only serves GET /voice; other methods fall through to authentication", async () => {
+    const res = await fetch(url("/voice"), { method: "POST" });
+    expect(res.status).toBe(401);
   });
 
   it("the portal itself still denies the microphone", async () => {

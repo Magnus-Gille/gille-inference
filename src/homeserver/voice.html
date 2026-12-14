@@ -10,6 +10,7 @@
   pastes their own gateway key, and every model call goes through the ordinary authenticated,
   admitted, metered gateway routes on the same origin:
     speech → POST /v1/audio/transcriptions (whisper-1 = KB-Whisper-Large, language sv)
+    (or pianissimo-sv = Klang Pianissimo on the CPU, preferred when the key's /v1/models lists it)
     text   → POST /v1/chat/completions (stream, default qwen4-35b-a3b, thinking off)
     voice  → the browser's own Swedish speech synthesis (no server TTS yet)
   Audio leaves the device only as one 16 kHz mono WAV per detected utterance.
@@ -56,6 +57,8 @@
     </div>
     <details style="margin-top:10px">
       <summary>Inställningar</summary>
+      <label for="asr">Tal till text</label>
+      <select id="asr"><option value="whisper-1">whisper-1 (KB-Whisper)</option></select>
       <label for="model">Språkmodell</label>
       <select id="model"><option value="qwen4-35b-a3b">qwen4-35b-a3b</option></select>
       <label for="voice">Röst (från din enhet)</label>
@@ -82,9 +85,120 @@
   <div class="card"><div id="log"><div class="msg sys">Tryck på Starta samtal och prata. Svaret läses upp när du har slutat prata.</div></div></div>
 </main>
 
-<script>
+<script id="voice-core">
+"use strict";
+// Pure, DOM-free helpers. Kept in their own script so the unit tests can run them in isolation.
+globalThis.VoiceCore = (() => {
+  /** Resample mono float PCM: box-average when shrinking, linear interpolation when growing. */
+  function resample(buf, from, to) {
+    if (from === to || buf.length === 0) return buf;
+    const n = Math.max(1, Math.round(buf.length * to / from));
+    const out = new Float32Array(n);
+    if (from > to) {
+      const ratio = from / to;
+      for (let i = 0; i < n; i++) {
+        const s = Math.floor(i * ratio), e = Math.max(s + 1, Math.min(buf.length, Math.floor((i + 1) * ratio)));
+        let acc = 0; for (let j = s; j < e; j++) acc += buf[j];
+        out[i] = acc / (e - s);
+      }
+    } else {
+      const step = (buf.length - 1) / Math.max(1, n - 1);
+      for (let i = 0; i < n; i++) {
+        const x = i * step, k = Math.floor(x), f = x - k;
+        out[i] = k + 1 < buf.length ? buf[k] * (1 - f) + buf[k + 1] * f : buf[buf.length - 1];
+      }
+    }
+    return out;
+  }
+
+  /** 16-bit PCM mono WAV. */
+  function encodeWav(samples, rate) {
+    const buf = new ArrayBuffer(44 + samples.length * 2), v = new DataView(buf);
+    const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+    w(0, "RIFF"); v.setUint32(4, 36 + samples.length * 2, true); w(8, "WAVE");
+    w(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    w(36, "data"); v.setUint32(40, samples.length * 2, true);
+    for (let i = 0; i < samples.length; i++) {
+      const s = Math.max(-1, Math.min(1, samples[i]));
+      v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    }
+    return buf;
+  }
+
+  /**
+   * Incremental server-sent-events parser for OpenAI chat streams. push() takes decoded text and
+   * returns the content deltas of every complete event; end() flushes a final unterminated line.
+   * Throws on an in-stream error object.
+   */
+  function createSseParser() {
+    let buf = "";
+    const take = (line) => {
+      line = line.trim();
+      if (!line.startsWith("data:")) return null;
+      const data = line.slice(5).trim();
+      if (data === "" || data === "[DONE]") return null;
+      let j; try { j = JSON.parse(data); } catch { return null; }
+      if (j && j.error) throw new Error(j.error.message || "stream error");
+      const d = j && j.choices && j.choices[0] && j.choices[0].delta;
+      return d && typeof d.content === "string" && d.content !== "" ? d.content : null;
+    };
+    return {
+      push(text) {
+        buf += text;
+        const out = [];
+        let nl;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const piece = take(buf.slice(0, nl)); buf = buf.slice(nl + 1);
+          if (piece !== null) out.push(piece);
+        }
+        return out;
+      },
+      end() {
+        const piece = take(buf); buf = "";
+        return piece === null ? [] : [piece];
+      },
+    };
+  }
+
+  // Swedish abbreviations that end with a period but do not end a sentence.
+  const ABBREV = /(?:^|\s)(?:t\.ex|bl\.a|d\.v\.s|dvs|o\.s\.v|osv|m\.m|mm|ca|s\.k|kl|nr|dr|jfr|resp|t\.o\.m|fr\.o\.m|p\.g\.a|e\.d|el\.dyl|f\.d|[A-ZÅÄÖa-zåäö])\.$/;
+
+  /**
+   * Split streamed text into speakable sentences. A boundary is sentence punctuation followed by
+   * whitespace (so "14:30" and "3.50" stay whole) or a newline, unless the word is an abbreviation.
+   * Returns {sentences, rest}; pass final=true at end of stream to flush the rest.
+   */
+  function splitSentences(text, final) {
+    const sentences = [];
+    const re = /[.!?…;:]+["')\]»”]*(?=\s)|\n+/g;
+    let start = 0, m;
+    while ((m = re.exec(text)) !== null) {
+      const end = m.index + m[0].length;
+      // Need the following whitespace to have arrived (lookahead guarantees it for punctuation).
+      const candidate = text.slice(start, end);
+      if (m[0][0] === "." && ABBREV.test(candidate.trimEnd())) continue;
+      if (candidate.trim()) sentences.push(candidate.trim());
+      start = end;
+    }
+    let rest = text.slice(start);
+    if (final && rest.trim()) { sentences.push(rest.trim()); rest = ""; }
+    return { sentences, rest };
+  }
+
+  /** Prefer on-device Swedish voices, then any Swedish voice, then everything else. */
+  function rankVoices(voices) {
+    const score = (v) => (/^sv/i.test(v.lang) ? 2 : 0) + (v.localService ? 1 : 0);
+    return voices.slice().sort((a, b) => score(b) - score(a));
+  }
+
+  return { resample, encodeWav, createSseParser, splitSentences, rankVoices };
+})();
+</script>
+<script id="voice-app">
 "use strict";
 (() => {
+  const { resample, encodeWav, createSseParser, splitSentences, rankVoices } = globalThis.VoiceCore;
   const $ = (id) => document.getElementById(id);
   const KEY_STORE = "m5voice.key";
   const TARGET_RATE = 16000;
@@ -96,21 +210,34 @@
   // Common Whisper hallucinations on silence/noise; never send these to the language model.
   const HALLUCINATIONS = [/^tack för att (du|ni) (har )?(tittat|lyssnat)/i, /^textning/i, /^undertext/i, /^\W*$/];
 
-  const keyEl = $("key"), rememberEl = $("remember"), modelEl = $("model"), voiceEl = $("voice");
+  const keyEl = $("key"), rememberEl = $("remember"), modelEl = $("model"), voiceEl = $("voice"), asrEl = $("asr");
   const bargeEl = $("bargein"), sensEl = $("sens"), sysEl = $("sysprompt");
   const talkBtn = $("talk"), stateText = $("stateText"), dot = $("dot"), meterBar = $("meter").firstElementChild;
   const logEl = $("log");
 
-  const saved = localStorage.getItem(KEY_STORE);
-  if (saved) { keyEl.value = saved; rememberEl.checked = true; }
-  rememberEl.addEventListener("change", () => { if (!rememberEl.checked) localStorage.removeItem(KEY_STORE); });
+  // ── Key storage: this tab only by default; on this device only when "Kom ihåg" is ticked. ──
+  function loadKey() {
+    const remembered = localStorage.getItem(KEY_STORE);
+    if (remembered) { keyEl.value = remembered; rememberEl.checked = true; return; }
+    keyEl.value = sessionStorage.getItem(KEY_STORE) || "";
+  }
+  function storeKey() {
+    const k = keyEl.value.trim();
+    if (!k) { localStorage.removeItem(KEY_STORE); sessionStorage.removeItem(KEY_STORE); return; }
+    if (rememberEl.checked) { localStorage.setItem(KEY_STORE, k); sessionStorage.removeItem(KEY_STORE); }
+    else { sessionStorage.setItem(KEY_STORE, k); localStorage.removeItem(KEY_STORE); }
+  }
+  loadKey();
+  keyEl.addEventListener("input", storeKey);
+  rememberEl.addEventListener("change", storeKey);
+  const apiKey = () => keyEl.value.trim();
 
   let history = [];
-  let running = false;
-  let stream = null, ctx = null, src = null, proc = null;
+  let running = false, starting = false;
+  let stream = null, ctx = null, src = null, proc = null, mute = null;
   let phase = "idle"; // idle | listening | capturing | thinking | speaking
-  let turnAbort = null;
-  let turnId = 0;
+  let turn = null;    // { id, abort, reader, streamDone, pending } for the active reply
+  let turnSeq = 0;
 
   // ── UI helpers ─────────────────────────────────────────────────────────────────
   function setPhase(p, text) {
@@ -133,13 +260,14 @@
     m.textContent = text;
     el.appendChild(m);
   }
-  $("clear").addEventListener("click", () => { history = []; logEl.textContent = ""; addMsg("sys", "Samtalet är rensat."); });
+  $("clear").addEventListener("click", () => {
+    interruptTurn();
+    history = [];
+    logEl.textContent = "";
+    addMsg("sys", "Samtalet är rensat.");
+    if (running) setPhase("listening");
+  });
 
-  function apiKey() {
-    const k = keyEl.value.trim();
-    if (rememberEl.checked && k) localStorage.setItem(KEY_STORE, k);
-    return k;
-  }
   async function gatewayError(res) {
     let msg = "HTTP " + res.status;
     try { const j = await res.json(); if (j && j.error && j.error.message) msg += ": " + j.error.message; } catch {}
@@ -152,63 +280,72 @@
   const synth = window.speechSynthesis;
   function loadVoices() {
     if (!synth) return;
-    const voices = synth.getVoices();
-    const sv = voices.filter(v => /^sv/i.test(v.lang));
-    const list = sv.length ? sv : voices;
+    const ranked = rankVoices(synth.getVoices());
+    const sv = ranked.filter(v => /^sv/i.test(v.lang));
+    const list = sv.length ? sv : ranked;
     const prev = voiceEl.value;
     voiceEl.textContent = "";
     for (const v of list) {
       const o = document.createElement("option");
-      o.value = v.name; o.textContent = v.name + " (" + v.lang + ")";
+      o.value = v.name;
+      o.textContent = v.name + " (" + v.lang + (v.localService ? "" : ", molnröst: texten lämnar enheten") + ")";
       voiceEl.appendChild(o);
     }
-    if (prev) voiceEl.value = prev;
+    if (prev && list.some(v => v.name === prev)) voiceEl.value = prev;
   }
   if (synth) { loadVoices(); synth.addEventListener?.("voiceschanged", loadVoices); }
-
   function currentVoice() {
     return synth ? synth.getVoices().find(v => v.name === voiceEl.value) || null : null;
   }
 
-  // Sentence queue: speak each finished sentence as soon as the stream produces it.
-  let speakQueue = 0;
-  function speak(text, myTurn) {
+  // ── Turn lifecycle. A turn owns the reply stream and its queued utterances. ──────
+  function maybeFinishTurn(t) {
+    if (turn !== t || !t.streamDone || t.pending > 0) return;
+    turn = null;
+    if (running) setPhase("listening");
+  }
+  function speak(text, t) {
+    if (!synth || turn !== t || !text) return;
     const clean = text.replace(/[*_#`>|]/g, "").trim();
-    if (!clean || !synth || myTurn !== turnId) return;
+    if (!clean) return;
     const u = new SpeechSynthesisUtterance(clean);
     const v = currentVoice();
     if (v) { u.voice = v; u.lang = v.lang; } else { u.lang = "sv-SE"; }
-    speakQueue++;
-    u.onstart = () => { if (myTurn === turnId) setPhase("speaking"); };
-    u.onend = u.onerror = () => {
-      speakQueue = Math.max(0, speakQueue - 1);
-      if (speakQueue === 0 && myTurn === turnId && phase === "speaking" && running) setPhase("listening");
-    };
+    t.pending++;
+    let settled = false;
+    const done = () => { if (settled) return; settled = true; t.pending = Math.max(0, t.pending - 1); maybeFinishTurn(t); };
+    u.onend = done; u.onerror = done;
+    if (turn === t) setPhase("speaking");
     synth.speak(u);
   }
-  function stopSpeaking() { speakQueue = 0; if (synth) synth.cancel(); }
+  function interruptTurn() {
+    const t = turn;
+    turn = null;
+    if (t) {
+      t.abort.abort();
+      if (t.reader) t.reader.cancel().catch(() => {});
+    }
+    if (synth) synth.cancel();
+  }
 
   // ── Audio capture + energy VAD ─────────────────────────────────────────────────
-  let noiseFloor = 0.004;
-  let frames = [];          // Float32Array chunks of the current utterance
-  let preroll = [];         // recent chunks before speech start
-  let prerollLen = 0;
-  let speechMs = 0, silenceMs = 0, capturedMs = 0;
-  let loudStreak = 0;
+  const NOISE_FLOOR_START = 0.004;
+  let noiseFloor = NOISE_FLOOR_START;
+  let frames = [], preroll = [], prerollLen = 0;
+  let speechMs = 0, silenceMs = 0, capturedMs = 0, loudStreak = 0;
 
   function threshold() {
     const sens = Number(sensEl.value); // 1 (deaf) … 10 (very sensitive)
-    const factor = 6 - sens * 0.45;    // ~5.5 … ~1.5 × noise floor
-    let t = Math.max(noiseFloor * factor, 0.006 + (10 - sens) * 0.002);
-    // While the assistant talks, demand more energy so its own voice (after echo cancellation)
-    // does not trigger a barge-in.
-    if (phase === "speaking") t *= 2.5;
+    let t = Math.max(noiseFloor * (6 - sens * 0.45), 0.006 + (10 - sens) * 0.002);
+    // While a reply is in flight, demand more energy so the assistant's own voice (after echo
+    // cancellation) does not trigger a barge-in.
+    if (phase === "speaking" || phase === "thinking") t *= 2.5;
     return t;
   }
 
   function onAudio(e) {
-    const input = e.inputBuffer.getChannelData(0);
-    const chunk = new Float32Array(input);
+    if (!ctx) return;
+    const chunk = new Float32Array(e.inputBuffer.getChannelData(0));
     const ms = (chunk.length / ctx.sampleRate) * 1000;
     let sum = 0;
     for (let i = 0; i < chunk.length; i++) sum += chunk[i] * chunk[i];
@@ -224,33 +361,20 @@
       return;
     }
 
-    if (!loud) noiseFloor = noiseFloor * 0.95 + rms * 0.05; // adapt only on quiet frames
+    // Learn the room's noise only while nobody (including the assistant) is talking.
+    if (phase === "listening" && !loud) noiseFloor = noiseFloor * 0.95 + rms * 0.05;
     preroll.push(chunk); prerollLen += ms;
-    while (prerollLen > PREROLL_MS && preroll.length > 1) { prerollLen -= (preroll.shift().length / ctx.sampleRate) * 1000; }
+    while (prerollLen > PREROLL_MS && preroll.length > 1) prerollLen -= (preroll.shift().length / ctx.sampleRate) * 1000;
 
-    const canStart = phase === "listening" || ((phase === "speaking" || phase === "thinking") && bargeEl.checked);
+    const busy = phase === "speaking" || phase === "thinking";
+    const canStart = phase === "listening" || (busy && bargeEl.checked);
     loudStreak = loud ? loudStreak + 1 : 0;
     if (canStart && loudStreak >= 2) {
-      if (phase === "speaking" || phase === "thinking") interruptTurn();
+      if (busy) interruptTurn();
       frames = preroll.slice(); preroll = []; prerollLen = 0;
       speechMs = ms * 2; silenceMs = 0; capturedMs = 0; loudStreak = 0;
       setPhase("capturing");
     }
-  }
-
-  function interruptTurn() {
-    turnId++;
-    if (turnAbort) { turnAbort.abort(); turnAbort = null; }
-    stopSpeaking();
-  }
-
-  function endUtterance() {
-    const chunks = frames; frames = [];
-    const enough = speechMs >= MIN_SPEECH_MS;
-    setPhase("listening");
-    if (!enough) return;
-    const wav = encodeWav(downsample(concat(chunks), ctx.sampleRate, TARGET_RATE), TARGET_RATE);
-    runTurn(wav).catch(err => { if (err.name !== "AbortError") { addMsg("sys err", String(err.message || err)); if (running) setPhase("listening"); } });
   }
 
   function concat(chunks) {
@@ -259,111 +383,97 @@
     for (const c of chunks) { out.set(c, o); o += c.length; }
     return out;
   }
-  function downsample(buf, from, to) {
-    if (from === to) return buf;
-    const ratio = from / to, n = Math.floor(buf.length / ratio), out = new Float32Array(n);
-    for (let i = 0; i < n; i++) {
-      const s = Math.floor(i * ratio), e = Math.min(buf.length, Math.floor((i + 1) * ratio));
-      let acc = 0; for (let j = s; j < e; j++) acc += buf[j];
-      out[i] = acc / Math.max(1, e - s);
-    }
-    return out;
-  }
-  function encodeWav(samples, rate) {
-    const buf = new ArrayBuffer(44 + samples.length * 2), v = new DataView(buf);
-    const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
-    w(0, "RIFF"); v.setUint32(4, 36 + samples.length * 2, true); w(8, "WAVE");
-    w(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
-    v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
-    w(36, "data"); v.setUint32(40, samples.length * 2, true);
-    for (let i = 0; i < samples.length; i++) { const s = Math.max(-1, Math.min(1, samples[i])); v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true); }
-    return new Blob([buf], { type: "audio/wav" });
+
+  function endUtterance() {
+    const chunks = frames; frames = [];
+    const enough = speechMs >= MIN_SPEECH_MS;
+    setPhase("listening");
+    if (!enough || !ctx) return;
+    const wav = new Blob([encodeWav(resample(concat(chunks), ctx.sampleRate, TARGET_RATE), TARGET_RATE)], { type: "audio/wav" });
+    const t = { id: ++turnSeq, abort: new AbortController(), reader: null, streamDone: false, pending: 0 };
+    turn = t;
+    runTurn(wav, t).catch(err => {
+      if (turn !== t) return; // superseded or interrupted on purpose
+      turn = null;
+      if (err && err.name !== "AbortError") addMsg("sys err", String(err.message || err));
+      if (running) setPhase("listening");
+    });
   }
 
   // ── One conversational turn: transcribe → stream chat → speak sentences ─────────
-  async function runTurn(wav) {
+  async function runTurn(wav, t) {
     const key = apiKey();
     if (!key) throw new Error("Klistra in din gateway-nyckel först.");
-    const myTurn = ++turnId;
-    const abort = new AbortController(); turnAbort = abort;
     setPhase("thinking", "Skriver ut …");
     const t0 = performance.now();
+    const asrModel = asrEl.value;
 
     const fd = new FormData();
     fd.append("file", wav, "tal.wav");
-    fd.append("model", "whisper-1");
+    fd.append("model", asrModel);
     fd.append("language", "sv");
     fd.append("response_format", "json");
-    const tr = await fetch("/v1/audio/transcriptions", { method: "POST", headers: { authorization: "Bearer " + key }, body: fd, signal: abort.signal });
+    const tr = await fetch("/v1/audio/transcriptions", { method: "POST", headers: { authorization: "Bearer " + key }, body: fd, signal: t.abort.signal });
     if (!tr.ok) throw await gatewayError(tr);
     const text = ((await tr.json()).text || "").trim();
     const t1 = performance.now();
-    if (myTurn !== turnId) return;
-    if (!text || HALLUCINATIONS.some(r => r.test(text))) { setPhase("listening"); return; }
+    if (turn !== t) return;
+    if (!text || HALLUCINATIONS.some(r => r.test(text))) { turn = null; if (running) setPhase("listening"); return; }
     addMsg("user", text);
 
-    history.push({ role: "user", content: text });
-    history = history.slice(-MAX_TURNS * 2);
+    const messages = [{ role: "system", content: sysEl.value }, ...history.slice(-MAX_TURNS * 2), { role: "user", content: text }];
     setPhase("thinking");
-    const body = {
-      model: modelEl.value,
-      stream: true,
-      max_tokens: 400,
-      temperature: 0.6,
-      chat_template_kwargs: { enable_thinking: false },
-      messages: [{ role: "system", content: sysEl.value }, ...history],
-    };
     const res = await fetch("/v1/chat/completions", {
       method: "POST",
       headers: { authorization: "Bearer " + key, "content-type": "application/json" },
-      body: JSON.stringify(body),
-      signal: abort.signal,
+      body: JSON.stringify({
+        model: modelEl.value,
+        stream: true,
+        max_tokens: 400,
+        temperature: 0.6,
+        chat_template_kwargs: { enable_thinking: false },
+        messages,
+      }),
+      signal: t.abort.signal,
     });
     if (!res.ok) throw await gatewayError(res);
 
     const bubble = addMsg("asst", "");
     let full = "", pending = "", firstToken = 0;
-    const reader = res.body.getReader();
+    const parser = createSseParser();
     const dec = new TextDecoder();
-    let buf = "";
-    const flushSentences = (final) => {
-      // Speak complete sentences as they arrive; keep the tail until it ends.
-      const re = /[^.!?…:;\n]+[.!?…:;\n]+["')\]]*\s*/g;
-      let m, last = 0;
-      while ((m = re.exec(pending)) !== null) { speak(m[0], myTurn); last = re.lastIndex; }
-      pending = pending.slice(last);
-      if (final && pending.trim()) { speak(pending, myTurn); pending = ""; }
+    const reader = res.body.getReader();
+    t.reader = reader;
+    const feed = (pieces, final) => {
+      for (const piece of pieces) {
+        if (!firstToken) firstToken = performance.now();
+        full += piece; pending += piece;
+      }
+      bubble.textContent = full;
+      const { sentences, rest } = splitSentences(pending, final);
+      pending = rest;
+      for (const s of sentences) speak(s, t);
     };
     try {
       for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
-        buf += dec.decode(value, { stream: true });
-        let nl;
-        while ((nl = buf.indexOf("\n")) >= 0) {
-          const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
-          if (!line.startsWith("data:")) continue;
-          const data = line.slice(5).trim();
-          if (data === "[DONE]") continue;
-          let j; try { j = JSON.parse(data); } catch { continue; }
-          if (j.error) throw new Error(j.error.message || "Fel från gatewayen");
-          const delta = j.choices && j.choices[0] && j.choices[0].delta;
-          const piece = delta && typeof delta.content === "string" ? delta.content : "";
-          if (!piece) continue;
-          if (!firstToken) firstToken = performance.now();
-          full += piece; pending += piece;
-          bubble.textContent = full;
-          flushSentences(false);
-        }
+        feed(parser.push(dec.decode(value, { stream: true })), false);
       }
-      flushSentences(true);
-    } finally {
-      if (turnAbort === abort) turnAbort = null;
+      feed(parser.push(dec.decode()), false);
+      feed(parser.end(), true);
+    } catch (err) {
+      reader.cancel().catch(() => {});
+      if (!full) bubble.remove();
+      throw err;
     }
-    if (myTurn !== turnId) return;
-    history.push({ role: "assistant", content: full });
-    addMeta(bubble, "tal→text " + Math.round(t1 - t0) + " ms · första ord " + (firstToken ? Math.round(firstToken - t1) + " ms" : "–") + " · " + modelEl.value);
-    if (speakQueue === 0 && running) setPhase("listening");
+    if (turn !== t) return;
+    if (!full.trim()) { bubble.remove(); throw new Error("Tomt svar från modellen."); }
+    // Only a completed exchange enters the history, so a failed turn never leaves an unanswered line.
+    history.push({ role: "user", content: text }, { role: "assistant", content: full });
+    addMeta(bubble, asrModel + " " + Math.round(t1 - t0) + " ms · första ord " + (firstToken ? Math.round(firstToken - t1) + " ms" : "–") + " · " + modelEl.value);
+    t.streamDone = true;
+    maybeFinishTurn(t);
   }
 
   // ── Start / stop ───────────────────────────────────────────────────────────────
@@ -383,7 +493,7 @@
     proc.onaudioprocess = onAudio;
     src.connect(proc);
     // ScriptProcessor only runs while connected to the destination; route it through a muted gain.
-    const mute = ctx.createGain(); mute.gain.value = 0;
+    mute = ctx.createGain(); mute.gain.value = 0;
     proc.connect(mute); mute.connect(ctx.destination);
     running = true;
     talkBtn.textContent = "Avsluta samtal"; talkBtn.classList.add("stop");
@@ -394,17 +504,23 @@
     running = false;
     interruptTurn();
     if (proc) { proc.disconnect(); proc.onaudioprocess = null; proc = null; }
+    if (mute) { mute.disconnect(); mute = null; }
     if (src) { src.disconnect(); src = null; }
     if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
-    if (ctx) { ctx.close(); ctx = null; }
-    frames = []; preroll = []; prerollLen = 0;
+    if (ctx) { ctx.close().catch(() => {}); ctx = null; }
+    frames = []; preroll = []; prerollLen = 0; loudStreak = 0;
+    noiseFloor = NOISE_FLOOR_START;
     meterBar.style.width = "0";
     talkBtn.textContent = "Starta samtal"; talkBtn.classList.remove("stop");
     setPhase("idle");
   }
-  talkBtn.addEventListener("click", () => {
-    if (running) stop();
-    else start().catch(err => { stop(); addMsg("sys err", "Kunde inte starta mikrofonen: " + (err.message || err)); });
+  talkBtn.addEventListener("click", async () => {
+    if (starting) return;
+    if (running) { stop(); return; }
+    starting = true; talkBtn.disabled = true;
+    try { await start(); }
+    catch (err) { stop(); addMsg("sys err", "Kunde inte starta mikrofonen: " + (err.message || err)); }
+    finally { starting = false; talkBtn.disabled = false; }
   });
 
   let modelsLoaded = false;
@@ -413,13 +529,24 @@
     try {
       const r = await fetch("/v1/models", { headers: { authorization: "Bearer " + key } });
       if (!r.ok) return;
-      const ids = ((await r.json()).data || []).map(m => m.id)
-        .filter(id => !/^(whisper|kb-whisper|embedding|image-)/.test(id));
-      if (!ids.length) return;
-      const keep = modelEl.value;
-      modelEl.textContent = "";
-      for (const id of ids) { const o = document.createElement("option"); o.value = id; o.textContent = id; modelEl.appendChild(o); }
-      modelEl.value = ids.includes(keep) ? keep : ids[0];
+      const all = ((await r.json()).data || []).map(m => m.id);
+      const asr = all.filter(id => id === "pianissimo-sv" || id === "whisper-1");
+      if (asr.length) {
+        asrEl.textContent = "";
+        for (const id of asr) {
+          const o = document.createElement("option");
+          o.value = id; o.textContent = id === "pianissimo-sv" ? "pianissimo-sv (Pianissimo, snabbast)" : "whisper-1 (KB-Whisper)";
+          asrEl.appendChild(o);
+        }
+        asrEl.value = asr.includes("pianissimo-sv") ? "pianissimo-sv" : asr[0];
+      }
+      const ids = all.filter(id => !/^(whisper|kb-whisper|pianissimo|embedding|image-)/.test(id));
+      if (ids.length) {
+        const keep = modelEl.value;
+        modelEl.textContent = "";
+        for (const id of ids) { const o = document.createElement("option"); o.value = id; o.textContent = id; modelEl.appendChild(o); }
+        modelEl.value = ids.includes(keep) ? keep : ids[0];
+      }
       modelsLoaded = true;
     } catch {}
   }

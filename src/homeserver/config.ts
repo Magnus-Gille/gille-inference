@@ -506,6 +506,12 @@ export interface HomeserverConfig {
    */
   whisperUrl: string;
   /**
+   * Base URL of the optional Pianissimo Swedish speech-to-text sidecar (INFER-610), which speaks
+   * the same POST /inference contract as whisper-server. Empty (the default) = the
+   * `pianissimo-sv` transcription model is not offered.
+   */
+  pianissimoUrl: string;
+  /**
    * Credits charged per second of transcribed audio. cost = ceil(duration_seconds) * this.
    * Default 50 (mirrors the per-token credit scale so a one-minute clip ≈ 3000 credits).
    */
@@ -1065,6 +1071,7 @@ export function loadConfig(): HomeserverConfig {
     poisonClearCooldownMs: envNum("HOMESERVER_POISON_CLEAR_COOLDOWN_MS", 60_000),
     degeneracyRunThreshold: envNum("HOMESERVER_DEGENERACY_RUN_THRESHOLD", 400),
     whisperUrl: (process.env["HOMESERVER_WHISPER_URL"] ?? "http://127.0.0.1:8092").replace(/\/$/, ""),
+    pianissimoUrl: (process.env["HOMESERVER_PIANISSIMO_URL"] ?? "").replace(/\/$/, ""),
     audioCreditsPerSecond: envNum("HOMESERVER_AUDIO_CREDITS_PER_SECOND", 50),
     audioDefaultLanguage: process.env["HOMESERVER_AUDIO_DEFAULT_LANGUAGE"] ?? "auto",
     audioMaxSeconds: envNum("HOMESERVER_AUDIO_MAX_SECONDS", 1800),
