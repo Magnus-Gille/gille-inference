@@ -1,0 +1,452 @@
+#!/bin/bash
+# Locked Hermes Agent environment for the gille-voice project on the M5 (INFER-613).
+# Runbook and threat model: deploy/hermes-voice/README.md.
+#
+# Owner-run as root on the M5, from a plain checkout of an accepted commit on main:
+#   sudo bash deploy/hermes-voice/install.sh plan               read-only preflight, changes nothing
+#   sudo CLIENT_IPS="100.a.b.c ..." bash deploy/hermes-voice/install.sh install
+#                                                               build, provision, mint keys, start, verify
+#   sudo bash deploy/hermes-voice/install.sh verify             re-run every check on the running unit
+#   sudo bash deploy/hermes-voice/install.sh remove             stop and disable; data and keys stay
+#
+# What it builds: system account hermes-voice (no shell, no password, no groups, no sudo, no cron,
+# no linger, no sshd, no tailscaled LocalAPI); Hermes Agent pinned to an upstream commit with
+# hash-locked dependencies plus Piper and a pinned Swedish voice, root-owned under /opt; a 2 GiB
+# ext4 image mounted at /var/lib/hermes-voice as the agent's only writable place (the disk quota);
+# a system unit that runs ONLY Hermes's OpenAI-compatible API server on <tailnet-ip>:8642 for the
+# listed client addresses, whose sole outbound destination is the gateway at <tailnet-ip>:8080
+# (cgroup BPF address filter plus a UID nftables rule, both checked before every start); a guest
+# gateway key that reaches only qwen4-35b-a3b and whisper-1, and a second guest key for the client
+# that reaches only whisper-1. Touches no GPU, model, backend or gateway code.
+#
+# The host guard (INFER-595) must allow the port first: sudo ALLOW_TCP="22 8080 8642" m5-host-guard apply
+set -euo pipefail
+export LC_ALL=C
+umask 022
+
+ACTION=${1:-}
+case $ACTION in plan|install|verify|remove) ;; *) echo "usage: $0 plan|install|verify|remove"; exit 2 ;; esac
+[ "$(id -u)" = 0 ] || { echo "ABORT: run as root (sudo bash $0 $ACTION)"; exit 1; }
+
+# ---- Pinned inputs (a change is a reviewed commit with an INFER ticket) ----
+HERMES_REPO=https://github.com/NousResearch/hermes-agent.git
+HERMES_COMMIT=f97608f178d1ffeca59860195ab7da295f7c8e5f   # tag v2026.9.24 (latest upstream release tag)
+VOICE_URL=https://github.com/rhasspy/piper/releases/download/v0.0.2/voice-sv-se-nst-medium.tar.gz
+VOICE_TGZ_SHA256=0d6cf357d55860162bf1bdd76bd4f0c396ff547e941bfb25df799d6f1866fda9
+VOICE_ONNX_SHA256=df011f56825a59dd1efc080c38a65a1ef70407e60f63050e9246f43a3d7e471e   # CC0 (KBLab, NST)
+VOICE_JSON_SHA256=14f349e8e9ef7734c77a24d63bbb28cec50404d6d4d3d0e7fa4b4c3a20ffa8c1
+
+ACCT=hermes-voice
+BUILD_ACCT=hermes-voice-build
+UNIT=hermes-voice
+UNIT_FILE=/etc/systemd/system/$UNIT.service
+ETC=/etc/hermes-voice
+SECRETS=$ETC/secrets.env
+HANDOVER=$ETC/handover/client.env
+OPT=/opt/hermes-voice
+RELEASE=$OPT/$HERMES_COMMIT
+CURRENT=$OPT/current
+STATE=/var/lib/hermes-voice
+HOME_DIR=$STATE/home
+IMAGE=/var/lib/hermes-voice.img
+IMAGE_SIZE=2G
+TABLE=hermes_voice
+PORT=8642
+GATEWAY_PORT=${GATEWAY_PORT:-8080}
+BACKEND_PORT=${BACKEND_PORT:-8091}
+LIVE_TREE=${LIVE_TREE:-/home/magnus/home-server-eval}
+LIVE_DB=/var/lib/gille-inference/gateway/data/eval.db
+KEY_TTL=7776000   # 90 days; rotation: README "Keys"
+MEM_HIGH=3G MEM_MAX=4G CPU_QUOTA=400% TASKS=256
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+die() { echo "ABORT: $*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null || die "$1 missing"; }
+for c in nft systemctl systemd-run setpriv setfacl getfacl tailscale python3 git curl sha256sum mkfs.ext4 ss findmnt flock; do need "$c"; done
+
+TS_IP=$(tailscale ip -4 2>/dev/null | head -n1 || true)
+[[ $TS_IP =~ ^100\.([0-9]{1,3})\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || die "no Tailscale IPv4"
+GATEWAY_URL=http://$TS_IP:$GATEWAY_PORT/v1
+PY=$(command -v python3)
+PYV=$("$PY" -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+case $PYV in 3.11|3.12|3.13) ;; *) die "python3 is $PYV; Hermes $HERMES_COMMIT needs 3.11-3.13" ;; esac
+
+account_ok() {  # the account exists and has no group, shell, password or sudo
+  id "$ACCT" >/dev/null 2>&1 || return 1
+  [ "$(id -nG "$ACCT")" = "$ACCT" ] || die "$ACCT has extra groups: $(id -nG "$ACCT")"
+  [ "$(getent passwd "$ACCT" | cut -d: -f7)" = /usr/sbin/nologin ] || die "$ACCT has a login shell"
+  local l; l=$(sudo -n -l -U "$ACCT" 2>&1 || true)
+  case $l in *"is not allowed to run sudo"*) ;; *) die "$ACCT may run sudo" ;; esac
+}
+
+check_clients() {
+  [ -n "${CLIENT_IPS:-}" ] || die "set CLIENT_IPS to the tailnet IPv4 address(es) of the voice client(s), e.g. CLIENT_IPS=\"100.101.102.103\""
+  local ip
+  for ip in $CLIENT_IPS; do
+    [[ $ip =~ ^100\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] && [ "${BASH_REMATCH[1]}" -ge 64 ] && [ "${BASH_REMATCH[1]}" -le 127 ] \
+      && [ "${BASH_REMATCH[2]}" -le 255 ] && [ "${BASH_REMATCH[3]}" -le 255 ] || die "client $ip is not a tailnet (100.64.0.0/10) IPv4 address"
+    [ "$ip" != "$TS_IP" ] || die "client $ip is the M5 itself"
+  done
+}
+
+preflight() {
+  echo "== Preflight (read-only)"
+  echo "tailnet IP $TS_IP, python $PYV, Hermes $HERMES_COMMIT"
+  curl -fsS --max-time 5 -o /dev/null "http://$TS_IP:$GATEWAY_PORT/healthz" || die "gateway not healthy at $TS_IP:$GATEWAY_PORT"
+  [ -d "$LIVE_TREE" ] && [ -f "$LIVE_DB" ] || die "live gateway tree or keystore missing ($LIVE_TREE, $LIVE_DB)"
+  if ss -Hltn "sport = :$PORT" | grep -q .; then
+    systemctl is-active --quiet "$UNIT" || die "port $PORT is already in use by something else"
+  fi
+  # The host guard drops new inbound tailnet connections except the allowed ports.
+  if nft list table inet m5_host_guard >/dev/null 2>&1 \
+     && ! nft list table inet m5_host_guard | grep -Eq "tcp dport .*\b$PORT\b"; then
+    msg="host guard (INFER-595) drops tailnet connections to $PORT: first sudo ALLOW_TCP=\"22 8080 $PORT\" m5-host-guard apply"
+    [ "$ACTION" = plan ] && echo "WARN: $msg" || die "$msg"
+  fi
+  local avail; avail=$(df -BG --output=avail /var/lib | tail -n1 | tr -dc 0-9)
+  [ "$avail" -ge 8 ] || die "less than 8 GiB free on /var/lib"
+  echo "preflight OK"
+}
+
+if [ "$ACTION" = plan ]; then
+  preflight
+  if id "$ACCT" >/dev/null 2>&1; then account_ok; echo "account $ACCT exists"; else echo "would create system account $ACCT"; fi
+  [ -d "$RELEASE" ] && echo "release $RELEASE present" || echo "would build $RELEASE (network: github.com, pypi)"
+  [ -f "$IMAGE" ] && echo "image $IMAGE present" || echo "would create $IMAGE_SIZE image $IMAGE"
+  [ -f "$SECRETS" ] && echo "keys present ($SECRETS)" || echo "would mint 2 guest keys (hermes: qwen4-35b-a3b,whisper-1; client: whisper-1)"
+  echo "would install $UNIT_FILE (API server on $TS_IP:$PORT for CLIENT_IPS, egress only $TS_IP:$GATEWAY_PORT)"
+  exit 0
+fi
+
+if [ "$ACTION" = remove ]; then
+  # Stops the agent at once. Keys, data and the account stay until the owner deletes them (README).
+  systemctl disable --now "$UNIT" 2>/dev/null || true
+  ! systemctl is-active --quiet "$UNIT" || die "$UNIT still active"
+  nft delete table inet $TABLE 2>/dev/null || true
+  nft delete table inet ${TABLE}_in 2>/dev/null || true
+  rm -f "$UNIT_FILE"; systemctl daemon-reload
+  echo "== $UNIT stopped and removed. Revoke its keys (README \"Remove\") to cut gateway access too."
+  exit 0
+fi
+
+# ---------------------------------------------------------------- verify (also the end of install)
+probe_tcp() {  # $1 user, $2 host, $3 port -> prints connected|refused|other:<msg>
+  local out rc=0
+  out=$(setpriv --reuid="$(id -u "$1")" --regid="$(id -g "$1")" --clear-groups -- \
+    timeout 3 /bin/bash -c 'exec 3<>/dev/tcp/$0/$1' "$2" "$3" 2>&1) || rc=$?
+  if [ $rc = 0 ]; then echo connected; else
+    case $out in *refused*|*unreachable*|*"not permitted"*) echo refused ;; *) echo "other:rc=$rc ${out//$'\n'/ }" ;; esac
+  fi
+}
+
+verify() {
+  echo "== Verify"
+  local fail=0 uidn; uidn=$(id -u "$ACCT")
+  account_ok
+  systemctl is-active --quiet "$UNIT" || { echo "FAIL: $UNIT not active"; return 1; }
+  want() { local got; got=$(systemctl show -p "$1" --value "$UNIT")
+    [ "$got" = "$2" ] || { echo "FAIL $1: got '$got', want '$2'"; fail=1; }; }
+  want User "$ACCT"; want MemoryMax "$(numfmt --from=iec "$MEM_MAX")"; want MemorySwapMax 0
+  want NoNewPrivileges yes; want PrivateDevices yes; want ProtectHome yes; want ProtectSystem strict
+  [ -n "$(systemctl show -p IPAddressDeny --value "$UNIT")" ] || { echo "FAIL: IPAddressDeny not applied"; fail=1; }
+  [ -z "$(systemctl show -p DropInPaths --value "$UNIT")" ] || { echo "FAIL: $UNIT has drop-ins"; fail=1; }
+  # Nothing of the account runs outside the unit.
+  local pid
+  for pid in $(pgrep -u "$uidn" || true); do
+    grep -Eq "^0::/system\.slice/$UNIT\.service(/|$)" "/proc/$pid/cgroup" 2>/dev/null \
+      || { ! test -e "/proc/$pid" || { echo "FAIL: pid $pid of $ACCT outside $UNIT"; fail=1; }; }
+  done
+  # The installed tree is root-owned and not writable by the account.
+  [ -z "$(find "$RELEASE" ! -type l \( ! -user root -o -perm -o+w -o -perm -g+w \) -print -quit)" ] \
+    || { echo "FAIL: $RELEASE has files not owned by root or group/other-writable"; fail=1; }
+  # File boundary as the account (DAC, outside the unit's extra masks).
+  local p
+  for p in /etc/gille-inference /var/lib/gille-inference /home/magnus /home/claude-op "$SECRETS" "$ETC/handover"; do
+    [ -e "$p" ] || continue
+    if setpriv --reuid="$uidn" --regid="$(id -g "$ACCT")" --clear-groups -- test -r "$p"; then echo "FAIL: $ACCT can read $p"; fail=1; fi
+  done
+  # Egress as the account (nftables UID rule): only the gateway port on the tailnet IP.
+  [ "$(probe_tcp "$ACCT" "$TS_IP" "$GATEWAY_PORT")" = connected ] || { echo "FAIL: $ACCT cannot reach the gateway"; fail=1; }
+  local t r
+  for t in "$TS_IP 22" "127.0.0.1 $BACKEND_PORT" "127.0.0.1 $GATEWAY_PORT" "$TS_IP $BACKEND_PORT" "1.1.1.1 443"; do
+    # shellcheck disable=SC2086
+    r=$(probe_tcp "$ACCT" $t); [ "$r" = refused ] || { echo "FAIL: $ACCT -> $t: $r"; fail=1; }
+  done
+  # The API server answers on the tailnet port and refuses requests without its key.
+  local code
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://$TS_IP:$PORT/v1/models" || true)
+  [ "$code" = 401 ] || { echo "FAIL: unauthenticated /v1/models answered $code, want 401"; fail=1; }
+  # Only the memory toolset is enabled (terminal/file/code/browser/web stay off).
+  local key; key=$(sed -n 's/^API_SERVER_KEY=//p' "$SECRETS")
+  local enabled
+  # The key goes through a file descriptor, never argv (argv is world-readable in /proc).
+  enabled=$(curl -fsS --max-time 10 -H @<(printf 'Authorization: Bearer %s\n' "$key") "http://$TS_IP:$PORT/v1/toolsets" \
+    | python3 -I -c 'import json,sys; print(",".join(sorted(t["name"] for t in json.load(sys.stdin)["data"] if t.get("enabled"))))' || echo "?")
+  [ "$enabled" = memory ] || { echo "FAIL: enabled toolsets '$enabled', want 'memory'"; fail=1; }
+  # The config the agent sees is the read-only root copy.
+  setpriv --reuid="$uidn" --regid="$(id -g "$ACCT")" --clear-groups -- test -w "$ETC/config.yaml" && { echo "FAIL: config writable by $ACCT"; fail=1; }
+  [ "$fail" = 0 ] || return 1
+  echo "verify OK: $UNIT on $TS_IP:$PORT, egress gateway only, toolsets: memory"
+}
+
+if [ "$ACTION" = verify ]; then verify; exit $?; fi
+
+# ---------------------------------------------------------------- install
+check_clients
+preflight
+exec 8>/run/lock/hermes-voice-install.lock
+flock -n 8 || die "another install is running"
+trap 'echo "aborting: stopping $UNIT"; systemctl disable --now "$UNIT" 2>/dev/null || true' EXIT
+systemctl disable --now "$UNIT" 2>/dev/null || true
+
+echo "== 1. Accounts"
+if ! id "$ACCT" >/dev/null 2>&1; then
+  useradd --system --user-group --home-dir "$HOME_DIR" --no-create-home --shell /usr/sbin/nologin "$ACCT"
+fi
+usermod -L -s /usr/sbin/nologin "$ACCT"
+account_ok || die "account $ACCT not usable"
+if ! id "$BUILD_ACCT" >/dev/null 2>&1; then
+  useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin "$BUILD_ACCT"
+fi
+usermod -L -s /usr/sbin/nologin "$BUILD_ACCT"
+UID_N=$(id -u "$ACCT")
+for a in "$ACCT" "$BUILD_ACCT"; do
+  grep -qx "$a" /etc/cron.deny 2>/dev/null || echo "$a" >> /etc/cron.deny
+  ! test -e "/var/lib/systemd/linger/$a" || die "$a lingers"
+done
+install -d -m 0755 /etc/polkit-1/rules.d
+cat > /etc/polkit-1/rules.d/49-$ACCT-no-linger.rules <<RULE
+// INFER-613: $ACCT may not enable linger (a user manager outside its unit).
+polkit.addRule(function(action, subject) {
+  if ((action.id == "org.freedesktop.login1.set-self-linger" ||
+       action.id == "org.freedesktop.login1.set-user-linger") && subject.user == "$ACCT") {
+    return polkit.Result.NO;
+  }
+});
+RULE
+if [ -d /etc/ssh/sshd_config.d ]; then
+  printf '# INFER-613: service account, no interactive login\nDenyUsers %s %s\n' "$ACCT" "$BUILD_ACCT" > /etc/ssh/sshd_config.d/49-$ACCT.conf
+  sshd -t || { rm -f /etc/ssh/sshd_config.d/49-$ACCT.conf; die "sshd config invalid"; }
+  systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+fi
+install -d -m 0755 "/etc/systemd/system/user-$UID_N.slice.d"
+printf '[Slice]\nMemoryMax=256M\nMemorySwapMax=0\nTasksMax=32\nIPAddressDeny=any\n' > "/etc/systemd/system/user-$UID_N.slice.d/49-$ACCT.conf"
+# tailscaled's LocalAPI can open connections as root for any local user (same rule as project-rc.sh).
+install -d -m 0755 /etc/systemd/system/tailscaled.service.d
+printf '%s\n' "# INFER-613: $ACCT may not use the tailscaled LocalAPI." '[Service]' \
+  "ExecStartPre=-$(command -v setfacl) -m u:$ACCT:--- /run/tailscale" > /etc/systemd/system/tailscaled.service.d/49-$ACCT-no-localapi.conf
+systemctl daemon-reload
+if [ -e /run/tailscale ]; then setfacl -m "u:$ACCT:---" /run/tailscale; fi
+echo "accounts OK ($ACCT uid $UID_N)"
+
+echo "== 2. Disk quota: $IMAGE_SIZE ext4 image at $STATE"
+MOUNT_UNIT=$(systemd-escape -p --suffix=mount "$STATE")
+if [ ! -f "$IMAGE" ]; then
+  fallocate -l "$IMAGE_SIZE" "$IMAGE.new" && chmod 0600 "$IMAGE.new"
+  mkfs.ext4 -q -F -m 0 -L hermes-voice "$IMAGE.new" && mv "$IMAGE.new" "$IMAGE"
+fi
+cat > "/etc/systemd/system/$MOUNT_UNIT" <<MNT
+[Unit]
+Description=Hermes Agent (gille-voice) state, size-capped (INFER-613)
+[Mount]
+What=$IMAGE
+Where=$STATE
+Type=ext4
+Options=loop,nosuid,nodev,noexec
+[Install]
+WantedBy=local-fs.target
+MNT
+install -d -m 0755 "$STATE"
+systemctl daemon-reload
+systemctl enable --now "$MOUNT_UNIT"
+findmnt -n -o OPTIONS "$STATE" | grep -q noexec || die "$STATE not mounted noexec"
+install -d -o "$ACCT" -g "$ACCT" -m 0700 "$HOME_DIR"
+echo "state OK ($(df -h --output=size "$STATE" | tail -n1 | tr -d ' '))"
+
+echo "== 3. Build Hermes $HERMES_COMMIT (as $BUILD_ACCT, then owned by root)"
+if [ ! -x "$RELEASE/venv/bin/hermes" ]; then
+  rm -rf "$RELEASE"
+  install -d -m 0755 "$OPT"
+  install -d -o "$BUILD_ACCT" -g "$BUILD_ACCT" -m 0755 "$RELEASE"
+  install -m 0644 "$HERE"/requirements/{hermes,piper,build}.txt "$RELEASE/"
+  # Network for the build only; the build account owns nothing afterwards.
+  systemd-run --wait --pipe --collect --quiet --unit=hermes-voice-build \
+    --uid="$BUILD_ACCT" --gid="$BUILD_ACCT" -E HOME="$RELEASE" -E PIP_NO_CACHE_DIR=1 -E PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes \
+    -p PrivateDevices=yes -p ReadWritePaths="$RELEASE" -p MemoryMax=4G -p InaccessiblePaths=-/run/tailscale \
+    -p "IPAddressDeny=127.0.0.0/8 10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 ::/0" \
+    -p "IPAddressAllow=127.0.0.53 127.0.0.54" \
+    /bin/bash -euo pipefail -c '
+      cd "$0"
+      git init -q src && git -C src fetch -q --depth 1 "$1" "$2" && git -C src -c advice.detachedHead=false checkout -q FETCH_HEAD
+      [ "$(git -C src rev-parse HEAD)" = "$2" ] || { echo "commit mismatch"; exit 1; }
+      rm -rf src/.git
+      "$3" -m venv venv
+      venv/bin/pip install -q --no-deps --require-hashes -r hermes.txt -r piper.txt -r build.txt
+      venv/bin/pip install -q --no-deps --no-build-isolation -e src
+      venv/bin/pip check
+      mkdir voices && curl -fsSL --max-time 300 -o voices/voice.tgz "$4"
+      echo "$5  voices/voice.tgz" | sha256sum -c --quiet
+      tar -xzf voices/voice.tgz -C voices sv-se-nst-medium.onnx sv-se-nst-medium.onnx.json MODEL_CARD
+      rm voices/voice.tgz
+      printf "%s  voices/sv-se-nst-medium.onnx\n%s  voices/sv-se-nst-medium.onnx.json\n" "$6" "$7" | sha256sum -c --quiet
+    ' "$RELEASE" "$HERMES_REPO" "$HERMES_COMMIT" "$PY" "$VOICE_URL" "$VOICE_TGZ_SHA256" "$VOICE_ONNX_SHA256" "$VOICE_JSON_SHA256" \
+    || { rm -rf "$RELEASE"; die "build failed"; }
+  chown -R root:root "$RELEASE"; chmod -R go-w "$RELEASE"
+fi
+"$RELEASE/venv/bin/python" -I -c 'import piper, aiohttp' || die "release incomplete"
+ln -sfn "$RELEASE" "$CURRENT.new" && mv -T "$CURRENT.new" "$CURRENT"
+echo "release OK ($("$RELEASE/venv/bin/hermes" --version 2>/dev/null | head -n1))"
+
+echo "== 4. Config and keys"
+install -d -m 0755 "$ETC"; install -d -m 0700 "$ETC/handover"
+sed "s#@GATEWAY_URL@#$GATEWAY_URL#g" "$HERE/config.yaml" > "$ETC/config.yaml.new"
+chmod 0644 "$ETC/config.yaml.new"; mv "$ETC/config.yaml.new" "$ETC/config.yaml"
+if [ ! -f "$SECRETS" ]; then
+  stamp=$(date -u +%Y%m%d%H%M)
+  mint() {  # $1 alias, $2 models -> prints the plaintext key only
+    ( cd "$LIVE_TREE" && sudo -u gille-gateway env EVAL_DB_PATH="$LIVE_DB" node_modules/.bin/tsx src/homeserver/cli.ts \
+        keys mint --alias "$1" --tier guest --scope inference --models "$2" --ttl "$KEY_TTL" ) \
+      | grep -Eo '^ *hs_guest_[A-Za-z0-9_-]{43} *$' | tr -d ' '
+  }
+  hk=$(mint "gille-voice-hermes-$stamp" qwen4-35b-a3b,whisper-1) && [ -n "$hk" ] || die "could not mint the hermes key"
+  ck=$(mint "gille-voice-client-$stamp" whisper-1) && [ -n "$ck" ] || die "could not mint the client key (hermes key gille-voice-hermes-$stamp exists: revoke it)"
+  ak=$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(32))')
+  ( umask 077
+    printf 'OPENAI_API_KEY=%s\nOPENAI_BASE_URL=%s\nAPI_SERVER_KEY=%s\n' "$hk" "$GATEWAY_URL" "$ak" > "$SECRETS.new"
+    printf '# gille-voice client handover (INFER-613). Copy to the client out of band; never into a ticket or chat.\nHERMES_URL=http://%s:%s/v1\nHERMES_API_KEY=%s\nGATEWAY_URL=%s\nGATEWAY_STT_KEY=%s\n# keys: gille-voice-hermes-%s, gille-voice-client-%s (expire in 90 days)\n' \
+      "$TS_IP" "$PORT" "$ak" "$GATEWAY_URL" "$ck" "$stamp" "$stamp" > "$HANDOVER" )
+  mv "$SECRETS.new" "$SECRETS"
+  unset hk ck ak
+  echo "minted gille-voice-hermes-$stamp and gille-voice-client-$stamp"
+else
+  sed -i "s#^OPENAI_BASE_URL=.*#OPENAI_BASE_URL=$GATEWAY_URL#" "$SECRETS"
+  echo "keys kept ($SECRETS)"
+fi
+chown root:root "$SECRETS" "$HANDOVER" 2>/dev/null || true; chmod 0600 "$SECRETS" "$HANDOVER" 2>/dev/null || true
+
+echo "== 5. Egress policy and precheck"
+# The M5's own tailnet address is a client too (install/verify checks and the owner's own tests).
+CLIENT_SET=$(echo "$TS_IP" $CLIENT_IPS | sed 's/ /, /g')
+cat > "$ETC/egress.nft" <<NFT
+table inet $TABLE
+delete table inet $TABLE
+table inet $TABLE {
+  chain out {
+    type filter hook output priority 0; policy accept;
+    meta skuid $UID_N ct state established,related accept
+    meta skuid $UID_N ip daddr $TS_IP tcp dport $GATEWAY_PORT accept
+    meta skuid $UID_N reject
+  }
+}
+NFT
+cat > "$ETC/check.sh" <<CHK
+#!/bin/sh
+# Runs as root inside $UNIT's cgroup before every start (INFER-613); any failure blocks the start.
+set -eu
+/usr/sbin/nft -f $ETC/egress.nft
+rules=\$(/usr/sbin/nft list chain inet $TABLE out)
+echo "\$rules" | grep -Eq 'meta skuid ("$ACCT"|$UID_N) reject\$'
+test "\$(id -u $ACCT)" = $UID_N && test "\$(id -nG $ACCT)" = $ACCT
+grep -qx '0::/system.slice/$UNIT.service' /proc/self/cgroup
+findmnt -n -o OPTIONS $STATE | grep -q noexec
+test "\$(stat -c '%u %a' $ETC/config.yaml)" = "0 644"
+test "\$(stat -c '%u %a' $SECRETS)" = "0 600"
+if [ -e /run/tailscale ]; then
+  getfacl -cp /run/tailscale 2>/dev/null | grep -Eqx "user:($ACCT|$UID_N):---"
+fi
+# The cgroup address filter must be enforced: as nobody (no nft rule matches), loopback and the
+# internet must fail with EPERM from the BPF program, not a refusal or a timeout.
+for t in "127.0.0.1 $BACKEND_PORT" "1.1.1.1 443"; do
+  set -- \$t
+  if out=\$(setpriv --reuid=65534 --regid=65534 --clear-groups -- timeout 3 /bin/bash -c 'exec 3<>/dev/tcp/\$0/\$1' "\$1" "\$2" 2>&1); then
+    echo "cgroup filter not enforced: \$1:\$2 reachable" >&2; exit 1
+  fi
+  case \$out in *"not permitted"*) ;; *) echo "cgroup filter not proven for \$1:\$2: \$out" >&2; exit 1 ;; esac
+done
+# Inbound: new connections to this unit only from the clients, only to the API port.
+/usr/sbin/nft -f - <<NFTIN
+table inet ${TABLE}_in
+delete table inet ${TABLE}_in
+table inet ${TABLE}_in {
+  chain in {
+    type filter hook input priority 0; policy accept;
+    ct state new socket cgroupv2 level 2 "system.slice/$UNIT.service" ip saddr { $CLIENT_SET } tcp dport $PORT accept
+    ct state new socket cgroupv2 level 2 "system.slice/$UNIT.service" drop
+  }
+}
+NFTIN
+CHK
+chmod 0755 "$ETC/check.sh"; chmod 0644 "$ETC/egress.nft"
+nft -f "$ETC/egress.nft"
+
+echo "== 6. Unit"
+ALLOW_IPS="$TS_IP/32"; for ip in $CLIENT_IPS; do ALLOW_IPS+=" $ip/32"; done
+cat > "$UNIT_FILE" <<UNIT
+[Unit]
+Description=Hermes Agent for gille-voice, API server only (INFER-613)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+RequiresMountsFor=$STATE
+[Service]
+Type=simple
+User=$ACCT
+Group=$ACCT
+WorkingDirectory=$HOME_DIR
+Environment=HOME=$HOME_DIR HERMES_HOME=$HOME_DIR
+Environment=API_SERVER_ENABLED=true API_SERVER_HOST=$TS_IP API_SERVER_PORT=$PORT
+EnvironmentFile=$SECRETS
+ExecStartPre=+$ETC/check.sh
+ExecStart=$CURRENT/venv/bin/hermes gateway run
+BindReadOnlyPaths=$ETC/config.yaml:$HOME_DIR/config.yaml
+ProtectSystem=strict
+ReadWritePaths=$HOME_DIR
+ProtectHome=yes
+InaccessiblePaths=-/run/tailscale -/etc/gille-inference -/var/lib/gille-inference -/var/lib/gille-inference-accounted -/var/lib/m5-observe -/etc/claude-op -$ETC/handover -$IMAGE
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+RestrictAddressFamilies=AF_UNIX AF_INET
+SocketBindAllow=tcp:$PORT
+SocketBindDeny=any
+IPAddressDeny=any
+IPAddressAllow=$ALLOW_IPS
+MemoryHigh=$MEM_HIGH
+MemoryMax=$MEM_MAX
+MemorySwapMax=0
+CPUQuota=$CPU_QUOTA
+TasksMax=$TASKS
+Nice=10
+OOMScoreAdjust=800
+Restart=on-failure
+RestartSec=15
+[Install]
+WantedBy=multi-user.target
+UNIT
+chmod 0644 "$UNIT_FILE"
+systemctl daemon-reload
+systemctl start "$UNIT"
+for _ in $(seq 1 30); do
+  curl -s -o /dev/null --max-time 2 "http://$TS_IP:$PORT/v1/models" && break; sleep 2
+done
+verify || die "verification failed (journalctl -u $UNIT)"
+systemctl enable "$UNIT"
+trap - EXIT
+echo "== Done. Hermes API server: http://$TS_IP:$PORT/v1 (clients: $CLIENT_IPS)."
+echo "   Client settings (keys): sudo cat $HANDOVER   -> copy to the client out of band."
