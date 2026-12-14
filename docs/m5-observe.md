@@ -70,9 +70,15 @@ Alerts (also logged to the journal as `m5-observe raised|cleared …`):
   known token shapes and long opaque tokens) only to count them for `secret_in_argv`;
   `argv_scan_complete: false` marks a command line too long to scan fully. Regression
   test: `tests/m5-observe.test.ts`.
-- Process, unit and cgroup names are reduced to vetted labels (other characters become `?`, and a
-  credential-shaped component becomes `REDACTED`) before they enter the snapshot, alert text or
-  the journal.
+- Process, unit, cgroup and executable names are reduced to vetted labels (other characters
+  become `?`, systemd `\xNN` escapes are decoded first, and any known credential prefix such as
+  `sk-`, `hf_`, `ghp_` or this gateway's `hs_…_` keys, or a long opaque token, becomes `REDACTED`
+  wherever it appears in the name) before they enter the snapshot, alert text or the journal.
+  Published base names (program, script, model, socket, cron program) are dropped when they carry
+  one. `exe` is the executable's file name only.
+- The unit hides the host's secret stores (`/etc/gille-inference`, `/var/lib/gille-inference*`,
+  `/root`, `/etc/shadow`, sudoers, `/etc/ssh`) with `InaccessiblePaths=`, although its read
+  capability could otherwise reach them.
 - Home directories are enumerated without following symlinks (only enabled user-unit names).
 - Process environments are never read. Cron lines keep only schedule and program base name;
   environment assignments in crontabs are skipped, and an interpreter running inline code

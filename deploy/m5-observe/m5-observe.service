@@ -23,6 +23,9 @@ ProtectSystem=strict
 # through procfs (e.g. /proc/<pid>/mem); reads of status, fd, fdinfo and net stay possible.
 ReadOnlyPaths=/proc
 ProtectHome=read-only
+# CAP_DAC_READ_SEARCH could read any file: hide the host's secret stores it never needs.
+InaccessiblePaths=-/etc/gille-inference -/var/lib/gille-inference -/var/lib/gille-inference-accounted
+InaccessiblePaths=-/root -/etc/shadow -/etc/gshadow -/etc/sudoers -/etc/sudoers.d -/etc/ssh
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes

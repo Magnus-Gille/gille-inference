@@ -25,7 +25,7 @@
 # so claude-op keeps its single group (INFER-540). The collector never kills, stops or writes
 # anything outside /var/lib/m5-observe; it touches no gateway, model, GPU or container.
 set -euo pipefail
-export LC_ALL=C
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 SVC_USER=m5-observe
 READERS=${READERS:-claude-op gille-gateway magnus}
@@ -45,7 +45,9 @@ die() { echo "ABORT: $*" >&2; exit 1; }
 command -v setfacl >/dev/null && command -v getfacl >/dev/null || die "setfacl/getfacl missing (apt install acl)"
 [ -x /usr/bin/python3 ] || die "/usr/bin/python3 missing"
 
-for u in $READERS; do [[ $u =~ ^[a-z_][a-z0-9_-]*$ ]] || die "bad reader name: $u"; done
+read -r -a READER_LIST <<<"$READERS"   # no glob expansion
+for u in "${READER_LIST[@]}"; do [[ $u =~ ^[a-z_][a-z0-9_-]*$ ]] || die "bad reader name: $u"; done
+PROBE_FAIL=0
 # Replacement refs could make `git show <sha>:f` return bytes that are not the reviewed commit's.
 git_() { GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 git --no-replace-objects -c core.fsmonitor=false \
   -c safe.directory="$REPO" -C "$REPO" "$@"; }
@@ -53,7 +55,7 @@ git_() { GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 git --no-replace-objects -
 stage() {
   [[ $SHA =~ ^[0-9a-f]{40}$ ]] || die "give the accepted commit's full 40-character SHA"
   [ -n "$REPO" ] && [ -d "$REPO" ] || die "give the checkout as the third argument"
-  REPO=$(cd "$REPO" && pwd)
+  REPO=$(readlink -f "$REPO")
   [ "$(git_ rev-parse HEAD)" = "$SHA" ] || die "checkout HEAD is not $SHA"
   STAGE=$(mktemp -d /run/m5-observe-stage.XXXXXX)
   chmod 0700 "$STAGE"
@@ -61,7 +63,10 @@ stage() {
   git_ show "$SHA:deploy/m5-observe/install.sh" >"$STAGE/install.sh" || die "install.sh is not in $SHA"
   cmp -s "$STAGE/install.sh" "$SELF" || die "this installer differs from $SHA's copy; copy it out of the commit (docs/m5-observe.md)"
   case $SELF in "$REPO"/*) die "run a root-owned copy of the installer, not the one in the checkout" ;; esac
-  [ "$(stat -c %u "$SELF")" = 0 ] || die "$SELF is not owned by root"
+  [ -f "$SELF" ] && [ "$(stat -c %u "$SELF")" = 0 ] || die "$SELF is not a root-owned file"
+  (( (8#$(stat -c %a "$SELF") & 8#022) == 0 )) || die "$SELF is group- or world-writable"
+  local d; d=$(dirname "$SELF")
+  [ "$(stat -c %u "$d")" = 0 ] && (( (8#$(stat -c %a "$d") & 8#022) == 0 )) || die "$d is not a root-only directory"
   local f
   for f in deploy/m5-observe/collect.py deploy/m5-observe/policy.json deploy/m5-observe/m5-observe.service \
            deploy/m5-observe/m5-observe.timer docs/m5-observe.md; do
@@ -69,9 +74,10 @@ stage() {
   done
 }
 
-readers() { for u in $READERS; do
-  if id -u "$u" >/dev/null 2>&1; then echo "$u"; else echo "reader $u does not exist: skipped" >&2; fi
-done; }
+READER_OK=()
+for u in "${READER_LIST[@]}"; do
+  if id -u "$u" >/dev/null 2>&1; then READER_OK+=("$u"); else echo "reader $u does not exist: skipped" >&2; fi
+done
 
 # Root changes only the state directory itself (a real directory in root-owned /var/lib, which the
 # observer cannot replace). Its files belong to the observer account, which could swap one for a
@@ -79,13 +85,13 @@ done; }
 set_acl() {
   local spec="" dspec="" fspec="" u
   [ -d "$STATE" ] && [ ! -L "$STATE" ] || die "$STATE is not a directory"
-  for u in $(readers); do spec+="u:$u:rx,"; dspec+="d:u:$u:r,"; fspec+="u:$u:r,"; done
+  for u in "${READER_OK[@]}"; do spec+="u:$u:rx,"; dspec+="d:u:$u:r,"; fspec+="u:$u:r,"; done
   setfacl -b "$STATE"
   [ -z "$spec" ] || setfacl -m "${spec%,}" "$STATE"
   [ -z "$dspec" ] || setfacl -m "${dspec}d:m::r,d:g::---,d:o::---" "$STATE"
   # Existing files (a previous install): same readers, read only, set by the file owner.
-  runuser -u "$SVC_USER" -- find "$STATE" -maxdepth 1 -type f -exec setfacl -P -b {} + -exec chmod 0640 {} +
-  [ -z "$fspec" ] || runuser -u "$SVC_USER" -- find "$STATE" -maxdepth 1 -type f -exec setfacl -P -m "${fspec%,}" {} +
+  as_svc find "$STATE" -maxdepth 1 -type f -exec setfacl -P -b {} + -exec chmod 0600 {} +
+  [ -z "$fspec" ] || as_svc find "$STATE" -maxdepth 1 -type f -exec setfacl -P -m "${fspec%,}" {} +
 }
 
 # Stop a previous install; abort before any file is written if a loaded unit cannot be stopped.
@@ -100,6 +106,16 @@ quiesce() {
     fi
     ! systemctl is-active --quiet "$u" || die "$u is still active; nothing was changed"
   done
+}
+
+# Run a command as the observer account, from / (it cannot enter the caller's directory).
+as_svc() { (cd / && runuser -u "$SVC_USER" -- "$@"); }
+
+# Run `test <op> <path>` as <user>: returns 0 (true) or 1 (false); a failing sudo aborts verify.
+probe() {
+  local rc
+  set +e; sudo -n -u "$1" /bin/sh -c 'if test "$1" "$2"; then exit 10; else exit 20; fi' _ "$2" "$3"; rc=$?; set -e
+  case $rc in 10) return 0 ;; 20) return 1 ;; *) echo "INCONCLUSIVE (sudo rc=$rc): $1 test $2 $3" >&2; PROBE_FAIL=1; return 2 ;; esac
 }
 
 # The service account must be an unprivileged system account with only its own group.
@@ -139,33 +155,49 @@ verify() {
   /usr/bin/python3 -I "$STAGE/collect.py" --check-policy || { echo "policy.json has invalid keys"; fail=1; }
   [ "$(stat -c '%U:%G %a' "$LIBEXEC/collect.py")" = "root:root 755" ] || { echo "collect.py not root 0755"; fail=1; }
   [ "$(stat -c '%U %a' "$ETC/policy.json")" = "root 644" ] || { echo "policy.json not root 0644"; fail=1; }
-  python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$ETC/policy.json" || { echo "policy.json invalid"; fail=1; }
-  dropins=$(systemctl show -p DropInPaths --value m5-observe.service m5-observe.timer | tr -d '\n')
-  [ -z "$dropins" ] || { echo "drop-ins change the units: $dropins"; fail=1; }
+  /usr/bin/python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$ETC/policy.json" || { echo "policy.json invalid"; fail=1; }
+  local dropins caps amb
+  dropins=$(systemctl show -p DropInPaths --value m5-observe.service m5-observe.timer) || { echo "systemctl show failed"; fail=1; }
+  [ -z "$(printf %s "$dropins" | tr -d '\n')" ] || { echo "drop-ins change the units: $dropins"; fail=1; }
   systemctl is-enabled --quiet m5-observe.timer || { echo "timer not enabled"; fail=1; }
   systemctl is-active --quiet m5-observe.timer || { echo "timer not active"; fail=1; }
   [ "$(systemctl show -p Result --value m5-observe.service)" = success ] || { echo "last run failed: journalctl -u m5-observe"; fail=1; }
-  [ "$(stat -c '%U %a' "$STATE")" = "$SVC_USER 750" ] || { echo "$STATE not $SVC_USER 0750"; fail=1; }
-  [ -f "$STATE/snapshot.json" ] || { echo "no snapshot yet"; fail=1; }
-  if [ -f "$STATE/snapshot.json" ]; then
-    age=$(( $(date +%s) - $(stat -c %Y "$STATE/snapshot.json") ))
-    [ "$age" -le 180 ] || { echo "snapshot is ${age}s old"; fail=1; }
-    python3 -I -c 'import json,sys; s=json.load(open(sys.argv[1])); assert s["schema"]=="m5-observe/v1"; print("snapshot ok:", s["generated_at"], len(s["processes"]), "processes,", len(s["alerts"]), "alerts")' "$STATE/snapshot.json" || { echo "snapshot unreadable"; fail=1; }
-  fi
-  for u in $(readers); do
-    sudo -n -u "$u" test -r "$STATE/snapshot.json" || { echo "$u cannot read the snapshot"; fail=1; }
-    if sudo -n -u "$u" test -w "$STATE/snapshot.json" || sudo -n -u "$u" test -w "$STATE"; then
-      echo "$u can write $STATE"; fail=1
-    fi
+  # The state directory itself: a real directory, observer-owned, 0750.
+  [ -d "$STATE" ] && [ ! -L "$STATE" ] || { echo "$STATE is not a directory"; return 1; }
+  [ "$(stat -c '%U:%G %a' "$STATE")" = "$SVC_USER:$SVC_USER 750" ] || { echo "$STATE not $SVC_USER:$SVC_USER 0750"; fail=1; }
+  # Its files belong to the observer, which could swap them for symlinks: read them as that
+  # account, never as root (no symlink followed, regular files only, bounded).
+  as_svc /usr/bin/python3 -I -c '
+import json, os, stat, sys, time
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+st = os.fstat(fd)
+assert stat.S_ISREG(st.st_mode) and st.st_size <= (16 << 20), "not a bounded regular file"
+age = time.time() - st.st_mtime
+assert age <= 180, "snapshot is %ds old" % age
+with os.fdopen(fd, "rb") as f:
+    s = json.loads(f.read(16 << 20))
+assert s["schema"] == "m5-observe/v1"
+print("snapshot ok:", s["generated_at"], len(s["processes"]), "processes,", len(s["alerts"]), "alerts")
+' "$STATE/snapshot.json" || { echo "snapshot missing, stale or unreadable"; fail=1; }
+  # Readers may read every file and write none; nobody may read anything. Each probe must give a
+  # definite answer: a failing sudo is inconclusive and fails the check.
+  local names
+  names=$(as_svc find "$STATE" -maxdepth 1 -mindepth 1 -printf '%f\n') || { echo "cannot list $STATE"; fail=1; }
+  for u in "${READER_OK[@]}"; do
+    probe "$u" -w "$STATE" && { echo "$u can write $STATE"; fail=1; }
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      probe "$u" -r "$STATE/$f" || { echo "$u cannot read $f"; fail=1; }
+      probe "$u" -w "$STATE/$f" && { echo "$u can write $f"; fail=1; }
+    done <<<"$names"
   done
-  # Anyone else (here: nobody) must not read it.
-  if sudo -n -u nobody test -r "$STATE/snapshot.json" 2>/dev/null; then echo "nobody can read the snapshot"; fail=1; fi
-  # The kept boundary of the service must still hold.
-  caps=$(systemctl show -p CapabilityBoundingSet --value m5-observe.service)
-  for c in cap_dac_override cap_sys_admin cap_kill cap_net_admin cap_setuid; do
-    [[ " $caps " == *" $c "* ]] && { echo "unit keeps $c"; fail=1; }
-  done
-  [ "$fail" = 0 ] || return 1
+  probe nobody -r "$STATE/snapshot.json" && { echo "nobody can read the snapshot"; fail=1; }
+  # The unit's capabilities: exactly the two read capabilities, nothing else.
+  caps=$(systemctl show -p CapabilityBoundingSet --value m5-observe.service) || { echo "systemctl show failed"; fail=1; }
+  amb=$(systemctl show -p AmbientCapabilities --value m5-observe.service) || { echo "systemctl show failed"; fail=1; }
+  [ "$(tr ' ' '\n' <<<"$caps" | sort | xargs)" = "cap_dac_read_search cap_sys_ptrace" ] || { echo "unit bounding set is not exactly the two read caps: $caps"; fail=1; }
+  [ "$(tr ' ' '\n' <<<"$amb" | sort | xargs)" = "cap_dac_read_search cap_sys_ptrace" ] || { echo "unit ambient set is not exactly the two read caps: $amb"; fail=1; }
+  [ "$fail" = 0 ] && [ "$PROBE_FAIL" = 0 ] || return 1
   echo "verify OK"
 }
 
@@ -211,7 +243,7 @@ case $cmd in
       die "verify failed; the timer was disabled again"
     fi
     echo "== First snapshot:"
-    python3 -I "$LIBEXEC/collect.py" --show | sed -n '1,40p'   # sed reads to the end: no SIGPIPE
+    as_svc /usr/bin/python3 -I "$LIBEXEC/collect.py" --show | sed -n '1,40p'   # as the owner of the files
     ;;
   verify) stage; verify || die "verify failed" ;;
   remove)

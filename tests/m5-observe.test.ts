@@ -55,10 +55,18 @@ function tcpLine(slot: number, hexAddr: string, port: number, uid: number, inode
   return `  ${slot}: ${hexAddr}:${p} 00000000:0000 0A 00000000:00000000 00:00000000 00000000  ${uid}        0 ${inode} 1 0000000000000000 100 0 0 10 0`;
 }
 
+let lastStdout = ""; // the collector's journal lines of the last run
+
 function collect(): Record<string, any> {
   const r = spawnSync("python3", ["-I", COLLECT, "--root", root, "--out", out, "--now", "1765657200"], { encoding: "utf8" });
   expect(r.status, r.stderr).toBe(0);
+  lastStdout = r.stdout;
   return JSON.parse(readFileSync(join(out, "snapshot.json"), "utf8"));
+}
+
+function allOutput(): string {
+  return ["snapshot.json", "snapshot.txt", "history.jsonl", "alerts.jsonl", "alert-state.json"]
+    .map((f) => { try { return readFileSync(join(out, f), "utf8"); } catch { return ""; } }).join("\n") + lastStdout;
 }
 
 beforeEach(() => {
@@ -303,6 +311,53 @@ describe("m5-observe collector", () => {
     // An existing but empty policy is an error, not "use defaults".
     put("/etc/m5-observe/policy.json", "");
     expect(collect().alerts.find((a: any) => a.key === "policy-error").text).toContain("empty");
+  });
+
+  it("round 8: credentials anywhere in names, newline-free values, real model names, OOM comm with spaces", () => {
+    const HS = ["hs", "owner", "AbCdEfGhIjKl-MnOpQrStUv_WxYz0123456789ab"].join("_");
+    const AKIA = ["AKIA", "IOSFODNN7EXAMPLE"].join("");
+    const OPAQUE = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6";
+    const seg = "/user.slice/user-1000.slice/user@1000.service/app.slice/";
+    proc({ pid: 1001, uid: 1000, comm: "python3", argv: ["python3", "x.py"], rssKiB: 2 * 1024 * 1024, cgroup: `${seg}run-${HS}.service` });
+    proc({ pid: 1002, uid: 1000, comm: "python3", argv: ["python3", "x.py"], rssKiB: 2 * 1024 * 1024, cgroup: `${seg}run_${SECRET}.scope` });
+    proc({ pid: 1003, uid: 1000, comm: "python3", argv: ["python3", "x.py"], rssKiB: 2 * 1024 * 1024, cgroup: `${seg}run\\x2d${SECRET}.scope` });
+    proc({ pid: 1004, uid: 1000, comm: "node", argv: ["node", `worker_${HF}.js`], rssKiB: 2 * 1024 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    proc({ pid: 1005, uid: 1000, comm: "node", argv: ["node", `${OPAQUE}.js`], rssKiB: 2 * 1024 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    proc({ pid: 1006, uid: 1000, comm: "node", argv: ["node", `worker-${AKIA}.js`], rssKiB: 2 * 1024 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    proc({ pid: 1007, uid: 1000, comm: "llama-server", argv: ["llama-server", "-m", "/m/gpt-oss-120b-mxfp4-00001-of-00003.gguf"], rssKiB: 300 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    proc({ pid: 1008, uid: 1000, comm: "llama-server", argv: ["llama-server", "-m", "/m/Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf"], rssKiB: 300 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    proc({ pid: 1009, uid: 1000, comm: "node", argv: ["node", "evil.js\n"], rssKiB: 2 * 1024 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    proc({ pid: 1010, uid: 1000, comm: "llama-server", argv: ["llama-server", "-m", `/m/m.${OPAQUE}.gguf`], rssKiB: 300 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    put("/stub-bin/journalctl", `#!/bin/sh\ncat <<'L'\n2026-12-13T21:00:00+0000 m5 kernel: oom-kill:constraint=CONSTRAINT_NONE,nodemask=(null),cpuset=/,mems_allowed=0,global_oom,task_memcg=/user.slice/user-1000.slice/session-42.scope,task=tmux: server,x,pid=1,pid=66,uid=1000\n2026-12-13T21:00:00+0000 m5 kernel: Out of memory: Killed process 66 (tmux: server) total-vm:1kB, anon-rss:1024kB, file-rss:0kB, shmem-rss:0kB, UID:1000 pgtables:1kB oom_score_adj:0\nL\n`, 0o755);
+    const snap = collect();
+    const text = allOutput();
+    for (const s of [HS, SECRET, HF, AKIA, OPAQUE]) expect(text).not.toContain(s);
+    expect(text).not.toContain("evil.js\n");
+    const byPid = Object.fromEntries(snap.processes.map((p: any) => [p.pid, p]));
+    expect(byPid[1004].cmd.script).toBeNull();
+    expect(byPid[1005].cmd.script).toBeNull();
+    expect(byPid[1006].cmd.script).toBeNull();
+    expect(byPid[1009].cmd.script).toBeNull();
+    expect(byPid[1007].cmd.flags["-m"]).toBe("gpt-oss-120b-mxfp4-00001-of-00003.gguf");
+    expect(byPid[1008].cmd.flags["-m"]).toBe("Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf");
+    expect(byPid[1010].cmd.flags["-m"]).toBeUndefined();
+    expect(snap.oom_kills[0]).toMatchObject({ pid: 66, constraint: "CONSTRAINT_NONE", unit: "session-42.scope" });
+  });
+
+  it("round 8: the shipped policy passes --check-policy; byte-sized GPU buffers are not KiB", () => {
+    const r = spawnSync("python3", ["-I", COLLECT, "--root", root, "--check-policy"], { encoding: "utf8" });
+    expect(r.status).toBe(0); // no policy file: defaults
+    put("/etc/m5-observe/policy.json", readFileSync(resolve("deploy/m5-observe/policy.json"), "utf8"));
+    expect(spawnSync("python3", ["-I", COLLECT, "--root", root, "--check-policy"], { encoding: "utf8" }).status).toBe(0);
+    put("/etc/m5-observe/policy.json", "{\"bad\\nkey\": 1}");
+    const bad = spawnSync("python3", ["-I", COLLECT, "--root", root, "--check-policy"], { encoding: "utf8" });
+    expect(bad.status).toBe(1);
+    expect(bad.stderr.trim().split("\n")).toHaveLength(1);
+    proc({ pid: 1020, uid: 1000, comm: "python3", argv: ["python3", "g.py"], rssKiB: 300 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope", gpuGttKiB: 1 });
+    put("/proc/1020/fdinfo/40", "pos:\t0\ndrm-driver:\tamdgpu\ndrm-client-id:\t10207\ndrm-memory-gtt:\t512 B\ndrm-memory-vram:\t0 KiB\n");
+    const snap = collect();
+    const p = snap.processes.find((x: any) => x.pid === 1020);
+    expect(p.gpu.gtt_mib).toBe(0);
   });
 });
 
