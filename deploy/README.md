@@ -878,6 +878,16 @@ Owner apply (private operator change; back up the live drop-in first):
    `daemon-reload`. Do NOT use `systemctl revert`: it also deletes the reviewed `/etc` drop-ins.
    Repeat step 3 expecting `MemoryMin=21474836480` (20 GiB).
 
+### Hermes Agent for gille-voice (INFER-613)
+
+`deploy/hermes-voice/install.sh` (owner-run root) provisions the locked `hermes-voice` account and
+`hermes-voice.service`: Hermes's API server only, on `<tailnet-ip>:8642` for listed client addresses,
+egress only to the gateway, a guest key limited to `qwen4-35b-a3b` and `whisper-1`, a 2 GiB state
+image and Piper with a Swedish voice. A phone page (INFER-617) is served by `tailscale serve` on
+tailnet HTTPS port 8444 (owner's tailnet login only) and needs no host-guard port; direct API clients (`CLIENT_IPS`) need
+`ALLOW_TCP="22 8080 8642"` in the host guard below.
+Runbook, threat model and owner steps: [`deploy/hermes-voice/README.md`](hermes-voice/README.md).
+
 ### Host guard: no model servers outside supervised units (INFER-595)
 
 `deploy/host-guard/install.sh` is the owner-run root step that keeps login sessions from taking
