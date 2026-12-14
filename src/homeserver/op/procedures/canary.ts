@@ -64,6 +64,44 @@ function lines(text: string): string[] {
   return text.split("\n").filter((l) => l.trim() !== "");
 }
 
+/**
+ * Snapshot the three gateway settings (never secrets) into `<dir>/gateway-inputs.env` (0700/0600)
+ * and prove that the gateway's listener and llama-swap's 8091 belong to their own units, so a key
+ * only ever reaches the gateway itself. Shared by the canary and roster procedures. Returns the
+ * gateway origin.
+ */
+export async function snapshotGatewayInputs(ctx: ProcedureContext, paths: { gatewayEnv: string; proc: string }, dir: string): Promise<string> {
+  ctx.host.ensurePrivateDir(dir);
+  const inputs = await ctx.host.run("grep", ["-E", CANARY_INPUTS_PATTERN, paths.gatewayEnv], { root: true });
+  if (inputs.code > 1) throw new OpError("SNAPSHOT_FAILED");
+  // Only lines matching the fixed pattern are kept, whatever grep returned.
+  const envLines = lines(inputs.stdout).filter((l) => new RegExp(CANARY_INPUTS_PATTERN).test(l));
+  const envText = `${envLines.join("\n")}\n`;
+  ctx.host.writePrivate(join(dir, "gateway-inputs.env"), envText);
+  for (const [path, want] of [[dir, 0o700], [join(dir, "gateway-inputs.env"), 0o600]] as const) {
+    if (ctx.host.mode(path) !== want) throw new OpError("SNAPSHOT_MODE", [v(path)]);
+  }
+  let origin: string;
+  try {
+    origin = gatewayOriginFromEnv(envText);
+  } catch {
+    throw new OpError("LISTENER_MISMATCH", ["HOMESERVER_HOST/PORT är inte loopback eller Tailscale"]);
+  }
+  const ss = await ctx.host.run("ss", ["-ltnpH"], { root: true });
+  if (ss.code !== 0) throw new OpError("LISTENER_MISMATCH", ["ss kunde inte köras"]);
+  for (const [target, unit] of [[origin, "home-gateway.service"], ["http://127.0.0.1:8091", "llama-swap.service"]] as const) {
+    const pids = listenerPids(ss.stdout, target);
+    if (pids.length === 0) throw new OpError("LISTENER_MISMATCH", [`ingen lyssnare på ${v(target)}`]);
+    for (const pid of pids) {
+      const cg = pid > 0 ? await ctx.host.run("cat", [join(paths.proc, String(pid), "cgroup")], { root: true }) : null;
+      if (cg === null || cg.code !== 0 || !cg.stdout.includes(`/${unit}`)) {
+        throw new OpError("LISTENER_MISMATCH", [`${v(target)} tillhör inte ${v(unit)}`]);
+      }
+    }
+  }
+  return origin;
+}
+
 function snapshotDir(ctx: { host: { home: string } }): string {
   return join(ctx.host.home, "canary");
 }
@@ -191,7 +229,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       out.push(`Användbart minne: ${gib} GiB, oom_kill: ${sample.oomKill}`);
       // A gate B run also holds the exclusive window and the GPU: neither may overlap.
       const busy: string[] = [];
-      for (const pattern of ["canary-*", "gate-b-*"]) {
+      for (const pattern of ["canary-*", "gate-b-*", "roster-*"]) {
         const listed = await ctx.host.run("systemctl", ["list-units", pattern, "--all", "--plain", "--no-legend", "--no-pager"]);
         busy.push(...lines(listed.stdout).filter((l) => / (active|activating|deactivating) /.test(` ${l} `) && !l.startsWith(`${ctx.state.runId}-dryrun`)));
       }
@@ -201,37 +239,8 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
     },
 
     async prepare(ctx) {
-      const out: string[] = [];
-      const dir = snapshotDir(ctx);
-      ctx.host.ensurePrivateDir(dir);
-      const inputs = await ctx.host.run("grep", ["-E", CANARY_INPUTS_PATTERN, paths.gatewayEnv], { root: true });
-      if (inputs.code > 1) throw new OpError("SNAPSHOT_FAILED");
-      // Only lines matching the fixed pattern are kept, whatever grep returned.
-      const envLines = lines(inputs.stdout).filter((l) => new RegExp(CANARY_INPUTS_PATTERN).test(l));
-      const envText = `${envLines.join("\n")}\n`;
-      ctx.host.writePrivate(join(dir, "gateway-inputs.env"), envText);
-      for (const [path, want] of [[dir, 0o700], [join(dir, "gateway-inputs.env"), 0o600]] as const) {
-        if (ctx.host.mode(path) !== want) throw new OpError("SNAPSHOT_MODE", [v(path)]);
-      }
-      try {
-        origin = gatewayOriginFromEnv(envText);
-      } catch {
-        throw new OpError("LISTENER_MISMATCH", ["HOMESERVER_HOST/PORT är inte loopback eller Tailscale"]);
-      }
-      const ss = await ctx.host.run("ss", ["-ltnpH"], { root: true });
-      if (ss.code !== 0) throw new OpError("LISTENER_MISMATCH", ["ss kunde inte köras"]);
-      for (const [target, unit] of [[origin, "home-gateway.service"], ["http://127.0.0.1:8091", "llama-swap.service"]] as const) {
-        const pids = listenerPids(ss.stdout, target);
-        if (pids.length === 0) throw new OpError("LISTENER_MISMATCH", [`ingen lyssnare på ${v(target)}`]);
-        for (const pid of pids) {
-          const cg = pid > 0 ? await ctx.host.run("cat", [join(paths.proc, String(pid), "cgroup")], { root: true }) : null;
-          if (cg === null || cg.code !== 0 || !cg.stdout.includes(`/${unit}`)) {
-            throw new OpError("LISTENER_MISMATCH", [`${v(target)} tillhör inte ${v(unit)}`]);
-          }
-        }
-      }
-      out.push(`Gatewayens lyssnare: ${v(origin)} (home-gateway), llama-swap: 127.0.0.1:8091`);
-      return out;
+      origin = await snapshotGatewayInputs(ctx, paths, snapshotDir(ctx));
+      return [`Gatewayens lyssnare: ${v(origin)} (home-gateway), llama-swap: 127.0.0.1:8091`];
     },
 
     beforeStart(ctx) {

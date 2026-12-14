@@ -1,0 +1,248 @@
+import { readFileSync } from "node:fs";
+
+import { describe, expect, it } from "vitest";
+
+import { Engine, type Action } from "../src/homeserver/op/engine.js";
+import { createRosterProcedure, KEY_TTL_SECONDS, MAX_WINDOW_SECONDS, STOP_TIMEOUT_SECONDS } from "../src/homeserver/op/procedures/roster.js";
+import { listRuns } from "../src/homeserver/op/state.js";
+import type { CommandResult, RunOptions } from "../src/homeserver/op/host.js";
+import { CANARY, FakeM5, HOME, NODE, REPO, SHA } from "./op-fake-host.js";
+
+const CONFIG = readFileSync(new URL("../deploy/roster/current.json", import.meta.url), "utf8");
+const SPEC_PATH = JSON.parse(CONFIG).spec as string;
+const SPEC = readFileSync(new URL(`../${SPEC_PATH}`, import.meta.url), "utf8");
+const MODEL = "qwen4-35b-a3b-q8-swarm";
+
+/** The fake M5 with the roster runner's dry run and receipt. */
+class RosterM5 extends FakeM5 {
+  dryRun: Record<string, unknown> = {};
+  receipt: Record<string, unknown> = {};
+  chmods: string[][] = [];
+
+  constructor() {
+    super();
+    this.answer = "roster";
+    this.files.set(`${REPO}/deploy/roster/current.json`, { text: CONFIG, mode: 0o644 });
+    this.files.set(`${REPO}/${SPEC_PATH}`, { text: SPEC, mode: 0o644 });
+  }
+
+  override async run(command: string, args: readonly string[], options: RunOptions = {}): Promise<CommandResult> {
+    if (command === "chmod") {
+      if (options.root !== true || !this.sudo) return { code: 1, stdout: "", stderr: "not root" };
+      this.chmods.push([...args]);
+      return { code: 0, stdout: "", stderr: "" };
+    }
+    return super.run(command, args, options);
+  }
+
+  protected override systemdRun(args: readonly string[]): CommandResult {
+    if (!args.includes("--pipe")) return super.systemdRun(args);
+    const keyFile = this.keyFileFor(args);
+    const secret = keyFile === null ? undefined : this.keyFiles.get(keyFile);
+    const key = [...this.keys.values()].find((k) => k.secret === secret);
+    const status = key === undefined || key.status !== "active" ? 401 : key.scope === "admin" ? 200 : 403;
+    const report = {
+      dryRun: true,
+      backendRequests: 0,
+      gatewayRequests: 1,
+      ready: status === 200 && !this.windowActive,
+      problems: status === 200 ? [] : [`the key is not admin scope (HTTP ${status})`],
+      keyCheck: { httpStatus: status, admin: status === 200, windowActive: status === 200 ? this.windowActive : null, error: null },
+      ticket: "INFER-574",
+      action: "add",
+      model: MODEL,
+      ggufSha256Ok: true,
+      runtimeCommitOk: true,
+      rosterSize: 9,
+      gatewayOrigin: "http://127.0.0.1:8080",
+      runnerRelease: SHA,
+      protected: ["home-gateway.service", "cloudflared.service", "llama-swap.service"].map((unit) => ({ unit, activeState: "active" })),
+      usableGiB: 80.1,
+      oomKill: 0,
+      uid: args.includes("--uid=root") ? 0 : 1000,
+      ...this.dryRun,
+    };
+    return { code: report.ready ? 0 : 1, stdout: JSON.stringify(report, null, 2), stderr: `debug ${CANARY}\n` };
+  }
+
+  override completeRunner(unitName: string, options: { clean?: boolean; selfRevoke?: boolean } = {}): void {
+    const unit = this.units.get(unitName)!;
+    const clean = options.clean ?? true;
+    const outRoot = this.outRootOf(unit)!;
+    const alias = (unit.argv.find((a) => a.startsWith("Environment=ROSTER_KEY_ALIAS=")) ?? "").split("=")[2] ?? "";
+    if (clean) {
+      this.windowActive = false;
+      this.running = [{ model: "qwen3-30b-instruct", state: "ready" }];
+      if (options.selfRevoke !== false && this.keys.has(alias)) {
+        this.keys.get(alias)!.status = "revoked";
+        this.revokedBySelf = true;
+      }
+    }
+    const dir = `${outRoot}/2026-12-11T02-00-05-000Z`;
+    this.files.set(`${dir}/receipt.json`, {
+      text: JSON.stringify({
+        verdict: clean ? "GO" : "NO-GO",
+        startError: null,
+        promoteError: null,
+        closeError: clean ? null : "maintenance window retained until server expiry",
+        windowOpened: true,
+        windowClosed: clean,
+        promoted: true,
+        rolledBack: false,
+        recoveryNeeded: false,
+        restoreTarget: "qwen3-30b-instruct",
+        residency: [],
+        residencyRead: true,
+        anomaly: null,
+        attestationWritten: clean,
+        keySelfRevoked: clean && options.selfRevoke !== false,
+        ...this.receipt,
+      }),
+      mode: 0o600,
+    });
+    this.files.set(`${dir}/summary.md`, { text: `# Roster change ${MODEL} (INFER-574)\n\n- Result: **GO**\n${CANARY}\n`, mode: 0o600 });
+    unit.activeState = "inactive";
+    unit.subState = "dead";
+    unit.result = clean ? "success" : "exit-code";
+  }
+}
+
+function engine(host: FakeM5): Engine {
+  return new Engine(createRosterProcedure(), { host, repo: REPO, node: NODE, pollMs: 1_000, progressMs: 60_000 });
+}
+
+async function act(host: FakeM5, action: Action): Promise<number> {
+  return engine(host).dispatch(action);
+}
+
+function errorCode(host: FakeM5): string | null {
+  const line = [...host.out].reverse().find((l) => l.startsWith("FEL "));
+  return line === undefined ? null : line.slice(4).split(":")[0]!;
+}
+
+function finishOnWait(host: RosterM5, options: { clean?: boolean; selfRevoke?: boolean } = {}): void {
+  host.onSleep = () => {
+    for (const [name, unit] of host.units) {
+      if (unit.activeState === "active" && !name.endsWith("-dryrun.service")) host.completeRunner(name, options);
+    }
+  };
+}
+
+describe("op roster", () => {
+  it("runs start to verified finish as a root unit with one confirmation", async () => {
+    const host = new RosterM5();
+    finishOnWait(host);
+    expect(await act(host, "run")).toBe(0);
+    const [unitName, unit] = [...host.units.entries()].find(([n]) => !n.endsWith("-dryrun.service"))!;
+    expect(unitName).toBe("roster-20261211t020000z.service");
+    const argv = unit.argv;
+    expect(argv).toContain("--uid=root");
+    expect(argv).toContain("NoNewPrivileges=yes");
+    expect(argv).toContain("LoadCredential=maintenance-key:/run/m5-op/roster-20261211t020000z/maintenance-key");
+    expect(argv.join(" ")).not.toMatch(/M5_MAINTENANCE_KEY|hs_owner_/);
+    expect(argv).toContain(`Environment=ROSTER_GATEWAY_ENV=${HOME}/roster/gateway-inputs.env`);
+    expect(argv).toContain("Environment=ROSTER_KEY_ALIAS=op-roster-20261211t020000z-k1");
+    expect(argv.slice(argv.indexOf("scripts/roster-change.ts"))).toEqual([
+      "scripts/roster-change.ts", "--config", "deploy/roster/current.json",
+      "--window-end", "2026-12-11T02:30:00Z", "--out-root", `${HOME}/eval-runs/roster/roster-20261211t020000z`,
+    ]);
+    expect(argv).toContain("RuntimeMaxSec=1680");
+    expect(argv).toContain(`TimeoutStopSec=${STOP_TIMEOUT_SECONDS}`);
+    expect(KEY_TTL_SECONDS).toBeGreaterThan(MAX_WINDOW_SECONDS + STOP_TIMEOUT_SECONDS);
+    // The out-root exists as the operator's private directory before the root unit writes into it.
+    expect(host.mode(`${HOME}/eval-runs/roster/roster-20261211t020000z`)).toBe(0o700);
+    // Model file and runtime are made read-only for others (the attestation depends on it).
+    expect(host.chmods).toEqual([[
+      "go-w", "--",
+      "/home/magnus/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q8_0.gguf",
+      "/home/magnus/llama.cpp/releases/74e7f44650e264c311e777cd894e24f9847dc050/bin/llama-server",
+    ]]);
+    const text = host.out.join("\n");
+    expect(text).toContain("Resultat: GO");
+    expect(text).toContain("OK  llama-swap har samma laddade modell som före fönstret");
+    expect(text).toContain("Återladdad modell: qwen3-30b-instruct");
+    expect(host.activeKeys()).toEqual([]);
+    expect(host.activeUnits()).toEqual([]);
+    expect(host.windowActive).toBe(false);
+    expect(listRuns(host, "roster")[0]!.phase).toBe("finished");
+    expect(host.everythingVisible()).not.toContain("CANARY");
+  });
+
+  it("refuses a dry run that did not run as root", async () => {
+    const host = new RosterM5();
+    host.dryRun = { uid: 1000 };
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("DRY_RUN_FAILED");
+    expect(host.out.join("\n")).toContain("torrkörningen körde inte som root");
+  });
+
+  it("refuses a dry run for another model or action than the config", async () => {
+    const host = new RosterM5();
+    host.dryRun = { action: "replace" };
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("DRY_RUN_FAILED");
+    expect(host.out.join("\n")).toContain("modell eller åtgärd skiljer sig från configen");
+  });
+
+  it("refuses a runtime that does not report the pinned commit", async () => {
+    const host = new RosterM5();
+    host.dryRun = { runtimeCommitOk: false };
+    expect(await act(host, "run")).toBe(1);
+    expect(host.out.join("\n")).toContain("runtime-binären rapporterar inte rätt commit");
+  });
+
+  it("does not finish while residency is not restored, and abort cleans up", async () => {
+    const host = new RosterM5();
+    host.receipt = { residency: ["qwen3-30b-instruct was not restored"], verdict: "NO-GO" };
+    finishOnWait(host, { clean: false });
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("FINISH_NOT_VERIFIED");
+    expect(host.out.join("\n")).toContain("NEJ llama-swap har samma laddade modell som före fönstret");
+    expect(host.activeKeys()).toHaveLength(1);
+    expect(await act(host, "abort")).toBe(0);
+    expect(host.activeKeys()).toEqual([]);
+  });
+
+  it("does not finish when an interrupted promotion is left, and says so on abort", async () => {
+    const host = new RosterM5();
+    host.receipt = { recoveryNeeded: true, promoteError: "restart command exited 1", verdict: "NO-GO" };
+    finishOnWait(host, { clean: false });
+    expect(await act(host, "run")).toBe(1);
+    expect(host.out.join("\n")).toContain("NEJ ingen avbruten ändring");
+    host.out = [];
+    expect(await act(host, "abort")).toBe(0);
+    expect(host.out.join("\n")).toContain("En avbruten ändring finns kvar");
+  });
+
+  it("finishes a rolled-back change as verified but NO-GO", async () => {
+    const host = new RosterM5();
+    host.receipt = { promoted: false, rolledBack: true, promoteError: "warm-up HTTP 500", verdict: "NO-GO", attestationWritten: false };
+    finishOnWait(host);
+    expect(await act(host, "run")).toBe(0);
+    const text = host.out.join("\n");
+    expect(text).toContain("Resultat: NO-GO");
+    expect(text).toContain("återställd till förra configen");
+  });
+
+  it("refuses to start next to a running canary unit", async () => {
+    const host = new RosterM5();
+    const orig = host.run.bind(host);
+    host.run = async (command, args, options) => {
+      if (command === "systemctl" && args[0] === "list-units" && args[1] === "canary-*") {
+        return { code: 0, stdout: "canary-20261211t010000z.service loaded active running canary\n", stderr: "" };
+      }
+      return orig(command, args, options);
+    };
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("OTHER_CANARY_UNIT");
+    expect(host.sudoValidations).toBe(0);
+  });
+
+  it("stops at preflight when the spec still has an unresolved placeholder", async () => {
+    const host = new RosterM5();
+    host.files.set(`${REPO}/deploy/roster/current.json`, { text: CONFIG.replace('    "/operator-resolve/llama-runtime/": "/home/magnus/llama.cpp/"\n', "").replace('/models/",', '/models/"'), mode: 0o644 });
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("CONFIG_INVALID");
+    expect(host.sudoValidations).toBe(0);
+  });
+});

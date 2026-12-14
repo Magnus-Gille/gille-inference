@@ -211,9 +211,13 @@ tsx scripts/promote-manual.ts --key <model-key> --spec deploy/specs/<model-key>.
 same transaction; rolling back is the same command with the previous spec. Only that entry's block
 changes.
 
-**Blocked until `INFER-563`:** live (non-`--dry-run`) roster changes, including `--replace`,
-restart llama-swap without a verified drain and admission fence, so they must not be run until a
-reconciled procedure exists ([ADR-010](../docs/adr-010-m5-host-security-ownership.md), `AGENTS.md`). Dry runs remain allowed.
+**Live roster changes only through `npm run op -- roster` (INFER-607, reconciles `INFER-563`
+for roster changes):** a direct live (non-`--dry-run`) `promote-manual.ts` run, including
+`--replace`, restarts llama-swap without a verified drain and admission fence and stays blocked
+([ADR-010](../docs/adr-010-m5-host-security-ownership.md), `AGENTS.md`). The op procedure runs the
+same transaction inside an exclusive maintenance window held until the previous residency is
+restored; see [the roster change runbook](../docs/roster-change-runbook.md). Dry runs remain
+allowed.
 
 **Gufo runtime (INFER-545).** The llama-swap unit cannot run rootless containers (NoNewPrivileges,
 no subuid/subgid, `ProtectHome=tmpfs`, no `AF_NETLINK`), and the isolation drop-in must not be

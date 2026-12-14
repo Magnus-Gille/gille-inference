@@ -1,0 +1,126 @@
+import { readFileSync } from "node:fs";
+
+import { describe, expect, it } from "vitest";
+
+import {
+  attestationFor,
+  parseRosterConfig,
+  residencyMatches,
+  resolvedLlamaSpec,
+  resolveSpecText,
+  restoreTarget,
+  rosterFinishChecks,
+  rosterWindowTtlSeconds,
+  versionMatchesCommit,
+} from "../src/homeserver/roster-change.js";
+import { writableByOthers } from "../scripts/roster-change.js";
+
+const CONFIG_TEXT = readFileSync(new URL("../deploy/roster/current.json", import.meta.url), "utf8");
+const CONFIG = parseRosterConfig(CONFIG_TEXT);
+const SPEC_TEXT = readFileSync(new URL(`../${CONFIG.spec}`, import.meta.url), "utf8");
+const COMMIT = "74e7f44650e264c311e777cd894e24f9847dc050";
+
+describe("roster config", () => {
+  it("parses the reviewed current config", () => {
+    expect(CONFIG.action).toBe("add");
+    expect(CONFIG.windowSeconds).toBe(1800);
+    expect(CONFIG.runtimeCommit).toBe(COMMIT);
+  });
+
+  it("rejects unknown fields, bad actions, short commits and paths outside /home/magnus", () => {
+    const base = JSON.parse(CONFIG_TEXT) as Record<string, unknown>;
+    const bad = (patch: Record<string, unknown>): string => JSON.stringify({ ...base, ...patch });
+    expect(() => parseRosterConfig(bad({ extra: 1 }))).toThrow(/unknown field/);
+    expect(() => parseRosterConfig(bad({ action: "remove" }))).toThrow(/action/);
+    expect(() => parseRosterConfig(bad({ runtimeCommit: "74e7f446" }))).toThrow(/runtimeCommit/);
+    expect(() => parseRosterConfig(bad({ spec: "../etc/passwd.yaml" }))).toThrow(/spec/);
+    expect(() => parseRosterConfig(bad({ resolve: { "/operator-resolve/models/": "/etc/" } }))).toThrow(/resolve value/);
+    expect(() => parseRosterConfig(bad({ resolve: { "/operator-resolve/models/": "/home/magnus/../root/" } }))).toThrow(/resolve value/);
+    expect(() => parseRosterConfig(bad({ windowSeconds: 7200 }))).toThrow(/windowSeconds/);
+  });
+});
+
+describe("spec resolution", () => {
+  it("resolves every placeholder and renders a llama.cpp chat spec", () => {
+    const spec = resolvedLlamaSpec(SPEC_TEXT, CONFIG);
+    expect(spec.key).toBe("qwen4-35b-a3b-q8-swarm");
+    expect(spec.gguf).toBe("/home/magnus/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q8_0.gguf");
+    expect(spec.runtimeBin).toBe(`/home/magnus/llama.cpp/releases/${COMMIT}/bin/llama-server`);
+    expect(spec.reasoning).toBe("off");
+    expect(spec.ctk).toBe("f16");
+    expect(spec.mmproj).toBeNull();
+  });
+
+  it("refuses a placeholder that stays unresolved or a mapping the spec does not use", () => {
+    expect(() => resolveSpecText(SPEC_TEXT, { "/operator-resolve/models/": "/home/magnus/models/" })).toThrow(/unresolved/);
+    expect(() => resolveSpecText(SPEC_TEXT, { ...CONFIG.resolve, "/operator-resolve/other/": "/home/magnus/x/" })).toThrow(/not used/);
+  });
+
+  it("refuses a runtime that is not the release directory of the pinned commit", () => {
+    const other = { ...CONFIG, runtimeCommit: "0".repeat(40) };
+    expect(() => resolvedLlamaSpec(SPEC_TEXT, other)).toThrow(/runtimeCommit/);
+  });
+});
+
+describe("runtime and residency", () => {
+  it("matches llama-server --version against the full commit", () => {
+    expect(versionMatchesCommit("version: 1.1.0-dev (build 3287, commit 74e7f446)\nbuilt with cc", COMMIT)).toBe(true);
+    expect(versionMatchesCommit("version: 1 (build 1, commit 8086439a)", COMMIT)).toBe(false);
+    expect(versionMatchesCommit("no commit here", COMMIT)).toBe(false);
+  });
+
+  it("restores at most one ready model and refuses ambiguous residency", () => {
+    expect(restoreTarget([])).toEqual({ model: null });
+    expect(restoreTarget([{ model: "a", state: "ready" }, { model: "b", state: "stopping" }])).toEqual({ model: "a" });
+    expect(() => restoreTarget([{ model: "a", state: "ready" }, { model: "b", state: "ready" }])).toThrow(/ambiguous/);
+  });
+
+  it("accepts residency only when it is exactly the restore target, ready", () => {
+    expect(residencyMatches([{ model: "a", state: "ready" }], "a")).toEqual([]);
+    expect(residencyMatches([], null)).toEqual([]);
+    expect(residencyMatches([], "a")).toEqual(["a was not restored"]);
+    expect(residencyMatches([{ model: "a", state: "starting" }], "a")).toHaveLength(2);
+    expect(residencyMatches([{ model: "a", state: "ready" }, { model: "new", state: "ready" }], "a")).toEqual(["new is resident (ready)"]);
+  });
+
+  it("keeps work time inside the approved window", () => {
+    expect(rosterWindowTtlSeconds(0, 1800_000, 1800)).toBe(1620);
+    expect(rosterWindowTtlSeconds(0, 3600_000, 1800)).toBe(1620);
+    expect(() => rosterWindowTtlSeconds(0, 700_000, 1800)).toThrow(/10 minutes/);
+  });
+
+  it("flags group- or world-writable artifacts", () => {
+    expect(writableByOthers(0o100644)).toBe(false);
+    expect(writableByOthers(0o100664)).toBe(true);
+    expect(writableByOthers(0o100646)).toBe(true);
+  });
+});
+
+describe("attestation and finish", () => {
+  it("publishes the file name and hashes, never the path", () => {
+    const spec = resolvedLlamaSpec(SPEC_TEXT, CONFIG);
+    const a = attestationFor({ spec, config: CONFIG, specSha256: "a".repeat(64), at: new Date("2026-12-15T10:00:00Z") });
+    expect(a).toEqual({
+      schema: 1,
+      model: "qwen4-35b-a3b-q8-swarm",
+      ggufFile: "Qwen4-35B-A3B-Q8_0.gguf",
+      ggufSha256: CONFIG.ggufSha256,
+      runtimeCommit: COMMIT,
+      specSha256: "a".repeat(64),
+      ticket: "INFER-574",
+      attestedAt: "2026-12-15T10:00:00.000Z",
+    });
+    expect(JSON.stringify(a)).not.toContain("/home/");
+  });
+
+  it("fails closed on a missing or malformed receipt field", () => {
+    const good = { recoveryNeeded: false, windowOpened: true, windowClosed: true, closeError: null, residencyRead: true, residency: [], anomaly: null };
+    expect(rosterFinishChecks(good).every(([ok]) => ok)).toBe(true);
+    for (const key of Object.keys(good)) {
+      const broken = { ...good } as Record<string, unknown>;
+      delete broken[key];
+      if (key === "windowOpened") continue; // absent means "opened": the stricter checks apply
+      expect(rosterFinishChecks(broken).every(([ok]) => ok)).toBe(false);
+    }
+  });
+});

@@ -1,0 +1,33 @@
+# Qwen4-35B-A3B Q8_0, pinned for the agent-swarm experiments (INFER-574, from:agent-swarm).
+# GRANT-ONLY: this id must never be offered to ordinary keys. It is listed in
+# HOMESERVER_GRANT_ONLY_MODELS and reachable only by a key whose allow-list names it (INFER-574).
+# Why a second Qwen4 entry: the swarm's runs are only comparable when model, quantisation, runtime
+#   and serving flags are the same build every time. The customer entry qwen4-35b-a3b is Q4_K_M with
+#   Q8 KV and may be replaced; this one is frozen to the swarm's own measured setup.
+# Artifact: ggml-org/Qwen4-35B-A3B-GGUF, Qwen4-35B-A3B-Q8_0.gguf, 59,402,710,432 bytes,
+#   sha256 346e63634df663c8356105ced2f1df51d477f6327b7e5591fb293fca817d23b0 (checked on the M5
+#   2026-12-14 against the file the swarm used). Text only: no mmproj, no MTP sidecar.
+# Runtime: the production llama.cpp 74e7f44650e264c311e777cd894e24f9847dc050 (installed for
+#   qwen4-35b-a3b), the same build the swarm ran ("1.1.0-dev (build 3287, commit 74e7f446)").
+# Serving: the swarm's flags (--jinja, -fa on, --reasoning off, f16 KV) with the roster's single
+#   slot: the gateway serialises requests on the GPU, so the swarm's --parallel 4 buys nothing here.
+#   65,536 context covers the swarm's per-slot 36,864 with room to spare and bounds memory
+#   (Q8_0 weights ~55 GiB resident; the canary measured Q8_0 + MTP at 42.5 GiB GTT with 128K Q8 KV).
+#   Peak host memory must be measured on the first load and set in the gateway's model budget.
+# /operator-resolve/ paths are mapped to real directories by deploy/roster/current.json.
+key: qwen4-35b-a3b-q8-swarm
+api: chat
+gguf: /operator-resolve/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q8_0.gguf
+runtime_bin: /operator-resolve/llama-runtime/releases/74e7f44650e264c311e777cd894e24f9847dc050/bin/llama-server
+ctx: 65536
+ngl: 999
+ubatch: 512
+np: 1
+jinja: true
+fa: on
+reasoning_format: auto
+reasoning: off
+cache_ram_mib: 2048
+ctk: f16
+ctv: f16
+ttl: 1800

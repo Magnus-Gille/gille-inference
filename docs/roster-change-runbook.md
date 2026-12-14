@@ -1,0 +1,66 @@
+# Roster change runbook (`npm run op -- roster`)
+
+- **Tickets:** `INFER-607` (this procedure), `INFER-574` (first use: agent-swarm's pinned
+  Qwen4-35B-A3B Q8_0), `INFER-583` (LFM3-1.7B)
+- **Procedure:** [ADR-011](./adr-011-guided-operator-procedures.md); code in
+  `src/homeserver/op/procedures/roster.ts`, runner `scripts/roster-change.ts`, pure logic
+  `src/homeserver/roster-change.ts`; the transaction itself is `promoteTransactionally` in
+  `scripts/promote-manual.ts`
+- **Config:** `deploy/roster/current.json` (reviewed in a PR; one change at a time)
+
+## What it does
+
+Adds one llama.cpp chat entry to the llama-swap roster, or replaces one, without breaking the
+INFER-563 rule: llama-swap is restarted only inside a verified exclusive maintenance window that
+is held until the previous residency is restored. The owner runs one command on the M5, as
+`magnus`, from a clean checkout of merged `main`:
+
+```bash
+cd ~/repos/gille-inference && git checkout main && git pull --ff-only && npm ci
+npm run op -- roster run
+```
+
+The tool checks the checkout and the box, asks for the sudo password, and makes the model file and
+runtime read-only for group and others. It mints a short-lived admin key
+`op-roster-<run>-k<n>` (2 h) that nobody sees, and dry-runs the runner as root in the unit's exact
+environment. Then it asks the owner to type `roster`, starts the transient root unit and waits.
+When the unit has exited, it verifies the receipt, revokes the key and prints the result block for
+the ticket.
+
+Inside the unit the runner:
+
+1. Opens the exclusive maintenance window (config: 20–60 minutes; the TTL ends 2 minutes before
+   the approved end) and drains for at most 60 s.
+2. Refuses, without changing anything, unless at most one model was ready and `/running`
+   matches the window's evidence.
+3. Runs promote-manual's transaction under its lock and recovery record: backup → apply → read
+   back → `systemctl restart llama-swap` → listed → warm-up. Any failure restores the backup and
+   restarts the service.
+4. Unloads everything, reloads the model that was ready before (2-token request), and proves that
+   llama-swap's residency is exactly that model, ready.
+5. Checks oom_kill and the guarded units (home-gateway, cloudflared, claude-rc unchanged;
+   llama-swap active).
+6. Writes `/etc/gille-inference/attestations/<key>.json`. The file is root-owned 0644 and holds
+   the GGUF file name and sha256, the runtime commit, the spec sha256, the ticket and the time,
+   but never a path.
+7. Releases the window only when no recovery record is left, there is no host anomaly and
+   residency is proven. Otherwise the gateway keeps the fence until its TTL, and the owner looks at
+   the box first.
+8. Revokes its own key after a verified, released run.
+
+## When the result is not GO
+
+- **Rolled back:** the previous config is live again and the receipt says why. Fix the spec in a
+  PR and run again.
+- **Recovery record left (`promote.pending`):** the transaction was interrupted between backup and
+  verified rollback. Leave it to an agent, which follows `tsx scripts/promote-manual.ts --recover`
+  in `deploy/README.md`. Run nothing else on the GPU first.
+- **Residency not restored or host anomaly:** the window stays fenced until its TTL. Look at
+  `systemctl status llama-swap`, `journalctl -u <run>` and the receipt before anything else.
+
+## What it never does
+
+- It does not change the gateway configuration, model budgets, keys other than its own, or
+  any roster entry except the one in the config.
+- It never runs a native or Gufo spec, a LoRA spec, or a spec with an unresolved
+  `/operator-resolve/` path.
