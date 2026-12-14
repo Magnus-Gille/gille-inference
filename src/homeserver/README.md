@@ -1460,6 +1460,8 @@ HOMESERVER_SERVED_MODEL_IDENTITY=shadow       # off | shadow (default) | enforce
 HOMESERVER_HOST_SNAPSHOT_DIR=/var/lib/m5-observe   # INFER-594: where host_snapshot reads the observer's snapshot (docs/m5-observe.md)
 HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS=          # INFER-594: comma-separated OAuth grant ids (`oauth list`) that may call host_snapshot; empty = owner agent/admin keys only
 HOMESERVER_SYSTEMONE_MODELS=                  # comma-separated enabled decision-model IDs; empty disables /v1/systemone, but known Clef remains excluded from chat/delegation. Stage before roster entry; issue explicit guest grants only after live checks.
+HOMESERVER_GRANT_ONLY_MODELS=                 # INFER-574: comma-separated chat model IDs that only keys naming them in their own allow-list can list, auto-select, delegate to or call (others get 403 model_not_allowed). Set BEFORE the roster entry goes live.
+HOMESERVER_MODEL_ATTESTATION_DIR=/etc/gille-inference/attestations  # INFER-574/607: root-owned <model>.json written by `npm run op -- roster`; GET /v1/models adds `attestation` {gguf_file, gguf_sha256, runtime_commit, spec_sha256, attested_at} (no paths). "" disables.
 HOMESERVER_EMBEDDING_MODELS=                  # comma-separated enabled embedding IDs; empty disables /v1/embeddings. Known embedding IDs stay excluded from chat/delegation even while disabled.
 HOMESERVER_EMBEDDING_BASE_URL=                # required when embedding models are enabled; exact loopback http://127.0.0.1:<port>/v1 of the dedicated CPU sidecar
 HOMESERVER_POISON_CLEAR_COOLDOWN_MS=60000     # ≤1 recurrent-model unload per window (recovery-latency dial; see docs/m5-qwen3next-recurrent-degeneration-2026-06-24.md)
@@ -1557,3 +1559,20 @@ with `cage-transport-unavailable`. An exact idempotent retry may still recover i
 Guests and inference keys receive no release metadata. Gateway source SHA is embedded by
 `git archive`; development checkouts report unknown. Version compatibility does
 not establish inference readiness. See [gateway release advertisement](../../docs/gateway-api-contract.md#gateway-release-advertisement).
+
+### Grant-only models and attestations (INFER-574)
+
+Some roster entries exist for one project only, for example a build pinned for a project's
+experiments. Listing such an id in `HOMESERVER_GRANT_ONLY_MODELS` makes it invisible to every key
+that does not name it in its own model allow-list. For those keys it is not in `GET /v1/models`
+or `/models`, it is never picked when a request names no model, and it is never chosen by
+delegation or MCP `ask`/`model_status`. An explicit request returns `403 model_not_allowed`,
+the same answer as any allow-list refusal. Owner keys with an empty allow-list do not see it
+either; mint a scoped key that names it.
+
+After a verified roster change, `npm run op -- roster` (INFER-607) writes a root-owned attestation
+for the model. For a key that may see the model, `GET /v1/models` adds it to the model's entry as
+`attestation: {gguf_file, gguf_sha256, runtime_commit, spec_sha256, attested_at}`. It carries no
+host paths. A caller that must run against one exact build (file, quantisation, runtime) can
+compare these fields instead of probing the backend. A missing or malformed file means the entry
+has no `attestation` field.

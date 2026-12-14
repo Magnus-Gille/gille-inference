@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
 import { createServer, request as httpRequest, type Server, type IncomingMessage, type ServerResponse } from "node:http";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -797,6 +797,61 @@ describe("gateway spine — HTTP integration", () => {
     expect(JSON.parse(lastUpstreamBody)).toEqual({ model: "embeddinggemma-2",
       input: "A short document", encoding_format: "float" });
     expect(lookupKey(guest.plaintextKey)!.creditsUsed).toBe(3);
+  });
+
+  it("serves a grant-only model only to keys that name it, with its attestation (INFER-574)", async () => {
+    mockMode = "qwen-list";
+    const pinned = "qwen3-30b-instruct";
+    const dir = mkdtempSync(join(tmpdir(), "hs-attest-"));
+    writeFileSync(join(dir, `${pinned}.json`), JSON.stringify({
+      schema: 1, model: pinned, ggufFile: "Qwen3-30B-Q8_0.gguf", ggufSha256: "a".repeat(64),
+      runtimeCommit: "b".repeat(40), specSha256: "c".repeat(64), ticket: "INFER-574", attestedAt: "2026-12-15T10:00:00.000Z",
+    }));
+    const cfg = loadConfig();
+    const before = { grantOnly: cfg.grantOnlyModels, dir: cfg.modelAttestationDir };
+    cfg.grantOnlyModels = [pinned];
+    cfg.modelAttestationDir = dir;
+    try {
+      const open = mintKey({ alias: `grant-only-open-${randomUUID()}`, tier: "guest", creditLimit: 100000 }, DEFAULTS);
+      const owner = mintKey({ alias: `grant-only-owner-${randomUUID()}`, tier: "owner", scope: "admin" }, DEFAULTS);
+      const scoped = mintKey({ alias: `grant-only-scoped-${randomUUID()}`, tier: "guest", modelAllowList: [pinned], creditLimit: 100000 }, DEFAULTS);
+      const list = async (token: string, path: "/models" | "/v1/models") => {
+        const response = await fetch(url(path), { headers: { authorization: `Bearer ${token}` } });
+        expect(response.status).toBe(200);
+        const payload = await response.json() as { data?: Array<{ id: string; attestation?: unknown }>; models?: Array<{ key: string }> };
+        return path === "/models" ? payload.models!.map((m) => ({ id: m.key })) : payload.data!;
+      };
+      for (const path of ["/models", "/v1/models"] as const) {
+        expect((await list(open.plaintextKey, path)).map((m) => m.id)).not.toContain(pinned);
+        expect((await list(owner.plaintextKey, path)).map((m) => m.id)).not.toContain(pinned);
+        expect((await list(scoped.plaintextKey, path)).map((m) => m.id)).toContain(pinned);
+      }
+      const entry = (await list(scoped.plaintextKey, "/v1/models")).find((m) => m.id === pinned)!;
+      expect(entry.attestation).toEqual({ gguf_file: "Qwen3-30B-Q8_0.gguf", gguf_sha256: "a".repeat(64),
+        runtime_commit: "b".repeat(40), spec_sha256: "c".repeat(64), attested_at: "2026-12-15T10:00:00.000Z" });
+      expect(JSON.stringify(entry)).not.toContain(dir);
+
+      for (const token of [open.plaintextKey, owner.plaintextKey]) {
+        const refused = await chat(token, { model: pinned });
+        expect(refused.status).toBe(403);
+        expect(((await refused.json()) as { error: { code: string } }).error.code).toBe("model_not_allowed");
+      }
+      expect(upstreamInferenceRequestCount).toBe(0);
+
+      // A request that names no model never lands on the resident grant-only model.
+      const auto = await fetch(url("/v1/chat/completions"), { method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${open.plaintextKey}` },
+        body: JSON.stringify({ messages: [{ role: "user", content: "hi" }] }) });
+      expect(auto.status).toBe(200);
+      expect((JSON.parse(lastUpstreamBody) as { model: string }).model).toBe("m1");
+
+      const granted = await chat(scoped.plaintextKey, { model: pinned });
+      expect(granted.status).toBe(200);
+      expect((JSON.parse(lastUpstreamBody) as { model: string }).model).toBe(pinned);
+    } finally {
+      cfg.grantOnlyModels = before.grantOnly;
+      cfg.modelAttestationDir = before.dir;
+    }
   });
 
   it("hides embedding models from open guest discovery and when disabled", async () => {

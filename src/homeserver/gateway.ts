@@ -122,6 +122,7 @@ import { configuredDelegateModelIds, isComputeNodeId, orinEnabled, probeOrin, ru
 import { parseMultipart } from "./multipart.js";
 import { AudioUploadAdmission } from "./audio-upload-admission.js";
 import { parseImageRequest, isImageRequestError, IMAGE_MODEL_IDS } from "./image-request.js";
+import { autoExcludedModels, grantOnlyDenied, readAttestation } from "./grant-only-models.js";
 import { isSystemOneDecisionModel, parseSystemOneBody, SystemOneRequestError, SystemOneResponseError, systemOneTokenReservation,
   SYSTEMONE_MAX_BODY_BYTES,
   validateSystemOneResponse, type SystemOneRequest } from "./systemone-request.js";
@@ -1641,6 +1642,7 @@ function modelVisibleInDiscovery(modelId: string, cfg: HomeserverConfig, princip
   if (isEmbeddingModel(modelId)) {
     return cfg.embeddingModels.includes(modelId) && embeddingGranted(principal, modelId);
   }
+  if (grantOnlyDenied(modelId, cfg.grantOnlyModels, principal.modelAllowList)) return false;
   if (!isSystemOneDecisionModel(modelId, cfg.systemOneModels)) return true;
   return cfg.systemOneModels.includes(modelId) && systemOneGranted(principal, modelId);
 }
@@ -5983,11 +5985,12 @@ export async function handleRequest(
       const parsed = parseChatBody(raw);
       if (parsed.model === null && principal.modelAllowList.length === 0 &&
         cfg.backend === "llamaswap" && parsed.node !== "orin") {
-        let chatModel: string | undefined | null = await currentModel(undefined, cfg.systemOneModels);
+        // INFER-574: a grant-only model is never picked for a request that names no model.
+        let chatModel: string | undefined | null = await currentModel(undefined, autoExcludedModels(cfg));
         if (chatModel === null) {
           try {
             chatModel = (await listModels()).find((candidate) =>
-              !isSystemOneDecisionModel(candidate.key, cfg.systemOneModels) &&
+              !isSystemOneDecisionModel(candidate.key, autoExcludedModels(cfg)) &&
               !isEmbeddingModel(candidate.key))?.key;
           } catch {
             chatModel = null;
@@ -6071,6 +6074,16 @@ export async function handleRequest(
         sendError(res, makeError("model_temporarily_unavailable", {
           retryAfterSeconds: backoff.retry_after_seconds,
           backoff: { scope: "key_model", retry_after_seconds: backoff.retry_after_seconds, unavailable_until: backoff.unavailable_until },
+        }));
+        return;
+      }
+      // INFER-574: a grant-only model exists only for keys that name it; same answer as an
+      // allow-list refusal, before any credit, quota or admission work.
+      if (grantOnlyDenied(parsed.model, cfg.grantOnlyModels, principal.modelAllowList)) {
+        lctx.status = 403; lctx.outcome = "forbidden"; lctx.errorClass = "model_not_allowed"; lctx.admission = "n/a";
+        sendError(res, makeError("model_not_allowed", {
+          param: "model",
+          message: `Your API key is not permitted to use model '${parsed.model}'.`,
         }));
         return;
       }
@@ -6410,11 +6423,17 @@ export async function handleRequest(
             allow.length > 0 && !allow.includes(m.key)) return false;
         return modelVisibleInDiscovery(m.key, cfg, principal);
       });
-      const data = visible.map((m) => ({
-        id: m.key, object: "model", created: 0,
-        owned_by: cfg.systemOneModels.includes(m.key) ? "home-gateway-systemone" :
-          isEmbeddingModel(m.key) ? "home-gateway-embedding" : "home-gateway",
-      }));
+      const data: Array<Record<string, unknown>> = visible.map((m) => {
+        // INFER-574: the roster procedure's root-owned attestation (file name, hashes, runtime
+        // commit; never a path), so a caller can pin the exact build it runs against.
+        const attestation = readAttestation(cfg.modelAttestationDir ?? "", m.key);
+        return {
+          id: m.key, object: "model", created: 0,
+          owned_by: cfg.systemOneModels.includes(m.key) ? "home-gateway-systemone" :
+            isEmbeddingModel(m.key) ? "home-gateway-embedding" : "home-gateway",
+          ...(attestation === null ? {} : { attestation }),
+        };
+      });
       const embeddingModalities = embeddingGranted(principal, EMBEDDING_MODEL_ID)
         ? await embeddingSidecarInputModalities(cfg) : null;
       if (embeddingModalities !== null) {

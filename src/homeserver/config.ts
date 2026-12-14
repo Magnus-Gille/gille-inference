@@ -266,6 +266,16 @@ export interface HomeserverConfig {
   servedModelIdentity: ServedModelIdentityMode;
   /** Explicitly enabled decision-model IDs served through POST /v1/systemone. Empty disables it. */
   systemOneModels: string[];
+  /**
+   * `HOMESERVER_GRANT_ONLY_MODELS` (INFER-574): chat models reachable only by keys whose own model
+   * allow-list names them. Hidden from discovery, auto-selection and delegation for everyone else.
+   */
+  grantOnlyModels: string[];
+  /**
+   * `HOMESERVER_MODEL_ATTESTATION_DIR` (INFER-574): root-owned attestations written by the roster
+   * procedure, published in GET /v1/models. Default /etc/gille-inference/attestations; "" disables.
+   */
+  modelAttestationDir: string;
   /** Explicitly enabled embedding-model IDs served through POST /v1/embeddings. */
   embeddingModels: string[];
   /** Optional dedicated loopback embedding server's OpenAI-compatible /v1 base. */
@@ -837,6 +847,8 @@ export function loadConfig(): HomeserverConfig {
     servedModelAliases: parseServedModelAliases(envList(SERVED_MODEL_ALIASES_ENV)),
     servedModelIdentity: parseServedModelIdentityMode(process.env[SERVED_MODEL_IDENTITY_MODE_ENV]),
     systemOneModels: envList("HOMESERVER_SYSTEMONE_MODELS"),
+    grantOnlyModels: envList("HOMESERVER_GRANT_ONLY_MODELS"),
+    modelAttestationDir: process.env["HOMESERVER_MODEL_ATTESTATION_DIR"] ?? "/etc/gille-inference/attestations",
     embeddingModels,
     embeddingBaseUrl,
     embeddingMediaEnabled,

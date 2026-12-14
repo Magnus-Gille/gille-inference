@@ -1,0 +1,60 @@
+import { describe, expect, it } from "vitest";
+
+import { autoExcludedModels, grantOnlyDenied, parseAttestation, readAttestation, clearAttestationCacheForTests } from "../src/homeserver/grant-only-models.js";
+
+const GOOD = {
+  schema: 1, model: "qwen4-35b-a3b-q8-swarm", ggufFile: "Qwen4-35B-A3B-Q8_0.gguf", ggufSha256: "a".repeat(64),
+  runtimeCommit: "b".repeat(40), specSha256: "c".repeat(64), ticket: "INFER-574", attestedAt: "2026-12-15T10:00:00.000Z",
+};
+
+describe("grant-only models", () => {
+  it("denies only keys whose own allow-list does not name the model", () => {
+    expect(grantOnlyDenied("swarm", ["swarm"], [])).toBe(true);
+    expect(grantOnlyDenied("swarm", ["swarm"], ["m1"])).toBe(true);
+    expect(grantOnlyDenied("swarm", ["swarm"], ["swarm"])).toBe(false);
+    expect(grantOnlyDenied("m1", ["swarm"], [])).toBe(false);
+    expect(grantOnlyDenied(null, ["swarm"], [])).toBe(false);
+    expect(grantOnlyDenied("swarm", undefined, [])).toBe(false);
+  });
+
+  it("excludes decision and grant-only models from automatic choice", () => {
+    expect(autoExcludedModels({ systemOneModels: ["clef-flash"], grantOnlyModels: ["swarm"] })).toEqual(["clef-flash", "swarm"]);
+    expect(autoExcludedModels({ systemOneModels: [] })).toEqual([]);
+  });
+});
+
+describe("attestations", () => {
+  it("publishes exactly the schema, without ticket or path", () => {
+    expect(parseAttestation(JSON.stringify(GOOD), GOOD.model)).toEqual({
+      gguf_file: GOOD.ggufFile, gguf_sha256: GOOD.ggufSha256, runtime_commit: GOOD.runtimeCommit,
+      spec_sha256: GOOD.specSha256, attested_at: GOOD.attestedAt,
+    });
+  });
+
+  it("refuses a file for another model, a path as file name, or malformed hashes", () => {
+    expect(parseAttestation(JSON.stringify(GOOD), "other")).toBeNull();
+    expect(parseAttestation(JSON.stringify({ ...GOOD, ggufFile: "/home/magnus/models/x.gguf" }), GOOD.model)).toBeNull();
+    expect(parseAttestation(JSON.stringify({ ...GOOD, ggufFile: "../x.gguf" }), GOOD.model)).toBeNull();
+    expect(parseAttestation(JSON.stringify({ ...GOOD, ggufSha256: "A".repeat(64) }), GOOD.model)).toBeNull();
+    expect(parseAttestation(JSON.stringify({ ...GOOD, runtimeCommit: "74e7f446" }), GOOD.model)).toBeNull();
+    expect(parseAttestation(JSON.stringify({ ...GOOD, schema: 2 }), GOOD.model)).toBeNull();
+    expect(parseAttestation("not json", GOOD.model)).toBeNull();
+  });
+
+  it("reads per model id, never for an id that could escape the directory, and caches briefly", () => {
+    clearAttestationCacheForTests();
+    const reads: string[] = [];
+    const read = (p: string): string => { reads.push(p); return JSON.stringify(GOOD); };
+    let t = 0;
+    expect(readAttestation("/att", GOOD.model, () => t, read)).not.toBeNull();
+    expect(readAttestation("/att", GOOD.model, () => t, read)).not.toBeNull();
+    expect(reads).toEqual([`/att/${GOOD.model}.json`]);
+    t = 31_000;
+    readAttestation("/att", GOOD.model, () => t, read);
+    expect(reads).toHaveLength(2);
+    expect(readAttestation("/att", "../etc/passwd", () => t, read)).toBeNull();
+    expect(readAttestation("", GOOD.model, () => t, read)).toBeNull();
+    expect(readAttestation("/att", "missing", () => t, () => { throw new Error("ENOENT"); })).toBeNull();
+    expect(reads).toHaveLength(2);
+  });
+});
