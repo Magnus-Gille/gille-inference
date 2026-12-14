@@ -75,9 +75,18 @@ def _mixed(t):
     return re.search(r"[0-9]", t) is not None and re.search(r"[A-Za-z]", t) is not None
 
 
+def _token_like(t):
+    """Random-looking: several digits and letters, or mixed case with digits. Words with a version
+    digit (embeddinggemma2, multimodal) are not."""
+    digits = sum(c.isdigit() for c in t)
+    letters = sum(c.isalpha() for c in t)
+    mixed_case = any(c.isupper() for c in t) and any(c.islower() for c in t)
+    return (digits >= 3 and letters >= 3) or (digits >= 2 and mixed_case)
+
+
 def _opaque(run):
     run = run[:4096]
-    if any(_mixed(m.group(0)) for m in LONG_STRETCH.finditer(run)):
+    if any(_token_like(m.group(0)) for m in LONG_STRETCH.finditer(run)):
         return True
     if len(run) < 32:
         return False
@@ -89,15 +98,23 @@ def _opaque(run):
     for i in range(len(parts)):  # windows of up to four parts: linear in the run
         for k in range(i, min(i + 4, len(parts))):
             w = run[starts[i]:starts[k] + len(parts[k])]
-            if len(w) >= 32 and _mixed(w) and ALNUM_STRETCH.search(w):
+            if len(w) >= 32 and _token_like(w) and any(_token_like(m.group(0)) for m in ALNUM_STRETCH.finditer(w)):
                 return True
     return False
 
 
 URL_SECRET_PARAM = re.compile(r"[?&](?:[a-z_]{0,32}key|[a-z_]{0,32}token|secret|password|auth|sig)=", re.I)
 # An auth scheme followed by a credential-shaped value (prose such as "count token usage" is not).
-BEARER = re.compile(r"(?:^|[\s:;\"'])(?:bearer\s+[A-Za-z0-9._+/=-]{8,}|basic\s+[A-Za-z0-9+/]{12,}={0,2}(?![A-Za-z0-9+/=])"
-                    r"|token\s+[A-Za-z0-9._+/=-]{16,})", re.I)
+BEARER = re.compile(r"(?:^|[\s:;\"'])(?:bearer|basic|token)\s+([A-Za-z0-9._+/=-]{8,})", re.I)
+
+
+def _has_auth_value(tok):
+    """An auth scheme followed by a value that is not a plain word ("basic authentication")."""
+    for m in BEARER.finditer(tok[:MAX_SCAN_CHARS]):
+        v = m.group(1)
+        if not (v.isalpha() and (v.islower() or v.isupper() or v[:1].isupper() and v[1:].islower())):
+            return True
+    return False
 SCHEME_TAIL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,31}$")
 USERINFO_HEAD = re.compile(r"[^/@\s]{0,256}@")
 
@@ -182,7 +199,7 @@ def token_is_secret(tok):
         return True
     if ("?" in tok or "&" in tok) and URL_SECRET_PARAM.search(tok):
         return True
-    if BEARER.search(tok):
+    if _has_auth_value(tok):
         return True
     return any(x and _looks_secret(x) for x in re.split(r"[\s:,;=/]", tok))
 
@@ -374,21 +391,24 @@ def proc_info(ctx, pid, clk_tck, boot_time, page_kib, uid_names):
     uid = int(fields.get("Uid", "0").split()[0])
     rss_kib = int(fields.get("VmRSS", "0 kB").split()[0])
     swap_kib = int(fields.get("VmSwap", "0 kB").split()[0])
-    cg = (read(d + "/cgroup") or "").strip().splitlines()
+    # A file that vanished means the process exited mid-scan (an empty file is still a string):
+    # skip it rather than report a dying service process as an unsupervised one.
+    cg_text, stat_text, raw = read(d + "/cgroup"), read(d + "/stat"), read(d + "/cmdline", CMDLINE_LIMIT)
+    if cg_text is None or stat_text is None or raw is None:
+        return None
+    cg = cg_text.strip().splitlines()
     cgpath = ""
     for line in cg:
         if line.startswith("0::"):
             cgpath = line[3:]
     cgpath = label(cgpath, 300, path=True) if cgpath else ""
     unit, parts = unit_of(cgpath)
-    stat = read(d + "/stat") or ""
     start = None
-    rp = stat.rfind(")")
+    rp = stat_text.rfind(")")
     if rp > 0:
-        rest = stat[rp + 2:].split()
+        rest = stat_text[rp + 2:].split()
         if len(rest) > 19:
             start = int(boot_time + int(rest[19]) / clk_tck)
-    raw = read(d + "/cmdline", CMDLINE_LIMIT) or ""
     # Drop only the terminating NUL: empty operands (--prompt '') keep their positions.
     argv = raw[:-1].split("\0") if raw.endswith("\0") else (raw.split("\0") if raw else [])
     argv_truncated = len(raw.encode("utf-8", "replace")) >= CMDLINE_LIMIT

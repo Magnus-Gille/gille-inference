@@ -388,6 +388,32 @@ describe("m5-observe collector", () => {
     expect(show.status).toBe(1);
   });
 
+  it("round 10: real unit names stay, auth values counted, prose ignored, fd cap, vanished processes", () => {
+    const TS = ["tskey", "auth", "kAbCdEf1CNTRL-0123456789abcdef"].join("-");
+    const AIZA = ["AIza", "SyA1b2C3d4E5f6G7h8I9j0KlMnOpQrStUvW"].join("");
+    const SK1 = "1" + SECRET;
+    const B64 = Buffer.from("user:pa55word-xyz").toString("base64");
+    put("/etc/m5-observe/policy.json", JSON.stringify({ supervised_units: ["gille-*.service"] }));
+    proc({ pid: 1201, uid: 994, comm: "llama-server", argv: ["llama-server"], rssKiB: 2 * 1024 * 1024, cgroup: "/system.slice/gille-embeddinggemma2-multimodal.service" });
+    proc({ pid: 1202, uid: 1000, comm: "curl", argv: ["curl", "-x", `Authorization: Bearer ${SECRET.slice(3)}`, `Basic ${B64}`, TS, AIZA, SK1], rssKiB: 300 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    proc({ pid: 1203, uid: 1000, comm: "claude", argv: ["claude", "-p", "explain basic authentication and bearer authentication"], rssKiB: 300 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    proc({ pid: 1204, uid: 1000, comm: "python3", argv: ["python3", "g.py"], rssKiB: 300 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    for (let i = 0; i < 260; i++) symlinkSync("/dev/dri/renderD128", join(root, "proc/1204/fd", String(100 + i)));
+    // Exited mid-scan: status is still there, cgroup/stat are gone.
+    proc({ pid: 1205, uid: 994, comm: "llama-server", argv: ["llama-server"], rssKiB: 4 * 1024 * 1024, cgroup: "/system.slice/llama-swap.service" });
+    rmSync(join(root, "proc/1205/cgroup"));
+    rmSync(join(root, "proc/1205/stat"), { force: true });
+    const snap = collect();
+    const byPid = Object.fromEntries(snap.processes.map((p: any) => [p.pid, p]));
+    expect(byPid[1201]).toMatchObject({ unit: "gille-embeddinggemma2-multimodal.service", supervised: true });
+    expect(byPid[1202].argv_secrets).toBeGreaterThanOrEqual(5);
+    expect(byPid[1203].argv_secrets).toBe(0);
+    for (const t of [TS, AIZA, SECRET, B64]) expect(allOutput()).not.toContain(t);
+    expect(snap.alerts.some((a: any) => a.key === "fd-scan-capped")).toBe(true);
+    expect(byPid[1205]).toBeUndefined();
+    expect(snap.alerts.some((a: any) => String(a.key).includes(":1205:"))).toBe(false);
+  });
+
   it("round 8: the shipped policy passes --check-policy; byte-sized GPU buffers are not KiB", () => {
     const r = spawnSync("python3", ["-I", COLLECT, "--root", root, "--check-policy"], { encoding: "utf8" });
     expect(r.status).toBe(0); // no policy file: defaults
