@@ -39,6 +39,8 @@ export const CANARY_LIMITS = {
   minDiskFreeBytes: 30 * 1000 ** 3,
   /** The window may never be longer than the 90 minutes of the INFER-583 envelope. */
   maxWindowSeconds: 5400,
+  /** Shortest window that still leaves 20 min of work after drain, end margin and cleanup. */
+  minWindowSeconds: 2400,
   /** Port range reserved for transient canary servers (5920 was qwen4, 5921 LFM3). */
   minPort: 5920,
   maxPort: 5929,
@@ -50,23 +52,27 @@ const LABEL = /^[a-z0-9][a-z0-9-]{0,15}$/;
 const MODEL = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const ABS_PATH = /^\/home\/magnus\/[A-Za-z0-9._/-]{1,200}$/;
 
-/** Flags the runner sets itself; a config that tries to set them is refused. */
-const SERVER_RESERVED = new Set([
-  "-m", "--model", "--host", "--port", "--alias", "-a", "--api-key", "--api-key-file", "--path",
-  "--webui", "--no-webui", "-hf", "--hf-repo", "-mu", "--model-url", "--ssl-key-file", "--ssl-cert-file",
-  "--log-file", "--slot-save-path", "--props", "--metrics", "--lora", "--mmproj", "-md", "--model-draft",
+/**
+ * Flags a config may set (allow-list). Everything the runner sets itself (model, host, port, alias,
+ * base URL, output paths, keys) is absent, and Python's argparse prefix abbreviations of reserved
+ * flags (`--base` for `--base-url`) are refused because only exact allowed flags pass.
+ */
+const SERVER_FLAGS = new Set(["-c", "-ngl", "-ub", "-b", "-np", "--jinja", "-fa", "-ctk", "-ctv", "--cache-ram", "-t", "--no-mmap"]);
+const SUITE_FLAGS = new Set([
+  "--only", "--long-k", "--long-tolerance", "--thinking-control", "--suite-deadline", "--speed-prompts",
+  "--speed-reps", "--max-tokens", "--timeout", "--request-deadline",
 ]);
-const SUITE_RESERVED = new Set(["--base-url", "--model", "--out-dir", "--accept-model", "--creative-out"]);
 
 function fail(message: string): never {
   throw new Error(`canary config: ${message}`);
 }
 
-function stringArray(value: unknown, what: string, reserved: Set<string>): string[] {
+/** Every token that starts with "-" must be an allowed flag; values may not start with "-". */
+function stringArray(value: unknown, what: string, allowed: Set<string>): string[] {
   if (!Array.isArray(value) || value.length > 40) fail(`${what} must be an array of at most 40 strings`);
   return value.map((a) => {
     if (typeof a !== "string" || !ARG.test(a)) fail(`${what} has an unsafe argument`);
-    if (reserved.has(a) || reserved.has(a.split("=")[0]!)) fail(`${what} may not set ${a}`);
+    if (a.startsWith("-") && !allowed.has(a)) fail(`${what} may not set ${a}`);
     return a;
   });
 }
@@ -92,8 +98,8 @@ export function parseCanaryConfig(text: string): CanaryConfig {
   if (typeof port !== "number" || !Number.isInteger(port) || port < CANARY_LIMITS.minPort || port > CANARY_LIMITS.maxPort) {
     fail(`port must be ${CANARY_LIMITS.minPort}–${CANARY_LIMITS.maxPort}`);
   }
-  if (typeof windowSeconds !== "number" || !Number.isInteger(windowSeconds) || windowSeconds < 1800 || windowSeconds > CANARY_LIMITS.maxWindowSeconds) {
-    fail(`windowSeconds must be 1800–${CANARY_LIMITS.maxWindowSeconds}`);
+  if (typeof windowSeconds !== "number" || !Number.isInteger(windowSeconds) || windowSeconds < CANARY_LIMITS.minWindowSeconds || windowSeconds > CANARY_LIMITS.maxWindowSeconds) {
+    fail(`windowSeconds must be ${CANARY_LIMITS.minWindowSeconds}–${CANARY_LIMITS.maxWindowSeconds}`);
   }
   if (!Array.isArray(arms) || arms.length === 0 || arms.length > 4) fail("arms must hold 1–4 arms");
   const labels = new Set<string>();
@@ -113,8 +119,8 @@ export function parseCanaryConfig(text: string): CanaryConfig {
       label: arm["label"],
       required: arm["required"],
       minChildSecondsLeft: left,
-      serverArgs: stringArray(arm["serverArgs"], `arm ${i} serverArgs`, SERVER_RESERVED),
-      suiteArgs: stringArray(arm["suiteArgs"], `arm ${i} suiteArgs`, SUITE_RESERVED),
+      serverArgs: stringArray(arm["serverArgs"], `arm ${i} serverArgs`, SERVER_FLAGS),
+      suiteArgs: stringArray(arm["suiteArgs"], `arm ${i} suiteArgs`, SUITE_FLAGS),
       toolcallTrials: trials,
     };
   });
@@ -201,6 +207,11 @@ export function guardViolation(
   return null;
 }
 
+/** Stop reasons that keep the window fenced until its TTL and need the owner (AGENTS.md envelope rule). */
+export function isHostAnomaly(reason: string | null): boolean {
+  return reason !== null && /^(oom_kill |.+\.service (changed|is no longer visible))/.test(reason);
+}
+
 // ─── Residency ───────────────────────────────────────────────────────────────────────────
 
 /**
@@ -266,10 +277,15 @@ export function readSuiteResults(text: string | null): { passed: number; total: 
   }
 }
 
-/** The toolcall gate's summarize output → its verdict word, nothing else. */
-export function toolcallVerdict(stdout: string): string | null {
+/**
+ * The toolcall gate's verdict from `summarize`. QUALIFIED counts only with exit code 0: the gate
+ * exits 2 when its evidence file has corrupt or invalid lines even if the table says QUALIFIED.
+ */
+export function toolcallVerdict(stdout: string, exitCode: number): string {
   const m = /\b(NOT_QUALIFIED|QUALIFIED|INCOMPLETE)\b/.exec(stdout);
-  return m === null ? null : m[1]!;
+  const word = m === null ? null : m[1]!;
+  if (word === "QUALIFIED") return exitCode === 0 ? "QUALIFIED" : "INCOMPLETE";
+  return word ?? "INCOMPLETE";
 }
 
 function gib(bytes: number | null): string {

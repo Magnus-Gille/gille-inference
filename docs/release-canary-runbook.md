@@ -21,8 +21,8 @@ key `op-canary-<run>-k<n>` (2.5 h) that nobody sees, dry-runs the runner in the 
 identity, and asks the owner to type `canary`. It then starts the transient system unit and waits
 in the same terminal. When the unit has exited it verifies the receipt, asks for sudo once more,
 revokes the key and prints the result block for the ticket. Closing the terminal does not stop
-the run; `npm run op -- canary finish` picks it up later. `npm run op -- canary abort` stops and
-cleans up from any state.
+the run; `npm run op -- canary finish` picks it up later. The wait holds no lock, so
+`npm run op -- canary stop` or `abort` work from a second terminal meanwhile.
 
 Inside the unit the runner:
 
@@ -38,9 +38,14 @@ Inside the unit the runner:
    restart count, or < 30 GB free disk.
 4. Reads llama-swap `GET /running` and requires that nothing new became resident (models may only
    have left through their TTL).
-5. Releases the window only when every server it started is proven stopped; otherwise the server
-   keeps the fence until its TTL.
-6. Revokes its own key once the end state is verified, and writes `receipt.json`, `summary.md`,
+5. Releases the window only when every server it started is proven stopped, llama-swap residency
+   was read and gained nothing, and no host anomaly fired (a new OOM kill or a protected unit
+   change). Otherwise the gateway keeps the fence until its TTL, `finish` reports NOT verified and
+   keeps the key, and the owner looks at the box before `abort` (envelope rule in `AGENTS.md`).
+   A memory or disk floor stop ends the arms but still releases the window: the verdict is NO-GO.
+6. Asks the gateway at the end whether any window is still active, whatever happened before
+   (an open that timed out after the gateway committed it shows up here).
+7. Revokes its own key once the end state is verified, and writes `receipt.json`, `summary.md`,
    `samples.jsonl` and per-arm logs under `~/eval-runs/canary/<run>/<timestamp>/` (0700/0600).
 
 It never loads or unloads a model in llama-swap, and never changes the roster, the gateway
@@ -58,8 +63,9 @@ answers stay on the box.
 
 Change `deploy/canary/current.json` in a PR: model id, GGUF path and sha256, runtime binary, port
 (5920–5929), window (≤ 5400 s) and arms. The parser refuses flags the runner sets itself
-(`--host`, `--port`, `--alias`, `-m`, API keys, …), shell metacharacters and paths outside
-`/home/magnus`.
+(`--host`, `--port`, `--alias`, `-m`, API keys, …) by allowing only a fixed list of server and
+suite flags (so an argparse abbreviation such as `--base` cannot slip through), shell
+metacharacters, paths outside `/home/magnus` and windows shorter than 40 minutes.
 
 ## Host guard (INFER-595)
 

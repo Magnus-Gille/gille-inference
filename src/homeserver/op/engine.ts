@@ -53,6 +53,8 @@ export class Engine {
   readonly keys: KeyBroker;
   private readonly pollMs: number;
   private readonly progressMs: number;
+  /** Set when this process started the unit (for `finishAfterStart`). */
+  private startedNow = false;
 
   constructor(
     private readonly proc: Procedure,
@@ -94,10 +96,19 @@ export class Engine {
     try {
       switch (action) {
         case "plan": await this.plan(); break;
-        case "run": await this.locked(() => this.run()); break;
+        case "run":
+          await this.locked(() => this.run());
+          // The wait runs without the lock, so stop and abort stay available from another terminal.
+          if (this.proc.finishAfterStart === true && this.startedNow) {
+            this.say("");
+            this.say("Verktyget väntar nu tills körningen är klar och avslutar sedan själv (samma som finish).");
+            this.say(`Du kan stänga terminalen; körningen fortsätter. Kör då senare:  npm run op -- ${this.proc.name} finish`);
+            await this.finish();
+          }
+          break;
         case "status": await this.status(); break;
         case "stop": await this.locked(() => this.stop()); break;
-        case "finish": await this.locked(() => this.finish()); break;
+        case "finish": await this.finish(); break;
         case "abort": await this.locked(() => this.abort()); break;
       }
       return 0;
@@ -204,12 +215,6 @@ export class Engine {
       await this.dryRun(ctx);
       await this.confirmAndStart(ctx);
     });
-    if (this.proc.finishAfterStart === true) {
-      this.say("");
-      this.say(`Verktyget väntar nu tills körningen är klar och avslutar sedan själv (samma som finish).`);
-      this.say(`Du kan stänga terminalen; körningen fortsätter. Kör då senare:  npm run op -- ${this.proc.name} finish`);
-      await this.finishRun(state);
-    }
   }
 
   /** Reuse the run's key only when alias, file and lifetime all hold; otherwise revoke and re-mint. */
@@ -293,6 +298,7 @@ export class Engine {
     state.phase = "started";
     state.startedAt = new Date(this.host.now()).toISOString();
     saveState(this.host, state);
+    this.startedNow = true;
     this.journal.event("started", { unit: spec.name });
     this.say(`Startad: ${v(spec.name)}.service (${v(swedishTime(state.startedAt))}).`);
     if (this.proc.finishAfterStart !== true) {
@@ -386,14 +392,23 @@ export class Engine {
       this.say(`Inget har startats i ${v(state.runId)}. Kör run för att starta, eller abort för att städa.`);
       throw new OpError("NO_RUN");
     }
-    await this.finishRun(state);
+    const name = `${state.runId}.service`;
+    this.say(`${this.proc.title}: väntar på att ${v(name)} avslutas ...`);
+    // Waiting takes no lock: `stop` and `abort` must work meanwhile. Verification and revocation
+    // take it, and re-read the run so an abort in between is respected.
+    await this.waitForExit(name);
+    await this.locked(async () => {
+      const current = openRun(this.host, this.proc.name);
+      if (current === null || current.runId !== state.runId) throw new OpError("NO_RUN");
+      this.attach(current);
+      const unit = await showUnit(this.host, name);
+      if (unit.exists && ["active", "activating", "deactivating", "reloading"].includes(unit.activeState)) throw new OpError("UNIT_STILL_RUNNING");
+      await this.finishRun(current);
+    });
   }
 
   private async finishRun(state: RunState): Promise<void> {
     const ctx = this.context(state);
-    const name = `${state.runId}.service`;
-    this.say(`${this.proc.title}: väntar på att ${v(name)} avslutas ...`);
-    await this.waitForExit(name);
     this.say("Enheten har avslutats. Verifierar sluttillståndet:");
     const report = await this.proc.verifyFinish(ctx);
     for (const line of report.lines) this.say(`  ${line}`);

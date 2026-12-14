@@ -10,6 +10,7 @@ import {
   armPassed,
   canaryVerdict,
   guardViolation,
+  isHostAnomaly,
   parseCanaryConfig,
   readSuiteResults,
   renderCanarySummary,
@@ -49,6 +50,10 @@ describe("canary config", () => {
     ["a reserved server flag", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--host", "0.0.0.0"]; }],
     ["a reserved flag with =", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--port=8091"]; }],
     ["an api key flag", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--api-key-file", "/x"]; }],
+    ["an argparse abbreviation of --base-url", (c: Record<string, unknown>) => { arms(c)[0]!["suiteArgs"] = ["--base", "http://127.0.0.1:8091"]; }],
+    ["an argparse abbreviation of --creative-out", (c: Record<string, unknown>) => { arms(c)[0]!["suiteArgs"] = ["--creative", "/home/magnus/x.html"]; }],
+    ["an unknown server flag", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--rpc", "10.0.0.1:50052"]; }],
+    ["a window too short for cleanup", (c: Record<string, unknown>) => { c["windowSeconds"] = 1800; }],
     ["a suite base-url override", (c: Record<string, unknown>) => { arms(c)[0]!["suiteArgs"] = ["--base-url", "http://127.0.0.1:8080"]; }],
     ["a shell metacharacter", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["-c", "1;rm"]; }],
     ["a GGUF outside /home/magnus", (c: Record<string, unknown>) => { c["gguf"] = "/etc/passwd"; }],
@@ -127,10 +132,19 @@ describe("canary verdict", () => {
     expect(readSuiteResults(null)).toBeNull();
   });
 
-  it("reads the tool-call verdict word", () => {
-    expect(toolcallVerdict("label x: NOT_QUALIFIED (2 reasons)")).toBe("NOT_QUALIFIED");
-    expect(toolcallVerdict("label x: QUALIFIED")).toBe("QUALIFIED");
-    expect(toolcallVerdict("")).toBeNull();
+  it("reads the tool-call verdict word and trusts QUALIFIED only with exit 0", () => {
+    expect(toolcallVerdict("label x: NOT_QUALIFIED (2 reasons)", 2)).toBe("NOT_QUALIFIED");
+    expect(toolcallVerdict("label x: QUALIFIED", 0)).toBe("QUALIFIED");
+    expect(toolcallVerdict("label x: QUALIFIED\nwarning: 3 corrupt lines", 2)).toBe("INCOMPLETE");
+    expect(toolcallVerdict("", 0)).toBe("INCOMPLETE");
+  });
+
+  it("treats only OOM kills and protected unit changes as host anomalies", () => {
+    expect(isHostAnomaly("oom_kill rose from 4 to 5")).toBe(true);
+    expect(isHostAnomaly("llama-swap.service changed (active/1/0 → active/2/0)")).toBe(true);
+    expect(isHostAnomaly("home-gateway.service is no longer visible")).toBe(true);
+    expect(isHostAnomaly("usable memory 7.9 GiB is below 8 GiB")).toBe(false);
+    expect(isHostAnomaly(null)).toBe(false);
   });
 
   it("flags residency that appeared during the window, not models that left", () => {
@@ -219,4 +233,18 @@ describe("canary arm against a stand-in server", () => {
     expect(result.serverStopped).toBe(true);
     expect(await portClosed(5928)).toBe(true);
   }, 60_000);
+
+  it("never starts a server for an arm whose signal is already aborted", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-preabort-"));
+    const config = { ...parseCanaryConfig(TEXT), runtimeBin: join(dir, "does-not-exist"), gguf: join(dir, "x.gguf"), port: 5927 };
+    const stop = new AbortController();
+    stop.abort(new Error("oom_kill rose"));
+    const result = await runArm(
+      { config, configSha256: "x", gatewayOrigin: "http://127.0.0.1:8080", gpuPci: null, runnerRelease: null, repo: process.cwd() },
+      config.arms[0]!, dir, boundFetch(["http://127.0.0.1:5927"]), stop.signal, { peakGtt: null, minUsable: null }, new Set(),
+    );
+    expect(result.error).toBe("stopped");
+    expect(result.serverReady).toBe(false);
+    expect(existsSync(join(dir, "f16", "server.log"))).toBe(false);
+  });
 });

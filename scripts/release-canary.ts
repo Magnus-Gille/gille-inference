@@ -56,6 +56,7 @@ import {
   canaryVerdict,
   guardViolation,
   parseCanaryConfig,
+  isHostAnomaly,
   readSuiteResults,
   renderCanarySummary,
   residencyProblems,
@@ -235,6 +236,11 @@ async function staticProblems(inputs: Inputs, outRoot: string): Promise<{ proble
     if (!existsSync(p)) problems.push(`${p} is missing`);
   }
   if (!(await portClosed(config.port))) problems.push(`port ${config.port} is already in use`);
+  try {
+    windowTtlSeconds(0, config.windowSeconds * 1000, config.windowSeconds);
+  } catch {
+    problems.push("the config window is too short for drain, work and cleanup");
+  }
   const units = await readUnits();
   for (const u of units) if ((REQUIRED_UNITS as readonly string[]).includes(u.unit) && u.activeState !== "active") problems.push(`${u.unit} is ${u.activeState}`);
   const sample = await readSample(inputs.gpuPci);
@@ -297,19 +303,30 @@ function killGroup(proc: Proc, signal: NodeJS.Signals): void {
   } catch { /* already gone */ }
 }
 
-/** SIGTERM the process group, SIGKILL after the grace; resolves once it has exited. */
+/** Resolves when the process exited, or after `ms` (then `proc.done` stays false). */
+function exitedWithin(proc: Proc, ms: number): Promise<void> {
+  return Promise.race([proc.exited.then(() => undefined), new Promise<void>((r) => setTimeout(r, ms).unref())]);
+}
+
+/**
+ * SIGTERM the process group, SIGKILL after the grace. Bounded: a process that is not reaped within
+ * 10 s of SIGKILL (D state) is left with `done` false, so the caller keeps the window fenced and
+ * still writes its receipt.
+ */
 async function stopProc(proc: Proc, graceMs: number): Promise<void> {
   if (proc.done) return;
   killGroup(proc, "SIGTERM");
-  const timer = new Promise<"timeout">((r) => setTimeout(() => r("timeout"), graceMs).unref());
-  if ((await Promise.race([proc.exited, timer])) === "timeout") {
+  await exitedWithin(proc, graceMs);
+  if (!proc.done) {
     killGroup(proc, "SIGKILL");
-    await proc.exited;
+    await exitedWithin(proc, 10_000);
   }
 }
 
 /** Run a child to completion; abort kills its group. */
 async function runToEnd(argv: string[], logPath: string, signal: AbortSignal): Promise<number> {
+  // An already-aborted signal never fires "abort" again: never spawn after a stop.
+  if (signal.aborted) return 130;
   const proc = start(argv, logPath);
   const onAbort = (): void => { void stopProc(proc, 10_000); };
   signal.addEventListener("abort", onAbort, { once: true });
@@ -343,7 +360,7 @@ async function waitHealthy(origin: string, server: Proc, fetchImpl: typeof fetch
     try {
       const res = await fetchImpl(`${origin}/health`, { signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]) });
       await res.arrayBuffer().catch(() => undefined);
-      if (res.status === 200) return true;
+      if (res.status === 200) return !signal.aborted;
     } catch {
       if (signal.aborted) return false;
     }
@@ -379,6 +396,11 @@ export async function runArm(
   };
   tracker.peakGtt = null;
   tracker.minUsable = null;
+  if (signal.aborted) {
+    result.error = "stopped";
+    result.serverStopped = true;
+    return result;
+  }
   log(`arm ${arm.label}: starting llama-server on ${canaryOrigin(config)}`);
   const t0 = Date.now();
   const server = start(serverArgv(config, arm), join(dir, "server.log"));
@@ -387,6 +409,10 @@ export async function runArm(
     result.serverReady = await waitHealthy(canaryOrigin(config), server, fetchImpl, signal);
     if (!result.serverReady) {
       result.error = server.done ? "the server exited before it was healthy" : signal.aborted ? "stopped" : "the server was not healthy within 10 minutes";
+      return result;
+    }
+    if (signal.aborted) {
+      result.error = "stopped";
       return result;
     }
     result.loadSeconds = (Date.now() - t0) / 1000;
@@ -403,7 +429,7 @@ export async function runArm(
       const file = join(dir, "toolcall.jsonl");
       await runToEnd(toolcallRunArgv(PYTHON, repo, config, arm, file), join(dir, "toolcall.log"), signal);
       const summary = signal.aborted ? null : await capture(toolcallSummarizeArgv(PYTHON, repo, file), signal);
-      result.toolcallVerdict = summary === null ? "INCOMPLETE" : toolcallVerdict(summary.stdout) ?? "INCOMPLETE";
+      result.toolcallVerdict = summary === null ? "INCOMPLETE" : toolcallVerdict(summary.stdout, summary.code);
       log(`arm ${arm.label}: tool-call gate ${result.toolcallVerdict}`);
     }
     if (signal.aborted) result.error = "stopped";
@@ -454,12 +480,13 @@ async function main(): Promise<void> {
   const pre = await staticProblems(inputs, outRootArg);
   const summary = { ...pre.facts, windowEnd: windowEndRaw };
   writeFileSync(join(outDir, "plan.json"), `${JSON.stringify(summary, null, 2)}\n`, { mode: 0o600 });
+  const fetchImpl = boundFetch([inputs.gatewayOrigin, LLAMASWAP_ORIGIN, canaryOrigin(config)]);
   if (pre.problems.length > 0) {
-    writeFileSync(join(outDir, "receipt.json"), `${JSON.stringify({ ...summary, startError: `preflight failed: ${pre.problems.join("; ")}`, windowClosed: false, windowOpened: false, serversStopped: true, keySelfRevoked: false, verdict: "NO-GO", arms: [] }, null, 2)}\n`, { mode: 0o600 });
+    const inactive = await windowInactive(inputs.gatewayOrigin, apiKey, fetchImpl);
+    writeFileSync(join(outDir, "receipt.json"), `${JSON.stringify({ ...summary, verdict: "NO-GO", stopReason: null, anomaly: null, startError: `preflight failed: ${pre.problems.join("; ")}`, closeError: null, windowOpened: false, windowClosed: inactive, serversStopped: true, residency: [], residencyRead: true, keySelfRevoked: false, arms: [] }, null, 2)}\n`, { mode: 0o600 });
     throw new Error(`preflight failed: ${pre.problems.join("; ")}`);
   }
   const baseline: GuardBaseline = { oomKill: pre.sample.oomKill!, protectedUnits: pre.units };
-  const fetchImpl = boundFetch([inputs.gatewayOrigin, LLAMASWAP_ORIGIN, canaryOrigin(config)]);
 
   const termination = new AbortController();
   const onSignal = (s: NodeJS.Signals): void => termination.abort(new Error(`interrupted by ${s}`));
@@ -467,15 +494,19 @@ async function main(): Promise<void> {
 
   const servers = new Set<Proc>();
   const arms: ArmResult[] = [];
-  const tracker: { peakGtt: number | null; minUsable: number | null } = { peakGtt: null, minUsable: null };
+  const tracker: Tracker = { peakGtt: null, minUsable: null };
   const samplesPath = join(outDir, "samples.jsonl");
   let stopReason: string | null = null;
   let startError: string | null = null;
   let closeError: string | null = null;
   let windowOpened = false;
-  let closed = false;
   let residency: string[] = [];
+  let residencyRead = false;
   const ttlSeconds = windowTtlSeconds(Date.now(), windowEnd, config.windowSeconds);
+  // The window is released only when every server is proven stopped, llama-swap gained nothing,
+  // and no host anomaly (OOM kill, protected unit change) fired; otherwise the gateway keeps the
+  // fence until its TTL and the owner looks at the box first (AGENTS.md envelope rule).
+  const safeToRelease = (): boolean => servers.size === 0 && !isHostAnomaly(stopReason) && residencyRead && residency.length === 0;
   try {
     const evidence = await runMaintenanceWindowCommand(
       { baseUrl: inputs.gatewayOrigin, ttlSeconds, drainTimeoutSeconds: DRAIN_TIMEOUT_S, abortBeforeExpirySeconds: CLEANUP_RESERVE_S, command: ["release-canary"] },
@@ -483,44 +514,48 @@ async function main(): Promise<void> {
         fetch: fetchImpl,
         apiKey,
         signal: termination.signal,
-        // Release only when every server this run started is proven stopped and its port closed.
-        canReleaseWindow: () => servers.size === 0,
+        canReleaseWindow: safeToRelease,
         runChild: async (_command, opened, windowSignal, childDeadlineAt) => {
           windowOpened = true;
           log(`window open (exclusive) until ${new Date(childDeadlineAt).toISOString()} for the arms`);
           const guard = new AbortController();
           const signal = AbortSignal.any([windowSignal, termination.signal, guard.signal]);
           const checkWindow = windowChecker(inputs.gatewayOrigin, apiKey, opened.startedAt, fetchImpl);
+          const trip = (reason: string): void => {
+            if (stopReason !== null) return;
+            stopReason = reason;
+            log(`STOP: ${reason}`);
+            guard.abort(new Error(reason));
+          };
+          let ticks = 0;
+          /** One sample: stop rules every time, the window itself every 15th (about 30 s). */
+          const tick = async (): Promise<void> => {
+            ticks += 1;
+            try {
+              const sample = await readSample(inputs.gpuPci);
+              const units = await readUnits();
+              const disk = diskFreeBytes(outRootArg);
+              if (sample.gttUsedBytes !== null) tracker.peakGtt = Math.max(tracker.peakGtt ?? 0, sample.gttUsedBytes);
+              tracker.minUsable = Math.min(tracker.minUsable ?? Number.POSITIVE_INFINITY, sample.usableBytes);
+              appendFileSync(samplesPath, `${JSON.stringify({ t: sample.t, usable: sample.usableBytes, gtt: sample.gttUsedBytes, psi: sample.psiFullAvg10, oom: sample.oomKill, disk })}\n`, { mode: 0o600 });
+              const violation = guardViolation(baseline, sample, units, disk);
+              if (violation !== null) trip(violation);
+              if (ticks % 15 === 0 && !signal.aborted) await checkWindow(AbortSignal.timeout(10_000));
+            } catch (err) {
+              trip(`watch failed: ${errorText(err)}`);
+            }
+          };
+          let inflight: Promise<void> = Promise.resolve();
           let sampling = false;
           const sampler = setInterval(() => {
             if (sampling) return;
             sampling = true;
-            void (async () => {
-              try {
-                const sample = await readSample(inputs.gpuPci);
-                const units = await readUnits();
-                const disk = diskFreeBytes(outRootArg);
-                if (sample.gttUsedBytes !== null) tracker.peakGtt = Math.max(tracker.peakGtt ?? 0, sample.gttUsedBytes);
-                tracker.minUsable = Math.min(tracker.minUsable ?? Number.POSITIVE_INFINITY, sample.usableBytes);
-                appendFileSync(samplesPath, `${JSON.stringify({ t: sample.t, usable: sample.usableBytes, gtt: sample.gttUsedBytes, psi: sample.psiFullAvg10, oom: sample.oomKill, disk })}\n`, { mode: 0o600 });
-                const violation = guardViolation(baseline, sample, units, disk);
-                if (violation !== null && stopReason === null) {
-                  stopReason = violation;
-                  log(`STOP: ${violation}`);
-                  guard.abort(new Error(violation));
-                }
-              } catch (err) {
-                if (stopReason === null) {
-                  stopReason = `sampling failed: ${errorText(err)}`;
-                  log(`STOP: ${stopReason}`);
-                  guard.abort(new Error(stopReason));
-                }
-              } finally {
-                sampling = false;
-              }
-            })();
+            inflight = tick().finally(() => { sampling = false; });
           }, SAMPLE_MS);
           try {
+            // A fresh check after the drain and before any server starts.
+            await tick();
+            await checkWindow(signal).catch((err: unknown) => trip(errorText(err)));
             for (const arm of config.arms) {
               const left = (childDeadlineAt - Date.now()) / 1000;
               if (signal.aborted) {
@@ -531,29 +566,30 @@ async function main(): Promise<void> {
                 arms.push(skipped(arm, `only ${Math.floor(left / 60)} min left`));
                 continue;
               }
-              try {
-                await checkWindow(signal);
-              } catch (err) {
-                stopReason ??= errorText(err);
-                arms.push(skipped(arm, stopReason));
-                continue;
-              }
               arms.push(await runArm(inputs, arm, outDir, fetchImpl, signal, tracker, servers));
               if (servers.size > 0) {
-                stopReason ??= "a canary server could not be proven stopped";
+                trip("a canary server could not be proven stopped");
                 break;
               }
             }
-            const res = await fetchImpl(`${LLAMASWAP_ORIGIN}/running`, { signal: AbortSignal.timeout(5_000) });
-            residency = residencyProblems(opened.runningModels, parseRunning(await res.json()), config.model);
           } finally {
             clearInterval(sampler);
+            await inflight;
+          }
+          // A final check after every server stopped: a late OOM kill or unit change still counts.
+          await tick();
+          try {
+            const res = await fetchImpl(`${LLAMASWAP_ORIGIN}/running`, { signal: AbortSignal.timeout(5_000) });
+            if (!res.ok) throw new Error(`llama-swap /running returned HTTP ${res.status}`);
+            residency = residencyProblems(opened.runningModels, parseRunning(await res.json()), config.model);
+            residencyRead = true;
+          } catch (err) {
+            residency = [`residency unreadable: ${errorText(err)}`];
           }
           return canaryVerdict(arms, stopReason) === "GO" && residency.length === 0 ? 0 : 1;
         },
       },
     );
-    closed = evidence.restored === true;
     writeFileSync(join(outDir, "window.json"), `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600 });
   } catch (err) {
     const message = err instanceof Error ? err.message : "";
@@ -567,16 +603,26 @@ async function main(): Promise<void> {
   // Belt and braces: nothing this run started may outlive it.
   for (const server of servers) await stopProc(server, SERVER_STOP_GRACE_MS);
   const serversStopped = [...servers].every((s) => s.done) && (await portClosed(config.port));
+  // The gateway's own word, whatever happened above: an open that timed out after the gateway
+  // committed it, or a failed close, shows up here as an active window.
+  const windowClosed = await windowInactive(inputs.gatewayOrigin, apiKey, fetchImpl);
+  const anomaly = isHostAnomaly(stopReason) ? stopReason : null;
   const verdict = residency.length === 0 && closeError === null ? canaryVerdict(arms, stopReason) : "NO-GO";
-  const endStateVerified = closed && closeError === null && serversStopped;
+  const endStateVerified = windowClosed && serversStopped && anomaly === null && (!windowOpened || (closeError === null && residencyRead && residency.length === 0));
   const keySelfRevoked = endStateVerified ? await selfRevoke(inputs.gatewayOrigin, apiKey, process.env["CANARY_KEY_ALIAS"], fetchImpl) : false;
   writeFileSync(join(outDir, "receipt.json"), `${JSON.stringify({
-    ...summary, ttlSeconds, verdict, stopReason, startError, closeError, windowOpened, windowClosed: closed,
-    serversStopped, residency, keySelfRevoked, arms,
+    ...summary, ttlSeconds, verdict, stopReason, anomaly, startError, closeError, windowOpened, windowClosed,
+    serversStopped, residency, residencyRead, keySelfRevoked, arms,
   }, null, 2)}\n`, { mode: 0o600 });
-  writeFileSync(join(outDir, "summary.md"), renderCanarySummary({ config, verdict, arms, stopReason, windowClosed: closed, closeError, residency }), { mode: 0o600 });
-  log(`${verdict}. Window ${closed ? "released" : "NOT released"}. Receipt in ${outDir}`);
+  writeFileSync(join(outDir, "summary.md"), renderCanarySummary({ config, verdict, arms, stopReason, windowClosed, closeError, residency }), { mode: 0o600 });
+  log(`${verdict}. Window ${windowClosed ? "not active" : "STILL ACTIVE"}. Receipt in ${outDir}`);
   if (!endStateVerified) process.exitCode = 1;
+}
+
+/** True only when the gateway answers that no maintenance window is active. */
+async function windowInactive(gatewayOrigin: string, apiKey: string, fetchImpl: typeof fetch): Promise<boolean> {
+  const check = await checkKey(gatewayOrigin, apiKey, fetchImpl);
+  return check.httpStatus === 200 && check.windowActive === false;
 }
 
 function skipped(arm: CanaryArm, why: string): ArmResult {

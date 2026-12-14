@@ -75,6 +75,8 @@ class CanaryM5 extends FakeM5 {
         windowClosed: clean,
         serversStopped: clean,
         residency: [],
+        residencyRead: true,
+        anomaly: null,
         keySelfRevoked: clean && options.selfRevoke !== false,
         ...this.receipt,
       }),
@@ -240,5 +242,60 @@ describe("op canary", () => {
     expect(await act(host, "finish")).toBe(0);
     expect(host.out.join("\n")).toContain("Resultat: GO");
     expectClean(host);
+  });
+
+  it("does not finish while a host anomaly keeps the window fenced", async () => {
+    const host = new CanaryM5();
+    host.receipt = { anomaly: "oom_kill rose from 4 to 5", stopReason: "oom_kill rose from 4 to 5", verdict: "NO-GO" };
+    finishOnWait(host);
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("FINISH_NOT_VERIFIED");
+    expect(host.out.join("\n")).toContain("NEJ ingen OOM-kill och inga ändrade skyddade tjänster");
+  });
+
+  it("does not trust a receipt that says no window opened unless the gateway confirmed none is active", async () => {
+    const host = new CanaryM5();
+    host.receipt = { windowOpened: false, windowClosed: false, startError: "opening exclusive maintenance window failed: HTTP 504", closeError: "opening exclusive maintenance window failed: HTTP 504" };
+    finishOnWait(host, { selfRevoke: false });
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("FINISH_NOT_VERIFIED");
+    expect(host.activeKeys()).toHaveLength(1);
+  });
+
+  it("accepts a run that never opened a window when the gateway confirms none is active", async () => {
+    const host = new CanaryM5();
+    host.receipt = { windowOpened: false, windowClosed: true, startError: "preflight failed: port 5921 is already in use", residencyRead: false, verdict: "NO-GO" };
+    finishOnWait(host);
+    expect(await act(host, "run")).toBe(0);
+    expect(host.out.join("\n")).toContain("Resultat: NO-GO");
+  });
+
+  it("does not hold the lock while it waits, so stop and abort stay available", async () => {
+    const host = new CanaryM5();
+    let lockedDuringWait: boolean | null = null;
+    host.onSleep = () => {
+      lockedDuringWait ??= host.locks.size > 0;
+      for (const [name, unit] of host.units) {
+        if (unit.activeState === "active" && !name.endsWith("-dryrun.service")) host.completeRunner(name);
+      }
+    };
+    expect(await act(host, "run")).toBe(0);
+    expect(lockedDuringWait).toBe(false);
+    expect(host.locks.size).toBe(0);
+  });
+
+  it("refuses to finish a run that was aborted while it waited", async () => {
+    const host = new CanaryM5();
+    let aborted = false;
+    host.onSleep = () => {
+      if (aborted) return;
+      aborted = true;
+      // Another terminal aborts: the unit stops and the run is marked aborted.
+      for (const [name, unit] of host.units) if (unit.activeState === "active" && !name.endsWith("-dryrun.service")) host.completeRunner(name);
+      const state = listRuns(host, "canary")[0]!;
+      host.files.set(`${HOME}/m5-op/runs/${state.runId}/state.json`, { text: JSON.stringify({ ...state, phase: "aborted" }), mode: 0o600 });
+    };
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("NO_RUN");
   });
 });

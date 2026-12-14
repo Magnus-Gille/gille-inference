@@ -41,6 +41,7 @@ export const DEFAULT_CANARY_PATHS: CanaryPaths = {
 /** Only the listener and the GPU device: no budgets, no secrets. */
 export const CANARY_INPUTS_PATTERN = "^(HOMESERVER_GPU_SERVING_PCI_ADDRESS|HOMESERVER_HOST|HOMESERVER_PORT)=";
 
+/** The longest window a config may ask for; the unit's lifetimes follow the config's own window. */
 export const WINDOW_SECONDS = CANARY_LIMITS.maxWindowSeconds;
 export const RUNTIME_MAX_SECONDS = WINDOW_SECONDS - 120;
 export const STOP_TIMEOUT_SECONDS = 5 * 60;
@@ -85,6 +86,9 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
     }
   };
 
+  /** The config's window (read in preflight, which always runs before the unit is built). */
+  const windowSeconds = (): number => config?.windowSeconds ?? WINDOW_SECONDS;
+
   const unitFor = (ctx: ProcedureContext, mode: "dry-run" | "start"): UnitSpec => {
     const nodeDir = ctx.node.slice(0, ctx.node.lastIndexOf("/")) || "/usr/bin";
     const environment: Record<string, string> = {
@@ -101,7 +105,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       workingDirectory: ctx.repo,
       environment,
       properties: [
-        `RuntimeMaxSec=${RUNTIME_MAX_SECONDS}`,
+        `RuntimeMaxSec=${windowSeconds() - 120}`,
         `TimeoutStopSec=${STOP_TIMEOUT_SECONDS}`,
         "KillMode=mixed",
       ],
@@ -229,7 +233,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
     },
 
     beforeStart(ctx) {
-      ctx.state.data["windowEnd"] = new Date(Math.floor(ctx.host.now() / 1000) * 1000 + WINDOW_SECONDS * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+      ctx.state.data["windowEnd"] = new Date(Math.floor(ctx.host.now() / 1000) * 1000 + windowSeconds() * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
     },
 
     unit: unitFor,
@@ -269,7 +273,7 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
         "Nyckel: admin bekräftad, inget fönster aktivt.",
         `Modell: ${v(r["model"])}, GGUF-hash OK: ${v(r["ggufSha256Ok"] === true)}, port ${v(r["port"])} ledig, disk ${v(r["diskFreeGB"])} GB ledigt.`,
         `Användbart minne: ${v(r["usableGiB"])} GiB. Runner ${v(ctx.state.sha.slice(0, 12))}.`,
-        `Om du startar nu: M5:ans modeller är upptagna för alla andra från ca ${v(swedishTime(startMs))} till senast ${v(swedishTime(startMs + (WINDOW_SECONDS - 120) * 1000))} (svensk tid). Nyckeln gäller till ${v(ctx.state.keyExpiresAt === null ? "-" : swedishTime(ctx.state.keyExpiresAt))}.`,
+        `Om du startar nu: M5:ans modeller är upptagna för alla andra från ca ${v(swedishTime(startMs))} till senast ${v(swedishTime(startMs + (windowSeconds() - 120) * 1000))} (svensk tid). Nyckeln gäller till ${v(ctx.state.keyExpiresAt === null ? "-" : swedishTime(ctx.state.keyExpiresAt))}.`,
       ];
       if (problems.length > 0) out.push(`Problem: ${problems.length}`);
       return { lines: out, problems };
@@ -286,8 +290,8 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       const text = ctx.host.readText(join(latest, "receipt.json"));
       if (text === null) throw new OpError("RECEIPT_MISSING");
       let receipt: {
-        verdict?: unknown; stopReason?: unknown; startError?: unknown; closeError?: unknown; windowOpened?: unknown;
-        windowClosed?: unknown; serversStopped?: unknown; residency?: unknown; keySelfRevoked?: unknown;
+        verdict?: unknown; stopReason?: unknown; anomaly?: unknown; startError?: unknown; closeError?: unknown; windowOpened?: unknown;
+        windowClosed?: unknown; serversStopped?: unknown; residency?: unknown; residencyRead?: unknown; keySelfRevoked?: unknown;
       };
       try {
         receipt = JSON.parse(text);
@@ -297,17 +301,22 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
       const unit = await showUnit(ctx.host, `${ctx.state.runId}.service`);
       out.push(`Enhetens resultat: ${unit.exists ? v(unit.result) : "klar (städad av systemd)"}`);
       const residency = Array.isArray(receipt.residency) ? receipt.residency : null;
+      const opened = receipt.windowOpened !== false;
+      // Every check fails closed: a missing or malformed field is a NO.
       const checks: Array<[boolean, string]> = [
         [receipt.serversStopped === true, "den tillfälliga llama-servern är stoppad och porten stängd"],
         [
-          receipt.windowOpened === false ? receipt.startError !== null : receipt.windowClosed === true && receipt.closeError === null,
-          receipt.windowOpened === false ? "inget fönster öppnades" : "fönstret släppt och verifierat stängt av gatewayen",
+          receipt.windowClosed === true && (!opened || receipt.closeError === null),
+          opened ? "fönstret släppt och verifierat stängt av gatewayen" : "inget fönster öppnades, och gatewayen bekräftar att inget är aktivt",
         ],
-        [residency !== null && residency.length === 0, "llama-swap orörd (inget nytt laddat under fönstret)"],
+        [!opened || (receipt.residencyRead === true && residency !== null && residency.length === 0), "llama-swap orörd (inget nytt laddat under fönstret)"],
+        [receipt.anomaly === null, "ingen OOM-kill och inga ändrade skyddade tjänster"],
       ];
       for (const [ok, label] of checks) out.push(`${ok ? "OK " : "NEJ"} ${label}`);
       if (typeof receipt.startError === "string") out.push(`Startade inte: ${v(receipt.startError)}`);
       if (typeof receipt.stopReason === "string") out.push(`Stoppregel: ${v(receipt.stopReason)}`);
+      if (typeof receipt.anomaly === "string") out.push("Fönstret hålls kvar till sin TTL; titta på boxen innan något annat körs (abort återkallar nyckeln).");
+      if (residency !== null && residency.length > 0) out.push(`llama-swap: ${v(residency.join("; "))}`);
       out.push(`Runnern återkallade sin nyckel själv: ${v(receipt.keySelfRevoked === true)}`);
       out.push(`Resultat: ${v(receipt.verdict)}`);
       const summary = ctx.host.readText(join(latest, "summary.md")) ?? "";
