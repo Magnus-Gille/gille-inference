@@ -28,19 +28,22 @@ describe("host_snapshot", () => {
       ({ tier, keyHash, scope, alias, ...(oauthGrantId ? { oauthGrantId } : {}) });
     expect(isHostSnapshotReader(p("owner", "h", "agent"), "")).toBe(true);
     expect(isHostSnapshotReader(p("owner", "h", "admin"), "")).toBe(true);
-    // ask: only a consented connector sign-in backed by a listed alias
+    // Otherwise only an explicitly listed OAuth grant (connector sign-in).
     expect(isHostSnapshotReader(p("owner", "h", "ask", "cloud-claude", "g1"), "")).toBe(false);
-    expect(isHostSnapshotReader(p("owner", "h", "ask", "cloud-claude", "g1"), " cloud-claude , x")).toBe(true);
-    expect(isHostSnapshotReader(p("owner", "h", "ask", "team:connector", "g1"), "team:connector")).toBe(true);
-    expect(isHostSnapshotReader(p("owner", "h", "ask", "sagascript", "g1"), "cloud-claude")).toBe(false);
-    // A bare key never: narrowing a listed inference key to ask (keys restrict) adds no access.
-    expect(isHostSnapshotReader(p("owner", "h", "inference", "listed"), "listed")).toBe(false);
-    expect(isHostSnapshotReader(p("owner", "h", "ask", "listed"), "listed")).toBe(false);
-    for (const scope of ["inference", "monitor", "render"]) {
-      expect(isHostSnapshotReader(p("owner", "h", scope, "cloud-claude", "g1"), "cloud-claude")).toBe(false);
+    expect(isHostSnapshotReader(p("owner", "h", "ask", "cloud-claude", "g1"), " g1 , g2")).toBe(true);
+    expect(isHostSnapshotReader(p("owner", "h", "ask", "cloud-claude", "g3"), "g1")).toBe(false);
+    // A bare key never, whatever is listed.
+    expect(isHostSnapshotReader(p("owner", "h", "ask", "g1"), "g1")).toBe(false);
+    // Narrowing a listed grant's backing key (inference -> ask) changes nothing: access before and after.
+    expect(isHostSnapshotReader(p("owner", "h", "inference", "k", "g1"), "g1")).toBe(true);
+    expect(isHostSnapshotReader(p("owner", "h", "ask", "k", "g1"), "g1")).toBe(true);
+    expect(isHostSnapshotReader(p("owner", "h", "inference", "k", "g2"), "g1")).toBe(false);
+    expect(isHostSnapshotReader(p("owner", "h", "ask", "k", "g2"), "g1")).toBe(false);
+    for (const scope of ["monitor", "render"]) {
+      expect(isHostSnapshotReader(p("owner", "h", scope, "k", "g1"), "g1")).toBe(false);
     }
+    expect(isHostSnapshotReader(p("guest", "h", "ask", "k", "g1"), "g1")).toBe(false);
     expect(isHostSnapshotReader(p("owner", null, "admin"), "")).toBe(false);
-    expect(isHostSnapshotReader(p("guest", "h", "ask", "cloud-claude", "g1"), "cloud-claude")).toBe(false);
   });
 
   it("returns the text report with age, the full JSON, alerts and history", async () => {
@@ -51,6 +54,10 @@ describe("host_snapshot", () => {
     const f = await runHostSnapshot({ view: "full" }, { dir, nowMs: NOW });
     expect((f.structuredContent as any).snapshot.schema).toBe("m5-observe/v1");
     const a = await runHostSnapshot({ view: "alerts", lines: 10 }, { dir, nowMs: NOW });
+    // A transition from a newer run than the snapshot is left out.
+    writeFileSync(join(dir, "alerts.jsonl"), ['{"event":"raised","key":"a","time":"2026-12-13T20:19:30Z"}', '{"event":"cleared","key":"a","time":"2026-12-13T20:20:30Z"}'].join("\n") + "\n");
+    expect(((await runHostSnapshot({ view: "alerts" }, { dir, nowMs: NOW })).structuredContent as any).transitions.map((e: any) => e.event)).toEqual(["raised"]);
+    writeFileSync(join(dir, "alerts.jsonl"), ['{"event":"raised","key":"a"}', '{"torn', '{"event":"cleared","key":"a"}'].join("\n") + "\n");
     expect((a.structuredContent as any).transitions).toEqual([{ event: "raised", key: "a" }, { event: "cleared", key: "a" }]);
     const h = await runHostSnapshot({ view: "history", lines: 2 }, { dir, nowMs: NOW });
     expect((h.structuredContent as any).history).toEqual([{ t: 3 }, { t: 4 }]);

@@ -6,10 +6,11 @@
  *
  * Read-only: it reads files the root-owned collector wrote (already redacted there) and never
  * touches a process. Visible only to a real minted owner key with scope admin or agent, or to an
- * owner-consented connector sign-in (OAuth grant) backed by an `ask` key whose alias the operator
- * listed in HOMESERVER_HOST_SNAPSHOT_ASK_ALIASES. A bare `ask` key never gets it, so narrowing a
- * listed key with `keys restrict` cannot add access (restrict stays a strict subset), and ask keys
- * handed to on-box or other agents never see host detail.
+ * owner-consented connector sign-in whose OAuth grant id the operator listed in
+ * HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS (an explicit permission on that grant, see
+ * `homeserver oauth list`). A listed grant has access whatever its backing key's owner scope
+ * (except the service scopes monitor/render), so narrowing the key with `keys restrict` never adds
+ * access; a bare ask key never has it, so ask keys handed to agents never see host detail.
  * Service scopes (inference, monitor, render), legacy static keys and guests never see it, and a
  * call from them falls through to the ordinary unknown-tool error.
  */
@@ -36,21 +37,19 @@ export interface HostSnapshotPrincipal {
   oauthGrantId?: string;
 }
 
-/**
- * Comma-separated key aliases, matched exactly (any alias the keystore accepts, as long as it has
- * no comma or surrounding whitespace). Read per call.
- */
-function askAliases(raw: string | undefined): Set<string> {
+/** Comma-separated OAuth grant ids, matched exactly. Read per call. */
+function listedGrants(raw: string | undefined): Set<string> {
   return new Set((raw ?? "").split(",").map((a) => a.trim()).filter((a) => a.length > 0 && a.length <= 256));
 }
 
 export function isHostSnapshotReader(
   principal: HostSnapshotPrincipal,
-  askAliasList: string | undefined = process.env["HOMESERVER_HOST_SNAPSHOT_ASK_ALIASES"],
+  grantList: string | undefined = process.env["HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS"],
 ): boolean {
   if (principal.tier !== "owner" || principal.keyHash === null) return false;
   if (principal.scope === "admin" || principal.scope === "agent") return true;
-  return principal.scope === "ask" && principal.oauthGrantId !== undefined && askAliases(askAliasList).has(principal.alias);
+  return principal.oauthGrantId !== undefined && principal.scope !== "monitor" && principal.scope !== "render"
+    && listedGrants(grantList).has(principal.oauthGrantId);
 }
 
 export const HOST_SNAPSHOT_TOOL = {
@@ -151,27 +150,46 @@ const unavailable = (reason: string): HostSnapshotResult => ({
   meta: { m5_code: "host_observer_unavailable", retryable: false },
 });
 
-/** At most this many host_snapshot calls read and serialize at once; the rest get a busy error. */
+/**
+ * At most this many host_snapshot calls are read, built and still being sent at once; the rest get
+ * a retryable busy error. The caller releases its slot when the HTTP response has finished or closed.
+ */
 export const HOST_SNAPSHOT_MAX_CONCURRENT = 2;
 let inFlight = 0;
 
+export const HOST_SNAPSHOT_BUSY: HostSnapshotResult = {
+  text: "host_snapshot is busy; retry in a few seconds.", isError: true,
+  meta: { m5_code: "host_snapshot_busy", retryable: true },
+};
+
+/** Take a slot; returns an idempotent release function, or null when all slots are taken. */
+export function acquireHostSnapshotSlot(): (() => void) | null {
+  if (inFlight >= HOST_SNAPSHOT_MAX_CONCURRENT) return null;
+  inFlight++;
+  let released = false;
+  return () => {
+    if (!released) {
+      released = true;
+      inFlight--;
+    }
+  };
+}
+
+/** Self-contained call (tests, CLI): takes and releases a slot around the read. */
 export async function runHostSnapshot(
   args: Record<string, unknown>,
   options: { dir?: string; nowMs?: number } = {},
 ): Promise<HostSnapshotResult> {
-  if (inFlight >= HOST_SNAPSHOT_MAX_CONCURRENT) {
-    return { text: "host_snapshot is busy; retry in a few seconds.", isError: true, meta: { m5_code: "host_snapshot_busy", retryable: true } };
-  }
-  inFlight++;
+  const release = acquireHostSnapshotSlot();
+  if (release === null) return HOST_SNAPSHOT_BUSY;
   try {
-    // Reading, parsing and building the response text all happen inside the slot.
-    return await runHostSnapshotUnbounded(args, options);
+    return await readHostSnapshot(args, options);
   } finally {
-    inFlight--;
+    release();
   }
 }
 
-async function runHostSnapshotUnbounded(
+export async function readHostSnapshot(
   args: Record<string, unknown>,
   options: { dir?: string; nowMs?: number } = {},
 ): Promise<HostSnapshotResult> {
@@ -233,8 +251,16 @@ async function runHostSnapshotUnbounded(
   }
   const historyStale = view === "history" && (log.log_status === "ok" || log.log_status === "partial")
     && (historyAge === null || historyAge > ageSeconds + HISTORY_LAG_SECONDS);
+  // A transition logged by a newer run than this snapshot would contradict `current`: leave it out.
+  const generatedAt = typeof snap["generated_at"] === "string" ? snap["generated_at"] : "";
+  const transitions = view === "alerts" && generatedAt !== ""
+    ? log.entries.filter((e) => {
+      const t = (e as Record<string, unknown>)?.["time"];
+      return typeof t !== "string" || t <= generatedAt;
+    })
+    : log.entries;
   const structuredContent = view === "alerts"
-    ? { ...header, current: snap["alerts"] ?? [], log_status: log.log_status, transitions: log.entries }
+    ? { ...header, current: snap["alerts"] ?? [], log_status: log.log_status, transitions }
     : { ...header, log_status: log.log_status, newest_sample_age_seconds: historyAge, history_stale: historyStale, history: log.entries };
   const warn = log.log_status === "unreadable" || (view === "history" && log.log_status === "absent")
     ? ` WARNING: ${file} is ${log.log_status}; this is missing evidence, not a clean record.`

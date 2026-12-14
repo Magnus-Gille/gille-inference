@@ -343,19 +343,21 @@ describe("asynchronous ask jobs", () => {
       // An ask key needs an explicit alias grant.
       expect(await names(keys["ask"]!)).not.toContain("host_snapshot");
       expect((await tool(keys["ask"]!, "host_snapshot", {})).result.content[0].text).toBe("Unknown tool 'host_snapshot'.");
-      // A listed alias does not help a bare ask key: only a consented connector sign-in qualifies.
-      process.env["HOMESERVER_HOST_SNAPSHOT_ASK_ALIASES"] = "jobs-ask";
+      // A listed id does not help a bare ask key: only a listed connector sign-in (OAuth grant) qualifies.
+      process.env["HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS"] = "jobs-ask";
       expect(await names(keys["ask"]!)).not.toContain("host_snapshot");
       expect(await names(keys["guest"]!)).not.toContain("host_snapshot");
       const ok = (await tool(keys["other"]!, "host_snapshot", {})).result;
       expect(ok.isError).toBe(false);
       expect(ok.content[0].text).toContain("M5 snapshot now");
+      // Slots are released once each response is sent: sequential calls never see busy.
+      for (let i = 0; i < 5; i++) expect((await tool(keys["other"]!, "host_snapshot", { view: "full" })).result.isError).toBe(false);
       const guest = (await tool(keys["guest"]!, "host_snapshot", {})).result;
       expect(guest.isError).toBe(true);
       expect(guest.content[0].text).toBe("Unknown tool 'host_snapshot'.");
     } finally {
       delete process.env["HOMESERVER_HOST_SNAPSHOT_DIR"];
-      delete process.env["HOMESERVER_HOST_SNAPSHOT_ASK_ALIASES"];
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS"];
     }
   });
 

@@ -17,7 +17,7 @@ import { quotaScopeForPrincipal, describeQuotaFailure, type QuotaFailureDetail }
 import { reconcileCredits, recordUsage as recordCreditUsage } from "./keystore.js";
 import { reserveCreditsAndQuota } from "./credit-quota-reservation.js";
 import { recordOwnerRequest, shouldCaptureOwnerContent } from "./owner-log.js";
-import { HOST_SNAPSHOT_TOOL, HOST_SNAPSHOT_TOOL_NAME, isHostSnapshotReader, runHostSnapshot } from "./host-snapshot.js";
+import { HOST_SNAPSHOT_BUSY, HOST_SNAPSHOT_TOOL, HOST_SNAPSHOT_TOOL_NAME, acquireHostSnapshotSlot, isHostSnapshotReader, readHostSnapshot } from "./host-snapshot.js";
 import { isKeyedExposureFingerprintAvailable } from "./task-exposure.js";
 import {
   CONTENT_CAPTURE_NONE,
@@ -1714,12 +1714,22 @@ async function callTool(
   name: string,
   args: Record<string, unknown>,
   ctx: ToolCallContext
-): Promise<{ text: string; isError: boolean; structuredContent?: unknown; meta?: Record<string, unknown>; trace?: McpTraceOverride }> {
+): Promise<{ text: string; isError: boolean; structuredContent?: unknown; meta?: Record<string, unknown>; trace?: McpTraceOverride; release?: () => void }> {
   if (name === "tokenize") return runTokenize(args, ctx);
   if (name === "ask_batch") return runAskBatch(args, ctx);
   if (isAskJobToolName(name)) return runAskJobTool(name, args, ctx);
   // INFER-594: a non-reader falls through to the byte-identical unknown-tool error below.
-  if (name === HOST_SNAPSHOT_TOOL_NAME && isHostSnapshotReader(ctx.principal)) return await runHostSnapshot(args);
+  if (name === HOST_SNAPSHOT_TOOL_NAME && isHostSnapshotReader(ctx.principal)) {
+    // The slot is held until the HTTP response has been sent (released by the tools/call handler).
+    const release = acquireHostSnapshotSlot();
+    if (release === null) return HOST_SNAPSHOT_BUSY;
+    try {
+      return { ...(await readHostSnapshot(args)), release };
+    } catch (error) {
+      release();
+      throw error;
+    }
+  }
   if (name === "list_models") {
     const models = await visibleModels(ctx.principal, ctx.cfg);
     const structuredContent = buildListModelsStructuredContent(
@@ -2769,8 +2779,17 @@ export async function handleMcpPost(rawBody: string, res: ServerResponse, ctx: T
     } finally {
       if (canWatch) res.off("close", onClose);
     }
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(rpcResult(id, { content: [{ type: "text", text: out.text }], isError: out.isError, ...(out.structuredContent === undefined ? {} : { structuredContent: out.structuredContent }), ...(out.meta === undefined ? {} : { _meta: out.meta }) }));
+    const release = out.release;
+    try {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(rpcResult(id, { content: [{ type: "text", text: out.text }], isError: out.isError, ...(out.structuredContent === undefined ? {} : { structuredContent: out.structuredContent }), ...(out.meta === undefined ? {} : { _meta: out.meta }) }));
+    } finally {
+      // Free a held slot (host_snapshot) once the response is fully sent or the client went away.
+      if (release !== undefined) {
+        if (!canWatch || res.writableFinished || res.destroyed) release();
+        else { res.once("finish", release); res.once("close", release); }
+      }
+    }
     const trace = out.trace ?? (out.isError ? genericToolErrorTrace() : undefined);
     return trace === undefined ? {} : { trace };
   }

@@ -94,11 +94,14 @@ write, and that an unlisted account (`nobody`) cannot read.
 - **Cloud threads and any MCP client with an owner key**: the gateway MCP tool `host_snapshot`
   (`view`: `summary` text report, `full` JSON, `alerts`, `history`; `lines` for the last two). It
   is visible to a minted owner key with scope `agent` or `admin`, and to an owner-consented
-  connector sign-in (OAuth grant, such as the claude.ai connector) whose backing `ask` key's alias
-  the operator lists in `HOMESERVER_HOST_SNAPSHOT_ASK_ALIASES` (comma-separated, exact match). A
-  bare `ask` key never gets it, so narrowing a key with `keys restrict` cannot add access. It reads
+  connector sign-in (such as the claude.ai connector) whose OAuth grant id, from
+  `homeserver oauth list`, the operator lists in `HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS`
+  (comma-separated, exact match). A listed grant keeps the same access whatever its backing key's
+  owner scope (not `monitor`/`render`), so `keys restrict` never adds access; a bare `ask` key
+  never gets it. It reads
   only `HOMESERVER_HOST_SNAPSHOT_DIR` (default `/var/lib/m5-observe`), refuses an unknown schema,
-  marks a snapshot older than 300 s as stale, and runs at most 2 calls at once. `summary` is the
+  marks a snapshot older than 300 s as stale, and holds at most 2 calls at once until their
+  responses are sent. `alerts` leaves out transitions newer than the snapshot it returns. `summary` is the
   `summary_text` of the same `snapshot.json`. `alerts`/`history` read the logs backwards in bounded
   chunks and return `log_status` (`ok`, `partial` when records were skipped or the read cap was
   reached, `absent`, `unreadable`); history also reports `newest_sample_age_seconds` and
