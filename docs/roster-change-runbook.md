@@ -29,13 +29,21 @@ the ticket.
 
 Inside the unit the runner:
 
-1. Opens the exclusive maintenance window (config: 20–60 minutes; the TTL ends 2 minutes before
-   the approved end) and drains for at most 60 s.
+0. Re-checks everything the dry run checked, itself and as root: the GGUF hash, the runtime's
+   `--version`, that no directory on the way to an artifact is group- or world-writable, that the
+   gateway's own `gateway.env` lists the key in `HOMESERVER_GRANT_ONLY_MODELS` when the config says
+   `grantOnly: true`, and that the listeners on the gateway port and 8091 belong to home-gateway and
+   llama-swap.
+1. Opens the exclusive maintenance window (config: 25–60 minutes; the TTL ends 3 minutes before
+   the approved end, after the GGUF hash) and drains for at most 60 s.
 2. Refuses, without changing anything, unless at most one model was ready and `/running`
    matches the window's evidence.
-3. Runs promote-manual's transaction under its lock and recovery record: backup → apply → read
+3. Starts the change only if at least 1,100 s of the window are left (the worst case of every
+   bounded step that follows: each command has a 90 s limit, warm-up 180 s, restore 300 s).
+   Runs promote-manual's transaction under its lock and recovery record: backup → apply → read
    back → `systemctl restart llama-swap` → listed → warm-up. Any failure restores the backup and
-   restarts the service.
+   restarts the service. If another promote-manual holds the lock, it stops without touching
+   llama-swap and keeps the fence.
 4. Unloads everything, reloads the model that was ready before (2-token request), and proves that
    llama-swap's residency is exactly that model, ready.
 5. Checks oom_kill and the guarded units (home-gateway, cloudflared, claude-rc unchanged;
@@ -46,7 +54,13 @@ Inside the unit the runner:
 7. Releases the window only when no recovery record is left, there is no host anomaly and
    residency is proven. Otherwise the gateway keeps the fence until its TTL, and the owner looks at
    the box first.
-8. Revokes its own key after a verified, released run.
+8. Revokes its own key after a verified, released run. GO also requires the attestation whenever
+   the roster changed.
+
+Evidence (`plan.json`, `window.json`, `receipt.json`, `summary.md`) is written by root to
+`/var/lib/m5-roster/runs/<run>/<time>/`, root-owned 0755/0644, so the runner never writes through a
+path the operator account controls, and `op` reads it without sudo. The attestation states the
+hash that was verified at promotion time; it does not re-hash the file later.
 
 ## When the result is not GO
 

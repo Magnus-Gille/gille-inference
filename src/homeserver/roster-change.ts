@@ -32,18 +32,45 @@ export interface RosterConfig {
    * per change: the live roster may already be above promote-manual's default of 12.
    */
   maxServed: number;
+  /**
+   * The entry must be grant-only (INFER-574): the runner refuses unless the gateway's
+   * HOMESERVER_GRANT_ONLY_MODELS already lists the key, so it is never offered to every key.
+   */
+  grantOnly: boolean;
+}
+
+/**
+ * Root-owned evidence (INFER-607 review): the root runner never writes through a path the operator
+ * account controls. Directories 0755 and files 0644, so `op` reads them without sudo.
+ */
+export const ROSTER_RUNS_ROOT = "/var/lib/m5-roster/runs";
+/** op run ids: lower-case, digits and dashes (e.g. roster-20261211t020000z). */
+export const ROSTER_RUN_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+/** True when HOMESERVER_GRANT_ONLY_MODELS (comma list, as config.ts reads it) names the key. */
+export function grantOnlyListed(envValue: string | undefined, key: string): boolean {
+  return (envValue ?? "").split(",").map((s) => s.trim()).includes(key);
 }
 
 export const ROSTER_LIMITS = {
   /** Same floor as gate B and the canary: at least 8 GiB usable host memory before and after. */
   minUsableBytes: 8 * 1024 ** 3,
-  minWindowSeconds: 1200,
+  minWindowSeconds: 1500,
   maxWindowSeconds: 3600,
   /** Drain before the change, end margin, and time kept for rollback and restoration. */
   drainSeconds: 60,
   endMarginSeconds: 120,
-  /** The change itself (restart, load, warm-up, unload) must have at least this long. */
-  minWorkSeconds: 600,
+  /**
+   * Worst case of every bounded step after the change starts: install 90 s + restart 90 s + listed
+   * 60 s + warm-up 180 s, a full rollback (install, restart, listed: 240 s), unload 75 s, roster read
+   * 10 s, restore 300 s, residency and host checks ~45 s ≈ 1,090 s. The runner starts the change only
+   * when at least this much of the child's deadline is left, so restoration finishes inside the TTL.
+   */
+  mutationBudgetSeconds: 1100,
+  /** The child is told to stop this long before the server TTL (it never cuts a transaction). */
+  abortBeforeExpirySeconds: 60,
+  /** TTL floor: drain + mutation budget + abort margin. */
+  minWorkSeconds: 1260,
   /** Hard upper bound for a config's maxServed. */
   maxServedCeiling: 30,
 } as const;
@@ -64,9 +91,9 @@ export function parseRosterConfig(text: string): RosterConfig {
     fail("not valid JSON");
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("must be an object");
-  const known = new Set(["ticket", "action", "spec", "resolve", "ggufSha256", "runtimeCommit", "windowSeconds", "maxServed"]);
+  const known = new Set(["ticket", "action", "spec", "resolve", "ggufSha256", "runtimeCommit", "windowSeconds", "maxServed", "grantOnly"]);
   for (const key of Object.keys(raw)) if (!known.has(key)) fail(`unknown field ${key}`);
-  const { ticket, action, spec, resolve, ggufSha256, runtimeCommit, windowSeconds, maxServed } = raw;
+  const { ticket, action, spec, resolve, ggufSha256, runtimeCommit, windowSeconds, maxServed, grantOnly } = raw;
   if (typeof ticket !== "string" || !/^INFER-\d{1,5}$/.test(ticket)) fail("ticket must be INFER-<n>");
   if (action !== "add" && action !== "replace") fail("action must be add or replace");
   if (typeof spec !== "string" || !SPEC_PATH.test(spec)) fail("spec must be deploy/specs/<name>.yaml");
@@ -89,7 +116,8 @@ export function parseRosterConfig(text: string): RosterConfig {
   if (typeof maxServed !== "number" || !Number.isInteger(maxServed) || maxServed < 1 || maxServed > ROSTER_LIMITS.maxServedCeiling) {
     fail(`maxServed must be 1–${ROSTER_LIMITS.maxServedCeiling}`);
   }
-  return { ticket, action, spec, resolve: map, ggufSha256, runtimeCommit, windowSeconds, maxServed };
+  if (typeof grantOnly !== "boolean") fail("grantOnly must be true or false");
+  return { ticket, action, spec, resolve: map, ggufSha256, runtimeCommit, windowSeconds, maxServed, grantOnly };
 }
 
 /**
@@ -123,10 +151,18 @@ export function resolvedLlamaSpec(specText: string, config: RosterConfig): Llama
   if (spec.api !== "chat") fail("only chat models can go through the roster lane");
   if (spec.lora !== null) fail("a LoRA spec cannot go through the roster lane yet");
   if (!spec.runtimeBin.includes(`/${config.runtimeCommit}/`)) fail("runtime_bin is not the release directory of runtimeCommit");
-  for (const p of [spec.gguf, spec.runtimeBin, ...(spec.mmproj === null ? [] : [spec.mmproj])]) {
-    if (!p.startsWith("/home/magnus/") || p.split("/").includes("..")) fail("every artifact must resolve under /home/magnus");
+  for (const p of artifactPaths(spec)) {
+    // Rendered unquoted into llama-swap's cmd: no spaces or other bytes that could add a flag.
+    if (!/^\/home\/magnus\/[A-Za-z0-9._/-]+$/.test(p) || p.split("/").includes("..")) {
+      fail("every artifact must resolve to a plain path under /home/magnus");
+    }
   }
   return spec;
+}
+
+/** Files the change serves: model, runtime and (optional) projector. */
+export function artifactPaths(spec: LlamaServingSpec): string[] {
+  return [spec.gguf, spec.runtimeBin, ...(spec.mmproj === null ? [] : [spec.mmproj])];
 }
 
 /** True when `llama-server --version` output names the expected commit (short or full). */
@@ -140,7 +176,7 @@ export function rosterWindowTtlSeconds(nowMs: number, windowEndMs: number, windo
   const reserve = ROSTER_LIMITS.drainSeconds + ROSTER_LIMITS.endMarginSeconds;
   const ttl = Math.min(Math.floor((windowEndMs - nowMs) / 1000) - reserve, windowSeconds - reserve);
   if (!Number.isFinite(ttl) || ttl < ROSTER_LIMITS.minWorkSeconds) {
-    throw new Error("less than 10 minutes of the approved roster window remain; not starting");
+    throw new Error("less than 20 minutes of the approved roster window remain; not starting");
   }
   return ttl;
 }
@@ -212,6 +248,7 @@ export interface RosterReceipt {
   anomaly?: unknown;
   attestationWritten?: unknown;
   keySelfRevoked?: unknown;
+  childError?: unknown;
 }
 
 /** Finish checks, each failing closed on a missing or malformed field. */
@@ -226,6 +263,7 @@ export function rosterFinishChecks(r: RosterReceipt): Array<[boolean, string]> {
     ],
     [!opened || (r.residencyRead === true && residency !== null && residency.length === 0), "llama-swap har samma laddade modell som före fönstret"],
     [r.anomaly === null, "ingen OOM-kill och inga ändrade skyddade tjänster"],
+    [r.promoted !== true || r.attestationWritten === true, "attesteringen är skriven för den ändrade modellen"],
   ];
 }
 

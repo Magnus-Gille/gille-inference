@@ -13,7 +13,9 @@
  *
  * The unit runs as root because the live llama-swap config is root-owned and the change restarts
  * llama-swap; the operator account already has full sudo, so this crosses no new boundary. The
- * checkout it runs from is the engine's verified, merged, clean checkout.
+ * checkout it runs from is the engine's verified, merged, clean checkout. The runner writes its
+ * evidence only under the root-owned /var/lib/m5-roster/runs/<run id>/ (0755/0644), which this
+ * procedure reads without sudo; it reads gateway.env and checks the listeners itself.
  *
  * Lifetimes (start = moment of confirmation):
  *   RuntimeMaxSec window−2min  <  window end start+window  <  key expiry (≥ runtime+stop+15min at start)
@@ -21,7 +23,9 @@
 import { join } from "node:path";
 
 import { GATE_B_LIMITS, parseHostSample } from "../../gate-b-calibration.js";
-import { parseRosterConfig, resolvedLlamaSpec, ROSTER_LIMITS, rosterFinishChecks, type RosterConfig, type RosterReceipt } from "../../roster-change.js";
+import {
+  artifactPaths, parseRosterConfig, resolvedLlamaSpec, ROSTER_LIMITS, ROSTER_RUNS_ROOT, rosterFinishChecks, type RosterConfig, type RosterReceipt,
+} from "../../roster-change.js";
 import type { LlamaServingSpec } from "../../manual-promotion.js";
 import type { ErrorEntry } from "../errors.js";
 import { OpError } from "../errors.js";
@@ -36,12 +40,15 @@ export interface RosterPaths {
   gatewayEnv: string;
   proc: string;
   config: string;
+  /** Where the root runner writes evidence (root-owned, world-readable). */
+  runsRoot: string;
 }
 
 export const DEFAULT_ROSTER_PATHS: RosterPaths = {
   gatewayEnv: "/etc/gille-inference/gateway/gateway.env",
   proc: "/proc",
   config: "deploy/roster/current.json",
+  runsRoot: ROSTER_RUNS_ROOT,
 };
 
 export const MAX_WINDOW_SECONDS = ROSTER_LIMITS.maxWindowSeconds;
@@ -71,13 +78,11 @@ function snapshotDir(ctx: { host: { home: string } }): string {
   return join(ctx.host.home, "roster");
 }
 
-function outRoot(ctx: ProcedureContext): string {
-  return join(ctx.host.home, "eval-runs", "roster", ctx.state.runId);
+function outRoot(ctx: ProcedureContext, runsRoot: string): string {
+  return join(runsRoot, ctx.state.runId);
 }
 
-function artifacts(spec: LlamaServingSpec): string[] {
-  return [spec.gguf, spec.runtimeBin, ...(spec.mmproj === null ? [] : [spec.mmproj])];
-}
+const artifacts = artifactPaths;
 
 export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS): Procedure {
   let config: RosterConfig | null = null;
@@ -103,7 +108,6 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
     const environment: Record<string, string> = {
       PATH: `${nodeDir}:/usr/local/bin:/usr/bin:/bin`,
       HOME: ctx.host.home,
-      ROSTER_GATEWAY_ENV: join(snapshotDir(ctx), "gateway-inputs.env"),
     };
     if (ctx.state.keyAlias !== null) environment["ROSTER_KEY_ALIAS"] = ctx.state.keyAlias;
     const base = [ctx.node, "--import", "tsx", "scripts/roster-change.ts", "--config", paths.config];
@@ -121,7 +125,7 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
       credentials: ctx.credentialPath === null ? [] : [{ name: "maintenance-key", path: ctx.credentialPath }],
       command: mode === "dry-run"
         ? [...base, "--dry-run", "--check-key"]
-        : [...base, "--window-end", windowEnd, "--out-root", outRoot(ctx)],
+        : [...base, "--window-end", windowEnd, "--run-id", ctx.state.runId],
     };
   };
 
@@ -165,7 +169,7 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
         {
           title: `Start av <körning>.service: RuntimeMaxSec=${win - 120}s, TimeoutStopSec=${STOP_TIMEOUT_SECONDS / 60}min, KillMode=mixed, NoNewPrivileges, nyckeln via LoadCredential.`,
           why: `Runnern öppnar fönstret, gör ändringen med promote-manuals transaktion (automatisk återställning vid fel), laddar tillbaka modellen som låg i minnet före, och släpper fönstret först när det är bevisat; senast ${win / 60} min efter start.`,
-          root: [`systemd-run --unit=<körning> --uid=root … --window-end <start+${win / 60}min> --out-root ~/eval-runs/roster/<körning>`, "/bin/sh -s -- remove-key <körning> maintenance-key"],
+          root: [`systemd-run --unit=<körning> --uid=root … --window-end <start+${win / 60}min> --run-id <körning>   (bevis i ${ROSTER_RUNS_ROOT}/<körning>, root-ägt, läsbart)`, "/bin/sh -s -- remove-key <körning> maintenance-key"],
         },
         {
           title: "Samma kommando väntar sedan, kontrollerar receipt.json (fönster släppt, samma modell laddad som före, ingen avbruten ändring), återkallar nyckeln och skriver ut resultatet.",
@@ -213,7 +217,6 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
 
     async prepare(ctx) {
       const origin = await snapshotGatewayInputs(ctx, paths, snapshotDir(ctx));
-      ctx.host.ensurePrivateDir(outRoot(ctx));
       if (spec === null) throw new OpError("CONFIG_INVALID", ["preflight har inte körts"]);
       const chmod = await ctx.host.run("chmod", ["go-w", "--", ...artifacts(spec)], { root: true });
       if (chmod.code !== 0) throw new OpError("ARTIFACT_PERMISSIONS");
@@ -273,7 +276,7 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
     journalAllow: (line) => /^\[roster \d{4}-\d{2}-\d{2}T[0-9:.]+Z\] /.test(line),
 
     async verifyFinish(ctx): Promise<FinishReport> {
-      const root = outRoot(ctx);
+      const root = outRoot(ctx, paths.runsRoot);
       const runs = ctx.host.list(root);
       if (runs.length === 0) throw new OpError("RECEIPT_MISSING");
       const latest = join(root, runs[runs.length - 1]!);
@@ -308,7 +311,7 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
     },
 
     async afterAbort(ctx) {
-      const root = outRoot(ctx);
+      const root = outRoot(ctx, paths.runsRoot);
       const runs = ctx.host.list(root);
       const windowEnd = typeof ctx.state.data["windowEnd"] === "string" ? ctx.state.data["windowEnd"] : null;
       if (runs.length === 0) {

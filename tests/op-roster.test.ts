@@ -6,7 +6,8 @@ import { Engine, type Action } from "../src/homeserver/op/engine.js";
 import { createRosterProcedure, KEY_TTL_SECONDS, MAX_WINDOW_SECONDS, STOP_TIMEOUT_SECONDS } from "../src/homeserver/op/procedures/roster.js";
 import { listRuns } from "../src/homeserver/op/state.js";
 import type { CommandResult, RunOptions } from "../src/homeserver/op/host.js";
-import { CANARY, FakeM5, HOME, NODE, REPO, SHA } from "./op-fake-host.js";
+import { ROSTER_RUNS_ROOT } from "../src/homeserver/roster-change.js";
+import { CANARY, FakeM5, HOME, NODE, REPO, SHA, type FakeUnit } from "./op-fake-host.js";
 
 const CONFIG = readFileSync(new URL("../deploy/roster/current.json", import.meta.url), "utf8");
 const SPEC_PATH = JSON.parse(CONFIG).spec as string;
@@ -63,6 +64,11 @@ class RosterM5 extends FakeM5 {
       ...this.dryRun,
     };
     return { code: report.ready ? 0 : 1, stdout: JSON.stringify(report, null, 2), stderr: `debug ${CANARY}\n` };
+  }
+
+  protected override outRootOf(unit: FakeUnit): string | null {
+    const i = unit.argv.indexOf("--run-id");
+    return i < 0 ? null : `${ROSTER_RUNS_ROOT}/${unit.argv[i + 1]!}`;
   }
 
   override completeRunner(unitName: string, options: { clean?: boolean; selfRevoke?: boolean } = {}): void {
@@ -140,17 +146,17 @@ describe("op roster", () => {
     expect(argv).toContain("NoNewPrivileges=yes");
     expect(argv).toContain("LoadCredential=maintenance-key:/run/m5-op/roster-20261211t020000z/maintenance-key");
     expect(argv.join(" ")).not.toMatch(/M5_MAINTENANCE_KEY|hs_owner_/);
-    expect(argv).toContain(`Environment=ROSTER_GATEWAY_ENV=${HOME}/roster/gateway-inputs.env`);
+    expect(argv.join(" ")).not.toMatch(/ROSTER_GATEWAY_ENV|--out-root/);
     expect(argv).toContain("Environment=ROSTER_KEY_ALIAS=op-roster-20261211t020000z-k1");
     expect(argv.slice(argv.indexOf("scripts/roster-change.ts"))).toEqual([
       "scripts/roster-change.ts", "--config", "deploy/roster/current.json",
-      "--window-end", "2026-12-11T02:30:00Z", "--out-root", `${HOME}/eval-runs/roster/roster-20261211t020000z`,
+      "--window-end", "2026-12-11T02:30:00Z", "--run-id", "roster-20261211t020000z",
     ]);
     expect(argv).toContain("RuntimeMaxSec=1680");
     expect(argv).toContain(`TimeoutStopSec=${STOP_TIMEOUT_SECONDS}`);
     expect(KEY_TTL_SECONDS).toBeGreaterThan(MAX_WINDOW_SECONDS + STOP_TIMEOUT_SECONDS);
-    // The out-root exists as the operator's private directory before the root unit writes into it.
-    expect(host.mode(`${HOME}/eval-runs/roster/roster-20261211t020000z`)).toBe(0o700);
+    // Evidence is root-owned under /var/lib/m5-roster: the operator tool creates nothing there.
+    expect([...host.files.keys()].some((f) => f.includes("/eval-runs/roster"))).toBe(false);
     // Model file and runtime are made read-only for others (the attestation depends on it).
     expect(host.chmods).toEqual([[
       "go-w", "--",

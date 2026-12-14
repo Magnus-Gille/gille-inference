@@ -72,9 +72,15 @@ function usage(): never {
   process.exit(2);
 }
 
+/**
+ * Every command is bounded (INFER-607): a hung `systemctl restart` or `install` fails the step
+ * (and so rolls back) instead of outliving a maintenance window.
+ */
+export const COMMAND_TIMEOUT_MS = 90_000;
+
 export function runCommand(argv: string[]): Promise<PromotionCommandResult> {
   return new Promise((resolve) => {
-    execFile(argv[0] as string, argv.slice(1), { encoding: "utf8" }, (error, stdout, stderr) => {
+    execFile(argv[0] as string, argv.slice(1), { encoding: "utf8", timeout: COMMAND_TIMEOUT_MS, killSignal: "SIGKILL" }, (error, stdout, stderr) => {
       resolve({
         code: error && "code" in error ? Number((error as { code: unknown }).code) || 1 : error ? 1 : 0,
         stdout: String(stdout ?? ""),

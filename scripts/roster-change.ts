@@ -18,25 +18,34 @@
  *
  * USAGE
  *   npx tsx scripts/roster-change.ts --dry-run [--check-key] [--config deploy/roster/current.json]
- *   npx tsx scripts/roster-change.ts --window-end <ISO-8601 UTC> --out-root <dir> [--config …]
+ *   npx tsx scripts/roster-change.ts --window-end <ISO-8601 UTC> --run-id <op run id> [--config …]
  *
  * --dry-run sends no backend request: it validates the config and spec, hashes the GGUF, checks the
  * runtime's version and permissions, the live config's preconditions and the host floors.
  * --check-key adds exactly one gateway request, GET /admin/maintenance/window.
  *
+ * Evidence goes to the root-owned /var/lib/m5-roster/runs/<run id>/<stamp>/ (0755/0644): root never
+ * writes through a path the operator account controls. The gateway address, the grant-only list and
+ * the listener identity are read by the runner itself from the root-owned gateway.env and `ss`.
+ * Every command and request is bounded, and the change starts only with the full mutation budget
+ * (ROSTER_LIMITS.mutationBudgetSeconds) left before the child's deadline.
+ *
+ * Trust: the unit executes this checkout and its node as root. The checkout and node belong to the
+ * operator account, which already has passwordless sudo on the M5, so this crosses no boundary the
+ * account does not already hold; the engine verifies the checkout (clean, merged, lockfile) first.
+ *
  * ENV
  *   CREDENTIALS_DIRECTORY   systemd LoadCredential= directory holding `maintenance-key`
- *   ROSTER_GATEWAY_ENV      sanitized snapshot with HOMESERVER_HOST/PORT and the GPU PCI address
  *   ROSTER_KEY_ALIAS        op-roster-* alias of the short-lived key; revoked by the runner itself
  *                           after a verified, released run
  */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  accessSync, chownSync, constants, createReadStream, mkdirSync, readFileSync, renameSync, statSync, writeFileSync,
+  accessSync, constants, createReadStream, lstatSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync,
 } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
@@ -57,15 +66,20 @@ import {
   type LlamaServingSpec,
 } from "../src/homeserver/manual-promotion.js";
 import { runMaintenanceWindowCommand } from "../src/homeserver/maintenance-window-client.js";
+import { listenerPids } from "../src/homeserver/op/procedures/gate-b.js";
 import { hostAnomaly, type GuardBaseline } from "../src/homeserver/release-canary.js";
 import {
+  artifactPaths,
   attestationFor,
+  grantOnlyListed,
   parseRosterConfig,
   renderRosterSummary,
   residencyMatches,
   resolvedLlamaSpec,
   restoreTarget,
   ROSTER_LIMITS,
+  ROSTER_RUN_ID,
+  ROSTER_RUNS_ROOT,
   rosterWindowTtlSeconds,
   versionMatchesCommit,
   type RosterConfig,
@@ -83,7 +97,9 @@ export const ATTESTATION_DIR = "/etc/gille-inference/attestations";
 export const GUARDED_UNITS = ["home-gateway.service", "cloudflared.service"] as const;
 export const WATCHED_UNITS = ["claude-rc.service"] as const;
 export const SELF_REVOKE_ALIAS = /^op-roster-[a-z0-9-]{1,40}-k[0-9]{1,4}$/;
-const RESTART = ["systemctl", "restart", "llama-swap"];
+export const GATEWAY_ENV = "/etc/gille-inference/gateway/gateway.env";
+const SYSTEMCTL = "/usr/bin/systemctl";
+const RESTART = [SYSTEMCTL, "restart", "llama-swap"];
 const RESTORE_TIMEOUT_MS = 5 * 60_000;
 const UNLOAD_TIMEOUT_MS = 60_000;
 
@@ -109,7 +125,7 @@ async function sha256File(path: string): Promise<string> {
 async function readUnits(units: readonly string[]): Promise<ProtectedUnitState[]> {
   const out: ProtectedUnitState[] = [];
   for (const unit of units) {
-    const { stdout } = await run("systemctl", ["show", unit, "--no-pager", "-p", "LoadState,ActiveState,MainPID,NRestarts"], { timeout: 10_000, env: childEnv() });
+    const { stdout } = await run(SYSTEMCTL, ["show", unit, "--no-pager", "-p", "LoadState,ActiveState,MainPID,NRestarts"], { timeout: 10_000, env: childEnv() });
     const v = (k: string): string => envFileValue(stdout, k) ?? "";
     if (v("LoadState") !== "loaded") {
       if (!(WATCHED_UNITS as readonly string[]).includes(unit)) throw new Error(`protected unit ${unit} is not loaded`);
@@ -138,6 +154,7 @@ interface Inputs {
   specSha256: string;
   gatewayOrigin: string;
   gpuPci: string | null;
+  grantOnlyListed: boolean;
 }
 
 function readInputs(args: string[]): Inputs {
@@ -146,11 +163,13 @@ function readInputs(args: string[]): Inputs {
   const text = readFileSync(configPath, "utf8");
   const config = parseRosterConfig(text);
   const specText = readFileSync(join(repo, config.spec), "utf8");
-  const envText = readFileSync(process.env["ROSTER_GATEWAY_ENV"] ?? "/etc/gille-inference/gateway/gateway.env", "utf8");
+  const envText = readFileSync(GATEWAY_ENV, "utf8");
+  const spec = resolvedLlamaSpec(specText, config);
   return {
     config,
     configSha256: createHash("sha256").update(text).digest("hex"),
-    spec: resolvedLlamaSpec(specText, config),
+    spec,
+    grantOnlyListed: grantOnlyListed(envFileValue(envText, "HOMESERVER_GRANT_ONLY_MODELS") ?? undefined, spec.key),
     specSha256: createHash("sha256").update(specText).digest("hex"),
     gatewayOrigin: gatewayOriginFromEnv(envText),
     gpuPci: envFileValue(envText, "HOMESERVER_GPU_SERVING_PCI_ADDRESS") ?? null,
@@ -185,6 +204,32 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
       problems.push(`the ${label} is missing`);
     }
   }
+  // Nobody but root or the owner may swap a directory on the way to an artifact either.
+  for (const p of artifactPaths(spec)) {
+    for (let dir = dirname(p); dir.startsWith("/home/magnus/"); dir = dirname(dir)) {
+      try {
+        if (writableByOthers(statSync(dir).mode)) problems.push(`${dir} is group- or world-writable`);
+      } catch {
+        problems.push(`${dir} is missing`);
+      }
+    }
+  }
+  if (config.grantOnly && !inputs.grantOnlyListed) {
+    problems.push(`${spec.key} is not in the gateway's HOMESERVER_GRANT_ONLY_MODELS (deploy the gateway env first)`);
+  }
+  try {
+    const { stdout } = await run("/usr/bin/ss", ["-ltnpH"], { timeout: 10_000, env: childEnv() });
+    for (const [target, unit] of [[inputs.gatewayOrigin, "home-gateway.service"], [LLAMASWAP_ORIGIN, "llama-swap.service"]] as const) {
+      const pids = listenerPids(stdout, target);
+      if (pids.length === 0) problems.push(`no listener on ${target}`);
+      for (const pid of pids) {
+        const cgroup = pid > 0 ? readFileSync(`/proc/${pid}/cgroup`, "utf8") : "";
+        if (!cgroup.includes(`/${unit}`)) problems.push(`the listener on ${target} does not belong to ${unit}`);
+      }
+    }
+  } catch (err) {
+    problems.push(`listener check failed: ${errorText(err)}`);
+  }
   let liveKeys: string[] = [];
   try {
     const live = readFileSync(PROMOTION_DEFAULTS.configPath, "utf8");
@@ -213,7 +258,7 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
   if (sample.usableBytes < ROSTER_LIMITS.minUsableBytes) problems.push("usable memory below 8 GiB");
   let runnerRelease: string | null = null;
   try {
-    runnerRelease = (await run("git", ["-c", `safe.directory=${process.cwd()}`, "rev-parse", "HEAD"], { env: childEnv(), timeout: 10_000 })).stdout.trim();
+    runnerRelease = (await run("/usr/bin/git", ["-c", `safe.directory=${process.cwd()}`, "rev-parse", "HEAD"], { env: childEnv(), timeout: 10_000 })).stdout.trim();
   } catch { /* recorded as null */ }
   return {
     problems,
@@ -228,6 +273,8 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
       specSha256: inputs.specSha256,
       ggufSha256Ok: ggufOk,
       runtimeCommitOk: runtimeOk,
+      grantOnly: config.grantOnly,
+      grantOnlyListed: inputs.grantOnlyListed,
       rosterSize: liveKeys.length,
       gatewayOrigin: inputs.gatewayOrigin,
       runnerRelease,
@@ -279,10 +326,33 @@ function writeAttestation(key: string, body: string): void {
   renameSync(tmp, target);
 }
 
-/** Evidence files belong to the owner of the out-root (the operator), not root. */
-function writeOwned(path: string, content: string, owner: { uid: number; gid: number }): void {
-  writeFileSync(path, content, { mode: 0o600 });
-  chownSync(path, owner.uid, owner.gid);
+/** A real, root-owned directory that only root can change (never a symlink). */
+function assertRootDir(path: string): void {
+  const st = lstatSync(path);
+  if (!st.isDirectory() || st.uid !== 0 || writableByOthers(st.mode)) throw new Error(`${path} is not a root-only directory`);
+}
+
+/**
+ * /var/lib/m5-roster/runs/<run id>/<stamp>, every level created 0755 by root and checked: nothing
+ * the operator account can write sits on the path, so no symlink can redirect a root write.
+ */
+export function evidenceDir(runId: string, stamp: string, root = ROSTER_RUNS_ROOT): string {
+  if (!ROSTER_RUN_ID.test(runId)) throw new Error("--run-id must be an op run id");
+  assertRootDir(dirname(dirname(root)));
+  const out = join(root, runId, stamp);
+  for (const dir of [dirname(root), root, join(root, runId), out]) {
+    try {
+      mkdirSync(dir, { mode: 0o755 });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST" || dir === out) throw err;
+    }
+    assertRootDir(dir);
+  }
+  return out;
+}
+
+function writeEvidence(path: string, content: string): void {
+  writeFileSync(path, content, { mode: 0o644, flag: "wx" });
 }
 
 async function windowInactive(gatewayOrigin: string, apiKey: string, fetchImpl: typeof fetch): Promise<boolean> {
@@ -324,30 +394,30 @@ async function main(): Promise<void> {
   const windowEndRaw = flag("--window-end", args);
   const windowEnd = windowEndRaw === undefined ? NaN : Date.parse(windowEndRaw);
   if (!windowEndRaw || !/Z$/.test(windowEndRaw) || !Number.isFinite(windowEnd)) throw new Error("--window-end <ISO-8601 UTC, ending in Z> is required");
-  const outRootArg = flag("--out-root", args);
-  if (outRootArg === undefined) throw new Error("--out-root is required");
-  // The operator tool creates the out-root as the owner; root only writes inside it.
-  const rootStat = statSync(outRootArg);
-  if (!rootStat.isDirectory() || rootStat.uid === 0 || writableByOthers(rootStat.mode)) throw new Error("--out-root must be the operator's private directory");
-  const owner = { uid: rootStat.uid, gid: rootStat.gid };
-  const ttlSeconds = rosterWindowTtlSeconds(Date.now(), windowEnd, config.windowSeconds);
+  const runId = flag("--run-id", args);
+  if (runId === undefined) throw new Error("--run-id is required");
   const apiKey = readMaintenanceKey(process.env);
   assertKeyShape(apiKey);
-  const outDir = join(outRootArg, new Date().toISOString().replace(/[:.]/g, "-"));
-  mkdirSync(outDir, { mode: 0o700 });
-  chownSync(outDir, owner.uid, owner.gid);
+  const outDir = evidenceDir(runId, new Date().toISOString().replace(/[:.]/g, "-"));
 
   const pre = await staticProblems(inputs);
   const summary = { ...pre.facts, windowEnd: windowEndRaw };
-  writeOwned(join(outDir, "plan.json"), `${JSON.stringify(summary, null, 2)}\n`, owner);
+  writeEvidence(join(outDir, "plan.json"), `${JSON.stringify(summary, null, 2)}\n`);
   const fetchImpl = boundFetch([inputs.gatewayOrigin, LLAMASWAP_ORIGIN]);
+  // After the (slow) GGUF hash: the TTL is what is really left of the approved window.
+  let ttlSeconds = 0;
+  try {
+    ttlSeconds = rosterWindowTtlSeconds(Date.now(), windowEnd, config.windowSeconds);
+  } catch (err) {
+    pre.problems.push(errorText(err));
+  }
   if (pre.problems.length > 0) {
     const inactive = await windowInactive(inputs.gatewayOrigin, apiKey, fetchImpl);
-    writeOwned(join(outDir, "receipt.json"), `${JSON.stringify({
-      ...summary, verdict: "NO-GO", startError: `preflight failed: ${pre.problems.join("; ")}`, closeError: null, windowOpened: false,
-      windowClosed: inactive, promoted: false, rolledBack: false, recoveryNeeded: promotionPending(), restoreTarget: null, residency: [],
-      residencyRead: true, anomaly: null, attestationWritten: false, keySelfRevoked: false,
-    }, null, 2)}\n`, owner);
+    writeEvidence(join(outDir, "receipt.json"), `${JSON.stringify({
+      ...summary, verdict: "NO-GO", startError: `preflight failed: ${pre.problems.join("; ")}`, closeError: null, childError: null,
+      windowOpened: false, windowClosed: inactive, promoted: false, rolledBack: false, recoveryNeeded: promotionPending(),
+      restoreTarget: null, residency: [], residencyRead: true, anomaly: null, attestationWritten: false, keySelfRevoked: false,
+    }, null, 2)}\n`);
     throw new Error(`preflight failed: ${pre.problems.join("; ")}`);
   }
   const guarded = pre.units.filter((u) => u.unit !== "llama-swap.service");
@@ -390,7 +460,7 @@ async function main(): Promise<void> {
   const safeToRelease = (): boolean => anomaly === null && (!mutated || (!recoveryNeeded && residencyRead && residency.length === 0));
 
   let childError: string | null = null;
-  const changeInsideWindow = async (opened: { runningModels: Array<{ model: string; state: string }> }): Promise<number> => {
+  const changeInsideWindow = async (opened: { runningModels: Array<{ model: string; state: string }> }, deadlineAt: number): Promise<number> => {
     log(`window open (exclusive); ${opened.runningModels.length} model(s) reported resident`);
     target = restoreTarget(opened.runningModels).model;
     // Residency as llama-swap reports it now; anything unexpected stops before the change.
@@ -399,8 +469,16 @@ async function main(): Promise<void> {
     residency = residencyMatches(before, target);
     if (residency.length > 0) throw new Error(`residency differs from the window's evidence: ${residency.join("; ")}`);
     termination.signal.throwIfAborted();
+    // Every step after this point is bounded; together they fit the mutation budget.
+    const leftSeconds = Math.floor((deadlineAt - Date.now()) / 1000);
+    if (leftSeconds < ROSTER_LIMITS.mutationBudgetSeconds) {
+      throw new Error(`only ${leftSeconds} s of the window left (< ${ROSTER_LIMITS.mutationBudgetSeconds} s needed); not starting the change`);
+    }
     log(`${config.action} ${spec.key} (restore afterwards: ${target ?? "nothing"})`);
     mutated = true;
+    // From here on residency must be proven again after restoration.
+    residencyRead = false;
+    residency = [];
     try {
       const result = await promoteTransactionally(spec, { replace: config.action === "replace", restartCommand: RESTART, maxServed: config.maxServed });
       promoted = result.unchanged !== true;
@@ -410,8 +488,12 @@ async function main(): Promise<void> {
       promoteError = errorText(err);
       rolledBack = err instanceof PromotionRolledBackError;
       recoveryNeeded = promotionPending();
+      // Someone else holds the promotion lock: their transaction may be mid-flight, so llama-swap is
+      // not ours to unload or restore. Keep the fence until its TTL and stop.
+      if (/another promotion holds|could not take/.test(promoteError)) anomaly ??= "another promote-manual holds the llama-swap lock";
       log(`promotion failed${rolledBack ? " and rolled back" : ""}: ${promoteError}`);
     }
+    if (anomaly !== null) throw new Error(`stopping before touching llama-swap again: ${anomaly}`);
     await checkHost();
     if (recoveryNeeded) throw new Error("an interrupted promotion left its recovery record; not touching llama-swap further");
     residencyRead = false;
@@ -434,16 +516,19 @@ async function main(): Promise<void> {
 
   try {
     const evidence = await runMaintenanceWindowCommand(
-      { baseUrl: inputs.gatewayOrigin, ttlSeconds, drainTimeoutSeconds: ROSTER_LIMITS.drainSeconds, abortBeforeExpirySeconds: 300, command: ["roster-change"] },
+      {
+        baseUrl: inputs.gatewayOrigin, ttlSeconds, drainTimeoutSeconds: ROSTER_LIMITS.drainSeconds,
+        abortBeforeExpirySeconds: ROSTER_LIMITS.abortBeforeExpirySeconds, command: ["roster-change"],
+      },
       {
         fetch: fetchImpl,
         apiKey,
         signal: termination.signal,
         canReleaseWindow: safeToRelease,
-        runChild: async (_command, opened) => {
+        runChild: async (_command, opened, _signal, deadlineAt) => {
           windowOpened = true;
           try {
-            return await changeInsideWindow(opened);
+            return await changeInsideWindow(opened, deadlineAt);
           } catch (err) {
             childError = errorText(err);
             throw err;
@@ -451,7 +536,7 @@ async function main(): Promise<void> {
         },
       },
     );
-    writeOwned(join(outDir, "window.json"), `${JSON.stringify(evidence, null, 2)}\n`, owner);
+    writeEvidence(join(outDir, "window.json"), `${JSON.stringify(evidence, null, 2)}\n`);
   } catch (err) {
     const message = errorText(err);
     if (!windowOpened) startError = message;
@@ -460,16 +545,16 @@ async function main(): Promise<void> {
   }
   const windowClosed = await windowInactive(inputs.gatewayOrigin, apiKey, fetchImpl);
   const endStateVerified = windowClosed && !recoveryNeeded && anomaly === null && closeError === null && (!mutated || (residencyRead && residency.length === 0));
-  const verdict = endStateVerified && promoteOk && residencyRead && residency.length === 0 ? "GO" : "NO-GO";
+  const verdict = endStateVerified && promoteOk && residencyRead && residency.length === 0 && (!promoted || attestationWritten) ? "GO" : "NO-GO";
   const keySelfRevoked = endStateVerified ? await selfRevoke(inputs.gatewayOrigin, apiKey, process.env["ROSTER_KEY_ALIAS"], fetchImpl) : false;
-  writeOwned(join(outDir, "receipt.json"), `${JSON.stringify({
-    ...summary, ttlSeconds, verdict, startError, closeError, promoteError, windowOpened, windowClosed, promoted, rolledBack, recoveryNeeded,
-    restoreTarget: target, residency, residencyRead, anomaly, attestationWritten, keySelfRevoked,
-  }, null, 2)}\n`, owner);
-  writeOwned(join(outDir, "summary.md"), renderRosterSummary({
+  writeEvidence(join(outDir, "receipt.json"), `${JSON.stringify({
+    ...summary, ttlSeconds, verdict, startError, closeError, childError, promoteError, windowOpened, windowClosed, promoted, rolledBack,
+    recoveryNeeded, restoreTarget: target, residency, residencyRead, anomaly, attestationWritten, keySelfRevoked,
+  }, null, 2)}\n`);
+  writeEvidence(join(outDir, "summary.md"), renderRosterSummary({
     config, model: spec.key, verdict, promoted, rolledBack, restore: target, residency, windowClosed, closeError, anomaly,
-    startError: startError ?? promoteError,
-  }), owner);
+    startError: startError ?? promoteError ?? childError,
+  }));
   log(`${verdict}. Window ${windowClosed ? "not active" : "STILL ACTIVE"}. Receipt in ${outDir}`);
   for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.removeListener(s, onSignal);
   if (!endStateVerified || verdict !== "GO") process.exitCode = 1;

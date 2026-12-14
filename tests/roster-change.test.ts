@@ -1,10 +1,14 @@
-import { readFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
 import {
   attestationFor,
+  grantOnlyListed,
   parseRosterConfig,
+  ROSTER_LIMITS,
   residencyMatches,
   resolvedLlamaSpec,
   resolveSpecText,
@@ -13,7 +17,7 @@ import {
   rosterWindowTtlSeconds,
   versionMatchesCommit,
 } from "../src/homeserver/roster-change.js";
-import { writableByOthers } from "../scripts/roster-change.js";
+import { evidenceDir, writableByOthers } from "../scripts/roster-change.js";
 
 const CONFIG_TEXT = readFileSync(new URL("../deploy/roster/current.json", import.meta.url), "utf8");
 const CONFIG = parseRosterConfig(CONFIG_TEXT);
@@ -39,6 +43,23 @@ describe("roster config", () => {
     expect(() => parseRosterConfig(bad({ windowSeconds: 7200 }))).toThrow(/windowSeconds/);
     expect(() => parseRosterConfig(bad({ maxServed: 31 }))).toThrow(/maxServed/);
     expect(() => parseRosterConfig(bad({ maxServed: undefined }))).toThrow(/maxServed/);
+    expect(() => parseRosterConfig(bad({ grantOnly: undefined }))).toThrow(/grantOnly/);
+    expect(() => parseRosterConfig(bad({ grantOnly: "yes" }))).toThrow(/grantOnly/);
+  });
+
+  it("checks the gateway's grant-only list exactly, as config.ts splits it", () => {
+    expect(CONFIG.grantOnly).toBe(true);
+    expect(grantOnlyListed("a, qwen4-35b-a3b-q8-swarm ,b", "qwen4-35b-a3b-q8-swarm")).toBe(true);
+    expect(grantOnlyListed("qwen4-35b-a3b-q8-swarm-old", "qwen4-35b-a3b-q8-swarm")).toBe(false);
+    expect(grantOnlyListed(undefined, "qwen4-35b-a3b-q8-swarm")).toBe(false);
+  });
+
+  it("refuses artifact paths that would add bytes to llama-swap's cmd", () => {
+    const base = JSON.parse(CONFIG_TEXT) as Record<string, unknown>;
+    const withModels = (dir: string): ReturnType<typeof parseRosterConfig> =>
+      ({ ...parseRosterConfig(JSON.stringify(base)), resolve: { ...CONFIG.resolve, "/operator-resolve/models/": dir } });
+    expect(() => resolvedLlamaSpec(SPEC_TEXT, withModels("/home/magnus/my models/"))).toThrow(/plain path/);
+    expect(() => resolvedLlamaSpec(SPEC_TEXT, withModels("/home/magnus/m;--x/"))).toThrow(/plain path/);
   });
 });
 
@@ -88,7 +109,11 @@ describe("runtime and residency", () => {
   it("keeps work time inside the approved window", () => {
     expect(rosterWindowTtlSeconds(0, 1800_000, 1800)).toBe(1620);
     expect(rosterWindowTtlSeconds(0, 3600_000, 1800)).toBe(1620);
-    expect(() => rosterWindowTtlSeconds(0, 700_000, 1800)).toThrow(/10 minutes/);
+    expect(() => rosterWindowTtlSeconds(0, 1400_000, 1800)).toThrow(/20 minutes/);
+    // The TTL floor holds drain, the whole mutation budget and the abort margin.
+    expect(ROSTER_LIMITS.minWorkSeconds).toBeGreaterThanOrEqual(
+      ROSTER_LIMITS.drainSeconds + ROSTER_LIMITS.mutationBudgetSeconds + ROSTER_LIMITS.abortBeforeExpirySeconds,
+    );
   });
 
   it("flags group- or world-writable artifacts", () => {
@@ -124,5 +149,21 @@ describe("attestation and finish", () => {
       if (key === "windowOpened") continue; // absent means "opened": the stricter checks apply
       expect(rosterFinishChecks(broken).every(([ok]) => ok)).toBe(false);
     }
+    // A changed roster without its attestation is not a GO.
+    expect(rosterFinishChecks({ ...good, promoted: true, attestationWritten: false }).every(([ok]) => ok)).toBe(false);
+    expect(rosterFinishChecks({ ...good, promoted: true, attestationWritten: true }).every(([ok]) => ok)).toBe(true);
+  });
+});
+
+describe("evidence directory", () => {
+  it("refuses a run id that is not an op run id", () => {
+    expect(() => evidenceDir("../etc", "s")).toThrow(/run-id/);
+    expect(() => evidenceDir("Roster x", "s")).toThrow(/run-id/);
+  });
+
+  it("refuses a parent that others can write, whoever runs the test", () => {
+    const parent = mkdtempSync(join(tmpdir(), "roster-"));
+    chmodSync(parent, 0o777);
+    expect(() => evidenceDir("roster-1", "s", `${parent}/a/runs`)).toThrow(/root-only/);
   });
 });
