@@ -92,7 +92,8 @@ project's cloud threads can start sessions there that keep running when the owne
 `add` locks the account and sets its shell to `nologin`. It always stops the unit first and starts
 it fresh (open sessions are archived), because its checks run commands as the account. Later
 maintenance, for example a new login when the subscription login expires:
-`bash deploy/claude-op/project-rc.sh login sagascript`, then `add` again. `login` first reloads
+`bash deploy/claude-op/project-rc.sh login sagascript`, then `add` again with the unchanged
+accepted digest (`login` prints the exact command). `login` first reloads
 the project's egress table, so it also works after a reboot while the unit was disabled.
 
 **Accepted binary.** `add` pins the digest of the account's `claude` binary and installs a
@@ -415,9 +416,9 @@ keep the server alive and hide the exit from systemd.
   as `claude-op` (the ADR-010 owner carve-out for install and login; no session), then
   `sudo systemctl restart claude-rc`.
 - **Network loss:** server mode exits after roughly ten minutes offline; the unit restarts it.
-- **Removal:** first `project-rc.sh remove <name>` for every installed project (see
-  `/etc/claude-op/projects/`), because they use `/etc/claude-op` too. Then finish open sessions and,
-  as the admin user:
+- **Removal:** finish or hand over open sessions, base and project alike. Then
+  `project-rc.sh remove <name>` for every installed project (see `/etc/claude-op/projects/`),
+  because they use `/etc/claude-op` too, and, as the admin user:
   `sudo systemctl disable --now claude-rc`, `sudo rm /etc/systemd/system/claude-rc.service`,
   `sudo nft delete table inet claude_op`, `sudo rm -r /etc/claude-op`, remove only the keys this
   installation added to `/etc/claude-code/managed-settings.json` (compare with the saved copy; if

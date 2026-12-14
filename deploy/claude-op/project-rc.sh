@@ -104,7 +104,8 @@ if [ "$ACTION" = login ]; then
   # Restore the installed egress policy (it may be gone after a reboot or firewall reload while
   # the unit was disabled) and refuse a binary other than the one add accepted.
   sudo "$ETC/check-egress.sh" login || { echo "ABORT: egress policy or accepted binary check failed"; exit 1; }
-  echo "logging in as $ACCT; run 'project-rc.sh add $NAME' afterwards to start the server again"
+  echo "logging in as $ACCT; afterwards start the server again with the unchanged accepted build:"
+  echo "  ACCEPT_CLAUDE_SHA256=$(sudo cat "$ETC/claude.sha256") bash $0 add $NAME"
   # Not exec: this shell keeps the project lock until the login unit has exited.
   sudo systemd-run --pty --wait --collect --quiet --unit="$UNIT-login" \
     --uid="$ACCT" --gid="$ACCT" -E TERM=xterm-256color -E HOME="$HOME_DIR" --working-directory="$HOME_DIR" \
@@ -348,7 +349,7 @@ test "\$(sha256sum $ETC/claude | cut -d' ' -f1)" = "\$(cat $ETC/claude.sha256)" 
   || { echo "claude binary differs from the accepted digest; re-run project-rc.sh add $NAME" >&2; exit 1; }
 # The account's isolation must still be what add verified: no extra group, tailscaled denied.
 test "\$(id -nG $ACCT)" = $ACCT || { echo "$ACCT has extra groups" >&2; exit 1; }
-setpriv --reuid=$UID_N --regid=$UID_N --clear-groups -- cat /etc/claude-code/managed-settings.json /etc/claude-op/rc-settings.json >/dev/null \
+setpriv --reuid=$UID_N --regid=\$(id -g $ACCT) --clear-groups -- cat /etc/claude-code/managed-settings.json /etc/claude-op/rc-settings.json >/dev/null \
   || { echo "$ACCT cannot read the mandatory settings" >&2; exit 1; }
 if [ -e /run/tailscale ]; then
   getfacl -cp /run/tailscale 2>/dev/null | grep -Eqx "user:($ACCT|$UID_N):---" \
@@ -422,7 +423,7 @@ scan_loop() {
   while :; do
     # Only once the unit is active, i.e. its precheck has loaded and verified the rules (a boot
     # start may wait for network-online first). The rules themselves, not just the table objects.
-    if systemctl is-active --quiet $UNIT.service; then
+    if systemctl is-active --quiet $UNIT.service || [ -s \$cg/cgroup.procs ]; then
       /usr/sbin/nft list chain inet $TABLE out 2>/dev/null | grep -Eq 'meta skuid ("$ACCT"|$UID_N) reject\$' \
         || kill_unit "egress rules in $TABLE missing"
       /usr/sbin/nft list chain inet ${TABLE}_in in 2>/dev/null | grep -q 'socket cgroupv2 level 2 .* drop' \
