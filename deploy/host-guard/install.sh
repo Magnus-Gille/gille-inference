@@ -87,7 +87,7 @@ ALLOW_UDP=${ALLOW_UDP:-}
 TAILNET_IF=${TAILNET_IF:-tailscale0}
 GPU_GROUPS="render video"
 DEV=${M5_HOST_GUARD_DEV:-/dev}
-UDEV_RULE=$P/etc/udev/rules.d/70-m5-host-guard-gpu.rules
+UDEV_RULE=$P/etc/udev/rules.d/99-m5-host-guard-gpu.rules
 CHECK_UNIT=m5-host-guard-net-check
 cmd=${1:-plan}
 
@@ -108,7 +108,7 @@ validate_settings() {
   local found=""
   # Only plan/apply change the allow-list; verify/lift/restore use the recorded one.
   if [ "$cmd" = plan ] || [ "$cmd" = apply ]; then
-    found=$(sshd_ports)
+    found=$(sshd_ports | tr '\n' ' ')
     [ -z "${SSH_PORT:-}" ] || { [[ $SSH_PORT =~ ^[0-9]{1,5}$ ]] && [ "$SSH_PORT" -ge 1 ] && [ "$SSH_PORT" -le 65535 ]; } \
       || die "SSH_PORT must be one port in 1..65535"
     [ -n "$found" ] || [ -n "${SSH_PORT:-}" ] || die "cannot discover the ssh port; set SSH_PORT"
@@ -238,7 +238,7 @@ Description=INFER-595 m5-host-guard: re-load the tailnet table if something flus
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c '/usr/sbin/nft list table inet $TABLE >/dev/null 2>&1 || { echo "m5-host-guard: table missing, re-loading"; /usr/sbin/nft -f /etc/m5-host-guard/tailnet.nft; }'
+ExecStart=/usr/local/sbin/m5-host-guard check-net
 UNIT
 }
 
@@ -248,8 +248,9 @@ render_check_timer() {
 Description=INFER-595 m5-host-guard tailnet table check
 
 [Timer]
-OnBootSec=2min
-OnUnitActiveSec=2min
+# Calendar-based: keeps firing even after a failed run (OnUnitActiveSec would stall).
+OnCalendar=*:0/2
+Persistent=false
 AccuracySec=10s
 
 [Install]
@@ -280,13 +281,19 @@ slice_anon_bytes() {  # $1 uid -> unreclaimable (anon + shmem) bytes, 0 when it 
   echo "$n"
 }
 
-slice_pids() {  # $1 uid -> every pid in the login slice; dies if a live cgroup cannot be read
-  local f
+slice_pids() {  # $1 uid -> every pid in the login slice; exits non-zero if a live cgroup is unreadable
+  # Call as pids=$(slice_pids UID): a failure then stops the caller under set -e (never from <(...)).
+  local f list
+  list=$(mktemp)
+  if ! find "$(slice_dir "$1")" -name cgroup.procs -print0 >"$list"; then
+    rm -f "$list"; die "cannot walk $(slice_dir "$1"); GPU process check incomplete"
+  fi
   while IFS= read -r -d '' f; do
     if ! cat -- "$f" 2>/dev/null; then
-      [ ! -e "$f" ] || die "cannot read $f; GPU process check incomplete"   # vanished is fine
+      [ ! -e "$f" ] || { rm -f "$list"; die "cannot read $f; GPU process check incomplete"; }   # vanished is fine
     fi
-  done < <(find "$(slice_dir "$1")" -name cgroup.procs -print0 2>/dev/null)
+  done <"$list"
+  rm -f "$list"
 }
 
 to_bytes() { echo $(( ${1%G} * 1024 * 1024 * 1024 )); }
@@ -312,9 +319,9 @@ port_allowed() {  # $1 proto, $2 port
   [[ " $list " == *" $2 "* ]]
 }
 
-gpu_nodes() { local d; for d in "$DEV/kfd" "$DEV"/dri/renderD*; do [ -e "$d" ] && echo "$d"; done; return 0; }
+gpu_nodes() { local d; for d in "$DEV/kfd" "$DEV"/dri/renderD* "$DEV"/dri/card*; do [ -e "$d" ] && echo "$d"; done; return 0; }
 
-world_accessible() { [[ $(stat -c '%a' "$1") =~ [2367]$ ]]; }
+world_accessible() { [[ $(stat -c '%a' "$1") =~ [1-7]$ ]]; }   # any "other" bit
 
 llama_swap_has_render() {  # the production runtime must keep the GPU after nodes are narrowed
   config_has_render && live_has_render
@@ -334,8 +341,9 @@ config_has_render() {
   local user groups
   user=$(systemctl show llama-swap.service -p User --value 2>/dev/null || true)
   groups=$(systemctl show llama-swap.service -p SupplementaryGroups --value 2>/dev/null || true)
-  [ -n "$(systemctl show llama-swap.service -p Id --value 2>/dev/null || true)" ] || return 1
+  [ "$(systemctl show llama-swap.service -p LoadState --value 2>/dev/null || true)" = loaded ] || return 1
   [[ " $groups " == *" render "* ]] && return 0
+  [ "$(systemctl show llama-swap.service -p Group --value 2>/dev/null || true)" = render ] && return 0
   [ -z "$user" ] || [ "$user" = root ] && return 0
   id -nG "$user" 2>/dev/null | tr ' ' '\n' | grep -qx render
 }
@@ -474,7 +482,7 @@ apply_gpu() {
       install -d -m 0755 "$(dirname "$UDEV_RULE")"
       {
         echo '# INFER-595 m5-host-guard: GPU compute only for the render group (llama-swap, envelope units).'
-        awk '{n = $1; sub(/.*\//, "", n); if (!seen[n]++) printf "KERNEL==\"%s\", GROUP=\"render\", MODE=\"0660\"\n", n}' "$ETC/gpu-modes"
+        awk '{n = $1; sub(/.*\//, "", n); if (!seen[n]++) printf "KERNEL==\"%s\", GROUP:=\"render\", MODE:=\"0660\"\n", n}' "$ETC/gpu-modes"
       } >"$UDEV_RULE"
       chmod 0644 "$UDEV_RULE"
     fi
@@ -573,21 +581,23 @@ preflight() {  # every check that can fail runs before the first change
   [ -z "$pg" ] || die "account(s) with render/video as primary group: $pg; change that first. Nothing changed."
   # A GPU job running in a login session (e.g. an envelope started with systemd-run --user) would
   # be capped or lose the GPU at its next start: wait until it has finished.
-  local uid name pid
+  local uid name pid pids
   while read -r uid name; do
     [ -d "$(slice_dir "$uid")" ] || continue
+    pids=$(slice_pids "$uid")
     while read -r pid; do
+      [ -n "$pid" ] || continue
       local fd tgt pdir="${M5_HOST_GUARD_PROC:-/proc}/$pid"
       [ -d "$pdir" ] || continue   # the process has exited
       [ -r "$pdir/fd" ] || [ ! -d "$pdir" ] || die "cannot inspect the descriptors of pid $pid; nothing changed"
       for fd in "$pdir"/fd/*; do
         tgt=$(readlink "$fd" 2>/dev/null) || continue   # descriptor closed meanwhile
         case $tgt in
-          /dev/kfd|/dev/dri/renderD*)
+          /dev/kfd|/dev/dri/renderD*|/dev/dri/card*)
             [ "${FORCE:-0}" = 1 ] || die "$name has a GPU process (pid $pid) in its login session; apply after it has finished (or FORCE=1). Nothing changed." ;;
         esac
       done
-    done < <(slice_pids "$uid")
+    done <<<"$pids"
   done < <(human_accounts)
 }
 
@@ -650,15 +660,16 @@ do_verify() {
   systemctl is-active --quiet "$UNIT" || { echo "FAIL: $UNIT not active"; fail=1; }
   systemctl is-enabled --quiet "$CHECK_UNIT.timer" || { echo "FAIL: $CHECK_UNIT.timer not enabled"; fail=1; }
   systemctl is-active --quiet "$CHECK_UNIT.timer" || { echo "FAIL: $CHECK_UNIT.timer not active"; fail=1; }
-  local gids n=0 pid pending="" lu
+  local gids n=0 pid pending="" lu pids
   gids=" $(awk -F: '$1 == "render" || $1 == "video" {printf "%s ", $3}' "$GROUPDB")"
   while read -r lu _; do
     [ -d "$(slice_dir "$lu")" ] || continue
+    pids=$(slice_pids "$lu")
     while read -r pid; do
       [ -n "$pid" ] || continue
       awk -v gids="$gids" '/^(Gid|Groups):/ {for (i = 2; i <= NF; i++) if (index(gids, " " $i " ")) f = 1} END {exit !f}' \
         "${M5_HOST_GUARD_PROC:-/proc}/$pid/status" 2>/dev/null && n=$((n + 1))
-    done < <(slice_pids "$lu")
+    done <<<"$pids"
   done <"$ETC/accounts"
   [ "$n" = 0 ] || pending+="$n login processes still carry a GPU group (log out, restart tmux); "
   local grp acl
@@ -723,7 +734,7 @@ do_restore() {
     systemctl is-active --quiet "user-$uid.slice" \
       && systemctl set-property --runtime "user-$uid.slice" MemoryHigh="$MEM_HIGH" MemoryMax="$MEM_MAX" MemorySwapMax=0
   done <"$ETC/accounts"
-  [ "${INVOCATION_ID:-}" ] || systemctl stop m5-host-guard-restore.timer >/dev/null 2>&1 || true
+  systemctl stop m5-host-guard-restore.timer >/dev/null 2>&1 || true   # does not stop this service
   say "memory cap restored ($MEM_MAX)"
 }
 
@@ -754,6 +765,8 @@ do_rollback() {
   need_root
   local uid name g
   local f d mode grp gpufail=0
+  # No automatic restore may re-apply caps while or after rolling back.
+  systemctl stop m5-host-guard-restore.timer m5-host-guard-restore.service >/dev/null 2>&1 || true
   systemctl disable --now "$CHECK_UNIT.timer" >/dev/null 2>&1 || true
   systemctl stop "$CHECK_UNIT.service" >/dev/null 2>&1 || true   # waits for a running check
   systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
@@ -762,7 +775,7 @@ do_rollback() {
       || systemctl is-active --quiet "$CHECK_UNIT.timer"; then
     die "the tailnet table or its units are still active; nothing else rolled back, rerun rollback"
   fi
-  rm -f "$UNIT_DIR/$UNIT" "$UNIT_DIR/$CHECK_UNIT.service" "$UNIT_DIR/$CHECK_UNIT.timer" "$ETC/tailnet.nft"
+  rm -f "$UNIT_DIR/$UNIT" "$UNIT_DIR/$CHECK_UNIT.service" "$UNIT_DIR/$CHECK_UNIT.timer" "$ETC/tailnet.nft" "$ETC/tailnet.nft.prev"
   for f in "$UNIT_DIR"/user-*.slice.d/$DROPIN "$RUN_DIR"/user-*.slice.d/$LIFT; do
     [ -e "$f" ] || continue
     rm -f "$f"; rmdir "$(dirname "$f")" 2>/dev/null || true
@@ -780,6 +793,7 @@ do_rollback() {
     [ -f "$f" ] || continue
     while read -r uid name; do restore_prior "$uid"; done <"$f"
   done
+  systemctl daemon-reload   # pick up the runtime drop-ins restore_prior rewrote
   local rbfail=$gpufail
   if [ -f "$ETC/gpu-removed" ]; then
     while read -r name g ruid; do
@@ -801,7 +815,16 @@ do_rollback() {
   say "rolled back: no memory cap, GPU groups restored, tailnet allow-list removed"
 }
 
+do_check_net() {  # timer: re-load the table if it is missing or its rules differ from the file
+  [ -f "$ETC/tailnet.nft" ] || return 0
+  if [ "$(nft list table inet "$TABLE" 2>/dev/null | normalize_nft)" != "$(normalize_nft <"$ETC/tailnet.nft")" ]; then
+    say "tailnet table missing or changed; re-loading"
+    nft -f "$ETC/tailnet.nft"
+  fi
+}
+
 lock() {  # one guard operation at a time (apply, lift, restore, rollback, and the restore timer)
+  need_root
   [ -n "$P" ] && return 0
   exec 9>/run/m5-host-guard.lock
   flock -w 120 9 || die "another m5-host-guard operation is running"
@@ -814,6 +837,7 @@ case $cmd in
   lift) lock; load_settings; do_lift "${2:-120}" ;;
   restore) lock; load_settings; do_restore ;;
   rollback) lock; do_rollback ;;
+  check-net) need_root; do_check_net ;;
   render-nft) do_render() { validate_settings; render_nft; }; do_render ;;
   *) die "usage: $0 plan|apply|verify|lift [minutes]|restore|rollback" ;;
 esac

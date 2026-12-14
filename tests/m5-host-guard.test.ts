@@ -25,7 +25,8 @@ case $1 in
     case "$*" in *SocketBindDeny*) [ -z "\${STUB_NOBIND:-}" ] && echo "tcp:8080 tcp:8091"; exit 0 ;; esac
     [ -n "\${STUB_LS:-}" ] || exit 0
     case "$*" in
-      *"-p Id"*) echo llama-swap.service ;;
+      *"-p LoadState"*) echo loaded ;;
+      *"-p Group"*) echo llama-swap ;;
       *"-p MainPID"*) echo 555 ;;
       *"-p User"*) echo llama-swap ;;
       *"-p SupplementaryGroups"*) echo "$STUB_LS" ;;
@@ -175,7 +176,7 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     expect(r.status, r.stderr + r.stdout).toBe(3);
     expect(r.stdout).toContain("GPU barrier INCOMPLETE");
     expect(r.stdout).toContain("world-accessible");
-    expect(existsSync(join(dir, "etc/udev/rules.d/70-m5-host-guard-gpu.rules"))).toBe(false);
+    expect(existsSync(join(dir, "etc/udev/rules.d/99-m5-host-guard-gpu.rules"))).toBe(false);
     expect(run("rollback").status).toBe(0);
     env.STUB_LS = "render video";
     // Configured with render but the running process predates it: nothing is narrowed.
@@ -190,12 +191,12 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     expect(r.status, r.stderr + r.stdout).toBe(0);
     expect(r.stdout).toContain("narrowed");
     expect((readFileSync(join(dir, "state/log"), "utf8"))).toMatch(/chgrp render .*\/dev\/kfd/);
-    expect(readFileSync(join(dir, "etc/udev/rules.d/70-m5-host-guard-gpu.rules"), "utf8")).toContain('KERNEL=="kfd", GROUP="render", MODE="0660"');
-    expect(readFileSync(join(dir, "etc/udev/rules.d/70-m5-host-guard-gpu.rules"), "utf8")).not.toContain("renderD");
+    expect(readFileSync(join(dir, "etc/udev/rules.d/99-m5-host-guard-gpu.rules"), "utf8")).toContain('KERNEL=="kfd", GROUP:="render", MODE:="0660"');
+    expect(readFileSync(join(dir, "etc/udev/rules.d/99-m5-host-guard-gpu.rules"), "utf8")).not.toContain("renderD");
     chmodSync(join(dir, "dev", "kfd"), 0o666);
     expect(run("verify").stdout).toContain("world-accessible again");
     expect(run("rollback").status).toBe(0);
-    expect(existsSync(join(dir, "etc/udev/rules.d/70-m5-host-guard-gpu.rules"))).toBe(false);
+    expect(existsSync(join(dir, "etc/udev/rules.d/99-m5-host-guard-gpu.rules"))).toBe(false);
   });
 
   it("plan is read-only and names what would be blocked", () => {
@@ -243,7 +244,7 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     expect(unit).toContain("PartOf=nftables.service");
     expect(unit).toContain("ReloadPropagatedFrom=nftables.service");
     expect(unit).toContain("ExecReload=/usr/sbin/nft -f /etc/m5-host-guard/tailnet.nft");
-    expect(readFileSync(join(dir, "etc/systemd/system/m5-host-guard-net-check.timer"), "utf8")).toContain("OnUnitActiveSec=2min");
+    expect(readFileSync(join(dir, "etc/systemd/system/m5-host-guard-net-check.timer"), "utf8")).toContain("OnCalendar=*:0/2");
     expect(existsSync(join(dir, "usr/local/sbin/m5-host-guard"))).toBe(true);
     // Idempotent.
     const again = run("apply");
@@ -319,6 +320,7 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
 
   it("allows the ssh port that only appears in ListenAddress, and checks socket-bind denials", () => {
     env.STUB_LISTEN = "listenaddress [::]:2222";
+    env.STUB_SS_EXTRA = "tcp LISTEN 0 128 [::]:2222 [::]:* users:((\"sshd\",pid=2,fd=4))";
     expect(run("render-nft").stdout).toContain("tcp dport { 22, 8080 } accept");
     const r = run("apply");
     expect(r.status, r.stderr).toBe(0);
@@ -343,6 +345,28 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     expect(r.status).not.toBe(0);
     expect(r.stderr).toContain("sshd listens on port 2200");
     expect(existsSync(join(dir, "etc/m5-host-guard/accounts"))).toBe(false);
+  });
+
+  it("check-net re-loads a table whose rules were flushed", () => {
+    expect(run("apply").status).toBe(0);
+    writeFileSync(join(dir, "state/loaded"), "table inet m5_host_guard {\n}\n");
+    const r = run("check-net");
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain("re-loading");
+    expect(readFileSync(join(dir, "state/loaded"), "utf8")).toContain("tcp dport { 22, 8080 } accept");
+  });
+
+  it("apply fails closed when a login cgroup cannot be read", () => {
+    const procs = join(env.CG, "user.slice/user-1000.slice/cgroup.procs");
+    writeFileSync(procs, "1\n");
+    chmodSync(procs, 0o000);
+    const readable = spawnSync("cat", [procs]).status === 0;   // root reads it anyway
+    if (!readable) {
+      const r = run("apply");
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain("GPU process check incomplete");
+    }
+    chmodSync(procs, 0o644);
   });
 
   it("verify fails when the table recovery timer is stopped", () => {
