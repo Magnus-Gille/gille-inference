@@ -28,13 +28,91 @@ stays content-blind" and "Secrets and live state never enter Git").
 | Network | The Remote Control transport is outbound HTTPS only, with no inbound port. An OS firewall rule keyed on the `claude-op` UID rejects loopback TCP except the gateway port, so tools cannot reach the model backend around gateway admission or the GPU lease. This is a **prerequisite** for starting the service (see "Loopback isolation"). |
 | Supervision | systemd **system** unit running as `claude-op` in a **dedicated** tmux socket, `Restart=always`, refusing to start unless the loopback rule is loaded. |
 
-This supervised unit is the **only** sanctioned Remote Control server on the M5. Do not start
+This supervised unit, together with the per-project units below, is the **only** sanctioned Remote Control server on the M5. Do not start
 `claude remote-control` by hand, and do not run Remote Control sessions outside this unit (other on-box agent workloads, such as
 the gateway's `code_loop` cage, use their own supervised, hardened units); see
 [ADR-010](./adr-010-m5-host-security-ownership.md).
 
 All invariants in `AGENTS.md` still apply: the serial GPU and its lease, controlled-evaluation
 envelopes, and production changes only on the owner's explicit confirmation.
+
+## Other projects (INFER-591, INFER-596)
+
+Other projects never share `claude-op` (an approved command in one project could otherwise change
+state that another unit executes, outside its caps). Each approved project gets its **own**
+service account `claude-<name>` and its own system unit `claude-rc-<name>.service`, installed by
+[`deploy/claude-op/project-rc.sh`](../deploy/claude-op/project-rc.sh). The base unit and
+`harden.sh` are unchanged.
+
+| Control | Setting |
+| --- | --- |
+| Identity | `claude-<name>`, only its own group, no sudo, home `0750`. The script re-runs the OS boundary check as that account (gateway secrets and data, `/home/magnus`, `/home/claude-op`, other accounts) and aborts on anything readable. |
+| Settings | The host-wide managed settings from `harden.sh` and the root-owned `--settings` file; `--permission-mode default`, `--spawn worktree`. A root precheck (`check-policy.sh`) verifies the full harden.sh contract, an empty root-owned drop-in directory and root ownership before **every** start, including after a reboot or restart. |
+| Network | UID nft table `claude_rc_<name>`, loaded and verified by a root precheck before every start: DNS only to the systemd-resolved stub, every local address refused (backend, gateway, tailnet IP, ssh), private, CGNAT/tailnet, link-local and multicast ranges refused, IPv6 refused, public internet only via the default gateway. Independent of nftables, the unit's cgroup filter `IPAddressDeny` refuses all of `127.0.0.0/8` (except the DNS stub), the private, CGNAT/tailnet and link-local ranges and IPv6, in both directions: the backend and gateway stay unreachable even while the host firewall is flushed or reloading, and nothing in the unit is reachable from the tailnet or LAN. Before every start the root precheck, running inside the unit's cgroup, proves the kernel enforces that filter (a probe as `nobody`, which no nft rule matches, must fail with EPERM) and loads an input rule (`claude_rc_<name>_in`, `socket cgroupv2`) that drops every new inbound connection to a socket of the unit. `/run/tailscale` is masked in the units and, because tailscaled recreates it on restart, the account is also denied the directory by ACL (re-applied by a tailscaled drop-in on every tailscaled start; every unit start and the guard require it). |
+| Listening | `SocketBindDeny=any`, plus the inbound rule above for implicit binds: nothing in the unit can take an IP connection, and no project gets loopback TCP. A CPU model server the project runs **inside** its capped unit listens on a UNIX socket in the unit's private `/tmp` (`llama-server --host /tmp/<x>.sock`; clients connect over the same socket), which no other account or unit can reach. No GPU (`PrivateDevices=yes`, no `render`/`video`), no production backend, no other local service. This is the sanctioned replacement for hand-started servers as `magnus` (INFER-595). |
+| Memory | `MemoryMax` (no swap), `MemoryHigh`, private `/dev/shm` with a size. A root precheck refuses to start unless `MemAvailable >= MemoryMax + floor`; a root guard unit bound to the project unit (itself OOM-protected) polls every 0.2 s without forking, in a loop separate from its process and table scans, and writes `cgroup.kill` when `MemAvailable` falls below the floor or cannot be read. GPU memory on the M5 is host RAM outside any cgroup and admission does not see these units, so this is **best effort within about a second plus teardown**, not a guarantee: a model load faster than that can still fail. `OOMScoreAdjust=1000` (models: 900) is the last resort. A deterministic link to admission (stop project units before a large model load) would be a production change with its own ticket. |
+| CPU and IO | `CPUQuota`, `CPUWeight=idle`, `Nice=19`, `IOSchedulingClass=idle`. |
+| Escapes | `PrivateTmp`, own tmux socket under `/run/claude-rc-<name>/`, `NoNewPrivileges`, `RestrictSUIDSGID`, `RestrictAddressFamilies`. The account is denied in cron (and in at when an at policy file exists; with none, only root may use at), a polkit rule forbids linger, and `add` aborts on an existing crontab, at job, linger or `~/.ssh/authorized_keys`. After bootstrap the account is locked with a `nologin` shell (blocks sshd, Tailscale SSH, su and console logins), sshd gets `DenyUsers` for it, and its `user-<uid>.slice` is capped (512 MiB, no network) as a backstop. The guard also kills any process of the account found outside the unit (and its console unit), through a pidfd so a recycled PID is never signalled, and kills the unit if its egress or inbound table disappears. No root process ever connects to the project's tmux socket. |
+| Fail-closed | Any abort, including on a re-apply of a running unit, leaves the unit stopped and disabled. It is enabled only after the caps are verified with `systemctl show` and in the cgroup files. |
+
+Approved projects (a new one, or bigger caps, needs a reviewed change to the allow-list and an
+`INFER` ticket):
+
+| Name | Account and folder | Caps | Ticket |
+| --- | --- | --- | --- |
+| `sagascript` | `claude-sagascript`, `~/work/sagascript` | 40 GiB, 16 CPUs, 1 session, 16 GiB host reserve | INFER-591 |
+| `dronelab` | `claude-dronelab`, `~/work/dronelab` | 32 GiB, 16 CPUs, 2 sessions, 16 GiB host reserve, model servers on UNIX sockets only | INFER-596 |
+
+**Owner preparation (once per project, as the admin user; start no agent session here).**
+Example for `sagascript`; for `dronelab` replace every `sagascript` with `dronelab`:
+
+```sh
+sudo useradd --system --create-home --home-dir /home/claude-sagascript --shell /bin/bash --user-group claude-sagascript
+sudo chmod 750 /home/claude-sagascript
+sudo -iu claude-sagascript
+#   now as claude-sagascript:
+#   curl -fsSL https://claude.ai/install.sh | bash
+#   git clone <the project's repository> ~/work/sagascript
+#   cd ~/work/sagascript && ~/.local/bin/claude auth login   # the owner's claude.ai subscription
+#   exit                     # start NO claude session here; leave no process of the account running
+ACCEPT_CLAUDE_SHA256=<digest that passed the behavioural checks> bash deploy/claude-op/project-rc.sh add sagascript   # from a checkout of the accepted revision
+```
+
+The installer streams the vendor's Claude Code installer into `bash`; the project's INFER ticket
+records that trust, as for `claude-op`. Bootstrap runs only non-session commands (install, clone,
+`auth login`). `add` records workspace trust for the folder in the account's `~/.claude.json`
+(that one key only) instead of an interactive session outside the unit. To look at the server or
+answer a first-start question ("Enable Remote Control?"), run
+`bash deploy/claude-op/project-rc.sh console sagascript` (Ctrl-b d to detach). It never attaches
+as root: a tmux server can make its clients run commands, so the client runs as the project
+account in a transient, capped unit `claude-rc-<name>-console` without network, on a fresh pty
+that systemd proxies, so the project never holds the operator's terminal. The server appears as the Remote Control environment `m5-<name>`, so the
+project's cloud threads can start sessions there that keep running when the owner's laptop sleeps.
+
+`add` locks the account and sets its shell to `nologin`. It always stops the unit first and starts
+it fresh (open sessions are archived), because its checks run commands as the account. Later
+maintenance, for example a new login when the subscription login expires:
+`bash deploy/claude-op/project-rc.sh login sagascript`, then `add` again with the unchanged
+accepted digest (`login` prints the exact command). `login` first reloads
+the project's egress table, so it also works after a reboot while the unit was disabled.
+
+**Accepted binary.** `add` pins the digest of the account's `claude` binary and installs a
+root-owned copy at `/etc/claude-op/projects/<name>/claude`, which is the only binary the units and
+`login` execute (never the project's writable launcher); every start (and `login`) re-checks the
+copy's digest, the account's groups, the tailscaled ACL and the effective cgroup caps; the unit sets `DISABLE_AUTOUPDATER=1`. `add` accepts only a digest the
+owner passes explicitly as `ACCEPT_CLAUDE_SHA256=<sha>` after running the base runbook's
+behavioural approval checks for that build (another account's installed binary is no evidence; it
+may have auto-updated since). `add` prints the digest it found. An update therefore means: install it, run the checks, run `add` again. `login` stops the server
+and runs `claude auth login` as the account in a transient unit `claude-rc-<name>-login` with the
+server's network, device and `/run/tailscale` limits and small caps, never as a plain `sudo -u`.
+`add`, `remove` and `login` hold a per-project lock, so they never overlap. The console unit also
+hides `/run/tailscale`. `project-rc.sh remove <name>` works only for an installed project; it stops and
+deletes the units, locks the account and keeps its egress table until the account is deleted.
+
+Rules for the sessions: a guard kill ends the job, so long jobs checkpoint and resume; only public
+data and the project's own code (transcripts go to Anthropic); results stay in the account's home
+or are pushed by the project's own means. `/proc` shows only the account's own processes
+(`ProtectProc=invisible`); `/proc/meminfo` and `/proc/cpuinfo` stay visible for model runtimes.
 
 ## Installation (owner, one time)
 
@@ -338,7 +416,9 @@ keep the server alive and hide the exit from systemd.
   as `claude-op` (the ADR-010 owner carve-out for install and login; no session), then
   `sudo systemctl restart claude-rc`.
 - **Network loss:** server mode exits after roughly ten minutes offline; the unit restarts it.
-- **Removal:** finish open sessions, then as the admin user:
+- **Removal:** finish or hand over open sessions, base and project alike. Then
+  `project-rc.sh remove <name>` for every installed project (see `/etc/claude-op/projects/`),
+  because they use `/etc/claude-op` too, and, as the admin user:
   `sudo systemctl disable --now claude-rc`, `sudo rm /etc/systemd/system/claude-rc.service`,
   `sudo nft delete table inet claude_op`, `sudo rm -r /etc/claude-op`, remove only the keys this
   installation added to `/etc/claude-code/managed-settings.json` (compare with the saved copy; if
