@@ -1,0 +1,429 @@
+<!doctype html>
+<html lang="sv">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Röstassistent · M5</title>
+<!--
+  INFER-610 voice client. Hand-maintained, fully self-contained (inline CSS/JS, no external
+  assets) and served unauthenticated at GET /voice. The page holds no credential: the caller
+  pastes their own gateway key, and every model call goes through the ordinary authenticated,
+  admitted, metered gateway routes on the same origin:
+    speech → POST /v1/audio/transcriptions (whisper-1 = KB-Whisper-Large, language sv)
+    text   → POST /v1/chat/completions (stream, default qwen4-35b-a3b, thinking off)
+    voice  → the browser's own Swedish speech synthesis (no server TTS yet)
+  Audio leaves the device only as one 16 kHz mono WAV per detected utterance.
+-->
+<style>
+  :root { --bg:#0f1115; --card:#181b22; --fg:#e8e8ea; --muted:#9aa0aa; --acc:#4f8cff; --ok:#38b26b; --warn:#e0a030; --err:#e05050; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:16px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif; background:var(--bg); color:var(--fg); }
+  main { max-width:720px; margin:0 auto; padding:16px; }
+  h1 { font-size:20px; margin:4px 0 12px; }
+  .card { background:var(--card); border-radius:12px; padding:14px; margin-bottom:12px; }
+  label { display:block; font-size:13px; color:var(--muted); margin:8px 0 4px; }
+  input, select { width:100%; padding:10px; border-radius:8px; border:1px solid #333a46; background:#0f1218; color:var(--fg); font-size:15px; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .row label { margin:0; color:var(--fg); font-size:14px; display:flex; gap:6px; align-items:center; }
+  .row input[type=checkbox] { width:auto; }
+  button { padding:14px 18px; border:0; border-radius:10px; font-size:17px; font-weight:600; cursor:pointer; background:var(--acc); color:#fff; }
+  button.stop { background:var(--err); }
+  button.ghost { background:#2a303b; font-size:14px; padding:8px 12px; font-weight:500; }
+  #talk { width:100%; }
+  #state { font-size:15px; margin-top:10px; display:flex; align-items:center; gap:8px; }
+  #dot { width:12px; height:12px; border-radius:50%; background:#555; flex:none; }
+  #meter { height:6px; background:#252a33; border-radius:3px; overflow:hidden; margin-top:8px; }
+  #meter > div { height:100%; width:0; background:var(--ok); transition:width .08s linear; }
+  #log { display:flex; flex-direction:column; gap:8px; }
+  .msg { padding:10px 12px; border-radius:10px; max-width:92%; white-space:pre-wrap; }
+  .user { align-self:flex-end; background:#24406e; }
+  .asst { align-self:flex-start; background:#262b35; }
+  .sys { align-self:center; color:var(--muted); font-size:13px; }
+  .err { color:var(--err); }
+  .meta { font-size:12px; color:var(--muted); margin-top:4px; }
+  details summary { cursor:pointer; color:var(--muted); font-size:14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Röstassistent på M5:an</h1>
+
+  <div class="card">
+    <label for="key">Din gateway-nyckel (hs_…)</label>
+    <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="hs_..." />
+    <div class="row" style="margin-top:8px">
+      <label><input id="remember" type="checkbox" /> Kom ihåg på den här enheten</label>
+    </div>
+    <details style="margin-top:10px">
+      <summary>Inställningar</summary>
+      <label for="model">Språkmodell</label>
+      <select id="model"><option value="qwen4-35b-a3b">qwen4-35b-a3b</option></select>
+      <label for="voice">Röst (från din enhet)</label>
+      <select id="voice"></select>
+      <div class="row" style="margin-top:10px">
+        <label><input id="bargein" type="checkbox" checked /> Avbryt svaret när jag börjar prata</label>
+      </div>
+      <label for="sens">Mikrofonkänslighet</label>
+      <input id="sens" type="range" min="1" max="10" value="5" />
+      <label for="sysprompt">Instruktion till assistenten</label>
+      <input id="sysprompt" value="Du är en hjälpsam röstassistent som pratar svenska. Svara kort och naturligt, som i ett samtal, med en till tre meningar. Använd aldrig listor, rubriker, emojis eller markdown, eftersom svaret läses upp." />
+    </details>
+  </div>
+
+  <div class="card">
+    <button id="talk">Starta samtal</button>
+    <div id="state"><span id="dot"></span><span id="stateText">Inte igång</span></div>
+    <div id="meter"><div></div></div>
+    <div class="row" style="margin-top:10px">
+      <button id="clear" class="ghost">Rensa samtalet</button>
+    </div>
+  </div>
+
+  <div class="card"><div id="log"><div class="msg sys">Tryck på Starta samtal och prata. Svaret läses upp när du har slutat prata.</div></div></div>
+</main>
+
+<script>
+"use strict";
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const KEY_STORE = "m5voice.key";
+  const TARGET_RATE = 16000;
+  const MAX_UTTERANCE_S = 30;
+  const END_SILENCE_MS = 800;
+  const PREROLL_MS = 300;
+  const MIN_SPEECH_MS = 250;
+  const MAX_TURNS = 12;
+  // Common Whisper hallucinations on silence/noise; never send these to the language model.
+  const HALLUCINATIONS = [/^tack för att (du|ni) (har )?(tittat|lyssnat)/i, /^textning/i, /^undertext/i, /^\W*$/];
+
+  const keyEl = $("key"), rememberEl = $("remember"), modelEl = $("model"), voiceEl = $("voice");
+  const bargeEl = $("bargein"), sensEl = $("sens"), sysEl = $("sysprompt");
+  const talkBtn = $("talk"), stateText = $("stateText"), dot = $("dot"), meterBar = $("meter").firstElementChild;
+  const logEl = $("log");
+
+  const saved = localStorage.getItem(KEY_STORE);
+  if (saved) { keyEl.value = saved; rememberEl.checked = true; }
+  rememberEl.addEventListener("change", () => { if (!rememberEl.checked) localStorage.removeItem(KEY_STORE); });
+
+  let history = [];
+  let running = false;
+  let stream = null, ctx = null, src = null, proc = null;
+  let phase = "idle"; // idle | listening | capturing | thinking | speaking
+  let turnAbort = null;
+  let turnId = 0;
+
+  // ── UI helpers ─────────────────────────────────────────────────────────────────
+  function setPhase(p, text) {
+    phase = p;
+    const colors = { idle:"#555", listening:"var(--ok)", capturing:"var(--acc)", thinking:"var(--warn)", speaking:"#b070ff" };
+    dot.style.background = colors[p] || "#555";
+    stateText.textContent = text || { idle:"Inte igång", listening:"Lyssnar …", capturing:"Hör dig …", thinking:"Tänker …", speaking:"Pratar …" }[p];
+  }
+  function addMsg(cls, text) {
+    const d = document.createElement("div");
+    d.className = "msg " + cls;
+    d.textContent = text;
+    logEl.appendChild(d);
+    d.scrollIntoView({ block: "end", behavior: "smooth" });
+    return d;
+  }
+  function addMeta(el, text) {
+    const m = document.createElement("div");
+    m.className = "meta";
+    m.textContent = text;
+    el.appendChild(m);
+  }
+  $("clear").addEventListener("click", () => { history = []; logEl.textContent = ""; addMsg("sys", "Samtalet är rensat."); });
+
+  function apiKey() {
+    const k = keyEl.value.trim();
+    if (rememberEl.checked && k) localStorage.setItem(KEY_STORE, k);
+    return k;
+  }
+  async function gatewayError(res) {
+    let msg = "HTTP " + res.status;
+    try { const j = await res.json(); if (j && j.error && j.error.message) msg += ": " + j.error.message; } catch {}
+    if (res.status === 401) msg = "Nyckeln godkändes inte (401).";
+    if (res.status === 503) msg += " (M5:an är upptagen just nu, försök igen strax)";
+    return new Error(msg);
+  }
+
+  // ── Voices ─────────────────────────────────────────────────────────────────────
+  const synth = window.speechSynthesis;
+  function loadVoices() {
+    if (!synth) return;
+    const voices = synth.getVoices();
+    const sv = voices.filter(v => /^sv/i.test(v.lang));
+    const list = sv.length ? sv : voices;
+    const prev = voiceEl.value;
+    voiceEl.textContent = "";
+    for (const v of list) {
+      const o = document.createElement("option");
+      o.value = v.name; o.textContent = v.name + " (" + v.lang + ")";
+      voiceEl.appendChild(o);
+    }
+    if (prev) voiceEl.value = prev;
+  }
+  if (synth) { loadVoices(); synth.addEventListener?.("voiceschanged", loadVoices); }
+
+  function currentVoice() {
+    return synth ? synth.getVoices().find(v => v.name === voiceEl.value) || null : null;
+  }
+
+  // Sentence queue: speak each finished sentence as soon as the stream produces it.
+  let speakQueue = 0;
+  function speak(text, myTurn) {
+    const clean = text.replace(/[*_#`>|]/g, "").trim();
+    if (!clean || !synth || myTurn !== turnId) return;
+    const u = new SpeechSynthesisUtterance(clean);
+    const v = currentVoice();
+    if (v) { u.voice = v; u.lang = v.lang; } else { u.lang = "sv-SE"; }
+    speakQueue++;
+    u.onstart = () => { if (myTurn === turnId) setPhase("speaking"); };
+    u.onend = u.onerror = () => {
+      speakQueue = Math.max(0, speakQueue - 1);
+      if (speakQueue === 0 && myTurn === turnId && phase === "speaking" && running) setPhase("listening");
+    };
+    synth.speak(u);
+  }
+  function stopSpeaking() { speakQueue = 0; if (synth) synth.cancel(); }
+
+  // ── Audio capture + energy VAD ─────────────────────────────────────────────────
+  let noiseFloor = 0.004;
+  let frames = [];          // Float32Array chunks of the current utterance
+  let preroll = [];         // recent chunks before speech start
+  let prerollLen = 0;
+  let speechMs = 0, silenceMs = 0, capturedMs = 0;
+  let loudStreak = 0;
+
+  function threshold() {
+    const sens = Number(sensEl.value); // 1 (deaf) … 10 (very sensitive)
+    const factor = 6 - sens * 0.45;    // ~5.5 … ~1.5 × noise floor
+    let t = Math.max(noiseFloor * factor, 0.006 + (10 - sens) * 0.002);
+    // While the assistant talks, demand more energy so its own voice (after echo cancellation)
+    // does not trigger a barge-in.
+    if (phase === "speaking") t *= 2.5;
+    return t;
+  }
+
+  function onAudio(e) {
+    const input = e.inputBuffer.getChannelData(0);
+    const chunk = new Float32Array(input);
+    const ms = (chunk.length / ctx.sampleRate) * 1000;
+    let sum = 0;
+    for (let i = 0; i < chunk.length; i++) sum += chunk[i] * chunk[i];
+    const rms = Math.sqrt(sum / chunk.length);
+    meterBar.style.width = Math.min(100, rms * 900) + "%";
+    const loud = rms > threshold();
+
+    if (phase === "capturing") {
+      frames.push(chunk);
+      capturedMs += ms;
+      if (loud) { speechMs += ms; silenceMs = 0; } else { silenceMs += ms; }
+      if (silenceMs >= END_SILENCE_MS || capturedMs >= MAX_UTTERANCE_S * 1000) endUtterance();
+      return;
+    }
+
+    if (!loud) noiseFloor = noiseFloor * 0.95 + rms * 0.05; // adapt only on quiet frames
+    preroll.push(chunk); prerollLen += ms;
+    while (prerollLen > PREROLL_MS && preroll.length > 1) { prerollLen -= (preroll.shift().length / ctx.sampleRate) * 1000; }
+
+    const canStart = phase === "listening" || ((phase === "speaking" || phase === "thinking") && bargeEl.checked);
+    loudStreak = loud ? loudStreak + 1 : 0;
+    if (canStart && loudStreak >= 2) {
+      if (phase === "speaking" || phase === "thinking") interruptTurn();
+      frames = preroll.slice(); preroll = []; prerollLen = 0;
+      speechMs = ms * 2; silenceMs = 0; capturedMs = 0; loudStreak = 0;
+      setPhase("capturing");
+    }
+  }
+
+  function interruptTurn() {
+    turnId++;
+    if (turnAbort) { turnAbort.abort(); turnAbort = null; }
+    stopSpeaking();
+  }
+
+  function endUtterance() {
+    const chunks = frames; frames = [];
+    const enough = speechMs >= MIN_SPEECH_MS;
+    setPhase("listening");
+    if (!enough) return;
+    const wav = encodeWav(downsample(concat(chunks), ctx.sampleRate, TARGET_RATE), TARGET_RATE);
+    runTurn(wav).catch(err => { if (err.name !== "AbortError") { addMsg("sys err", String(err.message || err)); if (running) setPhase("listening"); } });
+  }
+
+  function concat(chunks) {
+    let n = 0; for (const c of chunks) n += c.length;
+    const out = new Float32Array(n); let o = 0;
+    for (const c of chunks) { out.set(c, o); o += c.length; }
+    return out;
+  }
+  function downsample(buf, from, to) {
+    if (from === to) return buf;
+    const ratio = from / to, n = Math.floor(buf.length / ratio), out = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const s = Math.floor(i * ratio), e = Math.min(buf.length, Math.floor((i + 1) * ratio));
+      let acc = 0; for (let j = s; j < e; j++) acc += buf[j];
+      out[i] = acc / Math.max(1, e - s);
+    }
+    return out;
+  }
+  function encodeWav(samples, rate) {
+    const buf = new ArrayBuffer(44 + samples.length * 2), v = new DataView(buf);
+    const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+    w(0, "RIFF"); v.setUint32(4, 36 + samples.length * 2, true); w(8, "WAVE");
+    w(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    w(36, "data"); v.setUint32(40, samples.length * 2, true);
+    for (let i = 0; i < samples.length; i++) { const s = Math.max(-1, Math.min(1, samples[i])); v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true); }
+    return new Blob([buf], { type: "audio/wav" });
+  }
+
+  // ── One conversational turn: transcribe → stream chat → speak sentences ─────────
+  async function runTurn(wav) {
+    const key = apiKey();
+    if (!key) throw new Error("Klistra in din gateway-nyckel först.");
+    const myTurn = ++turnId;
+    const abort = new AbortController(); turnAbort = abort;
+    setPhase("thinking", "Skriver ut …");
+    const t0 = performance.now();
+
+    const fd = new FormData();
+    fd.append("file", wav, "tal.wav");
+    fd.append("model", "whisper-1");
+    fd.append("language", "sv");
+    fd.append("response_format", "json");
+    const tr = await fetch("/v1/audio/transcriptions", { method: "POST", headers: { authorization: "Bearer " + key }, body: fd, signal: abort.signal });
+    if (!tr.ok) throw await gatewayError(tr);
+    const text = ((await tr.json()).text || "").trim();
+    const t1 = performance.now();
+    if (myTurn !== turnId) return;
+    if (!text || HALLUCINATIONS.some(r => r.test(text))) { setPhase("listening"); return; }
+    addMsg("user", text);
+
+    history.push({ role: "user", content: text });
+    history = history.slice(-MAX_TURNS * 2);
+    setPhase("thinking");
+    const body = {
+      model: modelEl.value,
+      stream: true,
+      max_tokens: 400,
+      temperature: 0.6,
+      chat_template_kwargs: { enable_thinking: false },
+      messages: [{ role: "system", content: sysEl.value }, ...history],
+    };
+    const res = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: "Bearer " + key, "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: abort.signal,
+    });
+    if (!res.ok) throw await gatewayError(res);
+
+    const bubble = addMsg("asst", "");
+    let full = "", pending = "", firstToken = 0;
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    const flushSentences = (final) => {
+      // Speak complete sentences as they arrive; keep the tail until it ends.
+      const re = /[^.!?…:;\n]+[.!?…:;\n]+["')\]]*\s*/g;
+      let m, last = 0;
+      while ((m = re.exec(pending)) !== null) { speak(m[0], myTurn); last = re.lastIndex; }
+      pending = pending.slice(last);
+      if (final && pending.trim()) { speak(pending, myTurn); pending = ""; }
+    };
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let nl;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
+          if (!line.startsWith("data:")) continue;
+          const data = line.slice(5).trim();
+          if (data === "[DONE]") continue;
+          let j; try { j = JSON.parse(data); } catch { continue; }
+          if (j.error) throw new Error(j.error.message || "Fel från gatewayen");
+          const delta = j.choices && j.choices[0] && j.choices[0].delta;
+          const piece = delta && typeof delta.content === "string" ? delta.content : "";
+          if (!piece) continue;
+          if (!firstToken) firstToken = performance.now();
+          full += piece; pending += piece;
+          bubble.textContent = full;
+          flushSentences(false);
+        }
+      }
+      flushSentences(true);
+    } finally {
+      if (turnAbort === abort) turnAbort = null;
+    }
+    if (myTurn !== turnId) return;
+    history.push({ role: "assistant", content: full });
+    addMeta(bubble, "tal→text " + Math.round(t1 - t0) + " ms · första ord " + (firstToken ? Math.round(firstToken - t1) + " ms" : "–") + " · " + modelEl.value);
+    if (speakQueue === 0 && running) setPhase("listening");
+  }
+
+  // ── Start / stop ───────────────────────────────────────────────────────────────
+  async function start() {
+    if (!apiKey()) { addMsg("sys err", "Klistra in din gateway-nyckel först."); return; }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      addMsg("sys err", "Webbläsaren ger ingen mikrofon här. Sidan måste öppnas över https.");
+      return;
+    }
+    // Unlock speech synthesis on iOS/Safari inside the user gesture.
+    if (synth) { const u = new SpeechSynthesisUtterance(" "); u.volume = 0; synth.speak(u); }
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    await ctx.resume();
+    src = ctx.createMediaStreamSource(stream);
+    proc = ctx.createScriptProcessor(2048, 1, 1);
+    proc.onaudioprocess = onAudio;
+    src.connect(proc);
+    // ScriptProcessor only runs while connected to the destination; route it through a muted gain.
+    const mute = ctx.createGain(); mute.gain.value = 0;
+    proc.connect(mute); mute.connect(ctx.destination);
+    running = true;
+    talkBtn.textContent = "Avsluta samtal"; talkBtn.classList.add("stop");
+    setPhase("listening");
+    loadModels(apiKey());
+  }
+  function stop() {
+    running = false;
+    interruptTurn();
+    if (proc) { proc.disconnect(); proc.onaudioprocess = null; proc = null; }
+    if (src) { src.disconnect(); src = null; }
+    if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+    if (ctx) { ctx.close(); ctx = null; }
+    frames = []; preroll = []; prerollLen = 0;
+    meterBar.style.width = "0";
+    talkBtn.textContent = "Starta samtal"; talkBtn.classList.remove("stop");
+    setPhase("idle");
+  }
+  talkBtn.addEventListener("click", () => {
+    if (running) stop();
+    else start().catch(err => { stop(); addMsg("sys err", "Kunde inte starta mikrofonen: " + (err.message || err)); });
+  });
+
+  let modelsLoaded = false;
+  async function loadModels(key) {
+    if (modelsLoaded) return;
+    try {
+      const r = await fetch("/v1/models", { headers: { authorization: "Bearer " + key } });
+      if (!r.ok) return;
+      const ids = ((await r.json()).data || []).map(m => m.id)
+        .filter(id => !/^(whisper|kb-whisper|embedding|image-)/.test(id));
+      if (!ids.length) return;
+      const keep = modelEl.value;
+      modelEl.textContent = "";
+      for (const id of ids) { const o = document.createElement("option"); o.value = id; o.textContent = id; modelEl.appendChild(o); }
+      modelEl.value = ids.includes(keep) ? keep : ids[0];
+      modelsLoaded = true;
+    } catch {}
+  }
+})();
+</script>
+</body>
+</html>

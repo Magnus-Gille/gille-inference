@@ -578,6 +578,20 @@
     <summary>How to use it</summary>
     <div class="docs-body">
 
+      <!-- VOICE (INFER-610) -->
+      <div class="docs-section">
+        <h3>Voice assistant (Swedish)</h3>
+        <p>
+          Open <span class="badge mono">/voice</span> on this host in a phone or desktop browser over https,
+          paste your key and talk. Each utterance is transcribed by
+          <span class="badge mono">whisper-1</span> and answered by
+          <span class="badge mono">qwen4-35b-a3b</span> (thinking off) through the normal
+          authenticated routes, so the usual credits, rate limits and admission apply. The reply is
+          read aloud by your device&#8217;s own speech synthesis; no server-side voice is used yet.
+          Your key needs access to both models.
+        </p>
+      </div>
+
       <!-- HTTP API -->
       <div class="docs-section">
         <h3>HTTP API</h3>

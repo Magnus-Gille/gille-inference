@@ -297,6 +297,40 @@ describe("portal page", () => {
   });
 });
 
+// ─── GET /voice (INFER-610 Swedish voice client) ──────────────────────────────────
+
+describe("voice page", () => {
+  it("GET /voice serves the self-contained voice client unauthenticated", async () => {
+    const res = await fetch(url("/voice"));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toMatch(/text\/html/);
+    const body = await res.text();
+    expect(body).toContain("Röstassistent");
+    // Only same-origin gateway routes; no external hosts and no embedded credential.
+    expect(body).toContain("/v1/audio/transcriptions");
+    expect(body).toContain("/v1/chat/completions");
+    expect(body).not.toMatch(/https?:\/\/(?!www\.w3\.org)/);
+    expect(body).not.toMatch(/hs_[A-Za-z0-9]{8,}/);
+  });
+
+  it("allows the microphone for its own origin only and keeps the portal hardening", async () => {
+    const res = await fetch(url("/voice"));
+    expect(res.headers.get("permissions-policy")).toBe("geolocation=(), camera=(), microphone=(self)");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("x-frame-options")).toBe("DENY");
+    const csp = res.headers.get("content-security-policy") ?? "";
+    expect(csp).toContain("default-src 'self'");
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect(csp).not.toMatch(/connect-src/);
+  });
+
+  it("the portal itself still denies the microphone", async () => {
+    const res = await fetch(url("/portal"));
+    expect(res.headers.get("permissions-policy")).toBe("geolocation=(), camera=(), microphone=()");
+  });
+});
+
 // ─── GET /portal/stats (PUBLIC, content-blind grand aggregate) ──────────────────────
 
 describe("GET /portal/stats", () => {

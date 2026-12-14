@@ -976,6 +976,39 @@ function portalHtml(embeddingMediaEnabled = false): string {
   return rendered;
 }
 
+// ─── Voice client (INFER-610) ─────────────────────────────────────────────────────
+
+const VOICE_HTML_PATH = join(dirname(fileURLToPath(import.meta.url)), "voice.html");
+let _voiceHtml: string | null = null;
+
+/**
+ * The Swedish voice-assistant page. Static, self-contained and credential-free: the caller pastes
+ * their own key and every model call goes through the ordinary authenticated routes
+ * (/v1/audio/transcriptions, /v1/chat/completions, /v1/models) on this same origin.
+ */
+function voiceHtml(): string {
+  if (_voiceHtml === null) _voiceHtml = readFileSync(VOICE_HTML_PATH, "utf-8");
+  return _voiceHtml;
+}
+
+/**
+ * Same hardening as sendHtml, except that this one page may ask for the microphone of its own
+ * origin. connect-src stays 'self' (via default-src), so captured audio can only reach this
+ * gateway's authenticated routes.
+ */
+function sendVoiceHtml(res: ServerResponse, html: string): void {
+  res.writeHead(200, {
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+    "content-security-policy": "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+    "x-frame-options": "DENY",
+    "referrer-policy": "no-referrer",
+    "permissions-policy": "geolocation=(), camera=(), microphone=(self)",
+  });
+  res.end(html);
+}
+
 // ─── hs CLI (client/hs.mjs — served unauthenticated so friends can install before they have a key) ──
 
 // hs.mjs lives two levels up from src/homeserver/ → repo root / client / hs.mjs.
@@ -5425,6 +5458,17 @@ export async function handleRequest(
       sendJson(res, 200, { ok: true });
       lctx.status = 200;
       lctx.outcome = "ok";
+      return;
+    }
+
+    // ─── Voice client page (UNauthenticated static HTML; INFER-610) ───
+    if (path === "/voice" && method === "GET") {
+      lctx.route = "/voice";
+      if (!throttlePublic()) return;
+      sendVoiceHtml(res, voiceHtml());
+      lctx.status = 200;
+      lctx.outcome = "ok";
+      lctx.admission = "n/a";
       return;
     }
 
