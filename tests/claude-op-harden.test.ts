@@ -133,6 +133,8 @@ describe("claude-op project-rc.sh", () => {
     expect(chk).toContain("grep -qx '0::/system.slice/$UNIT.service' /proc/self/cgroup");
     expect(chk).toContain("setpriv --reuid=65534");
     expect(chk).toContain('*"not permitted"*) ;;');
+    // A dropped SYN (timeout 124) counts only after a control probe to the DNS stub connects.
+    expect(chk).toContain('[ "\\$rc" = 124 ] && probe 127.0.0.53 53');
     expect(chk).toContain('ct state new socket cgroupv2 level 2 "system.slice/$UNIT.service" drop');
     expect(block("GRD")).toContain("${TABLE}_in");
   });
@@ -158,6 +160,19 @@ describe("claude-op project-rc.sh", () => {
     expect(consoleBlock).toContain("IPAddressDeny=any");
     expect(consoleBlock).toContain('BindsTo="$UNIT.service"');
     expect(block("GRD")).toContain('"0::/system.slice/$CONSOLE.service"');
+  });
+
+  it("confines console and login and serializes changes per project", () => {
+    const consoleBlock = p.slice(p.indexOf('if [ "$ACTION" = console ]'), p.indexOf("exec 8>"));
+    expect(consoleBlock).toContain("InaccessiblePaths=-/run/tailscale");
+    const login = p.slice(p.indexOf('if [ "$ACTION" = login ]'));
+    expect(login).toContain('--uid="$ACCT"');
+    expect(login).toContain("InaccessiblePaths=-/run/tailscale");
+    expect(login).toContain("PrivateDevices=yes");
+    expect(login).toContain('"$HOME_DIR/.local/bin/claude" auth login');
+    expect(p).not.toMatch(/sudo -u "?\$ACCT"? [^\n]*auth login/);
+    expect(p.indexOf("flock -n 8")).toBeLessThan(p.indexOf('if [ "$ACTION" = remove ]'));
+    expect(p).toContain('check -r "$d" list; check -x "$d" traverse; done');
   });
 
   it("records workspace trust without an agent session outside the unit", () => {

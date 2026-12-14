@@ -7,6 +7,7 @@
 #   bash deploy/claude-op/project-rc.sh add <name>      install/re-apply, verify and start
 #   bash deploy/claude-op/project-rc.sh remove <name>   stop, disable and delete the unit and rules
 #   bash deploy/claude-op/project-rc.sh console <name>  look at / answer the server's terminal
+#   bash deploy/claude-op/project-rc.sh login <name>    renew the account's claude.ai login (stops the unit)
 #
 # Only names in the allow-list are accepted for add; a new project or bigger caps need a reviewed
 # change and an INFER ticket. The account is claude-<name>. Host-wide managed settings
@@ -15,10 +16,10 @@
 # until verification passes, any abort leaves the unit stopped and disabled.
 set -euo pipefail
 export LC_ALL=C
-usage() { echo "usage: $0 add|remove|console <name>"; exit 2; }
+usage() { echo "usage: $0 add|remove|console|login <name>"; exit 2; }
 [ $# -eq 2 ] || usage
 ACTION=$1 NAME=$2
-case $ACTION in add|remove|console) ;; *) usage ;; esac
+case $ACTION in add|remove|console|login) ;; *) usage ;; esac
 [[ $NAME =~ ^[a-z][a-z0-9]{0,15}$ ]] && [ "$NAME" != op ] || { echo "ABORT: '$NAME' is not an approved project (invalid name)"; exit 1; }
 
 # Allow-list: name -> caps. MEM_HIGH throttles, MEM_MAX is the hard cgroup limit (no swap),
@@ -86,7 +87,31 @@ if [ "$ACTION" = console ]; then
     -p MemoryMax=256M -p MemorySwapMax=0 -p TasksMax=8 -p CPUQuota=50% \
     -p IPAddressDeny=any -p RestrictAddressFamilies=AF_UNIX -p NoNewPrivileges=yes \
     -p ProtectSystem=strict -p ProtectHome=read-only -p PrivateTmp=yes -p ProtectProc=invisible \
+    -p InaccessiblePaths=-/run/tailscale \
     /usr/bin/tmux -S "$SOCK" attach -t rc
+fi
+
+# add, remove and login change the project's units: one at a time per project.
+exec 8>"/run/lock/claude-rc-$NAME.lock"
+flock -n 8 || { echo "ABORT: another add/remove/login for $NAME is running"; exit 1; }
+
+if [ "$ACTION" = login ]; then
+  # Renewing the subscription login runs the project's own claude binary, so it runs confined:
+  # stopped server and guard, then a transient unit as the account with the server unit's network
+  # and device limits (the account's nft table still applies), no tailscaled socket, small caps.
+  sudo test -d "$ETC" || { echo "ABORT: no installed project '$NAME'"; exit 1; }
+  disable_all || { echo "ABORT: could not stop $UNIT"; exit 1; }
+  sudo /usr/sbin/nft list table inet "$TABLE" >/dev/null || { echo "ABORT: egress table $TABLE not loaded"; exit 1; }
+  echo "logging in as $ACCT; run 'project-rc.sh add $NAME' afterwards to start the server again"
+  exec sudo systemd-run --pty --wait --collect --quiet --unit="$UNIT-login" \
+    --uid="$ACCT" --gid="$ACCT" -E TERM=xterm-256color -E HOME="$HOME_DIR" --working-directory="$HOME_DIR" \
+    -p MemoryMax=1G -p MemorySwapMax=0 -p TasksMax=64 -p CPUQuota=100% \
+    -p "IPAddressDeny=127.0.0.0/8 10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 ::/0" \
+    -p "IPAddressAllow=127.0.0.53 127.0.0.54" -p SocketBindDeny=any \
+    -p NoNewPrivileges=yes -p RestrictSUIDSGID=yes -p PrivateDevices=yes -p PrivateTmp=yes \
+    -p ProtectSystem=strict -p ReadWritePaths="$HOME_DIR" -p ProtectProc=invisible \
+    -p InaccessiblePaths=-/run/tailscale \
+    "$HOME_DIR/.local/bin/claude" auth login
 fi
 
 if [ "$ACTION" = remove ]; then
@@ -189,7 +214,7 @@ check() { set +e; sudo -n -u "$ACCT" /bin/sh -c 'if test "$1" "$2"; then exit 10
   case $rc in 20) ;; 10) echo "ACCESSIBLE ($3): $2"; fail=1 ;; *) echo "INCONCLUSIVE (rc=$rc): $2"; fail=1 ;; esac; }
 for f in "${REQUIRED_FILES[@]}"; do sudo test -f "$f" || { echo "INCONCLUSIVE: $f missing"; fail=1; continue; }; check -r "$f" read; done
 for d in "${REQUIRED_DIRS[@]}"; do sudo test -d "$d" || { echo "INCONCLUSIVE: $d missing"; fail=1; continue; }; check -r "$d" list; check -x "$d" traverse; done
-for d in "${OPTIONAL_DIRS[@]}"; do sudo test -d "$d" || continue; check -r "$d" list; done
+for d in "${OPTIONAL_DIRS[@]}"; do sudo test -d "$d" || continue; check -r "$d" list; check -x "$d" traverse; done
 [ "$fail" = 0 ] || { echo "ABORT: boundary check failed"; exit 1; }
 echo "boundary OK"
 
@@ -300,9 +325,16 @@ if [ "\$mode" = unit ]; then
   # not attached). The probe runs as nobody, which no nft rule matches, so only the cgroup filter
   # can refuse it, and it must fail with EPERM (the filter's verdict), not a refusal or a timeout.
   grep -qx '0::/system.slice/$UNIT.service' /proc/self/cgroup || { echo "precheck is not inside $UNIT" >&2; exit 1; }
-  err=\$(setpriv --reuid=65534 --regid=65534 --clear-groups -- timeout 3 /bin/bash -c 'exec 3<>/dev/tcp/127.0.0.1/$BACKEND_PORT' 2>&1) \
-    && { echo "cgroup filter not enforced: 127.0.0.1:$BACKEND_PORT reachable from $UNIT" >&2; exit 1; }
-  case \$err in *"not permitted"*) ;; *) echo "cgroup filter not proven (\$err)" >&2; exit 1 ;; esac
+  probe() { setpriv --reuid=65534 --regid=65534 --clear-groups -- timeout 3 /bin/bash -c 'exec 3<>/dev/tcp/\$0/\$1' "\$1" "\$2" 2>&1; }
+  rc=0; err=\$(probe 127.0.0.1 $BACKEND_PORT) || rc=\$?
+  [ "\$rc" != 0 ] || { echo "cgroup filter not enforced: 127.0.0.1:$BACKEND_PORT reachable from $UNIT" >&2; exit 1; }
+  case \$err in
+    *"not permitted"*) ;;
+    *) # The filter may instead drop the SYN until timeout (124). Accept that only if a control
+       # probe from this same cgroup reaches the allowed DNS stub, so the probe itself works.
+       [ "\$rc" = 124 ] && probe 127.0.0.53 53 >/dev/null \
+         || { echo "cgroup filter not proven (rc=\$rc: \$err)" >&2; exit 1; } ;;
+  esac
   # No unsolicited inbound connection may reach a socket of this unit, however its port was bound
   # (SocketBindDeny does not see an implicit bind by listen()). The rule names this start's cgroup,
   # so it is (re)loaded here, atomically, on every start.
