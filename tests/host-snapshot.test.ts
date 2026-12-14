@@ -159,6 +159,11 @@ describe("host_snapshot", () => {
     writeFileSync(join(dir, "history.jsonl"), '{"t":"2025-12-13T19:00:00Z"}\n{"torn\n{"t":"2025-12-13T19:01:00Z"}\n');
     const h = await runHostSnapshot({ view: "history" }, { dir, nowMs: NOW });
     const parsed = JSON.parse(h.text);
+    rmSync(join(dir, "history.jsonl"), { force: true });
+    writeFileSync(join(dir, "history.jsonl"), '{"t":{"toString":null,"valueOf":null}}\n');
+    const odd = await runHostSnapshot({ view: "history" }, { dir, nowMs: NOW });
+    expect(odd.isError).toBe(false);
+    expect(odd.structuredContent).toMatchObject({ newest_sample_age_seconds: null, history_stale: true });
     expect(parsed.warnings.length).toBe(2);
     // A snapshot over the cap is refused; a long newline-free log is read linearly and reported.
     rmSync(join(dir, "alerts.jsonl"), { force: true }); // was a symlink above

@@ -338,7 +338,8 @@ export async function readHostSnapshot(
   // fresh while the newest sample ages. Report that age and flag it.
   let historyAge: number | null = null;
   if (view === "history" && log.entries.length > 0) {
-    const t = Date.parse(String((log.entries[log.entries.length - 1] as Record<string, unknown>)?.["t"] ?? ""));
+    const rawT = (log.entries[log.entries.length - 1] as Record<string, unknown> | null)?.["t"];
+    const t = typeof rawT === "string" ? Date.parse(rawT) : NaN;
     historyAge = Number.isFinite(t) ? Math.max(0, Math.round((nowMs - t) / 1000)) : null;
   }
   const historyStale = view === "history" && (log.log_status === "ok" || log.log_status === "partial")
