@@ -4,9 +4,11 @@
 # Login sessions (any process started over ssh or in a user manager) must not be able to take
 # memory, GPU or tailnet ports from supervised production units. This script installs three
 # host-level barriers. Run as root from a file of an accepted commit (not piped into bash: apply installs the
-# script itself as /usr/local/sbin/m5-host-guard). From the owner's Mac checkout:
+# script itself as /usr/local/sbin/m5-host-guard). From the owner's Mac checkout, with SHA the
+# approved merge commit (bytes come from that commit, never from the working tree):
 #
-#   ssh m5 'f=$(mktemp) && cat >"$f" && sudo bash "$f" apply; rc=$?; rm -f "$f"; exit $rc' < deploy/host-guard/install.sh
+#   git fetch origin && git show "$SHA:deploy/host-guard/install.sh" \
+#     | ssh m5 'f=$(mktemp) && cat >"$f" && sudo bash "$f" apply; rc=$?; rm -f "$f"; exit $rc'
 #
 #   sudo bash deploy/host-guard/install.sh plan       # read-only: what apply would change
 #   sudo bash deploy/host-guard/install.sh apply      # install, load and verify (idempotent)
@@ -105,6 +107,8 @@ validate_settings() {
   # Only plan/apply change the allow-list; verify/lift/restore use the recorded one.
   if [ "$cmd" = plan ] || [ "$cmd" = apply ]; then
     found=$(sshd_ports)
+    [ -z "${SSH_PORT:-}" ] || { [[ $SSH_PORT =~ ^[0-9]{1,5}$ ]] && [ "$SSH_PORT" -ge 1 ] && [ "$SSH_PORT" -le 65535 ]; } \
+      || die "SSH_PORT must be one port in 1..65535"
     [ -n "$found" ] || [ -n "${SSH_PORT:-}" ] || die "cannot discover the ssh port; set SSH_PORT"
   fi
   for p in 22 ${SSH_PORT:-} $found; do
@@ -540,9 +544,16 @@ preflight() {  # every check that can fail runs before the first change
   while read -r uid name; do
     [ -d "$(slice_dir "$uid")" ] || continue
     while read -r pid; do
-      if ls -l "${M5_HOST_GUARD_PROC:-/proc}/$pid/fd" 2>/dev/null | grep -qE -- '-> (/dev/kfd|/dev/dri/renderD)'; then
-        [ "${FORCE:-0}" = 1 ] || die "$name has a GPU process (pid $pid) in its login session; apply after it has finished (or FORCE=1). Nothing changed."
-      fi
+      local fd tgt pdir="${M5_HOST_GUARD_PROC:-/proc}/$pid"
+      [ -d "$pdir" ] || continue   # the process has exited
+      [ -r "$pdir/fd" ] || [ ! -d "$pdir" ] || die "cannot inspect the descriptors of pid $pid; nothing changed"
+      for fd in "$pdir"/fd/*; do
+        tgt=$(readlink "$fd" 2>/dev/null) || continue   # descriptor closed meanwhile
+        case $tgt in
+          /dev/kfd|/dev/dri/renderD*)
+            [ "${FORCE:-0}" = 1 ] || die "$name has a GPU process (pid $pid) in its login session; apply after it has finished (or FORCE=1). Nothing changed." ;;
+        esac
+      done
     done < <(cat $(find "$(slice_dir "$uid")" -name cgroup.procs 2>/dev/null) /dev/null 2>/dev/null)
   done < <(human_accounts)
 }
@@ -600,6 +611,10 @@ do_verify() {
   if [ "$(nft list table inet "$TABLE" 2>/dev/null | normalize_nft)" != "$(render_nft | normalize_nft)" ]; then
     echo "FAIL: live table inet $TABLE differs from $ETC/tailnet.nft"; fail=1
   fi
+  systemctl is-enabled --quiet "$UNIT" || { echo "FAIL: $UNIT not enabled"; fail=1; }
+  systemctl is-active --quiet "$UNIT" || { echo "FAIL: $UNIT not active"; fail=1; }
+  systemctl is-enabled --quiet "$CHECK_UNIT.timer" || { echo "FAIL: $CHECK_UNIT.timer not enabled"; fail=1; }
+  systemctl is-active --quiet "$CHECK_UNIT.timer" || { echo "FAIL: $CHECK_UNIT.timer not active"; fail=1; }
   local gids n=0 pid pending="" lu
   gids=" $(awk -F: '$1 == "render" || $1 == "video" {printf "%s ", $3}' "$GROUPDB")"
   while read -r lu _; do
@@ -611,7 +626,14 @@ do_verify() {
     done < <(cat $(find "$(slice_dir "$lu")" -name cgroup.procs 2>/dev/null) /dev/null 2>/dev/null)
   done <"$ETC/accounts"
   [ "$n" = 0 ] || pending+="$n login processes still carry a GPU group (log out, restart tmux); "
+  local grp acl
   for d in $(gpu_nodes); do
+    grp=$(stat -c '%G' "$d")
+    case $grp in render|video|root) ;; *) pending+="$d belongs to group $grp; " ;; esac
+    if command -v getfacl >/dev/null; then
+      acl=$(getfacl -cp "$d" 2>/dev/null | grep -E '^(user|group):[^:]+:' || true)
+      [ -z "$acl" ] || pending+="$d has named ACL entries ($(echo "$acl" | paste -sd' ' -)); "
+    fi
     if world_accessible "$d"; then
       if [ -f "$UDEV_RULE" ]; then echo "FAIL: $d is world-accessible again"; fail=1
       else pending+="$d is world-accessible and llama-swap's render group is not confirmed; "; fi
@@ -675,10 +697,13 @@ restore_prior() {  # $1 uid: put back the limits a slice had before the guard
     # set-property --runtime left drop-ins in system.control; with no earlier limit they are the
     # guard's own and go, so the next login starts uncapped.
     ctl=$P/run/systemd/system.control/user-$1.slice.d
-    if [ "$hi $mx $sw" = "max max max" ]; then
-      rm -f "$ctl/50-MemoryHigh.conf" "$ctl/50-MemoryMax.conf" "$ctl/50-MemorySwapMax.conf"
-      rmdir "$ctl" 2>/dev/null || true
-    fi
+    local k v
+    for k in MemoryHigh:$hi MemoryMax:$mx MemorySwapMax:$sw; do
+      v=${k#*:}; k=${k%%:*}
+      if [ "$v" = max ]; then rm -f "$ctl/50-$k.conf"
+      else install -d -m 0755 "$ctl"; printf '# This is a drop-in unit file extension, created via "systemctl set-property"\n[Slice]\n%s=%s\n' "$k" "$v" >"$ctl/50-$k.conf"; fi
+    done
+    rmdir "$ctl" 2>/dev/null || true
     return 0
   fi
   systemctl set-property --runtime "user-$1.slice" MemoryHigh="$(prior_value "$hi")" \
@@ -736,13 +761,19 @@ do_rollback() {
   say "rolled back: no memory cap, GPU groups restored, tailnet allow-list removed"
 }
 
+lock() {  # one guard operation at a time (apply, lift, restore, rollback, and the restore timer)
+  [ -n "$P" ] && return 0
+  exec 9>/run/m5-host-guard.lock
+  flock -w 120 9 || die "another m5-host-guard operation is running"
+}
+
 case $cmd in
   plan) load_settings; do_plan ;;
-  apply) load_settings; do_apply ;;
+  apply) lock; load_settings; do_apply ;;
   verify) load_settings; do_verify ;;
-  lift) load_settings; do_lift "${2:-120}" ;;
-  restore) load_settings; do_restore ;;
-  rollback) do_rollback ;;
+  lift) lock; load_settings; do_lift "${2:-120}" ;;
+  restore) lock; load_settings; do_restore ;;
+  rollback) lock; do_rollback ;;
   render-nft) do_render() { validate_settings; render_nft; }; do_render ;;
   *) die "usage: $0 plan|apply|verify|lift [minutes]|restore|rollback" ;;
 esac

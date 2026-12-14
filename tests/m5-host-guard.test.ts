@@ -285,6 +285,17 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     expect(run("render-nft").status).not.toBe(0);
     env.ALLOW_TCP = "8080; flush ruleset";
     expect(run("render-nft").status).not.toBe(0);
+    env.ALLOW_TCP = "8080";
+    env.SSH_PORT = "22x";
+    expect(run("plan").stderr).toContain("SSH_PORT must be one port");
+  });
+
+  it("verify fails when the table recovery timer is stopped", () => {
+    expect(run("apply").status).toBe(0);
+    rmSync(join(dir, "state/timer"));
+    const r = run("verify");
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("m5-host-guard-net-check.timer not active");
   });
 
   it("verify fails when the table is gone or a new human account appears", () => {

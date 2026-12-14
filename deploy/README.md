@@ -886,9 +886,10 @@ ports; a 2-minute timer re-loads the table if an nftables reload flushed it. A w
 units) are not in user slices and are unaffected; llama-swap's `OOMScoreAdjust=900` is unchanged.
 
 ```bash
-# from the Mac checkout (the script refuses to run piped into bash):
-ssh m5 'f=$(mktemp) && cat >"$f" && sudo bash "$f" plan; rc=$?; rm -f "$f"; exit $rc' < deploy/host-guard/install.sh
-ssh m5 'f=$(mktemp) && cat >"$f" && sudo bash "$f" apply; rc=$?; rm -f "$f"; exit $rc' < deploy/host-guard/install.sh
+# from the Mac checkout; SHA = the approved merge commit, bytes come from it, not the working tree
+git fetch origin
+git show "$SHA:deploy/host-guard/install.sh" | ssh m5 'f=$(mktemp) && cat >"$f" && sudo bash "$f" plan; rc=$?; rm -f "$f"; exit $rc'
+git show "$SHA:deploy/host-guard/install.sh" | ssh m5 'f=$(mktemp) && cat >"$f" && sudo bash "$f" apply; rc=$?; rm -f "$f"; exit $rc'
 sudo m5-host-guard lift 120                     # maintenance window: memory cap off, self-restores
 sudo m5-host-guard rollback                     # remove everything
 ```
@@ -902,8 +903,8 @@ Apply refuses while a login session holds the GPU. Verify exits 3 ("GPU barrier 
 while login processes still carry the render group (log out / restart tmux) or a device stays
 world-accessible.
 
-Allow another tailnet port deliberately with `sudo ALLOW_TCP="22 8080 <port>" m5-host-guard apply`
-and record why in the INFER ticket. Residual risk: an account with passwordless sudo can still
+Another tailnet port needs a merged INFER change first (ADR-010); only then
+`sudo ALLOW_TCP="22 8080 <port>" m5-host-guard apply`. Residual risk: an account with passwordless sudo can still
 escape; other projects' agents must not log in as the owner (INFER-596). Detection: INFER-594.
 
 ### Credential-safe authenticated capability smoke test
