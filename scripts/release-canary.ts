@@ -543,6 +543,7 @@ async function main(): Promise<void> {
             trip(reason);
           };
           let ticks = 0;
+          let readFailures = 0;
           /** One sample: stop rules every time, the window itself every 15th (about 30 s). */
           const tick = async (): Promise<void> => {
             ticks += 1;
@@ -553,13 +554,17 @@ async function main(): Promise<void> {
               if (sample.gttUsedBytes !== null) tracker.peakGtt = Math.max(tracker.peakGtt ?? 0, sample.gttUsedBytes);
               tracker.minUsable = Math.min(tracker.minUsable ?? Number.POSITIVE_INFINITY, sample.usableBytes);
               appendFileSync(samplesPath, `${JSON.stringify({ t: sample.t, usable: sample.usableBytes, gtt: sample.gttUsedBytes, psi: sample.psiFullAvg10, oom: sample.oomKill, disk })}\n`, { mode: 0o600 });
+              readFailures = 0;
               const host = hostAnomaly(baseline, sample, units);
               if (host !== null) flagAnomaly(host);
               const floor = floorViolation(sample, disk);
               if (floor !== null) trip(floor);
             } catch (err) {
-              // A host that can no longer be read cannot be shown healthy: fail closed.
-              flagAnomaly(`host watch failed: ${errorText(err)}`);
+              // A host that can no longer be read cannot be shown healthy: fail closed. One
+              // transient read error (a slow systemctl) is tolerated; two in a row (about 4 s) are not.
+              readFailures += 1;
+              if (readFailures >= 2) flagAnomaly(`host watch failed twice in a row: ${errorText(err)}`);
+              else log(`host read failed once (${errorText(err)}); checking again`);
             }
             if (ticks % 15 === 0 && !signal.aborted) {
               await checkWindow(AbortSignal.timeout(10_000)).catch((err: unknown) => trip(errorText(err)));
@@ -617,16 +622,18 @@ async function main(): Promise<void> {
       ? message.split(":").slice(0, message.startsWith("maintenance window retained") ? 1 : 2).join(":")
       : errorText(err);
     if (!windowOpened) startError = closeError;
-  } finally {
-    for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.removeListener(s, onSignal);
   }
+  // The signal handlers stay until the receipt is written: a SIGTERM in this tail must not kill the
+  // process before it stops servers, asks the gateway, revokes its key and writes the receipt.
   // Belt and braces: nothing this run started may outlive it.
   for (const server of servers) await stopProc(server, SERVER_STOP_GRACE_MS);
   const serversStopped = [...servers].every((s) => s.done) && (await portClosed(config.port));
   // The gateway's own word, whatever happened above: an open that timed out after the gateway
   // committed it, or a failed close, shows up here as an active window.
   const windowClosed = await windowInactive(inputs.gatewayOrigin, apiKey, fetchImpl);
-  const verdict = residency.length === 0 && closeError === null ? canaryVerdict(arms, stopReason) : "NO-GO";
+  const verdict = residency.length === 0 && closeError === null && windowClosed && serversStopped && anomaly === null
+    ? canaryVerdict(arms, stopReason)
+    : "NO-GO";
   const endStateVerified = windowClosed && serversStopped && anomaly === null && (!windowOpened || (closeError === null && residencyRead && residency.length === 0));
   const keySelfRevoked = endStateVerified ? await selfRevoke(inputs.gatewayOrigin, apiKey, process.env["CANARY_KEY_ALIAS"], fetchImpl) : false;
   writeFileSync(join(outDir, "receipt.json"), `${JSON.stringify({
@@ -635,6 +642,7 @@ async function main(): Promise<void> {
   }, null, 2)}\n`, { mode: 0o600 });
   writeFileSync(join(outDir, "summary.md"), renderCanarySummary({ config, verdict, arms, stopReason, windowClosed, closeError, residency }), { mode: 0o600 });
   log(`${verdict}. Window ${windowClosed ? "not active" : "STILL ACTIVE"}. Receipt in ${outDir}`);
+  for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.removeListener(s, onSignal);
   if (!endStateVerified) process.exitCode = 1;
 }
 

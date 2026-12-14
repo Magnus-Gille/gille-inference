@@ -298,4 +298,25 @@ describe("op canary", () => {
     expect(await act(host, "run")).toBe(1);
     expect(errorCode(host)).toBe("NO_RUN");
   });
+
+  it("abort reports the window as released only on the gateway's own answer", async () => {
+    const host = new CanaryM5();
+    host.receipt = { windowOpened: false, windowClosed: false, startError: "opening exclusive maintenance window failed: HTTP 504" };
+    finishOnWait(host, { selfRevoke: false });
+    expect(await act(host, "run")).toBe(1);
+    host.out = [];
+    expect(await act(host, "abort")).toBe(0);
+    const text = host.out.join("\n");
+    expect(text).toContain("Fönstret är inte bevisat släppt");
+    expect(text).not.toContain("Gatewayen bekräftade");
+  });
+
+  it("plan shows the config's own window", async () => {
+    const host = new CanaryM5();
+    host.files.set(`${REPO}/deploy/canary/current.json`, { text: CONFIG.replace('"windowSeconds": 5400', '"windowSeconds": 3600'), mode: 0o644 });
+    expect(await act(host, "plan")).toBe(0);
+    const text = host.out.join("\n");
+    expect(text).toContain("RuntimeMaxSec=3480s");
+    expect(text).toContain("senast 60 min efter start");
+  });
 });
