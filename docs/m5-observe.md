@@ -70,8 +70,9 @@ Alerts (also logged to the journal as `m5-observe raised|cleared …`):
   known token shapes and long opaque tokens) only to count them for `secret_in_argv`;
   `argv_scan_complete: false` marks a command line too long to scan fully. Regression
   test: `tests/m5-observe.test.ts`.
-- Process, unit and cgroup names are reduced to vetted labels (other characters become `?`)
-  before they enter the snapshot, alert text or the journal.
+- Process, unit and cgroup names are reduced to vetted labels (other characters become `?`, and a
+  credential-shaped component becomes `REDACTED`) before they enter the snapshot, alert text or
+  the journal.
 - Home directories are enumerated without following symlinks (only enabled user-unit names).
 - Process environments are never read. Cron lines keep only schedule and program base name;
   environment assignments in crontabs are skipped, and an interpreter running inline code
@@ -112,7 +113,7 @@ the unit, not the account) for kernel messages. As a non-root account it cannot 
 service-manager or other system-bus calls. It also has `NoNewPrivileges`, `ProtectSystem=strict`
 with only its `StateDirectory` writable, `ProtectHome=read-only`, no network (`IPAddressDeny=any`,
 `AF_UNIX` only, for `loginctl`), a `@system-service` syscall filter, 25 % CPU, 256 MB memory and
-idle I/O. It must not get `PrivateNetwork` (it reads the host's `/proc/net`) or `ProtectProc`.
+idle I/O, and `/proc` is mounted read-only for it (`ReadOnlyPaths=/proc`). It must not get `PrivateNetwork` (it reads the host's `/proc/net`) or `ProtectProc`.
 The argv secret scan is linear in the size of the command line.
 
 ## Install, verify, remove (owner, as root)

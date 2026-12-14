@@ -253,5 +253,15 @@ describe("m5-observe collector", () => {
     put("/etc/m5-observe/policy.json", JSON.stringify({ oom_window_hours: 1.75 }));
     expect(collect().alerts.find((a: any) => a.key === "policy-error").text).toContain("oom_window_hours");
   });
+
+  it("round 5: credential-shaped names are redacted and empty operands keep their position", () => {
+    proc({ pid: 980, uid: 1000, comm: "llama-cli", argv: ["llama-cli", "--prompt", "", "--ctx-size", "4096"], rssKiB: 300 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    proc({ pid: 981, uid: 1000, comm: "python3", argv: ["python3", "x.py"], rssKiB: 2 * 1024 * 1024, cgroup: `/user.slice/user-1000.slice/user@1000.service/app.slice/run-${HF}.scope` });
+    const snap = collect();
+    const byPid = Object.fromEntries(snap.processes.map((p: any) => [p.pid, p]));
+    expect(byPid[980].cmd).toMatchObject({ flags: { "--ctx-size": 4096 }, argc: 5 });
+    expect(JSON.stringify(snap)).not.toContain(HF);
+    expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain(HF);
+  });
 });
 

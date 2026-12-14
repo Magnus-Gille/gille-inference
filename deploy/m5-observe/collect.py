@@ -106,7 +106,11 @@ def read(path, limit=1 << 20):
 def label(text, limit=32, path=False):
     """A process, unit or cgroup name as a vetted label: names are user-controlled (any bytes,
     newlines). path=True keeps '/' separators (cgroup paths)."""
-    return re.sub(r"[^A-Za-z0-9._@:+/\\-]" if path else r"[^A-Za-z0-9._@:+-]", "?", text or "")[:limit] or "?"
+    out = re.sub(r"[^A-Za-z0-9._@:+/\\-]" if path else r"[^A-Za-z0-9._@:+-]", "?", (text or "")[:4096])
+    # A credential-shaped component (in a unit, cgroup or process name) is replaced, not published.
+    for sep in (r"([/@:])", r"([/@:.-])"):  # whole components first (sk-...), then their parts
+        out = "".join("REDACTED" if (x and _looks_secret(x)) else x for x in re.split(sep, out))
+    return out[:limit] or "?"
 
 
 def _looks_secret(tok):
@@ -328,7 +332,8 @@ def proc_info(ctx, pid, clk_tck, boot_time, page_kib, uid_names):
         if len(rest) > 19:
             start = int(boot_time + int(rest[19]) / clk_tck)
     raw = read(d + "/cmdline", CMDLINE_LIMIT) or ""
-    argv = [a for a in raw.split("\0") if a != ""] if raw else []
+    # Drop only the terminating NUL: empty operands (--prompt '') keep their positions.
+    argv = raw[:-1].split("\0") if raw.endswith("\0") else (raw.split("\0") if raw else [])
     argv_truncated = len(raw.encode("utf-8", "replace")) >= CMDLINE_LIMIT
     try:
         exe = os.readlink(d + "/exe")
@@ -1009,17 +1014,23 @@ def summary_text(s):
 def write_outputs(ctx, snap):
     os.makedirs(ctx.out, exist_ok=True)
     pol = snap["policy"]
+    if len(snap["alerts"]) > MAX_ALERTS:  # bound the published list; transitions use all of them
+        snap["_all_alerts"] = snap["alerts"]
+        snap["alerts"] = snap["alerts"][:MAX_ALERTS] + [{"key": "alerts-truncated", "kind": "observer",
+                                                         "severity": "warning", "text": "more than %d alerts; rest omitted" % MAX_ALERTS}]
+    all_alerts = snap.pop("_all_alerts", None)
     # The text report is embedded in the JSON, so one atomic file carries both consistently.
     snap["summary_text"] = summary_text(snap)
     write_atomic(ctx.out + "/snapshot.json", json.dumps(snap, indent=1, sort_keys=True) + "\n")
     write_atomic(ctx.out + "/snapshot.txt", snap["summary_text"])
+    if all_alerts is not None:
+        snap["_all_alerts"] = all_alerts
     # Alert transitions: logged once when raised and once when cleared.
     state_path = ctx.out + "/alert-state.json"
     active = previous_alerts(ctx)
-    if len(snap["alerts"]) > MAX_ALERTS:  # keep the state file far below STATE_LIMIT
-        snap["alerts"] = snap["alerts"][:MAX_ALERTS] + [{"key": "alerts-truncated", "kind": "observer",
-                                                         "severity": "warning", "text": "more than %d alerts; rest omitted" % MAX_ALERTS}]
-    now_keys = {a["key"]: a for a in snap["alerts"]}
+    # Transitions use every alert of this run, never a truncated list (nothing is cleared that is
+    # still active).
+    now_keys = {a["key"]: a for a in snap.pop("_all_alerts", snap["alerts"])}
     events = []
     for k, a in now_keys.items():
         if k not in active:

@@ -19,6 +19,9 @@ StateDirectory=m5-observe
 StateDirectoryMode=0750
 UMask=0027
 ProtectSystem=strict
+# /proc is exempt from ProtectSystem: mount it read-only so CAP_SYS_PTRACE cannot be used to write
+# through procfs (e.g. /proc/<pid>/mem); reads of status, fd, fdinfo and net stay possible.
+ReadOnlyPaths=/proc
 ProtectHome=read-only
 PrivateTmp=yes
 PrivateDevices=yes
