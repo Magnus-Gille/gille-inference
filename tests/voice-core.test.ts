@@ -154,11 +154,13 @@ describe("voice-core rankVoices", () => {
       { name: undefined as unknown as string, lang: undefined as unknown as string, localService: true },
       { name: "Oskar", lang: "sv_SE", localService: true },
       { name: "Klara (Fo\u0308rba\u0308ttrad)", lang: "sv-SE", localService: true },
+      { name: "Moln (Neural)", lang: "sv-SE", localService: false },
+      { name: "Alva (Enhanced)", lang: "sv", localService: true },
       { name: "Svea", lang: "svx", localService: true },
     ];
     const names = core.rankVoices(voices).map((v) => v.name);
-    expect(names[0]).toBe("Klara (Fo\u0308rba\u0308ttrad)");
-    expect(names[1]).toBe("Oskar");
+    expect(names.slice(0, 4)).toEqual(["Klara (Fo\u0308rba\u0308ttrad)", "Alva (Enhanced)", "Oskar", "Moln (Neural)"]);
+    expect(names.slice(4).sort()).toEqual([undefined, "Svea"].sort());
     expect(core.isSwedish({ lang: "svx" })).toBe(false);
     expect(core.isSwedish({ lang: "sv" })).toBe(true);
     expect(core.isSwedish({})).toBe(false);

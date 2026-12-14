@@ -309,6 +309,7 @@ globalThis.VoiceCore = (() => {
       voiceEl.appendChild(o);
     }
     if (userSelectedVoice && prev && list.some(v => v.name === prev)) voiceEl.value = prev;
+    else if (list.length) userSelectedVoice = false;
   }
   if (synth) { loadVoices(); synth.addEventListener?.("voiceschanged", loadVoices); }
   function currentVoice() {
