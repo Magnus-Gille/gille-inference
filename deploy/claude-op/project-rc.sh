@@ -105,7 +105,8 @@ if [ "$ACTION" = login ]; then
   # the unit was disabled) and refuse a binary other than the one add accepted.
   sudo "$ETC/check-egress.sh" login || { echo "ABORT: egress policy or accepted binary check failed"; exit 1; }
   echo "logging in as $ACCT; run 'project-rc.sh add $NAME' afterwards to start the server again"
-  exec sudo systemd-run --pty --wait --collect --quiet --unit="$UNIT-login" \
+  # Not exec: this shell keeps the project lock until the login unit has exited.
+  sudo systemd-run --pty --wait --collect --quiet --unit="$UNIT-login" \
     --uid="$ACCT" --gid="$ACCT" -E TERM=xterm-256color -E HOME="$HOME_DIR" --working-directory="$HOME_DIR" \
     -p MemoryMax=1G -p MemorySwapMax=0 -p TasksMax=64 -p CPUQuota=100% \
     -p "IPAddressDeny=127.0.0.0/8 10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 ::/0" \
@@ -114,6 +115,7 @@ if [ "$ACTION" = login ]; then
     -p ProtectSystem=strict -p ReadWritePaths="$HOME_DIR" -p ProtectProc=invisible \
     -p InaccessiblePaths=-/run/tailscale \
     "$ETC/claude" auth login
+  exit $?
 fi
 
 if [ "$ACTION" = remove ]; then
@@ -158,12 +160,11 @@ sudo test -x "$HOME_DIR/.local/bin/claude" || { echo "ABORT: claude not installe
 CLAUDE_BIN=$(sudo realpath -e "$HOME_DIR/.local/bin/claude")
 CLAUDE_SHA=$(sudo sha256sum "$CLAUDE_BIN" | cut -d' ' -f1)
 echo "claude binary $CLAUDE_BIN sha256 $CLAUDE_SHA"
-# Only a binary whose approval behaviour has been checked: the same build as the base unit's
-# claude-op binary (behaviourally checked under its runbook), or a digest the owner accepted after
-# running those checks for it (ACCEPT_CLAUDE_SHA256). add pins it; every start refuses any other.
-BASE_SHA=$(sudo sha256sum "$(sudo realpath -e /home/claude-op/.local/bin/claude)" 2>/dev/null | cut -d' ' -f1 || true)
-[ "$CLAUDE_SHA" = "$BASE_SHA" ] || [ "${ACCEPT_CLAUDE_SHA256:-}" = "$CLAUDE_SHA" ] \
-  || { echo "ABORT: $ACCT's claude differs from claude-op's checked build; install the same version, or set ACCEPT_CLAUDE_SHA256=$CLAUDE_SHA after the behavioural checks"; exit 1; }
+# Only a binary whose approval behaviour the owner has checked (the behavioural checks of the base
+# runbook) and accepted explicitly by digest. Another account's installed binary is no evidence:
+# it may have auto-updated since its own checks. add pins it; every start refuses any other.
+[ "${ACCEPT_CLAUDE_SHA256:-}" = "$CLAUDE_SHA" ] \
+  || { echo "ABORT: set ACCEPT_CLAUDE_SHA256=$CLAUDE_SHA once this build has passed the behavioural checks"; exit 1; }
 sudo test -f "$HOME_DIR/.claude/.credentials.json" || { echo "ABORT: $ACCT is not logged in (claude auth login)"; exit 1; }
 for v in ANTHROPIC_API_KEY ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN; do
   ! sudo grep -qs "$v" "$HOME_DIR/.bashrc" "$HOME_DIR/.profile" || { echo "ABORT: $v set in $ACCT's shell profile"; exit 1; }
@@ -347,6 +348,8 @@ test "\$(sha256sum $ETC/claude | cut -d' ' -f1)" = "\$(cat $ETC/claude.sha256)" 
   || { echo "claude binary differs from the accepted digest; re-run project-rc.sh add $NAME" >&2; exit 1; }
 # The account's isolation must still be what add verified: no extra group, tailscaled denied.
 test "\$(id -nG $ACCT)" = $ACCT || { echo "$ACCT has extra groups" >&2; exit 1; }
+setpriv --reuid=$UID_N --regid=$UID_N --clear-groups -- cat /etc/claude-code/managed-settings.json /etc/claude-op/rc-settings.json >/dev/null \
+  || { echo "$ACCT cannot read the mandatory settings" >&2; exit 1; }
 if [ -e /run/tailscale ]; then
   getfacl -cp /run/tailscale 2>/dev/null | grep -Eqx "user:($ACCT|$UID_N):---" \
     || { echo "/run/tailscale lacks the ACL that denies $ACCT the tailscaled socket" >&2; exit 1; }
@@ -417,10 +420,11 @@ scan_loop() {
   # Every second, after a 5 s grace for the unit's own precheck to load the tables on start.
   sleep 5
   while :; do
-    # The rules themselves, not just the table objects (a flushed table still lists).
-    /usr/sbin/nft list chain inet $TABLE out 2>/dev/null | grep -Eq 'meta skuid ("$ACCT"|$UID_N) reject\$' \
-      || kill_unit "egress rules in $TABLE missing"
+    # Only once the unit is active, i.e. its precheck has loaded and verified the rules (a boot
+    # start may wait for network-online first). The rules themselves, not just the table objects.
     if systemctl is-active --quiet $UNIT.service; then
+      /usr/sbin/nft list chain inet $TABLE out 2>/dev/null | grep -Eq 'meta skuid ("$ACCT"|$UID_N) reject\$' \
+        || kill_unit "egress rules in $TABLE missing"
       /usr/sbin/nft list chain inet ${TABLE}_in in 2>/dev/null | grep -q 'socket cgroupv2 level 2 .* drop' \
         || kill_unit "inbound rule in ${TABLE}_in missing"
     fi
@@ -631,7 +635,7 @@ kernel cpu.idle 1
 # Every process of the account must be inside the unit: nothing of it runs uncapped.
 for pid in $(pgrep -u "$UID_N" || true); do
   sudo test -e "/proc/$pid" || continue   # exited since pgrep
-  sudo grep -Eq "^0::/system\.slice/$UNIT\.service(/|\$)" "/proc/$pid/cgroup" 2>/dev/null \
+  sudo grep -Eq "^0::/system\.slice/($UNIT\.service(/|\$)|$CONSOLE\.service\$)" "/proc/$pid/cgroup" 2>/dev/null \
     || { ! sudo test -e "/proc/$pid" || { echo "MISMATCH: pid $pid of $ACCT runs outside $UNIT"; fail=1; }; }
 done
 # The tmux server is the unit's main process; read it from systemd, never through a root tmux

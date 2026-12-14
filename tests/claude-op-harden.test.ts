@@ -176,7 +176,10 @@ describe("claude-op project-rc.sh", () => {
   });
 
   it("pins the accepted claude binary and verifies live rules, not table names", () => {
-    expect(p).toContain('[ "$CLAUDE_SHA" = "$BASE_SHA" ] || [ "${ACCEPT_CLAUDE_SHA256:-}" = "$CLAUDE_SHA" ]');
+    expect(p).toContain('[ "${ACCEPT_CLAUDE_SHA256:-}" = "$CLAUDE_SHA" ]');
+    expect(p).not.toContain("BASE_SHA");
+    expect(block("CHK")).toContain("cannot read the mandatory settings");
+    expect(p).not.toContain('exec sudo systemd-run --pty --wait --collect --quiet --unit="$UNIT-login"');
     expect(block("CHK")).toContain("$ETC/claude.sha256");
     expect(unit).toContain("Environment=DISABLE_AUTOUPDATER=1");
     const guard = block("GRD");

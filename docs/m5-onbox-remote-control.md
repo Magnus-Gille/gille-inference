@@ -75,7 +75,7 @@ sudo -iu claude-sagascript
 #   git clone <the project's repository> ~/work/sagascript
 #   cd ~/work/sagascript && ~/.local/bin/claude auth login   # the owner's claude.ai subscription
 #   exit                     # start NO claude session here; leave no process of the account running
-bash deploy/claude-op/project-rc.sh add sagascript   # from a checkout of the accepted revision
+ACCEPT_CLAUDE_SHA256=<digest that passed the behavioural checks> bash deploy/claude-op/project-rc.sh add sagascript   # from a checkout of the accepted revision
 ```
 
 The installer streams the vendor's Claude Code installer into `bash`; the project's INFER ticket
@@ -98,10 +98,10 @@ the project's egress table, so it also works after a reboot while the unit was d
 **Accepted binary.** `add` pins the digest of the account's `claude` binary and installs a
 root-owned copy at `/etc/claude-op/projects/<name>/claude`, which is the only binary the units and
 `login` execute (never the project's writable launcher); every start (and `login`) re-checks the
-copy's digest, the account's groups, the tailscaled ACL and the effective cgroup caps; the unit sets `DISABLE_AUTOUPDATER=1`. `add` accepts only the same
-build as `claude-op`'s binary, whose approval behaviour is checked under the base runbook below, or
-a digest the owner passes as `ACCEPT_CLAUDE_SHA256=<sha>` after running those behavioural checks
-for it. An update therefore means: install it, run the checks, run `add` again. `login` stops the server
+copy's digest, the account's groups, the tailscaled ACL and the effective cgroup caps; the unit sets `DISABLE_AUTOUPDATER=1`. `add` accepts only a digest the
+owner passes explicitly as `ACCEPT_CLAUDE_SHA256=<sha>` after running the base runbook's
+behavioural approval checks for that build (another account's installed binary is no evidence; it
+may have auto-updated since). `add` prints the digest it found. An update therefore means: install it, run the checks, run `add` again. `login` stops the server
 and runs `claude auth login` as the account in a transient unit `claude-rc-<name>-login` with the
 server's network, device and `/run/tailscale` limits and small caps, never as a plain `sudo -u`.
 `add`, `remove` and `login` hold a per-project lock, so they never overlap. The console unit also
@@ -415,7 +415,9 @@ keep the server alive and hide the exit from systemd.
   as `claude-op` (the ADR-010 owner carve-out for install and login; no session), then
   `sudo systemctl restart claude-rc`.
 - **Network loss:** server mode exits after roughly ten minutes offline; the unit restarts it.
-- **Removal:** finish open sessions, then as the admin user:
+- **Removal:** first `project-rc.sh remove <name>` for every installed project (see
+  `/etc/claude-op/projects/`), because they use `/etc/claude-op` too. Then finish open sessions and,
+  as the admin user:
   `sudo systemctl disable --now claude-rc`, `sudo rm /etc/systemd/system/claude-rc.service`,
   `sudo nft delete table inet claude_op`, `sudo rm -r /etc/claude-op`, remove only the keys this
   installation added to `/etc/claude-code/managed-settings.json` (compare with the saved copy; if
