@@ -134,6 +134,7 @@ beforeEach(() => {
     "krutrok:x:1002:1002::/home/krutrok:/bin/bash",
     "svc:x:1003:1003::/nonexistent:/usr/sbin/nologin",
     "nobody:x:65534:65534::/nonexistent:/bin/sh",
+    "dflt:x:1005:1005::/home/dflt:",
   ].join("\n") + "\n");
   writeFileSync(join(dir, "group"), "render:x:992:magnus\nvideo:x:44:magnus,gille-gateway\nusers:x:100:\n");
   writeFileSync(join(dir, "login.defs"), "UID_MIN 1000\n");
@@ -202,6 +203,7 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     expect(r.status, r.stderr).toBe(0);
     expect(r.stdout).toContain("magnus (1000)");
     expect(r.stdout).toContain("krutrok (1002)");
+    expect(r.stdout).toContain("dflt (1005)");
     expect(r.stdout).not.toContain("gille-gateway (994)");
     expect(r.stdout).not.toContain("svc (1003)");
     expect(r.stdout).not.toContain("nobody");
@@ -258,7 +260,7 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
   });
 
   it("refuses to apply while a login session holds the GPU (running envelope)", () => {
-    const scope = join(env.CG, "user.slice/user-1000.slice/user@1000.service/app.slice/run-u1.service");
+    const scope = join(env.CG, "user.slice/user-1000.slice/user@1000.service/app.slice/run u1.service");
     mkdirSync(scope, { recursive: true });
     writeFileSync(join(scope, "cgroup.procs"), "4242\n");
     mkdirSync(join(dir, "proc/4242/fd"), { recursive: true });

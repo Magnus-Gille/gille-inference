@@ -139,7 +139,7 @@ human_accounts() {
   local min
   min=$(uid_min)
   passwd_db | awk -F: -v min="$min" '
-    $3 >= min && $3 < 60000 && $7 !~ /(nologin|false)$/ && $7 != "" { print $3, $1 }' | sort -n -u
+    $3 >= min && $3 < 60000 && $7 !~ /(nologin|false)$/ { print $3, $1 }' | sort -n -u
 }
 
 group_members() {  # $1 group -> one member per line
@@ -280,6 +280,15 @@ slice_anon_bytes() {  # $1 uid -> unreclaimable (anon + shmem) bytes, 0 when it 
   echo "$n"
 }
 
+slice_pids() {  # $1 uid -> every pid in the login slice; dies if a live cgroup cannot be read
+  local f
+  while IFS= read -r -d '' f; do
+    if ! cat -- "$f" 2>/dev/null; then
+      [ ! -e "$f" ] || die "cannot read $f; GPU process check incomplete"   # vanished is fine
+    fi
+  done < <(find "$(slice_dir "$1")" -name cgroup.procs -print0 2>/dev/null)
+}
+
 to_bytes() { echo $(( ${1%G} * 1024 * 1024 * 1024 )); }
 
 tailnet_addrs() { ip -o addr show dev "$TAILNET_IF" 2>/dev/null | awk '{split($4, a, "/"); print a[1]}'; }
@@ -344,7 +353,7 @@ primary_gpu_accounts() {  # human accounts whose primary group is render or vide
   local gids
   gids=" $(awk -F: '$1 == "render" || $1 == "video" {printf "%s ", $3}' "$GROUPDB")"
   passwd_db | awk -F: -v gids="$gids" -v min="$(uid_min)" '
-    $3 >= min && $3 < 60000 && $7 !~ /(nologin|false)$/ && $7 != "" && index(gids, " " $4 " ") { printf "%s ", $1 }'
+    $3 >= min && $3 < 60000 && $7 !~ /(nologin|false)$/ && index(gids, " " $4 " ") { printf "%s ", $1 }'
 }
 
 # ---------- plan ----------
@@ -578,7 +587,7 @@ preflight() {  # every check that can fail runs before the first change
             [ "${FORCE:-0}" = 1 ] || die "$name has a GPU process (pid $pid) in its login session; apply after it has finished (or FORCE=1). Nothing changed." ;;
         esac
       done
-    done < <(cat $(find "$(slice_dir "$uid")" -name cgroup.procs 2>/dev/null) /dev/null 2>/dev/null)
+    done < <(slice_pids "$uid")
   done < <(human_accounts)
 }
 
@@ -649,7 +658,7 @@ do_verify() {
       [ -n "$pid" ] || continue
       awk -v gids="$gids" '/^(Gid|Groups):/ {for (i = 2; i <= NF; i++) if (index(gids, " " $i " ")) f = 1} END {exit !f}' \
         "${M5_HOST_GUARD_PROC:-/proc}/$pid/status" 2>/dev/null && n=$((n + 1))
-    done < <(cat $(find "$(slice_dir "$lu")" -name cgroup.procs 2>/dev/null) /dev/null 2>/dev/null)
+    done < <(slice_pids "$lu")
   done <"$ETC/accounts"
   [ "$n" = 0 ] || pending+="$n login processes still carry a GPU group (log out, restart tmux); "
   local grp acl
