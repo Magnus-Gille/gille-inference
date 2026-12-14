@@ -1071,7 +1071,7 @@ export function loadConfig(): HomeserverConfig {
     poisonClearCooldownMs: envNum("HOMESERVER_POISON_CLEAR_COOLDOWN_MS", 60_000),
     degeneracyRunThreshold: envNum("HOMESERVER_DEGENERACY_RUN_THRESHOLD", 400),
     whisperUrl: (process.env["HOMESERVER_WHISPER_URL"] ?? "http://127.0.0.1:8092").replace(/\/$/, ""),
-    pianissimoUrl: (process.env["HOMESERVER_PIANISSIMO_URL"] ?? "").replace(/\/$/, ""),
+    pianissimoUrl: (process.env["HOMESERVER_PIANISSIMO_URL"] ?? "").trim().replace(/\/$/, ""),
     audioCreditsPerSecond: envNum("HOMESERVER_AUDIO_CREDITS_PER_SECOND", 50),
     audioDefaultLanguage: process.env["HOMESERVER_AUDIO_DEFAULT_LANGUAGE"] ?? "auto",
     audioMaxSeconds: envNum("HOMESERVER_AUDIO_MAX_SECONDS", 1800),

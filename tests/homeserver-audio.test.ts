@@ -514,11 +514,10 @@ describe("POST /v1/audio/transcriptions", () => {
       { alias: "aud-allow", tier: "guest", creditLimit: 1_000_000, modelAllowList: ["some-other-model"] },
       DEFAULTS
     );
-    const res = await transcribe(gatewayPort, k.plaintextKey, {
-      file: fakeAudio(),
-      fields: { model: "whisper-1" },
-    });
-    expect(res.status).toBe(403);
+    // The gateway refuses this key before reading the body. Sending a full body with fetch raced
+    // that early 403 against an EPIPE on the client's write (flaky on macOS), so send headers plus a
+    // body prefix only and read the status.
+    await expectRejectedBeforeBody(gatewayPort, k.plaintextKey, 403);
     expect(lookupKey(k.plaintextKey)!.creditsUsed).toBe(0);
   });
 

@@ -345,6 +345,19 @@ describe("voice page", () => {
     expect(scriptSrc.match(/'sha256-/g)?.length).toBe(scripts.length);
   });
 
+  it("pins the style block by SHA-256 and uses no inline style attributes", async () => {
+    const res = await fetch(url("/voice"));
+    const csp = res.headers.get("content-security-policy") ?? "";
+    const html = await res.text();
+    const styleSrc = csp.split(";").map((d) => d.trim()).find((d) => d.startsWith("style-src")) ?? "";
+    expect(styleSrc).not.toContain("unsafe-inline");
+    const styles = [...html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/g)].map((m) => m[1] ?? "");
+    expect(styles.length).toBe(1);
+    const hash = createHash("sha256").update(styles[0]!, "utf8").digest("base64");
+    expect(styleSrc).toBe(`style-src 'sha256-${hash}'`);
+    expect(html).not.toMatch(/\sstyle="/);
+  });
+
   it("only serves GET /voice; other methods fall through to authentication", async () => {
     const res = await fetch(url("/voice"), { method: "POST" });
     expect(res.status).toBe(401);

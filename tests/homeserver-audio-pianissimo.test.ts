@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
+import { connect as netConnect } from "node:net";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -99,6 +100,37 @@ async function transcribe(p: number, token: string, model?: string, language = "
   });
 }
 
+/**
+ * Status of a request the gateway must refuse before reading the multipart body. Sends only the
+ * headers and a body prefix over a raw socket, so the early response can never race an EPIPE on
+ * the client's body write (fetch with a full body did, intermittently).
+ */
+function preBodyStatus(p: number, token: string, model: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const socket = netConnect({ host: "127.0.0.1", port: p });
+    let got = "";
+    socket.setEncoding("utf-8");
+    socket.setTimeout(3000, () => { socket.destroy(); reject(new Error("no early response")); });
+    socket.on("error", reject);
+    socket.on("data", (d: string) => {
+      got += d;
+      const m = /^HTTP\/1\.1 (\d{3})/.exec(got);
+      if (m) { socket.destroy(); resolve(Number(m[1])); }
+    });
+    socket.on("connect", () => {
+      socket.write([
+        "POST /v1/audio/transcriptions HTTP/1.1",
+        "Host: 127.0.0.1",
+        `Authorization: Bearer ${token}`,
+        "Content-Type: multipart/form-data; boundary=----x",
+        "Content-Length: 65536",
+        "",
+        `------x\r\nContent-Disposition: form-data; name="model"\r\n\r\n${model}\r\n------x\r\n`,
+      ].join("\r\n"));
+    });
+  });
+}
+
 async function modelIds(p: number, token: string): Promise<string[]> {
   const res = await fetch(`http://127.0.0.1:${p}/v1/models`, { headers: { authorization: `Bearer ${token}` } });
   expect(res.status).toBe(200);
@@ -172,6 +204,8 @@ describe("pianissimo-sv transcription model (INFER-610)", () => {
 
     const onlyPia = mintKey({ alias: "pia-off-only", tier: "guest", creditLimit: 1_000_000,
       modelAllowList: ["pianissimo-sv"] }, DEFAULTS);
-    expect((await transcribe(offPort, onlyPia.plaintextKey, "pianissimo-sv")).status).toBe(403);
+    // With the sidecar unset, a pianissimo-only key can use no transcription model at all, so it is
+    // refused before the body is read.
+    expect(await preBodyStatus(offPort, onlyPia.plaintextKey, "pianissimo-sv")).toBe(403);
   });
 });

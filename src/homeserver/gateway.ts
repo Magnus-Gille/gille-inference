@@ -986,21 +986,26 @@ let _voicePage: { html: string; csp: string } | null = null;
  * caller pastes their own key and every model call goes through the ordinary authenticated routes
  * (/v1/audio/transcriptions, /v1/chat/completions, /v1/models) on this same origin.
  *
- * Its CSP allows exactly the page's own inline scripts by SHA-256 (no 'unsafe-inline' for
- * scripts), because this page can hold a key and use the microphone. The hashes are computed from
+ * Its CSP allows exactly the page's own inline scripts and style block by SHA-256 (no
+ * 'unsafe-inline'), because this page can hold a key and use the microphone. The hashes are computed from
  * the shipped file once, so an edit to voice.html can never drift from its policy.
  */
 export function voicePage(): { html: string; csp: string } {
   if (_voicePage !== null) return _voicePage;
   const html = readFileSync(VOICE_HTML_PATH, "utf-8");
-  const hashes: string[] = [];
-  for (const m of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)) {
-    hashes.push(`'sha256-${createHash("sha256").update(m[1] ?? "", "utf8").digest("base64")}'`);
-  }
+  const hashesOf = (tag: "script" | "style"): string => {
+    const out: string[] = [];
+    for (const m of html.matchAll(new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, "g"))) {
+      out.push(`'sha256-${createHash("sha256").update(m[1] ?? "", "utf8").digest("base64")}'`);
+    }
+    return out.length > 0 ? out.join(" ") : "'none'";
+  };
+  // No style attributes in the page, so its <style> block is hash-pinned too. Scripted style
+  // changes (element.style.*) go through the CSSOM, which CSP does not restrict.
   const csp = [
     "default-src 'self'",
-    `script-src ${hashes.length > 0 ? hashes.join(" ") : "'none'"}`,
-    "style-src 'unsafe-inline'",
+    `script-src ${hashesOf("script")}`,
+    `style-src ${hashesOf("style")}`,
     "base-uri 'none'",
     "object-src 'none'",
     "form-action 'none'",
@@ -3535,7 +3540,7 @@ async function handleAudioTranscriptionAdmitted(
   // log label and the allow-list check; the client's raw value is never used as a label.
   const requestedModelRaw = typeof parsed.fields["model"] === "string" ? parsed.fields["model"] : null;
   if (requestedModelRaw === PIANISSIMO_MODEL && cfg.pianissimoUrl === "") {
-    lctx.model = WHISPER_MODEL;
+    lctx.model = PIANISSIMO_MODEL;
     lctx.status = 400;
     lctx.outcome = "bad_request";
     lctx.errorClass = "model_not_found";

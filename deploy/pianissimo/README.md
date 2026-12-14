@@ -18,6 +18,11 @@ gets 400). It returns `{task, language, duration, text}`. It binds loopback only
 from a pinned local directory, never downloads anything, and logs no audio or text. `GET /health`
 answers `{"status":"ok"}`.
 
+It handles one clip at a time, from the first body byte through recognition. A concurrent request
+waits up to 30 s and then gets 503. Clips longer than `--max-seconds` (default 120) and WAVs outside
+8–192 kHz are refused with 400 rather than truncated, and every malformed input becomes a 400
+instead of a traceback. It is made for spoken turns; long recordings belong on `whisper-1`.
+
 ## Install (owner step, needs sudo; INFER-610)
 
 1. Download the pinned snapshot (only the int8 files) into an immutable, root-owned directory and

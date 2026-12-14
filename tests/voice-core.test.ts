@@ -16,6 +16,7 @@ interface Core {
   createSseParser(): SseParser;
   splitSentences(text: string, final: boolean): { sentences: string[]; rest: string };
   rankVoices<T extends { lang: string; localService: boolean }>(voices: T[]): T[];
+  isHallucination(text: string): boolean;
 }
 
 function loadCore(): Core {
@@ -108,6 +109,11 @@ describe("voice-core splitSentences", () => {
     expect(core.splitSentences("Hej! Hur", false).sentences).toEqual(["Hej!"]);
   });
 
+  it("treats capitalised abbreviations the same way", () => {
+    const r = core.splitSentences("Kl. 9 öppnar vi. T.ex. kaffe. Sen", false);
+    expect(r.sentences).toEqual(["Kl. 9 öppnar vi.", "T.ex. kaffe."]);
+  });
+
   it("flushes the tail at the end of the stream and splits on newlines", () => {
     expect(core.splitSentences("Ett\nTvå", true).sentences).toEqual(["Ett", "Två"]);
   });
@@ -121,5 +127,19 @@ describe("voice-core rankVoices", () => {
       { name: "local-sv", lang: "sv-SE", localService: true },
     ];
     expect(core.rankVoices(voices).map((v) => v.name)).toEqual(["local-sv", "cloud-sv", "local-en"]);
+  });
+});
+
+describe("voice-core isHallucination", () => {
+  it("drops empty, punctuation-only and known Whisper filler transcripts", () => {
+    for (const t of ["", "   ", "...", "…!", "Tack för att du tittade!", "Textning: Någon", "Undertexter från"]) {
+      expect(core.isHallucination(t)).toBe(true);
+    }
+  });
+
+  it("keeps real Swedish speech", () => {
+    for (const t of ["Hej, vad är klockan?", "Tack!", "Jag tittade på filmen."]) {
+      expect(core.isHallucination(t)).toBe(false);
+    }
   });
 });
