@@ -27,6 +27,11 @@ export interface RosterConfig {
   /** Full llama.cpp commit the runtime binary must report (short form in `--version`). */
   runtimeCommit: string;
   windowSeconds: number;
+  /**
+   * Served-entry ceiling for an add (promote-manual's guard against an unbounded roster). Reviewed
+   * per change: the live roster may already be above promote-manual's default of 12.
+   */
+  maxServed: number;
 }
 
 export const ROSTER_LIMITS = {
@@ -39,6 +44,8 @@ export const ROSTER_LIMITS = {
   endMarginSeconds: 120,
   /** The change itself (restart, load, warm-up, unload) must have at least this long. */
   minWorkSeconds: 600,
+  /** Hard upper bound for a config's maxServed. */
+  maxServedCeiling: 30,
 } as const;
 
 const PLACEHOLDER = /^\/operator-resolve\/[a-z0-9-]{1,40}\/$/;
@@ -57,9 +64,9 @@ export function parseRosterConfig(text: string): RosterConfig {
     fail("not valid JSON");
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("must be an object");
-  const known = new Set(["ticket", "action", "spec", "resolve", "ggufSha256", "runtimeCommit", "windowSeconds"]);
+  const known = new Set(["ticket", "action", "spec", "resolve", "ggufSha256", "runtimeCommit", "windowSeconds", "maxServed"]);
   for (const key of Object.keys(raw)) if (!known.has(key)) fail(`unknown field ${key}`);
-  const { ticket, action, spec, resolve, ggufSha256, runtimeCommit, windowSeconds } = raw;
+  const { ticket, action, spec, resolve, ggufSha256, runtimeCommit, windowSeconds, maxServed } = raw;
   if (typeof ticket !== "string" || !/^INFER-\d{1,5}$/.test(ticket)) fail("ticket must be INFER-<n>");
   if (action !== "add" && action !== "replace") fail("action must be add or replace");
   if (typeof spec !== "string" || !SPEC_PATH.test(spec)) fail("spec must be deploy/specs/<name>.yaml");
@@ -79,7 +86,10 @@ export function parseRosterConfig(text: string): RosterConfig {
   ) {
     fail(`windowSeconds must be ${ROSTER_LIMITS.minWindowSeconds}–${ROSTER_LIMITS.maxWindowSeconds}`);
   }
-  return { ticket, action, spec, resolve: map, ggufSha256, runtimeCommit, windowSeconds };
+  if (typeof maxServed !== "number" || !Number.isInteger(maxServed) || maxServed < 1 || maxServed > ROSTER_LIMITS.maxServedCeiling) {
+    fail(`maxServed must be 1–${ROSTER_LIMITS.maxServedCeiling}`);
+  }
+  return { ticket, action, spec, resolve: map, ggufSha256, runtimeCommit, windowSeconds, maxServed };
 }
 
 /**

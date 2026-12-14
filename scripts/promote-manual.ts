@@ -140,6 +140,8 @@ export interface PromoteOptions {
   replace: boolean;
   /** argv of the restart; the roster runner (already root) passes it without sudo. */
   restartCommand?: string[];
+  /** Served-entry ceiling; defaults to PROMOTE_MAX_SERVED / 12. */
+  maxServed?: number;
 }
 
 /**
@@ -196,7 +198,7 @@ export async function promoteTransactionally(spec: ManualServingSpec, options: P
           },
           sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
           now: () => new Date(),
-          maxServed: MAX_SERVED,
+          maxServed: options.maxServed ?? MAX_SERVED,
           restartCommand,
         },
         { replace },

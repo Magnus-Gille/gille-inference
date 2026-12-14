@@ -37,6 +37,8 @@ describe("roster config", () => {
     expect(() => parseRosterConfig(bad({ resolve: { "/operator-resolve/models/": "/etc/" } }))).toThrow(/resolve value/);
     expect(() => parseRosterConfig(bad({ resolve: { "/operator-resolve/models/": "/home/magnus/../root/" } }))).toThrow(/resolve value/);
     expect(() => parseRosterConfig(bad({ windowSeconds: 7200 }))).toThrow(/windowSeconds/);
+    expect(() => parseRosterConfig(bad({ maxServed: 31 }))).toThrow(/maxServed/);
+    expect(() => parseRosterConfig(bad({ maxServed: undefined }))).toThrow(/maxServed/);
   });
 });
 

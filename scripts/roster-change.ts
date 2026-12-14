@@ -192,7 +192,7 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
     liveKeys = [...keys];
     if (config.action === "add") {
       if (keys.has(spec.key)) problems.push(`${spec.key} is already in the roster (use action replace)`);
-      if (keys.size >= PROMOTION_DEFAULTS.maxServed) problems.push(`the roster is full (${keys.size}/${PROMOTION_DEFAULTS.maxServed})`);
+      if (keys.size >= config.maxServed) problems.push(`the roster is full (${keys.size}/${config.maxServed}, maxServed in the config)`);
       if (!modelsIsLastTopLevel(live)) problems.push("the live config has a top-level key after models:");
     } else if (!keys.has(spec.key)) {
       problems.push(`${spec.key} is not in the roster (use action add)`);
@@ -402,7 +402,7 @@ async function main(): Promise<void> {
     log(`${config.action} ${spec.key} (restore afterwards: ${target ?? "nothing"})`);
     mutated = true;
     try {
-      const result = await promoteTransactionally(spec, { replace: config.action === "replace", restartCommand: RESTART });
+      const result = await promoteTransactionally(spec, { replace: config.action === "replace", restartCommand: RESTART, maxServed: config.maxServed });
       promoted = result.unchanged !== true;
       promoteOk = true;
       log(result.unchanged === true ? "the live entry already matches the spec; nothing changed" : `${spec.key} promoted and warmed up`);
