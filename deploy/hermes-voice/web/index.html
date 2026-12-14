@@ -7,7 +7,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-title" content="Hermes" />
 <meta name="referrer" content="no-referrer" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-n6MDo6La8idaXziXhGf2VRA0b/pgDthdk8hipvR4wuI=' 'sha256-4BtyzNSMPBOg6T55alzna5WFssaELI6gNsvcoth+a58='; style-src 'unsafe-inline'; connect-src 'self'; media-src 'self' blob:; base-uri 'none'; form-action 'none'" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-RlGP972433c+kD9t/UQB5qQQih8YSaNXUmjbNdK+MP8=' 'sha256-EfQ3zB1213zebx3Xg/UxwHSW8MEreMCpxNVIfiR9/J8='; style-src 'unsafe-inline'; connect-src 'self'; media-src 'self' blob:; base-uri 'none'; form-action 'none'" />
 <!--
   INFER-617: gille-voice's phone page for Hermes Agent (INFER-613), served by `tailscale serve` on
   the M5 at https://<m5>.<tailnet>.ts.net:8444/ (tailnet only). Derived from src/homeserver/voice.html.
@@ -83,6 +83,8 @@
 </main>
 
 <script id="voice-core">
+  // Never run inside a frame: a meta CSP cannot set frame-ancestors (clickjacking guard).
+  if (window.top !== window.self) { document.documentElement.textContent = ""; throw new Error("framed"); }
 "use strict";
 // Pure, DOM-free helpers. Kept in their own script so the unit tests can run them in isolation.
 globalThis.VoiceCore = (() => {
@@ -231,7 +233,10 @@ globalThis.VoiceCore = (() => {
     if (location.hash) history.replaceState(null, "", location.pathname);
     if (!m) return;
     const parts = m[1].split(".");  // keys are URL-safe base64: no decoding
-    if (parts.length === 2 && parts.every(p => KEY_RE.test(p))) localStorage.setItem(KEY_STORE, parts.join("."));
+    if (parts.length !== 2 || !parts.every(p => KEY_RE.test(p))) return;
+    const stored = localStorage.getItem(KEY_STORE);
+    if (stored && stored !== parts.join(".") && !confirm("Ersätta den här enhetens nycklar med nycklarna i länken?")) return;
+    localStorage.setItem(KEY_STORE, parts.join("."));
   }
   takeFragment();
   function keys() {

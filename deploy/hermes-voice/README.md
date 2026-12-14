@@ -121,7 +121,11 @@ drop-ins named `49-hermes-voice*`.
 - Issuing the tailnet HTTPS certificate publishes the M5's MagicDNS name in Certificate
   Transparency logs (a name only; the page is reachable from the tailnet alone).
 - Renaming the M5 or the tailnet changes the page's origin: Hermes then refuses the old origin and
-  the phone loses its stored keys. Re-run `install`, then `pair` again.
+  the phone loses its stored keys. Re-run `install`, then `pair` again. The serve entries under the
+  old name stay (unreachable); `install` names them, and `tailscale serve get-config`/`set-config`
+  clears them.
+- `install` records the owner's tailnet login in `/etc/hermes-voice/owner`; `verify` and `pair` use
+  it. `OWNER_LOGIN=<login>` on `install` overrides it (needed on a tagged node).
 - `install` re-renders the client allow-list from `CLIENT_IPS` each run: re-running it without the
   variable drops direct clients added earlier.
 - Hermes tries optional network calls (update checks, lazy package installs); they fail closed.

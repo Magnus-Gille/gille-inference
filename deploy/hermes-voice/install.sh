@@ -90,12 +90,15 @@ if [ "$ACTION" != remove ]; then
   TS_DNS=$(printf '%s' "$ts_json" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))' 2>/dev/null || true)
   [[ $TS_DNS =~ ^[a-z0-9-]+(\.[a-z0-9-]+)*\.ts\.net$ ]] || die "no MagicDNS name for this node (got '$TS_DNS')"
   WEB_ORIGIN=https://$TS_DNS:$WEB_PORT
-  # Default owner = the tailnet user this node belongs to; OWNER_LOGIN=<login> overrides (tagged node).
+  # Owner = OWNER_LOGIN=<login> if given (install only; e.g. a tagged node), else the one install
+  # recorded, else the tailnet user this node belongs to.
+  [ "$ACTION" = install ] || [ ! -f "$ETC/owner" ] || OWNER_LOGIN=$(cat "$ETC/owner")
+  [ -n "$OWNER_LOGIN" ] || [ ! -f "$ETC/owner" ] || OWNER_LOGIN=$(cat "$ETC/owner")
   [ -n "$OWNER_LOGIN" ] || OWNER_LOGIN=$(printf '%s' "$ts_json" | python3 -I -c '
 import json, sys
 d = json.load(sys.stdin)
 print(((d.get("User") or {}).get(str(d["Self"].get("UserID"))) or {}).get("LoginName", ""))' 2>/dev/null || true)
-  [[ $OWNER_LOGIN =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$ ]] && [[ $OWNER_LOGIN != tagged-devices* ]] \
+  [[ $OWNER_LOGIN =~ ^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+$ ]] && [[ $OWNER_LOGIN != tagged-devices* ]] \
     || die "cannot tell the owner's tailnet login (got '$OWNER_LOGIN'); set OWNER_LOGIN=<login>"
   unset ts_json
 fi
@@ -142,17 +145,21 @@ for hp, on in (cfg.get("AllowFunnel") or {}).items():
 tcp = (cfg.get("TCP") or {}).get(e["WEB_PORT"])
 if tcp is not None and {k for k, v in tcp.items() if v} != {"HTTPS"}:
     bad.append("tcp:%s %s" % (e["WEB_PORT"], sorted(tcp)))
-seen = {}
+seen, stale = {}, []
 if tcp is not None:
     for hp, web in (cfg.get("Web") or {}).items():
         if not hp.endswith(":" + e["WEB_PORT"]):
             continue
         for mount, h in (web.get("Handlers") or {}).items():
             h = {k: v for k, v in h.items() if v}
-            if mine.get(mount) != h or hp != e["HOSTPORT"]:
+            if mine.get(mount) != h:
                 bad.append("%s%s" % (hp, mount))
+            elif hp != e["HOSTPORT"]:
+                stale.append("%s%s" % (hp, mount))  # ours under an old MagicDNS name (rename)
             else:
                 seen[mount] = True
+if e["MODE"] == "stale":
+    bad = stale
 if e["MODE"] == "full":
     bad += ["missing:%s" % m for m in sorted(mine) if m not in seen]
 print(" ".join(bad))'
@@ -200,8 +207,8 @@ fi
 
 if [ "$ACTION" = remove ]; then
   # Stops the agent at once. Keys, data and the account stay until the owner deletes them (README).
-  serve_off
-  tailscale serve status 2>/dev/null | grep -q ":$WEB_PORT" && echo "NOTE: tailscale serve still has entries on $WEB_PORT (not ours): tailscale serve status"
+  if other=$(serve_check) && [ -z "$other" ]; then serve_off
+  else echo "NOTE: tailscale serve port $WEB_PORT holds other entries (${other:-status unreadable}); left as is: tailscale serve status"; fi
   systemctl disable --now "$UNIT" "$GUARD" 2>/dev/null || true
   ! systemctl is-active --quiet "$UNIT" || die "$UNIT still active"
   nft delete table inet $TABLE 2>/dev/null || true
@@ -293,6 +300,17 @@ verify_web() {  # the phone page: our serve config on $WEB_PORT and the root-own
   local envs; envs=$(systemctl show -p Environment --value "$UNIT")
   [[ " $envs " == *" API_SERVER_CORS_ORIGINS=$WEB_ORIGIN "* ]] || { echo "FAIL: $UNIT allows another browser origin than $WEB_ORIGIN"; fail=1; }
   [[ " $envs " == *" HERMES_VOICE_OWNER_LOGIN=$OWNER_LOGIN "* ]] || { echo "FAIL: $UNIT owner login is not $OWNER_LOGIN"; fail=1; }
+  # Behaviour, not just config: a request that looks proxied needs the owner's login, and every
+  # API response carries the deny-all CSP (launch.py). The key goes through a file descriptor.
+  local key code who; key=$(sed -n 's/^API_SERVER_KEY=//p' "$SECRETS")
+  for who in "" "nobody@invalid.example" "$OWNER_LOGIN"; do
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H 'X-Forwarded-Proto: https' \
+      ${who:+-H "Tailscale-User-Login: $who"} -H @<(printf 'Authorization: Bearer %s\n' "$key") "http://$TS_IP:$PORT/v1/models" || true)
+    if [ "$who" = "$OWNER_LOGIN" ]; then [ "$code" = 200 ] || { echo "FAIL: proxied request as owner answered $code"; fail=1; }
+    else [ "$code" = 403 ] || { echo "FAIL: proxied request as '${who:-nobody}' answered $code, want 403"; fail=1; }; fi
+  done
+  local hdrs; hdrs=$(curl -s -D - -o /dev/null --max-time 5 -H @<(printf 'Authorization: Bearer %s\n' "$key") "http://$TS_IP:$PORT/v1/models" || true)
+  grep -qi "^content-security-policy: default-src 'none'" <<<"$hdrs" || { echo "FAIL: API responses lack the deny-all CSP"; fail=1; }
   [ "$fail" = 0 ] && echo "verify OK: phone page $WEB_ORIGIN/"
 }
 
@@ -641,10 +659,14 @@ verify || die "verification failed (journalctl -u $UNIT)"
 echo "== 7. Phone page (INFER-617)"
 install -d -m 0755 -o root -g root "$WEB"
 install -m 0644 -o root -g root "$HERE/web/index.html" "$WEB/index.html.new"; mv "$WEB/index.html.new" "$WEB/index.html"
+printf '%s\n' "$OWNER_LOGIN" > "$ETC/owner.new"; chmod 0644 "$ETC/owner.new"; mv "$ETC/owner.new" "$ETC/owner"
+serve_off   # preflight proved port $WEB_PORT holds nothing foreign; re-adding is version-independent
 tailscale serve --bg --https="$WEB_PORT" --set-path / "$WEB" >/dev/null
 tailscale serve --bg --https="$WEB_PORT" --set-path /hermes "http://$TS_IP:$PORT/v1" >/dev/null
 tailscale serve --bg --https="$WEB_PORT" --set-path /stt "http://$TS_IP:$GATEWAY_PORT/v1/audio/transcriptions" >/dev/null
 verify_web || die "phone page verification failed"
+stale=$(serve_check stale || true)
+[ -z "$stale" ] || echo "NOTE: old serve entries from before a rename (harmless, unreachable name): $stale. Clear with tailscale serve get-config/set-config if wanted."
 systemctl enable "$UNIT"
 trap - EXIT
 echo "== Done. Hermes API server: http://$TS_IP:$PORT/v1 (direct clients: ${CLIENT_IPS:-none})."
