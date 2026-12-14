@@ -309,7 +309,7 @@ if [ ! -x "$RELEASE/venv/bin/hermes" ]; then
       printf "%s  voices/sv-se-nst-medium.onnx\n%s  voices/sv-se-nst-medium.onnx.json\n" "$6" "$7" | sha256sum -c --quiet
     ' "$RELEASE" "$HERMES_REPO" "$HERMES_COMMIT" "$PY" "$VOICE_URL" "$VOICE_TGZ_SHA256" "$VOICE_ONNX_SHA256" "$VOICE_JSON_SHA256" \
     || { rm -rf "$RELEASE"; die "build failed"; }
-  touch -h "$MARKER"   # root-owned, outside the tree the build account wrote
+  : > "$MARKER"   # root-owned, in root-only $OPT, outside the tree the build account wrote
 fi
 [ -f "$MARKER" ] && [ ! -L "$MARKER" ] || { rm -rf "$RELEASE"; die "incomplete release removed; run install again"; }
 # Always (an interrupted earlier run may have stopped between build and chown).
@@ -378,6 +378,8 @@ test "\$(stat -c '%u %a' $ETC/config.yaml)" = "0 644"
 test "\$(stat -c '%u %a' $SECRETS)" = "0 600"
 # Bind targets in the agent-writable home must not be symlinks (systemd would follow them).
 for p in config.yaml .env hooks profiles plugins skills; do test ! -L "$HOME_DIR/\$p"; done
+for p in hooks profiles plugins skills; do test ! -e "$HOME_DIR/\$p" || test -d "$HOME_DIR/\$p"; done
+for p in config.yaml .env; do test ! -d "$HOME_DIR/\$p"; done
 if [ -e /run/tailscale ]; then
   getfacl -cp /run/tailscale 2>/dev/null | grep -Eqx "user:($ACCT|$UID_N):---"
 fi
@@ -461,14 +463,14 @@ ProtectSystem=strict
 ProtectHome=yes
 # Allow-list for the data trees: everything under /var/lib, /opt, /srv, /mnt and /media is hidden
 # except the release (read-only) and the agent's own state; /tmp is small and RAM-backed.
-TemporaryFileSystem=/var/lib:ro /opt:ro /srv:ro /mnt:ro /media:ro /tmp:size=256M,mode=1777 /var/tmp:size=64M,mode=1777
+TemporaryFileSystem=/var/lib:ro /opt:ro /srv:ro /mnt:ro /media:ro /tmp:size=256M,mode=1777,noexec,nosuid,nodev /var/tmp:size=64M,mode=1777,noexec,nosuid,nodev
 BindReadOnlyPaths=$RELEASE $ETC/config.yaml:$HOME_DIR/config.yaml $ETC/empty:$HOME_DIR/.env
 BindPaths=$HOME_DIR
 ReadWritePaths=$HOME_DIR
 # Upstream treats these state paths as code or config (hooks run handlers, a profile switches the
 # gateway to multiplexing with that profile's own config and .env); they stay empty and read-only.
 TemporaryFileSystem=$HOME_DIR/hooks:ro $HOME_DIR/profiles:ro $HOME_DIR/plugins:ro $HOME_DIR/skills:ro
-TemporaryFileSystem=/dev/shm:size=64M,mode=1777
+TemporaryFileSystem=/dev/shm:size=64M,mode=1777,noexec,nosuid,nodev
 PrivateIPC=yes
 # Host UNIX sockets that would carry traffic out (resolved DNS, D-Bus, snapd) or reach tailscaled.
 InaccessiblePaths=-/run/tailscale -/run/systemd/resolve -/run/dbus -/run/snapd.socket -/run/snapd-snap.socket -/etc/gille-inference -/etc/claude-op -$ETC/handover
