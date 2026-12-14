@@ -25,6 +25,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import time
@@ -51,17 +52,26 @@ DEFAULT_POLICY = {
 }
 SENSITIVE_FLAG = re.compile(
     r"^--?(api[-_]?key|key|token|access[-_]?token|auth|authorization|password|passwd|pass|secret|"
-    r"client[-_]?secret|hf[-_]?token|bearer|header|cookie)$|^-H$", re.I)
+    r"client[-_]?secret|hf[-_]?token|bearer|header|cookie)\Z|^-H\Z", re.I)
 SENSITIVE_NAME = re.compile(r"(KEY|TOKEN|SECRET|PASSW|PASSWD|AUTH|BEARER|COOKIE|CREDENTIAL)", re.I)
-SECRET_SHAPES = [
-    re.compile(p) for p in (
-        r"^(sk|pk|rk)-[A-Za-z0-9_-]{16,}", r"^hf_[A-Za-z0-9]{20,}", r"^gh[pousr]_[A-Za-z0-9]{20,}",
-        r"^github_pat_[A-Za-z0-9_]{20,}", r"^xox[abposr]-[A-Za-z0-9-]{10,}", r"^AKIA[0-9A-Z]{16}$",
-        r"^eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}", r"^gi[a-z]*_[A-Za-z0-9_-]{16,}",
-        # Long opaque tokens: 32+ chars of hex or base64url with both letters and digits.
-        r"^(?=[A-Za-z0-9_+/=-]*[0-9])(?=[A-Za-z0-9_+/=-]*[A-Za-z])[A-Za-z0-9_+/=-]{32,}$",
-    )
-]
+# Known credential prefixes, matched ANYWHERE in a name or token after a non-alphanumeric boundary
+# (worker-hf_..., run_sk-..., app-ghp_....service), including this gateway's own key/token forms.
+PREFIXED_SECRET = re.compile(
+    r"(?<![A-Za-z0-9])(?:(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}(?![0-9A-Z])"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|gi[a-z]*_[A-Za-z0-9_-]{16,}|hs_[a-z]+_[A-Za-z0-9_-]{16,})")
+# Long opaque tokens: a run of 32+ base64url/hex characters with letters and digits, at most 3
+# '-'/'_' separators and a 12+ character alphanumeric stretch. Hyphenated names such as
+# gpt-oss-120b-mxfp4-00001-of-00003 (6 separators) are not tokens; a '.' ends a run (extensions).
+OPAQUE_RUN = re.compile(r"[A-Za-z0-9_+=-]{32,}")
+ALNUM_STRETCH = re.compile(r"[A-Za-z0-9+=]{12,}")
+
+
+def _opaque(run):
+    return (len(re.findall(r"[-_]", run)) <= 3 and re.search(r"[0-9]", run) is not None
+            and re.search(r"[A-Za-z]", run) is not None and ALNUM_STRETCH.search(run) is not None)
+
+
 URL_SECRET_PARAM = re.compile(r"[?&](?:[a-z_]{0,32}key|[a-z_]{0,32}token|secret|password|auth|sig)=", re.I)
 BEARER = re.compile(r"(?:bearer|basic|token)\s+\S", re.I)
 SCHEME_TAIL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,31}$")
@@ -105,38 +115,22 @@ def read(path, limit=1 << 20):
 
 def label(text, limit=32, path=False):
     """A process, unit or cgroup name as a vetted label: names are user-controlled (any bytes,
-    newlines). path=True keeps '/' separators (cgroup paths)."""
-    out = re.sub(r"[^A-Za-z0-9._@:+/\\-]" if path else r"[^A-Za-z0-9._@:+-]", "?", (text or "")[:4096])
-    # A credential-shaped component (in a unit, cgroup or process name) is replaced, not published.
-    # Each '/@:'-component is scanned whole, then for an embedded credential at every '.'/'-'
-    # boundary (run-sk-..., app-ghp_....service), then its '.'/'-' parts one by one.
-    parts = re.split(r"([/@:])", out)
-    for i, x in enumerate(parts):
-        if x and x not in "/@:" and _component_secret(x):
-            parts[i] = "REDACTED"
-    out = "".join(parts)
-    out = "".join("REDACTED" if (x and _looks_secret(x)) else x for x in re.split(r"([/@:.-])", out))
+    newlines). path=True keeps '/' separators (cgroup paths). Systemd's \\xNN escapes are decoded
+    first, so an escaped '-' cannot hide a credential prefix."""
+    raw = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), (text or "")[:4096])
+    out = re.sub(r"[^A-Za-z0-9._@:+/\\-]" if path else r"[^A-Za-z0-9._@:+-]", "?", raw)
+    # A credential anywhere in a name is replaced, not published. Both passes are linear.
+    out = PREFIXED_SECRET.sub("REDACTED", out)
+    out = OPAQUE_RUN.sub(lambda m: "REDACTED" if _opaque(m.group(0)) else m.group(0), out)
     return out[:limit] or "?"
 
 
 TMUX_SERVER_COMM = "tmux:?server"  # label() of the kernel comm "tmux: server"
 
 
-def _component_secret(comp):
-    if _looks_secret(comp):
-        return True
-    # Bounded: the first 64 boundaries, each suffix on its first 512 chars (a cut can only add
-    # redactions, never hide one).
-    for n, m in enumerate(re.finditer(r"[.-]", comp)):
-        if n >= 64:
-            break
-        if _looks_secret(comp[m.end():m.end() + 512]):
-            return True
-    return False
-
-
 def _looks_secret(tok):
-    return any(rx.search(tok) for rx in SECRET_SHAPES)
+    tok = tok[:MAX_SCAN_CHARS]
+    return PREFIXED_SECRET.search(tok) is not None or any(_opaque(m.group(0)) for m in OPAQUE_RUN.finditer(tok))
 
 
 MAX_SCAN_TOKENS = 8192
@@ -205,16 +199,16 @@ NO_OPERAND_OPTS = {"--embedding", "--embeddings", "--reranking", "--rerank", "--
                    "--props", "--jinja", "--no-jinja", "-cb", "--cont-batching", "-nocb", "--no-cont-batching",
                    "--no-mmap", "--mlock", "--no-warmup", "--no-webui", "--verbose", "-v", "--log-disable",
                    "--check-tensors", "--no-kv-offload", "-nkvo", "--pooling-mean"}
-SCRIPT_RUNNERS = re.compile(r"^(node|deno|bun|tsx|python[0-9.]*|perl|ruby|bash|sh)$")
-SAFE_WORD = re.compile(r"^[A-Za-z0-9._+-]{1,80}$")
-MODEL_FILE = re.compile(r"^[A-Za-z0-9._+-]{1,120}\.gguf$")
-SOCKET_NAME = re.compile(r"^[a-z0-9_-]{1,32}$")
+SCRIPT_RUNNERS = re.compile(r"^(node|deno|bun|tsx|python[0-9.]*|perl|ruby|bash|sh)\Z")
+SAFE_WORD = re.compile(r"^[A-Za-z0-9._+-]{1,80}\Z")
+MODEL_FILE = re.compile(r"^[A-Za-z0-9._+-]{1,120}\.gguf\Z")
+SOCKET_NAME = re.compile(r"^[a-z0-9_-]{1,32}\Z")
 
 
 def safe_name(b):
     """A base name that may be published: plain characters, and no credential anywhere in it
     (also after a prefix such as worker-<token>.js)."""
-    return bool(SAFE_WORD.match(b)) and not token_is_secret(b) and not _component_secret(b)
+    return SAFE_WORD.fullmatch(b) is not None and not token_is_secret(b) and not _looks_secret(b)
 
 
 def _typed(kind, val):
@@ -231,9 +225,9 @@ def _typed(kind, val):
             return None
     if kind == "model":
         b = os.path.basename(val)
-        return b if MODEL_FILE.match(b) and not _looks_secret(b[:-5]) and not _component_secret(b) else None
+        return b if MODEL_FILE.fullmatch(b) and not _looks_secret(b) else None
     if kind == "socket":
-        return val if SOCKET_NAME.match(val) and safe_name(val) else None
+        return val if SOCKET_NAME.fullmatch(val) and safe_name(val) else None
     return None
 
 
@@ -248,7 +242,7 @@ def summarize_argv(comm, argv):
         allow = ARG_ALLOW[key]
         i = 1
         prev_unknown_option = False  # the previous token was an option of unknown arity
-        while i < len(argv):
+        while i < min(len(argv), MAX_SCAN_TOKENS):
             tok = argv[i]
             if tok == "--":
                 break  # child command or positional operands follow
@@ -291,7 +285,7 @@ def summarize_argv(comm, argv):
         # Only a script path right after the interpreter; inline code (-c, -e) stays opaque.
         nxt = argv[1]
         b = os.path.basename(nxt)
-        if (not nxt.startswith("-") and re.search(r"\.(py|js|mjs|cjs|ts|sh|pl|rb)$", b)
+        if (not nxt.startswith("-") and re.search(r"\.(py|js|mjs|cjs|ts|sh|pl|rb)\Z", b)
                 and safe_name(b)):
             script = b
     return {"program": prog if safe_name(prog) else "?",
@@ -430,10 +424,12 @@ def fd_scan(ctx, pid):
 def _kib(v):
     if not v:
         return 0
-    m = re.match(r"^(\d+)\s*(KiB|MiB|GiB|kB)?", v)
+    m = re.match(r"^(\d+)\s*(B|KiB|MiB|GiB|kB)?\b", v)
     if not m:
         return 0
     n, u = int(m.group(1)), (m.group(2) or "KiB")
+    if u == "B":
+        return n // 1024
     return n * {"KiB": 1, "kB": 1, "MiB": 1024, "GiB": 1024 * 1024}[u]
 
 
@@ -561,7 +557,9 @@ def run(ctx, cmd, timeout=10, empty_ok=False):
 OOM_KILLED = re.compile(
     r"(?:Memory cgroup out of memory|Out of memory): Killed process (\d+) \((.*?)\) total-vm:(\d+)kB, anon-rss:(\d+)kB, file-rss:(\d+)kB, "
     r"shmem-rss:(\d+)kB, UID:(\d+).*?oom_score_adj:(-?\d+)")
-OOM_KILL = re.compile(r"oom-kill:(\S+)")
+# The kernel's summary line; comm (task=) may hold spaces, ',' and '=', so the fields around it are
+# anchored: constraint and task_memcg before it, pid and uid at the end.
+OOM_KILL = re.compile(r"oom-kill:constraint=([^,]*),(?:.*?,)?task_memcg=([^,]*),task=.*,pid=(\d+),uid=\d+\s*\Z")
 
 
 def oom_events(ctx, hours):
@@ -575,8 +573,8 @@ def oom_events(ctx, hours):
         ts = line.split(" ", 1)[0]
         m = OOM_KILL.search(line)
         if m:
-            kv = dict(x.split("=", 1) for x in m.group(1).split(",") if "=" in x)
-            pending[kv.get("pid")] = {"cgroup": label(kv.get("task_memcg"), 300, path=True), "constraint": label(kv.get("constraint"))}
+            constraint, memcg, pid = m.groups()
+            pending[pid] = {"cgroup": label(memcg, 300, path=True), "constraint": label(constraint)}
             continue
         m = OOM_KILLED.search(line)
         if m:
@@ -649,12 +647,12 @@ def crontabs(ctx, uid_names):
 
 
 WRAPPERS = {"nice", "ionice", "timeout", "flock", "env", "nohup", "setsid", "chronic", "systemd-cat", "sudo"}
-INTERPRETERS = re.compile(r"^(bash|sh|zsh|dash|node|deno|bun|npx|tsx|python[0-9.]*|perl|ruby)$")
+INTERPRETERS = re.compile(r"^(bash|sh|zsh|dash|node|deno|bun|npx|tsx|python[0-9.]*|perl|ruby)\Z")
 
 
 CRON_SPECIALS = {"@reboot", "@yearly", "@annually", "@monthly", "@weekly", "@daily", "@midnight", "@hourly"}
 CRON_FIELD = re.compile(r"^(\*|[0-9]{1,2}(-[0-9]{1,2})?|[A-Za-z]{3}(-[A-Za-z]{3})?)(/[0-9]{1,2})?"
-                        r"(,(\*|[0-9]{1,2}(-[0-9]{1,2})?|[A-Za-z]{3}(-[A-Za-z]{3})?)(/[0-9]{1,2})?){0,20}$")
+                        r"(,(\*|[0-9]{1,2}(-[0-9]{1,2})?|[A-Za-z]{3}(-[A-Za-z]{3})?)(/[0-9]{1,2})?){0,20}\Z")
 
 
 def cron_program(command):
@@ -752,6 +750,10 @@ def _open_dir_nofollow(base, components):
         raise
 
 
+USER_WANTS_CAP = 64    # .wants directories per home
+USER_UNITS_CAP = 256   # listed units per home: a user cannot make the observer slow or large
+
+
 def user_units(ctx):
     """Enabled user-manager timers/services per home (names only, no symlink is followed)."""
     res = []
@@ -765,7 +767,8 @@ def user_units(ctx):
         except OSError:
             continue
         try:
-            wants = sorted(x for x in os.listdir(fd) if x.endswith(".wants"))
+            wants = sorted(x for x in os.listdir(fd) if x.endswith(".wants"))[:USER_WANTS_CAP]
+            n_home = 0
             for w in wants:
                 try:
                     wfd = os.open(w, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
@@ -773,8 +776,11 @@ def user_units(ctx):
                     continue
                 try:
                     for u in sorted(os.listdir(wfd)):
-                        if SAFE_WORD.match(u) or re.match(r"^[A-Za-z0-9@._:-]{1,120}$", u):
+                        if n_home >= USER_UNITS_CAP:
+                            break
+                        if re.fullmatch(r"[A-Za-z0-9@._:-]{1,120}", u):
                             res.append({"home": label(h), "target": label(w[:-6], 80), "unit": label(u, 120)})
+                            n_home += 1
                 finally:
                     os.close(wfd)
         finally:
@@ -837,7 +843,7 @@ def load_policy(ctx):
             if isinstance(v, list) and all(isinstance(x, str) and 0 < len(x) <= 64 for x in v):
                 pol[k] = v
                 continue
-        bad.append(k)
+        bad.append(label(k, 40))
     if bad:
         pol["_policy_error"] = "policy.json: invalid or unknown keys ignored: " + ", ".join(sorted(bad)[:10])
     return pol
@@ -898,7 +904,8 @@ def collect(ctx):
     alerts = []
     for p in all_procs:
         base = os.path.basename(p["comm"])
-        is_watched = base in watched or (base.startswith("python") and "python" in watched)
+        exe = p.get("exe") or ""  # comm is settable by the process itself; the executable is not
+        is_watched = any(n in watched or (n.startswith("python") and "python" in watched) for n in (base, exe) if n)
         keep = (p["rss_mib"] >= pol["heavy_rss_mib"] or is_watched or p.get("listens") or p["gpu"]
                 or (p["origin"] in ("login-session", "tmux") and p["rss_mib"] >= 64))
         if not keep:
@@ -1004,12 +1011,23 @@ def previous_alerts(ctx):
         prev = json.loads(read(ctx.out + "/alert-state.json", STATE_LIMIT) or "{}")
     except ValueError:
         return {}
-    return prev if isinstance(prev, dict) else {}
+    if not isinstance(prev, dict):
+        return {}
+    return {k: v for k, v in prev.items() if isinstance(k, str) and isinstance(v, dict)}
+
+
+MAX_JOURNAL_LINES = 100
+MAX_STATE_ALERTS = 20000
 
 
 def write_atomic(path, text):
     tmp = path + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+    # A fresh inode each time (a stale .tmp could carry an old ACL); never through a symlink.
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
     with os.fdopen(fd, "w") as f:
         f.write(text)
     os.replace(tmp, path)
@@ -1072,7 +1090,10 @@ def write_outputs(ctx, snap):
     active = previous_alerts(ctx)
     # Transitions use every alert of this run, never a truncated list (nothing is cleared that is
     # still active).
-    now_keys = {a["key"]: a for a in snap.pop("_all_alerts", snap["alerts"])}
+    # Bounded (the state file stays far below STATE_LIMIT); "alerts-truncated" is itself an alert.
+    now_keys = {a["key"]: a for a in snap.pop("_all_alerts", snap["alerts"])[:MAX_STATE_ALERTS]}
+    if len(snap["alerts"]) > MAX_ALERTS:
+        now_keys["alerts-truncated"] = snap["alerts"][-1]
     events = []
     for k, a in now_keys.items():
         if k not in active:
@@ -1084,9 +1105,12 @@ def write_outputs(ctx, snap):
     # Log first, then commit the state: an interrupted run re-emits (at least once), never loses one.
     if events:
         _append_capped(ctx.out + "/alerts.jsonl", [json.dumps(e, sort_keys=True) for e in events], 5000)
-    for e in events:
+    for e in events[:MAX_JOURNAL_LINES]:
         prio = 3 if e.get("severity") == "critical" else 4 if e["event"] == "raised" else 6
-        print("<%d>m5-observe %s %s: %s" % (prio, e["event"], e.get("kind"), e.get("text")), flush=True)
+        print("<%d>m5-observe %s %s: %s" % (prio, e["event"], label(e.get("kind"), 40),
+                                            str(e.get("text")).replace("\n", "?").replace("\r", "?")), flush=True)
+    if len(events) > MAX_JOURNAL_LINES:
+        print("<4>m5-observe %d more alert transitions; see alerts.jsonl" % (len(events) - MAX_JOURNAL_LINES), flush=True)
     write_atomic(state_path, json.dumps({k: {"kind": a["kind"], "text": a["text"]} for k, a in now_keys.items()}))
     hist = {"t": snap["generated_at"], "mem_avail_gib": snap["memory"]["available_gib"],
             "swap_gib": snap["memory"]["swap_used_gib"],
@@ -1148,7 +1172,12 @@ def main():
             return 1
         return 0
     if a.show:
-        text = read(ctx.out + "/snapshot.txt")
+        try:  # may run as root (installer): never through a symlink, never a special file, bounded
+            fd = os.open(ctx.out + "/snapshot.txt", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as f:
+                text = f.read(1 << 20).decode("utf-8", "replace") if stat.S_ISREG(os.fstat(f.fileno()).st_mode) else None
+        except OSError:
+            text = None
         if text is None:
             print("no snapshot in %s" % ctx.out, file=sys.stderr)
             return 1
