@@ -54,7 +54,7 @@ From a plain checkout of the accepted merge commit on main (not a worktree, not 
 git fetch origin && git checkout --detach <accepted-sha>
 sudo ALLOW_TCP="22 8080 8642" m5-host-guard apply          # open the tailnet port (INFER-595)
 sudo bash deploy/hermes-voice/install.sh plan               # read-only preflight
-sudo CLIENT_IPS="<tailnet IPv4 of the Pi> [<more>]" bash deploy/hermes-voice/install.sh install
+sudo CLIENT_IPS="<tailnet IPv4 of the client> [<more>]" bash deploy/hermes-voice/install.sh install   # empty = M5 only
 sudo cat /etc/hermes-voice/handover/client.env              # copy to the client out of band
 ```
 

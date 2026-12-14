@@ -82,7 +82,10 @@ account_ok() {  # the account exists and has no group, shell, password or sudo
 }
 
 check_clients() {
-  [ -n "${CLIENT_IPS:-}" ] || die "set CLIENT_IPS to the tailnet IPv4 address(es) of the voice client(s), e.g. CLIENT_IPS=\"100.64.1.2\""
+  CLIENT_IPS=${CLIENT_IPS:-}
+  # Empty = no remote client yet: only the M5's own tailnet address may connect. Re-run install
+  # with CLIENT_IPS="<tailnet IPv4> ..." (e.g. CLIENT_IPS="100.64.1.2") to admit the voice client.
+  [ -n "$CLIENT_IPS" ] || echo "NOTE: CLIENT_IPS empty: no remote client can reach Hermes until install is re-run with it"
   local ip
   for ip in $CLIENT_IPS; do
     [[ $ip =~ ^100\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] && [ "${BASH_REMATCH[1]}" -ge 64 ] && [ "${BASH_REMATCH[1]}" -le 127 ] \
