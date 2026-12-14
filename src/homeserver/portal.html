@@ -475,6 +475,8 @@
       OpenAI Whisper-compatible transcription model (strong on Swedish, still multilingual).
       Upload an audio file to <span class="badge mono">POST /v1/audio/transcriptions</span>;
       <strong>billed per second of audio</strong> (not per token), up to 30&nbsp;min / 32&nbsp;MB per file.
+      Where your <span class="badge mono">/v1/models</span> lists it, <span class="badge mono">model=pianissimo-sv</span>
+      selects Klang Pianissimo instead: a fast Swedish-only model that runs on the CPU, billed the same way.
     </p>
     <p style="margin-top:4px;font-size:12.5px">
       <strong>Sharing the box:</strong> one machine, one GPU &#8212; requests are handled roughly one at a time,
@@ -577,6 +579,23 @@
   <details id="docs-section">
     <summary>How to use it</summary>
     <div class="docs-body">
+
+      <!-- VOICE (INFER-610) -->
+      <div class="docs-section">
+        <h3>Voice assistant (Swedish)</h3>
+        <p>
+          Open <a href="/voice" class="badge mono">/voice</a> on this host in a phone or desktop browser over https,
+          paste your key and talk. Each utterance is transcribed by
+          <span class="badge mono">pianissimo-sv</span> when your key lists it, otherwise
+          <span class="badge mono">whisper-1</span>, and answered by
+          <span class="badge mono">qwen4-35b-a3b</span> (thinking off) through the normal
+          authenticated routes, so the usual credits, rate limits and admission apply. The reply is
+          read aloud by your device&#8217;s own speech synthesis; no server-side voice is used yet.
+          Your key needs access to a speech-to-text model and a chat model. The page keeps the key for
+          the current tab only, unless you tick &#8220;Kom ihåg&#8221;, which stores it in this browser&#8217;s
+          local storage for this host.
+        </p>
+      </div>
 
       <!-- HTTP API -->
       <div class="docs-section">

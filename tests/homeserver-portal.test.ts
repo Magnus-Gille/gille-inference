@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { createHash } from "node:crypto";
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -294,6 +295,77 @@ describe("portal page", () => {
     const res = await fetch(url("/"));
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toMatch(/text\/html/);
+  });
+});
+
+// ─── GET /voice (INFER-610 Swedish voice client) ──────────────────────────────────
+
+describe("voice page", () => {
+  it("GET /voice serves the self-contained voice client unauthenticated", async () => {
+    const res = await fetch(url("/voice"));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toMatch(/text\/html/);
+    const body = await res.text();
+    expect(body).toContain("Röstassistent");
+    // Only same-origin gateway routes; no external hosts and no embedded credential.
+    expect(body).toContain("/v1/audio/transcriptions");
+    expect(body).toContain("/v1/chat/completions");
+    expect(body).not.toMatch(/https?:\/\/(?!www\.w3\.org)/);
+    expect(body).not.toMatch(/hs_[A-Za-z0-9]{8,}/);
+  });
+
+  it("allows the microphone for its own origin only and keeps the portal hardening", async () => {
+    const res = await fetch(url("/voice"));
+    expect(res.headers.get("permissions-policy")).toBe("geolocation=(), camera=(), microphone=(self)");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("x-frame-options")).toBe("DENY");
+    expect(res.headers.get("referrer-policy")).toBe("no-referrer");
+    const csp = res.headers.get("content-security-policy") ?? "";
+    expect(csp).toContain("default-src 'self'");
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect(csp).toContain("base-uri 'none'");
+    expect(csp).toContain("object-src 'none'");
+    expect(csp).toContain("form-action 'none'");
+    expect(csp).not.toMatch(/connect-src/);
+  });
+
+  it("pins every inline script by SHA-256 instead of allowing 'unsafe-inline' scripts", async () => {
+    const res = await fetch(url("/voice"));
+    const csp = res.headers.get("content-security-policy") ?? "";
+    const html = await res.text();
+    const scriptSrc = csp.split(";").map((d) => d.trim()).find((d) => d.startsWith("script-src")) ?? "";
+    expect(scriptSrc).not.toContain("unsafe-inline");
+    const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1] ?? "");
+    expect(scripts.length).toBeGreaterThanOrEqual(2);
+    for (const body of scripts) {
+      const hash = createHash("sha256").update(body, "utf8").digest("base64");
+      expect(scriptSrc).toContain(`'sha256-${hash}'`);
+    }
+    expect(scriptSrc.match(/'sha256-/g)?.length).toBe(scripts.length);
+  });
+
+  it("pins the style block by SHA-256 and uses no inline style attributes", async () => {
+    const res = await fetch(url("/voice"));
+    const csp = res.headers.get("content-security-policy") ?? "";
+    const html = await res.text();
+    const styleSrc = csp.split(";").map((d) => d.trim()).find((d) => d.startsWith("style-src")) ?? "";
+    expect(styleSrc).not.toContain("unsafe-inline");
+    const styles = [...html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/g)].map((m) => m[1] ?? "");
+    expect(styles.length).toBe(1);
+    const hash = createHash("sha256").update(styles[0]!, "utf8").digest("base64");
+    expect(styleSrc).toBe(`style-src 'sha256-${hash}'`);
+    expect(html).not.toMatch(/\sstyle="/);
+  });
+
+  it("only serves GET /voice; other methods fall through to authentication", async () => {
+    const res = await fetch(url("/voice"), { method: "POST" });
+    expect(res.status).toBe(401);
+  });
+
+  it("the portal itself still denies the microphone", async () => {
+    const res = await fetch(url("/portal"));
+    expect(res.headers.get("permissions-policy")).toBe("geolocation=(), camera=(), microphone=()");
   });
 });
 

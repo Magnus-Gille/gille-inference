@@ -76,4 +76,11 @@ describe("per-IP redeem throttle (Fix #2 / HIGH-1)", () => {
     expect(j.error.code).toBe("rate_limit_exceeded");
     expect(j.error.type).toBe("rate_limit_error");
   });
+
+  it("GET /voice (INFER-610) shares the per-IP public throttle once it is exhausted", async () => {
+    // The previous case spent this IP's window; the unauthenticated voice page is throttled too.
+    const res = await fetch(url("/voice"));
+    expect(res.status).toBe(429);
+    expect(res.headers.get("retry-after")).toBeTruthy();
+  });
 });
