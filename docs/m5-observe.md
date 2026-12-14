@@ -139,9 +139,12 @@ The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` 
   one first raised as a warning that has since become critical. A sent alert that has left the
   snapshot is pushed as `cleared`. Warnings are never pushed.
 - **Why a diff, not a log:** there is no log cursor, so a torn read, a log rewrite or a clock step
-  cannot skip an alert.
-- **Stale snapshots:** a snapshot more than 5 minutes off the clock is ignored, and nothing is
-  sent from it.
+  cannot skip an alert. A critical that appears and clears between two runs (about a minute) is
+  not seen. An alert that drops back to a warning is reported once as no longer critical, and is
+  pushed again if it becomes critical again.
+- **Stale snapshots:** a snapshot more than 5 minutes off the clock is not used to raise or clear
+  anything. Once the notifier has state, a missing or stale snapshot is itself pushed once as a
+  critical `observer-stale` alert, so a dead observer is not silent.
 - **First run:** the first run (no state) always sends a message, even when nothing is critical,
   so installing it proves the credential and the sandboxed route.
 - **Content:** only the observer's own alert text: program, pid, user, unit, address and port. It
@@ -151,13 +154,16 @@ The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` 
 - **Credential:**
   - It lives in `/etc/m5-observe/notify.env` (root 0600) and reaches the unit only through
     `LoadCredential`. The file holds only `RATATOSKR_SEND_API_KEY`, `RATATOSKR_OWNER_CHAT_ID` and
-    optionally `NOTIFY_URL` (default `http://huginmunin:3034/api/send`).
+    optionally `M5_OBSERVE_NOTIFY_URL` (default `http://huginmunin:3034/api/send`, set by hand only).
   - When the file is absent, `install` copies just those lines from `NOTIFY_ENV_FROM`. The default
     source is the gateway's `/home/magnus/home-server-eval/.env`.
   - The copy happens before anything is stopped. If the lines are missing, `install` changes
     nothing.
-- **Failures:** a notifier failure (first send, verify) disables only the notifier and never the
-  observer.
+- **Failures:** a notifier failure after the observer's files are replaced (account, credential
+  file, drop-ins, first send, verify) disables only the notifier. `install` then exits 4 with
+  `NOTIFIER OFF`, and the observer keeps running.
+- **Collector isolation:** the collector unit hides `notify.env`, the notifier's state and
+  `/run/credentials` from its read capability.
 - **Check without sending:**
   `sudo -u m5-notify python3 -I /usr/local/libexec/m5-observe/notify.py --dry-run --state /tmp/x`.
 

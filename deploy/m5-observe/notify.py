@@ -9,8 +9,11 @@ as the autonomy hook (deploy/autonomy-notify.sh).
 It diffs the snapshot's critical alerts against what it already sent (state.json): a critical
 alert not sent yet is pushed, also one that was raised earlier as a warning and became critical
 (an alert key does not carry its severity); a sent alert that is no longer in the snapshot is
-pushed as cleared. No log cursor is involved, so no torn read, log rewrite or clock step can skip
-an alert. The text is the observer's own alert text, which is content-blind (program, pid, user,
+pushed as cleared; one that drops back to a warning is reported as no longer critical and is pushed
+again if it returns. No log cursor is involved, so a torn read, a log rewrite or a clock step cannot
+make it skip an alert; a critical that appears and clears between two runs (about a minute) is not
+seen. A snapshot that is missing or stale once state exists is itself pushed as critical
+("observer-stale"), so a dead observer is not silent. The text is the observer's own alert text, which is content-blind (program, pid, user,
 unit, port; argv values are never stored by the collector).
 
 Delivery is at least once: the state is written only after Ratatoskr accepts the message. The
@@ -18,7 +21,7 @@ first run (no state) always sends a message, also when nothing is critical, so t
 the credential and the sandboxed route.
 
 The credential comes from systemd LoadCredential (file "ratatoskr" in $CREDENTIALS_DIRECTORY,
-lines RATATOSKR_SEND_API_KEY=… and RATATOSKR_OWNER_CHAT_ID=…, optional NOTIFY_URL=…). It is never
+lines RATATOSKR_SEND_API_KEY=… and RATATOSKR_OWNER_CHAT_ID=…, optional M5_OBSERVE_NOTIFY_URL=…). It is never
 put on a command line, logged or written to the state directory.
 """
 import argparse
@@ -28,6 +31,7 @@ import json
 import os
 import stat
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 
@@ -38,6 +42,7 @@ MAX_LINES = 10          # alert lines in one message; the rest are counted
 MAX_TEXT = 3000         # bytes of message text, as the autonomy hook
 MAX_SENT_KEYS = 2000    # remembered sent alerts (for their "cleared" message)
 STALE_S = 300           # an older snapshot is not trusted for clears or raises
+STALE_KEY = "observer-stale"
 PREFIX = "M5[observe]"
 SEND_ERRORS = (OSError, urllib.error.URLError, http.client.HTTPException, ValueError)
 
@@ -61,13 +66,20 @@ def read_regular(path, limit):
 
 
 def write_atomic(path, text):
-    tmp = "%s.%d.tmp" % (path, os.getpid())
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    d = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".state.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def parse_time(t):
@@ -98,9 +110,9 @@ def load_credential(cred_dir):
     key, chat = vals.get("RATATOSKR_SEND_API_KEY", ""), vals.get("RATATOSKR_OWNER_CHAT_ID", "")
     if not key or not chat.lstrip("-").isdigit():
         return None, "credential needs RATATOSKR_SEND_API_KEY and a numeric RATATOSKR_OWNER_CHAT_ID"
-    url = vals.get("NOTIFY_URL") or DEFAULT_URL
+    url = vals.get("M5_OBSERVE_NOTIFY_URL") or DEFAULT_URL
     if not url.startswith(("http://", "https://")):
-        return None, "NOTIFY_URL must be http(s)"
+        return None, "M5_OBSERVE_NOTIFY_URL must be http(s)"
     return {"key": key, "chat": int(chat), "url": url}, None
 
 
@@ -164,6 +176,10 @@ def plan(alerts, gen, state):
         if a.get("severity") == "critical" and a["key"] not in sent:
             lines.append("CRITICAL: " + clean(a.get("text") or a["key"]))
             sent[a["key"]] = gen
+        elif a.get("severity") != "critical" and a["key"] in sent:
+            # Back to a warning: said once, and pushed again if it becomes critical again.
+            lines.append("no longer critical: " + clean(a.get("text") or a["key"]))
+            del sent[a["key"]]
     for k in sorted(sent):
         if k not in active:
             lines.append("cleared: " + clean(k, 120))
@@ -200,15 +216,20 @@ def main():
             print("<3>m5-observe-notify: " + why, flush=True)
             return 2
     now = a.now if a.now is not None else datetime.datetime.now(datetime.timezone.utc).timestamp()
-    gen, alerts = load_snapshot(a.observer, now)
-    if gen is None:
-        # Nothing is decided from an old or missing snapshot (a stale observer is the observer's
-        # own failure, visible in verify and host_snapshot).
-        print("<4>m5-observe-notify: %s; nothing sent" % alerts, flush=True)
-        return 0
     state_path = os.path.join(a.state, "state.json")
     state = load_state(state_path)
-    lines, new_state = plan(alerts, gen, state)
+    gen, alerts = load_snapshot(a.observer, now)
+    if gen is None:
+        # Nothing is raised or cleared from an old or missing snapshot. Before the first state it
+        # is only an install still starting; afterwards a dead observer is itself critical.
+        if state is None or STALE_KEY in state["sent"]:
+            print("<4>m5-observe-notify: %s; nothing sent" % alerts, flush=True)
+            return 0
+        stamp = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        lines = ["CRITICAL: " + alerts + " (the observer may be down)"]
+        new_state = {"sent": dict(state["sent"], **{STALE_KEY: stamp})}
+    else:
+        lines, new_state = plan(alerts, gen, state)
     if lines:
         text = render(lines, host)
         if a.dry_run:
@@ -222,7 +243,11 @@ def main():
             return 1
         print("<5>m5-observe-notify: sent %d line(s)" % len(lines), flush=True)
     if not a.dry_run and new_state != state:
-        write_atomic(state_path, json.dumps(new_state, sort_keys=True))
+        try:
+            write_atomic(state_path, json.dumps(new_state, sort_keys=True))
+        except OSError as e:
+            print("<3>m5-observe-notify: state not saved (%s); the last message may repeat" % type(e).__name__, flush=True)
+            return 1
     return 0
 
 

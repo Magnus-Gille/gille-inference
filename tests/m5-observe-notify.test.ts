@@ -19,7 +19,7 @@ function snapshot(generated: string, alerts: object[]): void {
   writeFileSync(join(obs, "snapshot.json"), JSON.stringify({ schema: "m5-observe/v1", generated_at: generated, alerts }));
 }
 function setCred(url: string): void {
-  writeFileSync(join(cred, "ratatoskr"), `RATATOSKR_SEND_API_KEY=${KEY}\nRATATOSKR_OWNER_CHAT_ID=42\nNOTIFY_URL=${url}\n`);
+  writeFileSync(join(cred, "ratatoskr"), `RATATOSKR_SEND_API_KEY=${KEY}\nRATATOSKR_OWNER_CHAT_ID=42\nM5_OBSERVE_NOTIFY_URL=${url}\n`);
 }
 function dry(now = "2026-12-14T23:00:00Z") {
   return spawnSync("python3", ["-I", NOTIFY, "--dry-run", "--observer", obs, "--state", state, "--now", String(Date.parse(now) / 1000)], { encoding: "utf8" });
@@ -149,6 +149,24 @@ describe("m5-observe notifier", () => {
     const r = await run();
     expect(r.code).toBe(2);
     expect(received).toHaveLength(0);
+  });
+
+  it("pushes a stale observer once after state exists, re-pushes a re-escalated alert, and clears", async () => {
+    snapshot("2026-12-14T22:59:00Z", [LISTENER]);
+    await run();
+    snapshot("2026-12-14T22:00:00Z", [LISTENER]); // the observer stopped an hour ago
+    let r = await run();
+    expect(r.code).toBe(0);
+    expect(received[1].body.text).toContain("CRITICAL: observer snapshot is");
+    await run();
+    expect(received).toHaveLength(2); // once
+    snapshot("2026-12-14T22:59:30Z", [{ ...LISTENER, severity: "warning" }]);
+    r = await run();
+    expect(received[2].body.text).toContain("cleared: observer-stale");
+    expect(received[2].body.text).toContain("no longer critical: llama-server (pid 1013228");
+    snapshot("2026-12-14T23:00:00Z", [LISTENER]);
+    await run();
+    expect(received[3].body.text).toContain("CRITICAL: llama-server (pid 1013228");
   });
 
   it("does nothing before the observer has written a snapshot", async () => {
