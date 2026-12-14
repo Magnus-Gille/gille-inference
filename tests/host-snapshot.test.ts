@@ -57,6 +57,10 @@ describe("host_snapshot", () => {
     // A transition from a newer run than the snapshot is left out.
     writeFileSync(join(dir, "alerts.jsonl"), ['{"event":"raised","key":"a","time":"2026-12-13T20:19:30Z"}', '{"event":"cleared","key":"a","time":"2026-12-13T20:20:30Z"}'].join("\n") + "\n");
     expect(((await runHostSnapshot({ view: "alerts" }, { dir, nowMs: NOW })).structuredContent as any).transitions.map((e: any) => e.event)).toEqual(["raised"]);
+    // ...before the `lines` budget is counted: lines 1 still returns the older eligible transition.
+    const one = (await runHostSnapshot({ view: "alerts", lines: 1 }, { dir, nowMs: NOW })).structuredContent as any;
+    expect(one.transitions.map((e: any) => e.event)).toEqual(["raised"]);
+    expect(one.log_status).toBe("ok");
     writeFileSync(join(dir, "alerts.jsonl"), ['{"event":"raised","key":"a"}', '{"torn', '{"event":"cleared","key":"a"}'].join("\n") + "\n");
     expect((a.structuredContent as any).transitions).toEqual([{ event: "raised", key: "a" }, { event: "cleared", key: "a" }]);
     const h = await runHostSnapshot({ view: "history", lines: 2 }, { dir, nowMs: NOW });

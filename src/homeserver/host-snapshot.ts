@@ -97,9 +97,14 @@ async function readWhole(path: string): Promise<FileRead> {
 
 /**
  * The last `n` parseable JSON lines, read backwards in 64 KiB chunks off the event loop. Each chunk
- * is scanned once; a torn or invalid line does not take one of the `n` places.
+ * is scanned once; a torn or invalid line does not take one of the `n` places, nor does a record
+ * that `accept` rejects (it is left out before counting).
  */
-async function readLastLines(path: string, n: number): Promise<{ status: "ok" | "partial"; lines: unknown[] } | { status: "absent" | "unreadable" }> {
+async function readLastLines(
+  path: string,
+  n: number,
+  accept: (record: unknown) => boolean = () => true,
+): Promise<{ status: "ok" | "partial"; lines: unknown[] } | { status: "absent" | "unreadable" }> {
   let fh: FileHandle | undefined;
   try {
     fh = await open(path, "r");
@@ -113,11 +118,14 @@ async function readLastLines(path: string, n: number): Promise<{ status: "ok" | 
     const take = (bytes: Buffer): void => {
       const text = bytes.toString("utf8").trim();
       if (text === "" || out.length >= n) return;
+      let record: unknown;
       try {
-        out.push(JSON.parse(text));
+        record = JSON.parse(text);
       } catch {
         skipped++; // a torn or malformed record: skipped, does not count, reported as partial
+        return;
       }
+      if (accept(record)) out.push(record);
     };
     while (pos > 0 && st.size - pos < MAX_FILE_BYTES && out.length < n) {
       const len = Math.min(CHUNK, pos);
@@ -238,7 +246,14 @@ export async function readHostSnapshot(
     };
   }
   const file = view === "alerts" ? "alerts.jsonl" : "history.jsonl";
-  const recent = await readLastLines(join(dir, file), linesArg);
+  // A transition logged by a newer run than this snapshot would contradict `current`: it is left
+  // out inside the scan, so it never takes one of the `lines` places.
+  const generatedAt = typeof snap["generated_at"] === "string" ? snap["generated_at"] : "";
+  const notNewer = (e: unknown): boolean => {
+    const t = (e as Record<string, unknown> | null)?.["time"];
+    return typeof t !== "string" || t <= generatedAt;
+  };
+  const recent = await readLastLines(join(dir, file), linesArg, view === "alerts" && generatedAt !== "" ? notNewer : undefined);
   // "absent" alerts log = no transition yet; an absent history or any unreadable log is reported, not hidden.
   const log = recent.status === "ok" || recent.status === "partial"
     ? { log_status: recent.status, entries: recent.lines } : { log_status: recent.status, entries: [] };
@@ -251,14 +266,7 @@ export async function readHostSnapshot(
   }
   const historyStale = view === "history" && (log.log_status === "ok" || log.log_status === "partial")
     && (historyAge === null || historyAge > ageSeconds + HISTORY_LAG_SECONDS);
-  // A transition logged by a newer run than this snapshot would contradict `current`: leave it out.
-  const generatedAt = typeof snap["generated_at"] === "string" ? snap["generated_at"] : "";
-  const transitions = view === "alerts" && generatedAt !== ""
-    ? log.entries.filter((e) => {
-      const t = (e as Record<string, unknown>)?.["time"];
-      return typeof t !== "string" || t <= generatedAt;
-    })
-    : log.entries;
+  const transitions = log.entries;
   const structuredContent = view === "alerts"
     ? { ...header, current: snap["alerts"] ?? [], log_status: log.log_status, transitions }
     : { ...header, log_status: log.log_status, newest_sample_age_seconds: historyAge, history_stale: historyStale, history: log.entries };

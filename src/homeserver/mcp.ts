@@ -1721,10 +1721,18 @@ async function callTool(
   // INFER-594: a non-reader falls through to the byte-identical unknown-tool error below.
   if (name === HOST_SNAPSHOT_TOOL_NAME && isHostSnapshotReader(ctx.principal)) {
     // The slot is held until the HTTP response has been sent (released by the tools/call handler).
+    // The exact credential (key, OAuth grant, current scope) is re-checked before the read and
+    // again before the result is returned: a revocation or narrowing mid-request withholds host data.
+    if (!hostSnapshotStillAuthorized(ctx.principal)) return HOST_SNAPSHOT_REVOKED;
     const release = acquireHostSnapshotSlot();
     if (release === null) return HOST_SNAPSHOT_BUSY;
     try {
-      return { ...(await readHostSnapshot(args)), release };
+      const out = await readHostSnapshot(args);
+      if (!hostSnapshotStillAuthorized(ctx.principal)) {
+        release();
+        return HOST_SNAPSHOT_REVOKED;
+      }
+      return { ...out, release };
     } catch (error) {
       release();
       throw error;
@@ -2083,6 +2091,24 @@ function askBatchCredentialStillValid(principal: McpPrincipal): boolean {
   }
   return true;
 }
+
+/** INFER-594: host_snapshot's re-check; any lookup error fails closed. */
+function hostSnapshotStillAuthorized(principal: McpPrincipal): boolean {
+  try {
+    return askBatchCredentialStillValid(principal) && isHostSnapshotReader(principal);
+  } catch (error) {
+    console.warn("host_snapshot credential re-check failed", { reason: error instanceof Error ? error.name : "unknown" });
+    return false;
+  }
+}
+
+const HOST_SNAPSHOT_REVOKED = {
+  text: "Credential no longer authorized for host_snapshot.", isError: true,
+  meta: { m5_code: "credential_revoked", retryable: false },
+};
+
+/** A client that stops reading must not hold a host_snapshot slot: the response is destroyed. */
+const HOST_SNAPSHOT_SEND_IDLE_MS = 30_000;
 
 /** A lookup error fails only this item closed (logged without content), never the whole batch. */
 function safeCredentialCheck(principal: McpPrincipal): boolean {
@@ -2780,6 +2806,9 @@ export async function handleMcpPost(rawBody: string, res: ServerResponse, ctx: T
       if (canWatch) res.off("close", onClose);
     }
     const release = out.release;
+    if (release !== undefined && typeof res.setTimeout === "function") {
+      res.setTimeout(HOST_SNAPSHOT_SEND_IDLE_MS, () => res.destroy());
+    }
     try {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(rpcResult(id, { content: [{ type: "text", text: out.text }], isError: out.isError, ...(out.structuredContent === undefined ? {} : { structuredContent: out.structuredContent }), ...(out.meta === undefined ? {} : { _meta: out.meta }) }));

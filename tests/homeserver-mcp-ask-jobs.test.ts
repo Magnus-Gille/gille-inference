@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { mkdtempSync, writeFileSync } from "node:fs";
+import { open as openFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initDb } from "../src/db.js";
@@ -21,6 +23,7 @@ const keys: Record<string, string> = {};
 let revokeDoomed: () => void = () => {};
 let narrowKey: () => unknown = () => {};
 let narrowLive: () => unknown = () => {};
+let narrowHost: () => unknown = () => {};
 let hold: Promise<void> | null = null;
 let mcp: typeof import("../src/homeserver/mcp.js");
 
@@ -94,6 +97,8 @@ beforeAll(async () => {
   narrowKey = () => keystore.restrictKey("jobs-narrowed", { scope: "ask" });
   keys["narrowLive"] = mint("jobs-narrow-live", "owner", "inference", 1);
   narrowLive = () => keystore.restrictKey("jobs-narrow-live", { scope: "ask" });
+  keys["hostNarrow"] = mint("jobs-host-narrow", "owner", "agent", 1);
+  narrowHost = () => keystore.restrictKey("jobs-host-narrow", { scope: "ask" });
 
   mcp = await import("../src/homeserver/mcp.js");
   const gw = await import("../src/homeserver/gateway.js");
@@ -358,6 +363,27 @@ describe("asynchronous ask jobs", () => {
     } finally {
       delete process.env["HOMESERVER_HOST_SNAPSHOT_DIR"];
       delete process.env["HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS"];
+    }
+  });
+
+  it("INFER-594: host_snapshot withholds host data when its key is narrowed mid-request", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hs-host-snapshot-"));
+    writeFileSync(join(dir, "snapshot.json"), JSON.stringify({ schema: "m5-observe/v1", generated_epoch: Math.floor(Date.now() / 1000), generated_at: "now", alerts: [{ key: "HOST-DATA" }], summary_text: "x\n" }));
+    // A FIFO holds the alerts-log read open until the key has been narrowed.
+    execFileSync("mkfifo", [join(dir, "alerts.jsonl")]);
+    process.env["HOMESERVER_HOST_SNAPSHOT_DIR"] = dir;
+    try {
+      const pending = tool(keys["hostNarrow"]!, "host_snapshot", { view: "alerts" });
+      await new Promise((r) => setTimeout(r, 200));
+      narrowHost();
+      const writer = await openFile(join(dir, "alerts.jsonl"), "w");
+      await writer.close();
+      const res = (await pending).result;
+      expect(res.isError).toBe(true);
+      expect(res._meta.m5_code).toBe("credential_revoked");
+      expect(JSON.stringify(res)).not.toContain("HOST-DATA");
+    } finally {
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_DIR"];
     }
   });
 
