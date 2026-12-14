@@ -42,6 +42,16 @@ esac
 exit 0
 `,
   getfacl: '#!/bin/bash\n[ -n "${STUB_ACL:-}" ] && echo "$STUB_ACL"\necho "user::rw-"\necho "group::rw-"\n',
+  // Device fixtures are plain files owned by whoever runs the suite; report them as root:render
+  // (or STUB_DEV_OWNER) the way the real device nodes are, and pass everything else through.
+  stat: `#!/bin/bash
+fmt=$2; f=$3
+if [ "$1" = -c ] && [[ $f == "$M5_HOST_GUARD_DEV"/* ]]; then
+  fmt=\${fmt//%U/\${STUB_DEV_OWNER:-root}}; fmt=\${fmt//%G/render}
+  exec /usr/bin/stat -c "$fmt" "$f"
+fi
+exec /usr/bin/stat "$@"
+`,
   sshd: '#!/bin/bash\n[ "$1" = -T ] && { echo "port 22"; echo "\${STUB_LISTEN:-listenaddress 0.0.0.0:22}"; }\n',
   chgrp: '#!/bin/bash\necho "chgrp $*" >>"$STUB_STATE/log"\n',
   id: '#!/bin/bash\n[ "$1" = -nG ] && { echo llama-swap; exit 0; }\nexec /usr/bin/id "$@"\n',
@@ -90,6 +100,7 @@ tcp LISTEN 0 512 100.64.1.2:18099 0.0.0.0:* users:(("llama-server",pid=99,fd=3))
 tcp LISTEN 0 512 127.0.0.1:8091 0.0.0.0:* users:(("llama-swap",pid=7,fd=3))
 tcp LISTEN 0 50 [::]:445 [::]:* users:(("smbd",pid=8,fd=3))
 SS
+[ -n "\${STUB_SS_EXTRA:-}" ] && echo "$STUB_SS_EXTRA"
 `,
 };
 
@@ -314,6 +325,22 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     const v = run("verify");
     expect(v.status).toBe(1);
     expect(v.stdout).toContain("SocketBindDeny");
+  });
+
+  it("verify reports a GPU node not owned by root as incomplete", () => {
+    expect(run("apply").status).toBe(0);
+    env.STUB_DEV_OWNER = "magnus";
+    const r = run("verify");
+    expect(r.status).toBe(3);
+    expect(r.stdout).toContain("owned by magnus, not root");
+  });
+
+  it("refuses when a running sshd listens on a port its configuration does not show", () => {
+    env.STUB_SS_EXTRA = "tcp LISTEN 0 128 0.0.0.0:2200 0.0.0.0:* users:((\"sshd\",pid=2,fd=3))";
+    const r = run("apply");
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("sshd listens on port 2200");
+    expect(existsSync(join(dir, "etc/m5-host-guard/accounts"))).toBe(false);
   });
 
   it("verify fails when the table recovery timer is stopped", () => {

@@ -890,7 +890,7 @@ units) are not in user slices and are unaffected; llama-swap's `OOMScoreAdjust=9
 # never from the working tree, and nothing runs unless the SHA checks out. Use plan first, then apply.
 f=$(mktemp) && git fetch origin && [[ $SHA =~ ^[0-9a-f]{40}$ ]] \
   && git merge-base --is-ancestor "$SHA" origin/main && git show "$SHA:deploy/host-guard/install.sh" >"$f" \
-  && ssh m5 't=$(mktemp) && cat >"$t" && sudo bash "$t" plan; rc=$?; rm -f "$t"; exit $rc' <"$f"; rm -f "$f"
+  && ssh m5 't=$(mktemp) && cat >"$t" && sudo bash "$t" plan; rc=$?; rm -f "$t"; exit $rc' <"$f"; rc=$?; rm -f "$f"; (exit $rc)
 sudo m5-host-guard lift 120                     # maintenance window: memory cap off, self-restores
 sudo m5-host-guard rollback                     # remove everything
 ```

@@ -9,7 +9,7 @@
 #
 #   f=$(mktemp) && git fetch origin && [[ $SHA =~ ^[0-9a-f]{40}$ ]] \
 #     && git merge-base --is-ancestor "$SHA" origin/main && git show "$SHA:deploy/host-guard/install.sh" >"$f" \
-#     && ssh m5 't=$(mktemp) && cat >"$t" && sudo bash "$t" apply; rc=$?; rm -f "$t"; exit $rc' <"$f"; rm -f "$f"
+#     && ssh m5 't=$(mktemp) && cat >"$t" && sudo bash "$t" apply; rc=$?; rm -f "$t"; exit $rc' <"$f"; rc=$?; rm -f "$f"; (exit $rc)
 #
 #   sudo bash deploy/host-guard/install.sh plan       # read-only: what apply would change
 #   sudo bash deploy/host-guard/install.sh apply      # install, load and verify (idempotent)
@@ -112,6 +112,13 @@ validate_settings() {
     [ -z "${SSH_PORT:-}" ] || { [[ $SSH_PORT =~ ^[0-9]{1,5}$ ]] && [ "$SSH_PORT" -ge 1 ] && [ "$SSH_PORT" -le 65535 ]; } \
       || die "SSH_PORT must be one port in 1..65535"
     [ -n "$found" ] || [ -n "${SSH_PORT:-}" ] || die "cannot discover the ssh port; set SSH_PORT"
+    # Cross-check: every port a running sshd listens on must be accounted for by the trusted
+    # configuration or SSH_PORT, else new ssh connections on it would be dropped.
+    local live
+    for live in $(ss -Hltnp 2>/dev/null | awk '/"sshd/ {p = $4; sub(/.*:/, "", p); print p}' | sort -u); do
+      [[ " $found ${SSH_PORT:-} 22 " == *" $live "* ]] \
+        || die "sshd listens on port $live, which its configuration does not show; set SSH_PORT=$live after checking. Nothing changed."
+    done
   fi
   for p in 22 ${SSH_PORT:-} $found; do
     [[ $p =~ ^[0-9]{1,5}$ ]] || continue
@@ -540,6 +547,9 @@ preflight() {  # every check that can fail runs before the first change
   ip link show "$TAILNET_IF" >/dev/null 2>&1 || die "interface $TAILNET_IF not found; set TAILNET_IF"
   render_nft | nft -c -f - || die "nft rejected the rules; nothing changed"
   human_accounts | grep -q . || die "no human login account found; refusing to guess"
+  if [ -n "$(gpu_nodes)" ]; then
+    command -v getfacl >/dev/null || die "getfacl (package acl) is required to verify GPU device access. Nothing changed."
+  fi
   # Memory headroom: a cap below what a session holds stalls or kills it at once.
   local uid name anon
   while read -r uid name; do
@@ -580,9 +590,9 @@ do_apply() {
   say "applying"
   install_self   # first, so `sudo m5-host-guard rollback` exists even if a later step fails
   apply_memory
-  save_settings
   apply_gpu
   apply_net
+  save_settings   # only after every step accepted and loaded them
   do_verify
   say "done. Maintenance: sudo m5-host-guard lift 120. Undo everything: sudo m5-host-guard rollback"
 }
@@ -774,7 +784,7 @@ do_rollback() {
     done <"$ETC/gpu-removed"
   fi
   [ "$rbfail" = 0 ] || die "rollback incomplete: group membership or device permissions not restored; records kept in $ETC, rerun rollback"
-  systemctl stop m5-host-guard-restore.timer >/dev/null 2>&1 || true
+  systemctl stop m5-host-guard-restore.timer m5-host-guard-restore.service >/dev/null 2>&1 || true
   rm -f "$ETC/accounts" "$ETC/accounts.new" "$ETC/gpu-removed" "$ETC/gpu-modes" "$ETC/settings" "$ETC/prior"
   rmdir "$ETC" 2>/dev/null || true
   rm -f "$BIN"
