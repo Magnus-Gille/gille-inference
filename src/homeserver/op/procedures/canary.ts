@@ -1,0 +1,342 @@
+/**
+ * Release canary as a guided operator procedure (INFER-592; first use INFER-583, LFM3-1.7B).
+ *
+ * One command for the owner: `npm run op -- canary run`. The engine verifies the checkout, mints a
+ * short-lived admin key, dry-runs the runner in the unit's exact identity, asks for one typed
+ * confirmation, starts the unit, waits for it and finishes (verify, revoke) in the same command.
+ * The runner (scripts/release-canary.ts) opens the exclusive maintenance window itself, runs the
+ * arms of the reviewed config deploy/canary/current.json against a transient loopback llama-server,
+ * stops it, and releases the window only once the server is proven gone. The tool never loads a
+ * model in llama-swap and never changes the roster, the gateway configuration or production keys.
+ *
+ * Lifetimes (start = moment of confirmation):
+ *   RuntimeMaxSec 1h28m  <  window end start+90min  <  key expiry (≥ 1h48m left at start, 2.5h at mint)
+ * The runner's window TTL ends 2 minutes before the window end and leaves the last 15 minutes for
+ * cleanup; TimeoutStopSec=5min covers a graceful stop (server SIGTERM 30 s, then close).
+ */
+import { join } from "node:path";
+
+import { GATE_B_LIMITS, gatewayOriginFromEnv, parseHostSample } from "../../gate-b-calibration.js";
+import { CANARY_LIMITS, parseCanaryConfig, type CanaryConfig } from "../../release-canary.js";
+import type { ErrorEntry } from "../errors.js";
+import { OpError } from "../errors.js";
+import type { CommandResult } from "../host.js";
+import { swedishTime, v } from "../journal.js";
+import type { DryRunReport, FinishReport, PlanStep, Procedure, ProcedureContext } from "../procedure.js";
+import { showUnit, type UnitSpec } from "../systemd.js";
+import { listenerPids, PROTECTED_UNITS } from "./gate-b.js";
+
+export interface CanaryPaths {
+  gatewayEnv: string;
+  proc: string;
+  config: string;
+}
+
+export const DEFAULT_CANARY_PATHS: CanaryPaths = {
+  gatewayEnv: "/etc/gille-inference/gateway/gateway.env",
+  proc: "/proc",
+  config: "deploy/canary/current.json",
+};
+
+/** Only the listener and the GPU device: no budgets, no secrets. */
+export const CANARY_INPUTS_PATTERN = "^(HOMESERVER_GPU_SERVING_PCI_ADDRESS|HOMESERVER_HOST|HOMESERVER_PORT)=";
+
+export const WINDOW_SECONDS = CANARY_LIMITS.maxWindowSeconds;
+export const RUNTIME_MAX_SECONDS = WINDOW_SECONDS - 120;
+export const STOP_TIMEOUT_SECONDS = 5 * 60;
+export const KEY_MARGIN_SECONDS = 15 * 60;
+export const KEY_TTL_SECONDS = 9000;
+
+export const CANARY_ERRORS: Record<string, ErrorEntry> = {
+  CONFIG_INVALID: { meaning: "deploy/canary/current.json saknas eller är ogiltig.", next: "Stanna och lämna felet till en agent; configen granskas i en PR." },
+  PROTECTED_UNIT_DOWN: { meaning: "En skyddad tjänst (home-gateway, llama-swap, cloudflared) är inte aktiv.", next: "Canaryn körs bara på en frisk box. Kontrollera tjänsten och kör `run` igen." },
+  MEMORY_LOW: { meaning: "Mindre än 8 GiB användbart minne just nu.", next: "Vänta tills minnet är ledigt och kör `run` igen." },
+  OOM_UNREADABLE: { meaning: "oom_kill i /proc/vmstat går inte att läsa; stoppregeln kan inte bevakas.", next: "Stanna och lämna felet till en agent." },
+  OTHER_CANARY_UNIT: { meaning: "En annan canary- eller gate-b-enhet är aktiv.", next: "Kör `status`; stoppa den gamla med `abort` om den är vår." },
+  SNAPSHOT_FAILED: { meaning: "Gatewayens adress kunde inte läsas ut med sudo.", next: "Kontrollera att gateway.env finns och kör `run` igen." },
+  SNAPSHOT_MODE: { meaning: "~/canary eller snapshotfilen har fel rättigheter efter skrivning.", next: "Kör `run` igen; upprepas felet, lämna kvittot till en agent." },
+  LISTENER_MISMATCH: { meaning: "Lyssnaren på gatewayens adress (eller llama-swaps 8091) tillhör inte rätt tjänst.", next: "Stanna. Lämna kvittot till en agent; nyckeln får bara gå till gatewayens egen lyssnare." },
+  RECEIPT_MISSING: { meaning: "Runnerns receipt.json saknas eller går inte att läsa.", next: "Kör `status` och läs journalen; kör sedan `abort` och lämna kvittot till en agent." },
+};
+
+function lines(text: string): string[] {
+  return text.split("\n").filter((l) => l.trim() !== "");
+}
+
+function snapshotDir(ctx: { host: { home: string } }): string {
+  return join(ctx.host.home, "canary");
+}
+
+function outRoot(ctx: ProcedureContext): string {
+  return join(ctx.host.home, "eval-runs", "canary", ctx.state.runId);
+}
+
+export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS): Procedure {
+  let origin: string | null = null;
+  let config: CanaryConfig | null = null;
+
+  const readConfig = (ctx: { host: ProcedureContext["host"]; repo: string }): CanaryConfig => {
+    const text = ctx.host.readText(join(ctx.repo, paths.config));
+    if (text === null) throw new OpError("CONFIG_INVALID", ["filen saknas"]);
+    try {
+      return parseCanaryConfig(text);
+    } catch (err) {
+      throw new OpError("CONFIG_INVALID", [v(err instanceof Error ? err.message : "ogiltig")]);
+    }
+  };
+
+  const unitFor = (ctx: ProcedureContext, mode: "dry-run" | "start"): UnitSpec => {
+    const nodeDir = ctx.node.slice(0, ctx.node.lastIndexOf("/")) || "/usr/bin";
+    const environment: Record<string, string> = {
+      PATH: `${nodeDir}:/usr/local/bin:/usr/bin:/bin`,
+      HOME: ctx.host.home,
+      CANARY_GATEWAY_ENV: join(snapshotDir(ctx), "gateway-inputs.env"),
+    };
+    if (ctx.state.keyAlias !== null) environment["CANARY_KEY_ALIAS"] = ctx.state.keyAlias;
+    const base = [ctx.node, "--import", "tsx", "scripts/release-canary.ts", "--config", paths.config];
+    const windowEnd = typeof ctx.state.data["windowEnd"] === "string" ? ctx.state.data["windowEnd"] : "";
+    return {
+      name: ctx.state.runId,
+      uid: ctx.host.user,
+      workingDirectory: ctx.repo,
+      environment,
+      properties: [
+        `RuntimeMaxSec=${RUNTIME_MAX_SECONDS}`,
+        `TimeoutStopSec=${STOP_TIMEOUT_SECONDS}`,
+        "KillMode=mixed",
+      ],
+      credentials: ctx.credentialPath === null ? [] : [{ name: "maintenance-key", path: ctx.credentialPath }],
+      command: mode === "dry-run"
+        ? [...base, "--dry-run", "--check-key"]
+        : [...base, "--window-end", windowEnd, "--out-root", outRoot(ctx)],
+    };
+  };
+
+  return {
+    name: "canary",
+    title: "Release-canary (ny modell i GPU-fönster, INFER-592)",
+    confirmWord: "canary",
+    key: { scope: "admin", ttlSeconds: KEY_TTL_SECONDS, credential: "maintenance-key" },
+    keyMinRemainingAtStartSeconds: RUNTIME_MAX_SECONDS + STOP_TIMEOUT_SECONDS + KEY_MARGIN_SECONDS,
+    minStopTimeoutSeconds: STOP_TIMEOUT_SECONDS,
+    finishAfterStart: true,
+    errors: CANARY_ERRORS,
+
+    planSteps: (ctx) => {
+      let what = "modellen i deploy/canary/current.json";
+      try {
+        const c = readConfig(ctx);
+        what = `${c.model} (${c.ticket}), armar ${c.arms.map((a) => a.label).join(", ")}, port ${c.port}`;
+      } catch { /* shown by run */ }
+      return [
+        { title: "Kontrollera checkouten (ren, mergad på origin/main, node_modules = lockfil). Ändrar inget.", why: "Enheten kör koden härifrån; fel kod ska stoppas innan något händer." },
+        { title: `Läsande kontroller utan sudo: config (${what}), skyddade tjänster, minne ≥ 8 GiB, oom_kill, inga andra canary- eller gate-b-enheter.`, why: "Canaryn får bara starta på en frisk box." },
+        {
+          title: "Gatewayens adress och GPU-adress till ~/canary (0700/0600) och lyssnarkontroll.",
+          why: "Runnern får bara tre gateway-inställningar, aldrig hemligheter; nyckeln får bara gå till gatewayens egen lyssnare.",
+          root: [`grep -E '${CANARY_INPUTS_PATTERN}' ${paths.gatewayEnv}`, "ss -ltnpH", "cat /proc/<lyssnar-pid>/cgroup"],
+        },
+        {
+          title: `Kortlivad admin-nyckel op-canary-<körning>-k<n>, giltig ${KEY_TTL_SECONDS / 3600} h, skrivs av root till /run/m5-op/<körning>/maintenance-key.`,
+          why: "Runnern måste öppna underhållsfönstret (admin). Nyckeln visas aldrig och återkallas efter verifierat slut.",
+          root: [`/bin/sh -s -- mint <körning> <alias> admin ${KEY_TTL_SECONDS} maintenance-key   (rotskriptet)`],
+        },
+        {
+          title: "Torrkörning i enhetens exakta identitet och miljö, med --check-key (en GET /admin/maintenance/window).",
+          why: "Bevisar admin-scope, att inget fönster är aktivt, GGUF-hashen, runtime-binären, att porten är ledig, disk och minne innan något startas.",
+          root: ["systemd-run --unit=<körning>-dryrun --pipe --wait --collect --uid=magnus -p LoadCredential=maintenance-key:… node --import tsx scripts/release-canary.ts --dry-run --check-key"],
+        },
+        { title: "Du skriver canary för att starta.", why: "En enda medveten bekräftelse." },
+        {
+          title: `Start av <körning>.service: RuntimeMaxSec=${RUNTIME_MAX_SECONDS}s, TimeoutStopSec=${STOP_TIMEOUT_SECONDS / 60}min, KillMode=mixed, NoNewPrivileges, nyckeln via LoadCredential; källfilen tas bort när enheten är aktiv.`,
+          why: "Runnern öppnar fönstret, kör testerna mot en tillfällig llama-server på loopback, stoppar den och släpper fönstret; fönstret slutar senast 90 min efter start.",
+          root: ["systemd-run --unit=<körning> … --window-end <start+90min> --out-root ~/eval-runs/canary/<körning>", "/bin/sh -s -- remove-key <körning> maintenance-key"],
+        },
+        {
+          title: "Samma kommando väntar sedan, kontrollerar receipt.json (fönster släppt, servern stoppad, port stängd, llama-swap orörd), återkallar nyckeln och skriver ut resultatet.",
+          why: "Nyckeln återkallas först när sluttillståndet är bevisat. Avbryts väntan går det att köra finish senare.",
+          root: ["/bin/sh -s -- inventory", "/bin/sh -s -- revoke op-canary-<körning>-k<n>", "/bin/sh -s -- remove-run <körning>"],
+        },
+        {
+          title: "abort (från vilket läge som helst): stoppar enheten snällt, rapporterar fönstret, återkallar alla op-canary-* och tömmer /run/m5-op.",
+          why: "Inga föräldralösa nycklar, enheter eller filer. Ett fönster som hålls släpps av servern vid sin TTL.",
+          root: ["systemctl stop <körning>.service", "/bin/sh -s -- revoke <alias>"],
+        },
+      ] satisfies PlanStep[];
+    },
+
+    async preflight(ctx) {
+      const out: string[] = [];
+      config = readConfig(ctx);
+      out.push(`Config: ${v(config.model)} (${v(config.ticket)}), armar ${v(config.arms.map((a) => a.label).join(", "))}, port ${v(config.port)}`);
+      for (const unit of PROTECTED_UNITS) {
+        const s = await showUnit(ctx.host, unit);
+        if (s.activeState !== "active") throw new OpError("PROTECTED_UNIT_DOWN", [`${v(unit)}: ${v(s.activeState)}`]);
+        if (unit === "home-gateway.service" && s.mainPid <= 0) throw new OpError("GATEWAY_NO_PID");
+      }
+      out.push(`Skyddade tjänster aktiva: ${PROTECTED_UNITS.join(", ")}`);
+      const meminfo = ctx.host.readText(join(paths.proc, "meminfo"));
+      const vmstat = ctx.host.readText(join(paths.proc, "vmstat"));
+      if (meminfo === null) throw new OpError("MEMORY_LOW", ["/proc/meminfo går inte att läsa"]);
+      const sample = parseHostSample(ctx.host.now(), meminfo, ctx.host.readText(join(paths.proc, "pressure", "memory")), vmstat, null);
+      if (sample.oomKill === null) throw new OpError("OOM_UNREADABLE");
+      const gib = Math.round((sample.usableBytes / 1024 ** 3) * 10) / 10;
+      if (sample.usableBytes < GATE_B_LIMITS.minUsableBytes) throw new OpError("MEMORY_LOW", [`användbart: ${gib} GiB`]);
+      out.push(`Användbart minne: ${gib} GiB, oom_kill: ${sample.oomKill}`);
+      // A gate B run also holds the exclusive window and the GPU: neither may overlap.
+      const busy: string[] = [];
+      for (const pattern of ["canary-*", "gate-b-*"]) {
+        const listed = await ctx.host.run("systemctl", ["list-units", pattern, "--all", "--plain", "--no-legend", "--no-pager"]);
+        busy.push(...lines(listed.stdout).filter((l) => / (active|activating|deactivating) /.test(` ${l} `) && !l.startsWith(`${ctx.state.runId}-dryrun`)));
+      }
+      if (busy.length > 0) throw new OpError("OTHER_CANARY_UNIT", busy.slice(0, 5).map((l) => v(l.trim().split(/\s+/)[0])));
+      out.push("Inga andra canary- eller gate-b-enheter.");
+      return out;
+    },
+
+    async prepare(ctx) {
+      const out: string[] = [];
+      const dir = snapshotDir(ctx);
+      ctx.host.ensurePrivateDir(dir);
+      const inputs = await ctx.host.run("grep", ["-E", CANARY_INPUTS_PATTERN, paths.gatewayEnv], { root: true });
+      if (inputs.code > 1) throw new OpError("SNAPSHOT_FAILED");
+      // Only lines matching the fixed pattern are kept, whatever grep returned.
+      const envLines = lines(inputs.stdout).filter((l) => new RegExp(CANARY_INPUTS_PATTERN).test(l));
+      const envText = `${envLines.join("\n")}\n`;
+      ctx.host.writePrivate(join(dir, "gateway-inputs.env"), envText);
+      for (const [path, want] of [[dir, 0o700], [join(dir, "gateway-inputs.env"), 0o600]] as const) {
+        if (ctx.host.mode(path) !== want) throw new OpError("SNAPSHOT_MODE", [v(path)]);
+      }
+      try {
+        origin = gatewayOriginFromEnv(envText);
+      } catch {
+        throw new OpError("LISTENER_MISMATCH", ["HOMESERVER_HOST/PORT är inte loopback eller Tailscale"]);
+      }
+      const ss = await ctx.host.run("ss", ["-ltnpH"], { root: true });
+      if (ss.code !== 0) throw new OpError("LISTENER_MISMATCH", ["ss kunde inte köras"]);
+      for (const [target, unit] of [[origin, "home-gateway.service"], ["http://127.0.0.1:8091", "llama-swap.service"]] as const) {
+        const pids = listenerPids(ss.stdout, target);
+        if (pids.length === 0) throw new OpError("LISTENER_MISMATCH", [`ingen lyssnare på ${v(target)}`]);
+        for (const pid of pids) {
+          const cg = pid > 0 ? await ctx.host.run("cat", [join(paths.proc, String(pid), "cgroup")], { root: true }) : null;
+          if (cg === null || cg.code !== 0 || !cg.stdout.includes(`/${unit}`)) {
+            throw new OpError("LISTENER_MISMATCH", [`${v(target)} tillhör inte ${v(unit)}`]);
+          }
+        }
+      }
+      out.push(`Gatewayens lyssnare: ${v(origin)} (home-gateway), llama-swap: 127.0.0.1:8091`);
+      return out;
+    },
+
+    beforeStart(ctx) {
+      ctx.state.data["windowEnd"] = new Date(Math.floor(ctx.host.now() / 1000) * 1000 + WINDOW_SECONDS * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+    },
+
+    unit: unitFor,
+
+    readDryRun(ctx, result: CommandResult): DryRunReport {
+      const problems: string[] = [];
+      let r: Record<string, unknown>;
+      try {
+        const start = result.stdout.indexOf("{");
+        r = JSON.parse(result.stdout.slice(start)) as Record<string, unknown>;
+      } catch {
+        return { lines: [`Torrkörningen gav ingen läsbar JSON (exit ${result.code}).`], problems: ["ogiltig utdata från torrkörningen"] };
+      }
+      const keyCheck = (r["keyCheck"] ?? null) as { httpStatus?: unknown; windowActive?: unknown } | null;
+      if (keyCheck?.httpStatus === 403) return { lines: ["Nyckelkontroll: 403 (inte admin)."], problems: [], keyCode: "KEY_AGENT_SCOPE" };
+      if (keyCheck?.httpStatus === 401) return { lines: ["Nyckelkontroll: 401 (avvisad)."], problems: [], keyCode: "KEY_REJECTED" };
+      if (keyCheck?.httpStatus === 200 && keyCheck.windowActive === true) return { lines: ["Nyckelkontroll: admin OK, men ett fönster är aktivt."], problems: [], keyCode: "WINDOW_ACTIVE" };
+      if (keyCheck?.httpStatus !== 200 || keyCheck.windowActive !== false) problems.push(`nyckelkontrollen gick inte igenom (HTTP ${v(keyCheck?.httpStatus ?? "inget svar")})`);
+      const protectedUnits = Array.isArray(r["protected"]) ? (r["protected"] as Array<{ unit?: unknown; activeState?: unknown }>) : [];
+      if (r["dryRun"] !== true) problems.push("dryRun saknas");
+      if (r["backendRequests"] !== 0) problems.push("backendRequests är inte 0");
+      if (r["gatewayRequests"] !== 1) problems.push("fel antal gateway-anrop i torrkörningen");
+      if (r["ready"] !== true) problems.push("runnern säger inte ready");
+      for (const p of Array.isArray(r["problems"]) ? r["problems"] : []) problems.push(`runnern: ${v(p)}`);
+      if (origin === null || r["gatewayOrigin"] !== origin) problems.push(`gatewayOrigin ${v(r["gatewayOrigin"])} matchar inte lyssnaren`);
+      if (config === null || r["model"] !== config.model || r["port"] !== config.port) problems.push("modell eller port skiljer sig från configen");
+      if (r["ggufSha256Ok"] !== true) problems.push("GGUF-hashen stämmer inte");
+      for (const unit of PROTECTED_UNITS) {
+        if (!protectedUnits.some((u) => u.unit === unit && u.activeState === "active")) problems.push(`${unit} inte aktiv`);
+      }
+      if (r["runnerRelease"] !== ctx.state.sha) problems.push("runnerns commit är inte den verifierade checkouten");
+      if (r["uid"] !== ctx.host.uid) problems.push("torrkörningen körde inte som du");
+      if (typeof r["oomKill"] !== "number") problems.push("oom_kill oläsbar i enheten");
+
+      const startMs = ctx.host.now();
+      const out = [
+        "Nyckel: admin bekräftad, inget fönster aktivt.",
+        `Modell: ${v(r["model"])}, GGUF-hash OK: ${v(r["ggufSha256Ok"] === true)}, port ${v(r["port"])} ledig, disk ${v(r["diskFreeGB"])} GB ledigt.`,
+        `Användbart minne: ${v(r["usableGiB"])} GiB. Runner ${v(ctx.state.sha.slice(0, 12))}.`,
+        `Om du startar nu: M5:ans modeller är upptagna för alla andra från ca ${v(swedishTime(startMs))} till senast ${v(swedishTime(startMs + (WINDOW_SECONDS - 120) * 1000))} (svensk tid). Nyckeln gäller till ${v(ctx.state.keyExpiresAt === null ? "-" : swedishTime(ctx.state.keyExpiresAt))}.`,
+      ];
+      if (problems.length > 0) out.push(`Problem: ${problems.length}`);
+      return { lines: out, problems };
+    },
+
+    journalAllow: (line) => /^\[canary \d{4}-\d{2}-\d{2}T[0-9:.]+Z\] /.test(line),
+
+    async verifyFinish(ctx): Promise<FinishReport> {
+      const root = outRoot(ctx);
+      const runs = ctx.host.list(root);
+      const out: string[] = [];
+      if (runs.length === 0) throw new OpError("RECEIPT_MISSING");
+      const latest = join(root, runs[runs.length - 1]!);
+      const text = ctx.host.readText(join(latest, "receipt.json"));
+      if (text === null) throw new OpError("RECEIPT_MISSING");
+      let receipt: {
+        verdict?: unknown; stopReason?: unknown; startError?: unknown; closeError?: unknown; windowOpened?: unknown;
+        windowClosed?: unknown; serversStopped?: unknown; residency?: unknown; keySelfRevoked?: unknown;
+      };
+      try {
+        receipt = JSON.parse(text);
+      } catch {
+        throw new OpError("RECEIPT_MISSING");
+      }
+      const unit = await showUnit(ctx.host, `${ctx.state.runId}.service`);
+      out.push(`Enhetens resultat: ${unit.exists ? v(unit.result) : "klar (städad av systemd)"}`);
+      const residency = Array.isArray(receipt.residency) ? receipt.residency : null;
+      const checks: Array<[boolean, string]> = [
+        [receipt.serversStopped === true, "den tillfälliga llama-servern är stoppad och porten stängd"],
+        [
+          receipt.windowOpened === false ? receipt.startError !== null : receipt.windowClosed === true && receipt.closeError === null,
+          receipt.windowOpened === false ? "inget fönster öppnades" : "fönstret släppt och verifierat stängt av gatewayen",
+        ],
+        [residency !== null && residency.length === 0, "llama-swap orörd (inget nytt laddat under fönstret)"],
+      ];
+      for (const [ok, label] of checks) out.push(`${ok ? "OK " : "NEJ"} ${label}`);
+      if (typeof receipt.startError === "string") out.push(`Startade inte: ${v(receipt.startError)}`);
+      if (typeof receipt.stopReason === "string") out.push(`Stoppregel: ${v(receipt.stopReason)}`);
+      out.push(`Runnern återkallade sin nyckel själv: ${v(receipt.keySelfRevoked === true)}`);
+      out.push(`Resultat: ${v(receipt.verdict)}`);
+      const summary = ctx.host.readText(join(latest, "summary.md")) ?? "";
+      return {
+        ok: checks.every(([ok]) => ok),
+        lines: out,
+        report: [...summary.split("\n").map((l) => v(l)), "", `Rådata på M5: ${v(latest)}`],
+      };
+    },
+
+    async afterAbort(ctx) {
+      const root = outRoot(ctx);
+      const runs = ctx.host.list(root);
+      const windowEnd = typeof ctx.state.data["windowEnd"] === "string" ? ctx.state.data["windowEnd"] : null;
+      if (runs.length === 0) {
+        return [ctx.state.startIntentAt === null ? "Inget startades; inget fönster öppnades." : "Runnern skrev inget kvitto; den hann troligen inte öppna fönstret."];
+      }
+      const text = ctx.host.readText(join(root, runs[runs.length - 1]!, "receipt.json"));
+      let receipt: { windowClosed?: unknown; windowOpened?: unknown; serversStopped?: unknown } = {};
+      try {
+        receipt = text === null ? {} : JSON.parse(text);
+      } catch {
+        receipt = {};
+      }
+      const out: string[] = [];
+      if (receipt.windowClosed === true || receipt.windowOpened === false) out.push("Fönstret är släppt (eller öppnades aldrig).");
+      else out.push(`Fönstret är inte bevisat släppt. Servern släpper det själv vid sin TTL, senast ${v(windowEnd === null ? "90 min efter start" : swedishTime(Date.parse(windowEnd) - 120_000))}.`);
+      out.push(receipt.serversStopped === true ? "Den tillfälliga llama-servern är stoppad." : "Den tillfälliga llama-servern är inte bevisat stoppad; enhetens stopp dödar hela dess process-grupp.");
+      return out;
+    },
+  };
+}

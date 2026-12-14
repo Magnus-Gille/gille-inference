@@ -3,6 +3,7 @@
  *
  *   plan    read-only: every step and every root command with its reason
  *   run     verify checkout → preflight → sudo → prepare → key → dry run → confirm → start
+ *           (a procedure with `finishAfterStart` then waits and finishes in the same command)
  *   status  unit state and allow-listed journal lines, no pager
  *   stop    graceful stop of the running unit (SIGTERM; the unit restores on its own)
  *   finish  wait for exit → procedure verifies end state → revoke keys → clean /run
@@ -203,6 +204,12 @@ export class Engine {
       await this.dryRun(ctx);
       await this.confirmAndStart(ctx);
     });
+    if (this.proc.finishAfterStart === true) {
+      this.say("");
+      this.say(`Verktyget väntar nu tills körningen är klar och avslutar sedan själv (samma som finish).`);
+      this.say(`Du kan stänga terminalen; körningen fortsätter. Kör då senare:  npm run op -- ${this.proc.name} finish`);
+      await this.finishRun(state);
+    }
   }
 
   /** Reuse the run's key only when alias, file and lifetime all hold; otherwise revoke and re-mint. */
@@ -288,8 +295,10 @@ export class Engine {
     saveState(this.host, state);
     this.journal.event("started", { unit: spec.name });
     this.say(`Startad: ${v(spec.name)}.service (${v(swedishTime(state.startedAt))}).`);
-    this.say(`Följ med:  npm run op -- ${this.proc.name} status`);
-    this.say(`När den är klar:  npm run op -- ${this.proc.name} finish`);
+    if (this.proc.finishAfterStart !== true) {
+      this.say(`Följ med:  npm run op -- ${this.proc.name} status`);
+      this.say(`När den är klar:  npm run op -- ${this.proc.name} finish`);
+    }
   }
 
   // ── status / stop ───────────────────────────────────────────────────────────────────────
@@ -377,6 +386,10 @@ export class Engine {
       this.say(`Inget har startats i ${v(state.runId)}. Kör run för att starta, eller abort för att städa.`);
       throw new OpError("NO_RUN");
     }
+    await this.finishRun(state);
+  }
+
+  private async finishRun(state: RunState): Promise<void> {
     const ctx = this.context(state);
     const name = `${state.runId}.service`;
     this.say(`${this.proc.title}: väntar på att ${v(name)} avslutas ...`);

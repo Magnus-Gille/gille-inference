@@ -1,0 +1,595 @@
+#!/usr/bin/env tsx
+/**
+ * release-canary.ts — GPU canary for a new model release on the M5 (INFER-592; first use INFER-583).
+ *
+ * Started only by the operator tool (`npm run op -- canary run`), as a transient system unit with
+ * the short-lived admin key in a systemd credential. It opens the repository-owned exclusive
+ * maintenance window in-process (the release token never leaves memory), runs each arm of the
+ * reviewed config (deploy/canary/current.json): a transient loopback llama-server, then
+ * scripts/release-canary-suite.py and scripts/toolcall-agentic-gate.py against it, and stops the
+ * server again. The window is released only once every server it started is proven stopped and
+ * its port closed. It never sends a request to llama-swap other than GET /running, and never
+ * changes the roster, the gateway configuration or any key except revoking its own.
+ *
+ * Stop rules (checked every 2 s, as in the INFER-583 envelope): usable host memory ≥ 8 GiB,
+ * oom_kill unchanged, protected units unchanged (state, main PID, restarts), ≥ 30 GB free disk.
+ * A stop kills the arm's processes, stops the server and still releases the window.
+ *
+ * USAGE
+ *   npx tsx scripts/release-canary.ts --dry-run [--check-key] [--config deploy/canary/current.json]
+ *   npx tsx scripts/release-canary.ts --window-end <ISO-8601 UTC> --out-root <dir> [--config …]
+ *
+ * --dry-run sends no backend request: it validates the config, hashes the GGUF, checks the runtime
+ * binary, the two test scripts, that the port is free, disk, memory and the protected units.
+ * --check-key adds exactly one gateway request, GET /admin/maintenance/window.
+ *
+ * ENV
+ *   CREDENTIALS_DIRECTORY   systemd LoadCredential= directory holding `maintenance-key`
+ *   M5_MAINTENANCE_KEY      fallback when no credential is present (never in argv)
+ *   CANARY_GATEWAY_ENV      sanitized snapshot with HOMESERVER_HOST/PORT and the GPU PCI address
+ *   CANARY_KEY_ALIAS        op-canary-* alias of the short-lived key; revoked by the runner itself
+ *                           after a verified, released run
+ */
+import { spawn, execFile, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
+import { accessSync, closeSync, constants, createReadStream, existsSync, mkdirSync, openSync, readFileSync, statfsSync, writeFileSync, appendFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { connect } from "node:net";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+
+import {
+  envFileValue,
+  errorText,
+  gatewayOriginFromEnv,
+  parseHostSample,
+  parseRunning,
+  type HostSample,
+  type ProtectedUnitState,
+} from "../src/homeserver/gate-b-calibration.js";
+import { readPciDeviceGttUsed } from "../src/homeserver/host-memory-admission.js";
+import { runMaintenanceWindowCommand } from "../src/homeserver/maintenance-window-client.js";
+import {
+  CANARY_LIMITS,
+  canaryOrigin,
+  canaryVerdict,
+  guardViolation,
+  parseCanaryConfig,
+  readSuiteResults,
+  renderCanarySummary,
+  residencyProblems,
+  serverArgv,
+  suiteArgv,
+  toolcallRunArgv,
+  toolcallSummarizeArgv,
+  toolcallVerdict,
+  type ArmResult,
+  type CanaryArm,
+  type CanaryConfig,
+  type GuardBaseline,
+} from "../src/homeserver/release-canary.js";
+import { assertKeyShape, checkKey, keyCheckProblems, readMaintenanceKey, windowChecker, type KeyCheck } from "./gate-b-calibration.js";
+
+const run = promisify(execFile);
+
+export const DEFAULT_CONFIG = "deploy/canary/current.json";
+export const LLAMASWAP_ORIGIN = "http://127.0.0.1:8091";
+export const PYTHON = "/usr/bin/python3";
+/** Required: must be loaded and active. Watched: unchanged if loaded (claude-rc per the envelope). */
+export const REQUIRED_UNITS = ["home-gateway.service", "llama-swap.service", "cloudflared.service"] as const;
+export const WATCHED_UNITS = ["claude-rc.service"] as const;
+export const SELF_REVOKE_ALIAS = /^op-canary-[a-z0-9-]{1,40}-k[0-9]{1,4}$/;
+
+export const DRAIN_TIMEOUT_S = 60;
+/** Reserved at the end of the window: stop the server, read residency, close (envelope: 15 min). */
+export const CLEANUP_RESERVE_S = 900;
+const END_MARGIN_S = 120;
+const MIN_WORK_S = 20 * 60;
+const SAMPLE_MS = 2_000;
+const HEALTH_TIMEOUT_MS = 10 * 60_000;
+const SERVER_STOP_GRACE_MS = 30_000;
+
+function log(message: string): void {
+  console.error(`[canary ${new Date().toISOString()}] ${message}`);
+}
+
+function flag(name: string, args: string[]): string | undefined {
+  const i = args.indexOf(name);
+  return i >= 0 ? args[i + 1] : undefined;
+}
+
+/** Seconds of TTL the window may hold: until the approved end, never more than the config's window. */
+export function windowTtlSeconds(nowMs: number, windowEndMs: number, windowSeconds: number): number {
+  const left = Math.floor((windowEndMs - nowMs) / 1000) - DRAIN_TIMEOUT_S - END_MARGIN_S;
+  const ttl = Math.min(left, windowSeconds - DRAIN_TIMEOUT_S - END_MARGIN_S);
+  if (!Number.isFinite(ttl) || ttl - CLEANUP_RESERVE_S < MIN_WORK_S) {
+    throw new Error("less than 20 minutes of the approved canary window remain; not starting");
+  }
+  return ttl;
+}
+
+/** Fetch that never follows a redirect and only reaches the gateway, llama-swap and the canary port. */
+export function boundFetch(origins: string[]): typeof fetch {
+  const allowed = new Set(origins);
+  return (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (!allowed.has(url.origin)) return Promise.reject(new Error("refusing a request outside the approved origins"));
+    return fetch(url, { ...init, redirect: "error" });
+  };
+}
+
+export async function selfRevoke(gatewayOrigin: string, apiKey: string, alias: string | undefined, fetchImpl: typeof fetch): Promise<boolean> {
+  if (alias === undefined || !SELF_REVOKE_ALIAS.test(alias)) return false;
+  try {
+    const res = await fetchImpl(`${gatewayOrigin}/admin/keys/${encodeURIComponent(alias)}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(5_000),
+    });
+    await res.arrayBuffer().catch(() => undefined);
+    return res.status === 200;
+  } catch {
+    return false;
+  }
+}
+
+/** True when nothing accepts a TCP connection on 127.0.0.1:<port>. */
+export function portClosed(port: number): Promise<boolean> {
+  return new Promise((done) => {
+    const socket = connect({ host: "127.0.0.1", port });
+    socket.setTimeout(2_000);
+    socket.once("connect", () => { socket.destroy(); done(false); });
+    socket.once("timeout", () => { socket.destroy(); done(false); });
+    socket.once("error", (err: NodeJS.ErrnoException) => done(err.code === "ECONNREFUSED"));
+  });
+}
+
+async function sha256File(path: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
+  return hash.digest("hex");
+}
+
+function diskFreeBytes(path: string): number | null {
+  try {
+    const s = statfsSync(path);
+    return Number(s.bavail) * Number(s.bsize);
+  } catch {
+    return null;
+  }
+}
+
+/** Environment for every child: no key, no credentials directory, no proxies. */
+function childEnv(): NodeJS.ProcessEnv {
+  return { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: process.env["HOME"] ?? "/home/magnus", LANG: "C.UTF-8", PYTHONDONTWRITEBYTECODE: "1" };
+}
+
+async function readUnits(): Promise<ProtectedUnitState[]> {
+  const out: ProtectedUnitState[] = [];
+  for (const unit of [...REQUIRED_UNITS, ...WATCHED_UNITS]) {
+    const { stdout } = await run("systemctl", ["show", unit, "--no-pager", "-p", "LoadState,ActiveState,MainPID,NRestarts"], { timeout: 10_000, env: childEnv() });
+    const v = (k: string): string => envFileValue(stdout, k) ?? "";
+    if (v("LoadState") !== "loaded") {
+      if ((REQUIRED_UNITS as readonly string[]).includes(unit)) throw new Error(`protected unit ${unit} is not loaded`);
+      continue;
+    }
+    out.push({ unit, activeState: v("ActiveState"), mainPid: v("MainPID"), restarts: v("NRestarts"), memoryLimits: "" });
+  }
+  return out;
+}
+
+async function readSample(gpuPci: string | null): Promise<HostSample> {
+  const optional = (p: string): Promise<string | null> => readFile(p, "utf8").catch(() => null);
+  const [meminfo, psi, vmstat, gtt] = await Promise.all([
+    readFile("/proc/meminfo", "utf8"),
+    optional("/proc/pressure/memory"),
+    optional("/proc/vmstat"),
+    gpuPci === null ? Promise.resolve(null) : readPciDeviceGttUsed(gpuPci),
+  ]);
+  return parseHostSample(Date.now(), meminfo, psi, vmstat, gtt);
+}
+
+export interface Inputs {
+  config: CanaryConfig;
+  configSha256: string;
+  gatewayOrigin: string;
+  gpuPci: string | null;
+  runnerRelease: string | null;
+  repo: string;
+}
+
+function readInputs(args: string[]): Inputs {
+  const repo = process.cwd();
+  const configPath = resolve(repo, flag("--config", args) ?? DEFAULT_CONFIG);
+  const text = readFileSync(configPath, "utf8");
+  const envPath = process.env["CANARY_GATEWAY_ENV"] ?? "/etc/gille-inference/gateway/gateway.env";
+  const envText = readFileSync(envPath, "utf8");
+  return {
+    config: parseCanaryConfig(text),
+    configSha256: createHash("sha256").update(text).digest("hex"),
+    gatewayOrigin: gatewayOriginFromEnv(envText),
+    gpuPci: envFileValue(envText, "HOMESERVER_GPU_SERVING_PCI_ADDRESS") ?? null,
+    runnerRelease: null,
+    repo,
+  };
+}
+
+/** Read-only checks shared by the dry run and the start of a real run. */
+async function staticProblems(inputs: Inputs, outRoot: string): Promise<{ problems: string[]; facts: Record<string, unknown>; sample: HostSample; units: ProtectedUnitState[] }> {
+  const { config, repo } = inputs;
+  const problems: string[] = [];
+  let ggufOk = false;
+  try {
+    ggufOk = (await sha256File(config.gguf)) === config.ggufSha256;
+    if (!ggufOk) problems.push("the GGUF sha256 does not match the config");
+  } catch {
+    problems.push("the GGUF cannot be read");
+  }
+  try {
+    accessSync(config.runtimeBin, constants.X_OK);
+  } catch {
+    problems.push("the runtime binary is missing or not executable");
+  }
+  for (const p of [PYTHON, join(repo, "scripts/release-canary-suite.py"), join(repo, "scripts/toolcall-agentic-gate.py")]) {
+    if (!existsSync(p)) problems.push(`${p} is missing`);
+  }
+  if (!(await portClosed(config.port))) problems.push(`port ${config.port} is already in use`);
+  const units = await readUnits();
+  for (const u of units) if ((REQUIRED_UNITS as readonly string[]).includes(u.unit) && u.activeState !== "active") problems.push(`${u.unit} is ${u.activeState}`);
+  const sample = await readSample(inputs.gpuPci);
+  if (sample.oomKill === null) problems.push("oom_kill unreadable");
+  if (sample.usableBytes < CANARY_LIMITS.minUsableBytes) problems.push("usable memory below 8 GiB");
+  const disk = diskFreeBytes(outRoot);
+  if (disk === null || disk < CANARY_LIMITS.minDiskFreeBytes) problems.push("less than 30 GB free disk");
+  let runnerRelease: string | null = null;
+  try {
+    runnerRelease = (await run("git", ["rev-parse", "HEAD"], { env: childEnv(), timeout: 10_000 })).stdout.trim();
+  } catch { /* recorded as null */ }
+  inputs.runnerRelease = runnerRelease;
+  return {
+    problems,
+    sample,
+    units,
+    facts: {
+      ticket: config.ticket,
+      model: config.model,
+      port: config.port,
+      arms: config.arms.map((a) => a.label),
+      configSha256: inputs.configSha256,
+      ggufSha256Ok: ggufOk,
+      gatewayOrigin: inputs.gatewayOrigin,
+      gpuPci: inputs.gpuPci,
+      runnerRelease,
+      protected: units.map((u) => ({ unit: u.unit, activeState: u.activeState })),
+      usableGiB: Math.round((sample.usableBytes / 1024 ** 3) * 100) / 100,
+      oomKill: sample.oomKill,
+      diskFreeGB: disk === null ? null : Math.round(disk / 1000 ** 3),
+      uid: process.getuid?.() ?? null,
+    },
+  };
+}
+
+// ─── Processes ───────────────────────────────────────────────────────────────────────────
+
+interface Proc {
+  child: ChildProcess;
+  exited: Promise<number>;
+  done: boolean;
+}
+
+function start(argv: string[], logPath: string): Proc {
+  const fd = openSync(logPath, "a", 0o600);
+  const child = spawn(argv[0]!, argv.slice(1), { cwd: process.cwd(), env: childEnv(), stdio: ["ignore", fd, fd], detached: true });
+  closeSync(fd);
+  const proc: Proc = { child, done: false, exited: Promise.resolve(0) };
+  proc.exited = new Promise((done) => {
+    child.once("exit", (code, signal) => { proc.done = true; done(code ?? (signal === null ? 1 : 128)); });
+    child.once("error", () => { proc.done = true; done(127); });
+  });
+  return proc;
+}
+
+function killGroup(proc: Proc, signal: NodeJS.Signals): void {
+  if (proc.done || proc.child.pid === undefined) return;
+  try {
+    process.kill(-proc.child.pid, signal);
+  } catch { /* already gone */ }
+}
+
+/** SIGTERM the process group, SIGKILL after the grace; resolves once it has exited. */
+async function stopProc(proc: Proc, graceMs: number): Promise<void> {
+  if (proc.done) return;
+  killGroup(proc, "SIGTERM");
+  const timer = new Promise<"timeout">((r) => setTimeout(() => r("timeout"), graceMs).unref());
+  if ((await Promise.race([proc.exited, timer])) === "timeout") {
+    killGroup(proc, "SIGKILL");
+    await proc.exited;
+  }
+}
+
+/** Run a child to completion; abort kills its group. */
+async function runToEnd(argv: string[], logPath: string, signal: AbortSignal): Promise<number> {
+  const proc = start(argv, logPath);
+  const onAbort = (): void => { void stopProc(proc, 10_000); };
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    return await proc.exited;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+function capture(argv: string[], signal: AbortSignal): Promise<{ code: number; stdout: string }> {
+  return new Promise((done) => {
+    execFile(argv[0]!, argv.slice(1), { cwd: process.cwd(), env: childEnv(), timeout: 120_000, signal, maxBuffer: 1 << 20 }, (err, stdout) => {
+      done({ code: err === null ? 0 : typeof (err as { code?: unknown }).code === "number" ? (err as { code: number }).code : 1, stdout: String(stdout) });
+    });
+  });
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolveSleep, reject) => {
+    if (signal.aborted) return reject(signal.reason);
+    const t = setTimeout(() => { signal.removeEventListener("abort", onAbort); resolveSleep(); }, ms);
+    const onAbort = (): void => { clearTimeout(t); reject(signal.reason); };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function waitHealthy(origin: string, server: Proc, fetchImpl: typeof fetch, signal: AbortSignal): Promise<boolean> {
+  const until = Date.now() + HEALTH_TIMEOUT_MS;
+  while (Date.now() < until && !server.done) {
+    try {
+      const res = await fetchImpl(`${origin}/health`, { signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]) });
+      await res.arrayBuffer().catch(() => undefined);
+      if (res.status === 200) return true;
+    } catch {
+      if (signal.aborted) return false;
+    }
+    await sleep(2_000, signal).catch(() => undefined);
+    if (signal.aborted) return false;
+  }
+  return false;
+}
+
+// ─── One arm ─────────────────────────────────────────────────────────────────────────────
+
+export interface Tracker {
+  peakGtt: number | null;
+  minUsable: number | null;
+}
+
+export async function runArm(
+  inputs: Inputs,
+  arm: CanaryArm,
+  outDir: string,
+  fetchImpl: typeof fetch,
+  signal: AbortSignal,
+  tracker: Tracker,
+  servers: Set<Proc>,
+): Promise<ArmResult> {
+  const { config, repo } = inputs;
+  const dir = join(outDir, arm.label);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const result: ArmResult = {
+    label: arm.label, required: arm.required, skipped: null, serverReady: false, loadSeconds: null,
+    suiteExit: null, suitePassed: null, suiteTotal: null, failedChecks: [], toolcallVerdict: null,
+    peakGttBytes: null, minUsableBytes: null, serverStopped: false, error: null,
+  };
+  tracker.peakGtt = null;
+  tracker.minUsable = null;
+  log(`arm ${arm.label}: starting llama-server on ${canaryOrigin(config)}`);
+  const t0 = Date.now();
+  const server = start(serverArgv(config, arm), join(dir, "server.log"));
+  servers.add(server);
+  try {
+    result.serverReady = await waitHealthy(canaryOrigin(config), server, fetchImpl, signal);
+    if (!result.serverReady) {
+      result.error = server.done ? "the server exited before it was healthy" : signal.aborted ? "stopped" : "the server was not healthy within 10 minutes";
+      return result;
+    }
+    result.loadSeconds = (Date.now() - t0) / 1000;
+    log(`arm ${arm.label}: server healthy after ${result.loadSeconds.toFixed(0)} s; running the suite`);
+    result.suiteExit = await runToEnd(suiteArgv(PYTHON, repo, config, arm, join(dir, "suite")), join(dir, "suite.log"), signal);
+    const suite = readSuiteResults((() => { try { return readFileSync(join(dir, "suite", "results.json"), "utf8"); } catch { return null; } })());
+    if (suite !== null) {
+      result.suitePassed = suite.passed;
+      result.suiteTotal = suite.total;
+      result.failedChecks = suite.failed;
+    }
+    log(`arm ${arm.label}: suite exit ${result.suiteExit}${suite === null ? "" : `, ${suite.passed}/${suite.total} passed`}`);
+    if (arm.toolcallTrials > 0 && !signal.aborted) {
+      const file = join(dir, "toolcall.jsonl");
+      await runToEnd(toolcallRunArgv(PYTHON, repo, config, arm, file), join(dir, "toolcall.log"), signal);
+      const summary = signal.aborted ? null : await capture(toolcallSummarizeArgv(PYTHON, repo, file), signal);
+      result.toolcallVerdict = summary === null ? "INCOMPLETE" : toolcallVerdict(summary.stdout) ?? "INCOMPLETE";
+      log(`arm ${arm.label}: tool-call gate ${result.toolcallVerdict}`);
+    }
+    if (signal.aborted) result.error = "stopped";
+  } catch (err) {
+    result.error = errorText(err);
+  } finally {
+    await stopProc(server, SERVER_STOP_GRACE_MS);
+    result.serverStopped = server.done && (await portClosed(config.port));
+    if (result.serverStopped) servers.delete(server);
+    result.peakGttBytes = tracker.peakGtt;
+    result.minUsableBytes = tracker.minUsable;
+    log(`arm ${arm.label}: server ${result.serverStopped ? "stopped, port closed" : "NOT proven stopped"}`);
+  }
+  return result;
+}
+
+// ─── Main ────────────────────────────────────────────────────────────────────────────────
+
+async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  const inputs = readInputs(args);
+  const { config } = inputs;
+  const outRootArg = flag("--out-root", args);
+  const statusPath = outRootArg ?? process.env["HOME"] ?? "/home/magnus";
+  if (args.includes("--dry-run")) {
+    const { problems, facts } = await staticProblems(inputs, existsSync(statusPath) ? statusPath : "/home/magnus");
+    let keyCheck: KeyCheck | null = null;
+    if (args.includes("--check-key")) {
+      keyCheck = await checkKey(inputs.gatewayOrigin, readMaintenanceKey(process.env), boundFetch([inputs.gatewayOrigin]));
+      problems.push(...keyCheckProblems(keyCheck));
+    }
+    console.log(JSON.stringify({ dryRun: true, backendRequests: 0, gatewayRequests: keyCheck === null ? 0 : 1, ready: problems.length === 0, problems, keyCheck, ...facts }, null, 2));
+    if (problems.length > 0) process.exitCode = 1;
+    return;
+  }
+
+  const windowEndRaw = flag("--window-end", args);
+  const windowEnd = windowEndRaw === undefined ? NaN : Date.parse(windowEndRaw);
+  if (!windowEndRaw || !/Z$/.test(windowEndRaw) || !Number.isFinite(windowEnd)) throw new Error("--window-end <ISO-8601 UTC, ending in Z> is required");
+  if (outRootArg === undefined) throw new Error("--out-root is required");
+  windowTtlSeconds(Date.now(), windowEnd, config.windowSeconds);
+  const apiKey = readMaintenanceKey(process.env);
+  assertKeyShape(apiKey);
+  mkdirSync(outRootArg, { recursive: true, mode: 0o700 });
+  const outDir = join(outRootArg, new Date().toISOString().replace(/[:.]/g, "-"));
+  mkdirSync(outDir, { mode: 0o700 });
+
+  const pre = await staticProblems(inputs, outRootArg);
+  const summary = { ...pre.facts, windowEnd: windowEndRaw };
+  writeFileSync(join(outDir, "plan.json"), `${JSON.stringify(summary, null, 2)}\n`, { mode: 0o600 });
+  if (pre.problems.length > 0) {
+    writeFileSync(join(outDir, "receipt.json"), `${JSON.stringify({ ...summary, startError: `preflight failed: ${pre.problems.join("; ")}`, windowClosed: false, windowOpened: false, serversStopped: true, keySelfRevoked: false, verdict: "NO-GO", arms: [] }, null, 2)}\n`, { mode: 0o600 });
+    throw new Error(`preflight failed: ${pre.problems.join("; ")}`);
+  }
+  const baseline: GuardBaseline = { oomKill: pre.sample.oomKill!, protectedUnits: pre.units };
+  const fetchImpl = boundFetch([inputs.gatewayOrigin, LLAMASWAP_ORIGIN, canaryOrigin(config)]);
+
+  const termination = new AbortController();
+  const onSignal = (s: NodeJS.Signals): void => termination.abort(new Error(`interrupted by ${s}`));
+  for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(s, onSignal);
+
+  const servers = new Set<Proc>();
+  const arms: ArmResult[] = [];
+  const tracker: { peakGtt: number | null; minUsable: number | null } = { peakGtt: null, minUsable: null };
+  const samplesPath = join(outDir, "samples.jsonl");
+  let stopReason: string | null = null;
+  let startError: string | null = null;
+  let closeError: string | null = null;
+  let windowOpened = false;
+  let closed = false;
+  let residency: string[] = [];
+  const ttlSeconds = windowTtlSeconds(Date.now(), windowEnd, config.windowSeconds);
+  try {
+    const evidence = await runMaintenanceWindowCommand(
+      { baseUrl: inputs.gatewayOrigin, ttlSeconds, drainTimeoutSeconds: DRAIN_TIMEOUT_S, abortBeforeExpirySeconds: CLEANUP_RESERVE_S, command: ["release-canary"] },
+      {
+        fetch: fetchImpl,
+        apiKey,
+        signal: termination.signal,
+        // Release only when every server this run started is proven stopped and its port closed.
+        canReleaseWindow: () => servers.size === 0,
+        runChild: async (_command, opened, windowSignal, childDeadlineAt) => {
+          windowOpened = true;
+          log(`window open (exclusive) until ${new Date(childDeadlineAt).toISOString()} for the arms`);
+          const guard = new AbortController();
+          const signal = AbortSignal.any([windowSignal, termination.signal, guard.signal]);
+          const checkWindow = windowChecker(inputs.gatewayOrigin, apiKey, opened.startedAt, fetchImpl);
+          let sampling = false;
+          const sampler = setInterval(() => {
+            if (sampling) return;
+            sampling = true;
+            void (async () => {
+              try {
+                const sample = await readSample(inputs.gpuPci);
+                const units = await readUnits();
+                const disk = diskFreeBytes(outRootArg);
+                if (sample.gttUsedBytes !== null) tracker.peakGtt = Math.max(tracker.peakGtt ?? 0, sample.gttUsedBytes);
+                tracker.minUsable = Math.min(tracker.minUsable ?? Number.POSITIVE_INFINITY, sample.usableBytes);
+                appendFileSync(samplesPath, `${JSON.stringify({ t: sample.t, usable: sample.usableBytes, gtt: sample.gttUsedBytes, psi: sample.psiFullAvg10, oom: sample.oomKill, disk })}\n`, { mode: 0o600 });
+                const violation = guardViolation(baseline, sample, units, disk);
+                if (violation !== null && stopReason === null) {
+                  stopReason = violation;
+                  log(`STOP: ${violation}`);
+                  guard.abort(new Error(violation));
+                }
+              } catch (err) {
+                if (stopReason === null) {
+                  stopReason = `sampling failed: ${errorText(err)}`;
+                  log(`STOP: ${stopReason}`);
+                  guard.abort(new Error(stopReason));
+                }
+              } finally {
+                sampling = false;
+              }
+            })();
+          }, SAMPLE_MS);
+          try {
+            for (const arm of config.arms) {
+              const left = (childDeadlineAt - Date.now()) / 1000;
+              if (signal.aborted) {
+                arms.push(skipped(arm, stopReason ?? "stopped"));
+                continue;
+              }
+              if (!arm.required && left < arm.minChildSecondsLeft) {
+                arms.push(skipped(arm, `only ${Math.floor(left / 60)} min left`));
+                continue;
+              }
+              try {
+                await checkWindow(signal);
+              } catch (err) {
+                stopReason ??= errorText(err);
+                arms.push(skipped(arm, stopReason));
+                continue;
+              }
+              arms.push(await runArm(inputs, arm, outDir, fetchImpl, signal, tracker, servers));
+              if (servers.size > 0) {
+                stopReason ??= "a canary server could not be proven stopped";
+                break;
+              }
+            }
+            const res = await fetchImpl(`${LLAMASWAP_ORIGIN}/running`, { signal: AbortSignal.timeout(5_000) });
+            residency = residencyProblems(opened.runningModels, parseRunning(await res.json()), config.model);
+          } finally {
+            clearInterval(sampler);
+          }
+          return canaryVerdict(arms, stopReason) === "GO" && residency.length === 0 ? 0 : 1;
+        },
+      },
+    );
+    closed = evidence.restored === true;
+    writeFileSync(join(outDir, "window.json"), `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600 });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "";
+    closeError = /^(maintenance window retained until server expiry|exclusive maintenance window has insufficient TTL|gateway (returned malformed|did not verify)|(opening|restoring|verifying) (exclusive )?maintenance[- ]window[^:]*failed: HTTP \d{3}$)/.test(message)
+      ? message.split(":").slice(0, message.startsWith("maintenance window retained") ? 1 : 2).join(":")
+      : errorText(err);
+    if (!windowOpened) startError = closeError;
+  } finally {
+    for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.removeListener(s, onSignal);
+  }
+  // Belt and braces: nothing this run started may outlive it.
+  for (const server of servers) await stopProc(server, SERVER_STOP_GRACE_MS);
+  const serversStopped = [...servers].every((s) => s.done) && (await portClosed(config.port));
+  const verdict = residency.length === 0 && closeError === null ? canaryVerdict(arms, stopReason) : "NO-GO";
+  const endStateVerified = closed && closeError === null && serversStopped;
+  const keySelfRevoked = endStateVerified ? await selfRevoke(inputs.gatewayOrigin, apiKey, process.env["CANARY_KEY_ALIAS"], fetchImpl) : false;
+  writeFileSync(join(outDir, "receipt.json"), `${JSON.stringify({
+    ...summary, ttlSeconds, verdict, stopReason, startError, closeError, windowOpened, windowClosed: closed,
+    serversStopped, residency, keySelfRevoked, arms,
+  }, null, 2)}\n`, { mode: 0o600 });
+  writeFileSync(join(outDir, "summary.md"), renderCanarySummary({ config, verdict, arms, stopReason, windowClosed: closed, closeError, residency }), { mode: 0o600 });
+  log(`${verdict}. Window ${closed ? "released" : "NOT released"}. Receipt in ${outDir}`);
+  if (!endStateVerified) process.exitCode = 1;
+}
+
+function skipped(arm: CanaryArm, why: string): ArmResult {
+  return {
+    label: arm.label, required: arm.required, skipped: why, serverReady: false, loadSeconds: null, suiteExit: null,
+    suitePassed: null, suiteTotal: null, failedChecks: [], toolcallVerdict: null, peakGttBytes: null, minUsableBytes: null,
+    serverStopped: true, error: null,
+  };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.message : error);
+    process.exit(1);
+  });
+}

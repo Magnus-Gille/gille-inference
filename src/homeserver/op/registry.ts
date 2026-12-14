@@ -4,8 +4,9 @@
  * handling, resumption and error reporting are shared.
  */
 import type { Procedure } from "./procedure.js";
+import { createCanaryProcedure } from "./procedures/canary.js";
 import { createGateBProcedure } from "./procedures/gate-b.js";
 
 export function procedures(): Procedure[] {
-  return [createGateBProcedure()];
+  return [createGateBProcedure(), createCanaryProcedure()];
 }

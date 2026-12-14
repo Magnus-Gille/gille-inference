@@ -1,0 +1,222 @@
+import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { describe, expect, it } from "vitest";
+
+import {
+  CANARY_LIMITS,
+  armPassed,
+  canaryVerdict,
+  guardViolation,
+  parseCanaryConfig,
+  readSuiteResults,
+  renderCanarySummary,
+  residencyProblems,
+  serverArgv,
+  suiteArgv,
+  toolcallRunArgv,
+  toolcallVerdict,
+  type ArmResult,
+  type GuardBaseline,
+} from "../src/homeserver/release-canary.js";
+import type { HostSample, ProtectedUnitState } from "../src/homeserver/gate-b-calibration.js";
+import { boundFetch, portClosed, runArm, SELF_REVOKE_ALIAS, windowTtlSeconds } from "../scripts/release-canary.js";
+
+const TEXT = readFileSync(new URL("../deploy/canary/current.json", import.meta.url), "utf8");
+
+function mutate(fn: (c: Record<string, unknown>) => void): string {
+  const c = JSON.parse(TEXT) as Record<string, unknown>;
+  fn(c);
+  return JSON.stringify(c);
+}
+
+function arms(c: Record<string, unknown>): Array<Record<string, unknown>> {
+  return c["arms"] as Array<Record<string, unknown>>;
+}
+
+describe("canary config", () => {
+  it("accepts the reviewed INFER-583 config", () => {
+    const c = parseCanaryConfig(TEXT);
+    expect(c.model).toBe("lfm3-1.7b");
+    expect(c.ggufSha256).toBe("8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6");
+    expect(c.windowSeconds).toBeLessThanOrEqual(CANARY_LIMITS.maxWindowSeconds);
+    expect(c.arms.map((a) => [a.label, a.required])).toEqual([["f16", true], ["q8kv", false]]);
+  });
+
+  it.each([
+    ["a reserved server flag", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--host", "0.0.0.0"]; }],
+    ["a reserved flag with =", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--port=8091"]; }],
+    ["an api key flag", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--api-key-file", "/x"]; }],
+    ["a suite base-url override", (c: Record<string, unknown>) => { arms(c)[0]!["suiteArgs"] = ["--base-url", "http://127.0.0.1:8080"]; }],
+    ["a shell metacharacter", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["-c", "1;rm"]; }],
+    ["a GGUF outside /home/magnus", (c: Record<string, unknown>) => { c["gguf"] = "/etc/passwd"; }],
+    ["a path with ..", (c: Record<string, unknown>) => { c["runtimeBin"] = "/home/magnus/../root/x"; }],
+    ["a port outside the canary range", (c: Record<string, unknown>) => { c["port"] = 8091; }],
+    ["a window over 90 minutes", (c: Record<string, unknown>) => { c["windowSeconds"] = 7200; }],
+    ["an unknown field", (c: Record<string, unknown>) => { c["extra"] = 1; }],
+    ["an unknown arm field", (c: Record<string, unknown>) => { arms(c)[0]!["env"] = {}; }],
+    ["no required arm", (c: Record<string, unknown>) => { arms(c)[0]!["required"] = false; }],
+    ["a required arm after an optional one", (c: Record<string, unknown>) => { (c["arms"] as unknown[]).reverse(); }],
+    ["duplicate labels", (c: Record<string, unknown>) => { arms(c)[1]!["label"] = "f16"; }],
+    ["a bad sha256", (c: Record<string, unknown>) => { c["ggufSha256"] = "abc"; }],
+  ])("refuses %s", (_name, fn) => {
+    expect(() => parseCanaryConfig(mutate(fn))).toThrow(/canary config/);
+  });
+
+  it("builds loopback-only argv and never passes the key", () => {
+    const c = parseCanaryConfig(TEXT);
+    const arm = c.arms[0]!;
+    const server = serverArgv(c, arm);
+    expect(server.slice(0, 10)).toEqual([c.runtimeBin, "-m", c.gguf, "--alias", "lfm3-1.7b", "--host", "127.0.0.1", "--port", "5921", "--no-webui"]);
+    expect(server).toContain("262144");
+    const suite = suiteArgv("/usr/bin/python3", "/repo", c, arm, "/out/suite");
+    expect(suite.slice(0, 9)).toEqual(["/usr/bin/python3", "-I", "/repo/scripts/release-canary-suite.py", "--base-url", "http://127.0.0.1:5921", "--model", "lfm3-1.7b", "--out-dir", "/out/suite"]);
+    expect(toolcallRunArgv("/usr/bin/python3", "/repo", c, arm, "/out/t.jsonl")).toContain("http://127.0.0.1:5921/v1");
+  });
+});
+
+const GIB = 1024 ** 3;
+const units: ProtectedUnitState[] = [{ unit: "llama-swap.service", activeState: "active", mainPid: "300", restarts: "0", memoryLimits: "" }];
+const baseline: GuardBaseline = { oomKill: 4, protectedUnits: units };
+function sample(over: Partial<HostSample> = {}): HostSample {
+  return { t: 0, usableBytes: 40 * GIB, memAvailableBytes: 40 * GIB, gttUsedBytes: null, psiFullAvg10: 0, oomKill: 4, ...over };
+}
+
+describe("canary stop rules", () => {
+  it("passes a healthy sample", () => {
+    expect(guardViolation(baseline, sample(), units, 100e9)).toBeNull();
+  });
+  it.each([
+    ["an OOM kill", sample({ oomKill: 5 }), units, 100e9, /oom_kill rose/],
+    ["unreadable oom_kill", sample({ oomKill: null }), units, 100e9, /unreadable/],
+    ["memory below 8 GiB", sample({ usableBytes: 7.9 * GIB }), units, 100e9, /below 8 GiB/],
+    ["disk below 30 GB", sample(), units, 29e9, /below 30 GB/],
+    ["unreadable disk", sample(), units, null, /unreadable/],
+    ["a restarted unit", sample(), [{ ...units[0]!, mainPid: "301" }], 100e9, /llama-swap.service changed/],
+    ["a vanished unit", sample(), [], 100e9, /no longer visible/],
+  ] as const)("stops on %s", (_n, s, now, disk, re) => {
+    expect(guardViolation(baseline, s, [...now], disk)).toMatch(re);
+  });
+});
+
+function arm(over: Partial<ArmResult> = {}): ArmResult {
+  return {
+    label: "f16", required: true, skipped: null, serverReady: true, loadSeconds: 12, suiteExit: 0, suitePassed: 9, suiteTotal: 9,
+    failedChecks: [], toolcallVerdict: "QUALIFIED", peakGttBytes: 6 * GIB, minUsableBytes: 50 * GIB, serverStopped: true, error: null, ...over,
+  };
+}
+
+describe("canary verdict", () => {
+  it("is GO only when every required arm passed and no stop rule fired", () => {
+    expect(canaryVerdict([arm(), arm({ label: "q8kv", required: false, suiteExit: 1 })], null)).toBe("GO");
+    expect(canaryVerdict([arm({ toolcallVerdict: "NOT_QUALIFIED" })], null)).toBe("NO-GO");
+    expect(canaryVerdict([arm({ suiteExit: 1 })], null)).toBe("NO-GO");
+    expect(canaryVerdict([arm({ serverStopped: false })], null)).toBe("NO-GO");
+    expect(canaryVerdict([arm({ skipped: "stopped" })], null)).toBe("NO-GO");
+    expect(canaryVerdict([arm()], "oom_kill rose from 4 to 5")).toBe("NO-GO");
+    expect(canaryVerdict([], null)).toBe("NO-GO");
+    expect(armPassed(arm({ toolcallVerdict: null }))).toBe(true);
+  });
+
+  it("reads only counts and check names from the suite, never answers", () => {
+    const text = JSON.stringify({ results: [{ name: "text-math", passed: true, answer: "SECRET" }, { name: "long-200k", passed: false }, { name: "bad name; rm", passed: false }] });
+    expect(readSuiteResults(text)).toEqual({ passed: 1, total: 3, failed: ["long-200k", "<check>"] });
+    expect(readSuiteResults("nope")).toBeNull();
+    expect(readSuiteResults(null)).toBeNull();
+  });
+
+  it("reads the tool-call verdict word", () => {
+    expect(toolcallVerdict("label x: NOT_QUALIFIED (2 reasons)")).toBe("NOT_QUALIFIED");
+    expect(toolcallVerdict("label x: QUALIFIED")).toBe("QUALIFIED");
+    expect(toolcallVerdict("")).toBeNull();
+  });
+
+  it("flags residency that appeared during the window, not models that left", () => {
+    expect(residencyProblems([{ model: "a" }, { model: "b" }], [{ model: "a" }], "lfm3-1.7b")).toEqual([]);
+    expect(residencyProblems([{ model: "a" }], [{ model: "a" }, { model: "c" }], "lfm3-1.7b")).toEqual(["c became resident during the window"]);
+    expect(residencyProblems([], [{ model: "lfm3-1.7b" }], "lfm3-1.7b")).toEqual(["lfm3-1.7b is resident in llama-swap"]);
+  });
+
+  it("renders a summary table", () => {
+    const md = renderCanarySummary({ config: parseCanaryConfig(TEXT), verdict: "GO", arms: [arm(), arm({ label: "q8kv", required: false, skipped: "only 5 min left" })], stopReason: null, windowClosed: true, closeError: null, residency: [] });
+    expect(md).toContain("Verdict: **GO**");
+    expect(md).toContain("| f16 | yes | 12 | 9/9 | QUALIFIED | 6.0 GiB | 50.0 GiB | yes |");
+    expect(md).toContain("| q8kv (optional) | no: only 5 min left |");
+    expect(md).toContain("Window released and verified closed: yes");
+  });
+});
+
+describe("canary runner helpers", () => {
+  it("bounds the window TTL by the approved end and the config", () => {
+    const now = Date.parse("2026-12-14T12:00:00Z");
+    expect(windowTtlSeconds(now, now + 5400_000, 5400)).toBe(5400 - 180);
+    expect(windowTtlSeconds(now, now + 9000_000, 5400)).toBe(5400 - 180);
+    expect(() => windowTtlSeconds(now, now + 1800_000, 5400)).toThrow(/20 minutes/);
+  });
+
+  it("revokes only its own op-canary alias", () => {
+    expect(SELF_REVOKE_ALIAS.test("op-canary-20261214t120000z-k1")).toBe(true);
+    expect(SELF_REVOKE_ALIAS.test("op-gate-b-20261214t120000z-k1")).toBe(false);
+    expect(SELF_REVOKE_ALIAS.test("gateway-owner-r3")).toBe(false);
+  });
+
+  it("refuses requests outside the approved origins", async () => {
+    await expect(boundFetch(["http://127.0.0.1:8080"])("http://127.0.0.1:9999/x")).rejects.toThrow(/approved origins/);
+  });
+
+  it("sees whether a port is closed", async () => {
+    const server = createServer();
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const port = (server.address() as { port: number }).port;
+    expect(await portClosed(port)).toBe(false);
+    await new Promise<void>((r) => server.close(() => r()));
+    expect(await portClosed(port)).toBe(true);
+  });
+});
+
+describe("canary arm against a stand-in server", () => {
+  it("starts the server, waits for health, runs the suite, then stops it and closes the port", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-arm-"));
+    const bin = join(dir, "fake-llama-server");
+    // Answers /health with 200 and everything else with 500, so the suite fails fast.
+    writeFileSync(bin, `#!${process.execPath}\nconst port = Number(process.argv[process.argv.indexOf("--port") + 1]);\nrequire("node:http").createServer((q, r) => { r.statusCode = q.url === "/health" ? 200 : 500; r.end("{}"); }).listen(port, "127.0.0.1");\n`);
+    chmodSync(bin, 0o755);
+    const config = { ...parseCanaryConfig(TEXT), runtimeBin: bin, gguf: join(dir, "x.gguf"), port: 5929 };
+    const arm = { ...config.arms[0]!, suiteArgs: ["--only", "text", "--thinking-control", "none", "--suite-deadline", "20", "--timeout", "5"], toolcallTrials: 0 };
+    const servers = new Set<never>();
+    const result = await runArm(
+      { config, configSha256: "x", gatewayOrigin: "http://127.0.0.1:8080", gpuPci: null, runnerRelease: null, repo: process.cwd() },
+      arm, dir, boundFetch(["http://127.0.0.1:5929"]), new AbortController().signal, { peakGtt: null, minUsable: null }, servers,
+    );
+    expect(result.serverReady).toBe(true);
+    expect(result.suiteExit).not.toBe(0);
+    expect(result.serverStopped).toBe(true);
+    expect(servers.size).toBe(0);
+    expect(await portClosed(5929)).toBe(true);
+    expect(existsSync(join(dir, "f16", "server.log"))).toBe(true);
+    expect(readFileSync(join(dir, "f16", "suite.log"), "utf8").length).toBeGreaterThan(0);
+  }, 60_000);
+
+  it("kills the suite and stops the server when a stop rule aborts the arm", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canary-abort-"));
+    const bin = join(dir, "fake-llama-server");
+    // Healthy, but every completion hangs: only the abort can end the suite.
+    writeFileSync(bin, `#!${process.execPath}\nconst port = Number(process.argv[process.argv.indexOf("--port") + 1]);\nrequire("node:http").createServer((q, r) => { if (q.url === "/health") { r.end("{}"); } }).listen(port, "127.0.0.1");\n`);
+    chmodSync(bin, 0o755);
+    const config = { ...parseCanaryConfig(TEXT), runtimeBin: bin, gguf: join(dir, "x.gguf"), port: 5928 };
+    const arm = { ...config.arms[0]!, suiteArgs: ["--only", "text", "--thinking-control", "none", "--suite-deadline", "600"], toolcallTrials: 0 };
+    const stop = new AbortController();
+    setTimeout(() => stop.abort(new Error("oom_kill rose")), 3_000);
+    const started = Date.now();
+    const result = await runArm(
+      { config, configSha256: "x", gatewayOrigin: "http://127.0.0.1:8080", gpuPci: null, runnerRelease: null, repo: process.cwd() },
+      arm, dir, boundFetch(["http://127.0.0.1:5928"]), stop.signal, { peakGtt: null, minUsable: null }, new Set(),
+    );
+    expect(Date.now() - started).toBeLessThan(30_000);
+    expect(result.error).toBe("stopped");
+    expect(result.serverStopped).toBe(true);
+    expect(await portClosed(5928)).toBe(true);
+  }, 60_000);
+});

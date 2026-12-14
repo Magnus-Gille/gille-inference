@@ -61,6 +61,11 @@ export interface Procedure {
   key: KeyNeed | null;
   /** The key must still be valid this long when the unit starts (runtime + stop grace + margin). */
   keyMinRemainingAtStartSeconds: number;
+  /**
+   * `run` waits for the unit and finishes (verify, revoke) in the same command, so the owner
+   * starts the whole procedure with one command. `finish` still works if the wait is interrupted.
+   */
+  finishAfterStart?: boolean;
   /** TimeoutStopSec the unit must have before `stop`/`abort` may stop it. */
   minStopTimeoutSeconds: number;
   errors: Readonly<Record<string, ErrorEntry>>;

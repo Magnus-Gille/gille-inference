@@ -14,7 +14,7 @@ export const HOME = "/home/magnus";
 export const REPO = "/home/magnus/repos/gille-inference";
 export const NODE = "/usr/bin/node";
 
-interface FakeUnit {
+export interface FakeUnit {
   activeState: string;
   subState: string;
   result: string;
@@ -165,7 +165,7 @@ export class FakeM5 implements OpHost {
     return [...this.out, ...written].join("\n");
   }
 
-  private outRootOf(unit: FakeUnit): string | null {
+  protected outRootOf(unit: FakeUnit): string | null {
     const i = unit.argv.indexOf("--out-root");
     return i < 0 ? null : unit.argv[i + 1]!;
   }
@@ -267,12 +267,12 @@ export class FakeM5 implements OpHost {
     throw new Error(`unexpected systemctl ${args.join(" ")}`);
   }
 
-  private keyFileFor(argv: readonly string[]): string | null {
+  protected keyFileFor(argv: readonly string[]): string | null {
     const cred = argv.find((a) => a.startsWith("LoadCredential="));
     return cred === undefined ? null : cred.split(":")[1]!;
   }
 
-  private systemdRun(args: readonly string[]): CommandResult {
+  protected systemdRun(args: readonly string[]): CommandResult {
     const unitArg = args.find((a) => a.startsWith("--unit="))!.slice("--unit=".length);
     const keyFile = this.keyFileFor(args);
     const secret = keyFile === null ? undefined : this.keyFiles.get(keyFile);

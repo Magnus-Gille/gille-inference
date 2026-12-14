@@ -1,0 +1,244 @@
+import { readFileSync } from "node:fs";
+
+import { describe, expect, it } from "vitest";
+
+import { Engine, type Action } from "../src/homeserver/op/engine.js";
+import { createCanaryProcedure, KEY_TTL_SECONDS, RUNTIME_MAX_SECONDS, STOP_TIMEOUT_SECONDS, WINDOW_SECONDS } from "../src/homeserver/op/procedures/canary.js";
+import { procedures } from "../src/homeserver/op/registry.js";
+import { listRuns } from "../src/homeserver/op/state.js";
+import type { CommandResult } from "../src/homeserver/op/host.js";
+import { CANARY, FakeM5, HOME, NODE, REPO, SHA } from "./op-fake-host.js";
+
+const CONFIG = readFileSync(new URL("../deploy/canary/current.json", import.meta.url), "utf8");
+
+/** The fake M5 with the canary runner's dry run and receipt instead of gate B's. */
+class CanaryM5 extends FakeM5 {
+  dryRun: Record<string, unknown> = {};
+  receipt: Record<string, unknown> = {};
+
+  constructor() {
+    super();
+    this.answer = "canary";
+    this.files.set(`${REPO}/deploy/canary/current.json`, { text: CONFIG, mode: 0o644 });
+  }
+
+  protected override systemdRun(args: readonly string[]): CommandResult {
+    if (!args.includes("--pipe")) return super.systemdRun(args);
+    const keyFile = this.keyFileFor(args);
+    const secret = keyFile === null ? undefined : this.keyFiles.get(keyFile);
+    const key = [...this.keys.values()].find((k) => k.secret === secret);
+    const status = key === undefined || key.status !== "active" ? 401 : key.scope === "admin" ? 200 : 403;
+    const report = {
+      dryRun: true,
+      backendRequests: 0,
+      gatewayRequests: 1,
+      ready: status === 200 && !this.windowActive,
+      problems: status === 200 ? [] : [`the key is not admin scope (HTTP ${status})`],
+      keyCheck: { httpStatus: status, admin: status === 200, windowActive: status === 200 ? this.windowActive : null, error: null },
+      ticket: "INFER-583",
+      model: "lfm3-1.7b",
+      port: 5921,
+      ggufSha256Ok: true,
+      gatewayOrigin: "http://127.0.0.1:8080",
+      runnerRelease: SHA,
+      protected: ["home-gateway.service", "llama-swap.service", "cloudflared.service"].map((unit) => ({ unit, activeState: "active" })),
+      usableGiB: 57.2,
+      oomKill: 0,
+      diskFreeGB: 250,
+      uid: 1000,
+      ...this.dryRun,
+    };
+    return { code: report.ready ? 0 : 1, stdout: JSON.stringify(report, null, 2), stderr: `debug ${CANARY}\n` };
+  }
+
+  override completeRunner(unitName: string, options: { clean?: boolean; selfRevoke?: boolean } = {}): void {
+    const unit = this.units.get(unitName)!;
+    const clean = options.clean ?? true;
+    const outRoot = this.outRootOf(unit)!;
+    const alias = (unit.argv.find((a) => a.startsWith("Environment=CANARY_KEY_ALIAS=")) ?? "").split("=")[2] ?? "";
+    if (clean) {
+      this.windowActive = false;
+      this.running = [{ model: "qwen3-30b-instruct", state: "ready" }];
+      if (options.selfRevoke !== false && this.keys.has(alias)) {
+        this.keys.get(alias)!.status = "revoked";
+        this.revokedBySelf = true;
+      }
+    }
+    const dir = `${outRoot}/2026-12-11T02-00-05-000Z`;
+    this.files.set(`${dir}/receipt.json`, {
+      text: JSON.stringify({
+        verdict: "GO",
+        stopReason: null,
+        startError: null,
+        closeError: clean ? null : "maintenance window retained until server expiry",
+        windowOpened: true,
+        windowClosed: clean,
+        serversStopped: clean,
+        residency: [],
+        keySelfRevoked: clean && options.selfRevoke !== false,
+        ...this.receipt,
+      }),
+      mode: 0o600,
+    });
+    this.files.set(`${dir}/summary.md`, { text: `## Release canary lfm3-1.7b (INFER-583)\n\nVerdict: **GO**\n${CANARY}\n`, mode: 0o600 });
+    unit.activeState = "inactive";
+    unit.subState = "dead";
+    unit.result = clean ? "success" : "exit-code";
+  }
+}
+
+function engine(host: FakeM5): Engine {
+  return new Engine(createCanaryProcedure(), { host, repo: REPO, node: NODE, pollMs: 1_000, progressMs: 60_000 });
+}
+
+async function act(host: FakeM5, action: Action): Promise<number> {
+  return engine(host).dispatch(action);
+}
+
+function errorCode(host: FakeM5): string | null {
+  const line = [...host.out].reverse().find((l) => l.startsWith("FEL "));
+  return line === undefined ? null : line.slice(4).split(":")[0]!;
+}
+
+function expectClean(host: FakeM5): void {
+  expect(host.activeKeys()).toEqual([]);
+  expect(host.activeUnits()).toEqual([]);
+  expect(host.keyFiles.size).toBe(0);
+  expect(host.runDirs.size).toBe(0);
+  expect(host.windowActive).toBe(false);
+}
+
+/** The runner finishes on the engine's first wait. */
+function finishOnWait(host: CanaryM5, options: { clean?: boolean; selfRevoke?: boolean } = {}): void {
+  host.onSleep = () => {
+    for (const [name, unit] of host.units) {
+      if (unit.activeState === "active" && !name.endsWith("-dryrun.service")) host.completeRunner(name, options);
+    }
+  };
+}
+
+describe("op canary", () => {
+  it("is registered next to gate-b", () => {
+    expect(procedures().map((p) => p.name)).toEqual(["gate-b", "canary"]);
+  });
+
+  it("runs start to verified finish in one command with one confirmation", async () => {
+    const host = new CanaryM5();
+    finishOnWait(host);
+    expect(await act(host, "run")).toBe(0);
+    const [unitName, unit] = [...host.units.entries()].find(([n]) => !n.endsWith("-dryrun.service"))!;
+    expect(unitName).toBe("canary-20261211t020000z.service");
+    const argv = unit.argv;
+    expect(argv).toContain("LoadCredential=maintenance-key:/run/m5-op/canary-20261211t020000z/maintenance-key");
+    expect(argv.join(" ")).not.toMatch(/M5_MAINTENANCE_KEY|hs_owner_/);
+    expect(argv).toContain(`Environment=CANARY_GATEWAY_ENV=${HOME}/canary/gateway-inputs.env`);
+    expect(argv).toContain("Environment=CANARY_KEY_ALIAS=op-canary-20261211t020000z-k1");
+    expect(argv.slice(argv.indexOf("scripts/release-canary.ts"))).toEqual([
+      "scripts/release-canary.ts", "--config", "deploy/canary/current.json",
+      "--window-end", "2026-12-11T03:30:00Z", "--out-root", `${HOME}/eval-runs/canary/canary-20261211t020000z`,
+    ]);
+    expect(argv).toContain(`RuntimeMaxSec=${RUNTIME_MAX_SECONDS}`);
+    expect(argv).toContain(`TimeoutStopSec=${STOP_TIMEOUT_SECONDS}`);
+    // Lifetimes: unit runtime < window end < key expiry, with the stop grace in between.
+    expect(RUNTIME_MAX_SECONDS).toBeLessThan(WINDOW_SECONDS);
+    expect(KEY_TTL_SECONDS).toBeGreaterThan(WINDOW_SECONDS + STOP_TIMEOUT_SECONDS);
+    const text = host.out.join("\n");
+    expect(text).toContain("Resultat: GO");
+    expect(text).toContain("OK  fönstret släppt och verifierat stängt av gatewayen");
+    expect(text).toContain("Verdict: **GO**");
+    expect(text).not.toContain("När den är klar");
+    expect(host.sudoValidations).toBe(2);
+    expect(host.sudo).toBe(false);
+    expectClean(host);
+    expect(listRuns(host, "canary")[0]!.phase).toBe("finished");
+    expect(host.everythingVisible()).not.toContain("CANARY");
+  });
+
+  it("gives the runner only the listener and GPU address, never secrets or budgets", async () => {
+    const host = new CanaryM5();
+    finishOnWait(host);
+    expect(await act(host, "run")).toBe(0);
+    const snapshot = host.readText(`${HOME}/canary/gateway-inputs.env`)!;
+    expect(snapshot).toBe("HOMESERVER_HOST=127.0.0.1\nHOMESERVER_PORT=8080\n");
+    expect(host.mode(`${HOME}/canary/gateway-inputs.env`)).toBe(0o600);
+    expect(host.mode(`${HOME}/canary`)).toBe(0o700);
+  });
+
+  it("stops before start when the runner's dry run finds a problem", async () => {
+    const host = new CanaryM5();
+    host.dryRun = { ggufSha256Ok: false, ready: false, problems: ["the GGUF sha256 does not match the config"] };
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("DRY_RUN_FAILED");
+    expect(host.activeUnits()).toEqual([]);
+    expect(host.windowActive).toBe(false);
+    expect(await act(host, "abort")).toBe(0);
+    expectClean(host);
+  });
+
+  it("refuses a dry run that reports another model or port than the config", async () => {
+    const host = new CanaryM5();
+    host.dryRun = { port: 5920 };
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("DRY_RUN_FAILED");
+    expect(host.out.join("\n")).toContain("modell eller port skiljer sig från configen");
+  });
+
+  it("keeps the key and reports when the end state is not verified, and abort cleans up", async () => {
+    const host = new CanaryM5();
+    finishOnWait(host, { clean: false });
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("FINISH_NOT_VERIFIED");
+    expect(host.out.join("\n")).toContain("NEJ den tillfälliga llama-servern är stoppad och porten stängd");
+    expect(host.activeKeys()).toHaveLength(1);
+    expect(await act(host, "abort")).toBe(0);
+    expect(host.activeKeys()).toEqual([]);
+    expect(host.keyFiles.size).toBe(0);
+    expect(host.runDirs.size).toBe(0);
+  });
+
+  it("fails a residency change even when the arms passed", async () => {
+    const host = new CanaryM5();
+    host.receipt = { residency: ["gpt-oss-120b became resident during the window"] };
+    finishOnWait(host);
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("FINISH_NOT_VERIFIED");
+  });
+
+  it("stops at preflight with an invalid config and never asks for sudo", async () => {
+    const host = new CanaryM5();
+    host.files.set(`${REPO}/deploy/canary/current.json`, { text: CONFIG.replace('"--jinja"', '"--host"'), mode: 0o644 });
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("CONFIG_INVALID");
+    expect(host.sudoValidations).toBe(0);
+  });
+
+  it("refuses to start next to a running gate-b unit", async () => {
+    const host = new CanaryM5();
+    const orig = host.run.bind(host);
+    host.run = async (command, args, options) => {
+      if (command === "systemctl" && args[0] === "list-units" && args[1] === "gate-b-*") {
+        return { code: 0, stdout: "gate-b-20261211t010000z.service loaded active running gate-b\n", stderr: "" };
+      }
+      return orig(command, args, options);
+    };
+    expect(await act(host, "run")).toBe(1);
+    expect(errorCode(host)).toBe("OTHER_CANARY_UNIT");
+    expect(host.sudoValidations).toBe(0);
+  });
+
+  it("can be finished later when the wait is interrupted", async () => {
+    const host = new CanaryM5();
+    let waits = 0;
+    host.onSleep = () => {
+      waits += 1;
+      if (waits === 1) throw new Error("terminal closed");
+    };
+    expect(await act(host, "run")).toBe(1);
+    expect(host.activeUnits()).toHaveLength(1);
+    finishOnWait(host);
+    host.out = [];
+    expect(await act(host, "finish")).toBe(0);
+    expect(host.out.join("\n")).toContain("Resultat: GO");
+    expectClean(host);
+  });
+});
