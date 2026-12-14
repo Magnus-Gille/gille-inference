@@ -389,7 +389,7 @@ describe("m5-observe collector", () => {
   });
 
   it("round 10: real unit names stay, auth values counted, prose ignored, fd cap, vanished processes", () => {
-    const TS = ["tskey", "auth", "kAbCdEf1CNTRL-0123456789abcdef"].join("-");
+    const TS = ["tskey", "auth", "kAbCdEf1" + "CNTRL", "0123456789" + "abcdef"].join("-");
     const AIZA = ["AIza", "SyA1b2C3d4E5f6G7h8I9j0KlMnOpQrStUvW"].join("");
     const SK1 = "1" + SECRET;
     const B64 = Buffer.from("user:pa55word-xyz").toString("base64");
