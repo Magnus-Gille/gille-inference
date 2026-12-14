@@ -4,7 +4,7 @@
 # root-owned file, then name that commit's full SHA and the checkout (see docs/m5-observe.md):
 #
 #   cd <checkout> && git checkout --detach <sha>
-#   git --no-replace-objects show <sha>:deploy/m5-observe/install.sh | sudo tee /root/m5-observe-install.sh >/dev/null
+#   git --no-replace-objects cat-file blob <sha>:deploy/m5-observe/install.sh | sudo tee /root/m5-observe-install.sh >/dev/null
 #   sudo bash /root/m5-observe-install.sh install <sha> "$PWD"   # install, start, verify
 #   sudo bash /root/m5-observe-install.sh verify <sha> "$PWD"    # re-run every check (no change)
 #   sudo bash /root/m5-observe-install.sh remove                 # stop and remove; keeps no snapshot
@@ -49,18 +49,30 @@ read -r -a READER_LIST <<<"$READERS"   # no glob expansion
 for u in "${READER_LIST[@]}"; do [[ $u =~ ^[a-z_][a-z0-9_-]*$ ]] || die "bad reader name: $u"; done
 PROBE_FAIL=0
 # Replacement refs could make `git show <sha>:f` return bytes that are not the reviewed commit's.
-git_() { GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 git --no-replace-objects -c core.fsmonitor=false \
+# Root reads the commit with `git cat-file blob` (never `git show`, which runs textconv drivers from
+# repository config), with global/system config ignored and no pager or replacement objects.
+git_() { GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+  GIT_CONFIG_NOSYSTEM=1 git --no-pager --no-replace-objects -c core.fsmonitor=false \
   -c safe.directory="$REPO" -C "$REPO" "$@"; }
 # Stage the reviewed files from commit $SHA into a private directory; nothing comes from the worktree.
 stage() {
   [[ $SHA =~ ^[0-9a-f]{40}$ ]] || die "give the accepted commit's full 40-character SHA"
   [ -n "$REPO" ] && [ -d "$REPO" ] || die "give the checkout as the third argument"
   REPO=$(readlink -f "$REPO")
+  # Only a checkout of root or the invoking owner: another account could forge loose objects or
+  # repository config that root would read (e.g. an agent's checkout).
+  local gd cd want
+  want=${SUDO_UID:-0}
+  gd=$(git_ rev-parse --absolute-git-dir) && cd=$(readlink -f "$(git_ rev-parse --path-format=absolute --git-common-dir)") \
+    || die "$REPO is not a git checkout"
+  for d in "$REPO" "$gd" "$cd" "$cd/objects"; do
+    case $(stat -c %u "$d") in 0|"$want") ;; *) die "$d belongs to another account; use your own checkout" ;; esac
+  done
   [ "$(git_ rev-parse HEAD)" = "$SHA" ] || die "checkout HEAD is not $SHA"
   STAGE=$(mktemp -d /run/m5-observe-stage.XXXXXX)
   chmod 0700 "$STAGE"
   # The running installer must be the reviewed one, and must not run from the (user-writable) worktree.
-  git_ show "$SHA:deploy/m5-observe/install.sh" >"$STAGE/install.sh" || die "install.sh is not in $SHA"
+  git_ cat-file blob "$SHA:deploy/m5-observe/install.sh" >"$STAGE/install.sh" || die "install.sh is not in $SHA"
   cmp -s "$STAGE/install.sh" "$SELF" || die "this installer differs from $SHA's copy; copy it out of the commit (docs/m5-observe.md)"
   case $SELF in "$REPO"/*) die "run a root-owned copy of the installer, not the one in the checkout" ;; esac
   [ -f "$SELF" ] && [ "$(stat -c %u "$SELF")" = 0 ] || die "$SELF is not a root-owned file"
@@ -70,7 +82,7 @@ stage() {
   local f
   for f in deploy/m5-observe/collect.py deploy/m5-observe/policy.json deploy/m5-observe/m5-observe.service \
            deploy/m5-observe/m5-observe.timer docs/m5-observe.md; do
-    git_ show "$SHA:$f" >"$STAGE/$(basename "$f")" || die "$f is not in $SHA"
+    git_ cat-file blob "$SHA:$f" >"$STAGE/$(basename "$f")" || die "$f is not in $SHA"
   done
 }
 
@@ -182,7 +194,11 @@ print("snapshot ok:", s["generated_at"], len(s["processes"]), "processes,", len(
   # Readers may read every file and write none; nobody may read anything. Each probe must give a
   # definite answer: a failing sudo is inconclusive and fails the check.
   local names
-  names=$(as_svc find "$STATE" -maxdepth 1 -mindepth 1 -printf '%f\n') || { echo "cannot list $STATE"; fail=1; }
+  # Temp files of a run in progress (the timer keeps running) come and go: not checked.
+  names=$(as_svc find "$STATE" -maxdepth 1 -mindepth 1 ! -name '*.tmp' -printf '%f\n') || { echo "cannot list $STATE"; fail=1; }
+  for f in snapshot.json snapshot.txt history.jsonl alert-state.json; do
+    grep -qxF "$f" <<<"$names" || { echo "missing $STATE/$f"; fail=1; }
+  done
   for u in "${READER_OK[@]}"; do
     probe "$u" -w "$STATE" && { echo "$u can write $STATE"; fail=1; }
     while IFS= read -r f; do
@@ -191,6 +207,7 @@ print("snapshot ok:", s["generated_at"], len(s["processes"]), "processes,", len(
       probe "$u" -w "$STATE/$f" && { echo "$u can write $f"; fail=1; }
     done <<<"$names"
   done
+  probe nobody -x "$STATE" && { echo "nobody can enter $STATE"; fail=1; }
   probe nobody -r "$STATE/snapshot.json" && { echo "nobody can read the snapshot"; fail=1; }
   # The unit's capabilities: exactly the two read capabilities, nothing else.
   caps=$(systemctl show -p CapabilityBoundingSet --value m5-observe.service) || { echo "systemctl show failed"; fail=1; }

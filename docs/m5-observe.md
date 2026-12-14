@@ -132,14 +132,15 @@ root-owned file, then name the full SHA and the checkout:
 
 ```bash
 cd <checkout> && git fetch origin && git checkout --detach <sha>
-git --no-replace-objects show <sha>:deploy/m5-observe/install.sh | sudo tee /root/m5-observe-install.sh >/dev/null
+git --no-replace-objects cat-file blob <sha>:deploy/m5-observe/install.sh | sudo tee /root/m5-observe-install.sh >/dev/null
 sudo bash /root/m5-observe-install.sh install <sha> "$PWD"  # install, first run, verify, print the first report
 sudo bash /root/m5-observe-install.sh verify <sha> "$PWD"   # re-check files, units, account, ACL and freshness
 sudo bash /root/m5-observe-install.sh remove                # stop, remove units, collector and snapshots
 ```
 
 The installer refuses to run unless its own bytes equal the commit's copy, it is root-owned and it
-lies outside the checkout. Every installed file is read from the commit itself (`git show <sha>:…`),
+lies outside the checkout. The checkout must be root's or the invoking owner's (never an agent
+account's, such as claude-op's), and files are read with `git cat-file blob`, never `git show`. Every installed file is read from the commit itself (`git show <sha>:…`),
 never from worktree bytes. Both units must load from `/etc/systemd/system` with no pending
 daemon-reload. `install` creates the `m5-observe` account when missing, refuses an existing policy file
 with invalid keys before changing anything, and disables the timer again if the post-start

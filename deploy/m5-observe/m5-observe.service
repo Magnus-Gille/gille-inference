@@ -26,6 +26,8 @@ ProtectHome=read-only
 # CAP_DAC_READ_SEARCH could read any file: hide the host's secret stores it never needs.
 InaccessiblePaths=-/etc/gille-inference -/var/lib/gille-inference -/var/lib/gille-inference-accounted
 InaccessiblePaths=-/root -/etc/shadow -/etc/gshadow -/etc/sudoers -/etc/sudoers.d -/etc/ssh
+InaccessiblePaths=-/var/lib/tailscale -/etc/cloudflared -/home/magnus/.ssh -/home/magnus/.gnupg -/home/magnus/.claude
+InaccessiblePaths=-/home/magnus/home-server-eval/.env -/home/claude-op/.claude -/home/claude-op/.ssh
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
