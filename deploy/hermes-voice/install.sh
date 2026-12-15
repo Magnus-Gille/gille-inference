@@ -2,13 +2,14 @@
 # Locked Hermes Agent environment for the gille-voice project on the M5 (INFER-613).
 # Runbook and threat model: deploy/hermes-voice/README.md.
 #
-# Owner-run as root on the M5, from a plain checkout of an accepted commit on main:
-#   sudo bash deploy/hermes-voice/install.sh plan               read-only preflight, changes nothing
-#   sudo bash deploy/hermes-voice/install.sh install            build, provision, mint keys, start, verify
+# Owner-run as root on the M5 (runbook: README "Owner steps"); the installer is fetched from GitHub
+# at the accepted commit to /root/hermes-voice-install.sh, and install/plan re-fetch and stage it:
+#   sudo bash /root/hermes-voice-install.sh plan <sha>      read-only preflight, changes nothing
+#   sudo bash /root/hermes-voice-install.sh install <sha>   build, provision, mint keys, start, verify
 #     (optional CLIENT_IPS="<tailnet IPv4> ..." admits direct API clients besides the phone page)
-#   sudo bash deploy/hermes-voice/install.sh verify             re-run every check on the running unit
-#   sudo bash deploy/hermes-voice/install.sh remove             stop and disable; data and keys stay
-#   sudo bash deploy/hermes-voice/install.sh pair               QR code of the phone pairing link
+#   sudo bash /root/hermes-voice-install.sh verify          re-run every check on the running unit
+#   sudo bash /root/hermes-voice-install.sh remove          stop and disable; data and keys stay
+#   sudo bash /root/hermes-voice-install.sh pair            QR code of the phone pairing link
 #
 # What it builds: system account hermes-voice (no shell, no password, no groups, no sudo, no cron,
 # no linger, no sshd, no tailscaled LocalAPI); Hermes Agent pinned to an upstream commit with
@@ -29,8 +30,9 @@ export LC_ALL=C
 umask 022
 
 ACTION=${1:-}
+ACCEPTED_SHA=${2:-}
 CLIENT_IPS=${CLIENT_IPS:-}
-case $ACTION in plan|install|verify|remove|pair) ;; *) echo "usage: $0 plan|install|verify|remove|pair"; exit 2 ;; esac
+case $ACTION in plan|install|verify|remove|pair) ;; *) echo "usage: $0 plan|install <accepted-full-sha> | verify|remove|pair"; exit 2 ;; esac
 [ "$(id -u)" = 0 ] || { echo "ABORT: run as root (sudo bash $0 $ACTION)"; exit 1; }
 
 # ---- Pinned inputs (a change is a reviewed commit with an INFER ticket) ----
@@ -64,25 +66,74 @@ TABLE=hermes_voice
 PORT=8642
 WEB_PORT=8446     # phone page (INFER-617): tailscale serve on the tailnet; Funnel cannot publish 8446
 WEB=$ETC/web
-GATEWAY_PORT=${GATEWAY_PORT:-8080}
-BACKEND_PORT=${BACKEND_PORT:-8091}
-LIVE_TREE=${LIVE_TREE:-/home/magnus/home-server-eval}
+GATEWAY_PORT=8080
+BACKEND_PORT=8091
+LIVE_TREE=/home/magnus/home-server-eval   # constants: every action (staged or not) must agree
 LIVE_DB=/var/lib/gille-inference/gateway/data/eval.db
 KEY_TTL=7776000   # 90 days; rotation: README "Keys"
 MEM_HIGH=3G MEM_MAX=4G CPU_QUOTA=400% TASKS=256
-HERE=$(cd "$(dirname "$0")" && pwd)
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+SOURCE_REPO=https://github.com/Magnus-Gille/gille-inference.git
+MAIN_DEPTH=500   # an accepted SHA must be among main's last MAIN_DEPTH commits
 
 die() { echo "ABORT: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null || die "$1 missing"; }
-for c in nft nsenter systemctl systemd-run setpriv setfacl getfacl tailscale python3 git curl sha256sum mkfs.ext4 ss findmnt flock numfmt sudo sshd fallocate pgrep; do need "$c"; done
-
-TS_IP=$(tailscale ip -4 2>/dev/null | head -n1 || true)
-[[ $TS_IP =~ ^100\.([0-9]{1,3})\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || die "no Tailscale IPv4"
+if [ "$ACTION" = remove ]; then
+  # remove is the stop path: it needs only systemd and nft, and works without Tailscale.
+  for c in nft systemctl; do need "$c"; done
+  TS_IP=$(timeout 5 tailscale ip -4 2>/dev/null | head -n1 || true)
+else
+  for c in nft nsenter systemctl systemd-run setpriv setfacl getfacl tailscale python3 git curl sha256sum mkfs.ext4 ss findmnt flock numfmt sudo sshd fallocate pgrep; do need "$c"; done
+  TS_IP=$(tailscale ip -4 2>/dev/null | head -n1 || true)
+  [[ $TS_IP =~ ^100\.([0-9]{1,3})\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || die "no Tailscale IPv4"
+fi
 GATEWAY_URL=http://$TS_IP:$GATEWAY_PORT/v1
+
+# Source identity (install and plan): root installs only bytes of the accepted commit.
+# The checkout (owned by another user) is never trusted: its object store, config and attributes
+# could hand root other bytes or run filters. Root fetches the commit from GitHub into a fresh
+# root-owned repository with no foreign config (every object re-hashed by fsck), archives
+# deploy/hermes-voice from it into /run, and re-executes the staged install.sh, which does the work.
+if [ -n "${HV_STAGED_DIR:-}" ]; then
+  # The staged child: refuse anything but a mktemp stage in /run holding this very script
+  # (checked before any trap, so a stray HV_STAGED_DIR can never make root delete another directory).
+  [[ $HV_STAGED_DIR =~ ^/run/hermes-voice-src\.[A-Za-z0-9]{6}$ ]] && [ ! -L "$HV_STAGED_DIR" ] \
+    && [ "$0" = "$HV_STAGED_DIR/src/deploy/hermes-voice/install.sh" ] \
+    || die "HV_STAGED_DIR is internal; run: $0 $ACTION <accepted-full-sha>"
+  [ "$(stat -c '%u %a' "$HV_STAGED_DIR")" = "0 700" ] || die "stage $HV_STAGED_DIR is not root-only"
+  STAGE=$HV_STAGED_DIR
+  trap 'rm -rf "$STAGE"' EXIT
+  echo "source: $ACCEPTED_SHA (fetched from $SOURCE_REPO, staged in $STAGE)"
+elif [ "$ACTION" = install ] || [ "$ACTION" = plan ]; then
+  [[ $ACCEPTED_SHA =~ ^[0-9a-f]{40}$ ]] || die "usage: $0 $ACTION <accepted-full-sha> (40 hex)"
+  STAGE=''
+  trap 'rm -rf "${STAGE:-/nonexistent}"' EXIT
+  STAGE=$(mktemp -d /run/hermes-voice-src.XXXXXX); chmod 0700 "$STAGE"
+  cleangit() { env -i PATH=/usr/bin:/bin HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    git -C "$STAGE/repo" -c transfer.fsckObjects=true -c fetch.fsckObjects=true "$@"; }
+  env -i PATH=/usr/bin:/bin HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    git init -q --bare --template= "$STAGE/repo"
+  # Fetch recent main, not the SHA itself: GitHub serves any fork-network commit by SHA, so only a
+  # commit reachable from main counts as accepted.
+  cleangit fetch -q --depth "$MAIN_DEPTH" "$SOURCE_REPO" refs/heads/main:refs/remotes/main \
+    || die "cannot fetch main from $SOURCE_REPO"
+  [ "$(cleangit rev-parse --verify -q "$ACCEPTED_SHA^{commit}")" = "$ACCEPTED_SHA" ] \
+    && cleangit merge-base --is-ancestor "$ACCEPTED_SHA" refs/remotes/main \
+    || die "$ACCEPTED_SHA is not among the last $MAIN_DEPTH commits on main"
+  mkdir "$STAGE/src"
+  cleangit archive "$ACCEPTED_SHA" deploy/hermes-voice | tar -x -C "$STAGE/src" --no-same-owner \
+    || die "cannot stage $ACCEPTED_SHA:deploy/hermes-voice"
+  rm -rf "$STAGE/repo"; unset -f cleangit
+  trap - EXIT   # the staged child owns the stage now and removes it
+  exec env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 \
+    HV_STAGED_DIR="$STAGE" CLIENT_IPS="$CLIENT_IPS" OWNER_LOGIN="${OWNER_LOGIN:-}" \
+    bash "$STAGE/src/deploy/hermes-voice/install.sh" "$ACTION" "$ACCEPTED_SHA"
+fi
 
 serve_off() {  # best effort: turn off only this script's three mounts on $WEB_PORT
   local m
-  for m in /hermes /stt /; do tailscale serve --https="$WEB_PORT" --set-path "$m" off >/dev/null 2>&1 || true; done
+  command -v tailscale >/dev/null || return 0
+  for m in /hermes /stt /; do timeout 10 tailscale serve --https="$WEB_PORT" --set-path "$m" off >/dev/null 2>&1 || true; done
 }
 
 # The phone page is served by tailscaled on https://<M5 MagicDNS name>:$WEB_PORT (INFER-617), and
@@ -114,10 +165,15 @@ PY_URL=https://github.com/astral-sh/python-build-standalone/releases/download/$P
 PYV="$PY_FULL (pinned build $PBS_TAG, bundled in the release)"
 # The release path names every build input (Hermes commit, Python build, lock files, voice), so a
 # changed pin builds a new release instead of reusing an old one.
-BUILD_ID=none
-[ "$ACTION" = remove ] || BUILD_ID=$( { printf '%s\n' "$HERMES_COMMIT" "$PY_URL" "$PY_SHA256" "$VOICE_URL" "$VOICE_TGZ_SHA256" "$VOICE_ONNX_SHA256" "$VOICE_JSON_SHA256"
+if [ -n "${HV_STAGED_DIR:-}" ]; then
+BUILD_ID=$( { printf '%s\n' "$HERMES_COMMIT" "$PY_URL" "$PY_SHA256" "$VOICE_URL" "$VOICE_TGZ_SHA256" "$VOICE_ONNX_SHA256" "$VOICE_JSON_SHA256"
               cat "$HERE"/requirements/{hermes,piper,build}.txt; } | sha256sum | cut -c1-16)
 RELEASE=$OPT/${HERMES_COMMIT:0:12}-py$PY_FULL-$BUILD_ID
+else
+  # verify, pair, remove: the release is whatever the installed unit runs (no source tree needed).
+  RELEASE=$(systemctl show -p ExecStart --value "$UNIT" 2>/dev/null | sed -n 's#.*path=\(/opt/hermes-voice/[^ ;]*\)/venv/bin/python .*#\1#p' | head -n1)
+  [[ $RELEASE =~ ^/opt/hermes-voice/[0-9a-f]{12}-py[0-9.]+-[0-9a-f]{16}$ ]] || RELEASE=$OPT/not-installed
+fi
 MARKER=$RELEASE.complete   # root-owned, in root-only $OPT, written only after the smoke test passed
 
 account_ok() {  # the account exists and has no group, shell, password or sudo
@@ -143,7 +199,7 @@ check_clients() {
 }
 
 serve_check() {  # prints problems with $WEB_PORT: foreign handlers, Funnel, and (with "full") missing mounts
-  local st; st=$(tailscale serve status --json 2>/dev/null) || return 1
+  local st; st=$(timeout 10 tailscale serve status --json 2>/dev/null) || return 1
   printf '%s' "$st" | MODE=${1:-} WEB_PORT=$WEB_PORT WEB=$WEB TS_IP=$TS_IP PORT=$PORT GW=$GATEWAY_PORT HOSTPORT="$TS_DNS:$WEB_PORT" python3 -I -c '
 import json, os, sys
 raw = sys.stdin.read().strip()
@@ -220,10 +276,13 @@ fi
 
 if [ "$ACTION" = remove ]; then
   # Stops the agent at once. Keys, data and the account stay until the owner deletes them (README).
-  if other=$(serve_check) && [ -z "$other" ]; then serve_off
-  else echo "NOTE: tailscale serve port $WEB_PORT holds other entries (${other:-status unreadable}); left as is: tailscale serve status"; fi
   systemctl disable --now "$UNIT" "$GUARD" 2>/dev/null || true
   ! systemctl is-active --quiet "$UNIT" || die "$UNIT still active"
+  # Then the phone page, best effort: needs Tailscale up; never blocks the stop above.
+  if [ -z "$TS_IP" ] || ! command -v python3 >/dev/null; then
+    echo "NOTE: Tailscale or python3 unavailable; turn the page off later: tailscale serve --https=$WEB_PORT off"
+  elif other=$(serve_check) && [ -z "$other" ]; then serve_off
+  else echo "NOTE: tailscale serve port $WEB_PORT holds other entries (${other:-status unreadable}); left as is: tailscale serve status"; fi
   nft delete table inet $TABLE 2>/dev/null || true
   nft delete table inet ${TABLE}_in 2>/dev/null || true
   rm -f "$UNIT_FILE" "$GUARD_FILE"; systemctl daemon-reload
@@ -251,7 +310,10 @@ verify() {
   want User "$ACCT"; want MemoryMax "$(numfmt --from=iec "$MEM_MAX")"; want MemorySwapMax 0
   want NoNewPrivileges yes; want PrivateDevices yes; want ProtectHome yes; want ProtectSystem strict
   [ -n "$(systemctl show -p IPAddressDeny --value "$UNIT")" ] || { echo "FAIL: IPAddressDeny not applied"; fail=1; }
-  [ -z "$(systemctl show -p DropInPaths --value "$UNIT")" ] || { echo "FAIL: $UNIT has drop-ins"; fail=1; }
+  local u
+  for u in "$UNIT" "$GUARD"; do
+    [ -z "$(systemctl show -p DropInPaths --value "$u")" ] || { echo "FAIL: $u has drop-ins"; fail=1; }
+  done
   systemctl is-active --quiet "$GUARD" || { echo "FAIL: $GUARD not active"; fail=1; }
   want BindsTo "$GUARD.service"
   # Nothing of the account runs outside the unit.
@@ -325,7 +387,7 @@ verify() {
   # The config the agent sees is the read-only root copy.
   setpriv --reuid="$uidn" --regid="$(id -g "$ACCT")" --clear-groups -- test -w "$ETC/config.yaml" && { echo "FAIL: config writable by $ACCT"; fail=1; }
   [ "$fail" = 0 ] || return 1
-  echo "verify OK: $UNIT on $TS_IP:$PORT, egress gateway only, toolsets: memory"
+  echo "verify OK: $UNIT on $TS_IP:$PORT, egress gateway only, toolsets: memory (installed release $(basename "$RELEASE"))"
 }
 
 verify_web() {  # the phone page: our serve config on $WEB_PORT and the root-owned page
@@ -372,7 +434,7 @@ check_clients
 preflight
 exec 8>/run/lock/hermes-voice-install.lock
 flock -n 8 || die "another install is running"
-trap 'echo "aborting: stopping $UNIT"; serve_off; systemctl disable --now "$UNIT" "$GUARD" 2>/dev/null || true' EXIT
+trap 'echo "aborting: stopping $UNIT"; serve_off; systemctl disable --now "$UNIT" "$GUARD" 2>/dev/null || true; rm -rf "${STAGE:-/nonexistent}"' EXIT
 systemctl disable --now "$UNIT" "$GUARD" 2>/dev/null || true
 
 echo "== 1. Accounts"
@@ -498,15 +560,15 @@ if [ ! -f "$SECRETS" ]; then
     # The live tree sits under /home/magnus (0750), which gille-gateway reaches only the way
     # home-gateway.service does: ProtectHome=tmpfs plus a read-only bind of the tree. --pipe keeps
     # the key on stdout and out of the journal. The live data directory is also bound over ./data
-    # as in the unit, so the keystore is the live one whatever gateway.env sets EVAL_DB_PATH to.
+    # as in the unit, and EVAL_DB_PATH is set by env(1) after systemd applied gateway.env (an
+    # EnvironmentFile would override -E), so the keystore is the live one.
     systemd-run --wait --pipe --collect --quiet --uid=gille-gateway --gid=gille-gateway \
       -p ProtectHome=tmpfs -p BindReadOnlyPaths="$LIVE_TREE" -p WorkingDirectory="$LIVE_TREE" \
       -p BindPaths="$(dirname "$LIVE_DB"):$LIVE_TREE/data" \
       -p NoNewPrivileges=yes -p PrivateTmp=yes -p ProtectSystem=strict -p ReadWritePaths="$(dirname "$LIVE_DB")" \
       -p EnvironmentFile=-/etc/gille-inference/gateway/gateway.env -p UMask=0077 -p PrivateNetwork=yes \
       -p PrivateDevices=yes -p CapabilityBoundingSet= -p RestrictSUIDSGID=yes \
-      -E EVAL_DB_PATH="$LIVE_DB" -E HOME=/tmp \
-      "$LIVE_TREE/node_modules/.bin/tsx" src/homeserver/cli.ts \
+      /usr/bin/env EVAL_DB_PATH="$LIVE_DB" HOME=/tmp "$LIVE_TREE/node_modules/.bin/tsx" src/homeserver/cli.ts \
         keys mint --alias "$1" --tier guest --scope inference --models "$2" --ttl "$KEY_TTL" \
       | grep -Eo '^ *hs_guest_[A-Za-z0-9_-]{43} *$' | tr -d ' '
   }
@@ -724,6 +786,10 @@ UNIT
 chmod 0644 "$UNIT_FILE"
 chmod 0644 "$GUARD_FILE"
 systemctl daemon-reload
+# No drop-in may change either unit (sandbox, ExecStartPre, BindsTo) before it first starts.
+for u in "$UNIT" "$GUARD"; do
+  [ -z "$(systemctl show -p DropInPaths --value "$u")" ] || die "$u has drop-ins: $(systemctl show -p DropInPaths --value "$u")"
+done
 systemctl start "$UNIT"
 for _ in $(seq 1 30); do
   curl -s -o /dev/null --max-time 2 "http://$TS_IP:$PORT/v1/models" && break; sleep 2
@@ -742,7 +808,7 @@ verify_web || die "phone page verification failed"
 stale=$(serve_check stale || true)
 [ -z "$stale" ] || echo "NOTE: old serve entries from before a rename (harmless, unreachable name): $stale. Clear with tailscale serve get-config/set-config if wanted."
 systemctl enable "$UNIT"
-trap - EXIT
+trap 'rm -rf "${STAGE:-/nonexistent}"' EXIT
 echo "== Done. Hermes API server: http://$TS_IP:$PORT/v1 (direct clients: ${CLIENT_IPS:-none})."
 echo "   Phone page: $WEB_ORIGIN/  (tailnet only)"
-echo "   Pair the phone: sudo bash $0 pair   (QR code; owner's tailnet login: $OWNER_LOGIN)"
+echo "   Pair the phone: sudo bash /root/hermes-voice-install.sh pair   (QR code; owner's tailnet login: $OWNER_LOGIN)"
