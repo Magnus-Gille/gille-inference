@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 
 // Static contract checks for deploy/claude-op/harden.sh (INFER-540). The script needs root on the
@@ -244,6 +246,44 @@ describe("claude-op project-rc.sh", () => {
     expect(p).toContain(".ssh/authorized_keys");
     expect(unit).toContain("NoNewPrivileges=yes");
     expect(unit).not.toContain("ProcSubset=pid");
+  });
+
+  it("keeps the large cap while the running m5-jobd predates policy.json (INFER-624)", () => {
+    const start = p.indexOf("queue_route() {");
+    const dir = mkdtempSync(join(tmpdir(), "prc-"));
+    const policy = join(dir, "policy.json");
+    const fn = p.slice(start, p.indexOf("\n}\n", start) + 3).replaceAll("/etc/m5-jobs/policy.json", policy);
+    expect(fn).toContain(policy);
+    const write = (exe: string) =>
+      writeFileSync(policy, JSON.stringify({ projects: { dronelab: { account: "claude-dronelab", commands: { e: { exe } } } } }));
+    // Stubs: host checks pass; the real python check reads the temp policy (no GNU date needed).
+    const stubs = [
+      'systemctl() { case "$*" in *is-active*) return 0;; *ExecMainStartTimestamp*) [ "$STARTED" = FAIL ] && return 1; echo "$STARTED";; esac; }',
+      'sudo() { [ "$1" = -u ] && shift 2; case "$1" in /usr/bin/python3) shift; python3 "$@";; stat) echo 0;; *) return 0;; esac; }',
+    ].join("\n");
+    const run = (started: string) => {
+      try {
+        execFileSync("bash", ["-c", `${stubs}\n${fn}\nqueue_route dronelab claude-dronelab /x`], {
+          env: { PATH: process.env.PATH, STARTED: started },
+          stdio: "ignore",
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    try {
+      write("/x");
+      expect(run("Thu 2099-01-01 00:00:00.000000 UTC")).toBe(true); // daemon started after the policy
+      expect(run("Sat 2000-01-01 00:00:00.000000 UTC")).toBe(false); // policy changed after the start
+      expect(run("")).toBe(false); // start unknown: never today's midnight
+      expect(run("FAIL")).toBe(false);
+      expect(run("garbage")).toBe(false);
+      write("/other");
+      expect(run("Thu 2099-01-01 00:00:00.000000 UTC")).toBe(false); // command not in the policy
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("gives interactive units 6G and lets the guard spare the project's own queued jobs (INFER-604)", () => {
