@@ -74,9 +74,11 @@ SHA=<accepted-full-sha>
 # GitHub serves fork commits by SHA too, so first prove the SHA is on main (main is "ahead" of or
 # "identical" to it); only then fetch the installer.
 sudo rm -f /root/hermes-voice-install.sh
-curl -fsS "https://api.github.com/repos/Magnus-Gille/gille-inference/compare/$SHA...main" \
+[[ $SHA =~ ^[0-9a-f]{40}$ ]] \
+  && curl -fsS "https://api.github.com/repos/Magnus-Gille/gille-inference/compare/$SHA...main" \
   | grep -Eq '^  "status": "(ahead|identical)",$' \
-  && sudo curl -fsSLo /root/hermes-voice-install.sh "https://raw.githubusercontent.com/Magnus-Gille/gille-inference/$SHA/deploy/hermes-voice/install.sh" \
+  && sudo curl -fsSLo /root/hermes-voice-install.sh.tmp "https://raw.githubusercontent.com/Magnus-Gille/gille-inference/$SHA/deploy/hermes-voice/install.sh" \
+  && sudo mv /root/hermes-voice-install.sh.tmp /root/hermes-voice-install.sh \
   || echo "STOP: $SHA is not on main (or the download failed); do not continue"
 sudo bash /root/hermes-voice-install.sh plan "$SHA"      # read-only preflight (the staged copy checks main again)
 sudo bash /root/hermes-voice-install.sh install "$SHA"
