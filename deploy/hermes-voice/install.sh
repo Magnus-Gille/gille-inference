@@ -287,7 +287,9 @@ verify() {
   for p in /etc/gille-inference/gateway /var/lib/gille-inference/gateway; do
     [ -e "$p" ] || { echo "FAIL: expected protected path $p is missing"; fail=1; }
   done
-  paths+=(/etc/claude-op /var/lib/m5-observe /home/magnus /home/claude-op "$SECRETS" "$ETC/handover")
+  # /etc/claude-op is world-readable by design (project-rc.sh: root-owned binary copies the project
+  # accounts execute, policy, nft rules, hashes; no secrets) and is hidden inside the unit.
+  paths+=(/var/lib/m5-observe /home/magnus /home/claude-op "$SECRETS" "$ETC/handover")
   for p in "${paths[@]}"; do
     [ -e "$p" ] || continue
     if as_acct test -r "$p"; then echo "FAIL: $ACCT can read $p"; fail=1; fi
