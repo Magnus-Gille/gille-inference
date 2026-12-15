@@ -99,7 +99,7 @@ no_symlinks() {  # every existing path component must be a real directory, not a
 precheck() {
   local v
   v=$(systemctl --version | awk 'NR==1 {print $2}')
-  [[ $v =~ ^[0-9]+$ ]] && [ "$v" -ge 254 ] || die "systemd $v is too old (need >= 254 for systemd-run --expand-environment=no)"
+  [[ $v =~ ^[0-9]+$ ]] && [ "$v" -ge 257 ] || die "systemd $v is too old (need >= 257: PrivatePIDs= for every job, and systemd-run --expand-environment=no)"
   /usr/bin/python3 -I "$STAGE/m5-jobd.py" --policy "$STAGE/policy.json" --check-policy >/dev/null || die "the commit's policy.json is invalid"
   if [ -e "$ETC/policy.json" ]; then
     /usr/bin/python3 -I "$STAGE/m5-jobd.py" --policy "$ETC/policy.json" --check-policy || die "existing $ETC/policy.json is invalid; fix it first"
