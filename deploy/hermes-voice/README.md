@@ -13,11 +13,11 @@ narrow, capped sandbox and a scoped guest key, never a general account on the bo
 | Unit | `hermes-voice.service`: `hermes gateway run` through `launch.py`, with **only** the OpenAI-compatible API server enabled, narrowed to `POST /v1/chat/completions`, `GET /v1/models`, `GET /v1/toolsets` and health. Every other upstream route (`/v1/runs`, `/api/jobs`, sessions, responses, artifacts, browser control, `/p/<profile>/` ingress) is a 404; per-request provider/model choices are ignored; `$HERMES_HOME/.env` is an empty read-only file and `hooks/`, `profiles/`, `plugins/`, `skills/` are empty read-only mounts, so a write to the state cannot add code or config |
 | Listener | `<tailnet-ip>:8642`, Bearer `API_SERVER_KEY`; new connections only from `CLIENT_IPS` and the M5's own tailnet address (cgroup BPF + `socket cgroupv2` nft rule). The latter covers local accounts on the M5 (they still need the key) and the phone page's proxy, whose requests `launch.py` admits only when tailscaled names the owner's tailnet login as sender (`HERMES_VOICE_OWNER_LOGIN`, default: the tailnet user the M5 belongs to). Tagged nodes and other tailnet users get 403 even with the key |
 | Egress | only `<tailnet-ip>:8080` (the gateway): `IPAddressDeny=any` with the tailnet IP and the clients allowed, plus a UID nftables rule that admits only replies and new TCP to the gateway port. Both are proven before every start (`/etc/hermes-voice/check.sh`); the BPF probe must fail with EPERM. `hermes-voice-guard.service` kills the unit within a second if an nftables flush removes its rules; the restart reloads and re-proves them. In that second, and while the guard itself restarts, the cgroup BPF filter still limits traffic to the tailnet IP and the clients |
-| Phone page (INFER-617) | `https://<M5 MagicDNS name>:8444/`, served by `tailscale serve` (tailnet only, Tailscale HTTPS certificate, so Safari allows the microphone). `/` is the root-owned static page `/etc/hermes-voice/web/index.html`; `/hermes/*` proxies to `<tailnet-ip>:8642/v1/*`, `/stt` to the gateway's `/v1/audio/transcriptions`. Port 8444 is one Funnel cannot publish, and `install`/`verify` also fail on any Funnel entry for it. tailscaled intercepts serve ports before the kernel, so the host guard needs no new port, and its proxy connects from the M5's own tailnet address. Hermes accepts browser requests only from this origin (`API_SERVER_CORS_ORIGINS`) |
+| Phone page (INFER-617) | `https://<M5 MagicDNS name>:8446/`, served by `tailscale serve` (tailnet only, Tailscale HTTPS certificate, so Safari allows the microphone). `/` is the root-owned static page `/etc/hermes-voice/web/index.html`; `/hermes/*` proxies to `<tailnet-ip>:8642/v1/*`, `/stt` to the gateway's `/v1/audio/transcriptions`. Port 8446 is one Funnel cannot publish, and `install`/`verify` also fail on any Funnel entry for it. tailscaled intercepts serve ports before the kernel, so the host guard needs no new port, and its proxy connects from the M5's own tailnet address. Hermes accepts browser requests only from this origin (`API_SERVER_CORS_ORIGINS`) |
 | Gateway key | guest, `scope=inference`, models `qwen4-35b-a3b,whisper-1`, 90 days. Guest traffic is content-blind (no owner content log) |
 | Tools | `toolsets: []`, API-server toolset `[memory]`; terminal, file, code execution, browser, web, delegation, cron, skills, MCP disabled. `/etc/hermes-voice/config.yaml` is root-owned and bind-mounted read-only over `$HERMES_HOME/config.yaml` |
 | Disk | 2 GiB ext4 image `/var/lib/hermes-voice.img` mounted `nosuid,nodev,noexec` at `/var/lib/hermes-voice`; the agent's only persistent writable path (`ProtectSystem=strict`, `ProtectHome=yes`). `/tmp` (256 MiB), `/var/tmp` (64 MiB) and a private `/dev/shm` (64 MiB, `PrivateIPC`) are RAM-backed and counted in the memory cap. Host UNIX sockets that could carry traffic out (systemd-resolved, D-Bus, snapd, tailscaled) are hidden. Abstract-namespace UNIX sockets cannot be hidden without a private network namespace; none on the M5 is known to carry traffic out. `/var/lib`, `/opt`, `/srv`, `/mnt` and `/media` are empty in the unit except the release (read-only) and the state |
-| Code | Hermes `f97608f` (tag `v2026.9.24`) on its own pinned CPython 3.13.18 (python-build-standalone `20261211`, x86_64 only, SHA-256 pinned; Hermes needs 3.11–3.13 and the M5's Ubuntu 26.04 ships only 3.14), dependencies hash-locked from upstream `uv.lock` (`requirements/`), editable install of a root-owned source tree under `/opt/hermes-voice/<commit>-py<version>-<tag>` (upstream refuses wheel builds). Built by the separate locked account `hermes-voice-build` with network, then owned by root |
+| Code | Hermes `f97608f` (tag `v2026.9.24`) on its own pinned CPython 3.13.18 (python-build-standalone `20261211`, x86_64 only, SHA-256 pinned; Hermes needs 3.11–3.13 and the M5's Ubuntu 26.04 ships only 3.14), dependencies hash-locked from upstream `uv.lock` (`requirements/`), editable install of a root-owned source tree under `/opt/hermes-voice/<commit>-py<version>-<build id>` (the build id hashes every pin, so a changed pin builds a new release) (upstream refuses wheel builds). Built by the separate locked account `hermes-voice-build` with network, then owned by root |
 | TTS | Piper 1.8.0 (CPU) with `sv-se-nst-medium` (CC0, KBLab/NST), pinned by SHA-256; `tts.provider: piper`. `edge-tts` is not installed, so nothing goes to Microsoft's cloud. With the chat-only surface nothing on the server speaks to the client yet: the client runs Piper itself (below) |
 | Caps | `MemoryHigh=3G`, `MemoryMax=4G`, no swap, `CPUQuota=400%`, `TasksMax=256`, `OOMScoreAdjust=800` |
 
@@ -50,7 +50,7 @@ follow-up ticket, not the dashboard.
 ## The phone page (INFER-617)
 
 `web/index.html` is the push-to-talk voice page for the owner's phone (derived from the gateway's
-`/voice` page). Pairing is a one-time link, `https://<M5>:8444/#k=<HERMES_API_KEY>.<GATEWAY_STT_KEY>`,
+`/voice` page). Pairing is a one-time link, `https://<M5>:8446/#k=<HERMES_API_KEY>.<GATEWAY_STT_KEY>`,
 written by `install` to the handover file as `PHONE_PAIR_URL`. `sudo bash deploy/hermes-voice/install.sh pair`
 shows it as a QR code in the terminal (needs `qrencode`) for the phone's camera, so the keys never
 pass through a clipboard, chat or notes app. A URL fragment is never sent to a
@@ -73,7 +73,7 @@ sudo bash deploy/hermes-voice/install.sh pair               # QR code: scan with
 ```
 
 Tailnet HTTPS certificates must be on (Tailscale admin console, DNS, HTTPS Certificates); `plan`
-warns and `install` stops if they are off. Port 8444 of `tailscale serve` must be free or already
+warns and `install` stops if they are off. Port 8446 of `tailscale serve` must be free or already
 this page's; `install` never overwrites another config there.
 
 Direct API clients (a future gille-voice client on another device) are optional: first
@@ -97,7 +97,7 @@ both (`keys revoke --alias …`), delete the two files, re-run `install`.
 ## Remove
 
 `sudo bash deploy/hermes-voice/install.sh remove` turns off the phone page (`tailscale serve
---https=8444 off`, only when port 8444 holds nothing else), stops and disables the unit and its
+--https=8446 off`, only when port 8446 holds nothing else), stops and disables the unit and its
 guard and drops its nft tables. Then revoke both keys. Data, image, release and accounts stay until the owner deletes them:
 `systemctl disable --now "$(systemd-escape -p --suffix=mount /var/lib/hermes-voice)"; rm /var/lib/hermes-voice.img; rm -rf
 /opt/hermes-voice /etc/hermes-voice; userdel hermes-voice; userdel hermes-voice-build`, and the

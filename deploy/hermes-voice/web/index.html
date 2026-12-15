@@ -10,7 +10,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-RlGP972433c+kD9t/UQB5qQQih8YSaNXUmjbNdK+MP8=' 'sha256-EfQ3zB1213zebx3Xg/UxwHSW8MEreMCpxNVIfiR9/J8='; style-src 'unsafe-inline'; connect-src 'self'; media-src 'self' blob:; base-uri 'none'; form-action 'none'" />
 <!--
   INFER-617: gille-voice's phone page for Hermes Agent (INFER-613), served by `tailscale serve` on
-  the M5 at https://<m5>.<tailnet>.ts.net:8444/ (tailnet only). Derived from src/homeserver/voice.html.
+  the M5 at https://<m5>.<tailnet>.ts.net:8446/ (tailnet only). Derived from src/homeserver/voice.html.
   Same origin, no CORS:
     speech → POST /stt   (gateway /v1/audio/transcriptions, whisper-1, sv, the client key)
     text   → POST /hermes/chat/completions (Hermes, streamed; X-Hermes-Session-Id keeps the
