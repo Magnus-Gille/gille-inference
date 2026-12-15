@@ -157,7 +157,7 @@ The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` 
     `LoadCredential`. The file holds only `RATATOSKR_SEND_API_KEY`, `RATATOSKR_OWNER_CHAT_ID` and
     optionally `M5_OBSERVE_NOTIFY_URL` (default `http://huginmunin:3034/api/send`, set by hand only).
   - When the file is absent, `install` copies just those lines from `NOTIFY_ENV_FROM`. The default
-    source is the gateway's `/home/magnus/home-server-eval/.env`.
+    source is the gateway's system-service env file `/etc/gille-inference/gateway/gateway.env`.
   - The copy happens before anything is stopped. If the lines are missing, `install` changes
     nothing.
 - **Failures:** a notifier failure after the observer's files are replaced (account, credential

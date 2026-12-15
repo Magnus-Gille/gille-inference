@@ -23,7 +23,7 @@
 #   /etc/systemd/system/m5-observe-notify.{service,timer}, account m5-notify (no capabilities)
 #   /etc/m5-observe/notify.env                 root 0600: only RATATOSKR_SEND_API_KEY,
 #                                              RATATOSKR_OWNER_CHAT_ID copied from
-#                                              NOTIFY_ENV_FROM (default the gateway's .env) when absent
+#                                              NOTIFY_ENV_FROM (default the gateway env file) when absent
 #   /var/lib/m5-observe/                       snapshot.json, snapshot.txt, history.jsonl,
 #                                              alerts.jsonl; 0750 m5-observe, read-only ACL per reader
 # Readers (READERS, default "claude-op gille-gateway magnus") get read access through a POSIX ACL,
@@ -35,7 +35,7 @@ SELF=$(readlink -f "${BASH_SOURCE[0]}")
 SVC_USER=m5-observe
 NOTIFY_USER=m5-notify
 READERS="${READERS:-claude-op gille-gateway magnus} $NOTIFY_USER"
-NOTIFY_ENV_FROM=${NOTIFY_ENV_FROM:-/home/magnus/home-server-eval/.env}
+NOTIFY_ENV_FROM=${NOTIFY_ENV_FROM:-/etc/gille-inference/gateway/gateway.env}
 NOTIFY_STATE=/var/lib/m5-observe-notify
 LIBEXEC=/usr/local/libexec/m5-observe
 ETC=/etc/m5-observe
