@@ -19,7 +19,7 @@
 # (cgroup BPF address filter plus a UID nftables rule, both checked before every start); a guest
 # gateway key that reaches only qwen4-35b-a3b and whisper-1, and a second guest key for the client
 # that reaches only whisper-1; a phone page (INFER-617) served by tailscaled over tailnet HTTPS on
-# port 8444 (owner's tailnet login only) that proxies /hermes to the API server and /stt to the gateway's transcription route.
+# port 8446 (owner's tailnet login only) that proxies /hermes to the API server and /stt to the gateway's transcription route.
 # Touches no GPU, model, backend or gateway code.
 #
 # Direct clients only (CLIENT_IPS): the host guard (INFER-595) must allow the port first:
@@ -56,15 +56,13 @@ ETC=/etc/hermes-voice
 SECRETS=$ETC/secrets.env
 HANDOVER=$ETC/handover/client.env
 OPT=/opt/hermes-voice
-RELEASE=$OPT/$HERMES_COMMIT-py$PY_FULL-$PBS_TAG   # a new Hermes or Python pin builds a new release
-MARKER=$RELEASE.complete
 STATE=/var/lib/hermes-voice
 HOME_DIR=$STATE/home
 IMAGE=/var/lib/hermes-voice.img
 IMAGE_SIZE=2G
 TABLE=hermes_voice
 PORT=8642
-WEB_PORT=8444     # phone page (INFER-617): tailscale serve on the tailnet; Funnel cannot publish 8444
+WEB_PORT=8446     # phone page (INFER-617): tailscale serve on the tailnet; Funnel cannot publish 8446
 WEB=$ETC/web
 GATEWAY_PORT=${GATEWAY_PORT:-8080}
 BACKEND_PORT=${BACKEND_PORT:-8091}
@@ -114,6 +112,12 @@ case $ARCH in
 esac
 PY_URL=https://github.com/astral-sh/python-build-standalone/releases/download/$PBS_TAG/cpython-$PY_FULL+$PBS_TAG-$ARCH-unknown-linux-gnu-install_only_stripped.tar.gz
 PYV="$PY_FULL (pinned build $PBS_TAG, bundled in the release)"
+# The release path names every build input (Hermes commit, Python build, lock files, voice), so a
+# changed pin builds a new release instead of reusing an old one.
+BUILD_ID=$( { printf '%s\n' "$HERMES_COMMIT" "$PY_URL" "$PY_SHA256" "$VOICE_URL" "$VOICE_TGZ_SHA256" "$VOICE_ONNX_SHA256" "$VOICE_JSON_SHA256"
+              cat "$HERE"/requirements/{hermes,piper,build}.txt; } | sha256sum | cut -c1-16)
+RELEASE=$OPT/${HERMES_COMMIT:0:12}-py$PY_FULL-$BUILD_ID
+MARKER=$RELEASE.complete   # root-owned, in root-only $OPT, written only after the smoke test passed
 
 account_ok() {  # the account exists and has no group, shell, password or sudo
   id "$ACCT" >/dev/null 2>&1 || return 1
@@ -256,7 +260,10 @@ verify() {
       || { ! test -e "/proc/$pid" || { echo "FAIL: pid $pid of $ACCT outside $UNIT"; fail=1; }; }
   done
   # The installed tree is root-owned and not writable by the account.
-  [ -z "$(find "$RELEASE" ! -type l \( ! -user root -o -perm -o+w -o -perm -g+w \) -print -quit)" ] \
+  [ -f "$MARKER" ] && [ -x "$RELEASE/venv/bin/python" ] || { echo "FAIL: release $RELEASE missing or incomplete"; fail=1; }
+  [[ "$(systemctl show -p ExecStart --value "$UNIT")" == *"path=$RELEASE/venv/bin/python "* ]] \
+    || { echo "FAIL: $UNIT does not run $RELEASE"; fail=1; }
+  [ -d "$RELEASE" ] && [ -z "$(find "$RELEASE" ! -type l \( ! -user root -o -perm -o+w -o -perm -g+w \) -print -quit)" ] \
     || { echo "FAIL: $RELEASE has files not owned by root or group/other-writable"; fail=1; }
   # File boundary as the account (DAC, outside the unit's extra masks).
   local p
@@ -409,9 +416,9 @@ install -d -o "$ACCT" -g "$ACCT" -m 0700 "$HOME_DIR"
 echo "state OK ($(df -h --output=size "$STATE" | tail -n1 | tr -d ' '))"
 
 echo "== 3. Build Hermes $HERMES_COMMIT (as $BUILD_ACCT, then owned by root)"
-if [ ! -x "$RELEASE/venv/bin/hermes" ]; then
-  # Built at its final path (venvs are not relocatable) while the unit is stopped; .complete marks
-  # a finished build (root-owned, outside the tree), and a tree without it is deleted and rebuilt.
+if [ ! -f "$MARKER" ] || [ -L "$MARKER" ]; then
+  # Built at its final path (venvs are not relocatable) while the unit is stopped. A tree without
+  # its .complete marker (an interrupted or failed earlier run) is deleted and rebuilt.
   rm -rf "$RELEASE"; rm -f "$MARKER"
   install -d -m 0755 "$OPT"
   install -d -o "$BUILD_ACCT" -g "$BUILD_ACCT" -m 0755 "$RELEASE"
@@ -445,15 +452,14 @@ if [ ! -x "$RELEASE/venv/bin/hermes" ]; then
       printf "%s  voices/sv-se-nst-medium.onnx\n%s  voices/sv-se-nst-medium.onnx.json\n" "$6" "$7" | sha256sum -c --quiet
     ' "$RELEASE" "$HERMES_REPO" "$HERMES_COMMIT" "$PY_URL" "$VOICE_URL" "$VOICE_TGZ_SHA256" "$VOICE_ONNX_SHA256" "$VOICE_JSON_SHA256" "$PY_SHA256" \
     || { rm -rf "$RELEASE"; die "build failed"; }
-  : > "$MARKER"   # root-owned, in root-only $OPT, outside the tree the build account wrote
 fi
-[ -f "$MARKER" ] && [ ! -L "$MARKER" ] || { rm -rf "$RELEASE"; die "incomplete release removed; run install again"; }
 # Always (an interrupted earlier run may have stopped between build and chown).
 chown -R root:root "$RELEASE"; chmod -R go-w "$RELEASE"
 # Upstream code never runs as root: the smoke test runs as nobody, without network.
 systemd-run --wait --pipe --collect --quiet --uid=65534 --gid=65534 -p IPAddressDeny=any -p ProtectSystem=strict \
   -p PrivateTmp=yes -E HOME=/nonexistent "$RELEASE/venv/bin/python" -I -c 'import piper, aiohttp, gateway.platforms.api_server' \
-  || die "release incomplete"
+  || { rm -rf "$RELEASE"; rm -f "$MARKER"; die "release smoke test failed; removed, run install again"; }
+[ -f "$MARKER" ] || : > "$MARKER"
 echo "release OK ($RELEASE)"
 
 echo "== 4. Config and keys"

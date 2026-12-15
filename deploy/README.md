@@ -884,7 +884,7 @@ Owner apply (private operator change; back up the live drop-in first):
 `hermes-voice.service`: Hermes's API server only, on `<tailnet-ip>:8642` for listed client addresses,
 egress only to the gateway, a guest key limited to `qwen4-35b-a3b` and `whisper-1`, a 2 GiB state
 image and Piper with a Swedish voice. A phone page (INFER-617) is served by `tailscale serve` on
-tailnet HTTPS port 8444 (owner's tailnet login only) and needs no host-guard port; direct API clients (`CLIENT_IPS`) need
+tailnet HTTPS port 8446 (owner's tailnet login only) and needs no host-guard port; direct API clients (`CLIENT_IPS`) need
 `ALLOW_TCP="22 8080 8642"` in the host guard below.
 Runbook, threat model and owner steps: [`deploy/hermes-voice/README.md`](hermes-voice/README.md).
 
