@@ -80,7 +80,8 @@ claim by maturity. `docs/migration-go-no-go-verdict.md` holds the measured stead
 - **On the M5, agent sessions run only inside a supervised, hardened unit.** That holds for any
   harness (Claude Code, Codex, pi) and any account: never under another account (`sudo -i -u …`),
   never a hand-started `claude remote-control`. On the M5, never use `bypassPermissions`/auto
-  modes or relax host-wide managed settings.
+  modes or relax host-wide managed settings (the only per-unit exception, a reviewed project
+  allowlist with an owner decision, is defined in ADR-010).
 - **No backend traffic around the gateway.** The sole exception is this repo's reviewed operator
   tooling under its runbook: production mutations such as roster changes only on the owner's
   explicit confirmation (never via an evaluation envelope), evaluation only by the owner or inside

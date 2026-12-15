@@ -110,7 +110,7 @@ deny rules are defence in depth, as before, and the OS boundary, egress and caps
 boundary. In particular the account's Claude login (`~/.claude/.credentials.json`) and its deploy
 key are readable by every tool process under the same UID, and public egress stays open: a
 successful prompt injection could exfiltrate them. The `Read`/`Edit` denies do not cover shell I/O.
-This residual risk is the owner's decision (INFER-621); revoke paths: `claude auth logout` /
+The owner accepted this residual risk for `dronelab` on 2026-12-15 (INFER-621, ADR-010 exception); revoke paths: `claude auth logout` /
 claude.ai session revoke for the login, `gh repo deploy-key delete <id>` for the key.
 
 Pushing `main` is denied by pattern, and bare, forced, deleting, pruning and `git <opts> push`
