@@ -74,7 +74,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 
 die() { echo "ABORT: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null || die "$1 missing"; }
-for c in nft systemctl systemd-run setpriv setfacl getfacl tailscale python3 git curl sha256sum mkfs.ext4 ss findmnt flock numfmt sudo sshd fallocate pgrep; do need "$c"; done
+for c in nft nsenter systemctl systemd-run setpriv setfacl getfacl tailscale python3 git curl sha256sum mkfs.ext4 ss findmnt flock numfmt sudo sshd fallocate pgrep; do need "$c"; done
 
 TS_IP=$(tailscale ip -4 2>/dev/null | head -n1 || true)
 [[ $TS_IP =~ ^100\.([0-9]{1,3})\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || die "no Tailscale IPv4"
@@ -646,7 +646,10 @@ Environment=API_SERVER_CORS_ORIGINS=$WEB_ORIGIN
 # Requests proxied by tailscale serve must come from this tailnet login (launch.py).
 Environment=HERMES_VOICE_OWNER_LOGIN=$OWNER_LOGIN
 EnvironmentFile=$SECRETS
-ExecStartPre=+$ETC/check.sh
+# "+" drops User= and capability limits but (systemd 259) still runs in the unit's mount namespace,
+# where TemporaryFileSystem= hides the state mount; check.sh must see the host's mounts and files,
+# so it joins PID 1's mount namespace. It stays in this unit's cgroup, which the probes need.
+ExecStartPre=+$(command -v nsenter) --mount=/proc/1/ns/mnt -- $ETC/check.sh
 ExecStart=$RELEASE/venv/bin/python -I $ETC/launch.py
 ProtectSystem=strict
 ProtectHome=yes
