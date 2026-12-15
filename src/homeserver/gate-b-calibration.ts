@@ -116,9 +116,11 @@ export function rosterEvictsBeforeLoad(configText: string): boolean {
   // shows no `groups` key: a key-only roster snapshot, flow/JSON style, or a quoted key does not
   // prove one-model-at-a-time (INFER-624, agy r1).
   const text = configText.replace(/^\uFEFF/, "");
-  if (/^\s*[{[]/.test(text)) return false;
-  // A top-level merge key (`<<: *defaults`) or complex key (`? groups`) can add groups unseen.
-  if (/^(<<|\?)/m.test(text)) return false;
+  // Flow/JSON style (after leading comments), and top-level merge, complex, alias, tagged, anchored
+  // or directive/document lines can add a `groups` key this line scan cannot see.
+  if (/^[{[]/.test(text.replace(/^(\s*(#[^\n]*)?\n)*\s*/, ""))) return false;
+  if (/^(<<|\?|\*|!|&|%|---)/m.test(text)) return false;
+  if (/^"(?:[^"\\]|\\.)*\\(?:[^"\\]|\\.)*"\s*:/m.test(text)) return false; // escaped quoted key
   if (!/^models\s*:\s*(#.*)?$/m.test(text)) return false;
   return !/^["']?groups["']?\s*:/m.test(text);
 }
@@ -705,7 +707,7 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
         // An unbudgeted prior is judged by the largest drop this run measured for it (its
         // unbudgeted step runs first); without one it is not reloaded (Claude review r2).
         const measured = results.filter((r) => r.model === options.prior)
-          .map((r) => r.baselineUsableBytes - r.minUsableBytes);
+          .map((r) => Math.max(0, r.baselineUsableBytes - r.minUsableBytes));
         const peak = options.headroom.budgets.get(options.prior) ?? (measured.length > 0 ? Math.max(...measured) : null);
         if (peak === null) {
           throw new GateBAbort(`${options.prior} has no budget and no measurement from this run; it was not reloaded`, false);

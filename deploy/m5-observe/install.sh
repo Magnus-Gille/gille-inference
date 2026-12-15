@@ -398,8 +398,11 @@ case $cmd in
         NOTIFY_OK=0
       elif [ -d "$NOTIFY_STATE" ]; then
         if ! (cd / && runuser -u "$NOTIFY_USER" -- /usr/bin/python3 -I -c '
-import os, sys
-os.close(os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+import os, stat, sys
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+ok = stat.S_ISREG(os.fstat(fd).st_mode)
+os.close(fd)
+sys.exit(0 if ok else 1)
 ' "$NOTIFY_STATE/reinstalled"); then
           echo "WARNING: cannot mark $NOTIFY_STATE for a fresh delivery; the notifier stays off" >&2
           NOTIFY_OK=0

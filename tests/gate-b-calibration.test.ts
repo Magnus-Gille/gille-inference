@@ -541,7 +541,7 @@ describe("runGateB", () => {
     expect(host.calls.filter((c) => c.startsWith("warm"))).toEqual([]);
   });
 
-  it("does not reload an unbudgeted prior it never measured (Claude review r2)", async () => {
+  it("reloads an unbudgeted prior against the drop this run measured for it (Claude review r2)", async () => {
     const plan = buildGateBPlan({ roster: ["big", "p"], budgeted: new Set(["big"]), big: ["big"] });
     const host = fakeHost({}, ["p"]);
     const promise = runGateB(plan, host.deps, new AbortController().signal, {
@@ -554,6 +554,28 @@ describe("runGateB", () => {
     expect(host.calls[0]).toBe("unload");
     expect(out.aborted).toMatch(/cannot fit big now/);
     expect(host.calls).toContain("warm p");
+  });
+
+  it("does not reload an unbudgeted prior with no measurement; the window is held (Claude review r3)", async () => {
+    const plan = buildGateBPlan({ roster: ["big", "p"], budgeted: new Set(["big"]), big: ["big"] });
+    const host = fakeHost({ warmFails: { model: "p" } }, ["p"]);
+    const warm = host.deps.warm;
+    let first = true;
+    // The run stops at its first load (p's own unbudgeted step fails), so p is never measured.
+    host.deps.warm = async (model, s) => {
+      if (first) { first = false; return warm(model, s); }
+      return { ok: true, status: 200 };
+    };
+    const promise = runGateB(plan, host.deps, new AbortController().signal, {
+      ...opts("p"),
+      headroom: { requiredBytes: 10 * GIB, priorReclaimBytes: 0, budgets: new Map([["big", 20 * GIB]]) },
+    });
+    await vi.advanceTimersByTimeAsync(600_000);
+    const out = await promise;
+    expect(out.aborted).toMatch(/loading p failed/);
+    expect(host.calls.filter((c) => c === "warm p")).toHaveLength(1); // only the failed step, no reload
+    expect(out.recovery.error).toMatch(/no budget and no measurement/);
+    expect(out.safeToRelease).toBe(false);
   });
 
   it("budgets a pair as the larger model when the roster evicts first, crediting the first model's reclaim", async () => {
@@ -866,6 +888,10 @@ describe("pair budgets (INFER-624)", () => {
     expect(rosterEvictsBeforeLoad("\uFEFFmodels:\n  x: {}\ngroups: {}\n")).toBe(false);
     expect(rosterEvictsBeforeLoad('{"models": {"x": {}}}')).toBe(false);
     expect(rosterEvictsBeforeLoad("x-d: &d\n  groups: {}\n<<: *d\nmodels:\n  x: {}\n")).toBe(false);
+    expect(rosterEvictsBeforeLoad("x: &g groups\n*g :\n  g: {}\nmodels:\n  x: {}\n")).toBe(false);
+    expect(rosterEvictsBeforeLoad("!!str groups:\n  g: {}\nmodels:\n  x: {}\n")).toBe(false);
+    expect(rosterEvictsBeforeLoad('"gro\\u0075ps":\n  g: {}\nmodels:\n  x: {}\n')).toBe(false);
+    expect(rosterEvictsBeforeLoad("# c\n{ models: {x: {}}, groups: {} }\n")).toBe(false);
   });
 });
 
