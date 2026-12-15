@@ -66,8 +66,8 @@ the run), against usable memory plus that resident's declared reclaim. If it fal
 stops before its first step. Each step is also checked again right before its load, against the
 lower of the hold's median after the previous unload and a fresh reading, and a pair's partner is
 checked again after the first model loaded, so a dip later in the run stops it before a load that
-no longer fits. Recovery reloads the opening resident only if a fresh reading fits its budget plus
-the floor; otherwise it leaves it unloaded and the window is held for the owner (INFER-624). A
+no longer fits. Recovery reloads the opening resident only if a fresh reading fits its budget (or, for
+an unbudgeted resident, the largest drop this run measured for it) plus the floor; otherwise it leaves it unloaded and the window is held for the owner (INFER-624). A
 failed headroom reading, a new OOM kill or the floor at that reading is a safety stop. On a refusal before the first step the untouched residency and the usual final checks (residency, window,
 oom_kill, watch) then decide whether the window is released at once or held to its TTL. Why: the 2026-12-12 run started with 38.9 GiB usable
 (unsupervised processes outside llama-swap, INFER-614), measured three small models and then hit

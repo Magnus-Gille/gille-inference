@@ -117,6 +117,8 @@ export function rosterEvictsBeforeLoad(configText: string): boolean {
   // prove one-model-at-a-time (INFER-624, agy r1).
   const text = configText.replace(/^\uFEFF/, "");
   if (/^\s*[{[]/.test(text)) return false;
+  // A top-level merge key (`<<: *defaults`) or complex key (`? groups`) can add groups unseen.
+  if (/^(<<|\?)/m.test(text)) return false;
   if (!/^models\s*:\s*(#.*)?$/m.test(text)) return false;
   return !/^["']?groups["']?\s*:/m.test(text);
 }
@@ -700,7 +702,15 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
         // Never reload the prior into memory that no longer fits it, whatever stopped the run:
         // the window is then held for the owner (INFER-624, agy r1).
         const x = await within(deps.readSample(), Math.max(0, Math.min(2_000, remaining())), "a host sample");
-        const need = (options.headroom.budgets.get(options.prior) ?? 0) + GATE_B_LIMITS.minUsableBytes;
+        // An unbudgeted prior is judged by the largest drop this run measured for it (its
+        // unbudgeted step runs first); without one it is not reloaded (Claude review r2).
+        const measured = results.filter((r) => r.model === options.prior)
+          .map((r) => r.baselineUsableBytes - r.minUsableBytes);
+        const peak = options.headroom.budgets.get(options.prior) ?? (measured.length > 0 ? Math.max(...measured) : null);
+        if (peak === null) {
+          throw new GateBAbort(`${options.prior} has no budget and no measurement from this run; it was not reloaded`, false);
+        }
+        const need = peak + GATE_B_LIMITS.minUsableBytes;
         if (x.usableBytes < need) {
           throw new GateBAbort(`usable memory ${gib(x.usableBytes)} GiB cannot fit ${options.prior} (needs ${gib(need)} GiB); it was not reloaded`, false);
         }

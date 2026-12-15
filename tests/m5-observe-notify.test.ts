@@ -214,6 +214,29 @@ describe("m5-observe notifier", () => {
     expect(raised.size).toBe(30);
   }, 120_000);
 
+  it("a reinstall marker forces one proving message and keeps pending clears (Claude review r2)", async () => {
+    snapshot("2026-12-14T22:59:00Z", [LISTENER]);
+    await run();
+    expect(received).toHaveLength(1);
+    // Reinstall while the listener went away: the clear is still owed.
+    writeFileSync(join(state, "reinstalled"), "");
+    snapshot("2026-12-14T22:59:30Z", [SWAP]);
+    status = 500;
+    let r = await run();
+    expect(r.code).toBe(1);
+    expect(existsSync(join(state, "reinstalled"))).toBe(true); // not delivered: still owed
+    status = 200;
+    r = await run();
+    expect(r.code).toBe(0);
+    const text = received[received.length - 1].body.text as string;
+    expect(text).toContain("notifier reinstalled; 0 critical alert(s) open");
+    expect(text).toContain(`cleared: ${LISTENER.key}`);
+    expect(existsSync(join(state, "reinstalled"))).toBe(false);
+    const n = received.length;
+    await run();
+    expect(received).toHaveLength(n); // nothing more
+  });
+
   it("refuses to run without a usable credential", async () => {
     snapshot("2026-12-14T22:59:00Z", [LISTENER]);
     writeFileSync(join(cred, "ratatoskr"), "RATATOSKR_SEND_API_KEY=\n");

@@ -248,6 +248,8 @@ with os.fdopen(fd, "rb") as f: d = json.loads(f.read())
 sys.exit(0 if isinstance(d, dict) and isinstance(d.get("sent"), dict) else 1)
 ' "$NOTIFY_STATE/state.json") 2>/dev/null; then
     echo "the notifier has never delivered a message: journalctl -u m5-observe-notify"; fail=1
+  elif [ -e "$NOTIFY_STATE/reinstalled" ] || [ -L "$NOTIFY_STATE/reinstalled" ]; then
+    echo "the notifier has not delivered since the reinstall: journalctl -u m5-observe-notify"; fail=1
   fi
   [ "$(systemctl show -p Result --value m5-observe-notify.service)" = success ] \
     || echo "WARNING: last notify run failed (retried each minute): journalctl -u m5-observe-notify" >&2
@@ -386,16 +388,20 @@ case $cmd in
     # The sandboxed unit's first run always sends one message (also with nothing critical): it
     # proves the credential and the route. A failed send is retried each minute by the timer.
     if [ "$NOTIFY_OK" = 1 ]; then
-      # A reinstall must prove delivery again (new credential or route): drop the old state so
-      # the first run sends its "notifier started" message, and verify_notify sees a state file
-      # only if that message was accepted (INFER-624). Removed as the notifier account; rm does not
-      # follow the final link. Any failure here turns only the notifier off (exit 4 below).
+      # A reinstall must prove delivery again (new credential or route) without forgetting what
+      # was sent (pending "cleared" messages): a marker, created as the notifier account, makes the
+      # next run send "notifier reinstalled" and is removed only after that message was accepted;
+      # verify_notify requires it gone (INFER-624). A fresh install has no state and sends its
+      # "notifier started" message anyway. Any failure here turns only the notifier off (exit 4).
       if [ -L "$NOTIFY_STATE" ]; then
         echo "WARNING: $NOTIFY_STATE is a symlink; the notifier stays off" >&2
         NOTIFY_OK=0
       elif [ -d "$NOTIFY_STATE" ]; then
-        if ! (cd / && runuser -u "$NOTIFY_USER" -- rm -f -- "$NOTIFY_STATE/state.json"); then
-          echo "WARNING: cannot reset $NOTIFY_STATE/state.json for a fresh delivery; the notifier stays off" >&2
+        if ! (cd / && runuser -u "$NOTIFY_USER" -- /usr/bin/python3 -I -c '
+import os, sys
+os.close(os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+' "$NOTIFY_STATE/reinstalled"); then
+          echo "WARNING: cannot mark $NOTIFY_STATE for a fresh delivery; the notifier stays off" >&2
           NOTIFY_OK=0
         fi
       fi

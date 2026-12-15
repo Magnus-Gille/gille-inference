@@ -541,6 +541,39 @@ describe("runGateB", () => {
     expect(host.calls.filter((c) => c.startsWith("warm"))).toEqual([]);
   });
 
+  it("does not reload an unbudgeted prior it never measured (Claude review r2)", async () => {
+    const plan = buildGateBPlan({ roster: ["big", "p"], budgeted: new Set(["big"]), big: ["big"] });
+    const host = fakeHost({}, ["p"]);
+    const promise = runGateB(plan, host.deps, new AbortController().signal, {
+      ...opts("p"),
+      headroom: { requiredBytes: 10 * GIB, priorReclaimBytes: 0, budgets: new Map([["big", 95 * GIB]]) },
+    });
+    await vi.advanceTimersByTimeAsync(600_000);
+    const out = await promise;
+    // The unbudgeted "p" step runs first and measures p, so the reload is judged by that drop.
+    expect(host.calls[0]).toBe("unload");
+    expect(out.aborted).toMatch(/cannot fit big now/);
+    expect(host.calls).toContain("warm p");
+  });
+
+  it("budgets a pair as the larger model when the roster evicts first, crediting the first model's reclaim", async () => {
+    const plan = buildGateBPlan({ roster: ["x", "y"], budgeted: new Set(["x", "y"]), big: [], pairs: [["x", "y"]] });
+    const host = fakeHost({ settledBytes: 40 * GIB });
+    const promise = runGateB(plan, host.deps, new AbortController().signal, {
+      prior: null, recoveryDeadlineAt: 10 * 3600_000,
+      headroom: {
+        requiredBytes: 78 * GIB, priorReclaimBytes: 0, evictsBeforeLoad: true,
+        budgets: new Map([["x", 50 * GIB], ["y", 70 * GIB]]), reclaim: new Map([["x", 40 * GIB]]),
+      },
+    });
+    await vi.advanceTimersByTimeAsync(600_000);
+    const out = await promise;
+    // Sum would need 128 GiB and refuse; larger-of-two needs 78 GiB. After x settles, 60 GiB is
+    // usable, plus x's 40 GiB reclaim covers y's 78 GiB.
+    expect(out.aborted).toBeNull();
+    expect(host.calls).toContain("warm y");
+  });
+
   it("recovery respects the absolute deadline", async () => {
     const plan = buildGateBPlan({ roster: ["a", "p"], budgeted: new Set(["p"]), big: [] });
     const host = fakeHost({}, ["p"]);
@@ -832,6 +865,7 @@ describe("pair budgets (INFER-624)", () => {
     expect(rosterEvictsBeforeLoad('models:\n  x: {}\n"groups":\n  g: {}\n')).toBe(false);
     expect(rosterEvictsBeforeLoad("\uFEFFmodels:\n  x: {}\ngroups: {}\n")).toBe(false);
     expect(rosterEvictsBeforeLoad('{"models": {"x": {}}}')).toBe(false);
+    expect(rosterEvictsBeforeLoad("x-d: &d\n  groups: {}\n<<: *d\nmodels:\n  x: {}\n")).toBe(false);
   });
 });
 

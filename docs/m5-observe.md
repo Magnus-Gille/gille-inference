@@ -151,11 +151,13 @@ The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` 
   anything. Once the notifier has state, a missing or stale snapshot is itself pushed once as a
   critical `observer-stale` alert, so a dead observer is not silent.
 - **First run:** the first run (no state) always sends a message, even when nothing is critical,
-  so installing it proves the credential and the sandboxed route. `install` removes an existing
-  `state.json` first (as `m5-notify`; a symlinked state directory or a failed reset turns only the
-  notifier off, exit 4), so a reinstall must deliver again before the notifier verifies
-  (INFER-624); active criticals are then pushed once more. `verify` reads `state.json` as
-  `m5-notify` with `O_NOFOLLOW` and requires a regular file holding valid state.
+  so installing it proves the credential and the sandboxed route. On a reinstall `install` creates
+  a `reinstalled` marker in the state directory (as `m5-notify`, without following links); the next
+  run then sends "notifier reinstalled" together with any owed clears, and removes the marker only
+  after that message was accepted. The sent state survives, so no owed `cleared` is lost
+  (INFER-624). A symlinked state directory or a failed marker turns only the notifier off (exit 4).
+  `verify` reads `state.json` as `m5-notify` with `O_NOFOLLOW`, requires a regular file holding
+  valid state, and requires the marker to be gone.
 - **Content:** only the observer's own alert text: program, pid, user, unit, address and port. It
   never includes argv values or other content. A message has at most 10 lines and 3000 bytes.
 - **Delivery:** at least once. The state advances only after Ratatoskr accepts the message, so a

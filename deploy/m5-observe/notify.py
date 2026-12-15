@@ -43,6 +43,7 @@ MAX_TEXT = 3000         # bytes of message text, as the autonomy hook
 MAX_SENT_KEYS = 2000    # remembered sent alerts (for their "cleared" message)
 STALE_S = 300           # an older snapshot is not trusted for clears or raises
 STALE_KEY = "observer-stale"
+REINSTALL_MARKER = "reinstalled"  # see install.sh
 PREFIX = "M5[observe]"
 MORE_LINE = "…and %d more, sent next run (host_snapshot view=alerts)"
 SEND_ERRORS = (OSError, urllib.error.URLError, http.client.HTTPException, ValueError)
@@ -167,7 +168,7 @@ def load_snapshot(obs_dir, now):
     return gen, [a for a in alerts if isinstance(a, dict) and isinstance(a.get("key"), str)]
 
 
-def plan(alerts, gen, state, host=""):
+def plan(alerts, gen, state, host="", reinstalled=False):
     """(message lines, new state) from the snapshot's alerts and what was already sent.
 
     Only events that fit in this one message (MAX_LINES lines and MAX_TEXT bytes) change the
@@ -194,6 +195,10 @@ def plan(alerts, gen, state, host=""):
     if first:
         n = sum(1 for e in events if e[2])
         lines.append("notifier started; %d critical alert(s) now" % n)
+    elif reinstalled:
+        # A reinstall proves delivery again while the sent state (and its pending clears) stays.
+        n = len({a["key"] for a in alerts if a.get("severity") == "critical"})
+        lines.append("notifier reinstalled; %d critical alert(s) open" % n)
     used = len(("%s %s:" % (PREFIX, host)).encode()) + sum(len(line.encode()) + 1 for line in lines)
     taken = 0
     for line, key, is_raise in events:
@@ -244,6 +249,9 @@ def main():
     now = a.now if a.now is not None else datetime.datetime.now(datetime.timezone.utc).timestamp()
     state_path = os.path.join(a.state, "state.json")
     state = load_state(state_path)
+    # Written by install as this account: the next accepted message proves the route again.
+    marker = os.path.join(a.state, REINSTALL_MARKER)
+    reinstalled = os.path.lexists(marker)
     gen, alerts = load_snapshot(a.observer, now)
     if gen is None:
         # Nothing is raised or cleared from an old or missing snapshot. Before the first state it
@@ -255,7 +263,7 @@ def main():
         lines = ["CRITICAL: " + alerts + " (the observer may be down)"]
         new_state = {"sent": dict(state["sent"], **{STALE_KEY: stamp})}
     else:
-        lines, new_state = plan(alerts, gen, state, host)
+        lines, new_state = plan(alerts, gen, state, host, reinstalled)
     if lines:
         text = render(lines, host)
         if a.dry_run:
@@ -273,6 +281,14 @@ def main():
             write_atomic(state_path, json.dumps(new_state, sort_keys=True))
         except OSError as e:
             print("<3>m5-observe-notify: state not saved (%s); the last message may repeat" % type(e).__name__, flush=True)
+            return 1
+    if not a.dry_run and reinstalled and lines and gen is not None:
+        try:
+            os.unlink(marker)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            print("<3>m5-observe-notify: reinstall marker not removed (%s)" % type(e).__name__, flush=True)
             return 1
     return 0
 
