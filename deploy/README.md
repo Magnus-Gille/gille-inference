@@ -739,7 +739,7 @@ gwcli() { sudo systemd-run --wait --pipe --collect --quiet --uid=gille-gateway -
   -p BindPaths=/var/lib/gille-inference/gateway/data:/home/magnus/home-server-eval/data \
   -p EnvironmentFile=-/etc/gille-inference/gateway/gateway.env -p UMask=0077 -p PrivateNetwork=yes \
   -p PrivateDevices=yes -p CapabilityBoundingSet= -p RestrictSUIDSGID=yes \
-  -E EVAL_DB_PATH=/var/lib/gille-inference/gateway/data/eval.db -E HOME=/tmp \
+  /usr/bin/env EVAL_DB_PATH=/var/lib/gille-inference/gateway/data/eval.db HOME=/tmp \
   /home/magnus/home-server-eval/node_modules/.bin/tsx src/homeserver/cli.ts "$@"; }
 gwcli keys inventory --scope render
 ```

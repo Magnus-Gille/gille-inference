@@ -3,8 +3,8 @@
 # Runbook and threat model: deploy/hermes-voice/README.md.
 #
 # Owner-run as root on the M5, from a plain checkout of an accepted commit on main:
-#   sudo bash deploy/hermes-voice/install.sh plan               read-only preflight, changes nothing
-#   sudo bash deploy/hermes-voice/install.sh install            build, provision, mint keys, start, verify
+#   sudo bash deploy/hermes-voice/install.sh plan [<sha>]       read-only preflight, changes nothing
+#   sudo bash deploy/hermes-voice/install.sh install <sha>      build, provision, mint keys, start, verify (accepted full SHA = HEAD)
 #     (optional CLIENT_IPS="<tailnet IPv4> ..." admits direct API clients besides the phone page)
 #   sudo bash deploy/hermes-voice/install.sh verify             re-run every check on the running unit
 #   sudo bash deploy/hermes-voice/install.sh remove             stop and disable; data and keys stay
@@ -29,8 +29,9 @@ export LC_ALL=C
 umask 022
 
 ACTION=${1:-}
+ACCEPTED_SHA=${2:-}
 CLIENT_IPS=${CLIENT_IPS:-}
-case $ACTION in plan|install|verify|remove|pair) ;; *) echo "usage: $0 plan|install|verify|remove|pair"; exit 2 ;; esac
+case $ACTION in plan|install|verify|remove|pair) ;; *) echo "usage: $0 plan|install <accepted-full-sha> | verify|remove|pair"; exit 2 ;; esac
 [ "$(id -u)" = 0 ] || { echo "ABORT: run as root (sudo bash $0 $ACTION)"; exit 1; }
 
 # ---- Pinned inputs (a change is a reviewed commit with an INFER ticket) ----
@@ -74,14 +75,40 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 
 die() { echo "ABORT: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null || die "$1 missing"; }
-for c in nft nsenter systemctl systemd-run setpriv setfacl getfacl tailscale python3 git curl sha256sum mkfs.ext4 ss findmnt flock numfmt sudo sshd fallocate pgrep; do need "$c"; done
-
-TS_IP=$(tailscale ip -4 2>/dev/null | head -n1 || true)
-[[ $TS_IP =~ ^100\.([0-9]{1,3})\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || die "no Tailscale IPv4"
+if [ "$ACTION" = remove ]; then
+  # remove is the stop path: it needs only systemd and nft, and works without Tailscale.
+  for c in nft systemctl; do need "$c"; done
+  TS_IP=''
+else
+  for c in nft nsenter systemctl systemd-run setpriv setfacl getfacl tailscale python3 git curl sha256sum mkfs.ext4 ss findmnt flock numfmt sudo sshd fallocate pgrep; do need "$c"; done
+  TS_IP=$(tailscale ip -4 2>/dev/null | head -n1 || true)
+  [[ $TS_IP =~ ^100\.([0-9]{1,3})\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || die "no Tailscale IPv4"
+fi
 GATEWAY_URL=http://$TS_IP:$GATEWAY_PORT/v1
+
+# Source identity (install, optional for plan): root installs only bytes of the accepted commit.
+# The checkout must sit at that commit, this running script must be that commit's script, and every
+# asset (launcher, config, lock files, page) is staged from `git archive` of it, not the worktree.
+if [ "$ACTION" = install ] || { [ "$ACTION" = plan ] && [ -n "$ACCEPTED_SHA" ]; }; then
+  [[ $ACCEPTED_SHA =~ ^[0-9a-f]{40}$ ]] || die "usage: $0 $ACTION <accepted-full-sha> (40 hex)"
+  gitr() { git -c safe.directory='*' -C "$HERE" --no-replace-objects "$@"; }
+  REPO_TOP=$(gitr rev-parse --show-toplevel) || die "$HERE is not in a git checkout"
+  [ "$(gitr rev-parse HEAD)" = "$ACCEPTED_SHA" ] || die "checkout HEAD is not $ACCEPTED_SHA"
+  gitr cat-file -e "$ACCEPTED_SHA^{commit}" || die "$ACCEPTED_SHA is not a commit here"
+  rel=${HERE#"$REPO_TOP"/}
+  [ "$(gitr show "$ACCEPTED_SHA:$rel/install.sh" | sha256sum | cut -d' ' -f1)" = "$(sha256sum < "$0" | cut -d' ' -f1)" ] \
+    || die "this install.sh differs from $ACCEPTED_SHA:$rel/install.sh"
+  STAGE=$(mktemp -d /run/hermes-voice-src.XXXXXX); chmod 0700 "$STAGE"
+  trap 'rm -rf "$STAGE"' EXIT
+  git -c safe.directory="*" -C "$REPO_TOP" --no-replace-objects archive "$ACCEPTED_SHA" -- "$rel" | tar -x -C "$STAGE" --no-same-owner || die "cannot stage $ACCEPTED_SHA:$rel"
+  HERE=$STAGE/$rel
+  echo "source: $ACCEPTED_SHA ($rel staged from git)"
+  unset -f gitr
+fi
 
 serve_off() {  # best effort: turn off only this script's three mounts on $WEB_PORT
   local m
+  command -v tailscale >/dev/null || return 0
   for m in /hermes /stt /; do tailscale serve --https="$WEB_PORT" --set-path "$m" off >/dev/null 2>&1 || true; done
 }
 
@@ -372,7 +399,7 @@ check_clients
 preflight
 exec 8>/run/lock/hermes-voice-install.lock
 flock -n 8 || die "another install is running"
-trap 'echo "aborting: stopping $UNIT"; serve_off; systemctl disable --now "$UNIT" "$GUARD" 2>/dev/null || true' EXIT
+trap 'echo "aborting: stopping $UNIT"; serve_off; systemctl disable --now "$UNIT" "$GUARD" 2>/dev/null || true; rm -rf "${STAGE:-/nonexistent}"' EXIT
 systemctl disable --now "$UNIT" "$GUARD" 2>/dev/null || true
 
 echo "== 1. Accounts"
@@ -498,15 +525,15 @@ if [ ! -f "$SECRETS" ]; then
     # The live tree sits under /home/magnus (0750), which gille-gateway reaches only the way
     # home-gateway.service does: ProtectHome=tmpfs plus a read-only bind of the tree. --pipe keeps
     # the key on stdout and out of the journal. The live data directory is also bound over ./data
-    # as in the unit, so the keystore is the live one whatever gateway.env sets EVAL_DB_PATH to.
+    # as in the unit, and EVAL_DB_PATH is set by env(1) after systemd applied gateway.env (an
+    # EnvironmentFile would override -E), so the keystore is the live one.
     systemd-run --wait --pipe --collect --quiet --uid=gille-gateway --gid=gille-gateway \
       -p ProtectHome=tmpfs -p BindReadOnlyPaths="$LIVE_TREE" -p WorkingDirectory="$LIVE_TREE" \
       -p BindPaths="$(dirname "$LIVE_DB"):$LIVE_TREE/data" \
       -p NoNewPrivileges=yes -p PrivateTmp=yes -p ProtectSystem=strict -p ReadWritePaths="$(dirname "$LIVE_DB")" \
       -p EnvironmentFile=-/etc/gille-inference/gateway/gateway.env -p UMask=0077 -p PrivateNetwork=yes \
       -p PrivateDevices=yes -p CapabilityBoundingSet= -p RestrictSUIDSGID=yes \
-      -E EVAL_DB_PATH="$LIVE_DB" -E HOME=/tmp \
-      "$LIVE_TREE/node_modules/.bin/tsx" src/homeserver/cli.ts \
+      /usr/bin/env EVAL_DB_PATH="$LIVE_DB" HOME=/tmp "$LIVE_TREE/node_modules/.bin/tsx" src/homeserver/cli.ts \
         keys mint --alias "$1" --tier guest --scope inference --models "$2" --ttl "$KEY_TTL" \
       | grep -Eo '^ *hs_guest_[A-Za-z0-9_-]{43} *$' | tr -d ' '
   }
@@ -724,6 +751,10 @@ UNIT
 chmod 0644 "$UNIT_FILE"
 chmod 0644 "$GUARD_FILE"
 systemctl daemon-reload
+# No drop-in may change either unit (sandbox, ExecStartPre, BindsTo) before it first starts.
+for u in "$UNIT" "$GUARD"; do
+  [ -z "$(systemctl show -p DropInPaths --value "$u")" ] || die "$u has drop-ins: $(systemctl show -p DropInPaths --value "$u")"
+done
 systemctl start "$UNIT"
 for _ in $(seq 1 30); do
   curl -s -o /dev/null --max-time 2 "http://$TS_IP:$PORT/v1/models" && break; sleep 2
@@ -742,7 +773,7 @@ verify_web || die "phone page verification failed"
 stale=$(serve_check stale || true)
 [ -z "$stale" ] || echo "NOTE: old serve entries from before a rename (harmless, unreachable name): $stale. Clear with tailscale serve get-config/set-config if wanted."
 systemctl enable "$UNIT"
-trap - EXIT
+trap 'rm -rf "${STAGE:-/nonexistent}"' EXIT
 echo "== Done. Hermes API server: http://$TS_IP:$PORT/v1 (direct clients: ${CLIENT_IPS:-none})."
 echo "   Phone page: $WEB_ORIGIN/  (tailnet only)"
 echo "   Pair the phone: sudo bash $0 pair   (QR code; owner's tailnet login: $OWNER_LOGIN)"

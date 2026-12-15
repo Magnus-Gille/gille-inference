@@ -67,8 +67,8 @@ From a plain checkout of the accepted merge commit on main (not a worktree, not 
 
 ```bash
 git fetch origin && git checkout --detach <accepted-sha>
-sudo bash deploy/hermes-voice/install.sh plan               # read-only preflight
-sudo bash deploy/hermes-voice/install.sh install
+sudo bash deploy/hermes-voice/install.sh plan <accepted-sha>      # read-only preflight
+sudo bash deploy/hermes-voice/install.sh install <accepted-sha>   # installs only that commit's bytes
 sudo bash deploy/hermes-voice/install.sh pair               # QR code: scan with the phone, open in Safari
 ```
 
