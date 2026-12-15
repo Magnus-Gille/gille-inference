@@ -30,7 +30,7 @@
     "ask": [
       "Bash(git push)", "Bash(git push origin)",
       "Bash(git push -f*)", "Bash(git push * -f*)", "Bash(git push *--force*)",
-      "Bash(git push *+*)", "Bash(git push *--delete*)", "Bash(git push * -d *)",
+      "Bash(git push *+*)", "Bash(git push *--delete*)", "Bash(git push *--prune*)", "Bash(git push * -d *)",
       "Bash(git push * :*)",
       "Bash(git * push)", "Bash(git * push *)"
     ],

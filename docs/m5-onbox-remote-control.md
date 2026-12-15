@@ -81,8 +81,12 @@ deny rules still win over any allow). Everywhere else, including `claude-op` and
 units, the host drop-in directory stays empty and the policy is unchanged. This is not an auto or
 bypass mode: `defaultMode` stays `default` and both modes stay disabled.
 
-- `add` aborts if the copy fails and records the digest of the reviewed source file, verified
-  against the installed copy; it never changes the mode of an existing host drop-in directory.
+- `add` installs the file from the checkout's committed `HEAD` (it aborts if the working copy
+  differs, or if the path exists but is not committed), aborts if the copy fails or any destination
+  is a symlink, records the digest of that revision, and never changes the mode of an existing host
+  drop-in directory. If the allowlist permits `git`, `add` also requires
+  `ACCEPT_MAIN_PROTECTED=<owner>/<repo>` matching the project folder's GitHub origin: the owner's
+  attestation that `main` there is protected (see the precondition below).
 - `check-policy.sh` (before every start, outside the unit's namespace) additionally requires: the
   exact digest `add` recorded, root ownership (also of `/etc/claude-op/projects` and the project
   directory), no symlinks, exactly one file, and a drop-in that holds
@@ -91,7 +95,9 @@ bypass mode: `defaultMode` stays `default` and both modes stay disabled.
   (`Bash(*)`, bare tool names), and allow rules naming `sudo`, loopback, `/etc/`, `/var/lib/`,
   `/home/magnus`, credentials, `.env` or `.key`. File allow rules must stay under `~/` or `//tmp/`.
 - Before every start the root precheck reads the allowlist **as the service account** (an unreadable
-  managed file would be silently ignored). After the start, `add` reads the drop-in directory
+  managed file would be silently ignored), and a second precheck (`check-view.sh`, as the account,
+  inside the unit's mount namespace) requires exactly the reviewed file on a read-only mount, so a
+  later systemd drop-in that drops the bind cannot start the server without it. After the start, `add` reads the drop-in directory
   **inside** the unit's mount namespace (`nsenter`): exactly the installed file, readable by the
   account, on a read-only mount; and the host directory must be empty.
 - A project without a file gets no drop-in; an existing one is removed on the next `add`.
@@ -123,11 +129,11 @@ as URL: the host rule denies `curl *localhost*`), `hf`, and common read/file/pro
 (`ls`, `cat`, `tail`, `free`, `pgrep`, `ps`, `ss`, `find`, `wc`, `gzip`, `sha256sum`, `mkdir`, `cp`,
 `mv`, `rm`, `kill` and so on). Denied: push to `main` (`git push * main`, `*:main`,
 `refs/heads/main`), `--mirror`, `--all`, reading or editing `~/.ssh` with the file tools, editing `~/.claude.json`, shell profiles and
-`~/.local/bin`. Still prompted: bare `git push`, forced and deleting pushes, `git <options> push`, edits outside
+`~/.local/bin`. Still prompted: bare `git push`, forced, deleting and pruning pushes, `git <options> push`, edits outside
 `~/work`, and every command not on the list (for example general `curl` or `wget`).
 
 Apply (owner, needs sudo; restarts the unit and archives open sessions):
-`ACCEPT_CLAUDE_SHA256=$(sudo cat /etc/claude-op/projects/dronelab/claude.sha256) bash deploy/claude-op/project-rc.sh add dronelab`
+`ACCEPT_MAIN_PROTECTED=Magnus-Gille/drone-lab ACCEPT_CLAUDE_SHA256=$(sudo cat /etc/claude-op/projects/dronelab/claude.sha256) bash deploy/claude-op/project-rc.sh add dronelab`
 from a checkout at the merged commit. Acceptance is in INFER-621.
 
 **Owner preparation (once per project, as the admin user; start no agent session here).**

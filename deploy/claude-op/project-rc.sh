@@ -59,7 +59,7 @@ APPLIED=$ETC/applied.sha256
 # Optional per-project permission allowlist (INFER-621): a reviewed file in this repository,
 # installed root-owned and bind-mounted read-only over /etc/claude-code/managed-settings.d inside
 # THIS unit only. The host-wide managed settings and every other unit stay unchanged.
-PERMS_SRC=$(dirname "$(readlink -f "$0")")/projects/$NAME.json
+PERMS_REL=deploy/claude-op/projects/$NAME.json
 DROPIN_DIR=$ETC/managed-settings.d
 DROPIN=$DROPIN_DIR/50-project.json
 GATEWAY_PORT=${GATEWAY_PORT:-8080}
@@ -185,26 +185,48 @@ echo "== 1. Managed settings and OS boundary (same contract as harden.sh)"
 MS=/etc/claude-code/managed-settings.json
 RC=/etc/claude-op/rc-settings.json
 sudo install -d -o root -g root -m 0755 "$ETC"
-if [ -f "$PERMS_SRC" ]; then
-  # The unit sees this directory as /etc/claude-code/managed-settings.d; the host directory stays
-  # empty (it is only the mount point). check-policy.sh below validates the content and digest.
+# The allowlist is read from the checkout's committed HEAD (the reviewed revision), never from
+# uncommitted bytes; a working copy that differs, or any non-regular file at its path, aborts.
+REPO_TOP=$(git -C "$(dirname "$(readlink -f "$0")")" rev-parse --show-toplevel 2>/dev/null) \
+  || { echo "ABORT: run project-rc.sh from a git checkout of gille-inference"; exit 1; }
+PERMS_SRC=$REPO_TOP/$PERMS_REL
+if git -C "$REPO_TOP" cat-file -e "HEAD:$PERMS_REL" 2>/dev/null; then
+  [ -f "$PERMS_SRC" ] && [ ! -L "$PERMS_SRC" ] && git -C "$REPO_TOP" diff --quiet HEAD -- "$PERMS_REL" \
+    || { echo "ABORT: $PERMS_REL differs from HEAD $(git -C "$REPO_TOP" rev-parse HEAD); commit or restore it"; exit 1; }
+  # A git-permitting allowlist lets sessions push without a prompt: the owner must have verified
+  # that the folder's origin protects main (ruleset the deploy key cannot bypass; ADR-010).
+  if grep -q '"Bash(git \*)"' "$PERMS_SRC"; then
+    origin=$(sudo git -c safe.directory="$FOLDER" -C "$FOLDER" remote get-url origin 2>/dev/null || true)
+    slug=$(printf '%s\n' "$origin" | sed -E 's#^(git@github\.com:|ssh://git@github\.com/|https://github\.com/)##; s#\.git$##')
+    [[ $slug =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "ABORT: cannot read the GitHub origin of $FOLDER ($origin)"; exit 1; }
+    [ "${ACCEPT_MAIN_PROTECTED:-}" = "$slug" ] \
+      || { echo "ABORT: verify that $slug protects main (update, force push, deletion; deploy key cannot bypass), then set ACCEPT_MAIN_PROTECTED=$slug"; exit 1; }
+  fi
+  for f in "$ETC" "$DROPIN_DIR" "$DROPIN" "$ETC/permissions.sha256"; do
+    ! sudo test -L "$f" || { echo "ABORT: $f is a symlink"; exit 1; }
+  done
   # Never touch an existing host directory (check-policy.sh judges it as found); only create it.
-  sudo test -e /etc/claude-code/managed-settings.d || sudo -n test -L /etc/claude-code/managed-settings.d \
-    || sudo install -d -o root -g root -m 0755 /etc/claude-code/managed-settings.d
-  src_sha=$(sha256sum "$PERMS_SRC" | cut -d' ' -f1)
+  if ! sudo test -e /etc/claude-code/managed-settings.d && ! sudo test -L /etc/claude-code/managed-settings.d; then
+    sudo install -d -o root -g root -m 0755 /etc/claude-code/managed-settings.d
+  fi
+  tmp_src=$(mktemp); git -C "$REPO_TOP" show "HEAD:$PERMS_REL" > "$tmp_src"
+  src_sha=$(sha256sum "$tmp_src" | cut -d' ' -f1)
   sudo rm -f "$ETC/permissions.sha256"
   sudo install -d -o root -g root -m 0755 "$DROPIN_DIR" \
-    || { echo "ABORT: cannot create $DROPIN_DIR"; exit 1; }
-  sudo install -o root -g root -m 0644 "$PERMS_SRC" "$DROPIN.new" \
-    || { echo "ABORT: cannot copy $PERMS_SRC"; exit 1; }
+    || { rm -f "$tmp_src"; echo "ABORT: cannot create $DROPIN_DIR"; exit 1; }
+  sudo install -o root -g root -m 0644 "$tmp_src" "$DROPIN.new" \
+    || { rm -f "$tmp_src"; echo "ABORT: cannot copy $PERMS_REL"; exit 1; }
+  rm -f "$tmp_src"
   sudo mv -f "$DROPIN.new" "$DROPIN" || { echo "ABORT: cannot install $DROPIN"; exit 1; }
   [ "$(sudo sha256sum "$DROPIN" | cut -d' ' -f1)" = "$src_sha" ] \
-    || { echo "ABORT: installed allowlist differs from $PERMS_SRC"; exit 1; }
+    || { echo "ABORT: installed allowlist differs from HEAD:$PERMS_REL"; exit 1; }
   echo "$src_sha" | sudo tee "$ETC/permissions.sha256" >/dev/null
   sudo chmod 0644 "$ETC/permissions.sha256"
-  echo "project permission allowlist: $PERMS_SRC ($(sudo cat "$ETC/permissions.sha256"))"
+  echo "project permission allowlist: HEAD:$PERMS_REL at $(git -C "$REPO_TOP" rev-parse HEAD) ($src_sha)"
+elif [ -e "$PERMS_SRC" ] || [ -L "$PERMS_SRC" ]; then
+  echo "ABORT: $PERMS_REL exists but is not committed at HEAD"; exit 1
 else
-  sudo rm -rf "$DROPIN_DIR"; sudo rm -f "$ETC/permissions.sha256"
+  sudo rm -rf "$DROPIN_DIR"; sudo rm -f "$ETC/permissions.sha256" "$ETC/check-view.sh"
   echo "no project permission allowlist: every edit and non-read-only command prompts"
 fi
 # Also run by the unit before EVERY start (check-egress.sh), so a reboot or restart never runs
@@ -249,7 +271,7 @@ sys.exit(0 if ok else 1)
 PY
 # INFER-621: the project's own allowlist, bind-mounted over managed-settings.d in its unit only.
 # Exactly the file and digest add installed, root-owned, and only allow/ask/deny rule lists.
-pe=$(dirname "$(readlink -f "$0")")
+pe=$(dirname "$0")  # invoked by absolute path; symlinks on it are refused below, not followed
 pd=$pe/managed-settings.d
 if test -e "$pe/permissions.sha256"; then
   test -d "$pd" && test ! -L "$pd" && test "$(ls -A "$pd")" = 50-project.json \
@@ -597,8 +619,21 @@ for u in "$UNIT" "$GUARD"; do
 done
 PERMS_BIND=""
 if sudo test -f "$DROPIN"; then
+  # Runs as the account INSIDE the unit's mount namespace before every start (no "+"): the server
+  # starts only if Claude Code there sees exactly the reviewed allowlist on a read-only mount.
+  sudo tee "$ETC/check-view.sh" >/dev/null <<VIEW
+#!/bin/sh
+set -eu
+d=/etc/claude-code/managed-settings.d
+test "\$(ls -A \$d)" = 50-project.json || { echo "unit sees other drop-ins in \$d" >&2; exit 1; }
+test "\$(sha256sum < \$d/50-project.json | cut -d' ' -f1)" = "\$(cat $ETC/permissions.sha256)" \\
+  || { echo "unit does not see the reviewed allowlist" >&2; exit 1; }
+case ",\$(findmnt -n -o OPTIONS --target \$d)," in *,ro,*) ;; *) echo "\$d is not read-only in the unit" >&2; exit 1 ;; esac
+VIEW
+  sudo chown root:root "$ETC/check-view.sh"; sudo chmod 0755 "$ETC/check-view.sh"
   PERMS_BIND="# INFER-621: the project's reviewed allowlist, visible to this unit only (read-only).
 BindReadOnlyPaths=$DROPIN_DIR:/etc/claude-code/managed-settings.d
+ExecStartPre=$ETC/check-view.sh
 # No new namespaces: a child cannot mount another policy over it and start Claude Code there.
 RestrictNamespaces=yes
 "
@@ -673,7 +708,7 @@ WantedBy=multi-user.target
 UNIT
 sudo chown root:root "$UNIT_FILE" "$GUARD_FILE"; sudo chmod 0644 "$UNIT_FILE" "$GUARD_FILE"
 current=$(sudo sha256sum "$ETC/egress.nft" "$ETC/claude.sha256" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/guard.sh" "$UNIT_FILE" "$GUARD_FILE" \
-  "$MS" /etc/claude-op/rc-settings.json $(sudo test -f "$DROPIN" && echo "$DROPIN"))
+  "$MS" /etc/claude-op/rc-settings.json $(sudo test -f "$DROPIN" && echo "$DROPIN $ETC/check-view.sh"))
 sudo systemctl daemon-reload
 for u in "$UNIT" "$GUARD"; do
   dropins=$(systemctl show -p DropInPaths --value "$u")

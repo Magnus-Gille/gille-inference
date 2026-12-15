@@ -349,14 +349,26 @@ describe("claude-op project allowlist (INFER-621)", () => {
   });
 
   it("fails closed on a bad copy and checks what the account itself can read", () => {
-    expect(p).toContain('ABORT: installed allowlist differs from $PERMS_SRC');
-    expect(p).toContain('ABORT: cannot copy $PERMS_SRC');
+    expect(p).toContain('ABORT: installed allowlist differs from HEAD:$PERMS_REL');
+    expect(p).toContain('ABORT: cannot copy $PERMS_REL');
     expect(p).toContain("$ACCT cannot read its permission allowlist");
     expect(p).toContain("MISMATCH: $ACCT cannot read its allowlist inside $UNIT");
     expect(p).toContain("MISMATCH: the allowlist mount in $UNIT is not read-only");
     expect(p).toContain('for f in "$(dirname "$pe")" "$pe" "$pe/permissions.sha256"');
     expect(p).toContain("RestrictNamespaces=yes");
+    expect(p).toContain("ExecStartPre=$ETC/check-view.sh");
+    expect(p).toContain('is not read-only in the unit');
+  });
+
+  it("installs only the committed revision and requires the owner's main-protection attestation", () => {
+    expect(p).toContain('git -C "$REPO_TOP" show "HEAD:$PERMS_REL"');
+    expect(p).toContain('differs from HEAD');
+    expect(p).toContain('exists but is not committed at HEAD');
+    expect(p).toContain('[ "${ACCEPT_MAIN_PROTECTED:-}" = "$slug" ]');
+    expect(p).toContain('ABORT: $f is a symlink');
+    expect(p).toContain('pe=$(dirname "$0")');
+    expect(dronelab.permissions.ask).toContain("Bash(git push *--prune*)");
     // An existing host directory is never re-moded before check-policy.sh judges it.
-    expect(p).not.toMatch(/^\s*sudo install -d -o root -g root -m 0755 \/etc\/claude-code\/managed-settings\.d$/m);
+    expect(p).toContain("if ! sudo test -e /etc/claude-code/managed-settings.d && ! sudo test -L /etc/claude-code/managed-settings.d; then");
   });
 });
