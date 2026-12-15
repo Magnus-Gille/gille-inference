@@ -112,7 +112,7 @@ if [ "$ACTION" = login ]; then
   sudo "$ETC/check-egress.sh" login || { echo "ABORT: egress policy or accepted binary check failed"; exit 1; }
   echo "logging in as $ACCT; afterwards start the server again with the unchanged accepted build:"
   if sudo test -e "$ETC/permissions.sha256"; then
-    echo "  ACCEPT_UNPROMPTED_PUSH=<owner/repo of the project's push URL> ACCEPT_CLAUDE_SHA256=$(sudo cat "$ETC/claude.sha256") bash $0 add $NAME"
+    echo "  ACCEPT_UNPROMPTED_PUSH=$(sudo cat "$ETC/push-accepted" 2>/dev/null) ACCEPT_CLAUDE_SHA256=$(sudo cat "$ETC/claude.sha256") bash $0 add $NAME"
   else
     echo "  ACCEPT_CLAUDE_SHA256=$(sudo cat "$ETC/claude.sha256") bash $0 add $NAME"
   fi
@@ -147,6 +147,13 @@ if [ "$ACTION" = remove ]; then
   echo "   sudo rm -rf $ETC && sudo systemctl daemon-reload && sudo userdel -r $ACCT"
   exit 0
 fi
+
+# No root write below (including the abort trap) may follow a symlink planted at these paths.
+for f in /etc/claude-op /etc/claude-op/projects "$ETC" "$APPLIED" "$DROPIN_DIR" "$DROPIN" "$ETC/permissions.sha256" \
+  "$ETC/push-accepted" "$ETC/check-view.sh" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/guard.sh" "$ETC/egress.nft" \
+  "$ETC/claude" "$ETC/claude.sha256"; do
+  ! sudo test -L "$f" || { echo "ABORT: $f is a symlink"; exit 1; }
+done
 
 # From the first host change until verification passes, any abort leaves the units stopped and
 # disabled and the verification record removed. add always (re)starts from stopped: the checks
@@ -188,10 +195,6 @@ echo "account OK"
 echo "== 1. Managed settings and OS boundary (same contract as harden.sh)"
 MS=/etc/claude-code/managed-settings.json
 RC=/etc/claude-op/rc-settings.json
-# No root write below may follow a symlink planted at any of these paths.
-for f in /etc/claude-op/projects "$ETC" "$DROPIN_DIR" "$DROPIN" "$ETC/permissions.sha256" "$ETC/check-view.sh"; do
-  ! sudo test -L "$f" || { echo "ABORT: $f is a symlink"; exit 1; }
-done
 sudo install -d -o root -g root -m 0755 "$ETC"
 # The allowlist is read from the checkout's committed HEAD (the reviewed revision, resolved once),
 # never from uncommitted bytes; a working copy that differs, or any non-regular file at its path,
@@ -203,17 +206,28 @@ PERMS_SRC=$REPO_TOP/$PERMS_REL
 tracked=$(git -C "$REPO_TOP" ls-tree --name-only "$HEAD_SHA" -- "$PERMS_REL") \
   || { echo "ABORT: cannot read $PERMS_REL from $HEAD_SHA"; exit 1; }
 if [ -n "$tracked" ]; then
+  flags=$(git -C "$REPO_TOP" ls-files -v -- "$PERMS_REL") || { echo "ABORT: git ls-files failed"; exit 1; }
   [ -f "$PERMS_SRC" ] && [ ! -L "$PERMS_SRC" ] && git -C "$REPO_TOP" diff --quiet "$HEAD_SHA" -- "$PERMS_REL" \
-    && [ -z "$(git -C "$REPO_TOP" ls-files -v -- "$PERMS_REL" | grep -E '^[a-zS] ' || true)" ] \
+    && ! printf '%s\n' "$flags" | grep -qE '^[a-zS] ' \
     || { echo "ABORT: $PERMS_REL differs from $HEAD_SHA (or is marked assume-unchanged/skip-worktree)"; exit 1; }
   # Any allowlist lets sessions run git and shells without a prompt, so they can push anything the
   # project's deploy key allows, including main where the repository does not protect it. The
   # owner accepts that per repository, bound to the push URL git would actually use (INFER-621).
-  push_url=$(sudo -u "$ACCT" git -c safe.directory="$FOLDER" -C "$FOLDER" remote get-url --push origin 2>/dev/null || true)
-  rewrites=$(sudo -u "$ACCT" git -c safe.directory="$FOLDER" -C "$FOLDER" config --get-regexp '^url\..*\.(pushinsteadof|insteadof)$' 2>/dev/null || true)
-  [ -z "$rewrites" ] || { echo "ABORT: $FOLDER has url.*.insteadOf rewrites; remove them"; exit 1; }
-  slug=$(printf '%s\n' "$push_url" | sed -nE 's#^(git@github\.com:|ssh://git@github\.com/|https://github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$#\2#p' | sed -E 's#\.git$##')
-  [[ $slug =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "ABORT: cannot read the GitHub push URL of $FOLDER ($push_url)"; exit 1; }
+  # Every push URL of origin (git pushes to all of them), read as the account so its own git
+  # config applies; URLs are never printed (an https URL may embed a token).
+  push_urls=$(sudo -u "$ACCT" git -C "$FOLDER" remote get-url --push --all origin 2>/dev/null) \
+    || { echo "ABORT: cannot read the push URLs of origin in $FOLDER"; exit 1; }
+  set +e; rewrites=$(sudo -u "$ACCT" git -C "$FOLDER" config --get-regexp '^url\..*\.(pushinsteadof|insteadof)$' 2>/dev/null); rc=$?; set -e
+  case $rc in 0) echo "ABORT: $FOLDER has url.*.insteadOf rewrites; remove them"; exit 1 ;; 1) ;; *) echo "ABORT: git config query failed (rc=$rc)"; exit 1 ;; esac
+  slug=""
+  while read -r u; do
+    [ -n "$u" ] || continue
+    s1=$(printf '%s\n' "$u" | sed -nE 's#^(git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$#\2#p' | sed -E 's#\.git$##')
+    [[ $s1 =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "ABORT: a push URL of origin in $FOLDER is not a GitHub ssh URL"; exit 1; }
+    [ -z "$slug" ] || [ "$slug" = "$s1" ] || { echo "ABORT: origin in $FOLDER pushes to more than one repository"; exit 1; }
+    slug=$s1
+  done <<<"$push_urls"
+  [ -n "$slug" ] || { echo "ABORT: origin in $FOLDER has no push URL"; exit 1; }
   [ "${ACCEPT_UNPROMPTED_PUSH:-}" = "$slug" ] \
     || { echo "ABORT: sessions will push to $slug without a prompt (main too, unless a ruleset protects it). If accepted, set ACCEPT_UNPROMPTED_PUSH=$slug"; exit 1; }
   # Never touch an existing host directory (check-policy.sh judges it as found); only create it.
@@ -233,12 +247,13 @@ if [ -n "$tracked" ]; then
   [ "$(sudo sha256sum "$DROPIN" | cut -d' ' -f1)" = "$src_sha" ] \
     || { echo "ABORT: installed allowlist differs from $HEAD_SHA:$PERMS_REL"; exit 1; }
   echo "$src_sha" | sudo tee "$ETC/permissions.sha256" >/dev/null
-  sudo chmod 0644 "$ETC/permissions.sha256"
+  echo "$slug" | sudo tee "$ETC/push-accepted" >/dev/null
+  sudo chmod 0644 "$ETC/permissions.sha256" "$ETC/push-accepted"
   echo "project permission allowlist: $HEAD_SHA:$PERMS_REL ($src_sha); unprompted push accepted for $slug"
 elif [ -e "$PERMS_SRC" ] || [ -L "$PERMS_SRC" ]; then
   echo "ABORT: $PERMS_REL exists but is not committed at $HEAD_SHA"; exit 1
 else
-  sudo rm -rf "$DROPIN_DIR"; sudo rm -f "$ETC/permissions.sha256" "$ETC/check-view.sh"
+  sudo rm -rf "$DROPIN_DIR"; sudo rm -f "$ETC/permissions.sha256" "$ETC/push-accepted" "$ETC/check-view.sh"
   echo "no project permission allowlist: every edit and non-read-only command prompts"
 fi
 # Also run by the unit before EVERY start (check-egress.sh), so a reboot or restart never runs
@@ -641,8 +656,9 @@ if sudo test -f "$DROPIN"; then
 set -eu
 d=/etc/claude-code/managed-settings.d
 test "\$(ls -A \$d)" = 50-project.json || { echo "unit sees other drop-ins in \$d" >&2; exit 1; }
-test "\$(sha256sum < \$d/50-project.json | cut -d' ' -f1)" = "\$(cat $ETC/permissions.sha256)" \\
-  || { echo "unit does not see the reviewed allowlist" >&2; exit 1; }
+want=\$(cat $ETC/permissions.sha256) && got=\$(sha256sum < \$d/50-project.json) && got=\${got%% *} \\
+  || { echo "cannot read the allowlist or its digest" >&2; exit 1; }
+[ \${#want} = 64 ] && [ "\$got" = "\$want" ] || { echo "unit does not see the reviewed allowlist" >&2; exit 1; }
 case ",\$(findmnt -n -o OPTIONS --target \$d)," in *,ro,*) ;; *) echo "\$d is not read-only in the unit" >&2; exit 1 ;; esac
 VIEW
   sudo chown root:root "$ETC/check-view.sh"; sudo chmod 0755 "$ETC/check-view.sh"

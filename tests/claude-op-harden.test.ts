@@ -366,10 +366,15 @@ describe("claude-op project allowlist (INFER-621)", () => {
     expect(p).toContain('differs from $HEAD_SHA');
     expect(p).toContain('exists but is not committed at $HEAD_SHA');
     expect(p).toContain('[ "${ACCEPT_UNPROMPTED_PUSH:-}" = "$slug" ]');
-    expect(p).toContain("remote get-url --push origin");
+    expect(p).toContain("remote get-url --push --all origin");
+    expect(p).toContain("pushes to more than one repository");
+    expect(p).not.toMatch(/push URL[^"]*\(\$push_url/);
     expect(p).toContain("has url.*.insteadOf rewrites");
     expect(p).toContain('if [ "$tmux_ok" = 1 ]; then');
-    expect(dronelab.permissions.ask).toContain("Bash(git push -d *)");
+    expect(dronelab.permissions.ask).toEqual(expect.arrayContaining(["Bash(git push -d *)", "Bash(git push * -d)", "Bash(pgrep * -a*)"]));
+    expect(dronelab.permissions.allow).not.toContain("Bash(ps *)");
+    // The abort trap's root rm must not run before the symlink checks.
+    expect(p.indexOf('"$ETC/push-accepted" "$ETC/check-view.sh"')).toBeLessThan(p.indexOf("trap 'echo \"aborting"));
     expect(p).toContain('ABORT: $f is a symlink');
     expect(p).toContain('pe=$(dirname "$0")');
     expect(dronelab.permissions.ask).toContain("Bash(git push *--prune*)");

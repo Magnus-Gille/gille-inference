@@ -86,7 +86,8 @@ bypass mode: `defaultMode` stays `default` and both modes stay disabled.
   is a symlink, records the digest of that revision, and never changes the mode of an existing host
   drop-in directory. Because any allowlist lets sessions run git and shells unprompted, `add` also
   requires `ACCEPT_UNPROMPTED_PUSH=<owner>/<repo>` matching the push URL the project folder's
-  `origin` actually uses (no `insteadOf` rewrites allowed): the owner's acceptance that sessions
+  `origin` actually uses (every push URL must be a GitHub ssh URL of that one repository; no
+  `insteadOf` rewrites; URLs are never printed): the owner's acceptance that sessions
   can push there without a prompt, `main` included unless a ruleset protects it.
 - `check-policy.sh` (before every start, outside the unit's namespace) additionally requires: the
   exact digest `add` recorded, root ownership (also of `/etc/claude-op/projects` and the project
@@ -119,8 +120,9 @@ pushes still prompt, but patterns are bypassable (implicit upstream, combined sh
 offers rulesets on private repositories only with a paid plan. Where none exists, the owner's
 `ACCEPT_UNPROMPTED_PUSH` explicitly accepts that `main` can be overwritten; restore it from any
 clone (`git push --force-with-lease origin <good-sha>:main` by the owner) and revoke the deploy key.
-`ps`/`pgrep` are allowed: `ProtectProc=invisible` limits them to the account's own processes,
-whose secrets a shell can read anyway.
+Only PID-printing forms of `ps`/`pgrep` run unprompted (`ps -p`, `pgrep -f`/`-x`); forms that show
+command lines (`-f`, `-o`, `-a`, `-l`) prompt. `ProtectProc=invisible` limits them to the
+account's own processes anyway.
 
 The unit also gets `RestrictNamespaces=yes`, so no child process can create a mount or user
 namespace and start Claude Code under a different policy file. No server-managed (claude.ai
@@ -131,7 +133,7 @@ outranks the file source and this mechanism must be re-checked.
 and the private `/tmp`, `git`, `python3`/`pytest`/`pip`/`uv`, `bash`/`sh`/`./script`, `nohup`,
 `timeout`, `llama-server` from `~/llama.cpp-cpu/bin`, `curl --unix-socket` (use `http://eval/...`
 as URL: the host rule denies `curl *localhost*`), `hf`, and common read/file/process commands
-(`ls`, `cat`, `tail`, `free`, `pgrep`, `ps`, `ss`, `find`, `wc`, `gzip`, `sha256sum`, `mkdir`, `cp`,
+(`ls`, `cat`, `tail`, `free`, `pgrep -f`, `ps -p`, `ss`, `find`, `wc`, `gzip`, `sha256sum`, `mkdir`, `cp`,
 `mv`, `rm`, `kill` and so on). Denied: push to `main` (`git push * main`, `*:main`,
 `refs/heads/main`), `--mirror`, `--all`, reading or editing `~/.ssh` with the file tools, editing `~/.claude.json`, shell profiles and
 `~/.local/bin`. Still prompted: bare `git push`, forced, deleting and pruning pushes, `git <options> push`, edits outside

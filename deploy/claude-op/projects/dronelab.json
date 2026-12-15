@@ -20,7 +20,7 @@
       "Bash(which *)", "Bash(file *)", "Bash(stat *)", "Bash(realpath *)", "Bash(basename *)",
       "Bash(dirname *)", "Bash(mktemp *)", "Bash(numfmt *)", "Bash(test *)", "Bash(true *)",
       "Bash(wait *)", "Bash(jobs *)",
-      "Bash(ps *)", "Bash(pgrep *)", "Bash(ss *)", "Bash(top -b*)",
+      "Bash(ps -p *)", "Bash(pgrep -f *)", "Bash(pgrep -x *)", "Bash(ss *)", "Bash(top -b*)",
       "Bash(sha256sum *)", "Bash(md5sum *)", "Bash(gzip *)", "Bash(gunzip *)", "Bash(zcat *)",
       "Bash(tar *)", "Bash(unzip *)",
       "Bash(mkdir *)", "Bash(cp *)", "Bash(mv *)", "Bash(rm *)", "Bash(touch *)", "Bash(ln *)",
@@ -30,7 +30,8 @@
     "ask": [
       "Bash(git push)", "Bash(git push origin)",
       "Bash(git push -f*)", "Bash(git push * -f*)", "Bash(git push *--force*)",
-      "Bash(git push *+*)", "Bash(git push *--delete*)", "Bash(git push *--prune*)", "Bash(git push -d *)", "Bash(git push * -d *)",
+      "Bash(git push *+*)", "Bash(git push *--delete*)", "Bash(git push *--prune*)", "Bash(git push -d *)", "Bash(git push * -d *)", "Bash(git push * -d)",
+      "Bash(ps * -f*)", "Bash(ps * -o *)", "Bash(pgrep * -a*)", "Bash(pgrep * -l*)",
       "Bash(git push * :*)",
       "Bash(git * push)", "Bash(git * push *)"
     ],
