@@ -47,7 +47,7 @@ service account `claude-<name>` and its own system unit `claude-rc-<name>.servic
 | Control | Setting |
 | --- | --- |
 | Identity | `claude-<name>`, only its own group, no sudo, home `0750`. The script re-runs the OS boundary check as that account (gateway secrets and data, `/home/magnus`, `/home/claude-op`, other accounts) and aborts on anything readable. |
-| Settings | The host-wide managed settings from `harden.sh` and the root-owned `--settings` file; `--permission-mode default`, `--spawn worktree`. A root precheck (`check-policy.sh`) verifies the full harden.sh contract, an empty root-owned drop-in directory and root ownership before **every** start, including after a reboot or restart. |
+| Settings | The host-wide managed settings from `harden.sh` and the root-owned `--settings` file; `--permission-mode default`, `--spawn worktree`. A root precheck (`check-policy.sh`) verifies the full harden.sh contract, an empty root-owned host drop-in directory and root ownership before **every** start, including after a reboot or restart. A project may additionally get a reviewed permission allowlist that only its own unit sees (see "Project permission allowlist" below). |
 | Network | UID nft table `claude_rc_<name>`, loaded and verified by a root precheck before every start: DNS only to the systemd-resolved stub, every local address refused (backend, gateway, tailnet IP, ssh), private, CGNAT/tailnet, link-local and multicast ranges refused, IPv6 refused, public internet only via the default gateway. Independent of nftables, the unit's cgroup filter `IPAddressDeny` refuses all of `127.0.0.0/8` (except the DNS stub), the private, CGNAT/tailnet and link-local ranges and IPv6, in both directions: the backend and gateway stay unreachable even while the host firewall is flushed or reloading, and nothing in the unit is reachable from the tailnet or LAN. Before every start the root precheck, running inside the unit's cgroup, proves the kernel enforces that filter (a probe as `nobody`, which no nft rule matches, must fail with EPERM) and loads an input rule (`claude_rc_<name>_in`, `socket cgroupv2`) that drops every new inbound connection to a socket of the unit. `/run/tailscale` is masked in the units and, because tailscaled recreates it on restart, the account is also denied the directory by ACL (re-applied by a tailscaled drop-in on every tailscaled start; every unit start and the guard require it). |
 | Listening | `SocketBindDeny=any`, plus the inbound rule above for implicit binds: nothing in the unit can take an IP connection, and no project gets loopback TCP. A CPU model server the project runs **inside** its capped unit listens on a UNIX socket in the unit's private `/tmp` (`llama-server --host /tmp/<x>.sock`; clients connect over the same socket), which no other account or unit can reach. No GPU (`PrivateDevices=yes`, no `render`/`video`), no production backend, no other local service. This is the sanctioned replacement for hand-started servers as `magnus` (INFER-595). |
 | Memory | `MemoryMax` (no swap), `MemoryHigh`, private `/dev/shm` with a size. A root precheck refuses to start unless `MemAvailable >= MemoryMax + floor`; a root guard unit bound to the project unit (itself OOM-protected) polls every 0.2 s without forking, in a loop separate from its process and table scans, and writes `cgroup.kill` when `MemAvailable` falls below the floor or cannot be read. GPU memory on the M5 is host RAM outside any cgroup and admission does not see these units, so this is **best effort within about a second plus teardown**, not a guarantee: a model load faster than that can still fail. `OOMScoreAdjust=1000` (models: 900) is the last resort. A deterministic link to admission (stop project units before a large model load) would be a production change with its own ticket. |
@@ -61,7 +61,56 @@ Approved projects (a new one, or bigger caps, needs a reviewed change to the all
 | Name | Account and folder | Caps | Ticket |
 | --- | --- | --- | --- |
 | `sagascript` | `claude-sagascript`, `~/work/sagascript` | 40 GiB, 16 CPUs, 1 session, 16 GiB host reserve | INFER-591 |
-| `dronelab` | `claude-dronelab`, `~/work/dronelab` | 32 GiB, 16 CPUs, 2 sessions, 16 GiB host reserve, model servers on UNIX sockets only | INFER-596 |
+| `dronelab` | `claude-dronelab`, `~/work/dronelab` | 32 GiB, 16 CPUs, 2 sessions, 16 GiB host reserve, model servers on UNIX sockets only; permission allowlist [`projects/dronelab.json`](../deploy/claude-op/projects/dronelab.json) (INFER-621) | INFER-596 |
+
+### Project permission allowlist (INFER-621)
+
+With only the host policy, every file edit and every non-read-only command in a project session
+waits for the owner's answer. For an unattended project that makes the owner the bottleneck
+(drone-lab runs stalled for hours on prompts), while the unit's OS sandbox is what actually bounds
+the damage: own account without sudo, capped memory/CPU, no TCP listener, no loopback/LAN/tailnet,
+root memory guard, write deploy key for one repository only.
+
+A project may therefore get a reviewed allowlist `deploy/claude-op/projects/<name>.json`.
+`project-rc.sh add` installs it root-owned as `/etc/claude-op/projects/<name>/managed-settings.d/50-project.json`,
+records its digest, and the unit bind-mounts that directory **read-only over
+`/etc/claude-code/managed-settings.d` in its own mount namespace only** (`BindReadOnlyPaths`).
+Claude Code merges managed-settings drop-ins into the managed source, so inside that unit the
+rules count as managed rules (`allowManagedPermissionRulesOnly` stays on; lists merge, the host
+deny rules still win over any allow). Everywhere else, including `claude-op` and the other project
+units, the host drop-in directory stays empty and the policy is unchanged. This is not an auto or
+bypass mode: `defaultMode` stays `default` and both modes stay disabled.
+
+- `check-policy.sh` (before every start, outside the unit's namespace) additionally requires: the
+  exact digest `add` recorded, root ownership, no symlinks, exactly one file, and a drop-in that holds
+  only `permissions.allow/ask/deny` lists of `Bash(...)`, `Edit(...)` or `Read(...)` rules. It refuses
+  single-value keys (a drop-in may not change modes or the managed-only switches), blanket rules
+  (`Bash(*)`, bare tool names), and allow rules naming `sudo`, loopback, `/etc/`, `/var/lib/`,
+  `/home/magnus`, credentials, `.env` or `.key`. File allow rules must stay under `~/` or `//tmp/`.
+- After the start, `add` reads the drop-in directory **inside** the unit's mount namespace
+  (`nsenter`) and requires exactly the installed file, and requires the host directory to be empty.
+- A project without a file gets no drop-in; an existing one is removed on the next `add`.
+
+**What it does not change.** The allowlist only removes prompts; it grants no OS right. With
+`python3`/`bash` allowed, a session can do anything the account can, so the managed `Read`/`Edit`
+deny rules are defence in depth, as before, and the OS boundary, egress and caps remain the
+boundary. Pushing `main` is denied by pattern and bare/forced/deleting pushes still prompt, but a
+pattern is bypassable from a script: the real guard for `main` is branch protection (a ruleset
+that the deploy key cannot bypass) on the project repository.
+
+**drone-lab** (`projects/dronelab.json`): no prompt for edits under `~/work/`, reads in the home
+and the private `/tmp`, `git`, `python3`/`pytest`/`pip`/`uv`, `bash`/`sh`/`./script`, `nohup`,
+`timeout`, `llama-server` from `~/llama.cpp-cpu/bin`, `curl --unix-socket` (use `http://eval/...`
+as URL: the host rule denies `curl *localhost*`), `hf`, and common read/file/process commands
+(`ls`, `cat`, `tail`, `free`, `pgrep`, `ps`, `ss`, `find`, `wc`, `gzip`, `sha256sum`, `mkdir`, `cp`,
+`mv`, `rm`, `kill` and so on). Denied: push to `main` (`git push * main`, `*:main`,
+`refs/heads/main`), `--mirror`, `--all`, reading or editing `~/.ssh` with the file tools, editing `~/.claude.json`, shell profiles and
+`~/.local/bin`. Still prompted: bare `git push`, forced and deleting pushes, edits outside
+`~/work`, and every command not on the list (for example general `curl` or `wget`).
+
+Apply (owner, needs sudo; restarts the unit and archives open sessions):
+`ACCEPT_CLAUDE_SHA256=$(sudo cat /etc/claude-op/projects/dronelab/claude.sha256) bash deploy/claude-op/project-rc.sh add dronelab`
+from a checkout at the merged commit. Acceptance is in INFER-621.
 
 **Owner preparation (once per project, as the admin user; start no agent session here).**
 Example for `sagascript`; for `dronelab` replace every `sagascript` with `dronelab`:

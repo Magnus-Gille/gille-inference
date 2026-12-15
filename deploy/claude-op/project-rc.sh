@@ -56,6 +56,12 @@ ETC=/etc/claude-op/projects/$NAME
 TABLE=claude_rc_$NAME
 SOCK=/run/$UNIT/tmux.sock
 APPLIED=$ETC/applied.sha256
+# Optional per-project permission allowlist (INFER-621): a reviewed file in this repository,
+# installed root-owned and bind-mounted read-only over /etc/claude-code/managed-settings.d inside
+# THIS unit only. The host-wide managed settings and every other unit stay unchanged.
+PERMS_SRC=$(dirname "$(readlink -f "$0")")/projects/$NAME.json
+DROPIN_DIR=$ETC/managed-settings.d
+DROPIN=$DROPIN_DIR/50-project.json
 GATEWAY_PORT=${GATEWAY_PORT:-8080}
 BACKEND_PORT=${BACKEND_PORT:-8091}
 BLOCKED_V4='10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255'
@@ -179,6 +185,19 @@ echo "== 1. Managed settings and OS boundary (same contract as harden.sh)"
 MS=/etc/claude-code/managed-settings.json
 RC=/etc/claude-op/rc-settings.json
 sudo install -d -o root -g root -m 0755 "$ETC"
+if [ -f "$PERMS_SRC" ]; then
+  # The unit sees this directory as /etc/claude-code/managed-settings.d; the host directory stays
+  # empty (it is only the mount point). check-policy.sh below validates the content and digest.
+  sudo install -d -o root -g root -m 0755 /etc/claude-code/managed-settings.d
+  sudo install -d -o root -g root -m 0755 "$DROPIN_DIR"
+  sudo install -o root -g root -m 0644 "$PERMS_SRC" "$DROPIN.new" && sudo mv -f "$DROPIN.new" "$DROPIN"
+  sudo sha256sum "$DROPIN" | cut -d' ' -f1 | sudo tee "$ETC/permissions.sha256" >/dev/null
+  sudo chmod 0644 "$ETC/permissions.sha256"
+  echo "project permission allowlist: $PERMS_SRC ($(sudo cat "$ETC/permissions.sha256"))"
+else
+  sudo rm -rf "$DROPIN_DIR"; sudo rm -f "$ETC/permissions.sha256"
+  echo "no project permission allowlist: every edit and non-read-only command prompts"
+fi
 # Also run by the unit before EVERY start (check-egress.sh), so a reboot or restart never runs
 # the server once the host policy has drifted.
 sudo tee "$ETC/check-policy.sh" >/dev/null <<'POLICY'
@@ -219,6 +238,44 @@ r = json.load(open(sys.argv[2])).get("permissions")
 ok = ok and isinstance(r, dict) and r.get("defaultMode") == "default" and r.get("disableAutoMode") == "disable"
 sys.exit(0 if ok else 1)
 PY
+# INFER-621: the project's own allowlist, bind-mounted over managed-settings.d in its unit only.
+# Exactly the file and digest add installed, root-owned, and only allow/ask/deny rule lists.
+pe=$(dirname "$(readlink -f "$0")")
+pd=$pe/managed-settings.d
+if test -e "$pe/permissions.sha256"; then
+  test -d "$pd" && test ! -L "$pd" && test "$(ls -A "$pd")" = 50-project.json \
+    || fail "$pd must hold exactly 50-project.json"
+  for f in "$pe/permissions.sha256" "$pd" "$pd/50-project.json"; do
+    test ! -L "$f" || fail "$f is a symlink"
+    test "$(stat -c '%u %g' "$f")" = "0 0" || fail "$f is not owned by root:root"
+    test $(( 0$(stat -c '%a' "$f") & 022 )) = 0 || fail "$f is group- or other-writable"
+  done
+  test "$(sha256sum "$pd/50-project.json" | cut -d' ' -f1)" = "$(cat "$pe/permissions.sha256")" \
+    || fail "project allowlist differs from the digest add installed"
+  python3 -I - "$pd/50-project.json" <<'PY' || fail "project allowlist breaks the INFER-621 contract"
+import json, re, sys
+s = json.load(open(sys.argv[1]))
+ok = isinstance(s, dict) and set(s) == {"permissions"} and isinstance(s["permissions"], dict)
+p = s["permissions"] if ok else {}
+ok = ok and bool(p) and set(p) <= {"allow", "ask", "deny"}
+rules = [r for k in ("allow", "ask", "deny") for r in (p.get(k) or [])] if ok else []
+ok = ok and all(isinstance(p.get(k, []), list) for k in p) and all(type(r) is str for r in rules)
+rule = re.compile(r"^(Bash|Edit|Read)\((.+)\)$")
+ok = ok and all(rule.match(r) for r in rules)
+# No blanket allow, no allow that names a protected path, sudo or loopback; file rules only
+# under the account's own home or its private /tmp. Single-value keys (modes) are refused above:
+# a drop-in must not change defaultMode, disableAutoMode or the managed-only switches.
+bad = ("sudo", "127.", "localhost", "/etc/", "/home/magnus", "/var/lib/", "credentials", ".env", ".key")
+for r in (p.get("allow") or []) if ok else []:
+    tool, arg = rule.match(r).groups()
+    ok = ok and not arg.startswith("*") and not any(b in arg for b in bad)
+    if tool in ("Edit", "Read"):
+        ok = ok and (arg.startswith("~/") or arg.startswith("//tmp/")) and ".." not in arg
+sys.exit(0 if ok else 1)
+PY
+else
+  ! test -e "$pd" || fail "$pd exists without a recorded digest"
+fi
 POLICY
 sudo chown root:root "$ETC/check-policy.sh"; sudo chmod 0755 "$ETC/check-policy.sh"
 sudo "$ETC/check-policy.sh" || { echo "ABORT: host policy check failed; apply harden.sh first"; exit 1; }
@@ -524,6 +581,12 @@ for u in "$UNIT" "$GUARD"; do
     echo "ABORT: drop-ins in /etc/systemd/system/$u.service.d; review them"; exit 1
   fi
 done
+PERMS_BIND=""
+if sudo test -f "$DROPIN"; then
+  PERMS_BIND="# INFER-621: the project's reviewed allowlist, visible to this unit only (read-only).
+BindReadOnlyPaths=$DROPIN_DIR:/etc/claude-code/managed-settings.d
+"
+fi
 sudo tee "$GUARD_FILE" >/dev/null <<GUNIT
 [Unit]
 Description=Memory guard for $UNIT (INFER-591)
@@ -569,7 +632,7 @@ SocketBindDeny=any
 PrivateTmp=yes
 TemporaryFileSystem=/dev/shm:size=$SHM,mode=1777
 InaccessiblePaths=-/run/tailscale
-# cgroup BPF filter, independent of nftables: every local, private and tailnet address (backend,
+${PERMS_BIND}# cgroup BPF filter, independent of nftables: every local, private and tailnet address (backend,
 # gateway, other services) stays refused even while the host firewall is flushed or reloading.
 IPAddressDeny=127.0.0.0/8 10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 ::/0
 IPAddressAllow=127.0.0.53 127.0.0.54
@@ -594,7 +657,7 @@ WantedBy=multi-user.target
 UNIT
 sudo chown root:root "$UNIT_FILE" "$GUARD_FILE"; sudo chmod 0644 "$UNIT_FILE" "$GUARD_FILE"
 current=$(sudo sha256sum "$ETC/egress.nft" "$ETC/claude.sha256" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/guard.sh" "$UNIT_FILE" "$GUARD_FILE" \
-  "$MS" /etc/claude-op/rc-settings.json)
+  "$MS" /etc/claude-op/rc-settings.json $(sudo test -f "$DROPIN" && echo "$DROPIN"))
 sudo systemctl daemon-reload
 for u in "$UNIT" "$GUARD"; do
   dropins=$(systemctl show -p DropInPaths --value "$u")
@@ -647,6 +710,18 @@ if [ "${tmux_pid:-0}" -gt 0 ] && [ "$(sudo readlink "/proc/$tmux_pid/exe" 2>/dev
 else
   echo "MISMATCH: the main process of $UNIT is not its tmux server inside the unit"; fail=1
 fi
+# INFER-621: inside the unit's mount namespace Claude Code must see exactly the installed
+# allowlist (or, without one, the host's empty drop-in directory); on the host it stays empty.
+if [ "${tmux_pid:-0}" -gt 0 ]; then
+  seen=$(sudo nsenter -t "$tmux_pid" -m -- sh -c 'd=/etc/claude-code/managed-settings.d; test -d "$d" || exit 0; for f in "$d"/* "$d"/.[!.]*; do test -e "$f" && echo "$(basename "$f") $(sha256sum < "$f" | cut -d" " -f1)"; done; exit 0' 2>/dev/null || echo "?")
+  if sudo test -f "$DROPIN"; then
+    want_seen="50-project.json $(sudo cat "$ETC/permissions.sha256")"
+  else
+    want_seen=""
+  fi
+  [ "$seen" = "$want_seen" ] || { echo "MISMATCH: unit sees managed-settings.d '$seen', want '$want_seen'"; fail=1; }
+fi
+[ -z "$(sudo ls -A /etc/claude-code/managed-settings.d 2>/dev/null)" ] || { echo "MISMATCH: host managed-settings.d is not empty"; fail=1; }
 [ "$fail" = 0 ] || { echo "ABORT: verification failed"; exit 1; }
 printf '%s\n' "$current" | sudo tee "$APPLIED" >/dev/null
 # Enable at boot only after every check and the start have succeeded.

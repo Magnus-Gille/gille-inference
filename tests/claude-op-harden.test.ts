@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 
 // Static contract checks for deploy/claude-op/harden.sh (INFER-540). The script needs root on the
@@ -276,5 +278,73 @@ describe("claude-op project-rc.sh", () => {
 
   it("leaves harden.sh and the base unit unchanged", () => {
     expect(src).toContain("if sudo grep -q 'system.slice/claude-rc.service'");
+  });
+});
+
+// INFER-621: a project may get a reviewed permission allowlist, scoped to its own unit only.
+describe("claude-op project allowlist (INFER-621)", () => {
+  const p = readFileSync("deploy/claude-op/project-rc.sh", "utf8");
+  const policy = p.slice(p.indexOf("<<'POLICY'\n"), p.indexOf("\nPOLICY\n"));
+  const vStart = policy.indexOf("breaks the INFER-621 contract\"\n");
+  const validator = policy.slice(policy.indexOf("\n", vStart) + 1, policy.indexOf("\nPY\n", vStart));
+  const dir = mkdtempSync(join(tmpdir(), "infer-621-"));
+  const validate = (settings: unknown): boolean => {
+    const file = join(dir, "50-project.json");
+    writeFileSync(file, JSON.stringify(settings));
+    try {
+      execFileSync("python3", ["-I", "-c", validator, file], { stdio: "pipe" });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const dronelab = JSON.parse(readFileSync("deploy/claude-op/projects/dronelab.json", "utf8"));
+
+  it("accepts the reviewed drone-lab allowlist", () => {
+    expect(validator).toContain("import json, re, sys");
+    expect(validate(dronelab)).toBe(true);
+  });
+
+  it("refuses blanket, protected-path and mode-changing drop-ins", () => {
+    for (const bad of [
+      { permissions: { allow: ["Bash(*)"] } },
+      { permissions: { allow: ["Bash"] } },
+      { permissions: { allow: ["Read(//etc/gille-inference/**)"] } },
+      { permissions: { allow: ["Edit(~/../magnus/x)"] } },
+      { permissions: { allow: ["Bash(sudo *)"] } },
+      { permissions: { allow: ["Bash(curl http://127.0.0.1:8091/*)"] } },
+      { permissions: { allow: ["mcp__x__y"] } },
+      { permissions: { defaultMode: "acceptEdits", allow: ["Bash(ls *)"] } },
+      { permissions: { allow: ["Bash(ls *)"] }, disableAutoMode: "enable" },
+      { permissions: { allow: ["Bash(ls *)"] }, allowManagedPermissionRulesOnly: false },
+      { permissions: {} },
+    ]) {
+      expect(validate(bad), JSON.stringify(bad)).toBe(false);
+    }
+  });
+
+  it("keeps main, force pushes and the account's own config out of the allowlist", () => {
+    const { allow, ask, deny } = dronelab.permissions as Record<string, string[]>;
+    expect(deny).toEqual(expect.arrayContaining([
+      "Bash(git push * main)", "Bash(git push *:main)", "Bash(git push *refs/heads/main*)", "Edit(~/.ssh/**)",
+    ]));
+    expect(ask).toEqual(expect.arrayContaining(["Bash(git push)", "Bash(git push *--force*)"]));
+    expect(allow).toContain("Edit(~/work/**)");
+    expect(allow.filter((r) => r.startsWith("Edit("))).toEqual(["Edit(~/work/**)"]);
+    expect(allow.some((r) => r.startsWith("Bash(curl") && r !== "Bash(curl --unix-socket *)")).toBe(false);
+  });
+
+  it("mounts the allowlist into its own unit only and verifies it on every start and after install", () => {
+    expect(p).toContain("BindReadOnlyPaths=$DROPIN_DIR:/etc/claude-code/managed-settings.d");
+    expect(p).toContain("${PERMS_BIND}# cgroup BPF filter");
+    expect(policy).toContain('fail "project allowlist differs from the digest add installed"');
+    expect(policy).toContain('fail "$pd exists without a recorded digest"');
+    expect(p).toContain('sudo nsenter -t "$tmux_pid" -m --');
+    expect(p).toContain('MISMATCH: host managed-settings.d is not empty');
+    // The host-wide policy check still refuses any host drop-in and any managed allow rule.
+    expect(policy).toContain('not p.get("allow") and not p.get("ask")');
+    expect(policy).toContain('fail "$d has drop-ins or is not a plain directory"');
+    // ExecStartPre runs with "+" (outside the unit's mount namespace), so it checks the host view.
+    expect(p).toContain("ExecStartPre=+$ETC/check-egress.sh unit");
   });
 });
