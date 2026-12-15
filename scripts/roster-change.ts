@@ -71,6 +71,7 @@ import { hostAnomaly, type GuardBaseline } from "../src/homeserver/release-canar
 import {
   artifactPaths,
   attestationFor,
+  gatewayHidesModel,
   grantOnlyEnforced,
   grantOnlyListed,
   lastEnvValue,
@@ -183,41 +184,6 @@ async function staticProblems(inputs: Inputs, lockArtifacts = false): Promise<{ 
   const { config, spec } = inputs;
   const problems: string[] = [];
   if (process.getuid?.() !== 0) problems.push("the runner must run as root (the live llama-swap config is root-owned)");
-  let ggufOk = false;
-  try {
-    ggufOk = (await sha256File(spec.gguf)) === config.ggufSha256;
-    if (!ggufOk) problems.push("the GGUF sha256 does not match the config");
-  } catch {
-    problems.push("the GGUF cannot be read");
-  }
-  let runtimeOk = false;
-  try {
-    accessSync(spec.runtimeBin, constants.X_OK);
-    const { stdout, stderr } = await run(spec.runtimeBin, ["--version"], { timeout: 30_000, env: childEnv() });
-    runtimeOk = versionMatchesCommit(`${stdout}\n${stderr}`, config.runtimeCommit);
-    if (!runtimeOk) problems.push("the runtime binary does not report runtimeCommit");
-  } catch {
-    problems.push("the runtime binary is missing, not executable or has no --version");
-  }
-  // The attestation vouches only for files nobody but root or the owner can change. The dry run
-  // reports what it would lock; only the confirmed run (root) removes group/other write.
-  const toLock: string[] = [];
-  for (const [label, path] of [["GGUF", spec.gguf], ["runtime binary", spec.runtimeBin], ...(spec.mmproj === null ? [] : [["mmproj", spec.mmproj] as const])] as const) {
-    try {
-      const st = lstatSync(path);
-      if (!st.isFile()) {
-        problems.push(`the ${label} is not a regular file`);
-      } else if (writableByOthers(st.mode)) {
-        if (lockArtifacts) {
-          chmodSync(path, st.mode & 0o7755);
-          if (writableByOthers(lstatSync(path).mode)) problems.push(`the ${label} is still group- or world-writable`);
-        }
-        toLock.push(label);
-      }
-    } catch {
-      problems.push(`the ${label} is missing`);
-    }
-  }
   // Nobody but root or the owner may swap a directory on the way to an artifact either.
   for (const p of artifactPaths(spec)) {
     for (let dir = dirname(p); dir.startsWith("/home/magnus/"); dir = dirname(dir)) {
@@ -227,6 +193,49 @@ async function staticProblems(inputs: Inputs, lockArtifacts = false): Promise<{ 
         problems.push(`${dir} is missing`);
       }
     }
+  }
+  // The attestation vouches only for files nobody but root or the owner can change. The dry run
+  // reports what it would lock; only the confirmed run (root) removes group/other write, and it does
+  // so BEFORE hashing or executing anything, so the verified bytes are the bytes that stay.
+  const toLock: string[] = [];
+  for (const [label, path] of [["GGUF", spec.gguf], ["runtime binary", spec.runtimeBin], ...(spec.mmproj === null ? [] : [["mmproj", spec.mmproj] as const])] as const) {
+    try {
+      const st = lstatSync(path);
+      if (!st.isFile()) {
+        problems.push(`the ${label} is not a regular file`);
+      } else if (writableByOthers(st.mode)) {
+        // Only on validated paths: no directory on the way may be writable by others.
+        if (lockArtifacts && problems.length === 0) {
+          chmodSync(path, st.mode & 0o7755);
+          if (writableByOthers(lstatSync(path).mode)) problems.push(`the ${label} is still group- or world-writable`);
+        } else if (lockArtifacts) {
+          problems.push(`the ${label} is group- or world-writable and was not locked`);
+        }
+        toLock.push(label);
+      }
+    } catch {
+      problems.push(`the ${label} is missing`);
+    }
+  }
+  let ggufOk = false;
+  try {
+    ggufOk = (await sha256File(spec.gguf)) === config.ggufSha256;
+    if (!ggufOk) problems.push("the GGUF sha256 does not match the config");
+  } catch {
+    problems.push("the GGUF cannot be read");
+  }
+  // Root never executes a binary others can still write: in the dry run such a runtime is checked
+  // only after the confirmed run has locked it ("deferred"); the confirmed run locks first.
+  let runtimeOk: boolean | "deferred" = false;
+  if (toLock.includes("runtime binary") && !lockArtifacts) {
+    runtimeOk = "deferred";
+  } else try {
+    accessSync(spec.runtimeBin, constants.X_OK);
+    const { stdout, stderr } = await run(spec.runtimeBin, ["--version"], { timeout: 30_000, env: childEnv() });
+    runtimeOk = versionMatchesCommit(`${stdout}\n${stderr}`, config.runtimeCommit);
+    if (!runtimeOk) problems.push("the runtime binary does not report runtimeCommit");
+  } catch {
+    problems.push("the runtime binary is missing, not executable or has no --version");
   }
   if (config.grantOnly && !inputs.grantOnlyListed) {
     problems.push(`${spec.key} is not in the gateway's HOMESERVER_GRANT_ONLY_MODELS (deploy the gateway env first)`);
@@ -335,25 +344,23 @@ async function restoreModel(model: string, fetchImpl: typeof fetch): Promise<voi
 /**
  * Proof that the RUNNING gateway hides the grant-only key from a key that does not name it (the
  * runner's admin key names none). Never a completion that could load or evict a model:
- * - action replace (the key is in the roster): llama-swap lists it, the gateway's /v1/models must not;
+ * - action replace (the key is in the roster): the gateway's /v1/models must be well-formed, show
+ *   other roster entries, and not this one (gateway only, nothing loads);
  * - action add (the key is not in the roster yet, checked first): a 1-token chat request must get
  *   403 model_not_allowed, which an enforcing gateway answers before credits, quota or admission. A
  *   gateway that does not enforce forwards it for a model llama-swap does not know: nothing loads.
  */
 async function probeGrantOnly(gatewayOrigin: string, apiKey: string, model: string, action: "add" | "replace", fetchImpl: typeof fetch): Promise<boolean> {
   try {
-    if (action === "replace") {
-      const ids = async (url: string, headers: Record<string, string>): Promise<string[]> => {
-        const res = await fetchImpl(url, { headers, signal: AbortSignal.timeout(10_000) });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const body = (await res.json()) as { data?: Array<{ id?: unknown }> };
-        return (body.data ?? []).map((m) => String(m.id));
-      };
-      const inRoster = (await ids(`${LLAMASWAP_ORIGIN}/v1/models`, {})).includes(model);
-      const offered = (await ids(`${gatewayOrigin}/v1/models`, { authorization: `Bearer ${apiKey}` })).includes(model);
-      return inRoster && !offered;
-    }
     const live = existingKeys(readFileSync(PROMOTION_DEFAULTS.configPath, "utf8"));
+    if (action === "replace") {
+      // Gateway-only and non-loading: the key IS in the roster, so a gateway that does not enforce
+      // grant-only lists it to the admin key. Positive proof: a well-formed catalogue that shows
+      // other roster entries but not this one.
+      const res = await fetchImpl(`${gatewayOrigin}/v1/models`, { headers: { authorization: `Bearer ${apiKey}` }, signal: AbortSignal.timeout(10_000) });
+      if (!res.ok || !live.has(model)) return false;
+      return gatewayHidesModel(await res.json().catch(() => null), model, live);
+    }
     if (live.has(model)) return false;
     const res = await fetchImpl(`${gatewayOrigin}/v1/chat/completions`, {
       method: "POST",
@@ -445,7 +452,7 @@ async function main(): Promise<void> {
       keyCheck = await checkKey(inputs.gatewayOrigin, key, boundFetch([inputs.gatewayOrigin]));
       problems.push(...keyCheckProblems(keyCheck));
       if (config.grantOnly) {
-        grantOnlyLive = await probeGrantOnly(inputs.gatewayOrigin, key, spec.key, config.action, boundFetch([inputs.gatewayOrigin, LLAMASWAP_ORIGIN]));
+        grantOnlyLive = await probeGrantOnly(inputs.gatewayOrigin, key, spec.key, config.action, boundFetch([inputs.gatewayOrigin]));
         if (!grantOnlyLive) problems.push(`the running gateway does not refuse ${spec.key} to keys that do not name it (deploy and restart the grant-only gateway first)`);
       }
     }

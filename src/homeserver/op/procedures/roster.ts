@@ -255,7 +255,8 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
       for (const p of Array.isArray(r["problems"]) ? r["problems"] : []) problems.push(`runnern: ${v(p)}`);
       if (config === null || spec === null || r["model"] !== spec.key || r["action"] !== config.action) problems.push("modell eller åtgärd skiljer sig från configen");
       if (r["ggufSha256Ok"] !== true) problems.push("GGUF-hashen stämmer inte");
-      if (r["runtimeCommitOk"] !== true) problems.push("runtime-binären rapporterar inte rätt commit");
+      // "deferred": the runtime is still writable by others; the confirmed run locks it, then checks.
+      if (r["runtimeCommitOk"] !== true && r["runtimeCommitOk"] !== "deferred") problems.push("runtime-binären rapporterar inte rätt commit");
       for (const unit of PROTECTED_UNITS) {
         if (!protectedUnits.some((u) => u.unit === unit && u.activeState === "active")) problems.push(`${unit} inte aktiv`);
       }

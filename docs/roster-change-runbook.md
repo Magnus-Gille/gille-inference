@@ -35,13 +35,17 @@ the ticket.
 
 Inside the unit the runner:
 
-0. Re-checks everything the dry run checked, itself and as root: the GGUF hash, the runtime's
-   `--version`, that no directory on the way to an artifact is group- or world-writable, that the
-   gateway's own `gateway.env` lists the key in `HOMESERVER_GRANT_ONLY_MODELS` when the config says
-   `grantOnly: true` (last assignment, as systemd reads it), that the **running** gateway answers
-   403 `model_not_allowed` for the key to the runner's own admin key (which names no model; one
-   admitted gateway request, also in the dry run), and that the listeners on the gateway port and 8091 belong to home-gateway and
-   llama-swap.
+0. Validates that no directory on the way to an artifact is group- or world-writable, then removes
+   group/other write from the GGUF, runtime and projector **before** hashing or executing them (the
+   dry run only reports what it will lock, and never executes a runtime others can still write: its
+   version check then reads "deferred"). It re-checks the GGUF hash, the runtime's `--version`, that
+   `gateway.env` lists the key in `HOMESERVER_GRANT_ONLY_MODELS` when the config says
+   `grantOnly: true` (last assignment, as systemd reads it), and that the **running** gateway hides
+   the key from the runner's admin key, which names no model. For `add` that is one chat request
+   that must get 403 `model_not_allowed` while llama-swap does not know the key, so nothing can load;
+   for `replace` it is the gateway's `/v1/models`, which must list other roster entries but not this
+   one. Both checks go only to the gateway, also in the dry run. Finally the listeners on the gateway
+   port and 8091 must belong to home-gateway and llama-swap.
 1. Opens the exclusive maintenance window (config: 30–60 minutes; the TTL ends 3 minutes before
    the approved end, after the GGUF hash) and drains for at most 60 s.
 2. Refuses, without changing anything, unless at most one model was ready and `/running`
@@ -100,9 +104,10 @@ short-lived key outlives that.
 
 ## Known dependency
 
-The exclusive window takes an `m5-jobd` hold (INFER-604). If the hold cannot be renewed for the
-whole window, the gateway currently releases the fence early (Codex r1, tracked in INFER-604). Until
-that is fixed, run the roster change only while no batch job is queued.
+The exclusive window takes an `m5-jobd` hold (INFER-604). A run is allowed only against a gateway
+whose window is covered by **one** confirmed hold for its whole TTL, never renewed mid-window
+(INFER-604 PR #632). An empty queue is not enough, because a failed renewal would end the fence
+early. Until that gateway is deployed, do not run `roster run`.
 
 ## What it never does
 

@@ -67,6 +67,19 @@ export function lastEnvValue(text: string, key: string): string | undefined {
  * model (the runner's admin key names none) must get 403 model_not_allowed for it. A gateway
  * without grant-only support, or one not restarted with the env, answers anything else.
  */
+/**
+ * For a replace, where the key is already in the roster: the running gateway's /v1/models (seen with
+ * a key that names no model) must be a well-formed list that shows at least one other roster entry
+ * and not this key. A malformed body or an empty list proves nothing.
+ */
+export function gatewayHidesModel(body: unknown, key: string, rosterKeys: ReadonlySet<string>): boolean {
+  const data = (body as { data?: unknown } | null)?.data;
+  if (!Array.isArray(data)) return false;
+  const ids = data.map((m) => (m as { id?: unknown } | null)?.id);
+  if (ids.some((id) => typeof id !== "string")) return false;
+  return !ids.includes(key) && ids.some((id) => id !== key && rosterKeys.has(id as string));
+}
+
 export function grantOnlyEnforced(status: number, body: unknown): boolean {
   const code = (body as { error?: { code?: unknown } } | null)?.error?.code;
   return status === 403 && code === "model_not_allowed";

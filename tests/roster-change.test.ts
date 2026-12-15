@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   attestationFor,
+  gatewayHidesModel,
   grantOnlyEnforced,
   grantOnlyListed,
   lastEnvValue,
@@ -57,6 +58,16 @@ describe("roster config", () => {
     // systemd's EnvironmentFile= keeps the last assignment.
     expect(lastEnvValue("HOMESERVER_GRANT_ONLY_MODELS=qwen4-35b-a3b-q8-swarm\nHOMESERVER_GRANT_ONLY_MODELS=\n", "HOMESERVER_GRANT_ONLY_MODELS")).toBe("");
     expect(lastEnvValue("X=1\nexport HOMESERVER_GRANT_ONLY_MODELS='a,b'\n", "HOMESERVER_GRANT_ONLY_MODELS")).toBe("a,b");
+  });
+
+  it("accepts a replace only when a well-formed gateway catalogue shows other roster entries but not the key", () => {
+    const roster = new Set(["qwen3-30b-instruct", "qwen4-35b-a3b-q8-swarm"]);
+    expect(gatewayHidesModel({ data: [{ id: "qwen3-30b-instruct" }] }, "qwen4-35b-a3b-q8-swarm", roster)).toBe(true);
+    expect(gatewayHidesModel({ data: [{ id: "qwen3-30b-instruct" }, { id: "qwen4-35b-a3b-q8-swarm" }] }, "qwen4-35b-a3b-q8-swarm", roster)).toBe(false);
+    expect(gatewayHidesModel({ data: [] }, "qwen4-35b-a3b-q8-swarm", roster)).toBe(false);
+    expect(gatewayHidesModel({ object: "list" }, "qwen4-35b-a3b-q8-swarm", roster)).toBe(false);
+    expect(gatewayHidesModel({ data: [{ id: 3 }] }, "qwen4-35b-a3b-q8-swarm", roster)).toBe(false);
+    expect(gatewayHidesModel(null, "qwen4-35b-a3b-q8-swarm", roster)).toBe(false);
   });
 
   it("accepts only a live 403 model_not_allowed as proof of grant-only enforcement", () => {

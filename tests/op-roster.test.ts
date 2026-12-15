@@ -198,6 +198,14 @@ describe("op roster", () => {
     expect([...host.units.keys()].filter((n) => !n.endsWith("-dryrun.service"))).toHaveLength(0);
   });
 
+  it("accepts a runtime check deferred until the confirmed run has locked the binary", async () => {
+    const host = new RosterM5();
+    host.dryRun = { runtimeCommitOk: "deferred", artifactsToLock: ["runtime binary"] };
+    finishOnWait(host);
+    expect(await act(host, "run")).toBe(0);
+    expect(host.out.join("\n")).toContain("Görs skrivskyddat för andra vid start: runtime binary.");
+  });
+
   it("refuses a runtime that does not report the pinned commit", async () => {
     const host = new RosterM5();
     host.dryRun = { runtimeCommitOk: false };
