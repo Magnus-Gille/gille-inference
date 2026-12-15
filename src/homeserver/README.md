@@ -1606,4 +1606,5 @@ compare these fields instead of probing the backend.
 The gateway unit must be able to read `/etc/gille-inference/attestations` (no
 `InaccessiblePaths=`/`ProtectSystem` rule hiding it); otherwise the field silently never appears.
 Deploy this gateway, with the id in `HOMESERVER_GRANT_ONLY_MODELS`, before the roster run: the
-roster runner refuses unless the running gateway answers `403 model_not_allowed` for the id.
+roster runner refuses unless the admin-only `GET /admin/models/grant-only` (the loaded list,
+no backend read) names the id.

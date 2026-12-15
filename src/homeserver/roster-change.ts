@@ -67,15 +67,33 @@ export function lastEnvValue(text: string, key: string): string | undefined {
  * model (the runner's admin key names none) must get 403 model_not_allowed for it. A gateway
  * without grant-only support, or one not restarted with the env, answers anything else.
  */
-export function grantOnlyEnforced(status: number, body: unknown): boolean {
-  const code = (body as { error?: { code?: unknown } } | null)?.error?.code;
-  return status === 403 && code === "model_not_allowed";
+/** True only for a well-formed GET /admin/models/grant-only body whose list names the key. */
+export function grantOnlyPolicyLists(body: unknown, key: string): boolean {
+  const list = (body as { grantOnlyModels?: unknown } | null)?.grantOnlyModels;
+  return Array.isArray(list) && list.every((m) => typeof m === "string") && list.includes(key);
+}
+
+/**
+ * Null when the window's evidence proves one confirmed job-queue hold through the window's end
+ * (INFER-604 `holdModel: "single"`; a null hold means no queue is installed, so nothing can end the
+ * fence early), otherwise the reason it does not.
+ */
+export function windowHoldCovers(evidence: { holdModel?: unknown; jobHoldExpiresAt?: unknown; expiresAt?: unknown }): string | null {
+  if (evidence["holdModel"] !== "single") return "the gateway does not report holdModel \"single\" (older gateway)";
+  const expiresAt = typeof evidence["expiresAt"] === "string" ? Date.parse(evidence["expiresAt"]) : NaN;
+  if (!Number.isFinite(expiresAt)) return "the window has no readable expiresAt";
+  const hold = evidence["jobHoldExpiresAt"];
+  if (hold === null) return null;
+  const holdAt = typeof hold === "string" ? Date.parse(hold) : NaN;
+  if (!Number.isFinite(holdAt)) return "jobHoldExpiresAt is missing or unreadable";
+  return holdAt >= expiresAt ? null : "the job-queue hold ends before the window";
 }
 
 export const ROSTER_LIMITS = {
   /** Same floor as gate B and the canary: at least 8 GiB usable host memory before and after. */
   minUsableBytes: 8 * 1024 ** 3,
-  minWindowSeconds: 1560,
+  /** 30 min: the TTL floor plus the 180 s reserve plus time for the mandatory GGUF hash. */
+  minWindowSeconds: 1800,
   maxWindowSeconds: 3600,
   /** Drain before the change, end margin, and time kept for rollback and restoration. */
   drainSeconds: 60,
@@ -270,6 +288,9 @@ export interface RosterReceipt {
   attestationWritten?: unknown;
   keySelfRevoked?: unknown;
   childError?: unknown;
+  promoteOk?: unknown;
+  /** False when the window opened but nothing on the backend was changed. */
+  mutated?: unknown;
 }
 
 /** Finish checks, each failing closed on a missing or malformed field. */
@@ -282,9 +303,16 @@ export function rosterFinishChecks(r: RosterReceipt): Array<[boolean, string]> {
       r.windowClosed === true && (!opened || r.closeError === null),
       opened ? "fönstret släppt och verifierat stängt av gatewayen" : "inget fönster öppnades, och gatewayen bekräftar att inget är aktivt",
     ],
-    [!opened || (r.residencyRead === true && residency !== null && residency.length === 0), "llama-swap har samma laddade modell som före fönstret"],
+    [
+      !opened || (r.mutated === false && residency !== null && residency.length === 0) ||
+        (r.residencyRead === true && residency !== null && residency.length === 0),
+      r.mutated === false && residency !== null && residency.length === 0
+        ? "llama-swap rördes inte (inget ändrades i fönstret)"
+        : "llama-swap har samma laddade modell som före fönstret",
+    ],
     [r.anomaly === null, "ingen OOM-kill och inga ändrade skyddade tjänster"],
     [r.promoted !== true || r.attestationWritten === true, "attesteringen är skriven för den ändrade modellen"],
+    [r.promoteOk !== true || r.attestationWritten === true, "attesteringen finns även när rostern redan stämde"],
   ];
 }
 

@@ -7026,6 +7026,17 @@ export async function handleRequest(
       return;
     }
 
+    // INFER-607: the running grant-only policy, for the roster runner's preflight. Admin only, reads
+    // the loaded config and nothing else (no backend request, no catalogue read).
+    if (path === "/admin/models/grant-only" && method === "GET") {
+      if (!requireAdmin()) return;
+      sendJson(res, 200, { grantOnlyModels: [...(cfg.grantOnlyModels ?? [])] });
+      lctx.status = 200;
+      lctx.outcome = "ok";
+      lctx.admission = "n/a";
+      return;
+    }
+
     // Exclusive maintenance window (#196). The gateway service owns the canonical filesystem
     // lease after service isolation, so an authenticated operator need not receive write access
     // to the lease directory. The opaque release token is returned only to this admin caller and

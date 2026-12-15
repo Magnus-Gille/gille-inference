@@ -61,6 +61,20 @@ describe("attestations", () => {
     expect(readAttestation("/att", "missing", () => t, () => { throw new Error("ENOENT"); })).toBeNull();
   });
 
+  it("re-reads at once when the file is replaced or removed, inside the cache period", () => {
+    clearAttestationCacheForTests();
+    let body: string | null = JSON.stringify(GOOD);
+    let stamp = "1:100:10";
+    const read = (): string => { if (body === null) throw new Error("ENOENT"); return body; };
+    expect(readAttestation("/att", GOOD.model, () => 0, read, () => stamp)?.gguf_sha256).toBe(GOOD.ggufSha256);
+    body = JSON.stringify({ ...GOOD, ggufSha256: "b".repeat(64) });
+    stamp = "2:200:10";
+    expect(readAttestation("/att", GOOD.model, () => 1, read, () => stamp)?.gguf_sha256).toBe("b".repeat(64));
+    body = null;
+    stamp = "missing";
+    expect(readAttestation("/att", GOOD.model, () => 2, read, () => stamp)).toBeNull();
+  });
+
   it("does not trust a file or directory with another owner, group/other write, or a symlink", () => {
     const me = process.getuid?.() ?? 0;
     const dir = mkdtempSync(join(tmpdir(), "att-"));
