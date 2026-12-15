@@ -793,8 +793,8 @@ EOF</pre>
         </p>
 
         <p><strong>Grant-only policy (admin key):</strong></p>
-        <pre>curl https://inference.example.com/admin/models/grant-only \
-  -H "Authorization: Bearer $HS_ADMIN_KEY"</pre>
+        <pre>printf 'Authorization: Bearer %s\n' "$HS_ADMIN_KEY" \
+  | curl -H @- https://inference.example.com/admin/models/grant-only</pre>
         <p>
           Returns <span class="badge mono">{grantOnlyModels}</span>, the list the running gateway has
           loaded. It reads only the gateway's configuration: no model is contacted or loaded. Other

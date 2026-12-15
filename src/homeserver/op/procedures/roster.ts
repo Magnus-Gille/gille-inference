@@ -154,7 +154,7 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
         { title: `Läsande kontroller utan sudo: config (${what}), skyddade tjänster, minne ≥ 8 GiB, oom_kill, inga andra roster-, canary- eller gate-b-enheter.`, why: "Ändringen får bara starta på en frisk box." },
         {
           title: "Gatewayens adress och GPU-adress till ~/roster (0700/0600) och lyssnarkontroll. Ändrar inget på boxen.",
-          why: "Lyssnaren ska vara gatewayens egen innan nyckeln används. Modellfil och runtime görs skrivskyddade för andra först av den bekräftade körningen.",
+          why: "Lyssnaren ska vara gatewayens egen innan nyckeln används. Modellfil och runtime måste redan vara skrivskyddade för andra (chmod go-w av ägaren); annars stoppar torrkörningen.",
           root: ["grep -E '<HOMESERVER_HOST|PORT|GPU-adress>' gateway.env", "ss -ltnpH", "cat /proc/<lyssnar-pid>/cgroup"],
         },
         {
@@ -268,9 +268,6 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
         "Nyckel: admin bekräftad, inget fönster aktivt.",
         `Ändring: ${v(r["action"])} ${v(r["model"])}, GGUF-hash OK: ${v(r["ggufSha256Ok"] === true)}, runtime OK: ${v(r["runtimeCommitOk"] === true)}, modeller i rostern nu: ${v(r["rosterSize"])}.`,
         `Användbart minne: ${v(r["usableGiB"])} GiB. Runner ${v(ctx.state.sha.slice(0, 12))}.`,
-        ...(Array.isArray(r["artifactsToLock"]) && r["artifactsToLock"].length > 0
-          ? [`Görs skrivskyddat för andra vid start: ${v((r["artifactsToLock"] as unknown[]).join(", "))}.`]
-          : []),
         `Om du startar nu: M5:ans modeller är upptagna för alla andra från ca ${v(swedishTime(startMs))} till senast ${v(swedishTime(startMs + (windowSeconds() - 120) * 1000))} (svensk tid), oftast bara några minuter. Nyckeln gäller till ${v(ctx.state.keyExpiresAt === null ? "-" : swedishTime(ctx.state.keyExpiresAt))}.`,
       ];
       if (problems.length > 0) out.push(`Problem: ${problems.length}`);
@@ -301,7 +298,7 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
       if (typeof receipt.startError === "string") out.push(`Startade inte: ${v(receipt.startError)}`);
       if (typeof receipt.promoteError === "string") out.push(`Ändringen misslyckades: ${v(receipt.promoteError)}`);
       if (receipt.mutated === false && typeof receipt.childError === "string") out.push(`Stoppade före ändringen: ${v(receipt.childError)}`);
-      if (receipt.recoveryNeeded === true) out.push("En avbruten ändring finns kvar. Fönstret hålls till sin TTL; lämna kvittot till en agent (promote-manual --recover).");
+      if (receipt.recoveryNeeded === true) out.push("En avbruten ändring finns kvar. Stanna: kör inte promote-manual --recover för hand. Lämna kvittot till en agent; återställningen kräver ägaren och ett nytt exklusivt fönster (INFER-620).");
       if (typeof receipt.anomaly === "string") out.push(`Värdavvikelse: ${v(receipt.anomaly)}. Titta på boxen innan något annat körs.`);
       const residency = Array.isArray(receipt.residency) ? receipt.residency : [];
       if (residency.length > 0) out.push(`llama-swap: ${v(residency.join("; "))}`);

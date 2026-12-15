@@ -42,7 +42,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  accessSync, constants, createReadStream, chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
+  accessSync, constants, createReadStream, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -180,7 +180,7 @@ function readInputs(args: string[]): Inputs {
 }
 
 /** Read-only checks shared by the dry run and the start of a real run. */
-async function staticProblems(inputs: Inputs, lockArtifacts = false): Promise<{ problems: string[]; facts: Record<string, unknown>; sample: HostSample; units: ProtectedUnitState[] }> {
+async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; facts: Record<string, unknown>; sample: HostSample; units: ProtectedUnitState[] }> {
   const { config, spec } = inputs;
   const problems: string[] = [];
   if (process.getuid?.() !== 0) problems.push("the runner must run as root (the live llama-swap config is root-owned)");
@@ -195,10 +195,8 @@ async function staticProblems(inputs: Inputs, lockArtifacts = false): Promise<{ 
       }
     }
   }
-  // The attestation vouches only for files nobody but root or the owner can change. The dry run
-  // reports what it would lock; only the confirmed run (root) removes group/other write, and it does
-  // so BEFORE hashing or executing anything, so the verified bytes are the bytes that stay.
-  const toLock: string[] = [];
+  // The attestation vouches only for files nobody but root or the owner can change; nothing else is
+  // hashed, executed or attested. The runner changes no permissions itself.
   /** The runtime may be executed as root only after its path and permissions are proven safe. */
   let runtimeSafe = false;
   const pathsOk = problems.length === beforeDirs;
@@ -207,26 +205,10 @@ async function staticProblems(inputs: Inputs, lockArtifacts = false): Promise<{ 
       const st = lstatSync(path);
       if (!st.isFile()) {
         problems.push(`the ${label} is not a regular file`);
-      } else if (writableByOthers(st.mode) && label !== "GGUF") {
-        // Only the GGUF has a reviewed digest, verified after locking. A runtime or projector others
-        // could write is never executed or attested (a binary's own --version is not evidence):
-        // its owner fixes it first with chmod go-w.
-        problems.push(`the ${label} is group- or world-writable (run chmod go-w on it as its owner first)`);
       } else if (writableByOthers(st.mode)) {
-        // Only on validated paths: no directory on the way may be writable by others.
-        if (lockArtifacts && pathsOk && problems.length === 0) {
-          try {
-            chmodSync(path, st.mode & 0o7755);
-          } catch (err) {
-            problems.push(`the ${label} could not be locked: ${errorText(err)}`);
-            toLock.push(label);
-            continue;
-          }
-          if (writableByOthers(lstatSync(path).mode)) problems.push(`the ${label} is still group- or world-writable`);
-        } else if (lockArtifacts) {
-          problems.push(`the ${label} is group- or world-writable and was not locked`);
-        }
-        toLock.push(label);
+        // Nothing others can write is hashed, executed or attested: a write handle opened before a
+        // chmod would survive it. The owner removes group/other write first (chmod go-w).
+        problems.push(`the ${label} is group- or world-writable (run chmod go-w on it as its owner first)`);
       } else if (label === "runtime binary") {
         runtimeSafe = pathsOk;
       }
@@ -284,7 +266,7 @@ async function staticProblems(inputs: Inputs, lockArtifacts = false): Promise<{ 
   } catch {
     problems.push("the live llama-swap config cannot be read");
   }
-  if (promotionPending()) problems.push("an earlier promotion was interrupted: promote-manual --recover must run first");
+  if (promotionPending()) problems.push("an earlier promotion was interrupted (promote.pending): stop, do not run promote-manual --recover by hand, and hand the receipt to an agent; recovery needs the owner and a fresh exclusive window (INFER-620)");
   try {
     rosterWindowTtlSeconds(0, config.windowSeconds * 1000, config.windowSeconds);
   } catch {
@@ -313,7 +295,6 @@ async function staticProblems(inputs: Inputs, lockArtifacts = false): Promise<{ 
       ggufSha256Ok: ggufOk,
       runtimeCommitOk: runtimeOk,
       grantOnly: config.grantOnly,
-      artifactsToLock: toLock,
       grantOnlyListed: inputs.grantOnlyListed,
       rosterSize: liveKeys.length,
       gatewayOrigin: inputs.gatewayOrigin,
@@ -472,7 +453,7 @@ async function main(): Promise<void> {
   assertKeyShape(apiKey);
   const outDir = evidenceDir(runId, new Date().toISOString().replace(/[:.]/g, "-"));
 
-  const pre = await staticProblems(inputs, true);
+  const pre = await staticProblems(inputs);
   const summary = { ...pre.facts, windowEnd: windowEndRaw };
   writeEvidence(join(outDir, "plan.json"), `${JSON.stringify(summary, null, 2)}\n`);
   const fetchImpl = boundFetch([inputs.gatewayOrigin, LLAMASWAP_ORIGIN]);
@@ -617,6 +598,8 @@ async function main(): Promise<void> {
             return await changeInsideWindow(opened, deadlineAt);
           } catch (err) {
             childError = errorText(err);
+            // Also an early stop (hold or residency refusal) proves host health before "clean".
+            await checkHost();
             throw err;
           }
         },

@@ -26,8 +26,7 @@ cd ~/repos/gille-inference && git checkout main && git pull --ff-only && npm ci
 npm run op -- roster run
 ```
 
-The tool checks the checkout and the box, asks for the sudo password, and makes the model file and
-runtime read-only for group and others. It mints a short-lived admin key
+The tool checks the checkout and the box and asks for the sudo password. It mints a short-lived admin key
 `op-roster-<run>-k<n>` (2 h) that nobody sees, and dry-runs the runner as root in the unit's exact
 environment. Then it asks the owner to type `roster`, starts the transient root unit and waits.
 When the unit has exited, it verifies the receipt, revokes the key and prints the result block for
@@ -35,11 +34,11 @@ the ticket.
 
 Inside the unit the runner:
 
-0. Validates that no directory on the way to an artifact is group- or world-writable. It removes
-   group/other write from the GGUF **before** hashing it, so the reviewed digest covers the bytes
-   that stay (the dry run only reports what it will lock). A runtime or projector that others can
-   write is refused outright, in the dry run too: it has no reviewed digest, and a binary's own
-   `--version` is no evidence, so its owner runs `chmod go-w` on it first. It re-checks the GGUF hash, the runtime's `--version`, that
+0. Validates that no directory on the way to an artifact, and no artifact (GGUF, runtime,
+   projector), is group- or world-writable; anything else is refused, in the dry run too. The tool
+   changes no permissions itself: a write handle opened before a chmod would survive it, so the
+   owner runs `chmod go-w` on the files before the run (for SWARM's GGUF:
+   `chmod go-w ~/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q8_0.gguf`). It re-checks the GGUF hash, the runtime's `--version`, that
    `gateway.env` lists the key in `HOMESERVER_GRANT_ONLY_MODELS` when the config says
    `grantOnly: true` (last assignment, as systemd reads it), and that the **running** gateway hides
    the key: the admin-only `GET /admin/models/grant-only` must list it. That endpoint returns the
