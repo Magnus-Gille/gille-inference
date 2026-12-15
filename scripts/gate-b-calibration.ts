@@ -247,13 +247,14 @@ export function assertFixedOrigins(env: NodeJS.ProcessEnv): void {
 export function runHeadroom(
   inputs: Pick<Inputs, "requiredUsableBytes" | "budgets" | "reclaim" | "evictsBeforeLoad">,
   prior: string | null,
-): { requiredBytes: number; priorReclaimBytes: number; budgets: ReadonlyMap<string, number>; evictsBeforeLoad: boolean } {
+): { requiredBytes: number; priorReclaimBytes: number; budgets: ReadonlyMap<string, number>; evictsBeforeLoad: boolean; reclaim: ReadonlyMap<string, number> } {
   const priorReload = prior === null ? 0 : (inputs.budgets.get(prior) ?? 0) + GATE_B_LIMITS.minUsableBytes;
   return {
     requiredBytes: Math.max(inputs.requiredUsableBytes, priorReload),
     priorReclaimBytes: prior === null ? 0 : (inputs.reclaim.get(prior) ?? 0),
     budgets: inputs.budgets,
     evictsBeforeLoad: inputs.evictsBeforeLoad,
+    reclaim: inputs.reclaim,
   };
 }
 
@@ -452,7 +453,7 @@ async function main(): Promise<void> {
   const summary = {
     plan: { steps: inputs.plan.steps, loads: inputs.plan.loads, unbudgeted: inputs.plan.unbudgeted, roster: inputs.plan.roster, pairs: inputs.plan.pairs },
     // How a pair's need is counted (INFER-624); choose the pairs with --pair a:b or --no-pairs.
-    pairBudgetRule: inputs.evictsBeforeLoad ? "larger-of-two (llama-swap config has no groups: one model at a time)" : "sum (groups may keep both resident)",
+    pairBudgetRule: inputs.evictsBeforeLoad ? "larger-of-two (llama-swap config has no groups: one model at a time)" : "sum (groups present, or the roster file cannot prove there are none)",
     limits: GATE_B_LIMITS,
     configSha256: inputs.configSha256,
     liveConfigSha256: inputs.liveConfigSha256,

@@ -178,6 +178,42 @@ describe("m5-observe notifier", () => {
     expect(sentKeys.size).toBe(12);
   });
 
+  it("sends a repeated key once and counts it once (INFER-624)", async () => {
+    snapshot("2026-12-14T22:59:00Z", [LISTENER, LISTENER]);
+    const out = dry().stdout;
+    expect(out).toContain("notifier started; 1 critical alert(s) now");
+    expect(out.split("\n").filter((l) => l.startsWith("CRITICAL:"))).toHaveLength(1);
+    expect(out).not.toContain("more, sent next run");
+  });
+
+  it("keeps the footer whole with multi-byte text and over a thousand pending alerts", async () => {
+    const many = Array.from({ length: 1500 }, (_, i) => ({ key: `m${i}`, kind: "exposed_listener", severity: "critical", text: `${i} `.padEnd(280, "ö") }));
+    snapshot("2026-12-14T22:59:00Z", many);
+    await run();
+    const text = received[0].body.text as string;
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(3000);
+    expect(text).toMatch(/…and \d+ more, sent next run \(host_snapshot view=alerts\)$/);
+  });
+
+  it("at the state cap, raises go first and no pending clear is lost", async () => {
+    const old = Object.fromEntries(Array.from({ length: 2000 }, (_, i) => [`old${String(i).padStart(4, "0")}`, "2026-12-14T20:00:00Z"]));
+    writeFileSync(join(state, "state.json"), JSON.stringify({ sent: old }));
+    const fresh = Array.from({ length: 30 }, (_, i) => ({ key: `new${i}`, kind: "exposed_listener", severity: "critical", text: `new ${i}` }));
+    snapshot("2026-12-14T22:59:00Z", fresh);
+    const cleared = new Set<string>();
+    const raised = new Set<string>();
+    for (let i = 0; i < 300 && (cleared.size < 2000 || raised.size < 30); i++) {
+      await run();
+      for (const l of (received[received.length - 1]?.body.text ?? "").split("\n")) {
+        if (l.startsWith("cleared: ")) cleared.add(l.slice(9));
+        if (l.startsWith("CRITICAL: ")) raised.add(l.slice(10));
+      }
+    }
+    expect(received[0].body.text).toContain("CRITICAL: new 0"); // a new critical is not queued behind clears
+    expect(cleared.size).toBe(2000);
+    expect(raised.size).toBe(30);
+  }, 120_000);
+
   it("refuses to run without a usable credential", async () => {
     snapshot("2026-12-14T22:59:00Z", [LISTENER]);
     writeFileSync(join(cred, "ratatoskr"), "RATATOSKR_SEND_API_KEY=\n");

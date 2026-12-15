@@ -1022,7 +1022,9 @@ def collect(ctx):
         base = os.path.basename(p["comm"])
         exe = p.get("exe") or ""  # comm is settable by the process itself; the executable is not
         is_watched = any(n in watched or (n.startswith("python") and "python" in watched) for n in (base, exe) if n)
+        model_server = any(n in MODEL_SERVERS for n in (base, os.path.basename(exe)) if n)
         keep = (p["rss_mib"] >= pol["heavy_rss_mib"] or is_watched or p.get("listens") or p["gpu"]
+                or (model_server and p["rss_mib"] >= pol["critical_model_rss_mib"])
                 or (p["origin"] in ("login-session", "tmux") and p["rss_mib"] >= 64)
                 or (p["origin"] == "m5-job" and not p["supervised"]))
         if not keep:
@@ -1035,7 +1037,6 @@ def collect(ctx):
             reasons.append("rss %.0f MiB" % p["rss_mib"])
         elif is_watched and p["rss_mib"] >= pol["watched_rss_mib"]:
             reasons.append("%s with rss %.0f MiB" % (base, p["rss_mib"]))
-        model_server = any(n in MODEL_SERVERS for n in (base, os.path.basename(exe)) if n)
         if model_server and p["rss_mib"] >= pol["critical_model_rss_mib"] and not reasons:
             # The critical model-server threshold raises on its own, also below heavy_rss_mib.
             reasons.append("model server with rss %.0f MiB" % p["rss_mib"])

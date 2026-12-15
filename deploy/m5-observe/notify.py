@@ -179,9 +179,14 @@ def plan(alerts, gen, state, host=""):
     # A truncated alert list may lack active alerts: nothing is cleared from it.
     truncated = "alerts-truncated" in active
     events = []  # (line, key, raise?)
+    seen = set()  # one snapshot may repeat a key (e.g. a process with several sockets)
     for a in alerts:
-        if a.get("severity") == "critical" and a["key"] not in sent:
-            events.append(("CRITICAL: " + clean(a.get("text") or a["key"]), a["key"], True))
+        key = a["key"]
+        if a.get("severity") == "critical" and key not in sent and key not in seen:
+            seen.add(key)
+            events.append(("CRITICAL: " + clean(a.get("text") or key), key, True))
+    # New criticals go first; clears that do not fit stay in the state as pending, and the state
+    # bound below never drops a pending clear before a hard cap (INFER-624).
     for k in sorted(sent):
         if k not in active and not truncated:
             events.append(("cleared: " + clean(k, 120), k, False))
@@ -189,13 +194,13 @@ def plan(alerts, gen, state, host=""):
     if first:
         n = sum(1 for e in events if e[2])
         lines.append("notifier started; %d critical alert(s) now" % n)
-    head = len(("%s %s:" % (PREFIX, host)).encode())
-    more_reserve = len(MORE_LINE % 99999) + 1
-    used = head + sum(len(line.encode()) + 1 for line in lines)
+    used = len(("%s %s:" % (PREFIX, host)).encode()) + sum(len(line.encode()) + 1 for line in lines)
     taken = 0
     for line, key, is_raise in events:
         size = len(line.encode()) + 1
-        if len(lines) >= MAX_LINES or used + size + more_reserve > MAX_TEXT:
+        left = len(events) - taken - 1  # events after this one, if it is taken
+        reserve = len((MORE_LINE % left).encode()) + 1 if left > 0 else 0
+        if len(lines) >= MAX_LINES or used + size + reserve > MAX_TEXT:
             break
         lines.append(line)
         used += size
@@ -206,9 +211,12 @@ def plan(alerts, gen, state, host=""):
             del sent[key]
     if taken < len(events):
         lines.append(MORE_LINE % (len(events) - taken))
-    if len(sent) > MAX_SENT_KEYS:  # bound the state with keys that are no longer active only
+    # Bound the state. Without a truncated list every inactive key is a pending clear, so only a
+    # hard cap may drop one; with a truncated list nothing is cleared and old keys go first.
+    cap = MAX_SENT_KEYS if truncated else 2 * MAX_SENT_KEYS
+    if len(sent) > cap:
         gone = sorted((v, k) for k, v in sent.items() if k not in active)
-        for _, k in gone[: len(sent) - MAX_SENT_KEYS]:
+        for _, k in gone[: len(sent) - cap]:
             del sent[k]
     return lines, {"sent": sent}
 

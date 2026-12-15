@@ -236,7 +236,19 @@ verify_notify() {
   systemctl is-active --quiet m5-observe-notify.timer || { echo "notify timer not active"; fail=1; }
   # It has delivered at least once (the state exists only after an accepted message). A later
   # failed send is retried by the next run: reported, not fatal.
-  [ -f "$NOTIFY_STATE/state.json" ] || { echo "the notifier has never delivered a message: journalctl -u m5-observe-notify"; fail=1; }
+  # Checked as the notifier account without following links, as notify.py reads it (INFER-624).
+  if [ -L "$NOTIFY_STATE" ] || [ ! -d "$NOTIFY_STATE" ]; then
+    echo "$NOTIFY_STATE is missing or a symlink"; fail=1
+  elif ! (cd / && runuser -u "$NOTIFY_USER" -- /usr/bin/python3 -I -c '
+import json, os, stat, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+st = os.fstat(fd)
+if not stat.S_ISREG(st.st_mode) or st.st_size > (1 << 20): sys.exit(1)
+with os.fdopen(fd, "rb") as f: d = json.loads(f.read())
+sys.exit(0 if isinstance(d, dict) and isinstance(d.get("sent"), dict) else 1)
+' "$NOTIFY_STATE/state.json") 2>/dev/null; then
+    echo "the notifier has never delivered a message: journalctl -u m5-observe-notify"; fail=1
+  fi
   [ "$(systemctl show -p Result --value m5-observe-notify.service)" = success ] \
     || echo "WARNING: last notify run failed (retried each minute): journalctl -u m5-observe-notify" >&2
   [ "$fail" = 0 ] && [ "$PROBE_FAIL" = 0 ] || return 1
@@ -376,16 +388,23 @@ case $cmd in
     if [ "$NOTIFY_OK" = 1 ]; then
       # A reinstall must prove delivery again (new credential or route): drop the old state so
       # the first run sends its "notifier started" message, and verify_notify sees a state file
-      # only if that message was accepted. Removed as the notifier account, never following a link.
-      if [ -d "$NOTIFY_STATE" ]; then
-        [ ! -L "$NOTIFY_STATE" ] || die "$NOTIFY_STATE is a symlink"
-        (cd / && runuser -u "$NOTIFY_USER" -- rm -f -- "$NOTIFY_STATE/state.json") \
-          || die "cannot reset $NOTIFY_STATE/state.json for a fresh delivery"
-      fi
-      if ! systemctl start m5-observe-notify.service; then
-        echo "WARNING: first notify run failed (no message sent): journalctl -u m5-observe-notify" >&2
+      # only if that message was accepted (INFER-624). Removed as the notifier account; rm does not
+      # follow the final link. Any failure here turns only the notifier off (exit 4 below).
+      if [ -L "$NOTIFY_STATE" ]; then
+        echo "WARNING: $NOTIFY_STATE is a symlink; the notifier stays off" >&2
         NOTIFY_OK=0
+      elif [ -d "$NOTIFY_STATE" ]; then
+        if ! (cd / && runuser -u "$NOTIFY_USER" -- rm -f -- "$NOTIFY_STATE/state.json"); then
+          echo "WARNING: cannot reset $NOTIFY_STATE/state.json for a fresh delivery; the notifier stays off" >&2
+          NOTIFY_OK=0
+        fi
       fi
+    fi
+    if [ "$NOTIFY_OK" = 1 ] && ! systemctl start m5-observe-notify.service; then
+      echo "WARNING: first notify run failed (no message sent): journalctl -u m5-observe-notify" >&2
+      NOTIFY_OK=0
+    fi
+    if [ "$NOTIFY_OK" = 1 ]; then
       systemctl enable --now m5-observe-notify.timer || { echo "WARNING: cannot enable the notify timer" >&2; NOTIFY_OK=0; }
       verify_notify || NOTIFY_OK=0
       [ "$NOTIFY_OK" = 1 ] || systemctl disable --now m5-observe-notify.timer 2>/dev/null || true
