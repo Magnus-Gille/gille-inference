@@ -304,8 +304,11 @@ export function rosterFinishChecks(r: RosterReceipt): Array<[boolean, string]> {
       opened ? "fönstret släppt och verifierat stängt av gatewayen" : "inget fönster öppnades, och gatewayen bekräftar att inget är aktivt",
     ],
     [
-      !opened || r.mutated === false || (r.residencyRead === true && residency !== null && residency.length === 0),
-      r.mutated === false ? "llama-swap rördes inte (inget ändrades i fönstret)" : "llama-swap har samma laddade modell som före fönstret",
+      !opened || (r.mutated === false && residency !== null && residency.length === 0) ||
+        (r.residencyRead === true && residency !== null && residency.length === 0),
+      r.mutated === false && residency !== null && residency.length === 0
+        ? "llama-swap rördes inte (inget ändrades i fönstret)"
+        : "llama-swap har samma laddade modell som före fönstret",
     ],
     [r.anomaly === null, "ingen OOM-kill och inga ändrade skyddade tjänster"],
     [r.promoted !== true || r.attestationWritten === true, "attesteringen är skriven för den ändrade modellen"],

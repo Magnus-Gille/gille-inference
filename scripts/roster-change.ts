@@ -199,6 +199,7 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
   // hashed, executed or attested. The runner changes no permissions itself.
   /** The runtime may be executed as root only after its path and permissions are proven safe. */
   let runtimeSafe = false;
+  let ggufSafe = false;
   const pathsOk = problems.length === beforeDirs;
   for (const [label, path] of [["GGUF", spec.gguf], ["runtime binary", spec.runtimeBin], ...(spec.mmproj === null ? [] : [["mmproj", spec.mmproj] as const])] as const) {
     try {
@@ -211,13 +212,16 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
         problems.push(`the ${label} is group- or world-writable (run chmod go-w on it as its owner first)`);
       } else if (label === "runtime binary") {
         runtimeSafe = pathsOk;
+      } else if (label === "GGUF") {
+        ggufSafe = pathsOk;
       }
     } catch {
       problems.push(`the ${label} is missing`);
     }
   }
   let ggufOk = false;
-  try {
+  // Only a validated regular file is read (a FIFO or a writable copy is refused, never hashed).
+  if (ggufSafe) try {
     ggufOk = (await sha256File(spec.gguf)) === config.ggufSha256;
     if (!ggufOk) problems.push("the GGUF sha256 does not match the config");
   } catch {

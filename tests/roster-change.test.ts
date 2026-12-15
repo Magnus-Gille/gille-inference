@@ -177,6 +177,10 @@ describe("attestation and finish", () => {
       if (key === "windowOpened") continue; // absent means "opened": the stricter checks apply
       expect(rosterFinishChecks(broken).every(([ok]) => ok)).toBe(false);
     }
+    // A window that changed nothing is clean only if no residency mismatch was observed.
+    const untouched = { ...good, mutated: false, residencyRead: false };
+    expect(rosterFinishChecks(untouched).every(([ok]) => ok)).toBe(true);
+    expect(rosterFinishChecks({ ...untouched, residency: ["qwen3-30b-instruct was not ready"] }).every(([ok]) => ok)).toBe(false);
     // A changed roster without its attestation is not a GO.
     expect(rosterFinishChecks({ ...good, promoted: true, attestationWritten: false }).every(([ok]) => ok)).toBe(false);
     expect(rosterFinishChecks({ ...good, promoted: true, attestationWritten: true }).every(([ok]) => ok)).toBe(true);
