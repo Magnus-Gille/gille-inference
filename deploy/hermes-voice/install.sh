@@ -41,7 +41,6 @@ HERMES_COMMIT=f97608f178d1ffeca59860195ab7da295f7c8e5f   # tag v2026.9.24 (lates
 PBS_TAG=20261211
 PY_FULL=3.13.18
 PY_SHA256_x86_64=611aa9224aa2888f72cb561e68938a16fd6fdfef92a2bbdaee439adf54b61dca
-PY_SHA256_aarch64=6e0b9d535850b27141d953ebeec44a92e6bef5fe4e72987b14527e4942b1e6f9
 VOICE_URL=https://github.com/rhasspy/piper/releases/download/v0.0.2/voice-sv-se-nst-medium.tar.gz
 VOICE_TGZ_SHA256=0d6cf357d55860162bf1bdd76bd4f0c396ff547e941bfb25df799d6f1866fda9
 VOICE_ONNX_SHA256=df011f56825a59dd1efc080c38a65a1ef70407e60f63050e9246f43a3d7e471e   # CC0 (KBLab, NST)
@@ -57,8 +56,8 @@ ETC=/etc/hermes-voice
 SECRETS=$ETC/secrets.env
 HANDOVER=$ETC/handover/client.env
 OPT=/opt/hermes-voice
-RELEASE=$OPT/$HERMES_COMMIT
-MARKER=$OPT/$HERMES_COMMIT.complete
+RELEASE=$OPT/$HERMES_COMMIT-py$PY_FULL-$PBS_TAG   # a new Hermes or Python pin builds a new release
+MARKER=$RELEASE.complete
 STATE=/var/lib/hermes-voice
 HOME_DIR=$STATE/home
 IMAGE=/var/lib/hermes-voice.img
@@ -111,7 +110,6 @@ fi
 ARCH=$(uname -m)
 case $ARCH in
   x86_64) PY_SHA256=$PY_SHA256_x86_64 ;;
-  aarch64) PY_SHA256=$PY_SHA256_aarch64 ;;
   *) die "no pinned Python build for $ARCH" ;;
 esac
 PY_URL=https://github.com/astral-sh/python-build-standalone/releases/download/$PBS_TAG/cpython-$PY_FULL+$PBS_TAG-$ARCH-unknown-linux-gnu-install_only_stripped.tar.gz
@@ -432,12 +430,15 @@ if [ ! -x "$RELEASE/venv/bin/hermes" ]; then
       rm -rf src/.git
       curl -fsSL --max-time 300 -o python.tgz "$3"
       echo "$8  python.tgz" | sha256sum -c --quiet
-      tar -xzf python.tgz --no-same-owner && rm python.tgz
+      tar -xzf python.tgz --no-same-owner python/
+      rm python.tgz
+      [ -x python/bin/python3 ]
       python/bin/python3 -I -m venv venv
       venv/bin/pip install -q --no-deps --require-hashes -r hermes.txt -r piper.txt -r build.txt
       venv/bin/pip install -q --no-deps --no-build-isolation -e src
       venv/bin/pip check
-      mkdir voices && curl -fsSL --max-time 300 -o voices/voice.tgz "$4"
+      mkdir voices
+      curl -fsSL --max-time 300 -o voices/voice.tgz "$4"
       echo "$5  voices/voice.tgz" | sha256sum -c --quiet
       tar -xzf voices/voice.tgz -C voices sv-se-nst-medium.onnx sv-se-nst-medium.onnx.json MODEL_CARD
       rm voices/voice.tgz
