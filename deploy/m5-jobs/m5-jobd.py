@@ -443,6 +443,14 @@ class Host:
                 return 0, True
         return total, unknown
 
+    def systemd_version(self):
+        """PID 1's systemd major version (cached), or None when it cannot be read."""
+        if getattr(self, "_systemd_version", None) is None:
+            rc, out, _ = self.run([self.systemctl, "--version"])
+            m = re.match(r"systemd (\d+)\b", out) if rc == 0 else None
+            self._systemd_version = int(m.group(1)) if m else None
+        return self._systemd_version
+
     def run(self, argv, timeout=10, capture=True):
         env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "SYSTEMD_PAGER": "", "SYSTEMD_COLORS": "0"}
         try:
@@ -964,6 +972,13 @@ class Daemon:
             log("job %s %s not started: %s" % (job["project"], job["id"], why))
             return
         p = self.pol["projects"][job["project"]]
+        ver = self.host.systemd_version()
+        if ver is None or ver < PRIVATE_PIDS_MIN_SYSTEMD:
+            # A job runs as its project's account, which may also run an interactive session: without
+            # its own PID namespace the job could reach that session's processes through /proc.
+            job.update(state="failed", result="pid_isolation_unavailable", ended_at=now)
+            log("job %s %s not started: systemd %s has no PrivatePIDs=" % (job["project"], job["id"], ver))
+            return
         job.setdefault("unit", "m5job-%s-%s.service" % (job["project"], job["id"]))
         job.setdefault("deadline", now + job["runtime_s"])
         # The command and paths come from the current policy and are checked again now, not at submit.
@@ -1007,6 +1022,9 @@ class Daemon:
             "BindReadOnlyPaths=%s:%s" % (spec_path, SPEC_IN_JOB),
             "TemporaryFileSystem=/dev/shm:size=%d,mode=1777,nosuid,nodev" % p["shm_bytes"],
             "PrivateNetwork=yes", "IPAddressDeny=any", "RestrictAddressFamilies=AF_UNIX", "SocketBindDeny=any",
+            # Own PID namespace and /proc: same-account processes outside the job (an interactive
+            # session of the project) are invisible and unreachable, not just other users' ones.
+            "PrivatePIDs=yes",
             "ProtectProc=invisible", "ProcSubset=pid", "PrivateDevices=yes", "DevicePolicy=closed",
             "NoNewPrivileges=yes", "RestrictSUIDSGID=yes", "ProtectSystem=strict", "ProtectHome=tmpfs",
             # /tmp in RAM, charged to MemoryMax; no disk-backed /var/tmp (only the workdir is writable disk).
@@ -1439,6 +1457,7 @@ class Daemon:
 
 
 CANONICAL_GATEWAY_LEASES = "/run/home-gateway/start-leases.json"
+PRIVATE_PIDS_MIN_SYSTEMD = 257
 CANONICAL_LIFT_MARKER = "/run/m5-host-guard-lift.active"
 
 

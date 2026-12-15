@@ -50,6 +50,7 @@ echo 'populated 1' > '${cg}/m5jobs.slice'/"$slice"/"$unit"/cgroup.events
   put(join(dir, "bin/systemctl"), `#!/bin/bash
 unit="\${@: -1}"
 case $1 in
+  --version) if [ -f '${dir}/systemd-version' ]; then cat '${dir}/systemd-version'; else echo "systemd 259 (259.1)"; fi; exit 0 ;;
   show) if [ -f '${units}'/"$unit" ]; then cat '${units}'/"$unit"; else printf 'LoadState=not-found\\nActiveState=inactive\\nResult=success\\nInvocationID=\\n'; fi ;;
   # Like PID 1: a stopped transient unit that did not fail is unloaded at once (CollectMode=inactive).
   stop) [ -f '${units}'/"$unit" ] && ! grep -q '^ActiveState=failed' '${units}'/"$unit" && rm -f '${units}'/"$unit"
@@ -337,6 +338,15 @@ describe("m5-jobd daemon", () => {
     expect(st.out.job.result).toBe("success");
   });
 
+  it("does not start a job when systemd cannot give it its own PID namespace (same-account session)", async () => {
+    put(join(dir, "systemd-version"), "systemd 255 (255.4-1ubuntu8)\n");
+    await startDaemon(policy());
+    const a = cli("submit", "run", "--mem", "12", "--runtime", "10m");
+    await until(() => cli("status", a.out.id).out.job.state === "failed", "failed");
+    expect(cli("status", a.out.id).out.job.result).toBe("pid_isolation_unavailable");
+    expect(runLog()).toHaveLength(0);
+  });
+
   it("starts the job as a hardened unit and keeps argv out of ExecStart, the journal line and the ledger", async () => {
     await startDaemon(policy());
     const a = cli("submit", "run", "--mem", "12", "--runtime", "10m", "--", "--token", "s3cr3t-value");
@@ -348,7 +358,7 @@ describe("m5-jobd daemon", () => {
     expect(args).toContain(`--unit=m5job-t-${a.out.id}.service`);
     expect(args).toContain("--slice=m5jobs-t.slice");
     expect(args).toContain("--expand-environment=no");
-    for (const p of ["User=tester", `MemoryMax=${12 * GIB}`, "MemorySwapMax=0", "PrivateNetwork=yes", "IPAddressDeny=any",
+    for (const p of ["User=tester", `MemoryMax=${12 * GIB}`, "MemorySwapMax=0", "PrivateNetwork=yes", "IPAddressDeny=any", "PrivatePIDs=yes",
       "PrivateDevices=yes", "NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=tmpfs", "OOMScoreAdjust=1000",
       "TemporaryFileSystem=/run:ro,nosuid,nodev,mode=0755", "RuntimeMaxSec=600", "KillMode=control-group",
       "WorkingDirectory=/var/lib/m5-jobs/work/t", "CapabilityBoundingSet=", "RemainAfterExit=yes", `Group=${ME}`,
