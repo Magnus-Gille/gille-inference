@@ -120,9 +120,9 @@ pushes still prompt, but patterns are bypassable (implicit upstream, combined sh
 offers rulesets on private repositories only with a paid plan. Where none exists, the owner's
 `ACCEPT_UNPROMPTED_PUSH` explicitly accepts that `main` can be overwritten; restore it from any
 clone (`git push --force-with-lease origin <good-sha>:main` by the owner) and revoke the deploy key.
-Only PID-printing forms of `ps`/`pgrep` run unprompted (`ps -p`, `pgrep -f`/`-x`); forms that show
-command lines (`-f`, `-o`, `-a`, `-l`) prompt. `ProtectProc=invisible` limits them to the
-account's own processes anyway.
+Only PID-printing `pgrep -f -- <pattern>` / `pgrep -x -- <pattern>` run unprompted (after `--`
+no further option is parsed); `ps` and every other `pgrep` form prompt, because many spellings
+print command lines. `ProtectProc=invisible` limits them to the account's own processes anyway.
 
 The unit also gets `RestrictNamespaces=yes`, so no child process can create a mount or user
 namespace and start Claude Code under a different policy file. No server-managed (claude.ai
@@ -133,7 +133,7 @@ outranks the file source and this mechanism must be re-checked.
 and the private `/tmp`, `git`, `python3`/`pytest`/`pip`/`uv`, `bash`/`sh`/`./script`, `nohup`,
 `timeout`, `llama-server` from `~/llama.cpp-cpu/bin`, `curl --unix-socket` (use `http://eval/...`
 as URL: the host rule denies `curl *localhost*`), `hf`, and common read/file/process commands
-(`ls`, `cat`, `tail`, `free`, `pgrep -f`, `ps -p`, `ss`, `find`, `wc`, `gzip`, `sha256sum`, `mkdir`, `cp`,
+(`ls`, `cat`, `tail`, `free`, `pgrep -f -- …`, `ss`, `find`, `wc`, `gzip`, `sha256sum`, `mkdir`, `cp`,
 `mv`, `rm`, `kill` and so on). Denied: push to `main` (`git push * main`, `*:main`,
 `refs/heads/main`), `--mirror`, `--all`, reading or editing `~/.ssh` with the file tools, editing `~/.claude.json`, shell profiles and
 `~/.local/bin`. Still prompted: bare `git push`, forced, deleting and pruning pushes, `git <options> push`, edits outside

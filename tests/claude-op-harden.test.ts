@@ -371,8 +371,10 @@ describe("claude-op project allowlist (INFER-621)", () => {
     expect(p).not.toMatch(/push URL[^"]*\(\$push_url/);
     expect(p).toContain("has url.*.insteadOf rewrites");
     expect(p).toContain('if [ "$tmux_ok" = 1 ]; then');
-    expect(dronelab.permissions.ask).toEqual(expect.arrayContaining(["Bash(git push -d *)", "Bash(git push * -d)", "Bash(pgrep * -a*)"]));
-    expect(dronelab.permissions.allow).not.toContain("Bash(ps *)");
+    expect(dronelab.permissions.ask).toEqual(expect.arrayContaining(["Bash(git push -d *)", "Bash(git push * -d)"]));
+    // Process listings that can print argv are not pre-approved; only "pgrep -f|-x -- <pattern>".
+    const procAllow = (dronelab.permissions.allow as string[]).filter((r) => /^Bash\((ps|pgrep)\b/.test(r));
+    expect(procAllow).toEqual(["Bash(pgrep -f -- *)", "Bash(pgrep -x -- *)"]);
     // The abort trap's root rm must not run before the symlink checks.
     expect(p.indexOf('"$ETC/push-accepted" "$ETC/check-view.sh"')).toBeLessThan(p.indexOf("trap 'echo \"aborting"));
     expect(p).toContain('ABORT: $f is a symlink');
