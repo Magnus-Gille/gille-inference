@@ -236,7 +236,21 @@ verify_notify() {
   systemctl is-active --quiet m5-observe-notify.timer || { echo "notify timer not active"; fail=1; }
   # It has delivered at least once (the state exists only after an accepted message). A later
   # failed send is retried by the next run: reported, not fatal.
-  [ -f "$NOTIFY_STATE/state.json" ] || { echo "the notifier has never delivered a message: journalctl -u m5-observe-notify"; fail=1; }
+  # Checked as the notifier account without following links, as notify.py reads it (INFER-624).
+  if [ -L "$NOTIFY_STATE" ] || [ ! -d "$NOTIFY_STATE" ]; then
+    echo "$NOTIFY_STATE is missing or a symlink"; fail=1
+  elif ! (cd / && runuser -u "$NOTIFY_USER" -- /usr/bin/python3 -I -c '
+import json, os, stat, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+st = os.fstat(fd)
+if not stat.S_ISREG(st.st_mode) or st.st_size > (1 << 20): sys.exit(1)
+with os.fdopen(fd, "rb") as f: d = json.loads(f.read())
+sys.exit(0 if isinstance(d, dict) and isinstance(d.get("sent"), dict) else 1)
+' "$NOTIFY_STATE/state.json") 2>/dev/null; then
+    echo "the notifier has never delivered a message: journalctl -u m5-observe-notify"; fail=1
+  elif [ -e "$NOTIFY_STATE/reinstalled" ] || [ -L "$NOTIFY_STATE/reinstalled" ]; then
+    echo "the notifier has not delivered since the reinstall: journalctl -u m5-observe-notify"; fail=1
+  fi
   [ "$(systemctl show -p Result --value m5-observe-notify.service)" = success ] \
     || echo "WARNING: last notify run failed (retried each minute): journalctl -u m5-observe-notify" >&2
   [ "$fail" = 0 ] && [ "$PROBE_FAIL" = 0 ] || return 1
@@ -374,10 +388,32 @@ case $cmd in
     # The sandboxed unit's first run always sends one message (also with nothing critical): it
     # proves the credential and the route. A failed send is retried each minute by the timer.
     if [ "$NOTIFY_OK" = 1 ]; then
-      if ! systemctl start m5-observe-notify.service; then
-        echo "WARNING: first notify run failed (no message sent): journalctl -u m5-observe-notify" >&2
+      # A reinstall must prove delivery again (new credential or route) without forgetting what
+      # was sent (pending "cleared" messages): a marker, created as the notifier account, makes the
+      # next run send "notifier reinstalled" and is removed only after that message was accepted;
+      # verify_notify requires it gone (INFER-624). A fresh install has no state and sends its
+      # "notifier started" message anyway. Any failure here turns only the notifier off (exit 4).
+      if [ -L "$NOTIFY_STATE" ]; then
+        echo "WARNING: $NOTIFY_STATE is a symlink; the notifier stays off" >&2
         NOTIFY_OK=0
+      elif [ -d "$NOTIFY_STATE" ]; then
+        if ! (cd / && runuser -u "$NOTIFY_USER" -- /usr/bin/python3 -I -c '
+import os, stat, sys
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+ok = stat.S_ISREG(os.fstat(fd).st_mode)
+os.close(fd)
+sys.exit(0 if ok else 1)
+' "$NOTIFY_STATE/reinstalled"); then
+          echo "WARNING: cannot mark $NOTIFY_STATE for a fresh delivery; the notifier stays off" >&2
+          NOTIFY_OK=0
+        fi
       fi
+    fi
+    if [ "$NOTIFY_OK" = 1 ] && ! systemctl start m5-observe-notify.service; then
+      echo "WARNING: first notify run failed (no message sent): journalctl -u m5-observe-notify" >&2
+      NOTIFY_OK=0
+    fi
+    if [ "$NOTIFY_OK" = 1 ]; then
       systemctl enable --now m5-observe-notify.timer || { echo "WARNING: cannot enable the notify timer" >&2; NOTIFY_OK=0; }
       verify_notify || NOTIFY_OK=0
       [ "$NOTIFY_OK" = 1 ] || systemctl disable --now m5-observe-notify.timer 2>/dev/null || true

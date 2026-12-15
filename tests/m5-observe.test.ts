@@ -165,6 +165,23 @@ describe("m5-observe collector", () => {
     expect(snap.gpu[0]).toMatchObject({ card: "card0", gtt_used_gib: 60, busy_pct: 97 });
   });
 
+  it("raises the critical model-server threshold on its own, below heavy/watched (INFER-624 P3)", () => {
+    put("/etc/m5-observe/policy.json", JSON.stringify({ heavy_rss_mib: 65536, watched_rss_mib: 65536, critical_model_rss_mib: 4096 }));
+    proc({ pid: 1200, uid: 1000, comm: "llama-server", argv: ["llama-server", "-m", "x.gguf"], rssKiB: 6 * 1024 * 1024, cgroup: "/user.slice/user-1000.slice/session-42.scope" });
+    const snap = collect();
+    const a = snap.alerts.find((x: any) => x.kind === "unsupervised_process" && x.text.includes("pid 1200 "));
+    expect(a?.severity).toBe("critical");
+    expect(a?.text).toContain("model server with rss 6144 MiB");
+  });
+
+  it("keeps an unwatched model server for the critical threshold, also outside login sessions (INFER-624)", () => {
+    put("/etc/m5-observe/policy.json", JSON.stringify({ heavy_rss_mib: 65536, watched_rss_mib: 65536, critical_model_rss_mib: 4096, watched_comms: [] }));
+    proc({ pid: 1201, uid: 1000, comm: "llama-server", argv: ["llama-server", "-m", "x.gguf"], rssKiB: 6 * 1024 * 1024, cgroup: "/user.slice/user-1000.slice/user@1000.service/app.slice/x.service" });
+    const snap = collect();
+    const a = snap.alerts.find((x: any) => x.kind === "unsupervised_process" && x.text.includes("pid 1201 "));
+    expect(a?.severity).toBe("critical");
+  });
+
   it("logs alert transitions once, writes files 0640 and caps history", () => {
     put("/etc/m5-observe/policy.json", JSON.stringify({ history_lines: 10 }));
     collect();

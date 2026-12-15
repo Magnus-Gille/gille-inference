@@ -137,7 +137,11 @@ The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` 
 - **What is sent:** the snapshot's critical alerts are diffed against what was already sent
   (`/var/lib/m5-observe-notify/state.json`). A critical alert not sent yet is pushed, including
   one first raised as a warning that has since become critical. A sent alert that has left the
-  snapshot is pushed as `cleared`. Warnings are never pushed.
+  snapshot is pushed as `cleared`. Warnings are never pushed. One message holds at most 10 lines
+  and 3000 bytes; only the alerts that fit are recorded as sent, and the rest go out on the next
+  run (INFER-624), so a burst is delayed, never dropped. New criticals go before clears; a
+  pending clear stays in the state and is sent later (the state keeps up to 4000 keys, or 2000
+  old ones while the alert list is truncated). A key repeated in one snapshot is sent once.
 - **Why a diff, not a log:** there is no log cursor, so a torn read, a log rewrite or a clock step
   cannot skip an alert. A critical that appears and clears between two runs (about a minute) is
   not seen. An alert that dips back to a warning stays "sent" until it disappears, so a value
@@ -147,7 +151,13 @@ The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` 
   anything. Once the notifier has state, a missing or stale snapshot is itself pushed once as a
   critical `observer-stale` alert, so a dead observer is not silent.
 - **First run:** the first run (no state) always sends a message, even when nothing is critical,
-  so installing it proves the credential and the sandboxed route.
+  so installing it proves the credential and the sandboxed route. On a reinstall `install` creates
+  a `reinstalled` marker in the state directory (as `m5-notify`, without following links); the next
+  run then sends "notifier reinstalled" together with any owed clears, and removes the marker only
+  after that message was accepted. The sent state survives, so no owed `cleared` is lost
+  (INFER-624). A symlinked state directory or a failed marker turns only the notifier off (exit 4).
+  `verify` reads `state.json` as `m5-notify` with `O_NOFOLLOW`, requires a regular file holding
+  valid state, and requires the marker to be gone.
 - **Content:** only the observer's own alert text: program, pid, user, unit, address and port. It
   never includes argv values or other content. A message has at most 10 lines and 3000 bytes.
 - **Delivery:** at least once. The state advances only after Ratatoskr accepts the message, so a

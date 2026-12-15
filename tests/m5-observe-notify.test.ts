@@ -143,6 +143,100 @@ describe("m5-observe notifier", () => {
     expect(received).toHaveLength(0);
   });
 
+  it("marks only delivered alerts as sent: the rest of a burst goes out on the next run (INFER-624)", async () => {
+    const many = Array.from({ length: 14 }, (_, i) => ({ key: `k${i}`, kind: "exposed_listener", severity: "critical", text: `listener ${i}` }));
+    snapshot("2026-12-14T22:59:00Z", many);
+    await run();
+    expect(received).toHaveLength(1);
+    expect(received[0].body.text).toContain("…and 5 more, sent next run");
+    let st = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+    expect(Object.keys(st.sent)).toHaveLength(9);
+    await run();
+    expect(received).toHaveLength(2);
+    const second = received[1].body.text as string;
+    expect(second).not.toContain("notifier started");
+    expect(second.split("\n").filter((l) => l.startsWith("CRITICAL:"))).toHaveLength(5);
+    st = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+    expect(Object.keys(st.sent).sort()).toEqual(many.map((a) => a.key).sort());
+    await run();
+    expect(received).toHaveLength(2); // all delivered: nothing more
+  });
+
+  it("keeps whole lines within the byte cap and defers the rest", async () => {
+    const long = Array.from({ length: 12 }, (_, i) => ({ key: `L${i}`, kind: "exposed_listener", severity: "critical", text: `${i} `.padEnd(400, "x") }));
+    snapshot("2026-12-14T22:59:00Z", long);
+    const sentKeys = new Set<string>();
+    for (let i = 0; i < 6 && sentKeys.size < 12; i++) {
+      await run();
+      const text = received[received.length - 1].body.text as string;
+      expect(Buffer.byteLength(text)).toBeLessThanOrEqual(3000);
+      for (const l of text.split("\n").filter((x) => x.startsWith("CRITICAL:"))) {
+        expect(l).toMatch(/x…$/); // clean() caps a line at 300 chars; never cut mid-message
+        sentKeys.add(l.split(" ")[1]);
+      }
+    }
+    expect(sentKeys.size).toBe(12);
+  });
+
+  it("sends a repeated key once and counts it once (INFER-624)", async () => {
+    snapshot("2026-12-14T22:59:00Z", [LISTENER, LISTENER]);
+    const out = dry().stdout;
+    expect(out).toContain("notifier started; 1 critical alert(s) now");
+    expect(out.split("\n").filter((l) => l.startsWith("CRITICAL:"))).toHaveLength(1);
+    expect(out).not.toContain("more, sent next run");
+  });
+
+  it("keeps the footer whole with multi-byte text and over a thousand pending alerts", async () => {
+    const many = Array.from({ length: 1500 }, (_, i) => ({ key: `m${i}`, kind: "exposed_listener", severity: "critical", text: `${i} `.padEnd(280, "ö") }));
+    snapshot("2026-12-14T22:59:00Z", many);
+    await run();
+    const text = received[0].body.text as string;
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(3000);
+    expect(text).toMatch(/…and \d+ more, sent next run \(host_snapshot view=alerts\)$/);
+  });
+
+  it("at the state cap, raises go first and no pending clear is lost", async () => {
+    const old = Object.fromEntries(Array.from({ length: 2000 }, (_, i) => [`old${String(i).padStart(4, "0")}`, "2026-12-14T20:00:00Z"]));
+    writeFileSync(join(state, "state.json"), JSON.stringify({ sent: old }));
+    const fresh = Array.from({ length: 30 }, (_, i) => ({ key: `new${i}`, kind: "exposed_listener", severity: "critical", text: `new ${i}` }));
+    snapshot("2026-12-14T22:59:00Z", fresh);
+    const cleared = new Set<string>();
+    const raised = new Set<string>();
+    for (let i = 0; i < 300 && (cleared.size < 2000 || raised.size < 30); i++) {
+      await run();
+      for (const l of (received[received.length - 1]?.body.text ?? "").split("\n")) {
+        if (l.startsWith("cleared: ")) cleared.add(l.slice(9));
+        if (l.startsWith("CRITICAL: ")) raised.add(l.slice(10));
+      }
+    }
+    expect(received[0].body.text).toContain("CRITICAL: new 0"); // a new critical is not queued behind clears
+    expect(cleared.size).toBe(2000);
+    expect(raised.size).toBe(30);
+  }, 120_000);
+
+  it("a reinstall marker forces one proving message and keeps pending clears (Claude review r2)", async () => {
+    snapshot("2026-12-14T22:59:00Z", [LISTENER]);
+    await run();
+    expect(received).toHaveLength(1);
+    // Reinstall while the listener went away: the clear is still owed.
+    writeFileSync(join(state, "reinstalled"), "");
+    snapshot("2026-12-14T22:59:30Z", [SWAP]);
+    status = 500;
+    let r = await run();
+    expect(r.code).toBe(1);
+    expect(existsSync(join(state, "reinstalled"))).toBe(true); // not delivered: still owed
+    status = 200;
+    r = await run();
+    expect(r.code).toBe(0);
+    const text = received[received.length - 1].body.text as string;
+    expect(text).toContain("notifier reinstalled; 0 critical alert(s) open");
+    expect(text).toContain(`cleared: ${LISTENER.key}`);
+    expect(existsSync(join(state, "reinstalled"))).toBe(false);
+    const n = received.length;
+    await run();
+    expect(received).toHaveLength(n); // nothing more
+  });
+
   it("refuses to run without a usable credential", async () => {
     snapshot("2026-12-14T22:59:00Z", [LISTENER]);
     writeFileSync(join(cred, "ratatoskr"), "RATATOSKR_SEND_API_KEY=\n");
