@@ -728,16 +728,21 @@ even when the marker and file hashes match.
 `/var/lib/gille-inference/gateway/data/eval.db`; the unit bind-mounts it over `./data` only
 inside its own namespace, so `./data/eval.db` or a stale `EVAL_DB_PATH` in an ordinary shell is a
 different database and would report "no active keys" while the live ones stay valid. Run them as
-the gateway user with the path set explicitly, from the live tree:
+the gateway user with the path set explicitly. `/home/magnus` is 0750, so `sudo -u gille-gateway`
+cannot reach the live tree; run it the way the unit does, with the tree bound into a private
+`/home` (INFER-613 found this):
 
 ```bash
-cd /home/magnus/home-server-eval
-sudo -u gille-gateway env EVAL_DB_PATH=/var/lib/gille-inference/gateway/data/eval.db \
-  node_modules/.bin/tsx src/homeserver/cli.ts keys inventory --scope render
+gwcli() { sudo systemd-run --wait --pipe --collect --quiet --uid=gille-gateway --gid=gille-gateway \
+  -p ProtectHome=tmpfs -p BindReadOnlyPaths=/home/magnus/home-server-eval \
+  -p WorkingDirectory=/home/magnus/home-server-eval -p NoNewPrivileges=yes -p PrivateTmp=yes \
+  -E EVAL_DB_PATH=/var/lib/gille-inference/gateway/data/eval.db -E HOME=/tmp \
+  /home/magnus/home-server-eval/node_modules/.bin/tsx src/homeserver/cli.ts "$@"; }
+gwcli keys inventory --scope render
 ```
 
 Before revoking, the dry-run must list the keys you know exist (for example `krutrok-render`); if
-it lists none, stop: you are on the wrong database. Prefix each command below the same way.
+it lists none, stop: you are on the wrong database. Run each command below through `gwcli` the same way.
 
 **Mandatory before rolling back below the `ask`-scope version (INFER-450).** A gateway build
 without the `ask` scope reads a stored owner `ask` row as owner `inference`, silently re-enabling

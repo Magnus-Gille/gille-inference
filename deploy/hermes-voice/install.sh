@@ -114,7 +114,8 @@ PY_URL=https://github.com/astral-sh/python-build-standalone/releases/download/$P
 PYV="$PY_FULL (pinned build $PBS_TAG, bundled in the release)"
 # The release path names every build input (Hermes commit, Python build, lock files, voice), so a
 # changed pin builds a new release instead of reusing an old one.
-BUILD_ID=$( { printf '%s\n' "$HERMES_COMMIT" "$PY_URL" "$PY_SHA256" "$VOICE_URL" "$VOICE_TGZ_SHA256" "$VOICE_ONNX_SHA256" "$VOICE_JSON_SHA256"
+BUILD_ID=none
+[ "$ACTION" = remove ] || BUILD_ID=$( { printf '%s\n' "$HERMES_COMMIT" "$PY_URL" "$PY_SHA256" "$VOICE_URL" "$VOICE_TGZ_SHA256" "$VOICE_ONNX_SHA256" "$VOICE_JSON_SHA256"
               cat "$HERE"/requirements/{hermes,piper,build}.txt; } | sha256sum | cut -c1-16)
 RELEASE=$OPT/${HERMES_COMMIT:0:12}-py$PY_FULL-$BUILD_ID
 MARKER=$RELEASE.complete   # root-owned, in root-only $OPT, written only after the smoke test passed
@@ -263,8 +264,11 @@ verify() {
   [ -f "$MARKER" ] && [ -x "$RELEASE/venv/bin/python" ] || { echo "FAIL: release $RELEASE missing or incomplete"; fail=1; }
   [[ "$(systemctl show -p ExecStart --value "$UNIT")" == *"path=$RELEASE/venv/bin/python "* ]] \
     || { echo "FAIL: $UNIT does not run $RELEASE"; fail=1; }
-  [ -d "$RELEASE" ] && [ -z "$(find "$RELEASE" ! -type l \( ! -user root -o -perm -o+w -o -perm -g+w \) -print -quit)" ] \
-    || { echo "FAIL: $RELEASE has files not owned by root or group/other-writable"; fail=1; }
+  local bad_files
+  if [ ! -d "$RELEASE" ]; then :   # reported above
+  elif ! bad_files=$(find "$RELEASE" ! -type l \( ! -user root -o -perm -o+w -o -perm -g+w \) -print -quit); then
+    echo "FAIL: cannot scan $RELEASE"; fail=1
+  elif [ -n "$bad_files" ]; then echo "FAIL: $RELEASE has files not owned by root or group/other-writable"; fail=1; fi
   # File boundary as the account (DAC, outside the unit's extra masks).
   local p
   for p in /etc/gille-inference /var/lib/gille-inference /home/magnus /home/claude-op "$SECRETS" "$ETC/handover"; do
@@ -471,8 +475,15 @@ chmod 0644 "$ETC/config.yaml.new"; mv "$ETC/config.yaml.new" "$ETC/config.yaml"
 if [ ! -f "$SECRETS" ]; then
   stamp=$(date -u +%Y%m%d%H%M)
   mint() {  # $1 alias, $2 models -> prints the plaintext key only
-    ( cd "$LIVE_TREE" && sudo -u gille-gateway env EVAL_DB_PATH="$LIVE_DB" node_modules/.bin/tsx src/homeserver/cli.ts \
-        keys mint --alias "$1" --tier guest --scope inference --models "$2" --ttl "$KEY_TTL" ) \
+    # The live tree sits under /home/magnus (0750), which gille-gateway reaches only the way
+    # home-gateway.service does: ProtectHome=tmpfs plus a read-only bind of the tree. --pipe keeps
+    # the key on stdout and out of the journal.
+    systemd-run --wait --pipe --collect --quiet --uid=gille-gateway --gid=gille-gateway \
+      -p ProtectHome=tmpfs -p BindReadOnlyPaths="$LIVE_TREE" -p WorkingDirectory="$LIVE_TREE" \
+      -p NoNewPrivileges=yes -p PrivateTmp=yes -p ProtectSystem=strict -p ReadWritePaths="$(dirname "$LIVE_DB")" \
+      -E EVAL_DB_PATH="$LIVE_DB" -E HOME=/tmp \
+      "$LIVE_TREE/node_modules/.bin/tsx" src/homeserver/cli.ts \
+        keys mint --alias "$1" --tier guest --scope inference --models "$2" --ttl "$KEY_TTL" \
       | grep -Eo '^ *hs_guest_[A-Za-z0-9_-]{43} *$' | tr -d ' '
   }
   hk=$(mint "gille-voice-hermes-$stamp" qwen4-35b-a3b,whisper-1) && [ -n "$hk" ] || die "could not mint the hermes key"
