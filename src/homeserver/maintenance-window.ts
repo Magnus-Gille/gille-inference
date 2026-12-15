@@ -118,6 +118,7 @@ export class ExclusiveMaintenanceWindow {
     this.opening = true;
     let lease: MaintenanceGpuLease | null = null;
     let jobHold: JobQueueHold | null = null;
+    let jobHoldExpiresAtMs = 0;
     let fenceEngaged = false;
     const operationAbort = new AbortController();
     const abortFromClient = (): void => operationAbort.abort();
@@ -148,6 +149,8 @@ export class ExclusiveMaintenanceWindow {
       // is refused instead.
       if (this.deps.jobHold !== undefined) {
         const neededS = Math.ceil((options.ttlMs + 2 * options.drainTimeoutMs) / 1000) + JOB_HOLD_MARGIN_S;
+        // Counted from before the request, so the expiry is never later than m5-jobd's own.
+        const holdAskedAtMs = this.now();
         try {
           jobHold = await this.deps.jobHold.hold(neededS);
         } catch (error) {
@@ -157,6 +160,7 @@ export class ExclusiveMaintenanceWindow {
         if (jobHold !== null && jobHold.ttlS < neededS) {
           throw new RangeError(`the M5 job queue holds at most ${jobHold.ttlS}s; shorten the window (ttl plus twice the drain timeout plus ${JOB_HOLD_MARGIN_S}s)`);
         }
+        if (jobHold !== null) jobHoldExpiresAtMs = holdAskedAtMs + jobHold.ttlS * 1000;
         operationAbort.signal.throwIfAborted();
       }
       // Cover both bounded drain phases as well as the requested command window. Once the drain is
@@ -171,6 +175,11 @@ export class ExclusiveMaintenanceWindow {
       // window deadline, and closeInternal restores both resources together.
       this.controller.setMaintenanceMode(true, options.ttlMs + 1_000, "exclusive");
       const startedAtMs = this.now();
+      // The drain may have overrun its budget (a slow last observation): the hold must still cover
+      // the whole window from now, or the window is refused rather than granted short.
+      if (jobHold !== null && jobHoldExpiresAtMs < startedAtMs + options.ttlMs + JOB_HOLD_MARGIN_S * 1000) {
+        throw new MaintenanceWindowDrainError("the drain took longer than the job-queue hold allows; retry the window");
+      }
       const token = this.createToken();
       const evidence: MaintenanceWindowEvidence = {
         mode: "exclusive",

@@ -460,6 +460,8 @@ while True:
       const l = run("lift", "30");
       expect(l.status, l.stderr).toBe(0);
       expect(l.stderr).toContain("1 batch job(s) are running");
+      // m5-jobd's own marker: no job starts while it exists.
+      expect(existsSync(join(dir, "run/m5-host-guard-lift.active"))).toBe(true);
       env.PATH = env.PATH.replace(/^[^:]*:/, `${join(dir, "bin")}:`);
       expect(run("restore").status).toBe(0);
       const reqs = readFileSync(jobd.log, "utf8").trim().split("\n").map((l) => JSON.parse(l));
@@ -471,9 +473,15 @@ while True:
         { op: "window_release", id: "0193b1c2-7d3e-7abc-8def-000000000002" },
       ]);
       expect(existsSync(join(dir, "run/m5-host-guard-lift.hold"))).toBe(false);
+      expect(existsSync(join(dir, "run/m5-host-guard-lift.active"))).toBe(false);
     } finally {
       jobd.stop();
     }
+  });
+
+  it("rejects zero-padded minutes (bash would read them as octal for the hold)", () => {
+    expect(run("apply").status).toBe(0);
+    expect(run("lift", "0230").stderr).toContain("no leading zero");
   });
 
   it("the longest lift fits the queue's 4 h hold ceiling", async () => {
@@ -510,14 +518,19 @@ while True:
     } finally {
       jobd.stop();
     }
-    rmSync(join(dir, "jobd.sock"), { force: true }); rmSync(join(dir, "jobd.sock.ready"), { force: true }); rmSync(jobd.log, { force: true });
+    rmSync(join(dir, "jobd.sock"), { force: true }); rmSync(join(dir, "jobd.sock.ready"), { force: true });
     jobd = await fakeJobd("persist_fail");
     try {
       env.PATH = env.PATH.replace(/^[^:]*:/, `${join(dir, "bin")}:`);
       const r = run("restore");
       expect(r.status, r.stderr).toBe(0);
       expect(r.stderr).toContain("did not confirm");
-      expect(existsSync(join(dir, "run/m5-host-guard-lift.hold"))).toBe(true);
+      // Both the lift's hold and the renewed one stay recorded, so a later restore can release them.
+      expect(readFileSync(join(dir, "run/m5-host-guard-lift.hold"), "utf8").trim().split("\n")).toEqual([
+        "0193b1c2-7d3e-7abc-8def-000000000002", "0193b1c2-7d3e-7abc-8def-000000000001",
+      ]);
+      // The caps are back, so the lift marker is gone.
+      expect(existsSync(join(dir, "run/m5-host-guard-lift.active"))).toBe(false);
     } finally {
       jobd.stop();
     }

@@ -271,6 +271,9 @@ def fit_check(state, pol, mem, cand, now):
     """
     if any(h["expires_at"] > now for h in state["holds"]):
         return "window_hold"
+    if mem.get("host_guard_lift") is not False:
+        # m5-host-guard lift: login caps are off until restore succeeds (unknown also waits).
+        return "host_guard_lift"
     act = active_items(state)
     if len(act) >= pol["global_slots"]:
         return "no_free_slot"
@@ -307,6 +310,7 @@ class Host:
         self.setfacl = args.setfacl
         self.journalctl = args.journalctl
         self.gateway_leases = args.gateway_leases
+        self.lift_marker = args.lift_marker
         self.trusted_uid = args.trusted_uid
 
     def p(self, path):
@@ -385,6 +389,17 @@ class Host:
             return None
         finally:
             os.close(fd)
+
+    def host_guard_lift(self):
+        """True while m5-host-guard has login caps lifted (its root-owned marker exists), None if unclear."""
+        try:
+            st = os.lstat(self.lift_marker)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return None
+        # Only a root-owned regular file counts; anything else is suspicious, so wait as well.
+        return True if stat.S_ISREG(st.st_mode) and st.st_uid == 0 else None
 
     def gateway_start_leases(self, now):
         """(bytes held by live gateway cold-start leases, any unknown budget). Absent file = none."""
@@ -713,7 +728,7 @@ class Daemon:
         gl, unknown = self.host.gateway_start_leases(now)
         return {"available": mi["available"], "cma_free": mi["cma_free"], "slice_max": smax,
                 "slice_anon_shmem": used, "slice_populated": pop, "gateway_lease_bytes": gl,
-                "gateway_unknown": unknown}
+                "gateway_unknown": unknown, "host_guard_lift": self.host.host_guard_lift()}
 
     # ------------------------------------------------------------ reconcile
 
@@ -1444,6 +1459,8 @@ def build_parser():
     ap.add_argument("--state-dir", default="/var/lib/m5-jobs")
     ap.add_argument("--run-dir", default="/run/m5-jobs")
     ap.add_argument("--gateway-leases", default="/run/home-gateway/start-leases.json")
+    ap.add_argument("--lift-marker", default="/run/m5-host-guard-lift.active",
+                    help="m5-host-guard's lift marker: no job starts while it exists")
     ap.add_argument("--tick", type=float, default=5.0)
     ap.add_argument("--check-policy", action="store_true", help="validate the policy and exit")
     ap.add_argument("--check-paths", action="store_true",

@@ -83,6 +83,9 @@ LIFT=99-m5-host-guard-lift.conf
 JOBD_SOCK=${M5_HOST_GUARD_JOBD_SOCK:-$P/run/m5-jobs/sock/jobd.sock}
 JOBD_UNIT_FILE=${M5_HOST_GUARD_JOBD_UNIT:-$P/etc/systemd/system/m5-jobd.service}
 LIFT_HOLD=$P/run/m5-host-guard-lift.hold
+# While this marker exists m5-jobd starts no job (it reads it itself), so a lift whose restore
+# keeps failing never lets jobs start on an uncapped host, whatever happens to the holds.
+LIFT_MARKER=${M5_HOST_GUARD_LIFT_MARKER:-$P/run/m5-host-guard-lift.active}
 # m5-jobd caps a hold at its max_hold_hours (4 h in the shipped policy); a lift asks for its own
 # length plus 10 minutes, so the longest lift stays below that.
 LIFT_MAX_MIN=230
@@ -756,27 +759,37 @@ jobd_hold() {  # $1 seconds -> prints "<hold id> <running jobs>"; dies when the 
   printf '%s %s\n' "$id" "$(printf '%s' "$resp" | python3 -I -c 'import json,sys; print(len(json.load(sys.stdin).get("active") or []))')"
 }
 
-lift_hold() {  # $1 minutes: hold the job queue for the lift; installed but unreachable = refuse
+valid_ids() { [ -f "$LIFT_HOLD" ] && grep -Ex '[0-9a-f-]{36}' "$LIFT_HOLD" || true; }
+
+write_ids() {  # ids on stdin -> LIFT_HOLD (atomically; empty = removed); fails loudly
+  local tmp=$LIFT_HOLD.new
+  cat >"$tmp" || return 1
+  if [ -s "$tmp" ]; then mv -f "$tmp" "$LIFT_HOLD"; else rm -f "$tmp" "$LIFT_HOLD"; fi
+}
+
+lift_hold() {  # $1 minutes (decimal): mark the lift for m5-jobd and hold the job queue
   local id n
+  # The marker comes first: m5-jobd starts nothing while it exists, whatever happens to holds.
+  : >"$LIFT_MARKER" || die "could not write the lift marker $LIFT_MARKER"
   queue_installed || { rm -f "$LIFT_HOLD"; return 0; }
   [ -S "$JOBD_SOCK" ] || die "the M5 job queue is installed but m5-jobd is not listening; refusing to lift while jobs could start"
   read -r id n < <(jobd_hold $(( $1 * 60 + 600 )) || echo "")
   [ -n "${id:-}" ] || exit 1
-  printf '%s\n' "$id" >"$LIFT_HOLD"
+  printf '%s\n' "$id" | write_ids || die "could not record the job-queue hold"
   [ "${n:-0}" = 0 ] || warn "$n batch job(s) are running on the M5 and keep their memory; new jobs wait until restore"
 }
 
 lift_renew() {  # restore (and its retries): keep the queue held until the caps are back
-  local id n old
-  [ -s "$LIFT_HOLD" ] || return 0
-  old=$(head -n 1 "$LIFT_HOLD" | head -c 64)
-  [ -S "$JOBD_SOCK" ] || { warn "m5-jobd is not listening; the lift's hold could not be renewed"; return 0; }
+  local id n
+  [ -n "$(valid_ids)" ] || return 0
+  [ -S "$JOBD_SOCK" ] || { warn "m5-jobd is not listening; the lift's hold could not be renewed (the lift marker still holds the queue)"; return 0; }
   read -r id n < <(jobd_hold 900 2>/dev/null || echo "")
   if [ -n "${id:-}" ]; then
-    printf '%s\n' "$id" >"$LIFT_HOLD"   # the new hold first, then drop the old one
-    jobd_release_id "$old" || true
+    # The new hold is recorded before any old one is released; old ones stay until confirmed.
+    { printf '%s\n' "$id"; valid_ids; } | write_ids || { warn "could not record the renewed hold"; return 0; }
+    release_ids_except "$id"
   else
-    warn "could not renew the job-queue hold during restore"
+    warn "could not renew the job-queue hold during restore (the lift marker still holds the queue)"
   fi
 }
 
@@ -787,21 +800,29 @@ jobd_release_id() {  # $1 id: true only when m5-jobd confirms (ok, or the hold i
   printf '%s' "$resp" | python3 -I -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("ok") is True or d.get("error") == "not_found" else 1)'
 }
 
-lift_release() {  # after the caps are back; keeps the id (for a later restore) unless confirmed
-  local id
-  [ -s "$LIFT_HOLD" ] || return 0
-  id=$(head -n 1 "$LIFT_HOLD" | head -c 64)
-  if [ -S "$JOBD_SOCK" ] && jobd_release_id "$id"; then
-    rm -f "$LIFT_HOLD"
-  else
-    warn "m5-jobd did not confirm releasing the lift's hold $id; it expires on its own, or run restore again"
+release_ids_except() {  # $1 id to keep ("" = none): keep every id m5-jobd did not confirm
+  local keep=$1 id left=""
+  for id in $(valid_ids); do
+    if [ "$id" = "$keep" ]; then left+="$id"$'\n'
+    elif [ -S "$JOBD_SOCK" ] && jobd_release_id "$id"; then :
+    else left+="$id"$'\n'; fi
+  done
+  printf '%s' "$left" | write_ids || warn "could not update $LIFT_HOLD"
+}
+
+lift_release() {  # only after the caps are back (or rollback is done)
+  release_ids_except ""
+  if [ -n "$(valid_ids)" ]; then
+    warn "m5-jobd did not confirm releasing the lift's hold(s) $(valid_ids | tr '\n' ' ')- they expire on their own, or run restore again"
   fi
+  # The caps are back: jobs may start again (an unconfirmed hold above still expires on its own).
+  rm -f "$LIFT_MARKER"
 }
 
 do_lift() {
   need_root
   local min=${1:-120} uid name
-  [[ $min =~ ^[0-9]+$ ]] && [ "$min" -ge 1 ] && [ "$min" -le "$LIFT_MAX_MIN" ] || die "minutes must be 1..$LIFT_MAX_MIN"
+  [[ $min =~ ^[1-9][0-9]{0,2}$ ]] && [ "$min" -le "$LIFT_MAX_MIN" ] || die "minutes must be 1..$LIFT_MAX_MIN (decimal, no leading zero)"
   [ -s "$ETC/accounts" ] && [ -x "$BIN" ] || die "not installed (run apply first)"
   ! ls "$RUN_DIR"/user-*.slice.d/$LIFT >/dev/null 2>&1 || die "a lift is already active; run restore first"
   # Arm the automatic restore before anything is lifted; no timer, no lift.
@@ -814,6 +835,7 @@ do_lift() {
   fi
   if ! (lift_hold "$min"); then
     systemctl stop m5-host-guard-restore.timer >/dev/null 2>&1 || true
+    lift_release
     die "the cap stays in force"
   fi
   while read -r uid name; do

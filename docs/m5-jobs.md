@@ -61,6 +61,10 @@ starts until `restore` (or the lift's own timer). Each restore attempt first tak
 hold is released only after the caps are back (or at the end of `rollback`), and its id is kept
 when m5-jobd does not confirm the release. If the queue is installed but `m5-jobd` is not
 listening, does not answer or refuses, the lift is refused and the cap stays.
+The lift also writes the root-owned marker `/run/m5-host-guard-lift.active` before taking the
+hold and removes it only after the caps are back. `m5-jobd` itself refuses to start any job
+(reason `host_guard_lift`) while that marker exists or cannot be read safely, so the queue stays
+closed even if every hold expires during a stalled restore.
 
 **Shared Remote Control unit.** `claude-rc.service` (claude-op, `harden.sh`) runs with
 MemoryHigh 7G / MemoryMax 8G, no swap and `OOMPolicy=continue`.

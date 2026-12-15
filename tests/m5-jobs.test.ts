@@ -215,7 +215,7 @@ describe("m5-jobd ordering and fit (pure decision)", () => {
   const now = 1_000_000;
   const job = (id: string, project: string, seq: number, enq: number, cls = "project", mem = 8) =>
     ({ id, project, class: cls, seq, enqueued_at: enq, mem_bytes: mem * GIB, state: "queued" });
-  const fits = { available: 100 * GIB, cma_free: 0, slice_max: 40 * GIB, slice_anon_shmem: 0, slice_populated: false, gateway_lease_bytes: 0, gateway_unknown: false };
+  const fits = { available: 100 * GIB, cma_free: 0, slice_max: 40 * GIB, slice_anon_shmem: 0, slice_populated: false, gateway_lease_bytes: 0, gateway_unknown: false, host_guard_lift: false };
   const pol = policy({
     owner_aging_hours: 6,
     projects: {
@@ -231,6 +231,13 @@ describe("m5-jobd ordering and fit (pure decision)", () => {
     expect(r.status, r.stderr).toBe(0);
     return JSON.parse(r.stdout);
   }
+
+  it("no job starts while m5-host-guard has the login caps lifted, or when that is unclear (INFER-604)", () => {
+    const st = { jobs: [job("p1", "a", 1, now - 30)] };
+    expect(decide(st, { ...fits, host_guard_lift: true } as typeof fits).blocked).toBe("host_guard_lift");
+    expect(decide(st, { ...fits, host_guard_lift: null } as unknown as typeof fits).blocked).toBe("host_guard_lift");
+    expect(decide(st).blocked).toBeNull();
+  });
 
   it("owner goes ahead of a project job that has waited less than 6 h", () => {
     expect(decide({ jobs: [job("p1", "a", 1, now - 3600), job("o1", "o", 2, now, "owner")] }).candidate).toBe("o1");

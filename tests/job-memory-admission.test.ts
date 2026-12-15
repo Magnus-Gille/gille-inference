@@ -23,7 +23,7 @@ import { StartLeaseFile, renderStartLeases } from "../src/homeserver/start-lease
 import { makeError } from "../src/homeserver/errors.js";
 import { loadJobEnforceConfig } from "../src/homeserver/config.js";
 import { AdmissionController } from "../src/homeserver/admission.js";
-import { ExclusiveMaintenanceWindow, MaintenanceWindowBusyError } from "../src/homeserver/maintenance-window.js";
+import { ExclusiveMaintenanceWindow, MaintenanceWindowBusyError, MaintenanceWindowDrainError } from "../src/homeserver/maintenance-window.js";
 import { JobQueueHoldError, SocketJobWindowHold, jobdRequest, type JobWindowHold } from "../src/homeserver/job-window-hold.js";
 
 // INFER-604 PR 2: the gateway's view of the M5 job queue and its start fence.
@@ -321,6 +321,20 @@ describe("maintenance window holds the job queue (INFER-604)", () => {
     expect(w.isBusy()).toBe(false);
   });
 
+  it("refuses the window when a slow drain leaves the hold shorter than the window", async () => {
+    const events: string[] = [];
+    let now = 0;
+    const hold: JobWindowHold = { hold: async (ttl) => { events.push(`hold:${ttl}`); return { id: "h1", ttlS: ttl }; }, release: async (id) => { events.push(`release:${id}`); } };
+    const w = new ExclusiveMaintenanceWindow(ctrl(), {
+      ...base(hold, events),
+      now: () => now,
+      // The last residency observation is slow: it ends 9 s after a 1 s drain budget.
+      observeRunning: async () => { now += 9_000; return []; },
+    });
+    await expect(w.open({ ttlMs: 60_000, drainTimeoutMs: 1_000, model: "m", purpose: "t" })).rejects.toThrow(MaintenanceWindowDrainError);
+    expect(events).toEqual(["hold:67", "release:h1", "gpu-release"]);
+  });
+
   it("a running job (or no answer) refuses the window as busy and gives the GPU lease back", async () => {
     const events: string[] = [];
     const hold: JobWindowHold = { hold: async () => { throw new JobQueueHoldError("batch jobs are running"); }, release: async () => {} };
@@ -410,7 +424,7 @@ lease_bytes, unknown = m.Host.gateway_start_leases(fake, doc["now"])
 pol = m.parse_policy(doc["policy"])
 state = {"jobs": doc["jobs"], "leases": [], "holds": [], "last_start_seq": {}}
 cand = [j for j in state["jobs"] if j["state"] == "queued"][0]
-mem = dict(doc["memory"], gateway_lease_bytes=lease_bytes, gateway_unknown=unknown)
+mem = dict(doc["memory"], gateway_lease_bytes=lease_bytes, gateway_unknown=unknown, host_guard_lift=False)
 print(json.dumps({"lease_bytes": lease_bytes, "unknown": unknown, "blocked": m.fit_check(state, pol, mem, cand, doc["now"])}))
 `;
   const policy = {
