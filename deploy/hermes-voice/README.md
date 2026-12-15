@@ -51,7 +51,7 @@ follow-up ticket, not the dashboard.
 
 `web/index.html` is the push-to-talk voice page for the owner's phone (derived from the gateway's
 `/voice` page). Pairing is a one-time link, `https://<M5>:8446/#k=<HERMES_API_KEY>.<GATEWAY_STT_KEY>`,
-written by `install` to the handover file as `PHONE_PAIR_URL`. `sudo bash deploy/hermes-voice/install.sh pair`
+written by `install` to the handover file as `PHONE_PAIR_URL`. `sudo bash /root/hermes-voice-install.sh pair`
 shows it as a QR code in the terminal (needs `qrencode`) for the phone's camera, so the keys never
 pass through a clipboard, chat or notes app. A URL fragment is never sent to a
 server; the page stores the two keys in the phone's `localStorage`, strips the fragment from the
@@ -63,13 +63,18 @@ ships its own client; that client belongs to the gille-voice project.
 
 ## Owner steps (root on the M5)
 
-From a plain checkout of the accepted merge commit on main (not a worktree, not another project's):
+With the accepted merge commit on main (no local checkout is needed or trusted):
 
 ```bash
-git fetch origin && git checkout --detach <accepted-sha>
-sudo bash deploy/hermes-voice/install.sh plan <accepted-sha>      # read-only preflight
-sudo bash deploy/hermes-voice/install.sh install <accepted-sha>   # installs only that commit's bytes
-sudo bash deploy/hermes-voice/install.sh pair               # QR code: scan with the phone, open in Safari
+SHA=<accepted-full-sha>
+# The installer itself comes from GitHub at that commit into a root-only file, so no local
+# checkout's bytes run as root. It fetches the commit again into a fresh root-owned repository
+# (objects re-hashed, no foreign git config), stages deploy/hermes-voice from it in /run and
+# re-executes the staged copy.
+sudo curl -fsSLo /root/hermes-voice-install.sh "https://raw.githubusercontent.com/Magnus-Gille/gille-inference/$SHA/deploy/hermes-voice/install.sh"
+sudo bash /root/hermes-voice-install.sh plan "$SHA"      # read-only preflight
+sudo bash /root/hermes-voice-install.sh install "$SHA"
+sudo bash /root/hermes-voice-install.sh pair               # QR code: scan with the phone, open in Safari
 ```
 
 Tailnet HTTPS certificates must be on (Tailscale admin console, DNS, HTTPS Certificates); `plan`
@@ -96,7 +101,7 @@ both (`gwcli keys revoke --alias …`, deploy/README.md "Rollback"), delete the 
 
 ## Remove
 
-`sudo bash deploy/hermes-voice/install.sh remove` turns off the phone page (`tailscale serve
+`sudo bash /root/hermes-voice-install.sh remove` turns off the phone page (`tailscale serve
 --https=8446 off`, only when port 8446 holds nothing else), stops and disables the unit and its
 guard and drops its nft tables. Then revoke both keys. Data, image, release and accounts stay until the owner deletes them:
 `systemctl disable --now "$(systemd-escape -p --suffix=mount /var/lib/hermes-voice)"; rm /var/lib/hermes-voice.img; rm -rf

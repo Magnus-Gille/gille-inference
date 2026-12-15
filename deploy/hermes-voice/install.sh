@@ -2,13 +2,14 @@
 # Locked Hermes Agent environment for the gille-voice project on the M5 (INFER-613).
 # Runbook and threat model: deploy/hermes-voice/README.md.
 #
-# Owner-run as root on the M5, from a plain checkout of an accepted commit on main:
-#   sudo bash deploy/hermes-voice/install.sh plan [<sha>]       read-only preflight, changes nothing
-#   sudo bash deploy/hermes-voice/install.sh install <sha>      build, provision, mint keys, start, verify (accepted full SHA = HEAD)
+# Owner-run as root on the M5 (runbook: README "Owner steps"); the installer is fetched from GitHub
+# at the accepted commit to /root/hermes-voice-install.sh, and install/plan re-fetch and stage it:
+#   sudo bash /root/hermes-voice-install.sh plan <sha>      read-only preflight, changes nothing
+#   sudo bash /root/hermes-voice-install.sh install <sha>   build, provision, mint keys, start, verify
 #     (optional CLIENT_IPS="<tailnet IPv4> ..." admits direct API clients besides the phone page)
-#   sudo bash deploy/hermes-voice/install.sh verify             re-run every check on the running unit
-#   sudo bash deploy/hermes-voice/install.sh remove             stop and disable; data and keys stay
-#   sudo bash deploy/hermes-voice/install.sh pair               QR code of the phone pairing link
+#   sudo bash /root/hermes-voice-install.sh verify          re-run every check on the running unit
+#   sudo bash /root/hermes-voice-install.sh remove          stop and disable; data and keys stay
+#   sudo bash /root/hermes-voice-install.sh pair            QR code of the phone pairing link
 #
 # What it builds: system account hermes-voice (no shell, no password, no groups, no sudo, no cron,
 # no linger, no sshd, no tailscaled LocalAPI); Hermes Agent pinned to an upstream commit with
@@ -71,14 +72,15 @@ LIVE_TREE=${LIVE_TREE:-/home/magnus/home-server-eval}
 LIVE_DB=/var/lib/gille-inference/gateway/data/eval.db
 KEY_TTL=7776000   # 90 days; rotation: README "Keys"
 MEM_HIGH=3G MEM_MAX=4G CPU_QUOTA=400% TASKS=256
-HERE=$(cd "$(dirname "$0")" && pwd)
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+SOURCE_REPO=https://github.com/Magnus-Gille/gille-inference.git
 
 die() { echo "ABORT: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null || die "$1 missing"; }
 if [ "$ACTION" = remove ]; then
   # remove is the stop path: it needs only systemd and nft, and works without Tailscale.
   for c in nft systemctl; do need "$c"; done
-  TS_IP=''
+  TS_IP=$(timeout 5 tailscale ip -4 2>/dev/null | head -n1 || true)
 else
   for c in nft nsenter systemctl systemd-run setpriv setfacl getfacl tailscale python3 git curl sha256sum mkfs.ext4 ss findmnt flock numfmt sudo sshd fallocate pgrep; do need "$c"; done
   TS_IP=$(tailscale ip -4 2>/dev/null | head -n1 || true)
@@ -87,29 +89,40 @@ fi
 GATEWAY_URL=http://$TS_IP:$GATEWAY_PORT/v1
 
 # Source identity (install, optional for plan): root installs only bytes of the accepted commit.
-# The checkout must sit at that commit, this running script must be that commit's script, and every
-# asset (launcher, config, lock files, page) is staged from `git archive` of it, not the worktree.
-if [ "$ACTION" = install ] || { [ "$ACTION" = plan ] && [ -n "$ACCEPTED_SHA" ]; }; then
-  [[ $ACCEPTED_SHA =~ ^[0-9a-f]{40}$ ]] || die "usage: $0 $ACTION <accepted-full-sha> (40 hex)"
-  gitr() { git -c safe.directory='*' -C "$HERE" --no-replace-objects "$@"; }
-  REPO_TOP=$(gitr rev-parse --show-toplevel) || die "$HERE is not in a git checkout"
-  [ "$(gitr rev-parse HEAD)" = "$ACCEPTED_SHA" ] || die "checkout HEAD is not $ACCEPTED_SHA"
-  gitr cat-file -e "$ACCEPTED_SHA^{commit}" || die "$ACCEPTED_SHA is not a commit here"
-  rel=${HERE#"$REPO_TOP"/}
-  [ "$(gitr show "$ACCEPTED_SHA:$rel/install.sh" | sha256sum | cut -d' ' -f1)" = "$(sha256sum < "$0" | cut -d' ' -f1)" ] \
-    || die "this install.sh differs from $ACCEPTED_SHA:$rel/install.sh"
-  STAGE=$(mktemp -d /run/hermes-voice-src.XXXXXX); chmod 0700 "$STAGE"
+# The checkout (owned by another user) is never trusted: its object store, config and attributes
+# could hand root other bytes or run filters. Root fetches the commit from GitHub into a fresh
+# root-owned repository with no foreign config (every object re-hashed by fsck), archives
+# deploy/hermes-voice from it into /run, and re-executes the staged install.sh, which does the work.
+if [ -n "${HV_STAGED_DIR:-}" ]; then
+  # The staged child: refuse anything but a root-owned /run stage holding this very script.
+  case $0 in "$HV_STAGED_DIR"/*) ;; *) die "staged run from outside $HV_STAGED_DIR" ;; esac
+  [ "$(stat -c '%u %a' "$HV_STAGED_DIR")" = "0 700" ] || die "stage $HV_STAGED_DIR is not root-only"
+  STAGE=$HV_STAGED_DIR
   trap 'rm -rf "$STAGE"' EXIT
-  git -c safe.directory="*" -C "$REPO_TOP" --no-replace-objects archive "$ACCEPTED_SHA" -- "$rel" | tar -x -C "$STAGE" --no-same-owner || die "cannot stage $ACCEPTED_SHA:$rel"
-  HERE=$STAGE/$rel
-  echo "source: $ACCEPTED_SHA ($rel staged from git)"
-  unset -f gitr
+  echo "source: $ACCEPTED_SHA (fetched from $SOURCE_REPO, staged in $STAGE)"
+elif [ "$ACTION" = install ] || [ "$ACTION" = plan ]; then
+  [[ $ACCEPTED_SHA =~ ^[0-9a-f]{40}$ ]] || die "usage: $0 $ACTION <accepted-full-sha> (40 hex)"
+  STAGE=''
+  trap 'rm -rf "${STAGE:-/nonexistent}"' EXIT
+  STAGE=$(mktemp -d /run/hermes-voice-src.XXXXXX); chmod 0700 "$STAGE"
+  cleangit() { env -i PATH=/usr/bin:/bin HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    git -C "$STAGE/repo" -c transfer.fsckObjects=true -c fetch.fsckObjects=true "$@"; }
+  git init -q --bare "$STAGE/repo"
+  cleangit fetch -q --depth 1 "$SOURCE_REPO" "$ACCEPTED_SHA" || die "cannot fetch $ACCEPTED_SHA from $SOURCE_REPO"
+  [ "$(cleangit rev-parse --verify -q "$ACCEPTED_SHA^{commit}")" = "$ACCEPTED_SHA" ] || die "$ACCEPTED_SHA is not a commit"
+  mkdir "$STAGE/src"
+  cleangit archive "$ACCEPTED_SHA" deploy/hermes-voice | tar -x -C "$STAGE/src" --no-same-owner \
+    || die "cannot stage $ACCEPTED_SHA:deploy/hermes-voice"
+  rm -rf "$STAGE/repo"; unset -f cleangit
+  trap - EXIT   # the staged child owns the stage now and removes it
+  exec env HV_STAGED_DIR="$STAGE" CLIENT_IPS="$CLIENT_IPS" OWNER_LOGIN="${OWNER_LOGIN:-}" \
+    bash "$STAGE/src/deploy/hermes-voice/install.sh" "$ACTION" "$ACCEPTED_SHA"
 fi
 
 serve_off() {  # best effort: turn off only this script's three mounts on $WEB_PORT
   local m
   command -v tailscale >/dev/null || return 0
-  for m in /hermes /stt /; do tailscale serve --https="$WEB_PORT" --set-path "$m" off >/dev/null 2>&1 || true; done
+  for m in /hermes /stt /; do timeout 10 tailscale serve --https="$WEB_PORT" --set-path "$m" off >/dev/null 2>&1 || true; done
 }
 
 # The phone page is served by tailscaled on https://<M5 MagicDNS name>:$WEB_PORT (INFER-617), and
@@ -141,10 +154,15 @@ PY_URL=https://github.com/astral-sh/python-build-standalone/releases/download/$P
 PYV="$PY_FULL (pinned build $PBS_TAG, bundled in the release)"
 # The release path names every build input (Hermes commit, Python build, lock files, voice), so a
 # changed pin builds a new release instead of reusing an old one.
-BUILD_ID=none
-[ "$ACTION" = remove ] || BUILD_ID=$( { printf '%s\n' "$HERMES_COMMIT" "$PY_URL" "$PY_SHA256" "$VOICE_URL" "$VOICE_TGZ_SHA256" "$VOICE_ONNX_SHA256" "$VOICE_JSON_SHA256"
+if [ -n "${HV_STAGED_DIR:-}" ]; then
+BUILD_ID=$( { printf '%s\n' "$HERMES_COMMIT" "$PY_URL" "$PY_SHA256" "$VOICE_URL" "$VOICE_TGZ_SHA256" "$VOICE_ONNX_SHA256" "$VOICE_JSON_SHA256"
               cat "$HERE"/requirements/{hermes,piper,build}.txt; } | sha256sum | cut -c1-16)
 RELEASE=$OPT/${HERMES_COMMIT:0:12}-py$PY_FULL-$BUILD_ID
+else
+  # verify, pair, remove: the release is whatever the installed unit runs (no source tree needed).
+  RELEASE=$(systemctl show -p ExecStart --value "$UNIT" 2>/dev/null | sed -n 's#.*path=\(/opt/hermes-voice/[^ ;]*\)/venv/bin/python .*#\1#p' | head -n1)
+  RELEASE=${RELEASE:-$OPT/not-installed}
+fi
 MARKER=$RELEASE.complete   # root-owned, in root-only $OPT, written only after the smoke test passed
 
 account_ok() {  # the account exists and has no group, shell, password or sudo
@@ -170,7 +188,7 @@ check_clients() {
 }
 
 serve_check() {  # prints problems with $WEB_PORT: foreign handlers, Funnel, and (with "full") missing mounts
-  local st; st=$(tailscale serve status --json 2>/dev/null) || return 1
+  local st; st=$(timeout 10 tailscale serve status --json 2>/dev/null) || return 1
   printf '%s' "$st" | MODE=${1:-} WEB_PORT=$WEB_PORT WEB=$WEB TS_IP=$TS_IP PORT=$PORT GW=$GATEWAY_PORT HOSTPORT="$TS_DNS:$WEB_PORT" python3 -I -c '
 import json, os, sys
 raw = sys.stdin.read().strip()
@@ -247,10 +265,13 @@ fi
 
 if [ "$ACTION" = remove ]; then
   # Stops the agent at once. Keys, data and the account stay until the owner deletes them (README).
-  if other=$(serve_check) && [ -z "$other" ]; then serve_off
-  else echo "NOTE: tailscale serve port $WEB_PORT holds other entries (${other:-status unreadable}); left as is: tailscale serve status"; fi
   systemctl disable --now "$UNIT" "$GUARD" 2>/dev/null || true
   ! systemctl is-active --quiet "$UNIT" || die "$UNIT still active"
+  # Then the phone page, best effort: needs Tailscale up; never blocks the stop above.
+  if [ -z "$TS_IP" ] || ! command -v python3 >/dev/null; then
+    echo "NOTE: Tailscale or python3 unavailable; turn the page off later: tailscale serve --https=$WEB_PORT off"
+  elif other=$(serve_check) && [ -z "$other" ]; then serve_off
+  else echo "NOTE: tailscale serve port $WEB_PORT holds other entries (${other:-status unreadable}); left as is: tailscale serve status"; fi
   nft delete table inet $TABLE 2>/dev/null || true
   nft delete table inet ${TABLE}_in 2>/dev/null || true
   rm -f "$UNIT_FILE" "$GUARD_FILE"; systemctl daemon-reload
@@ -776,4 +797,4 @@ systemctl enable "$UNIT"
 trap 'rm -rf "${STAGE:-/nonexistent}"' EXIT
 echo "== Done. Hermes API server: http://$TS_IP:$PORT/v1 (direct clients: ${CLIENT_IPS:-none})."
 echo "   Phone page: $WEB_ORIGIN/  (tailnet only)"
-echo "   Pair the phone: sudo bash $0 pair   (QR code; owner's tailnet login: $OWNER_LOGIN)"
+echo "   Pair the phone: sudo bash /root/hermes-voice-install.sh pair   (QR code; owner's tailnet login: $OWNER_LOGIN)"
