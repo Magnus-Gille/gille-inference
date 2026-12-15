@@ -77,14 +77,25 @@ queue_route() {  # $1 policy key (= cgroup name the guard spares), $2 account, $
   # m5-jobd reads policy.json only at start (INFER-624): the file is the running policy only when
   # the daemon started after the file last changed (ctime, microseconds). Otherwise a command that
   # is on disk but not loaded would pass here and its submit fail with forbidden/unknown_command.
-  local started changed
-  started=$(date -d "$(systemctl show --timestamp=us+utc -p ExecMainStartTimestamp --value m5-jobd.service)" +%s%6N 2>/dev/null) || return 1
-  changed=$(sudo stat -c %.6Z /etc/m5-jobs/policy.json 2>/dev/null | tr -d .) || return 1
-  [[ $started =~ ^[0-9]{10,}$ && $changed =~ ^[0-9]{10,}$ ]] && [ "$changed" -lt "$started" ] || return 1
-  sudo /usr/bin/python3 -I -c 'import json, sys
-key, acct, exe = sys.argv[1:4]
-p = json.load(open("/etc/m5-jobs/policy.json")).get("projects", {}).get(key) or {}
-sys.exit(0 if p.get("account") == acct and any(c.get("exe") == exe for c in p.get("commands", {}).values()) else 1)' "$1" "$2" "$3" 2>/dev/null
+  # The timestamp is checked on the very file that is read (fstat before and after the read, and
+  # the path still names it), so a replacement during the check cannot pair old time, new content.
+  local started
+  started=$(LC_ALL=C systemctl show --timestamp=us+utc -p ExecMainStartTimestamp --value m5-jobd.service) || return 1
+  [ -n "$started" ] || return 1
+  sudo /usr/bin/python3 -I -c 'import datetime, json, os, sys
+key, acct, exe, started = sys.argv[1:5]
+path = "/etc/m5-jobs/policy.json"
+t = datetime.datetime.strptime(started, "%a %Y-%m-%d %H:%M:%S.%f UTC").replace(tzinfo=datetime.timezone.utc)
+start_ns = (int(t.timestamp()) * 1000000 + t.microsecond) * 1000
+same = lambda a, b: (a.st_dev, a.st_ino, a.st_ctime_ns, a.st_size) == (b.st_dev, b.st_ino, b.st_ctime_ns, b.st_size)
+with open(path, "rb") as f:
+    before = os.fstat(f.fileno())
+    raw = f.read()
+    after = os.fstat(f.fileno())
+if not (same(before, after) and same(before, os.stat(path)) and before.st_ctime_ns < start_ns):
+    sys.exit(1)
+p = json.loads(raw).get("projects", {}).get(key) or {}
+sys.exit(0 if p.get("account") == acct and any(c.get("exe") == exe for c in p.get("commands", {}).values()) else 1)' "$1" "$2" "$3" "$started" 2>/dev/null
 }
 
 disable_all() {  # stop and disable both units; succeed only when both are verified inactive
