@@ -65,7 +65,7 @@ import {
   PromotionRolledBackError,
   type LlamaServingSpec,
 } from "../src/homeserver/manual-promotion.js";
-import { runMaintenanceWindowCommand } from "../src/homeserver/maintenance-window-client.js";
+import { runMaintenanceWindowCommand, type MaintenanceWindowOpeningEvidence } from "../src/homeserver/maintenance-window-client.js";
 import { listenerPids } from "../src/homeserver/op/procedures/gate-b.js";
 import { hostAnomaly, type GuardBaseline } from "../src/homeserver/release-canary.js";
 import {
@@ -207,6 +207,11 @@ async function staticProblems(inputs: Inputs, lockArtifacts = false): Promise<{ 
       const st = lstatSync(path);
       if (!st.isFile()) {
         problems.push(`the ${label} is not a regular file`);
+      } else if (writableByOthers(st.mode) && label !== "GGUF") {
+        // Only the GGUF has a reviewed digest, verified after locking. A runtime or projector others
+        // could write is never executed or attested (a binary's own --version is not evidence):
+        // its owner fixes it first with chmod go-w.
+        problems.push(`the ${label} is group- or world-writable (run chmod go-w on it as its owner first)`);
       } else if (writableByOthers(st.mode)) {
         // Only on validated paths: no directory on the way may be writable by others.
         if (lockArtifacts && pathsOk && problems.length === 0) {
@@ -218,7 +223,6 @@ async function staticProblems(inputs: Inputs, lockArtifacts = false): Promise<{ 
             continue;
           }
           if (writableByOthers(lstatSync(path).mode)) problems.push(`the ${label} is still group- or world-writable`);
-          else if (label === "runtime binary") runtimeSafe = pathsOk;
         } else if (lockArtifacts) {
           problems.push(`the ${label} is group- or world-writable and was not locked`);
         }
@@ -237,19 +241,10 @@ async function staticProblems(inputs: Inputs, lockArtifacts = false): Promise<{ 
   } catch {
     problems.push("the GGUF cannot be read");
   }
-  // Root never executes a binary others can still write: in the dry run such a runtime is checked
-  // only after the confirmed run has locked it ("deferred"); the confirmed run locks first.
-  let runtimeOk: boolean | "deferred" = false;
+  // Root executes the runtime only when no one but root or its owner could have changed it.
+  let runtimeOk = false;
   if (!runtimeSafe) {
-    // Executability is checked without launching anything; only the version check waits.
-    let executable = false;
-    try {
-      accessSync(spec.runtimeBin, constants.X_OK);
-      executable = (lstatSync(spec.runtimeBin).mode & 0o111) !== 0;
-    } catch { /* not executable */ }
-    if (!executable) problems.push("the runtime binary is not executable");
-    else if (toLock.includes("runtime binary") && !lockArtifacts && pathsOk) runtimeOk = "deferred";
-    else problems.push("the runtime binary was not executed: its path or permissions are not proven safe");
+    problems.push("the runtime binary was not executed: its path or permissions are not proven safe");
   } else try {
     accessSync(spec.runtimeBin, constants.X_OK);
     const { stdout, stderr } = await run(spec.runtimeBin, ["--version"], { timeout: 30_000, env: childEnv() });
@@ -540,7 +535,7 @@ async function main(): Promise<void> {
   const safeToRelease = (): boolean => anomaly === null && (!mutated || (!recoveryNeeded && residencyRead && residency.length === 0));
 
   let childError: string | null = null;
-  const changeInsideWindow = async (opened: { runningModels: Array<{ model: string; state: string }> } & Record<string, unknown>, deadlineAt: number): Promise<number> => {
+  const changeInsideWindow = async (opened: MaintenanceWindowOpeningEvidence, deadlineAt: number): Promise<number> => {
     log(`window open (exclusive); ${opened.runningModels.length} model(s) reported resident`);
     // One confirmed m5-jobd hold must cover the whole window (INFER-604); an older gateway that may
     // renew mid-window, or a hold that ends first, stops here before anything changes.
@@ -639,7 +634,7 @@ async function main(): Promise<void> {
   const verdict = endStateVerified && promoteOk && residencyRead && residency.length === 0 && attestationWritten ? "GO" : "NO-GO";
   const keySelfRevoked = endStateVerified ? await selfRevoke(inputs.gatewayOrigin, apiKey, process.env["ROSTER_KEY_ALIAS"], fetchImpl) : false;
   writeEvidence(join(outDir, "receipt.json"), `${JSON.stringify({
-    ...summary, ttlSeconds, verdict, startError, closeError, childError, promoteError, promoteOk, windowOpened, windowClosed, promoted, rolledBack,
+    ...summary, ttlSeconds, verdict, startError, closeError, childError, promoteError, promoteOk, mutated, windowOpened, windowClosed, promoted, rolledBack,
     recoveryNeeded, restoreTarget: target, residency, residencyRead, anomaly, attestationWritten, keySelfRevoked,
   }, null, 2)}\n`);
   writeEvidence(join(outDir, "summary.md"), renderRosterSummary({

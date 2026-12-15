@@ -255,8 +255,7 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
       for (const p of Array.isArray(r["problems"]) ? r["problems"] : []) problems.push(`runnern: ${v(p)}`);
       if (config === null || spec === null || r["model"] !== spec.key || r["action"] !== config.action) problems.push("modell eller åtgärd skiljer sig från configen");
       if (r["ggufSha256Ok"] !== true) problems.push("GGUF-hashen stämmer inte");
-      // "deferred": the runtime is still writable by others; the confirmed run locks it, then checks.
-      if (r["runtimeCommitOk"] !== true && r["runtimeCommitOk"] !== "deferred") problems.push("runtime-binären rapporterar inte rätt commit");
+      if (r["runtimeCommitOk"] !== true) problems.push("runtime-binären rapporterar inte rätt commit");
       for (const unit of PROTECTED_UNITS) {
         if (!protectedUnits.some((u) => u.unit === unit && u.activeState === "active")) problems.push(`${unit} inte aktiv`);
       }
@@ -301,6 +300,7 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
       out.push(`Återladdad modell: ${v(receipt.restoreTarget ?? "ingen låg i minnet")}`);
       if (typeof receipt.startError === "string") out.push(`Startade inte: ${v(receipt.startError)}`);
       if (typeof receipt.promoteError === "string") out.push(`Ändringen misslyckades: ${v(receipt.promoteError)}`);
+      if (receipt.mutated === false && typeof receipt.childError === "string") out.push(`Stoppade före ändringen: ${v(receipt.childError)}`);
       if (receipt.recoveryNeeded === true) out.push("En avbruten ändring finns kvar. Fönstret hålls till sin TTL; lämna kvittot till en agent (promote-manual --recover).");
       if (typeof receipt.anomaly === "string") out.push(`Värdavvikelse: ${v(receipt.anomaly)}. Titta på boxen innan något annat körs.`);
       const residency = Array.isArray(receipt.residency) ? receipt.residency : [];

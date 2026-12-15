@@ -78,7 +78,7 @@ export function grantOnlyPolicyLists(body: unknown, key: string): boolean {
  * (INFER-604 `holdModel: "single"`; a null hold means no queue is installed, so nothing can end the
  * fence early), otherwise the reason it does not.
  */
-export function windowHoldCovers(evidence: Record<string, unknown>): string | null {
+export function windowHoldCovers(evidence: { holdModel?: unknown; jobHoldExpiresAt?: unknown; expiresAt?: unknown }): string | null {
   if (evidence["holdModel"] !== "single") return "the gateway does not report holdModel \"single\" (older gateway)";
   const expiresAt = typeof evidence["expiresAt"] === "string" ? Date.parse(evidence["expiresAt"]) : NaN;
   if (!Number.isFinite(expiresAt)) return "the window has no readable expiresAt";
@@ -289,6 +289,8 @@ export interface RosterReceipt {
   keySelfRevoked?: unknown;
   childError?: unknown;
   promoteOk?: unknown;
+  /** False when the window opened but nothing on the backend was changed. */
+  mutated?: unknown;
 }
 
 /** Finish checks, each failing closed on a missing or malformed field. */
@@ -301,7 +303,10 @@ export function rosterFinishChecks(r: RosterReceipt): Array<[boolean, string]> {
       r.windowClosed === true && (!opened || r.closeError === null),
       opened ? "fönstret släppt och verifierat stängt av gatewayen" : "inget fönster öppnades, och gatewayen bekräftar att inget är aktivt",
     ],
-    [!opened || (r.residencyRead === true && residency !== null && residency.length === 0), "llama-swap har samma laddade modell som före fönstret"],
+    [
+      !opened || r.mutated === false || (r.residencyRead === true && residency !== null && residency.length === 0),
+      r.mutated === false ? "llama-swap rördes inte (inget ändrades i fönstret)" : "llama-swap har samma laddade modell som före fönstret",
+    ],
     [r.anomaly === null, "ingen OOM-kill och inga ändrade skyddade tjänster"],
     [r.promoted !== true || r.attestationWritten === true, "attesteringen är skriven för den ändrade modellen"],
     [r.promoteOk !== true || r.attestationWritten === true, "attesteringen finns även när rostern redan stämde"],

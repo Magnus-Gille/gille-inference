@@ -35,10 +35,11 @@ the ticket.
 
 Inside the unit the runner:
 
-0. Validates that no directory on the way to an artifact is group- or world-writable, then removes
-   group/other write from the GGUF, runtime and projector **before** hashing or executing them (the
-   dry run only reports what it will lock, and never executes a runtime others can still write or whose
-   path is not proven safe: its version check then reads "deferred" or fails). It re-checks the GGUF hash, the runtime's `--version`, that
+0. Validates that no directory on the way to an artifact is group- or world-writable. It removes
+   group/other write from the GGUF **before** hashing it, so the reviewed digest covers the bytes
+   that stay (the dry run only reports what it will lock). A runtime or projector that others can
+   write is refused outright, in the dry run too: it has no reviewed digest, and a binary's own
+   `--version` is no evidence, so its owner runs `chmod go-w` on it first. It re-checks the GGUF hash, the runtime's `--version`, that
    `gateway.env` lists the key in `HOMESERVER_GRANT_ONLY_MODELS` when the config says
    `grantOnly: true` (last assignment, as systemd reads it), and that the **running** gateway hides
    the key: the admin-only `GET /admin/models/grant-only` must list it. That endpoint returns the

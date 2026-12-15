@@ -198,12 +198,19 @@ describe("op roster", () => {
     expect([...host.units.keys()].filter((n) => !n.endsWith("-dryrun.service"))).toHaveLength(0);
   });
 
-  it("accepts a runtime check deferred until the confirmed run has locked the binary", async () => {
+  it("finishes a window that changed nothing as a clean NO-GO and shows why it stopped", async () => {
     const host = new RosterM5();
-    host.dryRun = { runtimeCommitOk: "deferred", artifactsToLock: ["runtime binary"] };
+    host.receipt = {
+      verdict: "NO-GO", mutated: false, promoted: false, residencyRead: false, residency: [], attestationWritten: false,
+      childError: "the maintenance window is not covered by one job-queue hold: the job-queue hold ends before the window",
+    };
     finishOnWait(host);
-    expect(await act(host, "run")).toBe(0);
-    expect(host.out.join("\n")).toContain("Görs skrivskyddat för andra vid start: runtime binary.");
+    await act(host, "run");
+    const text = host.out.join("\n");
+    expect(text).toContain("OK  llama-swap rördes inte (inget ändrades i fönstret)");
+    expect(text).toContain("Stoppade före ändringen: the maintenance window is not covered by one job-queue hold");
+    expect(text).toContain("Resultat: NO-GO");
+    expect(text).not.toContain("NEJ ");
   });
 
   it("refuses a runtime that does not report the pinned commit", async () => {
