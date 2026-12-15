@@ -81,22 +81,40 @@ deny rules still win over any allow). Everywhere else, including `claude-op` and
 units, the host drop-in directory stays empty and the policy is unchanged. This is not an auto or
 bypass mode: `defaultMode` stays `default` and both modes stay disabled.
 
+- `add` aborts if the copy fails and records the digest of the reviewed source file, verified
+  against the installed copy; it never changes the mode of an existing host drop-in directory.
 - `check-policy.sh` (before every start, outside the unit's namespace) additionally requires: the
-  exact digest `add` recorded, root ownership, no symlinks, exactly one file, and a drop-in that holds
+  exact digest `add` recorded, root ownership (also of `/etc/claude-op/projects` and the project
+  directory), no symlinks, exactly one file, and a drop-in that holds
   only `permissions.allow/ask/deny` lists of `Bash(...)`, `Edit(...)` or `Read(...)` rules. It refuses
   single-value keys (a drop-in may not change modes or the managed-only switches), blanket rules
   (`Bash(*)`, bare tool names), and allow rules naming `sudo`, loopback, `/etc/`, `/var/lib/`,
   `/home/magnus`, credentials, `.env` or `.key`. File allow rules must stay under `~/` or `//tmp/`.
-- After the start, `add` reads the drop-in directory **inside** the unit's mount namespace
-  (`nsenter`) and requires exactly the installed file, and requires the host directory to be empty.
+- Before every start the root precheck reads the allowlist **as the service account** (an unreadable
+  managed file would be silently ignored). After the start, `add` reads the drop-in directory
+  **inside** the unit's mount namespace (`nsenter`): exactly the installed file, readable by the
+  account, on a read-only mount; and the host directory must be empty.
 - A project without a file gets no drop-in; an existing one is removed on the next `add`.
 
 **What it does not change.** The allowlist only removes prompts; it grants no OS right. With
 `python3`/`bash` allowed, a session can do anything the account can, so the managed `Read`/`Edit`
 deny rules are defence in depth, as before, and the OS boundary, egress and caps remain the
-boundary. Pushing `main` is denied by pattern and bare/forced/deleting pushes still prompt, but a
-pattern is bypassable from a script: the real guard for `main` is branch protection (a ruleset
-that the deploy key cannot bypass) on the project repository.
+boundary. In particular the account's Claude login (`~/.claude/.credentials.json`) and its deploy
+key are readable by every tool process under the same UID, and public egress stays open: a
+successful prompt injection could exfiltrate them. The `Read`/`Edit` denies do not cover shell I/O.
+This residual risk is the owner's decision (INFER-621); revoke paths: `claude auth logout` /
+claude.ai session revoke for the login, `gh repo deploy-key delete <id>` for the key.
+
+Pushing `main` is denied by pattern, and bare, forced, deleting and `git <opts> push` pushes still
+prompt, but patterns are bypassable (implicit upstream, combined short flags, scripts).
+**Precondition before applying an allowlist that permits `git`:** the project repository protects
+`main` against direct update, force push and deletion with a ruleset that the deploy key cannot
+bypass (ADR-010), verified once from the owner's side.
+
+The unit also gets `RestrictNamespaces=yes`, so no child process can create a mount or user
+namespace and start Claude Code under a different policy file. No server-managed (claude.ai
+console) policy applies to these personal-subscription accounts; if one is ever configured, it
+outranks the file source and this mechanism must be re-checked.
 
 **drone-lab** (`projects/dronelab.json`): no prompt for edits under `~/work/`, reads in the home
 and the private `/tmp`, `git`, `python3`/`pytest`/`pip`/`uv`, `bash`/`sh`/`./script`, `nohup`,
@@ -105,7 +123,7 @@ as URL: the host rule denies `curl *localhost*`), `hf`, and common read/file/pro
 (`ls`, `cat`, `tail`, `free`, `pgrep`, `ps`, `ss`, `find`, `wc`, `gzip`, `sha256sum`, `mkdir`, `cp`,
 `mv`, `rm`, `kill` and so on). Denied: push to `main` (`git push * main`, `*:main`,
 `refs/heads/main`), `--mirror`, `--all`, reading or editing `~/.ssh` with the file tools, editing `~/.claude.json`, shell profiles and
-`~/.local/bin`. Still prompted: bare `git push`, forced and deleting pushes, edits outside
+`~/.local/bin`. Still prompted: bare `git push`, forced and deleting pushes, `git <options> push`, edits outside
 `~/work`, and every command not on the list (for example general `curl` or `wget`).
 
 Apply (owner, needs sudo; restarts the unit and archives open sessions):

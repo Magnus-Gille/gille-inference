@@ -328,7 +328,7 @@ describe("claude-op project allowlist (INFER-621)", () => {
     expect(deny).toEqual(expect.arrayContaining([
       "Bash(git push * main)", "Bash(git push *:main)", "Bash(git push *refs/heads/main*)", "Edit(~/.ssh/**)",
     ]));
-    expect(ask).toEqual(expect.arrayContaining(["Bash(git push)", "Bash(git push *--force*)"]));
+    expect(ask).toEqual(expect.arrayContaining(["Bash(git push)", "Bash(git push *--force*)", "Bash(git * push *)"]));
     expect(allow).toContain("Edit(~/work/**)");
     expect(allow.filter((r) => r.startsWith("Edit("))).toEqual(["Edit(~/work/**)"]);
     expect(allow.some((r) => r.startsWith("Bash(curl") && r !== "Bash(curl --unix-socket *)")).toBe(false);
@@ -346,5 +346,17 @@ describe("claude-op project allowlist (INFER-621)", () => {
     expect(policy).toContain('fail "$d has drop-ins or is not a plain directory"');
     // ExecStartPre runs with "+" (outside the unit's mount namespace), so it checks the host view.
     expect(p).toContain("ExecStartPre=+$ETC/check-egress.sh unit");
+  });
+
+  it("fails closed on a bad copy and checks what the account itself can read", () => {
+    expect(p).toContain('ABORT: installed allowlist differs from $PERMS_SRC');
+    expect(p).toContain('ABORT: cannot copy $PERMS_SRC');
+    expect(p).toContain("$ACCT cannot read its permission allowlist");
+    expect(p).toContain("MISMATCH: $ACCT cannot read its allowlist inside $UNIT");
+    expect(p).toContain("MISMATCH: the allowlist mount in $UNIT is not read-only");
+    expect(p).toContain('for f in "$(dirname "$pe")" "$pe" "$pe/permissions.sha256"');
+    expect(p).toContain("RestrictNamespaces=yes");
+    // An existing host directory is never re-moded before check-policy.sh judges it.
+    expect(p).not.toMatch(/^\s*sudo install -d -o root -g root -m 0755 \/etc\/claude-code\/managed-settings\.d$/m);
   });
 });

@@ -188,10 +188,19 @@ sudo install -d -o root -g root -m 0755 "$ETC"
 if [ -f "$PERMS_SRC" ]; then
   # The unit sees this directory as /etc/claude-code/managed-settings.d; the host directory stays
   # empty (it is only the mount point). check-policy.sh below validates the content and digest.
-  sudo install -d -o root -g root -m 0755 /etc/claude-code/managed-settings.d
-  sudo install -d -o root -g root -m 0755 "$DROPIN_DIR"
-  sudo install -o root -g root -m 0644 "$PERMS_SRC" "$DROPIN.new" && sudo mv -f "$DROPIN.new" "$DROPIN"
-  sudo sha256sum "$DROPIN" | cut -d' ' -f1 | sudo tee "$ETC/permissions.sha256" >/dev/null
+  # Never touch an existing host directory (check-policy.sh judges it as found); only create it.
+  sudo test -e /etc/claude-code/managed-settings.d || sudo -n test -L /etc/claude-code/managed-settings.d \
+    || sudo install -d -o root -g root -m 0755 /etc/claude-code/managed-settings.d
+  src_sha=$(sha256sum "$PERMS_SRC" | cut -d' ' -f1)
+  sudo rm -f "$ETC/permissions.sha256"
+  sudo install -d -o root -g root -m 0755 "$DROPIN_DIR" \
+    || { echo "ABORT: cannot create $DROPIN_DIR"; exit 1; }
+  sudo install -o root -g root -m 0644 "$PERMS_SRC" "$DROPIN.new" \
+    || { echo "ABORT: cannot copy $PERMS_SRC"; exit 1; }
+  sudo mv -f "$DROPIN.new" "$DROPIN" || { echo "ABORT: cannot install $DROPIN"; exit 1; }
+  [ "$(sudo sha256sum "$DROPIN" | cut -d' ' -f1)" = "$src_sha" ] \
+    || { echo "ABORT: installed allowlist differs from $PERMS_SRC"; exit 1; }
+  echo "$src_sha" | sudo tee "$ETC/permissions.sha256" >/dev/null
   sudo chmod 0644 "$ETC/permissions.sha256"
   echo "project permission allowlist: $PERMS_SRC ($(sudo cat "$ETC/permissions.sha256"))"
 else
@@ -245,7 +254,7 @@ pd=$pe/managed-settings.d
 if test -e "$pe/permissions.sha256"; then
   test -d "$pd" && test ! -L "$pd" && test "$(ls -A "$pd")" = 50-project.json \
     || fail "$pd must hold exactly 50-project.json"
-  for f in "$pe/permissions.sha256" "$pd" "$pd/50-project.json"; do
+  for f in "$(dirname "$pe")" "$pe" "$pe/permissions.sha256" "$pd" "$pd/50-project.json"; do
     test ! -L "$f" || fail "$f is a symlink"
     test "$(stat -c '%u %g' "$f")" = "0 0" || fail "$f is not owned by root:root"
     test $(( 0$(stat -c '%a' "$f") & 022 )) = 0 || fail "$f is group- or other-writable"
@@ -408,6 +417,11 @@ test "\$(sha256sum $ETC/claude | cut -d' ' -f1)" = "\$(cat $ETC/claude.sha256)" 
 test "\$(id -nG $ACCT)" = $ACCT || { echo "$ACCT has extra groups" >&2; exit 1; }
 setpriv --reuid=$UID_N --regid=\$(id -g $ACCT) --clear-groups -- cat /etc/claude-code/managed-settings.json /etc/claude-op/rc-settings.json >/dev/null \
   || { echo "$ACCT cannot read the mandatory settings" >&2; exit 1; }
+# INFER-621: Claude Code in the unit must be able to read the project allowlist (else it is ignored).
+if [ -e $ETC/permissions.sha256 ]; then
+  setpriv --reuid=$UID_N --regid=\$(id -g $ACCT) --clear-groups -- cat $DROPIN >/dev/null \
+    || { echo "$ACCT cannot read its permission allowlist" >&2; exit 1; }
+fi
 if [ -e /run/tailscale ]; then
   getfacl -cp /run/tailscale 2>/dev/null | grep -Eqx "user:($ACCT|$UID_N):---" \
     || { echo "/run/tailscale lacks the ACL that denies $ACCT the tailscaled socket" >&2; exit 1; }
@@ -585,6 +599,8 @@ PERMS_BIND=""
 if sudo test -f "$DROPIN"; then
   PERMS_BIND="# INFER-621: the project's reviewed allowlist, visible to this unit only (read-only).
 BindReadOnlyPaths=$DROPIN_DIR:/etc/claude-code/managed-settings.d
+# No new namespaces: a child cannot mount another policy over it and start Claude Code there.
+RestrictNamespaces=yes
 "
 fi
 sudo tee "$GUARD_FILE" >/dev/null <<GUNIT
@@ -713,6 +729,14 @@ fi
 # INFER-621: inside the unit's mount namespace Claude Code must see exactly the installed
 # allowlist (or, without one, the host's empty drop-in directory); on the host it stays empty.
 if [ "${tmux_pid:-0}" -gt 0 ]; then
+  if sudo test -f "$DROPIN"; then
+    sudo nsenter -t "$tmux_pid" -m -- setpriv --reuid="$UID_N" --regid="$(id -g "$ACCT")" --clear-groups -- \
+      cat /etc/claude-code/managed-settings.d/50-project.json >/dev/null 2>&1 \
+      || { echo "MISMATCH: $ACCT cannot read its allowlist inside $UNIT"; fail=1; }
+    case ",$(sudo nsenter -t "$tmux_pid" -m -- findmnt -n -o OPTIONS --target /etc/claude-code/managed-settings.d 2>/dev/null)," in
+      *,ro,*) ;; *) echo "MISMATCH: the allowlist mount in $UNIT is not read-only"; fail=1 ;;
+    esac
+  fi
   seen=$(sudo nsenter -t "$tmux_pid" -m -- sh -c 'd=/etc/claude-code/managed-settings.d; test -d "$d" || exit 0; for f in "$d"/* "$d"/.[!.]*; do test -e "$f" && echo "$(basename "$f") $(sha256sum < "$f" | cut -d" " -f1)"; done; exit 0' 2>/dev/null || echo "?")
   if sudo test -f "$DROPIN"; then
     want_seen="50-project.json $(sudo cat "$ETC/permissions.sha256")"
@@ -721,7 +745,10 @@ if [ "${tmux_pid:-0}" -gt 0 ]; then
   fi
   [ "$seen" = "$want_seen" ] || { echo "MISMATCH: unit sees managed-settings.d '$seen', want '$want_seen'"; fail=1; }
 fi
-[ -z "$(sudo ls -A /etc/claude-code/managed-settings.d 2>/dev/null)" ] || { echo "MISMATCH: host managed-settings.d is not empty"; fail=1; }
+if sudo test -e /etc/claude-code/managed-settings.d; then
+  host_d=$(sudo find /etc/claude-code/managed-settings.d -mindepth 1 -maxdepth 1 -print -quit) || host_d="?"
+  [ -z "$host_d" ] || { echo "MISMATCH: host managed-settings.d is not empty or unreadable"; fail=1; }
+fi
 [ "$fail" = 0 ] || { echo "ABORT: verification failed"; exit 1; }
 printf '%s\n' "$current" | sudo tee "$APPLIED" >/dev/null
 # Enable at boot only after every check and the start have succeeded.
