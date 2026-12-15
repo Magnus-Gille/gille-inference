@@ -269,11 +269,29 @@ verify() {
   elif ! bad_files=$(find "$RELEASE" ! -type l \( ! -user root -o -perm -o+w -o -perm -g+w \) -print -quit); then
     echo "FAIL: cannot scan $RELEASE"; fail=1
   elif [ -n "$bad_files" ]; then echo "FAIL: $RELEASE has files not owned by root or group/other-writable"; fail=1; fi
-  # File boundary as the account (DAC, outside the unit's extra masks).
-  local p
-  for p in /etc/gille-inference /var/lib/gille-inference /home/magnus /home/claude-op "$SECRETS" "$ETC/handover"; do
+  # File boundary as the account (DAC, outside the unit's extra masks). /etc/gille-inference and
+  # /var/lib/gille-inference are 0755 on the M5 and show only names; every entry under them must be
+  # neither readable nor enterable by the account, except the listed public ones, so a new
+  # directory with lax permissions fails closed. Inside the unit both trees are hidden anyway
+  # (InaccessiblePaths, TemporaryFileSystem=/var/lib).
+  as_acct() { setpriv --reuid="$uidn" --regid="$(id -g "$ACCT")" --clear-groups -- "$@"; }
+  as_acct test -r "$RELEASE/venv/bin/python" || { echo "FAIL: setpriv control (account cannot read its release)"; fail=1; }
+  local p paths=()
+  for p in /etc/gille-inference /var/lib/gille-inference /var/lib/gille-inference-accounted; do
+    [ -d "$p" ] || continue
+    while IFS= read -r -d '' e; do
+      case ${e#"$p"/} in blind-context|*.lock) continue ;; esac   # public repo source copy, lock files
+      paths+=("$e")
+    done < <(find "$p" -mindepth 1 -maxdepth 1 -print0)
+  done
+  for p in /etc/gille-inference/gateway /var/lib/gille-inference/gateway; do
+    [ -e "$p" ] || { echo "FAIL: expected protected path $p is missing"; fail=1; }
+  done
+  paths+=(/etc/claude-op /var/lib/m5-observe /home/magnus /home/claude-op "$SECRETS" "$ETC/handover")
+  for p in "${paths[@]}"; do
     [ -e "$p" ] || continue
-    if setpriv --reuid="$uidn" --regid="$(id -g "$ACCT")" --clear-groups -- test -r "$p"; then echo "FAIL: $ACCT can read $p"; fail=1; fi
+    if as_acct test -r "$p"; then echo "FAIL: $ACCT can read $p"; fail=1; fi
+    if [ -d "$p" ] && as_acct test -x "$p"; then echo "FAIL: $ACCT can enter $p"; fail=1; fi
   done
   # Egress as the account (nftables UID rule): only the gateway port on the tailnet IP.
   [ "$(probe_tcp "$ACCT" "$TS_IP" "$GATEWAY_PORT")" = connected ] || { echo "FAIL: $ACCT cannot reach the gateway"; fail=1; }
