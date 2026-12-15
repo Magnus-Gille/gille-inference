@@ -323,9 +323,8 @@ when the drop-in is there (so a pending restart after `gateway-lane on|off` fail
    SHA is already deployed the script does not restart the gateway: use
    `DEPLOY_FORCE_RESTART=1 scripts/deploy-gateway.sh deploy <sha>`.
 4. `sudo scripts/service-isolation.sh verify --service gateway`.
-5. Mint Krutrök's key against the live keystore (see deploy/README.md "Rollback" for the
-   `sudo -u gille-gateway env EVAL_DB_PATH=...` prefix):
-   `keys mint --alias krutrok-render --tier guest --scope render` (at most 90 days). Hand it over out of band; never through a ticket or chat.
+5. Mint Krutrök's key against the live keystore with the `gwcli` helper from deploy/README.md
+   "Rollback": `gwcli keys mint --alias krutrok-render --tier guest --scope render` (at most 90 days). Hand it over out of band; never through a ticket or chat.
 
 **Before any gateway rollback below this version:** an older gateway reads a `render` key as
 guest `inference` (ordinary inference access). Run `keys revoke --scope render --confirm` and check

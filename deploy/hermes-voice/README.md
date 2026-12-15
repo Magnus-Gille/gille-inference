@@ -92,7 +92,7 @@ rules (for example after a client address change) and verifies again. `verify` r
 (deploy/README.md "Rollback"). The Hermes key lives only in `/etc/hermes-voice/secrets.env`
 (root 0600, read by systemd); the client settings in `/etc/hermes-voice/handover/client.env`
 (root 0600, masked from the unit). Neither is printed. Rotation before the 90 days run out: revoke
-both (`keys revoke --alias …`), delete the two files, re-run `install`.
+both (`gwcli keys revoke --alias …`, deploy/README.md "Rollback"), delete the two files, re-run `install`.
 
 ## Remove
 
