@@ -74,6 +74,7 @@ KEY_TTL=7776000   # 90 days; rotation: README "Keys"
 MEM_HIGH=3G MEM_MAX=4G CPU_QUOTA=400% TASKS=256
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 SOURCE_REPO=https://github.com/Magnus-Gille/gille-inference.git
+MAIN_DEPTH=500   # an accepted SHA must be among main's last MAIN_DEPTH commits
 
 die() { echo "ABORT: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null || die "$1 missing"; }
@@ -94,8 +95,11 @@ GATEWAY_URL=http://$TS_IP:$GATEWAY_PORT/v1
 # root-owned repository with no foreign config (every object re-hashed by fsck), archives
 # deploy/hermes-voice from it into /run, and re-executes the staged install.sh, which does the work.
 if [ -n "${HV_STAGED_DIR:-}" ]; then
-  # The staged child: refuse anything but a root-owned /run stage holding this very script.
-  case $0 in "$HV_STAGED_DIR"/*) ;; *) die "staged run from outside $HV_STAGED_DIR" ;; esac
+  # The staged child: refuse anything but a mktemp stage in /run holding this very script
+  # (checked before any trap, so a stray HV_STAGED_DIR can never make root delete another directory).
+  [[ $HV_STAGED_DIR =~ ^/run/hermes-voice-src\.[A-Za-z0-9]{6}$ ]] && [ ! -L "$HV_STAGED_DIR" ] \
+    && [ "$0" = "$HV_STAGED_DIR/src/deploy/hermes-voice/install.sh" ] \
+    || die "HV_STAGED_DIR is internal; run: $0 $ACTION <accepted-full-sha>"
   [ "$(stat -c '%u %a' "$HV_STAGED_DIR")" = "0 700" ] || die "stage $HV_STAGED_DIR is not root-only"
   STAGE=$HV_STAGED_DIR
   trap 'rm -rf "$STAGE"' EXIT
@@ -107,15 +111,22 @@ elif [ "$ACTION" = install ] || [ "$ACTION" = plan ]; then
   STAGE=$(mktemp -d /run/hermes-voice-src.XXXXXX); chmod 0700 "$STAGE"
   cleangit() { env -i PATH=/usr/bin:/bin HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
     git -C "$STAGE/repo" -c transfer.fsckObjects=true -c fetch.fsckObjects=true "$@"; }
-  git init -q --bare "$STAGE/repo"
-  cleangit fetch -q --depth 1 "$SOURCE_REPO" "$ACCEPTED_SHA" || die "cannot fetch $ACCEPTED_SHA from $SOURCE_REPO"
-  [ "$(cleangit rev-parse --verify -q "$ACCEPTED_SHA^{commit}")" = "$ACCEPTED_SHA" ] || die "$ACCEPTED_SHA is not a commit"
+  env -i PATH=/usr/bin:/bin HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    git init -q --bare --template= "$STAGE/repo"
+  # Fetch recent main, not the SHA itself: GitHub serves any fork-network commit by SHA, so only a
+  # commit reachable from main counts as accepted.
+  cleangit fetch -q --depth "$MAIN_DEPTH" "$SOURCE_REPO" refs/heads/main:refs/remotes/main \
+    || die "cannot fetch main from $SOURCE_REPO"
+  [ "$(cleangit rev-parse --verify -q "$ACCEPTED_SHA^{commit}")" = "$ACCEPTED_SHA" ] \
+    && cleangit merge-base --is-ancestor "$ACCEPTED_SHA" refs/remotes/main \
+    || die "$ACCEPTED_SHA is not among the last $MAIN_DEPTH commits on main"
   mkdir "$STAGE/src"
   cleangit archive "$ACCEPTED_SHA" deploy/hermes-voice | tar -x -C "$STAGE/src" --no-same-owner \
     || die "cannot stage $ACCEPTED_SHA:deploy/hermes-voice"
   rm -rf "$STAGE/repo"; unset -f cleangit
   trap - EXIT   # the staged child owns the stage now and removes it
-  exec env HV_STAGED_DIR="$STAGE" CLIENT_IPS="$CLIENT_IPS" OWNER_LOGIN="${OWNER_LOGIN:-}" \
+  exec env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 \
+    HV_STAGED_DIR="$STAGE" CLIENT_IPS="$CLIENT_IPS" OWNER_LOGIN="${OWNER_LOGIN:-}" \
     bash "$STAGE/src/deploy/hermes-voice/install.sh" "$ACTION" "$ACCEPTED_SHA"
 fi
 
@@ -161,7 +172,7 @@ RELEASE=$OPT/${HERMES_COMMIT:0:12}-py$PY_FULL-$BUILD_ID
 else
   # verify, pair, remove: the release is whatever the installed unit runs (no source tree needed).
   RELEASE=$(systemctl show -p ExecStart --value "$UNIT" 2>/dev/null | sed -n 's#.*path=\(/opt/hermes-voice/[^ ;]*\)/venv/bin/python .*#\1#p' | head -n1)
-  RELEASE=${RELEASE:-$OPT/not-installed}
+  [[ $RELEASE =~ ^/opt/hermes-voice/[0-9a-f]{12}-py[0-9.]+-[0-9a-f]{16}$ ]] || RELEASE=$OPT/not-installed
 fi
 MARKER=$RELEASE.complete   # root-owned, in root-only $OPT, written only after the smoke test passed
 
@@ -299,7 +310,10 @@ verify() {
   want User "$ACCT"; want MemoryMax "$(numfmt --from=iec "$MEM_MAX")"; want MemorySwapMax 0
   want NoNewPrivileges yes; want PrivateDevices yes; want ProtectHome yes; want ProtectSystem strict
   [ -n "$(systemctl show -p IPAddressDeny --value "$UNIT")" ] || { echo "FAIL: IPAddressDeny not applied"; fail=1; }
-  [ -z "$(systemctl show -p DropInPaths --value "$UNIT")" ] || { echo "FAIL: $UNIT has drop-ins"; fail=1; }
+  local u
+  for u in "$UNIT" "$GUARD"; do
+    [ -z "$(systemctl show -p DropInPaths --value "$u")" ] || { echo "FAIL: $u has drop-ins"; fail=1; }
+  done
   systemctl is-active --quiet "$GUARD" || { echo "FAIL: $GUARD not active"; fail=1; }
   want BindsTo "$GUARD.service"
   # Nothing of the account runs outside the unit.
@@ -373,7 +387,7 @@ verify() {
   # The config the agent sees is the read-only root copy.
   setpriv --reuid="$uidn" --regid="$(id -g "$ACCT")" --clear-groups -- test -w "$ETC/config.yaml" && { echo "FAIL: config writable by $ACCT"; fail=1; }
   [ "$fail" = 0 ] || return 1
-  echo "verify OK: $UNIT on $TS_IP:$PORT, egress gateway only, toolsets: memory"
+  echo "verify OK: $UNIT on $TS_IP:$PORT, egress gateway only, toolsets: memory (installed release $(basename "$RELEASE"))"
 }
 
 verify_web() {  # the phone page: our serve config on $WEB_PORT and the root-owned page
