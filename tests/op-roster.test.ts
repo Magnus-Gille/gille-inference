@@ -45,7 +45,7 @@ class RosterM5 extends FakeM5 {
     const report = {
       dryRun: true,
       backendRequests: 0,
-      gatewayRequests: 2,
+      gatewayRequests: 3,
       grantOnlyLive: status === 200,
       ready: status === 200 && !this.windowActive,
       problems: status === 200 ? [] : [`the key is not admin scope (HTTP ${status})`],

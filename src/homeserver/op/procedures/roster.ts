@@ -248,7 +248,7 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
       const protectedUnits = Array.isArray(r["protected"]) ? (r["protected"] as Array<{ unit?: unknown; activeState?: unknown }>) : [];
       if (r["dryRun"] !== true) problems.push("dryRun saknas");
       if (r["backendRequests"] !== 0) problems.push("backendRequests är inte 0");
-      const wantRequests = config?.grantOnly === true ? 2 : 1;
+      const wantRequests = config?.grantOnly === true ? 3 : 1;
       if (r["gatewayRequests"] !== wantRequests) problems.push("fel antal gateway-anrop i torrkörningen");
       if (config?.grantOnly === true && r["grantOnlyLive"] !== true) problems.push("gatewayen döljer inte modellen för nycklar som inte nämner den");
       if (r["ready"] !== true) problems.push("runnern säger inte ready");

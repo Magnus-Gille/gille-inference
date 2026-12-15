@@ -37,14 +37,16 @@ Inside the unit the runner:
 
 0. Validates that no directory on the way to an artifact is group- or world-writable, then removes
    group/other write from the GGUF, runtime and projector **before** hashing or executing them (the
-   dry run only reports what it will lock, and never executes a runtime others can still write: its
-   version check then reads "deferred"). It re-checks the GGUF hash, the runtime's `--version`, that
+   dry run only reports what it will lock, and never executes a runtime others can still write or whose
+   path is not proven safe: its version check then reads "deferred" or fails). It re-checks the GGUF hash, the runtime's `--version`, that
    `gateway.env` lists the key in `HOMESERVER_GRANT_ONLY_MODELS` when the config says
    `grantOnly: true` (last assignment, as systemd reads it), and that the **running** gateway hides
-   the key from the runner's admin key, which names no model. For `add` that is one chat request
-   that must get 403 `model_not_allowed` while llama-swap does not know the key, so nothing can load;
-   for `replace` it is the gateway's `/v1/models`, which must list other roster entries but not this
-   one. Both checks go only to the gateway, also in the dry run. Finally the listeners on the gateway
+   the key from the runner's admin key, which names no model: the key must be in neither the config
+   nor the running roster (the gateway's well-formed `/v1/models` lists other entries but not it),
+   and then one chat request must get 403 `model_not_allowed`. A gateway that does not enforce can
+   only forward a request for a model llama-swap does not serve, so nothing loads. Both checks go
+   only to the gateway, also in the dry run. A grant-only `replace` is refused for now: the live
+   policy for a key that is already served cannot be proven without loading it. Finally the listeners on the gateway
    port and 8091 must belong to home-gateway and llama-swap.
 1. Opens the exclusive maintenance window (config: 30–60 minutes; the TTL ends 3 minutes before
    the approved end, after the GGUF hash) and drains for at most 60 s.

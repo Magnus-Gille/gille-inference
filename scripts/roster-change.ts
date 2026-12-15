@@ -185,6 +185,7 @@ async function staticProblems(inputs: Inputs, lockArtifacts = false): Promise<{ 
   const problems: string[] = [];
   if (process.getuid?.() !== 0) problems.push("the runner must run as root (the live llama-swap config is root-owned)");
   // Nobody but root or the owner may swap a directory on the way to an artifact either.
+  const beforeDirs = problems.length;
   for (const p of artifactPaths(spec)) {
     for (let dir = dirname(p); dir.startsWith("/home/magnus/"); dir = dirname(dir)) {
       try {
@@ -198,6 +199,9 @@ async function staticProblems(inputs: Inputs, lockArtifacts = false): Promise<{ 
   // reports what it would lock; only the confirmed run (root) removes group/other write, and it does
   // so BEFORE hashing or executing anything, so the verified bytes are the bytes that stay.
   const toLock: string[] = [];
+  /** The runtime may be executed as root only after its path and permissions are proven safe. */
+  let runtimeSafe = false;
+  const pathsOk = problems.length === beforeDirs;
   for (const [label, path] of [["GGUF", spec.gguf], ["runtime binary", spec.runtimeBin], ...(spec.mmproj === null ? [] : [["mmproj", spec.mmproj] as const])] as const) {
     try {
       const st = lstatSync(path);
@@ -205,13 +209,16 @@ async function staticProblems(inputs: Inputs, lockArtifacts = false): Promise<{ 
         problems.push(`the ${label} is not a regular file`);
       } else if (writableByOthers(st.mode)) {
         // Only on validated paths: no directory on the way may be writable by others.
-        if (lockArtifacts && problems.length === 0) {
+        if (lockArtifacts && pathsOk && problems.length === 0) {
           chmodSync(path, st.mode & 0o7755);
           if (writableByOthers(lstatSync(path).mode)) problems.push(`the ${label} is still group- or world-writable`);
+          else if (label === "runtime binary") runtimeSafe = pathsOk;
         } else if (lockArtifacts) {
           problems.push(`the ${label} is group- or world-writable and was not locked`);
         }
         toLock.push(label);
+      } else if (label === "runtime binary") {
+        runtimeSafe = pathsOk;
       }
     } catch {
       problems.push(`the ${label} is missing`);
@@ -227,8 +234,9 @@ async function staticProblems(inputs: Inputs, lockArtifacts = false): Promise<{ 
   // Root never executes a binary others can still write: in the dry run such a runtime is checked
   // only after the confirmed run has locked it ("deferred"); the confirmed run locks first.
   let runtimeOk: boolean | "deferred" = false;
-  if (toLock.includes("runtime binary") && !lockArtifacts) {
-    runtimeOk = "deferred";
+  if (!runtimeSafe) {
+    if (toLock.includes("runtime binary") && !lockArtifacts && pathsOk) runtimeOk = "deferred";
+    else problems.push("the runtime binary was not executed: its path or permissions are not proven safe");
   } else try {
     accessSync(spec.runtimeBin, constants.X_OK);
     const { stdout, stderr } = await run(spec.runtimeBin, ["--version"], { timeout: 30_000, env: childEnv() });
@@ -236,6 +244,9 @@ async function staticProblems(inputs: Inputs, lockArtifacts = false): Promise<{ 
     if (!runtimeOk) problems.push("the runtime binary does not report runtimeCommit");
   } catch {
     problems.push("the runtime binary is missing, not executable or has no --version");
+  }
+  if (config.grantOnly && config.action === "replace") {
+    problems.push("a grant-only replace is not supported yet: the live grant policy of a served key cannot be proven without loading it");
   }
   if (config.grantOnly && !inputs.grantOnlyListed) {
     problems.push(`${spec.key} is not in the gateway's HOMESERVER_GRANT_ONLY_MODELS (deploy the gateway env first)`);
@@ -344,24 +355,23 @@ async function restoreModel(model: string, fetchImpl: typeof fetch): Promise<voi
 /**
  * Proof that the RUNNING gateway hides the grant-only key from a key that does not name it (the
  * runner's admin key names none). Never a completion that could load or evict a model:
- * - action replace (the key is in the roster): the gateway's /v1/models must be well-formed, show
- *   other roster entries, and not this one (gateway only, nothing loads);
- * - action add (the key is not in the roster yet, checked first): a 1-token chat request must get
+ * - action replace: refused (no non-loading way to prove the live policy for a served key yet);
+ * - action add: the key must be in neither the config nor the running roster (gateway /v1/models),
+ *   and then a 1-token chat request must get
  *   403 model_not_allowed, which an enforcing gateway answers before credits, quota or admission. A
  *   gateway that does not enforce forwards it for a model llama-swap does not know: nothing loads.
  */
 async function probeGrantOnly(gatewayOrigin: string, apiKey: string, model: string, action: "add" | "replace", fetchImpl: typeof fetch): Promise<boolean> {
   try {
+    // Only an add can be proven without loading anything (see the runner's preflight for replace).
+    if (action !== "add") return false;
     const live = existingKeys(readFileSync(PROMOTION_DEFAULTS.configPath, "utf8"));
-    if (action === "replace") {
-      // Gateway-only and non-loading: the key IS in the roster, so a gateway that does not enforce
-      // grant-only lists it to the admin key. Positive proof: a well-formed catalogue that shows
-      // other roster entries but not this one.
-      const res = await fetchImpl(`${gatewayOrigin}/v1/models`, { headers: { authorization: `Bearer ${apiKey}` }, signal: AbortSignal.timeout(10_000) });
-      if (!res.ok || !live.has(model)) return false;
-      return gatewayHidesModel(await res.json().catch(() => null), model, live);
-    }
     if (live.has(model)) return false;
+    // The RUNNING roster, as the gateway sees it, must not hold the key either (a config edited but
+    // not applied): then a gateway that does not enforce can only forward a request llama-swap
+    // refuses, and nothing loads.
+    const catalogue = await fetchImpl(`${gatewayOrigin}/v1/models`, { headers: { authorization: `Bearer ${apiKey}` }, signal: AbortSignal.timeout(10_000) });
+    if (!catalogue.ok || !gatewayHidesModel(await catalogue.json().catch(() => null), model, live)) return false;
     const res = await fetchImpl(`${gatewayOrigin}/v1/chat/completions`, {
       method: "POST",
       headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
@@ -456,7 +466,7 @@ async function main(): Promise<void> {
         if (!grantOnlyLive) problems.push(`the running gateway does not refuse ${spec.key} to keys that do not name it (deploy and restart the grant-only gateway first)`);
       }
     }
-    const gatewayRequests = keyCheck === null ? 0 : config.grantOnly ? 2 : 1;
+    const gatewayRequests = keyCheck === null ? 0 : config.grantOnly ? 3 : 1;
     console.log(JSON.stringify({ dryRun: true, backendRequests: 0, gatewayRequests, ready: problems.length === 0, problems, keyCheck, grantOnlyLive, ...facts }, null, 2));
     if (problems.length > 0) process.exitCode = 1;
     return;
