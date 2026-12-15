@@ -71,8 +71,8 @@ import { hostAnomaly, type GuardBaseline } from "../src/homeserver/release-canar
 import {
   artifactPaths,
   attestationFor,
-  gatewayHidesModel,
-  grantOnlyEnforced,
+  grantOnlyPolicyLists,
+  windowHoldCovers,
   grantOnlyListed,
   lastEnvValue,
   parseRosterConfig,
@@ -210,7 +210,13 @@ async function staticProblems(inputs: Inputs, lockArtifacts = false): Promise<{ 
       } else if (writableByOthers(st.mode)) {
         // Only on validated paths: no directory on the way may be writable by others.
         if (lockArtifacts && pathsOk && problems.length === 0) {
-          chmodSync(path, st.mode & 0o7755);
+          try {
+            chmodSync(path, st.mode & 0o7755);
+          } catch (err) {
+            problems.push(`the ${label} could not be locked: ${errorText(err)}`);
+            toLock.push(label);
+            continue;
+          }
           if (writableByOthers(lstatSync(path).mode)) problems.push(`the ${label} is still group- or world-writable`);
           else if (label === "runtime binary") runtimeSafe = pathsOk;
         } else if (lockArtifacts) {
@@ -244,9 +250,6 @@ async function staticProblems(inputs: Inputs, lockArtifacts = false): Promise<{ 
     if (!runtimeOk) problems.push("the runtime binary does not report runtimeCommit");
   } catch {
     problems.push("the runtime binary is missing, not executable or has no --version");
-  }
-  if (config.grantOnly && config.action === "replace") {
-    problems.push("a grant-only replace is not supported yet: the live grant policy of a served key cannot be proven without loading it");
   }
   if (config.grantOnly && !inputs.grantOnlyListed) {
     problems.push(`${spec.key} is not in the gateway's HOMESERVER_GRANT_ONLY_MODELS (deploy the gateway env first)`);
@@ -353,33 +356,19 @@ async function restoreModel(model: string, fetchImpl: typeof fetch): Promise<voi
 }
 
 /**
- * Proof that the RUNNING gateway hides the grant-only key from a key that does not name it (the
- * runner's admin key names none). Never a completion that could load or evict a model:
- * - action replace: refused (no non-loading way to prove the live policy for a served key yet);
- * - action add: the key must be in neither the config nor the running roster (gateway /v1/models),
- *   and then a 1-token chat request must get
- *   403 model_not_allowed, which an enforcing gateway answers before credits, quota or admission. A
- *   gateway that does not enforce forwards it for a model llama-swap does not know: nothing loads.
+ * Proof of the RUNNING gateway's grant-only policy (INFER-607): the admin-only
+ * GET /admin/models/grant-only returns the loaded list. It reads the gateway's config and nothing
+ * else, so the check sends no backend request and cannot load a model. An older gateway (404), a
+ * malformed body, or a list without the key all mean "not proven".
  */
-async function probeGrantOnly(gatewayOrigin: string, apiKey: string, model: string, action: "add" | "replace", fetchImpl: typeof fetch): Promise<boolean> {
+async function probeGrantOnly(gatewayOrigin: string, apiKey: string, model: string, fetchImpl: typeof fetch): Promise<boolean> {
   try {
-    // Only an add can be proven without loading anything (see the runner's preflight for replace).
-    if (action !== "add") return false;
-    const live = existingKeys(readFileSync(PROMOTION_DEFAULTS.configPath, "utf8"));
-    if (live.has(model)) return false;
-    // The RUNNING roster, as the gateway sees it, must not hold the key either (a config edited but
-    // not applied): then a gateway that does not enforce can only forward a request llama-swap
-    // refuses, and nothing loads.
-    const catalogue = await fetchImpl(`${gatewayOrigin}/v1/models`, { headers: { authorization: `Bearer ${apiKey}` }, signal: AbortSignal.timeout(10_000) });
-    if (!catalogue.ok || !gatewayHidesModel(await catalogue.json().catch(() => null), model, live)) return false;
-    const res = await fetchImpl(`${gatewayOrigin}/v1/chat/completions`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-      body: JSON.stringify({ model, messages: [{ role: "user", content: "." }], max_tokens: 1 }),
-      signal: AbortSignal.timeout(15_000),
+    const res = await fetchImpl(`${gatewayOrigin}/admin/models/grant-only`, {
+      headers: { authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(10_000),
     });
-    const body: unknown = await res.json().catch(() => null);
-    return grantOnlyEnforced(res.status, body);
+    if (res.status !== 200) return false;
+    return grantOnlyPolicyLists(await res.json().catch(() => null), model);
   } catch {
     return false;
   }
@@ -462,11 +451,11 @@ async function main(): Promise<void> {
       keyCheck = await checkKey(inputs.gatewayOrigin, key, boundFetch([inputs.gatewayOrigin]));
       problems.push(...keyCheckProblems(keyCheck));
       if (config.grantOnly) {
-        grantOnlyLive = await probeGrantOnly(inputs.gatewayOrigin, key, spec.key, config.action, boundFetch([inputs.gatewayOrigin]));
+        grantOnlyLive = await probeGrantOnly(inputs.gatewayOrigin, key, spec.key, boundFetch([inputs.gatewayOrigin]));
         if (!grantOnlyLive) problems.push(`the running gateway does not refuse ${spec.key} to keys that do not name it (deploy and restart the grant-only gateway first)`);
       }
     }
-    const gatewayRequests = keyCheck === null ? 0 : config.grantOnly ? 3 : 1;
+    const gatewayRequests = keyCheck === null ? 0 : config.grantOnly ? 2 : 1;
     console.log(JSON.stringify({ dryRun: true, backendRequests: 0, gatewayRequests, ready: problems.length === 0, problems, keyCheck, grantOnlyLive, ...facts }, null, 2));
     if (problems.length > 0) process.exitCode = 1;
     return;
@@ -492,7 +481,7 @@ async function main(): Promise<void> {
   } catch (err) {
     pre.problems.push(errorText(err));
   }
-  if (config.grantOnly && pre.problems.length === 0 && !(await probeGrantOnly(inputs.gatewayOrigin, apiKey, spec.key, config.action, fetchImpl))) {
+  if (config.grantOnly && pre.problems.length === 0 && !(await probeGrantOnly(inputs.gatewayOrigin, apiKey, spec.key, fetchImpl))) {
     pre.problems.push(`the running gateway does not refuse ${spec.key} to keys that do not name it`);
   }
   if (pre.problems.length > 0) {
@@ -544,8 +533,12 @@ async function main(): Promise<void> {
   const safeToRelease = (): boolean => anomaly === null && (!mutated || (!recoveryNeeded && residencyRead && residency.length === 0));
 
   let childError: string | null = null;
-  const changeInsideWindow = async (opened: { runningModels: Array<{ model: string; state: string }> }, deadlineAt: number): Promise<number> => {
+  const changeInsideWindow = async (opened: { runningModels: Array<{ model: string; state: string }> } & Record<string, unknown>, deadlineAt: number): Promise<number> => {
     log(`window open (exclusive); ${opened.runningModels.length} model(s) reported resident`);
+    // One confirmed m5-jobd hold must cover the whole window (INFER-604); an older gateway that may
+    // renew mid-window, or a hold that ends first, stops here before anything changes.
+    const hold = windowHoldCovers(opened);
+    if (hold !== null) throw new Error(`the maintenance window is not covered by one job-queue hold: ${hold}`);
     target = restoreTarget(opened.runningModels).model;
     // Residency as llama-swap reports it now; anything unexpected stops before the change.
     const before = await readResidency(fetchImpl);

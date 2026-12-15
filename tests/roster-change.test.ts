@@ -6,12 +6,12 @@ import { describe, expect, it } from "vitest";
 
 import {
   attestationFor,
-  gatewayHidesModel,
-  grantOnlyEnforced,
+  grantOnlyPolicyLists,
   grantOnlyListed,
   lastEnvValue,
   parseRosterConfig,
   ROSTER_LIMITS,
+  windowHoldCovers,
   residencyMatches,
   resolvedLlamaSpec,
   resolveSpecText,
@@ -60,22 +60,24 @@ describe("roster config", () => {
     expect(lastEnvValue("X=1\nexport HOMESERVER_GRANT_ONLY_MODELS='a,b'\n", "HOMESERVER_GRANT_ONLY_MODELS")).toBe("a,b");
   });
 
-  it("accepts a replace only when a well-formed gateway catalogue shows other roster entries but not the key", () => {
-    const roster = new Set(["qwen3-30b-instruct", "qwen4-35b-a3b-q8-swarm"]);
-    expect(gatewayHidesModel({ data: [{ id: "qwen3-30b-instruct" }] }, "qwen4-35b-a3b-q8-swarm", roster)).toBe(true);
-    expect(gatewayHidesModel({ data: [{ id: "qwen3-30b-instruct" }, { id: "qwen4-35b-a3b-q8-swarm" }] }, "qwen4-35b-a3b-q8-swarm", roster)).toBe(false);
-    expect(gatewayHidesModel({ data: [] }, "qwen4-35b-a3b-q8-swarm", roster)).toBe(false);
-    expect(gatewayHidesModel({ object: "list" }, "qwen4-35b-a3b-q8-swarm", roster)).toBe(false);
-    expect(gatewayHidesModel({ data: [{ id: 3 }] }, "qwen4-35b-a3b-q8-swarm", roster)).toBe(false);
-    expect(gatewayHidesModel(null, "qwen4-35b-a3b-q8-swarm", roster)).toBe(false);
+  it("accepts only a well-formed running policy that names the key", () => {
+    expect(grantOnlyPolicyLists({ grantOnlyModels: ["qwen4-35b-a3b-q8-swarm"] }, "qwen4-35b-a3b-q8-swarm")).toBe(true);
+    expect(grantOnlyPolicyLists({ grantOnlyModels: [] }, "qwen4-35b-a3b-q8-swarm")).toBe(false);
+    expect(grantOnlyPolicyLists({ grantOnlyModels: "qwen4-35b-a3b-q8-swarm" }, "qwen4-35b-a3b-q8-swarm")).toBe(false);
+    expect(grantOnlyPolicyLists({ grantOnlyModels: ["qwen4-35b-a3b-q8-swarm", 3] }, "qwen4-35b-a3b-q8-swarm")).toBe(false);
+    expect(grantOnlyPolicyLists(null, "qwen4-35b-a3b-q8-swarm")).toBe(false);
   });
 
-  it("accepts only a live 403 model_not_allowed as proof of grant-only enforcement", () => {
-    expect(grantOnlyEnforced(403, { error: { code: "model_not_allowed" } })).toBe(true);
-    expect(grantOnlyEnforced(403, { error: { code: "forbidden" } })).toBe(false);
-    expect(grantOnlyEnforced(200, { choices: [] })).toBe(false);
-    expect(grantOnlyEnforced(502, null)).toBe(false);
+  it("starts a change only inside a window covered by one job-queue hold", () => {
+    const end = "2026-12-15T13:00:00.000Z";
+    expect(windowHoldCovers({ expiresAt: end })).toMatch(/older gateway/);
+    expect(windowHoldCovers({ holdModel: "single", expiresAt: end, jobHoldExpiresAt: null })).toBeNull();
+    expect(windowHoldCovers({ holdModel: "single", expiresAt: end, jobHoldExpiresAt: "2026-12-15T13:00:05.000Z" })).toBeNull();
+    expect(windowHoldCovers({ holdModel: "single", expiresAt: end, jobHoldExpiresAt: "2026-12-15T12:59:00.000Z" })).toMatch(/ends before/);
+    expect(windowHoldCovers({ holdModel: "single", expiresAt: end })).toMatch(/missing/);
+    expect(windowHoldCovers({ holdModel: "single", jobHoldExpiresAt: null })).toMatch(/expiresAt/);
   });
+
 
   it("refuses artifact paths that would add bytes to llama-swap's cmd", () => {
     const base = JSON.parse(CONFIG_TEXT) as Record<string, unknown>;

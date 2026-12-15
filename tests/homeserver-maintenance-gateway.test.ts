@@ -221,6 +221,16 @@ describe("exclusive maintenance fences every inference lane (#196)", () => {
   });
 });
 
+describe("running grant-only policy for the roster runner (INFER-607)", () => {
+  it("returns the loaded list to admin keys only", async () => {
+    const admin = await fetch(url("/admin/models/grant-only"), { headers: auth(ownerKey) });
+    expect(admin.status).toBe(200);
+    expect(await admin.json()).toEqual({ grantOnlyModels: [] });
+    const guest = await fetch(url("/admin/models/grant-only"), { headers: auth(guestKey) });
+    expect(guest.status).not.toBe(200);
+  });
+});
+
 describe("repository-owned exclusive window API couples the fence to the GPU lease (#196)", () => {
   it("opens only after lease + stable residency and closes with the opaque token", async () => {
     const opened = await fetch(url("/admin/maintenance/window"), {

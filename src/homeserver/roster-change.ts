@@ -67,22 +67,26 @@ export function lastEnvValue(text: string, key: string): string | undefined {
  * model (the runner's admin key names none) must get 403 model_not_allowed for it. A gateway
  * without grant-only support, or one not restarted with the env, answers anything else.
  */
-/**
- * For a replace, where the key is already in the roster: the running gateway's /v1/models (seen with
- * a key that names no model) must be a well-formed list that shows at least one other roster entry
- * and not this key. A malformed body or an empty list proves nothing.
- */
-export function gatewayHidesModel(body: unknown, key: string, rosterKeys: ReadonlySet<string>): boolean {
-  const data = (body as { data?: unknown } | null)?.data;
-  if (!Array.isArray(data)) return false;
-  const ids = data.map((m) => (m as { id?: unknown } | null)?.id);
-  if (ids.some((id) => typeof id !== "string")) return false;
-  return !ids.includes(key) && ids.some((id) => id !== key && rosterKeys.has(id as string));
+/** True only for a well-formed GET /admin/models/grant-only body whose list names the key. */
+export function grantOnlyPolicyLists(body: unknown, key: string): boolean {
+  const list = (body as { grantOnlyModels?: unknown } | null)?.grantOnlyModels;
+  return Array.isArray(list) && list.every((m) => typeof m === "string") && list.includes(key);
 }
 
-export function grantOnlyEnforced(status: number, body: unknown): boolean {
-  const code = (body as { error?: { code?: unknown } } | null)?.error?.code;
-  return status === 403 && code === "model_not_allowed";
+/**
+ * Null when the window's evidence proves one confirmed job-queue hold through the window's end
+ * (INFER-604 `holdModel: "single"`; a null hold means no queue is installed, so nothing can end the
+ * fence early), otherwise the reason it does not.
+ */
+export function windowHoldCovers(evidence: Record<string, unknown>): string | null {
+  if (evidence["holdModel"] !== "single") return "the gateway does not report holdModel \"single\" (older gateway)";
+  const expiresAt = typeof evidence["expiresAt"] === "string" ? Date.parse(evidence["expiresAt"]) : NaN;
+  if (!Number.isFinite(expiresAt)) return "the window has no readable expiresAt";
+  const hold = evidence["jobHoldExpiresAt"];
+  if (hold === null) return null;
+  const holdAt = typeof hold === "string" ? Date.parse(hold) : NaN;
+  if (!Number.isFinite(holdAt)) return "jobHoldExpiresAt is missing or unreadable";
+  return holdAt >= expiresAt ? null : "the job-queue hold ends before the window";
 }
 
 export const ROSTER_LIMITS = {

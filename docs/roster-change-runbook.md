@@ -41,12 +41,9 @@ Inside the unit the runner:
    path is not proven safe: its version check then reads "deferred" or fails). It re-checks the GGUF hash, the runtime's `--version`, that
    `gateway.env` lists the key in `HOMESERVER_GRANT_ONLY_MODELS` when the config says
    `grantOnly: true` (last assignment, as systemd reads it), and that the **running** gateway hides
-   the key from the runner's admin key, which names no model: the key must be in neither the config
-   nor the running roster (the gateway's well-formed `/v1/models` lists other entries but not it),
-   and then one chat request must get 403 `model_not_allowed`. A gateway that does not enforce can
-   only forward a request for a model llama-swap does not serve, so nothing loads. Both checks go
-   only to the gateway, also in the dry run. A grant-only `replace` is refused for now: the live
-   policy for a key that is already served cannot be proven without loading it. Finally the listeners on the gateway
+   the key: the admin-only `GET /admin/models/grant-only` must list it. That endpoint returns the
+   gateway's loaded list and reads nothing else, so the check sends no backend request and cannot
+   load a model (also in the dry run). An older gateway answers 404 and the run is refused. Finally the listeners on the gateway
    port and 8091 must belong to home-gateway and llama-swap.
 1. Opens the exclusive maintenance window (config: 30–60 minutes; the TTL ends 3 minutes before
    the approved end, after the GGUF hash) and drains for at most 60 s.
@@ -106,10 +103,10 @@ short-lived key outlives that.
 
 ## Known dependency
 
-The exclusive window takes an `m5-jobd` hold (INFER-604). A run is allowed only against a gateway
-whose window is covered by **one** confirmed hold for its whole TTL, never renewed mid-window
-(INFER-604 PR #632). An empty queue is not enough, because a failed renewal would end the fence
-early. Until that gateway is deployed, do not run `roster run`.
+The exclusive window takes an `m5-jobd` hold (INFER-604). Before it changes anything, the runner
+requires the window's evidence to report `holdModel: "single"` (one confirmed hold, never renewed
+mid-window) and a `jobHoldExpiresAt` that is null (no queue installed) or not before the window's
+`expiresAt`. An older gateway is refused before the change starts, and the window is released.
 
 ## What it never does
 
