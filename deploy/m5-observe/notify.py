@@ -44,6 +44,7 @@ MAX_SENT_KEYS = 2000    # remembered sent alerts (for their "cleared" message)
 STALE_S = 300           # an older snapshot is not trusted for clears or raises
 STALE_KEY = "observer-stale"
 PREFIX = "M5[observe]"
+MORE_LINE = "…and %d more, sent next run (host_snapshot view=alerts)"
 SEND_ERRORS = (OSError, urllib.error.URLError, http.client.HTTPException, ValueError)
 
 
@@ -166,38 +167,55 @@ def load_snapshot(obs_dir, now):
     return gen, [a for a in alerts if isinstance(a, dict) and isinstance(a.get("key"), str)]
 
 
-def plan(alerts, gen, state):
-    """(message lines, new state) from the snapshot's alerts and what was already sent."""
+def plan(alerts, gen, state, host=""):
+    """(message lines, new state) from the snapshot's alerts and what was already sent.
+
+    Only events that fit in this one message (MAX_LINES lines and MAX_TEXT bytes) change the
+    state; the rest stay pending and go out on the next run, so a burst never drops an alert.
+    """
     first = state is None
     sent = dict(state["sent"]) if state else {}
     active = {a["key"] for a in alerts}
     # A truncated alert list may lack active alerts: nothing is cleared from it.
     truncated = "alerts-truncated" in active
-    lines = []
+    events = []  # (line, key, raise?)
     for a in alerts:
         if a.get("severity") == "critical" and a["key"] not in sent:
-            lines.append("CRITICAL: " + clean(a.get("text") or a["key"]))
-            sent[a["key"]] = gen
+            events.append(("CRITICAL: " + clean(a.get("text") or a["key"]), a["key"], True))
     for k in sorted(sent):
         if k not in active and not truncated:
-            lines.append("cleared: " + clean(k, 120))
-            del sent[k]
+            events.append(("cleared: " + clean(k, 120), k, False))
+    lines = []
+    if first:
+        n = sum(1 for e in events if e[2])
+        lines.append("notifier started; %d critical alert(s) now" % n)
+    head = len(("%s %s:" % (PREFIX, host)).encode())
+    more_reserve = len(MORE_LINE % 99999) + 1
+    used = head + sum(len(line.encode()) + 1 for line in lines)
+    taken = 0
+    for line, key, is_raise in events:
+        size = len(line.encode()) + 1
+        if len(lines) >= MAX_LINES or used + size + more_reserve > MAX_TEXT:
+            break
+        lines.append(line)
+        used += size
+        taken += 1
+        if is_raise:
+            sent[key] = gen
+        else:
+            del sent[key]
+    if taken < len(events):
+        lines.append(MORE_LINE % (len(events) - taken))
     if len(sent) > MAX_SENT_KEYS:  # bound the state with keys that are no longer active only
         gone = sorted((v, k) for k, v in sent.items() if k not in active)
         for _, k in gone[: len(sent) - MAX_SENT_KEYS]:
             del sent[k]
-    if first:
-        n = sum(1 for line in lines if line.startswith("CRITICAL"))
-        lines.insert(0, "notifier started; %d critical alert(s) now" % n)
     return lines, {"sent": sent}
 
 
 def render(lines, host):
-    head = "%s %s:" % (PREFIX, host)
-    body = lines[:MAX_LINES]
-    if len(lines) > MAX_LINES:
-        body.append("…and %d more (host_snapshot view=alerts)" % (len(lines) - MAX_LINES))
-    text = "\n".join([head] + body)
+    # plan() already keeps a message within MAX_LINES and MAX_TEXT; this is only a last guard.
+    text = "\n".join(["%s %s:" % (PREFIX, host)] + lines)
     return text if len(text.encode()) <= MAX_TEXT else text.encode()[: MAX_TEXT - 3].decode("utf-8", "ignore") + "…"
 
 
@@ -229,7 +247,7 @@ def main():
         lines = ["CRITICAL: " + alerts + " (the observer may be down)"]
         new_state = {"sent": dict(state["sent"], **{STALE_KEY: stamp})}
     else:
-        lines, new_state = plan(alerts, gen, state)
+        lines, new_state = plan(alerts, gen, state, host)
     if lines:
         text = render(lines, host)
         if a.dry_run:

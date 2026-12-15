@@ -143,6 +143,41 @@ describe("m5-observe notifier", () => {
     expect(received).toHaveLength(0);
   });
 
+  it("marks only delivered alerts as sent: the rest of a burst goes out on the next run (INFER-624)", async () => {
+    const many = Array.from({ length: 14 }, (_, i) => ({ key: `k${i}`, kind: "exposed_listener", severity: "critical", text: `listener ${i}` }));
+    snapshot("2026-12-14T22:59:00Z", many);
+    await run();
+    expect(received).toHaveLength(1);
+    expect(received[0].body.text).toContain("…and 5 more, sent next run");
+    let st = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+    expect(Object.keys(st.sent)).toHaveLength(9);
+    await run();
+    expect(received).toHaveLength(2);
+    const second = received[1].body.text as string;
+    expect(second).not.toContain("notifier started");
+    expect(second.split("\n").filter((l) => l.startsWith("CRITICAL:"))).toHaveLength(5);
+    st = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+    expect(Object.keys(st.sent).sort()).toEqual(many.map((a) => a.key).sort());
+    await run();
+    expect(received).toHaveLength(2); // all delivered: nothing more
+  });
+
+  it("keeps whole lines within the byte cap and defers the rest", async () => {
+    const long = Array.from({ length: 12 }, (_, i) => ({ key: `L${i}`, kind: "exposed_listener", severity: "critical", text: `${i} `.padEnd(400, "x") }));
+    snapshot("2026-12-14T22:59:00Z", long);
+    const sentKeys = new Set<string>();
+    for (let i = 0; i < 6 && sentKeys.size < 12; i++) {
+      await run();
+      const text = received[received.length - 1].body.text as string;
+      expect(Buffer.byteLength(text)).toBeLessThanOrEqual(3000);
+      for (const l of text.split("\n").filter((x) => x.startsWith("CRITICAL:"))) {
+        expect(l).toMatch(/x…$/); // clean() caps a line at 300 chars; never cut mid-message
+        sentKeys.add(l.split(" ")[1]);
+      }
+    }
+    expect(sentKeys.size).toBe(12);
+  });
+
   it("refuses to run without a usable credential", async () => {
     snapshot("2026-12-14T22:59:00Z", [LISTENER]);
     writeFileSync(join(cred, "ratatoskr"), "RATATOSKR_SEND_API_KEY=\n");

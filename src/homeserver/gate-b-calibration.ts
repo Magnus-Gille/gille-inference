@@ -79,7 +79,9 @@ export function buildGateBPlan(input: {
 
 /**
  * Usable host memory the plan's largest declared load needs, plus the 8 GiB floor. A pair counts
- * both budgets, because the first model may stay resident while the second loads. Models without
+ * both budgets, because the first model may stay resident while the second loads, unless the
+ * roster proves llama-swap evicts before it loads (`evictsBeforeLoad`: a config without groups
+ * runs one model at a time); then the larger of the two is the peak (INFER-624). Models without
  * a budget count 0 here; the floor still stops them during the run.
  *
  * Why (INFER-558, 2026-12-12): the run started with 38.9 GiB usable, measured three small models,
@@ -90,15 +92,27 @@ function gib(bytes: number): string {
   return (Math.round((bytes / GIB) * 10) / 10).toFixed(1);
 }
 
-export function requiredUsableBytes(plan: GateBPlan, budgets: ReadonlyMap<string, number>): number {
+/** Declared peak of one step, without the floor (see requiredUsableBytes). */
+export function stepRequiredBytes(step: GateBStep, budgets: ReadonlyMap<string, number>, evictsBeforeLoad = false): number {
+  if (step.kind === "unbudgeted") return 0;
+  const own = budgets.get(step.model) ?? 0;
+  if (step.kind === "cycle") return own;
+  const partner = budgets.get(step.partner) ?? 0;
+  return evictsBeforeLoad ? Math.max(own, partner) : own + partner;
+}
+
+export function requiredUsableBytes(plan: GateBPlan, budgets: ReadonlyMap<string, number>, evictsBeforeLoad = false): number {
   let largest = 0;
-  for (const step of plan.steps) {
-    const need = step.kind === "unbudgeted" ? 0
-      : step.kind === "cycle" ? (budgets.get(step.model) ?? 0)
-      : (budgets.get(step.model) ?? 0) + (budgets.get(step.partner) ?? 0);
-    largest = Math.max(largest, need);
-  }
+  for (const step of plan.steps) largest = Math.max(largest, stepRequiredBytes(step, budgets, evictsBeforeLoad));
   return largest + GATE_B_LIMITS.minUsableBytes;
+}
+
+/**
+ * True when the llama-swap config defines no `groups:`, so every model is in the default swap group
+ * and llama-swap stops the running model before it starts the next one.
+ */
+export function rosterEvictsBeforeLoad(configText: string): boolean {
+  return !/^groups\s*:/m.test(configText);
 }
 
 export interface HostSample {
@@ -158,7 +172,17 @@ export interface GateBRunOptions {
    * it covered by usable memory plus the prior's declared reclaim, the run aborts before its first
    * step; recovery and the final checks then decide whether the window may be released.
    */
-  headroom?: { requiredBytes: number; priorReclaimBytes: number };
+  headroom?: {
+    requiredBytes: number;
+    priorReclaimBytes: number;
+    /**
+     * Declared budgets: when given, each step is also checked against the usable memory measured
+     * after its unload, right before its load, so a dip after the opening check stops the run
+     * before a load that no longer fits (INFER-624).
+     */
+    budgets?: ReadonlyMap<string, number>;
+    evictsBeforeLoad?: boolean;
+  };
 }
 
 export interface LoadResult {
@@ -516,6 +540,12 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
     await unload(signal);
     const base = await hold();
     await expectExactly(resident, signal);
+    if (options.headroom?.budgets !== undefined) {
+      const need = stepRequiredBytes(step, options.headroom.budgets, options.headroom.evictsBeforeLoad === true) + GATE_B_LIMITS.minUsableBytes;
+      if (base < need) {
+        throw new GateBAbort(`usable memory ${gib(base)} GiB cannot fit ${step.model}${step.kind === "pair" ? ` -> ${step.partner}` : ""} now (needs ${gib(need)} GiB)`, false);
+      }
+    }
     const loaded = await warm(step.model, signal, GATE_B_LIMITS.loadTimeoutMs);
     if (!loaded.ok) throw new GateBAbort(`loading ${step.model} failed (HTTP ${loaded.status})`, false);
     resident = new Set([step.model]);
@@ -569,12 +599,17 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
     // ordinary abort: recovery then preserves the untouched opening residency and the final
     // checks (residency, window, oom_kill, watch) decide whether the window may be released
     // (Codex r1 on #611).
-    if (options.headroom !== undefined && first.usableBytes + options.headroom.priorReclaimBytes < options.headroom.requiredBytes) {
-      headroomRefused = true;
-      throw new GateBAbort(
-        `usable memory ${gib(first.usableBytes + options.headroom.priorReclaimBytes)} GiB cannot fit the largest planned load (needs ${gib(options.headroom.requiredBytes)} GiB)`,
-        false,
-      );
+    // A fresh sample, not the preflight one: memory may have dropped while the protected units and
+    // the opening residency were checked (INFER-624).
+    if (options.headroom !== undefined) {
+      const current = await within(deps.readSample(), 2_000, "a host sample");
+      if (current.usableBytes + options.headroom.priorReclaimBytes < options.headroom.requiredBytes) {
+        headroomRefused = true;
+        throw new GateBAbort(
+          `usable memory ${gib(current.usableBytes + options.headroom.priorReclaimBytes)} GiB cannot fit the largest planned load (needs ${gib(options.headroom.requiredBytes)} GiB)`,
+          false,
+        );
+      }
     }
     for (const step of plan.steps) {
       signal.throwIfAborted();

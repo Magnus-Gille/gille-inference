@@ -374,6 +374,14 @@ case $cmd in
     # The sandboxed unit's first run always sends one message (also with nothing critical): it
     # proves the credential and the route. A failed send is retried each minute by the timer.
     if [ "$NOTIFY_OK" = 1 ]; then
+      # A reinstall must prove delivery again (new credential or route): drop the old state so
+      # the first run sends its "notifier started" message, and verify_notify sees a state file
+      # only if that message was accepted. Removed as the notifier account, never following a link.
+      if [ -d "$NOTIFY_STATE" ]; then
+        [ ! -L "$NOTIFY_STATE" ] || die "$NOTIFY_STATE is a symlink"
+        (cd / && runuser -u "$NOTIFY_USER" -- rm -f -- "$NOTIFY_STATE/state.json") \
+          || die "cannot reset $NOTIFY_STATE/state.json for a fresh delivery"
+      fi
       if ! systemctl start m5-observe-notify.service; then
         echo "WARNING: first notify run failed (no message sent): journalctl -u m5-observe-notify" >&2
         NOTIFY_OK=0

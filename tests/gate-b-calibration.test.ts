@@ -10,7 +10,9 @@ import {
   parseHostSample,
   renderGateB,
   requiredUsableBytes,
+  rosterEvictsBeforeLoad,
   runGateB,
+  stepRequiredBytes,
   type GateBDeps,
   type HostSample,
   type LoadResult,
@@ -426,6 +428,52 @@ describe("runGateB", () => {
     expect(out.safeToRelease).toBe(true);
   });
 
+  it("judges opening headroom on a fresh sample, not the preflight one (INFER-624)", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "p"], budgeted: new Set(["p"]), big: [] });
+    const host = fakeHost({}, ["p"]);
+    const read = host.deps.readSample;
+    let n = 0;
+    // The preflight sample sees 80 GiB; every later sample has lost 30 GiB to something else.
+    host.deps.readSample = async () => {
+      const x = await read();
+      n += 1;
+      return n === 1 ? x : { ...x, usableBytes: x.usableBytes - 30 * GIB };
+    };
+    const promise = runGateB(plan, host.deps, new AbortController().signal, {
+      ...opts("p"), headroom: { requiredBytes: 85 * GIB, priorReclaimBytes: 10 * GIB },
+    });
+    await vi.advanceTimersByTimeAsync(600_000);
+    const out = await promise;
+    expect(out.aborted).toMatch(/^usable memory 60\.0 GiB cannot fit the largest planned load/);
+    expect(host.calls).toEqual([]);
+  });
+
+  it("checks each step's budget against the memory measured right before its load (INFER-624)", async () => {
+    const plan = buildGateBPlan({ roster: ["a", "big"], budgeted: new Set(["big"]), big: ["big"] });
+    const host = fakeHost();
+    const read = host.deps.readSample;
+    let dropped = false;
+    host.deps.readSample = async () => {
+      const x = await read();
+      return dropped ? { ...x, usableBytes: x.usableBytes - 40 * GIB } : x;
+    };
+    const warm = host.deps.warm;
+    host.deps.warm = async (model, s) => {
+      const r = await warm(model, s);
+      dropped = true; // after the first load, something outside the run takes 40 GiB
+      return r;
+    };
+    const promise = runGateB(plan, host.deps, new AbortController().signal, {
+      prior: null, recoveryDeadlineAt: Date.now() + 3_600_000,
+      headroom: { requiredBytes: 78 * GIB, priorReclaimBytes: 0, budgets: new Map([["big", 70 * GIB]]) },
+    });
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    const out = await promise;
+    expect(out.aborted).toBe("usable memory 60.0 GiB cannot fit big now (needs 78.0 GiB)");
+    expect(out.safetyStop).toBe(false);
+    expect(out.loadsUsed).toBe(1); // only the unbudgeted "a"; "big" was never dispatched
+  });
+
   it("recovery respects the absolute deadline", async () => {
     const plan = buildGateBPlan({ roster: ["a", "p"], budgeted: new Set(["p"]), big: [] });
     const host = fakeHost({}, ["p"]);
@@ -699,11 +747,27 @@ describe("requiredUsableBytes", () => {
   });
 });
 
+describe("pair budgets (INFER-624)", () => {
+  it("counts the larger model when the roster has no groups, the sum otherwise", () => {
+    const plan = buildGateBPlan({ roster: ["x", "y"], budgeted: new Set(["x", "y"]), big: [], pairs: [["x", "y"]] });
+    const budgets = new Map([["x", 50 * GIB], ["y", 40 * GIB]]);
+    const step = plan.steps.find((s) => s.kind === "pair")!;
+    expect(stepRequiredBytes(step, budgets, true)).toBe(50 * GIB);
+    expect(stepRequiredBytes(step, budgets, false)).toBe(90 * GIB);
+    expect(requiredUsableBytes(plan, budgets, true)).toBe(58 * GIB);
+    expect(requiredUsableBytes(plan, budgets)).toBe(98 * GIB);
+    expect(rosterEvictsBeforeLoad("models:\n  x:\n    cmd: y\n")).toBe(true);
+    expect(rosterEvictsBeforeLoad("models:\n  x: {}\ngroups:\n  g:\n    swap: false\n")).toBe(false);
+    expect(rosterEvictsBeforeLoad("models:\n  x:\n    cmd: |\n      echo groups: no\n")).toBe(true);
+  });
+});
+
 describe("runHeadroom", () => {
   it("raises the need to the prior's own reload and credits its reclaim", () => {
-    const inputs = { requiredUsableBytes: 82 * GIB, budgets: new Map([["prior", 90 * GIB]]), reclaim: new Map([["prior", 30 * GIB]]) };
-    expect(runHeadroom(inputs, "prior")).toEqual({ requiredBytes: 98 * GIB, priorReclaimBytes: 30 * GIB });
-    expect(runHeadroom(inputs, null)).toEqual({ requiredBytes: 82 * GIB, priorReclaimBytes: 0 });
-    expect(runHeadroom(inputs, "unbudgeted")).toEqual({ requiredBytes: 82 * GIB, priorReclaimBytes: 0 });
+    const budgets = new Map([["prior", 90 * GIB]]);
+    const inputs = { requiredUsableBytes: 82 * GIB, budgets, reclaim: new Map([["prior", 30 * GIB]]), evictsBeforeLoad: true };
+    expect(runHeadroom(inputs, "prior")).toEqual({ requiredBytes: 98 * GIB, priorReclaimBytes: 30 * GIB, budgets, evictsBeforeLoad: true });
+    expect(runHeadroom(inputs, null)).toMatchObject({ requiredBytes: 82 * GIB, priorReclaimBytes: 0 });
+    expect(runHeadroom(inputs, "unbudgeted")).toMatchObject({ requiredBytes: 82 * GIB, priorReclaimBytes: 0 });
   });
 });

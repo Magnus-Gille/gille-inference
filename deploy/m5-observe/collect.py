@@ -1035,6 +1035,10 @@ def collect(ctx):
             reasons.append("rss %.0f MiB" % p["rss_mib"])
         elif is_watched and p["rss_mib"] >= pol["watched_rss_mib"]:
             reasons.append("%s with rss %.0f MiB" % (base, p["rss_mib"]))
+        model_server = any(n in MODEL_SERVERS for n in (base, os.path.basename(exe)) if n)
+        if model_server and p["rss_mib"] >= pol["critical_model_rss_mib"] and not reasons:
+            # The critical model-server threshold raises on its own, also below heavy_rss_mib.
+            reasons.append("model server with rss %.0f MiB" % p["rss_mib"])
         if p["gpu"] and p["origin"] != "system-unit":
             reasons.append("uses the GPU")
         if p["origin"] == "m5-job":
@@ -1044,7 +1048,6 @@ def collect(ctx):
         if reasons:
             # A model server that takes real memory, or anything on the GPU, outside the supervised
             # units competes with production for the serial GPU and memory (INFER-614/616).
-            model_server = any(n in MODEL_SERVERS for n in (base, os.path.basename(exe)) if n)
             critical = ((p["gpu"] and p["origin"] != "system-unit")
                         or (model_server and p["rss_mib"] >= pol["critical_model_rss_mib"]))
             alerts.append({"key": "unsupervised:%s:%d:%s" % (base, p["pid"], p["start"]),

@@ -53,6 +53,7 @@ import {
   parseHostSample,
   renderGateB,
   requiredUsableBytes,
+  rosterEvictsBeforeLoad,
   runGateB,
   type GateBDeps,
   type GateBOutcome,
@@ -244,13 +245,15 @@ export function assertFixedOrigins(env: NodeJS.ProcessEnv): void {
  * floor) because restoring it is part of the run, credited with the prior's declared reclaim.
  */
 export function runHeadroom(
-  inputs: Pick<Inputs, "requiredUsableBytes" | "budgets" | "reclaim">,
+  inputs: Pick<Inputs, "requiredUsableBytes" | "budgets" | "reclaim" | "evictsBeforeLoad">,
   prior: string | null,
-): { requiredBytes: number; priorReclaimBytes: number } {
+): { requiredBytes: number; priorReclaimBytes: number; budgets: ReadonlyMap<string, number>; evictsBeforeLoad: boolean } {
   const priorReload = prior === null ? 0 : (inputs.budgets.get(prior) ?? 0) + GATE_B_LIMITS.minUsableBytes;
   return {
     requiredBytes: Math.max(inputs.requiredUsableBytes, priorReload),
     priorReclaimBytes: prior === null ? 0 : (inputs.reclaim.get(prior) ?? 0),
+    budgets: inputs.budgets,
+    evictsBeforeLoad: inputs.evictsBeforeLoad,
   };
 }
 
@@ -260,6 +263,8 @@ interface Inputs {
   budgets: ReadonlyMap<string, number>;
   /** requiredUsableBytes of the plan under the declared budgets. */
   requiredUsableBytes: number;
+  /** The llama-swap config has no groups, so a pair's peak is the larger model, not the sum. */
+  evictsBeforeLoad: boolean;
   /** Declared reclaim per model (a lower bound on what unloading it frees). */
   reclaim: ReadonlyMap<string, number>;
   configSha256: string;
@@ -296,9 +301,11 @@ async function readInputs(args: string[]): Promise<Inputs> {
   try {
     runnerRelease = (await run("git", ["rev-parse", "HEAD"], { env: childEnvironmentWithoutMaintenanceKey(process.env), timeout: 10_000 })).stdout.trim();
   } catch { /* recorded as null */ }
+  const evictsBeforeLoad = rosterEvictsBeforeLoad(config);
   return {
     plan,
-    requiredUsableBytes: requiredUsableBytes(plan, parsed.budgets),
+    requiredUsableBytes: requiredUsableBytes(plan, parsed.budgets, evictsBeforeLoad),
+    evictsBeforeLoad,
     budgets: parsed.budgets,
     reclaim: parsed.reclaim,
     configSha256: createHash("sha256").update(config).digest("hex"),
@@ -443,7 +450,9 @@ async function main(): Promise<void> {
   const protectedNow = await readProtected(inputs.protectedUnits);
   const sample = await readSample(inputs.gpuPci);
   const summary = {
-    plan: { steps: inputs.plan.steps, loads: inputs.plan.loads, unbudgeted: inputs.plan.unbudgeted, roster: inputs.plan.roster },
+    plan: { steps: inputs.plan.steps, loads: inputs.plan.loads, unbudgeted: inputs.plan.unbudgeted, roster: inputs.plan.roster, pairs: inputs.plan.pairs },
+    // How a pair's need is counted (INFER-624); choose the pairs with --pair a:b or --no-pairs.
+    pairBudgetRule: inputs.evictsBeforeLoad ? "larger-of-two (llama-swap config has no groups: one model at a time)" : "sum (groups may keep both resident)",
     limits: GATE_B_LIMITS,
     configSha256: inputs.configSha256,
     liveConfigSha256: inputs.liveConfigSha256,

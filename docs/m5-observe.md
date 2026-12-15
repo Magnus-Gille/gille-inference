@@ -137,7 +137,9 @@ The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` 
 - **What is sent:** the snapshot's critical alerts are diffed against what was already sent
   (`/var/lib/m5-observe-notify/state.json`). A critical alert not sent yet is pushed, including
   one first raised as a warning that has since become critical. A sent alert that has left the
-  snapshot is pushed as `cleared`. Warnings are never pushed.
+  snapshot is pushed as `cleared`. Warnings are never pushed. One message holds at most 10 lines
+  and 3000 bytes; only the alerts that fit are recorded as sent, and the rest go out on the next
+  run (INFER-624), so a burst is delayed, never dropped.
 - **Why a diff, not a log:** there is no log cursor, so a torn read, a log rewrite or a clock step
   cannot skip an alert. A critical that appears and clears between two runs (about a minute) is
   not seen. An alert that dips back to a warning stays "sent" until it disappears, so a value
@@ -147,7 +149,9 @@ The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` 
   anything. Once the notifier has state, a missing or stale snapshot is itself pushed once as a
   critical `observer-stale` alert, so a dead observer is not silent.
 - **First run:** the first run (no state) always sends a message, even when nothing is critical,
-  so installing it proves the credential and the sandboxed route.
+  so installing it proves the credential and the sandboxed route. `install` removes an existing
+  `state.json` first, so a reinstall (new credential or route) must deliver again before the
+  notifier verifies (INFER-624); active criticals are then pushed once more.
 - **Content:** only the observer's own alert text: program, pid, user, unit, address and port. It
   never includes argv values or other content. A message has at most 10 lines and 3000 bytes.
 - **Delivery:** at least once. The state advances only after Ratatoskr accepts the message, so a
