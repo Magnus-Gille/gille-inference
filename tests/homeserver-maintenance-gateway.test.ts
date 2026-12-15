@@ -1,3 +1,4 @@
+import { windowHoldCovers } from "../src/homeserver/roster-change.js";
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdtempSync } from "node:fs";
@@ -239,9 +240,11 @@ describe("repository-owned exclusive window API couples the fence to the GPU lea
       body: JSON.stringify({ action: "open", ttlSeconds: 60, drainTimeoutSeconds: 2 }),
     });
     expect(opened.status).toBe(201);
-    const body = await opened.json() as { token: string; evidence: { mode: string } };
+    const body = await opened.json() as { token: string; evidence: { mode: string } & Record<string, unknown> };
     expect(body.token.length).toBeGreaterThan(0);
     expect(body.evidence.mode).toBe("exclusive");
+    // INFER-607: the roster runner accepts exactly this evidence (one hold, or no queue at all).
+    expect(windowHoldCovers(body.evidence)).toBeNull();
     expect((await chat(ownerKey)).status).toBe(503);
     expect((await chat(guestKey)).status).toBe(503);
 
