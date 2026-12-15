@@ -552,15 +552,27 @@ for p in config.yaml .env; do test ! -d "$HOME_DIR/\$p"; done
 if [ -e /run/tailscale ]; then
   getfacl -cp /run/tailscale 2>/dev/null | grep -Eqx "user:($ACCT|$UID_N):---"
 fi
-# The cgroup address filter must be enforced: as nobody (no nft rule matches), loopback and the
-# internet must fail with EPERM from the BPF program, not a refusal or a timeout.
-for t in "127.0.0.1 $BACKEND_PORT" "1.1.1.1 443"; do
-  set -- \$t
-  if out=\$(setpriv --reuid=65534 --regid=65534 --clear-groups -- timeout 3 /bin/bash -c 'exec 3<>/dev/tcp/\$0/\$1' "\$1" "\$2" 2>&1); then
-    echo "cgroup filter not enforced: \$1:\$2 reachable" >&2; exit 1
-  fi
-  case \$out in *"not permitted"*) ;; *) echo "cgroup filter not proven for \$1:\$2: \$out" >&2; exit 1 ;; esac
-done
+# The cgroup address filter must be enforced. As nobody (no nft rule matches) a connection from
+# this cgroup must fail with EPERM or, on kernels where the BPF drop is silent, time out; it must
+# never connect or be refused. A timeout alone could be a dead target, so the loopback probe is
+# paired with a control from a transient unit outside this cgroup, which must get a fast answer
+# (connected or refused) from the same target.
+filtered() {  # \$1 host \$2 port -> ok if blocked (EPERM or timeout), else a reason
+  local out rc=0
+  out=\$(setpriv --reuid=65534 --regid=65534 --clear-groups -- timeout 3 /bin/bash -c 'exec 3<>/dev/tcp/\$0/\$1' "\$1" "\$2" 2>&1) || rc=\$?
+  if [ \$rc = 0 ]; then echo "reachable"; return; fi
+  case \$out in *"not permitted"*) echo ok ;; *) [ \$rc = 124 ] && echo ok || echo "rc=\$rc \$out" ;; esac
+}
+control() {  # \$1 host \$2 port -> fast (connected or refused) or why not, probed outside this cgroup as nobody
+  local out rc=0
+  out=\$(/usr/bin/systemd-run --wait --pipe --collect --quiet --uid=65534 --gid=65534 -p PrivateTmp=yes \\
+    timeout 3 /bin/bash -c 'exec 3<>/dev/tcp/\$0/\$1 && echo connected' "\$1" "\$2" 2>&1) || rc=\$?
+  case \$out in *connected*|*refused*) echo fast ;; *) echo "rc=\$rc \$out" ;; esac
+}
+r=\$(filtered 127.0.0.1 $BACKEND_PORT); [ "\$r" = ok ] || { echo "cgroup filter not proven for 127.0.0.1:$BACKEND_PORT: \$r" >&2; exit 1; }
+r=\$(control 127.0.0.1 $BACKEND_PORT); [ "\$r" = fast ] \\
+  || { echo "cgroup filter not proven: 127.0.0.1:$BACKEND_PORT gives no answer outside the unit either (\$r)" >&2; exit 1; }
+r=\$(filtered 1.1.1.1 443); [ "\$r" = ok ] || { echo "cgroup filter not proven for 1.1.1.1:443: \$r" >&2; exit 1; }
 # Inbound: new connections to this unit only from the clients, only to the API port.
 /usr/sbin/nft -f - <<NFTIN
 table inet ${TABLE}_in
