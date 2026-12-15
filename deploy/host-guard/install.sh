@@ -861,15 +861,19 @@ do_restore() {
   [ -s "$ETC/accounts" ] || die "not installed"
   # Keep the job queue held across this attempt and every retry until the caps are back.
   lift_renew
+  # The cap values go into every runtime override BEFORE the reload, so a slice that starts at any
+  # moment from here on (even one inactive when checked) gets the cap, never the lift's infinity.
+  while read -r uid name; do cap_inactive_runtime "$uid"; done <"$ETC/accounts"
   while read -r uid name; do rm -f "$RUN_DIR/user-$uid.slice.d/$LIFT"; done <"$ETC/accounts"
   systemctl daemon-reload
   while read -r uid name; do
     if systemctl is-active --quiet "user-$uid.slice"; then
       systemctl set-property --runtime "user-$uid.slice" MemoryHigh="$MEM_HIGH" MemoryMax="$MEM_MAX" MemorySwapMax=0
-    else
-      cap_inactive_runtime "$uid"
     fi
   done <"$ETC/accounts"
+  # The queue and the marker are released only once every slice provably has its cap back;
+  # otherwise this fails and the restore unit retries with the queue still held.
+  verify_restored || die "the memory cap is not back on every login slice; the job queue stays held"
   systemctl stop m5-host-guard-restore.timer >/dev/null 2>&1 || true   # does not stop this service
   lift_release
   say "memory cap restored ($MEM_MAX)"
@@ -878,8 +882,8 @@ do_restore() {
 prior_value() { [[ $1 =~ ^[0-9]+$ ]] && echo "$1" || echo infinity; }
 
 # A slice that was active at lift time got runtime overrides (MemoryMax=infinity, ...) in
-# system.control; if it is inactive now, set-property is skipped, so put the cap values there
-# directly, or the next login would start uncapped.
+# system.control; restore puts the cap values there directly before its reload, so a login that
+# starts at any moment (or a slice set-property skips as inactive) never starts uncapped.
 cap_inactive_runtime() {  # $1 uid
   local ctl=$P/run/systemd/system.control/user-$1.slice.d k v
   [ -d "$ctl" ] || return 0
@@ -888,6 +892,25 @@ cap_inactive_runtime() {  # $1 uid
     [ -e "$ctl/50-$k.conf" ] || continue
     printf '# This is a drop-in unit file extension, created via "systemctl set-property"\n[Slice]\n%s=%s\n' "$k" "$v" >"$ctl/50-$k.conf"
   done
+}
+
+verify_restored() {  # every login slice: no lift drop-in, runtime overrides and live cgroup capped
+  local uid name ctl want got k v bad=0
+  want=$(to_bytes "$MEM_MAX")
+  while read -r uid name; do
+    [ ! -e "$RUN_DIR/user-$uid.slice.d/$LIFT" ] || { warn "user-$uid.slice still has the lift drop-in"; bad=1; }
+    ctl=$P/run/systemd/system.control/user-$uid.slice.d
+    for k in MemoryHigh:$MEM_HIGH MemoryMax:$MEM_MAX MemorySwapMax:0; do
+      v=${k#*:}; k=${k%%:*}
+      [ -e "$ctl/50-$k.conf" ] || continue
+      grep -qx "$k=$v" "$ctl/50-$k.conf" || { warn "user-$uid.slice runtime $k is not the cap"; bad=1; }
+    done
+    if systemctl is-active --quiet "user-$uid.slice"; then
+      got=$(cat "$(slice_dir "$uid")/memory.max" 2>/dev/null || echo missing)
+      [ "$got" = "$want" ] || { warn "user-$uid.slice memory.max is $got, want $want"; bad=1; }
+    fi
+  done <"$ETC/accounts"
+  [ "$bad" = 0 ]
 }
 
 restore_prior() {  # $1 uid: put back the limits a slice had before the guard

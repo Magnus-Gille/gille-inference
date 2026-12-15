@@ -1438,6 +1438,10 @@ class Daemon:
 # ------------------------------------------------------------------------------------ main
 
 
+CANONICAL_GATEWAY_LEASES = "/run/home-gateway/start-leases.json"
+CANONICAL_LIFT_MARKER = "/run/m5-host-guard-lift.active"
+
+
 def decide_cli(path):
     """Test hook: read {"policy": ..., "state": ..., "memory": ..., "now": ...} and print the decision."""
     with open(path, "rb") as f:
@@ -1458,9 +1462,9 @@ def build_parser():
     ap.add_argument("--policy", default="/etc/m5-jobs/policy.json")
     ap.add_argument("--state-dir", default="/var/lib/m5-jobs")
     ap.add_argument("--run-dir", default="/run/m5-jobs")
-    ap.add_argument("--gateway-leases", default="/run/home-gateway/start-leases.json")
-    ap.add_argument("--lift-marker", default="/run/m5-host-guard-lift.active",
-                    help="m5-host-guard's lift marker: no job starts while it exists")
+    # Fixed in production (only a --root test run may point them elsewhere).
+    ap.add_argument("--gateway-leases", default=CANONICAL_GATEWAY_LEASES, help=argparse.SUPPRESS)
+    ap.add_argument("--lift-marker", default=CANONICAL_LIFT_MARKER, help=argparse.SUPPRESS)
     ap.add_argument("--tick", type=float, default=5.0)
     ap.add_argument("--check-policy", action="store_true", help="validate the policy and exit")
     ap.add_argument("--check-paths", action="store_true",
@@ -1488,6 +1492,12 @@ def main():
     if args.decide:
         decide_cli(args.decide)
         return 0
+    if not args.root and (args.gateway_leases != CANONICAL_GATEWAY_LEASES or args.lift_marker != CANONICAL_LIFT_MARKER):
+        # The gateway always writes its start fence to the canonical path and the host guard its
+        # lift marker: a daemon reading anywhere else would see "no cold start" / "no lift".
+        print("m5-jobd: --gateway-leases and --lift-marker must be %s and %s (test runs use --root)"
+              % (CANONICAL_GATEWAY_LEASES, CANONICAL_LIFT_MARKER), file=sys.stderr)
+        return 2
     try:
         pol = load_policy(args.policy)
     except (OSError, PolicyError) as e:

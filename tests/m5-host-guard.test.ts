@@ -32,6 +32,7 @@ case $1 in
       *"-p SupplementaryGroups"*) echo "$STUB_LS" ;;
     esac ;;
   set-property)
+    [ -n "\${STUB_SETPROP_NOOP:-}" ] && exit 0
     u=$3; shift 3
     for kv in "$@"; do
       k=\${kv%%=*}; v=\${kv#*=}
@@ -545,6 +546,29 @@ while True:
       expect(ids).toEqual(expect.arrayContaining([
         "0193b1c2-7d3e-7abc-8def-000000000001", "0193b1c2-7d3e-7abc-8def-000000000002",
       ]));
+    } finally {
+      jobd.stop();
+    }
+  });
+
+  it("restore keeps the queue held when a slice's cap does not come back", async () => {
+    expect(run("apply").status).toBe(0);
+    const jobd = await fakeJobd("ok");
+    try {
+      expect(run("lift", "30").status).toBe(0);
+      env.PATH = env.PATH.replace(/^[^:]*:/, `${join(dir, "bin")}:`);
+      env.STUB_SETPROP_NOOP = "1";
+      const r = run("restore");
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain("job queue stays held");
+      expect(existsSync(join(dir, "run/m5-host-guard-lift.active"))).toBe(true);
+      // The renewed hold (taken at restore) is never released while the cap is not back.
+      expect(readFileSync(jobd.log, "utf8")).not.toContain('"window_release", "id": "0193b1c2-7d3e-7abc-8def-000000000002"');
+      expect(readFileSync(join(dir, "run/m5-host-guard-lift.hold"), "utf8")).toContain("0193b1c2-7d3e-7abc-8def-000000000002");
+      delete env.STUB_SETPROP_NOOP;
+      const r2 = run("restore");
+      expect(r2.status, r2.stderr).toBe(0);
+      expect(existsSync(join(dir, "run/m5-host-guard-lift.active"))).toBe(false);
     } finally {
       jobd.stop();
     }

@@ -832,3 +832,13 @@ describe("m5job-exec", () => {
     expect(run({ exe, argv: [], cwd: base, uid: ME, env: {} }, base).text).toContain("not trusted");
   });
 });
+
+describe("m5-jobd fixed paths (INFER-604)", () => {
+  it("refuses a non-canonical start-fence or lift-marker path outside a --root test run", () => {
+    const r = spawnSync("python3", ["-I", JOBD, "--gateway-leases", "/tmp/elsewhere.json", "--check-policy"], { encoding: "utf8" });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("/run/home-gateway/start-leases.json");
+    const r2 = spawnSync("python3", ["-I", JOBD, "--lift-marker", "/tmp/x", "--check-policy"], { encoding: "utf8" });
+    expect(r2.status).toBe(2);
+  });
+});

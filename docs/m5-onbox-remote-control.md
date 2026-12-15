@@ -60,8 +60,8 @@ Approved projects (a new one, or bigger caps, needs a reviewed change to the all
 
 | Name | Account and folder | Caps | Ticket |
 | --- | --- | --- | --- |
-| `sagascript` | `claude-sagascript`, `~/work/sagascript` | 40 GiB, 16 CPUs, 1 session, 16 GiB host reserve | INFER-591 |
-| `dronelab` | `claude-dronelab`, `~/work/dronelab` | 32 GiB, 16 CPUs, 2 sessions, 16 GiB host reserve, model servers on UNIX sockets only | INFER-596 |
+| `sagascript` | `claude-sagascript`, `~/work/sagascript` | 40 GiB, 16 CPUs, 1 session, 16 GiB host reserve (stays until the job queue has a route for it) | INFER-591 |
+| `dronelab` | `claude-dronelab`, `~/work/dronelab` | 6 GiB (MemoryHigh 5 GiB, /dev/shm 1 GiB), 16 CPUs, 2 sessions, 8 GiB host reserve, model servers on UNIX sockets only; heavy work goes through the M5 job queue (INFER-604) | INFER-596 |
 
 **Owner preparation (once per project, as the admin user; start no agent session here).**
 Example for `sagascript`; for `dronelab` replace every `sagascript` with `dronelab`:
