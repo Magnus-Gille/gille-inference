@@ -246,6 +246,31 @@ describe("claude-op project-rc.sh", () => {
     expect(unit).not.toContain("ProcSubset=pid");
   });
 
+  it("keeps the large cap while the running m5-jobd predates policy.json (INFER-624)", () => {
+    const fn = p.slice(p.indexOf("queue_route() {"), p.indexOf("\n}\n", p.indexOf("queue_route() {")) + 3);
+    // Stubs: every host check passes except the comparison of daemon start with the policy ctime.
+    const stubs = [
+      'systemctl() { case "$*" in *is-active*) return 0;; *ExecMainStartTimestamp*) echo "$STARTED";; esac; }',
+      'sudo() { [ "$1" = -u ] && shift 2; case "$1 $2 $3" in "stat -c %u") echo 0;; "stat -c %.6Z") echo "$CHANGED";; *) return 0;; esac; }',
+    ].join("\n");
+    const run = (started: string, changed: string) => {
+      try {
+        execFileSync("bash", ["-c", `${stubs}\n${fn}\nqueue_route dronelab claude-dronelab /x`], {
+          env: { PATH: process.env.PATH, STARTED: started, CHANGED: changed, TZ: "UTC" },
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const t = "Tue 2026-12-15 17:30:01.500000 UTC"; // 1797355801.500000
+    expect(run(t, "1797355801.400000")).toBe(true); // policy changed before the daemon started
+    expect(run(t, "1797355801.600000")).toBe(false); // policy changed after: not the running one
+    expect(run(t, "1797355801.500000")).toBe(false);
+    expect(run("", "1797355801.400000")).toBe(false); // daemon start unknown
+    expect(run(t, "")).toBe(false);
+  });
+
   it("gives interactive units 6G and lets the guard spare the project's own queued jobs (INFER-604)", () => {
     for (const name of ["dronelab"]) {
       const line = p.slice(p.indexOf(`  ${name})`)).split("\n").find((l) => l.trimStart().startsWith("MEM_HIGH="))!;

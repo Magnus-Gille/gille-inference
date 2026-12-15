@@ -74,6 +74,13 @@ queue_route() {  # $1 policy key (= cgroup name the guard spares), $2 account, $
   sudo test -x "$3" && [ "$(sudo stat -c %u "$3")" = 0 ] || return 1
   # The running daemon must know the account (its uid map and socket access are read at start).
   sudo -u "$2" /usr/local/bin/m5-job queue >/dev/null 2>&1 || return 1
+  # m5-jobd reads policy.json only at start (INFER-624): the file is the running policy only when
+  # the daemon started after the file last changed (ctime, microseconds). Otherwise a command that
+  # is on disk but not loaded would pass here and its submit fail with forbidden/unknown_command.
+  local started changed
+  started=$(date -d "$(systemctl show --timestamp=us+utc -p ExecMainStartTimestamp --value m5-jobd.service)" +%s%6N 2>/dev/null) || return 1
+  changed=$(sudo stat -c %.6Z /etc/m5-jobs/policy.json 2>/dev/null | tr -d .) || return 1
+  [[ $started =~ ^[0-9]{10,}$ && $changed =~ ^[0-9]{10,}$ ]] && [ "$changed" -lt "$started" ] || return 1
   sudo /usr/bin/python3 -I -c 'import json, sys
 key, acct, exe = sys.argv[1:4]
 p = json.load(open("/etc/m5-jobs/policy.json")).get("projects", {}).get(key) or {}
