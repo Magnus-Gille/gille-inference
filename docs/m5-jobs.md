@@ -44,10 +44,22 @@ m5-job cancel <id>
 - A job that does not fit waits. `m5-job queue` shows the reason (`no_free_slot`, `host_memory`,
   `window_hold`, `gateway_start_unknown`, ...).
 
-**Project jobs before PR 3.** Until PR 3 of INFER-604 changes the project RC guard
-(`deploy/claude-op/project-rc.sh`), the running `claude-rc-<project>-guard` kills any process of
-the project's account outside its RC unit, including its queued jobs. Until then use the queue for
-owner jobs only and do not install project commands.
+**Project jobs and the project RC units.** A project's interactive unit
+(`deploy/claude-op/project-rc.sh`, `claude-rc-<project>`) is capped at 6G (MemoryHigh 5G, /dev/shm
+1G); heavy runs go through the queue. Its guard spares the project's own queued jobs: a process of
+the account may run only in its RC unit, its console unit, or exactly
+`/m5jobs.slice/m5jobs-<project>.slice/m5job-<project>-<uuid>.service`. The guard's memory floor is
+8G, below the queue's and the gateway's 20G reserve. A project unit installed before this change
+keeps its old guard until `project-rc.sh add <project>` is re-run; do not install project commands
+before that.
+
+**Host guard lift.** `sudo m5-host-guard lift <minutes>` also holds the queue
+(`window_hold`, `allow_running=true`): running jobs continue, nothing new starts until `restore`
+(or the lift's own timer). If `m5-jobd` is installed but does not answer or refuses, the lift is
+refused and the cap stays.
+
+**Shared Remote Control unit.** `claude-rc.service` (claude-op, `harden.sh`) runs with
+MemoryHigh 7G / MemoryMax 8G, no swap and `OOMPolicy=continue`.
 
 GPU work is not queued here: it still needs an exclusive maintenance window (INFER-599/563).
 While such a window is held, no job starts, and a window cannot open while a job runs.

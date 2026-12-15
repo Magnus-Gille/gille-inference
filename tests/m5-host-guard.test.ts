@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 
 // Behavioural test of deploy/host-guard/install.sh (INFER-595). Root-only commands are stubs on
 // PATH; installed paths, account databases and the cgroup tree are relocated under a temp dir.
@@ -422,6 +422,73 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     expect(r.status).not.toBe(0);
     expect(r.stderr).toContain("cap stays in force");
     expect(readFileSync(join(env.CG, "user.slice/user-1000.slice/memory.max"), "utf8").trim()).toBe(String(16 * 2 ** 30));
+    expect(existsSync(join(dir, "run/systemd/system/user-1000.slice.d/99-m5-host-guard-lift.conf"))).toBe(false);
+  });
+
+  // INFER-604: a fake m5-jobd in its own process (spawnSync blocks this one's event loop).
+  async function fakeJobd(mode: "ok" | "refuse" | "busy"): Promise<{ log: string; stop: () => void }> {
+    const sock = join(dir, "jobd.sock");
+    const log = join(dir, "jobd.log");
+    const py = `
+import json, os, socket, sys
+path, log, mode = sys.argv[1:4]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind(path); s.listen(4)
+open(path + ".ready", "w").close()
+while True:
+    c, _ = s.accept()
+    req = json.loads(c.makefile().readline())
+    open(log, "a").write(json.dumps(req) + "\\n")
+    if req["op"] == "window_hold":
+        resp = {"ok": False, "error": "forbidden"} if mode == "refuse" else {"ok": True, "id": "0193b1c2-7d3e-7abc-8def-0123456789ab", "active": [{"project": "dronelab"}] if mode == "busy" else []}
+    else:
+        resp = {"ok": True}
+    c.sendall((json.dumps(resp) + "\\n").encode()); c.close()
+`;
+    const child = spawn("python3", ["-I", "-c", py, sock, log, mode], { stdio: "ignore" });
+    for (let i = 0; i < 100 && !existsSync(sock + ".ready"); i++) await new Promise((r) => setTimeout(r, 20));
+    env.M5_HOST_GUARD_JOBD_SOCK = sock;
+    return { log, stop: () => child.kill() };
+  }
+
+  it("lift holds the job queue (running jobs continue) and restore releases the hold", async () => {
+    expect(run("apply").status).toBe(0);
+    const jobd = await fakeJobd("busy");
+    try {
+      const l = run("lift", "30");
+      expect(l.status, l.stderr).toBe(0);
+      expect(l.stderr).toContain("1 batch job(s) are running");
+      env.PATH = env.PATH.replace(/^[^:]*:/, `${join(dir, "bin")}:`);
+      expect(run("restore").status).toBe(0);
+      const reqs = readFileSync(jobd.log, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      expect(reqs).toEqual([
+        { op: "window_hold", ttl_s: 1860, allow_running: true },
+        { op: "window_release", id: "0193b1c2-7d3e-7abc-8def-0123456789ab" },
+      ]);
+      expect(existsSync(join(dir, "run/m5-host-guard-lift.hold"))).toBe(false);
+    } finally {
+      jobd.stop();
+    }
+  });
+
+  it("lift keeps the cap when the job queue refuses the hold or does not answer", async () => {
+    expect(run("apply").status).toBe(0);
+    const jobd = await fakeJobd("refuse");
+    try {
+      const r = run("lift", "30");
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain("refused the hold: forbidden");
+      expect(readFileSync(join(env.CG, "user.slice/user-1000.slice/memory.max"), "utf8").trim()).toBe(String(16 * 2 ** 30));
+    } finally {
+      jobd.stop();
+    }
+    // A socket path that exists but nobody answers.
+    const dead = join(dir, "dead.sock");
+    const srv = spawnSync("python3", ["-I", "-c", "import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])", dead]);
+    expect(srv.status).toBe(0);
+    env.M5_HOST_GUARD_JOBD_SOCK = dead;
+    const r2 = run("lift", "30");
+    expect(r2.status).not.toBe(0);
+    expect(r2.stderr).toContain("did not answer");
     expect(existsSync(join(dir, "run/systemd/system/user-1000.slice.d/99-m5-host-guard-lift.conf"))).toBe(false);
   });
 

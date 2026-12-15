@@ -33,13 +33,16 @@ case $ACTION in add|remove|console|login) ;; *) usage ;; esac
 # MemAvailable falls below FLOOR (for example while a model loads). GPU memory on the M5 is host RAM
 # outside any cgroup and gateway admission does not see this unit, so a cgroup cap alone does not
 # protect production.
+# INFER-604: the interactive unit is small (6G); heavy runs go through the M5 job queue
+# (`m5-job submit`, docs/m5-jobs.md), whose jobs run as the same account in
+# /m5jobs.slice/m5jobs-<name>.slice under the queue's 40G ceiling. The guard's floor is 8G, below
+# the queue's and the gateway's 20G reserve, so normal job and model starts never trip it.
 case $NAME in
-  sagascript) # INFER-591: overnight CPU distillation on public data; ticket asks for ~40 GB
-    MEM_HIGH=38G MEM_MAX=40G CPU_QUOTA=1600% SHM=8G CAPACITY=1 FLOOR=16G ;;
-  dronelab) # INFER-596: overnight simulator evals against small CPU models (2B-9B GGUF) served
-            # inside the unit on UNIX sockets in its private /tmp; replaces hand-started
-            # llama-servers as magnus (INFER-595)
-    MEM_HIGH=30G MEM_MAX=32G CPU_QUOTA=1600% SHM=4G CAPACITY=2 FLOOR=16G ;;
+  sagascript) # INFER-591: CPU distillation on public data; long runs as queued jobs
+    MEM_HIGH=5G MEM_MAX=6G CPU_QUOTA=1600% SHM=1G CAPACITY=1 FLOOR=8G ;;
+  dronelab) # INFER-596: simulator evals against small CPU models served inside the unit on UNIX
+            # sockets in its private /tmp; overnight evals as queued jobs (`dronelab-eval`)
+    MEM_HIGH=5G MEM_MAX=6G CPU_QUOTA=1600% SHM=1G CAPACITY=2 FLOOR=8G ;;
   *) if [ "$ACTION" != remove ]; then
        echo "ABORT: '$NAME' is not an approved project (see the allow-list in $0)"; exit 1
      fi ;;  # remove accepts a retired name so its unit can still be cleaned up
@@ -436,8 +439,10 @@ scan_loop() {
     # Processes of the account outside the unit (or its console unit) are killed through a pidfd
     # opened BEFORE the owner and cgroup are read, so a recycled PID is never signalled.
     python3 -I -c '
-import os, signal, sys
-uid, allowed = sys.argv[1], tuple(sys.argv[2:])
+import os, re, signal, sys
+uid, project, allowed = sys.argv[1], sys.argv[2], tuple(sys.argv[3:])
+job = re.compile(r"0::/m5jobs\.slice/m5jobs-" + project + r"\.slice/m5job-" + project
+                 + r"-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.service")
 for name in os.listdir("/proc"):
     if not name.isdigit(): continue
     try:
@@ -449,13 +454,14 @@ for name in os.listdir("/proc"):
             if not any(l.split()[:2] == ["Uid:", uid] for l in f): continue
         with open(f"/proc/{name}/cgroup") as f: cg = f.read().strip()
         if cg in allowed or cg.startswith(allowed[0] + "/"): continue
+        if job.fullmatch(cg): continue  # INFER-604: its own queued job, run by m5-jobd
         signal.pidfd_send_signal(fd, signal.SIGKILL)
         print(f"killed pid {name} of uid {uid} outside its unit", flush=True)
     except (OSError, ProcessLookupError):
         pass
     finally:
         os.close(fd)
-' $UID_N "0::/system.slice/$UNIT.service" "0::/system.slice/$CONSOLE.service" || kill_unit "process scan failed"
+' $UID_N $NAME "0::/system.slice/$UNIT.service" "0::/system.slice/$CONSOLE.service" || kill_unit "process scan failed"
     sleep 1
   done
 }
@@ -633,10 +639,11 @@ kernel memory.high "$(bytes "$MEM_HIGH")"
 kernel memory.swap.max 0
 kernel cpu.max "$(( quota * 1000 )) 100000"
 kernel cpu.idle 1
-# Every process of the account must be inside the unit: nothing of it runs uncapped.
+# Every process of the account must be inside the unit or its own queued job (INFER-604, under
+# the queue's ceiling): nothing of it runs uncapped.
 for pid in $(pgrep -u "$UID_N" || true); do
   sudo test -e "/proc/$pid" || continue   # exited since pgrep
-  sudo grep -Eq "^0::/system\.slice/($UNIT\.service(/|\$)|$CONSOLE\.service\$)" "/proc/$pid/cgroup" 2>/dev/null \
+  sudo grep -Eq "^0::/(system\.slice/($UNIT\.service(/|\$)|$CONSOLE\.service\$)|m5jobs\.slice/m5jobs-$NAME\.slice/m5job-$NAME-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.service\$)" "/proc/$pid/cgroup" 2>/dev/null \
     || { ! sudo test -e "/proc/$pid" || { echo "MISMATCH: pid $pid of $ACCT runs outside $UNIT"; fail=1; }; }
 done
 # The tmux server is the unit's main process; read it from systemd, never through a root tmux

@@ -79,6 +79,9 @@ UNIT=m5-host-guard-net.service
 TABLE=m5_host_guard
 DROPIN=90-m5-host-guard.conf
 LIFT=99-m5-host-guard-lift.conf
+# INFER-604: a lift also holds the M5 job queue (running jobs continue, nothing new starts).
+JOBD_SOCK=${M5_HOST_GUARD_JOBD_SOCK:-$P/run/m5-jobs/sock/jobd.sock}
+LIFT_HOLD=$P/run/m5-host-guard-lift.hold
 # Which settings came from the environment (they win over the values recorded at apply).
 ENV_MEM_HIGH=${MEM_HIGH:+1} ENV_MEM_MAX=${MEM_MAX:+1} ENV_ALLOW_TCP=${ALLOW_TCP:+1}
 ENV_ALLOW_UDP=${ALLOW_UDP+1} ENV_TAILNET_IF=${TAILNET_IF:+1}
@@ -96,6 +99,7 @@ cmd=${1:-plan}
 
 die() { echo "ABORT: $*" >&2; exit 1; }
 say() { echo "m5-host-guard: $*"; }
+warn() { echo "m5-host-guard: WARNING: $*" >&2; }
 
 # ---------- inputs ----------
 validate_settings() {
@@ -721,6 +725,45 @@ do_verify() {
 }
 
 # ---------- lift / restore ----------
+jobd_call() {  # $1 JSON request -> one JSON line on stdout; non-zero when m5-jobd cannot be reached
+  python3 -I -c '
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(3)
+s.connect(sys.argv[1])
+s.sendall(sys.argv[2].encode() + b"\n")
+buf = b""
+while b"\n" not in buf and len(buf) < 32768:
+    c = s.recv(4096)
+    if not c: break
+    buf += c
+print(json.dumps(json.loads(buf.split(b"\n")[0])))
+' "$JOBD_SOCK" "$1"
+}
+
+lift_hold() {  # $1 minutes: hold the job queue; no queue installed = nothing to hold
+  local resp id
+  [ -S "$JOBD_SOCK" ] || { rm -f "$LIFT_HOLD"; return 0; }
+  resp=$(jobd_call "{\"op\":\"window_hold\",\"ttl_s\":$(( $1 * 60 + 60 )),\"allow_running\":true}") \
+    || die "the M5 job queue (m5-jobd) did not answer; refusing to lift while jobs could start"
+  id=$(printf '%s' "$resp" | python3 -I -c 'import json,re,sys; d=json.load(sys.stdin); i=d.get("id","") if d.get("ok") is True else ""; print(i if re.fullmatch(r"[0-9a-f-]{36}", i) else "")')
+  [ -n "$id" ] || die "the M5 job queue refused the hold: $(printf '%s' "$resp" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("error","?"))')"
+  printf '%s\n' "$id" >"$LIFT_HOLD"
+  local n
+  n=$(printf '%s' "$resp" | python3 -I -c 'import json,sys; print(len(json.load(sys.stdin).get("active") or []))')
+  [ "$n" = 0 ] || warn "$n batch job(s) are running on the M5 and keep their memory; new jobs wait until restore"
+}
+
+lift_release() {  # best effort: the hold also expires on its own
+  local id
+  [ -s "$LIFT_HOLD" ] || return 0
+  id=$(head -c 64 "$LIFT_HOLD")
+  if [[ $id =~ ^[0-9a-f-]{36}$ ]] && [ -S "$JOBD_SOCK" ]; then
+    jobd_call "{\"op\":\"window_release\",\"id\":\"$id\"}" >/dev/null 2>&1 || warn "could not release the job-queue hold; it expires on its own"
+  fi
+  rm -f "$LIFT_HOLD"
+}
+
 do_lift() {
   need_root
   local min=${1:-120} uid name
@@ -734,6 +777,10 @@ do_lift() {
     -p Restart=on-failure -p RestartSec=30s -p StartLimitIntervalSec=0 \
     "$BIN" restore; then
     die "could not arm the automatic restore timer; the cap stays in force"
+  fi
+  if ! (lift_hold "$min"); then
+    systemctl stop m5-host-guard-restore.timer >/dev/null 2>&1 || true
+    die "the cap stays in force"
   fi
   while read -r uid name; do
     install -d -m 0755 "$RUN_DIR/user-$uid.slice.d"
@@ -759,6 +806,7 @@ do_restore() {
       && systemctl set-property --runtime "user-$uid.slice" MemoryHigh="$MEM_HIGH" MemoryMax="$MEM_MAX" MemorySwapMax=0
   done <"$ETC/accounts"
   systemctl stop m5-host-guard-restore.timer >/dev/null 2>&1 || true   # does not stop this service
+  lift_release
   say "memory cap restored ($MEM_MAX)"
 }
 
@@ -787,6 +835,7 @@ restore_prior() {  # $1 uid: put back the limits a slice had before the guard
 # ---------- rollback ----------
 do_rollback() {
   need_root
+  lift_release
   local uid name g
   local f d mode grp gpufail=0
   # No automatic restore may re-apply caps while or after rolling back.

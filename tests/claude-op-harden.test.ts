@@ -43,6 +43,11 @@ describe("claude-op harden.sh", () => {
     expect(unit).toContain("--permission-mode default");
   });
 
+  it("caps the shared Remote Control unit's memory without killing the unit on one OOM (INFER-604)", () => {
+    const unit = heredoc("UNIT");
+    for (const k of ["MemoryHigh=7G", "MemoryMax=8G", "MemorySwapMax=0", "OOMPolicy=continue"]) expect(unit).toContain(k);
+  });
+
   it("requires managed-only rules and hooks and disables auto and bypass modes", () => {
     const settings = JSON.parse(heredoc("JSON"));
     expect(settings.allowManagedPermissionRulesOnly).toBe(true);
@@ -239,6 +244,31 @@ describe("claude-op project-rc.sh", () => {
     expect(p).toContain(".ssh/authorized_keys");
     expect(unit).toContain("NoNewPrivileges=yes");
     expect(unit).not.toContain("ProcSubset=pid");
+  });
+
+  it("gives interactive units 6G and lets the guard spare the project's own queued jobs (INFER-604)", () => {
+    for (const name of ["sagascript", "dronelab"]) {
+      const line = p.slice(p.indexOf(`  ${name})`)).split("\n").find((l) => l.trimStart().startsWith("MEM_HIGH="))!;
+      expect(line).toContain("MEM_HIGH=5G MEM_MAX=6G");
+      expect(line).toContain("SHM=1G");
+      expect(line).toContain("FLOOR=8G");
+    }
+    // Run the guard's own process-scan pattern against cgroup lines.
+    const guard = block("GRD");
+    const m = /job = re\.compile\((r"[^\n]*\n\s*\+ r"[^)]*)\)/.exec(guard);
+    expect(m).not.toBeNull();
+    const expr = m![1]!.replace(/\n\s*/g, " ");
+    const py = `import re, sys\nproject = "dronelab"\njob = re.compile(${expr})\nfor l in sys.stdin.read().split("\\n"):\n    print("1" if job.fullmatch(l) else "0")`;
+    const lines = [
+      "0::/m5jobs.slice/m5jobs-dronelab.slice/m5job-dronelab-0193b1c2-7d3e-7abc-8def-0123456789ab.service",
+      "0::/m5jobs.slice/m5jobs-sagascript.slice/m5job-sagascript-0193b1c2-7d3e-7abc-8def-0123456789ab.service",
+      "0::/m5jobs.slice/m5jobs-dronelab.slice/m5job-dronelab-0193b1c2-7d3e-7abc-8def-0123456789ab.service/x",
+      "0::/user.slice/user-1000.slice/m5job-dronelab-0193b1c2-7d3e-7abc-8def-0123456789ab.service",
+      "0::/m5jobs.slice/m5jobs-dronelab.slice/m5job-dronelab-../../evil.service",
+    ];
+    const out = execFileSync("python3", ["-I", "-c", py], { input: lines.join("\n"), encoding: "utf8" }).trim().split("\n");
+    expect(out).toEqual(["1", "0", "0", "0", "0"]);
+    expect(guard).toContain("$UID_N $NAME \"0::/system.slice/$UNIT.service\"");
   });
 
   it("guards from the host network namespace and fails closed on scan errors", () => {
