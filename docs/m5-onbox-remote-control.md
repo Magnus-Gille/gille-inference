@@ -366,6 +366,11 @@ ExecStartPre=+/etc/claude-op/check-firewall.sh
 ExecStartPre=-/usr/bin/tmux -L claude-rc kill-server
 ProtectProc=invisible
 ProcSubset=pid
+# INFER-604: the shared RC unit is capped (harden.sh writes the same values).
+MemoryHigh=7G
+MemoryMax=8G
+MemorySwapMax=0
+OOMPolicy=continue
 ExecStart=/usr/bin/tmux -L claude-rc new-session -d -s rc /home/claude-op/.local/bin/claude remote-control --settings /etc/claude-op/rc-settings.json --name m5 --spawn worktree --capacity 3 --no-create-session-in-dir --permission-mode default
 ExecStop=/usr/bin/tmux -L claude-rc kill-server
 Restart=always

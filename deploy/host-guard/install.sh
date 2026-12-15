@@ -863,6 +863,11 @@ do_restore() {
   validate_settings
   local uid name
   [ -s "$ETC/accounts" ] || die "not installed"
+  # A lift made by an older guard has drop-ins but no marker: put the marker in place before the
+  # drop-ins (m5-jobd's other sign of a lift) go, so the queue stays closed until the caps are back.
+  if ls "$RUN_DIR"/user-*.slice.d/$LIFT >/dev/null 2>&1; then
+    : >"$LIFT_MARKER" || die "could not write the lift marker $LIFT_MARKER"
+  fi
   # Keep the job queue held across this attempt and every retry until the caps are back.
   lift_renew
   # The cap values go into every runtime override BEFORE the reload, so a slice that starts at any
