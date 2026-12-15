@@ -72,6 +72,8 @@ sudo -n true || { echo "ABORT: passwordless sudo is required for the checks"; ex
 queue_route() {  # $1 account, $2 command path
   systemctl is-active --quiet m5-jobd.service || return 1
   sudo test -x "$2" && [ "$(sudo stat -c %u "$2")" = 0 ] || return 1
+  # The running daemon must know the account (its uid map and socket access are read at start).
+  sudo -u "$1" /usr/local/bin/m5-job queue >/dev/null 2>&1 || return 1
   sudo /usr/bin/python3 -I -c 'import json, sys
 pol = json.load(open("/etc/m5-jobs/policy.json"))
 sys.exit(0 if any(p.get("account") == sys.argv[1] and any(c.get("exe") == sys.argv[2] for c in p.get("commands", {}).values())
@@ -456,7 +458,7 @@ scan_loop() {
     # Processes of the account outside the unit (or its console unit) are killed through a pidfd
     # opened BEFORE the owner and cgroup are read, so a recycled PID is never signalled.
     python3 -I -c '
-import os, re, signal, sys
+import os, re, signal, subprocess, sys
 uid, project, allowed = sys.argv[1], sys.argv[2], tuple(sys.argv[3:])
 job = re.compile(r"0::/m5jobs\.slice/m5jobs-" + project + r"\.slice/m5job-" + project
                  + r"-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.service")
@@ -471,7 +473,13 @@ for name in os.listdir("/proc"):
             if not any(l.split()[:2] == ["Uid:", uid] for l in f): continue
         with open(f"/proc/{name}/cgroup") as f: cg = f.read().strip()
         if cg in allowed or cg.startswith(allowed[0] + "/"): continue
-        if job.fullmatch(cg): continue  # INFER-604: its own queued job, run by m5-jobd
+        if job.fullmatch(cg):
+            # INFER-604: its own queued job, run by m5-jobd, spared only when the job unit has its
+            # own PID namespace (an older daemon's job could reach this session through /proc).
+            unit = cg.rsplit("/", 1)[1]
+            r = subprocess.run(["systemctl", "show", "-p", "PrivatePIDs", "--value", "--", unit],
+                               capture_output=True, text=True, timeout=10)
+            if r.returncode == 0 and r.stdout.strip() == "yes": continue
         signal.pidfd_send_signal(fd, signal.SIGKILL)
         print(f"killed pid {name} of uid {uid} outside its unit", flush=True)
     except (OSError, ProcessLookupError):

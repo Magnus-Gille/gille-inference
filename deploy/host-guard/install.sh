@@ -776,7 +776,10 @@ lift_hold() {  # $1 minutes (decimal): mark the lift for m5-jobd and hold the jo
   read -r id n < <(jobd_hold $(( $1 * 60 + 600 )) || echo "")
   [ -n "${id:-}" ] || exit 1
   # Keep ids an earlier restore could not get confirmed released; they are retried at restore.
-  { printf '%s\n' "$id"; valid_ids; } | write_ids || die "could not record the job-queue hold"
+  if ! { printf '%s\n' "$id"; valid_ids; } | write_ids; then
+    jobd_release_id "$id" || warn "could not release the unrecorded hold $id; it expires on its own"
+    die "could not record the job-queue hold"
+  fi
   [ "${n:-0}" = 0 ] || warn "$n batch job(s) are running on the M5 and keep their memory; new jobs wait until restore"
 }
 

@@ -27,6 +27,7 @@ import json
 import math
 import os
 import pwd
+import glob
 import re
 import selectors
 import signal
@@ -391,7 +392,13 @@ class Host:
             os.close(fd)
 
     def host_guard_lift(self):
-        """True while m5-host-guard has login caps lifted (its root-owned marker exists), None if unclear."""
+        """True while m5-host-guard has login caps lifted (its root-owned marker exists, or a lift
+        drop-in is in place, e.g. from a guard version without the marker), None if unclear."""
+        try:
+            if glob.glob(self.p("/run/systemd/system/user-*.slice.d/99-m5-host-guard-lift.conf")):
+                return True
+        except OSError:
+            return None
         try:
             st = os.lstat(self.lift_marker)
         except FileNotFoundError:

@@ -123,6 +123,16 @@ files in `/usr/local/lib/m5-jobs/bin/`, re-run `install` (creates the work direc
 `sudo systemctl restart m5-jobd`. A queued job survives a daemon restart; after a host reboot,
 jobs that were running are marked `failed (host_reboot)` and never rerun automatically.
 
+### Upgrade order (PR 3a)
+
+1. Host guard first (`deploy/host-guard/install.sh apply` at the new SHA), with no lift active.
+2. Then m5-jobs (`install.sh install`) with an empty queue (`m5-job queue` shows nothing running).
+   From here every job has its own PID namespace, and m5-jobd also treats a leftover lift drop-in
+   as a lift.
+3. Last, `project-rc.sh add <project>`. Its guard spares only queued jobs whose unit has
+   `PrivatePIDs=yes`. The interactive cap drops to 6 GiB only when the running m5-jobd accepts
+   the account and the project's command is installed; until then the unit keeps its old caps.
+
 ## Turning on the gateway side
 
 After the gateway is deployed at a commit that contains INFER-604 PR 2:

@@ -338,6 +338,16 @@ describe("m5-jobd daemon", () => {
     expect(st.out.job.result).toBe("success");
   });
 
+  it("waits while a host-guard lift drop-in is in place, even without the lift marker", async () => {
+    put(join(root, "run/systemd/system/user-1000.slice.d/99-m5-host-guard-lift.conf"), "[Slice]\nMemoryMax=infinity\n");
+    await startDaemon(policy());
+    cli("submit", "run", "--mem", "12", "--runtime", "10m");
+    await until(() => ledger().blocked === "host_guard_lift", "blocked by the lift");
+    expect(runLog()).toHaveLength(0);
+    rmSync(join(root, "run/systemd/system/user-1000.slice.d/99-m5-host-guard-lift.conf"));
+    await until(() => runLog().length === 1, "start after restore");
+  });
+
   it("does not start a job when systemd cannot give it its own PID namespace (same-account session)", async () => {
     put(join(dir, "systemd-version"), "systemd 255 (255.4-1ubuntu8)\n");
     await startDaemon(policy());
