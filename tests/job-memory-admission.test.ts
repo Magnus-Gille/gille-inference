@@ -305,6 +305,9 @@ describe("maintenance window holds the job queue (INFER-604)", () => {
     const opened = await w.open({ ttlMs: 60_000, drainTimeoutMs: 10_000, model: "m", purpose: "t" });
     // Window + both drain phases + 5 s margin.
     expect(events).toEqual(["hold:85"]);
+    expect(opened.evidence.holdModel).toBe("single");
+    expect(opened.evidence.jobHoldExpiresAt).not.toBeNull();
+    expect(Date.parse(opened.evidence.jobHoldExpiresAt!)).toBeGreaterThanOrEqual(Date.parse(opened.evidence.expiresAt));
     await w.close(opened.token);
     expect(events).toEqual(["hold:85", "gpu-release", "release:h1"]);
   });

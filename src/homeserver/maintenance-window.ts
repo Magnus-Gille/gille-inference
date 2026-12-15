@@ -21,6 +21,10 @@ export interface MaintenanceWindowEvidence {
   mode: "exclusive";
   startedAt: string;
   expiresAt: string;
+  /** Always "single": the window is covered by one confirmed job-queue hold (or none is needed). */
+  holdModel: "single";
+  /** When the job-queue hold expires; null when the queue is not installed and no hold is taken. */
+  jobHoldExpiresAt: string | null;
   inflight: number;
   ownerQueued: number;
   runningModels: Array<{ model: string; state: string; ttlSeconds: number | null }>;
@@ -185,6 +189,8 @@ export class ExclusiveMaintenanceWindow {
         mode: "exclusive",
         startedAt: new Date(startedAtMs).toISOString(),
         expiresAt: new Date(startedAtMs + options.ttlMs).toISOString(),
+        holdModel: "single",
+        jobHoldExpiresAt: jobHold !== null ? new Date(jobHoldExpiresAtMs).toISOString() : null,
         inflight: 0,
         ownerQueued: 0,
         runningModels,
