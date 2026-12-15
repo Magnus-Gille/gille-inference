@@ -39,6 +39,9 @@ case $1 in
       case $v in infinity) v=max ;; *G) v=$(( \${v%G} * 1073741824 )) ;; esac
       case $k in MemoryMax) f=memory.max ;; MemoryHigh) f=memory.high ;; MemorySwapMax) f=memory.swap.max ;; esac
       echo "$v" >"$CG/user.slice/$u/$f"
+      # Like systemd: the runtime override is (re)written, with the value in bytes.
+      d="$M5_HOST_GUARD_PREFIX/run/systemd/system.control/$u.d"; mkdir -p "$d"
+      printf '# This is a drop-in unit file extension, created via "systemctl set-property"\n[Slice]\n%s=%s\n' "$k" "\${v/max/infinity}" >"$d/50-$k.conf"
     done ;;
 esac
 exit 0

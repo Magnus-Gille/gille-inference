@@ -24,7 +24,7 @@ import { makeError } from "../src/homeserver/errors.js";
 import { loadJobEnforceConfig } from "../src/homeserver/config.js";
 import { AdmissionController } from "../src/homeserver/admission.js";
 import { ExclusiveMaintenanceWindow, MaintenanceWindowBusyError, MaintenanceWindowDrainError } from "../src/homeserver/maintenance-window.js";
-import { JobQueueHoldError, SocketJobWindowHold, jobdRequest, type JobWindowHold } from "../src/homeserver/job-window-hold.js";
+import { JobQueueHoldError, JobQueueHoldTooLongError, SocketJobWindowHold, jobdRequest, type JobWindowHold } from "../src/homeserver/job-window-hold.js";
 
 // INFER-604 PR 2: the gateway's view of the M5 job queue and its start fence.
 
@@ -324,6 +324,18 @@ describe("maintenance window holds the job queue (INFER-604)", () => {
     expect(w.isBusy()).toBe(false);
   });
 
+  it("a window above the queue's hold ceiling is refused without pausing the queue", async () => {
+    const events: string[] = [];
+    const hold: JobWindowHold = {
+      hold: async (ttl) => { events.push(`hold:${ttl}`); throw new JobQueueHoldTooLongError(30); },
+      release: async (id) => { events.push(`release:${id}`); },
+    };
+    const w = new ExclusiveMaintenanceWindow(ctrl(), base(hold, events));
+    await expect(w.open({ ttlMs: 60_000, drainTimeoutMs: 10_000, model: "m", purpose: "t" })).rejects.toThrow(/holds at most 30s/);
+    expect(events).toEqual(["hold:85", "gpu-release"]);
+    expect(w.isBusy()).toBe(false);
+  });
+
   it("refuses the window when a slow drain leaves the hold shorter than the window", async () => {
     const events: string[] = [];
     let now = 0;
@@ -359,14 +371,16 @@ describe("maintenance window holds the job queue (INFER-604)", () => {
     await expect(new SocketJobWindowHold({ jobEnforce: false, request: refused }).hold(30)).rejects.toThrow(/batch jobs are running/);
     const granted = async () => ({ ok: true, id: "abc" });
     expect(await new SocketJobWindowHold({ jobEnforce: true, request: granted }).hold(30)).toEqual({ id: "abc", ttlS: 30 });
-    // Above the daemon's ceiling: retried once at its maximum.
+    // Above the daemon's ceiling: no second (shorter) hold is taken; the maximum is reported.
     const asked: number[] = [];
     const capped = async (_p: string, r: Record<string, unknown>) => {
       asked.push(r["ttl_s"] as number);
       return (r["ttl_s"] as number) > 14_400 ? { ok: false, error: "bad_ttl", max_ttl_s: 14_400 } : { ok: true, id: "c" };
     };
-    expect(await new SocketJobWindowHold({ jobEnforce: true, request: capped }).hold(14_465)).toEqual({ id: "c", ttlS: 14_400 });
-    expect(asked).toEqual([14_465, 14_400]);
+    const err = await new SocketJobWindowHold({ jobEnforce: true, request: capped }).hold(14_465).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(JobQueueHoldTooLongError);
+    expect((err as JobQueueHoldTooLongError).maxTtlS).toBe(14_400);
+    expect(asked).toEqual([14_465]);
   });
 
   it("socket client speaks one newline-JSON frame per connection", async () => {

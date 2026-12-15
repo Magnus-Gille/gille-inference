@@ -20,7 +20,8 @@ Each job runs as its project's account (the same account as the project's intera
 Control session, if any) in a transient unit with no network, no devices, and **its own PID
 namespace and `/proc`** (`PrivatePIDs=yes`). The interactive session's processes are therefore
 invisible and unreachable from the job. That needs systemd 257 or newer. On an older systemd,
-`m5-jobd` does not start the job at all: the job fails with `pid_isolation_unavailable`.
+`install.sh` refuses to install, and `m5-jobd` does not start the job at all: the job fails with
+`pid_isolation_unavailable`.
 
 ```bash
 m5-job submit eval --mem 24 --runtime 8h -- --arms 3 --seed 7   # queue; prints the job id

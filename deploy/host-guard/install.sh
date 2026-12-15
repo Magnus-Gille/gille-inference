@@ -903,7 +903,11 @@ verify_restored() {  # every login slice: no lift drop-in, runtime overrides and
     for k in MemoryHigh:$MEM_HIGH MemoryMax:$MEM_MAX MemorySwapMax:0; do
       v=${k#*:}; k=${k%%:*}
       [ -e "$ctl/50-$k.conf" ] || continue
-      grep -qx "$k=$v" "$ctl/50-$k.conf" || { warn "user-$uid.slice runtime $k is not the cap"; bad=1; }
+      # set-property may write the value in bytes (17179869184) rather than as given (16G).
+      got=$(sed -n "s/^$k=//p" "$ctl/50-$k.conf" | tail -n 1)
+      [[ $got =~ ^[0-9]+G$ ]] && got=$(to_bytes "$got")
+      [[ $v =~ ^[0-9]+G$ ]] && v=$(to_bytes "$v")
+      [ "$got" = "$v" ] || { warn "user-$uid.slice runtime $k is $got, not the cap $v"; bad=1; }
     done
     if systemctl is-active --quiet "user-$uid.slice"; then
       got=$(cat "$(slice_dir "$uid")/memory.max" 2>/dev/null || echo missing)

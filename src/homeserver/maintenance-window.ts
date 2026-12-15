@@ -1,6 +1,6 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import type { AdmissionController } from "./admission.js";
-import { JobQueueHoldError, type JobQueueHold, type JobWindowHold } from "./job-window-hold.js";
+import { JobQueueHoldError, JobQueueHoldTooLongError, type JobQueueHold, type JobWindowHold } from "./job-window-hold.js";
 
 /** Margin on the job-queue hold beyond the window's end (INFER-604). */
 const JOB_HOLD_MARGIN_S = 5;
@@ -158,6 +158,9 @@ export class ExclusiveMaintenanceWindow {
         try {
           jobHold = await this.deps.jobHold.hold(neededS);
         } catch (error) {
+          if (error instanceof JobQueueHoldTooLongError) {
+            throw new RangeError(`the M5 job queue holds at most ${error.maxTtlS}s; shorten the window (ttl plus twice the drain timeout plus ${JOB_HOLD_MARGIN_S}s)`);
+          }
           if (error instanceof JobQueueHoldError) throw new MaintenanceWindowBusyError(error.message);
           throw error;
         }

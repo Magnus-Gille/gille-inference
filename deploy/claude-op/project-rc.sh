@@ -66,6 +66,22 @@ BLOCKED_V4='10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.
 
 sudo -n true || { echo "ABORT: passwordless sudo is required for the checks"; exit 1; }
 
+# INFER-604: the small interactive cap only applies once heavy runs have somewhere to go: m5-jobd
+# running, the project's account in its policy, and the project's queued command installed
+# (root-owned, executable). Until then the unit keeps its pre-queue caps.
+queue_route() {  # $1 account, $2 command path
+  systemctl is-active --quiet m5-jobd.service || return 1
+  sudo test -x "$2" && [ "$(sudo stat -c %u "$2")" = 0 ] || return 1
+  sudo /usr/bin/python3 -I -c 'import json, sys
+pol = json.load(open("/etc/m5-jobs/policy.json"))
+sys.exit(0 if any(p.get("account") == sys.argv[1] and any(c.get("exe") == sys.argv[2] for c in p.get("commands", {}).values())
+                  for p in pol.get("projects", {}).values()) else 1)' "$1" "$2" 2>/dev/null
+}
+if [ "$NAME" = dronelab ] && [ "$ACTION" != remove ] && ! queue_route claude-dronelab /usr/local/lib/m5-jobs/bin/dronelab-eval; then
+  echo "WARNING: dronelab has no working M5 job-queue route yet (m5-jobd, policy, dronelab-eval); keeping the pre-queue caps (32G)"
+  MEM_HIGH=30G MEM_MAX=32G SHM=4G FLOOR=16G
+fi
+
 disable_all() {  # stop and disable both units; succeed only when both are verified inactive
   local u
   for u in "$UNIT" "$GUARD"; do

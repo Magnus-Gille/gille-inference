@@ -253,6 +253,9 @@ describe("claude-op project-rc.sh", () => {
       expect(line).toContain("SHM=1G");
       expect(line).toContain("FLOOR=8G");
     }
+    // Without a working queue route (m5-jobd, policy entry, installed command) dronelab keeps 32G.
+    expect(p).toContain('! queue_route claude-dronelab /usr/local/lib/m5-jobs/bin/dronelab-eval');
+    expect(p).toContain("MEM_HIGH=30G MEM_MAX=32G SHM=4G FLOOR=16G");
     // Run the guard's own process-scan pattern against cgroup lines.
     const guard = block("GRD");
     const m = /job = re\.compile\((r"[^\n]*\n\s*\+ r"[^)]*)\)/.exec(guard);
