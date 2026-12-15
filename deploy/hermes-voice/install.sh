@@ -269,12 +269,18 @@ verify() {
   elif ! bad_files=$(find "$RELEASE" ! -type l \( ! -user root -o -perm -o+w -o -perm -g+w \) -print -quit); then
     echo "FAIL: cannot scan $RELEASE"; fail=1
   elif [ -n "$bad_files" ]; then echo "FAIL: $RELEASE has files not owned by root or group/other-writable"; fail=1; fi
-  # File boundary as the account (DAC, outside the unit's extra masks).
+  # File boundary as the account (DAC, outside the unit's extra masks): it can neither list nor
+  # enter the protected trees. Their parents (/etc/gille-inference, /var/lib/gille-inference) are
+  # 0755 on the M5 by design and show only names; the secrets and data sit in these 0750/0700 dirs.
   local p
-  for p in /etc/gille-inference /var/lib/gille-inference /home/magnus /home/claude-op "$SECRETS" "$ETC/handover"; do
+  for p in /etc/gille-inference/gateway /var/lib/gille-inference/gateway /var/lib/gille-inference/gille-gateway \
+           /home/magnus /home/claude-op "$SECRETS" "$ETC/handover"; do
     [ -e "$p" ] || continue
     if setpriv --reuid="$uidn" --regid="$(id -g "$ACCT")" --clear-groups -- test -r "$p"; then echo "FAIL: $ACCT can read $p"; fail=1; fi
+    if [ -d "$p" ] && setpriv --reuid="$uidn" --regid="$(id -g "$ACCT")" --clear-groups -- test -x "$p"; then
+      echo "FAIL: $ACCT can enter $p"; fail=1; fi
   done
+  # Inside the unit both trees are hidden anyway (InaccessiblePaths, TemporaryFileSystem=/var/lib).
   # Egress as the account (nftables UID rule): only the gateway port on the tailnet IP.
   [ "$(probe_tcp "$ACCT" "$TS_IP" "$GATEWAY_PORT")" = connected ] || { echo "FAIL: $ACCT cannot reach the gateway"; fail=1; }
   local t r
