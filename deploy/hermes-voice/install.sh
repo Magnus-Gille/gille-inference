@@ -561,17 +561,21 @@ filtered() {  # \$1 host \$2 port -> ok if blocked (EPERM or timeout), else a re
   local out rc=0
   out=\$(setpriv --reuid=65534 --regid=65534 --clear-groups -- timeout 3 /bin/bash -c 'exec 3<>/dev/tcp/\$0/\$1' "\$1" "\$2" 2>&1) || rc=\$?
   if [ \$rc = 0 ]; then echo "reachable"; return; fi
-  case \$out in *"not permitted"*) echo ok ;; *) [ \$rc = 124 ] && echo ok || echo "rc=\$rc \$out" ;; esac
+  case \$rc:\$out in 1:*"connect: Operation not permitted"*|124:*) echo ok ;; *) echo "rc=\$rc \$out" ;; esac
 }
 control() {  # \$1 host \$2 port -> fast (connected or refused) or why not, probed outside this cgroup as nobody
   local out rc=0
-  out=\$(/usr/bin/systemd-run --wait --pipe --collect --quiet --uid=65534 --gid=65534 -p PrivateTmp=yes \\
-    timeout 3 /bin/bash -c 'exec 3<>/dev/tcp/\$0/\$1 && echo connected' "\$1" "\$2" 2>&1) || rc=\$?
-  case \$out in *connected*|*refused*) echo fast ;; *) echo "rc=\$rc \$out" ;; esac
+  out=\$(timeout 20 /usr/bin/systemd-run --wait --pipe --collect --quiet --uid=65534 --gid=65534 -p PrivateTmp=yes \\
+    /bin/bash -c 'e=\$(timeout 3 /bin/bash -c "exec 3<>/dev/tcp/\$0/\$1" 2>&1) && echo PROBE=connected \\
+      || case \$e in *"Connection refused"*) echo PROBE=refused ;; *) echo PROBE=other ;; esac' "\$1" "\$2" 2>&1) || rc=\$?
+  if [ \$rc = 0 ] && { [ "\$out" = PROBE=connected ] || [ "\$out" = PROBE=refused ]; }; then echo fast; else echo "rc=\$rc \$out"; fi
 }
 r=\$(filtered 127.0.0.1 $BACKEND_PORT); [ "\$r" = ok ] || { echo "cgroup filter not proven for 127.0.0.1:$BACKEND_PORT: \$r" >&2; exit 1; }
 r=\$(control 127.0.0.1 $BACKEND_PORT); [ "\$r" = fast ] \\
   || { echo "cgroup filter not proven: 127.0.0.1:$BACKEND_PORT gives no answer outside the unit either (\$r)" >&2; exit 1; }
+# The internet probe only shows that 1.1.1.1 is not reached or refused; with silent drops it has
+# no control (that would make the start depend on internet egress). The loopback pair above proves
+# the filter is attached.
 r=\$(filtered 1.1.1.1 443); [ "\$r" = ok ] || { echo "cgroup filter not proven for 1.1.1.1:443: \$r" >&2; exit 1; }
 # Inbound: new connections to this unit only from the clients, only to the API port.
 /usr/sbin/nft -f - <<NFTIN
