@@ -303,7 +303,7 @@ repetition per arm per cycle. Run it only as the child of the authoritative main
 ```bash
 npm run maintenance:run -- \
   --base-url http://127.0.0.1:8080 \
-  --ttl-seconds 14400 \
+  --ttl-seconds 14250 \
   --drain-timeout-seconds 60 \
   --evidence data/strix-benchmarks/qwen38-mtp-window.json \
   -- npm run benchmark:strix-spec-experiment -- \
@@ -313,6 +313,11 @@ npm run maintenance:run -- \
     --max-runtime-seconds 12000 \
     --ack-exclusive-window
 ```
+
+The TTL is 14,250 s because the job queue (INFER-604) covers the whole window with one hold of at
+most 14,400 s, and that hold must span the TTL plus twice the drain timeout plus 5 s; the gateway
+refuses a longer window. 14,250 s still leaves 12,450 s before the 1,800-second stop reserve, above
+the runner's 12,000-second cap.
 
 The wrapper supplies its TTL-clamped absolute child deadline without the maintenance credential.
 The runner refuses a missing deadline and ends work at the earlier of `--max-runtime-seconds`

@@ -274,6 +274,12 @@ ExecStart=/usr/bin/tmux -L claude-rc new-session -d -s rc /home/claude-op/.local
 ExecStop=/usr/bin/tmux -L claude-rc kill-server
 Restart=always
 RestartSec=30
+# INFER-604: the interactive sessions get a fixed memory budget (heavy work goes through the M5
+# job queue); an OOM inside one session must not take the whole unit down.
+MemoryHigh=7G
+MemoryMax=8G
+MemorySwapMax=0
+OOMPolicy=continue
 [Install]
 WantedBy=multi-user.target
 UNIT

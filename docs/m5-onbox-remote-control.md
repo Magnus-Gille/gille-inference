@@ -60,8 +60,8 @@ Approved projects (a new one, or bigger caps, needs a reviewed change to the all
 
 | Name | Account and folder | Caps | Ticket |
 | --- | --- | --- | --- |
-| `sagascript` | `claude-sagascript`, `~/work/sagascript` | 40 GiB, 16 CPUs, 1 session, 16 GiB host reserve | INFER-591 |
-| `dronelab` | `claude-dronelab`, `~/work/dronelab` | 32 GiB, 16 CPUs, 2 sessions, 16 GiB host reserve, model servers on UNIX sockets only | INFER-596 |
+| `sagascript` | `claude-sagascript`, `~/work/sagascript` | 40 GiB, 16 CPUs, 1 session, 16 GiB host reserve (stays until the job queue has a route for it) | INFER-591 |
+| `dronelab` | `claude-dronelab`, `~/work/dronelab` | 6 GiB (MemoryHigh 5 GiB, /dev/shm 1 GiB), 16 CPUs, 2 sessions, 8 GiB host reserve, model servers on UNIX sockets only; heavy work goes through the M5 job queue (INFER-604) | INFER-596 |
 
 **Owner preparation (once per project, as the admin user; start no agent session here).**
 Example for `sagascript`; for `dronelab` replace every `sagascript` with `dronelab`:
@@ -366,6 +366,11 @@ ExecStartPre=+/etc/claude-op/check-firewall.sh
 ExecStartPre=-/usr/bin/tmux -L claude-rc kill-server
 ProtectProc=invisible
 ProcSubset=pid
+# INFER-604: the shared RC unit is capped (harden.sh writes the same values).
+MemoryHigh=7G
+MemoryMax=8G
+MemorySwapMax=0
+OOMPolicy=continue
 ExecStart=/usr/bin/tmux -L claude-rc new-session -d -s rc /home/claude-op/.local/bin/claude remote-control --settings /etc/claude-op/rc-settings.json --name m5 --spawn worktree --capacity 3 --no-create-session-in-dir --permission-mode default
 ExecStop=/usr/bin/tmux -L claude-rc kill-server
 Restart=always

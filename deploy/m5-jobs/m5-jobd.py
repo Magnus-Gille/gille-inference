@@ -27,6 +27,7 @@ import json
 import math
 import os
 import pwd
+import glob
 import re
 import selectors
 import signal
@@ -271,6 +272,9 @@ def fit_check(state, pol, mem, cand, now):
     """
     if any(h["expires_at"] > now for h in state["holds"]):
         return "window_hold"
+    if mem.get("host_guard_lift") is not False:
+        # m5-host-guard lift: login caps are off until restore succeeds (unknown also waits).
+        return "host_guard_lift"
     act = active_items(state)
     if len(act) >= pol["global_slots"]:
         return "no_free_slot"
@@ -307,6 +311,8 @@ class Host:
         self.setfacl = args.setfacl
         self.journalctl = args.journalctl
         self.gateway_leases = args.gateway_leases
+        # A --root test run reads the marker below its fake root unless told otherwise.
+        self.lift_marker = args.lift_marker if args.lift_marker is not None else args.root + CANONICAL_LIFT_MARKER
         self.trusted_uid = args.trusted_uid
 
     def p(self, path):
@@ -386,6 +392,23 @@ class Host:
         finally:
             os.close(fd)
 
+    def host_guard_lift(self):
+        """True while m5-host-guard has login caps lifted (its root-owned marker exists, or a lift
+        drop-in is in place, e.g. from a guard version without the marker), None if unclear."""
+        try:
+            if glob.glob(self.p("/run/systemd/system/user-*.slice.d/99-m5-host-guard-lift.conf")):
+                return True
+        except OSError:
+            return None
+        try:
+            st = os.lstat(self.lift_marker)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return None
+        # Only a root-owned regular file counts; anything else is suspicious, so wait as well.
+        return True if stat.S_ISREG(st.st_mode) and st.st_uid == 0 else None
+
     def gateway_start_leases(self, now):
         """(bytes held by live gateway cold-start leases, any unknown budget). Absent file = none."""
         try:
@@ -427,6 +450,14 @@ class Host:
             else:
                 return 0, True
         return total, unknown
+
+    def systemd_version(self):
+        """PID 1's systemd major version (cached), or None when it cannot be read."""
+        if getattr(self, "_systemd_version", None) is None:
+            rc, out, _ = self.run([self.systemctl, "--version"])
+            m = re.match(r"systemd (\d+)\b", out) if rc == 0 else None
+            self._systemd_version = int(m.group(1)) if m else None
+        return self._systemd_version
 
     def run(self, argv, timeout=10, capture=True):
         env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "SYSTEMD_PAGER": "", "SYSTEMD_COLORS": "0"}
@@ -713,7 +744,7 @@ class Daemon:
         gl, unknown = self.host.gateway_start_leases(now)
         return {"available": mi["available"], "cma_free": mi["cma_free"], "slice_max": smax,
                 "slice_anon_shmem": used, "slice_populated": pop, "gateway_lease_bytes": gl,
-                "gateway_unknown": unknown}
+                "gateway_unknown": unknown, "host_guard_lift": self.host.host_guard_lift()}
 
     # ------------------------------------------------------------ reconcile
 
@@ -949,6 +980,13 @@ class Daemon:
             log("job %s %s not started: %s" % (job["project"], job["id"], why))
             return
         p = self.pol["projects"][job["project"]]
+        ver = self.host.systemd_version()
+        if ver is None or ver < PRIVATE_PIDS_MIN_SYSTEMD:
+            # A job runs as its project's account, which may also run an interactive session: without
+            # its own PID namespace the job could reach that session's processes through /proc.
+            job.update(state="failed", result="pid_isolation_unavailable", ended_at=now)
+            log("job %s %s not started: systemd %s has no PrivatePIDs=" % (job["project"], job["id"], ver))
+            return
         job.setdefault("unit", "m5job-%s-%s.service" % (job["project"], job["id"]))
         job.setdefault("deadline", now + job["runtime_s"])
         # The command and paths come from the current policy and are checked again now, not at submit.
@@ -992,6 +1030,9 @@ class Daemon:
             "BindReadOnlyPaths=%s:%s" % (spec_path, SPEC_IN_JOB),
             "TemporaryFileSystem=/dev/shm:size=%d,mode=1777,nosuid,nodev" % p["shm_bytes"],
             "PrivateNetwork=yes", "IPAddressDeny=any", "RestrictAddressFamilies=AF_UNIX", "SocketBindDeny=any",
+            # Own PID namespace and /proc: same-account processes outside the job (an interactive
+            # session of the project) are invisible and unreachable, not just other users' ones.
+            "PrivatePIDs=yes",
             "ProtectProc=invisible", "ProcSubset=pid", "PrivateDevices=yes", "DevicePolicy=closed",
             "NoNewPrivileges=yes", "RestrictSUIDSGID=yes", "ProtectSystem=strict", "ProtectHome=tmpfs",
             # /tmp in RAM, charged to MemoryMax; no disk-backed /var/tmp (only the workdir is writable disk).
@@ -1423,6 +1464,11 @@ class Daemon:
 # ------------------------------------------------------------------------------------ main
 
 
+CANONICAL_GATEWAY_LEASES = "/run/home-gateway/start-leases.json"
+PRIVATE_PIDS_MIN_SYSTEMD = 257
+CANONICAL_LIFT_MARKER = "/run/m5-host-guard-lift.active"
+
+
 def decide_cli(path):
     """Test hook: read {"policy": ..., "state": ..., "memory": ..., "now": ...} and print the decision."""
     with open(path, "rb") as f:
@@ -1443,7 +1489,9 @@ def build_parser():
     ap.add_argument("--policy", default="/etc/m5-jobs/policy.json")
     ap.add_argument("--state-dir", default="/var/lib/m5-jobs")
     ap.add_argument("--run-dir", default="/run/m5-jobs")
-    ap.add_argument("--gateway-leases", default="/run/home-gateway/start-leases.json")
+    # Fixed in production (only a --root test run may point them elsewhere).
+    ap.add_argument("--gateway-leases", default=CANONICAL_GATEWAY_LEASES, help=argparse.SUPPRESS)
+    ap.add_argument("--lift-marker", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--tick", type=float, default=5.0)
     ap.add_argument("--check-policy", action="store_true", help="validate the policy and exit")
     ap.add_argument("--check-paths", action="store_true",
@@ -1471,6 +1519,12 @@ def main():
     if args.decide:
         decide_cli(args.decide)
         return 0
+    if not args.root and (args.gateway_leases != CANONICAL_GATEWAY_LEASES or args.lift_marker not in (None, CANONICAL_LIFT_MARKER)):
+        # The gateway always writes its start fence to the canonical path and the host guard its
+        # lift marker: a daemon reading anywhere else would see "no cold start" / "no lift".
+        print("m5-jobd: --gateway-leases and --lift-marker must be %s and %s (test runs use --root)"
+              % (CANONICAL_GATEWAY_LEASES, CANONICAL_LIFT_MARKER), file=sys.stderr)
+        return 2
     try:
         pol = load_policy(args.policy)
     except (OSError, PolicyError) as e:

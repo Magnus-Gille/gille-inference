@@ -14,7 +14,7 @@
 #   sudo bash deploy/host-guard/install.sh plan       # read-only: what apply would change
 #   sudo bash deploy/host-guard/install.sh apply      # install, load and verify (idempotent)
 #   sudo m5-host-guard verify                         # re-run every check
-#   sudo m5-host-guard lift [minutes]                 # maintenance: lift the memory cap, max 240
+#   sudo m5-host-guard lift [minutes]                 # maintenance: lift the memory cap, max 230
 #                                                     # minutes, then it restores itself
 #   sudo m5-host-guard restore                        # end a lift early
 #   sudo m5-host-guard rollback                       # remove everything apply installed
@@ -79,6 +79,16 @@ UNIT=m5-host-guard-net.service
 TABLE=m5_host_guard
 DROPIN=90-m5-host-guard.conf
 LIFT=99-m5-host-guard-lift.conf
+# INFER-604: a lift also holds the M5 job queue (running jobs continue, nothing new starts).
+JOBD_SOCK=${M5_HOST_GUARD_JOBD_SOCK:-$P/run/m5-jobs/sock/jobd.sock}
+JOBD_UNIT_FILE=${M5_HOST_GUARD_JOBD_UNIT:-$P/etc/systemd/system/m5-jobd.service}
+LIFT_HOLD=$P/run/m5-host-guard-lift.hold
+# While this marker exists m5-jobd starts no job (it reads it itself), so a lift whose restore
+# keeps failing never lets jobs start on an uncapped host, whatever happens to the holds.
+LIFT_MARKER=${M5_HOST_GUARD_LIFT_MARKER:-$P/run/m5-host-guard-lift.active}
+# m5-jobd caps a hold at its max_hold_hours (4 h in the shipped policy); a lift asks for its own
+# length plus 10 minutes, so the longest lift stays below that.
+LIFT_MAX_MIN=230
 # Which settings came from the environment (they win over the values recorded at apply).
 ENV_MEM_HIGH=${MEM_HIGH:+1} ENV_MEM_MAX=${MEM_MAX:+1} ENV_ALLOW_TCP=${ALLOW_TCP:+1}
 ENV_ALLOW_UDP=${ALLOW_UDP+1} ENV_TAILNET_IF=${TAILNET_IF:+1}
@@ -96,6 +106,7 @@ cmd=${1:-plan}
 
 die() { echo "ABORT: $*" >&2; exit 1; }
 say() { echo "m5-host-guard: $*"; }
+warn() { echo "m5-host-guard: WARNING: $*" >&2; }
 
 # ---------- inputs ----------
 validate_settings() {
@@ -721,12 +732,107 @@ do_verify() {
 }
 
 # ---------- lift / restore ----------
+jobd_call() {  # $1 JSON request -> one JSON line on stdout; non-zero when m5-jobd cannot be reached
+  python3 -I -c '
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(3)
+s.connect(sys.argv[1])
+s.sendall(sys.argv[2].encode() + b"\n")
+buf = b""
+while b"\n" not in buf and len(buf) < 32768:
+    c = s.recv(4096)
+    if not c: break
+    buf += c
+print(json.dumps(json.loads(buf.split(b"\n")[0])))
+' "$JOBD_SOCK" "$1"
+}
+
+queue_installed() { [ -e "$JOBD_UNIT_FILE" ] || [ -S "$JOBD_SOCK" ]; }
+
+jobd_hold() {  # $1 seconds -> prints "<hold id> <running jobs>"; dies when the hold cannot be proven
+  local resp id
+  resp=$(jobd_call "{\"op\":\"window_hold\",\"ttl_s\":$1,\"allow_running\":true}") \
+    || die "the M5 job queue (m5-jobd) did not answer; refusing to lift while jobs could start"
+  id=$(printf '%s' "$resp" | python3 -I -c 'import json,re,sys; d=json.load(sys.stdin); i=d.get("id","") if d.get("ok") is True else ""; print(i if isinstance(i, str) and re.fullmatch(r"[0-9a-f-]{36}", i) else "")')
+  [ -n "$id" ] || die "the M5 job queue refused the hold: $(printf '%s' "$resp" | python3 -I -c 'import json,sys; print(str(json.load(sys.stdin).get("error","?"))[:40])')"
+  printf '%s %s\n' "$id" "$(printf '%s' "$resp" | python3 -I -c 'import json,sys; print(len(json.load(sys.stdin).get("active") or []))')"
+}
+
+valid_ids() { [ -f "$LIFT_HOLD" ] && grep -Ex '[0-9a-f-]{36}' "$LIFT_HOLD" || true; }
+
+write_ids() {  # ids on stdin -> LIFT_HOLD (atomically; empty = removed); fails loudly
+  local tmp=$LIFT_HOLD.new
+  cat >"$tmp" || return 1
+  if [ -s "$tmp" ]; then mv -f "$tmp" "$LIFT_HOLD"; else rm -f "$tmp" "$LIFT_HOLD"; fi
+}
+
+lift_hold() {  # $1 minutes (decimal): mark the lift for m5-jobd and hold the job queue
+  local id n
+  # The marker comes first: m5-jobd starts nothing while it exists, whatever happens to holds.
+  : >"$LIFT_MARKER" || die "could not write the lift marker $LIFT_MARKER"
+  queue_installed || { rm -f "$LIFT_HOLD"; return 0; }
+  [ -S "$JOBD_SOCK" ] || die "the M5 job queue is installed but m5-jobd is not listening; refusing to lift while jobs could start"
+  read -r id n < <(jobd_hold $(( $1 * 60 + 600 )) || echo "") || true
+  [ -n "${id:-}" ] || exit 1
+  # Keep ids an earlier restore could not get confirmed released; they are retried at restore.
+  if ! { printf '%s\n' "$id"; valid_ids; } | write_ids; then
+    jobd_release_id "$id" || warn "could not release the unrecorded hold $id; it expires on its own"
+    die "could not record the job-queue hold"
+  fi
+  [ "${n:-0}" = 0 ] || warn "$n batch job(s) are running on the M5 and keep their memory; new jobs wait until restore"
+}
+
+lift_renew() {  # restore (and its retries): keep the queue held until the caps are back
+  local id n
+  [ -n "$(valid_ids)" ] || return 0
+  [ -S "$JOBD_SOCK" ] || { warn "m5-jobd is not listening; the lift's hold could not be renewed (the lift marker still holds the queue)"; return 0; }
+  # A refused or failed renewal must not end the restore: the marker keeps the queue closed.
+  read -r id n < <(jobd_hold 900 2>/dev/null || echo "") || true
+  if [ -n "${id:-}" ]; then
+    # The new hold is recorded before any old one is released; old ones stay until confirmed.
+    { printf '%s\n' "$id"; valid_ids; } | write_ids || { warn "could not record the renewed hold"; return 0; }
+    release_ids_except "$id"
+  else
+    warn "could not renew the job-queue hold during restore (the lift marker still holds the queue)"
+  fi
+}
+
+jobd_release_id() {  # $1 id: true only when m5-jobd confirms (ok, or the hold is already gone)
+  local resp
+  [[ $1 =~ ^[0-9a-f-]{36}$ ]] || return 0
+  resp=$(jobd_call "{\"op\":\"window_release\",\"id\":\"$1\"}" 2>/dev/null) || return 1
+  printf '%s' "$resp" | python3 -I -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("ok") is True or d.get("error") == "not_found" else 1)'
+}
+
+release_ids_except() {  # $1 id to keep ("" = none): keep every id m5-jobd did not confirm
+  local keep=$1 id left=""
+  for id in $(valid_ids); do
+    if [ "$id" = "$keep" ]; then left+="$id"$'\n'
+    elif [ -S "$JOBD_SOCK" ] && jobd_release_id "$id"; then :
+    else left+="$id"$'\n'; fi
+  done
+  printf '%s' "$left" | write_ids || warn "could not update $LIFT_HOLD"
+}
+
+lift_release() {  # only after the caps are back (or rollback is done)
+  release_ids_except ""
+  if [ -n "$(valid_ids)" ]; then
+    warn "m5-jobd did not confirm releasing the lift's hold(s) $(valid_ids | tr '\n' ' ')- they expire on their own, or run restore again"
+  fi
+  # The caps are back: jobs may start again (an unconfirmed hold above still expires on its own).
+  rm -f "$LIFT_MARKER"
+}
+
 do_lift() {
   need_root
   local min=${1:-120} uid name
-  [[ $min =~ ^[0-9]+$ ]] && [ "$min" -ge 1 ] && [ "$min" -le 240 ] || die "minutes must be 1..240"
+  [[ $min =~ ^[1-9][0-9]{0,2}$ ]] && [ "$min" -le "$LIFT_MAX_MIN" ] || die "minutes must be 1..$LIFT_MAX_MIN (decimal, no leading zero)"
   [ -s "$ETC/accounts" ] && [ -x "$BIN" ] || die "not installed (run apply first)"
   ! ls "$RUN_DIR"/user-*.slice.d/$LIFT >/dev/null 2>&1 || die "a lift is already active; run restore first"
+  # A marker without drop-ins means an earlier restore did not finish (e.g. daemon-reload failed
+  # after the drop-ins were removed): the slices may still be uncapped, so only restore clears it.
+  [ ! -e "$LIFT_MARKER" ] || die "an earlier lift has not been restored (marker $LIFT_MARKER); run restore first"
   # Arm the automatic restore before anything is lifted; no timer, no lift.
   systemctl stop m5-host-guard-restore.timer >/dev/null 2>&1 || true
   systemctl reset-failed m5-host-guard-restore.service m5-host-guard-restore.timer >/dev/null 2>&1 || true
@@ -734,6 +840,11 @@ do_lift() {
     -p Restart=on-failure -p RestartSec=30s -p StartLimitIntervalSec=0 \
     "$BIN" restore; then
     die "could not arm the automatic restore timer; the cap stays in force"
+  fi
+  if ! (lift_hold "$min"); then
+    systemctl stop m5-host-guard-restore.timer >/dev/null 2>&1 || true
+    lift_release
+    die "the cap stays in force"
   fi
   while read -r uid name; do
     install -d -m 0755 "$RUN_DIR/user-$uid.slice.d"
@@ -752,17 +863,72 @@ do_restore() {
   validate_settings
   local uid name
   [ -s "$ETC/accounts" ] || die "not installed"
+  # A lift made by an older guard has drop-ins but no marker: put the marker in place before the
+  # drop-ins (m5-jobd's other sign of a lift) go, so the queue stays closed until the caps are back.
+  if ls "$RUN_DIR"/user-*.slice.d/$LIFT >/dev/null 2>&1; then
+    : >"$LIFT_MARKER" || die "could not write the lift marker $LIFT_MARKER"
+  fi
+  # Keep the job queue held across this attempt and every retry until the caps are back.
+  lift_renew
+  # The cap values go into every runtime override BEFORE the reload, so a slice that starts at any
+  # moment from here on (even one inactive when checked) gets the cap, never the lift's infinity.
+  while read -r uid name; do cap_inactive_runtime "$uid"; done <"$ETC/accounts"
   while read -r uid name; do rm -f "$RUN_DIR/user-$uid.slice.d/$LIFT"; done <"$ETC/accounts"
   systemctl daemon-reload
   while read -r uid name; do
-    systemctl is-active --quiet "user-$uid.slice" \
-      && systemctl set-property --runtime "user-$uid.slice" MemoryHigh="$MEM_HIGH" MemoryMax="$MEM_MAX" MemorySwapMax=0
+    if systemctl is-active --quiet "user-$uid.slice"; then
+      systemctl set-property --runtime "user-$uid.slice" MemoryHigh="$MEM_HIGH" MemoryMax="$MEM_MAX" MemorySwapMax=0
+    fi
   done <"$ETC/accounts"
+  # The queue and the marker are released only once every slice provably has its cap back;
+  # otherwise this fails and the restore unit retries with the queue still held.
+  verify_restored || die "the memory cap is not back on every login slice; the job queue stays held"
   systemctl stop m5-host-guard-restore.timer >/dev/null 2>&1 || true   # does not stop this service
+  lift_release
   say "memory cap restored ($MEM_MAX)"
 }
 
 prior_value() { [[ $1 =~ ^[0-9]+$ ]] && echo "$1" || echo infinity; }
+
+# A slice that was active at lift time got runtime overrides (MemoryMax=infinity, ...) in
+# system.control; restore puts the cap values there directly before its reload, so a login that
+# starts at any moment (or a slice set-property skips as inactive) never starts uncapped.
+cap_inactive_runtime() {  # $1 uid
+  local ctl=$P/run/systemd/system.control/user-$1.slice.d k v
+  [ -d "$ctl" ] || return 0
+  for k in MemoryHigh:$MEM_HIGH MemoryMax:$MEM_MAX MemorySwapMax:0; do
+    v=${k#*:}; k=${k%%:*}
+    [ -e "$ctl/50-$k.conf" ] || continue
+    printf '# This is a drop-in unit file extension, created via "systemctl set-property"\n[Slice]\n%s=%s\n' "$k" "$v" >"$ctl/50-$k.conf"
+  done
+}
+
+verify_restored() {  # every login slice: no lift drop-in, runtime overrides and live cgroup capped
+  local uid name ctl want got k v bad=0
+  want=$(to_bytes "$MEM_MAX")
+  while read -r uid name; do
+    [ ! -e "$RUN_DIR/user-$uid.slice.d/$LIFT" ] || { warn "user-$uid.slice still has the lift drop-in"; bad=1; }
+    [ -s "$UNIT_DIR/user-$uid.slice.d/$DROPIN" ] || { warn "user-$uid.slice has no guard drop-in"; bad=1; }
+    ctl=$P/run/systemd/system.control/user-$uid.slice.d
+    for k in MemoryHigh:$MEM_HIGH MemoryMax:$MEM_MAX MemorySwapMax:0; do
+      v=${k#*:}; k=${k%%:*}
+      [ -e "$ctl/50-$k.conf" ] || continue
+      # set-property may write the value in bytes (17179869184) rather than as given (16G).
+      got=$(sed -n "s/^$k=//p" "$ctl/50-$k.conf" | tail -n 1)
+      [[ $got =~ ^[0-9]+G$ ]] && got=$(to_bytes "$got")
+      [[ $v =~ ^[0-9]+G$ ]] && v=$(to_bytes "$v")
+      [ "$got" = "$v" ] || { warn "user-$uid.slice runtime $k is $got, not the cap $v"; bad=1; }
+    done
+    if systemctl is-active --quiet "user-$uid.slice"; then
+      for k in memory.max:$want memory.high:$(to_bytes "$MEM_HIGH") memory.swap.max:0; do
+        v=${k#*:}; k=${k%%:*}
+        got=$(cat "$(slice_dir "$uid")/$k" 2>/dev/null || echo missing)
+        [ "$got" = "$v" ] || { warn "user-$uid.slice $k is $got, want $v"; bad=1; }
+      done
+    fi
+  done <"$ETC/accounts"
+  [ "$bad" = 0 ]
+}
 
 restore_prior() {  # $1 uid: put back the limits a slice had before the guard
   local hi mx sw ctl
@@ -841,6 +1007,8 @@ do_rollback() {
   rm -f "$ETC/accounts" "$ETC/accounts.new" "$ETC/gpu-removed" "$ETC/gpu-modes" "$ETC/settings" "$ETC/prior"
   rmdir "$ETC" 2>/dev/null || true
   rm -f "$BIN"
+  # Only now, with every step done, may the job queue start jobs again.
+  lift_release
   say "rolled back: no memory cap, GPU groups restored, tailnet allow-list removed"
 }
 

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 
 // Behavioural test of deploy/host-guard/install.sh (INFER-595). Root-only commands are stubs on
 // PATH; installed paths, account databases and the cgroup tree are relocated under a temp dir.
@@ -32,12 +32,16 @@ case $1 in
       *"-p SupplementaryGroups"*) echo "$STUB_LS" ;;
     esac ;;
   set-property)
+    [ -n "\${STUB_SETPROP_NOOP:-}" ] && exit 0
     u=$3; shift 3
     for kv in "$@"; do
       k=\${kv%%=*}; v=\${kv#*=}
       case $v in infinity) v=max ;; *G) v=$(( \${v%G} * 1073741824 )) ;; esac
       case $k in MemoryMax) f=memory.max ;; MemoryHigh) f=memory.high ;; MemorySwapMax) f=memory.swap.max ;; esac
       echo "$v" >"$CG/user.slice/$u/$f"
+      # Like systemd: the runtime override is (re)written, with the value in bytes.
+      d="$M5_HOST_GUARD_PREFIX/run/systemd/system.control/$u.d"; mkdir -p "$d"
+      printf '# This is a drop-in unit file extension, created via "systemctl set-property"\n[Slice]\n%s=%s\n' "$k" "\${v/max/infinity}" >"$d/50-$k.conf"
     done ;;
 esac
 exit 0
@@ -422,6 +426,217 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     expect(r.status).not.toBe(0);
     expect(r.stderr).toContain("cap stays in force");
     expect(readFileSync(join(env.CG, "user.slice/user-1000.slice/memory.max"), "utf8").trim()).toBe(String(16 * 2 ** 30));
+    expect(existsSync(join(dir, "run/systemd/system/user-1000.slice.d/99-m5-host-guard-lift.conf"))).toBe(false);
+  });
+
+  // INFER-604: a fake m5-jobd in its own process (spawnSync blocks this one's event loop).
+  async function fakeJobd(mode: "ok" | "refuse" | "busy" | "persist_fail"): Promise<{ log: string; stop: () => void }> {
+    const sock = join(dir, "jobd.sock");
+    const log = join(dir, "jobd.log");
+    const py = `
+import json, os, socket, sys
+path, log, mode = sys.argv[1:4]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind(path); s.listen(4)
+open(path + ".ready", "w").close()
+while True:
+    c, _ = s.accept()
+    req = json.loads(c.makefile().readline())
+    open(log, "a").write(json.dumps(req) + "\\n")
+    if req["op"] == "window_hold":
+        n = sum(1 for _ in open(log))
+        resp = {"ok": False, "error": "forbidden"} if mode == "refuse" else {"ok": True, "id": "0193b1c2-7d3e-7abc-8def-%012d" % n, "active": [{"project": "dronelab"}] if mode == "busy" else []}
+    elif mode == "persist_fail":
+        resp = {"ok": False, "error": "persist_failed"}
+    else:
+        resp = {"ok": True}
+    c.sendall((json.dumps(resp) + "\\n").encode()); c.close()
+`;
+    const child = spawn("python3", ["-I", "-c", py, sock, log, mode], { stdio: "ignore" });
+    for (let i = 0; i < 100 && !existsSync(sock + ".ready"); i++) await new Promise((r) => setTimeout(r, 20));
+    env.M5_HOST_GUARD_JOBD_SOCK = sock;
+    return { log, stop: () => child.kill() };
+  }
+
+  it("lift holds the job queue (running jobs continue) and restore releases the hold", async () => {
+    expect(run("apply").status).toBe(0);
+    const jobd = await fakeJobd("busy");
+    try {
+      const l = run("lift", "30");
+      expect(l.status, l.stderr).toBe(0);
+      expect(l.stderr).toContain("1 batch job(s) are running");
+      // m5-jobd's own marker: no job starts while it exists.
+      expect(existsSync(join(dir, "run/m5-host-guard-lift.active"))).toBe(true);
+      env.PATH = env.PATH.replace(/^[^:]*:/, `${join(dir, "bin")}:`);
+      expect(run("restore").status).toBe(0);
+      const reqs = readFileSync(jobd.log, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      // The lift's hold, a fresh hold at restore (kept until the caps are back), then both released.
+      expect(reqs).toEqual([
+        { op: "window_hold", ttl_s: 2400, allow_running: true },
+        { op: "window_hold", ttl_s: 900, allow_running: true },
+        { op: "window_release", id: "0193b1c2-7d3e-7abc-8def-000000000001" },
+        { op: "window_release", id: "0193b1c2-7d3e-7abc-8def-000000000002" },
+      ]);
+      expect(existsSync(join(dir, "run/m5-host-guard-lift.hold"))).toBe(false);
+      expect(existsSync(join(dir, "run/m5-host-guard-lift.active"))).toBe(false);
+    } finally {
+      jobd.stop();
+    }
+  });
+
+  it("rejects zero-padded minutes (bash would read them as octal for the hold)", () => {
+    expect(run("apply").status).toBe(0);
+    expect(run("lift", "0230").stderr).toContain("no leading zero");
+  });
+
+  it("the longest lift fits the queue's 4 h hold ceiling", async () => {
+    expect(run("apply").status).toBe(0);
+    const jobd = await fakeJobd("ok");
+    try {
+      expect(run("lift", "231").status).not.toBe(0);
+      const l = run("lift", "230");
+      expect(l.status, l.stderr).toBe(0);
+      const req = JSON.parse(readFileSync(jobd.log, "utf8").trim().split("\n")[0]!);
+      expect(req.ttl_s).toBeLessThanOrEqual(14_400);
+    } finally {
+      jobd.stop();
+    }
+  });
+
+  it("an installed queue that is not listening refuses the lift", () => {
+    expect(run("apply").status).toBe(0);
+    const unit = join(dir, "m5-jobd.service");
+    writeFileSync(unit, "[Service]\n");
+    env.M5_HOST_GUARD_JOBD_UNIT = unit;
+    env.M5_HOST_GUARD_JOBD_SOCK = join(dir, "absent.sock");
+    const r = run("lift", "30");
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("not listening");
+    expect(existsSync(join(dir, "run/systemd/system/user-1000.slice.d/99-m5-host-guard-lift.conf"))).toBe(false);
+  });
+
+  it("restore keeps the hold id when m5-jobd does not confirm the release", async () => {
+    expect(run("apply").status).toBe(0);
+    let jobd = await fakeJobd("ok");
+    try {
+      expect(run("lift", "30").status).toBe(0);
+    } finally {
+      jobd.stop();
+    }
+    rmSync(join(dir, "jobd.sock"), { force: true }); rmSync(join(dir, "jobd.sock.ready"), { force: true });
+    jobd = await fakeJobd("persist_fail");
+    try {
+      env.PATH = env.PATH.replace(/^[^:]*:/, `${join(dir, "bin")}:`);
+      const r = run("restore");
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stderr).toContain("did not confirm");
+      // Both the lift's hold and the renewed one stay recorded, so a later restore can release them.
+      expect(readFileSync(join(dir, "run/m5-host-guard-lift.hold"), "utf8").trim().split("\n")).toEqual([
+        "0193b1c2-7d3e-7abc-8def-000000000002", "0193b1c2-7d3e-7abc-8def-000000000001",
+      ]);
+      // The caps are back, so the lift marker is gone.
+      expect(existsSync(join(dir, "run/m5-host-guard-lift.active"))).toBe(false);
+    } finally {
+      jobd.stop();
+    }
+    rmSync(join(dir, "jobd.sock"), { force: true }); rmSync(join(dir, "jobd.sock.ready"), { force: true });
+    jobd = await fakeJobd("ok");
+    try {
+      const l = run("lift", "30");
+      expect(l.status, l.stderr).toBe(0);
+      // A new lift adds its hold to the unconfirmed ones instead of forgetting them.
+      const ids = readFileSync(join(dir, "run/m5-host-guard-lift.hold"), "utf8").trim().split("\n");
+      expect(ids).toHaveLength(3);
+      expect(ids).toEqual(expect.arrayContaining([
+        "0193b1c2-7d3e-7abc-8def-000000000001", "0193b1c2-7d3e-7abc-8def-000000000002",
+      ]));
+    } finally {
+      jobd.stop();
+    }
+  });
+
+  it("restore keeps the queue held when a slice's cap does not come back", async () => {
+    expect(run("apply").status).toBe(0);
+    const jobd = await fakeJobd("ok");
+    try {
+      expect(run("lift", "30").status).toBe(0);
+      env.PATH = env.PATH.replace(/^[^:]*:/, `${join(dir, "bin")}:`);
+      env.STUB_SETPROP_NOOP = "1";
+      const r = run("restore");
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain("job queue stays held");
+      expect(existsSync(join(dir, "run/m5-host-guard-lift.active"))).toBe(true);
+      // The renewed hold (taken at restore) is never released while the cap is not back.
+      expect(readFileSync(jobd.log, "utf8")).not.toContain('"window_release", "id": "0193b1c2-7d3e-7abc-8def-000000000002"');
+      expect(readFileSync(join(dir, "run/m5-host-guard-lift.hold"), "utf8")).toContain("0193b1c2-7d3e-7abc-8def-000000000002");
+      delete env.STUB_SETPROP_NOOP;
+      const r2 = run("restore");
+      expect(r2.status, r2.stderr).toBe(0);
+      expect(existsSync(join(dir, "run/m5-host-guard-lift.active"))).toBe(false);
+    } finally {
+      jobd.stop();
+    }
+  });
+
+  it("restore puts the cap back even when m5-jobd refuses the renewed hold", async () => {
+    expect(run("apply").status).toBe(0);
+    let jobd = await fakeJobd("ok");
+    try {
+      expect(run("lift", "30").status).toBe(0);
+    } finally {
+      jobd.stop();
+    }
+    rmSync(join(dir, "jobd.sock"), { force: true }); rmSync(join(dir, "jobd.sock.ready"), { force: true });
+    jobd = await fakeJobd("refuse");
+    try {
+      env.PATH = env.PATH.replace(/^[^:]*:/, `${join(dir, "bin")}:`);
+      const r = run("restore");
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stderr).toContain("could not renew");
+      expect(readFileSync(join(env.CG, "user.slice/user-1000.slice/memory.max"), "utf8").trim()).toBe(String(16 * 2 ** 30));
+      expect(existsSync(join(dir, "run/m5-host-guard-lift.active"))).toBe(false);
+    } finally {
+      jobd.stop();
+    }
+  });
+
+  it("a lift whose restore did not finish (marker left) blocks a new lift until restore", async () => {
+    expect(run("apply").status).toBe(0);
+    const jobd = await fakeJobd("ok");
+    try {
+      // e.g. restore removed the drop-ins but daemon-reload failed: no drop-ins, marker still there.
+      writeFileSync(join(dir, "run/m5-host-guard-lift.active"), "");
+      const r = run("lift", "30");
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain("has not been restored");
+      expect(existsSync(join(dir, "run/m5-host-guard-lift.active"))).toBe(true);
+      expect(existsSync(jobd.log)).toBe(false);
+      env.PATH = env.PATH.replace(/^[^:]*:/, `${join(dir, "bin")}:`);
+      expect(run("restore").status).toBe(0);
+      expect(existsSync(join(dir, "run/m5-host-guard-lift.active"))).toBe(false);
+    } finally {
+      jobd.stop();
+    }
+  });
+
+  it("lift keeps the cap when the job queue refuses the hold or does not answer", async () => {
+    expect(run("apply").status).toBe(0);
+    const jobd = await fakeJobd("refuse");
+    try {
+      const r = run("lift", "30");
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain("refused the hold: forbidden");
+      expect(readFileSync(join(env.CG, "user.slice/user-1000.slice/memory.max"), "utf8").trim()).toBe(String(16 * 2 ** 30));
+    } finally {
+      jobd.stop();
+    }
+    // A socket path that exists but nobody answers.
+    const dead = join(dir, "dead.sock");
+    const srv = spawnSync("python3", ["-I", "-c", "import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])", dead]);
+    expect(srv.status).toBe(0);
+    env.M5_HOST_GUARD_JOBD_SOCK = dead;
+    const r2 = run("lift", "30");
+    expect(r2.status).not.toBe(0);
+    expect(r2.stderr).toContain("did not answer");
     expect(existsSync(join(dir, "run/systemd/system/user-1000.slice.d/99-m5-host-guard-lift.conf"))).toBe(false);
   });
 

@@ -62,7 +62,7 @@ export interface HostMemoryAdmissionConfig {
    */
   jobEnforce?: boolean;
   /**
-   * Where the INFER-604 start fence is published (`HOMESERVER_START_LEASES_FILE`); defaults to
+   * Where the INFER-604 start fence is published (fixed: the path m5-jobd reads); set to
    * /run/home-gateway/start-leases.json when `jobEnforce` is on. Unset or empty: not published.
    */
   startLeasesFile?: string;
@@ -938,6 +938,7 @@ export async function admitHostMemoryWithLease(
     };
   };
   return registry.exclusive(async () => {
+    let pendingFence: number | null = null;
     const criticalStartedAt = Date.now();
     const cutoff = registry.cutoff();
     const recording = registry.record();
@@ -1011,7 +1012,9 @@ export async function admitHostMemoryWithLease(
       // file, so of two concurrent starts at least one sees the other.
       let fence: "ok" | "failed" | "off" = jobEnforce ? "failed" : "off";
       if (deps.startLeaseFile !== undefined) {
-        fence = deps.startLeaseFile.write([...registry.startLeases(), { model, expiresAtMs: Date.now() + ttlMs }]) ? "ok" : "failed";
+        // Pending until decided: rewrites from the registry keep it (Codex P1 on #606).
+        pendingFence = deps.startLeaseFile.publishPending({ model, expiresAtMs: Date.now() + ttlMs }, registry.startLeases());
+        fence = pendingFence !== null ? "ok" : "failed";
       }
       const readSlice = (): ReturnType<JobMemoryReaders["readSlice"]> => {
         try { return jobReaders.readSlice(); } catch { return null; }
@@ -1180,9 +1183,12 @@ export async function admitHostMemoryWithLease(
       // Every request that goes on to the backend may start the model, so it holds a lease: in shadow
       // that includes refused decisions, which are only logged.
       const lease = refused ? null : registry.acquire(model, ttlMs);
-      // Refused: take the candidate back out of the published file before the mutex is released.
-      // (An admitted start is rewritten by the registry's change listener when its lease is taken.)
-      if (refused && deps.startLeaseFile !== undefined) deps.startLeaseFile.write(registry.startLeases());
+      // The candidate is decided: an admitted start is now a registry lease, a refused one goes.
+      // Rewrite before the mutex is released.
+      if (deps.startLeaseFile !== undefined && pendingFence !== null) {
+        deps.startLeaseFile.settlePending(pendingFence, registry.startLeases());
+        pendingFence = null;
+      }
       bestEffort(() =>
         (deps.log ?? defaultLog)({
           event: "host_memory_admission",
@@ -1243,6 +1249,10 @@ export async function admitHostMemoryWithLease(
       };
     } finally {
       recording.stop();
+      // Never leave a candidate pending after an unexpected exit.
+      if (pendingFence !== null && deps.startLeaseFile !== undefined) {
+        bestEffort(() => deps.startLeaseFile!.settlePending(pendingFence, registry.startLeases()));
+      }
     }
   }, budgetMs, busy);
 }
