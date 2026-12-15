@@ -736,6 +736,9 @@ cannot reach the live tree; run it the way the unit does, with the tree bound in
 gwcli() { sudo systemd-run --wait --pipe --collect --quiet --uid=gille-gateway --gid=gille-gateway \
   -p ProtectHome=tmpfs -p BindReadOnlyPaths=/home/magnus/home-server-eval \
   -p WorkingDirectory=/home/magnus/home-server-eval -p NoNewPrivileges=yes -p PrivateTmp=yes \
+  -p BindPaths=/var/lib/gille-inference/gateway/data:/home/magnus/home-server-eval/data \
+  -p EnvironmentFile=-/etc/gille-inference/gateway/gateway.env -p UMask=0077 -p PrivateNetwork=yes \
+  -p PrivateDevices=yes -p CapabilityBoundingSet= -p RestrictSUIDSGID=yes \
   -E EVAL_DB_PATH=/var/lib/gille-inference/gateway/data/eval.db -E HOME=/tmp \
   /home/magnus/home-server-eval/node_modules/.bin/tsx src/homeserver/cli.ts "$@"; }
 gwcli keys inventory --scope render
@@ -749,9 +752,9 @@ without the `ask` scope reads a stored owner `ask` row as owner `inference`, sil
 `ask.files` and ordinary `/v1` inference for that key. Revoke every `ask` key first and verify:
 
 ```bash
-npx tsx src/homeserver/cli.ts keys revoke --scope ask             # dry-run: lists aliases and count
-npx tsx src/homeserver/cli.ts keys revoke --scope ask --confirm   # one transaction, soft-revoke
-npx tsx src/homeserver/cli.ts keys inventory --scope ask          # must show no active keys
+gwcli keys revoke --scope ask             # dry-run: lists aliases and count
+gwcli keys revoke --scope ask --confirm   # one transaction, soft-revoke
+gwcli keys inventory --scope ask          # must show no active keys
 ```
 
 **Also mandatory before rolling back below the `render`-scope version (INFER-562).** An older
@@ -762,9 +765,9 @@ source redeploy does not remove that systemd drop-in), and after its restart che
 `service-isolation.sh verify --service gateway` passes:
 
 ```bash
-npx tsx src/homeserver/cli.ts keys revoke --scope render             # dry-run
-npx tsx src/homeserver/cli.ts keys revoke --scope render --confirm
-npx tsx src/homeserver/cli.ts keys inventory --scope render          # must show no active keys
+gwcli keys revoke --scope render             # dry-run
+gwcli keys revoke --scope render --confirm
+gwcli keys inventory --scope render          # must show no active keys
 ```
 
 Rollback floor: the first release containing the `ask` scope (the merge of the INFER-450 PR).
@@ -1024,11 +1027,11 @@ For #98 owner-key recovery only, when both paths reach the authoritative gateway
 credential is genuinely stale:
 
 1. In a private interactive terminal on the live M5, inspect the logical rotation family with
-   `npx tsx src/homeserver/cli.ts keys list --all`. Identify the intended logical owner alias and
+   `gwcli keys list --all`. Identify the intended logical owner alias and
    confirm it is a dedicated owner-tier **admin-scope** key with its intended quota and parallelism
    limits. Do not paste that output into a public ticket if local aliases are sensitive.
 2. Rotate that logical family atomically with
-   `npx tsx src/homeserver/cli.ts keys rotate --alias <logical-alias>`. Do not use a
+   `gwcli keys rotate --alias <logical-alias>`. Do not use a
    revoke-then-mint sequence; rotation preserves the tier/scope/limits and avoids the occupied-alias
    failure described in the CLI documentation. Never target a `-rN` child alias. A failed mint
    rolls the transaction back, but a successful rotation intentionally makes the retired bearer

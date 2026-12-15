@@ -477,10 +477,14 @@ if [ ! -f "$SECRETS" ]; then
   mint() {  # $1 alias, $2 models -> prints the plaintext key only
     # The live tree sits under /home/magnus (0750), which gille-gateway reaches only the way
     # home-gateway.service does: ProtectHome=tmpfs plus a read-only bind of the tree. --pipe keeps
-    # the key on stdout and out of the journal.
+    # the key on stdout and out of the journal. The live data directory is also bound over ./data
+    # as in the unit, so the keystore is the live one whatever gateway.env sets EVAL_DB_PATH to.
     systemd-run --wait --pipe --collect --quiet --uid=gille-gateway --gid=gille-gateway \
       -p ProtectHome=tmpfs -p BindReadOnlyPaths="$LIVE_TREE" -p WorkingDirectory="$LIVE_TREE" \
+      -p BindPaths="$(dirname "$LIVE_DB"):$LIVE_TREE/data" \
       -p NoNewPrivileges=yes -p PrivateTmp=yes -p ProtectSystem=strict -p ReadWritePaths="$(dirname "$LIVE_DB")" \
+      -p EnvironmentFile=-/etc/gille-inference/gateway/gateway.env -p UMask=0077 -p PrivateNetwork=yes \
+      -p PrivateDevices=yes -p CapabilityBoundingSet= -p RestrictSUIDSGID=yes \
       -E EVAL_DB_PATH="$LIVE_DB" -E HOME=/tmp \
       "$LIVE_TREE/node_modules/.bin/tsx" src/homeserver/cli.ts \
         keys mint --alias "$1" --tier guest --scope inference --models "$2" --ttl "$KEY_TTL" \
