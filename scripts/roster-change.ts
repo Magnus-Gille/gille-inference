@@ -241,7 +241,14 @@ async function staticProblems(inputs: Inputs, lockArtifacts = false): Promise<{ 
   // only after the confirmed run has locked it ("deferred"); the confirmed run locks first.
   let runtimeOk: boolean | "deferred" = false;
   if (!runtimeSafe) {
-    if (toLock.includes("runtime binary") && !lockArtifacts && pathsOk) runtimeOk = "deferred";
+    // Executability is checked without launching anything; only the version check waits.
+    let executable = false;
+    try {
+      accessSync(spec.runtimeBin, constants.X_OK);
+      executable = (lstatSync(spec.runtimeBin).mode & 0o111) !== 0;
+    } catch { /* not executable */ }
+    if (!executable) problems.push("the runtime binary is not executable");
+    else if (toLock.includes("runtime binary") && !lockArtifacts && pathsOk) runtimeOk = "deferred";
     else problems.push("the runtime binary was not executed: its path or permissions are not proven safe");
   } else try {
     accessSync(spec.runtimeBin, constants.X_OK);
