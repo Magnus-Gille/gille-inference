@@ -559,7 +559,7 @@ fi
 # (connected or refused) from the same target.
 filtered() {  # \$1 host \$2 port -> ok if blocked (EPERM or timeout), else a reason
   local out rc=0
-  out=\$(setpriv --reuid=65534 --regid=65534 --clear-groups -- timeout 3 /bin/bash -c 'exec 3<>/dev/tcp/\$0/\$1' "\$1" "\$2" 2>&1) || rc=\$?
+  out=\$(env -i PATH=/usr/bin:/bin setpriv --reuid=65534 --regid=65534 --clear-groups -- timeout 3 /bin/bash -c 'exec 3<>/dev/tcp/\$0/\$1' "\$1" "\$2" 2>&1) || rc=\$?
   if [ \$rc = 0 ]; then echo "reachable"; return; fi
   case \$rc:\$out in 1:*"connect: Operation not permitted"*|124:*) echo ok ;; *) echo "rc=\$rc \$out" ;; esac
 }
