@@ -349,22 +349,27 @@ describe("claude-op project allowlist (INFER-621)", () => {
   });
 
   it("fails closed on a bad copy and checks what the account itself can read", () => {
-    expect(p).toContain('ABORT: installed allowlist differs from HEAD:$PERMS_REL');
+    expect(p).toContain('ABORT: installed allowlist differs from $HEAD_SHA:$PERMS_REL');
     expect(p).toContain('ABORT: cannot copy $PERMS_REL');
     expect(p).toContain("$ACCT cannot read its permission allowlist");
     expect(p).toContain("MISMATCH: $ACCT cannot read its allowlist inside $UNIT");
     expect(p).toContain("MISMATCH: the allowlist mount in $UNIT is not read-only");
     expect(p).toContain('for f in "$(dirname "$pe")" "$pe" "$pe/permissions.sha256"');
     expect(p).toContain("RestrictNamespaces=yes");
-    expect(p).toContain("ExecStartPre=$ETC/check-view.sh");
+    expect(p).toContain("ExecStart=${START_CHECK}/usr/bin/tmux");
+    expect(p).toContain(`START_CHECK="/bin/sh -c '$ETC/check-view.sh && exec \\"\\$\\$@\\"' check-view "`);
     expect(p).toContain('is not read-only in the unit');
   });
 
   it("installs only the committed revision and requires the owner's main-protection attestation", () => {
-    expect(p).toContain('git -C "$REPO_TOP" show "HEAD:$PERMS_REL"');
-    expect(p).toContain('differs from HEAD');
-    expect(p).toContain('exists but is not committed at HEAD');
-    expect(p).toContain('[ "${ACCEPT_MAIN_PROTECTED:-}" = "$slug" ]');
+    expect(p).toContain('git -C "$REPO_TOP" show "$HEAD_SHA:$PERMS_REL"');
+    expect(p).toContain('differs from $HEAD_SHA');
+    expect(p).toContain('exists but is not committed at $HEAD_SHA');
+    expect(p).toContain('[ "${ACCEPT_UNPROMPTED_PUSH:-}" = "$slug" ]');
+    expect(p).toContain("remote get-url --push origin");
+    expect(p).toContain("has url.*.insteadOf rewrites");
+    expect(p).toContain('if [ "$tmux_ok" = 1 ]; then');
+    expect(dronelab.permissions.ask).toContain("Bash(git push -d *)");
     expect(p).toContain('ABORT: $f is a symlink');
     expect(p).toContain('pe=$(dirname "$0")');
     expect(dronelab.permissions.ask).toContain("Bash(git push *--prune*)");

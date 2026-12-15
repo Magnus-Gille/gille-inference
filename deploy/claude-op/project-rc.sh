@@ -111,7 +111,11 @@ if [ "$ACTION" = login ]; then
   # the unit was disabled) and refuse a binary other than the one add accepted.
   sudo "$ETC/check-egress.sh" login || { echo "ABORT: egress policy or accepted binary check failed"; exit 1; }
   echo "logging in as $ACCT; afterwards start the server again with the unchanged accepted build:"
-  echo "  ACCEPT_CLAUDE_SHA256=$(sudo cat "$ETC/claude.sha256") bash $0 add $NAME"
+  if sudo test -e "$ETC/permissions.sha256"; then
+    echo "  ACCEPT_UNPROMPTED_PUSH=<owner/repo of the project's push URL> ACCEPT_CLAUDE_SHA256=$(sudo cat "$ETC/claude.sha256") bash $0 add $NAME"
+  else
+    echo "  ACCEPT_CLAUDE_SHA256=$(sudo cat "$ETC/claude.sha256") bash $0 add $NAME"
+  fi
   # Not exec: this shell keeps the project lock until the login unit has exited.
   sudo systemd-run --pty --wait --collect --quiet --unit="$UNIT-login" \
     --uid="$ACCT" --gid="$ACCT" -E TERM=xterm-256color -E HOME="$HOME_DIR" --working-directory="$HOME_DIR" \
@@ -184,32 +188,40 @@ echo "account OK"
 echo "== 1. Managed settings and OS boundary (same contract as harden.sh)"
 MS=/etc/claude-code/managed-settings.json
 RC=/etc/claude-op/rc-settings.json
+# No root write below may follow a symlink planted at any of these paths.
+for f in /etc/claude-op/projects "$ETC" "$DROPIN_DIR" "$DROPIN" "$ETC/permissions.sha256" "$ETC/check-view.sh"; do
+  ! sudo test -L "$f" || { echo "ABORT: $f is a symlink"; exit 1; }
+done
 sudo install -d -o root -g root -m 0755 "$ETC"
-# The allowlist is read from the checkout's committed HEAD (the reviewed revision), never from
-# uncommitted bytes; a working copy that differs, or any non-regular file at its path, aborts.
+# The allowlist is read from the checkout's committed HEAD (the reviewed revision, resolved once),
+# never from uncommitted bytes; a working copy that differs, or any non-regular file at its path,
+# aborts, and so does any git error (it is never read as "no allowlist").
 REPO_TOP=$(git -C "$(dirname "$(readlink -f "$0")")" rev-parse --show-toplevel 2>/dev/null) \
   || { echo "ABORT: run project-rc.sh from a git checkout of gille-inference"; exit 1; }
+HEAD_SHA=$(git -C "$REPO_TOP" rev-parse --verify HEAD^{commit}) || { echo "ABORT: cannot resolve HEAD"; exit 1; }
 PERMS_SRC=$REPO_TOP/$PERMS_REL
-if git -C "$REPO_TOP" cat-file -e "HEAD:$PERMS_REL" 2>/dev/null; then
-  [ -f "$PERMS_SRC" ] && [ ! -L "$PERMS_SRC" ] && git -C "$REPO_TOP" diff --quiet HEAD -- "$PERMS_REL" \
-    || { echo "ABORT: $PERMS_REL differs from HEAD $(git -C "$REPO_TOP" rev-parse HEAD); commit or restore it"; exit 1; }
-  # A git-permitting allowlist lets sessions push without a prompt: the owner must have verified
-  # that the folder's origin protects main (ruleset the deploy key cannot bypass; ADR-010).
-  if grep -q '"Bash(git \*)"' "$PERMS_SRC"; then
-    origin=$(sudo git -c safe.directory="$FOLDER" -C "$FOLDER" remote get-url origin 2>/dev/null || true)
-    slug=$(printf '%s\n' "$origin" | sed -E 's#^(git@github\.com:|ssh://git@github\.com/|https://github\.com/)##; s#\.git$##')
-    [[ $slug =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "ABORT: cannot read the GitHub origin of $FOLDER ($origin)"; exit 1; }
-    [ "${ACCEPT_MAIN_PROTECTED:-}" = "$slug" ] \
-      || { echo "ABORT: verify that $slug protects main (update, force push, deletion; deploy key cannot bypass), then set ACCEPT_MAIN_PROTECTED=$slug"; exit 1; }
-  fi
-  for f in "$ETC" "$DROPIN_DIR" "$DROPIN" "$ETC/permissions.sha256"; do
-    ! sudo test -L "$f" || { echo "ABORT: $f is a symlink"; exit 1; }
-  done
+tracked=$(git -C "$REPO_TOP" ls-tree --name-only "$HEAD_SHA" -- "$PERMS_REL") \
+  || { echo "ABORT: cannot read $PERMS_REL from $HEAD_SHA"; exit 1; }
+if [ -n "$tracked" ]; then
+  [ -f "$PERMS_SRC" ] && [ ! -L "$PERMS_SRC" ] && git -C "$REPO_TOP" diff --quiet "$HEAD_SHA" -- "$PERMS_REL" \
+    && [ -z "$(git -C "$REPO_TOP" ls-files -v -- "$PERMS_REL" | grep -E '^[a-zS] ' || true)" ] \
+    || { echo "ABORT: $PERMS_REL differs from $HEAD_SHA (or is marked assume-unchanged/skip-worktree)"; exit 1; }
+  # Any allowlist lets sessions run git and shells without a prompt, so they can push anything the
+  # project's deploy key allows, including main where the repository does not protect it. The
+  # owner accepts that per repository, bound to the push URL git would actually use (INFER-621).
+  push_url=$(sudo -u "$ACCT" git -c safe.directory="$FOLDER" -C "$FOLDER" remote get-url --push origin 2>/dev/null || true)
+  rewrites=$(sudo -u "$ACCT" git -c safe.directory="$FOLDER" -C "$FOLDER" config --get-regexp '^url\..*\.(pushinsteadof|insteadof)$' 2>/dev/null || true)
+  [ -z "$rewrites" ] || { echo "ABORT: $FOLDER has url.*.insteadOf rewrites; remove them"; exit 1; }
+  slug=$(printf '%s\n' "$push_url" | sed -nE 's#^(git@github\.com:|ssh://git@github\.com/|https://github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$#\2#p' | sed -E 's#\.git$##')
+  [[ $slug =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "ABORT: cannot read the GitHub push URL of $FOLDER ($push_url)"; exit 1; }
+  [ "${ACCEPT_UNPROMPTED_PUSH:-}" = "$slug" ] \
+    || { echo "ABORT: sessions will push to $slug without a prompt (main too, unless a ruleset protects it). If accepted, set ACCEPT_UNPROMPTED_PUSH=$slug"; exit 1; }
   # Never touch an existing host directory (check-policy.sh judges it as found); only create it.
   if ! sudo test -e /etc/claude-code/managed-settings.d && ! sudo test -L /etc/claude-code/managed-settings.d; then
     sudo install -d -o root -g root -m 0755 /etc/claude-code/managed-settings.d
   fi
-  tmp_src=$(mktemp); git -C "$REPO_TOP" show "HEAD:$PERMS_REL" > "$tmp_src"
+  tmp_src=$(mktemp)
+  git -C "$REPO_TOP" show "$HEAD_SHA:$PERMS_REL" > "$tmp_src" || { rm -f "$tmp_src"; echo "ABORT: cannot read $PERMS_REL"; exit 1; }
   src_sha=$(sha256sum "$tmp_src" | cut -d' ' -f1)
   sudo rm -f "$ETC/permissions.sha256"
   sudo install -d -o root -g root -m 0755 "$DROPIN_DIR" \
@@ -219,12 +231,12 @@ if git -C "$REPO_TOP" cat-file -e "HEAD:$PERMS_REL" 2>/dev/null; then
   rm -f "$tmp_src"
   sudo mv -f "$DROPIN.new" "$DROPIN" || { echo "ABORT: cannot install $DROPIN"; exit 1; }
   [ "$(sudo sha256sum "$DROPIN" | cut -d' ' -f1)" = "$src_sha" ] \
-    || { echo "ABORT: installed allowlist differs from HEAD:$PERMS_REL"; exit 1; }
+    || { echo "ABORT: installed allowlist differs from $HEAD_SHA:$PERMS_REL"; exit 1; }
   echo "$src_sha" | sudo tee "$ETC/permissions.sha256" >/dev/null
   sudo chmod 0644 "$ETC/permissions.sha256"
-  echo "project permission allowlist: HEAD:$PERMS_REL at $(git -C "$REPO_TOP" rev-parse HEAD) ($src_sha)"
+  echo "project permission allowlist: $HEAD_SHA:$PERMS_REL ($src_sha); unprompted push accepted for $slug"
 elif [ -e "$PERMS_SRC" ] || [ -L "$PERMS_SRC" ]; then
-  echo "ABORT: $PERMS_REL exists but is not committed at HEAD"; exit 1
+  echo "ABORT: $PERMS_REL exists but is not committed at $HEAD_SHA"; exit 1
 else
   sudo rm -rf "$DROPIN_DIR"; sudo rm -f "$ETC/permissions.sha256" "$ETC/check-view.sh"
   echo "no project permission allowlist: every edit and non-read-only command prompts"
@@ -617,8 +629,11 @@ for u in "$UNIT" "$GUARD"; do
     echo "ABORT: drop-ins in /etc/systemd/system/$u.service.d; review them"; exit 1
   fi
 done
-PERMS_BIND=""
+PERMS_BIND="" START_CHECK=""
 if sudo test -f "$DROPIN"; then
+  # The server process itself runs the view check and then execs tmux, so the check sees exactly
+  # the mount namespace the server and its sessions get.
+  START_CHECK="/bin/sh -c '$ETC/check-view.sh && exec \"\$\$@\"' check-view "
   # Runs as the account INSIDE the unit's mount namespace before every start (no "+"): the server
   # starts only if Claude Code there sees exactly the reviewed allowlist on a read-only mount.
   sudo tee "$ETC/check-view.sh" >/dev/null <<VIEW
@@ -633,7 +648,6 @@ VIEW
   sudo chown root:root "$ETC/check-view.sh"; sudo chmod 0755 "$ETC/check-view.sh"
   PERMS_BIND="# INFER-621: the project's reviewed allowlist, visible to this unit only (read-only).
 BindReadOnlyPaths=$DROPIN_DIR:/etc/claude-code/managed-settings.d
-ExecStartPre=$ETC/check-view.sh
 # No new namespaces: a child cannot mount another policy over it and start Claude Code there.
 RestrictNamespaces=yes
 "
@@ -699,7 +713,7 @@ OOMScoreAdjust=1000
 OOMPolicy=continue
 TasksMax=4096
 TimeoutStopSec=10s
-ExecStart=/usr/bin/tmux -S $SOCK new-session -d -s rc $ETC/claude remote-control --settings /etc/claude-op/rc-settings.json --name m5-$NAME --spawn worktree --capacity $CAPACITY --no-create-session-in-dir --permission-mode default
+ExecStart=${START_CHECK}/usr/bin/tmux -S $SOCK new-session -d -s rc $ETC/claude remote-control --settings /etc/claude-op/rc-settings.json --name m5-$NAME --spawn worktree --capacity $CAPACITY --no-create-session-in-dir --permission-mode default
 ExecStop=/usr/bin/tmux -S $SOCK kill-server
 Restart=always
 RestartSec=30
@@ -756,14 +770,17 @@ done
 # The tmux server is the unit's main process; read it from systemd, never through a root tmux
 # client on the project's socket.
 tmux_pid=$(systemctl show -p MainPID --value "$UNIT")
+tmux_ok=0
 if [ "${tmux_pid:-0}" -gt 0 ] && [ "$(sudo readlink "/proc/$tmux_pid/exe" 2>/dev/null)" = /usr/bin/tmux ] && sudo grep -Eq "^0::/system\.slice/$UNIT\.service\$" "/proc/$tmux_pid/cgroup"; then
+  tmux_ok=1
   [ "$(sudo cat "/proc/$tmux_pid/oom_score_adj")" = 1000 ] || { echo "MISMATCH: tmux oom_score_adj"; fail=1; }
 else
   echo "MISMATCH: the main process of $UNIT is not its tmux server inside the unit"; fail=1
 fi
 # INFER-621: inside the unit's mount namespace Claude Code must see exactly the installed
 # allowlist (or, without one, the host's empty drop-in directory); on the host it stays empty.
-if [ "${tmux_pid:-0}" -gt 0 ]; then
+# Only a verified tmux server of this unit: never nsenter into an unverified process.
+if [ "$tmux_ok" = 1 ]; then
   if sudo test -f "$DROPIN"; then
     sudo nsenter -t "$tmux_pid" -m -- setpriv --reuid="$UID_N" --regid="$(id -g "$ACCT")" --clear-groups -- \
       cat /etc/claude-code/managed-settings.d/50-project.json >/dev/null 2>&1 \

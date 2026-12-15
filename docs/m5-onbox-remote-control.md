@@ -84,9 +84,10 @@ bypass mode: `defaultMode` stays `default` and both modes stay disabled.
 - `add` installs the file from the checkout's committed `HEAD` (it aborts if the working copy
   differs, or if the path exists but is not committed), aborts if the copy fails or any destination
   is a symlink, records the digest of that revision, and never changes the mode of an existing host
-  drop-in directory. If the allowlist permits `git`, `add` also requires
-  `ACCEPT_MAIN_PROTECTED=<owner>/<repo>` matching the project folder's GitHub origin: the owner's
-  attestation that `main` there is protected (see the precondition below).
+  drop-in directory. Because any allowlist lets sessions run git and shells unprompted, `add` also
+  requires `ACCEPT_UNPROMPTED_PUSH=<owner>/<repo>` matching the push URL the project folder's
+  `origin` actually uses (no `insteadOf` rewrites allowed): the owner's acceptance that sessions
+  can push there without a prompt, `main` included unless a ruleset protects it.
 - `check-policy.sh` (before every start, outside the unit's namespace) additionally requires: the
   exact digest `add` recorded, root ownership (also of `/etc/claude-op/projects` and the project
   directory), no symlinks, exactly one file, and a drop-in that holds
@@ -95,9 +96,10 @@ bypass mode: `defaultMode` stays `default` and both modes stay disabled.
   (`Bash(*)`, bare tool names), and allow rules naming `sudo`, loopback, `/etc/`, `/var/lib/`,
   `/home/magnus`, credentials, `.env` or `.key`. File allow rules must stay under `~/` or `//tmp/`.
 - Before every start the root precheck reads the allowlist **as the service account** (an unreadable
-  managed file would be silently ignored), and a second precheck (`check-view.sh`, as the account,
-  inside the unit's mount namespace) requires exactly the reviewed file on a read-only mount, so a
-  later systemd drop-in that drops the bind cannot start the server without it. After the start, `add` reads the drop-in directory
+  managed file would be silently ignored), and the server's own start command first runs
+  `check-view.sh` (as the account, in the server's mount namespace, then `exec tmux`): exactly the
+  reviewed file on a read-only mount, so a later systemd drop-in that drops the bind cannot start
+  the server without it. After the start, `add` reads the drop-in directory
   **inside** the unit's mount namespace (`nsenter`): exactly the installed file, readable by the
   account, on a read-only mount; and the host directory must be empty.
 - A project without a file gets no drop-in; an existing one is removed on the next `add`.
@@ -111,11 +113,14 @@ successful prompt injection could exfiltrate them. The `Read`/`Edit` denies do n
 This residual risk is the owner's decision (INFER-621); revoke paths: `claude auth logout` /
 claude.ai session revoke for the login, `gh repo deploy-key delete <id>` for the key.
 
-Pushing `main` is denied by pattern, and bare, forced, deleting and `git <opts> push` pushes still
-prompt, but patterns are bypassable (implicit upstream, combined short flags, scripts).
-**Precondition before applying an allowlist that permits `git`:** the project repository protects
-`main` against direct update, force push and deletion with a ruleset that the deploy key cannot
-bypass (ADR-010), verified once from the owner's side.
+Pushing `main` is denied by pattern, and bare, forced, deleting, pruning and `git <opts> push`
+pushes still prompt, but patterns are bypassable (implicit upstream, combined short flags,
+`bash -c`, scripts). Only a repository ruleset the deploy key cannot bypass protects `main`; GitHub
+offers rulesets on private repositories only with a paid plan. Where none exists, the owner's
+`ACCEPT_UNPROMPTED_PUSH` explicitly accepts that `main` can be overwritten; restore it from any
+clone (`git push --force-with-lease origin <good-sha>:main` by the owner) and revoke the deploy key.
+`ps`/`pgrep` are allowed: `ProtectProc=invisible` limits them to the account's own processes,
+whose secrets a shell can read anyway.
 
 The unit also gets `RestrictNamespaces=yes`, so no child process can create a mount or user
 namespace and start Claude Code under a different policy file. No server-managed (claude.ai
@@ -133,7 +138,7 @@ as URL: the host rule denies `curl *localhost*`), `hf`, and common read/file/pro
 `~/work`, and every command not on the list (for example general `curl` or `wget`).
 
 Apply (owner, needs sudo; restarts the unit and archives open sessions):
-`ACCEPT_MAIN_PROTECTED=Magnus-Gille/drone-lab ACCEPT_CLAUDE_SHA256=$(sudo cat /etc/claude-op/projects/dronelab/claude.sha256) bash deploy/claude-op/project-rc.sh add dronelab`
+`ACCEPT_UNPROMPTED_PUSH=Magnus-Gille/drone-lab ACCEPT_CLAUDE_SHA256=$(sudo cat /etc/claude-op/projects/dronelab/claude.sha256) bash deploy/claude-op/project-rc.sh add dronelab`
 from a checkout at the merged commit. Acceptance is in INFER-621.
 
 **Owner preparation (once per project, as the admin user; start no agent session here).**
