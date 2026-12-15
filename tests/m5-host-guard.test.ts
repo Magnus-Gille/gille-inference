@@ -426,7 +426,7 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
   });
 
   // INFER-604: a fake m5-jobd in its own process (spawnSync blocks this one's event loop).
-  async function fakeJobd(mode: "ok" | "refuse" | "busy"): Promise<{ log: string; stop: () => void }> {
+  async function fakeJobd(mode: "ok" | "refuse" | "busy" | "persist_fail"): Promise<{ log: string; stop: () => void }> {
     const sock = join(dir, "jobd.sock");
     const log = join(dir, "jobd.log");
     const py = `
@@ -439,7 +439,10 @@ while True:
     req = json.loads(c.makefile().readline())
     open(log, "a").write(json.dumps(req) + "\\n")
     if req["op"] == "window_hold":
-        resp = {"ok": False, "error": "forbidden"} if mode == "refuse" else {"ok": True, "id": "0193b1c2-7d3e-7abc-8def-0123456789ab", "active": [{"project": "dronelab"}] if mode == "busy" else []}
+        n = sum(1 for _ in open(log))
+        resp = {"ok": False, "error": "forbidden"} if mode == "refuse" else {"ok": True, "id": "0193b1c2-7d3e-7abc-8def-%012d" % n, "active": [{"project": "dronelab"}] if mode == "busy" else []}
+    elif mode == "persist_fail":
+        resp = {"ok": False, "error": "persist_failed"}
     else:
         resp = {"ok": True}
     c.sendall((json.dumps(resp) + "\\n").encode()); c.close()
@@ -460,11 +463,61 @@ while True:
       env.PATH = env.PATH.replace(/^[^:]*:/, `${join(dir, "bin")}:`);
       expect(run("restore").status).toBe(0);
       const reqs = readFileSync(jobd.log, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      // The lift's hold, a fresh hold at restore (kept until the caps are back), then both released.
       expect(reqs).toEqual([
-        { op: "window_hold", ttl_s: 1860, allow_running: true },
-        { op: "window_release", id: "0193b1c2-7d3e-7abc-8def-0123456789ab" },
+        { op: "window_hold", ttl_s: 2400, allow_running: true },
+        { op: "window_hold", ttl_s: 900, allow_running: true },
+        { op: "window_release", id: "0193b1c2-7d3e-7abc-8def-000000000001" },
+        { op: "window_release", id: "0193b1c2-7d3e-7abc-8def-000000000002" },
       ]);
       expect(existsSync(join(dir, "run/m5-host-guard-lift.hold"))).toBe(false);
+    } finally {
+      jobd.stop();
+    }
+  });
+
+  it("the longest lift fits the queue's 4 h hold ceiling", async () => {
+    expect(run("apply").status).toBe(0);
+    const jobd = await fakeJobd("ok");
+    try {
+      expect(run("lift", "231").status).not.toBe(0);
+      const l = run("lift", "230");
+      expect(l.status, l.stderr).toBe(0);
+      const req = JSON.parse(readFileSync(jobd.log, "utf8").trim().split("\n")[0]!);
+      expect(req.ttl_s).toBeLessThanOrEqual(14_400);
+    } finally {
+      jobd.stop();
+    }
+  });
+
+  it("an installed queue that is not listening refuses the lift", () => {
+    expect(run("apply").status).toBe(0);
+    const unit = join(dir, "m5-jobd.service");
+    writeFileSync(unit, "[Service]\n");
+    env.M5_HOST_GUARD_JOBD_UNIT = unit;
+    env.M5_HOST_GUARD_JOBD_SOCK = join(dir, "absent.sock");
+    const r = run("lift", "30");
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("not listening");
+    expect(existsSync(join(dir, "run/systemd/system/user-1000.slice.d/99-m5-host-guard-lift.conf"))).toBe(false);
+  });
+
+  it("restore keeps the hold id when m5-jobd does not confirm the release", async () => {
+    expect(run("apply").status).toBe(0);
+    let jobd = await fakeJobd("ok");
+    try {
+      expect(run("lift", "30").status).toBe(0);
+    } finally {
+      jobd.stop();
+    }
+    rmSync(join(dir, "jobd.sock"), { force: true }); rmSync(join(dir, "jobd.sock.ready"), { force: true }); rmSync(jobd.log, { force: true });
+    jobd = await fakeJobd("persist_fail");
+    try {
+      env.PATH = env.PATH.replace(/^[^:]*:/, `${join(dir, "bin")}:`);
+      const r = run("restore");
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stderr).toContain("did not confirm");
+      expect(existsSync(join(dir, "run/m5-host-guard-lift.hold"))).toBe(true);
     } finally {
       jobd.stop();
     }

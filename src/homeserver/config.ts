@@ -690,11 +690,13 @@ function loadHostMemoryAdmissionConfig(): HostMemoryAdmissionConfig {
 }
 
 let jobEnforceWarned = false;
+let startLeasesFileWarned = false;
 
 /**
  * INFER-604: `HOMESERVER_HOST_MEMORY_JOB_ENFORCE=on|off` (default off) and the start-lease file.
- * With job enforce on, the start fence is always published (default path below); it cannot be
- * switched off, because enforcing without it would let a job start on top of a cold start.
+ * With job enforce on, the start fence is always published at the one path m5-jobd reads; it
+ * cannot be moved or switched off, because a fence m5-jobd does not read lets a job start on top
+ * of a cold start.
  */
 export function loadJobEnforceConfig(env: NodeJS.ProcessEnv = process.env): { jobEnforce: boolean; startLeasesFile?: string } {
   const raw = env["HOMESERVER_HOST_MEMORY_JOB_ENFORCE"]?.trim().toLowerCase() ?? "";
@@ -703,9 +705,11 @@ export function loadJobEnforceConfig(env: NodeJS.ProcessEnv = process.env): { jo
     console.warn("[host-memory-admission] ignoring HOMESERVER_HOST_MEMORY_JOB_ENFORCE: expected on or off");
   }
   const jobEnforce = raw === "on";
-  const file = env["HOMESERVER_START_LEASES_FILE"]?.trim() ?? "";
-  const path = file !== "" ? file : jobEnforce ? "/run/home-gateway/start-leases.json" : "";
-  return { jobEnforce, ...(path === "" ? {} : { startLeasesFile: path }) };
+  if ((env["HOMESERVER_START_LEASES_FILE"]?.trim() ?? "") !== "" && !startLeasesFileWarned) {
+    startLeasesFileWarned = true;
+    console.warn("[host-memory-admission] ignoring HOMESERVER_START_LEASES_FILE: the start fence is always /run/home-gateway/start-leases.json, the path m5-jobd reads");
+  }
+  return { jobEnforce, ...(jobEnforce ? { startLeasesFile: "/run/home-gateway/start-leases.json" } : {}) };
 }
 
 let residencyGenerationWarned = false;

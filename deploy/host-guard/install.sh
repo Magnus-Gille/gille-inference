@@ -14,7 +14,7 @@
 #   sudo bash deploy/host-guard/install.sh plan       # read-only: what apply would change
 #   sudo bash deploy/host-guard/install.sh apply      # install, load and verify (idempotent)
 #   sudo m5-host-guard verify                         # re-run every check
-#   sudo m5-host-guard lift [minutes]                 # maintenance: lift the memory cap, max 240
+#   sudo m5-host-guard lift [minutes]                 # maintenance: lift the memory cap, max 230
 #                                                     # minutes, then it restores itself
 #   sudo m5-host-guard restore                        # end a lift early
 #   sudo m5-host-guard rollback                       # remove everything apply installed
@@ -81,7 +81,11 @@ DROPIN=90-m5-host-guard.conf
 LIFT=99-m5-host-guard-lift.conf
 # INFER-604: a lift also holds the M5 job queue (running jobs continue, nothing new starts).
 JOBD_SOCK=${M5_HOST_GUARD_JOBD_SOCK:-$P/run/m5-jobs/sock/jobd.sock}
+JOBD_UNIT_FILE=${M5_HOST_GUARD_JOBD_UNIT:-$P/etc/systemd/system/m5-jobd.service}
 LIFT_HOLD=$P/run/m5-host-guard-lift.hold
+# m5-jobd caps a hold at its max_hold_hours (4 h in the shipped policy); a lift asks for its own
+# length plus 10 minutes, so the longest lift stays below that.
+LIFT_MAX_MIN=230
 # Which settings came from the environment (they win over the values recorded at apply).
 ENV_MEM_HIGH=${MEM_HIGH:+1} ENV_MEM_MAX=${MEM_MAX:+1} ENV_ALLOW_TCP=${ALLOW_TCP:+1}
 ENV_ALLOW_UDP=${ALLOW_UDP+1} ENV_TAILNET_IF=${TAILNET_IF:+1}
@@ -741,33 +745,63 @@ print(json.dumps(json.loads(buf.split(b"\n")[0])))
 ' "$JOBD_SOCK" "$1"
 }
 
-lift_hold() {  # $1 minutes: hold the job queue; no queue installed = nothing to hold
+queue_installed() { [ -e "$JOBD_UNIT_FILE" ] || [ -S "$JOBD_SOCK" ]; }
+
+jobd_hold() {  # $1 seconds -> prints "<hold id> <running jobs>"; dies when the hold cannot be proven
   local resp id
-  [ -S "$JOBD_SOCK" ] || { rm -f "$LIFT_HOLD"; return 0; }
-  resp=$(jobd_call "{\"op\":\"window_hold\",\"ttl_s\":$(( $1 * 60 + 60 )),\"allow_running\":true}") \
+  resp=$(jobd_call "{\"op\":\"window_hold\",\"ttl_s\":$1,\"allow_running\":true}") \
     || die "the M5 job queue (m5-jobd) did not answer; refusing to lift while jobs could start"
-  id=$(printf '%s' "$resp" | python3 -I -c 'import json,re,sys; d=json.load(sys.stdin); i=d.get("id","") if d.get("ok") is True else ""; print(i if re.fullmatch(r"[0-9a-f-]{36}", i) else "")')
-  [ -n "$id" ] || die "the M5 job queue refused the hold: $(printf '%s' "$resp" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("error","?"))')"
-  printf '%s\n' "$id" >"$LIFT_HOLD"
-  local n
-  n=$(printf '%s' "$resp" | python3 -I -c 'import json,sys; print(len(json.load(sys.stdin).get("active") or []))')
-  [ "$n" = 0 ] || warn "$n batch job(s) are running on the M5 and keep their memory; new jobs wait until restore"
+  id=$(printf '%s' "$resp" | python3 -I -c 'import json,re,sys; d=json.load(sys.stdin); i=d.get("id","") if d.get("ok") is True else ""; print(i if isinstance(i, str) and re.fullmatch(r"[0-9a-f-]{36}", i) else "")')
+  [ -n "$id" ] || die "the M5 job queue refused the hold: $(printf '%s' "$resp" | python3 -I -c 'import json,sys; print(str(json.load(sys.stdin).get("error","?"))[:40])')"
+  printf '%s %s\n' "$id" "$(printf '%s' "$resp" | python3 -I -c 'import json,sys; print(len(json.load(sys.stdin).get("active") or []))')"
 }
 
-lift_release() {  # best effort: the hold also expires on its own
+lift_hold() {  # $1 minutes: hold the job queue for the lift; installed but unreachable = refuse
+  local id n
+  queue_installed || { rm -f "$LIFT_HOLD"; return 0; }
+  [ -S "$JOBD_SOCK" ] || die "the M5 job queue is installed but m5-jobd is not listening; refusing to lift while jobs could start"
+  read -r id n < <(jobd_hold $(( $1 * 60 + 600 )) || echo "")
+  [ -n "${id:-}" ] || exit 1
+  printf '%s\n' "$id" >"$LIFT_HOLD"
+  [ "${n:-0}" = 0 ] || warn "$n batch job(s) are running on the M5 and keep their memory; new jobs wait until restore"
+}
+
+lift_renew() {  # restore (and its retries): keep the queue held until the caps are back
+  local id n old
+  [ -s "$LIFT_HOLD" ] || return 0
+  old=$(head -n 1 "$LIFT_HOLD" | head -c 64)
+  [ -S "$JOBD_SOCK" ] || { warn "m5-jobd is not listening; the lift's hold could not be renewed"; return 0; }
+  read -r id n < <(jobd_hold 900 2>/dev/null || echo "")
+  if [ -n "${id:-}" ]; then
+    printf '%s\n' "$id" >"$LIFT_HOLD"   # the new hold first, then drop the old one
+    jobd_release_id "$old" || true
+  else
+    warn "could not renew the job-queue hold during restore"
+  fi
+}
+
+jobd_release_id() {  # $1 id: true only when m5-jobd confirms (ok, or the hold is already gone)
+  local resp
+  [[ $1 =~ ^[0-9a-f-]{36}$ ]] || return 0
+  resp=$(jobd_call "{\"op\":\"window_release\",\"id\":\"$1\"}" 2>/dev/null) || return 1
+  printf '%s' "$resp" | python3 -I -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("ok") is True or d.get("error") == "not_found" else 1)'
+}
+
+lift_release() {  # after the caps are back; keeps the id (for a later restore) unless confirmed
   local id
   [ -s "$LIFT_HOLD" ] || return 0
-  id=$(head -c 64 "$LIFT_HOLD")
-  if [[ $id =~ ^[0-9a-f-]{36}$ ]] && [ -S "$JOBD_SOCK" ]; then
-    jobd_call "{\"op\":\"window_release\",\"id\":\"$id\"}" >/dev/null 2>&1 || warn "could not release the job-queue hold; it expires on its own"
+  id=$(head -n 1 "$LIFT_HOLD" | head -c 64)
+  if [ -S "$JOBD_SOCK" ] && jobd_release_id "$id"; then
+    rm -f "$LIFT_HOLD"
+  else
+    warn "m5-jobd did not confirm releasing the lift's hold $id; it expires on its own, or run restore again"
   fi
-  rm -f "$LIFT_HOLD"
 }
 
 do_lift() {
   need_root
   local min=${1:-120} uid name
-  [[ $min =~ ^[0-9]+$ ]] && [ "$min" -ge 1 ] && [ "$min" -le 240 ] || die "minutes must be 1..240"
+  [[ $min =~ ^[0-9]+$ ]] && [ "$min" -ge 1 ] && [ "$min" -le "$LIFT_MAX_MIN" ] || die "minutes must be 1..$LIFT_MAX_MIN"
   [ -s "$ETC/accounts" ] && [ -x "$BIN" ] || die "not installed (run apply first)"
   ! ls "$RUN_DIR"/user-*.slice.d/$LIFT >/dev/null 2>&1 || die "a lift is already active; run restore first"
   # Arm the automatic restore before anything is lifted; no timer, no lift.
@@ -799,11 +833,16 @@ do_restore() {
   validate_settings
   local uid name
   [ -s "$ETC/accounts" ] || die "not installed"
+  # Keep the job queue held across this attempt and every retry until the caps are back.
+  lift_renew
   while read -r uid name; do rm -f "$RUN_DIR/user-$uid.slice.d/$LIFT"; done <"$ETC/accounts"
   systemctl daemon-reload
   while read -r uid name; do
-    systemctl is-active --quiet "user-$uid.slice" \
-      && systemctl set-property --runtime "user-$uid.slice" MemoryHigh="$MEM_HIGH" MemoryMax="$MEM_MAX" MemorySwapMax=0
+    if systemctl is-active --quiet "user-$uid.slice"; then
+      systemctl set-property --runtime "user-$uid.slice" MemoryHigh="$MEM_HIGH" MemoryMax="$MEM_MAX" MemorySwapMax=0
+    else
+      cap_inactive_runtime "$uid"
+    fi
   done <"$ETC/accounts"
   systemctl stop m5-host-guard-restore.timer >/dev/null 2>&1 || true   # does not stop this service
   lift_release
@@ -811,6 +850,19 @@ do_restore() {
 }
 
 prior_value() { [[ $1 =~ ^[0-9]+$ ]] && echo "$1" || echo infinity; }
+
+# A slice that was active at lift time got runtime overrides (MemoryMax=infinity, ...) in
+# system.control; if it is inactive now, set-property is skipped, so put the cap values there
+# directly, or the next login would start uncapped.
+cap_inactive_runtime() {  # $1 uid
+  local ctl=$P/run/systemd/system.control/user-$1.slice.d k v
+  [ -d "$ctl" ] || return 0
+  for k in MemoryHigh:$MEM_HIGH MemoryMax:$MEM_MAX MemorySwapMax:0; do
+    v=${k#*:}; k=${k%%:*}
+    [ -e "$ctl/50-$k.conf" ] || continue
+    printf '# This is a drop-in unit file extension, created via "systemctl set-property"\n[Slice]\n%s=%s\n' "$k" "$v" >"$ctl/50-$k.conf"
+  done
+}
 
 restore_prior() {  # $1 uid: put back the limits a slice had before the guard
   local hi mx sw ctl
@@ -835,7 +887,6 @@ restore_prior() {  # $1 uid: put back the limits a slice had before the guard
 # ---------- rollback ----------
 do_rollback() {
   need_root
-  lift_release
   local uid name g
   local f d mode grp gpufail=0
   # No automatic restore may re-apply caps while or after rolling back.
@@ -890,6 +941,8 @@ do_rollback() {
   rm -f "$ETC/accounts" "$ETC/accounts.new" "$ETC/gpu-removed" "$ETC/gpu-modes" "$ETC/settings" "$ETC/prior"
   rmdir "$ETC" 2>/dev/null || true
   rm -f "$BIN"
+  # Only now, with every step done, may the job queue start jobs again.
+  lift_release
   say "rolled back: no memory cap, GPU groups restored, tailnet allow-list removed"
 }
 

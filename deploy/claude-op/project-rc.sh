@@ -38,8 +38,9 @@ case $ACTION in add|remove|console|login) ;; *) usage ;; esac
 # /m5jobs.slice/m5jobs-<name>.slice under the queue's 40G ceiling. The guard's floor is 8G, below
 # the queue's and the gateway's 20G reserve, so normal job and model starts never trip it.
 case $NAME in
-  sagascript) # INFER-591: CPU distillation on public data; long runs as queued jobs
-    MEM_HIGH=5G MEM_MAX=6G CPU_QUOTA=1600% SHM=1G CAPACITY=1 FLOOR=8G ;;
+  sagascript) # INFER-591: overnight CPU distillation on public data; ticket asks for ~40 GB.
+              # Stays at 40G until the queue has a sagascript route (policy + command); then 6G.
+    MEM_HIGH=38G MEM_MAX=40G CPU_QUOTA=1600% SHM=8G CAPACITY=1 FLOOR=16G ;;
   dronelab) # INFER-596: simulator evals against small CPU models served inside the unit on UNIX
             # sockets in its private /tmp; overnight evals as queued jobs (`dronelab-eval`)
     MEM_HIGH=5G MEM_MAX=6G CPU_QUOTA=1600% SHM=1G CAPACITY=2 FLOOR=8G ;;

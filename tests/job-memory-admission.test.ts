@@ -219,7 +219,9 @@ describe("start-lease file, error envelope and config", () => {
   it("job enforce always publishes the start fence", () => {
     expect(loadJobEnforceConfig({})).toEqual({ jobEnforce: false });
     expect(loadJobEnforceConfig({ HOMESERVER_HOST_MEMORY_JOB_ENFORCE: "on" })).toEqual({ jobEnforce: true, startLeasesFile: "/run/home-gateway/start-leases.json" });
-    expect(loadJobEnforceConfig({ HOMESERVER_HOST_MEMORY_JOB_ENFORCE: "off", HOMESERVER_START_LEASES_FILE: "/x/y.json" })).toEqual({ jobEnforce: false, startLeasesFile: "/x/y.json" });
+    // The fence path cannot be moved away from the one m5-jobd reads.
+    expect(loadJobEnforceConfig({ HOMESERVER_HOST_MEMORY_JOB_ENFORCE: "on", HOMESERVER_START_LEASES_FILE: "/x/y.json" })).toEqual({ jobEnforce: true, startLeasesFile: "/run/home-gateway/start-leases.json" });
+    expect(loadJobEnforceConfig({ HOMESERVER_HOST_MEMORY_JOB_ENFORCE: "off", HOMESERVER_START_LEASES_FILE: "/x/y.json" })).toEqual({ jobEnforce: false });
   });
 });
 
@@ -307,42 +309,16 @@ describe("maintenance window holds the job queue (INFER-604)", () => {
     expect(events).toEqual(["hold:85", "gpu-release", "release:h1"]);
   });
 
-  it("a hold capped below the window is replaced when the window starts and renewed until close", async () => {
+  it("a window longer than one confirmed hold is refused (never renewed mid-window)", async () => {
     const events: string[] = [];
-    let n = 0;
     const hold: JobWindowHold = {
-      hold: async (ttl) => { n++; events.push(`hold:${ttl}`); return { id: `h${n}`, ttlS: Math.min(ttl, 30) }; },
+      hold: async (ttl) => { events.push(`hold:${ttl}`); return { id: "h1", ttlS: Math.min(ttl, 30) }; },
       release: async (id) => { events.push(`release:${id}`); },
     };
-    const w = new ExclusiveMaintenanceWindow(ctrl(), { ...base(hold, events), now: () => 0 });
-    const opened = await w.open({ ttlMs: 60_000, drainTimeoutMs: 10_000, model: "m", purpose: "t" });
-    expect(events).toEqual(["hold:85", "hold:65", "release:h1"]);
-    await w.close(opened.token);
-    expect(events).toEqual(["hold:85", "hold:65", "release:h1", "gpu-release", "release:h2"]);
-  });
-
-  it("renews the hold before it expires and closes the window if a renewal fails", async () => {
-    vi.useFakeTimers();
-    try {
-      const events: string[] = [];
-      let n = 0;
-      let fail = false;
-      const hold: JobWindowHold = {
-        hold: async (ttl) => { n++; events.push(`hold:${ttl}`); if (fail) throw new JobQueueHoldError("no answer"); return { id: `h${n}`, ttlS: Math.min(ttl, 30) }; },
-        release: async (id) => { events.push(`release:${id}`); },
-      };
-      const w = new ExclusiveMaintenanceWindow(ctrl(), { ...base(hold, events), now: () => Date.now() });
-      await w.open({ ttlMs: 120_000, drainTimeoutMs: 10_000, model: "m", purpose: "t" });
-      expect(events).toEqual(["hold:145", "hold:125", "release:h1"]);
-      await vi.advanceTimersByTimeAsync(16_000);
-      expect(events.slice(3)).toEqual(["hold:110", "release:h2"]);
-      fail = true;
-      await vi.advanceTimersByTimeAsync(16_000);
-      expect(events.slice(5)).toEqual(["hold:95", "gpu-release", "release:h3"]);
-      expect(w.status()).toBeNull();
-    } finally {
-      vi.useRealTimers();
-    }
+    const w = new ExclusiveMaintenanceWindow(ctrl(), base(hold, events));
+    await expect(w.open({ ttlMs: 60_000, drainTimeoutMs: 10_000, model: "m", purpose: "t" })).rejects.toThrow(RangeError);
+    expect(events).toEqual(["hold:85", "release:h1", "gpu-release"]);
+    expect(w.isBusy()).toBe(false);
   });
 
   it("a running job (or no answer) refuses the window as busy and gives the GPU lease back", async () => {
@@ -391,6 +367,34 @@ describe("maintenance window holds the job queue (INFER-604)", () => {
     } finally {
       await new Promise<void>((r) => server.close(() => r()));
     }
+  });
+});
+
+describe("pending cold-start candidates stay in the fence (Codex P1 on #606)", () => {
+  it("a lease released while a decision is pending does not drop the pending candidate", async () => {
+    const path = join(dir, "start-leases.json");
+    const leases = new StartLeaseRegistry();
+    const file = new StartLeaseFile(path, new Map([["big", 70 * GIB], ["small", 8 * GIB]]), () => {});
+    leases.onChange(() => { file.write(leases.startLeases()); });
+    const other = leases.acquire("small", 60_000);
+    let seen: unknown = null;
+    const conf: HostMemoryAdmissionConfig = { mode: "shadow", jobEnforce: true, modelBudgetBytes: new Map([["big", 70 * GIB], ["small", 8 * GIB]]),
+      modelReclaimBytes: new Map(), reserveBytes: 20 * GIB, retryAfterSeconds: 30 };
+    const quiet: JobMemoryReaders = { readSlice: () => ({ missing: false, populated: false, memoryMax: 40 * GIB, anonShmemBytes: 0 }), readLedger: () => ({ status: "ok", reservedBytes: 0, running: [] }) };
+    const r = await admitHostMemoryWithLease(conf, "big", {
+      getRunning: async () => [],
+      readMemory: async () => {
+        other.release(); // another request finishes meanwhile and the listener rewrites the file
+        seen = JSON.parse(readFileSync(path, "utf8"));
+        return { ok: true as const, memory: { memTotalBytes: 124 * GIB, memAvailableBytes: 110 * GIB, cmaFreeBytes: 0, gttUsedBytes: null, gttTotalBytes: null } };
+      },
+      jobMemory: quiet, leases, startLeaseFile: file, log: () => {},
+    });
+    expect((seen as { leases: Array<{ model: string }> }).leases.map((l) => l.model)).toEqual(["big"]);
+    expect(r.rejection).toBeNull();
+    expect(JSON.parse(readFileSync(path, "utf8")).leases.map((l: { model: string }) => l.model)).toEqual(["big"]);
+    r.lease!.release();
+    expect(JSON.parse(readFileSync(path, "utf8")).leases).toEqual([]);
   });
 });
 

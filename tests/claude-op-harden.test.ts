@@ -247,7 +247,7 @@ describe("claude-op project-rc.sh", () => {
   });
 
   it("gives interactive units 6G and lets the guard spare the project's own queued jobs (INFER-604)", () => {
-    for (const name of ["sagascript", "dronelab"]) {
+    for (const name of ["dronelab"]) {
       const line = p.slice(p.indexOf(`  ${name})`)).split("\n").find((l) => l.trimStart().startsWith("MEM_HIGH="))!;
       expect(line).toContain("MEM_HIGH=5G MEM_MAX=6G");
       expect(line).toContain("SHM=1G");

@@ -46,17 +46,21 @@ m5-job cancel <id>
 
 **Project jobs and the project RC units.** A project's interactive unit
 (`deploy/claude-op/project-rc.sh`, `claude-rc-<project>`) is capped at 6G (MemoryHigh 5G, /dev/shm
-1G); heavy runs go through the queue. Its guard spares the project's own queued jobs: a process of
+1G) once the project has a queue route (dronelab now; sagascript keeps 40G until its policy entry
+and command exist); heavy runs go through the queue. Its guard spares the project's own queued jobs: a process of
 the account may run only in its RC unit, its console unit, or exactly
 `/m5jobs.slice/m5jobs-<project>.slice/m5job-<project>-<uuid>.service`. The guard's memory floor is
 8G, below the queue's and the gateway's 20G reserve. A project unit installed before this change
 keeps its old guard until `project-rc.sh add <project>` is re-run; do not install project commands
 before that.
 
-**Host guard lift.** `sudo m5-host-guard lift <minutes>` also holds the queue
-(`window_hold`, `allow_running=true`): running jobs continue, nothing new starts until `restore`
-(or the lift's own timer). If `m5-jobd` is installed but does not answer or refuses, the lift is
-refused and the cap stays.
+**Host guard lift.** `sudo m5-host-guard lift <minutes>` (at most 230) also holds the queue
+(`window_hold`, `allow_running=true`, the lift plus 10 minutes): running jobs continue, nothing new
+starts until `restore` (or the lift's own timer). Each restore attempt first takes a fresh
+15-minute hold, so a restore that keeps failing never lets jobs start on an uncapped host; the
+hold is released only after the caps are back (or at the end of `rollback`), and its id is kept
+when m5-jobd does not confirm the release. If the queue is installed but `m5-jobd` is not
+listening, does not answer or refuses, the lift is refused and the cap stays.
 
 **Shared Remote Control unit.** `claude-rc.service` (claude-op, `harden.sh`) runs with
 MemoryHigh 7G / MemoryMax 8G, no swap and `OOMPolicy=continue`.
