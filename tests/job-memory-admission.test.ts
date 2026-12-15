@@ -327,14 +327,17 @@ describe("maintenance window holds the job queue (INFER-604)", () => {
   it("refuses the window when a slow drain leaves the hold shorter than the window", async () => {
     const events: string[] = [];
     let now = 0;
+    let calls = 0;
     const hold: JobWindowHold = { hold: async (ttl) => { events.push(`hold:${ttl}`); return { id: "h1", ttlS: ttl }; }, release: async (id) => { events.push(`release:${id}`); } };
     const w = new ExclusiveMaintenanceWindow(ctrl(), {
       ...base(hold, events),
       now: () => now,
-      // The last residency observation is slow: it ends 9 s after a 1 s drain budget.
-      observeRunning: async () => { now += 9_000; return []; },
+      // Only the second (stabilising) residency observation is slow: residency is proven stable,
+      // but it ends 9 s after a 1 s drain budget, so only the post-drain hold check can refuse.
+      observeRunning: async () => { calls += 1; if (calls === 2) now += 9_000; return []; },
     });
-    await expect(w.open({ ttlMs: 60_000, drainTimeoutMs: 1_000, model: "m", purpose: "t" })).rejects.toThrow(MaintenanceWindowDrainError);
+    await expect(w.open({ ttlMs: 60_000, drainTimeoutMs: 1_000, model: "m", purpose: "t" })).rejects.toThrow(/job-queue hold/);
+    expect(calls).toBe(2);
     expect(events).toEqual(["hold:67", "release:h1", "gpu-release"]);
   });
 

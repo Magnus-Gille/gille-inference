@@ -64,7 +64,9 @@ listening, does not answer or refuses, the lift is refused and the cap stays.
 The lift also writes the root-owned marker `/run/m5-host-guard-lift.active` before taking the
 hold and removes it only after the caps are back. `m5-jobd` itself refuses to start any job
 (reason `host_guard_lift`) while that marker exists or cannot be read safely, so the queue stays
-closed even if every hold expires during a stalled restore.
+closed even if every hold expires during a stalled restore. A new lift is refused while the marker is
+left over from an unfinished restore; run `restore` first. A new lift keeps any hold ids an
+earlier restore could not get confirmed released.
 
 **Shared Remote Control unit.** `claude-rc.service` (claude-op, `harden.sh`) runs with
 MemoryHigh 7G / MemoryMax 8G, no swap and `OOMPolicy=continue`.

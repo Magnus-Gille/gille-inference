@@ -534,6 +534,39 @@ while True:
     } finally {
       jobd.stop();
     }
+    rmSync(join(dir, "jobd.sock"), { force: true }); rmSync(join(dir, "jobd.sock.ready"), { force: true });
+    jobd = await fakeJobd("ok");
+    try {
+      const l = run("lift", "30");
+      expect(l.status, l.stderr).toBe(0);
+      // A new lift adds its hold to the unconfirmed ones instead of forgetting them.
+      const ids = readFileSync(join(dir, "run/m5-host-guard-lift.hold"), "utf8").trim().split("\n");
+      expect(ids).toHaveLength(3);
+      expect(ids).toEqual(expect.arrayContaining([
+        "0193b1c2-7d3e-7abc-8def-000000000001", "0193b1c2-7d3e-7abc-8def-000000000002",
+      ]));
+    } finally {
+      jobd.stop();
+    }
+  });
+
+  it("a lift whose restore did not finish (marker left) blocks a new lift until restore", async () => {
+    expect(run("apply").status).toBe(0);
+    const jobd = await fakeJobd("ok");
+    try {
+      // e.g. restore removed the drop-ins but daemon-reload failed: no drop-ins, marker still there.
+      writeFileSync(join(dir, "run/m5-host-guard-lift.active"), "");
+      const r = run("lift", "30");
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain("has not been restored");
+      expect(existsSync(join(dir, "run/m5-host-guard-lift.active"))).toBe(true);
+      expect(existsSync(jobd.log)).toBe(false);
+      env.PATH = env.PATH.replace(/^[^:]*:/, `${join(dir, "bin")}:`);
+      expect(run("restore").status).toBe(0);
+      expect(existsSync(join(dir, "run/m5-host-guard-lift.active"))).toBe(false);
+    } finally {
+      jobd.stop();
+    }
   });
 
   it("lift keeps the cap when the job queue refuses the hold or does not answer", async () => {

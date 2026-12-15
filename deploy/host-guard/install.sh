@@ -775,7 +775,8 @@ lift_hold() {  # $1 minutes (decimal): mark the lift for m5-jobd and hold the jo
   [ -S "$JOBD_SOCK" ] || die "the M5 job queue is installed but m5-jobd is not listening; refusing to lift while jobs could start"
   read -r id n < <(jobd_hold $(( $1 * 60 + 600 )) || echo "")
   [ -n "${id:-}" ] || exit 1
-  printf '%s\n' "$id" | write_ids || die "could not record the job-queue hold"
+  # Keep ids an earlier restore could not get confirmed released; they are retried at restore.
+  { printf '%s\n' "$id"; valid_ids; } | write_ids || die "could not record the job-queue hold"
   [ "${n:-0}" = 0 ] || warn "$n batch job(s) are running on the M5 and keep their memory; new jobs wait until restore"
 }
 
@@ -825,6 +826,9 @@ do_lift() {
   [[ $min =~ ^[1-9][0-9]{0,2}$ ]] && [ "$min" -le "$LIFT_MAX_MIN" ] || die "minutes must be 1..$LIFT_MAX_MIN (decimal, no leading zero)"
   [ -s "$ETC/accounts" ] && [ -x "$BIN" ] || die "not installed (run apply first)"
   ! ls "$RUN_DIR"/user-*.slice.d/$LIFT >/dev/null 2>&1 || die "a lift is already active; run restore first"
+  # A marker without drop-ins means an earlier restore did not finish (e.g. daemon-reload failed
+  # after the drop-ins were removed): the slices may still be uncapped, so only restore clears it.
+  [ ! -e "$LIFT_MARKER" ] || die "an earlier lift has not been restored (marker $LIFT_MARKER); run restore first"
   # Arm the automatic restore before anything is lifted; no timer, no lift.
   systemctl stop m5-host-guard-restore.timer >/dev/null 2>&1 || true
   systemctl reset-failed m5-host-guard-restore.service m5-host-guard-restore.timer >/dev/null 2>&1 || true
