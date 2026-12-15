@@ -24,7 +24,7 @@ import { join } from "node:path";
 
 import { GATE_B_LIMITS, parseHostSample } from "../../gate-b-calibration.js";
 import {
-  artifactPaths, parseRosterConfig, resolvedLlamaSpec, ROSTER_LIMITS, ROSTER_RUNS_ROOT, rosterFinishChecks, type RosterConfig, type RosterReceipt,
+  parseRosterConfig, resolvedLlamaSpec, ROSTER_LIMITS, ROSTER_RUNS_ROOT, rosterFinishChecks, type RosterConfig, type RosterReceipt,
 } from "../../roster-change.js";
 import type { LlamaServingSpec } from "../../manual-promotion.js";
 import type { ErrorEntry } from "../errors.js";
@@ -52,8 +52,11 @@ export const DEFAULT_ROSTER_PATHS: RosterPaths = {
 };
 
 export const MAX_WINDOW_SECONDS = ROSTER_LIMITS.maxWindowSeconds;
-/** A transaction in flight is never cut: the runner finishes it, then restores, then stops. */
-export const STOP_TIMEOUT_SECONDS = 10 * 60;
+/**
+ * A transaction in flight is never cut: the runner finishes it, then restores, then stops. The
+ * grace covers the whole mutation budget (promotion, rollback, unload, restore) plus margin.
+ */
+export const STOP_TIMEOUT_SECONDS = ROSTER_LIMITS.mutationBudgetSeconds + 250;
 export const KEY_MARGIN_SECONDS = 15 * 60;
 export const KEY_TTL_SECONDS = 7200;
 
@@ -82,7 +85,6 @@ function outRoot(ctx: ProcedureContext, runsRoot: string): string {
   return join(runsRoot, ctx.state.runId);
 }
 
-const artifacts = artifactPaths;
 
 export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS): Procedure {
   let config: RosterConfig | null = null;
@@ -151,9 +153,9 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
         { title: "Kontrollera checkouten (ren, mergad på origin/main, node_modules = lockfil). Ändrar inget.", why: "Enheten kör koden härifrån som root; fel kod ska stoppas innan något händer." },
         { title: `Läsande kontroller utan sudo: config (${what}), skyddade tjänster, minne ≥ 8 GiB, oom_kill, inga andra roster-, canary- eller gate-b-enheter.`, why: "Ändringen får bara starta på en frisk box." },
         {
-          title: "Gatewayens adress och GPU-adress till ~/roster (0700/0600), lyssnarkontroll, och modellfil/runtime görs skrivskyddade för andra.",
-          why: "Runnern får bara tre gateway-inställningar, aldrig hemligheter. Attesteringen gäller bara filer som ingen annan kan byta ut.",
-          root: ["grep -E '<HOMESERVER_HOST|PORT|GPU-adress>' gateway.env", "ss -ltnpH", "cat /proc/<lyssnar-pid>/cgroup", "chmod go-w <gguf> <runtime-binär> [<mmproj>]"],
+          title: "Gatewayens adress och GPU-adress till ~/roster (0700/0600) och lyssnarkontroll. Ändrar inget på boxen.",
+          why: "Lyssnaren ska vara gatewayens egen innan nyckeln används. Modellfil och runtime görs skrivskyddade för andra först av den bekräftade körningen.",
+          root: ["grep -E '<HOMESERVER_HOST|PORT|GPU-adress>' gateway.env", "ss -ltnpH", "cat /proc/<lyssnar-pid>/cgroup"],
         },
         {
           title: `Kortlivad admin-nyckel op-roster-<körning>-k<n>, giltig ${KEY_TTL_SECONDS / 3600} h, skrivs av root till /run/m5-op/<körning>/maintenance-key.`,
@@ -218,12 +220,9 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
     async prepare(ctx) {
       const origin = await snapshotGatewayInputs(ctx, paths, snapshotDir(ctx));
       if (spec === null) throw new OpError("CONFIG_INVALID", ["preflight har inte körts"]);
-      const chmod = await ctx.host.run("chmod", ["go-w", "--", ...artifacts(spec)], { root: true });
-      if (chmod.code !== 0) throw new OpError("ARTIFACT_PERMISSIONS");
-      return [
-        `Gatewayens lyssnare: ${v(origin)} (home-gateway), llama-swap: 127.0.0.1:8091`,
-        `Skrivskyddat för andra: ${artifacts(spec).length} filer (modell, runtime${spec.mmproj === null ? "" : ", mmproj"}).`,
-      ];
+      // Nothing on the box changes before the typed confirmation: the confirmed runner (root)
+      // removes group/other write from the artifacts itself.
+      return [`Gatewayens lyssnare: ${v(origin)} (home-gateway), llama-swap: 127.0.0.1:8091`];
     },
 
     beforeStart(ctx) {
@@ -269,6 +268,9 @@ export function createRosterProcedure(paths: RosterPaths = DEFAULT_ROSTER_PATHS)
         "Nyckel: admin bekräftad, inget fönster aktivt.",
         `Ändring: ${v(r["action"])} ${v(r["model"])}, GGUF-hash OK: ${v(r["ggufSha256Ok"] === true)}, runtime OK: ${v(r["runtimeCommitOk"] === true)}, modeller i rostern nu: ${v(r["rosterSize"])}.`,
         `Användbart minne: ${v(r["usableGiB"])} GiB. Runner ${v(ctx.state.sha.slice(0, 12))}.`,
+        ...(Array.isArray(r["artifactsToLock"]) && r["artifactsToLock"].length > 0
+          ? [`Görs skrivskyddat för andra vid start: ${v((r["artifactsToLock"] as unknown[]).join(", "))}.`]
+          : []),
         `Om du startar nu: M5:ans modeller är upptagna för alla andra från ca ${v(swedishTime(startMs))} till senast ${v(swedishTime(startMs + (windowSeconds() - 120) * 1000))} (svensk tid), oftast bara några minuter. Nyckeln gäller till ${v(ctx.state.keyExpiresAt === null ? "-" : swedishTime(ctx.state.keyExpiresAt))}.`,
       ];
       if (problems.length > 0) out.push(`Problem: ${problems.length}`);

@@ -14,7 +14,7 @@
  * models publish no release metadata. It never contains a path; anything malformed, or any file
  * that is not root-only, is not published.
  */
-import { closeSync, constants, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 /** Models a request without an explicit grant must never reach (decision, embedding and grant-only). */
@@ -62,7 +62,17 @@ export function parseAttestation(text: string, modelId: string): PublishedAttest
 
 const CACHE_TTL_MS = 30_000;
 const MAX_ATTESTATION_BYTES = 4096;
-const cache = new Map<string, { at: number; value: PublishedAttestation | null }>();
+const cache = new Map<string, { at: number; stamp: string; value: PublishedAttestation | null }>();
+
+/** Identity of the file now (inode, mtime, size), or "missing": a replaced file is re-read at once. */
+export function fileStamp(dir: string, file: string): string {
+  try {
+    const st = lstatSync(join(dir, file));
+    return `${st.ino}:${st.mtimeMs}:${st.size}`;
+  } catch {
+    return "missing";
+  }
+}
 
 /**
  * Read an attestation only when both the directory and the file are owned by `ownerUid` (root in
@@ -88,24 +98,30 @@ export function readRootOwnedFile(dir: string, file: string, ownerUid = 0): stri
   }
 }
 
-/** The attestation for `modelId` from `dir`, cached for 30 s; null when absent, unsafe or invalid. */
+/**
+ * The attestation for `modelId` from `dir`; null when absent, unsafe or invalid. Cached for up to
+ * 30 s, but only while the file's identity is unchanged: a roster change that replaces or removes
+ * it is visible on the next request (Codex r1 on INFER-574).
+ */
 export function readAttestation(
   dir: string,
   modelId: string,
   now: () => number = Date.now,
   read: (dir: string, file: string) => string = readRootOwnedFile,
+  stamp: (dir: string, file: string) => string = fileStamp,
 ): PublishedAttestation | null {
   if (dir === "" || !MODEL_ID.test(modelId)) return null;
   const key = `${dir}\0${modelId}`;
+  const current = stamp(dir, `${modelId}.json`);
   const hit = cache.get(key);
-  if (hit !== undefined && now() - hit.at < CACHE_TTL_MS) return hit.value;
+  if (hit !== undefined && hit.stamp === current && now() - hit.at < CACHE_TTL_MS) return hit.value;
   let value: PublishedAttestation | null = null;
   try {
     value = parseAttestation(read(dir, `${modelId}.json`), modelId);
   } catch {
     value = null;
   }
-  cache.set(key, { at: now(), value });
+  cache.set(key, { at: now(), stamp: current, value });
   return value;
 }
 

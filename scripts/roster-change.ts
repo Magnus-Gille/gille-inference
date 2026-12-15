@@ -42,7 +42,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  accessSync, constants, createReadStream, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
+  accessSync, constants, createReadStream, chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -86,7 +86,7 @@ import {
   versionMatchesCommit,
   type RosterConfig,
 } from "../src/homeserver/roster-change.js";
-import { assertKeyShape, checkKey, keyCheckProblems, readMaintenanceKey, type KeyCheck } from "./gate-b-calibration.js";
+import { assertKeyShape, checkKey, gateBWarmupRequest, keyCheckProblems, readMaintenanceKey, type KeyCheck } from "./gate-b-calibration.js";
 import { promoteTransactionally, promotionPending } from "./promote-manual.js";
 import { boundFetch } from "./release-canary.js";
 
@@ -179,7 +179,7 @@ function readInputs(args: string[]): Inputs {
 }
 
 /** Read-only checks shared by the dry run and the start of a real run. */
-async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; facts: Record<string, unknown>; sample: HostSample; units: ProtectedUnitState[] }> {
+async function staticProblems(inputs: Inputs, lockArtifacts = false): Promise<{ problems: string[]; facts: Record<string, unknown>; sample: HostSample; units: ProtectedUnitState[] }> {
   const { config, spec } = inputs;
   const problems: string[] = [];
   if (process.getuid?.() !== 0) problems.push("the runner must run as root (the live llama-swap config is root-owned)");
@@ -199,9 +199,21 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
   } catch {
     problems.push("the runtime binary is missing, not executable or has no --version");
   }
+  // The attestation vouches only for files nobody but root or the owner can change. The dry run
+  // reports what it would lock; only the confirmed run (root) removes group/other write.
+  const toLock: string[] = [];
   for (const [label, path] of [["GGUF", spec.gguf], ["runtime binary", spec.runtimeBin], ...(spec.mmproj === null ? [] : [["mmproj", spec.mmproj] as const])] as const) {
     try {
-      if (writableByOthers(statSync(path).mode)) problems.push(`the ${label} is group- or world-writable`);
+      const st = lstatSync(path);
+      if (!st.isFile()) {
+        problems.push(`the ${label} is not a regular file`);
+      } else if (writableByOthers(st.mode)) {
+        if (lockArtifacts) {
+          chmodSync(path, st.mode & 0o7755);
+          if (writableByOthers(lstatSync(path).mode)) problems.push(`the ${label} is still group- or world-writable`);
+        }
+        toLock.push(label);
+      }
     } catch {
       problems.push(`the ${label} is missing`);
     }
@@ -276,6 +288,7 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
       ggufSha256Ok: ggufOk,
       runtimeCommitOk: runtimeOk,
       grantOnly: config.grantOnly,
+      artifactsToLock: toLock,
       grantOnlyListed: inputs.grantOnlyListed,
       rosterSize: liveKeys.length,
       gatewayOrigin: inputs.gatewayOrigin,
@@ -306,11 +319,13 @@ async function unloadAll(fetchImpl: typeof fetch): Promise<void> {
   }
 }
 
+/** Reloads the previous resident through its own API (System One models answer chat with 500). */
 async function restoreModel(model: string, fetchImpl: typeof fetch): Promise<void> {
-  const res = await fetchImpl(`${LLAMASWAP_ORIGIN}/v1/chat/completions`, {
+  const request = gateBWarmupRequest(model);
+  const res = await fetchImpl(`${LLAMASWAP_ORIGIN}${request.path}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ model, messages: [{ role: "user", content: "Reply with exactly OK." }], max_tokens: 2, temperature: 0 }),
+    body: JSON.stringify(request.body),
     signal: AbortSignal.timeout(RESTORE_TIMEOUT_MS),
   });
   await res.arrayBuffer().catch(() => undefined);
@@ -318,12 +333,28 @@ async function restoreModel(model: string, fetchImpl: typeof fetch): Promise<voi
 }
 
 /**
- * One admitted gateway request (INFER-574): the admin key names no model, so a gateway that enforces
- * grant-only answers 403 model_not_allowed before credits, quota or admission. Anything else (an
- * older gateway, or one not restarted with the env) means the model would be open to every key.
+ * Proof that the RUNNING gateway hides the grant-only key from a key that does not name it (the
+ * runner's admin key names none). Never a completion that could load or evict a model:
+ * - action replace (the key is in the roster): llama-swap lists it, the gateway's /v1/models must not;
+ * - action add (the key is not in the roster yet, checked first): a 1-token chat request must get
+ *   403 model_not_allowed, which an enforcing gateway answers before credits, quota or admission. A
+ *   gateway that does not enforce forwards it for a model llama-swap does not know: nothing loads.
  */
-async function probeGrantOnly(gatewayOrigin: string, apiKey: string, model: string, fetchImpl: typeof fetch): Promise<boolean> {
+async function probeGrantOnly(gatewayOrigin: string, apiKey: string, model: string, action: "add" | "replace", fetchImpl: typeof fetch): Promise<boolean> {
   try {
+    if (action === "replace") {
+      const ids = async (url: string, headers: Record<string, string>): Promise<string[]> => {
+        const res = await fetchImpl(url, { headers, signal: AbortSignal.timeout(10_000) });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const body = (await res.json()) as { data?: Array<{ id?: unknown }> };
+        return (body.data ?? []).map((m) => String(m.id));
+      };
+      const inRoster = (await ids(`${LLAMASWAP_ORIGIN}/v1/models`, {})).includes(model);
+      const offered = (await ids(`${gatewayOrigin}/v1/models`, { authorization: `Bearer ${apiKey}` })).includes(model);
+      return inRoster && !offered;
+    }
+    const live = existingKeys(readFileSync(PROMOTION_DEFAULTS.configPath, "utf8"));
+    if (live.has(model)) return false;
     const res = await fetchImpl(`${gatewayOrigin}/v1/chat/completions`, {
       method: "POST",
       headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
@@ -414,7 +445,7 @@ async function main(): Promise<void> {
       keyCheck = await checkKey(inputs.gatewayOrigin, key, boundFetch([inputs.gatewayOrigin]));
       problems.push(...keyCheckProblems(keyCheck));
       if (config.grantOnly) {
-        grantOnlyLive = await probeGrantOnly(inputs.gatewayOrigin, key, spec.key, boundFetch([inputs.gatewayOrigin]));
+        grantOnlyLive = await probeGrantOnly(inputs.gatewayOrigin, key, spec.key, config.action, boundFetch([inputs.gatewayOrigin, LLAMASWAP_ORIGIN]));
         if (!grantOnlyLive) problems.push(`the running gateway does not refuse ${spec.key} to keys that do not name it (deploy and restart the grant-only gateway first)`);
       }
     }
@@ -433,7 +464,7 @@ async function main(): Promise<void> {
   assertKeyShape(apiKey);
   const outDir = evidenceDir(runId, new Date().toISOString().replace(/[:.]/g, "-"));
 
-  const pre = await staticProblems(inputs);
+  const pre = await staticProblems(inputs, true);
   const summary = { ...pre.facts, windowEnd: windowEndRaw };
   writeEvidence(join(outDir, "plan.json"), `${JSON.stringify(summary, null, 2)}\n`);
   const fetchImpl = boundFetch([inputs.gatewayOrigin, LLAMASWAP_ORIGIN]);
@@ -444,7 +475,7 @@ async function main(): Promise<void> {
   } catch (err) {
     pre.problems.push(errorText(err));
   }
-  if (config.grantOnly && pre.problems.length === 0 && !(await probeGrantOnly(inputs.gatewayOrigin, apiKey, spec.key, fetchImpl))) {
+  if (config.grantOnly && pre.problems.length === 0 && !(await probeGrantOnly(inputs.gatewayOrigin, apiKey, spec.key, config.action, fetchImpl))) {
     pre.problems.push(`the running gateway does not refuse ${spec.key} to keys that do not name it`);
   }
   if (pre.problems.length > 0) {
@@ -588,10 +619,10 @@ async function main(): Promise<void> {
   }
   const windowClosed = await windowInactive(inputs.gatewayOrigin, apiKey, fetchImpl);
   const endStateVerified = windowClosed && !recoveryNeeded && anomaly === null && closeError === null && (!mutated || (residencyRead && residency.length === 0));
-  const verdict = endStateVerified && promoteOk && residencyRead && residency.length === 0 && (!promoted || attestationWritten) ? "GO" : "NO-GO";
+  const verdict = endStateVerified && promoteOk && residencyRead && residency.length === 0 && attestationWritten ? "GO" : "NO-GO";
   const keySelfRevoked = endStateVerified ? await selfRevoke(inputs.gatewayOrigin, apiKey, process.env["ROSTER_KEY_ALIAS"], fetchImpl) : false;
   writeEvidence(join(outDir, "receipt.json"), `${JSON.stringify({
-    ...summary, ttlSeconds, verdict, startError, closeError, childError, promoteError, windowOpened, windowClosed, promoted, rolledBack,
+    ...summary, ttlSeconds, verdict, startError, closeError, childError, promoteError, promoteOk, windowOpened, windowClosed, promoted, rolledBack,
     recoveryNeeded, restoreTarget: target, residency, residencyRead, anomaly, attestationWritten, keySelfRevoked,
   }, null, 2)}\n`);
   writeEvidence(join(outDir, "summary.md"), renderRosterSummary({

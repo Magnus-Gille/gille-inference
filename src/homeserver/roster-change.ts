@@ -75,7 +75,8 @@ export function grantOnlyEnforced(status: number, body: unknown): boolean {
 export const ROSTER_LIMITS = {
   /** Same floor as gate B and the canary: at least 8 GiB usable host memory before and after. */
   minUsableBytes: 8 * 1024 ** 3,
-  minWindowSeconds: 1560,
+  /** 30 min: the TTL floor plus the 180 s reserve plus time for the mandatory GGUF hash. */
+  minWindowSeconds: 1800,
   maxWindowSeconds: 3600,
   /** Drain before the change, end margin, and time kept for rollback and restoration. */
   drainSeconds: 60,
@@ -270,6 +271,7 @@ export interface RosterReceipt {
   attestationWritten?: unknown;
   keySelfRevoked?: unknown;
   childError?: unknown;
+  promoteOk?: unknown;
 }
 
 /** Finish checks, each failing closed on a missing or malformed field. */
@@ -285,6 +287,7 @@ export function rosterFinishChecks(r: RosterReceipt): Array<[boolean, string]> {
     [!opened || (r.residencyRead === true && residency !== null && residency.length === 0), "llama-swap har samma laddade modell som före fönstret"],
     [r.anomaly === null, "ingen OOM-kill och inga ändrade skyddade tjänster"],
     [r.promoted !== true || r.attestationWritten === true, "attesteringen är skriven för den ändrade modellen"],
+    [r.promoteOk !== true || r.attestationWritten === true, "attesteringen finns även när rostern redan stämde"],
   ];
 }
 

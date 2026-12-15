@@ -122,6 +122,9 @@ describe("runtime and residency", () => {
     expect(rosterWindowTtlSeconds(0, 1800_000, 1800)).toBe(1620);
     expect(rosterWindowTtlSeconds(0, 3600_000, 1800)).toBe(1620);
     expect(() => rosterWindowTtlSeconds(0, 1400_000, 1800)).toThrow(/23 minutes/);
+    // The shortest allowed window still leaves the GGUF hash time above the TTL floor.
+    expect(ROSTER_LIMITS.minWindowSeconds - 180 - ROSTER_LIMITS.minWorkSeconds).toBeGreaterThanOrEqual(240);
+    expect(rosterFinishChecks({ recoveryNeeded: false, windowOpened: true, windowClosed: true, closeError: null, residencyRead: true, residency: [], anomaly: null, promoteOk: true, attestationWritten: false }).every(([ok]) => ok)).toBe(false);
     // The TTL floor holds drain, the whole mutation budget and the abort margin.
     expect(ROSTER_LIMITS.minWorkSeconds).toBeGreaterThanOrEqual(
       ROSTER_LIMITS.drainSeconds + ROSTER_LIMITS.mutationBudgetSeconds + ROSTER_LIMITS.abortBeforeExpirySeconds,

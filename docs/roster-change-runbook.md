@@ -42,7 +42,7 @@ Inside the unit the runner:
    403 `model_not_allowed` for the key to the runner's own admin key (which names no model; one
    admitted gateway request, also in the dry run), and that the listeners on the gateway port and 8091 belong to home-gateway and
    llama-swap.
-1. Opens the exclusive maintenance window (config: 26–60 minutes; the TTL ends 3 minutes before
+1. Opens the exclusive maintenance window (config: 30–60 minutes; the TTL ends 3 minutes before
    the approved end, after the GGUF hash) and drains for at most 60 s.
 2. Refuses, without changing anything, unless at most one model was ready and `/running`
    matches the window's evidence.
@@ -78,11 +78,31 @@ hash that was verified at promotion time; it does not re-hash the file later.
 - **Rolled back:** the previous config is live again and the receipt says why. Fix the spec in a
   PR and run again.
 - **Recovery record left (`promote.pending`):** the transaction was interrupted between backup and
-  verified rollback. Leave it to an agent, which follows `tsx scripts/promote-manual.ts --recover`
-  in `deploy/README.md`. Run nothing else on the GPU first.
+  verified rollback. **Do not run `promote-manual --recover` by hand**: it replaces the live config
+  and restarts llama-swap, and once the failed run's fence has expired that restart would happen
+  while the gateway admits traffic (an INFER-563 violation). Recovery is an owner-confirmed step
+  inside a fresh, verified exclusive window held through residency restoration; until a guided
+  procedure for it exists (INFER-620), stop, keep the GPU otherwise idle, and hand the receipt to an
+  agent, which files the incident and asks the owner.
+- **Restoring the previous resident:** a System One decision model (for example `clef-flash`) is
+  reloaded through `/v1/systemone`, every other model with a 1-token chat request, the same
+  requests gate B uses.
 - **Residency not restored or host anomaly:** the window stays fenced only until its TTL, then
   traffic resumes. Look at
   `systemctl status llama-swap`, `journalctl -u <run>` and the receipt before anything else.
+
+## Stopping a run
+
+`npm run op -- roster stop` or `abort` sends SIGTERM. The runner never cuts a transaction: it
+finishes promotion or rollback, unloads and restores, and only then exits. systemd waits up to the
+full mutation budget plus margin (`TimeoutStopSec` = 1,500 s) before it would kill the unit, and the
+short-lived key outlives that.
+
+## Known dependency
+
+The exclusive window takes an `m5-jobd` hold (INFER-604). If the hold cannot be renewed for the
+whole window, the gateway currently releases the fence early (Codex r1, tracked in INFER-604). Until
+that is fixed, run the roster change only while no batch job is queued.
 
 ## What it never does
 
