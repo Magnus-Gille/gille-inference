@@ -66,9 +66,9 @@ TABLE=hermes_voice
 PORT=8642
 WEB_PORT=8446     # phone page (INFER-617): tailscale serve on the tailnet; Funnel cannot publish 8446
 WEB=$ETC/web
-GATEWAY_PORT=${GATEWAY_PORT:-8080}
-BACKEND_PORT=${BACKEND_PORT:-8091}
-LIVE_TREE=${LIVE_TREE:-/home/magnus/home-server-eval}
+GATEWAY_PORT=8080
+BACKEND_PORT=8091
+LIVE_TREE=/home/magnus/home-server-eval   # constants: every action (staged or not) must agree
 LIVE_DB=/var/lib/gille-inference/gateway/data/eval.db
 KEY_TTL=7776000   # 90 days; rotation: README "Keys"
 MEM_HIGH=3G MEM_MAX=4G CPU_QUOTA=400% TASKS=256
@@ -89,7 +89,7 @@ else
 fi
 GATEWAY_URL=http://$TS_IP:$GATEWAY_PORT/v1
 
-# Source identity (install, optional for plan): root installs only bytes of the accepted commit.
+# Source identity (install and plan): root installs only bytes of the accepted commit.
 # The checkout (owned by another user) is never trusted: its object store, config and attributes
 # could hand root other bytes or run filters. Root fetches the commit from GitHub into a fresh
 # root-owned repository with no foreign config (every object re-hashed by fsck), archives

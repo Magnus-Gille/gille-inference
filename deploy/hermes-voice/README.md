@@ -71,8 +71,14 @@ SHA=<accepted-full-sha>
 # checkout's bytes run as root. It fetches the commit again into a fresh root-owned repository
 # (objects re-hashed, no foreign git config), stages deploy/hermes-voice from it in /run and
 # re-executes the staged copy.
-sudo curl -fsSLo /root/hermes-voice-install.sh "https://raw.githubusercontent.com/Magnus-Gille/gille-inference/$SHA/deploy/hermes-voice/install.sh"
-sudo bash /root/hermes-voice-install.sh plan "$SHA"      # read-only preflight
+# GitHub serves fork commits by SHA too, so first prove the SHA is on main (main is "ahead" of or
+# "identical" to it); only then fetch the installer.
+sudo rm -f /root/hermes-voice-install.sh
+curl -fsS "https://api.github.com/repos/Magnus-Gille/gille-inference/compare/$SHA...main" \
+  | grep -Eq '^  "status": "(ahead|identical)",$' \
+  && sudo curl -fsSLo /root/hermes-voice-install.sh "https://raw.githubusercontent.com/Magnus-Gille/gille-inference/$SHA/deploy/hermes-voice/install.sh" \
+  || echo "STOP: $SHA is not on main (or the download failed); do not continue"
+sudo bash /root/hermes-voice-install.sh plan "$SHA"      # read-only preflight (the staged copy checks main again)
 sudo bash /root/hermes-voice-install.sh install "$SHA"
 sudo bash /root/hermes-voice-install.sh pair               # QR code: scan with the phone, open in Safari
 ```
