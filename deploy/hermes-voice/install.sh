@@ -36,6 +36,12 @@ case $ACTION in plan|install|verify|remove|pair) ;; *) echo "usage: $0 plan|inst
 # ---- Pinned inputs (a change is a reviewed commit with an INFER ticket) ----
 HERMES_REPO=https://github.com/NousResearch/hermes-agent.git
 HERMES_COMMIT=f97608f178d1ffeca59860195ab7da295f7c8e5f   # tag v2026.9.24 (latest upstream release tag)
+# Hermes needs Python 3.11-3.13 and the M5's Ubuntu ships only 3.14, so the release carries its own
+# pinned CPython (astral-sh/python-build-standalone, the builds uv uses; OpenSSL and SQLite bundled).
+PBS_TAG=20261211
+PY_FULL=3.13.18
+PY_SHA256_x86_64=611aa9224aa2888f72cb561e68938a16fd6fdfef92a2bbdaee439adf54b61dca
+PY_SHA256_aarch64=6e0b9d535850b27141d953ebeec44a92e6bef5fe4e72987b14527e4942b1e6f9
 VOICE_URL=https://github.com/rhasspy/piper/releases/download/v0.0.2/voice-sv-se-nst-medium.tar.gz
 VOICE_TGZ_SHA256=0d6cf357d55860162bf1bdd76bd4f0c396ff547e941bfb25df799d6f1866fda9
 VOICE_ONNX_SHA256=df011f56825a59dd1efc080c38a65a1ef70407e60f63050e9246f43a3d7e471e   # CC0 (KBLab, NST)
@@ -102,9 +108,14 @@ print(((d.get("User") or {}).get(str(d["Self"].get("UserID"))) or {}).get("Login
     || die "cannot tell the owner's tailnet login (got '$OWNER_LOGIN'); set OWNER_LOGIN=<login>"
   unset ts_json
 fi
-PY=$(command -v python3)
-PYV=$("$PY" -c 'import sys; print("%d.%d" % sys.version_info[:2])')
-case $PYV in 3.11|3.12|3.13) ;; *) die "python3 is $PYV; Hermes $HERMES_COMMIT needs 3.11-3.13" ;; esac
+ARCH=$(uname -m)
+case $ARCH in
+  x86_64) PY_SHA256=$PY_SHA256_x86_64 ;;
+  aarch64) PY_SHA256=$PY_SHA256_aarch64 ;;
+  *) die "no pinned Python build for $ARCH" ;;
+esac
+PY_URL=https://github.com/astral-sh/python-build-standalone/releases/download/$PBS_TAG/cpython-$PY_FULL+$PBS_TAG-$ARCH-unknown-linux-gnu-install_only_stripped.tar.gz
+PYV="$PY_FULL (pinned build $PBS_TAG, bundled in the release)"
 
 account_ok() {  # the account exists and has no group, shell, password or sudo
   id "$ACCT" >/dev/null 2>&1 || return 1
@@ -188,7 +199,6 @@ preflight() {
   # Port $WEB_PORT of tailscale serve is ours alone; never overwrite someone else's config.
   local other; other=$(serve_check) || die "cannot read tailscale serve status"
   [ -z "$other" ] || die "tailscale serve port $WEB_PORT holds something else: $other"
-  "$PY" -I -c 'import ensurepip, venv' 2>/dev/null || die "python3 venv support missing (apt install python3-venv)"
   local avail; avail=$(df -BG --output=avail /var/lib | tail -n1 | tr -dc 0-9)
   [ "$avail" -ge 8 ] || die "less than 8 GiB free on /var/lib"
   echo "preflight OK"
@@ -420,7 +430,10 @@ if [ ! -x "$RELEASE/venv/bin/hermes" ]; then
       git init -q src && git -C src fetch -q --depth 1 "$1" "$2" && git -C src -c advice.detachedHead=false checkout -q FETCH_HEAD
       [ "$(git -C src rev-parse HEAD)" = "$2" ] || { echo "commit mismatch"; exit 1; }
       rm -rf src/.git
-      "$3" -m venv venv
+      curl -fsSL --max-time 300 -o python.tgz "$3"
+      echo "$8  python.tgz" | sha256sum -c --quiet
+      tar -xzf python.tgz --no-same-owner && rm python.tgz
+      python/bin/python3 -I -m venv venv
       venv/bin/pip install -q --no-deps --require-hashes -r hermes.txt -r piper.txt -r build.txt
       venv/bin/pip install -q --no-deps --no-build-isolation -e src
       venv/bin/pip check
@@ -429,7 +442,7 @@ if [ ! -x "$RELEASE/venv/bin/hermes" ]; then
       tar -xzf voices/voice.tgz -C voices sv-se-nst-medium.onnx sv-se-nst-medium.onnx.json MODEL_CARD
       rm voices/voice.tgz
       printf "%s  voices/sv-se-nst-medium.onnx\n%s  voices/sv-se-nst-medium.onnx.json\n" "$6" "$7" | sha256sum -c --quiet
-    ' "$RELEASE" "$HERMES_REPO" "$HERMES_COMMIT" "$PY" "$VOICE_URL" "$VOICE_TGZ_SHA256" "$VOICE_ONNX_SHA256" "$VOICE_JSON_SHA256" \
+    ' "$RELEASE" "$HERMES_REPO" "$HERMES_COMMIT" "$PY_URL" "$VOICE_URL" "$VOICE_TGZ_SHA256" "$VOICE_ONNX_SHA256" "$VOICE_JSON_SHA256" "$PY_SHA256" \
     || { rm -rf "$RELEASE"; die "build failed"; }
   : > "$MARKER"   # root-owned, in root-only $OPT, outside the tree the build account wrote
 fi
