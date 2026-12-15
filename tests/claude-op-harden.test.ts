@@ -254,7 +254,9 @@ describe("claude-op project-rc.sh", () => {
       expect(line).toContain("FLOOR=8G");
     }
     // Without a working queue route (m5-jobd, policy entry, installed command) dronelab keeps 32G.
-    expect(p).toContain('! queue_route claude-dronelab /usr/local/lib/m5-jobs/bin/dronelab-eval');
+    expect(p).toContain('! queue_route dronelab claude-dronelab /usr/local/lib/m5-jobs/bin/dronelab-eval');
+    // The route check runs only after the unit and its guard are stopped.
+    expect(p.indexOf('! queue_route dronelab')).toBeGreaterThan(p.indexOf('disable_all || { echo "ABORT: could not stop $UNIT"; exit 1; }\nsudo rm -f "$APPLIED"'));
     expect(p).toContain("MEM_HIGH=30G MEM_MAX=32G SHM=4G FLOOR=16G");
     // Run the guard's own process-scan pattern against cgroup lines.
     const guard = block("GRD");

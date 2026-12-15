@@ -773,7 +773,7 @@ lift_hold() {  # $1 minutes (decimal): mark the lift for m5-jobd and hold the jo
   : >"$LIFT_MARKER" || die "could not write the lift marker $LIFT_MARKER"
   queue_installed || { rm -f "$LIFT_HOLD"; return 0; }
   [ -S "$JOBD_SOCK" ] || die "the M5 job queue is installed but m5-jobd is not listening; refusing to lift while jobs could start"
-  read -r id n < <(jobd_hold $(( $1 * 60 + 600 )) || echo "")
+  read -r id n < <(jobd_hold $(( $1 * 60 + 600 )) || echo "") || true
   [ -n "${id:-}" ] || exit 1
   # Keep ids an earlier restore could not get confirmed released; they are retried at restore.
   if ! { printf '%s\n' "$id"; valid_ids; } | write_ids; then
@@ -787,7 +787,8 @@ lift_renew() {  # restore (and its retries): keep the queue held until the caps 
   local id n
   [ -n "$(valid_ids)" ] || return 0
   [ -S "$JOBD_SOCK" ] || { warn "m5-jobd is not listening; the lift's hold could not be renewed (the lift marker still holds the queue)"; return 0; }
-  read -r id n < <(jobd_hold 900 2>/dev/null || echo "")
+  # A refused or failed renewal must not end the restore: the marker keeps the queue closed.
+  read -r id n < <(jobd_hold 900 2>/dev/null || echo "") || true
   if [ -n "${id:-}" ]; then
     # The new hold is recorded before any old one is released; old ones stay until confirmed.
     { printf '%s\n' "$id"; valid_ids; } | write_ids || { warn "could not record the renewed hold"; return 0; }
@@ -902,6 +903,7 @@ verify_restored() {  # every login slice: no lift drop-in, runtime overrides and
   want=$(to_bytes "$MEM_MAX")
   while read -r uid name; do
     [ ! -e "$RUN_DIR/user-$uid.slice.d/$LIFT" ] || { warn "user-$uid.slice still has the lift drop-in"; bad=1; }
+    [ -s "$UNIT_DIR/user-$uid.slice.d/$DROPIN" ] || { warn "user-$uid.slice has no guard drop-in"; bad=1; }
     ctl=$P/run/systemd/system.control/user-$uid.slice.d
     for k in MemoryHigh:$MEM_HIGH MemoryMax:$MEM_MAX MemorySwapMax:0; do
       v=${k#*:}; k=${k%%:*}
@@ -913,8 +915,11 @@ verify_restored() {  # every login slice: no lift drop-in, runtime overrides and
       [ "$got" = "$v" ] || { warn "user-$uid.slice runtime $k is $got, not the cap $v"; bad=1; }
     done
     if systemctl is-active --quiet "user-$uid.slice"; then
-      got=$(cat "$(slice_dir "$uid")/memory.max" 2>/dev/null || echo missing)
-      [ "$got" = "$want" ] || { warn "user-$uid.slice memory.max is $got, want $want"; bad=1; }
+      for k in memory.max:$want memory.high:$(to_bytes "$MEM_HIGH") memory.swap.max:0; do
+        v=${k#*:}; k=${k%%:*}
+        got=$(cat "$(slice_dir "$uid")/$k" 2>/dev/null || echo missing)
+        [ "$got" = "$v" ] || { warn "user-$uid.slice $k is $got, want $v"; bad=1; }
+      done
     fi
   done <"$ETC/accounts"
   [ "$bad" = 0 ]

@@ -69,20 +69,16 @@ sudo -n true || { echo "ABORT: passwordless sudo is required for the checks"; ex
 # INFER-604: the small interactive cap only applies once heavy runs have somewhere to go: m5-jobd
 # running, the project's account in its policy, and the project's queued command installed
 # (root-owned, executable). Until then the unit keeps its pre-queue caps.
-queue_route() {  # $1 account, $2 command path
+queue_route() {  # $1 policy key (= cgroup name the guard spares), $2 account, $3 command path
   systemctl is-active --quiet m5-jobd.service || return 1
-  sudo test -x "$2" && [ "$(sudo stat -c %u "$2")" = 0 ] || return 1
+  sudo test -x "$3" && [ "$(sudo stat -c %u "$3")" = 0 ] || return 1
   # The running daemon must know the account (its uid map and socket access are read at start).
-  sudo -u "$1" /usr/local/bin/m5-job queue >/dev/null 2>&1 || return 1
+  sudo -u "$2" /usr/local/bin/m5-job queue >/dev/null 2>&1 || return 1
   sudo /usr/bin/python3 -I -c 'import json, sys
-pol = json.load(open("/etc/m5-jobs/policy.json"))
-sys.exit(0 if any(p.get("account") == sys.argv[1] and any(c.get("exe") == sys.argv[2] for c in p.get("commands", {}).values())
-                  for p in pol.get("projects", {}).values()) else 1)' "$1" "$2" 2>/dev/null
+key, acct, exe = sys.argv[1:4]
+p = json.load(open("/etc/m5-jobs/policy.json")).get("projects", {}).get(key) or {}
+sys.exit(0 if p.get("account") == acct and any(c.get("exe") == exe for c in p.get("commands", {}).values()) else 1)' "$1" "$2" "$3" 2>/dev/null
 }
-if [ "$NAME" = dronelab ] && [ "$ACTION" != remove ] && ! queue_route claude-dronelab /usr/local/lib/m5-jobs/bin/dronelab-eval; then
-  echo "WARNING: dronelab has no working M5 job-queue route yet (m5-jobd, policy, dronelab-eval); keeping the pre-queue caps (32G)"
-  MEM_HIGH=30G MEM_MAX=32G SHM=4G FLOOR=16G
-fi
 
 disable_all() {  # stop and disable both units; succeed only when both are verified inactive
   local u
@@ -169,6 +165,12 @@ if systemctl is-active --quiet "$UNIT" || systemctl is-active --quiet "$GUARD"; 
 fi
 disable_all || { echo "ABORT: could not stop $UNIT"; exit 1; }
 sudo rm -f "$APPLIED"
+
+# Only now, with the unit and its guard stopped (the guard would kill the check's own process).
+if [ "$NAME" = dronelab ] && ! queue_route dronelab claude-dronelab /usr/local/lib/m5-jobs/bin/dronelab-eval; then
+  echo "WARNING: dronelab has no working M5 job-queue route yet (m5-jobd, policy, dronelab-eval); keeping the pre-queue caps (32G)"
+  MEM_HIGH=30G MEM_MAX=32G SHM=4G FLOOR=16G
+fi
 
 echo "== 0. Account"
 id "$ACCT" >/dev/null 2>&1 || { echo "ABORT: account $ACCT missing; create it as in the runbook"; exit 1; }
@@ -462,6 +464,7 @@ import os, re, signal, subprocess, sys
 uid, project, allowed = sys.argv[1], sys.argv[2], tuple(sys.argv[3:])
 job = re.compile(r"0::/m5jobs\.slice/m5jobs-" + project + r"\.slice/m5job-" + project
                  + r"-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.service")
+isolated = {}
 for name in os.listdir("/proc"):
     if not name.isdigit(): continue
     try:
@@ -477,9 +480,11 @@ for name in os.listdir("/proc"):
             # INFER-604: its own queued job, run by m5-jobd, spared only when the job unit has its
             # own PID namespace (an older daemon's job could reach this session through /proc).
             unit = cg.rsplit("/", 1)[1]
-            r = subprocess.run(["systemctl", "show", "-p", "PrivatePIDs", "--value", "--", unit],
-                               capture_output=True, text=True, timeout=10)
-            if r.returncode == 0 and r.stdout.strip() == "yes": continue
+            if unit not in isolated:  # once per unit and scan, not per process
+                r = subprocess.run(["systemctl", "show", "-p", "PrivatePIDs", "--value", "--", unit],
+                                   capture_output=True, text=True, timeout=10)
+                isolated[unit] = r.returncode == 0 and r.stdout.strip() == "yes"
+            if isolated[unit]: continue
         signal.pidfd_send_signal(fd, signal.SIGKILL)
         print(f"killed pid {name} of uid {uid} outside its unit", flush=True)
     except (OSError, ProcessLookupError):

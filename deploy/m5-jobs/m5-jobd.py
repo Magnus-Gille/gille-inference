@@ -311,7 +311,8 @@ class Host:
         self.setfacl = args.setfacl
         self.journalctl = args.journalctl
         self.gateway_leases = args.gateway_leases
-        self.lift_marker = args.lift_marker
+        # A --root test run reads the marker below its fake root unless told otherwise.
+        self.lift_marker = args.lift_marker if args.lift_marker is not None else args.root + CANONICAL_LIFT_MARKER
         self.trusted_uid = args.trusted_uid
 
     def p(self, path):
@@ -1490,7 +1491,7 @@ def build_parser():
     ap.add_argument("--run-dir", default="/run/m5-jobs")
     # Fixed in production (only a --root test run may point them elsewhere).
     ap.add_argument("--gateway-leases", default=CANONICAL_GATEWAY_LEASES, help=argparse.SUPPRESS)
-    ap.add_argument("--lift-marker", default=CANONICAL_LIFT_MARKER, help=argparse.SUPPRESS)
+    ap.add_argument("--lift-marker", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--tick", type=float, default=5.0)
     ap.add_argument("--check-policy", action="store_true", help="validate the policy and exit")
     ap.add_argument("--check-paths", action="store_true",
@@ -1518,7 +1519,7 @@ def main():
     if args.decide:
         decide_cli(args.decide)
         return 0
-    if not args.root and (args.gateway_leases != CANONICAL_GATEWAY_LEASES or args.lift_marker != CANONICAL_LIFT_MARKER):
+    if not args.root and (args.gateway_leases != CANONICAL_GATEWAY_LEASES or args.lift_marker not in (None, CANONICAL_LIFT_MARKER)):
         # The gateway always writes its start fence to the canonical path and the host guard its
         # lift marker: a daemon reading anywhere else would see "no cold start" / "no lift".
         print("m5-jobd: --gateway-leases and --lift-marker must be %s and %s (test runs use --root)"

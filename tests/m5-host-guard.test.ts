@@ -577,6 +577,28 @@ while True:
     }
   });
 
+  it("restore puts the cap back even when m5-jobd refuses the renewed hold", async () => {
+    expect(run("apply").status).toBe(0);
+    let jobd = await fakeJobd("ok");
+    try {
+      expect(run("lift", "30").status).toBe(0);
+    } finally {
+      jobd.stop();
+    }
+    rmSync(join(dir, "jobd.sock"), { force: true }); rmSync(join(dir, "jobd.sock.ready"), { force: true });
+    jobd = await fakeJobd("refuse");
+    try {
+      env.PATH = env.PATH.replace(/^[^:]*:/, `${join(dir, "bin")}:`);
+      const r = run("restore");
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stderr).toContain("could not renew");
+      expect(readFileSync(join(env.CG, "user.slice/user-1000.slice/memory.max"), "utf8").trim()).toBe(String(16 * 2 ** 30));
+      expect(existsSync(join(dir, "run/m5-host-guard-lift.active"))).toBe(false);
+    } finally {
+      jobd.stop();
+    }
+  });
+
   it("a lift whose restore did not finish (marker left) blocks a new lift until restore", async () => {
     expect(run("apply").status).toBe(0);
     const jobd = await fakeJobd("ok");
