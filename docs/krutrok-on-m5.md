@@ -152,8 +152,16 @@ gateway and the model backend.
 From a checkout of an accepted commit on the M5, with no process running as `krutrok`:
 
 ```sh
+sudo bash deploy/krutrok-egress/install.sh preflight
 sudo bash deploy/krutrok-egress/install.sh install
 ```
+
+`preflight` checks the account, scheduler allow files and active deny-file destinations, Tailscale
+ACL tooling, and host routes. It validates the generated rules alone and in the prospective host
+nftables configuration. It reads the live inputs and leaves the current policy
+and admission marker in place. `install` runs these checks before its first write and repeats
+them under the launcher lock. The installer applies the LocalAPI ACL before it writes firewall or
+scheduler files. The admission marker opens after the live checks pass.
 
 It refuses to run while processes run as `krutrok`, or if `krutrok` has an extra group, a sudo
 rule, a crontab or linger. It checks the generated rules with `nft -c` before loading them, records the live listing,
