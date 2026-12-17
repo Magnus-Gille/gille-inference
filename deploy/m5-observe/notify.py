@@ -46,6 +46,7 @@ STALE_KEY = "observer-stale"
 REINSTALL_MARKER = "reinstalled"  # see install.sh
 PREFIX = "M5[observe]"
 MORE_LINE = "…and %d more, sent next run (host_snapshot view=alerts)"
+DROPPED_LINE = "…%d more critical alert(s) over the queue limit were not kept (host_snapshot view=alerts)"
 SEND_ERRORS = (OSError, urllib.error.URLError, http.client.HTTPException, ValueError)
 
 
@@ -194,7 +195,9 @@ def plan(alerts, gen, state, host="", reinstalled=False):
     for key in sorted(pending):
         if key not in sent and key not in seen:
             seen.add(key)
-            events.append(("CRITICAL: " + clean(pending[key]) + (" (cleared since)" if key not in active else ""), key, True))
+            # Only a complete snapshot can say it cleared; a truncated one may just omit it.
+            gone = key not in active and not truncated
+            events.append(("CRITICAL: " + clean(pending[key]) + (" (cleared since)" if gone else ""), key, True))
     # New criticals go first; clears that do not fit stay in the state as pending, and the state
     # bound below never drops a pending clear before a hard cap (INFER-624).
     for k in sorted(sent):
@@ -213,7 +216,7 @@ def plan(alerts, gen, state, host="", reinstalled=False):
     for line, key, is_raise in events:
         size = len(line.encode()) + 1
         left = len(events) - taken - 1  # events after this one, if it is taken
-        reserve = len((MORE_LINE % left).encode()) + 1 if left > 0 else 0
+        reserve = len((MORE_LINE % left).encode()) + len((DROPPED_LINE % left).encode()) + 2 if left > 0 else 0
         if len(lines) >= MAX_LINES or used + size + reserve > MAX_TEXT:
             break
         lines.append(line)
@@ -221,15 +224,23 @@ def plan(alerts, gen, state, host="", reinstalled=False):
         taken += 1
         if is_raise:
             pending.pop(key, None)
-            if key in active:  # one that cleared before delivery needs no "cleared" later
+            if key in active or truncated:  # only one known to be cleared needs no "cleared" later
                 sent[key] = gen
         else:
             del sent[key]
-    for line, key, is_raise in events[taken:]:
-        if is_raise:
-            pending[key] = line[len("CRITICAL: "):].replace(" (cleared since)", "")
-    if taken < len(events):
-        lines.append(MORE_LINE % (len(events) - taken))
+    # Older deferred alerts keep their place ahead of new arrivals; past the bound the newest are
+    # dropped, and that loss is said in the message, apart from the retry count.
+    new_pending = [(key, line[len("CRITICAL: "):]) for line, key, is_raise in events[taken:]
+                   if is_raise and key not in pending]
+    room = max(0, MAX_SENT_KEYS - len(pending))
+    for key, text in new_pending[:room]:
+        pending[key] = text
+    dropped = len(new_pending) - min(len(new_pending), room)
+    deferred = len(events) - taken - dropped
+    if deferred > 0:
+        lines.append(MORE_LINE % deferred)
+    if dropped > 0:
+        lines.append(DROPPED_LINE % dropped)
     # Bound the state. Without a truncated list every inactive key is a pending clear, so only a
     # hard cap may drop one; with a truncated list nothing is cleared and old keys go first.
     cap = MAX_SENT_KEYS if truncated else 2 * MAX_SENT_KEYS
@@ -237,8 +248,6 @@ def plan(alerts, gen, state, host="", reinstalled=False):
         gone = sorted((v, k) for k, v in sent.items() if k not in active)
         for _, k in gone[: len(sent) - cap]:
             del sent[k]
-    if len(pending) > MAX_SENT_KEYS:  # bound: keep the alphabetically first (stable across runs)
-        pending = {k: pending[k] for k in sorted(pending)[:MAX_SENT_KEYS]}
     return lines, {"sent": sent, "pending": pending}
 
 

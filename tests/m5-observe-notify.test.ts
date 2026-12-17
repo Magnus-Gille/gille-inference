@@ -253,6 +253,34 @@ describe("m5-observe notifier", () => {
     expect(received).toHaveLength(2);
   });
 
+  it("a truncated snapshot never marks a deferred critical as cleared (Codex #641)", async () => {
+    const many = Array.from({ length: 12 }, (_, i) => ({ key: `c${String(i).padStart(2, "0")}`, kind: "exposed_listener", severity: "critical", text: `crit ${i}` }));
+    snapshot("2026-12-14T22:59:00Z", many);
+    await run();
+    snapshot("2026-12-14T22:59:30Z", [{ key: "alerts-truncated", kind: "observer", severity: "warning", text: "x" }]);
+    await run();
+    const text = received[1].body.text as string;
+    expect(text).toContain("CRITICAL: crit 11");
+    expect(text).not.toContain("cleared since");
+    const st = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+    expect(Object.keys(st.sent)).toContain("c11"); // remembered, so a later complete snapshot clears it once
+  });
+
+  it("keeps older deferred alerts ahead of new ones at the queue bound and says what was dropped (Codex #641)", async () => {
+    const burst = (p: string) => Array.from({ length: 1200 }, (_, i) => ({ key: `${p}${String(i).padStart(4, "0")}`, kind: "exposed_listener", severity: "critical", text: `${p} ${i}` }));
+    snapshot("2026-12-14T22:59:00Z", burst("a"));
+    await run();
+    snapshot("2026-12-14T22:59:30Z", burst("b"));
+    await run();
+    const st = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+    const keys = Object.keys(st.pending);
+    expect(keys.length).toBe(2000);
+    expect(keys.filter((k) => k.startsWith("a")).length).toBe(1200 - 9); // every older deferred one kept
+    const text = received[1].body.text as string;
+    expect(text).toMatch(/…\d+ more critical alert\(s\) over the queue limit were not kept/);
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(3000);
+  });
+
   it("refuses to run without a usable credential", async () => {
     snapshot("2026-12-14T22:59:00Z", [LISTENER]);
     writeFileSync(join(cred, "ratatoskr"), "RATATOSKR_SEND_API_KEY=\n");
