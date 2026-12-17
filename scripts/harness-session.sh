@@ -406,6 +406,12 @@ cmd_start(){
     # The served context window from the model's spec, so pi compacts before the server refuses.
     [ -f "$spec" ] && ctx="$(sed -n 's/^ctx:[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p' "$spec" | head -n 1)"
     [ -n "$ctx" ] || die "no deploy/specs/$model.yaml with a ctx: line; pass --context <served window>"
+    # llama-server splits -c across its -np slots; one request only ever gets one slot's share.
+    local np; np="$(sed -n 's/^np:[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p' "$spec" | head -n 1)"
+    if [ -n "$np" ]; then
+      positive_int np "$np"
+      ctx=$(( ctx / np ))
+    fi
   fi
   positive_int --context "$ctx"
   # Output budget defaults to a quarter of the window (at most 32768); a larger explicit budget

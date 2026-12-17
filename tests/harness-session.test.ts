@@ -418,6 +418,10 @@ describe("scripts/harness-session.sh", () => {
     expect(unknown.stderr).toContain("--context");
     const explicit = run(["start", "--model", "no-such-model", "--context", "8192", "--prompt", "hello"]);
     expect(explicit.status, explicit.stderr).toBe(0);
+    // A multi-slot server gives each request one slot's share of -c (INFER-627: 147456 / 4).
+    const swarm = run(["start", "--model", "qwen4-35b-a3b-q8-swarm", "--prompt", "hello"]);
+    expect(swarm.status, swarm.stderr).toBe(0);
+    expect(metaOf(sessionOf(swarm)).context).toBe(36864);
   });
 
   it("allocates run ids above every recorded and retained run", () => {
