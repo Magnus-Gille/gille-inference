@@ -12,6 +12,7 @@
       "Bash(~/llama.cpp-cpu/bin/*)", "Bash(/home/claude-dronelab/llama.cpp-cpu/bin/*)",
       "Bash(curl --unix-socket *)",
       "Bash(hf *)", "Bash(huggingface-cli *)",
+      "Bash(m5-job *)", "Bash(/usr/local/bin/m5-job *)",
       "Bash(ls *)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(grep *)", "Bash(rg *)",
       "Bash(find *)", "Bash(wc *)", "Bash(sort *)", "Bash(uniq *)", "Bash(cut *)", "Bash(tr *)",
       "Bash(diff *)", "Bash(jq *)", "Bash(sed *)", "Bash(awk *)", "Bash(column *)",

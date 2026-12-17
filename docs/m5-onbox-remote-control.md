@@ -131,7 +131,7 @@ outranks the file source and this mechanism must be re-checked.
 
 **drone-lab** (`projects/dronelab.json`): no prompt for edits under `~/work/`, reads in the home
 and the private `/tmp`, `git`, `python3`/`pytest`/`pip`/`uv`, `bash`/`sh`/`./script`, `nohup`,
-`timeout`, `llama-server` from `~/llama.cpp-cpu/bin`, `curl --unix-socket` (use `http://eval/...`
+`timeout`, `m5-job` (the job queue, INFER-604, for heavy runs), `llama-server` from `~/llama.cpp-cpu/bin`, `curl --unix-socket` (use `http://eval/...`
 as URL: the host rule denies `curl *localhost*`), `hf`, and common read/file/process commands
 (`ls`, `cat`, `tail`, `free`, `pgrep -f -- …`, `ss`, `find`, `wc`, `gzip`, `sha256sum`, `mkdir`, `cp`,
 `mv`, `rm`, `kill` and so on). Denied: push to `main` (`git push * main`, `*:main`,
