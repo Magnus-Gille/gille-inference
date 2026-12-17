@@ -60,6 +60,12 @@ ETC=/etc/claude-op/projects/$NAME
 TABLE=claude_rc_$NAME
 SOCK=/run/$UNIT/tmux.sock
 APPLIED=$ETC/applied.sha256
+# Optional per-project permission allowlist (INFER-621): a reviewed file in this repository,
+# installed root-owned and bind-mounted read-only over /etc/claude-code/managed-settings.d inside
+# THIS unit only. The host-wide managed settings and every other unit stay unchanged.
+PERMS_REL=deploy/claude-op/projects/$NAME.json
+DROPIN_DIR=$ETC/managed-settings.d
+DROPIN=$DROPIN_DIR/50-project.json
 GATEWAY_PORT=${GATEWAY_PORT:-8080}
 BACKEND_PORT=${BACKEND_PORT:-8091}
 BLOCKED_V4='10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255'
@@ -141,7 +147,11 @@ if [ "$ACTION" = login ]; then
   # the unit was disabled) and refuse a binary other than the one add accepted.
   sudo "$ETC/check-egress.sh" login || { echo "ABORT: egress policy or accepted binary check failed"; exit 1; }
   echo "logging in as $ACCT; afterwards start the server again with the unchanged accepted build:"
-  echo "  ACCEPT_CLAUDE_SHA256=$(sudo cat "$ETC/claude.sha256") bash $0 add $NAME"
+  if sudo test -e "$ETC/permissions.sha256"; then
+    echo "  ACCEPT_UNPROMPTED_PUSH=$(sudo cat "$ETC/push-accepted" 2>/dev/null) ACCEPT_CLAUDE_SHA256=$(sudo cat "$ETC/claude.sha256") bash $0 add $NAME"
+  else
+    echo "  ACCEPT_CLAUDE_SHA256=$(sudo cat "$ETC/claude.sha256") bash $0 add $NAME"
+  fi
   # Not exec: this shell keeps the project lock until the login unit has exited.
   sudo systemd-run --pty --wait --collect --quiet --unit="$UNIT-login" \
     --uid="$ACCT" --gid="$ACCT" -E TERM=xterm-256color -E HOME="$HOME_DIR" --working-directory="$HOME_DIR" \
@@ -173,6 +183,13 @@ if [ "$ACTION" = remove ]; then
   echo "   sudo rm -rf $ETC && sudo systemctl daemon-reload && sudo userdel -r $ACCT"
   exit 0
 fi
+
+# No root write below (including the abort trap) may follow a symlink planted at these paths.
+for f in /etc/claude-op /etc/claude-op/projects "$ETC" "$APPLIED" "$DROPIN_DIR" "$DROPIN" "$ETC/permissions.sha256" \
+  "$ETC/push-accepted" "$ETC/check-view.sh" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/guard.sh" "$ETC/egress.nft" \
+  "$ETC/claude" "$ETC/claude.sha256"; do
+  ! sudo test -L "$f" || { echo "ABORT: $f is a symlink"; exit 1; }
+done
 
 # From the first host change until verification passes, any abort leaves the units stopped and
 # disabled and the verification record removed. add always (re)starts from stopped: the checks
@@ -221,6 +238,66 @@ echo "== 1. Managed settings and OS boundary (same contract as harden.sh)"
 MS=/etc/claude-code/managed-settings.json
 RC=/etc/claude-op/rc-settings.json
 sudo install -d -o root -g root -m 0755 "$ETC"
+# The allowlist is read from the checkout's committed HEAD (the reviewed revision, resolved once),
+# never from uncommitted bytes; a working copy that differs, or any non-regular file at its path,
+# aborts, and so does any git error (it is never read as "no allowlist").
+REPO_TOP=$(git -C "$(dirname "$(readlink -f "$0")")" rev-parse --show-toplevel 2>/dev/null) \
+  || { echo "ABORT: run project-rc.sh from a git checkout of gille-inference"; exit 1; }
+HEAD_SHA=$(git -C "$REPO_TOP" rev-parse --verify HEAD^{commit}) || { echo "ABORT: cannot resolve HEAD"; exit 1; }
+PERMS_SRC=$REPO_TOP/$PERMS_REL
+tracked=$(git -C "$REPO_TOP" ls-tree --name-only "$HEAD_SHA" -- "$PERMS_REL") \
+  || { echo "ABORT: cannot read $PERMS_REL from $HEAD_SHA"; exit 1; }
+if [ -n "$tracked" ]; then
+  flags=$(git -C "$REPO_TOP" ls-files -v -- "$PERMS_REL") || { echo "ABORT: git ls-files failed"; exit 1; }
+  [ -f "$PERMS_SRC" ] && [ ! -L "$PERMS_SRC" ] && git -C "$REPO_TOP" diff --quiet "$HEAD_SHA" -- "$PERMS_REL" \
+    && ! printf '%s\n' "$flags" | grep -qE '^[a-zS] ' \
+    || { echo "ABORT: $PERMS_REL differs from $HEAD_SHA (or is marked assume-unchanged/skip-worktree)"; exit 1; }
+  # Any allowlist lets sessions run git and shells without a prompt, so they can push anything the
+  # project's deploy key allows, including main where the repository does not protect it. The
+  # owner accepts that per repository, bound to the push URL git would actually use (INFER-621).
+  # Every push URL of origin (git pushes to all of them), read as the account so its own git
+  # config applies; URLs are never printed (an https URL may embed a token).
+  push_urls=$(sudo -u "$ACCT" git -C "$FOLDER" remote get-url --push --all origin 2>/dev/null) \
+    || { echo "ABORT: cannot read the push URLs of origin in $FOLDER"; exit 1; }
+  set +e; rewrites=$(sudo -u "$ACCT" git -C "$FOLDER" config --get-regexp '^url\..*\.(pushinsteadof|insteadof)$' 2>/dev/null); rc=$?; set -e
+  case $rc in 0) echo "ABORT: $FOLDER has url.*.insteadOf rewrites; remove them"; exit 1 ;; 1) ;; *) echo "ABORT: git config query failed (rc=$rc)"; exit 1 ;; esac
+  slug=""
+  while read -r u; do
+    [ -n "$u" ] || continue
+    s1=$(printf '%s\n' "$u" | sed -nE 's#^(git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$#\2#p' | sed -E 's#\.git$##')
+    [[ $s1 =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "ABORT: a push URL of origin in $FOLDER is not a GitHub ssh URL"; exit 1; }
+    [ -z "$slug" ] || [ "$slug" = "$s1" ] || { echo "ABORT: origin in $FOLDER pushes to more than one repository"; exit 1; }
+    slug=$s1
+  done <<<"$push_urls"
+  [ -n "$slug" ] || { echo "ABORT: origin in $FOLDER has no push URL"; exit 1; }
+  [ "${ACCEPT_UNPROMPTED_PUSH:-}" = "$slug" ] \
+    || { echo "ABORT: sessions will push to $slug without a prompt (main too, unless a ruleset protects it). If accepted, set ACCEPT_UNPROMPTED_PUSH=$slug"; exit 1; }
+  # Never touch an existing host directory (check-policy.sh judges it as found); only create it.
+  if ! sudo test -e /etc/claude-code/managed-settings.d && ! sudo test -L /etc/claude-code/managed-settings.d; then
+    sudo install -d -o root -g root -m 0755 /etc/claude-code/managed-settings.d
+  fi
+  tmp_src=$(mktemp)
+  git -C "$REPO_TOP" show "$HEAD_SHA:$PERMS_REL" > "$tmp_src" || { rm -f "$tmp_src"; echo "ABORT: cannot read $PERMS_REL"; exit 1; }
+  src_sha=$(sha256sum "$tmp_src" | cut -d' ' -f1)
+  sudo rm -f "$ETC/permissions.sha256"
+  sudo install -d -o root -g root -m 0755 "$DROPIN_DIR" \
+    || { rm -f "$tmp_src"; echo "ABORT: cannot create $DROPIN_DIR"; exit 1; }
+  sudo install -o root -g root -m 0644 "$tmp_src" "$DROPIN.new" \
+    || { rm -f "$tmp_src"; echo "ABORT: cannot copy $PERMS_REL"; exit 1; }
+  rm -f "$tmp_src"
+  sudo mv -f "$DROPIN.new" "$DROPIN" || { echo "ABORT: cannot install $DROPIN"; exit 1; }
+  [ "$(sudo sha256sum "$DROPIN" | cut -d' ' -f1)" = "$src_sha" ] \
+    || { echo "ABORT: installed allowlist differs from $HEAD_SHA:$PERMS_REL"; exit 1; }
+  echo "$src_sha" | sudo tee "$ETC/permissions.sha256" >/dev/null
+  echo "$slug" | sudo tee "$ETC/push-accepted" >/dev/null
+  sudo chmod 0644 "$ETC/permissions.sha256" "$ETC/push-accepted"
+  echo "project permission allowlist: $HEAD_SHA:$PERMS_REL ($src_sha); unprompted push accepted for $slug"
+elif [ -e "$PERMS_SRC" ] || [ -L "$PERMS_SRC" ]; then
+  echo "ABORT: $PERMS_REL exists but is not committed at $HEAD_SHA"; exit 1
+else
+  sudo rm -rf "$DROPIN_DIR"; sudo rm -f "$ETC/permissions.sha256" "$ETC/push-accepted" "$ETC/check-view.sh"
+  echo "no project permission allowlist: every edit and non-read-only command prompts"
+fi
 # Also run by the unit before EVERY start (check-egress.sh), so a reboot or restart never runs
 # the server once the host policy has drifted.
 sudo tee "$ETC/check-policy.sh" >/dev/null <<'POLICY'
@@ -261,6 +338,44 @@ r = json.load(open(sys.argv[2])).get("permissions")
 ok = ok and isinstance(r, dict) and r.get("defaultMode") == "default" and r.get("disableAutoMode") == "disable"
 sys.exit(0 if ok else 1)
 PY
+# INFER-621: the project's own allowlist, bind-mounted over managed-settings.d in its unit only.
+# Exactly the file and digest add installed, root-owned, and only allow/ask/deny rule lists.
+pe=$(dirname "$0")  # invoked by absolute path; symlinks on it are refused below, not followed
+pd=$pe/managed-settings.d
+if test -e "$pe/permissions.sha256"; then
+  test -d "$pd" && test ! -L "$pd" && test "$(ls -A "$pd")" = 50-project.json \
+    || fail "$pd must hold exactly 50-project.json"
+  for f in "$(dirname "$pe")" "$pe" "$pe/permissions.sha256" "$pd" "$pd/50-project.json"; do
+    test ! -L "$f" || fail "$f is a symlink"
+    test "$(stat -c '%u %g' "$f")" = "0 0" || fail "$f is not owned by root:root"
+    test $(( 0$(stat -c '%a' "$f") & 022 )) = 0 || fail "$f is group- or other-writable"
+  done
+  test "$(sha256sum "$pd/50-project.json" | cut -d' ' -f1)" = "$(cat "$pe/permissions.sha256")" \
+    || fail "project allowlist differs from the digest add installed"
+  python3 -I - "$pd/50-project.json" <<'PY' || fail "project allowlist breaks the INFER-621 contract"
+import json, re, sys
+s = json.load(open(sys.argv[1]))
+ok = isinstance(s, dict) and set(s) == {"permissions"} and isinstance(s["permissions"], dict)
+p = s["permissions"] if ok else {}
+ok = ok and bool(p) and set(p) <= {"allow", "ask", "deny"}
+rules = [r for k in ("allow", "ask", "deny") for r in (p.get(k) or [])] if ok else []
+ok = ok and all(isinstance(p.get(k, []), list) for k in p) and all(type(r) is str for r in rules)
+rule = re.compile(r"^(Bash|Edit|Read)\((.+)\)$")
+ok = ok and all(rule.match(r) for r in rules)
+# No blanket allow, no allow that names a protected path, sudo or loopback; file rules only
+# under the account's own home or its private /tmp. Single-value keys (modes) are refused above:
+# a drop-in must not change defaultMode, disableAutoMode or the managed-only switches.
+bad = ("sudo", "127.", "localhost", "/etc/", "/home/magnus", "/var/lib/", "credentials", ".env", ".key")
+for r in (p.get("allow") or []) if ok else []:
+    tool, arg = rule.match(r).groups()
+    ok = ok and not arg.startswith("*") and not any(b in arg for b in bad)
+    if tool in ("Edit", "Read"):
+        ok = ok and (arg.startswith("~/") or arg.startswith("//tmp/")) and ".." not in arg
+sys.exit(0 if ok else 1)
+PY
+else
+  ! test -e "$pd" || fail "$pd exists without a recorded digest"
+fi
 POLICY
 sudo chown root:root "$ETC/check-policy.sh"; sudo chmod 0755 "$ETC/check-policy.sh"
 sudo "$ETC/check-policy.sh" || { echo "ABORT: host policy check failed; apply harden.sh first"; exit 1; }
@@ -393,6 +508,11 @@ test "\$(sha256sum $ETC/claude | cut -d' ' -f1)" = "\$(cat $ETC/claude.sha256)" 
 test "\$(id -nG $ACCT)" = $ACCT || { echo "$ACCT has extra groups" >&2; exit 1; }
 setpriv --reuid=$UID_N --regid=\$(id -g $ACCT) --clear-groups -- cat /etc/claude-code/managed-settings.json /etc/claude-op/rc-settings.json >/dev/null \
   || { echo "$ACCT cannot read the mandatory settings" >&2; exit 1; }
+# INFER-621: Claude Code in the unit must be able to read the project allowlist (else it is ignored).
+if [ -e $ETC/permissions.sha256 ]; then
+  setpriv --reuid=$UID_N --regid=\$(id -g $ACCT) --clear-groups -- cat $DROPIN >/dev/null \
+    || { echo "$ACCT cannot read its permission allowlist" >&2; exit 1; }
+fi
 if [ -e /run/tailscale ]; then
   getfacl -cp /run/tailscale 2>/dev/null | grep -Eqx "user:($ACCT|$UID_N):---" \
     || { echo "/run/tailscale lacks the ACL that denies $ACCT the tailscaled socket" >&2; exit 1; }
@@ -578,6 +698,30 @@ for u in "$UNIT" "$GUARD"; do
     echo "ABORT: drop-ins in /etc/systemd/system/$u.service.d; review them"; exit 1
   fi
 done
+PERMS_BIND="" START_CHECK=""
+if sudo test -f "$DROPIN"; then
+  # The server process itself runs the view check and then execs tmux, so the check sees exactly
+  # the mount namespace the server and its sessions get.
+  START_CHECK="/bin/sh -c '$ETC/check-view.sh && exec \"\$\$@\"' check-view "
+  # Runs as the account INSIDE the unit's mount namespace before every start (no "+"): the server
+  # starts only if Claude Code there sees exactly the reviewed allowlist on a read-only mount.
+  sudo tee "$ETC/check-view.sh" >/dev/null <<VIEW
+#!/bin/sh
+set -eu
+d=/etc/claude-code/managed-settings.d
+test "\$(ls -A \$d)" = 50-project.json || { echo "unit sees other drop-ins in \$d" >&2; exit 1; }
+want=\$(cat $ETC/permissions.sha256) && got=\$(sha256sum < \$d/50-project.json) && got=\${got%% *} \\
+  || { echo "cannot read the allowlist or its digest" >&2; exit 1; }
+[ \${#want} = 64 ] && [ "\$got" = "\$want" ] || { echo "unit does not see the reviewed allowlist" >&2; exit 1; }
+case ",\$(findmnt -n -o OPTIONS --target \$d)," in *,ro,*) ;; *) echo "\$d is not read-only in the unit" >&2; exit 1 ;; esac
+VIEW
+  sudo chown root:root "$ETC/check-view.sh"; sudo chmod 0755 "$ETC/check-view.sh"
+  PERMS_BIND="# INFER-621: the project's reviewed allowlist, visible to this unit only (read-only).
+BindReadOnlyPaths=$DROPIN_DIR:/etc/claude-code/managed-settings.d
+# No new namespaces: a child cannot mount another policy over it and start Claude Code there.
+RestrictNamespaces=yes
+"
+fi
 sudo tee "$GUARD_FILE" >/dev/null <<GUNIT
 [Unit]
 Description=Memory guard for $UNIT (INFER-591)
@@ -623,7 +767,7 @@ SocketBindDeny=any
 PrivateTmp=yes
 TemporaryFileSystem=/dev/shm:size=$SHM,mode=1777
 InaccessiblePaths=-/run/tailscale
-# cgroup BPF filter, independent of nftables: every local, private and tailnet address (backend,
+${PERMS_BIND}# cgroup BPF filter, independent of nftables: every local, private and tailnet address (backend,
 # gateway, other services) stays refused even while the host firewall is flushed or reloading.
 IPAddressDeny=127.0.0.0/8 10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 ::/0
 IPAddressAllow=127.0.0.53 127.0.0.54
@@ -639,7 +783,7 @@ OOMScoreAdjust=1000
 OOMPolicy=continue
 TasksMax=4096
 TimeoutStopSec=10s
-ExecStart=/usr/bin/tmux -S $SOCK new-session -d -s rc $ETC/claude remote-control --settings /etc/claude-op/rc-settings.json --name m5-$NAME --spawn worktree --capacity $CAPACITY --no-create-session-in-dir --permission-mode default
+ExecStart=${START_CHECK}/usr/bin/tmux -S $SOCK new-session -d -s rc $ETC/claude remote-control --settings /etc/claude-op/rc-settings.json --name m5-$NAME --spawn worktree --capacity $CAPACITY --no-create-session-in-dir --permission-mode default
 ExecStop=/usr/bin/tmux -S $SOCK kill-server
 Restart=always
 RestartSec=30
@@ -648,7 +792,7 @@ WantedBy=multi-user.target
 UNIT
 sudo chown root:root "$UNIT_FILE" "$GUARD_FILE"; sudo chmod 0644 "$UNIT_FILE" "$GUARD_FILE"
 current=$(sudo sha256sum "$ETC/egress.nft" "$ETC/claude.sha256" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/guard.sh" "$UNIT_FILE" "$GUARD_FILE" \
-  "$MS" /etc/claude-op/rc-settings.json)
+  "$MS" /etc/claude-op/rc-settings.json $(sudo test -f "$DROPIN" && echo "$DROPIN $ETC/check-view.sh"))
 sudo systemctl daemon-reload
 for u in "$UNIT" "$GUARD"; do
   dropins=$(systemctl show -p DropInPaths --value "$u")
@@ -697,10 +841,36 @@ done
 # The tmux server is the unit's main process; read it from systemd, never through a root tmux
 # client on the project's socket.
 tmux_pid=$(systemctl show -p MainPID --value "$UNIT")
+tmux_ok=0
 if [ "${tmux_pid:-0}" -gt 0 ] && [ "$(sudo readlink "/proc/$tmux_pid/exe" 2>/dev/null)" = /usr/bin/tmux ] && sudo grep -Eq "^0::/system\.slice/$UNIT\.service\$" "/proc/$tmux_pid/cgroup"; then
+  tmux_ok=1
   [ "$(sudo cat "/proc/$tmux_pid/oom_score_adj")" = 1000 ] || { echo "MISMATCH: tmux oom_score_adj"; fail=1; }
 else
   echo "MISMATCH: the main process of $UNIT is not its tmux server inside the unit"; fail=1
+fi
+# INFER-621: inside the unit's mount namespace Claude Code must see exactly the installed
+# allowlist (or, without one, the host's empty drop-in directory); on the host it stays empty.
+# Only a verified tmux server of this unit: never nsenter into an unverified process.
+if [ "$tmux_ok" = 1 ]; then
+  if sudo test -f "$DROPIN"; then
+    sudo nsenter -t "$tmux_pid" -m -- setpriv --reuid="$UID_N" --regid="$(id -g "$ACCT")" --clear-groups -- \
+      cat /etc/claude-code/managed-settings.d/50-project.json >/dev/null 2>&1 \
+      || { echo "MISMATCH: $ACCT cannot read its allowlist inside $UNIT"; fail=1; }
+    case ",$(sudo nsenter -t "$tmux_pid" -m -- findmnt -n -o OPTIONS --target /etc/claude-code/managed-settings.d 2>/dev/null)," in
+      *,ro,*) ;; *) echo "MISMATCH: the allowlist mount in $UNIT is not read-only"; fail=1 ;;
+    esac
+  fi
+  seen=$(sudo nsenter -t "$tmux_pid" -m -- sh -c 'd=/etc/claude-code/managed-settings.d; test -d "$d" || exit 0; for f in "$d"/* "$d"/.[!.]*; do test -e "$f" && echo "$(basename "$f") $(sha256sum < "$f" | cut -d" " -f1)"; done; exit 0' 2>/dev/null || echo "?")
+  if sudo test -f "$DROPIN"; then
+    want_seen="50-project.json $(sudo cat "$ETC/permissions.sha256")"
+  else
+    want_seen=""
+  fi
+  [ "$seen" = "$want_seen" ] || { echo "MISMATCH: unit sees managed-settings.d '$seen', want '$want_seen'"; fail=1; }
+fi
+if sudo test -e /etc/claude-code/managed-settings.d; then
+  host_d=$(sudo find /etc/claude-code/managed-settings.d -mindepth 1 -maxdepth 1 -print -quit) || host_d="?"
+  [ -z "$host_d" ] || { echo "MISMATCH: host managed-settings.d is not empty or unreadable"; fail=1; }
 fi
 [ "$fail" = 0 ] || { echo "ABORT: verification failed"; exit 1; }
 printf '%s\n' "$current" | sudo tee "$APPLIED" >/dev/null
