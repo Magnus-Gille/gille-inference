@@ -86,7 +86,7 @@ bypass mode: `defaultMode` stays `default` and both modes stay disabled.
   is a symlink, records the digest of that revision, and never changes the mode of an existing host
   drop-in directory. Because any allowlist lets sessions run git and shells unprompted, `add` also
   requires `ACCEPT_UNPROMPTED_PUSH=<owner>/<repo>` matching the push URL the project folder's
-  `origin` actually uses (every push URL must be a GitHub ssh URL of that one repository; no
+  `origin` actually uses (every push URL must be a GitHub ssh URL, or a plain `https://github.com/` URL without userinfo, of that one repository; no
   `insteadOf` rewrites; URLs are never printed): the owner's acceptance that sessions
   can push there without a prompt, `main` included unless a ruleset protects it.
 - `check-policy.sh` (before every start, outside the unit's namespace) additionally requires: the
@@ -139,6 +139,10 @@ as URL: the host rule denies `curl *localhost*`), `hf`, and common read/file/pro
 `~/.local/bin`. Still prompted: bare `git push`, forced, deleting and pruning pushes, `git <options> push`, edits outside
 `~/work`, and every command not on the list (for example general `curl` or `wget`).
 
+Apply for **drone-lab** (owner, needs sudo; restarts `claude-rc-dronelab` and archives its open sessions):
+`ACCEPT_UNPROMPTED_PUSH=Magnus-Gille/drone-lab ACCEPT_CLAUDE_SHA256=$(sudo cat /etc/claude-op/projects/dronelab/claude.sha256) bash deploy/claude-op/project-rc.sh add dronelab`
+from a checkout at the merged commit. Acceptance is in INFER-621.
+
 **Sagascript** (`projects/sagascript.json`, INFER-590): the drone-lab rules without the model-server,
 `curl --unix-socket`, `hf`, `ss` and `m5-job` entries (sagascript has no queue route yet), plus the
 Rust and Node build tools (`cargo`, `rustup`, `rustc`, `~/.cargo/bin/*`, `npm`, `npx`, `node`),
@@ -149,9 +153,11 @@ and running the SoU40 diarization benchmark against the read-only fixture
 rule would be refused by the validator. It additionally denies editing `~/.cargo/config*` and
 `~/.cargo/env`. Same denies and prompts for pushes as drone-lab.
 
-Apply (owner, needs sudo; restarts the unit and archives open sessions):
-`ACCEPT_UNPROMPTED_PUSH=Magnus-Gille/drone-lab ACCEPT_CLAUDE_SHA256=$(sudo cat /etc/claude-op/projects/dronelab/claude.sha256) bash deploy/claude-op/project-rc.sh add dronelab`
-from a checkout at the merged commit. Acceptance is in INFER-621.
+Apply for **sagascript** (owner, needs sudo; restarts `claude-rc-sagascript` and archives its open sessions,
+so ask the project first whether an overnight run is in progress). Its folder clones over plain
+`https://github.com/Magnus-Gille/sagascript.git`, which the push-URL check accepts like an ssh URL:
+`ACCEPT_UNPROMPTED_PUSH=Magnus-Gille/sagascript ACCEPT_CLAUDE_SHA256=$(sudo cat /etc/claude-op/projects/sagascript/claude.sha256) bash deploy/claude-op/project-rc.sh add sagascript`
+from a checkout at the merged commit. Acceptance is in INFER-590.
 
 **Owner preparation (once per project, as the admin user; start no agent session here).**
 Example for `sagascript`; for `dronelab` replace every `sagascript` with `dronelab`:
@@ -165,7 +171,7 @@ sudo -iu claude-sagascript
 #   git clone <the project's repository> ~/work/sagascript
 #   cd ~/work/sagascript && ~/.local/bin/claude auth login   # the owner's claude.ai subscription
 #   exit                     # start NO claude session here; leave no process of the account running
-ACCEPT_CLAUDE_SHA256=<digest that passed the behavioural checks> bash deploy/claude-op/project-rc.sh add sagascript   # from a checkout of the accepted revision
+ACCEPT_UNPROMPTED_PUSH=<owner>/<repo of origin's push URL> ACCEPT_CLAUDE_SHA256=<digest that passed the behavioural checks> bash deploy/claude-op/project-rc.sh add sagascript   # from a checkout of the accepted revision; ACCEPT_UNPROMPTED_PUSH only for a project with a tracked allowlist
 ```
 
 The installer streams the vendor's Claude Code installer into `bash`; the project's INFER ticket

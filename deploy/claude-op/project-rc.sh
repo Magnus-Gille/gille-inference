@@ -264,8 +264,10 @@ if [ -n "$tracked" ]; then
   slug=""
   while read -r u; do
     [ -n "$u" ] || continue
-    s1=$(printf '%s\n' "$u" | sed -nE 's#^(git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$#\2#p' | sed -E 's#\.git$##')
-    [[ $s1 =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "ABORT: a push URL of origin in $FOLDER is not a GitHub ssh URL"; exit 1; }
+    # GitHub ssh, or https without userinfo (INFER-590: sagascript clones over https). Whatever
+    # credential git finds for it (deploy key, helper), the acceptance below names the repository.
+    s1=$(printf '%s\n' "$u" | sed -nE 's#^(git@github\.com:|ssh://git@github\.com/|https://github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$#\2#p' | sed -E 's#\.git$##')
+    [[ $s1 =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "ABORT: a push URL of origin in $FOLDER is not a GitHub ssh or plain https URL"; exit 1; }
     [ -z "$slug" ] || [ "$slug" = "$s1" ] || { echo "ABORT: origin in $FOLDER pushes to more than one repository"; exit 1; }
     slug=$s1
   done <<<"$push_urls"

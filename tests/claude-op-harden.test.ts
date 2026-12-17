@@ -450,6 +450,26 @@ describe("claude-op project allowlist (INFER-621)", () => {
     expect(p).toContain('is not read-only in the unit');
   });
 
+  it("reads the pushed repository from GitHub ssh and plain https push URLs only (INFER-590)", () => {
+    const line = p.split("\n").find((l) => l.includes("s1=$(printf") && l.includes("github"));
+    expect(line).toBeDefined();
+    const slug = (url: string) => execFileSync("bash", ["-c", `u="$1"; ${line!.trim()}; printf %s "$s1"`, "_", url], { encoding: "utf8" });
+    expect(slug("git@github.com:Magnus-Gille/drone-lab.git")).toBe("Magnus-Gille/drone-lab");
+    expect(slug("ssh://git@github.com/Magnus-Gille/drone-lab")).toBe("Magnus-Gille/drone-lab");
+    expect(slug("https://github.com/Magnus-Gille/sagascript.git")).toBe("Magnus-Gille/sagascript");
+    for (const bad of [
+      "https://user:token@github.com/Magnus-Gille/sagascript.git",
+      "https://x-access-token@github.com/Magnus-Gille/sagascript.git",
+      "http://github.com/Magnus-Gille/sagascript.git",
+      "https://github.com.evil.example/Magnus-Gille/sagascript.git",
+      "https://github.com/Magnus-Gille/sagascript.git/extra",
+      "git@gitlab.com:Magnus-Gille/sagascript.git",
+    ]) {
+      expect(slug(bad), bad).toBe("");
+    }
+    expect(p).toContain("is not a GitHub ssh or plain https URL");
+  });
+
   it("installs only the committed revision and requires the owner's main-protection attestation", () => {
     expect(p).toContain('git -C "$REPO_TOP" show "$HEAD_SHA:$PERMS_REL"');
     expect(p).toContain('differs from $HEAD_SHA');
