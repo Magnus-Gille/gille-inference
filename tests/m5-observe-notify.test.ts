@@ -192,7 +192,7 @@ describe("m5-observe notifier", () => {
     await run();
     const text = received[0].body.text as string;
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(3000);
-    expect(text).toMatch(/…and \d+ more, sent next run \(host_snapshot view=alerts\)$/);
+    expect(text).toMatch(/…and \d+ more, sent next run \(host_snapshot view=alerts\)(\n…\d+ more critical alert\(s\) over the queue limit were not kept \(host_snapshot view=alerts\))?$/);
   });
 
   it("at the state cap, raises go first and no pending clear is lost", async () => {
@@ -275,10 +275,52 @@ describe("m5-observe notifier", () => {
     const st = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
     const keys = Object.keys(st.pending);
     expect(keys.length).toBe(2000);
-    expect(keys.filter((k) => k.startsWith("a")).length).toBe(1200 - 9); // every older deferred one kept
+    expect(keys.filter((k) => k.startsWith("a")).length).toBe(1200 - 9 - 10); // the backlog drains first; every older one still queued is kept
     const text = received[1].body.text as string;
     expect(text).toMatch(/…\d+ more critical alert\(s\) over the queue limit were not kept/);
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(3000);
+  });
+
+  it("drains the backlog before new bursts (Codex r2 on #641)", async () => {
+    const burst = (p: string, n: number) => Array.from({ length: n }, (_, i) => ({ key: `${p}${String(i).padStart(3, "0")}`, kind: "exposed_listener", severity: "critical", text: `${p} ${i}` }));
+    snapshot("2026-12-14T22:59:00Z", burst("a", 12)); // 9 sent, a009..a011 queued
+    await run();
+    snapshot("2026-12-14T22:59:30Z", burst("b", 20)); // the a's cleared; a new, bigger burst
+    await run();
+    const text = received[1].body.text as string;
+    const crit = text.split("\n").filter((l) => l.startsWith("CRITICAL:"));
+    expect(crit.slice(0, 3)).toEqual(["CRITICAL: a 9 (cleared since)", "CRITICAL: a 10 (cleared since)", "CRITICAL: a 11 (cleared since)"]);
+  });
+
+  it("queues what it saw even when the send fails, without marking it sent (Codex r2 on #641)", async () => {
+    snapshot("2026-12-14T22:59:00Z", [SWAP]);
+    await run(); // first delivery
+    const many = Array.from({ length: 12 }, (_, i) => ({ key: `f${String(i).padStart(2, "0")}`, kind: "exposed_listener", severity: "critical", text: `f ${i}` }));
+    snapshot("2026-12-14T22:59:30Z", many);
+    status = 500;
+    expect((await run()).code).toBe(1);
+    let st = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+    expect(Object.keys(st.pending)).toHaveLength(12);
+    expect(Object.keys(st.sent)).toHaveLength(0);
+    status = 200;
+    snapshot("2026-12-14T23:00:00Z", [SWAP]); // all twelve cleared before the retry
+    await run();
+    await run();
+    const all = received.slice(1).map((r) => r.body.text as string).join("\n");
+    for (let i = 0; i < 12; i++) expect(all).toContain(`CRITICAL: f ${i} (cleared since)`);
+    st = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+    expect(st.pending).toEqual({});
+  });
+
+  it("keeps the saved state under the read limit with long non-ASCII alerts (Codex r2 on #641)", async () => {
+    const wide = Array.from({ length: 2000 }, (_, i) => ({ key: `w${String(i).padStart(4, "0")}`, kind: "exposed_listener", severity: "critical", text: `${i} `.padEnd(300, "\u2603") }));
+    snapshot("2026-12-14T22:59:00Z", wide);
+    await run();
+    const raw = readFileSync(join(state, "state.json"));
+    expect(raw.length).toBeLessThanOrEqual(1 << 20);
+    expect(received[0].body.text).toMatch(/over the queue limit were not kept/);
+    await run(); // the state is still readable: no second "notifier started"
+    expect(received[1].body.text).not.toContain("notifier started");
   });
 
   it("refuses to run without a usable credential", async () => {

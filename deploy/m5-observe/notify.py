@@ -37,6 +37,7 @@ import urllib.request
 
 DEFAULT_URL = "http://huginmunin:3034/api/send"
 STATE_LIMIT = 1 << 20
+PENDING_BYTES = STATE_LIMIT // 2  # the rest of the state (sent keys) stays well below the other half
 READ_LIMIT = 16 << 20
 MAX_LINES = 10          # alert lines in one message; the rest are counted
 MAX_TEXT = 3000         # bytes of message text, as the autonomy hook
@@ -187,17 +188,21 @@ def plan(alerts, gen, state, host="", reinstalled=False):
     truncated = "alerts-truncated" in active
     events = []  # (line, key, raise?)
     seen = set()  # one snapshot may repeat a key (e.g. a process with several sockets)
+    texts = {a["key"]: a.get("text") or a["key"] for a in alerts if a.get("severity") == "critical"}
+    # The backlog drains first, in the order it was queued, so it can never be starved by new
+    # bursts; then new criticals; clears come last (INFER-624, Codex r2 on #641).
+    for key in list(pending):
+        if key not in sent and key not in seen:
+            seen.add(key)
+            # Only a complete snapshot can say it cleared; a truncated one may just omit it.
+            gone = key not in active and not truncated
+            text = texts.get(key, pending[key])
+            events.append(("CRITICAL: " + clean(text) + (" (cleared since)" if gone else ""), key, True))
     for a in alerts:
         key = a["key"]
         if a.get("severity") == "critical" and key not in sent and key not in seen:
             seen.add(key)
             events.append(("CRITICAL: " + clean(a.get("text") or key), key, True))
-    for key in sorted(pending):
-        if key not in sent and key not in seen:
-            seen.add(key)
-            # Only a complete snapshot can say it cleared; a truncated one may just omit it.
-            gone = key not in active and not truncated
-            events.append(("CRITICAL: " + clean(pending[key]) + (" (cleared since)" if gone else ""), key, True))
     # New criticals go first; clears that do not fit stay in the state as pending, and the state
     # bound below never drops a pending clear before a hard cap (INFER-624).
     for k in sorted(sent):
@@ -232,10 +237,7 @@ def plan(alerts, gen, state, host="", reinstalled=False):
     # dropped, and that loss is said in the message, apart from the retry count.
     new_pending = [(key, line[len("CRITICAL: "):]) for line, key, is_raise in events[taken:]
                    if is_raise and key not in pending]
-    room = max(0, MAX_SENT_KEYS - len(pending))
-    for key, text in new_pending[:room]:
-        pending[key] = text
-    dropped = len(new_pending) - min(len(new_pending), room)
+    dropped = enqueue(pending, new_pending)
     deferred = len(events) - taken - dropped
     if deferred > 0:
         lines.append(MORE_LINE % deferred)
@@ -248,7 +250,29 @@ def plan(alerts, gen, state, host="", reinstalled=False):
         gone = sorted((v, k) for k, v in sent.items() if k not in active)
         for _, k in gone[: len(sent) - cap]:
             del sent[k]
-    return lines, {"sent": sent, "pending": pending}
+    # If the send fails, nothing is marked sent, but every critical seen now is still queued, so
+    # one that clears before the retry is not lost (Codex r2 on #641).
+    unsent = dict(state.get("pending", {})) if state else {}
+    enqueue(unsent, [(key, line[len("CRITICAL: "):]) for line, key, is_raise in events
+                     if is_raise and key not in unsent])
+    fallback = {"sent": dict(state["sent"]) if state else {}, "pending": unsent}
+    return lines, {"sent": sent, "pending": pending}, fallback
+
+
+def enqueue(pending, items):
+    """Append (key, text) to the queue within MAX_SENT_KEYS entries and PENDING_BYTES of encoded
+    JSON, older entries first; returns how many did not fit."""
+    size = len(json.dumps(pending).encode())
+    dropped = 0
+    for key, text in items:
+        text = text.replace(" (cleared since)", "")
+        add = len(json.dumps({key: text}).encode())
+        if len(pending) >= MAX_SENT_KEYS or size + add > PENDING_BYTES:
+            dropped += 1
+            continue
+        pending[key] = text
+        size += add
+    return dropped
 
 
 def render(lines, host):
@@ -287,8 +311,9 @@ def main():
         stamp = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         lines = ["CRITICAL: " + alerts + " (the observer may be down)"]
         new_state = {"sent": dict(state["sent"], **{STALE_KEY: stamp}), "pending": dict(state.get("pending", {}))}
+        fallback = state
     else:
-        lines, new_state = plan(alerts, gen, state, host, reinstalled)
+        lines, new_state, fallback = plan(alerts, gen, state, host, reinstalled)
     if lines:
         text = render(lines, host)
         if a.dry_run:
@@ -297,13 +322,19 @@ def main():
         try:
             send(cred, text)
         except SEND_ERRORS as e:
-            # The state stays: the next run sends these again.
+            # Nothing is marked sent; the queue keeps every critical seen, so the next run sends them.
             print("<3>m5-observe-notify: send failed, will retry: %s" % type(e).__name__, flush=True)
+            # Not before the first delivery: a state file is the install's proof of delivery.
+            if state is not None and fallback is not None and fallback != state:
+                try:
+                    write_atomic(state_path, json.dumps(fallback))  # key order is the queue order
+                except OSError:
+                    pass
             return 1
         print("<5>m5-observe-notify: sent %d line(s)" % len(lines), flush=True)
     if not a.dry_run and new_state != state:
         try:
-            write_atomic(state_path, json.dumps(new_state, sort_keys=True))
+            write_atomic(state_path, json.dumps(new_state))  # key order is the queue order
         except OSError as e:
             print("<3>m5-observe-notify: state not saved (%s); the last message may repeat" % type(e).__name__, flush=True)
             return 1

@@ -144,8 +144,10 @@ The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` 
   old ones while the alert list is truncated). A key repeated in one snapshot is sent once. A critical deferred by the limit is kept in the
   state (`pending`) and delivered on a later run even if it cleared meanwhile, marked
   "(cleared since)" (only a complete snapshot can say that; a truncated one never does). The queue
-  keeps up to 2000 alerts, older ones first; any newer ones past that are counted in the message as
-  not kept.
+  drains first, in the order it was filled, before new criticals; it keeps up to 2000 alerts and
+  512 KiB of state, older ones first, and any newer ones past that are counted in the message as not
+  kept. A failed send marks nothing as sent but still queues every critical it saw (after the first
+  delivery; before it, no state is written, so the install's delivery proof holds).
 - **Why a diff, not a log:** there is no log cursor, so a torn read, a log rewrite or a clock step
   cannot skip an alert. A critical that appears and clears between two runs (about a minute) is
   not seen. An alert that dips back to a warning stays "sent" until it disappears, so a value
