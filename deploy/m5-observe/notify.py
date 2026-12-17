@@ -146,7 +146,9 @@ def load_state(path):
         return None
     if not isinstance(st, dict) or not isinstance(st.get("sent"), dict):
         return None
-    return {"sent": {k: v for k, v in st["sent"].items() if isinstance(k, str) and isinstance(v, str)}}
+    pending = st.get("pending") if isinstance(st.get("pending"), dict) else {}
+    return {"sent": {k: v for k, v in st["sent"].items() if isinstance(k, str) and isinstance(v, str)},
+            "pending": {k: v for k, v in pending.items() if isinstance(k, str) and isinstance(v, str)}}
 
 
 def load_snapshot(obs_dir, now):
@@ -176,6 +178,9 @@ def plan(alerts, gen, state, host="", reinstalled=False):
     """
     first = state is None
     sent = dict(state["sent"]) if state else {}
+    # Criticals seen but not yet delivered (a burst over the message limit). They are sent even if
+    # they cleared meanwhile, so a deferred alert is never lost (INFER-624, Codex range review).
+    pending = dict(state.get("pending", {})) if state else {}
     active = {a["key"] for a in alerts}
     # A truncated alert list may lack active alerts: nothing is cleared from it.
     truncated = "alerts-truncated" in active
@@ -186,6 +191,10 @@ def plan(alerts, gen, state, host="", reinstalled=False):
         if a.get("severity") == "critical" and key not in sent and key not in seen:
             seen.add(key)
             events.append(("CRITICAL: " + clean(a.get("text") or key), key, True))
+    for key in sorted(pending):
+        if key not in sent and key not in seen:
+            seen.add(key)
+            events.append(("CRITICAL: " + clean(pending[key]) + (" (cleared since)" if key not in active else ""), key, True))
     # New criticals go first; clears that do not fit stay in the state as pending, and the state
     # bound below never drops a pending clear before a hard cap (INFER-624).
     for k in sorted(sent):
@@ -211,9 +220,14 @@ def plan(alerts, gen, state, host="", reinstalled=False):
         used += size
         taken += 1
         if is_raise:
-            sent[key] = gen
+            pending.pop(key, None)
+            if key in active:  # one that cleared before delivery needs no "cleared" later
+                sent[key] = gen
         else:
             del sent[key]
+    for line, key, is_raise in events[taken:]:
+        if is_raise:
+            pending[key] = line[len("CRITICAL: "):].replace(" (cleared since)", "")
     if taken < len(events):
         lines.append(MORE_LINE % (len(events) - taken))
     # Bound the state. Without a truncated list every inactive key is a pending clear, so only a
@@ -223,7 +237,9 @@ def plan(alerts, gen, state, host="", reinstalled=False):
         gone = sorted((v, k) for k, v in sent.items() if k not in active)
         for _, k in gone[: len(sent) - cap]:
             del sent[k]
-    return lines, {"sent": sent}
+    if len(pending) > MAX_SENT_KEYS:  # bound: keep the alphabetically first (stable across runs)
+        pending = {k: pending[k] for k in sorted(pending)[:MAX_SENT_KEYS]}
+    return lines, {"sent": sent, "pending": pending}
 
 
 def render(lines, host):
@@ -261,7 +277,7 @@ def main():
             return 0
         stamp = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         lines = ["CRITICAL: " + alerts + " (the observer may be down)"]
-        new_state = {"sent": dict(state["sent"], **{STALE_KEY: stamp})}
+        new_state = {"sent": dict(state["sent"], **{STALE_KEY: stamp}), "pending": dict(state.get("pending", {}))}
     else:
         lines, new_state = plan(alerts, gen, state, host, reinstalled)
     if lines:

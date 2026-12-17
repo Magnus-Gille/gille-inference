@@ -237,6 +237,22 @@ describe("m5-observe notifier", () => {
     expect(received).toHaveLength(n); // nothing more
   });
 
+  it("delivers deferred criticals even if they cleared before the next run (Codex range review)", async () => {
+    const many = Array.from({ length: 12 }, (_, i) => ({ key: `c${String(i).padStart(2, "0")}`, kind: "exposed_listener", severity: "critical", text: `crit ${i}` }));
+    snapshot("2026-12-14T22:59:00Z", many);
+    await run();
+    expect(received[0].body.text).toContain("…and 3 more, sent next run");
+    snapshot("2026-12-14T22:59:30Z", many.slice(0, 9)); // the deferred three cleared meanwhile
+    await run();
+    const text = received[1].body.text as string;
+    for (const i of [9, 10, 11]) expect(text).toContain(`CRITICAL: crit ${i} (cleared since)`);
+    expect(text).not.toContain("cleared: c1"); // never recorded as sent, so no separate clear
+    const st = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+    expect(st.pending).toEqual({});
+    await run();
+    expect(received).toHaveLength(2);
+  });
+
   it("refuses to run without a usable credential", async () => {
     snapshot("2026-12-14T22:59:00Z", [LISTENER]);
     writeFileSync(join(cred, "ratatoskr"), "RATATOSKR_SEND_API_KEY=\n");

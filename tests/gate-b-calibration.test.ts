@@ -596,6 +596,52 @@ describe("runGateB", () => {
     expect(host.calls).toContain("warm y");
   });
 
+  it("judges a load's headroom after the protected-unit scan (Codex range review)", async () => {
+    const plan = buildGateBPlan({ roster: ["big"], budgeted: new Set(["big"]), big: ["big"] });
+    const host = fakeHost();
+    let dropped = false;
+    const scan = host.deps.readProtected;
+    host.deps.readProtected = async () => {
+      const r = await scan();
+      if (host.calls.includes("unload")) dropped = true; // memory falls during the pre-load scan
+      return r;
+    };
+    const read = host.deps.readSample;
+    host.deps.readSample = async () => {
+      const x = await read();
+      return dropped ? { ...x, usableBytes: 60 * GIB } : x;
+    };
+    const promise = runGateB(plan, host.deps, new AbortController().signal, {
+      prior: null, recoveryDeadlineAt: 10 * 3600_000,
+      headroom: { requiredBytes: 10 * GIB, priorReclaimBytes: 0, budgets: new Map([["big", 70 * GIB]]) },
+    });
+    await vi.advanceTimersByTimeAsync(600_000);
+    const out = await promise;
+    expect(out.aborted).toBe("usable memory 60.0 GiB cannot fit big now (needs 78.0 GiB)");
+    expect(host.calls).not.toContain("warm big");
+  });
+
+  it("a new OOM kill at the recovery reading stops the reload as a safety stop (Codex range review)", async () => {
+    const plan = buildGateBPlan({ roster: ["big", "p"], budgeted: new Set(["big", "p"]), big: ["big"] });
+    const host = fakeHost({ warmFails: { model: "big" } }, ["p"]);
+    let oom = 0;
+    const read = host.deps.readSample;
+    host.deps.readSample = async () => {
+      const x = await read();
+      if (host.calls.filter((c) => c === "warm big").length > 0 && host.calls.filter((c) => c === "unload").length >= 2) oom = 1;
+      return { ...x, oomKill: oom };
+    };
+    const promise = runGateB(plan, host.deps, new AbortController().signal, {
+      ...opts("p"),
+      headroom: { requiredBytes: 10 * GIB, priorReclaimBytes: 0, budgets: new Map([["big", 20 * GIB], ["p", 20 * GIB]]) },
+    });
+    await vi.advanceTimersByTimeAsync(600_000);
+    const out = await promise;
+    expect(host.calls.filter((c) => c === "warm p")).toHaveLength(0);
+    expect(out.safetyStop).toBe(true);
+    expect(out.safeToRelease).toBe(false);
+  });
+
   it("recovery respects the absolute deadline", async () => {
     const plan = buildGateBPlan({ roster: ["a", "p"], budgeted: new Set(["p"]), big: [] });
     const host = fakeHost({}, ["p"]);
