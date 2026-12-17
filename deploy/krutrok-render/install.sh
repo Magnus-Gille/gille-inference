@@ -13,8 +13,9 @@
 #   krutrok-render-dispatch.path   starts the dispatcher (root) within a second of a job spec
 #                                  arriving in /var/lib/krutrok-render/incoming
 #   krutrok-render-dispatch        validates the spec, then starts each piece of work as a
-#                                  transient unit in krrender.slice; writes status, log and
-#                                  the result tar (see dispatch.sh)
+#                                  transient unit in m5jobs-krrender.slice, under a slot of
+#                                  the M5 job queue (m5-jobd lease `krrender`, INFER-604);
+#                                  writes status, log and the result tar (see dispatch.sh)
 #   krutrok-mirror (system user)   keeps a mirror of the krutrok repo; internet only
 #   krutrok-job (system user)      runs the job: no network, no devices (no GPU), no home
 #                                  directories, read-only system, only its cache writable
@@ -42,14 +43,30 @@ STATE=$P/var/lib/krutrok-render
 OPT=$P/opt/krutrok-render
 UNIT_DIR=$P/etc/systemd/system
 GATEWAY_DROPIN=$UNIT_DIR/home-gateway.service.d/70-krutrok-render.conf
-# Not krutrok-render.slice: a dash nests a slice, and krutrok.slice (interactive sessions) is
-# stopped by the krutrok-egress watchdog.
-SLICE=krrender.slice
-UNITS=(krutrok-render-dispatch.path krutrok-render-dispatch.service "$SLICE")
+# The dash nests it: m5jobs-krrender.slice lives below m5jobs.slice, the M5 job queue's shared
+# memory ceiling (INFER-604), and its units are vouched for by the queue's `krrender` lease.
+# (Never krutrok*.slice: krutrok.slice holds interactive sessions and the krutrok-egress watchdog
+# stops it.) Releases before INFER-604 PR 3b used krrender.slice, outside the queue.
+SLICE=m5jobs-krrender.slice
+LEGACY_SLICE=krrender.slice
+# The installer's self-test has no lease: its units run in a small slice of their own.
+SELFTEST_SLICE=krselftest.slice
+UNITS=(krutrok-render-dispatch.path krutrok-render-dispatch.service "$SLICE" "$SELFTEST_SLICE" "$LEGACY_SLICE")
+# The M5 job queue: its client, the lease the policy grants this dispatcher, and its policy file.
+JOBS_CLIENT=$P/usr/local/bin/m5-job
+JOBS_POLICY=$P/etc/m5-jobs/policy.json
+LEASE_NAME=krrender
 TEMPLATES_NAME=4.7.2.stable
 # Limits; the owner may override any of them in the environment at install.
+# An upgrade keeps the installed MEMORY_MAX (the owner lowered it to 4G on the M5) unless the
+# environment sets one.
+if [ -z "${MEMORY_MAX:-}" ] && [ -f "$ETC/render.conf" ]; then
+  MEMORY_MAX=$(sed -n 's/^MEMORY_MAX=\([0-9]\{1,4\}[KMG]\{0,1\}\)$/\1/p' "$ETC/render.conf" | tail -n1)
+fi
 MEMORY_MAX=${MEMORY_MAX:-8G}                      # per job step, no swap
-MEMORY_RESERVE_KB=${MEMORY_RESERVE_KB:-16777216}  # MemAvailable kept for production (16 GiB)
+# Last-resort floor only: admission is the job queue's lease, and the gateway answers 503
+# m5_memory_busy while jobs hold memory. 8 GiB matches the project RC guard (INFER-604 §7).
+MEMORY_RESERVE_KB=${MEMORY_RESERVE_KB:-8388608}   # stop a running job below this MemAvailable (8 GiB)
 DISK_RESERVE_KB=${DISK_RESERVE_KB:-31457280}      # free disk kept on /var/lib (30 GiB)
 TASKS_MAX=${TASKS_MAX:-2048}
 FILE_MAX=${FILE_MAX:-8G}                          # largest single file a job may write
@@ -62,7 +79,8 @@ SPEC_MAX=${SPEC_MAX:-262144}
 MAX_CACHES=${MAX_CACHES:-8}
 KEEP_HOURS=${KEEP_HOURS:-48}
 MAX_QUEUE=${MAX_QUEUE:-20}
-ADMISSION_WAIT=${ADMISSION_WAIT:-600}
+ADMISSION_WAIT=${ADMISSION_WAIT:-600}            # wait for free disk before a job is rejected
+LEASE_WAIT=${LEASE_WAIT:-21600}                  # wait for a job-queue slot before a job is rejected (6 h)
 INODE_RESERVE=${INODE_RESERVE:-1000000}
 TMP_MAX=${TMP_MAX:-2G}                           # private /tmp per job unit (RAM, counted in its memory limit)
 CACHE_MAX_KB=${CACHE_MAX_KB:-20971520}           # all caches together (20 GiB)
@@ -82,6 +100,34 @@ REPO_RE='^(https://github\.com/|git@github\.com:)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+
 cmd=${1:-}
 
 die() { echo "ABORT: $*" >&2; exit 1; }
+
+lease_gib() {  # the job-queue slot one job takes: MEMORY_MAX (rounded up to whole GiB) + 4 GiB
+  local b
+  b=$(numfmt --from=iec "$MEMORY_MAX") || die "MEMORY_MAX is not a size"
+  echo $(((b + 1073741823) / 1073741824 + 4))
+}
+
+# The runner admits jobs only through the M5 job queue (INFER-604): it must be installed and
+# running, and its policy must grant this dispatcher a `krrender` lease big enough for one job.
+check_job_queue() {
+  local want
+  want=$(lease_gib)
+  [ -f "$JOBS_CLIENT" ] && [ ! -L "$JOBS_CLIENT" ] && [ "$(stat -c %u "$JOBS_CLIENT")" = 0 ] \
+    || die "the M5 job queue is not installed ($JOBS_CLIENT); install deploy/m5-jobs first (docs/m5-jobs.md)"
+  [ -f "$JOBS_POLICY" ] || die "the M5 job queue has no policy ($JOBS_POLICY)"
+  /usr/bin/python3 -I - "$JOBS_POLICY" "$LEASE_NAME" krutrok-render-dispatch.service "$want" <<'PY' \
+    || die "the M5 job queue's policy grants no '$LEASE_NAME' lease of $want GiB to krutrok-render-dispatch.service"
+import json, sys
+path, name, unit, want = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+lease = json.load(open(path)).get("leases", {}).get(name)
+ok = isinstance(lease, dict) and lease.get("unit") == unit and isinstance(lease.get("max_mem_gib"), int) \
+    and lease["max_mem_gib"] >= want and isinstance(lease.get("max_runtime_hours"), (int, float)) \
+    and lease["max_runtime_hours"] * 3600 >= 3 * 3600
+sys.exit(0 if ok else 1)
+PY
+  systemctl is-active --quiet m5-jobd.service || die "m5-jobd.service is not running"
+  "$JOBS_CLIENT" queue --json >/dev/null 2>&1 || die "the M5 job queue does not answer (m5-job queue)"
+}
 
 # put_file MODE DEST: write stdin to DEST (root-owned) through a temporary on the same filesystem and
 # rename it into place. Not `install ... /dev/stdin`: the uutils install on Ubuntu 26.04 fails with
@@ -251,6 +297,11 @@ MAX_CACHES=$MAX_CACHES
 KEEP_HOURS=$KEEP_HOURS
 MAX_QUEUE=$MAX_QUEUE
 ADMISSION_WAIT=$ADMISSION_WAIT
+JOBS_CLIENT=$JOBS_CLIENT
+LEASE_NAME=$LEASE_NAME
+LEASE_GIB=$(lease_gib)
+LEASE_WAIT=$LEASE_WAIT
+SELFTEST_SLICE=$SELFTEST_SLICE
 BLOCKED_V4='$BLOCKED_V4'
 INODE_RESERVE=$INODE_RESERVE
 TMP_MAX=$TMP_MAX
@@ -264,9 +315,21 @@ CONF
 
 write_units() {
   put_file 0644 "$UNIT_DIR/$SLICE" <<UNIT
-# INFER-562: every krutrok render job and mirror unit; never more than this in all.
+# INFER-562: every krutrok render job and mirror unit, below the M5 job queue's ceiling
+# (m5jobs.slice, INFER-604); never more than this in all, which is also the lease's size.
 [Unit]
-Description=krutrok render jobs
+Description=krutrok render jobs (M5 job queue lease krrender)
+[Slice]
+CPUWeight=10
+IOWeight=10
+MemoryMax=$(($(lease_gib) * 1073741824))
+MemorySwapMax=0
+TasksMax=$((TASKS_MAX + 256))
+UNIT
+  put_file 0644 "$UNIT_DIR/$SELFTEST_SLICE" <<UNIT
+# INFER-562: the installer's sandbox self-test (no job-queue lease; short and small).
+[Unit]
+Description=krutrok render self-test
 [Slice]
 CPUWeight=10
 IOWeight=10
@@ -274,6 +337,8 @@ MemoryMax=$(($(numfmt --from=iec "$MEMORY_MAX") + 4294967296))
 MemorySwapMax=0
 TasksMax=$((TASKS_MAX + 256))
 UNIT
+  # The slice of releases before the job queue; drain_runner has checked that it is inactive.
+  rm -f -- "${UNIT_DIR:?}/$LEGACY_SLICE"
   put_file 0644 "$UNIT_DIR/krutrok-render-dispatch.service" <<UNIT
 # INFER-562: runs queued krutrok render jobs one at a time. Remove with install.sh remove.
 [Unit]
@@ -392,9 +457,10 @@ drain_runner() {
   if [ -e "$UNIT_DIR/krutrok-render-dispatch.service" ]; then
     require_inactive krutrok-render-dispatch.service
   fi
-  if [ -e "$UNIT_DIR/$SLICE" ]; then
-    require_inactive "$SLICE"
-  fi
+  local s
+  for s in "$SLICE" "$LEGACY_SLICE" "$SELFTEST_SLICE"; do
+    if [ -e "$UNIT_DIR/$s" ]; then require_inactive "$s"; fi
+  done
 }
 
 activate_runner() {
@@ -422,6 +488,7 @@ install)
   check_host_tools
   check_toolchain
   check_routes
+  check_job_queue
   make_account "$JOB_USER"
   make_account "$MIRROR_USER"
   make_group "$GROUP"
@@ -445,6 +512,7 @@ verify)
   check_account "$JOB_USER"
   check_account "$MIRROR_USER"
   check_routes
+  check_job_queue
   check_submission_group
   "$DISPATCH" --self-test || die "the self-test failed; admission stays closed"
   activate_runner
@@ -496,10 +564,12 @@ remove)
     systemctl disable --now krutrok-render-dispatch.service
     require_inactive krutrok-render-dispatch.service
   fi
-  if [ -e "$UNIT_DIR/$SLICE" ]; then
-    systemctl stop "$SLICE"
-    require_inactive "$SLICE"
-  fi
+  for s in "$SLICE" "$LEGACY_SLICE" "$SELFTEST_SLICE"; do
+    if [ -e "$UNIT_DIR/$s" ]; then
+      systemctl stop "$s"
+      require_inactive "$s"
+    fi
+  done
   drain_runner
   for u in "${UNITS[@]}"; do rm -f -- "${UNIT_DIR:?}/$u"; done
   systemctl daemon-reload

@@ -12,14 +12,19 @@
 #     system, only its cache directory writable): unpack, apply the patch, run each step, package
 #     out/. Status, log, exit codes and the result tar are written by this script from what systemd
 #     reports, never by the job.
-# A job stops early when it is cancelled, runs past its time limit, or the host's free memory or
-# disk falls below the reserve (production comes first).
+# Every job takes a slot in the M5 job queue (m5-jobd, INFER-604) before its first unit starts: a
+# `krrender` lease for MEMORY_MAX + 4G, held across all of its units and given back when the job
+# ends. Its units run in m5jobs-krrender.slice, below the queue's kernel-enforced ceiling, so a
+# render job never starts next to another queued heavy job, and the gateway counts its memory.
+# A job stops early when it is cancelled, runs past its time limit, or the host's free memory
+# (a last-resort floor; the lease is the admission) or disk falls below the reserve.
 set -euo pipefail
 export LC_ALL=C
 CONF=${KRUTROK_RENDER_CONF:-/etc/krutrok-render/render.conf}
 # shellcheck source=/dev/null
 . "$CONF"
 : "${STATE:?}" "${INCOMING:?}" "${JOBS:?}" "${SPOOL:?}" "${CACHES:?}" "${MIRROR:?}" "${LIB:?}" "${ETC:?}"
+: "${JOBS_CLIENT:?}" "${LEASE_NAME:?}" "${LEASE_GIB:?}" "${LEASE_WAIT:?}" "${SELFTEST_SLICE:?}"
 umask 027
 exec 9>"$STATE/lock"
 if [ "${1:-}" = --self-test ]; then
@@ -81,7 +86,6 @@ mirror_unit() {  # $1 unit name suffix, $2 RuntimeMaxSec; the rest: mirror.sh ar
 mem_avail_kb() { awk '$1 == "MemAvailable:" {print $2}' "$MEMINFO"; }
 disk_free_kb() { df -Pk "$STATE" | awk 'NR == 2 {print $4}'; }
 inodes_free() { df -Pi "$STATE" | awk 'NR == 2 {print $4}'; }
-kb() { numfmt --from=iec "$1" | awk '{print int($1 / 1024)}'; }
 
 set_status() {  # $1 state, $2 detail, $3 result bytes
   "${HELPER[@]}" status "$jd/status.json" "$id" "$1" "${2:-}" "$commit" "$steps" "${3:-}"
@@ -148,6 +152,83 @@ reject() {  # a job that never started: status only. $1 detail, $2 state (defaul
   log "$id: ${2:-rejected}"
 }
 
+# The M5 job queue (INFER-604). Only root may ask for a lease, and m5-jobd binds it to this
+# dispatcher run (the service's InvocationID): when the run ends, m5-jobd frees the slot itself
+# once m5jobs-krrender.slice is empty. Answers are JSON; anything else counts as an error.
+lease_id=""
+LEASE_ID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+jobs_call() {  # m5-job arguments; prints the daemon's answer (or nothing), never fails
+  timeout 20 "$JOBS_CLIENT" "$@" 2>/dev/null || true
+}
+jget() {  # $1 key: its value from the JSON on stdin, printed only when it is a short plain token
+  /usr/bin/python3 -I -c '
+import json, re, sys
+try:
+    v = json.load(sys.stdin).get(sys.argv[1])
+except Exception:
+    v = None
+if isinstance(v, bool):
+    print(v)
+else:
+    print(v if isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", v) else "")' "$1"
+}
+lease_take() {  # queue for a slot; 0 = granted, 1 = the job was rejected or cancelled (status written)
+  local out st blocked shown="" waited=0
+  out=$(jobs_call lease-enqueue "$LEASE_NAME" --mem "$LEASE_GIB")
+  if [ "$(jget error <<<"$out")" = lease_busy ]; then
+    # A slot this run still holds, with units of an earlier job left in the slice: stop them.
+    systemctl stop "$SLICE" 2>/dev/null || true
+    out=$(jobs_call lease-enqueue "$LEASE_NAME" --mem "$LEASE_GIB")
+  fi
+  lease_id=$(jget id <<<"$out")
+  if ! [[ $lease_id =~ $LEASE_ID_RE ]]; then
+    st=$(jget error <<<"$out")
+    lease_id=""
+    reject "the M5 job queue did not take the job (${st:-no answer}); try again later"
+    return 1
+  fi
+  while :; do
+    out=$(jobs_call lease-status "$lease_id")
+    st=$(jget state <<<"$out")
+    [ "$st" != granted ] || return 0
+    if [ "$st" != queued ]; then
+      lease_id=""
+      reject "the job lost its place in the M5 job queue (${st:-$(jget error <<<"$out")}); try again later"
+      return 1
+    fi
+    blocked=$(jget blocked <<<"$out")
+    if [ "$blocked" != "$shown" ] || [ "$waited" = 0 ]; then
+      set_status waiting "in the M5 job queue${blocked:+ ($blocked)}"
+      shown=$blocked
+    fi
+    if [ -e "$INCOMING/$id.cancel" ]; then lease_drop; reject "cancelled before it started" cancelled; return 1; fi
+    if [ "$waited" -ge "$LEASE_WAIT" ]; then
+      lease_drop
+      reject "the M5 job queue had no room for the job for $LEASE_WAIT s; try again later"
+      return 1
+    fi
+    sleep 5
+    waited=$((waited + 5))
+  done
+}
+lease_drop() {  # give the slot back now (m5-jobd would otherwise free it when this run ends)
+  local n out err
+  [ -n "$lease_id" ] || return 0
+  for n in 1 2 3 4 5 6 7 8 9 10; do
+    out=$(jobs_call lease-release "$lease_id")
+    if [ "$(jget ok <<<"$out")" = True ]; then lease_id=""; return 0; fi
+    err=$(jget error <<<"$out")
+    case $err in
+      not_found) lease_id=""; return 0 ;;
+      # Released only once the slice is empty: stop what is left of this job first.
+      slice_still_populated) systemctl stop "$SLICE" 2>/dev/null || true; sleep 1 ;;
+      *) break ;;
+    esac
+  done
+  log "could not give back the job-queue slot (${err:-no answer}); m5-jobd frees it when this run ends"
+  lease_id=""
+}
+
 run_job() {
   local n tool t s0 rc out ref k v
   jd=$JOBS/$id commit="" steps="" stop_reason="" result_bytes="" deadline=0
@@ -181,18 +262,18 @@ run_job() {
   local COMMIT=${META[COMMIT]} JOB_TIMEOUT=${META[JOB_TIMEOUT]} NSTEPS=${META[NSTEPS]}
   CACHE_KEY=${META[CACHE_KEY]}
 
-  # Admission: wait (cancellable) until memory and disk allow the job.
-  set_status waiting "for free memory and disk"
-  local need_mem need_disk waited=0
-  need_mem=$(($(kb "$MEMORY_MAX") + MEMORY_RESERVE_KB))
+  # Admission: wait (cancellable) until the disk allows the job, then for a slot in the M5 job
+  # queue. Memory is the queue's business: it starts the lease only when the job fits.
+  set_status waiting "for free disk"
+  local need_disk waited=0
   need_disk=$((DISK_RESERVE_KB + RESULT_MAX / 1024 + SRC_MAX / 1024))
-  until [ "$(mem_avail_kb)" -ge "$need_mem" ] && [ "$(disk_free_kb)" -ge "$need_disk" ] \
-      && [ "$(inodes_free)" -ge "$INODE_RESERVE" ]; do
+  until [ "$(disk_free_kb)" -ge "$need_disk" ] && [ "$(inodes_free)" -ge "$INODE_RESERVE" ]; do
     if [ -e "$INCOMING/$id.cancel" ]; then reject "cancelled before it started" cancelled; return; fi
-    if [ "$waited" -ge "$ADMISSION_WAIT" ]; then reject "the host had too little free memory or disk for $ADMISSION_WAIT s"; return; fi
+    if [ "$waited" -ge "$ADMISSION_WAIT" ]; then reject "the host had too little free disk for $ADMISSION_WAIT s"; return; fi
     sleep 5
     waited=$((waited + 5))
   done
+  lease_take || return 0  # handled: rejected or cancelled with its status written
   deadline=$(($(date +%s) + JOB_TIMEOUT))
 
   # Every phase runs under guarded(): it is stopped (all of this job's units) on cancel, timeout or
@@ -326,8 +407,10 @@ self_test() {  # the same sandboxes as every job: they must leak nothing, and th
     if timeout 3 bash -c 'exec 3<>"/dev/tcp/${1%:*}/${1##*:}"' _ "$a" 2>/dev/null; then live+=("$a"); fi
   done
   [ "${#live[@]}" -gt 0 ] || { log "INCONCLUSIVE: none of $PROBE_ADDRS accepts connections from the host"; return 1; }
-  # A workspace outside the cache-key namespace (keys cannot start with "_").
-  id=selftest-$$ CACHE_KEY=_selftest
+  # A workspace outside the cache-key namespace (keys cannot start with "_"). The self-test has no
+  # job-queue lease (it is run by the installer, not by the dispatcher service): its units run in
+  # their own small slice, outside m5jobs.slice, so the queue's ledger never has to vouch for them.
+  id=selftest-$$ CACHE_KEY=_selftest SLICE=$SELFTEST_SLICE
   rm -f /dev/shm/krutrok-probe-*
   install -d -o root -g root -m 0755 "$SPOOL/$id"
   install -d -o "$JOB_USER" -g "$JOB_USER" -m 0700 "$CACHES/$CACHE_KEY"
@@ -349,7 +432,7 @@ POLL=${POLL:-1}
 # Nothing of ours runs while we hold the lock: units left by a stopped dispatcher are stopped and
 # their jobs marked failed. Whatever happens to this script, no unit of ours outlives it unguarded.
 systemctl stop "$SLICE" || { log "could not stop previous runner units"; exit 1; }
-trap 'systemctl stop "$SLICE" 2>/dev/null || true' EXIT
+trap 'systemctl stop "$SLICE" 2>/dev/null || true; lease_drop' EXIT
 "${HELPER[@]}" recover "$JOBS"
 find "${SPOOL:?}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
 if [ "${1:-}" = --self-test ]; then self_test; exit; fi
@@ -375,4 +458,5 @@ while :; do
   [[ $id =~ $ID_RE ]] || { log "unexpected spec name"; break; }
   [ -f "$ETC/verified" ] || { log "admission closed while draining the queue"; break; }
   run_job
+  lease_drop
 done

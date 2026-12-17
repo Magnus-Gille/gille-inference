@@ -18,12 +18,13 @@ const DHCP_HOST_ROUTE = "203.0.113.5 via 10.0.0.1 dev eth0 proto dhcp";
 
 const STUBS: Record<string, string> = {
   "systemd-run": `#!/bin/bash
-props=() unit=""
+props=() unit="" slice=""
 while [ $# -gt 0 ]; do
   case $1 in
     --unit=*) unit=\${1#--unit=}; shift ;;
     --description=*) echo "\${1#--description=}" >>"$STUB_STATE/descriptions"; shift ;;
-    --slice=*|--service-type=*|--quiet|--wait|--pipe|--collect) shift ;;
+    --slice=*) slice=\${1#--slice=}; shift ;;
+    --service-type=*|--quiet|--wait|--pipe|--collect) shift ;;
     -p) props+=("$2"); shift 2 ;;
     --) shift; break ;;
     *) break ;;
@@ -33,6 +34,7 @@ done
 # separate printf calls could interleave (a unit name landing on another unit's line).
 line=$unit; for p in "\${props[@]}"; do line+=$'\\t'"$p"; done
 printf '%s\\n' "$line" >>"$STUB_STATE/units"
+printf '%s %s\\n' "$unit" "$slice" >>"$STUB_STATE/slices"
 for p in "\${props[@]}"; do
   case $p in
     BindPaths=*|BindReadOnlyPaths=*)
@@ -65,6 +67,20 @@ if [ -n "\${STUB_EXTRA_ROUTE:-}" ]; then printf '%s\\n' "$STUB_EXTRA_ROUTE"; fi
 # The free-space figure can be forced by the test; otherwise the real df answers.
 if [ -f "$STUB_STATE/df-free" ]; then printf 'Filesystem 1K-blocks Used Available Use%% Mounted\\nx 1 1 %s 1%% /\\n' "$(cat "$STUB_STATE/df-free")"; exit 0; fi
 exec /bin/df "$@"
+`,
+  // The M5 job queue client (INFER-604): lease answers are scripted through files in STUB_STATE.
+  "m5-job": `#!/bin/bash
+echo "$*" >>"$STUB_STATE/m5-job"
+case $1 in
+  lease-enqueue)
+    if [ -f "$STUB_STATE/lease-refuse" ]; then printf '{"ok": false, "error": "%s"}\\n' "$(cat "$STUB_STATE/lease-refuse")"; exit 1; fi
+    echo '{"ok": true, "id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"}' ;;
+  lease-status)
+    st=granted; [ ! -f "$STUB_STATE/lease-state" ] || st=$(cat "$STUB_STATE/lease-state")
+    printf '{"ok": true, "state": "%s", "blocked": %s}\\n' "$st" "$([ "$st" = queued ] && echo '"no_free_slot"' || echo null)" ;;
+  lease-release) echo '{"ok": true}' ;;
+  *) echo '{"ok": false, "error": "stub"}'; exit 1 ;;
+esac
 `,
   install: `#!/bin/bash
 args=()
@@ -151,7 +167,9 @@ function conf(extra: Record<string, string> = {}): void {
     STATE: s, INCOMING: `${s}/incoming`, JOBS: `${s}/jobs`, SPOOL: `${s}/spool`, CACHES: `${s}/cache`,
     MIRROR: `${s}/mirror.git`, MIRROR_MNT: join(T, "mnt/krutrok-mirror"), LIB: DIR, ETC: join(T, "etc"), BIN: join(T, "bin"),
     TEMPLATES: join(T, "templates"), TEMPLATES_NAME: "4.7.2.stable", JOB_USER: "krutrok-job",
-    MIRROR_USER: "krutrok-mirror", GROUP: "krutrok-render", SLICE: "krrender.slice",
+    MIRROR_USER: "krutrok-mirror", GROUP: "krutrok-render", SLICE: "m5jobs-krrender.slice",
+    JOBS_CLIENT: join(T, "path/m5-job"), LEASE_NAME: "krrender", LEASE_GIB: "5", LEASE_WAIT: "10",
+    SELFTEST_SLICE: "krselftest.slice",
     MNT: join(T, "mnt/krutrok"), SPEC_MNT: join(T, "mnt/krutrok-spec"), MEMINFO: join(T, "meminfo"),
     MEMORY_MAX: "1G", MEMORY_RESERVE_KB: "1024", DISK_RESERVE_KB: "1", TASKS_MAX: "64", FILE_MAX: "1G",
     LOG_MAX: "100000", RESULT_MAX: "10000000", MAX_ENTRIES: "100", SRC_MAX: "10000000",
@@ -422,7 +440,7 @@ describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
     expect(status("old-job").detail).toContain("interrupted");
     expect(existsSync(join(old, "result.tar"))).toBe(false);
     expect(existsSync(join(old, "result.tar.partial"))).toBe(false);
-    expect(readFileSync(join(T, "stub/log"), "utf8")).toContain("stop krrender.slice");
+    expect(readFileSync(join(T, "stub/log"), "utf8")).toContain("stop m5jobs-krrender.slice");
   });
 
   it("removes queue entries it will not run, so the path unit does not keep restarting it", () => {
@@ -565,5 +583,87 @@ exec /usr/bin/find "$@"
     expect(() => spec({ commit: "main", steps: [{ argv: ["sh"] }] })).toThrow(/queue is full/);
     expect(() => sh("krutrok-render status ../etc")).toThrow(/usage/);
     expect(() => sh("krutrok-render cancel nosuchjob")).toThrow(/unknown job/);
+  });
+
+  // INFER-604 PR 3b: a job runs only under a slot of the M5 job queue (lease `krrender`).
+  const queueCalls = () => (existsSync(join(T, "stub/m5-job")) ? readFileSync(join(T, "stub/m5-job"), "utf8").trim().split("\n") : []);
+  const LEASE = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+
+  it("takes a job-queue lease before the first unit, runs every unit in the lease's slice and gives the lease back", () => {
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    const r = dispatch();
+    expect(r.status, r.stderr).toBe(0);
+    expect(status(id).state).toBe("done");
+    const calls = queueCalls();
+    expect(calls[0]).toBe("lease-enqueue krrender --mem 5");
+    expect(calls).toContain(`lease-status ${LEASE}`);
+    expect(calls.at(-1)).toBe(`lease-release ${LEASE}`);
+    const slices = readFileSync(join(T, "stub/slices"), "utf8").trim().split("\n");
+    expect(slices.length).toBeGreaterThan(0);
+    for (const l of slices) expect(l).toMatch(/ m5jobs-krrender\.slice$/);
+  });
+
+  it("refuses a job the queue will not take, without starting any unit", () => {
+    writeFileSync(join(T, "stub/lease-refuse"), "holder_not_running");
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    expect(dispatch().status).toBe(0);
+    expect(status(id)).toMatchObject({ state: "rejected", detail: expect.stringContaining("M5 job queue did not take the job (holder_not_running)") });
+    expect(units()).toEqual([]);
+  });
+
+  it("waits in the queue with the queue's reason, and gives the slot back when cancelled", async () => {
+    writeFileSync(join(T, "stub/lease-state"), "queued");
+    conf({ LEASE_WAIT: "60" });
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    const child = spawn("bash", [join(DIR, "dispatch.sh")], { env, stdio: "ignore" });
+    const done = new Promise<number | null>((ok) => child.on("exit", ok));
+    const t0 = Date.now();
+    while (!(existsSync(join(T, "state/jobs", id, "status.json")) && status(id).state === "waiting"
+        && status(id).detail.includes("M5 job queue"))) {
+      if (Date.now() - t0 > 20_000) throw new Error("job never waited in the queue");
+      await new Promise((ok) => setTimeout(ok, 100));
+    }
+    expect(status(id).detail).toBe("in the M5 job queue (no_free_slot)");
+    sh(`krutrok-render cancel ${id}`);
+    expect(await done).toBe(0);
+    expect(status(id).state).toBe("cancelled");
+    expect(units()).toEqual([]);
+    expect(queueCalls().at(-1)).toBe(`lease-release ${LEASE}`);
+  }, 30_000);
+
+  it("rejects a job that found no slot within LEASE_WAIT and gives its place back", () => {
+    writeFileSync(join(T, "stub/lease-state"), "queued");
+    conf({ LEASE_WAIT: "0" });
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    expect(dispatch().status).toBe(0);
+    expect(status(id)).toMatchObject({ state: "rejected", detail: expect.stringContaining("no room for the job for 0 s") });
+    expect(units()).toEqual([]);
+    expect(queueCalls().at(-1)).toBe(`lease-release ${LEASE}`);
+  });
+
+  it("runs the self-test in its own slice, outside the job queue", () => {
+    conf({ PROBE_ADDRS: "'127.0.0.1:1'" });
+    spawnSync("bash", [join(DIR, "dispatch.sh"), "--self-test"], { env, encoding: "utf8", timeout: 60_000 });
+    expect(queueCalls()).toEqual([]);
+  });
+});
+
+describe("krutrok render runner inside the M5 job queue (INFER-604 PR 3b)", () => {
+  const installer = readFileSync(join(DIR, "install.sh"), "utf8");
+  const policy = JSON.parse(readFileSync(resolve("deploy/m5-jobs/policy.json"), "utf8"));
+
+  it("runs jobs below m5jobs.slice under the policy's krrender lease", () => {
+    expect(installer).toMatch(/^SLICE=m5jobs-krrender\.slice$/m);
+    expect(installer).toMatch(/^LEASE_NAME=krrender$/m);
+    expect(policy.leases.krrender.unit).toBe("krutrok-render-dispatch.service");
+  });
+
+  it("the default and the M5's job size fit the policy's lease ceiling (MEMORY_MAX + 4 GiB)", () => {
+    const def = Number(/^MEMORY_MAX=\$\{MEMORY_MAX:-(\d+)G\}/m.exec(installer)?.[1]);
+    expect(def + 4).toBeLessThanOrEqual(policy.leases.krrender.max_mem_gib);
+    expect(4 + 4).toBeLessThanOrEqual(policy.leases.krrender.max_mem_gib);
+    // A whole job (up to 7200 s plus its fetch, unpack, patch, restore, package and clean phases)
+    // stays inside one lease.
+    expect(policy.leases.krrender.max_runtime_hours * 3600).toBeGreaterThanOrEqual(3 * 3600);
   });
 });
