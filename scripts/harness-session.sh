@@ -408,6 +408,10 @@ cmd_start(){
     [ -n "$ctx" ] || die "no deploy/specs/$model.yaml with a ctx: line; pass --context <served window>"
     # llama-server splits -c across its -np slots; one request only ever gets one slot's share.
     local np; np="$(sed -n 's/^np:[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p' "$spec" | head -n 1)"
+    # Any other spelling of np (quoted, commented) must not silently count as one slot.
+    if [ -z "$np" ] && grep -q '^np:' "$spec"; then
+      die "deploy/specs/$model.yaml has an np: line this script cannot read; pass --context <per-slot window>"
+    fi
     if [ -n "$np" ]; then
       positive_int np "$np"
       ctx=$(( ctx / np ))
