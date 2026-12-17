@@ -217,7 +217,7 @@ NODE_OPTIONS=--no-deprecation tsx src/homeserver/cli.ts \
 | `GET /admin/maintenance` | **admin** | Current bench/maintenance state → `{maintenance, mode, inflight, ownerQueued, maxInflight}`. `mode` is `off`, `guest`, or `exclusive`. |
 | `POST /admin/maintenance` | **admin** | Toggle bench/maintenance mode: `{on: true\|false, mode?: "guest"\|"exclusive", ttlSeconds?: number}` → same status body. Default `guest` mode refuses guests while owners remain unaffected. Explicit `exclusive` mode refuses both lanes and requires `ttlSeconds`. The TTL auto-expires either mode if nobody calls `{on:false}` (#105, #196). This admission fence does not itself acquire the filesystem GPU lease or prove llama-swap idle; it is one component of the reviewed maintenance-window workflow. |
 | `GET /admin/maintenance/window` | **admin** | Content-blind status for the server-owned exclusive window. Returns `{active,evidence}` and never returns its opaque release token. |
-| `POST /admin/maintenance/window` | **admin** | `{action:"open",ttlSeconds,drainTimeoutSeconds?}` makes the isolated gateway identity acquire the canonical GPU lease, fences both lanes, drains admitted/queued work, and verifies a stable non-starting llama-swap snapshot before returning `{token,evidence}`. `{action:"close",token}` releases the lease and restores admission. TTL and disconnect cleanup are independent recovery paths (#196). |
+| `POST /admin/maintenance/window` | **admin** | `{action:"open",ttlSeconds,drainTimeoutSeconds?}` makes the isolated gateway identity acquire the canonical GPU lease, fences both lanes, drains admitted/queued work, and verifies a stable non-starting llama-swap snapshot before returning `{token,evidence}`. `evidence.holdModel` is always `"single"` and `evidence.jobHoldExpiresAt` is the expiry of the one confirmed job-queue hold covering the window (null when the queue is not installed); a window that one hold cannot cover is refused (INFER-604). `{action:"close",token}` releases the lease and restores admission. TTL and disconnect cleanup are independent recovery paths (#196). |
 
 For `choice`, supply `criteria` as an object with 2–255 named options for Clef, Nimble, and Decider,
 for example
@@ -1463,7 +1463,6 @@ HOMESERVER_GPU_MODEL_GTT_MIN_GIB=             # INFER-355: optional modelId=gttM
 HOMESERVER_GPU_SERVING_PCI_ADDRESS=           # INFER-355: PCI address of the GPU that serves the models (e.g. 0000:c1:00.0; stable across reboots, unlike cardN). GPU attribution reads GTT only from /sys/bus/pci/devices/<address>/mem_info_gtt_used; unset = gpuAttribution stays unknown (gtt_device_unbound). First identify the DRM device llama-swap's runtime actually uses (e.g. the card/render node in its backend config or the /dev/dri node it holds open), then copy only the final PCI component of readlink -f /sys/class/drm/<that node>/device. On a single-GPU host every DRM node resolves to the same address.
 HOMESERVER_HOST_MEMORY_RETRY_AFTER_SECONDS=30 # Retry-After on 503 insufficient_memory
 HOMESERVER_HOST_MEMORY_JOB_ENFORCE=off        # INFER-604: on = while m5-jobd jobs run (or their state is unknown) every refused model start is enforced as 503 m5_memory_busy, even in shadow; also debits job memory (anon+shmem of /m5jobs.slice, capped by the ledger) and publishes the start fence. Before on: every served model needs a budget, and refresh-isolation --service gateway must have rendered RuntimeDirectory=home-gateway
-HOMESERVER_START_LEASES_FILE=                 # INFER-604: start-fence file m5-jobd reads; default /run/home-gateway/start-leases.json when JOB_ENFORCE=on
 HOMESERVER_MAINTENANCE_MODE=off               # boot in bench/maintenance mode (guests refused) — #108
 # HOMESERVER_STARTUP_EXCLUSIVE_UNTIL=<canonical UTC ISO timestamp, at most 30 minutes ahead>
 # Optional operator restart fence: refuses BOTH lanes until that fixed absolute deadline.
@@ -1607,4 +1606,5 @@ compare these fields instead of probing the backend.
 The gateway unit must be able to read `/etc/gille-inference/attestations` (no
 `InaccessiblePaths=`/`ProtectSystem` rule hiding it); otherwise the field silently never appears.
 Deploy this gateway, with the id in `HOMESERVER_GRANT_ONLY_MODELS`, before the roster run: the
-roster runner refuses unless the running gateway answers `403 model_not_allowed` for the id.
+roster runner refuses unless the admin-only `GET /admin/models/grant-only` (the loaded list,
+no backend read) names the id.

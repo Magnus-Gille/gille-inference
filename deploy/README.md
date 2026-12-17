@@ -739,7 +739,7 @@ gwcli() { sudo systemd-run --wait --pipe --collect --quiet --uid=gille-gateway -
   -p BindPaths=/var/lib/gille-inference/gateway/data:/home/magnus/home-server-eval/data \
   -p EnvironmentFile=-/etc/gille-inference/gateway/gateway.env -p UMask=0077 -p PrivateNetwork=yes \
   -p PrivateDevices=yes -p CapabilityBoundingSet= -p RestrictSUIDSGID=yes \
-  -E EVAL_DB_PATH=/var/lib/gille-inference/gateway/data/eval.db -E HOME=/tmp \
+  /usr/bin/env EVAL_DB_PATH=/var/lib/gille-inference/gateway/data/eval.db HOME=/tmp \
   /home/magnus/home-server-eval/node_modules/.bin/tsx src/homeserver/cli.ts "$@"; }
 gwcli keys inventory --scope render
 ```
@@ -915,7 +915,7 @@ units) are not in user slices and are unaffected; llama-swap's `OOMScoreAdjust=9
 f=$(mktemp) && git fetch origin && [[ $SHA =~ ^[0-9a-f]{40}$ ]] \
   && git merge-base --is-ancestor "$SHA" origin/main && git show "$SHA:deploy/host-guard/install.sh" >"$f" \
   && ssh m5 't=$(mktemp) && cat >"$t" && sudo bash "$t" plan; rc=$?; rm -f "$t"; exit $rc' <"$f"; rc=$?; rm -f "$f"; (exit $rc)
-sudo m5-host-guard lift 120                     # maintenance window: memory cap off, self-restores
+sudo m5-host-guard lift 120                     # maintenance window: memory cap off, self-restores; holds the M5 job queue (INFER-604)
 sudo m5-host-guard rollback                     # remove everything
 ```
 

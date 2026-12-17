@@ -6,7 +6,7 @@ import { Engine, type Action } from "../src/homeserver/op/engine.js";
 import { createRosterProcedure, KEY_TTL_SECONDS, MAX_WINDOW_SECONDS, STOP_TIMEOUT_SECONDS } from "../src/homeserver/op/procedures/roster.js";
 import { listRuns } from "../src/homeserver/op/state.js";
 import type { CommandResult, RunOptions } from "../src/homeserver/op/host.js";
-import { ROSTER_RUNS_ROOT } from "../src/homeserver/roster-change.js";
+import { ROSTER_LIMITS, ROSTER_RUNS_ROOT } from "../src/homeserver/roster-change.js";
 import { CANARY, FakeM5, HOME, NODE, REPO, SHA, type FakeUnit } from "./op-fake-host.js";
 
 const CONFIG = readFileSync(new URL("../deploy/roster/current.json", import.meta.url), "utf8");
@@ -158,12 +158,10 @@ describe("op roster", () => {
     expect(KEY_TTL_SECONDS).toBeGreaterThan(MAX_WINDOW_SECONDS + STOP_TIMEOUT_SECONDS);
     // Evidence is root-owned under /var/lib/m5-roster: the operator tool creates nothing there.
     expect([...host.files.keys()].some((f) => f.includes("/eval-runs/roster"))).toBe(false);
-    // Model file and runtime are made read-only for others (the attestation depends on it).
-    expect(host.chmods).toEqual([[
-      "go-w", "--",
-      "/home/magnus/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q8_0.gguf",
-      "/home/magnus/llama.cpp/releases/74e7f44650e264c311e777cd894e24f9847dc050/bin/llama-server",
-    ]]);
+    // Nothing on the box changes before the typed confirmation: the runner locks the artifacts.
+    expect(host.chmods).toEqual([]);
+    // A stop never cuts the runner's mutation budget (promotion, rollback, unload, restore).
+    expect(STOP_TIMEOUT_SECONDS).toBeGreaterThan(ROSTER_LIMITS.mutationBudgetSeconds);
     const text = host.out.join("\n");
     expect(text).toContain("Resultat: GO");
     expect(text).toContain("OK  llama-swap har samma laddade modell som före fönstret");
@@ -198,6 +196,21 @@ describe("op roster", () => {
     expect(errorCode(host)).toBe("DRY_RUN_FAILED");
     expect(host.out.join("\n")).toContain("gatewayen döljer inte modellen");
     expect([...host.units.keys()].filter((n) => !n.endsWith("-dryrun.service"))).toHaveLength(0);
+  });
+
+  it("finishes a window that changed nothing as a clean NO-GO and shows why it stopped", async () => {
+    const host = new RosterM5();
+    host.receipt = {
+      verdict: "NO-GO", mutated: false, promoted: false, residencyRead: false, residency: [], attestationWritten: false,
+      childError: "the maintenance window is not covered by one job-queue hold: the job-queue hold ends before the window",
+    };
+    finishOnWait(host);
+    await act(host, "run");
+    const text = host.out.join("\n");
+    expect(text).toContain("OK  llama-swap rördes inte (inget ändrades i fönstret)");
+    expect(text).toContain("Stoppade före ändringen: the maintenance window is not covered by one job-queue hold");
+    expect(text).toContain("Resultat: NO-GO");
+    expect(text).not.toContain("NEJ ");
   });
 
   it("refuses a runtime that does not report the pinned commit", async () => {

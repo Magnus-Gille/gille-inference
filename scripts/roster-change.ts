@@ -65,13 +65,14 @@ import {
   PromotionRolledBackError,
   type LlamaServingSpec,
 } from "../src/homeserver/manual-promotion.js";
-import { runMaintenanceWindowCommand } from "../src/homeserver/maintenance-window-client.js";
+import { runMaintenanceWindowCommand, type MaintenanceWindowOpeningEvidence } from "../src/homeserver/maintenance-window-client.js";
 import { listenerPids } from "../src/homeserver/op/procedures/gate-b.js";
 import { hostAnomaly, type GuardBaseline } from "../src/homeserver/release-canary.js";
 import {
   artifactPaths,
   attestationFor,
-  grantOnlyEnforced,
+  grantOnlyPolicyLists,
+  windowHoldCovers,
   grantOnlyListed,
   lastEnvValue,
   parseRosterConfig,
@@ -86,7 +87,7 @@ import {
   versionMatchesCommit,
   type RosterConfig,
 } from "../src/homeserver/roster-change.js";
-import { assertKeyShape, checkKey, keyCheckProblems, readMaintenanceKey, type KeyCheck } from "./gate-b-calibration.js";
+import { assertKeyShape, checkKey, gateBWarmupRequest, keyCheckProblems, readMaintenanceKey, type KeyCheck } from "./gate-b-calibration.js";
 import { promoteTransactionally, promotionPending } from "./promote-manual.js";
 import { boundFetch } from "./release-canary.js";
 
@@ -183,30 +184,8 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
   const { config, spec } = inputs;
   const problems: string[] = [];
   if (process.getuid?.() !== 0) problems.push("the runner must run as root (the live llama-swap config is root-owned)");
-  let ggufOk = false;
-  try {
-    ggufOk = (await sha256File(spec.gguf)) === config.ggufSha256;
-    if (!ggufOk) problems.push("the GGUF sha256 does not match the config");
-  } catch {
-    problems.push("the GGUF cannot be read");
-  }
-  let runtimeOk = false;
-  try {
-    accessSync(spec.runtimeBin, constants.X_OK);
-    const { stdout, stderr } = await run(spec.runtimeBin, ["--version"], { timeout: 30_000, env: childEnv() });
-    runtimeOk = versionMatchesCommit(`${stdout}\n${stderr}`, config.runtimeCommit);
-    if (!runtimeOk) problems.push("the runtime binary does not report runtimeCommit");
-  } catch {
-    problems.push("the runtime binary is missing, not executable or has no --version");
-  }
-  for (const [label, path] of [["GGUF", spec.gguf], ["runtime binary", spec.runtimeBin], ...(spec.mmproj === null ? [] : [["mmproj", spec.mmproj] as const])] as const) {
-    try {
-      if (writableByOthers(statSync(path).mode)) problems.push(`the ${label} is group- or world-writable`);
-    } catch {
-      problems.push(`the ${label} is missing`);
-    }
-  }
   // Nobody but root or the owner may swap a directory on the way to an artifact either.
+  const beforeDirs = problems.length;
   for (const p of artifactPaths(spec)) {
     for (let dir = dirname(p); dir.startsWith("/home/magnus/"); dir = dirname(dir)) {
       try {
@@ -215,6 +194,50 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
         problems.push(`${dir} is missing`);
       }
     }
+  }
+  // The attestation vouches only for files nobody but root or the owner can change; nothing else is
+  // hashed, executed or attested. The runner changes no permissions itself.
+  /** The runtime may be executed as root only after its path and permissions are proven safe. */
+  let runtimeSafe = false;
+  let ggufSafe = false;
+  const pathsOk = problems.length === beforeDirs;
+  for (const [label, path] of [["GGUF", spec.gguf], ["runtime binary", spec.runtimeBin], ...(spec.mmproj === null ? [] : [["mmproj", spec.mmproj] as const])] as const) {
+    try {
+      const st = lstatSync(path);
+      if (!st.isFile()) {
+        problems.push(`the ${label} is not a regular file`);
+      } else if (writableByOthers(st.mode)) {
+        // Nothing others can write is hashed, executed or attested: a write handle opened before a
+        // chmod would survive it. The owner removes group/other write first (chmod go-w).
+        problems.push(`the ${label} is group- or world-writable (run chmod go-w on it as its owner first)`);
+      } else if (label === "runtime binary") {
+        runtimeSafe = pathsOk;
+      } else if (label === "GGUF") {
+        ggufSafe = pathsOk;
+      }
+    } catch {
+      problems.push(`the ${label} is missing`);
+    }
+  }
+  let ggufOk = false;
+  // Only a validated regular file is read (a FIFO or a writable copy is refused, never hashed).
+  if (ggufSafe) try {
+    ggufOk = (await sha256File(spec.gguf)) === config.ggufSha256;
+    if (!ggufOk) problems.push("the GGUF sha256 does not match the config");
+  } catch {
+    problems.push("the GGUF cannot be read");
+  }
+  // Root executes the runtime only when no one but root or its owner could have changed it.
+  let runtimeOk = false;
+  if (!runtimeSafe) {
+    problems.push("the runtime binary was not executed: its path or permissions are not proven safe");
+  } else try {
+    accessSync(spec.runtimeBin, constants.X_OK);
+    const { stdout, stderr } = await run(spec.runtimeBin, ["--version"], { timeout: 30_000, env: childEnv() });
+    runtimeOk = versionMatchesCommit(`${stdout}\n${stderr}`, config.runtimeCommit);
+    if (!runtimeOk) problems.push("the runtime binary does not report runtimeCommit");
+  } catch {
+    problems.push("the runtime binary is missing, not executable or has no --version");
   }
   if (config.grantOnly && !inputs.grantOnlyListed) {
     problems.push(`${spec.key} is not in the gateway's HOMESERVER_GRANT_ONLY_MODELS (deploy the gateway env first)`);
@@ -247,7 +270,7 @@ async function staticProblems(inputs: Inputs): Promise<{ problems: string[]; fac
   } catch {
     problems.push("the live llama-swap config cannot be read");
   }
-  if (promotionPending()) problems.push("an earlier promotion was interrupted: promote-manual --recover must run first");
+  if (promotionPending()) problems.push("an earlier promotion was interrupted (promote.pending): stop, do not run promote-manual --recover by hand, and hand the receipt to an agent; recovery needs the owner and a fresh exclusive window (INFER-620)");
   try {
     rosterWindowTtlSeconds(0, config.windowSeconds * 1000, config.windowSeconds);
   } catch {
@@ -306,11 +329,13 @@ async function unloadAll(fetchImpl: typeof fetch): Promise<void> {
   }
 }
 
+/** Reloads the previous resident through its own API (System One models answer chat with 500). */
 async function restoreModel(model: string, fetchImpl: typeof fetch): Promise<void> {
-  const res = await fetchImpl(`${LLAMASWAP_ORIGIN}/v1/chat/completions`, {
+  const request = gateBWarmupRequest(model);
+  const res = await fetchImpl(`${LLAMASWAP_ORIGIN}${request.path}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ model, messages: [{ role: "user", content: "Reply with exactly OK." }], max_tokens: 2, temperature: 0 }),
+    body: JSON.stringify(request.body),
     signal: AbortSignal.timeout(RESTORE_TIMEOUT_MS),
   });
   await res.arrayBuffer().catch(() => undefined);
@@ -318,20 +343,19 @@ async function restoreModel(model: string, fetchImpl: typeof fetch): Promise<voi
 }
 
 /**
- * One admitted gateway request (INFER-574): the admin key names no model, so a gateway that enforces
- * grant-only answers 403 model_not_allowed before credits, quota or admission. Anything else (an
- * older gateway, or one not restarted with the env) means the model would be open to every key.
+ * Proof of the RUNNING gateway's grant-only policy (INFER-607): the admin-only
+ * GET /admin/models/grant-only returns the loaded list. It reads the gateway's config and nothing
+ * else, so the check sends no backend request and cannot load a model. An older gateway (404), a
+ * malformed body, or a list without the key all mean "not proven".
  */
 async function probeGrantOnly(gatewayOrigin: string, apiKey: string, model: string, fetchImpl: typeof fetch): Promise<boolean> {
   try {
-    const res = await fetchImpl(`${gatewayOrigin}/v1/chat/completions`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-      body: JSON.stringify({ model, messages: [{ role: "user", content: "." }], max_tokens: 1 }),
-      signal: AbortSignal.timeout(15_000),
+    const res = await fetchImpl(`${gatewayOrigin}/admin/models/grant-only`, {
+      headers: { authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(10_000),
     });
-    const body: unknown = await res.json().catch(() => null);
-    return grantOnlyEnforced(res.status, body);
+    if (res.status !== 200) return false;
+    return grantOnlyPolicyLists(await res.json().catch(() => null), model);
   } catch {
     return false;
   }
@@ -496,8 +520,12 @@ async function main(): Promise<void> {
   const safeToRelease = (): boolean => anomaly === null && (!mutated || (!recoveryNeeded && residencyRead && residency.length === 0));
 
   let childError: string | null = null;
-  const changeInsideWindow = async (opened: { runningModels: Array<{ model: string; state: string }> }, deadlineAt: number): Promise<number> => {
+  const changeInsideWindow = async (opened: MaintenanceWindowOpeningEvidence, deadlineAt: number): Promise<number> => {
     log(`window open (exclusive); ${opened.runningModels.length} model(s) reported resident`);
+    // One confirmed m5-jobd hold must cover the whole window (INFER-604); an older gateway that may
+    // renew mid-window, or a hold that ends first, stops here before anything changes.
+    const hold = windowHoldCovers(opened);
+    if (hold !== null) throw new Error(`the maintenance window is not covered by one job-queue hold: ${hold}`);
     target = restoreTarget(opened.runningModels).model;
     // Residency as llama-swap reports it now; anything unexpected stops before the change.
     const before = await readResidency(fetchImpl);
@@ -574,6 +602,8 @@ async function main(): Promise<void> {
             return await changeInsideWindow(opened, deadlineAt);
           } catch (err) {
             childError = errorText(err);
+            // Also an early stop (hold or residency refusal) proves host health before "clean".
+            await checkHost();
             throw err;
           }
         },
@@ -588,10 +618,10 @@ async function main(): Promise<void> {
   }
   const windowClosed = await windowInactive(inputs.gatewayOrigin, apiKey, fetchImpl);
   const endStateVerified = windowClosed && !recoveryNeeded && anomaly === null && closeError === null && (!mutated || (residencyRead && residency.length === 0));
-  const verdict = endStateVerified && promoteOk && residencyRead && residency.length === 0 && (!promoted || attestationWritten) ? "GO" : "NO-GO";
+  const verdict = endStateVerified && promoteOk && residencyRead && residency.length === 0 && attestationWritten ? "GO" : "NO-GO";
   const keySelfRevoked = endStateVerified ? await selfRevoke(inputs.gatewayOrigin, apiKey, process.env["ROSTER_KEY_ALIAS"], fetchImpl) : false;
   writeEvidence(join(outDir, "receipt.json"), `${JSON.stringify({
-    ...summary, ttlSeconds, verdict, startError, closeError, childError, promoteError, windowOpened, windowClosed, promoted, rolledBack,
+    ...summary, ttlSeconds, verdict, startError, closeError, childError, promoteError, promoteOk, mutated, windowOpened, windowClosed, promoted, rolledBack,
     recoveryNeeded, restoreTarget: target, residency, residencyRead, anomaly, attestationWritten, keySelfRevoked,
   }, null, 2)}\n`);
   writeEvidence(join(outDir, "summary.md"), renderRosterSummary({

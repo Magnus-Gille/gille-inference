@@ -13,6 +13,14 @@ import { JOB_SLICE_DIR } from "./job-memory.js";
 export const DEFAULT_JOBD_SOCKET = "/run/m5-jobs/sock/jobd.sock";
 const FRAME_MAX = 32 * 1024;
 
+/** The requested hold is longer than m5-jobd's ceiling; no hold was taken. */
+export class JobQueueHoldTooLongError extends RangeError {
+  constructor(readonly maxTtlS: number) {
+    super(`the M5 job queue holds at most ${maxTtlS}s; shorten the window`);
+    this.name = "JobQueueHoldTooLongError";
+  }
+}
+
 export class JobQueueHoldError extends Error {}
 
 export interface JobQueueHold {
@@ -101,24 +109,22 @@ export class SocketJobWindowHold implements JobWindowHold {
   }
 
   async hold(ttlS: number): Promise<JobQueueHold | null> {
-    let asked = Math.max(10, Math.ceil(ttlS));
-    let response: Record<string, unknown> = {};
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        response = await this.request(this.socketPath, { op: "window_hold", ttl_s: asked, allow_running: false });
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code === "ENOENT" && !this.options.jobEnforce && isEnoent(this.sliceDir)) return null;
-        throw new JobQueueHoldError("the M5 job queue could not be held (no answer from m5-jobd)");
-      }
-      // Longer than the daemon's ceiling: take its maximum once; the window renews it in time.
-      const max = response.max_ttl_s;
-      if (response.ok !== true && response.error === "bad_ttl" && attempt === 0
-        && typeof max === "number" && Number.isSafeInteger(max) && max >= 10 && max < asked) {
-        asked = max;
-        continue;
-      }
-      break;
+    const asked = Math.max(10, Math.ceil(ttlS));
+    let response: Record<string, unknown>;
+    try {
+      response = await this.request(this.socketPath, { op: "window_hold", ttl_s: asked, allow_running: false });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" && !this.options.jobEnforce && isEnoent(this.sliceDir)) return null;
+      throw new JobQueueHoldError("the M5 job queue could not be held (no answer from m5-jobd)");
+    }
+    // Longer than the daemon's ceiling: a shorter hold could not cover the window, so none is
+    // taken (the queue is not paused for a window that will not open) and the caller is told the
+    // maximum.
+    const max = response.max_ttl_s;
+    if (response.ok !== true && response.error === "bad_ttl"
+      && typeof max === "number" && Number.isSafeInteger(max) && max >= 10 && max < asked) {
+      throw new JobQueueHoldTooLongError(max);
     }
     if (response.ok === true && typeof response.id === "string" && response.id.length > 0) return { id: response.id, ttlS: asked };
     const reason = typeof response.error === "string" && /^[a-z_]{1,40}$/.test(response.error) ? response.error : "refused";

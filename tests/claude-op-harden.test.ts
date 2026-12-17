@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -43,6 +43,11 @@ describe("claude-op harden.sh", () => {
     expect(unit).toContain("ProtectProc=invisible");
     expect(unit).toContain("--settings /etc/claude-op/rc-settings.json");
     expect(unit).toContain("--permission-mode default");
+  });
+
+  it("caps the shared Remote Control unit's memory without killing the unit on one OOM (INFER-604)", () => {
+    const unit = heredoc("UNIT");
+    for (const k of ["MemoryHigh=7G", "MemoryMax=8G", "MemorySwapMax=0", "OOMPolicy=continue"]) expect(unit).toContain(k);
   });
 
   it("requires managed-only rules and hooks and disables auto and bypass modes", () => {
@@ -241,6 +246,74 @@ describe("claude-op project-rc.sh", () => {
     expect(p).toContain(".ssh/authorized_keys");
     expect(unit).toContain("NoNewPrivileges=yes");
     expect(unit).not.toContain("ProcSubset=pid");
+  });
+
+  it("keeps the large cap while the running m5-jobd predates policy.json (INFER-624)", () => {
+    const start = p.indexOf("queue_route() {");
+    const dir = mkdtempSync(join(tmpdir(), "prc-"));
+    const policy = join(dir, "policy.json");
+    const fn = p.slice(start, p.indexOf("\n}\n", start) + 3).replaceAll("/etc/m5-jobs/policy.json", policy);
+    expect(fn).toContain(policy);
+    const write = (exe: string) =>
+      writeFileSync(policy, JSON.stringify({ projects: { dronelab: { account: "claude-dronelab", commands: { e: { exe } } } } }));
+    // Stubs: host checks pass; the real python check reads the temp policy (no GNU date needed).
+    const stubs = [
+      'systemctl() { case "$*" in *is-active*) return 0;; *ExecMainStartTimestamp*) [ "$STARTED" = FAIL ] && return 1; echo "$STARTED";; esac; }',
+      'sudo() { [ "$1" = -u ] && shift 2; case "$1" in /usr/bin/python3) shift; python3 "$@";; stat) echo 0;; *) return 0;; esac; }',
+    ].join("\n");
+    const run = (started: string) => {
+      try {
+        execFileSync("bash", ["-c", `${stubs}\n${fn}\nqueue_route dronelab claude-dronelab /x`], {
+          env: { PATH: process.env.PATH, STARTED: started },
+          stdio: "ignore",
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    try {
+      write("/x");
+      expect(run("Thu 2099-01-01 00:00:00.000000 UTC")).toBe(true); // daemon started after the policy
+      expect(run("Sat 2000-01-01 00:00:00.000000 UTC")).toBe(false); // policy changed after the start
+      expect(run("")).toBe(false); // start unknown: never today's midnight
+      expect(run("FAIL")).toBe(false);
+      expect(run("garbage")).toBe(false);
+      write("/other");
+      expect(run("Thu 2099-01-01 00:00:00.000000 UTC")).toBe(false); // command not in the policy
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("gives interactive units 6G and lets the guard spare the project's own queued jobs (INFER-604)", () => {
+    for (const name of ["dronelab"]) {
+      const line = p.slice(p.indexOf(`  ${name})`)).split("\n").find((l) => l.trimStart().startsWith("MEM_HIGH="))!;
+      expect(line).toContain("MEM_HIGH=5G MEM_MAX=6G");
+      expect(line).toContain("SHM=1G");
+      expect(line).toContain("FLOOR=8G");
+    }
+    // Without a working queue route (m5-jobd, policy entry, installed command) dronelab keeps 32G.
+    expect(p).toContain('! queue_route dronelab claude-dronelab /usr/local/lib/m5-jobs/bin/dronelab-eval');
+    // The route check runs only after the unit and its guard are stopped.
+    expect(p.indexOf('! queue_route dronelab')).toBeGreaterThan(p.indexOf('disable_all || { echo "ABORT: could not stop $UNIT"; exit 1; }\nsudo rm -f "$APPLIED"'));
+    expect(p).toContain("MEM_HIGH=30G MEM_MAX=32G SHM=4G FLOOR=16G");
+    // Run the guard's own process-scan pattern against cgroup lines.
+    const guard = block("GRD");
+    const m = /job = re\.compile\((r"[^\n]*\n\s*\+ r"[^)]*)\)/.exec(guard);
+    expect(m).not.toBeNull();
+    const expr = m![1]!.replace(/\n\s*/g, " ");
+    const py = `import re, sys\nproject = "dronelab"\njob = re.compile(${expr})\nfor l in sys.stdin.read().split("\\n"):\n    print("1" if job.fullmatch(l) else "0")`;
+    const lines = [
+      "0::/m5jobs.slice/m5jobs-dronelab.slice/m5job-dronelab-0193b1c2-7d3e-7abc-8def-0123456789ab.service",
+      "0::/m5jobs.slice/m5jobs-sagascript.slice/m5job-sagascript-0193b1c2-7d3e-7abc-8def-0123456789ab.service",
+      "0::/m5jobs.slice/m5jobs-dronelab.slice/m5job-dronelab-0193b1c2-7d3e-7abc-8def-0123456789ab.service/x",
+      "0::/user.slice/user-1000.slice/m5job-dronelab-0193b1c2-7d3e-7abc-8def-0123456789ab.service",
+      "0::/m5jobs.slice/m5jobs-dronelab.slice/m5job-dronelab-../../evil.service",
+    ];
+    const out = execFileSync("python3", ["-I", "-c", py], { input: lines.join("\n"), encoding: "utf8" }).trim().split("\n");
+    expect(out).toEqual(["1", "0", "0", "0", "0"]);
+    expect(guard).toContain("$UID_N $NAME \"0::/system.slice/$UNIT.service\"");
   });
 
   it("guards from the host network namespace and fails closed on scan errors", () => {

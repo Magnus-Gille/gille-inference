@@ -6,11 +6,12 @@ import { describe, expect, it } from "vitest";
 
 import {
   attestationFor,
-  grantOnlyEnforced,
+  grantOnlyPolicyLists,
   grantOnlyListed,
   lastEnvValue,
   parseRosterConfig,
   ROSTER_LIMITS,
+  windowHoldCovers,
   residencyMatches,
   resolvedLlamaSpec,
   resolveSpecText,
@@ -59,12 +60,24 @@ describe("roster config", () => {
     expect(lastEnvValue("X=1\nexport HOMESERVER_GRANT_ONLY_MODELS='a,b'\n", "HOMESERVER_GRANT_ONLY_MODELS")).toBe("a,b");
   });
 
-  it("accepts only a live 403 model_not_allowed as proof of grant-only enforcement", () => {
-    expect(grantOnlyEnforced(403, { error: { code: "model_not_allowed" } })).toBe(true);
-    expect(grantOnlyEnforced(403, { error: { code: "forbidden" } })).toBe(false);
-    expect(grantOnlyEnforced(200, { choices: [] })).toBe(false);
-    expect(grantOnlyEnforced(502, null)).toBe(false);
+  it("accepts only a well-formed running policy that names the key", () => {
+    expect(grantOnlyPolicyLists({ grantOnlyModels: ["qwen4-35b-a3b-q8-swarm"] }, "qwen4-35b-a3b-q8-swarm")).toBe(true);
+    expect(grantOnlyPolicyLists({ grantOnlyModels: [] }, "qwen4-35b-a3b-q8-swarm")).toBe(false);
+    expect(grantOnlyPolicyLists({ grantOnlyModels: "qwen4-35b-a3b-q8-swarm" }, "qwen4-35b-a3b-q8-swarm")).toBe(false);
+    expect(grantOnlyPolicyLists({ grantOnlyModels: ["qwen4-35b-a3b-q8-swarm", 3] }, "qwen4-35b-a3b-q8-swarm")).toBe(false);
+    expect(grantOnlyPolicyLists(null, "qwen4-35b-a3b-q8-swarm")).toBe(false);
   });
+
+  it("starts a change only inside a window covered by one job-queue hold", () => {
+    const end = "2026-12-15T13:00:00.000Z";
+    expect(windowHoldCovers({ expiresAt: end })).toMatch(/older gateway/);
+    expect(windowHoldCovers({ holdModel: "single", expiresAt: end, jobHoldExpiresAt: null })).toBeNull();
+    expect(windowHoldCovers({ holdModel: "single", expiresAt: end, jobHoldExpiresAt: "2026-12-15T13:00:05.000Z" })).toBeNull();
+    expect(windowHoldCovers({ holdModel: "single", expiresAt: end, jobHoldExpiresAt: "2026-12-15T12:59:00.000Z" })).toMatch(/ends before/);
+    expect(windowHoldCovers({ holdModel: "single", expiresAt: end })).toMatch(/missing/);
+    expect(windowHoldCovers({ holdModel: "single", jobHoldExpiresAt: null })).toMatch(/expiresAt/);
+  });
+
 
   it("refuses artifact paths that would add bytes to llama-swap's cmd", () => {
     const base = JSON.parse(CONFIG_TEXT) as Record<string, unknown>;
@@ -122,6 +135,9 @@ describe("runtime and residency", () => {
     expect(rosterWindowTtlSeconds(0, 1800_000, 1800)).toBe(1620);
     expect(rosterWindowTtlSeconds(0, 3600_000, 1800)).toBe(1620);
     expect(() => rosterWindowTtlSeconds(0, 1400_000, 1800)).toThrow(/23 minutes/);
+    // The shortest allowed window still leaves the GGUF hash time above the TTL floor.
+    expect(ROSTER_LIMITS.minWindowSeconds - 180 - ROSTER_LIMITS.minWorkSeconds).toBeGreaterThanOrEqual(240);
+    expect(rosterFinishChecks({ recoveryNeeded: false, windowOpened: true, windowClosed: true, closeError: null, residencyRead: true, residency: [], anomaly: null, promoteOk: true, attestationWritten: false }).every(([ok]) => ok)).toBe(false);
     // The TTL floor holds drain, the whole mutation budget and the abort margin.
     expect(ROSTER_LIMITS.minWorkSeconds).toBeGreaterThanOrEqual(
       ROSTER_LIMITS.drainSeconds + ROSTER_LIMITS.mutationBudgetSeconds + ROSTER_LIMITS.abortBeforeExpirySeconds,
@@ -161,6 +177,10 @@ describe("attestation and finish", () => {
       if (key === "windowOpened") continue; // absent means "opened": the stricter checks apply
       expect(rosterFinishChecks(broken).every(([ok]) => ok)).toBe(false);
     }
+    // A window that changed nothing is clean only if no residency mismatch was observed.
+    const untouched = { ...good, mutated: false, residencyRead: false };
+    expect(rosterFinishChecks(untouched).every(([ok]) => ok)).toBe(true);
+    expect(rosterFinishChecks({ ...untouched, residency: ["qwen3-30b-instruct was not ready"] }).every(([ok]) => ok)).toBe(false);
     // A changed roster without its attestation is not a GO.
     expect(rosterFinishChecks({ ...good, promoted: true, attestationWritten: false }).every(([ok]) => ok)).toBe(false);
     expect(rosterFinishChecks({ ...good, promoted: true, attestationWritten: true }).every(([ok]) => ok)).toBe(true);

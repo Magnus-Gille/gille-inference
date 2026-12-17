@@ -54,11 +54,21 @@ decision on INFER-352.
    check.
 
 Memory headroom (2026-12-14): the dry run refuses unless usable memory, plus the largest declared
-reclaim of any model, covers the plan's largest budgeted load (a pair counts both budgets) plus the
-8 GiB floor. Inside the window, after the opening residency and window are proven, the run checks
+reclaim of any model, covers the plan's largest budgeted load plus the
+8 GiB floor. A pair counts both budgets, or only the larger one when the llama-swap config has no
+`groups:` (llama-swap then stops the running model before it starts the next). That needs the full
+block-YAML config; the key-only roster snapshot that `npm run op -- gate-b` writes cannot prove it,
+so the guided run counts the sum. The dry run prints
+the rule as `pairBudgetRule`, and `--pair a:b` / `--no-pairs` choose the pairs. Inside the window,
+after the opening residency and window are proven, the run takes a fresh host sample and checks
 the same need, raised to the opening resident's own peak plus the floor (its restoration is part of
 the run), against usable memory plus that resident's declared reclaim. If it falls short the run
-stops before its first step; the untouched residency and the usual final checks (residency, window,
+stops before its first step. Each step is also checked again right before its load, against the
+lower of the hold's median after the previous unload and a fresh reading, and a pair's partner is
+checked again after the first model loaded, so a dip later in the run stops it before a load that
+no longer fits. Recovery reloads the opening resident only if a fresh reading fits its budget (or, for
+an unbudgeted resident, the largest drop this run measured for it) plus the floor; otherwise it leaves it unloaded and the window is held for the owner (INFER-624). A
+failed headroom reading, a new OOM kill or the floor at that reading is a safety stop. On a refusal before the first step the untouched residency and the usual final checks (residency, window,
 oom_kill, watch) then decide whether the window is released at once or held to its TTL. Why: the 2026-12-12 run started with 38.9 GiB usable
 (unsupervised processes outside llama-swap, INFER-614), measured three small models and then hit
 the floor on the 59 GiB model with the window held to its TTL. Why not a static "≥ 100 GiB" rule: the

@@ -39,6 +39,13 @@ export function renderStartLeases(starts: readonly PublishedStart[], budgets: Re
 
 export class StartLeaseFile {
   private seq = 0;
+  /**
+   * Cold-start candidates still being decided (published before the decision's reads). Every
+   * write includes them, so a rewrite from the lease registry (another request releasing its lease
+   * meanwhile) can never drop a pending candidate from the fence.
+   */
+  private readonly pending = new Map<number, PublishedStart>();
+  private pendingSeq = 0;
 
   constructor(
     readonly path: string,
@@ -46,9 +53,32 @@ export class StartLeaseFile {
     private readonly log: (message: string) => void = (m) => console.warn(m),
   ) {}
 
-  /** Replace the file with `starts`. Returns false (and logs the error class once per call) on failure. */
+  /** Add a pending candidate and publish it with `starts`; returns its handle, or null on failure. */
+  publishPending(candidate: PublishedStart, starts: readonly PublishedStart[]): number | null {
+    const id = ++this.pendingSeq;
+    this.pending.set(id, candidate);
+    if (this.write(starts)) return id;
+    this.pending.delete(id);
+    return null;
+  }
+
+  /** Drop a pending candidate (decided) and publish `starts`. */
+  settlePending(id: number | null, starts: readonly PublishedStart[]): boolean {
+    if (id !== null) this.pending.delete(id);
+    return this.write(starts);
+  }
+
+  /** Forget a pending candidate without writing (the caller writes next). */
+  dropPending(id: number | null): void {
+    if (id !== null) this.pending.delete(id);
+  }
+
+  /**
+   * Replace the file with `starts` plus every pending candidate. Returns false (and logs the
+   * error class once per call) on failure.
+   */
   write(starts: readonly PublishedStart[]): boolean {
-    const text = renderStartLeases(starts, this.budgets);
+    const text = renderStartLeases([...starts, ...this.pending.values()], this.budgets);
     const tmp = join(dirname(this.path), `.start-leases.${process.pid}.${++this.seq}.tmp`);
     let fd: number | undefined;
     try {

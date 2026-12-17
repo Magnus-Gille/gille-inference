@@ -7,7 +7,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-title" content="Hermes" />
 <meta name="referrer" content="no-referrer" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-RlGP972433c+kD9t/UQB5qQQih8YSaNXUmjbNdK+MP8=' 'sha256-EfQ3zB1213zebx3Xg/UxwHSW8MEreMCpxNVIfiR9/J8='; style-src 'unsafe-inline'; connect-src 'self'; media-src 'self' blob:; base-uri 'none'; form-action 'none'" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-RlGP972433c+kD9t/UQB5qQQih8YSaNXUmjbNdK+MP8=' 'sha256-1SrTN0HY0ri879OHiEKn4giDuxIxzZhoaiysjouO9bE='; style-src 'unsafe-inline'; connect-src 'self'; media-src 'self' blob:; base-uri 'none'; form-action 'none'" />
 <!--
   INFER-617: gille-voice's phone page for Hermes Agent (INFER-613), served by `tailscale serve` on
   the M5 at https://<m5>.<tailnet>.ts.net:8446/ (tailnet only). Derived from src/homeserver/voice.html.
@@ -312,16 +312,16 @@ globalThis.VoiceCore = (() => {
     voiceEl.textContent = "";
     for (const v of list) {
       const o = document.createElement("option");
-      o.value = v.name;
+      o.value = v.voiceURI;
       o.textContent = v.name + " (" + v.lang + (v.localService ? "" : ", molnröst: texten lämnar enheten") + ")";
       voiceEl.appendChild(o);
     }
-    if (userSelectedVoice && prev && list.some(v => v.name === prev)) voiceEl.value = prev;
+    if (userSelectedVoice && prev && list.some(v => v.voiceURI === prev)) voiceEl.value = prev;
     else if (list.length) userSelectedVoice = false;
   }
   if (synth) { loadVoices(); synth.addEventListener?.("voiceschanged", loadVoices); }
   function currentVoice() {
-    return synth ? synth.getVoices().find(v => v.name === voiceEl.value) || null : null;
+    return synth ? synth.getVoices().find(v => v.voiceURI === voiceEl.value) || null : null;
   }
 
   // ── Turn lifecycle. A turn owns the reply stream and its queued utterances. ──────

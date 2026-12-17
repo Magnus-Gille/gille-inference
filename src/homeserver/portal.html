@@ -252,6 +252,8 @@
       verification and cleanup; this is separate from the model's own time limit.
       Minted owner-agent/admin keys can also report exact-run usefulness through a separate,
       key-bound feedback endpoint; this does not change routing or guest telemetry.
+      Some models are reserved for the keys that name them (grant-only); admin keys can read the
+      loaded grant-only list for the operator's roster tool without touching any model.
       Where the operator has enabled it, owner calls may opt out of content logging one call at a time with
       <span class="badge mono">X-Content-Capture: none</span> (or
       <span class="badge mono">content_capture: "none"</span> on the MCP ask and code-loop tools);
@@ -788,6 +790,15 @@ EOF</pre>
           <span class="badge mono">{total_tokens, total_requests, since}</span> — summed across
           everything the box has ever served (survives restarts). No per-user, per-key, or
           per-model detail is exposed. This powers the &#8220;Served so far&#8221; card above.
+        </p>
+
+        <p><strong>Grant-only policy (admin key):</strong></p>
+        <pre>printf 'Authorization: Bearer %s\n' "$HS_ADMIN_KEY" \
+  | curl -H @- https://inference.example.com/admin/models/grant-only</pre>
+        <p>
+          Returns <span class="badge mono">{grantOnlyModels}</span>, the list the running gateway has
+          loaded. It reads only the gateway's configuration: no model is contacted or loaded. Other
+          keys are refused, and grant-only models never appear in their model lists.
         </p>
 
         <p><strong>Operator M5 usage summary (monitor/admin key):</strong></p>

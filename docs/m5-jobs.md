@@ -16,6 +16,13 @@ What this gives:
 
 ## Using it (project accounts and the owner)
 
+Each job runs as its project's account (the same account as the project's interactive Remote
+Control session, if any) in a transient unit with no network, no devices, and **its own PID
+namespace and `/proc`** (`PrivatePIDs=yes`). The interactive session's processes are therefore
+invisible and unreachable from the job. That needs systemd 257 or newer. On an older systemd,
+`install.sh` refuses to install, and `m5-jobd` does not start the job at all: the job fails with
+`pid_isolation_unavailable`.
+
 ```bash
 m5-job submit eval --mem 24 --runtime 8h -- --arms 3 --seed 7   # queue; prints the job id
 m5-job queue                                                    # what runs, what waits, and why
@@ -44,10 +51,32 @@ m5-job cancel <id>
 - A job that does not fit waits. `m5-job queue` shows the reason (`no_free_slot`, `host_memory`,
   `window_hold`, `gateway_start_unknown`, ...).
 
-**Project jobs before PR 3.** Until PR 3 of INFER-604 changes the project RC guard
-(`deploy/claude-op/project-rc.sh`), the running `claude-rc-<project>-guard` kills any process of
-the project's account outside its RC unit, including its queued jobs. Until then use the queue for
-owner jobs only and do not install project commands.
+**Project jobs and the project RC units.** A project's interactive unit
+(`deploy/claude-op/project-rc.sh`, `claude-rc-<project>`) is capped at 6G (MemoryHigh 5G, /dev/shm
+1G) once the project has a queue route (dronelab now; sagascript keeps 40G until its policy entry
+and command exist); heavy runs go through the queue. Its guard spares the project's own queued jobs: a process of
+the account may run only in its RC unit, its console unit, or exactly
+`/m5jobs.slice/m5jobs-<project>.slice/m5job-<project>-<uuid>.service`. The guard's memory floor is
+8G, below the queue's and the gateway's 20G reserve. A project unit installed before this change
+keeps its old guard until `project-rc.sh add <project>` is re-run; do not install project commands
+before that.
+
+**Host guard lift.** `sudo m5-host-guard lift <minutes>` (at most 230) also holds the queue
+(`window_hold`, `allow_running=true`, the lift plus 10 minutes): running jobs continue, nothing new
+starts until `restore` (or the lift's own timer). Each restore attempt first takes a fresh
+15-minute hold, so a restore that keeps failing never lets jobs start on an uncapped host; the
+hold is released only after the caps are back (or at the end of `rollback`), and its id is kept
+when m5-jobd does not confirm the release. If the queue is installed but `m5-jobd` is not
+listening, does not answer or refuses, the lift is refused and the cap stays.
+The lift also writes the root-owned marker `/run/m5-host-guard-lift.active` before taking the
+hold and removes it only after the caps are back. `m5-jobd` itself refuses to start any job
+(reason `host_guard_lift`) while that marker exists or cannot be read safely, so the queue stays
+closed even if every hold expires during a stalled restore. A new lift is refused while the marker is
+left over from an unfinished restore; run `restore` first. A new lift keeps any hold ids an
+earlier restore could not get confirmed released.
+
+**Shared Remote Control unit.** `claude-rc.service` (claude-op, `harden.sh`) runs with
+MemoryHigh 7G / MemoryMax 8G, no swap and `OOMPolicy=continue`.
 
 GPU work is not queued here: it still needs an exclusive maintenance window (INFER-599/563).
 While such a window is held, no job starts, and a window cannot open while a job runs.
@@ -93,6 +122,16 @@ Adding a project: add it to `/etc/m5-jobs/policy.json`, put its command(s) as ro
 files in `/usr/local/lib/m5-jobs/bin/`, re-run `install` (creates the work directory), then
 `sudo systemctl restart m5-jobd`. A queued job survives a daemon restart; after a host reboot,
 jobs that were running are marked `failed (host_reboot)` and never rerun automatically.
+
+### Upgrade order (PR 3a)
+
+1. Host guard first (`deploy/host-guard/install.sh apply` at the new SHA), with no lift active.
+2. Then m5-jobs (`install.sh install`) with an empty queue (`m5-job queue` shows nothing running).
+   From here every job has its own PID namespace, and m5-jobd also treats a leftover lift drop-in
+   as a lift.
+3. Last, `project-rc.sh add <project>`. Its guard spares only queued jobs whose unit has
+   `PrivatePIDs=yes`. The interactive cap drops to 6 GiB only when the running m5-jobd accepts
+   the account and the project's command is installed; until then the unit keeps its old caps.
 
 ## Turning on the gateway side
 

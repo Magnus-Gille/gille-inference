@@ -36,6 +36,7 @@ describe("ExclusiveMaintenanceWindow", () => {
     });
 
     const opened = await window.open({ ttlMs: 60_000, drainTimeoutMs: 100, model: "m1", purpose: "test" });
+    expect(opened.evidence).toMatchObject({ holdModel: "single", jobHoldExpiresAt: null });
     expect(opened.evidence).toMatchObject({ mode: "exclusive", inflight: 0, ownerQueued: 0 });
     await expect(ctrl.acquire(req("owner"))).rejects.toBeInstanceOf(AdmissionRejected);
     await expect(ctrl.acquire(req("guest"))).rejects.toBeInstanceOf(AdmissionRejected);

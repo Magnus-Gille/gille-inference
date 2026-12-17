@@ -43,7 +43,9 @@ MAX_TEXT = 3000         # bytes of message text, as the autonomy hook
 MAX_SENT_KEYS = 2000    # remembered sent alerts (for their "cleared" message)
 STALE_S = 300           # an older snapshot is not trusted for clears or raises
 STALE_KEY = "observer-stale"
+REINSTALL_MARKER = "reinstalled"  # see install.sh
 PREFIX = "M5[observe]"
+MORE_LINE = "…and %d more, sent next run (host_snapshot view=alerts)"
 SEND_ERRORS = (OSError, urllib.error.URLError, http.client.HTTPException, ValueError)
 
 
@@ -166,38 +168,67 @@ def load_snapshot(obs_dir, now):
     return gen, [a for a in alerts if isinstance(a, dict) and isinstance(a.get("key"), str)]
 
 
-def plan(alerts, gen, state):
-    """(message lines, new state) from the snapshot's alerts and what was already sent."""
+def plan(alerts, gen, state, host="", reinstalled=False):
+    """(message lines, new state) from the snapshot's alerts and what was already sent.
+
+    Only events that fit in this one message (MAX_LINES lines and MAX_TEXT bytes) change the
+    state; the rest stay pending and go out on the next run, so a burst never drops an alert.
+    """
     first = state is None
     sent = dict(state["sent"]) if state else {}
     active = {a["key"] for a in alerts}
     # A truncated alert list may lack active alerts: nothing is cleared from it.
     truncated = "alerts-truncated" in active
-    lines = []
+    events = []  # (line, key, raise?)
+    seen = set()  # one snapshot may repeat a key (e.g. a process with several sockets)
     for a in alerts:
-        if a.get("severity") == "critical" and a["key"] not in sent:
-            lines.append("CRITICAL: " + clean(a.get("text") or a["key"]))
-            sent[a["key"]] = gen
+        key = a["key"]
+        if a.get("severity") == "critical" and key not in sent and key not in seen:
+            seen.add(key)
+            events.append(("CRITICAL: " + clean(a.get("text") or key), key, True))
+    # New criticals go first; clears that do not fit stay in the state as pending, and the state
+    # bound below never drops a pending clear before a hard cap (INFER-624).
     for k in sorted(sent):
         if k not in active and not truncated:
-            lines.append("cleared: " + clean(k, 120))
-            del sent[k]
-    if len(sent) > MAX_SENT_KEYS:  # bound the state with keys that are no longer active only
-        gone = sorted((v, k) for k, v in sent.items() if k not in active)
-        for _, k in gone[: len(sent) - MAX_SENT_KEYS]:
-            del sent[k]
+            events.append(("cleared: " + clean(k, 120), k, False))
+    lines = []
     if first:
-        n = sum(1 for line in lines if line.startswith("CRITICAL"))
-        lines.insert(0, "notifier started; %d critical alert(s) now" % n)
+        n = sum(1 for e in events if e[2])
+        lines.append("notifier started; %d critical alert(s) now" % n)
+    elif reinstalled:
+        # A reinstall proves delivery again while the sent state (and its pending clears) stays.
+        n = len({a["key"] for a in alerts if a.get("severity") == "critical"})
+        lines.append("notifier reinstalled; %d critical alert(s) open" % n)
+    used = len(("%s %s:" % (PREFIX, host)).encode()) + sum(len(line.encode()) + 1 for line in lines)
+    taken = 0
+    for line, key, is_raise in events:
+        size = len(line.encode()) + 1
+        left = len(events) - taken - 1  # events after this one, if it is taken
+        reserve = len((MORE_LINE % left).encode()) + 1 if left > 0 else 0
+        if len(lines) >= MAX_LINES or used + size + reserve > MAX_TEXT:
+            break
+        lines.append(line)
+        used += size
+        taken += 1
+        if is_raise:
+            sent[key] = gen
+        else:
+            del sent[key]
+    if taken < len(events):
+        lines.append(MORE_LINE % (len(events) - taken))
+    # Bound the state. Without a truncated list every inactive key is a pending clear, so only a
+    # hard cap may drop one; with a truncated list nothing is cleared and old keys go first.
+    cap = MAX_SENT_KEYS if truncated else 2 * MAX_SENT_KEYS
+    if len(sent) > cap:
+        gone = sorted((v, k) for k, v in sent.items() if k not in active)
+        for _, k in gone[: len(sent) - cap]:
+            del sent[k]
     return lines, {"sent": sent}
 
 
 def render(lines, host):
-    head = "%s %s:" % (PREFIX, host)
-    body = lines[:MAX_LINES]
-    if len(lines) > MAX_LINES:
-        body.append("…and %d more (host_snapshot view=alerts)" % (len(lines) - MAX_LINES))
-    text = "\n".join([head] + body)
+    # plan() already keeps a message within MAX_LINES and MAX_TEXT; this is only a last guard.
+    text = "\n".join(["%s %s:" % (PREFIX, host)] + lines)
     return text if len(text.encode()) <= MAX_TEXT else text.encode()[: MAX_TEXT - 3].decode("utf-8", "ignore") + "…"
 
 
@@ -218,6 +249,9 @@ def main():
     now = a.now if a.now is not None else datetime.datetime.now(datetime.timezone.utc).timestamp()
     state_path = os.path.join(a.state, "state.json")
     state = load_state(state_path)
+    # Written by install as this account: the next accepted message proves the route again.
+    marker = os.path.join(a.state, REINSTALL_MARKER)
+    reinstalled = os.path.lexists(marker)
     gen, alerts = load_snapshot(a.observer, now)
     if gen is None:
         # Nothing is raised or cleared from an old or missing snapshot. Before the first state it
@@ -229,7 +263,7 @@ def main():
         lines = ["CRITICAL: " + alerts + " (the observer may be down)"]
         new_state = {"sent": dict(state["sent"], **{STALE_KEY: stamp})}
     else:
-        lines, new_state = plan(alerts, gen, state)
+        lines, new_state = plan(alerts, gen, state, host, reinstalled)
     if lines:
         text = render(lines, host)
         if a.dry_run:
@@ -247,6 +281,14 @@ def main():
             write_atomic(state_path, json.dumps(new_state, sort_keys=True))
         except OSError as e:
             print("<3>m5-observe-notify: state not saved (%s); the last message may repeat" % type(e).__name__, flush=True)
+            return 1
+    if not a.dry_run and reinstalled and lines and gen is not None:
+        try:
+            os.unlink(marker)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            print("<3>m5-observe-notify: reinstall marker not removed (%s)" % type(e).__name__, flush=True)
             return 1
     return 0
 

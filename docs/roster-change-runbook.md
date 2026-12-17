@@ -26,8 +26,7 @@ cd ~/repos/gille-inference && git checkout main && git pull --ff-only && npm ci
 npm run op -- roster run
 ```
 
-The tool checks the checkout and the box, asks for the sudo password, and makes the model file and
-runtime read-only for group and others. It mints a short-lived admin key
+The tool checks the checkout and the box and asks for the sudo password. It mints a short-lived admin key
 `op-roster-<run>-k<n>` (2 h) that nobody sees, and dry-runs the runner as root in the unit's exact
 environment. Then it asks the owner to type `roster`, starts the transient root unit and waits.
 When the unit has exited, it verifies the receipt, revokes the key and prints the result block for
@@ -35,14 +34,18 @@ the ticket.
 
 Inside the unit the runner:
 
-0. Re-checks everything the dry run checked, itself and as root: the GGUF hash, the runtime's
-   `--version`, that no directory on the way to an artifact is group- or world-writable, that the
-   gateway's own `gateway.env` lists the key in `HOMESERVER_GRANT_ONLY_MODELS` when the config says
-   `grantOnly: true` (last assignment, as systemd reads it), that the **running** gateway answers
-   403 `model_not_allowed` for the key to the runner's own admin key (which names no model; one
-   admitted gateway request, also in the dry run), and that the listeners on the gateway port and 8091 belong to home-gateway and
-   llama-swap.
-1. Opens the exclusive maintenance window (config: 26–60 minutes; the TTL ends 3 minutes before
+0. Validates that no directory on the way to an artifact, and no artifact (GGUF, runtime,
+   projector), is group- or world-writable; anything else is refused, in the dry run too. The tool
+   changes no permissions itself: a write handle opened before a chmod would survive it, so the
+   owner runs `chmod go-w` on the files before the run (for SWARM's GGUF:
+   `chmod go-w ~/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q8_0.gguf`). It re-checks the GGUF hash, the runtime's `--version`, that
+   `gateway.env` lists the key in `HOMESERVER_GRANT_ONLY_MODELS` when the config says
+   `grantOnly: true` (last assignment, as systemd reads it), and that the **running** gateway hides
+   the key: the admin-only `GET /admin/models/grant-only` must list it. That endpoint returns the
+   gateway's loaded list and reads nothing else, so the check sends no backend request and cannot
+   load a model (also in the dry run). An older gateway answers 404 and the run is refused. Finally the listeners on the gateway
+   port and 8091 must belong to home-gateway and llama-swap.
+1. Opens the exclusive maintenance window (config: 30–60 minutes; the TTL ends 3 minutes before
    the approved end, after the GGUF hash) and drains for at most 60 s.
 2. Refuses, without changing anything, unless at most one model was ready and `/running`
    matches the window's evidence.
@@ -78,11 +81,32 @@ hash that was verified at promotion time; it does not re-hash the file later.
 - **Rolled back:** the previous config is live again and the receipt says why. Fix the spec in a
   PR and run again.
 - **Recovery record left (`promote.pending`):** the transaction was interrupted between backup and
-  verified rollback. Leave it to an agent, which follows `tsx scripts/promote-manual.ts --recover`
-  in `deploy/README.md`. Run nothing else on the GPU first.
+  verified rollback. **Do not run `promote-manual --recover` by hand**: it replaces the live config
+  and restarts llama-swap, and once the failed run's fence has expired that restart would happen
+  while the gateway admits traffic (an INFER-563 violation). Recovery is an owner-confirmed step
+  inside a fresh, verified exclusive window held through residency restoration; until a guided
+  procedure for it exists (INFER-620), stop, keep the GPU otherwise idle, and hand the receipt to an
+  agent, which files the incident and asks the owner.
+- **Restoring the previous resident:** a System One decision model (for example `clef-flash`) is
+  reloaded through `/v1/systemone`, every other model with a 1-token chat request, the same
+  requests gate B uses.
 - **Residency not restored or host anomaly:** the window stays fenced only until its TTL, then
   traffic resumes. Look at
   `systemctl status llama-swap`, `journalctl -u <run>` and the receipt before anything else.
+
+## Stopping a run
+
+`npm run op -- roster stop` or `abort` sends SIGTERM. The runner never cuts a transaction: it
+finishes promotion or rollback, unloads and restores, and only then exits. systemd waits up to the
+full mutation budget plus margin (`TimeoutStopSec` = 1,500 s) before it would kill the unit, and the
+short-lived key outlives that.
+
+## Known dependency
+
+The exclusive window takes an `m5-jobd` hold (INFER-604). Before it changes anything, the runner
+requires the window's evidence to report `holdModel: "single"` (one confirmed hold, never renewed
+mid-window) and a `jobHoldExpiresAt` that is null (no queue installed) or not before the window's
+`expiresAt`. An older gateway is refused before the change starts, and the window is released.
 
 ## What it never does
 

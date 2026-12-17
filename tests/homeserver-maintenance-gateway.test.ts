@@ -1,3 +1,4 @@
+import { windowHoldCovers } from "../src/homeserver/roster-change.js";
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdtempSync } from "node:fs";
@@ -221,6 +222,16 @@ describe("exclusive maintenance fences every inference lane (#196)", () => {
   });
 });
 
+describe("running grant-only policy for the roster runner (INFER-607)", () => {
+  it("returns the loaded list to admin keys only", async () => {
+    const admin = await fetch(url("/admin/models/grant-only"), { headers: auth(ownerKey) });
+    expect(admin.status).toBe(200);
+    expect(await admin.json()).toEqual({ grantOnlyModels: [] });
+    const guest = await fetch(url("/admin/models/grant-only"), { headers: auth(guestKey) });
+    expect(guest.status).not.toBe(200);
+  });
+});
+
 describe("repository-owned exclusive window API couples the fence to the GPU lease (#196)", () => {
   it("opens only after lease + stable residency and closes with the opaque token", async () => {
     const opened = await fetch(url("/admin/maintenance/window"), {
@@ -229,9 +240,11 @@ describe("repository-owned exclusive window API couples the fence to the GPU lea
       body: JSON.stringify({ action: "open", ttlSeconds: 60, drainTimeoutSeconds: 2 }),
     });
     expect(opened.status).toBe(201);
-    const body = await opened.json() as { token: string; evidence: { mode: string } };
+    const body = await opened.json() as { token: string; evidence: { mode: string } & Record<string, unknown> };
     expect(body.token.length).toBeGreaterThan(0);
     expect(body.evidence.mode).toBe("exclusive");
+    // INFER-607: the roster runner accepts exactly this evidence (one hold, or no queue at all).
+    expect(windowHoldCovers(body.evidence)).toBeNull();
     expect((await chat(ownerKey)).status).toBe(503);
     expect((await chat(guestKey)).status).toBe(503);
 
