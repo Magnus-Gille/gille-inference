@@ -127,9 +127,15 @@ validate_settings() {
       || die "SSH_PORT must be one port in 1..65535"
     [ -n "$found" ] || [ -n "${SSH_PORT:-}" ] || die "cannot discover the ssh port; set SSH_PORT"
     # Cross-check: every port a running sshd listens on must be accounted for by the trusted
-    # configuration or SSH_PORT, else new ssh connections on it would be dropped.
+    # configuration or SSH_PORT, else new ssh connections on it would be dropped. A socket counts
+    # when any holder is a process named exactly "sshd", and only on a non-loopback address: a
+    # loopback listener is never reachable over the tailnet, and OpenSSH 9.8+ "sshd-session"
+    # sockets are clients' port forwards, not ssh ports (INFER-616). Older OpenSSH names the
+    # session child "sshd" too, so a non-loopback forward there still aborts (fails safe).
     local live
-    for live in $(ss -Hltnp 2>/dev/null | awk '/"sshd/ {p = $4; sub(/.*:/, "", p); print p}' | sort -u); do
+    for live in $(ss -Hltnp 2>/dev/null | awk '$0 ~ /[(,]\("sshd",/ {a = $4; p = a; sub(/.*:/, "", p); sub(/:[^:]*$/, "", a)
+        sub(/%[^%]*$/, "", a)
+        if (a ~ /^127\./ || a == "[::1]" || a == "::1" || a ~ /^\[::ffff:127\./) next; print p}' | sort -u); do
       [[ " $found ${SSH_PORT:-} 22 " == *" $live "* ]] \
         || die "sshd listens on port $live, which its configuration does not show; set SSH_PORT=$live after checking. Nothing changed."
     done
