@@ -127,9 +127,13 @@ validate_settings() {
       || die "SSH_PORT must be one port in 1..65535"
     [ -n "$found" ] || [ -n "${SSH_PORT:-}" ] || die "cannot discover the ssh port; set SSH_PORT"
     # Cross-check: every port a running sshd listens on must be accounted for by the trusted
-    # configuration or SSH_PORT, else new ssh connections on it would be dropped.
+    # configuration or SSH_PORT, else new ssh connections on it would be dropped. Only the sshd
+    # listener itself counts, and only on a non-loopback address: a loopback listener is never
+    # reachable over the tailnet, and an "sshd-session" (or "sshd: user") socket is a client's
+    # port forward, not an ssh port (INFER-616).
     local live
-    for live in $(ss -Hltnp 2>/dev/null | awk '/"sshd/ {p = $4; sub(/.*:/, "", p); print p}' | sort -u); do
+    for live in $(ss -Hltnp 2>/dev/null | awk '$0 ~ /\(\("sshd",/ {a = $4; p = a; sub(/.*:/, "", p); sub(/:[^:]*$/, "", a)
+        if (a ~ /^127\./ || a == "[::1]" || a == "::1" || a ~ /^\[::ffff:127\./) next; print p}' | sort -u); do
       [[ " $found ${SSH_PORT:-} 22 " == *" $live "* ]] \
         || die "sshd listens on port $live, which its configuration does not show; set SSH_PORT=$live after checking. Nothing changed."
     done

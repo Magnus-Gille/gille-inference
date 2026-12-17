@@ -353,6 +353,21 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
     expect(r.stdout).toContain("owned by magnus, not root");
   });
 
+  it("ignores ssh port forwards: loopback listeners and sshd-session sockets (INFER-616)", () => {
+    env.STUB_SS_EXTRA = [
+      "tcp LISTEN 0 128 127.0.0.1:55688 0.0.0.0:* users:((\"sshd-session\",pid=3,fd=9))",
+      "tcp LISTEN 0 128 [::1]:55689 [::]:* users:((\"sshd\",pid=4,fd=9))",
+      "tcp LISTEN 0 128 100.64.1.2:55690 0.0.0.0:* users:((\"sshd-session\",pid=5,fd=9))",
+    ].join("\n");
+    const r = run("plan");
+    expect(r.stderr).not.toContain("sshd listens on port");
+    expect(r.stdout + r.stderr).not.toMatch(/55688|55689/);
+    // A forward bound to the tailnet is not an ssh port: it is not added to the allow-list.
+    const allow = (r.stdout + r.stderr).split("\n").find((l) => l.includes("allow tcp {")) ?? "";
+    expect(allow).toContain("22");
+    expect(allow).not.toContain("55690");
+  });
+
   it("refuses when a running sshd listens on a port its configuration does not show", () => {
     env.STUB_SS_EXTRA = "tcp LISTEN 0 128 0.0.0.0:2200 0.0.0.0:* users:((\"sshd\",pid=2,fd=3))";
     const r = run("apply");
