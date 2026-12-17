@@ -358,14 +358,22 @@ describe.skipIf(process.platform !== "linux")("m5-host-guard (INFER-595)", () =>
       "tcp LISTEN 0 128 127.0.0.1:55688 0.0.0.0:* users:((\"sshd-session\",pid=3,fd=9))",
       "tcp LISTEN 0 128 [::1]:55689 [::]:* users:((\"sshd\",pid=4,fd=9))",
       "tcp LISTEN 0 128 100.64.1.2:55690 0.0.0.0:* users:((\"sshd-session\",pid=5,fd=9))",
+      "tcp LISTEN 0 128 [::1]%lo:55691 [::]:* users:((\"sshd\",pid=6,fd=9))",
     ].join("\n");
     const r = run("plan");
     expect(r.stderr).not.toContain("sshd listens on port");
-    expect(r.stdout + r.stderr).not.toMatch(/55688|55689/);
+    expect(r.stdout + r.stderr).not.toMatch(/55688|55689|55691/);
     // A forward bound to the tailnet is not an ssh port: it is not added to the allow-list.
     const allow = (r.stdout + r.stderr).split("\n").find((l) => l.includes("allow tcp {")) ?? "";
     expect(allow).toContain("22");
     expect(allow).not.toContain("55690");
+  });
+
+  it("still sees sshd when another holder (systemd socket activation) is listed first", () => {
+    env.STUB_SS_EXTRA = "tcp LISTEN 0 128 0.0.0.0:2201 0.0.0.0:* users:((\"systemd\",pid=1,fd=50),(\"sshd\",pid=900,fd=3))";
+    const r = run("plan");
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("sshd listens on port 2201");
   });
 
   it("refuses when a running sshd listens on a port its configuration does not show", () => {
