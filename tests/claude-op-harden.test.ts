@@ -457,3 +457,59 @@ describe("claude-op project allowlist (INFER-621)", () => {
     expect(p).toContain("if ! sudo test -e /etc/claude-code/managed-settings.d && ! sudo test -L /etc/claude-code/managed-settings.d; then");
   });
 });
+
+// INFER-623: every script project-rc.sh writes must parse after the heredoc expands (an apostrophe
+// inside the guard's embedded python once made guard.sh a syntax error, so the unit could not run),
+// and a guard memory kill must leave a readable event and a revive marker.
+describe("project-rc.sh generated scripts and revive (INFER-623)", () => {
+  const SCRIPT_P = "deploy/claude-op/project-rc.sh";
+  const p = readFileSync(SCRIPT_P, "utf8");
+  const env = {
+    ...process.env, ETC: "/E", STATE: "/s", UNIT: "claude-rc-x", NAME: "x", MEM_MAX: "6G", FLOOR: "8G",
+    CONSOLE: "c", TABLE: "t", ACCT: "a", UID_N: "1", CPU_QUOTA: "1600%", BACKEND_PORT: "8091", FOLDER: "/f",
+  };
+  const render = (tag: string, writer: string): string => {
+    const start = p.indexOf(`${writer} >/dev/null <<${tag}\n`);
+    expect(start, `writer for ${tag}`).toBeGreaterThan(0);
+    const end = p.indexOf(`\n${tag}\n`, start);
+    const body = `cat <<${tag}\n` + p.slice(p.indexOf("\n", start) + 1, end) + `\n${tag}\n`;
+    return execFileSync("bash", ["-c", body], { env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  };
+  const dir = mkdtempSync(join(tmpdir(), "infer-623-"));
+
+  for (const [tag, writer] of [
+    ["GRD", 'sudo tee "$ETC/guard.sh"'], ["CHK", 'sudo tee "$ETC/check-egress.sh"'],
+    ["REV", 'sudo tee "$ETC/revive.sh"'], ["VIEW", 'sudo tee "$ETC/check-view.sh"'],
+  ] as const) {
+    it(`writes a ${tag} script that bash can parse`, () => {
+      const file = join(dir, `${tag}.sh`);
+      writeFileSync(file, render(tag, writer));
+      execFileSync("bash", ["-n", file]);
+    });
+  }
+
+  it("marks only memory kills for revive and logs every kill for the next session", () => {
+    const guard = render("GRD", 'sudo tee "$ETC/guard.sh"');
+    const fn = guard.slice(guard.indexOf("kill_unit() {"), guard.indexOf("\n}\n", guard.indexOf("kill_unit() {")) + 3);
+    const state = mkdtempSync(join(tmpdir(), "infer-623-state-"));
+    const script = fn.replaceAll("/s/", `${state}/`).replace(/systemctl stop[^\n]*/, "true");
+    execFileSync("bash", ["-c", `${script}\ncg=/nonexistent\nkill_unit "egress missing"\nkill_unit "MemAvailable '1' KiB < 2 KiB" memory`],
+      { env: { ...process.env, TZ: "UTC" }, stdio: "pipe" });
+    const log = readFileSync(join(state, "events.log"), "utf8").trim().split("\n");
+    expect(log[0]).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ guard killed the unit: egress missing; it stays stopped/);
+    expect(log[1]).toContain("it restarts by itself once MemAvailable >= 6G + 8G");
+    expect(readFileSync(join(state, "revive"), "utf8")).toBe("");
+    rmSync(state, { recursive: true });
+  });
+
+  it("revives only an enabled unit after a marked kill, under the project lock, and never during add", () => {
+    const rev = render("REV", 'sudo tee "$ETC/revive.sh"');
+    expect(rev).toContain("[ -e /s/revive ] || exit 0");
+    expect(rev).toContain("flock -n 8 || exit 0");
+    expect(rev).toContain("systemctl is-enabled --quiet claude-rc-x.service");
+    expect(p).toContain('for u in "$REVIVE.timer" "$UNIT" "$GUARD"; do');
+    expect(p).toContain('sudo systemctl enable --now "$REVIVE.timer"');
+    expect(p).toContain("ALLOW_SESSION_INTERRUPT");
+    expect(p).toContain("StateDirectory=$UNIT");
+  });
+});
