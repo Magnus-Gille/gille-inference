@@ -60,7 +60,7 @@ Approved projects (a new one, or bigger caps, needs a reviewed change to the all
 
 | Name | Account and folder | Caps | Ticket |
 | --- | --- | --- | --- |
-| `sagascript` | `claude-sagascript`, `~/work/sagascript` | 40 GiB, 16 CPUs, 1 session, 16 GiB host reserve (stays until the job queue has a route for it) | INFER-591 |
+| `sagascript` | `claude-sagascript`, `~/work/sagascript` | 40 GiB, 16 CPUs, 1 session, 16 GiB host reserve (stays until the job queue has a route for it); permission allowlist [`projects/sagascript.json`](../deploy/claude-op/projects/sagascript.json) (INFER-590) | INFER-591 |
 | `dronelab` | `claude-dronelab`, `~/work/dronelab` | 6 GiB (MemoryHigh 5 GiB, /dev/shm 1 GiB), 16 CPUs, 2 sessions, 8 GiB host reserve, model servers on UNIX sockets only; heavy work goes through the M5 job queue (INFER-604); permission allowlist [`projects/dronelab.json`](../deploy/claude-op/projects/dronelab.json) (INFER-621) | INFER-596 |
 
 ### Project permission allowlist (INFER-621)
@@ -138,6 +138,16 @@ as URL: the host rule denies `curl *localhost*`), `hf`, and common read/file/pro
 `refs/heads/main`), `--mirror`, `--all`, reading or editing `~/.ssh` with the file tools, editing `~/.claude.json`, shell profiles and
 `~/.local/bin`. Still prompted: bare `git push`, forced, deleting and pruning pushes, `git <options> push`, edits outside
 `~/work`, and every command not on the list (for example general `curl` or `wget`).
+
+**Sagascript** (`projects/sagascript.json`, INFER-590): the drone-lab rules without the model-server,
+`curl --unix-socket`, `hf`, `ss` and `m5-job` entries (sagascript has no queue route yet), plus the
+Rust and Node build tools (`cargo`, `rustup`, `rustc`, `~/.cargo/bin/*`, `npm`, `npx`, `node`),
+`/usr/bin/time` and `nice`. Its purpose is building Sagascript for Linux/CPU in the account's home
+and running the SoU40 diarization benchmark against the read-only fixture
+`/var/lib/gille-build-fixtures/sou40-v1` (INFER-571), which the unit can read through
+`ProtectSystem=strict` without any rule: reads through Bash never prompt, and a `Read(//var/lib/...)`
+rule would be refused by the validator. It additionally denies editing `~/.cargo/config*` and
+`~/.cargo/env`. Same denies and prompts for pushes as drone-lab.
 
 Apply (owner, needs sudo; restarts the unit and archives open sessions):
 `ACCEPT_UNPROMPTED_PUSH=Magnus-Gille/drone-lab ACCEPT_CLAUDE_SHA256=$(sudo cat /etc/claude-op/projects/dronelab/claude.sha256) bash deploy/claude-op/project-rc.sh add dronelab`

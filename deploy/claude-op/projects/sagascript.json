@@ -1,0 +1,48 @@
+{
+  "permissions": {
+    "allow": [
+      "Edit(~/work/**)",
+      "Read(~/**)",
+      "Read(//tmp/**)",
+      "Bash(git *)",
+      "Bash(python3 *)", "Bash(python *)", "Bash(pytest *)", "Bash(.venv/bin/*)",
+      "Bash(pip *)", "Bash(pip3 *)", "Bash(uv *)",
+      "Bash(bash *)", "Bash(sh *)", "Bash(./*)", "Bash(source *)", "Bash(make *)",
+      "Bash(cargo *)", "Bash(rustup *)", "Bash(rustc *)",
+      "Bash(~/.cargo/bin/*)", "Bash(/home/claude-sagascript/.cargo/bin/*)",
+      "Bash(npm *)", "Bash(npx *)", "Bash(node *)",
+      "Bash(/usr/bin/time *)", "Bash(nice *)",
+      "Bash(nohup *)", "Bash(timeout *)", "Bash(env *)", "Bash(xargs *)", "Bash(tee *)",
+      "Bash(ls *)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(grep *)", "Bash(rg *)",
+      "Bash(find *)", "Bash(wc *)", "Bash(sort *)", "Bash(uniq *)", "Bash(cut *)", "Bash(tr *)",
+      "Bash(diff *)", "Bash(jq *)", "Bash(sed *)", "Bash(awk *)", "Bash(column *)",
+      "Bash(du *)", "Bash(df *)", "Bash(free *)", "Bash(nproc *)", "Bash(uptime *)",
+      "Bash(date *)", "Bash(sleep *)", "Bash(echo *)", "Bash(printf *)", "Bash(pwd *)",
+      "Bash(which *)", "Bash(file *)", "Bash(stat *)", "Bash(realpath *)", "Bash(basename *)",
+      "Bash(dirname *)", "Bash(mktemp *)", "Bash(numfmt *)", "Bash(test *)", "Bash(true *)",
+      "Bash(wait *)", "Bash(jobs *)",
+      "Bash(pgrep -f -- *)", "Bash(pgrep -x -- *)", "Bash(top -bn1)",
+      "Bash(sha256sum *)", "Bash(md5sum *)", "Bash(gzip *)", "Bash(gunzip *)", "Bash(zcat *)",
+      "Bash(tar *)", "Bash(unzip *)",
+      "Bash(mkdir *)", "Bash(cp *)", "Bash(mv *)", "Bash(rm *)", "Bash(touch *)", "Bash(ln *)",
+      "Bash(chmod *)",
+      "Bash(kill *)", "Bash(pkill *)"
+    ],
+    "ask": [
+      "Bash(git push)", "Bash(git push origin)",
+      "Bash(git push -f*)", "Bash(git push * -f*)", "Bash(git push *--force*)",
+      "Bash(git push *+*)", "Bash(git push *--delete*)", "Bash(git push *--prune*)", "Bash(git push -d *)", "Bash(git push * -d *)", "Bash(git push * -d)",
+      "Bash(git push * :*)",
+      "Bash(git * push)", "Bash(git * push *)"
+    ],
+    "deny": [
+      "Bash(git push * main)", "Bash(git push * main *)",
+      "Bash(git push *:main)", "Bash(git push *:main *)",
+      "Bash(git push *refs/heads/main*)",
+      "Bash(git push *--mirror*)", "Bash(git push *--all*)",
+      "Read(~/.ssh/**)", "Edit(~/.ssh/**)", "Edit(~/.claude.json)",
+      "Edit(~/.bashrc)", "Edit(~/.profile)", "Edit(~/.bash_profile)", "Edit(~/.local/bin/**)",
+      "Edit(~/.cargo/config*)", "Edit(~/.cargo/env)"
+    ]
+  }
+}
