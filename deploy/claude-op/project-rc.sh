@@ -261,17 +261,29 @@ if [ -n "$tracked" ]; then
     || { echo "ABORT: cannot read the push URLs of origin in $FOLDER"; exit 1; }
   set +e; rewrites=$(sudo -u "$ACCT" git -C "$FOLDER" config --get-regexp '^url\..*\.(pushinsteadof|insteadof)$' 2>/dev/null); rc=$?; set -e
   case $rc in 0) echo "ABORT: $FOLDER has url.*.insteadOf rewrites; remove them"; exit 1 ;; 1) ;; *) echo "ABORT: git config query failed (rc=$rc)"; exit 1 ;; esac
-  slug=""
+  slug="" https_push=0
   while read -r u; do
     [ -n "$u" ] || continue
-    # GitHub ssh, or https without userinfo (INFER-590: sagascript clones over https). Whatever
-    # credential git finds for it (deploy key, helper), the acceptance below names the repository.
+    # GitHub ssh (backed by the project's deploy key), or https without userinfo (INFER-590:
+    # sagascript clones over https). An https token may reach more than this one repository, so
+    # https is accepted only while the account has no git credential at all (see below).
     s1=$(printf '%s\n' "$u" | sed -nE 's#^(git@github\.com:|ssh://git@github\.com/|https://github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$#\2#p' | sed -E 's#\.git$##')
     [[ $s1 =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "ABORT: a push URL of origin in $FOLDER is not a GitHub ssh or plain https URL"; exit 1; }
+    case $u in https://*) https_push=1 ;; esac
     [ -z "$slug" ] || [ "$slug" = "$s1" ] || { echo "ABORT: origin in $FOLDER pushes to more than one repository"; exit 1; }
     slug=$s1
   done <<<"$push_urls"
   [ -n "$slug" ] || { echo "ABORT: origin in $FOLDER has no push URL"; exit 1; }
+  if [ "$https_push" = 1 ]; then
+    # No credential helper or askpass in any git config scope the account sees (system, global,
+    # local, includes, URL-scoped), and no stored credential files: https pushes then fail, so the
+    # allowlist adds no write access to GitHub at all. Push access later = ssh URL + deploy key.
+    set +e; creds=$(sudo -u "$ACCT" git -C "$FOLDER" config --get-regexp '^(credential\..*helper|credential\.helper|core\.askpass)$' 2>/dev/null); rc=$?; set -e
+    case $rc in 0) echo "ABORT: origin in $FOLDER pushes over https and the account has a git credential helper; use an ssh push URL with the project's deploy key"; exit 1 ;; 1) ;; *) echo "ABORT: git config query failed (rc=$rc)"; exit 1 ;; esac
+    for f in .git-credentials .config/git/credentials .config/gh/hosts.yml; do
+      ! sudo test -e "$HOME_DIR/$f" || { echo "ABORT: $HOME_DIR/$f exists; https pushes need no stored credential (use ssh + deploy key)"; exit 1; }
+    done
+  fi
   [ "${ACCEPT_UNPROMPTED_PUSH:-}" = "$slug" ] \
     || { echo "ABORT: sessions will push to $slug without a prompt (main too, unless a ruleset protects it). If accepted, set ACCEPT_UNPROMPTED_PUSH=$slug"; exit 1; }
   # Never touch an existing host directory (check-policy.sh judges it as found); only create it.

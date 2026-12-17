@@ -86,7 +86,7 @@ bypass mode: `defaultMode` stays `default` and both modes stay disabled.
   is a symlink, records the digest of that revision, and never changes the mode of an existing host
   drop-in directory. Because any allowlist lets sessions run git and shells unprompted, `add` also
   requires `ACCEPT_UNPROMPTED_PUSH=<owner>/<repo>` matching the push URL the project folder's
-  `origin` actually uses (every push URL must be a GitHub ssh URL, or a plain `https://github.com/` URL without userinfo, of that one repository; no
+  `origin` actually uses (every push URL must be a GitHub ssh URL of that one repository, or a plain `https://github.com/` URL without userinfo, accepted only while the account has no git credential helper, askpass or stored credential file, so that https pushes fail; no
   `insteadOf` rewrites; URLs are never printed): the owner's acceptance that sessions
   can push there without a prompt, `main` included unless a ruleset protects it.
 - `check-policy.sh` (before every start, outside the unit's namespace) additionally requires: the
@@ -155,7 +155,9 @@ rule would be refused by the validator. It additionally denies editing `~/.cargo
 
 Apply for **sagascript** (owner, needs sudo; restarts `claude-rc-sagascript` and archives its open sessions,
 so ask the project first whether an overnight run is in progress). Its folder clones over plain
-`https://github.com/Magnus-Gille/sagascript.git`, which the push-URL check accepts like an ssh URL:
+`https://github.com/Magnus-Gille/sagascript.git` and the account holds no git credential, so sessions cannot push
+at all (the check refuses https if a credential helper or stored token appears; push access would be an
+ssh push URL with a sagascript deploy key):
 `ACCEPT_UNPROMPTED_PUSH=Magnus-Gille/sagascript ACCEPT_CLAUDE_SHA256=$(sudo cat /etc/claude-op/projects/sagascript/claude.sha256) bash deploy/claude-op/project-rc.sh add sagascript`
 from a checkout at the merged commit. Acceptance is in INFER-590.
 

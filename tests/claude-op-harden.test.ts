@@ -468,6 +468,33 @@ describe("claude-op project allowlist (INFER-621)", () => {
       expect(slug(bad), bad).toBe("");
     }
     expect(p).toContain("is not a GitHub ssh or plain https URL");
+    // https only without any git credential: a token could reach more than the accepted repository.
+    expect(p).toContain("case $u in https://*) https_push=1 ;; esac");
+    expect(p).toContain("config --get-regexp '^(credential\\..*helper|credential\\.helper|core\\.askpass)$'");
+    expect(p).toContain("for f in .git-credentials .config/git/credentials .config/gh/hosts.yml; do");
+    expect(p).toContain("pushes over https and the account has a git credential helper");
+    // Run the https credential gate against a throwaway HOME and git config.
+    const start = p.indexOf('  if [ "$https_push" = 1 ]; then');
+    const block = p.slice(start, p.indexOf("\n  fi\n", start) + 5);
+    const gate = (helper: boolean, file?: string) => {
+      const home = mkdtempSync(join(tmpdir(), "rc-https-"));
+      try {
+        execFileSync("git", ["init", "-q", join(home, "repo")]);
+        if (helper) execFileSync("git", ["-C", join(home, "repo"), "config", "credential.https://github.com.helper", "store"]);
+        if (file) { execFileSync("mkdir", ["-p", join(home, file, "..")]); writeFileSync(join(home, file), "x"); }
+        const script = `set -e; sudo() { if [ "$1" = -u ]; then shift 2; fi; "$@"; }; https_push=1 ACCT=x FOLDER="$1" HOME_DIR="$2"\n${block}\necho PASS`;
+        return execFileSync("bash", ["-c", script, "_", join(home, "repo"), home],
+          { encoding: "utf8", env: { PATH: process.env.PATH, HOME: home, GIT_CONFIG_NOSYSTEM: "1" } });
+      } catch (e) {
+        return String((e as { stdout?: string }).stdout ?? "");
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    };
+    expect(gate(false)).toContain("PASS");
+    expect(gate(true)).toContain("has a git credential helper");
+    expect(gate(false, ".git-credentials")).toContain(".git-credentials exists");
+    expect(gate(false, ".config/gh/hosts.yml")).toContain("hosts.yml exists");
   });
 
   it("installs only the committed revision and requires the owner's main-protection attestation", () => {
