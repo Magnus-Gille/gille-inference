@@ -488,28 +488,48 @@ describe("project-rc.sh generated scripts and revive (INFER-623)", () => {
     });
   }
 
-  it("marks only memory kills for revive and logs every kill for the next session", () => {
+  // printf %(...)T needs bash >= 4.2 (the M5 runs 5.x; macOS /bin/bash is 3.2).
+  const bashOk = /^(4\.([2-9]|\d\d)|[5-9])/.test(
+    execFileSync("bash", ["-c", "echo $BASH_VERSION"], { encoding: "utf8" }).trim());
+  it.skipIf(!bashOk)("marks only memory kills for revive, lets security kills override, logs once", () => {
     const guard = render("GRD", 'sudo tee "$ETC/guard.sh"');
     const fn = guard.slice(guard.indexOf("kill_unit() {"), guard.indexOf("\n}\n", guard.indexOf("kill_unit() {")) + 3);
     const state = mkdtempSync(join(tmpdir(), "infer-623-state-"));
     const script = fn.replaceAll("/s/", `${state}/`).replace(/systemctl stop[^\n]*/, "true");
-    execFileSync("bash", ["-c", `${script}\ncg=/nonexistent\nkill_unit "egress missing"\nkill_unit "MemAvailable '1' KiB < 2 KiB" memory`],
+    const run = (calls: string) => execFileSync("bash", ["-c", `${script}\ncg=/nonexistent\n${calls}`],
       { env: { ...process.env, TZ: "UTC" }, stdio: "pipe" });
-    const log = readFileSync(join(state, "events.log"), "utf8").trim().split("\n");
-    expect(log[0]).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ guard killed the unit: egress missing; it stays stopped/);
-    expect(log[1]).toContain("it restarts by itself once MemAvailable >= 6G + 8G");
+    run(`kill_unit "MemAvailable '1' KiB < 2 KiB" memory\nkill_unit "MemAvailable '2' KiB < 2 KiB" memory`);
     expect(readFileSync(join(state, "revive"), "utf8")).toBe("");
+    // A security kill after (or during) a memory kill turns the marker into a stop.
+    run(`kill_unit "egress missing"\nkill_unit "egress missing"\nkill_unit "MemAvailable '1' KiB < 2 KiB" memory`);
+    expect(readFileSync(join(state, "revive"), "utf8").trim()).toBe("security");
+    const log = readFileSync(join(state, "events.log"), "utf8").trim().split("\n");
+    expect(log).toHaveLength(3);
+    expect(log[0]).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ guard killed the unit: MemAvailable '1' KiB < 2 KiB; it restarts by itself once MemAvailable >= 6G \+ 8G/);
+    expect(log[1]).toContain("egress missing; it stays stopped");
+    expect(log[2]).toContain("MemAvailable '1' KiB"); // new guard run, logged again, marker stays "security"
     rmSync(state, { recursive: true });
   });
 
   it("revives only an enabled unit after a marked kill, under the project lock, and never during add", () => {
     const rev = render("REV", 'sudo tee "$ETC/revive.sh"');
-    expect(rev).toContain("[ -e /s/revive ] || exit 0");
+    expect(rev).toContain("[ -e /s/revive ] && [ ! -s /s/revive ] || exit 0");
     expect(rev).toContain("flock -n 8 || exit 0");
     expect(rev).toContain("systemctl is-enabled --quiet claude-rc-x.service");
     expect(p).toContain('for u in "$REVIVE.timer" "$UNIT" "$GUARD"; do');
     expect(p).toContain('sudo systemctl enable --now "$REVIVE.timer"');
     expect(p).toContain("ALLOW_SESSION_INTERRUPT");
+    expect(p).toContain('"$REVIVE.service" "$REVIVE.timer"; do');
+  });
+
+  it("counts open sessions without tripping set -e/pipefail, whatever process comes last", () => {
+    const start = p.indexOf("  n=$( { sudo find");
+    const line = p.slice(start, p.indexOf("\n  if [", start)).replace(/sudo find [^|]*\|\| true; \}/, "printf \"$PIDS\"; }")
+      .replace('cat "/proc/$pid/comm" 2>/dev/null || true', 'echo "$pid"');
+    for (const [pids, want] of [["claude\\nbash\\n", "1"], ["bash\\nclaude\\nclaude\\n", "2"], ["tmux\\n", "0"], ["", "0"]]) {
+      const out = execFileSync("bash", ["-c", `set -euo pipefail\n${line}\necho "$n"`], { env: { ...process.env, PIDS: pids }, encoding: "utf8" });
+      expect(out.trim(), pids).toBe(want);
+    }
     expect(p).toContain("StateDirectory=$UNIT");
   });
 });

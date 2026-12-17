@@ -186,7 +186,7 @@ if [ "$ACTION" = remove ]; then
   echo "   sudo nft delete table inet $TABLE 2>/dev/null; sudo nft delete table inet ${TABLE}_in 2>/dev/null"
   echo "   sudo rm -f /etc/ssh/sshd_config.d/49-$ACCT.conf /etc/systemd/system/user-$(id -u "$ACCT" 2>/dev/null || echo '<uid>').slice.d/49-$ACCT.conf"
   echo "   sudo rm -f /etc/systemd/system/tailscaled.service.d/49-$ACCT-no-localapi.conf; sudo setfacl -x u:$ACCT /run/tailscale 2>/dev/null"
-  echo "   sudo rm -rf $ETC && sudo systemctl daemon-reload && sudo userdel -r $ACCT"
+  echo "   sudo rm -rf $ETC $STATE && sudo systemctl daemon-reload && sudo userdel -r $ACCT"
   exit 0
 fi
 
@@ -200,8 +200,8 @@ done
 # INFER-623: a re-apply ends every open session of the project. Refuse while sessions run unless
 # the owner says so, and leave a line the project's next session can read.
 if systemctl is-active --quiet "$UNIT"; then
-  n=$(sudo find /sys/fs/cgroup/system.slice/"$UNIT".service -name cgroup.procs -exec cat {} + 2>/dev/null \
-      | while read -r pid; do [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = claude ] && echo; done | wc -l)
+  n=$( { sudo find /sys/fs/cgroup/system.slice/"$UNIT".service -name cgroup.procs -exec cat {} + 2>/dev/null || true; } \
+      | while read -r pid; do cat "/proc/$pid/comm" 2>/dev/null || true; done | { grep -cx claude || true; })
   if [ "$n" -gt 1 ] && [ "${ALLOW_SESSION_INTERRUPT:-}" != 1 ]; then
     echo "ABORT: $UNIT has $((n - 1)) open session process(es); they would be archived mid-step."
     echo "       Warn the project first, then re-run with ALLOW_SESSION_INTERRUPT=1."
@@ -602,13 +602,18 @@ kill_unit() {  # \$1 reason, \$2 "memory" when the revive timer may restart the 
   [ -w "\$cg/cgroup.kill" ] && echo 1 > "\$cg/cgroup.kill"
   systemctl stop --no-block $UNIT.service $CONSOLE.service || true
   # INFER-623: tell the project's next session what happened (no fork before the kill above).
+  # The marker is empty after a memory kill (revive may restart) and holds "security" after any
+  # other kill, which revive never clears or overrides. One log line per reason and guard run.
   if [ -n "\${2:-}" ]; then
-    printf '%(%FT%TZ)T guard killed the unit: %s; it restarts by itself once MemAvailable >= %s\\n' -1 "\$1" "$MEM_MAX + $FLOOR" >> $STATE/events.log
-    : > $STATE/revive
+    [ -s $STATE/revive ] || : > $STATE/revive
+    [ "\$logged" = memory ] || printf '%(%FT%TZ)T guard killed the unit: %s; it restarts by itself once MemAvailable >= %s\\n' -1 "\$1" "$MEM_MAX + $FLOOR" >> $STATE/events.log
   else
-    printf '%(%FT%TZ)T guard killed the unit: %s; it stays stopped until the operator re-applies it\\n' -1 "\$1" >> $STATE/events.log
+    echo security > $STATE/revive
+    [ "\$logged" = "\$1" ] || printf '%(%FT%TZ)T guard killed the unit: %s; it stays stopped until the operator re-applies it\\n' -1 "\$1" >> $STATE/events.log
   fi
+  logged=\${2:-\$1}
 }
+logged=""
 scan_loop() {
   # Every second, after a 5 s grace for the unit's own precheck to load the tables on start.
   sleep 5
@@ -778,7 +783,8 @@ sudo tee "$ETC/revive.sh" >/dev/null <<REV
 # guard left its marker (never after an operator stop or a security kill), the unit is still
 # enabled, and no add/remove/login holds the project's lock.
 set -eu
-[ -e $STATE/revive ] || exit 0
+# Only an EMPTY marker (memory kill); "security" keeps the unit down until the operator re-applies.
+[ -e $STATE/revive ] && [ ! -s $STATE/revive ] || exit 0
 exec 8>/run/lock/claude-rc-$NAME.lock
 flock -n 8 || exit 0
 systemctl is-enabled --quiet $UNIT.service || { rm -f $STATE/revive; exit 0; }
@@ -786,7 +792,8 @@ if systemctl is-active --quiet $UNIT.service; then rm -f $STATE/revive; exit 0; 
 avail=\$(awk '/^MemAvailable:/ {print \$2}' /proc/meminfo)
 need=\$(( $(numfmt --from=iec "$MEM_MAX") / 1024 + $(numfmt --from=iec "$FLOOR") / 1024 ))
 [ "\$avail" -ge "\$need" ] || exit 0
-if systemctl start $UNIT.service && sleep 15 && systemctl is-active --quiet $UNIT.service; then
+if systemctl start $UNIT.service && sleep 15 && systemctl is-active --quiet $UNIT.service \\
+  && [ ! -s $STATE/revive ]; then
   rm -f $STATE/revive
   printf '%s restarted by the revive timer (MemAvailable %s KiB); earlier sessions were archived, start a new one\\n' "\$(date -u +%FT%TZ)" "\$avail" >> $STATE/events.log
 fi
@@ -865,7 +872,7 @@ sudo chown root:root "$UNIT_FILE" "$GUARD_FILE"; sudo chmod 0644 "$UNIT_FILE" "$
 current=$(sudo sha256sum "$ETC/egress.nft" "$ETC/claude.sha256" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/guard.sh" "$ETC/revive.sh" "$UNIT_FILE" "$GUARD_FILE" "$REVIVE_FILE" "$REVIVE_TIMER" \
   "$MS" /etc/claude-op/rc-settings.json $(sudo test -f "$DROPIN" && echo "$DROPIN $ETC/check-view.sh"))
 sudo systemctl daemon-reload
-for u in "$UNIT" "$GUARD"; do
+for u in "$UNIT" "$GUARD" "$REVIVE.service" "$REVIVE.timer"; do
   dropins=$(systemctl show -p DropInPaths --value "$u")
   [ -z "$dropins" ] || { echo "ABORT: $u has drop-ins ($dropins); review them"; exit 1; }
 done
