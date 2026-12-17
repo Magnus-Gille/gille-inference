@@ -923,7 +923,8 @@ class Daemon:
             self.state["blocked"] = why
             return changed
         is_lease = "lease" in cand
-        tentative = ("started_at", "deadline", "unit", "granted_at")
+        # A lease's unit names its holder (the dispatcher) from lease_enqueue on: a rollback keeps it.
+        tentative = ("started_at", "deadline", "granted_at") if is_lease else ("started_at", "deadline", "unit")
         cand["state"] = "granted" if is_lease else "starting"
         cand["started_at"] = now
         cand["deadline"] = now + cand["runtime_s"]

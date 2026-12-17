@@ -172,44 +172,72 @@ if isinstance(v, bool):
 else:
     print(v if isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", v) else "")' "$1"
 }
-lease_take() {  # queue for a slot; 0 = granted, 1 = the job was rejected or cancelled (status written)
-  local out st blocked shown="" waited=0
-  out=$(jobs_call lease-enqueue "$LEASE_NAME" --mem "$LEASE_GIB")
-  if [ "$(jget error <<<"$out")" = lease_busy ]; then
-    # A slot this run still holds, with units of an earlier job left in the slice: stop them.
-    systemctl stop "$SLICE" 2>/dev/null || true
-    out=$(jobs_call lease-enqueue "$LEASE_NAME" --mem "$LEASE_GIB")
-  fi
-  lease_id=$(jget id <<<"$out")
-  if ! [[ $lease_id =~ $LEASE_ID_RE ]]; then
-    st=$(jget error <<<"$out")
-    lease_id=""
-    reject "the M5 job queue did not take the job (${st:-no answer}); try again later"
-    return 1
-  fi
+lease_take() {
+  # Queue for a slot. 0 = granted; 1 = the job was rejected or cancelled (status written);
+  # 2 = admission closed while it waited: the submission is back in the queue for the next run.
+  # A queue that does not answer (m5-jobd restarting, its socket not ready at boot) is waited for
+  # like a busy one; only an explicit refusal rejects the job.
+  local out st err detail shown="" start elapsed
+  start=$(date +%s)
+  lease_id=""
   while :; do
-    out=$(jobs_call lease-status "$lease_id")
-    st=$(jget state <<<"$out")
-    [ "$st" != granted ] || return 0
-    if [ "$st" != queued ]; then
-      lease_id=""
-      reject "the job lost its place in the M5 job queue (${st:-$(jget error <<<"$out")}); try again later"
-      return 1
+    if [ -z "$lease_id" ]; then
+      out=$(jobs_call lease-enqueue "$LEASE_NAME" --mem "$LEASE_GIB")
+      if [ "$(jget error <<<"$out")" = lease_busy ]; then
+        # A slot this run still holds, with units of an earlier job left in the slice: stop them.
+        systemctl stop "$SLICE" 2>/dev/null || true
+        out=$(jobs_call lease-enqueue "$LEASE_NAME" --mem "$LEASE_GIB")
+      fi
+      err=$(jget error <<<"$out")
+      lease_id=$(jget id <<<"$out")
+      [[ $lease_id =~ $LEASE_ID_RE ]] || lease_id=""
+      if [ -z "$lease_id" ] && [ -n "$err" ]; then
+        reject "the M5 job queue did not take the job ($err); try again later"
+        return 1
+      fi
+      detail="the M5 job queue does not answer"
     fi
-    blocked=$(jget blocked <<<"$out")
-    if [ "$blocked" != "$shown" ] || [ "$waited" = 0 ]; then
-      set_status waiting "in the M5 job queue${blocked:+ ($blocked)}"
-      shown=$blocked
+    st=""
+    if [ -n "$lease_id" ]; then
+      out=$(jobs_call lease-status "$lease_id")
+      st=$(jget state <<<"$out")
+      err=$(jget error <<<"$out")
+      case $st in
+        granted) ;;
+        queued) err=$(jget blocked <<<"$out"); detail="in the M5 job queue${err:+ ($err)}" ;;
+        *)
+          if [ -n "$err" ]; then
+            lease_id=""
+            reject "the job lost its place in the M5 job queue ($err); try again later"
+            return 1
+          fi
+          detail="the M5 job queue does not answer" ;;
+      esac
     fi
+    elapsed=$(($(date +%s) - start))
     if [ -e "$INCOMING/$id.cancel" ]; then lease_drop; reject "cancelled before it started" cancelled; return 1; fi
-    if [ "$waited" -ge "$LEASE_WAIT" ]; then
+    if [ ! -f "$ETC/verified" ]; then lease_drop; requeue; return 2; fi
+    if [ "$elapsed" -gt "$LEASE_WAIT" ] || { [ "$st" != granted ] && [ "$elapsed" -ge "$LEASE_WAIT" ]; }; then
       lease_drop
-      reject "the M5 job queue had no room for the job for $LEASE_WAIT s; try again later"
+      reject "the M5 job queue had no room for the job for $LEASE_WAIT s ($detail); try again later"
       return 1
     fi
+    [ "$st" != granted ] || return 0
+    if [ "$detail" != "$shown" ]; then set_status waiting "$detail"; shown=$detail; fi
     sleep 5
-    waited=$((waited + 5))
   done
+}
+requeue() {  # put a waiting job back, unchanged and in its old place, for the next dispatcher run
+  local f
+  for f in patch job.json; do
+    [ -f "$SPOOL/$id/$f" ] || continue
+    cp -- "$SPOOL/$id/$f" "$INCOMING/.$id.requeue.tmp"
+    touch -d "@$picked_at" "$INCOMING/.$id.requeue.tmp"
+    if [ "$f" = patch ]; then mv -f -- "$INCOMING/.$id.requeue.tmp" "$INCOMING/$id.patch"
+    else mv -f -- "$INCOMING/.$id.requeue.tmp" "$INCOMING/$id.json"; fi
+  done
+  rm -rf -- "${SPOOL:?}/${id:?}" "${JOBS:?}/${id:?}"
+  log "$id: admission closed while it waited; back in the queue"
 }
 lease_drop() {  # give the slot back now (m5-jobd would otherwise free it when this run ends)
   local n out err
@@ -245,6 +273,7 @@ run_job() {
   rm -rf -- "${SPOOL:?}/${id:?}"
   install -d -o root -g root -m 0755 "$SPOOL/$id"
   if [ -e "$INCOMING/$id.cancel" ]; then reject "cancelled before it started" cancelled; return; fi
+  picked_at=$(stat -c %Y "$INCOMING/$id.json" 2>/dev/null || date +%s)
   if ! out=$("${HELPER[@]}" take "$INCOMING/$id.json" "$SPOOL/$id/job.json" "$SPEC_MAX" 2>&1); then
     reject "$out"; return
   fi
@@ -273,7 +302,13 @@ run_job() {
     sleep 5
     waited=$((waited + 5))
   done
-  lease_take || return 0  # handled: rejected or cancelled with its status written
+  lease_take || return 0  # handled: rejected, cancelled or put back, with its status written
+  # The wait can be long: the disk must still have room for this job now.
+  if [ "$(disk_free_kb)" -lt "$need_disk" ] || [ "$(inodes_free)" -lt "$INODE_RESERVE" ]; then
+    lease_drop
+    reject "the host had too little free disk when the job's turn came; try again later"
+    return
+  fi
   deadline=$(($(date +%s) + JOB_TIMEOUT))
 
   # Every phase runs under guarded(): it is stopped (all of this job's units) on cancel, timeout or

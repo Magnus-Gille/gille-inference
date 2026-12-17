@@ -71,6 +71,8 @@ exec /bin/df "$@"
   // The M5 job queue client (INFER-604): lease answers are scripted through files in STUB_STATE.
   "m5-job": `#!/bin/bash
 echo "$*" >>"$STUB_STATE/m5-job"
+# A queue that does not answer (daemon restarting): no output, exit 3 like the real client.
+if [ -f "$STUB_STATE/lease-silent" ]; then exit 3; fi
 case $1 in
   lease-enqueue)
     if [ -f "$STUB_STATE/lease-refuse" ]; then printf '{"ok": false, "error": "%s"}\\n' "$(cat "$STUB_STATE/lease-refuse")"; exit 1; fi
@@ -641,11 +643,77 @@ exec /usr/bin/find "$@"
     expect(queueCalls().at(-1)).toBe(`lease-release ${LEASE}`);
   });
 
-  it("runs the self-test in its own slice, outside the job queue", () => {
-    conf({ PROBE_ADDRS: "'127.0.0.1:1'" });
-    spawnSync("bash", [join(DIR, "dispatch.sh"), "--self-test"], { env, encoding: "utf8", timeout: 60_000 });
-    expect(queueCalls()).toEqual([]);
+  async function waitFor(id: string, pred: (s: ReturnType<typeof status>) => boolean, what: string): Promise<void> {
+    const t0 = Date.now();
+    while (!(existsSync(join(T, "state/jobs", id, "status.json")) && pred(status(id)))) {
+      if (Date.now() - t0 > 20_000) throw new Error(`timed out: ${what}`);
+      await new Promise((ok) => setTimeout(ok, 100));
+    }
+  }
+
+  it("waits for a queue that does not answer instead of rejecting the job, then runs it", async () => {
+    writeFileSync(join(T, "stub/lease-silent"), "");
+    conf({ LEASE_WAIT: "60" });
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    const child = spawn("bash", [join(DIR, "dispatch.sh")], { env, stdio: "ignore" });
+    const done = new Promise<number | null>((ok) => child.on("exit", ok));
+    await waitFor(id, (s) => s.state === "waiting" && s.detail === "the M5 job queue does not answer", "waiting on a silent queue");
+    rmSync(join(T, "stub/lease-silent"));
+    expect(await done).toBe(0);
+    expect(status(id).state).toBe("done");
+    expect(queueCalls().at(-1)).toBe(`lease-release ${LEASE}`);
+  }, 30_000);
+
+  it("puts a waiting job back in the queue, unchanged, when admission closes", async () => {
+    writeFileSync(join(T, "stub/lease-state"), "queued");
+    conf({ LEASE_WAIT: "60" });
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] }, "not a real patch\n");
+    const submitted = readFileSync(join(T, "state/incoming", `${id}.json`), "utf8");
+    const child = spawn("bash", [join(DIR, "dispatch.sh")], { env, stdio: "ignore" });
+    const done = new Promise<number | null>((ok) => child.on("exit", ok));
+    await waitFor(id, (s) => s.state === "waiting" && s.detail.includes("M5 job queue"), "waiting in the queue");
+    rmSync(join(T, "etc/verified"));
+    expect(await done).toBe(0);
+    expect(readFileSync(join(T, "state/incoming", `${id}.json`), "utf8")).toBe(submitted);
+    expect(readFileSync(join(T, "state/incoming", `${id}.patch`), "utf8")).toBe("not a real patch\n");
+    expect(existsSync(join(T, "state/jobs", id))).toBe(false);
+    expect(JSON.parse(sh(`krutrok-render status ${id}`)).state).toBe("queued");
+    expect(units()).toEqual([]);
+    expect(queueCalls().at(-1)).toBe(`lease-release ${LEASE}`);
+  }, 30_000);
+
+  it("rejects a job whose disk room is gone when its slot arrives, and gives the slot back", () => {
+    // Enough disk while it waits, too little once granted: the stub answers the first df call only.
+    writeFileSync(join(T, "path/m5-job.real"), readFileSync(join(T, "path/m5-job")));
+    chmodSync(join(T, "path/m5-job.real"), 0o755);
+    writeFileSync(join(T, "path/m5-job"), `#!/bin/bash
+[ "$1" != lease-status ] || echo 1 >"$STUB_STATE/df-free"
+exec "$(dirname "$0")/m5-job.real" "$@"
+`);
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    expect(dispatch().status).toBe(0);
+    expect(status(id)).toMatchObject({ state: "rejected", detail: expect.stringContaining("too little free disk when the job's turn came") });
+    expect(units()).toEqual([]);
+    expect(queueCalls().at(-1)).toBe(`lease-release ${LEASE}`);
   });
+
+  it("runs the self-test's units in their own slice, outside the job queue", async () => {
+    const server = createServer((socket) => socket.destroy());
+    await new Promise<void>((ok, fail) => { server.once("error", fail); server.listen(0, "127.0.0.1", ok); });
+    conf({ PROBE_ADDRS: `'127.0.0.1:${(server.address() as AddressInfo).port}'` });
+    try {
+      await new Promise<void>((ok) => {
+        const c = spawn("bash", [join(DIR, "dispatch.sh"), "--self-test"], { env, stdio: "ignore", timeout: 60_000 });
+        c.on("close", () => ok());
+      });
+    } finally {
+      server.close();
+    }
+    const slices = readFileSync(join(T, "stub/slices"), "utf8").trim().split("\n");
+    expect(slices.map((l) => l.split(" ")[0])).toEqual(expect.arrayContaining([expect.stringMatching(/-probe$/), expect.stringMatching(/-mprobe$/)]));
+    for (const l of slices) expect(l).toMatch(/ krselftest\.slice$/);
+    expect(queueCalls()).toEqual([]);
+  }, 120_000);
 });
 
 describe("krutrok render runner inside the M5 job queue (INFER-604 PR 3b)", () => {
