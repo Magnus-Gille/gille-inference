@@ -80,7 +80,7 @@ operations tracker, not in this public repository.)
      `project-rc.sh add` into that project's own unit only, under the contract in
      `m5-onbox-remote-control.md` ("Project permission allowlist"), with the owner's per-repository
      `ACCEPT_UNPROMPTED_PUSH`. The owner accepted its residual risks for `dronelab` on 2026-12-15
-     (`INFER-621`): tools run unprompted can read the account's Claude login and deploy key, and
+     (`INFER-621`) and for `sagascript` on 2026-12-17 (`INFER-590`): tools run unprompted can read the account's Claude login and deploy key, and
      can push to the unprotected `main` of its repository. A new project needs its own ticket and
      owner decision;
    - no ad-hoc traffic to the model backend ports around the gateway from agent sessions, shells
