@@ -4890,6 +4890,9 @@ function decodePathSegmentOrSend(raw: string, res: ServerResponse, lctx: LogCtx)
 
 function normalizeLoggedRoute(method: string, path: string): string {
   if (path.startsWith("/execution-feedback/")) return "/execution-feedback/:handle";
+  // INFER-627: the model segment of a prompt-utility path never enters the logs, even when refused early.
+  const utility = /^\/v1\/models\/[^/]*\/(apply-template|tokenize)$/.exec(path);
+  if (utility !== null) return `/v1/models/:model/${utility[1]}`;
   // INFER-562: job ids never enter the access log.
   if (path.startsWith("/v1/render/")) return matchRenderRoute(method, path)?.route ?? "/v1/render/*";
   if (path.startsWith("/ledger/")) {

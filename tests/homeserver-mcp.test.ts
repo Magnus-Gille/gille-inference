@@ -1065,6 +1065,20 @@ describe("REST prompt utilities (INFER-627)", () => {
     expect(upstreamHits).toBe(hitsBefore);
   });
 
+  it("keeps the model segment out of the route log even for an early refusal", async () => {
+    const logs: string[] = [];
+    const spy = vi.spyOn(process.stdout, "write").mockImplementation(((line: unknown) => { logs.push(String(line)); return true; }) as typeof process.stdout.write);
+    try {
+      await post("/v1/models/secret-model-name/tokenize", { content: "hi" });
+    } finally {
+      spy.mockRestore();
+    }
+    const line = logs.find((l) => l.includes("gateway_request"));
+    expect(line).toBeDefined();
+    expect(line).toContain("/v1/models/:model/tokenize");
+    expect(line).not.toContain("secret-model-name");
+  });
+
   it("rejects a body that is not JSON", async () => {
     const r = await fetch(`http://127.0.0.1:${gatewayPort}/v1/models/swarm-grant-model/tokenize`, {
       method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${utilKey}` }, body: "{",

@@ -59,19 +59,26 @@ describe("payloads", () => {
     const r = promptUtilityPayload("apply-template", {
       model: MODEL, messages: [{ role: "user", content: "hi" }], tools: [{ type: "function" }], tool_choice: "auto",
       stream: true, stream_options: {}, id_slot: 2, chat_template_kwargs: { enable_thinking: false },
-    });
+    }, MODEL);
     expect(r).toEqual({ ok: true, payload: { messages: [{ role: "user", content: "hi" }], tools: [{ type: "function" }], tool_choice: "auto",
       chat_template_kwargs: { enable_thinking: false } } });
-    expect(promptUtilityPayload("apply-template", { messages: [] }).ok).toBe(false);
-    expect(promptUtilityPayload("apply-template", [1]).ok).toBe(false);
+    expect(promptUtilityPayload("apply-template", { messages: [] }, MODEL).ok).toBe(false);
+    expect(promptUtilityPayload("apply-template", [1], MODEL).ok).toBe(false);
+  });
+
+  it("refuses a chat body for another model or runtime", () => {
+    const msgs = [{ role: "user", content: "hi" }];
+    expect(promptUtilityPayload("apply-template", { model: "other", messages: msgs }, MODEL).ok).toBe(false);
+    expect(promptUtilityPayload("apply-template", { node: "orin", messages: msgs }, MODEL).ok).toBe(false);
+    expect(promptUtilityPayload("apply-template", { node: "m5", messages: msgs }, MODEL).ok).toBe(true);
   });
 
   it("allows only content and the three native flags for tokenize", () => {
-    expect(promptUtilityPayload("tokenize", { content: "x", add_special: true, with_pieces: false }))
+    expect(promptUtilityPayload("tokenize", { content: "x", add_special: true, with_pieces: false }, MODEL))
       .toEqual({ ok: true, payload: { content: "x", add_special: true, with_pieces: false } });
-    expect(promptUtilityPayload("tokenize", { content: "x", model: MODEL }).ok).toBe(false);
-    expect(promptUtilityPayload("tokenize", { content: 3 }).ok).toBe(false);
-    expect(promptUtilityPayload("tokenize", { content: "x", add_special: "yes" }).ok).toBe(false);
+    expect(promptUtilityPayload("tokenize", { content: "x", model: MODEL }, MODEL).ok).toBe(false);
+    expect(promptUtilityPayload("tokenize", { content: 3 }, MODEL).ok).toBe(false);
+    expect(promptUtilityPayload("tokenize", { content: "x", add_special: "yes" }, MODEL).ok).toBe(false);
   });
 
   it("returns only the native result fields and refuses any other shape", () => {
@@ -122,6 +129,17 @@ describe("runPromptUtility", () => {
       .toMatchObject({ ok: false, code: "upstream_unavailable" });
     expect(await run("tokenize", { content: "x" }, swarm, (async () => json({ error: "bad" }, 400)) as unknown as typeof fetch))
       .toMatchObject({ ok: false, code: "invalid_request_error" });
+  });
+
+  it("stops the upstream call when the caller disconnects", async () => {
+    const gone = new AbortController();
+    const f = vi.fn((_url: string, init: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      gone.abort();
+    }));
+    const out = await runPromptUtility("tokenize", MODEL, { content: "x" }, { cfg: cfg(), principal: swarm, controller: controller(), inflight: inflight(),
+      clientClosed: gone.signal, fetchImpl: f as unknown as typeof fetch });
+    expect(out).toMatchObject({ ok: false, code: "client_closed" });
   });
 
   it("refuses an over-limit rate before admission", async () => {

@@ -51,7 +51,7 @@ const TOKENIZE_FLAGS = ["add_special", "parse_special", "with_pieces"] as const;
 export type PayloadResult = { ok: true; payload: Record<string, unknown> } | { ok: false; message: string };
 
 /** The upstream body for one utility call, from the caller's parsed JSON body (pure). */
-export function promptUtilityPayload(kind: PromptUtility, body: unknown): PayloadResult {
+export function promptUtilityPayload(kind: PromptUtility, body: unknown, urlModel: string): PayloadResult {
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
     return { ok: false, message: "The request body must be a JSON object." };
   }
@@ -59,6 +59,13 @@ export function promptUtilityPayload(kind: PromptUtility, body: unknown): Payloa
   if (kind === "apply-template") {
     if (!Array.isArray(obj["messages"]) || obj["messages"].length === 0) {
       return { ok: false, message: "apply-template needs a non-empty messages array (a chat-completions body)." };
+    }
+    // A count for another model or runtime than the completion would use is worse than none.
+    if (obj["model"] !== undefined && obj["model"] !== urlModel) {
+      return { ok: false, message: "The body's model differs from the model in the path." };
+    }
+    if (obj["node"] !== undefined && obj["node"] !== "m5") {
+      return { ok: false, message: "Prompt utilities run only on the M5's llama.cpp servers; remove node or set it to m5." };
     }
     const payload: Record<string, unknown> = { ...obj };
     for (const field of GATEWAY_ONLY_CHAT_FIELDS) delete payload[field];
@@ -158,7 +165,7 @@ export async function runPromptUtility(kind: PromptUtility, model: string, body:
   if (cfg.backend !== "llamaswap" || isSystemOneDecisionModel(model, cfg.systemOneModels) || isEmbeddingModel(model)) {
     return fail("invalid_request_error", "Prompt utilities exist only for llama.cpp chat models served through llama-swap. No count was estimated.");
   }
-  const built = promptUtilityPayload(kind, body);
+  const built = promptUtilityPayload(kind, body, model);
   if (!built.ok) return fail("invalid_request_error", built.message);
   const quota = checkQuota(principal.alias, principal.limits, 0);
   if (!quota.ok) return fail("rate_limit_exceeded", "Request rate limit exceeded.", quota.retryAfterSeconds);
@@ -177,13 +184,16 @@ export async function runPromptUtility(kind: PromptUtility, model: string, body:
     const memory = admission.rejection;
     if (memory !== null) return fail(memory.code, memory.message, memory.retryAfterSeconds ?? undefined);
     if (ctx.clientClosed?.aborted === true) return fail("client_closed", "Not run: the client disconnected during admission.");
-    const origin = (process.env["LLAMASWAP_BASE_URL"] || cfg.lmStudioBaseUrl.replace(/\/v1\/?$/, "")).replace(/\/$/, "");
+    // The same llama-swap instance that serves this gateway's chat completions (lmStudioBaseUrl),
+    // never a separately configured one: the template and tokenizer must be the completion's own.
+    const origin = cfg.lmStudioBaseUrl.replace(/\/v1\/?$/, "").replace(/\/$/, "");
     // The native endpoint may cold-load the model first; use the configured upstream deadline.
     timer = setTimeout(() => abort.abort(), cfg.callTimeoutMs);
     dispatched = true;
     const doFetch = ctx.fetchImpl ?? fetch;
     const response = await dispatchHoldingLease(startLease, () => doFetch(`${origin}/upstream/${encodeURIComponent(model)}/${kind}`, {
-      method: "POST", redirect: "manual", signal: abort.signal,
+      method: "POST", redirect: "manual",
+      signal: ctx.clientClosed ? AbortSignal.any([abort.signal, ctx.clientClosed]) : abort.signal,
       headers: { "content-type": "application/json" },
       body: JSON.stringify(built.payload),
     }));
@@ -203,6 +213,7 @@ export async function runPromptUtility(kind: PromptUtility, model: string, body:
     if (result === null) throw new InvalidUtilityResponse();
     return { ok: true, body: result };
   } catch (error) {
+    if (ctx.clientClosed?.aborted === true) return fail("client_closed", "Stopped: the client disconnected.");
     if (error instanceof AdmissionRejected) return fail("server_busy", "The server is busy; the request was not started.", error.retryAfterSeconds);
     if (error instanceof InvalidUtilityResponse) return fail("upstream_unavailable", "The model server did not return a bounded native result. No count was estimated.");
     const kindOfError = classifyUpstreamError(error);

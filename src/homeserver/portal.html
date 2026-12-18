@@ -205,8 +205,10 @@
       separate model, and charges no inference credits. The first call may take several minutes
       while the model loads. For exact counts of a whole chat request (template, tools and special
       tokens) use <span class="badge mono">POST /v1/models/{model}/apply-template</span> and then
-      <span class="badge mono">POST /v1/models/{model}/tokenize</span>: the model server&#8217;s own
-      template and tokenizer, one request each against your rate limit, no credits.</p>
+      <span class="badge mono">POST /v1/models/{model}/tokenize</span> with
+      <span class="badge mono">{"content": &lt;prompt&gt;, "add_special": true, "parse_special": true}</span>
+      (the settings a chat completion uses): the model server&#8217;s own template and tokenizer,
+      one request each against your rate limit, no credits.</p>
     <p><strong>Owner reasoning:</strong> MCP <span class="badge mono">ask</span> can optionally return
       native reasoning text separately from the answer. This is owner-only and off by default.</p>
     <p><strong>Owner host view:</strong> owner keys can read a read-only, once-a-minute snapshot of
