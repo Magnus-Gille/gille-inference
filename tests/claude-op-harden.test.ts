@@ -378,6 +378,22 @@ describe("claude-op project allowlist (INFER-621)", () => {
     expect(validate(dronelab)).toBe(true);
   });
 
+  it("accepts the reviewed sagascript allowlist (INFER-590) and keeps its push rules equal to drone-lab's", () => {
+    const sagascript = JSON.parse(readFileSync("deploy/claude-op/projects/sagascript.json", "utf8"));
+    expect(validate(sagascript)).toBe(true);
+    const s = sagascript.permissions as Record<string, string[]>;
+    const d = dronelab.permissions as Record<string, string[]>;
+    expect(s.ask).toEqual(d.ask);
+    expect(s.deny).toEqual(expect.arrayContaining(d.deny));
+    expect(s.deny).toEqual(expect.arrayContaining(["Edit(~/.cargo/config*)", "Edit(~/.cargo/env)"]));
+    expect(s.allow.filter((r) => r.startsWith("Edit("))).toEqual(["Edit(~/work/**)"]);
+    expect(s.allow.filter((r) => r.startsWith("Read("))).toEqual(["Read(~/**)", "Read(//tmp/**)"]);
+    expect(s.allow).toEqual(expect.arrayContaining(["Bash(cargo *)", "Bash(/usr/bin/time *)"]));
+    // No network clients, model servers or job-queue route beyond what the unit's sandbox needs.
+    expect(s.allow.some((r) => /^Bash\((curl|wget|ss|hf|huggingface-cli|m5-job|\/usr\/local\/bin\/m5-job)\b/.test(r))).toBe(false);
+    expect(s.allow.some((r) => r.includes("llama"))).toBe(false);
+  });
+
   it("refuses blanket, protected-path and mode-changing drop-ins", () => {
     for (const bad of [
       { permissions: { allow: ["Bash(*)"] } },
