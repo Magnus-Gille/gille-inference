@@ -589,6 +589,15 @@ describe("m5-observe collector", () => {
     }
   });
 
+  it("INFER-631: a capped fd scan leaves the listener's inode set incomplete", () => {
+    // Past MAX_FDS (16384) the scan stops; which fds it saw is arbitrary, so the set is incomplete.
+    for (let i = 100; i < 100 + 16400; i++) symlinkSync("/dev/null", join(root, "proc/400/fd", String(i)));
+    const snap = collect();
+    expect(snap.alerts.some((a: any) => a.key === "fd-scan-capped")).toBe(true);
+    const l = snap.alerts.find((a: any) => a.kind === "exposed_listener" && a.key.endsWith(":400"));
+    if (l) expect(l).toMatchObject({ inodes_truncated: true });
+  });
+
   it.skipIf(process.getuid?.() === 0)("INFER-631: a listener first seen in a partial scan is judged by its endpoint", () => {
     const tcp = readFileSync(join(root, "proc/net/tcp"), "utf8");
     put("/proc/net/tcp", tcp + tcpLine(4, "0A004064", 18099, 1000, 1005) + "\n");

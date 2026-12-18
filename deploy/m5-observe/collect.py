@@ -1204,6 +1204,7 @@ def collect(ctx):
                                p["comm"], p["pid"], p["user"], p["unit"], p["argv_secrets"])})
 
     listener_alerts = {}
+    incomplete_scan = set(fd_denied) | set(fd_capped_pids)
     for l, h, ino in exposed:
         key = "listener:%s:%s:%d:%d" % (l["proto"], l["addr"], l["port"], h["pid"])
         if key in listener_alerts:  # several sockets of one process on one endpoint (SO_REUSEPORT)
@@ -1212,9 +1213,9 @@ def collect(ctx):
         listener_alerts[key] = a = {"key": key,
                        "kind": "exposed_listener", "severity": "critical", "pid_start": h["start"],
                        "inodes": [ino],
-                       # A partly refused fd scan may hide more sockets of this process on the
-                       # endpoint: the set is incomplete and closure is judged by the endpoint.
-                       **({"inodes_truncated": True} if h["pid"] in set(fd_denied) else {}),
+                       # A partly refused or capped fd scan may hide more sockets of this process
+                       # on the endpoint: the set is incomplete and closure is judged by the endpoint.
+                       **({"inodes_truncated": True} if h["pid"] in incomplete_scan else {}),
                        "pid_ticks": proc_identity(ctx, h),
                        "text": "%s (pid %d, user %s, %s) listens on %s %s:%d outside supervised units" % (
                            h["comm"], h["pid"], h["user"], h["origin"], l["proto"], l["addr"], l["port"])}

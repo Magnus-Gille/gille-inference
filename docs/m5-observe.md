@@ -157,7 +157,7 @@ be enabled (it reloads `/etc/apparmor.d` at boot; the unit has `Wants=`/`After=`
   alerts it had while it lives, at no lower severity, marked "(unverified: fd scan refused)". So
   the notifier never sends `cleared` on missing evidence. A carried listener alert also needs its
   endpoint still in the socket table (readable without fd access), or, when every socket behind it
-  was resolved (`inodes`), one of those sockets; after any partial scan the set is marked
+  was resolved (`inodes`), one of those sockets; after any partial or capped scan the set is marked
   incomplete (`inodes_truncated`) and only the endpoint counts. The same process means the same pid and
   start time (listener alerts store the owner's start as `pid_start`). A raised `isolation` alert
   likewise stays, marked unverified, until a run proves the boundary again (`isolation.ok`, and
