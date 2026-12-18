@@ -576,12 +576,30 @@ describe("m5-observe collector", () => {
     try {
       snap = collect();
       expect(snap.isolation.fd_denied_pids).toEqual([400]);
-      expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ inodes: [1003, 1005] });
+      // The partial scan makes the set incomplete: closure is judged by the endpoint from here.
+      expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ inodes_truncated: true });
       // The visible socket closes; the hidden one stays open: no false clear.
       rmSync(join(root, "proc/400/fd/3"));
       put("/proc/net/tcp", tcp.replace(/^.* 1003 1 .*$/m, "") + tcpLine(4, "0A004064", 18099, 1000, 1005) + "\n");
       snap = collect();
-      expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ severity: "critical", inodes: [1005] });
+      expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ severity: "critical", inodes_truncated: true });
+      expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain('"cleared"');
+    } finally {
+      chmodSync(join(root, "proc/400/fdinfo/40"), 0o644);
+    }
+  });
+
+  it.skipIf(process.getuid?.() === 0)("INFER-631: a listener first seen in a partial scan is judged by its endpoint", () => {
+    const tcp = readFileSync(join(root, "proc/net/tcp"), "utf8");
+    put("/proc/net/tcp", tcp + tcpLine(4, "0A004064", 18099, 1000, 1005) + "\n");
+    chmodSync(join(root, "proc/400/fdinfo/40"), 0);  // partial from the first run; socket 1005 not resolvable
+    try {
+      let snap = collect();
+      const key = snap.alerts.find((a: any) => a.kind === "exposed_listener" && a.key.endsWith(":400")).key;
+      expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ inodes: [1003], inodes_truncated: true });
+      rmSync(join(root, "proc/400/fd/3"));
+      put("/proc/net/tcp", tcp.replace(/^.* 1003 1 .*$/m, "") + tcpLine(4, "0A004064", 18099, 1000, 1005) + "\n");
+      expect(collect().alerts.find((a: any) => a.key === key)).toMatchObject({ severity: "critical" });
       expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain('"cleared"');
     } finally {
       chmodSync(join(root, "proc/400/fdinfo/40"), 0o644);

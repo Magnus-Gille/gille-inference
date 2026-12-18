@@ -1212,6 +1212,9 @@ def collect(ctx):
         listener_alerts[key] = a = {"key": key,
                        "kind": "exposed_listener", "severity": "critical", "pid_start": h["start"],
                        "inodes": [ino],
+                       # A partly refused fd scan may hide more sockets of this process on the
+                       # endpoint: the set is incomplete and closure is judged by the endpoint.
+                       **({"inodes_truncated": True} if h["pid"] in set(fd_denied) else {}),
                        "pid_ticks": proc_identity(ctx, h),
                        "text": "%s (pid %d, user %s, %s) listens on %s %s:%d outside supervised units" % (
                            h["comm"], h["pid"], h["user"], h["origin"], l["proto"], l["addr"], l["port"])}
