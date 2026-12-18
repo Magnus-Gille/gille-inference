@@ -189,8 +189,13 @@ lease_take() {
         out=$(jobs_call lease-enqueue "$LEASE_NAME" --mem "$LEASE_GIB")
       fi
       err=$(jget error <<<"$out")
-      lease_id=$(jget id <<<"$out")
-      [[ $lease_id =~ $LEASE_ID_RE ]] || lease_id=""
+      # Only a successful enqueue gives this job a lease: a refusal (lease_busy) also names the
+      # earlier job's lease, which must never be taken for this one.
+      lease_id=""
+      if [ "$(jget ok <<<"$out")" = True ]; then
+        lease_id=$(jget id <<<"$out")
+        [[ $lease_id =~ $LEASE_ID_RE ]] || { lease_id=""; err=bad_answer; }
+      fi
       if [ -z "$lease_id" ] && [ -n "$err" ]; then
         reject "the M5 job queue did not take the job ($err); try again later"
         return 1
@@ -233,6 +238,12 @@ requeue() {
   # so nothing is written through a name the submitters control. The spec goes last (it is what
   # the path unit and the dispatcher pick up). If any step fails, the job is rejected instead.
   local f dst
+  # Recoverable: with this marker a later run treats the job directory as a leftover of a requeue
+  # (and runs the restored submission) instead of as a duplicate id.
+  if ! : >"$JOBS/$id/.requeued"; then
+    reject "the job could not be put back in the queue while the runner was closed; submit it again"
+    return 0
+  fi
   for f in patch job.json; do
     [ -f "$SPOOL/$id/$f" ] || continue
     if [ "$f" = patch ]; then dst=$INCOMING/$id.patch; else dst=$INCOMING/$id.json; fi
@@ -269,6 +280,9 @@ lease_drop() {  # give the slot back now (m5-jobd would otherwise free it when t
 run_job() {
   local n tool t s0 rc out ref k v
   jd=$JOBS/$id commit="" steps="" stop_reason="" result_bytes="" deadline=0
+  if [ -d "$jd" ] && [ ! -L "$jd" ] && [ -f "$jd/.requeued" ]; then
+    rm -rf -- "${jd:?}"  # a job put back in the queue by an interrupted earlier run: run it now
+  fi
   if [ -e "$jd" ] || [ -L "$jd" ]; then
     drop_incoming json patch
     log "$id: duplicate id ignored"

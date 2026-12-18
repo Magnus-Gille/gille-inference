@@ -60,10 +60,9 @@ TEMPLATES_NAME=4.7.2.stable
 # Limits; the owner may override any of them in the environment at install.
 # An upgrade keeps the installed MEMORY_MAX (the owner lowered it to 4G on the M5) unless the
 # environment sets one.
+# (Validated by check_memory_max in install only; remove and gateway-lane never need it.)
 if [ -z "${MEMORY_MAX:-}" ] && [ -f "$ETC/render.conf" ]; then
   MEMORY_MAX=$(sed -n 's/^MEMORY_MAX=//p' "$ETC/render.conf" | tail -n1)
-  [[ $MEMORY_MAX =~ ^[0-9]+[KMGT]?$ ]] && numfmt --from=iec "$MEMORY_MAX" >/dev/null 2>&1 \
-    || { echo "ABORT: the installed MEMORY_MAX in $ETC/render.conf is not a size; set MEMORY_MAX explicitly" >&2; exit 1; }
 fi
 MEMORY_MAX=${MEMORY_MAX:-8G}                      # per job step, no swap
 # Last-resort floor only: admission is the job queue's lease, and the gateway answers 503
@@ -108,12 +107,16 @@ lease_gib() {  # the job-queue slot one job takes: MEMORY_MAX (rounded up to who
   b=$(numfmt --from=iec "$MEMORY_MAX") || die "MEMORY_MAX is not a size"
   echo $(((b + 1073741823) / 1073741824 + 4))
 }
+check_memory_max() {  # before anything uses it in a subshell, where die would not stop install
+  [ -n "$MEMORY_MAX" ] && numfmt --from=iec "$MEMORY_MAX" >/dev/null 2>&1 \
+    || die "MEMORY_MAX ($MEMORY_MAX, from the environment or the installed render.conf) is not a size; set it explicitly"
+}
 
 # The runner admits jobs only through the M5 job queue (INFER-604): it must be installed and
 # running, and its policy must grant this dispatcher a `krrender` lease big enough for one job.
-check_job_queue() {
-  local want
-  want=$(lease_gib)
+check_job_queue() {  # $1: the lease size in GiB the dispatcher will ask for
+  local want=$1
+  [[ $want =~ ^[0-9]+$ ]] || die "bad lease size"
   [ -f "$JOBS_CLIENT" ] && [ ! -L "$JOBS_CLIENT" ] && [ "$(stat -c %u "$JOBS_CLIENT")" = 0 ] \
     || die "the M5 job queue is not installed ($JOBS_CLIENT); install deploy/m5-jobs first (docs/m5-jobs.md)"
   [ -f "$JOBS_POLICY" ] || die "the M5 job queue has no policy ($JOBS_POLICY)"
@@ -509,7 +512,8 @@ install)
   check_host_tools
   check_toolchain
   check_routes
-  check_job_queue
+  check_memory_max
+  check_job_queue "$(lease_gib)"
   make_account "$JOB_USER"
   make_account "$MIRROR_USER"
   make_group "$GROUP"
@@ -533,8 +537,14 @@ verify)
   check_account "$JOB_USER"
   check_account "$MIRROR_USER"
   check_routes
-  check_job_queue
   check_installed_release
+  # What the installed dispatcher asks for (render.conf), not what this shell's MEMORY_MAX would
+  # give, and the two must agree.
+  lease=$(sed -n 's/^LEASE_GIB=//p' "$ETC/render.conf" | tail -n1)
+  MEMORY_MAX=$(sed -n 's/^MEMORY_MAX=//p' "$ETC/render.conf" | tail -n1)
+  check_memory_max
+  [ "$lease" = "$(lease_gib)" ] || die "the installed lease size ($lease GiB) does not match the installed MEMORY_MAX; run install"
+  check_job_queue "$lease"
   check_submission_group
   "$DISPATCH" --self-test || die "the self-test failed; admission stays closed"
   activate_runner

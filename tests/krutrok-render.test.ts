@@ -75,7 +75,8 @@ echo "$*" >>"$STUB_STATE/m5-job"
 if [ -f "$STUB_STATE/lease-silent" ]; then exit 3; fi
 case $1 in
   lease-enqueue)
-    if [ -f "$STUB_STATE/lease-refuse" ]; then printf '{"ok": false, "error": "%s"}\\n' "$(cat "$STUB_STATE/lease-refuse")"; exit 1; fi
+    # A refusal can name another lease (lease_busy names the earlier job's): never this job's.
+    if [ -f "$STUB_STATE/lease-refuse" ]; then printf '{"ok": false, "error": "%s", "id": "0190a1b2-c3d4-7e5f-8a9b-000000000000"}\\n' "$(cat "$STUB_STATE/lease-refuse")"; exit 1; fi
     echo '{"ok": true, "id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"}' ;;
   lease-status)
     st=granted; [ ! -f "$STUB_STATE/lease-state" ] || st=$(cat "$STUB_STATE/lease-state")
@@ -632,6 +633,25 @@ exec /usr/bin/find "$@"
     expect(units()).toEqual([]);
     expect(queueCalls().at(-1)).toBe(`lease-release ${LEASE}`);
   }, 30_000);
+
+  it("never takes the earlier job's lease from a lease_busy refusal", () => {
+    writeFileSync(join(T, "stub/lease-refuse"), "lease_busy");
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    expect(dispatch().status).toBe(0);
+    expect(status(id)).toMatchObject({ state: "rejected", detail: expect.stringContaining("(lease_busy)") });
+    expect(units()).toEqual([]);
+    expect(queueCalls().filter((c) => c.startsWith("lease-status"))).toEqual([]);
+    expect(readFileSync(join(T, "stub/log"), "utf8")).toContain("stop m5jobs-krrender.slice");
+  });
+
+  it("runs a submission that an interrupted earlier run had put back in the queue", () => {
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    mkdirSync(join(T, "state/jobs", id));
+    writeFileSync(join(T, "state/jobs", id, "status.json"), JSON.stringify({ id, state: "waiting", detail: "x" }));
+    writeFileSync(join(T, "state/jobs", id, ".requeued"), "");
+    expect(dispatch().status).toBe(0);
+    expect(status(id).state).toBe("done");
+  });
 
   it("rejects a job that found no slot within LEASE_WAIT and gives its place back", () => {
     writeFileSync(join(T, "stub/lease-state"), "queued");
