@@ -10,7 +10,8 @@ abi <abi/4.0>,
 # So a compromised collector cannot read the notifier's Ratatoskr key, or any other process's
 # secrets, out of memory. The environment (/proc/<pid>/environ) is a READ-mode file and is denied
 # by path. No attach_disconnected flag: a path in another mount namespace (/proc/<pid>/root/...,
-# such as the notifier's /run/credentials) has no name here and is refused, not renamed.
+# such as the notifier's /run/credentials) has no name here and is refused, not renamed. That is
+# also why the collector reads no sockets: a peer socket bound in another namespace is disconnected.
 profile m5-observe-collector {
   # Read everything the observer reports on, minus the secret stores below.
   / r,
@@ -19,7 +20,6 @@ profile m5-observe-collector {
   /usr/bin/python3* mrix,
   /usr/lib{,32,64,x32}/** mr,
   /usr/bin/journalctl mrix,
-  /usr/bin/loginctl mrix,
   /dev/null rw,
 
   # Its own output, nothing else (ProtectSystem=strict also makes the rest read-only).
@@ -34,23 +34,9 @@ profile m5-observe-collector {
   signal (receive) peer=unconfined,
   signal (send, receive) peer=m5-observe-collector,
 
-  # loginctl reaches logind over the system bus, read-only methods only.
+  # No socket of its own: sessions come from logind's state files, not D-Bus. The unix rule only
+  # keeps the inherited journal stream (stdout) usable.
   unix (create, getattr, shutdown, getopt, setopt) type=stream addr=none,
-  # sd-bus binds its client socket to a random abstract name and connects to dbus-daemon.
-  unix (bind) type=stream addr="@*/bus/loginctl/system",
-  unix (connect, send, receive) type=stream peer=(label=unconfined),
-  /run/dbus/system_bus_socket rw,
-  dbus send bus=system path=/org/freedesktop/DBus
-    interface=org.freedesktop.DBus member={Hello,AddMatch,RemoveMatch,GetNameOwner}
-    peer=(name=org.freedesktop.DBus),
-  dbus send bus=system path=/org/freedesktop/login1{,/**}
-    interface=org.freedesktop.login1.Manager member={ListSessions,ListSessionsEx,GetSession}
-    peer=(name=org.freedesktop.login1),
-  dbus send bus=system path=/org/freedesktop/login1{,/**}
-    interface=org.freedesktop.DBus.Properties member={Get,GetAll}
-    peer=(name=org.freedesktop.login1),
-  dbus receive bus=system peer=(name=org.freedesktop.DBus),
-  dbus receive bus=system peer=(name=org.freedesktop.login1),
   deny network inet,
   deny network inet6,
 

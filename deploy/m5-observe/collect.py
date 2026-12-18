@@ -710,23 +710,31 @@ def oom_events(ctx, hours):
     return events
 
 
+MAX_SESSIONS = 512
+
+
 def sessions(ctx):
-    text = run(ctx, ["loginctl", "list-sessions", "--no-legend", "--no-pager"])
-    if text is None:
+    """Login sessions from logind's state files (/run/systemd/sessions/<id>), the data
+    `loginctl show-session` reports. Read as files, so the collector needs no D-Bus or socket
+    access under its AppArmor profile (INFER-631). None when logind's state cannot be read."""
+    base = ctx.p("/run/systemd/sessions")
+    try:
+        names = sorted(n for n in os.listdir(base) if re.fullmatch(r"[A-Za-z0-9]{1,32}", n))
+    except OSError:
         return None
     res = []
-    for line in text.splitlines():
-        sid = line.split()[0] if line.split() else None
-        if not sid or not re.match(r"^[A-Za-z0-9]+$", sid):
-            continue
-        show = run(ctx, ["loginctl", "show-session", sid, "-p", "Name", "-p", "Remote", "-p", "RemoteHost",
-                    "-p", "Service", "-p", "Type", "-p", "Class", "-p", "Leader", "-p", "Timestamp",
-                    "-p", "State", "-p", "TTY"]) or ""
-        kv = dict(x.split("=", 1) for x in show.splitlines() if "=" in x)
-        res.append({"id": sid, "user": kv.get("Name"), "remote_host": kv.get("RemoteHost") or None,
-                    "service": kv.get("Service"), "type": kv.get("Type"), "class": kv.get("Class"),
-                    "tty": kv.get("TTY") or None, "state": kv.get("State"), "since": kv.get("Timestamp"),
-                    "leader": int(kv["Leader"]) if kv.get("Leader", "").isdigit() else None,
+    for sid in names[:MAX_SESSIONS]:
+        text = read(base + "/" + sid, 65536)
+        if text is None:
+            continue  # the session ended mid-scan
+        kv = dict(x.split("=", 1) for x in text.splitlines() if "=" in x and not x.startswith("#"))
+        since = None
+        if kv.get("REALTIME", "").isdigit():
+            since = time.strftime("%a %Y-%m-%d %H:%M:%S UTC", time.gmtime(int(kv["REALTIME"]) / 1e6))
+        res.append({"id": sid, "user": kv.get("USER"), "remote_host": kv.get("REMOTE_HOST") or None,
+                    "service": kv.get("SERVICE"), "type": kv.get("TYPE"), "class": kv.get("CLASS"),
+                    "tty": kv.get("TTY") or None, "state": kv.get("STATE"), "since": since,
+                    "leader": int(kv["LEADER"]) if kv.get("LEADER", "").isdigit() else None,
                     "scope": "session-%s.scope" % sid})
     return res
 

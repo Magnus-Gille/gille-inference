@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 
 // Behavioural test of deploy/m5-observe/collect.py (INFER-594) against a fake host tree
-// (--root): /proc entries, /proc/net/tcp, the cron spool, and stub journalctl/loginctl.
+// (--root): /proc entries, /proc/net/tcp, the cron spool, logind session files and a stub journalctl.
 const COLLECT = resolve("deploy/m5-observe/collect.py");
 // Fake secret shapes, assembled at runtime so secret scanners do not flag the fixture itself.
 const SECRET = ["sk", "live0123456789abcdefghijkl"].join("-");
@@ -104,7 +104,8 @@ beforeEach(() => {
     tcpLine(2, "0A004064", 18099, 1000, 1003), tcpLine(3, "00000000", 445, 0, 1004)].join("\n") + "\n");
   put("/var/spool/cron/crontabs/magnus", `# comment\nOPENAI_API_KEY=${SECRET}\n30 4 * * * cd /home/magnus/x && /home/magnus/bin/harvest.sh --key ${SECRET}\n#PAUSED-INFER-563 0 3 * * * node /home/magnus/replay.js\n*/5 * * * * python3 -c "import os; os.system('curl -H x:${SECRET}')"\n@daily flock -n /tmp/lock /home/magnus/backup.sh\n`);
   put("/stub-bin/journalctl", `#!/bin/sh\ncat <<'L'\n2026-12-13T20:26:00+0000 m5 kernel: oom-kill:constraint=CONSTRAINT_NONE,nodemask=(null),cpuset=/,mems_allowed=0,global_oom,task_memcg=/system.slice/llama-swap.service,task=llama-server,pid=777,uid=994\n2026-12-13T20:26:00+0000 m5 kernel: Out of memory: Killed process 777 (llama-server) total-vm:90000000kB, anon-rss:40960000kB, file-rss:0kB, shmem-rss:0kB, UID:994 pgtables:1000kB oom_score_adj:900\nL\n`, 0o755);
-  put("/stub-bin/loginctl", `#!/bin/sh\nif [ "$1" = list-sessions ]; then echo "42 1000 magnus - pts/1"; exit 0; fi\nprintf 'Name=magnus\\nRemote=yes\\nRemoteHost=100.64.1.2\\nService=sshd\\nType=tty\\nClass=user\\nLeader=290\\nTimestamp=Sat 2026-12-13 08:00:00 UTC\\nState=active\\nTTY=pts/1\\n'\n`, 0o755);
+  put("/run/systemd/sessions/42", "# This is private data. Do not parse.\nUID=1000\nUSER=magnus\nACTIVE=1\nSTATE=active\nREMOTE=1\nTYPE=tty\nCLASS=user\nSCOPE=session-42.scope\nSERVICE=sshd\nLEADER=290\nREMOTE_HOST=100.64.1.2\nTTY=pts/1\nREALTIME=1765612800000000\n");
+  put("/run/systemd/sessions/42.ref", "");
 });
 
 afterEach(() => rmSync(root, { recursive: true, force: true }));
@@ -525,6 +526,9 @@ describe("m5-observe collector", () => {
       { pid: 1400, user: "m5-notify", mem: "gone", environ: "gone", fd_list: true },
     ]);
     expect(snap.alerts.find((a: any) => a.key === "isolation")).toBeUndefined();
+    // Sessions come from logind's state files (no D-Bus under the profile); the .ref FIFO is skipped.
+    expect(snap.sessions).toEqual([{ id: "42", user: "magnus", remote_host: "100.64.1.2", service: "sshd", type: "tty", class: "user",
+      tty: "pts/1", state: "active", since: "Sat 2025-12-13 08:00:00 UTC", leader: 290, scope: "session-42.scope" }]);
     expect(snap.summary_text).toContain("isolation: confined (m5-observe-collector (enforce)); memory/environ blocked for pid 1, 1400");
     // An openable mem file of the notifier (the boundary is gone) is a critical alert; the
     // collector only opens it and never reads it.

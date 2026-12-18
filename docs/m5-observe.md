@@ -46,7 +46,7 @@ The snapshot contains:
   window still drives its alert, count in `oom_kills_in_window`) in the last 24 h across reboots,
   with victim, uid, cgroup/unit and anon RSS. If the journal cannot be read, active OOM alerts are
   kept and an `observer` alert says so.
-- **sessions** (`loginctl`), **tmux servers**, **cron** entries (a validated schedule and the program name only,
+- **sessions** (logind's state files in `/run/systemd/sessions`, what `loginctl show-session` reports), **tmux servers**, **cron** entries (a validated schedule and the program name only,
   paused `#PAUSED…` lines marked), enabled **user-manager units** per home.
 
 Alerts (also logged to the journal as `m5-observe raised|cleared …`):
@@ -121,7 +121,7 @@ read other users' `/proc/<pid>/fd` and the cron spool, and the `systemd-journal`
 the unit, not the account) for kernel messages. As a non-root account it cannot make privileged
 service-manager or other system-bus calls. It also has `NoNewPrivileges`, `ProtectSystem=strict`
 with only its `StateDirectory` writable, `ProtectHome=read-only`, no network (`IPAddressDeny=any`,
-`AF_UNIX` only, for `loginctl`), a `@system-service` syscall filter, 25 % CPU, 256 MB memory and
+no socket family at all, `RestrictAddressFamilies=none`), a `@system-service` syscall filter, 25 % CPU, 256 MB memory and
 idle I/O, and its AppArmor profile grants no write in `/proc` (below; `/proc` is not mounted read-only because systemd writes `/proc/self/attr` to attach the profile). It must not get `PrivateNetwork` (it reads the host's `/proc/net`) or `ProtectProc`.
 
 **Memory isolation (INFER-631).** `CAP_SYS_PTRACE` on its own would also pass the kernel's
@@ -138,7 +138,7 @@ enforce mode). The unit has `AppArmorProfile=` without `-`, so it does not start
   - broad reads, minus `/proc/*/{mem,environ,pagemap,root,cwd,map_files}` and the secret stores
     (mirrored as deny rules);
   - writes only to its state directory;
-  - read-only logind D-Bus methods for `loginctl`.
+  - no network and no socket of its own (only the inherited journal stream).
 - **Other mount namespaces:** the profile has no `attach_disconnected`, so a path there has no
   name and is refused.
 - **Second layer:** `SystemCallFilter=~ptrace process_vm_readv process_vm_writev pidfd_getfd`.
