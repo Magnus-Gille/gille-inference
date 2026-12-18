@@ -7,7 +7,7 @@ and origin, listening sockets, memory/swap/PSI, GPU memory, kernel OOM kills, lo
 tmux servers and cron entries, plus alerts for anything running outside the supervised units.
 
 It never writes outside the output directory, never signals a process and never reads a process
-environment. Command lines are never stored: only the program name, an allowlist of diagnostic
+environment or memory; under its AppArmor profile it cannot (INFER-631, isolation_check). Command lines are never stored: only the program name, an allowlist of diagnostic
 flags for known model servers (summarize_argv) and a count of secret-looking values; cron commands
 are reduced to their program name. The snapshot is meant to be readable by claude-op and the
 gateway, so nothing in it may be a secret.
@@ -412,12 +412,13 @@ def proc_info(ctx, pid, clk_tck, boot_time, page_kib, uid_names):
     raw_cgpath = cgpath  # for supervised() only, never stored: policy and ledger match real unit names
     cgpath = label(cgpath, 300, path=True) if cgpath else ""
     unit, parts = unit_of(cgpath)
-    start = None
+    start = ticks = None
     rp = stat_text.rfind(")")
     if rp > 0:
         rest = stat_text[rp + 2:].split()
         if len(rest) > 19:
-            start = int(boot_time + int(rest[19]) / clk_tck)
+            ticks = int(rest[19])  # clock-independent: identifies the process within one boot
+            start = int(boot_time + ticks / clk_tck)
     # Drop only the terminating NUL: empty operands (--prompt '') keep their positions.
     argv = raw[:-1].split("\0") if raw.endswith("\0") else (raw.split("\0") if raw else [])
     argv_truncated = len(raw.encode("utf-8", "replace")) >= CMDLINE_LIMIT
@@ -441,6 +442,7 @@ def proc_info(ctx, pid, clk_tck, boot_time, page_kib, uid_names):
         "swap_mib": round(swap_kib / 1024, 1),
         "threads": int(fields.get("Threads", "1")),
         "start": start,
+        "start_ticks": ticks,
         "cgroup": cgpath,
         "unit": unit,
         "origin": origin_of(parts, unit),
@@ -453,18 +455,28 @@ MAX_DRM_FDINFO = 256
 
 
 def fd_scan(ctx, pid):
-    """Socket inodes and DRM render clients of one process (needs CAP_SYS_PTRACE for others)."""
+    """Socket inodes and DRM render clients of one process (needs CAP_SYS_PTRACE for others).
+
+    Returns (sockets, gpu, capped, denied); denied means the fd list was refused, e.g. a process
+    whose own AppArmor profile does not grant "readby" to the collector (a docker-default container).
+    """
     d = ctx.p("/proc/%d" % pid)
     socks, gtt, vram, clients, gpu = set(), 0, 0, set(), False
     try:
         fds = os.listdir(d + "/fd")
+    except PermissionError:
+        return socks, None, False, True
     except OSError:
-        return socks, None, False
+        return socks, None, False, False
     capped = len(fds) > MAX_FDS
     drm_reads = 0
+    denied = False
     for fd in fds[:MAX_FDS]:
         try:
             target = os.readlink("%s/fd/%s" % (d, fd))
+        except PermissionError:
+            denied = True  # the list can be readable while resolving its links is refused
+            continue
         except OSError:
             continue
         if target.startswith("socket:["):
@@ -475,7 +487,14 @@ def fd_scan(ctx, pid):
                 capped = True
                 continue  # dup'd DRM fds share one client; enough are read to count each client
             drm_reads += 1
-            info = read("%s/fdinfo/%s" % (d, fd), 65536) or ""
+            try:
+                with open("%s/fdinfo/%s" % (d, fd), "rb") as f:
+                    info = f.read(65536).decode("utf-8", "replace")
+            except PermissionError:
+                denied = True
+                info = ""
+            except OSError:
+                info = ""
             kv = dict(re.findall(r"^([a-z0-9-]+):\s*(.*)$", info, re.M))
             cid = kv.get("drm-client-id")
             if cid is None or cid in clients:
@@ -484,7 +503,115 @@ def fd_scan(ctx, pid):
             gtt += _kib(kv.get("drm-memory-gtt") or kv.get("drm-resident-gtt"))
             vram += _kib(kv.get("drm-memory-vram") or kv.get("drm-resident-vram"))
     g = {"uses_gpu": gpu, "gtt_mib": round(gtt / 1024, 1), "vram_mib": round(vram / 1024, 1)} if gpu else None
-    return socks, g, capped
+    return socks, g, capped, denied
+
+
+# ---------------------------------------------------------------- isolation self-check (INFER-631)
+
+COLLECTOR_PROFILE = "m5-observe-collector"
+UNVERIFIED = " (unverified: fd scan refused)"
+NOTIFY_ACCOUNT = "m5-notify"
+MAX_ISOLATION_TARGETS = 8
+
+
+def _probe_open(path):
+    """Try to open a file the collector must not be able to open; never read from it."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except PermissionError:
+        return "blocked"
+    except (FileNotFoundError, ProcessLookupError):
+        return "gone"
+    except OSError:
+        return "error"
+    os.close(fd)
+    return "open"
+
+
+_BOOT_ID = {}
+
+
+MAX_LISTENER_INODES = 64
+ALL_NET_PROTOS = {"tcp", "tcp6", "udp", "udp6"}
+
+
+def listen_protos(a):
+    """Socket tables a process alert's listening part depends on (all of them for older states)."""
+    v = a.get("listens")
+    if isinstance(v, list):
+        return {x for x in v if x in ALL_NET_PROTOS}
+    return set(ALL_NET_PROTOS) if "listens on " in str(a.get("text", "")) else set()
+
+
+def listener_inodes(a):
+    """Socket inodes recorded behind a listener alert: a list, or the single "inode" of an earlier state.
+
+    Empty when none were recorded or the list was cut at MAX_LISTENER_INODES ("inodes_truncated"):
+    then closure is judged by the endpoint alone, as for states written before inodes were kept.
+    """
+    if a.get("inodes_truncated"):
+        return []
+    v = a.get("inodes", [a["inode"]] if "inode" in a else [])
+    if not isinstance(v, list) or len(v) > MAX_LISTENER_INODES:
+        return []
+    return sorted({i for i in v if isinstance(i, int) and not isinstance(i, bool)})
+
+
+def set_listener_inodes(a, inodes):
+    inodes = sorted(set(inodes))
+    a["inodes"] = inodes[:MAX_LISTENER_INODES]
+    if len(inodes) > MAX_LISTENER_INODES:
+        a["inodes_truncated"] = True
+
+
+def proc_identity(ctx, p):
+    """A process identity that survives clock steps: boot id, pid and start time in clock ticks
+    (two processes can start in the same tick)."""
+    if ctx.root not in _BOOT_ID:
+        _BOOT_ID[ctx.root] = (read(ctx.p("/proc/sys/kernel/random/boot_id"), 128) or "").strip()[:64]
+    return "%s:%s:%s" % (_BOOT_ID[ctx.root], p.get("pid"), p.get("start_ticks"))
+
+
+def confinement(ctx):
+    """This process's AppArmor label, e.g. "m5-observe-collector (enforce)", or None."""
+    for f in ("/proc/self/attr/apparmor/current", "/proc/self/attr/current"):
+        text = read(ctx.p(f), 4096)
+        if text is not None and text.strip("\0\n "):
+            return text.strip("\0\n ")
+    return None
+
+
+def isolation_check(ctx, all_procs, fd_denied):
+    """Prove, every run, that the collector cannot open other processes' memory or environment.
+
+    Targets: pid 1 and every process of the notifier account (which holds the Ratatoskr key while
+    it runs). The positive control is that the fd list of the same targets stays readable, so the
+    boundary removes only memory access, not the observer's view.
+    """
+    aa_label = confinement(ctx)
+    confined = aa_label == COLLECTOR_PROFILE + " (enforce)"
+    targets = [1] + [p["pid"] for p in all_procs if p["user"] == NOTIFY_ACCOUNT and p["pid"] != 1]
+    users = {p["pid"]: p["user"] for p in all_procs}
+    probes = []
+    skipped = max(0, len(targets) - MAX_ISOLATION_TARGETS)
+    for pid in targets[:MAX_ISOLATION_TARGETS]:
+        d = ctx.p("/proc/%d" % pid)
+        # Positive control: the fd list is readable AND its links resolve (a profile can allow
+        # the listing while refusing the links).
+        try:
+            fds = os.listdir(d + "/fd")
+            fd_list = bool(fds) and all(os.readlink(d + "/fd/" + x) for x in fds[:3])
+        except OSError:
+            fd_list = False
+        probes.append({"pid": pid, "user": users.get(pid), "mem": _probe_open(d + "/mem"),
+                       "environ": _probe_open(d + "/environ"), "fd_list": fd_list})
+    opened = ["%s of pid %d" % (k, x["pid"]) for x in probes for k in ("mem", "environ") if x[k] == "open"]
+    # ok only when every target was refused both opens and kept a resolvable fd list, none was
+    # skipped by the cap: a notifier that exited mid-run is missing evidence, not a success.
+    ok = (confined and not opened and not skipped
+          and all(x["mem"] == "blocked" and x["environ"] == "blocked" and x["fd_list"] for x in probes))
+    return {"profile": aa_label if confined else (label(aa_label, 80) if aa_label else None), "confined": confined, "ok": ok,
+            "opened": opened, "probes": probes, "skipped_targets": skipped, "fd_denied": len(fd_denied), "fd_denied_pids": fd_denied[:20]}
 
 
 def _kib(v):
@@ -513,11 +640,17 @@ def _ip6(h):
     return str(a.ipv4_mapped) if a.ipv4_mapped is not None else str(a)
 
 
+NET_TABLE_LIMIT = 1 << 20
+
+
 def listeners(ctx):
     out = []
+    ctx.net_incomplete = set()  # protocols whose table was unreadable or cut at the read limit
     for proto, fname, state, v6 in (("tcp", "tcp", "0A", False), ("tcp", "tcp6", "0A", True),
                                     ("udp", "udp", "07", False), ("udp", "udp6", "07", True)):
-        text = read(ctx.p("/proc/net/" + fname))
+        text = read(ctx.p("/proc/net/" + fname), NET_TABLE_LIMIT)
+        if text is None or len(text.encode("utf-8", "replace")) >= NET_TABLE_LIMIT:
+            ctx.net_incomplete.add(proto + ("6" if v6 else ""))
         if not text:
             continue
         for line in text.splitlines()[1:]:
@@ -649,23 +782,31 @@ def oom_events(ctx, hours):
     return events
 
 
+MAX_SESSIONS = 512
+
+
 def sessions(ctx):
-    text = run(ctx, ["loginctl", "list-sessions", "--no-legend", "--no-pager"])
-    if text is None:
+    """Login sessions from logind's state files (/run/systemd/sessions/<id>), the data
+    `loginctl show-session` reports. Read as files, so the collector needs no D-Bus or socket
+    access under its AppArmor profile (INFER-631). None when logind's state cannot be read."""
+    base = ctx.p("/run/systemd/sessions")
+    try:
+        names = sorted(n for n in os.listdir(base) if re.fullmatch(r"[A-Za-z0-9]{1,32}", n))
+    except OSError:
         return None
     res = []
-    for line in text.splitlines():
-        sid = line.split()[0] if line.split() else None
-        if not sid or not re.match(r"^[A-Za-z0-9]+$", sid):
-            continue
-        show = run(ctx, ["loginctl", "show-session", sid, "-p", "Name", "-p", "Remote", "-p", "RemoteHost",
-                    "-p", "Service", "-p", "Type", "-p", "Class", "-p", "Leader", "-p", "Timestamp",
-                    "-p", "State", "-p", "TTY"]) or ""
-        kv = dict(x.split("=", 1) for x in show.splitlines() if "=" in x)
-        res.append({"id": sid, "user": kv.get("Name"), "remote_host": kv.get("RemoteHost") or None,
-                    "service": kv.get("Service"), "type": kv.get("Type"), "class": kv.get("Class"),
-                    "tty": kv.get("TTY") or None, "state": kv.get("State"), "since": kv.get("Timestamp"),
-                    "leader": int(kv["Leader"]) if kv.get("Leader", "").isdigit() else None,
+    for sid in names[:MAX_SESSIONS]:
+        text = read(base + "/" + sid, 65536)
+        if text is None:
+            continue  # the session ended mid-scan
+        kv = dict(x.split("=", 1) for x in text.splitlines() if "=" in x and not x.startswith("#"))
+        since = None
+        if kv.get("REALTIME", "").isdigit():
+            since = time.strftime("%a %Y-%m-%d %H:%M:%S UTC", time.gmtime(int(kv["REALTIME"]) / 1e6))
+        res.append({"id": sid, "user": kv.get("USER"), "remote_host": kv.get("REMOTE_HOST") or None,
+                    "service": kv.get("SERVICE"), "type": kv.get("TYPE"), "class": kv.get("CLASS"),
+                    "tty": kv.get("TTY") or None, "state": kv.get("STATE"), "since": since,
+                    "leader": int(kv["LEADER"]) if kv.get("LEADER", "").isdigit() else None,
                     "scope": "session-%s.scope" % sid})
     return res
 
@@ -978,13 +1119,16 @@ def collect(ctx):
     watched = set(pol["watched_comms"])
     all_procs = []
     fd_capped_pids = []
+    fd_denied = []
     for pid in proc_list(ctx):
         info = proc_info(ctx, pid, clk, bt, 4, uids)
         if info is None:
             continue
-        socks, gpu, fd_capped = fd_scan(ctx, pid)
+        socks, gpu, fd_capped, fd_refused = fd_scan(ctx, pid)
         if fd_capped:
             fd_capped_pids.append(pid)
+        if fd_refused:
+            fd_denied.append(pid)
         for s in socks:
             inode_owner.setdefault(s, []).append(pid)
         info["gpu"] = gpu
@@ -995,9 +1139,11 @@ def collect(ctx):
         info["supervised"] = supervised(raw_cg, unit_of(raw_cg)[0], pol, jobs)
         all_procs.append(info)
     by_pid = {p["pid"]: p for p in all_procs}
+    iso = isolation_check(ctx, all_procs, fd_denied)
 
-    lst, exposed = [], []
+    lst, exposed, sock_inodes = [], [], set()
     for l in listeners(ctx):
+        sock_inodes.add((l["proto"], l["inode"]))
         holders = [by_pid[x] for x in inode_owner.get(l["inode"], []) if x in by_pid]
         # Prefer the serving process over an inherited or socket-activating holder (pid 1).
         owner = next((h for h in holders if h["pid"] != 1), holders[0] if holders else None)
@@ -1014,7 +1160,7 @@ def collect(ctx):
         for h in holders:
             if (not h["supervised"] and entry["scope"] in ("all", "tailnet", "lan-or-other")
                     and h["origin"] not in ("system-unit", "kernel-or-root")):
-                exposed.append((entry, h))
+                exposed.append((entry, h, l["inode"]))
     lst.sort(key=lambda x: (x["port"], x["proto"], x["addr"]))
 
     alerts = []
@@ -1053,6 +1199,10 @@ def collect(ctx):
                         or (model_server and p["rss_mib"] >= pol["critical_model_rss_mib"]))
             alerts.append({"key": "unsupervised:%s:%d:%s" % (base, p["pid"], p["start"]),
                            "kind": "unsupervised_process", "severity": "critical" if critical else "warning",
+                           "pid_ticks": proc_identity(ctx, p),
+                           # Raised (also) for listening: kept across socket-table gaps (INFER-631).
+                           **({"listens": sorted({x.split()[0] for x in p["listens"]})}
+                              if p.get("listens") and p["origin"] not in ("system-unit", "kernel-or-root") else {}),
                            "text": "%s pid %d (user %s, %s, unit %s) %s" % (
                                base, p["pid"], p["user"], p["origin"], p["unit"], "; ".join(reasons))})
     procs.sort(key=lambda x: -x["rss_mib"])
@@ -1065,11 +1215,25 @@ def collect(ctx):
                                    "readable by every local user via /proc)" % (
                                p["comm"], p["pid"], p["user"], p["unit"], p["argv_secrets"])})
 
-    for l, h in exposed:
-        alerts.append({"key": "listener:%s:%s:%d:%d" % (l["proto"], l["addr"], l["port"], h["pid"]),
-                       "kind": "exposed_listener", "severity": "critical",
+    listener_alerts = {}
+    incomplete_scan = set(fd_denied) | set(fd_capped_pids)
+    for l, h, ino in exposed:
+        key = "listener:%s:%s:%d:%d" % (l["proto"], l["addr"], l["port"], h["pid"])
+        if key in listener_alerts:  # several sockets of one process on one endpoint (SO_REUSEPORT)
+            set_listener_inodes(listener_alerts[key], set(listener_alerts[key]["inodes"]) | {ino})
+            continue
+        listener_alerts[key] = a = {"key": key,
+                       "kind": "exposed_listener", "severity": "critical", "pid_start": h["start"],
+                       "inodes": [ino],
+                       # A partly refused or capped fd scan may hide more sockets of this process
+                       # on the endpoint: the set is incomplete and closure is judged by the endpoint.
+                       # So does a socket table cut at its read limit (other sockets unseen).
+                       **({"inodes_truncated": True} if h["pid"] in incomplete_scan
+                          or l["proto"] in getattr(ctx, "net_incomplete", set()) else {}),
+                       "pid_ticks": proc_identity(ctx, h),
                        "text": "%s (pid %d, user %s, %s) listens on %s %s:%d outside supervised units" % (
-                           h["comm"], h["pid"], h["user"], h["origin"], l["proto"], l["addr"], l["port"])})
+                           h["comm"], h["pid"], h["user"], h["origin"], l["proto"], l["addr"], l["port"])}
+        alerts.append(a)
 
     mem = meminfo(ctx)
     if mem["available_gib"] < pol["mem_available_min_gib"]:
@@ -1090,12 +1254,150 @@ def collect(ctx):
         alerts.append({"key": "oom:%s:%s" % (e["time"], e["pid"]), "kind": "oom_kill", "severity": "critical",
                        "text": "kernel OOM killed %s pid %d (uid %d, unit %s, %d MiB anon) at %s" % (
                            e["comm"], e["pid"], e["uid"], e.get("unit"), e["anon_rss_mib"], e["time"])})
+    prev_alerts = previous_alerts(ctx)
+    # Which proof clears a raised isolation alert: a notifier-account target if one was opened
+    # (pid 1 alone says nothing about that account), otherwise any conclusive run.
+    notify_ok = any(x["user"] == NOTIFY_ACCOUNT and x["mem"] == "blocked" and x["environ"] == "blocked"
+                    and x["fd_list"] for x in iso["probes"])
+    prev_iso = prev_alerts.get("isolation")
+    proven = iso["ok"] and (prev_iso is None or prev_iso.get("proof") != NOTIFY_ACCOUNT or notify_ok)
+    if not iso["confined"] or iso["opened"]:
+        # The boundary that keeps the notifier's key (and every other process's memory) out of the
+        # collector's reach is gone: critical, pushed to the owner (INFER-631).
+        users = {x["pid"]: x["user"] for x in iso["probes"]}
+        notify_hit = any(users.get(int(o.rsplit(" ", 1)[1])) == NOTIFY_ACCOUNT for o in iso["opened"])
+        alerts.append({"key": "isolation", "kind": "observer", "severity": "critical",
+                       "proof": NOTIFY_ACCOUNT if notify_hit or (prev_iso or {}).get("proof") == NOTIFY_ACCOUNT else "any",
+                       "text": "collector isolation broken: %s" % (
+                           "opened " + ", ".join(iso["opened"][:6]) if iso["opened"]
+                           else "not confined by AppArmor profile %s (label %s)" % (COLLECTOR_PROFILE, iso["profile"] or "none"))})
+    elif prev_iso is not None and not proven:
+        # Raised before and not conclusively disproven this run: it stays until a check passes.
+        text = str(prev_iso.get("text", "collector isolation broken"))
+        alerts.append({"key": "isolation", "kind": "observer", "severity": "critical",
+                       "proof": prev_iso.get("proof", "any"),
+                       "text": text if text.endswith(" (unverified)") else text + " (unverified)"})
     if fd_capped_pids:
         alerts.append({"key": "fd-scan-capped", "kind": "observer", "severity": "warning",
                        "text": "fd scan capped for pid %s (sockets or GPU use past the cap are not seen)"
                        % ", ".join(str(x) for x in fd_capped_pids[:10])})
     if "_policy_error" in pol:
         alerts.append({"key": "policy-error", "kind": "observer", "severity": "warning", "text": pol["_policy_error"]})
+
+    # A process whose fd scan was refused this run cannot show its listener or GPU use: keep the
+    # alerts it had while the same process (pid and start time) lives, marked unverified, so the
+    # notifier never reports them as cleared on missing evidence (INFER-631).
+    # One identity per process: the key embeds the wall-clock start, which moves when the clock
+    # steps. A current process alert whose process (boot id + start ticks) already had an alert
+    # keeps the earlier key, so a clock step neither duplicates nor "clears" it.
+    by_ticks = {a.get("pid_ticks"): a for a in alerts if a["kind"] == "unsupervised_process" and a.get("pid_ticks")}
+    taken = {a["key"] for a in alerts}
+    for k, a in prev_alerts.items():
+        cur = by_ticks.get(a.get("pid_ticks")) if a.get("kind") == "unsupervised_process" and a.get("pid_ticks") else None
+        if cur is not None and cur["key"] != k and k not in taken:
+            taken.discard(cur["key"])
+            cur["key"] = k
+            taken.add(k)
+
+    # A capped scan is as incomplete as a refused one: what lies past the cap is not seen either.
+    denied = set(fd_denied) | set(fd_capped_pids)
+    # An unreadable or cut socket table hides listeners even from a complete fd scan.
+    net_gap = set(getattr(ctx, "net_incomplete", set()))
+    if denied or net_gap:
+        have = {a["key"]: a for a in alerts}
+        # States written before INFER-631 hold neither severity nor the listener's start time: take
+        # both from the previous snapshot, which has them.
+        endpoints = {(l["proto"], l["addr"], l["port"]) for l in lst}
+        prev_snap_alerts, prev_starts = {}, {}
+        try:
+            prev_snap = json.loads(read(ctx.out + "/snapshot.json", STATE_LIMIT) or "{}")
+            prev_snap_alerts = {a.get("key"): a for a in prev_snap.get("alerts", []) if isinstance(a, dict)}
+            prev_starts = {p.get("pid"): p.get("start") for p in prev_snap.get("processes", []) if isinstance(p, dict)}
+        except (ValueError, AttributeError, TypeError):
+            pass
+        for k, a in prev_alerts.items():
+            if a.get("kind") not in ("unsupervised_process", "exposed_listener"):
+                continue
+            table_gap = False
+            if a.get("kind") == "unsupervised_process":
+                parts = k.rsplit(":", 2)
+                # Raised (also) for listening: a socket-table gap can hide that part too.
+                table_gap = bool(net_gap & listen_protos(a))
+            else:  # listener keys carry no start time: it is stored beside them
+                # The socket table is read without fd access: a closed endpoint is evidence enough.
+                # Only a completely read table proves it; otherwise the alert stays, unverified.
+                proto, _, rest = k[len("listener:"):].partition(":")
+                ep = rest.rsplit(":", 2)
+                if len(ep) != 3 or not ep[1].isdigit():
+                    continue
+                table_gap = proto in net_gap
+                # The socket's inode when recorded: a socket closed and reopened on the same
+                # endpoint (by the same process) is a new socket and the old alert is closed.
+                if proto not in getattr(ctx, "net_incomplete", set()):
+                    inodes = listener_inodes(a)
+                    if inodes:
+                        # Closed only when every socket seen behind the alert is gone.
+                        if not any((proto, i) in sock_inodes for i in inodes):
+                            continue
+                    elif (proto, ep[0], int(ep[1])) not in endpoints:
+                        continue
+                parts = k.rsplit(":", 1)
+                start = a.get("pid_start", prev_starts.get(int(parts[-1])) if parts[-1].isdigit() else None)
+                parts.append(None if start is None else str(start))
+            if len(parts) != 3 or not parts[1].isdigit():
+                continue
+            pid = int(parts[1])
+            p = by_pid.get(pid)
+            # A process now supervised (its unit added to the policy) no longer warrants either alert.
+            if (pid not in denied and not table_gap) or p is None or p["supervised"]:
+                continue
+            # Same process only: boot id and start ticks (immune to clock steps) when recorded,
+            # else the wall-clock start time of older states. A reused pid inherits nothing.
+            if a.get("pid_ticks") is not None:
+                if a["pid_ticks"] != proc_identity(ctx, p):
+                    continue
+            elif parts[2] is None or parts[2] != str(p["start"]):
+                continue
+            sev = (a.get("severity") or (prev_snap_alerts.get(k) or {}).get("severity")
+                   or ("critical" if a.get("kind") == "exposed_listener" else "warning"))
+            if a.get("kind") == "exposed_listener":
+                # The earlier sockets that the socket table has not proved closed.
+                kept = [i for i in listener_inodes(a)
+                        if proto in getattr(ctx, "net_incomplete", set()) or (proto, i) in sock_inodes]
+            cur = have.get(k)
+            if cur is not None and a.get("kind") == "exposed_listener":
+                # Raised again on the sockets the scan could resolve: keep the earlier ones that the
+                # socket table has not proved closed, or a later close of the visible one "clears" it.
+                # An earlier alert without inodes (a state from before they were kept) or with a cut
+                # list does not say which sockets the refused part hides: the set stays incomplete,
+                # judged by the endpoint, until a complete scan raises the alert afresh.
+                if a.get("inodes_truncated") or cur.get("inodes_truncated") or not listener_inodes(a):
+                    cur["inodes_truncated"] = True
+                else:
+                    set_listener_inodes(cur, set(listener_inodes(cur)) | set(kept))
+            if cur is not None and table_gap and a.get("kind") == "unsupervised_process":
+                # The hidden listener still counts until its full table says otherwise.
+                cur["listens"] = sorted(set(cur.get("listens") or []) | listen_protos(a))
+            if cur is not None:
+                # Still raised on what remains visible (e.g. its RSS), but the GPU or listener part
+                # that made it critical may be the part the refused scan hides: never downgrade.
+                if sev == "critical" and cur["severity"] != "critical":
+                    cur["severity"] = "critical"
+                    cur["text"] += UNVERIFIED
+                continue
+            text = str(a.get("text", ""))
+            if not text.endswith(UNVERIFIED):
+                text += UNVERIFIED
+            carried = {"key": k, "kind": a["kind"], "severity": sev, "text": text, "pid_ticks": proc_identity(ctx, p)}
+            if a.get("kind") == "unsupervised_process" and listen_protos(a):
+                carried["listens"] = sorted(listen_protos(a))
+            if a.get("kind") == "exposed_listener":
+                carried["pid_start"] = p["start"]
+                if a.get("inodes_truncated"):
+                    carried["inodes_truncated"] = True
+                elif kept:
+                    carried["inodes"] = kept
+            alerts.append(carried)
 
     sess = sessions(ctx)
     tmux = [{"pid": p["pid"], "user": p["user"], "unit": p["unit"], "origin": p["origin"],
@@ -1127,6 +1429,7 @@ def collect(ctx):
         "tmux_servers": tmux,
         "cron": crontabs(ctx, uids),
         "user_units": user_units(ctx),
+        "isolation": iso,
         "policy": {k: v for k, v in pol.items() if not k.startswith("_")},
     }
 
@@ -1196,6 +1499,26 @@ def summary_text(s):
         lines.append("oom kills (last %sh):" % s["policy"]["oom_window_hours"])
         for e in s["oom_kills"]:
             lines.append("  %s %s pid %d uid %d unit %s" % (e["time"], e["comm"], e["pid"], e["uid"], e.get("unit")))
+    iso = s.get("isolation")
+    if iso:
+        # "blocked" only when every open was refused; anything else is shown per target.
+        all_blocked = all(x["mem"] == "blocked" and x["environ"] == "blocked" for x in iso["probes"])
+        if iso["opened"]:
+            verdict = "OPEN: " + ", ".join(iso["opened"][:6])
+        elif all_blocked and iso.get("ok"):
+            verdict = "blocked for pid " + ", ".join(str(x["pid"]) for x in iso["probes"])
+        elif all_blocked:
+            # Every open refused, but the check is incomplete (an fd control failed or targets skipped).
+            verdict = "inconclusive (blocked for pid %s; fd control %s; %d target(s) skipped)" % (
+                ", ".join(str(x["pid"]) for x in iso["probes"]),
+                "ok" if all(x.get("fd_list") for x in iso["probes"]) else "FAILED",
+                iso.get("skipped_targets", 0))
+        else:
+            verdict = "inconclusive: " + ", ".join("pid %d mem=%s environ=%s" % (x["pid"], x["mem"], x["environ"])
+                                                   for x in iso["probes"])
+        lines.append("isolation: %s; memory/environ %s; fd scan refused for %d process(es)" % (
+            "confined (%s)" % iso["profile"] if iso["confined"] else "NOT CONFINED (%s)" % iso["profile"],
+            verdict, iso["fd_denied"]))
     if s["sessions"]:
         lines.append("sessions:")
         for x in s["sessions"]:
@@ -1245,7 +1568,9 @@ def write_outputs(ctx, snap):
                                             str(e.get("text")).replace("\n", "?").replace("\r", "?")), flush=True)
     if len(events) > MAX_JOURNAL_LINES:
         print("<4>m5-observe %d more alert transitions; see alerts.jsonl" % (len(events) - MAX_JOURNAL_LINES), flush=True)
-    write_atomic(state_path, json.dumps({k: {"kind": a["kind"], "text": a["text"]} for k, a in now_keys.items()}))
+    write_atomic(state_path, json.dumps({k: {"kind": a["kind"], "severity": a.get("severity"), "text": a["text"],
+                                           **{f: a[f] for f in ("pid_start", "pid_ticks", "proof", "inodes", "inodes_truncated", "listens") if f in a}}
+                                      for k, a in now_keys.items()}))
     hist = {"t": snap["generated_at"], "mem_avail_gib": snap["memory"]["available_gib"],
             "swap_gib": snap["memory"]["swap_used_gib"],
             "gtt_gib": [g["gtt_used_gib"] for g in snap["gpu"]],
@@ -1317,6 +1642,15 @@ def main():
             return 1
         sys.stdout.write(text)
         return 0
+    # Startup gate (INFER-631): with both capabilities, never scan anything unless this process runs
+    # under its own AppArmor profile in enforce mode (complain mode or a missing profile would let
+    # it read other processes' memory). Refusing leaves the snapshot to go stale, which the
+    # notifier pushes as observer-stale.
+    label_now = confinement(ctx)
+    if label_now != COLLECTOR_PROFILE + " (enforce)":
+        print("<2>m5-observe refusing to collect: not confined by %s in enforce mode (label %s)"
+              % (COLLECTOR_PROFILE, label(label_now, 80) if label_now else "none"))
+        return 3
     os.umask(0o027)
     write_outputs(ctx, collect(ctx))
     return 0

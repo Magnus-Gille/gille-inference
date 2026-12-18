@@ -102,10 +102,29 @@ def clean(text, n=300):
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
+def make_undumpable():
+    """No core dump and no same-uid ptrace of this process from here on (INFER-631).
+
+    LimitCORE=0 alone still lets the kernel hand a crash to a piped core_pattern handler; a
+    non-dumpable process is not dumped while fs.suid_dumpable is 0 and is otherwise dumped only as
+    root-owned. Checked back with PR_GET_DUMPABLE: the key is not read unless it holds.
+    """
+    import ctypes
+    PR_GET_DUMPABLE, PR_SET_DUMPABLE = 3, 4
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
+        return libc.prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) == 0
+    except (OSError, AttributeError):
+        return False
+
+
 def load_credential(cred_dir):
     """{key, chat, url} from the LoadCredential file, or None with a reason."""
     if not cred_dir:
         return None, "no CREDENTIALS_DIRECTORY (run from the unit)"
+    if not make_undumpable():
+        return None, "cannot make the notifier non-dumpable; the credential was not read"
     text = read_regular(os.path.join(cred_dir, "ratatoskr"), 64 << 10)
     if text is None:
         return None, "credential file 'ratatoskr' missing or unreadable"

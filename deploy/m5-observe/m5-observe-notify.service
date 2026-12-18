@@ -15,6 +15,8 @@ LoadCredential=ratatoskr:/etc/m5-observe/notify.env
 StateDirectory=m5-observe-notify
 StateDirectoryMode=0700
 UMask=0077
+# Never a core dump: it would hold the Ratatoskr key (INFER-631).
+LimitCORE=0
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=

@@ -1,0 +1,73 @@
+abi <abi/4.0>,
+
+# m5-observe collector confinement (INFER-631). Installed by deploy/m5-observe/install.sh to
+# /etc/apparmor.d/m5-observe-collector and attached by m5-observe.service (AppArmorProfile=).
+#
+# The collector keeps CAP_SYS_PTRACE to read other users' /proc/<pid>/fd, fdinfo and exe. Those
+# are PTRACE_MODE_READ checks. Reading another process's memory (/proc/<pid>/mem,
+# process_vm_readv), stealing its descriptors (pidfd_getfd) or attaching to it are
+# PTRACE_MODE_ATTACH checks, which AppArmor mediates as "trace": this profile grants only "read".
+# So a compromised collector cannot read the notifier's Ratatoskr key, or any other process's
+# secrets, out of memory. The environment (/proc/<pid>/environ) is a READ-mode file and is denied
+# by path. No attach_disconnected flag: a path in another mount namespace (/proc/<pid>/root/...,
+# such as the notifier's /run/credentials) has no name here and is refused, not renamed. That is
+# also why the collector reads no sockets: a peer socket bound in another namespace is disconnected.
+profile m5-observe-collector {
+  # Read everything the observer reports on, minus the secret stores below.
+  / r,
+  /** r,
+  /usr/bin/dash mr,
+  /usr/bin/python3* mrix,
+  /usr/lib{,32,64,x32}/** mr,
+  /usr/bin/journalctl mrix,
+  /dev/null rw,
+
+  # Its own output, nothing else (ProtectSystem=strict also makes the rest read-only).
+  /var/lib/m5-observe/ rw,
+  /var/lib/m5-observe/** rwk,
+
+  capability dac_read_search,
+  capability sys_ptrace,
+  ptrace (read),
+  deny ptrace (trace),
+
+  signal (receive) peer=unconfined,
+  signal (send, receive) peer=m5-observe-collector,
+
+  # No socket of its own: sessions come from logind's state files, not D-Bus. The unix rule only
+  # keeps the inherited journal stream (stdout) usable.
+  unix (create, getattr, shutdown, getopt, setopt) type=stream addr=none,
+  deny network inet,
+  deny network inet6,
+
+  # Other processes' memory, environment and filesystem views.
+  deny /proc/** wl,
+  deny /proc/*/{mem,environ,pagemap} rwklx,
+  deny /proc/*/task/*/{mem,environ,pagemap} rwklx,
+  deny /proc/*/{root,cwd,map_files}{,/**} rwklx,
+  deny /proc/*/task/*/{root,cwd,map_files}{,/**} rwklx,
+
+  # The host's secret stores (the unit's InaccessiblePaths= mirror these; this is the layer that
+  # also holds for a path reached through another process's /proc entries).
+  deny /etc/gille-inference{,/**} rwklx,
+  deny /var/lib/gille-inference{,/**} rwklx,
+  deny /var/lib/gille-inference-accounted{,/**} rwklx,
+  deny /etc/m5-observe/notify.env rwklx,
+  deny /var/lib/m5-observe-notify{,/**} rwklx,
+  deny /run/credentials{,/**} rwklx,
+  deny /root{,/**} rwklx,
+  deny /etc/{shadow,gshadow,sudoers}{,-} rwklx,
+  deny /etc/sudoers.d{,/**} rwklx,
+  deny /etc/ssh{,/**} rwklx,
+  deny /etc/ssl/private{,/**} rwklx,
+  deny /etc/claude-op{,/**} rwklx,
+  deny /etc/cloudflared{,/**} rwklx,
+  deny /var/lib/tailscale{,/**} rwklx,
+  deny /home/*/{.ssh,.gnupg,.claude,.codex,.aws}{,/**} rwklx,
+  deny /home/*/.config/gh{,/**} rwklx,
+  deny /home/magnus/home-server-eval{,/**} rwklx,
+  # Stored process memory: crash dumps hold whatever a process had loaded, keys included.
+  deny /var/crash{,/**} rwklx,
+  deny /var/lib/systemd/coredump{,/**} rwklx,
+  deny /var/lib/apport/coredump{,/**} rwklx,
+}

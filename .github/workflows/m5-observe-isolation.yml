@@ -1,0 +1,35 @@
+name: m5-observe isolation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: m5-observe-isolation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kernel-boundary:
+    # A fresh hosted VM with enforcing AppArmor; nothing here connects to M5.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Record the VM
+        run: |
+          uname -r
+          systemctl --version | head -n 1
+          dpkg-query -W -f='${Package} ${Version}\n' apparmor systemd python3
+          cat /sys/module/apparmor/parameters/enabled
+          command -v setfacl || { sudo -n apt-get update -qq && sudo -n apt-get install --no-install-recommends -y -qq acl; }
+      - name: Install the observer and attack its boundary
+        run: |
+          sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C SUDO_UID="$(id -u)" \
+            GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted \
+            bash tests/m5-observe-isolation/run.sh

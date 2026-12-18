@@ -1,11 +1,22 @@
 [Unit]
 Description=Read-only M5 host observer snapshot (INFER-594)
 Documentation=file:///usr/local/libexec/m5-observe/README
-After=systemd-journald.service systemd-logind.service
+After=systemd-journald.service systemd-logind.service apparmor.service
+Wants=apparmor.service
+# Without AppArmor, systemd ignores AppArmorProfile= and would run the collector with both
+# capabilities unconfined: skip it instead (the notifier then reports the observer as stale).
+ConditionSecurity=apparmor
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 -I /usr/local/libexec/m5-observe/collect.py
+# stdin is reopened inside the unit's namespace: the /dev/null systemd hands over belongs to the
+# host's /dev, which the AppArmor profile cannot name (it would log a denial on every run).
+ExecStart=/bin/sh -c 'exec /usr/bin/python3 -I /usr/local/libexec/m5-observe/collect.py </dev/null'
+# CAP_SYS_PTRACE alone would also let it read other processes' memory, such as the notifier's
+# Ratatoskr key. The AppArmor profile (no leading "-": the unit refuses to start without it) keeps
+# only PTRACE_MODE_READ (fd links, fdinfo, exe) and denies memory, environment and other mount
+# namespaces; the syscall filter below drops the attach-mode syscalls as a second layer (INFER-631).
+AppArmorProfile=m5-observe-collector
 # A dedicated unprivileged account (not root): the two read capabilities let it read every
 # process's /proc entries and the cron spool, the journal group lets it read kernel messages.
 # It cannot use the service manager or any privileged bus call, and writes only its state dir.
@@ -19,9 +30,9 @@ StateDirectory=m5-observe
 StateDirectoryMode=0750
 UMask=0027
 ProtectSystem=strict
-# /proc is exempt from ProtectSystem: mount it read-only so CAP_SYS_PTRACE cannot be used to write
-# through procfs (e.g. /proc/<pid>/mem); reads of status, fd, fdinfo and net stay possible.
-ReadOnlyPaths=/proc
+# /proc is exempt from ProtectSystem. It is not mounted read-only here: systemd must write
+# /proc/self/attr to attach the AppArmor profile. The profile itself grants no write anywhere in
+# /proc and denies ptrace "trace", so CAP_SYS_PTRACE cannot write through procfs (/proc/<pid>/mem).
 ProtectHome=read-only
 # CAP_DAC_READ_SEARCH could read any file: hide the host's secret stores it never needs.
 InaccessiblePaths=-/etc/gille-inference -/var/lib/gille-inference -/var/lib/gille-inference-accounted
@@ -31,6 +42,7 @@ InaccessiblePaths=-/home/magnus/home-server-eval -/home/claude-op/.claude -/home
 InaccessiblePaths=-/home/magnus/.codex -/home/magnus/.config/gh -/home/magnus/.aws -/etc/claude-op -/etc/ssl/private
 # The notifier's credential (INFER-616) is a secret store too.
 InaccessiblePaths=-/etc/m5-observe/notify.env -/var/lib/m5-observe-notify -/run/credentials
+InaccessiblePaths=-/var/crash -/var/lib/systemd/coredump -/var/lib/apport/coredump
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
@@ -39,7 +51,7 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
-RestrictAddressFamilies=AF_UNIX
+RestrictAddressFamilies=none
 IPAddressDeny=any
 RestrictNamespaces=yes
 RestrictRealtime=yes
@@ -49,6 +61,7 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged
+SystemCallFilter=~ptrace process_vm_readv process_vm_writev pidfd_getfd
 Nice=10
 IOSchedulingClass=idle
 CPUQuota=25%

@@ -46,7 +46,7 @@ The snapshot contains:
   window still drives its alert, count in `oom_kills_in_window`) in the last 24 h across reboots,
   with victim, uid, cgroup/unit and anon RSS. If the journal cannot be read, active OOM alerts are
   kept and an `observer` alert says so.
-- **sessions** (`loginctl`), **tmux servers**, **cron** entries (a validated schedule and the program name only,
+- **sessions** (logind's state files in `/run/systemd/sessions`, what `loginctl show-session` reports), **tmux servers**, **cron** entries (a validated schedule and the program name only,
   paused `#PAUSED…` lines marked), enabled **user-manager units** per home.
 
 Alerts (also logged to the journal as `m5-observe raised|cleared …`):
@@ -56,7 +56,7 @@ Alerts (also logged to the journal as `m5-observe raised|cleared …`):
 | `unsupervised_process` | outside supervised units and ≥ 1 GiB, or a watched program ≥ 256 MiB, or a GPU user not in a system unit, or a listener from a user session. **Critical** when a GPU user is not in a system unit, or a model server (llama-server, llama-cli, llama-bench, llama-swap, ollama, vllm, gufo) reaches `critical_model_rss_mib` (4096) |
 | `exposed_listener` (critical) | a user-session process listens on the tailnet, LAN or all addresses |
 | `secret_in_argv` | any process, supervised or not, carries a secret-looking argv value (only the count is kept; the value is readable by every local user through `/proc`) |
-| `observer` | the policy file has invalid keys (ignored) or the journal could not be read |
+| `observer` | the policy file has invalid keys (ignored) or the journal could not be read; **critical** `isolation` when the collector runs without its AppArmor profile in enforce mode or could open another process's memory or environment (INFER-631) |
 | `memory` | MemAvailable below `mem_available_min_gib` (16) or swap above `swap_used_max_pct` (50 %) |
 | `oom_kill` (critical) | a kernel OOM kill inside the window |
 
@@ -121,8 +121,69 @@ read other users' `/proc/<pid>/fd` and the cron spool, and the `systemd-journal`
 the unit, not the account) for kernel messages. As a non-root account it cannot make privileged
 service-manager or other system-bus calls. It also has `NoNewPrivileges`, `ProtectSystem=strict`
 with only its `StateDirectory` writable, `ProtectHome=read-only`, no network (`IPAddressDeny=any`,
-`AF_UNIX` only, for `loginctl`), a `@system-service` syscall filter, 25 % CPU, 256 MB memory and
-idle I/O, and `/proc` is mounted read-only for it (`ReadOnlyPaths=/proc`). It must not get `PrivateNetwork` (it reads the host's `/proc/net`) or `ProtectProc`.
+no socket family at all, `RestrictAddressFamilies=none`), a `@system-service` syscall filter, 25 % CPU, 256 MB memory and
+idle I/O, and its AppArmor profile grants no write in `/proc` (below; `/proc` is not mounted read-only because systemd writes `/proc/self/attr` to attach the profile). It must not get `PrivateNetwork` (it reads the host's `/proc/net`) or `ProtectProc`.
+
+**Memory isolation (INFER-631).** `CAP_SYS_PTRACE` on its own would also pass the kernel's
+attach-mode checks: reading any process's memory (`/proc/<pid>/mem`, `process_vm_readv`), taking
+its descriptors (`pidfd_getfd`), and walking `/proc/<pid>/root/…` into another mount namespace
+past every `InaccessiblePaths=` mask. That would include the notifier's Ratatoskr key while it
+runs. The unit therefore requires the AppArmor profile `m5-observe-collector`
+(`deploy/m5-observe/m5-observe-collector.apparmor`, installed to `/etc/apparmor.d/`, loaded in
+enforce mode). The unit has `AppArmorProfile=` without `-`, so it does not start without the profile, and
+`ConditionSecurity=apparmor`, so on a boot without AppArmor (where systemd would ignore the profile) the
+collector is skipped rather than run unconfined; the notifier then reports the observer as stale. `install` also requires `apparmor.service` to
+be enabled (it reloads `/etc/apparmor.d` at boot; the unit has `Wants=`/`After=` on it).
+
+- **What the profile allows:**
+  - `ptrace (read)` only, which covers fd links, fdinfo and exe (PTRACE_MODE_READ); `trace` is
+    denied;
+  - broad reads, minus `/proc/*/{mem,environ,pagemap,root,cwd,map_files}` and the secret stores
+    (mirrored as deny rules), and the crash-dump stores (`/var/crash`, `/var/lib/systemd/coredump`,
+    `/var/lib/apport/coredump`), since a dump holds the crashed process's memory;
+  - writes only to its state directory;
+  - no network and no socket of its own (only the inherited journal stream).
+- **No notifier core dump:** `m5-observe-notify.service` has `LimitCORE=0` (checked by verify), and
+  `notify.py` makes itself non-dumpable (`PR_SET_DUMPABLE` 0, read back) before it reads the
+  credential, refusing to read it otherwise. So a crash does not hand the Ratatoskr key to a piped
+  core handler either.
+- **Other mount namespaces:** the profile has no `attach_disconnected`, so a path there has no
+  name and is refused.
+- **Second layer:** `SystemCallFilter=~ptrace process_vm_readv process_vm_writev pidfd_getfd`.
+- **Startup gate:** `collect.py` reads its own label before it scans anything and exits 3 without
+  collecting unless it is `m5-observe-collector (enforce)`. A profile reloaded in complain mode
+  therefore stops collection, and the stale snapshot is pushed as `observer-stale`.
+- **Refused or capped fd scans:** a process whose fd list or links are refused, or whose scan hits
+  `MAX_FDS` (and, for listener alerts, a socket table that is unreadable or cut), keeps the listener and process
+  alerts it had while it lives, at no lower severity, marked "(unverified: fd scan refused)". So
+  the notifier never sends `cleared` on missing evidence. A carried listener alert also needs its
+  endpoint still in the socket table (readable without fd access), or, when every socket behind it
+  was resolved (`inodes`), one of those sockets; after any partial or capped scan, or a socket table cut at its read limit, the set is marked
+  incomplete (`inodes_truncated`) and only the endpoint counts. The same process means the same pid and
+  start time (listener alerts store the owner's start as `pid_start`). A raised `isolation` alert
+  likewise stays, marked unverified, until a run proves the boundary again (`isolation.ok`, and
+  when a notifier process was the one opened, a refused probe of an `m5-notify` process; `install.sh
+  probe` provides one on demand). `isolation.ok` is true only when every
+  probed target refused both opens and kept a resolvable fd list.
+- **Self-check on every run:** the collector opens, and never reads, `/proc/<pid>/{mem,environ}`
+  of pid 1 and of every `m5-notify` process. It records its own label, the results and whether
+  the same targets' fd lists stay readable and resolvable in the snapshot field `isolation`. If it is not
+  confined, or an open succeeds, it raises the critical `isolation` alert, which the notifier
+  pushes.
+- **`install.sh verify`** (read-only): requires the reviewed profile, enforce mode, the unit's
+  attachment and a last snapshot showing pid 1 refused. It compares the profile *file* with `<sha>` and the loaded
+  profile's name and mode; it cannot attest which policy bytes the kernel holds. `probe` reloads the
+  reviewed profile first (after checking the installed collector and units against `<sha>`), runs
+  its active probe, and only then the full verify against the fresh snapshot. **`install` and `install.sh probe`** also start a `sleep` as `m5-notify` (transient `m5-observe-isolation-probe.service`), run
+  the collector and requires that pid's memory and environment to be refused while its fd list
+  stays readable.
+- **CI:** `.github/workflows/m5-observe-isolation.yml` proves the same on a real kernel. It runs
+  the real installer, a hostile copy of the unit that must fail at every route, and a control
+  copy without the two layers that must succeed.
+- **Cost:** a process whose own AppArmor profile does not grant `readby` to the collector (for
+  example a `docker-default` container) cannot have its fd list read. Its listeners and GPU
+  memory are then not attributed. The snapshot counts these processes under
+  `isolation.fd_denied` instead of hiding them.
 The argv secret scan is linear in the size of the command line.
 
 ## Owner push for critical alerts (INFER-616)
@@ -191,7 +252,8 @@ The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` 
   file, drop-ins, a first send that was not delivered, verify) disables only the notifier. `install` then exits 4 with
   `NOTIFIER OFF`, and the observer keeps running.
 - **Collector isolation:** the collector unit hides `notify.env`, the notifier's state and
-  `/run/credentials` from its read capability.
+  `/run/credentials` from its read capability. Its AppArmor profile keeps it out of the
+  notifier's memory, environment and mount namespace (INFER-631, see the unit's boundary above).
 - **Check without sending:**
   `sudo -u m5-notify python3 -I /usr/local/libexec/m5-observe/notify.py --dry-run --state /tmp/x`.
 
@@ -205,10 +267,19 @@ cd <checkout> && git fetch origin && git checkout --detach <sha>
 git --no-replace-objects cat-file blob <sha>:deploy/m5-observe/install.sh | sudo tee /root/m5-observe-install.sh >/dev/null
 sudo bash /root/m5-observe-install.sh install <sha> "$PWD"  # install, first run, verify, print the first report
 sudo bash /root/m5-observe-install.sh verify <sha> "$PWD"   # re-check files, units, account, ACL and freshness
+sudo bash /root/m5-observe-install.sh probe <sha> "$PWD"    # active isolation probe (transient m5-notify process + one collector run)
 sudo bash /root/m5-observe-install.sh remove                # stop, remove units, collector and snapshots
 ```
 
-The installer refuses to run unless its own bytes equal the commit's copy, it is root-owned and it
+`remove` stops the collector, then deletes its unit files before it checks that the collector's
+cgroup is empty and unloads the profile, so nothing can start a new collector in between (a
+`systemctl mask --runtime` cannot override a unit in `/etc/systemd/system`). It also refuses to
+unload the profile while any process anywhere still runs under it (this covers a collector left
+by an earlier, interrupted remove). If a process remains, it stops with the units gone and the
+profile loaded.
+
+Only one `install`, `verify`, `probe` or `remove` runs at a time (`flock` on
+`/run/m5-observe-install.lock`; a second one aborts). The installer refuses to run unless its own bytes equal the commit's copy, it is root-owned and it
 lies outside the checkout. The checkout must be root's or the invoking owner's (never an agent
 account's, such as claude-op's), and files are read with `git cat-file blob`, never `git show`. Every installed file is read from the commit itself (`git show <sha>:…`),
 never from worktree bytes. Both units must load from `/etc/systemd/system` with no pending
@@ -233,4 +304,6 @@ bounds; an invalid or unknown key is ignored (its default stays) and raises an `
 - One sample a minute: a process that lives and dies between runs is only visible if it was
   OOM-killed (journal) or bound a port during a run.
 - Sockets in other network namespaces (rootless containers) are not mapped.
+- Processes confined by their own AppArmor profile without `readby` for the collector (such as
+  docker containers) have no fd scan: counted in `isolation.fd_denied`.
 - It is not an enforcement layer. Limits on servers outside the gateway are a separate ticket.

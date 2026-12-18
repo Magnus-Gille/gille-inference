@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 
 // Behavioural test of deploy/m5-observe/collect.py (INFER-594) against a fake host tree
-// (--root): /proc entries, /proc/net/tcp, the cron spool, and stub journalctl/loginctl.
+// (--root): /proc entries, /proc/net/tcp, the cron spool, logind session files and a stub journalctl.
 const COLLECT = resolve("deploy/m5-observe/collect.py");
 // Fake secret shapes, assembled at runtime so secret scanners do not flag the fixture itself.
 const SECRET = ["sk", "live0123456789abcdefghijkl"].join("-");
@@ -77,6 +77,9 @@ beforeEach(() => {
   put("/proc/meminfo", "MemTotal: 131072000 kB\nMemFree: 2000000 kB\nMemAvailable: 10485760 kB\nShmem: 0 kB\nSwapTotal: 8388608 kB\nSwapFree: 1048576 kB\n");
   put("/proc/loadavg", "3.10 2.00 1.00 1/500 999\n");
   put("/proc/sys/kernel/hostname", "m5\n");
+  put("/proc/sys/kernel/random/boot_id", "b0071d00-0000-4000-8000-000000000001\n");
+  // The installed unit runs under its AppArmor profile (INFER-631).
+  put("/proc/self/attr/apparmor/current", "m5-observe-collector (enforce)\n");
   put("/proc/pressure/memory", "some avg10=12.00 avg60=5.00 avg300=1.00 total=1\nfull avg10=3.00 avg60=1.00 avg300=0.50 total=1\n");
   put("/sys/class/drm/card0/device/mem_info_gtt_used", String(60 * 2 ** 30));
   put("/sys/class/drm/card0/device/mem_info_gtt_total", String(120 * 2 ** 30));
@@ -102,7 +105,8 @@ beforeEach(() => {
     tcpLine(2, "0A004064", 18099, 1000, 1003), tcpLine(3, "00000000", 445, 0, 1004)].join("\n") + "\n");
   put("/var/spool/cron/crontabs/magnus", `# comment\nOPENAI_API_KEY=${SECRET}\n30 4 * * * cd /home/magnus/x && /home/magnus/bin/harvest.sh --key ${SECRET}\n#PAUSED-INFER-563 0 3 * * * node /home/magnus/replay.js\n*/5 * * * * python3 -c "import os; os.system('curl -H x:${SECRET}')"\n@daily flock -n /tmp/lock /home/magnus/backup.sh\n`);
   put("/stub-bin/journalctl", `#!/bin/sh\ncat <<'L'\n2026-12-13T20:26:00+0000 m5 kernel: oom-kill:constraint=CONSTRAINT_NONE,nodemask=(null),cpuset=/,mems_allowed=0,global_oom,task_memcg=/system.slice/llama-swap.service,task=llama-server,pid=777,uid=994\n2026-12-13T20:26:00+0000 m5 kernel: Out of memory: Killed process 777 (llama-server) total-vm:90000000kB, anon-rss:40960000kB, file-rss:0kB, shmem-rss:0kB, UID:994 pgtables:1000kB oom_score_adj:900\nL\n`, 0o755);
-  put("/stub-bin/loginctl", `#!/bin/sh\nif [ "$1" = list-sessions ]; then echo "42 1000 magnus - pts/1"; exit 0; fi\nprintf 'Name=magnus\\nRemote=yes\\nRemoteHost=100.64.1.2\\nService=sshd\\nType=tty\\nClass=user\\nLeader=290\\nTimestamp=Sat 2026-12-13 08:00:00 UTC\\nState=active\\nTTY=pts/1\\n'\n`, 0o755);
+  put("/run/systemd/sessions/42", "# This is private data. Do not parse.\nUID=1000\nUSER=magnus\nACTIVE=1\nSTATE=active\nREMOTE=1\nTYPE=tty\nCLASS=user\nSCOPE=session-42.scope\nSERVICE=sshd\nLEADER=290\nREMOTE_HOST=100.64.1.2\nTTY=pts/1\nREALTIME=1765612800000000\n");
+  put("/run/systemd/sessions/42.ref", "");
 });
 
 afterEach(() => rmSync(root, { recursive: true, force: true }));
@@ -509,5 +513,248 @@ describe("m5-observe collector", () => {
     const p = snap.processes.find((x: any) => x.pid === 1020);
     expect(p.gpu.gtt_mib).toBe(0);
   });
-});
 
+  it("INFER-631: proves every run that the notifier's memory and environment stay closed", () => {
+    put("/etc/passwd", readFileSync(join(root, "etc/passwd"), "utf8") + "m5-notify:x:990:990::/nonexistent:/usr/sbin/nologin\n");
+    proc({ pid: 1, uid: 0, comm: "systemd", argv: ["/sbin/init"], rssKiB: 12000, cgroup: "/init.scope", sockets: [5001] });
+    proc({ pid: 1400, uid: 990, comm: "python3", argv: ["/usr/bin/python3", "-I", "/usr/local/libexec/m5-observe/notify.py"], rssKiB: 20000, cgroup: "/system.slice/m5-observe-notify.service", sockets: [5002] });
+    // Confined, and the kernel refused nothing it should have allowed: no isolation alert. The
+    // fake tree has no mem/environ files, so the probes are inconclusive ("gone") and ok stays false.
+    let snap = collect();
+    expect(snap.isolation).toMatchObject({ profile: "m5-observe-collector (enforce)", confined: true, ok: false, opened: [], fd_denied: 0, skipped_targets: 0 });
+    expect(snap.isolation.probes).toEqual([
+      { pid: 1, user: "root", mem: "gone", environ: "gone", fd_list: true },
+      { pid: 1400, user: "m5-notify", mem: "gone", environ: "gone", fd_list: true },
+    ]);
+    expect(snap.alerts.find((a: any) => a.key === "isolation")).toBeUndefined();
+    // Sessions come from logind's state files (no D-Bus under the profile); the .ref FIFO is skipped.
+    expect(snap.sessions).toEqual([{ id: "42", user: "magnus", remote_host: "100.64.1.2", service: "sshd", type: "tty", class: "user",
+      tty: "pts/1", state: "active", since: "Sat 2025-12-13 08:00:00 UTC", leader: 290, scope: "session-42.scope" }]);
+    // Unverified targets are never summarised as "blocked".
+    expect(snap.summary_text).toContain("isolation: confined (m5-observe-collector (enforce)); memory/environ inconclusive: pid 1 mem=gone environ=gone, pid 1400 mem=gone environ=gone");
+    // An openable mem file of the notifier (the boundary is gone) is a critical alert; the
+    // collector only opens it and never reads it.
+    put("/proc/1400/mem", "KEY-MATERIAL-NEVER-READ");
+    snap = collect();
+    expect(snap.isolation.opened).toEqual(["mem of pid 1400"]);
+    expect(snap.alerts.find((a: any) => a.key === "isolation")).toMatchObject({ severity: "critical", kind: "observer", text: "collector isolation broken: opened mem of pid 1400" });
+    expect(allOutput()).not.toContain("KEY-MATERIAL");
+    rmSync(join(root, "proc/1400/mem"));
+    // Not conclusively disproven (the probes are only "gone"): the raised alert stays, unverified.
+    snap = collect();
+    expect(snap.alerts.find((a: any) => a.key === "isolation")).toMatchObject({ severity: "critical", text: "collector isolation broken: opened mem of pid 1400 (unverified)" });
+    // Only a refused probe of a notifier-account process may clear it (pid 1 alone is not proof).
+    expect(JSON.parse(readFileSync(join(out, "alert-state.json"), "utf8")).isolation.proof).toBe("m5-notify");
+    expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain('"cleared"');
+    // An fd list whose links cannot be resolved is not a positive control.
+    rmSync(join(root, "proc/1400/fd/3"));
+    expect(collect().isolation.probes[1].fd_list).toBe(false);
+    // Startup gate: not under the profile in enforce mode (complain, unconfined, no label) means
+    // nothing is scanned or written; the stale snapshot is what the notifier then reports.
+    const before = readFileSync(join(out, "snapshot.json"), "utf8");
+    for (const lbl of ["m5-observe-collector (complain)", "unconfined", null]) {
+      if (lbl === null) rmSync(join(root, "proc/self/attr/apparmor/current"));
+      else put("/proc/self/attr/apparmor/current", lbl + "\n");
+      const r = spawnSync("python3", ["-I", COLLECT, "--root", root, "--out", out, "--now", "1765657260"], { encoding: "utf8" });
+      expect(r.status).toBe(3);
+      expect(r.stdout).toContain("refusing to collect: not confined by m5-observe-collector in enforce mode");
+      expect(readFileSync(join(out, "snapshot.json"), "utf8")).toBe(before);
+    }
+  });
+
+  // Needs a non-root uid: root reads a mode-000 directory anyway.
+  it.skipIf(process.getuid?.() === 0)("INFER-631: a partial fd scan keeps the listener's earlier sockets", () => {
+    const tcp = readFileSync(join(root, "proc/net/tcp"), "utf8");
+    put("/proc/net/tcp", tcp + tcpLine(4, "0A004064", 18099, 1000, 1005) + "\n");
+    symlinkSync("socket:[1005]", join(root, "proc/400/fd/4"));
+    let snap = collect();
+    const key = snap.alerts.find((a: any) => a.kind === "exposed_listener" && a.key.endsWith(":400")).key;
+    expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ inodes: [1003, 1005] });
+    // Full -> partial: the second socket can no longer be resolved and the scan is refused in part.
+    rmSync(join(root, "proc/400/fd/4"));
+    chmodSync(join(root, "proc/400/fdinfo/40"), 0);
+    try {
+      snap = collect();
+      expect(snap.isolation.fd_denied_pids).toEqual([400]);
+      // The partial scan makes the set incomplete: closure is judged by the endpoint from here.
+      expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ inodes_truncated: true });
+      // The visible socket closes; the hidden one stays open: no false clear.
+      rmSync(join(root, "proc/400/fd/3"));
+      put("/proc/net/tcp", tcp.replace(/^.* 1003 1 .*$/m, "") + tcpLine(4, "0A004064", 18099, 1000, 1005) + "\n");
+      snap = collect();
+      expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ severity: "critical", inodes_truncated: true });
+      expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain('"cleared"');
+    } finally {
+      chmodSync(join(root, "proc/400/fdinfo/40"), 0o644);
+    }
+  });
+
+  it("INFER-631: a capped fd scan is incomplete evidence: the listener alert stays until its socket closes", () => {
+    // An existing alert survives a later capped scan that no longer sees its socket.
+    let snap = collect();
+    const key = snap.alerts.find((a: any) => a.kind === "exposed_listener" && a.key.endsWith(":400")).key;
+    rmSync(join(root, "proc/400/fd/3"));  // the socket is past the cap: still in the table, not in the scan
+    // Past MAX_FDS (16384) the scan stops; which fds it saw is arbitrary, so the set is incomplete.
+    for (let i = 100; i < 100 + 16400; i++) symlinkSync("/dev/null", join(root, "proc/400/fd", String(i)));
+    snap = collect();
+    expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ severity: "critical" });
+    expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain('"cleared"');
+    expect(snap.alerts.some((a: any) => a.key === "fd-scan-capped")).toBe(true);
+    // Its socket closed (gone from the fully read table): cleared, capped scan or not.
+    put("/proc/net/tcp", readFileSync(join(root, "proc/net/tcp"), "utf8").split("\n").filter((l) => !l.includes(" 1003 ")).join("\n"));
+    expect(collect().alerts.find((a: any) => a.key === key)).toBeUndefined();
+  });
+
+  it("INFER-631: a process alert raised for listening survives consecutive socket-table gaps", () => {
+    let snap = collect();
+    const key = snap.alerts.find((a: any) => a.kind === "unsupervised_process" && a.key.includes(":300:")).key;
+    expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ listens: ["tcp"] });
+    const tcp = readFileSync(join(root, "proc/net/tcp"), "utf8");
+    rmSync(join(root, "proc/net/tcp"));
+    snap = collect();  // still raised on its RSS; the listener is hidden but remembered
+    expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ listens: ["tcp"] });
+    const status = readFileSync(join(root, "proc/300/status"), "utf8");
+    put("/proc/300/status", status.replace(/VmRSS:\t\d+ kB/, "VmRSS:\t10240 kB"));
+    snap = collect();  // RSS gone, table still unreadable: the listener part keeps the alert
+    expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ listens: ["tcp"] });
+    expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain('"cleared"');
+    // A readable table without the row: the listener is gone and the alert clears.
+    put("/proc/net/tcp", tcp.split("\n").filter((l) => !l.includes(" 1002 ")).join("\n"));
+    expect(collect().alerts.find((a: any) => a.key === key)).toBeUndefined();
+  });
+
+  it("INFER-631: a socket table cut at its read limit leaves the listener's inode set incomplete", () => {
+    // 1 MiB of established (non-listening) lines after the listeners: the table is cut.
+    const tcp = readFileSync(join(root, "proc/net/tcp"), "utf8");
+    const filler = Array.from({ length: 8000 }, (_, i) => tcpLine(100 + i, "0100007F", 40000, 1000, 900000 + i).replace(" 0A ", " 01 ")).join("\n");
+    put("/proc/net/tcp", tcp + filler + "\n");
+    const snap = collect();
+    const key = snap.alerts.find((a: any) => a.kind === "exposed_listener" && a.key.endsWith(":400")).key;
+    expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ inodes_truncated: true });
+    // A complete fd scan with an unreadable table: the listener's row is unseen, which proves nothing.
+    // The process alert that rests on the same listener stays too.
+    const procKey = snap.alerts.find((a: any) => a.kind === "unsupervised_process" && a.key.includes(":400:")).key;
+    rmSync(join(root, "proc/net/tcp"));
+    const gap = collect();
+    expect(gap.alerts.find((a: any) => a.key === key)).toMatchObject({ severity: "critical" });
+    expect(gap.alerts.find((a: any) => a.key === procKey)).toBeDefined();
+    expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain('"cleared"');
+    // Readable again without the row: closed.
+    put("/proc/net/tcp", tcp.split("\n").filter((l) => !l.includes(" 1003 ")).join("\n"));
+    expect(collect().alerts.find((a: any) => a.key === key)).toBeUndefined();
+  });
+
+  it.skipIf(process.getuid?.() === 0)("INFER-631: a listener first seen in a partial scan is judged by its endpoint", () => {
+    const tcp = readFileSync(join(root, "proc/net/tcp"), "utf8");
+    put("/proc/net/tcp", tcp + tcpLine(4, "0A004064", 18099, 1000, 1005) + "\n");
+    chmodSync(join(root, "proc/400/fdinfo/40"), 0);  // partial from the first run; socket 1005 not resolvable
+    try {
+      let snap = collect();
+      const key = snap.alerts.find((a: any) => a.kind === "exposed_listener" && a.key.endsWith(":400")).key;
+      expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ inodes: [1003], inodes_truncated: true });
+      rmSync(join(root, "proc/400/fd/3"));
+      put("/proc/net/tcp", tcp.replace(/^.* 1003 1 .*$/m, "") + tcpLine(4, "0A004064", 18099, 1000, 1005) + "\n");
+      expect(collect().alerts.find((a: any) => a.key === key)).toMatchObject({ severity: "critical" });
+      expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain('"cleared"');
+    } finally {
+      chmodSync(join(root, "proc/400/fdinfo/40"), 0o644);
+    }
+  });
+
+  it.skipIf(process.getuid?.() === 0)("INFER-631: a partial scan after an upgrade keeps judging the listener by its endpoint", () => {
+    const tcp = readFileSync(join(root, "proc/net/tcp"), "utf8");
+    put("/proc/net/tcp", tcp + tcpLine(4, "0A004064", 18099, 1000, 1005) + "\n");
+    symlinkSync("socket:[1005]", join(root, "proc/400/fd/4"));
+    let snap = collect();
+    const key = snap.alerts.find((a: any) => a.kind === "exposed_listener" && a.key.endsWith(":400")).key;
+    // A state written before inodes were kept.
+    const st = JSON.parse(readFileSync(join(out, "alert-state.json"), "utf8"));
+    delete st[key].inodes;
+    writeFileSync(join(out, "alert-state.json"), JSON.stringify(st));
+    rmSync(join(root, "proc/400/fd/4"));
+    chmodSync(join(root, "proc/400/fdinfo/40"), 0);
+    try {
+      snap = collect();
+      expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ inodes_truncated: true });
+      // The visible socket closes, the unknown one still listens: the endpoint keeps the alert.
+      rmSync(join(root, "proc/400/fd/3"));
+      put("/proc/net/tcp", tcp.replace(/^.* 1003 1 .*$/m, "") + tcpLine(4, "0A004064", 18099, 1000, 1005) + "\n");
+      expect(collect().alerts.find((a: any) => a.key === key)).toMatchObject({ severity: "critical" });
+      expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain('"cleared"');
+    } finally {
+      chmodSync(join(root, "proc/400/fdinfo/40"), 0o644);
+    }
+  });
+
+  it.skipIf(process.getuid?.() === 0)("INFER-631: alerts of a process whose fd scan is refused stay, marked unverified", () => {
+    let snap = collect();
+    const key = snap.alerts.find((a: any) => a.kind === "exposed_listener" && a.key.endsWith(":400")).key;
+    const gpuKey = snap.alerts.find((a: any) => a.kind === "unsupervised_process" && a.key.includes(":400:")).key;
+    chmodSync(join(root, "proc/400/fd"), 0);
+    try {
+      snap = collect();
+      expect(snap.isolation.fd_denied).toBe(1);
+      expect(snap.isolation.fd_denied_pids).toEqual([400]);
+      // The listener alert is carried forward; the process alert (still raised on its RSS) keeps
+      // the critical severity its hidden GPU use gave it.
+      for (const k of [key, gpuKey]) {
+        const a = snap.alerts.find((x: any) => x.key === k);
+        expect(a, k).toMatchObject({ severity: "critical" });
+        expect(a.text).toMatch(/\(unverified: fd scan refused\)$/);
+      }
+      expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain('"cleared"');
+      // A state from before INFER-631 (no severity, no listener start): taken from the last snapshot.
+      const state = JSON.parse(readFileSync(join(out, "alert-state.json"), "utf8"));
+      for (const k of Object.keys(state)) { delete state[k].severity; delete state[k].pid_start; }
+      writeFileSync(join(out, "alert-state.json"), JSON.stringify(state));
+      snap = collect();
+      for (const k of [key, gpuKey]) expect(snap.alerts.find((x: any) => x.key === k), k).toMatchObject({ severity: "critical" });
+      // A clock step shifts the wall-clock start but not the boot id and start ticks: still carried.
+      put("/proc/stat", "cpu 1 2 3\nbtime 1765600300\n");
+      snap = collect();
+      expect(snap.alerts.find((x: any) => x.key === key)).toMatchObject({ severity: "critical" });
+      // ...and the process alert keeps its key (no duplicate under a new wall-clock key).
+      expect(snap.alerts.filter((x: any) => x.kind === "unsupervised_process" && x.key.includes(":400:")).map((x: any) => x.key)).toEqual([gpuKey]);
+      put("/proc/stat", "cpu 1 2 3\nbtime 1765600000\n");
+      // An unreadable socket table is no evidence of closure: the alert stays.
+      const tcp = readFileSync(join(root, "proc/net/tcp"), "utf8");
+      rmSync(join(root, "proc/net/tcp"));
+      expect(collect().alerts.find((x: any) => x.key === key)).toMatchObject({ severity: "critical" });
+      // A listener that closed (gone from a fully read table, which needs no fd access) clears.
+      put("/proc/net/tcp", tcp.split("\n").filter((l) => !l.includes(":46B3 ")).join("\n"));
+      expect(collect().alerts.find((x: any) => x.key === key)).toBeUndefined();
+      put("/proc/net/tcp", tcp);
+      // A reused pid (another start time) inherits nothing.
+      put("/proc/400/stat", readFileSync(join(root, "proc/400/stat"), "utf8").replace(" 100000 ", " 200000 "));
+      snap = collect();
+      expect(snap.alerts.find((x: any) => x.key === key)).toBeUndefined();
+      // The socket's inode is its identity: closed and reopened on the same endpoint while the fd
+      // scan is refused, the old alert clears instead of staying on the endpoint alone.
+      put("/proc/400/stat", readFileSync(join(root, "proc/400/stat"), "utf8").replace(" 200000 ", " 100000 "));
+      chmodSync(join(root, "proc/400/fd"), 0o755);
+      snap = collect();
+      expect(snap.alerts.find((x: any) => x.key === key)).toMatchObject({ inodes: [1003] });
+      chmodSync(join(root, "proc/400/fd"), 0);
+      expect(collect().alerts.find((x: any) => x.key === key)).toMatchObject({ inodes: [1003] });
+      // Several sockets behind one alert (SO_REUSEPORT): it stays while any of them remains.
+      const st = JSON.parse(readFileSync(join(out, "alert-state.json"), "utf8"));
+      st[key].inodes = [1003, 4243];
+      writeFileSync(join(out, "alert-state.json"), JSON.stringify(st));
+      put("/proc/net/tcp", tcp.replace(" 1003 1 ", " 4243 1 "));
+      expect(collect().alerts.find((x: any) => x.key === key)).toMatchObject({ inodes: [4243] });
+      // A cut inode list proves nothing about the sockets left out: closure falls back to the endpoint.
+      st[key] = { ...st[key], inodes: [4243], inodes_truncated: true };
+      writeFileSync(join(out, "alert-state.json"), JSON.stringify(st));
+      put("/proc/net/tcp", tcp.replace(" 1003 1 ", " 4244 1 "));
+      expect(collect().alerts.find((x: any) => x.key === key)).toMatchObject({ inodes_truncated: true });
+      put("/proc/net/tcp", tcp.replace(" 1003 1 ", " 4242 1 "));
+      const st2 = JSON.parse(readFileSync(join(out, "alert-state.json"), "utf8"));
+      delete st2[key].inodes_truncated;
+      st2[key].inodes = [4243];
+      writeFileSync(join(out, "alert-state.json"), JSON.stringify(st2));
+      expect(collect().alerts.find((x: any) => x.key === key)).toBeUndefined();
+    } finally {
+      chmodSync(join(root, "proc/400/fd"), 0o755);
+    }
+  });
+});
