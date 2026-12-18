@@ -493,7 +493,7 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
    * Every backend mutation first scans the protected units, then proves the window as the very last
    * step before dispatch. Any failure to prove either is a safety stop.
    */
-  const guard = async (s: AbortSignal): Promise<void> => {
+  const guard = async (s: AbortSignal, beforeWindowProof?: () => Promise<void>): Promise<void> => {
     let units: ProtectedUnitState[];
     try {
       units = await within(deps.readProtected(), 30_000, "the protected-unit scan");
@@ -501,6 +501,9 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
       throw new GateBAbort(`the protected units could not be read: ${errorText(err)}`);
     }
     if (!sameProtected(protectedBefore, units)) throw new GateBAbort("a protected service changed (state, PID, restarts or memory limits)");
+    // A headroom check runs after the (up to 30 s) scan, so its reading is current at dispatch;
+    // the window proof stays the last step (INFER-624, Codex range review).
+    if (beforeWindowProof !== undefined) await beforeWindowProof();
     if (lost()) throw new GateBAbort("the exclusive maintenance window was lost earlier");
     try {
       await within(deps.checkWindow(s), 6_000, "the window check");
@@ -510,9 +513,11 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
     }
   };
 
-  const warm = async (model: string, s: AbortSignal, timeoutMs: number): Promise<{ ok: boolean; status: number; ms: number; t0: number }> => {
+  const warm = async (
+    model: string, s: AbortSignal, timeoutMs: number, beforeWindowProof?: () => Promise<void>,
+  ): Promise<{ ok: boolean; status: number; ms: number; t0: number }> => {
     if (loadsUsed + 1 > GATE_B_LIMITS.maxLoads) throw new GateBAbort("the load ceiling was reached", false);
-    await guard(s);
+    await guard(s, beforeWindowProof);
     loadsUsed += 1;
     inFlight = model;
     const t0 = deps.now();
@@ -566,15 +571,16 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
     await unload(signal);
     const base = await hold();
     await expectExactly(resident, signal);
-    if (options.headroom?.budgets !== undefined) {
-      const need = stepRequiredBytes(step, options.headroom.budgets, options.headroom.evictsBeforeLoad === true) + GATE_B_LIMITS.minUsableBytes;
+    const budgets = options.headroom?.budgets;
+    const firstFits = budgets === undefined ? undefined : async (): Promise<void> => {
+      const need = stepRequiredBytes(step, budgets, options.headroom?.evictsBeforeLoad === true) + GATE_B_LIMITS.minUsableBytes;
       // The hold's median can hide a late drop: the lower of it and a reading taken now decides.
       const usable = Math.min(base, await freshUsable());
       if (usable < need) {
         throw new GateBAbort(`usable memory ${gib(usable)} GiB cannot fit ${step.model}${step.kind === "pair" ? ` -> ${step.partner}` : ""} now (needs ${gib(need)} GiB)`, false);
       }
-    }
-    const loaded = await warm(step.model, signal, GATE_B_LIMITS.loadTimeoutMs);
+    };
+    const loaded = await warm(step.model, signal, GATE_B_LIMITS.loadTimeoutMs, firstFits);
     if (!loaded.ok) throw new GateBAbort(`loading ${step.model} failed (HTTP ${loaded.status})`, false);
     resident = new Set([step.model]);
     inFlight = null;
@@ -584,15 +590,15 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
     const firstEnd = deps.now();
     let partner: LoadResult["partner"];
     if (step.kind === "pair") {
-      if (options.headroom?.budgets !== undefined) {
+      const partnerFits = budgets === undefined ? undefined : async (): Promise<void> => {
         // The first model's load may have taken minutes: check the partner against memory now,
         // credited with the first model's reclaim only when the roster evicts it first.
-        const credit = options.headroom.evictsBeforeLoad === true ? (options.headroom.reclaim?.get(step.model) ?? 0) : 0;
+        const credit = options.headroom?.evictsBeforeLoad === true ? (options.headroom.reclaim?.get(step.model) ?? 0) : 0;
         const usable = Math.min(settled, await freshUsable()) + credit;
-        const need = (options.headroom.budgets.get(step.partner) ?? 0) + GATE_B_LIMITS.minUsableBytes;
+        const need = (budgets.get(step.partner) ?? 0) + GATE_B_LIMITS.minUsableBytes;
         if (usable < need) throw new GateBAbort(`usable memory ${gib(usable)} GiB cannot fit ${step.partner} beside ${step.model} now (needs ${gib(need)} GiB)`, false);
-      }
-      const second = await warm(step.partner, signal, GATE_B_LIMITS.loadTimeoutMs);
+      };
+      const second = await warm(step.partner, signal, GATE_B_LIMITS.loadTimeoutMs, partnerFits);
       if (!second.ok) throw new GateBAbort(`loading ${step.partner} failed (HTTP ${second.status})`, false);
       const rows = await deps.running(signal);
       const firstEvicted = !rows.some((r) => r.model === step.model);
@@ -700,26 +706,31 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
     if (!alreadyOpening) {
       // An already-correct opening residency is preserved; otherwise unload, then reload the prior.
       await within(unload(bounded(5 * 60_000)), Math.max(0, Math.min(5 * 60_000, remaining())), "the recovery unload");
-      if (options.prior !== null && !safetyStop && options.headroom?.budgets !== undefined) {
-        // Never reload the prior into memory that no longer fits it, whatever stopped the run:
-        // the window is then held for the owner (INFER-624, agy r1).
-        const x = await within(deps.readSample(), Math.max(0, Math.min(2_000, remaining())), "a host sample");
+      // Never reload the prior into memory that no longer fits it, whatever stopped the run: the
+      // window is then held for the owner (INFER-624). The reading is checked after the protected
+      // scan and is a safety reading (OOM counter, floor), like every other headroom reading.
+      let priorFits: (() => Promise<void>) | undefined;
+      const prior = options.prior;
+      const priorBudgets = options.headroom?.budgets;
+      if (prior !== null && priorBudgets !== undefined) {
         // An unbudgeted prior is judged by the largest drop this run measured for it (its
         // unbudgeted step runs first); without one it is not reloaded (Claude review r2).
-        const measured = results.filter((r) => r.model === options.prior)
+        const measured = results.filter((r) => r.model === prior)
           .map((r) => Math.max(0, r.baselineUsableBytes - r.minUsableBytes));
-        const peak = options.headroom.budgets.get(options.prior) ?? (measured.length > 0 ? Math.max(...measured) : null);
-        if (peak === null) {
-          throw new GateBAbort(`${options.prior} has no budget and no measurement from this run; it was not reloaded`, false);
+        const peak = priorBudgets.get(prior) ?? (measured.length > 0 ? Math.max(...measured) : null);
+        // After a safety stop nothing is reloaded anyway; that reason is reported below (Claude r9).
+        if (peak === null && !safetyStop) {
+          throw new GateBAbort(`${prior} has no budget and no measurement from this run; it was not reloaded`, false);
         }
-        const need = peak + GATE_B_LIMITS.minUsableBytes;
-        if (x.usableBytes < need) {
-          throw new GateBAbort(`usable memory ${gib(x.usableBytes)} GiB cannot fit ${options.prior} (needs ${gib(need)} GiB); it was not reloaded`, false);
-        }
+        if (peak !== null) priorFits = async () => {
+          const usable = await freshUsable();
+          const need = peak + GATE_B_LIMITS.minUsableBytes;
+          if (usable < need) throw new GateBAbort(`usable memory ${gib(usable)} GiB cannot fit ${prior} (needs ${gib(need)} GiB); it was not reloaded`, false);
+        };
       }
       if (options.prior !== null && !safetyStop) {
         const budget = Math.max(1, Math.min(8 * 60_000, remaining()));
-        const restored = await within(warm(options.prior, bounded(budget), budget), budget, "the restoration load");
+        const restored = await within(warm(options.prior, bounded(budget), budget, priorFits), budget, "the restoration load");
         if (!restored.ok) throw new GateBAbort(`restoring ${options.prior} failed (HTTP ${restored.status})`);
         resident = new Set([options.prior]);
         inFlight = null;

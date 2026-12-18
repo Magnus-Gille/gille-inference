@@ -264,8 +264,10 @@ interface Inputs {
   budgets: ReadonlyMap<string, number>;
   /** requiredUsableBytes of the plan under the declared budgets. */
   requiredUsableBytes: number;
-  /** The llama-swap config has no groups, so a pair's peak is the larger model, not the sum. */
+  /** Eviction before load is verified for the running backend (never yet: always false). */
   evictsBeforeLoad: boolean;
+  /** The config file alone shows no groups (informational; not proof for the running backend). */
+  fileSuggestsEviction: boolean;
   /** Declared reclaim per model (a lower bound on what unloading it frees). */
   reclaim: ReadonlyMap<string, number>;
   configSha256: string;
@@ -302,11 +304,16 @@ async function readInputs(args: string[]): Promise<Inputs> {
   try {
     runnerRelease = (await run("git", ["rev-parse", "HEAD"], { env: childEnvironmentWithoutMaintenanceKey(process.env), timeout: 10_000 })).stdout.trim();
   } catch { /* recorded as null */ }
-  const evictsBeforeLoad = rosterEvictsBeforeLoad(config);
+  // The config file is only a snapshot; it does not prove how the RUNNING llama-swap swaps. Until
+  // eviction is verified against the running backend, a pair always counts both budgets (the
+  // conservative sum). The file's own reading is reported, not used (INFER-624, Codex range P1).
+  const fileSuggestsEviction = rosterEvictsBeforeLoad(config);
+  const evictsBeforeLoad = false;
   return {
     plan,
     requiredUsableBytes: requiredUsableBytes(plan, parsed.budgets, evictsBeforeLoad),
     evictsBeforeLoad,
+    fileSuggestsEviction,
     budgets: parsed.budgets,
     reclaim: parsed.reclaim,
     configSha256: createHash("sha256").update(config).digest("hex"),
@@ -453,7 +460,8 @@ async function main(): Promise<void> {
   const summary = {
     plan: { steps: inputs.plan.steps, loads: inputs.plan.loads, unbudgeted: inputs.plan.unbudgeted, roster: inputs.plan.roster, pairs: inputs.plan.pairs },
     // How a pair's need is counted (INFER-624); choose the pairs with --pair a:b or --no-pairs.
-    pairBudgetRule: inputs.evictsBeforeLoad ? "larger-of-two (llama-swap config has no groups: one model at a time)" : "sum (groups present, or the roster file cannot prove there are none)",
+    pairBudgetRule: "sum (eviction is not verified against the running llama-swap)",
+    configFileShowsNoGroups: inputs.fileSuggestsEviction,
     limits: GATE_B_LIMITS,
     configSha256: inputs.configSha256,
     liveConfigSha256: inputs.liveConfigSha256,
