@@ -605,6 +605,24 @@ describe("m5-observe collector", () => {
     expect(collect().alerts.find((a: any) => a.key === key)).toBeUndefined();
   });
 
+  it("INFER-631: a process alert raised for listening survives consecutive socket-table gaps", () => {
+    let snap = collect();
+    const key = snap.alerts.find((a: any) => a.kind === "unsupervised_process" && a.key.includes(":300:")).key;
+    expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ listens: ["tcp"] });
+    const tcp = readFileSync(join(root, "proc/net/tcp"), "utf8");
+    rmSync(join(root, "proc/net/tcp"));
+    snap = collect();  // still raised on its RSS; the listener is hidden but remembered
+    expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ listens: ["tcp"] });
+    const status = readFileSync(join(root, "proc/300/status"), "utf8");
+    put("/proc/300/status", status.replace(/VmRSS:\t\d+ kB/, "VmRSS:\t10240 kB"));
+    snap = collect();  // RSS gone, table still unreadable: the listener part keeps the alert
+    expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ listens: ["tcp"] });
+    expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain('"cleared"');
+    // A readable table without the row: the listener is gone and the alert clears.
+    put("/proc/net/tcp", tcp.split("\n").filter((l) => !l.includes(" 1002 ")).join("\n"));
+    expect(collect().alerts.find((a: any) => a.key === key)).toBeUndefined();
+  });
+
   it("INFER-631: a socket table cut at its read limit leaves the listener's inode set incomplete", () => {
     // 1 MiB of established (non-listening) lines after the listeners: the table is cut.
     const tcp = readFileSync(join(root, "proc/net/tcp"), "utf8");

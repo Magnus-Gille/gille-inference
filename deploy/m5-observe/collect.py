@@ -532,6 +532,15 @@ _BOOT_ID = {}
 
 
 MAX_LISTENER_INODES = 64
+ALL_NET_PROTOS = {"tcp", "tcp6", "udp", "udp6"}
+
+
+def listen_protos(a):
+    """Socket tables a process alert's listening part depends on (all of them for older states)."""
+    v = a.get("listens")
+    if isinstance(v, list):
+        return {x for x in v if x in ALL_NET_PROTOS}
+    return set(ALL_NET_PROTOS) if "listens on " in str(a.get("text", "")) else set()
 
 
 def listener_inodes(a):
@@ -1191,6 +1200,9 @@ def collect(ctx):
             alerts.append({"key": "unsupervised:%s:%d:%s" % (base, p["pid"], p["start"]),
                            "kind": "unsupervised_process", "severity": "critical" if critical else "warning",
                            "pid_ticks": proc_identity(ctx, p),
+                           # Raised (also) for listening: kept across socket-table gaps (INFER-631).
+                           **({"listens": sorted({x.split()[0] for x in p["listens"]})}
+                              if p.get("listens") and p["origin"] not in ("system-unit", "kernel-or-root") else {}),
                            "text": "%s pid %d (user %s, %s, unit %s) %s" % (
                                base, p["pid"], p["user"], p["origin"], p["unit"], "; ".join(reasons))})
     procs.sort(key=lambda x: -x["rss_mib"])
@@ -1310,7 +1322,7 @@ def collect(ctx):
             if a.get("kind") == "unsupervised_process":
                 parts = k.rsplit(":", 2)
                 # Raised (also) for listening: a socket-table gap can hide that part too.
-                table_gap = bool(net_gap) and "listens on " in str(a.get("text", ""))
+                table_gap = bool(net_gap & listen_protos(a))
             else:  # listener keys carry no start time: it is stored beside them
                 # The socket table is read without fd access: a closed endpoint is evidence enough.
                 # Only a completely read table proves it; otherwise the alert stays, unverified.
@@ -1363,6 +1375,9 @@ def collect(ctx):
                     cur["inodes_truncated"] = True
                 else:
                     set_listener_inodes(cur, set(listener_inodes(cur)) | set(kept))
+            if cur is not None and table_gap and a.get("kind") == "unsupervised_process":
+                # The hidden listener still counts until its full table says otherwise.
+                cur["listens"] = sorted(set(cur.get("listens") or []) | listen_protos(a))
             if cur is not None:
                 # Still raised on what remains visible (e.g. its RSS), but the GPU or listener part
                 # that made it critical may be the part the refused scan hides: never downgrade.
@@ -1374,6 +1389,8 @@ def collect(ctx):
             if not text.endswith(UNVERIFIED):
                 text += UNVERIFIED
             carried = {"key": k, "kind": a["kind"], "severity": sev, "text": text, "pid_ticks": proc_identity(ctx, p)}
+            if a.get("kind") == "unsupervised_process" and listen_protos(a):
+                carried["listens"] = sorted(listen_protos(a))
             if a.get("kind") == "exposed_listener":
                 carried["pid_start"] = p["start"]
                 if a.get("inodes_truncated"):
@@ -1552,7 +1569,7 @@ def write_outputs(ctx, snap):
     if len(events) > MAX_JOURNAL_LINES:
         print("<4>m5-observe %d more alert transitions; see alerts.jsonl" % (len(events) - MAX_JOURNAL_LINES), flush=True)
     write_atomic(state_path, json.dumps({k: {"kind": a["kind"], "severity": a.get("severity"), "text": a["text"],
-                                           **{f: a[f] for f in ("pid_start", "pid_ticks", "proof", "inodes", "inodes_truncated") if f in a}}
+                                           **{f: a[f] for f in ("pid_start", "pid_ticks", "proof", "inodes", "inodes_truncated", "listens") if f in a}}
                                       for k, a in now_keys.items()}))
     hist = {"t": snap["generated_at"], "mem_avail_gib": snap["memory"]["available_gib"],
             "swap_gib": snap["memory"]["swap_used_gib"],
