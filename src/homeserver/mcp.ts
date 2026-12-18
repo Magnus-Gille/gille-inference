@@ -2042,6 +2042,13 @@ type ToolCallOutcome = Awaited<ReturnType<typeof callTool>>;
 
 /** Host-memory admission refusals (INFER-604): resource answers, never gateway faults. */
 const MEMORY_REFUSAL_CODES: ReadonlySet<string> = new Set(["insufficient_memory", "memory_admission_unavailable", "m5_memory_busy"]);
+/** INFER-638: async-job submission refusals that mean "busy": per-credential vs gateway-wide caps. */
+const ASK_JOB_BUSY_REASONS: ReadonlyMap<AskJobSubmitRefusal, AdmissionRejectionReason> = new Map([
+  ["owner_active_limit", "job_key_limit"],
+  ["owner_retained_limit", "job_key_limit"],
+  ["gateway_active_limit", "job_gateway_limit"],
+  ["gateway_retained_limit", "job_gateway_limit"],
+]);
 /** INFER-638: code_loop start refusals that mean "busy", by admission reason. */
 const CODE_LOOP_BUSY_REASONS: ReadonlyMap<string, AdmissionRejectionReason> = new Map([
   ["maintenance", "maintenance"],
@@ -2778,6 +2785,9 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
     // Scoped by the capture mode too, so a replay can never confirm a suppression the original lacked.
     : `${batchCapture === CONTENT_CAPTURE_NONE || ctx.contentCapture === "suppressed" ? "suppressed" : "default"}:${idempotencyKey as string}`);
   if (!submitted_.ok) {
+    // INFER-638: a job-store capacity refusal is a retryable busy answer; count it once here.
+    const busyReason = ASK_JOB_BUSY_REASONS.get(submitted_.reason);
+    if (busyReason !== undefined) ctx.controller.recordRejection(busyReason);
     return { text: askJobRefusalText(submitted_.reason, store.jobLimits), isError: true,
       meta: submitted_.reason === "credential_invalid" ? { m5_code: "invalid_api_key", retryable: false }
         : { m5_code: submitted_.reason === "too_many_tasks" ? "invalid_request" : "job_limit", retryable: submitted_.reason !== "too_many_tasks" },

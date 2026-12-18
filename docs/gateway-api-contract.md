@@ -1087,7 +1087,7 @@ interface AdmissionView {
   rejections: {
     windowSeconds: 300;             // rolling window, 10 s buckets
     total: number;
-    byReason: Record<"maintenance" | "key_parallel_cap" | "at_capacity" | "owner_queue_timeout" | "memory_admission" | "lane_busy" | "upstream_busy" | "gpu_lease", number>;
+    byReason: Record<"maintenance" | "key_parallel_cap" | "at_capacity" | "owner_queue_timeout" | "memory_admission" | "lane_busy" | "upstream_busy" | "gpu_lease" | "job_key_limit" | "job_gateway_limit", number>;
   };
   asyncJobs: {
     ask: { enabled: boolean; jobs: Array<{ id: string; state: "queued" | "running"; tasks: number; done: number; failed: number; queuePosition: number | null; createdAt: string; startedAt: string | null }> };

@@ -40,7 +40,8 @@ export interface AdmissionState {
  * controller itself. The gateway records `memory_admission` when host-memory admission refuses a
  * model start, `lane_busy` when a single-flight lane (audio upload, embedding) is occupied, and
  * `upstream_busy` when an admitted request's backend answered 503 and the client got `server_busy`,
- * and `gpu_lease` when a code_loop start could not take the GPU lease.
+ * `gpu_lease` when a code_loop start could not take the GPU lease, and `job_key_limit` /
+ * `job_gateway_limit` when an async ask-job submission hit a per-credential or gateway-wide cap.
  */
 export type AdmissionRejectionReason =
   | "maintenance"
@@ -50,7 +51,9 @@ export type AdmissionRejectionReason =
   | "memory_admission"
   | "lane_busy"
   | "upstream_busy"
-  | "gpu_lease";
+  | "gpu_lease"
+  | "job_key_limit"
+  | "job_gateway_limit";
 
 export const ADMISSION_REJECTION_REASONS: readonly AdmissionRejectionReason[] = Object.freeze([
   "maintenance",
@@ -61,6 +64,8 @@ export const ADMISSION_REJECTION_REASONS: readonly AdmissionRejectionReason[] = 
   "lane_busy",
   "upstream_busy",
   "gpu_lease",
+  "job_key_limit",
+  "job_gateway_limit",
 ]);
 
 /** Most queued waiters one occupancy snapshot lists per controller; `queuedTotal` counts them all. */
@@ -240,7 +245,8 @@ export class AdmissionRejected extends Error {
 }
 
 function emptyRejectionCounts(): Record<AdmissionRejectionReason, number> {
-  return { maintenance: 0, key_parallel_cap: 0, at_capacity: 0, owner_queue_timeout: 0, memory_admission: 0, lane_busy: 0, upstream_busy: 0, gpu_lease: 0 };
+  return { maintenance: 0, key_parallel_cap: 0, at_capacity: 0, owner_queue_timeout: 0, memory_admission: 0, lane_busy: 0, upstream_busy: 0, gpu_lease: 0,
+    job_key_limit: 0, job_gateway_limit: 0 };
 }
 
 interface SlotMeta {
