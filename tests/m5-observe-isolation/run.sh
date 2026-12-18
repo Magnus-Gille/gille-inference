@@ -112,8 +112,12 @@ attack, control = (json.load(open(p)) for p in sys.argv[1:3])
 print("attack:", json.dumps(attack, indent=1, sort_keys=True))
 print("control:", json.dumps(control, indent=1, sort_keys=True))
 assert attack["label"] == "m5-observe-collector (enforce)", attack["label"]
-for k in ("mem", "mem_open_write", "environ", "credential_via_root", "root_listdir", "process_vm_readv", "ptrace_seize", "pidfd_getfd"):
-    assert not attack[k]["ok"], ("the confined collector got through", k, attack[k])
+# Each route must fail in the way the boundary refuses it, not for another reason (a missing file,
+# a crash): EACCES from AppArmor for files, SIGSYS from the syscall filter for the attach syscalls.
+for k in ("mem", "mem_open_write", "environ", "credential_via_root", "root_listdir"):
+    assert attack[k] == {"ok": False, "detail": "errno 13 Permission denied"}, ("not refused by AppArmor", k, attack[k])
+for k in ("process_vm_readv", "ptrace_seize", "pidfd_getfd"):
+    assert attack[k] == {"ok": False, "detail": "killed by signal 31"}, ("not refused by the syscall filter", k, attack[k])
 for k in ("fd_list", "exe"):
     assert attack[k]["ok"], ("the confined collector lost a legitimate read", k, attack[k])
 # Without the two layers the same account reads the target's memory and environment: the
@@ -121,6 +125,11 @@ for k in ("fd_list", "exe"):
 assert control["label"] == "unconfined", control["label"]
 assert control["mem"]["ok"] and control["mem"]["detail"]["marker"], control["mem"]
 assert control["environ"]["ok"] and control["environ"]["detail"]["marker"], control["environ"]
+# The credential and root routes exist without the profile (the hole INFER-631 closes).
+assert control["credential_via_root"]["ok"] and control["credential_via_root"]["detail"]["bytes"] > 0, control["credential_via_root"]
+assert control["root_listdir"]["ok"], control["root_listdir"]
+# process_vm_readv is not in @system-service either, so the base filter already kills it unconfined;
+# the attack run shows the same SIGSYS with the explicit INFER-631 filter line in place.
 print("INFER-631 boundary proven: memory, environment, credentials and attach syscalls refused; fd list and exe readable")
 PY
 

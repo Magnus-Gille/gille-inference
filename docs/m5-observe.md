@@ -161,7 +161,9 @@ collector is skipped rather than run unconfined; the notifier then reports the o
   confined, or an open succeeds, it raises the critical `isolation` alert, which the notifier
   pushes.
 - **`install.sh verify`** (read-only): requires the reviewed profile, enforce mode, the unit's
-  attachment and a last snapshot showing pid 1 refused. **`install` and `install.sh probe`** also start a `sleep` as `m5-notify` (transient `m5-observe-isolation-probe.service`), run
+  attachment and a last snapshot showing pid 1 refused. It compares the profile *file* with `<sha>` and the loaded
+  profile's name and mode; it cannot attest which policy bytes the kernel holds. `probe` reloads the
+  reviewed profile first, so its probe tests exactly that policy. **`install` and `install.sh probe`** also start a `sleep` as `m5-notify` (transient `m5-observe-isolation-probe.service`), run
   the collector and requires that pid's memory and environment to be refused while its fd list
   stays readable.
 - **CI:** `.github/workflows/m5-observe-isolation.yml` proves the same on a real kernel. It runs

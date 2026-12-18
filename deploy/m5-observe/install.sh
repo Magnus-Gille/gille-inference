@@ -530,11 +530,22 @@ sys.exit(0 if ok else 1)
     fi
     ;;
   verify) stage; verify || die "verify failed"; verify_notify || die "notifier verify failed" ;;
-  probe) stage; verify || die "verify failed"; isolation_probe || die "isolation probe failed" ;;
+  probe)
+    stage
+    # The read-only verify can only compare the profile file and the loaded profile's name and
+    # mode; it cannot attest which policy bytes the kernel holds. probe first reloads the reviewed
+    # profile from <sha>, so the probe that follows tests exactly that policy.
+    apparmor_ready || die "AppArmor is not usable"
+    cmp -s "$STAGE/m5-observe-collector.apparmor" "$PROFILE" || die "DIFFERS from $SHA: $PROFILE (reinstall)"
+    apparmor_parser -r "$PROFILE" || die "cannot reload $PROFILE"
+    verify || die "verify failed"; isolation_probe || die "isolation probe failed" ;;
   remove)
     for u in m5-observe-notify.timer m5-observe.timer; do systemctl disable --now "$u" 2>/dev/null || true; done
     for u in m5-observe-notify.service m5-observe.service; do systemctl stop "$u" 2>/dev/null || true; done
     systemctl stop "$PROBE_UNIT" 2>/dev/null || true
+    # The collector's effective cgroup (an override could move it to another slice).
+    cg=$(systemctl show -p ControlGroup --value m5-observe.service 2>/dev/null) || cg=""
+    cg=/sys/fs/cgroup${cg:-/system.slice/m5-observe.service}
     # The confinement goes last, and only once no collector can still be running with its
     # capabilities (INFER-631).
     for u in m5-observe.timer m5-observe.service; do
@@ -546,7 +557,6 @@ sys.exit(0 if ok else 1)
     # No process may remain in the collector's cgroup (where the capabilities and the profile
     # live). Not "any process of the account": a crash handler can run under that uid elsewhere.
     # cgroup v2: cgroup.procs always reports size 0, so read "populated" from cgroup.events.
-    cg=/sys/fs/cgroup/system.slice/m5-observe.service
     populated() {
       [ -e "$cg" ] || return 1
       [ "$(awk '$1 == "populated" {print $2}' "$cg/cgroup.events" 2>/dev/null)" != 0 ]
