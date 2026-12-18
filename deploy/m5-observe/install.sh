@@ -610,14 +610,17 @@ sys.exit(0 if ok else 1)
     # And no process anywhere still runs under the profile: also covers a collector left in another
     # cgroup by an earlier, interrupted remove (systemd forgets a removed unit's cgroup). Every
     # collector the unit starts is confined (AppArmorProfile= is required), so this finds it.
-    confined=$(for f in /proc/[0-9]*/attr/current; do
+    confined=$(for d in /proc/[0-9]*; do
+      # The AppArmor view first, as the collector reads it; attr/current may belong to another LSM.
+      f=$d/attr/apparmor/current; [ -e "$f" ] || f=$d/attr/current
       { IFS= read -r l <"$f"; } 2>/dev/null || continue
       # Any mode, alone or as a member of a stack ("m5-observe-collector//&unconfined (enforce)",
-      # also with a mode per member): strip " (mode)" parts, then match a whole //& member.
+      # also with a mode per member), and its child profiles ("m5-observe-collector//null-..."):
+      # strip " (mode)" parts, then match a whole //& member or a member under the profile.
       l=${l//\ \(+([a-z])\)/}
-      case "//&$l//&" in *"//&$PROFILE_NAME//&"*) echo "${f%/attr/current}";; esac
+      case "//&$l//&" in *"//&$PROFILE_NAME//&"*|*"//&$PROFILE_NAME//"[!\&]*) echo "$d";; esac
     done) || true
-    [ -z "$confined" ] && [ -r /proc/self/attr/current ] \
+    [ -z "$confined" ] && { [ -r /proc/self/attr/apparmor/current ] || [ -r /proc/self/attr/current ]; } \
       || die "processes still run under $PROFILE_NAME: $(echo $confined); the units are removed, the confinement stays loaded"
     # The loaded list must be readable: an unreadable list is no proof that the profile is gone.
     # Only a kernel that reports AppArmor disabled (booted without it) holds no profile to unload.
