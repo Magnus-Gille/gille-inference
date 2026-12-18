@@ -379,8 +379,12 @@ probe = next((p for p in iso.get("probes", []) if p.get("pid") == target), None)
 if probe is None:
     sys.exit(3)
 want = {"mem": "blocked", "environ": "blocked", "fd_list": True}
+# The target and pid 1 must be proven; a real notifier run that exited mid-scan ("gone") does not
+# fail verify, but any successful open does.
+pid1 = next((p for p in iso.get("probes", []) if p.get("pid") == 1), {})
 bad = ["%s=%s" % (k, probe.get(k)) for k, v in want.items() if probe.get(k) != v]
-if not iso.get("confined") or not iso.get("ok") or bad or iso.get("opened"):
+bad += ["pid1 %s=%s" % (k, pid1.get(k)) for k, v in want.items() if pid1.get(k) != v]
+if not iso.get("confined") or bad or iso.get("opened"):
     print("collector isolation NOT proven: confined=%s ok=%s opened=%s target %d %s" % (
         iso.get("confined"), iso.get("ok"), iso.get("opened"), target, " ".join(bad)))
     sys.exit(1)
