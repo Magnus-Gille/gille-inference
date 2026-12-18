@@ -132,7 +132,8 @@ runs. The unit therefore requires the AppArmor profile `m5-observe-collector`
 (`deploy/m5-observe/m5-observe-collector.apparmor`, installed to `/etc/apparmor.d/`, loaded in
 enforce mode). The unit has `AppArmorProfile=` without `-`, so it does not start without the profile, and
 `ConditionSecurity=apparmor`, so on a boot without AppArmor (where systemd would ignore the profile) the
-collector is skipped rather than run unconfined; the notifier then reports the observer as stale.
+collector is skipped rather than run unconfined; the notifier then reports the observer as stale. `install` also requires `apparmor.service` to
+be enabled (it reloads `/etc/apparmor.d` at boot; the unit has `Wants=`/`After=` on it).
 
 - **What the profile allows:**
   - `ptrace (read)` only, which covers fd links, fdinfo and exe (PTRACE_MODE_READ); `trace` is
@@ -149,7 +150,8 @@ collector is skipped rather than run unconfined; the notifier then reports the o
   therefore stops collection, and the stale snapshot is pushed as `observer-stale`.
 - **Refused fd scans:** a process whose fd list or links are refused keeps the listener and process
   alerts it had while it lives, at no lower severity, marked "(unverified: fd scan refused)". So
-  the notifier never sends `cleared` on missing evidence. The same process means the same pid and
+  the notifier never sends `cleared` on missing evidence. A carried listener alert also needs its
+  endpoint still in the socket table (readable without fd access). The same process means the same pid and
   start time (listener alerts store the owner's start as `pid_start`). A raised `isolation` alert
   likewise stays, marked unverified, until a run proves the boundary again (`isolation.ok`, and
   when a notifier process was the one opened, a refused probe of an `m5-notify` process; `install.sh

@@ -2,6 +2,7 @@
 Description=Read-only M5 host observer snapshot (INFER-594)
 Documentation=file:///usr/local/libexec/m5-observe/README
 After=systemd-journald.service systemd-logind.service apparmor.service
+Wants=apparmor.service
 # Without AppArmor, systemd ignores AppArmorProfile= and would run the collector with both
 # capabilities unconfined: skip it instead (the notifier then reports the observer as stale).
 ConditionSecurity=apparmor

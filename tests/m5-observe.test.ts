@@ -593,6 +593,11 @@ describe("m5-observe collector", () => {
       // ...and the process alert keeps its key (no duplicate under a new wall-clock key).
       expect(snap.alerts.filter((x: any) => x.kind === "unsupervised_process" && x.key.includes(":400:")).map((x: any) => x.key)).toEqual([gpuKey]);
       put("/proc/stat", "cpu 1 2 3\nbtime 1765600000\n");
+      // A listener that closed (gone from the socket table, which needs no fd access) clears.
+      const tcp = readFileSync(join(root, "proc/net/tcp"), "utf8");
+      put("/proc/net/tcp", tcp.split("\n").filter((l) => !l.includes(":46B3 ")).join("\n"));
+      expect(collect().alerts.find((x: any) => x.key === key)).toBeUndefined();
+      put("/proc/net/tcp", tcp);
       // A reused pid (another start time) inherits nothing.
       put("/proc/400/stat", readFileSync(join(root, "proc/400/stat"), "utf8").replace(" 100000 ", " 200000 "));
       snap = collect();

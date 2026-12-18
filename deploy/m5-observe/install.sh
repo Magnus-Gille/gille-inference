@@ -66,6 +66,8 @@ apparmor_ready() {
   command -v apparmor_parser >/dev/null || { echo "apparmor_parser missing (apt install apparmor)"; return 1; }
   [ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" = Y ] || { echo "AppArmor is not enabled in the kernel"; return 1; }
   [ -r /sys/kernel/security/apparmor/profiles ] || { echo "AppArmor securityfs is not readable"; return 1; }
+  # The profile must come back after a reboot: apparmor.service loads /etc/apparmor.d.
+  systemctl is-enabled --quiet apparmor.service || { echo "apparmor.service is not enabled (the profile would not load after a reboot)"; return 1; }
 }
 
 read -r -a READER_LIST <<<"$READERS"   # no glob expansion
@@ -542,9 +544,14 @@ sys.exit(0 if ok else 1)
   remove)
     # The collector's effective cgroup, read before anything stops (an override could move it to
     # another slice; systemd may forget it once the unit is inactive).
-    cg=$(systemctl show -p ControlGroup --value m5-observe.service 2>/dev/null) || cg=""
-    # Empty when no collector runs; then the default path is checked too.
-    case $cg in /*/m5-observe.service) ;; *) cg=/system.slice/m5-observe.service ;; esac
+    cg=$(systemctl show -p ControlGroup --value m5-observe.service) || die "cannot read the collector's cgroup; nothing was removed"
+    # Empty when no collector runs: then the default path is checked. Anything else unexpected
+    # fails closed.
+    case $cg in
+      "") cg=/system.slice/m5-observe.service ;;
+      /m5-observe.service|/*/m5-observe.service) ;;
+      *) die "unexpected cgroup for m5-observe.service: $cg; nothing was removed" ;;
+    esac
     cg=/sys/fs/cgroup$cg
     for u in m5-observe-notify.timer m5-observe.timer; do systemctl disable --now "$u" 2>/dev/null || true; done
     for u in m5-observe-notify.service m5-observe.service; do systemctl stop "$u" 2>/dev/null || true; done

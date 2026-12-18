@@ -1248,6 +1248,7 @@ def collect(ctx):
         have = {a["key"]: a for a in alerts}
         # States written before INFER-631 hold neither severity nor the listener's start time: take
         # both from the previous snapshot, which has them.
+        endpoints = {(l["proto"], l["addr"], l["port"]) for l in lst}
         prev_snap_alerts, prev_starts = {}, {}
         try:
             prev_snap = json.loads(read(ctx.out + "/snapshot.json", STATE_LIMIT) or "{}")
@@ -1261,6 +1262,11 @@ def collect(ctx):
             if a.get("kind") == "unsupervised_process":
                 parts = k.rsplit(":", 2)
             else:  # listener keys carry no start time: it is stored beside them
+                # The socket table is read without fd access: a closed endpoint is evidence enough.
+                proto, _, rest = k[len("listener:"):].partition(":")
+                ep = rest.rsplit(":", 2)
+                if len(ep) != 3 or not ep[1].isdigit() or (proto, ep[0], int(ep[1])) not in endpoints:
+                    continue
                 parts = k.rsplit(":", 1)
                 start = a.get("pid_start", prev_starts.get(int(parts[-1])) if parts[-1].isdigit() else None)
                 parts.append(None if start is None else str(start))
