@@ -435,50 +435,40 @@ A GPU job's `krrender` slot in the M5 job queue reserves `GPU_JOB_MAX_MIB` (roun
 GiB, `GPU_LEASE_EXTRA_GIB`) on top of `MEMORY_MAX`: GTT is host memory that memcg does not charge,
 so the queue must count it. Install and verify check that this fits the policy's `krrender` ceiling.
 
-**The GPU guard.** `gpu-guard.py watch` (root, outside the sandbox) first takes the gateway's
-durable GPU lease itself, exactly as `gpu-lease.ts` takes it (atomic `mkdir .holder` plus a
-heartbeated `owner.json`, handed to the lease directory's owner), but only when nobody holds or
-waits for it: krutrok writes no ticket and never queues. Every other lease client (maintenance
-windows, `gpu run`, evaluation envelopes) therefore sees the GPU as taken while a GPU job runs.
-With the lease held, the guard repeats the checks above with its own reading and signals
-readiness; no GPU unit starts before that (without it the job falls back as if the GPU were busy).
-Then it polls every 250 ms, heartbeats the lease each second, and kills the step units
+**Exclusion with the gateway's GPU lease is a kernel lock.** The lease directory holds
+`gpu.flock` (created by install, owned like the directory, mode 644). Every GPU step's main process
+starts with `gpu-gate.py`, before any job code: it takes `flock(LOCK_SH)` on that file without
+waiting (through a read-only bind) and keeps it open across `exec`, so the step and all its
+processes hold it until the last of them exits. A lease holder (`gpu-lease.ts`: maintenance
+windows, `gpu run`, code loops), after winning the lease, takes `LOCK_EX` on the same file before
+its job runs, and the kernel makes it wait until no render process is left. While a holder has it,
+a new step's gate fails at once. The kernel releases a lock when its holder exits, however it dies
+or stalls, so this needs no heartbeat, timeout or guard. The gate also refuses unless the guard is
+alive (the guard holds `flock(LOCK_EX)` on a lock file in the job's spool for its whole life), the
+window that admitted the job is still the open one, and the guard has not stopped the job.
+
+**The GPU guard** makes production wait as little as possible and enforces the window and the
+memory budget. `gpu-guard.py watch` (root, outside the sandbox) repeats the checks above with its
+own reading and signals readiness; no GPU unit starts before that (without it the job falls back
+as if the GPU were busy). Then it polls every 250 ms and kills the step units
 (`systemctl kill --signal=SIGKILL`) when:
 
 - the job's clients (processes in `m5jobs-krrender.slice`) hold more than `GPU_JOB_MAX_MIB`
   (8 GiB) of GPU memory;
-- a lease waiter writes its ticket (the waiter preempts the job), the lease is reclaimed, the driver's counters exceed the job's own use by more
-  than `GPU_FOREIGN_MAX_MIB` beyond the start in two samples in a row, or a new DRM client appears
-  (full scan every 2 s): production wins;
+- the GPU lease gets a holder or a waiter (the holder then waits on the kernel lock until the step
+  is gone, about a second), the driver's counters exceed the job's own use by more than
+  `GPU_FOREIGN_MAX_MIB` beyond the start in two samples in a row, or a new DRM client appears (full
+  scan every 2 s): production wins;
 - the window ends, or the owner closes it (`gpu-window close`; the dispatcher checks each second
   that the window that admitted the job is still the open one, so close-and-reopen also stops it);
-- it cannot read what it needs, or it dies (fail closed).
+- it cannot read what it needs, or it dies (fail closed: the dispatcher stops the job, and no new
+  step's gate passes).
 
-After a stop the guard keeps the lease (and keeps killing the step units) until the dispatcher has
-stopped starting GPU steps and tells it so; the dispatcher also starts no phase once the stop file
-is there. Then, as when the steps end normally, the guard kills the step units until the job holds
-no GPU client and the job slice holds no process at all (at most 15 s), and only then releases
-the lease, and only after the dispatcher has acknowledged that it launches nothing more (it waits
-for a launch in progress to end and stops the slice first; a SIGTERM alone, as systemd sends when
-it stops the service, never releases it; the guard then keeps the lease fresh until the slice is
-empty and leaves the lock to go stale). The lock carries a **fence**: its `owner.json` names the
-job slice, and the gateway (`gpu-lease.ts`) reclaims a fenced lock as stale only once that cgroup
-tree holds no process at all (an unreadable, foreign or not visible fence counts as busy). It
-first renames the lock atomically to a tombstone (`.holder.reclaim-*`), so no heartbeat can land
-and no step can be admitted on it, and only then checks the heartbeat (unchanged) and the fence
-again; a busy lock is put back, and every lease client treats a tombstone that may still hold GPU
-work as held. Each GPU
-step's main process also starts with `gpu-gate.py`, before any job code and inside the step's own
-cgroup (so the fence already covers it): through read-only binds of the lock directory and the
-window directory it checks that the lease is still the guard's with a heartbeat under 3 s old (the guard beats each second, so a stalled or
-dead guard admits nothing),
-that the admitting window is still open, and that the guard has not stopped the job; otherwise the
-step does not start. A reclaim before the check makes it fail, and none can follow it. So a
-stalled or killed guard never hands the GPU to a waiter while a render step can still use it, so a waiter never starts GPU work
-next to a render step. If that cannot be shown the lease stays held, and the gateway reclaims it
-once the heartbeat is stale (30 s). The job then ends `failed` with the reason (for example `stopped: production needs the GPU`). The
-guard is a soft limit (polling); the hard bound is that the GPU is free of production when a job
-starts and that production preempts. Reasons are content-blind: sizes and counts, never names.
+After a stop it keeps killing the step units until the job slice is empty (at most 15 s). The
+dispatcher starts no phase once the stop file is there, waits for a launch in progress before it
+ends, and its unit stops the job slice when it ends for any reason (`ExecStopPost`). The job ends
+`failed` with the reason (for example `stopped: production needs the GPU`). Reasons are
+content-blind: sizes and counts, never names.
 
 **Owner commands** (root):
 
@@ -502,17 +492,16 @@ guard stops the running GPU job.
    `/var/lib/gille-inference/gateway/data/gpu-leases`) and `GPU_GATEWAY_HEALTH=http://<the
    gateway's tailnet address>:8080/healthz`. The lease directory must be an explicit directory
    below `/var/lib` without symlinks (the dispatcher's sandbox sees it as the host does). Install
-   and verify ask the running gateway (`GET /healthz`, field `gpuLease`) and refuse unless it
-   honours lock fences, its lease directory is the same directory (device and inode, no path is
-   reported), it can list, create and remove entries there in its own sandbox, and it owns the
-   directory (the guard hands its lock to the directory's owner, who must be able to reclaim it). Every other lease client (`gpu run`,
-   maintenance windows) must run code with the fence too.
+   and verify ask the running gateway (`GET /healthz`, field `gpuLease`) and refuse unless it takes
+   the kernel lock (`flock: 1`), its lease directory is the same directory (device and inode, no
+   path is reported) and it can list, create and remove entries there in its own sandbox. Every
+   other lease client (`gpu run`, maintenance windows) must run code from this release too.
    Prerequisites: `mesa-vulkan-drivers` (RADV), the render node owned by group `render`.
 2. Test window: open a window, unload the models through the gateway, then
    `sudo bash deploy/krutrok-render/install.sh gpu-probe`. It asks the dispatcher service for the
    probe (a request file in `$STATE`) and starts the service, so the probe runs where the M5 job
    queue grants `krrender` slots: like a job it holds a slot (with the GPU reservation), and runs
-   under the guard, the GPU lease and the live window check. The result is printed, and must end
+   under the guard, the GPU gate (kernel lock) and the live window check. The result is printed, and must end
    in `rc=0`. It runs the GPU sandbox once:
    exactly one render node visible, no `/dev/kfd`, and Godot renders through RADV and exits 0. Also in this window:
    the residue test (no pattern an owner process left in GPU memory, and nothing from a real model

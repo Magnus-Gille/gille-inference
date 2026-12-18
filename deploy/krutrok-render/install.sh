@@ -259,14 +259,12 @@ gateway_lease_check() {  # the running gateway's own report on its GPU lease (GE
 import json, os, sys
 h = json.loads(sys.argv[1]).get("gpuLease") or {}
 st = os.stat(sys.argv[2])
-if h.get("fence") != 1:
-    sys.exit("the running gateway predates the GPU lease fence (INFER-633); deploy it first")
+if h.get("flock") != 1:
+    sys.exit("the running gateway predates the GPU kernel lock (INFER-633); deploy it first")
 if h.get("dirId") != f"{st.st_dev}:{st.st_ino}":
     sys.exit("GPU_LEASE_DIR is not the lease directory the running gateway uses (HOMESERVER_GPU_LEASE_DIR)")
 if h.get("writable") is not True:
     sys.exit("the running gateway cannot list, create and remove entries in its GPU lease directory")
-if h.get("owned") is not True:
-    sys.exit("the running gateway does not own its GPU lease directory (the guard hands its lock to the owner, who must be able to reclaim it)")
 ' "$body" "$GPU_LEASE_DIR" || die "the gateway's GPU lease does not match (see above)"
 }
 
@@ -307,6 +305,14 @@ check_gpu() {  # sets GPU_PDEV; only the configured render node of one AMD GPU, 
   [[ $GPU_GATEWAY_HEALTH =~ ^http://[0-9.]+:[0-9]{1,5}/healthz$ ]] \
     || die "GPU_GATEWAY_HEALTH must be the gateway's http://ADDRESS:PORT/healthz (its tailnet listener)"
   gateway_lease_check
+  # The kernel lock shared by GPU steps (LOCK_SH, gpu-gate.py) and lease holders (LOCK_EX,
+  # gpu-lease.ts). Created once, owned like the lease directory; read-only is enough for flock.
+  local lk=$GPU_LEASE_DIR/gpu.flock
+  if [ ! -e "$lk" ]; then
+    ( umask 022; : >"$lk" ) || die "cannot create $lk"
+    chown --reference="$GPU_LEASE_DIR" "$lk"
+  fi
+  [ -f "$lk" ] && [ ! -L "$lk" ] && [ "$(stat -c %a "$lk")" = 644 ] || die "$lk must be a plain file with mode 644"
   compgen -G "/usr/share/vulkan/icd.d/radeon_icd*.json" >/dev/null || die "the RADV Vulkan driver is missing (sudo apt install mesa-vulkan-drivers)"
   # The guard must be able to read the GPU's state, or it would stop every GPU job.
   local rc=0
@@ -503,6 +509,8 @@ RestartSec=5
 ProtectHome=yes
 PrivateTmp=yes
 ProtectSystem=full
+# However the dispatcher ends (also SIGKILL), no job unit of it outlives it unsupervised.
+ExecStopPost=-/usr/bin/systemctl stop $SLICE
 [Install]
 # Once at boot: stops leftovers, marks interrupted jobs failed, drains the queue.
 WantedBy=multi-user.target

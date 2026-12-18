@@ -8,8 +8,11 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtemp, rm, writeFile, readdir, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { gpuLeaseHealth } from "../src/homeserver/gateway.js";
+import { spawn } from "node:child_process";
+import { stat } from "node:fs/promises";
 import {
+  gpuLeaseHealth,
+  KRUTROK_GPU_FLOCK,
   selectHolder,
   queuePosition,
   acquireGpuLease,
@@ -114,106 +117,33 @@ describe("acquireGpuLease — FIFO ordering & lifecycle", () => {
     await b.release();
   });
 
-  // INFER-633: a krutrok GPU job holds the lease with a fence (its job slice). Its lock is never
-  // reclaimed as stale while that cgroup holds a process, whatever the heartbeat's age.
-  it("does not reclaim a stale fenced lock while its cgroup holds a process, and does once it is empty", { timeout: 20_000 }, async () => {
-    const cg = await mkdtemp(join(tmpdir(), "gpu-lease-cg-"));
-    const slice = "/m5jobs.slice/m5jobs-krrender.slice";
-    try {
-      await writeFile(join(cg, "cgroup.controllers"), "cpu memory\n");
-      await mkdir(join(cg, "system.slice"));
-      await mkdir(join(cg, slice, "krutrok-render-x-s1.service"), { recursive: true });
-      await writeFile(join(cg, slice, "cgroup.procs"), "");
-      await writeFile(join(cg, slice, "krutrok-render-x-s1.service", "cgroup.procs"), "4242\n");
-      await mkdir(join(dir, ".holder"));
-      await writeFile(join(dir, ".holder", "owner.json"), JSON.stringify({ id: "krutrok", heartbeatAt: 1, pid: 1, host: "m5", fence: { cgroup: slice } }));
-      let acquired = false;
-      const p = acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5, staleMs: 3_000, cgroupRoot: cg }).then((l) => { acquired = true; return l; });
-      await new Promise((r) => setTimeout(r, 300));
-      expect(acquired).toBe(false); // the step still runs: the GPU is not free, however old the heartbeat
-      // Each attempt renamed the lock to a tombstone, saw the busy fence and put it back: the
-      // holder's marker is intact (sampled until a moment between two attempts).
-      let seen: string[] = [];
-      for (let i = 0; i < 200 && !(seen.length === 1 && seen[0] === ".holder"); i++) {
-        seen = (await readdir(dir)).filter((n) => n.startsWith(".holder"));
-        await new Promise((r) => setTimeout(r, 1));
-      }
-      expect(seen).toEqual([".holder"]);
-      await writeFile(join(cg, slice, "krutrok-render-x-s1.service", "cgroup.procs"), "");
-      const lease = await p;
-      expect(acquired).toBe(true);
-      await lease.release();
-    } finally {
-      await rm(cg, { recursive: true, force: true });
-    }
+  // INFER-633: krutrok GPU steps hold flock(LOCK_SH) on gpu.flock; a lease holder takes LOCK_EX
+  // before its job runs, so the kernel keeps the two apart whatever dies or stalls.
+  it.skipIf(process.platform !== "linux")("waits for every krutrok GPU step's shared kernel lock before returning, and holds it exclusively", { timeout: 20_000 }, async () => {
+    const file = join(dir, KRUTROK_GPU_FLOCK);
+    await writeFile(file, "");
+    // A render step: holds LOCK_SH until we close its stdin.
+    const step = spawn("flock", ["-s", file, "-c", "echo held; exec cat >/dev/null"], { stdio: ["pipe", "pipe", "ignore"] });
+    await new Promise<void>((ok) => step.stdout!.once("data", () => ok()));
+    let acquired = false;
+    const p = acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5 }).then((l) => { acquired = true; return l; });
+    await new Promise((r) => setTimeout(r, 300));
+    expect(acquired).toBe(false); // the render step still runs
+    expect(await readdir(dir)).toContain(".holder"); // the krutrok guard sees the holder and stops it
+    step.stdin!.end(); // the step dies: the kernel drops its lock
+    const lease = await p;
+    // While the lease is held, a new step's non-blocking shared lock fails (its gate refuses).
+    const probe = spawn("flock", ["-s", "-n", file, "true"]);
+    expect(await new Promise((ok) => probe.once("close", ok))).toBe(1);
+    await lease.release();
+    const after = spawn("flock", ["-s", "-n", file, "true"]);
+    expect(await new Promise((ok) => after.once("close", ok))).toBe(0);
   });
 
-  it("keeps the GPU taken while a reclaim tombstone may still hold GPU work, and clears a dead one", { timeout: 20_000 }, async () => {
-    const cg = await mkdtemp(join(tmpdir(), "gpu-lease-cg-"));
-    const slice = "/m5jobs.slice/m5jobs-krrender.slice";
-    try {
-      await writeFile(join(cg, "cgroup.controllers"), "cpu\n");
-      await mkdir(join(cg, "system.slice"));
-      await mkdir(join(cg, slice), { recursive: true });
-      await writeFile(join(cg, slice, "cgroup.procs"), "4242\n");
-      const tomb = join(dir, ".holder.reclaim-0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a5b");
-      await mkdir(tomb);
-      await writeFile(join(tomb, "owner.json"), JSON.stringify({ id: "krutrok", heartbeatAt: 1, pid: 1, host: "m5", fence: { cgroup: slice } }));
-      let acquired = false;
-      const p = acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5, staleMs: 3_000, cgroupRoot: cg }).then((l) => { acquired = true; return l; });
-      await new Promise((r) => setTimeout(r, 300));
-      expect(acquired).toBe(false); // a render step may still run under the tombstone
-      await writeFile(join(cg, slice, "cgroup.procs"), "");
-      const lease = await p;
-      expect((await readdir(dir)).some((n) => n.startsWith(".holder.reclaim-"))).toBe(false);
-      await lease.release();
-    } finally {
-      await rm(cg, { recursive: true, force: true });
-    }
-  });
-
-  it("treats a fence outside the job queue's slices, or an unreadable one, as busy", { timeout: 20_000 }, async () => {
-    const cg = await mkdtemp(join(tmpdir(), "gpu-lease-cg-"));
-    try {
-      await mkdir(join(dir, ".holder"));
-      await writeFile(join(dir, ".holder", "owner.json"), JSON.stringify({ id: "x", heartbeatAt: 1, pid: 1, host: "m5", fence: { cgroup: "/system.slice" } }));
-      const ac = new AbortController();
-      const p = acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5, staleMs: 3_000, cgroupRoot: cg, signal: ac.signal });
-      await new Promise((r) => setTimeout(r, 200));
-      ac.abort();
-      await expect(p).rejects.toThrow();
-      // A missing slice in a hierarchy that is not the host's (no root marker, no system.slice)
-      // proves nothing: still busy.
-      await writeFile(join(dir, ".holder", "owner.json"), JSON.stringify({ id: "x", heartbeatAt: 1, pid: 1, host: "m5", fence: { cgroup: "/m5jobs.slice/m5jobs-krrender.slice" } }));
-      const ac2 = new AbortController();
-      const p2 = acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5, staleMs: 3_000, cgroupRoot: cg, signal: ac2.signal });
-      await new Promise((r) => setTimeout(r, 200));
-      ac2.abort();
-      await expect(p2).rejects.toThrow();
-      // A slice directory without cgroup.procs is not understood: busy.
-      await writeFile(join(cg, "cgroup.controllers"), "cpu memory\n");
-      await mkdir(join(cg, "system.slice"));
-      await mkdir(join(cg, "m5jobs.slice/m5jobs-krrender.slice"), { recursive: true });
-      const ac3 = new AbortController();
-      const p3 = acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5, staleMs: 3_000, cgroupRoot: cg, signal: ac3.signal });
-      await new Promise((r) => setTimeout(r, 200));
-      ac3.abort();
-      await expect(p3).rejects.toThrow();
-      await rm(join(cg, "m5jobs.slice"), { recursive: true });
-      // A missing fenced slice in the host hierarchy is empty: the lock is reclaimed.
-      await writeFile(join(dir, ".holder", "owner.json"), JSON.stringify({ id: "x", heartbeatAt: 1, pid: 1, host: "m5", fence: { cgroup: "/m5jobs.slice/m5jobs-krrender.slice" } }));
-      const lease = await acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5, staleMs: 3_000, cgroupRoot: cg });
-      await lease.release();
-    } finally {
-      await rm(cg, { recursive: true, force: true });
-    }
-  });
-
-  it("reports the lease directory's identity and writability for /healthz without its path", async () => {
-    const { stat } = await import("node:fs/promises");
+  it("reports the lease directory's identity and usability for /healthz without its path", async () => {
     const st = await stat(dir, { bigint: true });
-    expect(gpuLeaseHealth(dir)).toEqual({ fence: 1, dirId: `${st.dev}:${st.ino}`, writable: true, owned: true });
-    expect(gpuLeaseHealth(join(dir, "missing"))).toEqual({ fence: 1, dirId: null, writable: false, owned: false });
+    expect(gpuLeaseHealth(dir)).toEqual({ flock: 1, dirId: `${st.dev}:${st.ino}`, writable: true });
+    expect(gpuLeaseHealth(join(dir, "missing"))).toEqual({ flock: 1, dirId: null, writable: false });
   });
 
   it("reclaims a stale ticket left by a dead session and proceeds", { timeout: 20_000 }, async () => {

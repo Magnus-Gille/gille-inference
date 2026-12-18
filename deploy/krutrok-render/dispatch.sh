@@ -341,7 +341,7 @@ lease_drop() {  # give the slot back now (m5-jobd would otherwise free it when t
 # GPU (INFER-633). The window marker is root-owned in a root-owned directory under /run (gone at
 # reboot) and names this boot; anything else about it means no window.
 GPU_GATE_ROOT=${GPU_GATE_ROOT:-/run/krutrok-gpu}
-GPU_PROPS=() gpu_lease_id="" gpu_live=0 gpu_watch="" use_gpu=0 gpu_until=0 gpu_why="" gpu_window_id="" gpu_cgroup=${GPU_JOB_CGROUP:-}
+GPU_PROPS=() gpu_live=0 gpu_watch="" use_gpu=0 gpu_until=0 gpu_why="" gpu_window_id="" gpu_cgroup=${GPU_JOB_CGROUP:-}
 window_read() {  # prints "END TOKEN" of the open art session window, or fails
   # One read of the marker: its end and its unique token belong to the same window. The marker is
   # root-owned in a root-owned directory (GPU_WINDOW_UID is 0 in every generated render.conf; only
@@ -384,7 +384,7 @@ gpu_decide() {  # $1 "job" or "probe": sets use_gpu (1 = may use the GPU now), g
 }
 gpu_start() {  # give the next job units the render node, under the GPU guard; fails (gpu_why set)
   local n
-  rm -f -- "$SPOOL/$id/gpu-stop" "$SPOOL/$id/gpu-stop.ready"
+  rm -f -- "$SPOOL/$id/gpu-stop" "$SPOOL/$id/gpu-stop.ready" "$SPOOL/$id/gpu-stop.lock"
   gpu_guard watch "$GPU_PDEV" "$SPOOL/$id/gpu-stop" "$gpu_until" "krutrok-render-$id-s*.service" </dev/null >/dev/null 2>&1 &
   gpu_watch=$!
   # No GPU unit before the guard has re-checked the GPU itself and said so.
@@ -398,23 +398,14 @@ gpu_start() {  # give the next job units the render node, under the GPU guard; f
     gpu_why="the GPU is in use by production"
     return 1
   fi
-  # The guard's GPU lease id, from its ready file: every GPU step checks before it starts (as root,
-  # outside the sandbox) that the lease is still the guard's, fresh, and awaited by nobody, so a
-  # start that systemd runs after the lease was reclaimed or claimed never opens the render node.
-  gpu_lease_id=$(sed -n 's/^ready \([0-9a-f-]\{36\}\)$/\1/p' "$SPOOL/$id/gpu-stop.ready" | head -n1)
-  if [ -z "$gpu_lease_id" ]; then
-    gpu_end
-    gpu_why="the GPU guard did not report its lease"
-    return 1
-  fi
   gpu_live=1
   # Only the render node: no card* (display), no /dev/kfd (ROCm compute). The group opens it.
-  # gpu-gate.py, the first code of each GPU step (inside its cgroup, so the lock's fence already
-  # covers it), checks the lease, the window and the stop file through these read-only binds.
+  # gpu-gate.py, the first code of each GPU step, takes the kernel lock shared with the gateway's
+  # lease holders and checks the guard, the window and the stop file through these read-only binds.
   GPU_PROPS=(-p "BindPaths=$GPU_NODE" -p "DeviceAllow=$GPU_NODE rw" -p SupplementaryGroups=render
-             -p "BindReadOnlyPaths=$GPU_LEASE_DIR/.holder:$GPU_GATE_ROOT/holder"
+             -p "BindReadOnlyPaths=$GPU_LEASE_DIR/gpu.flock:$GPU_GATE_ROOT/gpu.flock"
              -p "BindReadOnlyPaths=$(dirname "$GPU_WINDOW"):$GPU_GATE_ROOT/window"
-             -p "Environment=KRUTROK_GPU_GATE_ROOT=$GPU_GATE_ROOT" -p "Environment=KRUTROK_GPU_LEASE_ID=$gpu_lease_id"
+             -p "Environment=KRUTROK_GPU_GATE_ROOT=$GPU_GATE_ROOT" -p "Environment=KRUTROK_GPU_GUARD_LOCK=$SPEC_MNT/gpu-stop.lock"
              -p "Environment=KRUTROK_GPU_WINDOW=$gpu_until:$gpu_window_id" -p "Environment=KRUTROK_GPU_STOP=$SPEC_MNT/gpu-stop")
 }
 quiesce() {  # no unit of ours runs or is still being started: the launcher has ended, the slice stopped
@@ -433,12 +424,6 @@ quiesce() {  # no unit of ours runs or is still being started: the launcher has 
 gpu_end() {  # take the render node away again and stop the guard
   GPU_PROPS=() gpu_live=0
   if [ -n "$gpu_watch" ]; then
-    # The explicit acknowledgement the guard needs before it gives the GPU lease back: no phase is
-    # running or being launched (callers end or quiesce every phase first). A SIGTERM alone, as
-    # systemd sends one to the whole service when it stops, never releases the lease.
-    if [ -z "${phase_pid:-}" ] && [ -n "${id:-}" ] && [ -d "$SPOOL/$id" ]; then
-      : >"$SPOOL/$id/gpu-stop.done"
-    fi
     kill "$gpu_watch" 2>/dev/null || true
     wait "$gpu_watch" 2>/dev/null || true
     gpu_watch=""

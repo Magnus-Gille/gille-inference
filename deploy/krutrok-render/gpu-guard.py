@@ -14,26 +14,24 @@ only the 512 MiB VRAM carve-out), so this guard supplies the two checks the disp
       callers treat as busy.
 
   gpu-guard.py watch  PDEV STOPFILE UNTIL KILLPATTERN
-      takes the gateway's durable GPU lease the way gpu-lease.ts does (an atomic mkdir of
-      `.holder` plus a heartbeated owner.json, handed to the lease directory's owner), but only
-      when nobody holds or waits for it; krutrok writes no ticket and never waits. With the lease
-      held it repeats the `free` checks with its own reading (production may have arrived since
-      the dispatcher's check) and only then writes STOPFILE.ready: the dispatcher starts no GPU
-      unit before that. Then it polls every POLL_MS until the dispatcher sends SIGTERM. The job is
-      stopped (STOPFILE written with the reason, then `systemctl kill --signal=SIGKILL
-      KILLPATTERN`) when
+      holds flock(LOCK_EX) on STOPFILE.lock for its whole life (the GPU gate of each step tests it
+      to know the guard is alive), repeats the `free` checks with its own reading (production may
+      have arrived since the dispatcher's check) and only then writes STOPFILE.ready: the
+      dispatcher starts no GPU unit before that. Then it polls every POLL_MS until the dispatcher
+      sends SIGTERM. The job is stopped (STOPFILE written with the reason, then `systemctl kill
+      --signal=SIGKILL KILLPATTERN` until the job slice is empty, at most DRAIN_S seconds) when
         - the job's clients hold more than JOB_MAX_MIB of GPU memory,
-        - another workload wants the GPU: a lease ticket appears (a waiter preempts the job), the
-          lease is reclaimed, a DRM client appears that was not there at the start, or the
-          driver's counters exceed the job's own use by more than FOREIGN_MAX_MIB beyond the start
-          in two samples in a row: production always wins,
+        - another workload wants the GPU: the durable GPU lease gets a holder or a waiter, a DRM
+          client appears that was not there at the start, or the driver's counters exceed the
+          job's own use by more than FOREIGN_MAX_MIB beyond the start in two samples in a row:
+          production always wins,
         - the clock passes UNTIL (epoch seconds: the end of the art session window),
         - anything needed for these checks cannot be read (fail closed).
-      After a stop it keeps the lease, and keeps killing the step units, until the dispatcher
-      sends SIGTERM or exits. It gives the lease back only when the dispatcher has written
-      STOPFILE.done (no step can start any more), and after killing the step units until the job
-      slice is empty and the job holds no GPU client (at most DRAIN_S seconds). If that cannot be
-      shown the lease stays, and the gateway reclaims it once the heartbeat is stale.
+
+      Exclusion with the lease's holders does not depend on this guard: each GPU step holds
+      flock(LOCK_SH) on the lease directory's gpu.flock for its whole life (gpu-gate.py), and a
+      lease holder takes LOCK_EX on it before its job runs (gpu-lease.ts). The kernel drops a lock
+      when its holder exits, however it dies or stalls. The guard only makes production wait less.
 
 Settings come from the environment (the dispatcher passes them from render.conf):
   JOB_SLICE        cgroup path of the job slice, e.g. /m5jobs.slice/m5jobs-krrender.slice
@@ -42,20 +40,18 @@ Settings come from the environment (the dispatcher passes them from render.conf)
   IDLE_MAX_MIB     the driver counters' ceiling for a free GPU (default 2048)
   POLL_MS          watch interval (default 250); a full scan of every process runs every 2 s
   LEASE_DIR        the gateway's durable GPU lease directory (gpu-lease.ts); required
-  DRAIN_S          how long to wait for the job's GPU clients to go before giving up (default 15)
+  DRAIN_S          how long to kill the job's step units after a stop (default 15)
   PROC, SYS, CGROOT, SYSTEMCTL   test hooks (default /proc, /sys, /sys/fs/cgroup, systemctl)
 
 Content-blind: reasons name sizes and counts only, never process names or command lines.
 """
-import json
+import fcntl
 import os
 import re
 import signal
-import socket
 import subprocess
 import sys
 import time
-import uuid
 
 MIB = 1 << 20
 PROC = os.environ.get("PROC", "/proc")
@@ -207,7 +203,7 @@ def lease_busy():
     """The durable GPU lease's state: a reason when someone holds or waits for it, else None.
 
     Any holder directory or ticket counts, also a stale one (the gateway reclaims those itself):
-    krutrok takes the lease only when it is idle, so it never competes with a reserved GPU.
+    a krutrok GPU job runs only while nobody holds or waits for the lease.
     """
     lease_dir = os.environ.get("LEASE_DIR", "")
     if not lease_dir.startswith("/"):
@@ -216,7 +212,7 @@ def lease_busy():
         names = os.listdir(lease_dir)
     except OSError as e:
         raise Unknown(f"cannot read the GPU lease ({e.strerror})") from None
-    if ".holder" in names or any(n.startswith(".holder.reclaim-") for n in names):
+    if ".holder" in names:
         return "the GPU lease is held"
     if any(n.endswith(".json") for n in names):
         return "a workload is waiting for the GPU lease"
@@ -274,104 +270,8 @@ class Terminated(Exception):
     pass
 
 
-class Lease:
-    """The gateway's durable GPU lease (gpu-lease.ts), held for the job's GPU steps.
-
-    Taken the way gpu-lease.ts takes it: an atomic mkdir of `.holder` plus a heartbeated
-    `owner.json`, both handed to the lease directory's owner so the gateway can reclaim them if
-    this guard dies (its stale-lock rule). krutrok writes no ticket and never waits: it takes the
-    lease only when nobody holds or waits for it, and a waiter's ticket preempts the job. The
-    lease is released only after the job's GPU clients are gone, so a waiter can never start GPU
-    work next to a render step.
-    """
-
-    def __init__(self, fence):
-        self.fence = fence
-        self.dir = os.environ.get("LEASE_DIR", "")
-        self.id = str(uuid.uuid4())
-        self.held = False
-        self.beat = 0.0
-
-    def take(self):
-        if lease_busy():
-            return False
-        holder = os.path.join(self.dir, ".holder")
-        try:
-            os.mkdir(holder, 0o755)
-        except FileExistsError:
-            return False
-        except OSError as e:
-            raise Unknown(f"cannot take the GPU lease ({e.strerror})") from None
-        self.held = True
-        st = os.stat(self.dir)
-        # World-readable, not writable (the dispatcher's umask is 027): the GPU gate reads the
-        # marker as the job user through a read-only bind; the lease directory's owner reclaims it.
-        os.chmod(holder, 0o755)
-        os.chown(holder, st.st_uid, st.st_gid)
-        self.heartbeat(force=True)
-        # A waiter that arrived between the check and the mkdir is still first: give way.
-        if any(n.endswith(".json") for n in os.listdir(self.dir)):
-            self.release()
-            return False
-        return True
-
-    def heartbeat(self, force=False):
-        if not force and time.monotonic() - self.beat < 1:
-            return
-        holder = os.path.join(self.dir, ".holder")
-        if not force:
-            try:
-                owner = json.loads(read_text(os.path.join(holder, "owner.json")))
-            except (OSError, ValueError):
-                owner = None
-            if not isinstance(owner, dict) or owner.get("id") != self.id:
-                self.held = False  # reclaimed by the gateway: the GPU is no longer ours
-                raise LeaseLost()
-        st = os.stat(self.dir)
-        # Staged in the lease directory, not in `.holder`: a temp file left by a guard killed
-        # mid-write must never make `.holder` non-empty (release and the gateway's stale-lock
-        # recovery remove it with rmdir), and the gateway scavenges stale *.tmp files there.
-        tmp = os.path.join(self.dir, f"krutrok-owner.{uuid.uuid4()}.tmp")
-        with open(tmp, "w") as f:
-            # The fence: the gateway (gpu-lease.ts, INFER-633) reclaims this lock as stale only
-            # once the job slice holds no process, so a stalled or killed guard never hands the
-            # GPU to a waiter while a render step can still use it.
-            json.dump({"id": self.id, "heartbeatAt": int(time.time() * 1000), "pid": os.getpid(),
-                       "host": socket.gethostname(), "fence": {"cgroup": self.fence}}, f)
-        try:
-            os.chmod(tmp, 0o644)
-            os.chown(tmp, st.st_uid, st.st_gid)
-            os.replace(tmp, os.path.join(holder, "owner.json"))
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-        self.beat = time.monotonic()
-
-    def release(self):
-        if not self.held:
-            return
-        holder = os.path.join(self.dir, ".holder")
-        try:
-            owner = json.loads(read_text(os.path.join(holder, "owner.json")))
-            if isinstance(owner, dict) and owner.get("id") == self.id:
-                os.unlink(os.path.join(holder, "owner.json"))
-                os.rmdir(holder)
-        except (OSError, ValueError):
-            pass  # already reclaimed, or not ours any more
-        self.held = False
-
-
-class LeaseLost(Exception):
-    pass
-
-
 def drain(pdev, job_slice, pattern, seconds):
-    """True once the job slice holds no process at all and the job no GPU client (killing its step
-    units meanwhile). An empty slice, not only the absence of DRM clients: a step that is still
-    starting, or has not opened the render node yet, keeps the lease."""
+    """Kill the job's step units until the job slice holds no process and the job no GPU client."""
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         try:
@@ -385,36 +285,6 @@ def drain(pdev, job_slice, pattern, seconds):
     return False
 
 
-def hold_until_dispatcher_done(lease, pattern, poll):
-    """After a stop: keep the lease (heartbeated) and keep killing the step units until the
-    dispatcher sends SIGTERM (gpu_end: no GPU step can start any more, and none is in flight) or
-    is gone. Releasing earlier would let a lease waiter start GPU work while the dispatcher is
-    still submitting a step it decided on before it saw the stop file. The finally block in
-    watch() then drains and releases."""
-    parent = os.getppid()
-    while lease.held and os.getppid() == parent:
-        try:
-            lease.heartbeat()
-        except (LeaseLost, OSError):
-            return
-        subprocess.run([SYSTEMCTL, "kill", "--signal=SIGKILL", pattern],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=20)
-        time.sleep(poll)
-
-
-def fence_until_empty(lease, pdev, job_slice, pattern, poll):
-    while True:
-        try:
-            if not slice_pids(job_slice) and not job_clients(pdev, job_slice):
-                return
-            lease.heartbeat()
-        except (LeaseLost, Unknown, OSError):
-            return
-        subprocess.run([SYSTEMCTL, "kill", "--signal=SIGKILL", pattern],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=20)
-        time.sleep(poll)
-
-
 def watch(pdev, job_slice, stopfile, until, pattern):
     job_max = env_int("JOB_MAX_MIB", 8192, 1, 1 << 20) * MIB
     foreign_max = env_int("FOREIGN_MAX_MIB", 256, 0, 1 << 20) * MIB
@@ -425,30 +295,29 @@ def watch(pdev, job_slice, stopfile, until, pattern):
     def terminated(*_):
         raise Terminated()
     signal.signal(signal.SIGTERM, terminated)
-    lease = Lease(job_slice)
+    # Liveness the GPU gate can test with the kernel: the guard holds this lock exclusively for its
+    # whole life; a gate that can take it shared knows the guard is gone and starts nothing.
+    alive = open(stopfile + ".lock", "w")
+    os.fchmod(alive.fileno(), 0o644)  # the gate opens it read-only as the job user
+    fcntl.flock(alive, fcntl.LOCK_EX)
     reason = None
     try:
         try:
-            if not lease.take():
-                return stop(stopfile, pattern, "stopped: production needs the GPU")  # lease not ours
+            busy = lease_busy()
             _, start_foreign = scan_all(pdev, job_slice)
             # Whatever the driver counts beyond the job at the start (kernel buffers, idle clients):
             # growth past this baseline that the job's own clients do not explain is someone else.
             baseline = driver_used(pdev) - sum(job_clients(pdev, job_slice).values())
         except Unknown as e:
-            stop(stopfile, pattern, f"stopped: the GPU guard could not check the GPU ({e})")
-            hold_until_dispatcher_done(lease, pattern, poll)
-            return 3
+            return stop(stopfile, pattern, f"stopped: the GPU guard could not check the GPU ({e})")
         # The dispatcher's `free` check came a moment earlier: production that started in between
         # must not become part of the baseline. The same limits as `free`, from the guard's reading.
-        if sum(start_foreign.values()) > foreign_max or baseline > idle_max:
-            stop(stopfile, pattern, "stopped: production needs the GPU")
-            hold_until_dispatcher_done(lease, pattern, poll)
-            return 3
+        if busy or sum(start_foreign.values()) > foreign_max or baseline > idle_max:
+            return stop(stopfile, pattern, "stopped: production needs the GPU")
         # Only now may the dispatcher start GPU units (it waits for this file, and fails closed
         # without it).
         with open(stopfile + ".ready", "w") as f:
-            f.write(f"ready {lease.id}\n")
+            f.write("ready\n")
         last_full = time.monotonic()
         suspect = False
         while reason is None:
@@ -456,9 +325,10 @@ def watch(pdev, job_slice, stopfile, until, pattern):
                 reason = "stopped: the art session window ended"
                 break
             try:
-                lease.heartbeat()
-                if any(n.endswith(".json") for n in os.listdir(lease.dir)):
-                    reason = "stopped: production needs the GPU"  # a lease waiter preempts
+                # A lease holder or waiter (maintenance, `gpu run`): production wins. The holder
+                # itself waits for the kernel lock, which our steps hold until they are gone.
+                if lease_busy():
+                    reason = "stopped: production needs the GPU"
                     break
                 # The driver first, then the job's own clients: an allocation by the job in between
                 # then lowers the difference instead of looking like someone else's.
@@ -482,32 +352,18 @@ def watch(pdev, job_slice, stopfile, until, pattern):
                         reason = "stopped: production needs the GPU"
                         break
                     last_full = time.monotonic()
-            except LeaseLost:
-                reason = "stopped: production needs the GPU"
             except (Unknown, OSError) as e:
                 reason = f"stopped: the GPU guard could not check the GPU ({getattr(e, 'strerror', None) or e})"
             if reason is None:
                 time.sleep(poll)
-        write_stop(stopfile, pattern, reason)
-        hold_until_dispatcher_done(lease, pattern, poll)
-        return 3
+        return stop(stopfile, pattern, reason)
     except Terminated:
         return 3 if STOPPED else 0  # the dispatcher is done with the GPU steps
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        # Give the GPU back only once no step of the job can still use it: the dispatcher has
-        # acknowledged that it launches nothing more (STOPFILE.done; a SIGTERM alone may come from
-        # systemd stopping the whole service while a launch is in flight), the job slice is empty
-        # and the job holds no GPU client. Otherwise the lease stays, and the gateway reclaims it
-        # once the heartbeat is stale.
-        if lease.held and os.path.isfile(stopfile + ".done"):
-            if drain(pdev, job_slice, pattern, drain_s):
-                lease.release()
-        elif lease.held:
-            # No acknowledgement (systemd stopping the whole service, or the dispatcher died): keep
-            # the lease fresh and keep killing until the job slice is empty, then leave the lock to
-            # go stale. GPU steps are bound to the dispatcher service, so systemd stops them too.
-            fence_until_empty(lease, pdev, job_slice, pattern, poll)
+        if STOPPED:
+            drain(pdev, job_slice, pattern, drain_s)
+        alive.close()
 
 
 def main(argv):

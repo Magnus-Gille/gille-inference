@@ -4,31 +4,28 @@ run as the job user inside the unchanged sandbox, before any job code; then it e
 
   gpu-gate.py COMMAND [ARG...]
 
-It checks, from read-only binds the dispatcher gives GPU units, that the step may still use the
-GPU, and exits 75 without running COMMAND otherwise:
+Through read-only binds the dispatcher gives GPU units, it exits 75 without running COMMAND
+unless all of these hold:
 
-  - /run/krutrok-gpu/holder/owner.json (the gateway's durable GPU lease lock, `.holder`) names
-    the guard's lease (KRUTROK_GPU_LEASE_ID) with a heartbeat under 3 s old (the guard beats each second). If the lock was
-    reclaimed or replaced, the bind shows the removed directory and the file is gone;
-  - /run/krutrok-gpu/window/gpu-window is the window that admitted the job (KRUTROK_GPU_WINDOW:
-    "UNTIL:TOKEN") and has not ended;
+  - it gets flock(LOCK_SH) on the lease directory's gpu.flock without waiting. A lease holder
+    (gpu-lease.ts) takes LOCK_EX on it before its job runs, so this fails while one runs. The lock
+    stays open across exec, inherited by every process of the step: a lease holder cannot get
+    LOCK_EX until the last of them has exited, however the guard or dispatcher fares. The kernel
+    keeps the two apart; no heartbeat or timestamp is involved;
+  - the guard is alive: its lock (KRUTROK_GPU_GUARD_LOCK, held LOCK_EX by the guard for its whole
+    life) cannot be taken;
+  - the window that admitted the job (KRUTROK_GPU_WINDOW: "UNTIL:TOKEN") is still the open one;
   - the guard has not stopped the job (no KRUTROK_GPU_STOP file).
-
-Because this runs inside the step's own cgroup, the job slice is not empty from the moment of the
-check: the lock's fence keeps the gateway from reclaiming it afterwards (gpu-lease.ts), and a
-reclaim before the check makes the check fail. There is no gap between a check and the step.
 """
-import json
+import fcntl
 import os
 import re
 import sys
 import time
 
-# Where the dispatcher binds the lock directory and the window directory (KRUTROK_GPU_GATE_ROOT,
-# set by the dispatcher in the unit's environment; the default is what it uses on the M5).
+# Where the dispatcher binds the kernel lock file and the window directory (set by the dispatcher
+# in the unit's environment; the default is what it uses on the M5).
 ROOT = os.environ.get("KRUTROK_GPU_GATE_ROOT", "/run/krutrok-gpu")
-HOLDER = f"{ROOT}/holder/owner.json"
-WINDOW = f"{ROOT}/window/gpu-window"
 
 
 def refuse(why):
@@ -39,26 +36,30 @@ def refuse(why):
 def main(argv):
     if len(argv) < 2:
         refuse("no command")
-    lease_id = os.environ.get("KRUTROK_GPU_LEASE_ID", "")
     window = os.environ.get("KRUTROK_GPU_WINDOW", "")
     stop = os.environ.get("KRUTROK_GPU_STOP", "")
+    guard_lock = os.environ.get("KRUTROK_GPU_GUARD_LOCK", "")
     m = re.fullmatch(r"([0-9]{1,12}):([0-9a-f]{32})", window)
-    if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", lease_id) or not m or not stop.startswith("/"):
+    if not m or not stop.startswith("/") or not guard_lock.startswith("/"):
         refuse("the GPU settings are missing")
     try:
-        with open(HOLDER, encoding="utf-8") as f:
-            owner = json.load(f)
-    except (OSError, ValueError):
-        refuse("the GPU lease is no longer held")
-    if not isinstance(owner, dict):
-        refuse("the GPU lease is no longer held")
-    beat = owner.get("heartbeatAt")
-    # The guard heartbeats every second: a marker older than 3 s means it stalled or died, and the
-    # step would run unsupervised.
-    if owner.get("id") != lease_id or not isinstance(beat, int) or not -1000 <= time.time() * 1000 - beat < 3_000:
-        refuse("the GPU lease is no longer the guard's, or the guard has stalled")
+        lock = os.open(f"{ROOT}/gpu.flock", os.O_RDONLY | os.O_CLOEXEC)
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError:
+        refuse("the GPU lease is held by production")
     try:
-        with open(WINDOW, encoding="utf-8") as f:
+        g = os.open(guard_lock, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        refuse("the GPU guard is not running")
+    try:
+        fcntl.flock(g, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        refuse("the GPU guard is not running")
+    except OSError:
+        pass  # the guard holds its lock: it is alive
+    finally:
+        os.close(g)
+    try:
+        with open(f"{ROOT}/window/gpu-window", encoding="utf-8") as f:
             body = f.read(4096)
     except OSError:
         refuse("the art session window is closed")
@@ -68,6 +69,7 @@ def main(argv):
         refuse("the art session window that admitted the job is closed")
     if os.path.exists(stop):
         refuse("the GPU guard stopped the job")
+    os.set_inheritable(lock, True)  # held by the step and all its processes until the last exits
     os.execv(argv[1], argv[1:])
 
 

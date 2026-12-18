@@ -64,11 +64,11 @@ import { describeQuotaFailure, quotaScopeForPrincipal } from "./quota-error.js";
 import { estimateChatPromptTokens } from "./token-estimate.js";
 import { reserveCreditsAndQuota } from "./credit-quota-reservation.js";
 import { describeCreditBalance } from "./account-balance.js";
-import { accessSync, constants as fsConstants, readFileSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { AdmissionCancelled, AdmissionController, AdmissionRejected, type AdmissionState, type Lane } from "./admission.js";
-import { acquireGpuLease } from "./gpu-lease.js";
+import { acquireGpuLease, gpuLeaseHealth } from "./gpu-lease.js";
 import {
   ExclusiveMaintenanceWindow,
   MaintenanceWindowBusyError,
@@ -204,30 +204,6 @@ import {
   withTraceSpan,
   type GatewayTraceHandle,
 } from "./tracing.js";
-
-/**
- * Content-free facts about this process's durable GPU lease (INFER-633), for the krutrok render
- * installer: `fence` = this build honours lock fences before a stale reclaim (gpu-lease.ts);
- * `dirId` = device:inode of the lease directory as this process resolves it (no path); `writable`
- * = this process (in its own sandbox) can list, create and remove entries there; `owned` = it owns
- * the directory (a fenced holder hands its lock to the directory's owner, who must reclaim it).
- */
-export function gpuLeaseHealth(dir: string): { fence: 1; dirId: string | null; writable: boolean; owned: boolean } {
-  let dirId: string | null = null;
-  let writable = false;
-  let owned = false;
-  try {
-    const st = statSync(dir, { bigint: true });
-    if (st.isDirectory()) dirId = `${st.dev}:${st.ino}`;
-    // The lease protocol lists, creates and removes entries: read, write and search.
-    accessSync(dir, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
-    writable = dirId !== null;
-    owned = typeof process.getuid === "function" && BigInt(process.getuid()) === st.uid;
-  } catch {
-    /* missing or not usable: reported as such */
-  }
-  return { fence: 1, dirId, writable, owned };
-}
 
 
 /**

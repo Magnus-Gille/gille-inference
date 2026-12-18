@@ -35,6 +35,63 @@ import { mkdir, readdir, readFile, writeFile, unlink, rename, rmdir, stat } from
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
+import { spawn } from "node:child_process";
+import { accessSync, constants as fsConstants, statSync } from "node:fs";
+
+/**
+ * INFER-633: the kernel lock shared with krutrok GPU render steps. When this file exists in the
+ * lease directory, a lease holder also takes flock(LOCK_EX) on it before its job runs; every
+ * krutrok GPU step holds flock(LOCK_SH) on it for its whole life (its gate takes it non-blocking
+ * before any job code). The kernel releases a lock when its last holder exits, however it dies, so
+ * exclusion needs no heartbeat: the holder's job never runs while a render process is alive.
+ */
+export const KRUTROK_GPU_FLOCK = "gpu.flock";
+
+/**
+ * Hold flock(LOCK_EX) on `file` through a child `flock` process (Node has no flock), until the
+ * returned release is called or this process exits (the child's stdin closes, so it exits too).
+ */
+async function holdExclusiveFlock(file: string, signal?: AbortSignal): Promise<() => Promise<void>> {
+  const child = spawn("flock", ["-x", file, "-c", "echo locked; exec cat >/dev/null"], { stdio: ["pipe", "pipe", "ignore"] });
+  const exited = new Promise<void>((resolve) => child.once("close", () => resolve()));
+  const release = async () => {
+    child.stdin?.end();
+    child.kill("SIGTERM");
+    await exited;
+  };
+  await new Promise<void>((resolve, reject) => {
+    let out = "";
+    const onAbort = () => { void release(); reject(new DOMException("Aborted", "AbortError")); };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    child.once("error", (e) => { signal?.removeEventListener("abort", onAbort); reject(e); });
+    child.once("close", () => { signal?.removeEventListener("abort", onAbort); reject(new Error("flock exited before taking the GPU lock")); });
+    child.stdout?.on("data", (d: Buffer) => {
+      out += d.toString();
+      if (out.includes("locked\n")) { signal?.removeEventListener("abort", onAbort); resolve(); }
+    });
+  });
+  return release;
+}
+
+/**
+ * Content-free facts about a lease directory for the gateway's /healthz (INFER-633): `flock` =
+ * this build takes the krutrok kernel lock; `dirId` = device:inode as this process resolves the
+ * directory (no path); `writable` = this process (in its own sandbox) can list, create and remove
+ * entries there.
+ */
+export function gpuLeaseHealth(dir: string): { flock: 1; dirId: string | null; writable: boolean } {
+  let dirId: string | null = null;
+  let writable = false;
+  try {
+    const st = statSync(dir, { bigint: true });
+    if (st.isDirectory()) dirId = `${st.dev}:${st.ino}`;
+    accessSync(dir, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
+    writable = dirId !== null;
+  } catch {
+    /* missing or not usable: reported as such */
+  }
+  return { flock: 1, dirId, writable };
+}
 
 /** One waiter's claim on the GPU. Persisted as a JSON file in the lease directory. */
 export interface Ticket {
@@ -79,52 +136,6 @@ interface LockOwner {
   heartbeatAt: number;
   pid: number;
   host: string;
-  /** A fenced holder (INFER-633, krutrok GPU jobs): processes in this cgroup may hold the GPU.
-   *  Its lock is reclaimed as stale only once that cgroup tree holds no process at all. */
-  fence?: { cgroup?: unknown };
-}
-
-/** Only a job-queue slice can fence the lease (a typo or a hostile marker cannot name /system.slice). */
-const FENCE_CGROUP_RE = /^\/m5jobs\.slice(\/[A-Za-z0-9_.@-]+\.slice)+$/;
-
-/**
- * True when the fenced cgroup provably holds no process: every cgroup.procs below it is empty, or
- * the cgroup does not exist in a host hierarchy this process can see (its root and system.slice are
- * there). Anything unreadable, malformed or not visible counts as busy (fail closed).
- */
-async function fenceIsEmpty(cgroupRoot: string, cgroup: unknown): Promise<boolean> {
-  if (typeof cgroup !== "string" || !FENCE_CGROUP_RE.test(cgroup) || cgroup.includes("..")) return false;
-  try {
-    // The host's cgroup v2 hierarchy, not a private namespace's: otherwise a missing slice proves nothing.
-    await stat(join(cgroupRoot, "cgroup.controllers"));
-    if (!(await stat(join(cgroupRoot, "system.slice"))).isDirectory()) return false;
-  } catch {
-    return false;
-  }
-  const walk = async (d: string): Promise<boolean> => {
-    let entries;
-    try {
-      entries = await readdir(d, { withFileTypes: true });
-    } catch (e) {
-      return (e as NodeJS.ErrnoException).code === "ENOENT" && d === cgroupRoot + cgroup;
-    }
-    // Every cgroup v2 directory has cgroup.procs: one without it is not a cgroup we understand.
-    if (!entries.some((ent) => ent.name === "cgroup.procs" && ent.isFile())) return false;
-    for (const ent of entries) {
-      if (ent.name === "cgroup.procs") {
-        try {
-          if ((await readFile(join(d, ent.name), "utf8")).trim() !== "") return false;
-        } catch (e) {
-          // The cgroup removed while we read it is empty; anything else is unknown.
-          if ((e as NodeJS.ErrnoException).code !== "ENOENT") return false;
-        }
-      } else if (ent.isDirectory() && !(await walk(join(d, ent.name)))) {
-        return false;
-      }
-    }
-    return true;
-  };
-  return walk(cgroupRoot + cgroup);
 }
 
 /**
@@ -205,8 +216,6 @@ export interface AcquireOptions {
   onLeaseLost?: () => void;
   /** Injectable clock (tests). Defaults to Date.now. */
   now?: () => number;
-  /** cgroup v2 mount (tests). Defaults to /sys/fs/cgroup. */
-  cgroupRoot?: string;
 }
 
 export interface GpuLease {
@@ -311,91 +320,14 @@ async function removeLock(dir: string): Promise<void> {
  *                      TOCTOU a racing double-head would otherwise hit.
  * Returns true if it removed a stale lock (caller should retry the mkdir).
  */
-const TOMB_PREFIX = ".holder.reclaim-";
-
-/**
- * Reclaim a stale FENCED lock (INFER-633) without a gap between what was observed and the removal.
- * The lock is first renamed atomically to a tombstone: from then on the holder's heartbeat cannot
- * land (it writes `.holder/owner.json` by path) and a krutrok GPU step's gate, which needs a
- * heartbeat under a few seconds old, cannot pass on the tombstone's frozen one. Only then are the
- * heartbeat (unchanged, still stale) and the fence (cgroup empty) checked again: a step admitted
- * before the rename is in the cgroup by now. If either check fails the lock is put back (only if
- * nobody took `.holder` meanwhile); a tombstone left behind is honoured by acquirers until it is
- * provably dead.
- */
-async function reclaimFencedLock(dir: string, seen: LockOwner, now: number, staleMs: number, cgroupRoot: string): Promise<boolean> {
-  const tomb = join(dir, TOMB_PREFIX + randomUUID());
-  try {
-    await rename(join(dir, LOCK_DIR), tomb);
-  } catch {
-    return false;
-  }
-  if (await tombIsDead(tomb, now, staleMs, cgroupRoot, seen)) {
-    await removeDir(tomb);
-    return true;
-  }
-  try {
-    await stat(join(dir, LOCK_DIR));
-  } catch {
-    try {
-      await rename(tomb, join(dir, LOCK_DIR));
-    } catch {
-      /* left as a tombstone: acquirers treat it as held until it is dead */
-    }
-  }
-  return false;
-}
-
-/** A tombstone whose holder is provably gone: heartbeat (still) stale and fence empty. */
-async function tombIsDead(tomb: string, now: number, staleMs: number, cgroupRoot: string, seen?: LockOwner): Promise<boolean> {
-  let o: LockOwner | null = null;
-  try {
-    o = JSON.parse(await readFile(join(tomb, LOCK_OWNER), "utf8")) as LockOwner;
-  } catch {
-    return false;
-  }
-  if (!o || typeof o.id !== "string" || !Number.isFinite(o.heartbeatAt) || now - o.heartbeatAt <= staleMs) return false;
-  if (seen && (o.id !== seen.id || o.heartbeatAt !== seen.heartbeatAt)) return false;
-  return o.fence === undefined || (await fenceIsEmpty(cgroupRoot, o.fence?.cgroup));
-}
-
-async function removeDir(d: string): Promise<void> {
-  try {
-    for (const n of await readdir(d)) await unlink(join(d, n)).catch(() => undefined);
-    await rmdir(d);
-  } catch {
-    /* gone, or someone else's */
-  }
-}
-
-/** True while a reclaim tombstone that is not provably dead exists (its holder may still run). */
-async function liveTombstone(dir: string, now: number, staleMs: number, cgroupRoot: string): Promise<boolean> {
-  let names: string[];
-  try {
-    names = await readdir(dir);
-  } catch {
-    return true;
-  }
-  let live = false;
-  for (const n of names) {
-    if (!n.startsWith(TOMB_PREFIX)) continue;
-    if (await tombIsDead(join(dir, n), now, staleMs, cgroupRoot)) await removeDir(join(dir, n));
-    else live = true;
-  }
-  return live;
-}
-
-async function reclaimStaleLock(dir: string, now: number, staleMs: number, lockGraceMs: number, cgroupRoot: string): Promise<boolean> {
+async function reclaimStaleLock(dir: string, now: number, staleMs: number, lockGraceMs: number): Promise<boolean> {
   const owner = await readLockOwner(dir);
   if (owner !== null) {
-    // A fenced holder's stale heartbeat proves nothing about its GPU work: reclaim only once its
-    // cgroup is empty (INFER-633). An unfenced holder keeps the plain heartbeat rule.
-    if (now - owner.heartbeatAt <= staleMs) return false;
-    if (owner.fence === undefined) {
+    if (now - owner.heartbeatAt > staleMs) {
       await removeLock(dir);
       return true;
     }
-    return reclaimFencedLock(dir, owner, now, staleMs, cgroupRoot);
+    return false;
   }
   // No owner marker — either a holder that just won the mkdir (marker lands within heartbeatMs) or a
   // process that crashed between mkdir and its first owner write. Reclaim only once the lock dir is
@@ -486,6 +418,7 @@ export async function acquireGpuLease(opts: AcquireOptions): Promise<GpuLease> {
 
   let released = false;
   let holding = false;
+  let releaseFlock: (() => Promise<void>) | null = null;
   const writeOwner = () =>
     atomicWriteJson(join(dir, LOCK_DIR), LOCK_OWNER, {
       id,
@@ -527,6 +460,7 @@ export async function acquireGpuLease(opts: AcquireOptions): Promise<GpuLease> {
     clearInterval(heartbeat);
     // Drain any in-flight heartbeat write before removing files, so nothing re-creates them after.
     await writeChain.catch(() => undefined);
+    if (releaseFlock) await releaseFlock().catch(() => undefined);
     if (holding) await removeLock(dir);
     try {
       await unlink(join(dir, ticketName));
@@ -551,18 +485,22 @@ export async function acquireGpuLease(opts: AcquireOptions): Promise<GpuLease> {
           won = true;
         } catch {
           // Someone holds it. If their lock is stale (crashed), reclaim and retry next poll.
-          await reclaimStaleLock(dir, now(), staleMs, lockGraceMs, opts.cgroupRoot ?? "/sys/fs/cgroup");
-        }
-        // A reclaim tombstone that may still hold GPU work (INFER-633) keeps the GPU taken.
-        if (won && (await liveTombstone(dir, now(), staleMs, opts.cgroupRoot ?? "/sys/fs/cgroup"))) {
-          await removeLock(dir);
-          won = false;
+          await reclaimStaleLock(dir, now(), staleMs, lockGraceMs);
         }
         if (won) {
           // We own the directory the instant mkdir returns — mark held NOW so cleanup always tears
           // it down (even if the owner-marker write below fails, which must NOT orphan the lock).
           holding = true;
           await serialize(writeOwner).catch(() => undefined); // best-effort; the heartbeat backfills it
+          // INFER-633: krutrok GPU steps hold the kernel lock shared; wait (heartbeating) until the
+          // last one is gone. Their guard sees `.holder` and stops them within a second.
+          let flockFile = true;
+          try {
+            await stat(join(dir, KRUTROK_GPU_FLOCK));
+          } catch {
+            flockFile = false;
+          }
+          if (flockFile) releaseFlock = await holdExclusiveFlock(join(dir, KRUTROK_GPU_FLOCK), opts.signal);
           return { ticket, release: cleanup };
         }
       }
