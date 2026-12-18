@@ -113,6 +113,49 @@ describe("acquireGpuLease — FIFO ordering & lifecycle", () => {
     await b.release();
   });
 
+  // INFER-633: a krutrok GPU job holds the lease with a fence (its job slice). Its lock is never
+  // reclaimed as stale while that cgroup holds a process, whatever the heartbeat's age.
+  it("does not reclaim a stale fenced lock while its cgroup holds a process, and does once it is empty", { timeout: 20_000 }, async () => {
+    const cg = await mkdtemp(join(tmpdir(), "gpu-lease-cg-"));
+    const slice = "/m5jobs.slice/m5jobs-krrender.slice";
+    try {
+      await mkdir(join(cg, slice, "krutrok-render-x-s1.service"), { recursive: true });
+      await writeFile(join(cg, slice, "cgroup.procs"), "");
+      await writeFile(join(cg, slice, "krutrok-render-x-s1.service", "cgroup.procs"), "4242\n");
+      await mkdir(join(dir, ".holder"));
+      await writeFile(join(dir, ".holder", "owner.json"), JSON.stringify({ id: "krutrok", heartbeatAt: 1, pid: 1, host: "m5", fence: { cgroup: slice } }));
+      let acquired = false;
+      const p = acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5, staleMs: 3_000, cgroupRoot: cg }).then((l) => { acquired = true; return l; });
+      await new Promise((r) => setTimeout(r, 300));
+      expect(acquired).toBe(false); // the step still runs: the GPU is not free, however old the heartbeat
+      await writeFile(join(cg, slice, "krutrok-render-x-s1.service", "cgroup.procs"), "");
+      const lease = await p;
+      expect(acquired).toBe(true);
+      await lease.release();
+    } finally {
+      await rm(cg, { recursive: true, force: true });
+    }
+  });
+
+  it("treats a fence outside the job queue's slices, or an unreadable one, as busy", { timeout: 20_000 }, async () => {
+    const cg = await mkdtemp(join(tmpdir(), "gpu-lease-cg-"));
+    try {
+      await mkdir(join(dir, ".holder"));
+      await writeFile(join(dir, ".holder", "owner.json"), JSON.stringify({ id: "x", heartbeatAt: 1, pid: 1, host: "m5", fence: { cgroup: "/system.slice" } }));
+      const ac = new AbortController();
+      const p = acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5, staleMs: 3_000, cgroupRoot: cg, signal: ac.signal });
+      await new Promise((r) => setTimeout(r, 200));
+      ac.abort();
+      await expect(p).rejects.toThrow();
+      // A missing fenced slice is empty by definition: the lock is reclaimed.
+      await writeFile(join(dir, ".holder", "owner.json"), JSON.stringify({ id: "x", heartbeatAt: 1, pid: 1, host: "m5", fence: { cgroup: "/m5jobs.slice/m5jobs-krrender.slice" } }));
+      const lease = await acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5, staleMs: 3_000, cgroupRoot: cg });
+      await lease.release();
+    } finally {
+      await rm(cg, { recursive: true, force: true });
+    }
+  });
+
   it("reclaims a stale ticket left by a dead session and proceeds", { timeout: 20_000 }, async () => {
     // Hand-write a ticket whose heartbeat is ancient → the new acquirer must reclaim it. The id
     // must be UUID-shaped (readTickets rejects malformed ids so they can't steer a delete path).

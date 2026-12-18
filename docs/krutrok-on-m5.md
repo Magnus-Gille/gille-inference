@@ -461,9 +461,10 @@ no GPU client and the job slice holds no process at all (at most 15 s), and only
 the lease, and only after the dispatcher has acknowledged that it launches nothing more (it waits
 for a launch in progress to end and stops the slice first; a SIGTERM alone, as systemd sends when
 it stops the service, never releases it; the guard then keeps the lease fresh until the slice is
-empty and leaves the lock to go stale). GPU step units are also `BindsTo=` the dispatcher service:
-if it stops or dies, systemd stops them, including a start still in flight, so no GPU step outlives
-the guard that heartbeats the lease, so a waiter never starts GPU work
+empty and leaves the lock to go stale). The lock carries a **fence**: its `owner.json` names the
+job slice, and the gateway (`gpu-lease.ts`) reclaims a fenced lock as stale only once that cgroup
+tree holds no process at all (an unreadable or foreign fence counts as busy). So a stalled or killed
+guard never hands the GPU to a waiter while a render step can still use it, so a waiter never starts GPU work
 next to a render step. If that cannot be shown the lease stays held, and the gateway reclaims it
 once the heartbeat is stale (30 s). The job then ends `failed` with the reason (for example `stopped: production needs the GPU`). The
 guard is a soft limit (polling); the hard bound is that the GPU is free of production when a job
@@ -488,13 +489,12 @@ guard stops the running GPU job.
 
 1. `sudo GPU=probe bash deploy/krutrok-render/install.sh install` from the merge commit's plain
    checkout (add `GPU_LEASE_DIR=<the gateway's HOMESERVER_GPU_LEASE_DIR>` if it is not
-   `/var/lib/gille-inference/gateway/data/gpu-leases`). Install and verify compare it with the
-   running gateway's effective lease directory, resolved as the gateway does (its process
-   environment, else the first entry in its working directory's `.env`, else `./data/gpu-leases`
-   there), and refuse a mismatch or a stopped gateway. The directory must lie outside `/home`
-   (the dispatcher runs with `ProtectHome=yes`): if the gateway uses its default lease directory in
-   the checkout, first give it an absolute `HOMESERVER_GPU_LEASE_DIR` (for example under
-   `/var/lib/gille-inference/gateway/`) in its environment, as a separate gateway change.
+   `/var/lib/gille-inference/gateway/data/gpu-leases`). It must be an explicit directory below
+   `/var/lib` without symlinks, and exactly the `HOMESERVER_GPU_LEASE_DIR` in the running gateway's
+   process environment (systemd `Environment=`/`EnvironmentFile=`; a value only in the checkout's
+   `.env`, or the relative default, is refused because it cannot be checked against the live
+   process). The running gateway must include the lease fence (this PR); install checks both.
+   Every other lease client (`gpu run`, maintenance windows) must run code with the fence too.
    Prerequisites: `mesa-vulkan-drivers` (RADV), the render node owned by group `render`.
 2. Test window: open a window, unload the models through the gateway, then
    `sudo bash deploy/krutrok-render/install.sh gpu-probe`. It asks the dispatcher service for the

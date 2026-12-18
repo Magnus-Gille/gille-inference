@@ -79,6 +79,41 @@ interface LockOwner {
   heartbeatAt: number;
   pid: number;
   host: string;
+  /** A fenced holder (INFER-633, krutrok GPU jobs): processes in this cgroup may hold the GPU.
+   *  Its lock is reclaimed as stale only once that cgroup tree holds no process at all. */
+  fence?: { cgroup?: unknown };
+}
+
+/** Only a job-queue slice can fence the lease (a typo or a hostile marker cannot name /system.slice). */
+const FENCE_CGROUP_RE = /^\/m5jobs\.slice(\/[A-Za-z0-9_.@-]+\.slice)+$/;
+
+/**
+ * True when the fenced cgroup provably holds no process: every cgroup.procs below it is empty, or
+ * the cgroup does not exist. Anything unreadable or malformed counts as busy (fail closed).
+ */
+async function fenceIsEmpty(cgroupRoot: string, cgroup: unknown): Promise<boolean> {
+  if (typeof cgroup !== "string" || !FENCE_CGROUP_RE.test(cgroup) || cgroup.includes("..")) return false;
+  const walk = async (d: string): Promise<boolean> => {
+    let entries;
+    try {
+      entries = await readdir(d, { withFileTypes: true });
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code === "ENOENT" && d === cgroupRoot + cgroup;
+    }
+    for (const ent of entries) {
+      if (ent.name === "cgroup.procs" && ent.isFile()) {
+        try {
+          if ((await readFile(join(d, ent.name), "utf8")).trim() !== "") return false;
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== "ENOENT") return false;
+        }
+      } else if (ent.isDirectory() && !(await walk(join(d, ent.name)))) {
+        return false;
+      }
+    }
+    return true;
+  };
+  return walk(cgroupRoot + cgroup);
 }
 
 /**
@@ -159,6 +194,8 @@ export interface AcquireOptions {
   onLeaseLost?: () => void;
   /** Injectable clock (tests). Defaults to Date.now. */
   now?: () => number;
+  /** cgroup v2 mount (tests). Defaults to /sys/fs/cgroup. */
+  cgroupRoot?: string;
 }
 
 export interface GpuLease {
@@ -263,10 +300,12 @@ async function removeLock(dir: string): Promise<void> {
  *                      TOCTOU a racing double-head would otherwise hit.
  * Returns true if it removed a stale lock (caller should retry the mkdir).
  */
-async function reclaimStaleLock(dir: string, now: number, staleMs: number, lockGraceMs: number): Promise<boolean> {
+async function reclaimStaleLock(dir: string, now: number, staleMs: number, lockGraceMs: number, cgroupRoot: string): Promise<boolean> {
   const owner = await readLockOwner(dir);
   if (owner !== null) {
-    if (now - owner.heartbeatAt > staleMs) {
+    // A fenced holder's stale heartbeat proves nothing about its GPU work: reclaim only once its
+    // cgroup is empty (INFER-633). An unfenced holder keeps the plain heartbeat rule.
+    if (now - owner.heartbeatAt > staleMs && (owner.fence === undefined || (await fenceIsEmpty(cgroupRoot, owner.fence?.cgroup)))) {
       await removeLock(dir);
       return true;
     }
@@ -426,7 +465,7 @@ export async function acquireGpuLease(opts: AcquireOptions): Promise<GpuLease> {
           won = true;
         } catch {
           // Someone holds it. If their lock is stale (crashed), reclaim and retry next poll.
-          await reclaimStaleLock(dir, now(), staleMs, lockGraceMs);
+          await reclaimStaleLock(dir, now(), staleMs, lockGraceMs, opts.cgroupRoot ?? "/sys/fs/cgroup");
         }
         if (won) {
           // We own the directory the instant mkdir returns — mark held NOW so cleanup always tears

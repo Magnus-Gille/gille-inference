@@ -833,8 +833,6 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       const all = units().filter((u) => u.includes("User=krutrok-job"));
       expect(gpuProps(all.find((u) => u[0].endsWith("-s1"))!)).toEqual([`BindPaths=${NODE}`, `DeviceAllow=${NODE} rw`, "SupplementaryGroups=render"]);
       for (const u of all.filter((x) => !x[0].endsWith("-s1"))) expect(gpuProps(u), u[0]).toEqual([]);
-      // A GPU step lives only while the dispatcher service (and its guard) is active.
-      expect(all.find((u) => u[0].endsWith("-s1"))).toEqual(expect.arrayContaining(["BindsTo=krutrok-render-dispatch.service", "After=krutrok-render-dispatch.service"]));
       // The GPU unit keeps the whole sandbox.
       for (const p of ["PrivateDevices=yes", "DevicePolicy=closed", "PrivateNetwork=yes", "IPAddressDeny=any", "NoNewPrivileges=yes"]) {
         expect(all.find((u) => u[0].endsWith("-s1"))).toContain(p);
@@ -1107,6 +1105,8 @@ kill -TERM $g 2>/dev/null; wait $g`, "guard", ...args], {
         }
         const owner = JSON.parse(readFileSync(join(lease, ".holder/owner.json"), "utf8"));
         expect(owner).toMatchObject({ id: expect.any(String), heartbeatAt: expect.any(Number), pid: p.pid, host: expect.any(String) });
+        // The fence the gateway honours before any stale reclaim (gpu-lease.ts).
+        expect(owner.fence).toEqual({ cgroup: "/m5jobs.slice/m5jobs-krrender.slice" });
         await new Promise((ok) => setTimeout(ok, 1500));
         expect(JSON.parse(readFileSync(join(lease, ".holder/owner.json"), "utf8")).heartbeatAt).toBeGreaterThan(owner.heartbeatAt);
         // Heartbeats are staged outside `.holder`, so a guard killed mid-write never leaves it non-empty.

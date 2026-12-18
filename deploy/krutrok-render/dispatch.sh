@@ -394,11 +394,7 @@ gpu_start() {  # give the next job units the render node, under the GPU guard; f
   fi
   gpu_live=1
   # Only the render node: no card* (display), no /dev/kfd (ROCm compute). The group opens it.
-  # BindsTo: a GPU step lives only while the dispatcher service (and so its guard, which heartbeats
-  # the GPU lease) is active. If the service stops or dies, systemd stops the step too, also one
-  # whose start was still in flight, before the gateway can reclaim the lease as stale.
-  GPU_PROPS=(-p "BindPaths=$GPU_NODE" -p "DeviceAllow=$GPU_NODE rw" -p SupplementaryGroups=render
-             -p BindsTo=krutrok-render-dispatch.service -p After=krutrok-render-dispatch.service)
+  GPU_PROPS=(-p "BindPaths=$GPU_NODE" -p "DeviceAllow=$GPU_NODE rw" -p SupplementaryGroups=render)
 }
 quiesce() {  # no unit of ours runs or is still being started: the launcher has ended, the slice stopped
   # The launcher of a running phase (systemd-run --wait) ends once its unit is stopped; until it
@@ -672,9 +668,10 @@ gpu_probe() {  # INFER-633: the job sandbox plus the render node, in an open win
   lease_id=""
   if [ "$(jget ok <<<"$out")" = True ]; then lease_id=$(jget id <<<"$out"); fi
   [[ $lease_id =~ $LEASE_ID_RE ]] || { lease_id=""; log "INCONCLUSIVE: the M5 job queue did not take the probe"; return 1; }
-  for n in $(seq 1 60); do
+  local t_end=$(($(date +%s) + 120))  # by the clock: one status call can take 20 s
+  while :; do
     st=$(jobs_call lease-status "$lease_id" | jget state)
-    [ "$st" != granted ] || break
+    [ "$st" != granted ] && [ "$(date +%s)" -lt "$t_end" ] || break
     sleep 2
   done
   [ "$st" = granted ] || { lease_drop; log "INCONCLUSIVE: no slot in the M5 job queue within two minutes"; return 1; }

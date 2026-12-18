@@ -242,26 +242,16 @@ gpu_extra_gib() {  # the GPU memory budget a GPU job adds to its job-queue lease
   echo $(((10#$GPU_JOB_MAX_MIB + 1023) / 1024))  # base 10, as gpu-guard.py reads it
 }
 
-gateway_lease_dir() {  # the running gateway's effective HOMESERVER_GPU_LEASE_DIR, as config.ts resolves it
-  # Precedence as src/env.ts: the process environment (systemd Environment=/EnvironmentFile=, read
-  # from the process's initial environment, which loadEnv does not change), else the first entry
-  # in .env of its working directory, else ./data/gpu-leases. Only that one key is read.
-  local pid cwd d=""
+gateway_lease_dir() {  # HOMESERVER_GPU_LEASE_DIR in the running gateway's process environment
+  # Only the process environment counts (systemd Environment=/EnvironmentFile=, as the process
+  # started): a value from the checkout's .env cannot be checked against the live process (the file
+  # may have changed since), so it is refused, like the relative default. Only that key is read.
+  local pid d
   pid=$(systemctl show -p MainPID --value home-gateway.service 2>/dev/null) || true
   [[ $pid =~ ^[1-9][0-9]*$ ]] || die "home-gateway.service is not running; its GPU lease directory cannot be checked"
-  cwd=$(readlink -f "$P/proc/$pid/cwd") || die "cannot read the gateway's working directory"
-  if grep -qz '^HOMESERVER_GPU_LEASE_DIR=' "$P/proc/$pid/environ" 2>/dev/null; then
-    d=$(grep -z '^HOMESERVER_GPU_LEASE_DIR=' "$P/proc/$pid/environ" | head -zn1 | tr -d '\0')
-    d=${d#HOMESERVER_GPU_LEASE_DIR=}
-  elif [ -f "$cwd/.env" ] && grep -Eq '^[[:space:]]*HOMESERVER_GPU_LEASE_DIR[[:space:]]*=' "$cwd/.env"; then
-    d=$(grep -E '^[[:space:]]*HOMESERVER_GPU_LEASE_DIR[[:space:]]*=' "$cwd/.env" | head -n1 | sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]+$//')
-    case $d in \"*\") d=${d:1:-1} ;; \'*\') d=${d:1:-1} ;; esac
-  else
-    [ -r "$P/proc/$pid/environ" ] || die "cannot read the gateway's environment"
-    d=./data/gpu-leases
-  fi
-  [[ $d == /* ]] || d=$cwd/$d
-  readlink -f "$d"
+  d=$(grep -z '^HOMESERVER_GPU_LEASE_DIR=' "$P/proc/$pid/environ" 2>/dev/null | head -zn1 | tr -d '\0') || true
+  [ -n "$d" ] || die "the gateway has no HOMESERVER_GPU_LEASE_DIR in its environment; set it (absolute, below /var/lib) in its systemd environment and restart it first"
+  echo "${d#HOMESERVER_GPU_LEASE_DIR=}"
 }
 
 check_gpu() {  # sets GPU_PDEV; only the configured render node of one AMD GPU, opened by group render
@@ -292,13 +282,17 @@ check_gpu() {  # sets GPU_PDEV; only the configured render node of one AMD GPU, 
   [ "$(cat "$dev/vendor")" = 0x1002 ] || die "$GPU_NODE is not an AMD GPU"
   [ -r "$P/sys/bus/pci/devices/$GPU_PDEV/mem_info_gtt_used" ] && [ -r "$P/sys/bus/pci/devices/$GPU_PDEV/mem_info_vram_used" ] \
     || die "the amdgpu memory counters of $GPU_PDEV are not readable"
-  # The dispatcher service has ProtectHome=yes: a lease below /home, /root or /run/user is out of
-  # its reach (the gateway's default ./data/gpu-leases in its checkout is): set an absolute path
-  # outside them in the gateway's environment first.
-  case $(readlink -f "$GPU_LEASE_DIR") in /home/*|/root/*|/run/user/*) die "GPU_LEASE_DIR ($GPU_LEASE_DIR) is hidden from the dispatcher (ProtectHome); give the gateway an HOMESERVER_GPU_LEASE_DIR outside /home" ;; esac
-  [[ $GPU_LEASE_DIR == /* ]] && [ -d "$GPU_LEASE_DIR" ] && [ ! -L "$GPU_LEASE_DIR" ] \
-    && [ "$(readlink -f "$GPU_LEASE_DIR")" = "$(gateway_lease_dir)" ] \
-    || die "GPU_LEASE_DIR ($GPU_LEASE_DIR) is not the running gateway's GPU lease directory; set it to its HOMESERVER_GPU_LEASE_DIR"
+  # An explicit absolute path below /var/lib, the same in the gateway's environment: no symlink on
+  # the way (the dispatcher's ProtectHome/PrivateTmp namespace sees /var/lib as the host does), and
+  # only characters render.conf can carry unquoted.
+  [[ $GPU_LEASE_DIR =~ ^/var/lib/[A-Za-z0-9._/-]+$ ]] && [[ $GPU_LEASE_DIR != *..* ]] \
+    && [ -d "$GPU_LEASE_DIR" ] && [ "$(readlink -f "$GPU_LEASE_DIR")" = "$GPU_LEASE_DIR" ] \
+    || die "GPU_LEASE_DIR ($GPU_LEASE_DIR) must be an existing directory below /var/lib, without symlinks"
+  [ "$(gateway_lease_dir)" = "$GPU_LEASE_DIR" ] \
+    || die "GPU_LEASE_DIR ($GPU_LEASE_DIR) is not the running gateway's HOMESERVER_GPU_LEASE_DIR"
+  # The gateway must honour the guard's fence before any stale reclaim (gpu-lease.ts, INFER-633).
+  grep -q 'fenceIsEmpty' "$(readlink -f "$P/proc/$(systemctl show -p MainPID --value home-gateway.service)/cwd")/src/homeserver/gpu-lease.ts" 2>/dev/null \
+    || die "the running gateway predates the GPU lease fence (INFER-633); deploy it first"
   compgen -G "/usr/share/vulkan/icd.d/radeon_icd*.json" >/dev/null || die "the RADV Vulkan driver is missing (sudo apt install mesa-vulkan-drivers)"
   # The guard must be able to read the GPU's state, or it would stop every GPU job.
   local rc=0

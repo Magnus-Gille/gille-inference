@@ -285,7 +285,8 @@ class Lease:
     work next to a render step.
     """
 
-    def __init__(self):
+    def __init__(self, fence):
+        self.fence = fence
         self.dir = os.environ.get("LEASE_DIR", "")
         self.id = str(uuid.uuid4())
         self.held = False
@@ -329,8 +330,11 @@ class Lease:
         # recovery remove it with rmdir), and the gateway scavenges stale *.tmp files there.
         tmp = os.path.join(self.dir, f"krutrok-owner.{uuid.uuid4()}.tmp")
         with open(tmp, "w") as f:
+            # The fence: the gateway (gpu-lease.ts, INFER-633) reclaims this lock as stale only
+            # once the job slice holds no process, so a stalled or killed guard never hands the
+            # GPU to a waiter while a render step can still use it.
             json.dump({"id": self.id, "heartbeatAt": int(time.time() * 1000), "pid": os.getpid(),
-                       "host": socket.gethostname()}, f)
+                       "host": socket.gethostname(), "fence": {"cgroup": self.fence}}, f)
         try:
             os.chown(tmp, st.st_uid, st.st_gid)
             os.replace(tmp, os.path.join(holder, "owner.json"))
@@ -417,7 +421,7 @@ def watch(pdev, job_slice, stopfile, until, pattern):
     def terminated(*_):
         raise Terminated()
     signal.signal(signal.SIGTERM, terminated)
-    lease = Lease()
+    lease = Lease(job_slice)
     reason = None
     try:
         try:
