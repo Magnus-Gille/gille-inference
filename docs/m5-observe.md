@@ -143,8 +143,10 @@ be enabled (it reloads `/etc/apparmor.d` at boot; the unit has `Wants=`/`After=`
     `/var/lib/apport/coredump`), since a dump holds the crashed process's memory;
   - writes only to its state directory;
   - no network and no socket of its own (only the inherited journal stream).
-- **No notifier core dump:** `m5-observe-notify.service` has `LimitCORE=0` (checked by verify), so
-  a crash never writes the Ratatoskr key to disk or the journal.
+- **No notifier core dump:** `m5-observe-notify.service` has `LimitCORE=0` (checked by verify), and
+  `notify.py` makes itself non-dumpable (`PR_SET_DUMPABLE` 0, read back) before it reads the
+  credential, refusing to read it otherwise. So a crash does not hand the Ratatoskr key to a piped
+  core handler either.
 - **Other mount namespaces:** the profile has no `attach_disconnected`, so a path there has no
   name and is refused.
 - **Second layer:** `SystemCallFilter=~ptrace process_vm_readv process_vm_writev pidfd_getfd`.

@@ -73,6 +73,20 @@ const LISTENER = { key: "listener:tcp:100.64.0.10:18099:1013228", kind: "exposed
 const SWAP = { key: "swap-high", kind: "memory", severity: "warning", text: "swap 59 % used" };
 
 describe("m5-observe notifier", () => {
+  it("INFER-631: the notifier is non-dumpable before it reads the credential", () => {
+    setCred("http://127.0.0.1:9/x");
+    const py = [
+      "import ctypes, importlib.util, sys",
+      "spec = importlib.util.spec_from_file_location('notify', sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
+      "libc = ctypes.CDLL(None)",
+      "before = libc.prctl(3, 0, 0, 0, 0)",
+      "cred, why = m.load_credential(sys.argv[2])",
+      "print(before, libc.prctl(3, 0, 0, 0, 0), cred is not None)",
+    ].join("\n");
+    const r = spawnSync("python3", ["-I", "-c", py, NOTIFY, cred], { encoding: "utf8" });
+    expect(r.stdout.trim()).toBe("1 0 True");
+  });
+
   it("first run always sends (proving the route), then only new criticals, escalations and clears", async () => {
     snapshot("2026-12-14T22:59:00Z", [SWAP, LISTENER]);
     expect(dry().stdout).toContain("notifier started; 1 critical alert(s) now\nCRITICAL: llama-server (pid 1013228");

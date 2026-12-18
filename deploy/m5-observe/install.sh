@@ -606,8 +606,12 @@ sys.exit(0 if ok else 1)
     done) || true
     [ -z "$confined" ] && [ -r /proc/self/attr/current ] \
       || die "processes still run under $PROFILE_NAME: $(echo $confined); the units are removed, the confinement stays loaded"
-    if grep -q "^$PROFILE_NAME " /sys/kernel/security/apparmor/profiles 2>/dev/null; then
+    # The loaded list must be readable: an unreadable list is no proof that the profile is gone.
+    loaded=$(cat /sys/kernel/security/apparmor/profiles) || die "cannot read the loaded AppArmor profiles; units are removed, the profile stays in $PROFILE"
+    if grep -q "^$PROFILE_NAME " <<<"$loaded"; then
       apparmor_parser -R "$PROFILE" || die "cannot unload $PROFILE_NAME; units are removed, the profile stays in $PROFILE"
+      loaded=$(cat /sys/kernel/security/apparmor/profiles) || die "cannot re-read the loaded AppArmor profiles; the profile stays in $PROFILE"
+      ! grep -q "^$PROFILE_NAME " <<<"$loaded" || die "$PROFILE_NAME is still loaded; the profile stays in $PROFILE"
     fi
     rm -f "$PROFILE"
     rm -rf "$LIBEXEC" "$STATE" "$NOTIFY_STATE"

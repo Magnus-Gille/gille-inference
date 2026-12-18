@@ -531,12 +531,28 @@ def _probe_open(path):
 _BOOT_ID = {}
 
 
+MAX_LISTENER_INODES = 64
+
+
 def listener_inodes(a):
-    """Socket inodes recorded behind a listener alert: a list, or the single "inode" of an earlier state."""
-    v = a.get("inodes", [a["inode"]] if "inode" in a else [])
-    if not isinstance(v, list):
+    """Socket inodes recorded behind a listener alert: a list, or the single "inode" of an earlier state.
+
+    Empty when none were recorded or the list was cut at MAX_LISTENER_INODES ("inodes_truncated"):
+    then closure is judged by the endpoint alone, as for states written before inodes were kept.
+    """
+    if a.get("inodes_truncated"):
         return []
-    return sorted({i for i in v if isinstance(i, int) and not isinstance(i, bool)})[:64]
+    v = a.get("inodes", [a["inode"]] if "inode" in a else [])
+    if not isinstance(v, list) or len(v) > MAX_LISTENER_INODES:
+        return []
+    return sorted({i for i in v if isinstance(i, int) and not isinstance(i, bool)})
+
+
+def set_listener_inodes(a, inodes):
+    inodes = sorted(set(inodes))
+    a["inodes"] = inodes[:MAX_LISTENER_INODES]
+    if len(inodes) > MAX_LISTENER_INODES:
+        a["inodes_truncated"] = True
 
 
 def proc_identity(ctx, p):
@@ -1191,7 +1207,7 @@ def collect(ctx):
     for l, h, ino in exposed:
         key = "listener:%s:%s:%d:%d" % (l["proto"], l["addr"], l["port"], h["pid"])
         if key in listener_alerts:  # several sockets of one process on one endpoint (SO_REUSEPORT)
-            listener_alerts[key]["inodes"] = sorted(set(listener_alerts[key]["inodes"]) | {ino})
+            set_listener_inodes(listener_alerts[key], set(listener_alerts[key]["inodes"]) | {ino})
             continue
         listener_alerts[key] = a = {"key": key,
                        "kind": "exposed_listener", "severity": "critical", "pid_start": h["start"],
@@ -1327,7 +1343,10 @@ def collect(ctx):
             if cur is not None and a.get("kind") == "exposed_listener":
                 # Raised again on the sockets the scan could resolve: keep the earlier ones that the
                 # socket table has not proved closed, or a later close of the visible one "clears" it.
-                cur["inodes"] = sorted(set(listener_inodes(cur)) | set(kept))[:64]
+                if a.get("inodes_truncated") or cur.get("inodes_truncated"):
+                    cur["inodes_truncated"] = True
+                else:
+                    set_listener_inodes(cur, set(listener_inodes(cur)) | set(kept))
             if cur is not None:
                 # Still raised on what remains visible (e.g. its RSS), but the GPU or listener part
                 # that made it critical may be the part the refused scan hides: never downgrade.
@@ -1341,7 +1360,9 @@ def collect(ctx):
             carried = {"key": k, "kind": a["kind"], "severity": sev, "text": text, "pid_ticks": proc_identity(ctx, p)}
             if a.get("kind") == "exposed_listener":
                 carried["pid_start"] = p["start"]
-                if kept:
+                if a.get("inodes_truncated"):
+                    carried["inodes_truncated"] = True
+                elif kept:
                     carried["inodes"] = kept
             alerts.append(carried)
 
@@ -1509,7 +1530,7 @@ def write_outputs(ctx, snap):
     if len(events) > MAX_JOURNAL_LINES:
         print("<4>m5-observe %d more alert transitions; see alerts.jsonl" % (len(events) - MAX_JOURNAL_LINES), flush=True)
     write_atomic(state_path, json.dumps({k: {"kind": a["kind"], "severity": a.get("severity"), "text": a["text"],
-                                           **{f: a[f] for f in ("pid_start", "pid_ticks", "proof", "inodes") if f in a}}
+                                           **{f: a[f] for f in ("pid_start", "pid_ticks", "proof", "inodes", "inodes_truncated") if f in a}}
                                       for k, a in now_keys.items()}))
     hist = {"t": snap["generated_at"], "mem_avail_gib": snap["memory"]["available_gib"],
             "swap_gib": snap["memory"]["swap_used_gib"],

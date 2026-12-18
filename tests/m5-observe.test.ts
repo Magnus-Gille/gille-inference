@@ -644,7 +644,16 @@ describe("m5-observe collector", () => {
       writeFileSync(join(out, "alert-state.json"), JSON.stringify(st));
       put("/proc/net/tcp", tcp.replace(" 1003 1 ", " 4243 1 "));
       expect(collect().alerts.find((x: any) => x.key === key)).toMatchObject({ inodes: [4243] });
+      // A cut inode list proves nothing about the sockets left out: closure falls back to the endpoint.
+      st[key] = { ...st[key], inodes: [4243], inodes_truncated: true };
+      writeFileSync(join(out, "alert-state.json"), JSON.stringify(st));
+      put("/proc/net/tcp", tcp.replace(" 1003 1 ", " 4244 1 "));
+      expect(collect().alerts.find((x: any) => x.key === key)).toMatchObject({ inodes_truncated: true });
       put("/proc/net/tcp", tcp.replace(" 1003 1 ", " 4242 1 "));
+      const st2 = JSON.parse(readFileSync(join(out, "alert-state.json"), "utf8"));
+      delete st2[key].inodes_truncated;
+      st2[key].inodes = [4243];
+      writeFileSync(join(out, "alert-state.json"), JSON.stringify(st2));
       expect(collect().alerts.find((x: any) => x.key === key)).toBeUndefined();
     } finally {
       chmodSync(join(root, "proc/400/fd"), 0o755);
