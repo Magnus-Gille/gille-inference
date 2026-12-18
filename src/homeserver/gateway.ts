@@ -7251,6 +7251,7 @@ export async function handleRequest(
             sendError(res, makeError("not_found", { message: "No such active key." }));
             res.statusCode = 404;
           } else {
+            controller.kickQueue();
             sendJson(res, 200, { key: updated });
           }
         }

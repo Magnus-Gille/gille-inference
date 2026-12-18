@@ -233,13 +233,17 @@ describe("POST /admin/keys/limits (gateway)", () => {
     const { AdmissionController, AdmissionRejected } = await import("../src/homeserver/admission.js");
     const ctrl = new AdmissionController({ maxInflight: 1, ownerQueueMaxMs: 5000, retryAfterAtCapSeconds: 2 });
     const releaseFirst = await ctrl.acquire({ lane: "owner", requestedModel: "m1", keyMaxParallel: 2, keyInflight: 0, keyId: "other" });
+    let shouldThrow = false;
     const throwingWaiter = ctrl.acquire({
       lane: "owner",
       requestedModel: "m1",
       keyMaxParallel: 2,
       keyInflight: 0,
       keyId: "broken",
-      resolveKeyMaxParallel: () => { throw new Error("db error"); },
+      resolveKeyMaxParallel: () => {
+        if (shouldThrow) throw new Error("db error");
+        return 2;
+      },
     });
     const healthyWaiter = ctrl.acquire({
       lane: "owner",
@@ -248,6 +252,7 @@ describe("POST /admin/keys/limits (gateway)", () => {
       keyInflight: 0,
       keyId: "healthy",
     });
+    shouldThrow = true;
     expect(() => releaseFirst()).not.toThrow();
     await expect(throwingWaiter).rejects.toBeInstanceOf(AdmissionRejected);
     const releaseHealthy = await healthyWaiter;

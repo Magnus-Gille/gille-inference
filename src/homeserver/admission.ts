@@ -583,6 +583,12 @@ export class AdmissionController {
     };
   }
 
+  /** Re-evaluate queued waiters after an out-of-band limit change (INFER-641). */
+  kickQueue(): void {
+    this.drainQueue();
+    for (const lane of this.lanes) lane.drainQueue();
+  }
+
   private drainQueue(): void {
     // Owner waiters that pre-date an exclusive window must not slip through when the current
     // holder releases. They remain queued until the window is explicitly restored or their
@@ -719,6 +725,14 @@ export class AdmissionController {
   private queuedViews(nowMs: number, trustedModel: TrustedModelPredicate | undefined): AdmissionQueuedView[] {
     return this.ownerWaiters.slice(0, ADMISSION_QUEUE_VIEW_LIMIT).map((w, index) => {
       const meta = slotMeta(w.id, w.req, w.enqueuedAtMs, false);
+      let liveCap = w.keyMaxParallel;
+      if (w.req.resolveKeyMaxParallel !== undefined) {
+        try {
+          liveCap = w.req.resolveKeyMaxParallel() ?? w.keyMaxParallel;
+        } catch {
+          liveCap = 0;
+        }
+      }
       return {
         id: w.id,
         position: index,
@@ -728,7 +742,7 @@ export class AdmissionController {
         route: meta.route,
         enqueuedAt: new Date(w.enqueuedAtMs).toISOString(),
         waitMs: Math.max(0, nowMs - w.enqueuedAtMs),
-        keyCapped: w.keyId !== undefined && (this.keyInflight.get(w.keyId) ?? 0) >= w.keyMaxParallel,
+        keyCapped: w.keyId !== undefined && (this.keyInflight.get(w.keyId) ?? 0) >= liveCap,
       };
     });
   }
