@@ -21,6 +21,9 @@ const RETIRED_PATTERN = /^\s*retired: (.+)$/m;
 const PROBE_PATH = "/v1/capabilities/learning-task";
 const DEFAULT_OVERLAP_SECONDS = 3_600;
 const PROBE_TIMEOUT_MS = 10_000;
+// macOS may show an "allow access" dialog for Keychain reads and updates; the owner must have
+// time to answer it (INFER-602: a 15 s bound expired before the dialog was answered).
+export const KEYCHAIN_PROMPT_TIMEOUT_MS = 180_000;
 
 function fail(code, message) {
   return new M5ClientError(code, message);
@@ -54,7 +57,7 @@ export async function resolveTailnetGatewayUrl(run, host) {
 
 async function readKeychainToken(run, account) {
   const result = await run("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"], {
-    timeoutMs: 15_000,
+    timeoutMs: KEYCHAIN_PROMPT_TIMEOUT_MS,
   });
   if (result.code === 44) throw fail("keychain_item_missing", "The owner Keychain item is missing; use the recovery runbook instead.");
   if (result.code !== 0) throw fail("keychain_read_failed", `Keychain lookup failed (exit ${result.code}).`);
@@ -154,6 +157,7 @@ export async function rotateOwnerKey({
 
   // 1. The current credential must work on both paths before anything changes (source-of-truth
   //    drift is reconciled, never rotated over).
+  log("reading the owner Keychain item; if macOS asks, allow access");
   let previous = await readKeychainToken(run, OWNER_KEYCHAIN_ACCOUNT);
   for (const [name, url] of Object.entries(paths)) {
     const status = await probeStatus(fetchImpl, url, previous);
@@ -222,7 +226,7 @@ export async function rotateOwnerKey({
   // Restoration counts only when a read-back shows the prior value in Keychain.
   const restorePrevious = async () => {
     try {
-      await storeKeychainCredential(run, OWNER_KEYCHAIN_ACCOUNT, previous, { update: true });
+      await storeKeychainCredential(run, OWNER_KEYCHAIN_ACCOUNT, previous, { update: true, timeoutMs: KEYCHAIN_PROMPT_TIMEOUT_MS });
       return (await readKeychainToken(run, OWNER_KEYCHAIN_ACCOUNT)) === previous;
     } catch {
       return false;
@@ -240,8 +244,9 @@ export async function rotateOwnerKey({
       `${message} Restoring the prior Keychain value could not be confirmed, so plan ${staged.plan} was left staged and both credentials stay active. Check which value Keychain holds (m5-auth --check), then commit or abort the plan on the M5.`,
     );
   };
+  log("updating the owner Keychain item now; if macOS asks, allow access (up to 3 minutes)");
   try {
-    await storeKeychainCredential(run, OWNER_KEYCHAIN_ACCOUNT, replacement, { update: true });
+    await storeKeychainCredential(run, OWNER_KEYCHAIN_ACCOUNT, replacement, { update: true, timeoutMs: KEYCHAIN_PROMPT_TIMEOUT_MS });
   } catch {
     await restoreThenAbort("keychain_store_failed", "Keychain update failed.");
   }

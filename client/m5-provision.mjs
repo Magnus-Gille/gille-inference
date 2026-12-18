@@ -237,13 +237,13 @@ export async function revokeWithRetries(run, sshTarget, alias, { wait = defaultW
   return false;
 }
 
-export async function storeKeychainCredential(run, account, token, { update = false } = {}) {
+export async function storeKeychainCredential(run, account, token, { update = false, timeoutMs = 15_000 } = {}) {
   // `script` provides the local pseudo-terminal required by security's prompt mode.
   // The secret is sent only on stdin, twice for its confirmation prompt, and never captured.
   const result = await run(
     "script",
     ["-q", "/dev/null", "/usr/bin/security", "add-generic-password", ...(update ? ["-U"] : []), "-a", account, "-s", KEYCHAIN_SERVICE, "-w"],
-    { input: `${token}\n${token}\n`, captureStdout: false, timeoutMs: 15_000 },
+    { input: `${token}\n${token}\n`, captureStdout: false, timeoutMs },
   );
   if (result.code !== 0) throw outputError("Keychain store", result.code, result.stderr);
 }
