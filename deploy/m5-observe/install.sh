@@ -34,6 +34,7 @@
 # Readers (READERS, default "claude-op gille-gateway magnus") get read access through a POSIX ACL,
 # so claude-op keeps its single group (INFER-540). The collector never kills, stops or writes
 # anything outside /var/lib/m5-observe; it touches no gateway, model, GPU or container.
+shopt -s extglob  # remove: label patterns
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
@@ -610,7 +611,11 @@ sys.exit(0 if ok else 1)
     # cgroup by an earlier, interrupted remove (systemd forgets a removed unit's cgroup). Every
     # collector the unit starts is confined (AppArmorProfile= is required), so this finds it.
     confined=$(for f in /proc/[0-9]*/attr/current; do
-      { IFS= read -r l <"$f"; } 2>/dev/null && case $l in "$PROFILE_NAME "*|"$PROFILE_NAME") echo "${f%/attr/current}";; esac
+      { IFS= read -r l <"$f"; } 2>/dev/null || continue
+      # Any mode, alone or as a member of a stack ("m5-observe-collector//&unconfined (enforce)",
+      # also with a mode per member): strip " (mode)" parts, then match a whole //& member.
+      l=${l//\ \(+([a-z])\)/}
+      case "//&$l//&" in *"//&$PROFILE_NAME//&"*) echo "${f%/attr/current}";; esac
     done) || true
     [ -z "$confined" ] && [ -r /proc/self/attr/current ] \
       || die "processes still run under $PROFILE_NAME: $(echo $confined); the units are removed, the confinement stays loaded"
