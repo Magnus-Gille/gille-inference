@@ -228,8 +228,10 @@
       text and your <span class="badge mono">max_tokens</span> allowance. The charge is reconciled
       to the tokens the model reports.</p>
     <p><strong>Render jobs:</strong> keys with the separate <span class="badge mono">render</span>
-      scope (issued by the owner per project) can queue CPU render jobs in a sandbox with no network
-      and no GPU, and fetch status, log and result. These keys reach nothing else; no models, no
+      scope (issued by the owner per project) can queue render jobs in a sandbox with no network,
+      and fetch status, log and result. Jobs run on the CPU; one that asks for the GPU gets it only
+      in an art session window the owner opens, while the models leave it free, and is stopped as
+      soon as a model needs it. These keys reach nothing else; no models, no
       credits. The lane is off unless the owner has enabled it.</p>
     <p>
       <strong>Hardware:</strong> BosGame M5 &#8212; AMD Ryzen AI Max+ 395 &#8220;Strix Halo&#8221;,
@@ -1105,9 +1107,14 @@ curl -fsSL https://inference.example.com/hs -o ~/bin/hs &amp;&amp; chmod +x ~/bi
       <div class="docs-section">
         <h3>Render jobs (render keys only)</h3>
         <p>
-          A <span class="badge mono">render</span> key queues a job for the sandboxed CPU render
+          A <span class="badge mono">render</span> key queues a job for the sandboxed render
           runner and reads back only its own jobs. The job spec format (commit, steps, cache, persist,
-          timeout) is in the owner&#8217;s runbook. Off unless the owner has enabled it (then
+          timeout, gpu) is in the owner&#8217;s runbook. With
+          <span class="badge mono">"gpu": "prefer"</span> or <span class="badge mono">"require"</span>
+          the steps use the GPU only inside the owner&#8217;s art session window and while no model
+          is loaded (at most 5 minutes; stopped when a model starts); otherwise
+          <span class="badge mono">prefer</span> runs on the CPU and
+          <span class="badge mono">require</span> is rejected. Off unless the owner has enabled it (then
           <span class="badge mono">503</span>). Jobs share the M5&#8217;s heavy-job queue with other
           projects: one heavy job at a time, so a job may wait (status
           <span class="badge mono">waiting</span>, with the queue&#8217;s reason) and is rejected after

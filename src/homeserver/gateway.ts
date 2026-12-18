@@ -68,7 +68,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { AdmissionCancelled, AdmissionController, AdmissionRejected, type AdmissionState, type Lane } from "./admission.js";
-import { acquireGpuLease } from "./gpu-lease.js";
+import { acquireGpuLease, gpuLeaseHealth } from "./gpu-lease.js";
 import {
   ExclusiveMaintenanceWindow,
   MaintenanceWindowBusyError,
@@ -5322,7 +5322,7 @@ export async function handleRequest(
       const codeLoopTransport = cfg.codeLoop === "on"
         ? await codeLoopTransportProbe().then((ready) => ready ? "available" : "unavailable", () => "unavailable")
         : "disabled";
-      sendJson(res, 200, { ok: true, nodes: [{ id: "m5", ok: true }, orin], codeLoopTransport });
+      sendJson(res, 200, { ok: true, nodes: [{ id: "m5", ok: true }, orin], codeLoopTransport, gpuLease: gpuLeaseHealth(cfg.gpuLeaseDir) });
       lctx.status = 200;
       lctx.outcome = "ok";
       lctx.admission = "n/a";

@@ -28,6 +28,8 @@ env = {
     "KRUTROK_WORK": work,
     "KRUTROK_SRC": os.path.join(work, "src"),
     "KRUTROK_OUT": os.path.join(work, "out"),
+    # INFER-633: "1" when the dispatcher gave this step the GPU's render node (art session window).
+    "KRUTROK_GPU": "1" if os.path.isdir("/dev/dri") else "0",
 }
 sys.stdout.flush()
 os.execve(path, [argv[0]] + argv[1:], env)
