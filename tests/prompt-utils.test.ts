@@ -71,6 +71,9 @@ describe("payloads", () => {
     expect(promptUtilityPayload("apply-template", { model: "other", messages: msgs }, MODEL).ok).toBe(false);
     expect(promptUtilityPayload("apply-template", { node: "orin", messages: msgs }, MODEL).ok).toBe(false);
     expect(promptUtilityPayload("apply-template", { node: "m5", messages: msgs }, MODEL).ok).toBe(true);
+    const image = [{ role: "user", content: [{ type: "text", text: "x" }, { type: "image_url", image_url: { url: "data:image/png;base64,AA" } }] }];
+    expect(promptUtilityPayload("apply-template", { messages: image }, MODEL).ok).toBe(false);
+    expect(promptUtilityPayload("apply-template", { messages: [{ role: "user", content: [{ type: "text", text: "x" }] }] }, MODEL).ok).toBe(true);
   });
 
   it("allows only content and the three native flags for tokenize", () => {

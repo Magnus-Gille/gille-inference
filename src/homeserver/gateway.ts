@@ -6237,7 +6237,7 @@ export async function handleRequest(
         cfg, principal, controller, hostMemoryAdmission: hostMemoryDeps, inflight: MCP_KEY_INFLIGHT, clientClosed: clientGone.signal,
       });
       if (outcome.ok) {
-        lctx.model = promptUtility.model;
+        lctx.model = canonicalizeModelTrusted(promptUtility.model, principal.modelAllowList);
         lctx.status = 200; lctx.outcome = "ok";
         res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "private, no-store" });
         res.end(JSON.stringify(outcome.body));

@@ -60,6 +60,13 @@ export function promptUtilityPayload(kind: PromptUtility, body: unknown, urlMode
     if (!Array.isArray(obj["messages"]) || obj["messages"].length === 0) {
       return { ok: false, message: "apply-template needs a non-empty messages array (a chat-completions body)." };
     }
+    // Image or audio parts cost tokens the text template cannot show: no count beats an undercount.
+    const nonText = (obj["messages"] as unknown[]).some((m) => {
+      const content = typeof m === "object" && m !== null ? (m as Record<string, unknown>)["content"] : undefined;
+      return Array.isArray(content) && content.some((part) =>
+        typeof part !== "object" || part === null || (part as Record<string, unknown>)["type"] !== "text");
+    });
+    if (nonText) return { ok: false, message: "apply-template counts text only; messages with image, audio or other non-text parts are not supported." };
     // A count for another model or runtime than the completion would use is worse than none.
     if (obj["model"] !== undefined && obj["model"] !== urlModel) {
       return { ok: false, message: "The body's model differs from the model in the path." };
