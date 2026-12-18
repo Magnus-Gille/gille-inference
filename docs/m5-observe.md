@@ -151,7 +151,9 @@ be enabled (it reloads `/etc/apparmor.d` at boot; the unit has `Wants=`/`After=`
   name and is refused.
 - **Second layer:** `SystemCallFilter=~ptrace process_vm_readv process_vm_writev pidfd_getfd`.
 - **Startup gate:** `collect.py` reads its own label before it scans anything and exits 3 without
-  collecting unless it is `m5-observe-collector (enforce)`. A profile reloaded in complain mode
+  collecting unless it is `m5-observe-collector (enforce)`, alone or stacked only with `unconfined`
+  (the M5's kernel 7.0.0-48 with systemd 259 reports `m5-observe-collector//&unconfined (enforce)`;
+  a stack confines by the intersection of its members). A profile reloaded in complain mode
   therefore stops collection, and the stale snapshot is pushed as `observer-stale`.
 - **Refused or capped fd scans:** a process whose fd list or links are refused, or whose scan hits
   `MAX_FDS` (and, for listener alerts, a socket table that is unreadable or cut), keeps the listener and process
