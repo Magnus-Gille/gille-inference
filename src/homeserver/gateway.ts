@@ -82,6 +82,7 @@ import { readUpstreamGenerations } from "./residency-generation.js";
 import { SocketJobWindowHold } from "./job-window-hold.js";
 import { StartLeaseFile } from "./start-lease-file.js";
 import { admitHostMemoryWithLease, dispatchHoldingLease, createModelStartAdmission, hostMemoryAdmissionActive, startLeaseGuard, StartLeaseRegistry, HostMemoryAdmissionError, readHostMemory, readPciDeviceGttUsed, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission, type StartLease } from "./host-memory-admission.js";
+import { matchPromptUtilityRoute, runPromptUtility } from "./prompt-utils.js";
 import { handleMcpPost, isAdoptionEvidenceToolCall, isCodeLoopOwner, openAskJobs, type AskJobStoreHandle } from "./mcp.js";
 import { sweepCodeLoopSandboxes } from "./code-loop.js";
 import { gatewayRelease } from "./gateway-release.js";
@@ -4889,6 +4890,9 @@ function decodePathSegmentOrSend(raw: string, res: ServerResponse, lctx: LogCtx)
 
 function normalizeLoggedRoute(method: string, path: string): string {
   if (path.startsWith("/execution-feedback/")) return "/execution-feedback/:handle";
+  // INFER-627: the model segment of a prompt-utility path never enters the logs, even when refused early.
+  const utility = /^\/v1\/models\/[^/]*\/(apply-template|tokenize)$/.exec(path);
+  if (utility !== null) return `/v1/models/:model/${utility[1]}`;
   // INFER-562: job ids never enter the access log.
   if (path.startsWith("/v1/render/")) return matchRenderRoute(method, path)?.route ?? "/v1/render/*";
   if (path.startsWith("/ledger/")) {
@@ -6209,6 +6213,48 @@ export async function handleRequest(
       } finally {
         embeddingInFlight.delete(controller);
       }
+      return;
+    }
+    const promptUtility = method === "POST" ? matchPromptUtilityRoute(path) : null;
+    if (promptUtility !== null) {
+      // INFER-627: exact prompt-token counting (apply-template / tokenize) on the model's own server.
+      lctx.route = `/v1/models/:model/${promptUtility.kind}`;
+      lctx.admission = "n/a";
+      let body: unknown;
+      try {
+        body = JSON.parse(await readBody(req));
+      } catch (err) {
+        if (err instanceof SyntaxError) {
+          lctx.status = 400; lctx.outcome = "bad_request"; lctx.errorClass = "invalid_request_error";
+          sendError(res, makeError("invalid_request_error", { message: "The request body must be JSON." }));
+          return;
+        }
+        throw err;
+      }
+      const clientGone = new AbortController();
+      res.on("close", () => { if (!res.writableEnded) clientGone.abort(); });
+      const outcome = await runPromptUtility(promptUtility.kind, promptUtility.model, body, {
+        cfg, principal, controller, hostMemoryAdmission: hostMemoryDeps, inflight: MCP_KEY_INFLIGHT, clientClosed: clientGone.signal,
+      });
+      if (outcome.ok) {
+        lctx.model = canonicalizeModelTrusted(promptUtility.model, principal.modelAllowList);
+        lctx.status = 200; lctx.outcome = "ok";
+        res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "private, no-store" });
+        res.end(JSON.stringify(outcome.body));
+        return;
+      }
+      lctx.errorClass = outcome.code;
+      if (outcome.code === "client_closed") {
+        lctx.status = 499; lctx.outcome = "client_closed";
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      const env = makeError(outcome.code, {
+        message: outcome.message,
+        ...(outcome.retryAfterSeconds === undefined ? {} : { retryAfterSeconds: outcome.retryAfterSeconds }),
+      });
+      lctx.status = env.status; lctx.outcome = env.status === 429 ? "rate_limited" : env.status >= 500 ? "error" : "bad_request";
+      sendError(res, env);
       return;
     }
     if (path === "/v1/chat/completions" && method === "POST") {
