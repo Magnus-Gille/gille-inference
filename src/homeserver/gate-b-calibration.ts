@@ -718,10 +718,11 @@ export async function runGateB(plan: GateBPlan, deps: GateBDeps, outer: AbortSig
         const measured = results.filter((r) => r.model === prior)
           .map((r) => Math.max(0, r.baselineUsableBytes - r.minUsableBytes));
         const peak = priorBudgets.get(prior) ?? (measured.length > 0 ? Math.max(...measured) : null);
-        if (peak === null) {
+        // After a safety stop nothing is reloaded anyway; that reason is reported below (Claude r9).
+        if (peak === null && !safetyStop) {
           throw new GateBAbort(`${prior} has no budget and no measurement from this run; it was not reloaded`, false);
         }
-        priorFits = async () => {
+        if (peak !== null) priorFits = async () => {
           const usable = await freshUsable();
           const need = peak + GATE_B_LIMITS.minUsableBytes;
           if (usable < need) throw new GateBAbort(`usable memory ${gib(usable)} GiB cannot fit ${prior} (needs ${gib(need)} GiB); it was not reloaded`, false);

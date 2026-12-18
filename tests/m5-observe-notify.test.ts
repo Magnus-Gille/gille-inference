@@ -464,6 +464,18 @@ describe("m5-observe notifier", () => {
     await run([], "2026-12-14T23:00:30Z");
     st = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
     for (const k of left) expect(st.sent).toHaveProperty(k); // not evicted at the cap
+    // A complete snapshot that lists one held key again releases it from `hold` (Claude r9) ...
+    const back = left[0];
+    snapshot("2026-12-14T23:01:00Z", [...crit, { key: back, kind: "exposed_listener", severity: "critical", text: back }]);
+    const before = received.length;
+    for (let i = 0; i < 3; i++) await run([], "2026-12-14T23:01:30Z");
+    st = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+    expect(st.hold).toEqual([]);
+    expect(st.sent).toHaveProperty(back);
+    // ... and every other held key's "cleared" goes out.
+    const later = received.slice(before).map((r) => r.body.text as string).join("\n");
+    for (const k of left.slice(1)) expect(later).toContain(`cleared: ${k}`);
+    expect(later).not.toContain(`cleared: ${back}`);
   });
 
   it("re-arms the observer-down alert once a fresh snapshot arrives (Codex r6 on #641)", async () => {
