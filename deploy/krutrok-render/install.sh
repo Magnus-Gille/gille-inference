@@ -61,7 +61,9 @@ TEMPLATES_NAME=4.7.2.stable
 # An upgrade keeps the installed MEMORY_MAX (the owner lowered it to 4G on the M5) unless the
 # environment sets one.
 if [ -z "${MEMORY_MAX:-}" ] && [ -f "$ETC/render.conf" ]; then
-  MEMORY_MAX=$(sed -n 's/^MEMORY_MAX=\([0-9]\{1,4\}[KMG]\{0,1\}\)$/\1/p' "$ETC/render.conf" | tail -n1)
+  MEMORY_MAX=$(sed -n 's/^MEMORY_MAX=//p' "$ETC/render.conf" | tail -n1)
+  [[ $MEMORY_MAX =~ ^[0-9]+[KMGT]?$ ]] && numfmt --from=iec "$MEMORY_MAX" >/dev/null 2>&1 \
+    || { echo "ABORT: the installed MEMORY_MAX in $ETC/render.conf is not a size; set MEMORY_MAX explicitly" >&2; exit 1; }
 fi
 MEMORY_MAX=${MEMORY_MAX:-8G}                      # per job step, no swap
 # Last-resort floor only: admission is the job queue's lease, and the gateway answers 503
@@ -126,7 +128,26 @@ ok = isinstance(lease, dict) and lease.get("unit") == unit and isinstance(lease.
 sys.exit(0 if ok else 1)
 PY
   systemctl is-active --quiet m5-jobd.service || die "m5-jobd.service is not running"
-  "$JOBS_CLIENT" queue --json >/dev/null 2>&1 || die "the M5 job queue does not answer (m5-job queue)"
+  # The running daemon must keep a lease's holder when it rolls a grant back at the start fence
+  # (older daemons then failed every later tick); install m5-jobs from this release first.
+  "$JOBS_CLIENT" queue --json 2>/dev/null | /usr/bin/python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+sys.exit(0 if d.get("ok") and "lease-holder-kept" in (d.get("features") or []) else 1)' \
+    || die "the running m5-jobd does not answer or is too old (needs lease-holder-kept); install deploy/m5-jobs from this release first"
+}
+
+# verify re-checks an installation; it must not reopen admission for an older runner that still
+# admits jobs on its own outside the job queue.
+check_installed_release() {
+  local f
+  for f in dispatch.sh:"$DISPATCH" job.py:"$LIB/job.py" sandbox.sh:"$LIB/sandbox.sh" mirror.sh:"$LIB/mirror.sh" step.py:"$LIB/step.py"; do
+    cmp -s "$HERE/${f%%:*}" "${f#*:}" || die "the installed ${f%%:*} is not this checkout's; run install from it"
+  done
+  grep -qx "SLICE=$SLICE" "$ETC/render.conf" 2>/dev/null && grep -qx "LEASE_NAME=$LEASE_NAME" "$ETC/render.conf" \
+    || die "the installed runner predates the job queue; run install from this checkout"
+  [ -f "$UNIT_DIR/$SLICE" ] && [ ! -e "$UNIT_DIR/$LEGACY_SLICE" ] \
+    || die "the installed slices predate the job queue; run install from this checkout"
 }
 
 # put_file MODE DEST: write stdin to DEST (root-owned) through a temporary on the same filesystem and
@@ -513,6 +534,7 @@ verify)
   check_account "$MIRROR_USER"
   check_routes
   check_job_queue
+  check_installed_release
   check_submission_group
   "$DISPATCH" --self-test || die "the self-test failed; admission stays closed"
   activate_runner

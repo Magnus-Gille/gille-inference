@@ -227,18 +227,27 @@ lease_take() {
     sleep 5
   done
 }
-requeue() {  # put a waiting job back, unchanged and in its old place, for the next dispatcher run
-  local f
+requeue() {
+  # Put a waiting job back, unchanged and in its old place, for the next dispatcher run. Each file
+  # is staged in the job's root-only spool directory (same filesystem) and renamed into the queue,
+  # so nothing is written through a name the submitters control. The spec goes last (it is what
+  # the path unit and the dispatcher pick up). If any step fails, the job is rejected instead.
+  local f dst
   for f in patch job.json; do
     [ -f "$SPOOL/$id/$f" ] || continue
-    cp -- "$SPOOL/$id/$f" "$INCOMING/.$id.requeue.tmp"
-    touch -d "@$picked_at" "$INCOMING/.$id.requeue.tmp"
-    if [ "$f" = patch ]; then mv -f -- "$INCOMING/.$id.requeue.tmp" "$INCOMING/$id.patch"
-    else mv -f -- "$INCOMING/.$id.requeue.tmp" "$INCOMING/$id.json"; fi
+    if [ "$f" = patch ]; then dst=$INCOMING/$id.patch; else dst=$INCOMING/$id.json; fi
+    # 0640 root:$GROUP, as the gateway needs to see a queued job (status and cancel).
+    if ! install -m 0640 -o root -g "$GROUP" "$SPOOL/$id/$f" "$SPOOL/$id/requeue" \
+        || ! touch -d "@$picked_at" "$SPOOL/$id/requeue" \
+        || ! mv -fT -- "$SPOOL/$id/requeue" "$dst"; then
+      reject "the job could not be put back in the queue while the runner was closed; submit it again"
+      return 0
+    fi
   done
   rm -rf -- "${SPOOL:?}/${id:?}" "${JOBS:?}/${id:?}"
   log "$id: admission closed while it waited; back in the queue"
 }
+
 lease_drop() {  # give the slot back now (m5-jobd would otherwise free it when this run ends)
   local n out err
   [ -n "$lease_id" ] || return 0

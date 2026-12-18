@@ -562,6 +562,11 @@ print(json.dumps({"forged": forged, "fifth": fifth.decode(), "slow_closed": gone
     expect(call).toMatch(/_SYSTEMD_INVOCATION_ID=[0-9a-f]{32} _SYSTEMD_UNIT=m5job-t-/);
   });
 
+  it("tells clients it keeps a lease's holder on rollback (the render installer requires it)", async () => {
+    await startDaemon(policy());
+    expect(cli("queue", "--json").out.features).toContain("lease-holder-kept");
+  });
+
   it("does not let the project use root-only operations", async () => {
     await startDaemon(policy());
     expect(cli("lease-enqueue", "krrender", "--mem", "8").out.error).toBe("forbidden");

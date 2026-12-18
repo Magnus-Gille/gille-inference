@@ -288,11 +288,17 @@ Every step is a host change under INFER-562. On the M5, one line at a time, with
 5. `sudo bash deploy/krutrok-render/install.sh verify` re-runs the checks at any time.
 
 **Upgrade into the job queue (INFER-604 PR 3b).** Releases before it ran jobs in `krrender.slice`,
-outside the queue. Prerequisite: m5-jobs installed and verified (`m5-job queue` answers). From a
+outside the queue. Prerequisite: m5-jobs installed **from the same release** and verified
+(docs/m5-jobs.md); the installer refuses an older running `m5-jobd` (it lacks the
+`lease-holder-kept` fix, without which a lease rolled back at the start fence stalls the queue).
+Do not run this release's `verify` before `install`: it refuses an installation that predates the
+queue and leaves admission closed. From a
 plain checkout of the accepted commit, `sudo bash deploy/krutrok-render/install.sh install` (the
 mirror and its URL are kept; `MEMORY_MAX` is kept from the installed `render.conf` unless set in
 the environment). It closes admission, waits for a running job, removes `krrender.slice`, writes
-`m5jobs-krrender.slice` and `krselftest.slice`, runs the self-test and opens admission again. The
+`m5jobs-krrender.slice` and `krselftest.slice`, runs the self-test and opens admission again. A
+job that waits for a slot while admission closes gets its slot back and returns to the queue
+unchanged; it runs after admission opens again. The
 gateway lane needs nothing new, but `gateway-lane on` compares the installed scripts with the
 checkout, so run it from the same checkout if the drop-in is ever rewritten. Check with one small
 job (status passes `waiting` → `running` → `done`) and, while it runs, `m5-job queue` (a granted

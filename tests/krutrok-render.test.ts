@@ -672,8 +672,13 @@ exec /usr/bin/find "$@"
     const child = spawn("bash", [join(DIR, "dispatch.sh")], { env, stdio: "ignore" });
     const done = new Promise<number | null>((ok) => child.on("exit", ok));
     await waitFor(id, (s) => s.state === "waiting" && s.detail.includes("M5 job queue"), "waiting in the queue");
+    // A submitter plants a link where the spec goes back: it is replaced, never written through.
+    writeFileSync(join(T, "outside.txt"), "untouched\n");
+    symlinkSync(join(T, "outside.txt"), join(T, "state/incoming", `${id}.json`));
     rmSync(join(T, "etc/verified"));
     expect(await done).toBe(0);
+    expect(readFileSync(join(T, "outside.txt"), "utf8")).toBe("untouched\n");
+    expect(statSync(join(T, "state/incoming", `${id}.json`)).mode & 0o777).toBe(0o640);
     expect(readFileSync(join(T, "state/incoming", `${id}.json`), "utf8")).toBe(submitted);
     expect(readFileSync(join(T, "state/incoming", `${id}.patch`), "utf8")).toBe("not a real patch\n");
     expect(existsSync(join(T, "state/jobs", id))).toBe(false);
