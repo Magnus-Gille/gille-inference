@@ -6220,6 +6220,8 @@ export async function handleRequest(
       // INFER-627: exact prompt-token counting (apply-template / tokenize) on the model's own server.
       lctx.route = `/v1/models/:model/${promptUtility.kind}`;
       lctx.admission = "n/a";
+      const utilityModel = decodePathSegmentOrSend(promptUtility.rawModel, res, lctx);
+      if (utilityModel === null) return;
       let body: unknown;
       try {
         body = JSON.parse(await readBody(req));
@@ -6233,11 +6235,11 @@ export async function handleRequest(
       }
       const clientGone = new AbortController();
       res.on("close", () => { if (!res.writableEnded) clientGone.abort(); });
-      const outcome = await runPromptUtility(promptUtility.kind, promptUtility.model, body, {
+      const outcome = await runPromptUtility(promptUtility.kind, utilityModel, body, {
         cfg, principal, controller, hostMemoryAdmission: hostMemoryDeps, inflight: MCP_KEY_INFLIGHT, clientClosed: clientGone.signal,
       });
       if (outcome.ok) {
-        lctx.model = canonicalizeModelTrusted(promptUtility.model, principal.modelAllowList);
+        lctx.model = canonicalizeModelTrusted(utilityModel, principal.modelAllowList);
         lctx.status = 200; lctx.outcome = "ok";
         res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "private, no-store" });
         res.end(JSON.stringify(outcome.body));
@@ -6249,9 +6251,14 @@ export async function handleRequest(
         if (!res.writableEnded) res.end();
         return;
       }
+      if (outcome.retryAfterSeconds !== undefined) lctx.retryAfterS = outcome.retryAfterSeconds;
+      // A quota refusal carries the gateway's shared 429 detail (reason, scope, X-RateLimit-*).
+      const quotaFailure = outcome.quota === undefined ? null : describeQuotaFailure(outcome.quota, 0, principal);
+      if (quotaFailure !== null) recordRateLimited("quota");
       const env = makeError(outcome.code, {
-        message: outcome.message,
+        message: quotaFailure?.message ?? outcome.message,
         ...(outcome.retryAfterSeconds === undefined ? {} : { retryAfterSeconds: outcome.retryAfterSeconds }),
+        ...(quotaFailure === null ? {} : { quota: quotaFailure.quota, rateLimit: quotaFailure.rateLimit }),
       });
       lctx.status = env.status; lctx.outcome = env.status === 429 ? "rate_limited" : env.status >= 500 ? "error" : "bad_request";
       sendError(res, env);

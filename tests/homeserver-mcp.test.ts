@@ -166,6 +166,7 @@ let scopedKey = "";
 let creditKey = "";
 let grantKey = "";
 let utilKey = "";
+let utilOneRpmKey = "";
 
 beforeAll(async () => {
   const dir = mkdtempSync(join(tmpdir(), "hs-mcp-test-"));
@@ -197,6 +198,7 @@ beforeAll(async () => {
   creditKey = mintKey({ alias: "mcp-credit", tier: "guest", creditLimit: 100_000 }, DEFAULTS).plaintextKey;
   grantKey = mintKey({ alias: "mcp-grant", tier: "guest", modelAllowList: ["swarm-grant-model"] }, DEFAULTS).plaintextKey;
   utilKey = mintKey({ alias: "rest-prompt-util", tier: "guest", modelAllowList: ["swarm-grant-model"], rpm: 100 }, DEFAULTS).plaintextKey;
+  utilOneRpmKey = mintKey({ alias: "rest-prompt-util-1rpm", tier: "guest", modelAllowList: ["swarm-grant-model"], rpm: 1 }, DEFAULTS).plaintextKey;
 
   const gw = await import("../src/homeserver/gateway.js");
   const handle = await gw.startGateway();
@@ -1077,6 +1079,23 @@ describe("REST prompt utilities (INFER-627)", () => {
     expect(line).toBeDefined();
     expect(line).toContain("/v1/models/:model/tokenize");
     expect(line).not.toContain("secret-model-name");
+  });
+
+  it("answers a malformed model encoding with 400", async () => {
+    const r = await post("/v1/models/%E0/tokenize", { content: "hi" }, utilKey);
+    expect(r.status).toBe(400);
+    expect(((await r.json()) as { error: { code: string } }).error.code).toBe("invalid_request_error");
+  });
+
+  it("gives a quota refusal the shared 429 detail and rate-limit headers", async () => {
+    expect((await post("/v1/models/swarm-grant-model/tokenize", { content: "hi" }, utilOneRpmKey)).status).toBe(200);
+    const r = await post("/v1/models/swarm-grant-model/tokenize", { content: "hi" }, utilOneRpmKey);
+    expect(r.status).toBe(429);
+    expect(r.headers.get("x-ratelimit-limit")).toBe("1");
+    expect(r.headers.get("retry-after")).not.toBeNull();
+    const body = (await r.json()) as { error: { code: string; quota: { reason: string; scope: string } } };
+    expect(body.error.code).toBe("rate_limit_exceeded");
+    expect(body.error.quota).toMatchObject({ reason: "rpm", scope: "key" });
   });
 
   it("rejects a body that is not JSON", async () => {
