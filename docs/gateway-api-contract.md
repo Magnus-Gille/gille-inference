@@ -1103,8 +1103,10 @@ bound), `memory_admission` (host-memory admission refused a model start; answere
 `m5_memory_busy`; counted for HTTP, MCP `ask`, tokenize and prompt-utility refusals), `lane_busy`
 (single-flight audio-upload or embedding lane occupied), `upstream_busy` (an admitted SystemOne
 request whose backend answered 503, returned as `server_busy`), `gpu_lease` (a code_loop start could
-not take the GPU lease; code_loop `maintenance`, `busy` and memory refusals map to the reasons above).
-Counts cover refusals of inference work (HTTP, MCP `ask`/tokenize, prompt utilities, code_loop starts)
+not take the GPU lease; code_loop `maintenance`, `busy` and memory refusals map to the reasons above),
+`job_key_limit` / `job_gateway_limit` (an async ask-job submission hit a per-credential or gateway-wide
+active or retained cap; MCP answers `job_limit`). Counts cover refusals of inference work (HTTP, MCP
+`ask`/tokenize/`submit_batch`, prompt utilities, code_loop starts)
 on the GPU controller and its linked lanes, over a monotonic clock; conflicts on the admin maintenance
 endpoints are operator-command answers and are not counted; retries inside async ask jobs and
 the async image worker are excluded (their outcome is reported in the job). Like every
