@@ -9,7 +9,7 @@ import { listRuns } from "../src/homeserver/op/state.js";
 import type { CommandResult } from "../src/homeserver/op/host.js";
 import { CANARY, FakeM5, HOME, NODE, REPO, SHA } from "./op-fake-host.js";
 
-const CONFIG = readFileSync(new URL("../deploy/canary/current.json", import.meta.url), "utf8");
+const CONFIG = readFileSync(new URL("./fixtures/canary-lfm3.json", import.meta.url), "utf8");
 
 /** The fake M5 with the canary runner's dry run and receipt instead of gate B's. */
 class CanaryM5 extends FakeM5 {

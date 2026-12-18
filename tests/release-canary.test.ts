@@ -26,7 +26,7 @@ import {
 import type { HostSample, ProtectedUnitState } from "../src/homeserver/gate-b-calibration.js";
 import { boundFetch, portClosed, runArm, SELF_REVOKE_ALIAS, windowTtlSeconds } from "../scripts/release-canary.js";
 
-const TEXT = readFileSync(new URL("../deploy/canary/current.json", import.meta.url), "utf8");
+const TEXT = readFileSync(new URL("./fixtures/canary-lfm3.json", import.meta.url), "utf8");
 
 function mutate(fn: (c: Record<string, unknown>) => void): string {
   const c = JSON.parse(TEXT) as Record<string, unknown>;
@@ -73,11 +73,23 @@ describe("canary config", () => {
     ["a flag=value form", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--reasoning-budget=0"]; }],
     ["a negative value", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--reasoning-budget", "-1"]; }],
     ["a bad sha256", (c: Record<string, unknown>) => { c["ggufSha256"] = "abc"; }],
+    ["a draft model path (only built-in MTP is allowed)", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--spec-draft-model", "/home/magnus/x.gguf"]; }],
+    ["a draft model download", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--spec-draft-hf", "x/y"]; }],
     ["a start floor below the running floor", (c: Record<string, unknown>) => { c["minStartUsableGiB"] = 4; }],
     ["a start floor above the host", (c: Record<string, unknown>) => { c["minStartUsableGiB"] = 200; }],
     ["a fractional start floor", (c: Record<string, unknown>) => { c["minStartUsableGiB"] = 60.5; }],
   ])("refuses %s", (_name, fn) => {
     expect(() => parseCanaryConfig(mutate(fn))).toThrow(/canary config/);
+  });
+
+  it("accepts the reviewed live config (INFER-637 NemoChonk Nano)", () => {
+    const c = parseCanaryConfig(readFileSync(new URL("../deploy/canary/current.json", import.meta.url), "utf8"));
+    expect(c.ticket).toBe("INFER-637");
+    expect(c.ggufSha256).toBe("53b0abb97ec5ca6525bcfe12ff88abf8aa6dee3ea8633bfe5a3e615c3260a514");
+    expect(c.runtimeBin).toBe("/home/magnus/llama.cpp/releases/87a9305f08205364d0b1c3fcee77ef72f6477501/bin/llama-server");
+    expect(c.minStartUsableGiB).toBe(72);
+    expect(c.arms.map((a) => [a.label, a.required])).toEqual([["bf16-mxfp4", true], ["mtp2", false]]);
+    expect(c.arms[1]!.serverArgs).toContain("draft-mtp");
   });
 
   it("defaults the start floor to the running floor and enforces a configured one", () => {

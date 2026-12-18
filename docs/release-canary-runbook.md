@@ -74,6 +74,13 @@ exited 0, the tool-call gate (if configured) is `QUALIFIED`, no stop rule fired,
 released and llama-swap residency is unchanged. Only the summary table goes to the ticket; raw
 answers stay on the box.
 
+## Current config
+
+`deploy/canary/current.json` is INFER-637 (NemoChonk Nano 95B-A7B, own GGUF converted from the
+official MXFP4 checkpoint, runtime llama.cpp `87a9305`, start floor 72 GiB, optional built-in MTP
+arm with `--spec-type draft-mtp`). The INFER-583 LFM3 config is kept as a test fixture in
+`tests/fixtures/canary-lfm3.json`.
+
 ## Adding the next model
 
 Change `deploy/canary/current.json` in a PR: model id, GGUF path and sha256, runtime binary, port

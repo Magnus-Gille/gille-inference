@@ -1,18 +1,19 @@
 {
-  "ticket": "INFER-583",
-  "model": "lfm3-1.7b",
-  "gguf": "/home/magnus/models/lfm3-1.7b/LFM3-1.7B-Q8_0.gguf",
-  "ggufSha256": "8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6",
-  "runtimeBin": "/home/magnus/llama.cpp/releases/74e7f44650e264c311e777cd894e24f9847dc050/bin/llama-server",
-  "port": 5921,
+  "ticket": "INFER-637",
+  "model": "nemochonk-nano-95b-a7b",
+  "gguf": "/home/magnus/models/staging/infer-625-nemochonk-nano-mxfp4/gguf/nemochonk-nano-95b-a7b-mxfp4-mtp.gguf",
+  "ggufSha256": "53b0abb97ec5ca6525bcfe12ff88abf8aa6dee3ea8633bfe5a3e615c3260a514",
+  "runtimeBin": "/home/magnus/llama.cpp/releases/87a9305f08205364d0b1c3fcee77ef72f6477501/bin/llama-server",
+  "port": 5922,
   "windowSeconds": 5400,
+  "minStartUsableGiB": 72,
   "arms": [
     {
-      "label": "f16-nothink",
+      "label": "bf16-mxfp4",
       "required": true,
       "serverArgs": [
         "-c",
-        "262144",
+        "131072",
         "-ngl",
         "999",
         "-ub",
@@ -21,25 +22,52 @@
         "1",
         "--jinja",
         "-fa",
-        "on",
-        "-ctk",
-        "f16",
-        "-ctv",
-        "f16",
-        "--reasoning",
-        "off"
+        "on"
       ],
       "suiteArgs": [
         "--only",
         "text,long,speed",
         "--long-k",
-        "32,100,200",
+        "32,64,120",
         "--thinking-control",
         "none",
+        "--max-tokens",
+        "6144",
         "--suite-deadline",
-        "2400"
+        "2700"
       ],
       "toolcallTrials": 3
+    },
+    {
+      "label": "mtp2",
+      "required": false,
+      "minChildSecondsLeft": 1200,
+      "serverArgs": [
+        "-c",
+        "16384",
+        "-ngl",
+        "999",
+        "-np",
+        "1",
+        "--jinja",
+        "-fa",
+        "on",
+        "--spec-type",
+        "draft-mtp",
+        "--spec-draft-n-max",
+        "2"
+      ],
+      "suiteArgs": [
+        "--only",
+        "speed",
+        "--thinking-control",
+        "none",
+        "--max-tokens",
+        "2048",
+        "--suite-deadline",
+        "600"
+      ],
+      "toolcallTrials": 0
     }
   ]
 }

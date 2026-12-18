@@ -70,6 +70,8 @@ const SERVER_FLAGS = new Set([
   "-c", "-ngl", "-ub", "-b", "-np", "--jinja", "-fa", "-ctk", "-ctv", "--cache-ram", "-t", "--no-mmap",
   // Thinking control for templates that think by default (LFM3: enable_thinking=true).
   "--reasoning", "--reasoning-budget",
+  // Built-in MTP drafting from the same GGUF (NemoChonk, llama.cpp #35052). No draft model path.
+  "--spec-type", "--spec-draft-n-max",
 ]);
 const SUITE_FLAGS = new Set([
   "--only", "--long-k", "--long-tolerance", "--thinking-control", "--suite-deadline", "--speed-prompts",
