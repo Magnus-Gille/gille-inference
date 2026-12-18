@@ -6,10 +6,14 @@
 #
 # CPU only: no /dev/kfd or /dev/dri (PrivateDevices), -ngl 0, so it never takes GTT memory or the
 # GPU lease and never changes llama-swap residency. No network at all: it serves on
-# /run/gille-eval-cpu/<id>/llama.sock in a setgid directory owned by this unit's dynamic user and
-# the gateway's group (mode 2750, socket 0770 by UMask), so only root and the gateway can connect
-# and no other process can create or replace the socket. llama-server also requires a bearer key,
-# handed over as a systemd credential (never argv or env). Lower CPU priority than production.
+# /run/gille-eval-cpu/<id>/llama.sock. The unit runs as a dynamic user with the gateway's static
+# group (Group=gille-gateway), so systemd makes that directory <dynamic user>:gille-gateway 0750
+# and the socket comes out 0770 (UMask): only root and the gateway can connect, and nobody else
+# can create or replace the socket (the parent /run/gille-eval-cpu is root 0755). The group would
+# also let it read what the gateway's group can read, so those trees are made inaccessible here.
+# llama-server also requires a bearer key, handed over as a systemd credential (never argv or env);
+# EnvironmentFile and LoadCredential are read by systemd before the sandbox applies.
+# Lower CPU priority than production.
 #
 # Loading a model is an owner step inside the exclusive maintenance window (install.sh add), so the
 # unit never restarts itself and is not enabled at boot: after a crash or a reboot the gateway
@@ -23,11 +27,10 @@ ConditionPathExists=/etc/gille-inference/eval-cpu/%i.env
 Type=simple
 DynamicUser=yes
 User=gille-eval-cpu-%i
+Group=gille-gateway
 EnvironmentFile=/etc/gille-inference/eval-cpu/%i.env
 RuntimeDirectory=gille-eval-cpu/%i
 RuntimeDirectoryMode=0750
-ExecStartPre=+/bin/chgrp gille-gateway /run/gille-eval-cpu/%i
-ExecStartPre=+/bin/chmod 2750 /run/gille-eval-cpu/%i
 UMask=0007
 LoadCredential=apikey:/etc/gille-inference/eval-cpu/keys/%i.key
 ExecStart=/opt/gille-inference/eval-cpu/instances/%i/llama-server --api-key-file %d/apikey --model ${MODEL} --alias %i --host /run/gille-eval-cpu/%i/llama.sock -c ${CTX} -b ${CTX} -ub ${CTX} -ngl 0 -np 1 -t ${THREADS} -tb ${THREADS} --threads-http 4 --log-disable --no-slots --no-webui
@@ -45,6 +48,7 @@ PrivateDevices=true
 PrivateNetwork=true
 ProtectSystem=strict
 ProtectHome=true
+InaccessiblePaths=-/etc/gille-inference -/var/lib/gille-inference -/run/home-gateway -/run/user -/srv
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectKernelLogs=true

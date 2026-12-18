@@ -27,15 +27,20 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 MIN_FREE_GIB=${EVAL_CPU_MIN_FREE_GIB:-16}
 GATEWAY_GROUP=${EVAL_CPU_GATEWAY_GROUP:-gille-gateway}
 
-die() { echo "eval-cpu: $*" >&2; exit 1; }
+ARMED=0  # once 1, every exit path goes through fail() (see add)
+die() { if (( ARMED )); then fail "$*"; fi; echo "eval-cpu: $*" >&2; exit 1; }
+# Run a long command in the background and wait for it, so a TERM/INT/HUP trap runs at once
+# instead of after the command (the window's SIGKILL follows 3 s after its SIGTERM).
+bg_wait() { "$@" & wait $!; }
 [[ $(id -u) -eq 0 ]] || die "run with sudo"
 hex64() { [[ $1 =~ ^[0-9a-f]{64}$ ]] || die "$2 must be 64 lowercase hex characters"; }
 hex40() { [[ $1 =~ ^[0-9a-f]{40}$ ]] || die "$2 must be 40 lowercase hex characters"; }
-valid_id() { [[ $1 =~ ^[a-z0-9][a-z0-9.-]{0,63}$ ]] || die "invalid id"; }
+# Ids name the unit's dynamic user gille-eval-cpu-<id>, which systemd limits to 31 characters.
+valid_id() { [[ $1 =~ ^[a-z0-9][a-z0-9-]{0,15}$ ]] || die "invalid id (a-z, 0-9, '-', at most 16 characters)"; }
 copy_verified() { # src dest sha mode: copy into a root-owned temp file, hash the copy, then rename
   local tmp; tmp=$(mktemp "$2.XXXXXX")
-  cat -- "$1" >"$tmp"
-  [[ $(sha256sum "$tmp" | cut -d' ' -f1) == "$3" ]] || { rm -f "$tmp"; die "sha256 of the copy of $1 does not match"; }
+  bg_wait cp --no-preserve=all -- "$1" "$tmp"
+  [[ $(bg_wait sha256sum "$tmp" | cut -d' ' -f1) == "$3" ]] || { rm -f "$tmp"; die "sha256 of the copy of $1 does not match"; }
   chown root:root "$tmp"; chmod "$4" "$tmp"; mv -f "$tmp" "$2"
 }
 oom_kills() { awk '$1 == "oom_kill" { print $2 }' /proc/vmstat; }
@@ -74,7 +79,8 @@ add)
   window_left() { (( deadline - $(date +%s%3N) >= $1 * 1000 )) || die "less than $1 s left in the maintenance window"; }
   window_left 300
   getent group "$GATEWAY_GROUP" >/dev/null || die "group $GATEWAY_GROUP does not exist"
-  [[ $GATEWAY_GROUP == gille-gateway ]] || grep -q "chgrp $GATEWAY_GROUP " "$HERE/$UNIT" || die "the unit template grants the socket to gille-gateway, not $GATEWAY_GROUP"
+  grep -qx "Group=$GATEWAY_GROUP" "$HERE/$UNIT" || die "the unit template grants the socket to another group than $GATEWAY_GROUP"
+  getent passwd "$GATEWAY_GROUP" >/dev/null || die "user $GATEWAY_GROUP (the gateway) does not exist"
   command -v node >/dev/null || die "node is needed to check the decision"
   file=$(basename -- "$src"); [[ $file =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.gguf$ ]] || die "unexpected GGUF file name"
   rt=$ROOT/runtime/$commit
@@ -87,6 +93,9 @@ add)
   # From here every failure, error or signal stops the instance and leaves no attestation: no
   # half-installed or unverified instance keeps serving (it is never enabled at boot either).
   fail() {
+    # With set -E a failing $( ) runs this in the subshell first: leave the cleanup to the parent.
+    [[ $BASHPID == "$$" ]] || exit 1
+    ARMED=0
     trap - ERR TERM INT HUP
     rm -f "$ATT/$id.json"
     journalctl -u "$unit" -n 20 --no-pager >&2 || true
@@ -97,6 +106,7 @@ add)
   set -E
   trap 'fail "a command failed (line $LINENO)"' ERR
   trap 'fail "interrupted (window expired or stopped)"' TERM INT HUP
+  ARMED=1
   rm -f "$ATT/$id.json"
 
   # Content-addressed: one directory per GGUF hash, so another instance's model with the same file
@@ -118,21 +128,29 @@ add)
   window_left 240
   before=$(oom_kills)
   systemctl daemon-reload
-  systemctl restart "$unit"
-  ucurl() { curl --unix-socket "$sock" "$@"; }
+  bg_wait systemctl restart "$unit"
+  ucurl() { bg_wait curl --unix-socket "$sock" "$@"; }
   up=no
   for _ in $(seq 120); do
+    window_left 60
     if ucurl -fsS --max-time 2 http://eval-cpu/health >/dev/null 2>&1; then up=yes; break; fi
     systemctl is-active --quiet "$unit" || fail "unit stopped"
-    sleep 1
+    bg_wait sleep 1
   done
-  [[ $up == yes ]] || fail "no /health after 120 s"
+  [[ $up == yes ]] || fail "no /health after 120 tries"
   # The socket must be served by this unit's process and reachable only by root and the gateway.
   main=$(systemctl show -p MainPID --value "$unit")
-  owner=$(ss -Hxlp "src $sock" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u)
+  # PrivateNetwork: UNIX sockets are listed per network namespace, so look inside the unit's.
+  owner=$(nsenter -t "$main" -n ss -Hxlp "src $sock" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u || true)
   [[ $owner == "$main" ]] || fail "$sock is not served by $unit (MainPID $main)"
-  [[ $(stat -c '%G %a' "$(dirname "$sock")") == "$GATEWAY_GROUP 2750" ]] || fail "socket directory is not $GATEWAY_GROUP 2750"
+  [[ $(stat -c '%G %a' "$(dirname "$sock")") == "$GATEWAY_GROUP 750" ]] || fail "socket directory is not $GATEWAY_GROUP 750"
   [[ $(stat -c '%G' "$sock") == "$GATEWAY_GROUP" && $(( 0$(stat -c '%a' "$sock") & 07 )) == 0 ]] || fail "socket is not group $GATEWAY_GROUP without world access"
+  # Prove access the way it is used: the gateway's account can connect, nobody else can.
+  bg_wait runuser -u "$GATEWAY_GROUP" -- curl -fsS --max-time 5 --unix-socket "$sock" http://eval-cpu/health >/dev/null \
+    || fail "the gateway account cannot reach $sock"
+  if bg_wait runuser -u nobody -- curl -fsS --max-time 5 --unix-socket "$sock" http://eval-cpu/health >/dev/null 2>&1; then
+    fail "nobody can reach $sock"
+  fi
   code=$(ucurl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST -H 'content-type: application/json' \
     -d '{"model":"'"$id"'","state":"x","questions":{"q":{"type":"noul","instructions":"?"}}}' http://eval-cpu/v1/systemone)
   [[ $code == 401 ]] || fail "/v1/systemone without the key answered $code, not 401"

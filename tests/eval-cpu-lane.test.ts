@@ -27,7 +27,7 @@ describe("parseEvalCpuModels (INFER-597)", () => {
     expect(parseEvalCpuModels("  ", [])).toEqual([]);
   });
 
-  it.each(["Josev", "a/b", "../x", "laya,laya", "clef-flash", "embeddinggemma-2"])("refuses %s", (raw) => {
+  it.each(["Josev", "a/b", "../x", "laya,laya", "clef-flash", "embeddinggemma-2", "laya.v2", "a-very-long-model-id"])("refuses %s", (raw) => {
     expect(() => parseEvalCpuModels(raw, ["clef-flash", "embeddinggemma-2"])).toThrow(/HOMESERVER_EVAL_CPU_MODELS/);
   });
 

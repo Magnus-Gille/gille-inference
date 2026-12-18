@@ -26,6 +26,7 @@ export interface EvalCpuModel {
 
 const MODEL_ID = /^[a-z0-9][a-z0-9.-]{0,63}$/;
 const KEY = /^[0-9a-f]{64}$/;
+const EVAL_ID = /^[a-z0-9][a-z0-9-]{0,15}$/;
 
 /**
  * The bearer key the gateway presents to `model`'s sidecar (INFER-597): one line of 64 hex
@@ -58,7 +59,8 @@ export function parseEvalCpuModels(raw: string | undefined, reserved: readonly s
   }
   const models: EvalCpuModel[] = [];
   for (const id of raw.split(",").map((s) => s.trim()).filter(Boolean)) {
-    if (!MODEL_ID.test(id)) throw new Error(`HOMESERVER_EVAL_CPU_MODELS: invalid model id '${id}'.`);
+    // The id also names the sidecar's systemd dynamic user (gille-eval-cpu-<id>, at most 31 chars).
+    if (!EVAL_ID.test(id)) throw new Error(`HOMESERVER_EVAL_CPU_MODELS: invalid model id '${id}' (a-z, 0-9, '-', at most 16).`);
     if (models.some((m) => m.id === id)) throw new Error(`HOMESERVER_EVAL_CPU_MODELS: duplicate model id '${id}'.`);
     if (reserved.includes(id)) {
       throw new Error(`HOMESERVER_EVAL_CPU_MODELS: '${id}' is already served by another surface; an id has one backend.`);

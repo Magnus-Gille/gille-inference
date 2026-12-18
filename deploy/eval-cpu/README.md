@@ -14,7 +14,8 @@ takes host memory that GPU models share, so `install.sh add` loads only inside t
 verified exclusive maintenance window (AGENTS.md, INFER-563): it must run as the child of
 `npm run maintenance:run`, which drains and fences every lane until the command exits. It refuses
 with less than 5 minutes of window left and re-checks the deadline before the restart and before the
-attestation; a signal from the expiring window stops the instance. The check trusts the environment
+attestation and on every health poll; a signal from the expiring window stops the instance at once
+(long steps run in the background so the trap is not delayed). The check trusts the environment
 `maintenance:run` sets: it guards against operator mistakes and is not a security boundary. Inside the window it also refuses with less than
 16 GiB of usable memory free, fails on any OOM kill during the start, and requires an authenticated
 decision with a valid probability before it enables and attests the unit. Any failure stops and
@@ -25,11 +26,16 @@ no window.
 
 ## Only the gateway can use a sidecar
 
-Each sidecar serves on `/run/gille-eval-cpu/<id>/llama.sock`. The directory belongs to the unit's
-dynamic user and the `gille-gateway` group with mode 2750 (setgid), and the socket is 0770: only
-root and the gateway can connect, and no other process can create or replace the socket, also
-while the unit is stopped (the parent is root-owned). `install.sh add` checks owner, group and mode
-and that the unit's own process serves the socket.
+Each sidecar serves on `/run/gille-eval-cpu/<id>/llama.sock`. The unit runs as a dynamic user with
+the gateway's static group (`Group=gille-gateway`), so systemd makes the directory
+`<dynamic user>:gille-gateway 0750` and the socket is 0770: only root and the gateway can connect,
+and no other process can create or replace the socket, also while the unit is stopped (the
+directory is removed and its parent is root-owned). Because the group would also let the sidecar
+read what the gateway's group can read, `/etc/gille-inference`, `/var/lib/gille-inference`,
+`/run/home-gateway`, `/run/user` and `/srv` are inaccessible inside the unit, `/home` is hidden and
+it has no network. `install.sh add` checks group and mode, that the unit's own process serves the
+socket (looked up inside its network namespace), and that the gateway account can connect while
+`nobody` cannot. Ids are at most 16 characters of `a-z0-9-`, because they name the unit's user.
 
 On top of that each instance has a random 64-hex bearer key in
 `/etc/gille-inference/eval-cpu/keys/<id>.key` (directory `root:gille-gateway 0750`, file `0640`).
