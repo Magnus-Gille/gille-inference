@@ -856,7 +856,7 @@ describe("portal page content", () => {
       expect(row).toContain("CPU eval lane");
       expect(row.match(/<td>/g)).toHaveLength(3);
       expect(row).toContain("POST<br><span class=\"mono api-path\">/v1/systemone</span>");
-      expect(row).toContain("Project eval grant only<br>Ordinary credits");
+      expect(row).toContain("Granted project keys only<br>Ordinary credits");
     }
     for (const [model, name, provider] of [
       ["clef-flash", "Clef Flash", "Cloudflare"],

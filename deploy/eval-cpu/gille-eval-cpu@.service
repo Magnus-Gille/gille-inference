@@ -1,15 +1,19 @@
 # CPU eval lane sidecar, one instance per model (INFER-597). Installed by deploy/eval-cpu/install.sh;
 # do not edit by hand. The instance name is the gateway model id (josev-2b, laya). Its root-owned
-# /etc/gille-inference/eval-cpu/<id>.env fixes MODEL, PORT, CTX and THREADS. The runtime is this
+# /etc/gille-inference/eval-cpu/<id>.env fixes MODEL, CTX and THREADS. The runtime is this
 # instance's own root-owned copy of one hash-checked, immutable llama.cpp CPU build, so the
 # attestation names exactly the build the instance runs.
 #
-# Only the gateway may use it: llama-server requires a bearer key that systemd hands over as a
-# credential (never argv or env); the gateway reads the same key from a root:<gateway group> 0640 file.
-#
 # CPU only: no /dev/kfd or /dev/dri (PrivateDevices), -ngl 0, so it never takes GTT memory or the
-# GPU lease and never changes llama-swap residency. Loopback only; the gateway is its sole client.
-# Lower CPU priority than production (Nice, CPUWeight) and a hard memory cap.
+# GPU lease and never changes llama-swap residency. No network at all: it serves on
+# /run/gille-eval-cpu/<id>/llama.sock in a setgid directory owned by this unit's dynamic user and
+# the gateway's group (mode 2750, socket 0770 by UMask), so only root and the gateway can connect
+# and no other process can create or replace the socket. llama-server also requires a bearer key,
+# handed over as a systemd credential (never argv or env). Lower CPU priority than production.
+#
+# Loading a model is an owner step inside the exclusive maintenance window (install.sh add), so the
+# unit never restarts itself and is not enabled at boot: after a crash or a reboot the gateway
+# answers 502 for this model until the owner runs `add` again.
 [Unit]
 Description=Gille CPU eval lane sidecar %i (INFER-597)
 After=network.target
@@ -20,10 +24,14 @@ Type=simple
 DynamicUser=yes
 User=gille-eval-cpu-%i
 EnvironmentFile=/etc/gille-inference/eval-cpu/%i.env
+RuntimeDirectory=gille-eval-cpu/%i
+RuntimeDirectoryMode=0750
+ExecStartPre=+/bin/chgrp gille-gateway /run/gille-eval-cpu/%i
+ExecStartPre=+/bin/chmod 2750 /run/gille-eval-cpu/%i
+UMask=0007
 LoadCredential=apikey:/etc/gille-inference/eval-cpu/keys/%i.key
-ExecStart=/opt/gille-inference/eval-cpu/instances/%i/llama-server --api-key-file %d/apikey --model ${MODEL} --alias %i --host 127.0.0.1 --port ${PORT} -c ${CTX} -b ${CTX} -ub ${CTX} -ngl 0 -np 1 -t ${THREADS} -tb ${THREADS} --threads-http 4 --log-disable --no-slots --no-webui
-Restart=on-failure
-RestartSec=5
+ExecStart=/opt/gille-inference/eval-cpu/instances/%i/llama-server --api-key-file %d/apikey --model ${MODEL} --alias %i --host /run/gille-eval-cpu/%i/llama.sock -c ${CTX} -b ${CTX} -ub ${CTX} -ngl 0 -np 1 -t ${THREADS} -tb ${THREADS} --threads-http 4 --log-disable --no-slots --no-webui
+Restart=no
 Nice=10
 CPUWeight=20
 CPUQuota=800%
@@ -34,6 +42,7 @@ TasksMax=64
 NoNewPrivileges=true
 PrivateTmp=true
 PrivateDevices=true
+PrivateNetwork=true
 ProtectSystem=strict
 ProtectHome=true
 ProtectKernelTunables=true
@@ -49,9 +58,5 @@ LockPersonality=true
 MemoryDenyWriteExecute=true
 SystemCallArchitectures=native
 CapabilityBoundingSet=
-RestrictAddressFamilies=AF_UNIX AF_INET
+RestrictAddressFamilies=AF_UNIX
 IPAddressDeny=any
-IPAddressAllow=localhost
-
-[Install]
-WantedBy=multi-user.target

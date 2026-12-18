@@ -1477,7 +1477,8 @@ HOMESERVER_SERVED_MODEL_IDENTITY=shadow       # off | shadow (default) | enforce
 HOMESERVER_HOST_SNAPSHOT_DIR=/var/lib/m5-observe   # INFER-594: where host_snapshot reads the observer's snapshot (docs/m5-observe.md)
 HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS=          # INFER-594: comma-separated OAuth grant ids (`oauth list`) that may call host_snapshot; empty = owner agent/admin keys only
 HOMESERVER_SYSTEMONE_MODELS=                  # comma-separated enabled decision-model IDs; empty disables /v1/systemone, but known Clef remains excluded from chat/delegation. Stage before roster entry; issue explicit guest grants only after live checks.
-HOMESERVER_EVAL_CPU_MODELS=                   # INFER-597: id=http://127.0.0.1:<port>/v1,... CPU eval-lane decision models served by their own gille-eval-cpu@<id> sidecar (not llama-swap); explicit grant only; never take the GPU slot. Must not repeat an HOMESERVER_SYSTEMONE_MODELS id.
+HOMESERVER_EVAL_CPU_MODELS=                   # INFER-597: comma-separated ids of CPU eval-lane decision models, each served by its own gille-eval-cpu@<id> sidecar on <socket dir>/<id>/llama.sock (not llama-swap); allow-list grant only; never take the GPU slot. Must not repeat a decision, embedding or grant-only id.
+HOMESERVER_EVAL_CPU_SOCKET_DIR=/run/gille-eval-cpu  # INFER-597: parent of the sidecars' socket directories
 HOMESERVER_EVAL_CPU_KEY_DIR=/etc/gille-inference/eval-cpu/keys  # INFER-597: per-sidecar bearer keys <id>.key (root:gateway group 0640); missing key = 502, no dispatch
 HOMESERVER_EVAL_CPU_MAX_INFLIGHT=4            # INFER-597: concurrent CPU eval-lane requests in total (1-16)
 HOMESERVER_EVAL_CPU_MIN_AVAILABLE_GIB=8       # INFER-597: refuse eval-lane calls with 503 m5_memory_busy below this usable MemAvailable
@@ -1591,9 +1592,11 @@ loopback sidecar, one `gille-eval-cpu@<id>.service` per model (`-ngl 0`, no GPU 
 [`deploy/eval-cpu/`](../../deploy/eval-cpu/README.md); then list them in
 `HOMESERVER_EVAL_CPU_MODELS` and redeploy.
 
-- `POST /v1/systemone` with such an id goes to its sidecar. It needs an explicit grant (System One
-  grant or the key's allow-list); open guest keys and owner keys with an empty allow-list behave as
-  for any decision model. Credits, quotas and the request log are the same as for GPU decision
+- `POST /v1/systemone` with such an id goes to its sidecar's UNIX socket
+  (`HOMESERVER_EVAL_CPU_SOCKET_DIR/<id>/llama.sock`, reachable only by root and the gateway's
+  group). A guest key must name the id in its model allow-list (`--models`; the System One grant
+  endpoint accepts only the reviewed GPU decision ids); open guest keys never reach it. Owner keys
+  follow the decision-model rule: an empty allow-list may call it. Credits, quotas and the request log are the same as for GPU decision
   models.
 - The lane never takes the serial GPU admission slot and never starts or evicts a GPU model. It has
   its own slots (`HOMESERVER_EVAL_CPU_MAX_INFLIGHT`, default 4). A key's `max_parallel` counts
@@ -1602,11 +1605,13 @@ loopback sidecar, one `gille-eval-cpu@<id>.service` per model (`-ngl 0`, no GPU 
   window's drain waits for running CPU work too, and lifting the fence resumes queued CPU requests.
 - The gateway authenticates to each sidecar with that sidecar's bearer key from
   `HOMESERVER_EVAL_CPU_KEY_DIR`; other local processes get 401. A missing or malformed key file
-  gives `502 upstream_unavailable` without dispatch.
+  gives `502 upstream_unavailable` without dispatch, and so does a stopped sidecar (its socket is
+  gone; sidecars never restart themselves and need `install.sh add` inside a window again).
 - Below `HOMESERVER_EVAL_CPU_MIN_AVAILABLE_GIB` (default 8) of usable free memory, or when memory
   cannot be read, a call gets `503 m5_memory_busy` with `Retry-After` and reaches no sidecar.
-- A successful response carries `x-gille-model: <id>` and, when the root-owned attestation written
-  by `install.sh add` is valid, `x-gille-model-sha256` (GGUF) and `x-gille-runtime-commit`.
+- A successful response carries `x-gille-model: <id>` and, when the same valid root-owned
+  attestation (written by `install.sh add`) stood before dispatch and after the answer,
+  `x-gille-model-sha256` (GGUF) and `x-gille-runtime-commit`. During an upgrade they are left out.
   `GET /v1/models` lists the model only to keys granted it, with `lane: "eval-cpu"` and the same
   `attestation` object as grant-only models.
 - Decision models return probabilities, not sampled text, so there are no sampling parameters to

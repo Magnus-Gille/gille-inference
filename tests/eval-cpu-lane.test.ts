@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { initDb } from "../src/db.js";
 import type { HostMemoryReadResult } from "../src/homeserver/host-memory-admission.js";
 import {
-  evalCpuBaseUrl,
+  evalCpuSocketPath,
   evalCpuIdentityHeaders,
   evalCpuMemoryRefusal,
   parseEvalCpuModels,
@@ -17,35 +17,30 @@ import {
 import { AdmissionController, AdmissionRejected } from "../src/homeserver/admission.js";
 
 describe("parseEvalCpuModels (INFER-597)", () => {
-  it("parses id=loopback /v1 pairs", () => {
-    expect(parseEvalCpuModels("josev-2b=http://127.0.0.1:8111/v1, laya=http://127.0.0.1:8112/v1", ["clef-flash"]))
-      .toEqual([{ id: "josev-2b", baseUrl: "http://127.0.0.1:8111/v1" }, { id: "laya", baseUrl: "http://127.0.0.1:8112/v1" }]);
+  it("parses ids into per-id sockets", () => {
+    expect(parseEvalCpuModels(" josev-2b, laya ", ["clef-flash"])).toEqual([
+      { id: "josev-2b", socketPath: "/run/gille-eval-cpu/josev-2b/llama.sock" },
+      { id: "laya", socketPath: "/run/gille-eval-cpu/laya/llama.sock" },
+    ]);
+    expect(parseEvalCpuModels("laya", [], "/tmp/x")).toEqual([{ id: "laya", socketPath: "/tmp/x/laya/llama.sock" }]);
     expect(parseEvalCpuModels(undefined, [])).toEqual([]);
     expect(parseEvalCpuModels("  ", [])).toEqual([]);
   });
 
-  it.each([
-    "josev-2b",
-    "josev-2b=http://localhost:8111/v1",
-    "josev-2b=http://192.0.2.10:8111/v1",
-    "josev-2b=https://127.0.0.1:8111/v1",
-    "josev-2b=http://127.0.0.1/v1",
-    "josev-2b=http://127.0.0.1:8111/",
-    "josev-2b=http://127.0.0.1:8111/v1/",
-    "josev-2b=http://u:p@127.0.0.1:8111/v1",
-    "Josev=http://127.0.0.1:8111/v1",
-    "a=http://127.0.0.1:8111/v1,a=http://127.0.0.1:8112/v1",
-    "a=http://127.0.0.1:8111/v1,b=http://127.0.0.1:8111/v1",
-    "clef-flash=http://127.0.0.1:8111/v1",
-  ])("refuses %s", (raw) => {
-    expect(() => parseEvalCpuModels(raw, ["clef-flash"])).toThrow(/HOMESERVER_EVAL_CPU_MODELS/);
+  it.each(["Josev", "a/b", "../x", "laya,laya", "clef-flash", "embeddinggemma-2"])("refuses %s", (raw) => {
+    expect(() => parseEvalCpuModels(raw, ["clef-flash", "embeddinggemma-2"])).toThrow(/HOMESERVER_EVAL_CPU_MODELS/);
+  });
+
+  it("refuses a relative socket directory", () => {
+    expect(() => parseEvalCpuModels("laya", [], "run/x")).toThrow(/SOCKET_DIR/);
+    expect(() => parseEvalCpuModels("laya", [], "/run/../etc")).toThrow(/SOCKET_DIR/);
   });
 
   it("looks up a sidecar by exact id only", () => {
-    const models = [{ id: "laya", baseUrl: "http://127.0.0.1:8112/v1" }];
-    expect(evalCpuBaseUrl(models, "laya")).toBe("http://127.0.0.1:8112/v1");
-    expect(evalCpuBaseUrl(models, "Laya")).toBeNull();
-    expect(evalCpuBaseUrl(models, "clef-flash")).toBeNull();
+    const models = [{ id: "laya", socketPath: "/run/gille-eval-cpu/laya/llama.sock" }];
+    expect(evalCpuSocketPath(models, "laya")).toBe("/run/gille-eval-cpu/laya/llama.sock");
+    expect(evalCpuSocketPath(models, "Laya")).toBeNull();
+    expect(evalCpuSocketPath(models, "clef-flash")).toBeNull();
   });
 
   it("parses bounded integers", () => {
@@ -142,13 +137,13 @@ describe("lane controller follows the main maintenance fence (INFER-597)", () =>
 let gpuBackend: Server;
 let evalSidecar: Server;
 let gpuPort = 0;
-let evalPort = 0;
+let socketDir = "";
 let gpuSystemOneCalls = 0;
 let evalCalls = 0;
 let gpuHold = false;
 const heldGpu: ServerResponse[] = [];
 let evalSidecar2: Server;
-let evalPort2 = 0;
+
 let availableGib = 90;
 let gatewayPort = 0;
 let stopGateway: (() => Promise<void>) | null = null;
@@ -163,6 +158,10 @@ const DEFAULTS = { rpm: 1000, tpm: 1_000_000, dailyTokenBudget: 0, maxParallel: 
 function decisionAnswer(res: ServerResponse): void {
   res.writeHead(200, { "content-type": "application/json" });
   res.end(JSON.stringify({ answers: { urgent: { type: "noul", noul: 0.9 } }, usage: { input_tokens: 12, output_tokens: 0 } }));
+}
+
+function listenSocket(server: Server, path: string): Promise<void> {
+  return new Promise((resolve) => server.listen(path, () => resolve()));
 }
 
 function listen(server: Server): Promise<number> {
@@ -216,8 +215,11 @@ beforeAll(async () => {
   evalSidecar = createServer(sidecar);
   evalSidecar2 = createServer(sidecar);
   gpuPort = await listen(gpuBackend);
-  evalPort = await listen(evalSidecar);
-  evalPort2 = await listen(evalSidecar2);
+  socketDir = join(dir, "sock");
+  mkdirSync(join(socketDir, "josev-2b"), { recursive: true });
+  mkdirSync(join(socketDir, "laya"), { recursive: true });
+  await listenSocket(evalSidecar, join(socketDir, "josev-2b", "llama.sock"));
+  await listenSocket(evalSidecar2, join(socketDir, "laya", "llama.sock"));
 
   process.env["LMSTUDIO_BASE_URL"] = `http://127.0.0.1:${gpuPort}/v1`;
   process.env["HOMESERVER_HOST"] = "127.0.0.1";
@@ -226,7 +228,8 @@ beforeAll(async () => {
   process.env["HOMESERVER_OWNER_QUEUE_MAX_MS"] = "500";
   process.env["HOMESERVER_BUSY_RETRY_AFTER_S"] = "2";
   process.env["HOMESERVER_SYSTEMONE_MODELS"] = "clef-flash";
-  process.env["HOMESERVER_EVAL_CPU_MODELS"] = `josev-2b=http://127.0.0.1:${evalPort}/v1,laya=http://127.0.0.1:${evalPort2}/v1`;
+  process.env["HOMESERVER_EVAL_CPU_MODELS"] = "josev-2b,laya";
+  process.env["HOMESERVER_EVAL_CPU_SOCKET_DIR"] = socketDir;
   process.env["HOMESERVER_EVAL_CPU_MAX_INFLIGHT"] = "2";
   process.env["HOMESERVER_EVAL_CPU_MIN_AVAILABLE_GIB"] = "8";
   process.env["HOMESERVER_MODEL_ATTESTATION_DIR"] = attestationDir;
@@ -264,7 +267,7 @@ afterAll(async () => {
   await new Promise<void>((r) => evalSidecar.close(() => r()));
   await new Promise<void>((r) => evalSidecar2.close(() => r()));
   for (const name of ["HOMESERVER_EVAL_CPU_MODELS", "HOMESERVER_EVAL_CPU_MAX_INFLIGHT", "HOMESERVER_EVAL_CPU_MIN_AVAILABLE_GIB",
-    "HOMESERVER_MODEL_ATTESTATION_DIR", "HOMESERVER_EVAL_CPU_KEY_DIR", "HOMESERVER_HOST_MEMORY_ADMISSION", "HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB"]) delete process.env[name];
+    "HOMESERVER_MODEL_ATTESTATION_DIR", "HOMESERVER_EVAL_CPU_KEY_DIR", "HOMESERVER_EVAL_CPU_SOCKET_DIR", "HOMESERVER_HOST_MEMORY_ADMISSION", "HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB"]) delete process.env[name];
 });
 
 beforeEach(() => {
@@ -365,6 +368,17 @@ describe("CPU eval lane through the gateway (INFER-597)", () => {
       writeFileSync(join(attestationDir, ".tmp"), original, { mode: 0o644 });
       chmodSync(join(attestationDir, ".tmp"), 0o644);
       renameSync(join(attestationDir, ".tmp"), path);
+    }
+  });
+
+  it("answers 502 when a sidecar's socket is gone, without a 500", async () => {
+    const key = mintKey({ alias: `gone-${randomUUID()}`, tier: "guest", modelAllowList: ["laya"], creditLimit: 100000 }, DEFAULTS);
+    await new Promise<void>((r) => evalSidecar2.close(() => r()));
+    try {
+      const res = await decide(key.plaintextKey, "laya");
+      expect(res.status).toBe(502);
+    } finally {
+      await listenSocket(evalSidecar2, join(socketDir, "laya", "llama.sock"));
     }
   });
 

@@ -125,7 +125,8 @@ import { parseMultipart } from "./multipart.js";
 import { AudioUploadAdmission } from "./audio-upload-admission.js";
 import { parseImageRequest, isImageRequestError, IMAGE_MODEL_IDS } from "./image-request.js";
 import { autoExcludedModels, grantOnlyDenied, readAttestation, readRootOwnedFile, type PublishedAttestation } from "./grant-only-models.js";
-import { evalCpuBaseUrl, evalCpuIdentityHeaders, evalCpuMemoryRefusal, readEvalCpuKey } from "./eval-cpu-lane.js";
+import { evalCpuIdentityHeaders, evalCpuMemoryRefusal, evalCpuSocketPath, readEvalCpuKey } from "./eval-cpu-lane.js";
+import { Agent as UndiciAgent } from "undici";
 import { isSystemOneDecisionModel, parseSystemOneBody, SystemOneRequestError, SystemOneResponseError, systemOneTokenReservation,
   SYSTEMONE_MAX_BODY_BYTES,
   validateSystemOneResponse, type SystemOneRequest } from "./systemone-request.js";
@@ -1697,6 +1698,17 @@ function readEvalAttestation(cfg: HomeserverConfig, model: string): PublishedAtt
     (dir, file) => readRootOwnedFile(dir, file, cfg.modelAttestationOwnerUid ?? 0));
 }
 
+/** One keep-alive dispatcher per sidecar socket (INFER-597). */
+const evalSocketDispatchers = new Map<string, UndiciAgent>();
+function evalSocketDispatcher(socketPath: string): UndiciAgent {
+  let agent = evalSocketDispatchers.get(socketPath);
+  if (agent === undefined) {
+    agent = new UndiciAgent({ connect: { socketPath } });
+    evalSocketDispatchers.set(socketPath, agent);
+  }
+  return agent;
+}
+
 const evalLaneControllers = new WeakMap<AdmissionController, AdmissionController>();
 function evalLaneController(controller: AdmissionController, cfg: HomeserverConfig): AdmissionController {
   let lane = evalLaneControllers.get(controller);
@@ -1901,10 +1913,10 @@ async function handleSystemOneProxy(
   }
   // INFER-597: a CPU eval-lane model has its own sidecar. It never starts a GPU model, so it takes
   // no start lease and no eviction credit; a free-memory floor refuses it on a full host instead.
-  const evalBaseUrl = evalCpuBaseUrl(cfg.evalCpuModels ?? [], req.model);
+  const evalSocket = evalCpuSocketPath(cfg.evalCpuModels ?? [], req.model);
   let evalKey: string | null = null;
   let evalAttestationBefore: PublishedAttestation | null = null;
-  if (evalBaseUrl !== null) {
+  if (evalSocket !== null) {
     const read = await (memoryDeps.readMemory ?? readHostMemory)().catch(() => null);
     if (evalCpuMemoryRefusal(read?.ok === true ? read.memory : null, cfg.evalCpuMinAvailableBytes)) {
       lctx.status = 503;
@@ -1938,7 +1950,7 @@ async function handleSystemOneProxy(
       return ZERO_RESULT;
     }
   }
-  const { rejection: memoryRejection, lease: startLease } = evalBaseUrl !== null
+  const { rejection: memoryRejection, lease: startLease } = evalSocket !== null
     ? { rejection: null, lease: null }
     : await admitHostMemoryWithLease(cfg.hostMemoryAdmission, req.model, memoryDeps, req.model);
   // A caller that left during the observation is not dispatched (the close listener below is
@@ -1973,13 +1985,15 @@ async function handleSystemOneProxy(
   });
   try {
     // INFER-352: the backend's HTTP answer ends this request's start lease; a failed call keeps it.
-    const upstream = await dispatchHoldingLease(startLease, () => fetch(`${evalBaseUrl ?? cfg.lmStudioBaseUrl}/systemone`, {
+    const upstream = await dispatchHoldingLease(startLease, () => fetch(evalSocket !== null ? "http://eval-cpu/v1/systemone" : `${cfg.lmStudioBaseUrl}/systemone`, {
       method: "POST",
       headers: { "content-type": "application/json", ...currentTraceHeaders(),
         ...(evalKey !== null ? { authorization: `Bearer ${evalKey}` } : {}) },
       body: JSON.stringify(req.body),
       signal: AbortSignal.any([AbortSignal.timeout(cfg.callTimeoutMs), clientGone.signal]),
-    }));
+      // INFER-597: the sidecar's UNIX socket, which only root and the gateway's group can reach.
+      ...(evalSocket !== null ? { dispatcher: evalSocketDispatcher(evalSocket) } : {}),
+    } as RequestInit));
     // Project a closed code only; never forward upstream messages or HTML.
     if (!upstream.ok) {
       // Only Clef's reviewed template (ubatch = ctx = contract) gives a 500 that can mean "input too large".
@@ -2000,7 +2014,7 @@ async function handleSystemOneProxy(
     const payload = await upstream.json() as unknown;
     const inputTokens = validateSystemOneResponse(payload, req);
     const billableTokens = systemOneBillableTokens(payload, req, inputTokens);
-    if (evalBaseUrl !== null) {
+    if (evalSocket !== null) {
       // INFER-597: name the build that answered, from the root-owned attestation only, and only
       // when the same attestation stood before dispatch and after the answer: an upgrade replaces
       // it (removed before the restart, rewritten after checks), so a changed or missing one
@@ -6126,7 +6140,7 @@ export async function handleRequest(
           backoff: { scope: "key_model", retry_after_seconds: backoff.retry_after_seconds, unavailable_until: backoff.unavailable_until } }));
         return;
       }
-      const laneController = evalCpuBaseUrl(cfg.evalCpuModels ?? [], parsed.model) !== null
+      const laneController = evalCpuSocketPath(cfg.evalCpuModels ?? [], parsed.model) !== null
         ? evalLaneController(controller, cfg) : controller;
       await admitAndMeterLogged(res, laneController, principal, parsed.model, estimatedTokens, lctx,
         () => handleSystemOneProxy(parsed, res, cfg, lctx, hostMemoryDeps), "systemone");
@@ -6658,7 +6672,10 @@ export async function handleRequest(
       // INFER-597: CPU eval-lane models are not in llama-swap's roster. List each one only to a key
       // granted it, with its root-owned attestation (file name, hashes, runtime commit; no path).
       for (const evalModel of cfg.evalCpuModels ?? []) {
-        if (data.some((entry) => entry["id"] === evalModel.id) || !modelVisibleInDiscovery(evalModel.id, cfg, principal)) continue;
+        // Requests for this id go to the sidecar, so its entry replaces any same-id roster entry.
+        const existing = data.findIndex((entry) => entry["id"] === evalModel.id);
+        if (existing >= 0) data.splice(existing, 1);
+        if (!modelVisibleInDiscovery(evalModel.id, cfg, principal)) continue;
         const attestation = readAttestation(cfg.modelAttestationDir ?? "", evalModel.id, Date.now,
           (dir, file) => readRootOwnedFile(dir, file, cfg.modelAttestationOwnerUid ?? 0));
         data.push({ id: evalModel.id, object: "model", created: 0, owned_by: "home-gateway-systemone",

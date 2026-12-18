@@ -12,6 +12,7 @@ import {
 } from "./review-cascade-shadow.js";
 import { sanitizeTraceIdentity } from "./tracing.js";
 import { parseEvalCpuModels, parsePositiveInt, type EvalCpuModel } from "./eval-cpu-lane.js";
+import { KNOWN_DECISION_MODEL_IDS } from "./systemone-request.js";
 import {
   parseServedModelAliases,
   parseServedModelIdentityMode,
@@ -272,8 +273,9 @@ export interface HomeserverConfig {
    */
   systemOneModels: string[];
   /**
-   * `HOMESERVER_EVAL_CPU_MODELS` (INFER-597): decision models served by their own CPU-only loopback
-   * sidecar instead of llama-swap. Reached only with an explicit grant; never take the GPU slot.
+   * `HOMESERVER_EVAL_CPU_MODELS` (INFER-597): comma-separated ids of decision models served by their
+   * own CPU-only sidecar on `<HOMESERVER_EVAL_CPU_SOCKET_DIR>/<id>/llama.sock` (default dir
+   * /run/gille-eval-cpu) instead of llama-swap. Explicit grant only; never take the GPU slot.
    */
   evalCpuModels: EvalCpuModel[];
   /**
@@ -893,7 +895,10 @@ export function loadConfig(): HomeserverConfig {
   if (!process.env["LMSTUDIO_BASE_URL"]) process.env["LMSTUDIO_BASE_URL"] = lmBase;
 
   const gpuSystemOneModels = envList("HOMESERVER_SYSTEMONE_MODELS");
-  const evalCpuModels = parseEvalCpuModels(process.env["HOMESERVER_EVAL_CPU_MODELS"], gpuSystemOneModels);
+  const evalCpuModels = parseEvalCpuModels(process.env["HOMESERVER_EVAL_CPU_MODELS"],
+    [...gpuSystemOneModels, ...KNOWN_DECISION_MODEL_IDS, ...embeddingModels, "embeddinggemma-2",
+      ...envList("HOMESERVER_GRANT_ONLY_MODELS")],
+    process.env["HOMESERVER_EVAL_CPU_SOCKET_DIR"] || undefined);
   _config = {
     lmStudioBaseUrl: lmBase,
     backend: "llamaswap",
