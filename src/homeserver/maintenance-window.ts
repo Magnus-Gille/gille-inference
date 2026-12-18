@@ -1,5 +1,9 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import type { AdmissionController } from "./admission.js";
+import { JobQueueHoldError, JobQueueHoldTooLongError, type JobQueueHold, type JobWindowHold } from "./job-window-hold.js";
+
+/** Margin on the job-queue hold beyond the window's end (INFER-604). */
+const JOB_HOLD_MARGIN_S = 5;
 
 export interface MaintenanceGpuLease {
   release(): Promise<void>;
@@ -17,6 +21,10 @@ export interface MaintenanceWindowEvidence {
   mode: "exclusive";
   startedAt: string;
   expiresAt: string;
+  /** Always "single": the window is covered by one confirmed job-queue hold (or none is needed). */
+  holdModel: "single";
+  /** When the job-queue hold expires; null when the queue is not installed and no hold is taken. */
+  jobHoldExpiresAt: string | null;
   inflight: number;
   ownerQueued: number;
   runningModels: Array<{ model: string; state: string; ttlSeconds: number | null }>;
@@ -41,6 +49,11 @@ export interface MaintenanceWindowDependencies {
     onLeaseLost?: () => void;
   }): Promise<MaintenanceGpuLease>;
   observeRunning(): Promise<Array<{ model: string; state: string; ttlSeconds: number | null }>>;
+  /**
+   * INFER-604: holds the M5 job queue for the window's lifetime (no job starts; refused while a
+   * job runs). Absent = no job queue on this host.
+   */
+  jobHold?: JobWindowHold;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   createToken?: () => string;
@@ -49,6 +62,8 @@ export interface MaintenanceWindowDependencies {
 interface ActiveWindow {
   token: string;
   lease: MaintenanceGpuLease;
+  /** The job-queue hold; one confirmed hold covers the whole window (never renewed). */
+  jobHold: JobQueueHold | null;
   timer: NodeJS.Timeout;
   evidence: MaintenanceWindowEvidence;
 }
@@ -106,6 +121,8 @@ export class ExclusiveMaintenanceWindow {
 
     this.opening = true;
     let lease: MaintenanceGpuLease | null = null;
+    let jobHold: JobQueueHold | null = null;
+    let jobHoldExpiresAtMs = 0;
     let fenceEngaged = false;
     const operationAbort = new AbortController();
     const abortFromClient = (): void => operationAbort.abort();
@@ -128,9 +145,34 @@ export class ExclusiveMaintenanceWindow {
         signal: operationAbort.signal,
         onLeaseLost,
       });
-      // Cover the bounded drain phase as well as the requested command window. Once the drain is
+      // INFER-604: hold the job queue before anything else, for the drain plus the window (plus a
+      // margin); a running job or an unprovable hold refuses the window as busy.
+      // Both drain phases may use a full drainTimeoutMs each. One confirmed hold must cover both
+      // and the whole window: a renewal that failed mid-window could only end the window early
+      // under a runner that still trusts its expiry, so a window the queue cannot hold in one go
+      // is refused instead.
+      if (this.deps.jobHold !== undefined) {
+        const neededS = Math.ceil((options.ttlMs + 2 * options.drainTimeoutMs) / 1000) + JOB_HOLD_MARGIN_S;
+        // Counted from before the request, so the expiry is never later than m5-jobd's own.
+        const holdAskedAtMs = this.now();
+        try {
+          jobHold = await this.deps.jobHold.hold(neededS);
+        } catch (error) {
+          if (error instanceof JobQueueHoldTooLongError) {
+            throw new RangeError(`the M5 job queue holds at most ${error.maxTtlS}s; shorten the window (ttl plus twice the drain timeout plus ${JOB_HOLD_MARGIN_S}s)`);
+          }
+          if (error instanceof JobQueueHoldError) throw new MaintenanceWindowBusyError(error.message);
+          throw error;
+        }
+        if (jobHold !== null && jobHold.ttlS < neededS) {
+          throw new RangeError(`the M5 job queue holds at most ${jobHold.ttlS}s; shorten the window (ttl plus twice the drain timeout plus ${JOB_HOLD_MARGIN_S}s)`);
+        }
+        if (jobHold !== null) jobHoldExpiresAtMs = holdAskedAtMs + jobHold.ttlS * 1000;
+        operationAbort.signal.throwIfAborted();
+      }
+      // Cover both bounded drain phases as well as the requested command window. Once the drain is
       // proven, renew to the exact operator TTL so evidence and automatic restore agree.
-      this.controller.setMaintenanceMode(true, options.ttlMs + options.drainTimeoutMs, "exclusive");
+      this.controller.setMaintenanceMode(true, options.ttlMs + 2 * options.drainTimeoutMs, "exclusive");
       fenceEngaged = true;
       await this.waitForDrain(options.drainTimeoutMs, operationAbort.signal);
       const runningModels = await this.waitForStableResidency(options.drainTimeoutMs, operationAbort.signal);
@@ -140,11 +182,18 @@ export class ExclusiveMaintenanceWindow {
       // window deadline, and closeInternal restores both resources together.
       this.controller.setMaintenanceMode(true, options.ttlMs + 1_000, "exclusive");
       const startedAtMs = this.now();
+      // The drain may have overrun its budget (a slow last observation): the hold must still cover
+      // the whole window from now, or the window is refused rather than granted short.
+      if (jobHold !== null && jobHoldExpiresAtMs < startedAtMs + options.ttlMs + JOB_HOLD_MARGIN_S * 1000) {
+        throw new MaintenanceWindowDrainError("the drain took longer than the job-queue hold allows; retry the window");
+      }
       const token = this.createToken();
       const evidence: MaintenanceWindowEvidence = {
         mode: "exclusive",
         startedAt: new Date(startedAtMs).toISOString(),
         expiresAt: new Date(startedAtMs + options.ttlMs).toISOString(),
+        holdModel: "single",
+        jobHoldExpiresAt: jobHold !== null ? new Date(jobHoldExpiresAtMs).toISOString() : null,
         inflight: 0,
         ownerQueued: 0,
         runningModels,
@@ -155,10 +204,12 @@ export class ExclusiveMaintenanceWindow {
         });
       }, options.ttlMs);
       timer.unref();
-      this.active = { token, lease, timer, evidence };
+      this.active = { token, lease, timer, evidence, jobHold };
+      jobHold = null; // owned by the active window from here on
       return { token, evidence };
     } catch (error) {
       if (fenceEngaged) this.controller.setMaintenanceMode(false);
+      if (jobHold !== null) await this.deps.jobHold?.release(jobHold.id);
       if (lease !== null) await lease.release();
       throw error;
     } finally {
@@ -187,6 +238,8 @@ export class ExclusiveMaintenanceWindow {
       await active.lease.release();
     } finally {
       this.controller.setMaintenanceMode(false);
+      // Released last: no job may start before the GPU work is fenced off again.
+      if (active.jobHold !== null) await this.deps.jobHold?.release(active.jobHold.id);
     }
   }
 
@@ -194,7 +247,8 @@ export class ExclusiveMaintenanceWindow {
     const deadline = this.now() + timeoutMs;
     while (true) {
       signal?.throwIfAborted();
-      const state = this.controller.snapshot();
+      // Includes the CPU eval lane's work (INFER-597), which follows this fence.
+      const state = this.controller.drainSnapshot();
       if (state.inflight === 0 && state.ownerQueued === 0) return;
       if (this.now() >= deadline) {
         throw new MaintenanceWindowDrainError(

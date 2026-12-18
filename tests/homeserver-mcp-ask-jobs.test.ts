@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initDb } from "../src/db.js";
@@ -21,6 +21,7 @@ const keys: Record<string, string> = {};
 let revokeDoomed: () => void = () => {};
 let narrowKey: () => unknown = () => {};
 let narrowLive: () => unknown = () => {};
+let narrowHost: () => unknown = () => {};
 let hold: Promise<void> | null = null;
 let mcp: typeof import("../src/homeserver/mcp.js");
 
@@ -94,6 +95,10 @@ beforeAll(async () => {
   narrowKey = () => keystore.restrictKey("jobs-narrowed", { scope: "ask" });
   keys["narrowLive"] = mint("jobs-narrow-live", "owner", "inference", 1);
   narrowLive = () => keystore.restrictKey("jobs-narrow-live", { scope: "ask" });
+  keys["hostNarrow"] = mint("jobs-host-narrow", "owner", "agent", 1);
+  keys["hostA"] = mint("jobs-host-a", "owner", "agent", 4);
+  keys["ownerInference"] = mint("jobs-owner-inference", "owner", "inference", 1);
+  narrowHost = () => keystore.restrictKey("jobs-host-narrow", { scope: "ask" });
 
   mcp = await import("../src/homeserver/mcp.js");
   const gw = await import("../src/homeserver/gateway.js");
@@ -330,6 +335,178 @@ describe("asynchronous ask jobs", () => {
     const id = await submit(keys["ask"]!, [task(0)]);
     await mcp.askJobsIdleForTests();
     expect((await tool(keys["ask"]!, "job_status", { job_id: id })).result.structuredContent.state).toBe("completed");
+  });
+
+  it("INFER-594: host_snapshot is listed and callable only for owner interactive keys", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hs-host-snapshot-"));
+    writeFileSync(join(dir, "snapshot.json"), JSON.stringify({ schema: "m5-observe/v1", generated_epoch: Math.floor(Date.now() / 1000), generated_at: "now", alerts: [], summary_text: "M5 snapshot now\n" }));
+    writeFileSync(join(dir, "snapshot.txt"), "M5 snapshot now\n");
+    process.env["HOMESERVER_HOST_SNAPSHOT_DIR"] = dir;
+    try {
+      const names = async (key: string) => (await rpc(key, "tools/list")).result.tools.map((t: any) => t.name);
+      expect(await names(keys["other"]!)).toContain("host_snapshot");
+      // An ask key needs an explicit alias grant.
+      expect(await names(keys["ask"]!)).not.toContain("host_snapshot");
+      expect((await tool(keys["ask"]!, "host_snapshot", {})).result.content[0].text).toBe("Unknown tool 'host_snapshot'.");
+      // A listed id does not help a bare ask key: only a listed connector sign-in (OAuth grant) qualifies.
+      process.env["HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS"] = "jobs-ask";
+      expect(await names(keys["ask"]!)).not.toContain("host_snapshot");
+      expect(await names(keys["guest"]!)).not.toContain("host_snapshot");
+      const ok = (await tool(keys["other"]!, "host_snapshot", {})).result;
+      expect(ok.isError).toBe(false);
+      expect(ok.content[0].text).toContain("M5 snapshot now");
+      // Slots are released once each response is sent: sequential calls never see busy.
+      for (let i = 0; i < 5; i++) expect((await tool(keys["other"]!, "host_snapshot", { view: "full" })).result.isError).toBe(false);
+      const guest = (await tool(keys["guest"]!, "host_snapshot", {})).result;
+      expect(guest.isError).toBe(true);
+      expect(guest.content[0].text).toBe("Unknown tool 'host_snapshot'.");
+    } finally {
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_DIR"];
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS"];
+    }
+  });
+
+  it("INFER-594: host_snapshot withholds host data when its key is narrowed mid-request", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hs-host-snapshot-"));
+    writeFileSync(join(dir, "snapshot.json"), JSON.stringify({ schema: "m5-observe/v1", generated_epoch: Math.floor(Date.now() / 1000), generated_at: "now", alerts: [{ key: "HOST-DATA" }], summary_text: "x\n" }));
+    // A test barrier holds the request between the snapshot read and the log read.
+    const hooks = (await import("../src/homeserver/host-snapshot.js")).hostSnapshotTestHooks;
+    let reached!: () => void;
+    const atBarrier = new Promise<void>((r) => { reached = r; });
+    let open!: () => void;
+    hooks.afterSnapshotRead = () => { reached(); return new Promise<void>((r) => { open = r; }); };
+    process.env["HOMESERVER_HOST_SNAPSHOT_DIR"] = dir;
+    try {
+      const pending = tool(keys["hostNarrow"]!, "host_snapshot", { view: "alerts" });
+      await atBarrier;
+      narrowHost();
+      open();
+      const res = (await pending).result;
+      expect(res.isError).toBe(true);
+      expect(res._meta.m5_code).toBe("credential_revoked");
+      expect(JSON.stringify(res)).not.toContain("HOST-DATA");
+    } finally {
+      delete hooks.afterSnapshotRead;
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_DIR"];
+    }
+  });
+
+  it("INFER-594: host_snapshot slots over HTTP: busy beyond two, freed on finish and on client abort", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hs-host-slots-"));
+    writeFileSync(join(dir, "snapshot.json"), JSON.stringify({ schema: "m5-observe/v1", generated_epoch: Math.floor(Date.now() / 1000), generated_at: "now", alerts: [], summary_text: "x\n" }));
+    const hooks = (await import("../src/homeserver/host-snapshot.js")).hostSnapshotTestHooks;
+    let reached = 0;
+    const gates: Array<() => void> = [];
+    hooks.afterSnapshotRead = () => { reached++; return new Promise<void>((r) => gates.push(r)); };
+    process.env["HOMESERVER_HOST_SNAPSHOT_DIR"] = dir;
+    const waitFor = async (n: number) => { for (let i = 0; i < 200 && reached < n; i++) await new Promise((r) => setTimeout(r, 5)); expect(reached).toBe(n); };
+    try {
+      // Two held calls: one ordinary, one whose client aborts while held.
+      const first = tool(keys["hostA"]!, "host_snapshot", { view: "alerts" });
+      const ac = new AbortController();
+      const aborted = fetch(`http://127.0.0.1:${gatewayPort}/mcp`, {
+        method: "POST", signal: ac.signal,
+        headers: { "content-type": "application/json", authorization: `Bearer ${keys["hostA"]}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "host_snapshot", arguments: { view: "alerts" } } }),
+      }).catch(() => null);
+      await waitFor(2);
+      const busy = (await tool(keys["hostA"]!, "host_snapshot", { view: "full" })).result;
+      expect(busy._meta.m5_code).toBe("host_snapshot_busy");
+      ac.abort();
+      await aborted;
+      await new Promise((r) => setTimeout(r, 50));
+      delete hooks.afterSnapshotRead;
+      gates.forEach((g) => g());
+      expect((await first).result.isError).toBe(false);
+      await new Promise((r) => setTimeout(r, 50));
+      // Both slots are free again (the aborted call's included): two more held calls fit.
+      reached = 0;
+      hooks.afterSnapshotRead = () => { reached++; return new Promise<void>((r) => gates.push(r)); };
+      const again = [tool(keys["hostA"]!, "host_snapshot", { view: "alerts" }), tool(keys["hostA"]!, "host_snapshot", { view: "alerts" })];
+      await waitFor(2);
+      delete hooks.afterSnapshotRead;
+      gates.forEach((g) => g());
+      for (const r of await Promise.all(again)) expect(r.result.isError).toBe(false);
+      // Bad arguments take no slot and are a caller error.
+      expect((await tool(keys["hostA"]!, "host_snapshot", { view: "nope" })).result.content[0].text).toContain("view must be one of");
+    } finally {
+      delete hooks.afterSnapshotRead;
+      gates.forEach((g) => g());
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_DIR"];
+    }
+  });
+
+  it("INFER-594: send phase frees the slot on a gone client, a write error, the idle timeout and the deadline", async () => {
+    const { EventEmitter } = await import("node:events");
+    const { vi } = await import("vitest");
+    const hs = await import("../src/homeserver/host-snapshot.js");
+    const ks = await import("../src/homeserver/keystore.js");
+    const dir = mkdtempSync(join(tmpdir(), "hs-host-send-"));
+    writeFileSync(join(dir, "snapshot.json"), JSON.stringify({ schema: "m5-observe/v1", generated_epoch: Math.floor(Date.now() / 1000), generated_at: "now", alerts: [], summary_text: "x\n" }));
+    process.env["HOMESERVER_HOST_SNAPSHOT_DIR"] = dir;
+    const rec = ks.lookupKey(keys["hostA"]!)!;
+    const principal = { alias: rec.alias, tier: rec.tier, scope: rec.scope, keyHash: rec.keyHash, modelAllowList: [], limits: { rpm: 1, tpm: 1, dailyTokenBudget: 0 },
+      maxParallel: 1, creditLimit: 0, revalidate: () => ({ scope: rec.scope, keyHash: rec.keyHash }) };
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "host_snapshot", arguments: {} } });
+    class Res extends EventEmitter {
+      closed = false; destroyed = false; writableFinished = false; writableEnded = false;
+      idle: (() => void) | null = null; throwOnEnd = false;
+      writeHead(): this { return this; }
+      end(): this { if (this.throwOnEnd) throw new Error("write failed"); this.writableEnded = true; return this; } // never finishes
+      setTimeout(_ms: number, cb: () => void): this { this.idle = cb; return this; }
+      destroy(): this { if (!this.destroyed) { this.destroyed = true; this.closed = true; this.emit("close"); } return this; }
+    }
+    const freeSlots = (): number => {
+      const got: Array<() => void> = [];
+      for (let r = hs.acquireHostSnapshotSlot(); r !== null; r = hs.acquireHostSnapshotSlot()) got.push(r);
+      got.forEach((r) => r());
+      return got.length;
+    };
+    const post = (res: InstanceType<typeof Res>) => mcp.handleMcpPost(body, res as never, { principal } as never);
+    try {
+      expect(freeSlots()).toBe(2);
+      // (a) the client was gone before the call: no slot is taken.
+      const gone = new Res(); gone.closed = true;
+      await post(gone);
+      expect(freeSlots()).toBe(2);
+      // (b) a write error frees the slot.
+      const broken = new Res(); broken.throwOnEnd = true;
+      await post(broken).catch(() => undefined);
+      expect(freeSlots()).toBe(2);
+      // (c) a stalled response holds its slot until the idle timeout destroys it.
+      const stalled = new Res();
+      await post(stalled);
+      expect(freeSlots()).toBe(1);
+      stalled.idle?.();
+      expect(stalled.destroyed).toBe(true);
+      expect(freeSlots()).toBe(2);
+      // (d) a trickle reader (idle timer never fires) is cut at the send deadline.
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const trickle = new Res();
+        await post(trickle);
+        expect(freeSlots()).toBe(1);
+        vi.advanceTimersByTime(60_001);
+        expect(trickle.destroyed).toBe(true);
+        expect(freeSlots()).toBe(2);
+      } finally {
+        vi.useRealTimers();
+      }
+      // (e) a credential without a re-check hook never gets host data.
+      const noHook = new Res();
+      let written = "";
+      noHook.end = function (this: InstanceType<typeof Res>, chunk?: unknown) { written = String(chunk); this.writableEnded = true; return this; } as never;
+      await mcp.handleMcpPost(body, noHook as never, { principal: { ...principal, revalidate: undefined } } as never);
+      expect(written).toContain("credential_revoked");
+    } finally {
+      delete process.env["HOMESERVER_HOST_SNAPSHOT_DIR"];
+    }
+  });
+
+  it("INFER-594: a bare owner inference key never sees host_snapshot", async () => {
+    const names = (await rpc(keys["ownerInference"]!, "tools/list")).result.tools.map((t: any) => t.name);
+    expect(names).not.toContain("host_snapshot");
+    expect((await tool(keys["ownerInference"]!, "host_snapshot", {})).result.content[0].text).toBe("Unknown tool 'host_snapshot'.");
   });
 
   it("each gateway instance owns its store: closing one leaves another working", async () => {

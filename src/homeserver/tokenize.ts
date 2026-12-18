@@ -6,6 +6,7 @@ import { admitHostMemoryWithLease, dispatchHoldingLease, type HostMemoryAdmissio
 import { getRunningSnapshot } from "./model-admin.js";
 import { assertModelKey } from "./model-admin-contract.js";
 import { isSystemOneDecisionModel } from "./systemone-request.js";
+import { grantOnlyDenied } from "./grant-only-models.js";
 import { isEmbeddingModel } from "./embedding-request.js";
 import { checkQuota, recordUsage } from "./quota.js";
 import { classifyUpstreamError } from "./errors.js";
@@ -47,9 +48,9 @@ interface TokenizeContext {
   clientClosed?: AbortSignal;
 }
 type ToolResult = { text: string; isError: boolean; structuredContent?: unknown; meta?: Record<string, unknown>; trace?: { traceOutcome: string; traceErrorClass?: string } };
-function failure(code: string, text: string, retryable = false, retryAfterSeconds?: number): ToolResult {
+function failure(code: string, text: string, retryable = false, retryAfterSeconds?: number, traceOutcome = "error"): ToolResult {
   return { text, isError: true, meta: { m5_code: code, retryable, ...(retryAfterSeconds === undefined ? {} : { retry_after_seconds: retryAfterSeconds }) },
-    trace: { traceOutcome: "error", traceErrorClass: code } };
+    trace: { traceOutcome, traceErrorClass: code } };
 }
 class InvalidTokenizeResponse extends Error {}
 async function readResponse(response: Response): Promise<unknown> {
@@ -83,7 +84,8 @@ export async function runTokenize(args: Record<string, unknown>, ctx: TokenizeCo
   try { assertModelKey(model); }
   catch { return failure("invalid_request", "Invalid model id; select a model from list_models."); }
   const { principal, cfg } = ctx;
-  if (principal.modelAllowList.length && !principal.modelAllowList.includes(model)) {
+  if ((principal.modelAllowList.length && !principal.modelAllowList.includes(model)) ||
+      grantOnlyDenied(model, cfg.grantOnlyModels, principal.modelAllowList)) {
     return failure("model_not_allowed", "This key is not permitted to use the requested model.");
   }
   if (cfg.backend !== "llamaswap" || isSystemOneDecisionModel(model, cfg.systemOneModels) || isEmbeddingModel(model)) {
@@ -105,7 +107,8 @@ export async function runTokenize(args: Record<string, unknown>, ctx: TokenizeCo
     const admission = await admitHostMemoryWithLease(cfg.hostMemoryAdmission, model, ctx.hostMemoryAdmission ?? { getRunning: getRunningSnapshot });
     const memory = admission.rejection;
     startLease = admission.lease;
-    if (memory !== null) return failure("server_busy", "Model memory admission refused tokenization.", true, memory.retryAfterSeconds ?? undefined);
+    // INFER-604: the admission's own code and message (m5_memory_busy says why); retryable when it gives a wait.
+    if (memory !== null) return failure(memory.code, memory.message, memory.retryAfterSeconds !== null, memory.retryAfterSeconds ?? undefined, "memory_refused");
     // A caller that left during admission is not dispatched (the finally releases the lease).
     if (ctx.clientClosed?.aborted === true) return failure("client_closed", "Not run: the client disconnected during admission.");
     const origin = (process.env["LLAMASWAP_BASE_URL"] || cfg.lmStudioBaseUrl.replace(/\/v1\/?$/, "")).replace(/\/$/, "");

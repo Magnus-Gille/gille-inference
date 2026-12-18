@@ -1,0 +1,346 @@
+/**
+ * Window-safe roster change on the M5 (INFER-607; first uses INFER-574 agent-swarm and INFER-583
+ * LFM3-1.7B). Pure logic for scripts/roster-change.ts.
+ *
+ * A roster change (add one llama.cpp entry, or replace one) restarts llama-swap, which drops every
+ * resident model. Under INFER-563 that is only allowed inside a verified exclusive maintenance
+ * window held through restoration. The runner therefore: opens the window, applies the reviewed
+ * spec with the existing transaction (scripts/promote-manual.ts: backup → apply → read back →
+ * restart → listed → warm-up → rollback on failure), unloads the new model again, reloads the single
+ * model that was resident before the window, proves residency equals that model, and only then
+ * releases the window. A change that cannot prove restoration keeps the window until its TTL.
+ *
+ * The reviewed config is deploy/roster/current.json. The spec keeps its /operator-resolve/
+ * placeholders; the config maps each placeholder prefix to a real directory on the box.
+ */
+import type { LlamaServingSpec, ManualServingSpec } from "./manual-promotion.js";
+import { parseManualSpec } from "./manual-promotion.js";
+
+export interface RosterConfig {
+  ticket: string;
+  action: "add" | "replace";
+  /** Repository-relative spec path under deploy/specs/. */
+  spec: string;
+  /** Placeholder prefix → real directory prefix, both ending in "/". */
+  resolve: Record<string, string>;
+  ggufSha256: string;
+  /** Full llama.cpp commit the runtime binary must report (short form in `--version`). */
+  runtimeCommit: string;
+  windowSeconds: number;
+  /**
+   * Served-entry ceiling for an add (promote-manual's guard against an unbounded roster). Reviewed
+   * per change: the live roster may already be above promote-manual's default of 12.
+   */
+  maxServed: number;
+  /**
+   * The entry must be grant-only (INFER-574): the runner refuses unless the gateway's
+   * HOMESERVER_GRANT_ONLY_MODELS already lists the key, so it is never offered to every key.
+   */
+  grantOnly: boolean;
+}
+
+/**
+ * Root-owned evidence (INFER-607 review): the root runner never writes through a path the operator
+ * account controls. Directories 0755 and files 0644, so `op` reads them without sudo.
+ */
+export const ROSTER_RUNS_ROOT = "/var/lib/m5-roster/runs";
+/** op run ids: lower-case, digits and dashes (e.g. roster-20261211t020000z). */
+export const ROSTER_RUN_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+/** True when HOMESERVER_GRANT_ONLY_MODELS (comma list, as config.ts reads it) names the key. */
+export function grantOnlyListed(envValue: string | undefined, key: string): boolean {
+  return (envValue ?? "").split(",").map((s) => s.trim()).includes(key);
+}
+
+/** The value systemd's EnvironmentFile= ends up with: the last assignment wins. */
+export function lastEnvValue(text: string, key: string): string | undefined {
+  let value: string | undefined;
+  for (const line of text.split("\n")) {
+    const m = new RegExp(`^\\s*(?:export\\s+)?${key}=(.*)$`).exec(line);
+    if (m !== null) value = m[1]!.trim().replace(/^(['"])(.*)\1$/, "$2");
+  }
+  return value;
+}
+
+/**
+ * The live gateway, not a file, decides who sees a grant-only model: a key that does not name the
+ * model (the runner's admin key names none) must get 403 model_not_allowed for it. A gateway
+ * without grant-only support, or one not restarted with the env, answers anything else.
+ */
+/** True only for a well-formed GET /admin/models/grant-only body whose list names the key. */
+export function grantOnlyPolicyLists(body: unknown, key: string): boolean {
+  const list = (body as { grantOnlyModels?: unknown } | null)?.grantOnlyModels;
+  return Array.isArray(list) && list.every((m) => typeof m === "string") && list.includes(key);
+}
+
+/**
+ * Null when the window's evidence proves one confirmed job-queue hold through the window's end
+ * (INFER-604 `holdModel: "single"`; a null hold means no queue is installed, so nothing can end the
+ * fence early), otherwise the reason it does not.
+ */
+export function windowHoldCovers(evidence: { holdModel?: unknown; jobHoldExpiresAt?: unknown; expiresAt?: unknown }): string | null {
+  if (evidence["holdModel"] !== "single") return "the gateway does not report holdModel \"single\" (older gateway)";
+  const expiresAt = typeof evidence["expiresAt"] === "string" ? Date.parse(evidence["expiresAt"]) : NaN;
+  if (!Number.isFinite(expiresAt)) return "the window has no readable expiresAt";
+  const hold = evidence["jobHoldExpiresAt"];
+  if (hold === null) return null;
+  const holdAt = typeof hold === "string" ? Date.parse(hold) : NaN;
+  if (!Number.isFinite(holdAt)) return "jobHoldExpiresAt is missing or unreadable";
+  return holdAt >= expiresAt ? null : "the job-queue hold ends before the window";
+}
+
+export const ROSTER_LIMITS = {
+  /** Same floor as gate B and the canary: at least 8 GiB usable host memory before and after. */
+  minUsableBytes: 8 * 1024 ** 3,
+  /** 30 min: the TTL floor plus the 180 s reserve plus time for the mandatory GGUF hash. */
+  minWindowSeconds: 1800,
+  maxWindowSeconds: 3600,
+  /** Drain before the change, end margin, and time kept for rollback and restoration. */
+  drainSeconds: 60,
+  endMarginSeconds: 120,
+  /**
+   * Worst case of every bounded step after the change starts: install 90 s + restart 90 s + listed
+   * 60 s + warm-up 180 s, a full rollback (install, restart, listed: 240 s), unload 75 s, roster read
+   * 10 s, restore 300 s, residency and host checks (two rounds of up to 4 × 10 s) and poll overshoot
+   * ≈ 1,170 s, rounded up to 1,250 s. The runner starts the change only
+   * when at least this much of the child's deadline is left, so restoration finishes inside the TTL.
+   */
+  mutationBudgetSeconds: 1250,
+  /** The child is told to stop this long before the server TTL (it never cuts a transaction). */
+  abortBeforeExpirySeconds: 60,
+  /** TTL floor: drain + mutation budget + abort margin. */
+  minWorkSeconds: 1380,
+  /** Hard upper bound for a config's maxServed. */
+  maxServedCeiling: 30,
+} as const;
+
+const PLACEHOLDER = /^\/operator-resolve\/[a-z0-9-]{1,40}\/$/;
+const REAL_PREFIX = /^\/home\/magnus\/[A-Za-z0-9._-]{1,64}\/$/;
+const SPEC_PATH = /^deploy\/specs\/[a-z0-9][a-z0-9.-]{0,63}\.yaml$/;
+
+function fail(message: string): never {
+  throw new Error(`roster config: ${message}`);
+}
+
+export function parseRosterConfig(text: string): RosterConfig {
+  let raw: Record<string, unknown>;
+  try {
+    raw = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    fail("not valid JSON");
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("must be an object");
+  const known = new Set(["ticket", "action", "spec", "resolve", "ggufSha256", "runtimeCommit", "windowSeconds", "maxServed", "grantOnly"]);
+  for (const key of Object.keys(raw)) if (!known.has(key)) fail(`unknown field ${key}`);
+  const { ticket, action, spec, resolve, ggufSha256, runtimeCommit, windowSeconds, maxServed, grantOnly } = raw;
+  if (typeof ticket !== "string" || !/^INFER-\d{1,5}$/.test(ticket)) fail("ticket must be INFER-<n>");
+  if (action !== "add" && action !== "replace") fail("action must be add or replace");
+  if (typeof spec !== "string" || !SPEC_PATH.test(spec)) fail("spec must be deploy/specs/<name>.yaml");
+  if (typeof resolve !== "object" || resolve === null || Array.isArray(resolve)) fail("resolve must be an object");
+  const map: Record<string, string> = {};
+  for (const [from, to] of Object.entries(resolve as Record<string, unknown>)) {
+    if (!PLACEHOLDER.test(from)) fail(`resolve key ${from} must be /operator-resolve/<name>/`);
+    if (typeof to !== "string" || !REAL_PREFIX.test(to) || to.split("/").includes("..")) fail(`resolve value for ${from} must be /home/magnus/<dir>/`);
+    map[from] = to;
+  }
+  if (Object.keys(map).length === 0 || Object.keys(map).length > 4) fail("resolve must map 1–4 prefixes");
+  if (typeof ggufSha256 !== "string" || !/^[0-9a-f]{64}$/.test(ggufSha256)) fail("ggufSha256 must be 64 lowercase hex");
+  if (typeof runtimeCommit !== "string" || !/^[0-9a-f]{40}$/.test(runtimeCommit)) fail("runtimeCommit must be a full 40-hex commit");
+  if (
+    typeof windowSeconds !== "number" || !Number.isInteger(windowSeconds) ||
+    windowSeconds < ROSTER_LIMITS.minWindowSeconds || windowSeconds > ROSTER_LIMITS.maxWindowSeconds
+  ) {
+    fail(`windowSeconds must be ${ROSTER_LIMITS.minWindowSeconds}–${ROSTER_LIMITS.maxWindowSeconds}`);
+  }
+  if (typeof maxServed !== "number" || !Number.isInteger(maxServed) || maxServed < 1 || maxServed > ROSTER_LIMITS.maxServedCeiling) {
+    fail(`maxServed must be 1–${ROSTER_LIMITS.maxServedCeiling}`);
+  }
+  if (typeof grantOnly !== "boolean") fail("grantOnly must be true or false");
+  return { ticket, action, spec, resolve: map, ggufSha256, runtimeCommit, windowSeconds, maxServed, grantOnly };
+}
+
+/**
+ * Replace each placeholder prefix in the spec text with its real directory. Every remaining
+ * /operator-resolve/ reference is an error, so a spec can never promote with a placeholder path.
+ */
+export function resolveSpecText(text: string, resolve: Record<string, string>): string {
+  const body = text.split("\n").filter((l) => !l.trimStart().startsWith("#")).join("\n");
+  for (const from of Object.keys(resolve)) {
+    if (!body.includes(from)) fail(`resolve prefix ${from} is not used by the spec`);
+  }
+  // Comments keep their placeholders: the resolved text is only parsed, never published.
+  const out = text
+    .split("\n")
+    .map((line) => {
+      if (line.trimStart().startsWith("#")) return line;
+      let next = line;
+      for (const [from, to] of Object.entries(resolve)) next = next.split(from).join(to);
+      return next;
+    })
+    .join("\n");
+  const left = out.split("\n").filter((l) => !l.trimStart().startsWith("#") && l.includes("/operator-resolve/"));
+  if (left.length > 0) fail("the spec still has an unresolved /operator-resolve/ path");
+  return out;
+}
+
+/** The resolved llama.cpp spec, with the checks the roster lane adds on top of parseManualSpec. */
+export function resolvedLlamaSpec(specText: string, config: RosterConfig): LlamaServingSpec {
+  const spec: ManualServingSpec = parseManualSpec(resolveSpecText(specText, config.resolve));
+  if ("runtimeKind" in spec) fail("only llama.cpp specs can go through the roster lane");
+  if (spec.api !== "chat") fail("only chat models can go through the roster lane");
+  if (spec.lora !== null) fail("a LoRA spec cannot go through the roster lane yet");
+  if (!spec.runtimeBin.includes(`/${config.runtimeCommit}/`)) fail("runtime_bin is not the release directory of runtimeCommit");
+  for (const p of artifactPaths(spec)) {
+    // Rendered unquoted into llama-swap's cmd: no spaces or other bytes that could add a flag.
+    if (!/^\/home\/magnus\/[A-Za-z0-9._/-]+$/.test(p) || p.split("/").includes("..")) {
+      fail("every artifact must resolve to a plain path under /home/magnus");
+    }
+  }
+  return spec;
+}
+
+/** Files the change serves: model, runtime and (optional) projector. */
+export function artifactPaths(spec: LlamaServingSpec): string[] {
+  return [spec.gguf, spec.runtimeBin, ...(spec.mmproj === null ? [] : [spec.mmproj])];
+}
+
+/** True when `llama-server --version` output names the expected commit (short or full). */
+export function versionMatchesCommit(versionText: string, commit: string): boolean {
+  const m = /\bcommit ([0-9a-f]{7,40})\b/.exec(versionText);
+  return m !== null && commit.startsWith(m[1]!);
+}
+
+/** The window TTL: until the approved end, never more than the config's window, minus drain and margin. */
+export function rosterWindowTtlSeconds(nowMs: number, windowEndMs: number, windowSeconds: number): number {
+  const reserve = ROSTER_LIMITS.drainSeconds + ROSTER_LIMITS.endMarginSeconds;
+  const ttl = Math.min(Math.floor((windowEndMs - nowMs) / 1000) - reserve, windowSeconds - reserve);
+  if (!Number.isFinite(ttl) || ttl < ROSTER_LIMITS.minWorkSeconds) {
+    throw new Error("less than 23 minutes of the approved roster window remain; not starting");
+  }
+  return ttl;
+}
+
+/**
+ * The model to reload after the change: the single model that was ready when the window opened.
+ * Two or more ready models cannot be restored on the serial GPU, so the change does not start.
+ */
+export function restoreTarget(running: Array<{ model: string; state: string }>): { model: string | null } {
+  const ready = running.filter((r) => r.state === "ready");
+  if (ready.length > 1) throw new Error(`cannot restore ambiguous residency (${ready.length} ready models); not changing the roster`);
+  return { model: ready.length === 1 ? ready[0]!.model : null };
+}
+
+/** Residency after restoration must be exactly the restore target (or nothing), and ready. */
+export function residencyMatches(after: Array<{ model: string; state: string }>, target: string | null): string[] {
+  const problems: string[] = [];
+  for (const row of after) {
+    if (row.model !== target) problems.push(`${row.model} is resident (${row.state})`);
+    else if (row.state !== "ready") problems.push(`${row.model} is ${row.state}, not ready`);
+  }
+  if (target !== null && !after.some((r) => r.model === target && r.state === "ready")) problems.push(`${target} was not restored`);
+  return problems;
+}
+
+export interface Attestation {
+  schema: 1;
+  model: string;
+  ggufFile: string;
+  ggufSha256: string;
+  runtimeCommit: string;
+  specSha256: string;
+  ticket: string;
+  attestedAt: string;
+}
+
+/** The record the gateway may publish next to a model id: file name and hashes, never a path. */
+export function attestationFor(input: {
+  spec: LlamaServingSpec;
+  config: RosterConfig;
+  specSha256: string;
+  at: Date;
+}): Attestation {
+  const file = input.spec.gguf.slice(input.spec.gguf.lastIndexOf("/") + 1);
+  return {
+    schema: 1,
+    model: input.spec.key,
+    ggufFile: file,
+    ggufSha256: input.config.ggufSha256,
+    runtimeCommit: input.config.runtimeCommit,
+    specSha256: input.specSha256,
+    ticket: input.config.ticket,
+    attestedAt: input.at.toISOString(),
+  };
+}
+
+export interface RosterReceipt {
+  verdict?: unknown;
+  startError?: unknown;
+  closeError?: unknown;
+  windowOpened?: unknown;
+  windowClosed?: unknown;
+  promoted?: unknown;
+  rolledBack?: unknown;
+  recoveryNeeded?: unknown;
+  restoreTarget?: unknown;
+  residency?: unknown;
+  residencyRead?: unknown;
+  anomaly?: unknown;
+  attestationWritten?: unknown;
+  keySelfRevoked?: unknown;
+  childError?: unknown;
+  promoteOk?: unknown;
+  /** False when the window opened but nothing on the backend was changed. */
+  mutated?: unknown;
+}
+
+/** Finish checks, each failing closed on a missing or malformed field. */
+export function rosterFinishChecks(r: RosterReceipt): Array<[boolean, string]> {
+  const opened = r.windowOpened !== false;
+  const residency = Array.isArray(r.residency) ? r.residency : null;
+  return [
+    [r.recoveryNeeded === false, "ingen avbruten ändring (ingen promote.pending kvar)"],
+    [
+      r.windowClosed === true && (!opened || r.closeError === null),
+      opened ? "fönstret släppt och verifierat stängt av gatewayen" : "inget fönster öppnades, och gatewayen bekräftar att inget är aktivt",
+    ],
+    [
+      !opened || (r.mutated === false && residency !== null && residency.length === 0) ||
+        (r.residencyRead === true && residency !== null && residency.length === 0),
+      r.mutated === false && residency !== null && residency.length === 0
+        ? "llama-swap rördes inte (inget ändrades i fönstret)"
+        : "llama-swap har samma laddade modell som före fönstret",
+    ],
+    [r.anomaly === null, "ingen OOM-kill och inga ändrade skyddade tjänster"],
+    [r.promoted !== true || r.attestationWritten === true, "attesteringen är skriven för den ändrade modellen"],
+    [r.promoteOk !== true || r.attestationWritten === true, "attesteringen finns även när rostern redan stämde"],
+  ];
+}
+
+export function renderRosterSummary(input: {
+  config: RosterConfig;
+  model: string;
+  verdict: string;
+  promoted: boolean;
+  rolledBack: boolean;
+  restore: string | null;
+  residency: string[];
+  windowClosed: boolean;
+  closeError: string | null;
+  anomaly: string | null;
+  startError: string | null;
+}): string {
+  const out = [
+    `# Roster change ${input.model} (${input.config.ticket})`,
+    "",
+    `- Result: **${input.verdict}**`,
+    `- Action: ${input.config.action}, spec ${input.config.spec}, runtime ${input.config.runtimeCommit.slice(0, 12)}`,
+    `- Promoted: ${input.promoted ? "yes" : "no"}${input.rolledBack ? " (rolled back to the previous config)" : ""}`,
+    `- Restored resident: ${input.restore ?? "none was loaded"}`,
+    `- Window released: ${input.windowClosed ? "yes" : "NO"}${input.closeError === null ? "" : ` (${input.closeError})`}`,
+  ];
+  if (input.startError !== null) out.push(`- Did not start: ${input.startError}`);
+  if (input.anomaly !== null) out.push(`- Host anomaly: ${input.anomaly}`);
+  if (input.residency.length > 0) out.push(`- Residency problems: ${input.residency.join("; ")}`);
+  out.push("");
+  return out.join("\n");
+}

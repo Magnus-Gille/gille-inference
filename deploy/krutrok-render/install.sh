@@ -8,13 +8,16 @@
 #   sudo bash deploy/krutrok-render/install.sh remove      # stop and remove everything it added
 #   sudo bash deploy/krutrok-render/install.sh gateway-lane on|off   # let the gateway (step 2)
 #                                  submit jobs and read results, or take that away again
+#   sudo bash deploy/krutrok-render/install.sh gpu-probe   # INFER-633: in an open art session
+#                                  window, prove the GPU sandbox (render node only, RADV renders)
 #
 # What runs where:
 #   krutrok-render-dispatch.path   starts the dispatcher (root) within a second of a job spec
 #                                  arriving in /var/lib/krutrok-render/incoming
 #   krutrok-render-dispatch        validates the spec, then starts each piece of work as a
-#                                  transient unit in krrender.slice; writes status, log and
-#                                  the result tar (see dispatch.sh)
+#                                  transient unit in m5jobs-krrender.slice, under a slot of
+#                                  the M5 job queue (m5-jobd lease `krrender`, INFER-604);
+#                                  writes status, log and the result tar (see dispatch.sh)
 #   krutrok-mirror (system user)   keeps a mirror of the krutrok repo; internet only
 #   krutrok-job (system user)      runs the job: no network, no devices (no GPU), no home
 #                                  directories, read-only system, only its cache writable
@@ -24,7 +27,10 @@
 #                                  with write access to the queue directory alone
 #   /opt/krutrok-render            root-owned toolchain: Godot 4.7.2 with export templates,
 #                                  CPython 3.13 with bpy 5.3.1, numpy, scipy, Pillow (pinned hashes)
-# Nothing here touches the models, the GPU, the krutrok account or Claude settings. Only
+# GPU (INFER-633), off unless the owner installs with GPU=probe (only `gpu-probe` may use it) or
+# GPU=on (jobs that ask for it get the render node in an open art session window while the GPU
+# is free of production; gpu-guard.py watches them). Docs: "GPU rendering" in the runbook.
+# Nothing here touches the models, the krutrok account or Claude settings. Only
 # `gateway-lane on|off` touches the gateway, and only through its own drop-in (no restart).
 #
 # KRUTROK_RENDER_PREFIX relocates every installed path; it exists only for the regression test.
@@ -42,14 +48,33 @@ STATE=$P/var/lib/krutrok-render
 OPT=$P/opt/krutrok-render
 UNIT_DIR=$P/etc/systemd/system
 GATEWAY_DROPIN=$UNIT_DIR/home-gateway.service.d/70-krutrok-render.conf
-# Not krutrok-render.slice: a dash nests a slice, and krutrok.slice (interactive sessions) is
-# stopped by the krutrok-egress watchdog.
-SLICE=krrender.slice
-UNITS=(krutrok-render-dispatch.path krutrok-render-dispatch.service "$SLICE")
+# The dash nests it: m5jobs-krrender.slice lives below m5jobs.slice, the M5 job queue's shared
+# memory ceiling (INFER-604), and its units are vouched for by the queue's `krrender` lease.
+# (Never krutrok*.slice: krutrok.slice holds interactive sessions and the krutrok-egress watchdog
+# stops it.) Releases before INFER-604 PR 3b used krrender.slice, outside the queue.
+SLICE=m5jobs-krrender.slice
+LEGACY_SLICE=krrender.slice
+# The installer's self-test has no lease: its units run in a small slice of their own.
+SELFTEST_SLICE=krselftest.slice
+UNITS=(krutrok-render-dispatch.path krutrok-render-dispatch.service "$SLICE" "$SELFTEST_SLICE" "$LEGACY_SLICE")
+# The M5 job queue: its client, the lease the policy grants this dispatcher, and its policy file.
+JOBS_CLIENT=$P/usr/local/bin/m5-job
+JOBS_POLICY=$P/etc/m5-jobs/policy.json
+LEASE_NAME=krrender
 TEMPLATES_NAME=4.7.2.stable
 # Limits; the owner may override any of them in the environment at install.
+# An upgrade keeps the installed MEMORY_MAX (the owner lowered it to 4G on the M5) unless the
+# environment sets one.
+# (Validated by check_memory_max in install only; remove and gateway-lane never need it.)
+if [ -z "${MEMORY_MAX:-}" ] && [ -f "$ETC/render.conf" ]; then
+  MEMORY_MAX=$(sed -n 's/^MEMORY_MAX=//p' "$ETC/render.conf" | tail -n1)
+fi
 MEMORY_MAX=${MEMORY_MAX:-8G}                      # per job step, no swap
-MEMORY_RESERVE_KB=${MEMORY_RESERVE_KB:-16777216}  # MemAvailable kept for production (16 GiB)
+# A running job is stopped below this MemAvailable. Admission is the job queue's lease; this
+# floor stays at 16 GiB because the gateway only accounts for job memory (and publishes its
+# cold starts to the queue) with HOMESERVER_HOST_MEMORY_JOB_ENFORCE=on, which the runner cannot
+# check. Lower it only once that is on for good.
+MEMORY_RESERVE_KB=${MEMORY_RESERVE_KB:-16777216}  # 16 GiB
 DISK_RESERVE_KB=${DISK_RESERVE_KB:-31457280}      # free disk kept on /var/lib (30 GiB)
 TASKS_MAX=${TASKS_MAX:-2048}
 FILE_MAX=${FILE_MAX:-8G}                          # largest single file a job may write
@@ -62,7 +87,8 @@ SPEC_MAX=${SPEC_MAX:-262144}
 MAX_CACHES=${MAX_CACHES:-8}
 KEEP_HOURS=${KEEP_HOURS:-48}
 MAX_QUEUE=${MAX_QUEUE:-20}
-ADMISSION_WAIT=${ADMISSION_WAIT:-600}
+ADMISSION_WAIT=${ADMISSION_WAIT:-600}            # wait for free disk before a job is rejected
+LEASE_WAIT=${LEASE_WAIT:-21600}                  # wait for a job-queue slot before a job is rejected (6 h)
 INODE_RESERVE=${INODE_RESERVE:-1000000}
 TMP_MAX=${TMP_MAX:-2G}                           # private /tmp per job unit (RAM, counted in its memory limit)
 CACHE_MAX_KB=${CACHE_MAX_KB:-20971520}           # all caches together (20 GiB)
@@ -79,9 +105,92 @@ BACKEND_PORT=${BACKEND_PORT:-8091}
 # GitHub's published SSH host key (https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints).
 GITHUB_HOSTKEY='github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
 REPO_RE='^(https://github\.com/|git@github\.com:)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
+# GPU (INFER-633). An upgrade keeps the installed GPU settings unless the environment sets them.
+for v in GPU GPU_NODE GPU_LEASE_DIR GPU_JOB_MAX GPU_MIN_LEFT GPU_JOB_MAX_MIB GPU_FOREIGN_MAX_MIB GPU_IDLE_MAX_MIB \
+         GPU_WINDOW_MAX_MIN GPU_WINDOWS_PER_DAY GPU_HOURS GPU_GATEWAY_HEALTH; do
+  if [ -z "${!v:-}" ] && [ -f "$ETC/render.conf" ]; then
+    printf -v "$v" '%s' "$(sed -n "s/^$v=//p" "$ETC/render.conf" | tail -n1)"
+  fi
+done
+GPU=${GPU:-off}                                  # off | probe | on
+GPU_NODE=${GPU_NODE:-/dev/dri/renderD128}
+# The gateway's durable GPU lease (gpu-lease.ts, HOMESERVER_GPU_LEASE_DIR): a GPU job never runs
+# while anyone holds or waits for it.
+GPU_LEASE_DIR=${GPU_LEASE_DIR:-/var/lib/gille-inference/gateway/data/gpu-leases}
+GPU_WINDOW=$P/run/krutrok-render/gpu-window
+# The kernel lock shared with the gateway's lease holders (gpu-lease.ts KRUTROK_GPU_LOCK_FILE): a
+# fixed path whose every directory is root-owned, so nobody but root can move it.
+GPU_LOCK_DIR=$P/var/lib/krutrok-render-gpu
+GPU_LOCK_FILE=$GPU_LOCK_DIR/gpu.flock
+GPU_JOB_MAX=${GPU_JOB_MAX:-300}                  # seconds a GPU job may run
+GPU_MIN_LEFT=${GPU_MIN_LEFT:-60}                 # a job starts on the GPU only with this much window left
+GPU_JOB_MAX_MIB=${GPU_JOB_MAX_MIB:-8192}         # GPU memory one job may hold (gpu-guard.py kills above)
+GPU_FOREIGN_MAX_MIB=${GPU_FOREIGN_MAX_MIB:-256}  # GPU memory other clients may hold (more = production)
+GPU_IDLE_MAX_MIB=${GPU_IDLE_MAX_MIB:-2048}       # the driver's counters' ceiling for a free GPU
+GPU_WINDOW_MAX_MIN=${GPU_WINDOW_MAX_MIN:-60}
+GPU_WINDOWS_PER_DAY=${GPU_WINDOWS_PER_DAY:-3}
+GPU_HOURS=${GPU_HOURS:-7-22}                     # local time, from-to (to excluded)
+GPU_GATEWAY_HEALTH=${GPU_GATEWAY_HEALTH:-}       # the gateway's /healthz (it reports its GPU lease)
+GPU_PDEV=""
+# Every GPU setting goes into render.conf unquoted (the dispatcher sources it), in every mode.
+for v in GPU GPU_NODE GPU_LEASE_DIR GPU_JOB_MAX GPU_MIN_LEFT GPU_JOB_MAX_MIB GPU_FOREIGN_MAX_MIB GPU_IDLE_MAX_MIB \
+         GPU_WINDOW_MAX_MIN GPU_WINDOWS_PER_DAY GPU_HOURS GPU_GATEWAY_HEALTH; do
+  [[ ${!v} =~ ^[A-Za-z0-9._/:-]*$ ]] || { echo "ABORT: $v holds characters render.conf cannot carry" >&2; exit 1; }
+done
 cmd=${1:-}
 
 die() { echo "ABORT: $*" >&2; exit 1; }
+
+lease_gib() {  # the job-queue slot one job takes: MEMORY_MAX (rounded up to whole GiB) + 4 GiB
+  local b
+  b=$(numfmt --from=iec "$MEMORY_MAX") || die "MEMORY_MAX is not a size"
+  echo $(((b + 1073741823) / 1073741824 + 4))
+}
+check_memory_max() {  # before anything uses it in a subshell, where die would not stop install
+  [ -n "$MEMORY_MAX" ] && numfmt --from=iec "$MEMORY_MAX" >/dev/null 2>&1 \
+    || die "MEMORY_MAX ($MEMORY_MAX, from the environment or the installed render.conf) is not a size; set it explicitly"
+}
+
+# The runner admits jobs only through the M5 job queue (INFER-604): it must be installed and
+# running, and its policy must grant this dispatcher a `krrender` lease big enough for one job.
+check_job_queue() {  # $1: the lease size in GiB the dispatcher will ask for
+  local want=$1
+  [[ $want =~ ^[0-9]+$ ]] || die "bad lease size"
+  [ -f "$JOBS_CLIENT" ] && [ ! -L "$JOBS_CLIENT" ] && [ "$(stat -c %u "$JOBS_CLIENT")" = 0 ] \
+    || die "the M5 job queue is not installed ($JOBS_CLIENT); install deploy/m5-jobs first (docs/m5-jobs.md)"
+  [ -f "$JOBS_POLICY" ] || die "the M5 job queue has no policy ($JOBS_POLICY)"
+  /usr/bin/python3 -I - "$JOBS_POLICY" "$LEASE_NAME" krutrok-render-dispatch.service "$want" <<'PY' \
+    || die "the M5 job queue's policy grants no '$LEASE_NAME' lease of $want GiB to krutrok-render-dispatch.service"
+import json, sys
+path, name, unit, want = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+lease = json.load(open(path)).get("leases", {}).get(name)
+ok = isinstance(lease, dict) and lease.get("unit") == unit and isinstance(lease.get("max_mem_gib"), int) \
+    and lease["max_mem_gib"] >= want and isinstance(lease.get("max_runtime_hours"), (int, float)) \
+    and lease["max_runtime_hours"] * 3600 >= 3 * 3600
+sys.exit(0 if ok else 1)
+PY
+  systemctl is-active --quiet m5-jobd.service || die "m5-jobd.service is not running"
+  # The running daemon must keep a lease's holder when it rolls a grant back at the start fence
+  # (older daemons then failed every later tick); install m5-jobs from this release first.
+  "$JOBS_CLIENT" queue --json 2>/dev/null | /usr/bin/python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+sys.exit(0 if d.get("ok") and "lease-holder-kept" in (d.get("features") or []) else 1)' \
+    || die "the running m5-jobd does not answer or is too old (needs lease-holder-kept); install deploy/m5-jobs from this release first"
+}
+
+# verify re-checks an installation; it must not reopen admission for an older runner that still
+# admits jobs on its own outside the job queue.
+check_installed_release() {
+  local f
+  for f in dispatch.sh:"$DISPATCH" job.py:"$LIB/job.py" sandbox.sh:"$LIB/sandbox.sh" mirror.sh:"$LIB/mirror.sh" step.py:"$LIB/step.py" gpu-guard.py:"$LIB/gpu-guard.py" gpu-gate.py:"$LIB/gpu-gate.py"; do
+    cmp -s "$HERE/${f%%:*}" "${f#*:}" || die "the installed ${f%%:*} is not this checkout's; run install from it"
+  done
+  grep -qx "SLICE=$SLICE" "$ETC/render.conf" 2>/dev/null && grep -qx "LEASE_NAME=$LEASE_NAME" "$ETC/render.conf" \
+    || die "the installed runner predates the job queue; run install from this checkout"
+  [ -f "$UNIT_DIR/$SLICE" ] && [ ! -e "$UNIT_DIR/$LEGACY_SLICE" ] \
+    || die "the installed slices predate the job queue; run install from this checkout"
+}
 
 # put_file MODE DEST: write stdin to DEST (root-owned) through a temporary on the same filesystem and
 # rename it into place. Not `install ... /dev/stdin`: the uutils install on Ubuntu 26.04 fails with
@@ -137,6 +246,104 @@ check_host_tools() {
   compgen -G "/usr/share/vulkan/icd.d/lvp_icd*.json" >/dev/null \
     || die "the lavapipe Vulkan driver is missing (sudo apt install mesa-vulkan-drivers)"
   [ -e /etc/resolv.conf ] || die "/etc/resolv.conf is missing"
+}
+
+gpu_extra_gib() {  # the GPU memory budget a GPU job adds to its job-queue lease (whole GiB)
+  echo $(((10#$GPU_JOB_MAX_MIB + 1023) / 1024))  # base 10, as gpu-guard.py reads it
+}
+
+gateway_lease_check() {  # the running gateway's own report on its GPU lease (GET /healthz)
+  # The live process reports whether it honours lock fences, the device:inode of the lease
+  # directory it resolved (no path) and whether it can write there in its own sandbox; this checks
+  # that against GPU_LEASE_DIR. No gateway file or environment is read.
+  local body
+  body=$(curl -fsS --max-time 5 --proto '=http' "$GPU_GATEWAY_HEALTH") \
+    || die "cannot reach the gateway's health endpoint ($GPU_GATEWAY_HEALTH)"
+  python3 -I -c '
+import json, os, sys
+h = json.loads(sys.argv[1]).get("gpuLease") or {}
+st = os.stat(sys.argv[2])
+lk = os.lstat(sys.argv[3])
+if h.get("flock") != 3:
+    sys.exit("the running gateway predates this GPU kernel lock (INFER-633); deploy it first")
+if h.get("dirId") != f"{st.st_dev}:{st.st_ino}":
+    sys.exit("GPU_LEASE_DIR is not the lease directory the running gateway uses (HOMESERVER_GPU_LEASE_DIR)")
+if h.get("writable") is not True:
+    sys.exit("the running gateway cannot list, create and remove entries in its GPU lease directory")
+if h.get("flockId") != f"{lk.st_dev}:{lk.st_ino}":
+    sys.exit("the running gateway does not see " + sys.argv[3] + " (its sandbox must be able to read it)")
+' "$body" "$GPU_LEASE_DIR" "$GPU_LOCK_FILE" || die "the gateway's GPU lease does not match (see above)"
+}
+
+check_gpu() {  # sets GPU_PDEV; only the configured render node of one AMD GPU, opened by group render
+  case $GPU in
+    off) return 0 ;;
+    probe|on) ;;
+    *) die "GPU must be off, probe or on" ;;
+  esac
+  local name dev major n
+  for n in "$GPU_JOB_MAX" "$GPU_MIN_LEFT" "$GPU_JOB_MAX_MIB" "$GPU_FOREIGN_MAX_MIB" "$GPU_IDLE_MAX_MIB" \
+           "$GPU_WINDOW_MAX_MIN" "$GPU_WINDOWS_PER_DAY"; do
+    [[ $n =~ ^(0|[1-9][0-9]{0,5})$ ]] || die "the GPU limits must be whole numbers (no leading zeros)"
+  done
+  [ "$GPU_JOB_MAX" -ge 10 ] && [ "$GPU_JOB_MAX" -le 3600 ] || die "GPU_JOB_MAX must be 10 to 3600 seconds"
+  [ "$GPU_JOB_MAX_MIB" -ge 1 ] || die "GPU_JOB_MAX_MIB must be at least 1"
+  [ "$GPU_WINDOW_MAX_MIN" -ge 1 ] && [ "$GPU_WINDOW_MAX_MIN" -le 120 ] || die "GPU_WINDOW_MAX_MIN must be 1 to 120"
+  [[ $GPU_HOURS =~ ^([0-9]{1,2})-([0-9]{1,2})$ ]] && [ "${BASH_REMATCH[1]}" -lt "${BASH_REMATCH[2]}" ] \
+    && [ "${BASH_REMATCH[2]}" -le 24 ] || die "GPU_HOURS must be FROM-TO hours, for example 7-22"
+  name=$(basename "$GPU_NODE")
+  [[ $GPU_NODE == /dev/dri/renderD* ]] && [[ $name =~ ^renderD[0-9]+$ ]] || die "GPU_NODE must be a /dev/dri/renderD* node"
+  [ -c "$GPU_NODE" ] && [ ! -L "$GPU_NODE" ] || die "$GPU_NODE is not a character device"
+  major=$((16#$(stat -c %t "$GPU_NODE")))
+  [ "$major" = 226 ] || die "$GPU_NODE is not a DRM device"
+  [ "$(stat -c %G "$GPU_NODE")" = render ] || die "$GPU_NODE is not opened through the render group"
+  dev=$(readlink -f "$P/sys/class/drm/$name/device") || die "cannot resolve the PCI device of $GPU_NODE"
+  GPU_PDEV=$(basename "$dev")
+  [[ $GPU_PDEV =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]] || die "$GPU_NODE is not a PCI device"
+  [ "$(cat "$dev/vendor")" = 0x1002 ] || die "$GPU_NODE is not an AMD GPU"
+  [ -r "$P/sys/bus/pci/devices/$GPU_PDEV/mem_info_gtt_used" ] && [ -r "$P/sys/bus/pci/devices/$GPU_PDEV/mem_info_vram_used" ] \
+    || die "the amdgpu memory counters of $GPU_PDEV are not readable"
+  # An explicit absolute path below /var/lib, the same in the gateway's environment: no symlink on
+  # the way (the dispatcher's ProtectHome/PrivateTmp namespace sees /var/lib as the host does), and
+  # only characters render.conf can carry unquoted.
+  [[ $GPU_LEASE_DIR =~ ^/var/lib/[A-Za-z0-9._/-]+$ ]] && [[ $GPU_LEASE_DIR != *..* ]] \
+    && [ -d "$GPU_LEASE_DIR" ] && [ "$(readlink -f "$GPU_LEASE_DIR")" = "$GPU_LEASE_DIR" ] \
+    || die "GPU_LEASE_DIR ($GPU_LEASE_DIR) must be an existing directory below /var/lib, without symlinks"
+  [[ $GPU_GATEWAY_HEALTH =~ ^http://[0-9.]+:[0-9]{1,5}/healthz$ ]] \
+    || die "GPU_GATEWAY_HEALTH must be the gateway's http://ADDRESS:PORT/healthz (its tailnet listener)"
+  # The kernel lock shared by GPU steps (LOCK_SH, gpu-gate.py), the guard and its fence (LOCK_SH)
+  # and lease holders (LOCK_EX, gpu-lease.ts, which never create it). Root-owned all the way up
+  # (no one else can rename its directories), mode 0644 (read-only is enough for flock), and
+  # immutable (chattr +i) so even root must lift the flag to replace it; the guard checks the flag.
+  local lk=$GPU_LOCK_FILE d
+  install -d -o root -g root -m 0755 "$GPU_LOCK_DIR" || die "cannot create $GPU_LOCK_DIR"
+  python3 -I -c '
+import os, stat, sys
+d = sys.argv[1]
+while True:
+    st = os.lstat(d)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+        sys.exit(f"every directory above the GPU lock file must be root-owned and writable by root only ({d})")
+    if d == "/":
+        break
+    d = os.path.dirname(d)
+' "$GPU_LOCK_DIR" || die "the GPU lock file's directories are not safe (see above)"
+  if [ ! -e "$lk" ] && [ ! -L "$lk" ]; then
+    ( umask 022; : >"$lk" ) || die "cannot create $lk"
+  fi
+  [ -f "$lk" ] && [ ! -L "$lk" ] || die "$lk must be a plain file"
+  if [[ ! $(lsattr -d -- "$lk" 2>/dev/null) =~ ^[^\ ]*i ]]; then
+    chown root:root -- "$lk" && chmod 0644 -- "$lk" && chattr +i -- "$lk" \
+      || die "cannot make $lk immutable (its file system must support chattr +i)"
+  fi
+  [[ $(lsattr -d -- "$lk" 2>/dev/null) =~ ^[^\ ]*i ]] && [ "$(stat -c '%u %a' "$lk")" = "0 644" ] \
+    || die "$lk must be an immutable root-owned plain file with mode 644 (sudo chattr -i it, then rerun)"
+  gateway_lease_check
+  compgen -G "/usr/share/vulkan/icd.d/radeon_icd*.json" >/dev/null || die "the RADV Vulkan driver is missing (sudo apt install mesa-vulkan-drivers)"
+  # The guard must be able to read the GPU's state, or it would stop every GPU job.
+  local rc=0
+  JOB_SLICE=/m5jobs.slice/$SLICE LEASE_DIR=$GPU_LEASE_DIR LOCK_FILE=$GPU_LOCK_FILE GATEWAY_HEALTH=$GPU_GATEWAY_HEALTH /usr/bin/python3 -I "$HERE/gpu-guard.py" free "$GPU_PDEV" || rc=$?
+  [ "$rc" -le 1 ] || die "gpu-guard.py cannot read the GPU's state"
 }
 
 check_toolchain() {  # every file root-owned and not group- or world-writable
@@ -251,6 +458,11 @@ MAX_CACHES=$MAX_CACHES
 KEEP_HOURS=$KEEP_HOURS
 MAX_QUEUE=$MAX_QUEUE
 ADMISSION_WAIT=$ADMISSION_WAIT
+JOBS_CLIENT=$JOBS_CLIENT
+LEASE_NAME=$LEASE_NAME
+LEASE_GIB=$(lease_gib)
+LEASE_WAIT=$LEASE_WAIT
+SELFTEST_SLICE=$SELFTEST_SLICE
 BLOCKED_V4='$BLOCKED_V4'
 INODE_RESERVE=$INODE_RESERVE
 TMP_MAX=$TMP_MAX
@@ -259,14 +471,45 @@ HIDE='$HIDE'
 MIRROR_DENY='$BLOCKED_V4 ::/0'
 MIRROR_RESOLV=$(readlink -f /etc/resolv.conf)
 PROBE_ADDRS='$(probe_addrs)'
+GPU=$GPU
+GPU_NODE=$GPU_NODE
+GPU_PDEV=$GPU_PDEV
+GPU_LEASE_DIR=$GPU_LEASE_DIR
+GPU_GATEWAY_HEALTH=$GPU_GATEWAY_HEALTH
+GPU_LOCK_FILE=$GPU_LOCK_FILE
+GPU_LEASE_EXTRA_GIB=$(gpu_extra_gib)
+GPU_JOB_CGROUP=/m5jobs.slice/$SLICE
+GPU_WINDOW=$GPU_WINDOW
+GPU_LOG=$STATE/gpu-windows.log
+GPU_JOB_MAX=$GPU_JOB_MAX
+GPU_MIN_LEFT=$GPU_MIN_LEFT
+GPU_JOB_MAX_MIB=$GPU_JOB_MAX_MIB
+GPU_FOREIGN_MAX_MIB=$GPU_FOREIGN_MAX_MIB
+GPU_IDLE_MAX_MIB=$GPU_IDLE_MAX_MIB
+GPU_WINDOW_MAX_MIN=$GPU_WINDOW_MAX_MIN
+GPU_WINDOWS_PER_DAY=$GPU_WINDOWS_PER_DAY
+GPU_HOURS=$GPU_HOURS
+BOOT_ID=/proc/sys/kernel/random/boot_id
 CONF
 }
 
 write_units() {
   put_file 0644 "$UNIT_DIR/$SLICE" <<UNIT
-# INFER-562: every krutrok render job and mirror unit; never more than this in all.
+# INFER-562: every krutrok render job and mirror unit, below the M5 job queue's ceiling
+# (m5jobs.slice, INFER-604); never more than this in all, which is also the lease's size.
 [Unit]
-Description=krutrok render jobs
+Description=krutrok render jobs (M5 job queue lease krrender)
+[Slice]
+CPUWeight=10
+IOWeight=10
+MemoryMax=$(($(lease_gib) * 1073741824))
+MemorySwapMax=0
+TasksMax=$((TASKS_MAX + 256))
+UNIT
+  put_file 0644 "$UNIT_DIR/$SELFTEST_SLICE" <<UNIT
+# INFER-562: the installer's sandbox self-test (no job-queue lease; short and small).
+[Unit]
+Description=krutrok render self-test
 [Slice]
 CPUWeight=10
 IOWeight=10
@@ -274,6 +517,8 @@ MemoryMax=$(($(numfmt --from=iec "$MEMORY_MAX") + 4294967296))
 MemorySwapMax=0
 TasksMax=$((TASKS_MAX + 256))
 UNIT
+  # The slice of releases before the job queue; drain_runner has checked that it is inactive.
+  rm -f -- "${UNIT_DIR:?}/$LEGACY_SLICE"
   put_file 0644 "$UNIT_DIR/krutrok-render-dispatch.service" <<UNIT
 # INFER-562: runs queued krutrok render jobs one at a time. Remove with install.sh remove.
 [Unit]
@@ -291,6 +536,8 @@ RestartSec=5
 ProtectHome=yes
 PrivateTmp=yes
 ProtectSystem=full
+# However the dispatcher ends (also SIGKILL), no job unit of it outlives it unsupervised.
+ExecStopPost=-/usr/bin/systemctl stop $SLICE
 [Install]
 # Once at boot: stops leftovers, marks interrupted jobs failed, drains the queue.
 WantedBy=multi-user.target
@@ -342,7 +589,7 @@ write_files() {
     chmod 0640 "$ETC/mirror/deploy_key"
   fi
   local f
-  for f in job.py step.py sandbox.sh mirror.sh; do install -o root -g root -m 0755 "$HERE/$f" "$LIB/$f"; done
+  for f in job.py step.py sandbox.sh mirror.sh gpu-guard.py gpu-gate.py; do install -o root -g root -m 0755 "$HERE/$f" "$LIB/$f"; done
   install -o root -g root -m 0755 "$HERE/dispatch.sh" "$DISPATCH"
   install -o root -g root -m 0755 "$HERE/krutrok-render" "$CLIENT"
   install -d -o root -g root -m 0711 "$STATE" "$STATE/cache"
@@ -352,7 +599,7 @@ write_files() {
   [ -e "$STATE/lock" ] || put_file 0600 "$STATE/lock" </dev/null
 }
 
-case $cmd in toolchain|install|verify|remove|gateway-lane) ;; *) die "usage: install.sh toolchain|install|verify|remove|gateway-lane on|off" ;; esac
+case $cmd in toolchain|install|verify|remove|gateway-lane|gpu-probe) ;; *) die "usage: install.sh toolchain|install|verify|remove|gateway-lane on|off|gpu-probe" ;; esac
 [ "$(id -u)" = 0 ] || die "run as root: sudo bash deploy/krutrok-render/install.sh $cmd"
 
 # Serialize maintenance across upgrades and removals, including on an empty installation.
@@ -392,9 +639,10 @@ drain_runner() {
   if [ -e "$UNIT_DIR/krutrok-render-dispatch.service" ]; then
     require_inactive krutrok-render-dispatch.service
   fi
-  if [ -e "$UNIT_DIR/$SLICE" ]; then
-    require_inactive "$SLICE"
-  fi
+  local s
+  for s in "$SLICE" "$LEGACY_SLICE" "$SELFTEST_SLICE"; do
+    if [ -e "$UNIT_DIR/$s" ]; then require_inactive "$s"; fi
+  done
 }
 
 activate_runner() {
@@ -422,6 +670,10 @@ install)
   check_host_tools
   check_toolchain
   check_routes
+  check_memory_max
+  check_gpu
+  # A GPU job's lease adds its GPU budget (GTT is not charged to its memory cgroup).
+  if [ "$GPU" = off ]; then check_job_queue "$(lease_gib)"; else check_job_queue "$(($(lease_gib) + $(gpu_extra_gib)))"; fi
   make_account "$JOB_USER"
   make_account "$MIRROR_USER"
   make_group "$GROUP"
@@ -435,7 +687,7 @@ install)
   "$DISPATCH" --self-test || die "the self-test failed; admission stays closed"
   activate_runner
   rm -rf -- "${OPT:?}.old"
-  echo "installed. Submit a job with: sudo krutrok-render submit job.json [patch]"
+  echo "installed (GPU=$GPU). Submit a job with: sudo krutrok-render submit job.json [patch]"
   ;;
 verify)
   close_admission
@@ -445,11 +697,65 @@ verify)
   check_account "$JOB_USER"
   check_account "$MIRROR_USER"
   check_routes
+  check_installed_release
+  # What the installed dispatcher asks for (render.conf), not what this shell's MEMORY_MAX would
+  # give, and the two must agree.
+  lease=$(sed -n 's/^LEASE_GIB=//p' "$ETC/render.conf" | tail -n1)
+  MEMORY_MAX=$(sed -n 's/^MEMORY_MAX=//p' "$ETC/render.conf" | tail -n1)
+  check_memory_max
+  [ "$lease" = "$(lease_gib)" ] || die "the installed lease size ($lease GiB) does not match the installed MEMORY_MAX; run install"
   check_submission_group
+  # The installed GPU settings, not this shell's overrides: they are what the dispatcher reads.
+  for v in GPU GPU_NODE GPU_LEASE_DIR GPU_JOB_MAX GPU_MIN_LEFT GPU_JOB_MAX_MIB GPU_FOREIGN_MAX_MIB GPU_IDLE_MAX_MIB \
+           GPU_WINDOW_MAX_MIN GPU_WINDOWS_PER_DAY GPU_HOURS GPU_GATEWAY_HEALTH; do
+    printf -v "$v" '%s' "$(sed -n "s/^$v=//p" "$ETC/render.conf" | tail -n1)"
+  done
+  GPU=${GPU:-off}  # a render.conf from before INFER-633 has no GPU line
+  # The installed GPU mode must still name the same device.
+  check_gpu
+  if [ "$GPU" = off ]; then
+    check_job_queue "$lease"
+  else
+    # What the installed dispatcher reserves (GPU_LEASE_EXTRA_GIB) must cover the installed guard
+    # limit (GPU_JOB_MAX_MIB), both from render.conf, never from this shell's environment.
+    extra=$(sed -n 's/^GPU_LEASE_EXTRA_GIB=//p' "$ETC/render.conf" | tail -n1)
+    GPU_JOB_MAX_MIB=$(sed -n 's/^GPU_JOB_MAX_MIB=//p' "$ETC/render.conf" | tail -n1)
+    [[ $extra =~ ^[1-9][0-9]{0,3}$ ]] && [[ $GPU_JOB_MAX_MIB =~ ^[1-9][0-9]{0,8}$ ]] && [ "$extra" = "$(gpu_extra_gib)" ] \
+      || die "the installed GPU memory reservation does not match the installed GPU_JOB_MAX_MIB; run install"
+    check_job_queue "$((lease + extra))"
+  fi
+  [ "$(sed -n 's/^GPU_PDEV=//p' "$ETC/render.conf" | tail -n1)" = "$GPU_PDEV" ] \
+    || die "the installed GPU settings do not match the host; run install"
   "$DISPATCH" --self-test || die "the self-test failed; admission stays closed"
   activate_runner
   rm -rf -- "${OPT:?}.old"
-  echo "render runner OK"
+  echo "render runner OK (GPU=$GPU)"
+  ;;
+gpu-probe)
+  # Read-only for the installation: the GPU sandbox in an open art session window, on a free GPU.
+  [ -f "$ETC/verified" ] || die "the runner is not installed and verified; run install or verify first"
+  cmp -s "$HERE/gpu-guard.py" "$LIB/gpu-guard.py" && cmp -s "$HERE/gpu-gate.py" "$LIB/gpu-gate.py" && cmp -s "$HERE/dispatch.sh" "$DISPATCH" \
+    || die "the installed runner is not this checkout's; run install from it first"
+  # The probe runs inside the dispatcher service: m5-jobd grants the krrender lease only to a
+  # live invocation of it, and its units go to the job slice that lease covers.
+  # A oneshot is "activating" while it runs, which `is-active --quiet` does not count as active.
+  case $(systemctl is-active krutrok-render-dispatch.service 2>/dev/null || true) in
+    inactive|failed) ;;
+    *) die "the runner is busy with a job; try again when it is idle" ;;
+  esac
+  rm -f -- "$STATE/gpu-probe.result"
+  put_file 0600 "$STATE/gpu-probe.request" </dev/null
+  # The probe's own result, not the whole dispatcher run (which then drains queued renders).
+  systemctl start --no-block krutrok-render-dispatch.service || die "cannot start the dispatcher"
+  for _ in $(seq 1 300); do
+    [ ! -f "$STATE/gpu-probe.result" ] || break
+    sleep 1
+  done
+  rm -f -- "$STATE/gpu-probe.request"
+  [ -f "$STATE/gpu-probe.result" ] || die "the dispatcher did not run the probe within 5 minutes (see journalctl -u krutrok-render-dispatch)"
+  cat "$STATE/gpu-probe.result"
+  grep -qx 'rc=0' "$STATE/gpu-probe.result" || die "the GPU probe failed (or was inconclusive)"
+  echo "GPU probe passed"
   ;;
 gateway-lane)
   case ${2:-} in
@@ -459,7 +765,7 @@ gateway-lane)
     [ "$(systemctl show -p User --value home-gateway.service)" = gille-gateway ] \
       || die "the gateway does not run isolated as gille-gateway; the render lane is not allowed"
     # Remote submitters need this release's dispatcher (journal without submitter content).
-    for f in dispatch.sh:"$DISPATCH" job.py:"$LIB/job.py" sandbox.sh:"$LIB/sandbox.sh" mirror.sh:"$LIB/mirror.sh" step.py:"$LIB/step.py"; do
+    for f in dispatch.sh:"$DISPATCH" job.py:"$LIB/job.py" sandbox.sh:"$LIB/sandbox.sh" mirror.sh:"$LIB/mirror.sh" step.py:"$LIB/step.py" gpu-guard.py:"$LIB/gpu-guard.py" gpu-gate.py:"$LIB/gpu-gate.py"; do
       cmp -s "$HERE/${f%%:*}" "${f#*:}" || die "the installed ${f%%:*} is not this checkout's; run install from it first"
     done
     check_submission_group
@@ -496,14 +802,16 @@ remove)
     systemctl disable --now krutrok-render-dispatch.service
     require_inactive krutrok-render-dispatch.service
   fi
-  if [ -e "$UNIT_DIR/$SLICE" ]; then
-    systemctl stop "$SLICE"
-    require_inactive "$SLICE"
-  fi
+  for s in "$SLICE" "$LEGACY_SLICE" "$SELFTEST_SLICE"; do
+    if [ -e "$UNIT_DIR/$s" ]; then
+      systemctl stop "$s"
+      require_inactive "$s"
+    fi
+  done
   drain_runner
   for u in "${UNITS[@]}"; do rm -f -- "${UNIT_DIR:?}/$u"; done
   systemctl daemon-reload
-  rm -rf -- "${STATE:?}" "${LIB:?}" "${DISPATCH:?}" "${CLIENT:?}" "${ETC:?}/render.conf" "${ETC:?}/tools.json" "${ETC:?}/verified" "${ETC:?}/mirror/known_hosts" "${ETC:?}/mirror/resolv.conf"
+  rm -rf -- "${STATE:?}" "${LIB:?}" "${DISPATCH:?}" "${CLIENT:?}" "$(dirname "${GPU_WINDOW:?}")" "${ETC:?}/render.conf" "${ETC:?}/tools.json" "${ETC:?}/verified" "${ETC:?}/mirror/known_hosts" "${ETC:?}/mirror/resolv.conf"
   if [ -e "$ETC/mirror/deploy_key" ]; then
     # Kept for a later install, but root-only before its group can be deleted and its GID reused.
     chown -R root:root "$ETC/mirror"

@@ -203,9 +203,17 @@
     <p><strong>Tokenizer:</strong> the MCP <span class="badge mono">tokenize</span> tool returns exact
       raw-text token counts and pieces for supported llama.cpp models. It is a utility, not a
       separate model, and charges no inference credits. The first call may take several minutes
-      while the model loads.</p>
+      while the model loads. For exact counts of a whole chat request (template, tools and special
+      tokens) use <span class="badge mono">POST /v1/models/{model}/apply-template</span> and then
+      <span class="badge mono">POST /v1/models/{model}/tokenize</span> with
+      <span class="badge mono">{"content": &lt;prompt&gt;, "add_special": true, "parse_special": true}</span>
+      (the settings a chat completion uses): the model server&#8217;s own template and tokenizer,
+      one request each against your rate limit, no credits.</p>
     <p><strong>Owner reasoning:</strong> MCP <span class="badge mono">ask</span> can optionally return
       native reasoning text separately from the answer. This is owner-only and off by default.</p>
+    <p><strong>Owner host view:</strong> owner keys can read a read-only, once-a-minute snapshot of
+      the box itself (what runs where, ports, memory, GPU memory, out-of-memory kills) with the MCP
+      <span class="badge mono">host_snapshot</span> tool. Guest keys never see it.</p>
     <p><strong>Background batches:</strong> owner keys (and owner sign-ins through a connector) can
       queue up to 100 <span class="badge mono">ask</span> tasks as one job with
       <span class="badge mono">submit_batch</span> and collect the answers later, so a long run does
@@ -220,8 +228,10 @@
       text and your <span class="badge mono">max_tokens</span> allowance. The charge is reconciled
       to the tokens the model reports.</p>
     <p><strong>Render jobs:</strong> keys with the separate <span class="badge mono">render</span>
-      scope (issued by the owner per project) can queue CPU render jobs in a sandbox with no network
-      and no GPU, and fetch status, log and result. These keys reach nothing else; no models, no
+      scope (issued by the owner per project) can queue render jobs in a sandbox with no network,
+      and fetch status, log and result. Jobs run on the CPU; one that asks for the GPU gets it only
+      in an art session window the owner opens, while the models leave it free, and is stopped as
+      soon as a model needs it. These keys reach nothing else; no models, no
       credits. The lane is off unless the owner has enabled it.</p>
     <p>
       <strong>Hardware:</strong> BosGame M5 &#8212; AMD Ryzen AI Max+ 395 &#8220;Strix Halo&#8221;,
@@ -249,6 +259,8 @@
       verification and cleanup; this is separate from the model's own time limit.
       Minted owner-agent/admin keys can also report exact-run usefulness through a separate,
       key-bound feedback endpoint; this does not change routing or guest telemetry.
+      Some models are reserved for the keys that name them (grant-only); admin keys can read the
+      loaded grant-only list for the operator's roster tool without touching any model.
       Where the operator has enabled it, owner calls may opt out of content logging one call at a time with
       <span class="badge mono">X-Content-Capture: none</span> (or
       <span class="badge mono">content_capture: "none"</span> on the MCP ask and code-loop tools);
@@ -384,6 +396,18 @@
             <td>Explicit key grant<br>Ordinary credits</td>
           </tr>
           <tr>
+            <th scope="row"><strong>Josev 2B</strong><br><span class="mono model-id">josev-2b</span><br>GGUF by mayflowergmbh<br>CPU eval lane</th>
+            <td>Typed decisions, bulk evaluation</td>
+            <td>POST<br><span class="mono api-path">/v1/systemone</span></td>
+            <td>Granted project keys only<br>Ordinary credits</td>
+          </tr>
+          <tr>
+            <th scope="row"><strong>Laya</strong><br><span class="mono model-id">laya</span><br>GGUF by ggml-org<br>CPU eval lane</th>
+            <td>Typed decisions, bulk evaluation</td>
+            <td>POST<br><span class="mono api-path">/v1/systemone</span></td>
+            <td>Granted project keys only<br>Ordinary credits</td>
+          </tr>
+          <tr>
             <th scope="row"><strong>Perplexity Decider</strong><br><span class="mono model-id">pplx-decider-v1-27b</span><br>by Perplexity</th>
             <td>Typed decisions</td>
             <td>POST<br><span class="mono api-path">/v1/systemone</span></td>
@@ -400,6 +424,14 @@
       <span class="badge mono">1</span> means yes and near <span class="badge mono">0</span> means no.
       They share your ordinary credits and rate limits. Published benchmark scores do not establish
       accuracy on your own task.
+    </p>
+    <p style="margin-top:10px;font-size:12.5px">
+      Josev 2B and Laya run on the CPU in a separate evaluation lane, so they never wait for or
+      displace the GPU models. Each answer carries <span class="badge mono">x-gille-model</span> and,
+      when the build is attested, <span class="badge mono">x-gille-model-sha256</span> and
+      <span class="badge mono">x-gille-runtime-commit</span>, so an evaluation can prove which build
+      answered. An answer without them was not proven to come from one fixed build. When the box is short of memory they answer
+      <span class="badge mono">503 m5_memory_busy</span> with <span class="badge mono">Retry-After</span>.
     </p>
     <p style="margin-top:10px;font-size:12.5px">
       Nimble reports exact <span class="badge mono">usage.input_tokens</span> as the sum of its
@@ -472,6 +504,8 @@
       OpenAI Whisper-compatible transcription model (strong on Swedish, still multilingual).
       Upload an audio file to <span class="badge mono">POST /v1/audio/transcriptions</span>;
       <strong>billed per second of audio</strong> (not per token), up to 30&nbsp;min / 32&nbsp;MB per file.
+      Where your <span class="badge mono">/v1/models</span> lists it, <span class="badge mono">model=pianissimo-sv</span>
+      selects Klang Pianissimo instead: a fast Swedish-only model that runs on the CPU, billed the same way.
     </p>
     <p style="margin-top:4px;font-size:12.5px">
       <strong>Sharing the box:</strong> one machine, one GPU &#8212; requests are handled roughly one at a time,
@@ -574,6 +608,23 @@
   <details id="docs-section">
     <summary>How to use it</summary>
     <div class="docs-body">
+
+      <!-- VOICE (INFER-610) -->
+      <div class="docs-section">
+        <h3>Voice assistant (Swedish)</h3>
+        <p>
+          Open <a href="/voice" class="badge mono">/voice</a> on this host in a phone or desktop browser over https,
+          paste your key and talk. Each utterance is transcribed by
+          <span class="badge mono">pianissimo-sv</span> when your key lists it, otherwise
+          <span class="badge mono">whisper-1</span>, and answered by
+          <span class="badge mono">qwen4-35b-a3b</span> (thinking off) through the normal
+          authenticated routes, so the usual credits, rate limits and admission apply. The reply is
+          read aloud by your device&#8217;s own speech synthesis; no server-side voice is used yet.
+          Your key needs access to a speech-to-text model and a chat model. The page keeps the key for
+          the current tab only, unless you tick &#8220;Kom ihåg&#8221;, which stores it in this browser&#8217;s
+          local storage for this host.
+        </p>
+      </div>
 
       <!-- HTTP API -->
       <div class="docs-section">
@@ -768,6 +819,15 @@ EOF</pre>
           per-model detail is exposed. This powers the &#8220;Served so far&#8221; card above.
         </p>
 
+        <p><strong>Grant-only policy (admin key):</strong></p>
+        <pre>printf 'Authorization: Bearer %s\n' "$HS_ADMIN_KEY" \
+  | curl -H @- https://inference.example.com/admin/models/grant-only</pre>
+        <p>
+          Returns <span class="badge mono">{grantOnlyModels}</span>, the list the running gateway has
+          loaded. It reads only the gateway's configuration: no model is contacted or loaded. Other
+          keys are refused, and grant-only models never appear in their model lists.
+        </p>
+
         <p><strong>Operator M5 usage summary (monitor/admin key):</strong></p>
         <pre>curl https://inference.example.com/ops/summary \
   -H "Authorization: Bearer $HS_MONITOR_KEY"</pre>
@@ -885,6 +945,7 @@ for chunk in stream:
           <tr><td><span class="badge">503</span></td><td><span class="badge mono">server_busy</span></td><td>Box is busy — owner&#8217;s work has priority</td><td>Normal — retry after the <span class="badge mono">Retry-After</span> seconds</td></tr>
           <tr><td><span class="badge">503</span></td><td><span class="badge mono">model_temporarily_unavailable</span></td><td>Repeated backend failures paused this key/model for 30 seconds; the underlying cause is unknown</td><td>Wait for <span class="badge mono">Retry-After</span> before trying the same key/model again</td></tr>
           <tr><td><span class="badge">503</span></td><td><span class="badge mono">insufficient_memory</span></td><td>Not enough host memory to start the requested model right now</td><td>Retry after the <span class="badge mono">Retry-After</span> seconds</td></tr>
+          <tr><td><span class="badge">503</span></td><td><span class="badge mono">m5_memory_busy</span></td><td>The M5 is busy: batch jobs hold the memory a model start would need. Models that are already loaded keep working</td><td>Normal — retry after the <span class="badge mono">Retry-After</span> seconds (5–600)</td></tr>
           <tr><td><span class="badge">503</span></td><td><span class="badge mono">memory_admission_unavailable</span></td><td>The host cannot approve starting the requested model</td><td>Retrying will not help until the owner fixes it (no <span class="badge mono">Retry-After</span> is sent)</td></tr>
           <tr><td><span class="badge">502</span></td><td><span class="badge mono">upstream_unavailable</span></td><td>Model backend is not reachable</td><td>Retry shortly (no <span class="badge mono">Retry-After</span> is sent)</td></tr>
           <tr><td><span class="badge">504</span></td><td><span class="badge mono">upstream_timeout</span></td><td>Model took too long to respond</td><td>Retry after the <span class="badge mono">Retry-After</span> seconds</td></tr>
@@ -972,6 +1033,10 @@ for chunk in stream:
             <td><strong>Owner keys only.</strong> Asynchronous batches for work that would outlast your MCP client&#8217;s timeout: <span class="badge mono">{tasks: [ask arguments, &hellip;], content_capture?}</span> takes 1&ndash;100 tasks and returns a <span class="badge mono">job_id</span> at once. Every task runs through <span class="badge mono">ask</span> with the same allow-list, credits, quotas and admission. One job runs at a time on the box; busy or rate-limited tasks are retried up to three times. Poll <span class="badge mono">job_status</span>, then page through <span class="badge mono">job_result</span> (input order). Only the key or sign-in that submitted a job can see it. Limits: 2 active and 10 kept jobs per key, 6 h per job. Results are kept in memory for 24 h after the job finishes and are lost if the gateway restarts; resubmit then.</td>
           </tr>
           <tr>
+            <td><span class="badge mono">host_snapshot</span></td>
+            <td><strong>Owner keys only</strong> (agent or admin scope, or a connector sign-in the operator has granted it). <span class="badge mono">{view?, lines?}</span> returns the box&#8217;s latest read-only host snapshot: <span class="badge mono">summary</span> (text, default), <span class="badge mono">full</span> (JSON), <span class="badge mono">alerts</span> or <span class="badge mono">history</span> (the last <span class="badge mono">lines</span> entries). Command lines are not included. Observation only; it cannot stop anything.</td>
+          </tr>
+          <tr>
             <td><span class="badge mono">tokenize</span></td>
             <td><span class="badge mono">{model, text}</span> returns exact raw-text token counts,
               IDs and pieces from the selected llama.cpp tokenizer. Uses your model allow-list and
@@ -1042,15 +1107,23 @@ curl -fsSL https://inference.example.com/hs -o ~/bin/hs &amp;&amp; chmod +x ~/bi
       <div class="docs-section">
         <h3>Render jobs (render keys only)</h3>
         <p>
-          A <span class="badge mono">render</span> key queues a job for the sandboxed CPU render
+          A <span class="badge mono">render</span> key queues a job for the sandboxed render
           runner and reads back only its own jobs. The job spec format (commit, steps, cache, persist,
-          timeout) is in the owner&#8217;s runbook. Off unless the owner has enabled it (then
-          <span class="badge mono">503</span>).
+          timeout, gpu) is in the owner&#8217;s runbook. With
+          <span class="badge mono">"gpu": "prefer"</span> or <span class="badge mono">"require"</span>
+          the steps use the GPU only inside the owner&#8217;s art session window and while no model
+          is loaded (at most 5 minutes; stopped when a model starts); otherwise
+          <span class="badge mono">prefer</span> runs on the CPU and
+          <span class="badge mono">require</span> is rejected. Off unless the owner has enabled it (then
+          <span class="badge mono">503</span>). Jobs share the M5&#8217;s heavy-job queue with other
+          projects: one heavy job at a time, so a job may wait (status
+          <span class="badge mono">waiting</span>, with the queue&#8217;s reason) and is rejected after
+          6&nbsp;hours without a slot.
         </p>
         <table>
           <tr><th>Request</th><th>What it does</th></tr>
           <tr><td><span class="badge mono">POST /v1/render/jobs</span></td><td><span class="badge mono">{"spec": {...}, "patch": "&lt;optional git diff&gt;"}</span> &#8594; <span class="badge mono">202 {"id", "state": "queued"}</span>; 429 when the queue is full</td></tr>
-          <tr><td><span class="badge mono">GET /v1/render/jobs/{id}</span></td><td>Status JSON (queued, accepted, preparing, running, packaging, done, failed, cancelled, rejected)</td></tr>
+          <tr><td><span class="badge mono">GET /v1/render/jobs/{id}</span></td><td>Status JSON (queued, accepted, waiting, preparing, running, packaging, done, failed, cancelled, rejected)</td></tr>
           <tr><td><span class="badge mono">GET /v1/render/jobs/{id}/log?offset=N</span></td><td>Up to 1&nbsp;MiB of the log from byte N; the next offset is in <span class="badge mono">X-Log-Next-Offset</span></td></tr>
           <tr><td><span class="badge mono">POST /v1/render/jobs/{id}/cancel</span></td><td>Cancel a queued or running job (409 once it has ended)</td></tr>
           <tr><td><span class="badge mono">GET /v1/render/jobs/{id}/result</span></td><td>The result tar (contents of <span class="badge mono">out/</span>) once the job is done or failed</td></tr>

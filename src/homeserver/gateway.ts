@@ -68,7 +68,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { AdmissionCancelled, AdmissionController, AdmissionRejected, type AdmissionState, type Lane } from "./admission.js";
-import { acquireGpuLease } from "./gpu-lease.js";
+import { acquireGpuLease, gpuLeaseHealth } from "./gpu-lease.js";
 import {
   ExclusiveMaintenanceWindow,
   MaintenanceWindowBusyError,
@@ -79,7 +79,10 @@ import {
 import { makeError, sendError, classifyUpstreamError, projectUpstreamError } from "./errors.js";
 import { createAccessLogger, setDefaultLogger, defaultLogger } from "./access-log.js";
 import { readUpstreamGenerations } from "./residency-generation.js";
-import { admitHostMemoryWithLease, dispatchHoldingLease, createModelStartAdmission, startLeaseGuard, StartLeaseRegistry, HostMemoryAdmissionError, readHostMemory, readPciDeviceGttUsed, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission, type StartLease } from "./host-memory-admission.js";
+import { SocketJobWindowHold } from "./job-window-hold.js";
+import { StartLeaseFile } from "./start-lease-file.js";
+import { admitHostMemoryWithLease, dispatchHoldingLease, createModelStartAdmission, hostMemoryAdmissionActive, startLeaseGuard, StartLeaseRegistry, HostMemoryAdmissionError, readHostMemory, readPciDeviceGttUsed, readOomKillCount, type HostMemoryAdmissionDeps, type HostMemoryAdmissionMode, type HostMemoryReadResult, type ModelStartAdmission, type StartLease } from "./host-memory-admission.js";
+import { matchPromptUtilityRoute, runPromptUtility } from "./prompt-utils.js";
 import { handleMcpPost, isAdoptionEvidenceToolCall, isCodeLoopOwner, openAskJobs, type AskJobStoreHandle } from "./mcp.js";
 import { sweepCodeLoopSandboxes } from "./code-loop.js";
 import { gatewayRelease } from "./gateway-release.js";
@@ -122,6 +125,9 @@ import { configuredDelegateModelIds, isComputeNodeId, orinEnabled, probeOrin, ru
 import { parseMultipart } from "./multipart.js";
 import { AudioUploadAdmission } from "./audio-upload-admission.js";
 import { parseImageRequest, isImageRequestError, IMAGE_MODEL_IDS } from "./image-request.js";
+import { autoExcludedModels, grantOnlyDenied, readAttestation, readRootOwnedFile, type PublishedAttestation } from "./grant-only-models.js";
+import { evalCpuIdentityHeaders, evalCpuMemoryRefusal, evalCpuSocketPath, readEvalCpuKey } from "./eval-cpu-lane.js";
+import { Agent as UndiciAgent } from "undici";
 import { isSystemOneDecisionModel, parseSystemOneBody, SystemOneRequestError, SystemOneResponseError, systemOneTokenReservation,
   SYSTEMONE_MAX_BODY_BYTES,
   validateSystemOneResponse, type SystemOneRequest } from "./systemone-request.js";
@@ -973,6 +979,64 @@ function portalHtml(embeddingMediaEnabled = false): string {
   return rendered;
 }
 
+// ─── Voice client (INFER-610) ─────────────────────────────────────────────────────
+
+const VOICE_HTML_PATH = join(dirname(fileURLToPath(import.meta.url)), "voice.html");
+let _voicePage: { html: string; csp: string } | null = null;
+
+/**
+ * The Swedish voice-assistant page (INFER-610). Static, self-contained and credential-free: the
+ * caller pastes their own key and every model call goes through the ordinary authenticated routes
+ * (/v1/audio/transcriptions, /v1/chat/completions, /v1/models) on this same origin.
+ *
+ * Its CSP allows exactly the page's own inline scripts and style block by SHA-256 (no
+ * 'unsafe-inline'), because this page can hold a key and use the microphone. The hashes are computed from
+ * the shipped file once, so an edit to voice.html can never drift from its policy.
+ */
+export function voicePage(): { html: string; csp: string } {
+  if (_voicePage !== null) return _voicePage;
+  const html = readFileSync(VOICE_HTML_PATH, "utf-8");
+  const hashesOf = (tag: "script" | "style"): string => {
+    const out: string[] = [];
+    for (const m of html.matchAll(new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, "g"))) {
+      out.push(`'sha256-${createHash("sha256").update(m[1] ?? "", "utf8").digest("base64")}'`);
+    }
+    return out.length > 0 ? out.join(" ") : "'none'";
+  };
+  // No style attributes in the page, so its <style> block is hash-pinned too. Scripted style
+  // changes (element.style.*) go through the CSSOM, which CSP does not restrict.
+  const csp = [
+    "default-src 'self'",
+    `script-src ${hashesOf("script")}`,
+    `style-src ${hashesOf("style")}`,
+    "base-uri 'none'",
+    "object-src 'none'",
+    "form-action 'none'",
+    "frame-ancestors 'none'",
+  ].join("; ");
+  _voicePage = { html, csp };
+  return _voicePage;
+}
+
+/**
+ * Same hardening as sendHtml, except that this one page may ask for the microphone of its own
+ * origin and runs only hash-pinned scripts. connect-src stays 'self' (via default-src), so
+ * captured audio can only reach this gateway's authenticated routes.
+ */
+function sendVoiceHtml(res: ServerResponse): void {
+  const page = voicePage();
+  res.writeHead(200, {
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+    "content-security-policy": page.csp,
+    "x-frame-options": "DENY",
+    "referrer-policy": "no-referrer",
+    "permissions-policy": "geolocation=(), camera=(), microphone=(self)",
+  });
+  res.end(page.html);
+}
+
 // ─── hs CLI (client/hs.mjs — served unauthenticated so friends can install before they have a key) ──
 
 // hs.mjs lives two levels up from src/homeserver/ → repo root / client / hs.mjs.
@@ -1625,6 +1689,44 @@ function traceErrorClassForOutcome(outcome: string, errorClass: string | null): 
 /** A metered result that charges nothing (errored / non-2xx upstream). */
 const ZERO_RESULT: MeteredResult = { totalTokens: 0, promptTokens: null, completionTokens: null, canonicalModel: null, ttftMs: null };
 
+/**
+ * INFER-597: the CPU eval lane's own admission controller, one per main controller. It has its own
+ * slots (the lane never takes the serial GPU slot) and follows the main controller's maintenance
+ * fence, so an exclusive window or guest maintenance closes it too.
+ */
+function readEvalAttestation(cfg: HomeserverConfig, model: string): PublishedAttestation | null {
+  return readAttestation(cfg.modelAttestationDir ?? "", model, Date.now,
+    (dir, file) => readRootOwnedFile(dir, file, cfg.modelAttestationOwnerUid ?? 0));
+}
+
+/** One keep-alive dispatcher per sidecar socket (INFER-597). */
+const evalSocketDispatchers = new Map<string, UndiciAgent>();
+function evalSocketDispatcher(socketPath: string): UndiciAgent {
+  let agent = evalSocketDispatchers.get(socketPath);
+  if (agent === undefined) {
+    agent = new UndiciAgent({ connect: { socketPath } });
+    evalSocketDispatchers.set(socketPath, agent);
+  }
+  return agent;
+}
+
+const evalLaneControllers = new WeakMap<AdmissionController, AdmissionController>();
+function evalLaneController(controller: AdmissionController, cfg: HomeserverConfig): AdmissionController {
+  let lane = evalLaneControllers.get(controller);
+  if (lane === undefined) {
+    lane = new AdmissionController({
+      maxInflight: cfg.evalCpuMaxInflight ?? 4,
+      // Owners wait briefly for a CPU slot; guests get 503 at the cap, as on the main lane.
+      ownerQueueMaxMs: Math.min(cfg.ownerQueueMaxMs, 30_000),
+      retryAfterAtCapSeconds: cfg.busyRetryAfterSeconds,
+      maintenanceRetryAfterSeconds: cfg.maintenanceRetryAfterSeconds,
+      maintenanceSource: controller,
+    });
+    evalLaneControllers.set(controller, lane);
+  }
+  return lane;
+}
+
 function systemOneGranted(principal: PrincipalContext, modelId: string): boolean {
   return principal.systemOneModelAllowList.includes(modelId) ||
     principal.modelAllowList.includes(modelId) ||
@@ -1641,6 +1743,7 @@ function modelVisibleInDiscovery(modelId: string, cfg: HomeserverConfig, princip
   if (isEmbeddingModel(modelId)) {
     return cfg.embeddingModels.includes(modelId) && embeddingGranted(principal, modelId);
   }
+  if (grantOnlyDenied(modelId, cfg.grantOnlyModels, principal.modelAllowList)) return false;
   if (!isSystemOneDecisionModel(modelId, cfg.systemOneModels)) return true;
   return cfg.systemOneModels.includes(modelId) && systemOneGranted(principal, modelId);
 }
@@ -1809,11 +1912,51 @@ async function handleSystemOneProxy(
     sendError(res, makeError("model_not_found", { param: "model" }));
     return modelNotFoundResult();
   }
-  const { rejection: memoryRejection, lease: startLease } =
-    await admitHostMemoryWithLease(cfg.hostMemoryAdmission, req.model, memoryDeps, req.model);
+  // INFER-597: a CPU eval-lane model has its own sidecar. It never starts a GPU model, so it takes
+  // no start lease and no eviction credit; a free-memory floor refuses it on a full host instead.
+  const evalSocket = evalCpuSocketPath(cfg.evalCpuModels ?? [], req.model);
+  let evalKey: string | null = null;
+  let evalAttestationBefore: PublishedAttestation | null = null;
+  if (evalSocket !== null) {
+    const read = await (memoryDeps.readMemory ?? readHostMemory)().catch(() => null);
+    if (evalCpuMemoryRefusal(read?.ok === true ? read.memory : null, cfg.evalCpuMinAvailableBytes)) {
+      lctx.status = 503;
+      lctx.outcome = "memory_refused";
+      lctx.errorClass = "m5_memory_busy";
+      lctx.retryAfterS = cfg.busyRetryAfterSeconds;
+      sendError(res, makeError("m5_memory_busy", {
+        message: "The M5 has too little free memory for the CPU eval lane right now; retry later.",
+        retryAfterSeconds: cfg.busyRetryAfterSeconds,
+      }));
+      return { ...ZERO_RESULT, traceOutcome: "memory_refused", traceErrorClass: "m5_memory_busy" };
+    }
+    // Only the gateway may use a sidecar: it presents the per-instance key; without one, refuse.
+    evalKey = readEvalCpuKey(cfg.evalCpuKeyDir ?? "", req.model);
+    if (evalKey === null) {
+      const envelope = makeError("upstream_unavailable");
+      lctx.status = envelope.status;
+      lctx.outcome = "upstream_unavailable";
+      lctx.errorClass = "upstream_unavailable";
+      sendError(res, envelope);
+      return ZERO_RESULT;
+    }
+    // The build that will answer: read before dispatch and compared after (see below).
+    evalAttestationBefore = readEvalAttestation(cfg, req.model);
+    // The close listener below is registered after this read; a caller that left meanwhile is
+    // not dispatched or charged (the GPU path's check covers only active host-memory admission).
+    if (res.destroyed && !res.writableEnded) {
+      lctx.status = 499;
+      lctx.outcome = "client_closed";
+      lctx.errorClass = "client_closed";
+      return ZERO_RESULT;
+    }
+  }
+  const { rejection: memoryRejection, lease: startLease } = evalSocket !== null
+    ? { rejection: null, lease: null }
+    : await admitHostMemoryWithLease(cfg.hostMemoryAdmission, req.model, memoryDeps, req.model);
   // A caller that left during the observation is not dispatched (the close listener below is
   // registered after this wait and a missed 'close' is not replayed).
-  if (cfg.hostMemoryAdmission.mode !== "off" && res.destroyed && !res.writableEnded) {
+  if (hostMemoryAdmissionActive(cfg.hostMemoryAdmission) && res.destroyed && !res.writableEnded) {
     startLease?.release();
     lctx.status = 499;
     lctx.outcome = "client_closed";
@@ -1843,12 +1986,15 @@ async function handleSystemOneProxy(
   });
   try {
     // INFER-352: the backend's HTTP answer ends this request's start lease; a failed call keeps it.
-    const upstream = await dispatchHoldingLease(startLease, () => fetch(`${cfg.lmStudioBaseUrl}/systemone`, {
+    const upstream = await dispatchHoldingLease(startLease, () => fetch(evalSocket !== null ? "http://eval-cpu/v1/systemone" : `${cfg.lmStudioBaseUrl}/systemone`, {
       method: "POST",
-      headers: { "content-type": "application/json", ...currentTraceHeaders() },
+      headers: { "content-type": "application/json", ...currentTraceHeaders(),
+        ...(evalKey !== null ? { authorization: `Bearer ${evalKey}` } : {}) },
       body: JSON.stringify(req.body),
       signal: AbortSignal.any([AbortSignal.timeout(cfg.callTimeoutMs), clientGone.signal]),
-    }));
+      // INFER-597: the sidecar's UNIX socket, which only root and the gateway's group can reach.
+      ...(evalSocket !== null ? { dispatcher: evalSocketDispatcher(evalSocket) } : {}),
+    } as RequestInit));
     // Project a closed code only; never forward upstream messages or HTML.
     if (!upstream.ok) {
       // Only Clef's reviewed template (ubatch = ctx = contract) gives a 500 that can mean "input too large".
@@ -1869,6 +2015,16 @@ async function handleSystemOneProxy(
     const payload = await upstream.json() as unknown;
     const inputTokens = validateSystemOneResponse(payload, req);
     const billableTokens = systemOneBillableTokens(payload, req, inputTokens);
+    if (evalSocket !== null) {
+      // INFER-597: name the build that answered, from the root-owned attestation only, and only
+      // when the same attestation stood before dispatch and after the answer: an upgrade replaces
+      // it (removed before the restart, rewritten after checks), so a changed or missing one
+      // means the answering generation is not proven and the build headers are left out.
+      const after = readEvalAttestation(cfg, req.model);
+      const stable = after !== null && evalAttestationBefore !== null &&
+        JSON.stringify(after) === JSON.stringify(evalAttestationBefore);
+      for (const [name, value] of Object.entries(evalCpuIdentityHeaders(req.model, stable ? after : null))) res.setHeader(name, value);
+    }
     sendJson(res, 200, payload);
     lctx.status = 200;
     lctx.outcome = "ok";
@@ -2160,7 +2316,7 @@ async function handleChatProxy(
     // replayed, so a caller that left during the observation is detected here. Nothing reached
     // upstream, so there is no model start and no recurrent state to clear. (In `off` mode the
     // check does no I/O and cannot span a disconnect, so the existing flow is left untouched.)
-    if (cfg.hostMemoryAdmission.mode !== "off" && res.destroyed && !res.writableEnded) {
+    if (hostMemoryAdmissionActive(cfg.hostMemoryAdmission) && res.destroyed && !res.writableEnded) {
       startLease?.release();
       lctx.status = 499;
       lctx.outcome = "client_closed";
@@ -3329,6 +3485,16 @@ function scheduleReviewCascadeAfterDelegate(
 /** The single whisper model the backend serves. Accepted client aliases all map to it. */
 const WHISPER_MODEL = "whisper-1";
 const WHISPER_ALIASES = new Set(["whisper-1", "kb-whisper-large", "whisper"]);
+/**
+ * Optional second speech-to-text model (INFER-610): Klang Pianissimo, Swedish-only, ONNX on the
+ * CPU behind HOMESERVER_PIANISSIMO_URL. Selected only by this exact id; offered only when the
+ * sidecar URL is configured.
+ */
+const PIANISSIMO_MODEL = "pianissimo-sv";
+
+function transcriptionModelsFor(cfg: HomeserverConfig): string[] {
+  return cfg.pianissimoUrl !== "" ? [WHISPER_MODEL, PIANISSIMO_MODEL] : [WHISPER_MODEL];
+}
 
 /** Backend verbose_json response shape (we always request verbose_json so `duration` is present). */
 interface WhisperVerbose {
@@ -3364,9 +3530,13 @@ async function handleAudioTranscription(
   principal: PrincipalContext,
   lctx: LogCtx
 ): Promise<void> {
-  // The backend always runs the canonical Whisper model. Enforce that authorization before
-  // accepting even a single multipart body byte; a caller-supplied model field cannot change it.
-  if (principal.modelAllowList.length > 0 && !principal.modelAllowList.includes(WHISPER_MODEL)) {
+  // Enforce authorization before accepting even a single multipart body byte: a restricted key
+  // must be allowed at least one offered transcription model. The exact model is re-checked once
+  // the multipart `model` field is known.
+  if (
+    principal.modelAllowList.length > 0 &&
+    !transcriptionModelsFor(cfg).some((m) => principal.modelAllowList.includes(m))
+  ) {
     res.setHeader("Connection", "close");
     req.resume();
     lctx.status = 403;
@@ -3463,15 +3633,33 @@ async function handleAudioTranscriptionAdmitted(
   // Model: accept any whisper alias (all map to the single backend model). Canonicalize for the
   // log label and the allow-list check; the client's raw value is never used as a label.
   const requestedModelRaw = typeof parsed.fields["model"] === "string" ? parsed.fields["model"] : null;
-  const requestedModel = requestedModelRaw && WHISPER_ALIASES.has(requestedModelRaw)
-    ? WHISPER_MODEL
-    : requestedModelRaw;
-  lctx.model = WHISPER_MODEL;
+  if (requestedModelRaw === PIANISSIMO_MODEL && cfg.pianissimoUrl === "") {
+    lctx.model = PIANISSIMO_MODEL;
+    lctx.status = 400;
+    lctx.outcome = "bad_request";
+    lctx.errorClass = "model_not_found";
+    sendError(res, makeError("model_not_found", {
+      param: "model",
+      message: `The model '${PIANISSIMO_MODEL}' is not available on this gateway.`,
+    }));
+    return;
+  }
+  const usePianissimo = requestedModelRaw === PIANISSIMO_MODEL;
+  // The backend model actually used: Pianissimo only by its exact id; everything else keeps the
+  // historical behaviour of routing to the single Whisper backend.
+  const backendModel = usePianissimo ? PIANISSIMO_MODEL : WHISPER_MODEL;
+  const backendUrl = usePianissimo ? cfg.pianissimoUrl : cfg.whisperUrl;
+  const requestedModel = usePianissimo
+    ? PIANISSIMO_MODEL
+    : requestedModelRaw && WHISPER_ALIASES.has(requestedModelRaw)
+      ? WHISPER_MODEL
+      : requestedModelRaw;
+  lctx.model = backendModel;
 
   // Per-key allow-list (consistent with chat): empty list = allowed. A non-empty list must include
   // the requested whisper model (or the canonical WHISPER_MODEL when no model was specified).
   if (principal.modelAllowList.length > 0) {
-    const candidate = requestedModel ?? WHISPER_MODEL;
+    const candidate = requestedModel ?? backendModel;
     if (!principal.modelAllowList.includes(candidate)) {
       lctx.status = 403;
       lctx.outcome = "forbidden";
@@ -3493,6 +3681,19 @@ async function handleAudioTranscriptionAdmitted(
     typeof parsed.fields["language"] === "string" && parsed.fields["language"].trim() !== ""
       ? parsed.fields["language"].trim()
       : cfg.audioDefaultLanguage;
+
+  // Pianissimo is Swedish-only: refuse another explicit language up front with a clean 400 instead
+  // of letting the sidecar's refusal surface as a 502 backend fault.
+  if (usePianissimo && !["sv", "auto"].includes(language.toLowerCase())) {
+    lctx.status = 400;
+    lctx.outcome = "bad_request";
+    lctx.errorClass = "invalid_request_error";
+    sendError(res, makeError("invalid_request_error", {
+      param: "language",
+      message: `The model '${PIANISSIMO_MODEL}' only transcribes Swedish (language "sv").`,
+    }));
+    return;
+  }
 
   // Validate/clamp the optional `temperature` BEFORE forwarding (cheap LOW). OpenAI's whisper
   // temperature is in [0, 1]; an out-of-range or non-numeric value is a clean 400 rather than a
@@ -3579,7 +3780,7 @@ async function handleAudioTranscriptionAdmitted(
   try {
     release = await controller.acquire({
       lane: principal.tier as Lane,
-      requestedModel: WHISPER_MODEL,
+      requestedModel: backendModel,
       keyMaxParallel: principal.maxParallel,
       keyInflight: keyInflight.get(principal.alias) ?? 0,
       keyId: principal.alias,
@@ -3633,7 +3834,7 @@ async function handleAudioTranscriptionAdmitted(
 
     let upstream: Response;
     try {
-      upstream = await fetch(`${cfg.whisperUrl}/inference`, {
+      upstream = await fetch(`${backendUrl}/inference`, {
         method: "POST",
         body: form,
         signal: AbortSignal.timeout(cfg.callTimeoutMs),
@@ -3715,14 +3916,14 @@ async function handleAudioTranscriptionAdmitted(
     lctx.creditsCharged = actualCost;
     lctx.status = 200;
     lctx.outcome = "ok";
-    recordAudioSeconds(WHISPER_MODEL, audioSeconds);
+    recordAudioSeconds(backendModel, audioSeconds);
 
     // OWNER-ONLY transcript capture — identical guard to the chat path (tier owner AND a real
     // minted key). Guests and legacy static keys NEVER get a content row.
     if (shouldCaptureOwnerContent(cfg.ownerRequestLog, principal)) {
       recordOwnerRequest({
         alias: principal.alias,
-        model: WHISPER_MODEL,
+        model: backendModel,
         route: "audio",
         // No prompt messages for transcription — record the request params (NOT the audio bytes).
         messagesJson: JSON.stringify({ language, response_format: responseFormat, durationSec }),
@@ -4455,12 +4656,22 @@ export function startGateway(
     setDefaultLogger(createAccessLogger(() => { /* no-op */ }));
   }
 
+  const startLeaseRegistry = new StartLeaseRegistry();
+  const startLeaseFile = cfg.hostMemoryAdmission.startLeasesFile === undefined ? undefined
+    : new StartLeaseFile(cfg.hostMemoryAdmission.startLeasesFile, cfg.hostMemoryAdmission.modelBudgetBytes);
+  if (startLeaseFile !== undefined) {
+    // A released or new start is republished at once; expired ones are dropped by m5-jobd itself.
+    startLeaseRegistry.onChange(() => { startLeaseFile.write(startLeaseRegistry.startLeases()); });
+    startLeaseFile.write([]);
+  }
   const hostMemoryDeps: HostMemoryAdmissionDeps = {
     // Ports are parsed only when the residency generation uses them (INFER-557).
     getRunning: (signal) => getRunningSnapshot(signal, { withPorts: cfg.hostMemoryAdmission.residencyGeneration === "procfs" }),
     // INFER-352: one start-lease registry for every admission path of this gateway. A lease the
     // holder never releases ends with its call: the upstream call timeout plus a margin.
-    leases: new StartLeaseRegistry(),
+    leases: startLeaseRegistry,
+    // INFER-604: publish cold starts for the job queue's start fence when configured.
+    ...(startLeaseFile === undefined ? {} : { startLeaseFile }),
     leaseTtlMs: cfg.callTimeoutMs + 30_000,
     // INFER-557: bind eviction credit to the upstream process identity when the operator opts in.
     ...(cfg.hostMemoryAdmission.residencyGeneration === "procfs"
@@ -4491,6 +4702,7 @@ export function startGateway(
           onLeaseLost: options.onLeaseLost,
         }),
       observeRunning: getRunningSnapshot,
+      jobHold: new SocketJobWindowHold({ jobEnforce: cfg.hostMemoryAdmission.jobEnforce === true }),
     },
   );
   if (cfg.startupExclusiveUntilMs !== undefined && Date.now() < cfg.startupExclusiveUntilMs) {
@@ -4527,6 +4739,15 @@ export function startGateway(
     }
     if (unnamed > 0) {
       console.warn(`[served-model-identity] HOMESERVER_SERVED_MODEL_ALIASES has ${unnamed} key(s) that are not roster IDs (not shown)`);
+    }
+    // INFER-604: with job enforcement (or enforce mode) a served model without a declared budget is
+    // refused while jobs run, so name the uncovered roster IDs at startup (roster IDs only).
+    if (cfg.hostMemoryAdmission.jobEnforce === true || cfg.hostMemoryAdmission.mode === "enforce") {
+      const uncovered = [...roster].filter((id) => !cfg.hostMemoryAdmission.modelBudgetBytes.has(id));
+      const named = uncovered.filter((id) => safe.test(id));
+      if (uncovered.length > 0) {
+        console.warn(`[host-memory-admission] ${uncovered.length} served model(s) have no HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB entry and will be refused while memory admission enforces: ${named.join(", ")}${named.length < uncovered.length ? ` (+${uncovered.length - named.length} not shown)` : ""}`);
+      }
     }
   }).catch(() => {
     // Advisory only; never affects startup.
@@ -4669,6 +4890,9 @@ function decodePathSegmentOrSend(raw: string, res: ServerResponse, lctx: LogCtx)
 
 function normalizeLoggedRoute(method: string, path: string): string {
   if (path.startsWith("/execution-feedback/")) return "/execution-feedback/:handle";
+  // INFER-627: the model segment of a prompt-utility path never enters the logs, even when refused early.
+  const utility = /^\/v1\/models\/[^/]*\/(apply-template|tokenize)$/.exec(path);
+  if (utility !== null) return `/v1/models/:model/${utility[1]}`;
   // INFER-562: job ids never enter the access log.
   if (path.startsWith("/v1/render/")) return matchRenderRoute(method, path)?.route ?? "/v1/render/*";
   if (path.startsWith("/ledger/")) {
@@ -5098,7 +5322,7 @@ export async function handleRequest(
       const codeLoopTransport = cfg.codeLoop === "on"
         ? await codeLoopTransportProbe().then((ready) => ready ? "available" : "unavailable", () => "unavailable")
         : "disabled";
-      sendJson(res, 200, { ok: true, nodes: [{ id: "m5", ok: true }, orin], codeLoopTransport });
+      sendJson(res, 200, { ok: true, nodes: [{ id: "m5", ok: true }, orin], codeLoopTransport, gpuLease: gpuLeaseHealth(cfg.gpuLeaseDir) });
       lctx.status = 200;
       lctx.outcome = "ok";
       lctx.admission = "n/a";
@@ -5401,6 +5625,17 @@ export async function handleRequest(
       sendJson(res, 200, { ok: true });
       lctx.status = 200;
       lctx.outcome = "ok";
+      return;
+    }
+
+    // ─── Voice client page (UNauthenticated static HTML; INFER-610) ───
+    if (path === "/voice" && method === "GET") {
+      lctx.route = "/voice";
+      if (!throttlePublic()) return;
+      sendVoiceHtml(res);
+      lctx.status = 200;
+      lctx.outcome = "ok";
+      lctx.admission = "n/a";
       return;
     }
 
@@ -5909,7 +6144,9 @@ export async function handleRequest(
           backoff: { scope: "key_model", retry_after_seconds: backoff.retry_after_seconds, unavailable_until: backoff.unavailable_until } }));
         return;
       }
-      await admitAndMeterLogged(res, controller, principal, parsed.model, estimatedTokens, lctx,
+      const laneController = evalCpuSocketPath(cfg.evalCpuModels ?? [], parsed.model) !== null
+        ? evalLaneController(controller, cfg) : controller;
+      await admitAndMeterLogged(res, laneController, principal, parsed.model, estimatedTokens, lctx,
         () => handleSystemOneProxy(parsed, res, cfg, lctx, hostMemoryDeps), "systemone");
       if (lctx.outcome === "upstream_unavailable") failureBackoff?.recordFailure(parsed.model, "upstream_unavailable");
       else if (lctx.outcome === "upstream_timeout") failureBackoff?.recordFailure(parsed.model, "upstream_timeout");
@@ -5978,16 +6215,66 @@ export async function handleRequest(
       }
       return;
     }
+    const promptUtility = method === "POST" ? matchPromptUtilityRoute(path) : null;
+    if (promptUtility !== null) {
+      // INFER-627: exact prompt-token counting (apply-template / tokenize) on the model's own server.
+      lctx.route = `/v1/models/:model/${promptUtility.kind}`;
+      lctx.admission = "n/a";
+      const utilityModel = decodePathSegmentOrSend(promptUtility.rawModel, res, lctx);
+      if (utilityModel === null) return;
+      let body: unknown;
+      try {
+        body = JSON.parse(await readBody(req));
+      } catch (err) {
+        if (err instanceof SyntaxError) {
+          lctx.status = 400; lctx.outcome = "bad_request"; lctx.errorClass = "invalid_request_error";
+          sendError(res, makeError("invalid_request_error", { message: "The request body must be JSON." }));
+          return;
+        }
+        throw err;
+      }
+      const clientGone = new AbortController();
+      res.on("close", () => { if (!res.writableEnded) clientGone.abort(); });
+      const outcome = await runPromptUtility(promptUtility.kind, utilityModel, body, {
+        cfg, principal, controller, hostMemoryAdmission: hostMemoryDeps, inflight: MCP_KEY_INFLIGHT, clientClosed: clientGone.signal,
+      });
+      if (outcome.ok) {
+        lctx.model = canonicalizeModelTrusted(utilityModel, principal.modelAllowList);
+        lctx.status = 200; lctx.outcome = "ok";
+        res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "private, no-store" });
+        res.end(JSON.stringify(outcome.body));
+        return;
+      }
+      lctx.errorClass = outcome.code;
+      if (outcome.code === "client_closed") {
+        lctx.status = 499; lctx.outcome = "client_closed";
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      if (outcome.retryAfterSeconds !== undefined) lctx.retryAfterS = outcome.retryAfterSeconds;
+      // A quota refusal carries the gateway's shared 429 detail (reason, scope, X-RateLimit-*).
+      const quotaFailure = outcome.quota === undefined ? null : describeQuotaFailure(outcome.quota, 0, principal);
+      if (quotaFailure !== null) recordRateLimited("quota");
+      const env = makeError(outcome.code, {
+        message: quotaFailure?.message ?? outcome.message,
+        ...(outcome.retryAfterSeconds === undefined ? {} : { retryAfterSeconds: outcome.retryAfterSeconds }),
+        ...(quotaFailure === null ? {} : { quota: quotaFailure.quota, rateLimit: quotaFailure.rateLimit }),
+      });
+      lctx.status = env.status; lctx.outcome = env.status === 429 ? "rate_limited" : env.status >= 500 ? "error" : "bad_request";
+      sendError(res, env);
+      return;
+    }
     if (path === "/v1/chat/completions" && method === "POST") {
       const raw = await readBody(req);
       const parsed = parseChatBody(raw);
       if (parsed.model === null && principal.modelAllowList.length === 0 &&
         cfg.backend === "llamaswap" && parsed.node !== "orin") {
-        let chatModel: string | undefined | null = await currentModel(undefined, cfg.systemOneModels);
+        // INFER-574: a grant-only model is never picked for a request that names no model.
+        let chatModel: string | undefined | null = await currentModel(undefined, autoExcludedModels(cfg));
         if (chatModel === null) {
           try {
             chatModel = (await listModels()).find((candidate) =>
-              !isSystemOneDecisionModel(candidate.key, cfg.systemOneModels) &&
+              !isSystemOneDecisionModel(candidate.key, autoExcludedModels(cfg)) &&
               !isEmbeddingModel(candidate.key))?.key;
           } catch {
             chatModel = null;
@@ -6071,6 +6358,16 @@ export async function handleRequest(
         sendError(res, makeError("model_temporarily_unavailable", {
           retryAfterSeconds: backoff.retry_after_seconds,
           backoff: { scope: "key_model", retry_after_seconds: backoff.retry_after_seconds, unavailable_until: backoff.unavailable_until },
+        }));
+        return;
+      }
+      // INFER-574: a grant-only model exists only for keys that name it; same answer as an
+      // allow-list refusal, before any credit, quota or admission work.
+      if (grantOnlyDenied(parsed.model, cfg.grantOnlyModels, principal.modelAllowList)) {
+        lctx.status = 403; lctx.outcome = "forbidden"; lctx.errorClass = "model_not_allowed"; lctx.admission = "n/a";
+        sendError(res, makeError("model_not_allowed", {
+          param: "model",
+          message: `Your API key is not permitted to use model '${parsed.model}'.`,
         }));
         return;
       }
@@ -6410,11 +6707,33 @@ export async function handleRequest(
             allow.length > 0 && !allow.includes(m.key)) return false;
         return modelVisibleInDiscovery(m.key, cfg, principal);
       });
-      const data = visible.map((m) => ({
-        id: m.key, object: "model", created: 0,
-        owned_by: cfg.systemOneModels.includes(m.key) ? "home-gateway-systemone" :
-          isEmbeddingModel(m.key) ? "home-gateway-embedding" : "home-gateway",
-      }));
+      const data: Array<Record<string, unknown>> = visible.map((m) => {
+        // INFER-574: the roster procedure's root-owned attestation (file name, hashes, runtime
+        // commit; never a path), so a caller can pin the exact build it runs against.
+        // Published only for grant-only models (seen only by keys granted them); other models keep
+        // publishing no release metadata to guests.
+        const attestation = (cfg.grantOnlyModels ?? []).includes(m.key)
+          ? readAttestation(cfg.modelAttestationDir ?? "", m.key, Date.now,
+            (dir, file) => readRootOwnedFile(dir, file, cfg.modelAttestationOwnerUid ?? 0)) : null;
+        return {
+          id: m.key, object: "model", created: 0,
+          owned_by: cfg.systemOneModels.includes(m.key) ? "home-gateway-systemone" :
+            isEmbeddingModel(m.key) ? "home-gateway-embedding" : "home-gateway",
+          ...(attestation === null ? {} : { attestation }),
+        };
+      });
+      // INFER-597: CPU eval-lane models are not in llama-swap's roster. List each one only to a key
+      // granted it, with its root-owned attestation (file name, hashes, runtime commit; no path).
+      for (const evalModel of cfg.evalCpuModels ?? []) {
+        // Requests for this id go to the sidecar, so its entry replaces any same-id roster entry.
+        const existing = data.findIndex((entry) => entry["id"] === evalModel.id);
+        if (existing >= 0) data.splice(existing, 1);
+        if (!modelVisibleInDiscovery(evalModel.id, cfg, principal)) continue;
+        const attestation = readAttestation(cfg.modelAttestationDir ?? "", evalModel.id, Date.now,
+          (dir, file) => readRootOwnedFile(dir, file, cfg.modelAttestationOwnerUid ?? 0));
+        data.push({ id: evalModel.id, object: "model", created: 0, owned_by: "home-gateway-systemone",
+          lane: "eval-cpu", ...(attestation === null ? {} : { attestation }) });
+      }
       const embeddingModalities = embeddingGranted(principal, EMBEDDING_MODEL_ID)
         ? await embeddingSidecarInputModalities(cfg) : null;
       if (embeddingModalities !== null) {
@@ -6431,6 +6750,10 @@ export async function handleRequest(
       // /v1/models can discover the transcription endpoint's model id.
       if (allow.length === 0 || allow.includes(WHISPER_MODEL)) {
         data.push({ id: WHISPER_MODEL, object: "model", created: 0, owned_by: "home-gateway" });
+      }
+      // Pianissimo (INFER-610) only when its sidecar is configured, same allow-list rule.
+      if (cfg.pianissimoUrl !== "" && (allow.length === 0 || allow.includes(PIANISSIMO_MODEL))) {
+        data.push({ id: PIANISSIMO_MODEL, object: "model", created: 0, owned_by: "home-gateway" });
       }
       // Advertise the image-generation tiers — only when the box has an image sidecar configured
       // (HOMESERVER_IMAGE_URL set) AND the key is permitted each id (empty allow-list = all).
@@ -6859,6 +7182,17 @@ export async function handleRequest(
         lctx.status = 404;
       }
       lctx.outcome = ok ? "ok" : "not_found";
+      lctx.admission = "n/a";
+      return;
+    }
+
+    // INFER-607: the running grant-only policy, for the roster runner's preflight. Admin only, reads
+    // the loaded config and nothing else (no backend request, no catalogue read).
+    if (path === "/admin/models/grant-only" && method === "GET") {
+      if (!requireAdmin()) return;
+      sendJson(res, 200, { grantOnlyModels: [...(cfg.grantOnlyModels ?? [])] });
+      lctx.status = 200;
+      lctx.outcome = "ok";
       lctx.admission = "n/a";
       return;
     }

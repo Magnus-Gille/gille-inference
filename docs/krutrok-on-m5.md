@@ -20,9 +20,9 @@ from outside this repository and is treated as untrusted input.
    see [Render runner](#render-runner-infer-562) below). The first implementation failed review
    (supervisor and job code shared a UID and cgroup); the runner here separates them with a root
    dispatcher that never runs job code. Step 1 is CPU only; submission from the krutrok project's
-   cloud sessions is a reviewed gateway lane (step 2); GPU jobs (step 3, owner decision
-   2026-12-09: daytime, queued behind production under the GPU lease) wait for a VRAM isolation
-   test.
+   cloud sessions is a reviewed gateway lane (step 2); GPU jobs (step 3, INFER-633, owner
+   decision 2026-12-18: owner-opened "art session windows", see [GPU rendering](#gpu-rendering-infer-633))
+   stay off until the owner's test window has passed the residue test.
 
 ### Alternatives considered
 
@@ -211,11 +211,25 @@ boundary**. Code: `deploy/krutrok-render/`; tests: `tests/krutrok-render.test.ts
 | Job units | `krutrok-job` | Unpack, apply the patch (`git apply`), run each step (`step.py` execs the validated argv, never through a shell or systemd's parsing), package `out/`. No network (`PrivateNetwork`, `IPAddressDeny=any`, only `AF_UNIX` sockets in a private `/run` and `/tmp`), no devices (no GPU; its own 1 GiB `/dev/shm` and 2 GiB `/tmp`, both in RAM and counted in its memory limit), no home directories, `/var` and `/srv` (models), configuration such as `/etc/ssh`, `/etc/systemd` and `/etc/gille-inference` hidden, read-only system, only its own cache directory writable; no capabilities, `NoNewPrivileges`, `@system-service` syscalls; memory, swap, tasks and file size capped; lowest CPU and IO priority; first in line for the OOM killer. |
 | `krutrok-render` group | (no members in step 1) | Submit jobs and read status, log and results. The gateway lane (step 2) is its only intended member. |
 
-Every unit runs in `krrender.slice` (CPU and IO weight 10, memory capped; deliberately not under
-`krutrok.slice`, which the egress watchdog stops). A job is held
-until `MemAvailable` covers its memory limit plus a 16 GiB reserve and the disk keeps a 30 GiB
-reserve, and it is stopped as soon as either reserve is crossed, its time limit passes, or it is
-cancelled (stopped units get 5 s, then SIGKILL). The dispatcher stops leftover units and marks
+Every job goes through the M5 job queue (`m5-jobd`, INFER-604, `docs/m5-jobs.md`): before its
+first unit the dispatcher asks for a slot with the `krrender` lease (`MEMORY_MAX` rounded up to
+whole GiB, plus 4 GiB for the mirror unit next to it; 8 GiB with the M5's `MEMORY_MAX=4G`), holds
+it across all of the job's units and gives it back when the job ends. m5-jobd binds the lease to
+the dispatcher's run and frees it itself when that run ends and the slice is empty. So a render
+never starts next to another queued heavy job (one slot), starts only when the queue's memory rule
+lets it (`MemAvailable` minus the gateway's start leases minus a 20 GiB floor covers the lease),
+and the gateway counts it while it runs. Every unit runs in `m5jobs-krrender.slice` below
+`m5jobs.slice` (the queue's 40 GiB ceiling; CPU and IO weight 10, memory capped at the lease;
+deliberately not under `krutrok.slice`, which the egress watchdog stops), where the observer
+accepts `krutrok-render-*.service` while the ledger shows the granted lease. A job waits at most
+`LEASE_WAIT` (6 h) for a slot and its status says why (`waiting`, `in the M5 job queue
+(no_free_slot)`); a job the queue refuses is rejected. The disk must keep a 30 GiB reserve first.
+A running job is stopped when free disk or the last-resort memory floor (16 GiB `MemAvailable`;
+kept because the gateway accounts for job memory only with `HOMESERVER_HOST_MEMORY_JOB_ENFORCE=on`)
+is crossed, its time limit passes, or it is cancelled (stopped units get
+5 s, then SIGKILL). The installer's self-test has no lease and runs in its own `krselftest.slice`.
+Install and verify refuse to run unless the queue is installed, `m5-jobd` answers and its policy
+grants `krrender` to `krutrok-render-dispatch.service` with enough memory. The dispatcher stops leftover units and marks
 interrupted jobs failed when it starts, at boot and after a failed run; its exit stops every unit
 of the slice. Caches are dropped oldest first beyond 8 keys or 20 GiB together.
 
@@ -274,6 +288,25 @@ Every step is a host change under INFER-562. On the M5, one line at a time, with
    ranges. Any `LEAK`, `TOOL` or `NET` line fails it.
 5. `sudo bash deploy/krutrok-render/install.sh verify` re-runs the checks at any time.
 
+**Upgrade into the job queue (INFER-604 PR 3b).** Releases before it ran jobs in `krrender.slice`,
+outside the queue. Prerequisite: m5-jobs installed **from the same release** and verified
+(docs/m5-jobs.md); the installer refuses an older running `m5-jobd` (it lacks the
+`lease-holder-kept` fix, without which a lease rolled back at the start fence stalls the queue).
+Do not run this release's `verify` before `install`: it refuses an installation that predates the
+queue and leaves admission closed. From a
+plain checkout of the accepted commit, `sudo bash deploy/krutrok-render/install.sh install` (the
+mirror and its URL are kept; `MEMORY_MAX` is kept from the installed `render.conf` unless set in
+the environment). It closes admission, waits for a running job, removes `krrender.slice`, writes
+`m5jobs-krrender.slice` and `krselftest.slice`, runs the self-test and opens admission again. A
+job that waits for a slot while admission closes gets its slot back and returns to the queue
+unchanged; it runs after admission opens again. The
+gateway lane needs nothing new, but `gateway-lane on` compares the installed scripts with the
+checkout, so run it from the same checkout if the drop-in is ever rewritten. Check with one small
+job (status passes `waiting` → `running` → `done`) and, while it runs, `m5-job queue` (a granted
+`krrender` lease). Rollback: install the previous release the same way (its installer does not
+know `m5jobs-krrender.slice`: stop it and delete its unit file by hand first, with admission
+closed).
+
 **Rollback:** `sudo bash deploy/krutrok-render/install.sh remove` stops and removes the units, the
 state (queue, results, caches, mirror), and the accounts and group it created (never same-named
 ones it did not create). A deploy key is kept, made root-only first; the toolchain in
@@ -288,7 +321,8 @@ caught at the next run; a dispatcher killed outright leaves its units unmonitore
 restarts it (5 s), when it stops them. Job code can change its own later jobs' results through the
 cache of the same key (same principal, no privilege gain).
 
-**Not in step 1:** GPU (step 3). The owner can always submit with `sudo krutrok-render submit`.
+**Not in step 1:** GPU (step 3, [below](#gpu-rendering-infer-633)). The owner can always submit
+with `sudo krutrok-render submit`.
 
 ### Gateway lane (INFER-562 step 2)
 
@@ -323,9 +357,8 @@ when the drop-in is there (so a pending restart after `gateway-lane on|off` fail
    SHA is already deployed the script does not restart the gateway: use
    `DEPLOY_FORCE_RESTART=1 scripts/deploy-gateway.sh deploy <sha>`.
 4. `sudo scripts/service-isolation.sh verify --service gateway`.
-5. Mint Krutrök's key against the live keystore (see deploy/README.md "Rollback" for the
-   `sudo -u gille-gateway env EVAL_DB_PATH=...` prefix):
-   `keys mint --alias krutrok-render --tier guest --scope render` (at most 90 days). Hand it over out of band; never through a ticket or chat.
+5. Mint Krutrök's key against the live keystore with the `gwcli` helper from deploy/README.md
+   "Rollback": `gwcli keys mint --alias krutrok-render --tier guest --scope render` (at most 90 days). Hand it over out of band; never through a ticket or chat.
 
 **Before any gateway rollback below this version:** an older gateway reads a `render` key as
 guest `inference` (ordinary inference access). Run `keys revoke --scope render --confirm` and check
@@ -368,3 +401,159 @@ patch at most 16 MiB by default, and two result downloads at a time per key.
   closable from the dispatcher; accepted.
 - The whole upload is parsed as JSON before the spec's own size limit is checked (one upload at a
   time, at most twice the caps); a deeply nested spec gets an error instead of 400.
+
+### GPU rendering (INFER-633)
+
+**Decision (owner, 2026-12-18): art session windows.** Sharing the GPU with the resident production
+models is a security no: the M5's kernel cannot cap a cgroup's GPU memory (GTT is not charged to
+memcg, and `dmem` covers only the 512 MiB VRAM carve-out), a GPU hang takes the models' contexts
+with it, and amdgpu has had stale-memory bugs this year (CVE-2026-46229, CVE-2026-53374). The owner
+instead opens a short daytime window for an art session; inside it Krutrök's jobs may use the GPU
+whenever production leaves it free, and production always wins.
+
+**How a job gets the GPU.** The spec field `gpu` is `off` (default), `prefer` or `require`. Right
+before the job's first step the dispatcher gives the steps the GPU only when all of these hold:
+
+1. `GPU=on` in `render.conf` (installed with `GPU=on`; `GPU=probe` allows only `install.sh gpu-probe`).
+2. An art session window is open: `/run/krutrok-render/gpu-window`, root-owned in a root-owned
+   directory, naming this boot and carrying the window's unique random token, with at least `GPU_MIN_LEFT` (60 s) left. Only root writes it
+   (`sudo krutrok-render gpu-window open MINUTES`); `/run` empties at reboot.
+3. `gpu-guard.py free` finds the GPU free: nobody holds or waits for the gateway's durable GPU
+   lease (`GPU_LEASE_DIR`, the gateway's `HOMESERVER_GPU_LEASE_DIR`: no `.holder`, no ticket, stale
+   ones included; maintenance windows and `gpu run` take it), other DRM clients hold at most `GPU_FOREIGN_MAX_MIB`
+   (256 MiB) in all (from `/proc/*/fdinfo`), and the driver's own counters (`mem_info_gtt_used` +
+   `mem_info_vram_used`) are at most `GPU_IDLE_MAX_MIB` (2 GiB). Loaded models fail this.
+
+Otherwise a `prefer` job runs on the CPU as before (its log says why) and a `require` job is
+rejected. With the GPU, only the step units (not prep, patch, restore, package or clean) get
+`BindPaths=/dev/dri/renderD128`, `DeviceAllow=/dev/dri/renderD128 rw` and
+`SupplementaryGroups=render` on top of the unchanged sandbox: `PrivateDevices=yes` still hides every
+other device, so no `card*` (display) and no `/dev/kfd` (ROCm compute, where CVE-2026-46229 was).
+The job is capped at `GPU_JOB_MAX` (300 s). Steps see `KRUTROK_GPU=1`.
+
+A GPU job's `krrender` slot in the M5 job queue reserves `GPU_JOB_MAX_MIB` (rounded up to whole
+GiB, `GPU_LEASE_EXTRA_GIB`) on top of `MEMORY_MAX`: GTT is host memory that memcg does not charge,
+so the queue must count it. Install and verify check that this fits the policy's `krrender` ceiling.
+
+**Exclusion with the gateway's GPU lease is a kernel lock.** The lease directory holds
+`gpu.flock` (created by install, owned like the directory, mode 644). Every GPU step's main process
+starts with `gpu-gate.py`, before any job code: it takes `flock(LOCK_SH)` on that file without
+waiting (through a read-only bind) and keeps it open across `exec`, so the step and all its
+processes hold it until the last of them exits. A lease holder (`gpu-lease.ts`: maintenance
+windows, `gpu run`, code loops), after winning the lease, takes `LOCK_EX` on the same file before
+its job runs, and the kernel makes it wait until no render process is left. While a holder has it,
+a new step's gate fails at once. The kernel releases a lock when its holder exits, however it dies
+or stalls, so this needs no heartbeat, timeout or guard. The gate also refuses unless the guard is
+alive (the guard holds `flock(LOCK_EX)` on a lock file in the job's spool for its whole life), the
+window that admitted the job is still the open one, the guard has not stopped the job, and the
+bound lock file is the one the gateway reported (device:inode, handed over by the guard).
+
+Every lease holder takes the lock on its own open descriptor (the `flock` helper only locks it and
+exits), so the lock lives exactly as long as the holder process. The file is
+`/var/lib/krutrok-render-gpu/gpu.flock`: only the installer creates it, root-owned in a directory
+whose every parent is root-owned and writable by root only, and immutable (`chattr +i`). Nobody
+but root can rename, replace or remove it or its path, so a running step and a new lease holder
+always lock the same inode (the guard refuses a lock file without the flag). Lease holders never
+create it. The guard and a separate fence hold their own shared locks too, given up only once the
+job slice is proven empty (its `cgroup.events` reads `populated 0`, or the slice is gone; an
+unreadable state keeps the lock). The fence (`krutrok-gpufence-<id>`) is its own transient
+unit, outside the dispatcher's cgroup: it stays until the slice is empty and the dispatcher is done
+with the GPU or its service has ended (the dispatcher waits up to a minute for it before the next
+unit starts in the shared slice), so a step that drops its own lock cannot let a holder in
+early even if the dispatcher service and the guard die together. The gateway's `/healthz` reports `gpuLease: {flock: 3, dirId, flockId, writable}`; the
+dispatcher's `free` check (each job) and the guard (at start and every 2 s) refuse the GPU unless
+the running gateway confirms this contract for this very directory and lock file, so a rolled-back
+or reconfigured gateway means CPU only for new jobs.
+
+**Before rolling the gateway back to a build without the lock, or changing its lease directory**
+(a host change of its own): `sudo krutrok-render gpu-window close`, then
+`sudo systemctl stop krutrok-render-dispatch.path krutrok-render-dispatch.service`, and deploy
+only once `systemctl list-units --all 'krutrok-gpufence-*.service'` lists nothing running:
+a fence ends only after the job slice is proven empty, GPU probes included. An older gateway does
+not take the lock, so a GPU step still running could overlap its first lease. Start the path unit
+again afterwards.
+
+**The GPU guard** makes production wait as little as possible and enforces the window and the
+memory budget. `gpu-guard.py watch` (root, outside the sandbox) repeats the checks above with its
+own reading, takes its own shared lock on `gpu.flock` and signals readiness; it releases that
+lock only when no process of the job is left, so a step that drops its own lock cannot let a lease
+holder in early. No GPU unit starts before that (without it the job falls back
+as if the GPU were busy). Then it polls every 250 ms and kills the step units
+(`systemctl kill --signal=SIGKILL`) when:
+
+- the job's clients (processes in `m5jobs-krrender.slice`) hold more than `GPU_JOB_MAX_MIB`
+  (8 GiB) of GPU memory;
+- the GPU lease gets a holder or a waiter (the holder then waits on the kernel lock until the step
+  is gone, about a second), the driver's counters exceed the job's own use by more than
+  `GPU_FOREIGN_MAX_MIB` beyond the start in two samples in a row, or a new DRM client appears (full
+  scan every 2 s): production wins;
+- the window ends, or the owner closes it (`gpu-window close`; the dispatcher checks each second
+  that the window that admitted the job is still the open one, so close-and-reopen also stops it);
+- the lock file is replaced, or the gateway stops confirming it;
+- it cannot read what it needs, or it dies (fail closed: the dispatcher stops the job, and no new
+  step's gate passes).
+
+After a stop it keeps killing the step units until the job slice is empty, and holds its share of
+the lock until then. The
+dispatcher starts no phase once the stop file is there, waits for a launch in progress before it
+ends, and its unit stops the job slice when it ends for any reason (`ExecStopPost`). The job ends
+`failed` with the reason (for example `stopped: production needs the GPU`). Reasons are
+content-blind: sizes and counts, never names.
+
+**Owner commands** (root):
+
+```bash
+sudo krutrok-render gpu-window open 45    # 1 to GPU_WINDOW_MAX_MIN (60) minutes, GPU_HOURS only
+sudo krutrok-render gpu-window status     # open/closed, and whether the GPU is free now
+sudo krutrok-render gpu-window close      # a running GPU job is stopped within seconds
+```
+
+`open` refuses outside `GPU_HOURS` (7-22 local time, and clamps the end to it), when a window is
+already open, and after `GPU_WINDOWS_PER_DAY` (3) windows that day (`$STATE/gpu-windows.log`). It
+does not unload models (that would be backend traffic around the gateway): GPU jobs fall back to
+the CPU until the models unload at their idle TTL, or the owner unloads them through the gateway
+(`POST /admin/models/unload`). A model request during the window loads the model as usual, and the
+guard stops the running GPU job.
+
+**Rollout (each step a host change under INFER-633; coordinator write lock, owner's typed yes):**
+
+1. `sudo GPU=probe bash deploy/krutrok-render/install.sh install` from the merge commit's plain
+   checkout (add `GPU_LEASE_DIR=<the gateway's HOMESERVER_GPU_LEASE_DIR>` if it is not
+   `/var/lib/gille-inference/gateway/data/gpu-leases`) and `GPU_GATEWAY_HEALTH=http://<the
+   gateway's tailnet address>:8080/healthz`. The lease directory must be an explicit directory
+   below `/var/lib` without symlinks (the dispatcher's sandbox sees it as the host does). Install
+   and verify ask the running gateway (`GET /healthz`, field `gpuLease`) and refuse unless it takes
+   the kernel lock (`flock: 3`), reports the same `/var/lib/krutrok-render-gpu/gpu.flock` (install
+   creates it: root-owned, 0644, immutable), its lease directory is the same directory (device and inode, no
+   path is reported) and it can list, create and remove entries there in its own sandbox. Every
+   other lease client (`gpu run`, maintenance windows) must run code from this release too.
+   Prerequisites: `mesa-vulkan-drivers` (RADV), the render node owned by group `render`.
+2. Test window: open a window, unload the models through the gateway, then
+   `sudo bash deploy/krutrok-render/install.sh gpu-probe`. It asks the dispatcher service for the
+   probe (a request file in `$STATE`) and starts the service, so the probe runs where the M5 job
+   queue grants `krrender` slots: like a job it holds a slot (with the GPU reservation), and runs
+   under the guard, the GPU gate (kernel lock) and the live window check. The result is printed, and must end
+   in `rc=0`. It runs the GPU sandbox once:
+   exactly one render node visible, no `/dev/kfd`, and Godot renders through RADV and exits 0. Also in this window:
+   the residue test (no pattern an owner process left in GPU memory, and nothing from a real model
+   unload, readable by a fresh `krutrok-job` allocation), the guard test (a job that allocates
+   fast is stopped near `GPU_JOB_MAX_MIB`), and the window's overhead (model unload and reload
+   times). Results go in INFER-633. Any residue hit is a no-go until the kernel is fixed.
+3. Only after step 2 passed: `sudo GPU=on bash deploy/krutrok-render/install.sh install`, tell
+   Krutrök (TMRTS-17), and run the first art session with them.
+
+**Rollback:** `sudo GPU=off bash deploy/krutrok-render/install.sh install` (or close the window:
+without one, no job gets the GPU).
+
+**Accepted residual risks (GPU):**
+- Job code reaches the amdgpu driver's ioctls through the render node. A driver bug could give a
+  local privilege escalation. Mitigations: no network (hard to exfiltrate), the render node only,
+  no `/dev/kfd`, the syscall filter, short jobs, only in owner-opened windows. Keep the kernel
+  current.
+- The guard polls: a job that allocates very fast can pass `GPU_JOB_MAX_MIB` for up to one interval
+  (250 ms). The GPU is free of production when it starts, so this costs host memory, not models.
+- A model load during a job: the job holds up to `GPU_JOB_MAX_MIB` until the guard sees the new
+  client (at most about 2 s). The gateway's memory admission sees that memory too, so in the
+  worst case a cold start of the largest model is refused once (503, retry).
+- Freshly allocated GPU memory is assumed to be zeroed by the driver. That is exactly what the
+  residue test checks before `GPU=on`.

@@ -6,6 +6,7 @@ import {
   type AskReasoning,
   type AskUsageMetadata,
 } from "./mcp-chat-response.js";
+import { autoExcludedModels, grantOnlyDenied } from "./grant-only-models.js";
 import type { ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { clampMaxTokensForModel, maxTokensTier, reservationMaxTokens, type HomeserverConfig } from "./config.js";
@@ -17,6 +18,7 @@ import { quotaScopeForPrincipal, describeQuotaFailure, type QuotaFailureDetail }
 import { reconcileCredits, recordUsage as recordCreditUsage } from "./keystore.js";
 import { reserveCreditsAndQuota } from "./credit-quota-reservation.js";
 import { recordOwnerRequest, shouldCaptureOwnerContent } from "./owner-log.js";
+import { HOST_SNAPSHOT_BUSY, hostSnapshotArgumentProblem, HOST_SNAPSHOT_TOOL, HOST_SNAPSHOT_TOOL_NAME, acquireHostSnapshotSlot, isHostSnapshotReader, readHostSnapshot } from "./host-snapshot.js";
 import { isKeyedExposureFingerprintAvailable } from "./task-exposure.js";
 import {
   CONTENT_CAPTURE_NONE,
@@ -733,6 +735,12 @@ function toolDefs(principal: McpPrincipal, cfg: HomeserverConfig, userAgent?: st
   }
   if (askJobsAvailable(principal, cfg) && advertiseAskJobs(principal, userAgent, clientFeatures)) base.push(...askJobToolDefs(askDef));
   if (isCodeLoopOwner(principal)) base.push(...(codeLoopToolDefs() as McpToolDef[]));
+  // INFER-594: owner-only read-only host observer snapshot; invisible to everyone else.
+  // Like the job tools, it is left out of the catalogue for installed m5-cli clients on an ask key
+  // (closed tool set) unless they opt in with `X-M5-Client-Features: host-snapshot`; still callable.
+  if (isHostSnapshotReader(principal) && advertiseOptionalOwnerTool(principal, userAgent, clientFeatures, HOST_SNAPSHOT_CLIENT_FEATURE)) {
+    base.push(HOST_SNAPSHOT_TOOL as McpToolDef);
+  }
   return base;
 }
 
@@ -764,7 +772,9 @@ async function visibleModels(principal: McpPrincipal, cfg: HomeserverConfig): Pr
   const allow = principal.modelAllowList;
   const configured = cfg.systemOneModels;
   if (allow.length > 0) return allow.filter((id) => !isSystemOneDecisionModel(id, configured) && !isEmbeddingModel(id));
-  return (await listModels()).map((m) => m.key).filter((id) => !isSystemOneDecisionModel(id, configured) && !isEmbeddingModel(id));
+  // INFER-574: an open key never sees a grant-only model.
+  return (await listModels()).map((m) => m.key)
+    .filter((id) => !isSystemOneDecisionModel(id, autoExcludedModels(cfg)) && !isEmbeddingModel(id));
 }
 
 // ─── Shared metered chat path (used by BOTH the MCP `ask` tool and, ideally, /v1) ──────
@@ -832,6 +842,7 @@ export type RunChatResult =
         | "model_temporarily_unavailable"
         | "insufficient_memory"
         | "memory_admission_unavailable"
+        | "m5_memory_busy"
         | "model_not_allowed"
         | "upstream_error"
         | "client_closed"
@@ -866,6 +877,7 @@ const ASK_FAILURE_RETRYABLE: Partial<Record<Extract<RunChatResult, { ok: false }
   rate_limited: true,
   insufficient_memory: true,
   memory_admission_unavailable: false,
+  m5_memory_busy: true,
   credits_exhausted: false,
   model_not_allowed: false,
   client_closed: true,
@@ -1009,8 +1021,9 @@ export async function runChatCompletion(
     });
   };
 
-  // (1) Model allow-list (empty = all).
-  if (principal.modelAllowList.length > 0 && !principal.modelAllowList.includes(args.model)) {
+  // (1) Model allow-list (empty = all), and grant-only models only for keys that name them (INFER-574).
+  if ((principal.modelAllowList.length > 0 && !principal.modelAllowList.includes(args.model)) ||
+      grantOnlyDenied(args.model, cfg.grantOnlyModels, principal.modelAllowList)) {
     // Mirror the HTTP path: outcome="forbidden" (lctx.outcome set at gateway.ts ~395/410).
     // recordRequest emits the metric so the rejection appears in homeserver_requests_total.
     recordRequest({
@@ -1707,10 +1720,37 @@ async function callTool(
   name: string,
   args: Record<string, unknown>,
   ctx: ToolCallContext
-): Promise<{ text: string; isError: boolean; structuredContent?: unknown; meta?: Record<string, unknown>; trace?: McpTraceOverride }> {
+): Promise<{ text: string; isError: boolean; structuredContent?: unknown; meta?: Record<string, unknown>; trace?: McpTraceOverride; release?: () => void }> {
   if (name === "tokenize") return runTokenize(args, ctx);
   if (name === "ask_batch") return runAskBatch(args, ctx);
   if (isAskJobToolName(name)) return runAskJobTool(name, args, ctx);
+  // INFER-594: a non-reader falls through to the byte-identical unknown-tool error below.
+  if (name === HOST_SNAPSHOT_TOOL_NAME && isHostSnapshotReader(ctx.principal)) {
+    // The slot is held until the HTTP response has been sent (released by the tools/call handler).
+    // The exact credential (key, OAuth grant, current scope) is re-checked before the read and
+    // again before the result is returned: a revocation or narrowing mid-request withholds host data.
+    const problem = hostSnapshotArgumentProblem(args);
+    if (problem !== null) return problem;
+    if (!hostSnapshotStillAuthorized(ctx.principal)) return HOST_SNAPSHOT_REVOKED;
+    if (clientGone(ctx.clientClosed)) return HOST_SNAPSHOT_GONE;
+    const release = acquireHostSnapshotSlot();
+    if (release === null) return HOST_SNAPSHOT_BUSY;
+    try {
+      const out = await readHostSnapshot(args);
+      if (!hostSnapshotStillAuthorized(ctx.principal)) {
+        release();
+        return HOST_SNAPSHOT_REVOKED;
+      }
+      if (clientGone(ctx.clientClosed)) {
+        release();
+        return HOST_SNAPSHOT_GONE;
+      }
+      return { ...out, release };
+    } catch (error) {
+      release();
+      throw error;
+    }
+  }
   if (name === "list_models") {
     const models = await visibleModels(ctx.principal, ctx.cfg);
     const structuredContent = buildListModelsStructuredContent(
@@ -1734,7 +1774,8 @@ async function callTool(
     const denied = () => ({ text: "This model is not available to this key.", isError: true,
       meta: { m5_code: "model_not_allowed", retryable: false },
       trace: { traceOutcome: "forbidden", traceErrorClass: "model_not_allowed" } });
-    if (excluded || (granted && !ctx.principal.modelAllowList.includes(model))) return denied();
+    if (excluded || (granted && !ctx.principal.modelAllowList.includes(model)) ||
+        grantOnlyDenied(model, ctx.cfg.grantOnlyModels, ctx.principal.modelAllowList)) return denied();
     let residency: "resident" | "not_resident" | "unknown" | "unavailable";
     let diagnosticCode: "backend_observation_unavailable" | undefined;
     try {
@@ -1965,13 +2006,29 @@ async function callTool(
         ...(ctx.contentCapture === "suppressed" ? { transportContentCapture: ctx.contentCapture } : {}),
       },
     );
-    return { ...out, structuredContent: JSON.parse(out.text) };
+    const structured = JSON.parse(out.text) as { refusal?: unknown; retry_after_seconds?: unknown };
+    // INFER-604: a memory refusal is an expected resource answer (degraded, not a gateway fault),
+    // with the same machine-readable code and wait as the other MCP tools.
+    if (out.isError && MEMORY_REFUSAL_CODES.has(structured.refusal as string)) {
+      const code = structured.refusal as string;
+      const retry = typeof structured.retry_after_seconds === "number" ? structured.retry_after_seconds : undefined;
+      return {
+        ...out,
+        structuredContent: structured,
+        meta: { m5_code: code, retryable: retry !== undefined, ...(retry === undefined ? {} : { retry_after_seconds: retry }) },
+        trace: { traceOutcome: "memory_refused", traceErrorClass: code },
+      };
+    }
+    return { ...out, structuredContent: structured };
   }
 
   return { text: `Unknown tool '${name}'.`, isError: true, trace: badRequestTrace() };
 }
 
 type ToolCallOutcome = Awaited<ReturnType<typeof callTool>>;
+
+/** Host-memory admission refusals (INFER-604): resource answers, never gateway faults. */
+const MEMORY_REFUSAL_CODES: ReadonlySet<string> = new Set(["insufficient_memory", "memory_admission_unavailable", "m5_memory_busy"]);
 
 interface AskBatchEntry {
   reasoning_content?: string | null;
@@ -2064,6 +2121,48 @@ function askBatchCredentialStillValid(principal: McpPrincipal): boolean {
   }
   return true;
 }
+
+/**
+ * INFER-594: host_snapshot's re-check of the exact credential: the presented token must still
+ * resolve (revalidate is required), to the same scope and hash; the key record must be active with
+ * the same scope and tier; an OAuth grant must still be active; and the reader rule must hold.
+ * Any lookup error fails closed.
+ */
+function hostSnapshotStillAuthorized(principal: McpPrincipal): boolean {
+  try {
+    if (principal.revalidate === undefined || principal.keyHash === null) return false;
+    const rec = lookupActiveKeyByHash(principal.keyHash);
+    if (rec === null || rec.scope !== principal.scope || rec.tier !== principal.tier) return false;
+    return askBatchCredentialStillValid(principal) && isHostSnapshotReader(principal);
+  } catch (error) {
+    console.warn("host_snapshot credential re-check failed", { reason: error instanceof Error ? error.name : "unknown" });
+    return false;
+  }
+}
+
+const HOST_SNAPSHOT_REVOKED = {
+  text: "Credential no longer authorized for host_snapshot.", isError: true,
+  meta: { m5_code: "credential_revoked", retryable: false },
+  trace: { traceOutcome: "auth_failed", traceErrorClass: "invalid_api_key" },
+};
+
+/** Read through a function so the check after an await is not narrowed away by the one before. */
+function clientGone(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
+const HOST_SNAPSHOT_GONE = {
+  text: "Client disconnected.", isError: true,
+  trace: { traceOutcome: "client_closed", traceErrorClass: "client_closed" },
+};
+
+/**
+ * A client that stops reading must not hold a host_snapshot slot: the response is destroyed after
+ * 30 s without progress, and in any case 60 s after the send began (a trickle reader cannot keep
+ * resetting an idle timer).
+ */
+const HOST_SNAPSHOT_SEND_IDLE_MS = 30_000;
+const HOST_SNAPSHOT_SEND_DEADLINE_MS = 60_000;
 
 /** A lookup error fails only this item closed (logged without content), never the whole batch. */
 function safeCredentialCheck(principal: McpPrincipal): boolean {
@@ -2190,6 +2289,7 @@ const ASK_JOB_RETRY_CODES: ReadonlySet<string> = new Set([
   "model_temporarily_unavailable",
   "rate_limited",
   "insufficient_memory",
+  "m5_memory_busy",
 ]);
 export const ASK_JOB_MAX_RETRIES = 3;
 const ASK_JOB_RETRY_MIN_MS = 1_000;
@@ -2263,9 +2363,16 @@ function askJobsAvailable(principal: McpPrincipal, cfg: HomeserverConfig): boole
  * `X-M5-Client-Features: ask-jobs` (the updated client does). The tools stay callable either way.
  */
 function advertiseAskJobs(principal: McpPrincipal, userAgent: string | null | undefined, clientFeatures: readonly string[]): boolean {
-  if (clientFeatures.includes(ASK_JOBS_CLIENT_FEATURE)) return true;
+  return advertiseOptionalOwnerTool(principal, userAgent, clientFeatures, ASK_JOBS_CLIENT_FEATURE);
+}
+
+function advertiseOptionalOwnerTool(principal: McpPrincipal, userAgent: string | null | undefined, clientFeatures: readonly string[], feature: string): boolean {
+  if (clientFeatures.includes(feature)) return true;
   return !(principal.scope === "ask" && typeof userAgent === "string" && /\bm5-cli\//.test(userAgent));
 }
+
+/** INFER-594: the `X-M5-Client-Features` token that shows host_snapshot to an m5-cli ask key. */
+export const HOST_SNAPSHOT_CLIENT_FEATURE = "host-snapshot";
 
 /** The `X-M5-Client-Features` token an updated m5 client sends to see the job tools on an ask key. */
 export const ASK_JOBS_CLIENT_FEATURE = "ask-jobs";
@@ -2741,10 +2848,12 @@ export async function handleMcpPost(rawBody: string, res: ServerResponse, ctx: T
     const name = typeof params.name === "string" ? params.name : "";
     const toolArgs = (typeof params.arguments === "object" && params.arguments !== null ? params.arguments : {}) as Record<string, unknown>;
     const abort = new AbortController();
+    // A client that left before this point fired "close" already: abort now, not never.
+    if (res.closed === true || res.destroyed === true) abort.abort();
     const onClose = (): void => { if (!res.writableEnded) abort.abort(); };
     // Minimal response doubles in tests may not be event emitters; then no abort is wired.
     const canWatch = typeof res.once === "function" && typeof res.off === "function";
-    if (canWatch) res.once("close", onClose);
+    if (canWatch && !abort.signal.aborted) res.once("close", onClose);
     let out: Awaited<ReturnType<typeof callTool>>;
     try {
       out = await callTool(name, toolArgs, name === "ask_batch"
@@ -2753,8 +2862,32 @@ export async function handleMcpPost(rawBody: string, res: ServerResponse, ctx: T
     } finally {
       if (canWatch) res.off("close", onClose);
     }
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(rpcResult(id, { content: [{ type: "text", text: out.text }], isError: out.isError, ...(out.structuredContent === undefined ? {} : { structuredContent: out.structuredContent }), ...(out.meta === undefined ? {} : { _meta: out.meta }) }));
+    // A held slot (host_snapshot) is freed exactly once: when the response finished or closed, at
+    // the send deadline (which also destroys the response), on a write error, or at once when the
+    // client is already gone (no finish/close event would come).
+    const held = out.release;
+    let deadline: NodeJS.Timeout | undefined;
+    const finishSlot = (): void => {
+      if (deadline !== undefined) clearTimeout(deadline);
+      if (canWatch) { res.off("finish", finishSlot); res.off("close", finishSlot); }
+      held?.();
+    };
+    let ended = false;
+    try {
+      if (held !== undefined && (abort.signal.aborted || res.closed || res.destroyed)) return { trace: HOST_SNAPSHOT_GONE.trace };
+      if (held !== undefined && canWatch) {
+        res.once("finish", finishSlot);
+        res.once("close", finishSlot);
+        if (typeof res.setTimeout === "function") res.setTimeout(HOST_SNAPSHOT_SEND_IDLE_MS, () => res.destroy());
+        deadline = setTimeout(() => { if (!res.writableFinished && !res.destroyed) res.destroy(); finishSlot(); }, HOST_SNAPSHOT_SEND_DEADLINE_MS);
+        deadline.unref?.();
+      }
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+      res.end(rpcResult(id, { content: [{ type: "text", text: out.text }], isError: out.isError, ...(out.structuredContent === undefined ? {} : { structuredContent: out.structuredContent }), ...(out.meta === undefined ? {} : { _meta: out.meta }) }));
+      ended = true;
+    } finally {
+      if (held !== undefined && (!ended || !canWatch || res.writableFinished || res.closed || res.destroyed)) finishSlot();
+    }
     const trace = out.trace ?? (out.isError ? genericToolErrorTrace() : undefined);
     return trace === undefined ? {} : { trace };
   }

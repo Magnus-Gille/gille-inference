@@ -52,6 +52,8 @@ import {
   gateBStatusLine,
   parseHostSample,
   renderGateB,
+  requiredUsableBytes,
+  rosterEvictsBeforeLoad,
   runGateB,
   type GateBDeps,
   type GateBOutcome,
@@ -238,8 +240,36 @@ export function assertFixedOrigins(env: NodeJS.ProcessEnv): void {
   if (swap !== undefined && swap.replace(/\/+$/, "") !== LLAMASWAP_ORIGIN) throw new Error(`LLAMASWAP_URL must be ${LLAMASWAP_ORIGIN} for gate B`);
 }
 
+/**
+ * The live run's headroom: the plan's need, raised to the prior's own reload (its peak plus the
+ * floor) because restoring it is part of the run, credited with the prior's declared reclaim.
+ */
+export function runHeadroom(
+  inputs: Pick<Inputs, "requiredUsableBytes" | "budgets" | "reclaim" | "evictsBeforeLoad">,
+  prior: string | null,
+): { requiredBytes: number; priorReclaimBytes: number; budgets: ReadonlyMap<string, number>; evictsBeforeLoad: boolean; reclaim: ReadonlyMap<string, number> } {
+  const priorReload = prior === null ? 0 : (inputs.budgets.get(prior) ?? 0) + GATE_B_LIMITS.minUsableBytes;
+  return {
+    requiredBytes: Math.max(inputs.requiredUsableBytes, priorReload),
+    priorReclaimBytes: prior === null ? 0 : (inputs.reclaim.get(prior) ?? 0),
+    budgets: inputs.budgets,
+    evictsBeforeLoad: inputs.evictsBeforeLoad,
+    reclaim: inputs.reclaim,
+  };
+}
+
 interface Inputs {
   plan: GateBPlan;
+  /** Declared peak per model. */
+  budgets: ReadonlyMap<string, number>;
+  /** requiredUsableBytes of the plan under the declared budgets. */
+  requiredUsableBytes: number;
+  /** Eviction before load is verified for the running backend (never yet: always false). */
+  evictsBeforeLoad: boolean;
+  /** The config file alone shows no groups (informational; not proof for the running backend). */
+  fileSuggestsEviction: boolean;
+  /** Declared reclaim per model (a lower bound on what unloading it frees). */
+  reclaim: ReadonlyMap<string, number>;
   configSha256: string;
   /** sha256sum line of the live config the owner snapshot came from, when present beside it. */
   liveConfigSha256: string | null;
@@ -274,8 +304,18 @@ async function readInputs(args: string[]): Promise<Inputs> {
   try {
     runnerRelease = (await run("git", ["rev-parse", "HEAD"], { env: childEnvironmentWithoutMaintenanceKey(process.env), timeout: 10_000 })).stdout.trim();
   } catch { /* recorded as null */ }
+  // The config file is only a snapshot; it does not prove how the RUNNING llama-swap swaps. Until
+  // eviction is verified against the running backend, a pair always counts both budgets (the
+  // conservative sum). The file's own reading is reported, not used (INFER-624, Codex range P1).
+  const fileSuggestsEviction = rosterEvictsBeforeLoad(config);
+  const evictsBeforeLoad = false;
   return {
     plan,
+    requiredUsableBytes: requiredUsableBytes(plan, parsed.budgets, evictsBeforeLoad),
+    evictsBeforeLoad,
+    fileSuggestsEviction,
+    budgets: parsed.budgets,
+    reclaim: parsed.reclaim,
     configSha256: createHash("sha256").update(config).digest("hex"),
     liveConfigSha256: (() => {
       try {
@@ -418,7 +458,10 @@ async function main(): Promise<void> {
   const protectedNow = await readProtected(inputs.protectedUnits);
   const sample = await readSample(inputs.gpuPci);
   const summary = {
-    plan: { steps: inputs.plan.steps, loads: inputs.plan.loads, unbudgeted: inputs.plan.unbudgeted, roster: inputs.plan.roster },
+    plan: { steps: inputs.plan.steps, loads: inputs.plan.loads, unbudgeted: inputs.plan.unbudgeted, roster: inputs.plan.roster, pairs: inputs.plan.pairs },
+    // How a pair's need is counted (INFER-624); choose the pairs with --pair a:b or --no-pairs.
+    pairBudgetRule: "sum (eviction is not verified against the running llama-swap)",
+    configFileShowsNoGroups: inputs.fileSuggestsEviction,
     limits: GATE_B_LIMITS,
     configSha256: inputs.configSha256,
     liveConfigSha256: inputs.liveConfigSha256,
@@ -428,6 +471,7 @@ async function main(): Promise<void> {
     gatewayOrigin: inputs.gatewayOrigin,
     protected: protectedNow,
     usableGiB: Math.round((sample.usableBytes / 1024 ** 3) * 100) / 100,
+    requiredUsableGiB: Math.round((inputs.requiredUsableBytes / 1024 ** 3) * 100) / 100,
     oomKill: sample.oomKill,
     uid: process.getuid?.() ?? null,
   };
@@ -436,6 +480,12 @@ async function main(): Promise<void> {
     ...(sample.oomKill === null ? ["oom_kill unreadable"] : []),
     ...(sample.usableBytes < GATE_B_LIMITS.minUsableBytes ? ["usable memory below 8 GiB"] : []),
   ];
+  // Dry run only: it sends no backend request, so it cannot see the resident and assumes the most
+  // any one model's unload declares it frees. The live run checks the real prior inside the window,
+  // with a receipt, so a dip after the dry run is a recorded refusal, not an early exit (Codex r1 on #611).
+  if (args.includes("--dry-run") && sample.usableBytes + Math.max(0, ...inputs.reclaim.values()) < inputs.requiredUsableBytes) {
+    problems.push(`usable memory cannot fit the largest planned load (needs ${Math.round(inputs.requiredUsableBytes / 1024 ** 3)} GiB)`);
+  }
   if (args.includes("--dry-run")) {
     let keyCheck: KeyCheck | null = null;
     if (args.includes("--check-key")) {
@@ -509,6 +559,7 @@ async function main(): Promise<void> {
           outcome = await runGateB(inputs.plan, deps, AbortSignal.any([windowSignal, termination.signal, workEnd]), {
             prior: restored,
             baseline: { protectedUnits: protectedNow, oomKill: sample.oomKill! },
+            headroom: runHeadroom(inputs, restored),
             recoveryDeadlineAt,
           });
           return outcome.aborted === null && outcome.safeToRelease ? 0 : 1;

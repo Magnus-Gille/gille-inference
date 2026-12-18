@@ -1,0 +1,586 @@
+<!doctype html>
+<html lang="sv">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Röstassistent · M5</title>
+<!--
+  INFER-610 voice client. Hand-maintained, fully self-contained (inline CSS/JS, no external
+  assets) and served unauthenticated at GET /voice. The page holds no credential: the caller
+  pastes their own gateway key, and every model call goes through the ordinary authenticated,
+  admitted, metered gateway routes on the same origin:
+    speech → POST /v1/audio/transcriptions (whisper-1 = KB-Whisper-Large, language sv)
+    (or pianissimo-sv = Klang Pianissimo on the CPU, preferred when the key's /v1/models lists it)
+    text   → POST /v1/chat/completions (stream, default qwen4-35b-a3b, thinking off)
+    voice  → the browser's own Swedish speech synthesis (no server TTS yet)
+  Audio leaves the device only as one 16 kHz mono WAV per detected utterance.
+-->
+<style>
+  :root { --bg:#0f1115; --card:#181b22; --fg:#e8e8ea; --muted:#9aa0aa; --acc:#4f8cff; --ok:#38b26b; --warn:#e0a030; --err:#e05050; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:16px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif; background:var(--bg); color:var(--fg); }
+  main { max-width:720px; margin:0 auto; padding:16px; }
+  h1 { font-size:20px; margin:4px 0 12px; }
+  .card { background:var(--card); border-radius:12px; padding:14px; margin-bottom:12px; }
+  label { display:block; font-size:13px; color:var(--muted); margin:8px 0 4px; }
+  input, select { width:100%; padding:10px; border-radius:8px; border:1px solid #333a46; background:#0f1218; color:var(--fg); font-size:15px; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .row label { margin:0; color:var(--fg); font-size:14px; display:flex; gap:6px; align-items:center; }
+  .row input[type=checkbox] { width:auto; }
+  button { padding:14px 18px; border:0; border-radius:10px; font-size:17px; font-weight:600; cursor:pointer; background:var(--acc); color:#fff; }
+  button.stop { background:var(--err); }
+  button.ghost { background:#2a303b; font-size:14px; padding:8px 12px; font-weight:500; }
+  #talk { width:100%; }
+  #state { font-size:15px; margin-top:10px; display:flex; align-items:center; gap:8px; }
+  #dot { width:12px; height:12px; border-radius:50%; background:#555; flex:none; }
+  #meter { height:6px; background:#252a33; border-radius:3px; overflow:hidden; margin-top:8px; }
+  #meter > div { height:100%; width:0; background:var(--ok); transition:width .08s linear; }
+  #log { display:flex; flex-direction:column; gap:8px; }
+  .msg { padding:10px 12px; border-radius:10px; max-width:92%; white-space:pre-wrap; }
+  .user { align-self:flex-end; background:#24406e; }
+  .asst { align-self:flex-start; background:#262b35; }
+  .sys { align-self:center; color:var(--muted); font-size:13px; }
+  .err { color:var(--err); }
+  .meta { font-size:12px; color:var(--muted); margin-top:4px; }
+  details summary { cursor:pointer; color:var(--muted); font-size:14px; }
+  .mt8 { margin-top:8px; }
+  .mt10 { margin-top:10px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Röstassistent på M5:an</h1>
+
+  <div class="card">
+    <label for="key">Din gateway-nyckel (hs_…)</label>
+    <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="hs_..." />
+    <div class="row mt8">
+      <label><input id="remember" type="checkbox" /> Kom ihåg på den här enheten</label>
+    </div>
+    <details class="mt10">
+      <summary>Inställningar</summary>
+      <label for="asr">Tal till text</label>
+      <select id="asr"><option value="whisper-1">whisper-1 (KB-Whisper)</option></select>
+      <label for="model">Språkmodell</label>
+      <select id="model"><option value="qwen4-35b-a3b">qwen4-35b-a3b</option></select>
+      <label for="voice">Röst (från din enhet)</label>
+      <select id="voice"></select>
+      <div class="row mt10">
+        <label><input id="bargein" type="checkbox" checked /> Avbryt svaret när jag börjar prata</label>
+      </div>
+      <label for="sens">Mikrofonkänslighet</label>
+      <input id="sens" type="range" min="1" max="10" value="5" />
+      <label for="sysprompt">Instruktion till assistenten</label>
+      <input id="sysprompt" value="Du är en hjälpsam röstassistent som pratar svenska. Svara kort och naturligt, som i ett samtal, med en till tre meningar. Använd aldrig listor, rubriker, emojis eller markdown, eftersom svaret läses upp." />
+    </details>
+  </div>
+
+  <div class="card">
+    <button id="talk">Starta samtal</button>
+    <div id="state"><span id="dot"></span><span id="stateText">Inte igång</span></div>
+    <div id="meter"><div></div></div>
+    <div class="row mt10">
+      <button id="clear" class="ghost">Rensa samtalet</button>
+    </div>
+  </div>
+
+  <div class="card"><div id="log"><div class="msg sys">Tryck på Starta samtal och prata. Svaret läses upp när du har slutat prata.</div></div></div>
+</main>
+
+<script id="voice-core">
+"use strict";
+// Pure, DOM-free helpers. Kept in their own script so the unit tests can run them in isolation.
+globalThis.VoiceCore = (() => {
+  /** Resample mono float PCM: box-average when shrinking, linear interpolation when growing. */
+  function resample(buf, from, to) {
+    if (from === to || buf.length === 0) return buf;
+    const n = Math.max(1, Math.round(buf.length * to / from));
+    const out = new Float32Array(n);
+    if (from > to) {
+      const ratio = from / to;
+      for (let i = 0; i < n; i++) {
+        const s = Math.floor(i * ratio), e = Math.max(s + 1, Math.min(buf.length, Math.floor((i + 1) * ratio)));
+        let acc = 0; for (let j = s; j < e; j++) acc += buf[j];
+        out[i] = acc / (e - s);
+      }
+    } else {
+      const step = (buf.length - 1) / Math.max(1, n - 1);
+      for (let i = 0; i < n; i++) {
+        const x = i * step, k = Math.floor(x), f = x - k;
+        out[i] = k + 1 < buf.length ? buf[k] * (1 - f) + buf[k + 1] * f : buf[buf.length - 1];
+      }
+    }
+    return out;
+  }
+
+  /** 16-bit PCM mono WAV. */
+  function encodeWav(samples, rate) {
+    const buf = new ArrayBuffer(44 + samples.length * 2), v = new DataView(buf);
+    const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+    w(0, "RIFF"); v.setUint32(4, 36 + samples.length * 2, true); w(8, "WAVE");
+    w(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    w(36, "data"); v.setUint32(40, samples.length * 2, true);
+    for (let i = 0; i < samples.length; i++) {
+      const s = Math.max(-1, Math.min(1, samples[i]));
+      v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    }
+    return buf;
+  }
+
+  /**
+   * Incremental server-sent-events parser for OpenAI chat streams. push() takes decoded text and
+   * returns the content deltas of every complete event; end() flushes a final unterminated line.
+   * Throws on an in-stream error object.
+   */
+  function createSseParser() {
+    let buf = "";
+    const take = (line) => {
+      line = line.trim();
+      if (!line.startsWith("data:")) return null;
+      const data = line.slice(5).trim();
+      if (data === "" || data === "[DONE]") return null;
+      let j; try { j = JSON.parse(data); } catch { return null; }
+      if (j && j.error) throw new Error(j.error.message || "stream error");
+      const d = j && j.choices && j.choices[0] && j.choices[0].delta;
+      return d && typeof d.content === "string" && d.content !== "" ? d.content : null;
+    };
+    return {
+      push(text) {
+        buf += text;
+        const out = [];
+        let nl;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const piece = take(buf.slice(0, nl)); buf = buf.slice(nl + 1);
+          if (piece !== null) out.push(piece);
+        }
+        return out;
+      },
+      end() {
+        const piece = take(buf); buf = "";
+        return piece === null ? [] : [piece];
+      },
+    };
+  }
+
+  // Swedish abbreviations that end with a period but do not end a sentence.
+  const ABBREV = /(?:^|\s)(?:t\.ex|bl\.a|d\.v\.s|dvs|o\.s\.v|osv|m\.m|mm|ca|s\.k|kl|nr|dr|jfr|resp|t\.o\.m|fr\.o\.m|p\.g\.a|e\.d|el\.dyl|f\.d|[a-zåäö])\.$/i;
+
+  /**
+   * Split streamed text into speakable sentences. A boundary is sentence punctuation followed by
+   * whitespace (so "14:30" and "3.50" stay whole) or a newline, unless the word is an abbreviation.
+   * Returns {sentences, rest}; pass final=true at end of stream to flush the rest.
+   */
+  function splitSentences(text, final) {
+    const sentences = [];
+    const re = /[.!?…;:]+["')\]»”]*(?=\s)|\n+/g;
+    let start = 0, m;
+    while ((m = re.exec(text)) !== null) {
+      const end = m.index + m[0].length;
+      // Need the following whitespace to have arrived (lookahead guarantees it for punctuation).
+      const candidate = text.slice(start, end);
+      if (m[0][0] === "." && ABBREV.test(candidate.trimEnd())) continue;
+      if (candidate.trim()) sentences.push(candidate.trim());
+      start = end;
+    }
+    let rest = text.slice(start);
+    if (final && rest.trim()) { sentences.push(rest.trim()); rest = ""; }
+    return { sentences, rest };
+  }
+
+  // Common Whisper hallucinations on silence/noise; never send these to the language model.
+  const HALLUCINATIONS = [/^tack för att (du|ni) (har )?(tittat|tittade|lyssnat|lyssnade)/i, /^textning/i, /^undertext/i, /^[\s\p{P}]*$/u];
+  function isHallucination(text) {
+    const t = String(text || "").trim();
+    return t === "" || HALLUCINATIONS.some((r) => r.test(t));
+  }
+
+  function isSwedish(v) { return /^sv(?:[-_]|$)/i.test(String((v && v.lang) || "")); }
+
+  /** Prefer on-device Swedish voices, then any Swedish voice, then everything else. */
+  function rankVoices(voices) {
+    // Swedish first; then on-device before cloud (cloud voices send the text off the device);
+    // then the higher-quality voices (Apple "Premium" / "Förbättrad" / "Enhanced", "Natural").
+    const quality = (n) => /premium/i.test(n) ? 2 : (/förbättrad|enhanced|natural|neural/i.test(n) ? 1 : 0);
+    const score = (v) => (isSwedish(v) ? 8 : 0) + (v.localService ? 4 : 0) +
+      quality(String(v.name || "").normalize("NFC"));
+    return voices.slice().sort((a, b) => score(b) - score(a));
+  }
+
+  return { resample, encodeWav, createSseParser, splitSentences, rankVoices, isSwedish, isHallucination };
+})();
+</script>
+<script id="voice-app">
+"use strict";
+(() => {
+  const { resample, encodeWav, createSseParser, splitSentences, rankVoices, isSwedish, isHallucination } = globalThis.VoiceCore;
+  const $ = (id) => document.getElementById(id);
+  const KEY_STORE = "m5voice.key";
+  const TARGET_RATE = 16000;
+  const MAX_UTTERANCE_S = 30;
+  const END_SILENCE_MS = 800;
+  const PREROLL_MS = 300;
+  const MIN_SPEECH_MS = 250;
+  const MAX_TURNS = 12;
+  const keyEl = $("key"), rememberEl = $("remember"), modelEl = $("model"), voiceEl = $("voice"), asrEl = $("asr");
+  const bargeEl = $("bargein"), sensEl = $("sens"), sysEl = $("sysprompt");
+  const talkBtn = $("talk"), stateText = $("stateText"), dot = $("dot"), meterBar = $("meter").firstElementChild;
+  const logEl = $("log");
+
+  // ── Key storage: this tab only by default; on this device only when "Kom ihåg" is ticked. ──
+  function loadKey() {
+    const remembered = localStorage.getItem(KEY_STORE);
+    if (remembered) { keyEl.value = remembered; rememberEl.checked = true; return; }
+    keyEl.value = sessionStorage.getItem(KEY_STORE) || "";
+  }
+  function storeKey() {
+    const k = keyEl.value.trim();
+    if (!k) { localStorage.removeItem(KEY_STORE); sessionStorage.removeItem(KEY_STORE); return; }
+    if (rememberEl.checked) { localStorage.setItem(KEY_STORE, k); sessionStorage.removeItem(KEY_STORE); }
+    else { sessionStorage.setItem(KEY_STORE, k); localStorage.removeItem(KEY_STORE); }
+  }
+  loadKey();
+  keyEl.addEventListener("input", () => { storeKey(); modelsLoaded = false; });
+  rememberEl.addEventListener("change", storeKey);
+  const apiKey = () => keyEl.value.trim();
+
+  let history = [];
+  let modelsLoaded = false;
+  let running = false, starting = false;
+  let stream = null, ctx = null, src = null, proc = null, mute = null;
+  let phase = "idle"; // idle | listening | capturing | thinking | speaking
+  let turn = null;    // { id, abort, reader, streamDone, pending } for the active reply
+  let turnSeq = 0;
+
+  // ── UI helpers ─────────────────────────────────────────────────────────────────
+  function setPhase(p, text) {
+    phase = p;
+    const colors = { idle:"#555", listening:"var(--ok)", capturing:"var(--acc)", thinking:"var(--warn)", speaking:"#b070ff" };
+    dot.style.background = colors[p] || "#555";
+    stateText.textContent = text || { idle:"Inte igång", listening:"Lyssnar …", capturing:"Hör dig …", thinking:"Tänker …", speaking:"Pratar …" }[p];
+  }
+  function addMsg(cls, text) {
+    const d = document.createElement("div");
+    d.className = "msg " + cls;
+    d.textContent = text;
+    logEl.appendChild(d);
+    d.scrollIntoView({ block: "end", behavior: "smooth" });
+    return d;
+  }
+  function addMeta(el, text) {
+    const m = document.createElement("div");
+    m.className = "meta";
+    m.textContent = text;
+    el.appendChild(m);
+  }
+  $("clear").addEventListener("click", () => {
+    interruptTurn();
+    history = [];
+    logEl.textContent = "";
+    addMsg("sys", "Samtalet är rensat.");
+    if (running) setPhase("listening");
+  });
+
+  async function gatewayError(res) {
+    let msg = "HTTP " + res.status;
+    try { const j = await res.json(); if (j && j.error && j.error.message) msg += ": " + j.error.message; } catch {}
+    if (res.status === 401) msg = "Nyckeln godkändes inte (401).";
+    if (res.status === 503) msg += " (M5:an är upptagen just nu, försök igen strax)";
+    return new Error(msg);
+  }
+
+  // ── Voices ─────────────────────────────────────────────────────────────────────
+  const synth = window.speechSynthesis;
+  // Keep the user's own choice across voiceschanged; an automatic default is re-ranked each time
+  // so a partial first voice list cannot pin a worse (or cloud) voice.
+  let userSelectedVoice = false;
+  voiceEl.addEventListener("change", () => { userSelectedVoice = true; });
+  function loadVoices() {
+    if (!synth) return;
+    const ranked = rankVoices(synth.getVoices());
+    const sv = ranked.filter(isSwedish);
+    const list = sv.length ? sv : ranked;
+    const prev = voiceEl.value;
+    voiceEl.textContent = "";
+    for (const v of list) {
+      const o = document.createElement("option");
+      o.value = v.name;
+      o.textContent = v.name + " (" + v.lang + (v.localService ? "" : ", molnröst: texten lämnar enheten") + ")";
+      voiceEl.appendChild(o);
+    }
+    if (userSelectedVoice && prev && list.some(v => v.name === prev)) voiceEl.value = prev;
+    else if (list.length) userSelectedVoice = false;
+  }
+  if (synth) { loadVoices(); synth.addEventListener?.("voiceschanged", loadVoices); }
+  function currentVoice() {
+    return synth ? synth.getVoices().find(v => v.name === voiceEl.value) || null : null;
+  }
+
+  // ── Turn lifecycle. A turn owns the reply stream and its queued utterances. ──────
+  function maybeFinishTurn(t) {
+    if (turn !== t || !t.streamDone || t.pending > 0) return;
+    turn = null;
+    if (running) setPhase("listening");
+  }
+  // Keep every queued utterance referenced until it ends: some engines drop the end event of an
+  // utterance that was garbage-collected, which would leave the turn "speaking" forever.
+  const liveUtterances = new Set();
+  function speak(text, t) {
+    if (!synth || turn !== t || !text) return;
+    const clean = text.replace(/[*_#`>|]/g, "").trim();
+    if (!clean) return;
+    const u = new SpeechSynthesisUtterance(clean);
+    const v = currentVoice();
+    if (v) { u.voice = v; u.lang = v.lang; } else { u.lang = "sv-SE"; }
+    t.pending++;
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      liveUtterances.delete(u);
+      t.pending = Math.max(0, t.pending - 1);
+      maybeFinishTurn(t);
+    };
+    liveUtterances.add(u);
+    u.onend = done; u.onerror = done;
+    if (turn === t) setPhase("speaking");
+    synth.speak(u);
+  }
+  function interruptTurn() {
+    const t = turn;
+    turn = null;
+    if (t) {
+      t.abort.abort();
+      if (t.reader) t.reader.cancel().catch(() => {});
+    }
+    if (synth) synth.cancel();
+    liveUtterances.clear();
+  }
+
+  // ── Audio capture + energy VAD ─────────────────────────────────────────────────
+  const NOISE_FLOOR_START = 0.004;
+  let noiseFloor = NOISE_FLOOR_START;
+  let frames = [], preroll = [], prerollLen = 0;
+  let speechMs = 0, silenceMs = 0, capturedMs = 0, loudStreak = 0;
+
+  function threshold() {
+    const sens = Number(sensEl.value); // 1 (deaf) … 10 (very sensitive)
+    let t = Math.max(noiseFloor * (6 - sens * 0.45), 0.006 + (10 - sens) * 0.002);
+    // While a reply is in flight, demand more energy so the assistant's own voice (after echo
+    // cancellation) does not trigger a barge-in.
+    if (phase === "speaking" || phase === "thinking") t *= 2.5;
+    return t;
+  }
+
+  function onAudio(e) {
+    if (!ctx || !running) return;
+    const chunk = new Float32Array(e.inputBuffer.getChannelData(0));
+    const ms = (chunk.length / ctx.sampleRate) * 1000;
+    let sum = 0;
+    for (let i = 0; i < chunk.length; i++) sum += chunk[i] * chunk[i];
+    const rms = Math.sqrt(sum / chunk.length);
+    meterBar.style.width = Math.min(100, rms * 900) + "%";
+    const loud = rms > threshold();
+
+    if (phase === "capturing") {
+      frames.push(chunk);
+      capturedMs += ms;
+      if (loud) { speechMs += ms; silenceMs = 0; } else { silenceMs += ms; }
+      if (silenceMs >= END_SILENCE_MS || capturedMs >= MAX_UTTERANCE_S * 1000) endUtterance();
+      return;
+    }
+
+    // Learn the room's noise only while nobody (including the assistant) is talking.
+    if (phase === "listening" && !loud) noiseFloor = noiseFloor * 0.95 + rms * 0.05;
+    preroll.push(chunk); prerollLen += ms;
+    while (prerollLen > PREROLL_MS && preroll.length > 1) prerollLen -= (preroll.shift().length / ctx.sampleRate) * 1000;
+
+    const busy = phase === "speaking" || phase === "thinking";
+    const canStart = phase === "listening" || (busy && bargeEl.checked);
+    loudStreak = loud ? loudStreak + 1 : 0;
+    if (canStart && loudStreak >= 2) {
+      if (busy) interruptTurn();
+      frames = preroll.slice(); preroll = []; prerollLen = 0;
+      speechMs = ms * 2; silenceMs = 0; capturedMs = 0; loudStreak = 0;
+      setPhase("capturing");
+    }
+  }
+
+  function concat(chunks) {
+    let n = 0; for (const c of chunks) n += c.length;
+    const out = new Float32Array(n); let o = 0;
+    for (const c of chunks) { out.set(c, o); o += c.length; }
+    return out;
+  }
+
+  function endUtterance() {
+    const chunks = frames; frames = [];
+    const enough = speechMs >= MIN_SPEECH_MS;
+    setPhase("listening");
+    if (!enough || !ctx) return;
+    const wav = new Blob([encodeWav(resample(concat(chunks), ctx.sampleRate, TARGET_RATE), TARGET_RATE)], { type: "audio/wav" });
+    const t = { id: ++turnSeq, abort: new AbortController(), reader: null, streamDone: false, pending: 0 };
+    turn = t;
+    runTurn(wav, t).catch(err => {
+      if (turn !== t) return; // superseded or interrupted on purpose
+      turn = null;
+      if (err && err.name !== "AbortError") addMsg("sys err", String(err.message || err));
+      if (running) setPhase("listening");
+    });
+  }
+
+  // ── One conversational turn: transcribe → stream chat → speak sentences ─────────
+  async function runTurn(wav, t) {
+    const key = apiKey();
+    if (!key) throw new Error("Klistra in din gateway-nyckel först.");
+    setPhase("thinking", "Skriver ut …");
+    const t0 = performance.now();
+    const asrModel = asrEl.value;
+
+    const fd = new FormData();
+    fd.append("file", wav, "tal.wav");
+    fd.append("model", asrModel);
+    fd.append("language", "sv");
+    fd.append("response_format", "json");
+    const tr = await fetch("/v1/audio/transcriptions", { method: "POST", headers: { authorization: "Bearer " + key }, body: fd, signal: t.abort.signal });
+    if (!tr.ok) throw await gatewayError(tr);
+    const text = ((await tr.json()).text || "").trim();
+    const t1 = performance.now();
+    if (turn !== t) return;
+    if (isHallucination(text)) { turn = null; if (running) setPhase("listening"); return; }
+    addMsg("user", text);
+
+    const messages = [{ role: "system", content: sysEl.value }, ...history.slice(-MAX_TURNS * 2), { role: "user", content: text }];
+    setPhase("thinking");
+    const res = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: "Bearer " + key, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: modelEl.value,
+        stream: true,
+        max_tokens: 400,
+        temperature: 0.6,
+        chat_template_kwargs: { enable_thinking: false },
+        messages,
+      }),
+      signal: t.abort.signal,
+    });
+    if (!res.ok) throw await gatewayError(res);
+
+    const bubble = addMsg("asst", "");
+    let full = "", pending = "", firstToken = 0;
+    const parser = createSseParser();
+    const dec = new TextDecoder();
+    const reader = res.body.getReader();
+    t.reader = reader;
+    const feed = (pieces, final) => {
+      for (const piece of pieces) {
+        if (!firstToken) firstToken = performance.now();
+        full += piece; pending += piece;
+      }
+      bubble.textContent = full;
+      const { sentences, rest } = splitSentences(pending, final);
+      pending = rest;
+      for (const s of sentences) speak(s, t);
+    };
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        feed(parser.push(dec.decode(value, { stream: true })), false);
+      }
+      feed(parser.push(dec.decode()), false);
+      feed(parser.end(), true);
+    } catch (err) {
+      reader.cancel().catch(() => {});
+      if (!full) bubble.remove();
+      throw err;
+    }
+    if (turn !== t) { if (!full) bubble.remove(); return; }
+    if (!full.trim()) { bubble.remove(); throw new Error("Tomt svar från modellen."); }
+    // Only a completed exchange enters the history, so a failed turn never leaves an unanswered line.
+    history.push({ role: "user", content: text }, { role: "assistant", content: full });
+    addMeta(bubble, asrModel + " " + Math.round(t1 - t0) + " ms · första ord " + (firstToken ? Math.round(firstToken - t1) + " ms" : "–") + " · " + modelEl.value);
+    t.streamDone = true;
+    maybeFinishTurn(t);
+  }
+
+  // ── Start / stop ───────────────────────────────────────────────────────────────
+  async function start() {
+    if (!apiKey()) { addMsg("sys err", "Klistra in din gateway-nyckel först."); return; }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      addMsg("sys err", "Webbläsaren ger ingen mikrofon här. Sidan måste öppnas över https.");
+      return;
+    }
+    // Unlock speech synthesis on iOS/Safari inside the user gesture.
+    if (synth) { const u = new SpeechSynthesisUtterance(" "); u.volume = 0; synth.speak(u); }
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    await ctx.resume();
+    src = ctx.createMediaStreamSource(stream);
+    proc = ctx.createScriptProcessor(2048, 1, 1);
+    proc.onaudioprocess = onAudio;
+    src.connect(proc);
+    // ScriptProcessor only runs while connected to the destination; route it through a muted gain.
+    mute = ctx.createGain(); mute.gain.value = 0;
+    proc.connect(mute); mute.connect(ctx.destination);
+    setPhase("thinking", "Hämtar modeller …");
+    await loadModels(apiKey());
+    running = true;
+    talkBtn.textContent = "Avsluta samtal"; talkBtn.classList.add("stop");
+    setPhase("listening");
+  }
+  function stop() {
+    running = false;
+    interruptTurn();
+    if (proc) { proc.disconnect(); proc.onaudioprocess = null; proc = null; }
+    if (mute) { mute.disconnect(); mute = null; }
+    if (src) { src.disconnect(); src = null; }
+    if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+    if (ctx) { ctx.close().catch(() => {}); ctx = null; }
+    frames = []; preroll = []; prerollLen = 0; loudStreak = 0;
+    noiseFloor = NOISE_FLOOR_START;
+    meterBar.style.width = "0";
+    talkBtn.textContent = "Starta samtal"; talkBtn.classList.remove("stop");
+    setPhase("idle");
+  }
+  talkBtn.addEventListener("click", async () => {
+    if (starting) return;
+    if (running) { stop(); return; }
+    starting = true; talkBtn.disabled = true;
+    try { await start(); }
+    catch (err) { stop(); addMsg("sys err", "Kunde inte starta mikrofonen: " + (err.message || err)); }
+    finally { starting = false; talkBtn.disabled = false; }
+  });
+
+  async function loadModels(key) {
+    if (modelsLoaded) return;
+    try {
+      const r = await fetch("/v1/models", { headers: { authorization: "Bearer " + key }, signal: AbortSignal.timeout(5000) });
+      if (apiKey() !== key) return; // the key changed while we waited; the next start reloads
+      if (!r.ok) return;
+      const all = ((await r.json()).data || []).map(m => m.id);
+      const asr = all.filter(id => id === "pianissimo-sv" || id === "whisper-1");
+      if (asr.length) {
+        asrEl.textContent = "";
+        for (const id of asr) {
+          const o = document.createElement("option");
+          o.value = id; o.textContent = id === "pianissimo-sv" ? "pianissimo-sv (Pianissimo, snabbast)" : "whisper-1 (KB-Whisper)";
+          asrEl.appendChild(o);
+        }
+        asrEl.value = asr.includes("pianissimo-sv") ? "pianissimo-sv" : asr[0];
+      }
+      const ids = all.filter(id => !/^(whisper|kb-whisper|pianissimo|embedding|image-)/.test(id));
+      if (ids.length) {
+        const keep = modelEl.value;
+        modelEl.textContent = "";
+        for (const id of ids) { const o = document.createElement("option"); o.value = id; o.textContent = id; modelEl.appendChild(o); }
+        modelEl.value = ids.includes(keep) ? keep : ids[0];
+      }
+      modelsLoaded = true;
+    } catch {}
+  }
+})();
+</script>
+</body>
+</html>

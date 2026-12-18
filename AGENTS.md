@@ -80,7 +80,8 @@ claim by maturity. `docs/migration-go-no-go-verdict.md` holds the measured stead
 - **On the M5, agent sessions run only inside a supervised, hardened unit.** That holds for any
   harness (Claude Code, Codex, pi) and any account: never under another account (`sudo -i -u …`),
   never a hand-started `claude remote-control`. On the M5, never use `bypassPermissions`/auto
-  modes or relax host-wide managed settings.
+  modes or relax host-wide managed settings (the only per-unit exception, a reviewed project
+  allowlist with an owner decision, is defined in ADR-010).
 - **No backend traffic around the gateway.** The sole exception is this repo's reviewed operator
   tooling under its runbook: production mutations such as roster changes only on the owner's
   explicit confirmation (never via an evaluation envelope), evaluation only by the owner or inside
@@ -88,7 +89,10 @@ claim by maturity. `docs/migration-go-no-go-verdict.md` holds the measured stead
   backend, loads a candidate or changes residency outside gateway admission without a verified
   exclusive maintenance window held through restoration is blocked until reconciled under
   INFER-563, whatever its runbook says. Dry runs that send no backend request (judged by what the
-  command does, not its label) and admitted gateway requests stay allowed. See
+  command does, not its label) and admitted gateway requests stay allowed. Never start a model
+  server by hand from an ssh login or tmux, bind one to the tailnet, or put a key in argv; the
+  sanctioned paths, including the CPU-only UNIX-socket model in a project's own unit, are in
+  `docs/model-evaluation-runbook.md` (INFER-616). See
   `docs/adr-010-m5-host-security-ownership.md`.
 
 Canonical policy: `docs/trust-and-routing-policy.md`, `docs/task-delegation-contract.md`,

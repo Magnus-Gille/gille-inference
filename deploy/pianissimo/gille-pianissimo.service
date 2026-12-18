@@ -1,0 +1,52 @@
+# Reviewed template only (INFER-610). Resolve the /operator-resolve placeholders to immutable,
+# root-owned paths under /opt before installation:
+#   - a Python venv with onnx-asr[cpu]==0.13.0 + numpy (no GPU packages)
+#   - the pinned KlangAI/pianissimo-sv-onnx snapshot (revision + SHA256SUMS recorded beside it;
+#     only config.json, vocab.txt, nemo128.onnx and the *.int8.onnx files are needed)
+# CPU only: no /dev/kfd or /dev/dri, so it never touches the GPU lease or GTT. Loopback only;
+# the gateway (HOMESERVER_PIANISSIMO_URL=http://127.0.0.1:8094) is its sole client.
+[Unit]
+Description=Gille Pianissimo Swedish speech-to-text sidecar (CPU, ONNX int8)
+After=network.target
+
+[Service]
+Type=simple
+User=gille-pianissimo
+DynamicUser=yes
+ExecStart=/operator-resolve/pianissimo-venv/bin/python -I /operator-resolve/pianissimo/pianissimo-server.py --model-dir /operator-resolve/models/pianissimo-sv-onnx --quantization int8 --host 127.0.0.1 --port 8094 --threads 4 --max-seconds 120
+Environment=OMP_NUM_THREADS=4
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=MKL_NUM_THREADS=1
+Environment=HF_HUB_OFFLINE=1
+Restart=on-failure
+RestartSec=5
+MemoryMax=4G
+MemorySwapMax=0
+OOMPolicy=stop
+CPUQuota=400%
+TasksMax=64
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
+SystemCallArchitectures=native
+UMask=0077
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

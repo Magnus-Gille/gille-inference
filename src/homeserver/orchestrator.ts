@@ -1,3 +1,4 @@
+import { autoExcludedModels } from "./grant-only-models.js";
 import { loadConfig } from "./config.js";
 import { classifyTask, isKnownTaskType, taskTypeEmitsJson } from "./taxonomy.js";
 import { policyTaskTypeIdentity } from "./task-type-identity.js";
@@ -298,7 +299,7 @@ function maybeScheduleEscalationShadow(
       queueDepth: () => activeDelegations,
       acquireBackground: task.acquireBackground,
       resolveModelId: async () => {
-        const modelId = await currentModel(shadowConfig.model || undefined, cfg.systemOneModels);
+        const modelId = await currentModel(shadowConfig.model || undefined, autoExcludedModels(cfg));
         // Only pay for the served-model /running lookup when the original task was stamped — an
         // unstamped task's shadow row stays a null/legacy identity anyway (see `record` below), so
         // there is nothing to join the served fields against.
@@ -822,7 +823,7 @@ async function delegateImpl(
   const routedModelId = route.kind === "local" ? route.modelId : undefined;
 
   const modelId = nodeId === "orin" ? cfg.orin.model :
-    await currentModel(task.modelId ?? routedModelId, cfg.systemOneModels);
+    await currentModel(task.modelId ?? routedModelId, autoExcludedModels(cfg));
   if (nodeId === "orin" && (!task.modelId || task.modelId !== cfg.orin.model || !orinAllowsTask(taskType, cfg))) {
     return finishNoLocalEscalation({
       delegated: false,

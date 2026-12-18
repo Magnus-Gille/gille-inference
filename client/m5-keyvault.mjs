@@ -99,11 +99,7 @@ export async function concealedCopy(run, token, clearAfterSeconds = 30, wait = (
 }
 
 async function store(run, alias, token, { replace }) {
-  if (replace) {
-    const del = await run("security", ["delete-generic-password", "-s", VAULT_SERVICE, "-a", alias], { captureStdout: false, timeoutMs: 5_000 });
-    if (del.code !== 0 && del.code !== 44) throw new M5ClientError("keychain_replace_failed", `Could not remove the old Keychain item (exit ${del.code}).`);
-  }
-  await storeKeychainCredential(run, alias, token, VAULT_SERVICE);
+  await storeKeychainCredential(run, alias, token, { update: replace, service: VAULT_SERVICE });
   const back = await readKeychain(run, alias);
   if (fingerprint(back) !== fingerprint(token)) throw new M5ClientError("keychain_verify_failed", "Keychain read-back did not match.");
 }

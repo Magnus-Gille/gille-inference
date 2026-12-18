@@ -11,6 +11,8 @@ import {
   type ReviewCascadeShadowConfig,
 } from "./review-cascade-shadow.js";
 import { sanitizeTraceIdentity } from "./tracing.js";
+import { parseEvalCpuModels, parsePositiveInt, type EvalCpuModel } from "./eval-cpu-lane.js";
+import { KNOWN_DECISION_MODEL_IDS } from "./systemone-request.js";
 import {
   parseServedModelAliases,
   parseServedModelIdentityMode,
@@ -264,8 +266,39 @@ export interface HomeserverConfig {
    * fails it closed; off does no inspection. An invalid value aborts startup.
    */
   servedModelIdentity: ServedModelIdentityMode;
-  /** Explicitly enabled decision-model IDs served through POST /v1/systemone. Empty disables it. */
+  /**
+   * Explicitly enabled decision-model IDs served through POST /v1/systemone. Empty disables it.
+   * Includes the CPU eval-lane ids (INFER-597), so every grant, discovery and auto-selection rule
+   * treats them as decision models; `evalCpuModels` says which of them a CPU sidecar serves.
+   */
   systemOneModels: string[];
+  /**
+   * `HOMESERVER_EVAL_CPU_MODELS` (INFER-597): comma-separated ids of decision models served by their
+   * own CPU-only sidecar on `<HOMESERVER_EVAL_CPU_SOCKET_DIR>/<id>/llama.sock` (default dir
+   * /run/gille-eval-cpu) instead of llama-swap. Explicit grant only; never take the GPU slot.
+   */
+  evalCpuModels: EvalCpuModel[];
+  /**
+   * `HOMESERVER_EVAL_CPU_KEY_DIR`: where install.sh puts each sidecar's bearer key `<id>.key`
+   * (root:gateway group 0640). Default /etc/gille-inference/eval-cpu/keys.
+   */
+  evalCpuKeyDir: string;
+  /** `HOMESERVER_EVAL_CPU_MAX_INFLIGHT`: concurrent CPU eval-lane requests in total (default 4). */
+  evalCpuMaxInflight: number;
+  /** `HOMESERVER_EVAL_CPU_MIN_AVAILABLE_GIB` as bytes: free-memory floor for the lane (default 8 GiB). */
+  evalCpuMinAvailableBytes: number;
+  /**
+   * `HOMESERVER_GRANT_ONLY_MODELS` (INFER-574): chat models reachable only by keys whose own model
+   * allow-list names them. Hidden from discovery, auto-selection and delegation for everyone else.
+   */
+  grantOnlyModels: string[];
+  /**
+   * `HOMESERVER_MODEL_ATTESTATION_DIR` (INFER-574): root-owned attestations written by the roster
+   * procedure, published in GET /v1/models. Default /etc/gille-inference/attestations; "" disables.
+   */
+  modelAttestationDir: string;
+  /** Owner uid every attestation file and its directory must have: root. Not env-configurable; tests override it. */
+  modelAttestationOwnerUid: number;
   /** Explicitly enabled embedding-model IDs served through POST /v1/embeddings. */
   embeddingModels: string[];
   /** Optional dedicated loopback embedding server's OpenAI-compatible /v1 base. */
@@ -494,6 +527,12 @@ export interface HomeserverConfig {
    */
   whisperUrl: string;
   /**
+   * Base URL of the optional Pianissimo Swedish speech-to-text sidecar (INFER-610), which speaks
+   * the same POST /inference contract as whisper-server. Empty (the default) = the
+   * `pianissimo-sv` transcription model is not offered.
+   */
+  pianissimoUrl: string;
+  /**
    * Credits charged per second of transcribed audio. cost = ceil(duration_seconds) * this.
    * Default 50 (mirrors the per-token credit scale so a one-minute clip ≈ 3000 credits).
    */
@@ -661,7 +700,7 @@ function loadHostMemoryAdmissionConfig(): HostMemoryAdmissionConfig {
     gpuServingCardWarned = true;
     console.warn("[gpu-attribution] ignoring HOMESERVER_GPU_SERVING_PCI_ADDRESS: expected a PCI address like 0000:c1:00.0");
   }
-  const reserveGib = envNum("HOMESERVER_HOST_MEMORY_RESERVE_GIB", 12);
+  const reserveGib = envNum("HOMESERVER_HOST_MEMORY_RESERVE_GIB", 20);
   const retryAfter = envNum("HOMESERVER_HOST_MEMORY_RETRY_AFTER_SECONDS", 30);
   return {
     mode: parseHostMemoryMode(process.env["HOMESERVER_HOST_MEMORY_ADMISSION"]),
@@ -673,7 +712,31 @@ function loadHostMemoryAdmissionConfig(): HostMemoryAdmissionConfig {
     gpuModelGttMinBytes: gttMin,
     ...(servingPci === undefined ? {} : { gpuServingPciAddress: servingPci }),
     residencyGeneration: parseResidencyGeneration(process.env["HOMESERVER_HOST_MEMORY_RESIDENCY_GENERATION"]),
+    ...loadJobEnforceConfig(),
   };
+}
+
+let jobEnforceWarned = false;
+let startLeasesFileWarned = false;
+
+/**
+ * INFER-604: `HOMESERVER_HOST_MEMORY_JOB_ENFORCE=on|off` (default off) and the start-lease file.
+ * With job enforce on, the start fence is always published at the one path m5-jobd reads; it
+ * cannot be moved or switched off, because a fence m5-jobd does not read lets a job start on top
+ * of a cold start.
+ */
+export function loadJobEnforceConfig(env: NodeJS.ProcessEnv = process.env): { jobEnforce: boolean; startLeasesFile?: string } {
+  const raw = env["HOMESERVER_HOST_MEMORY_JOB_ENFORCE"]?.trim().toLowerCase() ?? "";
+  if (raw !== "" && raw !== "on" && raw !== "off" && !jobEnforceWarned) {
+    jobEnforceWarned = true;
+    console.warn("[host-memory-admission] ignoring HOMESERVER_HOST_MEMORY_JOB_ENFORCE: expected on or off");
+  }
+  const jobEnforce = raw === "on";
+  if ((env["HOMESERVER_START_LEASES_FILE"]?.trim() ?? "") !== "" && !startLeasesFileWarned) {
+    startLeasesFileWarned = true;
+    console.warn("[host-memory-admission] ignoring HOMESERVER_START_LEASES_FILE: the start fence is always /run/home-gateway/start-leases.json, the path m5-jobd reads");
+  }
+  return { jobEnforce, ...(jobEnforce ? { startLeasesFile: "/run/home-gateway/start-leases.json" } : {}) };
 }
 
 let residencyGenerationWarned = false;
@@ -831,12 +894,25 @@ export function loadConfig(): HomeserverConfig {
   // orchestrator and the raw client never disagree on the upstream base URL.
   if (!process.env["LMSTUDIO_BASE_URL"]) process.env["LMSTUDIO_BASE_URL"] = lmBase;
 
+  const gpuSystemOneModels = envList("HOMESERVER_SYSTEMONE_MODELS");
+  const evalCpuModels = parseEvalCpuModels(process.env["HOMESERVER_EVAL_CPU_MODELS"],
+    [...gpuSystemOneModels, ...KNOWN_DECISION_MODEL_IDS, ...embeddingModels, "embeddinggemma-2",
+      ...envList("HOMESERVER_GRANT_ONLY_MODELS")],
+    process.env["HOMESERVER_EVAL_CPU_SOCKET_DIR"] || undefined);
   _config = {
     lmStudioBaseUrl: lmBase,
     backend: "llamaswap",
     servedModelAliases: parseServedModelAliases(envList(SERVED_MODEL_ALIASES_ENV)),
     servedModelIdentity: parseServedModelIdentityMode(process.env[SERVED_MODEL_IDENTITY_MODE_ENV]),
-    systemOneModels: envList("HOMESERVER_SYSTEMONE_MODELS"),
+    systemOneModels: [...gpuSystemOneModels, ...evalCpuModels.map((m) => m.id)],
+    evalCpuModels,
+    evalCpuKeyDir: process.env["HOMESERVER_EVAL_CPU_KEY_DIR"] ?? "/etc/gille-inference/eval-cpu/keys",
+    evalCpuMaxInflight: parsePositiveInt("HOMESERVER_EVAL_CPU_MAX_INFLIGHT", process.env["HOMESERVER_EVAL_CPU_MAX_INFLIGHT"], 4, 16),
+    evalCpuMinAvailableBytes: parsePositiveInt("HOMESERVER_EVAL_CPU_MIN_AVAILABLE_GIB",
+      process.env["HOMESERVER_EVAL_CPU_MIN_AVAILABLE_GIB"], 8, 512) * 1024 ** 3,
+    grantOnlyModels: envList("HOMESERVER_GRANT_ONLY_MODELS"),
+    modelAttestationDir: process.env["HOMESERVER_MODEL_ATTESTATION_DIR"] ?? "/etc/gille-inference/attestations",
+    modelAttestationOwnerUid: 0,
     embeddingModels,
     embeddingBaseUrl,
     embeddingMediaEnabled,
@@ -1030,6 +1106,7 @@ export function loadConfig(): HomeserverConfig {
     poisonClearCooldownMs: envNum("HOMESERVER_POISON_CLEAR_COOLDOWN_MS", 60_000),
     degeneracyRunThreshold: envNum("HOMESERVER_DEGENERACY_RUN_THRESHOLD", 400),
     whisperUrl: (process.env["HOMESERVER_WHISPER_URL"] ?? "http://127.0.0.1:8092").replace(/\/$/, ""),
+    pianissimoUrl: (process.env["HOMESERVER_PIANISSIMO_URL"] ?? "").trim().replace(/\/$/, ""),
     audioCreditsPerSecond: envNum("HOMESERVER_AUDIO_CREDITS_PER_SECOND", 50),
     audioDefaultLanguage: process.env["HOMESERVER_AUDIO_DEFAULT_LANGUAGE"] ?? "auto",
     audioMaxSeconds: envNum("HOMESERVER_AUDIO_MAX_SECONDS", 1800),

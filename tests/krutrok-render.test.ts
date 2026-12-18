@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer, type AddressInfo } from "node:net";
+import { randomBytes } from "node:crypto";
 
 // Behavioural test of the krutrok render runner (INFER-562): deploy/krutrok-render/dispatch.sh,
 // its helpers and the krutrok-render client. systemd-run is a stub that records every unit's
@@ -18,12 +19,14 @@ const DHCP_HOST_ROUTE = "203.0.113.5 via 10.0.0.1 dev eth0 proto dhcp";
 
 const STUBS: Record<string, string> = {
   "systemd-run": `#!/bin/bash
-props=() unit=""
+props=() unit="" slice="" wait=0
 while [ $# -gt 0 ]; do
   case $1 in
     --unit=*) unit=\${1#--unit=}; shift ;;
     --description=*) echo "\${1#--description=}" >>"$STUB_STATE/descriptions"; shift ;;
-    --slice=*|--service-type=*|--quiet|--wait|--pipe|--collect) shift ;;
+    --slice=*) slice=\${1#--slice=}; shift ;;
+    --wait) wait=1; shift ;;
+    --service-type=*|--quiet|--pipe|--collect) shift ;;
     -p) props+=("$2"); shift 2 ;;
     --) shift; break ;;
     *) break ;;
@@ -33,6 +36,7 @@ done
 # separate printf calls could interleave (a unit name landing on another unit's line).
 line=$unit; for p in "\${props[@]}"; do line+=$'\\t'"$p"; done
 printf '%s\\n' "$line" >>"$STUB_STATE/units"
+printf '%s %s\\n' "$unit" "$slice" >>"$STUB_STATE/slices"
 for p in "\${props[@]}"; do
   case $p in
     BindPaths=*|BindReadOnlyPaths=*)
@@ -42,14 +46,28 @@ for p in "\${props[@]}"; do
       src=\${v%%:*}; dst=\${v#*:}
       case $dst in "$STUB_ROOT"/*) ;; *) echo "stub: bind outside the test: $dst" >&2; exit 99 ;; esac
       mkdir -p "$(dirname "$dst")"; rm -f "$dst"; ln -s "$src" "$dst" ;;
+    Environment=*) export "\${p#Environment=}" ;;
   esac
 done
 echo $$ >"$STUB_STATE/pid.$unit"
+# Without --wait, systemd-run returns once the unit has started.
+if [ "$wait" = 0 ]; then "$@" </dev/null >/dev/null 2>&1 & exit 0; fi
 exec "$@"
 `,
   systemctl: `#!/bin/bash
-[ "$1" = stop ] || { echo "systemctl stub: $*" >&2; exit 2; }
-shift
+case $1 in
+  stop) shift ;;
+  # gpu-guard.py (INFER-633): systemctl kill --signal=SIGKILL PATTERN
+  kill) echo "kill $2 $3" >>"$STUB_STATE/log"
+        # The killed step units' processes are gone: their (fake) cgroups empty.
+        if [ -n "\${CGROOT:-}" ]; then
+          find "$CGROOT" -path '*krutrok-render-*' -name cgroup.procs -delete 2>/dev/null
+          find "$CGROOT" -name cgroup.events -exec sh -c 'echo "populated 0" >"$1"' _ {} \\; 2>/dev/null
+        fi
+        shift 2 ;;
+  show) echo "\${STUB_UNIT_STATE:-active}"; exit 0 ;;
+  *) echo "systemctl stub: $*" >&2; exit 2 ;;
+esac
 for u; do
   echo "stop $u" >>"$STUB_STATE/log"
   pat=\${u%.service}
@@ -65,6 +83,23 @@ if [ -n "\${STUB_EXTRA_ROUTE:-}" ]; then printf '%s\\n' "$STUB_EXTRA_ROUTE"; fi
 # The free-space figure can be forced by the test; otherwise the real df answers.
 if [ -f "$STUB_STATE/df-free" ]; then printf 'Filesystem 1K-blocks Used Available Use%% Mounted\\nx 1 1 %s 1%% /\\n' "$(cat "$STUB_STATE/df-free")"; exit 0; fi
 exec /bin/df "$@"
+`,
+  // The M5 job queue client (INFER-604): lease answers are scripted through files in STUB_STATE.
+  "m5-job": `#!/bin/bash
+echo "$*" >>"$STUB_STATE/m5-job"
+# A queue that does not answer (daemon restarting): no output, exit 3 like the real client.
+if [ -f "$STUB_STATE/lease-silent" ]; then exit 3; fi
+case $1 in
+  lease-enqueue)
+    # A refusal can name another lease (lease_busy names the earlier job's): never this job's.
+    if [ -f "$STUB_STATE/lease-refuse" ]; then printf '{"ok": false, "error": "%s", "id": "0190a1b2-c3d4-7e5f-8a9b-000000000000"}\\n' "$(cat "$STUB_STATE/lease-refuse")"; exit 1; fi
+    echo '{"ok": true, "id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"}' ;;
+  lease-status)
+    st=granted; [ ! -f "$STUB_STATE/lease-state" ] || st=$(cat "$STUB_STATE/lease-state")
+    printf '{"ok": true, "state": "%s", "blocked": %s}\\n' "$st" "$([ "$st" = queued ] && echo '"no_free_slot"' || echo null)" ;;
+  lease-release) echo '{"ok": true}' ;;
+  *) echo '{"ok": false, "error": "stub"}'; exit 1 ;;
+esac
 `,
   install: `#!/bin/bash
 args=()
@@ -151,7 +186,9 @@ function conf(extra: Record<string, string> = {}): void {
     STATE: s, INCOMING: `${s}/incoming`, JOBS: `${s}/jobs`, SPOOL: `${s}/spool`, CACHES: `${s}/cache`,
     MIRROR: `${s}/mirror.git`, MIRROR_MNT: join(T, "mnt/krutrok-mirror"), LIB: DIR, ETC: join(T, "etc"), BIN: join(T, "bin"),
     TEMPLATES: join(T, "templates"), TEMPLATES_NAME: "4.7.2.stable", JOB_USER: "krutrok-job",
-    MIRROR_USER: "krutrok-mirror", GROUP: "krutrok-render", SLICE: "krrender.slice",
+    MIRROR_USER: "krutrok-mirror", GROUP: "krutrok-render", SLICE: "m5jobs-krrender.slice",
+    JOBS_CLIENT: join(T, "path/m5-job"), LEASE_NAME: "krrender", LEASE_GIB: "5", LEASE_WAIT: "10",
+    SELFTEST_SLICE: "krselftest.slice",
     MNT: join(T, "mnt/krutrok"), SPEC_MNT: join(T, "mnt/krutrok-spec"), MEMINFO: join(T, "meminfo"),
     MEMORY_MAX: "1G", MEMORY_RESERVE_KB: "1024", DISK_RESERVE_KB: "1", TASKS_MAX: "64", FILE_MAX: "1G",
     LOG_MAX: "100000", RESULT_MAX: "10000000", MAX_ENTRIES: "100", SRC_MAX: "10000000",
@@ -381,7 +418,7 @@ describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
     const mode = (f: string) => (statSync(join(T, "out", f)).mode & 0o777).toString(8);
     expect(mode("step-1.json")).toBe("644");
     expect(mode("persist.txt")).toBe("644");
-    expect(readFileSync(join(T, "out/meta"), "utf8")).toBe("COMMIT=main\nCACHE_KEY=default\nJOB_TIMEOUT=3600\nNSTEPS=1\nSTEP_TIMEOUT_1=1800\nSTEP_TOOL_1=sh\n");
+    expect(readFileSync(join(T, "out/meta"), "utf8")).toBe("COMMIT=main\nCACHE_KEY=default\nJOB_TIMEOUT=3600\nNSTEPS=1\nGPU=off\nSTEP_TIMEOUT_1=1800\nSTEP_TOOL_1=sh\n");
   });
 
   it("refuses a patch that is a link instead of a plain file", () => {
@@ -422,7 +459,7 @@ describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
     expect(status("old-job").detail).toContain("interrupted");
     expect(existsSync(join(old, "result.tar"))).toBe(false);
     expect(existsSync(join(old, "result.tar.partial"))).toBe(false);
-    expect(readFileSync(join(T, "stub/log"), "utf8")).toContain("stop krrender.slice");
+    expect(readFileSync(join(T, "stub/log"), "utf8")).toContain("stop m5jobs-krrender.slice");
   });
 
   it("removes queue entries it will not run, so the path unit does not keep restarting it", () => {
@@ -565,5 +602,798 @@ exec /usr/bin/find "$@"
     expect(() => spec({ commit: "main", steps: [{ argv: ["sh"] }] })).toThrow(/queue is full/);
     expect(() => sh("krutrok-render status ../etc")).toThrow(/usage/);
     expect(() => sh("krutrok-render cancel nosuchjob")).toThrow(/unknown job/);
+  });
+
+  // INFER-604 PR 3b: a job runs only under a slot of the M5 job queue (lease `krrender`).
+  const queueCalls = () => (existsSync(join(T, "stub/m5-job")) ? readFileSync(join(T, "stub/m5-job"), "utf8").trim().split("\n") : []);
+  const LEASE = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+
+  it("takes a job-queue lease before the first unit, runs every unit in the lease's slice and gives the lease back", () => {
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    const r = dispatch();
+    expect(r.status, r.stderr).toBe(0);
+    expect(status(id).state).toBe("done");
+    const calls = queueCalls();
+    expect(calls[0]).toBe("lease-enqueue krrender --mem 5");
+    expect(calls).toContain(`lease-status ${LEASE}`);
+    expect(calls.at(-1)).toBe(`lease-release ${LEASE}`);
+    const slices = readFileSync(join(T, "stub/slices"), "utf8").trim().split("\n");
+    expect(slices.length).toBeGreaterThan(0);
+    for (const l of slices) expect(l).toMatch(/ m5jobs-krrender\.slice$/);
+  });
+
+  it("refuses a job the queue will not take, without starting any unit", () => {
+    writeFileSync(join(T, "stub/lease-refuse"), "holder_not_running");
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    expect(dispatch().status).toBe(0);
+    expect(status(id)).toMatchObject({ state: "rejected", detail: expect.stringContaining("M5 job queue did not take the job (holder_not_running)") });
+    expect(units()).toEqual([]);
+  });
+
+  it("waits in the queue with the queue's reason, and gives the slot back when cancelled", async () => {
+    writeFileSync(join(T, "stub/lease-state"), "queued");
+    conf({ LEASE_WAIT: "60" });
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    const child = spawn("bash", [join(DIR, "dispatch.sh")], { env, stdio: "ignore" });
+    const done = new Promise<number | null>((ok) => child.on("exit", ok));
+    const t0 = Date.now();
+    while (!(existsSync(join(T, "state/jobs", id, "status.json")) && status(id).state === "waiting"
+        && status(id).detail.includes("M5 job queue"))) {
+      if (Date.now() - t0 > 20_000) throw new Error("job never waited in the queue");
+      await new Promise((ok) => setTimeout(ok, 100));
+    }
+    expect(status(id).detail).toBe("in the M5 job queue (no_free_slot)");
+    sh(`krutrok-render cancel ${id}`);
+    expect(await done).toBe(0);
+    expect(status(id).state).toBe("cancelled");
+    expect(units()).toEqual([]);
+    expect(queueCalls().at(-1)).toBe(`lease-release ${LEASE}`);
+  }, 30_000);
+
+  it("never takes the earlier job's lease from a lease_busy refusal", () => {
+    writeFileSync(join(T, "stub/lease-refuse"), "lease_busy");
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    expect(dispatch().status).toBe(0);
+    expect(status(id)).toMatchObject({ state: "rejected", detail: expect.stringContaining("(lease_busy)") });
+    expect(units()).toEqual([]);
+    expect(queueCalls().filter((c) => c.startsWith("lease-status"))).toEqual([]);
+    expect(readFileSync(join(T, "stub/log"), "utf8")).toContain("stop m5jobs-krrender.slice");
+  });
+
+  it("runs a submission that an interrupted earlier run had put back in the queue", () => {
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    mkdirSync(join(T, "state/jobs", id));
+    writeFileSync(join(T, "state/jobs", id, "status.json"), JSON.stringify({ id, state: "waiting", detail: "x" }));
+    writeFileSync(join(T, "state/jobs", id, ".requeued"), "");
+    expect(dispatch().status).toBe(0);
+    expect(status(id).state).toBe("done");
+  });
+
+  it("finishes a requeue that was interrupted before the spec was back, and then runs the job", () => {
+    const id = "20261218-010203-abcdef01";
+    const job = JSON.stringify({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    mkdirSync(join(T, "state/jobs", id));
+    writeFileSync(join(T, "state/jobs", id, "status.json"), JSON.stringify({ id, state: "waiting", detail: "x" }));
+    writeFileSync(join(T, "state/jobs", id, ".requeued"), "1797000000\n");
+    mkdirSync(join(T, "state/spool", id));
+    writeFileSync(join(T, "state/spool", id, "job.json"), job);
+    expect(dispatch().status).toBe(0);
+    expect(status(id).state).toBe("done");
+  });
+
+  it("stops before recovery when an interrupted requeue cannot be finished, keeping the spool", () => {
+    const id = "20261218-010203-abcdef02";
+    mkdirSync(join(T, "state/jobs", id));
+    writeFileSync(join(T, "state/jobs", id, "status.json"), JSON.stringify({ id, state: "waiting", detail: "x" }));
+    writeFileSync(join(T, "state/jobs", id, ".requeued"), "1797000000\n");
+    mkdirSync(join(T, "state/spool", id));
+    writeFileSync(join(T, "state/spool", id, "job.json"), "{}");
+    writeFileSync(join(T, "path/install"), "#!/bin/bash\nexit 1\n");  // staging fails (e.g. disk full)
+    expect(dispatch().status).toBe(1);
+    expect(readFileSync(join(T, "state/spool", id, "job.json"), "utf8")).toBe("{}");
+    expect(status(id).state).toBe("waiting");
+  });
+
+  it("rejects a job that found no slot within LEASE_WAIT and gives its place back", () => {
+    writeFileSync(join(T, "stub/lease-state"), "queued");
+    conf({ LEASE_WAIT: "0" });
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    expect(dispatch().status).toBe(0);
+    expect(status(id)).toMatchObject({ state: "rejected", detail: expect.stringContaining("no room for the job for 0 s") });
+    expect(units()).toEqual([]);
+    expect(queueCalls().at(-1)).toBe(`lease-release ${LEASE}`);
+  });
+
+  async function waitFor(id: string, pred: (s: ReturnType<typeof status>) => boolean, what: string): Promise<void> {
+    const t0 = Date.now();
+    while (!(existsSync(join(T, "state/jobs", id, "status.json")) && pred(status(id)))) {
+      if (Date.now() - t0 > 20_000) throw new Error(`timed out: ${what}`);
+      await new Promise((ok) => setTimeout(ok, 100));
+    }
+  }
+
+  it("waits for a queue that does not answer instead of rejecting the job, then runs it", async () => {
+    writeFileSync(join(T, "stub/lease-silent"), "");
+    conf({ LEASE_WAIT: "60" });
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    const child = spawn("bash", [join(DIR, "dispatch.sh")], { env, stdio: "ignore" });
+    const done = new Promise<number | null>((ok) => child.on("exit", ok));
+    await waitFor(id, (s) => s.state === "waiting" && s.detail === "the M5 job queue does not answer", "waiting on a silent queue");
+    rmSync(join(T, "stub/lease-silent"));
+    expect(await done).toBe(0);
+    expect(status(id).state).toBe("done");
+    expect(queueCalls().at(-1)).toBe(`lease-release ${LEASE}`);
+  }, 30_000);
+
+  it("puts a waiting job back in the queue, unchanged, when admission closes", async () => {
+    writeFileSync(join(T, "stub/lease-state"), "queued");
+    conf({ LEASE_WAIT: "60" });
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] }, "not a real patch\n");
+    const submitted = readFileSync(join(T, "state/incoming", `${id}.json`), "utf8");
+    const child = spawn("bash", [join(DIR, "dispatch.sh")], { env, stdio: "ignore" });
+    const done = new Promise<number | null>((ok) => child.on("exit", ok));
+    await waitFor(id, (s) => s.state === "waiting" && s.detail.includes("M5 job queue"), "waiting in the queue");
+    // A submitter plants a link where the spec goes back: it is replaced, never written through.
+    writeFileSync(join(T, "outside.txt"), "untouched\n");
+    symlinkSync(join(T, "outside.txt"), join(T, "state/incoming", `${id}.json`));
+    rmSync(join(T, "etc/verified"));
+    expect(await done).toBe(0);
+    expect(readFileSync(join(T, "outside.txt"), "utf8")).toBe("untouched\n");
+    expect(statSync(join(T, "state/incoming", `${id}.json`)).mode & 0o777).toBe(0o640);
+    expect(readFileSync(join(T, "state/incoming", `${id}.json`), "utf8")).toBe(submitted);
+    expect(readFileSync(join(T, "state/incoming", `${id}.patch`), "utf8")).toBe("not a real patch\n");
+    expect(existsSync(join(T, "state/jobs", id))).toBe(false);
+    expect(JSON.parse(sh(`krutrok-render status ${id}`)).state).toBe("queued");
+    expect(units()).toEqual([]);
+    expect(queueCalls().at(-1)).toBe(`lease-release ${LEASE}`);
+  }, 30_000);
+
+  it("rejects a job whose disk room is gone when its slot arrives, and gives the slot back", () => {
+    // Enough disk while it waits, too little once granted: the stub answers the first df call only.
+    writeFileSync(join(T, "path/m5-job.real"), readFileSync(join(T, "path/m5-job")));
+    chmodSync(join(T, "path/m5-job.real"), 0o755);
+    writeFileSync(join(T, "path/m5-job"), `#!/bin/bash
+[ "$1" != lease-status ] || echo 1 >"$STUB_STATE/df-free"
+exec "$(dirname "$0")/m5-job.real" "$@"
+`);
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    expect(dispatch().status).toBe(0);
+    expect(status(id)).toMatchObject({ state: "rejected", detail: expect.stringContaining("too little free disk when the job's turn came") });
+    expect(units()).toEqual([]);
+    expect(queueCalls().at(-1)).toBe(`lease-release ${LEASE}`);
+  });
+
+  it("runs the self-test's units in their own slice, outside the job queue", async () => {
+    // Only the slices matter here: the probes are stubbed (the real ones scan the host).
+    const lib = join(T, "lib");
+    mkdirSync(lib);
+    for (const f of ["job.py", "step.py"]) writeFileSync(join(lib, f), readFileSync(join(DIR, f)));
+    for (const f of ["sandbox.sh", "mirror.sh"]) {
+      writeFileSync(join(lib, f), "#!/bin/sh\necho probe-done\n");
+      chmodSync(join(lib, f), 0o755);
+    }
+    const server = createServer((socket) => socket.destroy());
+    await new Promise<void>((ok, fail) => { server.once("error", fail); server.listen(0, "127.0.0.1", ok); });
+    conf({ LIB: lib, PROBE_ADDRS: `'127.0.0.1:${(server.address() as AddressInfo).port}'` });
+    try {
+      await new Promise<void>((ok) => {
+        const c = spawn("bash", [join(DIR, "dispatch.sh"), "--self-test"], { env, stdio: "ignore", timeout: 60_000 });
+        c.on("close", () => ok());
+      });
+    } finally {
+      server.close();
+    }
+    const slices = readFileSync(join(T, "stub/slices"), "utf8").trim().split("\n");
+    expect(slices.map((l) => l.split(" ")[0])).toEqual(expect.arrayContaining([expect.stringMatching(/-probe$/), expect.stringMatching(/-mprobe$/)]));
+    for (const l of slices) expect(l).toMatch(/ krselftest\.slice$/);
+    expect(queueCalls()).toEqual([]);
+  }, 120_000);
+
+  // INFER-633: GPU rendering in the owner's art session window. gpu-guard.py reads a fake /proc,
+  // /sys and cgroup tree (PROC, SYS, CGROOT); the window is a marker file like the client writes.
+  describe("GPU in an art session window (INFER-633)", () => {
+    const PDEV = "0000:c5:00.0";
+    const BOOT = "0b5e6f1c-1111-4222-8333-944455566677";
+    const NODE = "/dev/dri/renderD128";
+    const gpuConf = (extra: Record<string, string> = {}) => conf({
+      GPU: "on", GPU_NODE: NODE, GPU_PDEV: PDEV, GPU_JOB_CGROUP: "/m5jobs.slice/m5jobs-krrender.slice",
+      GPU_WINDOW: join(T, "run/gpu-window"), GPU_LOG: join(T, "state/gpu-windows.log"), GPU_JOB_MAX: "300",
+      GPU_MIN_LEFT: "60", GPU_JOB_MAX_MIB: "8192", GPU_FOREIGN_MAX_MIB: "256", GPU_IDLE_MAX_MIB: "2048",
+      GPU_WINDOW_MAX_MIN: "60", GPU_WINDOWS_PER_DAY: "3", GPU_HOURS: "0-24", BOOT_ID: join(T, "boot_id"),
+      GPU_WINDOW_UID: String(process.getuid?.() ?? 0), GPU_LEASE_DIR: join(T, "gpu/lease"), GPU_LEASE_EXTRA_GIB: "8", GPU_GATE_ROOT: join(T, "gate"),
+      GPU_GATEWAY_HEALTH: "http://127.0.0.1:9/healthz", GPU_LOCK_FILE: join(T, "gpu/lock/gpu.flock"), ...extra,
+    });
+    // What the running gateway reports on /healthz (the guard reads this file instead in tests).
+    const fileId = (p: string) => { const st = statSync(p, { bigint: true }); return `${st.dev}:${st.ino}`; };
+    const writeHealth = (over: Record<string, unknown> = {}) => writeFileSync(join(T, "gpu/health.json"), JSON.stringify({
+      ok: true, gpuLease: { flock: 3, dirId: fileId(join(T, "gpu/lease")), flockId: fileId(join(T, "gpu/lock/gpu.flock")), writable: true, ...over },
+    }));
+    const openWindow = (minutes = 30) => {
+      mkdirSync(join(T, "run"), { recursive: true, mode: 0o755 });
+      chmodSync(join(T, "run"), 0o755);
+      writeFileSync(join(T, "run/gpu-window"), `until=${Math.floor(Date.now() / 1000) + minutes * 60}\nboot=${BOOT}\ntoken=${randomBytes(16).toString("hex")}\nopened=${Math.floor(Date.now() / 1000)}\n`);
+      chmodSync(join(T, "run/gpu-window"), 0o644);
+    };
+    const driverUsed = (mib: number) => writeFileSync(join(T, `gpu/sys/bus/pci/devices/${PDEV}/mem_info_gtt_used`), String(mib * 1048576));
+    const client = (pid: number, cgroup: string, id: number, gttKib: number) => {
+      const d = join(T, "gpu/proc", String(pid));
+      mkdirSync(join(d, "fd"), { recursive: true });
+      mkdirSync(join(d, "fdinfo"), { recursive: true });
+      symlinkSync(NODE, join(d, "fd/5"));
+      writeFileSync(join(d, "fdinfo/5"), `pos:\t0\nflags:\t02100002\ndrm-driver:\tamdgpu\ndrm-pdev:\t${PDEV}\ndrm-client-id:\t${id}\ndrm-memory-gtt:\t${gttKib} KiB\ndrm-memory-vram:\t0 KiB\n`);
+      writeFileSync(join(d, "cgroup"), `0::${cgroup}\n`);
+    };
+    beforeEach(() => {
+      for (const d of ["gpu/proc", `gpu/sys/bus/pci/devices/${PDEV}`, "gpu/cg", "gpu/lease", "gpu/lock"]) mkdirSync(join(T, d), { recursive: true });
+      writeFileSync(join(T, "gpu/lock/gpu.flock"), ""); // the kernel lock file install creates
+      writeHealth();
+      driverUsed(90);
+      writeFileSync(join(T, `gpu/sys/bus/pci/devices/${PDEV}/mem_info_vram_used`), "0");
+      writeFileSync(join(T, "boot_id"), `${BOOT}\n`);
+      Object.assign(env, { PROC: join(T, "gpu/proc"), SYS: join(T, "gpu/sys"), CGROOT: join(T, "gpu/cg"), POLL_MS: "50", GATEWAY_HEALTH_FILE: join(T, "gpu/health.json"), IMMUTABLE_CHECK: "off", LOCK_FILE: join(T, "gpu/lock/gpu.flock") });
+      gpuConf();
+    });
+    const gpuProps = (u: string[]) => u.filter((p) => p === `BindPaths=${NODE}` || p.startsWith("DeviceAllow=") || p.startsWith("SupplementaryGroups="));
+    const waitRunning = async (id: string) => {
+      const t0 = Date.now();
+      while (!(existsSync(join(T, "state/jobs", id, "status.json")) && status(id).state === "running" && existsSync(join(T, "stub", `pid.krutrok-render-${id}-s1`)))) {
+        if (Date.now() - t0 > 20_000) throw new Error("job never started");
+        await new Promise((ok) => setTimeout(ok, 100));
+      }
+      await new Promise((ok) => setTimeout(ok, 300)); // the guard takes its baseline
+    };
+
+    it("gives only the step units the render node, while a window is open and the GPU is free", () => {
+      openWindow();
+      const id = spec({ commit: head(), gpu: "prefer", steps: [{ argv: ["sh", "-c", "echo gpu=$KRUTROK_GPU"] }] });
+      const r = dispatch();
+      expect(r.status, r.stderr).toBe(0);
+      expect(status(id).state).toBe("done");
+      const all = units().filter((u) => u.includes("User=krutrok-job"));
+      expect(gpuProps(all.find((u) => u[0].endsWith("-s1"))!)).toEqual([`BindPaths=${NODE}`, `DeviceAllow=${NODE} rw`, "SupplementaryGroups=render"]);
+      for (const u of all.filter((x) => !x[0].endsWith("-s1"))) expect(gpuProps(u), u[0]).toEqual([]);
+      // Each GPU step starts with the GPU gate, inside its own unit, which then runs the step.
+      const s1 = all.find((u) => u[0].endsWith("-s1"))!;
+      expect(sh(`krutrok-render log ${id}`)).toContain("=== step 1 exited with 0 ==="); // the gate (stub-run) passed and ran the step
+      expect(s1).toEqual(expect.arrayContaining([`BindReadOnlyPaths=${join(T, "gpu/lock")}/gpu.flock:${join(T, "gate")}/gpu.flock`, `BindReadOnlyPaths=${join(T, "run")}:${join(T, "gate")}/window`]));
+      expect(s1.find((p) => p.startsWith("Environment=KRUTROK_GPU_GUARD_LOCK="))).toMatch(/\/gpu-stop\.lock$/);
+      expect(s1).toContain(`Environment=KRUTROK_GPU_FLOCK_ID=${fileId(join(T, "gpu/lock/gpu.flock"))}`);
+      for (const u of all.filter((x) => !x[0].endsWith("-s1"))) expect(u.join(" "), u[0]).not.toContain("KRUTROK_GPU_GUARD_LOCK");
+      // The GPU unit keeps the whole sandbox.
+      for (const p of ["PrivateDevices=yes", "DevicePolicy=closed", "PrivateNetwork=yes", "IPAddressDeny=any", "NoNewPrivileges=yes"]) {
+        expect(all.find((u) => u[0].endsWith("-s1"))).toContain(p);
+      }
+      expect(sh(`krutrok-render log ${id}`)).toMatch(/=== GPU: on until \d\d:\d\d \(art session window\), at most 300 s ===/);
+    });
+
+    it("runs a prefer job on the CPU when no window is open, and when GPU is off", () => {
+      const a = spec({ commit: head(), gpu: "prefer", steps: [{ argv: ["sh", "-c", "true"] }] });
+      expect(dispatch().status).toBe(0);
+      expect(status(a).state).toBe("done");
+      expect(sh(`krutrok-render log ${a}`)).toContain("=== GPU: not used (no art session window is open); the steps run on the CPU ===");
+      conf(); // a configuration from before INFER-633: no GPU settings at all
+      openWindow();
+      const b = spec({ commit: head(), gpu: "prefer", steps: [{ argv: ["sh", "-c", "true"] }] });
+      expect(dispatch().status).toBe(0);
+      expect(sh(`krutrok-render log ${b}`)).toContain("GPU: not used (GPU rendering is not enabled on this host)");
+      expect(units().flatMap(gpuProps)).toEqual([]);
+    });
+
+    it("never gives the GPU for a window of another boot, a foreign-owned or writable marker, or one ending now", () => {
+      openWindow();
+      writeFileSync(join(T, "run/gpu-window"), `until=${Math.floor(Date.now() / 1000) + 1800}\nboot=00000000-0000-4000-8000-000000000000\ntoken=${"a".repeat(32)}\n`);
+      const a = spec({ commit: head(), gpu: "prefer", steps: [{ argv: ["sh", "-c", "true"] }] });
+      expect(dispatch().status).toBe(0);
+      expect(sh(`krutrok-render log ${a}`)).toContain("no art session window is open");
+      openWindow();
+      chmodSync(join(T, "run/gpu-window"), 0o666);
+      const b = spec({ commit: head(), gpu: "prefer", steps: [{ argv: ["sh", "-c", "true"] }] });
+      expect(dispatch().status).toBe(0);
+      expect(sh(`krutrok-render log ${b}`)).toContain("no art session window is open");
+      openWindow(0.5);
+      const c = spec({ commit: head(), gpu: "prefer", steps: [{ argv: ["sh", "-c", "true"] }] });
+      expect(dispatch().status).toBe(0);
+      expect(sh(`krutrok-render log ${c}`)).toContain("the art session window is about to end");
+      // A marker without its unique token (as written before round 2) is no window either.
+      openWindow();
+      writeFileSync(join(T, "run/gpu-window"), readFileSync(join(T, "run/gpu-window"), "utf8").replace(/^token=.*\n/m, ""));
+      const d = spec({ commit: head(), gpu: "prefer", steps: [{ argv: ["sh", "-c", "true"] }] });
+      expect(dispatch().status).toBe(0);
+      expect(sh(`krutrok-render log ${d}`)).toContain("no art session window is open");
+      expect(units().flatMap(gpuProps)).toEqual([]);
+    }, 60_000);
+
+    it("rejects a require job while production holds the GPU, without running a step", () => {
+      openWindow();
+      client(900, "/system.slice/llama-swap.service", 7, 70 * 1048576);
+      driverUsed(72_000);
+      const id = spec({ commit: head(), gpu: "require", steps: [{ argv: ["sh", "-c", "echo SHOULD-NOT-RUN"] }] });
+      expect(dispatch().status).toBe(0);
+      expect(status(id)).toMatchObject({ state: "rejected", detail: "the job requires the GPU, but the GPU is in use by production" });
+      expect(units().map((u) => u[0])).not.toContain(`krutrok-render-${id}-s1`);
+      expect(sh(`krutrok-render log ${id}`)).not.toContain("SHOULD-NOT-RUN");
+    });
+
+    it("stops a GPU job at once when production starts using the GPU", async () => {
+      openWindow();
+      const id = spec({ commit: head(), gpu: "require", steps: [{ argv: ["sh", "-c", "echo started; exec sleep 30"] }] });
+      const child = spawn("bash", [join(DIR, "dispatch.sh")], { env, stdio: "ignore" });
+      const done = new Promise<number | null>((ok) => child.on("exit", ok));
+      await waitRunning(id);
+      driverUsed(30_000); // a model loads
+      expect(await done).toBe(0);
+      expect(status(id)).toMatchObject({ state: "failed", detail: "stopped: production needs the GPU" });
+      expect(readFileSync(join(T, "stub/log"), "utf8")).toContain(`kill --signal=SIGKILL krutrok-render-${id}-s*.service`);
+      expect(existsSync(join(T, "state/jobs", id, "result.tar"))).toBe(false);
+    }, 30_000);
+
+    it("stops a GPU job when the owner closes the window", async () => {
+      openWindow();
+      const id = spec({ commit: head(), gpu: "require", steps: [{ argv: ["sh", "-c", "exec sleep 30"] }] });
+      const child = spawn("bash", [join(DIR, "dispatch.sh")], { env, stdio: "ignore" });
+      const done = new Promise<number | null>((ok) => child.on("exit", ok));
+      await waitRunning(id);
+      rmSync(join(T, "run/gpu-window"));
+      expect(await done).toBe(0);
+      expect(status(id)).toMatchObject({ state: "failed", detail: "stopped: the art session window was closed" });
+    }, 30_000);
+
+    it("never gives the GPU while the gateway's GPU lease is held or awaited", () => {
+      openWindow();
+      mkdirSync(join(T, "gpu/lease/.holder"));
+      const a = spec({ commit: head(), gpu: "require", steps: [{ argv: ["sh", "-c", "true"] }] });
+      expect(dispatch().status).toBe(0);
+      expect(status(a)).toMatchObject({ state: "rejected", detail: "the job requires the GPU, but the GPU is in use by production" });
+      rmSync(join(T, "gpu/lease/.holder"), { recursive: true });
+      writeFileSync(join(T, "gpu/lease/0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b.json"), "{}");
+      const b = spec({ commit: head(), gpu: "prefer", steps: [{ argv: ["sh", "-c", "true"] }] });
+      expect(dispatch().status).toBe(0);
+      expect(sh(`krutrok-render log ${b}`)).toContain("GPU: not used (the GPU is in use by production)");
+      expect(units().flatMap(gpuProps)).toEqual([]);
+    });
+
+    it("gives no GPU while a lease holder has the kernel lock, and keeps its own share until the job's units are gone", async () => {
+      openWindow();
+      const lk = join(T, "gpu/lock/gpu.flock");
+      const holder = spawn("flock", ["-x", lk, "-c", "echo held; exec cat >/dev/null"], { stdio: ["pipe", "pipe", "ignore"] });
+      await new Promise<void>((ok) => holder.stdout!.once("data", () => ok()));
+      const a = spec({ commit: head(), gpu: "require", steps: [{ argv: ["sh", "-c", "true"] }] });
+      expect(dispatch().status).toBe(0);
+      expect(status(a)).toMatchObject({ state: "rejected", detail: "the job requires the GPU, but the GPU is in use by production" });
+      await new Promise<void>((ok) => { holder.once("close", () => ok()); holder.stdin!.end(); });
+      const b = spec({ commit: head(), gpu: "require", steps: [{ argv: ["sh", "-c", "exec sleep 30"] }] });
+      const child = spawn("bash", [join(DIR, "dispatch.sh")], { env, stdio: "ignore" });
+      const done = new Promise<number | null>((ok) => child.on("exit", ok));
+      await waitRunning(b);
+      expect(spawnSync("flock", ["-x", "-n", lk, "true"]).status).toBe(1); // dispatcher, guard and step hold it
+      sh("krutrok-render cancel " + b);
+      expect(await done).toBe(0);
+      // All shares go with the job: gpu_end waits for the fence to let go before anything else runs.
+      expect(spawnSync("flock", ["-x", "-n", lk, "true"]).status).toBe(0);
+      // The fence is its own unit, out of reach of the patterns that stop the job's units.
+      const names = units().map((u) => u[0]);
+      expect(names).toContain(`krutrok-gpufence-${b}`);
+      expect(names.filter((n) => n.startsWith(`krutrok-render-${b}-`)).some((n) => n.includes("fence"))).toBe(false);
+    }, 30_000);
+
+    it("stops a GPU job when its window is closed and another one opened before the next poll", async () => {
+      openWindow();
+      const id = spec({ commit: head(), gpu: "require", steps: [{ argv: ["sh", "-c", "exec sleep 30"] }] });
+      const child = spawn("bash", [join(DIR, "dispatch.sh")], { env, stdio: "ignore" });
+      const done = new Promise<number | null>((ok) => child.on("exit", ok));
+      await waitRunning(id);
+      openWindow(40); // a new marker replaces the old one at once
+      expect(await done).toBe(0);
+      expect(status(id)).toMatchObject({ state: "failed", detail: "stopped: the art session window was closed" });
+    }, 30_000);
+
+    const m5jobCalls = () => (existsSync(join(T, "stub/m5-job")) ? readFileSync(join(T, "stub/m5-job"), "utf8").trim().split("\n") : []);
+
+    it("reserves the job's GPU memory in its M5 job queue slot, and only for GPU jobs", () => {
+      openWindow();
+      spec({ commit: head(), gpu: "prefer", steps: [{ argv: ["sh", "-c", "true"] }] });
+      expect(dispatch().status).toBe(0);
+      expect(m5jobCalls()).toContain("lease-enqueue krrender --mem 13"); // LEASE_GIB 5 + 8 GiB GPU budget
+      rmSync(join(T, "stub/m5-job"), { force: true });
+      spec({ commit: head(), steps: [{ argv: ["sh", "-c", "true"] }] });
+      expect(dispatch().status).toBe(0);
+      expect(m5jobCalls()).toContain("lease-enqueue krrender --mem 5");
+    });
+
+    it("runs the GPU probe only on request, inside the dispatcher service's queue slot, and reports its result", () => {
+      const lib = join(T, "lib");
+      mkdirSync(lib);
+      for (const f of ["job.py", "step.py", "gpu-guard.py", "gpu-gate.py"]) writeFileSync(join(lib, f), readFileSync(join(DIR, f)));
+      writeFileSync(join(lib, "sandbox.sh"), "#!/bin/sh\necho 'GPU Using Device #0: AMD Radeon 8060S (RADV GFX1151)'\necho probe-done\n");
+      chmodSync(join(lib, "sandbox.sh"), 0o755);
+      gpuConf({ GPU: "probe", LIB: lib });
+      openWindow();
+      expect(dispatch().status).toBe(0);
+      expect(existsSync(join(T, "state/gpu-probe.result"))).toBe(false); // no request, no probe
+      writeFileSync(join(T, "state/gpu-probe.request"), "");
+      expect(dispatch().status).toBe(0);
+      expect(existsSync(join(T, "state/gpu-probe.request"))).toBe(false);
+      const result = readFileSync(join(T, "state/gpu-probe.result"), "utf8");
+      expect(result).toContain("probe-done");
+      expect(result.trim().split("\n").at(-1)).toBe("rc=0");
+      expect(m5jobCalls()).toContain("lease-enqueue krrender --mem 13");
+      const probe = units().find((u) => /^krutrok-render-gpuprobe-\d+-s1$/.test(u[0]));
+      expect(gpuProps(probe!)).toEqual([`BindPaths=${NODE}`, `DeviceAllow=${NODE} rw`, "SupplementaryGroups=render"]);
+      expect(readdirSync(join(T, "gpu/lease"))).toEqual([]); // the guard writes nothing there
+      // Without a window the probe is inconclusive, never a pass.
+      rmSync(join(T, "run/gpu-window"));
+      writeFileSync(join(T, "state/gpu-probe.request"), "");
+      expect(dispatch().status).toBe(0);
+      expect(readFileSync(join(T, "state/gpu-probe.result"), "utf8").trim().split("\n").at(-1)).toBe("rc=1");
+      // The right output from a unit that then fails is no pass either.
+      openWindow();
+      writeFileSync(join(lib, "sandbox.sh"), "#!/bin/sh\necho 'GPU Using Device #0: AMD Radeon 8060S (RADV GFX1151)'\necho probe-done\nexit 1\n");
+      writeFileSync(join(T, "state/gpu-probe.request"), "");
+      expect(dispatch().status).toBe(0);
+      expect(readFileSync(join(T, "state/gpu-probe.result"), "utf8").trim().split("\n").at(-1)).toBe("rc=1");
+    }, 90_000);
+
+    it("starts no further GPU step once the window that admitted the job is gone", () => {
+      openWindow();
+      const win = join(T, "run/gpu-window");
+      const id = spec({ commit: head(), gpu: "require", steps: [{ argv: ["sh", "-c", `rm -f ${win}`] }, { argv: ["sh", "-c", "echo SECOND-STEP"] }] });
+      expect(dispatch().status).toBe(0);
+      expect(status(id)).toMatchObject({ state: "failed", detail: "stopped: the art session window was closed" });
+      expect(units().map((u) => u[0])).not.toContain(`krutrok-render-${id}-s2`);
+      expect(sh(`krutrok-render log ${id}`)).not.toContain("SECOND-STEP");
+      expect(readdirSync(join(T, "gpu/lease"))).toEqual([]);
+    }, 30_000);
+
+    it("refuses an unknown gpu value", () => {
+      const id = spec({ commit: head(), gpu: "maybe", steps: [{ argv: ["sh", "-c", "true"] }] });
+      expect(dispatch().status).toBe(0);
+      expect(status(id)).toMatchObject({ state: "rejected", detail: "gpu must be off, prefer or require" });
+    });
+
+    it.skipIf(process.getuid?.() !== 0)("lets only root open a bounded window, one at a time and a few a day", () => {
+      gpuConf({ GPU_WINDOW_UID: "0" });
+      const out = sh("krutrok-render gpu-window open 30");
+      expect(out).toMatch(/^art session window open until \d\d:\d\d\nGPU: free: /);
+      const w = readFileSync(join(T, "run/gpu-window"), "utf8");
+      const until = Number(/^until=(\d+)$/m.exec(w)?.[1]);
+      // 30 minutes, clamped at local midnight (GPU_HOURS 0-24) when the test runs late at night.
+      const midnight = new Date(); midnight.setHours(24, 0, 0, 0);
+      expect(Math.abs(until - Math.min(Date.now() / 1000 + 1800, midnight.getTime() / 1000))).toBeLessThan(5);
+      expect(w).toContain(`boot=${BOOT}`);
+      expect((statSync(join(T, "run/gpu-window")).mode & 0o777).toString(8)).toBe("644");
+      expect(sh("krutrok-render gpu-window status")).toMatch(/^art session window open until/);
+      expect(() => sh("krutrok-render gpu-window open 10")).toThrow(/already open/);
+      expect(() => sh("krutrok-render gpu-window open 61")).toThrow(/1 to 60/);
+      sh("krutrok-render gpu-window close");
+      expect(existsSync(join(T, "run/gpu-window"))).toBe(false);
+      sh("krutrok-render gpu-window open 5 && krutrok-render gpu-window close && krutrok-render gpu-window open 5 && krutrok-render gpu-window close");
+      expect(() => sh("krutrok-render gpu-window open 5")).toThrow(/3 windows were opened today/);
+      conf();
+      expect(() => sh("krutrok-render gpu-window status")).toThrow(/GPU rendering is off/);
+    });
+
+    describe("gpu-guard.py", () => {
+      // `watch` runs the way the dispatcher runs it: in the background, and sent SIGTERM (gpu_end)
+      // once its stop file is there.
+      const guard = (args: string[], extra: Record<string, string> = {}, pre = "") => spawnSync("bash", ["-c", args[0] !== "watch"
+        ? `exec python3 -I "$G" "$@"`
+        : `${pre}
+python3 -I "$G" "$@" & g=$!
+while kill -0 $g 2>/dev/null && [ ! -s "$3" ]; do sleep 0.05; done
+sleep 0.3
+kill -TERM $g 2>/dev/null; wait $g`, "guard", ...args], {
+        env: { ...env, G: join(DIR, "gpu-guard.py"), JOB_SLICE: "/m5jobs.slice/m5jobs-krrender.slice", LEASE_DIR: join(T, "gpu/lease"), DRAIN_S: "1", ...extra }, encoding: "utf8", timeout: 20_000,
+      });
+      const JOB_CG = "/m5jobs.slice/m5jobs-krrender.slice/krutrok-render-x-s1.service";
+      const jobClient = (pid: number, id: number, gttKib: number) => {
+        client(pid, JOB_CG, id, gttKib);
+        mkdirSync(join(T, "gpu/cg", JOB_CG), { recursive: true });
+        writeFileSync(join(T, "gpu/cg", JOB_CG, "cgroup.procs"), `${pid}\n`);
+        writeFileSync(join(T, "gpu/cg/m5jobs.slice/m5jobs-krrender.slice/cgroup.events"), "populated 1\nfrozen 0\n");
+      };
+      const stopFile = () => join(T, "gpu-stop");
+      const until = () => String(Math.floor(Date.now() / 1000) + 600);
+
+      it("finds the GPU free with no other client, and busy (sizes only) when production holds it", () => {
+        expect(guard(["free", PDEV]).status).toBe(0);
+        client(900, "/system.slice/llama-swap.service", 7, 70 * 1048576);
+        const r = guard(["free", PDEV]);
+        expect(r.status).toBe(1);
+        expect(r.stdout).toMatch(/^busy: 1 other GPU client\(s\) hold 71680 MiB/);
+        expect(r.stdout).not.toMatch(/llama/);
+      });
+
+      it("counts the largest of drm-total, drm-resident and drm-memory per region, and ignores other fds", () => {
+        const d = join(T, "gpu/proc/901");
+        mkdirSync(join(d, "fdinfo"), { recursive: true });
+        mkdirSync(join(d, "fd"), { recursive: true });
+        symlinkSync(NODE, join(d, "fd/3"));
+        writeFileSync(join(d, "fdinfo/3"), `drm-driver:\tamdgpu\ndrm-pdev:\t${PDEV}\ndrm-client-id:\t9\ndrm-total-gtt:\t200 MiB\ndrm-resident-gtt:\t100 MiB\ndrm-total-vram:\t100 MiB\n`);
+        symlinkSync("/dev/dri/renderD129", join(d, "fd/4"));
+        writeFileSync(join(d, "fdinfo/4"), `drm-driver:\ti915\ndrm-client-id:\t1\ndrm-total-system0:\t50 GiB\n`);
+        symlinkSync("/tmp/x", join(d, "fd/6"));
+        writeFileSync(join(d, "fdinfo/6"), `drm-driver:\tamdgpu\ndrm-pdev:\t${PDEV}\ndrm-client-id:\t10\ndrm-total-gtt:\t50 GiB\n`);
+        writeFileSync(join(d, "cgroup"), "0::/user.slice\n");
+        expect(guard(["free", PDEV]).stdout).toMatch(/^busy: 1 other GPU client\(s\) hold 300 MiB/);
+        // The job slice's own clients are not "other" clients.
+        rmSync(d, { recursive: true });
+        jobClient(902, 11, 1024 * 1024);
+        expect(guard(["free", PDEV]).status).toBe(0);
+      });
+
+      it("is busy when the driver counts more than the idle ceiling, and unknown when it cannot read it", () => {
+        driverUsed(4096);
+        expect(guard(["free", PDEV]).status).toBe(1);
+        rmSync(join(T, `gpu/sys/bus/pci/devices/${PDEV}/mem_info_gtt_used`));
+        expect(guard(["free", PDEV]).status).toBe(2);
+      });
+
+      it("kills the job's step units when the job holds more GPU memory than allowed", () => {
+        jobClient(903, 12, 9 * 1048576);
+        driverUsed(9300);
+        const r = guard(["watch", PDEV, stopFile(), until(), "krutrok-render-x-s*.service"]);
+        expect(r.status).toBe(3);
+        expect(readFileSync(stopFile(), "utf8")).toBe("stopped: the job used more than 8192 MiB of GPU memory\n");
+        expect(readFileSync(join(T, "stub/log"), "utf8")).toContain("kill --signal=SIGKILL krutrok-render-x-s*.service");
+      });
+
+      it("stops the job when a new client opens the GPU, even before it allocates", () => {
+        jobClient(904, 13, 1024);
+        const p = spawn("python3", ["-I", join(DIR, "gpu-guard.py"), "watch", PDEV, stopFile(), until(), "krutrok-render-x-s*.service"],
+          { env: { ...env, JOB_SLICE: "/m5jobs.slice/m5jobs-krrender.slice", LEASE_DIR: join(T, "gpu/lease"), DRAIN_S: "1" }, stdio: "ignore" });
+        return new Promise<void>((ok, fail) => {
+          setTimeout(() => client(905, "/system.slice/llama-swap.service", 14, 0), 500);
+          const term = setInterval(() => { if (existsSync(stopFile())) { clearInterval(term); setTimeout(() => p.kill("SIGTERM"), 200); } }, 50);
+          const t = setTimeout(() => { p.kill(); fail(new Error("the guard did not stop the job")); }, 10_000);
+          p.on("exit", (code) => {
+            clearTimeout(t);
+            try {
+              expect(code).toBe(3);
+              expect(readFileSync(stopFile(), "utf8")).toBe("stopped: production needs the GPU\n");
+              ok();
+            } catch (e) { fail(e); }
+          });
+        });
+      }, 15_000);
+
+      it("stops the job at the window's end and fails closed when it cannot read the GPU", () => {
+        const past = String(Math.floor(Date.now() / 1000) - 1);
+        expect(guard(["watch", PDEV, stopFile(), past, "krutrok-render-x-s*.service"]).status).toBe(3);
+        expect(readFileSync(stopFile(), "utf8")).toBe("stopped: the art session window ended\n");
+        rmSync(join(T, `gpu/sys/bus/pci/devices/${PDEV}/mem_info_vram_used`));
+        expect(guard(["watch", PDEV, stopFile(), until(), "krutrok-render-x-s*.service"]).status).toBe(3);
+        expect(readFileSync(stopFile(), "utf8")).toMatch(/^stopped: the GPU guard could not check the GPU/);
+      });
+
+      it("stops at once when production took the GPU between the dispatcher's check and its own start", () => {
+        client(906, "/system.slice/llama-swap.service", 15, 70 * 1048576);
+        const r = guard(["watch", PDEV, stopFile(), until(), "krutrok-render-x-s*.service"]);
+        expect(r.status).toBe(3);
+        expect(readFileSync(stopFile(), "utf8")).toBe("stopped: production needs the GPU\n");
+      });
+
+      it("is busy while the GPU lease is held, unknown without a lease directory, and stops a job when a waiter arrives", () => {
+        mkdirSync(join(T, "gpu/lease/.holder"));
+        expect(guard(["free", PDEV]).stdout).toBe("busy: the GPU lease is held\n");
+        expect(guard(["free", PDEV], { LEASE_DIR: join(T, "nope") }).status).toBe(2);
+        rmSync(join(T, "gpu/lease/.holder"), { recursive: true });
+        const p = guard(["watch", PDEV, stopFile(), until(), "krutrok-render-x-s*.service"], {}, `(sleep 0.5; echo '{}' >"$LEASE_DIR/x.json") &`);
+        expect(p.status).toBe(3);
+        expect(existsSync(stopFile() + ".ready")).toBe(true);
+        expect(readFileSync(stopFile(), "utf8")).toBe("stopped: production needs the GPU\n");
+        // The guard never writes into the lease directory: only the waiter's ticket is there.
+        expect(readdirSync(join(T, "gpu/lease")).sort()).toEqual(["x.json"]);
+      });
+
+      it("does not take a job's own allocation between two reads for production", () => {
+        // Driver growth that the job's clients explain on the next sample is never production.
+        jobClient(907, 16, 512 * 1024);
+        driverUsed(90 + 512);
+        const p = spawnSync("bash", ["-c", `exec timeout 1.5 python3 -I ${join(DIR, "gpu-guard.py")} watch ${PDEV} ${stopFile()} ${until()} 'krutrok-render-x-s*.service'`],
+          { env: { ...env, JOB_SLICE: "/m5jobs.slice/m5jobs-krrender.slice", LEASE_DIR: join(T, "gpu/lease"), DRAIN_S: "1" }, encoding: "utf8", timeout: 10_000 });
+        expect(p.status).toBe(124); // still watching when timeout ends it
+        expect(existsSync(stopFile())).toBe(false);
+      });
+
+      it("holds its liveness lock for its whole life, readable by the gate", async () => {
+        const p = spawn("bash", ["-c", 'umask 027; exec python3 -I "$0" "$@"', join(DIR, "gpu-guard.py"), "watch", PDEV, stopFile(), until(), "krutrok-render-x-s*.service"],
+          { env: { ...env, JOB_SLICE: "/m5jobs.slice/m5jobs-krrender.slice", LEASE_DIR: join(T, "gpu/lease"), DRAIN_S: "1" }, stdio: "ignore" });
+        const exited = new Promise<number | null>((ok) => p.on("exit", ok));
+        const t0 = Date.now();
+        while (!existsSync(stopFile() + ".ready")) {
+          if (Date.now() - t0 > 10_000) throw new Error("the guard never got ready");
+          await new Promise((ok) => setTimeout(ok, 50));
+        }
+        expect(statSync(stopFile() + ".lock").mode & 0o777).toBe(0o644);
+        expect(spawnSync("flock", ["-s", "-n", stopFile() + ".lock", "true"]).status).toBe(1); // held: alive
+        // It names the lock file the gateway confirmed, and holds its own share of that lock.
+        expect(readFileSync(stopFile() + ".ready", "utf8")).toBe(`ready ${fileId(join(T, "gpu/lock/gpu.flock"))}\n`);
+        expect(spawnSync("flock", ["-x", "-n", join(T, "gpu/lock/gpu.flock"), "true"]).status).toBe(1);
+        p.kill("SIGTERM");
+        expect(await exited).toBe(0);
+        expect(spawnSync("flock", ["-s", "-n", stopFile() + ".lock", "true"]).status).toBe(0); // gone
+        expect(spawnSync("flock", ["-x", "-n", join(T, "gpu/lock/gpu.flock"), "true"]).status).toBe(0);
+        expect(readdirSync(join(T, "gpu/lease"))).toEqual([]); // nothing written into the lease directory
+      }, 20_000);
+
+      it("keeps its share of the kernel lock until no process of the job is left, even after it was told to end", async () => {
+        jobClient(906, 15, 1024); // a step process that dropped its own lock but still runs
+        const p = spawn("python3", ["-I", join(DIR, "gpu-guard.py"), "watch", PDEV, stopFile(), until(), "krutrok-render-x-s*.service"],
+          { env: { ...env, JOB_SLICE: "/m5jobs.slice/m5jobs-krrender.slice", LEASE_DIR: join(T, "gpu/lease"), DRAIN_S: "1", SYSTEMCTL: join(T, "no-such-systemctl") }, stdio: "ignore" });
+        const exited = new Promise<number | null>((ok) => p.on("exit", ok));
+        const t0 = Date.now();
+        while (!existsSync(stopFile() + ".ready")) {
+          if (Date.now() - t0 > 10_000) throw new Error("the guard never got ready");
+          await new Promise((ok) => setTimeout(ok, 50));
+        }
+        p.kill("SIGTERM");
+        await new Promise((ok) => setTimeout(ok, 2500)); // longer than DRAIN_S: the slice is still not empty
+        expect(p.exitCode).toBe(null);
+        expect(spawnSync("flock", ["-x", "-n", join(T, "gpu/lock/gpu.flock"), "true"]).status).toBe(1); // production still waits
+        rmSync(join(T, "gpu/cg/m5jobs.slice/m5jobs-krrender.slice/krutrok-render-x-s1.service/cgroup.procs")); // the process is gone
+        await new Promise((ok) => setTimeout(ok, 1500));
+        expect(p.exitCode).toBe(null); // the slice's own events still say populated: no proof yet
+        writeFileSync(join(T, "gpu/cg/m5jobs.slice/m5jobs-krrender.slice/cgroup.events"), "populated 0\nfrozen 0\n");
+        expect(await exited).toBe(0);
+        expect(spawnSync("flock", ["-x", "-n", join(T, "gpu/lock/gpu.flock"), "true"]).status).toBe(0);
+      }, 20_000);
+
+      it("fence: keeps a share of the lock outside the dispatcher until the slice is proven empty and the dispatcher is done or gone", async () => {
+        const lk = join(T, "gpu/lock/gpu.flock");
+        const ready = join(T, "fence.ready"), done = join(T, "fence.done");
+        const fence = (state: string) => {
+          const p = spawn("python3", ["-I", join(DIR, "gpu-guard.py"), "fence", ready, done, "krutrok-render-dispatch.service"],
+            { env: { ...env, JOB_SLICE: "/m5jobs.slice/m5jobs-krrender.slice", STUB_UNIT_STATE: state }, stdio: "ignore" });
+          return { p, exited: new Promise<number | null>((ok) => p.on("exit", ok)) };
+        };
+        const waitReady = async () => {
+          const t0 = Date.now();
+          while (!existsSync(ready)) {
+            if (Date.now() - t0 > 10_000) throw new Error("the fence never got ready");
+            await new Promise((ok) => setTimeout(ok, 50));
+          }
+        };
+        const held = () => spawnSync("flock", ["-x", "-n", lk, "true"]).status === 1;
+        jobClient(907, 16, 1024); // the slice is populated
+        const a = fence("active");
+        await waitReady();
+        expect(held()).toBe(true);
+        a.p.kill("SIGTERM"); // ignored: stopping it early would drop the fence
+        writeFileSync(done, "");
+        await new Promise((ok) => setTimeout(ok, 1200));
+        expect(held()).toBe(true); // done, but the slice is still populated
+        writeFileSync(join(T, "gpu/cg/m5jobs.slice/m5jobs-krrender.slice/cgroup.events"), "populated 0\n");
+        expect(await a.exited).toBe(0);
+        expect(held()).toBe(false);
+        expect(existsSync(ready)).toBe(false); // it says it has let go
+        // The dispatcher service ended without gpu_end: an empty slice and an inactive unit suffice.
+        rmSync(done);
+        const b = fence("inactive");
+        expect(await b.exited).toBe(0); // took its share, then let go at once
+        // A lease holder has the lock: no fence.
+        const holder = spawn("flock", ["-x", lk, "-c", "echo held; exec cat >/dev/null"], { stdio: ["pipe", "pipe", "ignore"] });
+        await new Promise<void>((ok) => holder.stdout!.once("data", () => ok()));
+        expect(await fence("active").exited).toBe(1);
+        expect(existsSync(ready)).toBe(false);
+        await new Promise<void>((ok) => { holder.once("close", () => ok()); holder.stdin!.end(); });
+      }, 30_000);
+
+      it("needs positive proof that the slice is empty: an unreadable or missing cgroup.events is not", async () => {
+        jobClient(908, 17, 1024);
+        rmSync(join(T, "gpu/cg/m5jobs.slice/m5jobs-krrender.slice/cgroup.events"));
+        const ready = join(T, "fence.ready"), done = join(T, "fence.done");
+        writeFileSync(done, "");
+        const p = spawn("python3", ["-I", join(DIR, "gpu-guard.py"), "fence", ready, done, "krutrok-render-dispatch.service"],
+          { env: { ...env, JOB_SLICE: "/m5jobs.slice/m5jobs-krrender.slice", STUB_UNIT_STATE: "inactive" }, stdio: "ignore" });
+        const exited = new Promise<number | null>((ok) => p.on("exit", ok));
+        await new Promise((ok) => setTimeout(ok, 1500));
+        expect(p.exitCode).toBe(null); // the slice exists but says nothing: keep the fence
+        rmSync(join(T, "gpu/cg/m5jobs.slice"), { recursive: true }); // the slice is gone
+        expect(await exited).toBe(0);
+      }, 20_000);
+
+      it("trusts only a gateway that reports taking the kernel lock on this very file", () => {
+        expect(guard(["free", PDEV]).status).toBe(0);
+        for (const [over, why] of [
+          [{ flock: 2 }, /does not take the GPU kernel lock/],
+          [{ dirId: "1:2" }, /another GPU lease directory/],
+          [{ writable: false }, /another GPU lease directory/],
+          [{ flockId: null }, /another GPU lock file/],
+        ] as const) {
+          writeHealth(over);
+          const r = guard(["free", PDEV]);
+          expect(r.status, JSON.stringify(over)).toBe(2);
+          expect(r.stdout).toMatch(why);
+        }
+        writeHealth();
+        expect(guard(["free", PDEV], { GATEWAY_HEALTH_FILE: "", GATEWAY_HEALTH: "" }).stdout).toMatch(/no gateway health endpoint/);
+        expect(guard(["free", PDEV], { GATEWAY_HEALTH_FILE: "", GATEWAY_HEALTH: "http://127.0.0.1:1/healthz" }).status).toBe(2); // unreachable
+        // A watch whose gateway is gone stops before it is ready.
+        writeHealth({ flock: 2 });
+        const w = guard(["watch", PDEV, stopFile(), until(), "krutrok-render-x-s*.service"]);
+        expect(w.status).toBe(3);
+        expect(existsSync(stopFile() + ".ready")).toBe(false);
+      }, 20_000);
+
+      it("refuses a lock file that is not immutable", () => {
+        const r = guard(["free", PDEV], { IMMUTABLE_CHECK: "on" }); // the test file system has no +i flag set
+        expect(r.status).toBe(2);
+        expect(r.stdout).toMatch(/not immutable/);
+      }, 20_000);
+
+      it("stops the job when the lock file is replaced while it runs", () => {
+        const lk = join(T, "gpu/lock/gpu.flock");
+        const p = guard(["watch", PDEV, stopFile(), until(), "krutrok-render-x-s*.service"], {},
+          `(sleep 0.5; mv "$LOCK_FILE" "$LOCK_FILE.old"; : >"$LOCK_FILE") &`);
+        expect(p.status).toBe(3);
+        expect(readFileSync(stopFile(), "utf8")).toBe("stopped: the GPU lock file changed\n");
+        expect(existsSync(lk)).toBe(true);
+      }, 20_000);
+
+      it("the GPU gate runs the step only with the shared kernel lock, a live guard, the admitting window and no stop", async () => {
+        const gate = join(T, "gate");
+        mkdirSync(join(gate, "window"), { recursive: true });
+        writeFileSync(join(gate, "gpu.flock"), "");
+        const token = "ab".repeat(16);
+        const until = Math.floor(Date.now() / 1000) + 600;
+        const guardLock = join(T, "guard.lock");
+        writeFileSync(guardLock, "");
+        const win = (u = until, t = token) => writeFileSync(join(gate, "window/gpu-window"), `until=${u}\nboot=x\ntoken=${t}\n`);
+        // The step reports whether it still holds the shared lock (a lease holder's LOCK_EX fails).
+        const stepCmd = ["/bin/sh", "-c", `flock -x -n ${join(gate, "gpu.flock")} true && echo NOT-HELD || echo STEP-HOLDS-LOCK`];
+        const run = (e: Record<string, string> = {}) => spawnSync("python3", ["-I", join(DIR, "gpu-gate.py"), ...stepCmd], {
+          env: { PATH: "/usr/bin:/bin", KRUTROK_GPU_GATE_ROOT: gate, KRUTROK_GPU_GUARD_LOCK: guardLock, KRUTROK_GPU_WINDOW: `${until}:${token}`, KRUTROK_GPU_STOP: join(T, "gate-stop"), KRUTROK_GPU_FLOCK_ID: fileId(join(gate, "gpu.flock")), ...e }, encoding: "utf8",
+        });
+        const hold = async (file: string, mode: string) => {
+          const c = spawn("flock", [mode, file, "-c", "echo held; exec cat >/dev/null"], { stdio: ["pipe", "pipe", "ignore"] });
+          await new Promise<void>((ok) => c.stdout!.once("data", () => ok()));
+          return () => new Promise<void>((ok) => { c.once("close", () => ok()); c.stdin!.end(); });
+        };
+        const refused = (r: ReturnType<typeof run>) => { expect(r.status).toBe(75); expect(r.stdout).toBe(""); };
+        win();
+        refused(run()); // no guard holds its lock: unsupervised
+        const releaseGuard = await hold(guardLock, "-x");
+        expect(run().stdout).toBe("STEP-HOLDS-LOCK\n"); // passed, and the lock lives across exec
+        const releaseLease = await hold(join(gate, "gpu.flock"), "-x");
+        refused(run()); // a lease holder runs: the kernel lock is taken
+        await releaseLease();
+        win(until, "cd".repeat(16)); refused(run()); // another window
+        rmSync(join(gate, "window/gpu-window")); refused(run()); // window closed
+        win();
+        writeFileSync(join(T, "gate-stop"), "stopped: production needs the GPU\n"); refused(run());
+        rmSync(join(T, "gate-stop"));
+        refused(run({ KRUTROK_GPU_WINDOW: "" }));
+        refused(run({ KRUTROK_GPU_FLOCK_ID: "" }));
+        refused(run({ KRUTROK_GPU_FLOCK_ID: "1:2" })); // not the lock file the gateway uses
+        expect(run().stdout).toBe("STEP-HOLDS-LOCK\n");
+        await releaseGuard();
+      }, 20_000);
+
+      it("refuses a kill pattern outside one job's step units", () => {
+        for (const pat of ["*.service", "krutrok-render-x-*.service", "home-gateway.service"]) {
+          expect(guard(["watch", PDEV, stopFile(), until(), pat]).status).toBe(2);
+        }
+      });
+    });
+  });
+});
+
+describe("krutrok render runner inside the M5 job queue (INFER-604 PR 3b)", () => {
+  const installer = readFileSync(join(DIR, "install.sh"), "utf8");
+  const policy = JSON.parse(readFileSync(resolve("deploy/m5-jobs/policy.json"), "utf8"));
+
+  it("runs jobs below m5jobs.slice under the policy's krrender lease", () => {
+    expect(installer).toMatch(/^SLICE=m5jobs-krrender\.slice$/m);
+    expect(installer).toMatch(/^LEASE_NAME=krrender$/m);
+    expect(policy.leases.krrender.unit).toBe("krutrok-render-dispatch.service");
+  });
+
+  it("the default and the M5's job size fit the policy's lease ceiling (MEMORY_MAX + 4 GiB)", () => {
+    const def = Number(/^MEMORY_MAX=\$\{MEMORY_MAX:-(\d+)G\}/m.exec(installer)?.[1]);
+    expect(def + 4).toBeLessThanOrEqual(policy.leases.krrender.max_mem_gib);
+    expect(4 + 4).toBeLessThanOrEqual(policy.leases.krrender.max_mem_gib);
+    // A whole job (up to 7200 s plus its fetch, unpack, patch, restore, package and clean phases)
+    // stays inside one lease.
+    expect(policy.leases.krrender.max_runtime_hours * 3600).toBeGreaterThanOrEqual(3 * 3600);
   });
 });

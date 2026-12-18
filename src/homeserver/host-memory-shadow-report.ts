@@ -31,7 +31,8 @@ const MODES = new Set(["off", "shadow", "enforce"]);
 const OUTCOMES = new Set(["not_needed", "allow", "refuse"]);
 const REASONS = new Set([
   "already_resident", "start_in_progress", "budget_unknown", "host_memory_unknown",
-  "insufficient_memory", "inflight_budget_unknown", "admission_busy", "fits",
+  "insufficient_memory", "inflight_budget_unknown", "admission_busy", "job_memory_unknown",
+  "start_fence_unavailable", "fits",
 ]);
 /** The gateway logs trusted catalogue labels or "unknown"; anything else is reported as "other". */
 const GENERATION_STATUSES = new Set(["proven", "changed", "unavailable", "not_checked"]);

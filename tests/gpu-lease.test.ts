@@ -8,7 +8,11 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtemp, rm, writeFile, readdir, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { spawn } from "node:child_process";
+import { stat } from "node:fs/promises";
 import {
+  gpuLeaseHealth,
+  KRUTROK_GPU_LOCK_FILE,
   selectHolder,
   queuePosition,
   acquireGpuLease,
@@ -79,7 +83,7 @@ describe("acquireGpuLease — FIFO ordering & lifecycle", () => {
   });
 
   it("empty queue → acquires immediately; release removes the ticket", async () => {
-    const lease = await acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5 });
+    const lease = await acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5, gpuLockFile: join(dir, "gpu.flock") });
     expect((await readdir(dir)).filter((f) => f.endsWith(".json"))).toHaveLength(1);
     const status = await gpuLeaseStatus(dir);
     expect(status.holder?.id).toBe(lease.ticket.id);
@@ -90,7 +94,7 @@ describe("acquireGpuLease — FIFO ordering & lifecycle", () => {
   // Generous timeout: these use real timers + FS, so under heavy parallel CI load the event loop
   // can stall for seconds. 20s still fails fast on a genuine liveness bug (an infinite wait).
   it("second job WAITS for the first, then proceeds in FIFO order", { timeout: 20_000 }, async () => {
-    const a = await acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5 });
+    const a = await acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5, gpuLockFile: join(dir, "gpu.flock") });
     // Separate the enqueue milliseconds so arrival order is deterministic (at ms granularity two
     // same-instant enqueues fall to the id tiebreak — still mutually exclusive, but not the
     // arrival order this test asserts).
@@ -111,6 +115,77 @@ describe("acquireGpuLease — FIFO ordering & lifecycle", () => {
     expect(bAcquired).toBe(true);
     expect((await gpuLeaseStatus(dir)).holder?.id).toBe(b.ticket.id);
     await b.release();
+  });
+
+  // INFER-633: krutrok GPU steps hold flock(LOCK_SH) on gpu.flock; a lease holder takes LOCK_EX
+  // before its job runs, so the kernel keeps the two apart whatever dies or stalls.
+  it.skipIf(process.platform !== "linux")("waits for every krutrok GPU step's shared kernel lock before returning, and holds it exclusively", { timeout: 20_000 }, async () => {
+    const file = join(dir, "gpu.flock");
+    await writeFile(file, "");
+    // A render step: holds LOCK_SH until we close its stdin.
+    const step = spawn("flock", ["-s", file, "-c", "echo held; exec cat >/dev/null"], { stdio: ["pipe", "pipe", "ignore"] });
+    await new Promise<void>((ok) => step.stdout!.once("data", () => ok()));
+    let acquired = false;
+    const p = acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5, gpuLockFile: join(dir, "gpu.flock") }).then((l) => { acquired = true; return l; });
+    await new Promise((r) => setTimeout(r, 300));
+    expect(acquired).toBe(false); // the render step still runs
+    expect(await readdir(dir)).toContain(".holder"); // the krutrok guard sees the holder and stops it
+    step.stdin!.end(); // the step dies: the kernel drops its lock
+    const lease = await p;
+    // While the lease is held, a new step's non-blocking shared lock fails (its gate refuses).
+    const probe = spawn("flock", ["-s", "-n", file, "true"]);
+    expect(await new Promise((ok) => probe.once("close", ok))).toBe(1);
+    await lease.release();
+    const after = spawn("flock", ["-s", "-n", file, "true"]);
+    expect(await new Promise((ok) => after.once("close", ok))).toBe(0);
+  });
+
+  it("reports the lease directory's identity, its lock file and usability for /healthz without paths", async () => {
+    const st = await stat(dir, { bigint: true });
+    const lk = join(dir, "gpu.flock");
+    expect(gpuLeaseHealth(dir, lk)).toEqual({ flock: 3, dirId: `${st.dev}:${st.ino}`, flockId: null, writable: true });
+    await writeFile(join(dir, "gpu.flock"), "");
+    const fl = await stat(join(dir, "gpu.flock"), { bigint: true });
+    expect(gpuLeaseHealth(dir, lk).flockId).toBe(`${fl.dev}:${fl.ino}`);
+    expect(gpuLeaseHealth(join(dir, "missing"), join(dir, "missing.flock"))).toEqual({ flock: 3, dirId: null, flockId: null, writable: false });
+    expect(KRUTROK_GPU_LOCK_FILE).toBe("/var/lib/krutrok-render-gpu/gpu.flock"); // the krutrok installer's path
+  });
+
+  it.skipIf(process.platform !== "linux")("keeps the lock on its own descriptor, not a helper process, and never creates the lock file", { timeout: 20_000 }, async () => {
+    const file = join(dir, "gpu.flock");
+    const none = await acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5, gpuLockFile: join(dir, "gpu.flock") });
+    expect(await readdir(dir)).not.toContain("gpu.flock"); // only the krutrok installer creates it
+    await none.release();
+    await writeFile(file, "");
+    const lease = await acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5, gpuLockFile: join(dir, "gpu.flock") });
+    // No flock(1) helper is left running, yet the lock is held: it lives on the gateway's fd.
+    const ps = spawn("sh", ["-c", `pgrep -P ${process.pid} -x flock || true`], { stdio: ["ignore", "pipe", "ignore"] });
+    let out = "";
+    ps.stdout!.on("data", (d: Buffer) => (out += d.toString()));
+    await new Promise((ok) => ps.once("close", ok));
+    expect(out.trim()).toBe("");
+    const probe = spawn("flock", ["-s", "-n", file, "true"]);
+    expect(await new Promise((ok) => probe.once("close", ok))).toBe(1);
+    await lease.release();
+    const after = spawn("flock", ["-s", "-n", file, "true"]);
+    expect(await new Promise((ok) => after.once("close", ok))).toBe(0);
+  });
+
+  it.skipIf(process.platform !== "linux")("gives up the kernel lock wait on abort, leaving no lock and no lease", { timeout: 20_000 }, async () => {
+    const file = join(dir, "gpu.flock");
+    await writeFile(file, "");
+    const step = spawn("flock", ["-s", file, "-c", "echo held; exec cat >/dev/null"], { stdio: ["pipe", "pipe", "ignore"] });
+    await new Promise<void>((ok) => step.stdout!.once("data", () => ok()));
+    const ac = new AbortController();
+    const p = acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5, signal: ac.signal, gpuLockFile: join(dir, "gpu.flock") });
+    await new Promise((r) => setTimeout(r, 200));
+    ac.abort();
+    await expect(p).rejects.toThrow(/Abort/);
+    step.stdin!.end();
+    await new Promise((ok) => step.once("close", ok));
+    expect((await readdir(dir)).sort()).toEqual(["gpu.flock"]);
+    const free = spawn("flock", ["-x", "-n", file, "true"]);
+    expect(await new Promise((ok) => free.once("close", ok))).toBe(0);
   });
 
   it("reclaims a stale ticket left by a dead session and proceeds", { timeout: 20_000 }, async () => {
@@ -182,13 +257,13 @@ describe("acquireGpuLease — FIFO ordering & lifecycle", () => {
   });
 
   it("release() is idempotent", async () => {
-    const lease = await acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5 });
+    const lease = await acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5, gpuLockFile: join(dir, "gpu.flock") });
     await lease.release();
     await expect(lease.release()).resolves.toBeUndefined();
   });
 
   it("aborting while waiting rejects and removes the waiter's ticket (no orphan)", { timeout: 20_000 }, async () => {
-    const a = await acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5 });
+    const a = await acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5, gpuLockFile: join(dir, "gpu.flock") });
     await new Promise((r) => setTimeout(r, 5)); // distinct enqueue ms → A is unambiguously ahead
     const ac = new AbortController();
     const waiter = acquireGpuLease({ model: "qwen", dir, pollMs: 5, heartbeatMs: 5, signal: ac.signal });

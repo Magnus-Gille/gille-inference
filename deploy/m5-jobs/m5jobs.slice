@@ -1,0 +1,19 @@
+[Unit]
+Description=M5 heavy batch jobs: one kernel-enforced memory ceiling for all of them (INFER-604)
+Documentation=file:///usr/local/libexec/m5-jobs/README
+# Top-level slice (/sys/fs/cgroup/m5jobs.slice), sibling of system.slice and user.slice. Every
+# m5job-* unit and every leased krutrok render step runs below it, in m5jobs-<project>.slice.
+DefaultDependencies=no
+Before=slices.target
+
+[Slice]
+MemoryAccounting=yes
+# JOBS_MAX: keep equal to jobs_max_gib in /etc/m5-jobs/policy.json (m5-jobd refuses to start jobs
+# when they differ). MemoryHigh starts reclaim just below the hard ceiling.
+MemoryMax=40G
+MemoryHigh=38G
+MemorySwapMax=0
+CPUQuota=1200%
+CPUWeight=20
+IOWeight=20
+TasksMax=4096

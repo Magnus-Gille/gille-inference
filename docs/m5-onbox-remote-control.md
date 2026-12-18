@@ -28,13 +28,208 @@ stays content-blind" and "Secrets and live state never enter Git").
 | Network | The Remote Control transport is outbound HTTPS only, with no inbound port. An OS firewall rule keyed on the `claude-op` UID rejects loopback TCP except the gateway port, so tools cannot reach the model backend around gateway admission or the GPU lease. This is a **prerequisite** for starting the service (see "Loopback isolation"). |
 | Supervision | systemd **system** unit running as `claude-op` in a **dedicated** tmux socket, `Restart=always`, refusing to start unless the loopback rule is loaded. |
 
-This supervised unit is the **only** sanctioned Remote Control server on the M5. Do not start
+This supervised unit, together with the per-project units below, is the **only** sanctioned Remote Control server on the M5. Do not start
 `claude remote-control` by hand, and do not run Remote Control sessions outside this unit (other on-box agent workloads, such as
 the gateway's `code_loop` cage, use their own supervised, hardened units); see
 [ADR-010](./adr-010-m5-host-security-ownership.md).
 
 All invariants in `AGENTS.md` still apply: the serial GPU and its lease, controlled-evaluation
 envelopes, and production changes only on the owner's explicit confirmation.
+
+## Other projects (INFER-591, INFER-596)
+
+Other projects never share `claude-op` (an approved command in one project could otherwise change
+state that another unit executes, outside its caps). Each approved project gets its **own**
+service account `claude-<name>` and its own system unit `claude-rc-<name>.service`, installed by
+[`deploy/claude-op/project-rc.sh`](../deploy/claude-op/project-rc.sh). The base unit and
+`harden.sh` are unchanged.
+
+| Control | Setting |
+| --- | --- |
+| Identity | `claude-<name>`, only its own group, no sudo, home `0750`. The script re-runs the OS boundary check as that account (gateway secrets and data, `/home/magnus`, `/home/claude-op`, other accounts) and aborts on anything readable. |
+| Settings | The host-wide managed settings from `harden.sh` and the root-owned `--settings` file; `--permission-mode default`, `--spawn worktree`. A root precheck (`check-policy.sh`) verifies the full harden.sh contract, an empty root-owned host drop-in directory and root ownership before **every** start, including after a reboot or restart. A project may additionally get a reviewed permission allowlist that only its own unit sees (see "Project permission allowlist" below). |
+| Network | UID nft table `claude_rc_<name>`, loaded and verified by a root precheck before every start: DNS only to the systemd-resolved stub, every local address refused (backend, gateway, tailnet IP, ssh), private, CGNAT/tailnet, link-local and multicast ranges refused, IPv6 refused, public internet only via the default gateway. Independent of nftables, the unit's cgroup filter `IPAddressDeny` refuses all of `127.0.0.0/8` (except the DNS stub), the private, CGNAT/tailnet and link-local ranges and IPv6, in both directions: the backend and gateway stay unreachable even while the host firewall is flushed or reloading, and nothing in the unit is reachable from the tailnet or LAN. Before every start the root precheck, running inside the unit's cgroup, proves the kernel enforces that filter (a probe as `nobody`, which no nft rule matches, must fail with EPERM) and loads an input rule (`claude_rc_<name>_in`, `socket cgroupv2`) that drops every new inbound connection to a socket of the unit. `/run/tailscale` is masked in the units and, because tailscaled recreates it on restart, the account is also denied the directory by ACL (re-applied by a tailscaled drop-in on every tailscaled start; every unit start and the guard require it). |
+| Listening | `SocketBindDeny=any`, plus the inbound rule above for implicit binds: nothing in the unit can take an IP connection, and no project gets loopback TCP. A CPU model server the project runs **inside** its capped unit listens on a UNIX socket in the unit's private `/tmp` (`llama-server --host /tmp/<x>.sock`; clients connect over the same socket), which no other account or unit can reach. No GPU (`PrivateDevices=yes`, no `render`/`video`), no production backend, no other local service. This is the sanctioned replacement for hand-started servers as `magnus` (INFER-595). |
+| Memory | `MemoryMax` (no swap), `MemoryHigh`, private `/dev/shm` with a size. A root precheck refuses to start unless `MemAvailable >= MemoryMax + floor`; a root guard unit bound to the project unit (itself OOM-protected) polls every 0.2 s without forking, in a loop separate from its process and table scans, and writes `cgroup.kill` when `MemAvailable` falls below the floor or cannot be read. GPU memory on the M5 is host RAM outside any cgroup and admission does not see these units, so this is **best effort within about a second plus teardown**, not a guarantee: a model load faster than that can still fail. `OOMScoreAdjust=1000` (models: 900) is the last resort. A deterministic link to admission (stop project units before a large model load) would be a production change with its own ticket. |
+| CPU and IO | `CPUQuota`, `CPUWeight=idle`, `Nice=19`, `IOSchedulingClass=idle`. |
+| Escapes | `PrivateTmp`, own tmux socket under `/run/claude-rc-<name>/`, `NoNewPrivileges`, `RestrictSUIDSGID`, `RestrictAddressFamilies`. The account is denied in cron (and in at when an at policy file exists; with none, only root may use at), a polkit rule forbids linger, and `add` aborts on an existing crontab, at job, linger or `~/.ssh/authorized_keys`. After bootstrap the account is locked with a `nologin` shell (blocks sshd, Tailscale SSH, su and console logins), sshd gets `DenyUsers` for it, and its `user-<uid>.slice` is capped (512 MiB, no network) as a backstop. The guard also kills any process of the account found outside the unit (and its console unit), through a pidfd so a recycled PID is never signalled, and kills the unit if its egress or inbound table disappears. No root process ever connects to the project's tmux socket. |
+| After a kill (INFER-623) | Every guard kill appends a UTC line to `/var/lib/claude-rc-<name>/events.log` (world-readable, no secrets), which the project's next session can read to learn what happened. A **memory** kill also leaves a revive marker: the root timer `claude-rc-<name>-revive.timer` (every 2 min) restarts the unit once `MemAvailable >= MemoryMax + floor` again, only while the unit is still enabled and no `add`/`remove`/`login` holds the project lock, and logs the restart. Security kills (egress or inbound rule gone, tailscaled ACL lost, process outside the unit, scan failure) turn the marker into `security`, also after an earlier memory kill: the unit stays down until the operator re-applies it. To keep a memory-killed unit down, `systemctl disable` it (a plain `stop` does not cancel the revive). After a security kill, restore with `project-rc.sh add`, not `systemctl start`: only `add` clears the `security` marker, so a hand-started unit would never be revived after a later memory kill. Sessions are archived by any kill; a revived unit serves new sessions only. Work that must survive a kill or restart belongs in the M5 job queue (`m5-job submit`, INFER-604): queued jobs run in `m5jobs.slice`, outside the unit, and the guard does not touch them. `nohup` inside the unit dies with it. |
+| Planned restarts (INFER-623) | `add` refuses to restart a unit that has open sessions unless `ALLOW_SESSION_INTERRUPT=1` is set (warn the project first, for example in its ticket), and it logs every planned restart in the events log. |
+| Fail-closed | Any abort, including on a re-apply of a running unit, leaves the unit stopped and disabled. It is enabled only after the caps are verified with `systemctl show` and in the cgroup files. |
+
+Approved projects (a new one, or bigger caps, needs a reviewed change to the allow-list and an
+`INFER` ticket):
+
+| Name | Account and folder | Caps | Ticket |
+| --- | --- | --- | --- |
+| `sagascript` | `claude-sagascript`, `~/work/sagascript` | 40 GiB, 16 CPUs, 1 session, 16 GiB host reserve (stays until the job queue has a route for it); permission allowlist [`projects/sagascript.json`](../deploy/claude-op/projects/sagascript.json) (INFER-590) | INFER-591 |
+| `dronelab` | `claude-dronelab`, `~/work/dronelab` | 6 GiB (MemoryHigh 5 GiB, /dev/shm 1 GiB), 16 CPUs, 2 sessions, 8 GiB host reserve, model servers on UNIX sockets only; heavy work goes through the M5 job queue (INFER-604); permission allowlist [`projects/dronelab.json`](../deploy/claude-op/projects/dronelab.json) (INFER-621) | INFER-596 |
+
+### Project permission allowlist (INFER-621)
+
+With only the host policy, every file edit and every non-read-only command in a project session
+waits for the owner's answer. For an unattended project that makes the owner the bottleneck
+(drone-lab runs stalled for hours on prompts), while the unit's OS sandbox is what actually bounds
+the damage: own account without sudo, capped memory/CPU, no TCP listener, no loopback/LAN/tailnet,
+root memory guard, write deploy key for one repository only.
+
+A project may therefore get a reviewed allowlist `deploy/claude-op/projects/<name>.json`.
+`project-rc.sh add` installs it root-owned as `/etc/claude-op/projects/<name>/managed-settings.d/50-project.json`,
+records its digest, and the unit bind-mounts that directory **read-only over
+`/etc/claude-code/managed-settings.d` in its own mount namespace only** (`BindReadOnlyPaths`).
+Claude Code merges managed-settings drop-ins into the managed source, so inside that unit the
+rules count as managed rules (`allowManagedPermissionRulesOnly` stays on; lists merge, the host
+deny rules still win over any allow). Everywhere else, including `claude-op` and the other project
+units, the host drop-in directory stays empty and the policy is unchanged. This is not an auto or
+bypass mode: `defaultMode` stays `default` and both modes stay disabled.
+
+- `add` installs the file from the checkout's committed `HEAD` (it aborts if the working copy
+  differs, or if the path exists but is not committed), aborts if the copy fails or any destination
+  is a symlink, records the digest of that revision, and never changes the mode of an existing host
+  drop-in directory. Because any allowlist lets sessions run git and shells unprompted, `add` also
+  requires `ACCEPT_UNPROMPTED_PUSH=<owner>/<repo>` matching the push URL the project folder's
+  `origin` actually uses (every push URL must be a GitHub ssh URL of that one repository; no
+  `insteadOf` rewrites; URLs are never printed): the owner's acceptance that sessions
+  can push there without a prompt, `main` included unless a ruleset protects it.
+- `check-policy.sh` runs in the host view (`add`, `check-egress.sh start`/`login`) and before every
+  start via `+` `ExecStartPre`, which on systemd 259 sees the unit's bind and tmpfs mounts (and possibly
+  its /proc options). In the host mount namespace `managed-settings.d` must be empty; the only
+  non-empty view it accepts is the unit's own bind mount, seen from another mount namespace (same
+  device and inode as the installed project directory). It additionally requires: the
+  exact digest `add` recorded, root ownership (also of `/etc/claude-op/projects` and the project
+  directory), no symlinks, exactly one file, and a drop-in that holds
+  only `permissions.allow/ask/deny` lists of `Bash(...)`, `Edit(...)` or `Read(...)` rules. It refuses
+  single-value keys (a drop-in may not change modes or the managed-only switches), blanket rules
+  (`Bash(*)`, bare tool names), and allow rules naming `sudo`, loopback, `/etc/`, `/var/lib/`,
+  `/home/magnus`, credentials, `.env` or `.key`. File allow rules must stay under `~/` or `//tmp/`.
+- Before every start the root precheck reads the allowlist **as the service account** (an unreadable
+  managed file would be silently ignored), and the server's own start command first runs
+  `check-view.sh` (as the account, in the server's mount namespace, then `exec tmux`): exactly the
+  reviewed file on a read-only mount, so a later systemd drop-in that drops the bind cannot start
+  the server without it. After the start, `add` reads the drop-in directory
+  **inside** the unit's mount namespace (`nsenter`): exactly the installed file, readable by the
+  account, on a read-only mount; and the host directory must be empty.
+- A project without a file gets no drop-in; an existing one is removed on the next `add`.
+
+**What it does not change.** The allowlist only removes prompts; it grants no OS right. With
+`python3`/`bash` allowed, a session can do anything the account can, so the managed `Read`/`Edit`
+deny rules are defence in depth, as before, and the OS boundary, egress and caps remain the
+boundary. In particular the account's Claude login (`~/.claude/.credentials.json`) and its deploy
+key are readable by every tool process under the same UID, and public egress stays open: a
+successful prompt injection could exfiltrate them. The `Read`/`Edit` denies do not cover shell I/O.
+The owner accepted this residual risk for `dronelab` on 2026-12-15 (INFER-621) and for `sagascript` on 2026-12-17 (INFER-590), both under the ADR-010 exception; revoke paths: `claude auth logout` /
+claude.ai session revoke for the login, `gh repo deploy-key delete <id>` for the key.
+
+Pushing `main` is denied by pattern (also as `git <opts> push`), and bare, forced, deleting and
+pruning pushes still prompt, but patterns are bypassable (implicit upstream, combined short flags,
+`bash -c`, scripts). Acceptance on 2026-12-18 showed `git -C <dir> push --dry-run origin HEAD:main`
+ran without a prompt (probably because Claude Code treats `git push --dry-run` as read-only, so the `git * push *` ask
+rule did not apply, and `git push *` denies do not match `git -C`); the `git * push …main` denies
+now cover that form. Claude Code's own docs say Bash rules are not a security boundary. Only a repository ruleset the deploy key cannot bypass protects `main`; GitHub
+offers rulesets on private repositories only with a paid plan. Where none exists, the owner's
+`ACCEPT_UNPROMPTED_PUSH` explicitly accepts that `main` can be overwritten; restore it from any
+clone (`git push --force-with-lease origin <good-sha>:main` by the owner) and revoke the deploy key.
+Only PID-printing `pgrep -f -- <pattern>` / `pgrep -x -- <pattern>` run unprompted (after `--`
+no further option is parsed); `ps` and every other `pgrep` form prompt, because many spellings
+print command lines. `ProtectProc=invisible` limits them to the account's own processes anyway.
+
+The unit also gets `RestrictNamespaces=yes`, so no child process can create a mount or user
+namespace and start Claude Code under a different policy file. No server-managed (claude.ai
+console) policy applies to these personal-subscription accounts; if one is ever configured, it
+outranks the file source and this mechanism must be re-checked.
+
+**drone-lab** (`projects/dronelab.json`): no prompt for edits under `~/work/`, reads in the home
+and the private `/tmp`, `git`, `python3`/`pytest`/`pip`/`uv`, `bash`/`sh`/`./script`, `nohup`,
+`timeout`, `m5-job` (the job queue, INFER-604, for heavy runs), `llama-server` from `~/llama.cpp-cpu/bin`, `curl --unix-socket` (use `http://eval/...`
+as URL: the host rule denies `curl *localhost*`), `hf`, and common read/file/process commands
+(`ls`, `cat`, `tail`, `free`, `pgrep -f -- …`, `ss`, `find`, `wc`, `gzip`, `sha256sum`, `mkdir`, `cp`,
+`mv`, `rm`, `kill` and so on). Denied: push to `main` (`git push * main`, `*:main`,
+`refs/heads/main`, also as `git * push …`), `--mirror`, `--all`, reading or editing `~/.ssh` with the file tools, editing `~/.claude.json`, shell profiles and
+`~/.local/bin`. Still prompted: bare `git push`, forced, deleting and pruning pushes, `git <options> push`, edits outside
+`~/work`, and every command not on the list (for example general `curl` or `wget`).
+
+Apply for **drone-lab** (owner, needs sudo; restarts `claude-rc-dronelab` and archives its open sessions):
+`ACCEPT_UNPROMPTED_PUSH=Magnus-Gille/drone-lab ACCEPT_CLAUDE_SHA256=$(sudo cat /etc/claude-op/projects/dronelab/claude.sha256) bash deploy/claude-op/project-rc.sh add dronelab`
+from a checkout at the merged commit. Acceptance is in INFER-621.
+
+**Sagascript** (`projects/sagascript.json`, INFER-590): the drone-lab rules without the model-server,
+`curl --unix-socket`, `hf`, `ss`, `top -bn1` and `m5-job` entries (sagascript has no queue route yet), plus the
+Rust and Node build tools (`cargo`, `rustup`, `rustc`, `~/.cargo/bin/*`, `npm`, `npx`, `node`),
+`/usr/bin/time` and `nice`. Its purpose is building Sagascript for Linux/CPU in the account's home
+and running the SoU40 diarization benchmark against the read-only fixture
+`/var/lib/gille-build-fixtures/sou40-v1` (INFER-571), which the unit can read through
+`ProtectSystem=strict` without any rule: reads through Bash never prompt, and a `Read(//var/lib/...)`
+rule would be refused by the validator. It additionally denies editing `~/.cargo/config*` and
+`~/.cargo/env`. Same denies and prompts for pushes as drone-lab.
+
+Apply for **sagascript** (owner, needs sudo; restarts `claude-rc-sagascript` and archives its open sessions:
+warn the project first, for example in INFER-590, and add `ALLOW_SESSION_INTERRUPT=1` if sessions are open).
+Its folder was cloned over https; only an ssh push URL is accepted (an https token or netrc entry could
+reach more than one repository), so pushes are pointed at ssh first. As long as the account holds no ssh
+key registered on GitHub, pushes then simply fail; a key added later must be a deploy key of that one
+repository. Stop the unit and its guard first, so the guard cannot kill the `git` command run as the
+account outside the unit, and check the effective push URL before `add`:
+
+```sh
+sudo systemctl stop claude-rc-sagascript claude-rc-sagascript-guard
+sudo -u claude-sagascript git -C /home/claude-sagascript/work/sagascript remote set-url --push origin git@github.com:Magnus-Gille/sagascript.git
+sudo -u claude-sagascript git -C /home/claude-sagascript/work/sagascript remote get-url --push --all origin   # exactly that one ssh URL
+ACCEPT_UNPROMPTED_PUSH=Magnus-Gille/sagascript ACCEPT_CLAUDE_SHA256=$(sudo cat /etc/claude-op/projects/sagascript/claude.sha256) bash deploy/claude-op/project-rc.sh add sagascript
+```
+
+from a checkout at the merged commit. Acceptance is in INFER-590.
+
+**Owner preparation (once per project, as the admin user; start no agent session here).**
+Example for `sagascript`; for `dronelab` replace every `sagascript` with `dronelab`:
+
+```sh
+sudo useradd --system --create-home --home-dir /home/claude-sagascript --shell /bin/bash --user-group claude-sagascript
+sudo chmod 750 /home/claude-sagascript
+sudo -iu claude-sagascript
+#   now as claude-sagascript:
+#   curl -fsSL https://claude.ai/install.sh | bash
+#   git clone <the project's repository> ~/work/sagascript
+#   git -C ~/work/sagascript remote set-url --push origin git@github.com:<owner>/<repo>.git   # if cloned over https and the project gets an allowlist
+#   cd ~/work/sagascript && ~/.local/bin/claude auth login   # the owner's claude.ai subscription
+#   exit                     # start NO claude session here; leave no process of the account running
+ACCEPT_UNPROMPTED_PUSH=<owner>/<repo of origin's push URL> ACCEPT_CLAUDE_SHA256=<digest that passed the behavioural checks> bash deploy/claude-op/project-rc.sh add sagascript   # from a checkout of the accepted revision; ACCEPT_UNPROMPTED_PUSH only for a project with a tracked allowlist
+```
+
+The installer streams the vendor's Claude Code installer into `bash`; the project's INFER ticket
+records that trust, as for `claude-op`. Bootstrap runs only non-session commands (install, clone,
+`auth login`). `add` records workspace trust for the folder in the account's `~/.claude.json`
+(that one key only) instead of an interactive session outside the unit. To look at the server or
+answer a first-start question ("Enable Remote Control?"), run
+`bash deploy/claude-op/project-rc.sh console sagascript` (Ctrl-b d to detach). It never attaches
+as root: a tmux server can make its clients run commands, so the client runs as the project
+account in a transient, capped unit `claude-rc-<name>-console` without network, on a fresh pty
+that systemd proxies, so the project never holds the operator's terminal. The server appears as the Remote Control environment `m5-<name>`, so the
+project's cloud threads can start sessions there that keep running when the owner's laptop sleeps.
+
+`add` locks the account and sets its shell to `nologin`. It always stops the unit first and starts
+it fresh (open sessions are archived), because its checks run commands as the account. Later
+maintenance, for example a new login when the subscription login expires:
+`bash deploy/claude-op/project-rc.sh login sagascript`, then `add` again with the unchanged
+accepted digest (`login` prints the exact command). `login` first reloads
+the project's egress table, so it also works after a reboot while the unit was disabled.
+
+**Accepted binary.** `add` pins the digest of the account's `claude` binary and installs a
+root-owned copy at `/etc/claude-op/projects/<name>/claude`, which is the only binary the units and
+`login` execute (never the project's writable launcher); every start (and `login`) re-checks the
+copy's digest, the account's groups, the tailscaled ACL and the effective cgroup caps; the unit sets `DISABLE_AUTOUPDATER=1`. `add` accepts only a digest the
+owner passes explicitly as `ACCEPT_CLAUDE_SHA256=<sha>` after running the base runbook's
+behavioural approval checks for that build (another account's installed binary is no evidence; it
+may have auto-updated since). `add` prints the digest it found. An update therefore means: install it, run the checks, run `add` again. `login` stops the server
+and runs `claude auth login` as the account in a transient unit `claude-rc-<name>-login` with the
+server's network, device and `/run/tailscale` limits and small caps, never as a plain `sudo -u`.
+`add`, `remove` and `login` hold a per-project lock, so they never overlap. The console unit also
+hides `/run/tailscale`. `project-rc.sh remove <name>` works only for an installed project; it stops and
+deletes the units, locks the account and keeps its egress table until the account is deleted.
+
+Rules for the sessions: a guard kill ends the job, so long jobs checkpoint and resume; only public
+data and the project's own code (transcripts go to Anthropic); results stay in the account's home
+or are pushed by the project's own means. `/proc` shows only the account's own processes
+(`ProtectProc=invisible`); `/proc/meminfo` and `/proc/cpuinfo` stay visible for model runtimes.
 
 ## Installation (owner, one time)
 
@@ -288,6 +483,11 @@ ExecStartPre=+/etc/claude-op/check-firewall.sh
 ExecStartPre=-/usr/bin/tmux -L claude-rc kill-server
 ProtectProc=invisible
 ProcSubset=pid
+# INFER-604: the shared RC unit is capped (harden.sh writes the same values).
+MemoryHigh=7G
+MemoryMax=8G
+MemorySwapMax=0
+OOMPolicy=continue
 ExecStart=/usr/bin/tmux -L claude-rc new-session -d -s rc /home/claude-op/.local/bin/claude remote-control --settings /etc/claude-op/rc-settings.json --name m5 --spawn worktree --capacity 3 --no-create-session-in-dir --permission-mode default
 ExecStop=/usr/bin/tmux -L claude-rc kill-server
 Restart=always
@@ -338,7 +538,9 @@ keep the server alive and hide the exit from systemd.
   as `claude-op` (the ADR-010 owner carve-out for install and login; no session), then
   `sudo systemctl restart claude-rc`.
 - **Network loss:** server mode exits after roughly ten minutes offline; the unit restarts it.
-- **Removal:** finish open sessions, then as the admin user:
+- **Removal:** finish or hand over open sessions, base and project alike. Then
+  `project-rc.sh remove <name>` for every installed project (see `/etc/claude-op/projects/`),
+  because they use `/etc/claude-op` too, and, as the admin user:
   `sudo systemctl disable --now claude-rc`, `sudo rm /etc/systemd/system/claude-rc.service`,
   `sudo nft delete table inet claude_op`, `sudo rm -r /etc/claude-op`, remove only the keys this
   installation added to `/etc/claude-code/managed-settings.json` (compare with the saved copy; if

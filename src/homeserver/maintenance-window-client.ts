@@ -21,6 +21,10 @@ export interface MaintenanceWindowOpeningEvidence {
   startedAt: string;
   expiresAt: string;
   runningModels: Array<{ model: string; state: string; ttlSeconds: number | null }>;
+  /** INFER-604: "single" = one confirmed job-queue hold covers the window (validated by callers). */
+  holdModel?: unknown;
+  /** INFER-604: ISO end of that hold, or null when no queue is installed (validated by callers). */
+  jobHoldExpiresAt?: unknown;
 }
 
 interface OpenResponse {

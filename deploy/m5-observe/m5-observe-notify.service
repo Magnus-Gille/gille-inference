@@ -1,0 +1,51 @@
+[Unit]
+Description=Push critical M5 observer alerts to the owner (INFER-616)
+Documentation=file:///usr/local/libexec/m5-observe/README
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/m5-observe/notify.py
+# Its own unprivileged account: reads the observer's files through the read-only ACL, holds the
+# Ratatoskr credential only through LoadCredential, and has no capabilities.
+User=m5-notify
+Group=m5-notify
+LoadCredential=ratatoskr:/etc/m5-observe/notify.env
+StateDirectory=m5-observe-notify
+StateDirectoryMode=0700
+UMask=0077
+# Never a core dump: it would hold the Ratatoskr key (INFER-631).
+LimitCORE=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=-/var/lib/m5-observe
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+# Only the tailnet (Ratatoskr, MagicDNS) and the local resolver.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost 100.64.0.0/10 fd7a:115c:a1e0::/48
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+Nice=10
+CPUQuota=10%
+MemoryMax=128M
+TimeoutStartSec=40

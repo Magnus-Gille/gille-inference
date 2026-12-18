@@ -399,6 +399,26 @@ def content_of(data: dict) -> str:
     return (message_of(data).get("content") or "").strip()
 
 
+def telemetry(data: dict) -> dict:
+    """Why an answer looks the way it does, without its text: finish_reason, completion tokens and
+    the length of any separated reasoning. An empty answer with finish_reason "length" and a long
+    reasoning field means the token budget went to thinking, not that the model missed the needle."""
+    try:
+        choice = data["choices"][0]
+        msg = choice.get("message") or {}
+    except (KeyError, IndexError, TypeError, AttributeError):
+        return {"finish_reason": None, "completion_tokens": None, "reasoning_chars": None}
+    finish = choice.get("finish_reason")
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    tokens = usage.get("completion_tokens")
+    reasoning = msg.get("reasoning_content") if isinstance(msg, dict) else None
+    return {
+        "finish_reason": finish if isinstance(finish, str) and len(finish) <= 32 else None,
+        "completion_tokens": tokens if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens >= 0 else None,
+        "reasoning_chars": len(reasoning) if isinstance(reasoning, str) else 0,
+    }
+
+
 def png_two_colour(left: tuple, right: tuple, width: int = 256, height: int = 128) -> bytes:
     half = width // 2
     row = b"\x00" + bytes(left) * half + bytes(right) * (width - half)
@@ -500,7 +520,7 @@ def text_checks(args, results):
         def fn(name=name, prompt=prompt, oracle=oracle):
             data = chat(args, [{"role": "user", "content": prompt}], **thinking_fields(args, False), max_tokens=200)
             answer = content_of(data)
-            record(results, name, oracle(answer), answer=answer, wall_s=round(data["_wall_s"], 2))
+            record(results, name, oracle(answer), answer=answer, wall_s=round(data["_wall_s"], 2), **telemetry(data))
         run_check(results, name, fn)
 
 
@@ -636,7 +656,8 @@ def long_checks(args, results):
                 measured = (data.get("usage") or {}).get("prompt_tokens")
                 answer = content_of(data)
                 attempts.append({"reps": reps, "prompt_tokens": measured, "answer": answer, "found": whole(answer, code),
-                                 "prompt_per_second": (data.get("timings") or {}).get("prompt_per_second")})
+                                 "prompt_per_second": (data.get("timings") or {}).get("prompt_per_second"),
+                                 **telemetry(data)})
                 if not isinstance(measured, int) or measured <= 0:
                     break
                 if abs(measured - target) <= args.long_tolerance * target:

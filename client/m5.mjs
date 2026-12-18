@@ -24,6 +24,7 @@ import {
   validateProfileConfig,
 } from "./m5-client.mjs";
 import { provisionProfile } from "./m5-provision.mjs";
+import { parseOverlapSeconds, rotateOwnerKey } from "./m5-rotate-owner.mjs";
 import { createMcpStdioBridge, runMcpStdioBridge } from "./m5-stdio-bridge.mjs";
 import { getBuildStatus, loadBuildConfig, parseBuildArgs, runBuild } from "./m5-build.mjs";
 import { ReviewDenied, loadReviewConfig, runReview } from "./m5-review.mjs";
@@ -72,6 +73,7 @@ function parseGlobalArgs(argv) {
   let contentCapture;
   let checkLatest = false;
   let probeInferenceModel;
+  let overlapRaw;
   const positional = [];
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -156,6 +158,16 @@ function parseGlobalArgs(argv) {
       }
       contentCapture = value;
       index += 1;
+    } else if (arg === "--overlap") {
+      const value = argv[index + 1];
+      if (overlapRaw !== undefined) {
+        throw new M5ClientError("invalid_args", "--overlap may be specified only once.");
+      }
+      if (!value || value.startsWith("-")) {
+        throw new M5ClientError("invalid_args", "--overlap requires whole seconds.");
+      }
+      overlapRaw = value;
+      index += 1;
     } else if (arg === "--check-latest") {
       if (checkLatest) {
         throw new M5ClientError("invalid_args", "--check-latest may be specified only once.");
@@ -183,6 +195,7 @@ function parseGlobalArgs(argv) {
     contentCapture,
     checkLatest,
     probeInferenceModel,
+    overlapRaw,
   };
 }
 
@@ -283,6 +296,7 @@ function help() {
       "m5 --profile <claude|codex> code result <work_id>",
       "m5 --profile <claude|codex> [--timeout-ms <1000-600000>] review --base <rev> --head <rev> [--model <id>]",
       "m5 --profile <name> --public-gateway-url <https-url> --m5-host <user@host> provision",
+      "m5 --profile <name> --m5-host <user@host> --auth-helper <absolute-path> [--overlap <60-86400>] rotate-owner",
     ],
     credential_source: "macOS Keychain or protected Linux profile file (internal only)",
     security_boundary:
@@ -356,6 +370,7 @@ export async function main(
     fetch: fetchImpl = globalThis.fetch,
     bridgeRunner = runMcpStdioBridge,
     provisioner = provisionProfile,
+    ownerRotator = rotateOwnerKey,
     buildRunner = runBuild,
     buildStatusRunner = getBuildStatus,
     reviewConfigLoader = loadReviewConfig,
@@ -396,6 +411,7 @@ export async function main(
       contentCapture,
       checkLatest,
       probeInferenceModel,
+      overlapRaw,
     } = parseGlobalArgs(argv);
     selectedProfileName = profile;
     const command = positional[0];
@@ -441,11 +457,14 @@ export async function main(
     }
     const askTimeoutMs =
       timeoutMsRaw === undefined ? M5_ASK_TIMEOUT_MS_DEFAULT : parseAskTimeoutMs(timeoutMsRaw);
-    if (authHelper !== undefined && command !== "deploy-env") {
+    if (authHelper !== undefined && command !== "deploy-env" && command !== "rotate-owner") {
       throw new M5ClientError(
         "invalid_args",
-        "--auth-helper is only valid with deploy-env.",
+        "--auth-helper is only valid with deploy-env and rotate-owner.",
       );
+    }
+    if (overlapRaw !== undefined && command !== "rotate-owner") {
+      throw new M5ClientError("invalid_args", "--overlap is only valid with rotate-owner.");
     }
     if (command === "deploy-env") {
       if (positional.length !== 1) {
@@ -495,8 +514,30 @@ export async function main(
       writeJson(output, result);
       return result.status === "mcp_reachable" ? 0 : 1;
     }
+    if (command === "rotate-owner") {
+      // INFER-602: owner-attended overlap rotation of the dedicated gateway-owner credential.
+      if (positional.length !== 1 || publicGatewayUrl !== undefined || privateRequested || publicRequested) {
+        throw new M5ClientError("invalid_args", "rotate-owner accepts only --profile, --m5-host, --auth-helper and --overlap.");
+      }
+      if (sshTarget === undefined) throw new M5ClientError("invalid_args", "--m5-host is required with rotate-owner.");
+      if (authHelper === undefined || !isAbsolute(authHelper)) {
+        throw new M5ClientError("invalid_args", "--auth-helper requires an absolute path to m5-auth.");
+      }
+      const overlapSeconds = parseOverlapSeconds(overlapRaw);
+      const rotateProfile = selectedProfile(configLoader(), profile);
+      const summary = await ownerRotator({
+        sshTarget,
+        profileConfig: rotateProfile,
+        authHelper,
+        overlapSeconds,
+        fetch: fetchImpl,
+        log: (line) => error.write(`m5 rotate-owner: ${line}\n`),
+      });
+      writeJson(output, summary);
+      return 0;
+    }
     if (publicGatewayUrl !== undefined || sshTarget !== undefined) {
-      throw new M5ClientError("invalid_args", "--public-gateway-url and --m5-host are only valid with provision.");
+      throw new M5ClientError("invalid_args", "--public-gateway-url and --m5-host are only valid with provision and rotate-owner.");
     }
 
     const config = configLoader();

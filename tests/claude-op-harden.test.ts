@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 
 // Static contract checks for deploy/claude-op/harden.sh (INFER-540). The script needs root on the
@@ -43,6 +45,11 @@ describe("claude-op harden.sh", () => {
     expect(unit).toContain("--permission-mode default");
   });
 
+  it("caps the shared Remote Control unit's memory without killing the unit on one OOM (INFER-604)", () => {
+    const unit = heredoc("UNIT");
+    for (const k of ["MemoryHigh=7G", "MemoryMax=8G", "MemorySwapMax=0", "OOMPolicy=continue"]) expect(unit).toContain(k);
+  });
+
   it("requires managed-only rules and hooks and disables auto and bypass modes", () => {
     const settings = JSON.parse(heredoc("JSON"));
     expect(settings.allowManagedPermissionRulesOnly).toBe(true);
@@ -58,5 +65,545 @@ describe("claude-op harden.sh", () => {
     expect(enable).toBeGreaterThanOrEqual(0);
     expect(verify).toBeGreaterThanOrEqual(0);
     expect(enable).toBeGreaterThan(verify);
+  });
+});
+
+// INFER-591: other projects get their own account and a capped unit; never claude-op's.
+describe("claude-op project-rc.sh", () => {
+  const SCRIPT_P = "deploy/claude-op/project-rc.sh";
+  const p = readFileSync(SCRIPT_P, "utf8");
+  const block = (tag: string) => {
+    const start = p.indexOf(`<<${tag}\n`);
+    expect(start, `heredoc ${tag}`).toBeGreaterThan(0);
+    return p.slice(start, p.indexOf(`\n${tag}\n`, start));
+  };
+  const unit = block("UNIT");
+
+  it("parses as bash", () => {
+    execFileSync("bash", ["-n", SCRIPT_P]);
+  });
+
+  it("rejects names outside the allow-list before touching the host", () => {
+    for (const name of ["../../etc", "other", "op"]) {
+      let out = "";
+      try {
+        execFileSync("bash", [SCRIPT_P, "add", name], { encoding: "utf8", stdio: "pipe" });
+      } catch (err) {
+        out = String((err as { stdout?: string }).stdout ?? "");
+      }
+      expect(out).toContain("is not an approved project");
+    }
+    expect(p.indexOf("not an approved project (see")).toBeLessThan(p.indexOf("sudo -n true"));
+  });
+
+  it("runs under the project's own account, never claude-op", () => {
+    expect(p).toContain("ACCT=claude-$NAME");
+    expect(unit).toContain("User=$ACCT");
+    expect(unit).not.toContain("claude-op/.local");
+    expect(p).toContain('[ "$UID_N" != "$(id -u claude-op)" ]');
+    expect(p).toContain("/home/claude-op)"); // claude-op's home is a protected path for the account
+  });
+
+  it("keeps the hardened Remote Control contract", () => {
+    expect(unit).toContain("ExecStartPre=+$ETC/check-egress.sh");
+    expect(unit).toContain("ProtectProc=invisible");
+    expect(unit).toContain("--settings /etc/claude-op/rc-settings.json");
+    expect(unit).toContain("--permission-mode default");
+    expect(unit).toContain("--spawn worktree");
+    expect(p).toContain('s.get("allowManagedPermissionRulesOnly") is True');
+  });
+
+  it("limits egress to the DNS stub and the public internet", () => {
+    const nft = block("NFT");
+    expect(nft).toContain("meta skuid $UID_N fib daddr type local reject");
+    expect(nft).toContain("meta skuid $UID_N ip daddr { $BLOCKED_V4 } reject");
+    expect(nft).toContain("meta skuid $UID_N meta nfproto ipv6 reject");
+    expect(nft.trimEnd().split("\n").slice(-3)[0]).toContain("meta skuid $UID_N reject");
+    expect(unit).toContain("InaccessiblePaths=-/run/tailscale");
+    expect(unit).toMatch(/IPAddressDeny=127\.0\.0\.0\/8 .*::\/0/);
+    expect(unit).toContain("IPAddressAllow=127.0.0.53 127.0.0.54");
+  });
+
+  it("gives no project loopback TCP, so the backend stays unreachable during firewall reloads", () => {
+    expect(p).not.toContain("LO_PORTS");
+    expect(unit).toContain("SocketBindDeny=any");
+    expect(unit).not.toContain("SocketBindAllow");
+    // cgroup filter independent of nftables: all of 127.0.0.0/8 except the DNS stub.
+    expect(unit).toMatch(/^IPAddressDeny=127\.0\.0\.0\/8 /m);
+    expect(unit).toMatch(/^IPAddressAllow=127\.0\.0\.53 127\.0\.0\.54$/m);
+    expect(unit).toContain("PrivateDevices=yes");
+  });
+
+  it("proves the kernel enforces the cgroup filter and drops new inbound connections on every start", () => {
+    const chk = block("CHK");
+    expect(unit).toContain("ExecStartPre=+$ETC/check-egress.sh unit");
+    expect(chk).toContain("grep -qx '0::/system.slice/$UNIT.service' /proc/self/cgroup");
+    expect(chk).toContain("setpriv --reuid=65534");
+    expect(chk).toContain('*"not permitted"*) ;;');
+    // A dropped SYN (timeout 124) counts only after a control probe to the DNS stub connects.
+    expect(chk).toContain('[ "\\$rc" = 124 ] && systemd-run --scope');
+    expect(chk).toContain('ct state new socket cgroupv2 level 2 "system.slice/$UNIT.service" drop');
+    expect(block("GRD")).toContain("nft list chain inet ${TABLE}_in in");
+  });
+
+  it("re-checks the host policy before every start, not only at install", () => {
+    const policy = block("'POLICY'");
+    expect(policy).toContain('s.get("allowManagedPermissionRulesOnly") is True');
+    expect(policy).toContain('"Bash(sudo *)"');
+    expect(policy).toContain("managed-settings.d");
+    expect(policy).toContain('fail "$d is not root-owned or is group- or other-writable"');
+    expect(block("CHK")).toContain("$ETC/check-policy.sh");
+    expect(unit).toContain("ExecStartPre=+$ETC/check-egress.sh");
+  });
+
+  it("never connects a root tmux client to the project's socket", () => {
+    expect(p).not.toMatch(/sudo (env [^ ]+ )?tmux/);
+    expect(p).toContain('tmux_pid=$(systemctl show -p MainPID --value "$UNIT")');
+    expect(p).toContain('readlink "/proc/$tmux_pid/exe" 2>/dev/null)" = /usr/bin/tmux');
+    const consoleStart = p.indexOf('if [ "$ACTION" = console ]');
+    const consoleBlock = p.slice(consoleStart, p.indexOf("\nfi\n", consoleStart));
+    expect(consoleBlock).toContain("systemd-run --pty");
+    expect(consoleBlock).toContain('--uid="$ACCT"');
+    expect(consoleBlock).toContain("IPAddressDeny=any");
+    expect(consoleBlock).toContain('BindsTo="$UNIT.service"');
+    expect(block("GRD")).toContain('"0::/system.slice/$CONSOLE.service"');
+  });
+
+  it("confines console and login and serializes changes per project", () => {
+    const consoleBlock = p.slice(p.indexOf('if [ "$ACTION" = console ]'), p.indexOf("exec 8>"));
+    expect(consoleBlock).toContain("InaccessiblePaths=-/run/tailscale");
+    const login = p.slice(p.indexOf('if [ "$ACTION" = login ]'));
+    expect(login).toContain('--uid="$ACCT"');
+    expect(login).toContain("InaccessiblePaths=-/run/tailscale");
+    expect(login).toContain("PrivateDevices=yes");
+    expect(login).toContain('"$ETC/claude" auth login');
+    expect(p).not.toMatch(/sudo -u "?\$ACCT"? [^\n]*auth login/);
+    expect(p.indexOf("flock -n 8")).toBeLessThan(p.indexOf('if [ "$ACTION" = remove ]'));
+    expect(p).toContain('check -r "$d" list; check -x "$d" traverse; done');
+  });
+
+  it("pins the accepted claude binary and verifies live rules, not table names", () => {
+    expect(p).toContain('[ "${ACCEPT_CLAUDE_SHA256:-}" = "$CLAUDE_SHA" ]');
+    expect(p).not.toContain("BASE_SHA");
+    expect(block("CHK")).toContain("cannot read the mandatory settings");
+    expect(p).not.toContain('exec sudo systemd-run --pty --wait --collect --quiet --unit="$UNIT-login"');
+    expect(block("CHK")).toContain("$ETC/claude.sha256");
+    expect(unit).toContain("Environment=DISABLE_AUTOUPDATER=1");
+    const guard = block("GRD");
+    expect(guard).toContain("nft list chain inet $TABLE out");
+    expect(guard).not.toContain("nft list table inet");
+    // The timeout path needs the same backend endpoint reachable from outside the cgroup.
+    expect(block("CHK")).toMatch(/systemd-run --scope[\s\S]*dev\/tcp\/127\.0\.0\.1\/\$BACKEND_PORT/);
+    expect(p).toContain('sudo "$ETC/check-egress.sh" login');
+  });
+
+  it("executes only the root-owned binary copy and re-checks isolation on every start", () => {
+    expect(unit).toContain("new-session -d -s rc $ETC/claude remote-control");
+    expect(p).toContain('"$ETC/claude" auth login');
+    expect(p).not.toMatch(/\$HOME_DIR\/\.local\/bin\/claude"? (remote-control|auth)/);
+    const chk = block("CHK");
+    expect(chk).toContain("sha256sum $ETC/claude");
+    expect(chk).toContain("id -nG $ACCT");
+    expect(chk).toContain("getfacl -cp /run/tailscale");
+    expect(chk).toContain("memory.swap.max");
+    expect(p).toContain('ExecStartPre=-$(command -v setfacl) -m u:$ACCT:--- /run/tailscale');
+    expect(block("GRD")).toContain("lost the ACL denying $ACCT");
+  });
+
+  it("records workspace trust without an agent session outside the unit", () => {
+    expect(p).toContain('entry["hasTrustDialogAccepted"] = True');
+    const doc = readFileSync("docs/m5-onbox-remote-control.md", "utf8");
+    expect(doc).not.toMatch(/answer "trust this folder" once/);
+    expect(doc).toContain("project-rc.sh console sagascript");
+  });
+
+  it("caps memory, swap and CPU and makes the unit the first OOM victim", () => {
+    for (const k of ["MemoryMax=$MEM_MAX", "MemoryHigh=$MEM_HIGH", "MemorySwapMax=0", "CPUQuota=$CPU_QUOTA",
+      "CPUWeight=idle", "Nice=19", "OOMScoreAdjust=1000", "PrivateTmp=yes", "TemporaryFileSystem=/dev/shm:size=$SHM"]) {
+      expect(unit).toContain(k);
+    }
+    expect(readFileSync("deploy/systemd/llama-swap-memory.conf", "utf8")).toContain("OOMScoreAdjust=900");
+  });
+
+  it("reserves host memory at start and SIGKILLs the whole unit when memory runs short", () => {
+    expect(block("CHK")).toMatch(/MemAvailable[\s\S]*-ge "\\\$need"/);
+    const guard = block("GRD");
+    expect(guard).toContain('echo 1 > "\\$cg/cgroup.kill"');
+    expect(guard).toContain("/usr/sbin/nft list chain inet $TABLE out");
+    expect(guard).toContain("< /proc/meminfo");
+    // The memory loop never waits on the process/table scans, which run in their own loop.
+    expect(guard).toContain("scan_loop &");
+    expect(guard.indexOf("scan_loop &")).toBeLessThan(guard.lastIndexOf("< /proc/meminfo"));
+    expect(guard).toContain('kill -0 "\\$scan"');
+    expect(p).toContain("OOMScoreAdjust=-1000");
+    expect(unit).toContain("BindsTo=$GUARD.service");
+  });
+
+  it("closes interactive logins for the project account", () => {
+    expect(p).toContain('sudo usermod -L -s /usr/sbin/nologin "$ACCT"');
+    expect(p).toContain("DenyUsers %s");
+    expect(p).toContain("user-$UID_N.slice.d");
+    expect(p).toContain(".ssh/authorized_keys");
+    expect(unit).toContain("NoNewPrivileges=yes");
+    expect(unit).not.toContain("ProcSubset=pid");
+  });
+
+  it("keeps the large cap while the running m5-jobd predates policy.json (INFER-624)", () => {
+    const start = p.indexOf("queue_route() {");
+    const dir = mkdtempSync(join(tmpdir(), "prc-"));
+    const policy = join(dir, "policy.json");
+    const fn = p.slice(start, p.indexOf("\n}\n", start) + 3).replaceAll("/etc/m5-jobs/policy.json", policy);
+    expect(fn).toContain(policy);
+    const write = (exe: string) =>
+      writeFileSync(policy, JSON.stringify({ projects: { dronelab: { account: "claude-dronelab", commands: { e: { exe } } } } }));
+    // Stubs: host checks pass; the real python check reads the temp policy (no GNU date needed).
+    const stubs = [
+      'systemctl() { case "$*" in *is-active*) return 0;; *ExecMainStartTimestamp*) [ "$STARTED" = FAIL ] && return 1; echo "$STARTED";; esac; }',
+      'sudo() { [ "$1" = -u ] && shift 2; case "$1" in /usr/bin/python3) shift; python3 "$@";; stat) echo 0;; *) return 0;; esac; }',
+    ].join("\n");
+    const run = (started: string) => {
+      try {
+        execFileSync("bash", ["-c", `${stubs}\n${fn}\nqueue_route dronelab claude-dronelab /x`], {
+          env: { PATH: process.env.PATH, STARTED: started },
+          stdio: "ignore",
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    try {
+      write("/x");
+      expect(run("Thu 2099-01-01 00:00:00.000000 UTC")).toBe(true); // daemon started after the policy
+      expect(run("Sat 2000-01-01 00:00:00.000000 UTC")).toBe(false); // policy changed after the start
+      expect(run("")).toBe(false); // start unknown: never today's midnight
+      expect(run("FAIL")).toBe(false);
+      expect(run("garbage")).toBe(false);
+      write("/other");
+      expect(run("Thu 2099-01-01 00:00:00.000000 UTC")).toBe(false); // command not in the policy
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("gives interactive units 6G and lets the guard spare the project's own queued jobs (INFER-604)", () => {
+    for (const name of ["dronelab"]) {
+      const line = p.slice(p.indexOf(`  ${name})`)).split("\n").find((l) => l.trimStart().startsWith("MEM_HIGH="))!;
+      expect(line).toContain("MEM_HIGH=5G MEM_MAX=6G");
+      expect(line).toContain("SHM=1G");
+      expect(line).toContain("FLOOR=8G");
+    }
+    // Without a working queue route (m5-jobd, policy entry, installed command) dronelab keeps 32G.
+    expect(p).toContain('! queue_route dronelab claude-dronelab /usr/local/lib/m5-jobs/bin/dronelab-eval');
+    // The route check runs only after the unit and its guard are stopped.
+    expect(p.indexOf('! queue_route dronelab')).toBeGreaterThan(p.indexOf('disable_all || { echo "ABORT: could not stop $UNIT"; exit 1; }\nsudo rm -f "$APPLIED"'));
+    expect(p).toContain("MEM_HIGH=30G MEM_MAX=32G SHM=4G FLOOR=16G");
+    // Run the guard's own process-scan pattern against cgroup lines.
+    const guard = block("GRD");
+    const m = /job = re\.compile\((r"[^\n]*\n\s*\+ r"[^)]*)\)/.exec(guard);
+    expect(m).not.toBeNull();
+    const expr = m![1]!.replace(/\n\s*/g, " ");
+    const py = `import re, sys\nproject = "dronelab"\njob = re.compile(${expr})\nfor l in sys.stdin.read().split("\\n"):\n    print("1" if job.fullmatch(l) else "0")`;
+    const lines = [
+      "0::/m5jobs.slice/m5jobs-dronelab.slice/m5job-dronelab-0193b1c2-7d3e-7abc-8def-0123456789ab.service",
+      "0::/m5jobs.slice/m5jobs-sagascript.slice/m5job-sagascript-0193b1c2-7d3e-7abc-8def-0123456789ab.service",
+      "0::/m5jobs.slice/m5jobs-dronelab.slice/m5job-dronelab-0193b1c2-7d3e-7abc-8def-0123456789ab.service/x",
+      "0::/user.slice/user-1000.slice/m5job-dronelab-0193b1c2-7d3e-7abc-8def-0123456789ab.service",
+      "0::/m5jobs.slice/m5jobs-dronelab.slice/m5job-dronelab-../../evil.service",
+    ];
+    const out = execFileSync("python3", ["-I", "-c", py], { input: lines.join("\n"), encoding: "utf8" }).trim().split("\n");
+    expect(out).toEqual(["1", "0", "0", "0", "0"]);
+    expect(guard).toContain("$UID_N $NAME \"0::/system.slice/$UNIT.service\"");
+  });
+
+  it("guards from the host network namespace and fails closed on scan errors", () => {
+    expect(block("GUNIT")).not.toContain("PrivateNetwork");
+    const guard = block("GRD");
+    expect(guard).toContain('kill_unit "process scan failed"');
+    expect(guard).toContain("os.pidfd_open(int(name))");
+    expect(guard).toContain("signal.pidfd_send_signal(fd, signal.SIGKILL)");
+    expect(guard.indexOf("os.pidfd_open")).toBeLessThan(guard.indexOf("/proc/{name}/cgroup"));
+  });
+
+  it("remove refuses claude-op and projects it did not install", () => {
+    expect(p).toContain('[ "$NAME" != op ]');
+    expect(p.indexOf('sudo test -d "$ETC" || { echo "ABORT: no installed project')).toBeLessThan(p.indexOf("usermod -L"));
+  });
+
+  it("closes cron and linger and never widens at", () => {
+    expect(p).toContain('echo "$ACCT" | sudo tee -a /etc/cron.deny');
+    expect(p).toContain('action.id == "org.freedesktop.login1.set-self-linger"');
+    expect(p).toMatch(/elif sudo test -e \/etc\/at\.deny; then/);
+  });
+
+  it("stays stopped and disabled on any abort until verification passes", () => {
+    const trapSet = p.indexOf("trap 'echo \"aborting");
+    const firstChange = p.indexOf("sudo tee -a /etc/cron.deny");
+    const verify = p.indexOf('echo "ABORT: verification failed');
+    const enable = p.lastIndexOf('sudo systemctl enable "$UNIT"');
+    const trapClear = p.indexOf("trap - EXIT");
+    expect(trapClear).toBeGreaterThan(p.indexOf('ABORT: $UNIT stopped after verification'));
+    expect(trapSet).toBeGreaterThan(0);
+    expect(trapSet).toBeLessThan(firstChange);
+    expect(enable).toBeGreaterThan(verify);
+    expect(trapClear).toBeGreaterThan(enable);
+  });
+
+  it("leaves harden.sh and the base unit unchanged", () => {
+    expect(src).toContain("if sudo grep -q 'system.slice/claude-rc.service'");
+  });
+});
+
+// INFER-621: a project may get a reviewed permission allowlist, scoped to its own unit only.
+describe("claude-op project allowlist (INFER-621)", () => {
+  const p = readFileSync("deploy/claude-op/project-rc.sh", "utf8");
+  const policy = p.slice(p.indexOf("<<'POLICY'\n"), p.indexOf("\nPOLICY\n"));
+  const vStart = policy.indexOf("breaks the INFER-621 contract\"\n");
+  const validator = policy.slice(policy.indexOf("\n", vStart) + 1, policy.indexOf("\nPY\n", vStart));
+  const dir = mkdtempSync(join(tmpdir(), "infer-621-"));
+  const validate = (settings: unknown): boolean => {
+    const file = join(dir, "50-project.json");
+    writeFileSync(file, JSON.stringify(settings));
+    try {
+      execFileSync("python3", ["-I", "-c", validator, file], { stdio: "pipe" });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const dronelab = JSON.parse(readFileSync("deploy/claude-op/projects/dronelab.json", "utf8"));
+
+  it("accepts the reviewed drone-lab allowlist", () => {
+    expect(validator).toContain("import json, re, sys");
+    expect(validate(dronelab)).toBe(true);
+  });
+
+  it("accepts the reviewed sagascript allowlist (INFER-590) and keeps its push rules equal to drone-lab's", () => {
+    const sagascript = JSON.parse(readFileSync("deploy/claude-op/projects/sagascript.json", "utf8"));
+    expect(validate(sagascript)).toBe(true);
+    const s = sagascript.permissions as Record<string, string[]>;
+    const d = dronelab.permissions as Record<string, string[]>;
+    expect(s.ask).toEqual(d.ask);
+    expect(s.deny).toEqual(expect.arrayContaining(d.deny));
+    expect(s.deny).toEqual(expect.arrayContaining(["Edit(~/.cargo/config*)", "Edit(~/.cargo/env)"]));
+    expect(s.allow.filter((r) => r.startsWith("Edit("))).toEqual(["Edit(~/work/**)"]);
+    expect(s.allow.filter((r) => r.startsWith("Read("))).toEqual(["Read(~/**)", "Read(//tmp/**)"]);
+    expect(s.allow).toEqual(expect.arrayContaining(["Bash(cargo *)", "Bash(/usr/bin/time *)"]));
+    // No network clients, model servers or job-queue route beyond what the unit's sandbox needs.
+    expect(s.allow.some((r) => /^Bash\((curl|wget|ss|hf|huggingface-cli|m5-job|\/usr\/local\/bin\/m5-job)\b/.test(r))).toBe(false);
+    expect(s.allow.some((r) => r.includes("llama"))).toBe(false);
+  });
+
+  it("refuses blanket, protected-path and mode-changing drop-ins", () => {
+    for (const bad of [
+      { permissions: { allow: ["Bash(*)"] } },
+      { permissions: { allow: ["Bash"] } },
+      { permissions: { allow: ["Read(//etc/gille-inference/**)"] } },
+      { permissions: { allow: ["Edit(~/../magnus/x)"] } },
+      { permissions: { allow: ["Bash(sudo *)"] } },
+      { permissions: { allow: ["Bash(curl http://127.0.0.1:8091/*)"] } },
+      { permissions: { allow: ["mcp__x__y"] } },
+      { permissions: { defaultMode: "acceptEdits", allow: ["Bash(ls *)"] } },
+      { permissions: { allow: ["Bash(ls *)"] }, disableAutoMode: "enable" },
+      { permissions: { allow: ["Bash(ls *)"] }, allowManagedPermissionRulesOnly: false },
+      { permissions: {} },
+    ]) {
+      expect(validate(bad), JSON.stringify(bad)).toBe(false);
+    }
+  });
+
+  it("keeps main, force pushes and the account's own config out of the allowlist", () => {
+    const { allow, ask, deny } = dronelab.permissions as Record<string, string[]>;
+    expect(deny).toEqual(expect.arrayContaining([
+      "Bash(git push * main)", "Bash(git push *:main)", "Bash(git push *refs/heads/main*)", "Edit(~/.ssh/**)",
+      // Global-option forms (git -C dir push ...): 12-18 acceptance showed they bypass "git push *".
+      "Bash(git * push * main)", "Bash(git * push *:main)", "Bash(git * push *refs/heads/main*)",
+    ]));
+    expect(ask).toEqual(expect.arrayContaining(["Bash(git push)", "Bash(git push *--force*)", "Bash(git * push *)"]));
+    expect(allow).toContain("Edit(~/work/**)");
+    expect(allow.filter((r) => r.startsWith("Edit("))).toEqual(["Edit(~/work/**)"]);
+    expect(allow.some((r) => r.startsWith("Bash(curl") && r !== "Bash(curl --unix-socket *)")).toBe(false);
+  });
+
+  it("mounts the allowlist into its own unit only and verifies it on every start and after install", () => {
+    expect(p).toContain("BindReadOnlyPaths=$DROPIN_DIR:/etc/claude-code/managed-settings.d");
+    expect(p).toContain("${PERMS_BIND}# cgroup BPF filter");
+    expect(policy).toContain('fail "project allowlist differs from the digest add installed"');
+    expect(policy).toContain('fail "$pd exists without a recorded digest"');
+    expect(p).toContain('sudo nsenter -t "$tmux_pid" -m --');
+    expect(p).toContain('MISMATCH: host managed-settings.d is not empty');
+    // The host-wide policy check still refuses any host drop-in and any managed allow rule.
+    expect(policy).toContain('not p.get("allow") and not p.get("ask")');
+    expect(policy).toContain('fail "$d has drop-ins or is not a plain directory"');
+    // "+" ExecStartPre still runs in the unit's mount namespace on systemd 259 (12-18 add failure).
+    expect(p).toContain("ExecStartPre=+$ETC/check-egress.sh unit");
+  });
+
+  it("accepts the unit's own bind mount over managed-settings.d and no other drop-in", () => {
+    // Regression (2026-12-18): systemd 259 runs "+" ExecStartPre inside the unit's mount
+    // namespace, so check-policy.sh saw the bind-mounted allowlist and refused every start.
+    const start = policy.indexOf("d=/etc/claude-code/managed-settings.d\n");
+    const end = policy.indexOf("  test \"$(stat -c '%u %g' \"$d\")\"", start);
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const root = mkdtempSync(join(tmpdir(), "infer-621-view-"));
+    const pe = join(root, "projects", "x");
+    const pd = join(pe, "managed-settings.d");
+    mkdirSync(pd, { recursive: true });
+    const script = join(root, "frag.sh");
+    // PID 1's mount namespace is stood in for by a symlink, so both views can be exercised.
+    const hostNs = join(root, "pid1-ns");
+    const frag = policy.slice(start, end)
+      .replace("d=/etc/claude-code/managed-settings.d", "d=$D")
+      .replace("readlink /proc/1/ns/mnt", `readlink "${hostNs}"`);
+    expect(frag).toContain(hostNs);
+    writeFileSync(script, `set -eu\nfail() { echo "policy check: $*" >&2; exit 1; }\n${frag}fi\n`);
+    const ownNs = readlinkSync("/proc/self/ns/mnt");
+    const run = (d: string, view: "unit" | "host" = "unit"): boolean => {
+      rmSync(hostNs, { force: true });
+      symlinkSync(view === "host" ? ownNs : "mnt:[1]", hostNs);
+      try {
+        execFileSync("sh", ["-c", `. "${script}"`, join(pe, "check-policy.sh")], { env: { ...process.env, D: d }, stdio: "pipe" });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const host = join(root, "host.d");
+    mkdirSync(host);
+    expect(run(host)).toBe(true); // empty host directory
+    expect(run(join(root, "absent"))).toBe(true);
+    writeFileSync(join(pd, "50-project.json"), "{}");
+    expect(run(pd)).toBe(false); // the unit's view, but no recorded digest
+    writeFileSync(join(pe, "permissions.sha256"), "x");
+    expect(run(pd)).toBe(true); // same device and inode as the installed allowlist
+    expect(run(pd, "host")).toBe(false); // that mount in PID 1's namespace would be host-wide
+    const unreadable = (): boolean => {
+      rmSync(hostNs, { force: true }); // readlink fails: PID 1's namespace is unknown
+      try {
+        execFileSync("sh", ["-c", `. "${script}"`, join(pe, "check-policy.sh")], { env: { ...process.env, D: pd }, stdio: "pipe" });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    expect(unreadable()).toBe(false);
+    symlinkSync(join(pd), join(root, "link.d"));
+    expect(run(join(root, "link.d"))).toBe(false); // a symlink to the allowlist directory
+    writeFileSync(join(host, "50-project.json"), "{}");
+    expect(run(host)).toBe(false); // an identical copy on the host is still a host drop-in
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("fails closed on a bad copy and checks what the account itself can read", () => {
+    expect(p).toContain('ABORT: installed allowlist differs from $HEAD_SHA:$PERMS_REL');
+    expect(p).toContain('ABORT: cannot copy $PERMS_REL');
+    expect(p).toContain("$ACCT cannot read its permission allowlist");
+    expect(p).toContain("MISMATCH: $ACCT cannot read its allowlist inside $UNIT");
+    expect(p).toContain("MISMATCH: the allowlist mount in $UNIT is not read-only");
+    expect(p).toContain('for f in "$(dirname "$pe")" "$pe" "$pe/permissions.sha256"');
+    expect(p).toContain("RestrictNamespaces=yes");
+    expect(p).toContain("ExecStart=${START_CHECK}/usr/bin/tmux");
+    expect(p).toContain(`START_CHECK="/bin/sh -c '$ETC/check-view.sh && exec \\"\\$\\$@\\"' check-view "`);
+    expect(p).toContain('is not read-only in the unit');
+  });
+
+  it("installs only the committed revision and requires the owner's main-protection attestation", () => {
+    expect(p).toContain('git -C "$REPO_TOP" show "$HEAD_SHA:$PERMS_REL"');
+    expect(p).toContain('differs from $HEAD_SHA');
+    expect(p).toContain('exists but is not committed at $HEAD_SHA');
+    expect(p).toContain('[ "${ACCEPT_UNPROMPTED_PUSH:-}" = "$slug" ]');
+    expect(p).toContain("remote get-url --push --all origin");
+    expect(p).toContain("pushes to more than one repository");
+    expect(p).not.toMatch(/push URL[^"]*\(\$push_url/);
+    expect(p).toContain("has url.*.insteadOf rewrites");
+    expect(p).toContain('if [ "$tmux_ok" = 1 ]; then');
+    expect(dronelab.permissions.ask).toEqual(expect.arrayContaining(["Bash(git push -d *)", "Bash(git push * -d)"]));
+    // Process listings that can print argv are not pre-approved; only "pgrep -f|-x -- <pattern>".
+    const procAllow = (dronelab.permissions.allow as string[]).filter((r) => /^Bash\((ps|pgrep)\b/.test(r));
+    expect(procAllow).toEqual(["Bash(pgrep -f -- *)", "Bash(pgrep -x -- *)"]);
+    // The abort trap's root rm must not run before the symlink checks.
+    expect(p.indexOf('"$ETC/push-accepted" "$ETC/check-view.sh"')).toBeLessThan(p.indexOf("trap 'echo \"aborting"));
+    expect(p).toContain('ABORT: $f is a symlink');
+    expect(p).toContain('pe=$(dirname "$0")');
+    expect(dronelab.permissions.ask).toContain("Bash(git push *--prune*)");
+    // An existing host directory is never re-moded before check-policy.sh judges it.
+    expect(p).toContain("if ! sudo test -e /etc/claude-code/managed-settings.d && ! sudo test -L /etc/claude-code/managed-settings.d; then");
+  });
+});
+
+// INFER-623: every script project-rc.sh writes must parse after the heredoc expands (an apostrophe
+// inside the guard's embedded python once made guard.sh a syntax error, so the unit could not run),
+// and a guard memory kill must leave a readable event and a revive marker.
+describe("project-rc.sh generated scripts and revive (INFER-623)", () => {
+  const SCRIPT_P = "deploy/claude-op/project-rc.sh";
+  const p = readFileSync(SCRIPT_P, "utf8");
+  const env = {
+    ...process.env, ETC: "/E", STATE: "/s", UNIT: "claude-rc-x", NAME: "x", MEM_MAX: "6G", FLOOR: "8G",
+    CONSOLE: "c", TABLE: "t", ACCT: "a", UID_N: "1", CPU_QUOTA: "1600%", BACKEND_PORT: "8091", FOLDER: "/f",
+  };
+  const render = (tag: string, writer: string): string => {
+    const start = p.indexOf(`${writer} >/dev/null <<${tag}\n`);
+    expect(start, `writer for ${tag}`).toBeGreaterThan(0);
+    const end = p.indexOf(`\n${tag}\n`, start);
+    const body = `cat <<${tag}\n` + p.slice(p.indexOf("\n", start) + 1, end) + `\n${tag}\n`;
+    return execFileSync("bash", ["-c", body], { env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  };
+  const dir = mkdtempSync(join(tmpdir(), "infer-623-"));
+
+  for (const [tag, writer] of [
+    ["GRD", 'sudo tee "$ETC/guard.sh"'], ["CHK", 'sudo tee "$ETC/check-egress.sh"'],
+    ["REV", 'sudo tee "$ETC/revive.sh"'], ["VIEW", 'sudo tee "$ETC/check-view.sh"'],
+  ] as const) {
+    it(`writes a ${tag} script that bash can parse`, () => {
+      const file = join(dir, `${tag}.sh`);
+      writeFileSync(file, render(tag, writer));
+      execFileSync("bash", ["-n", file]);
+    });
+  }
+
+  // printf %(...)T needs bash >= 4.2 (the M5 runs 5.x; macOS /bin/bash is 3.2).
+  const bashOk = /^(4\.([2-9]|\d\d)|[5-9])/.test(
+    execFileSync("bash", ["-c", "echo $BASH_VERSION"], { encoding: "utf8" }).trim());
+  it.skipIf(!bashOk)("marks only memory kills for revive, lets security kills override, logs once", () => {
+    const guard = render("GRD", 'sudo tee "$ETC/guard.sh"');
+    const fn = guard.slice(guard.indexOf("kill_unit() {"), guard.indexOf("\n}\n", guard.indexOf("kill_unit() {")) + 3);
+    const state = mkdtempSync(join(tmpdir(), "infer-623-state-"));
+    const script = fn.replaceAll("/s/", `${state}/`).replace(/systemctl stop[^\n]*/, "true");
+    const run = (calls: string) => execFileSync("bash", ["-c", `${script}\ncg=/nonexistent\n${calls}`],
+      { env: { ...process.env, TZ: "UTC" }, stdio: "pipe" });
+    run(`kill_unit "MemAvailable '1' KiB < 2 KiB" memory\nkill_unit "MemAvailable '2' KiB < 2 KiB" memory`);
+    expect(readFileSync(join(state, "revive"), "utf8")).toBe("");
+    // A security kill after (or during) a memory kill turns the marker into a stop.
+    run(`kill_unit "egress missing"\nkill_unit "egress missing"\nkill_unit "MemAvailable '1' KiB < 2 KiB" memory`);
+    expect(readFileSync(join(state, "revive"), "utf8").trim()).toBe("security");
+    const log = readFileSync(join(state, "events.log"), "utf8").trim().split("\n");
+    expect(log).toHaveLength(3);
+    expect(log[0]).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ guard killed the unit: MemAvailable '1' KiB < 2 KiB; it restarts by itself once MemAvailable >= 6G \+ 8G/);
+    expect(log[1]).toContain("egress missing; it stays stopped");
+    expect(log[2]).toContain("MemAvailable '1' KiB"); // new guard run, logged again, marker stays "security"
+    rmSync(state, { recursive: true });
+  });
+
+  it("revives only an enabled unit after a marked kill, under the project lock, and never during add", () => {
+    const rev = render("REV", 'sudo tee "$ETC/revive.sh"');
+    expect(rev).toContain("[ -e /s/revive ] && [ ! -s /s/revive ] || exit 0");
+    expect(rev).toContain("flock -n 8 || exit 0");
+    expect(rev).toContain("systemctl is-enabled --quiet claude-rc-x.service");
+    expect(p).toContain('for u in "$REVIVE.timer" "$UNIT" "$GUARD"; do');
+    expect(p).toContain('sudo systemctl enable --now "$REVIVE.timer"');
+    expect(p).toContain("ALLOW_SESSION_INTERRUPT");
+    expect(p).toContain('"$REVIVE.service" "$REVIVE.timer"; do');
+  });
+
+  it("counts open sessions without tripping set -e/pipefail, whatever process comes last", () => {
+    const start = p.indexOf("  n=$( { sudo find");
+    const line = p.slice(start, p.indexOf("\n  if [", start)).replace(/sudo find [^|]*\|\| true; \}/, "printf \"$PIDS\"; }")
+      .replace('cat "/proc/$pid/comm" 2>/dev/null || true', 'echo "$pid"');
+    for (const [pids, want] of [["claude\\nbash\\n", "1"], ["bash\\nclaude\\nclaude\\n", "2"], ["tmux\\n", "0"], ["", "0"]]) {
+      const out = execFileSync("bash", ["-c", `set -euo pipefail\n${line}\necho "$n"`], { env: { ...process.env, PIDS: pids }, encoding: "utf8" });
+      expect(out.trim(), pids).toBe(want);
+    }
+    expect(p).toContain("StateDirectory=$UNIT");
   });
 });

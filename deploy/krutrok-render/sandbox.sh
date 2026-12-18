@@ -12,6 +12,8 @@
 #   sandbox.sh clean ROOT                 remove work/
 #   sandbox.sh probe ROOT BIN STATE       self-test: print LEAK/TOOL lines for anything the sandbox
 #                                         should not allow or a tool that does not start
+#   sandbox.sh gpuprobe ROOT BIN          GPU probe (INFER-633): only the render node is visible, and
+#                                         Godot renders through RADV; prints GPU/LEAK/TOOL lines
 set -euo pipefail
 export LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CEILING_DIRECTORIES=/
 cmd=$1 root=$2
@@ -94,6 +96,25 @@ for fam, kind in ((socket.AF_INET, socket.SOCK_STREAM), (socket.AF_INET6, socket
   "$bin/python3" -c 'import bpy, numpy, scipy, PIL' >/dev/null 2>&1 || echo "TOOL python3 cannot import bpy, numpy, scipy and PIL"
   ffmpeg -version >/dev/null 2>&1 || echo "TOOL ffmpeg does not start"
   xvfb-run -a /bin/true >/dev/null 2>&1 || echo "TOOL xvfb-run does not start"
+  echo probe-done
+  ;;
+gpuprobe)
+  bin=$3
+  export HOME=$root/home TMPDIR=/tmp PATH=$bin:/usr/bin:/bin
+  mkdir -p "$HOME" "$root/work/gpuprobe"
+  # Exactly one entry in /dev/dri, the render node: no card* (display, KMS) and no /dev/kfd (ROCm).
+  for d in /dev/kfd /dev/mem; do [ ! -e "$d" ] || echo "LEAK device $d"; done
+  dri=$(ls -A /dev/dri 2>/dev/null | tr '\n' ' ')
+  [[ $dri =~ ^renderD[0-9]+\ $ ]] || echo "LEAK /dev/dri holds more than one render node: ${dri:-nothing}"
+  printf 'config_version=5\n\n[application]\nconfig/name="gpuprobe"\n' >"$root/work/gpuprobe/project.godot"
+  rc=0
+  out=$(timeout 90 xvfb-run -a "$bin/godot" --path "$root/work/gpuprobe" --rendering-driver vulkan --quit-after 3 2>&1) || rc=$?
+  dev=$(grep -m1 'Using Device' <<<"$out" || true)
+  # Rendering must also finish: a crash or timeout after the device line fails the probe.
+  if [ "$rc" != 0 ]; then echo "TOOL godot exited with $rc"
+  elif [[ $dev == *RADV* ]]; then echo "GPU ${dev:0:200}"
+  else echo "TOOL godot did not render through RADV: ${dev:-no Vulkan device line}"; fi
+  rm -rf "${root:?}/work/gpuprobe"
   echo probe-done
   ;;
 *) echo "usage: see the header" >&2; exit 2 ;;

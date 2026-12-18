@@ -475,6 +475,7 @@ export async function handleCodeLoopTool(
       text: JSON.stringify({
         refusal: r.refusal,
         message: r.message,
+        ...(r.retry_after_seconds !== undefined ? { retry_after_seconds: r.retry_after_seconds } : {}),
         ...(r.recovered_admission === true ? { recovered_admission: true } : {}),
         ...(r.learning_task_gateway_echo === undefined
           ? {}

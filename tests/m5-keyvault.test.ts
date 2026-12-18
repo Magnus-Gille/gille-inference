@@ -13,9 +13,9 @@ function fakeRun(opts: { exists?: boolean; failStore?: boolean; mintOut?: string
       const sub = args.includes("revoke") ? "revoke" : "mint";
       return { code: 0, stdout: sub === "revoke" ? `✓ revoked '${args.at(-1)}'` : (opts.mintOut ?? `✓ minted\n\n  ${SECRET}\n`), stderr: "" };
     }
-    if (command === "script") {
+    if (command === "/usr/bin/security") {
       if (opts.failStore) return { code: 1, stdout: "", stderr: "boom" };
-      stored = (o.input ?? "").split("\n")[0];
+      stored = (o.input ?? "").trim().split(" -w ")[1];
       return { code: 0, stdout: "", stderr: "" };
     }
     if (command === "security" && args[0] === "find-generic-password") {
@@ -39,7 +39,7 @@ describe("m5-keyvault", () => {
     expect(out).toContain(fingerprint(SECRET));
     expect(out).not.toContain(SECRET);
     expect(JSON.stringify(calls.map((c) => c.args))).not.toContain(SECRET);
-    expect(calls.find((c) => c.command === "script")!.input).toContain(SECRET);
+    expect(calls.find((c) => c.command === "/usr/bin/security")!.input).toContain(SECRET);
     const ssh = calls.find((c) => c.command === "ssh")!;
     expect(ssh.args).toEqual(expect.arrayContaining(["mint", "--tier", "guest", "--scope", "render", "--ttl", "7776000"]));
   });

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSyn
 import { dirname, join } from "node:path";
 import { M5ClientError, redactText, validateProfileConfig } from "./m5-client.mjs";
 
-const KEYCHAIN_SERVICE = "gille-inference";
+export const KEYCHAIN_SERVICE = "gille-inference";
 const KEY_PATTERN = /\bhs_owner_[A-Za-z0-9_-]+\b/g;
 const SSH_TARGET = /^(?:[A-Za-z_][A-Za-z0-9_-]*@)?[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/;
 const COMMAND_TIMEOUT_GRACE_MS = 1_000;
@@ -60,11 +60,11 @@ function outputError(command, code, stderr) {
 
 /** Run a child without ever putting credential data in its argv or an error object. */
 export function createCommandRunner({ spawn = nodeSpawn } = {}) {
-  return function run(command, args, { input = "", timeoutMs = 20_000, captureStdout = true } = {}) {
+  return function run(command, args, { input = "", timeoutMs = 20_000, captureStdout = true, env } = {}) {
     return new Promise((resolve, reject) => {
       let child;
       try {
-        child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] });
+        child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"], ...(env ? { env } : {}) });
       } catch (error) {
         reject(new M5ClientError("provision_command_unavailable", redactText(error instanceof Error ? error.message : "Provisioning command is unavailable.")));
         return;
@@ -237,15 +237,22 @@ export async function revokeWithRetries(run, sshTarget, alias, { wait = defaultW
   return false;
 }
 
-export async function storeKeychainCredential(run, account, token, service = KEYCHAIN_SERVICE) {
-  // `script` provides the local pseudo-terminal required by security's prompt mode.
-  // The secret is sent only on stdin, twice for its confirmation prompt, and never captured.
-  const result = await run(
-    "script",
-    ["-q", "/dev/null", "/usr/bin/security", "add-generic-password", "-a", account, "-s", service, "-w"],
-    { input: `${token}\n${token}\n`, captureStdout: false, timeoutMs: 15_000 },
-  );
-  if (result.code !== 0) throw outputError("Keychain store", result.code, result.stderr);
+const KEYCHAIN_TOKEN_SHAPE = /^hs_[a-z]+_[A-Za-z0-9_-]+$/;
+const KEYCHAIN_ACCOUNT_SHAPE = /^[a-z][a-z0-9_-]{0,63}$/;
+
+export async function storeKeychainCredential(run, account, token, { update = false, timeoutMs = 15_000, service = KEYCHAIN_SERVICE } = {}) {
+  // INFER-602: `script` + `security add-generic-password -w` (prompt mode) does not work when
+  // driven from a pipe: the prompt flushes input already written to the pty, so the store hangs
+  // or fails. `security -i` reads its command line from stdin instead, which keeps the secret
+  // out of argv and needs no terminal. The token shape is validated so the line needs no quoting.
+  if (!KEYCHAIN_TOKEN_SHAPE.test(token ?? "") || !KEYCHAIN_ACCOUNT_SHAPE.test(account ?? "")) {
+    throw new M5ClientError("keychain_store_invalid", "Refusing to store a value or account with an unexpected shape.");
+  }
+  const line = `add-generic-password ${update ? "-U " : ""}-a ${account} -s ${service} -w ${token}\n`;
+  const result = await run("/usr/bin/security", ["-i"], { input: line, captureStdout: false, timeoutMs });
+  if (result.code !== 0) {
+    throw outputError("Keychain store", result.code, redactText(String(result.stderr ?? ""), [token]));
+  }
 }
 
 /**

@@ -48,6 +48,11 @@ function startUpstream(): Promise<void> {
     req.on("end", () => {
       upstreamHits++;
       lastUpstreamBody = Buffer.concat(chunks).toString();
+      if (req.url?.startsWith("/upstream/") && req.url.endsWith("/apply-template")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ prompt: "<|im_start|>user\nhi<|im_end|>\n" }));
+        return;
+      }
       if (req.url?.startsWith("/upstream/") && req.url.endsWith("/tokenize")) {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify(tokenizerReply));
@@ -159,6 +164,9 @@ const MAX_BLIND_CONTEXT_ROOTS = 128;
 let openKey = "";
 let scopedKey = "";
 let creditKey = "";
+let grantKey = "";
+let utilKey = "";
+let utilOneRpmKey = "";
 
 beforeAll(async () => {
   const dir = mkdtempSync(join(tmpdir(), "hs-mcp-test-"));
@@ -177,6 +185,8 @@ beforeAll(async () => {
   process.env["HOMESERVER_DELEGATION_COST_LOG"] = "on";
   process.env["HOMESERVER_API_KEYS"] = "test-legacy-static-a,test-legacy-static-b";
   delete process.env["HOMESERVER_ADMIN_API_KEYS"];
+  // INFER-574: one grant-only model, reachable only by a key that names it.
+  process.env["HOMESERVER_GRANT_ONLY_MODELS"] = "swarm-grant-model";
 
   const ks = await import("../src/homeserver/keystore.js");
   mintKey = ks.mintKey;
@@ -186,6 +196,9 @@ beforeAll(async () => {
   openKey = mintKey({ alias: "mcp-open", tier: "owner" }, DEFAULTS).plaintextKey;
   scopedKey = mintKey({ alias: "mcp-scoped", tier: "guest", modelAllowList: ["only-this-model"] }, DEFAULTS).plaintextKey;
   creditKey = mintKey({ alias: "mcp-credit", tier: "guest", creditLimit: 100_000 }, DEFAULTS).plaintextKey;
+  grantKey = mintKey({ alias: "mcp-grant", tier: "guest", modelAllowList: ["swarm-grant-model"] }, DEFAULTS).plaintextKey;
+  utilKey = mintKey({ alias: "rest-prompt-util", tier: "guest", modelAllowList: ["swarm-grant-model"], rpm: 100 }, DEFAULTS).plaintextKey;
+  utilOneRpmKey = mintKey({ alias: "rest-prompt-util-1rpm", tier: "guest", modelAllowList: ["swarm-grant-model"], rpm: 1 }, DEFAULTS).plaintextKey;
 
   const gw = await import("../src/homeserver/gateway.js");
   const handle = await gw.startGateway();
@@ -400,6 +413,8 @@ describe("MCP tools/call list_models", () => {
       openKey
     );
     expect(res.status).toBe(200);
+    // INFER-604: tool results (which may carry m5_memory_busy) are never cached.
+    expect(res.headers.get("cache-control")).toBe("no-store");
     const j = (await res.json()) as {
       result: {
         content: Array<{ type: string; text: string }>;
@@ -998,6 +1013,99 @@ describe("MCP tools/call ask", () => {
   });
 });
 
+describe("MCP grant-only models (INFER-574)", () => {
+  const call = (name: string, args: unknown, key: string) =>
+    rpc({ jsonrpc: "2.0", id: 574, method: "tools/call", params: { name, arguments: args } }, key);
+  type ToolResult = { result: { content: Array<{ type: string; text: string }>; isError: boolean } };
+
+  it("an open key cannot ask for it or read its status, and nothing reaches the backend", async () => {
+    const hitsBefore = upstreamHits;
+    const ask = (await (await call("ask", { model: "swarm-grant-model", prompt: "hi" }, openKey)).json()) as ToolResult;
+    expect(ask.result.isError).toBe(true);
+    expect(ask.result.content[0]!.text).toMatch(/not permitted/i);
+    const status = (await (await call("model_status", { model: "swarm-grant-model" }, openKey)).json()) as ToolResult;
+    expect(status.result.isError).toBe(true);
+    expect(status.result.content[0]!.text).toMatch(/not available to this key/);
+    expect(upstreamHits).toBe(hitsBefore);
+  });
+
+  it("a key that names it lists it and can ask it", async () => {
+    const listed = (await (await call("list_models", {}, grantKey)).json()) as ToolResult;
+    expect(listed.result.content[0]!.text).toContain("swarm-grant-model");
+    const hitsBefore = upstreamHits;
+    const ask = (await (await call("ask", { model: "swarm-grant-model", prompt: "hi" }, grantKey)).json()) as ToolResult;
+    expect(ask.result.isError).toBe(false);
+    expect(upstreamHits).toBe(hitsBefore + 1);
+  });
+});
+
+describe("REST prompt utilities (INFER-627)", () => {
+  const post = (path: string, body: unknown, key?: string) => fetch(`http://127.0.0.1:${gatewayPort}${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) },
+    body: JSON.stringify(body),
+  });
+
+  it("gives a granted key the model server's own template and tokens", async () => {
+    const applied = await post("/v1/models/swarm-grant-model/apply-template", { messages: [{ role: "user", content: "hi" }], tools: [] }, utilKey);
+    expect(applied.status).toBe(200);
+    expect(await applied.json()).toEqual({ prompt: "<|im_start|>user\nhi<|im_end|>\n" });
+    expect(JSON.parse(lastUpstreamBody)).toEqual({ messages: [{ role: "user", content: "hi" }], tools: [] });
+    tokenizerReply = { tokens: [11, 12] };
+    const tok = await post("/v1/models/swarm-grant-model/tokenize", { content: "hi", add_special: true }, utilKey);
+    expect(tok.status).toBe(200);
+    expect(await tok.json()).toEqual({ tokens: [11, 12] });
+    expect(JSON.parse(lastUpstreamBody)).toEqual({ content: "hi", add_special: true });
+  });
+
+  it("keeps the grant-only model closed to other keys and to anonymous callers", async () => {
+    const hitsBefore = upstreamHits;
+    const denied = await post("/v1/models/swarm-grant-model/tokenize", { content: "hi" }, openKey);
+    expect(denied.status).toBe(403);
+    expect(((await denied.json()) as { error: { code: string } }).error.code).toBe("model_not_allowed");
+    expect((await post("/v1/models/swarm-grant-model/tokenize", { content: "hi" })).status).toBe(401);
+    expect(upstreamHits).toBe(hitsBefore);
+  });
+
+  it("keeps the model segment out of the route log even for an early refusal", async () => {
+    const logs: string[] = [];
+    const spy = vi.spyOn(process.stdout, "write").mockImplementation(((line: unknown) => { logs.push(String(line)); return true; }) as typeof process.stdout.write);
+    try {
+      await post("/v1/models/secret-model-name/tokenize", { content: "hi" });
+    } finally {
+      spy.mockRestore();
+    }
+    const line = logs.find((l) => l.includes("gateway_request"));
+    expect(line).toBeDefined();
+    expect(line).toContain("/v1/models/:model/tokenize");
+    expect(line).not.toContain("secret-model-name");
+  });
+
+  it("answers a malformed model encoding with 400", async () => {
+    const r = await post("/v1/models/%E0/tokenize", { content: "hi" }, utilKey);
+    expect(r.status).toBe(400);
+    expect(((await r.json()) as { error: { code: string } }).error.code).toBe("invalid_request_error");
+  });
+
+  it("gives a quota refusal the shared 429 detail and rate-limit headers", async () => {
+    expect((await post("/v1/models/swarm-grant-model/tokenize", { content: "hi" }, utilOneRpmKey)).status).toBe(200);
+    const r = await post("/v1/models/swarm-grant-model/tokenize", { content: "hi" }, utilOneRpmKey);
+    expect(r.status).toBe(429);
+    expect(r.headers.get("x-ratelimit-limit")).toBe("1");
+    expect(r.headers.get("retry-after")).not.toBeNull();
+    const body = (await r.json()) as { error: { code: string; quota: { reason: string; scope: string } } };
+    expect(body.error.code).toBe("rate_limit_exceeded");
+    expect(body.error.quota).toMatchObject({ reason: "rpm", scope: "key" });
+  });
+
+  it("rejects a body that is not JSON", async () => {
+    const r = await fetch(`http://127.0.0.1:${gatewayPort}/v1/models/swarm-grant-model/tokenize`, {
+      method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${utilKey}` }, body: "{",
+    });
+    expect(r.status).toBe(400);
+  });
+});
+
 // ─── blind-context (#128) default-disabled posture ────────────────────────────────────
 // This suite's gateway never sets HOMESERVER_BLIND_CONTEXT_ROOTS, so it exercises the
 // SHIPPED default: the feature is off. Full expansion / tier-enforcement / path-safety
@@ -1203,6 +1311,9 @@ describe("askFailureMeta", () => {
     const { askFailureMeta } = await import("../src/homeserver/mcp.js");
     expect(askFailureMeta({ ...base, code: "insufficient_memory", retryAfterSeconds: 30 })).toEqual({
       m5_code: "insufficient_memory", retryable: true, retry_after_seconds: 30,
+    });
+    expect(askFailureMeta({ ...base, code: "m5_memory_busy", retryAfterSeconds: 45 })).toEqual({
+      m5_code: "m5_memory_busy", retryable: true, retry_after_seconds: 45,
     });
     expect(askFailureMeta({ ...base, code: "memory_admission_unavailable" })).toEqual({
       m5_code: "memory_admission_unavailable", retryable: false,

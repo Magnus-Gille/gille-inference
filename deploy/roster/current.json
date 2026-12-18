@@ -1,0 +1,14 @@
+{
+  "ticket": "INFER-574",
+  "action": "add",
+  "spec": "deploy/specs/qwen4-35b-a3b-q8-swarm.yaml",
+  "resolve": {
+    "/operator-resolve/models/": "/home/magnus/models/",
+    "/operator-resolve/llama-runtime/": "/home/magnus/llama.cpp/"
+  },
+  "ggufSha256": "346e63634df663c8356105ced2f1df51d477f6327b7e5591fb293fca817d23b0",
+  "runtimeCommit": "74e7f44650e264c311e777cd894e24f9847dc050",
+  "windowSeconds": 1800,
+  "maxServed": 20,
+  "grantOnly": true
+}

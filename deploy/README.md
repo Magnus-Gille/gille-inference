@@ -141,15 +141,13 @@ to point here rather than re-describing the topology.
   `git -C /home/magnus/home-server-eval rev-parse` fails with "not a git repository". There is no
   local history to diff against on the box; `.deployed-commit` (below) is the only record of
   deployed identity.
-- Deployed commit: **`f291e9e2aee8f0540dd07d6638e8b4b494b8b5e5`** (INFER-518, OAuth 2.1 on
-  `POST /mcp`), accepted 2026-11-18 after the gateway restart at 16:15:22 UTC. The deploy passed
-  tailnet health, the authenticated capability probe, the public-edge check and the autonomy
-  timer; `verify` matched the marker and source hashes. OAuth was enabled in the private
-  environment file. Through the public hostname, both OAuth metadata documents returned 200, an
-  unauthenticated `POST /mcp` returned 401 with the `resource_metadata` challenge, and the
-  metadata GET was not blocked by Cloudflare for `Claude-User` or `python-httpx` user agents. The
-  previously deployed commit, and the rollback target, is
-  `c79360e4fe993e7f16f6c81a6204a7aea3f1deac`. This line is a convenience and goes stale;
+- Deployed commit: **`09f963eb5aef9cdb487e3cb09af934ea09552e39`** (INFER-597, CPU eval lane, with
+  the INFER-621 project-unit fix), accepted 2026-12-18 after the gateway restart at about 07:51 UTC.
+  The deploy passed tailnet health, the authenticated capability probe, the public-edge check and
+  the autonomy timer. `HOMESERVER_EVAL_CPU_MODELS=josev-2b,laya` was added to the private
+  environment file first, and the eval lane passed its acceptance checks with a temporary scoped
+  key. The previously deployed commit, and the rollback target, is
+  `27a1de8c7cbfd88b1f5c46d20da0bb83b2bbd8c3`. This line is a convenience and goes stale;
   `scripts/deploy-gateway.sh verify` reads the live marker and is the source of truth.
 - Paired client: **`1.5.3`**, unchanged in this gateway rollout. Its installation from a verified
   local tarball and the npm publication blocker were recorded on 2026-10-04; registry publication
@@ -211,9 +209,13 @@ tsx scripts/promote-manual.ts --key <model-key> --spec deploy/specs/<model-key>.
 same transaction; rolling back is the same command with the previous spec. Only that entry's block
 changes.
 
-**Blocked until `INFER-563`:** live (non-`--dry-run`) roster changes, including `--replace`,
-restart llama-swap without a verified drain and admission fence, so they must not be run until a
-reconciled procedure exists ([ADR-010](../docs/adr-010-m5-host-security-ownership.md), `AGENTS.md`). Dry runs remain allowed.
+**Live roster changes only through `npm run op -- roster` (INFER-607, reconciles `INFER-563`
+for roster changes):** a direct live (non-`--dry-run`) `promote-manual.ts` run, including
+`--replace`, restarts llama-swap without a verified drain and admission fence and stays blocked
+([ADR-010](../docs/adr-010-m5-host-security-ownership.md), `AGENTS.md`). The op procedure runs the
+same transaction inside an exclusive maintenance window held until the previous residency is
+restored; see [the roster change runbook](../docs/roster-change-runbook.md). Dry runs remain
+allowed.
 
 **Gufo runtime (INFER-545).** The llama-swap unit cannot run rootless containers (NoNewPrivileges,
 no subuid/subgid, `ProtectHome=tmpfs`, no `AF_NETLINK`), and the isolation drop-in must not be
@@ -724,25 +726,33 @@ even when the marker and file hashes match.
 `/var/lib/gille-inference/gateway/data/eval.db`; the unit bind-mounts it over `./data` only
 inside its own namespace, so `./data/eval.db` or a stale `EVAL_DB_PATH` in an ordinary shell is a
 different database and would report "no active keys" while the live ones stay valid. Run them as
-the gateway user with the path set explicitly, from the live tree:
+the gateway user with the path set explicitly. `/home/magnus` is 0750, so `sudo -u gille-gateway`
+cannot reach the live tree; run it the way the unit does, with the tree bound into a private
+`/home` (INFER-613 found this):
 
 ```bash
-cd /home/magnus/home-server-eval
-sudo -u gille-gateway env EVAL_DB_PATH=/var/lib/gille-inference/gateway/data/eval.db \
-  node_modules/.bin/tsx src/homeserver/cli.ts keys inventory --scope render
+gwcli() { sudo systemd-run --wait --pipe --collect --quiet --uid=gille-gateway --gid=gille-gateway \
+  -p ProtectHome=tmpfs -p BindReadOnlyPaths=/home/magnus/home-server-eval \
+  -p WorkingDirectory=/home/magnus/home-server-eval -p NoNewPrivileges=yes -p PrivateTmp=yes \
+  -p BindPaths=/var/lib/gille-inference/gateway/data:/home/magnus/home-server-eval/data \
+  -p EnvironmentFile=-/etc/gille-inference/gateway/gateway.env -p UMask=0077 -p PrivateNetwork=yes \
+  -p PrivateDevices=yes -p CapabilityBoundingSet= -p RestrictSUIDSGID=yes \
+  /usr/bin/env EVAL_DB_PATH=/var/lib/gille-inference/gateway/data/eval.db HOME=/tmp \
+  /home/magnus/home-server-eval/node_modules/.bin/tsx src/homeserver/cli.ts "$@"; }
+gwcli keys inventory --scope render
 ```
 
 Before revoking, the dry-run must list the keys you know exist (for example `krutrok-render`); if
-it lists none, stop: you are on the wrong database. Prefix each command below the same way.
+it lists none, stop: you are on the wrong database. Run each command below through `gwcli` the same way.
 
 **Mandatory before rolling back below the `ask`-scope version (INFER-450).** A gateway build
 without the `ask` scope reads a stored owner `ask` row as owner `inference`, silently re-enabling
 `ask.files` and ordinary `/v1` inference for that key. Revoke every `ask` key first and verify:
 
 ```bash
-npx tsx src/homeserver/cli.ts keys revoke --scope ask             # dry-run: lists aliases and count
-npx tsx src/homeserver/cli.ts keys revoke --scope ask --confirm   # one transaction, soft-revoke
-npx tsx src/homeserver/cli.ts keys inventory --scope ask          # must show no active keys
+gwcli keys revoke --scope ask             # dry-run: lists aliases and count
+gwcli keys revoke --scope ask --confirm   # one transaction, soft-revoke
+gwcli keys inventory --scope ask          # must show no active keys
 ```
 
 **Also mandatory before rolling back below the `render`-scope version (INFER-562).** An older
@@ -753,9 +763,9 @@ source redeploy does not remove that systemd drop-in), and after its restart che
 `service-isolation.sh verify --service gateway` passes:
 
 ```bash
-npx tsx src/homeserver/cli.ts keys revoke --scope render             # dry-run
-npx tsx src/homeserver/cli.ts keys revoke --scope render --confirm
-npx tsx src/homeserver/cli.ts keys inventory --scope render          # must show no active keys
+gwcli keys revoke --scope render             # dry-run
+gwcli keys revoke --scope render --confirm
+gwcli keys inventory --scope render          # must show no active keys
 ```
 
 Rollback floor: the first release containing the `ask` scope (the merge of the INFER-450 PR).
@@ -874,6 +884,52 @@ Owner apply (private operator change; back up the live drop-in first):
    `daemon-reload`. Do NOT use `systemctl revert`: it also deletes the reviewed `/etc` drop-ins.
    Repeat step 3 expecting `MemoryMin=21474836480` (20 GiB).
 
+### Hermes Agent for gille-voice (INFER-613)
+
+`deploy/hermes-voice/install.sh` (owner-run root) provisions the locked `hermes-voice` account and
+`hermes-voice.service`: Hermes's API server only, on `<tailnet-ip>:8642` for listed client addresses,
+egress only to the gateway, a guest key limited to `qwen4-35b-a3b` and `whisper-1`, a 2 GiB state
+image and Piper with a Swedish voice. A phone page (INFER-617) is served by `tailscale serve` on
+tailnet HTTPS port 8446 (owner's tailnet login only) and needs no host-guard port; direct API clients (`CLIENT_IPS`) need
+`ALLOW_TCP="22 8080 8642"` in the host guard below.
+Runbook, threat model and owner steps: [`deploy/hermes-voice/README.md`](hermes-voice/README.md).
+
+### Host guard: no model servers outside supervised units (INFER-595)
+
+`deploy/host-guard/install.sh` is the owner-run root step that keeps login sessions from taking
+memory, GPU or tailnet ports away from production. It caps every human login account's
+`user-UID.slice` (MemoryHigh 12G, MemoryMax 16G, no swap), removes human accounts from the
+`render`/`video` groups (GPU memory is charged to no cgroup), and loads an nftables table that
+drops new inbound tailnet traffic except ssh and the gateway (8080), including Docker-published
+ports; an `nftables.service` drop-in re-loads the table in the same job that flushed the ruleset,
+and a 2-minute timer re-loads it if anything else flushed it. A
+`/dev/kfd`/`renderD*` node with any "other" permission bit is narrowed to mode `0660`, group `render`,
+only when llama-swap has the render group; display nodes (`card*`) are only reported. Supervised units (llama-swap, gateway, `claude-rc*`, krutrok render, op tool, envelope
+units) are not in user slices and are unaffected; llama-swap's `OOMScoreAdjust=900` is unchanged.
+
+```bash
+# from the Mac checkout. SHA = the approved full merge commit on main; the bytes come from it,
+# never from the working tree, and nothing runs unless the SHA checks out. Use plan first, then apply.
+f=$(mktemp) && git fetch origin && [[ $SHA =~ ^[0-9a-f]{40}$ ]] \
+  && git merge-base --is-ancestor "$SHA" origin/main && git show "$SHA:deploy/host-guard/install.sh" >"$f" \
+  && ssh m5 't=$(mktemp) && cat >"$t" && sudo bash "$t" plan; rc=$?; rm -f "$t"; exit $rc' <"$f"; rc=$?; rm -f "$f"; (exit $rc)
+sudo m5-host-guard lift 120                     # maintenance window: memory cap off, self-restores; holds the M5 job queue (INFER-604)
+sudo m5-host-guard rollback                     # remove everything
+```
+
+GPU evaluation envelopes that launch their model with `systemd-run --user` (for example
+`scripts/achilles-glm52-m5.sh`, the INFER-583 canary) lose the GPU groups and sit under the 16G
+login cap after apply. They are blocked until INFER-599 ships a launcher bound to the verified
+exclusive maintenance window and held through cleanup and restoration (AGENTS.md, INFER-563); no
+envelope plan replaces that.
+Apply refuses while a login session holds the GPU. Verify exits 3 ("GPU barrier INCOMPLETE")
+while login processes still carry the render group (log out / restart tmux) or a device stays
+world-accessible.
+
+Another tailnet port needs a merged INFER change first (ADR-010); only then
+`sudo ALLOW_TCP="22 8080 <port>" m5-host-guard apply`. Residual risk: an account with passwordless sudo can still
+escape; other projects' agents must not log in as the owner (INFER-596). Detection: INFER-594.
+
 ### Credential-safe authenticated capability smoke test
 
 Before credential preflight, a repository checkout with Node.js 20+ can inspect local
@@ -934,6 +990,9 @@ abort workflow in [`docs/credential-lifecycle-runbook.md`](../docs/credential-li
 The immediate `keys rotate` ceremony below is retained only for the already-reviewed #98 dedicated
 owner-key recovery path; it is not the default for migrating a live consumer because it has no
 overlap window.
+The planned renewal of the dedicated `gateway-owner` key before it expires is the guided
+`m5 … rotate-owner` overlap ceremony described under "Dedicated `gateway-owner` migration" in that
+runbook (INFER-602).
 
 The live gateway's active keystore (plus any explicitly configured gateway environment keys) is
 the authentication source of truth. The macOS Keychain item used by `m5-auth` is a client-side copy,
@@ -969,11 +1028,11 @@ For #98 owner-key recovery only, when both paths reach the authoritative gateway
 credential is genuinely stale:
 
 1. In a private interactive terminal on the live M5, inspect the logical rotation family with
-   `npx tsx src/homeserver/cli.ts keys list --all`. Identify the intended logical owner alias and
+   `gwcli keys list --all`. Identify the intended logical owner alias and
    confirm it is a dedicated owner-tier **admin-scope** key with its intended quota and parallelism
    limits. Do not paste that output into a public ticket if local aliases are sensitive.
 2. Rotate that logical family atomically with
-   `npx tsx src/homeserver/cli.ts keys rotate --alias <logical-alias>`. Do not use a
+   `gwcli keys rotate --alias <logical-alias>`. Do not use a
    revoke-then-mint sequence; rotation preserves the tier/scope/limits and avoids the occupied-alias
    failure described in the CLI documentation. Never target a `-rN` child alias. A failed mint
    rolls the transaction back, but a successful rotation intentionally makes the retired bearer
@@ -1089,3 +1148,5 @@ repository's open issues.
 - [`ONBOARDING.md`](./ONBOARDING.md) — what you send a friend.
 - [`SLA.md`](./SLA.md) — the published best-effort service level.
 - [`../src/homeserver/README.md`](../src/homeserver/README.md) — component internals + full gateway API table.
+- [`../docs/m5-observe.md`](../docs/m5-observe.md) — read-only host observer (`deploy/m5-observe/`,
+  INFER-594): what runs where, listeners, memory/GPU, OOM kills; installed by the owner as root.
