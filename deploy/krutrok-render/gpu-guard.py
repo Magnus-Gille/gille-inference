@@ -27,8 +27,10 @@ only the 512 MiB VRAM carve-out), so this guard supplies the two checks the disp
 
   gpu-guard.py fence  READY DONE UNIT
       a share of the kernel lock in its own transient unit, outside the dispatcher's cgroup: held
-      until the job slice is proven empty and DONE exists or UNIT (the dispatcher) has ended. Then it polls every POLL_MS until the dispatcher
-      sends SIGTERM. The job is stopped (STOPFILE written with the reason, then `systemctl kill
+      until the job slice is proven empty and DONE exists or UNIT (the dispatcher) has ended;
+      READY is removed when it lets go.
+
+  (watch, continued) After READY it polls every POLL_MS until the dispatcher sends SIGTERM. The job is stopped (STOPFILE written with the reason, then `systemctl kill
       --signal=SIGKILL KILLPATTERN` until the job slice is empty, at most DRAIN_S seconds) when
         - the job's clients hold more than JOB_MAX_MIB of GPU memory,
         - another workload wants the GPU: the durable GPU lease gets a holder or a waiter, a DRM
@@ -522,6 +524,11 @@ def fence(job_slice, ready, done, unit):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)  # stopping it early would drop the fence
     try:
         lock = os.open(os.environ.get("LOCK_FILE", ""), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return 1
+    if not immutable(lock):  # the same file the guard and the gate insist on
+        return 1
+    try:
         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except OSError:
         return 1
@@ -542,6 +549,10 @@ def fence(job_slice, ready, done, unit):
             pass
         time.sleep(0.5)
     os.close(lock)
+    try:
+        os.unlink(ready)
+    except OSError:
+        pass
     return 0
 
 

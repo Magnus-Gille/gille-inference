@@ -968,8 +968,12 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       expect(spawnSync("flock", ["-x", "-n", lk, "true"]).status).toBe(1); // dispatcher, guard and step hold it
       sh("krutrok-render cancel " + b);
       expect(await done).toBe(0);
-      // All shares go with the job: the fence unit's within its next poll once the slice is empty.
-      expect(spawnSync("flock", ["-x", "-w", "5", lk, "true"]).status).toBe(0);
+      // All shares go with the job: gpu_end waits for the fence to let go before anything else runs.
+      expect(spawnSync("flock", ["-x", "-n", lk, "true"]).status).toBe(0);
+      // The fence is its own unit, out of reach of the patterns that stop the job's units.
+      const names = units().map((u) => u[0]);
+      expect(names).toContain(`krutrok-gpufence-${b}`);
+      expect(names.filter((n) => n.startsWith(`krutrok-render-${b}-`)).some((n) => n.includes("fence"))).toBe(false);
     }, 30_000);
 
     it("stops a GPU job when its window is closed and another one opened before the next poll", async () => {
@@ -1261,13 +1265,12 @@ kill -TERM $g 2>/dev/null; wait $g`, "guard", ...args], {
         writeFileSync(join(T, "gpu/cg/m5jobs.slice/m5jobs-krrender.slice/cgroup.events"), "populated 0\n");
         expect(await a.exited).toBe(0);
         expect(held()).toBe(false);
+        expect(existsSync(ready)).toBe(false); // it says it has let go
         // The dispatcher service ended without gpu_end: an empty slice and an inactive unit suffice.
-        rmSync(ready); rmSync(done);
+        rmSync(done);
         const b = fence("inactive");
-        await waitReady();
-        expect(await b.exited).toBe(0);
+        expect(await b.exited).toBe(0); // took its share, then let go at once
         // A lease holder has the lock: no fence.
-        rmSync(ready);
         const holder = spawn("flock", ["-x", lk, "-c", "echo held; exec cat >/dev/null"], { stdio: ["pipe", "pipe", "ignore"] });
         await new Promise<void>((ok) => holder.stdout!.once("data", () => ok()));
         expect(await fence("active").exited).toBe(1);

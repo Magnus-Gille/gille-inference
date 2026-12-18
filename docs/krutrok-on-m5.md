@@ -456,10 +456,11 @@ but root can rename, replace or remove it or its path, so a running step and a n
 always lock the same inode (the guard refuses a lock file without the flag). Lease holders never
 create it. The guard and a separate fence hold their own shared locks too, given up only once the
 job slice is proven empty (its `cgroup.events` reads `populated 0`, or the slice is gone; an
-unreadable state keeps the lock). The fence (`krutrok-render-<id>-fence`) is its own transient
+unreadable state keeps the lock). The fence (`krutrok-gpufence-<id>`) is its own transient
 unit, outside the dispatcher's cgroup: it stays until the slice is empty and the dispatcher is done
-with the GPU or its service has ended, so a step that drops its own lock cannot let a holder in
-early even if the dispatcher service and the guard die together. The gateway's `/healthz` reports `gpuLease: {flock: 2, dirId, flockId, writable}`; the
+with the GPU or its service has ended (the dispatcher waits up to a minute for it before the next
+unit starts in the shared slice), so a step that drops its own lock cannot let a holder in
+early even if the dispatcher service and the guard die together. The gateway's `/healthz` reports `gpuLease: {flock: 3, dirId, flockId, writable}`; the
 dispatcher's `free` check (each job) and the guard (at start and every 2 s) refuse the GPU unless
 the running gateway confirms this contract for this very directory and lock file, so a rolled-back
 or reconfigured gateway means CPU only for new jobs.
@@ -467,7 +468,7 @@ or reconfigured gateway means CPU only for new jobs.
 **Before rolling the gateway back to a build without the lock, or changing its lease directory**
 (a host change of its own): `sudo krutrok-render gpu-window close`, then
 `sudo systemctl stop krutrok-render-dispatch.path krutrok-render-dispatch.service`, and deploy
-only once `systemctl list-units --all 'krutrok-render-*-fence.service'` lists nothing running:
+only once `systemctl list-units --all 'krutrok-gpufence-*.service'` lists nothing running:
 a fence ends only after the job slice is proven empty, GPU probes included. An older gateway does
 not take the lock, so a GPU step still running could overlap its first lease. Start the path unit
 again afterwards.

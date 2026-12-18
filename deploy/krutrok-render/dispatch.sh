@@ -385,13 +385,14 @@ gpu_decide() {  # $1 "job" or "probe": sets use_gpu (1 = may use the GPU now), g
 gpu_start() {  # give the next job units the render node, under the GPU guard; fails (gpu_why set)
   local n
   rm -f -- "$SPOOL/$id/gpu-stop" "$SPOOL/$id/gpu-stop.ready" "$SPOOL/$id/gpu-stop.lock"
-  # A second, independent fence, outside this service's cgroup (its own transient unit): a share
+  # A second, independent fence, outside this service's cgroup (its own transient unit, named so
+  # that no krutrok-render-$id-* pattern that stops the job's units can reach it): a share
   # of the kernel lock given up only once the job slice is proven empty and gpu_end is done, or
   # this service has ended (after ExecStopPost stopped the slice). A lease holder waits for it like
   # for the guard's and the steps' own shares, whatever happens to this script.
   rm -f -- "$SPOOL/$id/gpu-fence.ready" "$SPOOL/$id/gpu-fence.done"
   gpu_fence=1
-  systemd-run --quiet --collect --service-type=exec --unit="krutrok-render-$id-fence" \
+  systemd-run --quiet --collect --service-type=exec --unit="krutrok-gpufence-$id" \
     -p "Environment=JOB_SLICE=$gpu_cgroup" -p "Environment=LOCK_FILE=$GPU_LOCK_FILE" \
     /usr/bin/python3 -I "$LIB/gpu-guard.py" fence "$SPOOL/$id/gpu-fence.ready" "$SPOOL/$id/gpu-fence.done" \
     krutrok-render-dispatch.service 9>&- </dev/null >/dev/null 2>&1 || true
@@ -453,6 +454,13 @@ gpu_end() {  # take the render node away again, stop the guard, then let the fen
   if [ "${gpu_fence:-0}" = 1 ]; then
     : >"$SPOOL/$id/gpu-fence.done"
     gpu_fence=0
+    # Let it go before the next unit starts in the shared slice (packaging, the next job), or it
+    # could hold production off through CPU work. It removes its ready file when it has let go.
+    local n
+    for n in $(seq 1 600); do
+      [ -e "$SPOOL/$id/gpu-fence.ready" ] || break
+      sleep 0.1
+    done
   fi
 }
 

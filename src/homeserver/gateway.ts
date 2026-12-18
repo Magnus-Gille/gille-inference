@@ -205,7 +205,6 @@ import {
   type GatewayTraceHandle,
 } from "./tracing.js";
 
-
 /**
  * Authenticated LAN gateway — the "endpoint with suitable auth" that sits in front of
  * LM Studio. LM Studio's own server ignores its API key, so this gateway is what makes
