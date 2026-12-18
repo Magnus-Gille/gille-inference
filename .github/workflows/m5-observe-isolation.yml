@@ -1,17 +1,9 @@
-name: m5-observe isolation (INFER-631)
+name: m5-observe isolation
 
 on:
   push:
     branches: [main]
-    paths:
-      - deploy/m5-observe/**
-      - tests/m5-observe-isolation/**
-      - .github/workflows/m5-observe-isolation.yml
   pull_request:
-    paths:
-      - deploy/m5-observe/**
-      - tests/m5-observe-isolation/**
-      - .github/workflows/m5-observe-isolation.yml
 
 permissions:
   contents: read
