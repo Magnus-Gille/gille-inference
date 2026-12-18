@@ -48,6 +48,11 @@ function startUpstream(): Promise<void> {
     req.on("end", () => {
       upstreamHits++;
       lastUpstreamBody = Buffer.concat(chunks).toString();
+      if (req.url?.startsWith("/upstream/") && req.url.endsWith("/apply-template")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ prompt: "<|im_start|>user\nhi<|im_end|>\n" }));
+        return;
+      }
       if (req.url?.startsWith("/upstream/") && req.url.endsWith("/tokenize")) {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify(tokenizerReply));
@@ -160,6 +165,7 @@ let openKey = "";
 let scopedKey = "";
 let creditKey = "";
 let grantKey = "";
+let utilKey = "";
 
 beforeAll(async () => {
   const dir = mkdtempSync(join(tmpdir(), "hs-mcp-test-"));
@@ -190,6 +196,7 @@ beforeAll(async () => {
   scopedKey = mintKey({ alias: "mcp-scoped", tier: "guest", modelAllowList: ["only-this-model"] }, DEFAULTS).plaintextKey;
   creditKey = mintKey({ alias: "mcp-credit", tier: "guest", creditLimit: 100_000 }, DEFAULTS).plaintextKey;
   grantKey = mintKey({ alias: "mcp-grant", tier: "guest", modelAllowList: ["swarm-grant-model"] }, DEFAULTS).plaintextKey;
+  utilKey = mintKey({ alias: "rest-prompt-util", tier: "guest", modelAllowList: ["swarm-grant-model"], rpm: 100 }, DEFAULTS).plaintextKey;
 
   const gw = await import("../src/homeserver/gateway.js");
   const handle = await gw.startGateway();
@@ -1027,6 +1034,42 @@ describe("MCP grant-only models (INFER-574)", () => {
     const ask = (await (await call("ask", { model: "swarm-grant-model", prompt: "hi" }, grantKey)).json()) as ToolResult;
     expect(ask.result.isError).toBe(false);
     expect(upstreamHits).toBe(hitsBefore + 1);
+  });
+});
+
+describe("REST prompt utilities (INFER-627)", () => {
+  const post = (path: string, body: unknown, key?: string) => fetch(`http://127.0.0.1:${gatewayPort}${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) },
+    body: JSON.stringify(body),
+  });
+
+  it("gives a granted key the model server's own template and tokens", async () => {
+    const applied = await post("/v1/models/swarm-grant-model/apply-template", { messages: [{ role: "user", content: "hi" }], tools: [] }, utilKey);
+    expect(applied.status).toBe(200);
+    expect(await applied.json()).toEqual({ prompt: "<|im_start|>user\nhi<|im_end|>\n" });
+    expect(JSON.parse(lastUpstreamBody)).toEqual({ messages: [{ role: "user", content: "hi" }], tools: [] });
+    tokenizerReply = { tokens: [11, 12] };
+    const tok = await post("/v1/models/swarm-grant-model/tokenize", { content: "hi", add_special: true }, utilKey);
+    expect(tok.status).toBe(200);
+    expect(await tok.json()).toEqual({ tokens: [11, 12] });
+    expect(JSON.parse(lastUpstreamBody)).toEqual({ content: "hi", add_special: true });
+  });
+
+  it("keeps the grant-only model closed to other keys and to anonymous callers", async () => {
+    const hitsBefore = upstreamHits;
+    const denied = await post("/v1/models/swarm-grant-model/tokenize", { content: "hi" }, openKey);
+    expect(denied.status).toBe(403);
+    expect(((await denied.json()) as { error: { code: string } }).error.code).toBe("model_not_allowed");
+    expect((await post("/v1/models/swarm-grant-model/tokenize", { content: "hi" })).status).toBe(401);
+    expect(upstreamHits).toBe(hitsBefore);
+  });
+
+  it("rejects a body that is not JSON", async () => {
+    const r = await fetch(`http://127.0.0.1:${gatewayPort}/v1/models/swarm-grant-model/tokenize`, {
+      method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${utilKey}` }, body: "{",
+    });
+    expect(r.status).toBe(400);
   });
 });
 
