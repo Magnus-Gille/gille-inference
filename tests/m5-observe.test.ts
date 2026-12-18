@@ -611,7 +611,15 @@ describe("m5-observe collector", () => {
     const filler = Array.from({ length: 8000 }, (_, i) => tcpLine(100 + i, "0100007F", 40000, 1000, 900000 + i).replace(" 0A ", " 01 ")).join("\n");
     put("/proc/net/tcp", tcp + filler + "\n");
     const snap = collect();
-    expect(snap.alerts.find((a: any) => a.kind === "exposed_listener" && a.key.endsWith(":400"))).toMatchObject({ inodes_truncated: true });
+    const key = snap.alerts.find((a: any) => a.kind === "exposed_listener" && a.key.endsWith(":400")).key;
+    expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ inodes_truncated: true });
+    // A complete fd scan with an unreadable table: the listener's row is unseen, which proves nothing.
+    rmSync(join(root, "proc/net/tcp"));
+    expect(collect().alerts.find((a: any) => a.key === key)).toMatchObject({ severity: "critical" });
+    expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain('"cleared"');
+    // Readable again without the row: closed.
+    put("/proc/net/tcp", tcp.split("\n").filter((l) => !l.includes(" 1003 ")).join("\n"));
+    expect(collect().alerts.find((a: any) => a.key === key)).toBeUndefined();
   });
 
   it.skipIf(process.getuid?.() === 0)("INFER-631: a listener first seen in a partial scan is judged by its endpoint", () => {

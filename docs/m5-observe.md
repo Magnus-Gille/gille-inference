@@ -154,7 +154,7 @@ be enabled (it reloads `/etc/apparmor.d` at boot; the unit has `Wants=`/`After=`
   collecting unless it is `m5-observe-collector (enforce)`. A profile reloaded in complain mode
   therefore stops collection, and the stale snapshot is pushed as `observer-stale`.
 - **Refused or capped fd scans:** a process whose fd list or links are refused, or whose scan hits
-  `MAX_FDS`, keeps the listener and process
+  `MAX_FDS` (and, for listener alerts, a socket table that is unreadable or cut), keeps the listener and process
   alerts it had while it lives, at no lower severity, marked "(unverified: fd scan refused)". So
   the notifier never sends `cleared` on missing evidence. A carried listener alert also needs its
   endpoint still in the socket table (readable without fd access), or, when every socket behind it

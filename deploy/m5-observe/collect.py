@@ -1289,7 +1289,9 @@ def collect(ctx):
 
     # A capped scan is as incomplete as a refused one: what lies past the cap is not seen either.
     denied = set(fd_denied) | set(fd_capped_pids)
-    if denied:
+    # An unreadable or cut socket table hides listeners even from a complete fd scan.
+    net_gap = set(getattr(ctx, "net_incomplete", set()))
+    if denied or net_gap:
         have = {a["key"]: a for a in alerts}
         # States written before INFER-631 hold neither severity nor the listener's start time: take
         # both from the previous snapshot, which has them.
@@ -1304,6 +1306,7 @@ def collect(ctx):
         for k, a in prev_alerts.items():
             if a.get("kind") not in ("unsupervised_process", "exposed_listener"):
                 continue
+            table_gap = False
             if a.get("kind") == "unsupervised_process":
                 parts = k.rsplit(":", 2)
             else:  # listener keys carry no start time: it is stored beside them
@@ -1313,6 +1316,7 @@ def collect(ctx):
                 ep = rest.rsplit(":", 2)
                 if len(ep) != 3 or not ep[1].isdigit():
                     continue
+                table_gap = proto in net_gap
                 # The socket's inode when recorded: a socket closed and reopened on the same
                 # endpoint (by the same process) is a new socket and the old alert is closed.
                 if proto not in getattr(ctx, "net_incomplete", set()):
@@ -1331,7 +1335,7 @@ def collect(ctx):
             pid = int(parts[1])
             p = by_pid.get(pid)
             # A process now supervised (its unit added to the policy) no longer warrants either alert.
-            if pid not in denied or p is None or p["supervised"]:
+            if (pid not in denied and not table_gap) or p is None or p["supervised"]:
                 continue
             # Same process only: boot id and start ticks (immune to clock steps) when recorded,
             # else the wall-clock start time of older states. A reused pid inherits nothing.
