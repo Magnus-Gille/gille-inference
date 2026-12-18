@@ -461,6 +461,8 @@ gpu_end() {  # take the render node away again, stop the guard, then let the fen
       [ -e "$SPOOL/$id/gpu-fence.ready" ] || break
       sleep 0.1
     done
+    # Still held: it lets go once the slice is proven empty (production waits meanwhile).
+    [ ! -e "$SPOOL/$id/gpu-fence.ready" ] || log "$id: the GPU fence still holds its lock after 60 s"
   fi
 }
 
