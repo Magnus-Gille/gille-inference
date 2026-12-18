@@ -5,7 +5,7 @@ import { parseOverlapSeconds, planStatusFromRotations, rotateOwnerKey } from "..
 const OLD = "hs_owner_old-never-print";
 const NEW = "hs_owner_new-never-print";
 const PUBLIC = "https://inference.example.test";
-const TAILNET = "http://100.64.0.9:8080";
+const TAILNET = "http://100.64.0.10:8080";
 const PLAN = "rot_planABC123";
 
 type Call = { command: string; args: string[]; input: string; env?: Record<string, string> };
@@ -55,7 +55,7 @@ function harness(overrides: {
   const remote = { ...remoteDefaults, ...overrides.remote };
   const run = async (command: string, args: string[], options: { input?: string; env?: Record<string, string> } = {}) => {
     calls.push({ command, args, input: options.input ?? "", env: options.env });
-    if (command === "tailscale") return { code: 0, stdout: "100.64.0.9\n", stderr: "" };
+    if (command === "tailscale") return { code: 0, stdout: "100.64.0.10\n", stderr: "" };
     if (command === "security") return { code: 0, stdout: `${state.keychain}\n`, stderr: "" };
     if (command === "script") {
       const token = (options.input ?? "").split("\n")[0];
