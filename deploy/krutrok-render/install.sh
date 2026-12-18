@@ -242,6 +242,17 @@ gpu_extra_gib() {  # the GPU memory budget a GPU job adds to its job-queue lease
   echo $(((10#$GPU_JOB_MAX_MIB + 1023) / 1024))  # base 10, as gpu-guard.py reads it
 }
 
+gateway_lease_dir() {  # the running gateway's effective HOMESERVER_GPU_LEASE_DIR (config.ts default ./data/gpu-leases)
+  local pid d
+  pid=$(systemctl show -p MainPID --value home-gateway.service 2>/dev/null) || true
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || die "home-gateway.service is not running; its GPU lease directory cannot be checked"
+  d=$(tr '\0' '\n' <"$P/proc/$pid/environ" | sed -n 's/^HOMESERVER_GPU_LEASE_DIR=//p' | tail -n1) \
+    || die "cannot read the gateway's environment"
+  d=${d:-./data/gpu-leases}
+  [[ $d == /* ]] || d=$(readlink -f "$P/proc/$pid/cwd")/$d
+  readlink -f "$d"
+}
+
 check_gpu() {  # sets GPU_PDEV; only the configured render node of one AMD GPU, opened by group render
   case $GPU in
     off) return 0 ;;
@@ -271,7 +282,8 @@ check_gpu() {  # sets GPU_PDEV; only the configured render node of one AMD GPU, 
   [ -r "$P/sys/bus/pci/devices/$GPU_PDEV/mem_info_gtt_used" ] && [ -r "$P/sys/bus/pci/devices/$GPU_PDEV/mem_info_vram_used" ] \
     || die "the amdgpu memory counters of $GPU_PDEV are not readable"
   [[ $GPU_LEASE_DIR == /* ]] && [ -d "$GPU_LEASE_DIR" ] && [ ! -L "$GPU_LEASE_DIR" ] \
-    || die "GPU_LEASE_DIR ($GPU_LEASE_DIR) is not the gateway's GPU lease directory; set it to HOMESERVER_GPU_LEASE_DIR"
+    && [ "$(readlink -f "$GPU_LEASE_DIR")" = "$(gateway_lease_dir)" ] \
+    || die "GPU_LEASE_DIR ($GPU_LEASE_DIR) is not the running gateway's GPU lease directory; set it to its HOMESERVER_GPU_LEASE_DIR"
   compgen -G "/usr/share/vulkan/icd.d/radeon_icd*.json" >/dev/null || die "the RADV Vulkan driver is missing (sudo apt install mesa-vulkan-drivers)"
   # The guard must be able to read the GPU's state, or it would stop every GPU job.
   local rc=0

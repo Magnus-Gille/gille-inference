@@ -412,6 +412,12 @@ quiesce() {  # no unit of ours runs or is still being started: the launcher has 
 gpu_end() {  # take the render node away again and stop the guard
   GPU_PROPS=() gpu_live=0
   if [ -n "$gpu_watch" ]; then
+    # The explicit acknowledgement the guard needs before it gives the GPU lease back: no phase is
+    # running or being launched (callers end or quiesce every phase first). A SIGTERM alone, as
+    # systemd sends one to the whole service when it stops, never releases the lease.
+    if [ -z "${phase_pid:-}" ] && [ -n "${id:-}" ] && [ -d "$SPOOL/$id" ]; then
+      : >"$SPOOL/$id/gpu-stop.done"
+    fi
     kill "$gpu_watch" 2>/dev/null || true
     wait "$gpu_watch" 2>/dev/null || true
     gpu_watch=""

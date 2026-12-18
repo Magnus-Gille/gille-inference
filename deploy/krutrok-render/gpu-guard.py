@@ -30,9 +30,10 @@ only the 512 MiB VRAM carve-out), so this guard supplies the two checks the disp
         - the clock passes UNTIL (epoch seconds: the end of the art session window),
         - anything needed for these checks cannot be read (fail closed).
       After a stop it keeps the lease, and keeps killing the step units, until the dispatcher
-      sends SIGTERM (it does once it has stopped starting GPU steps) or exits. On the way out it kills the step units until the job holds no GPU
-      client (at most DRAIN_S seconds) and only then releases the lease; if that cannot be shown
-      the lease stays, and the gateway reclaims it once the heartbeat is stale.
+      sends SIGTERM or exits. It gives the lease back only when the dispatcher has written
+      STOPFILE.done (no step can start any more), and after killing the step units until the job
+      slice is empty and the job holds no GPU client (at most DRAIN_S seconds). If that cannot be
+      shown the lease stays, and the gateway reclaims it once the heartbeat is stale.
 
 Settings come from the environment (the dispatcher passes them from render.conf):
   JOB_SLICE        cgroup path of the job slice, e.g. /m5jobs.slice/m5jobs-krrender.slice
@@ -473,9 +474,12 @@ def watch(pdev, job_slice, stopfile, until, pattern):
         return 3 if STOPPED else 0  # the dispatcher is done with the GPU steps
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        # Give the GPU back only once no step of the job can still use it. If that cannot be shown,
-        # the lease stays and the gateway reclaims it once the heartbeat is stale.
-        if lease.held and drain(pdev, job_slice, pattern, drain_s):
+        # Give the GPU back only once no step of the job can still use it: the dispatcher has
+        # acknowledged that it launches nothing more (STOPFILE.done; a SIGTERM alone may come from
+        # systemd stopping the whole service while a launch is in flight), the job slice is empty
+        # and the job holds no GPU client. Otherwise the lease stays, and the gateway reclaims it
+        # once the heartbeat is stale.
+        if lease.held and os.path.isfile(stopfile + ".done") and drain(pdev, job_slice, pattern, drain_s):
             lease.release()
 
 

@@ -75,10 +75,9 @@ if [ "$cmd" = gpu-window ]; then
   close)
     [ $# = 2 ] || die "usage: krutrok-render gpu-window close"
     # The same lock as open: a close never reports success while an open is still publishing.
-    if [ -d "$wdir" ]; then
-      exec 7>"$wdir/lock"
-      flock -w 10 7 || die "another window change is in progress"
-    fi
+    install -d -o root -g root -m 0755 "$wdir"
+    exec 7>"$wdir/lock"
+    flock -w 10 7 || die "another window change is in progress"
     rm -f -- "$GPU_WINDOW"
     echo "art session window closed; a running GPU job is stopped within seconds"
     ;;

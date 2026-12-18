@@ -1032,6 +1032,7 @@ python3 -I "$G" "$@" & g=$!
 while kill -0 $g 2>/dev/null && [ ! -s "$3" ]; do sleep 0.05; done
 sleep 0.5
 if [ -d "$LEASE_DIR/.holder" ]; then echo held; else echo free; fi >"$3.lease-at-gpu-end"
+: >"$3.done"
 kill -TERM $g 2>/dev/null; wait $g`, "guard", ...args], {
         env: { ...env, G: join(DIR, "gpu-guard.py"), JOB_SLICE: "/m5jobs.slice/m5jobs-krrender.slice", LEASE_DIR: join(T, "gpu/lease"), DRAIN_S: "1", ...extra }, encoding: "utf8", timeout: 20_000,
       });
@@ -1108,6 +1109,7 @@ kill -TERM $g 2>/dev/null; wait $g`, "guard", ...args], {
         expect(JSON.parse(readFileSync(join(lease, ".holder/owner.json"), "utf8")).heartbeatAt).toBeGreaterThan(owner.heartbeatAt);
         // Heartbeats are staged outside `.holder`, so a guard killed mid-write never leaves it non-empty.
         expect(readdirSync(join(lease, ".holder"))).toEqual(["owner.json"]);
+        writeFileSync(stopFile() + ".done", ""); // the dispatcher's acknowledgement (gpu_end)
         p.kill("SIGTERM");
         expect(await exited).toBe(0);
         expect(readdirSync(lease)).toEqual([]);
@@ -1128,6 +1130,21 @@ kill -TERM $g 2>/dev/null; wait $g`, "guard", ...args], {
         expect(guard(["watch", PDEV, stopFile(), String(Math.floor(Date.now() / 1000) - 1), "krutrok-render-x-s*.service"]).status).toBe(3);
         expect(readdirSync(join(T, "gpu/lease"))).toEqual([]);
       });
+
+      it("keeps the lease on a SIGTERM without the dispatcher's acknowledgement (systemd stopping the service)", async () => {
+        const lease = join(T, "gpu/lease");
+        const p = spawn("python3", ["-I", join(DIR, "gpu-guard.py"), "watch", PDEV, stopFile(), until(), "krutrok-render-x-s*.service"],
+          { env: { ...env, JOB_SLICE: "/m5jobs.slice/m5jobs-krrender.slice", LEASE_DIR: lease, DRAIN_S: "1" }, stdio: "ignore" });
+        const exited = new Promise<number | null>((ok) => p.on("exit", ok));
+        const t0 = Date.now();
+        while (!existsSync(stopFile() + ".ready")) {
+          if (Date.now() - t0 > 10_000) throw new Error("the guard never got ready");
+          await new Promise((ok) => setTimeout(ok, 50));
+        }
+        p.kill("SIGTERM");
+        await exited;
+        expect(existsSync(join(lease, ".holder/owner.json"))).toBe(true); // the gateway reclaims it once stale
+      }, 20_000);
 
       it("stops the job when the gateway reclaims the lease", async () => {
         const lease = join(T, "gpu/lease");

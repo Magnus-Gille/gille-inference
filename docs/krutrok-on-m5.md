@@ -458,8 +458,9 @@ After a stop the guard keeps the lease (and keeps killing the step units) until 
 stopped starting GPU steps and tells it so; the dispatcher also starts no phase once the stop file
 is there. Then, as when the steps end normally, the guard kills the step units until the job holds
 no GPU client and the job slice holds no process at all (at most 15 s), and only then releases
-the lease (the dispatcher, on any exit, first waits for a step launch in progress to end and stops
-the slice), so a waiter never starts GPU work
+the lease, and only after the dispatcher has acknowledged that it launches nothing more (it waits
+for a launch in progress to end and stops the slice first; a SIGTERM alone, as systemd sends when
+it stops the service, never releases it), so a waiter never starts GPU work
 next to a render step. If that cannot be shown the lease stays held, and the gateway reclaims it
 once the heartbeat is stale (30 s). The job then ends `failed` with the reason (for example `stopped: production needs the GPU`). The
 guard is a soft limit (polling); the hard bound is that the GPU is free of production when a job
@@ -484,7 +485,9 @@ guard stops the running GPU job.
 
 1. `sudo GPU=probe bash deploy/krutrok-render/install.sh install` from the merge commit's plain
    checkout (add `GPU_LEASE_DIR=<the gateway's HOMESERVER_GPU_LEASE_DIR>` if it is not
-   `/var/lib/gille-inference/gateway/data/gpu-leases`; install refuses a missing directory).
+   `/var/lib/gille-inference/gateway/data/gpu-leases`). Install and verify compare it with the
+   running gateway's effective lease directory (its environment, else `./data/gpu-leases` in its
+   working directory) and refuse a mismatch, or a stopped gateway.
    Prerequisites: `mesa-vulkan-drivers` (RADV), the render node owned by group `render`.
 2. Test window: open a window, unload the models through the gateway, then
    `sudo bash deploy/krutrok-render/install.sh gpu-probe`. It asks the dispatcher service for the
