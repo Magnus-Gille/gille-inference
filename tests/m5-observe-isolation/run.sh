@@ -13,6 +13,15 @@ for path in /etc/m5-observe /var/lib/m5-observe /etc/apparmor.d/m5-observe-colle
   [[ ! -e $path ]] || { echo "refusing: $path already exists" >&2; exit 2; }
 done
 target_unit=m5-observe-ci-target.service
+diagnose() {
+  local rc=$?
+  if (( rc != 0 )); then
+    echo "== diagnostics (rc $rc)"
+    journalctl -u m5-observe.service -u m5-observe-ci-attack.service -u m5-observe-ci-control.service --no-pager -n 80 || true
+    journalctl -k --no-pager -g 'apparmor=' -n 80 || true
+  fi
+}
+trap diagnose EXIT
 marker="M5CI$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 
 # A fake, non-secret notifier credential where the installer looks for it.
