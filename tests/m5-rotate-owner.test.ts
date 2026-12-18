@@ -8,7 +8,7 @@ const PUBLIC = "https://inference.example.test";
 const TAILNET = "http://100.64.0.10:8080";
 const PLAN = "rot_planABC123";
 
-type Call = { command: string; args: string[]; input: string; env?: Record<string, string> };
+type Call = { command: string; args: string[]; input: string; env?: Record<string, string>; timeoutMs?: number };
 
 function stageOutput(token = NEW) {
   return [
@@ -53,8 +53,8 @@ function harness(overrides: {
     }),
   };
   const remote = { ...remoteDefaults, ...overrides.remote };
-  const run = async (command: string, args: string[], options: { input?: string; env?: Record<string, string> } = {}) => {
-    calls.push({ command, args, input: options.input ?? "", env: options.env });
+  const run = async (command: string, args: string[], options: { input?: string; env?: Record<string, string>; timeoutMs?: number } = {}) => {
+    calls.push({ command, args, input: options.input ?? "", env: options.env, timeoutMs: options.timeoutMs });
     if (command === "tailscale") return { code: 0, stdout: "100.64.0.10\n", stderr: "" };
     if (command === "security") return { code: 0, stdout: `${state.keychain}\n`, stderr: "" };
     if (command === "script") {
@@ -142,6 +142,9 @@ describe("m5 rotate-owner overlap ceremony (INFER-602)", () => {
     const store = h.calls.find((call) => call.command === "script")!;
     expect(store.args).toEqual(["-q", "/dev/null", "/usr/bin/security", "add-generic-password", "-U", "-a", "gateway-owner", "-s", "gille-inference", "-w"]);
     expect(store.input).toBe(`${NEW}\n${NEW}\n`);
+    // Keychain steps leave the owner time to answer a macOS access dialog.
+    expect(store.timeoutMs).toBe(180_000);
+    expect(h.calls.find((call) => call.command === "security")!.timeoutMs).toBe(180_000);
     // Both m5-auth checks run against the profile's public base and the default Keychain item.
     const checks = h.calls.filter((call) => call.command === "/opt/m5-auth");
     expect(checks.map((call) => call.args)).toEqual([["--check"], ["--check", "--tailnet"]]);
