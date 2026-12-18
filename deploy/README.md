@@ -141,15 +141,13 @@ to point here rather than re-describing the topology.
   `git -C /home/magnus/home-server-eval rev-parse` fails with "not a git repository". There is no
   local history to diff against on the box; `.deployed-commit` (below) is the only record of
   deployed identity.
-- Deployed commit: **`f291e9e2aee8f0540dd07d6638e8b4b494b8b5e5`** (INFER-518, OAuth 2.1 on
-  `POST /mcp`), accepted 2026-11-18 after the gateway restart at 16:15:22 UTC. The deploy passed
-  tailnet health, the authenticated capability probe, the public-edge check and the autonomy
-  timer; `verify` matched the marker and source hashes. OAuth was enabled in the private
-  environment file. Through the public hostname, both OAuth metadata documents returned 200, an
-  unauthenticated `POST /mcp` returned 401 with the `resource_metadata` challenge, and the
-  metadata GET was not blocked by Cloudflare for `Claude-User` or `python-httpx` user agents. The
-  previously deployed commit, and the rollback target, is
-  `c79360e4fe993e7f16f6c81a6204a7aea3f1deac`. This line is a convenience and goes stale;
+- Deployed commit: **`09f963eb5aef9cdb487e3cb09af934ea09552e39`** (INFER-597, CPU eval lane, with
+  the INFER-621 project-unit fix), accepted 2026-12-18 after the gateway restart at about 07:51 UTC.
+  The deploy passed tailnet health, the authenticated capability probe, the public-edge check and
+  the autonomy timer. `HOMESERVER_EVAL_CPU_MODELS=josev-2b,laya` was added to the private
+  environment file first, and the eval lane passed its acceptance checks with a temporary scoped
+  key. The previously deployed commit, and the rollback target, is
+  `27a1de8c7cbfd88b1f5c46d20da0bb83b2bbd8c3`. This line is a convenience and goes stale;
   `scripts/deploy-gateway.sh verify` reads the live marker and is the source of truth.
 - Paired client: **`1.5.3`**, unchanged in this gateway rollout. Its installation from a verified
   local tarball and the npm publication blocker were recorded on 2026-10-04; registry publication
