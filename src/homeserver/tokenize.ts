@@ -2,6 +2,7 @@
 import type { HomeserverConfig } from "./config.js";
 import type { McpPrincipal } from "./mcp.js";
 import { AdmissionController, AdmissionRejected } from "./admission.js";
+import { lookupActiveKeyByAlias } from "./keystore.js";
 import { admitHostMemoryWithLease, dispatchHoldingLease, type HostMemoryAdmissionDeps, type StartLease } from "./host-memory-admission.js";
 import { getRunningSnapshot } from "./model-admin.js";
 import { assertModelKey } from "./model-admin-contract.js";
@@ -102,7 +103,10 @@ export async function runTokenize(args: Record<string, unknown>, ctx: TokenizeCo
   let timer: NodeJS.Timeout | undefined;
   try {
     release = await ctx.controller.acquire({ lane: principal.tier, requestedModel: model, keyMaxParallel: principal.maxParallel,
-      keyInflight: ctx.inflight.current(principal.alias), keyId: principal.alias, route: "tokenize" });
+      keyInflight: ctx.inflight.current(principal.alias), keyId: principal.alias, route: "tokenize",
+      ...(principal.keyHash !== null
+        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
+        : {}) });
     ctx.inflight.inc(principal.alias); counted = true;
     const admission = await admitHostMemoryWithLease(cfg.hostMemoryAdmission, model, ctx.hostMemoryAdmission ?? { getRunning: getRunningSnapshot });
     const memory = admission.rejection;

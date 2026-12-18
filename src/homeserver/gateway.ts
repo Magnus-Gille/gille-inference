@@ -34,7 +34,9 @@ import { resetRoutingTable, loadRoutingTable } from "./routing-table.js";
 import { parseHuginExperimentOutcomeBundle, importHuginExperimentOutcome } from "./experiment-import.js";
 import {
   lookupKey,
+  lookupActiveKeyByAlias,
   topUpCredits,
+  updateKeyLimits,
   CreditTopUpError,
   mintKey,
   revokeKey,
@@ -1511,6 +1513,9 @@ async function admitAndMeterLogged(
           keyInflight: keyInflight.get(principal.alias) ?? 0,
           keyId: principal.alias,
           route: admissionRoute ?? surface,
+          ...(principal.keyHash !== null
+            ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
+            : {}),
         }, admissionGone.signal),
       );
       // A grant and disconnect can meet before this continuation runs. Release that grant
@@ -3791,6 +3796,9 @@ async function handleAudioTranscriptionAdmitted(
       keyInflight: keyInflight.get(principal.alias) ?? 0,
       keyId: principal.alias,
       route: "audio",
+      ...(principal.keyHash !== null
+        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
+        : {}),
     });
     const waited = Date.now() - admitStart;
     lctx.queueWaitMs = waited > 5 ? waited : null;
@@ -4153,6 +4161,9 @@ async function handleImageGeneration(
       keyInflight: keyInflight.get(principal.alias) ?? 0,
       keyId: principal.alias,
       route: "image",
+      ...(principal.keyHash !== null
+        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
+        : {}),
       displayModel: parsed.model,
     });
     const waited = Date.now() - admitStart;
@@ -4316,7 +4327,10 @@ async function handleAdminLoad(req: IncomingMessage, res: ServerResponse,
     // exclusion. Check memory only after the slot is held, immediately before backend start.
     release = await controller.acquire({ lane: principal.tier as Lane,
       requestedModel: body.modelKey, keyId: principal.alias, route: "admin_load",
-      keyMaxParallel: principal.maxParallel, keyInflight: keyInflight.get(principal.alias) ?? 0 });
+      keyMaxParallel: principal.maxParallel, keyInflight: keyInflight.get(principal.alias) ?? 0,
+      ...(principal.keyHash !== null
+        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
+        : {}) });
     lctx.admission = "admitted";
     incInflight(principal.alias);
     const r = await loadModel(body.modelKey, {
@@ -7210,6 +7224,49 @@ export async function handleRequest(
         } else throw error;
       }
       lctx.status = res.statusCode; lctx.outcome = res.statusCode < 300 ? "ok" : "error"; lctx.admission = "n/a";
+      return;
+    }
+    if (path === "/admin/keys/limits" && method === "POST") {
+      if (!requireAdmin()) return;
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const body = JSON.parse(await readBody(req)) as Record<string, unknown>;
+        const allowed = new Set(["alias", "rpm", "tpm", "dailyTokenBudget", "maxParallel"]);
+        if (
+          !body || Array.isArray(body) || typeof body !== "object"
+          || Object.keys(body).some((key) => !allowed.has(key))
+          || typeof body["alias"] !== "string" || body["alias"].length === 0
+        ) {
+          sendError(res, makeError("invalid_request_error", {
+            message: "Require 'alias' and at least one of rpm, tpm, dailyTokenBudget, maxParallel.",
+          }));
+        } else {
+          const updated = updateKeyLimits(body["alias"], {
+            rpm: body["rpm"] as number | undefined,
+            tpm: body["tpm"] as number | undefined,
+            dailyTokenBudget: body["dailyTokenBudget"] as number | undefined,
+            maxParallel: body["maxParallel"] as number | undefined,
+          });
+          if (!updated) {
+            sendError(res, makeError("not_found", { message: "No such active key." }));
+            res.statusCode = 404;
+          } else {
+            controller.kickQueue();
+            sendJson(res, 200, { key: updated });
+          }
+        }
+      } catch (error) {
+        if (error instanceof SyntaxError) {
+          sendError(res, makeError("invalid_request_error", { message: "Body must be valid JSON." }));
+        } else if (error instanceof InvalidParamError) {
+          sendError(res, makeError("invalid_request_error", { param: error.param, message: error.message }));
+        } else {
+          throw error;
+        }
+      }
+      lctx.status = res.statusCode;
+      lctx.outcome = res.statusCode < 300 ? "ok" : res.statusCode === 404 ? "not_found" : "error";
+      lctx.admission = "n/a";
       return;
     }
     if (path === "/admin/keys/systemone-grants" && method === "POST") {

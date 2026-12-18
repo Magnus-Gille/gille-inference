@@ -62,7 +62,7 @@ import {
 import type { HuginRequestStamp, LearningTaskCapabilityEpoch } from "./learning-task-contract.js";
 import { getKeyFileRootsByHash, isKeyHashActive, type KeyScope } from "./keystore.js";
 import { isOAuthGrantActive, isOAuthGrantUsable } from "./oauth.js";
-import { lookupActiveKeyByHash } from "./keystore.js";
+import { lookupActiveKeyByAlias, lookupActiveKeyByHash } from "./keystore.js";
 import { AskJobStore, DEFAULT_ASK_JOB_LIMITS, type AskJobLimits, type AskJobNotRunReason, type AskJobSubmitRefusal } from "./ask-jobs.js";
 import type { KeyFileRoot } from "./blind-context.js";
 // #33: reuse PR #32's exact derivation VERBATIM (never fork it) — see orchestrator.ts's
@@ -1180,6 +1180,9 @@ export async function runChatCompletion(
       keyInflight: inflight.current(principal.alias),
       keyId: principal.alias,
       route: "ask",
+      ...(principal.keyHash !== null
+        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
+        : {}),
       ...(args.admissionInternal === true ? { internalRetry: true } : {}),
     }, args.abortSignal);
   } catch (err) {

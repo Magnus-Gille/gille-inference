@@ -25,6 +25,7 @@ import {
   credentialInventoryReadOnly,
   buildCredentialPlan,
   restrictKey,
+  updateKeyLimits,
   setKeyFileRoots,
   getKeyFileRootsByAlias,
   listKeys,
@@ -192,7 +193,7 @@ export function strictNumFlag(
   const raw = v.trim();
   if (raw === "") throw new Error(`keys: --${name} requires a numeric value`);
   const n = Number(raw);
-  if (!Number.isFinite(n)) throw new Error(`keys: --${name} must be a number (got '${v}')`);
+  if (!Number.isFinite(n)) throw new Error(`keys: --${name} must be a finite number`);
   return n;
 }
 
@@ -621,6 +622,37 @@ export function cmdKeys(args: ParsedArgs): void {
     return;
   }
 
+  if (sub === "limits") {
+    loadEnv();
+    const allowed = new Set(["alias", "rpm", "tpm", "daily", "parallel"]);
+    for (const name of Object.keys(args.flags)) {
+      if (!allowed.has(name)) throw new Error(`keys limits: unknown flag --${name}`);
+    }
+    const alias = typeof args.flags["alias"] === "string" ? args.flags["alias"] : undefined;
+    const rpm = strictNumFlag(args.flags, "rpm");
+    const tpm = strictNumFlag(args.flags, "tpm");
+    const dailyTokenBudget = strictNumFlag(args.flags, "daily");
+    const maxParallel = strictNumFlag(args.flags, "parallel");
+    if (!alias || (rpm === undefined && tpm === undefined && dailyTokenBudget === undefined && maxParallel === undefined)) {
+      throw new Error(
+        "usage: keys limits --alias A [--rpm N] [--tpm N] [--daily N] [--parallel N]\n" +
+        "  Updates rate/concurrency limits on an active key in place without rotating it."
+      );
+    }
+    const updated = updateKeyLimits(alias, {
+      ...(rpm !== undefined ? { rpm } : {}),
+      ...(tpm !== undefined ? { tpm } : {}),
+      ...(dailyTokenBudget !== undefined ? { dailyTokenBudget } : {}),
+      ...(maxParallel !== undefined ? { maxParallel } : {}),
+    });
+    if (!updated) throw new Error("keys limits: no such active key");
+    console.log(
+      `✓ updated limits for '${updated.alias}': ` +
+      `parallel=${updated.maxParallel} rpm=${updated.rpm} tpm=${updated.tpm} daily=${updated.dailyTokenBudget}`
+    );
+    return;
+  }
+
   if (sub === "restrict") {
     const allowed = new Set(["alias", "scope", "expires-in", "dry-run"]);
     for (const name of Object.keys(args.flags)) {
@@ -929,7 +961,7 @@ export function cmdKeys(args: ParsedArgs): void {
     return;
   }
 
-  console.log("usage: keys <mint|rotate|list|revoke|invite|invites|restrict|files> ...");
+  console.log("usage: keys <mint|rotate|list|revoke|invite|invites|restrict|limits|files> ...");
 }
 
 function strFlag(flags: Record<string, string | boolean>, name: string): string | undefined {

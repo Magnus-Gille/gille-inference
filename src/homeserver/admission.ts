@@ -88,6 +88,8 @@ export interface AdmissionRequest {
   keyId?: string; // stable identity for this key; required for drainQueue per-key re-check
   /** Short fixed route label for the admin occupancy view (INFER-638), e.g. `chat`, `ask`. */
   route?: string;
+  /** Live cap lookup for queued owner waiters when key limits change in place (INFER-641). */
+  resolveKeyMaxParallel?: () => number | undefined;
   /** Occupancy-view attribution when `keyId`/`requestedModel` describe a worker, not the caller. */
   displayKey?: string;
   displayModel?: string | null;
@@ -456,15 +458,29 @@ export class AdmissionController {
       }
     }
     if (signal?.aborted) throw new AdmissionCancelled();
+    // Re-resolve live per-key cap after any background drain so a cap lowered to 0 takes effect.
+    let liveKeyMaxParallel = req.keyMaxParallel;
+    if (req.resolveKeyMaxParallel !== undefined) {
+      try {
+        liveKeyMaxParallel = req.resolveKeyMaxParallel() ?? req.keyMaxParallel;
+      } catch {
+        if (req.internalRetry !== true) this.recordRejection("key_parallel_cap");
+        throw new AdmissionRejected(this.retryAfterAtCapSeconds, "key_parallel_cap");
+      }
+    }
     // INFER-528: the caller's per-key count is incremented only after its own async work (host
     // memory admission) completes, so it can lag behind slots this controller already granted.
     // Decide on the larger of the two, as queued admission already does via drainQueue.
     const ownKeyInflight = req.keyId !== undefined ? (this.keyInflight.get(req.keyId) ?? 0) : 0;
-    const decision = admit(this.state(), { ...req, keyInflight: Math.max(req.keyInflight, ownKeyInflight) }, {
-      ownerQueueMaxMs: this.ownerQueueMaxMs,
-      retryAfterAtCapSeconds: this.retryAfterAtCapSeconds,
-      maintenanceRetryAfterSeconds: this.maintenanceRetryAfterSeconds,
-    });
+    const decision = admit(
+      this.state(),
+      { ...req, keyMaxParallel: liveKeyMaxParallel, keyInflight: Math.max(req.keyInflight, ownKeyInflight) },
+      {
+        ownerQueueMaxMs: this.ownerQueueMaxMs,
+        retryAfterAtCapSeconds: this.retryAfterAtCapSeconds,
+        maintenanceRetryAfterSeconds: this.maintenanceRetryAfterSeconds,
+      }
+    );
 
     if (decision.decision === "admit") {
       this.inflight++;
@@ -567,6 +583,12 @@ export class AdmissionController {
     };
   }
 
+  /** Re-evaluate queued waiters after an out-of-band limit change (INFER-641). */
+  kickQueue(): void {
+    this.drainQueue();
+    for (const lane of this.lanes) lane.drainQueue();
+  }
+
   private drainQueue(): void {
     // Owner waiters that pre-date an exclusive window must not slip through when the current
     // holder releases. They remain queued until the window is explicitly restored or their
@@ -578,9 +600,28 @@ export class AdmissionController {
     let i = 0;
     while (this.inflight < this.maxInflight && i < this.ownerWaiters.length) {
       const w = this.ownerWaiters[i];
-      // Re-check per-key cap using the controller's own tracking.
+      // Re-check per-key cap using the controller's own tracking and any live cap lookup.
       const currentKeyInflight = w.keyId !== undefined ? (this.keyInflight.get(w.keyId) ?? 0) : 0;
-      if (currentKeyInflight >= w.keyMaxParallel) {
+      let liveCap = w.keyMaxParallel;
+      if (w.req.resolveKeyMaxParallel !== undefined) {
+        try {
+          liveCap = w.req.resolveKeyMaxParallel() ?? w.keyMaxParallel;
+        } catch {
+          this.ownerWaiters.splice(i, 1);
+          w.cleanup();
+          if (w.req.internalRetry !== true) this.recordRejection("key_parallel_cap");
+          w.reject(new AdmissionRejected(this.retryAfterAtCapSeconds, "key_parallel_cap"));
+          continue;
+        }
+      }
+      if (liveCap <= 0) {
+        this.ownerWaiters.splice(i, 1);
+        w.cleanup();
+        if (w.req.internalRetry !== true) this.recordRejection("key_parallel_cap");
+        w.reject(new AdmissionRejected(this.retryAfterAtCapSeconds, "key_parallel_cap"));
+        continue;
+      }
+      if (currentKeyInflight >= liveCap) {
         // This waiter is capped; leave it queued and try the next one.
         i++;
         continue;
@@ -684,6 +725,14 @@ export class AdmissionController {
   private queuedViews(nowMs: number, trustedModel: TrustedModelPredicate | undefined): AdmissionQueuedView[] {
     return this.ownerWaiters.slice(0, ADMISSION_QUEUE_VIEW_LIMIT).map((w, index) => {
       const meta = slotMeta(w.id, w.req, w.enqueuedAtMs, false);
+      let liveCap = w.keyMaxParallel;
+      if (w.req.resolveKeyMaxParallel !== undefined) {
+        try {
+          liveCap = w.req.resolveKeyMaxParallel() ?? w.keyMaxParallel;
+        } catch {
+          liveCap = 0;
+        }
+      }
       return {
         id: w.id,
         position: index,
@@ -693,7 +742,7 @@ export class AdmissionController {
         route: meta.route,
         enqueuedAt: new Date(w.enqueuedAtMs).toISOString(),
         waitMs: Math.max(0, nowMs - w.enqueuedAtMs),
-        keyCapped: w.keyId !== undefined && (this.keyInflight.get(w.keyId) ?? 0) >= w.keyMaxParallel,
+        keyCapped: w.keyId !== undefined && (this.keyInflight.get(w.keyId) ?? 0) >= liveCap,
       };
     });
   }
