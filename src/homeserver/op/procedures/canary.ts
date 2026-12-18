@@ -146,6 +146,11 @@ export function createCanaryProcedure(paths: CanaryPaths = DEFAULT_CANARY_PATHS)
         `RuntimeMaxSec=${windowSeconds() - 120}`,
         `TimeoutStopSec=${STOP_TIMEOUT_SECONDS}`,
         "KillMode=mixed",
+        // The INFER-595 host guard removed human accounts from render/video; this unit runs as
+        // the owner and its transient llama-server needs the GPU nodes (narrowed to group render).
+        // The unit itself holds the verified exclusive window and proves every server stopped
+        // before releasing it, which is what INFER-599 requires of a GPU envelope launcher.
+        "SupplementaryGroups=render video",
       ],
       credentials: ctx.credentialPath === null ? [] : [{ name: "maintenance-key", path: ctx.credentialPath }],
       command: mode === "dry-run"

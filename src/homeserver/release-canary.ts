@@ -29,6 +29,12 @@ export interface CanaryConfig {
   runtimeBin: string;
   port: number;
   windowSeconds: number;
+  /**
+   * Usable host memory the canary needs before its first server starts (GiB). Below it the run
+   * stops without starting a server: a large model must not squeeze resident production models.
+   * Defaults to the 8 GiB floor.
+   */
+  minStartUsableGiB: number;
   arms: CanaryArm[];
 }
 
@@ -44,6 +50,9 @@ export const CANARY_LIMITS = {
   /** Port range reserved for transient canary servers (5920 was qwen4, 5921 LFM3). */
   minPort: 5920,
   maxPort: 5929,
+  /** Bounds for minStartUsableGiB: never below the running floor, never above the host. */
+  minStartUsableGiB: 8,
+  maxStartUsableGiB: 120,
 } as const;
 
 /** A plain token for argv: no shell is ever used, but odd bytes are still refused. */
@@ -90,9 +99,13 @@ export function parseCanaryConfig(text: string): CanaryConfig {
     fail("not valid JSON");
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("must be an object");
-  const known = new Set(["ticket", "model", "gguf", "ggufSha256", "runtimeBin", "port", "windowSeconds", "arms"]);
+  const known = new Set(["ticket", "model", "gguf", "ggufSha256", "runtimeBin", "port", "windowSeconds", "minStartUsableGiB", "arms"]);
   for (const key of Object.keys(raw)) if (!known.has(key)) fail(`unknown field ${key}`);
   const { ticket, model, gguf, ggufSha256, runtimeBin, port, windowSeconds, arms } = raw;
+  const minStartUsableGiB = raw["minStartUsableGiB"] ?? CANARY_LIMITS.minStartUsableGiB;
+  if (typeof minStartUsableGiB !== "number" || !Number.isInteger(minStartUsableGiB) || minStartUsableGiB < CANARY_LIMITS.minStartUsableGiB || minStartUsableGiB > CANARY_LIMITS.maxStartUsableGiB) {
+    fail(`minStartUsableGiB must be an integer ${CANARY_LIMITS.minStartUsableGiB}–${CANARY_LIMITS.maxStartUsableGiB}`);
+  }
   if (typeof ticket !== "string" || !/^INFER-\d{1,5}$/.test(ticket)) fail("ticket must be INFER-<n>");
   if (typeof model !== "string" || !MODEL.test(model)) fail("model must be a lowercase model id");
   for (const [name, p] of [["gguf", gguf], ["runtimeBin", runtimeBin]] as const) {
@@ -132,7 +145,14 @@ export function parseCanaryConfig(text: string): CanaryConfig {
   if (parsed.some((a, i) => a.required && parsed.slice(0, i).some((b) => !b.required))) {
     fail("required arms must come before optional ones");
   }
-  return { ticket, model, gguf: gguf as string, ggufSha256, runtimeBin: runtimeBin as string, port, windowSeconds, arms: parsed };
+  return { ticket, model, gguf: gguf as string, ggufSha256, runtimeBin: runtimeBin as string, port, windowSeconds, minStartUsableGiB, arms: parsed };
+}
+
+/** Why the first server may not start, or null: usable memory below the config's start floor. */
+export function startFloorViolation(config: Pick<CanaryConfig, "minStartUsableGiB">, usableBytes: number): string | null {
+  const floor = config.minStartUsableGiB * 1024 ** 3;
+  if (usableBytes >= floor) return null;
+  return `usable memory ${(usableBytes / 1024 ** 3).toFixed(1)} GiB is below the start floor of ${config.minStartUsableGiB} GiB`;
 }
 
 export function canaryOrigin(config: CanaryConfig): string {

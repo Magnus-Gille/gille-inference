@@ -141,6 +141,8 @@ describe("op canary", () => {
     ]);
     expect(argv).toContain(`RuntimeMaxSec=${RUNTIME_MAX_SECONDS}`);
     expect(argv).toContain(`TimeoutStopSec=${STOP_TIMEOUT_SECONDS}`);
+    // The host guard (INFER-595) took render/video from the owner; the unit grants them itself.
+    expect(argv).toContain("SupplementaryGroups=render video");
     // Lifetimes: unit runtime < window end < key expiry, with the stop grace in between.
     expect(RUNTIME_MAX_SECONDS).toBeLessThan(WINDOW_SECONDS);
     expect(KEY_TTL_SECONDS).toBeGreaterThan(WINDOW_SECONDS + STOP_TIMEOUT_SECONDS);

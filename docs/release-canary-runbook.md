@@ -53,6 +53,20 @@ It never loads or unloads a model in llama-swap, and never changes the roster, t
 configuration, firewall or any key other than its own. Promotion is a separate step with its own
 owner confirmation (INFER-563).
 
+## GPU access and start floor (INFER-637)
+
+The INFER-595 host guard removed human accounts from `render`/`video` and narrowed `/dev/kfd` and
+`/dev/dri/renderD*` to group `render`. The canary unit runs as the owner, so it sets
+`SupplementaryGroups=render video` itself (the dry-run unit does not: it starts no server). This is
+the only GPU grant: the same unit opens the verified exclusive window, bounds its lifetime with
+`RuntimeMaxSec` before the window ends, and releases the window only after every server it started
+is proven stopped. Other GPU envelope launchers stay blocked until INFER-599.
+
+`minStartUsableGiB` (optional, integer 8–120, default 8) is checked in the preflight and again
+after the drain, before the first server starts. Below it the run stops without starting a server
+(verdict NO-GO), so a large model never squeezes a resident production model. The 8 GiB floor
+during the arms is unchanged.
+
 ## Verdict
 
 `GO` only when every required arm ran, its server became healthy and stopped cleanly, the suite
@@ -63,7 +77,7 @@ answers stay on the box.
 ## Adding the next model
 
 Change `deploy/canary/current.json` in a PR: model id, GGUF path and sha256, runtime binary, port
-(5920–5929), window (≤ 5400 s) and arms. The parser refuses flags the runner sets itself
+(5920–5929), window (≤ 5400 s), optional start floor (`minStartUsableGiB`) and arms. The parser refuses flags the runner sets itself
 (`--host`, `--port`, `--alias`, `-m`, API keys, …) by allowing only a fixed list of server and
 suite flags (so an argparse abbreviation such as `--base` cannot slip through), shell
 metacharacters, paths outside `/home/magnus` and windows shorter than 40 minutes.

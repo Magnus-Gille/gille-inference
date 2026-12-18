@@ -60,6 +60,7 @@ import {
   readSuiteResults,
   renderCanarySummary,
   residencyProblems,
+  startFloorViolation,
   serverArgv,
   suiteArgv,
   toolcallRunArgv,
@@ -246,6 +247,8 @@ async function staticProblems(inputs: Inputs, outRoot: string): Promise<{ proble
   const sample = await readSample(inputs.gpuPci);
   if (sample.oomKill === null) problems.push("oom_kill unreadable");
   if (sample.usableBytes < CANARY_LIMITS.minUsableBytes) problems.push("usable memory below 8 GiB");
+  const startFloor = startFloorViolation(config, sample.usableBytes);
+  if (startFloor !== null) problems.push(startFloor);
   const disk = diskFreeBytes(outRoot);
   if (disk === null || disk < CANARY_LIMITS.minDiskFreeBytes) problems.push("less than 30 GB free disk");
   let runnerRelease: string | null = null;
@@ -581,6 +584,11 @@ async function main(): Promise<void> {
             // A fresh check after the drain and before any server starts.
             await tick();
             await checkWindow(signal).catch((err: unknown) => trip(errorText(err)));
+            // The drain may have let a model load; re-check the start floor before any server.
+            if (!signal.aborted) {
+              const floor = startFloorViolation(config, (await readSample(inputs.gpuPci)).usableBytes);
+              if (floor !== null) trip(floor);
+            }
             for (const arm of config.arms) {
               const left = (childDeadlineAt - Date.now()) / 1000;
               if (signal.aborted) {

@@ -15,6 +15,7 @@ import {
   readSuiteResults,
   renderCanarySummary,
   residencyProblems,
+  startFloorViolation,
   serverArgv,
   suiteArgv,
   toolcallRunArgv,
@@ -72,8 +73,21 @@ describe("canary config", () => {
     ["a flag=value form", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--reasoning-budget=0"]; }],
     ["a negative value", (c: Record<string, unknown>) => { arms(c)[0]!["serverArgs"] = ["--reasoning-budget", "-1"]; }],
     ["a bad sha256", (c: Record<string, unknown>) => { c["ggufSha256"] = "abc"; }],
+    ["a start floor below the running floor", (c: Record<string, unknown>) => { c["minStartUsableGiB"] = 4; }],
+    ["a start floor above the host", (c: Record<string, unknown>) => { c["minStartUsableGiB"] = 200; }],
+    ["a fractional start floor", (c: Record<string, unknown>) => { c["minStartUsableGiB"] = 60.5; }],
   ])("refuses %s", (_name, fn) => {
     expect(() => parseCanaryConfig(mutate(fn))).toThrow(/canary config/);
+  });
+
+  it("defaults the start floor to the running floor and enforces a configured one", () => {
+    const base = parseCanaryConfig(TEXT);
+    expect(base.minStartUsableGiB).toBe(CANARY_LIMITS.minStartUsableGiB);
+    const big = parseCanaryConfig(mutate((c) => { c["minStartUsableGiB"] = 72; }));
+    expect(big.minStartUsableGiB).toBe(72);
+    expect(startFloorViolation(big, 80 * 1024 ** 3)).toBeNull();
+    expect(startFloorViolation(big, 71.5 * 1024 ** 3)).toBe("usable memory 71.5 GiB is below the start floor of 72 GiB");
+    expect(startFloorViolation(base, 8 * 1024 ** 3)).toBeNull();
   });
 
   it("accepts the thinking controls", () => {
