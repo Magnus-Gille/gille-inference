@@ -120,9 +120,12 @@ successful prompt injection could exfiltrate them. The `Read`/`Edit` denies do n
 The owner accepted this residual risk for `dronelab` on 2026-12-15 (INFER-621) and for `sagascript` on 2026-12-17 (INFER-590), both under the ADR-010 exception; revoke paths: `claude auth logout` /
 claude.ai session revoke for the login, `gh repo deploy-key delete <id>` for the key.
 
-Pushing `main` is denied by pattern, and bare, forced, deleting, pruning and `git <opts> push`
-pushes still prompt, but patterns are bypassable (implicit upstream, combined short flags,
-`bash -c`, scripts). Only a repository ruleset the deploy key cannot bypass protects `main`; GitHub
+Pushing `main` is denied by pattern (also as `git <opts> push`), and bare, forced, deleting and
+pruning pushes still prompt, but patterns are bypassable (implicit upstream, combined short flags,
+`bash -c`, scripts). Acceptance on 2026-12-18 showed `git -C <dir> push --dry-run origin HEAD:main`
+ran without a prompt (probably because Claude Code treats `git push --dry-run` as read-only, so the `git * push *` ask
+rule did not apply, and `git push *` denies do not match `git -C`); the `git * push …main` denies
+now cover that form. Claude Code's own docs say Bash rules are not a security boundary. Only a repository ruleset the deploy key cannot bypass protects `main`; GitHub
 offers rulesets on private repositories only with a paid plan. Where none exists, the owner's
 `ACCEPT_UNPROMPTED_PUSH` explicitly accepts that `main` can be overwritten; restore it from any
 clone (`git push --force-with-lease origin <good-sha>:main` by the owner) and revoke the deploy key.
@@ -141,7 +144,7 @@ and the private `/tmp`, `git`, `python3`/`pytest`/`pip`/`uv`, `bash`/`sh`/`./scr
 as URL: the host rule denies `curl *localhost*`), `hf`, and common read/file/process commands
 (`ls`, `cat`, `tail`, `free`, `pgrep -f -- …`, `ss`, `find`, `wc`, `gzip`, `sha256sum`, `mkdir`, `cp`,
 `mv`, `rm`, `kill` and so on). Denied: push to `main` (`git push * main`, `*:main`,
-`refs/heads/main`), `--mirror`, `--all`, reading or editing `~/.ssh` with the file tools, editing `~/.claude.json`, shell profiles and
+`refs/heads/main`, also as `git * push …`), `--mirror`, `--all`, reading or editing `~/.ssh` with the file tools, editing `~/.claude.json`, shell profiles and
 `~/.local/bin`. Still prompted: bare `git push`, forced, deleting and pruning pushes, `git <options> push`, edits outside
 `~/work`, and every command not on the list (for example general `curl` or `wget`).
 

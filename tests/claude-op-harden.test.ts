@@ -416,6 +416,8 @@ describe("claude-op project allowlist (INFER-621)", () => {
     const { allow, ask, deny } = dronelab.permissions as Record<string, string[]>;
     expect(deny).toEqual(expect.arrayContaining([
       "Bash(git push * main)", "Bash(git push *:main)", "Bash(git push *refs/heads/main*)", "Edit(~/.ssh/**)",
+      // Global-option forms (git -C dir push ...): 12-18 acceptance showed they bypass "git push *".
+      "Bash(git * push * main)", "Bash(git * push *:main)", "Bash(git * push *refs/heads/main*)",
     ]));
     expect(ask).toEqual(expect.arrayContaining(["Bash(git push)", "Bash(git push *--force*)", "Bash(git * push *)"]));
     expect(allow).toContain("Edit(~/work/**)");
