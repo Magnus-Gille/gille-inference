@@ -42,6 +42,15 @@ describe("parseImageRequest — model + tier resolution", () => {
     expect(Object.keys(IMAGE_MODELS).sort()).toEqual([...IMAGE_MODEL_IDS].sort());
   });
 
+  it("rejects Object.prototype key names as unknown models with 400 (INFER-639)", () => {
+    // A bare `IMAGE_MODELS[model]` lookup would resolve inherited members instead of rejecting.
+    for (const model of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+      const error = err({ prompt: "a", model });
+      expect(error.status).toBe(400);
+      expect(error.message).toContain("Unknown image model");
+    }
+  });
+
   it("rejects an unknown model with 400", () => {
     const e = err({ prompt: "a", model: "dall-e-3" });
     expect(e.status).toBe(400);

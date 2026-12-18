@@ -88,7 +88,9 @@ export function parseImageRequest(
     return bad("model", "Missing required field 'model'.");
   }
   const model = body["model"];
-  const tier = IMAGE_MODELS[model];
+  // Own-property check: a bare lookup would resolve inherited Object.prototype members
+  // (`constructor`, `toString`, ... ) and accept them as known models (INFER-639).
+  const tier = Object.hasOwn(IMAGE_MODELS, model) ? IMAGE_MODELS[model] : undefined;
   if (tier === undefined) {
     return bad("model", `Unknown image model '${model}'. Valid models: ${IMAGE_MODEL_IDS.join(", ")}.`);
   }
