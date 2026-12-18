@@ -5116,6 +5116,22 @@ async function handleRenderRoute(
 }
 
 /**
+ * INFER-638: the admin admission view shows a model only when it is a server-owned id: the trusted
+ * backend catalogue or a model this gateway is configured to serve. Anything else is "unknown".
+ */
+function adminTrustedModel(cfg: HomeserverConfig): (model: string) => boolean {
+  const configured = [
+    ...configuredDelegateModelIds(cfg),
+    cfg.codeLoopModel,
+    ...cfg.systemOneModels,
+    ...cfg.embeddingModels,
+    ...(cfg.evalCpuModels ?? []).map((m) => m.id),
+    ...IMAGE_MODEL_IDS,
+  ];
+  return (model) => canonicalizeModelFromTrustedCatalogue(model, configured) === model;
+}
+
+/**
  * INFER-638: content-blind view of queued/running async jobs for `GET /admin/admission`. A store
  * that is switched off reports so; stores that cannot be listed cheaply are named under
  * `notCovered`. Their GPU work still shows in the admission slots while it runs.
@@ -7386,7 +7402,7 @@ export async function handleRequest(
     if (path === "/admin/admission" && method === "GET") {
       if (!requireAdmin()) return;
       sendJson(res, 200, {
-        ...controller.occupancy(),
+        ...controller.occupancy(adminTrustedModel(cfg)),
         asyncJobs: adminAsyncJobs(cfg, askJobStore),
       });
       lctx.status = 200;
@@ -7541,6 +7557,10 @@ export async function handleRequest(
     lctx.totalMs = Date.now() - startMs;
     // INFER-638: every host-memory refusal ends here with this outcome, whichever handler made it.
     if (lctx.outcome === "memory_refused") controller.recordRejection("memory_admission");
+    // The SystemOne proxy maps a backend 503 to a client-visible server_busy after admission.
+    else if (lctx.errorClass === "server_busy" && lctx.outcome === "upstream_unavailable") {
+      controller.recordRejection("upstream_busy");
+    }
     if (traceHandle?.enabled) {
       const traceOutcome = traceOutcomeOverride ?? lctx.outcome;
       const traceErrorClass = traceErrorClassOverride ?? lctx.errorClass;

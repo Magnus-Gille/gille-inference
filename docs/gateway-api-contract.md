@@ -1054,7 +1054,7 @@ explicitly ineligible for joined learning-task evidence.
 
 Answers "why is the gateway busy?" without exposing content. Admin scope only; every other key gets
 the same `403 route_not_allowed` as `/admin/maintenance`. No inference, backend call, model load,
-maintenance change or other mutation.
+maintenance change or admission-state mutation.
 
 ```ts
 interface AdmissionView {
@@ -1068,7 +1068,7 @@ interface AdmissionView {
     kind: "request" | "background"; // background = preemptible measurement lease
     lane: "owner" | "guest" | null;
     key: string | null;             // key alias (never the key or its hash); an image job shows its submitter
-    model: string | null;           // identifier-shaped ids only; any other client-supplied value is "unrecognized"
+    model: string | null;           // server-owned ids only (trusted catalogue or configured models); else "unknown"
     route: string | null;           // chat | systemone | embedding | delegate | ask | tokenize | prompt_<utility> | audio | image | admin_load | background
     admittedAt: string;
     ageMs: number;
@@ -1086,7 +1086,7 @@ interface AdmissionView {
   rejections: {
     windowSeconds: 300;             // rolling window, 10 s buckets
     total: number;
-    byReason: Record<"maintenance" | "key_parallel_cap" | "at_capacity" | "owner_queue_timeout" | "memory_admission" | "lane_busy", number>;
+    byReason: Record<"maintenance" | "key_parallel_cap" | "at_capacity" | "owner_queue_timeout" | "memory_admission" | "lane_busy" | "upstream_busy", number>;
   };
   asyncJobs: {
     ask: { enabled: boolean; jobs: Array<{ id: string; state: "queued" | "running"; tasks: number; done: number; failed: number; queuePosition: number | null; createdAt: string; startedAt: string | null }> };
@@ -1100,8 +1100,12 @@ Reason classes: `maintenance` (fence engaged), `key_parallel_cap` (the key's `ma
 `at_capacity` (guest with every slot taken), `owner_queue_timeout` (owner waited the full queue
 bound), `memory_admission` (host-memory admission refused a model start; answered as
 `m5_memory_busy`; counted for HTTP, MCP `ask`, tokenize and prompt-utility refusals), `lane_busy`
-(single-flight audio-upload or embedding lane occupied). Counts cover client-visible refusals on the
-GPU controller and its linked lanes; the async image worker's internal retries are excluded. Ask jobs
+(single-flight audio-upload or embedding lane occupied), `upstream_busy` (an admitted SystemOne
+request whose backend answered 503, returned as `server_busy`). Counts cover client-visible refusals
+on the GPU controller and its linked lanes, over a monotonic clock; retries inside async ask jobs and
+the async image worker are excluded (their outcome is reported in the job). Like every
+authenticated route, a call updates the key's usage counters and the request log; it changes no
+admission, model or service state. Ask jobs
 omit their owner because the owner binding is a credential hash; each running task appears in
 `slots` under its key alias with route `ask`. Code-loop turns appear as `chat` slots.
 

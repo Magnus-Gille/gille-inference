@@ -9,6 +9,9 @@ import {
 
 // INFER-638: content-blind occupancy view and attributable server_busy reasons.
 
+const REJECTION_BUCKET_MS_FOR_TEST = 10_000;
+const TRUST = (model: string): boolean => ["m1", "m2", "m3", "cpu-model", "image-flux"].includes(model);
+
 function clock(startMs = Date.UTC(2026, 11, 18, 12, 0, 0)) {
   let t = startMs;
   return { now: () => t, advance: (ms: number) => { t += ms; } };
@@ -43,11 +46,11 @@ describe("admit() reject reasons", () => {
   });
 });
 
-describe("AdmissionController.occupancy()", () => {
+describe("AdmissionController.occupancy(TRUST)", () => {
   it("is empty on a fresh controller", () => {
     const c = clock();
     const ctrl = new AdmissionController({ maxInflight: 2, ownerQueueMaxMs: 1000, retryAfterAtCapSeconds: 2, now: c.now });
-    const occ = ctrl.occupancy();
+    const occ = ctrl.occupancy(TRUST);
     expect(occ).toMatchObject({
       observedAt: new Date(c.now()).toISOString(),
       coverage: "gateway_admitted_only",
@@ -72,7 +75,7 @@ describe("AdmissionController.occupancy()", () => {
     const waiting = ctrl.acquire(ownerReq({ keyId: "bob", requestedModel: "m3", route: "tokenize" }));
     c.advance(250);
 
-    let occ = ctrl.occupancy();
+    let occ = ctrl.occupancy(TRUST);
     expect(occ.inflight).toBe(2);
     expect(occ.slots).toEqual([
       expect.objectContaining({ kind: "request", lane: "owner", key: "alice", model: "m1", route: "chat", ageMs: 1_750, queued: false }),
@@ -85,7 +88,7 @@ describe("AdmissionController.occupancy()", () => {
     releaseA();
     releaseA(); // idempotent: must not drop another slot
     const releaseC = await waiting;
-    occ = ctrl.occupancy();
+    occ = ctrl.occupancy(TRUST);
     expect(occ.inflight).toBe(2);
     expect(occ.queued).toEqual([]);
     expect(occ.slots.map((s) => s.key)).toEqual(["guest-1", "bob"]);
@@ -93,7 +96,7 @@ describe("AdmissionController.occupancy()", () => {
 
     releaseB();
     releaseC();
-    expect(ctrl.occupancy()).toMatchObject({ inflight: 0, slots: [], queued: [] });
+    expect(ctrl.occupancy(TRUST)).toMatchObject({ inflight: 0, slots: [], queued: [] });
   });
 
   it("flags a waiter held back by its own key cap", async () => {
@@ -103,28 +106,28 @@ describe("AdmissionController.occupancy()", () => {
     const releaseBob = await ctrl.acquire(ownerReq({ keyId: "bob" }));
     const waitingB = ctrl.acquire(alice);
     const waitingC = ctrl.acquire(alice);
-    expect(ctrl.occupancy().queued.map((q) => q.keyCapped)).toEqual([false, false]);
+    expect(ctrl.occupancy(TRUST).queued.map((q) => q.keyCapped)).toEqual([false, false]);
 
     releaseBob(); // admits alice B; alice C now waits on alice's own cap, not a global slot
     const releaseB = await waitingB;
-    expect(ctrl.occupancy().queued).toEqual([expect.objectContaining({ key: "alice", position: 0, keyCapped: true })]);
+    expect(ctrl.occupancy(TRUST).queued).toEqual([expect.objectContaining({ key: "alice", position: 0, keyCapped: true })]);
 
     releaseA();
     const releaseC = await waitingC;
     releaseB();
     releaseC();
-    expect(ctrl.occupancy()).toMatchObject({ inflight: 0, slots: [], queued: [] });
+    expect(ctrl.occupancy(TRUST)).toMatchObject({ inflight: 0, slots: [], queued: [] });
   });
 
   it("shows the background measurement lease as its own kind", () => {
     const ctrl = new AdmissionController({ maxInflight: 2, ownerQueueMaxMs: 1000, retryAfterAtCapSeconds: 2 });
     const release = ctrl.tryAcquireBackground(() => {});
     expect(release).not.toBeNull();
-    expect(ctrl.occupancy().slots).toEqual([
+    expect(ctrl.occupancy(TRUST).slots).toEqual([
       expect.objectContaining({ kind: "background", lane: null, key: null, model: null, route: "background" }),
     ]);
     release!();
-    expect(ctrl.occupancy().slots).toEqual([]);
+    expect(ctrl.occupancy(TRUST).slots).toEqual([]);
   });
 
   it("removes a cancelled waiter without counting a rejection", async () => {
@@ -134,25 +137,40 @@ describe("AdmissionController.occupancy()", () => {
     const waiting = ctrl.acquire(ownerReq({ keyId: "bob" }), abort.signal);
     abort.abort();
     await expect(waiting).rejects.toThrow("client_closed");
-    expect(ctrl.occupancy()).toMatchObject({ queued: [], rejections: { total: 0 } });
+    expect(ctrl.occupancy(TRUST)).toMatchObject({ queued: [], rejections: { total: 0 } });
     release();
   });
 });
 
 describe("occupancy attribution and content-blindness (review findings)", () => {
-  it("never echoes a model string that is not identifier-shaped", async () => {
+  it("shows only models the trust predicate vouches for (review P1, rounds 1–2)", async () => {
     const ctrl = new AdmissionController({ maxInflight: 1, ownerQueueMaxMs: 60_000, retryAfterAtCapSeconds: 2 });
     const free = "please summarise: the secret plan";
     const release = await ctrl.acquire(ownerReq({ keyId: "alice", requestedModel: free }));
-    const waiting = ctrl.acquire(ownerReq({ keyId: "bob", requestedModel: { prompt: "x" } as unknown as string }));
-    const occ = ctrl.occupancy();
+    const waiting = ctrl.acquire(ownerReq({ keyId: "bob", requestedModel: "sk-live-0123456789abcdef" }));
+    const occ = ctrl.occupancy(TRUST);
     expect(JSON.stringify(occ)).not.toContain("secret plan");
-    expect(JSON.stringify(occ)).not.toContain("prompt");
-    expect(occ.slots[0].model).toBe("unrecognized");
-    expect(occ.queued[0].model).toBe("unrecognized");
+    expect(JSON.stringify(occ)).not.toContain("sk-live");
+    expect(occ.slots[0].model).toBe("unknown");
+    expect(occ.queued[0].model).toBe("unknown");
     release();
-    (await waiting)();
-    expect(ctrl.occupancy().slots).toEqual([]);
+    const releaseBob = await waiting;
+    releaseBob();
+    const trustedHold = await ctrl.acquire(ownerReq({ keyId: "carol", requestedModel: "m1" }));
+    expect(ctrl.occupancy(TRUST).slots[0].model).toBe("m1");
+    // Without a predicate nothing is trusted.
+    expect(ctrl.occupancy().slots[0].model).toBe("unknown");
+    trustedHold();
+  });
+
+  it("does not mutate the rejection window on read", () => {
+    const c = clock();
+    const ctrl = new AdmissionController({ maxInflight: 1, ownerQueueMaxMs: 1000, retryAfterAtCapSeconds: 2, now: c.now });
+    ctrl.recordRejection("lane_busy");
+    c.advance(ADMISSION_REJECTION_WINDOW_MS * 2);
+    const before = (ctrl as unknown as { rejectionBuckets: unknown[] }).rejectionBuckets.length;
+    expect(ctrl.occupancy().rejections.total).toBe(0);
+    expect((ctrl as unknown as { rejectionBuckets: unknown[] }).rejectionBuckets.length).toBe(before);
   });
 
   it("shows display attribution instead of the worker identity", async () => {
@@ -160,7 +178,7 @@ describe("occupancy attribution and content-blindness (review findings)", () => 
     const release = await ctrl.acquire(ownerReq({
       keyId: "image-worker", requestedModel: null, route: "image", displayKey: "carol", displayModel: "image-flux",
     }));
-    expect(ctrl.occupancy().slots[0]).toMatchObject({ key: "carol", model: "image-flux", route: "image" });
+    expect(ctrl.occupancy(TRUST).slots[0]).toMatchObject({ key: "carol", model: "image-flux", route: "image" });
     release();
   });
 });
@@ -173,7 +191,7 @@ describe("AdmissionController rejection reasons", () => {
     expect((await rejection(ctrl.acquire(guestReq()))).reason).toBe("at_capacity");
     expect((await rejection(ctrl.acquire(ownerReq({ keyId: "alice", keyMaxParallel: 1, keyInflight: 1 })))).reason).toBe("key_parallel_cap");
     expect((await rejection(ctrl.acquire(ownerReq({ keyId: "bob" })))).reason).toBe("owner_queue_timeout");
-    expect(ctrl.occupancy().queued).toEqual([]);
+    expect(ctrl.occupancy(TRUST).queued).toEqual([]);
 
     ctrl.setMaintenanceMode(true);
     expect((await rejection(ctrl.acquire(guestReq()))).reason).toBe("maintenance");
@@ -182,7 +200,7 @@ describe("AdmissionController rejection reasons", () => {
     ctrl.recordRejection("memory_admission");
     ctrl.recordRejection("lane_busy");
 
-    expect(ctrl.occupancy().rejections).toMatchObject({
+    expect(ctrl.occupancy(TRUST).rejections).toMatchObject({
       total: 6,
       byReason: {
         at_capacity: 1,
@@ -209,12 +227,25 @@ describe("AdmissionController rejection reasons", () => {
     ctrl.recordRejection("lane_busy");
     c.advance(ADMISSION_REJECTION_WINDOW_MS / 2);
     ctrl.recordRejection("memory_admission");
-    expect(ctrl.occupancy().rejections.total).toBe(2);
+    expect(ctrl.occupancy(TRUST).rejections.total).toBe(2);
 
     c.advance(ADMISSION_REJECTION_WINDOW_MS / 2 + 20_000);
-    expect(ctrl.occupancy().rejections).toMatchObject({ total: 1, byReason: { lane_busy: 0, memory_admission: 1 } });
+    expect(ctrl.occupancy(TRUST).rejections).toMatchObject({ total: 1, byReason: { lane_busy: 0, memory_admission: 1 } });
 
     c.advance(ADMISSION_REJECTION_WINDOW_MS);
+    expect(ctrl.occupancy(TRUST).rejections.total).toBe(0);
+  });
+
+  it("expires refusals on the monotonic clock even when the wall clock steps back (review P2, round 2)", () => {
+    const wall = clock();
+    const mono = clock(0);
+    const ctrl = new AdmissionController({
+      maxInflight: 1, ownerQueueMaxMs: 1000, retryAfterAtCapSeconds: 2, now: wall.now, monotonicNow: mono.now,
+    });
+    wall.advance(3_600_000);
+    ctrl.recordRejection("at_capacity");
+    wall.advance(-3_600_000); // NTP step back an hour
+    mono.advance(ADMISSION_REJECTION_WINDOW_MS + REJECTION_BUCKET_MS_FOR_TEST);
     expect(ctrl.occupancy().rejections.total).toBe(0);
   });
 
@@ -227,7 +258,7 @@ describe("AdmissionController rejection reasons", () => {
     }
     const buckets = (ctrl as unknown as { rejectionBuckets: unknown[] }).rejectionBuckets.length;
     expect(buckets).toBeLessThanOrEqual(2);
-    expect(ctrl.occupancy().rejections.byReason.at_capacity).toBe(1_000);
+    expect(ctrl.occupancy(TRUST).rejections.byReason.at_capacity).toBe(1_000);
   });
 
   it("leaves gateway-internal retries out of the counts (review P2)", async () => {
@@ -237,7 +268,7 @@ describe("AdmissionController rejection reasons", () => {
     ctrl.setMaintenanceMode(true);
     await rejection(ctrl.acquire(guestReq({ internalRetry: true })));
     ctrl.setMaintenanceMode(false);
-    expect(ctrl.occupancy().rejections.total).toBe(0);
+    expect(ctrl.occupancy(TRUST).rejections.total).toBe(0);
     release();
   });
 
@@ -250,7 +281,7 @@ describe("AdmissionController rejection reasons", () => {
     expect((await rejection(lane.acquire(guestReq({ keyId: "guest-2" })))).reason).toBe("at_capacity");
     lane.recordRejection("memory_admission");
 
-    const occ = root.occupancy();
+    const occ = root.occupancy(TRUST);
     expect(occ.slots).toEqual([]);
     expect(occ.lanes).toEqual([
       expect.objectContaining({
@@ -260,7 +291,7 @@ describe("AdmissionController rejection reasons", () => {
     ]);
     expect(occ.rejections).toMatchObject({ total: 2, byReason: { at_capacity: 1, memory_admission: 1 } });
     release();
-    expect(root.occupancy().lanes[0]).toMatchObject({ inflight: 0, slots: [] });
+    expect(root.occupancy(TRUST).lanes[0]).toMatchObject({ inflight: 0, slots: [] });
   });
 
   it("bounds rejection memory to the window's buckets", () => {

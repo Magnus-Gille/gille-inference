@@ -4,7 +4,7 @@ import { mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { getDb } from "../db.js";
 import type { HomeserverConfig } from "./config.js";
-import { AdmissionController, AdmissionRejected } from "./admission.js";
+import { AdmissionCancelled, AdmissionController, AdmissionRejected } from "./admission.js";
 import { reconcileCredits, recordUsage as recordCreditUsage } from "./keystore.js";
 import { recordUsage, dayKey, type QuotaReservation } from "./quota.js";
 import { generateImages, ImageSidecarError } from "./image-sidecar.js";
@@ -545,8 +545,11 @@ async function acquireSlot(
         displayKey: display.key,
         displayModel: display.model,
         internalRetry: true,
-      });
+      }, signal); // a cancelled or timed-out job leaves the owner queue at once
     } catch (err) {
+      if (err instanceof AdmissionCancelled) {
+        throw new ImageSidecarError("cancelled before dispatch", "upstream_unavailable");
+      }
       if (err instanceof AdmissionRejected) {
         await delay(250, signal); // slots busy; back off and retry (bounded by the job timeout)
         continue;

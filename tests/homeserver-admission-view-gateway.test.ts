@@ -21,6 +21,17 @@ let upstreamEntered: (() => void) | null = null;
 
 function startUpstream(): Promise<void> {
   upstream = createServer((req: IncomingMessage, res: ServerResponse) => {
+    // llama-swap catalogue: the server-owned model ids the admin view may show.
+    if (req.method === "GET" && req.url === "/v1/models") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: "m1", object: "model" }] }));
+      return;
+    }
+    if (req.method === "GET" && req.url === "/running") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ running: [] }));
+      return;
+    }
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
     req.on("end", () => {
@@ -60,6 +71,7 @@ beforeAll(async () => {
   await startUpstream();
 
   process.env["LMSTUDIO_BASE_URL"] = `http://127.0.0.1:${upstreamPort}/v1`;
+  process.env["HOMESERVER_BACKEND"] = "llamaswap";
   process.env["HOMESERVER_HOST"] = "127.0.0.1";
   process.env["HOMESERVER_PORT"] = "0";
   process.env["HOMESERVER_MAX_INFLIGHT"] = "2";
@@ -78,6 +90,7 @@ beforeAll(async () => {
 
   const gw = await import("../src/homeserver/gateway.js");
   const handle = await gw.startGateway();
+  await (await import("../src/homeserver/catalogue.js")).warmCatalogue();
   gatewayPort = handle.port;
   stopGateway = handle.stop;
 });
@@ -160,8 +173,9 @@ describe("GET /admin/admission (INFER-638)", () => {
     expect(after).toMatchObject({ inflight: 0, slots: [] });
   });
 
-  it("does not echo a free-text model name from an owner key with an empty allow-list (review P1)", async () => {
-    const freeModel = "summarise this " + PROMPT_MARKER + " please";
+  it("shows only server-owned model ids, never a caller's free-form model string (review P1)", async () => {
+    // Identifier-shaped but not served: still not echoed.
+    const freeModel = "sk-live-" + PROMPT_MARKER;
     const entered = new Promise<void>((resolve) => { upstreamEntered = resolve; });
     const pending = fetch(url("/v1/chat/completions"), {
       method: "POST",
@@ -171,8 +185,8 @@ describe("GET /admin/admission (INFER-638)", () => {
     await entered;
     const raw = await (await fetch(url("/admin/admission"), { headers: auth(adminKey) })).text();
     expect(raw).not.toContain(PROMPT_MARKER);
-    expect(raw).not.toContain("summarise");
-    expect(JSON.parse(raw).slots).toEqual([expect.objectContaining({ key: "view-owner", model: "unrecognized", route: "chat" })]);
+    expect(raw).not.toContain("sk-live-");
+    expect(JSON.parse(raw).slots).toEqual([expect.objectContaining({ key: "view-owner", model: "unknown", route: "chat" })]);
     holdUpstream?.();
     holdUpstream = null;
     await pending;

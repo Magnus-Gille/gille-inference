@@ -38,7 +38,8 @@ export interface AdmissionState {
  * Why a request was refused as busy with a 503 (INFER-638): `server_busy`, or `m5_memory_busy`
  * for `memory_admission`. The first four come from the
  * controller itself. The gateway records `memory_admission` when host-memory admission refuses a
- * model start, and `lane_busy` when a single-flight lane (audio upload, embedding) is occupied.
+ * model start, `lane_busy` when a single-flight lane (audio upload, embedding) is occupied, and
+ * `upstream_busy` when an admitted request's backend answered 503 and the client got `server_busy`.
  */
 export type AdmissionRejectionReason =
   | "maintenance"
@@ -46,7 +47,8 @@ export type AdmissionRejectionReason =
   | "at_capacity"
   | "owner_queue_timeout"
   | "memory_admission"
-  | "lane_busy";
+  | "lane_busy"
+  | "upstream_busy";
 
 export const ADMISSION_REJECTION_REASONS: readonly AdmissionRejectionReason[] = Object.freeze([
   "maintenance",
@@ -55,6 +57,7 @@ export const ADMISSION_REJECTION_REASONS: readonly AdmissionRejectionReason[] = 
   "owner_queue_timeout",
   "memory_admission",
   "lane_busy",
+  "upstream_busy",
 ]);
 
 /** Rolling window over which `occupancy().rejections` counts refusals. */
@@ -228,7 +231,7 @@ export class AdmissionRejected extends Error {
 }
 
 function emptyRejectionCounts(): Record<AdmissionRejectionReason, number> {
-  return { maintenance: 0, key_parallel_cap: 0, at_capacity: 0, owner_queue_timeout: 0, memory_admission: 0, lane_busy: 0 };
+  return { maintenance: 0, key_parallel_cap: 0, at_capacity: 0, owner_queue_timeout: 0, memory_admission: 0, lane_busy: 0, upstream_busy: 0 };
 }
 
 interface SlotMeta {
@@ -244,12 +247,14 @@ interface SlotMeta {
 
 /**
  * Model ids reach admission from request bodies (an owner with an empty allow-list may name any
- * string), so the view shows only identifier-shaped values and never echoes anything else.
+ * string), so the view shows a model only when the caller-supplied predicate vouches for it as a
+ * server-owned id, and the bounded sentinel "unknown" otherwise. Without a predicate nothing is
+ * trusted.
  */
-const DISPLAY_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,127}$/;
-function displayModel(value: unknown): string | null {
-  if (value === null || value === undefined) return null;
-  return typeof value === "string" && DISPLAY_MODEL_RE.test(value) ? value : "unrecognized";
+export type TrustedModelPredicate = (model: string) => boolean;
+function displayModel(value: string | null, trusted: TrustedModelPredicate | undefined): string | null {
+  if (value === null) return null;
+  return typeof value === "string" && trusted?.(value) === true ? value : "unknown";
 }
 
 function slotMeta(id: number, req: AdmissionRequest, admittedAtMs: number, queued: boolean): SlotMeta {
@@ -258,7 +263,7 @@ function slotMeta(id: number, req: AdmissionRequest, admittedAtMs: number, queue
     kind: "request",
     lane: req.lane,
     key: req.displayKey ?? req.keyId ?? null,
-    model: displayModel(req.displayModel !== undefined ? req.displayModel : req.requestedModel),
+    model: req.displayModel !== undefined ? req.displayModel : req.requestedModel,
     route: req.route ?? null,
     admittedAtMs,
     queued,
@@ -318,6 +323,8 @@ export class AdmissionController {
   /** Rejection counts in fixed time buckets; pruned to the rolling window on every write/read. */
   private rejectionBuckets: Array<{ startMs: number; counts: Record<AdmissionRejectionReason, number> }> = [];
   private now: () => number;
+  /** Clock for the rejection window; monotonic in production, the injected clock in tests. */
+  private monotonicNow: () => number;
   /**
    * INFER-597: a lane controller (the CPU eval lane) has its own slots but no fence of its own:
    * it obeys the main controller's maintenance state, so an exclusive window closes every lane.
@@ -341,6 +348,8 @@ export class AdmissionController {
     maintenanceSource?: AdmissionController;
     /** Label for a linked lane in the occupancy view (INFER-638). */
     laneName?: string;
+    /** Injectable monotonic clock for the rejection window (tests). Defaults to `now`, else performance.now. */
+    monotonicNow?: () => number;
   }) {
     this.laneName = cfg.laneName ?? "lane";
     this.maintenanceSource = cfg.maintenanceSource ?? null;
@@ -357,6 +366,7 @@ export class AdmissionController {
       cfg.maintenanceRetryAfterSeconds ?? MAINTENANCE_RETRY_AFTER_DEFAULT;
     this.maintenanceMode = cfg.maintenanceMode ?? false;
     this.now = cfg.now ?? Date.now;
+    this.monotonicNow = cfg.monotonicNow ?? cfg.now ?? (() => performance.now());
     if (cfg.startupExclusiveUntilMs !== undefined && !Number.isSafeInteger(cfg.startupExclusiveUntilMs)) {
       throw new Error("startupExclusiveUntilMs must be an integer epoch timestamp");
     }
@@ -581,11 +591,11 @@ export class AdmissionController {
       this.maintenanceSource.recordRejection(reason);
       return;
     }
-    const nowMs = this.now();
+    // Monotonic time: a wall-clock step can neither reorder the buckets nor keep a refusal
+    // visible past the window.
+    const nowMs = this.monotonicNow();
     this.pruneRejections(nowMs);
     let bucket = this.rejectionBuckets[this.rejectionBuckets.length - 1];
-    // Never append behind the tail: a wall clock stepping backwards reuses the newest bucket, so
-    // the buckets stay ordered and bounded by the window.
     const startMs = Math.max(nowMs - (nowMs % REJECTION_BUCKET_MS), bucket?.startMs ?? -Infinity);
     if (bucket === undefined || bucket.startMs !== startMs) {
       bucket = { startMs, counts: emptyRejectionCounts() };
@@ -606,11 +616,13 @@ export class AdmissionController {
    * key aliases, model ids, route labels and timings only — never request content. Covers work
    * admitted through this controller; direct backend or loopback traffic is not represented.
    */
-  occupancy(): AdmissionOccupancy {
+  occupancy(trustedModel?: TrustedModelPredicate): AdmissionOccupancy {
     const nowMs = this.now();
-    this.pruneRejections(nowMs);
+    // Read-only: expired buckets are skipped here and dropped by the next recordRejection().
+    const cutoff = this.monotonicNow() - ADMISSION_REJECTION_WINDOW_MS;
     const byReason = emptyRejectionCounts();
     for (const bucket of this.rejectionBuckets) {
+      if (bucket.startMs + REJECTION_BUCKET_MS <= cutoff) continue;
       for (const reason of ADMISSION_REJECTION_REASONS) byReason[reason] += bucket.counts[reason];
     }
     return {
@@ -619,14 +631,14 @@ export class AdmissionController {
       maxInflight: this.maxInflight,
       inflight: this.inflight,
       maintenance: this.effectiveMaintenanceScope(),
-      slots: this.slotViews(nowMs),
-      queued: this.queuedViews(nowMs),
+      slots: this.slotViews(nowMs, trustedModel),
+      queued: this.queuedViews(nowMs, trustedModel),
       lanes: this.lanes.map((lane) => ({
         lane: lane.laneName,
         maxInflight: lane.maxInflight,
         inflight: lane.inflight,
-        slots: lane.slotViews(nowMs),
-        queued: lane.queuedViews(nowMs),
+        slots: lane.slotViews(nowMs, trustedModel),
+        queued: lane.queuedViews(nowMs, trustedModel),
       })),
       rejections: {
         windowSeconds: ADMISSION_REJECTION_WINDOW_MS / 1000,
@@ -636,7 +648,7 @@ export class AdmissionController {
     };
   }
 
-  private slotViews(nowMs: number): AdmissionSlotView[] {
+  private slotViews(nowMs: number, trustedModel: TrustedModelPredicate | undefined): AdmissionSlotView[] {
     return [...this.slots.values()]
       .sort((a, b) => a.admittedAtMs - b.admittedAtMs || a.id - b.id)
       .map((s) => ({
@@ -644,7 +656,7 @@ export class AdmissionController {
         kind: s.kind,
         lane: s.lane,
         key: s.key,
-        model: s.model,
+        model: displayModel(s.model, trustedModel),
         route: s.route,
         admittedAt: new Date(s.admittedAtMs).toISOString(),
         ageMs: Math.max(0, nowMs - s.admittedAtMs),
@@ -652,7 +664,7 @@ export class AdmissionController {
       }));
   }
 
-  private queuedViews(nowMs: number): AdmissionQueuedView[] {
+  private queuedViews(nowMs: number, trustedModel: TrustedModelPredicate | undefined): AdmissionQueuedView[] {
     return this.ownerWaiters.map((w, index) => {
       const meta = slotMeta(w.id, w.req, w.enqueuedAtMs, false);
       return {
@@ -660,7 +672,7 @@ export class AdmissionController {
         position: index,
         lane: w.req.lane,
         key: meta.key,
-        model: meta.model,
+        model: displayModel(meta.model, trustedModel),
         route: meta.route,
         enqueuedAt: new Date(w.enqueuedAtMs).toISOString(),
         waitMs: Math.max(0, nowMs - w.enqueuedAtMs),

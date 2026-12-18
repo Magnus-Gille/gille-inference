@@ -817,6 +817,11 @@ export interface RunChatArgs {
   clientClosed?: AbortSignal;
   /** ask_batch: re-checked after admission, before dispatch; false rolls the item back unbilled. */
   stillAuthorized?: () => boolean;
+  /**
+   * INFER-638: an async-job task. Its busy refusals are retried inside the job and reported in the
+   * job's results, not answered to a client, so they stay out of the admission busy counts.
+   */
+  admissionInternal?: boolean;
 }
 
 export type RunChatResult =
@@ -1175,6 +1180,7 @@ export async function runChatCompletion(
       keyInflight: inflight.current(principal.alias),
       keyId: principal.alias,
       route: "ask",
+      ...(args.admissionInternal === true ? { internalRetry: true } : {}),
     }, args.abortSignal);
   } catch (err) {
     if (err instanceof AdmissionCancelled) {
@@ -1226,7 +1232,7 @@ export async function runChatCompletion(
     startLease = lease;
     if (memoryRejection !== null) {
       release();
-      controller.recordRejection("memory_admission");
+      if (args.admissionInternal !== true) controller.recordRejection("memory_admission");
       rollbackUnrun(memoryRejection.code);
       recordRequest({
         model: canonModel,
@@ -1953,6 +1959,8 @@ async function callTool(
       ...(contentCapture === "suppressed" ? { contentCapture } : {}),
       ...(ctx.signal === undefined ? {} : { abortSignal: ctx.signal }),
       ...(ctx.clientClosed === undefined ? {} : { clientClosed: ctx.clientClosed }),
+      // Only the async job runner sets jobStillAuthorized (see runAskJob's callTool).
+      ...(ctx.jobStillAuthorized === undefined ? {} : { admissionInternal: true }),
       // Final pre-dispatch check (Codex rounds 6–7): a batch item, and any ask carrying key-granted
       // attachments, re-checks its exact credential; the latter also re-checks the grant is unchanged.
       ...(ctx.signal !== undefined || ctx.jobStillAuthorized !== undefined || (filesAccess?.mode === "key" && files !== undefined && files.length > 0) ? {
@@ -2012,6 +2020,7 @@ async function callTool(
     // INFER-604: a memory refusal is an expected resource answer (degraded, not a gateway fault),
     // with the same machine-readable code and wait as the other MCP tools.
     if (out.isError && MEMORY_REFUSAL_CODES.has(structured.refusal as string)) {
+      ctx.controller.recordRejection("memory_admission");
       const code = structured.refusal as string;
       const retry = typeof structured.retry_after_seconds === "number" ? structured.retry_after_seconds : undefined;
       return {
