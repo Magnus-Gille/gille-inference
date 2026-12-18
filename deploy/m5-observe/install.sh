@@ -349,9 +349,10 @@ assert stat.S_ISREG(os.fstat(fd).st_mode)
 with os.fdopen(fd, "rb") as f:
     iso = json.loads(f.read(16 << 20)).get("isolation") or {}
 pid1 = next((p for p in iso.get("probes", []) if p.get("pid") == 1), {})
-ok = iso.get("confined") and not iso.get("opened") and pid1.get("mem") == "blocked" and pid1.get("environ") == "blocked"
-print("snapshot isolation: confined=%s opened=%s pid1 mem=%s environ=%s" % (
-    iso.get("confined"), iso.get("opened"), pid1.get("mem"), pid1.get("environ")))
+ok = (iso.get("confined") and not iso.get("opened") and pid1.get("mem") == "blocked"
+      and pid1.get("environ") == "blocked" and pid1.get("fd_list") is True)
+print("snapshot isolation: confined=%s opened=%s pid1 mem=%s environ=%s fd_list=%s" % (
+    iso.get("confined"), iso.get("opened"), pid1.get("mem"), pid1.get("environ"), pid1.get("fd_list")))
 sys.exit(0 if ok else 1)
 ' "$STATE/snapshot.json" || { echo "the last snapshot does not show the collector isolated"; fail=1; }
   [ "$fail" = 0 ] && [ "$PROBE_FAIL" = 0 ] || return 1
@@ -542,8 +543,12 @@ sys.exit(0 if ok else 1)
       st=$(systemctl show -p ActiveState --value "$u") || die "cannot query $u; nothing was removed"
       case $st in inactive|failed) ;; *) die "$u is $st; nothing was removed" ;; esac
     done
-    if id -u "$SVC_USER" >/dev/null 2>&1 && pgrep -u "$SVC_USER" >/dev/null; then
-      die "a process of $SVC_USER still runs; the confinement stays loaded and nothing was removed"
+    if id -u "$SVC_USER" >/dev/null 2>&1; then
+      for _ in $(seq 50); do pgrep -u "$SVC_USER" >/dev/null || break; sleep 0.1; done
+      if pgrep -u "$SVC_USER" >/dev/null; then
+        ps -u "$SVC_USER" -o pid=,comm=,unit= >&2 || true
+        die "a process of $SVC_USER still runs; the confinement stays loaded and nothing was removed"
+      fi
     fi
     rm -f "$UNITS/m5-observe.service" "$UNITS/m5-observe.timer" "$UNITS/m5-observe-notify.service" "$UNITS/m5-observe-notify.timer"
     systemctl daemon-reload

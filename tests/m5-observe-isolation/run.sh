@@ -73,8 +73,14 @@ bash /root/m5-observe-install.sh probe "$sha" "$repo" 2>&1 | tee /tmp/m5-observe
 grep -q '^isolation ok: m5-observe-collector (enforce); pid [0-9]* (m5-notify)' /tmp/m5-observe-probe.log
 
 # The collector's own runs must not trip the profile (a denial would mean a lost reading or log noise).
-denials=$(journalctl -k --no-pager -o cat -g 'apparmor="DENIED".*profile="m5-observe-collector"' || true)
-[[ -z $denials ]] || { echo "the confined collector was denied something:" >&2; echo "$denials" >&2; exit 1; }
+# journalctl --grep exits 1 with no output when nothing matched; anything else is not evidence.
+set +e
+denials=$(journalctl -k --no-pager -o cat -g 'apparmor="DENIED".*profile="m5-observe-collector"' 2>/tmp/jerr)
+jrc=$?
+set -e
+if [[ $jrc == 0 && -n $denials ]]; then echo "the confined collector was denied something:" >&2; echo "$denials" >&2; exit 1; fi
+[[ $jrc == 1 && -z $denials && ! -s /tmp/jerr ]] || { echo "kernel journal not checked (rc $jrc)" >&2; cat /tmp/jerr >&2; exit 1; }
+journalctl -k --no-pager -n 1 -o cat >/dev/null
 echo "== hostile collector against a process of the notifier account"
 install -o root -g root -m 0755 "$repo/tests/m5-observe-isolation/attack.py" /usr/local/libexec/m5-observe/ci-attack.py
 systemd-run --quiet --unit="$target_unit" --uid=m5-notify --gid=m5-notify -E "M5_CI_MARK=$marker" \
