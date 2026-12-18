@@ -259,12 +259,15 @@ gateway_lease_check() {  # the running gateway's own report on its GPU lease (GE
 import json, os, sys
 h = json.loads(sys.argv[1]).get("gpuLease") or {}
 st = os.stat(sys.argv[2])
-if h.get("flock") != 1:
+lk = os.lstat(sys.argv[2] + "/gpu.flock")
+if h.get("flock") != 2:
     sys.exit("the running gateway predates the GPU kernel lock (INFER-633); deploy it first")
 if h.get("dirId") != f"{st.st_dev}:{st.st_ino}":
     sys.exit("GPU_LEASE_DIR is not the lease directory the running gateway uses (HOMESERVER_GPU_LEASE_DIR)")
 if h.get("writable") is not True:
     sys.exit("the running gateway cannot list, create and remove entries in its GPU lease directory")
+if h.get("flockId") != f"{lk.st_dev}:{lk.st_ino}":
+    sys.exit("the running gateway sees another gpu.flock in its GPU lease directory")
 ' "$body" "$GPU_LEASE_DIR" || die "the gateway's GPU lease does not match (see above)"
 }
 
@@ -304,19 +307,20 @@ check_gpu() {  # sets GPU_PDEV; only the configured render node of one AMD GPU, 
     || die "GPU_LEASE_DIR ($GPU_LEASE_DIR) must be an existing directory below /var/lib, without symlinks"
   [[ $GPU_GATEWAY_HEALTH =~ ^http://[0-9.]+:[0-9]{1,5}/healthz$ ]] \
     || die "GPU_GATEWAY_HEALTH must be the gateway's http://ADDRESS:PORT/healthz (its tailnet listener)"
-  gateway_lease_check
   # The kernel lock shared by GPU steps (LOCK_SH, gpu-gate.py) and lease holders (LOCK_EX,
-  # gpu-lease.ts). Created once, owned like the lease directory; read-only is enough for flock.
+  # gpu-lease.ts, which also create it if missing). Owned like the lease directory; read-only is
+  # enough for flock. The running gateway must then report this very file.
   local lk=$GPU_LEASE_DIR/gpu.flock
-  if [ ! -e "$lk" ]; then
+  if [ ! -e "$lk" ] && [ ! -L "$lk" ]; then
     ( umask 022; : >"$lk" ) || die "cannot create $lk"
     chown --reference="$GPU_LEASE_DIR" "$lk"
   fi
   [ -f "$lk" ] && [ ! -L "$lk" ] && [ "$(stat -c %a "$lk")" = 644 ] || die "$lk must be a plain file with mode 644"
+  gateway_lease_check
   compgen -G "/usr/share/vulkan/icd.d/radeon_icd*.json" >/dev/null || die "the RADV Vulkan driver is missing (sudo apt install mesa-vulkan-drivers)"
   # The guard must be able to read the GPU's state, or it would stop every GPU job.
   local rc=0
-  JOB_SLICE=/m5jobs.slice/$SLICE LEASE_DIR=$GPU_LEASE_DIR /usr/bin/python3 -I "$HERE/gpu-guard.py" free "$GPU_PDEV" || rc=$?
+  JOB_SLICE=/m5jobs.slice/$SLICE LEASE_DIR=$GPU_LEASE_DIR GATEWAY_HEALTH=$GPU_GATEWAY_HEALTH /usr/bin/python3 -I "$HERE/gpu-guard.py" free "$GPU_PDEV" || rc=$?
   [ "$rc" -le 1 ] || die "gpu-guard.py cannot read the GPU's state"
 }
 

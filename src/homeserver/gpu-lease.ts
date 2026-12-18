@@ -36,61 +36,100 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { spawn } from "node:child_process";
-import { accessSync, constants as fsConstants, statSync } from "node:fs";
+import { accessSync, closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, statSync } from "node:fs";
 
 /**
- * INFER-633: the kernel lock shared with krutrok GPU render steps. When this file exists in the
- * lease directory, a lease holder also takes flock(LOCK_EX) on it before its job runs; every
- * krutrok GPU step holds flock(LOCK_SH) on it for its whole life (its gate takes it non-blocking
- * before any job code). The kernel releases a lock when its last holder exits, however it dies, so
- * exclusion needs no heartbeat: the holder's job never runs while a render process is alive.
+ * INFER-633: the kernel lock shared with krutrok GPU render steps. Every lease holder opens this
+ * file in the lease directory (creating it if needed) and takes flock(LOCK_EX) on it before its job
+ * runs; every krutrok GPU step holds flock(LOCK_SH) on it for its whole life (its gate takes it
+ * non-blocking before any job code, and the render guard holds one too until the job's slice is
+ * empty). The kernel releases a lock when its last holder exits, however it dies, so exclusion needs
+ * no heartbeat: the holder's job never runs while a render process is alive.
  */
 export const KRUTROK_GPU_FLOCK = "gpu.flock";
 
+/** Bumped when the lock contract changes; /healthz reports it so the render side can insist on it. */
+export const KRUTROK_GPU_FLOCK_VERSION = 2;
+
+function fileId(st: { dev: bigint; ino: bigint }): string {
+  return `${st.dev}:${st.ino}`;
+}
+
 /**
- * Hold flock(LOCK_EX) on `file` through a child `flock` process (Node has no flock), until the
- * returned release is called or this process exits (the child's stdin closes, so it exits too).
+ * Take flock(LOCK_EX) on `file` (created mode 0644 if missing, never through a symlink) on an open
+ * file description owned by THIS process: the `flock` child (Node has no flock) gets the descriptor
+ * as its fd 3, locks it and exits; the lock stays with our descriptor until the returned release
+ * closes it, or this process ends. Retries if the file was replaced while we waited, so the lock we
+ * hold is always on the file the path names. Throws (after closing) on abort or any failure.
  */
-async function holdExclusiveFlock(file: string, signal?: AbortSignal): Promise<() => Promise<void>> {
-  const child = spawn("flock", ["-x", file, "-c", "echo locked; exec cat >/dev/null"], { stdio: ["pipe", "pipe", "ignore"] });
-  const exited = new Promise<void>((resolve) => child.once("close", () => resolve()));
-  const release = async () => {
-    child.stdin?.end();
-    child.kill("SIGTERM");
-    await exited;
-  };
-  await new Promise<void>((resolve, reject) => {
-    let out = "";
-    const onAbort = () => { void release(); reject(new DOMException("Aborted", "AbortError")); };
-    signal?.addEventListener("abort", onAbort, { once: true });
-    child.once("error", (e) => { signal?.removeEventListener("abort", onAbort); reject(e); });
-    child.once("close", () => { signal?.removeEventListener("abort", onAbort); reject(new Error("flock exited before taking the GPU lock")); });
-    child.stdout?.on("data", (d: Buffer) => {
-      out += d.toString();
-      if (out.includes("locked\n")) { signal?.removeEventListener("abort", onAbort); resolve(); }
-    });
-  });
-  return release;
+async function holdExclusiveFlock(file: string, signal?: AbortSignal): Promise<() => void> {
+  for (;;) {
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    const fd = openSync(file, fsConstants.O_RDONLY | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW, 0o644);
+    let closed = false;
+    const release = () => {
+      if (closed) return;
+      closed = true;
+      closeSync(fd);
+    };
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn("flock", ["-x", "3"], { stdio: ["ignore", "ignore", "ignore", fd] });
+        const onAbort = () => child.kill("SIGKILL");
+        signal?.addEventListener("abort", onAbort, { once: true });
+        child.once("error", (e) => {
+          signal?.removeEventListener("abort", onAbort);
+          reject(e);
+        });
+        child.once("close", (code) => {
+          signal?.removeEventListener("abort", onAbort);
+          if (signal?.aborted) reject(new DOMException("Aborted", "AbortError"));
+          else if (code === 0) resolve();
+          else reject(new Error(`flock could not take the GPU lock (exit ${code})`));
+        });
+      });
+      const held = fstatSync(fd, { bigint: true });
+      let now: string | null = null;
+      try {
+        now = fileId(statSync(file, { bigint: true }));
+      } catch {
+        /* removed while we waited: retry on a fresh file */
+      }
+      if (now === fileId(held)) return release;
+      release();
+    } catch (err) {
+      release();
+      throw err;
+    }
+  }
 }
 
 /**
  * Content-free facts about a lease directory for the gateway's /healthz (INFER-633): `flock` =
- * this build takes the krutrok kernel lock; `dirId` = device:inode as this process resolves the
- * directory (no path); `writable` = this process (in its own sandbox) can list, create and remove
- * entries there.
+ * the lock contract this build follows (every lease holder takes the krutrok kernel lock);
+ * `dirId` / `flockId` = device:inode of the directory and of its lock file as this process
+ * resolves them (no path; null when missing); `writable` = this process (in its own sandbox) can
+ * list, create and remove entries there.
  */
-export function gpuLeaseHealth(dir: string): { flock: 1; dirId: string | null; writable: boolean } {
+export function gpuLeaseHealth(dir: string): { flock: number; dirId: string | null; flockId: string | null; writable: boolean } {
   let dirId: string | null = null;
+  let flockId: string | null = null;
   let writable = false;
   try {
     const st = statSync(dir, { bigint: true });
-    if (st.isDirectory()) dirId = `${st.dev}:${st.ino}`;
+    if (st.isDirectory()) dirId = fileId(st);
     accessSync(dir, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
     writable = dirId !== null;
   } catch {
     /* missing or not usable: reported as such */
   }
-  return { flock: 1, dirId, writable };
+  try {
+    const st = lstatSync(join(dir, KRUTROK_GPU_FLOCK), { bigint: true });
+    if (st.isFile()) flockId = fileId(st);
+  } catch {
+    /* not created yet */
+  }
+  return { flock: KRUTROK_GPU_FLOCK_VERSION, dirId, flockId, writable };
 }
 
 /** One waiter's claim on the GPU. Persisted as a JSON file in the lease directory. */
@@ -418,7 +457,7 @@ export async function acquireGpuLease(opts: AcquireOptions): Promise<GpuLease> {
 
   let released = false;
   let holding = false;
-  let releaseFlock: (() => Promise<void>) | null = null;
+  let releaseFlock: (() => void) | null = null;
   const writeOwner = () =>
     atomicWriteJson(join(dir, LOCK_DIR), LOCK_OWNER, {
       id,
@@ -460,7 +499,13 @@ export async function acquireGpuLease(opts: AcquireOptions): Promise<GpuLease> {
     clearInterval(heartbeat);
     // Drain any in-flight heartbeat write before removing files, so nothing re-creates them after.
     await writeChain.catch(() => undefined);
-    if (releaseFlock) await releaseFlock().catch(() => undefined);
+    if (releaseFlock) {
+      try {
+        releaseFlock();
+      } catch {
+        /* already closed */
+      }
+    }
     if (holding) await removeLock(dir);
     try {
       await unlink(join(dir, ticketName));
@@ -493,14 +538,10 @@ export async function acquireGpuLease(opts: AcquireOptions): Promise<GpuLease> {
           holding = true;
           await serialize(writeOwner).catch(() => undefined); // best-effort; the heartbeat backfills it
           // INFER-633: krutrok GPU steps hold the kernel lock shared; wait (heartbeating) until the
-          // last one is gone. Their guard sees `.holder` and stops them within a second.
-          let flockFile = true;
-          try {
-            await stat(join(dir, KRUTROK_GPU_FLOCK));
-          } catch {
-            flockFile = false;
-          }
-          if (flockFile) releaseFlock = await holdExclusiveFlock(join(dir, KRUTROK_GPU_FLOCK), opts.signal);
+          // last one is gone. Their guard sees `.holder` and stops them within a second. Always
+          // taken on Linux (the file is created if missing): a holder that cannot take it does not
+          // run. Elsewhere (a developer's Mac) there are no render steps and no flock(1).
+          if (process.platform === "linux") releaseFlock = await holdExclusiveFlock(join(dir, KRUTROK_GPU_FLOCK), opts.signal);
           return { ticket, release: cleanup };
         }
       }

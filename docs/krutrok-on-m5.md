@@ -445,11 +445,21 @@ its job runs, and the kernel makes it wait until no render process is left. Whil
 a new step's gate fails at once. The kernel releases a lock when its holder exits, however it dies
 or stalls, so this needs no heartbeat, timeout or guard. The gate also refuses unless the guard is
 alive (the guard holds `flock(LOCK_EX)` on a lock file in the job's spool for its whole life), the
-window that admitted the job is still the open one, and the guard has not stopped the job.
+window that admitted the job is still the open one, the guard has not stopped the job, and the
+bound lock file is the one the gateway reported (device:inode, handed over by the guard).
+
+Every lease holder takes the lock on its own open descriptor (the `flock` helper only locks it and
+exits), creating the file if it is missing, so the lock lives exactly as long as the holder
+process. The gateway's `/healthz` reports `gpuLease: {flock: 2, dirId, flockId, writable}`; the
+dispatcher's `free` check (each job) and the guard (at start and every 2 s) refuse the GPU unless
+the running gateway confirms this contract for this very directory and lock file, so a rolled-back
+or reconfigured gateway means CPU only.
 
 **The GPU guard** makes production wait as little as possible and enforces the window and the
 memory budget. `gpu-guard.py watch` (root, outside the sandbox) repeats the checks above with its
-own reading and signals readiness; no GPU unit starts before that (without it the job falls back
+own reading, takes its own shared lock on `gpu.flock` and signals readiness; it releases that
+lock only when no process of the job is left, so a step that drops its own lock cannot let a lease
+holder in early. No GPU unit starts before that (without it the job falls back
 as if the GPU were busy). Then it polls every 250 ms and kills the step units
 (`systemctl kill --signal=SIGKILL`) when:
 
@@ -461,10 +471,12 @@ as if the GPU were busy). Then it polls every 250 ms and kills the step units
   scan every 2 s): production wins;
 - the window ends, or the owner closes it (`gpu-window close`; the dispatcher checks each second
   that the window that admitted the job is still the open one, so close-and-reopen also stops it);
+- the lock file is replaced, or the gateway stops confirming it;
 - it cannot read what it needs, or it dies (fail closed: the dispatcher stops the job, and no new
   step's gate passes).
 
-After a stop it keeps killing the step units until the job slice is empty (at most 15 s). The
+After a stop it keeps killing the step units until the job slice is empty, and holds its share of
+the lock until then. The
 dispatcher starts no phase once the stop file is there, waits for a launch in progress before it
 ends, and its unit stops the job slice when it ends for any reason (`ExecStopPost`). The job ends
 `failed` with the reason (for example `stopped: production needs the GPU`). Reasons are
@@ -493,7 +505,8 @@ guard stops the running GPU job.
    gateway's tailnet address>:8080/healthz`. The lease directory must be an explicit directory
    below `/var/lib` without symlinks (the dispatcher's sandbox sees it as the host does). Install
    and verify ask the running gateway (`GET /healthz`, field `gpuLease`) and refuse unless it takes
-   the kernel lock (`flock: 1`), its lease directory is the same directory (device and inode, no
+   the kernel lock (`flock: 2`), reports the same `gpu.flock` (install creates it, mode 0644), its
+   lease directory is the same directory (device and inode, no
    path is reported) and it can list, create and remove entries there in its own sandbox. Every
    other lease client (`gpu run`, maintenance windows) must run code from this release too.
    Prerequisites: `mesa-vulkan-drivers` (RADV), the render node owned by group `render`.

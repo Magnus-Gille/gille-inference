@@ -6,7 +6,9 @@ The kernel on the M5 cannot cap a cgroup's GPU memory (GTT is not charged to mem
 only the 512 MiB VRAM carve-out), so this guard supplies the two checks the dispatcher needs:
 
   gpu-guard.py free   PDEV
-      exit 0 when the GPU is free for a krutrok job: nobody holds or waits for the gateway's
+      exit 0 when the GPU is free for a krutrok job: the running gateway reports (GATEWAY_HEALTH)
+      that it takes the kernel lock on LEASE_DIR/gpu.flock, this very directory and file; nobody
+      holds or waits for the gateway's
       durable GPU lease (LEASE_DIR: no `.holder` and no ticket, stale ones included), no DRM client
       outside the krutrok job slice holds more than FOREIGN_MAX_MIB of GPU memory in all, and the
       driver's own counters (mem_info_gtt_used + mem_info_vram_used) stay at or below
@@ -16,8 +18,11 @@ only the 512 MiB VRAM carve-out), so this guard supplies the two checks the disp
   gpu-guard.py watch  PDEV STOPFILE UNTIL KILLPATTERN
       holds flock(LOCK_EX) on STOPFILE.lock for its whole life (the GPU gate of each step tests it
       to know the guard is alive), repeats the `free` checks with its own reading (production may
-      have arrived since the dispatcher's check) and only then writes STOPFILE.ready: the
-      dispatcher starts no GPU unit before that. Then it polls every POLL_MS until the dispatcher
+      have arrived since the dispatcher's check), takes its own flock(LOCK_SH) on gpu.flock
+      without waiting, and only then writes STOPFILE.ready ("ready DEV:INO", the lock file's
+      identity, which each step's gate checks): the dispatcher starts no GPU unit before that. Its
+      share of the kernel lock is released only once the job slice holds no process, however long
+      that takes, so a step that drops its own lock cannot let a lease holder in early. Then it polls every POLL_MS until the dispatcher
       sends SIGTERM. The job is stopped (STOPFILE written with the reason, then `systemctl kill
       --signal=SIGKILL KILLPATTERN` until the job slice is empty, at most DRAIN_S seconds) when
         - the job's clients hold more than JOB_MAX_MIB of GPU memory,
@@ -26,6 +31,7 @@ only the 512 MiB VRAM carve-out), so this guard supplies the two checks the disp
           job's own use by more than FOREIGN_MAX_MIB beyond the start in two samples in a row:
           production always wins,
         - the clock passes UNTIL (epoch seconds: the end of the art session window),
+        - the lock file is replaced, or the gateway stops confirming it (checked every 2 s),
         - anything needed for these checks cannot be read (fail closed).
 
       Exclusion with the lease's holders does not depend on this guard: each GPU step holds
@@ -40,18 +46,21 @@ Settings come from the environment (the dispatcher passes them from render.conf)
   IDLE_MAX_MIB     the driver counters' ceiling for a free GPU (default 2048)
   POLL_MS          watch interval (default 250); a full scan of every process runs every 2 s
   LEASE_DIR        the gateway's durable GPU lease directory (gpu-lease.ts); required
+  GATEWAY_HEALTH   the gateway's http://ADDRESS:PORT/healthz; required (GATEWAY_HEALTH_FILE: test hook)
   DRAIN_S          how long to kill the job's step units after a stop (default 15)
   PROC, SYS, CGROOT, SYSTEMCTL   test hooks (default /proc, /sys, /sys/fs/cgroup, systemctl)
 
 Content-blind: reasons name sizes and counts only, never process names or command lines.
 """
 import fcntl
+import json
 import os
 import re
 import signal
 import subprocess
 import sys
 import time
+import urllib.request
 
 MIB = 1 << 20
 PROC = os.environ.get("PROC", "/proc")
@@ -219,6 +228,46 @@ def lease_busy():
     return None
 
 
+def gateway_lock():
+    """The device:inode of the kernel lock file, once the running gateway has confirmed it uses it.
+
+    The gateway reports on GET /healthz (GATEWAY_HEALTH) the lock contract it follows, the lease
+    directory and the lock file it resolved, and whether it can write there. A gateway that predates
+    the lock, was rolled back, uses another directory or another lock file means no GPU job.
+    """
+    lease_dir = os.environ.get("LEASE_DIR", "")
+    url = os.environ.get("GATEWAY_HEALTH", "")
+    test_file = os.environ.get("GATEWAY_HEALTH_FILE", "")  # test hook: the /healthz body
+    try:
+        if test_file:
+            with open(test_file, encoding="utf-8") as f:
+                body = f.read(1 << 20)
+        elif re.fullmatch(r"http://[0-9.]+:[0-9]{1,5}/healthz", url):
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(url, timeout=5) as r:
+                body = r.read(1 << 20).decode("utf-8")
+        else:
+            raise Unknown("no gateway health endpoint is configured")
+        h = json.loads(body).get("gpuLease") or {}
+    except Unknown:
+        raise
+    except Exception as e:  # unreachable, refused, not JSON: fail closed
+        raise Unknown(f"cannot read the gateway's GPU lease report ({type(e).__name__})") from None
+    try:
+        d = os.stat(lease_dir)
+        lk = os.lstat(lease_dir + "/gpu.flock")
+    except OSError as e:
+        raise Unknown(f"cannot read the GPU lease ({e.strerror})") from None
+    if h.get("flock") != 2:
+        raise Unknown("the running gateway does not take the GPU kernel lock")
+    if h.get("dirId") != f"{d.st_dev}:{d.st_ino}" or h.get("writable") is not True:
+        raise Unknown("the running gateway uses another GPU lease directory")
+    flock_id = f"{lk.st_dev}:{lk.st_ino}"
+    if h.get("flockId") != flock_id or not os.path.isfile(lease_dir + "/gpu.flock") or os.path.islink(lease_dir + "/gpu.flock"):
+        raise Unknown("the running gateway uses another GPU lock file")
+    return flock_id
+
+
 def mib(b):
     return (b + MIB - 1) // MIB
 
@@ -227,6 +276,7 @@ def free(pdev, job_slice):
     foreign_max = env_int("FOREIGN_MAX_MIB", 256, 0, 1 << 20) * MIB
     idle_max = env_int("IDLE_MAX_MIB", 2048, 0, 1 << 20) * MIB
     try:
+        gateway_lock()
         lease = lease_busy()
         _, foreign = scan_all(pdev, job_slice)
         used = driver_used(pdev)
@@ -300,9 +350,24 @@ def watch(pdev, job_slice, stopfile, until, pattern):
     alive = open(stopfile + ".lock", "w")
     os.fchmod(alive.fileno(), 0o644)  # the gate opens it read-only as the job user
     fcntl.flock(alive, fcntl.LOCK_EX)
+    lease_lock = None
     reason = None
     try:
         try:
+            flock_id = gateway_lock()
+            # Our own share of the kernel lock, held until the job's slice is empty: a step that
+            # closes or unlocks its inherited descriptor cannot let a lease holder in while any
+            # process of the job is alive. Not waiting: a holder has it, production wins.
+            lease_lock = os.open(os.environ["LEASE_DIR"] + "/gpu.flock", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            held = os.fstat(lease_lock)
+            if f"{held.st_dev}:{held.st_ino}" != flock_id:
+                raise Unknown("the GPU lock file changed")
+            try:
+                fcntl.flock(lease_lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError:
+                os.close(lease_lock)
+                lease_lock = None
+                return stop(stopfile, pattern, "stopped: production needs the GPU")
             busy = lease_busy()
             _, start_foreign = scan_all(pdev, job_slice)
             # Whatever the driver counts beyond the job at the start (kernel buffers, idle clients):
@@ -315,9 +380,10 @@ def watch(pdev, job_slice, stopfile, until, pattern):
         if busy or sum(start_foreign.values()) > foreign_max or baseline > idle_max:
             return stop(stopfile, pattern, "stopped: production needs the GPU")
         # Only now may the dispatcher start GPU units (it waits for this file, and fails closed
-        # without it).
-        with open(stopfile + ".ready", "w") as f:
-            f.write("ready\n")
+        # without it). It passes the lock file's identity to each step's gate.
+        with open(stopfile + ".ready.tmp", "w") as f:
+            f.write(f"ready {flock_id}\n")
+        os.replace(stopfile + ".ready.tmp", stopfile + ".ready")
         last_full = time.monotonic()
         suspect = False
         while reason is None:
@@ -329,6 +395,11 @@ def watch(pdev, job_slice, stopfile, until, pattern):
                 # itself waits for the kernel lock, which our steps hold until they are gone.
                 if lease_busy():
                     reason = "stopped: production needs the GPU"
+                    break
+                # The lock file the steps and the gateway share must stay the same file.
+                now_lk = os.lstat(os.environ["LEASE_DIR"] + "/gpu.flock")
+                if (now_lk.st_dev, now_lk.st_ino) != (held.st_dev, held.st_ino):
+                    reason = "stopped: the GPU lock file changed"
                     break
                 # The driver first, then the job's own clients: an allocation by the job in between
                 # then lowers the difference instead of looking like someone else's.
@@ -351,6 +422,10 @@ def watch(pdev, job_slice, stopfile, until, pattern):
                     if set(foreign) - set(start_foreign) or sum(foreign.values()) > sum(start_foreign.values()) + foreign_max:
                         reason = "stopped: production needs the GPU"
                         break
+                    # The gateway may have been rolled back or reconfigured meanwhile.
+                    if gateway_lock() != flock_id:
+                        reason = "stopped: the GPU lock file changed"
+                        break
                     last_full = time.monotonic()
             except (Unknown, OSError) as e:
                 reason = f"stopped: the GPU guard could not check the GPU ({getattr(e, 'strerror', None) or e})"
@@ -361,7 +436,13 @@ def watch(pdev, job_slice, stopfile, until, pattern):
         return 3 if STOPPED else 0  # the dispatcher is done with the GPU steps
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        if STOPPED:
+        if lease_lock is not None:
+            # Our share of the kernel lock goes only once no process of the job is left, however
+            # long that takes (a lease holder waits meanwhile; its job never overlaps ours).
+            while not drain(pdev, job_slice, pattern, drain_s):
+                pass
+            os.close(lease_lock)
+        elif STOPPED:
             drain(pdev, job_slice, pattern, drain_s)
         alive.close()
 

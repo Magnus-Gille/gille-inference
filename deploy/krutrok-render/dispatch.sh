@@ -36,7 +36,7 @@ GPU=${GPU:-off}
 case $GPU in
   off) ;;
   probe|on) : "${GPU_NODE:?}" "${GPU_PDEV:?}" "${GPU_JOB_CGROUP:?}" "${GPU_WINDOW:?}" "${GPU_JOB_MAX:?}" \
-              "${GPU_MIN_LEFT:?}" "${GPU_JOB_MAX_MIB:?}" "${GPU_FOREIGN_MAX_MIB:?}" "${GPU_IDLE_MAX_MIB:?}" "${BOOT_ID:?}" "${GPU_LEASE_DIR:?}" "${GPU_LEASE_EXTRA_GIB:?}" ;;
+              "${GPU_MIN_LEFT:?}" "${GPU_JOB_MAX_MIB:?}" "${GPU_FOREIGN_MAX_MIB:?}" "${GPU_IDLE_MAX_MIB:?}" "${BOOT_ID:?}" "${GPU_LEASE_DIR:?}" "${GPU_LEASE_EXTRA_GIB:?}" "${GPU_GATEWAY_HEALTH:?}" ;;
   *) echo "krutrok-render: GPU must be off, probe or on" >&2; exit 1 ;;
 esac
 umask 027
@@ -361,7 +361,7 @@ gpu_guard() {  # gpu-guard.py with the configured limits; the job slice is $gpu_
   # exec: started in the background, the tracked PID is the guard itself. FD 9 (the dispatcher
   # lock) is not inherited, so a guard can never keep the next dispatcher run out.
   JOB_SLICE=$gpu_cgroup JOB_MAX_MIB=$GPU_JOB_MAX_MIB FOREIGN_MAX_MIB=$GPU_FOREIGN_MAX_MIB \
-    IDLE_MAX_MIB=$GPU_IDLE_MAX_MIB LEASE_DIR=$GPU_LEASE_DIR exec /usr/bin/python3 -I "$LIB/gpu-guard.py" "$@" 9>&-
+    IDLE_MAX_MIB=$GPU_IDLE_MAX_MIB LEASE_DIR=$GPU_LEASE_DIR GATEWAY_HEALTH=$GPU_GATEWAY_HEALTH exec /usr/bin/python3 -I "$LIB/gpu-guard.py" "$@" 9>&-
 }
 gpu_decide() {  # $1 "job" or "probe": sets use_gpu (1 = may use the GPU now), gpu_until, gpu_why
   local out rc=0
@@ -393,7 +393,9 @@ gpu_start() {  # give the next job units the render node, under the GPU guard; f
     if [ -s "$SPOOL/$id/gpu-stop" ] || ! kill -0 "$gpu_watch" 2>/dev/null; then break; fi
     sleep 0.05
   done
-  if [ ! -e "$SPOOL/$id/gpu-stop.ready" ] || [ -s "$SPOOL/$id/gpu-stop" ]; then
+  # The guard names the lock file the gateway confirmed (device:inode); each step's gate checks it.
+  gpu_flock_id=$(sed -n 's/^ready \([0-9]\{1,20\}:[0-9]\{1,20\}\)$/\1/p' "$SPOOL/$id/gpu-stop.ready" 2>/dev/null | head -n1)
+  if [ -z "$gpu_flock_id" ] || [ -s "$SPOOL/$id/gpu-stop" ]; then
     gpu_end
     gpu_why="the GPU is in use by production"
     return 1
@@ -406,7 +408,8 @@ gpu_start() {  # give the next job units the render node, under the GPU guard; f
              -p "BindReadOnlyPaths=$GPU_LEASE_DIR/gpu.flock:$GPU_GATE_ROOT/gpu.flock"
              -p "BindReadOnlyPaths=$(dirname "$GPU_WINDOW"):$GPU_GATE_ROOT/window"
              -p "Environment=KRUTROK_GPU_GATE_ROOT=$GPU_GATE_ROOT" -p "Environment=KRUTROK_GPU_GUARD_LOCK=$SPEC_MNT/gpu-stop.lock"
-             -p "Environment=KRUTROK_GPU_WINDOW=$gpu_until:$gpu_window_id" -p "Environment=KRUTROK_GPU_STOP=$SPEC_MNT/gpu-stop")
+             -p "Environment=KRUTROK_GPU_WINDOW=$gpu_until:$gpu_window_id" -p "Environment=KRUTROK_GPU_STOP=$SPEC_MNT/gpu-stop"
+             -p "Environment=KRUTROK_GPU_FLOCK_ID=$gpu_flock_id")
 }
 quiesce() {  # no unit of ours runs or is still being started: the launcher has ended, the slice stopped
   # The launcher of a running phase (systemd-run --wait) ends once its unit is stopped; until it
