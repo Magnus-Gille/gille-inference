@@ -238,6 +238,10 @@ check_host_tools() {
   [ -e /etc/resolv.conf ] || die "/etc/resolv.conf is missing"
 }
 
+gpu_extra_gib() {  # the GPU memory budget a GPU job adds to its job-queue lease (whole GiB)
+  echo $(((GPU_JOB_MAX_MIB + 1023) / 1024))
+}
+
 check_gpu() {  # sets GPU_PDEV; only the configured render node of one AMD GPU, opened by group render
   case $GPU in
     off) return 0 ;;
@@ -403,6 +407,7 @@ GPU=$GPU
 GPU_NODE=$GPU_NODE
 GPU_PDEV=$GPU_PDEV
 GPU_LEASE_DIR=$GPU_LEASE_DIR
+GPU_LEASE_EXTRA_GIB=$(gpu_extra_gib)
 GPU_JOB_CGROUP=/m5jobs.slice/$SLICE
 GPU_WINDOW=$GPU_WINDOW
 GPU_LOG=$STATE/gpu-windows.log
@@ -594,8 +599,9 @@ install)
   check_toolchain
   check_routes
   check_memory_max
-  check_job_queue "$(lease_gib)"
   check_gpu
+  # A GPU job's lease adds its GPU budget (GTT is not charged to its memory cgroup).
+  if [ "$GPU" = off ]; then check_job_queue "$(lease_gib)"; else check_job_queue "$(($(lease_gib) + $(gpu_extra_gib)))"; fi
   make_account "$JOB_USER"
   make_account "$MIRROR_USER"
   make_group "$GROUP"
@@ -626,10 +632,10 @@ verify)
   MEMORY_MAX=$(sed -n 's/^MEMORY_MAX=//p' "$ETC/render.conf" | tail -n1)
   check_memory_max
   [ "$lease" = "$(lease_gib)" ] || die "the installed lease size ($lease GiB) does not match the installed MEMORY_MAX; run install"
-  check_job_queue "$lease"
   check_submission_group
   # The installed GPU mode (read above from render.conf) must still name the same device.
   check_gpu
+  if [ "$GPU" = off ]; then check_job_queue "$lease"; else check_job_queue "$((lease + $(gpu_extra_gib)))"; fi
   [ "$(sed -n 's/^GPU_PDEV=//p' "$ETC/render.conf" | tail -n1)" = "$GPU_PDEV" ] \
     || die "the installed GPU settings do not match the host; run install"
   "$DISPATCH" --self-test || die "the self-test failed; admission stays closed"
@@ -642,7 +648,16 @@ gpu-probe)
   [ -f "$ETC/verified" ] || die "the runner is not installed and verified; run install or verify first"
   cmp -s "$HERE/gpu-guard.py" "$LIB/gpu-guard.py" && cmp -s "$HERE/dispatch.sh" "$DISPATCH" \
     || die "the installed runner is not this checkout's; run install from it first"
-  "$DISPATCH" --gpu-probe || die "the GPU probe failed (or was inconclusive)"
+  # The probe runs inside the dispatcher service: m5-jobd grants the krrender lease only to a
+  # live invocation of it, and its units go to the job slice that lease covers.
+  ! systemctl is-active --quiet krutrok-render-dispatch.service || die "the runner is busy with a job; try again when it is idle"
+  rm -f -- "$STATE/gpu-probe.result"
+  put_file 0600 "$STATE/gpu-probe.request" </dev/null
+  systemctl start krutrok-render-dispatch.service || true  # a oneshot: returns when the run is over
+  rm -f -- "$STATE/gpu-probe.request"
+  [ -f "$STATE/gpu-probe.result" ] || die "the dispatcher did not run the probe (see journalctl -u krutrok-render-dispatch)"
+  cat "$STATE/gpu-probe.result"
+  grep -qx 'rc=0' "$STATE/gpu-probe.result" || die "the GPU probe failed (or was inconclusive)"
   echo "GPU probe passed"
   ;;
 gateway-lane)

@@ -416,7 +416,7 @@ before the job's first step the dispatcher gives the steps the GPU only when all
 
 1. `GPU=on` in `render.conf` (installed with `GPU=on`; `GPU=probe` allows only `install.sh gpu-probe`).
 2. An art session window is open: `/run/krutrok-render/gpu-window`, root-owned in a root-owned
-   directory, naming this boot, with at least `GPU_MIN_LEFT` (60 s) left. Only root writes it
+   directory, naming this boot and carrying the window's unique random token, with at least `GPU_MIN_LEFT` (60 s) left. Only root writes it
    (`sudo krutrok-render gpu-window open MINUTES`); `/run` empties at reboot.
 3. `gpu-guard.py free` finds the GPU free: nobody holds or waits for the gateway's durable GPU
    lease (`GPU_LEASE_DIR`, the gateway's `HOMESERVER_GPU_LEASE_DIR`: no `.holder`, no ticket, stale
@@ -431,21 +431,33 @@ rejected. With the GPU, only the step units (not prep, patch, restore, package o
 other device, so no `card*` (display) and no `/dev/kfd` (ROCm compute, where CVE-2026-46229 was).
 The job is capped at `GPU_JOB_MAX` (300 s). Steps see `KRUTROK_GPU=1`.
 
-**The GPU guard.** `gpu-guard.py watch` (root, outside the sandbox) first repeats the checks above
-with its own reading and signals readiness; no GPU unit starts before that (without it the job
-falls back as if the GPU were busy). Then it polls every 250 ms and kills the step units
+A GPU job's `krrender` slot in the M5 job queue reserves `GPU_JOB_MAX_MIB` (rounded up to whole
+GiB, `GPU_LEASE_EXTRA_GIB`) on top of `MEMORY_MAX`: GTT is host memory that memcg does not charge,
+so the queue must count it. Install and verify check that this fits the policy's `krrender` ceiling.
+
+**The GPU guard.** `gpu-guard.py watch` (root, outside the sandbox) first takes the gateway's
+durable GPU lease itself, exactly as `gpu-lease.ts` takes it (atomic `mkdir .holder` plus a
+heartbeated `owner.json`, handed to the lease directory's owner), but only when nobody holds or
+waits for it: krutrok writes no ticket and never queues. Every other lease client (maintenance
+windows, `gpu run`, evaluation envelopes) therefore sees the GPU as taken while a GPU job runs.
+With the lease held, the guard repeats the checks above with its own reading and signals
+readiness; no GPU unit starts before that (without it the job falls back as if the GPU were busy).
+Then it polls every 250 ms, heartbeats the lease each second, and kills the step units
 (`systemctl kill --signal=SIGKILL`) when:
 
 - the job's clients (processes in `m5jobs-krrender.slice`) hold more than `GPU_JOB_MAX_MIB`
   (8 GiB) of GPU memory;
-- the GPU lease gets a holder or a waiter, the driver's counters exceed the job's own use by more
+- a lease waiter writes its ticket (the waiter preempts the job), the lease is reclaimed, the driver's counters exceed the job's own use by more
   than `GPU_FOREIGN_MAX_MIB` beyond the start in two samples in a row, or a new DRM client appears
   (full scan every 2 s): production wins;
 - the window ends, or the owner closes it (`gpu-window close`; the dispatcher checks each second
   that the window that admitted the job is still the open one, so close-and-reopen also stops it);
 - it cannot read what it needs, or it dies (fail closed).
 
-The job then ends `failed` with the reason (for example `stopped: production needs the GPU`). The
+After a stop, and when the steps end, the guard keeps killing the step units until the job holds
+no GPU client (at most 15 s) and only then releases the lease, so a waiter never starts GPU work
+next to a render step. If that cannot be shown the lease stays held, and the gateway reclaims it
+once the heartbeat is stale (30 s). The job then ends `failed` with the reason (for example `stopped: production needs the GPU`). The
 guard is a soft limit (polling); the hard bound is that the GPU is free of production when a job
 starts and that production preempts. Reasons are content-blind: sizes and counts, never names.
 
@@ -471,8 +483,11 @@ guard stops the running GPU job.
    `/var/lib/gille-inference/gateway/data/gpu-leases`; install refuses a missing directory).
    Prerequisites: `mesa-vulkan-drivers` (RADV), the render node owned by group `render`.
 2. Test window: open a window, unload the models through the gateway, then
-   `sudo bash deploy/krutrok-render/install.sh gpu-probe`. Like a job it holds a `krrender` slot of
-   the M5 job queue and runs under the guard and the live window check. It runs the GPU sandbox once:
+   `sudo bash deploy/krutrok-render/install.sh gpu-probe`. It asks the dispatcher service for the
+   probe (a request file in `$STATE`) and starts the service, so the probe runs where the M5 job
+   queue grants `krrender` slots: like a job it holds a slot (with the GPU reservation), and runs
+   under the guard, the GPU lease and the live window check. The result is printed, and must end
+   in `rc=0`. It runs the GPU sandbox once:
    exactly one render node visible, no `/dev/kfd`, and Godot renders through RADV and exits 0. Also in this window:
    the residue test (no pattern an owner process left in GPU memory, and nothing from a real model
    unload, readable by a fresh `krutrok-job` allocation), the guard test (a job that allocates

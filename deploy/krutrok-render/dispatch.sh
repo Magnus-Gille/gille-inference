@@ -36,12 +36,12 @@ GPU=${GPU:-off}
 case $GPU in
   off) ;;
   probe|on) : "${GPU_NODE:?}" "${GPU_PDEV:?}" "${GPU_JOB_CGROUP:?}" "${GPU_WINDOW:?}" "${GPU_JOB_MAX:?}" \
-              "${GPU_MIN_LEFT:?}" "${GPU_JOB_MAX_MIB:?}" "${GPU_FOREIGN_MAX_MIB:?}" "${GPU_IDLE_MAX_MIB:?}" "${BOOT_ID:?}" "${GPU_LEASE_DIR:?}" ;;
+              "${GPU_MIN_LEFT:?}" "${GPU_JOB_MAX_MIB:?}" "${GPU_FOREIGN_MAX_MIB:?}" "${GPU_IDLE_MAX_MIB:?}" "${BOOT_ID:?}" "${GPU_LEASE_DIR:?}" "${GPU_LEASE_EXTRA_GIB:?}" ;;
   *) echo "krutrok-render: GPU must be off, probe or on" >&2; exit 1 ;;
 esac
 umask 027
 exec 9>"$STATE/lock"
-if [ "${1:-}" = --self-test ] || [ "${1:-}" = --gpu-probe ]; then
+if [ "${1:-}" = --self-test ]; then
   # A self-test must run, not be skipped: wait for a running job instead of reporting success.
   flock -w 3600 9 || { log "INCONCLUSIVE: the runner stayed busy for an hour"; exit 1; }
 else
@@ -118,7 +118,7 @@ guard() {  # prints why the running job must stop, or nothing
     if [ -s "$SPOOL/$id/gpu-stop" ]; then head -n1 "$SPOOL/$id/gpu-stop" | head -c 200; return; fi
     kill -0 "$gpu_watch" 2>/dev/null || { echo "stopped: the GPU guard ended"; return; }
     # The window that admitted the job: closed, or closed and opened again, both end it.
-    [ "$(window_id)" = "$gpu_window_id" ] || { echo "stopped: the art session window was closed"; return; }
+    [ "$(window_read)" = "$gpu_until $gpu_window_id" ] || { echo "stopped: the art session window was closed"; return; }
   fi
   if [ "$(date +%s)" -ge "$deadline" ]; then echo "the job ran past timeout_s"; return; fi
   if [ "$(mem_avail_kb)" -lt "$MEMORY_RESERVE_KB" ]; then echo "stopped: production needs the memory"; return; fi
@@ -208,11 +208,11 @@ lease_take() {
   lease_id=""
   while :; do
     if [ -z "$lease_id" ]; then
-      out=$(jobs_call lease-enqueue "$LEASE_NAME" --mem "$LEASE_GIB")
+      out=$(jobs_call lease-enqueue "$LEASE_NAME" --mem "${lease_mem:-$LEASE_GIB}")
       if [ "$(jget error <<<"$out")" = lease_busy ]; then
         # A slot this run still holds, with units of an earlier job left in the slice: stop them.
         systemctl stop "$SLICE" 2>/dev/null || true
-        out=$(jobs_call lease-enqueue "$LEASE_NAME" --mem "$LEASE_GIB")
+        out=$(jobs_call lease-enqueue "$LEASE_NAME" --mem "${lease_mem:-$LEASE_GIB}")
       fi
       err=$(jget error <<<"$out")
       # Only a successful enqueue gives this job a lease: a refusal (lease_busy) also names the
@@ -328,22 +328,20 @@ lease_drop() {  # give the slot back now (m5-jobd would otherwise free it when t
 # GPU (INFER-633). The window marker is root-owned in a root-owned directory under /run (gone at
 # reboot) and names this boot; anything else about it means no window.
 GPU_PROPS=() gpu_live=0 gpu_watch="" use_gpu=0 gpu_until=0 gpu_why="" gpu_window_id="" gpu_cgroup=${GPU_JOB_CGROUP:-}
-window_id() {  # the open window's identity (end and opening time), or nothing
-  local until opened
-  until=$(window_until) || return 0
-  opened=$(sed -n 's/^opened=\([0-9]\{1,12\}\)$/\1/p' "$GPU_WINDOW" | head -n1)
-  [ -z "$opened" ] || echo "$until:$opened"
-}
-window_until() {  # prints the end (epoch seconds) of the open art session window, or fails
-  local f=$GPU_WINDOW d until boot
+window_read() {  # prints "END TOKEN" of the open art session window, or fails
+  # One read of the marker: its end and its unique token belong to the same window. The marker is
+  # root-owned in a root-owned directory (GPU_WINDOW_UID is 0 in every generated render.conf; only
+  # the regression test, not running as root, sets it) and names this boot.
+  local f=$GPU_WINDOW d body until boot token
   d=$(dirname "$f")
-  # GPU_WINDOW_UID is 0 in every generated render.conf; only the regression test (not root) sets it.
   [ -d "$d" ] && [ ! -L "$d" ] && [ "$(stat -c %u "$d")" = "${GPU_WINDOW_UID:-0}" ] && [ $((0$(stat -c %a "$d") & 022)) = 0 ] || return 1
   [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -c %u "$f")" = "${GPU_WINDOW_UID:-0}" ] && [ $((0$(stat -c %a "$f") & 022)) = 0 ] || return 1
-  until=$(sed -n 's/^until=\([0-9]\{1,12\}\)$/\1/p' "$f" | head -n1)
-  boot=$(sed -n 's/^boot=\([0-9a-f-]\{36\}\)$/\1/p' "$f" | head -n1)
-  [ -n "$until" ] && [ -n "$boot" ] && [ "$boot" = "$(cat "$BOOT_ID")" ] && [ "$(date +%s)" -lt "$until" ] || return 1
-  echo "$until"
+  body=$(head -c 4096 "$f") || return 1
+  until=$(sed -n 's/^until=\([0-9]\{1,12\}\)$/\1/p' <<<"$body" | head -n1)
+  boot=$(sed -n 's/^boot=\([0-9a-f-]\{36\}\)$/\1/p' <<<"$body" | head -n1)
+  token=$(sed -n 's/^token=\([0-9a-f]\{32\}\)$/\1/p' <<<"$body" | head -n1)
+  [ -n "$until" ] && [ -n "$boot" ] && [ -n "$token" ] && [ "$boot" = "$(cat "$BOOT_ID")" ] && [ "$(date +%s)" -lt "$until" ] || return 1
+  echo "$until $token"
 }
 gpu_guard() {  # gpu-guard.py with the configured limits; the job slice is $gpu_cgroup
   # exec: started in the background, the tracked PID is the guard itself. FD 9 (the dispatcher
@@ -353,14 +351,14 @@ gpu_guard() {  # gpu-guard.py with the configured limits; the job slice is $gpu_
 }
 gpu_decide() {  # $1 "job" or "probe": sets use_gpu (1 = may use the GPU now), gpu_until, gpu_why
   local out rc=0
-  use_gpu=0 gpu_until=0 gpu_why=""
+  use_gpu=0 gpu_until=0 gpu_why="" gpu_window_id=""
   if [ "$GPU" != on ] && { [ "$1" != probe ] || [ "$GPU" != probe ]; }; then
     gpu_why="GPU rendering is not enabled on this host"; return
   fi
-  gpu_until=$(window_until) || { gpu_until=0; gpu_why="no art session window is open"; return; }
+  local w
+  w=$(window_read) || { gpu_why="no art session window is open"; return; }
+  read -r gpu_until gpu_window_id <<<"$w"
   if [ $((gpu_until - $(date +%s))) -lt "$GPU_MIN_LEFT" ]; then gpu_why="the art session window is about to end"; return; fi
-  gpu_window_id=$(window_id)
-  [ -n "$gpu_window_id" ] || { gpu_why="no art session window is open"; return; }
   out=$( (gpu_guard free "$GPU_PDEV") 2>&1) || rc=$?
   if [ "$rc" != 0 ]; then
     # Sizes and counts only (content-blind); the job's status gets the short reason.
@@ -435,6 +433,9 @@ run_job() {
   while IFS='=' read -r k v; do [ -z "$k" ] || META[$k]=$v; done <"$SPOOL/$id/meta"
   local COMMIT=${META[COMMIT]} JOB_TIMEOUT=${META[JOB_TIMEOUT]} NSTEPS=${META[NSTEPS]}
   CACHE_KEY=${META[CACHE_KEY]}
+  # A job that may get the GPU reserves its GPU memory budget too: GTT is not charged to its cgroup.
+  lease_mem=$LEASE_GIB
+  if [ "$GPU" = on ] && [ "${META[GPU]:-off}" != off ]; then lease_mem=$((LEASE_GIB + GPU_LEASE_EXTRA_GIB)); fi
 
   # Admission: wait (cancellable) until the disk allows the job, then for a slot in the M5 job
   # queue. Memory is the queue's business: it starts the lease only when the job fits.
@@ -629,13 +630,14 @@ self_test() {  # the same sandboxes as every job: they must leak nothing, and th
 gpu_probe() {  # INFER-633: the job sandbox plus the render node, in an open window, on a free GPU
   local out n st
   case $GPU in probe|on) ;; *) log "GPU is off in render.conf (install with GPU=probe)"; return 1 ;; esac
-  id=gpuprobe-$$ CACHE_KEY=_gpuprobe SLICE=$SELFTEST_SLICE gpu_cgroup=/$SELFTEST_SLICE
+  # In the job slice, under this dispatcher run's krrender lease (m5-jobd vouches for that slice).
+  id=gpuprobe-$$ CACHE_KEY=_gpuprobe gpu_cgroup=$GPU_JOB_CGROUP lease_mem=$((LEASE_GIB + GPU_LEASE_EXTRA_GIB))
   stop_reason="" deadline=$(($(date +%s) + 150))
   install -d -o root -g root -m 0755 "$SPOOL/$id"
   install -d -o "$JOB_USER" -g "$JOB_USER" -m 0700 "$CACHES/$CACHE_KEY"
   # Like a job, the probe holds a slot of the M5 job queue: no gateway maintenance window or
   # other heavy job runs next to it.
-  out=$(jobs_call lease-enqueue "$LEASE_NAME" --mem "$LEASE_GIB")
+  out=$(jobs_call lease-enqueue "$LEASE_NAME" --mem "${lease_mem:-$LEASE_GIB}")
   lease_id=""
   if [ "$(jget ok <<<"$out")" = True ]; then lease_id=$(jget id <<<"$out"); fi
   [[ $lease_id =~ $LEASE_ID_RE ]] || { lease_id=""; log "INCONCLUSIVE: the M5 job queue did not take the probe"; return 1; }
@@ -674,9 +676,17 @@ replay_requeues
 "${HELPER[@]}" recover "$JOBS"
 find "${SPOOL:?}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
 if [ "${1:-}" = --self-test ]; then self_test; exit; fi
-if [ "${1:-}" = --gpu-probe ]; then gpu_probe; exit; fi
 # Admission: only after install or verify has passed every check (they remove the marker first).
 [ -f "$ETC/verified" ] || { log "admission is closed (not verified); queued jobs wait"; exit 0; }
+# INFER-633: `install.sh gpu-probe` asks for the GPU probe and starts this service, whose live
+# invocation is what m5-jobd grants the krrender lease to. The answer goes to a root-only file.
+if [ -f "$STATE/gpu-probe.request" ] && [ ! -L "$STATE/gpu-probe.request" ]; then
+  rm -f -- "$STATE/gpu-probe.request" "$STATE/gpu-probe.result"
+  prc=0
+  gpu_probe >"$STATE/gpu-probe.result.tmp" 2>&1 || prc=$?
+  echo "rc=$prc" >>"$STATE/gpu-probe.result.tmp"
+  mv -f -- "$STATE/gpu-probe.result.tmp" "$STATE/gpu-probe.result"
+fi
 prune
 # Only plain files with well-formed names are picked up. Badly named entries and *.json entries
 # that are not plain files are removed at once (the path unit matches every *.json and would keep
