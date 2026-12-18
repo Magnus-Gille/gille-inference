@@ -27,7 +27,7 @@ describe("parseEvalCpuModels (INFER-597)", () => {
   it.each([
     "josev-2b",
     "josev-2b=http://localhost:8111/v1",
-    "josev-2b=http://100.76.72.59:8111/v1",
+    "josev-2b=http://192.0.2.10:8111/v1",
     "josev-2b=https://127.0.0.1:8111/v1",
     "josev-2b=http://127.0.0.1/v1",
     "josev-2b=http://127.0.0.1:8111/",
