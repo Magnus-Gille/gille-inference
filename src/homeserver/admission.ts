@@ -458,15 +458,29 @@ export class AdmissionController {
       }
     }
     if (signal?.aborted) throw new AdmissionCancelled();
+    // Re-resolve live per-key cap after any background drain so a cap lowered to 0 takes effect.
+    let liveKeyMaxParallel = req.keyMaxParallel;
+    if (req.resolveKeyMaxParallel !== undefined) {
+      try {
+        liveKeyMaxParallel = req.resolveKeyMaxParallel() ?? req.keyMaxParallel;
+      } catch {
+        if (req.internalRetry !== true) this.recordRejection("key_parallel_cap");
+        throw new AdmissionRejected(this.retryAfterAtCapSeconds, "key_parallel_cap");
+      }
+    }
     // INFER-528: the caller's per-key count is incremented only after its own async work (host
     // memory admission) completes, so it can lag behind slots this controller already granted.
     // Decide on the larger of the two, as queued admission already does via drainQueue.
     const ownKeyInflight = req.keyId !== undefined ? (this.keyInflight.get(req.keyId) ?? 0) : 0;
-    const decision = admit(this.state(), { ...req, keyInflight: Math.max(req.keyInflight, ownKeyInflight) }, {
-      ownerQueueMaxMs: this.ownerQueueMaxMs,
-      retryAfterAtCapSeconds: this.retryAfterAtCapSeconds,
-      maintenanceRetryAfterSeconds: this.maintenanceRetryAfterSeconds,
-    });
+    const decision = admit(
+      this.state(),
+      { ...req, keyMaxParallel: liveKeyMaxParallel, keyInflight: Math.max(req.keyInflight, ownKeyInflight) },
+      {
+        ownerQueueMaxMs: this.ownerQueueMaxMs,
+        retryAfterAtCapSeconds: this.retryAfterAtCapSeconds,
+        maintenanceRetryAfterSeconds: this.maintenanceRetryAfterSeconds,
+      }
+    );
 
     if (decision.decision === "admit") {
       this.inflight++;
@@ -582,11 +596,22 @@ export class AdmissionController {
       const w = this.ownerWaiters[i];
       // Re-check per-key cap using the controller's own tracking and any live cap lookup.
       const currentKeyInflight = w.keyId !== undefined ? (this.keyInflight.get(w.keyId) ?? 0) : 0;
-      const liveCap = w.req.resolveKeyMaxParallel?.() ?? w.keyMaxParallel;
+      let liveCap = w.keyMaxParallel;
+      if (w.req.resolveKeyMaxParallel !== undefined) {
+        try {
+          liveCap = w.req.resolveKeyMaxParallel() ?? w.keyMaxParallel;
+        } catch {
+          this.ownerWaiters.splice(i, 1);
+          w.cleanup();
+          if (w.req.internalRetry !== true) this.recordRejection("key_parallel_cap");
+          w.reject(new AdmissionRejected(this.retryAfterAtCapSeconds, "key_parallel_cap"));
+          continue;
+        }
+      }
       if (liveCap <= 0) {
         this.ownerWaiters.splice(i, 1);
         w.cleanup();
-        this.recordRejection("key_parallel_cap");
+        if (w.req.internalRetry !== true) this.recordRejection("key_parallel_cap");
         w.reject(new AdmissionRejected(this.retryAfterAtCapSeconds, "key_parallel_cap"));
         continue;
       }

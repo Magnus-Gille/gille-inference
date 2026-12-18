@@ -170,9 +170,10 @@ describe("POST /admin/keys/limits (gateway)", () => {
     const missing = await fetch(url("/admin/keys/limits"), {
       method: "POST",
       headers: auth(adminKey),
-      body: JSON.stringify({ alias: "no-such-key", maxParallel: 32 }),
+      body: JSON.stringify({ alias: "hs_owner_missing_secret", maxParallel: 32 }),
     });
     expect(missing.status).toBe(404);
+    expect(await missing.text()).not.toContain("hs_owner_missing_secret");
 
     const badObj = await fetch(url("/admin/keys/limits"), {
       method: "POST",
@@ -226,5 +227,30 @@ describe("POST /admin/keys/limits (gateway)", () => {
     liveCap = 0;
     releaseFirst();
     await expect(queued).rejects.toBeInstanceOf(AdmissionRejected);
+  });
+
+  it("isolates a throwing live cap lookup and still drains the next waiter (review P2)", async () => {
+    const { AdmissionController, AdmissionRejected } = await import("../src/homeserver/admission.js");
+    const ctrl = new AdmissionController({ maxInflight: 1, ownerQueueMaxMs: 5000, retryAfterAtCapSeconds: 2 });
+    const releaseFirst = await ctrl.acquire({ lane: "owner", requestedModel: "m1", keyMaxParallel: 2, keyInflight: 0, keyId: "other" });
+    const throwingWaiter = ctrl.acquire({
+      lane: "owner",
+      requestedModel: "m1",
+      keyMaxParallel: 2,
+      keyInflight: 0,
+      keyId: "broken",
+      resolveKeyMaxParallel: () => { throw new Error("db error"); },
+    });
+    const healthyWaiter = ctrl.acquire({
+      lane: "owner",
+      requestedModel: "m1",
+      keyMaxParallel: 2,
+      keyInflight: 0,
+      keyId: "healthy",
+    });
+    expect(() => releaseFirst()).not.toThrow();
+    await expect(throwingWaiter).rejects.toBeInstanceOf(AdmissionRejected);
+    const releaseHealthy = await healthyWaiter;
+    releaseHealthy();
   });
 });

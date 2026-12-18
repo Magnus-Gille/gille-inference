@@ -3796,6 +3796,9 @@ async function handleAudioTranscriptionAdmitted(
       keyInflight: keyInflight.get(principal.alias) ?? 0,
       keyId: principal.alias,
       route: "audio",
+      ...(principal.keyHash !== null
+        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel ?? 0 }
+        : {}),
     });
     const waited = Date.now() - admitStart;
     lctx.queueWaitMs = waited > 5 ? waited : null;
@@ -4158,6 +4161,9 @@ async function handleImageGeneration(
       keyInflight: keyInflight.get(principal.alias) ?? 0,
       keyId: principal.alias,
       route: "image",
+      ...(principal.keyHash !== null
+        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel ?? 0 }
+        : {}),
       displayModel: parsed.model,
     });
     const waited = Date.now() - admitStart;
@@ -4321,7 +4327,10 @@ async function handleAdminLoad(req: IncomingMessage, res: ServerResponse,
     // exclusion. Check memory only after the slot is held, immediately before backend start.
     release = await controller.acquire({ lane: principal.tier as Lane,
       requestedModel: body.modelKey, keyId: principal.alias, route: "admin_load",
-      keyMaxParallel: principal.maxParallel, keyInflight: keyInflight.get(principal.alias) ?? 0 });
+      keyMaxParallel: principal.maxParallel, keyInflight: keyInflight.get(principal.alias) ?? 0,
+      ...(principal.keyHash !== null
+        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel ?? 0 }
+        : {}) });
     lctx.admission = "admitted";
     incInflight(principal.alias);
     const r = await loadModel(body.modelKey, {
@@ -7221,7 +7230,7 @@ export async function handleRequest(
       if (!requireAdmin()) return;
       res.setHeader("Cache-Control", "no-store");
       try {
-        const body = JSON.parse(await readBody(req, 4096)) as Record<string, unknown>;
+        const body = JSON.parse(await readBody(req)) as Record<string, unknown>;
         const allowed = new Set(["alias", "rpm", "tpm", "dailyTokenBudget", "maxParallel"]);
         if (
           !body || Array.isArray(body) || typeof body !== "object"
@@ -7239,7 +7248,7 @@ export async function handleRequest(
             maxParallel: body["maxParallel"] as number | undefined,
           });
           if (!updated) {
-            sendError(res, makeError("not_found", { message: `No such active key '${body["alias"]}'.` }));
+            sendError(res, makeError("not_found", { message: "No such active key." }));
             res.statusCode = 404;
           } else {
             sendJson(res, 200, { key: updated });

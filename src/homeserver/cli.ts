@@ -193,7 +193,7 @@ export function strictNumFlag(
   const raw = v.trim();
   if (raw === "") throw new Error(`keys: --${name} requires a numeric value`);
   const n = Number(raw);
-  if (!Number.isFinite(n)) throw new Error(`keys: --${name} must be a number (got '${v}')`);
+  if (!Number.isFinite(n)) throw new Error(`keys: --${name} must be a finite number`);
   return n;
 }
 
@@ -645,7 +645,7 @@ export function cmdKeys(args: ParsedArgs): void {
       ...(dailyTokenBudget !== undefined ? { dailyTokenBudget } : {}),
       ...(maxParallel !== undefined ? { maxParallel } : {}),
     });
-    if (!updated) throw new Error(`keys limits: no such active key '${alias}'`);
+    if (!updated) throw new Error("keys limits: no such active key");
     console.log(
       `✓ updated limits for '${updated.alias}': ` +
       `parallel=${updated.maxParallel} rpm=${updated.rpm} tpm=${updated.tpm} daily=${updated.dailyTokenBudget}`

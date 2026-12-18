@@ -13,7 +13,7 @@
  * completion will see. No generation, no estimate, no content logging; each call counts as one
  * request against the key's rate limit and charges no tokens or credits.
  */
-import type { KeyScope } from "./keystore.js";
+import { lookupActiveKeyByAlias, type KeyScope } from "./keystore.js";
 import type { HomeserverConfig } from "./config.js";
 import type { QuotaLimits } from "./quota.js";
 import { AdmissionController, AdmissionRejected } from "./admission.js";
@@ -109,6 +109,7 @@ export interface PromptUtilityPrincipal {
   modelAllowList: string[];
   limits: QuotaLimits;
   maxParallel: number;
+  keyHash?: string | null;
 }
 
 export interface PromptUtilityContext {
@@ -180,7 +181,10 @@ export async function runPromptUtility(kind: PromptUtility, model: string, body:
   let timer: NodeJS.Timeout | undefined;
   try {
     release = await ctx.controller.acquire({ lane: principal.tier, requestedModel: model, keyMaxParallel: principal.maxParallel,
-      keyInflight: ctx.inflight.current(principal.alias), keyId: principal.alias, route: `prompt_${kind}` });
+      keyInflight: ctx.inflight.current(principal.alias), keyId: principal.alias, route: `prompt_${kind}`,
+      ...(principal.keyHash !== undefined && principal.keyHash !== null
+        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel ?? 0 }
+        : {}) });
     ctx.inflight.inc(principal.alias); counted = true;
     const admission = await admitHostMemoryWithLease(cfg.hostMemoryAdmission, model, ctx.hostMemoryAdmission ?? { getRunning: getRunningSnapshot });
     startLease = admission.lease;
