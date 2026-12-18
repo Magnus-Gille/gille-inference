@@ -87,6 +87,11 @@ unit_run() {  # $1 unit name, $2 RuntimeMaxSec; the rest: properties, --, comman
 job_unit() {  # $1 unit name suffix, $2 RuntimeMaxSec; the rest: --, command
   local suffix=$1 max=$2
   shift 2
+  # A unit with the render node runs gpu-gate.py first, which then execs the command.
+  if [ "${#GPU_PROPS[@]}" -gt 0 ] && [ "${1:-}" = -- ]; then
+    shift
+    set -- -- /usr/bin/python3 -I "$LIB/gpu-gate.py" "$@"
+  fi
   unit_run "krutrok-render-$id-$suffix" "$max" "${SANDBOX[@]}" "${GPU_PROPS[@]}" \
     -p BindPaths="$CACHES/$CACHE_KEY:$MNT" -p BindReadOnlyPaths="$SPOOL/$id:$SPEC_MNT" "$@"
 }
@@ -335,6 +340,7 @@ lease_drop() {  # give the slot back now (m5-jobd would otherwise free it when t
 
 # GPU (INFER-633). The window marker is root-owned in a root-owned directory under /run (gone at
 # reboot) and names this boot; anything else about it means no window.
+GPU_GATE_ROOT=${GPU_GATE_ROOT:-/run/krutrok-gpu}
 GPU_PROPS=() gpu_lease_id="" gpu_live=0 gpu_watch="" use_gpu=0 gpu_until=0 gpu_why="" gpu_window_id="" gpu_cgroup=${GPU_JOB_CGROUP:-}
 window_read() {  # prints "END TOKEN" of the open art session window, or fails
   # One read of the marker: its end and its unique token belong to the same window. The marker is
@@ -403,8 +409,13 @@ gpu_start() {  # give the next job units the render node, under the GPU guard; f
   fi
   gpu_live=1
   # Only the render node: no card* (display), no /dev/kfd (ROCm compute). The group opens it.
+  # gpu-gate.py, the first code of each GPU step (inside its cgroup, so the lock's fence already
+  # covers it), checks the lease, the window and the stop file through these read-only binds.
   GPU_PROPS=(-p "BindPaths=$GPU_NODE" -p "DeviceAllow=$GPU_NODE rw" -p SupplementaryGroups=render
-             -p "ExecStartPre=+/usr/bin/python3 -I $LIB/gpu-guard.py check-lease $GPU_LEASE_DIR $gpu_lease_id")
+             -p "BindReadOnlyPaths=$GPU_LEASE_DIR/.holder:$GPU_GATE_ROOT/holder"
+             -p "BindReadOnlyPaths=$(dirname "$GPU_WINDOW"):$GPU_GATE_ROOT/window"
+             -p "Environment=KRUTROK_GPU_GATE_ROOT=$GPU_GATE_ROOT" -p "Environment=KRUTROK_GPU_LEASE_ID=$gpu_lease_id"
+             -p "Environment=KRUTROK_GPU_WINDOW=$gpu_until:$gpu_window_id" -p "Environment=KRUTROK_GPU_STOP=$SPEC_MNT/gpu-stop")
 }
 quiesce() {  # no unit of ours runs or is still being started: the launcher has ended, the slice stopped
   # The launcher of a running phase (systemd-run --wait) ends once its unit is stopped; until it

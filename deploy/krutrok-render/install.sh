@@ -179,7 +179,7 @@ sys.exit(0 if d.get("ok") and "lease-holder-kept" in (d.get("features") or []) e
 # admits jobs on its own outside the job queue.
 check_installed_release() {
   local f
-  for f in dispatch.sh:"$DISPATCH" job.py:"$LIB/job.py" sandbox.sh:"$LIB/sandbox.sh" mirror.sh:"$LIB/mirror.sh" step.py:"$LIB/step.py" gpu-guard.py:"$LIB/gpu-guard.py"; do
+  for f in dispatch.sh:"$DISPATCH" job.py:"$LIB/job.py" sandbox.sh:"$LIB/sandbox.sh" mirror.sh:"$LIB/mirror.sh" step.py:"$LIB/step.py" gpu-guard.py:"$LIB/gpu-guard.py" gpu-gate.py:"$LIB/gpu-gate.py"; do
     cmp -s "$HERE/${f%%:*}" "${f#*:}" || die "the installed ${f%%:*} is not this checkout's; run install from it"
   done
   grep -qx "SLICE=$SLICE" "$ETC/render.conf" 2>/dev/null && grep -qx "LEASE_NAME=$LEASE_NAME" "$ETC/render.conf" \
@@ -264,7 +264,9 @@ if h.get("fence") != 1:
 if h.get("dirId") != f"{st.st_dev}:{st.st_ino}":
     sys.exit("GPU_LEASE_DIR is not the lease directory the running gateway uses (HOMESERVER_GPU_LEASE_DIR)")
 if h.get("writable") is not True:
-    sys.exit("the running gateway cannot write its GPU lease directory")
+    sys.exit("the running gateway cannot list, create and remove entries in its GPU lease directory")
+if h.get("owned") is not True:
+    sys.exit("the running gateway does not own its GPU lease directory (the guard hands its lock to the owner, who must be able to reclaim it)")
 ' "$body" "$GPU_LEASE_DIR" || die "the gateway's GPU lease does not match (see above)"
 }
 
@@ -552,7 +554,7 @@ write_files() {
     chmod 0640 "$ETC/mirror/deploy_key"
   fi
   local f
-  for f in job.py step.py sandbox.sh mirror.sh gpu-guard.py; do install -o root -g root -m 0755 "$HERE/$f" "$LIB/$f"; done
+  for f in job.py step.py sandbox.sh mirror.sh gpu-guard.py gpu-gate.py; do install -o root -g root -m 0755 "$HERE/$f" "$LIB/$f"; done
   install -o root -g root -m 0755 "$HERE/dispatch.sh" "$DISPATCH"
   install -o root -g root -m 0755 "$HERE/krutrok-render" "$CLIENT"
   install -d -o root -g root -m 0711 "$STATE" "$STATE/cache"
@@ -697,7 +699,7 @@ verify)
 gpu-probe)
   # Read-only for the installation: the GPU sandbox in an open art session window, on a free GPU.
   [ -f "$ETC/verified" ] || die "the runner is not installed and verified; run install or verify first"
-  cmp -s "$HERE/gpu-guard.py" "$LIB/gpu-guard.py" && cmp -s "$HERE/dispatch.sh" "$DISPATCH" \
+  cmp -s "$HERE/gpu-guard.py" "$LIB/gpu-guard.py" && cmp -s "$HERE/gpu-gate.py" "$LIB/gpu-gate.py" && cmp -s "$HERE/dispatch.sh" "$DISPATCH" \
     || die "the installed runner is not this checkout's; run install from it first"
   # The probe runs inside the dispatcher service: m5-jobd grants the krrender lease only to a
   # live invocation of it, and its units go to the job slice that lease covers.
@@ -728,7 +730,7 @@ gateway-lane)
     [ "$(systemctl show -p User --value home-gateway.service)" = gille-gateway ] \
       || die "the gateway does not run isolated as gille-gateway; the render lane is not allowed"
     # Remote submitters need this release's dispatcher (journal without submitter content).
-    for f in dispatch.sh:"$DISPATCH" job.py:"$LIB/job.py" sandbox.sh:"$LIB/sandbox.sh" mirror.sh:"$LIB/mirror.sh" step.py:"$LIB/step.py" gpu-guard.py:"$LIB/gpu-guard.py"; do
+    for f in dispatch.sh:"$DISPATCH" job.py:"$LIB/job.py" sandbox.sh:"$LIB/sandbox.sh" mirror.sh:"$LIB/mirror.sh" step.py:"$LIB/step.py" gpu-guard.py:"$LIB/gpu-guard.py" gpu-gate.py:"$LIB/gpu-gate.py"; do
       cmp -s "$HERE/${f%%:*}" "${f#*:}" || die "the installed ${f%%:*} is not this checkout's; run install from it first"
     done
     check_submission_group

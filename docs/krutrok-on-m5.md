@@ -464,9 +464,11 @@ it stops the service, never releases it; the guard then keeps the lease fresh un
 empty and leaves the lock to go stale). The lock carries a **fence**: its `owner.json` names the
 job slice, and the gateway (`gpu-lease.ts`) reclaims a fenced lock as stale only once that cgroup
 tree holds no process at all (an unreadable, foreign or not visible fence counts as busy). Each GPU
-step also starts with a root check (`ExecStartPre=+… gpu-guard.py check-lease`) that the lease is
-still the guard's, its heartbeat under 10 s old, and awaited by nobody: a start that systemd runs
-after the lease changed hands, or while the guard is stalled, never opens the render node. So a
+step's main process also starts with `gpu-gate.py`, before any job code and inside the step's own
+cgroup (so the fence already covers it): through read-only binds of the lock directory and the
+window directory it checks that the lease is still the guard's with a heartbeat under 10 s old,
+that the admitting window is still open, and that the guard has not stopped the job; otherwise the
+step does not start. A reclaim before the check makes it fail, and none can follow it. So a
 stalled or killed guard never hands the GPU to a waiter while a render step can still use it, so a waiter never starts GPU work
 next to a render step. If that cannot be shown the lease stays held, and the gateway reclaims it
 once the heartbeat is stale (30 s). The job then ends `failed` with the reason (for example `stopped: production needs the GPU`). The
@@ -497,7 +499,8 @@ guard stops the running GPU job.
    below `/var/lib` without symlinks (the dispatcher's sandbox sees it as the host does). Install
    and verify ask the running gateway (`GET /healthz`, field `gpuLease`) and refuse unless it
    honours lock fences, its lease directory is the same directory (device and inode, no path is
-   reported) and it can write there in its own sandbox. Every other lease client (`gpu run`,
+   reported), it can list, create and remove entries there in its own sandbox, and it owns the
+   directory (the guard hands its lock to the directory's owner, who must be able to reclaim it). Every other lease client (`gpu run`,
    maintenance windows) must run code with the fence too.
    Prerequisites: `mesa-vulkan-drivers` (RADV), the render node owned by group `render`.
 2. Test window: open a window, unload the models through the gateway, then

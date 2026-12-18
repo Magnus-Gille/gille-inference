@@ -180,8 +180,8 @@ describe("acquireGpuLease — FIFO ordering & lifecycle", () => {
   it("reports the lease directory's identity and writability for /healthz without its path", async () => {
     const { stat } = await import("node:fs/promises");
     const st = await stat(dir, { bigint: true });
-    expect(gpuLeaseHealth(dir)).toEqual({ fence: 1, dirId: `${st.dev}:${st.ino}`, writable: true });
-    expect(gpuLeaseHealth(join(dir, "missing"))).toEqual({ fence: 1, dirId: null, writable: false });
+    expect(gpuLeaseHealth(dir)).toEqual({ fence: 1, dirId: `${st.dev}:${st.ino}`, writable: true, owned: true });
+    expect(gpuLeaseHealth(join(dir, "missing"))).toEqual({ fence: 1, dirId: null, writable: false, owned: false });
   });
 
   it("reclaims a stale ticket left by a dead session and proceeds", { timeout: 20_000 }, async () => {

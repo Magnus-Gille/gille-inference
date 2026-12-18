@@ -35,11 +35,6 @@ only the 512 MiB VRAM carve-out), so this guard supplies the two checks the disp
       slice is empty and the job holds no GPU client (at most DRAIN_S seconds). If that cannot be
       shown the lease stays, and the gateway reclaims it once the heartbeat is stale.
 
-  gpu-guard.py check-lease LEASE_DIR LEASE_ID
-      the ExecStartPre (root) of every GPU step: exit 0 only while the lease is still held by the
-      guard with LEASE_ID (its ready file names it), its heartbeat is under 10 s old and nobody
-      waits for it. A step whose start systemd runs after the lease changed hands never starts.
-
 Settings come from the environment (the dispatcher passes them from render.conf):
   JOB_SLICE        cgroup path of the job slice, e.g. /m5jobs.slice/m5jobs-krrender.slice
   JOB_MAX_MIB      GPU memory one job may hold (default 8192)
@@ -511,26 +506,6 @@ def watch(pdev, job_slice, stopfile, until, pattern):
             fence_until_empty(lease, pdev, job_slice, pattern, poll)
 
 
-def check_lease(lease_dir, lease_id):
-    """ExecStartPre of every GPU step (root): 0 only while the durable GPU lease is still held by
-    the guard with LEASE_ID, its heartbeat is fresh (well inside the gateway's 30 s stale window,
-    so no stale reclaim can follow before the step's processes populate its cgroup, which the
-    lock's fence covers), and nobody waits for it."""
-    try:
-        names = os.listdir(lease_dir)
-        owner = json.loads(read_text(os.path.join(lease_dir, ".holder", "owner.json")))
-    except (OSError, ValueError):
-        return 1
-    if any(n.endswith(".json") for n in names):
-        return 1
-    if not isinstance(owner, dict) or owner.get("id") != lease_id:
-        return 1
-    beat = owner.get("heartbeatAt")
-    if not isinstance(beat, int) or not 0 <= time.time() * 1000 - beat < 10_000:
-        return 1
-    return 0
-
-
 def main(argv):
     job_slice = os.environ.get("JOB_SLICE", "")
     if job_slice and not SLICE_RE.fullmatch(job_slice):
@@ -540,9 +515,6 @@ def main(argv):
     if (len(argv) == 6 and argv[1] == "watch" and PDEV_RE.fullmatch(argv[2]) and job_slice
             and re.fullmatch(r"[0-9]{1,12}", argv[4]) and KILL_RE.fullmatch(argv[5])):
         return watch(argv[2], job_slice, argv[3], int(argv[4]), argv[5])
-    if (len(argv) == 4 and argv[1] == "check-lease" and argv[2].startswith("/")
-            and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", argv[3])):
-        return check_lease(argv[2], argv[3])
     print(__doc__, file=sys.stderr)
     return 2
 

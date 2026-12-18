@@ -45,6 +45,7 @@ for p in "\${props[@]}"; do
       src=\${v%%:*}; dst=\${v#*:}
       case $dst in "$STUB_ROOT"/*) ;; *) echo "stub: bind outside the test: $dst" >&2; exit 99 ;; esac
       mkdir -p "$(dirname "$dst")"; rm -f "$dst"; ln -s "$src" "$dst" ;;
+    Environment=*) export "\${p#Environment=}" ;;
   esac
 done
 echo $$ >"$STUB_STATE/pid.$unit"
@@ -789,7 +790,7 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       GPU_WINDOW: join(T, "run/gpu-window"), GPU_LOG: join(T, "state/gpu-windows.log"), GPU_JOB_MAX: "300",
       GPU_MIN_LEFT: "60", GPU_JOB_MAX_MIB: "8192", GPU_FOREIGN_MAX_MIB: "256", GPU_IDLE_MAX_MIB: "2048",
       GPU_WINDOW_MAX_MIN: "60", GPU_WINDOWS_PER_DAY: "3", GPU_HOURS: "0-24", BOOT_ID: join(T, "boot_id"),
-      GPU_WINDOW_UID: String(process.getuid?.() ?? 0), GPU_LEASE_DIR: join(T, "gpu/lease"), GPU_LEASE_EXTRA_GIB: "8", ...extra,
+      GPU_WINDOW_UID: String(process.getuid?.() ?? 0), GPU_LEASE_DIR: join(T, "gpu/lease"), GPU_LEASE_EXTRA_GIB: "8", GPU_GATE_ROOT: join(T, "gate"), ...extra,
     });
     const openWindow = (minutes = 30) => {
       mkdirSync(join(T, "run"), { recursive: true, mode: 0o755 });
@@ -833,10 +834,12 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       const all = units().filter((u) => u.includes("User=krutrok-job"));
       expect(gpuProps(all.find((u) => u[0].endsWith("-s1"))!)).toEqual([`BindPaths=${NODE}`, `DeviceAllow=${NODE} rw`, "SupplementaryGroups=render"]);
       for (const u of all.filter((x) => !x[0].endsWith("-s1"))) expect(gpuProps(u), u[0]).toEqual([]);
-      // Each GPU step first checks, as root, that the guard still holds the GPU lease.
-      expect(all.find((u) => u[0].endsWith("-s1"))!.find((p) => p.startsWith("ExecStartPre="))).toMatch(
-        new RegExp(`^ExecStartPre=\\+/usr/bin/python3 -I \\S+/gpu-guard\\.py check-lease ${join(T, "gpu/lease")} [0-9a-f-]{36}$`));
-      for (const u of all.filter((x) => !x[0].endsWith("-s1"))) expect(u.some((p) => p.startsWith("ExecStartPre=")), u[0]).toBe(false);
+      // Each GPU step starts with the GPU gate, inside its own unit, which then runs the step.
+      const s1 = all.find((u) => u[0].endsWith("-s1"))!;
+      expect(sh(`krutrok-render log ${id}`)).toContain("=== step 1 exited with 0 ==="); // the gate (stub-run) passed and ran the step
+      expect(s1).toEqual(expect.arrayContaining([`BindReadOnlyPaths=${join(T, "gpu/lease")}/.holder:${join(T, "gate")}/holder`, `BindReadOnlyPaths=${join(T, "run")}:${join(T, "gate")}/window`]));
+      expect(s1.find((p) => p.startsWith("Environment=KRUTROK_GPU_LEASE_ID="))).toMatch(/=[0-9a-f-]{36}$/);
+      for (const u of all.filter((x) => !x[0].endsWith("-s1"))) expect(u.join(" "), u[0]).not.toContain("KRUTROK_GPU_LEASE_ID");
       // The GPU unit keeps the whole sandbox.
       for (const p of ["PrivateDevices=yes", "DevicePolicy=closed", "PrivateNetwork=yes", "IPAddressDeny=any", "NoNewPrivileges=yes"]) {
         expect(all.find((u) => u[0].endsWith("-s1"))).toContain(p);
@@ -957,7 +960,7 @@ exec "$(dirname "$0")/m5-job.real" "$@"
     it("runs the GPU probe only on request, inside the dispatcher service's queue slot, and reports its result", () => {
       const lib = join(T, "lib");
       mkdirSync(lib);
-      for (const f of ["job.py", "step.py", "gpu-guard.py"]) writeFileSync(join(lib, f), readFileSync(join(DIR, f)));
+      for (const f of ["job.py", "step.py", "gpu-guard.py", "gpu-gate.py"]) writeFileSync(join(lib, f), readFileSync(join(DIR, f)));
       writeFileSync(join(lib, "sandbox.sh"), "#!/bin/sh\necho 'GPU Using Device #0: AMD Radeon 8060S (RADV GFX1151)'\necho probe-done\n");
       chmodSync(join(lib, "sandbox.sh"), 0o755);
       gpuConf({ GPU: "probe", LIB: lib });
@@ -1230,23 +1233,32 @@ kill -TERM $g 2>/dev/null; wait $g`, "guard", ...args], {
         expect(existsSync(stopFile())).toBe(false);
       });
 
-      it("lets a GPU step start only while the guard's lease is fresh, its own and awaited by nobody", () => {
-        const lease = join(T, "gpu/lease");
+      it("the GPU gate runs the step only while the lease is the guard's and fresh, the window is the admitting one, and no stop came", () => {
+        const gate = join(T, "gate");
+        mkdirSync(join(gate, "holder"), { recursive: true });
+        mkdirSync(join(gate, "window"), { recursive: true });
         const id = "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a5b";
-        const check = () => guard(["check-lease", lease, id]).status;
-        expect(check()).toBe(1); // no holder
-        mkdirSync(join(lease, ".holder"));
-        const owner = (o: object) => writeFileSync(join(lease, ".holder/owner.json"), JSON.stringify({ id, heartbeatAt: Date.now(), pid: 1, host: "m5", ...o }));
-        owner({});
-        expect(check()).toBe(0);
-        owner({ id: "0190a1b2-c3d4-4e5f-8a9b-ffffffffffff" }); // reclaimed and taken by someone else
-        expect(check()).toBe(1);
-        owner({ heartbeatAt: Date.now() - 15_000 }); // the guard stalled
-        expect(check()).toBe(1);
-        owner({});
-        writeFileSync(join(lease, "w.json"), "{}"); // a waiter
-        expect(check()).toBe(1);
-        expect(guard(["check-lease", "relative", id]).status).toBe(2);
+        const token = "ab".repeat(16);
+        const until = Math.floor(Date.now() / 1000) + 600;
+        const owner = (o: object = {}) => writeFileSync(join(gate, "holder/owner.json"), JSON.stringify({ id, heartbeatAt: Date.now(), pid: 1, host: "m5", ...o }));
+        const win = (u = until, t = token) => writeFileSync(join(gate, "window/gpu-window"), `until=${u}\nboot=x\ntoken=${t}\n`);
+        const run = (e: Record<string, string> = {}) => spawnSync("python3", ["-I", join(DIR, "gpu-gate.py"), "/bin/echo", "STEP-RAN"], {
+          env: { PATH: "/usr/bin:/bin", KRUTROK_GPU_GATE_ROOT: gate, KRUTROK_GPU_LEASE_ID: id, KRUTROK_GPU_WINDOW: `${until}:${token}`, KRUTROK_GPU_STOP: join(T, "gate-stop"), ...e }, encoding: "utf8",
+        });
+        owner(); win();
+        expect(run().stdout).toBe("STEP-RAN\n");
+        const refused = (r: ReturnType<typeof run>) => { expect(r.status).toBe(75); expect(r.stdout).toBe(""); };
+        owner({ id: "0190a1b2-c3d4-4e5f-8a9b-ffffffffffff" }); refused(run()); // reclaimed, someone else's
+        owner({ heartbeatAt: Date.now() - 15_000 }); refused(run());          // the guard stalled
+        rmSync(join(gate, "holder/owner.json")); refused(run());               // lock gone
+        owner();
+        win(until, "cd".repeat(16)); refused(run());                           // another window
+        rmSync(join(gate, "window/gpu-window")); refused(run());               // window closed
+        win();
+        writeFileSync(join(T, "gate-stop"), "stopped: production needs the GPU\n"); refused(run()); // the guard stopped the job
+        rmSync(join(T, "gate-stop"));
+        refused(run({ KRUTROK_GPU_LEASE_ID: "" }));
+        expect(run().stdout).toBe("STEP-RAN\n");
       });
 
       it("refuses a kill pattern outside one job's step units", () => {

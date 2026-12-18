@@ -209,20 +209,24 @@ import {
  * Content-free facts about this process's durable GPU lease (INFER-633), for the krutrok render
  * installer: `fence` = this build honours lock fences before a stale reclaim (gpu-lease.ts);
  * `dirId` = device:inode of the lease directory as this process resolves it (no path); `writable`
- * = this process (in its own sandbox) can create tickets there.
+ * = this process (in its own sandbox) can list, create and remove entries there; `owned` = it owns
+ * the directory (a fenced holder hands its lock to the directory's owner, who must reclaim it).
  */
-export function gpuLeaseHealth(dir: string): { fence: 1; dirId: string | null; writable: boolean } {
+export function gpuLeaseHealth(dir: string): { fence: 1; dirId: string | null; writable: boolean; owned: boolean } {
   let dirId: string | null = null;
   let writable = false;
+  let owned = false;
   try {
     const st = statSync(dir, { bigint: true });
     if (st.isDirectory()) dirId = `${st.dev}:${st.ino}`;
-    accessSync(dir, fsConstants.W_OK);
+    // The lease protocol lists, creates and removes entries: read, write and search.
+    accessSync(dir, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
     writable = dirId !== null;
+    owned = typeof process.getuid === "function" && BigInt(process.getuid()) === st.uid;
   } catch {
-    /* missing or read-only: reported as such */
+    /* missing or not usable: reported as such */
   }
-  return { fence: 1, dirId, writable };
+  return { fence: 1, dirId, writable, owned };
 }
 
 
