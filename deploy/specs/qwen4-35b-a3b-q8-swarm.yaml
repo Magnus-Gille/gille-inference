@@ -9,20 +9,20 @@
 #   2026-12-14 against the file the swarm used). Text only: no mmproj, no MTP sidecar.
 # Runtime: the production llama.cpp 74e7f44650e264c311e777cd894e24f9847dc050 (installed for
 #   qwen4-35b-a3b), the same build the swarm ran ("1.1.0-dev (build 3287, commit 74e7f446)").
-# Serving: the swarm's flags (--jinja, -fa on, --reasoning off, f16 KV) with the roster's single
-#   slot: the gateway serialises requests on the GPU, so the swarm's --parallel 4 buys nothing here.
-#   65,536 context covers the swarm's per-slot 36,864 with room to spare and bounds memory
-#   (Q8_0 weights ~55 GiB resident; the canary measured Q8_0 + MTP at 42.5 GiB GTT with 128K Q8 KV).
-#   Peak host memory must be measured on the first load and set in the gateway's model budget.
+# Serving: exactly the swarm's pre-registered flags (INFER-627): --jinja -c 147456 --parallel 4
+#   -ngl 999 --flash-attn on --reasoning off, f16 KV. The gateway still admits one request at a
+#   time; the four slots (36,864 context each) are kept so the server is the one the protocol names.
+#   The swarm measured ~60 GB resident with these flags (Q8_0 weights ~55 GiB); the gateway budget is
+#   64 GiB and is re-checked against the peak measured on the first load.
 # /operator-resolve/ paths are mapped to real directories by deploy/roster/current.json.
 key: qwen4-35b-a3b-q8-swarm
 api: chat
 gguf: /operator-resolve/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q8_0.gguf
 runtime_bin: /operator-resolve/llama-runtime/releases/74e7f44650e264c311e777cd894e24f9847dc050/bin/llama-server
-ctx: 65536
+ctx: 147456
 ngl: 999
 ubatch: 512
-np: 1
+np: 4
 jinja: true
 fa: on
 reasoning_format: auto
