@@ -35,6 +35,8 @@ profile m5-observe-collector {
 
   # loginctl reaches logind over the system bus, read-only methods only.
   unix (create, getattr, shutdown, getopt, setopt) type=stream addr=none,
+  # sd-bus autobinds its client socket to a kernel-chosen abstract address.
+  unix (bind) type=stream addr=auto,
   /run/dbus/system_bus_socket rw,
   dbus send bus=system path=/org/freedesktop/DBus
     interface=org.freedesktop.DBus member={Hello,AddMatch,RemoveMatch,GetNameOwner}
