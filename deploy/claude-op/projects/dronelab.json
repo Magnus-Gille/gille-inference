@@ -40,6 +40,10 @@
       "Bash(git push *:main)", "Bash(git push *:main *)",
       "Bash(git push *refs/heads/main*)",
       "Bash(git push *--mirror*)", "Bash(git push *--all*)",
+      "Bash(git * push * main)", "Bash(git * push * main *)",
+      "Bash(git * push *:main)", "Bash(git * push *:main *)",
+      "Bash(git * push *refs/heads/main*)",
+      "Bash(git * push *--mirror*)", "Bash(git * push *--all*)",
       "Read(~/.ssh/**)", "Edit(~/.ssh/**)", "Edit(~/.claude.json)",
       "Edit(~/.bashrc)", "Edit(~/.profile)", "Edit(~/.bash_profile)", "Edit(~/.local/bin/**)"
     ]
