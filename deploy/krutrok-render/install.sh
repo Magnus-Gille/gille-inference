@@ -307,15 +307,21 @@ check_gpu() {  # sets GPU_PDEV; only the configured render node of one AMD GPU, 
     || die "GPU_LEASE_DIR ($GPU_LEASE_DIR) must be an existing directory below /var/lib, without symlinks"
   [[ $GPU_GATEWAY_HEALTH =~ ^http://[0-9.]+:[0-9]{1,5}/healthz$ ]] \
     || die "GPU_GATEWAY_HEALTH must be the gateway's http://ADDRESS:PORT/healthz (its tailnet listener)"
-  # The kernel lock shared by GPU steps (LOCK_SH, gpu-gate.py) and lease holders (LOCK_EX,
-  # gpu-lease.ts, which also create it if missing). Owned like the lease directory; read-only is
-  # enough for flock. The running gateway must then report this very file.
+  # The kernel lock shared by GPU steps (LOCK_SH, gpu-gate.py), the guard and dispatcher (LOCK_SH)
+  # and lease holders (LOCK_EX, gpu-lease.ts, which never create it). Owned like the lease
+  # directory, mode 0644 (read-only is enough for flock), and immutable (chattr +i) so its inode
+  # cannot be renamed, replaced or removed while a render step holds it; the guard checks the flag.
   local lk=$GPU_LEASE_DIR/gpu.flock
   if [ ! -e "$lk" ] && [ ! -L "$lk" ]; then
     ( umask 022; : >"$lk" ) || die "cannot create $lk"
-    chown --reference="$GPU_LEASE_DIR" "$lk"
   fi
-  [ -f "$lk" ] && [ ! -L "$lk" ] && [ "$(stat -c %a "$lk")" = 644 ] || die "$lk must be a plain file with mode 644"
+  [ -f "$lk" ] && [ ! -L "$lk" ] || die "$lk must be a plain file"
+  if [[ ! $(lsattr -d -- "$lk" 2>/dev/null) =~ ^[^\ ]*i ]]; then
+    chown --reference="$GPU_LEASE_DIR" -- "$lk" && chmod 0644 -- "$lk" && chattr +i -- "$lk" \
+      || die "cannot make $lk immutable (the lease directory's file system must support chattr +i)"
+  fi
+  [[ $(lsattr -d -- "$lk" 2>/dev/null) =~ ^[^\ ]*i ]] && [ "$(stat -c %a "$lk")" = 644 ] \
+    || die "$lk must be an immutable plain file with mode 644 (sudo chattr -i it, then rerun)"
   gateway_lease_check
   compgen -G "/usr/share/vulkan/icd.d/radeon_icd*.json" >/dev/null || die "the RADV Vulkan driver is missing (sudo apt install mesa-vulkan-drivers)"
   # The guard must be able to read the GPU's state, or it would stop every GPU job.

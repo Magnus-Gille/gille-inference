@@ -341,7 +341,7 @@ lease_drop() {  # give the slot back now (m5-jobd would otherwise free it when t
 # GPU (INFER-633). The window marker is root-owned in a root-owned directory under /run (gone at
 # reboot) and names this boot; anything else about it means no window.
 GPU_GATE_ROOT=${GPU_GATE_ROOT:-/run/krutrok-gpu}
-GPU_PROPS=() gpu_live=0 gpu_watch="" use_gpu=0 gpu_until=0 gpu_why="" gpu_window_id="" gpu_cgroup=${GPU_JOB_CGROUP:-}
+GPU_PROPS=() gpu_live=0 gpu_watch="" gpu_fence=0 use_gpu=0 gpu_until=0 gpu_why="" gpu_window_id="" gpu_cgroup=${GPU_JOB_CGROUP:-}
 window_read() {  # prints "END TOKEN" of the open art session window, or fails
   # One read of the marker: its end and its unique token belong to the same window. The marker is
   # root-owned in a root-owned directory (GPU_WINDOW_UID is 0 in every generated render.conf; only
@@ -359,9 +359,10 @@ window_read() {  # prints "END TOKEN" of the open art session window, or fails
 }
 gpu_guard() {  # gpu-guard.py with the configured limits; the job slice is $gpu_cgroup
   # exec: started in the background, the tracked PID is the guard itself. FD 9 (the dispatcher
-  # lock) is not inherited, so a guard can never keep the next dispatcher run out.
+  # lock) is not inherited, so a guard can never keep the next dispatcher run out; nor is FD 8
+  # (the dispatcher's own share of the GPU kernel lock), which the guard takes for itself.
   JOB_SLICE=$gpu_cgroup JOB_MAX_MIB=$GPU_JOB_MAX_MIB FOREIGN_MAX_MIB=$GPU_FOREIGN_MAX_MIB \
-    IDLE_MAX_MIB=$GPU_IDLE_MAX_MIB LEASE_DIR=$GPU_LEASE_DIR GATEWAY_HEALTH=$GPU_GATEWAY_HEALTH exec /usr/bin/python3 -I "$LIB/gpu-guard.py" "$@" 9>&-
+    IDLE_MAX_MIB=$GPU_IDLE_MAX_MIB LEASE_DIR=$GPU_LEASE_DIR GATEWAY_HEALTH=$GPU_GATEWAY_HEALTH exec /usr/bin/python3 -I "$LIB/gpu-guard.py" "$@" 9>&- 8<&-
 }
 gpu_decide() {  # $1 "job" or "probe": sets use_gpu (1 = may use the GPU now), gpu_until, gpu_why
   local out rc=0
@@ -385,6 +386,16 @@ gpu_decide() {  # $1 "job" or "probe": sets use_gpu (1 = may use the GPU now), g
 gpu_start() {  # give the next job units the render node, under the GPU guard; fails (gpu_why set)
   local n
   rm -f -- "$SPOOL/$id/gpu-stop" "$SPOOL/$id/gpu-stop.ready" "$SPOOL/$id/gpu-stop.lock"
+  # A second, independent fence: the dispatcher's own flock(LOCK_SH) on the kernel lock (on FD 8,
+  # which `flock` locks and leaves to us), given up in gpu_end only once the job slice holds no
+  # process. A lease holder waits for it like for the guard's and the steps' own shares.
+  exec 8<"$GPU_LEASE_DIR/gpu.flock" || { gpu_why="the GPU lock is missing"; return 1; }
+  if ! flock -s -n 8; then
+    exec 8<&-
+    gpu_why="the GPU is in use by production"
+    return 1
+  fi
+  gpu_fence=1
   gpu_guard watch "$GPU_PDEV" "$SPOOL/$id/gpu-stop" "$gpu_until" "krutrok-render-$id-s*.service" </dev/null >/dev/null 2>&1 &
   gpu_watch=$!
   # No GPU unit before the guard has re-checked the GPU itself and said so.
@@ -424,12 +435,27 @@ quiesce() {  # no unit of ours runs or is still being started: the launcher has 
   fi
   systemctl stop "$SLICE" 2>/dev/null || true
 }
-gpu_end() {  # take the render node away again and stop the guard
+slice_empty() {  # no process left in the job slice (a slice that is gone is empty)
+  local d=${CGROOT:-/sys/fs/cgroup}$gpu_cgroup
+  [ -d "$d" ] || return 0
+  ! find "$d" -name cgroup.procs -exec cat {} + 2>/dev/null | grep -q .
+}
+gpu_end() {  # take the render node away again, stop the guard, then drop our share of the lock
   GPU_PROPS=() gpu_live=0
   if [ -n "$gpu_watch" ]; then
     kill "$gpu_watch" 2>/dev/null || true
     wait "$gpu_watch" 2>/dev/null || true
     gpu_watch=""
+  fi
+  if [ "${gpu_fence:-0}" = 1 ]; then
+    # However long it takes: production waits rather than overlap a process of the job.
+    until slice_empty; do
+      systemctl kill --signal=SIGKILL "krutrok-render-$id-s*.service" 2>/dev/null || true
+      systemctl stop "$SLICE" 2>/dev/null || true
+      sleep 0.5
+    done
+    exec 8<&-
+    gpu_fence=0
   fi
 }
 

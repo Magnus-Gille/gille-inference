@@ -5,7 +5,7 @@
  *     (exercised in-process against a temp lease directory with small timers).
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtemp, rm, writeFile, readdir, mkdir, rename } from "node:fs/promises";
+import { mkdtemp, rm, writeFile, readdir, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
@@ -149,10 +149,13 @@ describe("acquireGpuLease — FIFO ordering & lifecycle", () => {
     expect(gpuLeaseHealth(join(dir, "missing"))).toEqual({ flock: 2, dirId: null, flockId: null, writable: false });
   });
 
-  it.skipIf(process.platform !== "linux")("creates the kernel lock file if missing and keeps the lock on its own descriptor, not a helper process", { timeout: 20_000 }, async () => {
+  it.skipIf(process.platform !== "linux")("keeps the lock on its own descriptor, not a helper process, and never creates the lock file", { timeout: 20_000 }, async () => {
     const file = join(dir, KRUTROK_GPU_FLOCK);
+    const none = await acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5 });
+    expect(await readdir(dir)).not.toContain(KRUTROK_GPU_FLOCK); // only the krutrok installer creates it
+    await none.release();
+    await writeFile(file, "");
     const lease = await acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5 });
-    expect((await stat(file)).mode & 0o777).toBe(0o644 & ~process.umask());
     // No flock(1) helper is left running, yet the lock is held: it lives on the gateway's fd.
     const ps = spawn("sh", ["-c", `pgrep -P ${process.pid} -x flock || true`], { stdio: ["ignore", "pipe", "ignore"] });
     let out = "";
@@ -181,23 +184,6 @@ describe("acquireGpuLease — FIFO ordering & lifecycle", () => {
     expect((await readdir(dir)).sort()).toEqual([KRUTROK_GPU_FLOCK]);
     const free = spawn("flock", ["-x", "-n", file, "true"]);
     expect(await new Promise((ok) => free.once("close", ok))).toBe(0);
-  });
-
-  it.skipIf(process.platform !== "linux")("re-takes the lock when the lock file was replaced while it waited", { timeout: 20_000 }, async () => {
-    const file = join(dir, KRUTROK_GPU_FLOCK);
-    await writeFile(file, "");
-    const step = spawn("flock", ["-s", file, "-c", "echo held; exec cat >/dev/null"], { stdio: ["pipe", "pipe", "ignore"] });
-    await new Promise<void>((ok) => step.stdout!.once("data", () => ok()));
-    const p = acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5 });
-    await new Promise((r) => setTimeout(r, 200));
-    await rename(file, join(dir, "old.lock"));
-    await writeFile(file, "");
-    step.stdin!.end();
-    const lease = await p;
-    // The lock is on the file the path names now.
-    const probe = spawn("flock", ["-s", "-n", file, "true"]);
-    expect(await new Promise((ok) => probe.once("close", ok))).toBe(1);
-    await lease.release();
   });
 
   it("reclaims a stale ticket left by a dead session and proceeds", { timeout: 20_000 }, async () => {

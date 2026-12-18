@@ -38,7 +38,7 @@ if [ "$cmd" = gpu-window ]; then
   }
   gpu_state() {
     local out rc=0
-    out=$(JOB_SLICE=$GPU_JOB_CGROUP LEASE_DIR=$GPU_LEASE_DIR FOREIGN_MAX_MIB=$GPU_FOREIGN_MAX_MIB IDLE_MAX_MIB=$GPU_IDLE_MAX_MIB \
+    out=$(JOB_SLICE=$GPU_JOB_CGROUP LEASE_DIR=$GPU_LEASE_DIR GATEWAY_HEALTH=$GPU_GATEWAY_HEALTH FOREIGN_MAX_MIB=$GPU_FOREIGN_MAX_MIB IDLE_MAX_MIB=$GPU_IDLE_MAX_MIB \
       /usr/bin/python3 -I "$LIB/gpu-guard.py" free "$GPU_PDEV" 2>&1) || rc=$?
     echo "GPU: ${out:-no answer}"
     [ "$rc" = 0 ] || echo "GPU jobs run on the CPU until production's models are unloaded (idle timeout, or the gateway's /admin/models/unload)."

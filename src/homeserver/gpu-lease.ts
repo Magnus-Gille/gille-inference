@@ -36,12 +36,12 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { spawn } from "node:child_process";
-import { accessSync, closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants as fsConstants, lstatSync, openSync, statSync } from "node:fs";
 
 /**
  * INFER-633: the kernel lock shared with krutrok GPU render steps. Every lease holder opens this
- * file in the lease directory (creating it if needed) and takes flock(LOCK_EX) on it before its job
- * runs; every krutrok GPU step holds flock(LOCK_SH) on it for its whole life (its gate takes it
+ * file in the lease directory (the krutrok installer creates it, immutable) and takes
+ * flock(LOCK_EX) on it before its job runs; every krutrok GPU step holds flock(LOCK_SH) on it for its whole life (its gate takes it
  * non-blocking before any job code, and the render guard holds one too until the job's slice is
  * empty). The kernel releases a lock when its last holder exits, however it dies, so exclusion needs
  * no heartbeat: the holder's job never runs while a render process is alive.
@@ -56,51 +56,49 @@ function fileId(st: { dev: bigint; ino: bigint }): string {
 }
 
 /**
- * Take flock(LOCK_EX) on `file` (created mode 0644 if missing, never through a symlink) on an open
- * file description owned by THIS process: the `flock` child (Node has no flock) gets the descriptor
- * as its fd 3, locks it and exits; the lock stays with our descriptor until the returned release
- * closes it, or this process ends. Retries if the file was replaced while we waited, so the lock we
- * hold is always on the file the path names. Throws (after closing) on abort or any failure.
+ * Take flock(LOCK_EX) on `file` on an open file description owned by THIS process: the `flock`
+ * child (Node has no flock) gets the descriptor as its fd 3, locks it and exits; the lock stays with
+ * our descriptor until the returned release closes it, or this process ends. The file is never
+ * created here (only the krutrok installer creates it, immutable, so its inode cannot change while
+ * a render step holds it); returns null when it does not exist, because then no render step can
+ * run (its guard requires the file). Never through a symlink. Throws (after closing) on abort or
+ * any other failure.
  */
-async function holdExclusiveFlock(file: string, signal?: AbortSignal): Promise<() => void> {
-  for (;;) {
-    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-    const fd = openSync(file, fsConstants.O_RDONLY | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW, 0o644);
-    let closed = false;
-    const release = () => {
-      if (closed) return;
-      closed = true;
-      closeSync(fd);
-    };
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const child = spawn("flock", ["-x", "3"], { stdio: ["ignore", "ignore", "ignore", fd] });
-        const onAbort = () => child.kill("SIGKILL");
-        signal?.addEventListener("abort", onAbort, { once: true });
-        child.once("error", (e) => {
-          signal?.removeEventListener("abort", onAbort);
-          reject(e);
-        });
-        child.once("close", (code) => {
-          signal?.removeEventListener("abort", onAbort);
-          if (signal?.aborted) reject(new DOMException("Aborted", "AbortError"));
-          else if (code === 0) resolve();
-          else reject(new Error(`flock could not take the GPU lock (exit ${code})`));
-        });
+async function holdExclusiveFlock(file: string, signal?: AbortSignal): Promise<(() => void) | null> {
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+  let fd: number;
+  try {
+    fd = openSync(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
+  let closed = false;
+  const release = () => {
+    if (closed) return;
+    closed = true;
+    closeSync(fd);
+  };
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn("flock", ["-x", "3"], { stdio: ["ignore", "ignore", "ignore", fd] });
+      const onAbort = () => child.kill("SIGKILL");
+      signal?.addEventListener("abort", onAbort, { once: true });
+      child.once("error", (e) => {
+        signal?.removeEventListener("abort", onAbort);
+        reject(e);
       });
-      const held = fstatSync(fd, { bigint: true });
-      let now: string | null = null;
-      try {
-        now = fileId(statSync(file, { bigint: true }));
-      } catch {
-        /* removed while we waited: retry on a fresh file */
-      }
-      if (now === fileId(held)) return release;
-      release();
-    } catch (err) {
-      release();
-      throw err;
-    }
+      child.once("close", (code) => {
+        signal?.removeEventListener("abort", onAbort);
+        if (signal?.aborted) reject(new DOMException("Aborted", "AbortError"));
+        else if (code === 0) resolve();
+        else reject(new Error(`flock could not take the GPU lock (exit ${code})`));
+      });
+    });
+    return release;
+  } catch (err) {
+    release();
+    throw err;
   }
 }
 
@@ -538,9 +536,9 @@ export async function acquireGpuLease(opts: AcquireOptions): Promise<GpuLease> {
           holding = true;
           await serialize(writeOwner).catch(() => undefined); // best-effort; the heartbeat backfills it
           // INFER-633: krutrok GPU steps hold the kernel lock shared; wait (heartbeating) until the
-          // last one is gone. Their guard sees `.holder` and stops them within a second. Always
-          // taken on Linux (the file is created if missing): a holder that cannot take it does not
-          // run. Elsewhere (a developer's Mac) there are no render steps and no flock(1).
+          // last one is gone. Their guard sees `.holder` and stops them within a second. Taken on
+          // Linux whenever the file exists (a holder that cannot take it does not run); without it
+          // no render step can run. Elsewhere (a developer's Mac) there are no render steps.
           if (process.platform === "linux") releaseFlock = await holdExclusiveFlock(join(dir, KRUTROK_GPU_FLOCK), opts.signal);
           return { ticket, release: cleanup };
         }

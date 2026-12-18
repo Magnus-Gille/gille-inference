@@ -823,7 +823,7 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       driverUsed(90);
       writeFileSync(join(T, `gpu/sys/bus/pci/devices/${PDEV}/mem_info_vram_used`), "0");
       writeFileSync(join(T, "boot_id"), `${BOOT}\n`);
-      Object.assign(env, { PROC: join(T, "gpu/proc"), SYS: join(T, "gpu/sys"), CGROOT: join(T, "gpu/cg"), POLL_MS: "50", GATEWAY_HEALTH_FILE: join(T, "gpu/health.json") });
+      Object.assign(env, { PROC: join(T, "gpu/proc"), SYS: join(T, "gpu/sys"), CGROOT: join(T, "gpu/cg"), POLL_MS: "50", GATEWAY_HEALTH_FILE: join(T, "gpu/health.json"), IMMUTABLE_CHECK: "off" });
       gpuConf();
     });
     const gpuProps = (u: string[]) => u.filter((p) => p === `BindPaths=${NODE}` || p.startsWith("DeviceAllow=") || p.startsWith("SupplementaryGroups="));
@@ -944,6 +944,25 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       expect(sh(`krutrok-render log ${b}`)).toContain("GPU: not used (the GPU is in use by production)");
       expect(units().flatMap(gpuProps)).toEqual([]);
     });
+
+    it("gives no GPU while a lease holder has the kernel lock, and keeps its own share until the job's units are gone", async () => {
+      openWindow();
+      const lk = join(T, "gpu/lease/gpu.flock");
+      const holder = spawn("flock", ["-x", lk, "-c", "echo held; exec cat >/dev/null"], { stdio: ["pipe", "pipe", "ignore"] });
+      await new Promise<void>((ok) => holder.stdout!.once("data", () => ok()));
+      const a = spec({ commit: head(), gpu: "require", steps: [{ argv: ["sh", "-c", "true"] }] });
+      expect(dispatch().status).toBe(0);
+      expect(status(a)).toMatchObject({ state: "rejected", detail: "the job requires the GPU, but the GPU is in use by production" });
+      await new Promise<void>((ok) => { holder.once("close", () => ok()); holder.stdin!.end(); });
+      const b = spec({ commit: head(), gpu: "require", steps: [{ argv: ["sh", "-c", "exec sleep 30"] }] });
+      const child = spawn("bash", [join(DIR, "dispatch.sh")], { env, stdio: "ignore" });
+      const done = new Promise<number | null>((ok) => child.on("exit", ok));
+      await waitRunning(b);
+      expect(spawnSync("flock", ["-x", "-n", lk, "true"]).status).toBe(1); // dispatcher, guard and step hold it
+      sh("krutrok-render cancel " + b);
+      expect(await done).toBe(0);
+      expect(spawnSync("flock", ["-x", "-n", lk, "true"]).status).toBe(0); // all shares gone with the job
+    }, 30_000);
 
     it("stops a GPU job when its window is closed and another one opened before the next poll", async () => {
       openWindow();
@@ -1187,7 +1206,7 @@ kill -TERM $g 2>/dev/null; wait $g`, "guard", ...args], {
       it("keeps its share of the kernel lock until no process of the job is left, even after it was told to end", async () => {
         jobClient(906, 15, 1024); // a step process that dropped its own lock but still runs
         const p = spawn("python3", ["-I", join(DIR, "gpu-guard.py"), "watch", PDEV, stopFile(), until(), "krutrok-render-x-s*.service"],
-          { env: { ...env, JOB_SLICE: "/m5jobs.slice/m5jobs-krrender.slice", LEASE_DIR: join(T, "gpu/lease"), DRAIN_S: "1", SYSTEMCTL: "true" }, stdio: "ignore" });
+          { env: { ...env, JOB_SLICE: "/m5jobs.slice/m5jobs-krrender.slice", LEASE_DIR: join(T, "gpu/lease"), DRAIN_S: "1", SYSTEMCTL: join(T, "no-such-systemctl") }, stdio: "ignore" });
         const exited = new Promise<number | null>((ok) => p.on("exit", ok));
         const t0 = Date.now();
         while (!existsSync(stopFile() + ".ready")) {
@@ -1224,6 +1243,12 @@ kill -TERM $g 2>/dev/null; wait $g`, "guard", ...args], {
         const w = guard(["watch", PDEV, stopFile(), until(), "krutrok-render-x-s*.service"]);
         expect(w.status).toBe(3);
         expect(existsSync(stopFile() + ".ready")).toBe(false);
+      }, 20_000);
+
+      it("refuses a lock file that is not immutable", () => {
+        const r = guard(["free", PDEV], { IMMUTABLE_CHECK: "on" }); // the test file system has no +i flag set
+        expect(r.status).toBe(2);
+        expect(r.stdout).toMatch(/not immutable/);
       }, 20_000);
 
       it("stops the job when the lock file is replaced while it runs", () => {

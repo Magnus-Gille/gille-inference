@@ -47,6 +47,7 @@ Settings come from the environment (the dispatcher passes them from render.conf)
   POLL_MS          watch interval (default 250); a full scan of every process runs every 2 s
   LEASE_DIR        the gateway's durable GPU lease directory (gpu-lease.ts); required
   GATEWAY_HEALTH   the gateway's http://ADDRESS:PORT/healthz; required (GATEWAY_HEALTH_FILE: test hook)
+  IMMUTABLE_CHECK  test hook: "off" skips the check that gpu.flock is immutable (tmpfs has no flag)
   DRAIN_S          how long to kill the job's step units after a stop (default 15)
   PROC, SYS, CGROOT, SYSTEMCTL   test hooks (default /proc, /sys, /sys/fs/cgroup, systemctl)
 
@@ -228,6 +229,24 @@ def lease_busy():
     return None
 
 
+FS_IOC_GETFLAGS = 0x80086601
+FS_IMMUTABLE_FL = 0x10
+
+
+def immutable(fd):
+    """Whether the open file is immutable (chattr +i): nobody, not even its owner, can rename,
+    replace or remove it; only root can lift the flag. That keeps the lock file's inode the same
+    for as long as a render step holds it. IMMUTABLE_CHECK=off is a test hook (tmpfs has no flag)."""
+    if os.environ.get("IMMUTABLE_CHECK", "on") == "off":
+        return True
+    import struct
+    try:
+        raw = fcntl.ioctl(fd, FS_IOC_GETFLAGS, bytes(8))
+    except OSError:
+        return False
+    return bool(struct.unpack("=i", raw[:4])[0] & FS_IMMUTABLE_FL)
+
+
 def gateway_lock():
     """The device:inode of the kernel lock file, once the running gateway has confirmed it uses it.
 
@@ -265,6 +284,16 @@ def gateway_lock():
     flock_id = f"{lk.st_dev}:{lk.st_ino}"
     if h.get("flockId") != flock_id or not os.path.isfile(lease_dir + "/gpu.flock") or os.path.islink(lease_dir + "/gpu.flock"):
         raise Unknown("the running gateway uses another GPU lock file")
+    try:
+        fd = os.open(lease_dir + "/gpu.flock", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as e:
+        raise Unknown(f"cannot read the GPU lock file ({e.strerror})") from None
+    try:
+        st = os.fstat(fd)
+        if f"{st.st_dev}:{st.st_ino}" != flock_id or not immutable(fd):
+            raise Unknown("the GPU lock file is not immutable (install.sh sets chattr +i)")
+    finally:
+        os.close(fd)
     return flock_id
 
 
@@ -307,8 +336,11 @@ def write_stop(stopfile, pattern, reason):
     with open(tmp, "w") as f:
         f.write(reason + "\n")
     os.replace(tmp, stopfile)
-    subprocess.run([SYSTEMCTL, "kill", "--signal=SIGKILL", pattern],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=20)
+    try:
+        subprocess.run([SYSTEMCTL, "kill", "--signal=SIGKILL", pattern],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=20)
+    except (subprocess.SubprocessError, OSError):
+        pass  # drain() keeps trying
 
 
 def stop(stopfile, pattern, reason):
@@ -329,8 +361,11 @@ def drain(pdev, job_slice, pattern, seconds):
                 return True
         except Unknown:
             pass
-        subprocess.run([SYSTEMCTL, "kill", "--signal=SIGKILL", pattern],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=20)
+        try:
+            subprocess.run([SYSTEMCTL, "kill", "--signal=SIGKILL", pattern],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=20)
+        except (subprocess.SubprocessError, OSError):
+            pass  # a hung or missing systemctl must not end the guard (and its lock) early
         time.sleep(0.2)
     return False
 
@@ -360,7 +395,7 @@ def watch(pdev, job_slice, stopfile, until, pattern):
             # process of the job is alive. Not waiting: a holder has it, production wins.
             lease_lock = os.open(os.environ["LEASE_DIR"] + "/gpu.flock", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
             held = os.fstat(lease_lock)
-            if f"{held.st_dev}:{held.st_ino}" != flock_id:
+            if f"{held.st_dev}:{held.st_ino}" != flock_id or not immutable(lease_lock):
                 raise Unknown("the GPU lock file changed")
             try:
                 fcntl.flock(lease_lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -439,8 +474,12 @@ def watch(pdev, job_slice, stopfile, until, pattern):
         if lease_lock is not None:
             # Our share of the kernel lock goes only once no process of the job is left, however
             # long that takes (a lease holder waits meanwhile; its job never overlaps ours).
-            while not drain(pdev, job_slice, pattern, drain_s):
-                pass
+            while True:
+                try:
+                    if drain(pdev, job_slice, pattern, drain_s):
+                        break
+                except Exception:  # never give up the lock on an error while the job may live
+                    time.sleep(1)
             os.close(lease_lock)
         elif STOPPED:
             drain(pdev, job_slice, pattern, drain_s)

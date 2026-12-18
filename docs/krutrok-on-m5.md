@@ -449,11 +449,21 @@ window that admitted the job is still the open one, the guard has not stopped th
 bound lock file is the one the gateway reported (device:inode, handed over by the guard).
 
 Every lease holder takes the lock on its own open descriptor (the `flock` helper only locks it and
-exits), creating the file if it is missing, so the lock lives exactly as long as the holder
-process. The gateway's `/healthz` reports `gpuLease: {flock: 2, dirId, flockId, writable}`; the
+exits), so the lock lives exactly as long as the holder process. Only the installer creates the
+file, and makes it immutable (`chattr +i`): nobody but root can rename, replace or remove it, so a
+running step and a new lease holder always lock the same inode (the guard refuses a lock file
+without the flag). The dispatcher and the guard each hold their own shared lock too, given up only
+once the job slice holds no process, so a step that drops its own lock cannot let a holder in
+early, even if one of the two dies. The gateway's `/healthz` reports `gpuLease: {flock: 2, dirId, flockId, writable}`; the
 dispatcher's `free` check (each job) and the guard (at start and every 2 s) refuse the GPU unless
 the running gateway confirms this contract for this very directory and lock file, so a rolled-back
-or reconfigured gateway means CPU only.
+or reconfigured gateway means CPU only for new jobs.
+
+**Before rolling the gateway back to a build without the lock, or changing its lease directory**
+(a host change of its own): `sudo krutrok-render gpu-window close`, then wait until no job of the
+render runner is `running` (or `systemctl stop krutrok-render-dispatch.service`), and only then
+deploy. An older gateway does not take the lock, so a GPU step already running could overlap its
+first lease until the guard's next check.
 
 **The GPU guard** makes production wait as little as possible and enforces the window and the
 memory budget. `gpu-guard.py watch` (root, outside the sandbox) repeats the checks above with its
