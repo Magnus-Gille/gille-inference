@@ -126,6 +126,19 @@ describe("updateKeyLimits (keystore)", () => {
     expect(() => updateKeyLimits("ks-limits-1", { maxParallel: -1 })).toThrow();
     expect(() => updateKeyLimits("ks-limits-1", { rpm: 1.5 })).toThrow();
     expect(() => updateKeyLimits("ks-limits-1", { tpm: Number.NaN })).toThrow();
+    expect(() => updateKeyLimits("ks-limits-1", { rpm: { toString: null } as unknown as number })).toThrow();
+    try {
+      updateKeyLimits("ks-limits-1", { rpm: "hs_owner_secret_sample" as unknown as number });
+      expect.unreachable("expected InvalidParamError");
+    } catch (err) {
+      expect((err as Error).message).not.toContain("hs_owner_secret_sample");
+    }
+  });
+
+  it("updates active keys with >200-char aliases", () => {
+    const longAlias = "a".repeat(205);
+    mintKey({ alias: longAlias, tier: "owner" }, { rpm: 60, tpm: 60_000, dailyTokenBudget: 0, maxParallel: 1 });
+    expect(updateKeyLimits(longAlias, { maxParallel: 16 })).toMatchObject({ alias: longAlias, maxParallel: 16 });
   });
 });
 
@@ -161,6 +174,21 @@ describe("POST /admin/keys/limits (gateway)", () => {
     });
     expect(missing.status).toBe(404);
 
+    const badObj = await fetch(url("/admin/keys/limits"), {
+      method: "POST",
+      headers: auth(adminKey),
+      body: JSON.stringify({ alias: ownerAgentAlias, rpm: { toString: null } }),
+    });
+    expect(badObj.status).toBe(400);
+
+    const badSecret = await fetch(url("/admin/keys/limits"), {
+      method: "POST",
+      headers: auth(adminKey),
+      body: JSON.stringify({ alias: ownerAgentAlias, rpm: "hs_owner_never_echo_this" }),
+    });
+    expect(badSecret.status).toBe(400);
+    expect(await badSecret.text()).not.toContain("hs_owner_never_echo_this");
+
     const ok = await fetch(url("/admin/keys/limits"), {
       method: "POST",
       headers: auth(adminKey),
@@ -180,5 +208,23 @@ describe("POST /admin/keys/limits (gateway)", () => {
       rpm: 1200,
       tpm: 5_000_000,
     });
+  });
+
+  it("refuses a queued waiter when its live cap is lowered to 0 while waiting (review P1)", async () => {
+    const { AdmissionController, AdmissionRejected } = await import("../src/homeserver/admission.js");
+    const ctrl = new AdmissionController({ maxInflight: 1, ownerQueueMaxMs: 5000, retryAfterAtCapSeconds: 2 });
+    const releaseFirst = await ctrl.acquire({ lane: "owner", requestedModel: "m1", keyMaxParallel: 2, keyInflight: 0, keyId: "other" });
+    let liveCap = 2;
+    const queued = ctrl.acquire({
+      lane: "owner",
+      requestedModel: "m1",
+      keyMaxParallel: 2,
+      keyInflight: 0,
+      keyId: "target",
+      resolveKeyMaxParallel: () => liveCap,
+    });
+    liveCap = 0;
+    releaseFirst();
+    await expect(queued).rejects.toBeInstanceOf(AdmissionRejected);
   });
 });

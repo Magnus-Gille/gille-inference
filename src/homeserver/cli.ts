@@ -623,6 +623,7 @@ export function cmdKeys(args: ParsedArgs): void {
   }
 
   if (sub === "limits") {
+    loadEnv();
     const allowed = new Set(["alias", "rpm", "tpm", "daily", "parallel"]);
     for (const name of Object.keys(args.flags)) {
       if (!allowed.has(name)) throw new Error(`keys limits: unknown flag --${name}`);
@@ -960,7 +961,7 @@ export function cmdKeys(args: ParsedArgs): void {
     return;
   }
 
-  console.log("usage: keys <mint|rotate|list|revoke|invite|invites|restrict|files> ...");
+  console.log("usage: keys <mint|rotate|list|revoke|invite|invites|restrict|limits|files> ...");
 }
 
 function strFlag(flags: Record<string, string | boolean>, name: string): string | undefined {

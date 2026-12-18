@@ -134,8 +134,11 @@ export class InviteInvalidError extends Error {
  * enveloped invalid_request_error.
  */
 export class InvalidParamError extends Error {
-  constructor(public param: string, public value: unknown) {
-    super(`'${param}' must be a non-negative integer (got ${String(value)})`);
+  constructor(public param: string, public value: unknown, messageOverride?: string) {
+    // Never call String(value) on untrusted objects (throws on {toString:null}) or echo
+    // raw strings (which could reflect a pasted credential or hash in a 400 response).
+    const kind = typeof value === "number" ? String(value) : typeof value;
+    super(messageOverride ?? `'${param}' must be a non-negative integer (got ${kind})`);
     this.name = "InvalidParamError";
   }
 }
@@ -1601,8 +1604,8 @@ export function updateKeyLimits(
   limits: KeyLimitsUpdate,
   now: Date = new Date()
 ): ApiKeyPublic | null {
-  if (typeof alias !== "string" || alias.length === 0 || alias.length > 200) {
-    throw new InvalidParamError("alias", "alias must be a non-empty string.");
+  if (typeof alias !== "string" || alias.length === 0) {
+    throw new InvalidParamError("alias", undefined, "alias must be a non-empty string.");
   }
   if (
     limits.rpm === undefined
@@ -1612,6 +1615,7 @@ export function updateKeyLimits(
   ) {
     throw new InvalidParamError(
       "limits",
+      undefined,
       "Provide at least one of rpm, tpm, dailyTokenBudget, maxParallel."
     );
   }

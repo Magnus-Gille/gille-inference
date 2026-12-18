@@ -34,6 +34,7 @@ import { resetRoutingTable, loadRoutingTable } from "./routing-table.js";
 import { parseHuginExperimentOutcomeBundle, importHuginExperimentOutcome } from "./experiment-import.js";
 import {
   lookupKey,
+  lookupActiveKeyByAlias,
   topUpCredits,
   updateKeyLimits,
   CreditTopUpError,
@@ -1512,6 +1513,9 @@ async function admitAndMeterLogged(
           keyInflight: keyInflight.get(principal.alias) ?? 0,
           keyId: principal.alias,
           route: admissionRoute ?? surface,
+          ...(principal.keyHash !== null
+            ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel ?? 0 }
+            : {}),
         }, admissionGone.signal),
       );
       // A grant and disconnect can meet before this continuation runs. Release that grant

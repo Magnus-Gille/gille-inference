@@ -104,6 +104,7 @@ tsx src/homeserver/cli.ts keys inventory --scope ask
 tsx src/homeserver/cli.ts keys inventory --static
 tsx src/homeserver/cli.ts keys inventory --plan [--json]
 tsx src/homeserver/cli.ts keys restrict --alias harness --scope agent --expires-in 2592000 --dry-run
+tsx src/homeserver/cli.ts keys limits --alias laptop --parallel 32 --rpm 1200 --tpm 5000000
 
 # Rotate a leaked/refreshed key in ONE step (#99): revokes the active key for the name and mints a
 # fresh one, inheriting its tier + scope + limits. Do NOT `revoke A` then `mint A` — `alias` is the PRIMARY

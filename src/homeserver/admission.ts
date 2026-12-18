@@ -88,6 +88,8 @@ export interface AdmissionRequest {
   keyId?: string; // stable identity for this key; required for drainQueue per-key re-check
   /** Short fixed route label for the admin occupancy view (INFER-638), e.g. `chat`, `ask`. */
   route?: string;
+  /** Live cap lookup for queued owner waiters when key limits change in place (INFER-641). */
+  resolveKeyMaxParallel?: () => number | undefined;
   /** Occupancy-view attribution when `keyId`/`requestedModel` describe a worker, not the caller. */
   displayKey?: string;
   displayModel?: string | null;
@@ -578,9 +580,17 @@ export class AdmissionController {
     let i = 0;
     while (this.inflight < this.maxInflight && i < this.ownerWaiters.length) {
       const w = this.ownerWaiters[i];
-      // Re-check per-key cap using the controller's own tracking.
+      // Re-check per-key cap using the controller's own tracking and any live cap lookup.
       const currentKeyInflight = w.keyId !== undefined ? (this.keyInflight.get(w.keyId) ?? 0) : 0;
-      if (currentKeyInflight >= w.keyMaxParallel) {
+      const liveCap = w.req.resolveKeyMaxParallel?.() ?? w.keyMaxParallel;
+      if (liveCap <= 0) {
+        this.ownerWaiters.splice(i, 1);
+        w.cleanup();
+        this.recordRejection("key_parallel_cap");
+        w.reject(new AdmissionRejected(this.retryAfterAtCapSeconds, "key_parallel_cap"));
+        continue;
+      }
+      if (currentKeyInflight >= liveCap) {
         // This waiter is capped; leave it queued and try the next one.
         i++;
         continue;
