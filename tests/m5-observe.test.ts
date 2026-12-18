@@ -590,6 +590,8 @@ describe("m5-observe collector", () => {
       put("/proc/stat", "cpu 1 2 3\nbtime 1765600300\n");
       snap = collect();
       expect(snap.alerts.find((x: any) => x.key === key)).toMatchObject({ severity: "critical" });
+      // ...and the process alert keeps its key (no duplicate under a new wall-clock key).
+      expect(snap.alerts.filter((x: any) => x.kind === "unsupervised_process" && x.key.includes(":400:")).map((x: any) => x.key)).toEqual([gpuKey]);
       put("/proc/stat", "cpu 1 2 3\nbtime 1765600000\n");
       // A reused pid (another start time) inherits nothing.
       put("/proc/400/stat", readFileSync(join(root, "proc/400/stat"), "utf8").replace(" 100000 ", " 200000 "));

@@ -532,10 +532,11 @@ _BOOT_ID = {}
 
 
 def proc_identity(ctx, p):
-    """A process identity that survives clock steps: boot id plus start time in clock ticks."""
+    """A process identity that survives clock steps: boot id, pid and start time in clock ticks
+    (two processes can start in the same tick)."""
     if ctx.root not in _BOOT_ID:
         _BOOT_ID[ctx.root] = (read(ctx.p("/proc/sys/kernel/random/boot_id"), 128) or "").strip()[:64]
-    return "%s:%s" % (_BOOT_ID[ctx.root], p.get("start_ticks"))
+    return "%s:%s:%s" % (_BOOT_ID[ctx.root], p.get("pid"), p.get("start_ticks"))
 
 
 def confinement(ctx):
@@ -1230,6 +1231,18 @@ def collect(ctx):
     # A process whose fd scan was refused this run cannot show its listener or GPU use: keep the
     # alerts it had while the same process (pid and start time) lives, marked unverified, so the
     # notifier never reports them as cleared on missing evidence (INFER-631).
+    # One identity per process: the key embeds the wall-clock start, which moves when the clock
+    # steps. A current process alert whose process (boot id + start ticks) already had an alert
+    # keeps the earlier key, so a clock step neither duplicates nor "clears" it.
+    by_ticks = {a.get("pid_ticks"): a for a in alerts if a["kind"] == "unsupervised_process" and a.get("pid_ticks")}
+    taken = {a["key"] for a in alerts}
+    for k, a in prev_alerts.items():
+        cur = by_ticks.get(a.get("pid_ticks")) if a.get("kind") == "unsupervised_process" and a.get("pid_ticks") else None
+        if cur is not None and cur["key"] != k and k not in taken:
+            taken.discard(cur["key"])
+            cur["key"] = k
+            taken.add(k)
+
     denied = set(fd_denied)
     if denied:
         have = {a["key"]: a for a in alerts}
