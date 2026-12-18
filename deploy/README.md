@@ -990,6 +990,9 @@ abort workflow in [`docs/credential-lifecycle-runbook.md`](../docs/credential-li
 The immediate `keys rotate` ceremony below is retained only for the already-reviewed #98 dedicated
 owner-key recovery path; it is not the default for migrating a live consumer because it has no
 overlap window.
+The planned renewal of the dedicated `gateway-owner` key before it expires is the guided
+`m5 … rotate-owner` overlap ceremony described under "Dedicated `gateway-owner` migration" in that
+runbook (INFER-602).
 
 The live gateway's active keystore (plus any explicitly configured gateway environment keys) is
 the authentication source of truth. The macOS Keychain item used by `m5-auth` is a client-side copy,

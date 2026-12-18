@@ -14,6 +14,7 @@
     "backend-failure-contract.mjs",
     "backend-failure-contract.d.mts",
     "m5-provision.mjs",
+    "m5-rotate-owner.mjs",
     "m5-stdio-bridge.mjs",
     "m5-build.mjs",
     "m5-build-files.py",
