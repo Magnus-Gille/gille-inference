@@ -1,0 +1,271 @@
+#!/usr/bin/python3 -I
+"""GPU guard for krutrok render jobs in an art session window (INFER-633). Runs as root, never
+inside a job sandbox, and never runs or parses job code: it only reads /proc and /sys.
+
+The kernel on the M5 cannot cap a cgroup's GPU memory (GTT is not charged to memcg; dmem covers
+only the 512 MiB VRAM carve-out), so this guard supplies the two checks the dispatcher needs:
+
+  gpu-guard.py free   PDEV
+      exit 0 when the GPU is free for a krutrok job: no DRM client outside the krutrok job slice
+      holds more than FOREIGN_MAX_MIB of GPU memory in all, and the driver's own counters
+      (mem_info_gtt_used + mem_info_vram_used) stay at or below IDLE_MAX_MIB. Exit 1 = busy, with
+      the reason on stdout; any other exit = unknown, which callers treat as busy.
+
+  gpu-guard.py watch  PDEV STOPFILE UNTIL KILLPATTERN
+      polls every POLL_MS until killed. The job is stopped (STOPFILE written with the reason, then
+      `systemctl kill --signal=SIGKILL KILLPATTERN`) when
+        - the job's clients hold more than JOB_MAX_MIB of GPU memory,
+        - another client starts using the GPU (a client that was not there at the start, or the
+          driver's counters grow by more than FOREIGN_MAX_MIB beyond the job's own use): the
+          production models always win,
+        - the clock passes UNTIL (epoch seconds: the end of the art session window),
+        - anything needed for these checks cannot be read (fail closed).
+
+Settings come from the environment (the dispatcher passes them from render.conf):
+  JOB_SLICE        cgroup path of the job slice, e.g. /m5jobs.slice/m5jobs-krrender.slice
+  JOB_MAX_MIB      GPU memory one job may hold (default 8192)
+  FOREIGN_MAX_MIB  GPU memory other clients may hold or add (default 256)
+  IDLE_MAX_MIB     the driver counters' ceiling for a free GPU (default 2048)
+  POLL_MS          watch interval (default 250); a full scan of every process runs every 2 s
+  PROC, SYS, CGROOT, SYSTEMCTL   test hooks (default /proc, /sys, /sys/fs/cgroup, systemctl)
+
+Content-blind: reasons name sizes and counts only, never process names or command lines.
+"""
+import os
+import re
+import subprocess
+import sys
+import time
+
+MIB = 1 << 20
+PROC = os.environ.get("PROC", "/proc")
+SYS = os.environ.get("SYS", "/sys")
+CGROOT = os.environ.get("CGROOT", "/sys/fs/cgroup")
+SYSTEMCTL = os.environ.get("SYSTEMCTL", "systemctl")
+PDEV_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
+SLICE_RE = re.compile(r"^(/[A-Za-z0-9_.@-]+)+\.slice$")
+KILL_RE = re.compile(r"^krutrok-render-[a-z0-9-]+-s\*\.service$")
+REGION_KEY = re.compile(r"^drm-(total|resident|memory)-([a-z0-9]+):\s*([0-9]+)(?:\s*([KMG]iB))?\s*$")
+UNITS = {None: 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30}
+
+
+class Unknown(Exception):
+    """Something the decision needs could not be read: callers fail closed."""
+
+
+def env_int(name, default, low, high):
+    raw = os.environ.get(name, str(default))
+    if not re.fullmatch(r"[0-9]{1,9}", raw) or not low <= int(raw) <= high:
+        raise SystemExit(f"gpu-guard: {name} must be an integer from {low} to {high}")
+    return int(raw)
+
+
+def parse_fdinfo(text):
+    """(pdev, client_id, bytes) for an amdgpu DRM fd, or None for any other fd.
+
+    Per region (vram, gtt, cpu, ...) the largest of drm-total-*, drm-resident-* and the older
+    drm-memory-* is counted, and the regions are summed: overcounting only stops a job sooner.
+    """
+    fields, regions = {}, {}
+    for line in text.splitlines():
+        m = REGION_KEY.match(line)
+        if m:
+            size = int(m.group(3)) * UNITS[m.group(4)]
+            regions[m.group(2)] = max(regions.get(m.group(2), 0), size)
+            continue
+        key, sep, value = line.partition(":")
+        if sep:
+            fields[key.strip()] = value.strip()
+    if fields.get("drm-driver") != "amdgpu":
+        return None
+    pdev, client = fields.get("drm-pdev", ""), fields.get("drm-client-id", "")
+    if not PDEV_RE.fullmatch(pdev) or not re.fullmatch(r"[0-9]{1,20}", client):
+        raise Unknown("an amdgpu client without a well-formed pdev or client id")
+    return pdev, client, sum(regions.values())
+
+
+def read_text(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def proc_clients(pid, pdev):
+    """{client_id: bytes} for the amdgpu clients on PDEV that process PID holds open.
+
+    A process that exits while it is read simply contributes nothing (its fds are gone, so are its
+    clients); anything else that cannot be read is Unknown.
+    """
+    out = {}
+    fd_dir = f"{PROC}/{pid}/fd"
+    try:
+        fds = os.listdir(fd_dir)
+    except (FileNotFoundError, ProcessLookupError):
+        return out
+    except PermissionError as e:
+        raise Unknown(f"cannot list the fds of a process ({e.strerror})") from None
+    for fd in fds:
+        try:
+            if not os.readlink(f"{fd_dir}/{fd}").startswith("/dev/dri/"):
+                continue
+            info = parse_fdinfo(read_text(f"{PROC}/{pid}/fdinfo/{fd}"))
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # the fd or the process went away
+        except PermissionError as e:
+            raise Unknown(f"cannot read a DRM fd's info ({e.strerror})") from None
+        if info and info[0] == pdev:
+            out[info[1]] = max(out.get(info[1], 0), info[2])
+    return out
+
+
+def proc_cgroup(pid):
+    try:
+        for line in read_text(f"{PROC}/{pid}/cgroup").splitlines():
+            if line.startswith("0::"):
+                return line[3:]
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    raise Unknown("a process without a cgroup v2 path")
+
+
+def in_slice(cgroup, job_slice):
+    return cgroup is not None and (cgroup == job_slice or cgroup.startswith(job_slice + "/"))
+
+
+def scan_all(pdev, job_slice):
+    """(job clients, foreign clients): each {client_id: bytes}, over every process."""
+    job, foreign = {}, {}
+    for pid in os.listdir(PROC):
+        if not pid.isdigit():
+            continue
+        clients = proc_clients(pid, pdev)
+        if not clients:
+            continue
+        target = job if job_slice and in_slice(proc_cgroup(pid), job_slice) else foreign
+        for c, b in clients.items():
+            target[c] = max(target.get(c, 0), b)
+    return job, foreign
+
+
+def slice_pids(job_slice):
+    """Every pid in the job slice, from cgroup.procs of the slice and all of its descendants."""
+    root = CGROOT + job_slice
+    if not os.path.isdir(root):
+        return []
+    pids = []
+    for d, _, files in os.walk(root):
+        if "cgroup.procs" in files:
+            try:
+                pids += read_text(os.path.join(d, "cgroup.procs")).split()
+            except FileNotFoundError:
+                continue  # a unit's cgroup removed while walking
+    return pids
+
+
+def job_clients(pdev, job_slice):
+    out = {}
+    for pid in slice_pids(job_slice):
+        for c, b in proc_clients(pid, pdev).items():
+            out[c] = max(out.get(c, 0), b)
+    return out
+
+
+def driver_used(pdev):
+    """GTT + VRAM bytes in use on PDEV according to the driver (every client and the kernel)."""
+    total = 0
+    for name in ("mem_info_gtt_used", "mem_info_vram_used"):
+        try:
+            raw = read_text(f"{SYS}/bus/pci/devices/{pdev}/{name}").strip()
+        except OSError as e:
+            raise Unknown(f"cannot read {name} ({e.strerror})") from None
+        if not re.fullmatch(r"[0-9]{1,20}", raw):
+            raise Unknown(f"{name} is not a number")
+        total += int(raw)
+    return total
+
+
+def mib(b):
+    return (b + MIB - 1) // MIB
+
+
+def free(pdev, job_slice):
+    foreign_max = env_int("FOREIGN_MAX_MIB", 256, 0, 1 << 20) * MIB
+    idle_max = env_int("IDLE_MAX_MIB", 2048, 0, 1 << 20) * MIB
+    try:
+        _, foreign = scan_all(pdev, job_slice)
+        used = driver_used(pdev)
+    except Unknown as e:
+        print(f"unknown: {e}")
+        return 2
+    held = sum(foreign.values())
+    if held > foreign_max:
+        busy = sum(1 for b in foreign.values() if b > 0)
+        print(f"busy: {busy} other GPU client(s) hold {mib(held)} MiB (production models are loaded)")
+        return 1
+    if used > idle_max:
+        print(f"busy: the driver reports {mib(used)} MiB of GPU memory in use")
+        return 1
+    print(f"free: {len(foreign)} other client(s) with {mib(held)} MiB, driver {mib(used)} MiB in use")
+    return 0
+
+
+def stop(stopfile, pattern, reason):
+    tmp = stopfile + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(reason + "\n")
+    os.replace(tmp, stopfile)
+    subprocess.run([SYSTEMCTL, "kill", "--signal=SIGKILL", pattern],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=20)
+    return 3
+
+
+def watch(pdev, job_slice, stopfile, until, pattern):
+    job_max = env_int("JOB_MAX_MIB", 8192, 1, 1 << 20) * MIB
+    foreign_max = env_int("FOREIGN_MAX_MIB", 256, 0, 1 << 20) * MIB
+    idle_max = env_int("IDLE_MAX_MIB", 2048, 0, 1 << 20) * MIB
+    poll = env_int("POLL_MS", 250, 10, 5000) / 1000
+    try:
+        _, start_foreign = scan_all(pdev, job_slice)
+        # Whatever the driver counts beyond the job at the start (kernel buffers, idle clients):
+        # growth past this baseline that the job's own clients do not explain is someone else.
+        baseline = driver_used(pdev) - sum(job_clients(pdev, job_slice).values())
+    except Unknown as e:
+        return stop(stopfile, pattern, f"stopped: the GPU guard could not check the GPU ({e})")
+    # The dispatcher's `free` check came a moment earlier: production that started in between must
+    # not become part of the baseline. The same limits as `free`, from the guard's own reading.
+    if sum(start_foreign.values()) > foreign_max or baseline > idle_max:
+        return stop(stopfile, pattern, "stopped: production needs the GPU")
+    last_full = time.monotonic()
+    while True:
+        if time.time() >= until:
+            return stop(stopfile, pattern, "stopped: the art session window ended")
+        try:
+            own = sum(job_clients(pdev, job_slice).values())
+            if own > job_max:
+                return stop(stopfile, pattern, f"stopped: the job used more than {mib(job_max)} MiB of GPU memory")
+            if driver_used(pdev) - own > baseline + foreign_max:
+                return stop(stopfile, pattern, "stopped: production needs the GPU")
+            if time.monotonic() - last_full >= 2:
+                _, foreign = scan_all(pdev, job_slice)
+                if set(foreign) - set(start_foreign) or sum(foreign.values()) > sum(start_foreign.values()) + foreign_max:
+                    return stop(stopfile, pattern, "stopped: production needs the GPU")
+                last_full = time.monotonic()
+        except Unknown as e:
+            return stop(stopfile, pattern, f"stopped: the GPU guard could not check the GPU ({e})")
+        time.sleep(poll)
+
+
+def main(argv):
+    job_slice = os.environ.get("JOB_SLICE", "")
+    if job_slice and not SLICE_RE.fullmatch(job_slice):
+        raise SystemExit("gpu-guard: JOB_SLICE must be an absolute cgroup path ending in .slice")
+    if len(argv) == 3 and argv[1] == "free" and PDEV_RE.fullmatch(argv[2]):
+        return free(argv[2], job_slice)
+    if (len(argv) == 6 and argv[1] == "watch" and PDEV_RE.fullmatch(argv[2]) and job_slice
+            and re.fullmatch(r"[0-9]{1,12}", argv[4]) and KILL_RE.fullmatch(argv[5])):
+        return watch(argv[2], job_slice, argv[3], int(argv[4]), argv[5])
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

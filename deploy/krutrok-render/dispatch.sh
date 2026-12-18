@@ -18,6 +18,12 @@
 # render job never starts next to another queued heavy job, and the gateway counts its memory.
 # A job stops early when it is cancelled, runs past its time limit, or the host's free memory
 # (a last-resort floor; the lease is the admission) or disk falls below the reserve.
+# GPU (INFER-633): a job whose spec asks for the GPU gets the render node in its step units only
+# while the owner's art session window is open (a root-owned marker that `krutrok-render
+# gpu-window open` writes) and gpu-guard.py finds the GPU free of production models. gpu-guard.py
+# then watches the steps and kills them at once when production starts using the GPU, when the
+# job holds more GPU memory than allowed, or when the window ends. Otherwise the steps run on the
+# CPU ("prefer") or the job is rejected ("require").
 set -euo pipefail
 export LC_ALL=C
 CONF=${KRUTROK_RENDER_CONF:-/etc/krutrok-render/render.conf}
@@ -25,9 +31,17 @@ CONF=${KRUTROK_RENDER_CONF:-/etc/krutrok-render/render.conf}
 . "$CONF"
 : "${STATE:?}" "${INCOMING:?}" "${JOBS:?}" "${SPOOL:?}" "${CACHES:?}" "${MIRROR:?}" "${LIB:?}" "${ETC:?}"
 : "${JOBS_CLIENT:?}" "${LEASE_NAME:?}" "${LEASE_GIB:?}" "${LEASE_WAIT:?}" "${SELFTEST_SLICE:?}"
+# Releases before INFER-633 wrote no GPU settings: their configuration means GPU off.
+GPU=${GPU:-off}
+case $GPU in
+  off) ;;
+  probe|on) : "${GPU_NODE:?}" "${GPU_PDEV:?}" "${GPU_JOB_CGROUP:?}" "${GPU_WINDOW:?}" "${GPU_JOB_MAX:?}" \
+              "${GPU_MIN_LEFT:?}" "${GPU_JOB_MAX_MIB:?}" "${GPU_FOREIGN_MAX_MIB:?}" "${GPU_IDLE_MAX_MIB:?}" "${BOOT_ID:?}" ;;
+  *) echo "krutrok-render: GPU must be off, probe or on" >&2; exit 1 ;;
+esac
 umask 027
 exec 9>"$STATE/lock"
-if [ "${1:-}" = --self-test ]; then
+if [ "${1:-}" = --self-test ] || [ "${1:-}" = --gpu-probe ]; then
   # A self-test must run, not be skipped: wait for a running job instead of reporting success.
   flock -w 3600 9 || { log "INCONCLUSIVE: the runner stayed busy for an hour"; exit 1; }
 else
@@ -73,7 +87,7 @@ unit_run() {  # $1 unit name, $2 RuntimeMaxSec; the rest: properties, --, comman
 job_unit() {  # $1 unit name suffix, $2 RuntimeMaxSec; the rest: --, command
   local suffix=$1 max=$2
   shift 2
-  unit_run "krutrok-render-$id-$suffix" "$max" "${SANDBOX[@]}" \
+  unit_run "krutrok-render-$id-$suffix" "$max" "${SANDBOX[@]}" "${GPU_PROPS[@]}" \
     -p BindPaths="$CACHES/$CACHE_KEY:$MNT" -p BindReadOnlyPaths="$SPOOL/$id:$SPEC_MNT" "$@"
 }
 mirror_unit() {  # $1 unit name suffix, $2 RuntimeMaxSec; the rest: mirror.sh arguments
@@ -99,6 +113,12 @@ append_log() {  # stdin to the job log, never more than LOG_MAX bytes in all
 note() { printf '%s\n' "$*" | append_log; }
 guard() {  # prints why the running job must stop, or nothing
   if [ -e "$INCOMING/$id.cancel" ]; then echo cancelled; return; fi
+  if [ "$gpu_live" = 1 ]; then
+    # The guard writes its reason before it exits; a guard that is gone without one fails closed.
+    if [ -s "$SPOOL/$id/gpu-stop" ]; then head -n1 "$SPOOL/$id/gpu-stop" | head -c 200; return; fi
+    kill -0 "$gpu_watch" 2>/dev/null || { echo "stopped: the GPU guard ended"; return; }
+    window_until >/dev/null || { echo "stopped: the art session window was closed"; return; }
+  fi
   if [ "$(date +%s)" -ge "$deadline" ]; then echo "the job ran past timeout_s"; return; fi
   if [ "$(mem_avail_kb)" -lt "$MEMORY_RESERVE_KB" ]; then echo "stopped: production needs the memory"; return; fi
   if [ "$(disk_free_kb)" -lt "$DISK_RESERVE_KB" ] || [ "$(inodes_free)" -lt "$INODE_RESERVE" ]; then
@@ -116,6 +136,10 @@ guarded() {  # run a phase in the background; poll guard() and stop all of this 
     sleep "$POLL"
   done
   wait "$pid" || rc=$?
+  # The GPU guard kills the units itself, so a phase can end before the loop above saw its reason.
+  if [ -z "$stop_reason" ] && [ "$gpu_live" = 1 ] && [ -s "$SPOOL/$id/gpu-stop" ]; then
+    stop_reason=$(head -n1 "$SPOOL/$id/gpu-stop" | head -c 200)
+  fi
   return "$rc"
 }
 stopped() {  # end a job that had to stop; a job that filled the disk also loses its cache
@@ -134,6 +158,7 @@ drop_incoming() {  # $@ suffixes
   for s in "$@"; do rm -rf -- "${INCOMING:?}/${id:?}.$s" || true; done
 }
 finish() {  # $1 final state, $2 detail. Cleans the work tree and the spool; keeps the cache.
+  gpu_end
   job_unit clean 300 -- "$LIB/sandbox.sh" clean "$MNT" </dev/null >/dev/null 2>&1 || log "$id: cannot clean the work tree"
   rm -rf -- "${SPOOL:?}/${id:?}"
   drop_incoming cancel
@@ -299,6 +324,57 @@ lease_drop() {  # give the slot back now (m5-jobd would otherwise free it when t
   lease_id=""
 }
 
+# GPU (INFER-633). The window marker is root-owned in a root-owned directory under /run (gone at
+# reboot) and names this boot; anything else about it means no window.
+GPU_PROPS=() gpu_live=0 gpu_watch="" use_gpu=0 gpu_until=0 gpu_why="" gpu_cgroup=${GPU_JOB_CGROUP:-}
+window_until() {  # prints the end (epoch seconds) of the open art session window, or fails
+  local f=$GPU_WINDOW d until boot
+  d=$(dirname "$f")
+  # GPU_WINDOW_UID is 0 in every generated render.conf; only the regression test (not root) sets it.
+  [ -d "$d" ] && [ ! -L "$d" ] && [ "$(stat -c %u "$d")" = "${GPU_WINDOW_UID:-0}" ] && [ $((0$(stat -c %a "$d") & 022)) = 0 ] || return 1
+  [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -c %u "$f")" = "${GPU_WINDOW_UID:-0}" ] && [ $((0$(stat -c %a "$f") & 022)) = 0 ] || return 1
+  until=$(sed -n 's/^until=\([0-9]\{1,12\}\)$/\1/p' "$f" | head -n1)
+  boot=$(sed -n 's/^boot=\([0-9a-f-]\{36\}\)$/\1/p' "$f" | head -n1)
+  [ -n "$until" ] && [ -n "$boot" ] && [ "$boot" = "$(cat "$BOOT_ID")" ] && [ "$(date +%s)" -lt "$until" ] || return 1
+  echo "$until"
+}
+gpu_guard() {  # gpu-guard.py with the configured limits; the job slice is $gpu_cgroup
+  JOB_SLICE=$gpu_cgroup JOB_MAX_MIB=$GPU_JOB_MAX_MIB FOREIGN_MAX_MIB=$GPU_FOREIGN_MAX_MIB \
+    IDLE_MAX_MIB=$GPU_IDLE_MAX_MIB /usr/bin/python3 -I "$LIB/gpu-guard.py" "$@"
+}
+gpu_decide() {  # $1 "job" or "probe": sets use_gpu (1 = may use the GPU now), gpu_until, gpu_why
+  local out rc=0
+  use_gpu=0 gpu_until=0 gpu_why=""
+  if [ "$GPU" != on ] && { [ "$1" != probe ] || [ "$GPU" != probe ]; }; then
+    gpu_why="GPU rendering is not enabled on this host"; return
+  fi
+  gpu_until=$(window_until) || { gpu_until=0; gpu_why="no art session window is open"; return; }
+  if [ $((gpu_until - $(date +%s))) -lt "$GPU_MIN_LEFT" ]; then gpu_why="the art session window is about to end"; return; fi
+  out=$(gpu_guard free "$GPU_PDEV" 2>&1) || rc=$?
+  if [ "$rc" != 0 ]; then
+    # Sizes and counts only (content-blind); the job's status gets the short reason.
+    log "$id: GPU not used: $(head -n1 <<<"$out" | head -c 200)"
+    if [ "$rc" = 1 ]; then gpu_why="the GPU is in use by production"; else gpu_why="the GPU's state could not be checked"; fi
+    return
+  fi
+  use_gpu=1
+}
+gpu_start() {  # give the next job units the render node, under the GPU guard
+  rm -f -- "$SPOOL/$id/gpu-stop"
+  gpu_guard watch "$GPU_PDEV" "$SPOOL/$id/gpu-stop" "$gpu_until" "krutrok-render-$id-s*.service" </dev/null >/dev/null 2>&1 &
+  gpu_watch=$! gpu_live=1
+  # Only the render node: no card* (display), no /dev/kfd (ROCm compute). The group opens it.
+  GPU_PROPS=(-p "BindPaths=$GPU_NODE" -p "DeviceAllow=$GPU_NODE rw" -p SupplementaryGroups=render)
+}
+gpu_end() {  # take the render node away again and stop the guard
+  GPU_PROPS=() gpu_live=0
+  if [ -n "$gpu_watch" ]; then
+    kill "$gpu_watch" 2>/dev/null || true
+    wait "$gpu_watch" 2>/dev/null || true
+    gpu_watch=""
+  fi
+}
+
 run_job() {
   local n tool t s0 rc out ref k v
   jd=$JOBS/$id commit="" steps="" stop_reason="" result_bytes="" deadline=0
@@ -387,6 +463,22 @@ run_job() {
   fi
   [ -z "$stop_reason" ] || { stopped; return; }
 
+  # GPU: decided right before the steps (the window or production may have changed while the job
+  # waited and fetched); the guard re-checks that the GPU is free when it starts.
+  if [ "${META[GPU]:-off}" != off ]; then
+    gpu_decide job
+    if [ "$use_gpu" = 1 ]; then
+      [ "$deadline" -le $(($(date +%s) + GPU_JOB_MAX)) ] || deadline=$(($(date +%s) + GPU_JOB_MAX))
+      note "=== GPU: on until $(date -d "@$gpu_until" +%H:%M) (art session window), at most $GPU_JOB_MAX s ==="
+      gpu_start
+    elif [ "${META[GPU]}" = require ]; then
+      finish rejected "the job requires the GPU, but $gpu_why"
+      return
+    else
+      note "=== GPU: not used ($gpu_why); the steps run on the CPU ==="
+    fi
+  fi
+
   # Steps, in order, in the same work tree; the first failure ends the job.
   local final="done" detail=""
   for n in $(seq 1 "$NSTEPS"); do
@@ -401,6 +493,7 @@ run_job() {
     [ -z "$stop_reason" ] || { stopped; return; }
     if [ "$rc" != 0 ]; then final=failed detail="step $n ($tool) exited with $rc"; break; fi
   done
+  gpu_end  # packaging needs no GPU; a window that ends now no longer stops the job
   [ "$(stat -c %s "$jd/log")" -lt "$LOG_MAX" ] || detail="${detail:+$detail; }log truncated at $LOG_MAX bytes"
 
   # Result: out/ as a tar (also after a failed step, for partial output), capped in bytes and entries.
@@ -509,15 +602,36 @@ self_test() {  # the same sandboxes as every job: they must leak nothing, and th
   log "self-test passed"
 }
 
+gpu_probe() {  # INFER-633: the job sandbox plus the render node, in an open window, on a free GPU
+  local out
+  case $GPU in probe|on) ;; *) log "GPU is off in render.conf (install with GPU=probe)"; return 1 ;; esac
+  id=gpuprobe-$$ CACHE_KEY=_gpuprobe SLICE=$SELFTEST_SLICE gpu_cgroup=/$SELFTEST_SLICE
+  gpu_decide probe
+  [ "$use_gpu" = 1 ] || { log "INCONCLUSIVE: $gpu_why"; return 1; }
+  install -d -o root -g root -m 0755 "$SPOOL/$id"
+  install -d -o "$JOB_USER" -g "$JOB_USER" -m 0700 "$CACHES/$CACHE_KEY"
+  gpu_start
+  out=$(job_unit s1 120 -- "$LIB/sandbox.sh" gpuprobe "$MNT" "$BIN" </dev/null 2>&1) || true
+  if [ -s "$SPOOL/$id/gpu-stop" ]; then out+=$'\n'"GPUSTOP $(head -n1 "$SPOOL/$id/gpu-stop")"; fi
+  gpu_end
+  rm -rf -- "${SPOOL:?}/${id:?}" "${CACHES:?}/_gpuprobe"
+  printf '%s\n' "$out"
+  grep -q '^probe-done' <<<"$out" || { log "INCONCLUSIVE: the GPU probe did not finish"; return 1; }
+  ! grep -Eq '^(LEAK|TOOL|GPUSTOP) ' <<<"$out" || { log "GPU probe failed"; return 1; }
+  grep -q '^GPU ' <<<"$out" || { log "GPU probe failed: no GPU device line"; return 1; }
+  log "GPU probe passed"
+}
+
 POLL=${POLL:-1}
 # Nothing of ours runs while we hold the lock: units left by a stopped dispatcher are stopped and
 # their jobs marked failed. Whatever happens to this script, no unit of ours outlives it unguarded.
 systemctl stop "$SLICE" || { log "could not stop previous runner units"; exit 1; }
-trap 'systemctl stop "$SLICE" 2>/dev/null || true; lease_drop' EXIT
+trap 'gpu_end; systemctl stop "$SLICE" 2>/dev/null || true; lease_drop' EXIT
 replay_requeues
 "${HELPER[@]}" recover "$JOBS"
 find "${SPOOL:?}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
 if [ "${1:-}" = --self-test ]; then self_test; exit; fi
+if [ "${1:-}" = --gpu-probe ]; then gpu_probe; exit; fi
 # Admission: only after install or verify has passed every check (they remove the marker first).
 [ -f "$ETC/verified" ] || { log "admission is closed (not verified); queued jobs wait"; exit 0; }
 prune

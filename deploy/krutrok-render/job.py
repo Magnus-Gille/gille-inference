@@ -20,6 +20,9 @@ Job spec (JSON object, unknown keys refused):
   persist   up to 8 paths relative to the source tree kept between jobs with the same cache key
             (for example ".godot")
   timeout_s whole job, 1-7200 (default 3600)
+  gpu       "off" (default), "prefer" or "require" (INFER-633): the steps may use the GPU only
+            while the owner's art session window is open and the GPU is free; "prefer" falls back
+            to the CPU, "require" rejects the job instead
 """
 import ipaddress
 import json
@@ -67,10 +70,10 @@ def validate(spec_path, outdir, tools):
         die(3, f"job.json is not valid JSON: {e}")
     if not isinstance(spec, dict):
         die(3, "job.json must be an object")
-    unknown = set(spec) - {"commit", "steps", "cache", "persist", "timeout_s"}
+    unknown = set(spec) - {"commit", "steps", "cache", "persist", "timeout_s", "gpu"}
     if unknown:
         # Never echo submitted text into the journal or a status file.
-        die(3, f"{len(unknown)} unknown key(s); allowed: commit, steps, cache, persist, timeout_s")
+        die(3, f"{len(unknown)} unknown key(s); allowed: commit, steps, cache, persist, timeout_s, gpu")
     commit = spec.get("commit")
     if not isinstance(commit, str) or not (SHA.fullmatch(commit) or BRANCH.fullmatch(commit)):
         die(3, "commit must be a 40-hex SHA or a branch name")
@@ -85,6 +88,9 @@ def validate(spec_path, outdir, tools):
     timeout = spec.get("timeout_s", 3600)
     if type(timeout) is not int or not 1 <= timeout <= 7200:
         die(3, "timeout_s must be an integer from 1 to 7200")
+    gpu = spec.get("gpu", "off")
+    if gpu not in ("off", "prefer", "require"):
+        die(3, "gpu must be off, prefer or require")
     steps = spec.get("steps")
     if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_STEPS:
         die(3, f"steps must be a list of 1 to {MAX_STEPS} steps")
@@ -113,7 +119,7 @@ def validate(spec_path, outdir, tools):
         f.write("".join(p.rstrip("/") + "\n" for p in persist))
         os.fchmod(f.fileno(), 0o644)
     with open(os.path.join(outdir, "meta"), "x") as f:
-        f.write(f"COMMIT={commit}\nCACHE_KEY={cache}\nJOB_TIMEOUT={timeout}\nNSTEPS={len(steps)}\n")
+        f.write(f"COMMIT={commit}\nCACHE_KEY={cache}\nJOB_TIMEOUT={timeout}\nNSTEPS={len(steps)}\nGPU={gpu}\n")
         for n, step in enumerate(steps, 1):
             f.write(f"STEP_TIMEOUT_{n}={step.get('timeout_s', 1800)}\nSTEP_TOOL_{n}={step['argv'][0]}\n")
 

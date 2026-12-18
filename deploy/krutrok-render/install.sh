@@ -8,6 +8,8 @@
 #   sudo bash deploy/krutrok-render/install.sh remove      # stop and remove everything it added
 #   sudo bash deploy/krutrok-render/install.sh gateway-lane on|off   # let the gateway (step 2)
 #                                  submit jobs and read results, or take that away again
+#   sudo bash deploy/krutrok-render/install.sh gpu-probe   # INFER-633: in an open art session
+#                                  window, prove the GPU sandbox (render node only, RADV renders)
 #
 # What runs where:
 #   krutrok-render-dispatch.path   starts the dispatcher (root) within a second of a job spec
@@ -25,7 +27,10 @@
 #                                  with write access to the queue directory alone
 #   /opt/krutrok-render            root-owned toolchain: Godot 4.7.2 with export templates,
 #                                  CPython 3.13 with bpy 5.3.1, numpy, scipy, Pillow (pinned hashes)
-# Nothing here touches the models, the GPU, the krutrok account or Claude settings. Only
+# GPU (INFER-633), off unless the owner installs with GPU=probe (only `gpu-probe` may use it) or
+# GPU=on (jobs that ask for it get the render node in an open art session window while the GPU
+# is free of production; gpu-guard.py watches them). Docs: "GPU rendering" in the runbook.
+# Nothing here touches the models, the krutrok account or Claude settings. Only
 # `gateway-lane on|off` touches the gateway, and only through its own drop-in (no restart).
 #
 # KRUTROK_RENDER_PREFIX relocates every installed path; it exists only for the regression test.
@@ -100,6 +105,25 @@ BACKEND_PORT=${BACKEND_PORT:-8091}
 # GitHub's published SSH host key (https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints).
 GITHUB_HOSTKEY='github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
 REPO_RE='^(https://github\.com/|git@github\.com:)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
+# GPU (INFER-633). An upgrade keeps the installed GPU settings unless the environment sets them.
+for v in GPU GPU_NODE GPU_JOB_MAX GPU_MIN_LEFT GPU_JOB_MAX_MIB GPU_FOREIGN_MAX_MIB GPU_IDLE_MAX_MIB \
+         GPU_WINDOW_MAX_MIN GPU_WINDOWS_PER_DAY GPU_HOURS; do
+  if [ -z "${!v:-}" ] && [ -f "$ETC/render.conf" ]; then
+    printf -v "$v" '%s' "$(sed -n "s/^$v=//p" "$ETC/render.conf" | tail -n1)"
+  fi
+done
+GPU=${GPU:-off}                                  # off | probe | on
+GPU_NODE=${GPU_NODE:-/dev/dri/renderD128}
+GPU_WINDOW=$P/run/krutrok-render/gpu-window
+GPU_JOB_MAX=${GPU_JOB_MAX:-300}                  # seconds a GPU job may run
+GPU_MIN_LEFT=${GPU_MIN_LEFT:-60}                 # a job starts on the GPU only with this much window left
+GPU_JOB_MAX_MIB=${GPU_JOB_MAX_MIB:-8192}         # GPU memory one job may hold (gpu-guard.py kills above)
+GPU_FOREIGN_MAX_MIB=${GPU_FOREIGN_MAX_MIB:-256}  # GPU memory other clients may hold (more = production)
+GPU_IDLE_MAX_MIB=${GPU_IDLE_MAX_MIB:-2048}       # the driver's counters' ceiling for a free GPU
+GPU_WINDOW_MAX_MIN=${GPU_WINDOW_MAX_MIN:-60}
+GPU_WINDOWS_PER_DAY=${GPU_WINDOWS_PER_DAY:-3}
+GPU_HOURS=${GPU_HOURS:-7-22}                     # local time, from-to (to excluded)
+GPU_PDEV=""
 cmd=${1:-}
 
 die() { echo "ABORT: $*" >&2; exit 1; }
@@ -146,7 +170,7 @@ sys.exit(0 if d.get("ok") and "lease-holder-kept" in (d.get("features") or []) e
 # admits jobs on its own outside the job queue.
 check_installed_release() {
   local f
-  for f in dispatch.sh:"$DISPATCH" job.py:"$LIB/job.py" sandbox.sh:"$LIB/sandbox.sh" mirror.sh:"$LIB/mirror.sh" step.py:"$LIB/step.py"; do
+  for f in dispatch.sh:"$DISPATCH" job.py:"$LIB/job.py" sandbox.sh:"$LIB/sandbox.sh" mirror.sh:"$LIB/mirror.sh" step.py:"$LIB/step.py" gpu-guard.py:"$LIB/gpu-guard.py"; do
     cmp -s "$HERE/${f%%:*}" "${f#*:}" || die "the installed ${f%%:*} is not this checkout's; run install from it"
   done
   grep -qx "SLICE=$SLICE" "$ETC/render.conf" 2>/dev/null && grep -qx "LEASE_NAME=$LEASE_NAME" "$ETC/render.conf" \
@@ -209,6 +233,40 @@ check_host_tools() {
   compgen -G "/usr/share/vulkan/icd.d/lvp_icd*.json" >/dev/null \
     || die "the lavapipe Vulkan driver is missing (sudo apt install mesa-vulkan-drivers)"
   [ -e /etc/resolv.conf ] || die "/etc/resolv.conf is missing"
+}
+
+check_gpu() {  # sets GPU_PDEV; only the configured render node of one AMD GPU, opened by group render
+  case $GPU in
+    off) return 0 ;;
+    probe|on) ;;
+    *) die "GPU must be off, probe or on" ;;
+  esac
+  local name dev major n
+  for n in "$GPU_JOB_MAX" "$GPU_MIN_LEFT" "$GPU_JOB_MAX_MIB" "$GPU_FOREIGN_MAX_MIB" "$GPU_IDLE_MAX_MIB" \
+           "$GPU_WINDOW_MAX_MIN" "$GPU_WINDOWS_PER_DAY"; do
+    [[ $n =~ ^[0-9]{1,6}$ ]] || die "the GPU limits must be whole numbers"
+  done
+  [ "$GPU_JOB_MAX" -ge 10 ] && [ "$GPU_JOB_MAX" -le 3600 ] || die "GPU_JOB_MAX must be 10 to 3600 seconds"
+  [ "$GPU_WINDOW_MAX_MIN" -ge 1 ] && [ "$GPU_WINDOW_MAX_MIN" -le 120 ] || die "GPU_WINDOW_MAX_MIN must be 1 to 120"
+  [[ $GPU_HOURS =~ ^([0-9]{1,2})-([0-9]{1,2})$ ]] && [ "${BASH_REMATCH[1]}" -lt "${BASH_REMATCH[2]}" ] \
+    && [ "${BASH_REMATCH[2]}" -le 24 ] || die "GPU_HOURS must be FROM-TO hours, for example 7-22"
+  name=$(basename "$GPU_NODE")
+  [[ $GPU_NODE == /dev/dri/renderD* ]] && [[ $name =~ ^renderD[0-9]+$ ]] || die "GPU_NODE must be a /dev/dri/renderD* node"
+  [ -c "$GPU_NODE" ] && [ ! -L "$GPU_NODE" ] || die "$GPU_NODE is not a character device"
+  major=$((16#$(stat -c %t "$GPU_NODE")))
+  [ "$major" = 226 ] || die "$GPU_NODE is not a DRM device"
+  [ "$(stat -c %G "$GPU_NODE")" = render ] || die "$GPU_NODE is not opened through the render group"
+  dev=$(readlink -f "$P/sys/class/drm/$name/device") || die "cannot resolve the PCI device of $GPU_NODE"
+  GPU_PDEV=$(basename "$dev")
+  [[ $GPU_PDEV =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]] || die "$GPU_NODE is not a PCI device"
+  [ "$(cat "$dev/vendor")" = 0x1002 ] || die "$GPU_NODE is not an AMD GPU"
+  [ -r "$P/sys/bus/pci/devices/$GPU_PDEV/mem_info_gtt_used" ] && [ -r "$P/sys/bus/pci/devices/$GPU_PDEV/mem_info_vram_used" ] \
+    || die "the amdgpu memory counters of $GPU_PDEV are not readable"
+  compgen -G "/usr/share/vulkan/icd.d/radeon_icd*.json" >/dev/null || die "the RADV Vulkan driver is missing (sudo apt install mesa-vulkan-drivers)"
+  # The guard must be able to read the GPU's state, or it would stop every GPU job.
+  local rc=0
+  JOB_SLICE=/m5jobs.slice/$SLICE /usr/bin/python3 -I "$HERE/gpu-guard.py" free "$GPU_PDEV" || rc=$?
+  [ "$rc" -le 1 ] || die "gpu-guard.py cannot read the GPU's state"
 }
 
 check_toolchain() {  # every file root-owned and not group- or world-writable
@@ -336,6 +394,21 @@ HIDE='$HIDE'
 MIRROR_DENY='$BLOCKED_V4 ::/0'
 MIRROR_RESOLV=$(readlink -f /etc/resolv.conf)
 PROBE_ADDRS='$(probe_addrs)'
+GPU=$GPU
+GPU_NODE=$GPU_NODE
+GPU_PDEV=$GPU_PDEV
+GPU_JOB_CGROUP=/m5jobs.slice/$SLICE
+GPU_WINDOW=$GPU_WINDOW
+GPU_LOG=$STATE/gpu-windows.log
+GPU_JOB_MAX=$GPU_JOB_MAX
+GPU_MIN_LEFT=$GPU_MIN_LEFT
+GPU_JOB_MAX_MIB=$GPU_JOB_MAX_MIB
+GPU_FOREIGN_MAX_MIB=$GPU_FOREIGN_MAX_MIB
+GPU_IDLE_MAX_MIB=$GPU_IDLE_MAX_MIB
+GPU_WINDOW_MAX_MIN=$GPU_WINDOW_MAX_MIN
+GPU_WINDOWS_PER_DAY=$GPU_WINDOWS_PER_DAY
+GPU_HOURS=$GPU_HOURS
+BOOT_ID=/proc/sys/kernel/random/boot_id
 CONF
 }
 
@@ -433,7 +506,7 @@ write_files() {
     chmod 0640 "$ETC/mirror/deploy_key"
   fi
   local f
-  for f in job.py step.py sandbox.sh mirror.sh; do install -o root -g root -m 0755 "$HERE/$f" "$LIB/$f"; done
+  for f in job.py step.py sandbox.sh mirror.sh gpu-guard.py; do install -o root -g root -m 0755 "$HERE/$f" "$LIB/$f"; done
   install -o root -g root -m 0755 "$HERE/dispatch.sh" "$DISPATCH"
   install -o root -g root -m 0755 "$HERE/krutrok-render" "$CLIENT"
   install -d -o root -g root -m 0711 "$STATE" "$STATE/cache"
@@ -443,7 +516,7 @@ write_files() {
   [ -e "$STATE/lock" ] || put_file 0600 "$STATE/lock" </dev/null
 }
 
-case $cmd in toolchain|install|verify|remove|gateway-lane) ;; *) die "usage: install.sh toolchain|install|verify|remove|gateway-lane on|off" ;; esac
+case $cmd in toolchain|install|verify|remove|gateway-lane|gpu-probe) ;; *) die "usage: install.sh toolchain|install|verify|remove|gateway-lane on|off|gpu-probe" ;; esac
 [ "$(id -u)" = 0 ] || die "run as root: sudo bash deploy/krutrok-render/install.sh $cmd"
 
 # Serialize maintenance across upgrades and removals, including on an empty installation.
@@ -516,6 +589,7 @@ install)
   check_routes
   check_memory_max
   check_job_queue "$(lease_gib)"
+  check_gpu
   make_account "$JOB_USER"
   make_account "$MIRROR_USER"
   make_group "$GROUP"
@@ -529,7 +603,7 @@ install)
   "$DISPATCH" --self-test || die "the self-test failed; admission stays closed"
   activate_runner
   rm -rf -- "${OPT:?}.old"
-  echo "installed. Submit a job with: sudo krutrok-render submit job.json [patch]"
+  echo "installed (GPU=$GPU). Submit a job with: sudo krutrok-render submit job.json [patch]"
   ;;
 verify)
   close_admission
@@ -548,10 +622,22 @@ verify)
   [ "$lease" = "$(lease_gib)" ] || die "the installed lease size ($lease GiB) does not match the installed MEMORY_MAX; run install"
   check_job_queue "$lease"
   check_submission_group
+  # The installed GPU mode (read above from render.conf) must still name the same device.
+  check_gpu
+  [ "$(sed -n 's/^GPU_PDEV=//p' "$ETC/render.conf" | tail -n1)" = "$GPU_PDEV" ] \
+    || die "the installed GPU settings do not match the host; run install"
   "$DISPATCH" --self-test || die "the self-test failed; admission stays closed"
   activate_runner
   rm -rf -- "${OPT:?}.old"
-  echo "render runner OK"
+  echo "render runner OK (GPU=$GPU)"
+  ;;
+gpu-probe)
+  # Read-only for the installation: the GPU sandbox in an open art session window, on a free GPU.
+  [ -f "$ETC/verified" ] || die "the runner is not installed and verified; run install or verify first"
+  cmp -s "$HERE/gpu-guard.py" "$LIB/gpu-guard.py" && cmp -s "$HERE/dispatch.sh" "$DISPATCH" \
+    || die "the installed runner is not this checkout's; run install from it first"
+  "$DISPATCH" --gpu-probe || die "the GPU probe failed (or was inconclusive)"
+  echo "GPU probe passed"
   ;;
 gateway-lane)
   case ${2:-} in
@@ -561,7 +647,7 @@ gateway-lane)
     [ "$(systemctl show -p User --value home-gateway.service)" = gille-gateway ] \
       || die "the gateway does not run isolated as gille-gateway; the render lane is not allowed"
     # Remote submitters need this release's dispatcher (journal without submitter content).
-    for f in dispatch.sh:"$DISPATCH" job.py:"$LIB/job.py" sandbox.sh:"$LIB/sandbox.sh" mirror.sh:"$LIB/mirror.sh" step.py:"$LIB/step.py"; do
+    for f in dispatch.sh:"$DISPATCH" job.py:"$LIB/job.py" sandbox.sh:"$LIB/sandbox.sh" mirror.sh:"$LIB/mirror.sh" step.py:"$LIB/step.py" gpu-guard.py:"$LIB/gpu-guard.py"; do
       cmp -s "$HERE/${f%%:*}" "${f#*:}" || die "the installed ${f%%:*} is not this checkout's; run install from it first"
     done
     check_submission_group
@@ -607,7 +693,7 @@ remove)
   drain_runner
   for u in "${UNITS[@]}"; do rm -f -- "${UNIT_DIR:?}/$u"; done
   systemctl daemon-reload
-  rm -rf -- "${STATE:?}" "${LIB:?}" "${DISPATCH:?}" "${CLIENT:?}" "${ETC:?}/render.conf" "${ETC:?}/tools.json" "${ETC:?}/verified" "${ETC:?}/mirror/known_hosts" "${ETC:?}/mirror/resolv.conf"
+  rm -rf -- "${STATE:?}" "${LIB:?}" "${DISPATCH:?}" "${CLIENT:?}" "$(dirname "${GPU_WINDOW:?}")" "${ETC:?}/render.conf" "${ETC:?}/tools.json" "${ETC:?}/verified" "${ETC:?}/mirror/known_hosts" "${ETC:?}/mirror/resolv.conf"
   if [ -e "$ETC/mirror/deploy_key" ]; then
     # Kept for a later install, but root-only before its group can be deleted and its GID reused.
     chown -R root:root "$ETC/mirror"

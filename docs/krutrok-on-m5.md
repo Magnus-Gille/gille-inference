@@ -20,9 +20,9 @@ from outside this repository and is treated as untrusted input.
    see [Render runner](#render-runner-infer-562) below). The first implementation failed review
    (supervisor and job code shared a UID and cgroup); the runner here separates them with a root
    dispatcher that never runs job code. Step 1 is CPU only; submission from the krutrok project's
-   cloud sessions is a reviewed gateway lane (step 2); GPU jobs (step 3, owner decision
-   2026-12-09: daytime, queued behind production under the GPU lease) wait for a VRAM isolation
-   test.
+   cloud sessions is a reviewed gateway lane (step 2); GPU jobs (step 3, INFER-633, owner
+   decision 2026-12-18: owner-opened "art session windows", see [GPU rendering](#gpu-rendering-infer-633))
+   stay off until the owner's test window has passed the residue test.
 
 ### Alternatives considered
 
@@ -321,7 +321,8 @@ caught at the next run; a dispatcher killed outright leaves its units unmonitore
 restarts it (5 s), when it stops them. Job code can change its own later jobs' results through the
 cache of the same key (same principal, no privilege gain).
 
-**Not in step 1:** GPU (step 3). The owner can always submit with `sudo krutrok-render submit`.
+**Not in step 1:** GPU (step 3, [below](#gpu-rendering-infer-633)). The owner can always submit
+with `sudo krutrok-render submit`.
 
 ### Gateway lane (INFER-562 step 2)
 
@@ -400,3 +401,89 @@ patch at most 16 MiB by default, and two result downloads at a time per key.
   closable from the dispatcher; accepted.
 - The whole upload is parsed as JSON before the spec's own size limit is checked (one upload at a
   time, at most twice the caps); a deeply nested spec gets an error instead of 400.
+
+### GPU rendering (INFER-633)
+
+**Decision (owner, 2026-12-18): art session windows.** Sharing the GPU with the resident production
+models is a security no: the M5's kernel cannot cap a cgroup's GPU memory (GTT is not charged to
+memcg, and `dmem` covers only the 512 MiB VRAM carve-out), a GPU hang takes the models' contexts
+with it, and amdgpu has had stale-memory bugs this year (CVE-2026-46229, CVE-2026-53374). The owner
+instead opens a short daytime window for an art session; inside it Krutrök's jobs may use the GPU
+whenever production leaves it free, and production always wins.
+
+**How a job gets the GPU.** The spec field `gpu` is `off` (default), `prefer` or `require`. Right
+before the job's first step the dispatcher gives the steps the GPU only when all of these hold:
+
+1. `GPU=on` in `render.conf` (installed with `GPU=on`; `GPU=probe` allows only `install.sh gpu-probe`).
+2. An art session window is open: `/run/krutrok-render/gpu-window`, root-owned in a root-owned
+   directory, naming this boot, with at least `GPU_MIN_LEFT` (60 s) left. Only root writes it
+   (`sudo krutrok-render gpu-window open MINUTES`); `/run` empties at reboot.
+3. `gpu-guard.py free` finds the GPU free: other DRM clients hold at most `GPU_FOREIGN_MAX_MIB`
+   (256 MiB) in all (from `/proc/*/fdinfo`), and the driver's own counters (`mem_info_gtt_used` +
+   `mem_info_vram_used`) are at most `GPU_IDLE_MAX_MIB` (2 GiB). Loaded models fail this.
+
+Otherwise a `prefer` job runs on the CPU as before (its log says why) and a `require` job is
+rejected. With the GPU, only the step units (not prep, patch, restore, package or clean) get
+`BindPaths=/dev/dri/renderD128`, `DeviceAllow=/dev/dri/renderD128 rw` and
+`SupplementaryGroups=render` on top of the unchanged sandbox: `PrivateDevices=yes` still hides every
+other device, so no `card*` (display) and no `/dev/kfd` (ROCm compute, where CVE-2026-46229 was).
+The job is capped at `GPU_JOB_MAX` (300 s). Steps see `KRUTROK_GPU=1`.
+
+**The GPU guard.** While GPU steps run, `gpu-guard.py watch` (root, outside the sandbox) polls every
+250 ms and kills the step units (`systemctl kill --signal=SIGKILL`) when:
+
+- the job's clients (processes in `m5jobs-krrender.slice`) hold more than `GPU_JOB_MAX_MIB`
+  (8 GiB) of GPU memory;
+- the driver's counters grow by more than `GPU_FOREIGN_MAX_MIB` beyond the job's own use, or a new
+  DRM client appears (full scan every 2 s): a model is loading, so production wins;
+- the window ends, or the owner closes it (`gpu-window close`; the dispatcher checks each second);
+- it cannot read what it needs, or it dies (fail closed).
+
+The job then ends `failed` with the reason (for example `stopped: production needs the GPU`). The
+guard is a soft limit (polling); the hard bound is that the GPU is free of production when a job
+starts and that production preempts. Reasons are content-blind: sizes and counts, never names.
+
+**Owner commands** (root):
+
+```bash
+sudo krutrok-render gpu-window open 45    # 1 to GPU_WINDOW_MAX_MIN (60) minutes, GPU_HOURS only
+sudo krutrok-render gpu-window status     # open/closed, and whether the GPU is free now
+sudo krutrok-render gpu-window close      # a running GPU job is stopped within seconds
+```
+
+`open` refuses outside `GPU_HOURS` (7-22 local time, and clamps the end to it), when a window is
+already open, and after `GPU_WINDOWS_PER_DAY` (3) windows that day (`$STATE/gpu-windows.log`). It
+does not unload models (that would be backend traffic around the gateway): GPU jobs fall back to
+the CPU until the models unload at their idle TTL, or the owner unloads them through the gateway
+(`POST /admin/models/unload`). A model request during the window loads the model as usual, and the
+guard stops the running GPU job.
+
+**Rollout (each step a host change under INFER-633; coordinator write lock, owner's typed yes):**
+
+1. `sudo GPU=probe bash deploy/krutrok-render/install.sh install` from the merge commit's plain
+   checkout. Prerequisites: `mesa-vulkan-drivers` (RADV), the render node owned by group `render`.
+2. Test window: open a window, unload the models through the gateway, then
+   `sudo bash deploy/krutrok-render/install.sh gpu-probe`. It runs the GPU sandbox once: exactly
+   one render node visible, no `/dev/kfd`, and Godot reports a RADV device. Also in this window:
+   the residue test (no pattern an owner process left in GPU memory, and nothing from a real model
+   unload, readable by a fresh `krutrok-job` allocation), the guard test (a job that allocates
+   fast is stopped near `GPU_JOB_MAX_MIB`), and the window's overhead (model unload and reload
+   times). Results go in INFER-633. Any residue hit is a no-go until the kernel is fixed.
+3. Only after step 2 passed: `sudo GPU=on bash deploy/krutrok-render/install.sh install`, tell
+   Krutrök (TMRTS-17), and run the first art session with them.
+
+**Rollback:** `sudo GPU=off bash deploy/krutrok-render/install.sh install` (or close the window:
+without one, no job gets the GPU).
+
+**Accepted residual risks (GPU):**
+- Job code reaches the amdgpu driver's ioctls through the render node. A driver bug could give a
+  local privilege escalation. Mitigations: no network (hard to exfiltrate), the render node only,
+  no `/dev/kfd`, the syscall filter, short jobs, only in owner-opened windows. Keep the kernel
+  current.
+- The guard polls: a job that allocates very fast can pass `GPU_JOB_MAX_MIB` for up to one interval
+  (250 ms). The GPU is free of production when it starts, so this costs host memory, not models.
+- A model load during a job: the job holds up to `GPU_JOB_MAX_MIB` until the guard sees the new
+  client (at most about 2 s). The gateway's memory admission sees that memory too, so in the
+  worst case a cold start of the largest model is refused once (503, retry).
+- Freshly allocated GPU memory is assumed to be zeroed by the driver. That is exactly what the
+  residue test checks before `GPU=on`.

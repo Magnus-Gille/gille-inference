@@ -10,6 +10,9 @@
 #   krutrok-render log ID                     the job log so far (stdout and stderr of every step)
 #   krutrok-render cancel ID                  cancel a queued or running job
 #   krutrok-render result ID                  path of the result tar (contents of out/)
+#   krutrok-render gpu-window open MINUTES    root only (the owner): open an art session window
+#   krutrok-render gpu-window close|status    (INFER-633). While it is open, jobs that ask for the
+#                                             GPU get it whenever production leaves it free
 set -euo pipefail
 export LC_ALL=C
 CONF=${KRUTROK_RENDER_CONF:-/etc/krutrok-render/render.conf}
@@ -18,6 +21,67 @@ CONF=${KRUTROK_RENDER_CONF:-/etc/krutrok-render/render.conf}
 die() { echo "krutrok-render: $*" >&2; exit 1; }
 ID_RE='^[a-z0-9][a-z0-9-]{0,62}$'
 cmd=${1:-}
+if [ "$cmd" = gpu-window ]; then
+  # INFER-633. The window is the owner's consent, bounded in length, time of day and count; the
+  # dispatcher still gives a job the GPU only when gpu-guard.py finds production off it.
+  [ "$(id -u)" = 0 ] || die "only root (the owner) opens, closes or reads the art session window"
+  case ${GPU:-off} in probe|on) ;; *) die "GPU rendering is off in render.conf (install with GPU=on)" ;; esac
+  wdir=$(dirname "$GPU_WINDOW")
+  hhmm() { date -d "@$1" +%H:%M; }
+  current() {  # the open window's end, as the dispatcher reads it
+    local until boot
+    [ -f "$GPU_WINDOW" ] && [ ! -L "$GPU_WINDOW" ] || return 1
+    until=$(sed -n 's/^until=\([0-9]\{1,12\}\)$/\1/p' "$GPU_WINDOW" | head -n1)
+    boot=$(sed -n 's/^boot=\([0-9a-f-]\{36\}\)$/\1/p' "$GPU_WINDOW" | head -n1)
+    [ -n "$until" ] && [ "$boot" = "$(cat "$BOOT_ID")" ] && [ "$(date +%s)" -lt "$until" ] || return 1
+    echo "$until"
+  }
+  gpu_state() {
+    local out rc=0
+    out=$(JOB_SLICE=$GPU_JOB_CGROUP FOREIGN_MAX_MIB=$GPU_FOREIGN_MAX_MIB IDLE_MAX_MIB=$GPU_IDLE_MAX_MIB \
+      /usr/bin/python3 -I "$LIB/gpu-guard.py" free "$GPU_PDEV" 2>&1) || rc=$?
+    echo "GPU: ${out:-no answer}"
+    [ "$rc" = 0 ] || echo "GPU jobs run on the CPU until production's models are unloaded (idle timeout, or the gateway's /admin/models/unload)."
+  }
+  case ${2:-} in
+  open)
+    [ $# = 3 ] && [[ $3 =~ ^[0-9]{1,3}$ ]] && [ "$3" -ge 1 ] && [ "$3" -le "$GPU_WINDOW_MAX_MIN" ] \
+      || die "usage: krutrok-render gpu-window open MINUTES (1 to $GPU_WINDOW_MAX_MIN)"
+    now=$(date +%s) hour=$((10#$(date +%H))) first=${GPU_HOURS%-*} last=${GPU_HOURS#*-}
+    [ "$hour" -ge "$first" ] && [ "$hour" -lt "$last" ] \
+      || die "art session windows are daytime only ($first:00 to $last:00 local time)"
+    if [ "$last" = 24 ]; then day_end=$(date -d "tomorrow 00:00" +%s); else day_end=$(date -d "today $last:00" +%s); fi
+    until=$((now + $3 * 60))
+    [ "$until" -le "$day_end" ] || until=$day_end
+    install -d -o root -g root -m 0755 "$wdir"
+    exec 7>"$wdir/lock"
+    flock -w 10 7 || die "another window change is in progress"
+    if old=$(current); then die "a window is already open until $(hhmm "$old"); close it first"; fi
+    today=$(date +%F)
+    count=$(grep -c "^$today " "$GPU_LOG" 2>/dev/null || true)
+    [ "${count:-0}" -lt "$GPU_WINDOWS_PER_DAY" ] || die "$count windows were opened today already (at most $GPU_WINDOWS_PER_DAY)"
+    tmp=$(mktemp -p "$wdir" .gpu-window.XXXXXXXX)
+    printf 'until=%s\nboot=%s\nopened=%s\n' "$until" "$(cat "$BOOT_ID")" "$now" >"$tmp"
+    chmod 0644 "$tmp"
+    mv -fT -- "$tmp" "$GPU_WINDOW"
+    ( umask 077; printf '%s %s %s\n' "$today" "$now" "$until" >>"$GPU_LOG" )
+    echo "art session window open until $(hhmm "$until")"
+    gpu_state
+    ;;
+  close)
+    [ $# = 2 ] || die "usage: krutrok-render gpu-window close"
+    rm -f -- "$GPU_WINDOW"
+    echo "art session window closed; a running GPU job is stopped within seconds"
+    ;;
+  status)
+    [ $# = 2 ] || die "usage: krutrok-render gpu-window status"
+    if until=$(current); then echo "art session window open until $(hhmm "$until")"; else echo "no art session window is open"; fi
+    gpu_state
+    ;;
+  *) die "usage: krutrok-render gpu-window open MINUTES|close|status" ;;
+  esac
+  exit 0
+fi
 if [ "$cmd" != submit ]; then
   [ $# = 2 ] && [[ $2 =~ $ID_RE ]] || die "usage: krutrok-render $cmd ID"
   id=$2
@@ -85,5 +149,5 @@ sys.exit(not valid)
 PY_RESULT
   echo "$JOBS/$id/result.tar"
   ;;
-*) die "usage: krutrok-render submit|status|log|cancel|result" ;;
+*) die "usage: krutrok-render submit|status|log|cancel|result|gpu-window" ;;
 esac
