@@ -514,9 +514,17 @@ sys.exit(0 if ok else 1)
     for u in m5-observe-notify.timer m5-observe.timer; do systemctl disable --now "$u" 2>/dev/null || true; done
     for u in m5-observe-notify.service m5-observe.service; do systemctl stop "$u" 2>/dev/null || true; done
     systemctl stop "$PROBE_UNIT" 2>/dev/null || true
+    # The confinement goes last, and only once no collector can still be running with its
+    # capabilities (INFER-631).
+    for u in m5-observe.timer m5-observe.service; do
+      ! systemctl is-active --quiet "$u" || die "$u is still active; nothing was removed"
+    done
     rm -f "$UNITS/m5-observe.service" "$UNITS/m5-observe.timer" "$UNITS/m5-observe-notify.service" "$UNITS/m5-observe-notify.timer"
     systemctl daemon-reload
-    if [ -f "$PROFILE" ]; then apparmor_parser -R "$PROFILE" 2>/dev/null || true; rm -f "$PROFILE"; fi
+    if grep -q "^$PROFILE_NAME " /sys/kernel/security/apparmor/profiles 2>/dev/null; then
+      apparmor_parser -R "$PROFILE" || die "cannot unload $PROFILE_NAME; units are removed, the profile stays in $PROFILE"
+    fi
+    rm -f "$PROFILE"
     rm -rf "$LIBEXEC" "$STATE" "$NOTIFY_STATE"
     rm -f "$ETC/notify.env"
     echo "removed (kept $ETC/policy.json and the $SVC_USER/$NOTIFY_USER accounts; userdel to drop them)"

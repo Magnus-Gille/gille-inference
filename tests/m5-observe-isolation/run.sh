@@ -107,6 +107,9 @@ echo "== remove"
 systemctl stop "$target_unit" || true
 rm -f /etc/systemd/system/m5-observe-ci-attack.service /etc/systemd/system/m5-observe-ci-control.service
 bash /root/m5-observe-install.sh remove
-! grep -q '^m5-observe-collector ' /sys/kernel/security/apparmor/profiles
+[[ -r /sys/kernel/security/apparmor/profiles ]]
+if grep -q '^m5-observe-collector ' /sys/kernel/security/apparmor/profiles; then
+  echo "the profile is still loaded after remove" >&2; exit 1
+fi
 [[ ! -e /etc/apparmor.d/m5-observe-collector ]]
 echo "m5-observe isolation CI OK"

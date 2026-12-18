@@ -130,7 +130,9 @@ its descriptors (`pidfd_getfd`), and walking `/proc/<pid>/root/…` into another
 past every `InaccessiblePaths=` mask. That would include the notifier's Ratatoskr key while it
 runs. The unit therefore requires the AppArmor profile `m5-observe-collector`
 (`deploy/m5-observe/m5-observe-collector.apparmor`, installed to `/etc/apparmor.d/`, loaded in
-enforce mode). The unit has `AppArmorProfile=` without `-`, so it does not start without the profile.
+enforce mode). The unit has `AppArmorProfile=` without `-`, so it does not start without the profile, and
+`ConditionSecurity=apparmor`, so on a boot without AppArmor (where systemd would ignore the profile) the
+collector is skipped rather than run unconfined; the notifier then reports the observer as stale.
 
 - **What the profile allows:**
   - `ptrace (read)` only, which covers fd links, fdinfo and exe (PTRACE_MODE_READ); `trace` is
@@ -144,7 +146,7 @@ enforce mode). The unit has `AppArmorProfile=` without `-`, so it does not start
 - **Second layer:** `SystemCallFilter=~ptrace process_vm_readv process_vm_writev pidfd_getfd`.
 - **Self-check on every run:** the collector opens, and never reads, `/proc/<pid>/{mem,environ}`
   of pid 1 and of every `m5-notify` process. It records its own label, the results and whether
-  the same targets' fd lists stay readable in the snapshot field `isolation`. If it is not
+  the same targets' fd lists stay readable and resolvable in the snapshot field `isolation`. If it is not
   confined, or an open succeeds, it raises the critical `isolation` alert, which the notifier
   pushes.
 - **`install.sh verify`:** requires the reviewed profile, enforce mode and the unit's attachment.

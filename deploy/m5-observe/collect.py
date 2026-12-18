@@ -468,9 +468,13 @@ def fd_scan(ctx, pid):
         return socks, None, False, False
     capped = len(fds) > MAX_FDS
     drm_reads = 0
+    denied = False
     for fd in fds[:MAX_FDS]:
         try:
             target = os.readlink("%s/fd/%s" % (d, fd))
+        except PermissionError:
+            denied = True  # the list can be readable while resolving its links is refused
+            continue
         except OSError:
             continue
         if target.startswith("socket:["):
@@ -481,7 +485,14 @@ def fd_scan(ctx, pid):
                 capped = True
                 continue  # dup'd DRM fds share one client; enough are read to count each client
             drm_reads += 1
-            info = read("%s/fdinfo/%s" % (d, fd), 65536) or ""
+            try:
+                with open("%s/fdinfo/%s" % (d, fd), "rb") as f:
+                    info = f.read(65536).decode("utf-8", "replace")
+            except PermissionError:
+                denied = True
+                info = ""
+            except OSError:
+                info = ""
             kv = dict(re.findall(r"^([a-z0-9-]+):\s*(.*)$", info, re.M))
             cid = kv.get("drm-client-id")
             if cid is None or cid in clients:
@@ -490,7 +501,7 @@ def fd_scan(ctx, pid):
             gtt += _kib(kv.get("drm-memory-gtt") or kv.get("drm-resident-gtt"))
             vram += _kib(kv.get("drm-memory-vram") or kv.get("drm-resident-vram"))
     g = {"uses_gpu": gpu, "gtt_mib": round(gtt / 1024, 1), "vram_mib": round(vram / 1024, 1)} if gpu else None
-    return socks, g, capped, False
+    return socks, g, capped, denied
 
 
 # ---------------------------------------------------------------- isolation self-check (INFER-631)
@@ -533,9 +544,11 @@ def isolation_check(ctx, all_procs, fd_denied):
     probes = []
     for pid in targets[:MAX_ISOLATION_TARGETS]:
         d = ctx.p("/proc/%d" % pid)
+        # Positive control: the fd list is readable AND its links resolve (a profile can allow
+        # the listing while refusing the links).
         try:
-            os.listdir(d + "/fd")
-            fd_list = True
+            fds = os.listdir(d + "/fd")
+            fd_list = bool(fds) and all(os.readlink(d + "/fd/" + x) for x in fds[:3])
         except OSError:
             fd_list = False
         probes.append({"pid": pid, "user": users.get(pid), "mem": _probe_open(d + "/mem"),
@@ -1279,10 +1292,18 @@ def summary_text(s):
             lines.append("  %s %s pid %d uid %d unit %s" % (e["time"], e["comm"], e["pid"], e["uid"], e.get("unit")))
     iso = s.get("isolation")
     if iso:
-        lines.append("isolation: %s; memory/environ %s for pid %s; fd scan refused for %d process(es)" % (
+        # "blocked" only when every open was refused; anything else is shown per target.
+        all_blocked = all(x["mem"] == "blocked" and x["environ"] == "blocked" for x in iso["probes"])
+        if iso["opened"]:
+            verdict = "OPEN: " + ", ".join(iso["opened"][:6])
+        elif all_blocked:
+            verdict = "blocked for pid " + ", ".join(str(x["pid"]) for x in iso["probes"])
+        else:
+            verdict = "inconclusive: " + ", ".join("pid %d mem=%s environ=%s" % (x["pid"], x["mem"], x["environ"])
+                                                   for x in iso["probes"])
+        lines.append("isolation: %s; memory/environ %s; fd scan refused for %d process(es)" % (
             "confined (%s)" % iso["profile"] if iso["confined"] else "NOT CONFINED (%s)" % iso["profile"],
-            "OPEN" if iso["opened"] else "blocked", ", ".join(str(x["pid"]) for x in iso["probes"]),
-            iso["fd_denied"]))
+            verdict, iso["fd_denied"]))
     if s["sessions"]:
         lines.append("sessions:")
         for x in s["sessions"]:

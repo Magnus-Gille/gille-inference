@@ -515,8 +515,8 @@ describe("m5-observe collector", () => {
 
   it("INFER-631: proves every run that the notifier's memory and environment stay closed", () => {
     put("/etc/passwd", readFileSync(join(root, "etc/passwd"), "utf8") + "m5-notify:x:990:990::/nonexistent:/usr/sbin/nologin\n");
-    proc({ pid: 1, uid: 0, comm: "systemd", argv: ["/sbin/init"], rssKiB: 12000, cgroup: "/init.scope" });
-    proc({ pid: 1400, uid: 990, comm: "python3", argv: ["/usr/bin/python3", "-I", "/usr/local/libexec/m5-observe/notify.py"], rssKiB: 20000, cgroup: "/system.slice/m5-observe-notify.service" });
+    proc({ pid: 1, uid: 0, comm: "systemd", argv: ["/sbin/init"], rssKiB: 12000, cgroup: "/init.scope", sockets: [5001] });
+    proc({ pid: 1400, uid: 990, comm: "python3", argv: ["/usr/bin/python3", "-I", "/usr/local/libexec/m5-observe/notify.py"], rssKiB: 20000, cgroup: "/system.slice/m5-observe-notify.service", sockets: [5002] });
     // Confined, and the kernel refused nothing it should have allowed: no isolation alert. The
     // fake tree has no mem/environ files, so the probes are inconclusive ("gone") and ok stays false.
     let snap = collect();
@@ -529,7 +529,8 @@ describe("m5-observe collector", () => {
     // Sessions come from logind's state files (no D-Bus under the profile); the .ref FIFO is skipped.
     expect(snap.sessions).toEqual([{ id: "42", user: "magnus", remote_host: "100.64.1.2", service: "sshd", type: "tty", class: "user",
       tty: "pts/1", state: "active", since: "Sat 2025-12-13 08:00:00 UTC", leader: 290, scope: "session-42.scope" }]);
-    expect(snap.summary_text).toContain("isolation: confined (m5-observe-collector (enforce)); memory/environ blocked for pid 1, 1400");
+    // Unverified targets are never summarised as "blocked".
+    expect(snap.summary_text).toContain("isolation: confined (m5-observe-collector (enforce)); memory/environ inconclusive: pid 1 mem=gone environ=gone, pid 1400 mem=gone environ=gone");
     // An openable mem file of the notifier (the boundary is gone) is a critical alert; the
     // collector only opens it and never reads it.
     put("/proc/1400/mem", "KEY-MATERIAL-NEVER-READ");
@@ -538,6 +539,9 @@ describe("m5-observe collector", () => {
     expect(snap.alerts.find((a: any) => a.key === "isolation")).toMatchObject({ severity: "critical", kind: "observer", text: "collector isolation broken: opened mem of pid 1400" });
     expect(allOutput()).not.toContain("KEY-MATERIAL");
     rmSync(join(root, "proc/1400/mem"));
+    // An fd list whose links cannot be resolved is not a positive control.
+    rmSync(join(root, "proc/1400/fd/3"));
+    expect(collect().isolation.probes[1].fd_list).toBe(false);
     // Not running under the profile (complain mode, unconfined, or the unit lost AppArmorProfile=).
     for (const lbl of ["m5-observe-collector (complain)", "unconfined"]) {
       put("/proc/self/attr/apparmor/current", lbl + "\n");
