@@ -19,13 +19,14 @@ const DHCP_HOST_ROUTE = "203.0.113.5 via 10.0.0.1 dev eth0 proto dhcp";
 
 const STUBS: Record<string, string> = {
   "systemd-run": `#!/bin/bash
-props=() unit="" slice=""
+props=() unit="" slice="" wait=0
 while [ $# -gt 0 ]; do
   case $1 in
     --unit=*) unit=\${1#--unit=}; shift ;;
     --description=*) echo "\${1#--description=}" >>"$STUB_STATE/descriptions"; shift ;;
     --slice=*) slice=\${1#--slice=}; shift ;;
-    --service-type=*|--quiet|--wait|--pipe|--collect) shift ;;
+    --wait) wait=1; shift ;;
+    --service-type=*|--quiet|--pipe|--collect) shift ;;
     -p) props+=("$2"); shift 2 ;;
     --) shift; break ;;
     *) break ;;
@@ -49,6 +50,8 @@ for p in "\${props[@]}"; do
   esac
 done
 echo $$ >"$STUB_STATE/pid.$unit"
+# Without --wait, systemd-run returns once the unit has started.
+if [ "$wait" = 0 ]; then "$@" </dev/null >/dev/null 2>&1 & exit 0; fi
 exec "$@"
 `,
   systemctl: `#!/bin/bash
@@ -57,8 +60,12 @@ case $1 in
   # gpu-guard.py (INFER-633): systemctl kill --signal=SIGKILL PATTERN
   kill) echo "kill $2 $3" >>"$STUB_STATE/log"
         # The killed step units' processes are gone: their (fake) cgroups empty.
-        [ -z "\${CGROOT:-}" ] || find "$CGROOT" -path '*krutrok-render-*' -name cgroup.procs -delete 2>/dev/null
+        if [ -n "\${CGROOT:-}" ]; then
+          find "$CGROOT" -path '*krutrok-render-*' -name cgroup.procs -delete 2>/dev/null
+          find "$CGROOT" -name cgroup.events -exec sh -c 'echo "populated 0" >"$1"' _ {} \\; 2>/dev/null
+        fi
         shift 2 ;;
+  show) echo "\${STUB_UNIT_STATE:-active}"; exit 0 ;;
   *) echo "systemctl stub: $*" >&2; exit 2 ;;
 esac
 for u; do
@@ -794,12 +801,12 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       GPU_MIN_LEFT: "60", GPU_JOB_MAX_MIB: "8192", GPU_FOREIGN_MAX_MIB: "256", GPU_IDLE_MAX_MIB: "2048",
       GPU_WINDOW_MAX_MIN: "60", GPU_WINDOWS_PER_DAY: "3", GPU_HOURS: "0-24", BOOT_ID: join(T, "boot_id"),
       GPU_WINDOW_UID: String(process.getuid?.() ?? 0), GPU_LEASE_DIR: join(T, "gpu/lease"), GPU_LEASE_EXTRA_GIB: "8", GPU_GATE_ROOT: join(T, "gate"),
-      GPU_GATEWAY_HEALTH: "http://127.0.0.1:9/healthz", ...extra,
+      GPU_GATEWAY_HEALTH: "http://127.0.0.1:9/healthz", GPU_LOCK_FILE: join(T, "gpu/lock/gpu.flock"), ...extra,
     });
     // What the running gateway reports on /healthz (the guard reads this file instead in tests).
     const fileId = (p: string) => { const st = statSync(p, { bigint: true }); return `${st.dev}:${st.ino}`; };
     const writeHealth = (over: Record<string, unknown> = {}) => writeFileSync(join(T, "gpu/health.json"), JSON.stringify({
-      ok: true, gpuLease: { flock: 2, dirId: fileId(join(T, "gpu/lease")), flockId: fileId(join(T, "gpu/lease/gpu.flock")), writable: true, ...over },
+      ok: true, gpuLease: { flock: 3, dirId: fileId(join(T, "gpu/lease")), flockId: fileId(join(T, "gpu/lock/gpu.flock")), writable: true, ...over },
     }));
     const openWindow = (minutes = 30) => {
       mkdirSync(join(T, "run"), { recursive: true, mode: 0o755 });
@@ -817,13 +824,13 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       writeFileSync(join(d, "cgroup"), `0::${cgroup}\n`);
     };
     beforeEach(() => {
-      for (const d of ["gpu/proc", `gpu/sys/bus/pci/devices/${PDEV}`, "gpu/cg", "gpu/lease"]) mkdirSync(join(T, d), { recursive: true });
-      writeFileSync(join(T, "gpu/lease/gpu.flock"), ""); // the kernel lock file install creates
+      for (const d of ["gpu/proc", `gpu/sys/bus/pci/devices/${PDEV}`, "gpu/cg", "gpu/lease", "gpu/lock"]) mkdirSync(join(T, d), { recursive: true });
+      writeFileSync(join(T, "gpu/lock/gpu.flock"), ""); // the kernel lock file install creates
       writeHealth();
       driverUsed(90);
       writeFileSync(join(T, `gpu/sys/bus/pci/devices/${PDEV}/mem_info_vram_used`), "0");
       writeFileSync(join(T, "boot_id"), `${BOOT}\n`);
-      Object.assign(env, { PROC: join(T, "gpu/proc"), SYS: join(T, "gpu/sys"), CGROOT: join(T, "gpu/cg"), POLL_MS: "50", GATEWAY_HEALTH_FILE: join(T, "gpu/health.json"), IMMUTABLE_CHECK: "off" });
+      Object.assign(env, { PROC: join(T, "gpu/proc"), SYS: join(T, "gpu/sys"), CGROOT: join(T, "gpu/cg"), POLL_MS: "50", GATEWAY_HEALTH_FILE: join(T, "gpu/health.json"), IMMUTABLE_CHECK: "off", LOCK_FILE: join(T, "gpu/lock/gpu.flock") });
       gpuConf();
     });
     const gpuProps = (u: string[]) => u.filter((p) => p === `BindPaths=${NODE}` || p.startsWith("DeviceAllow=") || p.startsWith("SupplementaryGroups="));
@@ -848,9 +855,9 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       // Each GPU step starts with the GPU gate, inside its own unit, which then runs the step.
       const s1 = all.find((u) => u[0].endsWith("-s1"))!;
       expect(sh(`krutrok-render log ${id}`)).toContain("=== step 1 exited with 0 ==="); // the gate (stub-run) passed and ran the step
-      expect(s1).toEqual(expect.arrayContaining([`BindReadOnlyPaths=${join(T, "gpu/lease")}/gpu.flock:${join(T, "gate")}/gpu.flock`, `BindReadOnlyPaths=${join(T, "run")}:${join(T, "gate")}/window`]));
+      expect(s1).toEqual(expect.arrayContaining([`BindReadOnlyPaths=${join(T, "gpu/lock")}/gpu.flock:${join(T, "gate")}/gpu.flock`, `BindReadOnlyPaths=${join(T, "run")}:${join(T, "gate")}/window`]));
       expect(s1.find((p) => p.startsWith("Environment=KRUTROK_GPU_GUARD_LOCK="))).toMatch(/\/gpu-stop\.lock$/);
-      expect(s1).toContain(`Environment=KRUTROK_GPU_FLOCK_ID=${fileId(join(T, "gpu/lease/gpu.flock"))}`);
+      expect(s1).toContain(`Environment=KRUTROK_GPU_FLOCK_ID=${fileId(join(T, "gpu/lock/gpu.flock"))}`);
       for (const u of all.filter((x) => !x[0].endsWith("-s1"))) expect(u.join(" "), u[0]).not.toContain("KRUTROK_GPU_GUARD_LOCK");
       // The GPU unit keeps the whole sandbox.
       for (const p of ["PrivateDevices=yes", "DevicePolicy=closed", "PrivateNetwork=yes", "IPAddressDeny=any", "NoNewPrivileges=yes"]) {
@@ -947,7 +954,7 @@ exec "$(dirname "$0")/m5-job.real" "$@"
 
     it("gives no GPU while a lease holder has the kernel lock, and keeps its own share until the job's units are gone", async () => {
       openWindow();
-      const lk = join(T, "gpu/lease/gpu.flock");
+      const lk = join(T, "gpu/lock/gpu.flock");
       const holder = spawn("flock", ["-x", lk, "-c", "echo held; exec cat >/dev/null"], { stdio: ["pipe", "pipe", "ignore"] });
       await new Promise<void>((ok) => holder.stdout!.once("data", () => ok()));
       const a = spec({ commit: head(), gpu: "require", steps: [{ argv: ["sh", "-c", "true"] }] });
@@ -961,7 +968,8 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       expect(spawnSync("flock", ["-x", "-n", lk, "true"]).status).toBe(1); // dispatcher, guard and step hold it
       sh("krutrok-render cancel " + b);
       expect(await done).toBe(0);
-      expect(spawnSync("flock", ["-x", "-n", lk, "true"]).status).toBe(0); // all shares gone with the job
+      // All shares go with the job: the fence unit's within its next poll once the slice is empty.
+      expect(spawnSync("flock", ["-x", "-w", "5", lk, "true"]).status).toBe(0);
     }, 30_000);
 
     it("stops a GPU job when its window is closed and another one opened before the next poll", async () => {
@@ -1007,7 +1015,7 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       expect(m5jobCalls()).toContain("lease-enqueue krrender --mem 13");
       const probe = units().find((u) => /^krutrok-render-gpuprobe-\d+-s1$/.test(u[0]));
       expect(gpuProps(probe!)).toEqual([`BindPaths=${NODE}`, `DeviceAllow=${NODE} rw`, "SupplementaryGroups=render"]);
-      expect(readdirSync(join(T, "gpu/lease"))).toEqual(["gpu.flock"]); // the guard writes nothing there
+      expect(readdirSync(join(T, "gpu/lease"))).toEqual([]); // the guard writes nothing there
       // Without a window the probe is inconclusive, never a pass.
       rmSync(join(T, "run/gpu-window"));
       writeFileSync(join(T, "state/gpu-probe.request"), "");
@@ -1029,7 +1037,7 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       expect(status(id)).toMatchObject({ state: "failed", detail: "stopped: the art session window was closed" });
       expect(units().map((u) => u[0])).not.toContain(`krutrok-render-${id}-s2`);
       expect(sh(`krutrok-render log ${id}`)).not.toContain("SECOND-STEP");
-      expect(readdirSync(join(T, "gpu/lease"))).toEqual(["gpu.flock"]);
+      expect(readdirSync(join(T, "gpu/lease"))).toEqual([]);
     }, 30_000);
 
     it("refuses an unknown gpu value", () => {
@@ -1077,6 +1085,7 @@ kill -TERM $g 2>/dev/null; wait $g`, "guard", ...args], {
         client(pid, JOB_CG, id, gttKib);
         mkdirSync(join(T, "gpu/cg", JOB_CG), { recursive: true });
         writeFileSync(join(T, "gpu/cg", JOB_CG, "cgroup.procs"), `${pid}\n`);
+        writeFileSync(join(T, "gpu/cg/m5jobs.slice/m5jobs-krrender.slice/cgroup.events"), "populated 1\nfrozen 0\n");
       };
       const stopFile = () => join(T, "gpu-stop");
       const until = () => String(Math.floor(Date.now() / 1000) + 600);
@@ -1169,7 +1178,7 @@ kill -TERM $g 2>/dev/null; wait $g`, "guard", ...args], {
         expect(existsSync(stopFile() + ".ready")).toBe(true);
         expect(readFileSync(stopFile(), "utf8")).toBe("stopped: production needs the GPU\n");
         // The guard never writes into the lease directory: only the waiter's ticket is there.
-        expect(readdirSync(join(T, "gpu/lease")).sort()).toEqual(["gpu.flock", "x.json"]);
+        expect(readdirSync(join(T, "gpu/lease")).sort()).toEqual(["x.json"]);
       });
 
       it("does not take a job's own allocation between two reads for production", () => {
@@ -1194,13 +1203,13 @@ kill -TERM $g 2>/dev/null; wait $g`, "guard", ...args], {
         expect(statSync(stopFile() + ".lock").mode & 0o777).toBe(0o644);
         expect(spawnSync("flock", ["-s", "-n", stopFile() + ".lock", "true"]).status).toBe(1); // held: alive
         // It names the lock file the gateway confirmed, and holds its own share of that lock.
-        expect(readFileSync(stopFile() + ".ready", "utf8")).toBe(`ready ${fileId(join(T, "gpu/lease/gpu.flock"))}\n`);
-        expect(spawnSync("flock", ["-x", "-n", join(T, "gpu/lease/gpu.flock"), "true"]).status).toBe(1);
+        expect(readFileSync(stopFile() + ".ready", "utf8")).toBe(`ready ${fileId(join(T, "gpu/lock/gpu.flock"))}\n`);
+        expect(spawnSync("flock", ["-x", "-n", join(T, "gpu/lock/gpu.flock"), "true"]).status).toBe(1);
         p.kill("SIGTERM");
         expect(await exited).toBe(0);
         expect(spawnSync("flock", ["-s", "-n", stopFile() + ".lock", "true"]).status).toBe(0); // gone
-        expect(spawnSync("flock", ["-x", "-n", join(T, "gpu/lease/gpu.flock"), "true"]).status).toBe(0);
-        expect(readdirSync(join(T, "gpu/lease"))).toEqual(["gpu.flock"]); // nothing written into the lease directory
+        expect(spawnSync("flock", ["-x", "-n", join(T, "gpu/lock/gpu.flock"), "true"]).status).toBe(0);
+        expect(readdirSync(join(T, "gpu/lease"))).toEqual([]); // nothing written into the lease directory
       }, 20_000);
 
       it("keeps its share of the kernel lock until no process of the job is left, even after it was told to end", async () => {
@@ -1216,16 +1225,74 @@ kill -TERM $g 2>/dev/null; wait $g`, "guard", ...args], {
         p.kill("SIGTERM");
         await new Promise((ok) => setTimeout(ok, 2500)); // longer than DRAIN_S: the slice is still not empty
         expect(p.exitCode).toBe(null);
-        expect(spawnSync("flock", ["-x", "-n", join(T, "gpu/lease/gpu.flock"), "true"]).status).toBe(1); // production still waits
+        expect(spawnSync("flock", ["-x", "-n", join(T, "gpu/lock/gpu.flock"), "true"]).status).toBe(1); // production still waits
         rmSync(join(T, "gpu/cg/m5jobs.slice/m5jobs-krrender.slice/krutrok-render-x-s1.service/cgroup.procs")); // the process is gone
+        await new Promise((ok) => setTimeout(ok, 1500));
+        expect(p.exitCode).toBe(null); // the slice's own events still say populated: no proof yet
+        writeFileSync(join(T, "gpu/cg/m5jobs.slice/m5jobs-krrender.slice/cgroup.events"), "populated 0\nfrozen 0\n");
         expect(await exited).toBe(0);
-        expect(spawnSync("flock", ["-x", "-n", join(T, "gpu/lease/gpu.flock"), "true"]).status).toBe(0);
+        expect(spawnSync("flock", ["-x", "-n", join(T, "gpu/lock/gpu.flock"), "true"]).status).toBe(0);
+      }, 20_000);
+
+      it("fence: keeps a share of the lock outside the dispatcher until the slice is proven empty and the dispatcher is done or gone", async () => {
+        const lk = join(T, "gpu/lock/gpu.flock");
+        const ready = join(T, "fence.ready"), done = join(T, "fence.done");
+        const fence = (state: string) => {
+          const p = spawn("python3", ["-I", join(DIR, "gpu-guard.py"), "fence", ready, done, "krutrok-render-dispatch.service"],
+            { env: { ...env, JOB_SLICE: "/m5jobs.slice/m5jobs-krrender.slice", STUB_UNIT_STATE: state }, stdio: "ignore" });
+          return { p, exited: new Promise<number | null>((ok) => p.on("exit", ok)) };
+        };
+        const waitReady = async () => {
+          const t0 = Date.now();
+          while (!existsSync(ready)) {
+            if (Date.now() - t0 > 10_000) throw new Error("the fence never got ready");
+            await new Promise((ok) => setTimeout(ok, 50));
+          }
+        };
+        const held = () => spawnSync("flock", ["-x", "-n", lk, "true"]).status === 1;
+        jobClient(907, 16, 1024); // the slice is populated
+        const a = fence("active");
+        await waitReady();
+        expect(held()).toBe(true);
+        a.p.kill("SIGTERM"); // ignored: stopping it early would drop the fence
+        writeFileSync(done, "");
+        await new Promise((ok) => setTimeout(ok, 1200));
+        expect(held()).toBe(true); // done, but the slice is still populated
+        writeFileSync(join(T, "gpu/cg/m5jobs.slice/m5jobs-krrender.slice/cgroup.events"), "populated 0\n");
+        expect(await a.exited).toBe(0);
+        expect(held()).toBe(false);
+        // The dispatcher service ended without gpu_end: an empty slice and an inactive unit suffice.
+        rmSync(ready); rmSync(done);
+        const b = fence("inactive");
+        await waitReady();
+        expect(await b.exited).toBe(0);
+        // A lease holder has the lock: no fence.
+        rmSync(ready);
+        const holder = spawn("flock", ["-x", lk, "-c", "echo held; exec cat >/dev/null"], { stdio: ["pipe", "pipe", "ignore"] });
+        await new Promise<void>((ok) => holder.stdout!.once("data", () => ok()));
+        expect(await fence("active").exited).toBe(1);
+        expect(existsSync(ready)).toBe(false);
+        await new Promise<void>((ok) => { holder.once("close", () => ok()); holder.stdin!.end(); });
+      }, 30_000);
+
+      it("needs positive proof that the slice is empty: an unreadable or missing cgroup.events is not", async () => {
+        jobClient(908, 17, 1024);
+        rmSync(join(T, "gpu/cg/m5jobs.slice/m5jobs-krrender.slice/cgroup.events"));
+        const ready = join(T, "fence.ready"), done = join(T, "fence.done");
+        writeFileSync(done, "");
+        const p = spawn("python3", ["-I", join(DIR, "gpu-guard.py"), "fence", ready, done, "krutrok-render-dispatch.service"],
+          { env: { ...env, JOB_SLICE: "/m5jobs.slice/m5jobs-krrender.slice", STUB_UNIT_STATE: "inactive" }, stdio: "ignore" });
+        const exited = new Promise<number | null>((ok) => p.on("exit", ok));
+        await new Promise((ok) => setTimeout(ok, 1500));
+        expect(p.exitCode).toBe(null); // the slice exists but says nothing: keep the fence
+        rmSync(join(T, "gpu/cg/m5jobs.slice"), { recursive: true }); // the slice is gone
+        expect(await exited).toBe(0);
       }, 20_000);
 
       it("trusts only a gateway that reports taking the kernel lock on this very file", () => {
         expect(guard(["free", PDEV]).status).toBe(0);
         for (const [over, why] of [
-          [{ flock: 1 }, /does not take the GPU kernel lock/],
+          [{ flock: 2 }, /does not take the GPU kernel lock/],
           [{ dirId: "1:2" }, /another GPU lease directory/],
           [{ writable: false }, /another GPU lease directory/],
           [{ flockId: null }, /another GPU lock file/],
@@ -1239,7 +1306,7 @@ kill -TERM $g 2>/dev/null; wait $g`, "guard", ...args], {
         expect(guard(["free", PDEV], { GATEWAY_HEALTH_FILE: "", GATEWAY_HEALTH: "" }).stdout).toMatch(/no gateway health endpoint/);
         expect(guard(["free", PDEV], { GATEWAY_HEALTH_FILE: "", GATEWAY_HEALTH: "http://127.0.0.1:1/healthz" }).status).toBe(2); // unreachable
         // A watch whose gateway is gone stops before it is ready.
-        writeHealth({ flock: 1 });
+        writeHealth({ flock: 2 });
         const w = guard(["watch", PDEV, stopFile(), until(), "krutrok-render-x-s*.service"]);
         expect(w.status).toBe(3);
         expect(existsSync(stopFile() + ".ready")).toBe(false);
@@ -1252,9 +1319,9 @@ kill -TERM $g 2>/dev/null; wait $g`, "guard", ...args], {
       }, 20_000);
 
       it("stops the job when the lock file is replaced while it runs", () => {
-        const lk = join(T, "gpu/lease/gpu.flock");
+        const lk = join(T, "gpu/lock/gpu.flock");
         const p = guard(["watch", PDEV, stopFile(), until(), "krutrok-render-x-s*.service"], {},
-          `(sleep 0.5; mv "$LEASE_DIR/gpu.flock" "$LEASE_DIR/old"; : >"$LEASE_DIR/gpu.flock") &`);
+          `(sleep 0.5; mv "$LOCK_FILE" "$LOCK_FILE.old"; : >"$LOCK_FILE") &`);
         expect(p.status).toBe(3);
         expect(readFileSync(stopFile(), "utf8")).toBe("stopped: the GPU lock file changed\n");
         expect(existsSync(lk)).toBe(true);

@@ -118,6 +118,10 @@ GPU_NODE=${GPU_NODE:-/dev/dri/renderD128}
 # while anyone holds or waits for it.
 GPU_LEASE_DIR=${GPU_LEASE_DIR:-/var/lib/gille-inference/gateway/data/gpu-leases}
 GPU_WINDOW=$P/run/krutrok-render/gpu-window
+# The kernel lock shared with the gateway's lease holders (gpu-lease.ts KRUTROK_GPU_LOCK_FILE): a
+# fixed path whose every directory is root-owned, so nobody but root can move it.
+GPU_LOCK_DIR=$P/var/lib/krutrok-render-gpu
+GPU_LOCK_FILE=$GPU_LOCK_DIR/gpu.flock
 GPU_JOB_MAX=${GPU_JOB_MAX:-300}                  # seconds a GPU job may run
 GPU_MIN_LEFT=${GPU_MIN_LEFT:-60}                 # a job starts on the GPU only with this much window left
 GPU_JOB_MAX_MIB=${GPU_JOB_MAX_MIB:-8192}         # GPU memory one job may hold (gpu-guard.py kills above)
@@ -259,16 +263,16 @@ gateway_lease_check() {  # the running gateway's own report on its GPU lease (GE
 import json, os, sys
 h = json.loads(sys.argv[1]).get("gpuLease") or {}
 st = os.stat(sys.argv[2])
-lk = os.lstat(sys.argv[2] + "/gpu.flock")
-if h.get("flock") != 2:
-    sys.exit("the running gateway predates the GPU kernel lock (INFER-633); deploy it first")
+lk = os.lstat(sys.argv[3])
+if h.get("flock") != 3:
+    sys.exit("the running gateway predates this GPU kernel lock (INFER-633); deploy it first")
 if h.get("dirId") != f"{st.st_dev}:{st.st_ino}":
     sys.exit("GPU_LEASE_DIR is not the lease directory the running gateway uses (HOMESERVER_GPU_LEASE_DIR)")
 if h.get("writable") is not True:
     sys.exit("the running gateway cannot list, create and remove entries in its GPU lease directory")
 if h.get("flockId") != f"{lk.st_dev}:{lk.st_ino}":
-    sys.exit("the running gateway sees another gpu.flock in its GPU lease directory")
-' "$body" "$GPU_LEASE_DIR" || die "the gateway's GPU lease does not match (see above)"
+    sys.exit("the running gateway does not see " + sys.argv[3] + " (its sandbox must be able to read it)")
+' "$body" "$GPU_LEASE_DIR" "$GPU_LOCK_FILE" || die "the gateway's GPU lease does not match (see above)"
 }
 
 check_gpu() {  # sets GPU_PDEV; only the configured render node of one AMD GPU, opened by group render
@@ -307,26 +311,38 @@ check_gpu() {  # sets GPU_PDEV; only the configured render node of one AMD GPU, 
     || die "GPU_LEASE_DIR ($GPU_LEASE_DIR) must be an existing directory below /var/lib, without symlinks"
   [[ $GPU_GATEWAY_HEALTH =~ ^http://[0-9.]+:[0-9]{1,5}/healthz$ ]] \
     || die "GPU_GATEWAY_HEALTH must be the gateway's http://ADDRESS:PORT/healthz (its tailnet listener)"
-  # The kernel lock shared by GPU steps (LOCK_SH, gpu-gate.py), the guard and dispatcher (LOCK_SH)
-  # and lease holders (LOCK_EX, gpu-lease.ts, which never create it). Owned like the lease
-  # directory, mode 0644 (read-only is enough for flock), and immutable (chattr +i) so its inode
-  # cannot be renamed, replaced or removed while a render step holds it; the guard checks the flag.
-  local lk=$GPU_LEASE_DIR/gpu.flock
+  # The kernel lock shared by GPU steps (LOCK_SH, gpu-gate.py), the guard and its fence (LOCK_SH)
+  # and lease holders (LOCK_EX, gpu-lease.ts, which never create it). Root-owned all the way up
+  # (no one else can rename its directories), mode 0644 (read-only is enough for flock), and
+  # immutable (chattr +i) so even root must lift the flag to replace it; the guard checks the flag.
+  local lk=$GPU_LOCK_FILE d
+  install -d -o root -g root -m 0755 "$GPU_LOCK_DIR" || die "cannot create $GPU_LOCK_DIR"
+  python3 -I -c '
+import os, stat, sys
+d = sys.argv[1]
+while True:
+    st = os.lstat(d)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+        sys.exit(f"every directory above the GPU lock file must be root-owned and writable by root only ({d})")
+    if d == "/":
+        break
+    d = os.path.dirname(d)
+' "$GPU_LOCK_DIR" || die "the GPU lock file's directories are not safe (see above)"
   if [ ! -e "$lk" ] && [ ! -L "$lk" ]; then
     ( umask 022; : >"$lk" ) || die "cannot create $lk"
   fi
   [ -f "$lk" ] && [ ! -L "$lk" ] || die "$lk must be a plain file"
   if [[ ! $(lsattr -d -- "$lk" 2>/dev/null) =~ ^[^\ ]*i ]]; then
-    chown --reference="$GPU_LEASE_DIR" -- "$lk" && chmod 0644 -- "$lk" && chattr +i -- "$lk" \
-      || die "cannot make $lk immutable (the lease directory's file system must support chattr +i)"
+    chown root:root -- "$lk" && chmod 0644 -- "$lk" && chattr +i -- "$lk" \
+      || die "cannot make $lk immutable (its file system must support chattr +i)"
   fi
-  [[ $(lsattr -d -- "$lk" 2>/dev/null) =~ ^[^\ ]*i ]] && [ "$(stat -c %a "$lk")" = 644 ] \
-    || die "$lk must be an immutable plain file with mode 644 (sudo chattr -i it, then rerun)"
+  [[ $(lsattr -d -- "$lk" 2>/dev/null) =~ ^[^\ ]*i ]] && [ "$(stat -c '%u %a' "$lk")" = "0 644" ] \
+    || die "$lk must be an immutable root-owned plain file with mode 644 (sudo chattr -i it, then rerun)"
   gateway_lease_check
   compgen -G "/usr/share/vulkan/icd.d/radeon_icd*.json" >/dev/null || die "the RADV Vulkan driver is missing (sudo apt install mesa-vulkan-drivers)"
   # The guard must be able to read the GPU's state, or it would stop every GPU job.
   local rc=0
-  JOB_SLICE=/m5jobs.slice/$SLICE LEASE_DIR=$GPU_LEASE_DIR GATEWAY_HEALTH=$GPU_GATEWAY_HEALTH /usr/bin/python3 -I "$HERE/gpu-guard.py" free "$GPU_PDEV" || rc=$?
+  JOB_SLICE=/m5jobs.slice/$SLICE LEASE_DIR=$GPU_LEASE_DIR LOCK_FILE=$GPU_LOCK_FILE GATEWAY_HEALTH=$GPU_GATEWAY_HEALTH /usr/bin/python3 -I "$HERE/gpu-guard.py" free "$GPU_PDEV" || rc=$?
   [ "$rc" -le 1 ] || die "gpu-guard.py cannot read the GPU's state"
 }
 
@@ -460,6 +476,7 @@ GPU_NODE=$GPU_NODE
 GPU_PDEV=$GPU_PDEV
 GPU_LEASE_DIR=$GPU_LEASE_DIR
 GPU_GATEWAY_HEALTH=$GPU_GATEWAY_HEALTH
+GPU_LOCK_FILE=$GPU_LOCK_FILE
 GPU_LEASE_EXTRA_GIB=$(gpu_extra_gib)
 GPU_JOB_CGROUP=/m5jobs.slice/$SLICE
 GPU_WINDOW=$GPU_WINDOW

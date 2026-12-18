@@ -449,21 +449,28 @@ window that admitted the job is still the open one, the guard has not stopped th
 bound lock file is the one the gateway reported (device:inode, handed over by the guard).
 
 Every lease holder takes the lock on its own open descriptor (the `flock` helper only locks it and
-exits), so the lock lives exactly as long as the holder process. Only the installer creates the
-file, and makes it immutable (`chattr +i`): nobody but root can rename, replace or remove it, so a
-running step and a new lease holder always lock the same inode (the guard refuses a lock file
-without the flag). The dispatcher and the guard each hold their own shared lock too, given up only
-once the job slice holds no process, so a step that drops its own lock cannot let a holder in
-early, even if one of the two dies. The gateway's `/healthz` reports `gpuLease: {flock: 2, dirId, flockId, writable}`; the
+exits), so the lock lives exactly as long as the holder process. The file is
+`/var/lib/krutrok-render-gpu/gpu.flock`: only the installer creates it, root-owned in a directory
+whose every parent is root-owned and writable by root only, and immutable (`chattr +i`). Nobody
+but root can rename, replace or remove it or its path, so a running step and a new lease holder
+always lock the same inode (the guard refuses a lock file without the flag). Lease holders never
+create it. The guard and a separate fence hold their own shared locks too, given up only once the
+job slice is proven empty (its `cgroup.events` reads `populated 0`, or the slice is gone; an
+unreadable state keeps the lock). The fence (`krutrok-render-<id>-fence`) is its own transient
+unit, outside the dispatcher's cgroup: it stays until the slice is empty and the dispatcher is done
+with the GPU or its service has ended, so a step that drops its own lock cannot let a holder in
+early even if the dispatcher service and the guard die together. The gateway's `/healthz` reports `gpuLease: {flock: 2, dirId, flockId, writable}`; the
 dispatcher's `free` check (each job) and the guard (at start and every 2 s) refuse the GPU unless
 the running gateway confirms this contract for this very directory and lock file, so a rolled-back
 or reconfigured gateway means CPU only for new jobs.
 
 **Before rolling the gateway back to a build without the lock, or changing its lease directory**
-(a host change of its own): `sudo krutrok-render gpu-window close`, then wait until no job of the
-render runner is `running` (or `systemctl stop krutrok-render-dispatch.service`), and only then
-deploy. An older gateway does not take the lock, so a GPU step already running could overlap its
-first lease until the guard's next check.
+(a host change of its own): `sudo krutrok-render gpu-window close`, then
+`sudo systemctl stop krutrok-render-dispatch.path krutrok-render-dispatch.service`, and deploy
+only once `systemctl list-units --all 'krutrok-render-*-fence.service'` lists nothing running:
+a fence ends only after the job slice is proven empty, GPU probes included. An older gateway does
+not take the lock, so a GPU step still running could overlap its first lease. Start the path unit
+again afterwards.
 
 **The GPU guard** makes production wait as little as possible and enforces the window and the
 memory budget. `gpu-guard.py watch` (root, outside the sandbox) repeats the checks above with its
@@ -515,8 +522,8 @@ guard stops the running GPU job.
    gateway's tailnet address>:8080/healthz`. The lease directory must be an explicit directory
    below `/var/lib` without symlinks (the dispatcher's sandbox sees it as the host does). Install
    and verify ask the running gateway (`GET /healthz`, field `gpuLease`) and refuse unless it takes
-   the kernel lock (`flock: 2`), reports the same `gpu.flock` (install creates it, mode 0644), its
-   lease directory is the same directory (device and inode, no
+   the kernel lock (`flock: 3`), reports the same `/var/lib/krutrok-render-gpu/gpu.flock` (install
+   creates it: root-owned, 0644, immutable), its lease directory is the same directory (device and inode, no
    path is reported) and it can list, create and remove entries there in its own sandbox. Every
    other lease client (`gpu run`, maintenance windows) must run code from this release too.
    Prerequisites: `mesa-vulkan-drivers` (RADV), the render node owned by group `render`.

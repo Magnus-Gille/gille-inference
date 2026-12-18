@@ -7,7 +7,7 @@ only the 512 MiB VRAM carve-out), so this guard supplies the two checks the disp
 
   gpu-guard.py free   PDEV
       exit 0 when the GPU is free for a krutrok job: the running gateway reports (GATEWAY_HEALTH)
-      that it takes the kernel lock on LEASE_DIR/gpu.flock, this very directory and file; nobody
+      that it takes the kernel lock on LOCK_FILE, this very file, and uses LEASE_DIR; nobody
       holds or waits for the gateway's
       durable GPU lease (LEASE_DIR: no `.holder` and no ticket, stale ones included), no DRM client
       outside the krutrok job slice holds more than FOREIGN_MAX_MIB of GPU memory in all, and the
@@ -22,7 +22,12 @@ only the 512 MiB VRAM carve-out), so this guard supplies the two checks the disp
       without waiting, and only then writes STOPFILE.ready ("ready DEV:INO", the lock file's
       identity, which each step's gate checks): the dispatcher starts no GPU unit before that. Its
       share of the kernel lock is released only once the job slice holds no process, however long
-      that takes, so a step that drops its own lock cannot let a lease holder in early. Then it polls every POLL_MS until the dispatcher
+      that takes (proven by the slice's cgroup.events), so a step that drops its own lock cannot
+      let a lease holder in early.
+
+  gpu-guard.py fence  READY DONE UNIT
+      a share of the kernel lock in its own transient unit, outside the dispatcher's cgroup: held
+      until the job slice is proven empty and DONE exists or UNIT (the dispatcher) has ended. Then it polls every POLL_MS until the dispatcher
       sends SIGTERM. The job is stopped (STOPFILE written with the reason, then `systemctl kill
       --signal=SIGKILL KILLPATTERN` until the job slice is empty, at most DRAIN_S seconds) when
         - the job's clients hold more than JOB_MAX_MIB of GPU memory,
@@ -35,7 +40,7 @@ only the 512 MiB VRAM carve-out), so this guard supplies the two checks the disp
         - anything needed for these checks cannot be read (fail closed).
 
       Exclusion with the lease's holders does not depend on this guard: each GPU step holds
-      flock(LOCK_SH) on the lease directory's gpu.flock for its whole life (gpu-gate.py), and a
+      flock(LOCK_SH) on LOCK_FILE for its whole life (gpu-gate.py), and a
       lease holder takes LOCK_EX on it before its job runs (gpu-lease.ts). The kernel drops a lock
       when its holder exits, however it dies or stalls. The guard only makes production wait less.
 
@@ -46,6 +51,7 @@ Settings come from the environment (the dispatcher passes them from render.conf)
   IDLE_MAX_MIB     the driver counters' ceiling for a free GPU (default 2048)
   POLL_MS          watch interval (default 250); a full scan of every process runs every 2 s
   LEASE_DIR        the gateway's durable GPU lease directory (gpu-lease.ts); required
+  LOCK_FILE        the kernel lock file (/var/lib/krutrok-render-gpu/gpu.flock); required
   GATEWAY_HEALTH   the gateway's http://ADDRESS:PORT/healthz; required (GATEWAY_HEALTH_FILE: test hook)
   IMMUTABLE_CHECK  test hook: "off" skips the check that gpu.flock is immutable (tmpfs has no flag)
   DRAIN_S          how long to kill the job's step units after a stop (default 15)
@@ -178,13 +184,30 @@ def slice_pids(job_slice):
     if not os.path.isdir(root):
         return []
     pids = []
-    for d, _, files in os.walk(root):
+
+    def unreadable(e):
+        if not isinstance(e, FileNotFoundError):  # a unit's cgroup removed while walking is fine
+            raise Unknown(f"cannot read the job slice ({e.strerror})")
+    for d, _, files in os.walk(root, onerror=unreadable):
         if "cgroup.procs" in files:
             try:
                 pids += read_text(os.path.join(d, "cgroup.procs")).split()
             except FileNotFoundError:
                 continue  # a unit's cgroup removed while walking
     return pids
+
+
+def slice_empty(job_slice):
+    """Positive proof that no process is left in the job slice: its hierarchical cgroup.events says
+    `populated 0`, or the slice is gone. Anything else (unreadable, populated, malformed) is not."""
+    root = CGROOT + job_slice
+    try:
+        events = read_text(root + "/cgroup.events")
+    except FileNotFoundError:
+        return not os.path.lexists(root)  # the slice was removed (stopped); a slice without the file is unknown
+    except OSError:
+        return False
+    return re.search(r"^populated 0$", events, re.M) is not None
 
 
 def job_clients(pdev, job_slice):
@@ -255,6 +278,7 @@ def gateway_lock():
     the lock, was rolled back, uses another directory or another lock file means no GPU job.
     """
     lease_dir = os.environ.get("LEASE_DIR", "")
+    lock = os.environ.get("LOCK_FILE", "")
     url = os.environ.get("GATEWAY_HEALTH", "")
     test_file = os.environ.get("GATEWAY_HEALTH_FILE", "")  # test hook: the /healthz body
     try:
@@ -272,20 +296,22 @@ def gateway_lock():
         raise
     except Exception as e:  # unreachable, refused, not JSON: fail closed
         raise Unknown(f"cannot read the gateway's GPU lease report ({type(e).__name__})") from None
+    if not lock.startswith("/"):
+        raise Unknown("no GPU lock file is configured")
     try:
         d = os.stat(lease_dir)
-        lk = os.lstat(lease_dir + "/gpu.flock")
+        lk = os.lstat(lock)
     except OSError as e:
         raise Unknown(f"cannot read the GPU lease ({e.strerror})") from None
-    if h.get("flock") != 2:
+    if h.get("flock") != 3:
         raise Unknown("the running gateway does not take the GPU kernel lock")
     if h.get("dirId") != f"{d.st_dev}:{d.st_ino}" or h.get("writable") is not True:
         raise Unknown("the running gateway uses another GPU lease directory")
     flock_id = f"{lk.st_dev}:{lk.st_ino}"
-    if h.get("flockId") != flock_id or not os.path.isfile(lease_dir + "/gpu.flock") or os.path.islink(lease_dir + "/gpu.flock"):
+    if h.get("flockId") != flock_id or not os.path.isfile(lock) or os.path.islink(lock):
         raise Unknown("the running gateway uses another GPU lock file")
     try:
-        fd = os.open(lease_dir + "/gpu.flock", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as e:
         raise Unknown(f"cannot read the GPU lock file ({e.strerror})") from None
     try:
@@ -357,7 +383,7 @@ def drain(pdev, job_slice, pattern, seconds):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         try:
-            if not slice_pids(job_slice) and not job_clients(pdev, job_slice):
+            if slice_empty(job_slice) and not job_clients(pdev, job_slice):
                 return True
         except Unknown:
             pass
@@ -393,7 +419,7 @@ def watch(pdev, job_slice, stopfile, until, pattern):
             # Our own share of the kernel lock, held until the job's slice is empty: a step that
             # closes or unlocks its inherited descriptor cannot let a lease holder in while any
             # process of the job is alive. Not waiting: a holder has it, production wins.
-            lease_lock = os.open(os.environ["LEASE_DIR"] + "/gpu.flock", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            lease_lock = os.open(os.environ["LOCK_FILE"], os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
             held = os.fstat(lease_lock)
             if f"{held.st_dev}:{held.st_ino}" != flock_id or not immutable(lease_lock):
                 raise Unknown("the GPU lock file changed")
@@ -432,7 +458,7 @@ def watch(pdev, job_slice, stopfile, until, pattern):
                     reason = "stopped: production needs the GPU"
                     break
                 # The lock file the steps and the gateway share must stay the same file.
-                now_lk = os.lstat(os.environ["LEASE_DIR"] + "/gpu.flock")
+                now_lk = os.lstat(os.environ["LOCK_FILE"])
                 if (now_lk.st_dev, now_lk.st_ino) != (held.st_dev, held.st_ino):
                     reason = "stopped: the GPU lock file changed"
                     break
@@ -486,6 +512,39 @@ def watch(pdev, job_slice, stopfile, until, pattern):
         alive.close()
 
 
+def fence(job_slice, ready, done, unit):
+    """A share of the kernel lock outside the dispatcher's failure domain (its own transient unit):
+    taken without waiting, announced in READY, and given up only once the job slice is proven
+    empty and the dispatcher is done with the GPU (DONE written by its gpu_end, or DONE's directory,
+    the job's spool, removed after the job) or its service has
+    ended (UNIT inactive or failed, after its ExecStopPost stopped the job slice). Errors never give
+    it up early. Exit 1 when a lease holder has the lock."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)  # stopping it early would drop the fence
+    try:
+        lock = os.open(os.environ.get("LOCK_FILE", ""), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError:
+        return 1
+    with open(ready + ".tmp", "w") as f:
+        f.write("fence\n")
+    os.replace(ready + ".tmp", ready)
+    while True:
+        try:
+            if slice_empty(job_slice):
+                # DONE, or the job's spool (where DONE lives) already cleaned up after the job.
+                if os.path.exists(done) or not os.path.isdir(os.path.dirname(done)):
+                    break
+                r = subprocess.run([SYSTEMCTL, "show", "-p", "ActiveState", "--value", unit],
+                                   capture_output=True, text=True, timeout=20, check=False)
+                if r.returncode == 0 and r.stdout.strip() in ("inactive", "failed"):
+                    break
+        except Exception:
+            pass
+        time.sleep(0.5)
+    os.close(lock)
+    return 0
+
+
 def main(argv):
     job_slice = os.environ.get("JOB_SLICE", "")
     if job_slice and not SLICE_RE.fullmatch(job_slice):
@@ -495,6 +554,9 @@ def main(argv):
     if (len(argv) == 6 and argv[1] == "watch" and PDEV_RE.fullmatch(argv[2]) and job_slice
             and re.fullmatch(r"[0-9]{1,12}", argv[4]) and KILL_RE.fullmatch(argv[5])):
         return watch(argv[2], job_slice, argv[3], int(argv[4]), argv[5])
+    if (len(argv) == 5 and argv[1] == "fence" and job_slice and argv[2].startswith("/")
+            and argv[3].startswith("/") and re.fullmatch(r"[A-Za-z0-9_.@-]+\.service", argv[4])):
+        return fence(job_slice, argv[2], argv[3], argv[4])
     print(__doc__, file=sys.stderr)
     return 2
 
