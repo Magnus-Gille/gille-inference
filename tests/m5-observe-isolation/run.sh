@@ -57,6 +57,9 @@ print("snapshot ok:", len(s["processes"]), "processes,", len(s["listeners"]), "l
       len(owned), "mapped to another account's process; sessions", len(s["sessions"]))
 PY
 
+# The collector's own runs must not trip the profile (a denial would mean a lost reading or log noise).
+denials=$(journalctl -k --no-pager -o cat -g 'apparmor="DENIED".*profile="m5-observe-collector"' || true)
+[[ -z $denials ]] || { echo "the confined collector was denied something:" >&2; echo "$denials" >&2; exit 1; }
 echo "== hostile collector against a process of the notifier account"
 install -o root -g root -m 0755 "$repo/tests/m5-observe-isolation/attack.py" /usr/local/libexec/m5-observe/ci-attack.py
 systemd-run --quiet --unit="$target_unit" --uid=m5-notify --gid=m5-notify -E "M5_CI_MARK=$marker" \
