@@ -322,7 +322,9 @@ else
   echo "no project permission allowlist: every edit and non-read-only command prompts"
 fi
 # Also run by the unit before EVERY start (check-egress.sh), so a reboot or restart never runs
-# the server once the host policy has drifted.
+# the server once the host policy has drifted. It runs both in the host view (add, guard) and,
+# via "+" ExecStartPre, in the unit's mount namespace (systemd 259 keeps it there), so it accepts
+# the unit's own bind mount and nothing else.
 sudo tee "$ETC/check-policy.sh" >/dev/null <<'POLICY'
 #!/bin/sh
 # Host-wide Claude Code policy (harden.sh, INFER-540) must hold before the project unit starts.
@@ -332,8 +334,18 @@ RC=/etc/claude-op/rc-settings.json
 fail() { echo "policy check: $*" >&2; exit 1; }
 test -f "$MS" && test ! -L "$MS" || fail "$MS missing or a symlink"
 d=/etc/claude-code/managed-settings.d
+pe=$(dirname "$0")  # invoked by absolute path; symlinks on it are refused below, not followed
+pd=$pe/managed-settings.d
 if test -e "$d" || test -L "$d"; then
-  test -d "$d" && test ! -L "$d" && test -z "$(ls -A "$d")" || fail "$d has drop-ins or is not a plain directory"
+  test -d "$d" && test ! -L "$d" || fail "$d is not a plain directory"
+  # systemd runs "+" ExecStartPre in the unit's mount namespace, where the project's own reviewed
+  # allowlist is bind-mounted over $d. Only that exact mount (same device and inode as $pd, whose
+  # file and digest are verified below) may be non-empty; any drop-in on the host itself fails.
+  if test -n "$(ls -A "$d")"; then
+    test -e "$pe/permissions.sha256" && test -d "$pd" && test ! -L "$pd" \
+      && test "$(stat -c '%d:%i' "$d")" = "$(stat -c '%d:%i' "$pd")" \
+      || fail "$d has drop-ins or is not a plain directory"
+  fi
   test "$(stat -c '%u %g' "$d")" = "0 0" && test $(( 0$(stat -c '%a' "$d") & 022 )) = 0 \
     || fail "$d is not root-owned or is group- or other-writable"
 fi
@@ -363,8 +375,6 @@ sys.exit(0 if ok else 1)
 PY
 # INFER-621: the project's own allowlist, bind-mounted over managed-settings.d in its unit only.
 # Exactly the file and digest add installed, root-owned, and only allow/ask/deny rule lists.
-pe=$(dirname "$0")  # invoked by absolute path; symlinks on it are refused below, not followed
-pd=$pe/managed-settings.d
 if test -e "$pe/permissions.sha256"; then
   test -d "$pd" && test ! -L "$pd" && test "$(ls -A "$pd")" = 50-project.json \
     || fail "$pd must hold exactly 50-project.json"

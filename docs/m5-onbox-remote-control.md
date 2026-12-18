@@ -91,7 +91,10 @@ bypass mode: `defaultMode` stays `default` and both modes stay disabled.
   `origin` actually uses (every push URL must be a GitHub ssh URL of that one repository; no
   `insteadOf` rewrites; URLs are never printed): the owner's acceptance that sessions
   can push there without a prompt, `main` included unless a ruleset protects it.
-- `check-policy.sh` (before every start, outside the unit's namespace) additionally requires: the
+- `check-policy.sh` runs in the host view (`add`, guard) and before every start via `+`
+  `ExecStartPre`, which systemd 259 still runs in the unit's mount namespace. The host
+  `managed-settings.d` must be empty; the only non-empty view it accepts is the unit's own bind
+  mount (same device and inode as the installed project directory). It additionally requires: the
   exact digest `add` recorded, root ownership (also of `/etc/claude-op/projects` and the project
   directory), no symlinks, exactly one file, and a drop-in that holds
   only `permissions.allow/ask/deny` lists of `Bash(...)`, `Edit(...)` or `Read(...)` rules. It refuses
