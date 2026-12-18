@@ -176,6 +176,22 @@ checks, run `keys preflight`, and only then commit. If either transport reaches 
 or fails, abort the staged plan and restore the prior selector before investigating. Issue #98's
 retired-key `401` proof remains required after commit.
 
+The guided form of exactly this sequence (INFER-602) runs from the owner's Mac:
+
+```bash
+m5 --profile codex --m5-host m5 --auth-helper "$HOME/.local/bin/m5-auth" rotate-owner
+```
+
+It reads the current Keychain item and refuses to start unless that credential is accepted on
+both the profile's public base and the tailnet `:8080` path. It then stages an explicit
+`owner/admin` replacement of `gateway-owner` through the reviewed `LIVE_KEY_COMMAND` path
+(`--overlap`, default 3600 s), probes the replacement on both paths, runs `keys preflight`,
+updates the Keychain item with `security add-generic-password -U` (stdin only; macOS may ask the
+owner to allow access), runs `m5-auth --check` and `m5-auth --check --tailnet`, commits, and
+requires `401` for the retired credential on both paths. Any failure before commit aborts the
+plan and, once Keychain has changed, restores the prior value. Output is a sanitized JSON summary
+(aliases, plan id, new expiry, statuses); neither credential is printed, logged, or placed in argv.
+
 ## Provisioning a new owner-agent profile (issue #184)
 
 A missing named profile (for example the `codex` credential in issue #242) is repaired through
