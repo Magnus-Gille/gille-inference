@@ -5,7 +5,9 @@ After=systemd-journald.service systemd-logind.service apparmor.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 -I /usr/local/libexec/m5-observe/collect.py
+# stdin is reopened inside the unit's namespace: the /dev/null systemd hands over belongs to the
+# host's /dev, which the AppArmor profile cannot name (it would log a denial on every run).
+ExecStart=/bin/sh -c 'exec /usr/bin/python3 -I /usr/local/libexec/m5-observe/collect.py </dev/null'
 # CAP_SYS_PTRACE alone would also let it read other processes' memory, such as the notifier's
 # Ratatoskr key. The AppArmor profile (no leading "-": the unit refuses to start without it) keeps
 # only PTRACE_MODE_READ (fd links, fdinfo, exe) and denies memory, environment and other mount
