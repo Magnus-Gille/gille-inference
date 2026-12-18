@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
-import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -157,6 +157,7 @@ let attestationDir = "";
 let keyDir = "";
 const SIDECAR_KEY = "e".repeat(64);
 let lastEvalAuth: string | undefined;
+let evalHold: ((res: ServerResponse) => void) | null = null;
 const DEFAULTS = { rpm: 1000, tpm: 1_000_000, dailyTokenBudget: 0, maxParallel: 4 };
 
 function decisionAnswer(res: ServerResponse): void {
@@ -205,7 +206,9 @@ beforeAll(async () => {
       if (req.url === "/v1/systemone") {
         lastEvalAuth = req.headers.authorization;
         if (req.headers.authorization !== `Bearer ${SIDECAR_KEY}`) { res.writeHead(401); res.end(); return; }
-        evalCalls += 1; decisionAnswer(res); return;
+        evalCalls += 1;
+        if (evalHold !== null) { const hold = evalHold; evalHold = null; hold(res); return; }
+        decisionAnswer(res); return;
       }
       res.writeHead(404); res.end();
     });
@@ -339,9 +342,34 @@ describe("CPU eval lane through the gateway (INFER-597)", () => {
     expect(evalCalls).toBe(0);
   });
 
+  it("leaves out the build headers when the attestation changed while the call ran", async () => {
+    const key = mintKey({ alias: `gen-${randomUUID()}`, tier: "guest", modelAllowList: ["laya"], creditLimit: 100000 }, DEFAULTS);
+    const path = join(attestationDir, "laya.json");
+    const { readFileSync } = await import("node:fs");
+    const original = readFileSync(path, "utf8");
+    evalHold = (res) => {
+      // An upgrade replaced the attestation while this (old) generation was answering.
+      writeFileSync(join(attestationDir, ".tmp"), original.replace("ac6a51fd", "00000000"), { mode: 0o644 });
+      chmodSync(join(attestationDir, ".tmp"), 0o644);
+      renameSync(join(attestationDir, ".tmp"), path);
+      decisionAnswer(res);
+    };
+    try {
+      const res = await decide(key.plaintextKey, "laya");
+      expect(res.status).toBe(200);
+      expect(res.headers.get("x-gille-model")).toBe("laya");
+      expect(res.headers.get("x-gille-model-sha256")).toBeNull();
+      expect(res.headers.get("x-gille-runtime-commit")).toBeNull();
+    } finally {
+      evalHold = null;
+      writeFileSync(join(attestationDir, ".tmp"), original, { mode: 0o644 });
+      chmodSync(join(attestationDir, ".tmp"), 0o644);
+      renameSync(join(attestationDir, ".tmp"), path);
+    }
+  });
+
   it("refuses without dispatch when the sidecar key is missing (fail closed)", async () => {
     const key = mintKey({ alias: `nokey-${randomUUID()}`, tier: "guest", modelAllowList: ["laya"], creditLimit: 100000 }, DEFAULTS);
-    const { renameSync } = await import("node:fs");
     renameSync(join(keyDir, "laya.key"), join(keyDir, "laya.key.off"));
     try {
       const res = await decide(key.plaintextKey, "laya");

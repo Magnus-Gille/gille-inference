@@ -124,7 +124,7 @@ import { configuredDelegateModelIds, isComputeNodeId, orinEnabled, probeOrin, ru
 import { parseMultipart } from "./multipart.js";
 import { AudioUploadAdmission } from "./audio-upload-admission.js";
 import { parseImageRequest, isImageRequestError, IMAGE_MODEL_IDS } from "./image-request.js";
-import { autoExcludedModels, grantOnlyDenied, readAttestation, readRootOwnedFile } from "./grant-only-models.js";
+import { autoExcludedModels, grantOnlyDenied, readAttestation, readRootOwnedFile, type PublishedAttestation } from "./grant-only-models.js";
 import { evalCpuBaseUrl, evalCpuIdentityHeaders, evalCpuMemoryRefusal, readEvalCpuKey } from "./eval-cpu-lane.js";
 import { isSystemOneDecisionModel, parseSystemOneBody, SystemOneRequestError, SystemOneResponseError, systemOneTokenReservation,
   SYSTEMONE_MAX_BODY_BYTES,
@@ -1692,6 +1692,11 @@ const ZERO_RESULT: MeteredResult = { totalTokens: 0, promptTokens: null, complet
  * slots (the lane never takes the serial GPU slot) and follows the main controller's maintenance
  * fence, so an exclusive window or guest maintenance closes it too.
  */
+function readEvalAttestation(cfg: HomeserverConfig, model: string): PublishedAttestation | null {
+  return readAttestation(cfg.modelAttestationDir ?? "", model, Date.now,
+    (dir, file) => readRootOwnedFile(dir, file, cfg.modelAttestationOwnerUid ?? 0));
+}
+
 const evalLaneControllers = new WeakMap<AdmissionController, AdmissionController>();
 function evalLaneController(controller: AdmissionController, cfg: HomeserverConfig): AdmissionController {
   let lane = evalLaneControllers.get(controller);
@@ -1898,6 +1903,7 @@ async function handleSystemOneProxy(
   // no start lease and no eviction credit; a free-memory floor refuses it on a full host instead.
   const evalBaseUrl = evalCpuBaseUrl(cfg.evalCpuModels ?? [], req.model);
   let evalKey: string | null = null;
+  let evalAttestationBefore: PublishedAttestation | null = null;
   if (evalBaseUrl !== null) {
     const read = await (memoryDeps.readMemory ?? readHostMemory)().catch(() => null);
     if (evalCpuMemoryRefusal(read?.ok === true ? read.memory : null, cfg.evalCpuMinAvailableBytes)) {
@@ -1914,12 +1920,15 @@ async function handleSystemOneProxy(
     // Only the gateway may use a sidecar: it presents the per-instance key; without one, refuse.
     evalKey = readEvalCpuKey(cfg.evalCpuKeyDir ?? "", req.model);
     if (evalKey === null) {
-      lctx.status = 503;
+      const envelope = makeError("upstream_unavailable");
+      lctx.status = envelope.status;
       lctx.outcome = "upstream_unavailable";
       lctx.errorClass = "upstream_unavailable";
-      sendError(res, makeError("upstream_unavailable"));
+      sendError(res, envelope);
       return ZERO_RESULT;
     }
+    // The build that will answer: read before dispatch and compared after (see below).
+    evalAttestationBefore = readEvalAttestation(cfg, req.model);
     // The close listener below is registered after this read; a caller that left meanwhile is
     // not dispatched or charged (the GPU path's check covers only active host-memory admission).
     if (res.destroyed && !res.writableEnded) {
@@ -1992,10 +2001,14 @@ async function handleSystemOneProxy(
     const inputTokens = validateSystemOneResponse(payload, req);
     const billableTokens = systemOneBillableTokens(payload, req, inputTokens);
     if (evalBaseUrl !== null) {
-      // INFER-597: name the build that answered, from the root-owned attestation only.
-      const attestation = readAttestation(cfg.modelAttestationDir ?? "", req.model, Date.now,
-        (dir, file) => readRootOwnedFile(dir, file, cfg.modelAttestationOwnerUid ?? 0));
-      for (const [name, value] of Object.entries(evalCpuIdentityHeaders(req.model, attestation))) res.setHeader(name, value);
+      // INFER-597: name the build that answered, from the root-owned attestation only, and only
+      // when the same attestation stood before dispatch and after the answer: an upgrade replaces
+      // it (removed before the restart, rewritten after checks), so a changed or missing one
+      // means the answering generation is not proven and the build headers are left out.
+      const after = readEvalAttestation(cfg, req.model);
+      const stable = after !== null && evalAttestationBefore !== null &&
+        JSON.stringify(after) === JSON.stringify(evalAttestationBefore);
+      for (const [name, value] of Object.entries(evalCpuIdentityHeaders(req.model, stable ? after : null))) res.setHeader(name, value);
     }
     sendJson(res, 200, payload);
     lctx.status = 200;

@@ -4,7 +4,8 @@
 # only routes to a sidecar after HOMESERVER_EVAL_CPU_MODELS names it and the gateway is redeployed.
 #
 #   sudo bash deploy/eval-cpu/install.sh runtime <built llama-server> <sha256> <40-hex commit>
-#   sudo bash deploy/eval-cpu/install.sh add <id> <port 8110-8119> <gguf> <gguf sha256> <runtime commit>
+#   npm run maintenance:run -- --base-url <gateway> -- \
+#     sudo --preserve-env=M5_MAINTENANCE_CHILD_DEADLINE_AT bash deploy/eval-cpu/install.sh add <id> <port 8110-8119> <gguf> <gguf sha256> <runtime commit>
 #   sudo bash deploy/eval-cpu/install.sh remove <id>
 #
 # Every artifact is copied into root-owned /opt/gille-inference/eval-cpu and hashed AFTER the copy.
@@ -48,18 +49,29 @@ runtime)
   src=${2:?built llama-server}; sha=${3:?sha256}; commit=${4:?commit}
   hex64 "$sha" sha256; hex40 "$commit" commit
   [[ ! -e $ROOT/runtime/$commit ]] || die "runtime $commit is already installed (runtimes are never replaced)"
-  if ldd "$src" | grep -E 'libllama|libggml|not found' >/dev/null; then die "llama-server must be self-contained (build-runtime.sh)"; fi
-  "$src" --help 2>&1 | grep -q -- '--api-key-file' || die "this build has no --api-key-file"
-  stage=$(mktemp -d "$ROOT/runtime/.$commit.XXXXXX")
+  # Copy and hash first; nothing caller-supplied is ever executed. Probes run on the verified
+  # root-owned copy, as nobody.
+  stage=$(mktemp -d "$ROOT/runtime/.$commit.XXXXXX"); chmod 0755 "$stage"
   copy_verified "$src" "$stage/llama-server" "$sha" 0755
-  printf '%s\n' "$sha" >"$stage/SHA256"; chmod 0644 "$stage/SHA256"; chmod 0755 "$stage"
+  as_nobody() { runuser -u nobody -- "$@"; }
+  if as_nobody ldd "$stage/llama-server" | grep -E 'libllama|libggml|not found' >/dev/null; then
+    rm -rf "$stage"; die "llama-server must be self-contained (build-runtime.sh)"
+  fi
+  as_nobody "$stage/llama-server" --help 2>&1 | grep -q -- '--api-key-file' || { rm -rf "$stage"; die "this build has no --api-key-file"; }
+  printf '%s\n' "$sha" >"$stage/SHA256"; chmod 0644 "$stage/SHA256"
   mv -T "$stage" "$ROOT/runtime/$commit"
-  echo "runtime $commit installed: $("$ROOT/runtime/$commit/llama-server" --version 2>&1 | head -1)"
+  echo "runtime $commit installed: $(runuser -u nobody -- "$ROOT/runtime/$commit/llama-server" --version 2>&1 | head -1)"
   ;;
 add)
   id=${2:?id}; port=${3:?port}; src=${4:?gguf}; sha=${5:?sha256}; commit=${6:?runtime commit}
   valid_id "$id"; hex64 "$sha" sha256; hex40 "$commit" "runtime commit"
   [[ $port =~ ^811[0-9]$ ]] || die "port must be 8110-8119"
+  # Loading a model is done only inside the gateway's verified exclusive maintenance window
+  # (AGENTS.md, INFER-563): run this as the child of `npm run maintenance:run`, which drains and
+  # fences all inference (GPU and CPU lanes) until this command has exited.
+  deadline=${M5_MAINTENANCE_CHILD_DEADLINE_AT:-}
+  [[ $deadline =~ ^[0-9]{13}$ ]] || die "run add inside the exclusive window: npm run maintenance:run -- ... -- sudo --preserve-env=M5_MAINTENANCE_CHILD_DEADLINE_AT bash $0 add ..."
+  (( deadline - $(date +%s%3N) >= 300000 )) || die "less than 5 minutes left in the maintenance window"
   getent group "$GATEWAY_GROUP" >/dev/null || die "group $GATEWAY_GROUP does not exist"
   file=$(basename -- "$src"); [[ $file =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.gguf$ ]] || die "unexpected GGUF file name"
   rt=$ROOT/runtime/$commit
@@ -73,7 +85,11 @@ add)
   done
   free=$(usable_free_gib); (( free >= MIN_FREE_GIB )) || die "only ${free} GiB usable memory free (< ${MIN_FREE_GIB}); try when the GPU and job queue are quieter"
 
-  copy_verified "$src" "$ROOT/models/$file" "$sha" 0644
+  # Content-addressed: one directory per GGUF hash, so another instance's model with the same file
+  # name can never replace this one's bytes.
+  install -d -o root -g root -m 0755 "$ROOT/models/$sha"
+  model=$ROOT/models/$sha/$file
+  [[ -f $model && $(sha256sum "$model" | cut -d' ' -f1) == "$sha" ]] || copy_verified "$src" "$model" "$sha" 0644
   install -d -o root -g root -m 0755 "$ROOT/instances/$id"
   copy_verified "$rt/llama-server" "$ROOT/instances/$id/llama-server" "$rtsha" 0755
   install -d -o root -g "$GATEWAY_GROUP" -m 0750 "$ETC/keys"
@@ -82,15 +98,21 @@ add)
     chown "root:$GATEWAY_GROUP" "$tmp"; chmod 0640 "$tmp"; mv -f "$tmp" "$ETC/keys/$id.key"
   fi
   cmp -s "$HERE/$UNIT" "/etc/systemd/system/$UNIT" || install -o root -g root -m 0644 "$HERE/$UNIT" "/etc/systemd/system/$UNIT"
-  printf 'MODEL=%s\nPORT=%s\nCTX=8192\nTHREADS=8\n' "$ROOT/models/$file" "$port" >"$ETC/$id.env.tmp"
+  printf 'MODEL=%s\nPORT=%s\nCTX=8192\nTHREADS=8\n' "$model" "$port" >"$ETC/$id.env.tmp"
   chmod 0644 "$ETC/$id.env.tmp"; mv -f "$ETC/$id.env.tmp" "$ETC/$id.env"
   rm -f "$ATT/$id.json"
 
   fail() { # stop and disable the candidate: no failed install keeps running or starts at boot
+    trap - ERR
     journalctl -u "$unit" -n 20 --no-pager >&2 || true
     systemctl disable --now "$unit" >/dev/null 2>&1 || true
+    if systemctl is-active --quiet "$unit" || systemctl is-enabled --quiet "$unit"; then
+      die "$1; and $unit could NOT be stopped/disabled: look at it now"
+    fi
     die "$1; $unit stopped and disabled, no attestation written"
   }
+  set -E
+  trap 'fail "a command failed (line $LINENO)"' ERR
   before=$(oom_kills)
   systemctl daemon-reload
   systemctl restart "$unit"
@@ -106,8 +128,13 @@ add)
   code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST -H 'content-type: application/json' \
     -d '{"model":"'"$id"'","state":"x","questions":{"q":{"type":"noul","instructions":"?"}}}' "http://127.0.0.1:$port/v1/systemone")
   [[ $code == 401 ]] || fail "/v1/systemone without the key answered $code, not 401"
+  body=$(curl -fsS --max-time 60 -X POST -H 'content-type: application/json' -H @<(printf 'authorization: Bearer %s\n' "$(cat "$ETC/keys/$id.key")") \
+    -d '{"model":"'"$id"'","state":"install check","questions":{"q":{"type":"noul","instructions":"Is this a test?"}}}' \
+    "http://127.0.0.1:$port/v1/systemone") || fail "an authenticated decision failed"
+  grep -Eq '"noul"[[:space:]]*:[[:space:]]*(0(\.[0-9]+)?|1(\.0+)?)([eE]-?[0-9]+)?[,}]' <<<"$body" || fail "the authenticated decision returned no noul probability"
   [[ $(oom_kills) == "$before" ]] || fail "an OOM kill happened during start"
   systemctl enable "$unit" >/dev/null
+  trap - ERR
 
   spec=$(cat "/etc/systemd/system/$UNIT" "$ETC/$id.env" | sha256sum | cut -d' ' -f1)
   tmp=$(mktemp "$ATT/.$id.XXXXXX")
