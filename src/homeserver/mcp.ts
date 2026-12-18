@@ -1181,7 +1181,7 @@ export async function runChatCompletion(
       keyId: principal.alias,
       route: "ask",
       ...(principal.keyHash !== null
-        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel ?? 0 }
+        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
         : {}),
       ...(args.admissionInternal === true ? { internalRetry: true } : {}),
     }, args.abortSignal);

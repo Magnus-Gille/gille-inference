@@ -183,7 +183,7 @@ export async function runPromptUtility(kind: PromptUtility, model: string, body:
     release = await ctx.controller.acquire({ lane: principal.tier, requestedModel: model, keyMaxParallel: principal.maxParallel,
       keyInflight: ctx.inflight.current(principal.alias), keyId: principal.alias, route: `prompt_${kind}`,
       ...(principal.keyHash !== undefined && principal.keyHash !== null
-        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel ?? 0 }
+        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
         : {}) });
     ctx.inflight.inc(principal.alias); counted = true;
     const admission = await admitHostMemoryWithLease(cfg.hostMemoryAdmission, model, ctx.hostMemoryAdmission ?? { getRunning: getRunningSnapshot });

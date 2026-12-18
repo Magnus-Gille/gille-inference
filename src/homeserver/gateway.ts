@@ -1514,7 +1514,7 @@ async function admitAndMeterLogged(
           keyId: principal.alias,
           route: admissionRoute ?? surface,
           ...(principal.keyHash !== null
-            ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel ?? 0 }
+            ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
             : {}),
         }, admissionGone.signal),
       );
@@ -3797,7 +3797,7 @@ async function handleAudioTranscriptionAdmitted(
       keyId: principal.alias,
       route: "audio",
       ...(principal.keyHash !== null
-        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel ?? 0 }
+        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
         : {}),
     });
     const waited = Date.now() - admitStart;
@@ -4162,7 +4162,7 @@ async function handleImageGeneration(
       keyId: principal.alias,
       route: "image",
       ...(principal.keyHash !== null
-        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel ?? 0 }
+        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
         : {}),
       displayModel: parsed.model,
     });
@@ -4329,7 +4329,7 @@ async function handleAdminLoad(req: IncomingMessage, res: ServerResponse,
       requestedModel: body.modelKey, keyId: principal.alias, route: "admin_load",
       keyMaxParallel: principal.maxParallel, keyInflight: keyInflight.get(principal.alias) ?? 0,
       ...(principal.keyHash !== null
-        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel ?? 0 }
+        ? { resolveKeyMaxParallel: () => lookupActiveKeyByAlias(principal.alias)?.maxParallel }
         : {}) });
     lctx.admission = "admitted";
     incInflight(principal.alias);
