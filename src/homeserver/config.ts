@@ -11,6 +11,8 @@ import {
   type ReviewCascadeShadowConfig,
 } from "./review-cascade-shadow.js";
 import { sanitizeTraceIdentity } from "./tracing.js";
+import { parseEvalCpuModels, parsePositiveInt, type EvalCpuModel } from "./eval-cpu-lane.js";
+import { KNOWN_DECISION_MODEL_IDS } from "./systemone-request.js";
 import {
   parseServedModelAliases,
   parseServedModelIdentityMode,
@@ -264,8 +266,27 @@ export interface HomeserverConfig {
    * fails it closed; off does no inspection. An invalid value aborts startup.
    */
   servedModelIdentity: ServedModelIdentityMode;
-  /** Explicitly enabled decision-model IDs served through POST /v1/systemone. Empty disables it. */
+  /**
+   * Explicitly enabled decision-model IDs served through POST /v1/systemone. Empty disables it.
+   * Includes the CPU eval-lane ids (INFER-597), so every grant, discovery and auto-selection rule
+   * treats them as decision models; `evalCpuModels` says which of them a CPU sidecar serves.
+   */
   systemOneModels: string[];
+  /**
+   * `HOMESERVER_EVAL_CPU_MODELS` (INFER-597): comma-separated ids of decision models served by their
+   * own CPU-only sidecar on `<HOMESERVER_EVAL_CPU_SOCKET_DIR>/<id>/llama.sock` (default dir
+   * /run/gille-eval-cpu) instead of llama-swap. Explicit grant only; never take the GPU slot.
+   */
+  evalCpuModels: EvalCpuModel[];
+  /**
+   * `HOMESERVER_EVAL_CPU_KEY_DIR`: where install.sh puts each sidecar's bearer key `<id>.key`
+   * (root:gateway group 0640). Default /etc/gille-inference/eval-cpu/keys.
+   */
+  evalCpuKeyDir: string;
+  /** `HOMESERVER_EVAL_CPU_MAX_INFLIGHT`: concurrent CPU eval-lane requests in total (default 4). */
+  evalCpuMaxInflight: number;
+  /** `HOMESERVER_EVAL_CPU_MIN_AVAILABLE_GIB` as bytes: free-memory floor for the lane (default 8 GiB). */
+  evalCpuMinAvailableBytes: number;
   /**
    * `HOMESERVER_GRANT_ONLY_MODELS` (INFER-574): chat models reachable only by keys whose own model
    * allow-list names them. Hidden from discovery, auto-selection and delegation for everyone else.
@@ -873,12 +894,22 @@ export function loadConfig(): HomeserverConfig {
   // orchestrator and the raw client never disagree on the upstream base URL.
   if (!process.env["LMSTUDIO_BASE_URL"]) process.env["LMSTUDIO_BASE_URL"] = lmBase;
 
+  const gpuSystemOneModels = envList("HOMESERVER_SYSTEMONE_MODELS");
+  const evalCpuModels = parseEvalCpuModels(process.env["HOMESERVER_EVAL_CPU_MODELS"],
+    [...gpuSystemOneModels, ...KNOWN_DECISION_MODEL_IDS, ...embeddingModels, "embeddinggemma-2",
+      ...envList("HOMESERVER_GRANT_ONLY_MODELS")],
+    process.env["HOMESERVER_EVAL_CPU_SOCKET_DIR"] || undefined);
   _config = {
     lmStudioBaseUrl: lmBase,
     backend: "llamaswap",
     servedModelAliases: parseServedModelAliases(envList(SERVED_MODEL_ALIASES_ENV)),
     servedModelIdentity: parseServedModelIdentityMode(process.env[SERVED_MODEL_IDENTITY_MODE_ENV]),
-    systemOneModels: envList("HOMESERVER_SYSTEMONE_MODELS"),
+    systemOneModels: [...gpuSystemOneModels, ...evalCpuModels.map((m) => m.id)],
+    evalCpuModels,
+    evalCpuKeyDir: process.env["HOMESERVER_EVAL_CPU_KEY_DIR"] ?? "/etc/gille-inference/eval-cpu/keys",
+    evalCpuMaxInflight: parsePositiveInt("HOMESERVER_EVAL_CPU_MAX_INFLIGHT", process.env["HOMESERVER_EVAL_CPU_MAX_INFLIGHT"], 4, 16),
+    evalCpuMinAvailableBytes: parsePositiveInt("HOMESERVER_EVAL_CPU_MIN_AVAILABLE_GIB",
+      process.env["HOMESERVER_EVAL_CPU_MIN_AVAILABLE_GIB"], 8, 512) * 1024 ** 3,
     grantOnlyModels: envList("HOMESERVER_GRANT_ONLY_MODELS"),
     modelAttestationDir: process.env["HOMESERVER_MODEL_ATTESTATION_DIR"] ?? "/etc/gille-inference/attestations",
     modelAttestationOwnerUid: 0,

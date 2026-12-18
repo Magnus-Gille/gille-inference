@@ -1477,6 +1477,11 @@ HOMESERVER_SERVED_MODEL_IDENTITY=shadow       # off | shadow (default) | enforce
 HOMESERVER_HOST_SNAPSHOT_DIR=/var/lib/m5-observe   # INFER-594: where host_snapshot reads the observer's snapshot (docs/m5-observe.md)
 HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS=          # INFER-594: comma-separated OAuth grant ids (`oauth list`) that may call host_snapshot; empty = owner agent/admin keys only
 HOMESERVER_SYSTEMONE_MODELS=                  # comma-separated enabled decision-model IDs; empty disables /v1/systemone, but known Clef remains excluded from chat/delegation. Stage before roster entry; issue explicit guest grants only after live checks.
+HOMESERVER_EVAL_CPU_MODELS=                   # INFER-597: comma-separated ids of CPU eval-lane decision models, each served by its own gille-eval-cpu@<id> sidecar on <socket dir>/<id>/llama.sock (not llama-swap); allow-list grant only; never take the GPU slot. Must not repeat a decision, embedding or grant-only id.
+HOMESERVER_EVAL_CPU_SOCKET_DIR=/run/gille-eval-cpu  # INFER-597: parent of the sidecars' socket directories
+HOMESERVER_EVAL_CPU_KEY_DIR=/etc/gille-inference/eval-cpu/keys  # INFER-597: per-sidecar bearer keys <id>.key (root:gateway group 0640); missing key = 502, no dispatch
+HOMESERVER_EVAL_CPU_MAX_INFLIGHT=4            # INFER-597: concurrent CPU eval-lane requests in total (1-16)
+HOMESERVER_EVAL_CPU_MIN_AVAILABLE_GIB=8       # INFER-597: refuse eval-lane calls with 503 m5_memory_busy below this usable MemAvailable
 HOMESERVER_GRANT_ONLY_MODELS=                 # INFER-574: comma-separated chat model IDs that only keys naming them in their own allow-list can list, auto-select, delegate to or call (others get 403 model_not_allowed). Set BEFORE the roster entry goes live.
 HOMESERVER_MODEL_ATTESTATION_DIR=/etc/gille-inference/attestations  # INFER-574/607: root-owned <model>.json written by `npm run op -- roster`; GET /v1/models adds `attestation` {gguf_file, gguf_sha256, runtime_commit, spec_sha256, attested_at} to grant-only entries (no paths). "" disables.
 HOMESERVER_EMBEDDING_MODELS=                  # comma-separated enabled embedding IDs; empty disables /v1/embeddings. Known embedding IDs stay excluded from chat/delegation even while disabled.
@@ -1577,6 +1582,40 @@ with `cage-transport-unavailable`. An exact idempotent retry may still recover i
 Guests and inference keys receive no release metadata. Gateway source SHA is embedded by
 `git archive`; development checkouts report unknown. Version compatibility does
 not establish inference readiness. See [gateway release advertisement](../../docs/gateway-api-contract.md#gateway-release-advertisement).
+
+### CPU eval lane (INFER-597)
+
+Small System One decision models that other projects evaluate in bulk run on the CPU in their own
+loopback sidecar, one `gille-eval-cpu@<id>.service` per model (`-ngl 0`, no GPU devices,
+`MemoryMax=6G`, `Nice=10`, `CPUWeight=20`), not in llama-swap. First users: drone-lab's
+`josev-2b` (Josev-2B Q8_0) and `laya` (Laya Q8_0). Install and remove with
+[`deploy/eval-cpu/`](../../deploy/eval-cpu/README.md); then list them in
+`HOMESERVER_EVAL_CPU_MODELS` and redeploy.
+
+- `POST /v1/systemone` with such an id goes to its sidecar's UNIX socket
+  (`HOMESERVER_EVAL_CPU_SOCKET_DIR/<id>/llama.sock`, reachable only by root and the gateway's
+  group). A guest key must name the id in its model allow-list (`--models`; the System One grant
+  endpoint accepts only the reviewed GPU decision ids); open guest keys never reach it. Owner keys
+  follow the decision-model rule: an empty allow-list may call it. Credits, quotas and the request log are the same as for GPU decision
+  models.
+- The lane never takes the serial GPU admission slot and never starts or evicts a GPU model. It has
+  its own slots (`HOMESERVER_EVAL_CPU_MAX_INFLIGHT`, default 4). A key's `max_parallel` counts
+  requests on both lanes together, queued grants included. The lane obeys the main maintenance
+  fence: guest maintenance closes it for guests, an exclusive window closes it for everyone, the
+  window's drain waits for running CPU work too, and lifting the fence resumes queued CPU requests.
+- The gateway authenticates to each sidecar with that sidecar's bearer key from
+  `HOMESERVER_EVAL_CPU_KEY_DIR`; other local processes get 401. A missing or malformed key file
+  gives `502 upstream_unavailable` without dispatch, and so does a stopped sidecar (its socket is
+  gone; sidecars never restart themselves and need `install.sh add` inside a window again).
+- Below `HOMESERVER_EVAL_CPU_MIN_AVAILABLE_GIB` (default 8) of usable free memory, or when memory
+  cannot be read, a call gets `503 m5_memory_busy` with `Retry-After` and reaches no sidecar.
+- A successful response carries `x-gille-model: <id>` and, when the same valid root-owned
+  attestation (written by `install.sh add`) stood before dispatch and after the answer,
+  `x-gille-model-sha256` (GGUF) and `x-gille-runtime-commit`. During an upgrade they are left out.
+  `GET /v1/models` lists the model only to keys granted it, with `lane: "eval-cpu"` and the same
+  `attestation` object as grant-only models.
+- Decision models return probabilities, not sampled text, so there are no sampling parameters to
+  pin; the same request against the same attested build gives the same answer.
 
 ### Grant-only models and attestations (INFER-574)
 

@@ -325,6 +325,10 @@ export function classifyUpstreamError(err: unknown): UpstreamErrorKind | null {
       // unreachable (502 upstream_unavailable), NOT a slow response (504 upstream_timeout).
       // A failed connection establishment means we never sent a request at all.
       "UND_ERR_CONNECT_TIMEOUT",
+      // A UNIX-socket backend (INFER-597 CPU eval sidecar) that is stopped or not reachable by
+      // the gateway: its socket path is absent or not permitted. Nothing was sent.
+      "ENOENT",
+      "EACCES",
     ]);
     if (code === undefined || (typeof code === "string" && CONNECTION_CODES.has(code))) {
       return "upstream_unavailable";

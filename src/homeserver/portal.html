@@ -389,6 +389,18 @@
             <td>Explicit key grant<br>Ordinary credits</td>
           </tr>
           <tr>
+            <th scope="row"><strong>Josev 2B</strong><br><span class="mono model-id">josev-2b</span><br>GGUF by mayflowergmbh<br>CPU eval lane</th>
+            <td>Typed decisions, bulk evaluation</td>
+            <td>POST<br><span class="mono api-path">/v1/systemone</span></td>
+            <td>Granted project keys only<br>Ordinary credits</td>
+          </tr>
+          <tr>
+            <th scope="row"><strong>Laya</strong><br><span class="mono model-id">laya</span><br>GGUF by ggml-org<br>CPU eval lane</th>
+            <td>Typed decisions, bulk evaluation</td>
+            <td>POST<br><span class="mono api-path">/v1/systemone</span></td>
+            <td>Granted project keys only<br>Ordinary credits</td>
+          </tr>
+          <tr>
             <th scope="row"><strong>Perplexity Decider</strong><br><span class="mono model-id">pplx-decider-v1-27b</span><br>by Perplexity</th>
             <td>Typed decisions</td>
             <td>POST<br><span class="mono api-path">/v1/systemone</span></td>
@@ -405,6 +417,14 @@
       <span class="badge mono">1</span> means yes and near <span class="badge mono">0</span> means no.
       They share your ordinary credits and rate limits. Published benchmark scores do not establish
       accuracy on your own task.
+    </p>
+    <p style="margin-top:10px;font-size:12.5px">
+      Josev 2B and Laya run on the CPU in a separate evaluation lane, so they never wait for or
+      displace the GPU models. Each answer carries <span class="badge mono">x-gille-model</span> and,
+      when the build is attested, <span class="badge mono">x-gille-model-sha256</span> and
+      <span class="badge mono">x-gille-runtime-commit</span>, so an evaluation can prove which build
+      answered. An answer without them was not proven to come from one fixed build. When the box is short of memory they answer
+      <span class="badge mono">503 m5_memory_busy</span> with <span class="badge mono">Retry-After</span>.
     </p>
     <p style="margin-top:10px;font-size:12.5px">
       Nimble reports exact <span class="badge mono">usage.input_tokens</span> as the sum of its

@@ -1,7 +1,8 @@
 /** Bounded, text/JSON-only request contract for the customer decision-model surface. */
 // Classification must survive a missing enablement setting while a model remains in the
 // llama-swap roster. Add each reviewed decision-model ID here before it can be served.
-const KNOWN_DECISION_MODELS = new Set(["clef-flash", "bespoke-nimble-9b", "pplx-decider-v1-27b"]);
+export const KNOWN_DECISION_MODEL_IDS = ["clef-flash", "bespoke-nimble-9b", "pplx-decider-v1-27b"] as const;
+const KNOWN_DECISION_MODELS = new Set<string>(KNOWN_DECISION_MODEL_IDS);
 
 export function isSystemOneDecisionModel(model: string, enabledModels: readonly string[]): boolean {
   return KNOWN_DECISION_MODELS.has(model) || enabledModels.includes(model);
