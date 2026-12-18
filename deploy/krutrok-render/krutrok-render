@@ -65,8 +65,10 @@ if [ "$cmd" = gpu-window ]; then
     token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
     printf 'until=%s\nboot=%s\ntoken=%s\nopened=%s\n' "$until" "$(cat "$BOOT_ID")" "$token" "$now" >"$tmp"
     chmod 0644 "$tmp"
+    # Counted before it is visible: an open that fails or is interrupted after this line has used
+    # one of the day's windows, never opened one that was not counted.
+    ( umask 077; printf '%s %s %s\n' "$today" "$now" "$until" >>"$GPU_LOG" ) || { rm -f -- "$tmp"; die "cannot record the window in $GPU_LOG"; }
     mv -fT -- "$tmp" "$GPU_WINDOW"
-    ( umask 077; printf '%s %s %s\n' "$today" "$now" "$until" >>"$GPU_LOG" )
     echo "art session window open until $(hhmm "$until")"
     gpu_state
     ;;

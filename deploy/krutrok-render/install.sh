@@ -633,7 +633,13 @@ verify)
   check_memory_max
   [ "$lease" = "$(lease_gib)" ] || die "the installed lease size ($lease GiB) does not match the installed MEMORY_MAX; run install"
   check_submission_group
-  # The installed GPU mode (read above from render.conf) must still name the same device.
+  # The installed GPU settings, not this shell's overrides: they are what the dispatcher reads.
+  for v in GPU GPU_NODE GPU_LEASE_DIR GPU_JOB_MAX GPU_MIN_LEFT GPU_JOB_MAX_MIB GPU_FOREIGN_MAX_MIB GPU_IDLE_MAX_MIB \
+           GPU_WINDOW_MAX_MIN GPU_WINDOWS_PER_DAY GPU_HOURS; do
+    printf -v "$v" '%s' "$(sed -n "s/^$v=//p" "$ETC/render.conf" | tail -n1)"
+  done
+  GPU=${GPU:-off}  # a render.conf from before INFER-633 has no GPU line
+  # The installed GPU mode must still name the same device.
   check_gpu
   if [ "$GPU" = off ]; then
     check_job_queue "$lease"

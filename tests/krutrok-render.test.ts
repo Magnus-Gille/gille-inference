@@ -983,6 +983,17 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       expect(readFileSync(join(T, "state/gpu-probe.result"), "utf8").trim().split("\n").at(-1)).toBe("rc=1");
     }, 90_000);
 
+    it("starts no further GPU step once the window that admitted the job is gone", () => {
+      openWindow();
+      const win = join(T, "run/gpu-window");
+      const id = spec({ commit: head(), gpu: "require", steps: [{ argv: ["sh", "-c", `rm -f ${win}`] }, { argv: ["sh", "-c", "echo SECOND-STEP"] }] });
+      expect(dispatch().status).toBe(0);
+      expect(status(id)).toMatchObject({ state: "failed", detail: "stopped: the art session window was closed" });
+      expect(units().map((u) => u[0])).not.toContain(`krutrok-render-${id}-s2`);
+      expect(sh(`krutrok-render log ${id}`)).not.toContain("SECOND-STEP");
+      expect(readdirSync(join(T, "gpu/lease"))).toEqual([]);
+    }, 30_000);
+
     it("refuses an unknown gpu value", () => {
       const id = spec({ commit: head(), gpu: "maybe", steps: [{ argv: ["sh", "-c", "true"] }] });
       expect(dispatch().status).toBe(0);

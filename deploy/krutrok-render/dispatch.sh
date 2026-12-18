@@ -128,11 +128,12 @@ guard() {  # prints why the running job must stop, or nothing
 }
 guarded() {  # run a phase in the background; poll guard() and stop all of this job's units
   local pid rc=0
-  # A GPU stop that came in before this phase: start nothing (the guard keeps the GPU lease until
-  # gpu_end, so even a phase started just before the stop never meets another lease holder).
-  if [ "$gpu_live" = 1 ] && [ -s "$SPOOL/$id/gpu-stop" ]; then
-    [ -n "$stop_reason" ] || stop_reason=$(head -n1 "$SPOOL/$id/gpu-stop" | head -c 200)
-    return 1
+  # With the GPU: the guard's stop file, its liveness and the window that admitted the job are
+  # checked before the phase starts, not only while it runs (a short phase could otherwise use the
+  # render node first). The guard keeps the GPU lease until gpu_end in any case.
+  if [ "$gpu_live" = 1 ]; then
+    [ -n "$stop_reason" ] || stop_reason=$(guard)
+    [ -z "$stop_reason" ] || return 1
   fi
   "$@" <&0 &
   pid=$!
@@ -679,7 +680,9 @@ POLL=${POLL:-1}
 # Nothing of ours runs while we hold the lock: units left by a stopped dispatcher are stopped and
 # their jobs marked failed. Whatever happens to this script, no unit of ours outlives it unguarded.
 systemctl stop "$SLICE" || { log "could not stop previous runner units"; exit 1; }
-trap 'gpu_end; systemctl stop "$SLICE" 2>/dev/null || true; lease_drop' EXIT
+# The job slice stops (and systemctl waits for it) before gpu_end tells the guard to drain and give
+# the GPU lease back: no GPU step may still be starting when a lease waiter gets the GPU.
+trap 'systemctl stop "$SLICE" 2>/dev/null || true; gpu_end; lease_drop' EXIT
 replay_requeues
 "${HELPER[@]}" recover "$JOBS"
 find "${SPOOL:?}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
