@@ -1068,7 +1068,7 @@ interface AdmissionView {
     kind: "request" | "background"; // background = preemptible measurement lease
     lane: "owner" | "guest" | null;
     key: string | null;             // key alias (never the key or its hash); an image job shows its submitter
-    model: string | null;           // server-owned ids only (trusted catalogue or configured models); else "unknown"
+    model: string | null;           // server-owned ids only (cached catalogue, never refreshed by this read, or configured models); else "unknown"
     route: string | null;           // chat | systemone | embedding | delegate | ask | tokenize | prompt_<utility> | audio | image | admin_load | background
     admittedAt: string;
     ageMs: number;
@@ -1078,15 +1078,16 @@ interface AdmissionView {
     id: number; position: number; lane: "owner" | "guest"; key: string | null;
     model: string | null; route: string | null; enqueuedAt: string; waitMs: number;
     keyCapped: boolean;             // held back by its own key's parallel cap, not a global slot
-  }>;
+  }>;                               // the oldest 50 waiters
+  queuedTotal: number;              // full owner-queue depth
   lanes: Array<{                    // linked non-GPU lanes, e.g. the CPU eval lane ("eval_cpu")
     lane: string; maxInflight: number; inflight: number;
-    slots: AdmissionView["slots"]; queued: AdmissionView["queued"];
+    slots: AdmissionView["slots"]; queued: AdmissionView["queued"]; queuedTotal: number;
   }>;
   rejections: {
     windowSeconds: 300;             // rolling window, 10 s buckets
     total: number;
-    byReason: Record<"maintenance" | "key_parallel_cap" | "at_capacity" | "owner_queue_timeout" | "memory_admission" | "lane_busy" | "upstream_busy", number>;
+    byReason: Record<"maintenance" | "key_parallel_cap" | "at_capacity" | "owner_queue_timeout" | "memory_admission" | "lane_busy" | "upstream_busy" | "gpu_lease", number>;
   };
   asyncJobs: {
     ask: { enabled: boolean; jobs: Array<{ id: string; state: "queued" | "running"; tasks: number; done: number; failed: number; queuePosition: number | null; createdAt: string; startedAt: string | null }> };
@@ -1101,8 +1102,11 @@ Reason classes: `maintenance` (fence engaged), `key_parallel_cap` (the key's `ma
 bound), `memory_admission` (host-memory admission refused a model start; answered as
 `m5_memory_busy`; counted for HTTP, MCP `ask`, tokenize and prompt-utility refusals), `lane_busy`
 (single-flight audio-upload or embedding lane occupied), `upstream_busy` (an admitted SystemOne
-request whose backend answered 503, returned as `server_busy`). Counts cover client-visible refusals
-on the GPU controller and its linked lanes, over a monotonic clock; retries inside async ask jobs and
+request whose backend answered 503, returned as `server_busy`), `gpu_lease` (a code_loop start could
+not take the GPU lease; code_loop `maintenance`, `busy` and memory refusals map to the reasons above).
+Counts cover refusals of inference work (HTTP, MCP `ask`/tokenize, prompt utilities, code_loop starts)
+on the GPU controller and its linked lanes, over a monotonic clock; conflicts on the admin maintenance
+endpoints are operator-command answers and are not counted; retries inside async ask jobs and
 the async image worker are excluded (their outcome is reported in the job). Like every
 authenticated route, a call updates the key's usage counters and the request log; it changes no
 admission, model or service state. Ask jobs

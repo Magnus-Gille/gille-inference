@@ -118,7 +118,7 @@ import { handleOAuthRequest, isOAuthAccessToken, OAUTH_PUBLIC_PATHS, protectedRe
 import { getCurrentModelLifecycleStartAtMsByModel } from "./model-lifecycle.js";
 import { diagnoseModelResidency, type ModelResidencyDiagnostic, type ModelResidencyFacts } from "./model-residency.js";
 import { startModelLifecycleObserver } from "./model-lifecycle-observer.js";
-import { canonicalizeModelFromTrustedCatalogue, canonicalizeModelTrusted, getTrustedCatalogue, warmCatalogue } from "./catalogue.js";
+import { canonicalizeModelFromTrustedCatalogue, canonicalizeModelTrusted, getTrustedCatalogue, peekTrustedCatalogue, warmCatalogue } from "./catalogue.js";
 import { modelFailureBackoffFor } from "./model-failure-backoff-state.js";
 import { IncidentWindowOptionsError, queryIncidentWindow } from "./incident-window.js";
 import { configuredDelegateModelIds, isComputeNodeId, orinEnabled, probeOrin, runOrinChat } from "./nodes.js";
@@ -4153,6 +4153,7 @@ async function handleImageGeneration(
       keyInflight: keyInflight.get(principal.alias) ?? 0,
       keyId: principal.alias,
       route: "image",
+      displayModel: parsed.model,
     });
     const waited = Date.now() - admitStart;
     lctx.queueWaitMs = waited > 5 ? waited : null;
@@ -5120,15 +5121,18 @@ async function handleRenderRoute(
  * backend catalogue or a model this gateway is configured to serve. Anything else is "unknown".
  */
 function adminTrustedModel(cfg: HomeserverConfig): (model: string) => boolean {
-  const configured = [
+  const configured = new Set<string>([
     ...configuredDelegateModelIds(cfg),
     cfg.codeLoopModel,
     ...cfg.systemOneModels,
     ...cfg.embeddingModels,
     ...(cfg.evalCpuModels ?? []).map((m) => m.id),
     ...IMAGE_MODEL_IDS,
-  ];
-  return (model) => canonicalizeModelFromTrustedCatalogue(model, configured) === model;
+    ...transcriptionModelsFor(cfg),
+  ]);
+  // peek, not get: reading the view must never start a catalogue refresh (a backend call).
+  const catalogue = peekTrustedCatalogue();
+  return (model) => catalogue.has(model) || configured.has(model);
 }
 
 /**
@@ -5159,12 +5163,20 @@ function adminAsyncJobs(cfg: HomeserverConfig, askJobStore: AskJobStoreHandle | 
           }))
         : [],
     },
-    image: imageEnabled ? { enabled: true, ...listActiveImageJobs() } : { enabled: false, total: 0, jobs: [] },
+    image: imageEnabled ? imageJobsView(listActiveImageJobs(), adminTrustedModel(cfg)) : { enabled: false, total: 0, jobs: [] },
     notCovered: [
       { store: "code_loop", reason: "durable per-run files on disk; each turn appears in slots as route chat" },
       { store: "render", reason: "owned by the separate krutrok render runner; not a gateway GPU slot" },
     ],
   };
+}
+
+function imageJobsView(
+  list: ReturnType<typeof listActiveImageJobs>,
+  trusted: (model: string) => boolean,
+): { enabled: true; total: number; jobs: ReturnType<typeof listActiveImageJobs>["jobs"] } {
+  // Persisted labels are re-checked on read, like the slots: only server-owned ids are shown.
+  return { enabled: true, total: list.total, jobs: list.jobs.map((j) => ({ ...j, model: trusted(j.model) ? j.model : "unknown" })) };
 }
 
 export async function handleRequest(

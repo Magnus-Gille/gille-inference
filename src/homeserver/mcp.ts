@@ -12,7 +12,7 @@ import { randomUUID } from "node:crypto";
 import { clampMaxTokensForModel, maxTokensTier, reservationMaxTokens, type HomeserverConfig } from "./config.js";
 import { getRunningSnapshot, listModels } from "./model-admin.js";
 import { admitHostMemoryWithLease, dispatchHoldingLease, type HostMemoryAdmissionDeps, type StartLease } from "./host-memory-admission.js";
-import { AdmissionCancelled, AdmissionController, AdmissionRejected, type Lane } from "./admission.js";
+import { AdmissionCancelled, AdmissionController, AdmissionRejected, type AdmissionRejectionReason, type Lane } from "./admission.js";
 import { recordUsage, type QuotaReservation } from "./quota.js";
 import { quotaScopeForPrincipal, describeQuotaFailure, type QuotaFailureDetail } from "./quota-error.js";
 import { reconcileCredits, recordUsage as recordCreditUsage } from "./keystore.js";
@@ -2017,10 +2017,12 @@ async function callTool(
       },
     );
     const structured = JSON.parse(out.text) as { refusal?: unknown; retry_after_seconds?: unknown };
+    // INFER-638: a code_loop start refused for capacity is a client-visible busy answer too.
+    const busyReason = out.isError ? CODE_LOOP_BUSY_REASONS.get(structured.refusal as string) : undefined;
+    if (busyReason !== undefined) ctx.controller.recordRejection(busyReason);
     // INFER-604: a memory refusal is an expected resource answer (degraded, not a gateway fault),
     // with the same machine-readable code and wait as the other MCP tools.
     if (out.isError && MEMORY_REFUSAL_CODES.has(structured.refusal as string)) {
-      ctx.controller.recordRejection("memory_admission");
       const code = structured.refusal as string;
       const retry = typeof structured.retry_after_seconds === "number" ? structured.retry_after_seconds : undefined;
       return {
@@ -2040,6 +2042,13 @@ type ToolCallOutcome = Awaited<ReturnType<typeof callTool>>;
 
 /** Host-memory admission refusals (INFER-604): resource answers, never gateway faults. */
 const MEMORY_REFUSAL_CODES: ReadonlySet<string> = new Set(["insufficient_memory", "memory_admission_unavailable", "m5_memory_busy"]);
+/** INFER-638: code_loop start refusals that mean "busy", by admission reason. */
+const CODE_LOOP_BUSY_REASONS: ReadonlyMap<string, AdmissionRejectionReason> = new Map([
+  ["maintenance", "maintenance"],
+  ["busy", "lane_busy"],
+  ["lease-unavailable", "gpu_lease"],
+  ...[...MEMORY_REFUSAL_CODES].map((code) => [code, "memory_admission"] as const),
+]);
 
 interface AskBatchEntry {
   reasoning_content?: string | null;

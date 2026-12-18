@@ -39,7 +39,8 @@ export interface AdmissionState {
  * for `memory_admission`. The first four come from the
  * controller itself. The gateway records `memory_admission` when host-memory admission refuses a
  * model start, `lane_busy` when a single-flight lane (audio upload, embedding) is occupied, and
- * `upstream_busy` when an admitted request's backend answered 503 and the client got `server_busy`.
+ * `upstream_busy` when an admitted request's backend answered 503 and the client got `server_busy`,
+ * and `gpu_lease` when a code_loop start could not take the GPU lease.
  */
 export type AdmissionRejectionReason =
   | "maintenance"
@@ -48,7 +49,8 @@ export type AdmissionRejectionReason =
   | "owner_queue_timeout"
   | "memory_admission"
   | "lane_busy"
-  | "upstream_busy";
+  | "upstream_busy"
+  | "gpu_lease";
 
 export const ADMISSION_REJECTION_REASONS: readonly AdmissionRejectionReason[] = Object.freeze([
   "maintenance",
@@ -58,7 +60,11 @@ export const ADMISSION_REJECTION_REASONS: readonly AdmissionRejectionReason[] = 
   "memory_admission",
   "lane_busy",
   "upstream_busy",
+  "gpu_lease",
 ]);
+
+/** Most queued waiters one occupancy snapshot lists per controller; `queuedTotal` counts them all. */
+export const ADMISSION_QUEUE_VIEW_LIMIT = 50;
 
 /** Rolling window over which `occupancy().rejections` counts refusals. */
 export const ADMISSION_REJECTION_WINDOW_MS = 5 * 60_000;
@@ -122,6 +128,7 @@ export interface AdmissionLaneOccupancy {
   inflight: number;
   slots: AdmissionSlotView[];
   queued: AdmissionQueuedView[];
+  queuedTotal: number;
 }
 
 export interface AdmissionOccupancy {
@@ -131,7 +138,9 @@ export interface AdmissionOccupancy {
   inflight: number;
   maintenance: MaintenanceScope | "off";
   slots: AdmissionSlotView[];
+  /** The oldest ADMISSION_QUEUE_VIEW_LIMIT waiters; `queuedTotal` is the full depth. */
   queued: AdmissionQueuedView[];
+  queuedTotal: number;
   /** Linked lanes with their own slots (not GPU); their refusals count in `rejections`. */
   lanes: AdmissionLaneOccupancy[];
   rejections: {
@@ -231,7 +240,7 @@ export class AdmissionRejected extends Error {
 }
 
 function emptyRejectionCounts(): Record<AdmissionRejectionReason, number> {
-  return { maintenance: 0, key_parallel_cap: 0, at_capacity: 0, owner_queue_timeout: 0, memory_admission: 0, lane_busy: 0, upstream_busy: 0 };
+  return { maintenance: 0, key_parallel_cap: 0, at_capacity: 0, owner_queue_timeout: 0, memory_admission: 0, lane_busy: 0, upstream_busy: 0, gpu_lease: 0 };
 }
 
 interface SlotMeta {
@@ -633,12 +642,14 @@ export class AdmissionController {
       maintenance: this.effectiveMaintenanceScope(),
       slots: this.slotViews(nowMs, trustedModel),
       queued: this.queuedViews(nowMs, trustedModel),
+      queuedTotal: this.ownerWaiters.length,
       lanes: this.lanes.map((lane) => ({
         lane: lane.laneName,
         maxInflight: lane.maxInflight,
         inflight: lane.inflight,
         slots: lane.slotViews(nowMs, trustedModel),
         queued: lane.queuedViews(nowMs, trustedModel),
+        queuedTotal: lane.ownerWaiters.length,
       })),
       rejections: {
         windowSeconds: ADMISSION_REJECTION_WINDOW_MS / 1000,
@@ -665,7 +676,7 @@ export class AdmissionController {
   }
 
   private queuedViews(nowMs: number, trustedModel: TrustedModelPredicate | undefined): AdmissionQueuedView[] {
-    return this.ownerWaiters.map((w, index) => {
+    return this.ownerWaiters.slice(0, ADMISSION_QUEUE_VIEW_LIMIT).map((w, index) => {
       const meta = slotMeta(w.id, w.req, w.enqueuedAtMs, false);
       return {
         id: w.id,

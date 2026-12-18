@@ -18,11 +18,13 @@ let upstream: Server;
 let upstreamPort = 0;
 let holdUpstream: (() => void) | null = null;
 let upstreamEntered: (() => void) | null = null;
+let catalogueFetches = 0;
 
 function startUpstream(): Promise<void> {
   upstream = createServer((req: IncomingMessage, res: ServerResponse) => {
     // llama-swap catalogue: the server-owned model ids the admin view may show.
     if (req.method === "GET" && req.url === "/v1/models") {
+      catalogueFetches++;
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ data: [{ id: "m1", object: "model" }] }));
       return;
@@ -190,5 +192,27 @@ describe("GET /admin/admission (INFER-638)", () => {
     holdUpstream?.();
     holdUpstream = null;
     await pending;
+  });
+
+  it("never triggers a catalogue refresh (a backend call) while reading a stale catalogue (review P1, round 3)", async () => {
+    const catalogue = await import("../src/homeserver/catalogue.js");
+    const entered = new Promise<void>((resolve) => { upstreamEntered = resolve; });
+    const pending = fetch(url("/v1/chat/completions"), {
+      method: "POST",
+      headers: auth(guestKey),
+      body: JSON.stringify({ model: "m1", messages: [{ role: "user", content: PROMPT_MARKER }] }),
+    });
+    await entered;
+    await new Promise((r) => setTimeout(r, 50)); // let any refresh the chat path kicked settle
+    catalogue.resetCatalogueCache(); // stale and empty: a get() here would start a refresh
+    const before = catalogueFetches;
+    const body = await (await fetch(url("/admin/admission"), { headers: auth(adminKey) })).json();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(catalogueFetches).toBe(before);
+    expect(body.slots).toEqual([expect.objectContaining({ key: "view-guest", model: "unknown" })]);
+    holdUpstream?.();
+    holdUpstream = null;
+    expect((await pending).status).toBe(200);
+    await catalogue.warmCatalogue();
   });
 });

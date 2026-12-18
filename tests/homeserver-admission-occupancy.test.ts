@@ -4,6 +4,7 @@ import {
   AdmissionController,
   AdmissionRejected,
   ADMISSION_REJECTION_WINDOW_MS,
+  ADMISSION_QUEUE_VIEW_LIMIT,
   type AdmissionRequest,
 } from "../src/homeserver/admission.js";
 
@@ -97,6 +98,22 @@ describe("AdmissionController.occupancy(TRUST)", () => {
     releaseB();
     releaseC();
     expect(ctrl.occupancy(TRUST)).toMatchObject({ inflight: 0, slots: [], queued: [] });
+  });
+
+  it("lists at most ADMISSION_QUEUE_VIEW_LIMIT waiters and reports the full depth (review P2, round 3)", async () => {
+    const ctrl = new AdmissionController({ maxInflight: 1, ownerQueueMaxMs: 60_000, retryAfterAtCapSeconds: 2 });
+    const release = await ctrl.acquire(ownerReq({ keyId: "alice" }));
+    const abort = new AbortController();
+    const waiting = Array.from({ length: ADMISSION_QUEUE_VIEW_LIMIT + 10 }, (_, i) =>
+      ctrl.acquire(ownerReq({ keyId: `k${i}` }), abort.signal).catch(() => null));
+    const occ = ctrl.occupancy(TRUST);
+    expect(occ.queued).toHaveLength(ADMISSION_QUEUE_VIEW_LIMIT);
+    expect(occ.queuedTotal).toBe(ADMISSION_QUEUE_VIEW_LIMIT + 10);
+    expect(occ.queued[0]).toMatchObject({ position: 0, key: "k0" });
+    abort.abort();
+    await Promise.all(waiting);
+    expect(ctrl.occupancy(TRUST)).toMatchObject({ queued: [], queuedTotal: 0 });
+    release();
   });
 
   it("flags a waiter held back by its own key cap", async () => {
