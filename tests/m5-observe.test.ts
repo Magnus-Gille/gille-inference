@@ -589,13 +589,20 @@ describe("m5-observe collector", () => {
     }
   });
 
-  it("INFER-631: a capped fd scan leaves the listener's inode set incomplete", () => {
+  it("INFER-631: a capped fd scan is incomplete evidence: the listener alert stays until its socket closes", () => {
+    // An existing alert survives a later capped scan that no longer sees its socket.
+    let snap = collect();
+    const key = snap.alerts.find((a: any) => a.kind === "exposed_listener" && a.key.endsWith(":400")).key;
+    rmSync(join(root, "proc/400/fd/3"));  // the socket is past the cap: still in the table, not in the scan
     // Past MAX_FDS (16384) the scan stops; which fds it saw is arbitrary, so the set is incomplete.
     for (let i = 100; i < 100 + 16400; i++) symlinkSync("/dev/null", join(root, "proc/400/fd", String(i)));
-    const snap = collect();
+    snap = collect();
+    expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ severity: "critical" });
+    expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain('"cleared"');
     expect(snap.alerts.some((a: any) => a.key === "fd-scan-capped")).toBe(true);
-    const l = snap.alerts.find((a: any) => a.kind === "exposed_listener" && a.key.endsWith(":400"));
-    if (l) expect(l).toMatchObject({ inodes_truncated: true });
+    // Its socket closed (gone from the fully read table): cleared, capped scan or not.
+    put("/proc/net/tcp", readFileSync(join(root, "proc/net/tcp"), "utf8").split("\n").filter((l) => !l.includes(" 1003 ")).join("\n"));
+    expect(collect().alerts.find((a: any) => a.key === key)).toBeUndefined();
   });
 
   it.skipIf(process.getuid?.() === 0)("INFER-631: a listener first seen in a partial scan is judged by its endpoint", () => {

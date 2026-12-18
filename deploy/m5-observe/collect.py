@@ -1285,7 +1285,8 @@ def collect(ctx):
             cur["key"] = k
             taken.add(k)
 
-    denied = set(fd_denied)
+    # A capped scan is as incomplete as a refused one: what lies past the cap is not seen either.
+    denied = set(fd_denied) | set(fd_capped_pids)
     if denied:
         have = {a["key"]: a for a in alerts}
         # States written before INFER-631 hold neither severity nor the listener's start time: take
