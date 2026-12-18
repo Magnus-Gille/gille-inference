@@ -445,6 +445,27 @@ describe("m5-observe notifier", () => {
     expect(JSON.parse(readFileSync(join(state, "state.json"), "utf8")).hold).toEqual([]);
   });
 
+  it("keeps holding keys whose clear did not fit the message (Claude r8 on #641)", async () => {
+    snapshot("2026-12-14T22:59:00Z", [SWAP]);
+    await run();
+    const st0 = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+    const keys = Array.from({ length: 2000 }, (_, i) => `t${String(i).padStart(4, "0")}`);
+    const held = Array.from({ length: 15 }, (_, i) => `h${String(i).padStart(2, "0")}`);
+    const sent = Object.fromEntries([...keys, ...held].map((k) => [k, "2026-12-14T22:00:00Z"]));
+    writeFileSync(join(state, "state.json"), JSON.stringify({ ...st0, sent, pending: {}, hold: held }));
+    const crit = keys.map((k) => ({ key: k, kind: "exposed_listener", severity: "critical", text: k }));
+    snapshot("2026-12-14T22:59:30Z", crit); // complete: the 15 held keys cleared, not all fit
+    await run();
+    let st = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+    const left = held.filter((k) => k in st.sent);
+    expect(left.length).toBeGreaterThan(0);
+    expect(st.hold).toEqual(left);
+    snapshot("2026-12-14T23:00:00Z", [...crit, { key: "alerts-truncated", kind: "observer", severity: "warning", text: "truncated" }]);
+    await run([], "2026-12-14T23:00:30Z");
+    st = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+    for (const k of left) expect(st.sent).toHaveProperty(k); // not evicted at the cap
+  });
+
   it("re-arms the observer-down alert once a fresh snapshot arrives (Codex r6 on #641)", async () => {
     snapshot("2026-12-14T22:59:00Z", [SWAP]);
     await run();

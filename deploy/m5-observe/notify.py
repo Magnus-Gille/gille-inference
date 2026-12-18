@@ -235,7 +235,11 @@ def plan(alerts, gen, state, host="", reinstalled=False, head=None, synthetic=Fa
     taken = 0
     # Keys raised while a truncated list could not show them: kept in `sent` until a complete
     # snapshot can say whether they cleared (Codex r6, Claude r7 on #641).
-    hold = list(state.get("hold", [])) if state and truncated else []
+    # A held key leaves only once its "cleared" is sent (it leaves `sent`) or a complete snapshot
+    # lists it again (Claude r8 on #641).
+    hold = list(state.get("hold", [])) if state else []
+    if not truncated:
+        hold = [k for k in hold if k not in active]
     for line, key, is_raise in events:
         size = len(line.encode()) + 1
         left = len(events) - taken - 1  # events after this one, if it is taken
