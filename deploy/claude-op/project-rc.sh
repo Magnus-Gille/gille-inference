@@ -322,9 +322,9 @@ else
   echo "no project permission allowlist: every edit and non-read-only command prompts"
 fi
 # Also run by the unit before EVERY start (check-egress.sh), so a reboot or restart never runs
-# the server once the host policy has drifted. It runs both in the host view (add, guard) and,
-# via "+" ExecStartPre, in the unit's mount namespace (systemd 259 keeps it there), so it accepts
-# the unit's own bind mount and nothing else.
+# the server once the host policy has drifted. It runs in the host view (add, check-egress start
+# and login) and via "+" ExecStartPre, which on systemd 259 sees the unit's bind and tmpfs mounts
+# (not its sandboxing options), so there it accepts the unit's own bind mount and nothing else.
 sudo tee "$ETC/check-policy.sh" >/dev/null <<'POLICY'
 #!/bin/sh
 # Host-wide Claude Code policy (harden.sh, INFER-540) must hold before the project unit starts.
@@ -338,11 +338,15 @@ pe=$(dirname "$0")  # invoked by absolute path; symlinks on it are refused below
 pd=$pe/managed-settings.d
 if test -e "$d" || test -L "$d"; then
   test -d "$d" && test ! -L "$d" || fail "$d is not a plain directory"
-  # systemd runs "+" ExecStartPre in the unit's mount namespace, where the project's own reviewed
-  # allowlist is bind-mounted over $d. Only that exact mount (same device and inode as $pd, whose
-  # file and digest are verified below) may be non-empty; any drop-in on the host itself fails.
+  # A "+" ExecStartPre still sees the unit's bind mounts (systemd 259), so there the project's
+  # reviewed allowlist is mounted over $d. Only that exact mount, seen from a mount namespace other
+  # than PID 1's (same device and inode as $pd, whose file and digest are verified below), may be
+  # non-empty; in the host view $d must stay empty, so a host drop-in or host bind always fails.
   if test -n "$(ls -A "$d")"; then
-    test -e "$pe/permissions.sha256" && test -d "$pd" && test ! -L "$pd" \
+    ns_self=$(readlink /proc/self/ns/mnt) || ns_self=""
+    ns_host=$(readlink /proc/1/ns/mnt) || ns_host=""
+    test -n "$ns_self" && test -n "$ns_host" && test "$ns_self" != "$ns_host" \
+      && test -e "$pe/permissions.sha256" && test -d "$pd" && test ! -L "$pd" \
       && test "$(stat -c '%d:%i' "$d")" = "$(stat -c '%d:%i' "$pd")" \
       || fail "$d has drop-ins or is not a plain directory"
   fi

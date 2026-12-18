@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -449,9 +449,17 @@ describe("claude-op project allowlist (INFER-621)", () => {
     const pd = join(pe, "managed-settings.d");
     mkdirSync(pd, { recursive: true });
     const script = join(root, "frag.sh");
-    const frag = policy.slice(start, end).replace("d=/etc/claude-code/managed-settings.d", 'd=$D');
+    // PID 1's mount namespace is stood in for by a symlink, so both views can be exercised.
+    const hostNs = join(root, "pid1-ns");
+    const frag = policy.slice(start, end)
+      .replace("d=/etc/claude-code/managed-settings.d", "d=$D")
+      .replace("readlink /proc/1/ns/mnt", `readlink "${hostNs}"`);
+    expect(frag).toContain(hostNs);
     writeFileSync(script, `set -eu\nfail() { echo "policy check: $*" >&2; exit 1; }\n${frag}fi\n`);
-    const run = (d: string): boolean => {
+    const ownNs = readlinkSync("/proc/self/ns/mnt");
+    const run = (d: string, view: "unit" | "host" = "unit"): boolean => {
+      rmSync(hostNs, { force: true });
+      symlinkSync(view === "host" ? ownNs : "mnt:[1]", hostNs);
       try {
         execFileSync("sh", ["-c", `. "${script}"`, join(pe, "check-policy.sh")], { env: { ...process.env, D: d }, stdio: "pipe" });
         return true;
@@ -467,6 +475,9 @@ describe("claude-op project allowlist (INFER-621)", () => {
     expect(run(pd)).toBe(false); // the unit's view, but no recorded digest
     writeFileSync(join(pe, "permissions.sha256"), "x");
     expect(run(pd)).toBe(true); // same device and inode as the installed allowlist
+    expect(run(pd, "host")).toBe(false); // that mount in PID 1's namespace would be host-wide
+    symlinkSync(join(pd), join(root, "link.d"));
+    expect(run(join(root, "link.d"))).toBe(false); // a symlink to the allowlist directory
     writeFileSync(join(host, "50-project.json"), "{}");
     expect(run(host)).toBe(false); // an identical copy on the host is still a host drop-in
     rmSync(root, { recursive: true, force: true });
