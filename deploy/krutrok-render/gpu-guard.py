@@ -216,7 +216,7 @@ def lease_busy():
         names = os.listdir(lease_dir)
     except OSError as e:
         raise Unknown(f"cannot read the GPU lease ({e.strerror})") from None
-    if ".holder" in names:
+    if ".holder" in names or any(n.startswith(".holder.reclaim-") for n in names):
         return "the GPU lease is held"
     if any(n.endswith(".json") for n in names):
         return "a workload is waiting for the GPU lease"
@@ -304,6 +304,9 @@ class Lease:
             raise Unknown(f"cannot take the GPU lease ({e.strerror})") from None
         self.held = True
         st = os.stat(self.dir)
+        # World-readable, not writable (the dispatcher's umask is 027): the GPU gate reads the
+        # marker as the job user through a read-only bind; the lease directory's owner reclaims it.
+        os.chmod(holder, 0o755)
         os.chown(holder, st.st_uid, st.st_gid)
         self.heartbeat(force=True)
         # A waiter that arrived between the check and the mkdir is still first: give way.
@@ -336,6 +339,7 @@ class Lease:
             json.dump({"id": self.id, "heartbeatAt": int(time.time() * 1000), "pid": os.getpid(),
                        "host": socket.gethostname(), "fence": {"cgroup": self.fence}}, f)
         try:
+            os.chmod(tmp, 0o644)
             os.chown(tmp, st.st_uid, st.st_gid)
             os.replace(tmp, os.path.join(holder, "owner.json"))
         except BaseException:

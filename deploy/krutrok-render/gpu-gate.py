@@ -8,7 +8,7 @@ It checks, from read-only binds the dispatcher gives GPU units, that the step ma
 GPU, and exits 75 without running COMMAND otherwise:
 
   - /run/krutrok-gpu/holder/owner.json (the gateway's durable GPU lease lock, `.holder`) names
-    the guard's lease (KRUTROK_GPU_LEASE_ID) with a heartbeat under 10 s old. If the lock was
+    the guard's lease (KRUTROK_GPU_LEASE_ID) with a heartbeat under 3 s old (the guard beats each second). If the lock was
     reclaimed or replaced, the bind shows the removed directory and the file is gone;
   - /run/krutrok-gpu/window/gpu-window is the window that admitted the job (KRUTROK_GPU_WINDOW:
     "UNTIL:TOKEN") and has not ended;
@@ -53,7 +53,9 @@ def main(argv):
     if not isinstance(owner, dict):
         refuse("the GPU lease is no longer held")
     beat = owner.get("heartbeatAt")
-    if owner.get("id") != lease_id or not isinstance(beat, int) or not 0 <= time.time() * 1000 - beat < 10_000:
+    # The guard heartbeats every second: a marker older than 3 s means it stalled or died, and the
+    # step would run unsupervised.
+    if owner.get("id") != lease_id or not isinstance(beat, int) or not -1000 <= time.time() * 1000 - beat < 3_000:
         refuse("the GPU lease is no longer the guard's, or the guard has stalled")
     try:
         with open(WINDOW, encoding="utf-8") as f:

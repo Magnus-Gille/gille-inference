@@ -463,10 +463,15 @@ for a launch in progress to end and stops the slice first; a SIGTERM alone, as s
 it stops the service, never releases it; the guard then keeps the lease fresh until the slice is
 empty and leaves the lock to go stale). The lock carries a **fence**: its `owner.json` names the
 job slice, and the gateway (`gpu-lease.ts`) reclaims a fenced lock as stale only once that cgroup
-tree holds no process at all (an unreadable, foreign or not visible fence counts as busy). Each GPU
+tree holds no process at all (an unreadable, foreign or not visible fence counts as busy). It
+first renames the lock atomically to a tombstone (`.holder.reclaim-*`), so no heartbeat can land
+and no step can be admitted on it, and only then checks the heartbeat (unchanged) and the fence
+again; a busy lock is put back, and every lease client treats a tombstone that may still hold GPU
+work as held. Each GPU
 step's main process also starts with `gpu-gate.py`, before any job code and inside the step's own
 cgroup (so the fence already covers it): through read-only binds of the lock directory and the
-window directory it checks that the lease is still the guard's with a heartbeat under 10 s old,
+window directory it checks that the lease is still the guard's with a heartbeat under 3 s old (the guard beats each second, so a stalled or
+dead guard admits nothing),
 that the admitting window is still open, and that the guard has not stopped the job; otherwise the
 step does not start. A reclaim before the check makes it fail, and none can follow it. So a
 stalled or killed guard never hands the GPU to a waiter while a render step can still use it, so a waiter never starts GPU work

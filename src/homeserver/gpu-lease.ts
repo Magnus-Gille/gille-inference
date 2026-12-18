@@ -311,16 +311,91 @@ async function removeLock(dir: string): Promise<void> {
  *                      TOCTOU a racing double-head would otherwise hit.
  * Returns true if it removed a stale lock (caller should retry the mkdir).
  */
+const TOMB_PREFIX = ".holder.reclaim-";
+
+/**
+ * Reclaim a stale FENCED lock (INFER-633) without a gap between what was observed and the removal.
+ * The lock is first renamed atomically to a tombstone: from then on the holder's heartbeat cannot
+ * land (it writes `.holder/owner.json` by path) and a krutrok GPU step's gate, which needs a
+ * heartbeat under a few seconds old, cannot pass on the tombstone's frozen one. Only then are the
+ * heartbeat (unchanged, still stale) and the fence (cgroup empty) checked again: a step admitted
+ * before the rename is in the cgroup by now. If either check fails the lock is put back (only if
+ * nobody took `.holder` meanwhile); a tombstone left behind is honoured by acquirers until it is
+ * provably dead.
+ */
+async function reclaimFencedLock(dir: string, seen: LockOwner, now: number, staleMs: number, cgroupRoot: string): Promise<boolean> {
+  const tomb = join(dir, TOMB_PREFIX + randomUUID());
+  try {
+    await rename(join(dir, LOCK_DIR), tomb);
+  } catch {
+    return false;
+  }
+  if (await tombIsDead(tomb, now, staleMs, cgroupRoot, seen)) {
+    await removeDir(tomb);
+    return true;
+  }
+  try {
+    await stat(join(dir, LOCK_DIR));
+  } catch {
+    try {
+      await rename(tomb, join(dir, LOCK_DIR));
+    } catch {
+      /* left as a tombstone: acquirers treat it as held until it is dead */
+    }
+  }
+  return false;
+}
+
+/** A tombstone whose holder is provably gone: heartbeat (still) stale and fence empty. */
+async function tombIsDead(tomb: string, now: number, staleMs: number, cgroupRoot: string, seen?: LockOwner): Promise<boolean> {
+  let o: LockOwner | null = null;
+  try {
+    o = JSON.parse(await readFile(join(tomb, LOCK_OWNER), "utf8")) as LockOwner;
+  } catch {
+    return false;
+  }
+  if (!o || typeof o.id !== "string" || !Number.isFinite(o.heartbeatAt) || now - o.heartbeatAt <= staleMs) return false;
+  if (seen && (o.id !== seen.id || o.heartbeatAt !== seen.heartbeatAt)) return false;
+  return o.fence === undefined || (await fenceIsEmpty(cgroupRoot, o.fence?.cgroup));
+}
+
+async function removeDir(d: string): Promise<void> {
+  try {
+    for (const n of await readdir(d)) await unlink(join(d, n)).catch(() => undefined);
+    await rmdir(d);
+  } catch {
+    /* gone, or someone else's */
+  }
+}
+
+/** True while a reclaim tombstone that is not provably dead exists (its holder may still run). */
+async function liveTombstone(dir: string, now: number, staleMs: number, cgroupRoot: string): Promise<boolean> {
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch {
+    return true;
+  }
+  let live = false;
+  for (const n of names) {
+    if (!n.startsWith(TOMB_PREFIX)) continue;
+    if (await tombIsDead(join(dir, n), now, staleMs, cgroupRoot)) await removeDir(join(dir, n));
+    else live = true;
+  }
+  return live;
+}
+
 async function reclaimStaleLock(dir: string, now: number, staleMs: number, lockGraceMs: number, cgroupRoot: string): Promise<boolean> {
   const owner = await readLockOwner(dir);
   if (owner !== null) {
     // A fenced holder's stale heartbeat proves nothing about its GPU work: reclaim only once its
     // cgroup is empty (INFER-633). An unfenced holder keeps the plain heartbeat rule.
-    if (now - owner.heartbeatAt > staleMs && (owner.fence === undefined || (await fenceIsEmpty(cgroupRoot, owner.fence?.cgroup)))) {
+    if (now - owner.heartbeatAt <= staleMs) return false;
+    if (owner.fence === undefined) {
       await removeLock(dir);
       return true;
     }
-    return false;
+    return reclaimFencedLock(dir, owner, now, staleMs, cgroupRoot);
   }
   // No owner marker — either a holder that just won the mkdir (marker lands within heartbeatMs) or a
   // process that crashed between mkdir and its first owner write. Reclaim only once the lock dir is
@@ -477,6 +552,11 @@ export async function acquireGpuLease(opts: AcquireOptions): Promise<GpuLease> {
         } catch {
           // Someone holds it. If their lock is stale (crashed), reclaim and retry next poll.
           await reclaimStaleLock(dir, now(), staleMs, lockGraceMs, opts.cgroupRoot ?? "/sys/fs/cgroup");
+        }
+        // A reclaim tombstone that may still hold GPU work (INFER-633) keeps the GPU taken.
+        if (won && (await liveTombstone(dir, now(), staleMs, opts.cgroupRoot ?? "/sys/fs/cgroup"))) {
+          await removeLock(dir);
+          won = false;
         }
         if (won) {
           // We own the directory the instant mkdir returns — mark held NOW so cleanup always tears

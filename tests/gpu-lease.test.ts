@@ -131,9 +131,41 @@ describe("acquireGpuLease — FIFO ordering & lifecycle", () => {
       const p = acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5, staleMs: 3_000, cgroupRoot: cg }).then((l) => { acquired = true; return l; });
       await new Promise((r) => setTimeout(r, 300));
       expect(acquired).toBe(false); // the step still runs: the GPU is not free, however old the heartbeat
+      // Each attempt renamed the lock to a tombstone, saw the busy fence and put it back: the
+      // holder's marker is intact (sampled until a moment between two attempts).
+      let seen: string[] = [];
+      for (let i = 0; i < 200 && !(seen.length === 1 && seen[0] === ".holder"); i++) {
+        seen = (await readdir(dir)).filter((n) => n.startsWith(".holder"));
+        await new Promise((r) => setTimeout(r, 1));
+      }
+      expect(seen).toEqual([".holder"]);
       await writeFile(join(cg, slice, "krutrok-render-x-s1.service", "cgroup.procs"), "");
       const lease = await p;
       expect(acquired).toBe(true);
+      await lease.release();
+    } finally {
+      await rm(cg, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the GPU taken while a reclaim tombstone may still hold GPU work, and clears a dead one", { timeout: 20_000 }, async () => {
+    const cg = await mkdtemp(join(tmpdir(), "gpu-lease-cg-"));
+    const slice = "/m5jobs.slice/m5jobs-krrender.slice";
+    try {
+      await writeFile(join(cg, "cgroup.controllers"), "cpu\n");
+      await mkdir(join(cg, "system.slice"));
+      await mkdir(join(cg, slice), { recursive: true });
+      await writeFile(join(cg, slice, "cgroup.procs"), "4242\n");
+      const tomb = join(dir, ".holder.reclaim-0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a5b");
+      await mkdir(tomb);
+      await writeFile(join(tomb, "owner.json"), JSON.stringify({ id: "krutrok", heartbeatAt: 1, pid: 1, host: "m5", fence: { cgroup: slice } }));
+      let acquired = false;
+      const p = acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5, staleMs: 3_000, cgroupRoot: cg }).then((l) => { acquired = true; return l; });
+      await new Promise((r) => setTimeout(r, 300));
+      expect(acquired).toBe(false); // a render step may still run under the tombstone
+      await writeFile(join(cg, slice, "cgroup.procs"), "");
+      const lease = await p;
+      expect((await readdir(dir)).some((n) => n.startsWith(".holder.reclaim-"))).toBe(false);
       await lease.release();
     } finally {
       await rm(cg, { recursive: true, force: true });

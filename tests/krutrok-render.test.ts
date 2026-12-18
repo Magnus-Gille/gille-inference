@@ -1102,7 +1102,7 @@ kill -TERM $g 2>/dev/null; wait $g`, "guard", ...args], {
 
       it("holds the GPU lease while it watches, heartbeats it, and gives it back once the job's clients are gone", async () => {
         const lease = join(T, "gpu/lease");
-        const p = spawn("python3", ["-I", join(DIR, "gpu-guard.py"), "watch", PDEV, stopFile(), until(), "krutrok-render-x-s*.service"],
+        const p = spawn("bash", ["-c", 'umask 027; exec python3 -I "$0" "$@"', join(DIR, "gpu-guard.py"), "watch", PDEV, stopFile(), until(), "krutrok-render-x-s*.service"],
           { env: { ...env, JOB_SLICE: "/m5jobs.slice/m5jobs-krrender.slice", LEASE_DIR: lease }, stdio: "ignore" });
         const exited = new Promise<number | null>((ok) => p.on("exit", ok));
         const t0 = Date.now();
@@ -1118,6 +1118,9 @@ kill -TERM $g 2>/dev/null; wait $g`, "guard", ...args], {
         expect(JSON.parse(readFileSync(join(lease, ".holder/owner.json"), "utf8")).heartbeatAt).toBeGreaterThan(owner.heartbeatAt);
         // Heartbeats are staged outside `.holder`, so a guard killed mid-write never leaves it non-empty.
         expect(readdirSync(join(lease, ".holder"))).toEqual(["owner.json"]);
+        // Readable, not writable, by the job user's GPU gate (the guard's umask is 027 on the M5).
+        expect(statSync(join(lease, ".holder")).mode & 0o777).toBe(0o755);
+        expect(statSync(join(lease, ".holder/owner.json")).mode & 0o777).toBe(0o644);
         writeFileSync(stopFile() + ".done", ""); // the dispatcher's acknowledgement (gpu_end)
         p.kill("SIGTERM");
         expect(await exited).toBe(0);
@@ -1249,7 +1252,7 @@ kill -TERM $g 2>/dev/null; wait $g`, "guard", ...args], {
         expect(run().stdout).toBe("STEP-RAN\n");
         const refused = (r: ReturnType<typeof run>) => { expect(r.status).toBe(75); expect(r.stdout).toBe(""); };
         owner({ id: "0190a1b2-c3d4-4e5f-8a9b-ffffffffffff" }); refused(run()); // reclaimed, someone else's
-        owner({ heartbeatAt: Date.now() - 15_000 }); refused(run());          // the guard stalled
+        owner({ heartbeatAt: Date.now() - 5_000 }); refused(run());           // the guard stalled or died
         rmSync(join(gate, "holder/owner.json")); refused(run());               // lock gone
         owner();
         win(until, "cd".repeat(16)); refused(run());                           // another window
