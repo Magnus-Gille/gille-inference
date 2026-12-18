@@ -1343,7 +1343,10 @@ def collect(ctx):
             if cur is not None and a.get("kind") == "exposed_listener":
                 # Raised again on the sockets the scan could resolve: keep the earlier ones that the
                 # socket table has not proved closed, or a later close of the visible one "clears" it.
-                if a.get("inodes_truncated") or cur.get("inodes_truncated"):
+                # An earlier alert without inodes (a state from before they were kept) or with a cut
+                # list does not say which sockets the refused part hides: the set stays incomplete,
+                # judged by the endpoint, until a complete scan raises the alert afresh.
+                if a.get("inodes_truncated") or cur.get("inodes_truncated") or not listener_inodes(a):
                     cur["inodes_truncated"] = True
                 else:
                     set_listener_inodes(cur, set(listener_inodes(cur)) | set(kept))

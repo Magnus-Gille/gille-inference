@@ -588,6 +588,31 @@ describe("m5-observe collector", () => {
     }
   });
 
+  it.skipIf(process.getuid?.() === 0)("INFER-631: a partial scan after an upgrade keeps judging the listener by its endpoint", () => {
+    const tcp = readFileSync(join(root, "proc/net/tcp"), "utf8");
+    put("/proc/net/tcp", tcp + tcpLine(4, "0A004064", 18099, 1000, 1005) + "\n");
+    symlinkSync("socket:[1005]", join(root, "proc/400/fd/4"));
+    let snap = collect();
+    const key = snap.alerts.find((a: any) => a.kind === "exposed_listener" && a.key.endsWith(":400")).key;
+    // A state written before inodes were kept.
+    const st = JSON.parse(readFileSync(join(out, "alert-state.json"), "utf8"));
+    delete st[key].inodes;
+    writeFileSync(join(out, "alert-state.json"), JSON.stringify(st));
+    rmSync(join(root, "proc/400/fd/4"));
+    chmodSync(join(root, "proc/400/fdinfo/40"), 0);
+    try {
+      snap = collect();
+      expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ inodes_truncated: true });
+      // The visible socket closes, the unknown one still listens: the endpoint keeps the alert.
+      rmSync(join(root, "proc/400/fd/3"));
+      put("/proc/net/tcp", tcp.replace(/^.* 1003 1 .*$/m, "") + tcpLine(4, "0A004064", 18099, 1000, 1005) + "\n");
+      expect(collect().alerts.find((a: any) => a.key === key)).toMatchObject({ severity: "critical" });
+      expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain('"cleared"');
+    } finally {
+      chmodSync(join(root, "proc/400/fdinfo/40"), 0o644);
+    }
+  });
+
   it.skipIf(process.getuid?.() === 0)("INFER-631: alerts of a process whose fd scan is refused stay, marked unverified", () => {
     let snap = collect();
     const key = snap.alerts.find((a: any) => a.kind === "exposed_listener" && a.key.endsWith(":400")).key;
