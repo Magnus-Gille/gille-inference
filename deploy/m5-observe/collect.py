@@ -507,6 +507,7 @@ def fd_scan(ctx, pid):
 # ---------------------------------------------------------------- isolation self-check (INFER-631)
 
 COLLECTOR_PROFILE = "m5-observe-collector"
+UNVERIFIED = " (unverified: fd scan refused)"
 NOTIFY_ACCOUNT = "m5-notify"
 MAX_ISOLATION_TARGETS = 8
 
@@ -525,6 +526,15 @@ def _probe_open(path):
     return "open"
 
 
+def confinement(ctx):
+    """This process's AppArmor label, e.g. "m5-observe-collector (enforce)", or None."""
+    for f in ("/proc/self/attr/apparmor/current", "/proc/self/attr/current"):
+        text = read(ctx.p(f), 4096)
+        if text is not None and text.strip("\0\n "):
+            return text.strip("\0\n ")
+    return None
+
+
 def isolation_check(ctx, all_procs, fd_denied):
     """Prove, every run, that the collector cannot open other processes' memory or environment.
 
@@ -532,16 +542,12 @@ def isolation_check(ctx, all_procs, fd_denied):
     it runs). The positive control is that the fd list of the same targets stays readable, so the
     boundary removes only memory access, not the observer's view.
     """
-    aa_label = None
-    for f in ("/proc/self/attr/apparmor/current", "/proc/self/attr/current"):
-        text = read(ctx.p(f), 4096)
-        if text is not None and text.strip("\0\n "):
-            aa_label = text.strip("\0\n ")
-            break
+    aa_label = confinement(ctx)
     confined = aa_label == COLLECTOR_PROFILE + " (enforce)"
     targets = [1] + [p["pid"] for p in all_procs if p["user"] == NOTIFY_ACCOUNT and p["pid"] != 1]
     users = {p["pid"]: p["user"] for p in all_procs}
     probes = []
+    skipped = max(0, len(targets) - MAX_ISOLATION_TARGETS)
     for pid in targets[:MAX_ISOLATION_TARGETS]:
         d = ctx.p("/proc/%d" % pid)
         # Positive control: the fd list is readable AND its links resolve (a profile can allow
@@ -554,11 +560,12 @@ def isolation_check(ctx, all_procs, fd_denied):
         probes.append({"pid": pid, "user": users.get(pid), "mem": _probe_open(d + "/mem"),
                        "environ": _probe_open(d + "/environ"), "fd_list": fd_list})
     opened = ["%s of pid %d" % (k, x["pid"]) for x in probes for k in ("mem", "environ") if x[k] == "open"]
-    pid1 = probes[0]
-    ok = (confined and not opened and pid1["mem"] == "blocked" and pid1["environ"] == "blocked"
-          and pid1["fd_list"])
+    # ok only when every target was refused both opens and kept a resolvable fd list, none was
+    # skipped by the cap: a notifier that exited mid-run is missing evidence, not a success.
+    ok = (confined and not opened and not skipped
+          and all(x["mem"] == "blocked" and x["environ"] == "blocked" and x["fd_list"] for x in probes))
     return {"profile": aa_label if confined else (label(aa_label, 80) if aa_label else None), "confined": confined, "ok": ok,
-            "opened": opened, "probes": probes, "fd_denied": len(fd_denied), "fd_denied_pids": fd_denied[:20]}
+            "opened": opened, "probes": probes, "skipped_targets": skipped, "fd_denied": len(fd_denied), "fd_denied_pids": fd_denied[:20]}
 
 
 def _kib(v):
@@ -1190,6 +1197,37 @@ def collect(ctx):
     if "_policy_error" in pol:
         alerts.append({"key": "policy-error", "kind": "observer", "severity": "warning", "text": pol["_policy_error"]})
 
+    # A process whose fd scan was refused this run cannot show its listener or GPU use: keep the
+    # alerts it had while the same process (pid and start time) lives, marked unverified, so the
+    # notifier never reports them as cleared on missing evidence (INFER-631).
+    denied = set(fd_denied)
+    if denied:
+        have = {a["key"]: a for a in alerts}
+        for k, a in previous_alerts(ctx).items():
+            if a.get("kind") not in ("unsupervised_process", "exposed_listener"):
+                continue
+            parts = k.rsplit(":", 2) if a.get("kind") == "unsupervised_process" else k.rsplit(":", 1) + [None]
+            if len(parts) != 3 or not parts[1].isdigit():
+                continue
+            pid = int(parts[1])
+            p = by_pid.get(pid)
+            if pid not in denied or p is None or (parts[2] is not None and parts[2] != str(p["start"])):
+                continue
+            # States written before INFER-631 carry no severity; an exposed listener is always critical.
+            sev = a.get("severity") or ("critical" if a.get("kind") == "exposed_listener" else "warning")
+            cur = have.get(k)
+            if cur is not None:
+                # Still raised on what remains visible (e.g. its RSS), but the GPU or listener part
+                # that made it critical may be the part the refused scan hides: never downgrade.
+                if sev == "critical" and cur["severity"] != "critical":
+                    cur["severity"] = "critical"
+                    cur["text"] += UNVERIFIED
+                continue
+            text = str(a.get("text", ""))
+            if not text.endswith(UNVERIFIED):
+                text += UNVERIFIED
+            alerts.append({"key": k, "kind": a["kind"], "severity": sev, "text": text})
+
     sess = sessions(ctx)
     tmux = [{"pid": p["pid"], "user": p["user"], "unit": p["unit"], "origin": p["origin"],
              "socket": p["cmd"]["flags"].get("-L") or p["cmd"]["flags"].get("-S"), "start": p["start"]}
@@ -1353,7 +1391,8 @@ def write_outputs(ctx, snap):
                                             str(e.get("text")).replace("\n", "?").replace("\r", "?")), flush=True)
     if len(events) > MAX_JOURNAL_LINES:
         print("<4>m5-observe %d more alert transitions; see alerts.jsonl" % (len(events) - MAX_JOURNAL_LINES), flush=True)
-    write_atomic(state_path, json.dumps({k: {"kind": a["kind"], "text": a["text"]} for k, a in now_keys.items()}))
+    write_atomic(state_path, json.dumps({k: {"kind": a["kind"], "severity": a.get("severity"), "text": a["text"]}
+                                      for k, a in now_keys.items()}))
     hist = {"t": snap["generated_at"], "mem_avail_gib": snap["memory"]["available_gib"],
             "swap_gib": snap["memory"]["swap_used_gib"],
             "gtt_gib": [g["gtt_used_gib"] for g in snap["gpu"]],
@@ -1425,6 +1464,15 @@ def main():
             return 1
         sys.stdout.write(text)
         return 0
+    # Startup gate (INFER-631): with both capabilities, never scan anything unless this process runs
+    # under its own AppArmor profile in enforce mode (complain mode or a missing profile would let
+    # it read other processes' memory). Refusing leaves the snapshot to go stale, which the
+    # notifier pushes as observer-stale.
+    label_now = confinement(ctx)
+    if label_now != COLLECTOR_PROFILE + " (enforce)":
+        print("<2>m5-observe refusing to collect: not confined by %s in enforce mode (label %s)"
+              % (COLLECTOR_PROFILE, label(label_now, 80) if label_now else "none"))
+        return 3
     os.umask(0o027)
     write_outputs(ctx, collect(ctx))
     return 0

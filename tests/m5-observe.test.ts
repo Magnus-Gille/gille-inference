@@ -520,7 +520,7 @@ describe("m5-observe collector", () => {
     // Confined, and the kernel refused nothing it should have allowed: no isolation alert. The
     // fake tree has no mem/environ files, so the probes are inconclusive ("gone") and ok stays false.
     let snap = collect();
-    expect(snap.isolation).toMatchObject({ profile: "m5-observe-collector (enforce)", confined: true, ok: false, opened: [], fd_denied: 0 });
+    expect(snap.isolation).toMatchObject({ profile: "m5-observe-collector (enforce)", confined: true, ok: false, opened: [], fd_denied: 0, skipped_targets: 0 });
     expect(snap.isolation.probes).toEqual([
       { pid: 1, user: "root", mem: "gone", environ: "gone", fd_list: true },
       { pid: 1400, user: "m5-notify", mem: "gone", environ: "gone", fd_list: true },
@@ -542,17 +542,43 @@ describe("m5-observe collector", () => {
     // An fd list whose links cannot be resolved is not a positive control.
     rmSync(join(root, "proc/1400/fd/3"));
     expect(collect().isolation.probes[1].fd_list).toBe(false);
-    // Not running under the profile (complain mode, unconfined, or the unit lost AppArmorProfile=).
-    for (const lbl of ["m5-observe-collector (complain)", "unconfined"]) {
-      put("/proc/self/attr/apparmor/current", lbl + "\n");
-      snap = collect();
-      expect(snap.isolation.confined).toBe(false);
-      expect(snap.alerts.find((a: any) => a.key === "isolation")).toMatchObject({ severity: "critical" });
-      expect(snap.summary_text).toContain("isolation: NOT CONFINED");
+    // Startup gate: not under the profile in enforce mode (complain, unconfined, no label) means
+    // nothing is scanned or written; the stale snapshot is what the notifier then reports.
+    const before = readFileSync(join(out, "snapshot.json"), "utf8");
+    for (const lbl of ["m5-observe-collector (complain)", "unconfined", null]) {
+      if (lbl === null) rmSync(join(root, "proc/self/attr/apparmor/current"));
+      else put("/proc/self/attr/apparmor/current", lbl + "\n");
+      const r = spawnSync("python3", ["-I", COLLECT, "--root", root, "--out", out, "--now", "1765657260"], { encoding: "utf8" });
+      expect(r.status).toBe(3);
+      expect(r.stdout).toContain("refusing to collect: not confined by m5-observe-collector in enforce mode");
+      expect(readFileSync(join(out, "snapshot.json"), "utf8")).toBe(before);
     }
-    rmSync(join(root, "proc/self/attr/apparmor/current"));
+  });
+
+  // Needs a non-root uid: root reads a mode-000 directory anyway.
+  it.skipIf(process.getuid?.() === 0)("INFER-631: alerts of a process whose fd scan is refused stay, marked unverified", () => {
+    let snap = collect();
+    const key = snap.alerts.find((a: any) => a.kind === "exposed_listener" && a.key.endsWith(":400")).key;
+    const gpuKey = snap.alerts.find((a: any) => a.kind === "unsupervised_process" && a.key.includes(":400:")).key;
+    chmodSync(join(root, "proc/400/fd"), 0);
+    try {
+      snap = collect();
+      expect(snap.isolation.fd_denied).toBe(1);
+      expect(snap.isolation.fd_denied_pids).toEqual([400]);
+      // The listener alert is carried forward; the process alert (still raised on its RSS) keeps
+      // the critical severity its hidden GPU use gave it.
+      for (const k of [key, gpuKey]) {
+        const a = snap.alerts.find((x: any) => x.key === k);
+        expect(a, k).toMatchObject({ severity: "critical" });
+        expect(a.text).toMatch(/\(unverified: fd scan refused\)$/);
+      }
+      expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain('"cleared"');
+    } finally {
+      chmodSync(join(root, "proc/400/fd"), 0o755);
+    }
+    // Once the process is gone, the alerts clear as before.
+    rmSync(join(root, "proc/400"), { recursive: true, force: true });
     snap = collect();
-    expect(snap.isolation).toMatchObject({ profile: null, confined: false });
-    expect(snap.alerts.find((a: any) => a.key === "isolation").text).toContain("not confined by AppArmor profile m5-observe-collector (label none)");
+    expect(snap.alerts.find((x: any) => x.key === key)).toBeUndefined();
   });
 });

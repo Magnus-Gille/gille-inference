@@ -144,6 +144,13 @@ collector is skipped rather than run unconfined; the notifier then reports the o
 - **Other mount namespaces:** the profile has no `attach_disconnected`, so a path there has no
   name and is refused.
 - **Second layer:** `SystemCallFilter=~ptrace process_vm_readv process_vm_writev pidfd_getfd`.
+- **Startup gate:** `collect.py` reads its own label before it scans anything and exits 3 without
+  collecting unless it is `m5-observe-collector (enforce)`. A profile reloaded in complain mode
+  therefore stops collection, and the stale snapshot is pushed as `observer-stale`.
+- **Refused fd scans:** a process whose fd list or links are refused keeps the listener and process
+  alerts it had while it lives, at no lower severity, marked "(unverified: fd scan refused)". So
+  the notifier never sends `cleared` on missing evidence. `isolation.ok` is true only when every
+  probed target refused both opens and kept a resolvable fd list.
 - **Self-check on every run:** the collector opens, and never reads, `/proc/<pid>/{mem,environ}`
   of pid 1 and of every `m5-notify` process. It records its own label, the results and whether
   the same targets' fd lists stay readable and resolvable in the snapshot field `isolation`. If it is not

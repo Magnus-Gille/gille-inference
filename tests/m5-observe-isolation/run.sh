@@ -29,6 +29,13 @@ install -d -m 0750 /etc/gille-inference/gateway
 printf 'RATATOSKR_SEND_API_KEY=ci-fake-%s\nRATATOSKR_OWNER_CHAT_ID=1\n' "$marker" > /etc/gille-inference/gateway/gateway.env
 chmod 0600 /etc/gille-inference/gateway/gateway.env
 
+# A known listener of another account: the confined collector must map its port to its exact pid.
+systemd-run --quiet --unit=m5-observe-ci-listener.service --uid=nobody --gid=nogroup -p RuntimeMaxSec=400 \
+  /usr/bin/python3 -I -c 'import socket, time; s = socket.socket(); s.bind(("127.0.0.1", 47631)); s.listen(); time.sleep(390)'
+listener_pid=$(systemctl show -p MainPID --value m5-observe-ci-listener.service)
+[[ $listener_pid =~ ^[1-9][0-9]*$ ]]
+for _ in $(seq 50); do grep -q ':BA0F 00000000:0000 0A' /proc/net/tcp && break; sleep 0.1; done
+
 echo "== install $sha"
 git -c safe.directory="$repo" -C "$repo" --no-replace-objects cat-file blob "$sha:deploy/m5-observe/install.sh" > /root/m5-observe-install.sh
 chmod 0700 /root/m5-observe-install.sh
@@ -42,9 +49,11 @@ grep -q '^isolation ok: m5-observe-collector (enforce); pid [0-9]* (m5-notify) m
 grep -qx 'verify OK' /tmp/m5-observe-install.log
 
 echo "== the confined collector still observes"
-python3 -I - /var/lib/m5-observe/snapshot.json <<'PY'
+python3 -I - /var/lib/m5-observe/snapshot.json "$listener_pid" <<'PY'
 import json, sys
 s = json.load(open(sys.argv[1]))
+mine = [l for l in s["listeners"] if l["port"] == 47631 and l["addr"] == "127.0.0.1"]
+assert len(mine) == 1 and mine[0]["pid"] == int(sys.argv[2]) and mine[0]["user"] == "nobody", ("fixture listener not attributed", mine)
 iso = s["isolation"]
 assert iso["confined"] and iso["ok"] and not iso["opened"], iso
 keys = {a["key"] for a in s["alerts"]}
@@ -52,7 +61,7 @@ assert "isolation" not in keys and "journal-unavailable" not in keys, keys
 assert s["sessions"] is not None, "loginctl failed under the profile"
 others = [l for l in s["listeners"] if l["user"] not in ("root", "m5-observe")]
 owned = [l for l in others if l["pid"] is not None]
-assert not others or owned, ("listeners of other accounts lost their owner", others)
+assert owned == others, ("listeners of other accounts lost their owner", others)
 print("snapshot ok:", len(s["processes"]), "processes,", len(s["listeners"]), "listeners,",
       len(owned), "mapped to another account's process; sessions", len(s["sessions"]))
 PY
@@ -104,7 +113,7 @@ print("INFER-631 boundary proven: memory, environment, credentials and attach sy
 PY
 
 echo "== remove"
-systemctl stop "$target_unit" || true
+systemctl stop "$target_unit" m5-observe-ci-listener.service || true
 rm -f /etc/systemd/system/m5-observe-ci-attack.service /etc/systemd/system/m5-observe-ci-control.service
 bash /root/m5-observe-install.sh remove
 [[ -r /sys/kernel/security/apparmor/profiles ]]
