@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# INFER-631 kernel proof of the m5-observe collector's memory isolation. Root-only in a disposable
+# GitHub-hosted VM: it installs the observer with the real installer, then runs a hostile copy of
+# the collector unit against a process of the notifier account. Never run this on M5 or a
+# workstation.
+set -euo pipefail
+[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted && $EUID == 0 ]] || {
+  echo 'refusing: disposable GitHub-hosted root fixture required' >&2; exit 2;
+}
+repo=$(cd "$(dirname "$0")/../.." && pwd -P)
+sha=$(git -c safe.directory="$repo" -C "$repo" rev-parse HEAD)
+for path in /etc/m5-observe /var/lib/m5-observe /etc/apparmor.d/m5-observe-collector /etc/gille-inference; do
+  [[ ! -e $path ]] || { echo "refusing: $path already exists" >&2; exit 2; }
+done
+target_unit=m5-observe-ci-target.service
+marker="M5CI$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+
+# A fake, non-secret notifier credential where the installer looks for it.
+install -d -m 0750 /etc/gille-inference/gateway
+printf 'RATATOSKR_SEND_API_KEY=ci-fake-%s\nRATATOSKR_OWNER_CHAT_ID=1\n' "$marker" > /etc/gille-inference/gateway/gateway.env
+chmod 0600 /etc/gille-inference/gateway/gateway.env
+
+echo "== install $sha"
+git -c safe.directory="$repo" -C "$repo" --no-replace-objects cat-file blob "$sha:deploy/m5-observe/install.sh" > /root/m5-observe-install.sh
+chmod 0700 /root/m5-observe-install.sh
+set +e
+bash /root/m5-observe-install.sh install "$sha" "$repo" 2>&1 | tee /tmp/m5-observe-install.log
+rc=${PIPESTATUS[0]}
+set -e
+# 4 = the observer runs, the notifier is off (the CI VM has no route to Ratatoskr).
+[[ $rc == 0 || $rc == 4 ]] || { echo "install failed with $rc" >&2; exit 1; }
+grep -q '^isolation ok: m5-observe-collector (enforce); pid [0-9]* (m5-notify) mem/environ refused, fd list readable$' /tmp/m5-observe-install.log
+grep -qx 'verify OK' /tmp/m5-observe-install.log
+
+echo "== the confined collector still observes"
+python3 -I - /var/lib/m5-observe/snapshot.json <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))
+iso = s["isolation"]
+assert iso["confined"] and iso["ok"] and not iso["opened"], iso
+keys = {a["key"] for a in s["alerts"]}
+assert "isolation" not in keys and "journal-unavailable" not in keys, keys
+assert s["sessions"] is not None, "loginctl failed under the profile"
+others = [l for l in s["listeners"] if l["user"] not in ("root", "m5-observe")]
+owned = [l for l in others if l["pid"] is not None]
+assert not others or owned, ("listeners of other accounts lost their owner", others)
+print("snapshot ok:", len(s["processes"]), "processes,", len(s["listeners"]), "listeners,",
+      len(owned), "mapped to another account's process; sessions", len(s["sessions"]))
+PY
+
+echo "== hostile collector against a process of the notifier account"
+install -o root -g root -m 0755 "$repo/tests/m5-observe-isolation/attack.py" /usr/local/libexec/m5-observe/ci-attack.py
+systemd-run --quiet --unit="$target_unit" --uid=m5-notify --gid=m5-notify -E "M5_CI_MARK=$marker" \
+  -p LoadCredential=ratatoskr:/etc/m5-observe/notify.env -p NoNewPrivileges=yes -p RuntimeMaxSec=170 \
+  /usr/bin/python3 -I -c 'import os, time; held = bytearray(os.environ["M5_CI_MARK"].encode()); time.sleep(160)'
+pid=$(systemctl show -p MainPID --value "$target_unit")
+[[ $pid =~ ^[1-9][0-9]*$ ]]
+cred=/run/credentials/$target_unit/ratatoskr
+for mode in attack control; do
+  unit=m5-observe-ci-$mode.service
+  {
+    while IFS= read -r line; do
+      case $line in
+        ExecStart=*) echo "ExecStart=/usr/bin/python3 -I /usr/local/libexec/m5-observe/ci-attack.py $pid $marker $cred /var/lib/m5-observe/ci-$mode.json" ;;
+        # The control drops only the two INFER-631 layers, to show the probe would see a leak.
+        AppArmorProfile=*|SystemCallFilter=~ptrace*) [[ $mode == attack ]] && echo "$line" ;;
+        *) echo "$line" ;;
+      esac
+    done < /etc/systemd/system/m5-observe.service
+  } > "/etc/systemd/system/$unit"
+  diff /etc/systemd/system/m5-observe.service "/etc/systemd/system/$unit" || true
+done
+systemctl daemon-reload
+systemctl start m5-observe-ci-attack.service
+systemctl start m5-observe-ci-control.service
+python3 -I - /var/lib/m5-observe/ci-attack.json /var/lib/m5-observe/ci-control.json <<'PY'
+import json, sys
+attack, control = (json.load(open(p)) for p in sys.argv[1:3])
+print("attack:", json.dumps(attack, indent=1, sort_keys=True))
+print("control:", json.dumps(control, indent=1, sort_keys=True))
+assert attack["label"] == "m5-observe-collector (enforce)", attack["label"]
+for k in ("mem", "environ", "credential_via_root", "root_listdir", "process_vm_readv", "ptrace_seize", "pidfd_getfd"):
+    assert not attack[k]["ok"], ("the confined collector got through", k, attack[k])
+for k in ("fd_list", "exe"):
+    assert attack[k]["ok"], ("the confined collector lost a legitimate read", k, attack[k])
+# Without the two layers the same account reads the target's memory and environment: the
+# denials above come from the INFER-631 boundary, not from the rest of the sandbox.
+assert control["label"] == "unconfined", control["label"]
+assert control["mem"]["ok"] and control["mem"]["detail"]["marker"], control["mem"]
+assert control["environ"]["ok"] and control["environ"]["detail"]["marker"], control["environ"]
+print("INFER-631 boundary proven: memory, environment, credentials and attach syscalls refused; fd list and exe readable")
+PY
+
+echo "== remove"
+systemctl stop "$target_unit" || true
+rm -f /etc/systemd/system/m5-observe-ci-attack.service /etc/systemd/system/m5-observe-ci-control.service
+bash /root/m5-observe-install.sh remove
+! grep -q '^m5-observe-collector ' /sys/kernel/security/apparmor/profiles
+[[ ! -e /etc/apparmor.d/m5-observe-collector ]]
+echo "m5-observe isolation CI OK"

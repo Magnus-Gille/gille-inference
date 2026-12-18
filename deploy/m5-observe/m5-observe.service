@@ -1,11 +1,16 @@
 [Unit]
 Description=Read-only M5 host observer snapshot (INFER-594)
 Documentation=file:///usr/local/libexec/m5-observe/README
-After=systemd-journald.service systemd-logind.service
+After=systemd-journald.service systemd-logind.service apparmor.service
 
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 -I /usr/local/libexec/m5-observe/collect.py
+# CAP_SYS_PTRACE alone would also let it read other processes' memory, such as the notifier's
+# Ratatoskr key. The AppArmor profile (no leading "-": the unit refuses to start without it) keeps
+# only PTRACE_MODE_READ (fd links, fdinfo, exe) and denies memory, environment and other mount
+# namespaces; the syscall filter below drops the attach-mode syscalls as a second layer (INFER-631).
+AppArmorProfile=m5-observe-collector
 # A dedicated unprivileged account (not root): the two read capabilities let it read every
 # process's /proc entries and the cron spool, the journal group lets it read kernel messages.
 # It cannot use the service manager or any privileged bus call, and writes only its state dir.
@@ -49,6 +54,7 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged
+SystemCallFilter=~ptrace process_vm_readv process_vm_writev pidfd_getfd
 Nice=10
 IOSchedulingClass=idle
 CPUQuota=25%

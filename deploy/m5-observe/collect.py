@@ -7,7 +7,7 @@ and origin, listening sockets, memory/swap/PSI, GPU memory, kernel OOM kills, lo
 tmux servers and cron entries, plus alerts for anything running outside the supervised units.
 
 It never writes outside the output directory, never signals a process and never reads a process
-environment. Command lines are never stored: only the program name, an allowlist of diagnostic
+environment or memory; under its AppArmor profile it cannot (INFER-631, isolation_check). Command lines are never stored: only the program name, an allowlist of diagnostic
 flags for known model servers (summarize_argv) and a count of secret-looking values; cron commands
 are reduced to their program name. The snapshot is meant to be readable by claude-op and the
 gateway, so nothing in it may be a secret.
@@ -453,13 +453,19 @@ MAX_DRM_FDINFO = 256
 
 
 def fd_scan(ctx, pid):
-    """Socket inodes and DRM render clients of one process (needs CAP_SYS_PTRACE for others)."""
+    """Socket inodes and DRM render clients of one process (needs CAP_SYS_PTRACE for others).
+
+    Returns (sockets, gpu, capped, denied); denied means the fd list was refused, e.g. a process
+    whose own AppArmor profile does not grant "readby" to the collector (a docker-default container).
+    """
     d = ctx.p("/proc/%d" % pid)
     socks, gtt, vram, clients, gpu = set(), 0, 0, set(), False
     try:
         fds = os.listdir(d + "/fd")
+    except PermissionError:
+        return socks, None, False, True
     except OSError:
-        return socks, None, False
+        return socks, None, False, False
     capped = len(fds) > MAX_FDS
     drm_reads = 0
     for fd in fds[:MAX_FDS]:
@@ -484,7 +490,62 @@ def fd_scan(ctx, pid):
             gtt += _kib(kv.get("drm-memory-gtt") or kv.get("drm-resident-gtt"))
             vram += _kib(kv.get("drm-memory-vram") or kv.get("drm-resident-vram"))
     g = {"uses_gpu": gpu, "gtt_mib": round(gtt / 1024, 1), "vram_mib": round(vram / 1024, 1)} if gpu else None
-    return socks, g, capped
+    return socks, g, capped, False
+
+
+# ---------------------------------------------------------------- isolation self-check (INFER-631)
+
+COLLECTOR_PROFILE = "m5-observe-collector"
+NOTIFY_ACCOUNT = "m5-notify"
+MAX_ISOLATION_TARGETS = 8
+
+
+def _probe_open(path):
+    """Try to open a file the collector must not be able to open; never read from it."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except PermissionError:
+        return "blocked"
+    except (FileNotFoundError, ProcessLookupError):
+        return "gone"
+    except OSError:
+        return "error"
+    os.close(fd)
+    return "open"
+
+
+def isolation_check(ctx, all_procs, fd_denied):
+    """Prove, every run, that the collector cannot open other processes' memory or environment.
+
+    Targets: pid 1 and every process of the notifier account (which holds the Ratatoskr key while
+    it runs). The positive control is that the fd list of the same targets stays readable, so the
+    boundary removes only memory access, not the observer's view.
+    """
+    aa_label = None
+    for f in ("/proc/self/attr/apparmor/current", "/proc/self/attr/current"):
+        text = read(ctx.p(f), 4096)
+        if text is not None and text.strip("\0\n "):
+            aa_label = text.strip("\0\n ")
+            break
+    confined = aa_label == COLLECTOR_PROFILE + " (enforce)"
+    targets = [1] + [p["pid"] for p in all_procs if p["user"] == NOTIFY_ACCOUNT and p["pid"] != 1]
+    users = {p["pid"]: p["user"] for p in all_procs}
+    probes = []
+    for pid in targets[:MAX_ISOLATION_TARGETS]:
+        d = ctx.p("/proc/%d" % pid)
+        try:
+            os.listdir(d + "/fd")
+            fd_list = True
+        except OSError:
+            fd_list = False
+        probes.append({"pid": pid, "user": users.get(pid), "mem": _probe_open(d + "/mem"),
+                       "environ": _probe_open(d + "/environ"), "fd_list": fd_list})
+    opened = ["%s of pid %d" % (k, x["pid"]) for x in probes for k in ("mem", "environ") if x[k] == "open"]
+    pid1 = probes[0]
+    ok = (confined and not opened and pid1["mem"] == "blocked" and pid1["environ"] == "blocked"
+          and pid1["fd_list"])
+    return {"profile": aa_label if confined else (label(aa_label, 80) if aa_label else None), "confined": confined, "ok": ok,
+            "opened": opened, "probes": probes, "fd_denied": len(fd_denied), "fd_denied_pids": fd_denied[:20]}
 
 
 def _kib(v):
@@ -978,13 +1039,16 @@ def collect(ctx):
     watched = set(pol["watched_comms"])
     all_procs = []
     fd_capped_pids = []
+    fd_denied = []
     for pid in proc_list(ctx):
         info = proc_info(ctx, pid, clk, bt, 4, uids)
         if info is None:
             continue
-        socks, gpu, fd_capped = fd_scan(ctx, pid)
+        socks, gpu, fd_capped, fd_refused = fd_scan(ctx, pid)
         if fd_capped:
             fd_capped_pids.append(pid)
+        if fd_refused:
+            fd_denied.append(pid)
         for s in socks:
             inode_owner.setdefault(s, []).append(pid)
         info["gpu"] = gpu
@@ -995,6 +1059,7 @@ def collect(ctx):
         info["supervised"] = supervised(raw_cg, unit_of(raw_cg)[0], pol, jobs)
         all_procs.append(info)
     by_pid = {p["pid"]: p for p in all_procs}
+    iso = isolation_check(ctx, all_procs, fd_denied)
 
     lst, exposed = [], []
     for l in listeners(ctx):
@@ -1090,6 +1155,13 @@ def collect(ctx):
         alerts.append({"key": "oom:%s:%s" % (e["time"], e["pid"]), "kind": "oom_kill", "severity": "critical",
                        "text": "kernel OOM killed %s pid %d (uid %d, unit %s, %d MiB anon) at %s" % (
                            e["comm"], e["pid"], e["uid"], e.get("unit"), e["anon_rss_mib"], e["time"])})
+    if not iso["confined"] or iso["opened"]:
+        # The boundary that keeps the notifier's key (and every other process's memory) out of the
+        # collector's reach is gone: critical, pushed to the owner (INFER-631).
+        alerts.append({"key": "isolation", "kind": "observer", "severity": "critical",
+                       "text": "collector isolation broken: %s" % (
+                           "opened " + ", ".join(iso["opened"][:6]) if iso["opened"]
+                           else "not confined by AppArmor profile %s (label %s)" % (COLLECTOR_PROFILE, iso["profile"] or "none"))})
     if fd_capped_pids:
         alerts.append({"key": "fd-scan-capped", "kind": "observer", "severity": "warning",
                        "text": "fd scan capped for pid %s (sockets or GPU use past the cap are not seen)"
@@ -1127,6 +1199,7 @@ def collect(ctx):
         "tmux_servers": tmux,
         "cron": crontabs(ctx, uids),
         "user_units": user_units(ctx),
+        "isolation": iso,
         "policy": {k: v for k, v in pol.items() if not k.startswith("_")},
     }
 
@@ -1196,6 +1269,12 @@ def summary_text(s):
         lines.append("oom kills (last %sh):" % s["policy"]["oom_window_hours"])
         for e in s["oom_kills"]:
             lines.append("  %s %s pid %d uid %d unit %s" % (e["time"], e["comm"], e["pid"], e["uid"], e.get("unit")))
+    iso = s.get("isolation")
+    if iso:
+        lines.append("isolation: %s; memory/environ %s for pid %s; fd scan refused for %d process(es)" % (
+            "confined (%s)" % iso["profile"] if iso["confined"] else "NOT CONFINED (%s)" % iso["profile"],
+            "OPEN" if iso["opened"] else "blocked", ", ".join(str(x["pid"]) for x in iso["probes"]),
+            iso["fd_denied"]))
     if s["sessions"]:
         lines.append("sessions:")
         for x in s["sessions"]:

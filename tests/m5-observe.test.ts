@@ -77,6 +77,8 @@ beforeEach(() => {
   put("/proc/meminfo", "MemTotal: 131072000 kB\nMemFree: 2000000 kB\nMemAvailable: 10485760 kB\nShmem: 0 kB\nSwapTotal: 8388608 kB\nSwapFree: 1048576 kB\n");
   put("/proc/loadavg", "3.10 2.00 1.00 1/500 999\n");
   put("/proc/sys/kernel/hostname", "m5\n");
+  // The installed unit runs under its AppArmor profile (INFER-631).
+  put("/proc/self/attr/apparmor/current", "m5-observe-collector (enforce)\n");
   put("/proc/pressure/memory", "some avg10=12.00 avg60=5.00 avg300=1.00 total=1\nfull avg10=3.00 avg60=1.00 avg300=0.50 total=1\n");
   put("/sys/class/drm/card0/device/mem_info_gtt_used", String(60 * 2 ** 30));
   put("/sys/class/drm/card0/device/mem_info_gtt_total", String(120 * 2 ** 30));
@@ -509,5 +511,40 @@ describe("m5-observe collector", () => {
     const p = snap.processes.find((x: any) => x.pid === 1020);
     expect(p.gpu.gtt_mib).toBe(0);
   });
-});
 
+  it("INFER-631: proves every run that the notifier's memory and environment stay closed", () => {
+    put("/etc/passwd", readFileSync(join(root, "etc/passwd"), "utf8") + "m5-notify:x:990:990::/nonexistent:/usr/sbin/nologin\n");
+    proc({ pid: 1, uid: 0, comm: "systemd", argv: ["/sbin/init"], rssKiB: 12000, cgroup: "/init.scope" });
+    proc({ pid: 1400, uid: 990, comm: "python3", argv: ["/usr/bin/python3", "-I", "/usr/local/libexec/m5-observe/notify.py"], rssKiB: 20000, cgroup: "/system.slice/m5-observe-notify.service" });
+    // Confined, and the kernel refused nothing it should have allowed: no isolation alert. The
+    // fake tree has no mem/environ files, so the probes are inconclusive ("gone") and ok stays false.
+    let snap = collect();
+    expect(snap.isolation).toMatchObject({ profile: "m5-observe-collector (enforce)", confined: true, ok: false, opened: [], fd_denied: 0 });
+    expect(snap.isolation.probes).toEqual([
+      { pid: 1, user: "root", mem: "gone", environ: "gone", fd_list: true },
+      { pid: 1400, user: "m5-notify", mem: "gone", environ: "gone", fd_list: true },
+    ]);
+    expect(snap.alerts.find((a: any) => a.key === "isolation")).toBeUndefined();
+    expect(snap.summary_text).toContain("isolation: confined (m5-observe-collector (enforce)); memory/environ blocked for pid 1, 1400");
+    // An openable mem file of the notifier (the boundary is gone) is a critical alert; the
+    // collector only opens it and never reads it.
+    put("/proc/1400/mem", "KEY-MATERIAL-NEVER-READ");
+    snap = collect();
+    expect(snap.isolation.opened).toEqual(["mem of pid 1400"]);
+    expect(snap.alerts.find((a: any) => a.key === "isolation")).toMatchObject({ severity: "critical", kind: "observer", text: "collector isolation broken: opened mem of pid 1400" });
+    expect(allOutput()).not.toContain("KEY-MATERIAL");
+    rmSync(join(root, "proc/1400/mem"));
+    // Not running under the profile (complain mode, unconfined, or the unit lost AppArmorProfile=).
+    for (const lbl of ["m5-observe-collector (complain)", "unconfined"]) {
+      put("/proc/self/attr/apparmor/current", lbl + "\n");
+      snap = collect();
+      expect(snap.isolation.confined).toBe(false);
+      expect(snap.alerts.find((a: any) => a.key === "isolation")).toMatchObject({ severity: "critical" });
+      expect(snap.summary_text).toContain("isolation: NOT CONFINED");
+    }
+    rmSync(join(root, "proc/self/attr/apparmor/current"));
+    snap = collect();
+    expect(snap.isolation).toMatchObject({ profile: null, confined: false });
+    expect(snap.alerts.find((a: any) => a.key === "isolation").text).toContain("not confined by AppArmor profile m5-observe-collector (label none)");
+  });
+});

@@ -19,6 +19,9 @@
 #   /usr/local/libexec/m5-observe/collect.py   the collector (byte-identical to <sha>)
 #   /etc/m5-observe/policy.json                supervised units and thresholds (kept if present)
 #   /etc/systemd/system/m5-observe.{service,timer}
+#   /etc/apparmor.d/m5-observe-collector       the collector's AppArmor profile, loaded in enforce
+#                                              mode: ptrace "read" only, no memory, environment or
+#                                              other mount namespaces (INFER-631)
 #   /usr/local/libexec/m5-observe/notify.py    owner push for critical alerts (INFER-616)
 #   /etc/systemd/system/m5-observe-notify.{service,timer}, account m5-notify (no capabilities)
 #   /etc/m5-observe/notify.env                 root 0600: only RATATOSKR_SEND_API_KEY,
@@ -41,6 +44,9 @@ LIBEXEC=/usr/local/libexec/m5-observe
 ETC=/etc/m5-observe
 STATE=/var/lib/m5-observe
 UNITS=/etc/systemd/system
+PROFILE_NAME=m5-observe-collector
+PROFILE=/etc/apparmor.d/$PROFILE_NAME
+PROBE_UNIT=m5-observe-isolation-probe.service
 cmd=${1:-}
 SHA=${2:-}
 REPO=${3:-}
@@ -52,6 +58,13 @@ die() { echo "ABORT: $*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || die "run as root (sudo)"
 command -v setfacl >/dev/null && command -v getfacl >/dev/null || die "setfacl/getfacl missing (apt install acl)"
 [ -x /usr/bin/python3 ] || die "/usr/bin/python3 missing"
+# The collector's memory isolation is an AppArmor profile (INFER-631): without enforcing AppArmor
+# the unit would not start, so refuse before anything changes.
+apparmor_ready() {
+  command -v apparmor_parser >/dev/null || { echo "apparmor_parser missing (apt install apparmor)"; return 1; }
+  [ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" = Y ] || { echo "AppArmor is not enabled in the kernel"; return 1; }
+  [ -r /sys/kernel/security/apparmor/profiles ] || { echo "AppArmor securityfs is not readable"; return 1; }
+}
 
 read -r -a READER_LIST <<<"$READERS"   # no glob expansion
 for u in "${READER_LIST[@]}"; do [[ $u =~ ^[a-z_][a-z0-9_-]*$ ]] || die "bad reader name: $u"; done
@@ -94,7 +107,8 @@ stage() {
   local f
   for f in deploy/m5-observe/collect.py deploy/m5-observe/policy.json deploy/m5-observe/m5-observe.service \
            deploy/m5-observe/m5-observe.timer deploy/m5-observe/notify.py \
-           deploy/m5-observe/m5-observe-notify.service deploy/m5-observe/m5-observe-notify.timer docs/m5-observe.md; do
+           deploy/m5-observe/m5-observe-notify.service deploy/m5-observe/m5-observe-notify.timer \
+           deploy/m5-observe/m5-observe-collector.apparmor docs/m5-observe.md; do
     git_ cat-file blob "$SHA:$f" >"$STAGE/$(basename "$f")" || die "$f is not in $SHA"
   done
 }
@@ -315,8 +329,70 @@ print("snapshot ok:", s["generated_at"], len(s["processes"]), "processes,", len(
   amb=$(systemctl show -p AmbientCapabilities --value m5-observe.service) || { echo "systemctl show failed"; fail=1; }
   [ "$(tr ' ' '\n' <<<"$caps" | sort | xargs)" = "cap_dac_read_search cap_sys_ptrace" ] || { echo "unit bounding set is not exactly the two read caps: $caps"; fail=1; }
   [ "$(tr ' ' '\n' <<<"$amb" | sort | xargs)" = "cap_dac_read_search cap_sys_ptrace" ] || { echo "unit ambient set is not exactly the two read caps: $amb"; fail=1; }
+  # The memory boundary (INFER-631): the reviewed profile, loaded in enforce mode, attached by the
+  # unit, and a behavioural probe that the running collector cannot open the notifier's memory.
+  apparmor_ready || fail=1
+  cmp -s "$STAGE/m5-observe-collector.apparmor" "$PROFILE" || { echo "DIFFERS from $SHA: $PROFILE"; fail=1; }
+  grep -qxF "$PROFILE_NAME (enforce)" /sys/kernel/security/apparmor/profiles || { echo "profile $PROFILE_NAME is not loaded in enforce mode"; fail=1; }
+  local aa
+  aa=$(systemctl show -p AppArmorProfile --value m5-observe.service) || aa=""
+  # Shown as "[<ignore flag> ]<name>": the profile must be required, not "-" (ignored if missing).
+  [[ $aa =~ ^((0|no|false)\ )?$PROFILE_NAME$ ]] || { echo "m5-observe.service does not require $PROFILE_NAME: '$aa'"; fail=1; }
+  [ "$fail" = 0 ] && isolation_probe || fail=1
   [ "$fail" = 0 ] && [ "$PROBE_FAIL" = 0 ] || return 1
   echo "verify OK"
+}
+
+# Start a sleeping process as the notifier account (the identity whose memory holds the Ratatoskr
+# key while notify.py runs), run the collector once, and require its snapshot to show that it
+# probed that process and the kernel refused /proc/<pid>/mem and /proc/<pid>/environ, while its
+# fd list (the observer's legitimate read) stayed readable. Also pid 1. Never reads memory: the
+# collector only opens and closes, and fails loudly if an open succeeds.
+isolation_probe() {
+  local pid rc=1 i target
+  if id -u "$NOTIFY_USER" >/dev/null 2>&1; then
+    systemctl stop "$PROBE_UNIT" 2>/dev/null || true
+    systemctl reset-failed "$PROBE_UNIT" 2>/dev/null || true
+    systemd-run --quiet --unit="$PROBE_UNIT" --uid="$NOTIFY_USER" --gid="$NOTIFY_USER" \
+      -p NoNewPrivileges=yes -p CapabilityBoundingSet= -p RuntimeMaxSec=170 -p MemoryMax=16M \
+      /usr/bin/sleep 160 || { echo "cannot start the isolation probe target"; return 1; }
+    pid=$(systemctl show -p MainPID --value "$PROBE_UNIT")
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || { echo "isolation probe target has no pid"; systemctl stop "$PROBE_UNIT" || true; return 1; }
+    target=$pid
+  else
+    echo "WARNING: $NOTIFY_USER does not exist: isolation probed against pid 1 only" >&2
+    target=1
+  fi
+  # A collector run already in progress when the target started cannot have probed it: retry.
+  for i in 1 2 3; do
+    systemctl start m5-observe.service || { echo "collector run failed: journalctl -u m5-observe"; rc=1; break; }
+    set +e
+    as_svc /usr/bin/python3 -I -c '
+import json, os, stat, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+st = os.fstat(fd)
+assert stat.S_ISREG(st.st_mode) and st.st_size <= (16 << 20), "not a bounded regular file"
+with os.fdopen(fd, "rb") as f:
+    iso = json.loads(f.read(16 << 20)).get("isolation") or {}
+target = int(sys.argv[2])
+probe = next((p for p in iso.get("probes", []) if p.get("pid") == target), None)
+if probe is None:
+    sys.exit(3)
+want = {"mem": "blocked", "environ": "blocked", "fd_list": True}
+bad = ["%s=%s" % (k, probe.get(k)) for k, v in want.items() if probe.get(k) != v]
+if not iso.get("confined") or not iso.get("ok") or bad or iso.get("opened"):
+    print("collector isolation NOT proven: confined=%s ok=%s opened=%s target %d %s" % (
+        iso.get("confined"), iso.get("ok"), iso.get("opened"), target, " ".join(bad)))
+    sys.exit(1)
+print("isolation ok: %s; pid %d (%s) mem/environ refused, fd list readable" % (iso.get("profile"), target, probe.get("user")))
+' "$STATE/snapshot.json" "$target"
+    rc=$?
+    set -e
+    [ "$rc" = 3 ] || break
+  done
+  [ "$target" = 1 ] || systemctl stop "$PROBE_UNIT" || true
+  [ "$rc" = 3 ] && echo "the collector never probed the isolation target pid $target"
+  [ "$rc" = 0 ]
 }
 
 case $cmd in
@@ -329,6 +405,8 @@ case $cmd in
     fi
     # The notifier's credential and an existing notifier account are checked before anything is
     # stopped: a problem there changes nothing.
+    apparmor_ready || die "the collector's AppArmor boundary cannot be installed; nothing was changed"
+    apparmor_parser -Q -K "$STAGE/m5-observe-collector.apparmor" || die "the AppArmor profile does not parse; nothing was changed"
     stage_notify_env
     if id -u "$NOTIFY_USER" >/dev/null 2>&1; then
       check_account "$NOTIFY_USER" || die "notifier account check failed; nothing was changed"
@@ -359,6 +437,11 @@ case $cmd in
     else
       install -o root -g root -m 0644 "$STAGE/policy.json" "$ETC/policy.json"
     fi
+    [ ! -L "$PROFILE" ] || die "$PROFILE is a symlink; the timer stays disabled and nothing was started"
+    install -o root -g root -m 0644 "$STAGE/m5-observe-collector.apparmor" "$PROFILE"
+    apparmor_parser -r "$PROFILE" || die "cannot load $PROFILE; the timer stays disabled and nothing was started"
+    grep -qxF "$PROFILE_NAME (enforce)" /sys/kernel/security/apparmor/profiles \
+      || die "$PROFILE_NAME is not in enforce mode; the timer stays disabled and nothing was started"
     install -o root -g root -m 0644 "$STAGE/m5-observe.service" "$UNITS/m5-observe.service"
     install -o root -g root -m 0644 "$STAGE/m5-observe.timer" "$UNITS/m5-observe.timer"
     install -o root -g root -m 0644 "$STAGE/m5-observe-notify.service" "$UNITS/m5-observe-notify.service"
@@ -430,8 +513,10 @@ sys.exit(0 if ok else 1)
   remove)
     for u in m5-observe-notify.timer m5-observe.timer; do systemctl disable --now "$u" 2>/dev/null || true; done
     for u in m5-observe-notify.service m5-observe.service; do systemctl stop "$u" 2>/dev/null || true; done
+    systemctl stop "$PROBE_UNIT" 2>/dev/null || true
     rm -f "$UNITS/m5-observe.service" "$UNITS/m5-observe.timer" "$UNITS/m5-observe-notify.service" "$UNITS/m5-observe-notify.timer"
     systemctl daemon-reload
+    if [ -f "$PROFILE" ]; then apparmor_parser -R "$PROFILE" 2>/dev/null || true; rm -f "$PROFILE"; fi
     rm -rf "$LIBEXEC" "$STATE" "$NOTIFY_STATE"
     rm -f "$ETC/notify.env"
     echo "removed (kept $ETC/policy.json and the $SVC_USER/$NOTIFY_USER accounts; userdel to drop them)"
