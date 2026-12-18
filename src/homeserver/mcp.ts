@@ -12,7 +12,7 @@ import { randomUUID } from "node:crypto";
 import { clampMaxTokensForModel, maxTokensTier, reservationMaxTokens, type HomeserverConfig } from "./config.js";
 import { getRunningSnapshot, listModels } from "./model-admin.js";
 import { admitHostMemoryWithLease, dispatchHoldingLease, type HostMemoryAdmissionDeps, type StartLease } from "./host-memory-admission.js";
-import { AdmissionCancelled, AdmissionController, AdmissionRejected, type Lane } from "./admission.js";
+import { AdmissionCancelled, AdmissionController, AdmissionRejected, type AdmissionRejectionReason, type Lane } from "./admission.js";
 import { recordUsage, type QuotaReservation } from "./quota.js";
 import { quotaScopeForPrincipal, describeQuotaFailure, type QuotaFailureDetail } from "./quota-error.js";
 import { reconcileCredits, recordUsage as recordCreditUsage } from "./keystore.js";
@@ -817,6 +817,11 @@ export interface RunChatArgs {
   clientClosed?: AbortSignal;
   /** ask_batch: re-checked after admission, before dispatch; false rolls the item back unbilled. */
   stillAuthorized?: () => boolean;
+  /**
+   * INFER-638: an async-job task. Its busy refusals are retried inside the job and reported in the
+   * job's results, not answered to a client, so they stay out of the admission busy counts.
+   */
+  admissionInternal?: boolean;
 }
 
 export type RunChatResult =
@@ -1174,6 +1179,8 @@ export async function runChatCompletion(
       keyMaxParallel: principal.maxParallel,
       keyInflight: inflight.current(principal.alias),
       keyId: principal.alias,
+      route: "ask",
+      ...(args.admissionInternal === true ? { internalRetry: true } : {}),
     }, args.abortSignal);
   } catch (err) {
     if (err instanceof AdmissionCancelled) {
@@ -1225,6 +1232,7 @@ export async function runChatCompletion(
     startLease = lease;
     if (memoryRejection !== null) {
       release();
+      if (args.admissionInternal !== true) controller.recordRejection("memory_admission");
       rollbackUnrun(memoryRejection.code);
       recordRequest({
         model: canonModel,
@@ -1951,6 +1959,8 @@ async function callTool(
       ...(contentCapture === "suppressed" ? { contentCapture } : {}),
       ...(ctx.signal === undefined ? {} : { abortSignal: ctx.signal }),
       ...(ctx.clientClosed === undefined ? {} : { clientClosed: ctx.clientClosed }),
+      // Only the async job runner sets jobStillAuthorized (see runAskJob's callTool).
+      ...(ctx.jobStillAuthorized === undefined ? {} : { admissionInternal: true }),
       // Final pre-dispatch check (Codex rounds 6–7): a batch item, and any ask carrying key-granted
       // attachments, re-checks its exact credential; the latter also re-checks the grant is unchanged.
       ...(ctx.signal !== undefined || ctx.jobStillAuthorized !== undefined || (filesAccess?.mode === "key" && files !== undefined && files.length > 0) ? {
@@ -2007,6 +2017,9 @@ async function callTool(
       },
     );
     const structured = JSON.parse(out.text) as { refusal?: unknown; retry_after_seconds?: unknown };
+    // INFER-638: a code_loop start refused for capacity is a client-visible busy answer too.
+    const busyReason = out.isError ? CODE_LOOP_BUSY_REASONS.get(structured.refusal as string) : undefined;
+    if (busyReason !== undefined) ctx.controller.recordRejection(busyReason);
     // INFER-604: a memory refusal is an expected resource answer (degraded, not a gateway fault),
     // with the same machine-readable code and wait as the other MCP tools.
     if (out.isError && MEMORY_REFUSAL_CODES.has(structured.refusal as string)) {
@@ -2029,6 +2042,20 @@ type ToolCallOutcome = Awaited<ReturnType<typeof callTool>>;
 
 /** Host-memory admission refusals (INFER-604): resource answers, never gateway faults. */
 const MEMORY_REFUSAL_CODES: ReadonlySet<string> = new Set(["insufficient_memory", "memory_admission_unavailable", "m5_memory_busy"]);
+/** INFER-638: async-job submission refusals that mean "busy": per-credential vs gateway-wide caps. */
+const ASK_JOB_BUSY_REASONS: ReadonlyMap<AskJobSubmitRefusal, AdmissionRejectionReason> = new Map([
+  ["owner_active_limit", "job_key_limit"],
+  ["owner_retained_limit", "job_key_limit"],
+  ["gateway_active_limit", "job_gateway_limit"],
+  ["gateway_retained_limit", "job_gateway_limit"],
+]);
+/** INFER-638: code_loop start refusals that mean "busy", by admission reason. */
+const CODE_LOOP_BUSY_REASONS: ReadonlyMap<string, AdmissionRejectionReason> = new Map([
+  ["maintenance", "maintenance"],
+  ["busy", "lane_busy"],
+  ["lease-unavailable", "gpu_lease"],
+  ...[...MEMORY_REFUSAL_CODES].map((code) => [code, "memory_admission"] as const),
+]);
 
 interface AskBatchEntry {
   reasoning_content?: string | null;
@@ -2758,6 +2785,9 @@ async function runAskJobTool(name: AskJobToolName, args: Record<string, unknown>
     // Scoped by the capture mode too, so a replay can never confirm a suppression the original lacked.
     : `${batchCapture === CONTENT_CAPTURE_NONE || ctx.contentCapture === "suppressed" ? "suppressed" : "default"}:${idempotencyKey as string}`);
   if (!submitted_.ok) {
+    // INFER-638: a job-store capacity refusal is a retryable busy answer; count it once here.
+    const busyReason = ASK_JOB_BUSY_REASONS.get(submitted_.reason);
+    if (busyReason !== undefined) ctx.controller.recordRejection(busyReason);
     return { text: askJobRefusalText(submitted_.reason, store.jobLimits), isError: true,
       meta: submitted_.reason === "credential_invalid" ? { m5_code: "invalid_api_key", retryable: false }
         : { m5_code: submitted_.reason === "too_many_tasks" ? "invalid_request" : "job_limit", retryable: submitted_.reason !== "too_many_tasks" },

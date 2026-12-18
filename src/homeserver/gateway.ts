@@ -118,7 +118,7 @@ import { handleOAuthRequest, isOAuthAccessToken, OAUTH_PUBLIC_PATHS, protectedRe
 import { getCurrentModelLifecycleStartAtMsByModel } from "./model-lifecycle.js";
 import { diagnoseModelResidency, type ModelResidencyDiagnostic, type ModelResidencyFacts } from "./model-residency.js";
 import { startModelLifecycleObserver } from "./model-lifecycle-observer.js";
-import { canonicalizeModelFromTrustedCatalogue, canonicalizeModelTrusted, getTrustedCatalogue, warmCatalogue } from "./catalogue.js";
+import { canonicalizeModelFromTrustedCatalogue, canonicalizeModelTrusted, getTrustedCatalogue, peekTrustedCatalogue, warmCatalogue } from "./catalogue.js";
 import { modelFailureBackoffFor } from "./model-failure-backoff-state.js";
 import { IncidentWindowOptionsError, queryIncidentWindow } from "./incident-window.js";
 import { configuredDelegateModelIds, isComputeNodeId, orinEnabled, probeOrin, runOrinChat } from "./nodes.js";
@@ -141,6 +141,7 @@ import {
   submitImageJob,
   getImageJob,
   cancelImageJob,
+  listActiveImageJobs,
   type ImageJobSubmission,
 } from "./image-jobs.js";
 import {
@@ -1339,6 +1340,8 @@ async function admitAndMeterLogged(
   lctx: LogCtx,
   handler: () => Promise<MeteredResult>,
   surface: "chat" | "systemone" | "embedding" = "chat",
+  /** Occupancy-view route label when it differs from `surface` (INFER-638), e.g. `delegate`. */
+  admissionRoute?: string,
 ): Promise<void> {
   // Lifetime credit cap (non-resetting). Refuse BEFORE any inference if the key has spent
   // its budget. Distinct from the daily-resetting quota below: this never frees up on its own.
@@ -1507,6 +1510,7 @@ async function admitAndMeterLogged(
           keyMaxParallel: principal.maxParallel,
           keyInflight: keyInflight.get(principal.alias) ?? 0,
           keyId: principal.alias,
+          route: admissionRoute ?? surface,
         }, admissionGone.signal),
       );
       // A grant and disconnect can meet before this continuation runs. Release that grant
@@ -1715,6 +1719,7 @@ function evalLaneController(controller: AdmissionController, cfg: HomeserverConf
   let lane = evalLaneControllers.get(controller);
   if (lane === undefined) {
     lane = new AdmissionController({
+      laneName: "eval_cpu",
       maxInflight: cfg.evalCpuMaxInflight ?? 4,
       // Owners wait briefly for a CPU slot; guests get 503 at the cap, as on the main lane.
       ownerQueueMaxMs: Math.min(cfg.ownerQueueMaxMs, 30_000),
@@ -3562,6 +3567,7 @@ async function handleAudioTranscription(
     lctx.retryAfterS = cfg.busyRetryAfterSeconds;
     lctx.admission = "busy";
     recordAdmissionRejection(principal.tier);
+    controller.recordRejection("lane_busy");
     sendError(res, makeError("server_busy", { retryAfterSeconds: cfg.busyRetryAfterSeconds }));
     return;
   }
@@ -3784,6 +3790,7 @@ async function handleAudioTranscriptionAdmitted(
       keyMaxParallel: principal.maxParallel,
       keyInflight: keyInflight.get(principal.alias) ?? 0,
       keyId: principal.alias,
+      route: "audio",
     });
     const waited = Date.now() - admitStart;
     lctx.queueWaitMs = waited > 5 ? waited : null;
@@ -4038,6 +4045,7 @@ async function handleImageGeneration(
     lctx.retryAfterS = retryAfterSeconds;
     lctx.admission = "busy";
     recordAdmissionRejection(principal.tier);
+    controller.recordRejection("maintenance");
     sendError(res, makeError("server_busy", { retryAfterSeconds }));
     return;
   }
@@ -4144,6 +4152,8 @@ async function handleImageGeneration(
       keyMaxParallel: principal.maxParallel,
       keyInflight: keyInflight.get(principal.alias) ?? 0,
       keyId: principal.alias,
+      route: "image",
+      displayModel: parsed.model,
     });
     const waited = Date.now() - admitStart;
     lctx.queueWaitMs = waited > 5 ? waited : null;
@@ -4305,7 +4315,7 @@ async function handleAdminLoad(req: IncomingMessage, res: ServerResponse,
     // Model loading is unmetered admin work, but it shares inference slots and maintenance
     // exclusion. Check memory only after the slot is held, immediately before backend start.
     release = await controller.acquire({ lane: principal.tier as Lane,
-      requestedModel: body.modelKey, keyId: principal.alias,
+      requestedModel: body.modelKey, keyId: principal.alias, route: "admin_load",
       keyMaxParallel: principal.maxParallel, keyInflight: keyInflight.get(principal.alias) ?? 0 });
     lctx.admission = "admitted";
     incInflight(principal.alias);
@@ -5104,6 +5114,69 @@ async function handleRenderRoute(
     const cls = ({ 400: "invalid_request_error", 404: "not_found", 409: "conflict", 413: "payload_too_large", 429: "rate_limited", 503: "service_unavailable" } as const)[err.status];
     refuse(err.status, cls, err.message);
   }
+}
+
+/**
+ * INFER-638: the admin admission view shows a model only when it is a server-owned id: the trusted
+ * backend catalogue or a model this gateway is configured to serve. Anything else is "unknown".
+ */
+function adminTrustedModel(cfg: HomeserverConfig): (model: string) => boolean {
+  const configured = new Set<string>([
+    ...configuredDelegateModelIds(cfg),
+    cfg.codeLoopModel,
+    ...cfg.systemOneModels,
+    ...cfg.embeddingModels,
+    ...(cfg.evalCpuModels ?? []).map((m) => m.id),
+    ...IMAGE_MODEL_IDS,
+    ...transcriptionModelsFor(cfg),
+  ]);
+  // peek, not get: reading the view must never start a catalogue refresh (a backend call).
+  const catalogue = peekTrustedCatalogue();
+  return (model) => catalogue.has(model) || configured.has(model);
+}
+
+/**
+ * INFER-638: content-blind view of queued/running async jobs for `GET /admin/admission`. A store
+ * that is switched off reports so; stores that cannot be listed cheaply are named under
+ * `notCovered`. Their GPU work still shows in the admission slots while it runs.
+ */
+function adminAsyncJobs(cfg: HomeserverConfig, askJobStore: AskJobStoreHandle | undefined): {
+  ask: { enabled: boolean; jobs: Array<{ id: string; state: string; tasks: number; done: number; failed: number; queuePosition: number | null; createdAt: string; startedAt: string | null }> };
+  image: { enabled: boolean; total: number; jobs: ReturnType<typeof listActiveImageJobs>["jobs"] };
+  notCovered: Array<{ store: string; reason: string }>;
+} {
+  const askEnabled = cfg.askJobs === "on" && askJobStore !== undefined;
+  const imageEnabled = cfg.imageUrl !== "";
+  return {
+    ask: {
+      enabled: askEnabled,
+      jobs: askEnabled
+        ? askJobStore.activeAcrossOwners().map((job) => ({
+            id: job.job_id,
+            state: job.state,
+            tasks: job.task_count,
+            done: job.done,
+            failed: job.failed,
+            queuePosition: job.queue_position,
+            createdAt: job.created_at,
+            startedAt: job.started_at,
+          }))
+        : [],
+    },
+    image: imageEnabled ? imageJobsView(listActiveImageJobs(), adminTrustedModel(cfg)) : { enabled: false, total: 0, jobs: [] },
+    notCovered: [
+      { store: "code_loop", reason: "durable per-run files on disk; each turn appears in slots as route chat" },
+      { store: "render", reason: "owned by the separate krutrok render runner; not a gateway GPU slot" },
+    ],
+  };
+}
+
+function imageJobsView(
+  list: ReturnType<typeof listActiveImageJobs>,
+  trusted: (model: string) => boolean,
+): { enabled: true; total: number; jobs: ReturnType<typeof listActiveImageJobs>["jobs"] } {
+  // Persisted labels are re-checked on read, like the slots: only server-owned ids are shown.
+  return { enabled: true, total: list.total, jobs: list.jobs.map((j) => ({ ...j, model: trusted(j.model) ? j.model : "unknown" })) };
 }
 
 export async function handleRequest(
@@ -6182,6 +6255,7 @@ export async function handleRequest(
         lctx.errorClass = "server_busy";
         lctx.retryAfterS = cfg.busyRetryAfterSeconds;
         lctx.admission = "busy";
+        controller.recordRejection("lane_busy");
         sendError(res, makeError("server_busy", { retryAfterSeconds: cfg.busyRetryAfterSeconds }));
         return;
       }
@@ -6555,7 +6629,9 @@ export async function handleRequest(
           lctx,
           executionFeedbackOwner(principal),
           hostMemoryDeps,
-        )
+        ),
+        "chat",
+        "delegate",
       );
       return;
     }
@@ -7333,6 +7409,19 @@ export async function handleRequest(
       lctx.admission = "n/a";
       return;
     }
+    // INFER-638: who holds the GPU slots, who waits, recent server_busy reasons and active async
+    // jobs. Read-only and content-blind: aliases, model ids, route labels, states and timings only.
+    if (path === "/admin/admission" && method === "GET") {
+      if (!requireAdmin()) return;
+      sendJson(res, 200, {
+        ...controller.occupancy(adminTrustedModel(cfg)),
+        asyncJobs: adminAsyncJobs(cfg, askJobStore),
+      });
+      lctx.status = 200;
+      lctx.outcome = "ok";
+      lctx.admission = "n/a";
+      return;
+    }
     if (path === "/admin/maintenance" && method === "POST") {
       if (!requireAdmin()) return;
       if (maintenanceWindow?.isBusy() === true) {
@@ -7478,6 +7567,12 @@ export async function handleRequest(
     throw err;
   } finally {
     lctx.totalMs = Date.now() - startMs;
+    // INFER-638: every host-memory refusal ends here with this outcome, whichever handler made it.
+    if (lctx.outcome === "memory_refused") controller.recordRejection("memory_admission");
+    // The SystemOne proxy maps a backend 503 to a client-visible server_busy after admission.
+    else if (lctx.errorClass === "server_busy" && lctx.outcome === "upstream_unavailable") {
+      controller.recordRejection("upstream_busy");
+    }
     if (traceHandle?.enabled) {
       const traceOutcome = traceOutcomeOverride ?? lctx.outcome;
       const traceErrorClass = traceErrorClassOverride ?? lctx.errorClass;

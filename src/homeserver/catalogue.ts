@@ -74,6 +74,14 @@ export async function warmCatalogue(): Promise<Set<string>> {
   return cache;
 }
 
+/**
+ * The cached set as it stands, without kicking a refresh (INFER-638): for read-only diagnostics
+ * that must never cause a backend call. May be stale or empty; callers treat absence as untrusted.
+ */
+export function peekTrustedCatalogue(): ReadonlySet<string> {
+  return cache;
+}
+
 /** The current cached resident set (synchronous; may be empty before the first refresh). */
 export function getTrustedCatalogue(): Set<string> {
   maybeRefresh();

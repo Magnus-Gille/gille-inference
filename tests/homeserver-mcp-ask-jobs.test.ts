@@ -98,6 +98,7 @@ beforeAll(async () => {
   keys["hostNarrow"] = mint("jobs-host-narrow", "owner", "agent", 1);
   keys["hostA"] = mint("jobs-host-a", "owner", "agent", 4);
   keys["ownerInference"] = mint("jobs-owner-inference", "owner", "inference", 1);
+  keys["admin"] = mint("jobs-admin", "owner", "admin", 1);
   narrowHost = () => keystore.restrictKey("jobs-host-narrow", { scope: "ask" });
 
   mcp = await import("../src/homeserver/mcp.js");
@@ -127,6 +128,11 @@ async function rpc(key: string, method: string, params?: unknown): Promise<any> 
   return res.json();
 }
 const tool = (key: string, name: string, args: Record<string, unknown>) => rpc(key, "tools/call", { name, arguments: args });
+async function admissionRejections(): Promise<{ total: number; byReason: Record<string, number> }> {
+  const res = await fetch(`http://127.0.0.1:${gatewayPort}/admin/admission`, { headers: { authorization: `Bearer ${keys["admin"]}` } });
+  expect(res.status).toBe(200);
+  return (await res.json()).rejections;
+}
 const task = (n: number, extra: Record<string, unknown> = {}) => ({ model: "mellum", prompt: `TASK-${n}`, ...extra });
 
 async function submit(key: string, tasks: unknown[]): Promise<string> {
@@ -232,9 +238,14 @@ describe("asynchronous ask jobs", () => {
     const second = await submit(keys["serial"]!, [task(3), task(4)]);
     const queued = (await tool(keys["serial"]!, "job_status", { job_id: second })).result.structuredContent;
     expect(queued).toMatchObject({ state: "queued", queue_position: 1 });
+    const rejectionsBefore = await admissionRejections();
     const third = await tool(keys["serial"]!, "submit_batch", { tasks: [task(5)] });
     expect(third.result.isError).toBe(true);
     expect(third.result._meta).toMatchObject({ m5_code: "job_limit", retryable: true });
+    // INFER-638: the per-credential cap refusal is counted once in the admin view.
+    const rejectionsAfter = await admissionRejections();
+    expect(rejectionsAfter.byReason.job_key_limit).toBe(rejectionsBefore.byReason.job_key_limit + 1);
+    expect(rejectionsAfter.total).toBe(rejectionsBefore.total + 1);
 
     const cancelled = (await tool(keys["serial"]!, "job_cancel", { job_id: second })).result.structuredContent;
     expect(cancelled).toMatchObject({ state: "cancelled", done: 2, succeeded: 0 });

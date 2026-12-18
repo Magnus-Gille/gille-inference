@@ -39,6 +39,43 @@ describe("AskJobStore", () => {
     expect(page.nextOffset).toBeNull();
   });
 
+  it("lists active jobs across owners without the owner binding (INFER-638)", async () => {
+    const s = store();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const slow = runner({ runTask: async (index) => { await gate; return { index, ok: true, note: "" }; } });
+    const first = s.submit("key:hash-a", ids(2), slow);
+    const second = s.submit("key:hash-b", ids(1), slow);
+    const active = s.activeAcrossOwners();
+    expect(active.map((j) => j.job_id)).toEqual([
+      first.ok ? first.summary.job_id : "",
+      second.ok ? second.summary.job_id : "",
+    ]);
+    expect(active.map((j) => j.state)).toEqual(["running", "queued"]);
+    expect(JSON.stringify(active)).not.toContain("hash-");
+    release();
+    await s.idle();
+    expect(s.activeAcrossOwners()).toEqual([]);
+  });
+
+  it("an admin listing never drops a job whose credential check fails (review P1)", async () => {
+    const s = store();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    let valid = true;
+    const slow = runner({ runTask: async (index) => { await gate; return { index, ok: true, note: "" }; } });
+    const flaky = runner({ checkCredential: () => (valid ? 1 : null) });
+    s.submit("key:a", ids(1), slow);
+    const queued = s.submit("key:b", ids(1), flaky);
+    const id = queued.ok ? queued.summary.job_id : "";
+    valid = false;
+    expect(s.activeAcrossOwners().map((j) => j.job_id)).toContain(id);
+    valid = true;
+    expect(s.status("key:b", id)).toMatchObject({ state: "queued" });
+    release();
+    await s.idle();
+  });
+
   it("hides a job from every other owner and refuses non-string ids", async () => {
     const s = store();
     const sub = s.submit("a", ids(1), runner());

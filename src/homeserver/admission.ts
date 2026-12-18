@@ -34,10 +34,51 @@ export interface AdmissionState {
   maintenanceScope?: MaintenanceScope;
 }
 
+/**
+ * Why a request was refused as busy with a 503 (INFER-638): `server_busy`, or `m5_memory_busy`
+ * for `memory_admission`. The first four come from the
+ * controller itself. The gateway records `memory_admission` when host-memory admission refuses a
+ * model start, `lane_busy` when a single-flight lane (audio upload, embedding) is occupied, and
+ * `upstream_busy` when an admitted request's backend answered 503 and the client got `server_busy`,
+ * `gpu_lease` when a code_loop start could not take the GPU lease, and `job_key_limit` /
+ * `job_gateway_limit` when an async ask-job submission hit a per-credential or gateway-wide cap.
+ */
+export type AdmissionRejectionReason =
+  | "maintenance"
+  | "key_parallel_cap"
+  | "at_capacity"
+  | "owner_queue_timeout"
+  | "memory_admission"
+  | "lane_busy"
+  | "upstream_busy"
+  | "gpu_lease"
+  | "job_key_limit"
+  | "job_gateway_limit";
+
+export const ADMISSION_REJECTION_REASONS: readonly AdmissionRejectionReason[] = Object.freeze([
+  "maintenance",
+  "key_parallel_cap",
+  "at_capacity",
+  "owner_queue_timeout",
+  "memory_admission",
+  "lane_busy",
+  "upstream_busy",
+  "gpu_lease",
+  "job_key_limit",
+  "job_gateway_limit",
+]);
+
+/** Most queued waiters one occupancy snapshot lists per controller; `queuedTotal` counts them all. */
+export const ADMISSION_QUEUE_VIEW_LIMIT = 50;
+
+/** Rolling window over which `occupancy().rejections` counts refusals. */
+export const ADMISSION_REJECTION_WINDOW_MS = 5 * 60_000;
+const REJECTION_BUCKET_MS = 10_000;
+
 export type AdmissionResult =
   | { decision: "admit" }
   | { decision: "queue"; maxWaitMs: number } // owner only
-  | { decision: "reject"; status: 503; retryAfterSeconds: number };
+  | { decision: "reject"; status: 503; retryAfterSeconds: number; reason: AdmissionRejectionReason };
 
 export interface AdmissionRequest {
   lane: Lane;
@@ -45,6 +86,73 @@ export interface AdmissionRequest {
   keyMaxParallel: number; // per-key in-flight cap
   keyInflight: number; // this key's current in-flight count (caller snapshot; controller also tracks internally)
   keyId?: string; // stable identity for this key; required for drainQueue per-key re-check
+  /** Short fixed route label for the admin occupancy view (INFER-638), e.g. `chat`, `ask`. */
+  route?: string;
+  /** Occupancy-view attribution when `keyId`/`requestedModel` describe a worker, not the caller. */
+  displayKey?: string;
+  displayModel?: string | null;
+  /**
+   * A gateway-internal retry loop (the async image worker) whose refusals are not client-visible;
+   * they are left out of the busy-refusal counts.
+   */
+  internalRetry?: boolean;
+}
+
+/** One admitted GPU slot, content-blind (INFER-638). */
+export interface AdmissionSlotView {
+  id: number;
+  kind: "request" | "background";
+  lane: Lane | null;
+  key: string | null;
+  model: string | null;
+  route: string | null;
+  admittedAt: string;
+  ageMs: number;
+  /** True when the request waited in the owner queue before admission. */
+  queued: boolean;
+}
+
+/** One owner request waiting for a slot, content-blind (INFER-638). */
+export interface AdmissionQueuedView {
+  id: number;
+  position: number;
+  lane: Lane;
+  key: string | null;
+  model: string | null;
+  route: string | null;
+  enqueuedAt: string;
+  waitMs: number;
+  /** True when this waiter is held back by its own key's parallel cap, not a global slot. */
+  keyCapped: boolean;
+}
+
+/** A linked lane controller (e.g. the CPU eval lane) shown beside the GPU slots. */
+export interface AdmissionLaneOccupancy {
+  lane: string;
+  maxInflight: number;
+  inflight: number;
+  slots: AdmissionSlotView[];
+  queued: AdmissionQueuedView[];
+  queuedTotal: number;
+}
+
+export interface AdmissionOccupancy {
+  observedAt: string;
+  coverage: "gateway_admitted_only";
+  maxInflight: number;
+  inflight: number;
+  maintenance: MaintenanceScope | "off";
+  slots: AdmissionSlotView[];
+  /** The oldest ADMISSION_QUEUE_VIEW_LIMIT waiters; `queuedTotal` is the full depth. */
+  queued: AdmissionQueuedView[];
+  queuedTotal: number;
+  /** Linked lanes with their own slots (not GPU); their refusals count in `rejections`. */
+  lanes: AdmissionLaneOccupancy[];
+  rejections: {
+    windowSeconds: number;
+    total: number;
+    byReason: Record<AdmissionRejectionReason, number>;
+  };
 }
 
 export interface AdmissionConfig {
@@ -94,6 +202,7 @@ export function admit(
       decision: "reject",
       status: 503,
       retryAfterSeconds: cfg.maintenanceRetryAfterSeconds ?? MAINTENANCE_RETRY_AFTER_DEFAULT,
+      reason: "maintenance",
       wouldSwapModel,
     };
   }
@@ -102,7 +211,7 @@ export function admit(
   if (req.keyInflight >= req.keyMaxParallel) {
     const retryAfterSeconds =
       req.lane === "owner" ? Math.max(1, Math.ceil(cfg.ownerQueueMaxMs / 1000)) : 1;
-    return { decision: "reject", status: 503, retryAfterSeconds, wouldSwapModel };
+    return { decision: "reject", status: 503, retryAfterSeconds, reason: "key_parallel_cap", wouldSwapModel };
   }
 
   // Rule 2 — free slot.
@@ -116,6 +225,7 @@ export function admit(
       decision: "reject",
       status: 503,
       retryAfterSeconds: cfg.retryAfterAtCapSeconds,
+      reason: "at_capacity",
       wouldSwapModel,
     };
   }
@@ -125,10 +235,54 @@ export function admit(
 }
 
 export class AdmissionRejected extends Error {
-  constructor(public retryAfterSeconds: number) {
+  constructor(
+    public retryAfterSeconds: number,
+    public reason: AdmissionRejectionReason = "at_capacity",
+  ) {
     super("server_busy");
     this.name = "AdmissionRejected";
   }
+}
+
+function emptyRejectionCounts(): Record<AdmissionRejectionReason, number> {
+  return { maintenance: 0, key_parallel_cap: 0, at_capacity: 0, owner_queue_timeout: 0, memory_admission: 0, lane_busy: 0, upstream_busy: 0, gpu_lease: 0,
+    job_key_limit: 0, job_gateway_limit: 0 };
+}
+
+interface SlotMeta {
+  id: number;
+  kind: "request" | "background";
+  lane: Lane | null;
+  key: string | null;
+  model: string | null;
+  route: string | null;
+  admittedAtMs: number;
+  queued: boolean;
+}
+
+/**
+ * Model ids reach admission from request bodies (an owner with an empty allow-list may name any
+ * string), so the view shows a model only when the caller-supplied predicate vouches for it as a
+ * server-owned id, and the bounded sentinel "unknown" otherwise. Without a predicate nothing is
+ * trusted.
+ */
+export type TrustedModelPredicate = (model: string) => boolean;
+function displayModel(value: string | null, trusted: TrustedModelPredicate | undefined): string | null {
+  if (value === null) return null;
+  return typeof value === "string" && trusted?.(value) === true ? value : "unknown";
+}
+
+function slotMeta(id: number, req: AdmissionRequest, admittedAtMs: number, queued: boolean): SlotMeta {
+  return {
+    id,
+    kind: "request",
+    lane: req.lane,
+    key: req.displayKey ?? req.keyId ?? null,
+    model: req.displayModel !== undefined ? req.displayModel : req.requestedModel,
+    route: req.route ?? null,
+    admittedAtMs,
+    queued,
+  };
 }
 
 export class AdmissionCancelled extends Error {
@@ -145,6 +299,9 @@ interface Waiter {
   cleanup: () => void;
   keyId: string | undefined; // carried for per-key re-check in drainQueue
   keyMaxParallel: number; // cap at enqueue time
+  id: number; // occupancy-view identity, reused as the slot id on admission
+  req: AdmissionRequest;
+  enqueuedAtMs: number;
 }
 
 /**
@@ -175,7 +332,14 @@ export class AdmissionController {
   private keyInflight = new Map<string, number>();
   /** A single preemptible, lowest-priority measurement lease (never a caller request). */
   private background: { abort: () => void; drained: Promise<void>; release: () => void } | null = null;
+  /** INFER-638: content-blind metadata for each held slot, for the admin occupancy view. */
+  private slots = new Map<number, SlotMeta>();
+  private nextOccupancyId = 1;
+  /** Rejection counts in fixed time buckets; pruned to the rolling window on every write/read. */
+  private rejectionBuckets: Array<{ startMs: number; counts: Record<AdmissionRejectionReason, number> }> = [];
   private now: () => number;
+  /** Clock for the rejection window; monotonic in production, the injected clock in tests. */
+  private monotonicNow: () => number;
   /**
    * INFER-597: a lane controller (the CPU eval lane) has its own slots but no fence of its own:
    * it obeys the main controller's maintenance state, so an exclusive window closes every lane.
@@ -183,6 +347,8 @@ export class AdmissionController {
   private readonly maintenanceSource: AdmissionController | null;
   /** Lane controllers that follow this one's fence (drain includes them; lifting it wakes them). */
   private readonly lanes: AdmissionController[] = [];
+  /** Name of this controller when it is a linked lane, for the occupancy view (INFER-638). */
+  private readonly laneName: string;
 
   constructor(cfg: {
     maxInflight: number;
@@ -195,7 +361,12 @@ export class AdmissionController {
     now?: () => number;
     /** Follow this controller's maintenance fence instead of keeping one (INFER-597). */
     maintenanceSource?: AdmissionController;
+    /** Label for a linked lane in the occupancy view (INFER-638). */
+    laneName?: string;
+    /** Injectable monotonic clock for the rejection window (tests). Defaults to `now`, else performance.now. */
+    monotonicNow?: () => number;
   }) {
+    this.laneName = cfg.laneName ?? "lane";
     this.maintenanceSource = cfg.maintenanceSource ?? null;
     if (this.maintenanceSource !== null) {
       // INFER-597: one per-key in-flight map for the main controller and its lanes, so a key's
@@ -210,6 +381,7 @@ export class AdmissionController {
       cfg.maintenanceRetryAfterSeconds ?? MAINTENANCE_RETRY_AFTER_DEFAULT;
     this.maintenanceMode = cfg.maintenanceMode ?? false;
     this.now = cfg.now ?? Date.now;
+    this.monotonicNow = cfg.monotonicNow ?? cfg.now ?? (() => performance.now());
     if (cfg.startupExclusiveUntilMs !== undefined && !Number.isSafeInteger(cfg.startupExclusiveUntilMs)) {
       throw new Error("startupExclusiveUntilMs must be an integer epoch timestamp");
     }
@@ -297,10 +469,13 @@ export class AdmissionController {
     if (decision.decision === "admit") {
       this.inflight++;
       this.incKeyInflight(req.keyId);
-      return this.makeRelease(req.keyId);
+      const id = this.nextOccupancyId++;
+      this.slots.set(id, slotMeta(id, req, this.now(), false));
+      return this.makeRelease(req.keyId, id);
     }
     if (decision.decision === "reject") {
-      throw new AdmissionRejected(decision.retryAfterSeconds);
+      if (req.internalRetry !== true) this.recordRejection(decision.reason);
+      throw new AdmissionRejected(decision.retryAfterSeconds, decision.reason);
     }
     // queue (owner only)
     return new Promise<() => void>((resolve, reject) => {
@@ -310,12 +485,13 @@ export class AdmissionController {
         if (idx < 0) return; // Already admitted or settled.
         this.ownerWaiters.splice(idx, 1);
         waiter.cleanup();
+        if (error instanceof AdmissionRejected && req.internalRetry !== true) this.recordRejection(error.reason);
         reject(error);
         this.drainQueue();
       };
       const cancel = () => discard(new AdmissionCancelled());
       const timer = setTimeout(() => discard(
-        new AdmissionRejected(Math.max(1, Math.ceil(this.ownerQueueMaxMs / 1000))),
+        new AdmissionRejected(Math.max(1, Math.ceil(this.ownerQueueMaxMs / 1000)), "owner_queue_timeout"),
       ), decision.maxWaitMs);
       waiter = {
         resolve, reject, timer,
@@ -325,6 +501,9 @@ export class AdmissionController {
         },
         keyId: req.keyId,
         keyMaxParallel: req.keyMaxParallel,
+        id: this.nextOccupancyId++,
+        req,
+        enqueuedAtMs: this.now(),
       };
       this.ownerWaiters.push(waiter);
       signal?.addEventListener("abort", cancel, { once: true });
@@ -339,6 +518,11 @@ export class AdmissionController {
   tryAcquireBackground(abort: () => void): (() => void) | null {
     if (this.background !== null || this.inflight !== 0 || this.ownerWaiters.length !== 0) return null;
     this.inflight++;
+    const id = this.nextOccupancyId++;
+    this.slots.set(id, {
+      id, kind: "background", lane: null, key: null, model: null, route: "background",
+      admittedAtMs: this.now(), queued: false,
+    });
     let released = false;
     let resolveDrained!: () => void;
     const drained = new Promise<void>((resolve) => { resolveDrained = resolve; });
@@ -346,6 +530,7 @@ export class AdmissionController {
       if (released) return;
       released = true;
       if (this.background?.release === release) this.background = null;
+      this.slots.delete(id);
       this.inflight--;
       resolveDrained();
       this.drainQueue();
@@ -366,11 +551,12 @@ export class AdmissionController {
     else this.keyInflight.set(keyId, n);
   }
 
-  private makeRelease(keyId: string | undefined): () => void {
+  private makeRelease(keyId: string | undefined, slotId: number): () => void {
     let released = false;
     return () => {
       if (released) return;
       released = true;
+      this.slots.delete(slotId);
       this.inflight--;
       this.decKeyInflight(keyId);
       this.drainQueue();
@@ -404,8 +590,112 @@ export class AdmissionController {
       w.cleanup();
       this.inflight++;
       this.incKeyInflight(w.keyId);
-      w.resolve(this.makeRelease(w.keyId));
+      this.slots.set(w.id, slotMeta(w.id, w.req, this.now(), true));
+      w.resolve(this.makeRelease(w.keyId, w.id));
     }
+  }
+
+  /**
+   * Count a `server_busy` refusal (INFER-638). The controller records its own decisions; the
+   * gateway calls this for refusals it makes before reaching the controller (maintenance
+   * pre-checks, host-memory admission) so every 503 is attributable in the occupancy view.
+   */
+  recordRejection(reason: AdmissionRejectionReason): void {
+    // A linked lane's refusals are client-visible busy answers too; count them on the root.
+    if (this.maintenanceSource !== null) {
+      this.maintenanceSource.recordRejection(reason);
+      return;
+    }
+    // Monotonic time: a wall-clock step can neither reorder the buckets nor keep a refusal
+    // visible past the window.
+    const nowMs = this.monotonicNow();
+    this.pruneRejections(nowMs);
+    let bucket = this.rejectionBuckets[this.rejectionBuckets.length - 1];
+    const startMs = Math.max(nowMs - (nowMs % REJECTION_BUCKET_MS), bucket?.startMs ?? -Infinity);
+    if (bucket === undefined || bucket.startMs !== startMs) {
+      bucket = { startMs, counts: emptyRejectionCounts() };
+      this.rejectionBuckets.push(bucket);
+    }
+    bucket.counts[reason]++;
+  }
+
+  private pruneRejections(nowMs: number): void {
+    const cutoff = nowMs - ADMISSION_REJECTION_WINDOW_MS;
+    while (this.rejectionBuckets.length > 0 && this.rejectionBuckets[0].startMs + REJECTION_BUCKET_MS <= cutoff) {
+      this.rejectionBuckets.shift();
+    }
+  }
+
+  /**
+   * Content-blind snapshot of who holds the GPU slots and who waits for one (INFER-638). Carries
+   * key aliases, model ids, route labels and timings only — never request content. Covers work
+   * admitted through this controller; direct backend or loopback traffic is not represented.
+   */
+  occupancy(trustedModel?: TrustedModelPredicate): AdmissionOccupancy {
+    const nowMs = this.now();
+    // Read-only: expired buckets are skipped here and dropped by the next recordRejection().
+    const cutoff = this.monotonicNow() - ADMISSION_REJECTION_WINDOW_MS;
+    const byReason = emptyRejectionCounts();
+    for (const bucket of this.rejectionBuckets) {
+      if (bucket.startMs + REJECTION_BUCKET_MS <= cutoff) continue;
+      for (const reason of ADMISSION_REJECTION_REASONS) byReason[reason] += bucket.counts[reason];
+    }
+    return {
+      observedAt: new Date(nowMs).toISOString(),
+      coverage: "gateway_admitted_only",
+      maxInflight: this.maxInflight,
+      inflight: this.inflight,
+      maintenance: this.effectiveMaintenanceScope(),
+      slots: this.slotViews(nowMs, trustedModel),
+      queued: this.queuedViews(nowMs, trustedModel),
+      queuedTotal: this.ownerWaiters.length,
+      lanes: this.lanes.map((lane) => ({
+        lane: lane.laneName,
+        maxInflight: lane.maxInflight,
+        inflight: lane.inflight,
+        slots: lane.slotViews(nowMs, trustedModel),
+        queued: lane.queuedViews(nowMs, trustedModel),
+        queuedTotal: lane.ownerWaiters.length,
+      })),
+      rejections: {
+        windowSeconds: ADMISSION_REJECTION_WINDOW_MS / 1000,
+        total: ADMISSION_REJECTION_REASONS.reduce((sum, reason) => sum + byReason[reason], 0),
+        byReason,
+      },
+    };
+  }
+
+  private slotViews(nowMs: number, trustedModel: TrustedModelPredicate | undefined): AdmissionSlotView[] {
+    return [...this.slots.values()]
+      .sort((a, b) => a.admittedAtMs - b.admittedAtMs || a.id - b.id)
+      .map((s) => ({
+        id: s.id,
+        kind: s.kind,
+        lane: s.lane,
+        key: s.key,
+        model: displayModel(s.model, trustedModel),
+        route: s.route,
+        admittedAt: new Date(s.admittedAtMs).toISOString(),
+        ageMs: Math.max(0, nowMs - s.admittedAtMs),
+        queued: s.queued,
+      }));
+  }
+
+  private queuedViews(nowMs: number, trustedModel: TrustedModelPredicate | undefined): AdmissionQueuedView[] {
+    return this.ownerWaiters.slice(0, ADMISSION_QUEUE_VIEW_LIMIT).map((w, index) => {
+      const meta = slotMeta(w.id, w.req, w.enqueuedAtMs, false);
+      return {
+        id: w.id,
+        position: index,
+        lane: w.req.lane,
+        key: meta.key,
+        model: displayModel(meta.model, trustedModel),
+        route: meta.route,
+        enqueuedAt: new Date(w.enqueuedAtMs).toISOString(),
+        waitMs: Math.max(0, nowMs - w.enqueuedAtMs),
+        keyCapped: w.keyId !== undefined && (this.keyInflight.get(w.keyId) ?? 0) >= w.keyMaxParallel,
+      };
+    });
   }
 
   private state(): AdmissionState {

@@ -180,12 +180,15 @@ export async function runPromptUtility(kind: PromptUtility, model: string, body:
   let timer: NodeJS.Timeout | undefined;
   try {
     release = await ctx.controller.acquire({ lane: principal.tier, requestedModel: model, keyMaxParallel: principal.maxParallel,
-      keyInflight: ctx.inflight.current(principal.alias), keyId: principal.alias });
+      keyInflight: ctx.inflight.current(principal.alias), keyId: principal.alias, route: `prompt_${kind}` });
     ctx.inflight.inc(principal.alias); counted = true;
     const admission = await admitHostMemoryWithLease(cfg.hostMemoryAdmission, model, ctx.hostMemoryAdmission ?? { getRunning: getRunningSnapshot });
     startLease = admission.lease;
     const memory = admission.rejection;
-    if (memory !== null) return fail(memory.code, memory.message, memory.retryAfterSeconds ?? undefined);
+    if (memory !== null) {
+      ctx.controller.recordRejection("memory_admission");
+      return fail(memory.code, memory.message, memory.retryAfterSeconds ?? undefined);
+    }
     if (ctx.clientClosed?.aborted === true) return fail("client_closed", "Not run: the client disconnected during admission.");
     // The same llama-swap instance that serves this gateway's chat completions (lmStudioBaseUrl),
     // never a separately configured one: the template and tokenizer must be the completion's own.
