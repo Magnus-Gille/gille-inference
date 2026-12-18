@@ -263,10 +263,10 @@ sudo bash /root/m5-observe-install.sh probe <sha> "$PWD"    # active isolation p
 sudo bash /root/m5-observe-install.sh remove                # stop, remove units, collector and snapshots
 ```
 
-`remove` masks the collector's service and timer for the runtime first, so nothing can start a new
-collector while it checks that the collector's cgroup is empty and unloads the profile; the masks
-are cleared at the end (a failed remove leaves them until reboot or `systemctl unmask --runtime
-m5-observe.service m5-observe.timer`).
+`remove` stops the collector, then deletes its unit files before it checks that the collector's
+cgroup is empty and unloads the profile, so nothing can start a new collector in between (a
+`systemctl mask --runtime` cannot override a unit in `/etc/systemd/system`). If a process still
+remains, it stops with the units gone and the profile loaded.
 
 The installer refuses to run unless its own bytes equal the commit's copy, it is root-owned and it
 lies outside the checkout. The checkout must be root's or the invoking owner's (never an agent
