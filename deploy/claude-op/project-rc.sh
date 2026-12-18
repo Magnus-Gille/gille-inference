@@ -275,15 +275,25 @@ if [ -n "$tracked" ]; then
   done <<<"$push_urls"
   [ -n "$slug" ] || { echo "ABORT: origin in $FOLDER has no push URL"; exit 1; }
   if [ "$https_push" = 1 ]; then
-    # No credential helper or askpass in any git config scope the account sees (system, global,
-    # local, includes, URL-scoped), and no stored credential files: https pushes then fail, so the
-    # allowlist adds no write access to GitHub at all. Push access later = ssh URL + deploy key.
-    set +e; creds=$(sudo -u "$ACCT" git -C "$FOLDER" config --get-regexp '^(credential\..*helper|credential\.helper|core\.askpass)$' 2>/dev/null); rc=$?; set -e
-    case $rc in 0) echo "ABORT: origin in $FOLDER pushes over https and the account has a git credential helper; use an ssh push URL with the project's deploy key"; exit 1 ;; 1) ;; *) echo "ABORT: git config query failed (rc=$rc)"; exit 1 ;; esac
+    # At install time the account must hold no git credential for https: no helper, askpass or
+    # HTTP auth header in any config scope it sees (system, global, local, includes, URL-scoped),
+    # no stored credential file, and (behavioural proof, whatever the source) git itself must stop
+    # at the username prompt when asked to authenticate a push. Sessions then cannot push to GitHub
+    # unless a credential is added later (only the owner holds one); push access = ssh + deploy key.
+    set +e; creds=$(sudo -u "$ACCT" git -C "$FOLDER" config --get-regexp '^(credential\..*helper|credential\.helper|core\.askpass|http\..*extraheader|http\.extraheader)$' 2>/dev/null); rc=$?; set -e
+    case $rc in 0) echo "ABORT: origin in $FOLDER pushes over https and the account has a git credential or auth header configured; use an ssh push URL with the project's deploy key"; exit 1 ;; 1) ;; *) echo "ABORT: git config query failed (rc=$rc)"; exit 1 ;; esac
     for f in .git-credentials .config/git/credentials .config/gh/hosts.yml; do
       ! sudo test -e "$HOME_DIR/$f" || { echo "ABORT: $HOME_DIR/$f exists; https pushes need no stored credential (use ssh + deploy key)"; exit 1; }
     done
+    # A dry-run push only authenticates (receive-pack discovery); nothing is sent.
+    set +e; probe=$(sudo -u "$ACCT" env LC_ALL=C GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= SSH_ASKPASS= \
+      timeout 60 git -C "$FOLDER" push --dry-run --porcelain origin HEAD:refs/heads/infer-590-credential-probe 2>&1); rc=$?; set -e
+    case $rc:$probe in
+      128:*"could not read Username for 'https://github.com': terminal prompts disabled"*) ;;
+      *) echo "ABORT: git did not stop at the credential prompt for an https push from $FOLDER (rc=$rc); the account may hold a credential. Use an ssh push URL with the project's deploy key"; exit 1 ;;
+    esac
   fi
+
   [ "${ACCEPT_UNPROMPTED_PUSH:-}" = "$slug" ] \
     || { echo "ABORT: sessions will push to $slug without a prompt (main too, unless a ruleset protects it). If accepted, set ACCEPT_UNPROMPTED_PUSH=$slug"; exit 1; }
   # Never touch an existing host directory (check-policy.sh judges it as found); only create it.

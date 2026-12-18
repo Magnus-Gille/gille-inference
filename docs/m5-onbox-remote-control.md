@@ -86,7 +86,7 @@ bypass mode: `defaultMode` stays `default` and both modes stay disabled.
   is a symlink, records the digest of that revision, and never changes the mode of an existing host
   drop-in directory. Because any allowlist lets sessions run git and shells unprompted, `add` also
   requires `ACCEPT_UNPROMPTED_PUSH=<owner>/<repo>` matching the push URL the project folder's
-  `origin` actually uses (every push URL must be a GitHub ssh URL of that one repository, or a plain `https://github.com/` URL without userinfo, accepted only while the account has no git credential helper, askpass or stored credential file, so that https pushes fail; no
+  `origin` actually uses (every push URL must be a GitHub ssh URL of that one repository, or a plain `https://github.com/` URL without userinfo, accepted only if at install time the account has no credential helper, askpass, HTTP auth header or stored credential file and a dry-run push stops at git's username prompt; this is an install-time check, not a lasting no-push guarantee; no
   `insteadOf` rewrites; URLs are never printed): the owner's acceptance that sessions
   can push there without a prompt, `main` included unless a ruleset protects it.
 - `check-policy.sh` (before every start, outside the unit's namespace) additionally requires: the
@@ -144,7 +144,7 @@ Apply for **drone-lab** (owner, needs sudo; restarts `claude-rc-dronelab` and ar
 from a checkout at the merged commit. Acceptance is in INFER-621.
 
 **Sagascript** (`projects/sagascript.json`, INFER-590): the drone-lab rules without the model-server,
-`curl --unix-socket`, `hf`, `ss` and `m5-job` entries (sagascript has no queue route yet), plus the
+`curl --unix-socket`, `hf`, `ss`, `top -bn1` and `m5-job` entries (sagascript has no queue route yet), plus the
 Rust and Node build tools (`cargo`, `rustup`, `rustc`, `~/.cargo/bin/*`, `npm`, `npx`, `node`),
 `/usr/bin/time` and `nice`. Its purpose is building Sagascript for Linux/CPU in the account's home
 and running the SoU40 diarization benchmark against the read-only fixture
@@ -156,8 +156,8 @@ rule would be refused by the validator. It additionally denies editing `~/.cargo
 Apply for **sagascript** (owner, needs sudo; restarts `claude-rc-sagascript` and archives its open sessions,
 so ask the project first whether an overnight run is in progress). Its folder clones over plain
 `https://github.com/Magnus-Gille/sagascript.git` and the account holds no git credential, so sessions cannot push
-at all (the check refuses https if a credential helper or stored token appears; push access would be an
-ssh push URL with a sagascript deploy key):
+to GitHub (`add` refuses https if it finds any credential; push access would be an ssh push URL with a
+sagascript deploy key):
 `ACCEPT_UNPROMPTED_PUSH=Magnus-Gille/sagascript ACCEPT_CLAUDE_SHA256=$(sudo cat /etc/claude-op/projects/sagascript/claude.sha256) bash deploy/claude-op/project-rc.sh add sagascript`
 from a checkout at the merged commit. Acceptance is in INFER-590.
 

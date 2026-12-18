@@ -470,31 +470,45 @@ describe("claude-op project allowlist (INFER-621)", () => {
     expect(p).toContain("is not a GitHub ssh or plain https URL");
     // https only without any git credential: a token could reach more than the accepted repository.
     expect(p).toContain("case $u in https://*) https_push=1 ;; esac");
-    expect(p).toContain("config --get-regexp '^(credential\\..*helper|credential\\.helper|core\\.askpass)$'");
+    expect(p).toContain("GIT_TERMINAL_PROMPT=0");
     expect(p).toContain("for f in .git-credentials .config/git/credentials .config/gh/hosts.yml; do");
-    expect(p).toContain("pushes over https and the account has a git credential helper");
-    // Run the https credential gate against a throwaway HOME and git config.
+    expect(p).toContain("pushes over https and the account has a git credential or auth header configured");
+    // Run the https credential gate against a throwaway HOME and git config. A fake `git` first on
+    // PATH answers the dry-run push as GitHub would (no network); every other call is real git.
     const start = p.indexOf('  if [ "$https_push" = 1 ]; then');
     const block = p.slice(start, p.indexOf("\n  fi\n", start) + 5);
-    const gate = (helper: boolean, file?: string) => {
+    const realGit = execFileSync("bash", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    const gate = (opts: { config?: [string, string]; file?: string; push?: "prompt" | "ok" | "denied" } = {}) => {
       const home = mkdtempSync(join(tmpdir(), "rc-https-"));
       try {
-        execFileSync("git", ["init", "-q", join(home, "repo")]);
-        if (helper) execFileSync("git", ["-C", join(home, "repo"), "config", "credential.https://github.com.helper", "store"]);
-        if (file) { execFileSync("mkdir", ["-p", join(home, file, "..")]); writeFileSync(join(home, file), "x"); }
+        execFileSync(realGit, ["init", "-q", join(home, "repo")]);
+        if (opts.config) execFileSync(realGit, ["-C", join(home, "repo"), "config", ...opts.config]);
+        if (opts.file) { execFileSync("mkdir", ["-p", join(home, opts.file, "..")]); writeFileSync(join(home, opts.file), "x"); }
+        execFileSync("mkdir", ["-p", join(home, "bin")]);
+        const answer = {
+          prompt: "echo \"fatal: could not read Username for 'https://github.com': terminal prompts disabled\" >&2; exit 128",
+          ok: "echo 'To https://github.com/o/r.git'; exit 0",
+          denied: "echo 'fatal: unable to access: The requested URL returned error: 403' >&2; exit 128",
+        }[opts.push ?? "prompt"];
+        writeFileSync(join(home, "bin", "git"), `#!/bin/bash\nfor a in "$@"; do [ "$a" = push ] && { ${answer}; }; done\nexec ${realGit} "$@"\n`, { mode: 0o755 });
         const script = `set -e; sudo() { if [ "$1" = -u ]; then shift 2; fi; "$@"; }; https_push=1 ACCT=x FOLDER="$1" HOME_DIR="$2"\n${block}\necho PASS`;
         return execFileSync("bash", ["-c", script, "_", join(home, "repo"), home],
-          { encoding: "utf8", env: { PATH: process.env.PATH, HOME: home, GIT_CONFIG_NOSYSTEM: "1" } });
+          { encoding: "utf8", env: { PATH: `${join(home, "bin")}:${process.env.PATH}`, HOME: home, GIT_CONFIG_NOSYSTEM: "1" } });
       } catch (e) {
         return String((e as { stdout?: string }).stdout ?? "");
       } finally {
         rmSync(home, { recursive: true, force: true });
       }
     };
-    expect(gate(false)).toContain("PASS");
-    expect(gate(true)).toContain("has a git credential helper");
-    expect(gate(false, ".git-credentials")).toContain(".git-credentials exists");
-    expect(gate(false, ".config/gh/hosts.yml")).toContain("hosts.yml exists");
+    expect(gate()).toContain("PASS");
+    expect(gate({ config: ["credential.https://github.com.helper", "store"] })).toContain("credential or auth header configured");
+    expect(gate({ config: ["http.https://github.com/.extraHeader", "Authorization: Basic dummy"] })).toContain("credential or auth header configured");
+    expect(gate({ config: ["http.extraHeader", "Authorization: Bearer dummy"] })).toContain("credential or auth header configured");
+    expect(gate({ file: ".git-credentials" })).toContain(".git-credentials exists");
+    expect(gate({ file: ".config/gh/hosts.yml" })).toContain("hosts.yml exists");
+    // Behavioural proof: anything but git stopping at the username prompt aborts.
+    expect(gate({ push: "ok" })).toContain("did not stop at the credential prompt");
+    expect(gate({ push: "denied" })).toContain("did not stop at the credential prompt");
   });
 
   it("installs only the committed revision and requires the owner's main-protection attestation", () => {
