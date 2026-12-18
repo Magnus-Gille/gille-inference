@@ -563,6 +563,31 @@ describe("m5-observe collector", () => {
   });
 
   // Needs a non-root uid: root reads a mode-000 directory anyway.
+  it.skipIf(process.getuid?.() === 0)("INFER-631: a partial fd scan keeps the listener's earlier sockets", () => {
+    const tcp = readFileSync(join(root, "proc/net/tcp"), "utf8");
+    put("/proc/net/tcp", tcp + tcpLine(4, "0A004064", 18099, 1000, 1005) + "\n");
+    symlinkSync("socket:[1005]", join(root, "proc/400/fd/4"));
+    let snap = collect();
+    const key = snap.alerts.find((a: any) => a.kind === "exposed_listener" && a.key.endsWith(":400")).key;
+    expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ inodes: [1003, 1005] });
+    // Full -> partial: the second socket can no longer be resolved and the scan is refused in part.
+    rmSync(join(root, "proc/400/fd/4"));
+    chmodSync(join(root, "proc/400/fdinfo/40"), 0);
+    try {
+      snap = collect();
+      expect(snap.isolation.fd_denied_pids).toEqual([400]);
+      expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ inodes: [1003, 1005] });
+      // The visible socket closes; the hidden one stays open: no false clear.
+      rmSync(join(root, "proc/400/fd/3"));
+      put("/proc/net/tcp", tcp.replace(/^.* 1003 1 .*$/m, "") + tcpLine(4, "0A004064", 18099, 1000, 1005) + "\n");
+      snap = collect();
+      expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ severity: "critical", inodes: [1005] });
+      expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain('"cleared"');
+    } finally {
+      chmodSync(join(root, "proc/400/fdinfo/40"), 0o644);
+    }
+  });
+
   it.skipIf(process.getuid?.() === 0)("INFER-631: alerts of a process whose fd scan is refused stay, marked unverified", () => {
     let snap = collect();
     const key = snap.alerts.find((a: any) => a.kind === "exposed_listener" && a.key.endsWith(":400")).key;
@@ -618,7 +643,7 @@ describe("m5-observe collector", () => {
       st[key].inodes = [1003, 4243];
       writeFileSync(join(out, "alert-state.json"), JSON.stringify(st));
       put("/proc/net/tcp", tcp.replace(" 1003 1 ", " 4243 1 "));
-      expect(collect().alerts.find((x: any) => x.key === key)).toMatchObject({ inodes: [1003, 4243] });
+      expect(collect().alerts.find((x: any) => x.key === key)).toMatchObject({ inodes: [4243] });
       put("/proc/net/tcp", tcp.replace(" 1003 1 ", " 4242 1 "));
       expect(collect().alerts.find((x: any) => x.key === key)).toBeUndefined();
     } finally {

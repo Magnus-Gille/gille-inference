@@ -1319,7 +1319,15 @@ def collect(ctx):
                 continue
             sev = (a.get("severity") or (prev_snap_alerts.get(k) or {}).get("severity")
                    or ("critical" if a.get("kind") == "exposed_listener" else "warning"))
+            if a.get("kind") == "exposed_listener":
+                # The earlier sockets that the socket table has not proved closed.
+                kept = [i for i in listener_inodes(a)
+                        if proto in getattr(ctx, "net_incomplete", set()) or (proto, i) in sock_inodes]
             cur = have.get(k)
+            if cur is not None and a.get("kind") == "exposed_listener":
+                # Raised again on the sockets the scan could resolve: keep the earlier ones that the
+                # socket table has not proved closed, or a later close of the visible one "clears" it.
+                cur["inodes"] = sorted(set(listener_inodes(cur)) | set(kept))[:64]
             if cur is not None:
                 # Still raised on what remains visible (e.g. its RSS), but the GPU or listener part
                 # that made it critical may be the part the refused scan hides: never downgrade.
@@ -1333,8 +1341,8 @@ def collect(ctx):
             carried = {"key": k, "kind": a["kind"], "severity": sev, "text": text, "pid_ticks": proc_identity(ctx, p)}
             if a.get("kind") == "exposed_listener":
                 carried["pid_start"] = p["start"]
-                if listener_inodes(a):
-                    carried["inodes"] = listener_inodes(a)
+                if kept:
+                    carried["inodes"] = kept
             alerts.append(carried)
 
     sess = sessions(ctx)

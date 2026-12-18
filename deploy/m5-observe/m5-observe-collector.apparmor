@@ -66,4 +66,8 @@ profile m5-observe-collector {
   deny /home/*/{.ssh,.gnupg,.claude,.codex,.aws}{,/**} rwklx,
   deny /home/*/.config/gh{,/**} rwklx,
   deny /home/magnus/home-server-eval{,/**} rwklx,
+  # Stored process memory: crash dumps hold whatever a process had loaded, keys included.
+  deny /var/crash{,/**} rwklx,
+  deny /var/lib/systemd/coredump{,/**} rwklx,
+  deny /var/lib/apport/coredump{,/**} rwklx,
 }

@@ -245,6 +245,7 @@ verify_notify() {
   [ -z "$(printf %s "$d" | tr -d '\n')" ] || { echo "drop-ins change the notifier units: $d"; fail=1; }
   [ "$(systemctl show -p User --value m5-observe-notify.service)" = "$NOTIFY_USER" ] || { echo "notifier does not run as $NOTIFY_USER"; fail=1; }
   [ -z "$(systemctl show -p CapabilityBoundingSet --value m5-observe-notify.service)" ] || { echo "notifier has capabilities"; fail=1; }
+  [ "$(systemctl show -p LimitCORE --value m5-observe-notify.service)" = 0 ] || { echo "notifier may write core dumps"; fail=1; }
   check_account "$NOTIFY_USER" || fail=1
   [ "$(stat -c '%U:%G %a' "$LIBEXEC/notify.py")" = "root:root 755" ] || { echo "notify.py not root 0755"; fail=1; }
   [ -f "$ETC/notify.env" ] && [ ! -L "$ETC/notify.env" ] && [ "$(stat -c '%U:%G %a' "$ETC/notify.env")" = "root:root 600" ] \
@@ -552,7 +553,8 @@ sys.exit(0 if ok else 1)
     [ "$(systemctl show -p User --value m5-observe.service)" = "$SVC_USER" ] || die "service does not run as $SVC_USER"
     aa=$(systemctl show -p AppArmorProfile --value m5-observe.service) || aa=""
     [[ $aa =~ ^((0|no|false)\ )?$PROFILE_NAME$ ]] || die "m5-observe.service does not require $PROFILE_NAME: '$aa'"
-    apparmor_parser -r "$PROFILE" || die "cannot reload $PROFILE"
+    # From the staged, root-owned copy of <sha>: the installed path could change after the cmp.
+    apparmor_parser -r "$STAGE/m5-observe-collector.apparmor" || die "cannot reload the reviewed profile"
     # The active probe first: it writes a fresh snapshot under the reloaded policy, which the full
     # verify then checks (a stale snapshot from before the probe is not judged).
     isolation_probe || die "isolation probe failed"; verify || die "verify failed" ;;

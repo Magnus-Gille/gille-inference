@@ -42,6 +42,7 @@ InaccessiblePaths=-/home/magnus/home-server-eval -/home/claude-op/.claude -/home
 InaccessiblePaths=-/home/magnus/.codex -/home/magnus/.config/gh -/home/magnus/.aws -/etc/claude-op -/etc/ssl/private
 # The notifier's credential (INFER-616) is a secret store too.
 InaccessiblePaths=-/etc/m5-observe/notify.env -/var/lib/m5-observe-notify -/run/credentials
+InaccessiblePaths=-/var/crash -/var/lib/systemd/coredump -/var/lib/apport/coredump
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes

@@ -139,9 +139,12 @@ be enabled (it reloads `/etc/apparmor.d` at boot; the unit has `Wants=`/`After=`
   - `ptrace (read)` only, which covers fd links, fdinfo and exe (PTRACE_MODE_READ); `trace` is
     denied;
   - broad reads, minus `/proc/*/{mem,environ,pagemap,root,cwd,map_files}` and the secret stores
-    (mirrored as deny rules);
+    (mirrored as deny rules), and the crash-dump stores (`/var/crash`, `/var/lib/systemd/coredump`,
+    `/var/lib/apport/coredump`), since a dump holds the crashed process's memory;
   - writes only to its state directory;
   - no network and no socket of its own (only the inherited journal stream).
+- **No notifier core dump:** `m5-observe-notify.service` has `LimitCORE=0` (checked by verify), so
+  a crash never writes the Ratatoskr key to disk or the journal.
 - **Other mount namespaces:** the profile has no `attach_disconnected`, so a path there has no
   name and is refused.
 - **Second layer:** `SystemCallFilter=~ptrace process_vm_readv process_vm_writev pidfd_getfd`.
