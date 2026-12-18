@@ -90,6 +90,15 @@ function parseStage(stdout) {
   return { plan, replacementAlias, token: tokens.length === 1 ? tokens[0] : undefined };
 }
 
+/** Status of one plan from the sanitized `keys rotations` table, or undefined if absent. */
+export function planStatusFromRotations(stdout, planId) {
+  for (const line of stdout.split("\n")) {
+    const columns = line.trim().split(/\s+/);
+    if (columns[0] === planId && ["staged", "committed", "aborted"].includes(columns[3])) return columns[3];
+  }
+  return undefined;
+}
+
 function expiryFromList(stdout, alias) {
   for (const line of stdout.split("\n")) {
     const columns = line.trim().split(/\s+/);
@@ -236,37 +245,72 @@ export async function rotateOwnerKey({
   summary.m5_auth_check = { public: 0, tailnet: 0 };
   step("m5-auth --check", "public 0, tailnet 0");
 
-  // 5. Commit inside the overlap. An unknown commit result is settled by the retired probe.
+  // 5. Commit inside the overlap. An ambiguous result is settled only by the keystore's own plan
+  //    state, never by a probe (a 401 could come from a different gateway or an unrelated revoke).
   let committedOut = "";
-  let commitError = false;
+  let commitConfirmed = false;
   try {
     committedOut = await liveKeyCommand(run, sshTarget, OWNER_LOGICAL_ALIAS, ["commit", "--plan", staged.plan]);
-    if (!committedOut.includes(`✓ committed plan '${staged.plan}'`)) commitError = true;
+    commitConfirmed = committedOut.includes(`✓ committed plan '${staged.plan}'`);
   } catch {
-    commitError = true;
+    commitConfirmed = false;
   }
-  if (commitError) {
-    const status = await probeStatus(fetchImpl, publicGatewayUrl, previous);
-    if (status !== 401) {
-      const restored = await restorePrevious();
-      await abortAndThrow("commit_failed", `Commit did not complete. ${restored ? "The prior credential was restored to Keychain." : "Restoring the prior Keychain value failed; use the recovery runbook."}`);
-    }
-    step("commit", "output missing, but the retired credential is already rejected");
-  } else {
+  if (commitConfirmed) {
     const retired = RETIRED_PATTERN.exec(committedOut)?.[1];
     if (retired) summary.retired_aliases = retired.split(",").map((value) => value.trim()).filter(Boolean);
     step("committed", summary.retired_aliases?.join(", "));
+  } else {
+    let planStatus;
+    try {
+      planStatus = planStatusFromRotations(
+        await liveKeyCommand(run, sshTarget, OWNER_LOGICAL_ALIAS, ["rotations"]),
+        staged.plan,
+      );
+    } catch {
+      planStatus = undefined;
+    }
+    if (planStatus === "committed") {
+      step("committed", "confirmed from the keystore's plan state after ambiguous commit output");
+    } else if (planStatus === "staged") {
+      const restored = await restorePrevious();
+      await abortAndThrow("commit_failed", `Commit did not complete; the plan is still staged. ${restored ? "The prior credential was restored to Keychain." : "Restoring the prior Keychain value failed; use the recovery runbook."}`);
+    } else {
+      // Unknown outcome: the replacement is valid whether or not the plan committed (a staged
+      // replacement stays active), so Keychain keeps it and nothing is aborted blindly.
+      throw fail(
+        "commit_unknown",
+        `The commit outcome of plan ${staged.plan} could not be confirmed (plan state: ${planStatus ?? "unreadable"}). Keychain holds the replacement, which passed both m5-auth checks and is valid in either state. Run \`keys rotations\` on the M5: commit the plan if it is still staged, then re-check the retired credential.`,
+      );
+    }
   }
 
-  // 6. Retired-credential proof on both paths, then forget it.
+  // 6. Retired-credential proof on both paths. If it fails, reconcile Keychain explicitly.
   summary.retired_probe = {};
   for (const [name, url] of Object.entries(paths)) {
     summary.retired_probe[name] = await probeStatus(fetchImpl, url, previous);
   }
-  previous = undefined;
   if (summary.retired_probe.public !== 401 || summary.retired_probe.tailnet !== 401) {
-    throw fail("retired_credential_not_rejected", `The rotation committed but the retired credential was not rejected on both paths (public ${summary.retired_probe.public}, tailnet ${summary.retired_probe.tailnet}); investigate before relying on revocation.`);
+    const replacementProbe = {};
+    for (const [name, url] of Object.entries(paths)) replacementProbe[name] = await probeStatus(fetchImpl, url, replacement);
+    const retiredStatus = `public ${summary.retired_probe.public}, tailnet ${summary.retired_probe.tailnet}`;
+    let keychainState;
+    if (ok(replacementProbe.public) && ok(replacementProbe.tailnet)) {
+      keychainState = "Keychain keeps the committed replacement, which is accepted on both paths.";
+    } else if (ok(summary.retired_probe.public) && ok(summary.retired_probe.tailnet)) {
+      const restored = await restorePrevious();
+      keychainState = restored
+        ? `The replacement is no longer accepted on both paths (public ${replacementProbe.public}, tailnet ${replacementProbe.tailnet}) while the retired credential is, so the retired credential was restored to Keychain.`
+        : "Neither Keychain value could be confirmed; use the recovery runbook.";
+    } else {
+      keychainState = `Keychain keeps the replacement (public ${replacementProbe.public}, tailnet ${replacementProbe.tailnet}); neither credential works on both paths, so use the recovery runbook with an independent owner/admin credential.`;
+    }
+    previous = undefined;
+    throw fail(
+      "retired_credential_not_rejected",
+      `The rotation committed but the retired credential was not rejected on both paths (${retiredStatus}); a path may reach a different gateway or keystore. ${keychainState}`,
+    );
   }
+  previous = undefined;
   step("retired credential rejected", "public 401, tailnet 401");
 
   // 7. Non-secret expiry of the new key from the redacted inventory.

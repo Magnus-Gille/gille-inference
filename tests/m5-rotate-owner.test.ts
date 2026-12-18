@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { main } from "../client/m5.mjs";
-import { parseOverlapSeconds, rotateOwnerKey } from "../client/m5-rotate-owner.mjs";
+import { parseOverlapSeconds, planStatusFromRotations, rotateOwnerKey } from "../client/m5-rotate-owner.mjs";
 
 const OLD = "hs_owner_old-never-print";
 const NEW = "hs_owner_new-never-print";
@@ -41,6 +41,11 @@ function harness(overrides: {
       state.aborted = true;
       return { code: 0, stdout: `✓ aborted plan '${PLAN}'; prior credential set remains active\n` };
     },
+    rotations: () => ({
+      code: 0,
+      stdout: "PLAN                  LOGICAL            REPLACEMENT          STATUS     PREFLIGHT\n" +
+        `${PLAN}        gateway-owner      gateway-owner-r4     ${state.committed ? "committed" : "staged"}  2026-12-20T10:01:00Z\n`,
+    }),
     list: () => ({
       code: 0,
       stdout: "ALIAS                LOGICAL          TIER   SCOPE ...\n" +
@@ -190,33 +195,73 @@ describe("m5 rotate-owner overlap ceremony (INFER-602)", () => {
     expect(h.state.committed).toBe(false);
   });
 
-  it("restores and aborts when commit fails and the prior key still works", async () => {
+  it("restores and aborts when commit fails and the keystore shows the plan still staged", async () => {
     const h = harness({ remote: { commit: () => ({ code: 1, stdout: "", stderr: "rolled back" }) } });
     await expect(rotate(h)).rejects.toMatchObject({ code: "commit_failed_aborted" });
     expect(h.state.keychain).toBe(OLD);
+    expect(h.state.aborted).toBe(true);
   });
 
-  it("treats a commit with lost output as committed when the retired key is already rejected", async () => {
-    let commitCalled = false;
-    const h2 = harness({
+  it("accepts a commit with lost output only when the keystore reports the plan committed", async () => {
+    let state: { committed: boolean } | undefined;
+    const h = harness({
       remote: {
         commit: () => {
-          commitCalled = true;
+          state!.committed = true;
           return { code: 255, stdout: "", stderr: "connection closed" };
         },
       },
-      accepted: (_url, token) => (token === OLD ? (commitCalled ? 401 : 200) : 200),
     });
-    const summary = await rotate(h2);
+    state = h.state;
+    const summary = await rotate(h);
     expect(summary.status).toBe("rotated");
-    expect(h2.state.keychain).toBe(NEW);
-    expect(h2.state.aborted).toBe(false);
+    expect(h.state.keychain).toBe(NEW);
+    expect(h.state.aborted).toBe(false);
+    expect(remoteSubcommands(h.calls)).toContain("rotations");
   });
 
-  it("fails loudly when the retired credential is still accepted after commit", async () => {
-    const h = harness({ accepted: () => 200 });
-    await expect(rotate(h)).rejects.toMatchObject({ code: "retired_credential_not_rejected" });
+  it("never infers commit from a retired-key 401 when plan state is unreadable", async () => {
+    const h = harness({
+      remote: {
+        commit: () => ({ code: 255, stdout: "", stderr: "connection closed" }),
+        rotations: () => ({ code: 255, stdout: "", stderr: "connection closed" }),
+      },
+      // Even a 401 for the old key on both paths must not count as proof of commit.
+      accepted: (_url, token, phase) => (token === OLD && phase.committed ? 401 : token === OLD ? 200 : 200),
+    });
+    const error = await rotate(h).catch((e) => e);
+    expect(error).toMatchObject({ code: "commit_unknown" });
+    expect(error.message).toContain(PLAN);
+    expect(error.message).not.toContain(NEW);
+    // The replacement is valid committed or staged, so it stays; nothing is aborted blindly.
     expect(h.state.keychain).toBe(NEW);
+    expect(h.state.aborted).toBe(false);
+  });
+
+  it("keeps the committed replacement when the retired key is still accepted but the replacement works on both paths", async () => {
+    const h = harness({ accepted: () => 200 });
+    const error = await rotate(h).catch((e) => e);
+    expect(error).toMatchObject({ code: "retired_credential_not_rejected" });
+    expect(error.message).toMatch(/Keychain keeps the committed replacement/);
+    expect(h.state.keychain).toBe(NEW);
+  });
+
+  it("restores the retired key to Keychain when only it still works on both paths after commit", async () => {
+    const h = harness({ accepted: (_url, token, phase) => (token === OLD ? 200 : phase.committed ? 401 : 200) });
+    const error = await rotate(h).catch((e) => e);
+    expect(error).toMatchObject({ code: "retired_credential_not_rejected" });
+    expect(error.message).toMatch(/restored to Keychain/);
+    expect(error.message).not.toContain(OLD);
+    expect(h.state.keychain).toBe(OLD);
+  });
+
+  it("parses plan status from the sanitized rotations table", () => {
+    const table = "PLAN                  LOGICAL            REPLACEMENT          STATUS     PREFLIGHT\n" +
+      "rot_aaaaaaaaaaaaaaaa  gateway-owner      gateway-owner-r4     committed  2026-12-20T10:01:00Z\n" +
+      "rot_bbbbbbbbbbbbbbbb  hugin              hugin-r4             staged     pending\n";
+    expect(planStatusFromRotations(table, "rot_aaaaaaaaaaaaaaaa")).toBe("committed");
+    expect(planStatusFromRotations(table, "rot_bbbbbbbbbbbbbbbb")).toBe("staged");
+    expect(planStatusFromRotations(table, "rot_cccccccccccccccc")).toBeUndefined();
   });
 
   it("validates the overlap bounds", () => {
