@@ -542,6 +542,8 @@ describe("m5-observe collector", () => {
     // Not conclusively disproven (the probes are only "gone"): the raised alert stays, unverified.
     snap = collect();
     expect(snap.alerts.find((a: any) => a.key === "isolation")).toMatchObject({ severity: "critical", text: "collector isolation broken: opened mem of pid 1400 (unverified)" });
+    // Only a refused probe of a notifier-account process may clear it (pid 1 alone is not proof).
+    expect(JSON.parse(readFileSync(join(out, "alert-state.json"), "utf8")).isolation.proof).toBe("m5-notify");
     expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain('"cleared"');
     // An fd list whose links cannot be resolved is not a positive control.
     rmSync(join(root, "proc/1400/fd/3"));

@@ -1184,17 +1184,27 @@ def collect(ctx):
                        "text": "kernel OOM killed %s pid %d (uid %d, unit %s, %d MiB anon) at %s" % (
                            e["comm"], e["pid"], e["uid"], e.get("unit"), e["anon_rss_mib"], e["time"])})
     prev_alerts = previous_alerts(ctx)
+    # Which proof clears a raised isolation alert: a notifier-account target if one was opened
+    # (pid 1 alone says nothing about that account), otherwise any conclusive run.
+    notify_ok = any(x["user"] == NOTIFY_ACCOUNT and x["mem"] == "blocked" and x["environ"] == "blocked"
+                    and x["fd_list"] for x in iso["probes"])
+    prev_iso = prev_alerts.get("isolation")
+    proven = iso["ok"] and (prev_iso is None or prev_iso.get("proof") != NOTIFY_ACCOUNT or notify_ok)
     if not iso["confined"] or iso["opened"]:
         # The boundary that keeps the notifier's key (and every other process's memory) out of the
         # collector's reach is gone: critical, pushed to the owner (INFER-631).
+        users = {x["pid"]: x["user"] for x in iso["probes"]}
+        notify_hit = any(users.get(int(o.rsplit(" ", 1)[1])) == NOTIFY_ACCOUNT for o in iso["opened"])
         alerts.append({"key": "isolation", "kind": "observer", "severity": "critical",
+                       "proof": NOTIFY_ACCOUNT if notify_hit or (prev_iso or {}).get("proof") == NOTIFY_ACCOUNT else "any",
                        "text": "collector isolation broken: %s" % (
                            "opened " + ", ".join(iso["opened"][:6]) if iso["opened"]
                            else "not confined by AppArmor profile %s (label %s)" % (COLLECTOR_PROFILE, iso["profile"] or "none"))})
-    elif "isolation" in prev_alerts and not iso["ok"]:
+    elif prev_iso is not None and not proven:
         # Raised before and not conclusively disproven this run: it stays until a check passes.
-        text = str(prev_alerts["isolation"].get("text", "collector isolation broken"))
+        text = str(prev_iso.get("text", "collector isolation broken"))
         alerts.append({"key": "isolation", "kind": "observer", "severity": "critical",
+                       "proof": prev_iso.get("proof", "any"),
                        "text": text if text.endswith(" (unverified)") else text + " (unverified)"})
     if fd_capped_pids:
         alerts.append({"key": "fd-scan-capped", "kind": "observer", "severity": "warning",
@@ -1416,7 +1426,7 @@ def write_outputs(ctx, snap):
     if len(events) > MAX_JOURNAL_LINES:
         print("<4>m5-observe %d more alert transitions; see alerts.jsonl" % (len(events) - MAX_JOURNAL_LINES), flush=True)
     write_atomic(state_path, json.dumps({k: {"kind": a["kind"], "severity": a.get("severity"), "text": a["text"],
-                                           **({"pid_start": a["pid_start"]} if "pid_start" in a else {})}
+                                           **{f: a[f] for f in ("pid_start", "proof") if f in a}}
                                       for k, a in now_keys.items()}))
     hist = {"t": snap["generated_at"], "mem_avail_gib": snap["memory"]["available_gib"],
             "swap_gib": snap["memory"]["swap_used_gib"],

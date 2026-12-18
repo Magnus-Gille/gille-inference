@@ -151,15 +151,17 @@ collector is skipped rather than run unconfined; the notifier then reports the o
   alerts it had while it lives, at no lower severity, marked "(unverified: fd scan refused)". So
   the notifier never sends `cleared` on missing evidence. The same process means the same pid and
   start time (listener alerts store the owner's start as `pid_start`). A raised `isolation` alert
-  likewise stays, marked unverified, until a run proves the boundary again (`isolation.ok`). `isolation.ok` is true only when every
+  likewise stays, marked unverified, until a run proves the boundary again (`isolation.ok`, and
+  when a notifier process was the one opened, a refused probe of an `m5-notify` process; `install.sh
+  probe` provides one on demand). `isolation.ok` is true only when every
   probed target refused both opens and kept a resolvable fd list.
 - **Self-check on every run:** the collector opens, and never reads, `/proc/<pid>/{mem,environ}`
   of pid 1 and of every `m5-notify` process. It records its own label, the results and whether
   the same targets' fd lists stay readable and resolvable in the snapshot field `isolation`. If it is not
   confined, or an open succeeds, it raises the critical `isolation` alert, which the notifier
   pushes.
-- **`install.sh verify`:** requires the reviewed profile, enforce mode and the unit's attachment.
-  It also starts a `sleep` as `m5-notify` (transient `m5-observe-isolation-probe.service`), runs
+- **`install.sh verify`** (read-only): requires the reviewed profile, enforce mode, the unit's
+  attachment and a last snapshot showing pid 1 refused. **`install` and `install.sh probe`** also start a `sleep` as `m5-notify` (transient `m5-observe-isolation-probe.service`), run
   the collector and requires that pid's memory and environment to be refused while its fd list
   stays readable.
 - **CI:** `.github/workflows/m5-observe-isolation.yml` proves the same on a real kernel. It runs
@@ -252,6 +254,7 @@ cd <checkout> && git fetch origin && git checkout --detach <sha>
 git --no-replace-objects cat-file blob <sha>:deploy/m5-observe/install.sh | sudo tee /root/m5-observe-install.sh >/dev/null
 sudo bash /root/m5-observe-install.sh install <sha> "$PWD"  # install, first run, verify, print the first report
 sudo bash /root/m5-observe-install.sh verify <sha> "$PWD"   # re-check files, units, account, ACL and freshness
+sudo bash /root/m5-observe-install.sh probe <sha> "$PWD"    # active isolation probe (transient m5-notify process + one collector run)
 sudo bash /root/m5-observe-install.sh remove                # stop, remove units, collector and snapshots
 ```
 

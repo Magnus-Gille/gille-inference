@@ -7,6 +7,8 @@
 #   git --no-replace-objects cat-file blob <sha>:deploy/m5-observe/install.sh | sudo tee /root/m5-observe-install.sh >/dev/null
 #   sudo bash /root/m5-observe-install.sh install <sha> "$PWD"   # install, start, verify
 #   sudo bash /root/m5-observe-install.sh verify <sha> "$PWD"    # re-run every check (no change)
+#   sudo bash /root/m5-observe-install.sh probe <sha> "$PWD"     # active isolation probe (starts a
+#                                                                 # transient process, runs the collector)
 #   sudo bash /root/m5-observe-install.sh remove                 # stop and remove; keeps no snapshot
 #
 # Every installed file is taken from the commit <sha> itself (git show), never from worktree
@@ -338,7 +340,20 @@ print("snapshot ok:", s["generated_at"], len(s["processes"]), "processes,", len(
   aa=$(systemctl show -p AppArmorProfile --value m5-observe.service) || aa=""
   # Shown as "[<ignore flag> ]<name>": the profile must be required, not "-" (ignored if missing).
   [[ $aa =~ ^((0|no|false)\ )?$PROFILE_NAME$ ]] || { echo "m5-observe.service does not require $PROFILE_NAME: '$aa'"; fail=1; }
-  [ "$fail" = 0 ] && isolation_probe || fail=1
+  # Read-only here: the latest snapshot must show the confined collector refusing pid 1. The
+  # active probe against a notifier-account process runs in install and in `probe`.
+  as_svc /usr/bin/python3 -I -c '
+import json, os, stat, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+assert stat.S_ISREG(os.fstat(fd).st_mode)
+with os.fdopen(fd, "rb") as f:
+    iso = json.loads(f.read(16 << 20)).get("isolation") or {}
+pid1 = next((p for p in iso.get("probes", []) if p.get("pid") == 1), {})
+ok = iso.get("confined") and not iso.get("opened") and pid1.get("mem") == "blocked" and pid1.get("environ") == "blocked"
+print("snapshot isolation: confined=%s opened=%s pid1 mem=%s environ=%s" % (
+    iso.get("confined"), iso.get("opened"), pid1.get("mem"), pid1.get("environ")))
+sys.exit(0 if ok else 1)
+' "$STATE/snapshot.json" || { echo "the last snapshot does not show the collector isolated"; fail=1; }
   [ "$fail" = 0 ] && [ "$PROBE_FAIL" = 0 ] || return 1
   echo "verify OK"
 }
@@ -467,7 +482,7 @@ case $cmd in
     check_units_loaded m5-observe-notify.service m5-observe-notify.timer || NOTIFY_OK=0
     systemctl start m5-observe.service || { echo "first run failed: journalctl -u m5-observe" >&2; exit 1; }
     systemctl enable --now m5-observe.timer
-    if ! verify; then
+    if ! verify || ! isolation_probe; then
       systemctl disable --now m5-observe.timer || true
       systemctl stop m5-observe.service || true
       die "verify failed; the timer was disabled again (the notifier was not started)"
@@ -514,6 +529,7 @@ sys.exit(0 if ok else 1)
     fi
     ;;
   verify) stage; verify || die "verify failed"; verify_notify || die "notifier verify failed" ;;
+  probe) stage; verify || die "verify failed"; isolation_probe || die "isolation probe failed" ;;
   remove)
     for u in m5-observe-notify.timer m5-observe.timer; do systemctl disable --now "$u" 2>/dev/null || true; done
     for u in m5-observe-notify.service m5-observe.service; do systemctl stop "$u" 2>/dev/null || true; done
@@ -521,8 +537,14 @@ sys.exit(0 if ok else 1)
     # The confinement goes last, and only once no collector can still be running with its
     # capabilities (INFER-631).
     for u in m5-observe.timer m5-observe.service; do
-      ! systemctl is-active --quiet "$u" || die "$u is still active; nothing was removed"
+      [ "$(systemctl show -p LoadState --value "$u")" = not-found ] && continue
+      systemctl stop "$u" || die "cannot stop $u; nothing was removed"
+      st=$(systemctl show -p ActiveState --value "$u") || die "cannot query $u; nothing was removed"
+      case $st in inactive|failed) ;; *) die "$u is $st; nothing was removed" ;; esac
     done
+    if id -u "$SVC_USER" >/dev/null 2>&1 && pgrep -u "$SVC_USER" >/dev/null; then
+      die "a process of $SVC_USER still runs; the confinement stays loaded and nothing was removed"
+    fi
     rm -f "$UNITS/m5-observe.service" "$UNITS/m5-observe.timer" "$UNITS/m5-observe-notify.service" "$UNITS/m5-observe-notify.timer"
     systemctl daemon-reload
     if grep -q "^$PROFILE_NAME " /sys/kernel/security/apparmor/profiles 2>/dev/null; then
@@ -533,5 +555,5 @@ sys.exit(0 if ok else 1)
     rm -f "$ETC/notify.env"
     echo "removed (kept $ETC/policy.json and the $SVC_USER/$NOTIFY_USER accounts; userdel to drop them)"
     ;;
-  *) echo "usage: sudo bash $0 install <sha> <checkout>|verify <sha> <checkout>|remove" >&2; exit 2 ;;
+  *) echo "usage: sudo bash $0 install <sha> <checkout>|verify <sha> <checkout>|probe <sha> <checkout>|remove" >&2; exit 2 ;;
 esac
