@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -433,8 +433,64 @@ describe("claude-op project allowlist (INFER-621)", () => {
     // The host-wide policy check still refuses any host drop-in and any managed allow rule.
     expect(policy).toContain('not p.get("allow") and not p.get("ask")');
     expect(policy).toContain('fail "$d has drop-ins or is not a plain directory"');
-    // ExecStartPre runs with "+" (outside the unit's mount namespace), so it checks the host view.
+    // "+" ExecStartPre still runs in the unit's mount namespace on systemd 259 (12-18 add failure).
     expect(p).toContain("ExecStartPre=+$ETC/check-egress.sh unit");
+  });
+
+  it("accepts the unit's own bind mount over managed-settings.d and no other drop-in", () => {
+    // Regression (2026-12-18): systemd 259 runs "+" ExecStartPre inside the unit's mount
+    // namespace, so check-policy.sh saw the bind-mounted allowlist and refused every start.
+    const start = policy.indexOf("d=/etc/claude-code/managed-settings.d\n");
+    const end = policy.indexOf("  test \"$(stat -c '%u %g' \"$d\")\"", start);
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const root = mkdtempSync(join(tmpdir(), "infer-621-view-"));
+    const pe = join(root, "projects", "x");
+    const pd = join(pe, "managed-settings.d");
+    mkdirSync(pd, { recursive: true });
+    const script = join(root, "frag.sh");
+    // PID 1's mount namespace is stood in for by a symlink, so both views can be exercised.
+    const hostNs = join(root, "pid1-ns");
+    const frag = policy.slice(start, end)
+      .replace("d=/etc/claude-code/managed-settings.d", "d=$D")
+      .replace("readlink /proc/1/ns/mnt", `readlink "${hostNs}"`);
+    expect(frag).toContain(hostNs);
+    writeFileSync(script, `set -eu\nfail() { echo "policy check: $*" >&2; exit 1; }\n${frag}fi\n`);
+    const ownNs = readlinkSync("/proc/self/ns/mnt");
+    const run = (d: string, view: "unit" | "host" = "unit"): boolean => {
+      rmSync(hostNs, { force: true });
+      symlinkSync(view === "host" ? ownNs : "mnt:[1]", hostNs);
+      try {
+        execFileSync("sh", ["-c", `. "${script}"`, join(pe, "check-policy.sh")], { env: { ...process.env, D: d }, stdio: "pipe" });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const host = join(root, "host.d");
+    mkdirSync(host);
+    expect(run(host)).toBe(true); // empty host directory
+    expect(run(join(root, "absent"))).toBe(true);
+    writeFileSync(join(pd, "50-project.json"), "{}");
+    expect(run(pd)).toBe(false); // the unit's view, but no recorded digest
+    writeFileSync(join(pe, "permissions.sha256"), "x");
+    expect(run(pd)).toBe(true); // same device and inode as the installed allowlist
+    expect(run(pd, "host")).toBe(false); // that mount in PID 1's namespace would be host-wide
+    const unreadable = (): boolean => {
+      rmSync(hostNs, { force: true }); // readlink fails: PID 1's namespace is unknown
+      try {
+        execFileSync("sh", ["-c", `. "${script}"`, join(pe, "check-policy.sh")], { env: { ...process.env, D: pd }, stdio: "pipe" });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    expect(unreadable()).toBe(false);
+    symlinkSync(join(pd), join(root, "link.d"));
+    expect(run(join(root, "link.d"))).toBe(false); // a symlink to the allowlist directory
+    writeFileSync(join(host, "50-project.json"), "{}");
+    expect(run(host)).toBe(false); // an identical copy on the host is still a host drop-in
+    rmSync(root, { recursive: true, force: true });
   });
 
   it("fails closed on a bad copy and checks what the account itself can read", () => {
