@@ -108,6 +108,7 @@ export async function runTokenize(args: Record<string, unknown>, ctx: TokenizeCo
     const memory = admission.rejection;
     startLease = admission.lease;
     // INFER-604: the admission's own code and message (m5_memory_busy says why); retryable when it gives a wait.
+    if (memory !== null) ctx.controller.recordRejection("memory_admission");
     if (memory !== null) return failure(memory.code, memory.message, memory.retryAfterSeconds !== null, memory.retryAfterSeconds ?? undefined, "memory_refused");
     // A caller that left during admission is not dispatched (the finally releases the lease).
     if (ctx.clientClosed?.aborted === true) return failure("client_closed", "Not run: the client disconnected during admission.");

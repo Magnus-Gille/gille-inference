@@ -1340,6 +1340,8 @@ async function admitAndMeterLogged(
   lctx: LogCtx,
   handler: () => Promise<MeteredResult>,
   surface: "chat" | "systemone" | "embedding" = "chat",
+  /** Occupancy-view route label when it differs from `surface` (INFER-638), e.g. `delegate`. */
+  admissionRoute?: string,
 ): Promise<void> {
   // Lifetime credit cap (non-resetting). Refuse BEFORE any inference if the key has spent
   // its budget. Distinct from the daily-resetting quota below: this never frees up on its own.
@@ -1508,7 +1510,7 @@ async function admitAndMeterLogged(
           keyMaxParallel: principal.maxParallel,
           keyInflight: keyInflight.get(principal.alias) ?? 0,
           keyId: principal.alias,
-          route: surface,
+          route: admissionRoute ?? surface,
         }, admissionGone.signal),
       );
       // A grant and disconnect can meet before this continuation runs. Release that grant
@@ -1717,6 +1719,7 @@ function evalLaneController(controller: AdmissionController, cfg: HomeserverConf
   let lane = evalLaneControllers.get(controller);
   if (lane === undefined) {
     lane = new AdmissionController({
+      laneName: "eval_cpu",
       maxInflight: cfg.evalCpuMaxInflight ?? 4,
       // Owners wait briefly for a CPU slot; guests get 503 at the cap, as on the main lane.
       ownerQueueMaxMs: Math.min(cfg.ownerQueueMaxMs, 30_000),
@@ -5119,7 +5122,7 @@ async function handleRenderRoute(
  */
 function adminAsyncJobs(cfg: HomeserverConfig, askJobStore: AskJobStoreHandle | undefined): {
   ask: { enabled: boolean; jobs: Array<{ id: string; state: string; tasks: number; done: number; failed: number; queuePosition: number | null; createdAt: string; startedAt: string | null }> };
-  image: { enabled: boolean; jobs: ReturnType<typeof listActiveImageJobs> };
+  image: { enabled: boolean; total: number; jobs: ReturnType<typeof listActiveImageJobs>["jobs"] };
   notCovered: Array<{ store: string; reason: string }>;
 } {
   const askEnabled = cfg.askJobs === "on" && askJobStore !== undefined;
@@ -5140,7 +5143,7 @@ function adminAsyncJobs(cfg: HomeserverConfig, askJobStore: AskJobStoreHandle | 
           }))
         : [],
     },
-    image: { enabled: imageEnabled, jobs: imageEnabled ? listActiveImageJobs() : [] },
+    image: imageEnabled ? { enabled: true, ...listActiveImageJobs() } : { enabled: false, total: 0, jobs: [] },
     notCovered: [
       { store: "code_loop", reason: "durable per-run files on disk; each turn appears in slots as route chat" },
       { store: "render", reason: "owned by the separate krutrok render runner; not a gateway GPU slot" },
@@ -6598,7 +6601,9 @@ export async function handleRequest(
           lctx,
           executionFeedbackOwner(principal),
           hostMemoryDeps,
-        )
+        ),
+        "chat",
+        "delegate",
       );
       return;
     }

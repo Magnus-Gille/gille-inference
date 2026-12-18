@@ -1067,9 +1067,9 @@ interface AdmissionView {
     id: number;                     // opaque, process-local
     kind: "request" | "background"; // background = preemptible measurement lease
     lane: "owner" | "guest" | null;
-    key: string | null;             // key alias (never the key or its hash)
-    model: string | null;
-    route: string | null;           // chat | systemone | embedding | ask | tokenize | audio | image | admin_load | background
+    key: string | null;             // key alias (never the key or its hash); an image job shows its submitter
+    model: string | null;           // identifier-shaped ids only; any other client-supplied value is "unrecognized"
+    route: string | null;           // chat | systemone | embedding | delegate | ask | tokenize | prompt_<utility> | audio | image | admin_load | background
     admittedAt: string;
     ageMs: number;
     queued: boolean;                // waited in the owner queue before admission
@@ -1079,6 +1079,10 @@ interface AdmissionView {
     model: string | null; route: string | null; enqueuedAt: string; waitMs: number;
     keyCapped: boolean;             // held back by its own key's parallel cap, not a global slot
   }>;
+  lanes: Array<{                    // linked non-GPU lanes, e.g. the CPU eval lane ("eval_cpu")
+    lane: string; maxInflight: number; inflight: number;
+    slots: AdmissionView["slots"]; queued: AdmissionView["queued"];
+  }>;
   rejections: {
     windowSeconds: 300;             // rolling window, 10 s buckets
     total: number;
@@ -1086,7 +1090,7 @@ interface AdmissionView {
   };
   asyncJobs: {
     ask: { enabled: boolean; jobs: Array<{ id: string; state: "queued" | "running"; tasks: number; done: number; failed: number; queuePosition: number | null; createdAt: string; startedAt: string | null }> };
-    image: { enabled: boolean; jobs: Array<{ id: string; key: string | null; model: string; state: string; n: number; createdAt: string }> };
+    image: { enabled: boolean; total: number; jobs: Array<{ id: string; key: string | null; model: string; state: string; n: number; createdAt: string }> }; // oldest 50 of `total`
     notCovered: Array<{ store: string; reason: string }>; // currently code_loop and render
   };
 }
@@ -1095,7 +1099,9 @@ interface AdmissionView {
 Reason classes: `maintenance` (fence engaged), `key_parallel_cap` (the key's `max_parallel`),
 `at_capacity` (guest with every slot taken), `owner_queue_timeout` (owner waited the full queue
 bound), `memory_admission` (host-memory admission refused a model start; answered as
-`m5_memory_busy`), `lane_busy` (single-flight audio-upload or embedding lane occupied). Ask jobs
+`m5_memory_busy`; counted for HTTP, MCP `ask`, tokenize and prompt-utility refusals), `lane_busy`
+(single-flight audio-upload or embedding lane occupied). Counts cover client-visible refusals on the
+GPU controller and its linked lanes; the async image worker's internal retries are excluded. Ask jobs
 omit their owner because the owner binding is a credential hash; each running task appears in
 `slots` under its key alias with route `ask`. Code-loop turns appear as `chat` slots.
 

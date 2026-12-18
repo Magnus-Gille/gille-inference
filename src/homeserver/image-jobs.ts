@@ -213,26 +213,34 @@ function readRow(id: string): ImageJobDbRow | undefined {
   return db().prepare(`SELECT * FROM image_jobs WHERE id = ?`).get(id) as ImageJobDbRow | undefined;
 }
 
-/** INFER-638: queued/running image jobs across every key, content-blind (alias, model, status, timing). */
-export function listActiveImageJobs(): Array<{
-  id: string;
-  key: string | null;
-  model: string;
-  state: string;
-  n: number;
-  createdAt: string;
-}> {
+/** Most image jobs one admin read returns; `total` still counts the whole backlog. */
+export const ADMIN_IMAGE_JOB_LIST_LIMIT = 50;
+
+/**
+ * INFER-638: the oldest queued/running image jobs across every key, content-blind (alias, model,
+ * status, timing), bounded so a large backlog cannot inflate one admin read.
+ */
+export function listActiveImageJobs(limit = ADMIN_IMAGE_JOB_LIST_LIMIT): {
+  total: number;
+  jobs: Array<{ id: string; key: string | null; model: string; state: string; n: number; createdAt: string }>;
+} {
+  const total = (db()
+    .prepare(`SELECT COUNT(*) AS n FROM image_jobs WHERE status IN ('queued','running')`)
+    .get() as { n: number }).n;
   const rows = db()
-    .prepare(`SELECT id, ts, alias, model, status, n FROM image_jobs WHERE status IN ('queued','running') ORDER BY ts`)
-    .all() as Array<Pick<ImageJobDbRow, "id" | "ts" | "alias" | "model" | "status" | "n">>;
-  return rows.map((row) => ({
-    id: row.id,
-    key: row.alias ?? null,
-    model: row.model,
-    state: row.status,
-    n: row.n,
-    createdAt: new Date(row.ts).toISOString(),
-  }));
+    .prepare(`SELECT id, ts, alias, model, status, n FROM image_jobs WHERE status IN ('queued','running') ORDER BY ts, id LIMIT ?`)
+    .all(limit) as Array<Pick<ImageJobDbRow, "id" | "ts" | "alias" | "model" | "status" | "n">>;
+  return {
+    total,
+    jobs: rows.map((row) => ({
+      id: row.id,
+      key: row.alias ?? null,
+      model: row.model,
+      state: row.status,
+      n: row.n,
+      createdAt: new Date(row.ts).toISOString(),
+    })),
+  };
 }
 
 function viewFromRow(row: ImageJobDbRow, includeData: boolean): ImageJobView {
@@ -518,7 +526,11 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /** Acquire the shared admission slot as an owner-lane request, retrying while LLM slots are saturated. */
-async function acquireSlot(ctx: WorkerCtx, signal: AbortSignal): Promise<() => void> {
+async function acquireSlot(
+  ctx: WorkerCtx,
+  signal: AbortSignal,
+  display: { key: string; model: string },
+): Promise<() => void> {
   for (;;) {
     if (signal.aborted) throw new ImageSidecarError("cancelled before dispatch", "upstream_unavailable");
     try {
@@ -529,6 +541,10 @@ async function acquireSlot(ctx: WorkerCtx, signal: AbortSignal): Promise<() => v
         keyInflight: 0,
         keyId: "image-worker",
         route: "image",
+        // INFER-638: show the job's own alias/model, and keep worker retries out of busy counts.
+        displayKey: display.key,
+        displayModel: display.model,
+        internalRetry: true,
       });
     } catch (err) {
       if (err instanceof AdmissionRejected) {
@@ -558,7 +574,7 @@ async function processJob(ctx: WorkerCtx, id: string): Promise<void> {
   let release: (() => void) | null = null;
   let held = false;
   try {
-    release = await acquireSlot(ctx, spec.abort.signal);
+    release = await acquireSlot(ctx, spec.abort.signal, { key: spec.submission.alias, model: spec.submission.parsed.model });
     inflightInc("owner");
     held = true;
     const b64 = await generateImages(

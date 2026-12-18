@@ -252,7 +252,7 @@ export class AskJobStore<R> {
    * their key alias in the admission slots while they run.
    */
   activeAcrossOwners(): AskJobSummary[] {
-    this.sweep();
+    // No sweep(): an admin read must never drop a job (sweep deletes on a failed credential check).
     return [...this.jobs.values()]
       .filter((job) => job.state === "queued" || job.state === "running")
       .sort((a, b) => a.createdAt - b.createdAt)

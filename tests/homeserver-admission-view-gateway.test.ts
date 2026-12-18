@@ -119,10 +119,11 @@ describe("GET /admin/admission (INFER-638)", () => {
       maintenance: "off",
       slots: [],
       queued: [],
+      lanes: [],
       rejections: { windowSeconds: 300, total: 0 },
       asyncJobs: {
         ask: { enabled: true, jobs: [] },
-        image: { enabled: false, jobs: [] },
+        image: { enabled: false, total: 0, jobs: [] },
       },
     });
     expect(body.asyncJobs.notCovered.map((s: { store: string }) => s.store)).toEqual(["code_loop", "render"]);
@@ -157,5 +158,23 @@ describe("GET /admin/admission (INFER-638)", () => {
     expect((await pending).status).toBe(200);
     const after = await (await fetch(url("/admin/admission"), { headers: auth(adminKey) })).json();
     expect(after).toMatchObject({ inflight: 0, slots: [] });
+  });
+
+  it("does not echo a free-text model name from an owner key with an empty allow-list (review P1)", async () => {
+    const freeModel = "summarise this " + PROMPT_MARKER + " please";
+    const entered = new Promise<void>((resolve) => { upstreamEntered = resolve; });
+    const pending = fetch(url("/v1/chat/completions"), {
+      method: "POST",
+      headers: auth(ownerInferenceKey),
+      body: JSON.stringify({ model: freeModel, messages: [{ role: "user", content: PROMPT_MARKER }] }),
+    });
+    await entered;
+    const raw = await (await fetch(url("/admin/admission"), { headers: auth(adminKey) })).text();
+    expect(raw).not.toContain(PROMPT_MARKER);
+    expect(raw).not.toContain("summarise");
+    expect(JSON.parse(raw).slots).toEqual([expect.objectContaining({ key: "view-owner", model: "unrecognized", route: "chat" })]);
+    holdUpstream?.();
+    holdUpstream = null;
+    await pending;
   });
 });

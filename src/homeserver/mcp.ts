@@ -1226,6 +1226,7 @@ export async function runChatCompletion(
     startLease = lease;
     if (memoryRejection !== null) {
       release();
+      controller.recordRejection("memory_admission");
       rollbackUnrun(memoryRejection.code);
       recordRequest({
         model: canonModel,
