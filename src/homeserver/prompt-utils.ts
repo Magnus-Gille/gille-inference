@@ -23,7 +23,7 @@ import { assertModelKey } from "./model-admin-contract.js";
 import { isSystemOneDecisionModel } from "./systemone-request.js";
 import { grantOnlyDenied } from "./grant-only-models.js";
 import { isEmbeddingModel } from "./embedding-request.js";
-import { checkQuota, recordUsage } from "./quota.js";
+import { checkQuota, recordUsage, type QuotaDecision } from "./quota.js";
 import { classifyUpstreamError, type ErrorCode } from "./errors.js";
 
 export type PromptUtility = "apply-template" | "tokenize";
@@ -32,16 +32,10 @@ export const PROMPT_UTILITY_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const ROUTE = /^\/v1\/models\/([^/]+)\/(apply-template|tokenize)$/;
 
 /** The model id and utility of a prompt-utility path, or null for any other path. */
-export function matchPromptUtilityRoute(path: string): { model: string; kind: PromptUtility } | null {
+/** The raw (still percent-encoded) model segment and utility of a prompt-utility path, or null. */
+export function matchPromptUtilityRoute(path: string): { rawModel: string; kind: PromptUtility } | null {
   const m = ROUTE.exec(path);
-  if (m === null) return null;
-  let model: string;
-  try {
-    model = decodeURIComponent(m[1]!);
-  } catch {
-    return null;
-  }
-  return { model, kind: m[2] as PromptUtility };
+  return m === null ? null : { rawModel: m[1]!, kind: m[2] as PromptUtility };
 }
 
 /** Chat fields the gateway never forwards upstream (or that only steer the gateway itself). */
@@ -130,7 +124,9 @@ export interface PromptUtilityContext {
 
 export type PromptUtilityOutcome =
   | { ok: true; body: Record<string, unknown> }
-  | { ok: false; code: ErrorCode | "client_closed"; message: string; retryAfterSeconds?: number };
+  | { ok: false; code: ErrorCode | "client_closed"; message: string; retryAfterSeconds?: number;
+      /** The failed quota decision, so the gateway answers with the shared 429 detail and headers. */
+      quota?: Extract<QuotaDecision, { ok: false }> };
 
 class InvalidUtilityResponse extends Error {}
 
@@ -175,7 +171,7 @@ export async function runPromptUtility(kind: PromptUtility, model: string, body:
   const built = promptUtilityPayload(kind, body, model);
   if (!built.ok) return fail("invalid_request_error", built.message);
   const quota = checkQuota(principal.alias, principal.limits, 0);
-  if (!quota.ok) return fail("rate_limit_exceeded", "Request rate limit exceeded.", quota.retryAfterSeconds);
+  if (!quota.ok) return { ...fail("rate_limit_exceeded", "Request rate limit exceeded.", quota.retryAfterSeconds), quota } as PromptUtilityOutcome;
   let release: (() => void) | undefined;
   let startLease: StartLease | null = null;
   let dispatched = false;

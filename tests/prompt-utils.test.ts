@@ -46,11 +46,12 @@ beforeEach(() => {
 
 describe("prompt utility routes", () => {
   it("matches only the two utilities under /v1/models/{id}", () => {
-    expect(matchPromptUtilityRoute(`/v1/models/${MODEL}/apply-template`)).toEqual({ model: MODEL, kind: "apply-template" });
-    expect(matchPromptUtilityRoute(`/v1/models/${MODEL}/tokenize`)).toEqual({ model: MODEL, kind: "tokenize" });
+    expect(matchPromptUtilityRoute(`/v1/models/${MODEL}/apply-template`)).toEqual({ rawModel: MODEL, kind: "apply-template" });
+    expect(matchPromptUtilityRoute(`/v1/models/${MODEL}/tokenize`)).toEqual({ rawModel: MODEL, kind: "tokenize" });
     expect(matchPromptUtilityRoute(`/v1/models/${MODEL}/completion`)).toBeNull();
     expect(matchPromptUtilityRoute(`/v1/models/a/b/tokenize`)).toBeNull();
-    expect(matchPromptUtilityRoute(`/v1/models/%E0/tokenize`)).toBeNull();
+    // Decoding (and its 400) is the gateway's job; the route still matches.
+    expect(matchPromptUtilityRoute(`/v1/models/%E0/tokenize`)).toEqual({ rawModel: "%E0", kind: "tokenize" });
   });
 });
 
