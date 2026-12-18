@@ -65,6 +65,9 @@ INVOCATION_RE = re.compile(r"^[0-9a-f]{32}$")
 JOB_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 ACTIVE_JOB_STATES = ("starting", "running", "cancelling")
 LIVE_UNIT_STATES = ("active", "activating", "reloading", "deactivating")
+# What this daemon guarantees to its clients, answered by `queue`. The krutrok render installer
+# requires "lease-holder-kept" (a lease rolled back at the start fence keeps its holder unit).
+FEATURES = ("lease-holder-kept",)
 STOP_RETRY_S = 30
 HOLDS_MAX = 16
 EXEC_HELPER = "/usr/local/libexec/m5-jobs/m5job-exec.py"
@@ -923,7 +926,8 @@ class Daemon:
             self.state["blocked"] = why
             return changed
         is_lease = "lease" in cand
-        tentative = ("started_at", "deadline", "unit", "granted_at")
+        # A lease's unit names its holder (the dispatcher) from lease_enqueue on: a rollback keeps it.
+        tentative = ("started_at", "deadline", "granted_at") if is_lease else ("started_at", "deadline", "unit")
         cand["state"] = "granted" if is_lease else "starting"
         cand["started_at"] = now
         cand["deadline"] = now + cand["runtime_s"]
@@ -1087,7 +1091,7 @@ class Daemon:
     def op_queue(self, uid, req, now):
         if not self.can_read(uid):
             return {"ok": False, "error": "forbidden"}
-        return {"ok": True, "ledger": self.ledger(now)}
+        return {"ok": True, "ledger": self.ledger(now), "features": list(FEATURES)}
 
     def op_submit(self, uid, req, now):
         name = self.identity(uid)

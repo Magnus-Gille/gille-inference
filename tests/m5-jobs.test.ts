@@ -562,6 +562,11 @@ print(json.dumps({"forged": forged, "fifth": fifth.decode(), "slow_closed": gone
     expect(call).toMatch(/_SYSTEMD_INVOCATION_ID=[0-9a-f]{32} _SYSTEMD_UNIT=m5job-t-/);
   });
 
+  it("tells clients it keeps a lease's holder on rollback (the render installer requires it)", async () => {
+    await startDaemon(policy());
+    expect(cli("queue", "--json").out.features).toContain("lease-holder-kept");
+  });
+
   it("does not let the project use root-only operations", async () => {
     await startDaemon(policy());
     expect(cli("lease-enqueue", "krrender", "--mem", "8").out.error).toBe("forbidden");
@@ -639,6 +644,50 @@ print(json.dumps({"state": j["state"], "keys": sorted(j), "blocked": d.state["bl
     for (const k of ["started_at", "unit", "deadline"]) expect(out.keys).not.toContain(k);
     expect(out.after).toEqual([]);
     expect(runLog()).toHaveLength(0);
+  });
+
+  it("rolls a lease grant back at the start fence and keeps its holder, so the next tick still works (INFER-604 PR 3b)", () => {
+    put(join(dir, "policy.json"), JSON.stringify(policy()));
+    put(join(dir, "units", "krutrok-render-dispatch.service"),
+      `LoadState=loaded\nActiveState=active\nResult=success\nInvocationID=${"a".repeat(32)}\n`);
+    const code = `
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("jobd", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+D, me = sys.argv[2], sys.argv[3]
+m.ACCOUNT_OVERRIDES["tester"] = int(me)
+args = m.build_parser().parse_args(["--policy", D + "/policy.json", "--state-dir", D + "/state", "--run-dir", D + "/run",
+    "--gateway-leases", D + "/gw.json", "--root", D + "/root", "--systemd-run", D + "/bin/systemd-run",
+    "--systemctl", D + "/bin/systemctl", "--setfacl", D + "/bin/setfacl", "--journalctl", D + "/bin/journalctl",
+    "--trusted-uid", me, "--privileged-uid", "4242"])
+for x in ("state", "run/public", "run/spool", "run/sock"):
+    os.makedirs(D + "/" + x, exist_ok=True)
+d = m.Daemon(args, m.load_policy(args.policy))
+r = d.op_lease_enqueue(4242, {"name": "krrender", "mem_gib": 8}, 1000.0)
+assert r["ok"], r
+real, calls = d.memory_view, []
+def mv(now):
+    v = real(now)
+    calls.append(1)
+    if len(calls) == 2:  # the gateway published a cold start after our first read
+        v["gateway_lease_bytes"] = 90 << 30
+    return v
+d.memory_view = mv
+d.schedule(1000.0)
+l = d.state["leases"][0]
+after = {"state": l["state"], "keys": sorted(l), "blocked": d.state["blocked"]}
+d.memory_view = real
+d.reconcile(1001.0)  # used to raise KeyError: 'unit'
+d.schedule(1001.0)
+print(json.dumps({**after, "state2": d.state["leases"][0]["state"]}))
+`;
+    const r = spawnSync("python3", ["-I", "-c", code, JOBD, dir, String(ME)], { encoding: "utf8" });
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout.trim().split("\n").at(-1) ?? "");  // the daemon logs to stdout too
+    expect(out.state).toBe("queued");
+    expect(out.blocked).toBe("fence:host_memory");
+    expect(out.keys).toContain("unit");
+    for (const k of ["started_at", "deadline", "granted_at"]) expect(out.keys).not.toContain(k);
+    expect(out.state2).toBe("granted");
   });
 
   it("recovers a job saved as starting: running if PID 1 has the unit, queued again if not", async () => {
