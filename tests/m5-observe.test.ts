@@ -605,6 +605,16 @@ describe("m5-observe collector", () => {
       put("/proc/400/stat", readFileSync(join(root, "proc/400/stat"), "utf8").replace(" 100000 ", " 200000 "));
       snap = collect();
       expect(snap.alerts.find((x: any) => x.key === key)).toBeUndefined();
+      // The socket's inode is its identity: closed and reopened on the same endpoint while the fd
+      // scan is refused, the old alert clears instead of staying on the endpoint alone.
+      put("/proc/400/stat", readFileSync(join(root, "proc/400/stat"), "utf8").replace(" 200000 ", " 100000 "));
+      chmodSync(join(root, "proc/400/fd"), 0o755);
+      snap = collect();
+      expect(snap.alerts.find((x: any) => x.key === key)).toMatchObject({ inode: 1003 });
+      chmodSync(join(root, "proc/400/fd"), 0);
+      expect(collect().alerts.find((x: any) => x.key === key)).toMatchObject({ inode: 1003 });
+      put("/proc/net/tcp", tcp.replace(" 1003 1 ", " 4242 1 "));
+      expect(collect().alerts.find((x: any) => x.key === key)).toBeUndefined();
     } finally {
       chmodSync(join(root, "proc/400/fd"), 0o755);
     }

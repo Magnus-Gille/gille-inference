@@ -539,8 +539,15 @@ sys.exit(0 if ok else 1)
     # profile from <sha>, so the probe that follows tests exactly that policy.
     apparmor_ready || die "AppArmor is not usable"
     cmp -s "$STAGE/m5-observe-collector.apparmor" "$PROFILE" || die "DIFFERS from $SHA: $PROFILE (reinstall)"
+    # The probe executes the installed collector and units: only the reviewed ones.
+    cmp -s "$STAGE/collect.py" "$LIBEXEC/collect.py" || die "DIFFERS from $SHA: $LIBEXEC/collect.py (reinstall)"
+    for f in m5-observe.service m5-observe.timer; do
+      cmp -s "$STAGE/$f" "$UNITS/$f" || die "DIFFERS from $SHA: $UNITS/$f (reinstall)"
+    done
     apparmor_parser -r "$PROFILE" || die "cannot reload $PROFILE"
-    verify || die "verify failed"; isolation_probe || die "isolation probe failed" ;;
+    # The active probe first: it writes a fresh snapshot under the reloaded policy, which the full
+    # verify then checks (a stale snapshot from before the probe is not judged).
+    isolation_probe || die "isolation probe failed"; verify || die "verify failed" ;;
   remove)
     # The collector's effective cgroup, read before anything stops (an override could move it to
     # another slice; systemd may forget it once the unit is inactive).
@@ -553,6 +560,14 @@ sys.exit(0 if ok else 1)
       *) die "unexpected cgroup for m5-observe.service: $cg; nothing was removed" ;;
     esac
     cg=/sys/fs/cgroup$cg
+    # Runtime masks first: no timer tick, queued job or operator start can launch a new collector
+    # while the cgroup is checked and the confinement is unloaded. Cleared at the end, or by a
+    # reboot if remove fails part-way (then: systemctl unmask --runtime m5-observe.service m5-observe.timer).
+    systemctl mask --runtime m5-observe.timer m5-observe.service >/dev/null \
+      || die "cannot mask the collector units; nothing was removed"
+    for u in m5-observe.timer m5-observe.service; do
+      [ "$(systemctl show -p LoadState --value "$u")" = masked ] || die "$u is not masked; nothing was removed"
+    done
     for u in m5-observe-notify.timer m5-observe.timer; do systemctl disable --now "$u" 2>/dev/null || true; done
     for u in m5-observe-notify.service m5-observe.service; do systemctl stop "$u" 2>/dev/null || true; done
     systemctl stop "$PROBE_UNIT" 2>/dev/null || true
@@ -578,9 +593,12 @@ sys.exit(0 if ok else 1)
     rm -f "$UNITS/m5-observe.service" "$UNITS/m5-observe.timer" "$UNITS/m5-observe-notify.service" "$UNITS/m5-observe-notify.timer"
     systemctl daemon-reload
     if grep -q "^$PROFILE_NAME " /sys/kernel/security/apparmor/profiles 2>/dev/null; then
-      apparmor_parser -R "$PROFILE" || die "cannot unload $PROFILE_NAME; units are removed, the profile stays in $PROFILE"
+      apparmor_parser -R "$PROFILE" || die "cannot unload $PROFILE_NAME; units are removed (masked until reboot), the profile stays in $PROFILE"
     fi
     rm -f "$PROFILE"
+    # Only now, with no unit file left to start, the masks go.
+    systemctl unmask --runtime m5-observe.timer m5-observe.service >/dev/null || true
+    systemctl daemon-reload
     rm -rf "$LIBEXEC" "$STATE" "$NOTIFY_STATE"
     rm -f "$ETC/notify.env"
     echo "removed (kept $ETC/policy.json and the $SVC_USER/$NOTIFY_USER accounts; userdel to drop them)"

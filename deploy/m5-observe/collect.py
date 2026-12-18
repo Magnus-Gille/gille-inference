@@ -1108,8 +1108,9 @@ def collect(ctx):
     by_pid = {p["pid"]: p for p in all_procs}
     iso = isolation_check(ctx, all_procs, fd_denied)
 
-    lst, exposed = [], []
+    lst, exposed, sock_inodes = [], [], set()
     for l in listeners(ctx):
+        sock_inodes.add((l["proto"], l["inode"]))
         holders = [by_pid[x] for x in inode_owner.get(l["inode"], []) if x in by_pid]
         # Prefer the serving process over an inherited or socket-activating holder (pid 1).
         owner = next((h for h in holders if h["pid"] != 1), holders[0] if holders else None)
@@ -1126,7 +1127,7 @@ def collect(ctx):
         for h in holders:
             if (not h["supervised"] and entry["scope"] in ("all", "tailnet", "lan-or-other")
                     and h["origin"] not in ("system-unit", "kernel-or-root")):
-                exposed.append((entry, h))
+                exposed.append((entry, h, l["inode"]))
     lst.sort(key=lambda x: (x["port"], x["proto"], x["addr"]))
 
     alerts = []
@@ -1178,9 +1179,10 @@ def collect(ctx):
                                    "readable by every local user via /proc)" % (
                                p["comm"], p["pid"], p["user"], p["unit"], p["argv_secrets"])})
 
-    for l, h in exposed:
+    for l, h, ino in exposed:
         alerts.append({"key": "listener:%s:%s:%d:%d" % (l["proto"], l["addr"], l["port"], h["pid"]),
                        "kind": "exposed_listener", "severity": "critical", "pid_start": h["start"],
+                       "inode": ino,
                        "pid_ticks": proc_identity(ctx, h),
                        "text": "%s (pid %d, user %s, %s) listens on %s %s:%d outside supervised units" % (
                            h["comm"], h["pid"], h["user"], h["origin"], l["proto"], l["addr"], l["port"])})
@@ -1274,9 +1276,14 @@ def collect(ctx):
                 ep = rest.rsplit(":", 2)
                 if len(ep) != 3 or not ep[1].isdigit():
                     continue
-                if (proto not in getattr(ctx, "net_incomplete", set())
-                        and (proto, ep[0], int(ep[1])) not in endpoints):
-                    continue
+                # The socket's inode when recorded: a socket closed and reopened on the same
+                # endpoint (by the same process) is a new socket and the old alert is closed.
+                if proto not in getattr(ctx, "net_incomplete", set()):
+                    if isinstance(a.get("inode"), int):
+                        if (proto, a["inode"]) not in sock_inodes:
+                            continue
+                    elif (proto, ep[0], int(ep[1])) not in endpoints:
+                        continue
                 parts = k.rsplit(":", 1)
                 start = a.get("pid_start", prev_starts.get(int(parts[-1])) if parts[-1].isdigit() else None)
                 parts.append(None if start is None else str(start))
@@ -1310,6 +1317,8 @@ def collect(ctx):
             carried = {"key": k, "kind": a["kind"], "severity": sev, "text": text, "pid_ticks": proc_identity(ctx, p)}
             if a.get("kind") == "exposed_listener":
                 carried["pid_start"] = p["start"]
+                if isinstance(a.get("inode"), int):
+                    carried["inode"] = a["inode"]
             alerts.append(carried)
 
     sess = sessions(ctx)
@@ -1476,7 +1485,7 @@ def write_outputs(ctx, snap):
     if len(events) > MAX_JOURNAL_LINES:
         print("<4>m5-observe %d more alert transitions; see alerts.jsonl" % (len(events) - MAX_JOURNAL_LINES), flush=True)
     write_atomic(state_path, json.dumps({k: {"kind": a["kind"], "severity": a.get("severity"), "text": a["text"],
-                                           **{f: a[f] for f in ("pid_start", "pid_ticks", "proof") if f in a}}
+                                           **{f: a[f] for f in ("pid_start", "pid_ticks", "proof", "inode") if f in a}}
                                       for k, a in now_keys.items()}))
     hist = {"t": snap["generated_at"], "mem_avail_gib": snap["memory"]["available_gib"],
             "swap_gib": snap["memory"]["swap_used_gib"],

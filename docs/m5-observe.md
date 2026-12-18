@@ -165,7 +165,8 @@ be enabled (it reloads `/etc/apparmor.d` at boot; the unit has `Wants=`/`After=`
 - **`install.sh verify`** (read-only): requires the reviewed profile, enforce mode, the unit's
   attachment and a last snapshot showing pid 1 refused. It compares the profile *file* with `<sha>` and the loaded
   profile's name and mode; it cannot attest which policy bytes the kernel holds. `probe` reloads the
-  reviewed profile first, so its probe tests exactly that policy. **`install` and `install.sh probe`** also start a `sleep` as `m5-notify` (transient `m5-observe-isolation-probe.service`), run
+  reviewed profile first (after checking the installed collector and units against `<sha>`), runs
+  its active probe, and only then the full verify against the fresh snapshot. **`install` and `install.sh probe`** also start a `sleep` as `m5-notify` (transient `m5-observe-isolation-probe.service`), run
   the collector and requires that pid's memory and environment to be refused while its fd list
   stays readable.
 - **CI:** `.github/workflows/m5-observe-isolation.yml` proves the same on a real kernel. It runs
@@ -261,6 +262,11 @@ sudo bash /root/m5-observe-install.sh verify <sha> "$PWD"   # re-check files, un
 sudo bash /root/m5-observe-install.sh probe <sha> "$PWD"    # active isolation probe (transient m5-notify process + one collector run)
 sudo bash /root/m5-observe-install.sh remove                # stop, remove units, collector and snapshots
 ```
+
+`remove` masks the collector's service and timer for the runtime first, so nothing can start a new
+collector while it checks that the collector's cgroup is empty and unloads the profile; the masks
+are cleared at the end (a failed remove leaves them until reboot or `systemctl unmask --runtime
+m5-observe.service m5-observe.timer`).
 
 The installer refuses to run unless its own bytes equal the commit's copy, it is root-owned and it
 lies outside the checkout. The checkout must be root's or the invoking owner's (never an agent
