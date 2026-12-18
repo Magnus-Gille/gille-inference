@@ -237,15 +237,22 @@ export async function revokeWithRetries(run, sshTarget, alias, { wait = defaultW
   return false;
 }
 
+const KEYCHAIN_TOKEN_SHAPE = /^hs_[a-z]+_[A-Za-z0-9_-]+$/;
+const KEYCHAIN_ACCOUNT_SHAPE = /^[a-z][a-z0-9_-]{0,63}$/;
+
 export async function storeKeychainCredential(run, account, token, { update = false, timeoutMs = 15_000 } = {}) {
-  // `script` provides the local pseudo-terminal required by security's prompt mode.
-  // The secret is sent only on stdin, twice for its confirmation prompt, and never captured.
-  const result = await run(
-    "script",
-    ["-q", "/dev/null", "/usr/bin/security", "add-generic-password", ...(update ? ["-U"] : []), "-a", account, "-s", KEYCHAIN_SERVICE, "-w"],
-    { input: `${token}\n${token}\n`, captureStdout: false, timeoutMs },
-  );
-  if (result.code !== 0) throw outputError("Keychain store", result.code, result.stderr);
+  // INFER-602: `script` + `security add-generic-password -w` (prompt mode) does not work when
+  // driven from a pipe: the prompt flushes input already written to the pty, so the store hangs
+  // or fails. `security -i` reads its command line from stdin instead, which keeps the secret
+  // out of argv and needs no terminal. The token shape is validated so the line needs no quoting.
+  if (!KEYCHAIN_TOKEN_SHAPE.test(token ?? "") || !KEYCHAIN_ACCOUNT_SHAPE.test(account ?? "")) {
+    throw new M5ClientError("keychain_store_invalid", "Refusing to store a value or account with an unexpected shape.");
+  }
+  const line = `add-generic-password ${update ? "-U " : ""}-a ${account} -s ${KEYCHAIN_SERVICE} -w ${token}\n`;
+  const result = await run("/usr/bin/security", ["-i"], { input: line, captureStdout: false, timeoutMs });
+  if (result.code !== 0) {
+    throw outputError("Keychain store", result.code, redactText(String(result.stderr ?? ""), [token]));
+  }
 }
 
 /**

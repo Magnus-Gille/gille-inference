@@ -57,8 +57,8 @@ function harness(overrides: {
     calls.push({ command, args, input: options.input ?? "", env: options.env, timeoutMs: options.timeoutMs });
     if (command === "tailscale") return { code: 0, stdout: "100.64.0.10\n", stderr: "" };
     if (command === "security") return { code: 0, stdout: `${state.keychain}\n`, stderr: "" };
-    if (command === "script") {
-      const token = (options.input ?? "").split("\n")[0];
+    if (command === "/usr/bin/security") {
+      const token = (options.input ?? "").trim().split(" ").pop()!;
       if (overrides.storeFails?.(token)) return { code: 1, stdout: "", stderr: "store failed" };
       state.keychain = token;
       return { code: 0, stdout: "", stderr: "" };
@@ -139,9 +139,9 @@ describe("m5 rotate-owner overlap ceremony (INFER-602)", () => {
       expect(call.args.join(" ")).not.toContain(OLD);
       expect(call.args.join(" ")).not.toContain(NEW);
     }
-    const store = h.calls.find((call) => call.command === "script")!;
-    expect(store.args).toEqual(["-q", "/dev/null", "/usr/bin/security", "add-generic-password", "-U", "-a", "gateway-owner", "-s", "gille-inference", "-w"]);
-    expect(store.input).toBe(`${NEW}\n${NEW}\n`);
+    const store = h.calls.find((call) => call.command === "/usr/bin/security")!;
+    expect(store.args).toEqual(["-i"]);
+    expect(store.input).toBe(`add-generic-password -U -a gateway-owner -s gille-inference -w ${NEW}\n`);
     // Keychain steps leave the owner time to answer a macOS access dialog.
     expect(store.timeoutMs).toBe(180_000);
     expect(h.calls.find((call) => call.command === "security")!.timeoutMs).toBe(180_000);
@@ -171,7 +171,7 @@ describe("m5 rotate-owner overlap ceremony (INFER-602)", () => {
     await expect(rotate(h)).rejects.toMatchObject({ code: "replacement_probe_failed_aborted" });
     expect(h.state.aborted).toBe(true);
     expect(h.state.keychain).toBe(OLD);
-    expect(h.calls.some((call) => call.command === "script")).toBe(false);
+    expect(h.calls.some((call) => call.command === "/usr/bin/security")).toBe(false);
   });
 
   it("aborts when stage output does not carry exactly one credential", async () => {
@@ -290,6 +290,26 @@ describe("m5 rotate-owner overlap ceremony (INFER-602)", () => {
     expect(h.state.keychain).toBe(OLD);
   });
 
+  it("restores and aborts when the Keychain read-back after the update does not show the replacement", async () => {
+    const h = harness({ storeFails: () => false });
+    // Simulate `security -i` reporting success without changing the item.
+    const run = h.run;
+    const swallowing = async (command: string, args: string[], options: { input?: string; timeoutMs?: number } = {}) => {
+      if (command === "/usr/bin/security" && (options.input ?? "").includes(NEW)) return { code: 0, stdout: "", stderr: "" };
+      return run(command, args, options);
+    };
+    const error = await rotateOwnerKey({
+      sshTarget: "magnus@m5",
+      profileConfig: { publicGatewayUrl: PUBLIC },
+      authHelper: "/opt/m5-auth",
+      run: swallowing,
+      fetch: h.fetch,
+    }).catch((e) => e);
+    expect(error).toMatchObject({ code: "keychain_store_failed_aborted" });
+    expect(h.state.keychain).toBe(OLD);
+    expect(h.state.aborted).toBe(true);
+  });
+
   it("parses plan status from the sanitized rotations table", () => {
     const table = "PLAN                  LOGICAL            REPLACEMENT          STATUS     PREFLIGHT\n" +
       "rot_aaaaaaaaaaaaaaaa  gateway-owner      gateway-owner-r4     committed  2026-12-20T10:01:00Z\n" +
@@ -345,5 +365,25 @@ describe("m5 rotate-owner CLI wiring", () => {
     expect(await run(["--profile", "codex", "--m5-host", "m5", "--auth-helper", "m5-auth", "rotate-owner"])).not.toBe(0);
     expect(await run(["--profile", "codex", "--overlap", "900", "doctor"])).not.toBe(0);
     expect(await run(["--profile", "codex", "--auth-helper", "/opt/m5-auth", "rotate-owner"])).not.toBe(0);
+  });
+});
+
+describe("Keychain store via security -i (INFER-602)", () => {
+  it("refuses values that would need quoting on the security -i command line", async () => {
+    const { storeKeychainCredential } = await import("../client/m5-provision.mjs");
+    const calls: string[] = [];
+    const run = async (command: string) => { calls.push(command); return { code: 0, stdout: "", stderr: "" }; };
+    for (const bad of ["hs_owner_a b", "hs_owner_a\n-w x", "hs_owner_\"x\"", "not-a-key", ""]) {
+      await expect(storeKeychainCredential(run, "gateway-owner", bad, { update: true })).rejects.toMatchObject({ code: "keychain_store_invalid" });
+    }
+    await expect(storeKeychainCredential(run, "bad account", NEW)).rejects.toMatchObject({ code: "keychain_store_invalid" });
+    expect(calls).toEqual([]);
+  });
+
+  it("redacts the value from a failed store's diagnostics", async () => {
+    const { storeKeychainCredential } = await import("../client/m5-provision.mjs");
+    const run = async () => ({ code: 1, stdout: "", stderr: `security> add-generic-password -w ${NEW}: failed` });
+    const error = await storeKeychainCredential(run, "gateway-owner", NEW, { update: true }).catch((e: Error) => e);
+    expect(String(error.message)).not.toContain(NEW);
   });
 });

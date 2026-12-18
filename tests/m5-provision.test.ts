@@ -119,7 +119,7 @@ describe("m5 provisioning credential ceremony", () => {
       if (command === "ssh" && args.includes("mint")) {
         return { code: 0, stdout: `minted owner key\n${SECRET}\n`, stderr: "" };
       }
-      if (command === "script") return { code: 0, stdout: "", stderr: "" };
+      if (command === "/usr/bin/security") return { code: 0, stdout: "", stderr: "" };
       throw new Error(`unexpected command ${command}`);
     };
 
@@ -141,12 +141,10 @@ describe("m5 provisioning credential ceremony", () => {
       "keys", "mint", "--alias", "agent-pi-20260810T215900", "--tier", "owner", "--scope", "agent",
     ]);
     expect(ssh.args).not.toContain(SECRET);
-    const store = calls.find((call) => call.command === "script")!;
-    expect(store.args).toEqual([
-      "-q", "/dev/null", "/usr/bin/security", "add-generic-password",
-      "-a", "gateway-agent-pi", "-s", "gille-inference", "-w",
-    ]);
-    expect(store.input).toBe(`${SECRET}\n${SECRET}\n`);
+    const store = calls.find((call) => call.command === "/usr/bin/security")!;
+    // INFER-602: the command line travels on stdin to `security -i`, never in argv.
+    expect(store.args).toEqual(["-i"]);
+    expect(store.input).toBe(`add-generic-password -a gateway-agent-pi -s gille-inference -w ${SECRET}\n`);
     expect(store.captureStdout).toBe(false);
   });
 
@@ -175,7 +173,7 @@ describe("m5 provisioning credential ceremony", () => {
         if (args.includes("mint")) return { code: 0, stdout: SECRET, stderr: "" };
         if (args.includes("revoke")) return { code: 0, stdout: revocationMarker(args), stderr: "" };
       }
-      if (command === "script") return { code: 1, stdout: "", stderr: "Keychain rejected input" };
+      if (command === "/usr/bin/security") return { code: 1, stdout: "", stderr: "Keychain rejected input" };
       throw new Error(`unexpected ${command}`);
     };
     await expect(provisionProfile({
@@ -235,7 +233,7 @@ describe("m5 provisioning credential ceremony", () => {
           };
         }
       }
-      if (command === "script") return { code: 1, stdout: "", stderr: "Keychain rejected input" };
+      if (command === "/usr/bin/security") return { code: 1, stdout: "", stderr: "Keychain rejected input" };
       throw new Error(`unexpected ${command}`);
     };
     await expect(provisionProfile({
