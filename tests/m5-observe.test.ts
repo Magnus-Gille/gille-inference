@@ -605,6 +605,15 @@ describe("m5-observe collector", () => {
     expect(collect().alerts.find((a: any) => a.key === key)).toBeUndefined();
   });
 
+  it("INFER-631: a socket table cut at its read limit leaves the listener's inode set incomplete", () => {
+    // 1 MiB of established (non-listening) lines after the listeners: the table is cut.
+    const tcp = readFileSync(join(root, "proc/net/tcp"), "utf8");
+    const filler = Array.from({ length: 8000 }, (_, i) => tcpLine(100 + i, "0100007F", 40000, 1000, 900000 + i).replace(" 0A ", " 01 ")).join("\n");
+    put("/proc/net/tcp", tcp + filler + "\n");
+    const snap = collect();
+    expect(snap.alerts.find((a: any) => a.kind === "exposed_listener" && a.key.endsWith(":400"))).toMatchObject({ inodes_truncated: true });
+  });
+
   it.skipIf(process.getuid?.() === 0)("INFER-631: a listener first seen in a partial scan is judged by its endpoint", () => {
     const tcp = readFileSync(join(root, "proc/net/tcp"), "utf8");
     put("/proc/net/tcp", tcp + tcpLine(4, "0A004064", 18099, 1000, 1005) + "\n");

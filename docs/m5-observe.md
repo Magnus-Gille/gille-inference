@@ -158,7 +158,7 @@ be enabled (it reloads `/etc/apparmor.d` at boot; the unit has `Wants=`/`After=`
   alerts it had while it lives, at no lower severity, marked "(unverified: fd scan refused)". So
   the notifier never sends `cleared` on missing evidence. A carried listener alert also needs its
   endpoint still in the socket table (readable without fd access), or, when every socket behind it
-  was resolved (`inodes`), one of those sockets; after any partial or capped scan the set is marked
+  was resolved (`inodes`), one of those sockets; after any partial or capped scan, or a socket table cut at its read limit, the set is marked
   incomplete (`inodes_truncated`) and only the endpoint counts. The same process means the same pid and
   start time (listener alerts store the owner's start as `pid_start`). A raised `isolation` alert
   likewise stays, marked unverified, until a run proves the boundary again (`isolation.ok`, and
@@ -278,7 +278,8 @@ unload the profile while any process anywhere still runs under it (this covers a
 by an earlier, interrupted remove). If a process remains, it stops with the units gone and the
 profile loaded.
 
-The installer refuses to run unless its own bytes equal the commit's copy, it is root-owned and it
+Only one `install`, `verify`, `probe` or `remove` runs at a time (`flock` on
+`/run/m5-observe-install.lock`; a second one aborts). The installer refuses to run unless its own bytes equal the commit's copy, it is root-owned and it
 lies outside the checkout. The checkout must be root's or the invoking owner's (never an agent
 account's, such as claude-op's), and files are read with `git cat-file blob`, never `git show`. Every installed file is read from the commit itself (`git show <sha>:…`),
 never from worktree bytes. Both units must load from `/etc/systemd/system` with no pending

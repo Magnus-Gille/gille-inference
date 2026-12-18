@@ -60,6 +60,14 @@ die() { echo "ABORT: $*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || die "run as root (sudo)"
 command -v setfacl >/dev/null && command -v getfacl >/dev/null || die "setfacl/getfacl missing (apt install acl)"
 [ -x /usr/bin/python3 ] || die "/usr/bin/python3 missing"
+# One installer operation at a time (install, verify, probe, remove): remove's stop checks must stay
+# true until the profile is unloaded, which an overlapping install could otherwise break (INFER-631).
+# The lock is released when this process exits.
+case $cmd in
+  install|verify|probe|remove)
+    exec 9>/run/m5-observe-install.lock || die "cannot open /run/m5-observe-install.lock"
+    flock -n 9 || die "another m5-observe install/verify/probe/remove is running" ;;
+esac
 # The collector's memory isolation is an AppArmor profile (INFER-631): without enforcing AppArmor
 # the unit would not start, so refuse before anything changes.
 apparmor_ready() {

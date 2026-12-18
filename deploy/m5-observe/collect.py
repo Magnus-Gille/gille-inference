@@ -1215,7 +1215,9 @@ def collect(ctx):
                        "inodes": [ino],
                        # A partly refused or capped fd scan may hide more sockets of this process
                        # on the endpoint: the set is incomplete and closure is judged by the endpoint.
-                       **({"inodes_truncated": True} if h["pid"] in incomplete_scan else {}),
+                       # So does a socket table cut at its read limit (other sockets unseen).
+                       **({"inodes_truncated": True} if h["pid"] in incomplete_scan
+                          or l["proto"] in getattr(ctx, "net_incomplete", set()) else {}),
                        "pid_ticks": proc_identity(ctx, h),
                        "text": "%s (pid %d, user %s, %s) listens on %s %s:%d outside supervised units" % (
                            h["comm"], h["pid"], h["user"], h["origin"], l["proto"], l["addr"], l["port"])}
