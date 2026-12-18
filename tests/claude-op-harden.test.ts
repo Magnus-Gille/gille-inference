@@ -476,6 +476,16 @@ describe("claude-op project allowlist (INFER-621)", () => {
     writeFileSync(join(pe, "permissions.sha256"), "x");
     expect(run(pd)).toBe(true); // same device and inode as the installed allowlist
     expect(run(pd, "host")).toBe(false); // that mount in PID 1's namespace would be host-wide
+    const unreadable = (): boolean => {
+      rmSync(hostNs, { force: true }); // readlink fails: PID 1's namespace is unknown
+      try {
+        execFileSync("sh", ["-c", `. "${script}"`, join(pe, "check-policy.sh")], { env: { ...process.env, D: pd }, stdio: "pipe" });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    expect(unreadable()).toBe(false);
     symlinkSync(join(pd), join(root, "link.d"));
     expect(run(join(root, "link.d"))).toBe(false); // a symlink to the allowlist directory
     writeFileSync(join(host, "50-project.json"), "{}");

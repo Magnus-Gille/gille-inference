@@ -324,7 +324,7 @@ fi
 # Also run by the unit before EVERY start (check-egress.sh), so a reboot or restart never runs
 # the server once the host policy has drifted. It runs in the host view (add, check-egress start
 # and login) and via "+" ExecStartPre, which on systemd 259 sees the unit's bind and tmpfs mounts
-# (not its sandboxing options), so there it accepts the unit's own bind mount and nothing else.
+# (and possibly its /proc options), so there it accepts the unit's own bind mount and nothing else.
 sudo tee "$ETC/check-policy.sh" >/dev/null <<'POLICY'
 #!/bin/sh
 # Host-wide Claude Code policy (harden.sh, INFER-540) must hold before the project unit starts.

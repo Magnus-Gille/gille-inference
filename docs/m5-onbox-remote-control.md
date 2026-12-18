@@ -92,8 +92,8 @@ bypass mode: `defaultMode` stays `default` and both modes stay disabled.
   `insteadOf` rewrites; URLs are never printed): the owner's acceptance that sessions
   can push there without a prompt, `main` included unless a ruleset protects it.
 - `check-policy.sh` runs in the host view (`add`, `check-egress.sh start`/`login`) and before every
-  start via `+` `ExecStartPre`, which on systemd 259 sees the unit's bind and tmpfs mounts (not its
-  sandboxing options). In the host mount namespace `managed-settings.d` must be empty; the only
+  start via `+` `ExecStartPre`, which on systemd 259 sees the unit's bind and tmpfs mounts (and possibly
+  its /proc options). In the host mount namespace `managed-settings.d` must be empty; the only
   non-empty view it accepts is the unit's own bind mount, seen from another mount namespace (same
   device and inode as the installed project directory). It additionally requires: the
   exact digest `add` recorded, root ownership (also of `/etc/claude-op/projects` and the project
