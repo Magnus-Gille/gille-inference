@@ -86,7 +86,7 @@ bypass mode: `defaultMode` stays `default` and both modes stay disabled.
   is a symlink, records the digest of that revision, and never changes the mode of an existing host
   drop-in directory. Because any allowlist lets sessions run git and shells unprompted, `add` also
   requires `ACCEPT_UNPROMPTED_PUSH=<owner>/<repo>` matching the push URL the project folder's
-  `origin` actually uses (every push URL must be a GitHub ssh URL of that one repository, or a plain `https://github.com/` URL without userinfo, accepted only if at install time the account has no credential helper, askpass, HTTP auth header or stored credential file and a dry-run push stops at git's username prompt; this is an install-time check, not a lasting no-push guarantee; no
+  `origin` actually uses (every push URL must be a GitHub ssh URL of that one repository; no
   `insteadOf` rewrites; URLs are never printed): the owner's acceptance that sessions
   can push there without a prompt, `main` included unless a ruleset protects it.
 - `check-policy.sh` (before every start, outside the unit's namespace) additionally requires: the
@@ -154,10 +154,11 @@ rule would be refused by the validator. It additionally denies editing `~/.cargo
 `~/.cargo/env`. Same denies and prompts for pushes as drone-lab.
 
 Apply for **sagascript** (owner, needs sudo; restarts `claude-rc-sagascript` and archives its open sessions,
-so ask the project first whether an overnight run is in progress). Its folder clones over plain
-`https://github.com/Magnus-Gille/sagascript.git` and the account holds no git credential, so sessions cannot push
-to GitHub (`add` refuses https if it finds any credential; push access would be an ssh push URL with a
-sagascript deploy key):
+so ask the project first whether an overnight run is in progress). Its folder was cloned over https; only
+an ssh push URL is accepted (an https token or netrc entry could reach more than one repository), so first
+point pushes at ssh. As long as the account holds no ssh key registered on GitHub, pushes then simply fail;
+a key added later must be a deploy key of that one repository:
+`sudo -u claude-sagascript git -C /home/claude-sagascript/work/sagascript remote set-url --push origin git@github.com:Magnus-Gille/sagascript.git`
 `ACCEPT_UNPROMPTED_PUSH=Magnus-Gille/sagascript ACCEPT_CLAUDE_SHA256=$(sudo cat /etc/claude-op/projects/sagascript/claude.sha256) bash deploy/claude-op/project-rc.sh add sagascript`
 from a checkout at the merged commit. Acceptance is in INFER-590.
 
