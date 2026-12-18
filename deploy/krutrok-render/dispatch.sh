@@ -128,6 +128,12 @@ guard() {  # prints why the running job must stop, or nothing
 }
 guarded() {  # run a phase in the background; poll guard() and stop all of this job's units
   local pid rc=0
+  # A GPU stop that came in before this phase: start nothing (the guard keeps the GPU lease until
+  # gpu_end, so even a phase started just before the stop never meets another lease holder).
+  if [ "$gpu_live" = 1 ] && [ -s "$SPOOL/$id/gpu-stop" ]; then
+    [ -n "$stop_reason" ] || stop_reason=$(head -n1 "$SPOOL/$id/gpu-stop" | head -c 200)
+    return 1
+  fi
   "$@" <&0 &
   pid=$!
   while kill -0 "$pid" 2>/dev/null; do
@@ -651,7 +657,8 @@ gpu_probe() {  # INFER-633: the job sandbox plus the render node, in an open win
   if [ "$use_gpu" = 1 ] && ! gpu_start; then use_gpu=0; fi
   [ "$use_gpu" = 1 ] || { lease_drop; log "INCONCLUSIVE: $gpu_why"; return 1; }
   # Under the same live checks as a job's step: window, guard and its liveness, memory, disk.
-  guarded probe_phase || true
+  local prc=0
+  guarded probe_phase || prc=$?
   gpu_end
   lease_drop
   out=$(cat "$SPOOL/$id/probe.out" 2>/dev/null || true)
@@ -660,6 +667,7 @@ gpu_probe() {  # INFER-633: the job sandbox plus the render node, in an open win
   printf '%s\n' "$out"
   grep -q '^probe-done' <<<"$out" || { log "INCONCLUSIVE: the GPU probe did not finish"; return 1; }
   ! grep -Eq '^(LEAK|TOOL|GPUSTOP) ' <<<"$out" || { log "GPU probe failed"; return 1; }
+  [ "$prc" = 0 ] || { log "GPU probe failed: its unit exited with $prc"; return 1; }
   grep -q '^GPU ' <<<"$out" || { log "GPU probe failed: no GPU device line"; return 1; }
   log "GPU probe passed"
 }

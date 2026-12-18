@@ -975,7 +975,13 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       writeFileSync(join(T, "state/gpu-probe.request"), "");
       expect(dispatch().status).toBe(0);
       expect(readFileSync(join(T, "state/gpu-probe.result"), "utf8").trim().split("\n").at(-1)).toBe("rc=1");
-    }, 60_000);
+      // The right output from a unit that then fails is no pass either.
+      openWindow();
+      writeFileSync(join(lib, "sandbox.sh"), "#!/bin/sh\necho 'GPU Using Device #0: AMD Radeon 8060S (RADV GFX1151)'\necho probe-done\nexit 1\n");
+      writeFileSync(join(T, "state/gpu-probe.request"), "");
+      expect(dispatch().status).toBe(0);
+      expect(readFileSync(join(T, "state/gpu-probe.result"), "utf8").trim().split("\n").at(-1)).toBe("rc=1");
+    }, 90_000);
 
     it("refuses an unknown gpu value", () => {
       const id = spec({ commit: head(), gpu: "maybe", steps: [{ argv: ["sh", "-c", "true"] }] });
@@ -1004,9 +1010,19 @@ exec "$(dirname "$0")/m5-job.real" "$@"
     });
 
     describe("gpu-guard.py", () => {
-      const guard = (args: string[], extra: Record<string, string> = {}) => spawnSync("python3", ["-I", join(DIR, "gpu-guard.py"), ...args], {
-        env: { ...env, JOB_SLICE: "/m5jobs.slice/m5jobs-krrender.slice", LEASE_DIR: join(T, "gpu/lease"), DRAIN_S: "1", ...extra }, encoding: "utf8", timeout: 20_000,
+      // `watch` runs the way the dispatcher runs it: in the background, and sent SIGTERM (gpu_end)
+      // once its stop file is there. Whether the lease was still held just before that is noted.
+      const guard = (args: string[], extra: Record<string, string> = {}, pre = "") => spawnSync("bash", ["-c", args[0] !== "watch"
+        ? `exec python3 -I "$G" "$@"`
+        : `${pre}
+python3 -I "$G" "$@" & g=$!
+while kill -0 $g 2>/dev/null && [ ! -s "$3" ]; do sleep 0.05; done
+sleep 0.5
+if [ -d "$LEASE_DIR/.holder" ]; then echo held; else echo free; fi >"$3.lease-at-gpu-end"
+kill -TERM $g 2>/dev/null; wait $g`, "guard", ...args], {
+        env: { ...env, G: join(DIR, "gpu-guard.py"), JOB_SLICE: "/m5jobs.slice/m5jobs-krrender.slice", LEASE_DIR: join(T, "gpu/lease"), DRAIN_S: "1", ...extra }, encoding: "utf8", timeout: 20_000,
       });
+      const leaseAtGpuEnd = () => readFileSync(stopFile() + ".lease-at-gpu-end", "utf8").trim();
       const JOB_CG = "/m5jobs.slice/m5jobs-krrender.slice/krutrok-render-x-s1.service";
       const jobClient = (pid: number, id: number, gttKib: number) => {
         client(pid, JOB_CG, id, gttKib);
@@ -1056,6 +1072,7 @@ exec "$(dirname "$0")/m5-job.real" "$@"
         const r = guard(["watch", PDEV, stopFile(), until(), "krutrok-render-x-s*.service"]);
         expect(r.status).toBe(3);
         expect(readFileSync(stopFile(), "utf8")).toBe("stopped: the job used more than 8192 MiB of GPU memory\n");
+        expect(leaseAtGpuEnd()).toBe("held"); // a step the dispatcher still starts cannot meet a waiter's GPU work
         expect(readFileSync(join(T, "stub/log"), "utf8")).toContain("kill --signal=SIGKILL krutrok-render-x-s*.service");
         // The job's GPU client never went away (a fake /proc): the lease stays with the guard's
         // id, and the gateway reclaims it once its heartbeat is stale.
@@ -1076,6 +1093,8 @@ exec "$(dirname "$0")/m5-job.real" "$@"
         expect(owner).toMatchObject({ id: expect.any(String), heartbeatAt: expect.any(Number), pid: p.pid, host: expect.any(String) });
         await new Promise((ok) => setTimeout(ok, 1500));
         expect(JSON.parse(readFileSync(join(lease, ".holder/owner.json"), "utf8")).heartbeatAt).toBeGreaterThan(owner.heartbeatAt);
+        // Heartbeats are staged outside `.holder`, so a guard killed mid-write never leaves it non-empty.
+        expect(readdirSync(join(lease, ".holder"))).toEqual(["owner.json"]);
         p.kill("SIGTERM");
         expect(await exited).toBe(0);
         expect(readdirSync(lease)).toEqual([]);
@@ -1106,6 +1125,7 @@ exec "$(dirname "$0")/m5-job.real" "$@"
           { env: { ...env, JOB_SLICE: "/m5jobs.slice/m5jobs-krrender.slice", LEASE_DIR: join(T, "gpu/lease"), DRAIN_S: "1" }, stdio: "ignore" });
         return new Promise<void>((ok, fail) => {
           setTimeout(() => client(905, "/system.slice/llama-swap.service", 14, 0), 500);
+          const term = setInterval(() => { if (existsSync(stopFile())) { clearInterval(term); setTimeout(() => p.kill("SIGTERM"), 200); } }, 50);
           const t = setTimeout(() => { p.kill(); fail(new Error("the guard did not stop the job")); }, 10_000);
           p.on("exit", (code) => {
             clearTimeout(t);
@@ -1139,9 +1159,9 @@ exec "$(dirname "$0")/m5-job.real" "$@"
         expect(guard(["free", PDEV]).stdout).toBe("busy: the GPU lease is held\n");
         expect(guard(["free", PDEV], { LEASE_DIR: join(T, "nope") }).status).toBe(2);
         rmSync(join(T, "gpu/lease/.holder"), { recursive: true });
-        const p = spawnSync("bash", ["-c", `(sleep 0.5; echo '{}' >${join(T, "gpu/lease/x.json")}) & exec python3 -I ${join(DIR, "gpu-guard.py")} watch ${PDEV} ${stopFile()} ${until()} 'krutrok-render-x-s*.service'`],
-          { env: { ...env, JOB_SLICE: "/m5jobs.slice/m5jobs-krrender.slice", LEASE_DIR: join(T, "gpu/lease"), DRAIN_S: "1" }, encoding: "utf8", timeout: 10_000 });
+        const p = guard(["watch", PDEV, stopFile(), until(), "krutrok-render-x-s*.service"], {}, `(sleep 0.5; echo '{}' >"$LEASE_DIR/x.json") &`);
         expect(p.status).toBe(3);
+        expect(leaseAtGpuEnd()).toBe("held"); // until the dispatcher has stopped starting GPU steps
         expect(existsSync(stopFile() + ".ready")).toBe(true);
         expect(readFileSync(stopFile(), "utf8")).toBe("stopped: production needs the GPU\n");
         // The waiter gets the GPU: the guard's lock is gone, the waiter's ticket stays.

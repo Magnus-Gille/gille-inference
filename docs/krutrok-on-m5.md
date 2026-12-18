@@ -454,7 +454,9 @@ Then it polls every 250 ms, heartbeats the lease each second, and kills the step
   that the window that admitted the job is still the open one, so close-and-reopen also stops it);
 - it cannot read what it needs, or it dies (fail closed).
 
-After a stop, and when the steps end, the guard keeps killing the step units until the job holds
+After a stop the guard keeps the lease (and keeps killing the step units) until the dispatcher has
+stopped starting GPU steps and tells it so; the dispatcher also starts no phase once the stop file
+is there. Then, as when the steps end normally, the guard kills the step units until the job holds
 no GPU client (at most 15 s) and only then releases the lease, so a waiter never starts GPU work
 next to a render step. If that cannot be shown the lease stays held, and the gateway reclaims it
 once the heartbeat is stale (30 s). The job then ends `failed` with the reason (for example `stopped: production needs the GPU`). The

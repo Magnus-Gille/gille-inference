@@ -239,7 +239,7 @@ check_host_tools() {
 }
 
 gpu_extra_gib() {  # the GPU memory budget a GPU job adds to its job-queue lease (whole GiB)
-  echo $(((GPU_JOB_MAX_MIB + 1023) / 1024))
+  echo $(((10#$GPU_JOB_MAX_MIB + 1023) / 1024))  # base 10, as gpu-guard.py reads it
 }
 
 check_gpu() {  # sets GPU_PDEV; only the configured render node of one AMD GPU, opened by group render
@@ -251,7 +251,7 @@ check_gpu() {  # sets GPU_PDEV; only the configured render node of one AMD GPU, 
   local name dev major n
   for n in "$GPU_JOB_MAX" "$GPU_MIN_LEFT" "$GPU_JOB_MAX_MIB" "$GPU_FOREIGN_MAX_MIB" "$GPU_IDLE_MAX_MIB" \
            "$GPU_WINDOW_MAX_MIN" "$GPU_WINDOWS_PER_DAY"; do
-    [[ $n =~ ^[0-9]{1,6}$ ]] || die "the GPU limits must be whole numbers"
+    [[ $n =~ ^(0|[1-9][0-9]{0,5})$ ]] || die "the GPU limits must be whole numbers (no leading zeros)"
   done
   [ "$GPU_JOB_MAX" -ge 10 ] && [ "$GPU_JOB_MAX" -le 3600 ] || die "GPU_JOB_MAX must be 10 to 3600 seconds"
   [ "$GPU_WINDOW_MAX_MIN" -ge 1 ] && [ "$GPU_WINDOW_MAX_MIN" -le 120 ] || die "GPU_WINDOW_MAX_MIN must be 1 to 120"
@@ -635,7 +635,17 @@ verify)
   check_submission_group
   # The installed GPU mode (read above from render.conf) must still name the same device.
   check_gpu
-  if [ "$GPU" = off ]; then check_job_queue "$lease"; else check_job_queue "$((lease + $(gpu_extra_gib)))"; fi
+  if [ "$GPU" = off ]; then
+    check_job_queue "$lease"
+  else
+    # What the installed dispatcher reserves (GPU_LEASE_EXTRA_GIB) must cover the installed guard
+    # limit (GPU_JOB_MAX_MIB), both from render.conf, never from this shell's environment.
+    extra=$(sed -n 's/^GPU_LEASE_EXTRA_GIB=//p' "$ETC/render.conf" | tail -n1)
+    GPU_JOB_MAX_MIB=$(sed -n 's/^GPU_JOB_MAX_MIB=//p' "$ETC/render.conf" | tail -n1)
+    [[ $extra =~ ^[1-9][0-9]{0,3}$ ]] && [[ $GPU_JOB_MAX_MIB =~ ^[1-9][0-9]{0,8}$ ]] && [ "$extra" = "$(gpu_extra_gib)" ] \
+      || die "the installed GPU memory reservation does not match the installed GPU_JOB_MAX_MIB; run install"
+    check_job_queue "$((lease + extra))"
+  fi
   [ "$(sed -n 's/^GPU_PDEV=//p' "$ETC/render.conf" | tail -n1)" = "$GPU_PDEV" ] \
     || die "the installed GPU settings do not match the host; run install"
   "$DISPATCH" --self-test || die "the self-test failed; admission stays closed"
@@ -650,7 +660,11 @@ gpu-probe)
     || die "the installed runner is not this checkout's; run install from it first"
   # The probe runs inside the dispatcher service: m5-jobd grants the krrender lease only to a
   # live invocation of it, and its units go to the job slice that lease covers.
-  ! systemctl is-active --quiet krutrok-render-dispatch.service || die "the runner is busy with a job; try again when it is idle"
+  # A oneshot is "activating" while it runs, which `is-active --quiet` does not count as active.
+  case $(systemctl is-active krutrok-render-dispatch.service 2>/dev/null || true) in
+    inactive|failed) ;;
+    *) die "the runner is busy with a job; try again when it is idle" ;;
+  esac
   rm -f -- "$STATE/gpu-probe.result"
   put_file 0600 "$STATE/gpu-probe.request" </dev/null
   systemctl start krutrok-render-dispatch.service || true  # a oneshot: returns when the run is over
