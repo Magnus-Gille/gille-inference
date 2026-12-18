@@ -360,11 +360,13 @@ class LeaseLost(Exception):
 
 
 def drain(pdev, job_slice, pattern, seconds):
-    """True once the job holds no GPU client (killing its step units meanwhile)."""
+    """True once the job slice holds no process at all and the job no GPU client (killing its step
+    units meanwhile). An empty slice, not only the absence of DRM clients: a step that is still
+    starting, or has not opened the render node yet, keeps the lease."""
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         try:
-            if not job_clients(pdev, job_slice):
+            if not slice_pids(job_slice) and not job_clients(pdev, job_slice):
                 return True
         except Unknown:
             pass

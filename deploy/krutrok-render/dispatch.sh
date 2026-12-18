@@ -136,7 +136,7 @@ guarded() {  # run a phase in the background; poll guard() and stop all of this 
     [ -z "$stop_reason" ] || return 1
   fi
   "$@" <&0 &
-  pid=$!
+  pid=$! phase_pid=$!
   while kill -0 "$pid" 2>/dev/null; do
     [ -n "$stop_reason" ] || stop_reason=$(guard)
     # Repeated until the phase ends: a stop sent before systemd has created a unit does nothing.
@@ -144,6 +144,7 @@ guarded() {  # run a phase in the background; poll guard() and stop all of this 
     sleep "$POLL"
   done
   wait "$pid" || rc=$?
+  phase_pid=""
   # The GPU guard kills the units itself, so a phase can end before the loop above saw its reason.
   if [ -z "$stop_reason" ] && [ "$gpu_live" = 1 ] && [ -s "$SPOOL/$id/gpu-stop" ]; then
     stop_reason=$(head -n1 "$SPOOL/$id/gpu-stop" | head -c 200)
@@ -394,6 +395,19 @@ gpu_start() {  # give the next job units the render node, under the GPU guard; f
   gpu_live=1
   # Only the render node: no card* (display), no /dev/kfd (ROCm compute). The group opens it.
   GPU_PROPS=(-p "BindPaths=$GPU_NODE" -p "DeviceAllow=$GPU_NODE rw" -p SupplementaryGroups=render)
+}
+quiesce() {  # no unit of ours runs or is still being started: the launcher has ended, the slice stopped
+  # The launcher of a running phase (systemd-run --wait) ends once its unit is stopped; until it
+  # has, it may still be creating a unit, so the slice is stopped again after it is gone.
+  if [ -n "${phase_pid:-}" ]; then
+    while kill -0 "$phase_pid" 2>/dev/null; do
+      systemctl stop "$SLICE" 2>/dev/null || true
+      sleep 0.2
+    done
+    wait "$phase_pid" 2>/dev/null || true
+    phase_pid=""
+  fi
+  systemctl stop "$SLICE" 2>/dev/null || true
 }
 gpu_end() {  # take the render node away again and stop the guard
   GPU_PROPS=() gpu_live=0
@@ -677,12 +691,13 @@ probe_phase() {
 }
 
 POLL=${POLL:-1}
+phase_pid=""
 # Nothing of ours runs while we hold the lock: units left by a stopped dispatcher are stopped and
 # their jobs marked failed. Whatever happens to this script, no unit of ours outlives it unguarded.
 systemctl stop "$SLICE" || { log "could not stop previous runner units"; exit 1; }
 # The job slice stops (and systemctl waits for it) before gpu_end tells the guard to drain and give
 # the GPU lease back: no GPU step may still be starting when a lease waiter gets the GPU.
-trap 'systemctl stop "$SLICE" 2>/dev/null || true; gpu_end; lease_drop' EXIT
+trap 'quiesce; gpu_end; lease_drop' EXIT
 replay_requeues
 "${HELPER[@]}" recover "$JOBS"
 find "${SPOOL:?}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true

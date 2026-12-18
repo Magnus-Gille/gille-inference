@@ -254,6 +254,7 @@ check_gpu() {  # sets GPU_PDEV; only the configured render node of one AMD GPU, 
     [[ $n =~ ^(0|[1-9][0-9]{0,5})$ ]] || die "the GPU limits must be whole numbers (no leading zeros)"
   done
   [ "$GPU_JOB_MAX" -ge 10 ] && [ "$GPU_JOB_MAX" -le 3600 ] || die "GPU_JOB_MAX must be 10 to 3600 seconds"
+  [ "$GPU_JOB_MAX_MIB" -ge 1 ] || die "GPU_JOB_MAX_MIB must be at least 1"
   [ "$GPU_WINDOW_MAX_MIN" -ge 1 ] && [ "$GPU_WINDOW_MAX_MIN" -le 120 ] || die "GPU_WINDOW_MAX_MIN must be 1 to 120"
   [[ $GPU_HOURS =~ ^([0-9]{1,2})-([0-9]{1,2})$ ]] && [ "${BASH_REMATCH[1]}" -lt "${BASH_REMATCH[2]}" ] \
     && [ "${BASH_REMATCH[2]}" -le 24 ] || die "GPU_HOURS must be FROM-TO hours, for example 7-22"

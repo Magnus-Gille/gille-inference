@@ -1006,7 +1006,9 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       expect(out).toMatch(/^art session window open until \d\d:\d\d\nGPU: free: /);
       const w = readFileSync(join(T, "run/gpu-window"), "utf8");
       const until = Number(/^until=(\d+)$/m.exec(w)?.[1]);
-      expect(Math.abs(until - (Date.now() / 1000 + 1800))).toBeLessThan(5);
+      // 30 minutes, clamped at local midnight (GPU_HOURS 0-24) when the test runs late at night.
+      const midnight = new Date(); midnight.setHours(24, 0, 0, 0);
+      expect(Math.abs(until - Math.min(Date.now() / 1000 + 1800, midnight.getTime() / 1000))).toBeLessThan(5);
       expect(w).toContain(`boot=${BOOT}`);
       expect((statSync(join(T, "run/gpu-window")).mode & 0o777).toString(8)).toBe("644");
       expect(sh("krutrok-render gpu-window status")).toMatch(/^art session window open until/);
@@ -1111,6 +1113,21 @@ kill -TERM $g 2>/dev/null; wait $g`, "guard", ...args], {
         expect(readdirSync(lease)).toEqual([]);
         expect(existsSync(stopFile())).toBe(false);
       }, 20_000);
+
+      it("keeps the lease while the job slice still holds a process, even one without a GPU client", () => {
+        // A step that is still starting has not opened the render node yet.
+        mkdirSync(join(T, "gpu/cg", JOB_CG), { recursive: true });
+        writeFileSync(join(T, "gpu/cg", JOB_CG, "cgroup.procs"), "4242\n");
+        const r = guard(["watch", PDEV, stopFile(), String(Math.floor(Date.now() / 1000) - 1), "krutrok-render-x-s*.service"]);
+        expect(r.status).toBe(3);
+        expect(existsSync(join(T, "gpu/lease/.holder/owner.json"))).toBe(true);
+        // Once the slice is empty the next guard run finds a stale lock only the gateway may reclaim;
+        // here the test removes it, and a run with an empty slice gives the lease back itself.
+        rmSync(join(T, "gpu/lease/.holder"), { recursive: true });
+        writeFileSync(join(T, "gpu/cg", JOB_CG, "cgroup.procs"), "");
+        expect(guard(["watch", PDEV, stopFile(), String(Math.floor(Date.now() / 1000) - 1), "krutrok-render-x-s*.service"]).status).toBe(3);
+        expect(readdirSync(join(T, "gpu/lease"))).toEqual([]);
+      });
 
       it("stops the job when the gateway reclaims the lease", async () => {
         const lease = join(T, "gpu/lease");
