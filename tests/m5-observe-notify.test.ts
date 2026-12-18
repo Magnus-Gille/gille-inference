@@ -384,6 +384,43 @@ describe("m5-observe notifier", () => {
     expect(text).toMatch(/\n…5 critical alert report\(s\) over the queue limit were not kept \(host_snapshot view=alerts\)$/);
   });
 
+  it("marks a queued critical that is now only a warning (Codex r5 on #641)", async () => {
+    snapshot("2026-12-14T22:59:00Z", [SWAP]);
+    await run();
+    const st0 = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+    writeFileSync(join(state, "state.json"), JSON.stringify({ ...st0, pending: { [LISTENER.key]: "llama-server uses the GPU" } }));
+    snapshot("2026-12-14T22:59:30Z", [SWAP, { ...LISTENER, severity: "warning", text: "llama-server listens" }]);
+    await run();
+    expect(received[1].body.text).toContain("CRITICAL: llama-server uses the GPU (now below critical)");
+  });
+
+  it("says so when a failed send cannot save its retry queue (Codex r5 on #641)", async () => {
+    snapshot("2026-12-14T22:59:00Z", [SWAP]);
+    await run();
+    snapshot("2026-12-14T22:59:30Z", [LISTENER]);
+    status = 500;
+    // The notifier with every state write failing (as on a full disk).
+    const code = [
+      "import runpy, sys",
+      "g = runpy.run_path(sys.argv[1])",
+      "def fail(*a):\n    raise OSError(28, 'No space left on device')",
+      "g['main'].__globals__['write_atomic'] = fail",
+      "sys.argv = [sys.argv[1]] + sys.argv[2:]",
+      "sys.exit(g['main']())",
+    ].join("\n");
+    const r = await new Promise<{ code: number; out: string }>((ok) => {
+      const p = spawn("python3", ["-I", "-c", code, NOTIFY, "--observer", obs, "--state", state, "--now", String(Date.parse("2026-12-14T23:00:00Z") / 1000)], {
+        env: { PATH: process.env.PATH ?? "", CREDENTIALS_DIRECTORY: cred },
+      });
+      let out = "";
+      p.stdout.on("data", (d) => (out += d));
+      p.stderr.on("data", (d) => (out += d));
+      p.on("close", (c) => ok({ code: c ?? -1, out }));
+    });
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("retry queue not saved (OSError)");
+  });
+
   it("refuses to run without a usable credential", async () => {
     snapshot("2026-12-14T22:59:00Z", [LISTENER]);
     writeFileSync(join(cred, "ratatoskr"), "RATATOSKR_SEND_API_KEY=\n");

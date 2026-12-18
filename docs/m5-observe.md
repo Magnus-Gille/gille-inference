@@ -149,7 +149,9 @@ The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` 
   kept. A failed send marks nothing as sent but still queues every critical it saw (after the first
   delivery; before it, no state is written, so the install's delivery proof holds); criticals that
   did not fit the queue then are counted and reported in the next delivered message (the count is
-  of reports: one alert rejected on several failed sends counts once per attempt).
+  of reports: one alert rejected on several failed sends counts once per attempt). If that retry queue
+  cannot be saved either (a full disk), the journal says so. A queued critical that the current
+  snapshot lists only as a warning is sent marked "(now below critical)".
 - **Why a diff, not a log:** there is no log cursor, so a torn read, a log rewrite or a clock step
   cannot skip an alert. A critical that appears and clears between two runs (about a minute) is
   not seen. An alert that dips back to a warning stays "sent" until it disappears, so a value

@@ -49,6 +49,7 @@ PREFIX = "M5[observe]"
 MORE_LINE = "…and %d more, sent next run (host_snapshot view=alerts)"
 # Counts reports, not distinct alerts: a critical rejected by a full queue on several failed sends
 # is counted once per attempt (Codex r4 on #641).
+DOWNGRADED = " (now below critical)"
 DROPPED_LINE = "…%d critical alert report(s) over the queue limit were not kept (host_snapshot view=alerts)"
 SEND_ERRORS = (OSError, urllib.error.URLError, http.client.HTTPException, ValueError)
 
@@ -201,8 +202,12 @@ def plan(alerts, gen, state, host="", reinstalled=False, head=None, synthetic=Fa
             seen.add(key)
             # Only a complete snapshot can say it cleared; a truncated one may just omit it.
             gone = key not in active and not truncated
+            # Still listed but no longer critical: the historical critical is sent, marked as such
+            # (Codex r5 on #641).
+            lower = key in active and key not in texts
             text = texts.get(key, pending[key])
-            events.append(("CRITICAL: " + clean(text) + (" (cleared since)" if gone else ""), key, True))
+            note = " (cleared since)" if gone else DOWNGRADED if lower else ""
+            events.append(("CRITICAL: " + clean(text) + note, key, True))
     for a in alerts:
         key = a["key"]
         if a.get("severity") == "critical" and key not in sent and key not in seen:
@@ -278,7 +283,7 @@ def enqueue(pending, items):
     size = len(json.dumps(pending).encode())
     dropped = 0
     for key, text in items:
-        text = text.replace(" (cleared since)", "")
+        text = text.replace(" (cleared since)", "").replace(DOWNGRADED, "")
         add = len(json.dumps({key: text}).encode())
         if len(pending) >= MAX_SENT_KEYS or size + add > PENDING_BYTES:
             dropped += 1
@@ -344,8 +349,10 @@ def main():
             if state is not None and fallback is not None and fallback != state:
                 try:
                     write_atomic(state_path, json.dumps(fallback))  # key order is the queue order
-                except OSError:
-                    pass
+                except OSError as e:
+                    # The new criticals are then not kept for the retry; say so (Codex r5 on #641).
+                    print("<3>m5-observe-notify: retry queue not saved (%s); criticals seen this run may be lost"
+                          % type(e).__name__, flush=True)
             return 1
         print("<5>m5-observe-notify: sent %d line(s)" % len(lines), flush=True)
     if not a.dry_run and new_state != state:
