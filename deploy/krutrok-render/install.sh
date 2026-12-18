@@ -106,7 +106,7 @@ BACKEND_PORT=${BACKEND_PORT:-8091}
 GITHUB_HOSTKEY='github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
 REPO_RE='^(https://github\.com/|git@github\.com:)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
 # GPU (INFER-633). An upgrade keeps the installed GPU settings unless the environment sets them.
-for v in GPU GPU_NODE GPU_JOB_MAX GPU_MIN_LEFT GPU_JOB_MAX_MIB GPU_FOREIGN_MAX_MIB GPU_IDLE_MAX_MIB \
+for v in GPU GPU_NODE GPU_LEASE_DIR GPU_JOB_MAX GPU_MIN_LEFT GPU_JOB_MAX_MIB GPU_FOREIGN_MAX_MIB GPU_IDLE_MAX_MIB \
          GPU_WINDOW_MAX_MIN GPU_WINDOWS_PER_DAY GPU_HOURS; do
   if [ -z "${!v:-}" ] && [ -f "$ETC/render.conf" ]; then
     printf -v "$v" '%s' "$(sed -n "s/^$v=//p" "$ETC/render.conf" | tail -n1)"
@@ -114,6 +114,9 @@ for v in GPU GPU_NODE GPU_JOB_MAX GPU_MIN_LEFT GPU_JOB_MAX_MIB GPU_FOREIGN_MAX_M
 done
 GPU=${GPU:-off}                                  # off | probe | on
 GPU_NODE=${GPU_NODE:-/dev/dri/renderD128}
+# The gateway's durable GPU lease (gpu-lease.ts, HOMESERVER_GPU_LEASE_DIR): a GPU job never runs
+# while anyone holds or waits for it.
+GPU_LEASE_DIR=${GPU_LEASE_DIR:-/var/lib/gille-inference/gateway/data/gpu-leases}
 GPU_WINDOW=$P/run/krutrok-render/gpu-window
 GPU_JOB_MAX=${GPU_JOB_MAX:-300}                  # seconds a GPU job may run
 GPU_MIN_LEFT=${GPU_MIN_LEFT:-60}                 # a job starts on the GPU only with this much window left
@@ -262,10 +265,12 @@ check_gpu() {  # sets GPU_PDEV; only the configured render node of one AMD GPU, 
   [ "$(cat "$dev/vendor")" = 0x1002 ] || die "$GPU_NODE is not an AMD GPU"
   [ -r "$P/sys/bus/pci/devices/$GPU_PDEV/mem_info_gtt_used" ] && [ -r "$P/sys/bus/pci/devices/$GPU_PDEV/mem_info_vram_used" ] \
     || die "the amdgpu memory counters of $GPU_PDEV are not readable"
+  [[ $GPU_LEASE_DIR == /* ]] && [ -d "$GPU_LEASE_DIR" ] && [ ! -L "$GPU_LEASE_DIR" ] \
+    || die "GPU_LEASE_DIR ($GPU_LEASE_DIR) is not the gateway's GPU lease directory; set it to HOMESERVER_GPU_LEASE_DIR"
   compgen -G "/usr/share/vulkan/icd.d/radeon_icd*.json" >/dev/null || die "the RADV Vulkan driver is missing (sudo apt install mesa-vulkan-drivers)"
   # The guard must be able to read the GPU's state, or it would stop every GPU job.
   local rc=0
-  JOB_SLICE=/m5jobs.slice/$SLICE /usr/bin/python3 -I "$HERE/gpu-guard.py" free "$GPU_PDEV" || rc=$?
+  JOB_SLICE=/m5jobs.slice/$SLICE LEASE_DIR=$GPU_LEASE_DIR /usr/bin/python3 -I "$HERE/gpu-guard.py" free "$GPU_PDEV" || rc=$?
   [ "$rc" -le 1 ] || die "gpu-guard.py cannot read the GPU's state"
 }
 
@@ -397,6 +402,7 @@ PROBE_ADDRS='$(probe_addrs)'
 GPU=$GPU
 GPU_NODE=$GPU_NODE
 GPU_PDEV=$GPU_PDEV
+GPU_LEASE_DIR=$GPU_LEASE_DIR
 GPU_JOB_CGROUP=/m5jobs.slice/$SLICE
 GPU_WINDOW=$GPU_WINDOW
 GPU_LOG=$STATE/gpu-windows.log

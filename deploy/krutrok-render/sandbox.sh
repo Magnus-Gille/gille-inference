@@ -107,12 +107,13 @@ gpuprobe)
   dri=$(ls -A /dev/dri 2>/dev/null | tr '\n' ' ')
   [[ $dri =~ ^renderD[0-9]+\ $ ]] || echo "LEAK /dev/dri holds more than one render node: ${dri:-nothing}"
   printf 'config_version=5\n\n[application]\nconfig/name="gpuprobe"\n' >"$root/work/gpuprobe/project.godot"
-  out=$(timeout 90 xvfb-run -a "$bin/godot" --path "$root/work/gpuprobe" --rendering-driver vulkan --quit-after 3 2>&1 || true)
+  rc=0
+  out=$(timeout 90 xvfb-run -a "$bin/godot" --path "$root/work/gpuprobe" --rendering-driver vulkan --quit-after 3 2>&1) || rc=$?
   dev=$(grep -m1 'Using Device' <<<"$out" || true)
-  case $dev in
-    *RADV*) echo "GPU ${dev:0:200}" ;;
-    *) echo "TOOL godot did not render through RADV: ${dev:-no Vulkan device line}" ;;
-  esac
+  # Rendering must also finish: a crash or timeout after the device line fails the probe.
+  if [ "$rc" != 0 ]; then echo "TOOL godot exited with $rc"
+  elif [[ $dev == *RADV* ]]; then echo "GPU ${dev:0:200}"
+  else echo "TOOL godot did not render through RADV: ${dev:-no Vulkan device line}"; fi
   rm -rf "${root:?}/work/gpuprobe"
   echo probe-done
   ;;

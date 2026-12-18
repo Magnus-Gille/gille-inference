@@ -418,7 +418,9 @@ before the job's first step the dispatcher gives the steps the GPU only when all
 2. An art session window is open: `/run/krutrok-render/gpu-window`, root-owned in a root-owned
    directory, naming this boot, with at least `GPU_MIN_LEFT` (60 s) left. Only root writes it
    (`sudo krutrok-render gpu-window open MINUTES`); `/run` empties at reboot.
-3. `gpu-guard.py free` finds the GPU free: other DRM clients hold at most `GPU_FOREIGN_MAX_MIB`
+3. `gpu-guard.py free` finds the GPU free: nobody holds or waits for the gateway's durable GPU
+   lease (`GPU_LEASE_DIR`, the gateway's `HOMESERVER_GPU_LEASE_DIR`: no `.holder`, no ticket, stale
+   ones included; maintenance windows and `gpu run` take it), other DRM clients hold at most `GPU_FOREIGN_MAX_MIB`
    (256 MiB) in all (from `/proc/*/fdinfo`), and the driver's own counters (`mem_info_gtt_used` +
    `mem_info_vram_used`) are at most `GPU_IDLE_MAX_MIB` (2 GiB). Loaded models fail this.
 
@@ -429,14 +431,18 @@ rejected. With the GPU, only the step units (not prep, patch, restore, package o
 other device, so no `card*` (display) and no `/dev/kfd` (ROCm compute, where CVE-2026-46229 was).
 The job is capped at `GPU_JOB_MAX` (300 s). Steps see `KRUTROK_GPU=1`.
 
-**The GPU guard.** While GPU steps run, `gpu-guard.py watch` (root, outside the sandbox) polls every
-250 ms and kills the step units (`systemctl kill --signal=SIGKILL`) when:
+**The GPU guard.** `gpu-guard.py watch` (root, outside the sandbox) first repeats the checks above
+with its own reading and signals readiness; no GPU unit starts before that (without it the job
+falls back as if the GPU were busy). Then it polls every 250 ms and kills the step units
+(`systemctl kill --signal=SIGKILL`) when:
 
 - the job's clients (processes in `m5jobs-krrender.slice`) hold more than `GPU_JOB_MAX_MIB`
   (8 GiB) of GPU memory;
-- the driver's counters grow by more than `GPU_FOREIGN_MAX_MIB` beyond the job's own use, or a new
-  DRM client appears (full scan every 2 s): a model is loading, so production wins;
-- the window ends, or the owner closes it (`gpu-window close`; the dispatcher checks each second);
+- the GPU lease gets a holder or a waiter, the driver's counters exceed the job's own use by more
+  than `GPU_FOREIGN_MAX_MIB` beyond the start in two samples in a row, or a new DRM client appears
+  (full scan every 2 s): production wins;
+- the window ends, or the owner closes it (`gpu-window close`; the dispatcher checks each second
+  that the window that admitted the job is still the open one, so close-and-reopen also stops it);
 - it cannot read what it needs, or it dies (fail closed).
 
 The job then ends `failed` with the reason (for example `stopped: production needs the GPU`). The
@@ -461,10 +467,13 @@ guard stops the running GPU job.
 **Rollout (each step a host change under INFER-633; coordinator write lock, owner's typed yes):**
 
 1. `sudo GPU=probe bash deploy/krutrok-render/install.sh install` from the merge commit's plain
-   checkout. Prerequisites: `mesa-vulkan-drivers` (RADV), the render node owned by group `render`.
+   checkout (add `GPU_LEASE_DIR=<the gateway's HOMESERVER_GPU_LEASE_DIR>` if it is not
+   `/var/lib/gille-inference/gateway/data/gpu-leases`; install refuses a missing directory).
+   Prerequisites: `mesa-vulkan-drivers` (RADV), the render node owned by group `render`.
 2. Test window: open a window, unload the models through the gateway, then
-   `sudo bash deploy/krutrok-render/install.sh gpu-probe`. It runs the GPU sandbox once: exactly
-   one render node visible, no `/dev/kfd`, and Godot reports a RADV device. Also in this window:
+   `sudo bash deploy/krutrok-render/install.sh gpu-probe`. Like a job it holds a `krrender` slot of
+   the M5 job queue and runs under the guard and the live window check. It runs the GPU sandbox once:
+   exactly one render node visible, no `/dev/kfd`, and Godot renders through RADV and exits 0. Also in this window:
    the residue test (no pattern an owner process left in GPU memory, and nothing from a real model
    unload, readable by a fresh `krutrok-job` allocation), the guard test (a job that allocates
    fast is stopped near `GPU_JOB_MAX_MIB`), and the window's overhead (model unload and reload

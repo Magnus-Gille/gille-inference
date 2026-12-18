@@ -6,18 +6,23 @@ The kernel on the M5 cannot cap a cgroup's GPU memory (GTT is not charged to mem
 only the 512 MiB VRAM carve-out), so this guard supplies the two checks the dispatcher needs:
 
   gpu-guard.py free   PDEV
-      exit 0 when the GPU is free for a krutrok job: no DRM client outside the krutrok job slice
-      holds more than FOREIGN_MAX_MIB of GPU memory in all, and the driver's own counters
-      (mem_info_gtt_used + mem_info_vram_used) stay at or below IDLE_MAX_MIB. Exit 1 = busy, with
-      the reason on stdout; any other exit = unknown, which callers treat as busy.
+      exit 0 when the GPU is free for a krutrok job: nobody holds or waits for the gateway's
+      durable GPU lease (LEASE_DIR: no `.holder` and no ticket, stale ones included), no DRM client
+      outside the krutrok job slice holds more than FOREIGN_MAX_MIB of GPU memory in all, and the
+      driver's own counters (mem_info_gtt_used + mem_info_vram_used) stay at or below
+      IDLE_MAX_MIB. Exit 1 = busy, with the reason on stdout; any other exit = unknown, which
+      callers treat as busy.
 
   gpu-guard.py watch  PDEV STOPFILE UNTIL KILLPATTERN
-      polls every POLL_MS until killed. The job is stopped (STOPFILE written with the reason, then
-      `systemctl kill --signal=SIGKILL KILLPATTERN`) when
+      first repeats the `free` checks with its own reading (production may have arrived since the
+      dispatcher's check) and only then writes STOPFILE.ready: the dispatcher starts no GPU unit
+      before that. Then it polls every POLL_MS until killed. The job is stopped (STOPFILE written
+      with the reason, then `systemctl kill --signal=SIGKILL KILLPATTERN`) when
         - the job's clients hold more than JOB_MAX_MIB of GPU memory,
-        - another client starts using the GPU (a client that was not there at the start, or the
-          driver's counters grow by more than FOREIGN_MAX_MIB beyond the job's own use): the
-          production models always win,
+        - another workload wants the GPU: the durable GPU lease gets a holder or a waiter, a DRM
+          client appears that was not there at the start, or the driver's counters exceed the
+          job's own use by more than FOREIGN_MAX_MIB beyond the start in two samples in a row:
+          production always wins,
         - the clock passes UNTIL (epoch seconds: the end of the art session window),
         - anything needed for these checks cannot be read (fail closed).
 
@@ -27,6 +32,7 @@ Settings come from the environment (the dispatcher passes them from render.conf)
   FOREIGN_MAX_MIB  GPU memory other clients may hold or add (default 256)
   IDLE_MAX_MIB     the driver counters' ceiling for a free GPU (default 2048)
   POLL_MS          watch interval (default 250); a full scan of every process runs every 2 s
+  LEASE_DIR        the gateway's durable GPU lease directory (gpu-lease.ts); required
   PROC, SYS, CGROOT, SYSTEMCTL   test hooks (default /proc, /sys, /sys/fs/cgroup, systemctl)
 
 Content-blind: reasons name sizes and counts only, never process names or command lines.
@@ -183,6 +189,26 @@ def driver_used(pdev):
     return total
 
 
+def lease_busy():
+    """The durable GPU lease's state: a reason when someone holds or waits for it, else None.
+
+    Any holder directory or ticket counts, also a stale one (the gateway reclaims those itself):
+    krutrok never takes the lease, so it never competes with a reserved GPU.
+    """
+    lease_dir = os.environ.get("LEASE_DIR", "")
+    if not lease_dir.startswith("/"):
+        raise Unknown("no GPU lease directory is configured")
+    try:
+        names = os.listdir(lease_dir)
+    except OSError as e:
+        raise Unknown(f"cannot read the GPU lease ({e.strerror})") from None
+    if ".holder" in names:
+        return "the GPU lease is held"
+    if any(n.endswith(".json") for n in names):
+        return "a workload is waiting for the GPU lease"
+    return None
+
+
 def mib(b):
     return (b + MIB - 1) // MIB
 
@@ -191,11 +217,15 @@ def free(pdev, job_slice):
     foreign_max = env_int("FOREIGN_MAX_MIB", 256, 0, 1 << 20) * MIB
     idle_max = env_int("IDLE_MAX_MIB", 2048, 0, 1 << 20) * MIB
     try:
+        lease = lease_busy()
         _, foreign = scan_all(pdev, job_slice)
         used = driver_used(pdev)
     except Unknown as e:
         print(f"unknown: {e}")
         return 2
+    if lease:
+        print(f"busy: {lease}")
+        return 1
     held = sum(foreign.values())
     if held > foreign_max:
         busy = sum(1 for b in foreign.values() if b > 0)
@@ -224,6 +254,7 @@ def watch(pdev, job_slice, stopfile, until, pattern):
     idle_max = env_int("IDLE_MAX_MIB", 2048, 0, 1 << 20) * MIB
     poll = env_int("POLL_MS", 250, 10, 5000) / 1000
     try:
+        lease = lease_busy()
         _, start_foreign = scan_all(pdev, job_slice)
         # Whatever the driver counts beyond the job at the start (kernel buffers, idle clients):
         # growth past this baseline that the job's own clients do not explain is someone else.
@@ -232,18 +263,34 @@ def watch(pdev, job_slice, stopfile, until, pattern):
         return stop(stopfile, pattern, f"stopped: the GPU guard could not check the GPU ({e})")
     # The dispatcher's `free` check came a moment earlier: production that started in between must
     # not become part of the baseline. The same limits as `free`, from the guard's own reading.
-    if sum(start_foreign.values()) > foreign_max or baseline > idle_max:
+    if lease or sum(start_foreign.values()) > foreign_max or baseline > idle_max:
         return stop(stopfile, pattern, "stopped: production needs the GPU")
+    # Only now may the dispatcher start GPU units (it waits for this file, and fails closed
+    # without it).
+    with open(stopfile + ".ready", "w") as f:
+        f.write("ready\n")
     last_full = time.monotonic()
+    suspect = False
     while True:
         if time.time() >= until:
             return stop(stopfile, pattern, "stopped: the art session window ended")
         try:
+            if lease_busy():
+                return stop(stopfile, pattern, "stopped: production needs the GPU")
+            # The driver first, then the job's own clients: an allocation by the job in between
+            # then lowers the difference instead of looking like someone else's.
+            used = driver_used(pdev)
             own = sum(job_clients(pdev, job_slice).values())
             if own > job_max:
                 return stop(stopfile, pattern, f"stopped: the job used more than {mib(job_max)} MiB of GPU memory")
-            if driver_used(pdev) - own > baseline + foreign_max:
-                return stop(stopfile, pattern, "stopped: production needs the GPU")
+            # Unexplained growth must show in two samples in a row (a job that frees memory between
+            # the two reads can look like growth once).
+            if used - own > baseline + foreign_max:
+                if suspect:
+                    return stop(stopfile, pattern, "stopped: production needs the GPU")
+                suspect = True
+            else:
+                suspect = False
             if time.monotonic() - last_full >= 2:
                 _, foreign = scan_all(pdev, job_slice)
                 if set(foreign) - set(start_foreign) or sum(foreign.values()) > sum(start_foreign.values()) + foreign_max:
