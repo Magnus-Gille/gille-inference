@@ -65,9 +65,11 @@ if [ -z "${MEMORY_MAX:-}" ] && [ -f "$ETC/render.conf" ]; then
   MEMORY_MAX=$(sed -n 's/^MEMORY_MAX=//p' "$ETC/render.conf" | tail -n1)
 fi
 MEMORY_MAX=${MEMORY_MAX:-8G}                      # per job step, no swap
-# Last-resort floor only: admission is the job queue's lease, and the gateway answers 503
-# m5_memory_busy while jobs hold memory. 8 GiB matches the project RC guard (INFER-604 §7).
-MEMORY_RESERVE_KB=${MEMORY_RESERVE_KB:-8388608}   # stop a running job below this MemAvailable (8 GiB)
+# A running job is stopped below this MemAvailable. Admission is the job queue's lease; this
+# floor stays at 16 GiB because the gateway only accounts for job memory (and publishes its
+# cold starts to the queue) with HOMESERVER_HOST_MEMORY_JOB_ENFORCE=on, which the runner cannot
+# check. Lower it only once that is on for good.
+MEMORY_RESERVE_KB=${MEMORY_RESERVE_KB:-16777216}  # 16 GiB
 DISK_RESERVE_KB=${DISK_RESERVE_KB:-31457280}      # free disk kept on /var/lib (30 GiB)
 TASKS_MAX=${TASKS_MAX:-2048}
 FILE_MAX=${FILE_MAX:-8G}                          # largest single file a job may write

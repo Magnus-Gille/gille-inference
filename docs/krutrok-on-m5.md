@@ -224,8 +224,9 @@ deliberately not under `krutrok.slice`, which the egress watchdog stops), where 
 accepts `krutrok-render-*.service` while the ledger shows the granted lease. A job waits at most
 `LEASE_WAIT` (6 h) for a slot and its status says why (`waiting`, `in the M5 job queue
 (no_free_slot)`); a job the queue refuses is rejected. The disk must keep a 30 GiB reserve first.
-A running job is stopped when free disk or the last-resort memory floor (8 GiB `MemAvailable`, as
-the project RC guard) is crossed, its time limit passes, or it is cancelled (stopped units get
+A running job is stopped when free disk or the last-resort memory floor (16 GiB `MemAvailable`;
+kept because the gateway accounts for job memory only with `HOMESERVER_HOST_MEMORY_JOB_ENFORCE=on`)
+is crossed, its time limit passes, or it is cancelled (stopped units get
 5 s, then SIGKILL). The installer's self-test has no lease and runs in its own `krselftest.slice`.
 Install and verify refuse to run unless the queue is installed, `m5-jobd` answers and its policy
 grants `krrender` to `krutrok-render-dispatch.service` with enough memory. The dispatcher stops leftover units and marks

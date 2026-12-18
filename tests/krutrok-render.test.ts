@@ -653,6 +653,18 @@ exec /usr/bin/find "$@"
     expect(status(id).state).toBe("done");
   });
 
+  it("finishes a requeue that was interrupted before the spec was back, and then runs the job", () => {
+    const id = "20261218-010203-abcdef01";
+    const job = JSON.stringify({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    mkdirSync(join(T, "state/jobs", id));
+    writeFileSync(join(T, "state/jobs", id, "status.json"), JSON.stringify({ id, state: "waiting", detail: "x" }));
+    writeFileSync(join(T, "state/jobs", id, ".requeued"), "1797000000\n");
+    mkdirSync(join(T, "state/spool", id));
+    writeFileSync(join(T, "state/spool", id, "job.json"), job);
+    expect(dispatch().status).toBe(0);
+    expect(status(id).state).toBe("done");
+  });
+
   it("rejects a job that found no slot within LEASE_WAIT and gives its place back", () => {
     writeFileSync(join(T, "stub/lease-state"), "queued");
     conf({ LEASE_WAIT: "0" });

@@ -233,30 +233,46 @@ lease_take() {
   done
 }
 requeue() {
-  # Put a waiting job back, unchanged and in its old place, for the next dispatcher run. Each file
-  # is staged in the job's root-only spool directory (same filesystem) and renamed into the queue,
-  # so nothing is written through a name the submitters control. The spec goes last (it is what
-  # the path unit and the dispatcher pick up). If any step fails, the job is rejected instead.
-  local f dst
-  # Recoverable: with this marker a later run treats the job directory as a leftover of a requeue
-  # (and runs the restored submission) instead of as a duplicate id.
-  if ! : >"$JOBS/$id/.requeued"; then
+  # Put a waiting job back, unchanged and in its old place, for the next dispatcher run. The
+  # marker (written first, with the pickup time) makes this recoverable: a run interrupted before
+  # the spec is back is finished by replay_requeues at the next start, from the spool copy.
+  if ! printf '%s\n' "$picked_at" >"$JOBS/$id/.requeued" || ! publish_requeue; then
+    rm -f -- "$JOBS/$id/.requeued"
     reject "the job could not be put back in the queue while the runner was closed; submit it again"
     return 0
   fi
+  log "$id: admission closed while it waited; back in the queue"
+}
+publish_requeue() {
+  # Each file is staged in the job's root-only spool directory (same filesystem) and renamed into
+  # the queue, so nothing is written through a name the submitters control; the spec goes last
+  # (it is what the path unit and the dispatcher pick up). 0640 root:$GROUP: the gateway must see
+  # a queued job (status and cancel). Then the job directory and spool go.
+  local f dst
   for f in patch job.json; do
     [ -f "$SPOOL/$id/$f" ] || continue
     if [ "$f" = patch ]; then dst=$INCOMING/$id.patch; else dst=$INCOMING/$id.json; fi
-    # 0640 root:$GROUP, as the gateway needs to see a queued job (status and cancel).
-    if ! install -m 0640 -o root -g "$GROUP" "$SPOOL/$id/$f" "$SPOOL/$id/requeue" \
-        || ! touch -d "@$picked_at" "$SPOOL/$id/requeue" \
-        || ! mv -fT -- "$SPOOL/$id/requeue" "$dst"; then
-      reject "the job could not be put back in the queue while the runner was closed; submit it again"
-      return 0
-    fi
+    install -m 0640 -o root -g "$GROUP" "$SPOOL/$id/$f" "$SPOOL/$id/requeue" \
+      && touch -d "@$picked_at" "$SPOOL/$id/requeue" \
+      && mv -fT -- "$SPOOL/$id/requeue" "$dst" || return 1
   done
   rm -rf -- "${SPOOL:?}/${id:?}" "${JOBS:?}/${id:?}"
-  log "$id: admission closed while it waited; back in the queue"
+}
+replay_requeues() {  # at start, before recovery and spool cleanup: finish interrupted requeues
+  local m
+  for m in "$JOBS"/*/.requeued; do
+    [ -f "$m" ] && [ ! -L "$m" ] || continue
+    id=$(basename "$(dirname "$m")")
+    [[ $id =~ $ID_RE ]] || continue
+    picked_at=$(head -c 20 "$m" | tr -cd 0-9)
+    [ -n "$picked_at" ] || picked_at=$(date +%s)
+    if [ -f "$SPOOL/$id/job.json" ] && [ ! -L "$SPOOL/$id" ]; then
+      publish_requeue && log "$id: finished putting it back in the queue" && continue
+      log "$id: could not finish putting it back in the queue"
+    elif [ -f "$INCOMING/$id.json" ]; then
+      rm -rf -- "${SPOOL:?}/${id:?}" "${JOBS:?}/${id:?}"  # already back: only the leftovers go
+    fi
+  done
 }
 
 lease_drop() {  # give the slot back now (m5-jobd would otherwise free it when this run ends)
@@ -399,6 +415,7 @@ run_job() {
     mv -f "$jd/result.tar.partial" "$jd/result.tar"
   fi
   finish "$final" "$detail"
+  lease_drop  # the job is over: free the shared slot before the (possibly slow) cache pruning
   prune
 }
 
@@ -491,6 +508,7 @@ POLL=${POLL:-1}
 # their jobs marked failed. Whatever happens to this script, no unit of ours outlives it unguarded.
 systemctl stop "$SLICE" || { log "could not stop previous runner units"; exit 1; }
 trap 'systemctl stop "$SLICE" 2>/dev/null || true; lease_drop' EXIT
+replay_requeues
 "${HELPER[@]}" recover "$JOBS"
 find "${SPOOL:?}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
 if [ "${1:-}" = --self-test ]; then self_test; exit; fi
