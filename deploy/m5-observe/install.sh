@@ -543,12 +543,12 @@ sys.exit(0 if ok else 1)
       st=$(systemctl show -p ActiveState --value "$u") || die "cannot query $u; nothing was removed"
       case $st in inactive|failed) ;; *) die "$u is $st; nothing was removed" ;; esac
     done
-    if id -u "$SVC_USER" >/dev/null 2>&1; then
-      for _ in $(seq 50); do pgrep -u "$SVC_USER" >/dev/null || break; sleep 0.1; done
-      if pgrep -u "$SVC_USER" >/dev/null; then
-        ps -u "$SVC_USER" -o pid=,comm=,unit= >&2 || true
-        die "a process of $SVC_USER still runs; the confinement stays loaded and nothing was removed"
-      fi
+    # No process may remain in the collector's cgroup (where the capabilities and the profile
+    # live). Not "any process of the account": a crash handler can run under that uid elsewhere.
+    cg=/sys/fs/cgroup/system.slice/m5-observe.service
+    for _ in $(seq 50); do [ ! -s "$cg/cgroup.procs" ] && break; sleep 0.1; done
+    if [ -s "$cg/cgroup.procs" ]; then
+      die "processes remain in $cg; the confinement stays loaded and nothing was removed"
     fi
     rm -f "$UNITS/m5-observe.service" "$UNITS/m5-observe.timer" "$UNITS/m5-observe-notify.service" "$UNITS/m5-observe-notify.timer"
     systemctl daemon-reload
