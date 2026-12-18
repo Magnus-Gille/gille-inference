@@ -833,6 +833,8 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       const all = units().filter((u) => u.includes("User=krutrok-job"));
       expect(gpuProps(all.find((u) => u[0].endsWith("-s1"))!)).toEqual([`BindPaths=${NODE}`, `DeviceAllow=${NODE} rw`, "SupplementaryGroups=render"]);
       for (const u of all.filter((x) => !x[0].endsWith("-s1"))) expect(gpuProps(u), u[0]).toEqual([]);
+      // A GPU step lives only while the dispatcher service (and its guard) is active.
+      expect(all.find((u) => u[0].endsWith("-s1"))).toEqual(expect.arrayContaining(["BindsTo=krutrok-render-dispatch.service", "After=krutrok-render-dispatch.service"]));
       // The GPU unit keeps the whole sandbox.
       for (const p of ["PrivateDevices=yes", "DevicePolicy=closed", "PrivateNetwork=yes", "IPAddressDeny=any", "NoNewPrivileges=yes"]) {
         expect(all.find((u) => u[0].endsWith("-s1"))).toContain(p);
@@ -1170,7 +1172,7 @@ kill -TERM $g 2>/dev/null; wait $g`, "guard", ...args], {
           { env: { ...env, JOB_SLICE: "/m5jobs.slice/m5jobs-krrender.slice", LEASE_DIR: join(T, "gpu/lease"), DRAIN_S: "1" }, stdio: "ignore" });
         return new Promise<void>((ok, fail) => {
           setTimeout(() => client(905, "/system.slice/llama-swap.service", 14, 0), 500);
-          const term = setInterval(() => { if (existsSync(stopFile())) { clearInterval(term); setTimeout(() => p.kill("SIGTERM"), 200); } }, 50);
+          const term = setInterval(() => { if (existsSync(stopFile())) { clearInterval(term); writeFileSync(stopFile() + ".done", ""); setTimeout(() => p.kill("SIGTERM"), 200); } }, 50);
           const t = setTimeout(() => { p.kill(); fail(new Error("the guard did not stop the job")); }, 10_000);
           p.on("exit", (code) => {
             clearTimeout(t);
@@ -1217,6 +1219,7 @@ kill -TERM $g 2>/dev/null; wait $g`, "guard", ...args], {
         // Driver growth that the job's clients explain on the next sample is never production.
         jobClient(907, 16, 512 * 1024);
         driverUsed(90 + 512);
+        writeFileSync(stopFile() + ".done", ""); // the dispatcher's acknowledgement for the end (timeout's SIGTERM)
         const p = spawnSync("bash", ["-c", `exec timeout 1.5 python3 -I ${join(DIR, "gpu-guard.py")} watch ${PDEV} ${stopFile()} ${until()} 'krutrok-render-x-s*.service'`],
           { env: { ...env, JOB_SLICE: "/m5jobs.slice/m5jobs-krrender.slice", LEASE_DIR: join(T, "gpu/lease"), DRAIN_S: "1" }, encoding: "utf8", timeout: 10_000 });
         expect(p.status).toBe(124); // still watching when timeout ends it

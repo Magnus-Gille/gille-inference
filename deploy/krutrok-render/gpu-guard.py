@@ -394,6 +394,19 @@ def hold_until_dispatcher_done(lease, pattern, poll):
         time.sleep(poll)
 
 
+def fence_until_empty(lease, pdev, job_slice, pattern, poll):
+    while True:
+        try:
+            if not slice_pids(job_slice) and not job_clients(pdev, job_slice):
+                return
+            lease.heartbeat()
+        except (LeaseLost, Unknown, OSError):
+            return
+        subprocess.run([SYSTEMCTL, "kill", "--signal=SIGKILL", pattern],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=20)
+        time.sleep(poll)
+
+
 def watch(pdev, job_slice, stopfile, until, pattern):
     job_max = env_int("JOB_MAX_MIB", 8192, 1, 1 << 20) * MIB
     foreign_max = env_int("FOREIGN_MAX_MIB", 256, 0, 1 << 20) * MIB
@@ -479,8 +492,14 @@ def watch(pdev, job_slice, stopfile, until, pattern):
         # systemd stopping the whole service while a launch is in flight), the job slice is empty
         # and the job holds no GPU client. Otherwise the lease stays, and the gateway reclaims it
         # once the heartbeat is stale.
-        if lease.held and os.path.isfile(stopfile + ".done") and drain(pdev, job_slice, pattern, drain_s):
-            lease.release()
+        if lease.held and os.path.isfile(stopfile + ".done"):
+            if drain(pdev, job_slice, pattern, drain_s):
+                lease.release()
+        elif lease.held:
+            # No acknowledgement (systemd stopping the whole service, or the dispatcher died): keep
+            # the lease fresh and keep killing until the job slice is empty, then leave the lock to
+            # go stale. GPU steps are bound to the dispatcher service, so systemd stops them too.
+            fence_until_empty(lease, pdev, job_slice, pattern, poll)
 
 
 def main(argv):

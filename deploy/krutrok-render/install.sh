@@ -242,14 +242,25 @@ gpu_extra_gib() {  # the GPU memory budget a GPU job adds to its job-queue lease
   echo $(((10#$GPU_JOB_MAX_MIB + 1023) / 1024))  # base 10, as gpu-guard.py reads it
 }
 
-gateway_lease_dir() {  # the running gateway's effective HOMESERVER_GPU_LEASE_DIR (config.ts default ./data/gpu-leases)
-  local pid d
+gateway_lease_dir() {  # the running gateway's effective HOMESERVER_GPU_LEASE_DIR, as config.ts resolves it
+  # Precedence as src/env.ts: the process environment (systemd Environment=/EnvironmentFile=, read
+  # from the process's initial environment, which loadEnv does not change), else the first entry
+  # in .env of its working directory, else ./data/gpu-leases. Only that one key is read.
+  local pid cwd d=""
   pid=$(systemctl show -p MainPID --value home-gateway.service 2>/dev/null) || true
   [[ $pid =~ ^[1-9][0-9]*$ ]] || die "home-gateway.service is not running; its GPU lease directory cannot be checked"
-  d=$(tr '\0' '\n' <"$P/proc/$pid/environ" | sed -n 's/^HOMESERVER_GPU_LEASE_DIR=//p' | tail -n1) \
-    || die "cannot read the gateway's environment"
-  d=${d:-./data/gpu-leases}
-  [[ $d == /* ]] || d=$(readlink -f "$P/proc/$pid/cwd")/$d
+  cwd=$(readlink -f "$P/proc/$pid/cwd") || die "cannot read the gateway's working directory"
+  if grep -qz '^HOMESERVER_GPU_LEASE_DIR=' "$P/proc/$pid/environ" 2>/dev/null; then
+    d=$(grep -z '^HOMESERVER_GPU_LEASE_DIR=' "$P/proc/$pid/environ" | head -zn1 | tr -d '\0')
+    d=${d#HOMESERVER_GPU_LEASE_DIR=}
+  elif [ -f "$cwd/.env" ] && grep -Eq '^[[:space:]]*HOMESERVER_GPU_LEASE_DIR[[:space:]]*=' "$cwd/.env"; then
+    d=$(grep -E '^[[:space:]]*HOMESERVER_GPU_LEASE_DIR[[:space:]]*=' "$cwd/.env" | head -n1 | sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]+$//')
+    case $d in \"*\") d=${d:1:-1} ;; \'*\') d=${d:1:-1} ;; esac
+  else
+    [ -r "$P/proc/$pid/environ" ] || die "cannot read the gateway's environment"
+    d=./data/gpu-leases
+  fi
+  [[ $d == /* ]] || d=$cwd/$d
   readlink -f "$d"
 }
 
@@ -281,6 +292,10 @@ check_gpu() {  # sets GPU_PDEV; only the configured render node of one AMD GPU, 
   [ "$(cat "$dev/vendor")" = 0x1002 ] || die "$GPU_NODE is not an AMD GPU"
   [ -r "$P/sys/bus/pci/devices/$GPU_PDEV/mem_info_gtt_used" ] && [ -r "$P/sys/bus/pci/devices/$GPU_PDEV/mem_info_vram_used" ] \
     || die "the amdgpu memory counters of $GPU_PDEV are not readable"
+  # The dispatcher service has ProtectHome=yes: a lease below /home, /root or /run/user is out of
+  # its reach (the gateway's default ./data/gpu-leases in its checkout is): set an absolute path
+  # outside them in the gateway's environment first.
+  case $(readlink -f "$GPU_LEASE_DIR") in /home/*|/root/*|/run/user/*) die "GPU_LEASE_DIR ($GPU_LEASE_DIR) is hidden from the dispatcher (ProtectHome); give the gateway an HOMESERVER_GPU_LEASE_DIR outside /home" ;; esac
   [[ $GPU_LEASE_DIR == /* ]] && [ -d "$GPU_LEASE_DIR" ] && [ ! -L "$GPU_LEASE_DIR" ] \
     && [ "$(readlink -f "$GPU_LEASE_DIR")" = "$(gateway_lease_dir)" ] \
     || die "GPU_LEASE_DIR ($GPU_LEASE_DIR) is not the running gateway's GPU lease directory; set it to its HOMESERVER_GPU_LEASE_DIR"
@@ -686,9 +701,14 @@ gpu-probe)
   esac
   rm -f -- "$STATE/gpu-probe.result"
   put_file 0600 "$STATE/gpu-probe.request" </dev/null
-  systemctl start krutrok-render-dispatch.service || true  # a oneshot: returns when the run is over
+  # The probe's own result, not the whole dispatcher run (which then drains queued renders).
+  systemctl start --no-block krutrok-render-dispatch.service || die "cannot start the dispatcher"
+  for _ in $(seq 1 300); do
+    [ ! -f "$STATE/gpu-probe.result" ] || break
+    sleep 1
+  done
   rm -f -- "$STATE/gpu-probe.request"
-  [ -f "$STATE/gpu-probe.result" ] || die "the dispatcher did not run the probe (see journalctl -u krutrok-render-dispatch)"
+  [ -f "$STATE/gpu-probe.result" ] || die "the dispatcher did not run the probe within 5 minutes (see journalctl -u krutrok-render-dispatch)"
   cat "$STATE/gpu-probe.result"
   grep -qx 'rc=0' "$STATE/gpu-probe.result" || die "the GPU probe failed (or was inconclusive)"
   echo "GPU probe passed"

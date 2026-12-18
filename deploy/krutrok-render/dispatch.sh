@@ -394,7 +394,11 @@ gpu_start() {  # give the next job units the render node, under the GPU guard; f
   fi
   gpu_live=1
   # Only the render node: no card* (display), no /dev/kfd (ROCm compute). The group opens it.
-  GPU_PROPS=(-p "BindPaths=$GPU_NODE" -p "DeviceAllow=$GPU_NODE rw" -p SupplementaryGroups=render)
+  # BindsTo: a GPU step lives only while the dispatcher service (and so its guard, which heartbeats
+  # the GPU lease) is active. If the service stops or dies, systemd stops the step too, also one
+  # whose start was still in flight, before the gateway can reclaim the lease as stale.
+  GPU_PROPS=(-p "BindPaths=$GPU_NODE" -p "DeviceAllow=$GPU_NODE rw" -p SupplementaryGroups=render
+             -p BindsTo=krutrok-render-dispatch.service -p After=krutrok-render-dispatch.service)
 }
 quiesce() {  # no unit of ours runs or is still being started: the launcher has ended, the slice stopped
   # The launcher of a running phase (systemd-run --wait) ends once its unit is stopped; until it
