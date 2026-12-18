@@ -581,6 +581,20 @@ def confinement(ctx):
     return None
 
 
+def is_collector_label(text):
+    """True for this profile in enforce mode, alone or stacked only with "unconfined".
+
+    Some kernels and systemd versions (seen on the M5: kernel 7.0.0-48-generic, systemd 259)
+    attach AppArmorProfile= as a stack, reported as "m5-observe-collector//&unconfined (enforce)".
+    A stack confines by the intersection of its members, so "unconfined" adds nothing; any other
+    member, another mode ("complain", "mixed") or a missing profile is refused.
+    """
+    if not text or not text.endswith(" (enforce)"):
+        return False
+    parts = text[: -len(" (enforce)")].split("//&")
+    return COLLECTOR_PROFILE in parts and all(x in (COLLECTOR_PROFILE, "unconfined") for x in parts)
+
+
 def isolation_check(ctx, all_procs, fd_denied):
     """Prove, every run, that the collector cannot open other processes' memory or environment.
 
@@ -589,7 +603,7 @@ def isolation_check(ctx, all_procs, fd_denied):
     boundary removes only memory access, not the observer's view.
     """
     aa_label = confinement(ctx)
-    confined = aa_label == COLLECTOR_PROFILE + " (enforce)"
+    confined = is_collector_label(aa_label)
     targets = [1] + [p["pid"] for p in all_procs if p["user"] == NOTIFY_ACCOUNT and p["pid"] != 1]
     users = {p["pid"]: p["user"] for p in all_procs}
     probes = []
@@ -1647,7 +1661,7 @@ def main():
     # it read other processes' memory). Refusing leaves the snapshot to go stale, which the
     # notifier pushes as observer-stale.
     label_now = confinement(ctx)
-    if label_now != COLLECTOR_PROFILE + " (enforce)":
+    if not is_collector_label(label_now):
         print("<2>m5-observe refusing to collect: not confined by %s in enforce mode (label %s)"
               % (COLLECTOR_PROFILE, label(label_now, 80) if label_now else "none"))
         return 3

@@ -552,13 +552,22 @@ describe("m5-observe collector", () => {
     // Startup gate: not under the profile in enforce mode (complain, unconfined, no label) means
     // nothing is scanned or written; the stale snapshot is what the notifier then reports.
     const before = readFileSync(join(out, "snapshot.json"), "utf8");
-    for (const lbl of ["m5-observe-collector (complain)", "unconfined", null]) {
+    for (const lbl of ["m5-observe-collector (complain)", "unconfined", null, "m5-observe-collector//&other (enforce)",
+      "m5-observe-collector//&unconfined (mixed)", "unconfined//&unconfined (enforce)", "m5-observe-collector-x (enforce)"]) {
       if (lbl === null) rmSync(join(root, "proc/self/attr/apparmor/current"));
       else put("/proc/self/attr/apparmor/current", lbl + "\n");
       const r = spawnSync("python3", ["-I", COLLECT, "--root", root, "--out", out, "--now", "1765657260"], { encoding: "utf8" });
       expect(r.status).toBe(3);
       expect(r.stdout).toContain("refusing to collect: not confined by m5-observe-collector in enforce mode");
       expect(readFileSync(join(out, "snapshot.json"), "utf8")).toBe(before);
+    }
+    // A stack with "unconfined" (how the M5's kernel and systemd report AppArmorProfile=) confines
+    // exactly as the profile alone: accepted.
+    for (const lbl of ["m5-observe-collector//&unconfined (enforce)", "unconfined//&m5-observe-collector (enforce)"]) {
+      put("/proc/self/attr/apparmor/current", lbl + "\n");
+      const r = spawnSync("python3", ["-I", COLLECT, "--root", root, "--out", out, "--now", "1765657260"], { encoding: "utf8" });
+      expect(r.status, r.stdout + r.stderr).toBe(0);
+      expect(JSON.parse(readFileSync(join(out, "snapshot.json"), "utf8")).isolation).toMatchObject({ confined: true, profile: lbl });
     }
   });
 
