@@ -8,6 +8,8 @@ import { spawn, spawnSync } from "node:child_process";
 // Behavioural test of deploy/m5-observe/notify.py (INFER-616): which observer alerts reach the
 // owner, at-least-once delivery, and that the credential never leaves the request header.
 const NOTIFY = resolve("deploy/m5-observe/notify.py");
+// Loading the credential needs prctl(PR_SET_DUMPABLE) (Linux only; the notifier refuses otherwise).
+const itLinux = it.skipIf(process.platform !== "linux");
 const KEY = ["rk", "test0123456789abcdef"].join("-");
 
 let dir: string;
@@ -73,7 +75,7 @@ const LISTENER = { key: "listener:tcp:100.64.0.10:18099:1013228", kind: "exposed
 const SWAP = { key: "swap-high", kind: "memory", severity: "warning", text: "swap 59 % used" };
 
 describe("m5-observe notifier", () => {
-  it("INFER-631: the notifier is non-dumpable before it reads the credential", () => {
+  itLinux("INFER-631: the notifier is non-dumpable before it reads the credential", () => {
     setCred("http://127.0.0.1:9/x");
     const py = [
       "import ctypes, importlib.util, sys",
@@ -87,7 +89,7 @@ describe("m5-observe notifier", () => {
     expect(r.stdout.trim()).toBe("1 0 True");
   });
 
-  it("first run always sends (proving the route), then only new criticals, escalations and clears", async () => {
+  itLinux("first run always sends (proving the route), then only new criticals, escalations and clears", async () => {
     snapshot("2026-12-14T22:59:00Z", [SWAP, LISTENER]);
     expect(dry().stdout).toContain("notifier started; 1 critical alert(s) now\nCRITICAL: llama-server (pid 1013228");
     expect(dry().stdout).not.toContain("swap");
@@ -121,7 +123,7 @@ describe("m5-observe notifier", () => {
     expect(readFileSync(join(state, "state.json"), "utf8")).not.toContain(KEY);
   });
 
-  it("keeps the state when the send fails, and retries next run", async () => {
+  itLinux("keeps the state when the send fails, and retries next run", async () => {
     snapshot("2026-12-14T22:59:00Z", [LISTENER]);
     status = 500;
     let r = await run();
@@ -136,7 +138,7 @@ describe("m5-observe notifier", () => {
     expect(existsSync(join(state, "state.json"))).toBe(true);
   });
 
-  it("does not follow a redirect with the key", async () => {
+  itLinux("does not follow a redirect with the key", async () => {
     snapshot("2026-12-14T22:59:00Z", [LISTENER]);
     status = 302;
     const r = await run();
@@ -144,7 +146,7 @@ describe("m5-observe notifier", () => {
     expect(received).toHaveLength(1); // only the original request
   });
 
-  it("caps lines and ignores a stale snapshot", async () => {
+  itLinux("caps lines and ignores a stale snapshot", async () => {
     const many = Array.from({ length: 14 }, (_, i) => ({ key: `k${i}`, kind: "exposed_listener", severity: "critical", text: `listener ${i}` }));
     snapshot("2026-12-14T22:59:00Z", many);
     const out = dry().stdout;
@@ -157,7 +159,7 @@ describe("m5-observe notifier", () => {
     expect(received).toHaveLength(0);
   });
 
-  it("marks only delivered alerts as sent: the rest of a burst goes out on the next run (INFER-624)", async () => {
+  itLinux("marks only delivered alerts as sent: the rest of a burst goes out on the next run (INFER-624)", async () => {
     const many = Array.from({ length: 14 }, (_, i) => ({ key: `k${i}`, kind: "exposed_listener", severity: "critical", text: `listener ${i}` }));
     snapshot("2026-12-14T22:59:00Z", many);
     await run();
@@ -176,7 +178,7 @@ describe("m5-observe notifier", () => {
     expect(received).toHaveLength(2); // all delivered: nothing more
   });
 
-  it("keeps whole lines within the byte cap and defers the rest", async () => {
+  itLinux("keeps whole lines within the byte cap and defers the rest", async () => {
     const long = Array.from({ length: 12 }, (_, i) => ({ key: `L${i}`, kind: "exposed_listener", severity: "critical", text: `${i} `.padEnd(400, "x") }));
     snapshot("2026-12-14T22:59:00Z", long);
     const sentKeys = new Set<string>();
@@ -200,7 +202,7 @@ describe("m5-observe notifier", () => {
     expect(out).not.toContain("more, sent next run");
   });
 
-  it("keeps the footer whole with multi-byte text and over a thousand pending alerts", async () => {
+  itLinux("keeps the footer whole with multi-byte text and over a thousand pending alerts", async () => {
     const many = Array.from({ length: 1500 }, (_, i) => ({ key: `m${i}`, kind: "exposed_listener", severity: "critical", text: `${i} `.padEnd(280, "ö") }));
     snapshot("2026-12-14T22:59:00Z", many);
     await run();
@@ -209,7 +211,7 @@ describe("m5-observe notifier", () => {
     expect(text).toMatch(/…and \d+ more, sent next run \(host_snapshot view=alerts\)(\n…\d+ critical alert report\(s\) over the queue limit were not kept \(host_snapshot view=alerts\))?$/);
   });
 
-  it("at the state cap, raises go first and no pending clear is lost", async () => {
+  itLinux("at the state cap, raises go first and no pending clear is lost", async () => {
     const old = Object.fromEntries(Array.from({ length: 2000 }, (_, i) => [`old${String(i).padStart(4, "0")}`, "2026-12-14T20:00:00Z"]));
     writeFileSync(join(state, "state.json"), JSON.stringify({ sent: old }));
     const fresh = Array.from({ length: 30 }, (_, i) => ({ key: `new${i}`, kind: "exposed_listener", severity: "critical", text: `new ${i}` }));
@@ -228,7 +230,7 @@ describe("m5-observe notifier", () => {
     expect(raised.size).toBe(30);
   }, 120_000);
 
-  it("a reinstall marker forces one proving message and keeps pending clears (Claude review r2)", async () => {
+  itLinux("a reinstall marker forces one proving message and keeps pending clears (Claude review r2)", async () => {
     snapshot("2026-12-14T22:59:00Z", [LISTENER]);
     await run();
     expect(received).toHaveLength(1);
@@ -251,7 +253,7 @@ describe("m5-observe notifier", () => {
     expect(received).toHaveLength(n); // nothing more
   });
 
-  it("delivers deferred criticals even if they cleared before the next run (Codex range review)", async () => {
+  itLinux("delivers deferred criticals even if they cleared before the next run (Codex range review)", async () => {
     const many = Array.from({ length: 12 }, (_, i) => ({ key: `c${String(i).padStart(2, "0")}`, kind: "exposed_listener", severity: "critical", text: `crit ${i}` }));
     snapshot("2026-12-14T22:59:00Z", many);
     await run();
@@ -267,7 +269,7 @@ describe("m5-observe notifier", () => {
     expect(received).toHaveLength(2);
   });
 
-  it("a truncated snapshot never marks a deferred critical as cleared (Codex #641)", async () => {
+  itLinux("a truncated snapshot never marks a deferred critical as cleared (Codex #641)", async () => {
     const many = Array.from({ length: 12 }, (_, i) => ({ key: `c${String(i).padStart(2, "0")}`, kind: "exposed_listener", severity: "critical", text: `crit ${i}` }));
     snapshot("2026-12-14T22:59:00Z", many);
     await run();
@@ -280,7 +282,7 @@ describe("m5-observe notifier", () => {
     expect(Object.keys(st.sent)).toContain("c11"); // remembered, so a later complete snapshot clears it once
   });
 
-  it("keeps older deferred alerts ahead of new ones at the queue bound and says what was dropped (Codex #641)", async () => {
+  itLinux("keeps older deferred alerts ahead of new ones at the queue bound and says what was dropped (Codex #641)", async () => {
     const burst = (p: string) => Array.from({ length: 1200 }, (_, i) => ({ key: `${p}${String(i).padStart(4, "0")}`, kind: "exposed_listener", severity: "critical", text: `${p} ${i}` }));
     snapshot("2026-12-14T22:59:00Z", burst("a"));
     await run();
@@ -295,7 +297,7 @@ describe("m5-observe notifier", () => {
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(3000);
   });
 
-  it("drains the backlog before new bursts (Codex r2 on #641)", async () => {
+  itLinux("drains the backlog before new bursts (Codex r2 on #641)", async () => {
     const burst = (p: string, n: number) => Array.from({ length: n }, (_, i) => ({ key: `${p}${String(i).padStart(3, "0")}`, kind: "exposed_listener", severity: "critical", text: `${p} ${i}` }));
     snapshot("2026-12-14T22:59:00Z", burst("a", 12)); // 9 sent, a009..a011 queued
     await run();
@@ -306,7 +308,7 @@ describe("m5-observe notifier", () => {
     expect(crit.slice(0, 3)).toEqual(["CRITICAL: a 9 (cleared since)", "CRITICAL: a 10 (cleared since)", "CRITICAL: a 11 (cleared since)"]);
   });
 
-  it("queues what it saw even when the send fails, without marking it sent (Codex r2 on #641)", async () => {
+  itLinux("queues what it saw even when the send fails, without marking it sent (Codex r2 on #641)", async () => {
     snapshot("2026-12-14T22:59:00Z", [SWAP]);
     await run(); // first delivery
     const many = Array.from({ length: 12 }, (_, i) => ({ key: `f${String(i).padStart(2, "0")}`, kind: "exposed_listener", severity: "critical", text: `f ${i}` }));
@@ -326,7 +328,7 @@ describe("m5-observe notifier", () => {
     expect(st.pending).toEqual({});
   });
 
-  it("keeps the saved state under the read limit with long non-ASCII alerts (Codex r2 on #641)", async () => {
+  itLinux("keeps the saved state under the read limit with long non-ASCII alerts (Codex r2 on #641)", async () => {
     const wide = Array.from({ length: 2000 }, (_, i) => ({ key: `w${String(i).padStart(4, "0")}`, kind: "exposed_listener", severity: "critical", text: `${i} `.padEnd(300, "\u2603") }));
     snapshot("2026-12-14T22:59:00Z", wide);
     await run();
@@ -337,7 +339,7 @@ describe("m5-observe notifier", () => {
     expect(received[1].body.text).not.toContain("notifier started");
   });
 
-  it("drains the queue after the observer stops, without claiming clears (Codex r3 on #641)", async () => {
+  itLinux("drains the queue after the observer stops, without claiming clears (Codex r3 on #641)", async () => {
     const many = Array.from({ length: 12 }, (_, i) => ({ key: `s${String(i).padStart(2, "0")}`, kind: "exposed_listener", severity: "critical", text: `s ${i}` }));
     snapshot("2026-12-14T22:59:00Z", many);
     await run(); // 9 sent, 3 queued
@@ -351,7 +353,7 @@ describe("m5-observe notifier", () => {
     expect(received).toHaveLength(2); // the observer-down notice is not repeated
   });
 
-  it("reports criticals lost by a failed send on the next delivery (Codex r3 on #641)", async () => {
+  itLinux("reports criticals lost by a failed send on the next delivery (Codex r3 on #641)", async () => {
     snapshot("2026-12-14T22:59:00Z", [SWAP]);
     await run();
     const full = Object.fromEntries(Array.from({ length: 2000 }, (_, i) => [`q${String(i).padStart(4, "0")}`, `q ${i}`]));
@@ -369,7 +371,7 @@ describe("m5-observe notifier", () => {
     expect(st.dropped).toBe(0);
   });
 
-  it("keeps sent history while draining the queue with the observer down (Codex r4 on #641)", async () => {
+  itLinux("keeps sent history while draining the queue with the observer down (Codex r4 on #641)", async () => {
     snapshot("2026-12-14T22:59:00Z", [SWAP]);
     await run();
     const st0 = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
@@ -384,7 +386,7 @@ describe("m5-observe notifier", () => {
     expect(st.pending).toEqual({});
   });
 
-  it("leaves room for a carried-over drop notice when the last alert fills the message (Codex r4 on #641)", async () => {
+  itLinux("leaves room for a carried-over drop notice when the last alert fills the message (Codex r4 on #641)", async () => {
     snapshot("2026-12-14T22:59:00Z", [SWAP]);
     await run();
     const st0 = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
@@ -398,7 +400,7 @@ describe("m5-observe notifier", () => {
     expect(text).toMatch(/\n…5 critical alert report\(s\) over the queue limit were not kept \(host_snapshot view=alerts\)$/);
   });
 
-  it("marks a queued critical that is now only a warning (Codex r5 on #641)", async () => {
+  itLinux("marks a queued critical that is now only a warning (Codex r5 on #641)", async () => {
     snapshot("2026-12-14T22:59:00Z", [SWAP]);
     await run();
     const st0 = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
@@ -408,7 +410,7 @@ describe("m5-observe notifier", () => {
     expect(received[1].body.text).toContain("CRITICAL: llama-server uses the GPU (now below critical)");
   });
 
-  it("says so when a failed send cannot save its retry queue (Codex r5 on #641)", async () => {
+  itLinux("says so when a failed send cannot save its retry queue (Codex r5 on #641)", async () => {
     snapshot("2026-12-14T22:59:00Z", [SWAP]);
     await run();
     snapshot("2026-12-14T22:59:30Z", [LISTENER]);
@@ -435,7 +437,7 @@ describe("m5-observe notifier", () => {
     expect(r.out).toContain("retry queue not saved (OSError)");
   });
 
-  it("keeps a delivered deferred alert at the truncation cap (Codex r6 on #641)", async () => {
+  itLinux("keeps a delivered deferred alert at the truncation cap (Codex r6 on #641)", async () => {
     snapshot("2026-12-14T22:59:00Z", [SWAP]);
     await run();
     const st0 = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
@@ -459,7 +461,7 @@ describe("m5-observe notifier", () => {
     expect(JSON.parse(readFileSync(join(state, "state.json"), "utf8")).hold).toEqual([]);
   });
 
-  it("keeps holding keys whose clear did not fit the message (Claude r8 on #641)", async () => {
+  itLinux("keeps holding keys whose clear did not fit the message (Claude r8 on #641)", async () => {
     snapshot("2026-12-14T22:59:00Z", [SWAP]);
     await run();
     const st0 = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
@@ -492,7 +494,7 @@ describe("m5-observe notifier", () => {
     expect(later).not.toContain(`cleared: ${back}`);
   });
 
-  it("re-arms the observer-down alert once a fresh snapshot arrives (Codex r6 on #641)", async () => {
+  itLinux("re-arms the observer-down alert once a fresh snapshot arrives (Codex r6 on #641)", async () => {
     snapshot("2026-12-14T22:59:00Z", [SWAP]);
     await run();
     snapshot("2026-12-14T22:00:00Z", [SWAP]); // first outage
@@ -512,7 +514,7 @@ describe("m5-observe notifier", () => {
     expect(received[3].body.text).toContain("(the observer may be down)");
   });
 
-  it("refuses to run without a usable credential", async () => {
+  itLinux("refuses to run without a usable credential", async () => {
     snapshot("2026-12-14T22:59:00Z", [LISTENER]);
     writeFileSync(join(cred, "ratatoskr"), "RATATOSKR_SEND_API_KEY=\n");
     const r = await run();
@@ -520,7 +522,7 @@ describe("m5-observe notifier", () => {
     expect(received).toHaveLength(0);
   });
 
-  it("pushes a stale observer once after state exists; a dip to warning is not re-pushed", async () => {
+  itLinux("pushes a stale observer once after state exists; a dip to warning is not re-pushed", async () => {
     snapshot("2026-12-14T22:59:00Z", [LISTENER]);
     await run();
     snapshot("2026-12-14T22:00:00Z", [LISTENER]); // the observer stopped an hour ago
@@ -541,7 +543,7 @@ describe("m5-observe notifier", () => {
     expect(received).toHaveLength(3); // a truncated list clears nothing
   });
 
-  it("does nothing before the observer has written a snapshot", async () => {
+  itLinux("does nothing before the observer has written a snapshot", async () => {
     const r = await run();
     expect(r.code).toBe(0);
     expect(received).toHaveLength(0);
