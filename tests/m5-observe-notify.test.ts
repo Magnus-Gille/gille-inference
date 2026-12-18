@@ -421,6 +421,41 @@ describe("m5-observe notifier", () => {
     expect(r.out).toContain("retry queue not saved (OSError)");
   });
 
+  it("keeps a delivered deferred alert at the truncation cap (Codex r6 on #641)", async () => {
+    snapshot("2026-12-14T22:59:00Z", [SWAP]);
+    await run();
+    const st0 = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+    const keys = Array.from({ length: 2000 }, (_, i) => `t${String(i).padStart(4, "0")}`);
+    const sent = Object.fromEntries(keys.map((k) => [k, "2026-12-14T22:00:00Z"]));
+    writeFileSync(join(state, "state.json"), JSON.stringify({ ...st0, sent, pending: { late: "late one" } }));
+    const crit = keys.map((k) => ({ key: k, kind: "exposed_listener", severity: "critical", text: k }));
+    snapshot("2026-12-14T22:59:30Z", [...crit, { key: "alerts-truncated", kind: "observer", severity: "warning", text: "truncated" }]);
+    await run();
+    expect(received[1].body.text).toContain("CRITICAL: late one");
+    const st = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+    expect(st.sent).toHaveProperty("late");
+  });
+
+  it("re-arms the observer-down alert once a fresh snapshot arrives (Codex r6 on #641)", async () => {
+    snapshot("2026-12-14T22:59:00Z", [SWAP]);
+    await run();
+    snapshot("2026-12-14T22:00:00Z", [SWAP]); // first outage
+    await run(undefined, "2026-12-14T23:00:00Z");
+    expect(received[1].body.text).toContain("(the observer may be down)");
+    // The observer is back, but a long backlog defers the outage's "cleared" line.
+    const st1 = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+    const backlog = Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`b${String(i).padStart(2, "0")}`, `b ${i}`]));
+    writeFileSync(join(state, "state.json"), JSON.stringify({ ...st1, pending: backlog }));
+    snapshot("2026-12-14T23:00:30Z", [SWAP]);
+    await run([], "2026-12-14T23:01:00Z");
+    expect(received[2].body.text).not.toContain("cleared: observer-stale");
+    // Second outage, after the backlog has drained.
+    const st2 = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+    writeFileSync(join(state, "state.json"), JSON.stringify({ ...st2, pending: {} }));
+    await run([], "2026-12-14T23:30:00Z");
+    expect(received[3].body.text).toContain("(the observer may be down)");
+  });
+
   it("refuses to run without a usable credential", async () => {
     snapshot("2026-12-14T22:59:00Z", [LISTENER]);
     writeFileSync(join(cred, "ratatoskr"), "RATATOSKR_SEND_API_KEY=\n");

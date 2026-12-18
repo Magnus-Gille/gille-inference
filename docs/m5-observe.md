@@ -161,7 +161,9 @@ The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` 
   anything. Once the notifier has state, a missing or stale snapshot is itself pushed once as a
   critical `observer-stale` alert, so a dead observer is not silent. Queued criticals and the
   count of lost ones still drain while the observer is down; nothing is marked cleared and no sent
-  history is trimmed then.
+  history is trimmed then. A fresh snapshot re-arms the observer-down alert even while its
+  "cleared" line still waits behind a backlog. At the truncation cap, an alert delivered in this
+  message keeps its sent record until a complete snapshot can say whether it cleared.
 - **First run:** the first run (no state) always sends a message, even when nothing is critical,
   so installing it proves the credential and the sandboxed route. On a reinstall `install` creates
   a `reinstalled` marker in the state directory (as `m5-notify`, without following links); the next

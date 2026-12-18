@@ -155,7 +155,7 @@ def load_state(path):
     dropped = st.get("dropped") if isinstance(st.get("dropped"), int) and st.get("dropped") > 0 else 0
     return {"sent": {k: v for k, v in st["sent"].items() if isinstance(k, str) and isinstance(v, str)},
             "pending": {k: v for k, v in pending.items() if isinstance(k, str) and isinstance(v, str)},
-            "dropped": dropped}
+            "dropped": dropped, "down": st["down"] is True if "down" in st else STALE_KEY in st["sent"]}
 
 
 def load_snapshot(obs_dir, now):
@@ -231,6 +231,7 @@ def plan(alerts, gen, state, host="", reinstalled=False, head=None, synthetic=Fa
     # (Codex r4 on #641).
     carried = state.get("dropped", 0) if state else 0
     taken = 0
+    delivered = set()  # raised in this message
     for line, key, is_raise in events:
         size = len(line.encode()) + 1
         left = len(events) - taken - 1  # events after this one, if it is taken
@@ -243,6 +244,7 @@ def plan(alerts, gen, state, host="", reinstalled=False, head=None, synthetic=Fa
         used += size
         taken += 1
         if is_raise:
+            delivered.add(key)
             pending.pop(key, None)
             if key in active or truncated:  # only one known to be cleared needs no "cleared" later
                 sent[key] = gen
@@ -264,7 +266,9 @@ def plan(alerts, gen, state, host="", reinstalled=False, head=None, synthetic=Fa
     # hard cap may drop one; with a truncated list nothing is cleared and old keys go first.
     cap = MAX_SENT_KEYS if truncated else 2 * MAX_SENT_KEYS
     if len(sent) > cap and not synthetic:
-        gone = sorted((v, k) for k, v in sent.items() if k not in active)
+        # A key delivered now stays until a complete snapshot can say whether it cleared, so the
+        # bound may be exceeded by at most one message's alerts (Codex r6 on #641).
+        gone = sorted((v, k) for k, v in sent.items() if k not in active and k not in delivered)
         for _, k in gone[: len(sent) - cap]:
             del sent[k]
     # If the send fails, nothing is marked sent, but every critical seen now is still queued, so
@@ -273,8 +277,8 @@ def plan(alerts, gen, state, host="", reinstalled=False, head=None, synthetic=Fa
     lost = enqueue(unsent, [(key, line[len("CRITICAL: "):]) for line, key, is_raise in events
                             if is_raise and key not in unsent])
     fallback = {"sent": dict(state["sent"]) if state else {}, "pending": unsent,
-                "dropped": (state.get("dropped", 0) if state else 0) + lost}
-    return lines, {"sent": sent, "pending": pending, "dropped": 0}, fallback
+                "dropped": (state.get("dropped", 0) if state else 0) + lost, "down": False}
+    return lines, {"sent": sent, "pending": pending, "dropped": 0, "down": False}, fallback
 
 
 def enqueue(pending, items):
@@ -323,16 +327,20 @@ def main():
     if gen is None:
         # Nothing is raised or cleared from an old or missing snapshot. Before the first state it
         # is only an install still starting; afterwards a dead observer is itself critical.
-        if state is None or (STALE_KEY in state["sent"] and not state["pending"] and not state["dropped"]):
+        # `down` (not the pending "cleared" of the last outage) says this outage was announced, so a
+        # fresh snapshot re-arms the alert even if that clear is still queued (Codex r6 on #641).
+        if state is None or (state["down"] and not state["pending"] and not state["dropped"]):
             print("<4>m5-observe-notify: %s; nothing sent" % alerts, flush=True)
             return 0
         stamp = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         # The queued criticals were seen in a fresh snapshot, so they are still delivered; this
         # snapshot is not trusted to clear anything, as if it were truncated (Codex r3 on #641).
-        head = [] if STALE_KEY in state["sent"] else ["CRITICAL: " + alerts + " (the observer may be down)"]
+        head = [] if state["down"] else ["CRITICAL: " + alerts + " (the observer may be down)"]
         lines, new_state, fallback = plan([{"key": "alerts-truncated", "severity": "warning"}], stamp, state, host, False, head,
                                          synthetic=True)
         new_state["sent"][STALE_KEY] = stamp
+        new_state["down"] = True
+        fallback["down"] = state["down"]
     else:
         lines, new_state, fallback = plan(alerts, gen, state, host, reinstalled)
     if lines:
