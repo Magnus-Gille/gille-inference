@@ -1309,6 +1309,8 @@ def collect(ctx):
             table_gap = False
             if a.get("kind") == "unsupervised_process":
                 parts = k.rsplit(":", 2)
+                # Raised (also) for listening: a socket-table gap can hide that part too.
+                table_gap = bool(net_gap) and "listens on " in str(a.get("text", ""))
             else:  # listener keys carry no start time: it is stored beside them
                 # The socket table is read without fd access: a closed endpoint is evidence enough.
                 # Only a completely read table proves it; otherwise the alert stays, unverified.
@@ -1486,8 +1488,14 @@ def summary_text(s):
         all_blocked = all(x["mem"] == "blocked" and x["environ"] == "blocked" for x in iso["probes"])
         if iso["opened"]:
             verdict = "OPEN: " + ", ".join(iso["opened"][:6])
-        elif all_blocked:
+        elif all_blocked and iso.get("ok"):
             verdict = "blocked for pid " + ", ".join(str(x["pid"]) for x in iso["probes"])
+        elif all_blocked:
+            # Every open refused, but the check is incomplete (an fd control failed or targets skipped).
+            verdict = "inconclusive (blocked for pid %s; fd control %s; %d target(s) skipped)" % (
+                ", ".join(str(x["pid"]) for x in iso["probes"]),
+                "ok" if all(x.get("fd_list") for x in iso["probes"]) else "FAILED",
+                iso.get("skipped_targets", 0))
         else:
             verdict = "inconclusive: " + ", ".join("pid %d mem=%s environ=%s" % (x["pid"], x["mem"], x["environ"])
                                                    for x in iso["probes"])

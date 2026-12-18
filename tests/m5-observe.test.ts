@@ -614,8 +614,12 @@ describe("m5-observe collector", () => {
     const key = snap.alerts.find((a: any) => a.kind === "exposed_listener" && a.key.endsWith(":400")).key;
     expect(snap.alerts.find((a: any) => a.key === key)).toMatchObject({ inodes_truncated: true });
     // A complete fd scan with an unreadable table: the listener's row is unseen, which proves nothing.
+    // The process alert that rests on the same listener stays too.
+    const procKey = snap.alerts.find((a: any) => a.kind === "unsupervised_process" && a.key.includes(":400:")).key;
     rmSync(join(root, "proc/net/tcp"));
-    expect(collect().alerts.find((a: any) => a.key === key)).toMatchObject({ severity: "critical" });
+    const gap = collect();
+    expect(gap.alerts.find((a: any) => a.key === key)).toMatchObject({ severity: "critical" });
+    expect(gap.alerts.find((a: any) => a.key === procKey)).toBeDefined();
     expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain('"cleared"');
     // Readable again without the row: closed.
     put("/proc/net/tcp", tcp.split("\n").filter((l) => !l.includes(" 1003 ")).join("\n"));
