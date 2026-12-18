@@ -434,6 +434,15 @@ describe("m5-observe notifier", () => {
     expect(received[1].body.text).toContain("CRITICAL: late one");
     const st = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
     expect(st.sent).toHaveProperty("late");
+    // A second truncated run at the cap still keeps it (Claude r7 on #641) ...
+    snapshot("2026-12-14T23:00:00Z", [...crit, { key: "alerts-truncated", kind: "observer", severity: "warning", text: "truncated" }]);
+    await run([], "2026-12-14T23:00:30Z");
+    expect(JSON.parse(readFileSync(join(state, "state.json"), "utf8")).sent).toHaveProperty("late");
+    // ... so a complete snapshot without it reports the clear.
+    snapshot("2026-12-14T23:01:00Z", crit);
+    await run([], "2026-12-14T23:01:30Z");
+    expect(received[received.length - 1].body.text).toContain("cleared: late");
+    expect(JSON.parse(readFileSync(join(state, "state.json"), "utf8")).hold).toEqual([]);
   });
 
   it("re-arms the observer-down alert once a fresh snapshot arrives (Codex r6 on #641)", async () => {

@@ -59,7 +59,7 @@ reclaim of any model, covers the plan's largest budgeted load plus the
 the running llama-swap evicts before it loads, so the larger-of-two rule stays off until eviction is
 verified against the running backend (INFER-624). The dry run prints the rule as `pairBudgetRule`
 and whether the file itself shows no `groups:` as `configFileShowsNoGroups`; `--pair a:b` /
-`--no-pairs` choose the pairs, and `--pair a:b` / `--no-pairs` choose the pairs. Inside the window,
+`--no-pairs` choose the pairs. Inside the window,
 after the opening residency and window are proven, the run takes a fresh host sample and checks
 the same need, raised to the opening resident's own peak plus the floor (its restoration is part of
 the run), against usable memory plus that resident's declared reclaim. If it falls short the run
