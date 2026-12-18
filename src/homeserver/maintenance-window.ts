@@ -247,7 +247,8 @@ export class ExclusiveMaintenanceWindow {
     const deadline = this.now() + timeoutMs;
     while (true) {
       signal?.throwIfAborted();
-      const state = this.controller.snapshot();
+      // Includes the CPU eval lane's work (INFER-597), which follows this fence.
+      const state = this.controller.drainSnapshot();
       if (state.inflight === 0 && state.ownerQueued === 0) return;
       if (this.now() >= deadline) {
         throw new MaintenanceWindowDrainError(

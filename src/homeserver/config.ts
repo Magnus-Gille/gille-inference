@@ -276,6 +276,11 @@ export interface HomeserverConfig {
    * sidecar instead of llama-swap. Reached only with an explicit grant; never take the GPU slot.
    */
   evalCpuModels: EvalCpuModel[];
+  /**
+   * `HOMESERVER_EVAL_CPU_KEY_DIR`: where install.sh puts each sidecar's bearer key `<id>.key`
+   * (root:gateway group 0640). Default /etc/gille-inference/eval-cpu/keys.
+   */
+  evalCpuKeyDir: string;
   /** `HOMESERVER_EVAL_CPU_MAX_INFLIGHT`: concurrent CPU eval-lane requests in total (default 4). */
   evalCpuMaxInflight: number;
   /** `HOMESERVER_EVAL_CPU_MIN_AVAILABLE_GIB` as bytes: free-memory floor for the lane (default 8 GiB). */
@@ -896,6 +901,7 @@ export function loadConfig(): HomeserverConfig {
     servedModelIdentity: parseServedModelIdentityMode(process.env[SERVED_MODEL_IDENTITY_MODE_ENV]),
     systemOneModels: [...gpuSystemOneModels, ...evalCpuModels.map((m) => m.id)],
     evalCpuModels,
+    evalCpuKeyDir: process.env["HOMESERVER_EVAL_CPU_KEY_DIR"] ?? "/etc/gille-inference/eval-cpu/keys",
     evalCpuMaxInflight: parsePositiveInt("HOMESERVER_EVAL_CPU_MAX_INFLIGHT", process.env["HOMESERVER_EVAL_CPU_MAX_INFLIGHT"], 4, 16),
     evalCpuMinAvailableBytes: parsePositiveInt("HOMESERVER_EVAL_CPU_MIN_AVAILABLE_GIB",
       process.env["HOMESERVER_EVAL_CPU_MIN_AVAILABLE_GIB"], 8, 512) * 1024 ** 3,

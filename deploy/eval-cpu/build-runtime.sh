@@ -8,7 +8,7 @@ set -euo pipefail
 commit=${1:?commit}; out=${2:?output dir}; repo=${3:-https://github.com/ggml-org/llama.cpp}
 [[ $commit =~ ^[0-9a-f]{40}$ ]] || { echo "commit must be 40 hex characters" >&2; exit 2; }
 [[ ! -e $out ]] || { echo "$out exists; give a new directory" >&2; exit 2; }
-mkdir -p "$out" && cd "$out"
+mkdir -p "$out" && out=$(cd "$out" && pwd) && cd "$out"
 git init -q src && git -C src remote add origin "$repo"
 git -C src fetch -q --depth 1 origin "$commit"
 git -C src checkout -q --detach FETCH_HEAD

@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
-import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -12,6 +12,7 @@ import {
   evalCpuMemoryRefusal,
   parseEvalCpuModels,
   parsePositiveInt,
+  readEvalCpuKey,
 } from "../src/homeserver/eval-cpu-lane.js";
 import { AdmissionController, AdmissionRejected } from "../src/homeserver/admission.js";
 
@@ -60,6 +61,15 @@ describe("parseEvalCpuModels (INFER-597)", () => {
     expect(evalCpuMemoryRefusal(null, 8 * gib)).toBe(true);
   });
 
+  it("reads only a well-formed 64-hex sidecar key", () => {
+    const key = "f".repeat(64);
+    expect(readEvalCpuKey("/k", "laya", (path) => { expect(path).toBe("/k/laya.key"); return key + "\n"; })).toBe(key);
+    expect(readEvalCpuKey("/k", "laya", () => "short")).toBeNull();
+    expect(readEvalCpuKey("/k", "laya", () => { throw new Error("ENOENT"); })).toBeNull();
+    expect(readEvalCpuKey("", "laya", () => key)).toBeNull();
+    expect(readEvalCpuKey("/k", "../x", () => key)).toBeNull();
+  });
+
   it("names the build only from an attestation", () => {
     expect(evalCpuIdentityHeaders("laya", null)).toEqual({ "x-gille-model": "laya" });
     expect(evalCpuIdentityHeaders("laya", { gguf_sha256: "a".repeat(64), runtime_commit: "b".repeat(40) })).toEqual({
@@ -89,6 +99,42 @@ describe("lane controller follows the main maintenance fence (INFER-597)", () =>
     expect(lane.maintenanceScopeNow()).toBe("off");
     (await lane.acquire(req))();
   });
+
+  it("counts lane work in the drain and wakes lane waiters when the fence lifts", async () => {
+    const main = new AdmissionController({ maxInflight: 1, ownerQueueMaxMs: 5_000, retryAfterAtCapSeconds: 1 });
+    const lane = new AdmissionController({ maxInflight: 1, ownerQueueMaxMs: 5_000, retryAfterAtCapSeconds: 1, maintenanceSource: main });
+    const owner = { lane: "owner" as const, requestedModel: "laya", keyMaxParallel: 4, keyInflight: 0 };
+    const running = await lane.acquire({ ...owner, keyId: "a" });
+    expect(main.snapshot().inflight).toBe(0);
+    expect(main.drainSnapshot()).toEqual({ inflight: 1, ownerQueued: 0 });
+    const queued = lane.acquire({ ...owner, keyId: "b" });
+    expect(main.drainSnapshot()).toEqual({ inflight: 1, ownerQueued: 1 });
+    main.setMaintenanceMode(true, 60_000, "exclusive");
+    running(); // the slot frees while the fence holds: the waiter must stay queued
+    expect(lane.drainSnapshot()).toEqual({ inflight: 0, ownerQueued: 1 });
+    main.setMaintenanceMode(false); // lifting the fence must wake the lane's queue
+    const release = await queued;
+    release();
+    expect(main.drainSnapshot()).toEqual({ inflight: 0, ownerQueued: 0 });
+  });
+
+  it("enforces a key's max_parallel across both lanes, also for queued grants", async () => {
+    const main = new AdmissionController({ maxInflight: 2, ownerQueueMaxMs: 5_000, retryAfterAtCapSeconds: 1 });
+    const lane = new AdmissionController({ maxInflight: 1, ownerQueueMaxMs: 5_000, retryAfterAtCapSeconds: 1, maintenanceSource: main });
+    const k = { lane: "owner" as const, requestedModel: null, keyMaxParallel: 2, keyInflight: 0, keyId: "k" };
+    const other = await lane.acquire({ ...k, keyId: "other" }); // another key fills the CPU lane
+    const queuedCpu = lane.acquire(k); // k queues with 0 in flight
+    let queuedDone = false;
+    void queuedCpu.then(() => { queuedDone = true; });
+    const gpu1 = await main.acquire(k);
+    const gpu2 = await main.acquire(k); // k is now at its cap of 2 on the GPU lane
+    other(); // a CPU slot frees, but granting k would make 3
+    await new Promise((r) => setTimeout(r, 10));
+    expect(queuedDone).toBe(false);
+    gpu1(); // k drops to 1: the CPU waiter fits now
+    gpu2();
+    (await queuedCpu)();
+  });
 });
 
 // ─── Gateway integration ─────────────────────────────────────────────────────────────────
@@ -108,6 +154,9 @@ let gatewayPort = 0;
 let stopGateway: (() => Promise<void>) | null = null;
 let mintKey: typeof import("../src/homeserver/keystore.js").mintKey;
 let attestationDir = "";
+let keyDir = "";
+const SIDECAR_KEY = "e".repeat(64);
+let lastEvalAuth: string | undefined;
 const DEFAULTS = { rpm: 1000, tpm: 1_000_000, dailyTokenBudget: 0, maxParallel: 4 };
 
 function decisionAnswer(res: ServerResponse): void {
@@ -123,7 +172,6 @@ beforeAll(async () => {
   const dir = mkdtempSync(join(tmpdir(), "eval-cpu-lane-"));
   initDb(join(dir, "test.db"));
   attestationDir = join(dir, "attestations");
-  const { mkdirSync } = await import("node:fs");
   mkdirSync(attestationDir, { mode: 0o755 });
   chmodSync(attestationDir, 0o755);
   writeFileSync(join(attestationDir, "laya.json"), JSON.stringify({
@@ -133,6 +181,10 @@ beforeAll(async () => {
     attestedAt: "2026-12-17T22:00:00Z",
   }), { mode: 0o644 });
   chmodSync(join(attestationDir, "laya.json"), 0o644);
+  keyDir = join(dir, "keys");
+  mkdirSync(keyDir, { mode: 0o750 });
+  writeFileSync(join(keyDir, "laya.key"), SIDECAR_KEY + "\n", { mode: 0o640 });
+  writeFileSync(join(keyDir, "josev-2b.key"), SIDECAR_KEY + "\n", { mode: 0o640 });
 
   gpuBackend = createServer((req: IncomingMessage, res: ServerResponse) => {
     req.resume();
@@ -150,7 +202,11 @@ beforeAll(async () => {
   const sidecar = (req: IncomingMessage, res: ServerResponse): void => {
     req.resume();
     req.on("end", () => {
-      if (req.url === "/v1/systemone") { evalCalls += 1; decisionAnswer(res); return; }
+      if (req.url === "/v1/systemone") {
+        lastEvalAuth = req.headers.authorization;
+        if (req.headers.authorization !== `Bearer ${SIDECAR_KEY}`) { res.writeHead(401); res.end(); return; }
+        evalCalls += 1; decisionAnswer(res); return;
+      }
       res.writeHead(404); res.end();
     });
   };
@@ -171,6 +227,7 @@ beforeAll(async () => {
   process.env["HOMESERVER_EVAL_CPU_MAX_INFLIGHT"] = "2";
   process.env["HOMESERVER_EVAL_CPU_MIN_AVAILABLE_GIB"] = "8";
   process.env["HOMESERVER_MODEL_ATTESTATION_DIR"] = attestationDir;
+  process.env["HOMESERVER_EVAL_CPU_KEY_DIR"] = keyDir;
   process.env["HOMESERVER_HOST_MEMORY_ADMISSION"] = "enforce";
   process.env["HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB"] = "m1=60,clef-flash=20";
   process.env["HOMESERVER_ADMIN_API_KEYS"] = "admin-static-key";
@@ -204,10 +261,11 @@ afterAll(async () => {
   await new Promise<void>((r) => evalSidecar.close(() => r()));
   await new Promise<void>((r) => evalSidecar2.close(() => r()));
   for (const name of ["HOMESERVER_EVAL_CPU_MODELS", "HOMESERVER_EVAL_CPU_MAX_INFLIGHT", "HOMESERVER_EVAL_CPU_MIN_AVAILABLE_GIB",
-    "HOMESERVER_MODEL_ATTESTATION_DIR", "HOMESERVER_HOST_MEMORY_ADMISSION", "HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB"]) delete process.env[name];
+    "HOMESERVER_MODEL_ATTESTATION_DIR", "HOMESERVER_EVAL_CPU_KEY_DIR", "HOMESERVER_HOST_MEMORY_ADMISSION", "HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB"]) delete process.env[name];
 });
 
 beforeEach(() => {
+  lastEvalAuth = undefined;
   gpuSystemOneCalls = 0;
   evalCalls = 0;
   availableGib = 90;
@@ -229,6 +287,7 @@ describe("CPU eval lane through the gateway (INFER-597)", () => {
     expect(res.headers.get("x-gille-model-sha256")).toBe("ac6a51fd7a7907bc9dd61e85f7e6b989f57a635e2232a8f0345f5c51ca6cb3ea");
     expect(res.headers.get("x-gille-runtime-commit")).toBe("8ea3a8cca4b68d767486c86d16d291d6884ffcd3");
     expect(evalCalls).toBe(1);
+    expect(lastEvalAuth).toBe(`Bearer ${SIDECAR_KEY}`);
     expect(gpuSystemOneCalls).toBe(0);
     const josev = await decide(key.plaintextKey, "josev-2b");
     expect(josev.status).toBe(200);
@@ -278,6 +337,20 @@ describe("CPU eval lane through the gateway (INFER-597)", () => {
     expect(res.status).toBe(503);
     expect(((await res.json()) as { error: { code: string } }).error.code).toBe("m5_memory_busy");
     expect(evalCalls).toBe(0);
+  });
+
+  it("refuses without dispatch when the sidecar key is missing (fail closed)", async () => {
+    const key = mintKey({ alias: `nokey-${randomUUID()}`, tier: "guest", modelAllowList: ["laya"], creditLimit: 100000 }, DEFAULTS);
+    const { renameSync } = await import("node:fs");
+    renameSync(join(keyDir, "laya.key"), join(keyDir, "laya.key.off"));
+    try {
+      const res = await decide(key.plaintextKey, "laya");
+      expect(res.status).toBe(502);
+      expect(evalCalls).toBe(0);
+      expect(lastEvalAuth).toBeUndefined();
+    } finally {
+      renameSync(join(keyDir, "laya.key.off"), join(keyDir, "laya.key"));
+    }
   });
 
   it("closes under the main exclusive maintenance fence", async () => {

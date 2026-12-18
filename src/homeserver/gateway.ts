@@ -125,7 +125,7 @@ import { parseMultipart } from "./multipart.js";
 import { AudioUploadAdmission } from "./audio-upload-admission.js";
 import { parseImageRequest, isImageRequestError, IMAGE_MODEL_IDS } from "./image-request.js";
 import { autoExcludedModels, grantOnlyDenied, readAttestation, readRootOwnedFile } from "./grant-only-models.js";
-import { evalCpuBaseUrl, evalCpuIdentityHeaders, evalCpuMemoryRefusal } from "./eval-cpu-lane.js";
+import { evalCpuBaseUrl, evalCpuIdentityHeaders, evalCpuMemoryRefusal, readEvalCpuKey } from "./eval-cpu-lane.js";
 import { isSystemOneDecisionModel, parseSystemOneBody, SystemOneRequestError, SystemOneResponseError, systemOneTokenReservation,
   SYSTEMONE_MAX_BODY_BYTES,
   validateSystemOneResponse, type SystemOneRequest } from "./systemone-request.js";
@@ -1897,6 +1897,7 @@ async function handleSystemOneProxy(
   // INFER-597: a CPU eval-lane model has its own sidecar. It never starts a GPU model, so it takes
   // no start lease and no eviction credit; a free-memory floor refuses it on a full host instead.
   const evalBaseUrl = evalCpuBaseUrl(cfg.evalCpuModels ?? [], req.model);
+  let evalKey: string | null = null;
   if (evalBaseUrl !== null) {
     const read = await (memoryDeps.readMemory ?? readHostMemory)().catch(() => null);
     if (evalCpuMemoryRefusal(read?.ok === true ? read.memory : null, cfg.evalCpuMinAvailableBytes)) {
@@ -1909,6 +1910,23 @@ async function handleSystemOneProxy(
         retryAfterSeconds: cfg.busyRetryAfterSeconds,
       }));
       return { ...ZERO_RESULT, traceOutcome: "memory_refused", traceErrorClass: "m5_memory_busy" };
+    }
+    // Only the gateway may use a sidecar: it presents the per-instance key; without one, refuse.
+    evalKey = readEvalCpuKey(cfg.evalCpuKeyDir ?? "", req.model);
+    if (evalKey === null) {
+      lctx.status = 503;
+      lctx.outcome = "upstream_unavailable";
+      lctx.errorClass = "upstream_unavailable";
+      sendError(res, makeError("upstream_unavailable"));
+      return ZERO_RESULT;
+    }
+    // The close listener below is registered after this read; a caller that left meanwhile is
+    // not dispatched or charged (the GPU path's check covers only active host-memory admission).
+    if (res.destroyed && !res.writableEnded) {
+      lctx.status = 499;
+      lctx.outcome = "client_closed";
+      lctx.errorClass = "client_closed";
+      return ZERO_RESULT;
     }
   }
   const { rejection: memoryRejection, lease: startLease } = evalBaseUrl !== null
@@ -1948,7 +1966,8 @@ async function handleSystemOneProxy(
     // INFER-352: the backend's HTTP answer ends this request's start lease; a failed call keeps it.
     const upstream = await dispatchHoldingLease(startLease, () => fetch(`${evalBaseUrl ?? cfg.lmStudioBaseUrl}/systemone`, {
       method: "POST",
-      headers: { "content-type": "application/json", ...currentTraceHeaders() },
+      headers: { "content-type": "application/json", ...currentTraceHeaders(),
+        ...(evalKey !== null ? { authorization: `Bearer ${evalKey}` } : {}) },
       body: JSON.stringify(req.body),
       signal: AbortSignal.any([AbortSignal.timeout(cfg.callTimeoutMs), clientGone.signal]),
     }));

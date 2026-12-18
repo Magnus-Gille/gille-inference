@@ -1,7 +1,11 @@
 # CPU eval lane sidecar, one instance per model (INFER-597). Installed by deploy/eval-cpu/install.sh;
 # do not edit by hand. The instance name is the gateway model id (josev-2b, laya). Its root-owned
-# /etc/gille-inference/eval-cpu/<id>.env fixes MODEL, PORT, CTX and THREADS. The runtime is the one
-# root-owned, hash-checked llama.cpp CPU build at the fixed path below.
+# /etc/gille-inference/eval-cpu/<id>.env fixes MODEL, PORT, CTX and THREADS. The runtime is this
+# instance's own root-owned copy of one hash-checked, immutable llama.cpp CPU build, so the
+# attestation names exactly the build the instance runs.
+#
+# Only the gateway may use it: llama-server requires a bearer key that systemd hands over as a
+# credential (never argv or env); the gateway reads the same key from a root:<gateway group> 0640 file.
 #
 # CPU only: no /dev/kfd or /dev/dri (PrivateDevices), -ngl 0, so it never takes GTT memory or the
 # GPU lease and never changes llama-swap residency. Loopback only; the gateway is its sole client.
@@ -16,7 +20,8 @@ Type=simple
 DynamicUser=yes
 User=gille-eval-cpu-%i
 EnvironmentFile=/etc/gille-inference/eval-cpu/%i.env
-ExecStart=/opt/gille-inference/eval-cpu/runtime/bin/llama-server --model ${MODEL} --alias %i --host 127.0.0.1 --port ${PORT} -c ${CTX} -b ${CTX} -ub ${CTX} -ngl 0 -np 1 -t ${THREADS} -tb ${THREADS} --threads-http 4 --log-disable --no-slots --no-webui
+LoadCredential=apikey:/etc/gille-inference/eval-cpu/keys/%i.key
+ExecStart=/opt/gille-inference/eval-cpu/instances/%i/llama-server --api-key-file %d/apikey --model ${MODEL} --alias %i --host 127.0.0.1 --port ${PORT} -c ${CTX} -b ${CTX} -ub ${CTX} -ngl 0 -np 1 -t ${THREADS} -tb ${THREADS} --threads-http 4 --log-disable --no-slots --no-webui
 Restart=on-failure
 RestartSec=5
 Nice=10

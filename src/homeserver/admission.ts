@@ -181,6 +181,8 @@ export class AdmissionController {
    * it obeys the main controller's maintenance state, so an exclusive window closes every lane.
    */
   private readonly maintenanceSource: AdmissionController | null;
+  /** Lane controllers that follow this one's fence (drain includes them; lifting it wakes them). */
+  private readonly lanes: AdmissionController[] = [];
 
   constructor(cfg: {
     maxInflight: number;
@@ -195,6 +197,12 @@ export class AdmissionController {
     maintenanceSource?: AdmissionController;
   }) {
     this.maintenanceSource = cfg.maintenanceSource ?? null;
+    if (this.maintenanceSource !== null) {
+      // INFER-597: one per-key in-flight map for the main controller and its lanes, so a key's
+      // max_parallel holds for immediate and queued grants across both lanes.
+      this.maintenanceSource.lanes.push(this);
+      this.keyInflight = this.maintenanceSource.keyInflight;
+    }
     this.maxInflight = cfg.maxInflight;
     this.ownerQueueMaxMs = cfg.ownerQueueMaxMs;
     this.retryAfterAtCapSeconds = cfg.retryAfterAtCapSeconds;
@@ -221,6 +229,20 @@ export class AdmissionController {
       return false;
     }
     return true;
+  }
+
+  /**
+   * In-flight and queued work on this controller and every lane that follows its fence. An
+   * exclusive window drains on this, so CPU eval work still running counts too (INFER-597).
+   */
+  drainSnapshot(): { inflight: number; ownerQueued: number } {
+    let inflight = this.inflight, ownerQueued = this.ownerWaiters.length;
+    for (const lane of this.lanes) {
+      const s = lane.drainSnapshot();
+      inflight += s.inflight;
+      ownerQueued += s.ownerQueued;
+    }
+    return { inflight, ownerQueued };
   }
 
   /** The fence in force now: "off", guest-only, or exclusive (every lane). */
@@ -352,6 +374,10 @@ export class AdmissionController {
       this.inflight--;
       this.decKeyInflight(keyId);
       this.drainQueue();
+      // The per-key count is shared with linked lanes (INFER-597): a waiter there that was held
+      // back by its key's cap may fit now.
+      const root = this.maintenanceSource ?? this;
+      for (const linked of [root, ...root.lanes]) if (linked !== this) linked.drainQueue();
     };
   }
 
@@ -412,7 +438,11 @@ export class AdmissionController {
     this.maintenanceMode = on;
     this.maintenanceScope = on ? scope : "guest";
     this.maintenanceExpiresAtMs = on && ttlMs !== undefined ? this.now() + ttlMs : null;
-    if (!on) this.drainQueue();
+    if (!on) {
+      this.drainQueue();
+      // Lanes keep their own queues; a lifted fence must wake them too (INFER-597).
+      for (const lane of this.lanes) lane.drainQueue();
+    }
     return this.effectiveMaintenanceMode();
   }
 

@@ -4,13 +4,15 @@
 # only routes to a sidecar after HOMESERVER_EVAL_CPU_MODELS names it and the gateway is redeployed.
 #
 #   sudo bash deploy/eval-cpu/install.sh runtime <built llama-server> <sha256> <40-hex commit>
-#   sudo bash deploy/eval-cpu/install.sh add <id> <port 8110-8119> <gguf> <gguf sha256>
+#   sudo bash deploy/eval-cpu/install.sh add <id> <port 8110-8119> <gguf> <gguf sha256> <runtime commit>
 #   sudo bash deploy/eval-cpu/install.sh remove <id>
 #
-# Every artifact is copied into root-owned /opt/gille-inference/eval-cpu and hashed AFTER the copy,
-# so the unit only runs bytes root holds. `add` starts the unit, waits for /health, checks that no
-# OOM kill happened, and writes the attestation the gateway publishes
-# (/etc/gille-inference/attestations/<id>.json: file name, hashes, runtime commit; never a path).
+# Every artifact is copied into root-owned /opt/gille-inference/eval-cpu and hashed AFTER the copy.
+# A runtime is installed once per commit into its own directory and never replaced; each instance
+# runs its own copy of one named runtime, so its attestation (/etc/gille-inference/attestations/
+# <id>.json: file name, hashes, runtime commit, never a path) always names the bytes it runs.
+# Only the gateway can use a sidecar: llama-server demands a per-instance bearer key, readable by
+# root and the gateway's group only and handed to the unit as a systemd credential.
 set -euo pipefail
 umask 022
 ROOT=/opt/gille-inference/eval-cpu
@@ -19,11 +21,14 @@ ATT=/etc/gille-inference/attestations
 UNIT=gille-eval-cpu@.service
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 MIN_FREE_GIB=${EVAL_CPU_MIN_FREE_GIB:-16}
+GATEWAY_GROUP=${EVAL_CPU_GATEWAY_GROUP:-gille-gateway}
 
 die() { echo "eval-cpu: $*" >&2; exit 1; }
 [[ $(id -u) -eq 0 ]] || die "run with sudo"
 hex64() { [[ $1 =~ ^[0-9a-f]{64}$ ]] || die "$2 must be 64 lowercase hex characters"; }
-copy_verified() { # src dest sha: copy into a root-owned temp file, hash the copy, then rename
+hex40() { [[ $1 =~ ^[0-9a-f]{40}$ ]] || die "$2 must be 40 lowercase hex characters"; }
+valid_id() { [[ $1 =~ ^[a-z0-9][a-z0-9.-]{0,63}$ ]] || die "invalid id"; }
+copy_verified() { # src dest sha mode: copy into a root-owned temp file, hash the copy, then rename
   local tmp; tmp=$(mktemp "$2.XXXXXX")
   cat -- "$1" >"$tmp"
   [[ $(sha256sum "$tmp" | cut -d' ' -f1) == "$3" ]] || { rm -f "$tmp"; die "sha256 of the copy of $1 does not match"; }
@@ -31,60 +36,94 @@ copy_verified() { # src dest sha: copy into a root-owned temp file, hash the cop
 }
 oom_kills() { awk '$1 == "oom_kill" { print $2 }' /proc/vmstat; }
 usable_free_gib() { awk '$1=="MemAvailable:"{a=$2} $1=="CmaFree:"{c=$2} END{print int((a-c)/1048576)}' /proc/meminfo; }
+listener_pids() { ss -Hltnp "sport = :$1" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u; }
+unit_pids() { local cg; cg=$(systemctl show -p ControlGroup --value "gille-eval-cpu@$1" 2>/dev/null || true)
+  [[ -n $cg ]] && cat "/sys/fs/cgroup$cg/cgroup.procs" 2>/dev/null || true; }
 
-install -d -o root -g root -m 0755 /opt/gille-inference "$ROOT" "$ROOT/runtime" "$ROOT/runtime/bin" "$ROOT/models" "$ETC"
+install -d -o root -g root -m 0755 /opt/gille-inference "$ROOT" "$ROOT/runtime" "$ROOT/models" "$ROOT/instances" "$ETC"
 [[ -d $ATT && $(stat -c %u "$ATT") -eq 0 ]] || install -d -o root -g root -m 0755 "$ATT"
 
 case ${1:-} in
 runtime)
   src=${2:?built llama-server}; sha=${3:?sha256}; commit=${4:?commit}
-  hex64 "$sha" sha256; [[ $commit =~ ^[0-9a-f]{40}$ ]] || die "commit must be 40 hex characters"
+  hex64 "$sha" sha256; hex40 "$commit" commit
+  [[ ! -e $ROOT/runtime/$commit ]] || die "runtime $commit is already installed (runtimes are never replaced)"
   if ldd "$src" | grep -E 'libllama|libggml|not found' >/dev/null; then die "llama-server must be self-contained (build-runtime.sh)"; fi
-  copy_verified "$src" "$ROOT/runtime/bin/llama-server" "$sha" 0755
-  printf '%s\n' "$commit" >"$ROOT/runtime/COMMIT"; chmod 0644 "$ROOT/runtime/COMMIT"
-  echo "runtime $commit installed: $("$ROOT/runtime/bin/llama-server" --version 2>&1 | head -1)"
-  echo "Restart running sidecars to use it: systemctl restart 'gille-eval-cpu@*'"
+  "$src" --help 2>&1 | grep -q -- '--api-key-file' || die "this build has no --api-key-file"
+  stage=$(mktemp -d "$ROOT/runtime/.$commit.XXXXXX")
+  copy_verified "$src" "$stage/llama-server" "$sha" 0755
+  printf '%s\n' "$sha" >"$stage/SHA256"; chmod 0644 "$stage/SHA256"; chmod 0755 "$stage"
+  mv -T "$stage" "$ROOT/runtime/$commit"
+  echo "runtime $commit installed: $("$ROOT/runtime/$commit/llama-server" --version 2>&1 | head -1)"
   ;;
 add)
-  id=${2:?id}; port=${3:?port}; src=${4:?gguf}; sha=${5:?sha256}
-  [[ $id =~ ^[a-z0-9][a-z0-9.-]{0,63}$ ]] || die "invalid id"
-  [[ $port =~ ^81(1[0-9])$ ]] || die "port must be 8110-8119"
-  hex64 "$sha" sha256
+  id=${2:?id}; port=${3:?port}; src=${4:?gguf}; sha=${5:?sha256}; commit=${6:?runtime commit}
+  valid_id "$id"; hex64 "$sha" sha256; hex40 "$commit" "runtime commit"
+  [[ $port =~ ^811[0-9]$ ]] || die "port must be 8110-8119"
+  getent group "$GATEWAY_GROUP" >/dev/null || die "group $GATEWAY_GROUP does not exist"
   file=$(basename -- "$src"); [[ $file =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.gguf$ ]] || die "unexpected GGUF file name"
-  [[ -x $ROOT/runtime/bin/llama-server && -s $ROOT/runtime/COMMIT ]] || die "install the runtime first"
-  commit=$(cat "$ROOT/runtime/COMMIT")
-  if ss -Hltn "sport = :$port" | grep -q . && ! systemctl is-active --quiet "gille-eval-cpu@$id"; then die "port $port is in use"; fi
+  rt=$ROOT/runtime/$commit
+  [[ -x $rt/llama-server && -s $rt/SHA256 ]] || die "install runtime $commit first"
+  rtsha=$(cat "$rt/SHA256"); hex64 "$rtsha" "runtime sha256"
+  unit=gille-eval-cpu@$id
+  # The port must be free, or held only by this instance (an update); never by anything else.
+  owned=$(unit_pids "$id")
+  for pid in $(listener_pids "$port"); do
+    grep -qx "$pid" <<<"$owned" || die "port $port is used by another process (pid $pid)"
+  done
   free=$(usable_free_gib); (( free >= MIN_FREE_GIB )) || die "only ${free} GiB usable memory free (< ${MIN_FREE_GIB}); try when the GPU and job queue are quieter"
+
   copy_verified "$src" "$ROOT/models/$file" "$sha" 0644
+  install -d -o root -g root -m 0755 "$ROOT/instances/$id"
+  copy_verified "$rt/llama-server" "$ROOT/instances/$id/llama-server" "$rtsha" 0755
+  install -d -o root -g "$GATEWAY_GROUP" -m 0750 "$ETC/keys"
+  if [[ ! -s $ETC/keys/$id.key ]]; then
+    tmp=$(mktemp "$ETC/keys/.$id.XXXXXX"); head -c 32 /dev/urandom | sha256sum | cut -d' ' -f1 >"$tmp"
+    chown "root:$GATEWAY_GROUP" "$tmp"; chmod 0640 "$tmp"; mv -f "$tmp" "$ETC/keys/$id.key"
+  fi
   cmp -s "$HERE/$UNIT" "/etc/systemd/system/$UNIT" || install -o root -g root -m 0644 "$HERE/$UNIT" "/etc/systemd/system/$UNIT"
   printf 'MODEL=%s\nPORT=%s\nCTX=8192\nTHREADS=8\n' "$ROOT/models/$file" "$port" >"$ETC/$id.env.tmp"
   chmod 0644 "$ETC/$id.env.tmp"; mv -f "$ETC/$id.env.tmp" "$ETC/$id.env"
   rm -f "$ATT/$id.json"
+
+  fail() { # stop and disable the candidate: no failed install keeps running or starts at boot
+    journalctl -u "$unit" -n 20 --no-pager >&2 || true
+    systemctl disable --now "$unit" >/dev/null 2>&1 || true
+    die "$1; $unit stopped and disabled, no attestation written"
+  }
   before=$(oom_kills)
   systemctl daemon-reload
-  systemctl enable "gille-eval-cpu@$id" >/dev/null
-  systemctl restart "gille-eval-cpu@$id"
+  systemctl restart "$unit"
+  up=no
   for _ in $(seq 120); do
-    curl -fsS --max-time 2 "http://127.0.0.1:$port/health" >/dev/null 2>&1 && break
-    systemctl is-active --quiet "gille-eval-cpu@$id" || { journalctl -u "gille-eval-cpu@$id" -n 20 --no-pager >&2; die "unit stopped"; }
+    if curl -fsS --max-time 2 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then up=yes; break; fi
+    systemctl is-active --quiet "$unit" || fail "unit stopped"
     sleep 1
   done
-  curl -fsS --max-time 2 "http://127.0.0.1:$port/health" >/dev/null || die "no /health after 120 s"
-  [[ $(oom_kills) == "$before" ]] || die "an OOM kill happened during start; stop the unit and look"
+  [[ $up == yes ]] || fail "no /health after 120 s"
+  main=$(systemctl show -p MainPID --value "$unit")
+  [[ $(listener_pids "$port") == "$main" ]] || fail "port $port is not served by $unit (MainPID $main)"
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST -H 'content-type: application/json' \
+    -d '{"model":"'"$id"'","state":"x","questions":{"q":{"type":"noul","instructions":"?"}}}' "http://127.0.0.1:$port/v1/systemone")
+  [[ $code == 401 ]] || fail "/v1/systemone without the key answered $code, not 401"
+  [[ $(oom_kills) == "$before" ]] || fail "an OOM kill happened during start"
+  systemctl enable "$unit" >/dev/null
+
   spec=$(cat "/etc/systemd/system/$UNIT" "$ETC/$id.env" | sha256sum | cut -d' ' -f1)
   tmp=$(mktemp "$ATT/.$id.XXXXXX")
   printf '{"schema":1,"model":"%s","ggufFile":"%s","ggufSha256":"%s","runtimeCommit":"%s","specSha256":"%s","attestedAt":"%s"}\n' \
     "$id" "$file" "$sha" "$commit" "$spec" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$tmp"
   chmod 0644 "$tmp"; mv -f "$tmp" "$ATT/$id.json"
-  echo "gille-eval-cpu@$id serves $file on 127.0.0.1:$port ($(systemctl show -p MemoryCurrent --value "gille-eval-cpu@$id") bytes)."
+  echo "$unit serves $file with runtime $commit on 127.0.0.1:$port ($(systemctl show -p MemoryCurrent --value "$unit") bytes)."
   echo "Gateway env entry: $id=http://127.0.0.1:$port/v1  (HOMESERVER_EVAL_CPU_MODELS, comma-separated)"
   ;;
 remove)
-  id=${2:?id}; [[ $id =~ ^[a-z0-9][a-z0-9.-]{0,63}$ ]] || die "invalid id"
+  id=${2:?id}; valid_id "$id"
   echo "Remove $id from HOMESERVER_EVAL_CPU_MODELS and redeploy the gateway first."
+  rm -f "$ATT/$id.json"
   systemctl disable --now "gille-eval-cpu@$id" 2>/dev/null || true
-  rm -f "$ETC/$id.env" "$ATT/$id.json"
-  echo "stopped; model files stay in $ROOT/models"
+  rm -f "$ETC/$id.env" "$ETC/keys/$id.key"
+  echo "stopped; model and runtime files stay in $ROOT"
   ;;
 *) die "usage: install.sh runtime|add|remove ..." ;;
 esac

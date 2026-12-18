@@ -14,6 +14,8 @@
  * clear 503 when the host has too little free memory. Each response names the model and, when
  * its root-owned attestation is present, the GGUF sha256 and runtime commit it was served by.
  */
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
 /** One CPU eval model: its gateway id and the loopback OpenAI-style `/v1` base of its sidecar. */
 export interface EvalCpuModel {
@@ -66,6 +68,24 @@ export function parseEvalCpuModels(raw: string | undefined, reserved: readonly s
     models.push({ id, baseUrl });
   }
   return models;
+}
+
+const KEY = /^[0-9a-f]{64}$/;
+
+/**
+ * The bearer key the gateway presents to `model`'s sidecar (INFER-597): one line of 64 hex
+ * characters in `<dir>/<id>.key`, written by install.sh as root:<gateway group> 0640. null when it
+ * is missing, unreadable or malformed; the caller then refuses without dispatching (fail closed).
+ */
+export function readEvalCpuKey(dir: string, model: string,
+  read: (path: string) => string = (path) => readFileSync(path, "utf8")): string | null {
+  if (dir === "" || !MODEL_ID.test(model)) return null;
+  try {
+    const key = read(join(dir, `${model}.key`)).trim();
+    return KEY.test(key) ? key : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The sidecar base for `model`, or null when it is not a CPU eval model. */

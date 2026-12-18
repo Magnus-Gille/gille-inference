@@ -1478,6 +1478,7 @@ HOMESERVER_HOST_SNAPSHOT_DIR=/var/lib/m5-observe   # INFER-594: where host_snaps
 HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS=          # INFER-594: comma-separated OAuth grant ids (`oauth list`) that may call host_snapshot; empty = owner agent/admin keys only
 HOMESERVER_SYSTEMONE_MODELS=                  # comma-separated enabled decision-model IDs; empty disables /v1/systemone, but known Clef remains excluded from chat/delegation. Stage before roster entry; issue explicit guest grants only after live checks.
 HOMESERVER_EVAL_CPU_MODELS=                   # INFER-597: id=http://127.0.0.1:<port>/v1,... CPU eval-lane decision models served by their own gille-eval-cpu@<id> sidecar (not llama-swap); explicit grant only; never take the GPU slot. Must not repeat an HOMESERVER_SYSTEMONE_MODELS id.
+HOMESERVER_EVAL_CPU_KEY_DIR=/etc/gille-inference/eval-cpu/keys  # INFER-597: per-sidecar bearer keys <id>.key (root:gateway group 0640); missing key = 502, no dispatch
 HOMESERVER_EVAL_CPU_MAX_INFLIGHT=4            # INFER-597: concurrent CPU eval-lane requests in total (1-16)
 HOMESERVER_EVAL_CPU_MIN_AVAILABLE_GIB=8       # INFER-597: refuse eval-lane calls with 503 m5_memory_busy below this usable MemAvailable
 HOMESERVER_GRANT_ONLY_MODELS=                 # INFER-574: comma-separated chat model IDs that only keys naming them in their own allow-list can list, auto-select, delegate to or call (others get 403 model_not_allowed). Set BEFORE the roster entry goes live.
@@ -1595,9 +1596,13 @@ loopback sidecar, one `gille-eval-cpu@<id>.service` per model (`-ngl 0`, no GPU 
   for any decision model. Credits, quotas and the request log are the same as for GPU decision
   models.
 - The lane never takes the serial GPU admission slot and never starts or evicts a GPU model. It has
-  its own slots (`HOMESERVER_EVAL_CPU_MAX_INFLIGHT`, default 4; a key's own `max_parallel` still
-  applies) and obeys the main maintenance fence: guest maintenance closes it for guests and an
-  exclusive window closes it for everyone.
+  its own slots (`HOMESERVER_EVAL_CPU_MAX_INFLIGHT`, default 4). A key's `max_parallel` counts
+  requests on both lanes together, queued grants included. The lane obeys the main maintenance
+  fence: guest maintenance closes it for guests, an exclusive window closes it for everyone, the
+  window's drain waits for running CPU work too, and lifting the fence resumes queued CPU requests.
+- The gateway authenticates to each sidecar with that sidecar's bearer key from
+  `HOMESERVER_EVAL_CPU_KEY_DIR`; other local processes get 401. A missing or malformed key file
+  gives `502 upstream_unavailable` without dispatch.
 - Below `HOMESERVER_EVAL_CPU_MIN_AVAILABLE_GIB` (default 8) of usable free memory, or when memory
   cannot be read, a call gets `503 m5_memory_busy` with `Retry-After` and reaches no sidecar.
 - A successful response carries `x-gille-model: <id>` and, when the root-owned attestation written
