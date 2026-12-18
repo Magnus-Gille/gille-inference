@@ -665,6 +665,19 @@ exec /usr/bin/find "$@"
     expect(status(id).state).toBe("done");
   });
 
+  it("stops before recovery when an interrupted requeue cannot be finished, keeping the spool", () => {
+    const id = "20261218-010203-abcdef02";
+    mkdirSync(join(T, "state/jobs", id));
+    writeFileSync(join(T, "state/jobs", id, "status.json"), JSON.stringify({ id, state: "waiting", detail: "x" }));
+    writeFileSync(join(T, "state/jobs", id, ".requeued"), "1797000000\n");
+    mkdirSync(join(T, "state/spool", id));
+    writeFileSync(join(T, "state/spool", id, "job.json"), "{}");
+    writeFileSync(join(T, "path/install"), "#!/bin/bash\nexit 1\n");  // staging fails (e.g. disk full)
+    expect(dispatch().status).toBe(1);
+    expect(readFileSync(join(T, "state/spool", id, "job.json"), "utf8")).toBe("{}");
+    expect(status(id).state).toBe("waiting");
+  });
+
   it("rejects a job that found no slot within LEASE_WAIT and gives its place back", () => {
     writeFileSync(join(T, "stub/lease-state"), "queued");
     conf({ LEASE_WAIT: "0" });
@@ -735,9 +748,17 @@ exec "$(dirname "$0")/m5-job.real" "$@"
   });
 
   it("runs the self-test's units in their own slice, outside the job queue", async () => {
+    // Only the slices matter here: the probes are stubbed (the real ones scan the host).
+    const lib = join(T, "lib");
+    mkdirSync(lib);
+    for (const f of ["job.py", "step.py"]) writeFileSync(join(lib, f), readFileSync(join(DIR, f)));
+    for (const f of ["sandbox.sh", "mirror.sh"]) {
+      writeFileSync(join(lib, f), "#!/bin/sh\necho probe-done\n");
+      chmodSync(join(lib, f), 0o755);
+    }
     const server = createServer((socket) => socket.destroy());
     await new Promise<void>((ok, fail) => { server.once("error", fail); server.listen(0, "127.0.0.1", ok); });
-    conf({ PROBE_ADDRS: `'127.0.0.1:${(server.address() as AddressInfo).port}'` });
+    conf({ LIB: lib, PROBE_ADDRS: `'127.0.0.1:${(server.address() as AddressInfo).port}'` });
     try {
       await new Promise<void>((ok) => {
         const c = spawn("bash", [join(DIR, "dispatch.sh"), "--self-test"], { env, stdio: "ignore", timeout: 60_000 });

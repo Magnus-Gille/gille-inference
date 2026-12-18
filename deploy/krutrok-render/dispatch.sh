@@ -258,7 +258,10 @@ publish_requeue() {
   done
   rm -rf -- "${SPOOL:?}/${id:?}" "${JOBS:?}/${id:?}"
 }
-replay_requeues() {  # at start, before recovery and spool cleanup: finish interrupted requeues
+replay_requeues() {
+  # At start, before recovery and spool cleanup: finish interrupted requeues. If one cannot be
+  # finished, this run stops before recovery touches anything (the service retries in 5 s), so
+  # the spool copy, the only complete one, is never cleaned away.
   local m
   for m in "$JOBS"/*/.requeued; do
     [ -f "$m" ] && [ ! -L "$m" ] || continue
@@ -267,8 +270,11 @@ replay_requeues() {  # at start, before recovery and spool cleanup: finish inter
     picked_at=$(head -c 20 "$m" | tr -cd 0-9)
     [ -n "$picked_at" ] || picked_at=$(date +%s)
     if [ -f "$SPOOL/$id/job.json" ] && [ ! -L "$SPOOL/$id" ]; then
-      publish_requeue && log "$id: finished putting it back in the queue" && continue
-      log "$id: could not finish putting it back in the queue"
+      if ! publish_requeue; then
+        log "$id: could not finish putting it back in the queue; stopping before recovery"
+        exit 1
+      fi
+      log "$id: finished putting it back in the queue"
     elif [ -f "$INCOMING/$id.json" ]; then
       rm -rf -- "${SPOOL:?}/${id:?}" "${JOBS:?}/${id:?}"  # already back: only the leftovers go
     fi
