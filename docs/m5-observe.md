@@ -122,7 +122,7 @@ the unit, not the account) for kernel messages. As a non-root account it cannot 
 service-manager or other system-bus calls. It also has `NoNewPrivileges`, `ProtectSystem=strict`
 with only its `StateDirectory` writable, `ProtectHome=read-only`, no network (`IPAddressDeny=any`,
 `AF_UNIX` only, for `loginctl`), a `@system-service` syscall filter, 25 % CPU, 256 MB memory and
-idle I/O, and `/proc` is mounted read-only for it (`ReadOnlyPaths=/proc`). It must not get `PrivateNetwork` (it reads the host's `/proc/net`) or `ProtectProc`.
+idle I/O, and its AppArmor profile grants no write in `/proc` (below; `/proc` is not mounted read-only because systemd writes `/proc/self/attr` to attach the profile). It must not get `PrivateNetwork` (it reads the host's `/proc/net`) or `ProtectProc`.
 
 **Memory isolation (INFER-631).** `CAP_SYS_PTRACE` on its own would also pass the kernel's
 attach-mode checks: reading any process's memory (`/proc/<pid>/mem`, `process_vm_readv`), taking

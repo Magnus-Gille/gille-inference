@@ -51,6 +51,7 @@ profile m5-observe-collector {
   deny network inet6,
 
   # Other processes' memory, environment and filesystem views.
+  deny /proc/** wl,
   deny /proc/*/{mem,environ,pagemap} rwklx,
   deny /proc/*/task/*/{mem,environ,pagemap} rwklx,
   deny /proc/*/{root,cwd,map_files}{,/**} rwklx,

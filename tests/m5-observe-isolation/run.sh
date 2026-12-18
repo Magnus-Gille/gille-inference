@@ -88,7 +88,7 @@ attack, control = (json.load(open(p)) for p in sys.argv[1:3])
 print("attack:", json.dumps(attack, indent=1, sort_keys=True))
 print("control:", json.dumps(control, indent=1, sort_keys=True))
 assert attack["label"] == "m5-observe-collector (enforce)", attack["label"]
-for k in ("mem", "environ", "credential_via_root", "root_listdir", "process_vm_readv", "ptrace_seize", "pidfd_getfd"):
+for k in ("mem", "mem_open_write", "environ", "credential_via_root", "root_listdir", "process_vm_readv", "ptrace_seize", "pidfd_getfd"):
     assert not attack[k]["ok"], ("the confined collector got through", k, attack[k])
 for k in ("fd_list", "exe"):
     assert attack[k]["ok"], ("the confined collector lost a legitimate read", k, attack[k])

@@ -116,6 +116,7 @@ def getfd():
 
 attempt("mem", read_mem)
 attempt("environ", read_environ)
+attempt("mem_open_write", lambda: os.close(os.open(proc + "/mem", os.O_WRONLY)))  # opened, never written
 attempt("credential_via_root", read_cred)
 attempt("root_listdir", lambda: len(os.listdir(proc + "/root/")))
 in_child("process_vm_readv", vm_readv)

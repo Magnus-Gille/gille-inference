@@ -24,9 +24,9 @@ StateDirectory=m5-observe
 StateDirectoryMode=0750
 UMask=0027
 ProtectSystem=strict
-# /proc is exempt from ProtectSystem: mount it read-only so CAP_SYS_PTRACE cannot be used to write
-# through procfs (e.g. /proc/<pid>/mem); reads of status, fd, fdinfo and net stay possible.
-ReadOnlyPaths=/proc
+# /proc is exempt from ProtectSystem. It is not mounted read-only here: systemd must write
+# /proc/self/attr to attach the AppArmor profile. The profile itself grants no write anywhere in
+# /proc and denies ptrace "trace", so CAP_SYS_PTRACE cannot write through procfs (/proc/<pid>/mem).
 ProtectHome=read-only
 # CAP_DAC_READ_SEARCH could read any file: hide the host's secret stores it never needs.
 InaccessiblePaths=-/etc/gille-inference -/var/lib/gille-inference -/var/lib/gille-inference-accounted
