@@ -539,6 +539,10 @@ describe("m5-observe collector", () => {
     expect(snap.alerts.find((a: any) => a.key === "isolation")).toMatchObject({ severity: "critical", kind: "observer", text: "collector isolation broken: opened mem of pid 1400" });
     expect(allOutput()).not.toContain("KEY-MATERIAL");
     rmSync(join(root, "proc/1400/mem"));
+    // Not conclusively disproven (the probes are only "gone"): the raised alert stays, unverified.
+    snap = collect();
+    expect(snap.alerts.find((a: any) => a.key === "isolation")).toMatchObject({ severity: "critical", text: "collector isolation broken: opened mem of pid 1400 (unverified)" });
+    expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain('"cleared"');
     // An fd list whose links cannot be resolved is not a positive control.
     rmSync(join(root, "proc/1400/fd/3"));
     expect(collect().isolation.probes[1].fd_list).toBe(false);
@@ -573,12 +577,18 @@ describe("m5-observe collector", () => {
         expect(a.text).toMatch(/\(unverified: fd scan refused\)$/);
       }
       expect(readFileSync(join(out, "alerts.jsonl"), "utf8")).not.toContain('"cleared"');
+      // A state from before INFER-631 (no severity, no listener start): taken from the last snapshot.
+      const state = JSON.parse(readFileSync(join(out, "alert-state.json"), "utf8"));
+      for (const k of Object.keys(state)) { delete state[k].severity; delete state[k].pid_start; }
+      writeFileSync(join(out, "alert-state.json"), JSON.stringify(state));
+      snap = collect();
+      for (const k of [key, gpuKey]) expect(snap.alerts.find((x: any) => x.key === k), k).toMatchObject({ severity: "critical" });
+      // A reused pid (another start time) inherits nothing.
+      put("/proc/400/stat", readFileSync(join(root, "proc/400/stat"), "utf8").replace(" 100000 ", " 200000 "));
+      snap = collect();
+      expect(snap.alerts.find((x: any) => x.key === key)).toBeUndefined();
     } finally {
       chmodSync(join(root, "proc/400/fd"), 0o755);
     }
-    // Once the process is gone, the alerts clear as before.
-    rmSync(join(root, "proc/400"), { recursive: true, force: true });
-    snap = collect();
-    expect(snap.alerts.find((x: any) => x.key === key)).toBeUndefined();
   });
 });

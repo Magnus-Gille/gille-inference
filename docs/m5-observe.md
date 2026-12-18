@@ -149,7 +149,9 @@ collector is skipped rather than run unconfined; the notifier then reports the o
   therefore stops collection, and the stale snapshot is pushed as `observer-stale`.
 - **Refused fd scans:** a process whose fd list or links are refused keeps the listener and process
   alerts it had while it lives, at no lower severity, marked "(unverified: fd scan refused)". So
-  the notifier never sends `cleared` on missing evidence. `isolation.ok` is true only when every
+  the notifier never sends `cleared` on missing evidence. The same process means the same pid and
+  start time (listener alerts store the owner's start as `pid_start`). A raised `isolation` alert
+  likewise stays, marked unverified, until a run proves the boundary again (`isolation.ok`). `isolation.ok` is true only when every
   probed target refused both opens and kept a resolvable fd list.
 - **Self-check on every run:** the collector opens, and never reads, `/proc/<pid>/{mem,environ}`
   of pid 1 and of every `m5-notify` process. It records its own label, the results and whether

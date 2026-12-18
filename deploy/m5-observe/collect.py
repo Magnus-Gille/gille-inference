@@ -1160,7 +1160,7 @@ def collect(ctx):
 
     for l, h in exposed:
         alerts.append({"key": "listener:%s:%s:%d:%d" % (l["proto"], l["addr"], l["port"], h["pid"]),
-                       "kind": "exposed_listener", "severity": "critical",
+                       "kind": "exposed_listener", "severity": "critical", "pid_start": h["start"],
                        "text": "%s (pid %d, user %s, %s) listens on %s %s:%d outside supervised units" % (
                            h["comm"], h["pid"], h["user"], h["origin"], l["proto"], l["addr"], l["port"])})
 
@@ -1183,6 +1183,7 @@ def collect(ctx):
         alerts.append({"key": "oom:%s:%s" % (e["time"], e["pid"]), "kind": "oom_kill", "severity": "critical",
                        "text": "kernel OOM killed %s pid %d (uid %d, unit %s, %d MiB anon) at %s" % (
                            e["comm"], e["pid"], e["uid"], e.get("unit"), e["anon_rss_mib"], e["time"])})
+    prev_alerts = previous_alerts(ctx)
     if not iso["confined"] or iso["opened"]:
         # The boundary that keeps the notifier's key (and every other process's memory) out of the
         # collector's reach is gone: critical, pushed to the owner (INFER-631).
@@ -1190,6 +1191,11 @@ def collect(ctx):
                        "text": "collector isolation broken: %s" % (
                            "opened " + ", ".join(iso["opened"][:6]) if iso["opened"]
                            else "not confined by AppArmor profile %s (label %s)" % (COLLECTOR_PROFILE, iso["profile"] or "none"))})
+    elif "isolation" in prev_alerts and not iso["ok"]:
+        # Raised before and not conclusively disproven this run: it stays until a check passes.
+        text = str(prev_alerts["isolation"].get("text", "collector isolation broken"))
+        alerts.append({"key": "isolation", "kind": "observer", "severity": "critical",
+                       "text": text if text.endswith(" (unverified)") else text + " (unverified)"})
     if fd_capped_pids:
         alerts.append({"key": "fd-scan-capped", "kind": "observer", "severity": "warning",
                        "text": "fd scan capped for pid %s (sockets or GPU use past the cap are not seen)"
@@ -1203,18 +1209,33 @@ def collect(ctx):
     denied = set(fd_denied)
     if denied:
         have = {a["key"]: a for a in alerts}
-        for k, a in previous_alerts(ctx).items():
+        # States written before INFER-631 hold neither severity nor the listener's start time: take
+        # both from the previous snapshot, which has them.
+        prev_snap_alerts, prev_starts = {}, {}
+        try:
+            prev_snap = json.loads(read(ctx.out + "/snapshot.json", STATE_LIMIT) or "{}")
+            prev_snap_alerts = {a.get("key"): a for a in prev_snap.get("alerts", []) if isinstance(a, dict)}
+            prev_starts = {p.get("pid"): p.get("start") for p in prev_snap.get("processes", []) if isinstance(p, dict)}
+        except (ValueError, AttributeError, TypeError):
+            pass
+        for k, a in prev_alerts.items():
             if a.get("kind") not in ("unsupervised_process", "exposed_listener"):
                 continue
-            parts = k.rsplit(":", 2) if a.get("kind") == "unsupervised_process" else k.rsplit(":", 1) + [None]
+            if a.get("kind") == "unsupervised_process":
+                parts = k.rsplit(":", 2)
+            else:  # listener keys carry no start time: it is stored beside them
+                parts = k.rsplit(":", 1)
+                start = a.get("pid_start", prev_starts.get(int(parts[-1])) if parts[-1].isdigit() else None)
+                parts.append(None if start is None else str(start))
             if len(parts) != 3 or not parts[1].isdigit():
                 continue
             pid = int(parts[1])
             p = by_pid.get(pid)
-            if pid not in denied or p is None or (parts[2] is not None and parts[2] != str(p["start"])):
+            # Same process only (pid and start time): a reused pid inherits nothing.
+            if pid not in denied or p is None or parts[2] is None or parts[2] != str(p["start"]):
                 continue
-            # States written before INFER-631 carry no severity; an exposed listener is always critical.
-            sev = a.get("severity") or ("critical" if a.get("kind") == "exposed_listener" else "warning")
+            sev = (a.get("severity") or (prev_snap_alerts.get(k) or {}).get("severity")
+                   or ("critical" if a.get("kind") == "exposed_listener" else "warning"))
             cur = have.get(k)
             if cur is not None:
                 # Still raised on what remains visible (e.g. its RSS), but the GPU or listener part
@@ -1226,7 +1247,10 @@ def collect(ctx):
             text = str(a.get("text", ""))
             if not text.endswith(UNVERIFIED):
                 text += UNVERIFIED
-            alerts.append({"key": k, "kind": a["kind"], "severity": sev, "text": text})
+            carried = {"key": k, "kind": a["kind"], "severity": sev, "text": text}
+            if a.get("kind") == "exposed_listener":
+                carried["pid_start"] = p["start"]
+            alerts.append(carried)
 
     sess = sessions(ctx)
     tmux = [{"pid": p["pid"], "user": p["user"], "unit": p["unit"], "origin": p["origin"],
@@ -1391,7 +1415,8 @@ def write_outputs(ctx, snap):
                                             str(e.get("text")).replace("\n", "?").replace("\r", "?")), flush=True)
     if len(events) > MAX_JOURNAL_LINES:
         print("<4>m5-observe %d more alert transitions; see alerts.jsonl" % (len(events) - MAX_JOURNAL_LINES), flush=True)
-    write_atomic(state_path, json.dumps({k: {"kind": a["kind"], "severity": a.get("severity"), "text": a["text"]}
+    write_atomic(state_path, json.dumps({k: {"kind": a["kind"], "severity": a.get("severity"), "text": a["text"],
+                                           **({"pid_start": a["pid_start"]} if "pid_start" in a else {})}
                                       for k, a in now_keys.items()}))
     hist = {"t": snap["generated_at"], "mem_avail_gib": snap["memory"]["available_gib"],
             "swap_gib": snap["memory"]["swap_used_gib"],
