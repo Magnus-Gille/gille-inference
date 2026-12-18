@@ -607,11 +607,17 @@ def _ip6(h):
     return str(a.ipv4_mapped) if a.ipv4_mapped is not None else str(a)
 
 
+NET_TABLE_LIMIT = 1 << 20
+
+
 def listeners(ctx):
     out = []
+    ctx.net_incomplete = set()  # protocols whose table was unreadable or cut at the read limit
     for proto, fname, state, v6 in (("tcp", "tcp", "0A", False), ("tcp", "tcp6", "0A", True),
                                     ("udp", "udp", "07", False), ("udp", "udp6", "07", True)):
-        text = read(ctx.p("/proc/net/" + fname))
+        text = read(ctx.p("/proc/net/" + fname), NET_TABLE_LIMIT)
+        if text is None or len(text.encode("utf-8", "replace")) >= NET_TABLE_LIMIT:
+            ctx.net_incomplete.add(proto + ("6" if v6 else ""))
         if not text:
             continue
         for line in text.splitlines()[1:]:
@@ -1263,9 +1269,13 @@ def collect(ctx):
                 parts = k.rsplit(":", 2)
             else:  # listener keys carry no start time: it is stored beside them
                 # The socket table is read without fd access: a closed endpoint is evidence enough.
+                # Only a completely read table proves it; otherwise the alert stays, unverified.
                 proto, _, rest = k[len("listener:"):].partition(":")
                 ep = rest.rsplit(":", 2)
-                if len(ep) != 3 or not ep[1].isdigit() or (proto, ep[0], int(ep[1])) not in endpoints:
+                if len(ep) != 3 or not ep[1].isdigit():
+                    continue
+                if (proto not in getattr(ctx, "net_incomplete", set())
+                        and (proto, ep[0], int(ep[1])) not in endpoints):
                     continue
                 parts = k.rsplit(":", 1)
                 start = a.get("pid_start", prev_starts.get(int(parts[-1])) if parts[-1].isdigit() else None)
@@ -1274,7 +1284,8 @@ def collect(ctx):
                 continue
             pid = int(parts[1])
             p = by_pid.get(pid)
-            if pid not in denied or p is None:
+            # A process now supervised (its unit added to the policy) no longer warrants either alert.
+            if pid not in denied or p is None or p["supervised"]:
                 continue
             # Same process only: boot id and start ticks (immune to clock steps) when recorded,
             # else the wall-clock start time of older states. A reused pid inherits nothing.
