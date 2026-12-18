@@ -211,11 +211,25 @@ boundary**. Code: `deploy/krutrok-render/`; tests: `tests/krutrok-render.test.ts
 | Job units | `krutrok-job` | Unpack, apply the patch (`git apply`), run each step (`step.py` execs the validated argv, never through a shell or systemd's parsing), package `out/`. No network (`PrivateNetwork`, `IPAddressDeny=any`, only `AF_UNIX` sockets in a private `/run` and `/tmp`), no devices (no GPU; its own 1 GiB `/dev/shm` and 2 GiB `/tmp`, both in RAM and counted in its memory limit), no home directories, `/var` and `/srv` (models), configuration such as `/etc/ssh`, `/etc/systemd` and `/etc/gille-inference` hidden, read-only system, only its own cache directory writable; no capabilities, `NoNewPrivileges`, `@system-service` syscalls; memory, swap, tasks and file size capped; lowest CPU and IO priority; first in line for the OOM killer. |
 | `krutrok-render` group | (no members in step 1) | Submit jobs and read status, log and results. The gateway lane (step 2) is its only intended member. |
 
-Every unit runs in `krrender.slice` (CPU and IO weight 10, memory capped; deliberately not under
-`krutrok.slice`, which the egress watchdog stops). A job is held
-until `MemAvailable` covers its memory limit plus a 16 GiB reserve and the disk keeps a 30 GiB
-reserve, and it is stopped as soon as either reserve is crossed, its time limit passes, or it is
-cancelled (stopped units get 5 s, then SIGKILL). The dispatcher stops leftover units and marks
+Every job goes through the M5 job queue (`m5-jobd`, INFER-604, `docs/m5-jobs.md`): before its
+first unit the dispatcher asks for a slot with the `krrender` lease (`MEMORY_MAX` rounded up to
+whole GiB, plus 4 GiB for the mirror unit next to it; 8 GiB with the M5's `MEMORY_MAX=4G`), holds
+it across all of the job's units and gives it back when the job ends. m5-jobd binds the lease to
+the dispatcher's run and frees it itself when that run ends and the slice is empty. So a render
+never starts next to another queued heavy job (one slot), starts only when the queue's memory rule
+lets it (`MemAvailable` minus the gateway's start leases minus a 20 GiB floor covers the lease),
+and the gateway counts it while it runs. Every unit runs in `m5jobs-krrender.slice` below
+`m5jobs.slice` (the queue's 40 GiB ceiling; CPU and IO weight 10, memory capped at the lease;
+deliberately not under `krutrok.slice`, which the egress watchdog stops), where the observer
+accepts `krutrok-render-*.service` while the ledger shows the granted lease. A job waits at most
+`LEASE_WAIT` (6 h) for a slot and its status says why (`waiting`, `in the M5 job queue
+(no_free_slot)`); a job the queue refuses is rejected. The disk must keep a 30 GiB reserve first.
+A running job is stopped when free disk or the last-resort memory floor (16 GiB `MemAvailable`;
+kept because the gateway accounts for job memory only with `HOMESERVER_HOST_MEMORY_JOB_ENFORCE=on`)
+is crossed, its time limit passes, or it is cancelled (stopped units get
+5 s, then SIGKILL). The installer's self-test has no lease and runs in its own `krselftest.slice`.
+Install and verify refuse to run unless the queue is installed, `m5-jobd` answers and its policy
+grants `krrender` to `krutrok-render-dispatch.service` with enough memory. The dispatcher stops leftover units and marks
 interrupted jobs failed when it starts, at boot and after a failed run; its exit stops every unit
 of the slice. Caches are dropped oldest first beyond 8 keys or 20 GiB together.
 
@@ -273,6 +287,25 @@ Every step is a host change under INFER-562. On the M5, one line at a time, with
    must; the repo is reachable). Every mirror run re-checks that no IPv4 route leaves the denied
    ranges. Any `LEAK`, `TOOL` or `NET` line fails it.
 5. `sudo bash deploy/krutrok-render/install.sh verify` re-runs the checks at any time.
+
+**Upgrade into the job queue (INFER-604 PR 3b).** Releases before it ran jobs in `krrender.slice`,
+outside the queue. Prerequisite: m5-jobs installed **from the same release** and verified
+(docs/m5-jobs.md); the installer refuses an older running `m5-jobd` (it lacks the
+`lease-holder-kept` fix, without which a lease rolled back at the start fence stalls the queue).
+Do not run this release's `verify` before `install`: it refuses an installation that predates the
+queue and leaves admission closed. From a
+plain checkout of the accepted commit, `sudo bash deploy/krutrok-render/install.sh install` (the
+mirror and its URL are kept; `MEMORY_MAX` is kept from the installed `render.conf` unless set in
+the environment). It closes admission, waits for a running job, removes `krrender.slice`, writes
+`m5jobs-krrender.slice` and `krselftest.slice`, runs the self-test and opens admission again. A
+job that waits for a slot while admission closes gets its slot back and returns to the queue
+unchanged; it runs after admission opens again. The
+gateway lane needs nothing new, but `gateway-lane on` compares the installed scripts with the
+checkout, so run it from the same checkout if the drop-in is ever rewritten. Check with one small
+job (status passes `waiting` → `running` → `done`) and, while it runs, `m5-job queue` (a granted
+`krrender` lease). Rollback: install the previous release the same way (its installer does not
+know `m5jobs-krrender.slice`: stop it and delete its unit file by hand first, with admission
+closed).
 
 **Rollback:** `sudo bash deploy/krutrok-render/install.sh remove` stops and removes the units, the
 state (queue, results, caches, mirror), and the accounts and group it created (never same-named

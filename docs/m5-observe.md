@@ -141,7 +141,17 @@ The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` 
   and 3000 bytes; only the alerts that fit are recorded as sent, and the rest go out on the next
   run (INFER-624), so a burst is delayed, never dropped. New criticals go before clears; a
   pending clear stays in the state and is sent later (the state keeps up to 4000 keys, or 2000
-  old ones while the alert list is truncated). A key repeated in one snapshot is sent once.
+  old ones while the alert list is truncated). A key repeated in one snapshot is sent once. A critical deferred by the limit is kept in the
+  state (`pending`) and delivered on a later run even if it cleared meanwhile, marked
+  "(cleared since)" (only a complete snapshot can say that; a truncated one never does). The queue
+  drains first, in the order it was filled, before new criticals; it keeps up to 2000 alerts and
+  512 KiB of state, older ones first, and any newer ones past that are counted in the message as not
+  kept. A failed send marks nothing as sent but still queues every critical it saw (after the first
+  delivery; before it, no state is written, so the install's delivery proof holds); criticals that
+  did not fit the queue then are counted and reported in the next delivered message (the count is
+  of reports: one alert rejected on several failed sends counts once per attempt). If that retry queue
+  cannot be saved either (a full disk), the journal says so. A queued critical that the current
+  snapshot lists only as a warning is sent marked "(now below critical)".
 - **Why a diff, not a log:** there is no log cursor, so a torn read, a log rewrite or a clock step
   cannot skip an alert. A critical that appears and clears between two runs (about a minute) is
   not seen. An alert that dips back to a warning stays "sent" until it disappears, so a value
@@ -149,7 +159,14 @@ The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` 
   A model server run inside an interpreter (`python -m vllm`) is critical only through its GPU use.
 - **Stale snapshots:** a snapshot more than 5 minutes off the clock is not used to raise or clear
   anything. Once the notifier has state, a missing or stale snapshot is itself pushed once as a
-  critical `observer-stale` alert, so a dead observer is not silent.
+  critical `observer-stale` alert, so a dead observer is not silent. Queued criticals and the
+  count of lost ones still drain while the observer is down; nothing is marked cleared and no sent
+  history is trimmed then. A fresh snapshot re-arms the observer-down alert even while its
+  "cleared" line still waits behind a backlog. At the truncation cap, an alert delivered on a
+  truncated run without being listed keeps its sent record (the state's `hold`, up to 2000 keys)
+  until its "cleared" line is sent or a complete snapshot lists it again. A key that was listed
+  when sent and is later left out of a truncated list has no such protection: past the cap the
+  oldest such keys go first, and their "cleared" line can be lost.
 - **First run:** the first run (no state) always sends a message, even when nothing is critical,
   so installing it proves the credential and the sandboxed route. On a reinstall `install` creates
   a `reinstalled` marker in the state directory (as `m5-notify`, without following links); the next

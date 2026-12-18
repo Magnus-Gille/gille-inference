@@ -18,12 +18,13 @@ const DHCP_HOST_ROUTE = "203.0.113.5 via 10.0.0.1 dev eth0 proto dhcp";
 
 const STUBS: Record<string, string> = {
   "systemd-run": `#!/bin/bash
-props=() unit=""
+props=() unit="" slice=""
 while [ $# -gt 0 ]; do
   case $1 in
     --unit=*) unit=\${1#--unit=}; shift ;;
     --description=*) echo "\${1#--description=}" >>"$STUB_STATE/descriptions"; shift ;;
-    --slice=*|--service-type=*|--quiet|--wait|--pipe|--collect) shift ;;
+    --slice=*) slice=\${1#--slice=}; shift ;;
+    --service-type=*|--quiet|--wait|--pipe|--collect) shift ;;
     -p) props+=("$2"); shift 2 ;;
     --) shift; break ;;
     *) break ;;
@@ -33,6 +34,7 @@ done
 # separate printf calls could interleave (a unit name landing on another unit's line).
 line=$unit; for p in "\${props[@]}"; do line+=$'\\t'"$p"; done
 printf '%s\\n' "$line" >>"$STUB_STATE/units"
+printf '%s %s\\n' "$unit" "$slice" >>"$STUB_STATE/slices"
 for p in "\${props[@]}"; do
   case $p in
     BindPaths=*|BindReadOnlyPaths=*)
@@ -65,6 +67,23 @@ if [ -n "\${STUB_EXTRA_ROUTE:-}" ]; then printf '%s\\n' "$STUB_EXTRA_ROUTE"; fi
 # The free-space figure can be forced by the test; otherwise the real df answers.
 if [ -f "$STUB_STATE/df-free" ]; then printf 'Filesystem 1K-blocks Used Available Use%% Mounted\\nx 1 1 %s 1%% /\\n' "$(cat "$STUB_STATE/df-free")"; exit 0; fi
 exec /bin/df "$@"
+`,
+  // The M5 job queue client (INFER-604): lease answers are scripted through files in STUB_STATE.
+  "m5-job": `#!/bin/bash
+echo "$*" >>"$STUB_STATE/m5-job"
+# A queue that does not answer (daemon restarting): no output, exit 3 like the real client.
+if [ -f "$STUB_STATE/lease-silent" ]; then exit 3; fi
+case $1 in
+  lease-enqueue)
+    # A refusal can name another lease (lease_busy names the earlier job's): never this job's.
+    if [ -f "$STUB_STATE/lease-refuse" ]; then printf '{"ok": false, "error": "%s", "id": "0190a1b2-c3d4-7e5f-8a9b-000000000000"}\\n' "$(cat "$STUB_STATE/lease-refuse")"; exit 1; fi
+    echo '{"ok": true, "id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"}' ;;
+  lease-status)
+    st=granted; [ ! -f "$STUB_STATE/lease-state" ] || st=$(cat "$STUB_STATE/lease-state")
+    printf '{"ok": true, "state": "%s", "blocked": %s}\\n' "$st" "$([ "$st" = queued ] && echo '"no_free_slot"' || echo null)" ;;
+  lease-release) echo '{"ok": true}' ;;
+  *) echo '{"ok": false, "error": "stub"}'; exit 1 ;;
+esac
 `,
   install: `#!/bin/bash
 args=()
@@ -151,7 +170,9 @@ function conf(extra: Record<string, string> = {}): void {
     STATE: s, INCOMING: `${s}/incoming`, JOBS: `${s}/jobs`, SPOOL: `${s}/spool`, CACHES: `${s}/cache`,
     MIRROR: `${s}/mirror.git`, MIRROR_MNT: join(T, "mnt/krutrok-mirror"), LIB: DIR, ETC: join(T, "etc"), BIN: join(T, "bin"),
     TEMPLATES: join(T, "templates"), TEMPLATES_NAME: "4.7.2.stable", JOB_USER: "krutrok-job",
-    MIRROR_USER: "krutrok-mirror", GROUP: "krutrok-render", SLICE: "krrender.slice",
+    MIRROR_USER: "krutrok-mirror", GROUP: "krutrok-render", SLICE: "m5jobs-krrender.slice",
+    JOBS_CLIENT: join(T, "path/m5-job"), LEASE_NAME: "krrender", LEASE_GIB: "5", LEASE_WAIT: "10",
+    SELFTEST_SLICE: "krselftest.slice",
     MNT: join(T, "mnt/krutrok"), SPEC_MNT: join(T, "mnt/krutrok-spec"), MEMINFO: join(T, "meminfo"),
     MEMORY_MAX: "1G", MEMORY_RESERVE_KB: "1024", DISK_RESERVE_KB: "1", TASKS_MAX: "64", FILE_MAX: "1G",
     LOG_MAX: "100000", RESULT_MAX: "10000000", MAX_ENTRIES: "100", SRC_MAX: "10000000",
@@ -422,7 +443,7 @@ describe.skipIf(!HAS_TOOLS)("krutrok render runner (INFER-562)", () => {
     expect(status("old-job").detail).toContain("interrupted");
     expect(existsSync(join(old, "result.tar"))).toBe(false);
     expect(existsSync(join(old, "result.tar.partial"))).toBe(false);
-    expect(readFileSync(join(T, "stub/log"), "utf8")).toContain("stop krrender.slice");
+    expect(readFileSync(join(T, "stub/log"), "utf8")).toContain("stop m5jobs-krrender.slice");
   });
 
   it("removes queue entries it will not run, so the path unit does not keep restarting it", () => {
@@ -565,5 +586,210 @@ exec /usr/bin/find "$@"
     expect(() => spec({ commit: "main", steps: [{ argv: ["sh"] }] })).toThrow(/queue is full/);
     expect(() => sh("krutrok-render status ../etc")).toThrow(/usage/);
     expect(() => sh("krutrok-render cancel nosuchjob")).toThrow(/unknown job/);
+  });
+
+  // INFER-604 PR 3b: a job runs only under a slot of the M5 job queue (lease `krrender`).
+  const queueCalls = () => (existsSync(join(T, "stub/m5-job")) ? readFileSync(join(T, "stub/m5-job"), "utf8").trim().split("\n") : []);
+  const LEASE = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+
+  it("takes a job-queue lease before the first unit, runs every unit in the lease's slice and gives the lease back", () => {
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    const r = dispatch();
+    expect(r.status, r.stderr).toBe(0);
+    expect(status(id).state).toBe("done");
+    const calls = queueCalls();
+    expect(calls[0]).toBe("lease-enqueue krrender --mem 5");
+    expect(calls).toContain(`lease-status ${LEASE}`);
+    expect(calls.at(-1)).toBe(`lease-release ${LEASE}`);
+    const slices = readFileSync(join(T, "stub/slices"), "utf8").trim().split("\n");
+    expect(slices.length).toBeGreaterThan(0);
+    for (const l of slices) expect(l).toMatch(/ m5jobs-krrender\.slice$/);
+  });
+
+  it("refuses a job the queue will not take, without starting any unit", () => {
+    writeFileSync(join(T, "stub/lease-refuse"), "holder_not_running");
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    expect(dispatch().status).toBe(0);
+    expect(status(id)).toMatchObject({ state: "rejected", detail: expect.stringContaining("M5 job queue did not take the job (holder_not_running)") });
+    expect(units()).toEqual([]);
+  });
+
+  it("waits in the queue with the queue's reason, and gives the slot back when cancelled", async () => {
+    writeFileSync(join(T, "stub/lease-state"), "queued");
+    conf({ LEASE_WAIT: "60" });
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    const child = spawn("bash", [join(DIR, "dispatch.sh")], { env, stdio: "ignore" });
+    const done = new Promise<number | null>((ok) => child.on("exit", ok));
+    const t0 = Date.now();
+    while (!(existsSync(join(T, "state/jobs", id, "status.json")) && status(id).state === "waiting"
+        && status(id).detail.includes("M5 job queue"))) {
+      if (Date.now() - t0 > 20_000) throw new Error("job never waited in the queue");
+      await new Promise((ok) => setTimeout(ok, 100));
+    }
+    expect(status(id).detail).toBe("in the M5 job queue (no_free_slot)");
+    sh(`krutrok-render cancel ${id}`);
+    expect(await done).toBe(0);
+    expect(status(id).state).toBe("cancelled");
+    expect(units()).toEqual([]);
+    expect(queueCalls().at(-1)).toBe(`lease-release ${LEASE}`);
+  }, 30_000);
+
+  it("never takes the earlier job's lease from a lease_busy refusal", () => {
+    writeFileSync(join(T, "stub/lease-refuse"), "lease_busy");
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    expect(dispatch().status).toBe(0);
+    expect(status(id)).toMatchObject({ state: "rejected", detail: expect.stringContaining("(lease_busy)") });
+    expect(units()).toEqual([]);
+    expect(queueCalls().filter((c) => c.startsWith("lease-status"))).toEqual([]);
+    expect(readFileSync(join(T, "stub/log"), "utf8")).toContain("stop m5jobs-krrender.slice");
+  });
+
+  it("runs a submission that an interrupted earlier run had put back in the queue", () => {
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    mkdirSync(join(T, "state/jobs", id));
+    writeFileSync(join(T, "state/jobs", id, "status.json"), JSON.stringify({ id, state: "waiting", detail: "x" }));
+    writeFileSync(join(T, "state/jobs", id, ".requeued"), "");
+    expect(dispatch().status).toBe(0);
+    expect(status(id).state).toBe("done");
+  });
+
+  it("finishes a requeue that was interrupted before the spec was back, and then runs the job", () => {
+    const id = "20261218-010203-abcdef01";
+    const job = JSON.stringify({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    mkdirSync(join(T, "state/jobs", id));
+    writeFileSync(join(T, "state/jobs", id, "status.json"), JSON.stringify({ id, state: "waiting", detail: "x" }));
+    writeFileSync(join(T, "state/jobs", id, ".requeued"), "1797000000\n");
+    mkdirSync(join(T, "state/spool", id));
+    writeFileSync(join(T, "state/spool", id, "job.json"), job);
+    expect(dispatch().status).toBe(0);
+    expect(status(id).state).toBe("done");
+  });
+
+  it("stops before recovery when an interrupted requeue cannot be finished, keeping the spool", () => {
+    const id = "20261218-010203-abcdef02";
+    mkdirSync(join(T, "state/jobs", id));
+    writeFileSync(join(T, "state/jobs", id, "status.json"), JSON.stringify({ id, state: "waiting", detail: "x" }));
+    writeFileSync(join(T, "state/jobs", id, ".requeued"), "1797000000\n");
+    mkdirSync(join(T, "state/spool", id));
+    writeFileSync(join(T, "state/spool", id, "job.json"), "{}");
+    writeFileSync(join(T, "path/install"), "#!/bin/bash\nexit 1\n");  // staging fails (e.g. disk full)
+    expect(dispatch().status).toBe(1);
+    expect(readFileSync(join(T, "state/spool", id, "job.json"), "utf8")).toBe("{}");
+    expect(status(id).state).toBe("waiting");
+  });
+
+  it("rejects a job that found no slot within LEASE_WAIT and gives its place back", () => {
+    writeFileSync(join(T, "stub/lease-state"), "queued");
+    conf({ LEASE_WAIT: "0" });
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    expect(dispatch().status).toBe(0);
+    expect(status(id)).toMatchObject({ state: "rejected", detail: expect.stringContaining("no room for the job for 0 s") });
+    expect(units()).toEqual([]);
+    expect(queueCalls().at(-1)).toBe(`lease-release ${LEASE}`);
+  });
+
+  async function waitFor(id: string, pred: (s: ReturnType<typeof status>) => boolean, what: string): Promise<void> {
+    const t0 = Date.now();
+    while (!(existsSync(join(T, "state/jobs", id, "status.json")) && pred(status(id)))) {
+      if (Date.now() - t0 > 20_000) throw new Error(`timed out: ${what}`);
+      await new Promise((ok) => setTimeout(ok, 100));
+    }
+  }
+
+  it("waits for a queue that does not answer instead of rejecting the job, then runs it", async () => {
+    writeFileSync(join(T, "stub/lease-silent"), "");
+    conf({ LEASE_WAIT: "60" });
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    const child = spawn("bash", [join(DIR, "dispatch.sh")], { env, stdio: "ignore" });
+    const done = new Promise<number | null>((ok) => child.on("exit", ok));
+    await waitFor(id, (s) => s.state === "waiting" && s.detail === "the M5 job queue does not answer", "waiting on a silent queue");
+    rmSync(join(T, "stub/lease-silent"));
+    expect(await done).toBe(0);
+    expect(status(id).state).toBe("done");
+    expect(queueCalls().at(-1)).toBe(`lease-release ${LEASE}`);
+  }, 30_000);
+
+  it("puts a waiting job back in the queue, unchanged, when admission closes", async () => {
+    writeFileSync(join(T, "stub/lease-state"), "queued");
+    conf({ LEASE_WAIT: "60" });
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] }, "not a real patch\n");
+    const submitted = readFileSync(join(T, "state/incoming", `${id}.json`), "utf8");
+    const child = spawn("bash", [join(DIR, "dispatch.sh")], { env, stdio: "ignore" });
+    const done = new Promise<number | null>((ok) => child.on("exit", ok));
+    await waitFor(id, (s) => s.state === "waiting" && s.detail.includes("M5 job queue"), "waiting in the queue");
+    // A submitter plants a link where the spec goes back: it is replaced, never written through.
+    writeFileSync(join(T, "outside.txt"), "untouched\n");
+    symlinkSync(join(T, "outside.txt"), join(T, "state/incoming", `${id}.json`));
+    rmSync(join(T, "etc/verified"));
+    expect(await done).toBe(0);
+    expect(readFileSync(join(T, "outside.txt"), "utf8")).toBe("untouched\n");
+    expect(statSync(join(T, "state/incoming", `${id}.json`)).mode & 0o777).toBe(0o640);
+    expect(readFileSync(join(T, "state/incoming", `${id}.json`), "utf8")).toBe(submitted);
+    expect(readFileSync(join(T, "state/incoming", `${id}.patch`), "utf8")).toBe("not a real patch\n");
+    expect(existsSync(join(T, "state/jobs", id))).toBe(false);
+    expect(JSON.parse(sh(`krutrok-render status ${id}`)).state).toBe("queued");
+    expect(units()).toEqual([]);
+    expect(queueCalls().at(-1)).toBe(`lease-release ${LEASE}`);
+  }, 30_000);
+
+  it("rejects a job whose disk room is gone when its slot arrives, and gives the slot back", () => {
+    // Enough disk while it waits, too little once granted: the stub answers the first df call only.
+    writeFileSync(join(T, "path/m5-job.real"), readFileSync(join(T, "path/m5-job")));
+    chmodSync(join(T, "path/m5-job.real"), 0o755);
+    writeFileSync(join(T, "path/m5-job"), `#!/bin/bash
+[ "$1" != lease-status ] || echo 1 >"$STUB_STATE/df-free"
+exec "$(dirname "$0")/m5-job.real" "$@"
+`);
+    const id = spec({ commit: head(), steps: [{ argv: ["sh", "-c", "echo hi"] }] });
+    expect(dispatch().status).toBe(0);
+    expect(status(id)).toMatchObject({ state: "rejected", detail: expect.stringContaining("too little free disk when the job's turn came") });
+    expect(units()).toEqual([]);
+    expect(queueCalls().at(-1)).toBe(`lease-release ${LEASE}`);
+  });
+
+  it("runs the self-test's units in their own slice, outside the job queue", async () => {
+    // Only the slices matter here: the probes are stubbed (the real ones scan the host).
+    const lib = join(T, "lib");
+    mkdirSync(lib);
+    for (const f of ["job.py", "step.py"]) writeFileSync(join(lib, f), readFileSync(join(DIR, f)));
+    for (const f of ["sandbox.sh", "mirror.sh"]) {
+      writeFileSync(join(lib, f), "#!/bin/sh\necho probe-done\n");
+      chmodSync(join(lib, f), 0o755);
+    }
+    const server = createServer((socket) => socket.destroy());
+    await new Promise<void>((ok, fail) => { server.once("error", fail); server.listen(0, "127.0.0.1", ok); });
+    conf({ LIB: lib, PROBE_ADDRS: `'127.0.0.1:${(server.address() as AddressInfo).port}'` });
+    try {
+      await new Promise<void>((ok) => {
+        const c = spawn("bash", [join(DIR, "dispatch.sh"), "--self-test"], { env, stdio: "ignore", timeout: 60_000 });
+        c.on("close", () => ok());
+      });
+    } finally {
+      server.close();
+    }
+    const slices = readFileSync(join(T, "stub/slices"), "utf8").trim().split("\n");
+    expect(slices.map((l) => l.split(" ")[0])).toEqual(expect.arrayContaining([expect.stringMatching(/-probe$/), expect.stringMatching(/-mprobe$/)]));
+    for (const l of slices) expect(l).toMatch(/ krselftest\.slice$/);
+    expect(queueCalls()).toEqual([]);
+  }, 120_000);
+});
+
+describe("krutrok render runner inside the M5 job queue (INFER-604 PR 3b)", () => {
+  const installer = readFileSync(join(DIR, "install.sh"), "utf8");
+  const policy = JSON.parse(readFileSync(resolve("deploy/m5-jobs/policy.json"), "utf8"));
+
+  it("runs jobs below m5jobs.slice under the policy's krrender lease", () => {
+    expect(installer).toMatch(/^SLICE=m5jobs-krrender\.slice$/m);
+    expect(installer).toMatch(/^LEASE_NAME=krrender$/m);
+    expect(policy.leases.krrender.unit).toBe("krutrok-render-dispatch.service");
+  });
+
+  it("the default and the M5's job size fit the policy's lease ceiling (MEMORY_MAX + 4 GiB)", () => {
+    const def = Number(/^MEMORY_MAX=\$\{MEMORY_MAX:-(\d+)G\}/m.exec(installer)?.[1]);
+    expect(def + 4).toBeLessThanOrEqual(policy.leases.krrender.max_mem_gib);
+    expect(4 + 4).toBeLessThanOrEqual(policy.leases.krrender.max_mem_gib);
+    // A whole job (up to 7200 s plus its fetch, unpack, patch, restore, package and clean phases)
+    // stays inside one lease.
+    expect(policy.leases.krrender.max_runtime_hours * 3600).toBeGreaterThanOrEqual(3 * 3600);
   });
 });

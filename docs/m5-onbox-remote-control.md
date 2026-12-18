@@ -62,7 +62,7 @@ Approved projects (a new one, or bigger caps, needs a reviewed change to the all
 
 | Name | Account and folder | Caps | Ticket |
 | --- | --- | --- | --- |
-| `sagascript` | `claude-sagascript`, `~/work/sagascript` | 40 GiB, 16 CPUs, 1 session, 16 GiB host reserve (stays until the job queue has a route for it) | INFER-591 |
+| `sagascript` | `claude-sagascript`, `~/work/sagascript` | 40 GiB, 16 CPUs, 1 session, 16 GiB host reserve (stays until the job queue has a route for it); permission allowlist [`projects/sagascript.json`](../deploy/claude-op/projects/sagascript.json) (INFER-590) | INFER-591 |
 | `dronelab` | `claude-dronelab`, `~/work/dronelab` | 6 GiB (MemoryHigh 5 GiB, /dev/shm 1 GiB), 16 CPUs, 2 sessions, 8 GiB host reserve, model servers on UNIX sockets only; heavy work goes through the M5 job queue (INFER-604); permission allowlist [`projects/dronelab.json`](../deploy/claude-op/projects/dronelab.json) (INFER-621) | INFER-596 |
 
 ### Project permission allowlist (INFER-621)
@@ -113,7 +113,7 @@ deny rules are defence in depth, as before, and the OS boundary, egress and caps
 boundary. In particular the account's Claude login (`~/.claude/.credentials.json`) and its deploy
 key are readable by every tool process under the same UID, and public egress stays open: a
 successful prompt injection could exfiltrate them. The `Read`/`Edit` denies do not cover shell I/O.
-The owner accepted this residual risk for `dronelab` on 2026-12-15 (INFER-621, ADR-010 exception); revoke paths: `claude auth logout` /
+The owner accepted this residual risk for `dronelab` on 2026-12-15 (INFER-621) and for `sagascript` on 2026-12-17 (INFER-590), both under the ADR-010 exception; revoke paths: `claude auth logout` /
 claude.ai session revoke for the login, `gh repo deploy-key delete <id>` for the key.
 
 Pushing `main` is denied by pattern, and bare, forced, deleting, pruning and `git <opts> push`
@@ -141,9 +141,36 @@ as URL: the host rule denies `curl *localhost*`), `hf`, and common read/file/pro
 `~/.local/bin`. Still prompted: bare `git push`, forced, deleting and pruning pushes, `git <options> push`, edits outside
 `~/work`, and every command not on the list (for example general `curl` or `wget`).
 
-Apply (owner, needs sudo; restarts the unit and archives open sessions):
+Apply for **drone-lab** (owner, needs sudo; restarts `claude-rc-dronelab` and archives its open sessions):
 `ACCEPT_UNPROMPTED_PUSH=Magnus-Gille/drone-lab ACCEPT_CLAUDE_SHA256=$(sudo cat /etc/claude-op/projects/dronelab/claude.sha256) bash deploy/claude-op/project-rc.sh add dronelab`
 from a checkout at the merged commit. Acceptance is in INFER-621.
+
+**Sagascript** (`projects/sagascript.json`, INFER-590): the drone-lab rules without the model-server,
+`curl --unix-socket`, `hf`, `ss`, `top -bn1` and `m5-job` entries (sagascript has no queue route yet), plus the
+Rust and Node build tools (`cargo`, `rustup`, `rustc`, `~/.cargo/bin/*`, `npm`, `npx`, `node`),
+`/usr/bin/time` and `nice`. Its purpose is building Sagascript for Linux/CPU in the account's home
+and running the SoU40 diarization benchmark against the read-only fixture
+`/var/lib/gille-build-fixtures/sou40-v1` (INFER-571), which the unit can read through
+`ProtectSystem=strict` without any rule: reads through Bash never prompt, and a `Read(//var/lib/...)`
+rule would be refused by the validator. It additionally denies editing `~/.cargo/config*` and
+`~/.cargo/env`. Same denies and prompts for pushes as drone-lab.
+
+Apply for **sagascript** (owner, needs sudo; restarts `claude-rc-sagascript` and archives its open sessions:
+warn the project first, for example in INFER-590, and add `ALLOW_SESSION_INTERRUPT=1` if sessions are open).
+Its folder was cloned over https; only an ssh push URL is accepted (an https token or netrc entry could
+reach more than one repository), so pushes are pointed at ssh first. As long as the account holds no ssh
+key registered on GitHub, pushes then simply fail; a key added later must be a deploy key of that one
+repository. Stop the unit and its guard first, so the guard cannot kill the `git` command run as the
+account outside the unit, and check the effective push URL before `add`:
+
+```sh
+sudo systemctl stop claude-rc-sagascript claude-rc-sagascript-guard
+sudo -u claude-sagascript git -C /home/claude-sagascript/work/sagascript remote set-url --push origin git@github.com:Magnus-Gille/sagascript.git
+sudo -u claude-sagascript git -C /home/claude-sagascript/work/sagascript remote get-url --push --all origin   # exactly that one ssh URL
+ACCEPT_UNPROMPTED_PUSH=Magnus-Gille/sagascript ACCEPT_CLAUDE_SHA256=$(sudo cat /etc/claude-op/projects/sagascript/claude.sha256) bash deploy/claude-op/project-rc.sh add sagascript
+```
+
+from a checkout at the merged commit. Acceptance is in INFER-590.
 
 **Owner preparation (once per project, as the admin user; start no agent session here).**
 Example for `sagascript`; for `dronelab` replace every `sagascript` with `dronelab`:
@@ -155,9 +182,10 @@ sudo -iu claude-sagascript
 #   now as claude-sagascript:
 #   curl -fsSL https://claude.ai/install.sh | bash
 #   git clone <the project's repository> ~/work/sagascript
+#   git -C ~/work/sagascript remote set-url --push origin git@github.com:<owner>/<repo>.git   # if cloned over https and the project gets an allowlist
 #   cd ~/work/sagascript && ~/.local/bin/claude auth login   # the owner's claude.ai subscription
 #   exit                     # start NO claude session here; leave no process of the account running
-ACCEPT_CLAUDE_SHA256=<digest that passed the behavioural checks> bash deploy/claude-op/project-rc.sh add sagascript   # from a checkout of the accepted revision
+ACCEPT_UNPROMPTED_PUSH=<owner>/<repo of origin's push URL> ACCEPT_CLAUDE_SHA256=<digest that passed the behavioural checks> bash deploy/claude-op/project-rc.sh add sagascript   # from a checkout of the accepted revision; ACCEPT_UNPROMPTED_PUSH only for a project with a tracked allowlist
 ```
 
 The installer streams the vendor's Claude Code installer into `bash`; the project's INFER ticket

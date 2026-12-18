@@ -1103,12 +1103,15 @@ curl -fsSL https://inference.example.com/hs -o ~/bin/hs &amp;&amp; chmod +x ~/bi
           A <span class="badge mono">render</span> key queues a job for the sandboxed CPU render
           runner and reads back only its own jobs. The job spec format (commit, steps, cache, persist,
           timeout) is in the owner&#8217;s runbook. Off unless the owner has enabled it (then
-          <span class="badge mono">503</span>).
+          <span class="badge mono">503</span>). Jobs share the M5&#8217;s heavy-job queue with other
+          projects: one heavy job at a time, so a job may wait (status
+          <span class="badge mono">waiting</span>, with the queue&#8217;s reason) and is rejected after
+          6&nbsp;hours without a slot.
         </p>
         <table>
           <tr><th>Request</th><th>What it does</th></tr>
           <tr><td><span class="badge mono">POST /v1/render/jobs</span></td><td><span class="badge mono">{"spec": {...}, "patch": "&lt;optional git diff&gt;"}</span> &#8594; <span class="badge mono">202 {"id", "state": "queued"}</span>; 429 when the queue is full</td></tr>
-          <tr><td><span class="badge mono">GET /v1/render/jobs/{id}</span></td><td>Status JSON (queued, accepted, preparing, running, packaging, done, failed, cancelled, rejected)</td></tr>
+          <tr><td><span class="badge mono">GET /v1/render/jobs/{id}</span></td><td>Status JSON (queued, accepted, waiting, preparing, running, packaging, done, failed, cancelled, rejected)</td></tr>
           <tr><td><span class="badge mono">GET /v1/render/jobs/{id}/log?offset=N</span></td><td>Up to 1&nbsp;MiB of the log from byte N; the next offset is in <span class="badge mono">X-Log-Next-Offset</span></td></tr>
           <tr><td><span class="badge mono">POST /v1/render/jobs/{id}/cancel</span></td><td>Cancel a queued or running job (409 once it has ended)</td></tr>
           <tr><td><span class="badge mono">GET /v1/render/jobs/{id}/result</span></td><td>The result tar (contents of <span class="badge mono">out/</span>) once the job is done or failed</td></tr>

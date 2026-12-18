@@ -182,10 +182,13 @@ Then a model start that would not fit while a job runs gets `503 m5_memory_busy`
 - **Window holds.** `window_hold(ttl, allow_running)` (root and `gille-gateway`, at most 16 active): with
   `allow_running=false` it is refused while any job or lease is active; with `true` (used by
   `m5-host-guard lift`) running jobs continue but nothing new starts.
-- **krutrok (PR 3).** The root dispatcher takes a slot lease per render
-  (`lease_enqueue` → poll `lease_status` → run its steps in `m5jobs-krrender.slice` →
-  `lease_release`). The lease is bound to the dispatcher's InvocationID and is only dropped when
-  the dispatcher is gone **and** its slice is empty.
+- **krutrok (PR 3b, `deploy/krutrok-render/dispatch.sh`).** The root dispatcher takes a slot
+  lease per render (`m5-job lease-enqueue krrender --mem <MEMORY_MAX+4>` → poll `lease-status`
+  every 5 s, at most `LEASE_WAIT` → run its units in `m5jobs-krrender.slice` → `lease-release`,
+  stopping leftover units first when the daemon answers `slice_still_populated`). The lease is
+  bound to the dispatcher's InvocationID and is only dropped when the dispatcher is gone **and**
+  its slice is empty; a second `lease-enqueue` from the same run replaces an idle leftover. The
+  render runner's installer refuses to run without the queue (docs/krutrok-on-m5.md).
 - **Observer.** `m5-observe` treats a process below `m5jobs.slice` as supervised only when the
   ledger lists its exact unit (or an active lease for its slice); anything else there alerts.
 
