@@ -190,7 +190,9 @@ export async function rotateOwnerKey({
     const aborted = await abort();
     throw fail(
       aborted ? `${code}_aborted` : `${code}_abort_unknown`,
-      `${message} ${aborted ? "The staged plan was aborted; the prior credential remains active." : `Abort could not be confirmed; run \`keys abort --plan ${staged.plan}\` on the M5.`}`,
+      `${message} ${aborted
+        ? "The staged plan was aborted; the prior credential remains active."
+        : `Abort could not be confirmed. The plan was not committed, so the prior credential (in Keychain) stays active; run \`keys rotations\` and \`keys abort --plan ${staged.plan}\` on the M5.`}`,
     );
   };
   if (!staged.token || !staged.replacementAlias) {
@@ -217,29 +219,37 @@ export async function rotateOwnerKey({
   step("preflight passed");
 
   // 4. Keychain update through the prompt (stdin only), then the canonical m5-auth checks.
+  // Restoration counts only when a read-back shows the prior value in Keychain.
   const restorePrevious = async () => {
     try {
       await storeKeychainCredential(run, OWNER_KEYCHAIN_ACCOUNT, previous, { update: true });
-      return true;
+      return (await readKeychainToken(run, OWNER_KEYCHAIN_ACCOUNT)) === previous;
     } catch {
       return false;
     }
   };
+  // After Keychain may have changed: abort only once the prior value is confirmed back in
+  // Keychain. Otherwise leave the plan staged so the replacement (possibly the only Keychain
+  // value) stays valid, and report it for recovery.
+  const restoreThenAbort = async (code, message) => {
+    if (await restorePrevious()) {
+      await abortAndThrow(code, `${message} The prior credential was restored to Keychain.`);
+    }
+    throw fail(
+      `${code}_restore_failed`,
+      `${message} Restoring the prior Keychain value could not be confirmed, so plan ${staged.plan} was left staged and both credentials stay active. Check which value Keychain holds (m5-auth --check), then commit or abort the plan on the M5.`,
+    );
+  };
   try {
     await storeKeychainCredential(run, OWNER_KEYCHAIN_ACCOUNT, replacement, { update: true });
   } catch {
-    const restored = await restorePrevious();
-    await abortAndThrow("keychain_store_failed", restored ? "Keychain update failed; the prior credential is in Keychain." : "Keychain update failed and the prior Keychain value could not be confirmed; use the recovery runbook.");
+    await restoreThenAbort("keychain_store_failed", "Keychain update failed.");
   }
   step("keychain updated");
   for (const tailnet of [false, true]) {
     const code = await runAuthCheck(run, authHelper, publicGatewayUrl, tailnet);
     if (code !== 0) {
-      const restored = await restorePrevious();
-      await abortAndThrow(
-        "m5_auth_check_failed",
-        `m5-auth --check${tailnet ? " --tailnet" : ""} returned ${code}. ${restored ? "The prior credential was restored to Keychain." : "Restoring the prior Keychain value failed; use the recovery runbook."}`,
-      );
+      await restoreThenAbort("m5_auth_check_failed", `m5-auth --check${tailnet ? " --tailnet" : ""} returned ${code}.`);
     }
   }
   summary.m5_auth_check = { public: 0, tailnet: 0 };
@@ -272,8 +282,7 @@ export async function rotateOwnerKey({
     if (planStatus === "committed") {
       step("committed", "confirmed from the keystore's plan state after ambiguous commit output");
     } else if (planStatus === "staged") {
-      const restored = await restorePrevious();
-      await abortAndThrow("commit_failed", `Commit did not complete; the plan is still staged. ${restored ? "The prior credential was restored to Keychain." : "Restoring the prior Keychain value failed; use the recovery runbook."}`);
+      await restoreThenAbort("commit_failed", "Commit did not complete; the plan is still staged.");
     } else {
       // Unknown outcome: the replacement is valid whether or not the plan committed (a staged
       // replacement stays active), so Keychain keeps it and nothing is aborted blindly.

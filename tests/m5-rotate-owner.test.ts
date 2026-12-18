@@ -255,6 +255,38 @@ describe("m5 rotate-owner overlap ceremony (INFER-602)", () => {
     expect(h.state.keychain).toBe(OLD);
   });
 
+  it("leaves the plan staged instead of aborting when the Keychain restore cannot be confirmed", async () => {
+    const h = harness({
+      authCheck: (args) => (args.includes("--tailnet") ? 3 : 0),
+      storeFails: (token) => token === OLD,
+    });
+    const error = await rotate(h).catch((e) => e);
+    expect(error).toMatchObject({ code: "m5_auth_check_failed_restore_failed" });
+    expect(error.message).toContain(PLAN);
+    expect(h.state.aborted).toBe(false);
+    expect(h.state.keychain).toBe(NEW);
+  });
+
+  it("does not abort a still-staged plan after a failed commit when the restore fails", async () => {
+    const h = harness({
+      remote: { commit: () => ({ code: 1, stdout: "", stderr: "rolled back" }) },
+      storeFails: (token) => token === OLD,
+    });
+    await expect(rotate(h)).rejects.toMatchObject({ code: "commit_failed_restore_failed" });
+    expect(h.state.aborted).toBe(false);
+  });
+
+  it("reports an unconfirmed abort before Keychain changes as uncommitted with the prior key still in Keychain", async () => {
+    const h = harness({
+      accepted: (_url, token) => (token === OLD ? 200 : 401),
+      remote: { abort: () => ({ code: 255, stdout: "", stderr: "connection closed" }) },
+    });
+    const error = await rotate(h).catch((e) => e);
+    expect(error).toMatchObject({ code: "replacement_probe_failed_abort_unknown" });
+    expect(error.message).toMatch(/prior credential \(in Keychain\) stays active/);
+    expect(h.state.keychain).toBe(OLD);
+  });
+
   it("parses plan status from the sanitized rotations table", () => {
     const table = "PLAN                  LOGICAL            REPLACEMENT          STATUS     PREFLIGHT\n" +
       "rot_aaaaaaaaaaaaaaaa  gateway-owner      gateway-owner-r4     committed  2026-12-20T10:01:00Z\n" +
