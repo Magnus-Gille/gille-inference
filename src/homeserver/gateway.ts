@@ -125,6 +125,7 @@ import { parseMultipart } from "./multipart.js";
 import { AudioUploadAdmission } from "./audio-upload-admission.js";
 import { parseImageRequest, isImageRequestError, IMAGE_MODEL_IDS } from "./image-request.js";
 import { autoExcludedModels, grantOnlyDenied, readAttestation, readRootOwnedFile } from "./grant-only-models.js";
+import { evalCpuBaseUrl, evalCpuIdentityHeaders, evalCpuMemoryRefusal } from "./eval-cpu-lane.js";
 import { isSystemOneDecisionModel, parseSystemOneBody, SystemOneRequestError, SystemOneResponseError, systemOneTokenReservation,
   SYSTEMONE_MAX_BODY_BYTES,
   validateSystemOneResponse, type SystemOneRequest } from "./systemone-request.js";
@@ -1686,6 +1687,28 @@ function traceErrorClassForOutcome(outcome: string, errorClass: string | null): 
 /** A metered result that charges nothing (errored / non-2xx upstream). */
 const ZERO_RESULT: MeteredResult = { totalTokens: 0, promptTokens: null, completionTokens: null, canonicalModel: null, ttftMs: null };
 
+/**
+ * INFER-597: the CPU eval lane's own admission controller, one per main controller. It has its own
+ * slots (the lane never takes the serial GPU slot) and follows the main controller's maintenance
+ * fence, so an exclusive window or guest maintenance closes it too.
+ */
+const evalLaneControllers = new WeakMap<AdmissionController, AdmissionController>();
+function evalLaneController(controller: AdmissionController, cfg: HomeserverConfig): AdmissionController {
+  let lane = evalLaneControllers.get(controller);
+  if (lane === undefined) {
+    lane = new AdmissionController({
+      maxInflight: cfg.evalCpuMaxInflight ?? 4,
+      // Owners wait briefly for a CPU slot; guests get 503 at the cap, as on the main lane.
+      ownerQueueMaxMs: Math.min(cfg.ownerQueueMaxMs, 30_000),
+      retryAfterAtCapSeconds: cfg.busyRetryAfterSeconds,
+      maintenanceRetryAfterSeconds: cfg.maintenanceRetryAfterSeconds,
+      maintenanceSource: controller,
+    });
+    evalLaneControllers.set(controller, lane);
+  }
+  return lane;
+}
+
 function systemOneGranted(principal: PrincipalContext, modelId: string): boolean {
   return principal.systemOneModelAllowList.includes(modelId) ||
     principal.modelAllowList.includes(modelId) ||
@@ -1871,8 +1894,26 @@ async function handleSystemOneProxy(
     sendError(res, makeError("model_not_found", { param: "model" }));
     return modelNotFoundResult();
   }
-  const { rejection: memoryRejection, lease: startLease } =
-    await admitHostMemoryWithLease(cfg.hostMemoryAdmission, req.model, memoryDeps, req.model);
+  // INFER-597: a CPU eval-lane model has its own sidecar. It never starts a GPU model, so it takes
+  // no start lease and no eviction credit; a free-memory floor refuses it on a full host instead.
+  const evalBaseUrl = evalCpuBaseUrl(cfg.evalCpuModels ?? [], req.model);
+  if (evalBaseUrl !== null) {
+    const read = await (memoryDeps.readMemory ?? readHostMemory)().catch(() => null);
+    if (evalCpuMemoryRefusal(read?.ok === true ? read.memory : null, cfg.evalCpuMinAvailableBytes)) {
+      lctx.status = 503;
+      lctx.outcome = "memory_refused";
+      lctx.errorClass = "m5_memory_busy";
+      lctx.retryAfterS = cfg.busyRetryAfterSeconds;
+      sendError(res, makeError("m5_memory_busy", {
+        message: "The M5 has too little free memory for the CPU eval lane right now; retry later.",
+        retryAfterSeconds: cfg.busyRetryAfterSeconds,
+      }));
+      return { ...ZERO_RESULT, traceOutcome: "memory_refused", traceErrorClass: "m5_memory_busy" };
+    }
+  }
+  const { rejection: memoryRejection, lease: startLease } = evalBaseUrl !== null
+    ? { rejection: null, lease: null }
+    : await admitHostMemoryWithLease(cfg.hostMemoryAdmission, req.model, memoryDeps, req.model);
   // A caller that left during the observation is not dispatched (the close listener below is
   // registered after this wait and a missed 'close' is not replayed).
   if (hostMemoryAdmissionActive(cfg.hostMemoryAdmission) && res.destroyed && !res.writableEnded) {
@@ -1905,7 +1946,7 @@ async function handleSystemOneProxy(
   });
   try {
     // INFER-352: the backend's HTTP answer ends this request's start lease; a failed call keeps it.
-    const upstream = await dispatchHoldingLease(startLease, () => fetch(`${cfg.lmStudioBaseUrl}/systemone`, {
+    const upstream = await dispatchHoldingLease(startLease, () => fetch(`${evalBaseUrl ?? cfg.lmStudioBaseUrl}/systemone`, {
       method: "POST",
       headers: { "content-type": "application/json", ...currentTraceHeaders() },
       body: JSON.stringify(req.body),
@@ -1931,6 +1972,12 @@ async function handleSystemOneProxy(
     const payload = await upstream.json() as unknown;
     const inputTokens = validateSystemOneResponse(payload, req);
     const billableTokens = systemOneBillableTokens(payload, req, inputTokens);
+    if (evalBaseUrl !== null) {
+      // INFER-597: name the build that answered, from the root-owned attestation only.
+      const attestation = readAttestation(cfg.modelAttestationDir ?? "", req.model, Date.now,
+        (dir, file) => readRootOwnedFile(dir, file, cfg.modelAttestationOwnerUid ?? 0));
+      for (const [name, value] of Object.entries(evalCpuIdentityHeaders(req.model, attestation))) res.setHeader(name, value);
+    }
     sendJson(res, 200, payload);
     lctx.status = 200;
     lctx.outcome = "ok";
@@ -6047,7 +6094,9 @@ export async function handleRequest(
           backoff: { scope: "key_model", retry_after_seconds: backoff.retry_after_seconds, unavailable_until: backoff.unavailable_until } }));
         return;
       }
-      await admitAndMeterLogged(res, controller, principal, parsed.model, estimatedTokens, lctx,
+      const laneController = evalCpuBaseUrl(cfg.evalCpuModels ?? [], parsed.model) !== null
+        ? evalLaneController(controller, cfg) : controller;
+      await admitAndMeterLogged(res, laneController, principal, parsed.model, estimatedTokens, lctx,
         () => handleSystemOneProxy(parsed, res, cfg, lctx, hostMemoryDeps), "systemone");
       if (lctx.outcome === "upstream_unavailable") failureBackoff?.recordFailure(parsed.model, "upstream_unavailable");
       else if (lctx.outcome === "upstream_timeout") failureBackoff?.recordFailure(parsed.model, "upstream_timeout");
@@ -6574,6 +6623,15 @@ export async function handleRequest(
           ...(attestation === null ? {} : { attestation }),
         };
       });
+      // INFER-597: CPU eval-lane models are not in llama-swap's roster. List each one only to a key
+      // granted it, with its root-owned attestation (file name, hashes, runtime commit; no path).
+      for (const evalModel of cfg.evalCpuModels ?? []) {
+        if (data.some((entry) => entry["id"] === evalModel.id) || !modelVisibleInDiscovery(evalModel.id, cfg, principal)) continue;
+        const attestation = readAttestation(cfg.modelAttestationDir ?? "", evalModel.id, Date.now,
+          (dir, file) => readRootOwnedFile(dir, file, cfg.modelAttestationOwnerUid ?? 0));
+        data.push({ id: evalModel.id, object: "model", created: 0, owned_by: "home-gateway-systemone",
+          lane: "eval-cpu", ...(attestation === null ? {} : { attestation }) });
+      }
       const embeddingModalities = embeddingGranted(principal, EMBEDDING_MODEL_ID)
         ? await embeddingSidecarInputModalities(cfg) : null;
       if (embeddingModalities !== null) {

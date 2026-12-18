@@ -176,6 +176,11 @@ export class AdmissionController {
   /** A single preemptible, lowest-priority measurement lease (never a caller request). */
   private background: { abort: () => void; drained: Promise<void>; release: () => void } | null = null;
   private now: () => number;
+  /**
+   * INFER-597: a lane controller (the CPU eval lane) has its own slots but no fence of its own:
+   * it obeys the main controller's maintenance state, so an exclusive window closes every lane.
+   */
+  private readonly maintenanceSource: AdmissionController | null;
 
   constructor(cfg: {
     maxInflight: number;
@@ -186,7 +191,10 @@ export class AdmissionController {
     startupExclusiveUntilMs?: number;
     /** Injectable clock (tests). Defaults to Date.now. */
     now?: () => number;
+    /** Follow this controller's maintenance fence instead of keeping one (INFER-597). */
+    maintenanceSource?: AdmissionController;
   }) {
+    this.maintenanceSource = cfg.maintenanceSource ?? null;
     this.maxInflight = cfg.maxInflight;
     this.ownerQueueMaxMs = cfg.ownerQueueMaxMs;
     this.retryAfterAtCapSeconds = cfg.retryAfterAtCapSeconds;
@@ -206,6 +214,7 @@ export class AdmissionController {
   }
 
   private effectiveMaintenanceMode(): boolean {
+    if (this.maintenanceSource !== null) return this.maintenanceSource.maintenanceScopeNow() !== "off";
     if (this.startupExclusiveActive()) return true;
     if (!this.maintenanceMode) return false;
     if (this.maintenanceExpiresAtMs !== null && this.now() > this.maintenanceExpiresAtMs) {
@@ -214,7 +223,13 @@ export class AdmissionController {
     return true;
   }
 
+  /** The fence in force now: "off", guest-only, or exclusive (every lane). */
+  maintenanceScopeNow(): MaintenanceScope | "off" {
+    return this.effectiveMaintenanceScope();
+  }
+
   private effectiveMaintenanceScope(): MaintenanceScope | "off" {
+    if (this.maintenanceSource !== null) return this.maintenanceSource.maintenanceScopeNow();
     if (this.startupExclusiveActive()) return "exclusive";
     return this.effectiveMaintenanceMode() ? this.maintenanceScope : "off";
   }

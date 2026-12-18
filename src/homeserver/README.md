@@ -1477,6 +1477,9 @@ HOMESERVER_SERVED_MODEL_IDENTITY=shadow       # off | shadow (default) | enforce
 HOMESERVER_HOST_SNAPSHOT_DIR=/var/lib/m5-observe   # INFER-594: where host_snapshot reads the observer's snapshot (docs/m5-observe.md)
 HOMESERVER_HOST_SNAPSHOT_OAUTH_GRANTS=          # INFER-594: comma-separated OAuth grant ids (`oauth list`) that may call host_snapshot; empty = owner agent/admin keys only
 HOMESERVER_SYSTEMONE_MODELS=                  # comma-separated enabled decision-model IDs; empty disables /v1/systemone, but known Clef remains excluded from chat/delegation. Stage before roster entry; issue explicit guest grants only after live checks.
+HOMESERVER_EVAL_CPU_MODELS=                   # INFER-597: id=http://127.0.0.1:<port>/v1,... CPU eval-lane decision models served by their own gille-eval-cpu@<id> sidecar (not llama-swap); explicit grant only; never take the GPU slot. Must not repeat an HOMESERVER_SYSTEMONE_MODELS id.
+HOMESERVER_EVAL_CPU_MAX_INFLIGHT=4            # INFER-597: concurrent CPU eval-lane requests in total (1-16)
+HOMESERVER_EVAL_CPU_MIN_AVAILABLE_GIB=8       # INFER-597: refuse eval-lane calls with 503 m5_memory_busy below this usable MemAvailable
 HOMESERVER_GRANT_ONLY_MODELS=                 # INFER-574: comma-separated chat model IDs that only keys naming them in their own allow-list can list, auto-select, delegate to or call (others get 403 model_not_allowed). Set BEFORE the roster entry goes live.
 HOMESERVER_MODEL_ATTESTATION_DIR=/etc/gille-inference/attestations  # INFER-574/607: root-owned <model>.json written by `npm run op -- roster`; GET /v1/models adds `attestation` {gguf_file, gguf_sha256, runtime_commit, spec_sha256, attested_at} to grant-only entries (no paths). "" disables.
 HOMESERVER_EMBEDDING_MODELS=                  # comma-separated enabled embedding IDs; empty disables /v1/embeddings. Known embedding IDs stay excluded from chat/delegation even while disabled.
@@ -1577,6 +1580,32 @@ with `cage-transport-unavailable`. An exact idempotent retry may still recover i
 Guests and inference keys receive no release metadata. Gateway source SHA is embedded by
 `git archive`; development checkouts report unknown. Version compatibility does
 not establish inference readiness. See [gateway release advertisement](../../docs/gateway-api-contract.md#gateway-release-advertisement).
+
+### CPU eval lane (INFER-597)
+
+Small System One decision models that other projects evaluate in bulk run on the CPU in their own
+loopback sidecar, one `gille-eval-cpu@<id>.service` per model (`-ngl 0`, no GPU devices,
+`MemoryMax=6G`, `Nice=10`, `CPUWeight=20`), not in llama-swap. First users: drone-lab's
+`josev-2b` (Josev-2B Q8_0) and `laya` (Laya Q8_0). Install and remove with
+[`deploy/eval-cpu/`](../../deploy/eval-cpu/README.md); then list them in
+`HOMESERVER_EVAL_CPU_MODELS` and redeploy.
+
+- `POST /v1/systemone` with such an id goes to its sidecar. It needs an explicit grant (System One
+  grant or the key's allow-list); open guest keys and owner keys with an empty allow-list behave as
+  for any decision model. Credits, quotas and the request log are the same as for GPU decision
+  models.
+- The lane never takes the serial GPU admission slot and never starts or evicts a GPU model. It has
+  its own slots (`HOMESERVER_EVAL_CPU_MAX_INFLIGHT`, default 4; a key's own `max_parallel` still
+  applies) and obeys the main maintenance fence: guest maintenance closes it for guests and an
+  exclusive window closes it for everyone.
+- Below `HOMESERVER_EVAL_CPU_MIN_AVAILABLE_GIB` (default 8) of usable free memory, or when memory
+  cannot be read, a call gets `503 m5_memory_busy` with `Retry-After` and reaches no sidecar.
+- A successful response carries `x-gille-model: <id>` and, when the root-owned attestation written
+  by `install.sh add` is valid, `x-gille-model-sha256` (GGUF) and `x-gille-runtime-commit`.
+  `GET /v1/models` lists the model only to keys granted it, with `lane: "eval-cpu"` and the same
+  `attestation` object as grant-only models.
+- Decision models return probabilities, not sampled text, so there are no sampling parameters to
+  pin; the same request against the same attested build gives the same answer.
 
 ### Grant-only models and attestations (INFER-574)
 

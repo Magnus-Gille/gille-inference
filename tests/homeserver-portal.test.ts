@@ -848,7 +848,16 @@ describe("portal page content", () => {
     expect(chatTable).toContain("qwen3-30b-instruct");
     expect(decisionTable).toContain("<th>Use</th><th>API</th><th>Access</th>");
     expect(decisionTable).not.toContain("qwen3-30b-instruct");
-    expect(decisionRows.match(/<tr>/g)).toHaveLength(3);
+    expect(decisionRows.match(/<tr>/g)).toHaveLength(5);
+    // INFER-597: the CPU eval-lane models are project-grant only and say which lane serves them.
+    for (const [model, name] of [["josev-2b", "Josev 2B"], ["laya", "Laya"]]) {
+      const row = decisionRows.split("<tr>").find((fragment) => fragment.includes(model)) ?? "";
+      expect(row).toContain('<th scope="row"><strong>' + name + '</strong>');
+      expect(row).toContain("CPU eval lane");
+      expect(row.match(/<td>/g)).toHaveLength(3);
+      expect(row).toContain("POST<br><span class=\"mono api-path\">/v1/systemone</span>");
+      expect(row).toContain("Project eval grant only<br>Ordinary credits");
+    }
     for (const [model, name, provider] of [
       ["clef-flash", "Clef Flash", "Cloudflare"],
       ["bespoke-nimble-9b", "Bespoke Nimble", "Bespoke"],
