@@ -247,6 +247,7 @@ export async function rotateOwnerKey({
   log("updating the owner Keychain item now; if macOS asks, allow access (up to 3 minutes)");
   try {
     await storeKeychainCredential(run, OWNER_KEYCHAIN_ACCOUNT, replacement, { update: true, timeoutMs: KEYCHAIN_PROMPT_TIMEOUT_MS });
+    if ((await readKeychainToken(run, OWNER_KEYCHAIN_ACCOUNT)) !== replacement) throw new Error("read-back mismatch");
   } catch {
     await restoreThenAbort("keychain_store_failed", "Keychain update failed.");
   }
