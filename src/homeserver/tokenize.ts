@@ -102,7 +102,7 @@ export async function runTokenize(args: Record<string, unknown>, ctx: TokenizeCo
   let timer: NodeJS.Timeout | undefined;
   try {
     release = await ctx.controller.acquire({ lane: principal.tier, requestedModel: model, keyMaxParallel: principal.maxParallel,
-      keyInflight: ctx.inflight.current(principal.alias), keyId: principal.alias });
+      keyInflight: ctx.inflight.current(principal.alias), keyId: principal.alias, route: "tokenize" });
     ctx.inflight.inc(principal.alias); counted = true;
     const admission = await admitHostMemoryWithLease(cfg.hostMemoryAdmission, model, ctx.hostMemoryAdmission ?? { getRunning: getRunningSnapshot });
     const memory = admission.rejection;

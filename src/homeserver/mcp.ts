@@ -1174,6 +1174,7 @@ export async function runChatCompletion(
       keyMaxParallel: principal.maxParallel,
       keyInflight: inflight.current(principal.alias),
       keyId: principal.alias,
+      route: "ask",
     }, args.abortSignal);
   } catch (err) {
     if (err instanceof AdmissionCancelled) {

@@ -141,6 +141,7 @@ import {
   submitImageJob,
   getImageJob,
   cancelImageJob,
+  listActiveImageJobs,
   type ImageJobSubmission,
 } from "./image-jobs.js";
 import {
@@ -1507,6 +1508,7 @@ async function admitAndMeterLogged(
           keyMaxParallel: principal.maxParallel,
           keyInflight: keyInflight.get(principal.alias) ?? 0,
           keyId: principal.alias,
+          route: surface,
         }, admissionGone.signal),
       );
       // A grant and disconnect can meet before this continuation runs. Release that grant
@@ -3562,6 +3564,7 @@ async function handleAudioTranscription(
     lctx.retryAfterS = cfg.busyRetryAfterSeconds;
     lctx.admission = "busy";
     recordAdmissionRejection(principal.tier);
+    controller.recordRejection("lane_busy");
     sendError(res, makeError("server_busy", { retryAfterSeconds: cfg.busyRetryAfterSeconds }));
     return;
   }
@@ -3784,6 +3787,7 @@ async function handleAudioTranscriptionAdmitted(
       keyMaxParallel: principal.maxParallel,
       keyInflight: keyInflight.get(principal.alias) ?? 0,
       keyId: principal.alias,
+      route: "audio",
     });
     const waited = Date.now() - admitStart;
     lctx.queueWaitMs = waited > 5 ? waited : null;
@@ -4038,6 +4042,7 @@ async function handleImageGeneration(
     lctx.retryAfterS = retryAfterSeconds;
     lctx.admission = "busy";
     recordAdmissionRejection(principal.tier);
+    controller.recordRejection("maintenance");
     sendError(res, makeError("server_busy", { retryAfterSeconds }));
     return;
   }
@@ -4144,6 +4149,7 @@ async function handleImageGeneration(
       keyMaxParallel: principal.maxParallel,
       keyInflight: keyInflight.get(principal.alias) ?? 0,
       keyId: principal.alias,
+      route: "image",
     });
     const waited = Date.now() - admitStart;
     lctx.queueWaitMs = waited > 5 ? waited : null;
@@ -4305,7 +4311,7 @@ async function handleAdminLoad(req: IncomingMessage, res: ServerResponse,
     // Model loading is unmetered admin work, but it shares inference slots and maintenance
     // exclusion. Check memory only after the slot is held, immediately before backend start.
     release = await controller.acquire({ lane: principal.tier as Lane,
-      requestedModel: body.modelKey, keyId: principal.alias,
+      requestedModel: body.modelKey, keyId: principal.alias, route: "admin_load",
       keyMaxParallel: principal.maxParallel, keyInflight: keyInflight.get(principal.alias) ?? 0 });
     lctx.admission = "admitted";
     incInflight(principal.alias);
@@ -5104,6 +5110,42 @@ async function handleRenderRoute(
     const cls = ({ 400: "invalid_request_error", 404: "not_found", 409: "conflict", 413: "payload_too_large", 429: "rate_limited", 503: "service_unavailable" } as const)[err.status];
     refuse(err.status, cls, err.message);
   }
+}
+
+/**
+ * INFER-638: content-blind view of queued/running async jobs for `GET /admin/admission`. A store
+ * that is switched off reports so; stores that cannot be listed cheaply are named under
+ * `notCovered`. Their GPU work still shows in the admission slots while it runs.
+ */
+function adminAsyncJobs(cfg: HomeserverConfig, askJobStore: AskJobStoreHandle | undefined): {
+  ask: { enabled: boolean; jobs: Array<{ id: string; state: string; tasks: number; done: number; failed: number; queuePosition: number | null; createdAt: string; startedAt: string | null }> };
+  image: { enabled: boolean; jobs: ReturnType<typeof listActiveImageJobs> };
+  notCovered: Array<{ store: string; reason: string }>;
+} {
+  const askEnabled = cfg.askJobs === "on" && askJobStore !== undefined;
+  const imageEnabled = cfg.imageUrl !== "";
+  return {
+    ask: {
+      enabled: askEnabled,
+      jobs: askEnabled
+        ? askJobStore.activeAcrossOwners().map((job) => ({
+            id: job.job_id,
+            state: job.state,
+            tasks: job.task_count,
+            done: job.done,
+            failed: job.failed,
+            queuePosition: job.queue_position,
+            createdAt: job.created_at,
+            startedAt: job.started_at,
+          }))
+        : [],
+    },
+    image: { enabled: imageEnabled, jobs: imageEnabled ? listActiveImageJobs() : [] },
+    notCovered: [
+      { store: "code_loop", reason: "durable per-run files on disk; each turn appears in slots as route chat" },
+      { store: "render", reason: "owned by the separate krutrok render runner; not a gateway GPU slot" },
+    ],
+  };
 }
 
 export async function handleRequest(
@@ -6182,6 +6224,7 @@ export async function handleRequest(
         lctx.errorClass = "server_busy";
         lctx.retryAfterS = cfg.busyRetryAfterSeconds;
         lctx.admission = "busy";
+        controller.recordRejection("lane_busy");
         sendError(res, makeError("server_busy", { retryAfterSeconds: cfg.busyRetryAfterSeconds }));
         return;
       }
@@ -7333,6 +7376,19 @@ export async function handleRequest(
       lctx.admission = "n/a";
       return;
     }
+    // INFER-638: who holds the GPU slots, who waits, recent server_busy reasons and active async
+    // jobs. Read-only and content-blind: aliases, model ids, route labels, states and timings only.
+    if (path === "/admin/admission" && method === "GET") {
+      if (!requireAdmin()) return;
+      sendJson(res, 200, {
+        ...controller.occupancy(),
+        asyncJobs: adminAsyncJobs(cfg, askJobStore),
+      });
+      lctx.status = 200;
+      lctx.outcome = "ok";
+      lctx.admission = "n/a";
+      return;
+    }
     if (path === "/admin/maintenance" && method === "POST") {
       if (!requireAdmin()) return;
       if (maintenanceWindow?.isBusy() === true) {
@@ -7478,6 +7534,8 @@ export async function handleRequest(
     throw err;
   } finally {
     lctx.totalMs = Date.now() - startMs;
+    // INFER-638: every host-memory refusal ends here with this outcome, whichever handler made it.
+    if (lctx.outcome === "memory_refused") controller.recordRejection("memory_admission");
     if (traceHandle?.enabled) {
       const traceOutcome = traceOutcomeOverride ?? lctx.outcome;
       const traceErrorClass = traceErrorClassOverride ?? lctx.errorClass;

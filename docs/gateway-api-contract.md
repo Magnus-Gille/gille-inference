@@ -343,6 +343,7 @@ logging, authorization, quota, admission and billing apply. See [reliability dia
 | POST | `/v1/systemone` | owner key or guest key explicitly granted the model | Typed decision API for explicitly enabled llama-swap models. Credits, quota, GPU queue, and host-memory admission match chat; an empty guest model allow-list does not grant decision models. 256 KiB UTF-8 JSON body limit (262,144 bytes including state, questions and formatting), text/JSON-object state, 1–16 schema-valid `noul`/`choice`/`score` questions, no images or streaming. Nimble checks every complete prompt against its input bound before scoring. The default bound is 8,192 tokens: one shared reservation for Clef and one per question for Nimble/Decider; Nimble alone accepts optional `input_token_limit` from 1–8,192. Successful native usage is billed according to the adapter contract; failures bill zero. See [customer contract](systemone-customer-access.md). |
 | POST | `/v1/embeddings` | owner or guest key with exact model access | OpenAI-shaped vectors for enabled `embeddinggemma-2`. Text: one string or 1–16 strings, 32 KiB body cap. With `HOMESERVER_EMBEDDING_MEDIA_ENABLED=true` and verified projector: bounded wrapped text/image/audio/video inputs, 8 MiB body cap (details below). Optional `dimensions` 128/256/512/768, `encoding_format:"float"` or `"base64"`, and `user`. Uses ordinary admission, quota and credits; bills successful upstream `usage.prompt_tokens`, failures zero. An owner with an empty ordinary allow-list has access by default; an owner with a restricted list needs the exact model ID or explicit embedding grant. An empty ordinary guest model list does not grant embedding access. No streaming, chat or MCP `ask`. |
 | POST | `/delegate` | owner-admin | Ledger-gated one-shot delegation (record; verify only if a verifier is configured) |
+| GET | `/admin/admission` | admin scope | Read-only, content-blind admission view (INFER-638): who holds the GPU slots, the owner queue, recent busy refusals by reason, and active async jobs. See below. |
 | POST | `/admin/models/load` | admin scope | Load a model (modelKey **syntax** validated) |
 | POST | `/admin/models/unload` | admin scope | Unload one/all models |
 | POST | `/admin/models/download` | admin scope | Download a model (fire-and-forget; modelKey **syntax** validated) |
@@ -1048,6 +1049,55 @@ explicitly ineligible for joined learning-task evidence.
 
 `costTrace.verifiedSavings*` is zero unless the local verifier returns `pass`; see
 `docs/delegation-cost-accounting.md` for the accounting rules and env knobs.
+
+### GET `/admin/admission` (admin scope only, INFER-638)
+
+Answers "why is the gateway busy?" without exposing content. Admin scope only; every other key gets
+the same `403 route_not_allowed` as `/admin/maintenance`. No inference, backend call, model load,
+maintenance change or other mutation.
+
+```ts
+interface AdmissionView {
+  observedAt: string;               // ISO 8601
+  coverage: "gateway_admitted_only"; // direct backend/loopback traffic is NOT represented
+  maxInflight: number;
+  inflight: number;
+  maintenance: "off" | "guest" | "exclusive";
+  slots: Array<{
+    id: number;                     // opaque, process-local
+    kind: "request" | "background"; // background = preemptible measurement lease
+    lane: "owner" | "guest" | null;
+    key: string | null;             // key alias (never the key or its hash)
+    model: string | null;
+    route: string | null;           // chat | systemone | embedding | ask | tokenize | audio | image | admin_load | background
+    admittedAt: string;
+    ageMs: number;
+    queued: boolean;                // waited in the owner queue before admission
+  }>;
+  queued: Array<{
+    id: number; position: number; lane: "owner" | "guest"; key: string | null;
+    model: string | null; route: string | null; enqueuedAt: string; waitMs: number;
+    keyCapped: boolean;             // held back by its own key's parallel cap, not a global slot
+  }>;
+  rejections: {
+    windowSeconds: 300;             // rolling window, 10 s buckets
+    total: number;
+    byReason: Record<"maintenance" | "key_parallel_cap" | "at_capacity" | "owner_queue_timeout" | "memory_admission" | "lane_busy", number>;
+  };
+  asyncJobs: {
+    ask: { enabled: boolean; jobs: Array<{ id: string; state: "queued" | "running"; tasks: number; done: number; failed: number; queuePosition: number | null; createdAt: string; startedAt: string | null }> };
+    image: { enabled: boolean; jobs: Array<{ id: string; key: string | null; model: string; state: string; n: number; createdAt: string }> };
+    notCovered: Array<{ store: string; reason: string }>; // currently code_loop and render
+  };
+}
+```
+
+Reason classes: `maintenance` (fence engaged), `key_parallel_cap` (the key's `max_parallel`),
+`at_capacity` (guest with every slot taken), `owner_queue_timeout` (owner waited the full queue
+bound), `memory_admission` (host-memory admission refused a model start; answered as
+`m5_memory_busy`), `lane_busy` (single-flight audio-upload or embedding lane occupied). Ask jobs
+omit their owner because the owner binding is a credential hash; each running task appears in
+`slots` under its key alias with route `ask`. Code-loop turns appear as `chat` slots.
 
 ### POST `/admin/models/{load,unload,download}` (admin scope only)
 

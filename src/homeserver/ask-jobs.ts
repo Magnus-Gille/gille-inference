@@ -246,6 +246,19 @@ export class AskJobStore<R> {
       .map((job) => this.summarize(job));
   }
 
+  /**
+   * INFER-638: queued and running jobs across every owner, for the admin occupancy view. The owner
+   * binding is a credential hash, so it is deliberately left out; the job's tasks show up under
+   * their key alias in the admission slots while they run.
+   */
+  activeAcrossOwners(): AskJobSummary[] {
+    this.sweep();
+    return [...this.jobs.values()]
+      .filter((job) => job.state === "queued" || job.state === "running")
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map((job) => this.summarize(job));
+  }
+
   /** Finished entries from `offset`, in index order, up to `limit` or the first unfinished task. */
   results(owner: string, id: unknown, offset: number, limit: number):
     { summary: AskJobSummary; results: R[]; nextOffset: number | null } | null {

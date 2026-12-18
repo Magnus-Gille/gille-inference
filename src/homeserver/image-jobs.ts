@@ -213,6 +213,28 @@ function readRow(id: string): ImageJobDbRow | undefined {
   return db().prepare(`SELECT * FROM image_jobs WHERE id = ?`).get(id) as ImageJobDbRow | undefined;
 }
 
+/** INFER-638: queued/running image jobs across every key, content-blind (alias, model, status, timing). */
+export function listActiveImageJobs(): Array<{
+  id: string;
+  key: string | null;
+  model: string;
+  state: string;
+  n: number;
+  createdAt: string;
+}> {
+  const rows = db()
+    .prepare(`SELECT id, ts, alias, model, status, n FROM image_jobs WHERE status IN ('queued','running') ORDER BY ts`)
+    .all() as Array<Pick<ImageJobDbRow, "id" | "ts" | "alias" | "model" | "status" | "n">>;
+  return rows.map((row) => ({
+    id: row.id,
+    key: row.alias ?? null,
+    model: row.model,
+    state: row.status,
+    n: row.n,
+    createdAt: new Date(row.ts).toISOString(),
+  }));
+}
+
 function viewFromRow(row: ImageJobDbRow, includeData: boolean): ImageJobView {
   const view: ImageJobView = {
     id: row.id,
@@ -506,6 +528,7 @@ async function acquireSlot(ctx: WorkerCtx, signal: AbortSignal): Promise<() => v
         keyMaxParallel: Math.max(1, ctx.cfg.imageGpuSlots),
         keyInflight: 0,
         keyId: "image-worker",
+        route: "image",
       });
     } catch (err) {
       if (err instanceof AdmissionRejected) {
