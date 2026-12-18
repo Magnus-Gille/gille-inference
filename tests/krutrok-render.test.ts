@@ -833,6 +833,10 @@ exec "$(dirname "$0")/m5-job.real" "$@"
       const all = units().filter((u) => u.includes("User=krutrok-job"));
       expect(gpuProps(all.find((u) => u[0].endsWith("-s1"))!)).toEqual([`BindPaths=${NODE}`, `DeviceAllow=${NODE} rw`, "SupplementaryGroups=render"]);
       for (const u of all.filter((x) => !x[0].endsWith("-s1"))) expect(gpuProps(u), u[0]).toEqual([]);
+      // Each GPU step first checks, as root, that the guard still holds the GPU lease.
+      expect(all.find((u) => u[0].endsWith("-s1"))!.find((p) => p.startsWith("ExecStartPre="))).toMatch(
+        new RegExp(`^ExecStartPre=\\+/usr/bin/python3 -I \\S+/gpu-guard\\.py check-lease ${join(T, "gpu/lease")} [0-9a-f-]{36}$`));
+      for (const u of all.filter((x) => !x[0].endsWith("-s1"))) expect(u.some((p) => p.startsWith("ExecStartPre=")), u[0]).toBe(false);
       // The GPU unit keeps the whole sandbox.
       for (const p of ["PrivateDevices=yes", "DevicePolicy=closed", "PrivateNetwork=yes", "IPAddressDeny=any", "NoNewPrivileges=yes"]) {
         expect(all.find((u) => u[0].endsWith("-s1"))).toContain(p);
@@ -1224,6 +1228,25 @@ kill -TERM $g 2>/dev/null; wait $g`, "guard", ...args], {
           { env: { ...env, JOB_SLICE: "/m5jobs.slice/m5jobs-krrender.slice", LEASE_DIR: join(T, "gpu/lease"), DRAIN_S: "1" }, encoding: "utf8", timeout: 10_000 });
         expect(p.status).toBe(124); // still watching when timeout ends it
         expect(existsSync(stopFile())).toBe(false);
+      });
+
+      it("lets a GPU step start only while the guard's lease is fresh, its own and awaited by nobody", () => {
+        const lease = join(T, "gpu/lease");
+        const id = "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a5b";
+        const check = () => guard(["check-lease", lease, id]).status;
+        expect(check()).toBe(1); // no holder
+        mkdirSync(join(lease, ".holder"));
+        const owner = (o: object) => writeFileSync(join(lease, ".holder/owner.json"), JSON.stringify({ id, heartbeatAt: Date.now(), pid: 1, host: "m5", ...o }));
+        owner({});
+        expect(check()).toBe(0);
+        owner({ id: "0190a1b2-c3d4-4e5f-8a9b-ffffffffffff" }); // reclaimed and taken by someone else
+        expect(check()).toBe(1);
+        owner({ heartbeatAt: Date.now() - 15_000 }); // the guard stalled
+        expect(check()).toBe(1);
+        owner({});
+        writeFileSync(join(lease, "w.json"), "{}"); // a waiter
+        expect(check()).toBe(1);
+        expect(guard(["check-lease", "relative", id]).status).toBe(2);
       });
 
       it("refuses a kill pattern outside one job's step units", () => {

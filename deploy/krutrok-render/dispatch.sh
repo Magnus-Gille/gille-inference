@@ -335,7 +335,7 @@ lease_drop() {  # give the slot back now (m5-jobd would otherwise free it when t
 
 # GPU (INFER-633). The window marker is root-owned in a root-owned directory under /run (gone at
 # reboot) and names this boot; anything else about it means no window.
-GPU_PROPS=() gpu_live=0 gpu_watch="" use_gpu=0 gpu_until=0 gpu_why="" gpu_window_id="" gpu_cgroup=${GPU_JOB_CGROUP:-}
+GPU_PROPS=() gpu_lease_id="" gpu_live=0 gpu_watch="" use_gpu=0 gpu_until=0 gpu_why="" gpu_window_id="" gpu_cgroup=${GPU_JOB_CGROUP:-}
 window_read() {  # prints "END TOKEN" of the open art session window, or fails
   # One read of the marker: its end and its unique token belong to the same window. The marker is
   # root-owned in a root-owned directory (GPU_WINDOW_UID is 0 in every generated render.conf; only
@@ -392,9 +392,19 @@ gpu_start() {  # give the next job units the render node, under the GPU guard; f
     gpu_why="the GPU is in use by production"
     return 1
   fi
+  # The guard's GPU lease id, from its ready file: every GPU step checks before it starts (as root,
+  # outside the sandbox) that the lease is still the guard's, fresh, and awaited by nobody, so a
+  # start that systemd runs after the lease was reclaimed or claimed never opens the render node.
+  gpu_lease_id=$(sed -n 's/^ready \([0-9a-f-]\{36\}\)$/\1/p' "$SPOOL/$id/gpu-stop.ready" | head -n1)
+  if [ -z "$gpu_lease_id" ]; then
+    gpu_end
+    gpu_why="the GPU guard did not report its lease"
+    return 1
+  fi
   gpu_live=1
   # Only the render node: no card* (display), no /dev/kfd (ROCm compute). The group opens it.
-  GPU_PROPS=(-p "BindPaths=$GPU_NODE" -p "DeviceAllow=$GPU_NODE rw" -p SupplementaryGroups=render)
+  GPU_PROPS=(-p "BindPaths=$GPU_NODE" -p "DeviceAllow=$GPU_NODE rw" -p SupplementaryGroups=render
+             -p "ExecStartPre=+/usr/bin/python3 -I $LIB/gpu-guard.py check-lease $GPU_LEASE_DIR $gpu_lease_id")
 }
 quiesce() {  # no unit of ours runs or is still being started: the launcher has ended, the slice stopped
   # The launcher of a running phase (systemd-run --wait) ends once its unit is stopped; until it
@@ -659,7 +669,7 @@ gpu_probe() {  # INFER-633: the job sandbox plus the render node, in an open win
   case $GPU in probe|on) ;; *) log "GPU is off in render.conf (install with GPU=probe)"; return 1 ;; esac
   # In the job slice, under this dispatcher run's krrender lease (m5-jobd vouches for that slice).
   id=gpuprobe-$$ CACHE_KEY=_gpuprobe gpu_cgroup=$GPU_JOB_CGROUP lease_mem=$((LEASE_GIB + GPU_LEASE_EXTRA_GIB))
-  stop_reason="" deadline=$(($(date +%s) + 150))
+  stop_reason="" deadline=0
   install -d -o root -g root -m 0755 "$SPOOL/$id"
   install -d -o "$JOB_USER" -g "$JOB_USER" -m 0700 "$CACHES/$CACHE_KEY"
   # Like a job, the probe holds a slot of the M5 job queue: no gateway maintenance window or
@@ -675,6 +685,7 @@ gpu_probe() {  # INFER-633: the job sandbox plus the render node, in an open win
     sleep 2
   done
   [ "$st" = granted ] || { lease_drop; log "INCONCLUSIVE: no slot in the M5 job queue within two minutes"; return 1; }
+  deadline=$(($(date +%s) + 150))  # the probe's own run time starts once it has its slot
   gpu_decide probe
   if [ "$use_gpu" = 1 ] && ! gpu_start; then use_gpu=0; fi
   [ "$use_gpu" = 1 ] || { lease_drop; log "INCONCLUSIVE: $gpu_why"; return 1; }

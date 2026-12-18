@@ -8,6 +8,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtemp, rm, writeFile, readdir, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gpuLeaseHealth } from "../src/homeserver/gateway.js";
 import {
   selectHolder,
   queuePosition,
@@ -119,6 +120,8 @@ describe("acquireGpuLease — FIFO ordering & lifecycle", () => {
     const cg = await mkdtemp(join(tmpdir(), "gpu-lease-cg-"));
     const slice = "/m5jobs.slice/m5jobs-krrender.slice";
     try {
+      await writeFile(join(cg, "cgroup.controllers"), "cpu memory\n");
+      await mkdir(join(cg, "system.slice"));
       await mkdir(join(cg, slice, "krutrok-render-x-s1.service"), { recursive: true });
       await writeFile(join(cg, slice, "cgroup.procs"), "");
       await writeFile(join(cg, slice, "krutrok-render-x-s1.service", "cgroup.procs"), "4242\n");
@@ -147,13 +150,38 @@ describe("acquireGpuLease — FIFO ordering & lifecycle", () => {
       await new Promise((r) => setTimeout(r, 200));
       ac.abort();
       await expect(p).rejects.toThrow();
-      // A missing fenced slice is empty by definition: the lock is reclaimed.
+      // A missing slice in a hierarchy that is not the host's (no root marker, no system.slice)
+      // proves nothing: still busy.
+      await writeFile(join(dir, ".holder", "owner.json"), JSON.stringify({ id: "x", heartbeatAt: 1, pid: 1, host: "m5", fence: { cgroup: "/m5jobs.slice/m5jobs-krrender.slice" } }));
+      const ac2 = new AbortController();
+      const p2 = acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5, staleMs: 3_000, cgroupRoot: cg, signal: ac2.signal });
+      await new Promise((r) => setTimeout(r, 200));
+      ac2.abort();
+      await expect(p2).rejects.toThrow();
+      // A slice directory without cgroup.procs is not understood: busy.
+      await writeFile(join(cg, "cgroup.controllers"), "cpu memory\n");
+      await mkdir(join(cg, "system.slice"));
+      await mkdir(join(cg, "m5jobs.slice/m5jobs-krrender.slice"), { recursive: true });
+      const ac3 = new AbortController();
+      const p3 = acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5, staleMs: 3_000, cgroupRoot: cg, signal: ac3.signal });
+      await new Promise((r) => setTimeout(r, 200));
+      ac3.abort();
+      await expect(p3).rejects.toThrow();
+      await rm(join(cg, "m5jobs.slice"), { recursive: true });
+      // A missing fenced slice in the host hierarchy is empty: the lock is reclaimed.
       await writeFile(join(dir, ".holder", "owner.json"), JSON.stringify({ id: "x", heartbeatAt: 1, pid: 1, host: "m5", fence: { cgroup: "/m5jobs.slice/m5jobs-krrender.slice" } }));
       const lease = await acquireGpuLease({ model: "mellum", dir, pollMs: 5, heartbeatMs: 5, staleMs: 3_000, cgroupRoot: cg });
       await lease.release();
     } finally {
       await rm(cg, { recursive: true, force: true });
     }
+  });
+
+  it("reports the lease directory's identity and writability for /healthz without its path", async () => {
+    const { stat } = await import("node:fs/promises");
+    const st = await stat(dir, { bigint: true });
+    expect(gpuLeaseHealth(dir)).toEqual({ fence: 1, dirId: `${st.dev}:${st.ino}`, writable: true });
+    expect(gpuLeaseHealth(join(dir, "missing"))).toEqual({ fence: 1, dirId: null, writable: false });
   });
 
   it("reclaims a stale ticket left by a dead session and proceeds", { timeout: 20_000 }, async () => {

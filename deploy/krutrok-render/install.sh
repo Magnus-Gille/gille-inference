@@ -107,7 +107,7 @@ GITHUB_HOSTKEY='github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6U
 REPO_RE='^(https://github\.com/|git@github\.com:)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
 # GPU (INFER-633). An upgrade keeps the installed GPU settings unless the environment sets them.
 for v in GPU GPU_NODE GPU_LEASE_DIR GPU_JOB_MAX GPU_MIN_LEFT GPU_JOB_MAX_MIB GPU_FOREIGN_MAX_MIB GPU_IDLE_MAX_MIB \
-         GPU_WINDOW_MAX_MIN GPU_WINDOWS_PER_DAY GPU_HOURS; do
+         GPU_WINDOW_MAX_MIN GPU_WINDOWS_PER_DAY GPU_HOURS GPU_GATEWAY_HEALTH; do
   if [ -z "${!v:-}" ] && [ -f "$ETC/render.conf" ]; then
     printf -v "$v" '%s' "$(sed -n "s/^$v=//p" "$ETC/render.conf" | tail -n1)"
   fi
@@ -126,7 +126,13 @@ GPU_IDLE_MAX_MIB=${GPU_IDLE_MAX_MIB:-2048}       # the driver's counters' ceilin
 GPU_WINDOW_MAX_MIN=${GPU_WINDOW_MAX_MIN:-60}
 GPU_WINDOWS_PER_DAY=${GPU_WINDOWS_PER_DAY:-3}
 GPU_HOURS=${GPU_HOURS:-7-22}                     # local time, from-to (to excluded)
+GPU_GATEWAY_HEALTH=${GPU_GATEWAY_HEALTH:-}       # the gateway's /healthz (it reports its GPU lease)
 GPU_PDEV=""
+# Every GPU setting goes into render.conf unquoted (the dispatcher sources it), in every mode.
+for v in GPU GPU_NODE GPU_LEASE_DIR GPU_JOB_MAX GPU_MIN_LEFT GPU_JOB_MAX_MIB GPU_FOREIGN_MAX_MIB GPU_IDLE_MAX_MIB \
+         GPU_WINDOW_MAX_MIN GPU_WINDOWS_PER_DAY GPU_HOURS GPU_GATEWAY_HEALTH; do
+  [[ ${!v} =~ ^[A-Za-z0-9._/:-]*$ ]] || { echo "ABORT: $v holds characters render.conf cannot carry" >&2; exit 1; }
+done
 cmd=${1:-}
 
 die() { echo "ABORT: $*" >&2; exit 1; }
@@ -242,16 +248,24 @@ gpu_extra_gib() {  # the GPU memory budget a GPU job adds to its job-queue lease
   echo $(((10#$GPU_JOB_MAX_MIB + 1023) / 1024))  # base 10, as gpu-guard.py reads it
 }
 
-gateway_lease_dir() {  # HOMESERVER_GPU_LEASE_DIR in the running gateway's process environment
-  # Only the process environment counts (systemd Environment=/EnvironmentFile=, as the process
-  # started): a value from the checkout's .env cannot be checked against the live process (the file
-  # may have changed since), so it is refused, like the relative default. Only that key is read.
-  local pid d
-  pid=$(systemctl show -p MainPID --value home-gateway.service 2>/dev/null) || true
-  [[ $pid =~ ^[1-9][0-9]*$ ]] || die "home-gateway.service is not running; its GPU lease directory cannot be checked"
-  d=$(grep -z '^HOMESERVER_GPU_LEASE_DIR=' "$P/proc/$pid/environ" 2>/dev/null | head -zn1 | tr -d '\0') || true
-  [ -n "$d" ] || die "the gateway has no HOMESERVER_GPU_LEASE_DIR in its environment; set it (absolute, below /var/lib) in its systemd environment and restart it first"
-  echo "${d#HOMESERVER_GPU_LEASE_DIR=}"
+gateway_lease_check() {  # the running gateway's own report on its GPU lease (GET /healthz)
+  # The live process reports whether it honours lock fences, the device:inode of the lease
+  # directory it resolved (no path) and whether it can write there in its own sandbox; this checks
+  # that against GPU_LEASE_DIR. No gateway file or environment is read.
+  local body
+  body=$(curl -fsS --max-time 5 --proto '=http' "$GPU_GATEWAY_HEALTH") \
+    || die "cannot reach the gateway's health endpoint ($GPU_GATEWAY_HEALTH)"
+  python3 -I -c '
+import json, os, sys
+h = json.loads(sys.argv[1]).get("gpuLease") or {}
+st = os.stat(sys.argv[2])
+if h.get("fence") != 1:
+    sys.exit("the running gateway predates the GPU lease fence (INFER-633); deploy it first")
+if h.get("dirId") != f"{st.st_dev}:{st.st_ino}":
+    sys.exit("GPU_LEASE_DIR is not the lease directory the running gateway uses (HOMESERVER_GPU_LEASE_DIR)")
+if h.get("writable") is not True:
+    sys.exit("the running gateway cannot write its GPU lease directory")
+' "$body" "$GPU_LEASE_DIR" || die "the gateway's GPU lease does not match (see above)"
 }
 
 check_gpu() {  # sets GPU_PDEV; only the configured render node of one AMD GPU, opened by group render
@@ -288,11 +302,9 @@ check_gpu() {  # sets GPU_PDEV; only the configured render node of one AMD GPU, 
   [[ $GPU_LEASE_DIR =~ ^/var/lib/[A-Za-z0-9._/-]+$ ]] && [[ $GPU_LEASE_DIR != *..* ]] \
     && [ -d "$GPU_LEASE_DIR" ] && [ "$(readlink -f "$GPU_LEASE_DIR")" = "$GPU_LEASE_DIR" ] \
     || die "GPU_LEASE_DIR ($GPU_LEASE_DIR) must be an existing directory below /var/lib, without symlinks"
-  [ "$(gateway_lease_dir)" = "$GPU_LEASE_DIR" ] \
-    || die "GPU_LEASE_DIR ($GPU_LEASE_DIR) is not the running gateway's HOMESERVER_GPU_LEASE_DIR"
-  # The gateway must honour the guard's fence before any stale reclaim (gpu-lease.ts, INFER-633).
-  grep -q 'fenceIsEmpty' "$(readlink -f "$P/proc/$(systemctl show -p MainPID --value home-gateway.service)/cwd")/src/homeserver/gpu-lease.ts" 2>/dev/null \
-    || die "the running gateway predates the GPU lease fence (INFER-633); deploy it first"
+  [[ $GPU_GATEWAY_HEALTH =~ ^http://[0-9.]+:[0-9]{1,5}/healthz$ ]] \
+    || die "GPU_GATEWAY_HEALTH must be the gateway's http://ADDRESS:PORT/healthz (its tailnet listener)"
+  gateway_lease_check
   compgen -G "/usr/share/vulkan/icd.d/radeon_icd*.json" >/dev/null || die "the RADV Vulkan driver is missing (sudo apt install mesa-vulkan-drivers)"
   # The guard must be able to read the GPU's state, or it would stop every GPU job.
   local rc=0
@@ -429,6 +441,7 @@ GPU=$GPU
 GPU_NODE=$GPU_NODE
 GPU_PDEV=$GPU_PDEV
 GPU_LEASE_DIR=$GPU_LEASE_DIR
+GPU_GATEWAY_HEALTH=$GPU_GATEWAY_HEALTH
 GPU_LEASE_EXTRA_GIB=$(gpu_extra_gib)
 GPU_JOB_CGROUP=/m5jobs.slice/$SLICE
 GPU_WINDOW=$GPU_WINDOW
@@ -657,7 +670,7 @@ verify)
   check_submission_group
   # The installed GPU settings, not this shell's overrides: they are what the dispatcher reads.
   for v in GPU GPU_NODE GPU_LEASE_DIR GPU_JOB_MAX GPU_MIN_LEFT GPU_JOB_MAX_MIB GPU_FOREIGN_MAX_MIB GPU_IDLE_MAX_MIB \
-           GPU_WINDOW_MAX_MIN GPU_WINDOWS_PER_DAY GPU_HOURS; do
+           GPU_WINDOW_MAX_MIN GPU_WINDOWS_PER_DAY GPU_HOURS GPU_GATEWAY_HEALTH; do
     printf -v "$v" '%s' "$(sed -n "s/^$v=//p" "$ETC/render.conf" | tail -n1)"
   done
   GPU=${GPU:-off}  # a render.conf from before INFER-633 has no GPU line

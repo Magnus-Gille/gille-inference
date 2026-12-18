@@ -64,7 +64,7 @@ import { describeQuotaFailure, quotaScopeForPrincipal } from "./quota-error.js";
 import { estimateChatPromptTokens } from "./token-estimate.js";
 import { reserveCreditsAndQuota } from "./credit-quota-reservation.js";
 import { describeCreditBalance } from "./account-balance.js";
-import { readFileSync } from "node:fs";
+import { accessSync, constants as fsConstants, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { AdmissionCancelled, AdmissionController, AdmissionRejected, type AdmissionState, type Lane } from "./admission.js";
@@ -204,6 +204,27 @@ import {
   withTraceSpan,
   type GatewayTraceHandle,
 } from "./tracing.js";
+
+/**
+ * Content-free facts about this process's durable GPU lease (INFER-633), for the krutrok render
+ * installer: `fence` = this build honours lock fences before a stale reclaim (gpu-lease.ts);
+ * `dirId` = device:inode of the lease directory as this process resolves it (no path); `writable`
+ * = this process (in its own sandbox) can create tickets there.
+ */
+export function gpuLeaseHealth(dir: string): { fence: 1; dirId: string | null; writable: boolean } {
+  let dirId: string | null = null;
+  let writable = false;
+  try {
+    const st = statSync(dir, { bigint: true });
+    if (st.isDirectory()) dirId = `${st.dev}:${st.ino}`;
+    accessSync(dir, fsConstants.W_OK);
+    writable = dirId !== null;
+  } catch {
+    /* missing or read-only: reported as such */
+  }
+  return { fence: 1, dirId, writable };
+}
+
 
 /**
  * Authenticated LAN gateway — the "endpoint with suitable auth" that sits in front of
@@ -5322,7 +5343,7 @@ export async function handleRequest(
       const codeLoopTransport = cfg.codeLoop === "on"
         ? await codeLoopTransportProbe().then((ready) => ready ? "available" : "unavailable", () => "unavailable")
         : "disabled";
-      sendJson(res, 200, { ok: true, nodes: [{ id: "m5", ok: true }, orin], codeLoopTransport });
+      sendJson(res, 200, { ok: true, nodes: [{ id: "m5", ok: true }, orin], codeLoopTransport, gpuLease: gpuLeaseHealth(cfg.gpuLeaseDir) });
       lctx.status = 200;
       lctx.outcome = "ok";
       lctx.admission = "n/a";

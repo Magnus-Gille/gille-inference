@@ -89,10 +89,18 @@ const FENCE_CGROUP_RE = /^\/m5jobs\.slice(\/[A-Za-z0-9_.@-]+\.slice)+$/;
 
 /**
  * True when the fenced cgroup provably holds no process: every cgroup.procs below it is empty, or
- * the cgroup does not exist. Anything unreadable or malformed counts as busy (fail closed).
+ * the cgroup does not exist in a host hierarchy this process can see (its root and system.slice are
+ * there). Anything unreadable, malformed or not visible counts as busy (fail closed).
  */
 async function fenceIsEmpty(cgroupRoot: string, cgroup: unknown): Promise<boolean> {
   if (typeof cgroup !== "string" || !FENCE_CGROUP_RE.test(cgroup) || cgroup.includes("..")) return false;
+  try {
+    // The host's cgroup v2 hierarchy, not a private namespace's: otherwise a missing slice proves nothing.
+    await stat(join(cgroupRoot, "cgroup.controllers"));
+    if (!(await stat(join(cgroupRoot, "system.slice"))).isDirectory()) return false;
+  } catch {
+    return false;
+  }
   const walk = async (d: string): Promise<boolean> => {
     let entries;
     try {
@@ -100,11 +108,14 @@ async function fenceIsEmpty(cgroupRoot: string, cgroup: unknown): Promise<boolea
     } catch (e) {
       return (e as NodeJS.ErrnoException).code === "ENOENT" && d === cgroupRoot + cgroup;
     }
+    // Every cgroup v2 directory has cgroup.procs: one without it is not a cgroup we understand.
+    if (!entries.some((ent) => ent.name === "cgroup.procs" && ent.isFile())) return false;
     for (const ent of entries) {
-      if (ent.name === "cgroup.procs" && ent.isFile()) {
+      if (ent.name === "cgroup.procs") {
         try {
           if ((await readFile(join(d, ent.name), "utf8")).trim() !== "") return false;
         } catch (e) {
+          // The cgroup removed while we read it is empty; anything else is unknown.
           if ((e as NodeJS.ErrnoException).code !== "ENOENT") return false;
         }
       } else if (ent.isDirectory() && !(await walk(join(d, ent.name)))) {
