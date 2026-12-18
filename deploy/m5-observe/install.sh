@@ -545,10 +545,15 @@ sys.exit(0 if ok else 1)
     done
     # No process may remain in the collector's cgroup (where the capabilities and the profile
     # live). Not "any process of the account": a crash handler can run under that uid elsewhere.
+    # cgroup v2: cgroup.procs always reports size 0, so read "populated" from cgroup.events.
     cg=/sys/fs/cgroup/system.slice/m5-observe.service
-    for _ in $(seq 50); do [ ! -s "$cg/cgroup.procs" ] && break; sleep 0.1; done
-    if [ -s "$cg/cgroup.procs" ]; then
-      die "processes remain in $cg; the confinement stays loaded and nothing was removed"
+    populated() {
+      [ -e "$cg" ] || return 1
+      [ "$(awk '$1 == "populated" {print $2}' "$cg/cgroup.events" 2>/dev/null)" != 0 ]
+    }
+    for _ in $(seq 50); do populated || break; sleep 0.1; done
+    if populated; then
+      die "processes remain in $cg (or its state is unreadable); the confinement stays loaded and nothing was removed"
     fi
     rm -f "$UNITS/m5-observe.service" "$UNITS/m5-observe.timer" "$UNITS/m5-observe-notify.service" "$UNITS/m5-observe-notify.timer"
     systemctl daemon-reload

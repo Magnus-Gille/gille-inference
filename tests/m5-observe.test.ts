@@ -77,6 +77,7 @@ beforeEach(() => {
   put("/proc/meminfo", "MemTotal: 131072000 kB\nMemFree: 2000000 kB\nMemAvailable: 10485760 kB\nShmem: 0 kB\nSwapTotal: 8388608 kB\nSwapFree: 1048576 kB\n");
   put("/proc/loadavg", "3.10 2.00 1.00 1/500 999\n");
   put("/proc/sys/kernel/hostname", "m5\n");
+  put("/proc/sys/kernel/random/boot_id", "b0071d00-0000-4000-8000-000000000001\n");
   // The installed unit runs under its AppArmor profile (INFER-631).
   put("/proc/self/attr/apparmor/current", "m5-observe-collector (enforce)\n");
   put("/proc/pressure/memory", "some avg10=12.00 avg60=5.00 avg300=1.00 total=1\nfull avg10=3.00 avg60=1.00 avg300=0.50 total=1\n");
@@ -585,6 +586,11 @@ describe("m5-observe collector", () => {
       writeFileSync(join(out, "alert-state.json"), JSON.stringify(state));
       snap = collect();
       for (const k of [key, gpuKey]) expect(snap.alerts.find((x: any) => x.key === k), k).toMatchObject({ severity: "critical" });
+      // A clock step shifts the wall-clock start but not the boot id and start ticks: still carried.
+      put("/proc/stat", "cpu 1 2 3\nbtime 1765600300\n");
+      snap = collect();
+      expect(snap.alerts.find((x: any) => x.key === key)).toMatchObject({ severity: "critical" });
+      put("/proc/stat", "cpu 1 2 3\nbtime 1765600000\n");
       // A reused pid (another start time) inherits nothing.
       put("/proc/400/stat", readFileSync(join(root, "proc/400/stat"), "utf8").replace(" 100000 ", " 200000 "));
       snap = collect();

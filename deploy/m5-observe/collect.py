@@ -412,12 +412,13 @@ def proc_info(ctx, pid, clk_tck, boot_time, page_kib, uid_names):
     raw_cgpath = cgpath  # for supervised() only, never stored: policy and ledger match real unit names
     cgpath = label(cgpath, 300, path=True) if cgpath else ""
     unit, parts = unit_of(cgpath)
-    start = None
+    start = ticks = None
     rp = stat_text.rfind(")")
     if rp > 0:
         rest = stat_text[rp + 2:].split()
         if len(rest) > 19:
-            start = int(boot_time + int(rest[19]) / clk_tck)
+            ticks = int(rest[19])  # clock-independent: identifies the process within one boot
+            start = int(boot_time + ticks / clk_tck)
     # Drop only the terminating NUL: empty operands (--prompt '') keep their positions.
     argv = raw[:-1].split("\0") if raw.endswith("\0") else (raw.split("\0") if raw else [])
     argv_truncated = len(raw.encode("utf-8", "replace")) >= CMDLINE_LIMIT
@@ -441,6 +442,7 @@ def proc_info(ctx, pid, clk_tck, boot_time, page_kib, uid_names):
         "swap_mib": round(swap_kib / 1024, 1),
         "threads": int(fields.get("Threads", "1")),
         "start": start,
+        "start_ticks": ticks,
         "cgroup": cgpath,
         "unit": unit,
         "origin": origin_of(parts, unit),
@@ -524,6 +526,16 @@ def _probe_open(path):
         return "error"
     os.close(fd)
     return "open"
+
+
+_BOOT_ID = {}
+
+
+def proc_identity(ctx, p):
+    """A process identity that survives clock steps: boot id plus start time in clock ticks."""
+    if ctx.root not in _BOOT_ID:
+        _BOOT_ID[ctx.root] = (read(ctx.p("/proc/sys/kernel/random/boot_id"), 128) or "").strip()[:64]
+    return "%s:%s" % (_BOOT_ID[ctx.root], p.get("start_ticks"))
 
 
 def confinement(ctx):
@@ -1146,6 +1158,7 @@ def collect(ctx):
                         or (model_server and p["rss_mib"] >= pol["critical_model_rss_mib"]))
             alerts.append({"key": "unsupervised:%s:%d:%s" % (base, p["pid"], p["start"]),
                            "kind": "unsupervised_process", "severity": "critical" if critical else "warning",
+                           "pid_ticks": proc_identity(ctx, p),
                            "text": "%s pid %d (user %s, %s, unit %s) %s" % (
                                base, p["pid"], p["user"], p["origin"], p["unit"], "; ".join(reasons))})
     procs.sort(key=lambda x: -x["rss_mib"])
@@ -1161,6 +1174,7 @@ def collect(ctx):
     for l, h in exposed:
         alerts.append({"key": "listener:%s:%s:%d:%d" % (l["proto"], l["addr"], l["port"], h["pid"]),
                        "kind": "exposed_listener", "severity": "critical", "pid_start": h["start"],
+                       "pid_ticks": proc_identity(ctx, h),
                        "text": "%s (pid %d, user %s, %s) listens on %s %s:%d outside supervised units" % (
                            h["comm"], h["pid"], h["user"], h["origin"], l["proto"], l["addr"], l["port"])})
 
@@ -1241,8 +1255,14 @@ def collect(ctx):
                 continue
             pid = int(parts[1])
             p = by_pid.get(pid)
-            # Same process only (pid and start time): a reused pid inherits nothing.
-            if pid not in denied or p is None or parts[2] is None or parts[2] != str(p["start"]):
+            if pid not in denied or p is None:
+                continue
+            # Same process only: boot id and start ticks (immune to clock steps) when recorded,
+            # else the wall-clock start time of older states. A reused pid inherits nothing.
+            if a.get("pid_ticks") is not None:
+                if a["pid_ticks"] != proc_identity(ctx, p):
+                    continue
+            elif parts[2] is None or parts[2] != str(p["start"]):
                 continue
             sev = (a.get("severity") or (prev_snap_alerts.get(k) or {}).get("severity")
                    or ("critical" if a.get("kind") == "exposed_listener" else "warning"))
@@ -1257,7 +1277,7 @@ def collect(ctx):
             text = str(a.get("text", ""))
             if not text.endswith(UNVERIFIED):
                 text += UNVERIFIED
-            carried = {"key": k, "kind": a["kind"], "severity": sev, "text": text}
+            carried = {"key": k, "kind": a["kind"], "severity": sev, "text": text, "pid_ticks": proc_identity(ctx, p)}
             if a.get("kind") == "exposed_listener":
                 carried["pid_start"] = p["start"]
             alerts.append(carried)
@@ -1426,7 +1446,7 @@ def write_outputs(ctx, snap):
     if len(events) > MAX_JOURNAL_LINES:
         print("<4>m5-observe %d more alert transitions; see alerts.jsonl" % (len(events) - MAX_JOURNAL_LINES), flush=True)
     write_atomic(state_path, json.dumps({k: {"kind": a["kind"], "severity": a.get("severity"), "text": a["text"],
-                                           **{f: a[f] for f in ("pid_start", "proof") if f in a}}
+                                           **{f: a[f] for f in ("pid_start", "pid_ticks", "proof") if f in a}}
                                       for k, a in now_keys.items()}))
     hist = {"t": snap["generated_at"], "mem_avail_gib": snap["memory"]["available_gib"],
             "swap_gib": snap["memory"]["swap_used_gib"],
