@@ -35,6 +35,7 @@ import { parseHuginExperimentOutcomeBundle, importHuginExperimentOutcome } from 
 import {
   lookupKey,
   topUpCredits,
+  updateKeyLimits,
   CreditTopUpError,
   mintKey,
   revokeKey,
@@ -7210,6 +7211,48 @@ export async function handleRequest(
         } else throw error;
       }
       lctx.status = res.statusCode; lctx.outcome = res.statusCode < 300 ? "ok" : "error"; lctx.admission = "n/a";
+      return;
+    }
+    if (path === "/admin/keys/limits" && method === "POST") {
+      if (!requireAdmin()) return;
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const body = JSON.parse(await readBody(req, 4096)) as Record<string, unknown>;
+        const allowed = new Set(["alias", "rpm", "tpm", "dailyTokenBudget", "maxParallel"]);
+        if (
+          !body || Array.isArray(body) || typeof body !== "object"
+          || Object.keys(body).some((key) => !allowed.has(key))
+          || typeof body["alias"] !== "string" || body["alias"].length === 0
+        ) {
+          sendError(res, makeError("invalid_request_error", {
+            message: "Require 'alias' and at least one of rpm, tpm, dailyTokenBudget, maxParallel.",
+          }));
+        } else {
+          const updated = updateKeyLimits(body["alias"], {
+            rpm: body["rpm"] as number | undefined,
+            tpm: body["tpm"] as number | undefined,
+            dailyTokenBudget: body["dailyTokenBudget"] as number | undefined,
+            maxParallel: body["maxParallel"] as number | undefined,
+          });
+          if (!updated) {
+            sendError(res, makeError("not_found", { message: `No such active key '${body["alias"]}'.` }));
+            res.statusCode = 404;
+          } else {
+            sendJson(res, 200, { key: updated });
+          }
+        }
+      } catch (error) {
+        if (error instanceof SyntaxError) {
+          sendError(res, makeError("invalid_request_error", { message: "Body must be valid JSON." }));
+        } else if (error instanceof InvalidParamError) {
+          sendError(res, makeError("invalid_request_error", { param: error.param, message: error.message }));
+        } else {
+          throw error;
+        }
+      }
+      lctx.status = res.statusCode;
+      lctx.outcome = res.statusCode < 300 ? "ok" : res.statusCode === 404 ? "not_found" : "error";
+      lctx.admission = "n/a";
       return;
     }
     if (path === "/admin/keys/systemone-grants" && method === "POST") {

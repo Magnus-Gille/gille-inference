@@ -25,6 +25,7 @@ import {
   credentialInventoryReadOnly,
   buildCredentialPlan,
   restrictKey,
+  updateKeyLimits,
   setKeyFileRoots,
   getKeyFileRootsByAlias,
   listKeys,
@@ -618,6 +619,36 @@ export function cmdKeys(args: ParsedArgs): void {
         "(run it as the gateway account, as for every keys command, for the service's view)"
       : `  ⚠ not effective now (${effective.reason}): every granted root must be inside HOMESERVER_BLIND_CONTEXT_ROOTS, ` +
         "outside denylisted directories, and in a tree owned by root or the gateway account and not group/world-writable.");
+    return;
+  }
+
+  if (sub === "limits") {
+    const allowed = new Set(["alias", "rpm", "tpm", "daily", "parallel"]);
+    for (const name of Object.keys(args.flags)) {
+      if (!allowed.has(name)) throw new Error(`keys limits: unknown flag --${name}`);
+    }
+    const alias = typeof args.flags["alias"] === "string" ? args.flags["alias"] : undefined;
+    const rpm = strictNumFlag(args.flags, "rpm");
+    const tpm = strictNumFlag(args.flags, "tpm");
+    const dailyTokenBudget = strictNumFlag(args.flags, "daily");
+    const maxParallel = strictNumFlag(args.flags, "parallel");
+    if (!alias || (rpm === undefined && tpm === undefined && dailyTokenBudget === undefined && maxParallel === undefined)) {
+      throw new Error(
+        "usage: keys limits --alias A [--rpm N] [--tpm N] [--daily N] [--parallel N]\n" +
+        "  Updates rate/concurrency limits on an active key in place without rotating it."
+      );
+    }
+    const updated = updateKeyLimits(alias, {
+      ...(rpm !== undefined ? { rpm } : {}),
+      ...(tpm !== undefined ? { tpm } : {}),
+      ...(dailyTokenBudget !== undefined ? { dailyTokenBudget } : {}),
+      ...(maxParallel !== undefined ? { maxParallel } : {}),
+    });
+    if (!updated) throw new Error(`keys limits: no such active key '${alias}'`);
+    console.log(
+      `✓ updated limits for '${updated.alias}': ` +
+      `parallel=${updated.maxParallel} rpm=${updated.rpm} tpm=${updated.tpm} daily=${updated.dailyTokenBudget}`
+    );
     return;
   }
 

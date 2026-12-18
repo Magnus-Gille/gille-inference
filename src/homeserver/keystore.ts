@@ -1584,6 +1584,71 @@ export interface CreditTopUpReceipt {
   creditLimit: number; operatorAlias: string; createdAt: string;
 }
 
+export interface KeyLimitsUpdate {
+  rpm?: number;
+  tpm?: number;
+  dailyTokenBudget?: number;
+  maxParallel?: number;
+}
+
+/**
+ * Update rate/concurrency limits on an active key in place (no key rotation).
+ * Returns null if the alias does not exist, is revoked, or is expired.
+ * Throws InvalidParamError if no limit is provided or any provided limit is invalid.
+ */
+export function updateKeyLimits(
+  alias: string,
+  limits: KeyLimitsUpdate,
+  now: Date = new Date()
+): ApiKeyPublic | null {
+  if (typeof alias !== "string" || alias.length === 0 || alias.length > 200) {
+    throw new InvalidParamError("alias", "alias must be a non-empty string.");
+  }
+  if (
+    limits.rpm === undefined
+    && limits.tpm === undefined
+    && limits.dailyTokenBudget === undefined
+    && limits.maxParallel === undefined
+  ) {
+    throw new InvalidParamError(
+      "limits",
+      "Provide at least one of rpm, tpm, dailyTokenBudget, maxParallel."
+    );
+  }
+  assertNonNegativeInt("rpm", limits.rpm);
+  assertNonNegativeInt("tpm", limits.tpm);
+  assertNonNegativeInt("dailyTokenBudget", limits.dailyTokenBudget);
+  assertNonNegativeInt("maxParallel", limits.maxParallel);
+
+  const db = ksDb();
+  return db.transaction(() => {
+    const row = db.prepare(`SELECT * FROM api_keys WHERE alias = ?`).get(alias) as KeyRow | undefined;
+    if (!row || row.revoked_at !== null || (row.expires_at !== null && row.expires_at <= now.toISOString())) {
+      return null;
+    }
+    const nextRpm = limits.rpm ?? row.rpm;
+    const nextTpm = limits.tpm ?? row.tpm;
+    const nextDaily = limits.dailyTokenBudget ?? row.daily_token_budget;
+    const nextParallel = limits.maxParallel ?? row.max_parallel;
+    db.prepare(
+      `UPDATE api_keys
+         SET rpm = @rpm,
+             tpm = @tpm,
+             daily_token_budget = @dailyTokenBudget,
+             max_parallel = @maxParallel
+       WHERE alias = @alias`
+    ).run({
+      alias,
+      rpm: nextRpm,
+      tpm: nextTpm,
+      dailyTokenBudget: nextDaily,
+      maxParallel: nextParallel,
+    });
+    const updated = db.prepare(`SELECT * FROM api_keys WHERE alias = ?`).get(alias) as KeyRow;
+    return toPublic(rowToRecord(updated));
+  })();
+}
+
 /** Additive only: no key rotation, usage reset, expiry change, or implicit unlimited budget. */
 export function topUpCredits(alias: string, amount: number, requestId: string, operatorAlias: string,
   now: Date = new Date()): CreditTopUpReceipt {
