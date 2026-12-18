@@ -540,12 +540,15 @@ sys.exit(0 if ok else 1)
     apparmor_parser -r "$PROFILE" || die "cannot reload $PROFILE"
     verify || die "verify failed"; isolation_probe || die "isolation probe failed" ;;
   remove)
+    # The collector's effective cgroup, read before anything stops (an override could move it to
+    # another slice; systemd may forget it once the unit is inactive).
+    cg=$(systemctl show -p ControlGroup --value m5-observe.service 2>/dev/null) || cg=""
+    # Empty when no collector runs; then the default path is checked too.
+    case $cg in /*/m5-observe.service) ;; *) cg=/system.slice/m5-observe.service ;; esac
+    cg=/sys/fs/cgroup$cg
     for u in m5-observe-notify.timer m5-observe.timer; do systemctl disable --now "$u" 2>/dev/null || true; done
     for u in m5-observe-notify.service m5-observe.service; do systemctl stop "$u" 2>/dev/null || true; done
     systemctl stop "$PROBE_UNIT" 2>/dev/null || true
-    # The collector's effective cgroup (an override could move it to another slice).
-    cg=$(systemctl show -p ControlGroup --value m5-observe.service 2>/dev/null) || cg=""
-    cg=/sys/fs/cgroup${cg:-/system.slice/m5-observe.service}
     # The confinement goes last, and only once no collector can still be running with its
     # capabilities (INFER-631).
     for u in m5-observe.timer m5-observe.service; do
