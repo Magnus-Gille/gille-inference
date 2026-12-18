@@ -265,8 +265,10 @@ sudo bash /root/m5-observe-install.sh remove                # stop, remove units
 
 `remove` stops the collector, then deletes its unit files before it checks that the collector's
 cgroup is empty and unloads the profile, so nothing can start a new collector in between (a
-`systemctl mask --runtime` cannot override a unit in `/etc/systemd/system`). If a process still
-remains, it stops with the units gone and the profile loaded.
+`systemctl mask --runtime` cannot override a unit in `/etc/systemd/system`). It also refuses to
+unload the profile while any process anywhere still runs under it (this covers a collector left
+by an earlier, interrupted remove). If a process remains, it stops with the units gone and the
+profile loaded.
 
 The installer refuses to run unless its own bytes equal the commit's copy, it is root-owned and it
 lies outside the checkout. The checkout must be root's or the invoking owner's (never an agent

@@ -544,6 +544,14 @@ sys.exit(0 if ok else 1)
     for f in m5-observe.service m5-observe.timer; do
       cmp -s "$STAGE/$f" "$UNITS/$f" || die "DIFFERS from $SHA: $UNITS/$f (reinstall)"
     done
+    # ...as systemd has loaded them: from those files, no pending reload, no drop-in (which could
+    # change ExecStart or the confinement), the reviewed account and attachment.
+    check_units_loaded m5-observe.service m5-observe.timer || die "the collector units are not loaded as reviewed"
+    dropins=$(systemctl show -p DropInPaths --value m5-observe.service m5-observe.timer) || die "systemctl show failed"
+    [ -z "$(printf %s "$dropins" | tr -d '\n')" ] || die "drop-ins change the units: $dropins"
+    [ "$(systemctl show -p User --value m5-observe.service)" = "$SVC_USER" ] || die "service does not run as $SVC_USER"
+    aa=$(systemctl show -p AppArmorProfile --value m5-observe.service) || aa=""
+    [[ $aa =~ ^((0|no|false)\ )?$PROFILE_NAME$ ]] || die "m5-observe.service does not require $PROFILE_NAME: '$aa'"
     apparmor_parser -r "$PROFILE" || die "cannot reload $PROFILE"
     # The active probe first: it writes a fresh snapshot under the reloaded policy, which the full
     # verify then checks (a stale snapshot from before the probe is not judged).
@@ -588,6 +596,14 @@ sys.exit(0 if ok else 1)
     if populated; then
       die "processes remain in $cg (or its state is unreadable); the units are removed, the confinement stays loaded"
     fi
+    # And no process anywhere still runs under the profile: also covers a collector left in another
+    # cgroup by an earlier, interrupted remove (systemd forgets a removed unit's cgroup). Every
+    # collector the unit starts is confined (AppArmorProfile= is required), so this finds it.
+    confined=$(for f in /proc/[0-9]*/attr/current; do
+      { IFS= read -r l <"$f"; } 2>/dev/null && case $l in "$PROFILE_NAME "*|"$PROFILE_NAME") echo "${f%/attr/current}";; esac
+    done) || true
+    [ -z "$confined" ] && [ -r /proc/self/attr/current ] \
+      || die "processes still run under $PROFILE_NAME: $(echo $confined); the units are removed, the confinement stays loaded"
     if grep -q "^$PROFILE_NAME " /sys/kernel/security/apparmor/profiles 2>/dev/null; then
       apparmor_parser -R "$PROFILE" || die "cannot unload $PROFILE_NAME; units are removed, the profile stays in $PROFILE"
     fi

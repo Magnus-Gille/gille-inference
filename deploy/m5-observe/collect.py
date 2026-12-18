@@ -531,6 +531,14 @@ def _probe_open(path):
 _BOOT_ID = {}
 
 
+def listener_inodes(a):
+    """Socket inodes recorded behind a listener alert: a list, or the single "inode" of an earlier state."""
+    v = a.get("inodes", [a["inode"]] if "inode" in a else [])
+    if not isinstance(v, list):
+        return []
+    return sorted({i for i in v if isinstance(i, int) and not isinstance(i, bool)})[:64]
+
+
 def proc_identity(ctx, p):
     """A process identity that survives clock steps: boot id, pid and start time in clock ticks
     (two processes can start in the same tick)."""
@@ -1179,13 +1187,19 @@ def collect(ctx):
                                    "readable by every local user via /proc)" % (
                                p["comm"], p["pid"], p["user"], p["unit"], p["argv_secrets"])})
 
+    listener_alerts = {}
     for l, h, ino in exposed:
-        alerts.append({"key": "listener:%s:%s:%d:%d" % (l["proto"], l["addr"], l["port"], h["pid"]),
+        key = "listener:%s:%s:%d:%d" % (l["proto"], l["addr"], l["port"], h["pid"])
+        if key in listener_alerts:  # several sockets of one process on one endpoint (SO_REUSEPORT)
+            listener_alerts[key]["inodes"] = sorted(set(listener_alerts[key]["inodes"]) | {ino})
+            continue
+        listener_alerts[key] = a = {"key": key,
                        "kind": "exposed_listener", "severity": "critical", "pid_start": h["start"],
-                       "inode": ino,
+                       "inodes": [ino],
                        "pid_ticks": proc_identity(ctx, h),
                        "text": "%s (pid %d, user %s, %s) listens on %s %s:%d outside supervised units" % (
-                           h["comm"], h["pid"], h["user"], h["origin"], l["proto"], l["addr"], l["port"])})
+                           h["comm"], h["pid"], h["user"], h["origin"], l["proto"], l["addr"], l["port"])}
+        alerts.append(a)
 
     mem = meminfo(ctx)
     if mem["available_gib"] < pol["mem_available_min_gib"]:
@@ -1279,8 +1293,10 @@ def collect(ctx):
                 # The socket's inode when recorded: a socket closed and reopened on the same
                 # endpoint (by the same process) is a new socket and the old alert is closed.
                 if proto not in getattr(ctx, "net_incomplete", set()):
-                    if isinstance(a.get("inode"), int):
-                        if (proto, a["inode"]) not in sock_inodes:
+                    inodes = listener_inodes(a)
+                    if inodes:
+                        # Closed only when every socket seen behind the alert is gone.
+                        if not any((proto, i) in sock_inodes for i in inodes):
                             continue
                     elif (proto, ep[0], int(ep[1])) not in endpoints:
                         continue
@@ -1317,8 +1333,8 @@ def collect(ctx):
             carried = {"key": k, "kind": a["kind"], "severity": sev, "text": text, "pid_ticks": proc_identity(ctx, p)}
             if a.get("kind") == "exposed_listener":
                 carried["pid_start"] = p["start"]
-                if isinstance(a.get("inode"), int):
-                    carried["inode"] = a["inode"]
+                if listener_inodes(a):
+                    carried["inodes"] = listener_inodes(a)
             alerts.append(carried)
 
     sess = sessions(ctx)
@@ -1485,7 +1501,7 @@ def write_outputs(ctx, snap):
     if len(events) > MAX_JOURNAL_LINES:
         print("<4>m5-observe %d more alert transitions; see alerts.jsonl" % (len(events) - MAX_JOURNAL_LINES), flush=True)
     write_atomic(state_path, json.dumps({k: {"kind": a["kind"], "severity": a.get("severity"), "text": a["text"],
-                                           **{f: a[f] for f in ("pid_start", "pid_ticks", "proof", "inode") if f in a}}
+                                           **{f: a[f] for f in ("pid_start", "pid_ticks", "proof", "inodes") if f in a}}
                                       for k, a in now_keys.items()}))
     hist = {"t": snap["generated_at"], "mem_avail_gib": snap["memory"]["available_gib"],
             "swap_gib": snap["memory"]["swap_used_gib"],

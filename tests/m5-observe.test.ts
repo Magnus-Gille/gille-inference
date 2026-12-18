@@ -610,9 +610,15 @@ describe("m5-observe collector", () => {
       put("/proc/400/stat", readFileSync(join(root, "proc/400/stat"), "utf8").replace(" 200000 ", " 100000 "));
       chmodSync(join(root, "proc/400/fd"), 0o755);
       snap = collect();
-      expect(snap.alerts.find((x: any) => x.key === key)).toMatchObject({ inode: 1003 });
+      expect(snap.alerts.find((x: any) => x.key === key)).toMatchObject({ inodes: [1003] });
       chmodSync(join(root, "proc/400/fd"), 0);
-      expect(collect().alerts.find((x: any) => x.key === key)).toMatchObject({ inode: 1003 });
+      expect(collect().alerts.find((x: any) => x.key === key)).toMatchObject({ inodes: [1003] });
+      // Several sockets behind one alert (SO_REUSEPORT): it stays while any of them remains.
+      const st = JSON.parse(readFileSync(join(out, "alert-state.json"), "utf8"));
+      st[key].inodes = [1003, 4243];
+      writeFileSync(join(out, "alert-state.json"), JSON.stringify(st));
+      put("/proc/net/tcp", tcp.replace(" 1003 1 ", " 4243 1 "));
+      expect(collect().alerts.find((x: any) => x.key === key)).toMatchObject({ inodes: [1003, 4243] });
       put("/proc/net/tcp", tcp.replace(" 1003 1 ", " 4242 1 "));
       expect(collect().alerts.find((x: any) => x.key === key)).toBeUndefined();
     } finally {
