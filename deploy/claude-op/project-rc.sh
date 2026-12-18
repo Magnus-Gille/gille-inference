@@ -60,6 +60,12 @@ ETC=/etc/claude-op/projects/$NAME
 TABLE=claude_rc_$NAME
 SOCK=/run/$UNIT/tmux.sock
 APPLIED=$ETC/applied.sha256
+# INFER-623: the guard's state (world-readable event log, revive marker) and the revive timer that
+# restarts the unit after a memory kill once the host has memory again.
+STATE=/var/lib/$UNIT
+REVIVE=$UNIT-revive
+REVIVE_FILE=/etc/systemd/system/$REVIVE.service
+REVIVE_TIMER=/etc/systemd/system/$REVIVE.timer
 # Optional per-project permission allowlist (INFER-621): a reviewed file in this repository,
 # installed root-owned and bind-mounted read-only over /etc/claude-code/managed-settings.d inside
 # THIS unit only. The host-wide managed settings and every other unit stay unchanged.
@@ -104,9 +110,9 @@ p = json.loads(raw).get("projects", {}).get(key) or {}
 sys.exit(0 if p.get("account") == acct and any(c.get("exe") == exe for c in p.get("commands", {}).values()) else 1)' "$1" "$2" "$3" "$started" 2>/dev/null
 }
 
-disable_all() {  # stop and disable both units; succeed only when both are verified inactive
+disable_all() {  # stop and disable the units and the revive timer; succeed only when verified inactive
   local u
-  for u in "$UNIT" "$GUARD"; do
+  for u in "$REVIVE.timer" "$UNIT" "$GUARD"; do
     if [ "$(systemctl show -p LoadState --value "$u" 2>/dev/null)" != not-found ]; then
       sudo systemctl disable --now "$u" || return 1
     fi
@@ -171,7 +177,7 @@ if [ "$ACTION" = remove ]; then
   echo "== Removing $UNIT (open sessions will be archived)"
   disable_all || { echo "ABORT: could not stop/disable $UNIT; nothing deleted"; exit 1; }
   sudo systemctl stop "$CONSOLE" 2>/dev/null || true
-  sudo rm -f "$UNIT_FILE" "$GUARD_FILE"
+  sudo rm -f "$UNIT_FILE" "$GUARD_FILE" "$REVIVE_FILE" "$REVIVE_TIMER"
   sudo systemctl daemon-reload
   # The account stays locked and its egress table stays loaded until the owner deletes it.
   if id "$ACCT" >/dev/null 2>&1; then sudo usermod -L -s /usr/sbin/nologin "$ACCT"; fi
@@ -180,16 +186,33 @@ if [ "$ACTION" = remove ]; then
   echo "   sudo nft delete table inet $TABLE 2>/dev/null; sudo nft delete table inet ${TABLE}_in 2>/dev/null"
   echo "   sudo rm -f /etc/ssh/sshd_config.d/49-$ACCT.conf /etc/systemd/system/user-$(id -u "$ACCT" 2>/dev/null || echo '<uid>').slice.d/49-$ACCT.conf"
   echo "   sudo rm -f /etc/systemd/system/tailscaled.service.d/49-$ACCT-no-localapi.conf; sudo setfacl -x u:$ACCT /run/tailscale 2>/dev/null"
-  echo "   sudo rm -rf $ETC && sudo systemctl daemon-reload && sudo userdel -r $ACCT"
+  echo "   sudo rm -rf $ETC $STATE && sudo systemctl daemon-reload && sudo userdel -r $ACCT"
   exit 0
 fi
 
 # No root write below (including the abort trap) may follow a symlink planted at these paths.
 for f in /etc/claude-op /etc/claude-op/projects "$ETC" "$APPLIED" "$DROPIN_DIR" "$DROPIN" "$ETC/permissions.sha256" \
   "$ETC/push-accepted" "$ETC/check-view.sh" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/guard.sh" "$ETC/egress.nft" \
-  "$ETC/claude" "$ETC/claude.sha256"; do
+  "$ETC/claude" "$ETC/claude.sha256" "$ETC/revive.sh" "$STATE" "$STATE/events.log" "$STATE/revive"; do
   ! sudo test -L "$f" || { echo "ABORT: $f is a symlink"; exit 1; }
 done
+
+# INFER-623: a re-apply ends every open session of the project. Refuse while sessions run unless
+# the owner says so, and leave a line the project's next session can read.
+if systemctl is-active --quiet "$UNIT"; then
+  n=$( { sudo find /sys/fs/cgroup/system.slice/"$UNIT".service -name cgroup.procs -exec cat {} + 2>/dev/null || true; } \
+      | while read -r pid; do cat "/proc/$pid/comm" 2>/dev/null || true; done | { grep -cx claude || true; })
+  if [ "$n" -gt 1 ] && [ "${ALLOW_SESSION_INTERRUPT:-}" != 1 ]; then
+    echo "ABORT: $UNIT has $((n - 1)) open session process(es); they would be archived mid-step."
+    echo "       Warn the project first, then re-run with ALLOW_SESSION_INTERRUPT=1."
+    exit 1
+  fi
+fi
+if sudo test -d "$STATE"; then
+  printf '%s planned restart by project-rc.sh %s (operator); running work in the unit was stopped\n' \
+    "$(date -u +%FT%TZ)" "$ACTION" | sudo tee -a "$STATE/events.log" >/dev/null
+  sudo rm -f "$STATE/revive"
+fi
 
 # From the first host change until verification passes, any abort leaves the units stopped and
 # disabled and the verification record removed. add always (re)starts from stopped: the checks
@@ -574,11 +597,23 @@ sudo tee "$ETC/guard.sh" >/dev/null <<GRD
 # never waits on the scans, which run in their own loop; unreadable = kill, a dead scan loop = kill.
 floor=\$(( $(numfmt --from=iec "$FLOOR") / 1024 ))
 cg=/sys/fs/cgroup/system.slice/$UNIT.service
-kill_unit() {
+kill_unit() {  # \$1 reason, \$2 "memory" when the revive timer may restart the unit later
   echo "\$1: killing $UNIT"
   [ -w "\$cg/cgroup.kill" ] && echo 1 > "\$cg/cgroup.kill"
   systemctl stop --no-block $UNIT.service $CONSOLE.service || true
+  # INFER-623: tell the project's next session what happened (no fork before the kill above).
+  # The marker is empty after a memory kill (revive may restart) and holds "security" after any
+  # other kill, which revive never clears or overrides. One log line per reason and guard run.
+  if [ -n "\${2:-}" ]; then
+    [ -s $STATE/revive ] || : > $STATE/revive
+    [ "\$logged" = memory ] || printf '%(%FT%TZ)T guard killed the unit: %s; it restarts by itself once MemAvailable >= %s\\n' -1 "\$1" "$MEM_MAX + $FLOOR" >> $STATE/events.log
+  else
+    echo security > $STATE/revive
+    [ "\$logged" = "\$1" ] || printf '%(%FT%TZ)T guard killed the unit: %s; it stays stopped until the operator re-applies it\\n' -1 "\$1" >> $STATE/events.log
+  fi
+  logged=\${2:-\$1}
 }
+logged=""
 scan_loop() {
   # Every second, after a 5 s grace for the unit's own precheck to load the tables on start.
   sleep 5
@@ -616,7 +651,7 @@ for name in os.listdir("/proc"):
         if cg in allowed or cg.startswith(allowed[0] + "/"): continue
         if job.fullmatch(cg):
             # INFER-604: its own queued job, run by m5-jobd, spared only when the job unit has its
-            # own PID namespace (an older daemon's job could reach this session through /proc).
+            # own PID namespace (a job of an older daemon could reach this session through /proc).
             unit = cg.rsplit("/", 1)[1]
             if unit not in isolated:  # once per unit and scan, not per process
                 r = subprocess.run(["systemctl", "show", "-p", "PrivatePIDs", "--value", "--", unit],
@@ -638,7 +673,7 @@ scan=\$!
 while :; do
   avail=""
   while read -r k v _; do [ "\$k" = MemAvailable: ] && { avail=\$v; break; }; done < /proc/meminfo
-  if ! [[ \$avail =~ ^[0-9]+\$ ]] || [ "\$avail" -lt "\$floor" ]; then kill_unit "MemAvailable '\$avail' KiB < \$floor KiB"; fi
+  if ! [[ \$avail =~ ^[0-9]+\$ ]] || [ "\$avail" -lt "\$floor" ]; then kill_unit "MemAvailable '\$avail' KiB < \$floor KiB" memory; fi
   kill -0 "\$scan" 2>/dev/null || { kill_unit "scan loop died"; exit 1; }
   sleep 0.2
 done
@@ -729,6 +764,9 @@ PartOf=$UNIT.service
 [Service]
 Type=simple
 ExecStart=$ETC/guard.sh
+Environment=TZ=UTC
+StateDirectory=$UNIT
+StateDirectoryMode=0755
 Restart=always
 RestartSec=1
 OOMScoreAdjust=-1000
@@ -739,6 +777,46 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 GUNIT
+sudo tee "$ETC/revive.sh" >/dev/null <<REV
+#!/bin/bash
+# INFER-623: restart $UNIT after a guard memory kill, once the host has memory again. Only when the
+# guard left its marker (never after an operator stop or a security kill), the unit is still
+# enabled, and no add/remove/login holds the project's lock.
+set -eu
+# Only an EMPTY marker (memory kill); "security" keeps the unit down until the operator re-applies.
+[ -e $STATE/revive ] && [ ! -s $STATE/revive ] || exit 0
+exec 8>/run/lock/claude-rc-$NAME.lock
+flock -n 8 || exit 0
+systemctl is-enabled --quiet $UNIT.service || { rm -f $STATE/revive; exit 0; }
+if systemctl is-active --quiet $UNIT.service; then rm -f $STATE/revive; exit 0; fi
+avail=\$(awk '/^MemAvailable:/ {print \$2}' /proc/meminfo)
+need=\$(( $(numfmt --from=iec "$MEM_MAX") / 1024 + $(numfmt --from=iec "$FLOOR") / 1024 ))
+[ "\$avail" -ge "\$need" ] || exit 0
+if systemctl start $UNIT.service && sleep 15 && systemctl is-active --quiet $UNIT.service \\
+  && [ ! -s $STATE/revive ]; then
+  rm -f $STATE/revive
+  printf '%s restarted by the revive timer (MemAvailable %s KiB); earlier sessions were archived, start a new one\\n' "\$(date -u +%FT%TZ)" "\$avail" >> $STATE/events.log
+fi
+REV
+sudo chown root:root "$ETC/revive.sh"; sudo chmod 0755 "$ETC/revive.sh"
+sudo tee "$REVIVE_FILE" >/dev/null <<RUNIT
+[Unit]
+Description=Restart $UNIT after a guard memory kill (INFER-623)
+[Service]
+Type=oneshot
+ExecStart=$ETC/revive.sh
+NoNewPrivileges=yes
+RUNIT
+sudo tee "$REVIVE_TIMER" >/dev/null <<RTIMER
+[Unit]
+Description=Check every 2 minutes whether $UNIT can be restarted (INFER-623)
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=2min
+[Install]
+WantedBy=timers.target
+RTIMER
+sudo chown root:root "$REVIVE_FILE" "$REVIVE_TIMER"; sudo chmod 0644 "$REVIVE_FILE" "$REVIVE_TIMER"
 sudo tee "$UNIT_FILE" >/dev/null <<UNIT
 [Unit]
 Description=Claude remote-control (m5, project $NAME)
@@ -791,10 +869,10 @@ RestartSec=30
 WantedBy=multi-user.target
 UNIT
 sudo chown root:root "$UNIT_FILE" "$GUARD_FILE"; sudo chmod 0644 "$UNIT_FILE" "$GUARD_FILE"
-current=$(sudo sha256sum "$ETC/egress.nft" "$ETC/claude.sha256" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/guard.sh" "$UNIT_FILE" "$GUARD_FILE" \
+current=$(sudo sha256sum "$ETC/egress.nft" "$ETC/claude.sha256" "$ETC/check-policy.sh" "$ETC/check-egress.sh" "$ETC/guard.sh" "$ETC/revive.sh" "$UNIT_FILE" "$GUARD_FILE" "$REVIVE_FILE" "$REVIVE_TIMER" \
   "$MS" /etc/claude-op/rc-settings.json $(sudo test -f "$DROPIN" && echo "$DROPIN $ETC/check-view.sh"))
 sudo systemctl daemon-reload
-for u in "$UNIT" "$GUARD"; do
+for u in "$UNIT" "$GUARD" "$REVIVE.service" "$REVIVE.timer"; do
   dropins=$(systemctl show -p DropInPaths --value "$u")
   [ -z "$dropins" ] || { echo "ABORT: $u has drop-ins ($dropins); review them"; exit 1; }
 done
@@ -876,6 +954,7 @@ fi
 printf '%s\n' "$current" | sudo tee "$APPLIED" >/dev/null
 # Enable at boot only after every check and the start have succeeded.
 sudo systemctl enable "$UNIT"
+sudo systemctl enable --now "$REVIVE.timer"
 systemctl is-active "$UNIT" || { echo "ABORT: $UNIT stopped after verification"; exit 1; }
 trap - EXIT
 echo "== Done. It shows up as Remote Control environment 'm5-$NAME'. To look at the server's"
