@@ -184,8 +184,8 @@ export function ensureProvisionProfile({ configPath, profile, publicGatewayUrl }
   return profileConfig;
 }
 
-async function keychainItemExists(run, account) {
-  const result = await run("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"], {
+export async function keychainItemExists(run, account, service = KEYCHAIN_SERVICE) {
+  const result = await run("security", ["find-generic-password", "-s", service, "-a", account, "-w"], {
     captureStdout: false,
     timeoutMs: 5_000,
   });
@@ -240,7 +240,7 @@ export async function revokeWithRetries(run, sshTarget, alias, { wait = defaultW
 const KEYCHAIN_TOKEN_SHAPE = /^hs_[a-z]+_[A-Za-z0-9_-]+$/;
 const KEYCHAIN_ACCOUNT_SHAPE = /^[a-z][a-z0-9_-]{0,63}$/;
 
-export async function storeKeychainCredential(run, account, token, { update = false, timeoutMs = 15_000 } = {}) {
+export async function storeKeychainCredential(run, account, token, { update = false, timeoutMs = 15_000, service = KEYCHAIN_SERVICE } = {}) {
   // INFER-602: `script` + `security add-generic-password -w` (prompt mode) does not work when
   // driven from a pipe: the prompt flushes input already written to the pty, so the store hangs
   // or fails. `security -i` reads its command line from stdin instead, which keeps the secret
@@ -248,7 +248,7 @@ export async function storeKeychainCredential(run, account, token, { update = fa
   if (!KEYCHAIN_TOKEN_SHAPE.test(token ?? "") || !KEYCHAIN_ACCOUNT_SHAPE.test(account ?? "")) {
     throw new M5ClientError("keychain_store_invalid", "Refusing to store a value or account with an unexpected shape.");
   }
-  const line = `add-generic-password ${update ? "-U " : ""}-a ${account} -s ${KEYCHAIN_SERVICE} -w ${token}\n`;
+  const line = `add-generic-password ${update ? "-U " : ""}-a ${account} -s ${service} -w ${token}\n`;
   const result = await run("/usr/bin/security", ["-i"], { input: line, captureStdout: false, timeoutMs });
   if (result.code !== 0) {
     throw outputError("Keychain store", result.code, redactText(String(result.stderr ?? ""), [token]));
