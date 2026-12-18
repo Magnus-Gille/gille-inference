@@ -47,7 +47,9 @@ STALE_KEY = "observer-stale"
 REINSTALL_MARKER = "reinstalled"  # see install.sh
 PREFIX = "M5[observe]"
 MORE_LINE = "…and %d more, sent next run (host_snapshot view=alerts)"
-DROPPED_LINE = "…%d more critical alert(s) over the queue limit were not kept (host_snapshot view=alerts)"
+# Counts reports, not distinct alerts: a critical rejected by a full queue on several failed sends
+# is counted once per attempt (Codex r4 on #641).
+DROPPED_LINE = "…%d critical alert report(s) over the queue limit were not kept (host_snapshot view=alerts)"
 SEND_ERRORS = (OSError, urllib.error.URLError, http.client.HTTPException, ValueError)
 
 
@@ -174,11 +176,12 @@ def load_snapshot(obs_dir, now):
     return gen, [a for a in alerts if isinstance(a, dict) and isinstance(a.get("key"), str)]
 
 
-def plan(alerts, gen, state, host="", reinstalled=False, head=None):
+def plan(alerts, gen, state, host="", reinstalled=False, head=None, synthetic=False):
     """(message lines, new state) from the snapshot's alerts and what was already sent.
 
     Only events that fit in this one message (MAX_LINES lines and MAX_TEXT bytes) change the
     state; the rest stay pending and go out on the next run, so a burst never drops an alert.
+    A synthetic snapshot (observer down) only drains the queue and never trims sent history.
     """
     first = state is None
     sent = dict(state["sent"]) if state else {}
@@ -219,11 +222,16 @@ def plan(alerts, gen, state, host="", reinstalled=False, head=None):
         n = len({a["key"] for a in alerts if a.get("severity") == "critical"})
         lines.append("notifier reinstalled; %d critical alert(s) open" % n)
     used = len(("%s %s:" % (PREFIX, host)).encode()) + sum(len(line.encode()) + 1 for line in lines)
+    # Drops carried over from a failed send are always appended, so their line is always reserved
+    # (Codex r4 on #641).
+    carried = state.get("dropped", 0) if state else 0
     taken = 0
     for line, key, is_raise in events:
         size = len(line.encode()) + 1
         left = len(events) - taken - 1  # events after this one, if it is taken
-        reserve = len((MORE_LINE % left).encode()) + len((DROPPED_LINE % left).encode()) + 2 if left > 0 else 0
+        reserve = len((MORE_LINE % left).encode()) + 1 if left > 0 else 0
+        if left > 0 or carried > 0:
+            reserve += len((DROPPED_LINE % (left + carried)).encode()) + 1
         if len(lines) >= MAX_LINES or used + size + reserve > MAX_TEXT:
             break
         lines.append(line)
@@ -242,7 +250,7 @@ def plan(alerts, gen, state, host="", reinstalled=False, head=None):
     dropped = enqueue(pending, new_pending)
     deferred = len(events) - taken - dropped
     # Drops from an earlier failed send are reported with this message (Codex r3 on #641).
-    dropped += state.get("dropped", 0) if state else 0
+    dropped += carried
     if deferred > 0:
         lines.append(MORE_LINE % deferred)
     if dropped > 0:
@@ -250,7 +258,7 @@ def plan(alerts, gen, state, host="", reinstalled=False, head=None):
     # Bound the state. Without a truncated list every inactive key is a pending clear, so only a
     # hard cap may drop one; with a truncated list nothing is cleared and old keys go first.
     cap = MAX_SENT_KEYS if truncated else 2 * MAX_SENT_KEYS
-    if len(sent) > cap:
+    if len(sent) > cap and not synthetic:
         gone = sorted((v, k) for k, v in sent.items() if k not in active)
         for _, k in gone[: len(sent) - cap]:
             del sent[k]
@@ -317,7 +325,8 @@ def main():
         # The queued criticals were seen in a fresh snapshot, so they are still delivered; this
         # snapshot is not trusted to clear anything, as if it were truncated (Codex r3 on #641).
         head = [] if STALE_KEY in state["sent"] else ["CRITICAL: " + alerts + " (the observer may be down)"]
-        lines, new_state, fallback = plan([{"key": "alerts-truncated", "severity": "warning"}], stamp, state, host, False, head)
+        lines, new_state, fallback = plan([{"key": "alerts-truncated", "severity": "warning"}], stamp, state, host, False, head,
+                                         synthetic=True)
         new_state["sent"][STALE_KEY] = stamp
     else:
         lines, new_state, fallback = plan(alerts, gen, state, host, reinstalled)

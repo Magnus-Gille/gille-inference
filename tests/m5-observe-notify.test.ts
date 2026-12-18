@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 
@@ -192,7 +192,7 @@ describe("m5-observe notifier", () => {
     await run();
     const text = received[0].body.text as string;
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(3000);
-    expect(text).toMatch(/…and \d+ more, sent next run \(host_snapshot view=alerts\)(\n…\d+ more critical alert\(s\) over the queue limit were not kept \(host_snapshot view=alerts\))?$/);
+    expect(text).toMatch(/…and \d+ more, sent next run \(host_snapshot view=alerts\)(\n…\d+ critical alert report\(s\) over the queue limit were not kept \(host_snapshot view=alerts\))?$/);
   });
 
   it("at the state cap, raises go first and no pending clear is lost", async () => {
@@ -277,7 +277,7 @@ describe("m5-observe notifier", () => {
     expect(keys.length).toBe(2000);
     expect(keys.filter((k) => k.startsWith("a")).length).toBe(1200 - 9 - 10); // the backlog drains first; every older one still queued is kept
     const text = received[1].body.text as string;
-    expect(text).toMatch(/…\d+ more critical alert\(s\) over the queue limit were not kept/);
+    expect(text).toMatch(/…\d+ critical alert report\(s\) over the queue limit were not kept/);
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(3000);
   });
 
@@ -350,9 +350,38 @@ describe("m5-observe notifier", () => {
     expect(st.dropped).toBe(1); // the new critical did not fit the full queue
     status = 200;
     await run();
-    expect(received[received.length - 1].body.text).toMatch(/…1 more critical alert\(s\) over the queue limit were not kept/);
+    expect(received[received.length - 1].body.text).toMatch(/…1 critical alert report\(s\) over the queue limit were not kept/);
     st = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
     expect(st.dropped).toBe(0);
+  });
+
+  it("keeps sent history while draining the queue with the observer down (Codex r4 on #641)", async () => {
+    snapshot("2026-12-14T22:59:00Z", [SWAP]);
+    await run();
+    const st0 = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+    const sent = Object.fromEntries(Array.from({ length: 2000 }, (_, i) => [`h${String(i).padStart(4, "0")}`, "2026-12-14T22:00:00Z"]));
+    writeFileSync(join(state, "state.json"), JSON.stringify({ ...st0, sent, pending: { p1: "p 1", p2: "p 2", p3: "p 3" } }));
+    snapshot("2026-12-14T22:00:00Z", [SWAP]); // the observer stopped an hour ago
+    await run();
+    const text = received[1].body.text as string;
+    for (const i of [1, 2, 3]) expect(text).toContain(`CRITICAL: p ${i}`);
+    const st = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+    for (const k of Object.keys(sent)) expect(st.sent).toHaveProperty(k); // nothing evicted
+    expect(st.pending).toEqual({});
+  });
+
+  it("leaves room for a carried-over drop notice when the last alert fills the message (Codex r4 on #641)", async () => {
+    snapshot("2026-12-14T22:59:00Z", [SWAP]);
+    await run();
+    const st0 = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+    const h = String(hostname()).replace(/[^\x20-\x7e]/g, "?").slice(0, 40).length;
+    const wide = "".padEnd(300, "\u2603");
+    const pending = { w1: wide, w2: wide, w3: wide, w4: "x".repeat(243 - 60 - h - 5) }; // each line also gets " (cleared since)"
+    writeFileSync(join(state, "state.json"), JSON.stringify({ ...st0, pending, dropped: 5 }));
+    await run();
+    const text = received[1].body.text as string;
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(3000);
+    expect(text).toMatch(/\n…5 critical alert report\(s\) over the queue limit were not kept \(host_snapshot view=alerts\)$/);
   });
 
   it("refuses to run without a usable credential", async () => {

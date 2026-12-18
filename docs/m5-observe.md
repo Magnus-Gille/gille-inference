@@ -148,7 +148,8 @@ The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` 
   512 KiB of state, older ones first, and any newer ones past that are counted in the message as not
   kept. A failed send marks nothing as sent but still queues every critical it saw (after the first
   delivery; before it, no state is written, so the install's delivery proof holds); criticals that
-  did not fit the queue then are counted and reported in the next delivered message.
+  did not fit the queue then are counted and reported in the next delivered message (the count is
+  of reports: one alert rejected on several failed sends counts once per attempt).
 - **Why a diff, not a log:** there is no log cursor, so a torn read, a log rewrite or a clock step
   cannot skip an alert. A critical that appears and clears between two runs (about a minute) is
   not seen. An alert that dips back to a warning stays "sent" until it disappears, so a value
@@ -157,7 +158,8 @@ The collector stays network-free. A separate oneshot, `m5-observe-notify.timer` 
 - **Stale snapshots:** a snapshot more than 5 minutes off the clock is not used to raise or clear
   anything. Once the notifier has state, a missing or stale snapshot is itself pushed once as a
   critical `observer-stale` alert, so a dead observer is not silent. Queued criticals and the
-  count of lost ones still drain while the observer is down; nothing is marked cleared then.
+  count of lost ones still drain while the observer is down; nothing is marked cleared and no sent
+  history is trimmed then.
 - **First run:** the first run (no state) always sends a message, even when nothing is critical,
   so installing it proves the credential and the sandboxed route. On a reinstall `install` creates
   a `reinstalled` marker in the state directory (as `m5-notify`, without following links); the next
