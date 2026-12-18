@@ -323,6 +323,38 @@ describe("m5-observe notifier", () => {
     expect(received[1].body.text).not.toContain("notifier started");
   });
 
+  it("drains the queue after the observer stops, without claiming clears (Codex r3 on #641)", async () => {
+    const many = Array.from({ length: 12 }, (_, i) => ({ key: `s${String(i).padStart(2, "0")}`, kind: "exposed_listener", severity: "critical", text: `s ${i}` }));
+    snapshot("2026-12-14T22:59:00Z", many);
+    await run(); // 9 sent, 3 queued
+    snapshot("2026-12-14T22:00:00Z", many); // the observer stopped an hour ago
+    await run();
+    const text = received[1].body.text as string;
+    expect(text).toContain("CRITICAL: observer snapshot is");
+    for (const i of [9, 10, 11]) expect(text).toContain(`CRITICAL: s ${i}`);
+    expect(text).not.toContain("cleared");
+    await run();
+    expect(received).toHaveLength(2); // the observer-down notice is not repeated
+  });
+
+  it("reports criticals lost by a failed send on the next delivery (Codex r3 on #641)", async () => {
+    snapshot("2026-12-14T22:59:00Z", [SWAP]);
+    await run();
+    const full = Object.fromEntries(Array.from({ length: 2000 }, (_, i) => [`q${String(i).padStart(4, "0")}`, `q ${i}`]));
+    const st0 = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+    writeFileSync(join(state, "state.json"), JSON.stringify({ ...st0, pending: full }));
+    snapshot("2026-12-14T22:59:30Z", [LISTENER]);
+    status = 500;
+    await run();
+    let st = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+    expect(st.dropped).toBe(1); // the new critical did not fit the full queue
+    status = 200;
+    await run();
+    expect(received[received.length - 1].body.text).toMatch(/…1 more critical alert\(s\) over the queue limit were not kept/);
+    st = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+    expect(st.dropped).toBe(0);
+  });
+
   it("refuses to run without a usable credential", async () => {
     snapshot("2026-12-14T22:59:00Z", [LISTENER]);
     writeFileSync(join(cred, "ratatoskr"), "RATATOSKR_SEND_API_KEY=\n");
