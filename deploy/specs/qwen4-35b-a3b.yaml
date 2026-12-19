@@ -26,6 +26,10 @@
 #   Tool calls: scripts/toolcall-agentic-gate.py is NOT_QUALIFIED on this runtime (tool_choice
 #   none/required, marker leaks, missing finish_reason), the same llama.cpp chat-template pattern
 #   as INFER-541. Agentic tasks passed. Tool calls are unqualified until a runtime passes the gate.
+# INFER-648 (2026-12-19): cache_ram_mib 2048 -> 16384. Diagnosis on organic agentic traffic: with
+#   -np 1 two concurrent sessions evict each other's slot state and the 2 GiB host-RAM prompt cache
+#   cannot hold a 60k+ token state, so turns fell back to full re-prefill (~45 s at ~1.5k tok/s).
+#   This is step A of the experiment; request_log.prefill_tokens measures the effect.
 # /operator-resolve/ paths must be replaced with stable non-scratch operator paths kept in the
 # private operations tracker.
 key: qwen4-35b-a3b
@@ -42,7 +46,7 @@ jinja: true
 fa: on
 reasoning_format: auto
 reasoning: auto
-cache_ram_mib: 2048
+cache_ram_mib: 16384
 ctk: q8_0
 ctv: q8_0
 ttl: 1800
