@@ -321,7 +321,7 @@ describe("op canary", () => {
     host.files.set(`${REPO}/deploy/canary/current.json`, { text: CONFIG.replace('"windowSeconds": 5400', '"windowSeconds": 3600'), mode: 0o644 });
     expect(await act(host, "plan")).toBe(0);
     const text = host.out.join("\n");
-    expect(text).toContain("RuntimeMaxSec=3060s");
+    expect(text).toContain("RuntimeMaxSec=3000s");
     expect(text).toContain("senast 60 min efter start");
   });
 

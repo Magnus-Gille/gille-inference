@@ -14,8 +14,10 @@ import {
   parseCanaryConfig,
   readSuiteResults,
   renderCanarySummary,
+  fenceTooShortProblem,
   lateStartProblem,
   residencyProblems,
+  unitLatestEndMs,
   startFloorViolation,
   serverArgv,
   suiteArgv,
@@ -105,6 +107,18 @@ describe("canary config", () => {
     const end = Date.parse("2026-12-21T01:30:00Z");
     expect(lateStartProblem(end - 5400_000 + 30_000, end, 5400)).toBeNull();
     expect(lateStartProblem(end - 5400_000 + 61_000, end, 5400)).toMatch(/61 s after the planned start/);
+  });
+
+  it("starts no server unless the granted fence outlives the unit's latest end", () => {
+    const end = Date.parse("2026-12-21T01:30:00Z");
+    for (const win of [2400, 5400]) {
+      // The runner requests a fence ending 180 s before the window end: that must suffice.
+      expect(fenceTooShortProblem(end - 180_000, end, win)).toBeNull();
+      expect(unitLatestEndMs(end, win) + 60_000).toBeLessThanOrEqual(end - 180_000);
+      // A gateway that grants less is refused.
+      expect(fenceTooShortProblem(end - 600_000, end, win)).toMatch(/granted fence ends/);
+    }
+    expect(fenceTooShortProblem(Number.NaN, end, 5400)).toMatch(/unreadable/);
   });
 
   it("defaults the start floor to the running floor and enforces a configured one", () => {

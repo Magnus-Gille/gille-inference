@@ -59,6 +59,7 @@ import {
   parseCanaryConfig,
   readSuiteResults,
   renderCanarySummary,
+  fenceTooShortProblem,
   lateStartProblem,
   residencyProblems,
   startFloorViolation,
@@ -479,9 +480,16 @@ async function main(): Promise<void> {
   const windowEnd = windowEndRaw === undefined ? NaN : Date.parse(windowEndRaw);
   if (!windowEndRaw || !/Z$/.test(windowEndRaw) || !Number.isFinite(windowEnd)) throw new Error("--window-end <ISO-8601 UTC, ending in Z> is required");
   if (outRootArg === undefined) throw new Error("--out-root is required");
-  windowTtlSeconds(Date.now(), windowEnd, config.windowSeconds);
+  // Timing problems at unit start are recorded in the receipt like any preflight problem, so
+  // `finish` can verify the end state and revoke the key instead of stopping at a missing receipt.
+  const timingProblems: string[] = [];
+  try {
+    windowTtlSeconds(Date.now(), windowEnd, config.windowSeconds);
+  } catch (err) {
+    timingProblems.push(errorText(err));
+  }
   const late = lateStartProblem(Date.now(), windowEnd, config.windowSeconds);
-  if (late !== null) throw new Error(late);
+  if (late !== null) timingProblems.push(late);
   const apiKey = readMaintenanceKey(process.env);
   assertKeyShape(apiKey);
   mkdirSync(outRootArg, { recursive: true, mode: 0o700 });
@@ -489,12 +497,14 @@ async function main(): Promise<void> {
   mkdirSync(outDir, { mode: 0o700 });
 
   const pre = await staticProblems(inputs, outRootArg);
+  pre.problems.unshift(...timingProblems);
   const summary = { ...pre.facts, windowEnd: windowEndRaw };
   writeFileSync(join(outDir, "plan.json"), `${JSON.stringify(summary, null, 2)}\n`, { mode: 0o600 });
   const fetchImpl = boundFetch([inputs.gatewayOrigin, LLAMASWAP_ORIGIN, canaryOrigin(config)]);
   if (pre.problems.length > 0) {
     const inactive = await windowInactive(inputs.gatewayOrigin, apiKey, fetchImpl);
     writeFileSync(join(outDir, "receipt.json"), `${JSON.stringify({ ...summary, verdict: "NO-GO", stopReason: null, anomaly: null, startError: `preflight failed: ${pre.problems.join("; ")}`, closeError: null, windowOpened: false, windowClosed: inactive, serversStopped: true, residency: [], residencyRead: true, keySelfRevoked: false, arms: [] }, null, 2)}\n`, { mode: 0o600 });
+    log(`preflight failed: ${pre.problems.join("; ")}`);
     throw new Error(`preflight failed: ${pre.problems.join("; ")}`);
   }
   const baseline: GuardBaseline = { oomKill: pre.sample.oomKill!, protectedUnits: pre.units };
@@ -532,6 +542,9 @@ async function main(): Promise<void> {
         runChild: async (_command, opened, windowSignal, childDeadlineAt) => {
           windowOpened = true;
           log(`window open (exclusive) until ${new Date(childDeadlineAt).toISOString()} for the arms`);
+          // The unit's worst-case end (late start + RuntimeMaxSec + stop grace + slack) must fall
+          // inside the fence the gateway actually granted; otherwise no server starts.
+          const shortFence = fenceTooShortProblem(Date.parse(opened.expiresAt), windowEnd, config.windowSeconds);
           const guard = new AbortController();
           const signal = AbortSignal.any([windowSignal, termination.signal, guard.signal]);
           const checkWindow = windowChecker(inputs.gatewayOrigin, apiKey, opened.startedAt, fetchImpl);
@@ -585,6 +598,7 @@ async function main(): Promise<void> {
           }, SAMPLE_MS);
           try {
             // A fresh check after the drain and before any server starts.
+            if (shortFence !== null) trip(shortFence);
             await tick();
             await checkWindow(signal).catch((err: unknown) => trip(errorText(err)));
             for (const arm of config.arms) {

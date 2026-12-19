@@ -30,9 +30,9 @@ export interface CanaryConfig {
   port: number;
   windowSeconds: number;
   /**
-   * Usable host memory the canary needs before its first server starts (GiB). Below it the run
-   * stops without starting a server: a large model must not squeeze resident production models.
-   * Defaults to the 8 GiB floor.
+   * Usable host memory the canary needs before every server launch (GiB), also checked by
+   * `op canary` before sudo. Below it a required arm stops the run and an optional arm is skipped,
+   * so a large model never squeezes resident production models. Defaults to the 8 GiB floor.
    */
   minStartUsableGiB: number;
   arms: CanaryArm[];
@@ -167,6 +167,35 @@ export function startFloorViolation(config: Pick<CanaryConfig, "minStartUsableGi
 
 /** The unit may start at most this long after the planned start (its RuntimeMaxSec assumes it). */
 export const MAX_START_DELAY_MS = 60_000;
+
+/** systemd stop grace for the canary unit (KillMode=mixed, then SIGKILL). */
+export const CANARY_STOP_TIMEOUT_SECONDS = 5 * 60;
+/**
+ * The unit, including its stop grace, must be gone before the gateway fence ends. The runner asks
+ * for a fence ending at most 180 s before the approved window end (60 s drain + 120 s end margin);
+ * 60 s cover the allowed late start and another 60 s are slack for rounding and GPU teardown after
+ * SIGKILL.
+ */
+export const CANARY_UNIT_FENCE_MARGIN_SECONDS = 180 + 60 + 60;
+/** Slack the granted fence must leave after the unit's worst-case end. */
+const FENCE_SLACK_MS = 60_000;
+
+export function unitRuntimeMaxSeconds(windowSeconds: number): number {
+  return windowSeconds - CANARY_STOP_TIMEOUT_SECONDS - CANARY_UNIT_FENCE_MARGIN_SECONDS;
+}
+
+/** Latest moment the unit can still exist: latest allowed start + RuntimeMaxSec + stop grace. */
+export function unitLatestEndMs(windowEndMs: number, windowSeconds: number): number {
+  const latestStart = windowEndMs - windowSeconds * 1000 + MAX_START_DELAY_MS;
+  return latestStart + (unitRuntimeMaxSeconds(windowSeconds) + CANARY_STOP_TIMEOUT_SECONDS) * 1000;
+}
+
+/** Why no server may start under this granted fence, or null (fence covers the unit plus slack). */
+export function fenceTooShortProblem(fenceExpiresAtMs: number, windowEndMs: number, windowSeconds: number): string | null {
+  const needed = unitLatestEndMs(windowEndMs, windowSeconds) + FENCE_SLACK_MS;
+  if (Number.isFinite(fenceExpiresAtMs) && fenceExpiresAtMs >= needed) return null;
+  return `the granted fence ends ${Number.isFinite(fenceExpiresAtMs) ? new Date(fenceExpiresAtMs).toISOString() : "at an unreadable time"}, before the unit's latest end plus slack (${new Date(needed).toISOString()})`;
+}
 
 /** Why the runner may not start this late, or null. windowEnd = planned start + windowSeconds. */
 export function lateStartProblem(nowMs: number, windowEndMs: number, windowSeconds: number): string | null {

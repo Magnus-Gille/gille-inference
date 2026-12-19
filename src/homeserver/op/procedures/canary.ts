@@ -9,15 +9,16 @@
  * stops it, and releases the window only once the server is proven gone. The tool never loads a
  * model in llama-swap and never changes the roster, the gateway configuration or production keys.
  *
- * Lifetimes (start = moment of confirmation):
- *   RuntimeMaxSec 1h28m  <  window end start+90min  <  key expiry (≥ 1h48m left at start, 2.5h at mint)
- * The runner's window TTL ends 2 minutes before the window end and leaves the last 15 minutes for
- * cleanup; TimeoutStopSec=5min covers a graceful stop (server SIGTERM 30 s, then close).
+ * Lifetimes (start = moment of confirmation, 90-minute window):
+ *   RuntimeMaxSec 1h20m + TimeoutStopSec 5min (+ ≤ 60 s late start)  <  gateway fence (ends ≤ 3 min
+ *   before the window end, verified against the granted expiresAt)  <  window end  <  key expiry.
+ * The runner leaves the last 15 minutes of the fence for cleanup; unitRuntimeMaxSeconds() in
+ * release-canary.ts holds the arithmetic.
  */
 import { join } from "node:path";
 
 import { GATE_B_LIMITS, gatewayOriginFromEnv, parseHostSample } from "../../gate-b-calibration.js";
-import { CANARY_LIMITS, parseCanaryConfig, startFloorViolation, type CanaryConfig } from "../../release-canary.js";
+import { CANARY_LIMITS, CANARY_STOP_TIMEOUT_SECONDS, parseCanaryConfig, startFloorViolation, unitRuntimeMaxSeconds, type CanaryConfig } from "../../release-canary.js";
 import type { ErrorEntry } from "../errors.js";
 import { OpError } from "../errors.js";
 import type { CommandResult } from "../host.js";
@@ -43,16 +44,8 @@ export const CANARY_INPUTS_PATTERN = "^(HOMESERVER_GPU_SERVING_PCI_ADDRESS|HOMES
 
 /** The longest window a config may ask for; the unit's lifetimes follow the config's own window. */
 export const WINDOW_SECONDS = CANARY_LIMITS.maxWindowSeconds;
-export const STOP_TIMEOUT_SECONDS = 5 * 60;
-/**
- * The unit, including its stop grace, must be gone before the gateway fence ends. The fence ends at
- * most 180 s before the approved window end (60 s drain + 120 s end margin in the runner's TTL);
- * another 60 s cover a slow unit start (the runner refuses to start later than that).
- */
-export const UNIT_FENCE_MARGIN_SECONDS = 180 + 60;
-export function unitRuntimeMaxSeconds(windowSeconds: number): number {
-  return windowSeconds - STOP_TIMEOUT_SECONDS - UNIT_FENCE_MARGIN_SECONDS;
-}
+export const STOP_TIMEOUT_SECONDS = CANARY_STOP_TIMEOUT_SECONDS;
+export { unitRuntimeMaxSeconds };
 export const RUNTIME_MAX_SECONDS = unitRuntimeMaxSeconds(WINDOW_SECONDS);
 export const KEY_MARGIN_SECONDS = 15 * 60;
 export const KEY_TTL_SECONDS = 9000;
