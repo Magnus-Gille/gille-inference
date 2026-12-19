@@ -167,6 +167,46 @@ describe("task exposure storage and lookup", () => {
 });
 
 describe("historical exposure backfill", () => {
+  it("reads the owner log in bounded batches so startup memory stays flat (INFER-646)", () => {
+    const db = makeDb();
+    db.exec(`
+      CREATE TABLE owner_request_log (
+        id INTEGER PRIMARY KEY, ts TEXT NOT NULL, route TEXT NOT NULL, messages_json TEXT NOT NULL
+      );
+    `);
+    const insert = db.prepare(`INSERT INTO owner_request_log VALUES (?, ?, ?, ?)`);
+    const total = 1200;
+    db.transaction(() => {
+      for (let id = 1; id <= total; id++) {
+        insert.run(id, "2026-07-10T10:00:00.000Z", id % 2 === 0 ? "mcp" : "chat",
+          JSON.stringify([{ role: "user", content: `owner task ${id}` }]));
+      }
+    })();
+
+    let maxRowsPerRead = 0;
+    const realPrepare = db.prepare.bind(db);
+    (db as unknown as { prepare: typeof db.prepare }).prepare = ((sql: string) => {
+      const stmt = realPrepare(sql);
+      if (!/FROM\s+owner_request_log/i.test(sql)) return stmt;
+      const realAll = stmt.all.bind(stmt);
+      (stmt as unknown as { all: typeof stmt.all }).all = ((...args: unknown[]) => {
+        const rows = (realAll as (...a: unknown[]) => unknown[])(...args);
+        maxRowsPerRead = Math.max(maxRowsPerRead, rows.length);
+        return rows;
+      }) as typeof stmt.all;
+      (stmt as unknown as { iterate: unknown }).iterate = () => {
+        throw new Error("owner_request_log must be read in explicit bounded batches");
+      };
+      return stmt;
+    }) as typeof db.prepare;
+
+    const first = backfillTaskExposures(db, "2026-07-14T20:04:00.000Z");
+    expect(first).toMatchObject({ ownerRowsScanned: total, eventsImported: total });
+    expect(maxRowsPerRead).toBeGreaterThan(0);
+    expect(maxRowsPerRead).toBeLessThanOrEqual(500);
+    expect(backfillTaskExposures(db, "2026-07-14T20:05:00.000Z").eventsImported).toBe(0);
+  });
+
   it("imports full owner messages and provably-complete excerpts idempotently, skipping truncation", () => {
     const db = makeDb();
     db.exec(`
