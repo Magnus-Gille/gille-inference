@@ -92,8 +92,8 @@ export const DEFAULT_PAIRS: ReadonlyArray<readonly [string, string]> = [
  * silent per-host filter would make the plan depend on the day's free memory.
  */
 export function selectPairs(args: readonly string[], evictsBeforeLoad: boolean): ReadonlyArray<readonly [string, string]> {
+  const explicit = flags("--pair", args); // validates every --pair first, even with --no-pairs
   if (args.includes("--no-pairs")) return [];
-  const explicit = flags("--pair", args);
   if (explicit.length > 0) return parsePairs(explicit);
   return evictsBeforeLoad ? DEFAULT_PAIRS : [];
 }
@@ -200,8 +200,16 @@ function flag(name: string, args: string[]): string | undefined {
   return i >= 0 ? args[i + 1] : undefined;
 }
 
-function flags(name: string, args: readonly string[]): string[] {
-  return args.flatMap((a, i) => (a === name && args[i + 1] !== undefined ? [args[i + 1]!] : []));
+/** Values of a repeated option. An option without a value (last, or followed by another `--x`) throws. */
+export function flags(name: string, args: readonly string[]): string[] {
+  return args.flatMap((a, i) => {
+    if (a !== name) return [];
+    const value = args[i + 1];
+    // Why (INFER-558, Codex #675 P2): a bare trailing `--pair` used to vanish and silently select
+    // the default plan; a missing operand must fail closed instead.
+    if (value === undefined || value.startsWith("--")) throw new Error(`${name} needs a value`);
+    return [value];
+  });
 }
 
 
@@ -299,6 +307,28 @@ interface Inputs {
   runnerRelease: string | null;
 }
 
+/**
+ * The plan and its memory need from the roster snapshot, the budget list and the arguments.
+ * The config file is only a snapshot; it does not prove how the RUNNING llama-swap swaps. Until
+ * eviction is verified against the running backend, a pair always counts both budgets (the
+ * conservative sum) and no default pairs are planned. The file's own reading is reported, not
+ * used (INFER-624, Codex range P1).
+ */
+export function planFromSnapshot(config: string, rawBudgets: string | undefined, args: readonly string[]) {
+  const parsed = parseHostMemoryBudgets(rawBudgets);
+  if (parsed.invalid.length > 0) throw new Error("the budget list has invalid entries");
+  const evictsBeforeLoad = false;
+  const pairs = selectPairs(args, evictsBeforeLoad);
+  const plan = buildGateBPlan({ roster: existingKeys(config), budgeted: new Set(parsed.budgets.keys()), pairs });
+  return {
+    plan,
+    parsed,
+    evictsBeforeLoad,
+    fileSuggestsEviction: rosterEvictsBeforeLoad(config),
+    requiredUsableBytes: requiredUsableBytes(plan, parsed.budgets, evictsBeforeLoad),
+  };
+}
+
 async function readInputs(args: string[]): Promise<Inputs> {
   const configPath = process.env["LLAMASWAP_CONFIG"] ?? "/etc/gille-inference/llama-swap/config.yaml";
   const envPath = process.env["GATE_B_GATEWAY_ENV"] ?? "/etc/gille-inference/gateway/gateway.env";
@@ -310,12 +340,7 @@ async function readInputs(args: string[]): Promise<Inputs> {
     if (process.env["GATE_B_BUDGETS"] === undefined) throw new Error(`cannot read ${envPath}; set GATE_B_BUDGETS or GATE_B_GATEWAY_ENV`);
   }
   const rawBudgets = process.env["GATE_B_BUDGETS"] ?? envFileValue(envText, "HOMESERVER_HOST_MEMORY_MODEL_BUDGETS_GIB");
-  const parsed = parseHostMemoryBudgets(rawBudgets);
-  if (parsed.invalid.length > 0) throw new Error("the budget list has invalid entries");
-  // See the eviction comment below: until eviction is verified, a pair counts both budgets.
-  const evictsBeforeLoad = false;
-  const pairs = selectPairs(args, evictsBeforeLoad);
-  const plan = buildGateBPlan({ roster: existingKeys(config), budgeted: new Set(parsed.budgets.keys()), pairs });
+  const { plan, parsed, evictsBeforeLoad, fileSuggestsEviction, requiredUsableBytes: required } = planFromSnapshot(config, rawBudgets, args);
   const liveTree = process.env["GATE_B_LIVE_TREE"] ?? "/home/magnus/home-server-eval";
   let liveRelease: string | null = null;
   try {
@@ -325,13 +350,9 @@ async function readInputs(args: string[]): Promise<Inputs> {
   try {
     runnerRelease = (await run("git", ["rev-parse", "HEAD"], { env: childEnvironmentWithoutMaintenanceKey(process.env), timeout: 10_000 })).stdout.trim();
   } catch { /* recorded as null */ }
-  // The config file is only a snapshot; it does not prove how the RUNNING llama-swap swaps. Until
-  // eviction is verified against the running backend, a pair always counts both budgets (the
-  // conservative sum). The file's own reading is reported, not used (INFER-624, Codex range P1).
-  const fileSuggestsEviction = rosterEvictsBeforeLoad(config);
   return {
     plan,
-    requiredUsableBytes: requiredUsableBytes(plan, parsed.budgets, evictsBeforeLoad),
+    requiredUsableBytes: required,
     evictsBeforeLoad,
     fileSuggestsEviction,
     budgets: parsed.budgets,

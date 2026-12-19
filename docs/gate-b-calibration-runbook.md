@@ -15,8 +15,8 @@ decision on INFER-352.
    (budgets and serving GPU PCI address), the live release (`.deployed-commit`) and the protected
    units (`home-gateway`, `llama-swap`, `cloudflared` by default) with `systemctl show`.
 2. Plans: every roster model without a budget once, five cycles of each big model
-   (qwen3-coder-next-80b, gpt-oss-120b, qwen35-122b-a10b), then up to six pairwise swaps (three
-   by default). The plan fails closed above 39 loads; the 40th is reserved for restoration.
+   (qwen3-coder-next-80b, gpt-oss-120b, qwen35-122b-a10b), then up to six pairwise swaps chosen
+   with `--pair a:b` (none by default while a pair counts both budgets; see "Memory headroom"). The plan fails closed above 39 loads; the 40th is reserved for restoration.
 3. Talks only to the gateway's own configured listener (`HOMESERVER_HOST`/`HOMESERVER_PORT` from
    the snapshot, loopback or a Tailscale address only; default `127.0.0.1:8080`) and llama-swap at
    `http://127.0.0.1:8091`, and refuses redirects; URL overrides are rejected. Errors are logged

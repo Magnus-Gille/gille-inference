@@ -39,6 +39,8 @@ import {
   selfRevoke,
   selectPairs,
   DEFAULT_PAIRS,
+  planFromSnapshot,
+  flags,
 } from "../scripts/gate-b-calibration.js";
 import { manualWarmupRequest } from "../src/homeserver/manual-promotion.js";
 
@@ -959,6 +961,23 @@ describe("selectPairs (INFER-558, 2026-12-19)", () => {
   });
   it("uses the default pairs once eviction is verified", () => {
     expect(selectPairs([], true)).toBe(DEFAULT_PAIRS);
+  });
+  it("rejects a --pair without a value instead of falling back to the defaults (Codex #675 P2)", () => {
+    expect(() => selectPairs(["--pair"], false)).toThrow(/--pair needs a value/);
+    expect(() => selectPairs(["--pair", "--no-pairs"], false)).toThrow(/--pair needs a value/);
+    expect(() => flags("--protected", ["--protected"])).toThrow(/needs a value/);
+  });
+  it("a group-free roster snapshot does not unlock default pairs or the larger-of-two rule (Codex #675 P3)", () => {
+    const config = ["models:", '  "qwen3-coder-next-80b":', '  "gpt-oss-120b":', '  "qwen35-122b-a10b":', '  "small":', ""].join("\n");
+    const budgets = "qwen3-coder-next-80b=59:43,gpt-oss-120b=74:55,qwen35-122b-a10b=94:65,small=8:4";
+    const defaults = planFromSnapshot(config, budgets, []);
+    expect(defaults.fileSuggestsEviction).toBe(true);
+    expect(defaults.evictsBeforeLoad).toBe(false);
+    expect(defaults.plan.pairs).toEqual([]);
+    expect(defaults.requiredUsableBytes).toBe((94 + 8) * 1024 ** 3);
+    const explicit = planFromSnapshot(config, budgets, ["--pair", "gpt-oss-120b:qwen35-122b-a10b"]);
+    expect(explicit.plan.pairs).toEqual([["gpt-oss-120b", "qwen35-122b-a10b"]]);
+    expect(explicit.requiredUsableBytes).toBe((74 + 94 + 8) * 1024 ** 3);
   });
   it("honours explicit choices either way", () => {
     expect(selectPairs(["--pair", "a:b"], false)).toEqual([["a", "b"]]);
