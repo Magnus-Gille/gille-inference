@@ -317,6 +317,14 @@ backend failures count toward RPM; quota refusals do not; token usage is reconci
 caller usage, alias or key hash is returned. `list_models` retains its existing output schema.
 
 Validated MCP `ask` inference attempts include their correlation UUID in `_meta.request_id`, including failures.
+Optional `require_resident: true` (boolean; advertised in `ask.inputSchema.properties`) re-checks the
+backend running snapshot after admission (holding the slot) immediately before forwarding to
+`/chat/completions`: if the model is not `ready`, it fails closed unbilled with
+`isError: true`, `_meta.m5_code: "not_resident"`, `retryable: false`, and no backend chat request
+(a failed running-snapshot observation fails closed unbilled with `_meta.m5_code: "upstream_error"`
+and `reason: "upstream_connection_failed"`). When `hostMemoryAdmission` is active, residency is
+checked before memory admission as well so a cold model never allocates a start lease. Omission
+preserves existing behaviour.
 A temporary refusal adds `m5_code:model_temporarily_unavailable`, `retryable:true`,
 `retry_after_seconds:1..30`, and `backoff {scope:key_model, retry_after_seconds, unavailable_until}`.
 The UUID identifies the distinct `/mcp/ask` request-log row, not the outer `/mcp` transport row.

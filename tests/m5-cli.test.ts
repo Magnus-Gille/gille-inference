@@ -541,6 +541,181 @@ describe("m5 command surface", () => {
     }
   });
 
+  it("runs a default resident-model inference probe in doctor, supports --no-inference, and exits 1 on backend failure", async () => {
+    const TOOLS = [
+      "list_models", "model_status", "ask", "code_loop_start",
+      "code_loop_status", "code_loop_result", "record_adoption_evidence",
+    ];
+    const makeFetch = (askStatus: number, residency = "resident") => {
+      const seen: string[] = [];
+      const fetchFn: typeof fetch = async (input, init) => {
+        const url = new URL(String(input));
+        if (url.pathname === "/portal/me") {
+          return new Response(JSON.stringify({ alias: "doctor-agent", tier: "owner", scope: "agent" }));
+        }
+        if (url.pathname === "/healthz") return new Response(JSON.stringify({ codeLoopTransport: "available" }));
+        const request = JSON.parse(String(init?.body)) as {
+          id: number; method: string; params?: { name?: string; arguments?: Record<string, unknown> };
+        };
+        if (request.method === "tools/list") {
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: {
+            tools: TOOLS.map((name) => ({
+              name,
+              inputSchema: name === "ask"
+                ? { type: "object", properties: { require_resident: { type: "boolean" } } }
+                : { type: "object" },
+            })),
+          } }));
+        }
+        const name = request.params?.name ?? "";
+        seen.push(`${url.host}:${name}`);
+        if (name === "list_models") {
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: {
+            content: [{ type: "text", text: "Models available to you:\n- mellum — very fast" }],
+            isError: false,
+          } }));
+        }
+        if (name === "model_status") {
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: {
+            isError: false,
+            structuredContent: { model: "mellum", residency, backoff: null },
+          } }));
+        }
+        if (name === "ask") {
+          expect(request.params?.arguments?.require_resident).toBe(true);
+          if (askStatus !== 200) return new Response(`boom ${SECRET}`, { status: askStatus });
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: {
+            isError: false,
+            structuredContent: { model: "mellum", text: "UNSAFE_CLI_RESPONSE", finish_reason: "stop", truncated: false },
+          } }));
+        }
+        throw new Error(`unexpected tool ${name}`);
+      };
+      return { seen, fetchFn };
+    };
+    const config = { version: 1, profiles: { codex: {
+      publicGatewayUrl: PUBLIC_URL,
+      privateGatewayUrl: "http://private-gateway.invalid:8080",
+    } } };
+    const publicHost = new URL(PUBLIC_URL).host;
+    const privateHost = "private-gateway.invalid:8080";
+
+    const okOut = sink();
+    const okErr = sink();
+    const okTransport = makeFetch(200);
+    expect(await main(["--profile", "codex", "doctor"], {
+      input: Readable.from([]), output: okOut.stream, error: okErr.stream,
+      configLoader: () => config, credentialStore: { resolve: async () => SECRET }, fetch: okTransport.fetchFn,
+    })).toBe(0);
+    expect(JSON.parse(okOut.text())).toMatchObject({
+      status: "mcp_reachable",
+      health_scope: "mcp_catalogue_and_inference_probe",
+      inference: { public: "succeeded", private: "not_checked" },
+      inference_probe: { status: "succeeded", route: "public" },
+    });
+    expect(okTransport.seen).toContain(`${publicHost}:model_status`);
+    expect(okTransport.seen).toContain(`${publicHost}:ask`);
+    expect(okTransport.seen).not.toContain(`${privateHost}:ask`);
+    expect(okOut.text()).not.toContain("UNSAFE_CLI_RESPONSE");
+    expect(okOut.text()).not.toContain("mellum");
+    expect(okOut.text()).not.toContain(SECRET);
+    expect(okErr.text()).toBe("");
+
+    const failOut = sink();
+    const failErr = sink();
+    const failTransport = makeFetch(502);
+    expect(await main(["--profile", "codex", "--private", "doctor"], {
+      input: Readable.from([]), output: failOut.stream, error: failErr.stream,
+      configLoader: () => config, credentialStore: { resolve: async () => SECRET }, fetch: failTransport.fetchFn,
+    })).toBe(1);
+    expect(JSON.parse(failOut.text())).toMatchObject({
+      status: "degraded",
+      diagnostic_code: "inference_probe_failed",
+      health_scope: "mcp_catalogue_and_inference_probe",
+      inference: { public: "not_checked", private: "failed" },
+      inference_probe: { status: "failed", route: "private", diagnostic_code: "upstream_http_error", http_status: 502 },
+    });
+    expect(failTransport.seen.filter((entry) => entry.endsWith(":ask"))).toEqual([`${privateHost}:ask`]);
+    expect(failOut.text()).not.toContain(SECRET);
+
+    const optOut = sink();
+    const optOutErr = sink();
+    const optOutTransport = makeFetch(200);
+    expect(await main(["--profile", "codex", "doctor", "--no-inference"], {
+      input: Readable.from([]), output: optOut.stream, error: optOutErr.stream,
+      configLoader: () => config, credentialStore: { resolve: async () => SECRET }, fetch: optOutTransport.fetchFn,
+    })).toBe(0);
+    expect(JSON.parse(optOut.text())).toMatchObject({
+      status: "mcp_reachable",
+      health_scope: "mcp_catalogue_only",
+      inference: { public: "not_checked", private: "not_checked" },
+      inference_probe: { status: "not_checked", route: "public", reason: "opted_out" },
+    });
+    expect(optOutTransport.seen.some((entry) => entry.endsWith(":model_status") || entry.endsWith(":ask"))).toBe(false);
+
+    const noResidentOut = sink();
+    const noResidentErr = sink();
+    expect(await main(["--profile", "codex", "doctor"], {
+      input: Readable.from([]), output: noResidentOut.stream, error: noResidentErr.stream,
+      configLoader: () => config, credentialStore: { resolve: async () => SECRET }, fetch: makeFetch(200, "not_resident").fetchFn,
+    })).toBe(0);
+    expect(JSON.parse(noResidentOut.text())).toMatchObject({
+      status: "mcp_reachable",
+      inference_probe: { status: "not_checked", route: "public", reason: "no_resident_model" },
+    });
+
+    const unavailableOut = sink();
+    const unavailableErr = sink();
+    expect(await main(["--profile", "codex", "doctor"], {
+      input: Readable.from([]), output: unavailableOut.stream, error: unavailableErr.stream,
+      configLoader: () => config, credentialStore: { resolve: async () => SECRET }, fetch: makeFetch(200, "unavailable").fetchFn,
+    })).toBe(1);
+    expect(JSON.parse(unavailableOut.text())).toMatchObject({
+      status: "degraded",
+      diagnostic_code: "residency_unavailable",
+      inference_probe: { status: "not_checked", route: "public", reason: "residency_unavailable" },
+    });
+
+    const unconfiguredOut = sink();
+    const unconfiguredErr = sink();
+    expect(await main(["--profile", "codex", "--private", "doctor"], {
+      input: Readable.from([]), output: unconfiguredOut.stream, error: unconfiguredErr.stream,
+      configLoader: () => ({ version: 1, profiles: { codex: { publicGatewayUrl: PUBLIC_URL } } }),
+      credentialStore: { resolve: async () => SECRET },
+      fetch: makeFetch(200).fetchFn,
+    })).toBe(1);
+    expect(JSON.parse(unconfiguredOut.text())).toMatchObject({
+      status: "degraded",
+      diagnostic_code: "route_not_configured",
+      inference_probe: { status: "not_checked", route: "private", reason: "route_not_configured" },
+    });
+  });
+
+  it("rejects invalid --no-inference usage before config, credential, or network access", async () => {
+    for (const args of [
+      ["--profile", "codex", "models", "--no-inference"],
+      ["--profile", "codex", "doctor", "--no-inference", "--no-inference"],
+      ["--profile", "codex", "--public", "doctor", "--probe-inference", "model", "--no-inference"],
+    ]) {
+      let configCalls = 0;
+      let credentialCalls = 0;
+      let fetchCalls = 0;
+      const output = sink();
+      const error = sink();
+      const exitCode = await main(args, {
+        input: Readable.from([]), output: output.stream, error: error.stream,
+        configLoader: () => { configCalls += 1; throw new Error("must not load config"); },
+        credentialStore: { resolve: async () => { credentialCalls += 1; return SECRET; } },
+        fetch: async () => { fetchCalls += 1; throw new Error("must not fetch"); },
+      });
+      expect(exitCode).toBe(1);
+      expect(JSON.parse(error.text())).toMatchObject({ error: { code: "invalid_args" } });
+      expect(configCalls).toBe(0);
+      expect(credentialCalls).toBe(0);
+      expect(fetchCalls).toBe(0);
+    }
+  });
+
   it("requires an explicit profile before credential lookup", async () => {
     let keychainCalls = 0;
     const output = sink();

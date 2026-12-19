@@ -11,7 +11,7 @@ import type { ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { clampMaxTokensForModel, maxTokensTier, reservationMaxTokens, type HomeserverConfig } from "./config.js";
 import { getRunningSnapshot, listModels } from "./model-admin.js";
-import { admitHostMemoryWithLease, dispatchHoldingLease, type HostMemoryAdmissionDeps, type StartLease } from "./host-memory-admission.js";
+import { admitHostMemoryWithLease, dispatchHoldingLease, hostMemoryAdmissionActive, type HostMemoryAdmissionDeps, type StartLease } from "./host-memory-admission.js";
 import { AdmissionCancelled, AdmissionController, AdmissionRejected, type AdmissionRejectionReason, type Lane } from "./admission.js";
 import { recordUsage, type QuotaReservation } from "./quota.js";
 import { quotaScopeForPrincipal, describeQuotaFailure, type QuotaFailureDetail } from "./quota-error.js";
@@ -642,6 +642,11 @@ function toolDefs(principal: McpPrincipal, cfg: HomeserverConfig, userAgent?: st
             description:
               "optional bounded-output profile that prioritizes completing every requested section/structure within max_tokens",
           },
+          require_resident: {
+            type: "boolean",
+            description:
+              "optional: when true, re-check the backend running snapshot after admission (holding the slot) immediately before forwarding and fail closed with _meta.m5_code='not_resident' (unbilled, no backend chat call) unless the model is currently ready",
+          },
           temperature: { type: "number", minimum: 0, maximum: 2, description: "sampling temperature" },
           top_p: { type: "number", minimum: 0, maximum: 1, description: "nucleus sampling probability" },
           top_k: { type: "integer", minimum: 0, description: "top-k cutoff; 0 disables it in llama.cpp" },
@@ -818,6 +823,11 @@ export interface RunChatArgs {
   /** ask_batch: re-checked after admission, before dispatch; false rolls the item back unbilled. */
   stillAuthorized?: () => boolean;
   /**
+   * INFER-648: when true, re-check the backend running snapshot after admission (holding the slot)
+   * immediately before forwarding upstream and fail closed unbilled if the model is not ready.
+   */
+  requireResident?: boolean;
+  /**
    * INFER-638: an async-job task. Its busy refusals are retried inside the job and reported in the
    * job's results, not answered to a client, so they stay out of the admission busy counts.
    */
@@ -849,6 +859,7 @@ export type RunChatResult =
         | "memory_admission_unavailable"
         | "m5_memory_busy"
         | "model_not_allowed"
+        | "not_resident"
         | "upstream_error"
         | "client_closed"
         | "invalid_api_key";
@@ -885,6 +896,7 @@ const ASK_FAILURE_RETRYABLE: Partial<Record<Extract<RunChatResult, { ok: false }
   m5_memory_busy: true,
   credits_exhausted: false,
   model_not_allowed: false,
+  not_resident: false,
   client_closed: true,
   invalid_api_key: false,
 };
@@ -1225,6 +1237,95 @@ export async function runChatCompletion(
   // A refusal releases the slot and rolls back the credit/quota reservations exactly like the
   // server_busy path above; the call never ran, so it is not billed or recorded as a delegation.
   let startLease: StartLease | null = null;
+  // INFER-648: check that the target model is currently ready in the backend running snapshot
+  // while holding the admission slot, failing closed unbilled with no chat request otherwise.
+  const ensureResidentBeforeDispatch = async (): Promise<RunChatResult | null> => {
+    if (args.requireResident !== true) return null;
+    const clientLeft = (): RunChatResult => {
+      startLease?.release();
+      release();
+      rollbackUnrun("client_closed");
+      logInferenceFailure(499, "client_closed", "client_closed", "admitted");
+      return {
+        ok: false,
+        requestId: inferenceRequestId,
+        code: "client_closed",
+        message: "Not run: the client disconnected before the residency check completed.",
+        traceOutcome: "client_closed",
+        traceErrorClass: "client_closed",
+      };
+    };
+    const callerGone = (): boolean => args.abortSignal?.aborted === true || args.clientClosed?.aborted === true;
+    if (callerGone()) return clientLeft();
+    let resident = false;
+    try {
+      const running = await getRunningSnapshot(args.abortSignal);
+      resident = running.some((candidate) =>
+        candidate.state === "ready" && (candidate.model === args.model || candidate.model === canonModel));
+    } catch {
+      if (callerGone()) return clientLeft();
+      startLease?.release();
+      release();
+      rollbackUnrun("upstream_unavailable");
+      recordRequest({
+        model: canonModel,
+        outcome: "upstream_unavailable",
+        tier: principal.tier,
+        promptTokens: null,
+        completionTokens: null,
+        durationMs: Date.now() - attemptStart,
+        creditsCharged: 0,
+      });
+      logInferenceFailure(502, "upstream_unavailable", "upstream_unavailable", "admitted");
+      const backendFailure = BACKEND_FAILURE_DESCRIPTORS.upstream_connection_failed;
+      return {
+        ok: false,
+        requestId: inferenceRequestId,
+        code: "upstream_error",
+        message: backendFailure.message,
+        reason: backendFailure.reason,
+        layer: "model_backend",
+        retryable: true,
+        retryAfterSeconds: cfg.busyRetryAfterSeconds,
+        traceOutcome: "upstream_unavailable",
+        traceErrorClass: "upstream_unavailable",
+      };
+    }
+    if (resident) return null;
+    startLease?.release();
+    release();
+    rollbackUnrun("not_resident");
+    recordRequest({
+      model: canonModel,
+      outcome: "not_resident",
+      tier: principal.tier,
+      promptTokens: null,
+      completionTokens: null,
+      durationMs: Date.now() - attemptStart,
+      creditsCharged: null,
+    });
+    logInferenceFailure(409, "not_resident", "not_resident", "admitted");
+    return {
+      ok: false,
+      requestId: inferenceRequestId,
+      code: "not_resident",
+      message: "The requested model is not currently resident; request was not forwarded and no credits were charged.",
+      retryable: false,
+      traceOutcome: "not_resident",
+      traceErrorClass: "not_resident",
+    };
+  };
+  if (
+    args.requireResident === true &&
+    hostMemoryAdmission !== undefined &&
+    hostMemoryAdmissionActive(cfg.hostMemoryAdmission) &&
+    args.abortSignal?.aborted !== true &&
+    args.clientClosed?.aborted !== true
+  ) {
+    // Avoid allocating a start lease or misclassifying a cold model as a memory refusal.
+    const notResident = await ensureResidentBeforeDispatch();
+    if (notResident !== null) return notResident;
+  }
   if (hostMemoryAdmission !== undefined) {
     const { rejection: memoryRejection, lease } = await admitHostMemoryWithLease(cfg.hostMemoryAdmission, args.model, hostMemoryAdmission, canonModel)
       .catch((err: unknown) => {
@@ -1333,6 +1434,9 @@ export async function runChatCompletion(
       traceErrorClass: "invalid_api_key",
     };
   }
+  // INFER-648: final post-admission residency check with no further awaits before dispatch.
+  const notResident = await ensureResidentBeforeDispatch();
+  if (notResident !== null) return notResident;
   inflight.inc(principal.alias);
   // Content-blind concurrency gauge: increment on admission acquire, decrement on release (finally).
   inflightInc(principal.tier);
@@ -1879,6 +1983,10 @@ async function callTool(
         meta: { m5_code: "route_not_allowed", retryable: false },
         trace: { traceOutcome: "forbidden", traceErrorClass: "route_not_allowed" } };
     }
+    const requireResident = args["require_resident"];
+    if (requireResident !== undefined && typeof requireResident !== "boolean") {
+      return { text: "'require_resident' must be a boolean.", isError: true, trace: badRequestTrace() };
+    }
     const normalized = normalizeAskArgs(args, COMPLETE_WITHIN_BUDGET_PROFILE);
     if (!normalized.ok) {
       return { text: normalized.message, isError: true, trace: badRequestTrace() };
@@ -1951,6 +2059,7 @@ async function callTool(
       messages,
       exposureTaskText: prompt,
       ...(includeReasoning === true ? { includeReasoning: true } : {}),
+      ...(requireResident === true ? { requireResident: true } : {}),
       ...(responseFormat !== undefined ? { responseFormat } : {}),
       trafficPurpose,
       maxTokens,
