@@ -285,6 +285,7 @@ Behaviour by path (mismatch handling per mode above):
   forwarded and the upstream is aborted (a recurrent model is poison-cleared like other gateway aborts);
   content from earlier events may already have been delivered when the mismatch appears on a later frame.
   The request log records status `200`, outcome `upstream_model_mismatch`, billed `0`.
+
   Events are assembled per the SSE spec (`data:` with or without a following space, any whitespace, CRLF,
   multi-line `data` joined with `\n`, event/id lines preserved). In enforce, a JSON-looking event that
   mentions `model` but cannot be parsed, or one whose pending size exceeds 1 MiB, is **unverifiable** and fails
@@ -303,6 +304,29 @@ Behaviour by path (mismatch handling per mode above):
   names and the canonical requested roster ID, never the served identity, backend command, path,
   credentials or content.
 - Out of scope: other relays (`/v1/systemone`, embeddings, `/delegate`, the Orin adapter, which sets its own model).
+
+**`X-Served-Model` response header (INFER-648).** Successful `2xx` responses from
+`POST /v1/chat/completions` carry `X-Served-Model`: on M5 it is the canonical trusted roster ID
+(`rosterIdentityOf(lctx.model)`); on Orin (out of scope for INFER-343 identity) it is the configured
+`cfg.orin.model` directly (trimmed, not routed through M5's `rosterIdentityOf`), emitted only when
+non-empty and not `"unknown"` or `"none"`. It never echoes an untrusted client-supplied `model`
+string, never emits `"unknown"` or `"none"`, and is omitted on errors, when the identity is
+unknown/unresolved (e.g. cold catalogue or unrecognised spelling), when
+`HOMESERVER_SERVED_MODEL_IDENTITY=off`, or on a non-streaming `shadow` mismatch. On streaming
+responses the header is written before the first SSE byte, so a streaming `shadow` mismatch keeps
+the header (it is the gateway's routed roster identity) and if a later frame triggers an `enforce`
+mismatch, the terminal `upstream_model_mismatch` error frame controls. Unlike the JSON body's
+`model` field, this header communicates the gateway's trusted roster identity up front rather than
+mirroring backend omission.
+
+**Per-request timing metadata (INFER-648).** `request_log` records nullable metadata-only timing
+columns for `POST /v1/chat/completions` (streaming and non-streaming): `queue_wait_ms` (admission
+queue wait when >5 ms), `prefill_ms` (`timings.prompt_ms`), `decode_ms` (`timings.predicted_ms`),
+`prefill_tokens` (`timings.prompt_n`, newly evaluated prompt tokens — which may be smaller than
+`prompt_tokens` on a prefix-cache hit), and `decode_tokens` (`timings.predicted_n`). For streaming
+responses, `timings` are extracted best-effort from the final SSE frames. Invalid, negative,
+non-finite, unsafe-integer (for token counts), or absent values are stored as `NULL`; `-0` is
+normalized to `0`. No content is logged.
 
 ## Caller reliability observations
 

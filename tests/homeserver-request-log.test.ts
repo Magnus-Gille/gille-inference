@@ -21,6 +21,7 @@ let cachedRequestLogTotals: typeof import("../src/homeserver/request-log.js").ca
 let bustStatsCache: typeof import("../src/homeserver/request-log.js").bustStatsCache;
 let getLatestSuccessfulModelUse: typeof import("../src/homeserver/request-log.js").getLatestSuccessfulModelUse;
 let ensureRequestLogSchema: typeof import("../src/homeserver/request-log.js").ensureRequestLogSchema;
+let getRequestLog: typeof import("../src/homeserver/request-log.js").getRequestLog;
 
 beforeAll(async () => {
   const dir = mkdtempSync(join(tmpdir(), "hs-reqlog-unit-"));
@@ -33,6 +34,7 @@ beforeAll(async () => {
   bustStatsCache = mod.bustStatsCache;
   getLatestSuccessfulModelUse = mod.getLatestSuccessfulModelUse;
   ensureRequestLogSchema = mod.ensureRequestLogSchema;
+  getRequestLog = mod.getRequestLog;
   // Create the table eagerly so beforeEach's DELETE has something to clear.
   mod.ensureRequestLogSchema();
 });
@@ -80,9 +82,118 @@ describe("request_log — content-blind schema", () => {
       expect(cols).not.toContain(banned);
     }
     // Sanity: the metadata columns we DO expect are present.
-    for (const expected of ["id", "ts", "alias", "tier", "key_hash", "model", "node", "route", "status", "outcome", "ttft_ms", "total_ms", "compute_filter_epoch"]) {
+    for (const expected of [
+      "id",
+      "ts",
+      "alias",
+      "tier",
+      "key_hash",
+      "model",
+      "node",
+      "route",
+      "status",
+      "outcome",
+      "queue_wait_ms",
+      "ttft_ms",
+      "prefill_ms",
+      "decode_ms",
+      "prefill_tokens",
+      "decode_tokens",
+      "total_ms",
+      "compute_filter_epoch",
+    ]) {
       expect(cols).toContain(expected);
     }
+  });
+
+  it("migrates an old schema missing queue_wait_ms, prefill_ms, decode_ms, and timing token counts without rewriting old rows", () => {
+    getDb().exec(`
+      DROP TABLE IF EXISTS request_log;
+      CREATE TABLE request_log (
+        id TEXT PRIMARY KEY,
+        ts INTEGER NOT NULL,
+        alias TEXT,
+        tier TEXT,
+        key_hash TEXT,
+        model TEXT NOT NULL,
+        node TEXT NOT NULL DEFAULT 'm5',
+        route TEXT NOT NULL,
+        status INTEGER NOT NULL,
+        outcome TEXT NOT NULL,
+        error_class TEXT,
+        prompt_tokens INTEGER,
+        completion_tokens INTEGER,
+        total_tokens INTEGER,
+        ttft_ms INTEGER,
+        total_ms INTEGER NOT NULL,
+        admission TEXT,
+        compute_filter_epoch TEXT
+      );
+      INSERT INTO request_log
+        (id, ts, alias, tier, key_hash, model, node, route, status, outcome, total_ms, admission)
+      VALUES
+        ('legacy-timing-row', 1, 'legacy', 'guest', NULL, 'm1', 'm5', '/v1/chat/completions', 200, 'ok', 50, 'admitted');
+    `);
+
+    ensureRequestLogSchema();
+    ensureRequestLogSchema();
+
+    const tableCols = (getDb().prepare("PRAGMA table_info(request_log)").all() as Array<{ name: string }>).map(
+      (c) => c.name,
+    );
+    for (const col of ["queue_wait_ms", "prefill_ms", "decode_ms", "prefill_tokens", "decode_tokens"]) {
+      expect(tableCols).toContain(col);
+    }
+    const oldRow = getDb()
+      .prepare("SELECT queue_wait_ms, prefill_ms, decode_ms, prefill_tokens, decode_tokens FROM request_log WHERE id = 'legacy-timing-row'")
+      .get() as Record<string, unknown>;
+    expect(oldRow).toEqual({
+      queue_wait_ms: null,
+      prefill_ms: null,
+      decode_ms: null,
+      prefill_tokens: null,
+      decode_tokens: null,
+    });
+
+    recordRequestLog(
+      row({
+        requestId: "post-timing-migration-row",
+        queueWaitMs: 120,
+        prefillMs: 456.7,
+        decodeMs: 890.2,
+        prefillTokens: 42,
+        decodeTokens: 17,
+      }),
+    );
+    const newRow = getDb()
+      .prepare("SELECT queue_wait_ms, prefill_ms, decode_ms, prefill_tokens, decode_tokens FROM request_log WHERE id = 'post-timing-migration-row'")
+      .get() as Record<string, unknown>;
+    expect(newRow).toEqual({
+      queue_wait_ms: 120,
+      prefill_ms: 456.7,
+      decode_ms: 890.2,
+      prefill_tokens: 42,
+      decode_tokens: 17,
+    });
+
+    recordRequestLog(row({ requestId: "post-timing-migration-nulls" }));
+    const nullRow = getDb()
+      .prepare("SELECT queue_wait_ms, prefill_ms, decode_ms, prefill_tokens, decode_tokens FROM request_log WHERE id = 'post-timing-migration-nulls'")
+      .get() as Record<string, unknown>;
+    expect(nullRow).toEqual({
+      queue_wait_ms: null,
+      prefill_ms: null,
+      decode_ms: null,
+      prefill_tokens: null,
+      decode_tokens: null,
+    });
+
+    const entry = getRequestLog(10).find((r) => r.id === "post-timing-migration-nulls")!;
+    const prefillMs: number | null = entry.prefillMs;
+    const decodeMs: number | null = entry.decodeMs;
+    const prefillTokens: number | null = entry.prefillTokens;
+    const decodeTokens: number | null = entry.decodeTokens;
+    expect([prefillMs, decodeMs, prefillTokens, decodeTokens]).toEqual([null, null, null, null]);
   });
 
   it("stamps the current compute-filter epoch and ignores a caller extra property", () => {

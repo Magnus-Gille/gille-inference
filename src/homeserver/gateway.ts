@@ -505,9 +505,12 @@ export function serializeJsonResponse(body: unknown): { status: number; payload:
   return { status: 200, payload };
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
+function sendJson(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void {
   const serialized = serializeJsonResponse(body);
-  res.writeHead(serialized.status === 200 ? status : serialized.status, { "content-type": "application/json" });
+  res.writeHead(serialized.status === 200 ? status : serialized.status, {
+    "content-type": "application/json",
+    ...(serialized.status === 200 && headers ? headers : {}),
+  });
   res.end(serialized.payload);
 }
 function reviewerUsefulnessWriteResponse(args: {
@@ -1606,6 +1609,10 @@ async function admitAndMeterLogged(
     lctx.completionTokens = result.completionTokens;
     lctx.totalTokens = actualTokens;
     lctx.ttftMs = result.ttftMs;
+    lctx.prefillMs = result.prefillMs ?? null;
+    lctx.decodeMs = result.decodeMs ?? null;
+    lctx.prefillTokens = result.prefillTokens ?? null;
+    lctx.decodeTokens = result.decodeTokens ?? null;
     // C3: use the handler's canonicalized served model when present; otherwise KEEP the route's
     // already-canonicalized lctx.model (set before the spine ran). Never the raw request string,
     // and never an extra async call here — settling credits/quota in the finally must not be
@@ -1652,6 +1659,14 @@ export interface MeteredResult {
   canonicalModel: string | null;
   /** Time-to-first-token (ms) for a streaming completion; null for non-streaming / no content. */
   ttftMs: number | null;
+  /** Prefill duration (ms) from upstream timings.prompt_ms; null when unavailable. */
+  prefillMs?: number | null;
+  /** Decode duration (ms) from upstream timings.predicted_ms; null when unavailable. */
+  decodeMs?: number | null;
+  /** Newly evaluated prompt tokens from upstream timings.prompt_n; null when unavailable. */
+  prefillTokens?: number | null;
+  /** Predicted tokens from upstream timings.predicted_n; null when unavailable. */
+  decodeTokens?: number | null;
   /** Best-effort work that must start only once this request's lease is released. */
   afterRelease?: () => void;
   /** Trace-only semantic classification; HTTP/access/request-log outcomes remain in lctx. */
@@ -2157,6 +2172,9 @@ async function handleChatProxy(
   // Only the RESOLVED roster ID may label the shadow metric; the client-supplied request string
   // (used as the enforce fallback subject) never becomes a label or a log field.
   const metricRosterId = rosterIdentityOf(lctx.model);
+  // INFER-648: expose only the resolved trusted roster ID in X-Served-Model (never the raw
+  // client-supplied string, and omitted when identity inspection is disabled or unknown).
+  const servedModelHeader = cfg.servedModelIdentity !== "off" ? metricRosterId : null;
   const countShadowMismatch = (): void => {
     if (metricRosterId !== null) recordServedModelMismatchShadow(metricRosterId);
   };
@@ -2297,7 +2315,15 @@ async function handleChatProxy(
           total_tokens: v.promptTokens + v.completionTokens,
         },
       };
-      sendJson(res, 200, openAi);
+      const orinModel = typeof cfg.orin.model === "string" ? cfg.orin.model.trim() : "";
+      const orinServed =
+        cfg.servedModelIdentity !== "off" &&
+        orinModel !== "" &&
+        orinModel !== "unknown" &&
+        orinModel !== "none"
+          ? orinModel
+          : null;
+      sendJson(res, 200, openAi, orinServed !== null ? { "x-served-model": orinServed } : undefined);
       lctx.status = 200;
       lctx.outcome = "ok";
       emitInferenceTrace("ok");
@@ -2479,6 +2505,7 @@ async function handleChatProxy(
       "content-type": "text/event-stream",
       "cache-control": "no-cache, no-transform",
       connection: "keep-alive",
+      ...(servedModelHeader !== null ? { "x-served-model": servedModelHeader } : {}),
     });
 
     if (!upstream.body) {
@@ -2706,6 +2733,7 @@ async function handleChatProxy(
 
     const usage = parseTrailingUsage(tail);
     const { prompt, completion } = parseTrailingUsageBreakdown(tail);
+    const timings = parseTrailingTimings(tail);
     // Flush any trailing partial buffer (a final line without a newline) for TTFT + assembly.
     if (sseBuf !== "") {
       const content = extractStreamedContent(sseBuf);
@@ -2747,11 +2775,11 @@ async function handleChatProxy(
       recordOwnerChat(contentCapture, principal, parsed.model, reqMessages, assembled, prompt, completion, Date.now() - chatStart, "ok");
     }
     if (usage !== null) {
-      return { totalTokens: usage, promptTokens: prompt, completionTokens: completion, canonicalModel: servedModel, ttftMs };
+      return { totalTokens: usage, promptTokens: prompt, completionTokens: completion, canonicalModel: servedModel, ttftMs, ...timings };
     }
     // A usage frame without total_tokens still carries both counts: bill what was reported.
     if (prompt !== null && completion !== null) {
-      return { totalTokens: prompt + completion, promptTokens: prompt, completionTokens: completion, canonicalModel: servedModel, ttftMs };
+      return { totalTokens: prompt + completion, promptTokens: prompt, completionTokens: completion, canonicalModel: servedModel, ttftMs, ...timings };
     }
     // No usage frame: fall back to a conservative estimate (prompt + capped completion). An
     // owner's uplifted allowance is headroom, not observed output: bill the ordinary ceiling.
@@ -2762,6 +2790,7 @@ async function handleChatProxy(
       completionTokens: fallbackCompletion,
       canonicalModel: servedModel,
       ttftMs,
+      ...timings,
     };
     }
 
@@ -2853,15 +2882,21 @@ async function handleChatProxy(
   // 2xx success: forward the (identity-verified) upstream body.
     res.writeHead(upstream.status, {
       "content-type": upstream.headers.get("content-type") ?? "application/json",
+      ...(servedModelHeader !== null && identity.kind !== "mismatch_shadow"
+        ? { "x-served-model": servedModelHeader }
+        : {}),
     });
     res.end(text);
 
   // Reconcile real token usage from the upstream response when available.
+    let timings: RequestTimings = EMPTY_TIMINGS;
     try {
     const json = JSON.parse(text) as {
       choices?: Array<{ message?: { content?: string } }>;
       usage?: { total_tokens?: number; prompt_tokens?: number; completion_tokens?: number };
+      timings?: unknown;
     };
+    timings = extractTimings(json.timings);
     // Fix #2 (non-streaming arm of the silent backstop): a non-streaming completion can also be a
     // degenerate "?????" body from a dirty recurrent buffer. The body is already on the wire
     // (res.end(text) above) so we cannot change it, but we still bill 0 (a garbage completion is
@@ -2879,7 +2914,7 @@ async function handleChatProxy(
       }
       emitInferenceTrace("degenerate");
       emitResponseTrace("degenerate");
-      return ZERO_RESULT;
+      return { ...ZERO_RESULT, ...timings };
     }
     if (ownerLog) {
       recordOwnerChat(
@@ -2903,6 +2938,7 @@ async function handleChatProxy(
         completionTokens: json.usage.completion_tokens ?? null,
         canonicalModel: servedModel,
         ttftMs: null,
+        ...timings,
       };
     }
     } catch {
@@ -2928,6 +2964,7 @@ async function handleChatProxy(
       completionTokens: null,
       canonicalModel: servedModel,
       ttftMs: null,
+      ...timings,
     };
   });
   } catch (err) {
@@ -3013,6 +3050,62 @@ function parseTrailingUsageBreakdown(tail: string): { prompt: number | null; com
     }
   }
   return { prompt: null, completion: null };
+}
+
+interface RequestTimings {
+  prefillMs: number | null;
+  decodeMs: number | null;
+  prefillTokens: number | null;
+  decodeTokens: number | null;
+}
+
+const EMPTY_TIMINGS: RequestTimings = {
+  prefillMs: null,
+  decodeMs: null,
+  prefillTokens: null,
+  decodeTokens: null,
+};
+
+function nonNegFinite(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+  return Object.is(value, -0) ? 0 : value;
+}
+
+function nonNegInt(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return null;
+  return Object.is(value, -0) ? 0 : value;
+}
+
+/** Extract numeric llama.cpp `timings` metadata without trusting shape or types. */
+function extractTimings(raw: unknown): RequestTimings {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return EMPTY_TIMINGS;
+  const t = raw as Record<string, unknown>;
+  return {
+    prefillMs: nonNegFinite(t["prompt_ms"]),
+    decodeMs: nonNegFinite(t["predicted_ms"]),
+    prefillTokens: nonNegInt(t["prompt_n"]),
+    decodeTokens: nonNegInt(t["predicted_n"]),
+  };
+}
+
+/** Best-effort llama.cpp `timings` metadata from the trailing SSE frames. */
+function parseTrailingTimings(tail: string): RequestTimings {
+  const lines = tail.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!.trim();
+    if (!line.startsWith("data:")) continue;
+    const payload = line.slice("data:".length).trim();
+    if (payload === "" || payload === "[DONE]") continue;
+    try {
+      const json = JSON.parse(payload) as { timings?: unknown };
+      if (json.timings !== undefined && json.timings !== null) {
+        return extractTimings(json.timings);
+      }
+    } catch {
+      continue;
+    }
+  }
+  return EMPTY_TIMINGS;
 }
 
 /**
@@ -4882,6 +4975,10 @@ interface LogCtx {
   creditsCharged: number | null;
   queueWaitMs: number | null;
   ttftMs: number | null;
+  prefillMs: number | null;
+  decodeMs: number | null;
+  prefillTokens: number | null;
+  decodeTokens: number | null;
   totalMs: number | null;
   admission: string | null;
   retryAfterS: number | null;
@@ -5224,6 +5321,10 @@ export async function handleRequest(
     creditsCharged: null,
     queueWaitMs: null,
     ttftMs: null,
+    prefillMs: null,
+    decodeMs: null,
+    prefillTokens: null,
+    decodeTokens: null,
     totalMs: null,
     admission: null,
     retryAfterS: null,
@@ -7707,6 +7808,10 @@ export async function handleRequest(
         totalTokens: lctx.totalTokens,
         queueWaitMs: lctx.queueWaitMs,
         ttftMs: lctx.ttftMs,
+        prefillMs: lctx.prefillMs,
+        decodeMs: lctx.decodeMs,
+        prefillTokens: lctx.prefillTokens,
+        decodeTokens: lctx.decodeTokens,
         totalMs: lctx.totalMs ?? 0,
         admission: lctx.admission,
       });
