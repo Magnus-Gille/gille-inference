@@ -2315,7 +2315,14 @@ async function handleChatProxy(
           total_tokens: v.promptTokens + v.completionTokens,
         },
       };
-      const orinServed = cfg.servedModelIdentity !== "off" ? rosterIdentityOf(cfg.orin.model) : null;
+      const orinModel = typeof cfg.orin.model === "string" ? cfg.orin.model.trim() : "";
+      const orinServed =
+        cfg.servedModelIdentity !== "off" &&
+        orinModel !== "" &&
+        orinModel !== "unknown" &&
+        orinModel !== "none"
+          ? orinModel
+          : null;
       sendJson(res, 200, openAi, orinServed !== null ? { "x-served-model": orinServed } : undefined);
       lctx.status = 200;
       lctx.outcome = "ok";
@@ -2907,7 +2914,7 @@ async function handleChatProxy(
       }
       emitInferenceTrace("degenerate");
       emitResponseTrace("degenerate");
-      return ZERO_RESULT;
+      return { ...ZERO_RESULT, ...timings };
     }
     if (ownerLog) {
       recordOwnerChat(
@@ -3060,11 +3067,13 @@ const EMPTY_TIMINGS: RequestTimings = {
 };
 
 function nonNegFinite(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+  return Object.is(value, -0) ? 0 : value;
 }
 
 function nonNegInt(value: unknown): number | null {
-  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return null;
+  return Object.is(value, -0) ? 0 : value;
 }
 
 /** Extract numeric llama.cpp `timings` metadata without trusting shape or types. */

@@ -243,9 +243,14 @@ export function recordRequestLog(row: RequestLogRow): void {
 
 // ─── Reader (for the owner's own queries) ──────────────────────────────────────────────
 
-export interface RequestLogEntry extends Omit<RequestLogRow, "requestId"> {
+export interface RequestLogEntry
+  extends Omit<RequestLogRow, "requestId" | "prefillMs" | "decodeMs" | "prefillTokens" | "decodeTokens"> {
   id: string;
   ts: number;
+  prefillMs: number | null;
+  decodeMs: number | null;
+  prefillTokens: number | null;
+  decodeTokens: number | null;
 }
 
 interface RequestLogDbRow {

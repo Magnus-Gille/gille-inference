@@ -37,6 +37,8 @@ let dropConnection = false;
 let reportedModel: unknown = SERVED_PATH;
 let omitModel = false;
 let responseTimings: Record<string, unknown> | undefined = undefined;
+let responseContent: string | undefined = undefined;
+let rawNonStreamBody: string | null = null;
 let responseDelayMs = 0;
 let upstream: Server;
 let upstreamPort = 0;
@@ -107,11 +109,15 @@ function startUpstream(): Promise<void> {
       }
       const sendNonStream = (): void => {
         res.writeHead(200, { "content-type": "application/json" });
+        if (rawNonStreamBody !== null) {
+          res.end(rawNonStreamBody);
+          return;
+        }
         res.end(
           JSON.stringify(
             withModel({
               id: "cmpl-1",
-              choices: [{ index: 0, message: { role: "assistant", content: "{\"ok\":true}" }, finish_reason: "stop" }],
+              choices: [{ index: 0, message: { role: "assistant", content: responseContent ?? "{\"ok\":true}" }, finish_reason: "stop" }],
               usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
               ...timingsField,
             }),
@@ -200,6 +206,8 @@ beforeEach(() => {
   ssePlan = null;
   dropConnection = false;
   responseTimings = undefined;
+  responseContent = undefined;
+  rawNonStreamBody = null;
   responseDelayMs = 0;
   resetQuotaWindows();
 });
@@ -898,5 +906,123 @@ describe("INFER-648 per-request timings and X-Served-Model header", () => {
     const r7 = await chat(k.plaintextKey, {}, shadowPort);
     expect(r7.status).toBe(200);
     expect(r7.headers.get("x-served-model")).toBe(ROSTER);
+
+    // shadow: streaming mismatch still sends X-Served-Model (gateway's routed roster identity)
+    // before the first SSE byte and completes normally without upstream_model_mismatch.
+    reportedModel = UNKNOWN_PATH;
+    const r8 = await chat(k.plaintextKey, { stream: true }, shadowPort);
+    expect(r8.status).toBe(200);
+    expect(r8.headers.get("x-served-model")).toBe(ROSTER);
+    const r8Text = await r8.text();
+    expect(r8Text).toContain('"content":"hel"');
+    expect(r8Text).toContain("data: [DONE]");
+    expect(r8Text).not.toContain("upstream_model_mismatch");
+  });
+
+  it("retains extracted timings on a non-streaming degenerate completion while billing zero", async () => {
+    responseContent = "?".repeat(405);
+    responseTimings = { prompt_n: 80, prompt_ms: 123.5, predicted_n: 405, predicted_ms: 987.25 };
+    const k = mintKey({ alias: "t-ns-degenerate", tier: "guest", creditLimit: 1_000_000 }, DEFAULTS);
+    const res = await chat(k.plaintextKey);
+    expect(res.status).toBe(200);
+    expect(lookupKey(k.plaintextKey)!.creditsUsed).toBe(0);
+    const entry = getRequestLog(50).find((r) => r.alias === "t-ns-degenerate");
+    expect(entry?.outcome).toBe("degenerate");
+    expect(entry?.prefillTokens).toBe(80);
+    expect(entry?.prefillMs).toBe(123.5);
+    expect(entry?.decodeTokens).toBe(405);
+    expect(entry?.decodeMs).toBe(987.25);
+  });
+
+  it("rejects unsafe integer token counts (1e30 -> NULL) and normalises -0 timings to 0", async () => {
+    responseTimings = { prompt_n: 1e30, prompt_ms: 12.5, predicted_n: 1e30, predicted_ms: 34.5 };
+    const kUnsafe = mintKey({ alias: "t-ns-unsafe-int", tier: "guest" }, DEFAULTS);
+    const rUnsafe = await chat(kUnsafe.plaintextKey);
+    expect(rUnsafe.status).toBe(200);
+    const unsafeEntry = getRequestLog(50).find((r) => r.alias === "t-ns-unsafe-int");
+    expect(unsafeEntry?.prefillTokens).toBeNull();
+    expect(unsafeEntry?.decodeTokens).toBeNull();
+    expect(unsafeEntry?.prefillMs).toBe(12.5);
+    expect(unsafeEntry?.decodeMs).toBe(34.5);
+
+    rawNonStreamBody = JSON.stringify({
+      id: "cmpl-negzero",
+      model: ROSTER,
+      choices: [{ index: 0, message: { role: "assistant", content: "{\"ok\":true}" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
+    }).replace(
+      "\"usage\":",
+      "\"timings\":{\"prompt_n\":-0,\"prompt_ms\":-0,\"predicted_n\":-0,\"predicted_ms\":-0},\"usage\":",
+    );
+    const kNegZero = mintKey({ alias: "t-ns-negzero", tier: "guest" }, DEFAULTS);
+    const rNegZero = await chat(kNegZero.plaintextKey);
+    expect(rNegZero.status).toBe(200);
+    const nzEntry = getRequestLog(50).find((r) => r.alias === "t-ns-negzero");
+    expect(Object.is(nzEntry?.prefillTokens, 0)).toBe(true);
+    expect(Object.is(nzEntry?.decodeTokens, 0)).toBe(true);
+    expect(Object.is(nzEntry?.prefillMs, 0)).toBe(true);
+    expect(Object.is(nzEntry?.decodeMs, 0)).toBe(true);
+  });
+
+  it("emits X-Served-Model directly from cfg.orin.model on Orin unless off or empty/unknown/none", async () => {
+    const orinServer = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ message: { content: "orin ok" }, prompt_eval_count: 4, eval_count: 2 }));
+      });
+    });
+    await new Promise<void>((resolve) => orinServer.listen(0, "127.0.0.1", () => resolve()));
+    const orinPort = (orinServer.address() as { port: number }).port;
+    const orinUrl = `http://127.0.0.1:${orinPort}`;
+
+    const cfgMod = await import("../src/homeserver/config.js");
+    const gw = await import("../src/homeserver/gateway.js");
+    const prev = loadConfig();
+    const cases: Array<{ label: string; model: string; mode: "enforce" | "off"; expected: string | null }> = [
+      { label: "configured-enforce", model: "orin-only-model", mode: "enforce", expected: "orin-only-model" },
+      { label: "configured-off", model: "orin-only-model", mode: "off", expected: null },
+      { label: "unknown", model: "unknown", mode: "enforce", expected: null },
+      { label: "none", model: "none", mode: "enforce", expected: null },
+      { label: "empty", model: "", mode: "enforce", expected: null },
+      { label: "whitespace", model: "   ", mode: "enforce", expected: null },
+    ];
+    try {
+      for (const c of cases) {
+        cfgMod.setConfig({
+          orin: { url: orinUrl, model: c.model, eligibleTaskTypes: [], healthTimeoutMs: 500 },
+          servedModelIdentity: c.mode,
+          servedModelAliases: aliases,
+          recurrentModelIds: [ROSTER],
+          poisonClearCooldownMs: 1,
+        } as never);
+        const handle = await gw.startGateway();
+        try {
+          const k = mintKey({ alias: `h-orin-${c.label}`, tier: "owner", creditLimit: 1_000_000 }, DEFAULTS);
+          const res = await fetch(`http://127.0.0.1:${handle.port}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json", authorization: `Bearer ${k.plaintextKey}` },
+            body: JSON.stringify({
+              node: "orin",
+              model: c.model,
+              messages: [{ role: "user", content: "hi" }],
+            }),
+          });
+          expect(res.status, c.label).toBe(200);
+          expect(res.headers.get("x-served-model"), c.label).toBe(c.expected);
+        } finally {
+          await handle.stop();
+        }
+      }
+    } finally {
+      cfgMod.setConfig({
+        orin: prev.orin,
+        servedModelIdentity: prev.servedModelIdentity,
+        servedModelAliases: prev.servedModelAliases,
+        recurrentModelIds: prev.recurrentModelIds,
+        poisonClearCooldownMs: prev.poisonClearCooldownMs,
+      } as never);
+      await new Promise<void>((resolve) => orinServer.close(() => resolve()));
+    }
   });
 });

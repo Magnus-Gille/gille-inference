@@ -21,6 +21,7 @@ let cachedRequestLogTotals: typeof import("../src/homeserver/request-log.js").ca
 let bustStatsCache: typeof import("../src/homeserver/request-log.js").bustStatsCache;
 let getLatestSuccessfulModelUse: typeof import("../src/homeserver/request-log.js").getLatestSuccessfulModelUse;
 let ensureRequestLogSchema: typeof import("../src/homeserver/request-log.js").ensureRequestLogSchema;
+let getRequestLog: typeof import("../src/homeserver/request-log.js").getRequestLog;
 
 beforeAll(async () => {
   const dir = mkdtempSync(join(tmpdir(), "hs-reqlog-unit-"));
@@ -33,6 +34,7 @@ beforeAll(async () => {
   bustStatsCache = mod.bustStatsCache;
   getLatestSuccessfulModelUse = mod.getLatestSuccessfulModelUse;
   ensureRequestLogSchema = mod.ensureRequestLogSchema;
+  getRequestLog = mod.getRequestLog;
   // Create the table eagerly so beforeEach's DELETE has something to clear.
   mod.ensureRequestLogSchema();
 });
@@ -185,6 +187,13 @@ describe("request_log — content-blind schema", () => {
       prefill_tokens: null,
       decode_tokens: null,
     });
+
+    const entry = getRequestLog(10).find((r) => r.id === "post-timing-migration-nulls")!;
+    const prefillMs: number | null = entry.prefillMs;
+    const decodeMs: number | null = entry.decodeMs;
+    const prefillTokens: number | null = entry.prefillTokens;
+    const decodeTokens: number | null = entry.decodeTokens;
+    expect([prefillMs, decodeMs, prefillTokens, decodeTokens]).toEqual([null, null, null, null]);
   });
 
   it("stamps the current compute-filter epoch and ignores a caller extra property", () => {
