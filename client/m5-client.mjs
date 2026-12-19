@@ -3448,8 +3448,9 @@ async function findResidentModelForDoctor({
       ...(unavailable.diagnosticCode === undefined ? {} : { diagnosticCode: unavailable.diagnosticCode }),
     };
   }
+  if (!observedDefinitive) return { model: null, reason: "residency_unavailable" };
   if (truncated) return { model: null, reason: "residency_scan_truncated" };
-  return { model: null, reason: observedDefinitive ? "no_resident_model" : "residency_unavailable" };
+  return { model: null, reason: "no_resident_model" };
 }
 
 async function selectResidentModelForDoctor({

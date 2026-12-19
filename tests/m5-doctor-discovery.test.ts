@@ -1225,6 +1225,17 @@ describe("m5 doctor default resident-model inference probe (INFER-648)", () => {
     });
   });
 
+  it("reports degraded residency_unavailable, not truncation, when every checked model is unknown", async () => {
+    const models = Array.from({ length: 17 }, (_, index) => `model-${String(index + 1).padStart(2, "0")}`);
+    const residency = Object.fromEntries(models.map((id) => [id, "unknown"])) as Record<string, "unknown">;
+    const { result, askCalls } = await diagnoseWithResidency({ models, residency });
+    expect(askCalls).toHaveLength(0);
+    expect(result).toMatchObject({
+      status: "degraded",
+      inference_probe: { status: "not_checked", route: "public", reason: "residency_unavailable" },
+    });
+  });
+
   it("reports degraded residency_unavailable without calling ask when model_status cannot observe residency", async () => {
     const httpFailure = await diagnoseWithResidency({
       models: [MODEL, "second-model"],

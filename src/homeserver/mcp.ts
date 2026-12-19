@@ -1241,11 +1241,29 @@ export async function runChatCompletion(
   // while holding the admission slot, failing closed unbilled with no chat request otherwise.
   const ensureResidentBeforeDispatch = async (): Promise<RunChatResult | null> => {
     if (args.requireResident !== true) return null;
+    const clientLeft = (): RunChatResult => {
+      startLease?.release();
+      release();
+      rollbackUnrun("client_closed");
+      logInferenceFailure(499, "client_closed", "client_closed", "admitted");
+      return {
+        ok: false,
+        requestId: inferenceRequestId,
+        code: "client_closed",
+        message: "Not run: the client disconnected before the residency check completed.",
+        traceOutcome: "client_closed",
+        traceErrorClass: "client_closed",
+      };
+    };
+    const callerGone = (): boolean => args.abortSignal?.aborted === true || args.clientClosed?.aborted === true;
+    if (callerGone()) return clientLeft();
     let resident = false;
     try {
       const running = await getRunningSnapshot(args.abortSignal);
-      resident = running.some((candidate) => candidate.model === args.model && candidate.state === "ready");
+      resident = running.some((candidate) =>
+        candidate.state === "ready" && (candidate.model === args.model || candidate.model === canonModel));
     } catch {
+      if (callerGone()) return clientLeft();
       startLease?.release();
       release();
       rollbackUnrun("upstream_unavailable");

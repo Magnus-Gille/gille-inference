@@ -124,8 +124,9 @@ be observed, the catalogue scan hits its 16-model cap, the selected route is unc
 `not_checked`, and `inference_probe.reason` reports `no_resident_model`,
 `probe_unsupported_by_gateway`, `model_status_not_advertised`, `residency_unavailable`,
 `residency_scan_truncated`, `route_not_configured`, or `opted_out`. `residency_unavailable` and
-`route_not_configured` set `status: "degraded"` (exit 1); `no_resident_model` and `opted_out` stay
-`mcp_reachable` (exit 0). Its historical inference timestamp remains global past
+`route_not_configured` set `status: "degraded"` (exit 1); `no_resident_model`, `opted_out`,
+`probe_unsupported_by_gateway`, `model_status_not_advertised` and `residency_scan_truncated` stay
+`mcp_reachable` (exit 0) because inference was not verified either way. Its historical inference timestamp remains global past
 activity, not current route readiness. To target a specific model explicitly, choose `--public` or
 `--private` and pass `--probe-inference MODEL`; this makes one fixed 16-token `ask` on that route
 with a 30-second bound. Normal admission, quotas, and credits apply, and answer text is not

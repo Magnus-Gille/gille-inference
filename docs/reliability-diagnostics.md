@@ -22,7 +22,8 @@ unconfigured, or `--no-inference` is passed, `ask` is skipped, `health_scope` st
 `no_resident_model`, `probe_unsupported_by_gateway`, `model_status_not_advertised`,
 `residency_unavailable`, `residency_scan_truncated`, `route_not_configured`, or `opted_out`.
 `residency_unavailable` and `route_not_configured` set `status: "degraded"` (exit 1);
-`no_resident_model` and `opted_out` remain `mcp_reachable` (exit 0). When the probe runs,
+`no_resident_model`, `opted_out`, `probe_unsupported_by_gateway`, `model_status_not_advertised`
+and `residency_scan_truncated` remain `mcp_reachable` (exit 0). When the probe runs,
 `health_scope` widens to `mcp_catalogue_and_inference_probe`; failures set `status: "degraded"`,
 top-level `diagnostic_code: "inference_probe_failed"`, and an allowlisted `diagnostic_code` (plus
 `http_status` when present) inside `inference_probe`. The auto-selected model ID, prompt, and

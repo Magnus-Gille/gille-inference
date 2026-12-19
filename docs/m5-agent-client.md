@@ -377,7 +377,9 @@ probe does not run, `health_scope` stays `mcp_catalogue_only`, `inference.<route
 `probe_unsupported_by_gateway`, `model_status_not_advertised`, `residency_unavailable`,
 `residency_scan_truncated`, `route_not_configured`, or `opted_out`. `residency_unavailable` and
 `route_not_configured` set `status: "degraded"` (with matching `diagnostic_code` when unset) and
-exit `1`; `no_resident_model` and `opted_out` remain `mcp_reachable` and exit `0`.
+exit `1`; `no_resident_model`, `opted_out`, `probe_unsupported_by_gateway`,
+`model_status_not_advertised` and `residency_scan_truncated` remain `mcp_reachable` and exit `0`
+(inference was not verified either way).
 
 `model_discovery` is `available`, `unavailable`, `not_advertised`, or `not_checked`; it describes
 only the catalogue route. Public/private parity compares a SHA-256 digest of each route's sorted
