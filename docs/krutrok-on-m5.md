@@ -508,7 +508,7 @@ sudo krutrok-render gpu-window status     # open/closed, and whether the GPU is 
 sudo krutrok-render gpu-window close      # a running GPU job is stopped within seconds
 ```
 
-`open` refuses outside `GPU_HOURS` (7-22 in `GPU_TZ`, the owner's time zone, default Europe/Stockholm, since the M5 runs on UTC; it clamps the end to it), when a window is
+`open` refuses outside `GPU_HOURS` (7-22 in `GPU_TZ`, the owner's time zone, default Europe/Stockholm, since the M5 runs on UTC; it refuses if the zone is unknown, clamps the end to it, and shows times with the zone; zones with digits such as Etc/GMT+5 are not accepted), when a window is
 already open, and after `GPU_WINDOWS_PER_DAY` (3) windows that day (`$STATE/gpu-windows.log`). It
 does not unload models (that would be backend traffic around the gateway): GPU jobs fall back to
 the CPU until the models unload at their idle TTL, or the owner unloads them through the gateway

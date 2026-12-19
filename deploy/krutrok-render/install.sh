@@ -293,6 +293,7 @@ check_gpu() {  # sets GPU_PDEV; only the configured render node of one AMD GPU, 
   [[ $GPU_HOURS =~ ^([0-9]{1,2})-([0-9]{1,2})$ ]] && [ "${BASH_REMATCH[1]}" -lt "${BASH_REMATCH[2]}" ] \
     && [ "${BASH_REMATCH[2]}" -le 24 ] || die "GPU_HOURS must be FROM-TO hours, for example 7-22"
   [[ $GPU_TZ =~ ^[A-Za-z_]+(/[A-Za-z_+-]+)*$ ]] && [ -f "/usr/share/zoneinfo/$GPU_TZ" ] \
+    && [ "$(head -c 4 "/usr/share/zoneinfo/$GPU_TZ")" = TZif ] \
     || die "GPU_TZ must be a time zone in /usr/share/zoneinfo, for example Europe/Stockholm"
   name=$(basename "$GPU_NODE")
   [[ $GPU_NODE == /dev/dri/renderD* ]] && [[ $name =~ ^renderD[0-9]+$ ]] || die "GPU_NODE must be a /dev/dri/renderD* node"
@@ -715,6 +716,7 @@ verify)
     printf -v "$v" '%s' "$(sed -n "s/^$v=//p" "$ETC/render.conf" | tail -n1)"
   done
   GPU=${GPU:-off}  # a render.conf from before INFER-633 has no GPU line
+  GPU_TZ=${GPU_TZ:-Europe/Stockholm}  # nor one from before GPU_TZ (the client assumes the same)
   # The installed GPU mode must still name the same device.
   check_gpu
   if [ "$GPU" = off ]; then
