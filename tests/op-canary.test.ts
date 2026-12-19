@@ -190,6 +190,36 @@ describe("op canary", () => {
     expect(host.out.join("\n")).toContain("modell eller port skiljer sig från configen");
   });
 
+  it("refuses a dry run whose pinned draft model hash is not confirmed", async () => {
+    const host = new CanaryM5();
+    const withDraft = JSON.parse(CONFIG) as Record<string, unknown> & { arms: Array<Record<string, unknown>> };
+    withDraft["draftGguf"] = "/home/magnus/models/d.gguf";
+    withDraft["draftGgufSha256"] = "a".repeat(64);
+    withDraft.arms[0]!["serverArgs"] = ["-c", "8192", "--spec-type", "draft-dflash", "--spec-draft-n-max", "15"];
+    host.files.set(`${REPO}/deploy/canary/current.json`, { text: JSON.stringify(withDraft), mode: 0o644 });
+    for (const reported of [null, false]) {
+      host.dryRun = { draftGgufSha256Ok: reported };
+      expect(await act(host, "run")).toBe(1);
+      expect(errorCode(host)).toBe("DRY_RUN_FAILED");
+      expect(host.out.join("\n")).toContain("draft-GGUF-hashen stämmer inte");
+      expect(host.activeUnits()).toEqual([]);
+      expect(await act(host, "abort")).toBe(0);
+    }
+  });
+
+  it("shows the confirmed draft hash in the dry-run summary", async () => {
+    const host = new CanaryM5();
+    const withDraft = JSON.parse(CONFIG) as Record<string, unknown> & { arms: Array<Record<string, unknown>> };
+    withDraft["draftGguf"] = "/home/magnus/models/d.gguf";
+    withDraft["draftGgufSha256"] = "a".repeat(64);
+    withDraft.arms[0]!["serverArgs"] = ["-c", "8192", "--spec-type", "draft-dflash", "--spec-draft-n-max", "15"];
+    host.files.set(`${REPO}/deploy/canary/current.json`, { text: JSON.stringify(withDraft), mode: 0o644 });
+    host.dryRun = { draftGgufSha256Ok: true };
+    finishOnWait(host);
+    expect(await act(host, "run")).toBe(0);
+    expect(host.out.join("\n")).toContain("draft-GGUF-hash OK: ja");
+  });
+
   it("keeps the key and reports when the end state is not verified, and abort cleans up", async () => {
     const host = new CanaryM5();
     finishOnWait(host, { clean: false });
